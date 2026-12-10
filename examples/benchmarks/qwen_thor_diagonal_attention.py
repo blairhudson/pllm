@@ -5,7 +5,8 @@ from functools import partial
 import hashlib
 import json
 from pathlib import Path
-from tempfile import TemporaryDirectory
+import shutil
+from tempfile import TemporaryDirectory, gettempdir
 from time import perf_counter
 from unittest.mock import patch
 
@@ -22,6 +23,7 @@ from pllm.runtime.ckks_diagonal_chain import (
     NEXUS_ROW_SCALE,
     RECIPROCAL_ITERATIONS,
     ROW_SCALE,
+    SHAPES,
     EncryptedDiagonalAttention,
 )
 from pllm.runtime.ckks_softmax import NEXUS_DENOMINATOR
@@ -236,18 +238,58 @@ def benchmark(*, encrypted_softmax=False, nexus=False, resident_cache=False, che
     } | ({"prompt_ids": list(PROMPT_IDS)} if resources is not None else {})
 
 
+def nexus_resource_quote():
+    from examples.benchmarks.openfhe_ckks_continuation import CHECKPOINT_BYTES, CHECKPOINT_CONFIG_LIMIT
+    from examples.benchmarks.openfhe_refresh_roles import refresh_memory_quote
+    from pllm.runtime.ckks_reference import public_frame_sizes
+
+    metadata = json.loads(_native.ckks_attention_parameters())["parameters"]
+    fields = ("degree", "depth", "scale_bits", "rotation_keys", "relinearization",
+              "live_ciphertexts", "ciphertext_frame_bytes", "public_key_frame_bytes", "switching_key_frame_bytes")
+    if (tuple(metadata[f] for f in fields) != (32768, 14, 40, 3, True, 32, 7868416, 8392704, 125894656)
+            or metadata["coefficient_bits"] != [50, *([40] * 14), 50]
+            or (FEATURES, POSITIONS, SHAPES, NEXUS_DENOMINATOR, NEXUS_RECIPROCAL_ITERATIONS, PROMPT_IDS)
+            != (64, 8, ((4, 4), (1, 5)), 256, 3, (785, 3974, 13876, 38835))):
+        raise ValueError("NEXUS SEAL profile has no trained memory quote")
+    frames = public_frame_sizes(metadata)
+    largest = max(frames.values())
+    # Use the higher matched /usr/bin/time -l RSS as the controller basis.
+    # Do not treat that measurement as a simultaneous process-tree peak.
+    # Add one evaluator key set and the larger of ingress or cipher workspace.
+    measured_rss = 5_194_514_432
+    evaluator_key_bytes = sum(frames.values())
+    evaluator_workspace = max(2 * largest, metadata["live_ciphertexts"] * metadata["ciphertext_frame_bytes"])
+    # The native layout charges a 32 MiB baseline and 64 degree×limb
+    # arrays for runtime, context, RNS scratch and pool slack.
+    evaluator_runtime_and_context = (32 << 20) + 64 * metadata["degree"] * len(metadata["coefficient_bits"]) * 8
+    quote = refresh_memory_quote(measured_rss, evaluator_key_bytes + evaluator_workspace + evaluator_runtime_and_context)
+    quote.update({
+        "evaluator_key_bytes": evaluator_key_bytes,
+        "evaluator_workspace_bytes": evaluator_workspace,
+        "evaluator_runtime_and_context_bytes": evaluator_runtime_and_context,
+        "checkpoint_cache_bytes": CHECKPOINT_BYTES + CHECKPOINT_CONFIG_LIMIT,
+        "temporary_frame_cache_and_disk_bytes": 2 * largest,
+    })
+    quote["launch_available_bytes"] += quote["checkpoint_cache_bytes"] + quote["temporary_frame_cache_and_disk_bytes"]
+    return quote
+
+
 def supervised_nexus(checkpoint, output):
+    from examples.benchmarks.openfhe_ckks_continuation import ckks_resource_policy
     from pllm.metrics.benchmark_runner import _ReportStage
     from pllm.runtime.benchmark_resources import ExecutionResourceScope
-    from pllm.runtime.fss_benchmark_audit import trained_resource_policy
 
-    resources = ExecutionResourceScope(trained_resource_policy())
+    quote = nexus_resource_quote()
+    resources = ExecutionResourceScope(ckks_resource_policy(quote))
     entry = resources._scopefull
     try:
         resources.start()
+        if shutil.disk_usage(gettempdir()).free < quote["temporary_frame_cache_and_disk_bytes"]:
+            raise ValueError("insufficient temporary disk space for NEXUS SEAL frames")
         report = benchmark(nexus=True, checkpoint=checkpoint, resources=resources)
         resources.begin_terminal()
         entry.run(entry.records["retire"])
+        report["resource_quote"] = quote
         report["resource_policy"] = resources.freeze_diagnostics()
         report["complete"] = True
         resources._action(entry.records["result"], lambda: json.dumps(report, allow_nan=False))

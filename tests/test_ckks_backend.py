@@ -538,7 +538,7 @@ def test_trained_continuation_refuses_before_checkpoint_io(monkeypatch, capsys):
     from pllm.runtime.benchmark_resources import ResourcePolicyViolation
 
     _trained_continuation_cli(monkeypatch, experiment)
-    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(23))
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(8))
     roles = Mock(side_effect=AssertionError("checkpoint gate must precede role launch"))
     monkeypatch.setattr(experiment, "run_roles", roles)
     reader = Mock(wraps=experiment._locked_checkpoint_reader)
@@ -640,7 +640,7 @@ def test_trained_ckks_staging_fault_precedes_roles(monkeypatch, capsys, syntheti
             observation.update({
                 "pressure": _refresh_observation(26, pressure="warning"),
                 "swap": _refresh_observation(26, swapout_pages=101),
-                "headroom": _refresh_observation(15),
+                "headroom": _refresh_observation(0),
             }[fault])
             active.observe()
         read("matrix", (4, 3), slice(1))
@@ -699,7 +699,7 @@ def test_trained_roles_use_scope_and_withhold_fixture_until_both_registered(monk
             command = [sys.executable, "-c", script]
         else:
             if refuse_client:
-                available = 20  # Meets ongoing floor; second launch floor must veto.
+                available = 8  # Meets ongoing floor; second launch floor must veto.
             script = (
                 "import os, sys; os.write(int(sys.argv[1]), sys.stdin.buffer.read());"
                 "sys.stdout.buffer.write(os.read(int(sys.argv[2]), 7))"
@@ -802,7 +802,7 @@ def test_trained_checkpoint_plan_only(monkeypatch, capsys, fault):
     monkeypatch.setattr(sys, "argv", [
         "continuation", "--checkpoint-plan-only", "--checkpoint", experiment.CHECKPOINT_REVISION,
     ])
-    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(26))
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(3))
     monkeypatch.setattr(experiment.shutil, "disk_usage", Mock(side_effect=AssertionError("native scratch")))
     monkeypatch.setattr(experiment, "run_roles", Mock(side_effect=AssertionError("native role launch")))
     monkeypatch.setattr(experiment, "quote_control", Mock(return_value={"public_plan_bytes": 4}))
@@ -835,7 +835,29 @@ def test_trained_checkpoint_plan_only(monkeypatch, capsys, fault):
     assert active.monitor_exited
 
 
-@pytest.mark.parametrize("fault", [None, "admission", "oracle", "exit", "final sample"])
+def test_trained_ckks_quotes_fail_closed(monkeypatch):
+    from examples.benchmarks import openfhe_ckks_continuation as continuation, qwen_thor_diagonal_attention as thor
+
+    prep = continuation.trained_continuation_quote(live=False)
+    live = continuation.trained_continuation_quote(live=True)
+    nexus = thor.nexus_resource_quote()
+    assert [quote["launch_available_bytes"] for quote in (prep, live, nexus)] == [
+        2_894_798_112, 9_550_766_866, 11_272_057_760,
+    ]
+    for quote in (prep, live, nexus):
+        policy = continuation.ckks_resource_policy(quote)
+        assert policy.ongoing_available_bytes == 1 << 30
+        assert policy.aggregate_rss_bytes == 8 << 30
+        assert policy.allowed_swap_growth_bytes == 0
+
+    monkeypatch.setattr(thor, "NEXUS_DENOMINATOR", 512)
+    with pytest.raises(ValueError, match="no trained memory quote"):
+        thor.nexus_resource_quote()
+    with pytest.raises(ValueError, match="priced only for one evaluator thread"):
+        continuation.live_control(None, object(), 2700, evaluator_threads=4)
+
+
+@pytest.mark.parametrize("fault", [None, "admission", "disk", "oracle", "exit", "final sample"])
 def test_supervised_nexus_feedback_publication(monkeypatch, tmp_path, fault):
     from examples.benchmarks import qwen_thor_diagonal_attention as experiment
     from pllm.runtime import ckks_provider, host_swap
@@ -850,7 +872,7 @@ def test_supervised_nexus_feedback_publication(monkeypatch, tmp_path, fault):
         assert not output.exists()
         pressure = ("warning" if fault == "final sample" and active is not None
                     and active.final_request == 3 else "normal")
-        return _refresh_observation(23 if fault == "admission" else 26, pressure=pressure)
+        return _refresh_observation(10 if fault == "admission" else 11, pressure=pressure)
 
     def launch_fake(scope, factory, command, **kwargs):
         assert command[1:4] == ["-I", "-m", "pllm.runtime.ckks_provider"]
@@ -867,10 +889,12 @@ def test_supervised_nexus_feedback_publication(monkeypatch, tmp_path, fault):
         active = resources
         if fault == "oracle":
             raise ValueError("independent FP32 oracle refused")
-        client = SimpleNamespace(parameters={"ciphertext_frame_bytes": 32}, remaining=2,
+        client = SimpleNamespace(parameters={"ciphertext_frame_bytes": 32, "public_key_frame_bytes": 32,
+                                             "rotation_keys": 0, "relinearization": False}, remaining=2,
                                  session=b"s" * 32, binding=b"b" * 32)
         connection = ckks_provider.Connection(
-            client, {}, ckks_provider.NEXUS_DIAGONAL_ATTENTION, 8, resources=resources,
+            client, {"parameters": b"fake", "public-key": b"fake"},
+            ckks_provider.NEXUS_DIAGONAL_ATTENTION, 8, resources=resources,
         )
         connection.close()
         resources.communicate(connection.process, timeout=1)
@@ -880,7 +904,8 @@ def test_supervised_nexus_feedback_publication(monkeypatch, tmp_path, fault):
 
     monkeypatch.setattr(host_swap, "host_snapshot", snapshot)
     monkeypatch.setattr(ExecutionResourceScope, "launch", launch_fake)
-    monkeypatch.setattr(ckks_provider.ckks, "public_frame_sizes", lambda _: {})
+    monkeypatch.setattr(experiment.shutil, "disk_usage",
+                        lambda _: SimpleNamespace(free=0 if fault == "disk" else 1 << 30))
     monkeypatch.setattr(ckks_provider.Connection, "_receive",
                         lambda *_: SimpleNamespace(header={"status": "ready"}))
     monkeypatch.setattr(experiment, "benchmark", measure)
@@ -892,6 +917,7 @@ def test_supervised_nexus_feedback_publication(monkeypatch, tmp_path, fault):
         assert active.finished
     else:
         errors = {"admission": (ResourcePolicyViolation, "available floor violated"),
+                  "disk": (ValueError, "insufficient temporary disk space"),
                   "oracle": (ValueError, "FP32 oracle refused"),
                   "exit": (RuntimeError, "evaluator retirement failed"),
                   "final sample": (ResourcePolicyViolation, "memory pressure refusal")}
@@ -899,7 +925,7 @@ def test_supervised_nexus_feedback_publication(monkeypatch, tmp_path, fault):
         with pytest.raises(error, match=message):
             experiment.supervised_nexus(tmp_path, output)
         assert not output.exists()
-    assert len(children) == int(fault not in ("admission", "oracle"))
+    assert len(children) == int(fault not in ("admission", "disk", "oracle"))
     assert all(child.returncode == int(fault == "exit") for child in children)
     assert active is None or active.monitor_exited
     assert list(tmp_path.iterdir()) == ([output] if fault is None else [])

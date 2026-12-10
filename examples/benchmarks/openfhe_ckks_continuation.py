@@ -16,7 +16,7 @@ from time import perf_counter
 import numpy as np
 
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
-from examples.benchmarks.openfhe_refresh_roles import refresh_memory_quote, run_roles
+from examples.benchmarks.openfhe_refresh_roles import REFRESH_HOST_RESERVE, REFRESH_RSS_CAP, refresh_memory_quote, run_roles
 from examples.benchmarks.qwen_ckks_attention_block import block_fixture
 from examples.benchmarks.qwen_ckks_backend_residual import CHECKPOINT_TOKENS, SLOTS, TWO_DECODE_SHAPES
 from examples.benchmarks.qwen_ckks_qkv import qkv_plan, read_qkv_projections
@@ -42,6 +42,10 @@ POST_NORM_GAIN = 16
 WIDTH = 128
 KEY_SPOOL_CACHE_ALLOWANCE = 64 << 20
 CONTINUATION_LAUNCH_FLOOR = 9_219_061_234
+GENERATED_PLAN_RSS_BYTES = 632_799_232
+GENERATED_LIVE_RSS_BYTES = 5_573_672_960
+TRAINED_STAGING_ALLOWANCE = 32 << 20
+TRAINED_LIVE_SCRATCH_FLOOR = 3 << 30
 
 
 def key_spool_quote(key_bytes, phases):
@@ -448,10 +452,47 @@ def _measure_checkpoint_plan(checkpoint, resources):
     }
 
 
+def trained_continuation_quote(*, live):
+    # Same shapes and packed arrays for generated and trained. Allow extra
+    # process RSS for bounded reads, BF16 conversion, and tensor metadata.
+    basis = GENERATED_PLAN_RSS_BYTES
+    if live:
+        memory = quote_control(43)["memory"]
+        basis = max(GENERATED_LIVE_RSS_BYTES, memory["rss_basis_bytes"] + memory["payload_allowance_bytes"])
+    quote = refresh_memory_quote(basis, TRAINED_STAGING_ALLOWANCE)
+    # Charge the whole shard conservatively as possible file cache; no full
+    # shard mapping enters the sliced loader's process allocations.
+    quote["checkpoint_cache_bytes"] = CHECKPOINT_BYTES + CHECKPOINT_CONFIG_LIMIT
+    quote["key_spool_cache_bytes"] = KEY_SPOOL_CACHE_ALLOWANCE if live else 0
+    quote["launch_available_bytes"] += quote["checkpoint_cache_bytes"] + quote["key_spool_cache_bytes"]
+    if live:
+        quote["launch_available_bytes"] = max(quote["launch_available_bytes"], CONTINUATION_LAUNCH_FLOOR)
+    quote["minimum_scratch_disk_bytes"] = TRAINED_LIVE_SCRATCH_FLOOR if live else 0
+    return quote
+
+
+def ckks_resource_policy(quote):
+    from pllm._benchmark_contract import BenchmarkResourcePolicy
+    from pllm.runtime.host_swap import AVAILABLE_SOURCE
+
+    return BenchmarkResourcePolicy(
+        launch_available_bytes=quote["launch_available_bytes"],
+        ongoing_available_bytes=quote["host_reserve_bytes"],
+        aggregate_rss_bytes=REFRESH_RSS_CAP,
+        allowed_swap_growth_bytes=0,
+        interval_seconds=0.1,
+        availability_identity=AVAILABLE_SOURCE,
+    )
+
+
 def _measure_live_control(probe, checkpoint, timeout, *, evaluator_threads, resources=None):
     start = perf_counter()
     quote = quote_control(43)
-    if shutil.disk_usage(os.environ.get("TMPDIR", "/tmp")).free < quote["key_spool"]["coefficient_bytes_on_disk"]:
+    disk_floor = quote["key_spool"]["coefficient_bytes_on_disk"]
+    if checkpoint is not None:
+        # Include the temporary packed-plan copy and filesystem slack.
+        disk_floor = max(disk_floor, TRAINED_LIVE_SCRATCH_FLOOR)
+    if shutil.disk_usage(os.environ.get("TMPDIR", "/tmp")).free < disk_floor:
         raise ValueError("insufficient temporary disk space for continuation evaluation keys")
     fixture, plan, expected, staging, ranges = _admit_fixture(quote, checkpoint, resources)
     memory = {}
@@ -477,11 +518,11 @@ def _measure_live_control(probe, checkpoint, timeout, *, evaluator_threads, reso
     }
 
 
-def _supervise_trained(measure):
+def _supervise_trained(measure, *, live):
     from pllm.runtime.benchmark_resources import ExecutionResourceScope
-    from pllm.runtime.fss_benchmark_audit import trained_resource_policy
 
-    resources = ExecutionResourceScope(trained_resource_policy())
+    quote = trained_continuation_quote(live=live)
+    resources = ExecutionResourceScope(ckks_resource_policy(quote))
     entry = resources._scopefull
     try:
         resources.start()
@@ -490,6 +531,7 @@ def _supervise_trained(measure):
         # publishes to stdout, so it needs no private file staging.
         resources.begin_terminal()
         entry.run(entry.records["retire"])
+        report["resource_quote"] = quote
         report["resource_policy"] = resources.freeze_diagnostics()
         report = resources._action(entry.records["result"], lambda: report)
         resources.publication_eligible()
@@ -504,9 +546,11 @@ def _supervise_trained(measure):
 def live_control(probe, checkpoint, timeout, *, evaluator_threads=4):
     if checkpoint is None:
         return _measure_live_control(probe, checkpoint, timeout, evaluator_threads=evaluator_threads)
+    if evaluator_threads != 1:
+        raise ValueError("trained continuation is priced only for one evaluator thread")
     return _supervise_trained(lambda resources: _measure_live_control(
         probe, checkpoint, timeout, evaluator_threads=evaluator_threads, resources=resources,
-    ))
+    ), live=True)
 
 
 def main():
@@ -522,7 +566,7 @@ def main():
     if args.checkpoint_plan_only:
         if args.checkpoint is None:
             parser.error("--checkpoint-plan-only requires --checkpoint")
-        report = _supervise_trained(lambda resources: _measure_checkpoint_plan(args.checkpoint, resources))
+        report = _supervise_trained(lambda resources: _measure_checkpoint_plan(args.checkpoint, resources), live=False)
         print(json.dumps(report, indent=2, allow_nan=False))
         return
     if args.quote_control is not None:

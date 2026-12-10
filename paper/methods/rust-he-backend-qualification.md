@@ -906,20 +906,36 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   and SiLU gate envelope `[-3, 3]`, plus existing input and attention
   range checks. Refuse on any mismatch.
 
-  Staging and native evaluation are sequential. Using the documented
-  988,097,824 B shard, the reader's staging quote is 1,402,894,440 B
-  including Python allowance and 25% margin. Retain the native quote of
-  7,379,858,930 B plus 64 MiB estimated spool cache and at least 3 GiB
-  scratch; trained plan shape and ciphertext/key traffic stay fixed.
-  These are estimates, not trained peaks. With `--checkpoint`, the shared
-  `ExecutionResourceScope` applies **24 GiB launch / 16 GiB ongoing /
-  8 GiB sampled aggregate RSS / normal pressure / zero swap growth**
-  from before checkpoint access through role retirement and final monitor
-  acceptance. Both roles are registered before fixture delivery, and success
-  JSON is printed only after custody handoff. Synthetic files and stand-in
-  processes cover these boundaries; a trained run still requires a separately
-  authorized exclusive slot. The generated run's preflight and minimum headroom
-  would both fail those trained floors. Recheck exact source/import,
+  Staging and native evaluation are sequential and use separate workload
+  quotes. A generated clear fixture with the exact geometry and packed
+  plan (106,108,308 B) measured 632,799,232 B maximum RSS using
+  `/usr/bin/time -l` with one BLAS/OMP thread and a fresh Python process
+  calling `continuation_fixture()`. Add 32 MiB for bounded checkpoint reads,
+  header and sliced tensor conversion, then 25% margin: **832,942,080 B
+  process estimate**. Charge the entire shard and bounded config separately
+  as possible page cache (988,114,208 B). With a 1 GiB host reserve,
+  plan-only launch requires **2,894,798,112 B** available.
+
+  Live execution uses the larger of the staged-key analytic process basis
+  before margin (5,903,887,144 B, including role contexts, keys, live
+  ciphertexts, scratch and plan copies) and the matched generated sampled
+  process peak (5,573,672,960 B). Add the 32 MiB staging allowance for
+  retained driver allocations, then 25% margin: **7,421,801,970 B process
+  estimate**. Add the same checkpoint cache charge, 64 MiB OpenFHE spool
+  cache allowance and 1 GiB host reserve: **9,550,766,866 B** available at
+  live launch, above the existing generated launch floor. Require 3 GiB
+  free scratch for the spool and plan copy. Only the 43-bit, one-evaluator-
+  thread trained slice is priced.
+
+  Both quotes retain the shared `ExecutionResourceScope`, normal pressure,
+  zero swap growth and the **8 GiB sampled aggregate RSS cap** from before
+  checkpoint access through final acceptance. The **1 GiB ongoing reserve**
+  reuses the refresh control's reserve for both staging and execution;
+  it is remaining free-plus-inactive memory after resident processes, with
+  growth, swap and pressure checked separately. Both roles are registered
+  before fixture delivery and success JSON follows custody handoff. These
+  are estimates, not trained peaks. A trained run still requires a separate
+  authorized exclusive slot. Recheck exact source/import,
   native/link identity, process inventory and scratch; reuse the pinned
   probe if matched. Require the same custody, tower and full-slot parity
   checks; stop on refusal or fault.
@@ -987,12 +1003,27 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   | `_sealapi_cpp.cpython-313-darwin.so` | `218c23e6ce1291f5ef91f5db35be19fe6dbe901132366732acdb8895bde51b14` |
   | `pllm/_native.abi3.so` | `3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f` |
 
+  **NEXUS workload quote.** The matched `thor-seal.log` and
+  `cachemir-seal.log` record `/usr/bin/time -l` maximum RSS of 4,551,180,288 B
+  and 5,194,514,432 B, respectively. Use the higher reading as controller
+  basis; it is not a simultaneous role-tree peak. The same one-head SEAL
+  geometry (degree 32,768, 16 limbs, 3 rotation keys and relinearization)
+  charges one evaluator key set (511,980,032 B), the larger of receive
+  frame overlap or 32 live ciphertext frames (755,376,128 B), and the
+  native layout's 288 MiB runtime/context/RNS allowance. Applying 25%
+  margin gives **8,454,825,600 B estimated process RSS**. Add the full
+  checkpoint/config cache allowance, two temporary largest-frame copies
+  (755,376,128 B, also required free on scratch disk), and 1 GiB ongoing
+  reserve: **11,272,057,760 B** available at launch. The ongoing reserve
+  covers the bounded receive workspace between samples, with a separate
+  pressure, zero-swap and 8 GiB sampled aggregate check. This estimate
+  uses geometry and matched workload measurements, not NEXUS parity or
+  measured simultaneous NEXUS RSS.
+
   Verify no concurrent qualification process, a new output path, normal
-  Darwin pressure, stable swap-used/Swapouts and at least 24 GiB available
-  before launch. The launcher rechecks admission before checkpoint reads
-  and evaluator launch, then enforces 16 GiB ongoing and 8 GiB sampled
-  aggregate RSS for controller and evaluator through evaluator retirement
-  and final monitor acceptance. Use the same local SEAL measurement
+  Darwin pressure and stable swap-used/Swapouts. The launcher rechecks
+  admission before checkpoint reads and evaluator launch and monitors
+  through evaluator retirement and final acceptance. Use the same local SEAL measurement
   (`/usr/bin/time -l`);
   allow 180 seconds plus cleanup in the serialized slot. THOR and CacheMir
   measured 12.83 s and 11.69 s locally; NEXUS runtime/RSS are unmeasured.
