@@ -925,6 +925,37 @@ ongoing reserve, RSS cap, pressure, swap and publication checks as the
 bounded run. The source descriptor closes before publication. Attestation
 creates no provider, checkpoint copy, or retained tensor payload.
 
+**Trained no-wrap refusal; generated bias-envelope control.** The first
+attested trained attempt at `f32f9dd5` refused before BFV setup:
+`trained K with bias exceeds its no-wrap BFV range`. Both roles had
+selected precision using only the public dot bound; the client added
+encoded bias afterward and found the signed certificate invalid. No
+provider, terminal result, or trained accuracy measurement followed.
+
+The generated opt-in planner instead includes a per-lane bias bound
+`ceil(abs(bias)/(scale_floor * weight_scale))` before choosing precision.
+The provider receives only the fixed-version public bias vector, bound
+to the public weights and position schedule by a checksum. Both roles
+compute the same precision. The client alone checks its actual scale,
+encoded bias, and error allowance before BFV setup. The nominal synthetic
+floor is `1/64` and its absolute error budget is `16`; the local estimate
+reports activation quantization, weight quantization, bias rounding and
+rotation rounding separately. The floor and budget are fixture parameters,
+not trained limits. The synthetic 128-lane position-zero witness falls
+from 5 bits with an unsafe bound of 558,450,688 to 4 bits with a safe
+bound of 279,225,344. The generated plaintext control checks all 640
+signed codes for `[1, 2, 5, 64]` against the independent scalar oracle.
+
+The BFV packet is defined but unrun: set `PLLM_TEST_BUMBLEBEE_PUBLIC_ROPE=1`
+and run `tests/test_qwen_bumblebee_trained_key.py::test_live_generated_public_bias_rope`
+in the isolated environment used above. Both arms require clean
+provider retirement before terminal opening; the success arm checks
+positive noise on every reply, and the late-oracle fault withholds the
+report. A trained profile still needs an independently justified floor
+and error tolerance for the declared 896-input/128-output geometry and
+five positions, then actual local admission and trained oracle/noise
+checks. The generated profile is unavailable from the trained CLI.
+
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The
 existing issuer returns two in-memory endpoints; it exposes no such

@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
+from fractions import Fraction
 from hashlib import file_digest, sha256
 from hmac import compare_digest
 import json
@@ -55,6 +56,12 @@ KEY_CHANNELS = attention_layout(
 ).astype(np.intp)
 KEY_CHANNELS.flags.writeable = False
 WEIGHT_BYTES = CHANNELS * (WIDTH + 4)
+# Synthetic qualification envelope only. No independently qualified trained
+# activation-scale floor or error budget is available.
+GENERATED_ROPE_PROFILE = b"pllm.bumblebee.generated-bias-rope.v1\0"
+GENERATED_SCALE_FLOOR = 1 / 64
+GENERATED_ERROR_BUDGET = 16.0
+PUBLIC_ROPE_BYTES = len(GENERATED_ROPE_PROFILE) + 4 * CHANNELS + sha256().digest_size
 CHECKPOINT_BYTES = 988_097_824
 MIB = 1 << 20
 STAGED_HEADER_LIMIT = 64 << 10
@@ -421,7 +428,7 @@ def _key_layout(residues):
     return residues[0, KEY_CHANNELS]
 
 
-def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None):
+def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, public_rope=False):
     from tenseal import sealapi as seal
     from pllm import _native as native
 
@@ -438,7 +445,11 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None):
             raise ValueError("wrong public K weight frame length")
         count = CHANNELS * WIDTH
         weights = QuantizedWeight(np.frombuffer(raw[:count], np.int8).reshape(CHANNELS, WIDTH),
-                                  np.frombuffer(raw[count:], "<f4"), 8)
+                                   np.frombuffer(raw[count:], "<f4"), 8)
+        if public_rope:
+            public_plans = _read_public_rope_setup(
+                _receive(connection, PUBLIC_ROPE_BYTES), weights, schedule,
+            )
         directory = Path(scratch)
         parameters = coefficient.load_frame(
             seal.EncryptionParameters(seal.SCHEME_TYPE.BFV), None,
@@ -450,10 +461,11 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None):
             seal.GaloisKeys(), context, _receive(connection, coefficient.GALOIS_BYTES),
             directory / "galois", coefficient.GALOIS_BYTES,
         )
-        for phase, position in schedule:
+        for row, (phase, position) in enumerate(schedule):
             request = _receive(connection, PREFIX.size + linear.SHARE_HEADER_LIMIT + coefficient.CIPHERTEXT_BYTES)
             query = _payload(request, "coefficient_query", phase, position, coefficient.CIPHERTEXT_BYTES)
-            rotation, *_ = linear._generated_rotation(weights.values, weights.scales, (position,))
+            rotation = (public_plans[row][0] if public_rope else
+                        linear._generated_rotation(weights.values, weights.scales, (position,))[0])
             packed, share = coefficient._project_and_mask(
                 query, seal, native, context, keys, directory, weights.values, pack_owned=pack_owned,
             )
@@ -468,19 +480,98 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None):
                 consume(phase, position, rotated)
 
 
-def _biased_plan(weights, bias, activation_scale, position):
-    rotation, scales, bits, _ = linear._generated_rotation(weights.values, weights.scales, (position,))
+def _biased_plan(weights, bias, activation_scale, position, *, public_plan=None):
+    if public_plan is None:
+        rotation, scales, bits, _ = linear._generated_rotation(weights.values, weights.scales, (position,))
+    else:
+        rotation, scales, bits, _, bias_bound = public_plan
+        if not math.isfinite(activation_scale) or activation_scale < GENERATED_SCALE_FLOOR:
+            raise ValueError("activation scale falls below the public RoPE floor")
     raw_scale = float(activation_scale) * weights.scales.astype(np.float64)
     encoded_bias = np.rint(bias.astype(np.float64) / raw_scale)
     if not np.all(np.isfinite(encoded_bias)) or np.any(np.abs(encoded_bias) >= MODULUS // 2):
         raise ValueError("trained K bias cannot be safely encoded in the BFV plaintext ring")
     codes = encoded_bias.astype(np.int64)
+    if public_plan is not None and np.any(np.abs(codes) > bias_bound):
+        raise ValueError("encoded bias exceeds the public RoPE envelope")
     diagonal, cross, partner = rotation
     dot = 127 * np.abs(weights.values.astype(np.int64)).sum(axis=1) + np.abs(codes)
     bound = int(np.max(np.abs(diagonal) * dot + np.abs(cross) * dot[partner]))
     if not 0 < 2 * bound < MODULUS:
         raise ValueError("trained K with bias exceeds its no-wrap BFV range")
     return rotation, scales, bits, codes, bound
+
+
+def _public_rope_digest(body, weights, schedule):
+    digest = sha256(body)
+    digest.update(weights.values.tobytes())
+    digest.update(weights.scales.astype("<f4", copy=False).tobytes())
+    digest.update(json.dumps(schedule, separators=(",", ":")).encode())
+    return digest.digest()
+
+
+def _public_rope_setup(bias, weights, schedule):
+    if bias.shape != (CHANNELS,) or bias.dtype.kind != "f" or bias.dtype.itemsize != 4:
+        raise ValueError("public RoPE bias must be a float32 lane vector")
+    if not np.all(np.isfinite(bias)):
+        raise ValueError("public RoPE bias must be finite")
+    body = GENERATED_ROPE_PROFILE + bias.astype("<f4", copy=False).tobytes()
+    return body + _public_rope_digest(body, weights, schedule)
+
+
+def _read_public_rope_setup(payload, weights, schedule):
+    if len(payload) != PUBLIC_ROPE_BYTES or not payload.startswith(GENERATED_ROPE_PROFILE):
+        raise ValueError("invalid public RoPE setup version or length")
+    body, binding = payload[:-32], payload[-32:]
+    if not compare_digest(_public_rope_digest(body, weights, schedule), binding):
+        raise ValueError("public RoPE setup binding mismatch")
+    bias = np.frombuffer(body, "<f4", offset=len(GENERATED_ROPE_PROFILE))
+    if (weights.values.shape != (CHANNELS, WIDTH) or weights.scales.shape != (CHANNELS,)
+            or np.any(~np.isfinite(weights.scales)) or np.any(weights.scales <= 0)
+            or np.any(~np.isfinite(bias))):
+        raise ValueError("invalid public RoPE setup lanes")
+    floor = Fraction(GENERATED_SCALE_FLOOR)
+    bounds = [math.ceil(abs(Fraction(float(b))) / (floor * Fraction(float(s))))
+              for b, s in zip(bias, weights.scales, strict=True)]
+    if max(bounds) >= MODULUS // 2:
+        raise ValueError("public RoPE bias envelope exceeds the signed range")
+    extra = np.array(bounds, dtype=np.int64)
+    return tuple((*linear._generated_rotation(weights.values, weights.scales, (position,),
+                                              extra_bound=extra), extra)
+                 for _, position in schedule)
+
+
+def _generated_rope_error(normalized, fp_weights, bias, activation, weights, schedule, plans):
+    """Bound float-reference error before launch; keep decomposed maxima local."""
+    x = normalized.astype(np.float64)
+    w = fp_weights.astype(np.float64)
+    quant_x = activation.values.astype(np.float64) * activation.scales[:, None]
+    quant_w = weights.values.astype(np.float64) * weights.scales[:, None]
+    limit = np.nextafter(127 * activation.scales, np.float32(np.inf))
+    if (np.any(~np.isfinite(x)) or np.any(np.abs(x) > limit[:, None])
+            or np.any(activation.values == -128)):
+        raise ValueError("activation exceeds the public RoPE code envelope")
+    activation_error = np.abs(x - quant_x) @ np.abs(w).T
+    weight_error = np.abs(quant_x) @ np.abs(w - quant_w).T
+    dot_magnitude = np.abs(activation.values.astype(np.int64)) @ np.abs(weights.values.astype(np.int64)).T
+    maxima = np.zeros(4)
+    for row, ((_, position), (rotation, output_scales, _, codes, _)) in enumerate(zip(schedule, plans, strict=True)):
+        diagonal, cross, partner = rotation
+        angles = position / linear.QWEN_THETA ** (np.arange(DIM // 2) / (DIM // 2))
+        cos = np.tile(np.cos(angles), 2 * HEADS)
+        sin = np.tile(np.sin(angles), 2 * HEADS) * np.tile(np.repeat([-1, 1], DIM // 2), HEADS)
+        raw_scale = float(activation.scales[row]) * weights.scales.astype(np.float64)
+        output_scale = float(activation.scales[row]) * output_scales.reshape(-1)
+        bias_error = np.abs(bias - codes * raw_scale)
+        magnitude = dot_magnitude[row] + np.abs(codes)
+        rotation_error = (np.abs(diagonal.reshape(-1) * output_scale - cos * raw_scale) * magnitude
+                          + np.abs(cross.reshape(-1) * output_scale - sin * raw_scale[partner]) * magnitude[partner])
+        parts = [np.abs(cos) * e + np.abs(sin) * e[partner]
+                 for e in (activation_error[row], weight_error[row], bias_error)]
+        maxima = np.maximum(maxima, np.max([*parts, rotation_error], axis=1))
+    if not np.all(np.isfinite(maxima)) or maxima.sum() > GENERATED_ERROR_BUDGET:
+        raise ValueError("generated RoPE error estimate exceeds its public budget")
+    return dict(zip(("activation", "weight", "bias", "rotation"), maxima.tolist(), strict=True))
 
 
 def _scalar_key_codes(positions, activation, weights, bias, fractions):
@@ -549,12 +640,14 @@ def benchmark(resources, *, bounded=False, expected_source_digest=None):
     }
 
 
-def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, owned=False, generated_sinks=None):
+def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, owned=False,
+                    generated_sinks=None, generated_public_rope=False):
     if owned and not callable(getattr(coefficient.packing, "pack_lwes_owned", None)):
         raise RuntimeError("owned packing requires the shared pack_lwes_owned API")
     if generated_sinks is not None and (not owned or schedule != SCHEDULE or resources is not None):
         raise ValueError("generated K consumers require the full owned in-process control")
-    from tenseal import sealapi as seal
+    if generated_public_rope and not owned:
+        raise ValueError("generated public RoPE requires owned packing")
 
     activation = quantize_activation_per_row(normalized, bits=8)
     weights = quantize_weight_per_row(fp_weights, bits=8)
@@ -562,9 +655,15 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
             or 2 * signed_dot_bound(WIDTH, 8, 8) >= MODULUS
             or np.any(~np.any(weights.values, axis=1))):
         raise ValueError("trained coefficient K projection is outside its admitted geometry")
-    plans = [_biased_plan(weights, bias, a, pos) for a, (_, pos) in zip(activation.scales, schedule, strict=True)]
+    setup = _public_rope_setup(bias, weights, schedule) if generated_public_rope else None
+    public_plans = _read_public_rope_setup(setup, weights, schedule) if setup is not None else (None,) * len(schedule)
+    plans = [_biased_plan(weights, bias, a, pos, public_plan=plan)
+             for a, (_, pos), plan in zip(activation.scales, schedule, public_plans, strict=True)]
+    error_quote = (_generated_rope_error(normalized, fp_weights, bias, activation, weights, schedule, plans)
+                   if generated_public_rope else None)
     if generated_sinks is not None:
         consume_client, consume_provider = generated_sinks(activation, weights, plans)
+    from tenseal import sealapi as seal
     parameters = seal.EncryptionParameters(seal.SCHEME_TYPE.BFV)
     parameters.set_poly_modulus_degree(coefficient.DEGREE)
     parameters.set_coeff_modulus(seal.CoeffModulus.Create(coefficient.DEGREE, list(coefficient.COEFFICIENT_BITS)))
@@ -588,12 +687,15 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
             provider_task = worker.submit(
                 _provider, child, None, schedule,
                 pack_owned=coefficient.packing.pack_lwes_owned, consume=consume_provider,
+                public_rope=generated_public_rope,
             )
         else:
             terminal, sender = (stack.enter_context(end) for end in socket.socketpair())
             terminal.setblocking(False)
             fds = (child.fileno(), sender.fileno())
             provider_mode = "--owned-provider" if owned else "--provider"
+            if generated_public_rope:
+                provider_mode = "--generated-public-rope-provider"
             command = [sys.executable, "-m", "examples.benchmarks.qwen_bumblebee_trained_key",
                        provider_mode, str(fds[0]), str(fds[1]), json.dumps(schedule)]
             if resources is None:
@@ -604,6 +706,8 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
             sender.close()
         try:
             _send(connection, weights.values.tobytes() + weights.scales.astype("<f4", copy=False).tobytes(), resources)
+            if setup is not None:
+                _send(connection, setup, resources)
             _send(connection, parameter_frame, resources)
             _send(connection, galois_frame, resources)
             for row, (phase, position) in enumerate(schedule):
@@ -664,7 +768,9 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
     if np.any(np.abs(key) > np.asarray([plan[4] for plan in plans])[None, None, :, None]):
         raise RuntimeError("terminal K exceeded its no-wrap certificate")
     fp_error = _check_oracle(key, [position for _, position in schedule], activation, weights, bias,
-                             [plan[2] for plan in plans], normalized, fp_weights)
+                              [plan[2] for plan in plans], normalized, fp_weights)
+    if generated_public_rope and fp_error > GENERATED_ERROR_BUDGET:
+        raise RuntimeError("terminal RoPE exceeds the generated accuracy budget")
     if resources is not None:
         resources.observe()
     return {
@@ -675,6 +781,8 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
         "pack_automorphisms_per_row": AUTOMORPHISMS, "masked_coefficients_per_row": coefficient.DEGREE,
         "local_setup_bytes": len(parameter_frame) + len(galois_frame),
         "rows": records,
+        **({"public_rope_setup_bytes": len(setup), "generated_rope_error_quote": error_quote,
+            "generated_rope_error_budget": GENERATED_ERROR_BUDGET} if setup is not None else {}),
     }
 
 
@@ -686,18 +794,18 @@ def _open_terminal(client, provider):
 
 
 def main():
-    if sys.argv[1:2] in (["--provider"], ["--owned-provider"]):
+    if sys.argv[1:2] in (["--provider"], ["--owned-provider"], ["--generated-public-rope-provider"]):
         _, mode, connection_fd, terminal_fd, encoded = sys.argv
         schedule = tuple(tuple(row) for row in json.loads(encoded))
         if not schedule or schedule != tuple(row for row in SCHEDULE if row in schedule):
             raise ValueError("unsupported public provider schedule")
         pack_owned = None
-        if mode == "--owned-provider":
+        if mode != "--provider":
             pack_owned = getattr(coefficient.packing, "pack_lwes_owned", None)
             if not callable(pack_owned):
                 raise RuntimeError("owned packing requires the shared pack_lwes_owned API")
         _provider(socket.socket(fileno=int(connection_fd)), socket.socket(fileno=int(terminal_fd)),
-                  schedule, pack_owned=pack_owned)
+                  schedule, pack_owned=pack_owned, public_rope=mode == "--generated-public-rope-provider")
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)

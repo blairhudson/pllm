@@ -84,7 +84,21 @@ def _generate(model, tokens):
     return [feedback.item(), decode.logits.argmax(dim=-1).item()]
 
 
-def _fixed_point_rotation(weight_codes, scales, cosine, sine, head_dim):
+def _fixed_point_rotation(weight_codes, scales, cosine, sine, head_dim, *, extra_bound=None):
+    if extra_bound is not None:
+        signed_limit = MODULUS // 2
+        if (not isinstance(extra_bound, np.ndarray)
+                or weight_codes.ndim != 2 or weight_codes.dtype != np.int8
+                or not 0 < weight_codes.shape[1] <= signed_limit // (127 * 128)
+                or np.any(weight_codes == -128)
+                or scales.shape != (weight_codes.shape[0],) or scales.dtype.kind != "f"
+                or np.any(~np.isfinite(scales)) or np.any(scales <= 0)
+                or extra_bound.shape != scales.shape or extra_bound.dtype.kind not in "iu"
+                or np.any(extra_bound < 0) or np.any(extra_bound > signed_limit)
+                or cosine.shape != sine.shape or cosine.shape[-1:] != scales.shape
+                or np.any(~np.isfinite(cosine)) or np.any(np.abs(cosine) > 1)
+                or np.any(~np.isfinite(sine)) or np.any(np.abs(sine) > 1)):
+            raise ValueError("invalid public RoPE projection envelope")
     width = weight_codes.shape[0]
     heads, remainder = divmod(width, head_dim)
     if remainder or head_dim % 2:
@@ -95,6 +109,9 @@ def _fixed_point_rotation(weight_codes, scales, cosine, sine, head_dim):
     # Absorb both per-output weight scales into a common scale for each pair.
     paired_scale = np.maximum(scales, scales[other])
     projection_bound = 127 * np.abs(weight_codes.astype(np.int64)).sum(axis=1)
+    if extra_bound is not None:
+        # The validated operands cap each weighted sum at < 2**40.
+        projection_bound += extra_bound.astype(np.int64)
     for bits in (8, 7, 6, 5, 4):
         unit = 1 << bits
         diagonal = np.rint(cosine * scales / paired_scale * unit).astype(np.int64)
@@ -317,7 +334,7 @@ def _matches_generated_header(header, expected):
     return header == expected
 
 
-def _generated_rotation(weights, scales, positions):
+def _generated_rotation(weights, scales, positions, *, extra_bound=None):
     cosine, sine = default_rotary_coefficients(np.asarray(positions), QWEN_HEAD_DIM, QWEN_THETA)
     head_shape = (1, QWEN_KV_HEADS, len(positions), QWEN_HEAD_DIM)
     cosine, sine = (
@@ -329,7 +346,7 @@ def _generated_rotation(weights, scales, positions):
         for table in (cosine, sine)
     )
     rotation, output_scales, _, bits, bound = _fixed_point_rotation(
-        weights, scales, cosine, sine, QWEN_HEAD_DIM,
+        weights, scales, cosine, sine, QWEN_HEAD_DIM, extra_bound=extra_bound,
     )
     return rotation, output_scales, bits, bound
 

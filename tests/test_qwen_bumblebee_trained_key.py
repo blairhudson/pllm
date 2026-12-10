@@ -95,6 +95,180 @@ def pinned_sparse_source(sparse_staged_source, monkeypatch):
     return create
 
 
+def _public_rope_fixture():
+    weights = np.full((trained.CHANNELS, trained.WIDTH), 127 / 128, dtype=np.float32)
+    bias = np.full(trained.CHANNELS, 3_000_000 / 8192, dtype=np.float32)
+    activations = np.zeros((len(trained.SCHEDULE), trained.WIDTH), dtype=np.float32)
+    activations[:, 0] = 127 / 64
+    return activations, weights, bias
+
+
+def test_public_bias_plan_accepts_old_refusal_without_private_precision():
+    from pllm.runtime.quantization import QuantizedActivation
+
+    inputs, fp_weights, bias = _public_rope_fixture()
+    weights = trained.QuantizedWeight(np.full(fp_weights.shape, 127, dtype=np.int8),
+                                      np.full(trained.CHANNELS, 1 / 128, dtype=np.float32), 8)
+    schedule = trained.SCHEDULE[:1]
+    setup = trained._public_rope_setup(bias, weights, schedule)
+    public, = trained._read_public_rope_setup(setup, weights, schedule)
+    with pytest.raises(ValueError, match="no-wrap BFV range"):
+        trained._biased_plan(weights, bias, 1 / 64, 0)
+    first = trained._biased_plan(weights, bias, 1 / 64, 0, public_plan=public)
+    second = trained._biased_plan(weights, bias, 1 / 32, 0, public_plan=public)
+    assert first[0] is second[0] and first[2] == second[2] == 4
+    assert first[4] == 279_225_344
+    assert int(first[3][0]) == 3_000_000 and int(second[3][0]) == 1_500_000
+    codes = np.zeros((1, trained.WIDTH), dtype=np.int8)
+    codes[0, 0] = 127
+    activation = QuantizedActivation(codes, np.array([1 / 64], dtype=np.float32), 8, codes.shape)
+    expected = trained._scalar_key_codes([0], activation, weights, bias, [4])
+    assert expected.shape == (1, 2, 1, 64)
+    assert np.all(expected == (127 * 127 + 3_000_000) * 16)
+    assert trained._generated_rope_error(inputs[:1], fp_weights, bias, activation,
+                                         weights, schedule, [first]) == dict.fromkeys(
+                                             ("activation", "weight", "bias", "rotation"), 0)
+    with pytest.raises(ValueError, match="public RoPE floor"):
+        trained._biased_plan(weights, bias, np.nextafter(1 / 64, 0), 0, public_plan=public)
+    weights.scales[:] = 1 / 64
+    for bad in (setup[1:], b"?" + setup[1:], setup[:-1] + bytes([setup[-1] ^ 1]), setup):
+        with pytest.raises(ValueError, match="public RoPE setup"):
+            trained._read_public_rope_setup(bad, weights, schedule)
+
+
+@pytest.mark.parametrize("bad", [np.zeros((1, 128), dtype=np.int64), np.zeros(128),
+                                 np.full(128, -1), np.full(128, 2**64 - 1, dtype=np.uint64)])
+def test_public_rope_rejects_invalid_lane_bounds(bad):
+    weights = np.ones((128, 896), dtype=np.int8)
+    scales = np.ones(128, dtype=np.float32)
+    with pytest.raises(ValueError, match="invalid public RoPE"):
+        trained.linear._generated_rotation(weights, scales, (0,), extra_bound=bad)
+
+
+def test_public_rope_signed_boundary_and_ties():
+    weights = trained.QuantizedWeight(np.zeros((128, 896), dtype=np.int8), np.ones(128, dtype=np.float32), 8)
+    # Position 0 uses an exact coefficient of 16 at the smallest precision.
+    edge = trained.MODULUS // 32
+    assert trained.linear._generated_rotation(
+        weights.values, weights.scales, (0,), extra_bound=np.full(128, edge)
+    )[2] == 4
+    with pytest.raises(ValueError, match="signed BFV range"):
+        trained.linear._generated_rotation(weights.values, weights.scales, (0,), extra_bound=np.full(128, edge + 1))
+    bias = np.full(128, 1.5 / 64, dtype=np.float32)
+    schedule = trained.SCHEDULE[:1]
+    plan, = trained._read_public_rope_setup(trained._public_rope_setup(bias, weights, schedule), weights, schedule)
+    assert np.all(trained._biased_plan(weights, bias, 1 / 64, 0, public_plan=plan)[3] == 2)
+
+
+def test_public_rope_underfloor_refuses_before_launch(monkeypatch):
+    from pllm.runtime.quantization import QuantizedActivation
+
+    inputs, fp_weights, bias = _public_rope_fixture()
+    codes = np.zeros(inputs.shape, dtype=np.int8)
+    scales = np.full(len(inputs), 1 / 128, dtype=np.float32)
+    monkeypatch.setattr(trained, "quantize_activation_per_row", lambda *_a, **_kw:
+                        QuantizedActivation(codes, scales, 8, codes.shape))
+    monkeypatch.setattr(trained, "quantize_weight_per_row", lambda *_a, **_kw: trained.QuantizedWeight(
+        np.full(fp_weights.shape, 127, dtype=np.int8), np.full(128, 1 / 128, dtype=np.float32), 8,
+    ))
+    monkeypatch.setattr(trained.subprocess, "Popen", lambda *_a, **_kw: pytest.fail("provider launched"))
+    with pytest.raises(ValueError, match="public RoPE floor"):
+        trained._run_projection(inputs, fp_weights, bias, trained.SCHEDULE, owned=True, generated_public_rope=True)
+
+
+def test_public_rope_full_schedule_error_budget_and_independent_oracle(tmp_path, admitted_darwin):
+    from pllm.runtime.quantization import QuantizedActivation
+
+    inputs, fp_weights, bias = _public_rope_fixture()
+    bias[1:] = 0
+    x_codes = (inputs * 64).astype(np.int8)
+    activation = QuantizedActivation(x_codes, np.full(len(inputs), 1 / 64, dtype=np.float32), 8, inputs.shape)
+    weights = trained.QuantizedWeight((fp_weights * 128).astype(np.int8),
+                                      np.full(128, 1 / 128, dtype=np.float32), 8)
+    schedule = trained.SCHEDULE
+    setup = trained._public_rope_setup(bias, weights, schedule)
+    public = trained._read_public_rope_setup(setup, weights, schedule)
+    positions = [position for _, position in schedule]
+    plans = [trained._biased_plan(weights, bias, scale, pos, public_plan=plan)
+             for scale, pos, plan in zip(activation.scales, positions, public, strict=True)]
+    quote = trained._generated_rope_error(inputs, fp_weights, bias, activation, weights, schedule, plans)
+    fixed = []
+    base = activation.values.astype(np.int64) @ weights.values.astype(np.int64).T
+    for row, (rotation, _, _, bias_codes, _) in enumerate(plans):
+        residues = trained.linear._rotate_codes((base[row:row + 1] + bias_codes) % trained.MODULUS, *rotation)
+        fixed.append(trained.centered_residues(
+            trained._key_layout(residues.astype(trained.linear.SHARE_DTYPE)), trained.MODULUS,
+        ))
+    key = np.concatenate(fixed, axis=2)
+    error = trained._check_oracle(key, positions, activation, weights, bias,
+                                  [plan[2] for plan in plans], inputs, fp_weights)
+    assert key.shape == (1, 2, 5, 64)
+    assert 0 < error <= sum(quote.values()) <= trained.GENERATED_ERROR_BUDGET
+    with pytest.raises(ValueError, match="public budget"):
+        trained._generated_rope_error(inputs, fp_weights * 64, bias, activation, weights, schedule, plans)
+    output = tmp_path / "refused.json"
+    key[0, 0, -1, 0] += 1
+
+    def late_oracle(_resources):
+        trained._check_oracle(key, positions, activation, weights, bias,
+                              [plan[2] for plan in plans], inputs, fp_weights)
+        pytest.fail("corrupted decode code reached publication")
+
+    with pytest.raises(RuntimeError, match="disagrees with scalar oracle"):
+        trained._controlled_report(output, trained.bounded_resource_policy(), late_oracle)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.he
+@pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_PUBLIC_ROPE") != "1", reason="opt-in public bias envelope")
+@pytest.mark.parametrize("late_fault", [False, True], ids=["exact", "late-oracle-refusal"])
+def test_live_generated_public_bias_rope(tmp_path, monkeypatch, late_fault):
+    inputs, weights, bias = _public_rope_fixture()
+    bias[1:] = 0
+    output = tmp_path / "generated-public-rope.json"
+    providers = []
+    opened = []
+    original_open = trained._open_terminal
+    original_launch = trained.ExecutionResourceScope.launch
+
+    def launch(scope, factory, command, *args, **kwargs):
+        assert command[3] == "--generated-public-rope-provider"
+        proc = original_launch(scope, factory, command, *args, **kwargs)
+        providers.append((scope, proc))
+        return proc
+
+    def open_retired(*args):
+        (scope, proc), = providers
+        assert proc.returncode == 0 and scope._scopefull.records["retire"].action_ack
+        assert not output.exists()
+        row = original_open(*args)
+        opened.append(row.size)
+        if late_fault and len(opened) == len(trained.SCHEDULE):
+            row[0, 0, 0, 0] += 1
+        return row
+
+    monkeypatch.setattr(trained.ExecutionResourceScope, "launch", launch)
+    monkeypatch.setattr(trained, "_open_terminal", open_retired)
+
+    def run(resources):
+        return {"source_kind": "synthetic", **trained._run_projection(
+            inputs, weights, bias, trained.SCHEDULE, resources=resources, owned=True, generated_public_rope=True,
+        )}
+
+    if late_fault:
+        with pytest.raises(RuntimeError, match="disagrees with scalar oracle"):
+            trained._controlled_report(output, trained.bounded_resource_policy(), run)
+        assert not list(tmp_path.iterdir())
+    else:
+        trained._controlled_report(output, trained.bounded_resource_policy(), run)
+        report = json.loads(output.read_bytes())
+        assert report["complete"] and report["exact_terminal_codes_checked"] == 640
+        assert report["public_rope_setup_bytes"] == trained.PUBLIC_ROPE_BYTES
+        assert report["max_abs_error_vs_float_projection_and_rope"] <= trained.GENERATED_ERROR_BUDGET
+        assert all(row["masked_reply_noise_bits"] > 0 for row in report["rows"])
+    assert sum(opened) == 640 and all(proc.poll() == 0 for _, proc in providers)
+
+
 def _independent_k_source_pin(path):
     config = (path.parent / "config.json").read_bytes()
     data = (
