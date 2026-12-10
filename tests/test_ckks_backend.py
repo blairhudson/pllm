@@ -539,6 +539,8 @@ def test_trained_continuation_refuses_before_checkpoint_io(monkeypatch, capsys):
 
     _trained_continuation_cli(monkeypatch, experiment)
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(8))
+    quote = Mock(side_effect=AssertionError("launch admission must precede packed quotation"))
+    monkeypatch.setattr(experiment, "quote_control", quote)
     roles = Mock(side_effect=AssertionError("checkpoint gate must precede role launch"))
     monkeypatch.setattr(experiment, "run_roles", roles)
     reader = Mock(wraps=experiment._locked_checkpoint_reader)
@@ -547,6 +549,52 @@ def test_trained_continuation_refuses_before_checkpoint_io(monkeypatch, capsys):
         experiment.main()
     reader.assert_not_called()
     roles.assert_not_called()
+    quote.assert_not_called()
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fault", ["pressure", "basis"])
+def test_trained_continuation_materializes_quote_under_scope(monkeypatch, capsys, fault):
+    from examples.benchmarks import openfhe_ckks_continuation as experiment
+    from pllm.runtime import host_swap
+    from pllm.runtime.benchmark_resources import ExecutionResourceScope
+
+    _trained_continuation_cli(monkeypatch, experiment)
+    active = None
+    pressure = "normal"
+    start_scope = ExecutionResourceScope.start
+    quote_control = experiment.quote_control
+
+    def start(scope):
+        nonlocal active
+        start_scope(scope)
+        active = scope
+
+    def materialize(bits):
+        nonlocal pressure
+        assert active is not None and not active.monitor_exited
+        quote = quote_control(bits)
+        if fault == "pressure":
+            pressure = "warning"
+        else:
+            quote["memory"]["payload_allowance_bytes"] += 1
+        return quote
+
+    monkeypatch.setattr(ExecutionResourceScope, "start", start)
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(10, pressure=pressure))
+    monkeypatch.setattr(experiment, "quote_control", Mock(side_effect=materialize))
+    monkeypatch.setattr(experiment, "_admit_fixture", Mock(side_effect=AssertionError("checkpoint staging")))
+    monkeypatch.setattr(experiment, "run_roles", Mock(side_effect=AssertionError("native role launch")))
+    with pytest.raises((RuntimeError, ValueError)) as refusal:
+        experiment.main()
+    if fault == "pressure":
+        assert "memory pressure refusal" in str(refusal.value.__cause__)
+    else:
+        assert "differs from its trained admission" in str(refusal.value)
+    experiment.quote_control.assert_called_once_with(43)
+    experiment._admit_fixture.assert_not_called()
+    experiment.run_roles.assert_not_called()
+    assert active.monitor_exited
     assert not capsys.readouterr().out
 
 
@@ -745,7 +793,7 @@ def test_trained_roles_use_scope_and_withhold_fixture_until_both_registered(monk
             os.fstat(fd)
 
 
-@pytest.mark.parametrize("fault", [None, "retirement", "final observation"])
+@pytest.mark.parametrize("fault", [None, "retirement", "serialization", "final observation"])
 def test_trained_continuation_publishes_after_scope_handoff(monkeypatch, capsys, fault):
     from examples.benchmarks import openfhe_ckks_continuation as experiment
     from pllm.runtime import host_swap
@@ -757,7 +805,15 @@ def test_trained_continuation_publishes_after_scope_handoff(monkeypatch, capsys,
     def measure(*args, resources, **kwargs):
         nonlocal active
         active = resources
-        return {"checked_terminal_slots": 1}
+        return {"checked_terminal_slots": float("nan") if fault == "serialization" else 1}
+
+    encode_report = experiment._encode_report
+
+    def encode(report):
+        assert not active.monitor_exited
+        assert not capsys.readouterr().out
+        events.append("serialize")
+        return encode_report(report)
 
     def snapshot():
         final_sample = active is not None and active.final_request == 3
@@ -777,18 +833,24 @@ def test_trained_continuation_publishes_after_scope_handoff(monkeypatch, capsys,
         monkeypatch.setattr(ExecutionResourceScope, name, wrapped)
 
     monkeypatch.setattr(experiment, "_measure_live_control", measure)
+    monkeypatch.setattr(experiment, "_encode_report", encode)
     monkeypatch.setattr(host_swap, "host_snapshot", snapshot)
     for name in ("_retire", "publication_eligible", "finish", "_success_handoff"):
         instrument(name)
     if fault is None:
         experiment.main()
-        assert events == ["_retire", "publication_eligible", "finish", "_success_handoff"]
+        assert events == ["_retire", "serialize", "publication_eligible", "finish", "_success_handoff"]
         assert active.finished and active.monitor_exited
         assert '"checked_terminal_slots": 1' in capsys.readouterr().out
     else:
-        with pytest.raises(RuntimeError, match="injected retirement failure|memory pressure refusal"):
+        with pytest.raises((RuntimeError, ValueError),
+                           match="injected retirement failure|memory pressure refusal|Out of range float"):
             experiment.main()
-        assert events == (["_retire"] if fault == "retirement" else ["_retire", "publication_eligible", "finish"])
+        assert events == {
+            "retirement": ["_retire"],
+            "serialization": ["_retire", "serialize"],
+            "final observation": ["_retire", "serialize", "publication_eligible", "finish"],
+        }[fault]
         assert not active.finished and active.monitor_exited
         assert not capsys.readouterr().out
 

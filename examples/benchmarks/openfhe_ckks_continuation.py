@@ -44,6 +44,8 @@ KEY_SPOOL_CACHE_ALLOWANCE = 64 << 20
 CONTINUATION_LAUNCH_FLOOR = 9_219_061_234
 GENERATED_PLAN_RSS_BYTES = 632_799_232
 GENERATED_LIVE_RSS_BYTES = 5_573_672_960
+# Analytic pre-margin subtotal for the frozen quote_control(43) profile.
+TRAINED_LIVE_RSS_BASIS = 5_903_887_144
 TRAINED_STAGING_ALLOWANCE = 32 << 20
 TRAINED_LIVE_SCRATCH_FLOOR = 3 << 30
 
@@ -441,7 +443,9 @@ def _admit_fixture(quote, checkpoint, resources):
 
 def _measure_checkpoint_plan(checkpoint, resources):
     start = perf_counter()
-    fixture, plan, expected, staging, ranges = _admit_fixture(quote_control(43), checkpoint, resources)
+    quote = quote_control(43)
+    resources.observe()
+    fixture, plan, expected, staging, ranges = _admit_fixture(quote, checkpoint, resources)
     return {
         "scope": "trained checkpoint and clear plan admission only; no native roles or encrypted parity",
         "fixture_bytes": len(fixture), "public_plan_bytes": len(plan),
@@ -457,8 +461,7 @@ def trained_continuation_quote(*, live):
     # process RSS for bounded reads, BF16 conversion, and tensor metadata.
     basis = GENERATED_PLAN_RSS_BYTES
     if live:
-        memory = quote_control(43)["memory"]
-        basis = max(GENERATED_LIVE_RSS_BYTES, memory["rss_basis_bytes"] + memory["payload_allowance_bytes"])
+        basis = max(GENERATED_LIVE_RSS_BYTES, TRAINED_LIVE_RSS_BASIS)
     quote = refresh_memory_quote(basis, TRAINED_STAGING_ALLOWANCE)
     # Charge the whole shard conservatively as possible file cache; no full
     # shard mapping enters the sliced loader's process allocations.
@@ -490,6 +493,10 @@ def _measure_live_control(probe, checkpoint, timeout, *, evaluator_threads, reso
     quote = quote_control(43)
     disk_floor = quote["key_spool"]["coefficient_bytes_on_disk"]
     if checkpoint is not None:
+        memory = quote["memory"]
+        if memory["rss_basis_bytes"] + memory["payload_allowance_bytes"] != TRAINED_LIVE_RSS_BASIS:
+            raise ValueError("materialized continuation quote differs from its trained admission basis")
+        resources.observe()
         # Include the temporary packed-plan copy and filesystem slack.
         disk_floor = max(disk_floor, TRAINED_LIVE_SCRATCH_FLOOR)
     if shutil.disk_usage(os.environ.get("TMPDIR", "/tmp")).free < disk_floor:
@@ -518,7 +525,11 @@ def _measure_live_control(probe, checkpoint, timeout, *, evaluator_threads, reso
     }
 
 
-def _supervise_trained(measure, *, live):
+def _encode_report(report):
+    return json.dumps(report, indent=2, allow_nan=False) + "\n"
+
+
+def _supervise_trained(measure, *, live, stage_report=None):
     from pllm.runtime.benchmark_resources import ExecutionResourceScope
 
     quote = trained_continuation_quote(live=live)
@@ -527,30 +538,35 @@ def _supervise_trained(measure, *, live):
     try:
         resources.start()
         report = measure(resources)
-        # Same success-only ordering as the ordinary runner. This CLI only
-        # publishes to stdout, so it needs no private file staging.
+        # Keep the exact stdout text private until final resource acceptance.
         resources.begin_terminal()
         entry.run(entry.records["retire"])
         report["resource_quote"] = quote
         report["resource_policy"] = resources.freeze_diagnostics()
-        report = resources._action(entry.records["result"], lambda: report)
+        staged = resources._action(
+            entry.records["result"], lambda: report if stage_report is None else stage_report(report),
+        )
         resources.publication_eligible()
         resources.finish()
         resources._success_handoff()
-        return report
+        return staged
     except BaseException as exc:
         entry.fail(exc)
         raise
 
 
-def live_control(probe, checkpoint, timeout, *, evaluator_threads=4):
-    if checkpoint is None:
-        return _measure_live_control(probe, checkpoint, timeout, evaluator_threads=evaluator_threads)
+def _trained_live_control(probe, checkpoint, timeout, *, evaluator_threads, stage_report=None):
     if evaluator_threads != 1:
         raise ValueError("trained continuation is priced only for one evaluator thread")
     return _supervise_trained(lambda resources: _measure_live_control(
         probe, checkpoint, timeout, evaluator_threads=evaluator_threads, resources=resources,
-    ), live=True)
+    ), live=True, stage_report=stage_report)
+
+
+def live_control(probe, checkpoint, timeout, *, evaluator_threads=4):
+    if checkpoint is None:
+        return _measure_live_control(probe, checkpoint, timeout, evaluator_threads=evaluator_threads)
+    return _trained_live_control(probe, checkpoint, timeout, evaluator_threads=evaluator_threads)
 
 
 def main():
@@ -566,14 +582,25 @@ def main():
     if args.checkpoint_plan_only:
         if args.checkpoint is None:
             parser.error("--checkpoint-plan-only requires --checkpoint")
-        report = _supervise_trained(lambda resources: _measure_checkpoint_plan(args.checkpoint, resources), live=False)
-        print(json.dumps(report, indent=2, allow_nan=False))
+        report = _supervise_trained(
+            lambda resources: _measure_checkpoint_plan(args.checkpoint, resources),
+            live=False, stage_report=_encode_report,
+        )
+        sys.stdout.write(report)
         return
     if args.quote_control is not None:
         print(json.dumps(quote_control(args.quote_control), indent=2, allow_nan=False))
         return
     if args.openfhe_probe is not None:
-        print(json.dumps(live_control(args.openfhe_probe.resolve(), args.checkpoint, args.timeout,
+        probe = args.openfhe_probe.resolve()
+        if args.checkpoint is not None:
+            report = _trained_live_control(
+                probe, args.checkpoint, args.timeout,
+                evaluator_threads=args.evaluator_threads, stage_report=_encode_report,
+            )
+            sys.stdout.write(report)
+            return
+        print(json.dumps(live_control(probe, None, args.timeout,
                                       evaluator_threads=args.evaluator_threads),
                          indent=2, allow_nan=False))
         return

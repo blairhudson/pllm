@@ -925,7 +925,10 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   cache allowance and 1 GiB host reserve: **9,550,766,866 B** available at
   live launch, above the existing generated launch floor. Require 3 GiB
   free scratch for the spool and plan copy. Only the 43-bit, one-evaluator-
-  thread trained slice is priced.
+  thread trained slice is priced. Launch admission uses the frozen scalar
+  basis. The launcher builds the packed quote under the active scope,
+  checks its subtotal against that basis, and samples resources again
+  before staging the checkpoint.
 
   Both quotes retain the shared `ExecutionResourceScope`, normal pressure,
   zero swap growth and the **8 GiB sampled aggregate RSS cap** from before
@@ -933,7 +936,9 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   reuses the refresh control's reserve for both staging and execution;
   it is remaining free-plus-inactive memory after resident processes, with
   growth, swap and pressure checked separately. Both roles are registered
-  before fixture delivery and success JSON follows custody handoff. These
+  before fixture delivery. The CLI serializes success JSON privately after
+  role retirement, then writes it only after the final observation and
+  custody handoff. These
   are estimates, not trained peaks. A trained run still requires a separate
   authorized exclusive slot. Recheck exact source/import,
   native/link identity, process inventory and scratch; reuse the pinned
