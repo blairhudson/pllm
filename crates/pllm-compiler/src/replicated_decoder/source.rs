@@ -394,6 +394,19 @@ impl Publisher {
     }
     #[cfg(feature = "lifecycle-test-support")]
     #[doc(hidden)]
+    pub fn test_maverick_prepare_fixture(selected: [u8; 32]) -> Result<Self, String> {
+        let host = RawHost::test_maverick_fixture(selected).map_err(|e| e.to_string())?;
+        Ok(Self::empty(None, Some(host)))
+    }
+    #[cfg(feature = "lifecycle-test-support")]
+    #[doc(hidden)]
+    pub fn test_maverick_tile(
+        &self, selected: [u8; 32], late_fault: bool,
+    ) -> Result<[[i64; 64]; 2], String> {
+        self.raw_host()?.test_maverick_tile(selected, late_fault).map_err(|e| e.to_string())
+    }
+    #[cfg(feature = "lifecycle-test-support")]
+    #[doc(hidden)]
     pub fn test_hold_reader(&mut self) -> Result<(), String> {
         if self.lifecycle_reader.is_some() { return Err("raw reader already held".into()); }
         let reader = self.raw_host()?.claim_reader().map_err(|e| e.to_string())?;

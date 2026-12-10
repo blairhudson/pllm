@@ -81,6 +81,29 @@ impl PairCodes<'_> {
     }
 }
 
+#[cfg(any(test, feature = "lifecycle-test-support"))]
+pub(in super::super) fn identity_codes<'a>(
+    indices: &'a [u32; SECONDARY_LENGTH],
+    ones: &'a [u32; SECONDARY_LENGTH],
+) -> PairCodes<'a> {
+    let code = |dimension| {
+        let len = dimension * pllm_core::maverick_batch::REPEAT;
+        CodeDescription {
+            field: FIELD,
+            dimension,
+            first_permutation: &indices[..len],
+            second_permutation: &indices[..len],
+            first_scale: &ones[..len],
+            second_scale: &ones[..len],
+        }
+    };
+    PairCodes {
+        privacy: [code(DIMENSION); BATCH_SIZE],
+        primary: code(DIMENSION),
+        secondary: code(SECONDARY_DIMENSION),
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(in super::super) struct PairBinding {
     pub(in super::super) tile: TilePin,

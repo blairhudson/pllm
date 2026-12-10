@@ -1,0 +1,179 @@
+"""Opt-in generated D31 source-to-tile control.
+
+From the checkout with a lifecycle-test-support install, run
+``python -B -m benchmarks.research.maverick_supervised_tile --approval HEX``.
+Select the generated approval explicitly (32 repetitions of byte 0x02).
+"""
+
+from __future__ import annotations
+
+import argparse
+from hashlib import sha256
+import json
+import subprocess
+import sys
+
+from .maverick_numeric_encoding_oracle import decode_bf16, q8_i64
+
+
+_MODULE = "benchmarks.research.maverick_supervised_tile"
+_DOT_COUNT = 128
+_TIMEOUT = 600
+
+
+def _approval(text):
+    if not isinstance(text, str) or len(text) != 64:
+        raise ValueError("select a nonzero 32-byte fixture approval in hex")
+    pin = bytes.fromhex(text)
+    if len(pin) != 32 or not any(pin):
+        raise ValueError("select a nonzero 32-byte fixture approval in hex")
+    return pin
+
+
+def _expected_dots():
+    # Fixture generator repeats these BF16 words across the original 64×64 Q.
+    words = (0x3F80, 0x4000, 0x4080, 0x4100, 0x3F00, 0x3E80)
+    codes = tuple(q8_i64(decode_bf16(word).value) for word in words)
+    inputs = ((-3, -2, -1, 0, 1, 2, 3), (-2, 1, -3, 0, 3, -1, 2))
+    result = tuple(
+        sum(codes[(row * 64 + column) % len(codes)] * pattern[column % len(pattern)]
+            for column in range(64))
+        for pattern in inputs for row in range(64)
+    )
+    if any(not -(1 << 127) <= dot < (1 << 127) for dot in result):
+        raise ValueError("independent dot exceeds i128")
+    return result
+
+
+def _admit_inventory(holder, native):
+    inventory = tuple(native._test_raw_inventory(file) for file in range(3))
+    if not all(0 < size <= 1 << 20 and len(digest) == 32 and 0 < count <= 64
+               for size, digest, count in inventory):
+        raise ValueError("unexpected generated inventory")
+    if len({count for _, _, count in inventory}) != 1:
+        raise ValueError("inconsistent generated descriptor count")
+    if native._raw_disk_bytes != sum(size for size, _, _ in inventory):
+        raise ValueError("generated disk quote differs from inventory")
+    holder._admit_disk_inflight()
+    return inventory
+
+
+def _verify(holder, native, inventory, approval, late_fault):
+    for file, (size, expected, _) in enumerate(inventory):
+        digest = sha256()
+        for offset in range(0, size, 17):
+            chunk = native._test_raw_chunk(file, offset)
+            if type(chunk) is not bytes or len(chunk) != min(17, size - offset):
+                raise ValueError("unexpected generated chunk")
+            digest.update(chunk)
+            holder.append(file, offset, chunk)
+        if digest.digest() != expected:
+            raise ValueError("generated file identity differs")
+    holder.finish()
+    if tuple(native._test_raw_inventory(file) for file in range(3)) != inventory:
+        raise ValueError("sealed inventory differs")
+    dots = native._test_maverick_tile(approval, late_fault)
+    if type(dots) is not list or any(type(dot) is not int for dot in dots):
+        raise ValueError("invalid generated dots")
+    if tuple(dots) != _expected_dots():
+        raise ValueError("generated tile differs from independent integer oracle")
+
+
+def _run_worker(approval, late_fault):
+    from pllm import _native
+    from pllm.deployment.resources import reserve_cleanup_slot
+    from pllm.runtime.replicated_source import _RawPublisherOwner
+
+    return _run_owned_worker(
+        approval, late_fault, _native.ReplicatedPublisher, reserve_cleanup_slot, _RawPublisherOwner,
+    )
+
+
+def _run_owned_worker(approval, late_fault, publisher, reserve_cleanup_slot, make_holder):
+    slot = reserve_cleanup_slot()
+    try:
+        holder = make_holder(slot)
+    except BaseException:
+        slot.drain()
+        raise
+    try:
+        try:
+            native = publisher._test_maverick_prepare_fixture(approval)
+            holder._retain(native)
+            inventory = _admit_inventory(holder, native)
+        finally:
+            holder._end_operation()
+        _verify(holder, native, inventory, approval, late_fault)
+    except BaseException as error:
+        holder._close_preserving(error)
+        raise
+    holder.close()
+    snapshot = native._test_raw_snapshot()
+    if not slot.closed or tuple(snapshot) != (5, 0, 0, 0, 0, 0, 0, 1, 0, 0):
+        raise ValueError("source owner retirement unproven")
+    return {"approval": approval.hex(), "verified_dots": _DOT_COUNT, "source_retired": True}
+
+
+def _resource_scope():
+    from pllm._benchmark_contract import RESOURCE_AVAILABILITY
+    from pllm.metrics import BenchmarkResourcePolicy
+    from pllm.runtime.benchmark_resources import ExecutionResourceScope
+
+    return ExecutionResourceScope(BenchmarkResourcePolicy(
+        launch_available_bytes=24 << 30, ongoing_available_bytes=16 << 30,
+        aggregate_rss_bytes=8 << 30, allowed_swap_growth_bytes=0,
+        interval_seconds=0.1,
+        availability_identity=RESOURCE_AVAILABILITY,
+    ))
+
+
+def run(approval, *, late_fault=False):
+    """Return the report only after the exact source and supervisor retire."""
+    pin = _approval(approval)
+    if type(late_fault) is not bool:
+        raise ValueError("invalid generated fault flag")
+    scope = _resource_scope()
+    scope._claim_entry()
+    try:
+        scope.start()
+        worker = scope.launch(
+            subprocess.Popen, [sys.executable, "-B", "-m", _MODULE, "--worker"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        request = json.dumps([pin.hex(), late_fault]).encode()
+        stdout, stderr = scope.communicate(worker, request, timeout=_TIMEOUT)
+        expected = {"approval": pin.hex(), "verified_dots": _DOT_COUNT, "source_retired": True}
+        if worker.returncode != 0 or stderr or len(stdout) > 256:
+            raise ValueError("generated tile worker failed; retirement or verification unproven")
+        if late_fault or stdout != json.dumps(expected).encode() + b"\n":
+            raise ValueError("generated tile worker did not prove verification and retirement")
+        scope.begin_terminal()
+        scope._scopefull.run(scope._scopefull.records["retire"])
+        diagnostics = scope.freeze_diagnostics()
+        scope.finish()
+        scope._success_handoff()
+    except BaseException as error:
+        scope._root_primary(error, "generated_tile")
+        scope.terminal_error = error
+        scope._scopefull.fail(error, delivering_original=True, outward=error)
+        raise
+    return {"control": "generated-d31-bf16-first-tile", **expected, "resources": diagnostics}
+
+
+def main():
+    if sys.argv[1:] == ["--worker"]:
+        # Scope sends input only after process adoption and launch observation.
+        approval, late_fault = json.loads(sys.stdin.buffer.read(128))
+        if type(late_fault) is not bool:
+            raise ValueError("invalid generated fault flag")
+        print(json.dumps(_run_worker(_approval(approval), late_fault)))
+        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--approval", required=True)
+    parser.add_argument("--late-fault", action="store_true")
+    args = parser.parse_args()
+    print(json.dumps(run(args.approval, late_fault=args.late_fault)))
+
+
+if __name__ == "__main__":
+    main()

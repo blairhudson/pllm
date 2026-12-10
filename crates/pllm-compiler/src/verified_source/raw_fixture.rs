@@ -166,6 +166,11 @@ fn emit_index(out:&mut Cursor<&mut [u8]>, tensors:&[Tensor]) -> std::io::Result<
 }
 
 pub(super) const CONFIG: &[u8]=br#"{"model_type":"qwen2","hidden_size":2,"intermediate_size":2,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"vocab_size":3,"max_position_embeddings":16,"rms_norm_eps":0.000001,"hidden_act":"silu","tie_word_embeddings":false,"attention_bias":false,"rope_theta":10000.0}"#;
+
+#[cfg(feature = "lifecycle-test-support")]
+const TILE_CONFIG: &[u8] = br#"{"model_type":"qwen2","hidden_size":64,"intermediate_size":64,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"vocab_size":3,"max_position_embeddings":16,"rms_norm_eps":0.000001,"hidden_act":"silu","tie_word_embeddings":false,"attention_bias":false,"rope_theta":10000.0}"#;
+
+const APPROVED_LOCK: [u8; 32] = [2; 32];
 // Exact canonical output of the former serializer. No pre-owner Value/String/
 // Vec factory. The equivalence regression below includes the imported protocol.
 const EXPERIMENT:&[u8]=br#"{"budget":{"max_input_tokens":4,"max_new_tokens":2,"requests":1},"deployment":{"kind":"local","root":"."},"name":"raw-host-synthetic","pipeline":{"components":{"linear":{"component":"pllm/puma-three-party-decoder/v1","params":{"max_abs_activation":1,"range_policy":"checked","storage":"compact","weights":"public"}}},"model":{"source":"synthetic-original"}},"schema":"pllm.experiment.v1"}"#;
@@ -191,8 +196,20 @@ impl Fixture {
         Self::try_positive(config, _export).unwrap()
     }
     pub(super) fn try_positive(config: &[u8], _export: bool) -> Result<Self, Error> {
-        let seed=SourceHeaderEntry::begin_raw_entry(experiment(),config,4,2,[1;32],[2;32],[3;32])?;
+        let seed=SourceHeaderEntry::begin_raw_entry(experiment(),config,4,2,[1;32],APPROVED_LOCK,[3;32])?;
         Self::from_seed(seed,_export)
+    }
+    #[cfg(feature = "lifecycle-test-support")]
+    pub(super) fn tile_pending(selected: [u8; 32]) -> Result<RawPending, Error> {
+        if selected != APPROVED_LOCK {
+            return Err(Error::Binding);
+        }
+        Self::try_positive(TILE_CONFIG, false)?
+            .into_collector()?.into_fixture_raw_host(selected)
+    }
+    #[cfg(feature = "lifecycle-test-support")]
+    pub(super) fn is_tile_fixture(&self) -> bool {
+        self.files.first().is_some_and(|(_, bytes)| bytes == TILE_CONFIG)
     }
     fn from_seed(mut seed:SourceHeaderEntry,_export:bool) -> Result<Self,Error> {
         let quote=GenerationQuote::admit(&mut seed)?;
@@ -246,6 +263,9 @@ impl Fixture {
     // Generation reserves ONE view construction for the consuming handoff,
     // not arbitrary repeated borrowed calls. Test callers must fund extra use.
     pub(super) fn with_expected<T>(&self,f:impl FnOnce(HostRawExpectations<'_>)->T) -> Result<T,Error> {
+        self.with_selected_expected(APPROVED_LOCK, f)
+    }
+    fn with_selected_expected<T>(&self,selected:[u8;32],f:impl FnOnce(HostRawExpectations<'_>)->T) -> Result<T,Error> {
         // This bounded source buffer is prepaid by GenerationQuote. The actual
         // startup owner independently admits its read/parser/inventory overlap.
         // No unvalidated tuple can mint the opaque selected record.
@@ -257,7 +277,7 @@ impl Fixture {
                 out.write_all(b"\"")
             }
             out.write_all(br#"{"version":1,"approved_lock_digest":"#)?;
-            digest(out,&[2;32])?;
+            digest(out,&APPROVED_LOCK)?;
             out.write_all(br#","config_sha256":"#)?;
             digest(out,self.hashes.first().ok_or_else(||std::io::Error::other("missing config"))?)?;
             out.write_all(br#","semantic_digest":"#)?; digest(out,&self.semantic)?;
@@ -289,14 +309,14 @@ impl Fixture {
         drop(bytes);
         let guard=startup.lock().map_err(|_|Error::Binding)?;
         let mut result=None;
-        guard.with_expected([2;32],|expected| {
+        guard.with_expected(selected,|expected| {
             result=Some(f(expected.ok_or_else(||"fixture selection absent".to_owned())?));
             Ok(())
         }).map_err(|_|Error::Binding)?;
         result.ok_or(Error::Binding)
     }
     pub(super) fn header_result(self) -> Result<RawPending,Error> {
-        self.into_collector()?.into_fixture_raw_host()
+        self.into_collector()?.into_fixture_raw_host(APPROVED_LOCK)
     }
     pub(super) fn into_collector(mut self) -> Result<SourceCollector<Self>,Error> {
         // Complete every fallible metadata check while self still owns cover.
@@ -362,11 +382,11 @@ impl Drop for Fixture {
 }
 
 impl SourceCollector<Fixture> {
-    fn into_fixture_raw_host(mut self) -> Result<RawPending,Error> {
+    fn into_fixture_raw_host(mut self, selected: [u8; 32]) -> Result<RawPending,Error> {
         // Provision while the generated payload AND original charges are in
         // this payload-first collector. On error it destroys payload first.
         let fixture=self.payload.as_ref().ok_or(Error::Binding)?;
-        fixture.with_expected(|e|self.header.prepare_raw_host(e))??;
+        fixture.with_selected_expected(selected,|e|self.header.prepare_raw_host(e))??;
         // Retire the intact-header probe while generated payload and actual
         // covering guards still belong to this whole payload-first collector.
         self.header.check_original_preparation()?;

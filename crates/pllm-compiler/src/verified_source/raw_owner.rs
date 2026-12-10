@@ -1053,6 +1053,42 @@ impl RawHost {
     }
 
     #[cfg(feature = "lifecycle-test-support")]
+    pub(in crate::replicated_decoder) fn test_maverick_fixture(selected: [u8; 32]) -> Result<Self, Error> {
+        Self::prepare(raw_fixture::Fixture::tile_pending(selected)?)
+    }
+
+    #[cfg(feature = "lifecycle-test-support")]
+    pub(in crate::replicated_decoder) fn test_maverick_tile(
+        &self, selected: [u8; 32], late_fault: bool,
+    ) -> Result<[[i64; 64]; 2], Error> {
+        let reader = self.claim_reader()?;
+        let operation = {
+            let inspection = reader.inspect_idle()?;
+            let parts = inspection.parts();
+            if parts.physical.inventory.approved_lock() != selected
+                || !parts.companion.fixture.as_ref().is_some_and(raw_fixture::Fixture::is_tile_fixture)
+            {
+                return Err(Error::Binding);
+            }
+            let operations = &parts.final_custody.original.plan().prefill.operations;
+            let work = mul(operations.len(), NAME + 64)?;
+            prepay_reader_bootstrap(&parts, u64::try_from(work).map_err(|_| Error::Bounds)?)?;
+            // Fixed identity of the one generated fixture; not a model adapter.
+            operations.iter().position(|op| {
+                op.operator == pllm_models::ModelOperator::Linear
+                    && op.attributes.get("weight").and_then(|name| name.as_str())
+                        == Some("model.layers.0.self_attn.q_proj.weight")
+            }).ok_or(Error::Binding)?
+        };
+        maverick_source_catalog::tile_pair::projection::bf16_projection::qualify_generated_tile(
+            &reader, selected, operation, late_fault,
+        ).map_err(|error| match error {
+            maverick_source_catalog::tile_pair::PairError::Source(error) => error,
+            _ => Error::Binding,
+        })
+    }
+
+    #[cfg(feature = "lifecycle-test-support")]
     pub(in crate::replicated_decoder) fn test_snapshot(&self) -> Result<[usize; 10], Error> {
         let inspection=self.root.observe_host()?;
         let (used, collection, reader, files, descriptors) = match inspection.optional_parts() {

@@ -45,10 +45,12 @@ impl Bf16ProjectionOutput<'_, '_, '_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "lifecycle-test-support"))]
 #[derive(Clone, Copy)]
 enum LateFault {
+    #[cfg(test)]
     Reply(ReplyFault),
+    #[cfg(test)]
     LostReceipt,
     Cancel,
 }
@@ -87,7 +89,7 @@ pub(in super::super::super) fn qualify_bf16_prefill_tile<'r>(
         pins,
         codes,
         cancelled,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "lifecycle-test-support"))]
         None,
     )
 }
@@ -100,7 +102,7 @@ fn run_bf16_prefill_tile<'r>(
     pins: CodePins,
     codes: PairCodes<'_>,
     cancelled: &AtomicBool,
-    #[cfg(test)] fault: Option<LateFault>,
+    #[cfg(any(test, feature = "lifecycle-test-support"))] fault: Option<LateFault>,
 ) -> Result<Bf16TileProbe<'r>, PairError> {
     check_cancelled(cancelled)?;
     reader.prepay_bootstrap(CODE_PIN_WORK)?;
@@ -175,7 +177,7 @@ fn run_bf16_prefill_tile<'r>(
         )?;
         lift_pair(&accepted, algebra, session, 0, [&bounds[0], &bounds[1]])?
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "lifecycle-test-support"))]
     if matches!(fault, Some(LateFault::Cancel)) {
         cancelled.store(true, Ordering::Release);
     }
@@ -189,6 +191,40 @@ fn run_bf16_prefill_tile<'r>(
         _source: source,
         _charge: charge,
     })
+}
+
+#[cfg(feature = "lifecycle-test-support")]
+pub(in crate::replicated_decoder::program::source_entry::ingress::raw_owner) fn qualify_generated_tile(
+    reader: &RawReader,
+    lock: [u8; 32],
+    operation: usize,
+    cancel_before_release: bool,
+) -> Result<PairDots, PairError> {
+    let _controls = {
+        let inspection = reader.inspect_idle()?;
+        admit_reader(
+            &inspection.parts(),
+            4 * size_of::<[u32; SECONDARY_LENGTH]>() + 4 * size_of::<PairDots>(),
+            4 * SECONDARY_LENGTH as u64 + CODE_PIN_WORK,
+        )?
+    };
+    let permutation = std::array::from_fn(|index| index as u32);
+    let ones = [1; SECONDARY_LENGTH];
+    let codes = identity_codes(&permutation, &ones);
+    let pins = codes.pins()?;
+    let origin = Bf16Projection::bind(reader, lock, RawGraph::Prefill, operation)?.tile_pin(0)?;
+    let cancelled = AtomicBool::new(false);
+    let probe = run_bf16_prefill_tile(
+        reader,
+        lock,
+        operation,
+        origin,
+        pins,
+        codes,
+        &cancelled,
+        cancel_before_release.then_some(LateFault::Cancel),
+    )?;
+    Ok(*probe.dots())
 }
 
 impl<'p, 'r, 'n, 'i> Bf16ProjectionRequest<'p, 'r, 'n, 'i> {

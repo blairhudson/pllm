@@ -123,6 +123,22 @@ impl NativePublisher {
         Ok(Self { owner: Some(owner), pid: std::process::id() })
     }
     #[cfg(feature = "lifecycle-test-support")]
+    #[staticmethod]
+    fn _test_maverick_prepare_fixture(py: Python<'_>, approval: &Bound<'_, PyBytes>) -> PyResult<Self> {
+        let selected = pin(approval.as_bytes())?;
+        let owner = py.detach(|| Publisher::test_maverick_prepare_fixture(selected)).map_err(error)?;
+        Ok(Self { owner: Some(owner), pid: std::process::id() })
+    }
+    #[cfg(feature = "lifecycle-test-support")]
+    fn _test_maverick_tile(
+        &self, py: Python<'_>, approval: &Bound<'_, PyBytes>, late_fault: bool,
+    ) -> PyResult<Vec<i64>> {
+        let selected = pin(approval.as_bytes())?;
+        let owner = self.raw_owner()?;
+        let dots = py.detach(|| owner.test_maverick_tile(selected, late_fault)).map_err(error)?;
+        Ok(dots.into_iter().flatten().collect())
+    }
+    #[cfg(feature = "lifecycle-test-support")]
     fn _test_hold_reader(&mut self) -> PyResult<()> {
         self.raw_owner()?;
         self.owner.as_mut().ok_or_else(|| error("publisher retired"))?

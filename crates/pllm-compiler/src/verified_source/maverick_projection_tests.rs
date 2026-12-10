@@ -6,6 +6,7 @@ use super::super::super::super::{
 use super::super::super::tests::{d32_fixture, oracle_bf16, oracle_q8, seal_fixture, Host};
 use super::super::super::TILE_WORK;
 use super::super::super::{join_layer, MAX_PROGRAM_BYTES};
+pub(super) use super::super::identity_codes;
 use super::*;
 
 const BANDS: usize = SIDE / DIMENSION;
@@ -250,28 +251,6 @@ pub(super) fn accepted_norm(host: &Host) -> RawFirstNormActivation {
         .unwrap()
         .first_bf16_norm()
         .unwrap()
-}
-
-pub(super) fn identity_codes<'a>(
-    indices: &'a [u32; SECONDARY_LENGTH],
-    ones: &'a [u32; SECONDARY_LENGTH],
-) -> PairCodes<'a> {
-    let code = |dimension| {
-        let len = dimension * pllm_core::maverick_batch::REPEAT;
-        CodeDescription {
-            field: FIELD,
-            dimension,
-            first_permutation: &indices[..len],
-            second_permutation: &indices[..len],
-            first_scale: &ones[..len],
-            second_scale: &ones[..len],
-        }
-    };
-    PairCodes {
-        privacy: [code(DIMENSION); 2],
-        primary: code(DIMENSION),
-        secondary: code(SECONDARY_DIMENSION),
-    }
 }
 
 pub(super) fn used(host: &RawHost) -> usize {
