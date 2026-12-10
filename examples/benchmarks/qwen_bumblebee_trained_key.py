@@ -368,17 +368,20 @@ def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None,
     }
 
 
-def _header(kind, phase, position):
-    return {
+def _header(kind, phase, position, limb=None):
+    header = {
         "kind": kind, "phase": phase, "positions": [position],
         "input_shape": [1, WIDTH], "key_shape": list(KEY_SHAPE),
         "layout": "head_major_contiguous_coefficients", "first_coefficient": 0, "channels": CHANNELS,
     }
+    if limb is not None:
+        header["limb"] = limb.operation()
+    return header
 
 
-def _payload(frame_bytes, kind, phase, position, size):
+def _payload(frame_bytes, kind, phase, position, size, limb=None):
     frame = decode_frame(frame_bytes, max_header=linear.SHARE_HEADER_LIMIT, max_payload=size)
-    if (not linear._matches_generated_header(frame.header, _header(kind, phase, position))
+    if (not linear._matches_generated_header(frame.header, _header(kind, phase, position, limb))
             or len(frame.payload) != size):
         raise ValueError("coefficient K frame disagrees with the expected phase, position or layout")
     return frame.payload
@@ -464,9 +467,10 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, 
             seal.GaloisKeys(), context, _receive(connection, coefficient.GALOIS_BYTES),
             directory / "galois", coefficient.GALOIS_BYTES,
         )
-        for row, (phase, position) in enumerate(schedule):
+        limbs = raw_plan.limbs() if getattr(raw_plan, "codebook", None) is not None else (None,) * len(schedule)
+        for row, ((phase, position), limb) in enumerate(zip(schedule, limbs, strict=True)):
             request = _receive(connection, PREFIX.size + linear.SHARE_HEADER_LIMIT + coefficient.CIPHERTEXT_BYTES)
-            query = _payload(request, "coefficient_query", phase, position, coefficient.CIPHERTEXT_BYTES)
+            query = _payload(request, "coefficient_query", phase, position, coefficient.CIPHERTEXT_BYTES, limb)
             if raw_plan is None:
                 rotation = (public_plans[row][0] if public_rope else
                             linear._generated_rotation(weights.values, weights.scales, (position,))[0])
@@ -476,14 +480,16 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, 
             response = coefficient.save_frame(packed, directory / "reply", coefficient.CIPHERTEXT_BYTES)
             if pack_owned is not None:
                 del packed
-            _send(connection, encode_frame(_header("masked_coefficient_reply", phase, position), response))
+            _send(connection, encode_frame(_header("masked_coefficient_reply", phase, position, limb), response))
             if raw_plan is None:
                 share = linear._rotate_codes(share, *rotation)
             rotated = _key_layout(share.astype(linear.SHARE_DTYPE))
             if consume is None:
                 _send(terminal, encode_frame(_header("rotated_provider_key", phase, position), rotated.tobytes()))
-            else:
+            elif limb is None:
                 consume(phase, position, rotated)
+            else:
+                consume(phase, position, rotated, limb)
 
 
 def _biased_plan(weights, bias, activation_scale, position, *, public_plan=None):
@@ -651,18 +657,26 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
     if owned and not callable(getattr(coefficient.packing, "pack_lwes_owned", None)):
         raise RuntimeError("owned packing requires the shared pack_lwes_owned API")
     raw_dot = generated_raw_plan is not None
+    codebook = getattr(generated_raw_plan, "codebook", None)
     raw_scale = float(generated_raw_plan.input_scale) if raw_dot else None
     if raw_dot and (generated_sinks is None or generated_public_rope or schedule != SCHEDULE[-1:]
                     or normalized.shape != (1, WIDTH)
                     or not math.isfinite(raw_scale) or raw_scale <= 0
-                    or np.any(np.abs(normalized.astype(np.float64)) > 127 * raw_scale)):
+                     or (codebook is None and np.any(np.abs(normalized.astype(np.float64)) > 127 * raw_scale))):
         raise ValueError("invalid generated raw dot projection")
     if generated_sinks is not None and (not owned or (not raw_dot and schedule != SCHEDULE) or resources is not None):
         raise ValueError("generated K consumers require the full owned in-process control")
     if generated_public_rope and not owned:
         raise ValueError("generated public RoPE requires owned packing")
 
-    activation = quantize_activation_per_row(normalized, bits=8, scales=raw_scale)
+    activation = None if codebook is not None else quantize_activation_per_row(normalized, bits=8, scales=raw_scale)
+    limbs = (None,) * len(schedule)
+    if codebook is not None:
+        input_rows = codebook.encode(normalized)
+        limbs = generated_raw_plan.limbs()
+        schedule = schedule * len(limbs)
+    else:
+        input_rows = activation.values
     weights = quantize_weight_per_row(fp_weights, bits=8)
     if raw_dot:
         generated_raw_plan.validate_weights(weights)
@@ -725,18 +739,19 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
                 _send(connection, setup, resources)
             _send(connection, parameter_frame, resources)
             _send(connection, galois_frame, resources)
-            for row, (phase, position) in enumerate(schedule):
+            for row, ((phase, position), limb) in enumerate(zip(schedule, limbs, strict=True)):
                 if resources is not None:
                     resources.check()
                 started = perf_counter()
                 query = seal.Ciphertext()
-                encryptor.encrypt_symmetric(coefficient._polynomial(seal, activation.values[row]), query)
+                encryptor.encrypt_symmetric(coefficient._polynomial(seal, input_rows[row]), query)
                 payload = coefficient.save_frame(query, directory / "query", coefficient.CIPHERTEXT_BYTES)
-                request = encode_frame(_header("coefficient_query", phase, position), payload)
+                request = encode_frame(_header("coefficient_query", phase, position, limb), payload)
                 _send(connection, request, resources)
                 reply = _receive(connection, PREFIX.size + linear.SHARE_HEADER_LIMIT + coefficient.CIPHERTEXT_BYTES,
                                  resources)
-                reply_payload = _payload(reply, "masked_coefficient_reply", phase, position, coefficient.CIPHERTEXT_BYTES)
+                reply_payload = _payload(reply, "masked_coefficient_reply", phase, position,
+                                         coefficient.CIPHERTEXT_BYTES, limb)
                 client_share, noise = coefficient._decrypt_coefficients(
                     reply_payload, seal, local, decryptor, directory, CHANNELS,
                 )
@@ -750,8 +765,10 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
                     raw = _payload(frame, "rotated_provider_key", phase, position, SHARE_BYTES)
                     shares.append((rotated, np.frombuffer(raw, dtype=linear.SHARE_DTYPE).reshape(rotated.shape)))
                     terminal_bytes = len(frame)
-                else:
+                elif limb is None:
                     consume_client(phase, position, rotated)
+                else:
+                    consume_client(phase, position, rotated, limb)
                 records.append({
                     "phase": phase, "position": position, "masked_reply_noise_bits": noise,
                     **({} if raw_dot else {"rotation_fraction_bits": bits, "signed_code_bound_with_bias": bound}),

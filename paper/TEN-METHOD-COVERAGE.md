@@ -1111,11 +1111,35 @@ limbs can reuse evaluator scratch and retain a single extra 1 KiB ring64
 row per role; RSS/SEAL-pool peaks and elapsed time need measurement.
 Require positive invariant noise on every reply independently.
 
-First freeze a generated comparison: boundary/tie/range and canonical limb
-tests, one successful decode row compared to independent signed integer and
-FP64 oracles, and one final-lane or swapped-high-limb refusal after the low
-limb, with endpoints burned and no terminal row. The next checkpoint gate
-after generated qualification is an independently authorized CPU-only
+The generated implementation binds a 32-byte limb operation digest in each
+BFV query and reply (+39 B per frame). The decode quote with actual headers
+is 5,207,485 B BFV / 234,368 B inner lift for fixed INT8, and
+5,478,254 B BFV / 468,736 B inner lift for radix-255. The latter adds one
+896-byte client activation digit row and one 1,024-byte retained lifted-dot
+row per role. These are explicit array sizes over the one-limb path;
+transient NumPy arrays, ciphertext/padded-frame scratch, provisioning, peer
+envelopes, handshake/readiness, socket buffers and SEAL pools are outside
+the workspace delta. The five-row radix-255 traffic calculation with these
+headers is 7,644,422 B BFV / 2,343,680 B inner lift; the generated implementation
+admits only the decode row.
+
+Lightweight tests cover endpoint, ties-to-even, domain and frame binding,
+128 signed codes and FP64 screens for each profile with stub lift endpoints,
+and high-limb faults. Final-high-lane failure spends all 256 pairs; swapped
+high binding is refused after spending the 128 low pairs, before taking
+any high endpoints. Both keep the four prior KV rows inaccessible and
+produce no terminal row. Four native opt-in arms (fixed INT8, radix-255,
+final-high-lane fault, swapped-high fault) are defined but unrun:
+
+```sh
+env PLLM_TEST_BUMBLEBEE_PUBLIC_CODEBOOK=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$PYTHON" -E -s -m pytest -v -x -o pythonpath= \
+  tests/test_qwen_bumblebee_trained_key.py::test_live_generated_public_codebook_rope
+```
+
+The next checkpoint gate after generated qualification is an independently authorized CPU-only
 comparison on the existing pinned source, using unchanged live admission.
 Neither the INT8 adequacy of wide RoPE nor two-limb trained accuracy has been
 measured; trained BFV stays gated pending that comparison.

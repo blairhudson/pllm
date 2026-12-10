@@ -1402,14 +1402,18 @@ def _wide_oracles(recovered, binding, x, weights, bias, quantized):
     import math
     from examples.benchmarks.qwen_bumblebee_clear_diagnostic import SCREENS
 
-    source = [int(v * 64) for v in x[0]]
+    source = [round(Fraction(float(v)) / binding.input_scale) for v in x[0]]
     dots = [sum(a * int(w) for a, w in zip(source, row, strict=True)) for row in quantized.values]
     np.testing.assert_array_equal(dots, quantized.values.astype(np.int64) @ source)
-    units = [Fraction(float(s)) / 64 for s in quantized.scales]
+    units = [Fraction(float(s)) * binding.input_scale for s in quantized.scales]
     biased = [d + round(Fraction(float(b)) / u) for d, b, u in zip(dots, bias, units, strict=True)]
     fp = [math.fsum(float(a) * float(w) for a, w in zip(x[0], row, strict=True)) + float(b)
           for row, b in zip(weights, bias, strict=True)]
-    integer, real = [], []
+    q8_scale = float(np.max(np.abs(x))) / 127 or 1
+    q8 = [round(float(v) / q8_scale) for v in x[0]]
+    q8_projection = [(sum(a * int(w) for a, w in zip(q8, row, strict=True)) * q8_scale * float(scale)
+                      + float(b)) for row, scale, b in zip(quantized.values, quantized.scales, bias, strict=True)]
+    integer, real, comparator = [], [], []
     for i in range(trained.CHANNELS):
         lane = i % 64
         j = i - lane + ((lane + 32) % 64)
@@ -1418,12 +1422,16 @@ def _wide_oracles(recovered, binding, x, weights, bias, quantized):
         integer.append(round(c * float(units[i] / binding.target_scale)) * biased[i]
                        + round(s * float(units[j] / binding.target_scale)) * biased[j])
         real.append(c * fp[i] + s * fp[j])
+        comparator.append(c * q8_projection[i] + s * q8_projection[j])
     np.testing.assert_array_equal(recovered.ravel(), integer)
-    # This fixture lies on the public input/weight codebooks, so the high-precision
-    # Q8 reference with original bias and FP64 rotation has zero quantization error.
     error = recovered.ravel() * float(binding.target_scale) - np.array(real)
     ref_rms = np.linalg.norm(real) / np.sqrt(len(real))
-    assert np.linalg.norm(error) / np.sqrt(len(error)) / ref_rms <= SCREENS["nrmse_delta"]
+    if ref_rms == 0:
+        np.testing.assert_array_equal(recovered, 0)
+        return
+    nrmse = np.linalg.norm(error) / np.linalg.norm(real)
+    assert nrmse <= SCREENS["nrmse"]
+    assert nrmse <= np.linalg.norm(np.subtract(comparator, real)) / np.linalg.norm(real) + SCREENS["nrmse_delta"]
     assert np.max(np.abs(error)) / ref_rms <= SCREENS["max_over_reference_rms"]
 
 
@@ -1468,8 +1476,77 @@ def test_generated_wide_rope_cache_lifecycle(monkeypatch, late_fault):
     _check_generated_bfv_join(None, monkeypatch, late_fault, projected_query=False, wide_rope=True, stub=True)
 
 
+CODEBOOK_CASES = [
+    pytest.param("int8", False, id="fixed-int8"),
+    pytest.param("radix255", False, id="radix255"),
+    pytest.param("radix255", True, id="radix255-final-high-lane"),
+    pytest.param("radix255", "swapped", id="radix255-swapped-high"),
+]
+
+
+def test_generated_codebook_boundaries_and_wire():
+    from examples.benchmarks.qwen_bumblebee_clear_diagnostic import DOMAIN_SLACK
+
+    wide, x, _, bias, weights = _wide_fixture()
+    gamma = np.ones(trained.WIDTH, dtype=np.float32)
+    for profile, maximum, scale in (("int8", 127, Fraction(1, 4)), ("radix255", 32512, Fraction(1, 1024))):
+        book = wide.codebook(profile, gamma)
+        assert book.scale == scale
+        x.fill(0)
+        x[0, :8] = float(scale) * np.array([-256, -128, -127, -.5, .5, 1.5, 127, 256])
+        if profile == "int8":
+            x[0, [0, 1, 2, 6, 7]] = 0
+        parts = book.encode(x)
+        codes = sum(part.astype(np.int32) * weight for part, weight in zip(parts, (1, 255)))
+        np.testing.assert_array_equal(codes, np.rint(x[0] / float(scale)))
+        assert all(p.dtype == np.int8 and np.all(p >= -127) for p in parts)
+        # A single-coordinate admission can hit either endpoint.
+        edge_gamma = np.full_like(gamma, (maximum - .125) * float(scale) / (np.sqrt(trained.WIDTH) * DOMAIN_SLACK))
+        edge = wide.codebook(profile, edge_gamma)
+        assert edge.scale == scale
+        for sign in (-1, 1):
+            x.fill(0)
+            x[0, 0] = sign * (maximum - .25) * float(scale)
+            digits = edge.encode(x)
+            assert sum(int(d[0]) * w for d, w in zip(digits, (1, 255))) == sign * maximum
+            assert all(d[0] == sign * 127 for d in digits)
+        x[0, 0] *= 2
+        with pytest.raises(ValueError, match="domain"):
+            edge.encode(x)
+
+    zero = wide.codebook("radix255", np.zeros_like(gamma))
+    assert zero.scale == Fraction(1, 1 << 24)
+    with pytest.raises(ValueError, match="domain"):
+        zero.encode(x)
+    assert all(not d.any() for d in zero.encode(np.zeros_like(x)))
+    binding, _ = wide.admit(b"p" * 32, b"s" * 32, b"r" * 32, weights, bias, public_codebook=book)
+    low, high = binding.limbs()
+    assert low.operation() != high.operation()
+    phase, position = binding.phase, binding.position
+    for kind in ("coefficient_query", "masked_coefficient_reply"):
+        frame = trained.encode_frame(trained._header(kind, phase, position, low), b"\x01")
+        assert len(frame) - len(trained.encode_frame(trained._header(kind, phase, position), b"\x01")) == 39
+        assert trained._payload(frame, kind, phase, position, 1, low) == b"\x01"
+        with pytest.raises(ValueError, match="disagrees"):
+            trained._payload(frame, kind, phase, position, 1, high)
+
+
+@pytest.mark.parametrize("profile,late_fault", CODEBOOK_CASES)
+def test_generated_public_codebook_rope(monkeypatch, profile, late_fault):
+    _check_generated_bfv_join(None, monkeypatch, late_fault, projected_query=False,
+                              wide_rope=True, stub=True, profile=profile)
+
+
+@pytest.mark.he
+@pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_PUBLIC_CODEBOOK") != "1", reason="opt-in public codebook BFV")
+@pytest.mark.parametrize("profile,late_fault", CODEBOOK_CASES)
+def test_live_generated_public_codebook_rope(monkeypatch, profile, late_fault):
+    _check_generated_bfv_join(None, monkeypatch, late_fault, projected_query=False,
+                              wide_rope=True, profile=profile)
+
+
 def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, projected_query,
-                              wide_rope=False, stub=False):
+                              wide_rope=False, stub=False, profile=None):
     if not stub:
         pytest.importorskip("tenseal")
         from pllm._native import generated_centered_lift_issue
@@ -1505,7 +1582,13 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
     operation = "generated.bfv.raw_qk"
     schedule = trained.SCHEDULE[-1:] if wide_rope else trained.SCHEDULE
     if wide_rope:
-        raw_plan, encoded_bias = wide.admit(model, session, request, wide_weights, bias)
+        public = None
+        if profile is not None:
+            public = wide.codebook(profile, np.ones(trained.WIDTH, dtype=np.float32))
+            normalized = np.zeros_like(normalized)
+            normalized[0, :8] = [1, -.75, .5, -.25, 1.25, -1.5, 1.75, .25 + 1 / 512]
+        raw_plan, encoded_bias = wide.admit(model, session, request, wide_weights, bias, public_codebook=public)
+        limbs = raw_plan.limbs()
         target = raw_plan.target_scale
     if projected_query:
         q_inputs, q_weights, q_scales, q_activation, q_bias = _generated_query()
@@ -1513,23 +1596,28 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
 
     if stub:
         # Precomputed synthetic shares exercise the Python lifecycle, not a native protocol.
-        dots = wide_weights.values.astype(np.int64) @ (normalized[0] * 64).astype(np.int64)
         rng = np.random.default_rng(75)
-        odd_mask = rng.integers(trained.MODULUS, size=trained.CHANNELS)
-        residues = tuple(np.array(r, dtype=trained.linear.SHARE_DTYPE).reshape(trained.KEY_SHAPE)
-                         for r in ((dots - odd_mask) % trained.MODULUS, odd_mask))
-        wide_mask = rng.bit_generator.random_raw(dots.shape)
-        outputs = (dots.view("<u8") - wide_mask, wide_mask)
+        residues, outputs = {}, {}
+        activations = (public.encode(normalized) if public is not None else
+                       ((normalized[0] * 64).astype(np.int64),))
+        for limb, words in zip(limbs, activations, strict=True):
+            op = limb.operation()
+            dots = wide_weights.values.astype(np.int64) @ words
+            odd_mask = rng.integers(trained.MODULUS, size=trained.CHANNELS)
+            residues[op] = tuple(np.array(r, dtype=trained.linear.SHARE_DTYPE).reshape(trained.KEY_SHAPE)
+                                 for r in ((dots - odd_mask) % trained.MODULUS, odd_mask))
+            wide_mask = rng.bit_generator.random_raw(dots.shape)
+            outputs[op] = (dots.view("<u8") - wide_mask, wide_mask)
 
         class StubEndpoint:
-            def __init__(self, role, lane):
-                self.role, self.lane, self.phase = role, lane, 0
+            def __init__(self, role, address):
+                self.role, (self.operation, self.lane), self.phase = role, address, 0
 
             def start(self, role, residue, modulus, factor, shift, plan, session, operation, lane):
                 assert (role, modulus, factor, shift, plan, session, operation, lane) == (
                     self.role, trained.MODULUS, 2, 1, raw_plan.plan, raw_plan.session,
-                    raw_plan.operation(), self.lane)
-                assert residue == residues[role].flat[lane]
+                    self.operation, self.lane)
+                assert residue == residues[operation][role].flat[lane]
                 return b"input"
 
             def advance(self, frame):
@@ -1539,7 +1627,7 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
                     return b"labels", None
                 if frame != b"labels":
                     raise ValueError("centered lift: truncated fixture frame")
-                return None, int(outputs[self.role][self.lane])
+                return None, int(outputs[self.operation][self.role][self.lane])
 
             def cancel(self):
                 pass
@@ -1568,7 +1656,7 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
 
             def advance(self, frame):
                 self.steps += 1
-                if (late_fault and self.role == 0 and self.steps == 2
+                if (late_fault is True and self.role == 0 and self.steps == 2
                         and self.address == last_address):
                     corruptions.append(self.address)
                     frame = frame[:-1]
@@ -1586,7 +1674,7 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
             if address not in pending:
                 assert not pending and address not in issued
                 issued.add(address)
-                pair = (tuple(StubEndpoint(role, address[1]) for role in (0, 1)) if stub else
+                pair = (tuple(StubEndpoint(role, address) for role in (0, 1)) if stub else
                         generated_centered_lift_issue(
                             modulus, factor, bits, context["plan"], context["session"], *address))
                 pending[address] = dict(enumerate(pair))
@@ -1596,14 +1684,20 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
             active.add((address, role))
             return Endpoint(endpoint, role, address)
 
-        async def consume(role, phase, position, frame):
+        async def consume(role, phase, position, frame, limb=None):
             row = next(index for index, entry in enumerate(schedule) if entry == (phase, position))
             owner = owners[role]
             value = v_rows[row][role]
             try:
                 if wide_rope:
-                    wide_rows[role] = await owner.append(bindings[row], frame, value, take_endpoint,
-                                                        client_bias=encoded_bias if role == 0 else None)
+                    wide_rows[role] = await owner.append(
+                        bindings[row], frame, value, take_endpoint, limb=limb,
+                        client_bias=encoded_bias if role == 0 else None,
+                    )
+                    if wide_rows[role] is None:
+                        assert all(old is current for old, current in
+                                   zip(previous[role], owner.tensors(), strict=True))
+                        return
                 else:
                     await owner.append(bindings[row], frame, value, take_endpoint)
             except Exception as exc:
@@ -1619,14 +1713,15 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
             previous[role] = retained
 
         def sink(role):
-            def accept(phase, position, residues):
+            def accept(phase, position, residues, limb=None):
                 same_role_thread = thread_ids[role]
                 thread_ids[role] = get_ident()
                 assert same_role_thread in (None, thread_ids[role])
                 assert thread_ids[role] != thread_ids[1 - role]
                 binding = bindings[schedule.index((phase, position))]
-                frame = handoff.key_frame(binding, role, residues)
-                asyncio.run_coroutine_threadsafe(consume(role, phase, position, frame), loop).result()
+                framed_limb = limbs[0] if late_fault == "swapped" and limb == limbs[-1] else limb
+                frame = handoff.key_frame(binding if framed_limb is None else framed_limb, role, residues)
+                asyncio.run_coroutine_threadsafe(consume(role, phase, position, frame, limb), loop).result()
             return accept
 
         async def configure(activation, quantized_weights, plans):
@@ -1636,6 +1731,8 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
             )
             operations = b"".join(binding.operation() for binding in bindings)
             exchanges = len(schedule) * (2 * trained.CHANNELS + 1) + 1
+            if wide_rope:
+                exchanges += (len(limbs) - 1) * 2 * trained.CHANNELS
             if projected_query:
                 lanes = tuple(zip(map(int, q_limits[0]), q_units[0], strict=True))
                 query = handoff.QueryPlan(bindings, lanes, generation=5)
@@ -1647,7 +1744,7 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
                 if not wide_rope:
                     for binding in bindings:
                         binding.quote_query_heads(q_bounds, accumulator_bits=64)
-                last_address = bindings[-1].operation(), trained.CHANNELS - 1
+                last_address = (limbs[-1] if wide_rope else bindings[-1]).operation(), trained.CHANNELS - 1
             admissions.append((activation, quantized_weights, plans))
             fingerprints = tuple(sha256(bytes([role])).hexdigest() for role in (0, 1))
             commitment = SharedSessionCommitment(
@@ -1698,11 +1795,14 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
 
         async def project_wide_fixture():
             await configure(None, None, None)
-            results = await asyncio.gather(*(consume(role, *schedule[0], handoff.key_frame(
-                raw_plan, role, residues[role])) for role in (0, 1)), return_exceptions=True)
-            if isinstance(results[0], BaseException):
-                raise results[0]
-            assert results == [None, None]
+            for limb in limbs:
+                framed_limb = limbs[0] if late_fault == "swapped" and limb == limbs[-1] else limb
+                results = await asyncio.gather(*(consume(role, *schedule[0], handoff.key_frame(
+                    framed_limb, role, residues[limb.operation()][role]), limb if profile else None)
+                    for role in (0, 1)), return_exceptions=True)
+                if isinstance(results[0], BaseException):
+                    raise results[0]
+                assert results == [None, None]
 
         async def project_query():
             def query_sink(role):
@@ -1728,25 +1828,33 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
             if stub and not late_fault:
                 await project_wide_fixture()
             elif late_fault and not projected_query:
-                with pytest.raises(ValueError, match="centered lift:"):
+                match = "K handoff binding differs" if late_fault == "swapped" else "centered lift:"
+                with pytest.raises(ValueError, match=match):
                     if stub:
                         await project_wide_fixture()
                     else:
                         await asyncio.to_thread(project)
                 assert set(failures) == {0, 1}
-                assert isinstance(failures[1], EOFError)
-                assert corruptions == [(bindings[-1].operation(), trained.CHANNELS - 1)]
+                if late_fault == "swapped":
+                    assert isinstance(failures[1], ValueError) and not corruptions
+                else:
+                    assert isinstance(failures[1], EOFError)
+                    assert corruptions == [last_address]
                 for role, owner in enumerate(owners):
                     assert owner._next == (0 if wide_rope else 4)
+                    assert owner._low_dot is None
                     assert all(old is actual for old, actual in
                                zip(previous[role], owner._cache.tensors(), strict=True))
             else:
                 projection = await asyncio.to_thread(project)
                 assert projection["local_setup_bytes"] == trained.coefficient.PARAMS_BYTES + trained.coefficient.GALOIS_BYTES
-                assert [(r["phase"], r["position"]) for r in projection["rows"]] == list(schedule)
+                expected_rows = schedule * (len(limbs) if wide_rope else 1)
+                assert [(r["phase"], r["position"]) for r in projection["rows"]] == list(expected_rows)
                 for row in projection["rows"]:
                     assert row["masked_reply_noise_bits"] > 0 and row["terminal_only_bytes"] == 0
                     sizes = (135339, 135346) if row["phase"] == "prefill" else (135338, 135345)
+                    if profile:
+                        sizes = tuple(size + 39 for size in sizes)
                     assert (row["query_bytes"], row["reply_bytes"]) == sizes
                 if projected_query:
                     output = await project_query()
@@ -1775,7 +1883,10 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
                 for endpoint in pair.values():
                     endpoint.cancel()
             await asyncio.gather(*(owner.retire() for owner in owners))
-        assert not pending and not active and len(issued) == (1536 if projected_query else len(schedule) * 128)
+        expected_pairs = 1536 if projected_query else (len(limbs) if wide_rope else len(schedule)) * 128
+        if late_fault == "swapped":
+            expected_pairs -= 128
+        assert not pending and not active and len(issued) == expected_pairs
         assert all(socket.closed for socket in sockets)
         assert all(inventory.remaining == 0 for inventory in inventories)
         for owner in owners:
@@ -1787,10 +1898,11 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
 
         if wide_rope:
             if not stub:
-                row, = projection["rows"]
-                assert (trained.WEIGHT_BYTES + projection["local_setup_bytes"] +
-                        row["query_bytes"] + row["reply_bytes"] + 5 * 4) == 5_207_407
-                assert sum(lift_sizes) == 128 * (4 * 78 + 31 * (1 + 3 * 16))
+                framing = 78 if profile else 0
+                assert (trained.WEIGHT_BYTES + projection["local_setup_bytes"] + 3 * 4 +
+                        sum(r["query_bytes"] + r["reply_bytes"] + 8 for r in projection["rows"])
+                        == 4_936_716 + len(limbs) * (270_691 + framing))
+                assert sum(lift_sizes) == expected_pairs * (4 * 78 + 31 * (1 + 3 * 16))
             _wide_oracles(wide.terminal(raw_plan, *wide_rows), raw_plan, normalized, weights, bias, wide_weights)
             return
 

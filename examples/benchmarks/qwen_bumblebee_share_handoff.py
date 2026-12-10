@@ -260,6 +260,7 @@ class NativeKeyCache:
             raise ValueError("generated KV peer commitment differs")
         self._compute = compute
         self._next = 0
+        self._low_dot = None
         self._busy = False
         self._retired = False
         self._query = query
@@ -276,7 +277,7 @@ class NativeKeyCache:
             for tensor in self._cache.tensors():
                 tensor.values.flags.writeable = False
 
-    async def append(self, binding, frame, value, take_endpoint, *, client_bias=None):
+    async def append(self, binding, frame, value, take_endpoint, *, client_bias=None, limb=None):
         """Take one native endpoint per lane; the dealer receives no residue."""
         if self._busy:
             raise ValueError("generated KV append already active")
@@ -294,10 +295,23 @@ class NativeKeyCache:
                     or (self._cache.key is not None and self._cache.key.scale != scale)):
                 raise ValueError("generated KV append binding differs")
             operation = binding.operation().hex()
-            row = await KeyHandoff(binding, role).consume(
+            coded = getattr(binding, "codebook", None) is not None
+            if coded != (limb is not None):
+                raise ValueError("generated raw-dot limb presence differs")
+            if limb is not None:
+                limbs = binding.limbs()
+                if limb != limbs[int(self._low_dot is not None)]:
+                    raise ValueError("generated raw-dot limb out of order")
+            row = await KeyHandoff(binding if limb is None else limb, role).consume(
                 frame, lambda *lane: self._lift_lane(take_endpoint, *lane),
             )
             words = row.kv_row()
+            if limb is not None and len(limbs) == 2:
+                if self._low_dot is None:
+                    self._low_dot = words
+                    return None
+                words = self._low_dot + limb.multiplier * words
+                self._low_dot = None
             if binding.wire_kind != _KIND:
                 words = binding.wide_row(role, words, client_bias)
             elif client_bias is not None:
@@ -317,6 +331,7 @@ class NativeKeyCache:
                 keys.values.flags.writeable = False
                 return keys
         except BaseException:
+            self._low_dot = None
             self._retired = True
             peer.state.abort("generated KV append failed")
             self._compute.preprocessing.cancel()
@@ -391,6 +406,7 @@ class NativeKeyCache:
         if self._busy:
             raise ValueError("generated KV append already active")
         self._retired = True
+        self._low_dot = None
         self._compute.preprocessing.cancel()
         await self._compute.peer.close()
 

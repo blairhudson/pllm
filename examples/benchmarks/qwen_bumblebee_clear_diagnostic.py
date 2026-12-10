@@ -78,12 +78,12 @@ def _plans(weights, scales, bias, floor, minimum):
         raise
 
 
-def _fixed_scale(gamma):
+def _fixed_scale(gamma, maximum=QMAX):
     # Smallest dyadic scale covering the public RMSNorm domain, including slack.
     radius_squared = key.WIDTH * (Fraction(DOMAIN_SLACK) * Fraction(float(_absmax(gamma)))) ** 2
     for exponent in range(FLOOR_BITS[0], FLOOR_BITS[1] + 1):
         step = math.ldexp(1.0, exponent)
-        if (QMAX * Fraction(step)) ** 2 >= radius_squared:
+        if (maximum * Fraction(step)) ** 2 >= radius_squared:
             return step
     raise ProfileRefusal("scale")
 

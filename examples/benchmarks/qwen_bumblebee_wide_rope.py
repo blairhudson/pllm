@@ -9,11 +9,63 @@ import math
 import numpy as np
 
 from examples.benchmarks import qwen_bumblebee_trained_key as key
-from examples.benchmarks.qwen_bumblebee_clear_diagnostic import _tables
+from examples.benchmarks.qwen_bumblebee_clear_diagnostic import DOMAIN_SLACK, _fixed_scale, _tables
 
 
 BITS = 16
 INPUT_SCALE = Fraction(1, 64)
+RADIX = 255
+PROFILES = {"int8": 127, "radix255": 32512}
+
+
+@dataclass(frozen=True)
+class Codebook:
+    profile: str
+    scale: Fraction
+    gamma: tuple[float, ...]
+
+    def encode(self, normalized):
+        if normalized.dtype not in (np.dtype("float32"), np.dtype("float64")):
+            raise ValueError("activation must be a real floating-point row")
+        x = normalized.astype(np.float64)
+        gamma = np.array(self.gamma)
+        nonzero = gamma != 0
+        if (x.shape != (1, key.WIDTH) or not np.all(np.isfinite(x))
+                or np.any(x[:, ~nonzero] != 0)
+                or np.sum((x[:, nonzero] / gamma[nonzero]) ** 2) > key.WIDTH * DOMAIN_SLACK**2):
+            raise ValueError("activation outside public RMSNorm domain")
+        q = np.rint(x / float(self.scale))
+        if np.any(np.abs(q) > PROFILES[self.profile]):
+            raise ValueError("activation outside public codebook")
+        words = q.astype(np.int32)[0]
+        if self.profile == "int8":
+            return (words.astype(np.int8),)
+        high = (words + 127) // RADIX
+        return ((words - RADIX * high).astype(np.int8), high.astype(np.int8))
+
+
+def codebook(profile, gamma):
+    if (profile not in PROFILES or gamma.shape != (key.WIDTH,)
+            or gamma.dtype not in (np.dtype("float32"), np.dtype("float64"))
+            or not np.all(np.isfinite(gamma))):
+        raise ValueError("invalid public codebook geometry")
+    return Codebook(profile, Fraction(_fixed_scale(gamma, PROFILES[profile])), tuple(map(float, gamma)))
+
+
+@dataclass(frozen=True)
+class RawDotLimb:
+    row: "RawDotPlan"
+    name: str
+
+    def __getattr__(self, name):
+        return getattr(self.row, name)
+
+    def operation(self):
+        return sha256(self.row.operation() + self.name.encode("ascii")).digest()
+
+    @property
+    def multiplier(self):
+        return RADIX if self.name == "high" else 1
 
 
 @dataclass(frozen=True)
@@ -30,24 +82,39 @@ class RawDotPlan:
     partner: tuple[int, ...]
     bias_digest: str
     wide_bounds: tuple[int, ...]
+    codebook: Codebook | None = None
 
     wire_kind = "generated.bfv.raw_dot_wide_rope.v1"
     phase, position = key.SCHEDULE[-1]
-    input_scale = INPUT_SCALE
     lift_scale = Fraction(1)
     shift = 1  # The existing factor contract derives 2; lift is exact identity.
+
+    @property
+    def input_scale(self):
+        return INPUT_SCALE if self.codebook is None else self.codebook.scale
+
+    def limbs(self):
+        if self.codebook is None:
+            return (self,)
+        names = ("int8",) if self.codebook.profile == "int8" else ("low", "high")
+        return tuple(RawDotLimb(self, name) for name in names)
 
     @property
     def lanes(self):
         return tuple((bound, self.lift_scale) for bound in self.dot_bounds)
 
     def operation(self):
-        return sha256(json.dumps([
+        data = [
             self.wire_kind, self.request.hex(), self.phase, self.position, key.KEY_SHAPE, key.WIDTH,
             key.MODULUS, INPUT_SCALE.denominator, BITS, self.shift, self.weight_digest,
             self.weight_scales, self.target_scale.denominator, self.dot_bounds, self.diagonal, self.cross,
             self.partner, self.bias_digest, self.wide_bounds,
-        ], separators=(",", ":")).encode()).digest()
+        ]
+        if self.codebook is not None:
+            data.append([self.plan.hex(), self.session.hex(), self.codebook.profile,
+                         self.input_scale.numerator, self.input_scale.denominator,
+                         self.codebook.gamma, [limb.name for limb in self.limbs()]])
+        return sha256(json.dumps(data, separators=(",", ":")).encode()).digest()
 
     def validate_weights(self, weights):
         if (sha256(weights.values.tobytes()).hexdigest() != self.weight_digest
@@ -69,7 +136,7 @@ class RawDotPlan:
         return (local * diagonal + local[list(self.partner)] * cross).reshape(key.KEY_SHAPE)
 
 
-def admit(plan, session, request, weights, bias):
+def admit(plan, session, request, weights, bias, *, public_codebook=None):
     if (any(type(digest) is not bytes or len(digest) != 32 for digest in (plan, session, request))
             or weights.values.shape != (key.CHANNELS, key.WIDTH) or weights.values.dtype != np.int8
             or np.any(weights.values == -128) or weights.scales.shape != (key.CHANNELS,)
@@ -80,13 +147,14 @@ def admit(plan, session, request, weights, bias):
     maximum = max(scales)
     mantissa, exponent = math.frexp(maximum)
     common = Fraction(math.ldexp(1.0, exponent - int(mantissa == .5)))
-    target = INPUT_SCALE * common / (1 << BITS)
+    input_scale = INPUT_SCALE if public_codebook is None else public_codebook.scale
+    target = input_scale * common / (1 << BITS)
     if target.numerator != 1 or not 2 <= target.denominator <= 1 << 63:
         raise ValueError("raw dot output needs a supported public dyadic scale")
     dot = tuple(map(int, 127 * np.abs(weights.values.astype(np.int64)).sum(axis=1)))
     if any(2 * bound >= key.MODULUS for bound in dot):
         raise ValueError("raw dot exceeds signed BFV range")
-    codes = tuple(round(Fraction(float(b)) / (INPUT_SCALE * Fraction(s)))
+    codes = tuple(round(Fraction(float(b)) / (input_scale * Fraction(s)))
                   for b, s in zip(bias, scales, strict=True))
     if any(abs(code) >= 1 << 63 for code in codes):
         raise ValueError("raw dot bias exceeds signed wide range")
@@ -98,14 +166,16 @@ def admit(plan, session, request, weights, bias):
     diagonal = tuple(round(float(c) * s * unit) for c, s in zip(cosine, scales, strict=True))
     cross = tuple(round(float(s) * int(sign) * scales[j] * unit)
                   for s, sign, j in zip(sine, signs, partner, strict=True))
-    magnitude = [d + abs(b) for d, b in zip(dot, codes, strict=True)]
+    multiplier = 1 if public_codebook is None else PROFILES[public_codebook.profile] // 127
+    magnitude = [multiplier * d + abs(b) for d, b in zip(dot, codes, strict=True)]
     bounds = tuple(abs(diagonal[i]) * magnitude[i] + abs(cross[i]) * magnitude[j]
                    for i, j in enumerate(partner))
     if any(bound >= 1 << 63 for bound in bounds):
         raise ValueError("raw dot rotation exceeds signed wide range")
     local_bias = np.array(codes, dtype="<i8")
     binding = RawDotPlan(plan, session, request, sha256(weights.values.tobytes()).hexdigest(), scales, target,
-                         dot, diagonal, cross, partner, sha256(local_bias.tobytes()).hexdigest(), bounds)
+                          dot, diagonal, cross, partner, sha256(local_bias.tobytes()).hexdigest(), bounds,
+                          public_codebook)
     local_bias.flags.writeable = False
     return binding, local_bias
 
