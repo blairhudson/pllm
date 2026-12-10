@@ -166,20 +166,24 @@ class SafeTensorStore:
         return self._tensor_metadata(key_or_suffix)[1]
 
     def read_float_vector_bytes(self, key: str, *, width: int, dtype: str) -> bytes:
-        """Read an exact-key float vector without widening or using the value cache."""
+        return self.read_float_tensor_bytes(key, shape=(width,), dtype=dtype)
+
+    def read_float_tensor_bytes(self, key: str, *, shape: tuple[int, ...], dtype: str) -> bytes:
+        """Read exact-key, C-order float bytes without widening or using the value cache."""
         from safetensors import safe_open
 
-        if key not in self._locations or dtype not in FLOAT_DTYPES or width < 1:
-            raise TensorStoreError("unsupported exact-key float vector")
+        if (key not in self._locations or dtype not in FLOAT_DTYPES or not shape
+                or any(size < 1 for size in shape)):
+            raise TensorStoreError("unsupported exact-key float tensor")
         encoding = FLOAT_DTYPES[dtype]
         with safe_open(self._locations[key].path, framework="np") as handle:
             tensor = handle.get_slice(key)
-            if tensor.get_dtype() != dtype or tensor.get_shape() != [width]:
-                raise TensorStoreError("float vector metadata differs from its pin")
+            if tensor.get_dtype() != dtype or tuple(tensor.get_shape()) != shape:
+                raise TensorStoreError("float tensor metadata differs from its pin")
             value = handle.get_tensor(key)
-            if value.dtype.newbyteorder("<") != encoding or value.shape != (width,):
-                raise TensorStoreError("importer did not preserve the float vector encoding")
-            return value.astype(encoding, copy=False).tobytes()
+            if value.dtype.newbyteorder("<") != encoding or value.shape != shape:
+                raise TensorStoreError("importer did not preserve the float tensor encoding")
+            return value.astype(encoding, copy=False).tobytes(order="C")
 
     @staticmethod
     def _convert(value: object, dtype: np.dtype | type | None) -> np.ndarray:

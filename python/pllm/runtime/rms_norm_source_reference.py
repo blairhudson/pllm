@@ -1,12 +1,11 @@
 """Source-bound width-896 RMSNorm reference admission; no execution authority."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 import hashlib
 import json
 import re
-import struct
 
 import numpy as np
 from safetensors import SafetensorError
@@ -26,6 +25,10 @@ _ROUNDING = "nearest-ties-even-sum-q24"
 _CHECKPOINT_CAST_ORDER = "fp32-rms-bf16-before-gamma-bf16-after"
 _PROTECTED_CAST_ORDER = "signed-floor-q12-before-gamma-signed-floor-q12-after"
 _PRODUCER_CAST_ORDER = "signed-q12-by-q12-dot-q24-add-q24-floor-to-q12"
+_PROJECTION_PROFILE = "ring50-o-skip-q24:ring40-gated-down-q24:retained-signed-floor-q12-v1"
+_O_LAYOUT = "output-input"
+_DOWN_LAYOUT = "input-tile-256-output-input"
+_PHASES = ("prefill", "decode")
 
 
 class NormSourceError(ValueError):
@@ -73,6 +76,144 @@ class NormProducerPin:
     dot_shift: int
     cast_order: str
     commitment: str
+
+
+@dataclass(frozen=True, slots=True)
+class NormMatrixPin:
+    """Exact raw tensor and canonical signed-i16 Q12 layout, before ring encoding."""
+
+    weight: str
+    shape: tuple[int, int]
+    dtype: str
+    raw_sha256: str
+    q12_sha256: str
+    layout: str
+
+
+@dataclass(frozen=True, slots=True)
+class NormProjectionPhase:
+    phase: str
+    o: str
+    context: str
+    skip: str
+    down: str
+    gated: str
+
+
+@dataclass(frozen=True, slots=True)
+class NormProjectionPin:
+    o: NormMatrixPin
+    down: NormMatrixPin
+    phases: tuple[NormProjectionPhase, NormProjectionPhase]
+    quantizer: str
+    profile: str
+    commitment: str
+
+
+@dataclass(frozen=True, slots=True)
+class NormProjectionReference:
+    """Public row statistics and conditional arithmetic, without producer authority."""
+
+    pin: NormProjectionPin
+    # For each output row: (sum of negative codes, sum of positive codes).
+    o_rows: tuple[tuple[int, int], ...]
+    down_rows: tuple[tuple[int, int], ...]
+
+    def q12_ranges(
+        self, *, context: tuple[int, int], skip: tuple[int, int],
+        gate_bound: int, up_bound: int,
+    ) -> tuple[tuple[int, int], ...]:
+        """Model native guards using hypothetical uniform inclusive input ranges.
+
+        Gate/up are whole-unit bounds from the TiledProjection contract, not
+        evidence that a protected producer enforced those bounds. The retained
+        check models the final add, not a direct narrowing of the O+skip row
+        to a standalone RMSNorm input.
+        """
+        quarter50 = 1 << 48
+        quarter40 = 1 << 38
+        _check_interval(context, -(quarter50 // _Q12), (quarter50 - 1) // _Q12,
+                        "attention context")
+        _check_interval(skip, -(quarter50 // _Q12), (quarter50 - 1) // _Q12,
+                        "lifted skip")
+        if (type(gate_bound) is not int or not 1 <= gate_bound <= 48
+                or type(up_bound) is not int or not 1 <= up_bound <= 128):
+            raise NormSourceError("gate/up declarations outside the native domain")
+        gated = gate_bound * up_bound * _Q12
+        lift_lo, lift_hi = (code * _Q12 for code in skip)
+        ranges = []
+        for (o_neg, o_pos), (d_neg, d_pos) in zip(self.o_rows, self.down_rows, strict=True):
+            dot = (o_pos * context[0] + o_neg * context[1],
+                   o_pos * context[1] + o_neg * context[0])
+            _check_interval(dot, -quarter50, quarter50 - 1, "O dot")
+            attention = (dot[0] + lift_lo, dot[1] + lift_hi)
+            _check_interval(attention, -quarter50, quarter50 - 1, "O plus skip")
+            down = (d_pos - d_neg) * gated
+            _check_interval((-down, down), -(1 << 39) + 1, (1 << 39) - 1, "down dot")
+            _check_interval((-down, down), -quarter40 + 1, quarter40 - 1, "retained down")
+            _check_interval(attention, -quarter40 + 1, quarter40 - 1, "retained residual")
+            total = (attention[0] - down, attention[1] + down)
+            _check_interval(total, -quarter40 + 1, quarter40 - 1, "retained sum")
+            floor = (total[0] // _Q12, total[1] // _Q12)
+            _check_interval(floor, -(1 << 19), 1 << 19, "retained Q12 floor")
+            ranges.append(floor)
+        return tuple(ranges)
+
+
+def _check_interval(interval: tuple[int, int], lo: int, hi: int, site: str) -> None:
+    lower, upper = interval
+    if type(lower) is not int or type(upper) is not int or not lo <= lower <= upper <= hi:
+        raise NormSourceError(f"{site} outside the native envelope")
+
+
+def _bind_projection_phase(
+    phase: str, operations: list, producer: NormProducerPin,
+    expected: NormProjectionPhase, pin: NormProjectionPin,
+) -> None:
+    skip, o = producer.attention_inputs
+    if (expected.phase, expected.o, expected.skip, expected.down, expected.gated) != (
+        phase, o, skip, producer.down_projection, producer.down_input,
+    ):
+        raise NormSourceError(f"projection producer differs from its {phase} pin")
+    projection = next(op for op in operations if op["id"] == o)
+    contexts = [op for op in operations if op["id"] == expected.context]
+    if (len(contexts) != 1 or projection["operator"] != "linear"
+            or projection["inputs"] != [expected.context]
+            or projection["attributes"].get("weight") != pin.o.weight
+            or projection["attributes"].get("bias") is not None
+            or not contexts[0]["output_shape"]
+            or projection["output_shape"][:-1] != contexts[0]["output_shape"][:-1]
+            or pin.o.shape != (_WIDTH, contexts[0]["output_shape"][-1])
+            or pin.down.weight != producer.down_weight or pin.down.shape != producer.down_shape):
+        raise NormSourceError(f"projection matrix contract differs from its {phase} pin")
+
+
+def _q12_codes(raw: bytes, dtype: str, site: str) -> np.ndarray:
+    # Binary16/BF16/F32 widen exactly; scaling by 2**12 is exact in binary64.
+    codes = np.floor(np.frombuffer(raw, dtype=FLOAT_DTYPES[dtype]).astype(np.float64) * _Q12)
+    if not np.all((codes >= -32768) & (codes <= 32767)):
+        raise NormSourceError(f"{site} outside the signed i16 floor-Q12 domain")
+    return codes.astype("<i2")
+
+
+def _projection_rows(store: SafeTensorStore, pin: NormMatrixPin) -> tuple[tuple[int, int], ...]:
+    try:
+        raw = store.read_float_tensor_bytes(pin.weight, shape=pin.shape, dtype=pin.dtype)
+    except (TensorStoreError, SafetensorError, DelegatedSourceError, OSError) as exc:
+        raise NormSourceError("cannot import pinned projection matrix") from exc
+    if hashlib.sha256(raw).hexdigest() != pin.raw_sha256:
+        raise NormSourceError("raw projection bytes differ from their pin")
+    matrix = _q12_codes(raw, pin.dtype, "projection").reshape(pin.shape)
+    digest = hashlib.sha256()
+    tile = 256 if pin.layout == _DOWN_LAYOUT else pin.shape[1]
+    for first in range(0, pin.shape[1], tile):
+        digest.update(matrix[:, first:first + tile].tobytes(order="C"))
+    if digest.hexdigest() != pin.q12_sha256:
+        raise NormSourceError("ordered Q12 projection bytes differ from their pin")
+    # Matrix dimensions are bounded, so these sums cannot overflow int64.
+    negative = np.minimum(matrix, 0).sum(axis=1, dtype=np.int64)
+    positive = np.maximum(matrix, 0).sum(axis=1, dtype=np.int64)
+    return tuple(zip(map(int, negative), map(int, positive), strict=True))
 
 
 def _bind_producer(handoff: NormHandoffPin, operations: list, residual: dict) -> None:
@@ -125,6 +266,7 @@ class NormSourceReference:
     rounded_epsilon_energy: int
     gamma_q12_le: bytes
     handoff: NormHandoffPin | None = None
+    projections: NormProjectionReference | None = None
 
 
 def _epsilon(value: object) -> Fraction:
@@ -146,6 +288,7 @@ def _epsilon(value: object) -> Fraction:
 def admit_rms_norm_source(
     config: bytes, store: SafeTensorStore, pin: NormSourcePin, *,
     handoff: NormHandoffPin | None = None,
+    projections: NormProjectionPin | None = None,
 ) -> NormSourceReference:
     """Bind a flat HF decoder config and one ordered public gamma vector.
 
@@ -153,7 +296,8 @@ def admit_rms_norm_source(
     Revision is bound into that commitment; this reader does not attest Hub
     provenance or accept this profile as a native runtime schedule. The
     optional handoff pins the semantic producer edge and both cast orders;
-    neither the pin nor the returned reference proves private values in range.
+    the optional projection certificate binds complete O/down public matrices
+    to that handoff. Neither supplies evidence that private values are in range.
     """
     if (not all(type(part) is str and part for part in
                 (pin.source, pin.revision, pin.site, pin.weight, pin.dtype, pin.custody,
@@ -199,7 +343,28 @@ def admit_rms_norm_source(
         plan = lower_model(config, batch=1, max_input_tokens=2, max_new_tokens=1).to_dict()
     except ValueError as exc:
         raise NormSourceError("cannot lower RMSNorm source config") from exc
-    for phase in ("prefill", "decode"):
+    if projections is not None:
+        if (handoff is None or handoff.producer is None
+                or projections.quantizer != _QUANTIZER
+                or projections.profile != _PROJECTION_PROFILE
+                or len(projections.phases) != len(_PHASES)
+                or projections.o.layout != _O_LAYOUT or projections.down.layout != _DOWN_LAYOUT):
+            raise NormSourceError("unsupported projection certificate profile")
+        for matrix in (projections.o, projections.down):
+            if (matrix.dtype != pin.dtype or len(matrix.shape) != 2 or matrix.shape[0] != _WIDTH
+                    or not 1 <= matrix.shape[1] <= 8192 or _WIDTH * matrix.shape[1] > 1 << 23):
+                raise NormSourceError("unsupported projection matrix shape or encoding")
+        manifest = [
+            handoff.producer.commitment, pin.site, projections.quantizer, projections.profile,
+            asdict(projections.o), asdict(projections.down), [asdict(item) for item in projections.phases],
+        ]
+        commitment = hashlib.sha256(
+            b"pllm.rms-norm-projection-certificate.v1\0"
+            + json.dumps(manifest, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        ).hexdigest()
+        if commitment != projections.commitment:
+            raise NormSourceError("projection certificate commitment differs from its pin")
+    for index, phase in enumerate(_PHASES):
         operations = plan[phase]["operations"]
         sites = [op for op in operations if op["id"] == pin.site]
         if len(sites) != 1:
@@ -220,6 +385,9 @@ def admit_rms_norm_source(
                 raise NormSourceError(f"RMSNorm predecessor differs from its {phase} pin")
             if handoff.producer is not None:
                 _bind_producer(handoff, operations, producers[0])
+                if projections is not None:
+                    _bind_projection_phase(phase, operations, handoff.producer,
+                                           projections.phases[index], projections)
 
     try:
         raw = store.read_float_vector_bytes(pin.weight, width=_WIDTH, dtype=pin.dtype)
@@ -227,12 +395,7 @@ def admit_rms_norm_source(
         raise NormSourceError("cannot import pinned RMSNorm gamma") from exc
     if hashlib.sha256(raw).hexdigest() != pin.tensor_sha256:
         raise NormSourceError("ordered RMSNorm gamma bytes differ from their pin")
-    # Binary16/BF16/F32 widen exactly; multiplication by 2**12 is exact
-    # in binary64 over their full finite ranges, including subnormals.
-    codes = np.floor(np.frombuffer(raw, dtype=FLOAT_DTYPES[pin.dtype]).astype(np.float64) * _Q12)
-    if not np.all((codes >= -32768) & (codes <= 32767)):
-        raise NormSourceError("RMSNorm gamma outside the signed i16 floor-Q12 domain")
-    gamma = struct.pack(f"<{_WIDTH}h", *map(int, codes))
+    gamma = _q12_codes(raw, pin.dtype, "RMSNorm gamma").reshape(_WIDTH).tobytes()
     if handoff is not None:
         manifest = [pin.commitment, handoff.predecessor, rounded_energy,
                     _CHECKPOINT_CAST_ORDER, _PROTECTED_CAST_ORDER, hashlib.sha256(gamma).hexdigest()]
@@ -242,4 +405,9 @@ def admit_rms_norm_source(
         ).hexdigest()
         if commitment != handoff.commitment:
             raise NormSourceError("RMSNorm handoff commitment differs from its pin")
-    return NormSourceReference(pin, exact_energy, rounded_energy, gamma, handoff)
+    reference = None
+    if projections is not None:
+        reference = NormProjectionReference(
+            projections, _projection_rows(store, projections.o), _projection_rows(store, projections.down),
+        )
+    return NormSourceReference(pin, exact_energy, rounded_energy, gamma, handoff, reference)

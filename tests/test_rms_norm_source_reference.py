@@ -1,6 +1,6 @@
 """Generated source bytes only; independent integer and real-valued RMSNorm checks."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from decimal import Decimal, localcontext
 from fractions import Fraction
 import hashlib
@@ -15,7 +15,8 @@ from safetensors.numpy import save_file
 from pllm.runtime import checkpoint_shards, rms_norm_source_reference, source_io
 from pllm.runtime.delegated_source import _MetadataTensorStore
 from pllm.runtime.rms_norm_source_reference import (
-    NormEpsilonError, NormHandoffPin, NormProducerPin, NormSourceError, NormSourcePin,
+    NormEpsilonError, NormHandoffPin, NormMatrixPin, NormProducerPin, NormProjectionPhase,
+    NormProjectionPin, NormSourceError, NormSourcePin,
     admit_rms_norm_source,
 )
 from pllm.runtime.safetensors_store import SafeTensorStore
@@ -43,10 +44,10 @@ def _pin(config, raw, *, dtype="BF16", weight=WEIGHT, site=SITE):
 
 
 def _fixture(tmp_path, *, dtype="BF16", epsilon=b"1.000000e-6", values=None,
-             actual_key=WEIGHT, model_dtype="bfloat16"):
+             actual_key=WEIGHT, model_dtype="bfloat16", intermediate_size=4864):
     config = _tiny_model_config()
     config.update(hidden_size=WIDTH, num_hidden_layers=2, num_attention_heads=14,
-                  num_key_value_heads=2, head_dim=64, intermediate_size=4864,
+                  num_key_value_heads=2, head_dim=64, intermediate_size=intermediate_size,
                   rms_norm_eps="epsilon-token", torch_dtype=model_dtype)
     config = json.dumps(config).encode().replace(b'"epsilon-token"', epsilon)
     if values is None:
@@ -103,6 +104,105 @@ def test_handoff_binds_ordered_residual_and_down_projection(tmp_path):
     handoff = replace(handoff, producer=_producer(handoff))
     reference = admit_rms_norm_source(config, SafeTensorStore(tmp_path), pin, handoff=handoff)
     assert reference.handoff == handoff
+
+
+def _sign_projection(handoff, pin):
+    manifest = [handoff.producer.commitment, SITE, pin.quantizer, pin.profile,
+                asdict(pin.o), asdict(pin.down), [asdict(phase) for phase in pin.phases]]
+    return replace(pin, commitment=hashlib.sha256(
+        b"pllm.rms-norm-projection-certificate.v1\0"
+        + json.dumps(manifest, separators=(",", ":")).encode(),
+    ).hexdigest())
+
+
+def _projection_fixture(tmp_path, *, o_values=(2 / Q, -1 / Q)):
+    config, gamma = _fixture(tmp_path, intermediate_size=257)
+    source = _pin(config, gamma)
+    handoff = _handoff(source)
+    handoff = replace(handoff, producer=_producer(handoff, down_shape=(WIDTH, 257)))
+    o_key = "model.layers.0.self_attn.o_proj.weight"
+    down_key = handoff.producer.down_weight
+    o = np.zeros((WIDTH, WIDTH), dtype="bfloat16")
+    o[0, :2] = o_values
+    down = np.zeros((WIDTH, 257), dtype="bfloat16")
+    down[1, 0], down[1, -1] = -1 / (2 * Q), 3 / Q
+    down[2, :16] = 4
+    save_file({WEIGHT: np.frombuffer(gamma, dtype="bfloat16"), o_key: o, down_key: down},
+              tmp_path / "model.safetensors")
+
+    o_codes = struct.pack("<2h", *(math.floor(v * Q) for v in o_values))
+    o_codes += bytes(o.size * 2 - len(o_codes))
+    # Native down order traverses the complete first tile, then the final column.
+    down_codes = bytearray(down.size * 2)
+    struct.pack_into("<h", down_codes, 256 * 2, -1)
+    struct.pack_into("<16h", down_codes, 2 * 256 * 2, *([4 * Q] * 16))
+    struct.pack_into("<h", down_codes, (WIDTH * 256 + 1) * 2, 3)
+    o_pin = NormMatrixPin(o_key, o.shape, "BF16", hashlib.sha256(o.tobytes()).hexdigest(),
+                          hashlib.sha256(o_codes).hexdigest(), "output-input")
+    down_pin = NormMatrixPin(down_key, down.shape, "BF16", hashlib.sha256(down.tobytes()).hexdigest(),
+                             hashlib.sha256(down_codes).hexdigest(), "input-tile-256-output-input")
+    phases = tuple(NormProjectionPhase(
+        phase, "layer.0.o_proj", "layer.0.attention_hidden", "token_lookup",
+        "layer.0.down_proj", "layer.0.gated_multiply",
+    ) for phase in ("prefill", "decode"))
+    pin = NormProjectionPin(o_pin, down_pin, phases, "signed-i16-le-floor-q12",
+                            "ring50-o-skip-q24:ring40-gated-down-q24:retained-signed-floor-q12-v1", "")
+    return config, source, handoff, _sign_projection(handoff, pin)
+
+
+def test_projection_certificate_checks_stats_and_exact_signed_endpoints(tmp_path):
+    config, source, handoff, pin = _projection_fixture(tmp_path)
+    result = admit_rms_norm_source(config, SafeTensorStore(tmp_path), source,
+                                   handoff=handoff, projections=pin).projections
+    assert result.o_rows[:2] == ((-1, 2), (0, 0))
+    assert result.down_rows[:3] == ((0, 0), (-1, 3), (0, 16 * 4 * Q))
+
+    def bounds(context):
+        return result.q12_ranges(context=context, skip=(0, 0), gate_bound=1, up_bound=1)
+
+    assert bounds((-3, 5))[:2] == ((-1, 0), (-4, 4))
+    for endpoint in (-(1 << 31), (1 << 31) + 4095):
+        assert bounds((endpoint, endpoint))[0] == (endpoint // Q,) * 2
+    for endpoint in (-(1 << 31) - 1, (1 << 31) + 4096):
+        with pytest.raises(NormSourceError, match="retained Q12 floor"):
+            bounds((endpoint, endpoint))
+    for endpoint in (-(1 << 26), 1 << 26):
+        with pytest.raises(NormSourceError, match="retained residual"):
+            result.q12_ranges(context=(0, 0), skip=(endpoint, endpoint),
+                              gate_bound=1, up_bound=1)
+    # The down dot reaches the strict quarter-ring boundary, still inside
+    # the native signed dot envelope.
+    with pytest.raises(NormSourceError, match="retained down"):
+        result.q12_ranges(context=(0, 0), skip=(0, 0), gate_bound=16, up_bound=16)
+
+
+def test_projection_certificate_refuses_intermediate_overrun_even_when_sum_fits(tmp_path):
+    config, source, handoff, pin = _projection_fixture(tmp_path, o_values=(1, 1))
+    result = admit_rms_norm_source(config, SafeTensorStore(tmp_path), source,
+                                   handoff=handoff, projections=pin).projections
+    context, skip = 1 << 35, -(1 << 36)
+    assert context * (2 * Q) + Q * skip == 0
+    with pytest.raises(NormSourceError, match="O dot outside"):
+        result.q12_ranges(context=(context, context), skip=(skip, skip), gate_bound=1, up_bound=1)
+
+
+@pytest.mark.parametrize("override", [{"phase": "prefill"}, {"o": "layer.0.down_proj"}])
+def test_projection_certificate_refuses_wrong_phase_or_producer_with_same_digests(tmp_path, override):
+    config, source, handoff, pin = _projection_fixture(tmp_path)
+    wrong = replace(pin, phases=(pin.phases[0], replace(pin.phases[1], **override)))
+    wrong = _sign_projection(handoff, wrong)
+    assert (wrong.o, wrong.down) == (pin.o, pin.down)
+    with pytest.raises(NormSourceError, match="projection producer differs from its decode pin"):
+        admit_rms_norm_source(config, object(), source, handoff=handoff, projections=wrong)
+
+
+@pytest.mark.parametrize("field", ["raw_sha256", "q12_sha256", "layout"])
+def test_projection_certificate_refuses_changed_matrix_contract(tmp_path, field):
+    config, source, handoff, pin = _projection_fixture(tmp_path)
+    wrong = replace(pin, down=replace(pin.down, **{field: "0" * 64}))
+    with pytest.raises(NormSourceError, match="projection"):
+        admit_rms_norm_source(config, SafeTensorStore(tmp_path), source, handoff=handoff,
+                              projections=_sign_projection(handoff, wrong))
 
 
 def test_producer_rejects_decode_only_residual_reordering(tmp_path, monkeypatch):

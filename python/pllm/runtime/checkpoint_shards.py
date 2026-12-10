@@ -128,10 +128,10 @@ class _AdmittedTensorStore(SafeTensorStore):
         value = np.frombuffer(raw, dtype=FLOAT_DTYPES[source_dtype]).reshape(shape)
         return self._convert(value, dtype)
 
-    def read_float_vector_bytes(self, key, *, width, dtype):
+    def read_float_tensor_bytes(self, key, *, shape, dtype):
         spec = self._specs.get(key)
-        if spec is None or spec[1:3] != ((width,), dtype) or dtype not in FLOAT_DTYPES:
-            raise TensorStoreError("float vector metadata differs from its pin")
+        if spec is None or spec[1:3] != (shape, dtype) or dtype not in FLOAT_DTYPES:
+            raise TensorStoreError("float tensor metadata differs from its pin")
         filename, _, _, offset, size = spec
         return source_io._read_range(self.root / filename, self._identities[filename], offset, size)
 

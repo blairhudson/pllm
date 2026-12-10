@@ -82,6 +82,7 @@ class _MetadataTensorStore(SafeTensorStore):
 
     _discover = _load_quantization_config = _unavailable
     get = get_slice = iter_slices = source_signature = read_float_vector_bytes = _unavailable
+    read_float_tensor_bytes = _unavailable
 
 
 def _tensor_geometry(contract):
