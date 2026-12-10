@@ -16,7 +16,7 @@ class SharedKVCache:
     key: SharedTensor | None = None
     value: SharedTensor | None = None
 
-    def append(self, key: SharedTensor, value: SharedTensor) -> None:
+    def append(self, key: SharedTensor, value: SharedTensor, *, independent_units: bool = False) -> None:
         if (
             key.session_id != self.session_id
             or value.session_id != self.session_id
@@ -24,7 +24,7 @@ class SharedKVCache:
             or value.party != self.party
         ):
             raise SharedMPCError("KV share belongs to another party or session")
-        if key.shape != value.shape or key.scale != value.scale or key.values.ndim != 4:
+        if key.shape != value.shape or key.values.ndim != 4 or (not independent_units and key.scale != value.scale):
             raise SharedMPCError("KV shares are incompatible")
         if self.key is None:
             next_key, next_value = key.values.copy(), value.values.copy()

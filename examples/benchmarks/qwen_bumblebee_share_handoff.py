@@ -225,13 +225,55 @@ class WideQueryPlan:
         return encode_frame(self.lane_header(role), residues.tobytes())
 
     def exact_slots(self):
-        from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection, RADIX_FLOOR_BITS
-        from pllm.runtime.shared_mpc import ExactSessionSlot
+        from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection
 
         if type(self.projection) is not RadixProjection:
             return ()
-        return tuple(ExactSessionSlot(row.floor_operation(), row.shape, RADIX_FLOOR_BITS, "beaver")
-                     for row in (*self.keys, self.projection))
+        return _radix_floor_slots((*self.keys, self.projection))
+
+
+def _radix_floor_slots(rows):
+    from examples.benchmarks.qwen_bumblebee_wide_rope import RADIX_FLOOR_BITS
+    from pllm.runtime.shared_mpc import ExactSessionSlot
+
+    return tuple(ExactSessionSlot(row.floor_operation(), row.shape, RADIX_FLOOR_BITS, "beaver") for row in rows)
+
+
+@dataclass(frozen=True)
+class RadixKVPlan:
+    """Bind ordered K/V cohorts and independently scaled exact floors."""
+
+    keys: tuple
+    values: tuple
+    _operation: bytes = field(init=False, repr=False)
+
+    def __post_init__(self):
+        from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection
+
+        if (type(self.keys) is not tuple or type(self.values) is not tuple
+                or len(self.keys) != len(key.SCHEDULE) or len(self.values) != len(self.keys)):
+            raise ValueError("invalid generated radix KV schedule")
+        root = self.keys[0]
+        if type(root) is not RadixProjection:
+            raise ValueError("invalid generated radix KV schedule")
+        for rows, rotate in ((self.keys, True), (self.values, False)):
+            for row, step in zip(rows, key.SCHEDULE, strict=True):
+                if (type(row) is not RadixProjection or row.rotate is not rotate
+                        or row.shape != key.KEY_SHAPE or (row.phase, row.position) != step
+                        or (row.plan, row.session, row.request, row.codebook) !=
+                           (root.plan, root.session, root.request, root.codebook)
+                        or row.floor_scale != rows[0].floor_scale):
+                    raise ValueError("generated radix KV row binding differs")
+
+        object.__setattr__(self, "_operation", sha256(b"generated.bfv.radix255-kv.v1\0" + b"".join(
+            k.operation() + v.operation() for k, v in zip(self.keys, self.values, strict=True)
+        )).digest())
+
+    def operation(self):
+        return self._operation
+
+    def exact_slots(self):
+        return _radix_floor_slots(row for pair in zip(self.keys, self.values, strict=True) for row in pair)
 
 
 def _check_query_residues(residues):
@@ -320,7 +362,7 @@ async def _lift_residues(binding, operation, lanes, role, residues, lift_lane):
 class NativeKeyCache:
     """Generated-only role-local centered lift and shared KV append."""
 
-    def __init__(self, compute, bindings, *, query=None, resident=None):
+    def __init__(self, compute, bindings, *, query=None, resident=None, projected_kv=None):
         self._bindings = tuple(bindings)
         schedule = tuple((binding.phase, binding.position) for binding in self._bindings)
         raw = bool(self._bindings) and self._bindings[0].wire_kind != _KIND
@@ -334,9 +376,13 @@ class NativeKeyCache:
         from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection
 
         radix = type(self._bindings[0]) is RadixProjection
-        if (radix and (query is None or compute.truncation_method != "exact"
+        if projected_kv is not None and (type(projected_kv) is not RadixKVPlan
+                or projected_kv.keys != self._bindings or query is not None or raw_decode):
+            raise ValueError("generated projected KV commitment differs")
+        exact = projected_kv if projected_kv is not None else query
+        if (radix and (exact is None or compute.truncation_method != "exact"
                        or compute.preprocessing.exact_admission is None
-                       or compute.preprocessing.exact_admission.slots != query.exact_slots())):
+                       or compute.preprocessing.exact_admission.slots != exact.exact_slots())):
             raise ValueError("radix join requires its peer-bound exact floor schedule")
         if (resident is not None) != raw_decode:
             raise ValueError("only a standalone wide decode requires a resident KV prefix")
@@ -346,6 +392,8 @@ class NativeKeyCache:
             if query.keys != self._bindings:
                 raise ValueError("generated Q commitment differs from resident K schedule")
             operations += query.operation()
+        if projected_kv is not None:
+            operations += projected_kv.operation()
         if (
             any(
                 binding.plan.hex() != commitment.model_fingerprint
@@ -364,6 +412,8 @@ class NativeKeyCache:
         self._retired = False
         self._query = query
         self._query_spent = False
+        self._projected_kv = projected_kv
+        self._pending_key = None
         self._cache = SharedKVCache(compute.runtime.session_id, compute.runtime.party,
                                      len(key.SCHEDULE) if raw_decode else len(schedule))
         if raw_decode:
@@ -382,6 +432,8 @@ class NativeKeyCache:
             raise ValueError("generated KV append already active")
         if self._retired:
             raise ValueError("generated KV owner retired")
+        if self._projected_kv is not None:
+            raise ValueError("generated projected KV requires bound K/V cohorts")
         self._busy = True
         peer = self._compute.peer
         role = self._cache.party
@@ -426,16 +478,7 @@ class NativeKeyCache:
                 elif client_bias is not None:
                     raise ValueError("post-RoPE K cannot accept a second bias")
                 keys = SharedTensor(self._cache.session_id, operation, role, words, scale)
-            # Stage the complete row locally before either side commits.
-            staged = SharedKVCache(self._cache.session_id, role, self._cache.maximum_tokens,
-                                   self._cache.key, self._cache.value)
-            staged.append(keys, value)
-            for tensor in staged.tensors():
-                tensor.values.flags.writeable = False
-            if await peer.exchange("centered_lift.kv_ready", operation, b"") != b"":
-                raise ValueError("invalid generated KV readiness frame")
-            self._cache = staged
-            self._next += 1
+            await self._commit_row(keys, value, operation)
             if binding.wire_kind != _KIND:
                 keys.values.flags.writeable = False
                 return keys
@@ -449,6 +492,63 @@ class NativeKeyCache:
             raise
         finally:
             self._busy = False
+
+    async def _commit_row(self, keys, values, operation):
+        # Stage both complete local shares before either side advertises readiness.
+        staged = SharedKVCache(self._cache.session_id, self._cache.party, self._cache.maximum_tokens,
+                               self._cache.key, self._cache.value)
+        staged.append(keys, values, independent_units=self._projected_kv is not None)
+        for tensor in staged.tensors():
+            tensor.values.flags.writeable = False
+        if await self._compute.peer.exchange("centered_lift.kv_ready", operation, b"") != b"":
+            raise ValueError("invalid generated KV readiness frame")
+        self._cache = staged
+        self._next += 1
+
+    async def consume_kv(self, binding, frame, digits, take_endpoint, *, client_bias=None):
+        """Consume K then V for one row; a completed K is private staging until V is ready."""
+        plan = self._projected_kv
+        if self._busy or self._retired or plan is None:
+            raise ValueError("generated projected KV owner unavailable")
+        self._busy = True
+        peer = self._compute.peer
+        try:
+            rows = plan.values if self._pending_key is not None else plan.keys
+            if self._next >= len(rows) or binding != rows[self._next]:
+                raise ValueError("generated projected KV cohort differs")
+            local = await self._consume_radix(binding, frame, digits, take_endpoint, client_bias,
+                                              join=plan.operation())
+            if local is not None:
+                if self._pending_key is None:
+                    self._pending_key = local
+                else:
+                    await self._commit_row(self._pending_key, local, binding.operation().hex())
+                    self._pending_key = None
+        except BaseException:
+            self._pending_key = None
+            self._clear_radix()
+            self._retired = True
+            peer.state.abort("generated projected KV append failed")
+            self._compute.preprocessing.cancel()
+            await peer.close()
+            raise
+        finally:
+            self._busy = False
+
+    async def consume_kv_reply(self, phase, position, residues, product, take_endpoint, *, client_bias=None):
+        """Owned BFV sink after role-local masked reply validation."""
+        plan = self._projected_kv
+        if plan is None:
+            raise ValueError("generated projected KV owner unavailable")
+        binding = product.projection
+        frame = None
+        if (phase, position) == (binding.phase, binding.position):
+            try:
+                frame = radix_frame(binding, self._cache.party, product.digits, residues, join=plan.operation())
+            except ValueError:
+                # Route malformed replies through the common abort/retirement path.
+                pass
+        await self.consume_kv(binding, frame, product.digits, take_endpoint, client_bias=client_bias)
 
     async def _lift_lane(self, take_endpoint, role, residue, modulus, factor, shift, context):
         peer = self._compute.peer
@@ -584,6 +684,7 @@ class NativeKeyCache:
             raise ValueError("generated KV append already active")
         self._retired = True
         self._low_dot = None
+        self._pending_key = None
         self._clear_radix()
         self._compute.preprocessing.cancel()
         await self._compute.peer.close()

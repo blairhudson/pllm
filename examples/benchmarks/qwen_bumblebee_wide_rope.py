@@ -156,8 +156,13 @@ class RawDotPlan:
     phase: str = key.SCHEDULE[-1][0]
     position: int = key.SCHEDULE[-1][1]
     heads: int = key.HEADS
+    rotate: bool = True
 
-    wire_kind = "generated.bfv.raw_dot_wide_rope.v1"
+    @property
+    def wire_kind(self):
+        return ("generated.bfv.raw_dot_wide_rope.v1" if self.rotate
+                else "generated.bfv.raw_dot_wide_value.v1")
+
     lift_scale = Fraction(1)
     shift = 1  # The existing factor contract derives 2; lift is exact identity.
 
@@ -201,7 +206,7 @@ class RawDotPlan:
         scale = self.target_scale
         if (scale.numerator != 1 or not 2 <= scale.denominator <= 1 << 63
                 or scale != self.input_scale * _dyadic_weight_envelope(self.weight_scales) / (1 << BITS)):
-            raise ValueError("wide Q/K identity or scale differs")
+            raise ValueError("wide projection identity or scale differs")
 
     def wide_row(self, role, words, client_bias):
         channels = self.heads * key.DIM
@@ -325,10 +330,12 @@ class RadixBfvProduct:
         return sha256(b"generated.bfv.radix255-query.v1\0" + join + self.operation()).digest()
 
 
-def admit_radix(plan, session, request, weights, bias, phase_position, codebook, *, heads):
+def admit_radix(plan, session, request, weights, bias, phase_position, codebook, *, heads, rotate=True):
     channels = heads * key.DIM
     limit = PROFILES["radix255"]
     if (any(type(digest) is not bytes or len(digest) != 32 for digest in (plan, session, request))
+            or type(rotate) is not bool or heads not in (key.HEADS, key.WIDTH // key.DIM)
+            or (not rotate and heads != key.HEADS)
             or phase_position not in key.SCHEDULE or codebook.profile != "radix255"
             or weights.values.shape != (channels, key.WIDTH) or weights.values.dtype != np.int32
             or np.any((weights.values < -limit) | (weights.values > limit))
@@ -339,9 +346,11 @@ def admit_radix(plan, session, request, weights, bias, phase_position, codebook,
     digits = _radix_digits(weights.values)
     limb_bounds = radix_dot_bounds(digits)
     raw_bounds = tuple(map(int, limit * np.abs(weights.values.astype(np.int64)).sum(axis=1)))
+    if max(raw_bounds) >= 1 << 63:
+        raise PublicWideRefusal("recombined radix dot exceeds signed ring64")
     row, encoded_bias = _plan_rotation(
         plan, session, request, weights, bias, phase_position, codebook, heads,
-        tuple(map(max, zip(*limb_bounds, strict=True))), raw_bounds,
+        tuple(map(max, zip(*limb_bounds, strict=True))), raw_bounds, rotate=rotate,
     )
     return RadixProjection(row, limb_bounds), encoded_bias, tuple(_freeze_array(d) for d in digits)
 
@@ -388,7 +397,7 @@ def _plan_row(plan, session, request, weights, bias, phase_position, public_code
 
 
 def _plan_rotation(plan, session, request, weights, bias, phase_position, public_codebook,
-                   heads, digit_bounds, raw_bounds):
+                   heads, digit_bounds, raw_bounds, *, rotate=True):
     channels = heads * key.DIM
     scales = tuple(map(float, weights.scales))
     common = _dyadic_weight_envelope(scales)
@@ -401,16 +410,21 @@ def _plan_rotation(plan, session, request, weights, bias, phase_position, public
     if any(abs(code) >= 1 << 63 for code in codes):
         raise PublicWideRefusal("raw dot bias exceeds signed wide range")
     phase, position = phase_position
-    cosine, sine = _tables(position)
-    cosine = np.tile(cosine[:key.DIM], heads)
-    sine = np.tile(sine[:key.DIM], heads)
-    lanes = np.arange(channels).reshape(heads, key.DIM)
-    partner = tuple(map(int, np.roll(lanes, key.DIM // 2, axis=1).ravel()))
-    signs = np.tile(np.repeat([-1, 1], key.DIM // 2), heads)
     unit = (1 << BITS) / float(common)
-    diagonal = tuple(round(float(c) * s * unit) for c, s in zip(cosine, scales, strict=True))
-    cross = tuple(round(float(s) * int(sign) * scales[j] * unit)
-                  for s, sign, j in zip(sine, signs, partner, strict=True))
+    if rotate:
+        cosine, sine = _tables(position)
+        cosine = np.tile(cosine[:key.DIM], heads)
+        sine = np.tile(sine[:key.DIM], heads)
+        lanes = np.arange(channels).reshape(heads, key.DIM)
+        partner = tuple(map(int, np.roll(lanes, key.DIM // 2, axis=1).ravel()))
+        signs = np.tile(np.repeat([-1, 1], key.DIM // 2), heads)
+        diagonal = tuple(round(float(c) * s * unit) for c, s in zip(cosine, scales, strict=True))
+        cross = tuple(round(float(s) * int(sign) * scales[j] * unit)
+                      for s, sign, j in zip(sine, signs, partner, strict=True))
+    else:
+        partner = tuple(range(channels))
+        diagonal = tuple(round(s * unit) for s in scales)
+        cross = (0,) * channels
     magnitude = [d + abs(b) for d, b in zip(raw_bounds, codes, strict=True)]
     bounds = tuple(abs(diagonal[i]) * magnitude[i] + abs(cross[i]) * magnitude[j]
                    for i, j in enumerate(partner))
@@ -419,7 +433,7 @@ def _plan_rotation(plan, session, request, weights, bias, phase_position, public
     local_bias = np.array(codes, dtype="<i8")
     binding = RawDotPlan(plan, session, request, sha256(weights.values.tobytes()).hexdigest(), scales, target,
                            digit_bounds, diagonal, cross, partner, sha256(local_bias.tobytes()).hexdigest(), bounds,
-                         public_codebook, phase=phase, position=position, heads=heads)
+                          public_codebook, phase=phase, position=position, heads=heads, rotate=rotate)
     local_bias.flags.writeable = False
     return binding, local_bias
 

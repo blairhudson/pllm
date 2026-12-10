@@ -2805,8 +2805,9 @@ resident sentinel V, through the raw grouped score boundary.
    common post-dot affine/scale step, with identity instead of rotation
    for V. Require signed BFV no-wrap for every product, signed
    recombination and bias bounds, and a strict exact-truncation gap
-   before issuance. Existing `SharedKVCache.append` and the consuming
-   handoff require equal K/V scale. Preserve stable shape and scale
+    before issuance. The existing cache callers require equal K/V scale.
+    The generated radix K/V handoff opts into independent units while
+    preserving stable shape and scale
    independently per member, with group geometry and shared generation
    unchanged; do not relabel V as K scale. Bind both completed row owners
    to the same session, request, row and generation before readiness
@@ -2878,6 +2879,70 @@ allocation/admission (including peer frames and one-use material),
 and pinned V/softmax accuracy remain open. The current
 5,040,228,808 B launch quote applies only to the completed QK packet.
 No checkpoint, provider, native, or build work was needed for this audit.
+
+**Generated floor25 V handoff (lightweight).** The owned coefficient
+driver can now interleave K-low/low through K-high/high, then all four
+V products, at each existing 4+1 position. It reuses one BFV setup and
+sends a second, separately validated weight frame. The pre-dealer
+schedule verifies both plane sets, their signed BFV product bounds,
+matching activation planes, and the K/V geometry. Full-word dot
+recombination, client-only bias, and signed wide/floor bounds are
+checked before material issue. V uses a separately bound inverse unit
+and identity in place of RoPE. Each role stages its completed K floor
+until the corresponding V floor and bilateral readiness complete;
+only then does it install both rows at the next resident generation.
+
+The generated projection-only diagnostic compares 640 signed V codes
+against an independent full-word integer oracle after both owners and
+sockets retire. FP64 NRMSE is **0.05843%** and maximum error/reference RMS
+is **0.20822%** (unchanged 1%/5% screens). A final V lift refusal spends
+all 5,120 K/V lift pairs and cancels the unused V floor; a swapped final
+cohort spends 4,992 pairs and cancels 128. Both faults keep the first
+four K/V rows byte-for-byte, discard the staged fifth K and partial V,
+retire both roles, empty their inventories, and publish nothing.
+Generated controls also reject substituted activation planes and a
+signed-wide overflow before provisioning. Masked BFV residues and
+centered lift are stubbed; peer exact floors, KV installation and
+publication/retirement gates run through the ordinary shared APIs.
+The focused suite passed **195 tests**, with 3 opt-ins skipped and 28 HE
+cases deselected:
+
+```sh
+env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv/bin/python -m pytest -q -m 'not he' \
+  tests/test_qwen_bumblebee_trained_key.py tests/test_qwen_bumblebee_query_rope.py \
+  tests/test_shared_attention_bounds.py
+```
+
+| Geometry estimate | Added V | Q/K/V total, before softmax |
+|---|---:|---:|
+| BFV replies | 20 | 56 |
+| Framed BFV bytes, sharing K setup | 5,874,780 | 38,563,680 |
+| One-use centered lift pairs | 2,560 | 8,704 |
+| Inner lift bytes | 4,687,360 | 15,937,024 |
+| Floor25 mask elements / carry products | 640 / 15,360 | 2,176 / 52,224 |
+| Floor25 bidirectional opening bodies | 501,760 B | 1,705,984 B |
+
+The K/V-only transport quotes 40 BFV replies and 16,571,072 framed
+bytes. Quotes exclude peer envelopes, provisioning and score/softmax
+traffic. Added V floor material uses 1,024,000 B of resident two-role
+mask/triple ring arrays before object and dealer scratch. For a future
+serialized K/V-then-Q run, budget a conservative **5,070,375,368 B**
+launch with 2 GiB reserve: take the existing 5,040,228,808 B pinned QK
+quote, add eight 8-byte equivalents for V matrix work (7,340,032 B)
+and 16 MiB for V floor records, staging, frame and terminal scratch,
+then add 25% to the increment. Keep the 2 GiB ongoing reserve, 8 GiB
+sampled cap, normal pressure and zero swap growth through retirement
+and handoff. This is an estimate; native reply noise and allocation
+are unmeasured for this seam.
+
+The next consumer still needs a protected conversion from QK's
+`S_q*S_k` denominator to the softmax unit with the exact `1/8` factor,
+a certified logit range and five-position normalization/weighted-V
+accuracy. Decode position 4 must see all five keys; a prefill test
+must check causal exclusion separately. Shared additive attention
+still assumes common Q/K/V scale; SIGMA's masked Q12 edge and
+three-position contract do not accept these independent ring64 units
+or five positions. No softmax or SIGMA contract was changed.
 
 Reproduce the generated aggregate with the verified isolated Python:
 

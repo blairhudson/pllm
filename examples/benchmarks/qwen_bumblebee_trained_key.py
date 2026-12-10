@@ -577,8 +577,8 @@ def _radix_k_schedule(weights, rows):
     bindings = tuple(binding for binding, _ in rows)
     if (any(type(b) is not RadixProjection or b.shape != KEY_SHAPE for b in bindings)
             or tuple((b.phase, b.position) for b in bindings) != SCHEDULE
-            or any((b.plan, b.session, b.request, b.codebook) !=
-                   (bindings[0].plan, bindings[0].session, bindings[0].request, bindings[0].codebook)
+            or any((b.plan, b.session, b.request, b.codebook, b.rotate) !=
+                   (bindings[0].plan, bindings[0].session, bindings[0].request, bindings[0].codebook, bindings[0].rotate)
                    for b in bindings)):
         raise ValueError("invalid supervised radix K schedule")
     _radix_k_planes(bindings, weights)
@@ -592,8 +592,25 @@ def _radix_k_schedule(weights, rows):
     return bindings, tuple(products), tuple(input_rows), tuple(schedule)
 
 
-def _radix_k_wire_quote(products, schedule):
-    setup = coefficient.PARAMS_BYTES + coefficient.GALOIS_BYTES + RADIX_WEIGHT_BYTES + 3 * 4
+def _radix_kv_schedule(keys, values):
+    from examples.benchmarks.qwen_bumblebee_share_handoff import RadixKVPlan
+    from examples.benchmarks.qwen_bumblebee_wide_rope import RADIX_PRODUCTS
+
+    k, kp, ki, _ = _radix_k_schedule(*keys)
+    v, vp, vi, _ = _radix_k_schedule(*values)
+    contract = RadixKVPlan(k, v)
+    if any(not np.array_equal(a, b) for a, b in zip(ki, vi, strict=True)):
+        raise ValueError("radix K/V must derive from the same activation planes")
+    cohort = len(RADIX_PRODUCTS)
+    order = range(0, len(kp), cohort)
+    products = tuple(product for i in order for product in (*kp[i:i + cohort], *vp[i:i + cohort]))
+    inputs = tuple(row for i in order for row in (*ki[i:i + cohort], *vi[i:i + cohort]))
+    return contract, products, inputs, tuple((p.projection.phase, p.projection.position) for p in products)
+
+
+def _radix_k_wire_quote(products, schedule, *, weight_frames=1):
+    setup = coefficient.PARAMS_BYTES + coefficient.GALOIS_BYTES + weight_frames * RADIX_WEIGHT_BYTES
+    setup += (2 + weight_frames) * 4
     return setup + sum(
         2 * (coefficient.CIPHERTEXT_BYTES + 4) + 5
         + len(encode_frame(_header("coefficient_query", phase, pos, product)))
@@ -603,7 +620,7 @@ def _radix_k_wire_quote(products, schedule):
 
 
 def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, public_rope=False,
-              raw_bindings=None, limbs=None, resources=None, radix=False):
+              raw_bindings=None, limbs=None, resources=None, radix=False, radix_value_bindings=None):
     from tenseal import sealapi as seal
     from pllm import _native as native
 
@@ -623,6 +640,9 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, 
         if radix:
             weights = _radix_k_weights(raw)
             planes = _radix_k_planes(raw_bindings, weights)
+            if radix_value_bindings is not None:
+                value_weights = _radix_k_weights(_receive(connection, RADIX_WEIGHT_BYTES, resources))
+                value_planes = _radix_k_planes(radix_value_bindings, value_weights)
         else:
             weights = QuantizedWeight(np.frombuffer(raw[:count], np.int8).reshape(CHANNELS, WIDTH),
                                         np.frombuffer(raw[count:], "<f4"), 8)
@@ -654,9 +674,13 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, 
             if raw_bindings is None:
                 rotation = (public_plans[row][0] if public_rope else
                             linear._generated_rotation(weights.values, weights.scales, (position,))[0])
+            selected = weights.values
+            if radix:
+                selected = limb.select_weight(value_planes if radix_value_bindings is not None
+                                               and not limb.projection.rotate else planes)
             packed, share = coefficient._project_and_mask(
                 query, seal, native, context, keys, directory,
-                limb.select_weight(planes) if radix else weights.values, pack_owned=pack_owned,
+                selected, pack_owned=pack_owned,
             )
             response = coefficient.save_frame(packed, directory / "reply", coefficient.CIPHERTEXT_BYTES)
             if pack_owned is not None:
@@ -840,11 +864,13 @@ def benchmark(resources, *, bounded=False, expected_source_digest=None):
 
 
 def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, owned=False,
-                    generated_sinks=None, generated_public_rope=False, generated_raw_plan=None,
-                    generated_wide=None, generated_radix=None):
+                     generated_sinks=None, generated_public_rope=False, generated_raw_plan=None,
+                     generated_wide=None, generated_radix=None, generated_radix_value=None):
     if owned and not callable(getattr(coefficient.packing, "pack_lwes_owned", None)):
         raise RuntimeError("owned packing requires the shared pack_lwes_owned API")
     radix = generated_radix is not None
+    if generated_radix_value is not None and not radix:
+        raise ValueError("generated radix V requires an ordered K/V projection")
     wide = generated_wide is not None or radix
     if radix and (generated_wide is not None or generated_sinks is None or generated_public_rope
                   or resources is None or schedule != SCHEDULE):
@@ -867,9 +893,14 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
                   quantize_activation_per_row(normalized, bits=8, scales=raw_scale))
     limbs = (None,) * len(schedule)
     bindings = None
+    value_bindings = None
     if radix:
         weights, rows = generated_radix
-        bindings, limbs, input_rows, schedule = _radix_k_schedule(weights, rows)
+        if generated_radix_value is None:
+            bindings, limbs, input_rows, schedule = _radix_k_schedule(weights, rows)
+        else:
+            kv, limbs, input_rows, schedule = _radix_kv_schedule(generated_radix, generated_radix_value)
+            bindings, value_bindings = kv.keys, kv.values
     elif wide:
         weights, rows = generated_wide
         bindings = tuple(binding for binding, _, _ in rows)
@@ -936,7 +967,7 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
                 _provider, child, None, schedule,
                 pack_owned=coefficient.packing.pack_lwes_owned, consume=consume_provider,
                 public_rope=generated_public_rope, raw_bindings=bindings, limbs=limbs, resources=resources,
-                radix=radix,
+                radix=radix, radix_value_bindings=value_bindings,
             )
         else:
             terminal, sender = (stack.enter_context(end) for end in socket.socketpair())
@@ -956,6 +987,10 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
         try:
             values = weights.values.astype("<i4", copy=False) if radix else weights.values
             _send(connection, values.tobytes() + weights.scales.astype("<f4", copy=False).tobytes(), resources)
+            if value_bindings is not None:
+                value_weights, _ = generated_radix_value
+                _send(connection, value_weights.values.astype("<i4", copy=False).tobytes()
+                      + value_weights.scales.astype("<f4", copy=False).tobytes(), resources)
             if setup is not None:
                 _send(connection, setup, resources)
             _send(connection, parameter_frame, resources)
@@ -1022,9 +1057,10 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
     if generated_sinks is not None:
         stats = {"rows": records, "local_setup_bytes": len(parameter_frame) + len(galois_frame)}
         if radix:
-            stats["framed_bfv_bytes"] = (stats["local_setup_bytes"] + RADIX_WEIGHT_BYTES + 3 * 4
-                                         + sum(r["query_bytes"] + r["reply_bytes"] + 13 for r in records))
-            if stats["framed_bfv_bytes"] != _radix_k_wire_quote(limbs, schedule):
+            frames = 1 if value_bindings is None else 2
+            stats["framed_bfv_bytes"] = (stats["local_setup_bytes"] + frames * RADIX_WEIGHT_BYTES + (2 + frames) * 4
+                                          + sum(r["query_bytes"] + r["reply_bytes"] + 13 for r in records))
+            if stats["framed_bfv_bytes"] != _radix_k_wire_quote(limbs, schedule, weight_frames=frames):
                 raise RuntimeError("radix K traffic differs from its fixed framing")
         return stats
 

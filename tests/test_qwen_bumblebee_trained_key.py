@@ -2154,6 +2154,222 @@ def test_generated_radix_projection_only(monkeypatch):
     assert _check_radix_floor_join("projection", monkeypatch)["signed_projection_codes"] == 1536
 
 
+@pytest.mark.parametrize("case", ["projection", "late-v", "swapped-v", "wide-overflow"])
+def test_generated_radix_projected_kv(case, monkeypatch, tmp_path, admitted_darwin, record_property):
+    """Exercise the owned BFV sink with synthetic masked residues and the real peer/floors."""
+    from fractions import Fraction
+
+    from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+    from pllm.runtime.shared_mpc import PartyRuntime, PreprocessingBurnLedger, ReferenceDealer, reconstruct
+    from pllm.runtime.shared_party import LocalPreprocessingInventory, SharedComputeParty
+    from pllm.runtime.shared_session import SharedPeerConnection, SharedSessionCommitment, SharedSessionState
+
+    x, gamma, (_, (kw, kb)) = precision._fixture()
+    # Different weights, independent unit, signed bias, and no RoPE on V.
+    vw, vb = np.roll(kw, 9, axis=1) * np.float32(8), -kb * np.float32(8)
+    book = wide.codebook("radix255", gamma)
+    ids = b"p" * 32, b"s" * 32, b"r" * 32
+    plan, session, request = (value.hex() for value in ids)
+
+    def prepare(matrix, bias, *, rotate):
+        weights = precision._radix_weights(matrix)
+        admitted = tuple(wide.admit_radix(*ids, weights, bias, step, book, heads=trained.HEADS,
+                                         rotate=rotate) for step in trained.SCHEDULE)
+        rows = tuple((binding, tuple(map(wide._freeze_array, book.encode(row[None]))))
+                     for (binding, _, _), row in zip(admitted, x, strict=True))
+        bindings, products, inputs, steps = trained._radix_k_schedule(weights, rows)
+        return weights, bindings, products, inputs, steps, tuple(bias for _, bias, _ in admitted), rows
+
+    k = prepare(kw, kb, rotate=True)
+    if case == "wide-overflow":
+        def no_dealer(*args, **kwargs):
+            pytest.fail("V admission must fail before dealer issue")
+
+        monkeypatch.setattr(ReferenceDealer, "__init__", no_dealer)
+        with pytest.raises(wide.PublicWideRefusal, match="strict signed gap|signed wide range"):
+            prepare(vw, np.full_like(vb, 1e8), rotate=False)
+            ReferenceDealer(session)
+        return
+    v = prepare(vw, vb, rotate=False)
+    kv, products, inputs, steps = trained._radix_kv_schedule((k[0], k[-1]), (v[0], v[-1]))
+    assert v[1][0].floor_scale * 8 == k[1][0].floor_scale
+    assert all(trained._radix_k_wire_quote(src[2], src[4]) == 10_696_292 for src in (k, v))
+    assert tuple(p.projection.rotate for p in products) == ((True,) * 4 + (False,) * 4) * 5
+    for i in range(0, len(inputs), 8):
+        for k_input, v_input in zip(inputs[i:i + 4], inputs[i + 4:i + 8], strict=True):
+            np.testing.assert_array_equal(k_input, v_input)
+    wrong_rows = ((v[-1][0][0], v[-1][1][1]), *v[-1][1:])
+    with pytest.raises(ValueError, match="same activation planes"):
+        trained._radix_kv_schedule((k[0], k[-1]), (v[0], wrong_rows))
+    record_property("quoted_kv_framed_bfv_bytes", trained._radix_k_wire_quote(products, steps, weight_frames=2))
+    slots = kv.exact_slots()
+    dealer = ReferenceDealer(session, opened_element_budget=1280)
+    admission = dealer.admit_exact_session(request, slots)
+    inventories = [LocalPreprocessingInventory(session, r, capacity=250) for r in (0, 1)]
+    for slot in slots:
+        for inventory, mask in zip(inventories, dealer.exact_truncation_masks(
+                slot.shape, slot.operation_id, bits=slot.bits), strict=True):
+            inventory.add_exact_truncation(slot.operation_id, mask)
+        for bit in range(1, slot.bits):
+            op = f"{slot.operation_id}.carry.{bit}"
+            for inventory, triple in zip(inventories, dealer.multiplication_triples(slot.shape, op), strict=True):
+                inventory.add_triple(op, triple)
+    for inventory in inventories:
+        inventory.bind_exact_admission(admission)
+
+    async def run(resources):
+        fingerprints = "a" * 64, "b" * 64
+        commitment = SharedSessionCommitment(
+            session, "generated-radix-kv", plan, request,
+            sha256(b"".join(row.operation() for row in kv.keys) + kv.operation()).hexdigest(),
+            fingerprints, 2 * 5120 + 250 + 5, schedule_digest=admission.schedule_digest,
+        )
+        a, b = asyncio.Queue(maxsize=2), asyncio.Queue(maxsize=2)
+        sockets = _LiftLoopback(a, b), _LiftLoopback(b, a)
+        computes = [
+            SharedComputeParty(
+                PartyRuntime(session, role, burn_ledger=PreprocessingBurnLedger(capacity=250)),
+                SharedPeerConnection(SharedSessionState(commitment, party=role), socket,
+                                     max_payload_bytes=1 << 20, timeout_seconds=5,
+                                     authenticated_peer_fingerprint=fingerprints[1 - role]),
+                inventories[role], max_opening_elements=128, truncation="exact",
+            )
+            for role, socket in enumerate(sockets)
+        ]
+        owners = [handoff.NativeKeyCache(c, kv.keys, projected_kv=kv) for c in computes]
+        pending = {}
+        spent = set()
+        pairs = 0
+        rng = np.random.default_rng(33)
+        fail_at = v[2][-1].operation(), 127
+
+        async def lift(owner, _, role, residue, modulus, factor, shift, context):
+            nonlocal pairs
+            address = context["operation"], context["first_tensor_index"]
+            token = address, role
+            assert (modulus, factor, shift) == (trained.MODULUS, 2, 1)
+            assert (context["plan"], context["session"]) == ids[:2]
+            expected, word = pending.pop(token)
+            assert residue == expected and token not in spent
+            spent.add(token)
+            pairs += role == 0
+            if case == "late-v" and address == fail_at:
+                raise ValueError("injected final V lift refusal")
+            return word
+
+        monkeypatch.setattr(handoff.NativeKeyCache, "_lift_lane", lift)
+
+        async def cohort(src, index, *, swap=False):
+            weights, _, products, inputs, steps, biases, _ = src
+            product = products[index]
+            dot = product.select_weight(wide._radix_digits(weights.values)).astype(np.int64) @ inputs[index]
+            shares = dealer.split(dot, product.operation().hex())
+            residue0 = rng.integers(trained.MODULUS, size=dot.shape, dtype=np.int64)
+            residues = residue0, (dot - residue0) % trained.MODULUS
+            step = steps[index]
+            # Use the actual BFV reply header validator with an opaque stub body.
+            reply = trained.encode_frame(trained._header("masked_coefficient_reply", *step, product), b"x")
+            trained._payload(reply, "masked_coefficient_reply", *step, 1, product)
+            if swap:
+                with pytest.raises(ValueError):
+                    trained._payload(reply, "masked_coefficient_reply", *step, 1, k[2][index])
+            for role in (0, 1):
+                pending.update({((product.operation(), lane), role): (int(residue), int(word))
+                                for lane, (residue, word) in enumerate(zip(residues[role], shares[role].values,
+                                                                         strict=True))})
+            delivered = await asyncio.gather(*(
+                owner.consume_kv_reply(*step, residues[role].astype(trained.linear.SHARE_DTYPE)
+                                       .reshape(trained.KEY_SHAPE), k[2][index] if swap else product, None,
+                                       client_bias=biases[index // 4] if role == 0 and index % 4 == 3 else None)
+                for role, owner in enumerate(owners)
+            ), return_exceptions=True)
+            return delivered
+
+        result = None
+        try:
+            for i in range(5):
+                prior = tuple(owner.tensors() for owner in owners) if i else ()
+                saved = tuple(tuple(t.values.tobytes() for t in row) for row in prior)
+                for index in range(4 * i, 4 * (i + 1)):
+                    assert await cohort(k, index) == [None, None]
+                assert all(owner._next == i and owner._pending_key is not None for owner in owners)
+                for index in range(4 * i, 4 * (i + 1)):
+                    swap = case == "swapped-v" and index == 19
+                    delivered = await cohort(v, index, swap=swap)
+                    if index == 19 and case != "projection":
+                        reason = "cohort differs" if swap else "final V lift refusal"
+                        assert all(type(e) is ValueError and reason in str(e) for e in delivered)
+                    else:
+                        assert delivered == [None, None]
+                if i == 4 and case != "projection":
+                    assert all(inv.remaining == 0 for inv in inventories)
+                    assert all(c.runtime.stats.multiplication_rounds == 9 * 24 for c in computes)
+                    for role, owner in enumerate(owners):
+                        with pytest.raises(ValueError, match="owner unavailable"):
+                            owner.tensors()
+                        assert owner._next == 4 and owner._pending_key is owner._radix_dot is None
+                        for local, before, data in zip(owner._cache.tensors(), prior[role], saved[role], strict=True):
+                            assert local is before and local.values.tobytes() == data
+                else:
+                    assert all(owner._next == i + 1 and owner._pending_key is None for owner in owners)
+            if case == "projection":
+                result = tuple(owner.tensors()[1] for owner in owners)
+        finally:
+            cancelled = len(pending)
+            pending.clear()
+            await asyncio.gather(*(owner.retire() for owner in owners))
+        assert all(s.closed for s in sockets) and all(inv.remaining == 0 for inv in inventories)
+        assert pairs == (4992 if case == "swapped-v" else 5120)
+        assert 2 * pairs == len(spent) and len(spent) + cancelled == 10240
+        if result is None:
+            raise _ExpectedRadixRefusal({"terminal_openings": 0})
+        assert all(c.runtime.stats.multiplication_rounds == 10 * 24 for c in computes)
+        resources.begin_terminal()
+        resources.observe()
+
+        # Independent full-word dot (no limbs or planner coefficients).
+        scales = [Fraction(float(np.float32(float(np.max(np.abs(lane))) / 32512))) for lane in vw]
+        envelope = Fraction(1)
+        while envelope / 2 >= max(scales):
+            envelope /= 2
+        inverse = 2**16 / (book.scale * envelope) / 2**25
+        assert inverse.denominator == 1
+        denominator = inverse.numerator
+        units = [book.scale * s for s in scales]
+        weight_codes = [[round(Fraction(float(w)) / scale) for w in lane]
+                        for lane, scale in zip(vw, scales, strict=True)]
+        expected = []
+        for row in x:
+            activation = [round(Fraction(float(a)) / book.scale) for a in row]
+            expected.append([
+                ((sum(a * int(w) for a, w in zip(activation, lane, strict=True)) +
+                  round(Fraction(float(b)) / unit)) * round(unit * denominator * (1 << 25))) // (1 << 25)
+                for lane, b, unit in zip(weight_codes, vb, units, strict=True)
+            ])
+        assert all(t.scale == denominator for t in result)
+        actual = reconstruct(*result).view("<i8")[0].transpose(1, 0, 2).reshape(5, 128)
+        np.testing.assert_array_equal(actual, expected)
+        assert np.any(actual < 0)
+        fp64 = x.astype(np.float64) @ vw.astype(np.float64).T + vb
+        error = actual / denominator - fp64
+        rms = np.sqrt(np.mean(fp64**2))
+        nrmse, max_error = np.sqrt(np.mean(error**2)) / rms, np.max(np.abs(error)) / rms
+        assert nrmse <= 0.01 and max_error <= 0.05
+        return {"signed_v_codes": actual.size, "nrmse": nrmse, "max_error_over_reference_rms": max_error}
+
+    output = tmp_path / "generated-v.json"
+    if case == "projection":
+        trained._controlled_report(output, trained.MAPPED_POLICY, lambda scope: asyncio.run(run(scope)))
+        report = json.loads(output.read_text())
+        assert report["signed_v_codes"] == 640
+        record_property("generated_v", json.dumps(report, allow_nan=False))
+    else:
+        evidence = _qualify_radix_refusal(trained.MAPPED_POLICY, lambda scope: asyncio.run(run(scope)))
+        assert evidence["terminal_openings"] == 0
+        assert not output.exists() and not list(tmp_path.glob(".generated-v.json-*"))
+
+
 def _check_radix_floor_join(case, monkeypatch, resources=None):
     from examples.benchmarks import qwen_bumblebee_qk_precision as precision
 
@@ -2479,7 +2695,7 @@ def _qualify_radix_refusal(policy, run):
         except _ExpectedRadixRefusal as refusal:
             counters, = refusal.args
         else:
-            raise AssertionError("expected final Q product refusal")
+            raise AssertionError("expected final radix product refusal")
         resources.begin_terminal()
         entry.run(entry.records["retire"])
         # Capture a live post-retirement reading before finish requests the
