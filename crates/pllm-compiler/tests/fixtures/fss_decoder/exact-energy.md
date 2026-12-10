@@ -1059,11 +1059,14 @@ The opt-in packet defines expected success (4,037 records, 951 frames,
 digest (41), rotary (42), authenticated NaN append (44), same-length late
 payload corruption (45), late file truncation (46) and dtype mismatch
 (47). Buffered and streaming append refusals share exit 44. The launcher
-counts a classified refusal only after scope release, clean resource and
-retirement acknowledgements within the terminal deadline, the expected
-child status, and empty scratch. The separate native continuation control
-checks a 64 KiB frame plus a short BF16 tail and refusal on tail truncation
-after the first append. With a same-frozen-commit release wheel and the installed-runtime
+counts a classified refusal only after successful lease and cleanup-slot
+drain, scope release, clean resource and retirement acknowledgements
+within the terminal deadline, the expected child status, and empty
+scratch. A drain failure surfaces with the original child refusal as
+its cause, even if process-scope release succeeded. The separate native
+continuation control checks a 64 KiB frame plus a short BF16 tail and
+refusal on tail truncation after the first append. With a same-frozen-commit
+release wheel and the installed-runtime
 Darwin preflight above, the exact native selector for later review is:
 
 ```sh

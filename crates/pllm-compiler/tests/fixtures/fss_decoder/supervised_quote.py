@@ -180,6 +180,8 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
         nonlocal drain_started
         drain_started = True
         slot.drain()
+        if not slot.closed:
+            raise RuntimeError("generated cleanup slot retirement unconfirmed")
 
     try:
         scope.start()
@@ -272,12 +274,19 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
             scope.begin_terminal(error)
         except BaseException:
             pass
+        drain_error = None
         if slot is not None and not drain_started:
             try:
                 drain()
-            except BaseException:
-                pass  # The slot retains exact custody; preserve original refusal.
-        scope._failure_handoff(error, error)
+            except BaseException as cleanup_error:
+                drain_error = cleanup_error
+        try:
+            scope._failure_handoff(error, error)
+        finally:
+            if drain_error is not None:
+                # Process-scope release does not prove lease retirement.
+                # Leave cleanup with its slot and retain the child refusal.
+                raise drain_error from error
         raise
 
 

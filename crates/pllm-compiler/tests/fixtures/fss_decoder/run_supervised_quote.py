@@ -116,8 +116,8 @@ def run(fixture, executable, selector, fault, *, stream_backing=None):
             raise
         scope, = scopes
         entry = scope._scopefull
-        # Failure delivery preserves the original error even when cleanup or
-        # monitor shutdown fails. Require independent terminal acknowledgements.
+        # The supervisor only propagates the original refusal after a successful
+        # lease drain. Process-scope shutdown still needs its own acknowledgements.
         assert entry.state == "RELEASED", f"{fault}: resource scope did not release"
         assert entry.failed and entry.primaryraw is error
         for phase in ("terminal_budget", "retire", "monitor_stop", "monitor_join",

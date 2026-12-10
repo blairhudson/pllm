@@ -93,8 +93,8 @@ assert origins.splitlines() == [sys.prefix, pllm.__file__]
     )
 
 
-@pytest.mark.parametrize("join_fault", [None, "missing_ack", "after_ack"])
-def test_native_refusal_requires_terminal_custody(tmp_path, monkeypatch, join_fault):
+@pytest.mark.parametrize("fault", [None, "missing_ack", "after_ack", "memory_close"])
+def test_native_refusal_requires_terminal_custody(tmp_path, monkeypatch, fault):
     monkeypatch.syspath_prepend(str(FIXTURE))
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(ROOT / "python"), str(FIXTURE))))
     import run_supervised_quote as launcher
@@ -128,27 +128,59 @@ raise SystemExit(44)
     quote.chmod(0o700)
 
     joined = []
+    scratch = tmp_path / "append" / "scratch"
     monitor_join = join.ExecutionResourceScope._join_monitor
+    original_memory = dict(ledger._capacity._owners)
+    original_disk = dict(ledger._disk_capacity._owners)
+    original_cleanup = dict(ledger._capacity._cleanup)
+    close_memory = ledger._MemoryReservation.close
+    lease_error = RuntimeError("generated memory lease close failed")
+
+    def fail_close(memory):
+        # Fail before touching the lease, after child and scratch retirement.
+        assert not list(scratch.iterdir())
+        assert dict(ledger._disk_capacity._owners) == original_disk
+        raise lease_error
 
     def join_monitor(scope):
         # This seam runs after the real child wait and scratch retirement.
-        assert not list((tmp_path / "append" / "scratch").iterdir())
+        assert not list(scratch.iterdir())
         joined.append(scope)
-        if join_fault == "missing_ack":
+        if fault == "missing_ack":
             # Stop the real thread in this test without delivering the scope's
             # physical acknowledgement. No live thread survives the test.
             scope.thread.join(timeout=5)
             assert not scope.thread.is_alive()
             raise RuntimeError("generated monitor join acknowledgement lost")
         monitor_join(scope)
-        if join_fault == "after_ack":
+        if fault == "after_ack":
             raise RuntimeError("generated monitor join failed after acknowledgement")
 
     monkeypatch.setattr(join.ExecutionResourceScope, "_join_monitor", join_monitor)
-    if join_fault is None:
+    if fault is None:
         launcher.run(tmp_path, str(quote), "generated", "append", stream_backing=0)
+    elif fault == "memory_close":
+        with monkeypatch.context() as cleanup_fault:
+            cleanup_fault.setattr(ledger._MemoryReservation, "close", fail_close)
+            try:
+                with pytest.raises(RuntimeError, match="generated memory lease close failed") as refused:
+                    launcher.run(tmp_path, str(quote), "generated", "append", stream_backing=0)
+                assert refused.value is lease_error
+                assert str(refused.value.__cause__) == "bounded result child failed"
+                assert join.MEMORY_BYTES in ledger._capacity._owners.values()
+                retained, = (slot for token, slot in ledger._capacity._cleanup.items()
+                             if token not in original_cleanup)
+                assert retained.owns(joined[0])
+            finally:
+                # Test-only recovery: the injected failure preceded lease mutation.
+                cleanup_fault.setattr(ledger._MemoryReservation, "close", close_memory)
+                for token, slot in tuple(ledger._capacity._cleanup.items()):
+                    if token not in original_cleanup:
+                        slot.drain()
+        assert dict(ledger._capacity._owners) == original_memory
+        assert dict(ledger._capacity._cleanup) == original_cleanup
     else:
-        expected = ("resource scope did not release" if join_fault == "missing_ack"
+        expected = ("resource scope did not release" if fault == "missing_ack"
                     else "resource terminal phase failed: monitor_join")
         with pytest.raises(AssertionError, match=expected) as refused:
             launcher.run(tmp_path, str(quote), "generated", "append", stream_backing=0)
@@ -156,7 +188,7 @@ raise SystemExit(44)
     scope, = joined
     entry = scope._scopefull
     assert not scope.thread.is_alive()
-    if join_fault == "missing_ack":
+    if fault == "missing_ack":
         assert domain["_CONTROLLED_ENTRY"] is entry and entry.state == "QUARANTINED"
     else:
         assert domain["_CONTROLLED_ENTRY"] is None and entry.state == "RELEASED"
