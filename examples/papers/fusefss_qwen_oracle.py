@@ -1,5 +1,6 @@
 """Independent integer oracle for the pinned FuseFSS 1+2 continuation."""
 
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
@@ -22,6 +23,15 @@ MLP, LAYERS, VOCAB = 4864, 24, 151936
 ROWS_PER_READ = 256
 ONE = 4096
 HALF = 1 << 49
+
+
+@contextmanager
+def oracle_phase(exit_code):
+    """Report only a fixed phase code to the benchmark supervisor."""
+    try:
+        yield
+    except Exception:
+        raise SystemExit(exit_code) from None
 
 
 def scalar_reference():
@@ -154,39 +164,49 @@ def logits(ref, checkpoint, prefix, tables, rope):
 
 
 def run(snapshot):
-    from tokenizers import Tokenizer
+    with oracle_phase(21):  # Source metadata and literal token.
+        from tokenizers import Tokenizer
 
-    config = (snapshot / "config.json").read_bytes()
-    tokenizer = (snapshot / "tokenizer.json").read_bytes()
-    if hashlib.sha256(config).hexdigest() != CONFIG or hashlib.sha256(tokenizer).hexdigest() != TOKENIZER:
-        raise ValueError("oracle config or tokenizer pin differs")
-    if Tokenizer.from_buffer(tokenizer).encode("Hello", add_special_tokens=False).ids != [INPUT]:
-        raise ValueError("oracle literal input differs")
-    ref = scalar_reference()
-    tables = ref.load_tables()
-    rope = rotary_tables(ref, json.loads(config)["rope_theta"], 2)
+        config = (snapshot / "config.json").read_bytes()
+        tokenizer = (snapshot / "tokenizer.json").read_bytes()
+        if hashlib.sha256(config).hexdigest() != CONFIG or hashlib.sha256(tokenizer).hexdigest() != TOKENIZER:
+            raise ValueError("oracle config or tokenizer pin differs")
+        if Tokenizer.from_buffer(tokenizer).encode("Hello", add_special_tokens=False).ids != [INPUT]:
+            raise ValueError("oracle literal input differs")
+    with oracle_phase(22):  # Independent scalar fixture and tables.
+        ref = scalar_reference()
+        tables = ref.load_tables()
+        rope = rotary_tables(ref, json.loads(config)["rope_theta"], 2)
     prefix, states = [INPUT], []
-    with (snapshot / "model.safetensors").open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != WEIGHTS:
-            raise ValueError("oracle checkpoint pin differs")
-        stream.seek(0)
-        checkpoint = Checkpoint(stream)
-        for _ in range(2):
-            scores = logits(ref, checkpoint, prefix, tables, rope)
-            token = int(np.argmax(scores))  # First maximum wins ties.
-            states.append({"prefix": prefix.copy(), "selected": token,
-                           "logits_sha256": hashlib.sha256(scores.astype("<i8").tobytes()).hexdigest()})
-            prefix.append(token)
+    with oracle_phase(23):  # Checkpoint open, pin and header.
+        with (snapshot / "model.safetensors").open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != WEIGHTS:
+                raise ValueError("oracle checkpoint pin differs")
+            stream.seek(0)
+            checkpoint = Checkpoint(stream)
+            with oracle_phase(24):  # Exact prefix evaluation.
+                for _ in range(2):
+                    scores = logits(ref, checkpoint, prefix, tables, rope)
+                    token = int(np.argmax(scores))  # First maximum wins ties.
+                    states.append({"prefix": prefix.copy(), "selected": token,
+                                   "logits_sha256": hashlib.sha256(scores.astype("<i8").tobytes()).hexdigest()})
+                    prefix.append(token)
     return states
 
 
 if __name__ == "__main__":
     started = time.monotonic()
-    # The suite withholds stdin until it has registered and observed this child.
-    locator = sys.argv[1] if len(sys.argv) == 2 else sys.stdin.buffer.read(8193).decode()
-    if not locator or len(locator) > 8192 or not Path(locator).is_absolute():
-        raise ValueError("oracle requires a bounded absolute snapshot path")
+    with oracle_phase(20):  # Bounded output setup and supervised locator.
+        # The oracle reads inputs only. Prevent fixture bytecode writes and
+        # cap the regular file used by the supervisor to stage stdout.
+        sys.dont_write_bytecode = True
+        resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+        # The suite withholds stdin until it has registered and observed this child.
+        locator = sys.argv[1] if len(sys.argv) == 2 else sys.stdin.buffer.read(8193).decode()
+        if not locator or len(locator) > 8192 or not Path(locator).is_absolute():
+            raise ValueError("oracle requires a bounded absolute snapshot path")
     states = run(Path(locator))
-    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    print(json.dumps({"states": states, "seconds": time.monotonic() - started,
-                      "rss_peak_bytes": rss * (1 if sys.platform == "darwin" else 1024)}))
+    with oracle_phase(25):  # Serialize and flush inside the diagnostic boundary.
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        print(json.dumps({"states": states, "seconds": time.monotonic() - started,
+                          "rss_peak_bytes": rss * (1 if sys.platform == "darwin" else 1024)}), flush=True)

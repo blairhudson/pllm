@@ -90,18 +90,23 @@ def benchmark_private_feedback(*, timeout, output):
         # Before opening the checkpoint its exact contract is unknown. Fund the
         # decoder's maximum single Q12 source plus the ordinary disk reserve on
         # the native scratch volume. Full graph admission follows qualification.
-        with reserve_incremental_disk(2 * _DECODER_SOURCE_BYTES,
-                                      directory=directory, minimum_free_bytes=2 << 30):
+        with (reserve_incremental_disk(2 * _DECODER_SOURCE_BYTES,
+                                       directory=directory, minimum_free_bytes=2 << 30),
+              tempfile.TemporaryFile(dir=directory) as result):
             snapshot = pinned_snapshot()
             script = Path(__file__).with_name("fusefss_qwen_oracle.py").resolve()
             episode = _ExecutionEpisode(scope)
             try:
                 child = scope.launch(subprocess.Popen, [sys.executable, "-I", str(script)],
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     stdin=subprocess.PIPE, stdout=result, stderr=subprocess.DEVNULL,
                                      env=_environment(sampling.threads))
-                stdout, _ = scope.communicate(child, str(snapshot).encode(), timeout=120)
-                if child.returncode != 0 or len(stdout) > 4096:
-                    raise RuntimeError("pinned FuseFSS oracle failed")
+                scope.communicate(child, str(snapshot).encode(), timeout=120)
+                if child.returncode != 0:
+                    raise RuntimeError(f"pinned FuseFSS oracle failed (exit {child.returncode})")
+                result.seek(0)
+                stdout = result.read(4097)
+                if len(stdout) > 4096:
+                    raise RuntimeError("pinned FuseFSS oracle failed (oversized result)")
                 episode.returned(stdout)
             except BaseException as error:
                 episode.failed(error)

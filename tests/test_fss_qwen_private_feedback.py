@@ -117,8 +117,14 @@ def test_oracle_disk_preflight_refuses_before_lookup(tmp_path, monkeypatch, host
     assert not output.exists()
 
 
-@pytest.mark.parametrize("timeout", [False, True])
-def test_oracle_failure_joins_child_before_return(tmp_path, monkeypatch, host_readings, timeout):
+@pytest.mark.parametrize(("failure", "diagnostic"), [
+    ("exit", "exit 23"),
+    ("signal", "exit -15"),
+    ("oversized", "oversized result"),
+    ("timeout", None),
+])
+def test_oracle_failure_joins_child_before_return(tmp_path, monkeypatch, host_readings,
+                                                  failure, diagnostic):
     from contextlib import contextmanager
     import subprocess
     import sys
@@ -137,14 +143,20 @@ def test_oracle_failure_joins_child_before_return(tmp_path, monkeypatch, host_re
 
     def launch_fixture(scope, factory, argv, **kwargs):
         assert argv[-1].endswith("/fusefss_qwen_oracle.py")
-        code = "import time; time.sleep(60)" if timeout else "raise SystemExit(2)"
+        assert kwargs["stdout"] != subprocess.PIPE and kwargs["stderr"] == subprocess.DEVNULL
+        code = {
+            "exit": "import sys; print('private stdout'); sys.stderr.write('private stderr'); sys.exit(23)",
+            "signal": "import os, signal; os.kill(os.getpid(), signal.SIGTERM)",
+            "oversized": "print('private stdout' * 4097)",
+            "timeout": "import time; time.sleep(60)",
+        }[failure]
         child = launch(scope, factory, [sys.executable, "-I", "-c", code], **kwargs)
         children.append(child)
         return child
 
     def communicate_fixture(scope, child, body, **kwargs):
         assert kwargs["timeout"] == 120
-        return communicate(scope, child, body, timeout=0.1 if timeout else 120)
+        return communicate(scope, child, body, timeout=0.1 if failure == "timeout" else 120)
 
     reserve = resources.reserve_incremental_disk
 
@@ -173,16 +185,27 @@ def test_oracle_failure_joins_child_before_return(tmp_path, monkeypatch, host_re
     monkeypatch.setattr(benchmark_runner, "inspect_build", lambda *a, **k:
                         pytest.fail("worker build inspected after oracle failure"))
     output = tmp_path / "report.json"
-    if timeout:
+    if failure == "timeout":
         with pytest.raises(subprocess.TimeoutExpired):
             benchmark_private_feedback(timeout=5400, output=output)
     else:
-        with pytest.raises(RuntimeError, match="pinned FuseFSS oracle failed"):
+        with pytest.raises(RuntimeError) as error:
             benchmark_private_feedback(timeout=5400, output=output)
+        assert str(error.value) == f"pinned FuseFSS oracle failed ({diagnostic})"
     child, = children
     assert child.returncode is not None
     assert leases[0].closed
     assert not output.exists()
+
+
+def test_oracle_phase_omits_private_exception_detail():
+    from examples.papers.fusefss_qwen_oracle import oracle_phase
+
+    with pytest.raises(SystemExit) as error:
+        with oracle_phase(24):
+            raise ValueError("private tensor detail")
+    assert error.value.code == 24
+    assert error.value.__suppress_context__
 
 
 @pytest.mark.parametrize("failure", [
