@@ -85,7 +85,7 @@ def _radix_projection(row, plan, encoded_bias, weights, bias, weight_digits, bou
     return actual, oracle
 
 
-def _projection_stages(rows, steps, source, book, heads, *, radix_weights=False):
+def _projection_stages(rows, steps, source, book, heads, *, radix_weights=False, ids=(bytes(32),) * 3):
     matrix, bias = source
     weights = _radix_weights(matrix) if radix_weights else wide._binary32_weights(matrix)
     quantized = weights.values.astype(np.float64) * weights.scales[:, None]
@@ -98,7 +98,6 @@ def _projection_stages(rows, steps, source, book, heads, *, radix_weights=False)
         raw_bounds = wide.PROFILES[book.profile] * np.abs(weights.values.astype(np.int64)).sum(axis=1)
     plans, words, stages = [], [], []
     for row, step in zip(rows, steps, strict=True):
-        ids = (bytes(32),) * 3
         if radix_weights:
             plan, encoded_bias = wide._plan_rotation(
                 *ids, weights, bias, step, book, heads, digit_bounds, tuple(map(int, raw_bounds)))
@@ -164,15 +163,23 @@ def run():
     return {"fixture": "generated-dense-seed144", "thresholds": audit.SCREENS, "profiles": profiles}
 
 
-def _compare(q, k, shifts):
+def radix_comparison(rows, gamma, query, keys, shifts, *, ids):
+    """Use unchanged source matrices and keep Q/K units internal to scoring."""
+    book = wide.codebook("radix255", gamma)
+    q = _projection_stages(rows[-1:], key.SCHEDULE[-1:], query, book, audit.QUERY_HEADS,
+                           radix_weights=True, ids=ids)
+    k = _projection_stages(rows, key.SCHEDULE, keys, book, key.HEADS, radix_weights=True, ids=ids)
+    return _compare(q, k, shifts, include_units=False)
+
+
+def _compare(q, k, shifts, *, include_units=True):
     (q_plan,), (q_words,), q_stages, q_bounds = q
     k_plans, k_words, k_stages, k_bounds = k
     reference = _scores(q_stages[0][0], k_stages[0])
     rms = float(np.sqrt(np.mean(reference**2)))
-    return {
+    report = {
         "signed_projection_codes": sum(len(codes) for _, codes in (q_words, *k_words)),
         "bfv_dot_bounds": [max(q_plan.dot_bounds), max(k_plans[0].dot_bounds)],
-        "inverse_units": [q_plan.target_scale.denominator, k_plans[0].target_scale.denominator],
         "maximum_wide_bounds": [max(q_plan.wide_bounds), max(max(row.wide_bounds) for row in k_plans)],
         "q_radix_bounds": q_bounds,
         "k_radix_bounds": k_bounds,
@@ -180,6 +187,9 @@ def _compare(q, k, shifts):
         "shifts": {bits: audit._score_profile(q_plan, k_plans, q_words, k_words, reference, rms, bits)
                    for bits in shifts},
     }
+    if include_units:
+        report["inverse_units"] = [q_plan.target_scale.denominator, k_plans[0].target_scale.denominator]
+    return report
 
 
 if __name__ == "__main__":

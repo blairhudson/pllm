@@ -13,18 +13,27 @@ from pllm.runtime.shared_attention_bounds import signed_qk_code_bound
 
 
 PROFILE = "pllm.bumblebee.layer0-qk.clear.v1"
+RADIX_PROFILE = "pllm.bumblebee.layer0-qk.clear-radix255-activation-weight.v1"
+RADIX_FLOORS = (24, 25)
 FLOOR_BITS = 16  # Explicit comparison, never an automatic precision fallback.
 SCREENS = {"nrmse": 0.01, "max_over_reference_rms": 0.05}
 QUERY_HEADS = key.WIDTH // key.DIM
 REPEATS = QUERY_HEADS // key.HEADS
 
 
-def resource_quote():
+def resource_quote(*, radix=False):
     base = clear.resource_quote()
-    increment = 32 * key.MIB
-    return {**base, "cpu_scratch_bytes": base["cpu_scratch_bytes"] + increment,
-            "margin_bytes": base["margin_bytes"] + increment // 4,
-            "launch_available_bytes": base["launch_available_bytes"] + increment * 5 // 4}
+    # Process one projection matrix at a time. Allow six 8-byte matrix
+    # equivalents for radix codes/digits, float oracle and expression
+    # temporaries, plus 1 MiB for vectors, bounds and attribution stages.
+    radix_scratch = (48 * key.WIDTH**2 + key.MIB) if radix else 0
+    increment = 32 * key.MIB + radix_scratch
+    quote = {**base, "cpu_scratch_bytes": base["cpu_scratch_bytes"] + increment,
+             "margin_bytes": base["margin_bytes"] + increment // 4,
+             "launch_available_bytes": base["launch_available_bytes"] + increment * 5 // 4}
+    if radix:
+        quote["radix_cpu_scratch_bytes"] = radix_scratch
+    return quote
 
 
 def _projection_codes(row, plan, encoded_bias, weights, bias):
@@ -102,6 +111,13 @@ def _score_profile(q, keys, q_words, k_words, reference, rms, bits):
             "maximum_floor_delta_bound": float(max(increment_bound) * unit)}
 
 
+def _floor_quote(bits):
+    lanes = key.WIDTH + len(key.SCHEDULE) * key.CHANNELS
+    return {"bits": bits, "lanes": lanes, "one_use_masks": lanes,
+            "one_use_carry_products": lanes * (bits - 1), "exchanges_per_cohort": bits,
+            "opening_array_bytes_both_directions": lanes * (16 + 32 * (bits - 1))}
+
+
 def diagnose(x, gamma, key_source, query_source, *, source_sha256):
     source = bytes.fromhex(key._source_digest(source_sha256))
     kw, kb = key_source
@@ -138,15 +154,31 @@ def diagnose(x, gamma, key_source, query_source, *, source_sha256):
                 "int8-wide-f16": _score_profile(q, keys, q_words, k_words, reference, rms, 0),
                 "int8-wide-f16-floor16": _score_profile(q, keys, q_words, k_words, reference, rms, FLOOR_BITS),
             },
-            "protected_floor_estimate": {
-                "bits": FLOOR_BITS, "lanes": lanes, "one_use_masks": lanes,
-                "one_use_carry_products": lanes * (FLOOR_BITS - 1), "exchanges_per_cohort": FLOOR_BITS,
-                "opening_array_bytes_both_directions": lanes * (16 + 32 * (FLOOR_BITS - 1)),
-            }}
+             "protected_floor_estimate": _floor_quote(FLOOR_BITS)}
 
 
-def publish(output, expected_source, *, cache_root):
-    quote = resource_quote()
+def diagnose_radix(x, gamma, key_source, query_source, *, source_sha256):
+    from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+
+    control = diagnose(x, gamma, key_source, query_source, source_sha256=source_sha256)
+    source = bytes.fromhex(key._source_digest(source_sha256))
+    schedule_id = sha256(repr((RADIX_PROFILE, key.TOKENS, key.SCHEDULE, len(key.SCHEDULE),
+                               RADIX_FLOORS)).encode() + source).digest()
+    try:
+        result = precision.radix_comparison(x, gamma, query_source, key_source, RADIX_FLOORS,
+                                            ids=(schedule_id, bytes(32), source))
+    except wide.PublicWideRefusal as refusal:
+        result = {"status": "public_projection_certificate_refusal", "reason": str(refusal)}
+    return {"schedule_sha256": schedule_id.hex(), "thresholds": SCREENS,
+            "bfv_modulus": key.MODULUS, "int8_control": control,
+            "radix255_activation_weight": result,
+            "protected_floor_estimates": [_floor_quote(bits) for bits in RADIX_FLOORS]}
+
+
+def publish(output, expected_source, *, cache_root, radix=False):
+    if radix:
+        expected_source = key._source_digest(expected_source)
+    quote = resource_quote(radix=radix)
     policy = key._priced_policy(quote["launch_available_bytes"] - quote["reserve_bytes"], quote["reserve_bytes"])
 
     def run(resources):
@@ -155,9 +187,10 @@ def publish(output, expected_source, *, cache_root):
             whole_file_pins=(key.PUBLISHER_CONFIG_SHA256, key.PUBLISHER_SHARD_SHA256),
         )
         resources.observe()
-        result = diagnose(x, gamma, k, q, source_sha256=accounting["verified_source_sha256"])
+        evaluate = diagnose_radix if radix else diagnose
+        result = evaluate(x, gamma, k, q, source_sha256=accounting["verified_source_sha256"])
         resources.observe()
-        return {"profile": PROFILE, "model": key.linear.MODEL, "revision": key.linear.REVISION,
+        return {"profile": RADIX_PROFILE if radix else PROFILE, "model": key.linear.MODEL, "revision": key.linear.REVISION,
                 "source": accounting, "resource_quote": quote, **result}
 
     key._controlled_report(output, policy, run)
@@ -168,12 +201,16 @@ def main():
     parser.add_argument("--cache-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--expected-qk-source-sha256", type=key._source_digest)
+    parser.add_argument("--radix255-activation-weight", action="store_true")
     args = parser.parse_args()
     if args.output.exists() or args.output.is_symlink() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
     if not args.cache_root.is_absolute() or ".." in args.cache_root.parts:
         parser.error("--cache-root must be an absolute path without parent traversal")
-    publish(args.output, args.expected_qk_source_sha256, cache_root=args.cache_root)
+    if args.radix255_activation_weight and args.expected_qk_source_sha256 is None:
+        parser.error("--radix255-activation-weight requires --expected-qk-source-sha256")
+    publish(args.output, args.expected_qk_source_sha256, cache_root=args.cache_root,
+            radix=args.radix255_activation_weight)
 
 
 if __name__ == "__main__":

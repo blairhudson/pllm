@@ -540,7 +540,8 @@ def _cache_qk_fixture(cache, path):
 @pytest.mark.parametrize("fault", [
     None, "missing", "swapped", "range", "shard_pin", "k_pin", "late_mutation", "late_refusal", "handoff",
 ])
-def test_clear_qk_source_and_publication(tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch, fault):
+@pytest.mark.parametrize("radix", [False, True])
+def test_clear_qk_source_and_publication(tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch, fault, radix):
     from examples.benchmarks import qwen_bumblebee_clear_qk as audit
 
     def entries_change(entries):
@@ -567,6 +568,8 @@ def test_clear_qk_source_and_publication(tmp_path, pinned_sparse_source, admitte
         assert selected != k_pin
         if fault == "k_pin":
             selected = k_pin
+    elif radix:
+        selected = "0" * 64  # Must reach inventory validation with a syntactically valid pin.
     opened = []
     pread = os.pread
     last_offset = None
@@ -606,7 +609,7 @@ def test_clear_qk_source_and_publication(tmp_path, pinned_sparse_source, admitte
 
     monkeypatch.setattr(trained, "file_digest", verify)
     monkeypatch.setattr(os, "pread", read)
-    monkeypatch.setattr(audit, "diagnose", diagnose)
+    monkeypatch.setattr(audit, "diagnose_radix" if radix else "diagnose", diagnose)
     if fault == "handoff":
         def veto(_):
             raise RuntimeError("late resource veto")
@@ -614,16 +617,17 @@ def test_clear_qk_source_and_publication(tmp_path, pinned_sparse_source, admitte
 
     output = tmp_path / "audit.json"
     if fault is None:
-        audit.publish(output, selected, cache_root=cache)
+        audit.publish(output, selected, cache_root=cache, radix=radix)
         report = json.loads(output.read_text())
         assert report["source"]["tensor_read_bytes"] == 1_847_808
         assert report["source"]["largest_tensor_read_bytes"] == 28_672
         assert report["source"]["verified_source_sha256"] == selected
+        assert report["profile"] == (audit.RADIX_PROFILE if radix else audit.PROFILE)
         assert report["complete"] and report["signed_projection_codes"] == 1536
     else:
         error = RuntimeError if fault in {"late_refusal", "handoff"} else ValueError
         with pytest.raises(error):
-            audit.publish(output, selected, cache_root=cache)
+            audit.publish(output, selected, cache_root=cache, radix=radix)
         assert not output.exists()
     assert bool(evaluated) == (fault in {None, "late_refusal", "handoff"})
     assert not list(tmp_path.glob(".audit.json-*"))
@@ -2063,6 +2067,39 @@ def test_clear_qk_cpu_admission(dense):
     assert floor["maximum_floor_delta"] <= floor["maximum_floor_delta_bound"]
     assert report["protected_floor_estimate"]["opening_array_bytes_both_directions"] == 761_856
     assert audit.resource_quote()["launch_available_bytes"] == 3_783_668_328
+
+
+def test_clear_qk_radix_cpu_admission():
+    from examples.benchmarks import qwen_bumblebee_clear_qk as audit
+    from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+
+    x, gamma, (q, k) = precision._fixture()
+    report = audit.diagnose_radix(x, gamma, k, q, source_sha256="a" * 64)
+    assert tuple(report["int8_control"]["profiles"]) == ("int8-wide-f16", "int8-wide-f16-floor16")
+    result = report["radix255_activation_weight"]
+    assert "inverse_units" not in result
+    assert result["signed_projection_codes"] == 1536
+    assert tuple(result["shifts"]) == (24, 25)
+    assert result["shifts"][24]["status"] == "ring64_refusal"
+    assert result["shifts"][25]["status"] == "pass"
+    assert all(arm["signed_scores"] == 70 for arm in result["shifts"].values())
+    assert [arm["opening_array_bytes_both_directions"] for arm in report["protected_floor_estimates"]] == [
+        1_155_072, 1_204_224,
+    ]
+    quote = audit.resource_quote(radix=True)
+    assert quote["radix_cpu_scratch_bytes"] == 39_583_744
+    assert quote["launch_available_bytes"] == 3_833_148_008
+
+
+def test_clear_qk_radix_requires_independent_pin(tmp_path, monkeypatch, capsys):
+    from examples.benchmarks import qwen_bumblebee_clear_qk as audit
+
+    monkeypatch.setattr(sys, "argv", ["audit", "--cache-root", str(tmp_path), "--output",
+                                      str(tmp_path / "report.json"), "--radix255-activation-weight"])
+    with pytest.raises(SystemExit, match="2"):
+        audit.main()
+    assert "requires --expected-qk-source-sha256" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("case", ["exact", "wrong-scale", "final-q-lane"])
