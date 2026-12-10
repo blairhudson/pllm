@@ -621,7 +621,7 @@ were removed in 0.93 s including rehash. All 355 OpenFHE install
 pins matched. Pressure stayed normal and swapouts stayed at
 92,303,281. Logs: `target/rosetta-batch-native.5c_flymm/`.
 
-### Full-coordinate actual-key rotation: estimated under cap
+### Full-coordinate actual-key rotation: native pass
 
 The separate `--full-rotation-batch` mode extends the same rotation to
 all 1,305 Q25 mask lanes, including zero shifts. The original forward
@@ -714,6 +714,48 @@ and exit 1 with empty stdout.
 The 32-coordinate command and domain remain unchanged. Lightweight
 mock checks verified both row counts, domain bindings, final-row
 mutation and over-budget preflight refusal without staging key files.
+
+Native evidence for exact `5adb6e97`: CMake 3.31.10 configure took
+0.25 s / 46.77 MiB, serial Release build 12.00 s / 1,353.86 MiB,
+and Rust 1.85.1 Release (`--locked --offline -j1`) 44.59 s /
+857.62 MiB. RSS is sampled Darwin process-group RSS.
+
+| Phase | Positive | Late row |
+| --- | ---: | ---: |
+| Total wall time | 96.16 s | 10.15 s |
+| Setup and forward export | 2.020 s | 1.648 s |
+| Native `RGSWEncrypt` | 1.290 s | 1.317 s |
+| Backing hash/write | 0.262 s | 0.244 s |
+| Overlapped staging | 1.588 s | 1.585 s |
+| Client retirement | 0.011 s | 0.006 s |
+| Native evaluator | 7.082 s | 6.816 s |
+| Independent oracle | 85.342 s | skipped |
+| Fixture cleanup | 0.012 s | 0.023 s |
+| Peak sampled group RSS | 1,164.19 MiB | 1,161.73 MiB |
+
+All 10,440 rows authenticated in the positive arm. The independent
+oracle matched all 4,096 accumulator coefficients and 2,049
+extraction words, with schoolbook parity at coordinates 0 and 1,304.
+The fault fetched ordinal 10,439 and rejected it after 10,439
+authenticated reads; exit 1 with empty stdout. Each client retired
+before evaluation. No phase opening or switched ciphertext return.
+
+Both arms measured 10,622 B export, 342,130,696 B client pipe,
+334,080 B row tags and 342,097,920 B logical backing and evaluator
+fetch. The bundle was 335,576,068 B logical / 335,585,280 B
+allocated. The rotation backing allocated 346,292,224 B positive
+and 349,962,240 B late; peak total fixture allocation was
+681,877,504 B and 685,547,520 B respectively. For future budgeting,
+charge at least the observed peak fixture allocation for cache
+overlap; actual file-cache residency was not measured.
+
+Pre-arm free-plus-inactive memory was 12,329,713,664 B and
+12,702,810,112 B against the 3,898,908,672 B cap-plus-cache quote;
+free disk exceeded 36 GB. Pressure stayed normal and swapouts stayed
+at 92,303,281. All 355 install pins matched. Process groups were empty
+after each arm; fixtures, detached source and disposable builds were
+removed. Final teardown took 0.72 s including rehash.
+Logs: `target/rosetta-full-rotation-native.5nofrlt5/`.
 
 ## Admission blocker
 
