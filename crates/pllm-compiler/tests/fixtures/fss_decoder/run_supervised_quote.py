@@ -34,6 +34,10 @@ def _digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _reader_command():
+    return sys.executable, "-EsB", str(Path(join.__file__).resolve())
+
+
 def run(fixture, executable, selector, fault):
     store = fixture / fault
     model = Model("fixture/generated", revision="a" * 40, local_files_only=True)
@@ -84,7 +88,7 @@ def run(fixture, executable, selector, fault):
               patch.object(join.ExecutionResourceScope, "collect_bounded_result", collect_receipt)):
             result = join.supervise_generated(
                 root, model, pins, inventory,
-                reader=(sys.executable, str(Path(join.__file__).resolve())),
+                reader=_reader_command(),
                 quote=("/bin/sh", "-c", CHILD, "generated-quote", executable, selector),
                 directory=scratch, timeout=30,
             )

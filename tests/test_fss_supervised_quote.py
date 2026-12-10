@@ -62,6 +62,37 @@ assert (policy.launch_available_bytes, policy.ongoing_available_bytes,
     )
 
 
+def test_generated_quote_reader_ignores_checkout_pythonpath(tmp_path, monkeypatch):
+    shadow = tmp_path / "shadow"
+    package = shadow / "pllm"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("raise AssertionError('shadowed PLLM')\n")
+    monkeypatch.setenv("PYTHONPATH", str(shadow))
+    subprocess.run(
+        [sys.executable, "-EsB", "-c", """
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, sys.argv[1])
+import pllm
+# Only test argv and interpreter isolation; local dev wheels may predate the fixture.
+sys.modules["supervised_quote"] = SimpleNamespace(
+    __file__=str(Path(sys.argv[1]) / "supervised_quote.py"))
+from run_supervised_quote import _reader_command
+
+python, flags, reader = _reader_command()
+assert python == sys.executable
+assert Path(reader) == Path(sys.argv[1]) / "supervised_quote.py"
+probe = "import pllm, sys; print(sys.prefix); print(pllm.__file__)"
+origins = subprocess.check_output([python, flags, "-c", probe], text=True)
+assert origins.splitlines() == [sys.prefix, pllm.__file__]
+""", str(FIXTURE)],
+        cwd=tmp_path, check=True, timeout=15,
+    )
+
+
 @pytest.mark.parametrize("fault", [
     None, "memory", "disk", "lock", "reader", "frame", "quote", "cancel", "receipt",
     "oversize", "late_veto", "scratch_unknown",

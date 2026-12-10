@@ -193,13 +193,15 @@ fn exact_energy_generated_supervised_quote() {
     fixture_shard(&root.join("nan.safetensors"), &inventory, true);
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let test_module = module_path!().split_once("::").unwrap().1;
-    let status = Command::new(std::env::var_os("PLLM_GENERATED_BRIDGE_PYTHON").unwrap())
+    let python = std::env::var_os("PLLM_GENERATED_BRIDGE_PYTHON").unwrap();
+    assert!(Path::new(&python).is_absolute());
+    let status = Command::new(python)
+        // Keep the fixture directory importable, but ignore Python env and user site.
+        .arg("-EsB")
         .arg(manifest.join("tests/fixtures/fss_decoder/run_supervised_quote.py"))
         .arg(&root)
         .arg(std::env::current_exe().unwrap())
         .arg(format!("{test_module}::generated_quote_child"))
-        .env("PYTHONPATH", manifest.join("../../python"))
-        .env("PYTHONDONTWRITEBYTECODE", "1")
         .status()
         .unwrap();
     assert!(status.success());

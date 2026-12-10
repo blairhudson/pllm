@@ -845,45 +845,89 @@ The child and launcher are test-only.
 Run once from a frozen checkout with a fresh disposable `CARGO_TARGET_DIR`
 and `TMPDIR`, live 5 GiB launch / 1 GiB ongoing headroom, 8 GiB aggregate
 RSS cap, zero swap growth and free scratch exceeding the 2 GiB reserve.
-Set `PLLM_GENERATED_BRIDGE_PYTHON` to the absolute path to the project's
-Python environment with its existing dependencies (including NumPy and
-psutil):
+Build the wheel from that same clean frozen checkout using the standard
+uv/Maturin workflow in `CONTRIBUTING.md`. Use a fresh packet directory and
+separate disposable Cargo targets for the wheel and the selected test.
+The fixture scripts and Rust test come from the checkout; the supervisor
+and reader import PLLM from the wheel installed in the same isolated venv.
+Run the blocks in order in one shell; stop on any failed command.
 
 ```sh
-PYTHONPATH="$PWD/python:$PWD/crates/pllm-compiler/tests/fixtures/fss_decoder" \
-  "$PLLM_GENERATED_BRIDGE_PYTHON" -B - <<'PY'
-import importlib.util
-from pathlib import Path
-import numpy, psutil, pllm, run_supervised_quote, supervised_quote
-from pllm.runtime import _authenticated_safetensors, benchmark_resources
+set -eu
+mkdir -p target
+packet=$(mktemp -d "$PWD/target/fusefss-supervised.XXXXXXXX")
+export UV_PROJECT_ENVIRONMENT="$packet/build-env"
+uv sync --locked --offline --python 3.13 --no-install-project
+RUSTUP_TOOLCHAIN=1.85.1 CARGO_TARGET_DIR="$packet/wheel-cargo" \
+  uv run --offline --no-sync maturin build --release --locked --offline -j 1 \
+  --interpreter "$packet/build-env/bin/python" --out "$packet/wheels"
+uv venv --offline --python "$packet/build-env/bin/python" "$packet/runtime"
+export PLLM_GENERATED_BRIDGE_PYTHON="$packet/runtime/bin/python"
+uv export --locked --offline --no-dev --no-emit-project --no-hashes \
+  --output-file "$packet/requirements.txt"
+uv pip install --offline --python "$PLLM_GENERATED_BRIDGE_PYTHON" \
+  -r "$packet/requirements.txt"
+uv pip install --offline --no-deps --python "$PLLM_GENERATED_BRIDGE_PYTHON" \
+  "$packet"/wheels/*.whl
+```
 
-root = Path.cwd()
-for module in (pllm, _authenticated_safetensors, benchmark_resources):
-    assert Path(module.__file__).resolve().is_relative_to(root / "python")
+Before Cargo, confirm the frozen commit and clean tracked state, establish
+exclusive slot and pressure/swap/disk baselines, and run this origin and
+live telemetry preflight. The venv must contain the single wheel built
+above, with no editable install. The launchers ignore `PYTHONPATH` and
+user site packages while keeping their own fixture directory importable.
+
+```sh
+"$PLLM_GENERATED_BRIDGE_PYTHON" -EsB - "$PWD" "$packet/runtime" "$packet"/wheels/*.whl <<'PY'
+from importlib.metadata import distribution
+import json
+from pathlib import Path
+import sys
+
+root, runtime, archive = (Path(arg).resolve() for arg in sys.argv[1:])
+fixture = root / "crates/pllm-compiler/tests/fixtures/fss_decoder"
+assert Path(sys.prefix).resolve() == runtime
+assert Path(sys.executable) == runtime / "bin/python"
+sys.path[0] = str(fixture)
+import numpy, psutil, pllm, run_supervised_quote, supervised_quote
+from pllm import _native
+from pllm.runtime import _authenticated_safetensors, benchmark_memory, benchmark_resources
+
+wheel = distribution("pllm.run")
+assert json.loads(wheel.read_text("direct_url.json"))["url"] == archive.as_uri()
+installed = {wheel.locate_file(entry).resolve() for entry in wheel.files}
+for module in (pllm, _native, _authenticated_safetensors, benchmark_memory, benchmark_resources):
+    origin = Path(module.__file__).resolve()
+    assert origin.is_relative_to(runtime) and origin in installed
+    print(origin)
 for module in (run_supervised_quote, supervised_quote):
-    assert Path(module.__file__).resolve().is_relative_to(
-        root / "crates/pllm-compiler/tests/fixtures/fss_decoder")
-assert importlib.util.find_spec("pllm._native") is None
+    assert Path(module.__file__).resolve().parent == fixture
 policy = supervised_quote.estimated_continuation_resource_policy()
 assert (policy.launch_available_bytes, policy.ongoing_available_bytes,
         policy.aggregate_rss_bytes, policy.allowed_swap_growth_bytes) == (
     5 << 30, 1 << 30, 8 << 30, 0)
-print(numpy.__version__, psutil.__version__, policy)
+sample = benchmark_memory.host_memory()
+assert sample.availability_source == "macos_mach_dispatch_v2" and sample.pressure == "normal"
+print(numpy.__version__, psutil.__version__, policy, sample)
 PY
 ```
 
-The `843437c4` attempt stopped at Python import preflight before Cargo. The
-shared policy and generated launcher now import without the extension. This
-preflight is import-only: on Darwin the shared deployment memory lease still
-calls `benchmark_memory.host_memory()`, which requires
-`pllm._native.macos_host_memory()`. Resolve that runtime dependency before
-starting the native packet on a clean Darwin checkout. The selector and
-guarded command remain:
+The `843437c4` attempt stopped at Python import preflight before Cargo.
+`b69f8f98` fixed clean source imports; the installed runtime still provides
+the real `pllm._native.macos_host_memory()` required by the Darwin memory
+lease. The sample above checks that dependency; the supervised scope
+still enforces its own availability, pressure, RSS, swap, and deadline
+checks throughout the selected test.
 
 ```sh
-RUST_MIN_STACK=8388608 /usr/bin/timeout 600s cargo +1.85.1 test --locked --offline -j 1 \
+mkdir "$packet/scratch"
+CARGO_TARGET_DIR="$packet/test-cargo" TMPDIR="$packet/scratch" RUST_MIN_STACK=8388608 \
+  /usr/bin/timeout 600s cargo +1.85.1 test --locked --offline -j 1 \
   -p pllm-compiler --lib exact_energy_generated_supervised_quote -- --ignored --nocapture
 ```
+
+After postflight and retirement checks, clean both disposable Cargo targets
+and remove the packet's temporary wheel, venvs and scratch.
 
 This packet is defined but native validation is pending. It requires the
 4,037-record, 951-frame quote and a 25,635,226-byte quoted scan peak on
