@@ -98,7 +98,7 @@ def _evaluate_request(request, seal, native, context, keys, directory, weights, 
     )
 
 
-def _project_and_mask(payload, seal, native, context, keys, directory, weights):
+def _project_and_mask(payload, seal, native, context, keys, directory, weights, *, pack_owned=None):
     """Pack one row's dot products in channel order and split them into BFV shares."""
     count = len(weights)
     padded, _, expected_operations = packing.geometry(DEGREE, count)
@@ -108,17 +108,38 @@ def _project_and_mask(payload, seal, native, context, keys, directory, weights):
     if query.size() != 2 or query.parms_id() != context.first_parms_id() or query.is_ntt_form():
         raise ValueError("expected a fresh size-two BFV ciphertext in coefficient form")
     evaluator = seal.Evaluator(context)
-    products = []
-    for row in weights:
+    def project(row):
         product = seal.Ciphertext()
         evaluator.multiply_plain(query, _polynomial(seal, row[::-1]), product)
-        products.append(product)
+        return product
+
+    header, path = payload[8:24], directory / "rns"
     # A power of two needs no public encryptor for padding.
-    packed, addresses, operations = packing.pack_lwes(
-        seal, native, context, evaluator, None, keys, products,
-        [(owner, DOT_COEFFICIENT) for owner in range(count)],
-        payload[8:24], directory / "rns",
-    )
+    if pack_owned is None:
+        products = [project(row) for row in weights]
+        packed, addresses, operations = packing.pack_lwes(
+            seal, native, context, evaluator, None, keys, products,
+            [(owner, DOT_COEFFICIENT) for owner in range(count)], header, path,
+        )
+    else:
+        next_lane = 0
+
+        def take_product(lane):
+            nonlocal next_lane, query
+            if lane != next_lane or lane >= count:
+                raise ValueError("owned projection requested an out-of-order product")
+            product = project(weights[lane])
+            next_lane += 1
+            if next_lane == count:
+                query = None
+            return product
+
+        packed, addresses, operations = pack_owned(
+            seal, native, context, evaluator, keys, count=count, take_product=take_product,
+            coefficient=DOT_COEFFICIENT, header=header, path=path,
+        )
+        if next_lane != count:
+            raise RuntimeError("owned projection did not consume every product")
     if addresses != [(0, i) for i in range(count)] or operations != expected_operations:
         raise RuntimeError("native PackLWEs disagrees with the expected coefficient schedule")
     mask = [secrets.randbelow(MODULUS) for _ in range(DEGREE)]

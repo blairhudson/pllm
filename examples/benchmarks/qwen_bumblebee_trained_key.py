@@ -271,7 +271,7 @@ def _key_layout(residues):
     return residues[0, KEY_CHANNELS]
 
 
-def _provider(connection, terminal, schedule):
+def _provider(connection, terminal, schedule, *, pack_owned=None):
     from tenseal import sealapi as seal
     from pllm import _native as native
 
@@ -300,9 +300,11 @@ def _provider(connection, terminal, schedule):
             query = _payload(request, "coefficient_query", phase, position, coefficient.CIPHERTEXT_BYTES)
             rotation, *_ = linear._generated_rotation(weights.values, weights.scales, (position,))
             packed, share = coefficient._project_and_mask(
-                query, seal, native, context, keys, directory, weights.values,
+                query, seal, native, context, keys, directory, weights.values, pack_owned=pack_owned,
             )
             response = coefficient.save_frame(packed, directory / "reply", coefficient.CIPHERTEXT_BYTES)
+            if pack_owned is not None:
+                del packed
             _send(connection, encode_frame(_header("masked_coefficient_reply", phase, position), response))
             rotated = _key_layout(linear._rotate_codes(share, *rotation).astype(linear.SHARE_DTYPE))
             _send(terminal, encode_frame(_header("rotated_provider_key", phase, position), rotated.tobytes()))
@@ -376,7 +378,9 @@ def benchmark(resources):
     }
 
 
-def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None):
+def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, generated_owned=False):
+    if generated_owned and not callable(getattr(coefficient.packing, "pack_lwes_owned", None)):
+        raise RuntimeError("generated owned packing requires the shared pack_lwes_owned API")
     from tenseal import sealapi as seal
 
     activation = quantize_activation_per_row(normalized, bits=8)
@@ -406,8 +410,9 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None):
         parameter_frame = coefficient.save_frame(parameters, directory / "parameters", coefficient.PARAMS_BYTES)
         galois_frame = coefficient.save_frame(galois, directory / "galois", coefficient.GALOIS_BYTES)
         fds = (child.fileno(), sender.fileno())
+        provider_mode = "--generated-owned-provider" if generated_owned else "--provider"
         command = [sys.executable, "-m", "examples.benchmarks.qwen_bumblebee_trained_key",
-                   "--provider", str(fds[0]), str(fds[1]), json.dumps(schedule)]
+                   provider_mode, str(fds[0]), str(fds[1]), json.dumps(schedule)]
         if resources is None:
             process = subprocess.Popen(command, pass_fds=fds, stdin=subprocess.DEVNULL)
         else:
@@ -488,12 +493,18 @@ def _open_terminal(client, provider):
 
 
 def main():
-    if sys.argv[1:2] == ["--provider"]:
-        _, _, connection_fd, terminal_fd, encoded = sys.argv
+    if sys.argv[1:2] in (["--provider"], ["--generated-owned-provider"]):
+        _, mode, connection_fd, terminal_fd, encoded = sys.argv
         schedule = tuple(tuple(row) for row in json.loads(encoded))
         if not schedule or schedule != tuple(row for row in SCHEDULE if row in schedule):
             raise ValueError("unsupported public provider schedule")
-        _provider(socket.socket(fileno=int(connection_fd)), socket.socket(fileno=int(terminal_fd)), schedule)
+        pack_owned = None
+        if mode == "--generated-owned-provider":
+            pack_owned = getattr(coefficient.packing, "pack_lwes_owned", None)
+            if not callable(pack_owned):
+                raise RuntimeError("generated owned packing requires the shared pack_lwes_owned API")
+        _provider(socket.socket(fileno=int(connection_fd)), socket.socket(fileno=int(terminal_fd)),
+                  schedule, pack_owned=pack_owned)
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)

@@ -4,7 +4,7 @@ import struct
 import subprocess
 import sys
 from collections import Counter
-from weakref import WeakSet
+from weakref import WeakSet, ref
 
 import numpy as np
 import pytest
@@ -271,6 +271,89 @@ def test_generated_reduction_retirement_preserves_tree(monkeypatch, channels):
     assert not live
 
 
+@pytest.mark.parametrize("mode", ["complete", "out_of_order", "incomplete"])
+def test_owned_projection_transfers_products_and_retires_query(tmp_path, monkeypatch, mode):
+    coefficient = trained.coefficient
+    query_ref = None
+    products = []
+    masked = []
+
+    class Ciphertext:
+        def size(self):
+            return 2
+
+        def parms_id(self):
+            return 1
+
+        def is_ntt_form(self):
+            return False
+
+        first_parms_id = parms_id
+
+    class Evaluator:
+        def __init__(self, _context):
+            pass
+
+        def multiply_plain(self, query, weight, out):
+            assert query is query_ref()
+            assert not products or products[-1]() is None
+            products.append(ref(out))
+            np.testing.assert_array_equal(weight, [len(products), 1])
+
+        def sub_plain_inplace(self, packed, mask):
+            masked.append((packed, len(mask)))
+
+    class Seal:
+        pass
+
+    Seal.Ciphertext, Seal.Evaluator = Ciphertext, Evaluator
+
+    def load(query, *_args):
+        nonlocal query_ref
+        query_ref = ref(query)
+        return query
+
+    def pack_owned(*_args, count, take_product, coefficient, header, path):
+        assert (count, coefficient, header, path.name) == (2, trained.coefficient.DOT_COEFFICIENT, bytes(16), "rns")
+        if mode == "out_of_order":
+            take_product(1)
+        first = take_product(0)
+        assert first is products[0]() and query_ref() is not None
+        del first
+        if mode == "complete":
+            second = take_product(1)
+            assert second is products[1]() and query_ref() is None
+            del second
+        return Ciphertext(), [(0, 0), (0, 1)], trained.coefficient.packing.geometry(trained.coefficient.DEGREE, 2)[2]
+
+    monkeypatch.setattr(coefficient, "load_frame", load)
+    monkeypatch.setattr(coefficient, "_polynomial", lambda _seal, values: values)
+    monkeypatch.setattr(coefficient.secrets, "randbelow", lambda _modulus: 7)
+
+    def run():
+        return coefficient._project_and_mask(
+            bytes(24), Seal, None, Ciphertext(), None, tmp_path,
+            np.array([[1, 1], [1, 2]]), pack_owned=pack_owned,
+        )
+
+    if mode != "complete":
+        with pytest.raises(ValueError if mode == "out_of_order" else RuntimeError,
+                           match="out-of-order|did not consume"):
+            run()
+        assert not masked
+    else:
+        packed, share = run()
+        assert masked == [(packed, coefficient.DEGREE)]
+        np.testing.assert_array_equal(share, [[7, 7]])
+    assert query_ref() is None and all(product() is None for product in products)
+
+
+def test_generated_owned_projection_refuses_missing_shared_api(monkeypatch):
+    monkeypatch.delattr(trained.coefficient.packing, "pack_lwes_owned", raising=False)
+    with pytest.raises(RuntimeError, match="requires the shared pack_lwes_owned API"):
+        trained._run_projection(None, None, None, trained.SCHEDULE, generated_owned=True)
+
+
 @pytest.mark.parametrize("change", [
     {"phase": "prefill"}, {"positions": [3]}, {"positions": [4.0]},
     {"channels": 64}, {"key_shape": [1, 2, True, 64]}, {"first_coefficient": False},
@@ -419,3 +502,74 @@ def test_live_full_width_key_with_bias_and_rotary(tmp_path, admitted_darwin, mon
     assert report["pack_automorphisms_per_row"] == 767
     assert [(r["phase"], r["position"]) for r in report["rows"]] == [("prefill", 0), ("decode", 4)]
     assert all(r["masked_reply_noise_bits"] > 0 for r in report["rows"])
+
+
+@pytest.mark.he
+@pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_OWNED") != "1", reason="opt-in owned BFV differential")
+def test_live_generated_owned_projection_differential(tmp_path, admitted_darwin, monkeypatch, record_property):
+    """Run both evaluator paths on one fixture, with fresh keys and a terminal oracle in each."""
+    pytest.importorskip("tenseal")
+    assert callable(getattr(trained.coefficient.packing, "pack_lwes_owned", None))
+
+    def refuse_checkpoint(*_args, **_kwargs):
+        pytest.fail("generated differential entered checkpoint mode")
+
+    monkeypatch.setattr(trained, "resolve_huggingface_source", refuse_checkpoint)
+    monkeypatch.setattr(trained, "_checkpoint", refuse_checkpoint)
+    rng = np.random.default_rng(711)
+    activation = rng.normal(0, 0.4, (len(trained.SCHEDULE), trained.WIDTH)).astype(np.float32)
+    weights = rng.normal(0, 0.025, (trained.CHANNELS, trained.WIDTH)).astype(np.float32)
+    bias = rng.normal(0, 0.2, trained.CHANNELS).astype(np.float32)
+    open_terminal = trained._open_terminal
+
+    def measure(name, owned):
+        output = tmp_path / f"{name}.json"
+        codes = []
+
+        def run(resources):
+            providers = []
+            launch = resources.launch
+
+            def track_launch(*args, **kwargs):
+                process = launch(*args, **kwargs)
+                providers.append(process)
+                return process
+
+            def after_retirement(*args):
+                provider, = providers
+                assert provider.returncode == 0
+                assert resources._scopefull.records["retire"].action_ack
+                assert not output.exists()
+                result = open_terminal(*args)
+                codes.append(result)
+                return result
+
+            monkeypatch.setattr(resources, "launch", track_launch)
+            monkeypatch.setattr(trained, "_open_terminal", after_retirement)
+            return trained._run_projection(
+                activation, weights, bias, trained.SCHEDULE, resources=resources, generated_owned=owned,
+            )
+
+        trained._controlled_report(output, trained.TRAINED_POLICY, run)
+        report = json.loads(output.read_bytes())
+        assert report["complete"] and report["exact_terminal_codes_checked"] == 640
+        assert len(codes) == len(trained.SCHEDULE)
+        assert all(row["masked_reply_noise_bits"] > 0 for row in report["rows"])
+        rss = report["resource_policy"]["sampled_peak_aggregate_rss_bytes"]
+        assert rss > 0
+        record_property(f"{name}_sampled_aggregate_rss_bytes", rss)
+        # Logical-body counts are symbolic bounds, not allocator telemetry.
+        record_property(f"{name}_symbolic_ciphertext_bodies", 131 if owned else 453)
+        record_property(f"{name}_seal_pool_high_water_bytes", "unmeasured")
+        frame_counts = [
+            (row["phase"], row["position"], row["query_bytes"], row["reply_bytes"], row["terminal_only_bytes"])
+            for row in report["rows"]
+        ]
+        return np.concatenate(codes, axis=2), report["local_setup_bytes"], frame_counts
+
+    baseline_codes, baseline_setup, baseline_frames = measure("baseline", False)
+    owned_codes, owned_setup, owned_frames = measure("owned", True)
+    np.testing.assert_array_equal(owned_codes, baseline_codes)
+    assert baseline_setup == owned_setup == trained.coefficient.PARAMS_BYTES + trained.coefficient.GALOIS_BYTES
+    assert owned_frames == baseline_frames
+    assert [(phase, pos) for phase, pos, *_ in owned_frames] == list(trained.SCHEDULE)
