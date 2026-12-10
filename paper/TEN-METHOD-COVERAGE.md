@@ -2311,13 +2311,9 @@ envelopes. Dense positive noise on all 36 replies remains a live gate.
 
 Static test definitions exercise legacy framing, plane and schedule
 binding, missing/swapped/replayed Q blocks, and late trailing K/Q
-traffic or staged Q refusal. A runnable native packet still needs the
-supervised driver that provisions endpoints and binds these two
-adapters to the exact-floor owners, plus a separate 1,536-code
-projection-only oracle arm and live resource quote. The composed arm
-must retire both owners before its terminal score opening and retire
-on transport refusal without committing the failed row or emitting
-scores.
+traffic or staged Q refusal. The supervised native test below binds the
+adapters to the exact-floor owners. Its cases have only lightweight
+evidence so far.
 
 **Lightweight validation after FuseFSS released the slot.** The first
 passes exposed and corrected an indentation error in the K provider
@@ -2336,6 +2332,59 @@ env PLLM_TEST_BUMBLEBEE_NATIVE_LIFT=0 PLLM_TEST_BUMBLEBEE_NATIVE_Q=0 \
   tests/test_qwen_bumblebee_trained_key.py tests/test_qwen_bumblebee_query_rope.py \
   tests/test_qwen_bumblebee_share_handoff.py
 ```
+
+**Frozen generated native floor25 packet for independent review.**
+Source: `8661b887e38dd6621cb79895cf06402d04625529`. The same lightweight
+selection passed **187 tests** (7 native opt-ins skipped, 26 HE cases
+deselected); all three new native cases collected without running. The
+generated dense fixture covers four prefill K rows, one decode K row,
+and one full-width decode Q. Each BFV product, the recombined lane
+bounds and all 70 score bounds are checked before dealer provision.
+Q and K retain their independently bound units; V is a resident sentinel.
+
+| Case | Gate |
+|---|---|
+| `projection` (separately authorized) | After both roles and sockets retire, compare 1,536 signed post-RoPE, post-floor projection codes to the independent scalar oracle. No grouped multiplication or score opening. |
+| `score` | After retirement, open only 70 signed scores and check independent integer parity, 1% NRMSE and 5% max error over RMS against FP64. |
+| `late-cohort` | Refuse both roles at the last lift lane of the accepted final Q cohort, before exact Q floor. Require all 6,144 lift pairs spent, five K floors of 24 carry exchanges each, unused Q-floor and score material canceled, all five K/V rows preserved byte-for-byte and inaccessible, no terminal openings or result publication. |
+
+Require measured positive noise on all 20 K and 16 Q replies per case.
+Expected framing: **10,696,292 B K + 21,992,608 B Q = 32,688,900 B BFV**.
+Both transport counters must match the quotes, including Connection
+lengths. Require 11,249,664 inner lift bytes (6,144 pairs), excluding peer
+envelopes and provisioning. The floor and score costs in the table above
+are separate; the fault executes neither the sixth floor nor the score
+product. Both roles run in one process. Launch floor: **4,956,278,728 B**
+available (prior sequential K/Q quote plus 128 MiB for radix planes and
+exact-floor inventory with 25% margin). Require the unchanged 2 GiB
+ongoing reserve, 8 GiB sampled aggregate RSS cap, normal pressure, zero
+swap growth, and observation through retirement. Successful publication
+requires final monitored handoff. The refusal records aggregate counters
+in test evidence and publishes no result file.
+
+For either separately authorized run, use the exact TenSEAL-only
+launcher above with `BINDING_ONLY=0` and these substitutions. Keep the
+isolated Python 3.13.15, all five hash checks, import and symbol
+assertions, offline variables, and thread limits. Use
+`8661b887e38dd6621cb79895cf06402d04625529` in the clean HEAD assertion
+and fresh owned `SCRATCH` and `JUNIT` per invocation. Require live
+exclusivity, disk and host admission before launch. Replace `alarm 120`
+with `alarm 600`; add `qk_precision` and `clear_qk` to the launcher
+benchmark origin loop. Replace its old opt-in and pytest selector:
+
+```text
+Projection authorization
+  PLLM_TEST_BUMBLEBEE_RADIX_PROJECTION=1 PLLM_TEST_BUMBLEBEE_RADIX_QK=0
+  'tests/test_qwen_bumblebee_trained_key.py::test_live_generated_radix_floor25[projection]'
+
+Terminal score/fault authorization
+  PLLM_TEST_BUMBLEBEE_RADIX_PROJECTION=0 PLLM_TEST_BUMBLEBEE_RADIX_QK=1
+  'tests/test_qwen_bumblebee_trained_key.py::test_live_generated_radix_floor25[late-cohort]'
+  'tests/test_qwen_bumblebee_trained_key.py::test_live_generated_radix_floor25[score]'
+```
+
+No native/provider run, build, checkpoint read or exclusive-slot use
+occurred in this follow-up.
 
 Reproduce the generated aggregate with the verified isolated Python:
 
