@@ -273,8 +273,13 @@ def execute_response(p, m):
     if m.sampling.repetitions != 1 or m.sampling.warmups:
         raise TargetUnavailable("response_requires_one_scenario_per_process")
     field = "prompts" if scenario.kind == "sequence" else "prompt"
-    if set(m.inputs) != {field}:
-        raise TargetUnavailable("response_input_contract")
+    exact = None
+    if "fss_expected_ids" in inputs:
+        from .fss_benchmark_audit import ExactContinuation, active_exact_check, trained_resource_policy
+
+        if m.sampling.resource_policy != trained_resource_policy():
+            raise TargetUnavailable("fss_trained_resource_policy_required", status="blocked")
+        exact = ExactContinuation(inputs["fss_expected_ids"])
     prompt = inputs[field]
     budget = p["model"]["experiment"].get("budget")
     try:
@@ -322,8 +327,9 @@ def execute_response(p, m):
         bindings = tuple(bind_input(original, experiment, value)
             for value in (prompt if scenario.kind == "sequence" else (prompt,)) if is_token_input(value))
     from .response_execution import _LoopbackRefusalAttempt, preflight_token_source
-    source_input = preflight_token_source(experiment,
-        prompt if scenario.kind == "sequence" else (prompt,))
+    contexts = prompt if scenario.kind == "sequence" else (prompt,)
+    source_input = (preflight_token_source(experiment, contexts, fss_exact=True) if exact is not None
+                    else preflight_token_source(experiment, contexts))
     if delegated:
         if (p.get("concurrent_requests", 1) != 1 or any(p.get(key) for key in (
                 "client_stage", "client_mlp", "client_metadata", "client_attention"))
@@ -376,6 +382,7 @@ def execute_response(p, m):
             source_input[2]()
         model_id = expected_model_id(experiment.pipeline.model)
         attempt = _LoopbackRefusalAttempt()
+        exact_scope = None if exact is None else active_exact_check.set(exact)
         try:
             return run_loopback_benchmark(model=experiment.pipeline.model.source,
                 model_id=model_id, tiny=False,
@@ -395,6 +402,8 @@ def execute_response(p, m):
             raise
         finally:
             attempt.marker = None
+            if exact_scope is not None:
+                active_exact_check.reset(exact_scope)
     selected = p.get("client_stage")
     stage_scope = nullcontext([])
     if selected is not None:
@@ -435,6 +444,8 @@ def execute_response(p, m):
         _raise_owned_presentation(TargetUnavailable(_NUMERIC_REFUSAL, status="failed"))
     if runtime_kind == "fss" and report.get("memory_preflight") is not None:
         m.details["topology_admission"] = report["memory_preflight"]
+    if exact is not None:
+        m.details["fss_exact_continuation"] = exact.require_retirement(report)
     if selected is not None:
         if not stage_records or sum(record["calls"] for record in stage_records) == 0:
             raise TargetUnavailable("research_client_stage_not_executed", status="failed")
@@ -518,6 +529,10 @@ def execute_response(p, m):
         "digest": config["source_lock_digest"], "metadata": {"cached_checkpoint": True,
             "owned_client_cache": "public_model_ready" if config.get("public_model_ready") else "fresh"}}
     m.oracle = {"kind": "ordinary_role_runtime_checks", "outcome": "passed", "checked_values": sum(r["tokens"]["output_tokens"] for r in runs)}
+    if exact is not None:
+        m.oracle = {"kind": "fss_exact_selection", "outcome": "passed", "checked_values": 2}
+        m.comparison["measurement_digest"] = digest({
+            "response": m.comparison["measurement_digest"], "audit": m.oracle["kind"]})
     if p.get("state_audit"):
         if (len(stage_records) != 1 or stage_records[0]["failed"]
                 or len(stage_records[0]["selections"]) not in {

@@ -138,6 +138,11 @@ class FssClient(ProtectedClient):
             return self._source
 
     def _execute(self, source, ids, count, attempt):
+        from .fss_benchmark_audit import active_exact_check
+
+        exact = active_exact_check.get()
+        if exact is not None:
+            exact.require_source(source, ids, count)
         from .fss_transport import execute_request
         self._completed_program = None
         def completed(manifest):
@@ -151,6 +156,11 @@ class FssClient(ProtectedClient):
                 or any(type(token) is not int or not 0 <= token < source.contract["vocabulary"]
                        for token in result.selected)):
             raise ProtocolError("FuseFSS final output differs from the admitted request")
+        from .fss_benchmark_audit import active_exact_check
+
+        exact = active_exact_check.get()
+        if exact is not None:
+            exact.check(result, source, ids, count)
 
     def list_models(self):
         source = self._ensure_source()

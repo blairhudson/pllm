@@ -81,7 +81,7 @@ class _ResponseCompletionCapture:
 _response_completion_capture = ContextVar("_response_completion_capture", default=None)
 
 
-def _normalize_token_response_experiment(model):
+def _normalize_token_response_experiment(model, *, fss_exact=False):
     """Reconstruct exact inline declaration without native or source admission."""
     from pllm.configuration import Experiment
     from pllm.profiles import resolve_runtime_composition
@@ -98,7 +98,12 @@ def _normalize_token_response_experiment(model):
     if model["profile"] is not None and model["profile"] != label:
         raise ValueError("token input profile conflicts with construction label")
     source = experiment.pipeline.model
-    if source.kind != "huggingface" or not Path(source.source).is_absolute():
+    if fss_exact:
+        from .fss_benchmark_audit import is_pinned_continuation
+
+        if not is_pinned_continuation(experiment):
+            raise ValueError("exact FuseFSS benchmark requires the pinned continuation")
+    elif source.kind != "huggingface" or not Path(source.source).is_absolute():
         raise ValueError("token input requires an unchanged absolute local Hugging Face locator")
     if resolve_runtime_composition(experiment.pipeline) is None:
         raise ValueError("token input composition is unsupported")
@@ -114,7 +119,7 @@ def preflight_response_inputs(parameters, inputs):
     return preflight_response(parameters, inputs, experiment_loader=_normalize_token_response_experiment)
 
 
-def preflight_token_source(experiment, contexts):
+def preflight_token_source(experiment, contexts, *, fss_exact=False):
     """Config-only preview, not source authority or permission to materialize.
 
     Refuse remote/generated forms before source discovery. Original locked-plan
@@ -129,6 +134,11 @@ def preflight_token_source(experiment, contexts):
     from .tokenizer_admission import _read_named, _json_metadata
     model = experiment.pipeline.model
     location = Path(model.source)
+    if not location.is_absolute():
+        from .fss_benchmark_audit import active_exact_check, is_pinned_continuation, pinned_snapshot
+
+        if (fss_exact or active_exact_check.get() is not None) and is_pinned_continuation(experiment):
+            location = pinned_snapshot()
     root = location
     if (model.kind != "huggingface" or not location.is_absolute()
             or location.is_symlink() or not root.is_dir()):

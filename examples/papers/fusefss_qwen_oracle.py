@@ -182,7 +182,11 @@ def run(snapshot):
 
 if __name__ == "__main__":
     started = time.monotonic()
-    states = run(Path(sys.argv[1]))
+    # The suite withholds stdin until it has registered and observed this child.
+    locator = sys.argv[1] if len(sys.argv) == 2 else sys.stdin.buffer.read(8193).decode()
+    if not locator or len(locator) > 8192 or not Path(locator).is_absolute():
+        raise ValueError("oracle requires a bounded absolute snapshot path")
+    states = run(Path(locator))
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     print(json.dumps({"states": states, "seconds": time.monotonic() - started,
                       "rss_peak_bytes": rss * (1 if sys.platform == "darwin" else 1024)}))

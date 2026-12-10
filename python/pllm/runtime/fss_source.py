@@ -435,7 +435,11 @@ def _resolve_client_source(experiment, *, expected_pins=None, lifecycle=None):
     admission = _resolved_experiment(experiment)
     encoded, model, capacity = admission.encoded, admission.model, admission.policy.capacity
     root = Path(model.source).expanduser()
-    if model.kind == "huggingface" and not root.exists() and not root.is_absolute():
+    from .fss_benchmark_audit import is_pinned_continuation, pinned_snapshot
+
+    if is_pinned_continuation(experiment):
+        root = pinned_snapshot()
+    elif model.kind == "huggingface" and not root.exists() and not root.is_absolute():
         from .hf_hub import resolve_huggingface_source
         root = resolve_huggingface_source(model.source, model_id=model.model_id,
                                          revision=model.revision, local_files_only=model.local_files_only).path

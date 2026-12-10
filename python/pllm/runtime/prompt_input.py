@@ -225,7 +225,9 @@ def preflight_response(parameters, inputs, *, experiment_loader=None):
     """Controller/consumer preflight, before input copies, JSON or cold imports."""
     scenario = parameters["scenario"]
     field = "prompts" if scenario["kind"] == "sequence" else "prompt"
-    if (not isinstance(inputs, Mapping) or len(inputs) != 1
+    oracle = "fss_expected_ids"
+    has_oracle = isinstance(inputs, Mapping) and oracle in inputs
+    if (not isinstance(inputs, Mapping) or len(inputs) != 1 + has_oracle
             or any(type(key) is not str for key in inputs) or field not in inputs):
         raise ValueError("response inputs require exactly the scenario prompt field")
     value = inputs.get(field)
@@ -256,7 +258,8 @@ def preflight_response(parameters, inputs, *, experiment_loader=None):
             if experiment_loader is None:
                 raise ValueError("token IDs require normalized inline Experiment authority")
             if experiment is None:
-                experiment = experiment_loader(parameters["model"])
+                experiment = (experiment_loader(parameters["model"], fss_exact=True)
+                              if has_oracle else experiment_loader(parameters["model"]))
                 if type(inputs) is _ResponseInputs and (
                         inputs.canonical != experiment.canonical_bytes()
                         or inputs.label != experiment.pipeline.profile):
@@ -269,6 +272,9 @@ def preflight_response(parameters, inputs, *, experiment_loader=None):
     # Replacing the prompt retains owned IDs through every later copy/serialization.
     captured = [context if is_token_input(context) else _preflight_text(context) for context in captured]
     result = {field: captured if field == "prompts" else captured[0]}
+    if has_oracle:
+        from .fss_benchmark_audit import admit_exact_ids
+        result[oracle] = admit_exact_ids(parameters, experiment, result.get("prompt"), inputs[oracle])
     return result if experiment is None else _ResponseInputs(result, experiment)
 
 

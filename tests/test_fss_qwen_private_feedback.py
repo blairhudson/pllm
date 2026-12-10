@@ -1,15 +1,40 @@
 """Pinned literal Qwen qualification; use the installed wheel and local cache."""
 
-import json
 import os
 from pathlib import Path
-import shutil
-import subprocess
-import sys
-import tempfile
-import threading
+from types import SimpleNamespace
 
 import pytest
+
+
+def test_private_feedback_launcher_refuses_before_snapshot_or_child(tmp_path, monkeypatch):
+    from examples.papers.fusefss_qwen_minimal import benchmark_private_feedback
+    from pllm.metrics import benchmark_runner
+    from pllm.runtime import fss_benchmark_audit
+
+    class LaunchRefused(Exception):
+        pass
+
+    def refuse(*, launch):
+        assert launch is True
+        raise LaunchRefused
+
+    def unexpected_snapshot():
+        pytest.fail("snapshot accessed before the launch policy")
+
+    def suite_runner(suite, *, output, _private_setup):
+        assert suite.sampling.resource_policy == fss_benchmark_audit.trained_resource_policy()
+        assert suite.sampling.processes == suite.sampling.repetitions == 1
+        assert suite.sampling.warmups == 0
+        assert suite.cases[0].target.to_spec()["parameters"]["local_dispatch"] is True
+        return _private_setup(SimpleNamespace(scope=SimpleNamespace(observe=refuse)))
+
+    monkeypatch.setattr(fss_benchmark_audit, "pinned_snapshot", unexpected_snapshot)
+    monkeypatch.setattr(benchmark_runner, "benchmark_suite", suite_runner)
+    output = tmp_path / "report.json"
+    with pytest.raises(LaunchRefused):
+        benchmark_private_feedback(timeout=5400, output=output)
+    assert not output.exists()
 
 
 def test_bf16_oracle_rounding_matches_scalar_contract():
@@ -18,8 +43,6 @@ def test_bf16_oracle_rounding_matches_scalar_contract():
 
     ref = scalar_reference()
     words = np.arange(1 << 16, dtype=np.uint16)
-    # Include signed zeros, subnormals, ties and both signs; exclude values
-    # outside the ring from this parity comparison.
     exponent = (words >> 7) & 255
     words = words[exponent < 164]
     expected = [ref.ieee_q12("bf16", f"{word:04x}") for word in words]
@@ -28,138 +51,85 @@ def test_bf16_oracle_rounding_matches_scalar_contract():
         quantize_bf16(bytes.fromhex("807f"))
 
 
+def test_exact_continuation_private_inputs_survive_owned_prompt_preflight():
+    from examples.papers.fusefss import qwen_checked_tensor_private_feedback
+    from pllm.metrics import BenchmarkTarget, Scenario
+    from pllm.runtime.response_execution import preflight_response_inputs
+
+    target = BenchmarkTarget.response(qwen_checked_tensor_private_feedback(),
+        scenario=Scenario.cold(max_output_tokens=2), backend="native", local_dispatch=True)
+    parameters = target.to_spec()["parameters"]
+    supplied = [17, 19]
+    owned = preflight_response_inputs(parameters, {
+        "prompt": {"kind": "token_ids", "ids": [9707]}, "fss_expected_ids": supplied})
+    supplied[:] = [20, 21]
+    assert owned["fss_expected_ids"] == (17, 19)
+    assert preflight_response_inputs(parameters, owned)["fss_expected_ids"] == (17, 19)
+    with pytest.raises(ValueError, match="invalid exact FuseFSS benchmark IDs"):
+        preflight_response_inputs(parameters, {**owned, "fss_expected_ids": [17, False]})
+
+
+@pytest.mark.parametrize("selected,records", [
+    ((2, 4), (10_986_674, 10_986_674)),
+    ((1, 4), (10_986_674, 10_986_674)),
+    ((1, 2), (10_986_674, 10_986_673)),
+])
+def test_exact_continuation_rejects_either_selection_or_incomplete_tape(selected, records):
+    from pllm.runtime.client import ProtocolError
+    from pllm.runtime.fss_benchmark_audit import ExactContinuation, SNAPSHOT_PINS
+    from pllm.runtime.fss_transport import FssResult
+
+    exact = ExactContinuation((1, 2))
+    source = SimpleNamespace(snapshot_pins=SNAPSHOT_PINS.copy())
+    with pytest.raises(ProtocolError, match="acceptance failed"):
+        exact.check(FssResult(selected, records), source, (9707,), 2)
+    assert not exact.passed
+
+
+def test_exact_continuation_requires_both_holders_retired():
+    from pllm.runtime.client import ProtocolError
+    from pllm.runtime.fss_benchmark_audit import ExactContinuation, SNAPSHOT_PINS, TAPE_RECORDS
+    from pllm.runtime.fss_transport import FssResult
+
+    exact = ExactContinuation((1, 2))
+    source = SimpleNamespace(snapshot_pins=SNAPSHOT_PINS.copy())
+    exact.check(FssResult((1, 2), TAPE_RECORDS), source, (9707,), 2)
+    owners = [{"roles": [role], "state": "retired"} for role in ("dealer", "worker_a", "worker_b")]
+    report = {
+        "owned_provider_retirement": {
+            "owners": owners, "observation_complete": True, "topology_close_outcome": "completed",
+        },
+        "runtime_contract": {
+            "completed_program_geometry": {"input_tokens": 1, "output_tokens": 2}, "kv_reuse": False,
+        },
+    }
+    exact.require_retirement(report)
+    owners[-1]["state"] = "unknown"
+    with pytest.raises(ProtocolError, match="retirement failed"):
+        exact.require_retirement(report)
+
+
 @pytest.mark.slow
 @pytest.mark.skipif(os.getenv("PLLM_RUN_FSS_QWEN_PRIVATE_FEEDBACK") != "1",
                     reason="opt in to full installed-wheel pinned FuseFSS 1+2")
-def test_pinned_qwen_private_feedback(monkeypatch):
-    import httpx
+def test_pinned_qwen_private_feedback():
     import pllm
-    from examples.papers import fusefss_qwen_minimal
-    from examples.papers.fusefss_qwen_oracle import CONFIG, INPUT, TOKENIZER
-    from pllm._cli.benchmark_output import write_atomic_json
-    from pllm.runtime import fss_transport as transport
-    from pllm.runtime.benchmark_memory import host_memory
-    from pllm.runtime.fss_client import FssClient
-    from pllm.runtime.servers import LocalTopology
+    from examples.papers.fusefss_qwen_minimal import benchmark_private_feedback
+    from pllm.metrics import BenchmarkRun
 
     root = Path(__file__).resolve().parents[1]
     assert not Path(pllm.__file__).resolve().is_relative_to(root / "python")
-    cache = Path(os.environ["HF_HUB_CACHE"])
-    snapshot = (cache / "models--Qwen--Qwen2.5-0.5B-Instruct" / "snapshots" / fusefss_qwen_minimal.REVISION)
-    assert snapshot.is_dir()
     output = Path(os.environ["PLLM_FSS_QWEN_REPORT"])
     assert output.parent.is_dir() and not output.exists()
-    tape_volume = Path(tempfile.gettempdir())
-    phases = {"launch": shutil.disk_usage(tape_volume).free}
-    pins = {
-        "checkpoint": "f69322057253c4fb853c10e73da5d84111262e0fb1edba33933b9e5b8caf59fd",
-        "source_lock": "383f5ed6947ba56ceed6083a9503d6302f09559e1e57ee614409900b36084c29",
-        "config": CONFIG, "tokenizer": TOKENIZER,
+    run = benchmark_private_feedback(timeout=5400, output=output)
+    assert BenchmarkRun.load(output).digest == run.digest
+    document = run.to_dict()
+    assert document["complete"]
+    row, = document["results"]
+    assert row["status"] == "completed"
+    assert row["oracle"] == {"kind": "fss_exact_selection", "outcome": "passed", "checked_values": 2}
+    assert row["details"]["fss_exact_continuation"] == {
+        "tape_records_consumed": {"worker_a": 10_986_674, "worker_b": 10_986_674},
+        "selection_prefix_rows": [1, 2],
+        "retired_roles": ["dealer", "worker_a", "worker_b"],
     }
-
-    # Run the streaming oracle in its own lifetime, so role admission observes
-    # the host after the oracle has released all checkpoint state.
-    oracle_ceiling = 256 << 20
-    host = host_memory()
-    print(f"Launch: pressure={host.pressure}, available memory={host.available} bytes, "
-          f"tape filesystem free={phases['launch']} bytes", flush=True)
-    assert host.pressure == "normal" and host.available >= oracle_ceiling
-    oracle = json.loads(subprocess.check_output(
-        [sys.executable, "-m", "examples.papers.fusefss_qwen_oracle", str(snapshot)],
-        cwd=root, timeout=120, text=True,
-    ))
-    assert oracle["rss_peak_bytes"] <= oracle_ceiling
-    states = oracle["states"]
-    first, second = (state["selected"] for state in states)
-    assert [state["prefix"] for state in states] == [[INPUT], [INPUT, first]]
-    print(f"Independent oracle: {oracle['seconds']:.3f}s, peak RSS {oracle['rss_peak_bytes']} bytes", flush=True)
-
-    calls, receipts, final_checks = [], {}, []
-    stop = threading.Event()
-    closing = threading.Event()
-    sample = {"minimum_free": shutil.disk_usage(tape_volume).free}
-    post, receipt = transport._Peers._post, transport._receipt
-    execute, validate, close = FssClient._execute, FssClient._validate_result, LocalTopology.close
-
-    def execute_pinned(client, source, ids, count, attempt):
-        assert dict(source.snapshot_pins) == pins
-        assert tuple(ids) == (INPUT,) and count == 2
-        return execute(client, source, ids, count, attempt)
-
-    async def observe_post(peers, index, action, *args, **kwargs):
-        if kwargs.get("phase") == "online" or (index == 2 and action == "finish"):
-            calls.append((index, action, kwargs.get("phase")))
-        return await post(peers, index, action, *args, **kwargs)
-
-    def observe_receipt(raw, role, **kwargs):
-        result = receipt(raw, role, **kwargs)
-        assert role not in receipts
-        receipts[role] = result[2].get("records_read", 0)
-        return result
-
-    def validate_result(client, result, source, ids, count):
-        validate(client, result, source, ids, count)
-        assert result.selected == (first, second)
-        assert calls[:5] == [(2, "finish", "setup"), (0, "input", "online"), (1, "input", "online"),
-                             (0, "start", "online"), (1, "start", "online")]
-        assert sorted(calls[5:]) == [(0, "finish", "online"), (1, "finish", "online")]
-        assert set(receipts) == {"dealer", "worker_a", "worker_b"}
-        assert receipts == {"dealer": 0, "worker_a": 10_986_674, "worker_b": 10_986_674}
-        for role, (url, key) in client.role_connections.items():
-            response = httpx.get(url.removesuffix("/v1") + "/v1/fss/metrics",
-                                 headers={"authorization": f"Bearer {key}"}, timeout=10, trust_env=False)
-            response.raise_for_status()
-            metrics = response.json()
-            assert metrics["role"] == role
-            assert (metrics["active_sessions"], metrics["seen_requests"], metrics["retired_sessions"]) == (0, 1, 1)
-        final_checks.append(True)
-
-    def observe_close(topology):
-        phases.setdefault("close_enter", shutil.disk_usage(tape_volume).free)
-        closing.set()
-        try:
-            return close(topology)
-        finally:
-            if topology.closed:
-                phases["close_exit"] = shutil.disk_usage(tape_volume).free
-            closing.clear()
-
-    def sample_disk():
-        while not stop.wait(0.5):
-            free = shutil.disk_usage(tape_volume).free
-            sample["minimum_free"] = min(sample["minimum_free"], free)
-            if closing.is_set():
-                sample["close_sample_minimum_free"] = min(sample.get("close_sample_minimum_free", free), free)
-
-    monkeypatch.setattr(transport._Peers, "_post", observe_post)
-    monkeypatch.setattr(transport, "_receipt", observe_receipt)
-    monkeypatch.setattr(FssClient, "_execute", execute_pinned)
-    monkeypatch.setattr(FssClient, "_validate_result", validate_result)
-    monkeypatch.setattr(LocalTopology, "close", observe_close)
-    monitor = threading.Thread(target=sample_disk)
-    monitor.start()
-    try:
-        report = fusefss_qwen_minimal.benchmark(private_feedback=True, timeout=5400)
-    finally:
-        stop.set()
-        monitor.join()
-        print(f"FuseFSS tape filesystem available bytes: {phases | sample}", flush=True)
-
-    assert final_checks == [True]
-    assert phases.keys() == {"launch", "close_enter", "close_exit"}
-    assert report["checks"]["passed"]
-    assert report["runtime_contract"]["completed_program_geometry"] == {"input_tokens": 1, "output_tokens": 2}
-    assert report["runtime_contract"]["kv_reuse"] is False
-    retirement = report["owned_provider_retirement"]
-    assert retirement["observation_complete"] is True and retirement["topology_close_outcome"] == "completed"
-    assert {role for owner in retirement["owners"] for role in owner["roles"]} == set(receipts)
-    assert all(owner["state"] == "retired" for owner in retirement["owners"])
-    report["pinned_literal_qualification"] = {
-        "selection_prefix_rows": [1, 2], "exact_final_ids_matched": True,
-        "oracle_peak_rss_bytes": oracle["rss_peak_bytes"], "oracle_seconds": oracle["seconds"],
-        "oracle_logits_sha256": [state["logits_sha256"] for state in states],
-        "retired_sessions": {role: 1 for role in receipts}, "tape_records_consumed": receipts,
-        "tape_filesystem_free_bytes": phases | sample,
-        "launch_host": {"pressure": host.pressure, "available_memory_bytes": host.available},
-    }
-    write_atomic_json(output, report, replace=False)

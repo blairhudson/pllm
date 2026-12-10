@@ -996,6 +996,29 @@ HF_HUB_OFFLINE=1 uv run --no-sync python examples/papers/fusefss_qwen_minimal.py
   --output target/fusefss-qwen-3-plus-1-local-ids.json
 ```
 
+The separate literal `Hello` 1+2 qualification uses the pinned cached Qwen
+revision and native local dispatch. It compares both reconstructed selections
+with a streaming Q12 oracle before accepting the result, verifies complete
+tape consumption for each holder, and requires observed retirement of all
+three role owners before reporting success. The ordinary suite supervises
+the oracle child, benchmark worker, role retirement, and report publication.
+Use a rebuilt installed wheel:
+
+```sh
+HF_HUB_OFFLINE=1 uv run --no-sync python examples/papers/fusefss_qwen_minimal.py \
+  --private-feedback --output target/fusefss-qwen-1-plus-2-local.json
+```
+
+This route requires at least 24 GiB available at launch, 16 GiB during the
+run, at most 8 GiB sampled aggregate RSS, zero additional swapouts, and the
+ordinary native disk/transport admission. Its topology quote reserved
+35.041 GB disk and 58.89 MiB transport; the 64 MiB cap was unchanged.
+The qualification host refused launch with 9.96 GiB available. The trained
+request remains unqualified. The generated native control extrapolates to
+roughly 56 minutes locally before source import and retirement. Separately,
+the material bound alone implies roughly 60 minutes of dealer upload at a
+shared 40 Mbps; this is a bandwidth estimate, not a shaped WAN result.
+
 With sparse SiLU traversal in a release build, the 3+1 run reached measurement
 but exited with `owned dashboard operation failed` and published no report.
 No accepted token was verified.

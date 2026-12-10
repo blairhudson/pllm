@@ -1,7 +1,10 @@
 """Benchmark a literal pinned Qwen continuation through the native FuseFSS roles."""
 
 import argparse
+import json
 from pathlib import Path
+import subprocess
+import sys
 
 from pllm import Deployment, ExecutionBudget, Experiment, Model, Pipeline
 from pllm._cli.benchmark_output import write_atomic_json
@@ -49,15 +52,50 @@ def experiment_for(model):
     )
 
 
-def benchmark(*, private_feedback, timeout):
+def benchmark_private_feedback(*, timeout, output):
+    from pllm.metrics import BenchmarkCase, BenchmarkSuite, BenchmarkTarget, Sampling, Scenario
+    from pllm.metrics.benchmark_runner import _environment, benchmark_suite
+    from pllm.runtime.fss_benchmark_audit import pinned_snapshot, trained_resource_policy
+
+    case = BenchmarkCase("pinned-literal-1-plus-2", BenchmarkTarget.response(
+        qwen_checked_tensor_private_feedback(), scenario=Scenario.cold(max_output_tokens=2),
+        backend="native", local_dispatch=True, expected_input_tokens=1, expected_output_tokens=2,
+    ))
+    sampling = Sampling(processes=1, repetitions=1, warmups=0, timeout_seconds=timeout,
+                        memory_bytes=8 << 30, resource_policy=trained_resource_policy())
+    suite = BenchmarkSuite((case,), sampling=sampling, name="fusefss-qwen-private-feedback")
+
+    def setup(entry):
+        from pllm.runtime.benchmark_memory import BenchmarkMemoryError
+
+        scope = entry.scope
+        scope.observe(launch=True)  # Before even the pinned cache lookup.
+        snapshot = pinned_snapshot()
+        script = Path(__file__).with_name("fusefss_qwen_oracle.py").resolve()
+        child = scope.launch(subprocess.Popen, [sys.executable, "-I", str(script)],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             env=_environment(sampling.threads))
+        stdout, _ = scope.communicate(child, str(snapshot).encode(), timeout=120)
+        scope.retire()
+        if child.returncode != 0 or len(stdout) > 4096:
+            raise RuntimeError("pinned FuseFSS oracle failed")
+        oracle = json.loads(stdout)
+        if not 0 < oracle["rss_peak_bytes"] <= 256 << 20:
+            raise BenchmarkMemoryError("pinned FuseFSS oracle exceeded its RSS allowance")
+        first, second = oracle["states"]
+        if first["prefix"] != [9707] or second["prefix"] != [9707, first["selected"]]:
+            raise RuntimeError("pinned FuseFSS oracle did not evaluate both prefix states")
+        return {case.name: {"prompt": {"kind": "token_ids", "ids": [9707]},
+                            "fss_expected_ids": (first["selected"], second["selected"])}}
+
+    return benchmark_suite(suite, output=output, _private_setup=setup)
+
+
+def benchmark(*, timeout):
     source = resolve_huggingface_source(MODEL, revision=REVISION, local_files_only=True)
     local_model = Model.path(str(source.path), model_id=MODEL)
-    if private_feedback:
-        experiment = qwen_checked_tensor_private_feedback()
-        prefix = "Hello"
-    else:
-        experiment = experiment_for(local_model)
-        prefix = "user: hi"
+    experiment = experiment_for(local_model)
+    prefix = "user: hi"
     rows = experiment.budget.max_input_tokens
     outputs = experiment.budget.max_new_tokens
 
@@ -75,9 +113,6 @@ def benchmark(*, private_feedback, timeout):
             del tokenizer, snapshot
     if len(ids) != rows:
         raise ValueError("pinned tokenizer did not produce the required number of input tokens")
-    if private_feedback and ids != [9707]:
-        raise ValueError("pinned tokenizer did not produce the locked Hello token")
-
     return run_loopback_benchmark(
         model=str(source.path), model_id=MODEL, tiny=False, experiment=experiment,
         prompt={"kind": "token_ids", "ids": ids}, max_output_tokens=outputs, backend="native",
@@ -91,15 +126,20 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--private-feedback", action="store_true",
                         help="Benchmark the one-token literal 'Hello' through two private selections.")
-    parser.add_argument("--timeout", type=int, default=900, help="Ordinary benchmark timeout in seconds.")
+    parser.add_argument("--timeout", type=int, help="Ordinary benchmark timeout in seconds.")
     args = parser.parse_args(argv)
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    if args.timeout <= 0:
+    if args.timeout is not None and args.timeout <= 0:
         parser.error("--timeout must be positive")
 
-    report = benchmark(private_feedback=args.private_feedback, timeout=args.timeout)
-    write_atomic_json(args.output, report, replace=False)
+    if args.private_feedback:
+        run = benchmark_private_feedback(timeout=args.timeout or 5400, output=args.output)
+        if run.results[0].to_dict()["status"] != "completed":
+            raise RuntimeError(f"FuseFSS benchmark did not complete: {args.output}")
+    else:
+        report = benchmark(timeout=args.timeout or 900)
+        write_atomic_json(args.output, report, replace=False)
     print(f"FuseFSS benchmark passed: {args.output}")
 
 

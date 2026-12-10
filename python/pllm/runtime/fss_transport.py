@@ -246,6 +246,7 @@ def price_transport(admission, contract: bytes) -> TransportResources:
 @dataclass(frozen=True, slots=True)
 class FssResult:
     selected: tuple[int, ...]
+    tape_records: tuple[int, int] | None = None
 
 
 def _ack(peers, index, action, expected, payload=b"", *, phase="setup", limit=CONTROL_LIMIT):
@@ -585,10 +586,11 @@ def execute_request(experiment, source, ids, outputs, connections, timeout, atte
                 boundary(ROLES[index], "start", "entered")
                 _ack(peers, index, "start", {"started": True}, phase="online")
                 boundary(ROLES[index], "start", "validated")
-            frames = []
+            frames, records = [], []
             for role, (frame, counts, storage) in zip(
                     HOLDERS, _finish_receipts(peers, boundary, failure, **receipt_options), strict=True):
                 frames.append(frame)
+                records.append(storage["records_read"])
                 for key, count in counts.items():
                     peer_counts[key] += count
                 peers.counts[f"fss_storage.{role}.write_bytes"] = storage["encrypted_file_bytes_written"]
@@ -604,7 +606,7 @@ def execute_request(experiment, source, ids, outputs, connections, timeout, atte
                 # Native admission checked all three manifests; only retain their
                 # common public identity after both outputs have been accepted.
                 completed_program(manifests[0])
-            return FssResult(selected)
+            return FssResult(selected, (records[0], records[1]))
         except BaseException as error:
             failure()
             frame = frames = raw = value = storage = payload = None
