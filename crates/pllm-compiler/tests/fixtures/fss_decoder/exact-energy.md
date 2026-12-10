@@ -807,10 +807,12 @@ Review requirements for the remaining bridge:
 `supervised_quote.py` is a fixture-only supervisor. It starts
 `ExecutionResourceScope` before lock selection, takes a cleanup slot, and
 charges 256 MiB of incremental memory and 1 MiB of scratch with a 2 GiB
-free-space reserve. Both children are direct scope launches; each sees its
-input only after process adoption. The authenticated reader emits an ordered,
-F32-only frame stream capped at 32 KiB and must retire successfully before
-the native input can be staged. The scratch transfer is a private,
+free-space reserve. Scope adopts both children before exact-lock selection
+and releases neither input until then. The authenticated reader writes an
+ordered, F32-only frame file capped at 32 KiB; its successful exit and the
+lock recheck gate native input staging. The reader has no output pipe, so
+the scope-wide bounded collector runs only on the final quote. The scratch
+transfer is a private,
 atomically renamed local file with a 16 KiB config cap. Deadline and policy
 checks surround the filesystem calls; they are not kernel I/O deadlines.
 The scalar receipt is capped at 4 KiB. Late lock, child-exit, cancellation,
@@ -823,21 +825,37 @@ Unconfirmed scratch retirement retains the cleanup slot and both charges.
 
 The lightweight packet uses actual child processes, authenticated descriptor
 reads and real ledger reservation objects, with mocked capacity/telemetry
-observations and a Python stand-in for the native terminal. It does not
-validate native draft custody, rotary binding, or measured RSS.
+observations and a Python stand-in that exercises the same descriptor
+redirection as the native child. It does not validate native draft custody,
+rotary binding, or measured RSS.
 
-The remaining interface is one private, generated-only native child entry
-point for `fund` and `quote_only` in `exact_energy_quote_adapter_tests.rs`.
-Those are currently in-process Rust test functions; the existing descriptor
-test instead owns its reader inside Rust. The child must accept the
-post-adoption packet (little-endian u32 config length, exact locked config,
-ordered `<u32 ordinal, u32 element offset, u32 byte length>` F32 frames,
-`done` followed by EOF), the supervisor's phase funding and device bound,
-and a deadline. The child must recompute the width-2, one-layer `(1,2,2,3)`
-builder and sorted shapes from the config, verify each frame independently
-against that inventory, bind the existing generated rotary fixture to the
-same plan, and verify pre-append funding and same-device scratch. It must
-consume the builder and backing before emitting the raw receipt on stdout.
-Rust test-harness chatter cannot share that stream. No new shared
-bounded-result API or checkpoint-bearing command is required for this
-generated transport packet.
+The ignored native child uses the existing consuming `fund`/`quote_only`
+adapter. It receives the config pin separately from the post-adoption
+packet containing little-endian u32 config length, exact config, ordered
+`<u32 ordinal, u32 element offset, u32 byte length>` F32 frames, then `done`
+and EOF. It verifies the digest, exact generated configuration, same-device
+scratch and funding, derives native shapes independently, and appends the
+generated rotary fixture through the builder. The quoted layout is
+`(1,2,2,3)`. The child checks that packet and native backing descriptors
+have retired before sending a receipt. A POSIX launch shim preserves the
+scope-owned result pipe on fd 3 and redirects libtest stdout elsewhere
+before `exec`, keeping one tracked PID and a raw receipt on the result pipe.
+The child and launcher are test-only.
+
+Run once from a frozen checkout with a fresh disposable `CARGO_TARGET_DIR`
+and `TMPDIR`, live 5 GiB launch / 1 GiB ongoing headroom, 8 GiB aggregate
+RSS cap, zero swap growth and free scratch exceeding the 2 GiB reserve.
+Set `PLLM_GENERATED_BRIDGE_PYTHON` to the absolute path to the project's
+Python environment with its existing dependencies (including NumPy and
+psutil):
+
+```sh
+RUST_MIN_STACK=8388608 /usr/bin/timeout 600s cargo +1.85.1 test --locked --offline -j 1 \
+  -p pllm-compiler --lib exact_energy_generated_supervised_quote -- --ignored --nocapture
+```
+
+This packet is defined but native validation is pending. It requires the
+4,037-record, 951-frame quote and a 25,635,226-byte quoted scan peak on
+success, plus empty publication and retired scratch for digest, rotary,
+frame, terminal, and authenticated NaN faults. It does not exercise
+the pinned checkpoint, live profile, provider, or trained execution.

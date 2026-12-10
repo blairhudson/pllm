@@ -69,9 +69,14 @@ def _read_shard(path, deadline, output):
     ordinals = {name: index for index, name in enumerate(sorted(shapes))}
 
     class Sink:
+        remaining = FRAME_BYTES - 4
+
         def append(self, name, dtype, offset, data):
             if dtype != "F32":
                 raise ValueError("generated frame dtype differs")
+            self.remaining -= FRAME.size + len(data)
+            if self.remaining < 0:
+                raise ValueError("generated reader frame capacity exceeded")
             output.write(FRAME.pack(ordinals[name], offset, len(data)))
             output.write(data)
 
@@ -117,11 +122,11 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
                         timeout, snapshot=None, cancelled=lambda: False):
     """Run fixed trusted fixture commands. Return public scalars after handoff.
 
-    Child arguments end with input path and monotonic deadline. A child may start
-    before PID adoption, but its atomically published input cannot be accessed
-    before launch returns. The quote child additionally receives admitted memory
-    bytes, scratch charge plus reserve, and device before the path and deadline.
-    Its input is u32 config length, exact config, ordered F32 frames and terminal.
+    Reader arguments end with input path, output path and monotonic deadline.
+    Neither child receives its input until both are adopted. The quote child
+    receives admitted memory bytes, scratch charge plus reserve, device,
+    config pin, input path, and remaining seconds at launch. Its input is
+    u32 config length, exact config, F32 frames and terminal.
     """
     if model.source != "fixture/generated" or model.local_files_only is not True:
         raise ValueError("generated fixture source required")
@@ -164,17 +169,6 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
         drain_started = True
         slot.drain()
 
-    def collect(command, path, limit, *parts):
-        running()
-        process = scope.launch(subprocess.Popen, [*command, str(path), str(deadline)],
-                               result_limit=limit, cwd=scratch,
-                               env={**os.environ, "TMPDIR": str(scratch),
-                                    "PYTHONDONTWRITEBYTECODE": "1"})
-        running()
-        _write_input(path, *parts)
-        running()
-        return scope.collect_bounded_result(process, timeout=scope.remaining(deadline))
-
     try:
         scope.start()
         slot = reserve_cleanup_slot()
@@ -188,6 +182,23 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
         scratch = Path(tempfile.mkdtemp(prefix="generated-fss-", dir=directory))
         if scratch.stat().st_dev != disk.observation.device:
             raise ValueError("generated scratch device differs from admitted lease")
+        env = {**os.environ, "TMPDIR": str(scratch), "PYTHONDONTWRITEBYTECODE": "1"}
+        packet = scratch / "quote.packet"
+        reader_input = scratch / "reader.json"
+        reader_output = scratch / "reader.frames"
+        quote_child = scope.launch(
+            subprocess.Popen,
+            [*quote, str(MEMORY_BYTES), str(SCRATCH_BYTES + RESERVE_BYTES),
+             str(disk.observation.device), pins["config"], str(packet),
+             str(scope.remaining(deadline))],
+            result_limit=RESULT_BYTES, cwd=scratch, env=env,
+        )
+        reader_child = scope.launch(
+            subprocess.Popen, [*reader, str(reader_input), str(reader_output), str(deadline)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=scratch, env=env,
+        )
+        running()
         selection = _select_lock(root, model, pins, source_limit=SHARD_BYTES, cancelled=check)
         if not 0 < len(selection.config) <= CONFIG_BYTES:
             raise ValueError("generated config exceeds transfer envelope")
@@ -204,14 +215,21 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
                                 blob.sha256.hex()), selection.shard_name, inventory)).encode()
         if len(metadata) > SHARD_BYTES:
             raise ValueError("generated reader input exceeds bound")
-        frames = collect(reader, scratch / "reader.json", FRAME_BYTES, metadata)
+        running()
+        _write_input(reader_input, metadata)
+        scope.communicate(reader_child, timeout=scope.remaining(deadline))
+        if reader_child.returncode != 0:
+            raise RuntimeError("generated reader child failed")
+        with reader_output.open("rb") as stream:
+            frames = stream.read(FRAME_BYTES + 1)
+        if len(frames) > FRAME_BYTES:
+            raise ValueError("generated reader frames exceed bound")
         _check_frames(frames, inventory)
         running()
         selection.recheck()
-        funded_quote = (*quote, str(MEMORY_BYTES), str(SCRATCH_BYTES + RESERVE_BYTES),
-                        str(disk.observation.device))
-        raw = collect(funded_quote, scratch / "quote.packet", RESULT_BYTES,
-                      struct.pack("<I", len(selection.config)), selection.config, frames)
+        _write_input(packet, struct.pack("<I", len(selection.config)), selection.config, frames)
+        running()
+        raw = scope.collect_bounded_result(quote_child, timeout=scope.remaining(deadline))
         result = _receipt(raw)
         running()
         selection.recheck()
@@ -237,5 +255,7 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
 
 
 if __name__ == "__main__":
-    path, end = sys.argv[1:]
-    _read_shard(Path(path), float(end), sys.stdout.buffer)
+    path, output, end = sys.argv[1:]
+    _await_input(Path(path), float(end))
+    with Path(output).open("xb") as stream:
+        _read_shard(Path(path), float(end), stream)

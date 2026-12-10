@@ -29,6 +29,7 @@ def test_generated_supervised_quote(tmp_path, monkeypatch, fault):
     monkeypatch.syspath_prepend(str(FIXTURE))
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(ROOT / "python"), str(FIXTURE))))
     import supervised_quote as join
+    from run_supervised_quote import CHILD
 
     domain = _install_registry_domain(monkeypatch)
     monkeypatch.setattr(benchmark_memory, "host_memory", lambda: SimpleNamespace(
@@ -80,7 +81,7 @@ def test_generated_supervised_quote(tmp_path, monkeypatch, fault):
 import io, os, sys
 from pathlib import Path
 from supervised_quote import _read_shard
-path, end = sys.argv[1:]
+path, output, end = sys.argv[1:]
 buf = io.BytesIO()
 _read_shard(Path(path), float(end), buf)
 raw = buf.getvalue()
@@ -88,28 +89,35 @@ raw = buf.getvalue()
     if fault == "lock":
         reader_code += f'Path({str(root / "extra.txt")!r}).write_text("late")\n'
     if fault == "reader":
-        reader_code += "os.write(1, raw[:-4]); sys.exit(2)\n"
+        reader_code += "Path(output).write_bytes(raw[:-4]); sys.exit(2)\n"
     if fault == "frame":
         reader_code += 'raw = b"!" + raw[1:]\n'
-    reader_code += "os.write(1, raw)\n"
+    reader_code += "Path(output).write_bytes(raw)\n"
     receipt = json.dumps(result if fault != "receipt" else result | {"extra": 1}).encode()
     if fault == "oversize":
         receipt = receipt.ljust(join.RESULT_BYTES + 1)
     quote_code = f"""
-import os, struct, sys
+import os, struct, sys, time
 from pathlib import Path
 from supervised_quote import _await_input
-memory, disk, device, path, end = sys.argv[1:]
+memory, disk, device, digest, path, budget = (
+    os.environ[f"PLLM_FSS_QUOTE_{{key}}"]
+    for key in ("MEMORY", "DISK", "DEVICE", "CONFIG_DIGEST", "PACKET", "SECONDS"))
+assert sys.argv[1:] == ["--exact", "--ignored", "--nocapture"]
+assert digest == {hashlib.sha256(config).hexdigest()!r}
 path = Path(path)
 assert (int(memory), int(disk), int(device)) == (
     {join.MEMORY_BYTES}, {join.SCRATCH_BYTES + join.RESERVE_BYTES}, path.parent.stat().st_dev)
-_await_input(path, float(end))
+_await_input(path, time.monotonic() + float(budget))
 with path.open("rb") as stream:
     packet = stream.read(32769)
 assert packet == {struct.pack("<I", len(config)) + config + struct.pack("<IIIf", 0, 0, 4, 1.5) + b"done"!r}
-os.write(1, {receipt!r})
+os.write(1, b"test harness banner must not reach result\\n")
+os.write(3, {receipt!r})
 sys.exit({2 if fault == "quote" else 0})
 """
+    quote_script = scratch.parent / "quote_test_child.py"
+    quote_script.write_text(quote_code)
     launched = []
     scope = []
     launch = join.ExecutionResourceScope.launch
@@ -122,14 +130,15 @@ sys.exit({2 if fault == "quote" else 0})
     def select_lock(*args, **kwargs):
         funded()
         assert domain["_CONTROLLED_ENTRY"].scope.thread.is_alive()
+        assert len(launched) == 2 and all(psutil.pid_exists(child.pid) for child in launched)
         return select(*args, **kwargs)
 
     def track_launch(owner, factory, args, **kwargs):
         funded()
-        assert not Path(args[-2]).exists()  # Child input withheld until adoption.
+        input_path = Path(args[-3] if launched else args[-2])
+        assert not input_path.exists()
         if launched:
-            assert launched[0].returncode == 0 and launched[0].stdout.closed
-            assert not psutil.pid_exists(launched[0].pid)
+            assert psutil.pid_exists(launched[0].pid)
         child = launch(owner, factory, args, **kwargs)
         launched.append(child)
         scope.append(owner)
@@ -138,7 +147,8 @@ sys.exit({2 if fault == "quote" else 0})
     def snapshot():
         # Veto only the actual final observation, after all custody and refunds.
         if fault == "late_veto" and scope and scope[0].final_request:
-            assert all(c.stdout.closed and not psutil.pid_exists(c.pid) for c in launched)
+            assert launched[0].stdout.closed
+            assert all(not psutil.pid_exists(c.pid) for c in launched)
             assert not list(scratch.iterdir())
             return observation(pressure="critical")
         return observation()
@@ -152,10 +162,11 @@ sys.exit({2 if fault == "quote" else 0})
     def run():
         return join.supervise_generated(
             root, model, pins, {"x": (1,)}, reader=reader,
-            quote=(sys.executable, "-c", quote_code), directory=scratch,
+            quote=("/bin/sh", "-c", CHILD, "generated-quote", sys.executable, str(quote_script)),
+            directory=scratch,
             timeout=10, snapshot=snapshot,
             cancelled=lambda: fault == "cancel" and len(launched) == 2
-            and launched[1].stdout.closed,
+            and launched[0].stdout.closed,
         )
 
     if fault is None:
@@ -171,9 +182,10 @@ sys.exit({2 if fault == "quote" else 0})
         }
         with pytest.raises((ValueError, RuntimeError, OSError), match=expected[fault]):
             run()
-    assert len(launched) == (0 if fault in {"memory", "disk"} else 1 if fault in {
-        "reader", "frame", "lock"} else 2)
-    assert all(child.stdout.closed and not psutil.pid_exists(child.pid) for child in launched)
+    assert len(launched) == (0 if fault in {"memory", "disk"} else 2)
+    assert all(not psutil.pid_exists(child.pid) for child in launched)
+    if launched:
+        assert launched[0].stdout.closed
     if fault == "scratch_unknown":
         assert len(removals) == 1 and list(scratch.iterdir()) == removals
         retained, = (slot for token, slot in ledger._capacity._cleanup.items()

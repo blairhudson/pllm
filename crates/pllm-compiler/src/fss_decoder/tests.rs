@@ -1093,13 +1093,17 @@ pub(in crate::fss_decoder) fn dense_fixture() -> (serde_json::Value, DecoderPlan
     dense_fixture_with_geometry(2, 2)
 }
 
+pub(in crate::fss_decoder) fn dense_fixture_config(intermediate: usize) -> serde_json::Value {
+    json!({"model_type":"qwen2","hidden_size":2,"intermediate_size":intermediate,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"vocab_size":3,"max_position_embeddings":4,"hidden_act":"silu","rms_norm_eps":"0.000001","rope_theta":10000,"tie_word_embeddings":true})
+}
+
 // Geometry is chosen before lowering or Source admission. The default wrapper
 // retains every original tensor value and both original rotary rows.
 fn dense_fixture_with_geometry(
     intermediate: usize,
     selections: usize,
 ) -> (serde_json::Value, DecoderPlan, Source) {
-    let config = json!({"model_type":"qwen2","hidden_size":2,"intermediate_size":intermediate,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"vocab_size":3,"max_position_embeddings":4,"hidden_act":"silu","rms_norm_eps":"0.000001","rope_theta":10000,"tie_word_embeddings":true});
+    let config = dense_fixture_config(intermediate);
     let geometry = DecoderPlan::validated_phase_geometry(1, selections).unwrap();
     let sequence = geometry.padded_rows();
     assert!((1..=2).contains(&sequence));

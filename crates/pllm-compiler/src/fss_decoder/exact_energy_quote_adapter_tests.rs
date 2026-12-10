@@ -1,6 +1,10 @@
 //! Generated-only adapter: funded draft -> closed receipt. No SDK entry.
 use super::*;
 
+#[cfg(unix)]
+#[path = "exact_energy_supervised_quote_tests.rs"]
+mod supervised;
+
 const RESULT_BYTES: usize = 4096;
 const SCRATCH_RESERVE: u64 = 2 << 30;
 

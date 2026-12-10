@@ -15,7 +15,7 @@ const LIMIT: usize = 16 << 10;
 const BRIDGE_PAYLOAD_BOUND: usize = 3 * LIMIT + 32 + 2 * (32 << 10) + LIMIT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Refusal {
+pub(super) enum Refusal {
     Funding,
     Reader,
     Frame,
@@ -23,7 +23,7 @@ enum Refusal {
     Quote,
 }
 
-fn import_frames(
+pub(super) fn import_frames(
     stream: &mut impl Read,
     builder: &mut SourceBuilder,
     inventory: &[(String, Vec<usize>)],
@@ -63,7 +63,11 @@ fn import_frames(
     Ok(())
 }
 
-fn fixture_shard(path: &Path, inventory: &[(String, Vec<usize>)], bad_value: bool) -> [u8; 32] {
+pub(super) fn fixture_shard(
+    path: &Path,
+    inventory: &[(String, Vec<usize>)],
+    bad_value: bool,
+) -> [u8; 32] {
     let (_, source) = file_source(false, SourceCase::NonzeroBody);
     let mut header = serde_json::Map::new();
     let mut weights = Vec::new();
