@@ -561,7 +561,140 @@ overlap. Generation has **4,587,520 B** of tag payload at
 Process RSS, Python objects, checker scratch, simultaneous roles and
 file-cache residency are separate charges; budget up to both files
 resident in cache until measured. Figures above do not change the
-single-product measurements or trained admission.
+single-product measurements or trained admission. The
+[native evidence][native-cggi] now records both passing arms at `9e3aecc3`.
+The reduced switch uses a two-word target mask, radix 2 and 14-byte rows;
+its observed 35,964 reads and command RSS do not extrapolate to STD128.
+
+### Pinned full-stream cost and bridge
+
+This estimates the fixed-base STD128 **selector** path at OpenFHE v1.6.1
+(`b59e1f2`); it is not the paper's odd-prime HomComp/floor graph. Keep
+`n=1305`, `N=2048`, `Q=18014398509404161`, rotation grid 4096, gadget
+`2^18`, switch basis `qKS=2^35`, and switch radix 32. Stream expanded
+64-bit coefficient-domain rotation rows in coordinate, polarity, power,
+lane order. Diagnostic snapshots are unnecessary. The evaluator uses
+the same pre-update digit spectra for both branches, then applies the
+signed monomial differences in coefficient space; it needs no resident
+`X^j-1` or preconditioned monomial table. This schedule recomputes row
+NTTs each pass. A spectral backing would keep the same byte widths but
+requires separate format/root parity before taking credit for fewer NTTs.
+
+| Cost | Full pinned logical bound |
+|---|---:|
+| Rotation image and reads per PBS, including both polarities even at zero offsets | `1305 × 2 × 4 = 10,440` rows × 32,768 B = **342,097,920 B** |
+| Packed switch image | 444,416 rows × 5,714 B + 112 B header = **2,539,393,136 B** |
+| Selected packed reads per PBS | ≤14,336 rows / **81,915,904 B** |
+| Row manifests, once per epoch | 334,080 B rotation + 14,221,312 B switch = **14,555,392 B** of tags |
+| Rotation arithmetic per PBS with coefficient rows | **31,320 NTTs** (4 digit forwards, 16 row forwards, 4 inverses per coordinate); 20,880 pointwise products and at most 20,880 pointwise adds |
+| Both streams, per PBS / nine-PBS sign | ≤**424,013,824 B / 3,816,124,416 B** |
+| Both streams, per selector row | ≤**15,264,497,664 B** for four signs; **11,448,373,248 B** for three if padding is proved dead |
+
+These are application read bytes with repeated scans, not disk bandwidth
+or latency. Local generation writes one copy of each image and manifest
+(**2.697 GiB** total payload, before a small rotation header and filesystem
+metadata). Use one pinned descriptor per image, no `mmap`, no mirrors or
+payload-sized serialization/transfer buffers. Rotation reads are sequential;
+packed reads are selected by digit. With 16 KiB cold pages, the rotation
+payload spans 326.25 MiB of pages and packed reads can touch up to 448 MiB
+per PBS before readahead/reuse. For host residency charge both whole images
+and manifests (2.697 GiB) once; do not count that as process RSS or assume
+it is reclaimed between phases. Cross-host publication needs a separate
+wire and second-host cache quote.
+
+**Live owners.** Client generates rotation rows serially with a uniform
+mask, pinned Gaussian error, ring-secret product and the correct retained
+gadget lane. Convert the current generated spectral row back to canonical
+coefficient form before writing. Budget eight degree-2048 u64 polynomial
+slots (128 KiB) for the secret and its spectrum, row mask/body, ungadgeted
+mask spectrum, error and transform scratch, plus a 32 KiB encoded row
+and 16 KiB for the small LWE secret and sampling vectors. This is a
+buffer cap for a direct row sink, not an estimate for the stock
+`RGSWEncrypt`/`BTKeyGen` object graph. For packed generation budget 64 KiB
+for the two secret vectors, a generated target mask and its packed row,
+hash/frame and arithmetic scratch. Preserve pinned key-switch sampler
+order and do not retain a dense key. Stream manifests to their owned
+artifacts or charge the existing builder's two tag copies: 27.125 MiB
+at packed finalization, plus 0.319 MiB if a rotation tag copy overlaps.
+Build packed first, retire writable handles and producer tag owners
+before evaluator import, and do not run evaluation concurrently with
+generation. Client still owns both secret types and CKKS private
+material during evaluation; they never cross to the evaluator.
+
+Evaluator: budget 208 KiB of rotation vectors and one 10,448 B grid
+sample; the reused NTT stores stage roots, not degree-sized tables.
+After rotation, release those buffers before switching. Allow 128 KiB
+for extracted/converted masks (two 16,392 B samples), output and
+accumulator (two 10,448 B samples), one 5,714 B row, its decoded words,
+and bounded framing and scratch. Permit one immutable manifest copy
+per backing (13.881 MiB combined), and use bounded role transfer
+without extra whole-manifest copies. Budget **29 MiB** for the largest
+stream-stage payload across this schedule, including tag finalization,
+both phase-buffer allowances, and a small frame allowance. This
+excludes CKKS and process/runtime overhead; it is a planned owner
+cap, not measured RSS.
+
+For comparison only, keep the prior [CKKS/runtime provisions][openfhe-profile]
+unchanged (3,954 MiB including CKKS keys, transients and 128 MiB
+generation scratch), substitute 29 MiB for streamed owners instead
+of dense CGGI/monomial owners, and add 25%: **4.86 GiB** process
+provision, **7.56 GiB** host pressure with both files/manifests cached,
+before extra split-role baselines, Qwen, or an oracle. Do not take
+credit for retiring CKKS owners or count separate provider context
+memory as covered. The measured 33.19 MiB positive command used reduced
+packing, public generated rows and no CKKS; it does not validate these
+pinned bounds or satisfy trained admission.
+
+**Same-parameter path and next gate.** In
+`ckksrns-schemeswitching.cpp::EvalCKKStoFHEW`, homomorphic
+slots-to-coefficients and reduction precede the intermediate-modulus
+switch and key switch to the embedded LWE secret. Extraction at the
+configured slot gap yields `n=1305`; the final `RoundqQAlter` step
+produces canonical mask/body words at `2^25` under that same LWE key.
+Bind source slot, scale, modulus, convention (`b-<a,s>`), parameter
+digest and key epoch. Do not feed this as a grid-aligned LWE or
+rescale it straight to 4096. In `binfhe-base-scheme.cpp::EvalFloor`,
+add `beta=128` and **reduce** each word modulo 4096 (`SetModulus`);
+the first PBS uses that grid view but must return LWE at **`2^25`**
+for subtraction. Its LUT is initialized with
+`floor(Q/fmod) * f(b-j, ctMod, fmod)` at stride `4096/ctMod`.
+Pinned CGGI applies `-a_i * (4096/ctMod)` for the positive-secret
+indicator and the opposite monomial for the negative one. This
+pinned LUT convention differs from the generated encrypted-LUT
+fixture's initial body/shift convention; use explicit impulse and
+wrap tests.
+
+The return from **each** PBS is coefficient extraction of the ring
+mask's transpose and the body's constant, then pinned binary64
+`Q → qKS`, authenticated packed radix-32 switching back to the
+**same** 1305-coordinate key, and pinned `qKS → fmod`. The exact
+integer rounding variant stays a separate oracle/contract. Two PBS
+subtractions complete a floor; the outer binary64 switches visit
+`2^25 → 2^21 → 2^17 → 2^13 → 2^9`. Last PBS uses stride 8
+and returns at 4096 with phases near `-1024/+1024`. Only these
+small-modulus outputs go to `EvalFHEWtoCKKS(p=4, pmin=-1, pmax=1)`.
+That conversion uses a CKKS encryption of the *same* LWE secret to
+evaluate `b-A*s`, followed by modular approximation and slot
+packing; it never asks the key owner to open a selector.
+
+Next smallest test: **one first-floor PBS splice**, before attempting
+the second LUT, whole sign or CKKS return. Use generated canonical
+1305-coordinate `2^25` ingress with CKKS-export layout and known
+phase; include nonzero high bits, both indicator signs, and a
+negacyclic wrap. Verify the 4096 projection (with `+128`) differs
+from rounding, and compare the LUT, accumulator coefficients,
+transpose extraction and exact packed-output words to independent
+oracles at `fmod=2^25`. Use fixed public fixture rows and enough
+active coordinates for the schoolbook oracle; exercise pinned
+geometry/digit extents with a sparse fixture backing and explicitly
+report which rows are synthetic or skipped. Return to the original
+key/epoch and check subtraction at `2^25`. Reject wrong modulus,
+wrong key/epoch and late selected-row corruption before publication.
+This closes the untested modulus-changing PBS interface without
+claiming real CKKS ingress, sampler/noise parity, or a full pass.
+The next evidence after that splice needs an actual isolated CKKS
+export under the same epoch; geometry alone cannot qualify its
+conversion error or the reverse approximation.
 
 [openfhe-profile]: ../../benchmarks/native/openfhe_rosetta/README.md
 [native-cggi]: ../../benchmarks/native/rosetta_cggi_step/README.md
