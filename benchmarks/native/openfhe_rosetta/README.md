@@ -1242,6 +1242,18 @@ the current slots have 128 codes of margin against a 1,414-code bound.
 Actual sampler history, tail probability, security, and trained accuracy
 remain unqualified.
 
+Native attempt at exact `3e6876736e467b9c4ba1e16d862ca332a594e87d` stopped
+at the first build failure. CMake 3.31.10 configured the serial Release
+OpenFHE probe in 0.239 s. AppleClang rejected the build after 4.021 s:
+`guarded_owner.h:102` redeclared `residual` in the same scope as the
+ingress residual at line 56. No CRT/Rust build or diagnostic arm ran; no
+runtime, RSS, allocation, or accuracy result was obtained. No retry was
+attempted. Preflight observed 12,109,201,408 B free+inactive and
+36,031,221,760 B free disk. Pressure stayed normal at the preflight and
+cleanup checks, swapouts stayed at 92,303,281, and all 355 installed
+OpenFHE pins matched. The detached checkout and disposable build directory
+were removed. Local build logs: `target/rosetta-diagnostic-native.rxza4chy/`.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS
