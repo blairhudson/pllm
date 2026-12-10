@@ -9,7 +9,8 @@ endif()
 add_executable(pllm_openfhe_rosetta denominator_probe.cpp)
 add_executable(pllm_openfhe_row_parity lwe_row_parity.cpp)
 add_executable(pllm_openfhe_sampler_table EXCLUDE_FROM_ALL sampler_table.cpp)
-foreach(probe IN ITEMS pllm_openfhe_rosetta pllm_openfhe_row_parity pllm_openfhe_sampler_table)
+add_executable(pllm_openfhe_encoder EXCLUDE_FROM_ALL ckks_public_encoder.cpp)
+foreach(probe IN ITEMS pllm_openfhe_rosetta pllm_openfhe_row_parity pllm_openfhe_sampler_table pllm_openfhe_encoder)
     target_compile_features(${probe} PRIVATE cxx_std_17)
     target_include_directories(${probe} SYSTEM PRIVATE
         "${OpenFHE_INCLUDE}"

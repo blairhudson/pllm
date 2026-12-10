@@ -91,6 +91,70 @@ an estimated 58 MiB for multiplication. This experiment stops
 at the Q25 boundary; it creates no blind-rotation or packed-switch
 backing and does not qualify first-floor composition.
 
+### Public encoder certificate control (no-key packet)
+
+`pllm_openfhe_encoder` observes the actual installed OpenFHE `MakeCKKSPackedPlaintext`
+artifacts for the four generated scores and level-3 slot-zero mask. It exercises
+the installed scalar add/multiply and both FLEXIBLEAUTO input alignments using
+public zero/unit ring elements in metadata carriers; it creates no keys or
+encrypted inputs. It reads coefficient-form words in every live tower and
+checks every omitted coefficient is zero. Alignment words are taken before
+the common rescale. The packet emits only these public artifacts and metadata.
+
+`benchmarks.research.rosetta_public_encoder` regenerates ordered Q/P moduli
+and the minimum primitive roots from the pinned administrative rules, verifies
+the four real and degree-2 scales, and inverts the four logical embeddings
+using directed rational nested radicals. It compares every retained CRT word
+to the independently determined lift, including a degree-2 lift above 64 bits
+and three scalar controls below, on, and above a half-cell. A packed reference
+interval that does not determine a unique lift refuses. A backend word that
+differs from that lift also refuses; this packet does not assume a libm error
+bound. The verifier publishes upward-rounded per-item coefficient bounds only
+after all checks pass, screening each against `1e-10`. Alignment bounds include
+the effective gain under the exact scale metadata, before the rescale itself.
+
+Source reconstruction uses the newly selected Q tower to compute the running
+scale **before** choosing the next tower. The first three drops are
+`1099512938497`, `1099510054913`, `1099516870657`; the level-3 degree-2 scale is
+`0x1.000060002b400p+80`. This corrects the earlier audit's stale recurrence
+for prime selection; any downstream ledger using those old values needs
+recalculation. Synthetic reference words give a largest fixture bound
+of `<8e-13` normalized coefficient units. Installed-library word parity is
+still unmeasured. A successful packet would certify only these generated
+public artifacts, with the stated context and trusted harness; it does not
+certify encryption, relinearization, private decoding, or export.
+
+Future packet: use a clean checkout, the ordinary pinned OpenFHE 1.6.1
+static/serial arm64 install (`OPENFHE_DIR`) and pinned `CMAKE`. Build only the
+no-key executable, run it once, then verify its transcript and mutate one item
+per fault arm. A discrepancy stops the packet; preserve the predeclared lift
+and metadata. Use disposable output.
+
+```sh
+python3 -B -m benchmarks.research.rosetta_public_encoder --self-check || exit 1
+WORK=$(mktemp -d "$PWD/target/rosetta-public-encoder.XXXXXXXX") || exit 1
+"$CMAKE" -S benchmarks/native/openfhe_rosetta -B "$WORK/build" \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)" -DOpenFHE_DIR="$OPENFHE_DIR" || exit 1
+"$CMAKE" --build "$WORK/build" --target pllm_openfhe_encoder --parallel 1 || exit 1
+"$WORK/build/pllm_openfhe_encoder" > "$WORK/artifacts" || exit 1
+python3 -B -m benchmarks.research.rosetta_public_encoder < "$WORK/artifacts" || exit 1
+for arm in layout scale basis packed-word carry alignment half; do
+  python3 -B -m benchmarks.research.rosetta_public_encoder --fault "$arm" \
+    < "$WORK/artifacts" > "$WORK/$arm.stdout" 2> "$WORK/$arm.stderr"
+  status=$?
+  test "$status" -eq 1 && test ! -s "$WORK/$arm.stdout" &&
+    grep -q '^public encoder certificate refused: artifact mismatch' "$WORK/$arm.stderr" || exit 1
+done
+```
+
+Use unchanged 180 s / 3 GiB group RSS limits and normal pressure, headroom,
+disk, zero swap growth, and pinned-input checks; record the build and probe
+time, sampled group RSS excluding cache, transcript bytes and teardown.
+The modeled transcript is under 16 KiB. A full Q polynomial holds 10.5 MiB
+of raw words, excluding context tables, transforms, and copies. Native timing
+and RSS for this packet are unmeasured.
+
 ### Standalone generated CKKS denominator (source-only packet)
 
 This opt-in control encrypts the fixed four scores `(0,-1/4,-1/2,-3/4)`.
