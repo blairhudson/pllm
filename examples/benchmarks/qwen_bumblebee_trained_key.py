@@ -4,21 +4,30 @@ import argparse
 from contextlib import ExitStack
 import json
 import math
-import multiprocessing
 from pathlib import Path
+import select
+import socket
+import struct
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
-from time import perf_counter
+from time import monotonic, perf_counter
 
 import numpy as np
 
 from examples.benchmarks import qwen_bumblebee_coefficient_pair as coefficient
 from examples.benchmarks import qwen_bumblebee_linear as linear
-from pllm.runtime.framing import decode_frame, encode_frame
+from pllm._benchmark_contract import BenchmarkResourcePolicy
+from pllm.metrics.benchmark_runner import _ReportStage
+from pllm.runtime.benchmark_resources import ExecutionResourceScope
+from pllm.runtime.framing import PREFIX, decode_frame, encode_frame
 from pllm.runtime.hf_hub import resolve_huggingface_source
+from pllm.runtime.host_swap import AVAILABLE_SOURCE
 from pllm.runtime.quantization import (
     centered_residues,
     quantize_activation_per_row,
     quantize_weight_per_row,
+    QuantizedWeight,
     signed_dot_bound,
 )
 from pllm.runtime.safetensors_store import SafeTensorStore
@@ -42,10 +51,46 @@ KEY_CHANNELS = attention_layout(
     output_shape=KEY_SHAPE,
 ).astype(np.intp)
 KEY_CHANNELS.flags.writeable = False
+WEIGHT_BYTES = CHANNELS * (WIDTH + 4)
+CHECKPOINT_BYTES = 988_097_824
+MIB = 1 << 20
+TRAINED_POLICY = BenchmarkResourcePolicy(
+    launch_available_bytes=24 << 30, ongoing_available_bytes=16 << 30,
+    aggregate_rss_bytes=8 << 30, allowed_swap_growth_bytes=0,
+    interval_seconds=0.05, availability_identity=AVAILABLE_SOURCE,
+)
+
+
+def resource_quote():
+    """Conservative component estimates; the policy separately enforces sampled RSS."""
+    cipher = coefficient.CIPHERTEXT_BYTES
+    client_setup = (128 * MIB + 3 * coefficient.GALOIS_BYTES + 8 * cipher)
+    provider_peak = (128 * MIB + 3 * coefficient.GALOIS_BYTES
+                     + (3 * CHANNELS + 16) * cipher + 3 * WEIGHT_BYTES)
+    phases = {
+        "checkpoint_slice": CHECKPOINT_BYTES + 128 * MIB,
+        "key_setup": client_setup,
+        "projection": client_setup + provider_peak + 32 * MIB,
+        "terminal_open_and_publication": 128 * MIB + 32 * MIB,
+    }
+    # Mapped source pages can stay resident even after the slice handles close.
+    subtotal = CHECKPOINT_BYTES + phases["projection"]
+    return {
+        "phase_live_bytes_estimate": phases,
+        "process_peak_bytes_estimate": {"client_with_source_backing": CHECKPOINT_BYTES + client_setup + 32 * MIB,
+                                        "provider": provider_peak},
+        "aggregate_peak_with_25_percent_margin_bytes": subtotal + (subtotal + 3) // 4,
+        "source_note": "Charges entire pinned backing file; excludes unrelated host processes.",
+    }
 
 
 def _checkpoint():
     path = resolve_huggingface_source(linear.MODEL, revision=linear.REVISION, local_files_only=True).path
+    shards = list(path.glob("*.safetensors"))
+    if (len(shards) != 1 or shards[0].name != "model.safetensors"
+            or shards[0].stat().st_size != CHECKPOINT_BYTES
+            or any(path.glob("*.safetensors.index.json"))):
+        raise ValueError("checkpoint backing files differ from the bounded source quote")
     config = json.loads((path / "config.json").read_text())
     fields = ("model_type", "hidden_size", "num_attention_heads", "num_key_value_heads", "vocab_size", "rope_theta")
     expected = ("qwen2", WIDTH, 14, HEADS, 151936, linear.QWEN_THETA)
@@ -87,39 +132,86 @@ def _payload(frame_bytes, kind, phase, position, size):
     return frame.payload
 
 
+def _transfer(sock, data, *, reading, resources, deadline):
+    view = memoryview(data)
+    interval = linear.TIMEOUT if resources is None else resources.policy.interval_seconds
+    while view:
+        if resources is not None:
+            resources.check()
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("coefficient share transport timed out")
+        readers, writers, _ = select.select([sock] if reading else [], [] if reading else [sock],
+                                             [], min(interval, remaining))
+        if readers or writers:
+            try:
+                count = sock.recv_into(view) if reading else sock.send(view)
+            except BlockingIOError:
+                continue
+            if not count:
+                raise EOFError("coefficient share transport closed mid-frame")
+            view = view[count:]
+
+
+def _send(sock, payload, resources=None):
+    deadline = monotonic() + linear.TIMEOUT
+    _transfer(sock, struct.pack("!I", len(payload)), reading=False, resources=resources, deadline=deadline)
+    _transfer(sock, payload, reading=False, resources=resources, deadline=deadline)
+
+
+def _receive(sock, limit, resources=None):
+    deadline = monotonic() + linear.TIMEOUT
+    header = bytearray(4)
+    _transfer(sock, header, reading=True, resources=resources, deadline=deadline)
+    size, = struct.unpack("!I", header)
+    if not 0 < size <= limit:
+        raise ValueError("coefficient share transport exceeds its frame limit")
+    data = bytearray(size)
+    _transfer(sock, data, reading=True, resources=resources, deadline=deadline)
+    return bytes(data)
+
+
 def _key_layout(residues):
     if residues.shape != (1, CHANNELS) or residues.dtype != linear.SHARE_DTYPE:
         raise ValueError("invalid coefficient share geometry")
     return residues[0, KEY_CHANNELS]
 
 
-def _provider(connection, terminal, weights, schedule):
+def _provider(connection, terminal, schedule):
     from tenseal import sealapi as seal
     from pllm import _native as native
 
     with connection, terminal, TemporaryDirectory(prefix="pllm-full-key-provider-") as scratch:
+        connection.setblocking(False)
+        terminal.setblocking(False)
+        raw = _receive(connection, WEIGHT_BYTES)
+        if len(raw) != WEIGHT_BYTES:
+            raise ValueError("wrong public K weight frame length")
+        count = CHANNELS * WIDTH
+        weights = QuantizedWeight(np.frombuffer(raw[:count], np.int8).reshape(CHANNELS, WIDTH),
+                                  np.frombuffer(raw[count:], "<f4"), 8)
         directory = Path(scratch)
         parameters = coefficient.load_frame(
             seal.EncryptionParameters(seal.SCHEME_TYPE.BFV), None,
-            coefficient._receive(connection, coefficient.PARAMS_BYTES), directory / "parameters",
+            _receive(connection, coefficient.PARAMS_BYTES), directory / "parameters",
             coefficient.PARAMS_BYTES,
         )
         context = coefficient._context(seal, parameters)
         keys = coefficient.load_frame(
-            seal.GaloisKeys(), context, coefficient._receive(connection, coefficient.GALOIS_BYTES),
+            seal.GaloisKeys(), context, _receive(connection, coefficient.GALOIS_BYTES),
             directory / "galois", coefficient.GALOIS_BYTES,
         )
         for phase, position in schedule:
-            request = coefficient._receive(connection, coefficient.CIPHERTEXT_BYTES)
+            request = _receive(connection, PREFIX.size + linear.SHARE_HEADER_LIMIT + coefficient.CIPHERTEXT_BYTES)
             query = _payload(request, "coefficient_query", phase, position, coefficient.CIPHERTEXT_BYTES)
             rotation, *_ = linear._generated_rotation(weights.values, weights.scales, (position,))
             packed, share = coefficient._project_and_mask(
                 query, seal, native, context, keys, directory, weights.values,
             )
             response = coefficient.save_frame(packed, directory / "reply", coefficient.CIPHERTEXT_BYTES)
-            connection.send_bytes(encode_frame(_header("masked_coefficient_reply", phase, position), response))
+            _send(connection, encode_frame(_header("masked_coefficient_reply", phase, position), response))
             rotated = _key_layout(linear._rotate_codes(share, *rotation).astype(linear.SHARE_DTYPE))
-            terminal.send_bytes(encode_frame(_header("rotated_provider_key", phase, position), rotated.tobytes()))
+            _send(terminal, encode_frame(_header("rotated_provider_key", phase, position), rotated.tobytes()))
 
 
 def _biased_plan(weights, bias, activation_scale, position):
@@ -171,9 +263,10 @@ def _check_oracle(key, positions, activation, weights, bias, fractions, fp_activ
     return float(np.max(np.abs(actual - fp.reshape(-1, CHANNELS))))
 
 
-def benchmark():
+def benchmark(resources):
     started = perf_counter()
     normalized, fp_weights, bias = _checkpoint()
+    resources.observe()
     checkpoint_seconds = perf_counter() - started
     return {
         "model": linear.MODEL, "revision": linear.REVISION, "operator": "layer 0 K+bias+RoPE",
@@ -183,12 +276,13 @@ def benchmark():
                  "Only the trusted terminal opens K, after provider retirement. "
                  "No circuit-privacy, malicious-input, or distributed-OT claim.",
         "token_fixture": TOKENS,
-        **_run_projection(normalized, fp_weights, bias, SCHEDULE),
+        **_run_projection(normalized, fp_weights, bias, SCHEDULE, resources=resources),
         "checkpoint_slice_seconds": checkpoint_seconds,
+        "resource_quote": resource_quote(),
     }
 
 
-def _run_projection(normalized, fp_weights, bias, schedule):
+def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None):
     from tenseal import sealapi as seal
 
     activation = quantize_activation_per_row(normalized, bits=8)
@@ -208,31 +302,40 @@ def _run_projection(normalized, fp_weights, bias, schedule):
     keygen.create_galois_keys(list(GALOIS_ELEMENTS), galois)
     encryptor, decryptor = seal.Encryptor(local, keygen.secret_key()), seal.Decryptor(local, keygen.secret_key())
 
-    spawn = multiprocessing.get_context("spawn")
     shares, records = [], []
     with ExitStack() as stack:
         directory = Path(stack.enter_context(TemporaryDirectory(prefix="pllm-full-key-client-")))
-        connection, child, terminal, sender = (
-            stack.enter_context(pipe) for pipe in (*spawn.Pipe(), *spawn.Pipe(duplex=False))
-        )
+        sockets = [stack.enter_context(end) for end in (*socket.socketpair(), *socket.socketpair())]
+        connection, child, terminal, sender = sockets
+        connection.setblocking(False)
+        terminal.setblocking(False)
         parameter_frame = coefficient.save_frame(parameters, directory / "parameters", coefficient.PARAMS_BYTES)
         galois_frame = coefficient.save_frame(galois, directory / "galois", coefficient.GALOIS_BYTES)
-        process = spawn.Process(target=_provider, args=(child, sender, weights, schedule))
-        process.start()
+        fds = (child.fileno(), sender.fileno())
+        command = [sys.executable, "-m", "examples.benchmarks.qwen_bumblebee_trained_key",
+                   "--provider", str(fds[0]), str(fds[1]), json.dumps(schedule)]
+        if resources is None:
+            process = subprocess.Popen(command, pass_fds=fds, stdin=subprocess.DEVNULL)
+        else:
+            process = resources.launch(subprocess.Popen, command, pass_fds=fds, stdin=subprocess.DEVNULL)
         child.close()
         sender.close()
         try:
-            connection.send_bytes(parameter_frame)
-            connection.send_bytes(galois_frame)
+            _send(connection, weights.values.tobytes() + weights.scales.astype("<f4", copy=False).tobytes(), resources)
+            _send(connection, parameter_frame, resources)
+            _send(connection, galois_frame, resources)
             for row, (phase, position) in enumerate(schedule):
+                if resources is not None:
+                    resources.check()
                 rotation, _, bits, bias_codes, bound = plans[row]
                 started = perf_counter()
                 query = seal.Ciphertext()
                 encryptor.encrypt_symmetric(coefficient._polynomial(seal, activation.values[row]), query)
                 payload = coefficient.save_frame(query, directory / "query", coefficient.CIPHERTEXT_BYTES)
                 request = encode_frame(_header("coefficient_query", phase, position), payload)
-                connection.send_bytes(request)
-                reply = coefficient._receive(connection, coefficient.CIPHERTEXT_BYTES)
+                _send(connection, request, resources)
+                reply = _receive(connection, PREFIX.size + linear.SHARE_HEADER_LIMIT + coefficient.CIPHERTEXT_BYTES,
+                                 resources)
                 reply_payload = _payload(reply, "masked_coefficient_reply", phase, position, coefficient.CIPHERTEXT_BYTES)
                 client_share, noise = coefficient._decrypt_coefficients(
                     reply_payload, seal, local, decryptor, directory, CHANNELS,
@@ -240,7 +343,7 @@ def _run_projection(normalized, fp_weights, bias, schedule):
                 rotated = _key_layout(
                     linear._rotate_codes((client_share + bias_codes) % MODULUS, *rotation).astype(linear.SHARE_DTYPE),
                 )
-                frame = coefficient._receive(terminal, SHARE_BYTES)
+                frame = _receive(terminal, PREFIX.size + linear.SHARE_HEADER_LIMIT + SHARE_BYTES, resources)
                 raw = _payload(frame, "rotated_provider_key", phase, position, SHARE_BYTES)
                 shares.append((rotated, np.frombuffer(raw, dtype=linear.SHARE_DTYPE).reshape(rotated.shape)))
                 records.append({
@@ -249,21 +352,29 @@ def _run_projection(normalized, fp_weights, bias, schedule):
                     "query_bytes": len(request), "reply_bytes": len(reply), "terminal_only_bytes": len(frame),
                     "local_operator_seconds": perf_counter() - started,
                 })
-            process.join(linear.TIMEOUT)
-            if process.exitcode != 0:
+            if resources is None:
+                process.wait(timeout=linear.TIMEOUT)
+            else:
+                resources.communicate(process, timeout=linear.TIMEOUT)
+            if process.returncode != 0:
                 raise RuntimeError("trained K provider did not retire cleanly")
         finally:
-            if process.is_alive():
+            if resources is None and process.poll() is None:
                 process.kill()
-                process.join()
-            process.close()
+                process.wait(timeout=linear.TIMEOUT)
 
     # This is the only opening. No reconstructed K is fed into another role or stage.
+    if resources is not None:
+        resources.begin_terminal()
+        resources._scopefull.run(resources._scopefull.records["retire"])
+        resources.observe()
     key = np.concatenate([_open_terminal(client, provider) for client, provider in shares], axis=2)
     if np.any(np.abs(key) > np.asarray([plan[4] for plan in plans])[None, None, :, None]):
         raise RuntimeError("terminal K exceeded its no-wrap certificate")
     fp_error = _check_oracle(key, [position for _, position in schedule], activation, weights, bias,
                              [plan[2] for plan in plans], normalized, fp_weights)
+    if resources is not None:
+        resources.observe()
     return {
         "layout": "batch_heads_sequence_feature", "key_shape": key.shape,
         "exact_terminal_codes_checked": key.size, "max_abs_error_vs_float_projection_and_rope": fp_error,
@@ -283,16 +394,45 @@ def _open_terminal(client, provider):
 
 
 def main():
+    if sys.argv[1:2] == ["--provider"]:
+        _, _, connection_fd, terminal_fd, encoded = sys.argv
+        schedule = tuple(tuple(row) for row in json.loads(encoded))
+        if not schedule or schedule != tuple(row for row in SCHEDULE if row in schedule):
+            raise ValueError("unsupported public provider schedule")
+        _provider(socket.socket(fileno=int(connection_fd)), socket.socket(fileno=int(terminal_fd)), schedule)
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    report = benchmark()
-    with args.output.open("x") as output:
-        json.dump(report, output, indent=2)
-        output.write("\n")
+    _controlled_report(args.output, TRAINED_POLICY, benchmark)
     print(args.output)
+
+
+def _controlled_report(path, policy, run):
+    resources = ExecutionResourceScope(policy)
+    entry = resources._scopefull
+    try:
+        resources.start()
+        if path.exists():
+            raise FileExistsError(path)
+        report = run(resources)
+        resources.begin_terminal()
+        entry.run(entry.records["retire"])
+        document = {**report, "complete": True, "resource_policy": resources.freeze_diagnostics()}
+        document = resources._action(entry.records["result"], lambda: document)
+        deadline = resources.operation_deadline(30)
+        stage = _ReportStage(path, document, resources, exclusive=True).prepare(resources, deadline)
+        resources.publication_eligible(publication=stage)
+        # Preserve exclusive output creation; the ordinary stage owns cleanup.
+        stage.publish()
+        entry.output = path
+        resources.finish(publication=stage)
+        resources._success_handoff()
+    except BaseException as error:
+        entry.fail(error)
+        raise
 
 
 if __name__ == "__main__":

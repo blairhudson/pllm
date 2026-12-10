@@ -603,7 +603,7 @@ class _ReportStage:
     through the scope's process-local physical custody root.
     """
 
-    def __init__(self, path, document, scope):
+    def __init__(self, path, document, scope, *, exclusive=False):
         from pllm.runtime.benchmark_resources import _ScopeRecord
         self.scope, self.entry = scope, scope._scopefull
         self.previous = self.entry.writers
@@ -614,6 +614,7 @@ class _ReportStage:
         self.start_attempted = self.join_return_ack = self.joined = self.exited = False
         self.file_state = "UNACQUIRED"
         self.rename_unknown = False
+        self.exclusive = exclusive
         self.mkdir_attempted = self.create_attempted = False
         self.error = self.cleanup_error = self.deadline = None
         self.revoked = True
@@ -791,7 +792,15 @@ class _ReportStage:
         if self.entry.failed or self.revoked or not self.eligible or self.path is None:
             raise RuntimeError("private report publication revoked or missing")
         self.rename_unknown = True
-        os.replace(self.path, self.destination)
+        if self.exclusive:
+            try:
+                os.link(self.path, self.destination)
+            except FileExistsError:
+                self.rename_unknown = False
+                raise
+            os.unlink(self.path)
+        else:
+            os.replace(self.path, self.destination)
         self.file_state = "PUBLISHED"
         self.rename_unknown = False
         self.publish_record.action_ack = True  # No replay after rename returned.
