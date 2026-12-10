@@ -315,6 +315,29 @@ def test_bf16_oracle_rounding_matches_scalar_contract():
         quantize_bf16(bytes.fromhex("807f"))
 
 
+def test_oracle_silu_checks_full_qwen_mlp_width():
+    import numpy as np
+    from examples.papers.fusefss_qwen_oracle import MLP, scalar_reference, silu_activation
+
+    ref = scalar_reference()
+    table = ref.load_tables()["silu"]
+    columns = np.arange(MLP, dtype=np.int64)
+    gate = np.stack((columns * 67 - 130_000, 80_000 - columns * 53))
+    gate[0, 4094:4098] = [-65, -64, -1, 0]
+    gate[1, -3:] = [63, 64, 65]
+    with pytest.raises(ValueError, match="exact bounded integer required"):
+        ref.activation(gate.tolist(), table, ref.Trace(), "silu")
+
+    def scalar_silu(value):
+        # Round magnitude away from zero for negative inputs before table lookup.
+        index = (abs(value) + (63 if value < 0 else 0)) // 64
+        return max(value, 0) - table[min(index, len(table) - 1)]
+
+    actual = silu_activation(ref, gate, table)
+    assert actual.dtype == np.int64
+    assert actual.tolist() == [[scalar_silu(value) for value in row] for row in gate.tolist()]
+
+
 def test_exact_continuation_private_inputs_survive_owned_prompt_preflight():
     from examples.papers.fusefss import qwen_checked_tensor_private_feedback
     from pllm.metrics import BenchmarkTarget, Scenario

@@ -107,6 +107,16 @@ def rms(ref, x, gamma):
                                "rms", ref.Trace(), "rms"), dtype=np.int64)
 
 
+def silu_activation(ref, gate, table):
+    # SiLU is pointwise; the scalar fixture admits at most 4096 features per trace.
+    trace_width = 4096
+    result = np.empty_like(gate)
+    for start in range(0, gate.shape[1], trace_width):
+        features = slice(start, start + trace_width)
+        result[:, features] = ref.activation(gate[:, features].tolist(), table, ref.Trace(), "silu")
+    return result
+
+
 def rotary_tables(ref, theta, rows):
     result = []
     for function in (math.cos, math.sin):
@@ -155,7 +165,7 @@ def logits(ref, checkpoint, prefix, tables, rope):
         a = rms(ref, x, checkpoint.vector(base + "post_attention_layernorm.weight", WIDTH))
         gate = checkpoint.project(a, base + "mlp.gate_proj.weight", MLP)
         up = checkpoint.project(a, base + "mlp.up_proj.weight", MLP)
-        silu = np.asarray(ref.activation(gate.tolist(), tables["silu"], ref.Trace(), "silu"))
+        silu = silu_activation(ref, gate, tables["silu"])
         if int(np.max(np.abs(silu))) * int(np.max(np.abs(up))) >= HALF:
             raise ValueError("oracle SiLU product exceeds signed ring50 bound")
         x = ring(x + checkpoint.project(silu * up // ONE, base + "mlp.down_proj.weight", WIDTH))
