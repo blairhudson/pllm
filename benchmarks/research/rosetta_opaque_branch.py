@@ -38,7 +38,8 @@ def read_exact(stream, size, deadline):
     with selectors.DefaultSelector() as ready:
         ready.register(stream, selectors.EVENT_READ)
         while len(data) != size:
-            if not ready.select(max(0, deadline - monotonic())):
+            remaining = deadline - monotonic()
+            if remaining <= 0 or not ready.select(remaining):
                 raise TimeoutError("opaque client handoff timed out")
             chunk = os.read(stream.fileno(), size - len(data))
             if not chunk:
@@ -314,8 +315,8 @@ def selected_pilot(client, directory, extraction, request, fault, deadline):
     return count
 
 
-def selected_return(client, directory, extraction, request, fault, deadline, *, opaque=False):
-    issue = b"I" + extraction
+def selected_return(client, directory, extraction, request, fault, deadline, *, opaque=False, epoch_header=None):
+    issue = b"I" + (epoch_header or b"") + extraction
     if fault == "replay":
         done, errors = client.communicate(issue * 2 + b"\n", timeout=max(0, deadline - monotonic()))
         if client.returncode != 1 or done or b"invalid opaque terminal length" not in errors:
@@ -323,8 +324,11 @@ def selected_return(client, directory, extraction, request, fault, deadline, *, 
         raise SystemExit("verified selected return replay refusal; zero row bytes")
 
     start = monotonic()
-    client.stdin.write(issue + b"\n")
-    client.stdin.flush()
+    if epoch_header is None:
+        client.stdin.write(issue + b"\n")
+        client.stdin.flush()
+    else:
+        write_guarded(client.stdin, issue + b"\n", deadline)
     binding = hashlib.sha256(selected.RETURN_DOMAIN + request + extraction).digest()
     path = directory / "selected-packed"
     oracle = selected.ReturnOracle(extraction)
@@ -337,7 +341,10 @@ def selected_return(client, directory, extraction, request, fault, deadline, *, 
         info = path.stat()
         staging = monotonic() - start
         start = monotonic()
-        retire_client(client, deadline)
+        if epoch_header is None:
+            retire_client(client, deadline)
+        elif read_exact(client.stdout, 13, deadline) != b"ring retired\n":
+            raise RuntimeError("guarded ring owner did not retire after issuance")
         retirement = monotonic() - start
         start = monotonic()
     if fault == "set":
@@ -357,6 +364,10 @@ def selected_return(client, directory, extraction, request, fault, deadline, *, 
         refusal = "verified selected return duplicate ordinal refusal before backing access"
     if fault and refusal is None:
         raise RuntimeError("selected return fault unexpectedly accepted")
+    if epoch_header is not None:
+        if path.exists():
+            raise RuntimeError("guarded KSK backing did not retire")
+        return count, refusal, None if refusal else words, info.st_blocks * 512
     if opaque:
         verification = monotonic() - start
         authenticated = count - int(refusal is not None)
@@ -378,6 +389,23 @@ def selected_return(client, directory, extraction, request, fault, deadline, *, 
     if client.returncode or done != b"checked\n" or errors:
         raise RuntimeError(f"selected return private terminal check failed: {errors.decode(errors='replace')}")
     return count
+
+
+def write_guarded(stream, data, deadline):
+    """Bound writes as well as reads on the persistent owner pipe."""
+    with selectors.DefaultSelector() as ready:
+        fd = stream.fileno()
+        os.set_blocking(fd, False)
+        ready.register(fd, selectors.EVENT_WRITE)
+        pending = memoryview(data)
+        while pending:
+            remaining = deadline - monotonic()
+            if remaining <= 0 or not ready.select(remaining):
+                raise TimeoutError("guarded owner write timed out")
+            try:
+                pending = pending[os.write(fd, pending):]
+            except BlockingIOError:
+                continue
 
 
 def send_export(client, native, directory, slot, binding, deadline):

@@ -22,9 +22,37 @@ uint64_t branch_lut(uint64_t index) {
     return (kBranchQ / kForwardQ) * value;
 }
 
+uint64_t guarded_lut(uint64_t index, unsigned epoch) {
+    const auto i = static_cast<int64_t>(index);
+    const int64_t value = epoch == 1 ? (i < 2048 ? -1024 : 1024) :
+        (i < 1024 ? -2048 - i : i < 3072 ? i : 2048 - i);
+    const auto scaled = value * static_cast<int64_t>(kBranchQ / kForwardQ);
+    return scaled < 0 ? kBranchQ - static_cast<uint64_t>(-scaled) : static_cast<uint64_t>(scaled);
+}
+
+size_t ternary_norm(const NativeVector& key, size_t width, uint64_t modulus) {
+    if (key.GetLength() != width || key.GetModulus().ConvertToInt() != modulus)
+        throw std::runtime_error("unexpected guarded key geometry");
+    size_t norm = 0;
+    for (size_t i = 0; i < width; ++i) {
+        const auto word = key[i].ConvertToInt();
+        if (word != 0 && word != 1 && word != modulus - 1)
+            throw std::runtime_error("non-ternary guarded key");
+        norm += word != 0;
+    }
+    return norm;
+}
+
+void expect_guarded_header(const std::string& header) {
+    std::string received(header.size(), '\0');
+    if (!std::cin.read(received.data(), received.size()) || received != header)
+        throw std::runtime_error("guarded epoch binding mismatch");
+}
+
 void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
                        const std::array<uint64_t, kForwardDimension + 1>& words,
-                       bool pilot, bool full, bool two_sign, size_t batch_coordinates, bool opaque_return) {
+                       bool pilot, bool full, bool two_sign, size_t batch_coordinates, bool opaque_return,
+                       unsigned guarded_epoch = 0, const std::string& epoch_header = {}) {
     const bool batch = batch_coordinates != 0;
     const size_t coordinates = batch ? batch_coordinates : 1;
     const auto& forward_secret = forward_key->GetElement();
@@ -34,7 +62,7 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
             throw std::runtime_error("invalid opaque branch key geometry");
     }
     const auto projected_mask = words[0] % kBranchGrid;
-    const auto projected_body = (words.back() + 128) % kBranchGrid;
+    const auto projected_body = (words.back() + (guarded_epoch ? 0 : 128)) % kBranchGrid;
     if (!batch && !projected_mask)
         throw std::runtime_error("zero opaque branch shift");
     const auto& ring = binfhe.GetParams()->GetRingGSWParams();
@@ -43,6 +71,8 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
         throw std::runtime_error("unexpected opaque ring geometry");
     const auto& params = ring->GetPolyParams();
     const auto secret = binfhe.KeyGenN();
+    if (guarded_epoch && ternary_norm(secret->GetElement(), kBranchN, kBranchQ) > 1500)
+        throw std::runtime_error("guarded ring norm refusal");
     NativePoly key(params);
     key.SetValues(secret->GetElement(), Format::COEFFICIENT);
     key.SetFormat(Format::EVALUATION);
@@ -55,8 +85,10 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
         product *= key;
         product.SetFormat(Format::COEFFICIENT);
         b += product;
-        for (size_t i = 0; i < kBranchN; ++i)
-            b[i].ModAddFastEq(branch_lut((kBranchGrid + projected_body - i) % kBranchGrid), kBranchQ);
+        for (size_t i = 0; i < kBranchN; ++i) {
+            const auto index = (kBranchGrid + projected_body - i) % kBranchGrid;
+            b[i].ModAddFastEq(guarded_epoch ? guarded_lut(index, guarded_epoch) : branch_lut(index), kBranchQ);
+        }
         write_branch_poly(a);
         write_branch_poly(b);
     }
@@ -104,6 +136,8 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
         return;
     if (full && std::cin.get() != 'I')
         throw std::runtime_error("invalid selected issuance opcode");
+    if (guarded_epoch)
+        expect_guarded_header(epoch_header);
     if (!std::cin.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) ||
         std::cin.get() != (full ? '\n' : EOF))
         throw std::runtime_error("invalid opaque terminal length");
@@ -118,7 +152,7 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
     }
     if (opaque_return) {
         sample_selected_rows(binfhe, forward_key, secret, extraction, true);
-        if (std::cin.peek() != EOF)
+        if (!guarded_epoch && std::cin.peek() != EOF)
             throw std::runtime_error("opaque full return does not accept terminal frames");
         return;
     }

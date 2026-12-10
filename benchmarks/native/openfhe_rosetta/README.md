@@ -1068,6 +1068,78 @@ strict **190 accepted / 191 refused** decisions hold under this model.
 This closes the stored-table variance check. Actual BLAKE2Xb stream behavior
 conditional on earlier epoch history remains outside the bound.
 
+## Generated opaque two-bootstrap gate
+
+Source and packet definition only. The standalone owner generates one ternary
+forward key and one fixed-family Q25 input (nominal `2944 + 4096*17`, residual
+`+190`, uniform masks). It privately checks the actual phase and forward
+norm before emitting the internal input. Beta is added once. Both stages
+share this owner; each draws one fresh ring key, checks norm ≤1500, and
+refuses without a redraw. The two LUTs and subtractions follow the standalone
+`rosetta_guarded_q25` reference. No CKKS artifact is created.
+
+The trusted launcher and owner bind the session/key handle, epoch, LUT,
+predecessor return and exact input on a private, consuming pipe. Evaluator SHA
+tags bind those inputs, the accumulator, shifts and canonical rotation
+ordinals; the second request also commits to the first verified transcript.
+Each epoch verifies the same backing with the independent CRT oracle and both
+schoolbook checkpoints. Evaluator, CRT and rotation backing retire before
+selected-row issuance. The ring key retires before selected-row verification;
+the compact KSK backing is unlinked and its reader closed before a verified
+return can advance the owner. The launcher compares all final subtraction
+words over the private pipe and waits for owner exit. No ciphertext is
+published and no phase after ingress is opened. Trust is in the launcher
+and local pipe custody; these are not cryptographic proofs to an untrusted
+owner or verifier.
+
+Use the pinned serial Release OpenFHE, CRT and locked offline Rust build
+commands above, from a clean isolated checkout and only after native START.
+Use normal process-group supervision through cleanup: 180 s wall and 3 GiB
+sampled aggregate RSS per arm, normal pressure, no swapout growth. Run once
+each, stopping on any unexpected outcome:
+
+```sh
+(
+run_guarded() {
+  .venv/bin/python -m benchmarks.research.rosetta_guarded_composition \
+    --native "$BIN" --rotation "$ROTATION" --crt-verifier "$CRT" "$@"
+}
+run_guarded >target/rosetta-guarded-positive.stdout 2>target/rosetta-guarded-positive.stderr || exit 1
+grep -Fx 'guarded opaque two-PBS exact-word gate passed; no opening or ciphertext publication' \
+  target/rosetta-guarded-positive.stdout || exit 1
+for fault in predecessor replay late-ksk; do
+  run_guarded --fault "$fault" >"target/rosetta-guarded-$fault.stdout" 2>"target/rosetta-guarded-$fault.stderr"
+  test "$?" -eq 1 && test ! -s "target/rosetta-guarded-$fault.stdout" || exit 1
+  case "$fault" in
+    late-ksk) needle='authenticated reads; no opening or publication' ;;
+    *) needle="verified epoch-2 $fault refusal before sampling" ;;
+  esac
+  grep -F "$needle" "target/rosetta-guarded-$fault.stderr" || exit 1
+done
+)
+```
+
+Positive: per epoch, exactly 10,440 rotation rows, 4,096 accumulator words,
+2,049 extraction words and all 1,306 switched words. The predecessor and
+replay faults stop before epoch-two row issuance. The late fault must reject
+the final consumed epoch-two KSK row after `issued_count - 1` authenticated
+reads. Record phase times, actual disk allocation and process-group RSS;
+check that no backing, worker, or disposable build survives the packet.
+
+The quote is **122.02 s** (`1.25 × (2 × 42.806 s + 12 s)`), with no speed
+credit for dropping the CKKS bundle. Each stage streams 342,097,920 B
+rotation backing and at most 81,915,904 B KSK backing. CRT rereads the same
+rotation file, receives 85,000 B of controls and rereads 524,288 B for
+schoolbook checks. The two files have disjoint lifetimes. Cumulative logical
+bytes written across the two epochs are at most 848,027,648 B. That alone
+exceeds the single-stage 768 MiB cache quote, so preflight separately charges
+**864 MiB** of host cache (including allocation margin), with **3.844 GiB**
+free+inactive required alongside the unchanged 3 GiB RSS cap. No page-cache
+reclamation is assumed. Both the quote and actual cache/role behavior need
+native validation. \(B_1=833\) remains conditional on the ideal sampler
+model; the actual PRNG/history guarantee, terminal accuracy and trained CKKS
+ingress remain unqualified.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS

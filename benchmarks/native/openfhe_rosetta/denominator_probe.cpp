@@ -232,6 +232,8 @@ int main(int argc, char** argv) {
             forward_client(argv[2], forward_slot(argv[3]), argv[4], ForwardMode::FullRotationBatch);
         else if (argc == 5 && mode == "--full-rotation-return-client")
             forward_client(argv[2], forward_slot(argv[3]), argv[4], ForwardMode::FullRotationReturn);
+        else if (argc == 3 && mode == "--guarded-owner")
+            guarded_owner(argv[2]);
         else if (argc == 6 && std::string_view(argv[1]) == "--forward-evaluator")
             forward_evaluator(argv[2], forward_slot(argv[3]), argv[4], argv[5]);
         else if (argc == 2 && std::string_view(argv[1]) == "--parameters-only")
@@ -247,9 +249,10 @@ int main(int argc, char** argv) {
                  "|--selected-row-client DIR SLOT BINDING|--selected-return-client DIR SLOT BINDING"
                  "|--two-sign-return-client DIR SLOT BINDING"
                  "|--rotation-batch-client DIR SLOT BINDING"
-                 "|--full-rotation-batch-client DIR SLOT BINDING"
-                 "|--full-rotation-return-client DIR SLOT BINDING"
-                 "|--forward-evaluator DIR SLOT BINDING SOURCE");
+                  "|--full-rotation-batch-client DIR SLOT BINDING"
+                  "|--full-rotation-return-client DIR SLOT BINDING"
+                  "|--guarded-owner BINDING"
+                  "|--forward-evaluator DIR SLOT BINDING SOURCE");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

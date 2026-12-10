@@ -39,6 +39,7 @@ void forward_load(const Path& path, Value& value) {
 }
 
 #include "opaque_branch.h"
+#include "guarded_owner.h"
 
 enum class ForwardMode {
     Export, OpaqueBranch, SelectedRows, SelectedReturn, TwoSignReturn, RotationBatch, FullRotationBatch,
