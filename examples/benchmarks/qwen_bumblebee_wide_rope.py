@@ -228,20 +228,61 @@ def _scalar_oracle(row, weights, bias, book, position, target):
     return result
 
 
+def _binary32_weights(weights):
+    weights = weights.astype(np.float32)
+    maxima = np.max(np.abs(weights), axis=1)
+    scales = np.where(maxima == 0, np.float32(1), maxima / 127)
+    if np.any(scales == 0):
+        raise ValueError("wide weight scale underflow")
+    codes = np.clip(np.rint(weights / scales[:, None]), -127, 127).astype(np.int8)
+    codes.flags.writeable = scales.flags.writeable = False
+    return key.QuantizedWeight(codes, scales, 8)
+
+
+def _admitted_rows(x, weights, bias, book, ids):
+    rows = []
+    for row, phase_position in zip(x, key.SCHEDULE, strict=True):
+        binding, client_bias = _plan_row(*ids, weights, bias, phase_position, book)
+        digits = book.encode(row[None, :])
+        for digit in digits:
+            digit.flags.writeable = False
+        rows.append((binding, client_bias, digits))
+    return tuple(rows)
+
+
+def prepare_pinned_rows(x, w, bias, gamma, *, source_sha256, session, request, profile):
+    """Prepare the five role-local row contracts before any protected setup.
+
+    The caller must obtain source_sha256 from the bounded, independently
+    pinned reader. This function does not establish source provenance.
+    """
+    source = key._source_digest(source_sha256)
+    if any(type(digest) is not bytes or len(digest) != 32 or not any(digest)
+           for digest in (session, request)) or session == request:
+        raise ValueError("wide rows require distinct nonzero session and request identities")
+    x, w, bias, gamma = clear._validated_source(x, w, bias, gamma)
+    book = codebook(profile, gamma)
+    weights = _binary32_weights(w)
+    plan = sha256(json.dumps([
+        "pllm.bumblebee.layer0-k.pinned-wide.v1", key.linear.REVISION, source, key.SCHEDULE,
+        book.profile, book.scale.numerator, book.scale.denominator,
+    ], separators=(",", ":")).encode()).digest()
+    return weights, _admitted_rows(x, weights, bias.astype(np.float32), book, (plan, session, request))
+
+
 def _clear_rows(x, weights, bias, book):
     actual = np.empty((len(key.SCHEDULE), key.CHANNELS), dtype=np.float64)
     ids = (bytes(32),) * 3  # CPU arithmetic only; no transport identities.
     weight_words = weights.values.astype(np.int64)
-    for i, (phase, position) in enumerate(key.SCHEDULE):
-        plan, encoded_bias = _plan_row(*ids, weights, bias, (phase, position), book)
+    for i, (plan, encoded_bias, digits) in enumerate(_admitted_rows(x, weights, bias, book, ids)):
         words = np.zeros(key.CHANNELS, dtype="<u8")
-        for limb, digit in zip(plan.limbs(), book.encode(x[i:i + 1]), strict=True):
+        for limb, digit in zip(plan.limbs(), digits, strict=True):
             dot = weight_words @ digit.astype(np.int64)
             if np.any(np.abs(dot) > plan.dot_bounds):
                 raise RuntimeError("wide clear limb exceeds signed BFV certificate")
             words += dot.astype("<i8", copy=False).view("<u8") * limb.multiplier
         signed = plan.wide_row(0, words, encoded_bias).ravel().view("<i8")
-        expected = _scalar_oracle(x[i], weights, bias, book, position, plan.target_scale)
+        expected = _scalar_oracle(x[i], weights, bias, book, plan.position, plan.target_scale)
         if (any(abs(v) > limit for v, limit in zip(expected, plan.wide_bounds, strict=True))
                 or signed.tolist() != expected):
             raise RuntimeError("wide clear signed integer oracle disagreement")
@@ -252,13 +293,7 @@ def _clear_rows(x, weights, bias, book):
 def diagnose(x, w, bias, gamma):
     x, w, real_bias, gamma = clear._validated_source(x, w, bias, gamma)
     # Match the generated path's binary32 weight units without native dispatch.
-    weights_fp32 = w.astype(np.float32)
-    maxima = np.max(np.abs(weights_fp32), axis=1)
-    scales = np.where(maxima == 0, np.float32(1), maxima / 127)
-    if np.any(scales == 0):
-        raise ValueError("wide clear weight scale underflow")
-    weight_codes = np.clip(np.rint(weights_fp32 / scales[:, None]), -127, 127).astype(np.int8)
-    weights = key.QuantizedWeight(weight_codes, scales, 8)
+    weights = _binary32_weights(w)
     _, _, _, reference, rms, baseline = clear._references(x, w, real_bias)
     profiles = {}
     for profile in PROFILES:

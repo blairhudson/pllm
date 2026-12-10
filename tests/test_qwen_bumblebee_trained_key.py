@@ -224,6 +224,44 @@ def test_clear_wide_codebook_boundary_accuracy_and_refusal():
     }
 
 
+def test_pinned_wide_row_preflight(pinned_sparse_source):
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    shard, _ = pinned_sparse_source()
+    pin = _independent_k_source_pin(shard)
+    x, w, bias, accounting, gamma = trained._bounded_checkpoint(
+        expected_source_digest=pin, include_norm=True,
+    )
+    ids = dict(source_sha256=accounting["verified_source_sha256"], session=b"s" * 32, request=b"r" * 32)
+    for profile, limb_count in (("int8", 1), ("radix255", 2)):
+        weights, rows = wide.prepare_pinned_rows(x, w, bias, gamma, profile=profile, **ids)
+        assert not weights.values.flags.writeable and not weights.scales.flags.writeable
+        assert [(binding.phase, binding.position) for binding, _, _ in rows] == list(trained.SCHEDULE)
+        operations = set()
+        for row, (binding, client_bias, digits) in zip(x, rows, strict=True):
+            assert len(digits) == len(binding.limbs()) == limb_count
+            assert not client_bias.flags.writeable and all(not digit.flags.writeable for digit in digits)
+            words = sum(
+                (weights.values.astype(np.int64) @ digit.astype(np.int64)) * limb.multiplier
+                for digit, limb in zip(digits, binding.limbs(), strict=True)
+            )
+            signed = binding.wide_row(0, words.astype("<u8"), client_bias).view("<i8").ravel()
+            assert signed.tolist() == wide._scalar_oracle(
+                row, weights, bias, binding.codebook, binding.position, binding.target_scale,
+            )
+            operations.update(limb.operation() for limb in binding.limbs())
+        assert len(operations) == limb_count * len(trained.SCHEDULE)
+        for changed in ({"source_sha256": "1" * 64}, {"session": b"t" * 32}, {"request": b"u" * 32}):
+            _, other = wide.prepare_pinned_rows(x, w, bias, gamma, profile=profile, **(ids | changed))
+            assert all(limb.operation() not in operations for row, _, _ in other for limb in row.limbs())
+    invalid = x.copy()
+    invalid[-1, 0] = np.finfo(np.float32).max
+    with pytest.raises(ValueError, match="outside RMSNorm domain"):
+        wide.prepare_pinned_rows(invalid, w, bias, gamma, profile="int8", **ids)
+    with pytest.raises(ValueError, match="invalid public codebook"):
+        wide.prepare_pinned_rows(x, w, bias, gamma, profile="auto", **ids)
+
+
 def test_clear_wide_codebook_pinned_publication_gates(
         tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch):
     from examples.benchmarks import qwen_bumblebee_clear_diagnostic as clear
