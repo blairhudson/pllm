@@ -1489,10 +1489,76 @@ The passing fixture uses one nonzero projection lane per K head to meet
 the public score certificate; it does not establish admission for dense
 K.
 
-For a subsequent authorized native run, use the clean fixture commit and
-the same verified isolated `7880d561` Python environment as above, a fresh
-scratch directory, and check host headroom, pressure, swap and native
-exclusivity beforehand. This selector does not start a BFV provider:
+**Installed preflight refused.** Clean `a7574dec0f3939bd3141d27f3d340a21c0c11b66`
+and the historically attested `7880d561` wheel, extension, and TenSEAL hashes
+verified, but the installed Python package could not import
+`signed_qk_code_bound` from `pllm.runtime.shared_attention_bounds`. Neither
+case started or issued material. See the
+[preflight log](../target/bumblebee-wide-qk-live.TjdCQWYu/preflight.log).
+The old attestation remains valid for its original runs.
+
+**Next authorized binding: build and install one coherent wheel.** Use a
+fresh detached checkout of exact `a7574dec` for both package and tests.
+The locked Maturin/PyO3 settings are unchanged from `7880d561`: release,
+`extension-module` with `abi3-py311`, ARM AES runtime dispatch via the
+repository Cargo config, macOS arm64 with minimum OS 11.0, and Python
+symbols resolved by dynamic lookup. Old binding inspection showed
+`libSystem`, `Accelerate`, and `libiconv`; the wheel does not link SEAL.
+The frozen source includes later Rust changes, so the new binary needs its
+own hash. The lift-only selector needs neither Torch nor TenSEAL (the
+locked optional wheels were unavailable offline); historical BFV/TenSEAL
+bindings above remain unchanged.
+
+On the same arm64 host, with uv 0.13.13, the absolute Python 3.13.15
+interpreter at `$ROOT/.venv/bin/python`, Rust 1.85.1 and macOS SDK 27.2,
+start from the repository root after explicit slot authorization:
+
+```sh
+set -eu
+ROOT=$PWD
+PIN=a7574dec0f3939bd3141d27f3d340a21c0c11b66
+RUN=$(mktemp -d "$ROOT/target/bumblebee-wide-qk.XXXXXXXX")
+git worktree add --detach "$RUN/source" "$PIN"
+cd "$RUN/source"
+test "$(git rev-parse HEAD)" = "$PIN"
+test -z "$(git status --porcelain --untracked-files=all)"
+unset PYTHONHOME PYTHONPATH RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+TOOLCHAIN=$(dirname "$(rustup which --toolchain 1.85.1 cargo)")
+export PATH="$TOOLCHAIN:$PATH" RUSTC="$TOOLCHAIN/rustc"
+export UV_PROJECT_ENVIRONMENT="$RUN/venv"
+uv sync --offline --locked --no-build --no-install-project \
+  --no-install-package torch --python "$ROOT/.venv/bin/python"
+PYTHON="$RUN/venv/bin/python"
+SCRATCH="$RUN/pytest"
+CARGO_TARGET_DIR="$RUN/cargo" CARGO_NET_OFFLINE=true MACOSX_DEPLOYMENT_TARGET=11.0 \
+  /usr/bin/timeout 600 "$RUN/venv/bin/maturin" build \
+  --release --locked --offline --target aarch64-apple-darwin -j 1 \
+  --interpreter "$PYTHON" --out "$RUN/cargo/wheels"
+WHEEL="$RUN/cargo/wheels/pllm_run-0.1.0a2-cp311-abi3-macosx_11_0_arm64.whl"
+uv pip install --offline --no-deps --python "$PYTHON" "$WHEEL"
+SITE=$("$PYTHON" -E -s -c 'import sysconfig; print(sysconfig.get_path("platlib"))')
+cmp python/pllm/runtime/shared_attention_bounds.py "$SITE/pllm/runtime/shared_attention_bounds.py"
+shasum -a 256 "$WHEEL" "$SITE/pllm/_native.abi3.so" \
+  "$SITE/pllm/runtime/shared_attention_bounds.py"
+file "$SITE/pllm/_native.abi3.so"
+otool -L "$SITE/pllm/_native.abi3.so"
+otool -l "$SITE/pllm/_native.abi3.so" | grep -A6 LC_BUILD_VERSION
+"$PYTHON" -E -s -c 'import sys; from pathlib import Path; import pllm; import pllm._native as n; import pllm.runtime.shared_attention_bounds as b; import examples.benchmarks.qwen_bumblebee_share_handoff as h; root = Path(sys.argv[1]); assert all(Path(m.__file__).is_relative_to(root) for m in (pllm, n, b)); assert Path(h.__file__).is_relative_to(Path.cwd()); assert callable(b.signed_qk_code_bound) and callable(n.generated_centered_lift_issue); print(*(m.__file__ for m in (pllm, n, b, h)), sep="\n")' "$RUN/venv"
+```
+
+Require the installed bounds SHA-256
+`106070b4ede326ca39de02b2a61c37e43b4714ab0328b805b1dc01c445394dc9`
+and the linkage above. Save the new wheel and binary hashes in the run
+output. The installed lightweight check is
+`"$PYTHON" -E -s -m pytest -q -x -o pythonpath= -p no:cacheprovider tests/test_qwen_bumblebee_trained_key.py -k test_generated_wide_qk`;
+it covers signed-boundary, incompatible scale, exact output and fault
+controls with stub endpoints. Verify current disk, available
+headroom, normal pressure, swap usage and swapouts, and exclusivity
+before build and again before test; observe through retirement and
+compare final readings. No in-run per-role RSS is supplied by this test:
+`time -l` reports process high-water RSS. Keep the existing two-case
+selector and timeout, using the verified installed package and fresh
+`$SCRATCH`:
 
 ```sh
 /usr/bin/time -l env PLLM_TEST_BUMBLEBEE_WIDE_QK_LIFT=1 \
@@ -1503,6 +1569,11 @@ exclusivity beforehand. This selector does not start a BFV provider:
   "$PYTHON" -E -s -m pytest -q -x -o pythonpath= --basetemp "$SCRATCH" \
   tests/test_qwen_bumblebee_trained_key.py::test_live_generated_wide_qk_lift
 ```
+
+After the authorized work, check the checkout and owned processes are
+clean, then clean only the disposable target with
+`cargo clean --target-dir "$RUN/cargo"`. Keep the test output with the new
+artifact hashes. A failure stops the packet without an unchanged retry.
 
 Per arm, estimated native lift bodies are **2,812,416 B** for
 1,536 pairs (640 K + 896 Q at 1,831 B/pair). Success adds one
