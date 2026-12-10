@@ -248,7 +248,8 @@ class SupervisedTileTests(unittest.TestCase):
         ]:
             with self.subTest(status=status, late_fault=late_fault, terminal_failure=terminal_failure):
                 scope = Mock()
-                scope._scopefull.records = {"retire": "retire"}
+                scope._scopefull.records = {"retire": "retire", "result": "result"}
+                scope._action.side_effect = lambda record, action: action()
                 scope.launch.return_value.returncode = status
                 scope.communicate.return_value = stdout, stderr
                 scope.freeze_diagnostics.return_value = {"healthy": True}
@@ -282,7 +283,8 @@ class SupervisedTileTests(unittest.TestCase):
         for veto in ("publication_eligible", "finish", "_success_handoff", None):
             with self.subTest(veto=veto):
                 scope = Mock()
-                scope._scopefull.records = {"retire": "retire"}
+                scope._scopefull.records = {"retire": "retire", "result": "result"}
+                scope._action.side_effect = lambda record, action: action()
                 scope.launch.return_value.returncode = 0
                 scope.communicate.return_value = ACK, b""
                 scope.freeze_diagnostics.return_value = {"healthy": True}
@@ -309,16 +311,31 @@ class SupervisedTileTests(unittest.TestCase):
                     scope._scopefull.fail.assert_called_once()
                     self.assertEqual(output.getvalue(), b"")
 
-    def test_real_scope_final_observation_vetoes_staged_stdout(self):
+    def test_real_scope_releases_custody_before_stdout(self):
+        for arm in ("success", "cancelled", "final_veto"):
+            with self.subTest(arm=arm):
+                self._check_real_scope(arm)
+
+    def _check_real_scope(self, arm):
         from pllm.runtime import benchmark_resources, host_swap
 
-        scope_type = benchmark_resources.ExecutionResourceScope
         output = BytesIO()
         staged = []
         observations = []
         dumps = control.json.dumps
         healthy = observation(4 << 30)
         warning = observation(4 << 30, pressure="warning")
+        late_fault = arm == "cancelled"
+        veto = arm == "final_veto"
+        args = ["tile", "--approval", PIN]
+        if late_fault:
+            args.append("--late-fault")
+        worker_code = (
+            "import sys; "
+            f"assert sys.stdin.buffer.read() == {dumps([PIN, late_fault]).encode()!r}; "
+            f"sys.stdout.buffer.write({b'' if late_fault else ACK!r}); "
+            f"sys.exit({control._RETIRED_AFTER_LATE_CANCEL if late_fault else 0})"
+        )
 
         def snapshot():
             # Freeze and publication eligibility get healthy readings. Fail
@@ -326,12 +343,24 @@ class SupervisedTileTests(unittest.TestCase):
             request = scope.final_request
             if request >= 2:
                 observations.append((request, bool(staged), output.getvalue()))
-            return warning if request >= 3 else healthy
+            return warning if veto and request >= 3 else healthy
+
+        def launch_stub(factory, command, **kwargs):
+            self.assertEqual(command[-1], "--worker")
+            return launch(factory, [sys.executable, "-IB", "-c", worker_code], **kwargs)
+
+        def write(data):
+            entry = scope._scopefull
+            self.assertEqual(entry.state, "RELEASED")
+            self.assertTrue(entry.records["releaseprep"].action_ack)
+            self.assertIs(data, entry.records["result"].raw_value)
+            output.write(data)
 
         def serialize(value, **kwargs):
             encoded = dumps(value, **kwargs)
             if isinstance(value, dict) and "control" in value:
                 self.assertTrue(scope._scopefull.records["retire"].action_ack)
+                self.assertTrue(scope._scopefull.launches.physical_complete())
                 self.assertTrue(scope.thread.is_alive())
                 staged.append(encoded)
             return encoded
@@ -341,18 +370,35 @@ class SupervisedTileTests(unittest.TestCase):
               patch.object(sys, "abiflags", "", create=True),
               patch.object(control.platform, "machine", return_value="arm64"),
               patch.object(host_swap, "host_snapshot", side_effect=snapshot),
-              patch.object(scope_type, "launch", return_value=SimpleNamespace(returncode=0)),
-              patch.object(scope_type, "communicate", return_value=(ACK, b"")),
               patch.object(control.json, "dumps", side_effect=serialize),
-              patch.object(sys, "argv", ["tile", "--approval", PIN]),
-              patch.object(sys, "stdout", SimpleNamespace(buffer=output))):
+              patch.object(sys, "argv", args),
+              patch.object(sys, "stdout", SimpleNamespace(buffer=SimpleNamespace(write=write)))):
             scope = control._resource_scope()
+            launch = scope.launch
             with (patch.object(control, "_resource_scope", return_value=scope),
-                  self.assertRaisesRegex(benchmark_resources.ResourcePolicyViolation, "pressure")):
-                control.main()
-        self.assertEqual(len(staged), 1)
-        self.assertIn((2, True, b""), observations)
-        self.assertIn((3, True, b""), observations)
+                  patch.object(scope, "launch", side_effect=launch_stub)):
+                if veto:
+                    with self.assertRaisesRegex(benchmark_resources.ResourcePolicyViolation, "pressure"):
+                        control.main()
+                else:
+                    control.main()
+
+        entry = scope._scopefull
+        self.assertTrue(entry.records["result"].action_ack)
+        self.assertIsNotNone(entry.records["result"].fulloutcome)
+        self.assertTrue(entry.records["releaseprep"].action_ack)
+        self.assertEqual(entry.state, "RELEASED")
         self.assertTrue(scope.monitor_joined)
-        self.assertFalse(scope.finished)
-        self.assertEqual(output.getvalue(), b"")
+        self.assertEqual(scope.finished, not veto)
+        self.assertEqual(entry.failed, veto)
+        with self.assertRaisesRegex(RuntimeError, "custody unavailable"):
+            scope._claim_entry()
+        if late_fault:
+            self.assertEqual(staged, [])
+            self.assertIsNone(entry.records["result"].raw_value)
+        else:
+            self.assertEqual(len(staged), 1)
+            self.assertIn((2, True, b""), observations)
+            self.assertIn((3, True, b""), observations)
+        expected = b"" if late_fault or veto else staged[0].encode("ascii") + b"\n"
+        self.assertEqual(output.getvalue(), expected)

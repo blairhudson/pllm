@@ -188,12 +188,17 @@ def run(approval, *, late_fault=False):
             raise ValueError("generated tile worker did not prove verification and retirement")
         scope.begin_terminal()
         scope._scopefull.run(scope._scopefull.records["retire"])
-        public_stdout = None
-        if not late_fault:
+        def stage_result():
+            if late_fault:
+                return None
             diagnostics = scope.freeze_diagnostics()
             report = {"control": "generated-d31-bf16-first-tile", **expected,
                       "resources": diagnostics}
-            public_stdout = json.dumps(report, allow_nan=False).encode("ascii") + b"\n"
+            return json.dumps(report, allow_nan=False).encode("ascii") + b"\n"
+
+        # Settlement requires an acknowledged, captured result even for silence.
+        public_stdout = scope._action(scope._scopefull.records["result"], stage_result)
+        if public_stdout is not None:
             scope.publication_eligible()
         scope.finish()
         scope._success_handoff()
