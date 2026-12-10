@@ -390,13 +390,23 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   projection/residual comparison arms also passed after sharing the mask
   and diagonal definition.
 
-  A depth trace through the shared THOR attention recipe (including O)
-  counted 14 levels in both phases, implying a 16-tower input for a
-  two-tower refresh boundary. It uses rotations 4, 32 and 256, all present
-  in the bootstrap plan. The trace includes six mixed-level products and
-  four mixed-level additions per phase. Porting the recipe requires
-  checking OpenFHE `FLEXIBLEAUTO` alignment on those branches; the
-  same-level O-tile result does not establish that contract.
+  The `openfhe-attention-refresh` arm starts with encrypted packed Q, K
+  and V and runs the shared THOR-style real-slot attention and masked O
+  recipe for one generated Qwen2 head. Each phase has 117 public operations
+  and at most 16 live graph ciphertexts, excluding backend scratch. The
+  schedule consumes 14 levels from its 16-tower input, reaching the
+  two-tower residual and refresh boundary. Rotations 4, 32 and 256 reuse
+  the bootstrap keys. The evaluator checks each operation's level and
+  scale, including `FLEXIBLEAUTO` alignment for mixed-level arithmetic.
+  Only the client decrypts the final squared and rescaled result. Decode
+  re-sends the packed prefix; the experiment does not qualify encrypted
+  KV residency, trained Qwen, or other attention recipes.
+  Three fresh-key native macOS runs each checked 4,096 prefill slots and
+  4,096 decode slots, including padding. Worst absolute error was `2.82e-6`
+  against `5e-5`; after the square and rescale, three towers remained.
+  Evaluator setup took 6.31–6.66 s, prefill arithmetic 22.38–22.97 s, and
+  decode arithmetic 22.25–22.89 s. Total local runtime was 51.83–52.97 s,
+  with 5.54 GiB peak sampled aggregate RSS and zero swap or swapout growth.
 
  In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),

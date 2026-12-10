@@ -87,8 +87,12 @@ def residual_cost(parameters):
 
 
 def _repeat(arithmetic, plane):
+    return _pack_plane(plane, arithmetic.encoder.slot_count())
+
+
+def _pack_plane(plane, slots):
     plane = np.broadcast_to(plane, (FEATURES, POSITIONS, ROWS))
-    return plane.ravel().tolist() * (arithmetic.encoder.slot_count() // plane.size)
+    return plane.ravel().tolist() * (slots // plane.size)
 
 
 def pack_diagonal_zero(block, slots):
@@ -186,6 +190,33 @@ def add_residual(arithmetic, projected, load):
     return arithmetic.add_downswitched(projected, load())
 
 
+def pack_attention_operands(query, key, value, scaling, *, ordinal, slots,
+                            nexus=False, resident=False, context=None):
+    rows, prefix = SHAPES[ordinal]
+    first = prefix - rows if resident else 0
+    if (query.shape != (rows, FEATURES) or key.shape != (prefix - first, FEATURES)
+            or value.shape != key.shape or not all(np.isfinite(x).all() for x in (query, key, value))):
+        raise ValueError("input differs from the fixed encrypted diagonal attention schedule")
+
+    # With a resident cache, send raw K and subtract an encrypted anchor
+    # at the provider. Otherwise, shift keys before encryption.
+    q = np.pad(query.T * scaling, ((0, 0), (0, ROWS - rows)))[:, None, :]
+    packed_keys = key if resident else key - key[0]
+    if nexus:
+        divisor = math.sqrt(NEXUS_DENOMINATOR)
+        q = q * (_nexus_base_scale(context, *_layout(ordinal)) / divisor)
+        packed_keys = packed_keys / divisor
+    else:
+        q = q / 2
+        if resident:
+            # Invalid diagonals contain the anchor after subtraction.
+            q = q * _layout(ordinal)[1]
+    padding = ((0, 0), (first, POSITIONS - prefix))
+    k = np.pad(packed_keys.T, padding)[:, _KEY]
+    v = np.pad(value.T, padding)[:, _KEY]
+    return tuple(_pack_plane(plane, slots) for plane in (q, k, v))
+
+
 class EncryptedDiagonalAttention:
     def __init__(self, client, provider, *, nexus=False, resident_cache=False):
         if nexus and resident_cache:
@@ -203,34 +234,14 @@ class EncryptedDiagonalAttention:
         ordinal = self.client.next_ordinal
         rows, prefix = SHAPES[ordinal]
         first = prefix - rows if self.resident_cache else 0
-        if (query.shape != (rows, FEATURES) or key.shape != (prefix - first, FEATURES)
-                or value.shape != key.shape or not all(np.isfinite(x).all() for x in (query, key, value))):
-            raise ValueError("input differs from the fixed encrypted diagonal attention schedule")
+        q, k, v = pack_attention_operands(
+            query, key, value, scaling, ordinal=ordinal, slots=self.client.encoder.slot_count(),
+            nexus=self.nexus, resident=self.resident_cache, context=self.client.context if self.nexus else None,
+        )
         residual = None if residual_input is None else _packed_residual(self.client, residual_input, rows)
-
-        # A common first-key shift preserves the score spread. With a
-        # resident cache, send raw K and an encrypted broadcast anchor once.
-        q = np.pad(query.T * scaling, ((0, 0), (0, ROWS - rows)))[:, None, :]
-        packed_keys = key if self.resident_cache else key - key[0]
-        if self.nexus:
-            # Split the public 1/256 factor across both inputs to avoid
-            # encoding Q at a much smaller magnitude before encryption.
-            divisor = math.sqrt(NEXUS_DENOMINATOR)
-            q = q * (_nexus_base_scale(self.client.context, *_layout(ordinal)) / divisor)
-            packed_keys = packed_keys / divisor
-        else:
-            q = q / 2
-            if self.resident_cache:
-                # Invalid diagonals contain the anchor after the provider
-                # subtracts it from zero padding. Keep those scores at zero
-                # rather than evaluating the polynomial outside its domain.
-                q = q * _layout(ordinal)[1]
-        padding = ((0, 0), (first, POSITIONS - prefix))
-        k = np.pad(packed_keys.T, padding)[:, _KEY]
-        v = np.pad(value.T, padding)[:, _KEY]
         try:
-            request = self.client.request(_repeat(self.client, q), unit_bound=False)
-            operands = [self.client.encrypt_frame(_repeat(self.client, x)) for x in (k, v)]
+            request = self.client.request(q, unit_bound=False)
+            operands = [self.client.encrypt_frame(x) for x in (k, v)]
             if self.resident_cache and first == 0:
                 operands.append(self.client.encrypt_frame(_repeat(self.client, key[0, :, None, None])))
             request = b"".join((request, *operands))

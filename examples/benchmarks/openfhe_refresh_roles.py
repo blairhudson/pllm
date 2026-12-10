@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryFile
 import time
 
 
@@ -138,11 +139,16 @@ def _collect(client, evaluator, fixture, deadline, monitor):
     return output
 
 
-def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, timeout=90, resource_report=None):
+def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed_plan=None,
+              timeout=90, resource_report=None):
     """Return plaintext only after both roles have retired successfully."""
     mode = ["--reduced"] if reduced else []
     if projection_rotation is not None:
         mode.append(f"--projection-rotation={projection_rotation}")
+    if packed_plan is not None:
+        if reduced or projection_rotation is not None:
+            raise ValueError("packed plans use the full-size refresh profile")
+        mode.append("--packed-inputs")
     evaluator_cmd = [str(probe), "refresh-evaluator-v1", *mode]
     swapouts = None
     monitor = None
@@ -164,7 +170,16 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, timeou
         client_cmd = [str(probe), "refresh-client-v1", str(request_write), str(reply_read), *mode]
         if linux_limit:
             client_cmd = _limited_command(client_cmd, 1)
-        evaluator = subprocess.Popen(evaluator_cmd, stdin=request_read, stdout=reply_write)
+        evaluator_fds = ()
+        if packed_plan is not None:
+            plan = pipes.enter_context(TemporaryFile())
+            plan.write(packed_plan)
+            plan.seek(0)
+            evaluator_fds = (plan.fileno(),)
+            evaluator_cmd.insert(len(evaluator_cmd) - len(mode), str(plan.fileno()))
+        evaluator = subprocess.Popen(
+            evaluator_cmd, stdin=request_read, stdout=reply_write, pass_fds=evaluator_fds,
+        )
         children.callback(_retire, evaluator)
         client = subprocess.Popen(
             client_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

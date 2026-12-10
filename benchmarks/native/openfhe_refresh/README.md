@@ -142,6 +142,16 @@ plan. The evaluator reports setup (tables and streamed key import) and
 prefill/decode arithmetic times on stderr; the benchmark reports the
 same all-slot oracle and RSS checks.
 
+Select `--backend openfhe-attention-refresh` to start with encrypted packed
+Q, K, V, and residual inputs. The benchmark records the same public attention
+and O-tile recipe executed by SEAL. The standalone OpenFHE evaluator checks
+the plan's operation count, live ciphertext count, levels, and rotations
+before acknowledging it and importing any evaluation keys. The existing
+refresh key set supplies all required rotations. Each prefill/decode phase
+adds its encrypted residual at two towers, refreshes, and squares/rescales;
+only the client decrypts the final ciphertexts. Decode sends its complete
+packed prefix in this experiment.
+
 Run the shared residual experiment:
 
 ```sh

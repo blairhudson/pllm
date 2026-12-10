@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import psutil
@@ -47,6 +48,47 @@ def test_projected_refresh_requires_projection_capability():
     profile = experiment.OPENFHE_REFRESH
     with pytest.raises(ValueError, match="lacks: packed-public-projection"):
         experiment.benchmark([(profile, unexpected_call)], projected=True, scale_bits=profile.scale_bits)
+
+
+def test_attention_refresh_requires_attention_capability():
+    from examples.benchmarks import qwen_ckks_backend_residual as experiment
+
+    def unexpected_call(*args, **kwargs):
+        pytest.fail("a projection-only profile must refuse attention before backend setup")
+
+    profile = experiment.OPENFHE_PROJECTED_REFRESH
+    with pytest.raises(ValueError, match="lacks: packed-attention"):
+        experiment.benchmark(
+            [(profile, unexpected_call)], require_refresh=True, attention=True, scale_bits=profile.scale_bits,
+        )
+
+
+@pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_PROBE"), reason="requires the standalone OpenFHE probe")
+@pytest.mark.parametrize(
+    ("step", "error"),
+    [
+        ((0, 0, 3), b"invalid packed right operand"),  # The add refers to its own output.
+        ((5, 0, 5), b"packed rotation needs another key"),
+        ((0, 0, 1), b"packed output did not reach the refresh entry"),
+    ],
+)
+def test_packed_plan_rejects_unadmitted_arithmetic_before_ack(step, error):
+    from struct import pack
+    from tempfile import TemporaryFile
+
+    from examples.benchmarks.openfhe_refresh_roles import _limited_command
+
+    probe = Path(os.environ["PLLM_OPENFHE_PROBE"]).resolve()
+    with TemporaryFile() as plan:
+        plan.write(pack("<4H", 1, *step))
+        plan.seek(0)
+        command = [str(probe), "refresh-evaluator-v1", str(plan.fileno()), "--packed-inputs"]
+        if sys.platform == "linux":
+            command = _limited_command(command, 7)
+        result = subprocess.run(command, input=b"", capture_output=True, pass_fds=(plan.fileno(),), timeout=10)
+    assert result.returncode != 0
+    assert result.stdout == b""
+    assert error in result.stderr
 
 
 def test_full_refresh_refuses_insufficient_headroom_before_launch(monkeypatch):

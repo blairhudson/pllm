@@ -1,0 +1,62 @@
+"""Record shared CKKS arithmetic as a bounded public plan for the local probe."""
+
+from functools import reduce
+from struct import pack
+from types import SimpleNamespace
+
+import numpy as np
+
+from pllm.runtime.ckks_reference import sum_rotated
+
+
+class PackedSchedule:
+    def __init__(self, slots, input_towers):
+        self.encoder = SimpleNamespace(slot_count=lambda: slots)
+        self.slots = slots
+        self.towers = [input_towers] * 3
+        self.records = []
+
+    def level(self, value):
+        return self.towers[value] - 1
+
+    def _append(self, op, left, rhs, towers, payload=b""):
+        if towers < 2:
+            raise ValueError("packed schedule exhausts the refresh entry basis")
+        self.records.append(pack("<HHH", op, left, rhs) + payload)
+        self.towers.append(towers)
+        return len(self.towers) - 1
+
+    def add(self, left, right):
+        return self._append(0, left, right, min(self.towers[left], self.towers[right]))
+
+    def multiply(self, left, right):
+        return self._append(1, left, right, min(self.towers[left], self.towers[right]) - 1)
+
+    def add_plain(self, value, coefficients):
+        if np.ndim(coefficients) == 0:
+            return self._append(2, value, 0, self.towers[value], pack("<d", coefficients))
+        return self._append(6, value, 0, self.towers[value], self._coefficients(coefficients))
+
+    def multiply_plain(self, value, coefficients):
+        return self._append(3, value, 0, self.towers[value] - 1, self._coefficients(coefficients))
+
+    def _coefficients(self, coefficients):
+        coefficients = np.asarray(coefficients, dtype="<f8")
+        if coefficients.shape != (self.slots,):
+            raise ValueError("packed schedule needs one coefficient per slot")
+        return coefficients.tobytes()
+
+    def negate(self, value):
+        return self._append(4, value, 0, self.towers[value])
+
+    def rotate(self, value, step):
+        return self._append(5, value, step, self.towers[value])
+
+    def sum_products(self, pairs, *, rotations):
+        products = (self.multiply(left, right) for left, right in pairs)
+        return sum_rotated(self, reduce(self.add, products), rotations)
+
+    def encode(self, result):
+        if result != len(self.towers) - 1 or self.towers[result] != 2:
+            raise ValueError("packed schedule must finish at the two-tower refresh entry")
+        return pack("<H", len(self.records)) + b"".join(self.records)
