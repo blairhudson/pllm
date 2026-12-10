@@ -2426,6 +2426,90 @@ def _check_radix_floor_join(case, monkeypatch, resources=None):
     return asyncio.run(run())
 
 
+class _ExpectedRadixRefusal(Exception):
+    pass
+
+
+def _qualify_radix_refusal(policy, run):
+    """Accept a checked protocol refusal only through the no-report success handoff."""
+    resources = trained.ExecutionResourceScope(policy)
+    entry = resources._scopefull
+    try:
+        resources.start()
+        try:
+            run(resources)
+        except _ExpectedRadixRefusal as refusal:
+            counters, = refusal.args
+        else:
+            raise AssertionError("expected final Q product refusal")
+        resources.begin_terminal()
+        entry.run(entry.records["retire"])
+        # Capture a live post-retirement reading before finish requests the
+        # final decision sample (which can veto but cannot change diagnostics).
+        resources.observe()
+        resources.finish()
+        evidence = resources._action(entry.records["result"], lambda: {
+            **counters, "resource_observation": resources.diagnostics(),
+        })
+        resources._success_handoff()
+    except BaseException as error:
+        entry.fail(error)
+        raise
+    return evidence
+
+
+@pytest.mark.parametrize("phase", [None, "_retire", "_final_observation", "_join_monitor"])
+def test_generated_radix_refusal_requires_clean_scope(phase, admitted_darwin, monkeypatch):
+    from pllm.runtime import host_swap
+
+    snapshot = host_swap.host_snapshot()
+    retired_snapshot = {
+        **snapshot, "inactive_count": snapshot["inactive_count"] - (1 << 30) // snapshot["page_bytes"],
+        "available_estimate_bytes": snapshot["available_estimate_bytes"] - (1 << 30),
+    }
+    original_retire = trained.ExecutionResourceScope._retire
+    fault = RuntimeError(f"late veto: {phase}")
+    events = []
+    entries = []
+
+    def retire(resources, **kwargs):
+        original_retire(resources, **kwargs)
+        if "retired" not in events:
+            events.append("retired")
+        if phase == "_retire":
+            raise fault
+
+    monkeypatch.setattr(host_swap, "host_snapshot",
+                        lambda: (retired_snapshot if "retired" in events else snapshot).copy())
+    monkeypatch.setattr(trained.ExecutionResourceScope, "_retire", retire)
+    if phase not in (None, "_retire"):
+        original = getattr(trained.ExecutionResourceScope, phase)
+
+        def veto(resources):
+            original(resources)
+            assert events == ["refused", "retired"]
+            raise fault
+
+        monkeypatch.setattr(trained.ExecutionResourceScope, phase, veto)
+
+    def refuse(resources):
+        entries.append(resources._scopefull)
+        events.append("refused")
+        raise _ExpectedRadixRefusal({"terminal_openings": 0})
+
+    if phase is None:
+        evidence = _qualify_radix_refusal(trained.MAPPED_POLICY, refuse)
+        assert evidence["terminal_openings"] == 0
+        assert evidence["resource_observation"]["minimum_available_bytes"] == 31 << 30
+        assert entries[0].state == "RELEASED"
+        assert entries[0].acceptance_complete()
+    else:
+        with pytest.raises(RuntimeError) as caught:
+            _qualify_radix_refusal(trained.MAPPED_POLICY, refuse)
+        assert caught.value is fault
+    assert events == ["refused", "retired"]
+
+
 @pytest.mark.he
 @pytest.mark.parametrize("case", [
     pytest.param("projection", marks=pytest.mark.skipif(
@@ -2438,30 +2522,23 @@ def _check_radix_floor_join(case, monkeypatch, resources=None):
 def test_live_generated_radix_floor25(case, tmp_path, monkeypatch, record_property):
     from examples.benchmarks import qwen_bumblebee_wide_rope as wide
 
-    class ExpectedRefusal(Exception):
-        pass
-
     output = tmp_path / "generated-radix-floor25.json"
     reserve = trained.resource_quote()["host_reserve_bytes"]
     # Existing sequential K/Q allowance plus 128 MiB for radix planes and
     # exact-floor material, with the same 25% margin.
     floor = wide.supervised_generated_quote()["launch_available_bytes"] + 640 * trained.MIB
     policy = trained._priced_policy(floor - reserve, reserve)
-    fault_counters = {}
 
     def run(resources):
         report = _check_radix_floor_join(case, monkeypatch, resources)
         if case == "late-cohort":
-            fault_counters.update(report, resource_observation=resources.diagnostics())
-            raise ExpectedRefusal("final Q product refused before exact floor")
+            raise _ExpectedRadixRefusal(report)
         return report
 
     if case == "late-cohort":
-        with pytest.raises(ExpectedRefusal, match="final Q product refused"):
-            trained._controlled_report(output, policy, run)
+        report = _qualify_radix_refusal(policy, run)
         assert not output.exists()
         assert not list(tmp_path.glob(f".{output.name}-*"))
-        report = fault_counters
     else:
         trained._controlled_report(output, policy, run)
         report = json.loads(output.read_text())
