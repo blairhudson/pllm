@@ -341,10 +341,9 @@ def _lock_rows(path, model, resolver, recorded, hub_commit, sources, relative_na
     return checkpoint, digest_value(_SOURCE_LOCK_DOMAIN, lock), lock
 
 
-def _observe_lock_file(source, relative, root, hub_commit, read_policy):
-    before = source.stat()
-    etag = None
-    if hub_commit is not None and source.is_symlink():
+def _lock_hub_blob(source, relative, root):
+    """Resolve a snapshot link and its repository ETag without reading payload."""
+    if source.is_symlink():
         # Keep the repository's ETag identity when its blob is deduplicated
         # into the Hub-wide store (whose storage name need not be SHA-256).
         repository_blobs = root.parent.parent / "blobs"
@@ -363,6 +362,13 @@ def _observe_lock_file(source, relative, root, hub_commit, read_policy):
         etag = anchor.name
         if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", etag) is None:
             raise ModelLoadError(f"shared HF blob has no content identity: {relative}")
+        return blob, etag
+    return source, None
+
+
+def _observe_lock_file(source, relative, root, hub_commit, read_policy):
+    before = source.stat()
+    etag = None if hub_commit is None else _lock_hub_blob(source, relative, root)[1]
     expected_sha1 = etag if etag is not None and len(etag) == 40 else None
     sha256 = (
         _file_digest(source, expected_sha1=expected_sha1) if read_policy is None else

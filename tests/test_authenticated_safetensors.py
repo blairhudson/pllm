@@ -6,9 +6,12 @@ from dataclasses import replace
 
 import pytest
 
+from pllm import model_loader
+from pllm.configuration import Model
 from pllm.runtime import checkpoint_shards, source_io
 from pllm.runtime import _authenticated_source_file as source
 from pllm.runtime._authenticated_safetensors import _append_sealed_shard, _import_bound
+from pllm.runtime._fss_qualification_lock import _select_lock
 
 
 LEAF = source._LEAF_BYTES
@@ -43,7 +46,9 @@ def test_maximum_header_does_not_overlap_prefix():
     assert specs["x"] == ("generated.safetensors", (1,), "F32", 8 + limit, 4)
     file_limit = source_io._DECODER_SOURCE_BYTES
     leaf_table = (file_limit // LEAF) * 32
-    assert _import_bound(file_limit, 1, limit).bridge_payload_peak_bytes == leaf_table + 2 * limit
+    bound = _import_bound(file_limit, 1, limit)
+    assert bound.bridge_payload_peak_bytes == leaf_table + 2 * limit
+    assert bound.append_payload_peak_bytes == leaf_table + 2 * LEAF
 
 
 class Builder:
@@ -90,6 +95,113 @@ def _import(row, inventory, builder, *, cancelled=None):
                                 header_limit=2 * LEAF, make_builder=builder,
                                 finish=lambda sink, price: sink.finish(price),
                                 cancelled=cancelled)
+
+
+@pytest.fixture
+def generated_hub_lock(tmp_path):
+    path, row, inventory = _fixture(tmp_path)
+    model = Model("fixture/generated", revision="a" * 40, local_files_only=True)
+    cache = tmp_path.resolve() / "models--fixture--generated"
+    root = cache / "snapshots" / model.revision
+    root.mkdir(parents=True)
+    blobs = cache / "blobs"
+    blobs.mkdir()
+    blob = blobs / row.sha256.hex()
+    path.rename(blob)
+    logical = root / "model.safetensors"
+    logical.symlink_to(f"../../blobs/{blob.name}")
+    config = root / "config.json"
+    config.write_bytes(b'{"model_type":"qwen2"}')
+    tokenizer = root / "tokenizer.json"
+    tokenizer.write_bytes(b'{"generated":true}')
+    checkpoint, lock_digest, _ = model_loader._source_lock(root, model)
+    pins = dict(checkpoint=checkpoint, source_lock=lock_digest,
+                config=hashlib.sha256(config.read_bytes()).hexdigest(),
+                tokenizer=hashlib.sha256(tokenizer.read_bytes()).hexdigest())
+    return root, logical, blob, model, pins, inventory
+
+
+def test_generated_exact_lock_to_authenticated_frames(generated_hub_lock, monkeypatch):
+    root, logical, blob, model, pins, inventory = generated_hub_lock
+    open_path = type(root).open
+
+    def metadata_only(path, *args, **kwargs):
+        assert path not in (logical, blob), "weight opened outside the retained descriptor"
+        return open_path(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(root), "open", metadata_only)
+    selection = _select_lock(root, model, pins, source_limit=4 * LEAF, cancelled=lambda: False)
+    assert selection.shard_name == logical.name and selection.blob.path == str(blob)
+    assert selection.config == b'{"model_type":"qwen2"}'
+    assert selection.snapshot_pins == pins
+
+    sink = Builder(None)
+
+    def finish(owner, price):
+        selection.recheck()
+        return owner.finish(price)
+
+    _append_sealed_shard(selection.shard_name, selection.blob, inventory,
+                         file_limit=4 * LEAF, header_limit=2 * LEAF,
+                         make_builder=lambda: sink, finish=finish, cancelled=lambda: False)
+    assert sink.sealed and not sink.cancelled and len(sink.frames) == 3
+
+
+@pytest.mark.parametrize("fault", [
+    "config", "tokenizer", "lock", "checkpoint", "etag", "sha1", "escape", "cancel",
+])
+def test_generated_exact_lock_refuses(generated_hub_lock, fault):
+    root, logical, blob, model, pins, _ = generated_hub_lock
+    if fault in ("config", "tokenizer"):
+        (root / f"{fault}.json").write_bytes(b'{"changed":true}')
+    elif fault in ("lock", "checkpoint"):
+        pins["source_lock" if fault == "lock" else fault] = "b" * 64
+    elif fault in ("etag", "sha1", "escape"):
+        renamed = (root / blob.name if fault == "escape"
+                   else blob.with_name("b" * (40 if fault == "sha1" else 64)))
+        blob.rename(renamed)
+        logical.unlink()
+        logical.symlink_to(renamed)
+    error = {
+        "cancel": source._SourceFileError,
+        "escape": model_loader.ModelLoadError,
+    }.get(fault, ValueError)
+    with pytest.raises(error):
+        _select_lock(root, model, pins, source_limit=4 * LEAF,
+                     cancelled=lambda: fault == "cancel")
+
+
+def test_exact_lock_etag_does_not_attest_blob_contents(generated_hub_lock):
+    root, _, blob, model, pins, inventory = generated_hub_lock
+    contents = blob.read_bytes()
+    blob.write_bytes(contents[:-1] + b"\x00")
+    selection = _select_lock(root, model, pins, source_limit=4 * LEAF, cancelled=lambda: False)
+
+    def unexpected_builder():
+        pytest.fail("modified blob reached native builder")
+
+    with pytest.raises(source._SourceFileError, match="whole SHA-256 mismatch"):
+        _import(selection.blob, inventory, unexpected_builder)
+
+
+def test_exact_lock_rechecks_logical_binding_before_finish(generated_hub_lock):
+    root, logical, blob, model, pins, inventory = generated_hub_lock
+    selection = _select_lock(root, model, pins, source_limit=4 * LEAF, cancelled=lambda: False)
+
+    def change_link():
+        logical.unlink()
+        logical.symlink_to(blob)  # Same target and data, different logical entry.
+
+    def finish(owner, price):
+        selection.recheck()
+        return owner.finish(price)
+
+    sink = Builder(change_link)
+    with pytest.raises(source_io.DelegatedSourceError, match="changed"):
+        _append_sealed_shard(selection.shard_name, selection.blob, inventory,
+                             file_limit=4 * LEAF, header_limit=2 * LEAF,
+                             make_builder=lambda: sink, finish=finish, cancelled=lambda: False)
+    assert sink.cancelled and not sink.sealed
 
 
 def test_verified_order_frames_and_pass_bounds(tmp_path, monkeypatch):

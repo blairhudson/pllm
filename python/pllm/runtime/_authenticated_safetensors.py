@@ -23,6 +23,7 @@ class _ImportBound:
     range_leaf_bytes: int
     hash_input_bytes: int
     bridge_payload_peak_bytes: int
+    append_payload_peak_bytes: int
 
 
 def _import_bound(size, tensor_count, header_limit):
@@ -42,6 +43,9 @@ def _import_bound(size, tensor_count, header_limit):
         2 * size + leaf_bytes,
         max(needs.seal_payload_bytes, needs.read_payload_bytes + header,
             needs.retained_bytes + 2 * header),
+        # Header bytes have retired before make_builder. The digest table and
+        # verified tensor range buffers remain live with the funded owner.
+        needs.read_payload_bytes,
     )
 
 

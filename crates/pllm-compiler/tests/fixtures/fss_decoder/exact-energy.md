@@ -577,13 +577,62 @@ RUST_MIN_STACK=8388608 /usr/bin/timeout 600s cargo +1.85.1 test --locked --offli
 
 Lightweight checks: 51 Python reader/owner tests, four generated producer
 smoke cases (ordered success, digest refusal, late truncation and malformed
-offset), scoped Ruff, rustfmt and diff checks. Native bridge execution
-remains pending.
+offset), scoped Ruff, rustfmt and diff checks.
 
-No Python SDK candidate consumer exists. The remaining pinned-only join
-needs the funded exact local lock (bounded config, tokenizer and
-logical-entry-to-resolved-blob bindings), actual pinned layout/dtype and
-rotary inventory, and a separately reviewed private quote-only entry.
+Frozen `07e3e6a5` passed the native generated bridge once: 0.76 seconds
+for the test after a 90-second clean debug build. It checked direct scalar
+parity (4,037 records, 951 frames), pre-append digest refusal, late
+truncation, malformed frame offset, authenticated nonfinite native append
+refusal, and no quote on failure. Child wait and before/after descriptor
+counts checked retirement. Scratch was empty; pressure, swapouts, and
+provider inventory were unchanged. The log is
+`target/fusefss-07e3e6a5.NZUTBhHq/validation.log`. The 11,788,877-byte
+ingestion bound, 131,104-byte reader/pipe bound, and 25,635,226-byte scan
+reservation are quotes for this fixture; no RSS measurement or pinned
+checkpoint read was made.
+
+The next **generated exact-lock selection** packet exercises
+`runtime/_fss_qualification_lock.py` with a local synthetic Hub snapshot,
+the shared canonical lock, and the real retained Python reader. No cache
+or native run is required:
+
+```sh
+.venv/bin/python -m pytest -q tests/test_authenticated_safetensors.py \
+  tests/test_authenticated_source_file.py \
+  crates/pllm-compiler/tests/fixtures/fss_decoder/test_exact_energy_reference.py
+```
+
+Selection bounds inventory and metadata before reads, hashes the exact
+config bytes to hand to the parser, and streams tokenizer and other
+lockable metadata in 64 KiB slices. The tokenizer is never instantiated.
+It resolves the logical weight link via the shared cache containment rule
+and binds the SHA-256 ETag and observed size as declarations under both
+independent canonical pins. Selection does not open the weight. The
+retained descriptor must verify the whole weight against that hash before
+native append. The generated test distinguishes these steps with a
+same-length corrupted blob under the unchanged ETag; it also verifies
+that a late logical-link replacement prevents finishing the draft.
+SHA-1-only, direct-file (no ETag), indexed, and multi-shard weights refuse
+at selection. Trusted cache ancestors remain a requirement.
+
+The reader quote now explicitly separates pre-builder header payload
+from the append overlap: during append, leaf-table bytes plus at most two
+64 KiB payload windows, before parser/control backing, pipe charges,
+monitoring, and the native ingestion owner. This is a logical payload
+bound, not allocator or RSS evidence. The private selection record exposes
+the exact pins required by `_funded_source_qualification`; it is not a
+funded caller or public result.
+
+The remaining join needs the funded offline caller and private native
+quote-only terminal. `scan_imported_candidate` and the A50 profile switch
+are test-only; the SDK `seal` methods return executable program owners and
+cannot substitute. The terminal must take a single funded
+`SourceBuilder`, verify layout/dtype and rotary against that owner, consume
+`seal_source`, privately compile/scan, and return only its bounded scalar
+result after confirmed child and backing retirement. Keep the timestamp
+deadline and resource scope outside selection so pin reads and cleanup
+remain monitored. No checkpoint-bearing command is authorized by this
+packet.
 
 Review requirements for the remaining bridge:
 
