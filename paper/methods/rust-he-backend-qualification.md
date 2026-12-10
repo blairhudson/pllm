@@ -717,12 +717,13 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   or guard errors. No terminal plaintext or parity result was emitted.
   This is partial residency evidence for the existing all-key schedule.
 
-  **Next generated control: stage-local evaluation keys (design, unrun).**
+  **Stage-local evaluation keys: small custody control passed; generated
+  continuation unrun.**
   The plan-staging high-water mark was 426 MB, versus 3.00 GB after
   importing keys and 3.96 GB sampled evaluator peak before QKV.
   Target key lifetime first. Each 43-bit evaluation key carries
-  306,184,192 B of coefficients. The current nine-key registry carries
-  2,755,657,728 B. The proposed evaluator residency per phase is:
+  306,184,192 B of coefficients. The previous nine-key registry carries
+  2,755,657,728 B. The stage-local evaluator residency per phase is:
 
   | Stage | Physical rotation steps | Relin | Coefficient bytes |
   | --- | --- | --- | ---: |
@@ -744,9 +745,11 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   predictions. The attention stage still owns the resident KV and
   Q operands. Measure allocator retention at each transition.
 
-  Reuse the bounded coefficient writer/reader. One candidate backing
-  store is an evaluator-owned, unlinked temporary file with a fixed
-  nine-record layout and bounded I/O buffers. Spool once from the
+  The implementation reuses the bounded coefficient writer/reader and
+  an evaluator-owned mode-0600, unlinked temporary file with bounded I/O
+  buffers. The inherited pipe binds key index, epoch, QP geometry and
+  coefficients with BLAKE2b-256; canonical coefficient reads verify the
+  digest before installation. Spool once from the
   existing stream without constructing all nine OpenFHE objects;
   decode and validate each record before first use. Replay evaluation
   keys only and never spill or reload the client secret key. Between
@@ -756,10 +759,40 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   assert the exact registry before resuming. Write 2,755,657,728 B to
   scratch once; read 36 records (11,022,630,912 B), of which 27 are
   reloads (8,266,973,184 B). Pipe key traffic stays at nine records.
-  These are logical bytes; filesystem caching and I/O time need
-  measurement. Keep scratch descriptor owner-scoped and close it with
-  the evaluator on failure or success. Preserve terminal-only reply
-  and the existing final key-registry emptiness check.
+  These are logical bytes, not allocated blocks or independent kernel
+  I/O. Budget about 3 GiB free for the uncompressed, sequential spool and
+  filesystem overhead; physical allocation has not been measured. The
+  host admission quote separately charges 64 MiB for cache. Darwin
+  requires `F_NOCACHE` before copying payload; refusal closes the
+  unlinked descriptor without a cached fallback.
+
+  On commit `783d0cefcbb0dd1b2b5b546467882db403b881d3`, offline CMake
+  3.31.10 / LLVM 23.1.7 and locked Rust 1.85.1 release builds took
+  3.70 s and 1.31 s. The one-thread native `ingress` control passed
+  ten custody checks and three legacy malformed-record cases, exact
+  ciphertext rotate/square and complex conjugation checks, and the
+  eight-slot Rust oracle (maximum absolute error `2.674e-7`). The
+  ten checks cover truncated and faulted input, duplicate and wrong
+  index, bad digest, changed epoch, partial replacement failure,
+  premature release, closed-spool replacement and final release.
+  Weak owners expired, registries emptied, and the private scratch
+  directory was empty and removed on exit. This was a same-process
+  test; an injected late fault in a distinct evaluator role with
+  assertion of no terminal reply remains open. Cache-bypass setup
+  succeeded; its syscall failure branch was source-reviewed only.
+
+  Ingress took 0.47 s and peaked at 75,186,176 B RSS. A complete small
+  spool wrote 5,242,880 logical B; the final release case read
+  5,242,880 verified record B with zero reloads. Darwin process-wide
+  block operation counters reported 0 input and 0 output; they do not
+  resolve spool I/O or allocation. Sampled available headroom stayed
+  at or above 11,348,475,904 B with normal pressure and no swap-used
+  or swapout growth. Probe SHA-256:
+  `1e5116b02c082f057dadb6bce3bbf50c946391ba606f9b4a982609248f0a34b9`;
+  standalone C++ archive SHA-256:
+  `358aaa6773b43dd6fca3ba0d5bcfe4e09af518d971c5fdbccb8236575d9e58ae`.
+  Linked OpenFHE archive and `libomp` hashes and the build/ingress
+  measurements are in `target/openfhe-v1.6.1/continuation-custody-fault.log`.
 
   Second priority: retain whole-plan validation before admission but
   materialize only each phase's dense QKV table if sampled memory
@@ -770,18 +803,44 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   coefficients, so profile that stage before adding a new execution
   schedule. Neither change should relax validation or alter precision.
 
-  Before native startup, exercise fixed record lengths, stage set
-  differences and failure cleanup with small mock records. In the
-  separately authorized one-thread generated run, report registry
+  For the separately authorized generated run, reuse the pinned
+  binary without rebuilding. Keep the full 43-bit, 53 Q / 20 P
+  ring-131,072 geometry, sparse generated fixture (seed 1043), two
+  Q heads / one KV head, 896 input channels and 128-wide O/MLP.
+  Request one evaluator thread with `--evaluator-threads 1 --timeout 1800`
+  and no `--checkpoint`; reserve 35 minutes including preflight and
+  cleanup. At an assumed 100–500 MB/s, logical spool traffic alone
+  implies about 28–138 s, excluding hashing and key materialization;
+  single-thread arithmetic duration remains unmeasured for this leg.
+
+  Using the common peak ciphertext and scratch allowances in every
+  stage and crediting only the live-key count, estimated aggregate
+  process RSS is 6.87/5.09/5.80/6.52/6.52 GiB for RMSNorm/QKV/repack/
+  attention-O/MLP respectively (25% margin included). Key streaming
+  into the spool quotes 2.17 GiB process RSS with the same public
+  payload allowance and margin. Allocator retention can erase the
+  savings in sampled RSS after retirement; plan against 6.87 GiB
+  across evaluation until measured and charge the 64 MiB cache
+  separately. At the unchanged launch floor, that leaves 698,351,616 B
+  beyond the estimate, cache and 1 GiB ongoing reserve; the last small
+  control's minimum sample was 2,129,414,670 B above the launch floor
+  and is not a fresh admission sample.
+
+  Report registry
   counts and sampled RSS immediately before retirement, after retirement
   and after import for each stage, plus I/O counts and times. Check that
   weak references to erased evaluation-key objects have expired; an
   empty registry alone does not prove deallocation. QKV must
   run with just two rotation keys and no relin; final reply requires
   empty registries, retired scratch and only terminal decryption.
-  Require parity across all three 4+2 phases and all 12,288 terminal
-  slots at the original `5e-5` tolerance, including padding, with
-  the same level and scale checks. Keep launch headroom 9,219,061,234 B,
+  Require independent float64 causal softmax, exact RMSNorm and SiLU
+  oracle parity for `(rows, prefix) = (4,4), (1,5), (1,6)`: 4,096 slots
+  per phase (512/128/128 active and 3,584/3,968/3,968 padding), maximum
+  absolute error `5e-5` per phase. Check tower sequence
+  53→44→42→20→19→10→9→4→2, including the attention V input at 23,
+  and the existing level, scale and ciphertext-format checks. Require
+  both roles to exit zero and scratch and children to retire before
+  crediting parity. Keep launch headroom 9,219,061,234 B,
   ongoing reserve 1 GiB, sampled aggregate RSS cap 8 GiB, normal
   pressure and zero swap growth. A pressure refusal or keys remaining
   live beyond their stage fails the control; do not repeat the old
