@@ -221,6 +221,61 @@ fn historical_qwen_wide_shape_comparator_refuses_capacity() {
 }
 
 #[test]
+fn compact_qwen_pending_publisher_refuses_on_live_source_ledger() {
+    use crate::replicated_decoder::program::source_entry::ingress::seal_resize_probe::{self, Point};
+    use crate::replicated_decoder::source::Publisher;
+
+    // Production prepare entry and operands, with only a passive ledger probe.
+    // No backing is started and no checkpoint bytes enter this request.
+    let experiment = effective_experiment();
+    let directories = snapshot_directory::OwnedSnapshotDirectory::factories_for_tests();
+    let probe = seal_resize_probe::arm_first_collect_layout();
+    let result = Publisher::prepare_compact_source_request(
+        &experiment, CONFIG, 4, 2, [2; 32], [3; 32],
+    );
+    assert!(matches!(result, Err(ref error) if error == "PUMA truncation rejected: Bounds"));
+    assert_eq!(snapshot_directory::OwnedSnapshotDirectory::factories_for_tests(), directories);
+    let trace = probe.trace();
+    assert!(!trace.overflow);
+    let [Some(census), Some(before_manifest), Some(after_manifest), Some(before_collection),
+        Some(after_collection), Some(before_peak), Some(after_peak), Some(before_build),
+        Some(refused)] = &trace.events[..trace.len] else {
+        panic!("expected census followed by constructor work refusal, before build");
+    };
+    assert_eq!(
+        [census.point, before_manifest.point, after_manifest.point, before_collection.point,
+            after_collection.point, before_peak.point, after_peak.point, before_build.point,
+            refused.point],
+        [Point::BeforeDebit, Point::BeforeManifest, Point::AfterManifest, Point::BeforeCollection,
+            Point::AfterCollection, Point::BeforePeak, Point::AfterPeak, Point::BeforeDebit,
+            Point::DebitRefused],
+    );
+    assert_eq!(census.visits, 118_027_852);
+    assert_eq!(after_peak.ledger.0.checked_sub(census.ledger.0), Some(census.visits));
+    assert_eq!(before_build.ledger, after_peak.ledger);
+    assert!(before_build.requested <= MAX_PROGRAM_BYTES);
+    assert_eq!(refused.requested, before_build.requested);
+    assert_eq!(refused.payload, before_build.payload);
+    assert_eq!(refused.charged, before_build.charged);
+    assert_eq!(refused.used, before_build.used);
+    assert_eq!(refused.ledger, (before_build.ledger.0, before_build.ledger.1, true));
+    let remaining = before_build.ledger.1.checked_sub(before_build.ledger.0).unwrap();
+    let vocabulary_square = 256 * (151_936u64 + 1).pow(2);
+    assert!(before_build.ledger.1 < source_policy::SOURCE_WORK);
+    assert!(vocabulary_square > remaining);
+    assert!(before_build.visits > vocabulary_square);
+    assert_eq!(refused.visits, before_build.visits);
+    assert!(trace.collect_layout.is_none());
+    eprintln!(
+        "Qwen 4+2 live compact prepare: requested_bytes={} cap_bytes={} \
+        constructor_work={} ledger_limit={} remaining_work={} vocabulary_square={} \
+        first_refusal=DebitRefused",
+        before_build.requested, MAX_PROGRAM_BYTES, before_build.visits, before_build.ledger.1,
+        remaining, vocabulary_square,
+    );
+}
+
+#[test]
 fn legacy_compact_qwen_24_layer_dense_constructor_operands_reveal_unforced_work_gate() {
     use crate::original_source::authenticated_entry_witness::{Event, Scope};
     use crate::replicated_decoder::program::source_entry::ingress::{
