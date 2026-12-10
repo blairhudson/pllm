@@ -6,7 +6,7 @@ use crate::fss_decoder::{
     program::Code,
     runtime::tests::dense_fixture,
     source::TensorImport,
-    Capacity, OnlineSchedule, WeightDtype,
+    Capacity, OnlineSchedule, RotaryCoefficients, WeightDtype,
 };
 
 const SPARSE: i64 = 18_000_000;
@@ -180,6 +180,7 @@ fn scan_imported_candidate(
         return Err(Binding);
     }
     let source_disk_bytes = quote.0.source_disk_bytes();
+    let source_reservation_bytes = quote.0.source.reservation_bytes();
     // No additional descriptor or semantic plan lives through the scan.
     drop(imported.plan);
     let scan = quote.scan(binding).map_err(Scan)?;
@@ -194,6 +195,7 @@ fn scan_imported_candidate(
         binding,
         input_digest: imported.input_digest,
         source_disk_bytes,
+        source_reservation_bytes,
         phases: ownership.phases,
         resources,
         records: scan.primitive_requests_per_party(),
@@ -223,6 +225,7 @@ struct ImportedCandidatePrice {
     binding: QuoteBinding,
     input_digest: [u8; 32],
     source_disk_bytes: u64,
+    source_reservation_bytes: usize,
     phases: crate::fss_decoder::sdk::SourcePhaseAdmission,
     resources: crate::fss_decoder::program::Resources,
     records: usize,
@@ -291,21 +294,61 @@ fn exact_energy_sealed_source_quote_terminal() {
         assert_eq!(shape, [2, 2]);
         builder.append_rotary(&name, 0, &cosine, &sine).unwrap();
     }
+    let source_digest = source.digest();
+    drop(source);
     let price = scan_imported_candidate(builder).unwrap();
-    assert_eq!(price.binding.source, source.digest());
+    assert!(!std::mem::needs_drop::<ImportedCandidatePrice>());
+    assert_eq!(price.binding.source, source_digest);
     assert_eq!(price.binding.layout, (1, 2, 2, 3));
     assert_ne!(price.input_digest, [0; 32]);
     assert_eq!(price.source_disk_bytes, 1_088);
     assert!(price.phases.ingestion_peak_bound <= MAX_ALLOCATION_BYTES);
     assert!(price.phases.compile_prepare_peak_bound <= MAX_ALLOCATION_BYTES);
-    assert_eq!(price.resources.work, 87_450_958);
+    let (semantic, direct_source) = file_source(false, SourceCase::NonzeroBody);
+    // Both paths use TensorImport and the same rotary payload constructor.
+    // SourceBuilder reserves exactly the admitted lengths; direct collect/push
+    // may retain spare slots. Count those two backings independently of work.
+    let tensor_slack = (direct_source.tensors.capacity() - direct_source.tensors.len())
+        * std::mem::size_of::<Tensor>();
+    let rotary_slack = (direct_source.rotary.capacity() - direct_source.rotary.len())
+        * std::mem::size_of::<RotaryCoefficients>();
+    let extra_source_bytes = tensor_slack + rotary_slack;
+    assert_eq!(
+        direct_source.reservation_bytes(),
+        price.source_reservation_bytes + extra_source_bytes
+    );
+    let direct = CandidateQuote::compile(&semantic, direct_source).unwrap();
+    assert_eq!(QuoteBinding::of(&direct.0), price.binding);
+    let direct_resources = direct.0.resources();
+    drop(semantic);
+    let direct_scan = direct.scan(price.binding).unwrap();
+    // Phase bounds above cover importer ownership separately. Schedule
+    // bootstrap charges three copies of Program metadata (which includes
+    // Source), while transport aggregates three metadata owners at its peak.
+    let extra_owner_charge = 3 * extra_source_bytes;
+    assert_eq!(
+        direct_resources.metadata_bytes,
+        price.resources.metadata_bytes + extra_source_bytes
+    );
+    assert_eq!(
+        direct_resources.work,
+        price.resources.work + extra_owner_charge
+    );
+    assert_eq!(
+        direct_resources.public_copy_bytes,
+        price.resources.public_copy_bytes + extra_owner_charge
+    );
     assert_eq!((price.records, price.frames), (4_037, 951));
     assert_eq!(
         (price.largest_packet, price.cumulative_packets),
         (43_256, 3_975_644)
     );
     assert_eq!(price.guard_disk_bytes, 270_336);
-    assert_eq!(price.peak_bytes, 25_636_570);
+    assert_eq!(direct_scan.combined_reservation_bytes(), 25_636_570);
+    assert_eq!(
+        direct_scan.combined_reservation_bytes(),
+        price.peak_bytes + extra_owner_charge
+    );
     assert_eq!(
         (price.native_batch_bytes, price.python_batch_bytes),
         (2_123_888, 11_014_144)
@@ -313,6 +356,11 @@ fn exact_energy_sealed_source_quote_terminal() {
     assert_eq!(
         (price.native_receive_bytes, price.python_receive_bytes),
         (101_912, 655_360)
+    );
+    println!(
+        "generated sealed-source quote: tensor_slack={tensor_slack} rotary_slack={rotary_slack} \
+         direct_work={} sealed_work={} sealed_peak={} records={} frames={}",
+        direct_resources.work, price.resources.work, price.peak_bytes, price.records, price.frames
     );
 }
 

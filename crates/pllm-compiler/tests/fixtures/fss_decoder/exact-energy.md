@@ -420,7 +420,42 @@ Pressure stayed normal and swapouts stayed at 92,303,281. Scratch was empty,
 and detached checkout, disposable Cargo target and scratch were removed.
 Evidence: `target/fusefss-3d1a3fd3.fPY91rq9/validation.log`.
 
-Next **generated sealed-source terminal** command, with `CARGO_TARGET_DIR` and `TMPDIR`
+Frozen `0fdcd9ac` sealed-source validation **failed** (exit 101, one test,
+0.23 s after an 89 s clean build). Incomplete seal refusal, source digest
+and layout, phase bounds, and internal compiler/scan kernel and record
+agreement passed before the work assertion: 87,449,614 sealed vs.
+87,450,958 direct. Later packet, frame, guard and window assertions did not
+run. Pressure stayed normal, swapouts stayed at 92,303,281, and disposable
+paths were removed. Evidence:
+`target/fusefss-0fdcd9ac.udNNP6DH/validation.log`.
+
+The difference is retained owner capacity. Both paths use `TensorImport`
+for tensor payloads and `RotaryCoefficients::from_f32` for the two rotary
+payloads. `SourceBuilder::from_preflight` reserves exact inventory lengths;
+the direct fixture grows its descriptor vectors with `collect` and `push`.
+On the frozen arm64 toolchain:
+
+| Retained descriptor backing | Direct slots | Sealed slots | Extra direct bytes |
+| --- | ---: | ---: | ---: |
+| Tensor (96 B: name, shape, resident-code vector, range, optional file handle) | 16 | 14 | 192 |
+| Rotary (128 B: operation, theta/dimensions, two code vectors, IEEE digest) | 4 | 2 | 256 |
+| **Total** | | | **448** |
+
+Tensor inventory is one embedding, three RMS gammas, seven projection
+weights and three biases; the tied head adds no tensor. Both paths charge
+the same populated names, shapes, values/file owners and rotary payloads.
+`Source` charges vector capacity in resident bytes, so Program metadata
+differs by 448 B. `Quote::bootstrap` charges three metadata owners to
+schedule work and three source reservations to public-copy bytes; all
+kernel/cache charges use the same bound graph and source contents. The work
+delta is therefore `3 * (192 + 256) = 1,344`. Transport `aggregate_base`
+also charges three metadata owners, deriving a sealed peak of
+`25,636,570 - 1,344 = 25,635,226` B. This is schedule-owner accounting;
+`SourcePhaseAdmission` separately bounds ingestion/compile ownership in
+bytes. Neither path's schedule work measures IEEE decode, digest or seal
+work. No producer debit changes.
+
+Next **corrected generated sealed-source terminal** command, with `CARGO_TARGET_DIR` and `TMPDIR`
 pointed at fresh disposable paths after the native slot is free:
 
 ```sh
@@ -431,11 +466,12 @@ RUST_MIN_STACK=8388608 /usr/bin/timeout 600s cargo +1.85.1 test --locked --offli
 This packet exercises `SourceBuilder::append`, `append_rotary`, consuming
 `seal_source`, and the existing `compile_ownership` gate before deliberately
 entering the test-only candidate compile/scan. It rejects incomplete input
-at seal and asserts parity with the recorded program and transport price.
-The terminal returns scalar prices and digests, not the program, transport
-admission, or an executable SDK descriptor. It requires a separate native
-validation slot. Before freeze, 19 generated reference cases, one tape
-pricing regression, Rust formatting, and scoped diff checks passed. Disk
+at seal, compares the direct and sealed plan/source/profile bindings, and
+derives the permitted work, copy and peak differences from the direct
+fixture's spare descriptor slots. It retains the packet/frame/guard/window
+assertions. The terminal returns scalar prices and digests, without a
+program, transport admission, or executable SDK descriptor. Corrected
+native validation requires a separate slot. Disk
 numbers above are the Decoder v2
 external-AAD formula from `MaterialTape.price` applied to actual scan counts,
 plus two guards, three source owners and the free-space reserve. The native
