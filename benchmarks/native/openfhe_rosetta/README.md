@@ -972,6 +972,54 @@ allocation, and role and backing retirement. Compare positive wall
 against **112.97 s** and oracle time against **82.635 s** from the
 existing positive arm. No arm opens a phase or publishes ciphertext.
 
+Native result at exact `c0bbce43a8e1d21fe47ef770bc5a1bed8a01d9c7`: CMake
+3.31.10 / AppleClang 21 serial Release builds took 12.372 s (OpenFHE
+probe) and 0.735 s (CRT). Rust 1.85.1 locked offline `-j1` Release
+build took 45.441 s. Each arm ran once.
+
+| Measurement | Positive | Malformed CRT | Late CRC | Late KSK |
+| --- | ---: | ---: | ---: | ---: |
+| Wall | 42.806 s | 10.195 s | 13.006 s | 42.560 s |
+| Overlapped rotation staging | 1.627 s | — | — | 1.660 s |
+| Rotation evaluator | 6.999 s | — | — | 6.847 s |
+| CRT including handoff and I/O | 3.047 s | 0.003 s | 2.879 s | 2.913 s |
+| Endpoint schoolbook including reads | 8.952 s | — | — | 8.803 s |
+| Rotation backing unlink | 0.009 s | — | — | 0.004 s |
+| KSK issuance/staging | 14.676 s | — | — | 14.982 s |
+| Owner retirement | 0.007 s | — | — | 0.006 s |
+| KSK verification | 5.414 s | — | — | 5.561 s |
+| Peak sampled Darwin group RSS | 1,221,574,656 B | 1,218,543,616 B | 1,218,101,248 B | 1,218,641,920 B |
+| Peak sampled CRT-only RSS | 2,408,448 B | Too brief to sample | 2,408,448 B | 2,408,448 B |
+| Peak fixture allocation | 680,042,496 B | 680,173,568 B | 687,644,672 B | 677,814,272 B |
+| Rotation backing allocation | 344,457,216 B | 344,588,288 B | 352,059,392 B | 342,228,992 B |
+| KSK backing allocation | 83,959,808 B | — | — | 84,910,080 B |
+
+The positive arm authenticated 10,440 rotation rows and matched all
+4,096 accumulator, 2,049 extraction and 1,306 Q25 return words. Both
+schoolbook checks passed. Wall time fell from 112.97 s to **42.806 s**
+(2.64× faster); independent rotation verification fell from 82.635 s
+to **11.999 s**. Rotation and CRT each read 342,097,920 B from the
+same backing; endpoint checks read 524,288 B. Positive and late KSK
+each used an 85,000 B CRT request and 114,696 B internal transcript.
+The positive KSK path issued 13,888 rows: 145,157,383 B client pipe
+traffic, 79,356,032 B read from packed backing, and 499,968 B in
+ordinal/tag payload.
+
+Malformed geometry and CRC corruption at row 10,439 each refused with
+empty CRT stdout and no KSK issuance. Final consumed KSK ordinal
+444,233 refused after 13,860 of 13,861 issued rows authenticated.
+All three fault arms exited 1 with empty public stdout. No arm opened
+a phase or published ciphertext. No sampled overlap of rotation
+and KSK backings or of evaluator and comparator. Fixture allocation
+was measured; file-cache residency was not.
+
+Pre-arm free plus inactive memory exceeded 12.4 GB and free disk
+exceeded 35.6 GB. Pressure stayed normal, swapouts stayed at
+92,303,281, all processes and fixtures retired, and all 355 installed
+OpenFHE pins matched. Build retirement, detached checkout removal,
+and pin recheck took 0.450 s.
+Logs: `target/rosetta-crt-composed-native.50fo0gqw/`.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS
