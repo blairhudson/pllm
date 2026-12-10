@@ -65,6 +65,13 @@ def _divide(seal, native, context, ciphertext, divisor, header, path):
     return _load_words(seal, context, ciphertext, scaled, moduli, header, path)
 
 
+def _embed_coefficient(seal, native, context, template, coefficient, header, path):
+    words, moduli = _words(context, template, header)
+    lwe = native.coefficient_repacking_extract(words, moduli, coefficient)
+    words = native.coefficient_repacking_embed(lwe, moduli)
+    return _load_words(seal, context, template, words, moduli, header, path)
+
+
 def pack_lwes(seal, native, context, evaluator, encryptor, keys, ciphertexts, positions, header, path):
     """Sample-extract arbitrary RLWE coefficients and pack their LWE messages.
 
@@ -76,16 +83,93 @@ def pack_lwes(seal, native, context, evaluator, encryptor, keys, ciphertexts, po
            or not 0 <= owner < len(ciphertexts) or not 0 <= coefficient < DEGREE
            for owner, coefficient in positions):
         raise ValueError("invalid LWE extraction address")
-    embedded = []
-    for owner, coefficient in positions:
-        template = ciphertexts[owner]
-        words, moduli = _words(context, template, header)
-        lwe = native.coefficient_repacking_extract(words, moduli, coefficient)
-        words = native.coefficient_repacking_embed(lwe, moduli)
-        embedded.append(_load_words(seal, context, template, words, moduli, header, path))
+    embedded = [
+        _embed_coefficient(seal, native, context, ciphertexts[owner], coefficient, header, path)
+        for owner, coefficient in positions
+    ]
     out, _, operations = interleave(seal, native, context, evaluator, encryptor, keys,
         embedded, DEGREE, header, path, source_offset=0)
     return out, [(0, i) for i in range(len(positions))], operations
+
+
+class _Repacking:
+    def __init__(self, seal, native, context, evaluator, keys, header, path):
+        self.seal = seal
+        self.native = native
+        self.context = context
+        self.evaluator = evaluator
+        self.keys = keys
+        self.header = header
+        self.path = path
+
+    def shift(self, x, exponent):
+        exponent %= 2 * DEGREE
+        negative = exponent >= DEGREE
+        exponent %= DEGREE
+        out = self.seal.Ciphertext()
+        self.evaluator.multiply_plain(x, self.seal.Plaintext("1" + (f"x^{exponent}" if exponent else "")), out)
+        # Negate in the ciphertext ring. Multiplying by plaintext t-1 is also
+        # congruent to -1 after decryption, but unnecessarily amplifies noise.
+        if negative:
+            self.evaluator.negate_inplace(out)
+        return out
+
+    def auto(self, x, element):
+        out = self.seal.Ciphertext()
+        self.evaluator.apply_galois(x, element, self.keys, out)
+        return out
+
+    def combine(self, x, y, subtract=False):
+        out = self.seal.Ciphertext()
+        (self.evaluator.sub if subtract else self.evaluator.add)(x, y, out)
+        return out
+
+    def trace(self, x, stride, padded):
+        x = _divide(self.seal, self.native, self.context, x, stride, self.header, self.path)
+        h = padded
+        while h < stride:
+            x = self.combine(x, self.auto(x, DEGREE // h + 1))
+            h *= 2
+        return x
+
+    def pair(self, values, j, h, *, retire=False):
+        left, right = values[j], values[j + h]
+        if retire:
+            values[j] = values[j + h] = None
+        shifted = self.shift(right, h)
+        del right
+        total = self.combine(left, shifted)
+        diff = self.combine(left, shifted, True)
+        del left
+        diff = self.auto(diff, DEGREE // h + 1)
+        return self.combine(total, diff)
+
+
+def pack_lwes_owned(seal, native, context, evaluator, keys, *, count, take_product, coefficient, header, path):
+    """Pack a power-of-two set of one-use products from increasing lane indices.
+
+    The producer transfers ownership when called. The receiver retains only the
+    traced frontier and the active lane/pair. Output is returned only after all
+    products and reduction levels succeed.
+    """
+    padded, _, operations = geometry(DEGREE, count)
+    if (padded != count or count < 2 or not callable(take_product)
+            or type(coefficient) is not int or not 0 <= coefficient < DEGREE):
+        raise ValueError("invalid owned LWE extraction geometry")
+    repacking = _Repacking(seal, native, context, evaluator, keys, header, path)
+    values = []
+    for lane in range(count):
+        values.append(repacking.trace(
+            _embed_coefficient(seal, native, context, take_product(lane), coefficient, header, path),
+            DEGREE, padded,
+        ))
+    h = padded // 2
+    while h:
+        for j in range(h):
+            values[j] = repacking.pair(values, j, h, retire=True)
+        del values[h:]
+        h //= 2
+    return values[0], [(0, i) for i in range(count)], operations
 
 
 def interleave(seal, native, context, evaluator, encryptor, keys, ciphertexts, stride, header, path, *, source_offset=None):
@@ -102,47 +186,21 @@ def interleave(seal, native, context, evaluator, encryptor, keys, ciphertexts, s
     if not elements:
         return ciphertexts[0], lambda owner, coefficient: coefficient, operations
 
-    def shift(x, exponent):
-        exponent %= 2 * DEGREE
-        negative = exponent >= DEGREE
-        exponent %= DEGREE
-        out = seal.Ciphertext()
-        evaluator.multiply_plain(x, seal.Plaintext("1" + (f"x^{exponent}" if exponent else "")), out)
-        # Negate in the ciphertext ring. Multiplying by plaintext t-1 is also
-        # congruent to -1 after decryption, but unnecessarily amplifies noise.
-        if negative:
-            evaluator.negate_inplace(out)
-        return out
-
-    def auto(x, element):
-        out = seal.Ciphertext()
-        evaluator.apply_galois(x, element, keys, out)
-        return out
-
-    def combine(x, y, subtract=False):
-        out = seal.Ciphertext()
-        (evaluator.sub if subtract else evaluator.add)(x, y, out)
-        return out
-
+    repacking = _Repacking(seal, native, context, evaluator, keys, header, path)
     values = []
     for index in range(padded):
         if index < count:
-            x = shift(ciphertexts[index], -offset) if offset else ciphertexts[index]
+            x = repacking.shift(ciphertexts[index], -offset) if offset else ciphertexts[index]
         else:
             x = seal.Ciphertext()
             encryptor.encrypt_zero(x)
-        x = _divide(seal, native, context, x, stride, header, path)
-        h = padded
-        while h < stride:
-            x = combine(x, auto(x, DEGREE // h + 1))
-            h *= 2
-        values.append(x)
+        values.append(repacking.trace(x, stride, padded))
+        del x
     h = padded // 2
     while h:
         next_values = []
         for j in range(h):
-            y = shift(values[j + h], h)
-            next_values.append(combine(combine(values[j], y), auto(combine(values[j], y, True), DEGREE // h + 1)))
+            next_values.append(repacking.pair(values, j, h))
         values = next_values
         h //= 2
     return values[0], lambda owner, coefficient: coefficient - offset + owner, operations

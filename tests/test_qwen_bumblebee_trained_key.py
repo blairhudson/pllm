@@ -215,49 +215,44 @@ def test_generated_reduction_retirement_preserves_tree(monkeypatch, channels):
     def divide(_seal, _native, _context, x, stride, _header, _path):
         return make("divide", x, stride)
 
+    def embed(_seal, _native, _context, x, coefficient, _header, _path):
+        return make("embed", x, coefficient)
+
     monkeypatch.setattr(packing, "_divide", divide)
+    monkeypatch.setattr(packing, "_embed_coefficient", embed)
 
     def current():
         query = make("query")
         products = [make("dot", query, lane) for lane in range(channels)]
-        embedded = [make("embed", x) for x in products]
-        out, _, count = packing.interleave(
-            Seal, None, None, Evaluator, None, None, embedded, packing.DEGREE, None, None,
-            source_offset=0,
+        out, addresses, count = packing.pack_lwes(
+            Seal, None, None, Evaluator, None, None, products,
+            [(lane, 895) for lane in range(channels)], None, None,
         )
+        assert addresses == [(0, lane) for lane in range(channels)]
         assert operations["galois"] == count
         return out.expression
 
     def proposed():
         query = make("query")
-        frontier = []
-        for lane in range(channels):
-            x = make("dot", query, lane)
-            x = make("embed", x)
-            x = divide(None, None, None, x, packing.DEGREE, None, None)
-            h = channels
-            while h < packing.DEGREE:
-                x = make("add", x, make("galois", x, packing.DEGREE // h + 1))
-                h *= 2
-            frontier.append(x)
-        del query, x
+        calls = []
 
-        h = channels // 2
-        while h:
-            for lane in range(h):
-                left, right = frontier[lane], frontier[lane + h]
-                frontier[lane] = frontier[lane + h] = None
-                shifted = make("shift", right, f"1x^{h}")
-                del right
-                total = make("add", left, shifted)
-                diff = make("sub", left, shifted)
-                del left, shifted
-                diff = make("galois", diff, packing.DEGREE // h + 1)
-                frontier[lane] = make("add", total, diff)
-                del total, diff
-            del frontier[h:]
-            h //= 2
-        return frontier[0].expression
+        def take(lane):
+            nonlocal query
+            assert lane == len(calls)
+            calls.append(lane)
+            product = make("dot", query, lane)
+            if lane == channels - 1:
+                query = None
+            return product
+
+        out, addresses, count = packing.pack_lwes_owned(
+            Seal, None, None, Evaluator, None, count=channels, take_product=take,
+            coefficient=895, header=None, path=None,
+        )
+        assert calls == list(range(channels))
+        assert addresses == [(0, lane) for lane in range(channels)]
+        assert operations["galois"] == count
+        return out.expression
 
     expected = current()
     assert peak == 3 * channels + channels // 2 + 4
@@ -267,8 +262,89 @@ def test_generated_reduction_retirement_preserves_tree(monkeypatch, channels):
     peak = 0
     assert proposed() == expected
     assert operations == expected_ops
-    assert peak == channels + 3
+    assert peak == channels + 2
     assert not live
+
+
+@pytest.mark.parametrize(("count", "coefficient"), [(1, 0), (3, 0), (2, -1), (2, True), (2, 4096)])
+def test_owned_repacking_rejects_geometry_before_taking_products(count, coefficient):
+    def take(_index):
+        pytest.fail("invalid geometry requested a product")
+
+    with pytest.raises(ValueError, match="invalid owned LWE"):
+        trained.coefficient.packing.pack_lwes_owned(
+            None, None, None, None, None, count=count, take_product=take,
+            coefficient=coefficient, header=None, path=None,
+        )
+
+
+def test_owned_repacking_stops_after_leaf_failure(monkeypatch):
+    packing = trained.coefficient.packing
+    calls = []
+
+    def take(index):
+        calls.append(index)
+        return object()
+
+    def fail_embed(*_args):
+        raise ValueError("invalid coefficient representation")
+
+    monkeypatch.setattr(packing, "_embed_coefficient", fail_embed)
+    with pytest.raises(ValueError, match="invalid coefficient representation"):
+        packing.pack_lwes_owned(
+            None, None, None, None, None, count=4, take_product=take,
+            coefficient=0, header=None, path=None,
+        )
+    assert calls == [0]
+
+
+def test_existing_embedding_interleave_keeps_padding_and_default_offset(monkeypatch):
+    packing = trained.coefficient.packing
+    calls = []
+
+    class Seal:
+        Ciphertext = object
+        Plaintext = str
+
+    class Evaluator:
+        def multiply_plain(self, _x, polynomial, _out):
+            calls.append(polynomial)
+
+        def negate_inplace(self, _x):
+            calls.append("negate")
+
+        def apply_galois(self, _x, element, _keys, _out):
+            calls.append(element)
+
+        def add(self, _x, _y, _out):
+            pass
+
+        sub = add
+
+    class Encryptor:
+        def encrypt_zero(self, _out):
+            calls.append("pad")
+
+    def divide(_seal, _native, _context, x, stride, _header, _path):
+        calls.append(("divide", stride))
+        return x
+
+    monkeypatch.setattr(packing, "_divide", divide)
+    inputs = [object() for _ in range(3)]
+    result, position, operations = packing.interleave(
+        Seal, None, None, Evaluator(), Encryptor(), None, inputs, 8, None, None,
+    )
+    assert result not in inputs
+    assert [position(lane, 15) for lane in range(3)] == [8, 9, 10]
+    assert operations == 7
+    assert calls == (
+        ["1x^4089", "negate", ("divide", 8), 1025] * 3
+        + ["pad", ("divide", 8), 1025, "1x^2", 2049, "1x^2", 2049, "1x^1", 4097]
+    )
+    only, single_position, operations = packing.interleave(
+        Seal, None, None, None, None, None, inputs[:1], 8, None, None,
+    )
+    assert only is inputs[0] and single_position(0, 15) == 15 and operations == 0
 
 
 @pytest.mark.parametrize("mode", ["complete", "out_of_order", "incomplete"])
