@@ -239,6 +239,51 @@ def test_exact_continuation_private_inputs_survive_owned_prompt_preflight():
         preflight_response_inputs(parameters, {**owned, "fss_expected_ids": [17, False]})
 
 
+def test_supervised_response_passes_same_cutoff_to_client_transport(tmp_path, monkeypatch):
+    import time
+
+    from examples.papers.fusefss import qwen_checked_tensor_private_feedback
+    from pllm.metrics import BenchmarkTarget, Sampling, Scenario
+    from pllm.runtime import benchmark_cli, benchmark_memory, fss_transport, response_execution
+    from pllm.runtime.benchmark_response_target import execute_response
+    from pllm.runtime.client import ProtocolError
+    from pllm.runtime.fss_benchmark_audit import SNAPSHOT_PINS, active_exact_check, trained_resource_policy
+    from pllm.runtime.fss_client import FssClient
+
+    target = BenchmarkTarget.response(qwen_checked_tensor_private_feedback(),
+        scenario=Scenario.cold(max_output_tokens=2), backend="native", local_dispatch=True)
+    measurement = SimpleNamespace(
+        sampling=Sampling(processes=1, timeout_seconds=60, resource_policy=trained_resource_policy()),
+        inputs={"prompt": {"kind": "token_ids", "ids": [9707]}, "fss_expected_ids": [17, 23]},
+        directory=tmp_path, salt="fixture", details={}, admit=lambda _: None,
+        run=lambda execute: [execute(None)],
+    )
+    cutoff = time.monotonic() + 30
+    monkeypatch.setenv("_PLLM_BENCHMARK_WORK_DEADLINE", str(cutoff))
+    monkeypatch.setattr(response_execution, "preflight_token_source", lambda *a, **k: None)
+    monkeypatch.setattr(benchmark_memory, "execution_memory_admission", lambda *a, **k: {"admitted": True})
+    client = SimpleNamespace(role_connections={}, timeout=60, _declaration=None)
+    source = SimpleNamespace(snapshot_pins=SNAPSHOT_PINS)
+
+    def transport(experiment, source, ids, count, connections, timeout, attempt, **options):
+        assert (ids, count, timeout) == ((9707,), 2, 60)
+        assert set(options) == {"work_deadline", "completed_program"}
+        assert options["work_deadline"] == cutoff
+        raise ProtocolError("fixture expired before disclosure", 499)
+
+    def loopback(**options):
+        assert options["_work_deadline"] == cutoff
+        return FssClient._execute(client, source, (9707,), 2, lambda: False)
+
+    monkeypatch.setattr(benchmark_cli, "run_loopback_benchmark", loopback)
+    monkeypatch.setattr(fss_transport, "execute_request", transport)
+    with pytest.raises(ProtocolError, match="expired before disclosure"):
+        execute_response(target.to_spec()["parameters"], measurement)
+    assert active_exact_check.get() is None
+    assert "fss_exact_continuation" not in measurement.details
+    assert client._completed_program is None
+
+
 @pytest.mark.parametrize("selected,records", [
     ((2, 4), (10_986_674, 10_986_674)),
     ((1, 4), (10_986_674, 10_986_674)),

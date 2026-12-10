@@ -141,14 +141,17 @@ class FssClient(ProtectedClient):
         from .fss_benchmark_audit import active_exact_check
 
         exact = active_exact_check.get()
+        options = {}
         if exact is not None:
             exact.require_source(source, ids, count)
+            options["work_deadline"] = exact.work_deadline
         from .fss_transport import execute_request
         self._completed_program = None
         def completed(manifest):
             self._completed_program = manifest
         return execute_request(self._declaration, source, ids, count,
-                               self.role_connections, self.timeout, attempt, completed_program=completed)
+                               self.role_connections, self.timeout, attempt,
+                               completed_program=completed, **options)
 
     def _validate_result(self, result, source, ids, count):
         from .fss_transport import FssResult

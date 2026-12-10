@@ -460,7 +460,8 @@ def _finish_receipts(peers, boundary, failure, **receipt_options):
         raise
 
 
-def execute_request(experiment, source, ids, outputs, connections, timeout, attempt, *, completed_program=None):
+def execute_request(experiment, source, ids, outputs, connections, timeout, attempt, *,
+                    completed_program=None, work_deadline=None):
     """Return fixed-count token IDs after both complete one-use holder responses."""
     capacity = transport_capacity(source.contract)
     delivery = transport_material_delivery(source.contract)
@@ -477,6 +478,12 @@ def execute_request(experiment, source, ids, outputs, connections, timeout, atte
     # Validate origins/credentials before creating a native input-share owner.
     connections = dict(zip(ROLES, _connections(connections, roles=ROLES), strict=True))
     deadline = time.monotonic() + timeout
+    if work_deadline is not None:
+        if type(work_deadline) not in (int, float) or not math.isfinite(work_deadline):
+            raise ValueError("invalid FuseFSS benchmark work deadline")
+        # Same-host cutoff from the benchmark owner. Its separate teardown
+        # budget stays with that owner; providers only receive durations.
+        deadline = min(deadline, work_deadline)
     peers = native = manifests = frame = frames = raw = value = storage = payload = None
     reservation = reserve_incremental_memory(client_memory_bytes(capacity))
     with reservation:
@@ -499,6 +506,8 @@ def execute_request(experiment, source, ids, outputs, connections, timeout, atte
         try:
             if attempt():
                 raise ProtocolError("FuseFSS request cancelled", 499)
+            if work_deadline is not None and time.monotonic() >= deadline:
+                raise ProtocolError("FuseFSS request timed out", 499)
             boundary("client", "contract", "entered")
             contract = source.runtime_contract(experiment, len(ids), outputs)
             _check_contract_policy(_contract(contract), policy)
@@ -595,6 +604,8 @@ def execute_request(experiment, source, ids, outputs, connections, timeout, atte
                     peer_counts[key] += count
                 peers.counts[f"fss_storage.{role}.write_bytes"] = storage["encrypted_file_bytes_written"]
                 peers.counts[f"fss_storage.{role}.read_bytes"] = storage["encrypted_file_bytes_read"]
+            if work_deadline is not None:
+                peers.check()
             boundary("client", "reconstruct", "entered")
             selected = tuple(native.finish(*frames))
             if len(selected) != outputs:

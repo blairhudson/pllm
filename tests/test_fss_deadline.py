@@ -8,10 +8,11 @@ from types import SimpleNamespace
 import pytest
 
 from pllm.runtime import fss_protocol as p, fss_transport as client, fss_worker as worker
+from pllm.runtime.client import ProtocolError
 from test_fss_worker import (
     Frozen, ORIGINS, callback_metadata, client_key, cluster, configuration, contract, double, key,
 )
-from test_fss_http_lifecycle import client_route
+from test_fss_http_lifecycle import client_route, retired
 
 
 @pytest.fixture
@@ -63,6 +64,63 @@ async def test_client_budget_covers_setup_and_imports_longer_than_300_seconds(cl
     assert all(a.expires == 4600 and a.phase == "closed" for a in attempts)
     assert all(r["closed"] for r in cluster.double.storage_reservations)
     assert "input-0-after-dealer-retirement" in client_route.events
+
+
+@pytest.mark.parametrize("elapsed_before_request", [55, 60])
+def test_supervised_deadline_expires_before_peer_creation(
+        client_route, clock, monkeypatch, elapsed_before_request):
+    cutoff = clock.now + 60
+    clock.now += elapsed_before_request
+    original_contract = client_route.source.runtime_contract
+
+    def slow_contract(*args):
+        assert elapsed_before_request < 60
+        clock.now += 5
+        return original_contract(*args)
+
+    monkeypatch.setattr(client_route.source, "runtime_contract", slow_contract)
+    monkeypatch.setattr(client, "_Peers", lambda: pytest.fail("expired request created peers"))
+    with pytest.raises(ProtocolError, match="timed out") as caught:
+        client.execute_request(configuration(), client_route.source, [1, 2, 3], 3,
+            {role: (ORIGINS[role], client_key(role)) for role in p.ROLES},
+            60, client_route.attempt, work_deadline=cutoff)
+    assert caught.value.status_code == 499
+    assert not client_route.requests and not client_route.clients
+    assert all(r["closed"] for r in client_route.reservations)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cluster", [{"capacity": "decoder"}], indirect=True)
+async def test_supervised_deadline_after_admission_withholds_result_and_drains(
+        cluster, client_route, clock, monkeypatch):
+    cutoff = clock.now + 60
+    clock.now += 20  # Startup spent this time before the client was called.
+    original = client._finish_receipts
+
+    def receipts(*args, **kwargs):
+        result = original(*args, **kwargs)
+        clock.now = cutoff
+        return result
+
+    monkeypatch.setattr(client, "_finish_receipts", receipts)
+    completed = []
+    with pytest.raises(ProtocolError, match="cancelled") as caught:
+        await asyncio.wait_for(asyncio.to_thread(client.execute_request,
+            configuration("decoder"), client_route.source, [1, 2, 3], 3,
+            {role: (ORIGINS[role], client_key(role)) for role in p.ROLES},
+            60, client_route.attempt, work_deadline=cutoff, completed_program=completed.append), 5)
+    assert caught.value.status_code == 499
+    admissions = [p.unpack(raw, limit=p.ADMISSION_LIMIT) for _, action, raw in client_route.requests
+                  if action == "admit"]
+    assert len(admissions) == 3
+    assert all(set(value) == {"request", "epoch", "epochs", "rows", "outputs", "contract", "remaining_seconds"}
+               and value["remaining_seconds"] == 40 for value in admissions)
+    assert "native-final-reconstruction" not in client_route.events and not completed
+    assert all(c.closed for c in client_route.clients)
+    assert all(owner.closed and owner.io.closed for owner in client_route.peers)
+    assert all(r["closed"] for r in client_route.reservations)
+    await retired(cluster)
+    assert all(r["closed"] for r in cluster.double.storage_reservations + cluster.double.reservations)
 
 
 @pytest.mark.asyncio

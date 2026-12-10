@@ -290,7 +290,7 @@ def execute_response(p, m):
         if deadline <= now:
             raise TargetUnavailable("timeout", status="timeout")
         exact_options = {"_work_deadline": deadline, "_local_graceful_stop": True}
-        exact = ExactContinuation(inputs["fss_expected_ids"])
+        exact = ExactContinuation(inputs["fss_expected_ids"], work_deadline=deadline)
     prompt = inputs[field]
     budget = p["model"]["experiment"].get("budget")
     try:

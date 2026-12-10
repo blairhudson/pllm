@@ -68,8 +68,9 @@ def admit_exact_ids(parameters, experiment, prompt, expected):
 
 
 class ExactContinuation:
-    def __init__(self, expected):
+    def __init__(self, expected, *, work_deadline=None):
         self.expected = expected
+        self.work_deadline = work_deadline
         self.passed = False
 
     def require_source(self, source, ids, count):
