@@ -587,6 +587,40 @@ binding, read-only backing, exact oracle and pre-evaluation client
 retirement. The positive mock oracle took 5.98 s using zero rows.
 That does not measure genuine sampling or native evaluation.
 
+Native evidence for exact `fb120e6e`: serial CMake 3.31.10 configure
+and Release build took 0.25 s / 53.81 MiB and 12.01 s / 1,287.34 MiB.
+Rust 1.85.1 Release (`--locked --offline -j1`) took 43.87 s /
+870.38 MiB. RSS is sampled Darwin process-group RSS.
+
+| Phase | Positive | Late row |
+| --- | ---: | ---: |
+| Total wall time | 13.94 s | 1.97 s |
+| Setup and forward export | 1.953 s | 1.686 s |
+| Native `RGSWEncrypt` | 0.032 s | 0.032 s |
+| Backing hash/write | 0.005 s | 0.005 s |
+| Overlapped staging | 0.043 s | 0.040 s |
+| Client retirement | 0.008 s | 0.006 s |
+| Native evaluator | 0.426 s | 0.176 s |
+| Independent oracle | 11.411 s | skipped |
+| Fixture cleanup | 0.006 s | 0.004 s |
+| Peak sampled group RSS | 1,163.25 MiB | 1,162.67 MiB |
+
+The positive arm authenticated all 256 rows and matched 4,096
+accumulator coefficients and 2,049 extraction words, including the
+independent early/late schoolbook checks. The late arm fetched the
+final row but refused ordinal 255 after 255 authenticated reads; exit
+1, empty stdout. Neither arm returned a terminal ciphertext or opened
+a phase.
+
+Both arms measured 10,622 B export, 8,421,384 B client pipe and
+8,192 B row tags. Each fetched 8,388,608 B from a backing of the same
+logical and allocated size. Forward bundle: 335,576,068 B logical /
+335,585,280 B allocated. Peak sampled total fixture allocation was
+343,973,888 B per arm. All roles retired; builds and detached checkout
+were removed in 0.93 s including rehash. All 355 OpenFHE install
+pins matched. Pressure stayed normal and swapouts stayed at
+92,303,281. Logs: `target/rosetta-batch-native.5c_flymm/`.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS
