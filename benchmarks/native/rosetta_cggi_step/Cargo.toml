@@ -1,0 +1,11 @@
+[package]
+name = "pllm-rosetta-cggi-step"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+pllm-core = { path = "../../../crates/pllm-core" }
+
+[workspace]
