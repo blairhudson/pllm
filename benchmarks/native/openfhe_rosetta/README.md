@@ -621,7 +621,7 @@ were removed in 0.93 s including rehash. All 355 OpenFHE install
 pins matched. Pressure stayed normal and swapouts stayed at
 92,303,281. Logs: `target/rosetta-batch-native.5c_flymm/`.
 
-### Full-coordinate actual-key rotation: preflight refused
+### Full-coordinate actual-key rotation: estimated under cap
 
 The separate `--full-rotation-batch` mode extends the same rotation to
 all 1,305 Q25 mask lanes, including zero shifts. The original forward
@@ -661,39 +661,48 @@ before other activity (hold disk and cache estimates separately).
 No streaming credit is taken for eviction. Live group RSS for the
 full arm remains unmeasured; the 32-coordinate peak was 1,163.25 MiB.
 
-| Positive phase | Full-width estimate |
+| Positive phase | Full-width planning charge |
 | --- | ---: |
-| Setup and forward export | 1.95 s fixed |
-| Native `RGSWEncrypt` | 1.31 s, included in staging |
-| Backing hash/write | 0.20 s, included in staging |
-| Overlapped staging | 1.75 s |
-| Evaluator | 17.37 s |
-| Python transforms and observed oracle overhead | 156.40 s |
-| Two schoolbook checkpoints | 7.58 s fixed |
-| Total including measured base retirement/cleanup | **185.07 s** |
+| Setup, forward export, retirement and cleanup | 4.00 s fixed |
+| Overlapped staging (includes sampler and backing hash/write) | 2.63 s |
+| Evaluator | 26.06 s |
+| Python transforms, streamed decode and accumulator updates | 101.95 s |
+| Two schoolbook checkpoints | 11.00 s fixed |
+| Total | **145.64 s of 180 s (34.36 s margin)** |
 
-The estimate scales coordinate-dependent work by 1,305/32. A
-source-only Python probe (32 coordinates, dense canonical polynomials
-from `Random(891)`, `reference_step`, shifts `(191*i + 9) % 4096`)
-timed 2.893 s for transforms and 7.576 s for the two schoolbook
-checkpoints. Scaling the pure transform time in isolation would
-underprice the measured native packet: its whole 32-coordinate oracle
-took 11.411 s. The quote therefore scales the residual after the
-fixed schoolbook charge, retaining observed decode and run overhead.
-Full-size I/O, cache and cleanup may cost more. No full-size timing or
-allocation measurement was made. The same scaling of the shorter
-fault arm gives about 10.51 s (1.69 s setup, 1.63 s staging,
-7.18 s evaluator, 0.01 s retirement/cleanup, no oracle); the
-paired packet is gated by the positive arm.
+The former estimate was 185.07 s. The independent Python comparator
+now uses fixed bit reversal, stage twiddles and twists and transforms
+each coordinate's four pre-update digits once for both products.
+Both schoolbook checkpoints still use the original independent
+diagonal convolution.
 
-Both public CLI invocations below currently exit 1 before creating
-fixtures or launching binaries: the packet quote exceeds 180 s.
-Keep the 180 s / 3 GiB limits. Requalify the estimate before an
-explicit native START, then use the same pinned builds and preflight
-with these invocations, once each. Positive must match all 4,096/2,049
-words; the fault must name ordinal **10,439 after 10,439 authenticated
-reads** and exit 1 with empty stdout. Wrapper preflight refusal is
-not evidence of evaluator fault coverage.
+Dense Python calibration used the ordinary `batch_reference` reader
+over 8 MiB of public generated coefficients: `Random(891).randrange(Q)`
+for each word, two polynomials for the initial accumulator followed
+by 16 per coordinate, little-endian u64, shifts `(191*i + 9) % 4096`
+for 32 coordinates. Timing `reference_step` / `transformed_step`
+separately from the schoolbook calls gave 3.109 s transform/update and
+8.059 s schoolbook on the legacy comparator (`7d339f73`). Three
+optimized passes measured 1.706–1.884 s transform/update including
+streamed decode, and 7.795–8.343 s schoolbook. All four passes matched
+every accumulator and extraction byte (combined SHA-256
+`6a4a73db31529101d6451bea97dc7e2e39f7359bceb3aaeae85117391d8f820d`).
+The pinned public external product, signed-effect controls and sparse
+first-floor reference also passed.
+
+The new quote rounds the slowest optimized transform/update up to
+2.50 s per 32 coordinates and the two schoolbook checks up to 11 s
+total. It adds 50% to the measured native staging and evaluator
+slopes and uses 4 s for setup/retirement/cleanup. This is a planning
+estimate; full-size timing, group RSS and allocation remain unmeasured.
+The fault arm skips the oracle, so the positive arm governs admission.
+
+After a separate native START, use the same pinned builds, normal
+pressure, unchanged swapouts, disk/cache headroom above and the
+existing 180 s / 3 GiB limits. Stop if preflight refuses; otherwise
+run each arm once. Positive must match all 4,096/2,049 words; the
+fault must name ordinal **10,439 after 10,439 authenticated reads**
+and exit 1 with empty stdout.
 
 ```sh
 .venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
@@ -704,7 +713,7 @@ not evidence of evaluator fault coverage.
 
 The 32-coordinate command and domain remain unchanged. Lightweight
 mock checks verified both row counts, domain bindings, final-row
-mutation and full-width preflight refusal without staging key files.
+mutation and over-budget preflight refusal without staging key files.
 
 ## Admission blocker
 

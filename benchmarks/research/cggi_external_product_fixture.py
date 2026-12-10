@@ -117,46 +117,62 @@ def schoolbook(digits, rows):
     return tuple(result)
 
 
-def transform(poly, *, inverse=False):
-    """Local NTT comparator, using cyclic butterflies plus the negacyclic twist."""
-    root = pow(ROOT, -1, Q) if inverse else ROOT
-    twiddle = 1
-    output = []
-    for value in poly:
-        output.append(value % Q if inverse else value * twiddle % Q)
-        twiddle = twiddle * root % Q
-    j = 0
-    for i in range(1, N):
-        bit = N // 2
-        while j & bit:
-            j ^= bit
-            bit //= 2
-        j ^= bit
-        if i < j:
-            output[i], output[j] = output[j], output[i]
+def powers(root, count, first=1):
+    values = [first]
+    for _ in range(1, count):
+        values.append(values[-1] * root % Q)
+    return tuple(values)
+
+
+def stage_twiddles(root):
+    stages = []
     width = 2
     while width <= N:
-        stage_root = pow(root, 2 * N // width, Q)
-        for start in range(0, N, width):
-            twiddle = 1
-            for left in range(start, start + width // 2):
-                right = left + width // 2
-                a, b = output[left], output[right] * twiddle % Q
-                output[left], output[right] = (a + b) % Q, (a - b) % Q
-                twiddle = twiddle * stage_root % Q
+        stages.append(powers(pow(root, 2 * N // width, Q), width // 2))
         width *= 2
+    return tuple(stages)
+
+
+_INDEX_BITS = N.bit_length() - 1
+BIT_REVERSAL = tuple(int(f"{index:0{_INDEX_BITS}b}"[::-1], 2) for index in range(N))
+INVERSE_ROOT = pow(ROOT, -1, Q)
+_FORWARD_TWIST = powers(ROOT, N)
+FORWARD_TWIST_REVERSED = tuple(_FORWARD_TWIST[index] for index in BIT_REVERSAL)
+INVERSE_TWIST = powers(INVERSE_ROOT, N, pow(N, -1, Q))
+FORWARD_TWIDDLES = stage_twiddles(ROOT)
+INVERSE_TWIDDLES = stage_twiddles(INVERSE_ROOT)
+
+
+def transform(poly, *, inverse=False):
+    """Local NTT comparator, using cyclic butterflies plus the negacyclic twist."""
+    q = Q
     if inverse:
-        twiddle = pow(N, -1, Q)
-        for index, value in enumerate(output):
-            output[index] = value * twiddle % Q
-            twiddle = twiddle * root % Q
+        output = [poly[index] % q for index in BIT_REVERSAL]
+        stages = INVERSE_TWIDDLES
+    else:
+        output = [poly[index] * twist % q for index, twist in zip(BIT_REVERSAL, FORWARD_TWIST_REVERSED)]
+        stages = FORWARD_TWIDDLES
+    for twiddles in stages:
+        half_width = len(twiddles)
+        for start in range(0, N, 2 * half_width):
+            for left, twiddle in enumerate(twiddles, start):
+                right = left + half_width
+                a, b = output[left], output[right] * twiddle % q
+                summed, difference = a + b, a - b
+                output[left] = summed - q if summed >= q else summed
+                output[right] = difference + q if difference < 0 else difference
+    if inverse:
+        return tuple(value * twist % q for value, twist in zip(output, INVERSE_TWIST))
     return tuple(output)
 
 
 def ntt_product(digits, rows):
+    return ntt_product_from_spectra(map(transform, digits), rows)
+
+
+def ntt_product_from_spectra(spectra, rows):
     sums = [[0] * N, [0] * N]
-    for index, digit in enumerate(digits):
-        spectrum = transform(digit)
+    for index, spectrum in enumerate(spectra):
         for lane, total in enumerate(sums):
             key = transform(rows[2 * index + lane])
             for k, (d, r) in enumerate(zip(spectrum, key, strict=True)):

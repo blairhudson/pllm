@@ -71,8 +71,19 @@ def polys(data):
 
 def reference_step(acc, matrices, branches, product):
     digits = ring.paired_digits(acc, ring.euclidean_digits)
-    for matrix, signed_shift in zip(matrices, branches, strict=True):
-        delta = product(digits, matrix)
+    deltas = (product(digits, matrix) for matrix in matrices)
+    return apply_rotation_deltas(acc, deltas, branches)
+
+
+def transformed_step(acc, matrices, branches):
+    digits = ring.paired_digits(acc, ring.euclidean_digits)
+    spectra = tuple(map(ring.transform, digits))
+    deltas = (ring.ntt_product_from_spectra(spectra, matrix) for matrix in matrices)
+    return apply_rotation_deltas(acc, deltas, branches)
+
+
+def apply_rotation_deltas(acc, deltas, branches):
+    for delta, signed_shift in zip(deltas, branches, strict=True):
         acc = tuple(
             tuple(
                 (old + moved - product) % ring.Q
@@ -105,12 +116,12 @@ def batch_reference(accumulator, shifts, path, deadline):
             branches = (shift, -shift)
             if index in (0, len(shifts) - 1):
                 pair = tuple(matrices)
-                actual = reference_step(acc, pair, branches, ring.ntt_product)
+                actual = transformed_step(acc, pair, branches)
                 if actual != reference_step(acc, pair, branches, ring.schoolbook):
                     raise AssertionError(f"rotation batch schoolbook mismatch at coordinate {index}")
                 acc = actual
             else:
-                acc = reference_step(acc, matrices, branches, ring.ntt_product)
+                acc = transformed_step(acc, matrices, branches)
         if backing.read(1):
             raise RuntimeError("overlong rotation batch backing")
     return encode_extraction(acc)
@@ -296,13 +307,16 @@ def handoff(client, source, export):
 
 
 def full_batch_wall_quote():
-    # Calibrate against 89b114f2's genuine 32-coordinate wall times.
-    # A separate dense Python probe measured the two endpoint schoolbook
-    # checks. Scale the remaining oracle time, including residual overhead.
+    # Use the 32-coordinate native timing and the dense Python calibration
+    # in the probe README. Keep fixed schoolbook work out of the lane slope.
     scale = FULL_BATCH_COORDINATES / BATCH_COORDINATES
-    schoolbook = 7.576
-    oracle = schoolbook + (11.411 - schoolbook) * scale
-    return 1.953 + (0.043 + 0.426) * scale + oracle + 0.008 + 0.006
+    fixed_setup_and_cleanup = 4.0
+    schoolbook = 11.0
+    transform_per_batch = 2.5
+    staging_and_evaluator_per_batch = 1.5 * (0.043 + 0.426)
+    return fixed_setup_and_cleanup + schoolbook + scale * (
+        transform_per_batch + staging_and_evaluator_per_batch
+    )
 
 
 def run_batch(native, rotation, directory, corrupt, deadline, coordinates=BATCH_COORDINATES):
