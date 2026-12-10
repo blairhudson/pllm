@@ -2,7 +2,10 @@
 
 import argparse
 from collections import Counter
+from contextlib import ExitStack, contextmanager
+import hashlib
 import json
+from math import prod
 import os
 from pathlib import Path
 import shutil
@@ -27,6 +30,14 @@ from pllm.runtime.ckks_softmax import polynomial
 ROTATION_KEYS = (-32, 1, 4, 32, 64, 256, 512, 2048)
 ROTATION_CHAINS = {16: (4,) * 4, 1024: (512,) * 2}
 CHECKPOINT_REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
+# Same revision and SHA-256 pins as gkm_width_audit.py; avoid importing its CLI.
+CHECKPOINT_SHA256 = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"
+CONFIG_SHA256 = "18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45"
+CHECKPOINT_BYTES = 988_097_824
+CHECKPOINT_TENSORS = 290
+CHECKPOINT_CONFIG_LIMIT = 16 << 10
+CHECKPOINT_HEADER_LIMIT = 1 << 20
+CHECKPOINT_READ_LIMIT = 2 << 20  # Covers the widest selected BF16 row block and hash chunks.
 POST_NORM_GAIN = 16
 WIDTH = 128
 KEY_SPOOL_CACHE_ALLOWANCE = 64 << 20
@@ -227,8 +238,100 @@ def quote_control(scale_bits):
     }
 
 
+def _checkpoint_inventory(checkpoint):
+    shards = set()
+    with os.scandir(checkpoint) as entries:
+        for count, entry in enumerate(entries, start=1):
+            if count > 64:
+                raise ValueError("checkpoint inventory exceeds 64 entries")
+            if entry.name.endswith((".safetensors", ".safetensors.index.json")):
+                shards.add(entry.name)
+    if shards != {"model.safetensors"}:
+        raise ValueError("checkpoint staging requires a single unindexed Safetensors file")
+
+
+@contextmanager
 def _locked_checkpoint_reader(checkpoint, resources):
-    raise ValueError("trained continuation requires a verified checkpoint reader bound to its slice reads")
+    from pllm.runtime import checkpoint_shards, source_io
+
+    def open_source(stack, name, maximum, *, exact=False):
+        path = checkpoint / name
+        resources.check()
+        identity = source_io._checkpoint_identity(path)
+        size = identity[9]
+        if not 0 < size <= maximum or (exact and size != maximum):
+            raise ValueError(f"checkpoint {name} size differs from the pinned bounds")
+        # Local HF snapshots may use symlinks. Bind both the snapshot entry
+        # and the opened regular file for hashing and every subsequent read.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        stack.callback(os.close, fd)
+
+        def check_identity():
+            if (source_io._stat_identity(os.fstat(fd)) != identity[6:]
+                    or source_io._checkpoint_identity(path) != identity):
+                raise ValueError(f"checkpoint {name} identity changed")
+
+        def read_range(offset, size_to_read):
+            resources.check()
+            if offset < 0 or not 0 < size_to_read <= min(CHECKPOINT_READ_LIMIT, size - offset):
+                raise ValueError(f"checkpoint {name} read exceeds its bounds")
+            check_identity()
+            raw = os.pread(fd, size_to_read, offset)
+            if len(raw) != size_to_read:
+                raise ValueError(f"checkpoint {name} short read")
+            check_identity()
+            resources.check()
+            return raw
+
+        return size, read_range, check_identity
+
+    resources.check()
+    _checkpoint_inventory(checkpoint)
+    with ExitStack() as files:
+        config_size, config_range, check_config = open_source(files, "config.json", CHECKPOINT_CONFIG_LIMIT)
+        config_bytes = config_range(0, config_size)
+        if hashlib.sha256(config_bytes).hexdigest() != CONFIG_SHA256:
+            raise ValueError("checkpoint config.json SHA-256 differs from the pin")
+        config = source_io._checkpoint_json(config_bytes, "checkpoint config")
+        fields = ("model_type", "hidden_size", "num_attention_heads", "num_key_value_heads",
+                  "vocab_size", "num_hidden_layers", "rope_theta", "rms_norm_eps")
+        if (tuple(config.get(key) for key in fields) != ("qwen2", HIDDEN, 14, 2, 151936, 24, 1e6, 1e-6)
+                or config.get("rope_scaling") or config.get("head_dim", FEATURES) != FEATURES):
+            raise ValueError("checkpoint differs from the pinned Qwen head profile")
+
+        size, shard_range, check_shard = open_source(files, "model.safetensors", CHECKPOINT_BYTES, exact=True)
+        digest = hashlib.sha256()
+        for offset in range(0, size, CHECKPOINT_READ_LIMIT):
+            digest.update(shard_range(offset, min(CHECKPOINT_READ_LIMIT, size - offset)))
+        if digest.hexdigest() != CHECKPOINT_SHA256:
+            raise ValueError("checkpoint model.safetensors SHA-256 differs from the pin")
+
+        specs = checkpoint_shards.parse_shards(
+            [("model.safetensors", size)], file_size=lambda extent: extent,
+            read_range=lambda _name, _entry, offset, count: shard_range(offset, count), read_index=None,
+            parse_json=lambda raw, label, _limit: source_io._checkpoint_json(raw, label),
+            validate_shape=lambda _key, shape: prod(shape) <= size // 2,
+            tensor_count=CHECKPOINT_TENSORS, max_rank=2, header_limit=CHECKPOINT_HEADER_LIMIT,
+            metadata_limit=CHECKPOINT_HEADER_LIMIT, fail=ValueError,
+        )
+        bf16 = checkpoint_shards.FLOAT_DTYPES["BF16"]
+
+        def read(key, shape, selection):
+            spec = specs.get(key)
+            if spec is None or spec[1:3] != (shape, "BF16"):
+                raise ValueError(f"checkpoint {key} differs from the admitted tensor profile")
+            start, stop, step = selection.indices(shape[0])
+            if step != 1 or start >= stop:
+                raise ValueError("checkpoint requires a nonempty contiguous BF16 row slice")
+            row_bytes = prod(shape[1:]) * bf16.itemsize
+            raw = shard_range(spec[3] + start * row_bytes, (stop - start) * row_bytes)
+            return np.frombuffer(raw, dtype=bf16).reshape((stop - start, *shape[1:])).astype(np.float32)
+
+        yield config, read
+        _checkpoint_inventory(checkpoint)
+        check_config()
+        check_shard()
+        resources.check()
 
 
 def _trained_weights(checkpoint, resources):
@@ -308,7 +411,13 @@ def continuation_fixture(checkpoint=None, *, resources=None):
     tiles = np.frombuffer(residuals, dtype="<f8").reshape(len(TWO_DECODE_SHAPES), SLOTS)
     inputs = [pack_rows(embeddings[prefix - rows:prefix]) for rows, prefix in TWO_DECODE_SHAPES]
     fixture = np.stack((inputs, tiles), axis=1).astype("<f8", copy=False).tobytes()
-    return fixture, plan, np.asarray(expected), None, {
+    staging = None if checkpoint is None else {
+        "checkpoint_revision": CHECKPOINT_REVISION,
+        "config_sha256": CONFIG_SHA256,
+        "weights_sha256": CHECKPOINT_SHA256,
+        "weights_bytes": CHECKPOINT_BYTES,
+    }
+    return fixture, plan, np.asarray(expected), staging, {
         "post_norm_gain": gain,
         "scaled_post_norm_energy": [float(min(active_energy)), float(max(active_energy))],
         "maximum_abs_gate_per_phase": active_gate,
@@ -323,6 +432,8 @@ def _measure_live_control(probe, checkpoint, timeout, *, evaluator_threads, reso
     fixture, plan, expected, staging, ranges = continuation_fixture(checkpoint, resources=resources)
     if len(plan) > quote["public_plan_bytes"]:
         raise ValueError("native plan exceeds its memory quote")
+    if resources is not None:
+        resources.check()
     memory = {}
     output = run_roles(
         probe, fixture, packed_plan=plan, resident_kv=True, two_decodes=True, attention_block=(2, 1),

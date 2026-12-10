@@ -885,7 +885,7 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   isolated checkout. This qualifies generated partial-layer arithmetic
   and successful custody only.
 
-  **First checkpoint-backed control (quote only).** Keep the same
+  **First checkpoint-backed control (unrun).** Keep the same
   43-bit profile, one thread, six fixed tokens and layer-0 slices listed
   above. Add `--checkpoint "$LOCAL_SNAPSHOT"` to the command. Lock the
   local `Qwen/Qwen2.5-0.5B-Instruct` snapshot at revision
@@ -895,9 +895,12 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   [`gkm_width_audit.py`](../../examples/benchmarks/gkm_width_audit.py):
   weights `fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe`,
   config `18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45`
-  (SHA-256); use local files only. The continuation reader checks directory
-  revision name, config geometry, single-shard form and each selected
-  tensor's BF16 type and exact shape; it does not verify those hashes.
+  (SHA-256); use local files only. The continuation reader checks the
+  directory revision name, config geometry, single-shard form and each
+  selected tensor's BF16 type and exact shape. It verifies both hashes
+  with bounded reads and keeps the verified descriptors open through slice
+  extraction. Snapshot entry and target identities are checked before and
+  after each read, and again before closing the staging files.
   Before key generation, require plan admission and independent oracle
   construction: trained post-norm gain 16, scaled RMS envelope `[0.5, 2]`
   and SiLU gate envelope `[-3, 3]`, plus existing input and attention
@@ -908,14 +911,14 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   including Python allowance and 25% margin. Retain the native quote of
   7,379,858,930 B plus 64 MiB estimated spool cache and at least 3 GiB
   scratch; trained plan shape and ciphertext/key traffic stay fixed.
-  These are estimates, not trained peaks. The current runner uses
-  diagnostic headroom floors even with `--checkpoint`. Before trained
-  launch, require a separately authorized exclusive slot and a supervisor
-  enforcing the existing trained **24 GiB launch / 16 GiB ongoing /
+  These are estimates, not trained peaks. With `--checkpoint`, the shared
+  `ExecutionResourceScope` applies **24 GiB launch / 16 GiB ongoing /
   8 GiB sampled aggregate RSS / normal pressure / zero swap growth**
-  from checkpoint verification and staging through role and scratch
-  retirement, before crediting output. A one-time preflight is
-  insufficient. The generated run's preflight and minimum headroom
+  from before checkpoint access through role retirement and final monitor
+  acceptance. Both roles are registered before fixture delivery, and success
+  JSON is printed only after custody handoff. Synthetic files and stand-in
+  processes cover these boundaries; a trained run still requires a separately
+  authorized exclusive slot. The generated run's preflight and minimum headroom
   would both fail those trained floors. Recheck exact source/import,
   native/link identity, process inventory and scratch; reuse the pinned
   probe if matched. Require the same custody, tower and full-slot parity

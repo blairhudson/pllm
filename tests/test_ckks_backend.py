@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -523,34 +525,153 @@ def test_continuation_thread_option_is_evaluator_only(monkeypatch, threads):
     assert result == b"terminal"
 
 
-def _trained_continuation_cli(monkeypatch, experiment):
+def _trained_continuation_cli(monkeypatch, experiment, checkpoint=None):
     monkeypatch.setattr(sys, "argv", [
-        "continuation", "--openfhe-probe", "probe", "--checkpoint", experiment.CHECKPOINT_REVISION,
+        "continuation", "--openfhe-probe", "probe", "--checkpoint", str(checkpoint or experiment.CHECKPOINT_REVISION),
         "--evaluator-threads", "1",
     ])
 
 
-@pytest.mark.parametrize("available, message", [
-    (23, "available floor violated"),
-    (26, "requires a verified checkpoint reader bound to its slice reads"),
-])
-def test_trained_continuation_refuses_before_checkpoint_io(monkeypatch, capsys, available, message):
+def test_trained_continuation_refuses_before_checkpoint_io(monkeypatch, capsys):
     from examples.benchmarks import openfhe_ckks_continuation as experiment
     from pllm.runtime import host_swap
     from pllm.runtime.benchmark_resources import ResourcePolicyViolation
 
     _trained_continuation_cli(monkeypatch, experiment)
-    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(available))
-    monkeypatch.setattr(experiment.shutil, "disk_usage",
-                        Mock(return_value=SimpleNamespace(free=4 << 30)))
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(23))
     roles = Mock(side_effect=AssertionError("checkpoint gate must precede role launch"))
     monkeypatch.setattr(experiment, "run_roles", roles)
     reader = Mock(wraps=experiment._locked_checkpoint_reader)
     monkeypatch.setattr(experiment, "_locked_checkpoint_reader", reader)
-    with pytest.raises(ResourcePolicyViolation if available == 23 else ValueError, match=message):
+    with pytest.raises(ResourcePolicyViolation, match="available floor violated"):
         experiment.main()
-    assert reader.call_count == (available == 26)
+    reader.assert_not_called()
     roles.assert_not_called()
+    assert not capsys.readouterr().out
+
+
+@pytest.fixture
+def synthetic_ckks_source(tmp_path, monkeypatch):
+    import numpy as np
+    from examples.benchmarks import openfhe_ckks_continuation as experiment
+    from pllm.runtime.safetensors_store import FLOAT_DTYPES
+
+    checkpoint = tmp_path / experiment.CHECKPOINT_REVISION
+    checkpoint.mkdir()
+    config = json.dumps(dict(model_type="qwen2", hidden_size=896, num_attention_heads=14,
+                             num_key_value_heads=2, vocab_size=151936, num_hidden_layers=24,
+                             intermediate_size=4864, rope_theta=1e6, rms_norm_eps=1e-6)).encode()
+    values = np.arange(12, dtype=FLOAT_DTYPES["BF16"]).reshape(4, 3)
+    payload = values.tobytes()
+    header = json.dumps({"matrix": {"dtype": "BF16", "shape": [4, 3],
+                                    "data_offsets": [0, len(payload)]}}).encode()
+    weights = len(header).to_bytes(8, "little") + header + payload
+    (checkpoint / "config.json").write_bytes(config)
+    blob = tmp_path / "blob"
+    blob.write_bytes(weights)
+    (checkpoint / "model.safetensors").symlink_to(blob)
+    monkeypatch.setattr(experiment, "CHECKPOINT_BYTES", len(weights))
+    monkeypatch.setattr(experiment, "CHECKPOINT_TENSORS", 1)
+    monkeypatch.setattr(experiment, "CHECKPOINT_SHA256", hashlib.sha256(weights).hexdigest())
+    monkeypatch.setattr(experiment, "CONFIG_SHA256", hashlib.sha256(config).hexdigest())
+    return checkpoint, blob, values
+
+
+def test_trained_ckks_reads_verified_slice_from_same_descriptor(monkeypatch, synthetic_ckks_source):
+    import numpy as np
+    from examples.benchmarks import openfhe_ckks_continuation as experiment
+
+    checkpoint, _, values = synthetic_ckks_source
+    pread = Mock(wraps=os.pread)
+    monkeypatch.setattr(experiment.os, "pread", pread)
+    with experiment._locked_checkpoint_reader(checkpoint, Mock()) as (_, read):
+        count = pread.call_count
+        actual = read("matrix", (4, 3), slice(1, 3))
+        assert actual.dtype == np.float32
+        np.testing.assert_array_equal(actual, values[1:3].astype(np.float32))
+        assert pread.call_count == count + 1
+        assert pread.call_args.args[1] == 12
+        assert len({call.args[0] for call in pread.call_args_list[1:]}) == 1
+        with pytest.raises(ValueError, match="tensor profile"):
+            read("matrix", (3, 4), slice(1))
+        with pytest.raises(ValueError, match="contiguous"):
+            read("matrix", (4, 3), slice(None, None, 2))
+    for fd in {call.args[0] for call in pread.call_args_list}:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
+@pytest.mark.parametrize("fault, match", [
+    ("config digest", "config.json SHA-256"),
+    ("weight digest", "model.safetensors SHA-256"),
+    ("short read", "model.safetensors short read"),
+    ("replacement", "model.safetensors identity changed"),
+    ("extra shard", "single unindexed"),
+    ("pressure", "memory pressure refusal"),
+    ("swap", "swap growth"),
+    ("headroom", "phase=ongoing"),
+])
+def test_trained_ckks_staging_fault_precedes_roles(monkeypatch, capsys, synthetic_ckks_source, fault, match):
+    from examples.benchmarks import openfhe_ckks_continuation as experiment
+    from pllm.runtime import host_swap
+    from pllm.runtime.benchmark_resources import ExecutionResourceScope
+
+    checkpoint, blob, _ = synthetic_ckks_source
+    _trained_continuation_cli(monkeypatch, experiment, checkpoint)
+    monkeypatch.setattr(experiment.shutil, "disk_usage",
+                        Mock(return_value=SimpleNamespace(free=4 << 30)))
+    scope_start = ExecutionResourceScope.start
+    active = None
+    observation = _refresh_observation(26)
+
+    def start(scope):
+        nonlocal active
+        scope_start(scope)
+        active = scope
+
+    def stage_inputs(read):
+        if fault == "replacement":
+            # Identical bytes at a new inode still refuse. The pinned
+            # descriptor must not silently survive a changed snapshot path.
+            replacement = blob.with_name("replacement")
+            replacement.write_bytes(blob.read_bytes())
+            replacement.replace(blob)
+        else:
+            observation.update({
+                "pressure": _refresh_observation(26, pressure="warning"),
+                "swap": _refresh_observation(26, swapout_pages=101),
+                "headroom": _refresh_observation(15),
+            }[fault])
+            active.observe()
+        read("matrix", (4, 3), slice(1))
+        pytest.fail("reader accepted fault")
+
+    if fault == "config digest":
+        monkeypatch.setattr(experiment, "CONFIG_SHA256", "0" * 64)
+    elif fault == "weight digest":
+        monkeypatch.setattr(experiment, "CHECKPOINT_SHA256", "0" * 64)
+    elif fault == "short read":
+        pread = os.pread
+
+        def short_pread(fd, count, offset):
+            raw = pread(fd, count, offset)
+            return raw[:-1] if count == experiment.CHECKPOINT_BYTES else raw
+
+        monkeypatch.setattr(experiment.os, "pread", short_pread)
+    elif fault == "extra shard":
+        (checkpoint / "model.safetensors.index.json").write_text("{}")
+
+    monkeypatch.setattr(ExecutionResourceScope, "start", start)
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: observation.copy())
+    monkeypatch.setattr(experiment, "read_normalization_inputs", stage_inputs)
+    launch = Mock(side_effect=AssertionError("staging fault must precede native roles"))
+    monkeypatch.setattr(experiment, "run_roles", launch)
+    with pytest.raises((RuntimeError, ValueError)) as refusal:
+        experiment.main()
+    cause = refusal.value.__cause__ if fault in {"pressure", "swap"} else refusal.value
+    assert match in str(cause)
+    launch.assert_not_called()
+    assert active.monitor_exited
     assert not capsys.readouterr().out
 
 
