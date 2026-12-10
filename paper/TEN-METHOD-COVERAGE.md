@@ -1472,17 +1472,48 @@ Run the source-only proof with:
 python -m pytest -q tests/test_qwen_bumblebee_trained_key.py::test_generated_wide_qk_requires_its_own_signed_certificate
 ```
 
-Next generated join fixture: extend the supervised 4+1 wide K fixture
-with one generated full-width Q decode, public passing and wrapping
-certificates, and a final Q block/lane fault. Require 70/70 independent
-signed score codes and an independent FP64 score comparison on success;
-check five K and four Q replies for positive noise. Fault retains all
-five K/V rows unchanged and inaccessible, burns the request and unused
-material, and emits no terminal score or report. The additional Q step
-needs 896 lift pairs (estimated 1,640,576 B inner frames), plus one
-4,480-element triple and 143,360 B of masked-opening array payload
-across both directions. These omit Q BFV frames and setup effects,
-headers, provisioning and allocator costs.
+**Generated join (lightweight lifecycle passed; native lift definition
+unrun).** The generated fixture starts from locally masked synthetic raw
+dots, lifts all five K rows and the full 896-lane decode Q, and uses the
+existing resident KV and protected multiply/sum. The Q binding commits
+its independent dyadic unit and all five K operations before issuing any
+endpoints or triples. A different valid Q scale produces a different
+frame binding and is refused before issuing any Q endpoints. Success
+matched 70/70 Python-integer grouped scores after both owners and sockets
+retired; neither Q nor K was reconstructed. Truncating the last Q lift
+label frame consumed all 1,536 endpoint pairs, canceled both inventories
+with the reserved triple unused, preserved the five K/V rows by identity
+and value, and returned no score. The lightweight lift endpoints supply
+synthetic shares; the opt-in replaces them with the existing native lift.
+The passing fixture uses one nonzero projection lane per K head to meet
+the public score certificate; it does not establish admission for dense
+K.
+
+For a subsequent authorized native run, use the clean fixture commit and
+the same verified isolated `7880d561` Python environment as above, a fresh
+scratch directory, and check host headroom, pressure, swap and native
+exclusivity beforehand. This selector does not start a BFV provider:
+
+```sh
+/usr/bin/time -l env PLLM_TEST_BUMBLEBEE_WIDE_QK_LIFT=1 \
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 \
+  OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1 \
+  NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  /usr/bin/perl -e 'alarm 120; exec @ARGV or die "exec: $!"' \
+  "$PYTHON" -E -s -m pytest -q -x -o pythonpath= --basetemp "$SCRATCH" \
+  tests/test_qwen_bumblebee_trained_key.py::test_live_generated_wide_qk_lift
+```
+
+Per arm, estimated native lift bodies are **2,812,416 B** for
+1,536 pairs (640 K + 896 Q at 1,831 B/pair). Success adds one
+4,480-element triple (215,040 B of array storage across roles) and
+143,360 B of masked-opening arrays across both directions; the
+last-lane fault has zero multiplication traffic. Quotes omit headers,
+handshake/readiness, provisioning, Python staging and allocator costs.
+No BFV wire/noise is exercised; a later generated BFV integration must
+bind the four Q blocks and measure positive noise on all five K and
+four Q replies, alongside independent FP64 scores. This in-process
+fixture does not qualify a separate-process join.
 
 Before any trained QK command, separately authorize source-only Q+K
 attestation and CPU admission on the exact same pinned rows, checking Q

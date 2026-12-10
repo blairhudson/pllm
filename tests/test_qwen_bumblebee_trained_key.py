@@ -1615,6 +1615,236 @@ def test_generated_wide_qk_requires_its_own_signed_certificate():
         signed_qk_code_bound((1 << 62, 1 << 62), (1, 1), accumulator_bits=64)
 
 
+def _wide_qk_fixture(*, unsafe=False):
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    ids = b"p" * 32, b"s" * 32, b"r" * 32
+    book = wide.codebook("int8", np.ones(trained.WIDTH, dtype=np.float32))
+    x = np.array([((np.arange(trained.WIDTH) + i) % 9 - 4) / 4
+                  for i in range(len(trained.SCHEDULE))], dtype=np.float32)
+    wb = []
+    for channels, divisor in ((trained.CHANNELS, 128), (trained.WIDTH, 64)):
+        w = np.zeros((channels, trained.WIDTH), dtype=np.float32)
+        i = np.arange(channels)
+        if unsafe:
+            w.fill(127)
+        else:
+            # One nonzero projection per K head keeps the public signed
+            # certificate feasible without reducing Q width or lifting fewer lanes.
+            if channels == trained.CHANNELS:
+                i = i[::trained.DIM]
+            w[i, i] = 127 / divisor
+            w[i, (i + 23) % trained.WIDTH] = -61 / divisor
+        bias = np.resize(np.array([0, 1, -2], dtype=np.float32), channels) / (4 * divisor)
+        scales = np.full(channels, 1 / divisor, dtype=np.float32)
+        if unsafe:
+            scales.fill(1)
+        wb.append((trained.QuantizedWeight(np.rint(w / scales[:, None]).astype(np.int8), scales, 8), bias))
+    keys = tuple(wide._plan_row(*ids, *wb[0], step, book) for step in trained.SCHEDULE)
+    query = wide.admit_query(*ids, *wb[1], public_codebook=book)
+    return keys, query, x, wb
+
+
+def test_generated_wide_qk_preflight_refuses_wrap_and_inconsistent_key_units():
+    from dataclasses import replace
+
+    keys, (q, _), _, _ = _wide_qk_fixture(unsafe=True)
+    rows = tuple(binding for binding, _ in keys)
+    assert max(bound for row in (*rows, q) for bound in row.wide_bounds) < 1 << 63
+    with pytest.raises(ValueError, match="signed accumulator"):
+        handoff.WideQueryPlan(rows, q, generation=5)
+
+    keys, (q, _), _, _ = _wide_qk_fixture()
+    rows = tuple(binding for binding, _ in keys)
+    assert q.target_scale != rows[0].target_scale
+    with pytest.raises(ValueError, match="identity or scale"):
+        handoff.WideQueryPlan((*rows[:-1], replace(rows[-1], target_scale=q.target_scale)), q, generation=5)
+
+
+@pytest.mark.parametrize("case", ["exact", "wrong-scale", "final-q-lane"])
+def test_generated_wide_qk_join(case):
+    _check_wide_qk_join(case, native=False)
+
+
+@pytest.mark.he
+@pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_WIDE_QK_LIFT") != "1", reason="opt-in wide QK lift")
+@pytest.mark.parametrize("case", ["exact", "final-q-lane"])
+def test_live_generated_wide_qk_lift(case):
+    _check_wide_qk_join(case, native=True)
+
+
+def _check_wide_qk_join(case, *, native):
+    from dataclasses import replace
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+    from pllm.runtime.shared_mpc import PartyRuntime, PreprocessingBurnLedger, ReferenceDealer, reconstruct
+    from pllm.runtime.shared_party import LocalPreprocessingInventory, SharedComputeParty
+    from pllm.runtime.shared_session import SharedPeerConnection, SharedSessionCommitment, SharedSessionState
+
+    if native:
+        from pllm._native import generated_centered_lift_issue
+
+    keys, (q, q_bias), x, wb = _wide_qk_fixture()
+    bindings = tuple(binding for binding, _ in keys)
+    join = handoff.WideQueryPlan(bindings, q, generation=5)
+    op = join.operation()
+    shape = (1, 14, 1, 5, trained.DIM)
+    session = q.session.hex()
+    rng = np.random.default_rng(76)
+    residues, lift_words = {}, {}
+    endpoint_order = []
+
+    def prepare(operation, row, weights):
+        words, = q.codebook.encode(row[None])
+        dots = weights.values.astype(np.int64) @ words
+        odd_mask = rng.integers(trained.MODULUS, size=dots.size)
+        residues[operation] = tuple(r.astype(trained.linear.SHARE_DTYPE)
+                                    for r in ((dots - odd_mask) % trained.MODULUS, odd_mask))
+        if not native:
+            mask = rng.bit_generator.random_raw(dots.shape)
+            lift_words[operation] = (dots.view("<u8") - mask, mask)
+        endpoint_order.extend((operation, lane) for lane in range(dots.size))
+
+    for i, (k, _) in enumerate(keys):
+        prepare(k.limbs()[0].operation(), x[i], wb[0][0])
+    prepare(op, x[-1], wb[1][0])
+
+    class TestEndpoint:
+        def __init__(self, role, operation, lane, inner):
+            self.role, self.operation, self.lane, self.inner = role, operation, lane, inner
+            self.round = 0
+
+        def start(self, role, residue, modulus, factor, shift, plan, session, operation, lane):
+            assert (role, modulus, factor, shift, plan, session, operation, lane) == (
+                self.role, trained.MODULUS, 2, 1, q.plan, q.session, self.operation, self.lane)
+            assert residue == residues[operation][role][lane]
+            args = role, residue, modulus, factor, shift, plan, session, operation, lane
+            return self.inner.start(*args) if native else b"input"
+
+        def advance(self, payload):
+            self.round += 1
+            if case == "final-q-lane" and self.role == 0 and self.round == 2 and (
+                    self.operation, self.lane) == endpoint_order[-1]:
+                payload = payload[:-1]
+            if native:
+                return self.inner.advance(payload)
+            if self.round == 1:
+                assert payload == b"input"
+                return b"labels", None
+            if payload != b"labels":
+                raise ValueError("centered lift: truncated fixture frame")
+            return None, int(lift_words[self.operation][self.role][self.lane])
+
+        def cancel(self):
+            if native:
+                self.inner.cancel()
+            retired.add((self.operation, self.lane, self.role))
+
+    issued, pending, retired = [], {}, set()
+
+    def take(role, modulus, factor, shift, context):
+        operation, lane = context["operation"], context["first_tensor_index"]
+        address = operation, lane
+        if not pending:
+            assert address == endpoint_order[len(issued)]
+            issued.append(address)
+            inners = (generated_centered_lift_issue(modulus, factor, shift, q.plan, q.session, *address)
+                      if native else (None, None))
+            pending.update((r, TestEndpoint(r, *address, endpoint)) for r, endpoint in enumerate(inners))
+        else:
+            assert address == issued[-1]
+        return pending.pop(role)
+
+    async def run():
+        fingerprints = tuple(sha256(bytes([r])).hexdigest() for r in (0, 1))
+        commitment = SharedSessionCommitment(
+            session, "generated-wide-qk", q.plan.hex(), q.request.hex(),
+            sha256(b"".join(k.operation() for k in bindings) + op).hexdigest(),
+            fingerprints, 2 * len(endpoint_order) + len(keys) + 2,
+        )
+        a, b = asyncio.Queue(maxsize=2), asyncio.Queue(maxsize=2)
+        sockets = (_LiftLoopback(a, b), _LiftLoopback(b, a))
+        dealer = ReferenceDealer(session)
+        score_op = join.score_operation()
+        triples = dealer.multiplication_triples(shape, score_op)
+        computes, owners = [], []
+        for role, socket in enumerate(sockets):
+            inventory = LocalPreprocessingInventory(session, role, capacity=1)
+            inventory.add_triple(score_op, triples[role])
+            compute = SharedComputeParty(
+                PartyRuntime(session, role, burn_ledger=PreprocessingBurnLedger(capacity=1)),
+                SharedPeerConnection(SharedSessionState(commitment, party=role), socket,
+                                     max_payload_bytes=1 << 20, timeout_seconds=5,
+                                     authenticated_peer_fingerprint=fingerprints[1 - role]),
+                inventory, max_opening_elements=int(np.prod(shape)),
+            )
+            computes.append(compute)
+            owners.append(handoff.NativeKeyCache(compute, bindings, query=join))
+        del triples
+
+        result = None
+        try:
+            for i, (binding, bias) in enumerate(keys):
+                limb, = binding.limbs()
+                v = dealer.split(np.full(trained.KEY_SHAPE, i + 1, dtype=np.int64),
+                                 f"value.{i}", scale=binding.target_scale.denominator)
+                await asyncio.gather(*(owner.append(
+                    binding, handoff.key_frame(limb, r, residues[limb.operation()][r].reshape(trained.KEY_SHAPE)),
+                    v[r], take, limb=limb, client_bias=bias if r == 0 else None,
+                ) for r, owner in enumerate(owners)))
+
+            resident = tuple(owner.tensors() for owner in owners)
+            copies = tuple(tuple(t.values.copy() for t in pair) for pair in resident)
+            frame_plan = join
+            if case == "wrong-scale":
+                weights, b = wb[1]
+                different_q, _ = wide.admit_query(
+                    q.plan, q.session, q.request, replace(weights, scales=weights.scales / 2), b / 2,
+                    public_codebook=q.codebook,
+                )
+                frame_plan = handoff.WideQueryPlan(bindings, different_q, 5)
+                assert different_q.target_scale != q.target_scale
+                assert frame_plan.operation() != op
+            results = await asyncio.gather(*(owner.consume_query(
+                join, r, frame_plan.frame(r, residues[op][r][None]), take, client_bias=q_bias if r == 0 else None,
+            ) for r, owner in enumerate(owners)), return_exceptions=case != "exact")
+            if case == "exact":
+                result = results
+                assert all(c.runtime.stats.multiplication_rounds == 1 for c in computes)
+            else:
+                assert all(isinstance(exc, Exception) for exc in results)
+                match = "wide Q frame binding differs" if case == "wrong-scale" else "centered lift:"
+                assert match in str(results[0])
+                assert all(c.runtime.stats.multiplication_rounds == 0 for c in computes)
+                assert all(c.preprocessing.remaining == 0 for c in computes)
+                for r, owner in enumerate(owners):
+                    with pytest.raises(ValueError, match="owner unavailable"):
+                        owner.tensors()
+                    assert owner._next == len(keys)
+                    for current, prior, saved in zip(owner._cache.tensors(), resident[r], copies[r], strict=True):
+                        assert current is prior
+                        np.testing.assert_array_equal(current.values, saved)
+            assert len(issued) == len(endpoint_order) - (trained.WIDTH if case == "wrong-scale" else 0)
+            assert not pending and len(retired) == 2 * len(issued)
+        finally:
+            for endpoint in pending.values():
+                endpoint.cancel()
+            await asyncio.gather(*(owner.retire() for owner in owners))
+        assert all(socket.closed for socket in sockets)
+        assert all(c.preprocessing.remaining == 0 for c in computes)
+        if result is not None:
+            k_codes = [wide._scalar_oracle(x[i], *wb[0], q.codebook, k.position, k.target_scale)
+                       for i, k in enumerate(bindings)]
+            q_codes = wide._scalar_oracle(x[-1], *wb[1], q.codebook, q.position, q.target_scale)
+            expected = [[sum(q_codes[h * trained.DIM + i] * row[h // 7 * trained.DIM + i]
+                             for i in range(trained.DIM)) for row in k_codes] for h in range(14)]
+            assert all(abs(s) <= bound for head, bounds in zip(expected, join.score_bounds, strict=True)
+                       for s, bound in zip(head, bounds, strict=True))
+            assert all(t.scale == q.target_scale.denominator * bindings[0].target_scale.denominator for t in result)
+            np.testing.assert_array_equal(reconstruct(*result).view("<i8"), np.array(expected)[None, :, None, :])
+
+    asyncio.run(run())
+
+
 @pytest.mark.he
 @pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_WIDE_ROPE") != "1", reason="opt-in raw BFV to wide RoPE")
 @pytest.mark.parametrize("late_fault", [False, True], ids=["terminal-parity", "last-lane-rollback"])

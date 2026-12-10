@@ -88,6 +88,7 @@ class RawDotPlan:
     codebook: Codebook | None = None
     phase: str = key.SCHEDULE[-1][0]
     position: int = key.SCHEDULE[-1][1]
+    heads: int = key.HEADS
 
     wire_kind = "generated.bfv.raw_dot_wide_rope.v1"
     lift_scale = Fraction(1)
@@ -96,6 +97,10 @@ class RawDotPlan:
     @property
     def input_scale(self):
         return INPUT_SCALE if self.codebook is None else self.codebook.scale
+
+    @property
+    def shape(self):
+        return (1, self.heads, 1, key.DIM)
 
     def limbs(self):
         if self.codebook is None:
@@ -109,7 +114,7 @@ class RawDotPlan:
 
     def operation(self):
         data = [
-            self.wire_kind, self.request.hex(), self.phase, self.position, key.KEY_SHAPE, key.WIDTH,
+            self.wire_kind, self.request.hex(), self.phase, self.position, self.shape, key.WIDTH,
             key.MODULUS, INPUT_SCALE.denominator, BITS, self.shift, self.weight_digest,
             self.weight_scales, self.target_scale.denominator, self.dot_bounds, self.diagonal, self.cross,
             self.partner, self.bias_digest, self.wide_bounds,
@@ -125,11 +130,18 @@ class RawDotPlan:
                 or tuple(map(float, weights.scales)) != self.weight_scales):
             raise ValueError("raw dot weights differ from commitment")
 
+    def validate_scale(self):
+        scale = self.target_scale
+        if (scale.numerator != 1 or not 2 <= scale.denominator <= 1 << 63
+                or scale != self.input_scale * _dyadic_weight_envelope(self.weight_scales) / (1 << BITS)):
+            raise ValueError("wide Q/K identity or scale differs")
+
     def wide_row(self, role, words, client_bias):
-        local = words.reshape(key.CHANNELS)
+        channels = self.heads * key.DIM
+        local = words.reshape(channels)
         if role == 0:
             if (type(client_bias) is not np.ndarray or client_bias.dtype != np.dtype("<i8")
-                    or client_bias.shape != (key.CHANNELS,)
+                    or client_bias.shape != (channels,)
                     or sha256(client_bias.tobytes()).hexdigest() != self.bias_digest):
                 raise ValueError("wide RoPE client bias differs from commitment")
             local = local + client_bias.view("<u8")
@@ -137,7 +149,7 @@ class RawDotPlan:
             raise ValueError("wide RoPE provider cannot add bias")
         diagonal = np.array(self.diagonal, dtype="<i8").view("<u8")
         cross = np.array(self.cross, dtype="<i8").view("<u8")
-        return (local * diagonal + local[list(self.partner)] * cross).reshape(key.KEY_SHAPE)
+        return (local * diagonal + local[list(self.partner)] * cross).reshape(self.shape)
 
 
 class PublicWideRefusal(ValueError):
@@ -148,17 +160,29 @@ def admit(plan, session, request, weights, bias, *, public_codebook=None):
     return _plan_row(plan, session, request, weights, bias, key.SCHEDULE[-1], public_codebook)
 
 
-def _plan_row(plan, session, request, weights, bias, phase_position, public_codebook):
+def admit_query(plan, session, request, weights, bias, *, public_codebook):
+    """Generated fixed-INT8 wide query in the full decode head layout."""
+    if public_codebook.profile != "int8":
+        raise ValueError("wide query requires fixed INT8")
+    return _plan_row(plan, session, request, weights, bias, key.SCHEDULE[-1], public_codebook,
+                     heads=key.WIDTH // key.DIM)
+
+
+def _dyadic_weight_envelope(scales):
+    mantissa, exponent = math.frexp(max(scales))
+    return Fraction(math.ldexp(1.0, exponent - int(mantissa == .5)))
+
+
+def _plan_row(plan, session, request, weights, bias, phase_position, public_codebook, *, heads=key.HEADS):
+    channels = heads * key.DIM
     if (any(type(digest) is not bytes or len(digest) != 32 for digest in (plan, session, request))
-            or weights.values.shape != (key.CHANNELS, key.WIDTH) or weights.values.dtype != np.int8
-            or np.any(weights.values == -128) or weights.scales.shape != (key.CHANNELS,)
+            or weights.values.shape != (channels, key.WIDTH) or weights.values.dtype != np.int8
+            or np.any(weights.values == -128) or weights.scales.shape != (channels,)
             or weights.scales.dtype != np.float32 or not np.all(np.isfinite(weights.scales) & (weights.scales > 0))
-            or bias.shape != (key.CHANNELS,) or bias.dtype != np.float32 or not np.all(np.isfinite(bias))):
+            or bias.shape != (channels,) or bias.dtype != np.float32 or not np.all(np.isfinite(bias))):
         raise ValueError("invalid raw dot public geometry")
     scales = tuple(map(float, weights.scales))
-    maximum = max(scales)
-    mantissa, exponent = math.frexp(maximum)
-    common = Fraction(math.ldexp(1.0, exponent - int(mantissa == .5)))
+    common = _dyadic_weight_envelope(scales)
     input_scale = INPUT_SCALE if public_codebook is None else public_codebook.scale
     target = input_scale * common / (1 << BITS)
     if target.numerator != 1 or not 2 <= target.denominator <= 1 << 63:
@@ -172,9 +196,11 @@ def _plan_row(plan, session, request, weights, bias, phase_position, public_code
         raise PublicWideRefusal("raw dot bias exceeds signed wide range")
     phase, position = phase_position
     cosine, sine = _tables(position)
-    lanes = np.arange(key.CHANNELS).reshape(key.HEADS, key.DIM)
+    cosine = np.tile(cosine[:key.DIM], heads)
+    sine = np.tile(sine[:key.DIM], heads)
+    lanes = np.arange(channels).reshape(heads, key.DIM)
     partner = tuple(map(int, np.roll(lanes, key.DIM // 2, axis=1).ravel()))
-    signs = np.tile(np.repeat([-1, 1], key.DIM // 2), key.HEADS)
+    signs = np.tile(np.repeat([-1, 1], key.DIM // 2), heads)
     unit = (1 << BITS) / float(common)
     diagonal = tuple(round(float(c) * s * unit) for c, s in zip(cosine, scales, strict=True))
     cross = tuple(round(float(s) * int(sign) * scales[j] * unit)
@@ -188,7 +214,7 @@ def _plan_row(plan, session, request, weights, bias, phase_position, public_code
     local_bias = np.array(codes, dtype="<i8")
     binding = RawDotPlan(plan, session, request, sha256(weights.values.tobytes()).hexdigest(), scales, target,
                           dot, diagonal, cross, partner, sha256(local_bias.tobytes()).hexdigest(), bounds,
-                          public_codebook, phase=phase, position=position)
+                         public_codebook, phase=phase, position=position, heads=heads)
     local_bias.flags.writeable = False
     return binding, local_bias
 

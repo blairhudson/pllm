@@ -1,6 +1,6 @@
 """Generated role-local K handoff contract for the existing centered-lift circuit."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from hashlib import sha256
 import json
@@ -11,12 +11,13 @@ from examples.benchmarks import qwen_bumblebee_trained_key as key
 from pllm.runtime.framing import decode_frame, encode_frame
 from pllm.runtime.semantic_attention import _grouped_heads
 from pllm.runtime.shared_attention import SharedKVCache
-from pllm.runtime.shared_attention_bounds import common_scale_factor, common_scale_qk_bound
+from pllm.runtime.shared_attention_bounds import common_scale_factor, common_scale_qk_bound, signed_qk_code_bound
 from pllm.runtime.shared_mpc import SharedTensor
 
 
 _KIND = "pllm.bumblebee.generated_k_lift.v1"
 _QUERY_HEADS = key.WIDTH // key.DIM
+_QUERY_SHAPE = (1, _QUERY_HEADS, 1, key.DIM)
 _GROUPED_QUERY_HEADS = _grouped_heads(
     np.arange(_QUERY_HEADS, dtype=np.float32).reshape(1, _QUERY_HEADS, 1, 1),
     key.HEADS, _QUERY_HEADS // key.HEADS,
@@ -168,6 +169,68 @@ class QueryPlan:
 
 
 @dataclass(frozen=True)
+class WideQueryPlan:
+    """Generated raw-dot decode join, admitted before either role provisions material."""
+
+    keys: tuple
+    projection: object
+    generation: int
+    score_bounds: tuple = field(init=False)
+
+    def __post_init__(self):
+        from examples.benchmarks.qwen_bumblebee_wide_rope import RawDotPlan
+
+        q = self.projection
+        if (type(self.keys) is not tuple or type(self.generation) is not int
+                or self.generation != len(key.SCHEDULE) or len(self.keys) != self.generation
+                or type(q) is not RawDotPlan or any(type(k) is not RawDotPlan for k in self.keys)
+                or (q.phase, q.position) != key.SCHEDULE[-1] or q.shape != _QUERY_SHAPE
+                or tuple((k.phase, k.position) for k in self.keys) != key.SCHEDULE
+                or q.codebook is None or q.codebook.profile != "int8"):
+            raise ValueError("invalid wide Q schedule, generation or geometry")
+        k_scale = self.keys[0].target_scale
+        for projection in (q, *self.keys):
+            is_query = projection is q
+            shape = _QUERY_SHAPE if is_query else key.KEY_SHAPE
+            projection.validate_scale()
+            if (projection.shape != shape or len(projection.wide_bounds) != shape[1] * key.DIM
+                    or (projection.plan, projection.session, projection.request, projection.codebook)
+                    != (q.plan, q.session, q.request, q.codebook)
+                    or (not is_query and projection.target_scale != k_scale)):
+                raise ValueError("wide Q/K identity or scale differs")
+        q_heads = QueryPlan.heads(q.wide_bounds)
+        k_heads = tuple(QueryPlan.heads(k.wide_bounds) for k in self.keys)
+        repeats = _QUERY_HEADS // key.HEADS
+        object.__setattr__(self, "score_bounds", tuple(
+            tuple(signed_qk_code_bound(head, row[i // repeats], accumulator_bits=64) for row in k_heads)
+            for i, head in enumerate(q_heads)
+        ))
+
+    def operation(self):
+        data = ["generated.raw_dot_decode_query.v1", self.generation, self.projection.operation().hex(),
+                [k.operation().hex() for k in self.keys]]
+        return sha256(json.dumps(data, separators=(",", ":")).encode()).digest()
+
+    def score_operation(self):
+        return f"{self.operation().hex()}.raw_qk"
+
+    def lane_header(self, role):
+        if type(role) is not int or role not in (0, 1):
+            raise ValueError("invalid wide Q role")
+        return {"kind": "generated.raw_dot_decode_query.v1", "operation": self.operation(), "role": role}
+
+    def frame(self, role, residues):
+        _check_query_residues(residues)
+        return encode_frame(self.lane_header(role), residues.tobytes())
+
+
+def _check_query_residues(residues):
+    if (type(residues) is not np.ndarray or residues.shape != (1, _QUERY_HEADS * key.DIM)
+            or residues.dtype != key.linear.SHARE_DTYPE or np.any(residues >= key.MODULUS)):
+        raise ValueError("noncanonical generated Q residues")
+
+
+@dataclass(frozen=True)
 class LocalKeyRow:
     binding: KeyPlan
     role: int
@@ -241,8 +304,8 @@ class NativeKeyCache:
                 or schedule != (key.SCHEDULE[-1:] if raw_decode else key.SCHEDULE[:len(schedule)])
                 or (raw and not raw_decode and schedule != key.SCHEDULE)):
             raise ValueError("generated KV schedule must be a nonempty benchmark prefix")
-        if raw and query is not None:
-            raise ValueError("wide raw-dot K has no admitted QK scale")
+        if query is not None and (type(query) is not (WideQueryPlan if raw else QueryPlan) or raw_decode):
+            raise ValueError("Q binding does not support this KV schedule")
         if (resident is not None) != raw_decode:
             raise ValueError("only a standalone wide decode requires a resident KV prefix")
         commitment = compute.peer.state.commitment
@@ -365,7 +428,7 @@ class NativeKeyCache:
         finally:
             endpoint.cancel()
 
-    async def consume_query(self, binding, role, residues, take_endpoint):
+    async def consume_query(self, binding, role, residues, take_endpoint, *, client_bias=None):
         """Lift a complete local BFV Q cohort and score against its committed K."""
         if self._busy or self._retired:
             raise ValueError("generated Q owner unavailable")
@@ -376,20 +439,35 @@ class NativeKeyCache:
                     or binding.generation != self._next or type(role) is not int or role != self._cache.party):
                 raise ValueError("generated Q binding or resident generation differs")
             self._query_spent = True
-            shape = (1, _QUERY_HEADS, 1, key.DIM)
-            if (type(residues) is not np.ndarray or residues.shape != (1, _QUERY_HEADS * key.DIM)
-                    or residues.dtype != key.linear.SHARE_DTYPE or np.any(residues >= key.MODULUS)):
-                raise ValueError("noncanonical generated Q residues")
-            decode = binding.keys[-1]
+            wide = isinstance(binding, WideQueryPlan)
+            if wide:
+                size = key.WIDTH * key.linear.SHARE_DTYPE.itemsize
+                if type(residues) is not bytes:
+                    raise ValueError("wide Q requires immutable frame bytes")
+                frame = decode_frame(residues, max_header=key.linear.SHARE_HEADER_LIMIT, max_payload=size)
+                if (frame.header != binding.lane_header(role) or type(frame.header.get("role")) is not int
+                        or len(frame.payload) != size):
+                    raise ValueError("wide Q frame binding differs")
+                residues = np.frombuffer(frame.payload, dtype=key.linear.SHARE_DTYPE).reshape(1, key.WIDTH)
+            _check_query_residues(residues)
+            projection = binding.projection if wide else binding.keys[-1]
+            lanes = projection.lanes if wide else binding.lanes
             operation = binding.operation()
             words = await _lift_residues(
-                decode, operation, binding.lanes, role, residues[0],
+                projection, operation, lanes, role, residues[0],
                 lambda *lane: self._lift_lane(take_endpoint, *lane),
             )
+            local = np.frombuffer(words, dtype="<u8").reshape(_QUERY_SHAPE)
+            if wide:
+                local = projection.wide_row(role, local, client_bias)
+            elif client_bias is not None:
+                raise ValueError("post-RoPE Q cannot accept a second bias")
             query = SharedTensor(self._cache.session_id, operation.hex(), role,
-                                 np.frombuffer(words, dtype="<u8").reshape(shape), decode.target_scale.denominator)
+                                 local, projection.target_scale.denominator)
             if await peer.exchange("centered_lift.q_ready", operation.hex(), b"") != b"":
                 raise ValueError("invalid generated Q readiness frame")
+            if wide:
+                return await self._score_resident(query, operation=binding.score_operation())
             return await self._raw_qk(query, binding.aligned_heads(), operation=binding.score_operation())
         except BaseException:
             self._retired = True
@@ -423,13 +501,18 @@ class NativeKeyCache:
 
     async def _raw_qk(self, query, query_lanes, *, operation):
         keys, _ = self._cache.tensors()
-        if (query.session_id != keys.session_id or query.party != keys.party or query.scale != keys.scale
-                or query.shape != (1, _QUERY_HEADS, 1, key.DIM)):
+        if query.scale != keys.scale:
             raise ValueError("generated raw QK binding differs")
         if any(scale != Fraction(1, keys.scale) for head in query_lanes for _, scale in head):
             raise ValueError("generated raw QK query scale differs")
         for binding in self._bindings[:self._next]:
             binding.quote_query_heads(query_lanes, accumulator_bits=64)
+        return await self._score_resident(query, operation=operation)
+
+    async def _score_resident(self, query, *, operation):
+        keys, _ = self._cache.tensors()
+        if query.session_id != keys.session_id or query.party != keys.party or query.shape != _QUERY_SHAPE:
+            raise ValueError("generated raw QK binding differs")
         repeats = _QUERY_HEADS // key.HEADS
         grouped = np.repeat(keys.values, repeats, axis=1)
         shape = (1, _QUERY_HEADS, 1, keys.shape[2], key.DIM)
