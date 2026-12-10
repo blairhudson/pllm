@@ -318,6 +318,53 @@ modulus/grid conversion, the floor/final PBS schedule, and authenticated
 role/key lifecycle unimplemented. ROSETTA's whole-phase index correction
 and trained qualification remain separate.
 
+### Off-grid input and bounded noisy fixture
+
+Run the same experiment with `--off-grid` and either rounding variant.
+The client makes a canonical LWE `(a_0,a_1,b)` at the 54-bit prime `Q`,
+with binary secret `s`. Its phase is a grid center encoded to the
+nearest source integer, plus an integer error in `[-1,1]`. Mask words
+are generated near grid points, with symmetric jitter up to
+`floor(Q/(32·8))`. That construction is fixture data, not uniform
+or secure LWE sampling. The ciphertext frame grows by 21 bytes to
+29,729 bytes; the ring key and switch backing sizes stay the same.
+
+For grid size `g=8`, the evaluator rounds each canonical word by
+the selected `pinned-binary64` or `exact-half-up` policy to `r(x)`.
+In integer numerator units, let `d(x)` be the centered representative
+of `g·x−Q·r(x)` modulo `g·Q`. The fixed declared input phase radius
+is `B=g/2+g·1=12` numerator units. With `|s_i|≤1`, the displacement
+from the intended grid center is bounded by
+`B+|d(b)|+|d(a_0)|+|d(a_1)|`. Admit only when twice this sum is strictly
+less than `Q`; otherwise abort before blind rotation, with no output.
+This costs three rounds, three centered residuals and one strict
+comparison. It guarantees segment preservation **conditional on**
+the client's fixed input-phase promise; a ciphertext-only evaluator
+cannot validate that promise or identify the intended cell. No
+phase, secret, expected result or claimed per-request margin is sent.
+This selects coefficientwise rounding on admitted inputs and does not
+implement encrypted whole-phase rounding on arbitrary inputs.
+
+At `x=1125899906837760`, just below the positive half-cell at `Q/16`,
+raw binary64 gives 1 and exact half-up 0. Both refuse that request:
+neither raw rounding result discharges the fixed phase-radius promise.
+The tests exercise both sides of the strict margin and canonical
+wrap, with a separate rational oracle for signed distances to both
+edges using public test secrets.
+
+The input accumulator and each ring-GSW row add independently sampled
+uniform `{-1,0,1}` coefficient errors. Since negacyclic monomials
+preserve the coefficient infinity norm, each CMUX adds at most
+`2·7·4·255` error from its digit products; two CMUXes plus the starting
+error give **28,561** source units. This is a deterministic bound, not
+a tail probability. With at most one target-unit error per coefficient
+per modulus switch, the terminal bound before decoding is
+`(28561+1)·4096/Q + ((4+1)+4·7)·4096/2^35 + (2+1) < 4`
+target units, including LUT encoding and selected switch-row noise.
+The live client checks this bound and the decoded segment from its
+sole terminal opening. These toy errors, biased input construction,
+small keys and trusted local ingress do not qualify CGGI or STD128.
+
 ### Parameter and ownership audit before a key-generating slot
 
 - **No smaller dimension at unchanged pinned parameters.** The

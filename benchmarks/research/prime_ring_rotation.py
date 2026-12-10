@@ -2,6 +2,8 @@
 
 from random import Random
 
+from benchmarks.research.lwe_key_switch_rows import Rounding, switch_modulus
+
 
 DEGREE = 4
 MODULUS = 18014398509404161
@@ -10,10 +12,34 @@ SELECTORS = 2
 BASE = 256
 DIGITS = ((MODULUS - 1).bit_length() + 7) // 8
 KEY_WORDS = 2 * DIGITS * 2 * DEGREE
+NOISE_BOUND = 1
+# Rounding a grid center to a source integer costs at most GRID/2
+# numerator units, plus GRID per unit of generated LWE error.
+INPUT_PHASE_RADIUS = GRID // 2 + GRID * NOISE_BOUND
+ACCUMULATOR_NOISE_BOUND = (1 + SELECTORS * 2 * DIGITS * DEGREE * (BASE - 1)) * NOISE_BOUND
 
 type Polynomial = tuple[int, ...]
 type Ciphertext = tuple[Polynomial, Polynomial]
 type Selector = tuple[Ciphertext, ...]
+
+
+def round_rotation(words: tuple[int, ...], rounding: Rounding) -> tuple[int, ...]:
+    """Admit a cell only under the fixed generated input phase-radius contract."""
+    if len(words) != SELECTORS + 1:
+        raise ValueError("wrong rotation dimension")
+    rounded = switch_modulus(words, MODULUS, GRID, rounding)
+    period = GRID * MODULUS
+    radius = INPUT_PHASE_RADIUS
+    for word, index in zip(words, rounded, strict=True):
+        displacement = (word * GRID - index * MODULUS + period // 2) % period - period // 2
+        radius += abs(displacement)
+    if 2 * radius >= MODULUS:
+        raise ValueError("uncertified LUT segment margin")
+    return rounded
+
+
+def add_noise(message: Polynomial, random: Random) -> Polynomial:
+    return tuple((word + random.randint(-NOISE_BOUND, NOISE_BOUND)) % MODULUS for word in message)
 
 
 def negacyclic_product(left: Polynomial, right: Polynomial) -> Polynomial:
@@ -41,8 +67,8 @@ def encrypt(mask: Polynomial, secret: Polynomial, message: Polynomial) -> Cipher
     return mask, tuple((a + b) % MODULUS for a, b in zip(product, message, strict=True))
 
 
-def sample_selector(bit: int, secret: Polynomial, random: Random) -> Selector:
-    """Noiseless rows whose phases are G^d times (-bit*s, bit)."""
+def sample_selector(bit: int, secret: Polynomial, random: Random, *, noisy: bool = False) -> Selector:
+    """Rows with gadget phases G^d times (-bit*s, bit), optionally plus toy errors."""
     rows = []
     for component in range(2):
         for digit in range(DIGITS):
@@ -51,6 +77,8 @@ def sample_selector(bit: int, secret: Polynomial, random: Random) -> Selector:
                 message = tuple(-word * scale % MODULUS for word in secret)
             else:
                 message = (scale,) + (0,) * (DEGREE - 1)
+            if noisy:
+                message = add_noise(message, random)
             mask = tuple(random.randrange(MODULUS) for _ in secret)
             rows.append(encrypt(mask, secret, message))
     return tuple(rows)

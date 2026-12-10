@@ -17,6 +17,7 @@ from benchmarks.research.lwe_packed_rows import (
 from benchmarks.research.lwe_sampled_row_switch import (
     GEOMETRY,
     LIMITS as ROLE_LIMITS,
+    OFF_GRID_ROTATION,
     REQUEST,
     ROTATION,
     SOURCE_MODULUS,
@@ -72,7 +73,9 @@ def test_extracted_sample_recovers_generated_constant_exactly():
         assert phase == plaintext[0]
 
 
-@pytest.mark.parametrize("fault", ["trailing", "mode", "coefficient", "late-row", "off-grid", "rotation-key"])
+@pytest.mark.parametrize("fault", [
+    "trailing", "mode", "coefficient", "late-row", "off-grid", "rotation-key", "margin-binary", "margin-exact",
+])
 def test_extraction_evaluator_refuses_without_ciphertext_release(tmp_path, fault):
     binding = replace(BINDING, geometry=GEOMETRY)
     path = tmp_path / "rows"
@@ -91,17 +94,21 @@ def test_extraction_evaluator_refuses_without_ciphertext_release(tmp_path, fault
             original = writer.read(1)
             writer.seek(-1, 1)
             writer.write(bytes((original[0] ^ 1,)))
-    header = REQUEST.pack(binding.epoch, binding.source_id, binding.target_id, 2 if fault == "mode" else 0,
+    mode = {"mode": 2, "margin-exact": 1}.get(fault, 0)
+    header = REQUEST.pack(binding.epoch, binding.source_id, binding.target_id, mode,
                           *mask, 0, 0, 0, 0)
     rotate_lut = fault in ("off-grid", "rotation-key")
-    rotation = bytearray(ROTATION.size) if rotate_lut else bytearray()
+    off_grid = fault.startswith("margin-")
+    rotation = bytearray(OFF_GRID_ROTATION.size if off_grid else ROTATION.size if rotate_lut else 0)
     if fault == "off-grid":
         rotation[0] = 8
     if fault == "rotation-key":
         rotation[3:11] = SOURCE_MODULUS.to_bytes(8, "little")
+    if off_grid:
+        rotation[16:24] = (SOURCE_MODULUS // 16).to_bytes(8, "little")
     payload = header + rotation + manifest.tags + (b"\0" if fault == "trailing" else b"")
     with path.open("rb") as reader:
-        process = invoke_evaluator(reader.fileno(), payload, rotate_lut)
+        process = invoke_evaluator(reader.fileno(), payload, rotate_lut, off_grid)
     diagnostics = {
         "trailing": b"wrong switch manifest length",
         "mode": b"unknown switch rounding",
@@ -109,6 +116,8 @@ def test_extraction_evaluator_refuses_without_ciphertext_release(tmp_path, fault
         "late-row": b"row authentication mismatch",
         "off-grid": b"off-grid rotation word",
         "rotation-key": b"noncanonical rotation key",
+        "margin-binary": b"uncertified LUT segment margin",
+        "margin-exact": b"uncertified LUT segment margin",
     }
     assert process.returncode == 1
     assert process.stdout == b""
