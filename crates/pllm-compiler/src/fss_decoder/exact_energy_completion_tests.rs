@@ -241,7 +241,7 @@ fn exact_energy_completion_owned_sources_masks_and_retirement() {
         );
         assert_eq!(a.material_calls, r.primitive_requests_per_party);
         assert_eq!(b.material_calls, r.primitive_requests_per_party);
-        let records = dealer.audit.unwrap();
+        let records = dealer.audit.take().unwrap();
         let mut consumed = std::collections::BTreeSet::new();
         for record in records {
             assert!(consumed.insert((record.role, record.kernel.ordinal, record.pc)));
