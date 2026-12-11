@@ -875,3 +875,120 @@ domain, width, guard, exact gamma codes, lane intervals, ordered packed
 coefficient digests, output intervals and limits. It is a numeric
 certificate, not a custody token. Existing terminal coefficients, outputs
 and tests are unchanged.
+
+### Proposed private pair successor
+
+Reuse `ControlLink` and the existing 41-byte `frame`/`receive` format.
+Authentication comes from the original, role-pinned, request-owned endpoint;
+the frame's role byte is checked against that endpoint, not used to establish
+its identity. Endpoint drop closes it, and the adapter must honor the original
+absolute deadline. The generated Unix streams exercise ordering and faults;
+they do not qualify a provider transport. The evaluator peer exchange remains
+responsible for MAC/word agreement before staging; it cannot speak for either
+dealer-facing terminal receipt.
+
+**Interface sketch.** Leave `pair_terminal_oracle`, gamma terminal/retirement
+callers, and their frames unchanged. Add a private opt-in branch alongside
+the oracle in `gamma/gate_up.rs`; share the completion logic through
+`STAGED`. Use separate dealer and evaluator owner types with private fields
+and consuming transitions (names below are design names):
+
+```text
+AcceptedGamma + ExpectedPair -> StagedDealerPair
+PendingGamma  + ExpectedPair -> StagedEvaluatorPair<Role>
+StagedDealerPair    .acknowledge(self) -> AcknowledgedDealerPair
+StagedEvaluatorPair .acknowledge(self) -> AcknowledgedEvaluatorPair<Role>
+AcknowledgedDealerPair    .consume(self, OpaqueIssuer) -> SuccessorResult
+AcknowledgedEvaluatorPair .consume(self, OpaqueImporter<Role>) -> SuccessorResult
+```
+
+Both branches hold the original `PairPermit` through the handoff, including its
+inline dot storage, original gamma tiles, predecessor and leases. “Original”
+means the same owner and allocations; moving an inline Rust owner need not
+preserve its stack address. `ExpectedPair` comes from each principal's local
+admitted schedule. `OpaqueIssuer` and `OpaqueImporter` are sealed, bound
+capabilities, not callbacks with access to raw words. Only the private
+successor implementation may borrow the pair in-owner for one use. No raw
+accessor, word-vector repack, oracle return, replacement owner, or evaluator
+access to dealer masks. The evaluator's acknowledged type means it has
+accepted the dealer's post-ACK authorization, not merely that it sent an ACK.
+
+**Binding.** Before pair READY, each principal independently checks its actual
+gamma owner against the locally expected `GammaSchedule` (including gamma
+issuance, output wire, source, guard, table/gamma commitment, and tile
+coverage). Check request/plan/session, norm site, row index, consumer and use
+ordinal via `row_key`; pin gate then up descriptors with their output sites,
+wires, lane, Q24 format and native consumer contract. Reserve before scanning
+coefficients. Recompute coefficient and numeric certificate bindings from the
+same ordered rows; compare against the local pin from `2f343544`, not a digest
+learned from the peer or from the resulting words. Derive a fixed-width,
+domain-separated admission digest over the existing pair binding, the ordered
+descriptor bindings, numeric certificate, and locally scheduled successor
+issuance. The latter is fresh, nonzero and distinct from predecessors; bind
+the opaque successor material to the digest and expected role. No masked
+word, mask, or private-word digest is sent to the dealer as proof of receipt.
+
+**Ordering and ownership.**
+
+1. Existing pair prefix: the dealer validates both READYs before either
+   GRANT; evaluators finish MAC/peer agreement before their own `STAGED`;
+   dealer validates both `STAGED` before either post-stage send.
+2. The opt-in branch sends a distinct `PAIR_FINAL` control record on both
+   original endpoints (no legacy marker in this branch). Evaluator validates
+   its exact digest, role and state before sending `PAIR_ACK`. It retains
+   custody and waits. Neither `PAIR_FINAL`, local ACK send, nor `STAGED`
+   authorizes material use.
+3. Dealer reads exactly one `PAIR_ACK` on each original endpoint, validates
+   the kind, local expected digest, role, state and live deadline for each,
+   and forms a private bilateral receipt token only after both pass. A bit
+   for each endpoint is sufficient; a count or a receipt supplied by the
+   other endpoint is insufficient. Inside `consume`, only the bilateral
+   dealer type can send `PAIR_ADMIT` on both endpoints and enter the opaque
+   issuer, in that order.
+4. Each evaluator validates its role's `PAIR_ADMIT` after its own ACK and
+   spends its pending owner once. It can enter the opaque importer only for
+   material authenticated by the successor contract to that exact admission
+   and role. A failed second `PAIR_ADMIT` send returns before issuer entry;
+   the first evaluator may have seen authorization but cannot start without
+   the material. A successful send is not proof of delivery, and this
+   barrier does not replace successor completion/publication rules.
+
+**Refusal and retirement.** Spend the scheduled one-use slot before the first
+pair I/O. The retained owner enforces local linear use; the request scheduler
+must also prevent recreating the same slot from a fresh owner or endpoint.
+A wrong or stale record fails the active transition;
+never search past it, retry, reconnect, or accept an ACK out of phase. A
+duplicate from role 0 cannot satisfy role 1, and a fresh transport attempt
+cannot restore the burned slot. After both finals arrive, loss of role 1 ACK
+leaves role 0's receipt recorded but produces zero `PAIR_ADMIT`, opaque issuer
+calls, native material bytes or evaluator starts. Return on EOF/deadline and
+retire both dealer endpoints; evaluators retire on EOF or that same deadline.
+There is no synchronous cross-principal rollback guarantee.
+
+Keep the predecessor and leases inside the owning guard across every
+fallible step. In retirement, zeroize inline dots before their pair charge
+can refund; drop original tiles (each destroys its zeroizing backing before
+its native lease), then gamma lease, then predecessor/endpoint custody and
+finally pair lease. Redeem only inside the successor owner, which retains the
+guard until its last use; no returned result may borrow the guard. Re-quote
+actual owner/transition layouts and the maximum simultaneous frame scratch
+before implementing, retain the existing 3,584-byte static coefficient
+charge once per principal, and check the ledger at destruction/refund seams,
+not only after return.
+
+**First generated checks.** Trace the `FINAL → ACK → ADMIT` records with an
+opaque counting issuer/importer and no native material. Require one issuer
+entry and one import per role on success. Inject second-ACK loss after both
+finals arrive, swapped-role ACK, old issuance, duplicate-role ACK, wrong
+descriptor/certificate, and deadline expiry after the first ACK; assert
+zero issuer entries and both role owners retired on each refusal. Observe
+original tile identities and zeroization before lease refunds on success
+and late abort. The latest native selectors and existing terminal loss
+fixture remain independent of these checks.
+
+The remaining material blocker is a reviewed opaque issuer/importer that can
+spend the original pair under the correct coupled-mask contract and provide
+role-local, pair-bound one-use admission. The existing native packet import
+only checks its own native context and leaves monotonic admission to the
+caller. Until the successor contract is supplied, the barrier can be checked
+with a stand-in but cannot qualify protected native ingress.
