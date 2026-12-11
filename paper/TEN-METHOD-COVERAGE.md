@@ -3201,6 +3201,98 @@ admission screen before protected qualification; generated V accuracy
 does not establish the pinned numeric screen. Existing pinned QK and
 INT8 paths retain their previous selectors and commitments.
 
+**Frozen CPU-only K+V selection and floor25 diagnostic.** Executable and
+generated tests: `64d883f6a1d745f3cfb9dc3355a03fcadffc78b6`. The diagnostic
+derives a candidate K+V digest from the existing publisher-authenticated
+config and shard at revision `7ae557604adf67be50417f59c2c2f167def9a775`.
+The transcript hashes the header and bounded BF16 ranges, in order:
+five embedding rows, layer-0 input RMSNorm, K weights and bias, then V
+weights and bias. The same shard descriptor authenticates the whole file
+and stages **470,016 B** of selected tensor bytes, at most **28,672 B**
+per tensor read. Identity and inventory checks precede retirement, and
+the descriptor is closed before numeric evaluation. The report's
+`candidate_selection_sha256` is diagnostic evidence only; protected
+K+V still requires a separately supplied, independently reviewed pin.
+
+The 4+1 diagnostic validates four signed BFV product bounds per
+projection, checks actual clear product centering and full-word
+recombination, and verifies wide and exact-floor lane bounds. K and V
+derive their units independently. The 640 V floor25 codes and V
+inverse unit must match a scalar integer oracle that re-quantizes the
+original BF16-expanded weights, bias and normalized rows without
+limbs or planner coefficients. The independent FP64 affine reference
+requires NRMSE ≤1% and maximum error/reference RMS ≤5%; failure yields
+`accuracy_refusal`, with no fallback. No units, input arrays, codes or
+dealer material enter the report. The unchanged **4,325,568,968 B**
+protected K/V entry quote conservatively covers CPU-only overlap; no
+BFV, provider, network or provisioning runs.
+
+Generated regressions independently compute the ordered digest,
+check descriptor closure before analysis, refuse a publisher mismatch
+and final-V mutation, withhold the report after a late monitor veto,
+and preserve an occupied output. Negative signed floor is checked
+explicitly. The focused non-HE suite passed **208** tests (3 skipped,
+31 deselected). No pinned checkpoint was looked up or opened.
+
+**Review and later execution:** Independently review the executable diff
+from `62361233` and the launcher below. Verify selection order, K/V unit
+independence, admission arithmetic, scalar and FP64 references,
+aggregate-only report, and monitor handoff before public no-replace
+publication. For a separately authorized run, use a clean detached
+checkout at the executable pin and the existing verified isolated
+`a7574dec` Python environment (`PYTHON`, absolute). Before the real branch,
+confirm exclusivity, scratch/report filesystem space, ≥4,325,568,968 B
+available memory, normal pressure, and swap-used and cumulative swapout
+baselines. Set explicit absolute `CACHE` and fresh absolute `REPORT`
+under an existing owned directory; use `BINDING_ONLY=0` only for that
+authorized run. Keep the live 2 GiB reserve, 8 GiB sampled aggregate
+RSS cap, normal pressure and strictly zero growth in both swap counters
+through retirement/handoff, and verify pressure and swap again after
+cleanup. Require exit zero and a complete aggregate report; require
+`status: pass` for numeric qualification. Stop on refusal or timeout;
+confirm process retirement and check for private report staging before
+releasing the slot. Binding-only runs import CPU modules and check the
+quote without resolving any checkpoint path. The launcher passed shell
+syntax and binding-only checks with `CACHE` and `REPORT` unset.
+
+```sh
+(
+  set -eu
+  test "$(git rev-parse HEAD)" = 64d883f6a1d745f3cfb9dc3355a03fcadffc78b6
+  git diff --quiet HEAD -- examples/benchmarks tests/test_qwen_bumblebee_trained_key.py
+  test -z "$(git ls-files --others --exclude-standard -- examples/benchmarks)"
+  unset PYTHONHOME PYTHONPATH HF_HUB_CACHE
+  export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1
+  export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1
+  export NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1
+  "$PYTHON" -E -s -c '
+from pathlib import Path
+import sys, sysconfig
+import numpy, pllm
+from examples.benchmarks import qwen_bumblebee_clear_kv as audit
+assert sys.prefix != sys.base_prefix and sys.version_info[:2] == (3, 13)
+site = Path(sysconfig.get_path("purelib")).resolve()
+assert site.is_relative_to(Path(sys.prefix).resolve())
+for module in (numpy, pllm):
+    assert Path(module.__file__).resolve().is_relative_to(site)
+for module in (audit, audit.key, audit.wide, audit.precision, audit.clear):
+    assert Path(module.__file__).resolve().parent == Path.cwd() / "examples/benchmarks"
+assert audit.key.linear.REVISION == "7ae557604adf67be50417f59c2c2f167def9a775"
+assert audit.wide.radix_kv_resource_quote(
+    source_backing_bytes=audit.key.CHECKPOINT_BYTES)["launch_available_bytes"] == 4_325_568_968
+'
+  case "${BINDING_ONLY:-1}" in
+    1) exit 0 ;;
+    0) ;;
+    *) exit 2 ;;
+  esac
+  case "$CACHE" in /*) ;; *) exit 2 ;; esac
+  case "$REPORT" in /*) ;; *) exit 2 ;; esac
+  /usr/bin/timeout -k 15 120 "$PYTHON" -E -s -m examples.benchmarks.qwen_bumblebee_clear_kv \
+    --cache-root "$CACHE" --output "$REPORT"
+)
+```
+
 The next consumer still needs a protected conversion from QK's
 `S_q*S_k` denominator to the softmax unit with the exact `1/8` factor,
 a certified logit range and five-position normalization/weighted-V
