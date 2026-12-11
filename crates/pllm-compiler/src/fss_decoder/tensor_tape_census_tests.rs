@@ -1,4 +1,4 @@
-//! Tiny generated imports only. Source pins cover packet multiplicities by
+//! Tiny generated imports only. Source pins cover frames and packet counts by
 //! selection/node. The public schedule supplies PCs and order independently
 //! of dealer callbacks; neither packet contents nor keys are retained.
 use super::{mixed_gate_builder, BASE_COSINE, BASE_EMBEDDING};
@@ -32,6 +32,7 @@ struct Walk {
     nodes: usize,
     kernels: usize,
     quote: FloorTransportQuote,
+    frames: BTreeMap<(usize, usize), usize>,
     histogram: BTreeMap<(usize, usize, usize), usize>,
     steps: Vec<Step>,
 }
@@ -58,7 +59,10 @@ impl MaterialVisitor for Walk {
             })
             .ok_or(Error::Context)?;
         let wave = (!plan.is_atomic_vector()).then(|| wavefront::Schedule::new(plan)).transpose()?;
+        let before = self.quote.peer_frames_per_holder;
         self.quote.kernel(plan, wave.as_ref().map(|w| w.resources()))?;
+        *self.frames.entry((selection, node)).or_default() +=
+            self.quote.peer_frames_per_holder - before;
         let mut record = |pc| -> Result<(), Error> {
             let bound = plan.step_transport_resources(pc)?.packet_bytes_bound;
             *self.histogram.entry((selection, node, bound)).or_default() += 1;
@@ -176,15 +180,21 @@ fn ordinary_tensor_holder_census() {
         };
         let mut walk = Walk {
             root, nodes: p.nodes.len(), kernels: 0, quote: FloorTransportQuote::default(),
-            histogram: BTreeMap::new(), steps: Vec::new(),
+            frames: BTreeMap::new(), histogram: BTreeMap::new(), steps: Vec::new(),
         };
         p.visit_material(root, &mut walk).unwrap();
         let mut hash = Sha256::new();
         for (&(selection, node, size), &count) in &walk.histogram {
+            if let Some(rounds) = walk.frames.remove(&(selection, node)) {
+                for field in [selection, node, rounds] {
+                    hash.update((field as u64).to_le_bytes());
+                }
+            }
             for field in [selection, node, size, count] {
                 hash.update((field as u64).to_le_bytes());
             }
         }
+        assert!(walk.frames.is_empty());
         assert_eq!(Digest::from_sha256(hash.finalize().into()).as_str(), ledger.as_str());
         let quote = walk.quote;
         assert_eq!(walk.steps.len(), records);

@@ -14,6 +14,61 @@ import program_pin_reference as proof
 from test_checked_energy_tape_reference import PRODUCT, TAPE_OVERHEAD, selection_packets, silu_packets
 
 
+def scheduled_frames(plan, clamp, *, generated=False):
+    """Per-holder peer frames for this width-two, two-row fixture only.
+
+    Each ready depth fits one group. A predicate opens then ANDs (2 frames);
+    its arithmetic bit conversion adds one. Other secret steps cost one.
+    Parallel branches share the maximum cost at each depth.
+    """
+    compare = 2 + 1
+    # norm_exact_energy::compile_tree: parallel bounds, member, keep, square;
+    # one checked merge (children_ok overlaps keep); norm::index runs all
+    # comparisons and shifts together, then chains 49 mantissa/exponent muxes.
+    screen = compare + 3
+    merge = compare + 2
+    index = max(compare, 2) + 49
+    finish = 1 + 1 + 2  # rsqrt, multiply, two floors; validity mux overlaps.
+    tree = screen + merge + index + finish
+    # runtime::Norm: ordinary tensors both rows, generated visits each alone.
+    # Both still append one sticky validity AND per padded row.
+    norm = tree * (2 if generated else 1) + 2
+    # gates::softmax_inner: cap, parallel low/high exp tables (longer high
+    # branch), product and positive floor, reciprocal, normalized product.
+    mux = compare + 1
+    exp = max(1 + 1, 2 + 1) + 1 + 2
+    softmax = mux + exp + (2 + 1) + (1 + 2)
+    costs = {
+        "token_lookup": 2,  # One atomic vector per padded row.
+        "rms_norm": norm,
+        "linear": 1, "output_head": 1, "attention_scale": 1,
+        "rotary_embedding": 1,  # All four terms per pair floored together.
+        "attention_scores": 2, "attention_values": 2, "multiply": 2,
+        "silu": 1 + mux + clamp * mux + 1,  # Floor, abs, clamp, lookup.
+        "greedy_token_selection": 2 * mux,  # Three leaves, two levels.
+    }
+    operations = plan["prefill"]["operations"]
+    result = {}
+    for selection in range(2):
+        for node, op in enumerate(operations):
+            kind = op["operator"]
+            if kind == "softmax":
+                # Two queries; only the last query of selection 1 needs max.
+                result[selection, node] = 2 * softmax + selection * mux
+            elif kind in costs:
+                result[selection, node] = costs[kind]
+    result[1, len(operations)] = 1  # Both final token masks in one group.
+    return result
+
+
+def test_generated_frame_reference():
+    plan = proof.semantic_plan()
+    generated = scheduled_frames(plan, 0, generated=True)
+    ordinary = scheduled_frames(plan, 0)
+    assert sum(generated.values()) == 951  # exact_energy_completion_tests.rs
+    assert [v - ordinary[k] for k, v in generated.items() if v != ordinary[k]] == [67] * 6
+
+
 def census(word):
     plan = proof.semantic_plan()
     gate = "model.layers.0.mlp.gate_proj.weight"
@@ -26,6 +81,7 @@ def census(word):
     clamp = int(lower < -1023 or upper > 1023)
     excess = max(0, 1 + max(upper, ~lower).bit_length() - 10) * (1 + clamp)
     ledger = sha256()
+    frames = scheduled_frames(plan, clamp)
     records = payload = 0
     for selection, prefix in enumerate((1, 2)):
         rows, lanes = selection_packets(plan, prefix, 2, by_node=True)
@@ -33,17 +89,17 @@ def census(word):
         rows[activation] = Counter(silu_packets(lo, hi) * lanes)
         if selection == 1:
             rows[len(nodes)] = Counter([PRODUCT] * 2)
+        assert set(rows) == {n for s, n in frames if s == selection}
         for node, histogram in rows.items():
+            ledger.update(pack("<3Q", selection, node, frames[selection, node]))
             for size, count in sorted(histogram.items()):
                 ledger.update(pack("<4Q", selection, node, size, count))
                 records += count
                 payload += size * count
-    # Existing native base pin; predicate opening + Boolean AND, B2A and
-    # select per clamped selection (four lanes share each wavefront round).
     assert records == 4037 + 8 * 3 * clamp
     assert payload == 3975644 + 8 * (1184 * clamp + 52 * excess)
     return (word, program, ledger.hexdigest(), lo, hi, clamp, excess, records,
-            951 + 8 * clamp, payload, records * TAPE_OVERHEAD)
+            sum(frames.values()), payload, records * TAPE_OVERHEAD)
 
 
 def test_tensor_tape_census():
