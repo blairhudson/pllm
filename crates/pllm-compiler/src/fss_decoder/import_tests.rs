@@ -5,8 +5,8 @@ use serde_json::json;
 fn builder(rotary: bool) -> SourceBuilder {
     builder_with_capacity(rotary, Capacity::Capsule)
 }
-fn builder_with_capacity(rotary: bool, capacity: Capacity) -> SourceBuilder {
-    let config = if rotary {
+fn config(rotary: bool) -> serde_json::Value {
+    if rotary {
         json!({"model_type":"qwen2","hidden_size":2,"intermediate_size":2,
             "num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,
             "vocab_size":3,"max_position_embeddings":4,"hidden_act":"silu",
@@ -14,9 +14,11 @@ fn builder_with_capacity(rotary: bool, capacity: Capacity) -> SourceBuilder {
     } else {
         json!({"model_type":"gpt2","n_embd":2,"n_head":1,"n_layer":1,
             "n_positions":4,"vocab_size":3,"n_inner":2})
-    };
+    }
+}
+fn builder_with_capacity(rotary: bool, capacity: Capacity) -> SourceBuilder {
     SourceBuilder::new_with_capacity(
-        &canonical_bytes(&config),
+        &canonical_bytes(&config(rotary)),
         1,
         2,
         if rotary {
@@ -53,6 +55,189 @@ fn decoder_file_import_preserves_original_and_canonical_source_identities() {
             }
         }
     }
+}
+
+#[test]
+fn mixed_ieee_1_plus_2_matches_independent_source_pins() {
+    use pllm_types::Digest;
+    use WeightDtype::{Bf16, F16, F32};
+
+    // Independent Python reference: tests/fixtures/fss_decoder/source_digest_reference.py.
+    const IEEE: &str = "c1a3fe59c1124a174a4864d2a69bc69eebf9de564d309f015781f800dfb25df6";
+    const Q12: &str = "15982cb0ad1e19d65de4f8f7036c4974bf7e86b1f19b5491e6af68cbe3edc963";
+    const BASE_EMBEDDING: u32 = 0x3e00_0000;
+    const BASE_COSINE: u32 = 0x3f0a_5140;
+
+    let import = |embedding: u32, key_cosine: u32, chunk: usize| {
+        let mut builder = SourceBuilder::new_with_capacity(
+            &canonical_bytes(&config(true)),
+            1,
+            2,
+            sdk::DENSE_ROPE_CHECKED_ENERGY_NUMERIC,
+            Capacity::Decoder,
+        )
+        .unwrap();
+        let tensors: [(&str, WeightDtype, &[usize], &[u32]); 14] = [
+            (
+                "model.embed_tokens.weight",
+                F32,
+                &[3, 2],
+                &[
+                    embedding,
+                    0xbe80_0000,
+                    0x3e80_0000,
+                    0x3ec0_0000,
+                    0xbf00_0000,
+                    0x3f20_0000,
+                ],
+            ),
+            (
+                "model.layers.0.input_layernorm.weight",
+                Bf16,
+                &[2],
+                &[0x3f81, 0x3f80],
+            ),
+            (
+                "model.layers.0.mlp.down_proj.weight",
+                F16,
+                &[2, 2],
+                &[0x3000, 0xb400, 0x3800, 0x3400],
+            ),
+            (
+                "model.layers.0.mlp.gate_proj.weight",
+                F16,
+                &[2, 2],
+                &[0xb000, 0x3400, 0x3000, 0xb800],
+            ),
+            (
+                "model.layers.0.mlp.up_proj.weight",
+                Bf16,
+                &[2, 2],
+                &[0x3e00, 0x3e80, 0xbe00, 0x3f00],
+            ),
+            (
+                "model.layers.0.post_attention_layernorm.weight",
+                F16,
+                &[2],
+                &[0x3c00, 0x3c10],
+            ),
+            (
+                "model.layers.0.self_attn.k_proj.bias",
+                F32,
+                &[2],
+                &[0x3c80_0000, 0xbc00_0000],
+            ),
+            (
+                "model.layers.0.self_attn.k_proj.weight",
+                Bf16,
+                &[2, 2],
+                &[0x3e80, 0xbf00, 0x3e00, 0xbe80],
+            ),
+            (
+                "model.layers.0.self_attn.o_proj.weight",
+                F16,
+                &[2, 2],
+                &[0x3400, 0x3800, 0xb400, 0x3000],
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.bias",
+                F16,
+                &[2],
+                &[0x2400, 0xa000],
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.weight",
+                F32,
+                &[2, 2],
+                &[0x3e80_0000, 0xbe00_0000, 0x3f00_0000, 0xbec0_0000],
+            ),
+            (
+                "model.layers.0.self_attn.v_proj.bias",
+                Bf16,
+                &[2],
+                &[0xbc00, 0x3d00],
+            ),
+            (
+                "model.layers.0.self_attn.v_proj.weight",
+                Bf16,
+                &[2, 2],
+                &[0xbe80, 0x3e00, 0x3f00, 0x3e80],
+            ),
+            ("model.norm.weight", Bf16, &[2], &[0x3f80, 0x3f82]),
+        ];
+        let operations = [
+            ("layer.0.rope_k", key_cosine),
+            ("layer.0.rope_q", BASE_COSINE),
+        ];
+        let admitted = builder.admitted().unwrap();
+        assert_eq!(
+            admitted
+                .source_shapes
+                .iter()
+                .map(|(name, shape)| (name.as_str(), shape.as_slice()))
+                .collect::<Vec<_>>(),
+            tensors.map(|(name, _, shape, _)| (name, shape)),
+        );
+        assert_eq!(
+            admitted
+                .rotary_shapes
+                .iter()
+                .map(|(name, shape)| (name.as_str(), shape.as_slice()))
+                .collect::<Vec<_>>(),
+            operations.map(|(name, _)| (name, &[2, 2][..])),
+        );
+
+        for (name, dtype, shape, words) in tensors {
+            assert_eq!(words.len(), elements(shape).unwrap());
+            let width = if matches!(dtype, F32) { 4 } else { 2 };
+            for (frame, words) in words.chunks(chunk).enumerate() {
+                let mut payload = Vec::with_capacity(width * words.len());
+                for word in words {
+                    payload.extend_from_slice(&word.to_le_bytes()[..width]);
+                }
+                builder
+                    .append(name, dtype, frame * chunk, &payload)
+                    .unwrap();
+            }
+        }
+        for (operation, cosine) in operations {
+            let cosine = [0x3f80_0000, 0x3f80_0000, cosine, cosine].map(u32::to_le_bytes);
+            let sine = [0u32, 0, 0x3f57_6aa4, 0x3f57_6aa4].map(u32::to_le_bytes);
+            for (frame, (cosine, sine)) in cosine.chunks(chunk).zip(sine.chunks(chunk)).enumerate()
+            {
+                builder
+                    .append_rotary(
+                        operation,
+                        frame * chunk,
+                        cosine.as_flattened(),
+                        sine.as_flattened(),
+                    )
+                    .unwrap();
+            }
+        }
+        let imported = builder.seal_source().unwrap();
+        (
+            Digest::from_sha256(imported.input_digest),
+            Digest::from_sha256(imported.source.digest()),
+        )
+    };
+
+    for chunk in [1, 6] {
+        let (ieee, q12) = import(BASE_EMBEDDING, BASE_COSINE, chunk);
+        assert_eq!((ieee.as_str(), q12.as_str()), (IEEE, Q12));
+    }
+
+    let (ieee, q12) = import(0x3e00_0001, BASE_COSINE, 1); // One IEEE bit, still Q12 512.
+    assert_ne!(ieee.as_str(), IEEE);
+    assert_eq!(q12.as_str(), Q12);
+
+    let (ieee, q12) = import(0x3e00_4000, BASE_COSINE, 1); // Crosses into Q12 513.
+    assert_ne!(ieee.as_str(), IEEE);
+    assert_ne!(q12.as_str(), Q12);
+
+    let (ieee, q12) = import(BASE_EMBEDDING, 0x3f0a_5141, 1); // Rotary binds raw F32 too.
+    assert_ne!(ieee.as_str(), IEEE);
+    assert_ne!(q12.as_str(), Q12);
 }
 
 #[test]
