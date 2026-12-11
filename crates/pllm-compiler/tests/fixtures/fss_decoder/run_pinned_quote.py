@@ -197,9 +197,13 @@ def _main(args):
         from pllm.runtime.fss_benchmark_audit import MODEL, REVISION
 
         model = Model.hf(MODEL, revision=REVISION, local_files_only=True)
-        result = _compare(join._supervise_pinned(
-            model, plan, reader=reader, quote=quote, directory=directory, timeout=600,
-        ), directory)
+        try:
+            scalar = join._supervise_pinned(
+                model, plan, reader=reader, quote=quote, directory=directory, timeout=600,
+            )
+        except join.ScalarRefusal as error:
+            raise SystemExit(str(error)) from None
+        result = _compare(scalar, directory)
     print(json.dumps({"phase": mode[2:], "retired": True, **result}, sort_keys=True), flush=True)
 
 

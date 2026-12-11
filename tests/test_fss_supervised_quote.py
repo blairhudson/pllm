@@ -198,6 +198,8 @@ raise SystemExit(44)
     (False, fault) for fault in (
         None, "memory", "disk", "lock", "reader", "frame", "quote", "cancel", "receipt",
         "oversize", "late_veto", "scratch_unknown",
+        "compile_refusal", "scan_refusal", "wrong_stage", "terminal_timeout",
+        "refusal_cleanup", "refusal_resource",
     )
 ] + [(True, fault) for fault in (None, "stream_disk", "late_veto")])
 def test_generated_supervised_quote(tmp_path, monkeypatch, streaming, fault):
@@ -238,11 +240,13 @@ def test_generated_supervised_quote(tmp_path, monkeypatch, streaming, fault):
     scratch.mkdir()
     rmtree = shutil.rmtree
     removals = []
+    terminal_reached = []
 
     def remove(path, *args, **kwargs):
         if Path(path).parent == scratch:
             removals.append(path)
-            if fault == "scratch_unknown":
+            terminal_reached.append((Path(path) / "terminal-ready").is_file())
+            if fault in {"scratch_unknown", "refusal_cleanup"}:
                 raise OSError("generated scratch retirement unconfirmed")
         return rmtree(path, *args, **kwargs)
 
@@ -252,6 +256,23 @@ def test_generated_supervised_quote(tmp_path, monkeypatch, streaming, fault):
         "execution_admitted": False, "layout": join.LAYOUT,
     } | {k: [1] * 32 for k in join.DIGESTS} | {k: 0 for k in join.COUNTS}
     result["records_per_holder"] = 4037
+    result["timing"] = dict(zip(join.TIMING_FIELDS, (17, 19, 23)))
+    refusal = {
+        "schema": join.REFUSAL_SCHEMA, "stage": "scan",
+        "detail": "aggregate_reservation", "gate": None, "error": "resource",
+        "required": None, "used": 67108865, "limit": 67108864,
+        "timing": result["timing"],
+    }
+    if fault == "compile_refusal":
+        refusal.update(stage="compile", detail="source_compile", gate="work",
+                       required=7, used=11, limit=16,
+                       timing=result["timing"] | {"scan_ns": None})
+    elif fault == "wrong_stage":
+        # Valid detail for compilation, paired with an incompatible scan stage.
+        refusal.update(detail="source_compile")
+    refusal_fault = fault in {
+        "compile_refusal", "scan_refusal", "wrong_stage", "refusal_cleanup", "refusal_resource",
+    }
     reader_code = """
 import io, os, sys
 from pathlib import Path
@@ -268,7 +289,8 @@ raw = buf.getvalue()
     if fault == "frame":
         reader_code += 'raw = b"!" + raw[1:]\n'
     reader_code += "Path(output).write_bytes(raw)\n"
-    receipt = json.dumps(result if fault != "receipt" else result | {"extra": 1}).encode()
+    terminal = refusal if refusal_fault else result
+    receipt = json.dumps(terminal if fault != "receipt" else terminal | {"extra": 1}).encode()
     if fault == "oversize":
         receipt = receipt.ljust(join.RESULT_BYTES + 1)
     legacy = struct.pack("<IIIf", 0, 0, 4, 1.5) + b"done"
@@ -293,6 +315,9 @@ assert packet == {struct.pack("<I", len(config)) + config + control!r}
 if {streaming!r}:
     assert path.with_name("reader.frames").read_bytes() == {spool!r}
     assert path.with_name("reader.frames").stat().st_mode & 0o077 == 0
+path.with_name("terminal-ready").touch()
+if {fault == 'terminal_timeout'!r}:
+    time.sleep(20)
 os.write(1, b"test harness banner must not reach result\\n")
 os.write(3, {receipt!r})
 sys.exit({2 if fault == "quote" else 0})
@@ -327,7 +352,8 @@ sys.exit({2 if fault == "quote" else 0})
 
     def snapshot():
         # Veto only the actual final observation, after all custody and refunds.
-        if fault == "late_veto" and scope and scope[0].final_request:
+        if ((fault == "late_veto" and scope and scope[0].final_request)
+                or (fault == "refusal_resource" and scope and scope[0].final_request)):
             assert launched[0].stdout.closed
             assert all(not psutil.pid_exists(c.pid) for c in launched)
             assert not list(scratch.iterdir())
@@ -345,7 +371,7 @@ sys.exit({2 if fault == "quote" else 0})
             root, model, pins, {"x": ((1,), "F32") if streaming else (1,)}, reader=reader,
             quote=("/bin/sh", "-c", CHILD, "generated-quote", sys.executable, str(quote_script)),
             directory=scratch,
-            timeout=10, snapshot=snapshot,
+            timeout=2 if fault == "terminal_timeout" else 10, snapshot=snapshot,
             stream_backing=(join.SCRATCH_BYTES if fault == "stream_disk" else 0) if streaming else None,
             cancelled=lambda: fault == "cancel" and len(launched) == 2
             and launched[0].stdout.closed,
@@ -362,14 +388,30 @@ sys.exit({2 if fault == "quote" else 0})
             "oversize": "exceeds byte limit", "late_veto": "observation|pressure",
             "scratch_unknown": "scratch retirement unconfirmed",
             "stream_disk": "generated streaming disk envelope",
+            "compile_refusal": "stage=compile detail=source_compile gate=work error=resource",
+            "scan_refusal": "stage=scan detail=aggregate_reservation error=resource",
+            "wrong_stage": "generated scalar refusal differs",
+            "terminal_timeout": "deadline expired",
+            "refusal_cleanup": "scratch retirement unconfirmed",
+            "refusal_resource": "observation|pressure",
         }
-        with pytest.raises((ValueError, RuntimeError, OSError), match=expected[fault]):
+        with pytest.raises((ValueError, RuntimeError, OSError), match=expected[fault]) as caught:
             run()
+        if refusal_fault or fault == "terminal_timeout":
+            assert terminal_reached == [True]
+            assert not scope[0]._scopefull.records["result"].started
+            if fault in {"compile_refusal", "scan_refusal"}:
+                assert type(caught.value) is join.ScalarRefusal
+                assert caught.value.diagnostics == refusal
+            else:
+                assert not isinstance(caught.value, join.ScalarRefusal)
+                if fault in {"refusal_cleanup", "refusal_resource"}:
+                    assert caught.value.__cause__.diagnostics == refusal
     assert len(launched) == (0 if fault in {"memory", "disk"} else 2)
     assert all(not psutil.pid_exists(child.pid) for child in launched)
     if launched:
         assert launched[0].stdout.closed
-    if fault == "scratch_unknown":
+    if fault in {"scratch_unknown", "refusal_cleanup"}:
         assert len(removals) == 1 and list(scratch.iterdir()) == removals
         retained, = (slot for token, slot in ledger._capacity._cleanup.items()
                      if token not in original_cleanup)

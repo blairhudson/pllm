@@ -25,19 +25,17 @@ const STREAM_CONTROL_BYTES: u64 = 64 << 10;
 const ARG_PREFIX: &str = "PLLM_FSS_QUOTE_";
 const PINNED_CONTROL_BYTES: u64 = 4 * streaming::CONTRACT_BYTES as u64;
 
-fn receive_quote(
+fn receive_draft(
     path: &Path,
-    budget: Duration,
+    cancelled: impl Fn() -> bool + Copy,
     memory: usize,
     disk: u64,
     device: u64,
     config_digest: &str,
     streaming: bool,
     manifest_digest: Option<&str>,
-    output: &mut [u8; RESULT_BYTES],
-) -> Result<usize, &'static str> {
-    let start = Instant::now();
-    let cancelled = || start.elapsed() >= budget;
+    timings: &mut QuoteTimings,
+) -> Result<FundedQuoteDraft, &'static str> {
     let read_packet = |path: &Path| loop {
         if cancelled() {
             return Err("input timeout");
@@ -218,18 +216,23 @@ fn receive_quote(
                 .map_err(|_| "stream envelope")?;
             digest
         };
-        streaming::append_spool(path, device, bytes, digest, &tensors, &mut draft, cancelled)?;
-        drop(tensors);
-        streaming::append_rotary(&mut draft, rotary, cancelled)?;
-    } else {
-        import_frames(&mut packet, &mut draft.0, &inventory).map_err(|error| match error {
-            super::super::descriptor::Refusal::Append => "F32 append",
-            _ => "ordered F32 frames",
+        measure(&mut timings.native_import_ns, || {
+            streaming::append_spool(path, device, bytes, digest, &tensors, &mut draft, cancelled)?;
+            drop(tensors);
+            streaming::append_rotary(&mut draft, rotary, cancelled)
         })?;
-        drop(packet);
-        append_fixture_rotary(&mut draft.0);
+    } else {
+        measure(&mut timings.native_import_ns, || {
+            import_frames(&mut packet, &mut draft.0, &inventory).map_err(|error| match error {
+                super::super::descriptor::Refusal::Append => "F32 append",
+                _ => "ordered F32 frames",
+            })?;
+            drop(packet);
+            append_fixture_rotary(&mut draft.0);
+            Ok::<(), &'static str>(())
+        })?;
     }
-    quote_only(draft, cancelled, output).map_err(|_| "consuming quote")
+    Ok(draft)
 }
 
 #[test]
@@ -238,28 +241,31 @@ fn generated_quote_child() {
     let arg = |name: &str| std::env::var(format!("{ARG_PREFIX}{name}")).unwrap();
     let budget = arg("SECONDS").parse::<f64>().unwrap();
     assert!(budget > 0. && budget <= 600.);
+    let start = Instant::now();
+    let budget = Duration::from_secs_f64(budget);
+    let cancelled = || start.elapsed() >= budget;
     let mut result = [0; RESULT_BYTES];
+    let mut timings = QuoteTimings::default();
     let fds = || fs::read_dir("/dev/fd").unwrap().count();
     let before = fds();
     let manifest = std::env::var(format!("{ARG_PREFIX}PHYSICAL_MANIFEST"))
         .ok()
         .filter(|digest| !digest.is_empty());
-    let receipt = receive_quote(
+    let draft = receive_draft(
         Path::new(&arg("PACKET")),
-        Duration::from_secs_f64(budget),
+        cancelled,
         arg("MEMORY").parse().unwrap(),
         arg("DISK").parse().unwrap(),
         arg("DEVICE").parse().unwrap(),
         &arg("CONFIG_DIGEST"),
         std::env::var(format!("{ARG_PREFIX}STREAM")).is_ok_and(|mode| mode == "1"),
         manifest.as_deref(),
-        &mut result,
+        &mut timings,
     );
-    assert_eq!(fds(), before); // Includes packet and ordinary file-backed source owners.
-    let size = match receipt {
-        Ok(size) => size,
+    let draft = match draft {
+        Ok(draft) => draft,
         Err(reason) => {
-            assert_eq!(result, [0; RESULT_BYTES]);
+            assert_eq!(fds(), before);
             // Distinguish expected refusals from test panics and early crashes.
             std::process::exit(match reason {
                 "locked config digest" => 41,
@@ -275,6 +281,19 @@ fn generated_quote_child() {
                 _ => panic!("unexpected generated quote refusal: {reason}"),
             });
         }
+    };
+    let terminal = quote_only(draft, cancelled, &mut result, &mut timings);
+    assert_eq!(fds(), before); // Includes packet and ordinary file-backed source owners.
+    let size = match terminal {
+        Ok(size) => size,
+        Err(Refusal::Quote(refusal)) => {
+            assert_eq!(result, [0; RESULT_BYTES]);
+            let mut writer = std::io::Cursor::new(result.as_mut_slice());
+            serde_json::to_writer(&mut writer, &TerminalRefusal::from_quote(&refusal, timings))
+                .unwrap();
+            writer.position() as usize
+        }
+        Err(error) => panic!("unexpected generated quote adapter failure: {error:?}"),
     };
     assert!(size < RESULT_BYTES);
     OpenOptions::new()

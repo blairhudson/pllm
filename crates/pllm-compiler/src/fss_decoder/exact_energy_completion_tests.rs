@@ -159,17 +159,35 @@ impl CandidateQuote {
 fn scan_imported_candidate(
     builder: SourceBuilder,
 ) -> Result<ImportedCandidatePrice, ImportedCandidateRefusal> {
-    scan_imported_candidate_checked(builder, &mut || Ok(()))
+    scan_imported_candidate_checked(builder, &mut || Ok(()), &mut QuoteTimings::default())
+}
+
+#[derive(Clone, Copy, Default, serde::Serialize)]
+struct QuoteTimings {
+    native_import_ns: Option<u64>,
+    compile_ns: Option<u64>,
+    scan_ns: Option<u64>,
+}
+
+fn measure<T>(elapsed: &mut Option<u64>, operation: impl FnOnce() -> T) -> T {
+    let start = std::time::Instant::now();
+    let result = operation();
+    // A bound of 600 s is enforced at the surrounding qualification boundary.
+    let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    *elapsed = Some(elapsed.unwrap_or_default().saturating_add(ns));
+    result
 }
 
 fn scan_imported_candidate_checked(
     builder: SourceBuilder,
     check: &mut impl FnMut() -> Result<(), ImportedCandidateRefusal>,
+    timings: &mut QuoteTimings,
 ) -> Result<ImportedCandidatePrice, ImportedCandidateRefusal> {
     use ImportedCandidateRefusal::*;
 
     check()?;
-    let imported = builder.seal_source().map_err(Seal)?;
+    let imported =
+        measure(&mut timings.native_import_ns, || builder.seal_source()).map_err(Seal)?;
     check()?;
     if imported.outputs != 2
         || imported.resolved.is_some()
@@ -177,11 +195,15 @@ fn scan_imported_candidate_checked(
     {
         return Err(Binding);
     }
-    let ownership =
-        compile_ownership(&imported.plan, &imported.source, imported.phases).map_err(Ownership)?;
+    let ownership = measure(&mut timings.compile_ns, || {
+        compile_ownership(&imported.plan, &imported.source, imported.phases)
+    })
+    .map_err(Ownership)?;
     check()?;
-    let quote =
-        CandidateQuote::compile_context(&imported.plan, imported.source).map_err(Compile)?;
+    let quote = measure(&mut timings.compile_ns, || {
+        CandidateQuote::compile_context(&imported.plan, imported.source)
+    })
+    .map_err(Compile)?;
     let binding = QuoteBinding::of(&quote.0);
     if binding.profile != crate::fss_decoder::sdk::GENERATED_EXACT_ENERGY_NUMERIC
         || binding.layout.0 != 1
@@ -199,7 +221,7 @@ fn scan_imported_candidate_checked(
     // No additional descriptor or semantic plan lives through the scan.
     drop(imported.plan);
     check()?;
-    let scan = quote.scan(binding).map_err(Scan)?;
+    let scan = measure(&mut timings.scan_ns, || quote.scan(binding)).map_err(Scan)?;
     check()?;
     if scan.kernels() != resources.kernels
         || scan.primitive_requests_per_party() != resources.primitive_requests_per_party

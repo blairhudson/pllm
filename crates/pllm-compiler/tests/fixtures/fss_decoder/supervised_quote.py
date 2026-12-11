@@ -41,6 +41,19 @@ RESERVE_BYTES = 2 << 30
 PROFILE = "fusefss.generated-exact-energy-ring50-q12.v1"
 LAYOUT = [1, 2, 2, 3]
 SCHEMA = "pllm.fss.source-qualification-quote.v2"
+REFUSAL_SCHEMA = "pllm.fss.scalar-qualification-refusal.v1"
+TIMING_FIELDS = ("native_import_ns", "compile_ns", "scan_ns")
+COMPILE_STAGES = {"source_seal", "compile_ownership", "source_compile",
+                  "runtime_preflight", "resource_quote"}
+COMPILE_GATES = {"source_assembly", "ownership", "program_construction",
+                 "kernel_construction", "resource_accounting", "kernels", "work",
+                 "material_bytes", "frame_bytes", "public_copy_bytes", "native_bytes"}
+SCAN_STAGES = {"manifest", "replay_guard", "schedule_walk", "plan_transport",
+               "wavefront", "kernel_counts", "cumulative_packets", "transport_peak",
+               "schedule_consistency", "aggregate_owners", "aggregate_arithmetic",
+               "batch_resources", "aggregate_reservation"}
+NATIVE_ERRORS = {"domain", "unsupported", "resource", "allocation", "randomness",
+                 "context", "consumed"}
 DIGESTS = ("source", "plan", "input_digest")
 COUNTS = ("work", "material_bytes", "frame_bytes", "public_copy_bytes",
           "source_disk_bytes", "source_reservation_bytes", "ingestion_peak_bytes",
@@ -135,10 +148,75 @@ def _check_frames(raw, inventory):
         raise ValueError("generated frame terminal differs")
 
 
-def _receipt(raw, layout=LAYOUT):
-    row = json.loads(raw)
+def _scalar(value):
+    return type(value) is int and 0 <= value < 1 << 53
+
+
+def _timing(row):
+    if (type(row) is not dict or set(row) != set(TIMING_FIELDS)
+            or any(value is not None and not _scalar(value) for value in row.values())):
+        raise ValueError("generated scalar timing differs")
+    phases = tuple(row[key] is not None for key in TIMING_FIELDS)
+    if phases not in ((False, False, False), (True, False, False),
+                      (True, True, False), (True, True, True)):
+        raise ValueError("generated scalar timing differs")
+    return sum(phases)
+
+
+class ScalarRefusal(RuntimeError):
+    """Closed diagnostics returned only after final custody checks."""
+
+    def __init__(self, row):
+        self.diagnostics = row
+        fields = ("stage", "detail", "gate", "error", "required", "used", "limit")
+        values = {key: row[key] for key in fields} | row["timing"]
+        super().__init__("qualification scalar refused: " + " ".join(
+            f"{key}={value}" for key, value in values.items() if value is not None))
+
+
+def _scalar_refusal(row):
+    if set(row) != {"schema", "stage", "detail", "gate", "error", "required",
+                    "used", "limit", "timing"}:
+        raise ValueError("generated scalar refusal differs")
+    stage, detail, gate, error = (row[key] for key in ("stage", "detail", "gate", "error"))
+    if (type(stage) is not str or type(error) is not str
+            or any(value is not None and type(value) is not str for value in (detail, gate))):
+        raise ValueError("generated scalar refusal differs")
+    required, used, limit = (row[key] for key in ("required", "used", "limit"))
+    counters = required, used, limit
+    phases = _timing(row["timing"])
+    if stage == "compile":
+        valid = (phases == 2 and error in NATIVE_ERRORS
+                 and ((detail in COMPILE_STAGES and gate in COMPILE_GATES)
+                      or (detail is gate is None and counters == (None, None, None))))
+    elif stage == "scan":
+        valid = (phases == 3 and error in NATIVE_ERRORS and detail in SCAN_STAGES
+                 and gate is required is None and (used is None) == (limit is None))
+    else:
+        valid = (detail is gate is None and counters == (None, None, None) and (
+            (stage == "timeout" and error == "cancelled")
+            or (stage == "ownership" and error in NATIVE_ERRORS and phases == 2)
+            or (stage == "seal" and error in NATIVE_ERRORS and phases == 1)
+            or (stage == "binding" and error == "context" and phases in (1, 2))
+            or (stage == "counts" and error == "context" and phases == 3)))
+    if not valid or any(value is not None and not _scalar(value) for value in counters):
+        raise ValueError("generated scalar refusal differs")
+    return ScalarRefusal(row)
+
+
+def _unique_object(pairs):
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise ValueError("generated scalar terminal repeats a field")
+    return row
+
+
+def _scalar_terminal(raw, layout=LAYOUT):
+    row = json.loads(raw, object_pairs_hook=_unique_object)
+    if type(row) is dict and row.get("schema") == REFUSAL_SCHEMA:
+        return _scalar_refusal(row)
     if (type(row) is not dict or set(row) != {
-            "schema", "profile", "execution_admitted", "layout", *DIGESTS, *COUNTS}
+            "schema", "profile", "execution_admitted", "layout", "timing", *DIGESTS, *COUNTS}
             or row["schema"] != SCHEMA or row["profile"] != PROFILE
             or row["execution_admitted"] is not False
             or row["layout"] != list(layout)
@@ -146,8 +224,10 @@ def _receipt(raw, layout=LAYOUT):
             or any(type(row[k]) is not list or len(row[k]) != 32
                    or any(type(n) is not int or not 0 <= n < 256 for n in row[k])
                    for k in DIGESTS)
-            or any(type(row[k]) is not int or not 0 <= row[k] < 1 << 53 for k in COUNTS)):
+            or any(not _scalar(row[k]) for k in COUNTS)):
         raise ValueError("generated scalar receipt differs")
+    if _timing(row["timing"]) != 3:
+        raise ValueError("generated scalar receipt lacks complete timing")
     return row
 
 
@@ -449,10 +529,20 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
             _write_input(scratch / "quote.digest", frames)
         running()
         raw = scope.collect_bounded_result(quote_child, timeout=scope.remaining(deadline))
-        if plan is None:
-            result = _receipt(raw)
-        else:
-            result = _receipt(raw, RECEIPT_LAYOUT)
+        result = _scalar_terminal(raw, LAYOUT if plan is None else RECEIPT_LAYOUT)
+        if isinstance(result, ScalarRefusal):
+            # Hold the semantic refusal privately while checking custody and
+            # live health. Never run the success decision or result record.
+            try:
+                selection.recheck()
+                drain()
+                scope.publication_eligible()
+                scope._stop_monitor()
+                running()
+            except BaseException as veto:
+                raise veto from result
+            raise result
+        if plan is not None:
             if (result["work"] > WORK_LIMIT or result["source_disk_bytes"] != plan.backing_bytes
                     or result["scan_peak_bytes"] > plan.memory_bytes):
                 raise ValueError("qualification scalar exceeds funded plan")
@@ -476,6 +566,9 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
                 # Process-scope release does not prove lease retirement.
                 # Leave cleanup with its slot and retain the child refusal.
                 raise drain_error from error
+        if isinstance(error, ScalarRefusal):
+            if entry.state != "RELEASED":
+                raise scope.terminal_failure from error
         raise
 
 
