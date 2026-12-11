@@ -1818,6 +1818,74 @@ comparison output sets `qualification_eligible: false` and
 before using later evidence for qualification. The ordinary checked-energy
 trained request still needs its own binding and evidence.
 
+##### Generated 1+2 commitment comparison
+
+At `71f7664db710dcac5e90736bb473759b9e5a0390`, one locked, offline,
+serial Rust 1.85.1 Cargo invocation ran exactly these two libtest selectors:
+
+- `fss_decoder::import::tests::mixed_ieee_1_plus_2_matches_independent_source_pins`
+- `fss_decoder::import::tests::mixed_ieee_1_plus_2_matches_independent_program_pin`
+
+Both passed (0 failed, 0 ignored, 0.12 s of test time). The tiny generated
+F32/F16/BF16 fixture uses 1 input and 2 selections. The source comparison
+exercises `seal_source` with two frame partitions. A same-bin weight change
+changes only the original IEEE digest; a crossed-bin change and a same-bin
+rotary IEEE change each change both digests. The program comparison checks
+the admitted semantic plan and seals the genuine checked-energy Decoder
+builder with TensorV1.
+
+| Independent generated commitment | SHA-256 |
+| --- | --- |
+| Original IEEE input | `c1a3fe59c1124a174a4864d2a69bc69eebf9de564d309f015781f800dfb25df6` |
+| Canonical Q12 source | `15982cb0ad1e19d65de4f8f7036c4974bf7e86b1f19b5491e6af68cbe3edc963` |
+| Semantic decoder plan | `f064ff8ee1153f7047635c01c0993aaae79fea5414c388ce9e09419c31a38728` |
+| Compiled TensorV1 program | `c7c6c88cab1a431a80aa970dfa499762ba2d6dfe5690a25920cba74b772d8110` |
+
+The independent program reference changes only node 2's affine proof
+maximum row L1 (`14,745,600` to `14,745,601`). IEEE, Q12 and semantic
+identities, numerical bounds, and the other 33 seals stay fixed. The changed
+seal rebinds the ledger and yields program pin
+`3a5dbb2e0d3c5c18cf54b7554bffc6cdac311a45882126058ba388ac3d0d8b3f`.
+The Rust comparator rejects that alternative expectation against the same
+genuine import.
+
+Ordinary log: `target/fss-import-pins-71f7664d._cqfpdgj/cargo.log`.
+Sampled peak aggregate RSS was 3,717,562,368 B (3.46 GiB); minimum
+availability was 8,045,264,896 B (7.49 GiB). Pressure stayed normal and
+swap usage and Mach Swapouts stayed flat through the terminal check.
+The monitor and Cargo group retired, the detached worktree was deregistered,
+scratch was removed, and the slot was released. This packet did not open
+checkpoints, run providers, build a wheel, or execute a scalar quote or
+trained request.
+
+##### Smallest independent full-width commitment step
+
+Derive the full-width **semantic plan** from the already reviewed metadata:
+reconcile the locked Qwen2 config (including normalized RMS epsilon, RoPE,
+head geometry, and tied embedding) with the attested tensor contract, then
+extend `semantic_plan_reference.py` to describe both phases for all 24 layers
+at 1+2. Check ordered operators, GQA shapes, typed per-layer KV state and
+token feedback; hash the canonical `pllm.decoder_plan.v1` document and
+freeze it before comparing with native metadata. The existing reference is
+fixed to the tiny fixture; the existing metadata ACK checks physical
+geometry and costs. Neither supplies the full-width semantic pin. This is
+a metadata-only step and needs no second native import.
+
+That semantic pin is an input to the compiled program commitment, not the
+scalar receipt's `plan` field, which holds the **compiled program** digest.
+The publisher shard, layout, and rotary metadata commitments do not supply
+the canonical coefficient streams. Independently deriving `input_digest` and
+`source` still needs authorized authenticated weight ranges: ordered IEEE
+bytes for the former, Q12 words for the latter, and the specified rotary
+encoding for both. The generated source reference establishes the format
+and mutation controls; its in-memory fixture serializer is not a full-width
+streaming implementation. The compiled pin also needs independently derived
+coefficient-dependent bounds, ordered proof seals and the correct profile,
+capacity and schedule. The tiny ordinary checked-energy program reference
+cannot pin the separate scalar diagnostic profile or the full-width trained
+program. None of the three independent full-width trained pins is supplied
+by the generated passes or the existing metadata.
+
 PUMA still needs the sealed proof-free leaf wired through compact RMS/rotary
 caller query and control accounting. Its current universal validation quote
 charges 806,701,248 visits per call versus 1,198,272 previously. A measured
