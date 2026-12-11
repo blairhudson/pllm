@@ -94,7 +94,7 @@ def softmax_row(active):
     )
 
 
-def selection_packets(plan, prefix, padded_rows):
+def selection_packets(plan, prefix, padded_rows, *, by_node=False):
     """Return minimum packet histogram by operation and optional clamp lanes."""
     # Fixed-prefix lowering widens the pinned prefill graph to both physical
     # rows. Only the softmax support and last-row extraction use the prefix.
@@ -105,7 +105,7 @@ def selection_packets(plan, prefix, padded_rows):
                       if op["operator"] == "output_head")
     packets = {}
     optional_clamps = 0
-    for op in operations:
+    for node, op in enumerate(operations):
         kind = op["operator"]
         if kind in LOCAL_OPERATORS:
             continue
@@ -144,7 +144,7 @@ def selection_packets(plan, prefix, padded_rows):
             copies = vocabulary - 1
         else:
             raise ValueError(f"unpriced operator: {kind}")
-        packets.setdefault(kind, Counter()).update({
+        packets.setdefault(node if by_node else kind, Counter()).update({
             size: count * copies for size, count in recipe.items()
         })
     return packets, optional_clamps

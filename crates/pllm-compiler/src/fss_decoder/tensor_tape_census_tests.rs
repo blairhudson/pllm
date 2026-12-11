@@ -1,0 +1,213 @@
+//! Tiny generated imports only. Source pins cover packet multiplicities by
+//! selection/node. The public schedule supplies PCs and order independently
+//! of dealer callbacks; neither packet contents nor keys are retained.
+use super::{mixed_gate_builder, BASE_COSINE, BASE_EMBEDDING};
+use crate::fss_decoder::{
+    import::FloorTransportQuote, program::Code, sdk, transport::{self, DealerTransport, MaterialRequest},
+    Error, MaterialVisitor, OnlineSchedule,
+};
+use pllm_garble::{
+    fusefss_backend::composition::{wavefront, Plan},
+    shared_rescale_reference::Context,
+};
+use pllm_types::Digest;
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
+
+#[derive(serde::Deserialize)]
+struct Pin(
+    String, String, String, i64, i64, usize, usize, usize, usize, usize, usize,
+);
+
+struct Step {
+    ordinal: usize,
+    operation: [u8; 32],
+    plan: [u8; 32],
+    pc: usize,
+    bound: usize,
+}
+
+struct Walk {
+    root: Context,
+    nodes: usize,
+    kernels: usize,
+    quote: FloorTransportQuote,
+    histogram: BTreeMap<(usize, usize, usize), usize>,
+    steps: Vec<Step>,
+}
+
+impl MaterialVisitor for Walk {
+    fn visit(&mut self, context: Context, plan: &Plan<'_>) -> Result<(), Error> {
+        // Invocation IDs use the post-charge kernel count, dealer ordinals
+        // are zero-based. The final validity mask is node N of selection 1.
+        let ordinal = self.kernels;
+        self.kernels += 1;
+        let (selection, node) = (0usize..2)
+            .flat_map(|s| (0..self.nodes + s).map(move |n| (s, n)))
+            .find(|&(s, n)| {
+                let id: [u8; 32] = Sha256::new()
+                    .chain_update(b"pllm.fss-decoder.invocation.v1\0")
+                    .chain_update(self.root.plan)
+                    .chain_update(self.root.operation)
+                    .chain_update((s as u64).to_le_bytes())
+                    .chain_update((n as u64).to_le_bytes())
+                    .chain_update((self.kernels as u64).to_le_bytes())
+                    .finalize()
+                    .into();
+                id == context.operation
+            })
+            .ok_or(Error::Context)?;
+        let wave = (!plan.is_atomic_vector()).then(|| wavefront::Schedule::new(plan)).transpose()?;
+        self.quote.kernel(plan, wave.as_ref().map(|w| w.resources()))?;
+        let mut record = |pc| -> Result<(), Error> {
+            let bound = plan.step_transport_resources(pc)?.packet_bytes_bound;
+            *self.histogram.entry((selection, node, bound)).or_default() += 1;
+            self.steps.push(Step {
+                ordinal, operation: context.operation, plan: plan.digest(), pc, bound,
+            });
+            Ok(())
+        };
+        if let Some(w) = wave {
+            w.material_steps().try_for_each(&mut record)?;
+        } else {
+            plan.material_steps().try_for_each(&mut record)?;
+        }
+        Ok(())
+    }
+
+    fn cancel(&mut self) {
+        self.steps.clear();
+    }
+}
+
+impl Walk {
+    fn matches(&self, index: usize, request: MaterialRequest) -> bool {
+        let k = request.kernel;
+        self.steps.get(index / 2).is_some_and(|step| {
+            request.role as usize == index % 2
+                && k.ordinal == step.ordinal
+                && k.plan_digest == step.plan
+                && k.context.plan == self.root.plan
+                && k.context.session == self.root.session
+                && k.context.first_tensor_index == self.root.first_tensor_index
+                && k.context.operation == step.operation
+                && request.pc == step.pc
+                && request.packet_bytes_bound == step.bound
+        })
+    }
+}
+
+struct Check<'a> {
+    walk: &'a Walk,
+    index: usize,
+    payload: [usize; 2],
+    finished: bool,
+    equal_size_control: bool,
+}
+
+impl DealerTransport for Check<'_> {
+    fn deliver(&mut self, request: MaterialRequest, packet: &[u8]) -> Result<(), Error> {
+        // Shared material_wire envelope: namespace[8], kind, recipient.
+        if !self.walk.matches(self.index, request)
+            || packet.len() != request.packet_bytes_bound
+            || packet.get(9) != Some(&request.role)
+        {
+            return Err(Error::Context);
+        }
+        // Swapping holders or moving a record across equal-priced PCs
+        // preserves all byte totals. Both must fail the same comparator.
+        assert!(!self.walk.matches(self.index ^ 1, request));
+        if self.index >= 2 {
+            let previous = &self.walk.steps[self.index / 2 - 1];
+            if previous.ordinal == request.kernel.ordinal && previous.bound == packet.len() {
+                assert!(!self.walk.matches(self.index - 2, request));
+                self.equal_size_control = true;
+            }
+        }
+        self.payload[request.role as usize] += packet.len();
+        self.index += 1;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), Error> {
+        if self.index != 2 * self.walk.steps.len() {
+            return Err(Error::Context);
+        }
+        self.finished = true;
+        Ok(())
+    }
+
+    fn cancel(&mut self) {
+        self.finished = false;
+    }
+}
+
+fn ordinary(profile: &str, schedule: OnlineSchedule) -> bool {
+    profile == sdk::DENSE_ROPE_CHECKED_ENERGY_NUMERIC && schedule == OnlineSchedule::TensorV1
+}
+
+#[test]
+fn ordinary_tensor_holder_census() {
+    let pins: [Pin; 3] = serde_json::from_str(include_str!(
+        "../../tests/fixtures/fss_decoder/tensor_tape_census.json"
+    )).unwrap();
+    assert!(!ordinary(sdk::GENERATED_EXACT_ENERGY_NUMERIC, OnlineSchedule::TensorV1));
+    assert!(!ordinary(sdk::DENSE_ROPE_CHECKED_ENERGY_NUMERIC, OnlineSchedule::WavefrontV1));
+    for Pin(word, program, ledger, lo, hi, c, w, records, frames, payload, overhead) in pins {
+        let gate = u32::from_str_radix(&word, 16).unwrap();
+        let p = mixed_gate_builder(BASE_EMBEDDING, BASE_COSINE, 6, gate)
+            .seal_with_schedule(OnlineSchedule::TensorV1).unwrap().program;
+        assert!(ordinary(p.profile(), p.online_schedule()));
+        assert_eq!(Digest::from_sha256(p.digest()).as_str(), program.as_str());
+        let mut inputs = p.nodes.iter().filter_map(|n| match n.code {
+            Code::Activation { silu: true, input } => Some(p.nodes[input].range),
+            _ => None,
+        });
+        let range = inputs.next().unwrap();
+        assert!(inputs.next().is_none());
+        assert_eq!((range.lo, range.hi), (lo, hi));
+        let (a, b) = (range.lo >> 6, range.hi >> 6);
+        let clamp = usize::from(a < -1023 || b > 1023);
+        let bits = (65 - b.max(!a).leading_zeros() as usize).max(10);
+        assert_eq!((clamp, (bits - 10) * (1 + clamp)), (c, w));
+
+        let root = Context {
+            plan: p.digest(), session: [3; 32], operation: [4; 32], first_tensor_index: 0,
+        };
+        let mut walk = Walk {
+            root, nodes: p.nodes.len(), kernels: 0, quote: FloorTransportQuote::default(),
+            histogram: BTreeMap::new(), steps: Vec::new(),
+        };
+        p.visit_material(root, &mut walk).unwrap();
+        let mut hash = Sha256::new();
+        for (&(selection, node, size), &count) in &walk.histogram {
+            for field in [selection, node, size, count] {
+                hash.update((field as u64).to_le_bytes());
+            }
+        }
+        assert_eq!(Digest::from_sha256(hash.finalize().into()).as_str(), ledger.as_str());
+        let quote = walk.quote;
+        assert_eq!(walk.steps.len(), records);
+        assert_eq!(quote.records_per_holder, records);
+        assert_eq!(quote.peer_frames_per_holder, frames);
+        assert_eq!(quote.packet_bytes_per_holder_bound, payload);
+        assert_eq!(quote.largest_packet_bytes_bound, 43_256);
+        assert_eq!(quote.replay_guard_disk_bytes_per_holder(p.capacity()).unwrap(), 270_336);
+        let scan = transport::admit(&p, root).unwrap();
+        assert_eq!(scan.kernels(), walk.kernels);
+        assert_eq!(scan.primitive_requests_per_party(), records);
+        assert_eq!(scan.frames_per_party(), frames);
+        assert_eq!(scan.cumulative_packet_bytes_per_party_bound(), payload);
+        assert_eq!(scan.largest_packet_bytes(), 43_256);
+        assert_eq!(scan.guard_disk_bytes(), 270_336);
+        let mut check = Check {
+            walk: &walk, index: 0, payload: [0; 2], finished: false, equal_size_control: false,
+        };
+        transport::prepare(&p, root, &mut check).unwrap();
+        assert!(check.finished && check.equal_size_control);
+        for bytes in check.payload {
+            assert_eq!(bytes, payload);
+            assert_eq!(bytes + 40 * (check.index / 2), payload + overhead);
+        }
+    }
+}

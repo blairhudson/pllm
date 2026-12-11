@@ -65,6 +65,13 @@ const BASE_EMBEDDING: u32 = 0x3e00_0000;
 const BASE_COSINE: u32 = 0x3f0a_5140;
 
 fn mixed_ieee_1_plus_2_builder(embedding: u32, key_cosine: u32, chunk: usize) -> SourceBuilder {
+    mixed_gate_builder(embedding, key_cosine, chunk, 0xb800)
+}
+
+#[path = "tensor_tape_census_tests.rs"]
+mod tensor_tape_census;
+
+fn mixed_gate_builder(embedding: u32, key_cosine: u32, chunk: usize, gate: u32) -> SourceBuilder {
     use WeightDtype::{Bf16, F16, F32};
     let mut builder = SourceBuilder::new_with_capacity(
         &canonical_bytes(&config(true)),
@@ -104,7 +111,7 @@ fn mixed_ieee_1_plus_2_builder(embedding: u32, key_cosine: u32, chunk: usize) ->
             "model.layers.0.mlp.gate_proj.weight",
             F16,
             &[2, 2],
-            &[0xb000, 0x3400, 0x3000, 0xb800],
+            &[0xb000, 0x3400, 0x3000, gate],
         ),
         (
             "model.layers.0.mlp.up_proj.weight",
