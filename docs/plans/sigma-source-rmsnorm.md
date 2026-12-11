@@ -346,3 +346,33 @@ product/cast schedule, consume the actual original Q24 predecessors in native
 `[down, attention residual]` order, and proceed through both RMSNorm floors and
 gamma only after bilateral completion. Full-head context, the protected down
 owner, and their trained range/custody qualification remain open.
+
+### Private predecessor join validation
+
+Validate the private join in a later generated-native slot, separately from
+the frozen `cd41802d` packet. From the reviewed checkout, with Rust 1.85.1
+and a fresh disposable `CARGO_TARGET_DIR`:
+
+```sh
+RUST_MIN_STACK=8388608 cargo +1.85.1 test --locked --offline -j1 \
+  -p pllm-garble --lib \
+  masked_wire_reference::public_projection::residual_floor::row_energy::retained::source_producer::tests::consumes_distinct_local_rows_and_adds_in_the_ring \
+  -- --exact --test-threads=1
+```
+
+Expect one test: Q24 inputs `-1024` and `-2048` fit their declared bounds
+and sum to `-3072`. The shared floor gives `-1`; flooring the inputs before
+the join gives `-2`. The fixture also checks same-value reissuance, reversed
+owners, an incomplete second row and wrong backing width.
+
+The two producers do not expose a compatible bilateral handoff yet.
+`ProjectionRow` can complete a native gated projection for one principal;
+`SourceProducer` authenticates two native projection slots. Neither returns
+a bilateral down owner tied to the exact protected gate/SiLU/up inputs,
+phase and row, pinned down coefficients and product cast. The protected
+O+skip fixture can consume the original producer after both evaluator
+receipts, but `LocalTiledNormRequest` lowers that backing directly into its
+first floor/energy attempt. It does not retain a separately scheduled
+one-use Q24 branch for the second norm. Wiring must wait for those owner
+contracts; a public pin, a native release packet or the first Q12 floor
+cannot substitute for them.

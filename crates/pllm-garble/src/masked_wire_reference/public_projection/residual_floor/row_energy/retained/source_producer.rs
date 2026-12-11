@@ -87,12 +87,13 @@ mod tests {
         ));
     }
 
+    const Q24_PREDECESSORS: [i64; 2] = [-1024, -2048];
+
     fn completed_tile(row: &mut ProjectionRow<'_, '_>, index: usize, evaluating: bool) {
         // Stand-in for a completed native tile. Only the fixture touches words.
-        const VALUES: [i64; 2] = [-1024, -6144];
         let mask_word = mask(N) - index as u64;
         let word = if evaluating {
-            mask_word.wrapping_add(VALUES[index] as u64) & mask(N)
+            mask_word.wrapping_add(Q24_PREDECESSORS[index] as u64) & mask(N)
         } else {
             mask_word
         };
@@ -138,9 +139,14 @@ mod tests {
         assert_eq!(dealer.first, POSITION.first_tensor_index);
         assert_eq!(masks.magic, RESIDUAL_OUTPUT);
         for (&value, &r) in values.masks.iter().zip(masks.masks.iter()) {
-            // Negative fractional Q24 sum; flooring either input loses bits.
-            assert_eq!(signed(value.wrapping_sub(r) & mask(N), N), -7168);
+            let actual = signed(value.wrapping_sub(r) & mask(N), N);
+            assert_eq!(actual, -3072);
+            assert_eq!(actual >> SHIFT, -1);
         }
+        assert_eq!(
+            (Q24_PREDECESSORS[0] >> SHIFT) + (Q24_PREDECESSORS[1] >> SHIFT),
+            -2
+        );
 
         let owner = producer();
         let [mut left, mut right] = owner.rows().unwrap();
