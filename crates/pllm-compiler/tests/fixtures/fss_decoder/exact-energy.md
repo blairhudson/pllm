@@ -1552,16 +1552,21 @@ HF_HUB_OFFLINE=1 "$RUNTIME/bin/python" -IB "$F/run_publisher_header.py" \
   --pinned "$RUNTIME" "$WHEEL" "$WHEEL_SHA256" "$SCRATCH" "$REVIEW/storage.json"
 ```
 
-`storage.json` is private reviewer output; refusal creates no destination
-and leaves an existing destination untouched. Exit **74** with
-`publisher header output committed; staging cleanup failed` means the complete
-file was committed after the final resource check, but its private staging
-sibling could not be removed. Keep `storage.json` intact and do not rerun.
-Treat cleanup as incomplete; reconcile only the private `.storage.json.*.tmp`
-sibling after confirming it is a hard link to the same file. Do not report or
-commit the rows. Stderr on clean success is aggregate-only. Confirm scratch
-emptiness before accepting a clean result. Do not retry on refusal or treat
-this as a full-width executable quote.
+`storage.json` is private reviewer output. Use the pinned command's exit
+status as the result:
+
+| Exit | Disposition |
+| --- | --- |
+| **0** | Complete output committed, staging sibling removed, and aggregate success log written and flushed. |
+| **1** | Pre-commit refusal. No new destination; any existing destination is unchanged. |
+| **74** | Complete output committed; staging cleanup failed. Treat cleanup as incomplete. Reconcile only the private `.storage.json.*.tmp` sibling after confirming it is a hard link to `storage.json`. |
+| **75** | Complete output committed and staging sibling removed; success-log write or flush failed. The log may be incomplete or absent. |
+
+Post-commit diagnostics are best effort; a broken stderr cannot replace exit
+74 or 75. Keep `storage.json` intact on either exit. An unexpected process
+status does not establish whether publication completed. Do not retry, report
+or commit the rows. Confirm scratch emptiness before accepting a clean result.
+This pass does not establish a full-width executable quote.
 
 The real private launcher still needs to join that reviewed packet and
 `_select_pinned_lock` to the metadata-only branch under the existing grants,

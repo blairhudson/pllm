@@ -76,13 +76,33 @@ class ExactWheelImports:
         return spec
 
 
+def _write_status(message):
+    line = message + "\n"
+    if sys.stderr.write(line) != len(line):
+        raise OSError("short publisher header status write")
+    sys.stderr.flush()
+
+
+def _exit_committed(status, diagnostic):
+    try:
+        _write_status(diagnostic)
+    except (Exception, KeyboardInterrupt):
+        pass
+    # Reader, leases and scope have retired. Python's shutdown flush can
+    # replace the authoritative status with 120 on the same broken stream.
+    os._exit(status)
+
+
 def _publish_pinned(attestation, scratch, destination, reader):
     try:
-        attestation._run_pinned(scratch, destination, reader=reader)
+        receipt = attestation._run_pinned(scratch, destination, reader=reader)
     except attestation.PublishedOutputCleanupError as error:
-        print(str(error), file=sys.stderr)
-        return 74
-    return 0
+        _exit_committed(74, str(error))
+    try:
+        _write_status(receipt)
+    except (Exception, KeyboardInterrupt):
+        _exit_committed(75, "publisher header output committed; success log failed")
+    os._exit(0)
 
 
 def _main(args):
@@ -120,7 +140,7 @@ def _main(args):
         case "--pinned", [scratch, destination]:
             reader = (sys.executable, "-IB", str(Path(__file__).resolve()), "--reader",
                       str(environment), str(wheel), digest)
-            return _publish_pinned(attestation, Path(scratch), Path(destination), reader)
+            _publish_pinned(attestation, Path(scratch), Path(destination), reader)
         case "--reader", [control, end]:
             attestation._read_child(Path(control), float(end), expected_pins=attestation.PINNED_HEADER)
         case _:

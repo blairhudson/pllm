@@ -32,6 +32,7 @@ def _digest(raw):
     None, "lock_grant", "hash_grant", "memory_grant", "scratch_grant", "parent",
     "member", "extent", "publisher", "header", "substitution", "late_member", "late_veto", "oversize",
     "output_write", "output_flush", "output_fsync", "occupied", "post_link_unlink",
+    "pinned_success", "success_log_write", "success_log_flush",
 ])
 def test_supervised_publisher_header(tmp_path, monkeypatch, capsys, fault):
     monkeypatch.syspath_prepend(str(FIXTURE))
@@ -194,12 +195,13 @@ def test_supervised_publisher_header(tmp_path, monkeypatch, capsys, fault):
         lock_grant = replace(lock_grant, read_bytes=lock_grant.read_bytes - 1)
     read_grant = replace(price, hash_input_bytes=price.hash_input_bytes - 1) if fault == "hash_grant" else price
 
+    # Generated controls inject their fixture reader; real invocations use the frozen launcher.
+    reader = (sys.executable, "-B", "-c",
+              f"import sys; sys.path.insert(0, {str(FIXTURE)!r}); "
+              "from pathlib import Path; from attest_publisher_header import _read_child; "
+              "_read_child(Path(sys.argv[1]), float(sys.argv[2]))")
+
     def run():
-        # Generated controls inject their fixture reader; real invocations use the frozen launcher.
-        reader = (sys.executable, "-B", "-c",
-                  f"import sys; sys.path.insert(0, {str(FIXTURE)!r}); "
-                  "from pathlib import Path; from attest_publisher_header import _read_child; "
-                  "_read_child(Path(sys.argv[1]), float(sys.argv[2]))")
         return attestation._supervise(
             select, lock_pins, pins, lock_grant=lock_grant, read_grant=read_grant,
             memory_grant=memory - int(fault == "memory_grant"),
@@ -208,13 +210,58 @@ def test_supervised_publisher_header(tmp_path, monkeypatch, capsys, fault):
             directory=scratch, timeout=10, snapshot=snapshot, destination=destination, reader=reader,
         )
 
+    pinned = fault in {"post_link_unlink", "pinned_success", "success_log_write", "success_log_flush"}
     if fault is None:
         assert run() == (("a", (1,), "F32"), ("z", (1, 2), "BF16"))
-    elif fault == "post_link_unlink":
-        from run_publisher_header import _publish_pinned
+    elif pinned:
+        import run_publisher_header as launcher
 
-        monkeypatch.setattr(attestation, "_run_pinned", lambda *_args, **_kwargs: run())
-        assert _publish_pinned(attestation, scratch, destination, ()) == 74
+        def select_generated(selected_model, *, cancelled):
+            assert selected_model == model
+            return select(cancelled)
+
+        def process_exit(code):
+            raise SystemExit(code)
+
+        calls = []
+
+        class BrokenSuccessLog:
+            def write(self, line):
+                assert destination.is_file() and list(review.iterdir()) == [destination]
+                calls.append(line)
+                if fault == "success_log_write":
+                    raise OSError("injected success-log write failure")
+                return len(line)
+
+            def flush(self):
+                calls.append("flush")
+                raise OSError("injected buffered success-log flush failure")
+
+        scope_init = attestation.ExecutionResourceScope.__init__
+
+        def init_generated_scope(scope, policy, **kwargs):
+            scope_init(scope, policy, **{**kwargs, "snapshot": snapshot})
+
+        with monkeypatch.context() as patch:
+            patch.setitem(sys.modules, "pllm.runtime.fss_benchmark_audit", SimpleNamespace(
+                MODEL=model.source, REVISION=model.revision, SNAPSHOT_PINS=lock_pins,
+            ))
+            patch.setattr(attestation, "PINNED_HEADER", pins)
+            patch.setattr(attestation, "_select_pinned_lock", select_generated)
+            patch.setattr(attestation.ExecutionResourceScope, "__init__", init_generated_scope)
+            patch.setattr(launcher.os, "_exit", process_exit)
+            if fault.startswith("success_log_"):
+                patch.setattr(sys, "stderr", BrokenSuccessLog())
+            with pytest.raises(SystemExit) as exit_status:
+                launcher._publish_pinned(attestation, scratch, destination, reader)
+        assert exit_status.value.code == {"post_link_unlink": 74, "pinned_success": 0}.get(fault, 75)
+        if fault.startswith("success_log_"):
+            assert json.loads(calls[0])["retired"] is True
+            assert calls[1:] == (
+                ["flush", "publisher header output committed; success log failed\n", "flush"]
+                if fault == "success_log_flush" else
+                ["publisher header output committed; success log failed\n"]
+            )
     else:
         match = {
             "lock_grant": "read_bytes unfunded", "hash_grant": "hash_input_bytes unfunded",
@@ -236,10 +283,10 @@ def test_supervised_publisher_header(tmp_path, monkeypatch, capsys, fault):
     assert all(child.stdout.closed and not psutil.pid_exists(child.pid) and scope._scopefull.state == "RELEASED"
                for scope, child in launches)
     assert not list(scratch.iterdir())
-    if fault in {None, "post_link_unlink"}:
+    if fault is None or pinned:
         assert destination.read_bytes() == b'[["a",[1],"F32"],["z",[1,2],"BF16"]]'
         assert destination.stat().st_mode & 0o777 == 0o600
-        if fault is None:
+        if fault != "post_link_unlink":
             assert list(review.iterdir()) == [destination]
         else:
             sibling, = review.glob(".storage.json.*.tmp")
@@ -250,10 +297,14 @@ def test_supervised_publisher_header(tmp_path, monkeypatch, capsys, fault):
         assert list(review.iterdir()) == [destination]
     else:
         assert not list(review.iterdir())
-    assert capsys.readouterr() == ("", (
-        "publisher header output committed; staging cleanup failed\n"
-        if fault == "post_link_unlink" else ""
-    ))
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    if fault == "pinned_success":
+        assert json.loads(captured.err)["retired"] is True
+    elif fault == "post_link_unlink":
+        assert captured.err == "publisher header output committed; staging cleanup failed\n"
+    else:
+        assert captured.err == ""
     assert domain["_CONTROLLED_ENTRY"] is None
     assert (resources._capacity._owners, resources._disk_capacity._owners,
             resources._capacity._cleanup) == originals

@@ -220,7 +220,7 @@ def _supervise(select, lock_pins, pins, *, lock_grant, read_grant, memory_grant,
             published = True
         return result
     except BaseException as error:
-        if published and isinstance(error, OSError):
+        if published and isinstance(error, (Exception, KeyboardInterrupt)):
             raise PublishedOutputCleanupError(
                 "publisher header output committed; staging cleanup failed") from error
         if handed_off:
@@ -254,16 +254,17 @@ def _run_pinned(directory, destination, *, reader):
 
     model = Model.hf(MODEL, revision=REVISION, local_files_only=True)
     quote = PINNED_HEADER.quote()
+    receipt = canonical({
+        **asdict(PINNED_HEADER), "revision": REVISION, "pins": SNAPSHOT_PINS,
+        "lock_ceiling": asdict(LOCK_PRICE), "header_ceiling": asdict(quote),
+        "reserved_memory_bytes": _memory_bytes(quote),
+        "reserved_disk_bytes": SCRATCH_BYTES + RESULT_BYTES,
+        "retired": True,
+    }).decode()
     _supervise(
         lambda check: _select_pinned_lock(model, cancelled=check), SNAPSHOT_PINS, PINNED_HEADER,
         lock_grant=LOCK_PRICE, read_grant=quote, memory_grant=_memory_bytes(quote),
         disk_grant=SCRATCH_BYTES + RESULT_BYTES, directory=directory, timeout=120,
         destination=destination, reader=reader,
     )
-    print(canonical({
-        **asdict(PINNED_HEADER), "revision": REVISION, "pins": SNAPSHOT_PINS,
-        "lock_ceiling": asdict(LOCK_PRICE), "header_ceiling": asdict(quote),
-        "reserved_memory_bytes": _memory_bytes(quote),
-        "reserved_disk_bytes": SCRATCH_BYTES + RESULT_BYTES,
-        "retired": True,
-    }).decode(), file=sys.stderr)
+    return receipt
