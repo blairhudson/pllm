@@ -167,7 +167,7 @@ class _ContextApproval:
     """Internal, request-local approval with one claim and one attach per role."""
 
     def __init__(self, prepared):
-        prepared.check_execution_mode(context=True)
+        resident._check_issued(prepared, context=True)
         owner = prepared.composition
         if not owner.refined_context:
             raise ValueError("refined context owner required")
@@ -213,10 +213,15 @@ class _ContextApproval:
             if prepared is not self._prepared or self._state != "issued":
                 raise ValueError("context approval belongs to another prepared owner or was already claimed")
             # Burn even if the resource check vetoes this attempt.
+            resident._check_issued(prepared, context=True, consume=True)
             self._state = "retired"
-            pinned = bool(prepared.verified_pins)
-            quote = generated.resource_quote(self.context, approved=True, pinned=pinned)
-            generated._observe_approval_quote(resources, quote, pinned=pinned, launch=True)
+            try:
+                pinned = bool(prepared.verified_pins)
+                quote = generated.resource_quote(self.context, approved=True, pinned=pinned)
+                generated._observe_approval_quote(resources, quote, pinned=pinned, launch=True)
+            except BaseException:
+                self._prepared = None
+                raise
             self._state = "claimed"
             return quote
 
@@ -238,7 +243,10 @@ class _ContextApproval:
 
     def retire(self):
         with self._lock:
+            if self._state == "issued":
+                resident._revoke(self._prepared)
             self._state = "retired"
+            self._prepared = None
 
 
 def owner_envelopes(composition):

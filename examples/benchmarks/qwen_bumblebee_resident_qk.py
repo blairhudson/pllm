@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+from threading import Lock
+from weakref import WeakKeyDictionary
 
 import numpy as np
 
@@ -18,7 +20,7 @@ KV_SHA256 = "4ca4e34c16da5d175781d4bd8bab1af4dae14ff6f9dcef0da90d091142b5d455"
 QUERY_HEADS = key.WIDTH // key.DIM
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class PreparedScore:
     rows: np.ndarray
     sources: tuple
@@ -28,13 +30,29 @@ class PreparedScore:
     query_bias: np.ndarray
     query_planes: tuple
     composition: handoff.RadixKVQueryPlan
-    _execution_identity: tuple
     verified_pins: tuple = ()
 
-    def check_execution_mode(self, *, context):
-        identity = self.composition.execution_identity()
-        if identity != self._execution_identity or context != (identity[0] != "score"):
+
+# Keys use object identity. Abandoned preparations do not retain source arrays.
+_issued = WeakKeyDictionary()
+_issuance_lock = Lock()
+
+
+def _check_issued(prepared, *, context, consume=False):
+    with _issuance_lock:
+        expected = _issued.get(prepared) if type(prepared) is PreparedScore else None
+        if expected is None:
+            raise ValueError("resident execution identity not issued or already consumed")
+        identity = prepared.composition.execution_identity()
+        if identity != expected or context != (identity[0] != "score"):
             raise ValueError("resident context execution identity differs from prepared request")
+        if consume:
+            del _issued[prepared]
+
+
+def _revoke(prepared):
+    with _issuance_lock:
+        _issued.pop(prepared, None)
 
 
 def prepare_generated(rows, gamma, keys, values, query, *, session, request, context=False):
@@ -63,8 +81,12 @@ def _prepare_approved_join(read, *, session, request, resources, pinned):
         raise ValueError("context approval source does not match pre-read policy")
     resources.observe()
     prepared = _prepare(rows, gamma, sources, session, request, pins=pins, refined_context=True)
-    approval = proof._ContextApproval(prepared)
-    resources.observe()
+    try:
+        approval = proof._ContextApproval(prepared)
+        resources.observe()
+    except BaseException:
+        _revoke(prepared)
+        raise
     return prepared, approval
 
 
@@ -125,8 +147,11 @@ def _prepare(rows, gamma, sources, session, request, *, pins=(), context=False, 
     composition = handoff.RadixKVQueryPlan(kv, join, generated_context=context, refined_context=refined_context)
     if context:
         composition.context_plan()
-    return PreparedScore(rows, sources, keys, values, weights, wide._freeze_array(bias_words), planes[-1],
-                         composition, composition.execution_identity(), pins)
+    prepared = PreparedScore(rows, sources, keys, values, weights, wide._freeze_array(bias_words), planes[-1],
+                             composition, pins)
+    with _issuance_lock:
+        _issued[prepared] = composition.execution_identity()
+    return prepared
 
 
 def _source_array(array, shape):

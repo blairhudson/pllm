@@ -343,10 +343,10 @@ def test_context_approval_rejects_writable_backing_even_with_readonly_flags(role
         return replace(weights, values=words)
 
     if role == "Q":
-        tampered = replace(prepared, query_weights=aliased(prepared.query_weights))
+        object.__setattr__(prepared, "query_weights", aliased(prepared.query_weights))
     else:
         name = {"K": "keys", "V": "values"}[role]
         weights, *rest = getattr(prepared, name)
-        tampered = replace(prepared, **{name: (aliased(weights), *rest)})
+        object.__setattr__(prepared, name, (aliased(weights), *rest))
     with pytest.raises(ValueError, match="immutable bytes backing"):
-        proof._ContextApproval(tampered)
+        proof._ContextApproval(prepared)

@@ -58,7 +58,7 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned, approval=Non
 
 def _run_owned(prepared, case, monkeypatch, resources, custody, *, native, pinned, approval):
     context_case = case in ("context", "late-context")
-    prepared.check_execution_mode(context=context_case)
+    resident._check_issued(prepared, context=context_case)
     if prepared.composition.refined_context != (approval is not None):
         raise ValueError("refined context requires its one-use approval")
     approval_quote = None
@@ -71,6 +71,8 @@ def _run_owned(prepared, case, monkeypatch, resources, custody, *, native, pinne
             raise ValueError("invalid refined context approval")
         approval_quote = approval.claim(prepared, resources)
         custody.callback(approval.retire)
+    else:
+        resident._check_issued(prepared, context=context_case, consume=True)
 
     resources.observe()
     join, x = prepared.composition, prepared.rows
@@ -555,6 +557,7 @@ def test_approved_context_rejects_absent_swapped_downgraded_or_replayed_before_d
             (swapped, approval, "another prepared owner"),
             (downgraded, approval, "execution identity"),
             (transplanted, approval, "execution identity"),
+            (replace(prepared), approval, "not issued"),
         ):
             with pytest.raises(ValueError, match=message):
                 _run(candidate, "context", monkeypatch, resources, native=False, pinned=False, approval=token)
@@ -562,7 +565,7 @@ def test_approved_context_rejects_absent_swapped_downgraded_or_replayed_before_d
         with pytest.raises(ValueError, match="descriptor or lifecycle"):
             approval.check(prepared.composition, replace(approval.context))
         approval.retire()
-        with pytest.raises(ValueError, match="already claimed"):
+        with pytest.raises(ValueError, match="already consumed"):
             _run(prepared, "context", monkeypatch, resources, native=False, pinned=False, approval=approval)
         raise ValueError("no issuance")
 
@@ -587,11 +590,46 @@ def test_approved_context_mode_cannot_be_downgraded_without_token(case, monkeypa
         downgraded = replace(prepared, composition=replace(
             prepared.composition, refined_context=False, generated_context=case == "context",
         ))
+        object.__setattr__(downgraded, "_execution_identity", downgraded.composition.execution_identity())
         _run(downgraded, case, monkeypatch, resources, native=False, pinned=False)
 
-    with pytest.raises(ValueError, match="execution identity"):
+    with pytest.raises(ValueError, match="not issued"):
         key._controlled_report(tmp_path / "downgraded.json", generated.approval_policy(pinned=False), run)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("case", ["score", "context"])
+def test_only_issued_prepared_instance_reaches_provisioning(case, monkeypatch, tmp_path, admitted_darwin):
+    from examples.benchmarks import qwen_bumblebee_generated_context as generated
+
+    original = None
+    reached = []
+
+    def stop_at_dealer(*args, **kwargs):
+        reached.append(True)
+        raise ValueError("injected dealer fault")
+
+    monkeypatch.setattr(shared_mpc, "ReferenceDealer", stop_at_dealer)
+
+    def run(resources):
+        nonlocal original
+        original = resident.prepare_generated(
+            *generated.fixture(), session=b"s" * 32, request=b"r" * 32, context=case == "context",
+        )
+        candidate = replace(original)
+        assert candidate is not original and candidate.composition is original.composition
+        with pytest.raises(ValueError, match="not issued"):
+            _run(candidate, case, monkeypatch, resources, native=False, pinned=False)
+        assert not reached
+        try:
+            _run(original, case, monkeypatch, resources, native=False, pinned=False)
+        finally:
+            with pytest.raises(ValueError, match="not issued"):
+                _run(original, case, monkeypatch, resources, native=False, pinned=False)
+
+    with pytest.raises(ValueError, match="injected dealer fault"):
+        key._controlled_report(tmp_path / "instance.json", generated.approval_policy(pinned=False), run)
+    assert reached == [True] and not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("fault", ["second-role", "first-mask-role-1", "late-veto", "oracle-veto"])
