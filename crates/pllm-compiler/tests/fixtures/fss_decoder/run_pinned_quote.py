@@ -16,9 +16,15 @@ SCALAR_RESULT_BYTES = 8192
 SCALAR_STDLIB = "b802817d6d1e28c67061e1f769b14975f99c9ce172c40424459943b26e58956b"
 SCALAR_DEPENDENCIES = "a3645f46f130d7d124f841bab6d90b2c568582ce99fbd7fc6b82dc2a48c76817"
 SCALAR_FIXTURES = frozenset({
-    "run_publisher_header", "supervised_quote", "metadata_quote",
+    "attest_publisher_header", "run_publisher_header", "supervised_quote", "metadata_quote",
     "qualification_frames", "qualification_plan", "run_supervised_quote",
 })
+SCALAR_SOURCE_BINDING = "independently_pinned_source_only"
+SCALAR_DISK_FIELDS = (
+    "source_three_owners_bytes", "tape_per_holder_bytes",
+    "request_disk_with_reserve_bytes", "observed_free_disk_bytes",
+)
+PARENT_REFUSAL_SCHEMA = "pllm.fss.scalar-parent-refusal.v1"
 
 
 def _import_tree_digest(root):
@@ -224,7 +230,7 @@ def _compare(result, directory, *, expected_commitments=None):
         if (expected_commitments.keys() != {"source", "input_digest"}
                 or any(bytes(receipt[key]) != value for key, value in expected_commitments.items())):
             raise ValueError("qualification scalar commitment differs")
-        binding = "independently_pinned_source_only"
+        binding = SCALAR_SOURCE_BINDING
     if (result["source_disk_bytes"] != TOTALS["source_disk_bytes"]
             or result["ingestion_peak_bytes"] != TOTALS["ingestion_peak_bound"]
             or result["compile_prepare_peak_bytes"] != TOTALS["compile_prepare_peak_bound"]):
@@ -410,7 +416,7 @@ def _load_runtime(mode, environment_arg, wheel_arg, wheel_digest, *, script=Fals
         if SCALAR_FIXTURES.intersection(sys.modules):
             raise ValueError("qualification fixture loaded before binding")
         sys.meta_path.insert(0, _ScalarFixtureImports(fixture))
-    else:
+    elif not scalar:
         sys.path.insert(0, str(fixture))
     from run_publisher_header import ExactWheelImports
 
@@ -444,13 +450,13 @@ def _main(args, *, script=False):
                 return _run_scalar(join, environment, wheel, wheel_digest, operands, deadline=deadline)
             return _run_scalar(join, environment, wheel, wheel_digest, operands)
         except join.ScalarRefusal as error:
-            return 1, str(error)
+            return 1, json.dumps(error.diagnostics) if mode == "--scalar-controller" else str(error)
         except join.ScalarComparisonRefusal as error:
             return 1, json.dumps(error.diagnostic, sort_keys=True)
         except join.ParentScalarRefusal as error:
             stage, reason = error.gate.value
             return 1, json.dumps({
-                "schema": "pllm.fss.scalar-parent-refusal.v1",
+                "schema": PARENT_REFUSAL_SCHEMA,
                 "stage": stage, "reason": reason,
                 "retired": True, "execution_admitted": False, "qualification_eligible": False,
             }, sort_keys=True)
@@ -473,11 +479,55 @@ def _main(args, *, script=False):
 
 
 def _decode_controller_result(raw):
-    status, line = json.loads(raw)
-    if (type(status) is not int or status not in {0, 1}
-            or not isinstance(line, str) or line.splitlines() != [line]):
-        raise ValueError("qualification controller result differs")
-    return status, line
+    from supervised_quote import (
+        COMPARISON_REFUSAL_SCHEMA, COUNTS, RECEIPT_LAYOUT, REFUSAL_SCHEMA, ParentScalarGate, _scalar,
+        _scalar_receipt, _scalar_terminal, _unique_object,
+    )
+
+    envelope = json.loads(raw)
+    if (type(envelope) is not list or len(envelope) != 2
+            or type(envelope[0]) is not int or envelope[0] not in {0, 1}
+            or type(envelope[1]) is not str):
+        raise ValueError("qualification controller envelope differs")
+    status, line = envelope
+    row = json.loads(line, object_pairs_hook=_unique_object)
+    if type(row) is not dict:
+        raise ValueError("qualification controller record differs")
+    schema = row.get("schema")
+    if status == 1 and schema == REFUSAL_SCHEMA:
+        # Transport native refusals as validated records, never free-form text.
+        return 1, str(_scalar_terminal(line))
+
+    common = {"retired": True, "execution_admitted": False, "qualification_eligible": False}
+    if any(row.get(key) is not value for key, value in common.items()):
+        raise ValueError("qualification controller admission fields differ")
+    if status == 0:
+        flags = {"phase": "scalar", "scope": "source-only",
+                 "request_disk_fits_observed_free": True, "commitment_binding": SCALAR_SOURCE_BINDING}
+        if (any(type(row.get(key)) is not type(value) or row[key] != value
+                for key, value in flags.items())
+                or any(not _scalar(row.get(key)) for key in (*RESOURCE_FIELDS, *SCALAR_DISK_FIELDS))
+                or row["request_disk_with_reserve_bytes"] > row["observed_free_disk_bytes"]):
+            raise ValueError("qualification controller success fields differ")
+        outer = {*flags, *RESOURCE_FIELDS, *SCALAR_DISK_FIELDS, "retired", "qualification_eligible"}
+        _scalar_receipt({key: value for key, value in row.items() if key not in outer}, RECEIPT_LAYOUT)
+    elif schema == PARENT_REFUSAL_SCHEMA:
+        if (set(row) != {"schema", "stage", "reason", *common}
+                or (row["stage"], row["reason"]) not in tuple(gate.value for gate in ParentScalarGate)):
+            raise ValueError("qualification controller parent refusal differs")
+    elif schema == COMPARISON_REFUSAL_SCHEMA:
+        reason = row.get("reason")
+        disk_fields = SCALAR_DISK_FIELDS if reason == "request_disk_budget" else ()
+        counters = (*COUNTS, *disk_fields)
+        if (set(row) != {"schema", "stage", "reason", "commitment_binding", *common, *counters}
+                or reason not in ("request_disk_budget", "material_tape_budget")
+                or row["stage"] != "post_scan" or row["commitment_binding"] != SCALAR_SOURCE_BINDING
+                or any(not _scalar(row[key]) for key in counters)
+                or (disk_fields and row["request_disk_with_reserve_bytes"] <= row["observed_free_disk_bytes"])):
+            raise ValueError("qualification controller comparison refusal differs")
+    else:
+        raise ValueError("qualification controller refusal schema differs")
+    return status, json.dumps(row, sort_keys=True)
 
 
 def _run_bootstrap(args):

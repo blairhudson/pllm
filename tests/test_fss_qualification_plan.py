@@ -1,8 +1,11 @@
 import hashlib
 import json
 import os
+import select
 import shutil
 import sys
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +15,7 @@ import pytest
 
 from pllm.deployment import resources as ledger
 from pllm.runtime import benchmark_memory, fss_benchmark_audit
-from test_benchmark_resource_policy import _install_registry_domain
+from test_benchmark_resource_policy import _install_registry_domain, observation, policy
 
 
 FIXTURE = Path(__file__).resolve().parents[1] / "crates/pllm-compiler/tests/fixtures/fss_decoder"
@@ -353,8 +356,22 @@ def test_scalar_import_tree_binds_paths_and_bytes_but_not_unreachable_cache(tmp_
         _import_tree_digest(tmp_path)
 
 
+@pytest.fixture
+def scalar_public_success(scalar_receipt, tmp_path, monkeypatch):
+    import run_pinned_quote as pinned
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pinned, "SCALAR_COMMITMENTS", {
+            key: bytes(scalar_receipt[key]) for key in ("source", "input_digest")
+        })
+        patch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=32 << 30))
+        assert not list(tmp_path.iterdir())
+        return pinned._stage_scalar(scalar_receipt, tmp_path)
+
+
 @pytest.mark.parametrize("fault", [None, "collector", "framing", "finish"])
-def test_scalar_bootstrap_hands_off_only_after_owned_controller_exit(tmp_path, monkeypatch, fault):
+def test_scalar_bootstrap_hands_off_only_after_owned_controller_exit(
+        tmp_path, monkeypatch, fault, scalar_public_success):
     monkeypatch.syspath_prepend(str(FIXTURE))
     import run_pinned_quote as pinned
 
@@ -372,7 +389,7 @@ def test_scalar_bootstrap_hands_off_only_after_owned_controller_exit(tmp_path, m
         if fault == "collector":
             raise ValueError("collector")
         events.append("controller exited")
-        return b'[true, "bad"]' if fault == "framing" else b'[0, "source-only"]'
+        return b'[true, "bad"]' if fault == "framing" else json.dumps(scalar_public_success).encode()
 
     def finish():
         assert events == ["controller exited"]
@@ -400,7 +417,7 @@ def test_scalar_bootstrap_hands_off_only_after_owned_controller_exit(tmp_path, m
         scope._success_handoff.assert_not_called()
         scope._failure_handoff.assert_called_once()
     else:
-        assert pinned._run_bootstrap(args) == (0, "source-only")
+        assert pinned._run_bootstrap(args) == scalar_public_success
         assert events == ["controller exited", "scope finished", "scope released"]
         scope._failure_handoff.assert_not_called()
     launch = scope.launch.call_args
@@ -408,6 +425,63 @@ def test_scalar_bootstrap_hands_off_only_after_owned_controller_exit(tmp_path, m
     assert launch.args[1][5] == "--scalar-controller"
     assert launch.kwargs["result_limit"] == pinned.SCALAR_RESULT_BYTES
     assert set(launch.kwargs["env"]) <= {"HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE"}
+
+
+@pytest.mark.parametrize("raw", [
+    b"invalid JSON", b"{}", b"[0]", b"[true,\"{}\"]",
+    b"[1,\"private text\"]", b"[0,\"arbitrary\"]", b'[1,"null"]',
+    b'[1,"{\\"schema\\": \\"unrecognized\\", \\"retired\\": true}"]',
+    json.dumps((1, '{"schema":"unrecognized","schema":"pllm.fss.scalar-parent-refusal.v1",'
+                   '"retired":true,"execution_admitted":false,"qualification_eligible":false,'
+                   '"stage":"reader","reason":"child_nonzero"}')).encode(),
+])
+def test_scalar_controller_rejects_unknown_envelopes(contract, raw):
+    from run_pinned_quote import _decode_controller_result
+
+    with pytest.raises(ValueError):
+        _decode_controller_result(raw)
+
+
+@pytest.mark.parametrize("status,changes", [
+    (1, {}), (0, {"phase": "metadata"}), (0, {"scope": "full"}),
+    (0, {"execution_admitted": True}), (0, {"qualification_eligible": 0}),
+    (0, {"retired": False}), (0, {"commitment_binding": "authenticated_input_lineage_only"}),
+    (0, {"plan": [3] * 32}), (0, {"source": [1] * 32}), (0, {"scan_peak_bytes": True}),
+    (0, {"timing": {}}), (0, {"unexpected": "private"}),
+])
+def test_scalar_controller_rejects_wrong_success_fields(scalar_public_success, status, changes):
+    from run_pinned_quote import _decode_controller_result
+
+    row = json.loads(scalar_public_success[1]) | changes
+    with pytest.raises(ValueError):
+        _decode_controller_result(json.dumps((status, json.dumps(row))))
+
+
+def test_scalar_controller_reuses_bounded_refusal_schemas(scalar_receipt):
+    import run_pinned_quote as pinned
+    import supervised_quote as join
+
+    native = {
+        "schema": join.REFUSAL_SCHEMA, "stage": "seal", "error": "domain",
+        **dict.fromkeys(("detail", "gate", "required", "used", "limit")),
+        "timing": dict.fromkeys(join.TIMING_FIELDS) | {"native_import_ns": 1},
+    }
+    parent = {"schema": pinned.PARENT_REFUSAL_SCHEMA, "stage": "reader",
+              "reason": "child_nonzero", "retired": True,
+              "execution_admitted": False, "qualification_eligible": False}
+    counters = {key: scalar_receipt[key] for key in join.COUNTS}
+    comparison = join.ScalarComparisonRefusal(
+        "material_tape_budget", counters, pinned.SCALAR_SOURCE_BINDING).diagnostic
+    for row in (native, parent, comparison):
+        line = json.dumps(row, sort_keys=True)
+        expected = str(join._scalar_terminal(line)) if row is native else line
+        assert pinned._decode_controller_result(json.dumps((1, line))) == (1, expected)
+        with pytest.raises(ValueError):
+            pinned._decode_controller_result(json.dumps((0, line)))
+        with pytest.raises(ValueError):
+            pinned._decode_controller_result(json.dumps((1, json.dumps(row | {"secret": "x"}))))
+    with pytest.raises(ValueError):
+        pinned._decode_controller_result(json.dumps((1, json.dumps(native | {"error": "secret"}))))
 
 
 @pytest.mark.parametrize("status", [0, 1])
@@ -430,6 +504,130 @@ def test_scalar_script_keeps_incidental_output_private(monkeypatch, capfd, statu
         os.close(stdout)
         os.close(stderr)
     assert capfd.readouterr() == (("", "final record\n") if status else ("final record\n", ""))
+
+
+@pytest.mark.parametrize("case", ["held_success", "refusal", "nonzero", "overflow", "invalid", "final_veto"])
+def test_scalar_outer_public_fd_controls(case, scalar_public_success, tmp_path, monkeypatch):
+    import psutil
+    import run_pinned_quote as pinned
+    from pllm.runtime.benchmark_resources import ExecutionResourceScope
+
+    domain = _install_registry_domain(monkeypatch)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    ready, release = tmp_path / "ready", tmp_path / "release"
+    success = json.dumps(scalar_public_success).encode()
+    refusal = json.dumps({
+        "schema": pinned.PARENT_REFUSAL_SCHEMA, "stage": "reader", "reason": "child_nonzero",
+        "retired": True, "execution_admitted": False, "qualification_eligible": False,
+    }, sort_keys=True)
+    payload = {
+        "refusal": json.dumps((1, refusal)).encode(),
+        "overflow": b"x" * (pinned.SCALAR_RESULT_BYTES + 1),
+        "invalid": b'[0, "{\\"phase\\":\\"wrong\\"}"]',
+    }.get(case, success)
+    after_collect = threading.Event()
+    veto_sampled = threading.Event()
+    scopes = []
+
+    class GeneratedControllerScope(ExecutionResourceScope):
+        def launch(self, factory, command, **kwargs):
+            assert command[5] == "--scalar-controller"
+            return super().launch(factory, [
+                sys.executable, *pinned.SCALAR_PYTHON_FLAGS, "-c", """
+import os, sys, time
+from pathlib import Path
+case, raw, ready, release = sys.argv[1:]
+with os.fdopen(1, "wb") as result:
+    result.write(bytes.fromhex(raw))
+if case == "held_success":
+    Path(ready).touch()
+    until = time.monotonic() + 5
+    while not Path(release).is_file():
+        if time.monotonic() >= until:
+            raise SystemExit(90)
+        time.sleep(0.01)
+raise SystemExit(3 if case == "nonzero" else 0)
+""", case, payload.hex(), str(ready), str(release),
+            ], **kwargs)
+
+        def collect_bounded_result(self, child, *, timeout):
+            result = super().collect_bounded_result(child, timeout=timeout)
+            after_collect.set()
+            return result
+
+    def snapshot():
+        if case == "final_veto" and after_collect.is_set():
+            veto_sampled.set()
+            return observation(pressure="critical")
+        return observation()
+
+    def create_scope(resource_policy, *, snapshot):
+        scope = GeneratedControllerScope(resource_policy, snapshot=snapshot)
+        scopes.append(scope)
+        return scope
+
+    wheel = tmp_path / "generated.whl"
+    join = SimpleNamespace(ExecutionResourceScope=create_scope, RESERVE_BYTES=2 << 30)
+    monkeypatch.setattr(pinned, "_load_runtime", lambda *_, **__: (join, tmp_path, wheel))
+    monkeypatch.setattr(pinned, "_scalar_snapshot", lambda *_: snapshot)
+    monkeypatch.setattr(pinned, "_scalar_policy", lambda _: policy())
+    monkeypatch.setattr(pinned, "SCALAR_SECONDS", 8)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    args = ["--scalar", str(tmp_path), str(wheel), pinned.SCALAR_WHEEL,
+            "unused-review", str(scratch), "unused-executable", pinned.SCALAR_LIBTEST]
+
+    with (os.fdopen(os.dup(1), "wb") as saved_out, os.fdopen(os.dup(2), "wb") as saved_err):
+        public_out, public_err = os.pipe(), os.pipe()
+        observation_errors = []
+
+        def check_held_child():
+            try:
+                deadline = time.monotonic() + 4
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                assert ready.exists()
+                assert not after_collect.is_set()
+                poll = select.poll()
+                for read_fd, _ in (public_out, public_err):
+                    poll.register(read_fd, select.POLLIN)
+                assert poll.poll(100) == []
+            except BaseException as error:
+                observation_errors.append(error)
+            finally:
+                release.touch()
+
+        observer = threading.Thread(target=check_held_child) if case == "held_success" else None
+        os.dup2(public_out[1], 1)
+        os.dup2(public_err[1], 2)
+        os.close(public_out[1])
+        os.close(public_err[1])
+        try:
+            if observer is not None:
+                observer.start()
+            status = pinned._script(args)
+        finally:
+            os.dup2(saved_out.fileno(), 1)
+            os.dup2(saved_err.fileno(), 2)
+            if observer is not None:
+                observer.join(5)
+            with os.fdopen(public_out[0], "rb") as out, os.fdopen(public_err[0], "rb") as err:
+                actual_out, actual_err = out.read(), err.read()
+
+    assert not observation_errors
+    if case == "held_success":
+        assert (status, actual_out, actual_err) == (0, (scalar_public_success[1] + "\n").encode(), b"")
+    elif case == "refusal":
+        assert (status, actual_out, actual_err) == (1, b"", (refusal + "\n").encode())
+    else:
+        assert (status, actual_out, actual_err) == (1, b"", b"pinned FuseFSS qualification refused\n")
+    assert after_collect.is_set() == (case not in {"nonzero", "overflow"})
+    assert veto_sampled.is_set() == (case == "final_veto")
+    scope, = scopes
+    owner = scope._scopefull.launches
+    assert owner.records["adopt"].action_ack and owner.records["wait"].action_ack
+    assert owner.process.stdout.closed and owner.physical_complete() and not psutil.pid_exists(owner.process.pid)
+    assert scope.monitor_joined and domain["_CONTROLLED_ENTRY"] is None and not list(scratch.iterdir())
 
 
 @pytest.mark.parametrize("case", [

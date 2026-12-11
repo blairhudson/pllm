@@ -44,6 +44,7 @@ PROFILE = "fusefss.generated-exact-energy-ring50-q12.v1"
 LAYOUT = [1, 2, 2, 3]
 SCHEMA = "pllm.fss.source-qualification-quote.v2"
 REFUSAL_SCHEMA = "pllm.fss.scalar-qualification-refusal.v1"
+COMPARISON_REFUSAL_SCHEMA = "pllm.fss.scalar-comparison-refusal.v1"
 TIMING_FIELDS = ("native_import_ns", "compile_ns", "scan_ns")
 # Decoder caps in Limits::for_capacity, Quote::finish_body and
 # admit_with_receive_diagnostic. These are wire invariants, not new budget knobs.
@@ -247,7 +248,7 @@ class ScalarComparisonRefusal(ParentScalarRefusal):
     def __init__(self, reason, counters, binding):
         super().__init__(ParentScalarGate.COMPARISON)
         self.diagnostic = {
-            "schema": "pllm.fss.scalar-comparison-refusal.v1",
+            "schema": COMPARISON_REFUSAL_SCHEMA,
             "stage": "post_scan", "reason": reason,
             "retired": True, "execution_admitted": False, "qualification_eligible": False,
             "commitment_binding": binding, **counters,
@@ -317,22 +318,24 @@ def _scalar_terminal(raw, layout=LAYOUT):
     row = json.loads(raw, object_pairs_hook=_unique_object)
     if type(row) is dict and row.get("schema") == REFUSAL_SCHEMA:
         return _scalar_refusal(row)
-    if (type(row) is not dict or set(row) != {
-            "schema", "profile", "execution_admitted", "layout", "timing", *DIGESTS, *COUNTS}
+    if (type(row) is not dict or any(type(row.get(k)) is not list or len(row[k]) != 32
+            or any(type(n) is not int or not 0 <= n < 256 for n in row[k]) for k in DIGESTS)):
+        raise _ScalarTerminalError("generated scalar receipt differs")
+    _scalar_receipt({key: value for key, value in row.items() if key not in DIGESTS}, layout)
+    return row
+
+
+def _scalar_receipt(row, layout):
+    if (set(row) != {"schema", "profile", "execution_admitted", "layout", "timing", *COUNTS}
             or row["schema"] != SCHEMA or type(row["profile"]) is not str
             or row["execution_admitted"] is not False
-            or type(row["layout"]) is not list
-            or any(type(n) is not int for n in row["layout"])
-            or any(type(row[k]) is not list or len(row[k]) != 32
-                   or any(type(n) is not int or not 0 <= n < 256 for n in row[k])
-                   for k in DIGESTS)
+            or type(row["layout"]) is not list or any(type(n) is not int for n in row["layout"])
             or any(not _scalar(row[k]) for k in COUNTS)):
         raise _ScalarTerminalError("generated scalar receipt differs")
     if _timing(row["timing"]) != 3:
         raise _ScalarTerminalError("generated scalar receipt lacks complete timing")
     if row["profile"] != PROFILE or row["layout"] != list(layout):
         raise ValueError("generated scalar receipt binding differs")
-    return row
 
 
 def supervise_generated(root, model, pins, inventory, *, reader, quote, directory,
