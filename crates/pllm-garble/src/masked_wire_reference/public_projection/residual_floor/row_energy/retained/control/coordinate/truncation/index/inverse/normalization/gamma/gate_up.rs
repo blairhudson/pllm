@@ -188,11 +188,14 @@ fn project<'a>(
 
 #[test]
 fn distinct_source_pair_checks_actual_operands_before_staging() {
+    const BF16_GAMMA_PATTERN: [u16; 8] = [
+        0x4050, 0xc100, 0x3f80, 0xbf00, 0x0000, 0x3980, 0xb980, 0x3f80,
+    ];
+    const BF16_GAMMA_SHA256: [u8; 32] =
+        *b"\xf3\x84\xc1\x41\xd9\xfe\x9c\x47\x03\x78\x45\x9b\xa1\xa0\x21\xc8\x5b\xf5\x71\x3e\x38\x5c\xab\x23\xe9\x31\x72\x16\xf9\xc0\x53\x2b";
     let gamma_codes = generated_source_pair::decode_bf16(
-        std::array::from_fn(|lane| {
-            [0x4050, 0xc100, 0x3f80, 0xbf00, 0, 0x3980, 0xb980, 0x3f80][lane % 8]
-        }),
-        *b"\xf3\x84\xc1\x41\xd9\xfe\x9c\x47\x03\x78\x45\x9b\xa1\xa0\x21\xc8\x5b\xf5\x71\x3e\x38\x52\x3e\x93\x17\x21\x6f\x9c\x05\x32\x2b",
+        std::array::from_fn(|lane| BF16_GAMMA_PATTERN[lane % BF16_GAMMA_PATTERN.len()]),
+        BF16_GAMMA_SHA256,
     );
     let row = |tiles: [i16; 4], lane_one| {
         let mut row = std::array::from_fn(|lane| tiles[lane / MAX_LANES]);

@@ -8,6 +8,8 @@ rows here are separate from the retained terminal fixture.
 import hashlib
 import json
 from math import isqrt
+from pathlib import Path
+import re
 import struct
 
 
@@ -134,9 +136,30 @@ def _bf16_codes(raw: bytes):
         yield int(value // (1 / Q12))
 
 
+def _check_rust_gamma_fixture(raw: bytes) -> None:
+    fixture = Path(__file__).resolve().parents[2] / (
+        "crates/pllm-garble/src/masked_wire_reference/public_projection/residual_floor/"
+        "row_energy/retained/control/coordinate/truncation/index/inverse/normalization/"
+        "gamma/gate_up.rs"
+    )
+    source = fixture.read_text()
+    pattern = re.search(r"const BF16_GAMMA_PATTERN: \[u16; 8\] = \[([^]]+)\];", source)
+    pin = re.search(
+        r'const BF16_GAMMA_SHA256: \[u8; 32\] =\s*\*b"((?:\\x[0-9a-f]{2}){32})";',
+        source,
+    )
+    assert pattern and pin, "Rust BF16 gamma fixture must have eight words and a 32-byte digest"
+    words = [int(word.strip(), 16) for word in pattern[1].strip().rstrip(",").split(",")]
+    assert struct.pack("<8H", *words) * (WIDTH // 8) == raw, "Rust BF16 gamma words drifted"
+    assert bytes.fromhex(pin[1].replace(r"\x", "")) == hashlib.sha256(raw).digest(), (
+        "Rust BF16 gamma digest drifted"
+    )
+
+
 def generated_source_profile() -> dict:
     """Independent oracle for the Rust range and PairPermit source tests."""
     report = certificate(bf16_source=True)
+    _check_rust_gamma_fixture(_bf16_bytes(GAMMA))
     o = (3, -17) + (0,) * (WIDTH - 3) + (5,)
     down = (31, -2) + (0,) * (WIDTH - 3) + (-7,)
     for name, codes, raw_hash, q12_hash in (
