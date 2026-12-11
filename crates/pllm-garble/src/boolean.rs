@@ -1630,6 +1630,315 @@ fn clone_encoding(encoding: &BooleanWireEncoding) -> BooleanWireEncoding {
 mod tests {
     use super::*;
 
+    mod generated_label_carry {
+        use super::*;
+
+        // Local admission models an authenticated context and pins the dealer's
+        // capsule. This is a continuity fixture, not a transport or codec.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Context {
+            predecessor: [u8; 32],
+            successor: [u8; 32],
+            output_position: u32,
+            input_position: u32,
+            owner_role: u8,
+            evaluator: [u8; 32],
+            channel: [u8; 32],
+            request: [u8; 32],
+            lane: u32,
+            commitments: [[u8; 32]; 2],
+            cohort: [u8; 32],
+            source_epoch: [u8; 32],
+            target_epoch: [u8; 32],
+        }
+
+        impl Context {
+            fn digest(self) -> [u8; 32] {
+                let mut hash = Sha256::new();
+                hash.update(b"pllm/test/boolean-label-carry/context/v1");
+                for word in [
+                    self.predecessor,
+                    self.successor,
+                    self.evaluator,
+                    self.channel,
+                    self.request,
+                    self.commitments[0],
+                    self.commitments[1],
+                    self.cohort,
+                    self.source_epoch,
+                    self.target_epoch,
+                ] {
+                    hash.update(word);
+                }
+                hash.update(self.output_position.to_be_bytes());
+                hash.update(self.input_position.to_be_bytes());
+                hash.update([self.owner_role]);
+                hash.update(self.lane.to_be_bytes());
+                hash.finalize().into()
+            }
+        }
+
+        #[derive(Clone, Copy, Default)]
+        struct Row {
+            masked: [u8; LABEL_BYTES],
+            tag: [u8; 32],
+        }
+
+        type Capsule = [Row; 2];
+
+        fn mask_hash(context: &[u8; 32], active: &BooleanLabel) -> [u8; LABEL_BYTES] {
+            let mut hash = Sha256::new();
+            hash.update(b"pllm/test/boolean-label-carry/mask/v1");
+            hash.update(context);
+            hash.update(active.0);
+            hash.finalize()[..LABEL_BYTES].try_into().unwrap()
+        }
+
+        fn row_tag(
+            context: &[u8; 32],
+            active: &BooleanLabel,
+            masked: &[u8; LABEL_BYTES],
+        ) -> [u8; 32] {
+            let mut hash = Sha256::new();
+            hash.update(b"pllm/test/boolean-label-carry/row/v1");
+            hash.update(context);
+            hash.update(active.0);
+            hash.update(masked);
+            hash.finalize().into()
+        }
+
+        fn capsule_digest(context: &[u8; 32], capsule: &Capsule) -> [u8; 32] {
+            let mut hash = Sha256::new();
+            hash.update(b"pllm/test/boolean-label-carry/capsule/v1");
+            hash.update(context);
+            for row in capsule {
+                hash.update(row.masked);
+                hash.update(row.tag);
+            }
+            hash.finalize().into()
+        }
+
+        struct Admission {
+            context: Context,
+            capsule_digest: [u8; 32],
+        }
+
+        fn issue(
+            context: Context,
+            predecessor: &BooleanCircuitClient,
+            successor: &BooleanCircuitClient,
+        ) -> (Option<Admission>, Capsule) {
+            assert_eq!(context.predecessor, predecessor.circuit_id);
+            assert_eq!(context.successor, successor.circuit_id);
+            assert_ne!(context.predecessor, context.successor);
+            let from = &predecessor.output_encodings[context.output_position as usize];
+            let to = &successor.input_encodings[context.input_position as usize];
+            assert_ne!(from.delta, to.delta);
+            let digest = context.digest();
+            let mut capsule = [Row::default(); 2];
+            for bit in [false, true] {
+                let active = from.encode(bit);
+                let linked = to.encode(bit);
+                let masked = xor_block(linked.0, mask_hash(&digest, &active));
+                capsule[active.selection_bit() as usize] = Row {
+                    masked,
+                    tag: row_tag(&digest, &active, &masked),
+                };
+            }
+            let admission = Admission {
+                context,
+                capsule_digest: capsule_digest(&digest, &capsule),
+            };
+            (Some(admission), capsule)
+        }
+
+        fn translate(
+            admission: &mut Option<Admission>,
+            presented: Context,
+            capsule: &Capsule,
+            predecessor: BooleanCircuitOutputs,
+            successor: &BooleanCircuitProgram,
+        ) -> Result<BooleanCircuitInputs, &'static str> {
+            // Only local state selects the cohort; any later failure burns it.
+            let issued = admission.take().ok_or("edge retired")?;
+            let context = issued.context;
+            if presented != context
+                || predecessor.circuit_id != context.predecessor
+                || successor.issuance_id() != context.successor
+                || predecessor.labels.len() != 1
+                || successor.input_count != 1
+                || context.output_position != 0
+                || context.input_position != 0
+            {
+                return Err("edge context refused");
+            }
+            let digest = context.digest();
+            if !bool::from(capsule_digest(&digest, capsule).ct_eq(&issued.capsule_digest)) {
+                return Err("edge capsule refused");
+            }
+            let active = &predecessor.labels[0];
+            let row = &capsule[active.selection_bit() as usize];
+            if !bool::from(row_tag(&digest, active, &row.masked).ct_eq(&row.tag)) {
+                return Err("edge label refused");
+            }
+            Ok(BooleanCircuitInputs {
+                circuit_id: context.successor,
+                labels: vec![BooleanLabel(xor_block(
+                    row.masked,
+                    mask_hash(&digest, active),
+                ))],
+            })
+        }
+
+        fn successor() -> (BooleanCircuitClient, BooleanCircuitProgram) {
+            let mut builder = BooleanCircuitBuilder::new().unwrap();
+            let input = builder.input().unwrap();
+            let result = builder.not(input).unwrap();
+            builder.finish(&[result]).unwrap()
+        }
+
+        struct Fixture {
+            context: Context,
+            admission: Option<Admission>,
+            capsule: Capsule,
+            output: BooleanCircuitOutputs,
+            successor: BooleanCircuitProgram,
+            final_decoder: SharedOutputDecoder,
+        }
+
+        fn fixture(x: bool, y: bool) -> Fixture {
+            let mut builder = BooleanCircuitBuilder::new().unwrap();
+            let left = builder.input().unwrap();
+            let right = builder.input().unwrap();
+            let and = builder.and(left, right).unwrap();
+            let (client, predecessor) = builder.finish(&[and]).unwrap();
+            let (next_client, successor) = successor();
+            let mut cohort = [0; 32];
+            getrandom::fill(&mut cohort).unwrap();
+            let context = Context {
+                predecessor: predecessor.issuance_id(),
+                successor: successor.issuance_id(),
+                output_position: 0,
+                input_position: 0,
+                owner_role: 1,
+                evaluator: [1; 32],
+                channel: [2; 32],
+                request: [3; 32],
+                lane: 4,
+                commitments: [[5; 32], [6; 32]],
+                cohort,
+                source_epoch: [8; 32],
+                target_epoch: [9; 32],
+            };
+            let (admission, capsule) = issue(context, &client, &next_client);
+            // A predecessor decoder is never constructed. Only its two
+            // active input labels and the program enter evaluation.
+            let inputs = BooleanCircuitInputs {
+                circuit_id: client.circuit_id,
+                labels: client
+                    .input_encodings
+                    .iter()
+                    .zip([x, y])
+                    .map(|(encoding, bit)| encoding.encode(bit))
+                    .collect(),
+            };
+            drop(client);
+            let (next_inputs, final_decoder) = next_client.into_shared_parts();
+            drop(next_inputs);
+            let output = predecessor.evaluate(inputs).unwrap();
+            Fixture {
+                context,
+                admission,
+                capsule,
+                output,
+                successor,
+                final_decoder,
+            }
+        }
+
+        fn run(mut fixture: Fixture) -> Result<Vec<bool>, &'static str> {
+            // Keep only a duplicate of the same active output for the replay
+            // assertion; the fixture never supplies an alternate encoding.
+            let replay = BooleanCircuitOutputs {
+                circuit_id: fixture.output.circuit_id,
+                labels: fixture.output.labels.clone(),
+            };
+            let linked = translate(
+                &mut fixture.admission,
+                fixture.context,
+                &fixture.capsule,
+                fixture.output,
+                &fixture.successor,
+            );
+            assert_eq!(
+                translate(
+                    &mut fixture.admission,
+                    fixture.context,
+                    &fixture.capsule,
+                    replay,
+                    &fixture.successor,
+                )
+                .err(),
+                Some("edge retired"),
+            );
+            let final_output = fixture.successor.evaluate(linked?).unwrap();
+            Ok(fixture.final_decoder.decode(final_output).unwrap())
+        }
+
+        #[test]
+        fn and_to_not_truth_table() {
+            for x in [false, true] {
+                for y in [false, true] {
+                    assert_eq!(run(fixture(x, y)), Ok(vec![!(x && y)]));
+                }
+            }
+        }
+
+        #[test]
+        fn and_to_not_rejects_substitution_and_replay() {
+            type Edit = fn(&mut Fixture);
+            let context_edits: [Edit; 13] = [
+                |f| f.context.predecessor[0] ^= 1,
+                |f| f.context.successor[0] ^= 1,
+                |f| f.context.output_position ^= 1,
+                |f| f.context.input_position ^= 1,
+                |f| f.context.owner_role ^= 1,
+                |f| f.context.evaluator[0] ^= 1,
+                |f| f.context.channel[0] ^= 1,
+                |f| f.context.request[0] ^= 1,
+                |f| f.context.lane ^= 1,
+                |f| f.context.commitments.swap(0, 1),
+                |f| f.context.cohort[0] ^= 1,
+                |f| f.context.source_epoch[0] ^= 1,
+                |f| f.context.target_epoch[0] ^= 1,
+            ];
+            for (field, edit) in context_edits.into_iter().enumerate() {
+                let mut input = fixture(true, true);
+                edit(&mut input);
+                assert_eq!(run(input), Err("edge context refused"), "field {field}");
+            }
+
+            let mut input = fixture(true, false);
+            input.output.circuit_id = fixture(true, false).output.circuit_id;
+            assert_eq!(run(input), Err("edge context refused"));
+            let mut input = fixture(true, false);
+            input.successor = successor().1;
+            assert_eq!(run(input), Err("edge context refused"));
+            let mut input = fixture(true, false);
+            input.output.labels[0].0[0] ^= 1;
+            assert_eq!(run(input), Err("edge label refused"));
+            let mut input = fixture(true, false);
+            input.capsule.swap(0, 1);
+            assert_eq!(run(input), Err("edge capsule refused"));
+            let mut input = fixture(true, false);
+            input.capsule[0].masked[0] ^= 1;
+            assert_eq!(run(input), Err("edge capsule refused"));
+            let mut input = fixture(true, false);
+            input.capsule = fixture(true, false).capsule;
+            assert_eq!(run(input), Err("edge capsule refused"));
+        }
+    }
+
     #[test]
     fn half_gate_and_xor_not_cover_all_truth_assignments() {
         for left_value in [false, true] {
