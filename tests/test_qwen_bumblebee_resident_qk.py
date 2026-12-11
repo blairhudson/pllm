@@ -53,7 +53,7 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
     join, x = prepared.composition, prepared.rows
     q, kv = join.projection, join.kv
     context_case = case in ("context", "late-context")
-    assert not context_case or not (native or pinned)
+    assert not context_case or not pinned
     context = join.context_plan() if context_case else None
     projection_slots = join.exact_slots()
     slots = projection_slots + (context.exact_slots() if context_case else ())
@@ -140,10 +140,14 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
         stats = {"profile": resident.PROFILE, "plan_sha256": plan.hex(), "resource_quote": quote,
                  "composition_sha256": join.operation().hex()}
         if context_case:
+            from examples.benchmarks.qwen_bumblebee_generated_context import resource_quote
+
             stats = {
-                "status": "generated protected reference; BFV and centered lift stubbed",
+                "status": ("generated native BFV/lift with reference exact MPC" if native else
+                           "generated protected reference; BFV and centered lift stubbed"),
                 "plan_sha256": plan.hex(), "composition_sha256": join.operation().hex(),
                 "context_sha256": context.operation("context").split(".")[0],
+                "resource_quote": resource_quote(context),
                 **context.element_estimate(),
             }
         if case == "late-context":
@@ -418,18 +422,32 @@ def _check_context(prepared, scores, values, actual):
 
 @pytest.mark.parametrize("case", ["context", "late-context"])
 def test_generated_resident_context(case, monkeypatch, tmp_path, admitted_darwin, record_property):
-    from examples.benchmarks.qwen_bumblebee_generated_context import fixture
+    record_property("generated_resident_context", json.dumps(
+        _qualify_context(case, monkeypatch, tmp_path, native=False), allow_nan=False))
 
-    prepared = resident.prepare_generated(*fixture(), session=b"s" * 32, request=b"r" * 32, context=True)
+
+@pytest.mark.he
+@pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_RESIDENT_CONTEXT") != "1",
+                    reason="opt-in generated native BFV/lift to causal context")
+@pytest.mark.parametrize("case", ["late-context", "context"])
+def test_live_generated_resident_context(case, monkeypatch, tmp_path, record_property):
+    record_property("generated_resident_native_context", json.dumps(
+        _qualify_context(case, monkeypatch, tmp_path, native=True), allow_nan=False))
+
+
+def _qualify_context(case, monkeypatch, tmp_path, *, native):
+    from examples.benchmarks.qwen_bumblebee_generated_context import fixture, resource_quote
+
+    session, request = (os.urandom(32), os.urandom(32)) if native else (b"s" * 32, b"r" * 32)
+    prepared = resident.prepare_generated(*fixture(), session=session, request=request, context=True)
     output = tmp_path / "bumblebee-context.json"
-    quote = resident.resource_quote()
+    quote = resource_quote(prepared.composition.context_plan())
+    assert quote["launch_available_bytes"] == 3_398_187_968
     reserve = quote["reserve_bytes"]
-    # Reuse the mocked host monitor to test report lifecycle only. This does
-    # not size or authorize a native context run.
     policy = key._priced_policy(quote["launch_available_bytes"] - reserve, reserve)
 
     def run(resources):
-        return _run(prepared, case, monkeypatch, resources, native=False, pinned=False)
+        return _run(prepared, case, monkeypatch, resources, native=native, pinned=False)
 
     if case == "late-context":
         report = _qualify_radix_refusal(policy, run)
@@ -444,7 +462,12 @@ def test_generated_resident_context(case, monkeypatch, tmp_path, admitted_darwin
     assert report["estimated_beaver_elements"] == 4732
     assert report["estimated_exact_mask_elements"] == 1218
     assert report["estimated_carry_elements"] == 23772
-    record_property("generated_resident_context", json.dumps(report, allow_nan=False))
+    assert report["resource_quote"] == quote
+    if native:
+        assert len(report["kv_noise_bits"]) == 40 and len(report["q_noise_bits"]) == 16
+        assert report["framed_bfv_bytes"] == 38_563_680
+        assert report["inner_lift_bytes"] == 15_937_024
+    return report
 
 
 def test_dense_resident_context_refuses_before_reference_material(monkeypatch):
