@@ -386,3 +386,32 @@ PYTHONPATH=python .venv/bin/python -m examples.benchmarks.qwen_ckks_backend_resi
 
 Use `--backend seal` to run without OpenFHE. `--require-refresh` currently
 refuses either shallow profile before session setup.
+## Three-key schedule and epoch ingress under review (no native qualification)
+
+The `--post-mlp-42-bound-v2` spelling, FFI mode 6 and admission byte 127 separate
+the local bound-epoch protocol from the frozen v1 packet above. The other
+modes retain their formats. Both v2 roles must be the trusted locally launched
+probe. After validating the packed plan, the evaluator sends a fresh 32-byte
+OS challenge on its reply pipe. The client receives it before generating its
+secret and writes the echo and the 32-byte secret-key tag before the key
+stream. The two anonymous pipes and the launcher's exclusive handoff of their
+endpoints establish the local role boundary. An echo or unkeyed record digest
+does not authenticate a sender on an untrusted transport. This contract does
+not cover hostile local processes or remote roles.
+
+`KeyCallCursor` records bounded `(phase, operator, record, substep, key ID)`
+tuples from admitted packed steps, physical rotations and actual nonzero
+projection groups. Its consume operation takes the existing registry
+replacement as a callback; it evicts the farthest next use at capacity three
+and poisons the cursor on failure. The evaluator currently constructs this
+cursor at admission; **no live operator consumes it yet**. The existing
+stage-wide installs remain live. The generated contract tests pin 200 ordered
+calls, 11 installs and 5 reloads. Live cursor exhaustion must precede output
+before claiming that bound for native execution.
+
+Run `python -m pytest -q tests/test_openfhe_key_call_contract.py` for
+generated controls. Native fault controls are defined
+in `check_stage_key_faults` for a separately authorized build. No change to
+workload arguments, resource limits, deadlines or publication gates is
+authorized by this source packet. Historical frozen commands above refer to
+their own commits.

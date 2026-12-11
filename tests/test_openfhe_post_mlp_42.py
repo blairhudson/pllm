@@ -67,7 +67,7 @@ def test_post_mlp_native_client_refuses_false_admission_before_role_io():
     rows = control._pack(_upper_endpoint_fixture()).astype("<f8").tobytes()
     proc = run(
         [os.environ["PLLM_OPENFHE_POST_MLP_PROBE"], "refresh-client-v1",
-         "2147483647", "2147483647", "--packed-inputs", "--post-mlp-42"],
+         "2147483647", "2147483647", "--packed-inputs", "--post-mlp-42-bound-v2"],
         input=rows * 2, capture_output=True, timeout=10, check=False,
     )
     assert proc.returncode != 0 and not proc.stdout

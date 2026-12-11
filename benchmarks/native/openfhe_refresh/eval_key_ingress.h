@@ -40,7 +40,8 @@ public:
     using Digest = RecordDigest;
 
     static void write(std::ostream& out, const Key& key, uint32_t id, const std::string& epoch);
-    KeySpool(std::istream& in, Context context, const std::vector<uint32_t>& indices);
+    KeySpool(std::istream& in, Context context, const std::vector<uint32_t>& indices,
+             const std::string& expected_epoch = {});
     Key load(uint32_t id);
     void close();
     const std::string& epoch() const { return epoch_; }

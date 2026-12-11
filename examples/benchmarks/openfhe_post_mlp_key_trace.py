@@ -66,6 +66,16 @@ def packed_keys(plan, offset, count):
     return calls, offset
 
 
+def projection_calls(diagonals):
+    calls = [(baby, 0, STRIDE) for baby in range(1, 8)]
+    has_sum = False
+    for giant in reversed(range(WIDTH // 8)):
+        if has_sum:
+            calls.append((giant, 1, 8 * STRIDE))
+        has_sum = has_sum or np.any(diagonals[8 * giant:8 * (giant + 1)])
+    return calls
+
+
 def trace(plan):
     if hashlib.sha256(plan).hexdigest() != PLAN_SHA:
         raise ValueError("not the frozen two-phase plan")
@@ -73,15 +83,11 @@ def trace(plan):
     rms1, offset = packed_keys(plan, offset, 114)
     silu, offset = packed_keys(plan, offset, 26)
     tables = np.frombuffer(plan, dtype="<f8", offset=offset).reshape(3, WIDTH, WIDTH)
-    # Every giant has at least one nonzero term; sum exists at all 15 giant rotations.
-    if not np.any(tables != 0, axis=2).all():
-        raise ValueError("fixture contains an empty projection diagonal")
-    dense = [(baby, 0, STRIDE) for baby in range(1, 8)]
-    dense += [(giant, 1, 8 * STRIDE) for giant in reversed(range(15))]
+    gate, up, down = map(projection_calls, tables)
     events = []
     for phase, rms in enumerate((rms0, rms1)):
-        for name, calls in (("rms", rms), ("gate", dense), ("up", dense), ("silu", silu),
-                            ("gated_product", [(0, 0, 0)]), ("down", dense)):
+        for name, calls in (("rms", rms), ("gate", gate), ("up", up), ("silu", silu),
+                            ("gated_product", [(0, 0, 0)]), ("down", down)):
             events.extend((phase, name, *call) for call in calls)
     return events
 
@@ -112,6 +118,16 @@ class AuthenticatedRequest:
     """Trusted role/request metadata supplied by the caller, never by key records."""
 
     expected_key_epoch: str
+
+
+def local_pipe_control(challenge, response):
+    """Reference decoder. Caller owns both pipes and trusts the sole writer."""
+    if len(challenge) != 32 or len(response) != 64 or response[:32] != challenge:
+        raise ValueError("invalid local request binding")
+    epoch = response[32:].decode("ascii")
+    if any(c not in "0123456789abcdef" for c in epoch):
+        raise ValueError("invalid epoch")
+    return AuthenticatedRequest(epoch)
 
 
 def ingress(stream, binding):

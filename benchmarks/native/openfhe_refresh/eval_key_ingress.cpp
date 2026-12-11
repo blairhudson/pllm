@@ -299,8 +299,9 @@ void KeySpool::write(std::ostream& out, const Key& key, uint32_t id, const std::
           "evaluation key digest write failed");
 }
 
-KeySpool::KeySpool(std::istream& in, Context context, const std::vector<uint32_t>& indices)
-    : context_(std::move(context)), record_bytes_(record_size(key_shape(context_))) {
+KeySpool::KeySpool(std::istream& in, Context context, const std::vector<uint32_t>& indices,
+                   const std::string& expected_epoch)
+    : context_(std::move(context)), epoch_(expected_epoch), record_bytes_(record_size(key_shape(context_))) {
     const auto shape = key_shape(context_);
     auto order = indices;
     order.push_back(0);
@@ -335,7 +336,7 @@ KeySpool::KeySpool(std::istream& in, Context context, const std::vector<uint32_t
                   static_cast<bool>(in.read(reinterpret_cast<char*>(received.data()), received.size())) &&
                   received == identity && static_cast<bool>(in.read(epoch.data(), epoch.size())),
               "wrong, duplicate or truncated evaluation key identity");
-        if (records_.empty()) {
+        if (records_.empty() && expected_epoch.empty()) {
             epoch_ = epoch;
         }
         check(epoch == epoch_, "evaluation key epoch changed");

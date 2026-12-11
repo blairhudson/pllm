@@ -24,7 +24,7 @@ enum UnaryMode {
     Dense,
     ComposedAttention,
     Continuation,
-    PostMlp42,
+    PostMlp42 = 6, // 5 used the unbound v1 wire protocol.
 }
 
 unsafe extern "C" {
@@ -518,7 +518,7 @@ fn main() -> ExitCode {
             Some("--unary-dense") => UnaryMode::Dense,
             Some("--composed-attention") => UnaryMode::ComposedAttention,
             Some("--continuation-43") => UnaryMode::Continuation,
-            Some("--post-mlp-42") => UnaryMode::PostMlp42,
+            Some("--post-mlp-42-bound-v2") => UnaryMode::PostMlp42,
             _ => UnaryMode::None,
         };
         if unary != UnaryMode::None {

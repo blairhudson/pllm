@@ -275,7 +275,7 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
                 or attention_block is not None or evaluator_centered or unary or unary_dense
                 or composed_attention or continuation_quote is not None):
             raise ValueError("post-MLP 42 requires its own Darwin resource-supervised packed plan")
-        mode.append("--post-mlp-42")
+        mode.append("--post-mlp-42-bound-v2")
     elif continuation_quote is not None:
         if (sys.platform != "darwin" or attention_block != (2, 1) or not composed_attention
                 or packed_plan is None or reduced):
