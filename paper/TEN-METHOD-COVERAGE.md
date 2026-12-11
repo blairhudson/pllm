@@ -2868,7 +2868,7 @@ row separately, since every cached token is visible at decode position
 4. Keep a real monitored scope and pin ordinary launch inputs before
 any future native attempt.
 
-At unchanged K-sized four-product framing, a separate V setup quotes
+With a separate V setup, the original K-sized four-product estimate was
 **20 additional replies, 10,696,292 B BFV, 2,560 lift pairs and
 4,687,360 B inner lift**; total composed quote becomes 56 replies,
 43,385,192 B BFV, and 8,704 pairs/15,937,024 B inner lift before floors,
@@ -2876,8 +2876,9 @@ softmax and peer envelopes. A five-token decode alone adds 4,480
 lane products in value contraction. These are geometry quotes; future
 noise and exact-floor/softmax wire measurements, three-projection live
 allocation/admission (including peer frames and one-use material),
-and pinned V/softmax accuracy remain open. The current
-5,040,228,808 B launch quote applies only to the completed QK packet.
+and pinned softmax accuracy remain open. The later paired K/V transport
+reuses a setup and has a lower composed wire quote below.
+The 5,040,228,808 B launch quote applies only to the completed QK packet.
 No checkpoint, provider, native, or build work was needed for this audit.
 
 **Generated floor25 V handoff (lightweight).** The owned coefficient
@@ -3758,9 +3759,9 @@ only the node/property labels and quoted launch floor while preserving
 the property shapes. They covered both arms, absent and swapped arms,
 occupied destination, oversized input, and injected write, flush and
 fsync failures; no partial report or private staging remained. The external
-pin is approved for the exact selection above; the revised combined
-launcher requires independent re-review and protected execution remains
-unauthorized.
+pin is approved for the exact selection above. Independent re-review
+approved `9391368e` and the launcher hash above before the single
+authorized attempt recorded below.
 
 Replace the generated launch floor with **4,325,568,968 B**, retaining
 the **2 GiB** ongoing reserve, **8 GiB** sampled owned aggregate RSS cap,
@@ -3776,17 +3777,133 @@ trained attention, QK composition, or separate-process claim.
 Focused checkpoint-free validation: **24 passed**, including generated
 source-to-terminal V and source-to-late-refusal, pin rejection,
 substitution/overflow and monitored-publication checks. Both exact
-pinned selectors collected with cache and digest unset. No real
-checkpoint was reopened; no provider, native case, build or slot ran.
+pinned selectors collected with cache and digest unset. These preparation
+checks did not reopen the checkpoint or use the native validation window.
 
-The next consumer still needs a protected conversion from QK's
+**Pinned protected floor25 K+V result.** The single offline attempt used
+clean `fe8425dfe93da33a2d8e20db83ca059f4fad8857` and the reviewed
+`9391368e207e409aaf2ae828b1252a6743249243` launcher, SHA-256
+`9639e9f2ef949392b26f8fab53ba99a2a187cd5979f97408facb00c06313047a`.
+The separate binding-only gate passed all 11 hash and origin checks.
+For revision `7ae557604adf67be50417f59c2c2f167def9a775`, both arms
+authenticated the publisher config and full shard (SHA-256
+`18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45` and
+`fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe`)
+and checked the ordered K+V range digest
+`4ca4e34c16da5d175781d4bd8bab1af4dae14ff6f9dcef0da90d091142b5d455`
+on the authenticated descriptor before provisioning. This qualifies the
+layer-0 K+V handoff for the fixed four prefill positions and one decode
+position above, with both roles inside one process.
+
+| Observation | Late V lane (first) | V projection |
+|---|---:|---:|
+| Framed BFV bytes | 16,571,072 | 16,571,072 |
+| Inner lift bytes (excludes peer envelopes and provisioning) | 9,374,720 | 9,374,720 |
+| Lift pairs spent / unused lift addresses canceled | 5,120 / 0 | 5,120 / 0 |
+| Signed floors completed | 9 | 10 |
+| Positive reply noise (40 replies per arm) | 22–23 bits | 21–22 bits |
+| Sampled aggregate owned RSS peak | 209,223,680 B | 203,440,128 B |
+| Minimum sampled available memory | 10,624,679,936 B | 10,767,253,504 B |
+
+The fault canceled the final V floor, preserved four prior K/V rows
+byte-for-byte and inaccessible per role, opened nothing and left no
+output. The projection opened only terminal V after both owners and
+peers retired, matching **640/640** signed codes against the independent
+integer oracle. Independent FP64 error was **0.3182403% NRMSE** and
+**1.2543308% maximum error/reference RMS**, within the 1% and 5% screens.
+Both JUnit properties passed the aggregate verifier; the atomic
+no-replace retained JSON was byte-identical to the completed projection
+report.
+
+Wall time was **84.70 s**. Free disk was 50,721,232 KiB; preflight and
+launcher headroom were 11,677,466,624 B and 11,589,042,176 B against a
+4,325,568,968 B floor. The 2 GiB reserve and 8 GiB sampled aggregate cap
+held. Pressure stayed normal and measured swap-used and cumulative
+swapouts stayed at 2,285,699,072 B and 92,303,281 pages through monitored
+retirement, report handoff and post-cleanup. The checkout, pytest scratch,
+TenSEAL and private report staging were removed; no owned validation
+process remained and the exclusive window was released.
+
+Evidence: [native.xml](../target/bumblebee-pinned-kv-live.jCY3BF1j/protected/native.xml)
+(`2452c521fb7017452727d8923dc96fbdd0c3350508416eaf9a2fc9448c989549`),
+[retained V report](../target/bumblebee-pinned-kv-live.jCY3BF1j/protected/generated-v.json)
+(`624bee5eaad2f84b8568bcbcd08fc2ab3ee845e4d432189b87c8abd425ab2903`),
+[audit](../target/bumblebee-pinned-kv-live.jCY3BF1j/evidence-audit.json)
+and [cleanup](../target/bumblebee-pinned-kv-live.jCY3BF1j/cleanup.log).
+
+**Next integration: score against the projected resident K/V.** The
+qualified QK arm's `WideQueryPlan` already certifies the 14 grouped Q
+heads against five K rows, and `NativeKeyCache._score_resident` only
+reads K. But the constructor currently rejects `query` together with
+`projected_kv`, and their exact-floor schedules and peer commitments
+are distinct. A retired cache from either qualification cannot be
+transferred into the other run. Admit one composed plan, session,
+request and generation: reuse `RadixKVPlan` to install `(K,V)` pairs in
+place, reuse `WideQueryPlan` for the same K bindings and decode Q, and
+bind both operations to the one peer commitment and one exact admission
+in `(K0,V0,...,K4,V4,Q4)` order. Bind the Q-ready/score operation to that
+composition. Require generation five, no staged K, and the bound
+independent floor units for cache K, cache V and Q before scoring.
+Send decode Q through the existing Q adapter after the K/V driver,
+retaining both role-local owners throughout. No second K projection or
+floor, sentinel V, intermediate opening, or import of retired state.
+Keep the standalone schedule and legacy INT8 contracts intact.
+
+Both qualified sources share the publisher pins, token rows, norm and
+step schedule. The bounded reader currently rejects joint Q/V staging;
+the Q+K and K+V digests have different domains and neither covers all
+three. For the smallest pinned continuation, verify both existing
+ordered commitments under their original domains on one authenticated
+shard descriptor: feed the common embedding/norm/K ranges to both
+digests and the Q and V suffixes only to their respective digest.
+Bind both verified pins and the publisher config/shard to the new plan;
+reject if either changes or any range check fails, before dealer
+issuance. Stage K and normalize the five rows once; derive the matching
+planes in the owned scope. No new combined digest is needed if both
+pins are required and verified together. No pin may be inferred from
+the other or from a diagnostic.
+
+Start with a generated score-only packet with nonzero independent-unit
+V. Verify 70 signed scores and the unchanged FP64 score screen after
+both owners retire, with Q/K/V unopened; assert the five K operations
+each ran once and each generation takes the typed V append path.
+Exercise late V (preserve four prior K/V rows; cancel final V floor,
+Q and score material) and late Q (preserve all five; cancel final Q
+floor and score material). Both faults retire owners, burn or cancel
+remaining material and withhold publication. Add pre-dealer checks for
+substituted source/axis/unit/schedule, BFV or recombination/floor bounds,
+and signed ring64 overflow. Hold private aggregate evidence through
+the monitor join.
+
+The paired single-setup K/V plus existing Q framing quotes **56 replies,
+38,563,680 B framed BFV, 8,704 one-use lift pairs and 15,937,024 B inner
+lift** per complete arm. Eleven floor slots consume 2,176 mask
+elements and 52,224 carry products; the single grouped score triple
+has 4,480 elements. Quote the unified owner, inventories, K/V and Q
+buffers, generated oracle and report through retirement, with the
+checkpoint backing charged once for a later pinned run. Neither
+standalone launch floor covers this workload; composed RSS, reply noise
+and all-link traffic remain unmeasured. No arithmetic blocker is
+evident for score-only composition: the ring64 certificate still
+depends on Q and K, while V is independently floor-certified and
+resident only. Recheck all certificates in the composed admission
+before issuing material.
+
+The first missing operator after this score-only increment is protected
+logit conversion and normalization. It needs a conversion from QK's
 `S_q*S_k` denominator to the softmax unit with the exact `1/8` factor,
 a certified logit range and five-position normalization/weighted-V
 accuracy. Decode position 4 must see all five keys; a prefill test
 must check causal exclusion separately. Shared additive attention
 still assumes common Q/K/V scale; SIGMA's masked Q12 edge and
 three-position contract do not accept these independent ring64 units
-or five positions. No softmax or SIGMA contract was changed.
+or five positions. The additive polynomial also requires a certified
+`abs(logit) <= 1/2`; a signed ring64 score fit does not prove this.
+Certify the converted domain, probability and reciprocal bounds and
+the five-term weighted-V accumulator before provisioning; validate
+terminal context against integer and independent FP64 references. The
+attention context must then feed output projection and the remaining
+decoder graph before any full-request claim.
 
 Reproduce the generated aggregate with the verified isolated Python:
 
@@ -3799,8 +3916,8 @@ env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
 SHA-256 `3e76cd520afbbb47ce33981c9449898ce3005c07bcfd72b07ca1709b2e64f07f`.
 157 lightweight tests passed; seven opt-in cases skipped. This follow-up
 did not reread a checkpoint or run a provider/native/build or occupy a
-slot. Protected trained QK/V, separate-process custody and full generation
-remain unqualified.
+slot. Composed protected QK with trained resident V, separate-process
+custody and full generation remain unqualified.
 
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The
