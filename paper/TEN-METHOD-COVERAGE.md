@@ -3238,9 +3238,15 @@ explicitly. The focused non-HE suite passed **208** tests (3 skipped,
 from `62361233` and the launcher below. Verify selection order, K/V unit
 independence, admission arithmetic, scalar and FP64 references,
 aggregate-only report, and monitor handoff before public no-replace
-publication. For a separately authorized run, use a clean detached
-checkout at the executable pin and the existing verified isolated
-`a7574dec` Python environment (`PYTHON`, absolute). Before the real branch,
+publication. The original `58e50a00` launcher is superseded: its retained
+wheel lacks `_open_checked_regular`. Corrected executable
+`e24bd59a20a641af0a6616f1985bfbd4fe76a977` moves the unchanged opener and
+identity helper to the shared, stdlib-only `checked_file.py`; `source_io`
+also reuses them. The launcher binds only that hash-pinned module in memory
+and checks the installed reader dependencies. The wheel is unchanged,
+and the checkout's `python/` tree stays off Python's import path.
+For a separately authorized run, use a clean detached checkout at the
+executable pin and the existing isolated `a7574dec` interpreter. Before the real branch,
 confirm exclusivity, scratch/report filesystem space, ≥4,325,568,968 B
 available memory, normal pressure, and swap-used and cumulative swapout
 baselines. Set explicit absolute `CACHE` and fresh absolute `REPORT`
@@ -3251,45 +3257,118 @@ through retirement/handoff, and verify pressure and swap again after
 cleanup. Require exit zero and a complete aggregate report; require
 `status: pass` for numeric qualification. Stop on refusal or timeout;
 confirm process retirement and check for private report staging before
-releasing the slot. Binding-only runs import CPU modules and check the
-quote without resolving any checkpoint path. The launcher passed shell
-syntax and binding-only checks with `CACHE` and `REPORT` unset.
+releasing the slot. Default `BINDING_ONLY=1` checks the exact opener,
+dependencies, origins and quote without resolving checkpoint paths.
+`BINDING_ONLY=1 GENERATED_CHECKS=1` additionally runs the exact-runtime
+generated and compatibility selectors with neither `CACHE` nor `REPORT`.
+Both branches passed from the clean executable checkout. The generated
+branch passed **58 checks** (182 deselected), including all six `clear_kv`
+cases, K and Q+K reader/CLI compatibility, and the pinned-K+V
+source-refusal controls. The legacy wheel's missing independent-unit KV
+append is covered by the separately bound generated native K/V launcher;
+the CPU compatibility branch selects no protected KV append. Pytest
+reported only an unused asyncio-plugin configuration option with plugin
+autoload disabled.
 
 ```sh
 (
   set -eu
-  test "$(git rev-parse HEAD)" = 64d883f6a1d745f3cfb9dc3355a03fcadffc78b6
-  git diff --quiet HEAD -- examples/benchmarks tests/test_qwen_bumblebee_trained_key.py
-  test -z "$(git ls-files --others --exclude-standard -- examples/benchmarks)"
-  unset PYTHONHOME PYTHONPATH HF_HUB_CACHE
+  PYTHON=/Users/blairhudson/workspace/pllm/target/bumblebee-wide-qk.7rZAKeHn/venv/bin/python
+  test "$(git rev-parse HEAD)" = e24bd59a20a641af0a6616f1985bfbd4fe76a977
+  test -z "$(git status --porcelain --untracked-files=all)"
+  unset PYTHONHOME PYTHONPATH HF_HUB_CACHE PYTEST_ADDOPTS PYTEST_PLUGINS
   export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1
   export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1
-  export NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1
-  "$PYTHON" -E -s -c '
+  export NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+  export BINDING_ONLY="${BINDING_ONLY:-1}" GENERATED_CHECKS="${GENERATED_CHECKS:-0}"
+  /usr/bin/timeout -k 15 120 "$PYTHON" -B -E -s -c '
+from hashlib import sha256
+from importlib.machinery import PathFinder
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
-import sys, sysconfig
-import numpy, pllm
-from examples.benchmarks import qwen_bumblebee_clear_kv as audit
-assert sys.prefix != sys.base_prefix and sys.version_info[:2] == (3, 13)
+import os, stat, sys, sysconfig
+
+source = Path.cwd()
 site = Path(sysconfig.get_path("purelib")).resolve()
+assert sys.prefix != sys.base_prefix and sys.version_info[:3] == (3, 13, 15)
 assert site.is_relative_to(Path(sys.prefix).resolve())
+assert not any(Path(p).resolve().is_relative_to(source / "python") for p in sys.path)
+assert [p for p in sys.path if PathFinder.find_spec("pllm", [p])] == [str(site)]
+
+def pin(path, digest):
+    data = path.read_bytes()
+    assert sha256(data).hexdigest() == digest, path
+    return data
+
+dependencies = {
+    "pllm/_json_census.py": "446d2f470069bd74a97a3ece6fc9fec90ace0b77b479409b447de081c37980ff",
+    "pllm/runtime/bundle_storage.py": "558171d069b9b2c76153adbef4a9d0ce31bc2e670bf865bae9e544bacb4f2455",
+    "pllm/runtime/checkpoint_shards.py": "3e16702ec44fdd29ffc87fc951f2a4a0ad7cf323c67ac4add42de0ae0e6cae0f",
+    "pllm/runtime/source_io.py": "c0b7103f4d17df9dbe8e0f088493662ec9d294f6c46ddb0eb640125e26506eab",
+}
+for member, digest in dependencies.items():
+    path = site / member
+    assert path.resolve(strict=True) == path
+    pin(path, digest)
+
+import numpy, pllm
+from pllm import runtime
+from pllm import _json_census
+from pllm.runtime import bundle_storage
+assert Path(runtime.__file__).resolve().is_relative_to(site)
+assert Path(_json_census.__file__).resolve() == site / "pllm/_json_census.py"
+assert Path(bundle_storage.__file__).resolve() == site / "pllm/runtime/bundle_storage.py"
+shards = PathFinder.find_spec("checkpoint_shards", runtime.__path__)
+assert Path(shards.origin).resolve() == site / "pllm/runtime/checkpoint_shards.py"
+source_io = PathFinder.find_spec("source_io", runtime.__path__)
+assert Path(source_io.origin).resolve() == site / "pllm/runtime/source_io.py"
+name = "pllm.runtime.checked_file"
+assert name not in sys.modules and not hasattr(runtime, "checked_file")
+assert PathFinder.find_spec("checked_file", runtime.__path__) is None
+path = source / "python/pllm/runtime/checked_file.py"
+assert path.resolve(strict=True) == path
+data = pin(path, "d4cd5280b31eb657b8cf3cd7637866696049bca7172fdcf542ce007ffd79dc8f")
+spec = spec_from_file_location(name, path)
+reader = module_from_spec(spec)
+sys.modules[name] = reader
+exec(compile(data, str(path), "exec"), reader.__dict__)
+runtime.checked_file = reader
+
+from pllm.runtime.checked_file import _open_checked_regular
+assert Path(reader.__spec__.origin) == Path(_open_checked_regular.__code__.co_filename) == path
+assert _open_checked_regular.__globals__ is reader.__dict__
+assert reader.os is os and reader.stat is stat
+assert reader._stat_identity.__globals__ is reader.__dict__
+assert hasattr(os, "O_NONBLOCK") and hasattr(os, "O_NOFOLLOW")
+from examples.benchmarks import qwen_bumblebee_clear_kv as audit
 for module in (numpy, pllm):
     assert Path(module.__file__).resolve().is_relative_to(site)
 for module in (audit, audit.key, audit.wide, audit.precision, audit.clear):
-    assert Path(module.__file__).resolve().parent == Path.cwd() / "examples/benchmarks"
+    assert Path(module.__file__).resolve().parent == source / "examples/benchmarks"
 assert audit.key.linear.REVISION == "7ae557604adf67be50417f59c2c2f167def9a775"
 assert audit.wide.radix_kv_resource_quote(
     source_backing_bytes=audit.key.CHECKPOINT_BYTES)["launch_available_bytes"] == 4_325_568_968
+assert not {"pllm._native", "tenseal", "_sealapi_cpp", "_tenseal_cpp"} & sys.modules.keys()
+binding, generated = os.environ["BINDING_ONLY"], os.environ["GENERATED_CHECKS"]
+assert (binding, generated) in {("1", "0"), ("1", "1"), ("0", "0")}
+print("Verified isolated checked_file opener and CPU diagnostic binding", flush=True)
+if generated == "1":
+    import pytest
+    assert Path(pytest.__file__).resolve().is_relative_to(site)
+    raise SystemExit(pytest.main([
+        "-q", "-o", "pythonpath=", "--import-mode=importlib", "-m", "not he",
+        "tests/test_qwen_bumblebee_trained_key.py", "tests/test_qwen_bumblebee_query_rope.py",
+        "-k", "clear_kv or clear_qk or bounded_trained_entry or bounded_source_digest "
+              "or attest_sparse_source or trained_cli_keeps_comparator "
+              "or (pinned_radix_kv_generated_source and not late-v)",
+    ]))
+if binding == "0":
+    cache, report = os.environ["CACHE"], os.environ["REPORT"]
+    sys.argv = [audit.__file__, "--cache-root", cache, "--output", report]
+    if not Path(report).is_absolute():
+        raise SystemExit("REPORT must be absolute")
+    audit.main()
 '
-  case "${BINDING_ONLY:-1}" in
-    1) exit 0 ;;
-    0) ;;
-    *) exit 2 ;;
-  esac
-  case "$CACHE" in /*) ;; *) exit 2 ;; esac
-  case "$REPORT" in /*) ;; *) exit 2 ;; esac
-  /usr/bin/timeout -k 15 120 "$PYTHON" -E -s -m examples.benchmarks.qwen_bumblebee_clear_kv \
-    --cache-root "$CACHE" --output "$REPORT"
 )
 ```
 
