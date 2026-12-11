@@ -1,4 +1,5 @@
 #include "eval_key_ingress.h"
+#include "pipe_admission.h"
 #include "scheme/ckksrns/ckksrns-fhe.h"
 #include "utils/prng/blake2.h"
 
@@ -1317,12 +1318,11 @@ void identity_client(const double* inputs, double* decoded, int send, int receiv
                 hex == "d74804f2fda843259109fe8891b46ec5a6de1f5b7639225696b9f27dc069696a",
             "identity input does not match either generated fixture");
     auto context = prepare_identity_context("identity client", false);
+    std::array<char, 32> challenge;
+    require(pllm::openfhe::read_pipe_admission(receive, identity_admission, challenge),
+            "identity evaluator did not admit the fixture");
     std::ifstream reply("/dev/fd/" + std::to_string(receive), std::ios::binary);
     require(reply.is_open() && close(receive) == 0, "could not open identity reply pipe");
-    std::array<char, 32> challenge;
-    require(reply.get() == identity_admission &&
-                static_cast<bool>(reply.read(challenge.data(), challenge.size())),
-            "identity evaluator did not admit the fixture");
     auto keys = context->KeyGen();
     require(keys.good(), "identity key generation failed");
     keys.publicKey.reset();
@@ -1424,10 +1424,9 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     const auto level = context->GetCryptoParameters()->GetElementParams()->GetParams().size() - entry_towers;
     const auto indices = operator_indices(context, slots, reduced, projection_rotation, unary);
     if (packed_inputs) {
-        // A buffered read can wait for ciphertext bytes that are only written
-        // after the client has seen this one-byte admission response.
-        char admitted = 0;
-        require(read(receive, &admitted, 1) == 1 && admitted == packed_admission(phases, resident_kv, block, unary),
+        std::array<char, 0> payload;
+        require(pllm::openfhe::read_pipe_admission(
+                    receive, packed_admission(phases, resident_kv, block, unary), payload),
                 "evaluator did not admit the packed plan");
     }
     auto keys = context->KeyGen();

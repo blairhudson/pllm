@@ -8,6 +8,8 @@ endif()
 
 add_library(pllm_openfhe_probe STATIC eval_key_ingress.cpp provider_probe.cpp)
 target_compile_features(pllm_openfhe_probe PRIVATE cxx_std_17)
+add_executable(pllm_openfhe_pipe_admission_test EXCLUDE_FROM_ALL pipe_admission_test.cpp)
+target_compile_features(pllm_openfhe_pipe_admission_test PRIVATE cxx_std_17)
 target_include_directories(pllm_openfhe_probe SYSTEM PRIVATE
     "${OpenFHE_INCLUDE}"
     "${OpenFHE_INCLUDE}/core"

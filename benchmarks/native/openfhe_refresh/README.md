@@ -173,16 +173,81 @@ remain uncertified.
 
 ### Generated 42-bit CKKS identity floors
 
-Use a freshly linked serial probe from the reviewed source, following the
-isolated build and executable binding above. Run from that checkout:
+After independent review and serial-slot assignment, use the reviewed SHA in a
+clean detached checkout (`REVIEWED_SOURCE`). Use the pinned serial OpenFHE
+install above (`OPENFHE_INSTALL`). Set `PYTHON_BIN` to the existing venv
+entry point as an absolute path ending in `/.venv/bin/python`; keep the symlink
+path so Python selects the venv.
+
+```sh
+set -e
+cd "$REVIEWED_SOURCE"
+test -z "$(git branch --show-current)"
+test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
+test "$(git rev-parse HEAD^{tree})" = "$REVIEWED_TREE"
+test -z "$(git status --porcelain)"
+test -z "$(git ls-files --others --ignored --exclude-standard -- python examples benchmarks/native/openfhe_refresh)"
+case "$PYTHON_BIN" in /*/.venv/bin/python) ;; *) exit 1 ;; esac
+test -x "$PYTHON_BIN"
+unset PLLM_OPENFHE_OPENMP_LIBRARY CXXFLAGS RUSTFLAGS CARGO_ENCODED_RUSTFLAGS PYTHONHOME PYTHONOPTIMIZE
+mkdir -p "$PWD/target"
+run="$(mktemp -d "$PWD/target/identity-floor-42.XXXXXXXX")"
+uv tool run --offline --from cmake==3.31.10 cmake -S benchmarks/native/openfhe_refresh \
+  -B "$run/ingress" -DCMAKE_BUILD_TYPE=Release -DOpenFHE_DIR="$OPENFHE_INSTALL/lib/OpenFHE"
+uv tool run --offline --from cmake==3.31.10 cmake --build "$run/ingress" --parallel 1 \
+  --target pllm_openfhe_probe pllm_openfhe_pipe_admission_test
+PLLM_OPENFHE_PROBE_LIBDIR="$run/ingress" PLLM_OPENFHE_LIBDIR="$OPENFHE_INSTALL/lib" \
+  CARGO_TARGET_DIR="$run/cargo" cargo +1.85.1 build --offline --locked --release -j1 \
+  --manifest-path benchmarks/native/openfhe_refresh/Cargo.toml
+probe="$run/cargo/release/pllm-openfhe-refresh-probe"
+shasum -a 256 "$run/ingress/libpllm_openfhe_probe.a" "$probe" >&2
+otool -L "$probe" >&2
+"$run/ingress/pllm_openfhe_pipe_admission_test"
+```
+
+Bind `REVIEWED_PROBE_SHA256` to the fresh probe digest before launch. In the
+same checkout and with the same environment for origin checks and launch:
 
 ```sh
 test "$(shasum -a 256 "$probe" | cut -d ' ' -f 1)" = "$REVIEWED_PROBE_SHA256"
-TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 \
-  VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
-  /usr/bin/timeout 300 "$PYTHON_BIN" -m examples.benchmarks.openfhe_identity_floor_42 \
-  --openfhe-probe "$probe"
+export TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1
+"$PYTHON_BIN" - "$PYTHON_BIN" <<'PY'
+from pathlib import Path
+import sys
+
+import numpy
+import psutil
+from psutil import _psutil_osx
+from examples.benchmarks import (
+    openfhe_ckks_continuation, openfhe_identity_floor_42, openfhe_post_mlp_42, openfhe_refresh_roles,
+)
+from pllm.runtime import benchmark_resources, host_swap
+
+checkout = Path.cwd()
+venv = Path(sys.argv[1]).parents[1]
+assert Path(sys.executable) == Path(sys.argv[1])
+assert Path(sys.prefix).resolve() == venv.resolve()
+for module, root in (
+    (openfhe_ckks_continuation, checkout / "examples/benchmarks"),
+    (openfhe_identity_floor_42, checkout / "examples/benchmarks"),
+    (openfhe_post_mlp_42, checkout / "examples/benchmarks"),
+    (openfhe_refresh_roles, checkout / "examples/benchmarks"),
+    (benchmark_resources, checkout / "python/pllm/runtime"),
+    (host_swap, checkout / "python/pllm/runtime"),
+    (numpy, venv),
+    (psutil, venv),
+    (_psutil_osx, venv),
+):
+    origin = Path(module.__file__).resolve()
+    assert origin.is_relative_to(root.resolve()), (module.__name__, origin)
+PY
+"$PYTHON_BIN" -m examples.benchmarks.openfhe_identity_floor_42 --openfhe-probe "$probe"
 ```
+
+The launch uses the benchmark's 285-second budget and the shared
+`ExecutionResourceScope` to own, join, and retire both roles before report
+publication. A wall-clock timeout or parent exit alone does not prove retirement.
 
 Each of two replicates runs both generated fixture phases in separate local
 client/evaluator process pairs with fresh keys. The evaluator echoes exact
