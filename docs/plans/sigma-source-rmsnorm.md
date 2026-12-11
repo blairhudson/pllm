@@ -630,3 +630,106 @@ dot arithmetic and tail lanes. It does not instantiate or authenticate
 gamma owners or issue material. The actual continuation still needs
 accepted-owner and wrong-owner/source/row/replay controls at the new
 pre-authorization seam.
+
+### Bilateral gamma → paired projection permit: proposed diff
+
+Paths in this section are relative to
+`crates/pllm-garble/src/masked_wire_reference/`. The first change ends at
+an opaque, role-local pair permit: one complete 896-input dot per branch,
+one Q24 output lane per branch. It needs no activation material.
+
+| Owner and current callers | Proposed change and approval boundary |
+| --- | --- |
+| `public_projection/residual_floor/row_energy/retained/control/coordinate/truncation/index/inverse/normalization/gamma.rs`: `GammaSchedule`, `GammaDealer::accept`, `AcceptedGamma`, `PendingGamma`, `stage_gamma`. Callers: `normalization.rs::EvaluatorRequest::run_public_gamma`, `retained/owned/process/fixture/rmsnorm.rs`, and `retained/tests/process.rs`. | Retained-RMSNorm owner approves a private `gamma/gate_up.rs` child, consuming owner methods, and a new evaluator continuation entry in `normalization.rs` if the fixture needs it. Keep `run_public_gamma`, `retire`, `wait_for_retirement`, terminal oracles, and their existing transport transcript unchanged. Only the new path opts into pair control. |
+| `retained/control.rs` (under the same row-energy directory): `ControlLink`, `Staging::{stage,accept}`, `frame`, and `receive`; shared by managed interval, product, truncation, index, inverse, normalization and gamma. | Use existing exact records and endpoints with separate pair tags. Retained-control owner approves the new phase and fixture transport; no new `ControlLink` method, shared framing edit, or new re-export is needed for an internal fixture. |
+| `typed/rmsnorm_down.rs::{Pin,Inputs}` → `public_projection/sigma_down.rs::evaluate` → `masked_wire_reference.rs::{issue_reference_inner, MaskedInputs, Party::start, Party::advance}`. The generated caller is `retained/owned/tiled/retention.rs::ReadyRequest::join_down`. | Separate follow-up: SIGMA down and shared native SiLU/up material owners must approve a consuming role-local input adapter with reviewed refresh, delivery, burn and release semantics. Current adapter co-locates the dealer and both evaluator arrays; it cannot be the process-separated permit consumer. Leave the frozen caller and fixtures unchanged. |
+| `typed/material.rs::{MatrixParty::export_material, MatrixImportPermit::import}` serves typed matrix packets; `typed/linear_activation.rs` and `pllm-compiler/src/sigma_linear_activation/execution.rs` build the bounded constructor from values. The active `typed/public_projection_residual*.rs` work is the Maverick typed projection path. | No edits to those paths for this permit. Existing matrix import consumes exact role-scoped material but cannot import a gamma mask/output or a paired SiLU/up permit. Changing typed material or using the active projection path would require its owner and coordinator approval. A trained runtime caller also needs the source-import owner to approve a row-slice capability and pins; generated fixtures can borrow fixed rows locally. |
+
+**Contract sketch.** Keep `PairSchedule` and its constructor private to the
+retained path. It accepts trusted local projection admission, not a peer
+descriptor. Check ordered `[gate, up]` producer descriptors (distinct wires),
+matrix row/extent/layout and both coefficient digests, signed scale and
+interval proofs, and the authenticated gamma source, norm site and guard.
+Bind phase/plan, request, session, row/first index, use ordinal, fresh gamma
+issuance and wire, the actual gamma schedule binding, and the two output
+descriptors to one domain-separated digest. Each principal must get its
+expected gamma issuance, wire and commitment from local request admission,
+not from a ready record or from the owner being checked. Require the
+managed source on all three principals. Use the exact owner from the
+gamma stage, never a public `capture` constructor or a reconstructed owner
+from digest equality. Store or use the existing gamma schedule binding on
+both sides; it binds the fresh gamma run through its predecessor chain.
+
+```text
+AcceptedGamma::authorize_pair(self, admitted_schedule)
+    -> Result<DealerPairPermit, Error>
+PendingGamma::authorize_pair(self, admitted_schedule)
+    -> Result<EvaluatorPairPermit, Error>
+```
+
+Each method validates local inputs and reserves incremental capacity while
+the original gamma owner is still charged. The dealer receives both
+role-specific pair-ready records on the existing continuations, after
+`GammaDealer::accept` has validated both gamma staged receipts. Each
+evaluator sends ready only after local preflight and waits for the new
+dealer permit; the gamma vote alone does not authorize the projection.
+Use a separate pair `Staging` tag set and keep each evaluator's result
+local. Pair `staged` acknowledges receipt of authorization and completed
+local accumulation, so split `Staging::stage` at that point in the private
+helper rather than sending staged before computing. Dealer returns its
+permit only after both pair-staged receipts. Evaluator permits are private
+to the endpoint and may only enter the next bilateral stage; this handshake
+cannot atomically publish across two sockets. If a late frame fails, no
+downstream stage starts, the coordinator closes both endpoints and any
+local success retires there. Do not expose independent branches or raw
+words to callers.
+
+Each principal borrows its own original gamma tiles in place and computes
+both dots with `accumulate_resident`; reduce to ring50 once after all 896
+products. Move the gamma owner and lease into the new permit. Keep zeroizing
+accumulators ahead of their incremental refund guard, and keep endpoints
+tied to the owner on refusal/abort. No full-row copy, reimport, opening or
+output-mask issuance is needed for the permit. One-use follows from moving
+the private owners, with replayed old records refused by run-specific
+digest and endpoint/role checks. Same-value reissues use a fresh gamma
+issuance and cannot satisfy the previously admitted pair schedule.
+
+**Charges and refusal seam.** Reserve both evaluators and dealer before
+their ready/permit work, on top of still-live gamma and all ancestor
+charges. Charge borrowed coefficient custody to its existing source owner
+or charge the 3,584 packed bytes per principal once; quote the decoded
+tile (2,048 bytes), two accumulators (16 bytes), actual simultaneous
+wrapper/control buffers, endpoint lifetime, and any transport copies.
+Under the proposed three-record handshake, pair control alone is six
+41-byte records total (246 payload bytes across the two dealer links).
+Check deadline/cancellation before and during MAC, erase partial outputs
+on error, and check the existing caps before each principal sends ready.
+Measure overlap and refund order in the generated fixture; the buffer
+quote above is not a complete admission. The dealer must reject wrong
+source, row/use ordinal, reissue, or swapped role before sending any pair
+permit. On later errors, burn both pending branches and previously issued
+gamma material; recover memory charges only after destruction and never
+return issued material to inventory. A later SiLU/up
+adapter must wait for both pair-staged receipts, prove ring40 bounds,
+and reserve its whole material/transport overlap before first issuance.
+Two linear images of one gamma mask are not independent roots.
+
+**Proposed native filters, separate from the frozen selectors:**
+
+- `generated_post_norm_pair_permit_binds_bilateral_owners`: extend the
+  process fixture through genuine gamma owners, preserving the same
+  backing identities and charges; assert both exact Q24 values from
+  `generated_post_norm_gate_up_contracts_all_896_inputs_before_floor`.
+  Count pair ready/permit/staged messages and zero new material calls.
+- `generated_post_norm_pair_permit_refuses_before_issue`: fresh fixtures
+  for wrong source, row or use ordinal, wrong role on an authenticated
+  endpoint, same-value fresh issuance and recorded stale ready; assert
+  zero pair-permit frames, zero successor material, and no replacement
+  owner. Drop one gamma or pair-staged receipt as distinct cases: before
+  gamma acceptance there is no pair permit, and after one pair permit
+  arrives there is still no bilateral pair owner or successor issuance.
+  Observe original destruction before refund on success and late failure.
+
+This is a reviewable interface proposal. The fixture names above are
+planned selectors. The original arithmetic fixture exists but does not
+exercise the control contract.
