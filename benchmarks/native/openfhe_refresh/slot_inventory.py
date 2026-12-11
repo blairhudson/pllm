@@ -2,7 +2,6 @@
 
 import argparse
 import os
-import pwd
 import re
 import shutil
 import subprocess
@@ -43,14 +42,19 @@ def live_identity(pid, *, need_args):
     return result
 
 
-def terminal_chain(rows, pid, uid, owner, snapshot_start, identity):
+def terminal_chain(rows, pid, uid, snapshot_start, identity):
     shell = rows[pid]
     login = rows[shell.parent]
     terminal = rows.get(login.parent)
     if not terminal or terminal.uid != uid or terminal.parent != 1:
         return False
+    # Any descendant requires a first child. Use all snapshot rows, including
+    # own/otherwise exempt launchers, before accepting this shell.
+    if any(row.parent == pid or (row.parent == shell.parent and child != pid)
+           for child, row in rows.items()):
+        raise ValueError(f"unexpected Terminal login or shell child at shell {pid}")
     pids = (pid, shell.parent, login.parent)
-    chain = tuple(identity(p, need_args=p != login.parent) for p in pids)
+    chain = tuple(identity(p, need_args=p == pid) for p in pids)
     for p, observed in zip(pids, chain):
         row = rows[p]
         if (observed.uid, observed.parent, observed.tty) != (row.uid, row.parent, row.tty):
@@ -58,16 +62,16 @@ def terminal_chain(rows, pid, uid, owner, snapshot_start, identity):
     zsh, auth, app = chain
     if not (0 < app.birth <= auth.birth <= zsh.birth <= snapshot_start
             and (zsh.exe, zsh.args) == ("/bin/zsh", ("-zsh",))
-            and (auth.exe, auth.args) == ("/usr/bin/login", ("login", "-pf", owner))
+            and auth.exe == "/usr/bin/login"
             and app.exe == TERMINAL and app.tty == "??"):
         return False
     # Re-read in reverse order; PID reuse, exec or reparenting during
     # the chain read cannot be accepted as corroborating evidence.
-    return all(identity(p, need_args=p != login.parent) == old
+    return all(identity(p, need_args=p == pid) == old
                for p, old in reversed(list(zip(pids, chain))))
 
 
-def inspect(rows, own, uid, argv, executable, login_args, *, owner, snapshot_start, identity):
+def inspect(rows, own, uid, argv, executable, login_args, *, snapshot_start, identity):
     """Review every PID; accepting a login never exempts its descendants."""
     shells = set()
     for pid, row in rows.items():
@@ -85,10 +89,14 @@ def inspect(rows, own, uid, argv, executable, login_args, *, owner, snapshot_sta
             if (row.uid == uid and row.tty not in {"?", "??", "-"} and parent
                     and parent.tty == row.tty and parent.uid == 0
                     and parent.comm in {"login", "/usr/bin/login"}):
-                orca = (parent.comm == "/usr/bin/login" and executable(pid) == "/bin/zsh"
-                        and login_args(row.parent).endswith(" orca-tcc-login /bin/zsh /bin/zsh -l"))
-                if orca or (args == ["-zsh"] and terminal_chain(
-                        rows, pid, uid, owner, snapshot_start, identity)):
+                app = rows.get(parent.parent)
+                if app and app.uid == uid and app.parent == 1 and executable(parent.parent) == TERMINAL:
+                    accepted = args == ["-zsh"] and terminal_chain(
+                        rows, pid, uid, snapshot_start, identity)
+                else:
+                    accepted = (parent.comm == "/usr/bin/login" and executable(pid) == "/bin/zsh"
+                                and login_args(row.parent).endswith(" orca-tcc-login /bin/zsh /bin/zsh -l"))
+                if accepted:
                     shells.add(pid)
                     continue
         if row.uid == uid and (
@@ -136,7 +144,7 @@ def main():
             lambda pid: psutil.Process(pid).exe(),
             lambda pid: subprocess.check_output(
                 ["/bin/ps", "-ww", "-p", str(pid), "-o", "args="], text=True).strip(),
-            owner=pwd.getpwuid(os.getuid()).pw_name, snapshot_start=snapshot_start,
+            snapshot_start=snapshot_start,
             identity=live_identity)
     sample = host_snapshot()
     disk = shutil.disk_usage(".").free

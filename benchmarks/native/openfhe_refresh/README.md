@@ -571,12 +571,17 @@ This replaces the retained `slot-inspect-9f4.py` and the additional inline
 argv filter. It accepts `[-zsh]` and `[-/bin/zsh, -l]` only with the local
 UID, resolved `/bin/zsh`, a controlling tty shared with the observed root
 `/usr/bin/login` parent and its Orca login wrapper. A separate Terminal.app
-case accepts only `[-zsh]`: the root login must have the exact argument
-vector `["login", "-pf", <local account>]`, and its same-user parent must
+case accepts only `[-zsh]`: the root login must resolve to `/usr/bin/login`,
+and its parent, owned by the shell's user, must
 resolve to `/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal`,
 have no tty and have parent PID 1. Recheck all three identities, including
 birth times and parent links, against the inventory; ambiguous or inaccessible
-identity refuses (flattened `ps args` cannot prove argument boundaries).
+required identity refuses. Run from outside the target Terminal ancestry.
+In the full inventory the shell must be the login's sole direct child, and
+the shell must have no children, precluding nested workloads in that snapshot.
+These checks apply even to otherwise exempt processes. The ordinary-user
+preflight at `9e356f21` failed to read the root login's argv before resource
+admission. This census does not require or attest those argument boundaries.
 The retained inspection identified this Terminal.app chain after the subsequent
 refusal; no historical shell, login or Terminal PID grants admission. The
 retained Orca wrapper, loopback HTTP server and watcher are already covered;

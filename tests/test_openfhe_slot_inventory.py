@@ -19,7 +19,7 @@ def check(*, args=("-zsh",), exe="/bin/zsh", login=True, extra=None):
 
     inspect(rows, set(), 501, lambda _: list(args), executable,
             lambda _: "login … orca-tcc-login /bin/zsh /bin/zsh -l",
-            owner="owner", snapshot_start=10, identity=None)
+            snapshot_start=10, identity=None)
 
 
 @pytest.mark.parametrize("args", [("-zsh",), ("-/bin/zsh", "-l")])
@@ -56,35 +56,38 @@ def test_inaccessible_identity():
         check(exe=None)
 
 
-def terminal_check(*, replace=None, changed=None, extra=None, inaccessible=False):
+def terminal_check(*, replace=None, changed=None, extra=None, inaccessible=False, own=()):
     rows = {33: Row(501, 32, "ttys000", "-zsh"), 32: Row(0, 31, "ttys000", "login"),
             31: Row(501, 1, "??", "/System/Applicat")}
     rows.update(extra or {})
     identities = {33: Identity(9, 501, 32, "ttys000", "/bin/zsh", ("-zsh",)),
-                  32: Identity(8, 0, 31, "ttys000", "/usr/bin/login", ("login", "-pf", "owner")),
+                  32: Identity(8, 0, 31, "ttys000", "/usr/bin/login", ()),
                   31: Identity(7, 501, 1, "??", TERMINAL, ())}
     seen = set()
 
     def read(pid, *, need_args):
-        if inaccessible and pid == 32:
+        if pid == 32 and (need_args or inaccessible):
             raise psutil.AccessDenied(pid)
-        assert need_args == (pid != 31)
+        assert need_args == (pid == 33)
         fields = (changed if pid in seen else replace) or {}
         seen.add(pid)
         return identities[pid]._replace(**fields.get(pid, {}))
 
-    inspect(rows, set(), 501, lambda _: ["-zsh"], None, None, identity=read,
-            owner="owner", snapshot_start=10)
+    def login_args(pid):
+        raise AssertionError("Terminal admission must not read flattened root argv")
+
+    inspect(rows, set(own), 501, lambda _: ["-zsh"], lambda p: identities[p].exe,
+            login_args, identity=read, snapshot_start=10)
 
 
-def test_terminal_app_login():
-    terminal_check()
+@pytest.mark.parametrize("comm", ["login", "/usr/bin/login"])
+def test_terminal_app_inaccessible_root_argv(comm):
+    terminal_check(extra={32: Row(0, 31, "ttys000", comm)})
 
 
 @pytest.mark.parametrize("replace", [
     {33: {"exe": "/other/zsh"}}, {33: {"args": ("-zsh", "-c", "work")}},
-    {32: {"exe": "/other/login"}}, {32: {"args": ("login", "-pf", "another")}},
-    {32: {"args": ("login", "-pf owner")}}, {32: {"tty": "ttys001"}},
+    {32: {"exe": "/other/login"}}, {32: {"tty": "ttys001"}},
     {32: {"parent": 99}}, {31: {"exe": "/other/Terminal"}},
     {33: {"birth": 11}},
 ])
@@ -104,6 +107,9 @@ def test_terminal_app_inaccessible_login():
         terminal_check(inaccessible=True)
 
 
-def test_terminal_app_child_contender():
-    with pytest.raises(ValueError, match="native contender"):
-        terminal_check(extra={34: Row(501, 33, "ttys000", "/usr/bin/make")})
+@pytest.mark.parametrize("parent", [32, 33])
+@pytest.mark.parametrize("own", [(), (34, 35)])
+def test_terminal_app_sibling_or_nested_contender(parent, own):
+    with pytest.raises(ValueError, match="unexpected Terminal login or shell child"):
+        terminal_check(extra={34: Row(501, parent, "ttys000", "unknown"),
+                              35: Row(501, 34, "ttys000", "/usr/bin/make")}, own=own)
