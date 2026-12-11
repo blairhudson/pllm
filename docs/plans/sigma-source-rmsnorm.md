@@ -287,6 +287,33 @@ head/key layout and retained V; the down proof still needs protected gate/up
 owners and exact casts. Native admission must refuse before material when
 any link is missing or out of range.
 
+### Generated post-norm source-row discriminator
+
+`admit_rms_norm_source(..., gate_up=...)` can verify one complete output row
+from each generated biasless gate/up matrix against independently supplied
+raw and ordered floor-Q12 pins. Both semantic phases must connect the pinned
+norm to the ordered gate/up edges and preserve the SiLU and multiply operand
+order. The existing authenticated shard owner admits the exact BF16
+`[4864,896]` metadata and reads only lane 0's 896 coefficients per branch.
+The fixture observes three 1,792-byte logical reads after header admission
+(gamma, gate, up); the shard seal and verified leaf reads are separate.
+
+With BF16-representable generated gamma, the signed Q24 box bounds are
+`[-804503136, 804504392]` and `[-2147156368, 2147154544]`. A one-code increase
+in either designated coefficient exceeds its branch limit. The fixture
+also refuses swapped branches, decode-only operand reorder, wrong layout,
+changed raw bytes and wrong Q12 digest:
+
+```sh
+PYTHONPATH=python .venv/bin/python -m pytest -q tests/test_rms_norm_source_reference.py
+```
+
+These public bytes and conditional bounds give no authority over a native
+owner. This discriminator does not consume the original Q24 residual or
+attach a new successor to the mock `IMPORTED` barrier. The next protected
+seam still needs a reviewed refreshed role-local import tied to both receipts,
+and actual O/down ranges from the same request's producer owners.
+
 ### Candidate pin derivation and generated issuance gate
 
 For a pinned local read, run from the repo root. The command authenticates the

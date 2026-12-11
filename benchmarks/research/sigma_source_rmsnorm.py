@@ -58,7 +58,8 @@ PIN_TENSORS = {SOURCE.weight: (WIDTH,), O_KEY: (WIDTH, WIDTH), DOWN_KEY: (WIDTH,
 
 
 @contextmanager
-def _open_projection_source(snapshot, *, digest, size, tensor_count, header_limit, shapes):
+def _open_projection_source(snapshot, *, digest, size, tensor_count, header_limit, shapes,
+                            row_shapes=None):
     """Resolve the exact local lock name once; never consult a shard index."""
     locked_name = snapshot / SHARD
     path = locked_name.resolve(strict=True)
@@ -67,6 +68,11 @@ def _open_projection_source(snapshot, *, digest, size, tensor_count, header_limi
     # Candidate derivation and independent admission each read a tensor once.
     calls = 2 * sum((2 * prod(shape) + _LEAF_BYTES - 1) // _LEAF_BYTES
                     for shape in shapes.values())
+    row_shapes = {} if row_shapes is None else dict(row_shapes)
+    for shape in row_shapes.values():
+        if len(shape) != 2 or shape[0] < 1 or not 0 < 2 * shape[1] <= _LEAF_BYTES:
+            raise ValueError("unsupported matrix row extent")
+    calls += len(row_shapes)  # One independently admitted row per matrix.
     quote = replace(quote, range_calls=quote.range_calls + calls,
                     range_leaf_bytes=quote.range_leaf_bytes + 2 * calls * _LEAF_BYTES)
     with _open_authenticated_shard(SHARD, row, quote, file_limit=size,
@@ -89,6 +95,13 @@ def _open_projection_source(snapshot, *, digest, size, tensor_count, header_limi
 
             def read_float_vector_bytes(self, key, *, width, dtype):
                 return self.read_float_tensor_bytes(key, shape=(width,), dtype=dtype)
+
+            def read_float_matrix_row_bytes(self, key, *, shape, dtype, row):
+                spec = specs.get(key)
+                if (row != 0 or row_shapes.get(key) != shape or dtype != "BF16"
+                        or spec is None or spec[1:3] != (shape, dtype)):
+                    raise TensorStoreError("matrix row metadata differs from its pin")
+                return owner.read_verified(spec[3], 2 * shape[1])
 
         yield Store()
     if locked_name.resolve(strict=True) != path:

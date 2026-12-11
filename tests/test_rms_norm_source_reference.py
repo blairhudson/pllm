@@ -13,11 +13,13 @@ import numpy as np
 import pytest
 from safetensors.numpy import save_file
 
+from benchmarks.research.sigma_gate_up_envelope import coefficient_row
 from benchmarks.research.sigma_source_rmsnorm import SHARD, _bf16_code, _matrix_pin, _open_projection_source
 from pllm.runtime import checkpoint_shards, rms_norm_source_reference, source_io
+from pllm.runtime._authenticated_source_file import _AuthenticatedSourceFile
 from pllm.runtime.delegated_source import _MetadataTensorStore
 from pllm.runtime.rms_norm_source_reference import (
-    NormEpsilonError, NormHandoffPin, NormMatrixPin, NormProducerPin, NormProjectionPhase,
+    NormEpsilonError, NormGateUpPin, NormHandoffPin, NormMatrixPin, NormProducerPin, NormProjectionPhase,
     NormProjectionPin, NormSourceError, NormSourcePin, ProjectionInputBounds,
     admit_rms_norm_source,
 )
@@ -110,6 +112,107 @@ def test_handoff_binds_residual_producer_and_ordered_arithmetic(tmp_path):
     reference = admit_rms_norm_source(config, SafeTensorStore(tmp_path), pin, handoff=handoff)
     assert reference.handoff == handoff
     assert reference.rounded_epsilon_energy == 15032
+
+
+@pytest.mark.parametrize(("fault", "error"), [
+    (None, None),
+    ("swapped", "semantic contract"),
+    ("decode", "semantic contract"),
+    ("layout", "matrix shape or encoding"),
+    ("raw", "raw gate/up row"),
+    ("quantized", "ordered Q12"),
+    ("gate-limit", "gate/up Q24 dot"),
+    ("up-limit", "gate/up Q24 dot"),
+])
+def test_generated_post_norm_gate_up_pins_read_only_complete_row_zero(
+    tmp_path, monkeypatch, fault, error,
+):
+    weight = "model.layers.0.post_attention_layernorm.weight"
+    site = "layer.0.post_norm"
+    # Original coefficients must survive BF16 encoding before Q12 quantization.
+    gamma_codes = (13312, -32768, 4096, -2048, 0, 1, -1, 4096) * (WIDTH // 8)
+    config, raw_gamma = _fixture(tmp_path, actual_key=weight, values=np.array(gamma_codes) / Q)
+    source = _pin(config, raw_gamma, weight=weight, site=site)
+    handoff = _handoff(source, predecessor="layer.0.attention_residual",
+                       gamma=struct.pack("<896h", *gamma_codes))
+    sites = tuple(f"layer.0.{name}" for name in ("gate_proj", "up_proj", "silu", "gated_multiply"))
+    tensors = {weight: np.frombuffer(raw_gamma, dtype="bfloat16")}
+    pins = []
+    expected_rows = []
+    for branch, tiles, lane in (("gate", (2, -3, 4, -6), 159 + (fault == "gate-limit")),
+                                ("up", (-8, 10, -11, 13), -236 - (fault == "up-limit"))):
+        key = f"model.layers.0.mlp.{branch}_proj.weight"
+        codes = coefficient_row(tiles, lane)
+        packed = struct.pack("<896h", *codes)
+        expected_rows.append(packed)
+        matrix = np.zeros((4864, WIDTH), dtype="bfloat16")
+        matrix[0] = np.asarray(codes) / Q
+        matrix[1, 0] = np.nan  # A different row is outside the admitted Q12 domain.
+        pins.append(NormMatrixPin(
+            key, matrix.shape, "BF16", hashlib.sha256(matrix[0].tobytes()).hexdigest(),
+            hashlib.sha256(packed).hexdigest(), "output-input",
+        ))
+        if branch == "gate" and fault == "raw":
+            matrix[0, 0] = 3 / Q
+        tensors[key] = matrix
+    if fault == "swapped":
+        pins.reverse()
+    if fault == "layout":
+        pins[0] = replace(pins[0], layout="input-tile-256-output-input")
+    if fault == "quantized":
+        pins[0] = replace(pins[0], q12_sha256="0" * 64)
+    manifest = [
+        handoff.commitment, "signed-i16-le-floor-q12",
+        "public-row-0:ordered-gate-up:signed-q12-dot-q24-no-floor",
+        ["prefill", "decode"], sites, *map(asdict, pins),
+    ]
+    digest = hashlib.sha256(
+        b"pllm.rms-norm-gate-up-source.v1\0" + json.dumps(manifest, separators=(",", ":")).encode()
+    ).hexdigest()
+    pin = NormGateUpPin(*pins, sites, digest)
+    if fault == "decode":
+        plan = rms_norm_source_reference.lower_model(config, batch=1, max_input_tokens=2,
+                                                      max_new_tokens=1).to_dict()
+        product_op = next(op for op in plan["decode"]["operations"] if op["id"] == sites[-1])
+        product_op["inputs"].reverse()
+
+        class ReorderedDecode:
+            def to_dict(self):
+                return plan
+
+        monkeypatch.setattr(rms_norm_source_reference, "lower_model", lambda *a, **k: ReorderedDecode())
+
+    save_file(tensors, tmp_path / SHARD)
+    shard = (tmp_path / SHARD).read_bytes()
+    reads = []
+    read_verified = _AuthenticatedSourceFile.read_verified
+
+    def track(owner, offset, count, **kwargs):
+        reads.append((offset, count))
+        return read_verified(owner, offset, count, **kwargs)
+
+    monkeypatch.setattr(_AuthenticatedSourceFile, "read_verified", track)
+    header_size = int.from_bytes(shard[:8], "little")
+    with _open_projection_source(
+        tmp_path, digest=hashlib.sha256(shard).digest(), size=len(shard),
+        tensor_count=len(tensors), header_limit=header_size, shapes={weight: (WIDTH,)},
+        row_shapes={item.weight: item.shape for item in pins},
+    ) as store:
+        reads.clear()
+        if error is not None:
+            with pytest.raises(NormSourceError, match=error):
+                admit_rms_norm_source(config, store, source, handoff=handoff, gate_up=pin)
+            if fault in {"swapped", "decode", "layout"}:
+                assert not reads
+        else:
+            reference = admit_rms_norm_source(config, store, source, handoff=handoff, gate_up=pin)
+            assert reference.gate_up.rows_q12_le == tuple(expected_rows)
+            assert reference.gate_up.bounds_q24 == ((-804503136, 804504392), (-2147156368, 2147154544))
+            header = json.loads(shard[8:8 + header_size])
+            assert reads == [
+                (8 + header_size + header[key]["data_offsets"][0], 2 * WIDTH)
+                for key in (weight, pins[0].weight, pins[1].weight)
+            ]
 
 
 def _producer(handoff, **overrides):

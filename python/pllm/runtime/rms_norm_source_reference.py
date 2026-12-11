@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 import hashlib
 import json
+from math import isqrt
 import re
 
 import numpy as np
@@ -32,6 +33,8 @@ _DOWN_LAYOUT = "input-tile-256-output-input"
 _PHASES = ("prefill", "decode")
 _Q50_QUARTER = 1 << 48
 _Q40_QUARTER = 1 << 38
+_PAIR_LIMITS = (48 << 24, 128 << 24)
+_PAIR_PROFILE = "public-row-0:ordered-gate-up:signed-q12-dot-q24-no-floor"
 
 
 class NormSourceError(ValueError):
@@ -111,6 +114,25 @@ class NormProjectionPin:
     quantizer: str
     profile: str
     commitment: str
+
+
+@dataclass(frozen=True, slots=True)
+class NormGateUpPin:
+    """Shape pins cover full matrices; byte digests cover complete row zero."""
+
+    gate: NormMatrixPin
+    up: NormMatrixPin
+    sites: tuple[str, str, str, str]  # gate, up, SiLU, gated multiply in both phases
+    commitment: str
+
+
+@dataclass(frozen=True, slots=True)
+class NormGateUpReference:
+    """Public coefficients and conditional intervals, without native authority."""
+
+    pin: NormGateUpPin
+    rows_q12_le: tuple[bytes, bytes] = field(repr=False)
+    bounds_q24: tuple[tuple[int, int], tuple[int, int]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +270,55 @@ def _q12_codes(raw: bytes, dtype: str, site: str) -> np.ndarray:
     return codes.astype("<i2")
 
 
+def _bind_gate_up_phase(operations: list, norm: dict, pin: NormGateUpPin) -> None:
+    gate, up, silu, product = pin.sites
+    edges = [op for op in operations if op["id"] in pin.sites]
+    selected = {op["id"]: op for op in edges}
+    if len(edges) != 4 or len(selected) != 4:
+        raise NormSourceError("gate/up semantic edge absent or ambiguous")
+    shape = [*norm["output_shape"][:-1], pin.gate.shape[0]]
+    for site, operator, operands, weight in (
+        (gate, "linear", [norm["id"]], pin.gate.weight),
+        (up, "linear", [norm["id"]], pin.up.weight),
+        (silu, "silu", [gate], None),
+        (product, "multiply", [silu, up], None),
+    ):
+        op = selected[site]
+        if (op["operator"] != operator or op["inputs"] != operands or op["output_shape"] != shape
+                or op["attributes"].get("weight") != weight
+                or op["attributes"].get("bias") is not None):
+            raise NormSourceError("gate/up semantic contract differs from its pin")
+
+
+def _verified_gate_up(store, pin: NormGateUpPin, gamma: bytes) -> NormGateUpReference:
+    # For the protected inverse table, x_i² < E and the bucket ratio is <129/128.
+    # Bound the first signed floor before applying the verified gamma coefficients.
+    positive = isqrt((_WIDTH * _Q12**2 * 129 - 1) // 128)
+    codes = np.frombuffer(gamma, dtype="<i2").astype(np.int64)
+    a, b = ((-positive - 1) * codes) // _Q12, (positive * codes) // _Q12
+    lower, upper = np.minimum(a, b), np.maximum(a, b)
+    rows, bounds = [], []
+    for matrix, limit in zip((pin.gate, pin.up), _PAIR_LIMITS, strict=True):
+        try:
+            raw = store.read_float_matrix_row_bytes(matrix.weight, shape=matrix.shape,
+                                                    dtype=matrix.dtype, row=0)
+        except (TensorStoreError, SafetensorError, DelegatedSourceError, OSError) as exc:
+            raise NormSourceError("cannot import pinned gate/up row") from exc
+        if len(raw) != 2 * _WIDTH or hashlib.sha256(raw).hexdigest() != matrix.raw_sha256:
+            raise NormSourceError("raw gate/up row differs from its pin")
+        row = _q12_codes(raw, matrix.dtype, "gate/up")
+        packed = row.tobytes()
+        if hashlib.sha256(packed).hexdigest() != matrix.q12_sha256:
+            raise NormSourceError("ordered Q12 gate/up row differs from its pin")
+        # 896 products of signed i16 coefficients and <2^20 gamma outputs fit int64.
+        a, b = row * lower, row * upper
+        interval = (int(np.minimum(a, b).sum()), int(np.maximum(a, b).sum()))
+        _check_interval(interval, -limit, limit, "gate/up Q24 dot")
+        rows.append(packed)
+        bounds.append(interval)
+    return NormGateUpReference(pin, (rows[0], rows[1]), (bounds[0], bounds[1]))
+
+
 def _verified_projection(store: SafeTensorStore, pin: NormMatrixPin) -> np.ndarray:
     try:
         raw = store.read_float_tensor_bytes(pin.weight, shape=pin.shape, dtype=pin.dtype)
@@ -323,6 +394,7 @@ class NormSourceReference:
     gamma_q12_le: bytes
     handoff: NormHandoffPin | None = None
     projections: NormProjectionReference | None = None
+    gate_up: NormGateUpReference | None = None
 
 
 def _epsilon(value: object) -> Fraction:
@@ -345,6 +417,7 @@ def admit_rms_norm_source(
     config: bytes, store: SafeTensorStore, pin: NormSourcePin, *,
     handoff: NormHandoffPin | None = None,
     projections: NormProjectionPin | None = None,
+    gate_up: NormGateUpPin | None = None,
 ) -> NormSourceReference:
     """Bind a flat HF decoder config and one ordered public gamma vector.
 
@@ -353,7 +426,9 @@ def admit_rms_norm_source(
     provenance or accept this profile as a native runtime schedule. The
     optional handoff pins the semantic producer edge and both cast orders;
     the optional projection certificate binds complete O/down public matrices
-    to that handoff. Neither supplies evidence that private values are in range.
+    to that handoff. An optional gate/up pin verifies two public, pre-floor
+    coefficient rows and their conditional Q24 bounds through a descriptor
+    reader with bounded row access. None certifies a live private owner.
     """
     if (not all(type(part) is str and part for part in
                 (pin.source, pin.revision, pin.site, pin.weight, pin.dtype, pin.custody,
@@ -399,6 +474,26 @@ def admit_rms_norm_source(
         plan = lower_model(config, batch=1, max_input_tokens=2, max_new_tokens=1).to_dict()
     except ValueError as exc:
         raise NormSourceError("cannot lower RMSNorm source config") from exc
+    if gate_up is not None:
+        if (handoff is None or not callable(getattr(store, "read_float_matrix_row_bytes", None))
+                or len(gate_up.sites) != 4 or len(set(gate_up.sites)) != 4
+                or gate_up.gate.weight == gate_up.up.weight
+                or gate_up.gate.shape != gate_up.up.shape):
+            raise NormSourceError("unsupported gate/up source contract")
+        for matrix in (gate_up.gate, gate_up.up):
+            if (matrix.dtype != "BF16" or matrix.layout != _O_LAYOUT
+                    or len(matrix.shape) != 2 or matrix.shape[0] < 1 or matrix.shape[1] != _WIDTH):
+                raise NormSourceError("unsupported gate/up matrix shape or encoding")
+        manifest = [
+            handoff.commitment, _QUANTIZER, _PAIR_PROFILE, _PHASES, gate_up.sites,
+            asdict(gate_up.gate), asdict(gate_up.up),
+        ]
+        commitment = hashlib.sha256(
+            b"pllm.rms-norm-gate-up-source.v1\0"
+            + json.dumps(manifest, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        ).hexdigest()
+        if commitment != gate_up.commitment:
+            raise NormSourceError("gate/up source commitment differs from its pin")
     if projections is not None:
         if (handoff is None or handoff.producer is None
                 or projections.quantizer != _QUANTIZER
@@ -433,6 +528,8 @@ def admit_rms_norm_source(
             raise NormSourceError("RMSNorm semantic contract differs from its pin")
         if _epsilon(attrs.get("epsilon")) != epsilon:
             raise NormEpsilonError("semantic epsilon differs from the exact source value")
+        if gate_up is not None:
+            _bind_gate_up_phase(operations, site, gate_up)
         if handoff is not None:
             producers = [op for op in operations if op["id"] == handoff.predecessor]
             if (site["inputs"] != [handoff.predecessor] or len(producers) != 1
@@ -468,4 +565,5 @@ def admit_rms_norm_source(
         reference = NormProjectionReference(
             projections, _projection_rows(o), _projection_rows(down), o.tobytes(order="C"),
         )
-    return NormSourceReference(pin, exact_energy, rounded_energy, gamma, handoff, reference)
+    pair = _verified_gate_up(store, gate_up, gamma) if gate_up is not None else None
+    return NormSourceReference(pin, exact_energy, rounded_energy, gamma, handoff, reference, pair)
