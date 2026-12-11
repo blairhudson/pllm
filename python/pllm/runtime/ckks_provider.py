@@ -72,49 +72,60 @@ def _options(operator, width, queries):
     raise ValueError("invalid CKKS provider schedule")
 
 
+def evaluator_command(fd, *, pinned=False):
+    flags = ["-I"]
+    if pinned:
+        # Avoid reading cached bytecode as well as writing it.
+        flags.extend(["-B", "-X", "pycache_prefix=/dev/null"])
+    return [sys.executable, *flags, "-m", "pllm.runtime.ckks_provider", str(fd)]
+
+
 class Connection:
-    def __init__(self, client, frames, operator, width, *, resources=None):
+    def __init__(self, client, frames, operator, width, *, resources=None, channel=None):
         self._resources = resources
+        self.process = None
+        self.request_bytes = self.reply_bytes = self.setup_bytes = 0
+        self.capacity = client.parameters["ciphertext_frame_bytes"]
+        self._socket = self._launch(operator, resources) if channel is None else channel
+        try:
+            self._socket.settimeout(_TIMEOUT)
+            self._initialize(client, frames, operator, width)
+        except BaseException:
+            self.close()
+            raise
+
+    def _launch(self, operator, resources):
         parent, child = socket.socketpair()
         try:
             with child:
                 launch = subprocess.Popen if resources is None else lambda *a, **kw: resources.launch(
                     subprocess.Popen, *a, **kw,
                 )
-                flags = ["-I"]
-                if resources is not None and operator == NEXUS_DIAGONAL_ATTENTION:
-                    # Match the frozen evaluator origin check: a device cannot
-                    # contain a Python cache tree, including pre-existing pycs.
-                    flags.extend(["-B", "-X", "pycache_prefix=/dev/null"])
+                pinned = resources is not None and operator == NEXUS_DIAGONAL_ATTENTION
                 self.process = launch(
-                    [sys.executable, *flags, "-m", "pllm.runtime.ckks_provider", str(child.fileno())],
+                    evaluator_command(child.fileno(), pinned=pinned),
                     pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
         except BaseException:
             parent.close()
             raise
-        self._socket = parent
-        self.request_bytes = self.reply_bytes = self.setup_bytes = 0
-        self.capacity = client.parameters["ciphertext_frame_bytes"]
-        try:
-            parent.settimeout(_TIMEOUT)
-            initial = encode_frame({
-                "operator": operator, "width": width, "queries": client.remaining,
-                "session": client.session, "binding": client.binding,
-            })
-            parent.sendall(initial)
-            self.setup_bytes += len(initial)
-            for name in ckks.public_frame_sizes(client.parameters):
-                frame = encode_frame({"key": name}, frames.pop(name))
-                parent.sendall(frame)
-                self.setup_bytes += len(frame)
-                del frame
-            ready = self._receive("ready", 0)
-            self.setup_bytes += len(encode_frame(ready.header))
-        except BaseException:
-            self.close()
-            raise
+        return parent
+
+    def _initialize(self, client, frames, operator, width):
+        initial = encode_frame({
+            "operator": operator, "width": width, "queries": client.remaining,
+            "session": client.session, "binding": client.binding,
+        })
+        self._socket.sendall(initial)
+        self.setup_bytes += len(initial)
+        for name in ckks.public_frame_sizes(client.parameters):
+            frame = encode_frame({"key": name}, frames.pop(name))
+            self._socket.sendall(frame)
+            self.setup_bytes += len(frame)
+            del frame
+        ready = self._receive("ready", 0)
+        self.setup_bytes += len(encode_frame(ready.header))
 
     def _receive(self, status, capacity):
         try:
@@ -139,8 +150,8 @@ class Connection:
 
     def close(self):
         self._socket.close()
-        if self._resources is not None:
-            return  # The benchmark resource owner collects/retires the child.
+        if self.process is None or self._resources is not None:
+            return  # An external owner, if present, collects/retires the child.
         try:
             self.process.wait(timeout=1)
         except subprocess.TimeoutExpired:
@@ -148,7 +159,8 @@ class Connection:
             self.process.wait()
 
 
-def open_session(seal, native, directory, *, operator, width, queries, binding, resources=None):
+def open_session(seal, native, directory, *, operator, width, queries, binding,
+                 resources=None, connect=None):
     client, frames, _ = ckks.setup_client(
         seal, native, directory, queries=queries, binding=binding, relinearization=True,
         **_options(operator, width, queries),
@@ -156,7 +168,8 @@ def open_session(seal, native, directory, *, operator, width, queries, binding, 
     try:
         if resources is not None:
             resources.check()
-        return client, Connection(client, frames, operator, width, resources=resources)
+        channel = connect() if connect is not None else None
+        return client, Connection(client, frames, operator, width, resources=resources, channel=channel)
     except BaseException:
         client.retire()
         raise

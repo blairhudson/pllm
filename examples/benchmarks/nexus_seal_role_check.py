@@ -1,4 +1,4 @@
-"""Checkpoint-free provenance check for the frozen two-role SEAL handoff."""
+"""Checkpoint-free provenance check for the NEXUS SEAL worker and evaluator."""
 
 from hashlib import sha256
 from importlib.machinery import ExtensionFileLoader, SourceFileLoader
@@ -19,7 +19,7 @@ def verify(module, path, digest, loader_type):
 def check(role, site):
     source = Path.cwd() / "python"
     base, provider_hash = {
-        "controller": (source, "8994bd8a47edebd76f431a510f23d4a67ea61dfa29aa2c2b34f8f6be6b2802bd"),
+        "controller": (source, "93511a97d4840d777256cc75c9503e7f187f1af899a1444a61c53c50a1de0c89"),
         "evaluator": (site, "8373cfce75cf9ff47cb01ab2f59220952e40cbdac7425c36f156a6eb3e39efb4"),
     }[role]
     if (sys.flags.isolated != (role == "evaluator") or not sys.dont_write_bytecode

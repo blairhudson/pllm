@@ -1119,68 +1119,88 @@ def test_trained_ckks_quotes_fail_closed(monkeypatch):
         continuation.live_control(None, object(), 2700, evaluator_threads=4)
 
 
-@pytest.mark.parametrize("fault", [None, "admission", "disk", "oracle", "exit", "final sample"])
+@pytest.mark.parametrize("fault", [None, "admission", "disk", "post-import", "oracle", "exit", "final sample"])
 def test_supervised_nexus_feedback_publication(monkeypatch, tmp_path, fault):
+    from tempfile import mkdtemp
+    from time import monotonic_ns
+
     from examples.benchmarks import qwen_thor_diagonal_attention as experiment
-    from pllm.runtime import ckks_provider, host_swap
+    from pllm.runtime import host_swap
     from pllm.runtime.benchmark_resources import ExecutionResourceScope, ResourcePolicyViolation
 
     output = tmp_path / "nexus.json"
     active = None
-    children = []
+    children, samples = [], []
     launch = ExecutionResourceScope.launch
 
     def snapshot():
         assert not output.exists()
+        samples.append(monotonic_ns())
         pressure = ("warning" if fault == "final sample" and active is not None
                     and active.final_request == 3 else "normal")
-        return _refresh_observation(10 if fault == "admission" else 11, pressure=pressure)
+        low = fault == "admission" or (fault == "post-import" and len(children) == 1)
+        return _refresh_observation(10 if low else 11, pressure=pressure)
 
     def launch_fake(scope, factory, command, **kwargs):
-        assert command[1:-1] == ["-I", "-B", "-X", "pycache_prefix=/dev/null",
-                                  "-m", "pllm.runtime.ckks_provider"]
-        code = ("import socket, sys; s=socket.socket(fileno=int(sys.argv[1]));"
-                "assert s.recv(4096); assert not s.recv(1); sys.exit(int(sys.argv[2]))")
-        child = launch(scope, factory, [sys.executable, "-c", code, command[-1],
-                                       str(int(fault == "exit"))], **kwargs)
+        nonlocal active
+        active = scope
+        if "--nexus-worker" in command:
+            assert command[1:7] == ["-B", "-X", "pycache_prefix=/dev/null", "-m", experiment.__name__,
+                                    "--nexus-worker"]
+            assert command[-3] == str(tmp_path)
+            assert kwargs["pass_fds"] == tuple(map(int, command[-2:]))
+            code = """
+import ctypes, json, socket, sys, time
+from contextlib import closing
+with closing(socket.socket(fileno=int(sys.argv[1]))) as control, \\
+     closing(socket.socket(fileno=int(sys.argv[2]))) as client:
+    control.sendall(b"L")
+    if control.recv(1) != b"L":
+        sys.exit(2)
+    if sys.argv[3] == "oracle":
+        print(json.dumps({"error": "independent FP32 oracle refused"}))
+        sys.exit(0)
+    start = time.monotonic_ns()
+    # A native call that holds the worker's GIL must not stall the supervisor.
+    ctypes.PyDLL(None).usleep(1_100_000)
+    end = time.monotonic_ns()
+    control.sendall(b"E")
+    assert control.recv(1) == b"E"
+    client.sendall(b"ciphertext")
+    assert client.recv(1) == b"R"
+    print(json.dumps({"report": {"selected_ids": [34208, 916], "held_gil_ns": [start, end]}}))
+"""
+            command = [sys.executable, "-c", code, *command[-2:], fault or ""]
+        else:
+            assert command[1:-1] == ["-I", "-B", "-X", "pycache_prefix=/dev/null",
+                                      "-m", "pllm.runtime.ckks_provider"]
+            assert kwargs["pass_fds"] == (int(command[-1]),)
+            code = ("import socket, sys; s=socket.socket(fileno=int(sys.argv[1]));"
+                    "assert s.recv(4096) == b'ciphertext'; s.sendall(b'R');"
+                    "assert not s.recv(1); sys.exit(int(sys.argv[2]))")
+            command = [sys.executable, "-c", code, command[-1], str(int(fault == "exit"))]
+        child = launch(scope, factory, command, **kwargs)
         children.append(child)
         return child
 
-    def measure(*, nexus, checkpoint, resources):
-        nonlocal active
-        assert nexus and checkpoint == tmp_path
-        active = resources
-        if fault == "oracle":
-            raise ValueError("independent FP32 oracle refused")
-        client = SimpleNamespace(parameters={"ciphertext_frame_bytes": 32, "public_key_frame_bytes": 32,
-                                             "rotation_keys": 0, "relinearization": False}, remaining=2,
-                                 session=b"s" * 32, binding=b"b" * 32)
-        connection = ckks_provider.Connection(
-            client, {"parameters": b"fake", "public-key": b"fake"},
-            ckks_provider.NEXUS_DIAGONAL_ATTENTION, 8, resources=resources,
-        )
-        connection.close()
-        resources.communicate(connection.process, timeout=1)
-        if connection.process.returncode != 0:
-            raise RuntimeError("CKKS evaluator retirement failed")
-        return {"selected_ids": list(experiment.EXPECTED_IDS)}
-
     monkeypatch.setattr(host_swap, "host_snapshot", snapshot)
     monkeypatch.setattr(ExecutionResourceScope, "launch", launch_fake)
+    monkeypatch.setattr(experiment, "mkdtemp", lambda **kwargs: mkdtemp(dir=tmp_path, **kwargs))
     monkeypatch.setattr(experiment.shutil, "disk_usage",
                         lambda _: SimpleNamespace(free=0 if fault == "disk" else 1 << 30))
-    monkeypatch.setattr(ckks_provider.Connection, "_receive",
-                        lambda *_: SimpleNamespace(header={"status": "ready"}))
-    monkeypatch.setattr(experiment, "benchmark", measure)
     if fault is None:
         experiment.supervised_nexus(tmp_path, output)
         report = json.loads(output.read_text())
         assert report["selected_ids"] == [34208, 916]
+        assert report["evaluator_exit_code"] == 0
         assert report["complete"] is True
+        start, end = report["held_gil_ns"]
+        assert sum(start < sample < end for sample in samples) >= 3
         assert active.finished
     else:
         errors = {"admission": (ResourcePolicyViolation, "available floor violated"),
                   "disk": (ValueError, "insufficient temporary disk space"),
+                  "post-import": (ResourcePolicyViolation, "available floor violated"),
                   "oracle": (ValueError, "FP32 oracle refused"),
                   "exit": (RuntimeError, "evaluator retirement failed"),
                   "final sample": (ResourcePolicyViolation, "memory pressure refusal")}
@@ -1188,8 +1208,10 @@ def test_supervised_nexus_feedback_publication(monkeypatch, tmp_path, fault):
         with pytest.raises(error, match=message):
             experiment.supervised_nexus(tmp_path, output)
         assert not output.exists()
-    assert len(children) == int(fault not in ("admission", "disk", "oracle"))
-    assert all(child.returncode == int(fault == "exit") for child in children)
+    assert len(children) == {"admission": 0, "disk": 0, "post-import": 1, "oracle": 1}.get(fault, 2)
+    assert all(child.returncode is not None for child in children)
+    if len(children) == 2:
+        assert [child.returncode for child in children] == [0, int(fault == "exit")]
     assert active is None or active.monitor_exited
     assert list(tmp_path.iterdir()) == ([output] if fault is None else [])
 

@@ -1,12 +1,17 @@
 """Measure diagonal CKKS attention with clear, THOR or NEXUS normalization."""
 
 import argparse
+from contextlib import ExitStack
 from functools import partial
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
-from tempfile import TemporaryDirectory, gettempdir
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory, gettempdir, mkdtemp
 from time import perf_counter
 from unittest.mock import patch
 
@@ -31,6 +36,8 @@ from pllm.runtime.ckks_softmax import NEXUS_DENOMINATOR
 PROMPT = "The quick brown fox"
 PROMPT_IDS = (785, 3974, 13876, 38835)
 EXPECTED_IDS = (34208, 916)
+NEXUS_TIMEOUT = 180
+NEXUS_RESULT_BYTES = 16 << 10
 
 
 def attention(engine, eager, phases, module, query, key, value, attention_mask, scaling, **kwargs):
@@ -140,7 +147,8 @@ def _load_pinned_model(checkpoint, resources, model_class, config_class, dtype):
         ).eval()
 
 
-def benchmark(*, encrypted_softmax=False, nexus=False, resident_cache=False, checkpoint=None, resources=None):
+def benchmark(*, encrypted_softmax=False, nexus=False, resident_cache=False, checkpoint=None,
+              resources=None, connect=None):
     import _sealapi_cpp as seal
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen2Config
@@ -201,7 +209,7 @@ def benchmark(*, encrypted_softmax=False, nexus=False, resident_cache=False, che
         client, provider = ckks_provider.open_session(
             seal, _native, Path(directory), operator=operator, width=width, queries=queries,
             binding=hashlib.sha256(f"{operator}|{MODEL}|{REVISION}|0|0".encode()).digest(),
-            resources=resources,
+            resources=resources, connect=connect,
         )
         setup_seconds = perf_counter() - started
         try:
@@ -218,9 +226,9 @@ def benchmark(*, encrypted_softmax=False, nexus=False, resident_cache=False, che
                 client.retire()
             finally:
                 provider.close()
-        if resources is not None:
+        if resources is not None and provider.process is not None:
             resources.communicate(provider.process, timeout=1)
-    if provider.process.returncode != 0 or selected != control:
+    if selected != control or (provider.process is not None and provider.process.returncode != 0):
         raise RuntimeError("CKKS evaluator retirement or generated-token parity failed")
     if resources is not None and [(p["query_rows"], p["key_prefix"], p["context_lanes_checked"])
                                   for p in phases] != [(4, 4, 256), (1, 5, 64)]:
@@ -234,7 +242,7 @@ def benchmark(*, encrypted_softmax=False, nexus=False, resident_cache=False, che
         "first_token_seconds_with_setup_and_oracle": setup_seconds + first_token_seconds,
         "generation_seconds_with_oracle": seconds, "control_seconds": control_seconds,
         "selected_ids": selected, "fp32_selected_ids": control, "phases": phases,
-        "evaluator_exit_code": provider.process.returncode,
+        "evaluator_exit_code": None if provider.process is None else provider.process.returncode,
     } | ({"prompt_ids": list(PROMPT_IDS)} if resources is not None else {})
 
 
@@ -274,6 +282,101 @@ def nexus_resource_quote():
     return quote
 
 
+class _NexusWorkerControl:
+    """Ask the supervising process for live checks across native SEAL calls."""
+
+    def __init__(self, channel, evaluator):
+        self.channel = channel
+        self.evaluator = evaluator
+        self.channel.settimeout(NEXUS_TIMEOUT)
+
+    def _request(self, operation):
+        self.channel.sendall(operation)
+        if self.channel.recv(1) != operation:
+            raise RuntimeError("NEXUS supervisor did not acknowledge the resource gate")
+
+    def check(self):
+        self._request(b"C")
+
+    def observe(self, *, launch):
+        if launch is not True:
+            raise ValueError("NEXUS worker may only request a launch observation")
+        self._request(b"L")
+
+    def connect(self):
+        self._request(b"E")
+        return self.evaluator
+
+
+def _nexus_worker(checkpoint, control_fd, evaluator_fd):
+    with socket.socket(fileno=control_fd) as channel, socket.socket(fileno=evaluator_fd) as evaluator:
+        resources = _NexusWorkerControl(channel, evaluator)
+        try:
+            resources.check()
+            report = benchmark(nexus=True, checkpoint=checkpoint, resources=resources, connect=resources.connect)
+            result = json.dumps({"report": report}, allow_nan=False)
+        except Exception as exc:
+            result = json.dumps({"error": f"{type(exc).__name__}: {exc}"[:4096]})
+        print(result, flush=True)
+
+
+def _run_nexus_worker(checkpoint, resources, scratch):
+    deadline = resources.operation_deadline(NEXUS_TIMEOUT)
+    environment = dict(os.environ, TMPDIR=str(scratch))
+    module = "examples.benchmarks.qwen_thor_diagonal_attention"
+    with ExitStack() as sockets:
+        control, worker_control = map(sockets.enter_context, socket.socketpair())
+        client, evaluator = map(sockets.enter_context, socket.socketpair())
+        # Both children are direct scope-owned processes. The benchmark worker
+        # receives only the client endpoint; the evaluator receives its peer.
+        fds = (worker_control.fileno(), client.fileno())
+        worker = resources.launch(
+            subprocess.Popen, [sys.executable, "-B", "-X", "pycache_prefix=/dev/null", "-m", module,
+                               "--nexus-worker", str(checkpoint), *(str(fd) for fd in fds)],
+            pass_fds=fds, env=environment, result_limit=NEXUS_RESULT_BYTES,
+        )
+        worker_control.close()
+        client.close()
+        evaluator_process = None
+        checkpoint_admitted = False
+        while True:
+            resources.check()
+            control.settimeout(min(resources.policy.interval_seconds, resources.remaining(deadline)))
+            try:
+                operation = control.recv(1)
+            except TimeoutError:
+                continue
+            if not operation:
+                break
+            if operation == b"L" and not checkpoint_admitted:
+                resources.observe(launch=True)
+                checkpoint_admitted = True
+            elif operation == b"E" and checkpoint_admitted and evaluator_process is None:
+                fd = evaluator.fileno()
+                evaluator_process = resources.launch(
+                    subprocess.Popen, ckks_provider.evaluator_command(fd, pinned=True),
+                    pass_fds=(fd,), env=environment, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                evaluator.close()
+            elif operation != b"C":
+                raise ValueError("invalid NEXUS worker resource gate sequence")
+            control.sendall(operation)
+
+        if evaluator_process is not None:
+            resources.communicate(evaluator_process, timeout=min(1, resources.remaining(deadline)))
+        result = json.loads(resources.collect_bounded_result(worker, timeout=resources.remaining(deadline)))
+        if isinstance(result, dict) and result.keys() == {"error"} and isinstance(result["error"], str):
+            raise ValueError(f"NEXUS benchmark worker failed: {result['error']}")
+        if evaluator_process is None or evaluator_process.returncode != 0:
+            raise RuntimeError("CKKS evaluator retirement failed")
+        if not isinstance(result, dict) or result.keys() != {"report"} or not isinstance(result["report"], dict):
+            raise ValueError("invalid NEXUS benchmark worker result")
+        report = result["report"]
+        report["evaluator_exit_code"] = evaluator_process.returncode
+        return report
+
+
 def supervised_nexus(checkpoint, output):
     from examples.benchmarks.openfhe_ckks_continuation import ckks_resource_policy
     from pllm.metrics.benchmark_runner import _ReportStage
@@ -282,13 +385,17 @@ def supervised_nexus(checkpoint, output):
     quote = nexus_resource_quote()
     resources = ExecutionResourceScope(ckks_resource_policy(quote))
     entry = resources._scopefull
+    scratch = None
     try:
         resources.start()
         if shutil.disk_usage(gettempdir()).free < quote["temporary_frame_cache_and_disk_bytes"]:
             raise ValueError("insufficient temporary disk space for NEXUS SEAL frames")
-        report = benchmark(nexus=True, checkpoint=checkpoint, resources=resources)
+        scratch = Path(mkdtemp(prefix="pllm-nexus-"))
+        report = _run_nexus_worker(checkpoint, resources, scratch)
         resources.begin_terminal()
         entry.run(entry.records["retire"])
+        retired_scratch, scratch = scratch, None
+        shutil.rmtree(retired_scratch)
         report["resource_quote"] = quote
         report["resource_policy"] = resources.freeze_diagnostics()
         report["complete"] = True
@@ -302,11 +409,21 @@ def supervised_nexus(checkpoint, output):
         stage.publish()
         resources._success_handoff()
     except BaseException as exc:
-        entry.fail(exc)
+        try:
+            entry.fail(exc)
+        finally:
+            if scratch is not None and entry.records["retire"].action_ack:
+                try:
+                    shutil.rmtree(scratch)
+                except OSError as cleanup_error:
+                    exc.add_note(f"NEXUS scratch cleanup failed: {cleanup_error}")
         raise
 
 
 def main():
+    if len(sys.argv) == 5 and sys.argv[1] == "--nexus-worker":
+        _nexus_worker(Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     method = parser.add_mutually_exclusive_group()
     method.add_argument("--encrypted-softmax", action="store_true", help="use THOR-inspired encrypted softmax")
