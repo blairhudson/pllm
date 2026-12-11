@@ -13,7 +13,7 @@ import psutil
 
 
 class Row(NamedTuple):
-    uid: int
+    uid: int  # Darwin ps uid= is the effective UID.
     parent: int
     tty: str
     comm: str
@@ -24,7 +24,8 @@ TERMINAL = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
 
 class Identity(NamedTuple):
     birth: float
-    uid: int
+    real_uid: int
+    effective_uid: int
     parent: int
     tty: str
     exe: str
@@ -34,7 +35,8 @@ class Identity(NamedTuple):
 def live_identity(pid, *, need_args):
     proc = psutil.Process(pid)
     tty = proc.terminal()
-    result = Identity(proc.create_time(), proc.uids().real, proc.ppid(),
+    credentials = proc.uids()
+    result = Identity(proc.create_time(), credentials.real, credentials.effective, proc.ppid(),
                       Path(tty).name if tty else "??", proc.exe(),
                       tuple(proc.cmdline()) if need_args else ())
     if not proc.is_running():
@@ -54,29 +56,48 @@ def terminal_chain(rows, pid, uid, snapshot_start, identity):
     if (any(row.parent == shell.parent and child != pid for child, row in rows.items())
             or len(children) > 1 or any(row.parent in children for row in rows.values())):
         raise ValueError(f"unexpected Terminal login or shell child at shell {pid}")
-    pids = (pid, shell.parent, login.parent, *children)
+    roles = {pid: "shell", shell.parent: "login", login.parent: "app"}
+    roles.update((child, "leaf") for child in children)
     argv_required = {pid, *children}
-    chain = tuple(identity(p, need_args=p in argv_required) for p in pids)
-    for p, observed in zip(pids, chain):
+    chain = tuple(identity(p, need_args=p in argv_required) for p in roles)
+    for p, observed in zip(roles, chain):
         row = rows[p]
-        if (observed.uid, observed.parent, observed.tty) != (row.uid, row.parent, row.tty):
-            return False
+        role = roles[p]
+        if observed.effective_uid != row.uid:
+            raise ValueError(f"Terminal {role} snapshot effective_uid mismatch")
+        if observed.real_uid != uid:
+            raise ValueError(f"Terminal {role} real_uid mismatch")
+        if observed.effective_uid != (0 if role == "login" else uid):
+            raise ValueError(f"Terminal {role} effective_uid mismatch")
+        if observed.parent != row.parent:
+            raise ValueError(f"Terminal {role} parent mismatch")
+        if observed.tty != row.tty:
+            raise ValueError(f"Terminal {role} tty mismatch")
     zsh, auth, app, *leaves = chain
-    if not (0 < app.birth <= auth.birth <= zsh.birth <= snapshot_start
-            and (zsh.exe, zsh.args) == ("/bin/zsh", ("-zsh",))
-            and auth.exe == "/usr/bin/login"
-            and app.exe == TERMINAL and app.tty == "??"):
-        return False
+    if not 0 < app.birth <= auth.birth <= zsh.birth <= snapshot_start:
+        raise ValueError("Terminal app/login/shell birth order mismatch")
+    if (zsh.exe, zsh.args) != ("/bin/zsh", ("-zsh",)):
+        raise ValueError("Terminal shell invocation mismatch")
+    if auth.exe != "/usr/bin/login":
+        raise ValueError("Terminal login executable mismatch")
+    if app.exe != TERMINAL or app.tty != "??":
+        raise ValueError("Terminal app executable or tty mismatch")
     if leaves:
         leaf = leaves[0]
-        if not (zsh.birth <= leaf.birth <= snapshot_start
-                and (leaf.uid, leaf.tty) == (uid, shell.tty)
-                and (leaf.exe, leaf.args) == ("/usr/bin/caffeinate", ("caffeinate", "-d"))):
-            return False
+        if not zsh.birth <= leaf.birth <= snapshot_start:
+            raise ValueError("Terminal leaf birth order mismatch")
+        if leaf.tty != shell.tty:
+            raise ValueError("Terminal leaf shell tty mismatch")
+        if (leaf.exe, leaf.args) != ("/usr/bin/caffeinate", ("caffeinate", "-d")):
+            raise ValueError("Terminal leaf invocation mismatch")
     # Re-read in reverse order; PID reuse, exec or reparenting during
     # the chain read cannot be accepted as corroborating evidence.
-    return all(identity(p, need_args=p in argv_required) == old
-               for p, old in reversed(list(zip(pids, chain))))
+    for p, old in reversed(list(zip(roles, chain))):
+        new = identity(p, need_args=p in argv_required)
+        for field in Identity._fields:
+            if getattr(new, field) != getattr(old, field):
+                raise ValueError(f"Terminal {roles[p]} reverse {field} mismatch")
+    return True
 
 
 def inspect(rows, own, uid, argv, executable, login_args, *, snapshot_start, identity):

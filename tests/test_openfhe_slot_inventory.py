@@ -1,9 +1,12 @@
 """Synthetic Darwin metadata only; no process enumeration or child launch."""
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import psutil
 import pytest
 
-from benchmarks.native.openfhe_refresh.slot_inventory import Identity, Row, TERMINAL, inspect
+from benchmarks.native.openfhe_refresh.slot_inventory import Identity, Row, TERMINAL, inspect, live_identity
 
 
 def check(*, args=("-zsh",), exe="/bin/zsh", login=True, extra=None):
@@ -60,10 +63,10 @@ def terminal_check(*, replace=None, changed=None, extra=None, inaccessible=None,
     rows = {33: Row(501, 32, "ttys000", "-zsh"), 32: Row(0, 31, "ttys000", "login"),
             31: Row(501, 1, "??", "/System/Applicat")}
     rows.update(extra or {})
-    identities = {33: Identity(9, 501, 32, "ttys000", "/bin/zsh", ("-zsh",)),
-                  32: Identity(8, 0, 31, "ttys000", "/usr/bin/login", ()),
-                  31: Identity(7, 501, 1, "??", TERMINAL, ()),
-                  34: Identity(9.5, 501, 33, "ttys000", "/usr/bin/caffeinate", ("caffeinate", "-d"))}
+    identities = {33: Identity(9, 501, 501, 32, "ttys000", "/bin/zsh", ("-zsh",)),
+                  32: Identity(8, 501, 0, 31, "ttys000", "/usr/bin/login", ()),
+                  31: Identity(7, 501, 501, 1, "??", TERMINAL, ()),
+                  34: Identity(9.5, 501, 501, 33, "ttys000", "/usr/bin/caffeinate", ("caffeinate", "-d"))}
     seen = set()
 
     def read(pid, *, need_args):
@@ -86,6 +89,20 @@ def test_terminal_app_inaccessible_root_argv(comm):
     terminal_check(extra={32: Row(0, 31, "ttys000", comm)})
 
 
+def test_live_login_identity_reads_both_uids_together(monkeypatch):
+    process = Mock()
+    process.uids.return_value = SimpleNamespace(real=501, effective=0)
+    process.terminal.return_value = "/dev/ttys000"
+    process.create_time.return_value = 8
+    process.ppid.return_value = 31
+    process.exe.return_value = "/usr/bin/login"
+    process.is_running.return_value = True
+    monkeypatch.setattr(psutil, "Process", lambda _: process)
+    assert live_identity(32, need_args=False) == Identity(8, 501, 0, 31, "ttys000", "/usr/bin/login", ())
+    process.uids.assert_called_once_with()
+    process.cmdline.assert_not_called()
+
+
 @pytest.mark.parametrize("replace", [
     {33: {"exe": "/other/zsh"}}, {33: {"args": ("-zsh", "-c", "work")}},
     {32: {"exe": "/other/login"}}, {32: {"tty": "ttys001"}},
@@ -93,14 +110,22 @@ def test_terminal_app_inaccessible_root_argv(comm):
     {33: {"birth": 11}},
 ])
 def test_terminal_app_wrong_identity(replace):
-    with pytest.raises(ValueError, match="unclassified launcher"):
+    with pytest.raises(ValueError, match="Terminal .* mismatch"):
         terminal_check(replace=replace)
 
 
 @pytest.mark.parametrize("changed", [{31: {"birth": 7.5}}, {32: {"parent": 99}}])
 def test_terminal_app_torn_ancestry(changed):
-    with pytest.raises(ValueError, match="unclassified launcher"):
+    with pytest.raises(ValueError, match="Terminal .* reverse .* mismatch"):
         terminal_check(changed=changed)
+
+
+@pytest.mark.parametrize("field,wrong", [("real_uid", 0), ("real_uid", 502), ("effective_uid", 501)])
+def test_terminal_login_credential_refusal(field, wrong):
+    with pytest.raises(ValueError, match=rf"Terminal login (snapshot )?{field} mismatch"):
+        terminal_check(replace={32: {field: wrong}})
+    with pytest.raises(ValueError, match=f"Terminal login reverse {field} mismatch"):
+        terminal_check(changed={32: {field: wrong}})
 
 
 def test_terminal_app_inaccessible_login():
@@ -126,17 +151,17 @@ def test_exact_display_assertion_leaf():
 @pytest.mark.parametrize("fields", [
     {"args": ("caffeinate", "-d", "make")}, {"args": ("caffeinate", "-i")},
     {"exe": "/other/caffeinate"}, {"birth": 8}, {"birth": 11},
-    {"uid": 502}, {"tty": "ttys001"}, {"parent": 31},
+    {"real_uid": 502}, {"effective_uid": 502}, {"tty": "ttys001"}, {"parent": 31},
 ])
 def test_unverified_display_assertion_refused(fields):
-    with pytest.raises(ValueError, match="unclassified launcher"):
+    with pytest.raises(ValueError, match="Terminal leaf .* mismatch"):
         terminal_check(extra=LEAF, replace={34: fields})
 
 
 def test_display_assertion_required_metadata():
     with pytest.raises(psutil.AccessDenied):
         terminal_check(extra=LEAF, inaccessible=34)
-    with pytest.raises(ValueError, match="unclassified launcher"):
+    with pytest.raises(ValueError, match="Terminal leaf reverse birth mismatch"):
         terminal_check(extra=LEAF, changed={34: {"birth": 9.6}})
 
 

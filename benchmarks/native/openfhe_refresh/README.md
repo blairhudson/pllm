@@ -571,8 +571,11 @@ This replaces the retained `slot-inspect-9f4.py` and the additional inline
 argv filter. It accepts `[-zsh]` and `[-/bin/zsh, -l]` only with the local
 UID, resolved `/bin/zsh`, a controlling tty shared with the observed root
 `/usr/bin/login` parent and its Orca login wrapper. A separate Terminal.app
-case accepts only `[-zsh]`: the root login must resolve to `/usr/bin/login`,
-and its parent, owned by the shell's user, must
+case accepts only `[-zsh]`: the login must resolve to `/usr/bin/login`
+with the local owner's real UID and effective UID 0. Compare `ps uid=` with
+the effective UID; recheck both credentials on the reverse identity read.
+The shell, Terminal and optional leaf must have both UIDs equal to the owner.
+The login's parent must
 resolve to `/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal`,
 have no tty and have parent PID 1. Recheck all three identities, including
 birth times and parent links, against the inventory; ambiguous or inaccessible
