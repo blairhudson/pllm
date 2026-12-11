@@ -731,6 +731,78 @@ def test_approved_context_unwinds_without_open_or_publication(fault, monkeypatch
     assert not output.exists() and not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("fault", [None, "pre-read", "pins", "range", "quote", "terminal"])
+def test_pinned_context_cpu_admission_control(fault, monkeypatch, tmp_path, admitted_darwin):
+    from examples.benchmarks import qwen_bumblebee_context_admission as admission
+    from examples.benchmarks import qwen_bumblebee_generated_context as generated
+    from pllm.runtime import host_swap
+    from pllm.runtime.benchmark_resources import ResourcePolicyViolation
+
+    cache, output = tmp_path / "unopened-cache", tmp_path / "admission.json"
+    snapshot = host_swap.host_snapshot()
+    reads = []
+    quote = admission._check_quote
+    finish = key.ExecutionResourceScope._finish
+
+    def banned(*args, **kwargs):
+        pytest.fail("CPU admission reached execution")
+
+    def read(root):
+        assert root == cache and not reads and not output.exists()
+        reads.append(root)
+        rows, gamma, *sources = generated.fixture()
+        if fault == "range":
+            sources[-1][0][:, 0] *= 128
+        return rows, gamma, sources, admission.PINS if fault != "pins" else admission.PINS[::-1]
+
+    def check(exact, ceiling):
+        if fault == "quote" and exact is not ceiling:
+            exact = {**exact, "margin_bytes": exact["margin_bytes"] - 1}
+        quote(exact, ceiling)
+
+    def terminal(scope, **kwargs):
+        if fault == "terminal":
+            assert not output.exists()
+            snapshot["swap_used_bytes"] += snapshot["page_bytes"]
+        return finish(scope, **kwargs)
+
+    if fault == "pre-read":
+        target = admission.LAUNCH_BYTES - 1
+        snapshot["available_estimate_bytes"] = target - target % snapshot["page_bytes"]
+        snapshot["free_bytes"] = 0
+        snapshot["free_count_including_speculative"] = snapshot["speculative_count"] = 0
+        snapshot["inactive_count"] = snapshot["available_estimate_bytes"] // snapshot["page_bytes"]
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: snapshot.copy())
+    monkeypatch.setattr(resident, "_read_joined_source", read)
+    monkeypatch.setattr(admission, "_check_quote", check)
+    monkeypatch.setattr(key.ExecutionResourceScope, "_finish", terminal)
+    monkeypatch.setattr(shared_mpc, "ReferenceDealer", banned)
+    monkeypatch.setattr(shared_mpc, "reconstruct", banned)
+    monkeypatch.setattr(LocalPreprocessingInventory, "__init__", banned)
+    monkeypatch.setattr(handoff.NativeKeyCache, "__init__", banned)
+    if fault:
+        expected = {
+            "pre-read": (ResourcePolicyViolation, "launch"),
+            "pins": (ValueError, "four pins"),
+            "range": (ValueError, "bound|range"),
+            "quote": (ValueError, "reviewed costs"),
+            "terminal": (ResourcePolicyViolation, "swap growth"),
+        }
+        error, message = expected[fault]
+        with pytest.raises(error, match=message):
+            admission.run(cache, output)
+        assert not list(tmp_path.iterdir())
+    else:
+        admission.run(cache, output)
+        report = json.loads(output.read_text())
+        assert report["complete"] and report["approval_retired"] and report["replay_refused"]
+        assert len(report["context_sha256"]) == 64
+        assert report["pre_read_quote"]["launch_available_bytes"] == admission.LAUNCH_BYTES
+        assert report["exact_quote"]["source_backing_bytes"] == key.CHECKPOINT_BYTES
+        assert list(tmp_path.iterdir()) == [output]
+    assert reads == ([] if fault == "pre-read" else [cache])
+
+
 @pytest.mark.he
 @pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_RESIDENT_CONTEXT") != "1",
                     reason="opt-in generated native BFV/lift to causal context")
