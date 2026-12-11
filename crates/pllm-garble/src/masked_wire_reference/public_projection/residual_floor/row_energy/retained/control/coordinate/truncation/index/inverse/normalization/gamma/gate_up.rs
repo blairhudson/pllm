@@ -316,8 +316,11 @@ impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {
             acknowledgement::admit(links, admission, deadline)?;
             on_admitted();
             #[cfg(test)]
-            for link in links {
-                link.mock_pair_deliver(admission, pair.lease.budget, deadline)?;
+            {
+                for link in links.iter_mut() {
+                    link.mock_pair_deliver(admission, pair.lease.budget, deadline)?;
+                }
+                Link::mock_pair_release(links, admission, pair.lease.budget, deadline)?;
             }
             return Ok(None);
         }
@@ -480,6 +483,8 @@ impl<'b, Link: ControlLink> PendingGamma<'b, Link> {
         link.send_control(&frame(STAGED, binding, role), deadline)?;
         if let Some(admission) = admission {
             acknowledgement::receive_admission(link, admission, role, deadline)?;
+            // The PairPermit itself is the private staging owner: the mock
+            // importer and retirement wait run before its backings can drop.
             #[cfg(test)]
             link.mock_pair_import(pair.lease.budget, deadline)?;
             link.wait_for_retirement(deadline)?;

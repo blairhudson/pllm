@@ -90,6 +90,24 @@ fn generated_pair_successor_imports_one_opaque_mock_token_per_role() {
     }
 }
 
+#[test]
+fn generated_pair_successor_requires_both_import_receipts() {
+    let stale = run_pair("post-norm-pair-mock-receipt-success", None).unwrap();
+    for fault in [
+        "wrong-role",
+        "retagged",
+        "lost",
+        "stale",
+        "duplicate",
+        "expired",
+    ] {
+        run_pair(
+            &format!("post-norm-pair-mock-receipt-{fault}"),
+            (fault == "stale").then_some(stale),
+        );
+    }
+}
+
 fn residual() -> [i64; WIDTH] {
     // Independent Decimal SiLU table: at gate=1 and up=1 the projected
     // Q24 contribution is ±2995*4096. The second coefficient is zero.
@@ -316,6 +334,11 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
         } else {
             None
         },
+        stale_imported: if role == 1 && mock == Some(Case::ReceiptStale) {
+            stale
+        } else {
+            None
+        },
         mock_pair: mock,
         lose_pair_terminal: role == 1 && case == PAIR_TERMINAL_LOSS,
         ..Link::new(socket, role)
@@ -402,6 +425,7 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
     } else if let Some(mock) = mock {
         assert_eq!(trace.pair_final.get(), 0b11);
         let (acks, admits, delivered, entries, tokens) = match mock {
+            case if case.uses_receipts() => (0b11, 0b11, 0b11, 1, 0b11),
             Case::Success | Case::SwappedToken | Case::AlteredPayload => {
                 (0b11, 0b11, 0b11, 1, 0b11)
             }
@@ -409,13 +433,24 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
             Case::Descriptor | Case::Certificate | Case::Deadline => (0b01, 0, 0, 0, 0),
             Case::SecondAdmit => (0b11, 0b01, 0, 0, 0),
             Case::MalformedDelivered => (0b11, 0b11, 0b01, 0, 0),
+            _ => unreachable!(),
         };
         assert_eq!(trace.pair_ack.get(), acks, "{case}");
         assert_eq!(trace.pair_admit.get(), admits, "{case}");
         assert_eq!(trace.pair_delivered.get(), delivered, "{case}");
         assert_eq!(trace.mock_delivery.get(), tokens, "{case}");
         assert_eq!(callbacks.get(), entries, "{case}");
-        if entries == 1 {
+        if mock.uses_receipts() {
+            let success = mock == Case::ReceiptSuccess;
+            assert_eq!(trace.mock_imported.get(), if success { 0b11 } else { 0b01 });
+            assert_eq!(trace.mock_marker.get(), u8::from(success));
+            assert!(trace.mock_release_entered.get());
+            if success {
+                assert!(matches!(result, Ok(None)), "{case}");
+            } else {
+                assert!(matches!(result, Err(Error::Context)), "{case}");
+            }
+        } else if entries == 1 {
             assert!(matches!(result, Ok(None)), "{case}");
         } else {
             assert!(matches!(result, Err(Error::Context)), "{case}");
@@ -454,7 +489,9 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
         assert!(paths.iter().all(|path| !path.exists()), "{case}");
     }
     assert_eq!(budget.used_bytes(), 0, "{case}: dealer retained a charge");
-    if mock.is_some() {
+    if mock.is_some_and(Case::uses_receipts) {
+        trace.right_imported.get()
+    } else if mock.is_some() {
         trace.right_ack.get()
     } else {
         trace.right_pair_ready.get()

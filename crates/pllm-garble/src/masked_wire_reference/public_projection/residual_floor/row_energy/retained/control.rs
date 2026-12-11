@@ -69,16 +69,29 @@ pub trait ControlLink {
     ) -> Result<(), Error> {
         Ok(())
     }
+
+    #[cfg(test)]
+    fn mock_pair_release(
+        _links: &mut [Self; 2],
+        _admission: [u8; 32],
+        _budget: &arithmetic::Budget,
+        _deadline: Instant,
+    ) -> Result<(), Error>
+    where
+        Self: Sized,
+    {
+        Ok(())
+    }
 }
 
-fn live(deadline: Instant) -> Result<(), Error> {
+pub(super) fn live(deadline: Instant) -> Result<(), Error> {
     if Instant::now() >= deadline {
         return Err(Error::Context);
     }
     Ok(())
 }
 
-fn frame(kind: &[u8; 8], binding: [u8; 32], role: u8) -> ControlFrame {
+pub(super) fn frame(kind: &[u8; 8], binding: [u8; 32], role: u8) -> ControlFrame {
     let mut frame = [0; CONTROL_BYTES];
     frame[..8].copy_from_slice(kind);
     frame[8] = role;
@@ -86,7 +99,7 @@ fn frame(kind: &[u8; 8], binding: [u8; 32], role: u8) -> ControlFrame {
     frame
 }
 
-fn receive(
+pub(super) fn receive(
     kind: &[u8; 8],
     binding: [u8; 32],
     role: u8,

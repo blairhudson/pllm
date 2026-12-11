@@ -362,7 +362,9 @@ struct Link {
     corrupt_ack_byte: Option<usize>,
     mock_pair: Option<mock_pair::Case>,
     mock_import_slot: Option<mock_pair::ImportSlot>,
+    mock_import_armed: bool,
     stale_ack: Option<ControlFrame>,
+    stale_imported: Option<ControlFrame>,
 }
 
 #[derive(Default)]
@@ -382,6 +384,10 @@ struct Trace {
     pair_delivered: Cell<u8>,
     right_ack: Cell<Option<ControlFrame>>,
     mock_delivery: Cell<u8>,
+    mock_imported: Cell<u8>,
+    right_imported: Cell<Option<ControlFrame>>,
+    mock_marker: Cell<u8>,
+    mock_release_entered: Cell<bool>,
 }
 
 impl Link {
@@ -397,7 +403,9 @@ impl Link {
             corrupt_ack_byte: None,
             mock_pair: None,
             mock_import_slot: None,
+            mock_import_armed: false,
             stale_ack: None,
+            stale_imported: None,
         }
     }
 }
@@ -566,7 +574,7 @@ impl ControlLink for Link {
 
     fn mock_pair_arm(&mut self, admission: [u8; 32]) {
         if self.mock_pair.is_some() {
-            assert!(self.mock_import_slot.is_none());
+            assert!(!std::mem::replace(&mut self.mock_import_armed, true));
             self.mock_import_slot = Some(mock_pair::ImportSlot::new(self.role, admission));
         }
     }
@@ -586,5 +594,21 @@ impl ControlLink for Link {
         deadline: Instant,
     ) -> Result<(), Error> {
         mock_pair::import(self, budget, deadline)
+    }
+
+    fn mock_pair_release(
+        links: &mut [Self; 2],
+        admission: [u8; 32],
+        budget: &arithmetic::Budget,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        let result = mock_pair::release(links, admission, budget, deadline);
+        if links[0].trace.mock_release_entered.get() {
+            assert!(matches!(
+                mock_pair::release(links, admission, budget, deadline),
+                Err(Error::Consumed)
+            ));
+        }
+        result
     }
 }

@@ -1151,6 +1151,29 @@ publication, and retirement of any staged owner before refund. This tests an
 authorization barrier without assuming that remote local imports roll back
 atomically.
 
+**Receipt-barrier fixture (source only; native review pending).**
+`masked_wire_reference::public_projection::residual_floor::row_energy::retained::owned::process::fixture::generated_pair_successor_requires_both_import_receipts`
+extends the same pair without replacing the nine-case selector above.
+Both roles pin the generated nonce and exact public payload digest locally;
+the underlying admission already binds pair, ordered descriptors, certificate
+and issuance. The staged owner is the existing `PairPermit`, which retains
+the original backings and their charges until marker/EOF or abort. Receipts
+use the same fixed role endpoints and exact control-frame matcher.
+
+| Case | Local imports | Validated `IMPORTED` | Successor markers |
+| --- | ---: | ---: | ---: |
+| Success | 2 | 2 | 1 |
+| Wrong role or mutated payload with a matching tag | 1 | 1 | 0 |
+| Second receipt lost, stale, duplicated or expired | 2 | 1 | 0 |
+
+The stale receipt is captured from an earlier successful issuance; the
+duplicate is the current role-0 receipt substituted on role 1's endpoint.
+Expiry rejects the second receipt before validation even after a complete
+read. Exact token replay and dealer release reentry encounter a spent slot.
+The sole marker is a public fixture control record; no real material or
+oracle output is produced. Successful local imports can precede failure
+of the bilateral barrier, so this still gives no atomic import guarantee.
+
 Actual per-role native import still requires independent combined-transcript
 review of each permitted principal's view across predecessor masks, fresh
 independent gate/up roots, refresh correction, native keys/messages and
