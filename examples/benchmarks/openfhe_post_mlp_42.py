@@ -151,10 +151,14 @@ def resource_quote(data, plan, schedule):
     if live > LIVE_CAP + retained:
         raise ValueError("post-MLP phase exceeds its live-tower allowance")
     common = (640 + 128) * mib
+    # One streaming hash/reader, two digests, and bounded basis metadata.
+    # Coefficient decoder scratch and its single ciphertext are already charged.
+    replay_binding = 16 << 10
     phases = {
         "key_spooling": key_bytes + 512 * mib,
         "key_import": (len(ROTATIONS) + 1) * key_bytes + (416 + 320) * mib + 2 * ENTRY_TOWERS * mib,
-        "evaluation": (len(ROTATIONS) + 2) * key_bytes + (416 + 320) * mib + 2 * (live + ENTRY_TOWERS) * mib,
+        "evaluation": ((len(ROTATIONS) + 2) * key_bytes + (416 + 320) * mib +
+                       2 * (live + ENTRY_TOWERS) * mib + replay_binding),
         "reply_after_keys_retire": (416 + 320) * mib + 4 * retained * mib,
     }
     quote = refresh_memory_quote(common + max(phases.values()), 3 * len(data) + 2 * len(plan) + 2 * mib)
@@ -169,6 +173,7 @@ def resource_quote(data, plan, schedule):
         "original_peak_evaluation_live_towers_with_retained_skip":
             max(q["live_towers"] for q in schedule["rms_with_original_retained_skip"]) + retained,
         "client_replay_ciphertext_allowance_bytes": 2 * ENTRY_TOWERS * mib,
+        "replay_binding_allowance_bytes": replay_binding,
         "additional_request_wire_bytes": 2 * (8 + 2 * ENTRY_TOWERS * mib),
         "minimum_scratch_disk_bytes": max(TRAINED_LIVE_SCRATCH_FLOOR, (len(ROTATIONS) + 1) * key_bytes + len(plan)),
         "rotation_keys": ROTATIONS, "relinearization_keys": 1,

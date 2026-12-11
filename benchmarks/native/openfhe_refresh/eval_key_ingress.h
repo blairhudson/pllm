@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdio>
+#include <functional>
 #include <istream>
 #include <map>
 #include <memory>
@@ -27,6 +28,8 @@ void require_end_of_key_stream(std::istream& stream);
 
 void write_eval_key(std::ostream& record, const lbcrypto::EvalKey<lbcrypto::DCRTPoly>& key);
 
+using RecordDigest = std::array<unsigned char, 32>;
+
 // Local inherited-pipe format. Zero identifies relin; other ids are automorphism
 // indices. The digest binds the byte record to its identity and run geometry;
 // the inherited pipe, not the digest, authenticates the client.
@@ -34,7 +37,7 @@ class KeySpool {
 public:
     using Context = lbcrypto::CryptoContext<lbcrypto::DCRTPoly>;
     using Key = lbcrypto::EvalKey<lbcrypto::DCRTPoly>;
-    using Digest = std::array<unsigned char, 32>;
+    using Digest = RecordDigest;
 
     static void write(std::ostream& out, const Key& key, uint32_t id, const std::string& epoch);
     KeySpool(std::istream& in, Context context, const std::vector<uint32_t>& indices);
@@ -68,5 +71,11 @@ std::vector<lbcrypto::DCRTPoly> read_polynomials(
 void write_polynomials(std::ostream& record, const std::vector<lbcrypto::DCRTPoly>& polynomials,
                        const std::shared_ptr<lbcrypto::DCRTPoly::Params>& basis,
                        std::size_t count);
+
+// Bind an exact scale word and two canonical RNS polynomials to the locally
+// selected phase, epoch, and basis while the caller decodes the frame.
+RecordDigest read_bound_ciphertext_frame(
+    std::istream& wire, uint32_t phase, const std::string& epoch,
+    const lbcrypto::DCRTPoly::Params& basis, const std::function<void(std::istream&)>& decode);
 
 }  // namespace pllm::openfhe

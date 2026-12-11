@@ -1,6 +1,7 @@
 from fractions import Fraction
 import os
 from subprocess import run
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -29,7 +30,8 @@ def test_post_mlp_fixture_checks_endpoints_and_prices_held_outputs():
     assert quote["peak_evaluation_live_towers_including_held_results"] == 205
     assert quote["original_peak_evaluation_live_towers_with_retained_skip"] == 225
     assert quote["additional_request_wire_bytes"] == 83_886_096
-    assert quote["estimated_peak_bytes"] == 5_286_465_845
+    assert quote["replay_binding_allowance_bytes"] == 16_384
+    assert quote["estimated_peak_bytes"] == 5_286_486_325
     assert control.verify(expected.astype("<f8").tobytes(), expected)["checked_terminal_slots"] == 16_384
 
 
@@ -70,6 +72,21 @@ def test_post_mlp_native_client_refuses_false_admission_before_role_io():
     )
     assert proc.returncode != 0 and not proc.stdout
     assert b"generated post-MLP input energy outside or uncertain at the fixed domain" in proc.stderr
+
+
+@pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_POST_MLP_PROBE"), reason="requires the frozen post-MLP probe")
+def test_post_mlp_native_rejects_same_plaintext_reencrypted_replay():
+    proc = run(
+        [sys.executable, "-m", "examples.benchmarks.openfhe_post_mlp_42",
+         "--openfhe-probe", os.environ["PLLM_OPENFHE_POST_MLP_PROBE"]],
+        env={**os.environ, "PLLM_OPENFHE_TEST_SUBSTITUTE_POST_MLP_REPLAY": "1"},
+        capture_output=True, timeout=300, check=False,
+    )
+    assert proc.returncode != 0
+    assert proc.stderr.count(b"post-MLP terminal tiles ready peak_rss_bytes=") == 1, proc.stderr
+    assert b"post-MLP replay ciphertext differs from its phase RMS input" in proc.stderr, proc.stderr
+    assert b"evaluator keys retired peak_rss_bytes=" not in proc.stderr
+    assert not proc.stdout
 
 
 @pytest.mark.parametrize(("phase", "output", "slot", "error", "message"), [

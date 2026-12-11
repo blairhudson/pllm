@@ -8,6 +8,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -1297,15 +1298,21 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     if (leveled) {
         report_continuation_peak("client keys retired");
     }
-    const auto encrypt_operand = [&](const double* start, uint32_t towers, bool replay = false) {
+    const char* replay_fault = post_mlp ? std::getenv("PLLM_OPENFHE_TEST_SUBSTITUTE_POST_MLP_REPLAY") : nullptr;
+    const auto encrypt_operand = [&](const double* start, uint32_t towers, bool replay = false,
+                                     bool substitute = false) {
         const auto plaintext = context->MakeCKKSPackedPlaintext(
             std::vector<double>(start, start + slots), 1, level + entry_towers - towers);
-        const auto ciphertext = leveled ? context->Encrypt(keys.secretKey, plaintext)
-                                                  : context->Encrypt(keys.publicKey, plaintext);
+        auto ciphertext = leveled ? context->Encrypt(keys.secretKey, plaintext)
+                                  : context->Encrypt(keys.publicKey, plaintext);
         write_refresh_ciphertext(request, context, ciphertext, towers, slots, leveled);
         if (replay) {
-            // Same ciphertext object and exact wire encoding, with no second
-            // encryption. The evaluator reads this copy only at the final skip.
+            if (substitute) {
+                // Test only: release the first owner before re-encrypting the
+                // exact same plaintext at the same level under the same key.
+                ciphertext.reset();
+                ciphertext = context->Encrypt(keys.secretKey, plaintext);
+            }
             write_refresh_ciphertext(request, context, ciphertext, towers, slots, leveled);
         }
     };
@@ -1321,7 +1328,8 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
             continue;
         }
         if (unary != UnaryMode::None) {
-            encrypt_operand(inputs + phase * slots, unary_towers(unary), post_mlp);
+            encrypt_operand(inputs + phase * slots, unary_towers(unary), post_mlp,
+                            phase == 1 && replay_fault && std::strcmp(replay_fault, "1") == 0);
             continue;
         }
         if (block.heads) {
@@ -1732,12 +1740,23 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
             const auto started = Clock::now();
             stage_keys->enter(KeyStage::Mlp);
             const auto offset = phase * outputs_per_phase;
+            const auto basis = ciphertext_basis(context, post_mlp_input_towers);
+            const auto read_residual = [&](Ciphertext<DCRTPoly>& value) {
+                return pllm::openfhe::read_bound_ciphertext_frame(request, phase, stage_keys->tag(), *basis,
+                    [&](std::istream& frame) {
+                        value = read_refresh_ciphertext(frame, context, stage_keys->tag(),
+                                                        post_mlp_input_towers, slots, true);
+                    });
+            };
+            Ciphertext<DCRTPoly> residual;
+            const auto rms_digest = read_residual(residual);
             std::vector<Ciphertext<DCRTPoly>> norm_inputs;
-            norm_inputs.push_back(read_packed_input(post_mlp_input_towers));
+            norm_inputs.push_back(std::move(residual));
             require(norm_inputs.front().use_count() == 1, "post-MLP RMS input has a second evaluator owner");
             results[offset] = evaluate_packed_plan(context, post_normalization[phase], std::move(norm_inputs), true);
             auto delta = evaluate_mlp_delta(context, results[offset], silu, mlp, PackedBlock::max_rows);
-            auto skip = read_packed_input(post_mlp_input_towers);
+            Ciphertext<DCRTPoly> skip;
+            require(read_residual(skip) == rms_digest, "post-MLP replay ciphertext differs from its phase RMS input");
             results[offset + 1] = canonical_continuation(context, context->EvalAdd(delta, skip), entry_towers);
             check_continuation_state(context, results[offset], post_mlp_norm_towers, true);
             check_continuation_state(context, results[offset + 1], entry_towers, true);

@@ -84,6 +84,7 @@ launch; an older linked probe cannot substitute.
 ```sh
 set -e
 unset PLLM_OPENFHE_OPENMP_LIBRARY CXXFLAGS RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+unset PLLM_OPENFHE_TEST_SUBSTITUTE_POST_MLP_REPLAY
 test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
 test "$(git rev-parse HEAD^{tree})" = "$REVIEWED_TREE"
 test -z "$(git status --porcelain)"
@@ -111,6 +112,13 @@ TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBY
   --openfhe-probe "$probe"
 ```
 
+For the separately authorized negative native checks, use the same environment
+and pinned executable with `PLLM_OPENFHE_POST_MLP_PROBE="$probe"`:
+`"$PYTHON_BIN" -m pytest -q tests/test_openfhe_post_mlp_42.py -k native`.
+The replay fault injects a new encryption of the same phase-two plaintext
+using the same key and level. The test requires the specific replay mismatch
+after phase one completes, and empty process stdout.
+
 The two roles run under a 285-second operation deadline. The 8 GiB sampled
 RSS cap, zero swap growth, normal pressure, 9,219,061,234 B launch headroom,
 and 1 GiB ongoing reserve apply. Retire both roles before releasing the slot,
@@ -128,6 +136,12 @@ ciphertexts and public fixture weights; only the local client decrypts the RMS
 and MLP terminal outputs. All slots are checked, including padding:
 RMS relative row L2 and absolute padding error ≤ `1e-7`, MLP absolute
 error ≤ `5e-5`. Native validation also checks the CKKS levels and scales.
+Darwin arm64, NumPy 2.5.3, single-thread generated input SHA-256:
+`5ec6dd9bd87ae48eb12b79437d0fa5814f30957e78be5de7fd7f6d9a0da5705f`.
+Packed plan SHA-256:
+`b3ef1df2044a05d10a8cd7fba8abbbcb38026d20ccb1e2eaab94aa394e67edbb`.
+Both match the pre-binding control byte-for-byte; the oracle arrays and
+20→10→9→4→3→2 tower schedule also match.
 
 The original custody path failed the same 195-tower ceiling: retaining the
 skip operand while RMS runs yields 213 towers, or 225 including phase one's
@@ -137,13 +151,20 @@ first deserialization has a single evaluator owner and retires after its
 last RMS use; the second is read only for the unchanged terminal
 `EvalAdd(delta, skip)`. The wire writes the same nominal scale and canonical
 RNS coefficients and restores the same level, tag, and noise degree on both
-reads. No CKKS operation, encryption, rescale or plaintext computation was
-added to recover the skip. This adds 83,886,096 local wire bytes across two
+reads. The evaluator hashes every wire byte as it decodes the exact frame
+length. The BLAKE2b-256 digest binds phase index, key epoch, ring/basis and
+frame length; the first digest stays immutable until the second canonical
+frame matches, before `EvalAdd`. This is equality binding within the
+inherited pipe's custody, which authenticates the sending role. No frame
+bodies or second evaluator ciphertext owner are retained by the binding.
+No CKKS operation, encryption, rescale or plaintext computation was added
+to recover the skip. This adds 83,886,096 local wire bytes across two
 phases and reserves 40 MiB for the client-held ciphertext during evaluation.
 
 The corrected static RMS path prices 114/128 records and 193/195 live
 towers; held phase-one outputs bring phase two to 205/207 towers. The
-isolated aggregate estimate is 5,286,465,845 B (4.92 GiB) with margin;
+isolated aggregate estimate is 5,286,486,325 B (4.92 GiB) with margin,
+including a 16 KiB pre-margin allowance for the streaming binding;
 6.96 GiB is the earlier provisional **composed** comparison. Neither is
 measured RSS for this control. The opt-in native row-boundary regression in
 `tests/test_openfhe_post_mlp_42.py` still needs the exact linked probe.

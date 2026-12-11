@@ -168,23 +168,40 @@ public:
                            record_size(shape)}) {
             word(value);
         }
-        for (const auto& limb : shape.basis->GetParams()) {
+        bind_basis(*shape.basis);
+    }
+
+    RecordHash(uint32_t phase, const std::string& epoch, const Params& basis, uint64_t size) {
+        check(epoch.size() == 32 && epoch.find_first_not_of("0123456789abcdef") == std::string::npos,
+              "invalid ciphertext frame epoch");
+        check(blake2b_init(&state_, RecordDigest{}.size()) == 0, "ciphertext digest init failed");
+        constexpr char domain[] = "pllm/openfhe/local-post-mlp-residual/v1";
+        update(domain, sizeof(domain));
+        update(epoch.data(), epoch.size());
+        for (auto value : {uint64_t{phase}, uint64_t{basis.GetRingDimension()}, size}) {
+            word(value);
+        }
+        bind_basis(basis);
+    }
+
+    void update(const void* bytes, size_t size) {
+        check(blake2b_update(&state_, bytes, size) == 0, "record digest update failed");
+    }
+
+    RecordDigest finish() {
+        RecordDigest digest;
+        check(blake2b_final(&state_, digest.data(), digest.size()) == 0, "record digest final failed");
+        return digest;
+    }
+
+private:
+    void bind_basis(const Params& basis) {
+        for (const auto& limb : basis.GetParams()) {
             word(limb->GetModulus().ConvertToInt());
             word(limb->GetRootOfUnity().ConvertToInt());
         }
     }
 
-    void update(const void* bytes, size_t size) {
-        check(blake2b_update(&state_, bytes, size) == 0, "evaluation key digest update failed");
-    }
-
-    KeySpool::Digest finish() {
-        KeySpool::Digest digest;
-        check(blake2b_final(&state_, digest.data(), digest.size()) == 0, "evaluation key digest final failed");
-        return digest;
-    }
-
-private:
     void word(uint64_t value) {
         const auto bytes = little_endian(value);
         update(bytes.data(), bytes.size());
@@ -225,7 +242,48 @@ private:
     uint64_t remaining_;
 };
 
+class FrameReadBuffer : public std::streambuf {
+public:
+    FrameReadBuffer(std::istream& wire, RecordHash& hash, uint64_t size)
+        : wire_(wire), hash_(hash), remaining_(size) {}
+    uint64_t remaining() const { return remaining_; }
+
+private:
+    // The scale codec uses istream::get(); the polynomial codec uses read().
+    int_type uflow() override {
+        char byte;
+        return xsgetn(&byte, 1) == 1 ? traits_type::to_int_type(byte) : traits_type::eof();
+    }
+
+    std::streamsize xsgetn(char* bytes, std::streamsize count) override {
+        const auto wanted = std::min<uint64_t>(count, remaining_);
+        if (wanted == 0) {
+            return 0;
+        }
+        wire_.read(bytes, wanted);
+        const auto got = wire_.gcount();
+        hash_.update(bytes, got);
+        remaining_ -= got;
+        return got;
+    }
+    std::istream& wire_;
+    RecordHash& hash_;
+    uint64_t remaining_;
+};
+
 }  // namespace
+
+RecordDigest read_bound_ciphertext_frame(
+    std::istream& wire, uint32_t phase, const std::string& epoch, const Params& basis,
+    const std::function<void(std::istream&)>& decode) {
+    const auto size = 8 + uint64_t{16} * basis.GetRingDimension() * basis.GetParams().size();
+    RecordHash hash(phase, epoch, basis, size);
+    FrameReadBuffer buffer(wire, hash, size);
+    std::istream frame(&buffer);
+    decode(frame);
+    check(frame.good() && wire.good() && buffer.remaining() == 0, "ciphertext frame length differs");
+    return hash.finish();
+}
 
 void KeySpool::write(std::ostream& out, const Key& key, uint32_t id, const std::string& epoch) {
     check(key && key->GetKeyTag() == epoch, "evaluation key does not belong to the active epoch");
