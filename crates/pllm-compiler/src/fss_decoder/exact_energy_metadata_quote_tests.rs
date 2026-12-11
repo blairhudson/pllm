@@ -4,7 +4,11 @@ use crate::fss_decoder::sdk::{
     preflight_source_with_capacity, SourcePreflight, DENSE_ROPE_CHECKED_NUMERIC,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io::ErrorKind, os::unix::fs::OpenOptionsExt};
+use std::{
+    collections::BTreeMap,
+    io::ErrorKind,
+    os::unix::fs::{FileTypeExt, OpenOptionsExt},
+};
 
 const METADATA_PEAK: usize = 64 << 20;
 const CONTROL_BYTES: u64 = 1 << 20;
@@ -57,7 +61,10 @@ fn read_packet(path: &Path, device: u64, deadline: Instant) -> Result<Vec<u8>, &
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 thread::sleep(Duration::from_millis(10))
             }
-            Err(_) => return Err("packet"),
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                return Err("packet symlink")
+            }
+            Err(_) => return Err("packet I/O"),
         }
     };
     let valid = |info: &fs::Metadata| {
@@ -77,23 +84,26 @@ fn read_packet(path: &Path, device: u64, deadline: Instant) -> Result<Vec<u8>, &
             info.ctime_nsec(),
         )
     };
-    let before = file.metadata().map_err(|_| "packet")?;
+    let before = file.metadata().map_err(|_| "packet I/O")?;
+    if before.file_type().is_fifo() {
+        return Err("packet FIFO");
+    }
     if !valid(&before) {
-        return Err("packet");
+        return Err("packet I/O");
     }
     let mut raw = vec![0; before.len() as usize];
-    file.read_exact(&mut raw).map_err(|_| "packet")?;
-    if file.read(&mut [0]).map_err(|_| "packet")? != 0 {
-        return Err("packet");
+    file.read_exact(&mut raw).map_err(|_| "packet I/O")?;
+    if file.read(&mut [0]).map_err(|_| "packet I/O")? != 0 {
+        return Err("packet I/O");
     }
-    let after = file.metadata().map_err(|_| "packet")?;
-    let named = path.symlink_metadata().map_err(|_| "packet")?;
+    let after = file.metadata().map_err(|_| "packet I/O")?;
+    let named = path.symlink_metadata().map_err(|_| "packet I/O")?;
     if !valid(&after)
         || !valid(&named)
         || identity(&before) != identity(&after)
         || identity(&after) != identity(&named)
     {
-        return Err("packet");
+        return Err("packet I/O");
     }
     Ok(raw)
 }
@@ -104,34 +114,35 @@ fn acknowledgement(
     manifest_pin: &str,
     expected: &str,
 ) -> Result<Vec<u8>, &'static str> {
-    let prefix = raw.get(..CONFIG_PREFIX).ok_or("packet")?;
-    let length = u32::from_le_bytes(prefix.try_into().map_err(|_| "packet")?) as usize;
+    let prefix = raw.get(..CONFIG_PREFIX).ok_or("packet envelope")?;
+    let length = u32::from_le_bytes(prefix.try_into().map_err(|_| "packet envelope")?) as usize;
     if !(1..=CONFIG_LIMIT).contains(&length) || raw.len() <= CONFIG_PREFIX + length {
-        return Err("packet");
+        return Err("packet envelope");
     }
     let (config, manifest) = raw[CONFIG_PREFIX..].split_at(length);
     if manifest.len() > streaming::CONTRACT_BYTES {
-        return Err("packet");
+        return Err("packet envelope");
     }
     if fingerprint(config) != config_pin {
-        return Err("config");
+        return Err("config digest");
     }
     let manifest_value = streaming::PhysicalManifest::parse(manifest, manifest_pin)?;
-    let encode = serde_json::to_vec(&manifest_value).map_err(|_| "packet")?;
-    if manifest != encode.as_slice()
-        || manifest_value.pins.values().any(|pin| {
-            pin.len() != 64
-                || !pin
-                    .bytes()
-                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        })
-    {
-        return Err("packet");
+    let encode = serde_json::to_vec(&manifest_value).map_err(|_| "encode")?;
+    if manifest != encode.as_slice() {
+        return Err("noncanonical manifest");
+    }
+    if manifest_value.pins.values().any(|pin| {
+        pin.len() != 64
+            || !pin
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    }) {
+        return Err("invalid manifest field pin");
     }
     let admitted = preflight(config)?;
     manifest_value.validate(&admitted, false)?;
     let totals = totals(&admitted);
-    if serde_json::to_string(&totals).map_err(|_| "totals")? != expected {
+    if serde_json::to_string(&totals).map_err(|_| "encode")? != expected {
         return Err("totals");
     }
     // Typed fields are written in canonical (sorted key) order.
@@ -145,16 +156,16 @@ fn acknowledgement(
     }
     serde_json::to_vec(&Ack {
         inventory_sha256: fingerprint(
-            &serde_json::to_vec(&manifest_value.tensors).map_err(|_| "packet")?,
+            &serde_json::to_vec(&manifest_value.tensors).map_err(|_| "encode")?,
         ),
         manifest_sha256: manifest_pin,
         rotary_sha256: fingerprint(
-            &serde_json::to_vec(&manifest_value.rotary_sha256).map_err(|_| "packet")?,
+            &serde_json::to_vec(&manifest_value.rotary_sha256).map_err(|_| "encode")?,
         ),
         schema: "pllm.fss.metadata-ack.v1",
         totals,
     })
-    .map_err(|_| "packet")
+    .map_err(|_| "encode")
 }
 
 #[test]
@@ -192,14 +203,26 @@ fn generated_metadata_child() {
     assert_eq!(fds(), before);
     let receipt = match result {
         Ok(receipt) => receipt,
+        // Fixed exit codes attest only to the rejecting gate. The child leaves
+        // the acknowledgement path and result descriptor untouched on refusal.
         Err(reason) => std::process::exit(match reason {
-            "config" => 41,
-            "stream rotary" => 42,
-            "packet" => 46,
-            "stream manifest pin" | "stream inventory" => 48,
+            "config digest" => 41,
+            "stream rotary digest" => 42,
+            "packet envelope" => 46,
+            "stream manifest pin" => 48,
             "funding" => 49,
             "totals" => 50,
             "timeout" => 51,
+            "packet FIFO" => 52,
+            "packet symlink" => 53,
+            "noncanonical manifest" => 54,
+            "stream orientation" => 55,
+            "stream dtype" => 56,
+            "packet I/O" => 57,
+            "config" => 58,
+            "stream inventory" => 59,
+            "stream rotary" => 60,
+            "invalid manifest field pin" => 61,
             _ => panic!("unexpected metadata refusal: {reason}"),
         }),
     };

@@ -26,6 +26,11 @@ impl PhysicalManifest {
     ) -> Result<(Vec<TensorSpec>, u64, Vec<RotarySpec>), &'static str> {
         let this = Self::parse(raw, digest)?;
         this.validate(admitted, true)
+            .map_err(|reason| match reason {
+                "stream orientation" => "stream inventory",
+                "stream rotary digest" => "stream rotary",
+                _ => reason,
+            })
     }
 
     pub(super) fn parse(raw: &[u8], digest: &str) -> Result<Self, &'static str> {
@@ -51,11 +56,23 @@ impl PhysicalManifest {
             return Err("stream inventory");
         }
         let (tensors, wire) = inventory(admitted, |name, shape| {
-            let (expected_shape, expected_layout, dtype) = self.tensors.get(name)?;
-            (shape == expected_shape
-                && admitted.source_layouts.get(name)? == expected_layout
-                && (pinned || dtype == fixture_dtype(shape)))
-            .then_some(dtype.as_str())
+            let (expected_shape, expected_layout, dtype) =
+                self.tensors.get(name).ok_or("stream inventory")?;
+            if shape != expected_shape {
+                return Err("stream inventory");
+            }
+            if admitted
+                .source_layouts
+                .get(name)
+                .ok_or("stream inventory")?
+                != expected_layout
+            {
+                return Err("stream orientation");
+            }
+            if !pinned && dtype != fixture_dtype(shape) {
+                return Err("stream dtype");
+            }
+            Ok(dtype.as_str())
         })?;
         let payload: u64 = tensors.iter().map(|tensor| tensor.bytes as u64).sum();
         if !(payload + 9..=payload + 8 + (4 << 20)).contains(&self.shard_bytes) {
@@ -81,7 +98,7 @@ impl PhysicalManifest {
             hash.update(cosine);
             hash.update(sine);
             if self.rotary_sha256.get(&table.operation) != Some(&format!("{:x}", hash.finalize())) {
-                return Err("stream rotary");
+                return Err("stream rotary digest");
             }
         }
         Ok((tensors, wire, rotary))
@@ -123,7 +140,7 @@ pub(super) struct TensorSpec {
 
 pub(super) fn inventory<'a>(
     admitted: &SourcePreflight,
-    expected_dtype: impl Fn(&str, &[usize]) -> Option<&'a str>,
+    expected_dtype: impl Fn(&str, &[usize]) -> Result<&'a str, &'static str>,
 ) -> Result<(Vec<TensorSpec>, u64), &'static str> {
     let shapes = &admitted.source_shapes;
     if shapes.is_empty() || shapes.len() > 1024 {
@@ -144,7 +161,7 @@ pub(super) fn inventory<'a>(
         ) {
             return Err("stream inventory");
         }
-        let dtype = match expected_dtype(name, shape).ok_or("stream inventory")? {
+        let dtype = match expected_dtype(name, shape)? {
             "F32" => Dtype::F32,
             "F16" => Dtype::F16,
             "BF16" => Dtype::Bf16,

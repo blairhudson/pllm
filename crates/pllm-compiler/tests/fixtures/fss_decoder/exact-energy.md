@@ -1359,8 +1359,13 @@ CARGO_TARGET_DIR="$packet/test-cargo" TMPDIR="$packet/scratch" RUST_MIN_STACK=83
 
 Require the generated success and all classified refusals (config, manifest,
 packet envelope and encoding, FIFO/symlink, physical orientation/dtype, rotary
-and total substitutions). Refusals must withhold reader input and publication and retire
-both children, scratch and leases with successful terminal resource handoff.
+and total substitutions). Each arm requires its exact gate-specific exit status;
+generic I/O, inventory or rotary failures cannot qualify. The wrong-earlier-gate
+control repeats the orientation substitution with a wrong manifest pin and
+requires the launcher to reject the manifest refusal as orientation evidence.
+All refusals, including this control, must withhold reader input and publication
+and retire both children, scratch and leases with successful terminal resource
+handoff.
 Confirm empty scratch, unchanged swap counters and provider/party inventory,
 and normal pressure on postflight; remove disposable paths before releasing the
 exclusive window. The native command is frozen but has not been run.

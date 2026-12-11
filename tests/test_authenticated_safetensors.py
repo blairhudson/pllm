@@ -225,7 +225,7 @@ def test_generated_exact_lock_to_authenticated_metadata(generated_hub_lock, monk
 @pytest.mark.parametrize("fault", [
     None, "manifest", "inventory", "rotary", "totals", "trailing", "overflow",
     "terminal", "ack_then_fail", "lock_budget", "metadata_budget", "late_retirement", "blob",
-    "valid_cache_metadata", "config_fifo", "resolver_fifo", "tokenizer_fifo",
+    "valid_cache_metadata", "config_fifo", "resolver_fifo", "tokenizer_fifo", "wrong_earlier_gate",
 ])
 def test_supervised_metadata_packet(generated_hub_lock, tmp_path, monkeypatch, fault):
     fixture = Path(__file__).resolve().parents[1] / "crates/pllm-compiler/tests/fixtures/fss_decoder"
@@ -299,9 +299,10 @@ _await_input(packet, time.monotonic() + float(remaining))
 raw = packet.read_bytes()
 size = int.from_bytes(raw[:4], 'little')
 assert hashlib.sha256(raw[4:4 + size]).hexdigest() == pin
-assert hashlib.sha256(raw[4 + size:]).hexdigest() == os.environ["PLLM_FSS_QUOTE_PHYSICAL_MANIFEST"]
 assert os.environ["PLLM_FSS_QUOTE_METADATA_ONLY"] == "1"
 assert not packet.with_name('reader.json').exists()
+if hashlib.sha256(raw[4 + size:]).hexdigest() != os.environ["PLLM_FSS_QUOTE_PHYSICAL_MANIFEST"]:
+    sys.exit(48)
 _write_input(packet.with_name('quote.ack'), bytes.fromhex(ack))
 sys.stdout.buffer.write(bytes.fromhex(terminal))
 sys.exit(int(status))
@@ -332,6 +333,8 @@ sys.exit(int(status))
 
     def track_write(path, *parts):
         published.append(path.name)
+        if fault == "wrong_earlier_gate" and path.name == "quote.packet":
+            parts = (*parts, b" ")
         write(path, *parts)
 
     fifo_descriptors, cache_opens = [], []
@@ -431,6 +434,7 @@ sys.exit(int(status))
             "metadata_budget": "metadata hash_bytes unfunded",
             "terminal": "metadata terminal differs",
             "ack_then_fail": "native metadata preflight refused",
+            "wrong_earlier_gate": "native metadata acknowledgement missing",
             "blob": "metadata reader failed",
             "late_retirement": "late metadata publication veto",
             "config_fifo": "source changed before reading",
@@ -462,6 +466,12 @@ sys.exit(int(status))
     assert dict(ledger._capacity._owners) == owners[0]
     assert dict(ledger._disk_capacity._owners) == owners[1]
     assert domain["_CONTROLLED_ENTRY"] is None
+    if fault == "wrong_earlier_gate":
+        from run_metadata_quote import require_gate
+
+        require_gate("manifest", children[0].returncode)
+        with pytest.raises(AssertionError, match="orientation: expected native exit 55, got 48"):
+            require_gate("orientation", children[0].returncode)
 
 
 @pytest.fixture

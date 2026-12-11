@@ -141,7 +141,7 @@ fn receive_quote(
         Some((tensors, bytes, None, rotary))
     } else if streaming {
         let (tensors, bytes) =
-            streaming::inventory(admitted, |_, shape| Some(streaming::fixture_dtype(shape)))?;
+            streaming::inventory(admitted, |_, shape| Ok(streaming::fixture_dtype(shape)))?;
         let rotary = streaming::rotary_inventory(admitted)?;
         if bytes > FRAME_LIMIT as u64 || info.len() != (CONFIG_PREFIX + length + 32) as u64 {
             return Err("stream envelope");

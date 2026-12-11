@@ -17,11 +17,16 @@ from metadata_quote import LOCK_PRICE, MetadataContract, canonical
 from run_supervised_quote import CHILD, _digest, _reader_command, check_refusal_retirement
 
 
-STATUS = {
-    "success": 0, "config": 41, "rotary": 42, "envelope": 46, "fifo": 46, "symlink": 46,
-    "noncanonical": 46,
-    "manifest": 48, "orientation": 48, "dtype": 48, "totals": 50,
+GATE_STATUS = {
+    "success": 0, "config": 41, "rotary": 42, "envelope": 46, "manifest": 48, "totals": 50,
+    "fifo": 52, "symlink": 53, "noncanonical": 54, "orientation": 55, "dtype": 56,
 }
+
+
+def require_gate(fault, status):
+    expected = GATE_STATUS[fault]
+    if status != expected:
+        raise AssertionError(f"{fault}: expected native exit {expected}, got {status}")
 
 
 def rotary_digest(shape):
@@ -32,8 +37,8 @@ def rotary_digest(shape):
     return _digest(cosine + sine)
 
 
-def run(fixture, executable, selector, fault):
-    store = fixture / fault
+def run(fixture, executable, selector, fault, *, wrong_earlier_gate=False):
+    store = fixture / ("wrong-earlier-gate" if wrong_earlier_gate else fault)
     model = Model("fixture/generated", revision="a" * 40, local_files_only=True)
     cache = store / "models--fixture--generated"
     root = cache / "snapshots" / model.revision
@@ -79,7 +84,7 @@ def run(fixture, executable, selector, fault):
     owners = dict(resources._capacity._owners), dict(resources._disk_capacity._owners)
 
     def track_launch(scope, *args, **kwargs):
-        if fault == "noncanonical" and not children:
+        if not children and (fault == "noncanonical" or wrong_earlier_gate):
             kwargs["env"] = {**kwargs["env"], "PLLM_FSS_QUOTE_PHYSICAL_MANIFEST": _digest(
                 manifest + b" ")}
         child = launch(scope, *args, **kwargs)
@@ -141,12 +146,21 @@ def run(fixture, executable, selector, fault):
         assert scopes[0]._scopefull.state == "RELEASED"
         assert staged == ["quote.packet", "reader.json"] and children[1].returncode == 0
         print(f"Generated metadata totals: {result}", flush=True)
-    assert len(children) == 2 and children[0].returncode == STATUS[fault]
+    assert len(children) == 2
     assert not list(scratch.iterdir())
     assert (dict(resources._capacity._owners), dict(resources._disk_capacity._owners)) == owners
+    return children[0].returncode
 
 
 if __name__ == "__main__":
     fixture, executable, selector = sys.argv[1:]
-    for fault in STATUS:
-        run(Path(fixture), executable, selector, fault)
+    for fault in GATE_STATUS:
+        require_gate(fault, run(Path(fixture), executable, selector, fault))
+    status = run(Path(fixture), executable, selector, "orientation", wrong_earlier_gate=True)
+    require_gate("manifest", status)
+    try:
+        require_gate("orientation", status)
+    except AssertionError as error:
+        print(f"Wrong-earlier-gate control rejected after clean retirement: {error}", flush=True)
+    else:
+        raise AssertionError("manifest-pin refusal incorrectly qualified as orientation refusal")
