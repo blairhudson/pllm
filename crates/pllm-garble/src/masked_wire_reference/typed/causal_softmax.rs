@@ -30,7 +30,8 @@ pub use quote::{
 };
 pub use region::values::{
     attention_values as generated_attention_values, ValuesDealer as GeneratedAttentionValuesDealer,
-    ValuesFrame as GeneratedAttentionValuesFrame, ValuesRole as GeneratedAttentionValuesRole,
+    ValuesFrame as GeneratedAttentionValuesFrame, ValuesInputPin as GeneratedAttentionValuesInputPin,
+    ValuesRole as GeneratedAttentionValuesRole,
 };
 pub use spec::{CausalSoftmaxSpec, CausalSoftmaxWorkLimit};
 

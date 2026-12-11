@@ -58,7 +58,7 @@ pub use causal_softmax::{
     CausalSoftmaxOutputFor, CausalSoftmaxPublicFloorWork, CausalSoftmaxResources,
     CausalSoftmaxRoleFor, CausalSoftmaxSpec, CausalSoftmaxStepFor, CausalSoftmaxWork,
     CausalSoftmaxWorkLimit, GeneratedAttentionValuesDealer, GeneratedAttentionValuesFrame,
-    GeneratedAttentionValuesRole,
+    GeneratedAttentionValuesInputPin, GeneratedAttentionValuesRole,
 };
 mod internal_use;
 pub(in crate::masked_wire_reference) mod layernorm4;

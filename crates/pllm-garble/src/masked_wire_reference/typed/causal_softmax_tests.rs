@@ -149,6 +149,7 @@ mod attention_values {
 
     fn issued_values(
         upper: i128,
+        substitute_value: bool,
     ) -> (
         OwnedBudget,
         Result<
@@ -176,19 +177,24 @@ mod attention_values {
         };
         let value = descriptor(21, [20; 32], &[3, 2]);
         let output = descriptor(22, spec.next, &[2]);
-        let (value_mask, values) = dealer
-            .prepare_root(value, BoundRange::new(-104, upper).unwrap(), spec.next)
-            .unwrap()
-            .encode(V.as_flattened())
-            .unwrap();
-        let child = generated_attention_values(
-            &mut dealer,
-            mask,
-            coordinator,
-            value_mask,
-            output,
-            [23; 32],
-        );
+        let mut issue_value = || {
+            dealer
+                .prepare_root(value, BoundRange::new(-104, upper).unwrap(), spec.next)
+                .unwrap()
+                .encode(V.as_flattened())
+                .unwrap()
+        };
+        let (value_mask, values) = issue_value();
+        let pin =
+            GeneratedAttentionValuesInputPin::from_owners(&mask, &value_mask, output, [23; 32]);
+        let (value_mask, values) = if substitute_value {
+            issue_value()
+        } else {
+            (value_mask, values)
+        };
+        let issuance = dealer.counter;
+        let child = pin.issue(&mut dealer, mask, coordinator, value_mask);
+        assert_eq!(dealer.counter, issuance + u64::from(child.is_ok()));
         (root, child, probability, values)
     }
 
@@ -226,7 +232,7 @@ mod attention_values {
 
     #[test]
     fn sparse_attention_values_floor_only_after_signed_contraction() {
-        let (_root, child, p, v) = issued_values(104);
+        let (_root, child, p, v) = issued_values(104, false);
         let (dealer, mut roles) = child.unwrap();
         let [left, right] = final_frames(&mut roles, p, v);
         assert!(roles[0]
@@ -265,7 +271,7 @@ mod attention_values {
     #[test]
     fn missing_final_receipt_or_cancellation_retires_both_roles() {
         for cancel in [false, true] {
-            let (_root, child, p, v) = issued_values(104);
+            let (_root, child, p, v) = issued_values(104, false);
             let (dealer, mut roles) = child.unwrap();
             let [left_frame, right_frame] = final_frames(&mut roles, p, v);
             assert!(roles[0]
@@ -288,7 +294,7 @@ mod attention_values {
 
     #[test]
     fn wrong_role_burns_inputs_and_out_of_range_refuses_issuance() {
-        let (_root, child, [p0, _p1], [_v0, v1]) = issued_values(104);
+        let (_root, child, [p0, _p1], [_v0, v1]) = issued_values(104, false);
         let (dealer, [mut left, right]) = child.unwrap();
         assert!(matches!(
             left.begin(p0, v1, &mut || false),
@@ -297,13 +303,13 @@ mod attention_values {
         assert!(matches!(right.finish(), Err(Error::Consumed)));
         assert!(matches!(dealer.finish(), Err(Error::Consumed)));
 
-        let (_root, child, _p, _v) = issued_values(1i128 << 46);
+        let (_root, child, _p, _v) = issued_values(1i128 << 46, false);
         assert!(matches!(child, Err(Error::Domain)));
     }
 
     #[test]
     fn replayed_product_frame_cannot_enter_floor() {
-        let (_root, child, [p0, p1], [v0, v1]) = issued_values(104);
+        let (_root, child, [p0, p1], [v0, v1]) = issued_values(104, false);
         let (dealer, [mut left, mut right]) = child.unwrap();
         let _left_frame = left.begin(p0, v0, &mut || false).unwrap();
         let peer = right.begin(p1, v1, &mut || false).unwrap();
@@ -319,9 +325,9 @@ mod attention_values {
 
     #[test]
     fn same_layout_value_from_another_dealer_cannot_enter_multiplication() {
-        let (_root, child, [p0, _p1], _values) = issued_values(104);
+        let (_root, child, [p0, _p1], _values) = issued_values(104, false);
         let (_foreign_root, _foreign_child, _foreign_p, [foreign_v0, _foreign_v1]) =
-            issued_values(104);
+            issued_values(104, false);
         let (dealer, [mut left, right]) = child.unwrap();
         assert!(matches!(
             left.begin(p0, foreign_v0, &mut || false),
@@ -329,6 +335,13 @@ mod attention_values {
         ));
         assert!(matches!(right.finish(), Err(Error::Consumed)));
         assert!(matches!(dealer.finish(), Err(Error::Consumed)));
+    }
+
+    #[test]
+    fn same_dealer_reissued_value_fails_pinned_predecessor_before_issuance() {
+        let (_root, child, [p0, _p1], _values) = issued_values(104, true);
+        assert!(matches!(child, Err(Error::Context)));
+        assert!(matches!(p0.descriptor(), Err(Error::Consumed)));
     }
 }
 

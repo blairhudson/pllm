@@ -289,10 +289,17 @@ any link is missing or out of range.
 
 ### Candidate pin derivation and generated issuance gate
 
-Derive the trained O/down candidate pins from a local snapshot with:
+For a pinned local read, verify the files against the independently retained
+[checkpoint lock](../evidence/orthogonal-frontier-qwen25-source-lock.json),
+then derive the O/down candidate pins from the repo root:
 
 ```sh
-python -m benchmarks.research.sigma_source_rmsnorm <snapshot> --derive-projection-pins
+snapshot="$HOME/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775"
+printf '%s  %s\n' \
+  18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45 "$snapshot/config.json" \
+  fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe "$snapshot/model.safetensors" |
+  shasum -a 256 -c - &&
+  PYTHONPATH=python .venv/bin/python -m benchmarks.research.sigma_source_rmsnorm "$snapshot" --derive-projection-pins
 ```
 
 The experiment checks the existing config and gamma pins first. It reads the
@@ -304,6 +311,15 @@ source admission independently checks those digests and the ordered prefill
 and decode graphs. The command emits candidate pins; approve them against the
 existing checkpoint inventory before using them as independent expectations.
 
+The lock check streams the complete 988,097,824-byte checkpoint once
+([recorded size](../evidence/checkpoint-tiny-model-qwen25-pilot-v1.json)).
+After that, derivation and admission together request 20,647,424 bytes of
+tensor payload (two O/down passes and two gamma reads), plus config and
+Safetensors metadata. Each pass quantizes 5,160,960 matrix coefficients.
+Admission processes one matrix at a time; for down, each temporary float64
+buffer is 33.25 MiB. These are logical read and allocation costs, not measured
+disk traffic or peak process memory.
+
 The generated native gate binds the checked coefficient digests, phase,
 projection commitment, predecessor, down geometry and native gate/up bounds
 to the retained request/row position and the five original O/skip mask
@@ -314,6 +330,15 @@ The checked binding follows the O+skip owner into the retained energy stage.
 The test checks correct energy and unchanged issuance counters on rejection.
 Its one-channel context and gate/up bound are generated fixture contracts;
 it does not issue or consume a down row.
+
+The generated AttentionValues handoff can capture the original probability
+and V dealer bindings before issuance. The pinned path consumes that
+expectation and both original mask owners before entering the existing
+contraction. A different V issuance for the same descriptor, consumer and
+values is refused before any context mask is issued. Bilateral completion and
+frame replay still use the existing coordinator. The generated regression uses
+two active keys in a three-key row and two channels, with V supplied as a
+typed test root.
 
 For one trained row, first verify the candidate pins in the checkpoint slot.
 Then issue same-request, phase- and lane-bound intervals from the protected

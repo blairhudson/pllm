@@ -117,6 +117,52 @@ fn dot_interval(keys: usize, probability: Interval, value: Interval) -> Result<I
     .shift(SHIFT))
 }
 
+/// Expected predecessor owners for one generated AttentionValues handoff.
+/// Capture at scheduling from the original owners, before accepting execution
+/// inputs. Reissuing either mask for the same descriptor changes its binding.
+pub struct ValuesInputPin {
+    probability: Binding,
+    value: Binding,
+    output: EdgeDescriptor,
+    next: [u8; 32],
+}
+
+impl ValuesInputPin {
+    pub fn from_owners<C: AllocationContext>(
+        probability: &Mask<C>,
+        value: &DealerMaskFor<C, Ring>,
+        output: EdgeDescriptor,
+        next: [u8; 32],
+    ) -> Self {
+        Self {
+            probability: probability.binding,
+            value: value.binding,
+            output,
+            next,
+        }
+    }
+
+    pub fn issue<C: AllocationContext>(
+        self,
+        dealer: &mut LocalDealerFor<C>,
+        parent: Mask<C>,
+        parent_control: Coordinator<C>,
+        value: DealerMaskFor<C, Ring>,
+    ) -> Result<(ValuesDealer<C>, [ValuesRole<C>; 2]), Error> {
+        if parent.binding != self.probability || value.binding != self.value {
+            return Err(Error::Context);
+        }
+        attention_values(
+            dealer,
+            parent,
+            parent_control,
+            value,
+            self.output,
+            self.next,
+        )
+    }
+}
+
 /// Layout: full logical V[key, channel] with public active keys selected in the
 /// original softmax order. This local reference accepts owned common masks only.
 pub fn attention_values<C: AllocationContext>(
