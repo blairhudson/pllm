@@ -72,23 +72,31 @@ def _statement(binding_digest: bytes, role: int) -> bytes:
     return _DOMAIN + b"attest/" + binding_digest + bytes([role])
 
 
-def attest_owner_input(
-    binding: IngressBinding, role: int, signer: Ed25519PrivateKey, phase: int, blind: bytes,
-) -> bytes:
-    """Owner-side only. Caller keeps the phase and a fresh private 32-byte blind."""
+def _phase_prefix(binding_digest: bytes, role: int) -> bytes:
+    return _DOMAIN + b"phase/" + binding_digest + bytes([role])
+
+
+def _phase_preimage(binding_digest: bytes, role: int, phase: int, blind: bytes) -> bytes:
     if (
         type(role) is not int
         or role not in (0, 1)
-        or signer.public_key().public_bytes_raw() != binding.owner_keys[role]
         or type(phase) is not int
         or not 0 <= phase < M
         or not _word(blind)
     ):
         raise ValueError("invalid split-owner input")
+    return _phase_prefix(binding_digest, role) + blind + pack(">Q", phase)
+
+
+def attest_owner_input(
+    binding: IngressBinding, role: int, signer: Ed25519PrivateKey, phase: int, blind: bytes,
+) -> bytes:
+    """Owner-side only. Caller keeps the phase and a fresh private 32-byte blind."""
     digest = binding.digest()
-    commitment = sha256(
-        _DOMAIN + b"phase/" + digest + bytes([role]) + blind + pack(">Q", phase)
-    ).digest()
+    preimage = _phase_preimage(digest, role, phase, blind)
+    if signer.public_key().public_bytes_raw() != binding.owner_keys[role]:
+        raise ValueError("invalid split-owner input")
+    commitment = sha256(preimage).digest()
     return commitment + signer.sign(_statement(digest, role) + commitment)
 
 

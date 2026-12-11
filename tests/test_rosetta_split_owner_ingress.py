@@ -10,6 +10,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from benchmarks.research.rosetta_committed_input import (
+    SHARED_CIRCUIT_MAX_WIRES,
+    check_fixture_openings,
+    literal_sha256_wire_floor,
+)
 from benchmarks.research.rosetta_split_owner import M, N, Q25, extract_constant, phase_share
 from benchmarks.research.rosetta_split_owner_ingress import (
     FRAME_BYTES,
@@ -155,7 +160,7 @@ def test_authenticated_owner_can_attest_opaque_bytes_without_proving_a_share(
     issuance, owner_frames, owners,
 ):
     binding, _ = issuance
-    frames, _, _ = owner_frames
+    frames, phases, blinds = owner_frames
     unrelated = bytes(32)
     signed = owners[0].sign(
         b"pllm/rosetta/split-owner-ingress/v1/attest/" + binding.digest() + b"\x00" + unrelated
@@ -164,6 +169,47 @@ def test_authenticated_owner_can_attest_opaque_bytes_without_proving_a_share(
         binding, (unrelated + signed, frames[1]), PreprocessingBurnLedger(capacity=1),
     )
     assert result.commitments[0] == unrelated
+    with pytest.raises(IngressRefused, match="^split-owner opening refused$"):
+        check_fixture_openings(binding, result, tuple(zip(phases, blinds, strict=True)))
+
+
+def test_check_fixture_openings_returns_no_share_or_phase(issuance, owner_frames):
+    binding, _ = issuance
+    frames, phases, blinds = owner_frames
+    attested = admit_owner_inputs(binding, frames, PreprocessingBurnLedger(capacity=1))
+    assert check_fixture_openings(binding, attested, tuple(zip(phases, blinds, strict=True))) is None
+
+
+@pytest.mark.parametrize("fault", [
+    "left-phase", "right-phase", "blind", "roles", "noncanonical", "missing",
+    "source-epoch", "target-epoch",
+])
+def test_opening_relation_rejects_substitution(issuance, owner_frames, fault):
+    binding, _ = issuance
+    frames, phases, blinds = owner_frames
+    ledger = PreprocessingBurnLedger(capacity=1)
+    attested = admit_owner_inputs(binding, frames, ledger)
+    left, right = tuple(zip(phases, blinds, strict=True))
+    if fault.endswith("-epoch"):
+        field = fault.replace("-", "_")
+        binding = replace(binding, **{field: flip(getattr(binding, field), 0)})
+    openings = {
+        "left-phase": ((phases[0] - 1, blinds[0]), right),
+        "right-phase": (left, (phases[1] + 1, blinds[1])),
+        "blind": (left, (phases[1], flip(blinds[1], 31))),
+        "roles": (right, left),
+        "noncanonical": (left, (M + phases[1], blinds[1])),
+        "missing": (left,),
+    }.get(fault, (left, right))
+    with pytest.raises(IngressRefused, match="^split-owner opening refused$"):
+        check_fixture_openings(binding, attested, openings)
+    refuse(issuance[0], frames, ledger)
+
+
+def test_literal_two_owner_sha256_exceeds_shared_circuit_wire_limit():
+    # The first padded block is public; both owner checks need 64 private
+    # rounds each. The floor excludes the ingress circuit and output costs.
+    assert literal_sha256_wire_floor() == 103_040 > SHARED_CIRCUIT_MAX_WIRES
 
 
 def test_material_replay_race_has_exactly_one_winner(issuance, owner_frames):

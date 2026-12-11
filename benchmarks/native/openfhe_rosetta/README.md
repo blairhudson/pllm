@@ -425,18 +425,33 @@ authentication; it has no committed-private-input check, joint Q25 sampler
 or ciphertext-only publication barrier. `coefficient_torus_conversion`
 rounds components, not the secret phase.
 
-**Next executable slice.** Extend the bounded two-party circuit reference
-under a serialized native slot to accept committed canonical phase inputs
-and one Q25 blinding/body contribution per owner (start with public test masks
-and noise). Bind the circuit to the same issuance and check that the private
-inputs match both attestations; an honest-signer adapter alone does not prevent
-active input substitution. Budget commitment verification or use a reviewed
-committed-input mechanism before claiming the circuit fits. For canonical
+**Committed-input preflight (generated, source model only).**
+Run `.venv/bin/python -B -m benchmarks.research.rosetta_committed_input`
+and the ingress tests above. The clear fixture checks both ordered commitment
+openings against the admitted issuance without combining the phase shares.
+Tests reject substituted phases, blinds, roles and key epochs, including a
+valid signature over unrelated bytes. The literal SHA-256 lowering into
+`BooleanCircuitBuilder` cannot fit `shared_circuit`'s 65,536-wire cap:
+the 115-byte message has a 75-byte public prefix. Even folding the first
+public block, two independent final blocks at 64 rounds each, pricing only
+five 32-bit ripple adds per round at 161 wires each, need at least 103,040
+wires. This floor excludes digest checks, phase arithmetic and output
+masking. It does not rule out a different SHA lowering or a
+reviewed committed-input mechanism. The shared circuit closure currently gets
+ring sums rather than the raw role witness wires; sums cannot check these
+ordered openings. Resolve both constraints before requesting a native slot.
+
+**Protected conversion target.** Bind canonical phase inputs to both
+attestations under the same issuance and take one Q25 blinding/body
+contribution per owner (start with public fixture masks and noise). For canonical
 shares `p0,p1`, `p0+p1 < 2M < 2^61`; subtract `M` conditionally on the
 secret carry. For reduced `p`, compute
 `floor((Q25*p + floor(M/2))/M) mod Q25` in secret (up to 86 numerator
 bits). Odd `M` precludes ties; subtracting `M` from `p` for the centered
 representative changes the unwrapped rounded result by exactly `Q25`.
+Quantization remains at most 0.5 Q25 code; with the conditional 6.272-code
+bottom-M bound, at most 183.228 codes remain for all other ingress terms.
+This fixture measures no encrypted error.
 
 For an actual output, generate a fresh jointly uniform public `A` under a
 reviewed sampler/abort policy and let each owner contribute `A·s_i + e_i`
