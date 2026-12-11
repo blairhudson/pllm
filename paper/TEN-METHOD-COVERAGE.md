@@ -3193,13 +3193,11 @@ A generated BF16 source staged through this reader also passed the
 late-V refusal and left prior K/V untouched. The scoped non-HE suite
 passed 202 tests (3 skipped, 31 deselected).
 
-The already recorded publisher config and full-shard hashes cover V;
-the independently derived **K+V selection SHA-256 is still missing**.
-No real checkpoint was resolved or read for this prerequisite. Freeze
-and independently attest the selection pin and a pinned V integer/FP64
-admission screen before protected qualification; generated V accuracy
-does not establish the pinned numeric screen. Existing pinned QK and
-INT8 paths retain their previous selectors and commitments.
+The publisher config and full-shard hashes cover V. The CPU diagnostic
+below supplies a **candidate** K+V selection digest and pinned numeric
+evidence. Protected qualification still requires separate independent
+pin adoption. Existing pinned QK and INT8 paths retain their previous
+selectors and commitments.
 
 **Frozen CPU-only K+V selection and floor25 diagnostic.** Executable and
 generated tests: `64d883f6a1d745f3cfb9dc3355a03fcadffc78b6`. The diagnostic
@@ -3371,6 +3369,115 @@ if binding == "0":
 '
 )
 ```
+
+**Pinned CPU-only K+V result.** One authorized offline invocation used
+clean executable `e24bd59a20a641af0a6616f1985bfbd4fe76a977` and launcher
+`f68c9415750ba9f6354d0dadd088cd9cfc53930d`. Standalone binding-only
+passed first. The retained aggregate is
+[`report.json`](../target/bumblebee-clear-kv-live.MJZ7m9bI/report.json),
+SHA-256 `8864734bedce3155fdb1cee88f0ab8b0feb27fbfc2b9d13c79ba97486a518fd2`.
+For `Qwen/Qwen2.5-0.5B-Instruct` at the revision above, the 659 B config
+matched publisher SHA-256
+`18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45`
+and the 988,097,824 B shard matched
+`fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe`.
+The same shard descriptor supplied 32,288 B of metadata and 470,016 B
+of bounded BF16 ranges. The ordered K+V **candidate** is
+`4ca4e34c16da5d175781d4bd8bab1af4dae14ff6f9dcef0da90d091142b5d455`.
+The diagnostic never adopts it as an execution pin.
+
+K and V derived independent units. Each signed raw product fit modulo
+1,073,692,673; recombination, wide lanes and signed floor25 passed:
+
+| Projection | BFV signed-dot bounds, in product order | Recombined dot | Wide lane | Signed floor25 lane |
+| --- | --- | ---: | ---: | ---: |
+| K | 7,620,762 / 4,413,250 / 7,620,762 / 4,413,250 | 288,262,771,200 | 7,208,712,385,997,759 | 214,836,371 |
+| V | 7,686,167 / 3,748,151 / 7,686,167 / 3,748,151 | 244,590,702,080 | 6,315,616,587,431,264 | 188,220,042 |
+
+All **640/640** signed V codes and the V inverse unit matched the
+independent full-word scalar oracle. FP64 comparison passed:
+**0.31824031% NRMSE** and **1.25433079% max error/reference RMS**
+against **1% / 5%** limits. After descriptor retirement and monitored
+handoff, the no-replace aggregate was published in a **0.83 s** invocation.
+Disk preflight showed 49,404,952 KiB free; headroom was 11,653,070,848 B
+at preflight and 11,643,076,608 B minimum in serialized live observations.
+Sampled owned aggregate RSS was 83,001,344 B before final observation.
+Pressure stayed normal and swap use (2,294,087,680 B) and cumulative
+swapouts (92,303,281 pages) were unchanged through handoff and
+[cleanup](../target/bumblebee-clear-kv-live.MJZ7m9bI/post-cleanup.json).
+Checkout and staging were absent after cleanup, processes retired, and
+the slot was released. This establishes pinned CPU evidence only.
+
+**Pinned protected K+V packet definition (execution held).** Source
+`fe8425dfe93da33a2d8e20db83ca059f4fad8857` defines two opt-in cases,
+fault first, with `PLLM_TEST_BUMBLEBEE_PINNED_RADIX_KV=1`:
+
+```
+tests/test_qwen_bumblebee_trained_key.py::test_live_pinned_radix_kv[late-v]
+tests/test_qwen_bumblebee_trained_key.py::test_live_pinned_radix_kv[projection]
+```
+
+Both require `PLLM_BUMBLEBEE_PINNED_KV_SHA256` supplied from a separately
+reviewed adoption decision and `PLLM_BUMBLEBEE_PINNED_KV_CACHE` as an
+absolute offline cache root. No default, diagnostic report reader,
+K/QK fallback or candidate auto-adoption exists. Before any dealer
+issuance, the monitored source bridge authenticates the pinned config
+and full shard, verifies the ordered K+V selection on the same shard
+descriptor, retires the source, and validates the rotary K / identity V
+pair on shared activation planes with independent output units. The
+plan binds revision, digests, BF16-to-FP32 geometry, tokens
+`(9707,11,1495,0,198)`, prefill positions 0–3 and decode position 4:
+five 896-wide inputs, two 64-wide K/V heads, and radix-255 floor25.
+Per-product BFV, recombination, bias and signed floor-lane admission
+precedes provisioning. Each arm uses a fresh session and request.
+
+Each arm requires **40** positive measured reply budgets,
+**16,571,072 B** framed BFV, **5,120** one-use lift pairs spent with none
+unissued, and **9,374,720 B** counted inner lift traffic. The projection
+must consume all ten one-use signed floors and open only terminal V once
+after both role owners, their peers and BFV transport retire. It requires
+640 signed codes matching the independent full-word integer oracle and
+the same FP64 screens. Late final-V lane refusal must finish nine floors,
+cancel the tenth floor mask and its 24 carry triples on each role, and
+leave four prior inaccessible K/V rows byte-for-byte intact per role.
+It must open nothing and leave no public or staged report. Aggregate
+fault evidence is eligible only after clean monitored retirement and
+handoff. Retain the distinct `pinned_radix_kv` JUnit properties and the
+success `generated-v.json` before scratch cleanup.
+
+For a future separately authorized invocation, start from the reviewed
+generated K/V launcher (`d9e9803c`, above) in a clean detached checkout
+at `fe8425df`. Use the same isolated `a7574dec` interpreter and
+TenSEAL-only staging with its six existing hash/origin gates. Keep the
+verified `shared_attention.py` binding (SHA-256
+`206598ae6e74e7502426fdd1a0a8f2389c9d573f43b044013980851d8dcb4fdf`,
+`SharedKVCache.append(independent_units=...)`); also bind only the
+stdlib-only `pllm.runtime.checked_file` using the corrected CPU launcher's
+hash/source checks (SHA-256
+`d4cd5280b31eb657b8cf3cd7637866696049bca7172fdcf542ce007ffd79dc8f`).
+Verify the three installed reader dependencies and installed `source_io`
+using the four hashes in the CPU launcher. Verify both overlay origins
+and symbols, keep checkout package paths off `sys.path`, and run a
+separate binding-only gate with cache and pin unset before the real
+branch. The combined pinned launcher and its binding-only run remain
+subject to independent review.
+
+Replace the generated launch floor with **4,325,568,968 B**, retaining
+the **2 GiB** ongoing reserve, **8 GiB** sampled owned aggregate RSS cap,
+normal pressure and strictly zero swap-used and cumulative swapout
+growth. Check exclusive custody and at least 1 GiB free on owned
+scratch/report storage, use fresh scratch, same offline/thread limits
+and 600 s outer deadline as the generated K/V invocation, and monitor
+through retirement/report handoff. Confirm pressure, both swap counters,
+process retirement and scratch cleanup before releasing custody. No
+fallback or unchanged retry. Both roles remain in one process; no
+trained attention, QK composition, or separate-process claim.
+
+Focused checkpoint-free validation: **24 passed**, including generated
+source-to-terminal V and source-to-late-refusal, pin rejection,
+substitution/overflow and monitored-publication checks. Both exact
+pinned selectors collected with cache and digest unset. No real
+checkpoint was reopened; no provider, native case, build or slot ran.
 
 The next consumer still needs a protected conversion from QK's
 `S_q*S_k` denominator to the softmax unit with the exact `1/8` factor,
