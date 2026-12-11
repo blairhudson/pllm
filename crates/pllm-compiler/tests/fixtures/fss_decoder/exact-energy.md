@@ -1439,6 +1439,78 @@ that descriptor and match the recorded header digest. Retire ownership before
 releasing private metadata for review. Do not decode values or let the later
 qualification attempt set its own expected pins.
 
+##### Frozen publisher-header attestation definition (checkpoint-free controls)
+
+`tests/test_checkpoint_pin.py::test_recorded_exact_revision_lock_matches_loader_contract`
+reconstructs the sorted seven-row lock for `Qwen/Qwen2.5-0.5B-Instruct` at
+`7ae557604adf67be50417f59c2c2f167def9a775` (both revision and commit).
+Independent canonical JSON and domain-separated hashes match `_lock_rows`
+without a resolver or filesystem observation. The checkpoint digest is
+`f69322057253c4fb853c10e73da5d84111262e0fb1edba33933b9e5b8caf59fd`,
+and the SourceLock digest is
+`383f5ed6947ba56ceed6083a9503d6302f09559e1e57ee614409900b36084c29`.
+The config and tokenizer rows match the two remaining parent pins. This
+verifies commitments over the records; it does not reauthenticate cache files.
+
+No authenticated raw header or complete reviewed tensor inventory was found
+in the retained repository evidence or existing target receipts examined.
+The GKM source audit records the 290-tensor census, exact header extent and
+digest; `docs/evidence/research-conditional-weight-codec.json` corroborates the
+header digest and publisher SHA-256 expectation but explicitly did not
+rehash the whole shard in that run. Neither supplies the complete physical
+rows. The prior GKM `report.json` and `finalization.json` were not retained
+in the inspected target tree.
+
+If a reviewed authenticated header is still unavailable, the later offline
+CPU-only attestation has one selected file and one read attempt:
+
+1. Start an `ExecutionResourceScope` and fund exact-lock selection, descriptor
+   work, reader runtime, parser objects, bounded result transfer and overlapping
+   supervisor ownership before source lookup. Keep existing pressure,
+   headroom, swap, deadline and custody checks. The only permissible source
+   is `_select_pinned_lock` with the four reviewed pins. Recheck logical
+   membership and bind the selected `model.safetensors` row to publisher
+   size **988,097,824** and SHA-256
+   `fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe`.
+2. Use `_attest_shard_header` in the owned reader with the fixed **32,280**
+   byte header, recorded digest and **290** tensors. The shared nonblocking,
+   identity-checked owner hashes the entire file in 64 KiB leaves and checks
+   EOF; only then does it re-read the prefix and header via leaf verification
+   on that descriptor. Compare the independent header digest before parsing.
+   Check dtype/shape syntax, exact count and coverage without gaps, overlap
+   or trailing bytes. The payload passes through the bounded hash buffer
+   only: no tensor-range reads, decoding, spool, source builder, native
+   child, ingest or scan.
+3. Price the phases separately. The existing `LOCK_PRICE` covers exact-lock
+   read/hash and directory-entry ceilings. From `_header_attestation_bound`,
+   shard authentication and header checks reserve at most **15,083** positioned
+   calls, **988,359,969** requested bytes (including EOF and leaf re-reads),
+   **1,976,490,072** SHA-256 input bytes (whole file, leaf hashes and header),
+   and **964,992** bytes of bridge payload with zero append payload. These
+   conservative logical ceilings exclude interpreter, descriptor/control
+   objects, parsed rows, result buffering and OS work; charge those separately
+   under the existing aggregate policy. Do not fund a payload scratch file.
+4. Recheck lock membership/identity after the reader closes the descriptor.
+   Stage only sorted `(name, storage shape, dtype)` rows in a private bounded
+   result (64 KiB encoded cap; refuse overflow). No paths, offsets, payload,
+   raw header or manifest pin leave the reader. Use bounded owned-child result
+   capture; release the private metadata to reviewers only after verified
+   success, child/descriptor and scratch retirement, lease return and final
+   resource handoff. The public result is limited to aggregate evidence:
+   recorded identities, row count, priced work and monitored retirement.
+   Any refusal, cancellation or uncertain retirement withholds both outputs.
+
+Generated `test_header_attestation_*` controls cover mixed-dtype success,
+header-only reads after full authentication, independent publisher/header
+pin refusals, wrong extent/count, invalid coverage, mutation, truncation,
+replacement, cancellation and unconfirmed close. They exercise the descriptor
+primitive, not the future real supervisor or its resource bounds. A later
+review must join authenticated storage metadata to trusted semantic
+orientation (particularly square matrices), freeze the independently derived
+rotary map and canonical manifest, and bind native totals and the
+metadata-child peak to the exact executable. The attestation cannot issue
+the expected manifest, operate a quote child or qualify those later gates.
+
 The real private launcher still needs to join that reviewed packet and
 `_select_pinned_lock` to the metadata-only branch under the existing grants,
 lease and retirement checks. `supervise_generated_metadata` restricts model

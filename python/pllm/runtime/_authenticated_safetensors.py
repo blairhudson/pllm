@@ -1,8 +1,9 @@
 """Inactive single-shard import bridge for an independently admitted lock row."""
 
+import hashlib
 import os
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import checkpoint_shards, source_io
 from ._authenticated_source_file import (
@@ -53,17 +54,12 @@ def _import_bound(size, tensor_count, header_limit, *, metadata_only=False):
 
 
 @contextmanager
-def _verified_shard(shard_name, row, inventory, quote, *, file_limit, header_limit, cancelled):
+def _open_authenticated_shard(shard_name, row, quote, *, file_limit, cancelled):
     if (type(shard_name) is not str or not shard_name.endswith(".safetensors")
             or not 1 <= len(shard_name) <= 1024 or any(c in shard_name for c in "/\\\0")):
         raise ValueError("expected one admitted Safetensors shard")
     if type(file_limit) is not int or not 0 < file_limit <= source_io._DECODER_SOURCE_BYTES:
         raise ValueError("invalid authenticated shard byte limit")
-    if any(not 1 <= len(shape) <= 2 or dtype not in checkpoint_shards.FLOAT_DTYPES
-           for shape, dtype in inventory.values()):
-        raise ValueError("invalid native tensor shape or dtype")
-    # Freeze the small trusted mapping before any callback can run.
-    inventory = dict(inventory)
     needs = _requirements(row.size, _LEAF_BYTES)
     owner = _AuthenticatedSourceFile(
         row,
@@ -85,19 +81,7 @@ def _verified_shard(shard_name, row, inventory, quote, *, file_limit, header_lim
 
     try:
         owner.seal(cancelled=cancelled)
-        specs = checkpoint_shards.parse_shards(
-            [(shard_name, row.size)], file_size=int, read_range=read_metadata,
-            read_index=None,
-            parse_json=lambda raw, label, _: source_io._checkpoint_json(raw, label),
-            validate_shape=lambda name, shape: (
-                name in inventory and tuple(shape) == inventory[name][0]),
-            tensor_count=len(inventory), max_rank=2, header_limit=header_limit,
-            metadata_limit=header_limit, fail=ValueError,
-        )
-        if any(spec[2] != inventory[name][1] for name, spec in specs.items()):
-            raise ValueError("source tensor dtype differs from admitted inventory")
-        _check_cancel(cancelled)
-        yield owner, specs
+        yield owner, read_metadata
     finally:
         if not owner.close():
             raise RuntimeError("unconfirmed Safetensors descriptor retirement")
@@ -106,6 +90,65 @@ def _verified_shard(shard_name, row, inventory, quote, *, file_limit, header_lim
     # on the retained descriptor are the integrity authority.
     if source_io._stat_identity(os.lstat(row.path)) != row.identity:
         raise ValueError("source identity changed before import completion")
+
+
+def _parse_header(shard_name, size, read_metadata, parse_json, validate_shape, count, limit):
+    return checkpoint_shards.parse_shards(
+        [(shard_name, size)], file_size=int, read_range=read_metadata, read_index=None,
+        parse_json=parse_json, validate_shape=validate_shape, tensor_count=count,
+        max_rank=2, header_limit=limit, metadata_limit=limit, fail=ValueError,
+    )
+
+
+@contextmanager
+def _verified_shard(shard_name, row, inventory, quote, *, file_limit, header_limit, cancelled):
+    if any(not 1 <= len(shape) <= 2 or dtype not in checkpoint_shards.FLOAT_DTYPES
+           for shape, dtype in inventory.values()):
+        raise ValueError("invalid native tensor shape or dtype")
+    inventory = dict(inventory)
+    with _open_authenticated_shard(shard_name, row, quote, file_limit=file_limit,
+                                   cancelled=cancelled) as (owner, read_metadata):
+        specs = _parse_header(
+            shard_name, row.size, read_metadata,
+            lambda raw, label, _: source_io._checkpoint_json(raw, label),
+            lambda name, shape: name in inventory and tuple(shape) == inventory[name][0],
+            len(inventory), header_limit,
+        )
+        if any(spec[2] != inventory[name][1] for name, spec in specs.items()):
+            raise ValueError("source tensor dtype differs from admitted inventory")
+        _check_cancel(cancelled)
+        yield owner, specs
+
+
+def _header_attestation_bound(size, tensor_count, header_size):
+    quote = _import_bound(size, tensor_count, header_size, metadata_only=True)
+    if header_size + 8 >= size:
+        raise ValueError("invalid attestation shard extent")
+    return replace(quote, hash_input_bytes=quote.hash_input_bytes + header_size)
+
+
+def _attest_shard_header(shard_name, row, *, header_size, header_sha256, tensor_count,
+                         file_limit, cancelled=None):
+    """Return authenticated storage metadata for independent review, after close.
+
+    The enclosing supervised caller must bind the row to the reviewed publisher
+    lock, supply independent header pins, fund this phase before lookup and
+    withhold the result until process and resource retirement are confirmed.
+    """
+    if type(header_sha256) is not bytes or len(header_sha256) != 32:
+        raise ValueError("invalid attestation header digest")
+    quote = _header_attestation_bound(row.size, tensor_count, header_size)
+
+    def parse(raw, label, _limit):
+        if len(raw) != header_size or hashlib.sha256(raw).digest() != header_sha256:
+            raise ValueError("source header extent or SHA-256 differs from attestation pin")
+        return source_io._checkpoint_json(raw, label)
+
+    with _open_authenticated_shard(shard_name, row, quote, file_limit=file_limit,
+                                   cancelled=cancelled) as (_, read_metadata):
+        specs = _parse_header(shard_name, row.size, read_metadata, parse, lambda *_: True,
+                              tensor_count, header_size)
+    return tuple((name, specs[name][1], specs[name][2]) for name in sorted(specs))
 
 
 def _verify_shard_metadata(shard_name, row, inventory, *, file_limit, header_limit,

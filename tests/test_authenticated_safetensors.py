@@ -19,6 +19,8 @@ from pllm.runtime import benchmark_memory, checkpoint_shards, source_io
 from pllm.runtime import _authenticated_source_file as source
 from pllm.runtime._authenticated_safetensors import (
     _append_sealed_shard,
+    _attest_shard_header,
+    _header_attestation_bound,
     _import_bound,
     _verify_shard_metadata,
 )
@@ -140,6 +142,97 @@ def test_metadata_authentication_reads_no_tensor_ranges_and_retires(tmp_path, mo
         _verify_shard_metadata("weights.safetensors", replace(row, sha256=bytes(32)),
                                inventory, **limits)
     assert retired == [True, True, True]
+
+
+def _attestation_pins(path):
+    raw = path.read_bytes()
+    size = int.from_bytes(raw[:8], "little")
+    return dict(header_size=size, header_sha256=hashlib.sha256(raw[8:8 + size]).digest(),
+                tensor_count=2, file_limit=4 * LEAF)
+
+
+def test_header_attestation_only_returns_authenticated_storage_metadata(tmp_path, monkeypatch):
+    path, row, inventory = _fixture(tmp_path)
+    pins = _attestation_pins(path)
+    read = source._AuthenticatedSourceFile.read_verified
+    close = source._AuthenticatedSourceFile.close
+    accesses, retired = [], []
+
+    def header_only(owner, offset, count, **kwargs):
+        assert offset + count <= 8 + pins["header_size"]
+        accesses.append((owner, offset, count))
+        return read(owner, offset, count, **kwargs)
+
+    def track_close(owner):
+        retired.append((owner, close(owner)))
+        return retired[-1][1]
+
+    monkeypatch.setattr(source._AuthenticatedSourceFile, "read_verified", header_only)
+    monkeypatch.setattr(source._AuthenticatedSourceFile, "close", track_close)
+    result = _attest_shard_header("model.safetensors", row, **pins)
+    assert result == tuple((name, *inventory[name]) for name in sorted(inventory))
+    assert [offset for _, offset, _ in accesses] == [0, 8, 8 + LEAF]
+    assert retired == [(accesses[0][0], True)]
+    assert all(owner is retired[0][0] for owner, _, _ in accesses)
+    quote = _header_attestation_bound(row.size, 2, pins["header_size"])
+    metadata = _import_bound(row.size, 2, pins["header_size"], metadata_only=True)
+    assert quote == replace(metadata, hash_input_bytes=metadata.hash_input_bytes + pins["header_size"])
+    assert quote.range_calls == len(accesses) and quote.append_payload_peak_bytes == 0
+
+
+@pytest.mark.parametrize(("fault", "message"), [
+    ("publisher", "whole SHA-256 mismatch"),
+    ("header", "header extent or SHA-256"),
+    ("extent", "header exceeds its byte limit"),
+    ("cardinality", "source tensor cardinality differs"),
+    ("ranges", "overlapping or gapped tensor ranges"),
+    ("mutation", "leaf SHA-256 mismatch"),
+    ("truncation", "pinned source identity or size changed"),
+    ("replacement", "source identity changed before import completion"),
+    ("retirement", "unconfirmed Safetensors descriptor retirement"),
+    ("cancellation", "source operation cancelled"),
+])
+def test_header_attestation_withholds_result_on_fault(tmp_path, monkeypatch, fault, message):
+    path, row, _ = _fixture(tmp_path, gap=int(fault == "ranges"))
+    pins = _attestation_pins(path)
+    close = source._AuthenticatedSourceFile.close
+    retired = []
+
+    def track_close(owner):
+        retired.append(close(owner))
+        return retired[-1] and fault != "retirement"
+
+    monkeypatch.setattr(source._AuthenticatedSourceFile, "close", track_close)
+    if fault == "publisher":
+        row = replace(row, sha256=bytes(32))
+    elif fault == "header":
+        pins["header_sha256"] = bytes(32)
+    elif fault == "extent":
+        pins["header_size"] -= 1
+    elif fault == "cardinality":
+        pins["tensor_count"] += 1
+    elif fault in {"mutation", "truncation", "replacement"}:
+        seal = source._AuthenticatedSourceFile.seal
+
+        def mutate_after_seal(owner, **kwargs):
+            seal(owner, **kwargs)
+            if fault == "replacement":
+                path.rename(path.with_suffix(".old"))
+                path.write_bytes(b"replacement")
+            else:
+                with path.open("r+b") as writer:
+                    if fault == "mutation":
+                        writer.seek(8)
+                        writer.write(b" ")
+                    else:
+                        writer.truncate(row.size - 1)
+
+        monkeypatch.setattr(source._AuthenticatedSourceFile, "seal", mutate_after_seal)
+    elif fault == "cancellation":
+        pins["cancelled"] = lambda: bool(retired)
+    with pytest.raises((ValueError, RuntimeError), match=message):
+        _attest_shard_header("model.safetensors", row, **pins)
+    assert retired == [True]
 
 
 @pytest.fixture

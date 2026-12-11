@@ -15,6 +15,9 @@ from pllm.state import ReplicatedPrivatePrefix
 
 
 PIN = "f69322057253c4fb853c10e73da5d84111262e0fb1edba33933b9e5b8caf59fd"
+LOCK_PIN = "383f5ed6947ba56ceed6083a9503d6302f09559e1e57ee614409900b36084c29"
+REPO = "Qwen/Qwen2.5-0.5B-Instruct"
+REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
 
 
 def _digest(files):
@@ -34,6 +37,34 @@ def test_recorded_seven_file_pin_is_independently_recomputed():
     files = json.loads((Path(__file__).parent / "fixtures/qwen25_checkpoint_files.json").read_text())
     assert len(files) == 7
     assert _digest(files) == PIN
+
+
+def test_recorded_exact_revision_lock_matches_loader_contract(monkeypatch):
+    from pllm import model_loader
+
+    files = json.loads((Path(__file__).parent / "fixtures/qwen25_checkpoint_files.json").read_text())
+    rows = {row["path"]: row for row in files}
+    assert len(rows) == len(files) == 7 and list(rows) == sorted(rows)
+    assert rows["config.json"]["sha256"] == "18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45"
+    assert rows["tokenizer.json"]["sha256"] == "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
+    assert rows["model.safetensors"] == {
+        "path": "model.safetensors", "size": 988097824,
+        "sha256": "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe",
+    }
+    lock = {
+        "schema": "pllm.model_source_lock.v1", "kind": "huggingface", "repo_id": REPO,
+        "revision": REVISION, "commit": REVISION, "files": files, "checkpoint_digest": _digest(files),
+    }
+    encoded = json.dumps(lock, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    assert hashlib.sha256(b"pllm.model_source_lock.v1\0" + encoded).hexdigest() == LOCK_PIN
+    model = Model.hf(REPO, revision=REVISION, local_files_only=True)
+    with monkeypatch.context() as guarded:
+        _forbid_source_io(guarded)
+        actual = model_loader._lock_rows(
+            None, model, {}, rows, REVISION, sorted(rows), str,
+            lambda _, name: (rows[name]["size"], rows[name]["sha256"]), None, None,
+        )
+    assert actual == (PIN, LOCK_PIN, lock)
 
 
 @pytest.mark.parametrize("pin", ["", "a" * 63, "a" * 65, "A" * 64, "g" * 64, 123, True, b"a" * 64])
