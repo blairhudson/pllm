@@ -30,6 +30,21 @@ fn producer<'w>(
     ProjectionResidualDealer<C, 4>,
     [ProjectionResidualRole<'w, C, 4>; 2],
 ) {
+    producer_at_source(position, [6; 32], budget, weights, skip, right_ready)
+}
+
+pub(in super::super) fn producer_at_source<'w>(
+    position: Position,
+    checkpoint: [u8; 32],
+    budget: &OwnedBudget,
+    weights: &'w [u64; WIDTH],
+    skip: &[i64; WIDTH],
+    right_ready: bool,
+) -> (
+    GeneratedTiledProjectionResidualPin,
+    ProjectionResidualDealer<C, 4>,
+    [ProjectionResidualRole<'w, C, 4>; 2],
+) {
     let (mut dealer, pin, inputs, [(x0, skip0), (x1, skip1)]) =
         roots(position, checkpoint, budget, weights, skip, -7);
     let (pending, [mut left, mut right]) = generated_tiled_projection_residual(
@@ -62,21 +77,6 @@ fn roots(
     GeneratedTiledProjectionResidualPin,
     range_gate::Inputs<C>,
     [RoleInputs; 2],
-) {
-    producer_at_source(position, [6; 32], budget, weights, skip, right_ready)
-}
-
-pub(in super::super) fn producer_at_source<'w>(
-    position: Position,
-    checkpoint: [u8; 32],
-    budget: &OwnedBudget,
-    weights: &'w [u64; WIDTH],
-    skip: &[i64; WIDTH],
-    right_ready: bool,
-) -> (
-    GeneratedTiledProjectionResidualPin,
-    ProjectionResidualDealer<C, 4>,
-    [ProjectionResidualRole<'w, C, 4>; 2],
 ) {
     let source = SourceIdentity::new(checkpoint, [7; 32], approved_implementation());
     let mut dealer =
@@ -161,6 +161,8 @@ fn generated_rmsnorm_range_gate_binds_inputs_before_issuance() {
     };
     let weights = o.map(|code| code as u64 & mask(50));
     let down = down.map(|code| code as u64 & mask(N));
+    let mut skip = [0; WIDTH];
+    skip[..2].copy_from_slice(&[3, -2]);
 
     for fault in [
         "valid",
@@ -184,7 +186,7 @@ fn generated_rmsnorm_range_gate_binds_inputs_before_issuance() {
             weights.swap(0, 1);
         }
         let (mut dealer, mut o, mut inputs, role_inputs) =
-            roots(position, source, &typed, &weights, &[0; WIDTH], context_min);
+            roots(position, source, &typed, &weights, &skip, context_min);
         let (expected, _) = pin
             .bind(position, &o, &dealer, &inputs.context, &inputs.skip)
             .unwrap();
@@ -217,7 +219,15 @@ fn generated_rmsnorm_range_gate_binds_inputs_before_issuance() {
                 inputs.context = replacement;
             }
             "bounds" => actual.gate_up = [2, 1],
-            "range" | "valid" | "o-order" => (),
+            "range" => {
+                // O+skip alone fits, so the existing typed O preflight cannot
+                // account for this refusal. The down envelope crosses the limit.
+                let o_min = context_min * 32767 - 4 * 4096;
+                let down_min = -(31 + 2) * 4096;
+                assert!(o_min >= -(1 << 31));
+                assert!(o_min + down_min < -(1 << 31));
+            }
+            "valid" | "o-order" => (),
             _ => unreachable!(),
         }
         let before = issuance_count(&dealer);
@@ -234,15 +244,16 @@ fn generated_rmsnorm_range_gate_binds_inputs_before_issuance() {
         );
         if fault == "valid" {
             let (mut request, [mut left, mut right]) = result.unwrap();
+            assert_eq!(issuance_count(&dealer), before + 4);
             let [(x0, s0), (x1, s1)] = role_inputs;
             left.evaluate_tiles(x0, s0, &mut || false).unwrap();
             right.evaluate_tiles(x1, s1, &mut || false).unwrap();
             let energy = request.execute([left, right]).unwrap();
-            // The fixture runs O+skip only: (-7*32767)//4096=-56; (-7*-17)//4096=0.
+            // The fixture runs O+skip only, with signed floors -56 + 3 and 0 - 2.
             for evaluator in &energy.evaluators {
                 assert_eq!(
                     evaluator.word.wrapping_sub(*energy.dealer.mask) & (RING - 1),
-                    GENERATED_ENERGY_GUARD + 56 * 56
+                    GENERATED_ENERGY_GUARD + 53 * 53 + 2 * 2
                 );
             }
         } else {
