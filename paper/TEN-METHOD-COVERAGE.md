@@ -3408,7 +3408,7 @@ swapouts (92,303,281 pages) were unchanged through handoff and
 Checkout and staging were absent after cleanup, processes retired, and
 the slot was released. This establishes pinned CPU evidence only.
 
-**Independent K+V selection attestation (execution held).** Source
+**Independent K+V selection attestation.** Source
 `b9bb0b1225ff5b7076d86c76cff4ca921878bcfb` independently serializes the
 ordered raw BF16 transcript with little-endian `int.to_bytes`, after
 publisher authentication and inventory validation. It reads the metadata
@@ -3497,6 +3497,56 @@ future invocation retains the clean-checkout gate. Independent review
 is requested for the serializer, launcher, workload quote and publication
 gates.
 
+**Independent attestation result.** One offline invocation from clean
+`b9bb0b12` with `b7254a2c` passed the hash/origin and standalone binding
+gates, authenticated the publisher config and 988,097,824 B shard, and
+published the aggregate after source retirement. It read 32,288 B of
+metadata and 470,016 B of selected BF16 (28,672 B maximum tensor read)
+and retained zero FP32 array bytes. A separate process then read only
+the two published reports:
+
+| Report | SHA-256 |
+| --- | --- |
+| [CPU diagnostic](../target/bumblebee-clear-kv-live.MJZ7m9bI/report.json) | `8864734bedce3155fdb1cee88f0ab8b0feb27fbfc2b9d13c79ba97486a518fd2` |
+| [Independent attestation](../target/bumblebee-kv-attest-live.hFMX2rjH/attestation.json) | `300ca5cafba4e259dab08f11a7488aa6e360edd92d8635ae635e76370060d980` |
+
+The [comparison](../target/bumblebee-kv-attest-live.hFMX2rjH/comparison.json)
+recorded `match: true`: both selections are exactly
+`4ca4e34c16da5d175781d4bd8bab1af4dae14ff6f9dcef0da90d091142b5d455`.
+This is adoption evidence; no pin was installed or passed to a protected run.
+
+Wall time was 1.14 s. Preflight disk had 50,788,780 KiB free; launch
+headroom was 11,626,741,760 B, serialized minimum was 11,464,589,312 B,
+and sampled peak owned RSS was 71,581,696 B. Pressure was normal and
+swap-used (2,285,699,072 B) and cumulative swapouts (92,303,281 pages)
+were unchanged through handoff and post-cleanup. The outer zsh EXIT
+trap failed on the read-only `status` variable after comparison. Cleanup
+was executed separately without rerunning: the detached checkout was
+removed, no private staging or validation process remained, and
+[post-cleanup](../target/bumblebee-kv-attest-live.hFMX2rjH/post-cleanup.json)
+showed 11,165,270,016 B available. See the original
+[trap error](../target/bumblebee-kv-attest-live.hFMX2rjH/cleanup.log) and
+[verified cleanup](../target/bumblebee-kv-attest-live.hFMX2rjH/cleanup-complete.log);
+the exclusive window was released.
+
+For a supervising shell, pass the original exit code into cleanup.
+`cleanup_owned` must perform and check owned-path removal, staging/process
+checks and post-cleanup telemetry, returning nonzero on any failure:
+
+```sh
+finish() {
+  trap - EXIT
+  command_rc=$1
+  cleanup_rc=0
+  cleanup_owned || cleanup_rc=$?
+  if [ "$command_rc" -ne 0 ]; then
+    exit "$command_rc"
+  fi
+  exit "$cleanup_rc"
+}
+trap 'finish "$?"' EXIT
+```
+
 **Pinned protected K+V packet definition (execution held).** Source
 `fe8425dfe93da33a2d8e20db83ca059f4fad8857` defines two opt-in cases,
 fault first, with `PLLM_TEST_BUMBLEBEE_PINNED_RADIX_KV=1`:
@@ -3534,22 +3584,139 @@ fault evidence is eligible only after clean monitored retirement and
 handoff. Retain the distinct `pinned_radix_kv` JUnit properties and the
 success `generated-v.json` before scratch cleanup.
 
-For a future separately authorized invocation, start from the reviewed
-generated K/V launcher (`d9e9803c`, above) in a clean detached checkout
-at `fe8425df`. Use the same isolated `a7574dec` interpreter and
-TenSEAL-only staging with its six existing hash/origin gates. Keep the
-verified `shared_attention.py` binding (SHA-256
-`206598ae6e74e7502426fdd1a0a8f2389c9d573f43b044013980851d8dcb4fdf`,
-`SharedKVCache.append(independent_units=...)`); also bind only the
-stdlib-only `pllm.runtime.checked_file` using the corrected CPU launcher's
-hash/source checks (SHA-256
-`d4cd5280b31eb657b8cf3cd7637866696049bca7172fdcf542ce007ffd79dc8f`).
-Verify the three installed reader dependencies and installed `source_io`
-using the four hashes in the CPU launcher. Verify both overlay origins
-and symbols, keep checkout package paths off `sys.path`, and run a
-separate binding-only gate with cache and pin unset before the real
-branch. The combined pinned launcher and its binding-only run remain
-subject to independent review.
+**Frozen combined launcher.** Apply the edits below to the generated K/V
+shell block at `d9e9803c`, retaining its exact interpreter, TenSEAL-only
+staging, six hash/origin gates and `shared_attention` overlay. Use clean
+detached source `fe8425dfe93da33a2d8e20db83ca059f4fad8857` in the checkout
+gate; no wrapper or argument takes a candidate report.
+
+1. Replace the `ARM` dispatch and `SELECTOR` with:
+
+   ```sh
+   SELECTOR=tests/test_qwen_bumblebee_trained_key.py::test_live_pinned_radix_kv
+   set -- "$SELECTOR[late-v]" "$SELECTOR[projection]"
+   ```
+
+   Keep `RUN` and its disk check. Wrap the two existing `SCRATCH`/`JUNIT`
+   absence checks in `if [ "${BINDING_ONLY:-1}" = 0 ]; then ...; fi`.
+   Use separate fresh `RUN` directories for binding and execution.
+   Change `PLLM_TEST_BUMBLEBEE_RADIX_KV=1` to
+   `PLLM_TEST_BUMBLEBEE_PINNED_RADIX_KV=1`; keep `-x` and the exact
+   selectors as shown. Use `finish` above for staging cleanup with
+   `cleanup_owned() { rm -r "$STAGING"; }`.
+2. After `source = Path.cwd()` add
+   `assert not any(Path(p).resolve().is_relative_to(source / "python") for p in sys.path)`.
+   Include `clear_kv` in the existing benchmark origin list and
+   require each origin to equal `benchmarks / f"qwen_bumblebee_{name}.py"`.
+   Require the dedicated test origin to equal
+   `source / "tests/test_qwen_bumblebee_trained_key.py"`.
+3. After `attention_code = compile(...)`, add these hash/origin gates
+   for the retained reader and its sole source overlay:
+
+   ```python
+   for name, path, digest, parents in (
+       ("pllm._json_census", site / "pllm/_json_census.py",
+        "446d2f470069bd74a97a3ece6fc9fec90ace0b77b479409b447de081c37980ff", [str(pllm.parent)]),
+       ("pllm.runtime.bundle_storage", site / "pllm/runtime/bundle_storage.py",
+        "558171d069b9b2c76153adbef4a9d0ce31bc2e670bf865bae9e544bacb4f2455", installed),
+       ("pllm.runtime.checkpoint_shards", site / "pllm/runtime/checkpoint_shards.py",
+        "3e16702ec44fdd29ffc87fc951f2a4a0ad7cf323c67ac4add42de0ae0e6cae0f", installed),
+       ("pllm.runtime.source_io", site / "pllm/runtime/source_io.py",
+        "c0b7103f4d17df9dbe8e0f088493662ec9d294f6c46ddb0eb640125e26506eab", installed),
+   ):
+       assert origin(name, site, parents) == path
+       pin(path, digest)
+   checked = source / "python/pllm/runtime/checked_file.py"
+   assert origin("pllm.runtime.checked_file", source, [str(checked.parent)]) == checked
+   assert PathFinder.find_spec("checked_file", installed) is None
+   checked_code = compile(pin(checked, "d4cd5280b31eb657b8cf3cd7637866696049bca7172fdcf542ce007ffd79dc8f"),
+                          str(checked), "exec")
+   ```
+
+4. Immediately after `if binding_only == "1":` assert the external pin
+   and cache variables below are absent. This branch checks code
+   bindings only: no PLLM, TenSEAL, pytest, checkpoint or report access.
+   At the start of the real `else` branch add this gate and overlay:
+
+   ```python
+   import re, stat
+   external_pin = os.environ["PLLM_BUMBLEBEE_PINNED_KV_SHA256"]
+   assert re.fullmatch(r"[0-9a-f]{64}", external_pin)
+   cache = Path(os.environ["PLLM_BUMBLEBEE_PINNED_KV_CACHE"])
+   assert cache.is_absolute() and ".." not in cache.parts
+   runtime_package = importlib.import_module("pllm.runtime")
+   assert Path(runtime_package.__file__).resolve() == runtime
+   name = "pllm.runtime.checked_file"
+   assert name not in sys.modules and not hasattr(runtime_package, "checked_file")
+   spec = importlib.util.spec_from_file_location(name, checked)
+   reader = importlib.util.module_from_spec(spec)
+   sys.modules[name] = reader
+   exec(checked_code, reader.__dict__)
+   runtime_package.checked_file = reader
+   opener = reader._open_checked_regular
+   assert Path(reader.__spec__.origin) == Path(opener.__code__.co_filename) == checked
+   assert opener.__globals__ is reader.__dict__ and reader._stat_identity.__globals__ is reader.__dict__
+   assert reader.os is os and reader.stat is stat
+   assert hasattr(os, "O_NONBLOCK") and hasattr(os, "O_NOFOLLOW")
+   ```
+
+   In the binding-only branch use
+   `assert not {"PLLM_BUMBLEBEE_PINNED_KV_SHA256", "PLLM_BUMBLEBEE_PINNED_KV_CACHE", "CACHE", "REPORT"} & os.environ.keys()`.
+   Change the real branch headroom assertion to `4_325_568_968`.
+   Supply the externally adopted pin and cache root only in the real
+   branch of a separately authorized invocation.
+
+After successful pytest exit, check both distinct aggregates using
+`"$PYTHON" -B -I - "$JUNIT" "$SCRATCH" <<'PY'` with the body below and
+closing `PY`. Do this before retiring scratch; save its success JSON
+under `RUN` without replacement:
+
+```python
+import json, sys, xml.etree.ElementTree as ET
+from pathlib import Path
+cases = ET.parse(sys.argv[1]).findall(".//testcase")
+assert [case.attrib["name"] for case in cases] == [
+    "test_live_pinned_radix_kv[late-v]", "test_live_pinned_radix_kv[projection]",
+]
+reports = []
+for case in cases:
+    assert not any(case.find(tag) is not None for tag in ("failure", "error", "skipped"))
+    prop, = [item for item in case.findall("properties/property") if item.get("name") == "pinned_radix_kv"]
+    report = json.loads(prop.attrib["value"])
+    assert report["framed_bfv_bytes"] == 16_571_072 and report["inner_lift_bytes"] == 9_374_720
+    assert len(report["reply_noise_bits"]) == 40 and min(report["reply_noise_bits"]) > 0
+    assert report["lift_pairs_spent"] == 5120 and report["lift_addresses_cancelled"] == 0
+    reports.append(report)
+fault, success = reports
+assert fault["retained_kv_rows_per_role"] == 4 and fault["final_v_floor_cancelled"]
+assert fault["signed_floors"] == 9 and fault["terminal_openings"] == 0 and "signed_v_codes" not in fault
+assert success["signed_floors"] == 10 and success["terminal_openings"] == 1
+assert success["signed_v_codes"] == 640
+assert 0 <= success["nrmse"] <= 0.01 and 0 <= success["max_error_over_reference_rms"] <= 0.05
+assert success["complete"]
+for scope in (fault["resource_observation"], success["resource_policy"]):
+    assert scope["first_failure"] is None and not scope["cleanup_errors"]
+    assert scope["maximum_swap_used_growth_bytes"] == scope["maximum_swapout_growth_bytes"] == 0
+    assert scope["minimum_available_bytes"] >= 2**31 and scope["sampled_peak_aggregate_rss_bytes"] <= 8 * 2**30
+    assert scope["last_observation"]["pressure"] == "normal"
+    assert scope["launch_available_bytes"] == 4_325_568_968
+scratch = Path(sys.argv[2])
+assert not list(scratch.rglob(".generated-v.json-*"))
+report, = scratch.rglob("generated-v.json")
+assert not report.is_symlink() and json.loads(report.read_text()) == success
+with Path(sys.argv[1]).with_name("generated-v.json").open("xb") as retained:
+    retained.write(report.read_bytes())
+```
+
+The assembled [launcher](../target/bumblebee-pinned-kv-binding.0l6gb8nH/launcher.sh)
+has SHA-256 `8775ddb6744cd4af663a7b784e820e100538024fe393ef2365ee3c7e2b77579f`.
+Its shell syntax and [standalone binding gate](../target/bumblebee-pinned-kv-binding.0l6gb8nH/binding-final.log)
+passed in the exact clean checkout with cache, report and pin unset; all
+11 hashes matched. The temporary checkout and TenSEAL staging were
+removed. The aggregate checker accepted two adapted generated JUnit
+fixtures and rejected a preexisting destination and an omitted arm.
+No new pytest process was needed in the FuseFSS window. Pin adoption
+and protected execution authorization remain separate.
 
 Replace the generated launch floor with **4,325,568,968 B**, retaining
 the **2 GiB** ongoing reserve, **8 GiB** sampled owned aggregate RSS cap,
