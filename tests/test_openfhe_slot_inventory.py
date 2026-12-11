@@ -56,19 +56,20 @@ def test_inaccessible_identity():
         check(exe=None)
 
 
-def terminal_check(*, replace=None, changed=None, extra=None, inaccessible=False, own=()):
+def terminal_check(*, replace=None, changed=None, extra=None, inaccessible=None, own=()):
     rows = {33: Row(501, 32, "ttys000", "-zsh"), 32: Row(0, 31, "ttys000", "login"),
             31: Row(501, 1, "??", "/System/Applicat")}
     rows.update(extra or {})
     identities = {33: Identity(9, 501, 32, "ttys000", "/bin/zsh", ("-zsh",)),
                   32: Identity(8, 0, 31, "ttys000", "/usr/bin/login", ()),
-                  31: Identity(7, 501, 1, "??", TERMINAL, ())}
+                  31: Identity(7, 501, 1, "??", TERMINAL, ()),
+                  34: Identity(9.5, 501, 33, "ttys000", "/usr/bin/caffeinate", ("caffeinate", "-d"))}
     seen = set()
 
     def read(pid, *, need_args):
-        if pid == 32 and (need_args or inaccessible):
+        if pid == inaccessible or (pid == 32 and need_args):
             raise psutil.AccessDenied(pid)
-        assert need_args == (pid == 33)
+        assert need_args == (pid in (33, 34))
         fields = (changed if pid in seen else replace) or {}
         seen.add(pid)
         return identities[pid]._replace(**fields.get(pid, {}))
@@ -104,7 +105,7 @@ def test_terminal_app_torn_ancestry(changed):
 
 def test_terminal_app_inaccessible_login():
     with pytest.raises(psutil.AccessDenied):
-        terminal_check(inaccessible=True)
+        terminal_check(inaccessible=32)
 
 
 @pytest.mark.parametrize("parent", [32, 33])
@@ -113,3 +114,33 @@ def test_terminal_app_sibling_or_nested_contender(parent, own):
     with pytest.raises(ValueError, match="unexpected Terminal login or shell child"):
         terminal_check(extra={34: Row(501, parent, "ttys000", "unknown"),
                               35: Row(501, 34, "ttys000", "/usr/bin/make")}, own=own)
+
+
+LEAF = {34: Row(501, 33, "ttys000", "caffeinate")}
+
+
+def test_exact_display_assertion_leaf():
+    terminal_check(extra=LEAF)
+
+
+@pytest.mark.parametrize("fields", [
+    {"args": ("caffeinate", "-d", "make")}, {"args": ("caffeinate", "-i")},
+    {"exe": "/other/caffeinate"}, {"birth": 8}, {"birth": 11},
+    {"uid": 502}, {"tty": "ttys001"}, {"parent": 31},
+])
+def test_unverified_display_assertion_refused(fields):
+    with pytest.raises(ValueError, match="unclassified launcher"):
+        terminal_check(extra=LEAF, replace={34: fields})
+
+
+def test_display_assertion_required_metadata():
+    with pytest.raises(psutil.AccessDenied):
+        terminal_check(extra=LEAF, inaccessible=34)
+    with pytest.raises(ValueError, match="unclassified launcher"):
+        terminal_check(extra=LEAF, changed={34: {"birth": 9.6}})
+
+
+@pytest.mark.parametrize("parent", [32, 33, 34])
+def test_display_assertion_extra_branch_refused(parent):
+    with pytest.raises(ValueError, match="unexpected Terminal login or shell child"):
+        terminal_check(extra={**LEAF, 35: Row(501, parent, "ttys000", "unknown")}, own=(35,))

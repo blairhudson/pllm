@@ -50,24 +50,32 @@ def terminal_chain(rows, pid, uid, snapshot_start, identity):
         return False
     # Any descendant requires a first child. Use all snapshot rows, including
     # own/otherwise exempt launchers, before accepting this shell.
-    if any(row.parent == pid or (row.parent == shell.parent and child != pid)
-           for child, row in rows.items()):
+    children = [child for child, row in rows.items() if row.parent == pid]
+    if (any(row.parent == shell.parent and child != pid for child, row in rows.items())
+            or len(children) > 1 or any(row.parent in children for row in rows.values())):
         raise ValueError(f"unexpected Terminal login or shell child at shell {pid}")
-    pids = (pid, shell.parent, login.parent)
-    chain = tuple(identity(p, need_args=p == pid) for p in pids)
+    pids = (pid, shell.parent, login.parent, *children)
+    argv_required = {pid, *children}
+    chain = tuple(identity(p, need_args=p in argv_required) for p in pids)
     for p, observed in zip(pids, chain):
         row = rows[p]
         if (observed.uid, observed.parent, observed.tty) != (row.uid, row.parent, row.tty):
             return False
-    zsh, auth, app = chain
+    zsh, auth, app, *leaves = chain
     if not (0 < app.birth <= auth.birth <= zsh.birth <= snapshot_start
             and (zsh.exe, zsh.args) == ("/bin/zsh", ("-zsh",))
             and auth.exe == "/usr/bin/login"
             and app.exe == TERMINAL and app.tty == "??"):
         return False
+    if leaves:
+        leaf = leaves[0]
+        if not (zsh.birth <= leaf.birth <= snapshot_start
+                and (leaf.uid, leaf.tty) == (uid, shell.tty)
+                and (leaf.exe, leaf.args) == ("/usr/bin/caffeinate", ("caffeinate", "-d"))):
+            return False
     # Re-read in reverse order; PID reuse, exec or reparenting during
     # the chain read cannot be accepted as corroborating evidence.
-    return all(identity(p, need_args=p == pid) == old
+    return all(identity(p, need_args=p in argv_required) == old
                for p, old in reversed(list(zip(pids, chain))))
 
 
@@ -91,12 +99,10 @@ def inspect(rows, own, uid, argv, executable, login_args, *, snapshot_start, ide
                     and parent.comm in {"login", "/usr/bin/login"}):
                 app = rows.get(parent.parent)
                 if app and app.uid == uid and app.parent == 1 and executable(parent.parent) == TERMINAL:
-                    accepted = args == ["-zsh"] and terminal_chain(
-                        rows, pid, uid, snapshot_start, identity)
-                else:
-                    accepted = (parent.comm == "/usr/bin/login" and executable(pid) == "/bin/zsh"
-                                and login_args(row.parent).endswith(" orca-tcc-login /bin/zsh /bin/zsh -l"))
-                if accepted:
+                    if args == ["-zsh"] and terminal_chain(rows, pid, uid, snapshot_start, identity):
+                        continue  # terminal_chain checked every branch of this subtree.
+                elif (parent.comm == "/usr/bin/login" and executable(pid) == "/bin/zsh"
+                      and login_args(row.parent).endswith(" orca-tcc-login /bin/zsh /bin/zsh -l")):
                     shells.add(pid)
                     continue
         if row.uid == uid and (

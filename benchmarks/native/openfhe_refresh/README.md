@@ -578,7 +578,10 @@ have no tty and have parent PID 1. Recheck all three identities, including
 birth times and parent links, against the inventory; ambiguous or inaccessible
 required identity refuses. Run from outside the target Terminal ancestry.
 In the full inventory the shell must be the login's sole direct child, and
-the shell must have no children, precluding nested workloads in that snapshot.
+the shell must have no children except an optional sole `/usr/bin/caffeinate`
+leaf with exact argv `["caffeinate", "-d"]`, the shell's UID and tty, and
+stable identity and parent link. The leaf cannot have children. `caffeinate(8)`
+documents `-d` as a display-sleep assertion; no utility operand is accepted.
 These checks apply even to otherwise exempt processes. The ordinary-user
 preflight at `9e356f21` failed to read the root login's argv before resource
 admission. This census does not require or attest those argument boundaries.
