@@ -2,9 +2,11 @@
 
 import argparse
 import os
+import pwd
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import NamedTuple
 
@@ -18,7 +20,54 @@ class Row(NamedTuple):
     comm: str
 
 
-def inspect(rows, own, uid, argv, executable, login_args):
+TERMINAL = "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"
+
+
+class Identity(NamedTuple):
+    birth: float
+    uid: int
+    parent: int
+    tty: str
+    exe: str
+    args: tuple
+
+
+def live_identity(pid, *, need_args):
+    proc = psutil.Process(pid)
+    tty = proc.terminal()
+    result = Identity(proc.create_time(), proc.uids().real, proc.ppid(),
+                      Path(tty).name if tty else "??", proc.exe(),
+                      tuple(proc.cmdline()) if need_args else ())
+    if not proc.is_running():
+        raise ValueError(f"changed process identity {pid}")
+    return result
+
+
+def terminal_chain(rows, pid, uid, owner, snapshot_start, identity):
+    shell = rows[pid]
+    login = rows[shell.parent]
+    terminal = rows.get(login.parent)
+    if not terminal or terminal.uid != uid or terminal.parent != 1:
+        return False
+    pids = (pid, shell.parent, login.parent)
+    chain = tuple(identity(p, need_args=p != login.parent) for p in pids)
+    for p, observed in zip(pids, chain):
+        row = rows[p]
+        if (observed.uid, observed.parent, observed.tty) != (row.uid, row.parent, row.tty):
+            return False
+    zsh, auth, app = chain
+    if not (0 < app.birth <= auth.birth <= zsh.birth <= snapshot_start
+            and (zsh.exe, zsh.args) == ("/bin/zsh", ("-zsh",))
+            and (auth.exe, auth.args) == ("/usr/bin/login", ("login", "-pf", owner))
+            and app.exe == TERMINAL and app.tty == "??"):
+        return False
+    # Re-read in reverse order; PID reuse, exec or reparenting during
+    # the chain read cannot be accepted as corroborating evidence.
+    return all(identity(p, need_args=p != login.parent) == old
+               for p, old in reversed(list(zip(pids, chain))))
+
+
+def inspect(rows, own, uid, argv, executable, login_args, *, owner, snapshot_start, identity):
     """Review every PID; accepting a login never exempts its descendants."""
     shells = set()
     for pid, row in rows.items():
@@ -35,10 +84,13 @@ def inspect(rows, own, uid, argv, executable, login_args):
             parent = rows.get(row.parent)
             if (row.uid == uid and row.tty not in {"?", "??", "-"} and parent
                     and parent.tty == row.tty and parent.uid == 0
-                    and parent.comm == "/usr/bin/login" and executable(pid) == "/bin/zsh"
-                    and login_args(row.parent).endswith(" orca-tcc-login /bin/zsh /bin/zsh -l")):
-                shells.add(pid)
-                continue
+                    and parent.comm in {"login", "/usr/bin/login"}):
+                orca = (parent.comm == "/usr/bin/login" and executable(pid) == "/bin/zsh"
+                        and login_args(row.parent).endswith(" orca-tcc-login /bin/zsh /bin/zsh -l"))
+                if orca or (args == ["-zsh"] and terminal_chain(
+                        rows, pid, uid, owner, snapshot_start, identity)):
+                    shells.add(pid)
+                    continue
         if row.uid == uid and (
             args == ["python3", "-u", "-m", "http.server", "8346", "--bind", "127.0.0.1"]
             or args == ["/bin/bash", "/Users/blairhudson/Library/Application Support/AWDL-JIT/geforcenow/watcher.sh"]
@@ -70,6 +122,7 @@ def main():
     own = {os.getpid(), *(p.pid for p in psutil.Process().parents())}
     rows = {}
     # The snapshot's own ps child exits after writing the table.
+    snapshot_start = time.time()
     with subprocess.Popen(["/bin/ps", "-axo", "pid=,uid=,ppid=,tty=,comm="],
                           stdout=subprocess.PIPE, text=True) as ps:
         output, _ = ps.communicate()
@@ -82,7 +135,9 @@ def main():
     inspect(rows, own, os.getuid(), lambda pid: psutil.Process(pid).cmdline(),
             lambda pid: psutil.Process(pid).exe(),
             lambda pid: subprocess.check_output(
-                ["/bin/ps", "-ww", "-p", str(pid), "-o", "args="], text=True).strip())
+                ["/bin/ps", "-ww", "-p", str(pid), "-o", "args="], text=True).strip(),
+            owner=pwd.getpwuid(os.getuid()).pw_name, snapshot_start=snapshot_start,
+            identity=live_identity)
     sample = host_snapshot()
     disk = shutil.disk_usage(".").free
     print({k: sample[k] for k in ("available_estimate_bytes", "pressure",

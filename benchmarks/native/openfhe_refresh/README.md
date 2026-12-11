@@ -570,7 +570,17 @@ the **start of this quiet window**, unchanged across stages:
 This replaces the retained `slot-inspect-9f4.py` and the additional inline
 argv filter. It accepts `[-zsh]` and `[-/bin/zsh, -l]` only with the local
 UID, resolved `/bin/zsh`, a controlling tty shared with the observed root
-`/usr/bin/login` parent and its Orca login wrapper. Independently examine
+`/usr/bin/login` parent and its Orca login wrapper. A separate Terminal.app
+case accepts only `[-zsh]`: the root login must have the exact argument
+vector `["login", "-pf", <local account>]`, and its same-user parent must
+resolve to `/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal`,
+have no tty and have parent PID 1. Recheck all three identities, including
+birth times and parent links, against the inventory; ambiguous or inaccessible
+identity refuses (flattened `ps args` cannot prove argument boundaries).
+The retained inspection identified this Terminal.app chain after the subsequent
+refusal; no historical shell, login or Terminal PID grants admission. The
+retained Orca wrapper, loopback HTTP server and watcher are already covered;
+the observed BumbleBee pytest launcher remains a contender. Independently examine
 descendants; an unfamiliar descendant, a contender or unavailable identity
 refuses. The stopped preflight retained `[-zsh]` but did not bind that PID's
 parent, executable or tty; its historical identity remains unknown.
