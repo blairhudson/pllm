@@ -195,8 +195,46 @@ def test_box_certificate_checks_same_prepared_producer_and_bound():
         )
     with pytest.raises(ValueError, match="weights differ from commitment"):
         proof.certify_selected_owner(owner, pins, public_producer=replace(
-            prepared, query_weights=replace(prepared.query_weights, values=prepared.query_weights.values + 1),
+            prepared, query_weights=replace(prepared.query_weights, values=-prepared.query_weights.values),
         ))
+
+
+@pytest.mark.parametrize("role,channels", [("Q", 896), ("K", 128)])
+def test_box_certificate_refuses_same_byte_signed_view_in_certify_and_verify(role, channels):
+    pins = proof.SelectionPins(*(str(n) * 64 for n in range(1, 5)))
+    rows, gamma, k, v, q = generated.fixture()
+    prepared = resident._prepare(rows, gamma, (k, v, q), b"s" * 32, b"r" * 32, pins=pins.ordered())
+    owner = prepared.composition
+    cert = proof.certify_selected_owner(owner, pins, public_producer=prepared)
+    weights = prepared.query_weights if role == "Q" else prepared.keys[0]
+    assert weights.values.dtype == np.int32 and weights.values.shape == (channels, 896)
+    alias = weights.values.view(np.int8)
+    assert alias.shape == (channels, 3584) and alias.tobytes() == weights.values.tobytes()
+    alias_weights = replace(weights, values=alias)
+    tampered = (replace(prepared, query_weights=alias_weights) if role == "Q" else
+                replace(prepared, keys=(alias_weights, *prepared.keys[1:])))
+    with pytest.raises(ValueError, match="canonical signed radix weight words"):
+        proof.certify_selected_owner(owner, pins, public_producer=tampered)
+    with pytest.raises(ValueError, match="canonical signed radix weight words"):
+        proof.check_selected_owner(cert, owner, pins, public_producer=tampered)
+
+
+def test_box_proof_checks_weight_layout_and_quantization_before_digest():
+    rows, gamma, k, v, q = generated.fixture()
+    prepared = resident.prepare_generated(rows, gamma, k, v, q, session=b"s" * 32, request=b"r" * 32)
+    owner = prepared.composition
+    weights, bias = prepared.query_weights, prepared.query_bias
+    for values in (weights.values.view(np.uint32), weights.values.reshape(448, 1792),
+                   np.asfortranarray(weights.values)):
+        assert values.tobytes() == weights.values.tobytes()
+        with pytest.raises(ValueError, match="canonical signed radix weight words"):
+            proof.floor_box_intervals(owner.projection, replace(weights, values=values), bias)
+    with pytest.raises(ValueError, match="canonical signed radix weight words"):
+        proof.floor_box_intervals(owner.projection, replace(weights, scales=weights.scales.astype(np.float64)), bias)
+    for malformed in (replace(weights, scales=np.zeros_like(weights.scales)),
+                      replace(weights, values=np.full_like(weights.values, 32513))):
+        with pytest.raises(ValueError, match="outside radix quantization domain"):
+            proof.floor_box_intervals(owner.projection, malformed, bias)
 
 
 def test_box_projection_matches_exhaustive_public_corners():

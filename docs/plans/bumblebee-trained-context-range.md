@@ -126,9 +126,18 @@ and the proof commits its algorithm and bound tables. The proof code
 only makes and verifies the descriptor certificate; current runtime
 admission still uses the old envelope and generated-only ownership.
 
+Before hashing or evaluating weights, the proof checks canonical
+row-major signed int32 Q/K words (`896×896`, `128×896`), float32
+per-lane positive finite scales, and the radix255 code domain. It then
+reuses the projection's weight and limb validation and checks canonical
+encoded bias against its separate commitment. Q and K signed int8
+views preserve the bytes and digest but fail both certificate issuance
+and verification. Same-byte unsigned, reshaped, or column-major
+representations fail the same boundary.
+
 | Option | Reuse and sequencing | Numeric and resource impact |
 | --- | --- | --- |
-| Exact producer box | Reuse authenticated Q/K inputs, exact floor25, score and V owners, and Q20 checks; verify before issuing material. Bind proof version, bound tables, owner and selection, then use that same certificate in schedule admission. | No added numeric error or MPC slots/bytes. Price public integer scans over `(896 + 5*128)*896 = 1,376,256` coefficient pairs, scratch and certificate custody; prototype uses bulk Python lists, so measure or bound a streamed version before a trained quote. |
+| Exact producer box | Reuse authenticated Q/K inputs, exact floor25, score and V owners, and Q20 checks; verify before issuing material. Bind proof version, bound tables, owner and selection, then use that same certificate in schedule admission. | No added numeric error or MPC slots/bytes. Price radix limb validation and public integer scans over `(896 + 5*128)*896 = 1,376,256` coefficient pairs, scratch and certificate custody; prototype uses bulk Python lists, so measure or bound a streamed version before a trained quote. |
 | Request-private two-role gate | After QK retires its score material, keep scores shared; compare each signed `c` to inclusive `±4*S_q*S_k`, securely AND all results and reveal one bit. Release prequoted context material only after authenticated accept; refusal must retire gate material and produce no context. Requires separately admitted one-use comparison, reduction, and two-phase custody; existing floor protocol does not provide a reviewed signed interval comparison. | Same accepted numeric profile; a straightforward shape has 140 signed predicates plus 69 binary ANDs combining 70 lane flags (and 70 ANDs to make flags from the two predicates). Price comparisons, rounds, buffers, deadline and retirement separately. Avoid signed wrap in predicate construction. The bit, including its timing/publication behavior, explicitly leaks whether all 70 logits are in range; repeated or adaptive requests can amplify leakage. No private scores or per-lane flags may open. |
 | Wider fixed profile | Keep ring-safe QK and resident V, but require a new public envelope and reviewed schedule. Admit before material issuance. For example at `|x| ≤ 1`, the same quadratic has ideal denominator range `[2.5,12.5]` over five rows, so current reciprocal start `1/5` can exceed Newton's safe initial product 2. | At `x=-1` ideal quadratic is `0.5` versus `exp(-1)≈0.368`; existing parity cannot transfer. Reprove finite-word positivity, reciprocal convergence, error/mass, and strict V accumulation; quote any changed coefficients, shifts, masks, products and peak resources. No wider profile proposed for activation. |
 
@@ -141,6 +150,16 @@ passes, the existing numeric profile can proceed to independent
 trained-context parity after reviewed admission integration. If both
 envelopes refuse, this certifier cannot admit the existing trained owner;
 that result alone does not prove an actual request exceeds the domain.
+
+Proposed live seam for separate review: inside authenticated preparation,
+reuse the exact immutable Q/K coefficients and encoded biases already
+used by the projection owner. Carry the four verified pins from that
+reader directly into the proof; caller-supplied pins and external
+coefficient arrays are not acceptable at this seam. Verify against
+that same owner before creating context slots or material. Bind the
+admitted bound tables into the existing context fingerprint, and fail
+closed on selection, representation, producer or request mismatch.
+This proposal changes no live shared-owner contract.
 
 ## Checkpoint-free evidence and resource estimates
 

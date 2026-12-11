@@ -40,15 +40,29 @@ class ContextRangeCertificate:
 
 def floor_box_intervals(row, weights, bias):
     """Exact per-lane interval over the full signed radix input code box."""
-    row.validate_weights(weights)
-    if (bias.shape != (len(row.wide_bounds),) or bias.dtype != np.dtype("<i8")
+    wide = resident.wide
+    channels = row.heads * resident.key.DIM
+    radius = wide.PROFILES["radix255"]
+    if type(weights) is not wide.RadixWeights:
+        raise ValueError("box proof requires canonical signed radix weight words")
+    words, scales = weights.values, weights.scales
+    if (type(words) is not np.ndarray or words.dtype != np.dtype("<i4")
+            or words.shape != (channels, resident.key.WIDTH) or not words.flags.c_contiguous
+            or type(scales) is not np.ndarray or scales.dtype != np.dtype("<f4")
+            or scales.shape != (channels,) or not scales.flags.c_contiguous):
+        raise ValueError("box proof requires canonical signed radix weight words and scales")
+    if (np.any((words < -radius) | (words > radius))
+            or not np.all(np.isfinite(scales) & (scales > 0))):
+        raise ValueError("box proof weights outside radix quantization domain")
+    if (type(bias) is not np.ndarray or bias.shape != (channels,) or bias.dtype != np.dtype("<i8")
+            or not bias.flags.c_contiguous
             or sha256(bias.tobytes()).hexdigest() != row.bias_digest):
         raise ValueError("box proof bias differs from committed producer")
 
-    wide = resident.wide
-    radius = wide.PROFILES[row.codebook.profile]
+    # Same weight and limb validation used by the projection execution path.
+    row.bfv_weight_planes(weights)
     divisor = 1 << wide.RADIX_FLOOR_BITS
-    words = weights.values.tolist()
+    words = words.tolist()
     bias_codes = bias.tolist()
     result = []
     for i, (j, a, b) in enumerate(zip(row.partner, row.diagonal, row.cross, strict=True)):
