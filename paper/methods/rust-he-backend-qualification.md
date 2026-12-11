@@ -1457,6 +1457,41 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   margin and the independent composed `5e-5` terminal error proof.
   Keep the trained profile and resource contracts unchanged.
 
+  **Wider post-RMS interval versus private selection (generated only).**
+  `python -m examples.benchmarks.openfhe_post_rms_private_blend` compares
+  `[2^-12, 3/4]` with three overlapping condition-number-20 bands.
+  The single degree-440 inverse root gives `2.48e-8` maximum sampled
+  relative error on 32,770 energies. On the eight existing generated
+  rows, rounded inverse and SiLU with clear projections give `2.48e-8`
+  relative RMS row L2 and `6.63e-8` absolute MLP-plus-original-skip error
+  (limits `1e-7` and `5e-5`). This uses oracle energies and checks active
+  rows only; it does not measure encrypted reduction, noise or padding.
+  The actual RMS plan needs 933/128 records, 275/195 live towers and
+  leaves 7 towers instead of 10. Even granting a free affine coordinate,
+  19 towers after the square reduction to 12 before residual and gamma
+  permit seven product levels (degree at most 128 in energy). The
+  degree-128 uniform relative error floor is `1.67e-5`; changing the
+  polynomial coefficients alone cannot qualify that full interval.
+
+  For private selection, each degree-35 branch fits in isolation. Sharing
+  identical packed operations and providing three **free exact encrypted**
+  one-hot labels still costs 305 records and 272 live towers for the
+  parallel weighted sum. Mask multiplication leaves 9 RMS towers, hence
+  only 1 after MLP versus 2 required. At energy `3/4`, transferring a
+  weight of `1.58e-99` from the valid high polynomial to the extrapolated
+  low polynomial consumes an entire `1e-7` relative-error budget in
+  ideal arithmetic. An approximate selector needs bounded off-band
+  branches as well as a priced selection circuit. These results reject
+  the two constructions, not all possible range reductions.
+
+  **Separate queued native packet:** generated 42-bit repeated-domain
+  RMS→MLP+skip only, commit `e6c636721bfe00cd22c64babf3b1668c2b73f964`,
+  tree `9b32f41526578e3ce039494c924d5f6f830d81a7`, command and artifact
+  binding in `benchmarks/native/openfhe_refresh/README.md` at blob
+  `8ee45e667a2c1014937d2844793f20c600dac3a8`. Requires a separate serial
+  handoff, clean frozen checkout, linked-probe verification and unchanged
+  9,219,061,234 B launch floor. Neither wider construction enters that run.
+
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
   plan (106,108,308 B) measured 632,799,232 B maximum RSS using
@@ -1549,6 +1584,12 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   The refusing predicate and its measurements were not logged. No trained
   controller, checkpoint access, evaluator, role lease, scratch directory or
   report followed; the slot was released without retry.
+  The one revised `76355df8` attempt exited 1 at preliminary sample 1,
+  `reason=available`: 10,507,190,272 B available versus 11,272,057,760 B
+  required (764,867,488 B short); pressure normal, swap-used delta 0 B,
+  swapout delta 0 pages. No trained controller, checkpoint access, evaluator
+  or report; slot released. Retained evidence:
+  `target/qwen-resource-runs/nexus-seal-76355df8-attempt.log`.
   Diagnostic revision for review: `76355df88fdd13097bb1d854f1358b057f56fe2b`
   (tree `250a559feb3fbe66da6bfa1ec038c25cbfca8909`, based on `1cc6be7d`).
   Freeze its benchmark and `python/pllm` imports, plus
