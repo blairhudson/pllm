@@ -1891,10 +1891,14 @@ The publisher shard, layout, and rotary metadata commitments do not supply
 the canonical coefficient streams. Independently deriving `input_digest` and
 `source` still needs authorized authenticated weight ranges: ordered IEEE
 bytes for the former, Q12 words for the latter, and the specified rotary
-encoding for both. The generated source reference establishes the format
-and mutation controls. `pinned_source_reference.py` extends it with bounded
-authenticated streaming; its full-width IEEE and Q12 digests have not been
-run.
+encoding for both. `pinned_source_reference.py` implements bounded authenticated
+streaming of those ranges. Independent review accepted these reference
+results for `1534c45b`; they do not establish native parity or activation:
+
+| Full-width source commitment | SHA-256 |
+| --- | --- |
+| Ordered IEEE `input_digest` | `0b8e9708f8bc3c44ccaa8b1aa46d4731efdc190ba5d3f50e4b67cca63435e3d8` |
+| Q12 `source` | `229f5b1f2951a1717f60b7693f0911344f40b6f5f6f590f0b78da6210d0c6671` |
 
 ##### Independent holder tape floor
 
@@ -1912,31 +1916,45 @@ assertions. The census itself does not invoke native code.
 | --- | ---: |
 | Mandatory records | 10,463,138 |
 | Records if every SiLU lane adds the three-step clamp | 11,863,970 |
-| Minimum external-AAD tape record bytes | 6,321,711,296 |
+| Minimum external-AAD tape record bytes | 9,240,362,688 |
 | Indexed replay guard bytes at either end of that interval | 1,107,296,256 |
 
-The floor prices signed floors and ring triples from their packet layouts
-plus 40 B of external-AAD record framing. Predicates, lookups and compact
-one-hot packets contribute only their 120 B envelope; optional clamps and
-fixed file headers add nothing to the floor. Under the scalar comparator's
-existing formula (three source owners, two tapes and guards, 2 GiB reserve),
-the corresponding request-device floor is **28,926,241,152 B (26.94 GiB)**,
+The first selection contributes 5,228,712 records and the second 5,234,424.
+Each includes 1,432,074 RMS/sticky records and 607,740 tournament records.
+The final two token masks add one record each.
+
+The floor prices conversions, ring triples, nontrivial comparisons, and
+lookup and compact one-hot packets from their layouts, plus 40 B of
+external-AAD record framing. Source-dependent SiLU sign predicates use the
+minimum 10-bit width; optional clamps and fixed file headers add nothing
+to the floor. Under the scalar comparator's existing formula (three source
+owners, two tapes and guards, 2 GiB reserve), the corresponding request-device
+floor is **34,763,543,936 B (32.38 GiB)**,
 separate from the 7,110,437,712 B diagnostic launch preflight. The tape floor
 is below the per-holder cap and cannot establish fit, actual usage, or exact
 holder pins.
 
 Schedule tags, geometry, semantic digest, and ordered operation identities
-come from public metadata. The exact tape count still needs the source-derived
-SiLU input corridors to resolve clamp decisions; packet pricing also needs
-their narrowed widths and the actual predicate/lookup layouts. For the
-ordinary compiled digest, `program_pin_reference.py` supplies the tiny
-generated proof-ledger and program-wire comparison, including profile,
-capacity, TensorV1 and ordered node seals. Full-width extension still needs
-the Q12 source digest and coefficient-derived row ranges and energy, matrix
-row statistics, affine/bias bounds, and rotary-dependent proof nodes. These
-derive from authenticated source and public coefficients without protected
-inference. The tiny reference cannot bind the separate diagnostic profile.
-Full-width trained commitments and exact tape counts remain unpinned.
+come from public metadata. Exact tape count and cumulative packet bytes
+require the ledger-tightened input range at every SiLU: its signed `/64`
+floor interval sets the comparison width and whether the three-step clamp
+is emitted. Those choices are uniform across all lanes and both visits to
+each SiLU node for this graph.
+
+For the ordinary compiled digest, `program_pin_reference.py` supplies the
+tiny generated proof-ledger and program-wire comparison. Full-width replay
+still needs these certificates; source hashes cannot substitute for them:
+
+| Replay | Inputs and certificate output |
+| --- | --- |
+| Embedding and fixed public matrices | Q12 tensor extrema, maximum row squared energy, per-output-row positive/negative sums, and matrix row/column L1 and Frobenius bounds; tied output head reuses embedding statistics. |
+| RMS and affine-fed matrices | Fixed checked-energy input corridor and normalized bound come from public width. Replay Q12 gamma (and zero beta), admitted gamma-scaled range/energy, and adjacent file-backed projections' original and gamma-weighted matrix certificates. Include bias bounds and prefix/complete signed50 contraction checks. |
+| Rotary and downstream dots | Reuse pinned public rotary coefficients to transfer admitted range/energy. Replay dot certificates with inner width, both operand energy bounds and raw signed50 corridor for scores, attention values (gathered value column), and pointwise multiply. |
+| Ordered node seals | Replay scalar interval tightening and squared row-energy propagation for every node, including local ops. Seal ordered op code, padded shape, tight scalar/energy, and optional dot/affine certificates; combine the ledger digest with Q12 source, ordinary profile, capacity, TensorV1, semantic digest and geometry. |
+
+Replay requires authenticated coefficients but no protected inference. The
+tiny reference cannot bind the separate diagnostic profile. The full-width
+ordinary program digest and exact holder tape counts remain unpinned.
 
 PUMA still needs the sealed proof-free leaf wired through compact RMS/rotary
 caller query and control accounting. Its current universal validation quote

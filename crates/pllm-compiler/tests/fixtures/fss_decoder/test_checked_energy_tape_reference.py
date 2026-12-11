@@ -1,8 +1,8 @@
 """Checkpoint-free record interval and tape floor for ordinary TensorV1 1+2.
 
 Prices scalar material steps, not wavefront peer exchanges. Each virtual
-material step gets one record per holder. Predicates, lookups and one-hot
-packets are underpriced at the envelope alone; this cannot certify fit.
+material step gets one record per holder. SiLU's source-dependent sign width
+is priced at its minimum and optional clamps are excluded from the byte floor.
 """
 
 from collections import Counter
@@ -22,26 +22,46 @@ LOCAL_OPERATORS = {
 
 
 def conversion(shift, input_bits, output_bits):
-    # RingComparison u64 encoding: root, final word, then correction words.
     key_widths = ([input_bits] if input_bits - shift < output_bits else [])
     if shift:
         key_widths.append(shift)
-    return ENVELOPE + 16 + sum(24 + 26 * bits for bits in key_widths)
+    return ENVELOPE + 16 + sum(dcf_key(bits) for bits in key_widths)
+
+
+def dcf_key(bits):
+    # RingComparison stores u64 corrections even for a one-bit output.
+    return 24 + 26 * bits
+
+
+def predicate(bits):
+    # Nontrivial comparison: two queries and five expression ops inside
+    # a four-op single-interval wrapper, including one Boolean AND triple.
+    return ENVELOPE + 8 + 2 * (16 + dcf_key(bits)) + 9 * 16 + 24
+
+
+def lookup(entries):
+    return ENVELOPE + ((entries + 255) // 256) * (dcf_key(50) + 24)
+
+
+def one_hot(entries):
+    bits = (entries - 1).bit_length()
+    return ENVELOPE + (8 + dcf_key(bits) if bits else 0)
 
 
 ARS12 = conversion(12, 50, 50)
+COMPARE50 = predicate(50)
 
 
 def norm_row(width):
     packets = (
         # Screen, keep and square; merge with checked sum and validity.
-        [ENVELOPE, PRODUCT, ENVELOPE, PRODUCT, PRODUCT, PRODUCT, PRODUCT] * width
-        + [ENVELOPE, PRODUCT, PRODUCT, PRODUCT, PRODUCT] * (width - 1)
+        [COMPARE50, PRODUCT, COMPARE50, PRODUCT, PRODUCT, PRODUCT, PRODUCT] * width
+        + [COMPARE50, PRODUCT, PRODUCT, PRODUCT, PRODUCT] * (width - 1)
         # Fixed 50-bin index, rsqrt, gate coordinates and apply affine.
-        + [ENVELOPE, PRODUCT, PRODUCT, PRODUCT] * 49
+        + [COMPARE50, PRODUCT, PRODUCT, PRODUCT] * 49
         + [conversion(shift, 50, 50 - shift) for shift in range(1, 43)]
         + [conversion(0, 50 - shift, 50) for shift in range(1, 43)]
-        + [ENVELOPE]
+        + [lookup(8192)]
         + [PRODUCT, PRODUCT, ARS12, ARS12] * width
     )
     return Counter(packets)
@@ -51,13 +71,13 @@ def softmax_row(active):
     def positive_floor(shift):
         return [conversion(shift, 50, 50 - shift), conversion(0, 50 - shift, 50)]
 
-    compare = [ENVELOPE, PRODUCT]
-    exp = [conversion(0, 8, 50), *positive_floor(8), ENVELOPE, ENVELOPE,
+    compare = [COMPARE50, PRODUCT]
+    exp = [conversion(0, 8, 50), *positive_floor(8), lookup(256), lookup(256),
            PRODUCT, *positive_floor(12)]
     return Counter(
         (compare + [PRODUCT]) * (active - 1)
         + (compare + [PRODUCT] + exp) * active
-        + positive_floor(6) + [ENVELOPE]
+        + positive_floor(6) + [lookup(1 << (6 + active.bit_length()))]
         + ([PRODUCT] + positive_floor(12)) * active
     )
 
@@ -80,7 +100,7 @@ def selection_packets(plan, prefix, padded_rows):
         shape = op["output_shape"]
         lanes = prod(shape) * padded_rows
         if kind == "token_lookup":
-            recipe, copies = Counter([ENVELOPE]), padded_rows  # Atomic D9.
+            recipe, copies = Counter([one_hot(vocabulary)]), padded_rows
         elif kind == "rms_norm":
             recipe = norm_row(shape[-1])
             recipe[PRODUCT] += 1  # Sticky AND after every padded row.
@@ -106,12 +126,12 @@ def selection_packets(plan, prefix, padded_rows):
         elif kind == "silu":
             # TR6, sign predicate, B2A/Phi in the index ring, lookup,
             # B2A/Phi in A50. Only the range-dependent clamp is optional.
-            recipe = Counter([conversion(6, 16, 10), ENVELOPE, PRODUCT, PRODUCT,
-                              ENVELOPE, PRODUCT, PRODUCT])
+            recipe = Counter([conversion(6, 16, 10), predicate(10), PRODUCT, PRODUCT,
+                              one_hot(1024), PRODUCT, PRODUCT])
             copies = lanes
             optional_clamps += lanes
         elif kind == "greedy_token_selection":
-            recipe = Counter([ENVELOPE, PRODUCT, PRODUCT, PRODUCT])
+            recipe = Counter([COMPARE50, PRODUCT, PRODUCT, PRODUCT])
             copies = vocabulary - 1
         else:
             raise ValueError(f"unpriced operator: {kind}")
@@ -142,6 +162,8 @@ def test_generated_norm_matches_existing_native_packet_census():
     assert softmax_row(1).total() == 17
     assert softmax_row(2).total() == 34
     assert ARS12 == 1796
+    # exact-energy.md: published static comparison (predicate then B2A).
+    assert COMPARE50 + PRODUCT == 3120
 
 
 def test_generated_schedule_counts_both_selections_and_causal_masks():
@@ -159,4 +181,10 @@ def test_generated_schedule_counts_both_selections_and_causal_masks():
 
 def test_pinned_full_width_tape_floor(pinned_metadata):
     plan = pinned_semantic_plan(*pinned_metadata)
-    assert tape_floor(plan) == (10_463_138, 11_863_970, 6_321_711_296)
+    records, maximum, tape = tape_floor(plan)
+    assert (records, maximum, tape) == (10_463_138, 11_863_970, 9_240_362_688)
+    # Compare with the existing pinned request-device formula. Both ends of
+    # the record interval use the same indexed replay bucket.
+    guard = 33 * (1 << (2 * records - 1).bit_length())
+    assert guard == 33 * (1 << (2 * maximum - 1).bit_length()) == 1_107_296_256
+    assert 3 * 3_973_580_800 + 2 * (tape + guard) + (2 << 30) == 34_763_543_936
