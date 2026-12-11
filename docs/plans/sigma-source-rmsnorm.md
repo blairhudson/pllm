@@ -1381,6 +1381,51 @@ destruction, after destruction while charged, and after refund. Preserve
 original dots zeroization and tile destruction before native/gamma/pair
 refunds. These checks remain outstanding for the process proof.
 
+**Codec correctness and resource evidence (`319a3f3d`).** At frozen
+`319a3f3dde1030b634ebae8895ca73ad9985fb0e`, two separate locked,
+offline Rust 1.85.1 `cargo test -p pllm-garble --lib -j1` invocations
+with `-- --exact --test-threads=1` each exited zero with exactly one pass,
+zero failures and zero ignored:
+
+| Exact selector | Correctness | Sampled aggregate test-phase RSS |
+| --- | --- | ---: |
+| `compact_dpf::tests::truncated_second_control_bit_retires_partial_correction` | Pass: second-control refusal and partial-correction wipe | 33,193,984 bytes |
+| `compact_dpf::tests::reserved_bit_writer_preserves_bytes_without_growing` | Pass: byte parity and stable writer storage | Missing; libtest exited between samples |
+
+The build/link sampled aggregate peak was 1,904,754,688 bytes; the second
+invocation's pre-test peak was 44,023,808 bytes. Minimum available memory
+was 9,842,360,320 bytes. Swap-used peak/final deltas were 0/−8,388,608 bytes;
+Mach `Swapouts` peak/final deltas were 0/0. The fixture temp directory was
+empty, and owned processes, detached worktree registration, checkout and
+disposable Cargo scratch were verified retired before releasing the sole
+native slot. The ordinary log is `target/sigma-319a3f3d-native.log`; the
+observer stopped with `Missing phase RSS sample`. Its second fixture
+`0` is an unset sample, not zero RSS. Both correctness passes stand;
+the resource packet is unqualified. No retry.
+
+**Recommendation for sub-sample tests.** After separate review, use a
+Cargo target runner as the immediate parent and sole reaper of the exact
+libtest binary. Reuse the exact-PID exit-usage pattern in
+`python/pllm/runtime/process_usage.py` (`UsagePopen`), subject to its
+launcher and Python compatibility constraints. Preserve the exact
+binary/argv, exit status and timeout group. Record Darwin `wait4`
+`ru_maxrss` in bytes at that child's exit, keyed to the selector; fail
+closed on missing usage, lost ownership or nonzero exit. A `wait4` on the
+outer timeout/Cargo process cannot attribute its result to libtest.
+
+Record that high-water mark separately from live sampled aggregate RSS.
+It is the kernel's maximum individual RSS in the reaped family (the
+libtest process for a confirmed child-free selector), not a simultaneous
+sum across Cargo, libtest and helpers. Keep the existing aggregate
+sampler, cadence, pressure, swap and cleanup gates. Review exact-child
+attribution, descendant exclusions, exit/timeout and retirement handling,
+and whether policy allows that scalar to satisfy the otherwise missing
+fixture observation. If policy still requires a live aggregate sample
+while libtest is present, the scalar is supplemental only; a reviewed
+launch handshake would need to prove the sample includes the actual
+libtest image, not a paused pre-exec runner. No observer or gate changes
+are made here.
+
 **Process fixture cases.** Keep the original nine- and seven-case selectors.
 For each new case, check dealer and evaluator owner destruction and zero
 ledgers at exit. Inject faults only on role 1, after role 0 imports and its
