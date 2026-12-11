@@ -417,3 +417,87 @@ in `check_stage_key_faults` for a separately authorized build. No change to
 workload arguments, resource limits, deadlines or publication gates is
 authorized by this source packet. Historical frozen commands above refer to
 their own commits.
+
+### Serial native handoff: bound-v2 (queued, checkpoint-free)
+
+Execution checkout: `044f1d8099dff18f49dd5ea6f5707c954d190f6a`,
+tree `f1d12c7f03b3695b9323c8abe0494bca04e210b1`, execution README blob
+`fc0a3b544949461362bca37fab89b60a0a450260`. Use the pre-build pins and
+serial adapter/Cargo block above from that clean detached checkout, setting
+`REVIEWED_COMMIT` and `REVIEWED_TREE` to these values. Use the pinned main
+venv and serial install. Check module origins and input hashes, including
+the generated plan and fixture, before native execution. Do not use cached
+Python bytecode from another tree; use a fresh `PYTHONPYCACHEPREFIX` under
+the disposable target. Hash the resulting archive and executable and inspect
+`otool -L` before binding `REVIEWED_PROBE_SHA256`.
+
+Wait for explicit exclusive handoff from FuseFSS. Before each build or run,
+confirm ownership, no competing native work, at least 3 GiB scratch and
+9,219,061,234 B available, normal pressure and stable swap. Stop on failed
+checks or unclear ownership. Run these stages serially in the same shell as
+the documented build (`set -e`); recheck binary identity before each run.
+
+```sh
+export TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" PYTHONNOUSERSITE=1
+export PYTHONPYCACHEPREFIX="$run/pycache" PYTHONDONTWRITEBYTECODE=1
+export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1
+test "$(shasum -a 256 "$probe" | cut -d ' ' -f 1)" = "$REVIEWED_PROBE_SHA256"
+/usr/bin/timeout 300 "$PYTHON_BIN" - "$probe" <<'PY'
+import hashlib
+import subprocess
+import sys
+from examples.benchmarks import openfhe_post_mlp_42 as control
+
+data, plan, _, schedule = control.fixture()
+assert hashlib.sha256(data).hexdigest() == "5ec6dd9bd87ae48eb12b79437d0fa5814f30957e78be5de7fd7f6d9a0da5705f"
+assert hashlib.sha256(plan).hexdigest() == "b3ef1df2044a05d10a8cd7fba8abbbcb38026d20ccb1e2eaab94aa394e67edbb"
+quote = control.resource_quote(data, plan, schedule)
+assert quote["launch_available_bytes"] == 9219061234
+
+def ingress(scope):
+    deadline = scope.operation_deadline(control.TIMEOUT)
+    child = scope.launch(subprocess.Popen, [sys.argv[1], "ingress"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    out, _ = scope.communicate(child, timeout=scope.remaining(deadline))
+    if child.returncode or not out.startswith(b"ingress: 8 slots matched,"):
+        raise RuntimeError(f"linked ingress controls failed: exit {child.returncode}")
+    return {"ingress": out.decode().strip()}
+
+print(control.supervise_ckks_control(ingress, quote, stage_report=control._encode_report), end="")
+PY
+```
+
+Require exit zero and the supervised ingress report. The linked probe checks
+the cursor faults, mixed/whole stale epochs, held owner before read, partial
+replacement after read, empty registry and publication refusal, as well as
+its eight-slot oracle. Its small keys cannot measure 42-bit performance.
+After retirement and another live preflight, run exactly one positive:
+
+```sh
+test "$(shasum -a 256 "$probe" | cut -d ' ' -f 1)" = "$REVIEWED_PROBE_SHA256"
+/usr/bin/timeout 300 "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_mlp_42 \
+  --openfhe-probe "$probe" >"$run/positive.json" 2>"$run/positive.log"
+```
+
+Check this run's output (do not rerun it through pytest). Require exit zero,
+matching plan/fixture hashes and all 16,384 finite terminal slots checked:
+two phases, four RMS rows per phase with relative L2 ≤ `1e-7`, RMS padding
+absolute error ≤ `1e-7`, and full MLP-plus-skip absolute error ≤ `5e-5`.
+Keep actual error arrays and resource summary. Require the stderr call totals
+`(0,100),(1,200)`, 11 transitions reading 310,378,496 bytes each, peak three
+installed keys, five reloads, and evaluator key retirement. Confirm both
+roles waited successfully and no owned child survives before scratch cleanup
+or slot release. Preserve stdout/stderr on failure; stop at first failure,
+without retry. Neither stage changes the 285 s operation budget, 8 GiB
+sampled controller-plus-owned-process RSS, 1 GiB ongoing reserve, normal
+pressure or zero swap growth. The 300 s outer timeout is a watchdog.
+
+`ContinuationKeys::replace_registry` times from just before retirement through
+`KeySpool::load` (seek, bounded read, decode, digest verification), registry
+insertion and validation. `transition_seconds` includes retirement and its
+memory diagnostic. Imports/reloads count logical record bytes. Evaluator
+RSS high-water and Darwin point RSS bracket retirement/import; the 100 ms
+supervisor samples independently and reports whole-run aggregate extrema.
+There are no transition-aligned aggregate peaks, separate read/hash/decode
+timings, physical I/O counts, or instantaneous peak guarantees. Spool-write
+time is not import time. A failed transition may have no completion marker.
