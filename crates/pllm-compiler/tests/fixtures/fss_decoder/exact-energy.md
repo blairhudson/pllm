@@ -1678,6 +1678,144 @@ establish a simultaneous process-lifetime peak bound.
 The separate `--scalar` command needs review of metadata success and its own
 real-source authorization.
 
+##### Observed pinned metadata pass (`0872a492`)
+
+Clean `0872a492f66a9b37a63d255dae29e4b830f89d01` passed same-source installed
+wheel verification and the exact-config Rust geometry control (1/1;
+`target/fss-metadata-0872a492.qUF9ojxb/geometry.log`). Wheel SHA-256:
+`b3b96693b54ba2c55918da57d777b34e5e3e501b46823c6b9ee4d734f87a3e28`.
+The offline metadata run took 2.26 s. The private marker and fd-3 both
+matched the canonical 460-byte ACK, SHA-256
+`cb3719890c9e39a6fddf0466cb384a53f9f066b1f2c14cb5bb2ba21075bc1646`.
+Only the ACK digest and aggregate receipt are recorded here.
+
+| Receipt / resource observation | Result |
+| --- | --- |
+| Verified inventory | 290 tensors, 48 rotary tables |
+| Native backing / ingestion / compile-prepare bounds | 3,973,580,800 / 16,708,449 / 46,134,985 B |
+| Scan / work caps | 67,108,864 B / 274,877,906,944 units |
+| Shard hash / positioned request / calls (quoted) | 1,984,715,328 B / 996,617,505 B / 15,209 |
+| Separate lock hash / read / entries (quoted) | 34,078,720 B / 33,620,032 B / 390 |
+| Memory / scratch reservation (scratch excludes reserve) | 386,924,544 / 1,048,576 B |
+| Sampled aggregate RSS / minimum available memory | 169,492,480 / 10,165,747,712 B |
+| Swap-used growth / swapout growth | 0 B / 0 pages |
+
+Pressure stayed normal. Both children, scratch and leases retired; the
+disposable checkout, wheel, environment and Cargo targets were removed before
+slot release. The shard body passed through authentication buffers; no weights
+were decoded or imported. `execution_admitted: false`. The sampled metadata RSS
+does not measure scalar import, compile or scan residency.
+
+##### Next scalar packet: checkpoint-free gate first
+
+The parser follow-up to `0d854e6a` is frozen at `af286029`. Require its
+independent review before choosing the packet commit. Once BumbleBee releases
+the exclusive native slot, build a same-source wheel and verify its installed
+origins on the frozen checkout as above. Run these checkpoint-free controls before any new shard
+access. The Python tests exercise the bounded terminal and retirement with
+generated children; the exact Rust controls exercise real compile and scan
+refusal producers. Keep the ordinary locked, offline, single-job build and use
+disposable scratch and Cargo targets.
+
+```sh
+/usr/bin/timeout 60s "$packet/build-env/bin/python" -EsB -m pytest -o pythonpath= \
+  -q tests/test_fss_supervised_quote.py tests/test_fss_qualification_plan.py \
+  tests/test_fss_publisher_header.py
+prefix=fss_decoder::transport::tests::exact_energy_completion::quote_adapter
+for test in exact_energy_generated_quote_adapter \
+    exact_energy_generated_scalar_scan_refusal_keeps_rejecting_bound \
+    supervised::exact_energy_pinned_geometry_metadata_only; do
+  CARGO_TARGET_DIR="$packet/test-cargo" TMPDIR="$packet/scratch" RUST_MIN_STACK=8388608 \
+    /usr/bin/timeout 600s cargo +1.85.1 test --locked --offline -j 1 \
+    -p pllm-compiler --lib "$prefix::$test" -- --exact --nocapture || exit 1
+done
+```
+
+Require one Rust pass per selector. The adapter's invalid gamma must append
+and seal before refusing `compile/domain`, with no scan timing. The scan
+control compiles the valid source and walks its schedule before refusing
+`scan/aggregate_reservation/resource`, with observed bytes above the original
+64 MiB limit. The adapter also cancels after scan at receipt handoff, leaving no
+success bytes. Require Python wrong-stage, compile/scan refusal, timeout and
+retirement/resource veto controls to pass; import, binding, and premature
+child failure cannot substitute for the intended refusal. The exact-config
+geometry selector must reproduce the five ACK totals on the new executable.
+This does not require repeating the pinned metadata read.
+
+##### One full-width diagnostic attempt, after the checkpoint-free gate
+
+Require separate real-source authorization and a fresh host preflight after the
+controls. Use the existing `--scalar` launcher with the same operand layout as
+`--metadata` above, independently recorded digests of the **new** same-source
+wheel and libtest executable, and the retained private reviewer input. Rebind
+the reviewed revision, four parent pins, publisher shard, manifest, layout,
+dtype, rotary and all five native totals; the earlier ACK is evidence for these
+expectations, never a credential or a live descriptor. Check the scalar
+336,592,896 B memory and 4,962,954,064 B scratch charges plus the 2 GiB free
+reserve (7,110,437,712 B free on the scratch device). Keep 5 GiB launch /
+1 GiB ongoing headroom, normal pressure, 8 GiB sampled aggregate RSS and zero
+swap growth through retirement. The existing 600 s scalar scope covers the
+real read, import, compile, scan and retirement. Do not retry on a stop.
+
+1. **Pre-copy gate.** Under the scope and both leases, native checks locked
+   config, Decoder geometry, exact totals, manifest inventory/rotary and funding
+   before `quote.ready`. Only after readiness and a fresh lock recheck may the
+   reader get its source control. A readiness failure is not source-derived
+   compile evidence.
+2. **Import gate.** One retained descriptor verifies the shard and ordered
+   ranges; one private 988,324,688 B spool carries 15,244 frames. After reader
+   exit and lock recheck, native verifies the spool digest, extent, EOF and
+   backing device/identity, appends bounded frames and rotary, then consumes
+   the builder at seal. No second import or tape creation. A spool, append,
+   seal or ownership refusal does not clear the compile gate.
+3. **First source-dependent decision: compile.** The import uses the
+   checked-ranges source preflight; the consuming diagnostic compiles
+   `fusefss.generated-exact-energy-ring50-q12.v1`, Decoder, `(1,2,2,151936)`,
+   TensorV1, with 196 protected RMS visits. Actual Q12 coefficient and producer
+   facts determine affine/range acceptance and compiler budgets. Review the
+   first typed refusal and progressed timing fields, or require complete
+   compilation before interpreting any scan evidence.
+4. **Scan and post-scan gates.** Scan the same immutable source/program via
+   BatchV1/FrozenWindow. Native prices the whole-request replay guard from
+   the compiled record count before walking any kernels; `scan/replay_guard`
+   clears compile but does not establish a complete scan. The walk checks
+   cumulative packet prefixes before final aggregate reservation. Compare full
+   work, public copy, material, cumulative frame and combined live peak against
+   `2^38`, 32 GiB, 32 GiB, 8 GiB and 64 MiB, respectively.
+   Compare native batch/receive and Python overlap at
+   their actual ownership boundaries; do not charge native batch or receive
+   twice. Record native import/compile/scan timing, aggregate RSS/minimum
+   headroom and swap through retirement. A scan allocation quote is not RSS.
+   Only complete scan counts price `MaterialTape.price` for original Decoder
+   external-AAD v2 (max packet and capped cumulative bytes plus 40 B per
+   record). Check the 32 GiB tape limit and whole-request replay rounding
+   `33 * next_power_of_two(2 * records)` per holder with `records <= 2^25`.
+   Compare three source owners, two tapes, two guards and reserve to fresh
+   scratch-device free space. Tape/replay, window/process fit and elapsed
+   full-width costs remain unknown until measured; an incomplete scan or
+   `request_disk_fits_observed_free: false` cannot qualify a request.
+
+Before spending the real slot, confirm how the reviewer will receive complete
+scan counters on a **post-scan** tape/budget refusal. Today `run_pinned_quote.py`
+calls `_compare` before emitting anything and collapses its exceptions to
+`pinned FuseFSS qualification refused`; a tape-price refusal can therefore
+erase the last useful numbers even when native scan and retirement passed.
+Resolve this at the comparison boundary with bounded public scalars and a
+failing exit, keeping the completed scalar quote distinct from any request
+admission. The native refusal parser does not own this decision.
+
+The physical source expectations above are independently pinned. Full-width
+canonical Q12 source and compiled program digests are **not** independently
+pinned: the latter covers the actual source and derived energy ledger as well
+as profile, geometry, plan and schedule. `QuoteBinding::of` plus scan enforces
+same-object binding; the terminal's digest syntax and matching physical totals
+do not establish independent commitment parity. Treat any first complete
+scalar result as diagnostic. Independently reconcile the source/program
+commitments before using evidence for a later admission decision, without
+promoting same-attempt digests to expected pins. An ordinary checked-energy
+trained request still needs its own binding and evidence; this scalar terminal
+cannot admit execution.
+
 PUMA still needs the sealed proof-free leaf wired through compact RMS/rotary
 caller query and control accounting. Its current universal validation quote
 charges 806,701,248 visits per call versus 1,198,272 previously. A measured
