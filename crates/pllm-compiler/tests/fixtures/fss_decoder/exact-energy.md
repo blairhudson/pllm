@@ -1858,18 +1858,32 @@ scratch was removed, and the slot was released. This packet did not open
 checkpoints, run providers, build a wheel, or execute a scalar quote or
 trained request.
 
-##### Smallest independent full-width commitment step
+##### Independent full-width semantic commitment
 
-Derive the full-width **semantic plan** from the already reviewed metadata:
-reconcile the locked Qwen2 config (including normalized RMS epsilon, RoPE,
-head geometry, and tied embedding) with the attested tensor contract, then
-extend `semantic_plan_reference.py` to describe both phases for all 24 layers
-at 1+2. Check ordered operators, GQA shapes, typed per-layer KV state and
-token feedback; hash the canonical `pllm.decoder_plan.v1` document and
-freeze it before comparing with native metadata. The existing reference is
-fixed to the tiny fixture; the existing metadata ACK checks physical
-geometry and costs. Neither supplies the full-width semantic pin. This is
-a metadata-only step and needs no second native import.
+`semantic_plan_reference.py` derives the 24-layer Qwen2 1+2 plan from the
+pinned publisher config and the retained publisher-header storage inventory.
+The public `tests/fixtures/qwen25_0_5b_config.json` reconstructs the exact
+publisher config bytes at SHA-256
+`18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45`.
+The retained `target/fss-publisher-281e4180.WkjrLqlq/review/storage.json`
+matches the existing attested SHA-256
+`2f6d91260112711a31ddfe8cd51c2b1fb6268862a57edd5f0a21848138893cb8`.
+Both complete phase inventories match its 290 BF16 rows. The independent
+reference normalizes the numeric RMS epsilon and RoPE theta, preserves the
+declared disabled sliding-window fields in the config wire, and checks the
+ordered operations, grouped-query attention, typed per-layer KV state, tied
+head and token feedback.
+
+| Independent full-width commitment | SHA-256 |
+| --- | --- |
+| Normalized `pllm.qwen_config.v1` | `c3f15d3ec0180623ac2f54236c022490dd79bc6a00b5fbc4a1ffd038a43f7668` |
+| Canonical `pllm.decoder_plan.v1` | `9789aca4a6a9f8623ad463f4ecf63a1608feb8c71ce1b830563566784dccd19a` |
+
+The checkpoint-free tests reproduce these pins from the public config and
+reviewed inventory contract, and exercise metadata and plan substitutions.
+The reference also matched the actual retained inventory bytes. Native
+comparison remains pending; the earlier metadata ACK checks physical
+geometry and costs.
 
 That semantic pin is an input to the compiled program commitment, not the
 scalar receipt's `plan` field, which holds the **compiled program** digest.
@@ -1883,8 +1897,8 @@ streaming implementation. The compiled pin also needs independently derived
 coefficient-dependent bounds, ordered proof seals and the correct profile,
 capacity and schedule. The tiny ordinary checked-energy program reference
 cannot pin the separate scalar diagnostic profile or the full-width trained
-program. None of the three independent full-width trained pins is supplied
-by the generated passes or the existing metadata.
+program. The three independent full-width trained pins and tape counts
+remain unknown.
 
 PUMA still needs the sealed proof-free leaf wired through compact RMS/rotary
 caller query and control accounting. Its current universal validation quote

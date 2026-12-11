@@ -1,9 +1,14 @@
 from copy import deepcopy
 from hashlib import sha256
+import json
+from pathlib import Path
 
+import pytest
+
+from run_pinned_quote import _reviewed_tensors
 from semantic_plan_reference import (
     CONFIG_SCHEMA, CONFIG_SHA256, PLAN_SCHEMA, PLAN_SHA256, canonical_stream,
-    normalized_config, semantic_plan,
+    normalized_config, pinned_config_bytes, pinned_semantic_plan, semantic_plan,
 )
 from semantic_reference import blueprint
 
@@ -77,3 +82,59 @@ def test_digest_binds_schedule_state_and_feedback():
 
     for variant in (reordered, retyped, rewired, {**plan, "token_feedback": False}):
         assert sha256(canonical_stream(PLAN_SCHEMA, variant)).hexdigest() != PLAN_SHA256
+
+
+PINNED_CONFIG = "c3f15d3ec0180623ac2f54236c022490dd79bc6a00b5fbc4a1ffd038a43f7668"
+PINNED_PLAN = "9789aca4a6a9f8623ad463f4ecf63a1608feb8c71ce1b830563566784dccd19a"
+
+
+@pytest.fixture
+def pinned_metadata():
+    fixture = Path(__file__).resolve().parents[5] / "tests/fixtures/qwen25_0_5b_config.json"
+    config = pinned_config_bytes(fixture.read_bytes())
+    # Existing reviewed tensor contract reconstructs the pinned review bytes.
+    # Tests do not need the ignored local attestation file.
+    rows = [[name, shape, dtype] for name, (shape, _, dtype) in sorted(_reviewed_tensors().items())]
+    return config, json.dumps(rows, separators=(",", ":")).encode()
+
+
+def test_pinned_full_width_semantic_plan(pinned_metadata):
+    plan = pinned_semantic_plan(*pinned_metadata)
+    assert plan["config_digest"] == PINNED_CONFIG
+    assert sha256(canonical_stream(PLAN_SCHEMA, plan)).hexdigest() == PINNED_PLAN
+    expected = [name for name, _ in blueprint({"family": "qwen2", "dimensions": {"layers": 24}})]
+    for mode, keys in (("prefill", 1), ("decode", 2)):
+        phase = plan[mode]
+        assert [op["id"] for op in phase["operations"]] == expected
+        assert phase["maximum_key_sequence"] == keys
+        assert len(phase["state_outputs"]) == 48
+        assert len(phase["state_inputs"]) == (48 if mode == "decode" else 0)
+        ops = {op["id"]: op for op in phase["operations"]}
+        for layer in range(24):
+            prefix = f"layer.{layer}."
+            assert ops[prefix + "q_heads"]["output_shape"] == [1, 14, 1, 64]
+            assert ops[prefix + "key_view"]["output_shape"] == [1, 2, keys, 64]
+            assert ops[prefix + "attention_scores"]["attributes"] == {"group_size": 7}
+            assert ops[prefix + "gate_proj"]["output_shape"] == [1, 1, 4864]
+            assert ops[prefix + "rope_k"]["attributes"]["theta"] == 1_000_000
+            prev = f"layer.{layer - 1}.mlp_residual" if layer else "token_lookup"
+            assert ops[prefix + "input_norm"]["inputs"] == [prev]
+            for offset, kind in enumerate(("key", "value")):
+                state = phase["state_outputs"][2 * layer + offset]
+                assert state == {"id": prefix + kind + "_append", "kind": kind, "layer": layer,
+                                 "shape": [1, 2, 2, 64], "maximum_sequence": 2}
+        assert ops["output_head"]["output_shape"] == [1, 151936]
+        assert ops["output_head"]["attributes"]["tied"] is True
+        assert ops["token_feedback"]["inputs"] == ["token_selection"]
+
+
+def test_pinned_metadata_and_plan_reject_substitutions(pinned_metadata):
+    config, storage = pinned_metadata
+    with pytest.raises(ValueError, match="config pin"):
+        pinned_semantic_plan(config.replace(b"1e-06", b"1e-6"), storage)
+    with pytest.raises(ValueError, match="storage pin"):
+        pinned_semantic_plan(config, storage.replace(b'"BF16"', b'"F16"', 1))
+
+    plan = pinned_semantic_plan(config, storage)
+    plan["decode"]["state_inputs"][-1]["kind"] = "key"
+    assert sha256(canonical_stream(PLAN_SCHEMA, plan)).hexdigest() != PINNED_PLAN
