@@ -1511,6 +1511,45 @@ rotary map and canonical manifest, and bind native totals and the
 metadata-child peak to the exact executable. The attestation cannot issue
 the expected manifest, operate a quote child or qualify those later gates.
 
+##### Private CPU-only publisher-header launcher (frozen, real cache unrun)
+
+`attest_publisher_header.py` joins the seven-file membership and four recorded
+parent pins to the retained-descriptor primitive. Before lookup it requires
+the separate lock and shard work ceilings, **270,055,808 bytes** for overlapping
+supervisor/reader runtimes, parser, descriptor and bounded controls/results,
+and **64 KiB** of scratch with the existing **2 GiB** disk reserve. These are
+admission charges; live aggregate RSS, headroom, pressure, swap and the
+monotonic **120 s** deadline still apply. The owned reader gets a private
+control file only after selection agrees with the pins. Its output is capped
+at 64 KiB and withheld until it exits successfully, the exact lock rechecks,
+scratch and leases retire, and a fresh monitored sample and handoff pass.
+Generated coverage is in `tests/test_fss_publisher_header.py`.
+
+Later, from a clean checkout of this packet and an exact same-source offline
+wheel already installed in a private Python 3.13 runtime, verify provenance
+and live Darwin telemetry as below. Only after separate authorization for the
+real cache read, invoke once with the trusted offline cache and private,
+pre-created empty scratch and reviewer directories (`RUNTIME`, `WHEEL`,
+`SCRATCH`, and `REVIEW` are absolute paths; reviewer directory mode 0700).
+The native package supplies only the existing Darwin telemetry; the reader
+does no native model work. Use a trusted checkout and Python environment.
+
+```sh
+set -eu
+set -C
+umask 077
+F="$PWD/crates/pllm-compiler/tests/fixtures/fss_decoder"
+"$RUNTIME/bin/python" -EB "$F/verify_quote_wheel.py" \
+  "$F" "$RUNTIME" "$WHEEL" --darwin-telemetry
+HF_HUB_OFFLINE=1 "$RUNTIME/bin/python" -EB "$F/attest_publisher_header.py" \
+  --pinned "$SCRATCH" >"$REVIEW/storage.json"
+```
+
+The redirected file is the private reviewer channel and stays empty on an
+attestation refusal; do not report or commit its rows. Stderr on success is
+aggregate-only. Confirm scratch emptiness before accepting the result. Do not
+retry on refusal or treat this as a full-width executable quote.
+
 The real private launcher still needs to join that reviewed packet and
 `_select_pinned_lock` to the metadata-only branch under the existing grants,
 lease and retirement checks. `supervise_generated_metadata` restricts model
