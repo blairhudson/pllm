@@ -442,8 +442,15 @@ The generated-only slice keeps the first-norm result and all three original
 backings in one private request. Its consuming test witness checks the
 scheduled continuation against the completed producer nonce and binding.
 The test compares both dealer packet reads and evaluator exchanges with the
-first-norm-only path; the continuation itself runs no new protocol. Run
-separately from the frozen native packet:
+first-norm-only path; the continuation itself runs no new protocol. The
+original backings and their leases move together. On successful continuation
+drop and dropped evaluator completion, the fixture samples each budget after
+its Q24 backing has been zeroized and freed, immediately before and after the
+row refunds. The original charge is 7,168 bytes per role; the dealer's attempt
+charge remains live until those refunds finish.
+
+Run this exact generated selector from the retention-fix commit in a separate
+native slot; it is outside the frozen `cd41802d` packet:
 
 ```sh
 RUST_MIN_STACK=8388608 cargo +1.85.1 test --locked --offline -j1 \

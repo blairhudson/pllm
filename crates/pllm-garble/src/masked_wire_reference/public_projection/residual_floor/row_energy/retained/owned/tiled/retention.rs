@@ -49,10 +49,22 @@ impl<'b, C: AllocationContext> Pending<'b, C> {
             leases,
             _attempt,
         } = self.request.0.ok_or(Error::Consumed)?.claim(roles)?;
-        let addresses = rows
+        let budgets = [dealer.budget, left.budget, right.budget];
+        let original = OriginalQ24 {
+            backing: Backings {
+                rows,
+                _retired: RefundSample { budgets, index: 0 },
+            },
+            _leases: leases,
+            _after_refund: RefundSample { budgets, index: 1 },
+            _attempt,
+        };
+        let addresses = original
+            .backing
+            .rows
             .each_ref()
             .map(|(_, _, row)| row.masks.as_ptr() as usize);
-        let [(position, wire, backing), l, r] = &rows;
+        let [(position, wire, backing), l, r] = &original.backing.rows;
         let identity = continuation_binding(self.schedule.commitment, wire);
         let prepared = dealer.prepare_borrowed(
             *position,
@@ -68,11 +80,9 @@ impl<'b, C: AllocationContext> Pending<'b, C> {
         let energy = finish_energy(prepared, pair)?;
         Ok(CompletedRequest(Some(ReadyRequest {
             energy,
-            rows,
+            original,
             addresses,
             identity,
-            _leases: leases,
-            _attempt,
         })))
     }
 }
@@ -91,11 +101,59 @@ fn continuation_binding(schedule: [u8; 32], wire: &Wire) -> [u8; 32] {
 
 pub(super) struct ReadyRequest<'b> {
     pub(super) energy: LocalGeneratedEnergy<'b>,
-    pub(super) rows: [(Position, Wire, Release); 3],
+    original: OriginalQ24<'b>,
     pub(super) addresses: [usize; 3],
     identity: [u8; 32],
+}
+
+impl ReadyRequest<'_> {
+    pub(super) fn rows(&self) -> &[(Position, Wire, Release); 3] {
+        &self.original.backing.rows
+    }
+}
+
+struct OriginalQ24<'b> {
+    // Drop fields in this order even when preparation or completion fails:
+    // zeroize and free all three backings before refunding their leases.
+    backing: Backings<'b>,
     _leases: [Lease<'b>; 3],
+    _after_refund: RefundSample<'b>,
     _attempt: Lease<'b>,
+}
+
+struct Backings<'b> {
+    rows: [(Position, Wire, Release); 3],
+    _retired: RefundSample<'b>,
+}
+
+type RefundTrace = [Option<[usize; 3]>; 2];
+
+thread_local! {
+    static REFUND_TRACE: std::cell::Cell<Option<RefundTrace>> = const { std::cell::Cell::new(None) };
+}
+
+struct RefundSample<'b> {
+    budgets: [&'b arithmetic::Budget; 3],
+    index: usize,
+}
+
+impl Drop for RefundSample<'_> {
+    fn drop(&mut self) {
+        REFUND_TRACE.with(|trace| {
+            if let Some(mut samples) = trace.get() {
+                samples[self.index] = Some(self.budgets.map(|budget| budget.used_bytes()));
+                trace.set(Some(samples));
+            }
+        });
+    }
+}
+
+/// Observe the live ledger after the backings drop, on both sides of the
+/// original leases' destructors rather than after the whole request returns.
+pub(super) fn observe_refund(drop_request: impl FnOnce()) -> [[usize; 3]; 2] {
+    REFUND_TRACE.with(|trace| trace.set(Some([None; 2])));
+    drop_request();
+    REFUND_TRACE.with(|trace| trace.take().unwrap().map(Option::unwrap))
 }
 
 impl<'b> CompletedRequest<'b> {
@@ -116,7 +174,7 @@ impl<'b> CompletedRequest<'b> {
     pub(super) fn witness(&self) -> Result<Wire, Error> {
         self.0
             .as_ref()
-            .map(|ready| floor_wire(&ready.rows[0].1))
+            .map(|ready| floor_wire(&ready.rows()[0].1))
             .ok_or(Error::Consumed)
     }
 }

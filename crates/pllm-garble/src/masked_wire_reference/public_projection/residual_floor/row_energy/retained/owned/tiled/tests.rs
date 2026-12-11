@@ -505,6 +505,12 @@ fn generated_q24_retention_borrows_then_moves_original_owners() {
         assert_eq!(typed.budget().used_bytes(), origin);
         assert!(budgets.iter().all(|budget| budget.used_bytes() == 0));
     };
+    let check_refund = |[before, after]: [[usize; 3]; 2]| {
+        let attempt = size_of::<Attempt<'_, C>>();
+        assert_eq!(before, [attempt + 7168, 7168, 7168]);
+        assert_eq!(after, [attempt, 0, 0]);
+        check_retired();
+    };
     let schedule = |expected| retention::Schedule::check(first, second, expected).unwrap();
     let (legacy, _, _, legacy_used) = run(false, false);
     assert!(legacy.unwrap().is_none());
@@ -526,8 +532,12 @@ fn generated_q24_retention_borrows_then_moves_original_owners() {
     let ready = completed
         .take_for_assertion(schedule(expected), &predecessor)
         .unwrap();
-    let [dealer, left, right] = &ready.rows;
-    for ((_, _, row), address) in ready.rows.iter().zip(ready.addresses) {
+    assert_eq!(
+        budgets.each_ref().map(|budget| budget.used_bytes()),
+        retained_used
+    );
+    let [dealer, left, right] = ready.rows();
+    for ((_, _, row), address) in ready.rows().iter().zip(ready.addresses) {
         assert_eq!(row.masks.as_ptr() as usize, address);
         assert_eq!(row.masks.len() * size_of::<u64>(), 7168);
     }
@@ -546,8 +556,7 @@ fn generated_q24_retention_borrows_then_moves_original_owners() {
         Err(Error::Consumed)
     ));
     assert_eq!(PAIR_TRAFFIC.with(|traffic| traffic.get()), legacy_traffic);
-    drop(ready);
-    check_retired();
+    check_refund(retention::observe_refund(|| drop(ready)));
 
     let (original, expected, _, _) = run(true, false);
     let (replacement, _, _, _) = run(true, false);
@@ -599,8 +608,9 @@ fn generated_q24_retention_borrows_then_moves_original_owners() {
     check_retired();
 
     DROP_COMPLETION.with(|drop| drop.set(true));
-    assert!(matches!(run(true, false).0, Err(Error::Context)));
-    check_retired();
+    check_refund(retention::observe_refund(|| {
+        assert!(matches!(run(true, false).0, Err(Error::Context)));
+    }));
     assert!(matches!(run(true, true).0, Err(Error::Context)));
     check_retired();
     drop(run(true, false).0.unwrap().unwrap());
