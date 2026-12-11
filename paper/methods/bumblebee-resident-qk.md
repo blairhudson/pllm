@@ -1,10 +1,10 @@
 # BumbleBee resident K/V → QK
 
-One reference session runs `K0,V0,…,K4,V4,Q4` and forms 14 grouped
+One in-process session runs `K0,V0,…,K4,V4,Q4` and forms 14 grouped
 query-head scores over five committed keys. The two role-local owners
 retain the independently scaled projected V shares; the score operator
 reads K only. Only the 70 terminal signed scores are reconstructed, after
-the owners and peers retire. This is an in-process qualification.
+the owners and peers retire.
 
 Generated checkpoint-free tests exercise exact-score/FP64 parity, late V
 refusal (four committed pairs preserved; V floor, Q floor and score
@@ -36,8 +36,50 @@ offline/thread limits, and the 600 s outer deadline. The pinned selectors
 use `PLLM_TEST_BUMBLEBEE_PINNED_RESIDENT_QK=1` and an absolute local
 `PLLM_BUMBLEBEE_PINNED_RESIDENT_QK_CACHE`. Run pinned cases only after
 generated native qualification and a reviewed publisher/installation
-binding. Retain the monitored score report separately from refusal
-properties, and confirm process retirement and swap counters at handoff.
+binding. Stage the monitored score report and JUnit together; confirm
+process retirement and swap counters at handoff.
+
+## Trained Qwen layer-0 joined score: one-shot PASS
+
+The reviewed pinned run `run.cbxVnlol` used source
+`005b814e02162c44646bcbf5d404c0dade2ac05c`, launcher `6fe8c346…` and
+publication helper `65f0515a…`. Exact installed origins, both publisher
+pins, both selection pins, and the generated prerequisite passed
+binding. The single local run passed all three ordered arms in 209.31 s
+of pytest time (210.25 s launcher wall time):
+
+| Measured gate | Late V | Late Q | Score |
+| --- | ---: | ---: | ---: |
+| Test time (s) | 47.069 | 77.763 | 84.231 |
+| Retained byte-identical K/V rows per role | 4 | 5 | — |
+| Terminal openings | 0 | 0 | 1 |
+| Floors consumed / canceled | 9 / 2 | 10 / 1 | 11 / 0 |
+| Lift pairs spent and retired | 5,120 | 8,704 | 8,704 |
+| Unissued lift addresses canceled | 3,584 | 0 | 0 |
+| Sampled aggregate peak RSS (B) | 217,890,816 | 233,029,632 | 244,973,568 |
+| Minimum sampled availability (B) | 9,463,693,312 | 9,780,133,888 | 9,299,197,952 |
+
+Each injected final-lane fault preserved both roles' prior KV state,
+canceled the unused score triple, and retired material and peers before
+the next arm. Neither fault opened or published a result. The complete
+arm matched all **70 signed codes** against the independent integer
+oracle. The FP64 comparison gave **0.01656% NRMSE** and **0.05889%**
+maximum error/reference RMS (limits 1% and 5%).
+
+Launch availability was 11,156,209,664 B against the 4,598,597,448 B
+estimated floor. Pressure stayed normal; swap used stayed at
+2,143,027,200 B and Mach Swapouts at 92,303,281 pages through final
+retirement. After verdict consistency, scratch cleanup and final
+telemetry, one exclusive directory rename published the score JSON and
+PASS JUnit under `accepted/`; the JSON matches the JUnit score property.
+No owned process group or staging remained.
+
+Ordinary output is retained locally at
+`target/bumblebee-pinned-joined-packet/run.cbxVnlol/`: `native.log`,
+`accepted/native.xml` (`f39af836…`),
+`accepted/bumblebee-resident-qk-score.json` (`e4d930c4…`), and host/process
+samples. This pass covers one trained layer-0 score join. Trained softmax,
+context, and full generation remain unqualified.
 
 ## First attention gate
 
@@ -50,6 +92,33 @@ unit `S_l`, and the exact signed rounding rule. Certify that
 `|logit| <= 1/2`. A ring64 QK bound alone does not establish this domain.
 Fail closed if public bounds cannot establish it; do not open or clip
 scores to enter the polynomial.
+
+**Retained evidence cannot certify the trained Q20 domain.** The accepted
+JSON/JUnit and earlier trained score evidence retain source/plan digests,
+parity, and resource measurements. They do not retain producer lane bounds
+or an authenticated inequality against the exact trained score scale.
+The digests bind descriptors; they do not reveal their bound tables.
+BFV noise budgets, ring64 safety, and integer/FP64 parity do not bound
+every admitted logit. Observed private scores are not admission inputs.
+
+The smallest missing producer certificate can reuse the existing owners.
+For the exact authenticated trained selection, bind the publisher and both
+selection pins, score-composition digest, ordered Q/K floor owners and
+their exact scales and bounds (or a verified derivation of those bounds).
+Take each lane bound as `ceil(wide_bound/2^25)`, which covers mathematical
+floor at the negative endpoint. For each query head `h` and causal key `t`
+compute `B[h,t] = sum_i Q[h,i]*K[t,h//7,i]` over 64 lanes. The current
+profile needs `max(B[h,t]) <= 4*S_q*S_k` and `max(B[h,t]) < 2^62`,
+using the same committed scale and conversion at admission. A Q20 context
+certificate would also bind the ordered V owners and establish
+`2^21 * max_c(sum_t V[t,c]) < 2^62` before issuing context material.
+
+The checkpoint-free oracle in `ebd889b8` checks the same owner derivation
+on generated descriptors: the inclusive score endpoint passes, one code
+over refuses, and the weighted endpoint at `2^62` refuses. This validates
+the control, not a trained envelope. A producer must still attest the
+actual trained bounds for the authenticated selection; missing, mismatched,
+or over-limit certificates fail closed before context material issuance.
 
 Then commit a five-position normalization and weighted-V schedule, with
 certified positive normalizer/reciprocal range, probability error and
