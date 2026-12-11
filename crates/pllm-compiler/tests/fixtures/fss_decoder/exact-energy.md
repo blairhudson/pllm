@@ -1629,10 +1629,26 @@ qualification-only generated exact-energy program (`execution_admitted=false`).
 The ordinary checked-energy profile
 `fusefss.dense-rope-checked-energy-ring50-q12.v1` needs its own plan and binding.
 
-Next exclusive slot: use a frozen clean checkout, an exact installed
-same-source release wheel and its digest, and a test executable from an ordinary
-locked single-job Cargo build of the same source. First run the checkpoint-free
-geometry command and verify the installed wheel:
+The `b2a307ac` packet stopped at the geometry test
+(`target/fss-metadata-b2a307ac.xa0kN30j/geometry.log`): ingestion and
+compile/prepare were 16,708,841 and 46,136,161 bytes. No checkpoint was
+opened and no native acknowledgement or metadata RSS sample was produced.
+The fixture used quoted `"0.000001"` where the pinned config has numeric
+`1e-06`, lowered as `"1e-6"`. The ledger charges each RMSNorm's retained
+epsilon string: `(2 × 24 + 1)` sites per graph, two graphs, four extra
+bytes per site, or 392 extra plan bytes. Ingestion charges one plan and
+compile/prepare charges three, so the two deltas are 392 and 1,176 bytes.
+The corrected geometry test binds the checked-in config to the publisher
+config digest and checks both representations. The exact totals, admission
+limits and table above remain unchanged: the 64 MiB scan allowance still
+dominates the scalar phase overlap, and no tape counts were measured.
+
+After independent review and a fresh exclusive slot, use a frozen clean
+checkout, an exact installed same-source release wheel and its digest, and
+a test executable from an ordinary locked single-job Cargo build of the
+same source. Require the checkpoint-free exact-config geometry and
+representation assertions to pass and verify the installed wheel before
+the gated metadata command:
 
 ```sh
 RUST_MIN_STACK=8388608 cargo +1.85.1 test --offline --locked -j 1 \

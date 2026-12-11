@@ -188,8 +188,20 @@ def test_reviewed_full_width_manifest_rejects_storage_dtype_substitution(contrac
     metadata, plan = bind_pinned(rows)
     assert (metadata.manifest_pin, metadata.rotary_count, len(metadata.inventory)) == (
         MANIFEST, 48, 290)
-    assert plan.spool.disk_bytes == 988_324_688
+    assert (metadata.price.hash_bytes, metadata.price.pread_bytes, metadata.price.pread_calls) == (
+        1_984_715_328, 996_617_505, 15_209)
+    assert (metadata.price.memory_bytes, metadata.price.disk_bytes) == (386_924_544, 1 << 20)
+    assert (plan.memory_bytes, plan.disk_bytes) == (336_592_896, 4_962_954_064)
+    assert (plan.backing_bytes, plan.spool.disk_bytes) == (3_973_580_800, 988_324_688)
     assert metadata.native_totals == plan.native_totals
+    totals = json.loads(metadata.acknowledgement)["totals"]
+    assert totals == dict(plan.native_totals) == {
+        "source_disk_bytes": 3_973_580_800,
+        "ingestion_peak_bound": 16_708_449,
+        "compile_prepare_peak_bound": 46_134_985,
+        "scan_allocation_cap": 64 << 20,
+        "work_limit": 1 << 38,
+    }
     name, shape, _ = rows[0]
     with pytest.raises(ValueError, match="attested shape/dtype"):
         bind_pinned(((name, shape, "F16"), *rows[1:]))

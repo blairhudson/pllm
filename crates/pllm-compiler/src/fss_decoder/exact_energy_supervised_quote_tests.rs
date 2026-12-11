@@ -300,29 +300,72 @@ fn exact_energy_generated_streaming_quote() {
 
 #[test]
 fn exact_energy_pinned_geometry_metadata_only() {
-    // Generated config with pinned geometry. No checkpoint resolution or data.
-    let mut config = dense_fixture_config(4864);
-    for (name, value) in [
-        ("hidden_size", 896),
-        ("num_hidden_layers", 24),
-        ("num_attention_heads", 14),
-        ("num_key_value_heads", 2),
-        ("vocab_size", 151936),
-        ("max_position_embeddings", 32768),
-        ("rope_theta", 1_000_000),
-    ] {
-        config[name] = serde_json::json!(value);
+    use sha2::{Digest, Sha256};
+
+    // Restore publisher formatting in the checked-in config fixture. Verify
+    // exact bytes without resolving the source or opening any checkpoint.
+    let config = include_str!("../../../../tests/fixtures/qwen25_0_5b_config.json")
+        .replace(
+            r#"["Qwen2ForCausalLM"]"#,
+            "[\n    \"Qwen2ForCausalLM\"\n  ]",
+        )
+        .replace("\"rms_norm_eps\": 1e-6", "\"rms_norm_eps\": 1e-06");
+    let config_pin = "18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45";
+    assert_eq!(
+        format!("{:x}", Sha256::digest(config.as_bytes())),
+        config_pin
+    );
+    let preflight = |config: &str| {
+        crate::fss_decoder::sdk::preflight_source_with_capacity(
+            config.as_bytes(),
+            1,
+            2,
+            crate::fss_decoder::sdk::DENSE_ROPE_CHECKED_NUMERIC,
+            Capacity::Decoder,
+        )
+        .unwrap()
+    };
+    let admitted = &preflight(&config);
+    let quoted_decimal =
+        preflight(&config.replace("\"rms_norm_eps\": 1e-06", "\"rms_norm_eps\": \"0.000001\""));
+
+    // Numeric epsilon lowers to "1e-6"; the stopped fixture used verbatim
+    // "0.000001". Each RMSNorm owns its own copy in both graphs.
+    for (source, epsilon) in [(admitted, "1e-6"), (&quoted_decimal, "0.000001")] {
+        for graph in [&source.plan.prefill, &source.plan.decode] {
+            let norms: Vec<_> = graph
+                .operations
+                .iter()
+                .filter(|op| op.operator == pllm_models::ModelOperator::RmsNorm)
+                .collect();
+            assert_eq!(norms.len(), 2 * 24 + 1);
+            assert!(norms
+                .iter()
+                .all(|op| op.attributes["epsilon"].as_str() == Some(epsilon)));
+        }
     }
-    let config = serde_json::to_vec(&config).unwrap();
-    let builder = SourceBuilder::new_with_capacity(
-        &config,
-        1,
-        2,
-        crate::fss_decoder::sdk::DENSE_ROPE_CHECKED_NUMERIC,
-        Capacity::Decoder,
-    )
-    .unwrap();
-    let admitted = builder.admitted().unwrap();
+    let extra = 2 * (2 * 24 + 1) * ("0.000001".len() - "1e-6".len());
+    let numeric = admitted.phase_admission;
+    let quoted = quoted_decimal.phase_admission;
+    assert_eq!(quoted.inventory_owned_bound, numeric.inventory_owned_bound);
+    assert_eq!(quoted.plan_owned_bound, numeric.plan_owned_bound + extra);
+    assert_eq!(
+        quoted.compile_external_bytes,
+        numeric.compile_external_bytes + extra
+    );
+    assert_eq!(
+        quoted.serialization_peak_bound,
+        numeric.serialization_peak_bound + 2 * extra
+    );
+    assert_eq!(
+        quoted.ingestion_peak_bound,
+        numeric.ingestion_peak_bound + extra
+    );
+    assert_eq!(
+        quoted.compile_prepare_peak_bound,
+        numeric.compile_prepare_peak_bound + 3 * extra
+    );
+    assert_eq!(quoted_decimal.source_disk_bytes, admitted.source_disk_bytes);
     assert_eq!(admitted.source_shapes.len(), 290);
     assert_eq!(admitted.rotary_shapes.len(), 48);
     assert_eq!(
@@ -343,7 +386,6 @@ fn exact_energy_pinned_geometry_metadata_only() {
         admitted.source_layouts["model.embed_tokens.weight"],
         "rows_features"
     );
-    use sha2::{Digest, Sha256};
     let mut inventory_hash = Sha256::new();
     let mut tensors = std::collections::BTreeMap::new();
     for (name, shape) in &admitted.source_shapes {

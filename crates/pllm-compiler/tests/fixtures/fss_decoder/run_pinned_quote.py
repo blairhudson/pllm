@@ -8,7 +8,9 @@ import sys
 from pathlib import Path
 
 # Independent expectations: reviewed Qwen2 storage/rotary semantics and the
-# historical df885bd0 geometry quote. The new executable must match these.
+# historical df885bd0 geometry quote with numeric RMS epsilon (lowered to
+# "1e-6"). Quoted "0.000001" adds four owned bytes per RMS op in both graphs.
+# The exact-config native executable must match these totals.
 ATTESTED_STORAGE = "2f6d91260112711a31ddfe8cd51c2b1fb6268862a57edd5f0a21848138893cb8"
 MANIFEST = "c8bce91099d732ff8abab46b87e119946a67b1652e6bff6447b9c378959b0e3c"
 TENSOR_LAYOUT = "6ec9ca5cd4b39874fbff4717355eb3542f033391a0a301957295bca70ac46db7"
