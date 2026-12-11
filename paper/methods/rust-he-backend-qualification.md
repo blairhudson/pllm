@@ -1379,19 +1379,52 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   Retain the existing staging quote (832,942,080 B estimated RSS
   including margin, 2,894,798,112 B available at launch, 1 GiB ongoing,
   sampled 8 GiB aggregate cap, normal pressure and zero swap growth),
-  285 s cooperative and 300 s external deadlines. Run from an
-  independently reviewed isolated checkout with the reviewed interpreter
-  and exact installed resource observer pinned above; verify import
-  origins and observer hash before launch, then require final supervisor
-  acceptance after descriptor retirement. Set `LOCAL_PINNED_QWEN_SNAPSHOT`
-  and `PYTHON_BIN` to their reviewed absolute paths:
+  285 s cooperative and 300 s external deadlines. Use the isolated
+  launch below: the ordinary checkout's ignored extension can shadow
+  the reviewed installed observer.
+
+  Prepare once from the repository root. The detached checkout uses
+  `58d1cab7969ae541a012159eee88f9482c60a7cd`, tree
+  `3503b5ac1375f7f0bfcfd6cc708eeaaddb8d9dea`. Its only untracked entry
+  must be the observer link. Keep the installed environment and checkout
+  frozen between preparation and execution.
 
   ```sh
-  HF_HUB_OFFLINE=1 UV_OFFLINE=1 PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
+  REPO="$PWD"
+  ROOT="$REPO/target/openfhe-v1.6.1/single-distractor-58d1cab7"
+  PYTHON_BIN="$REPO/.venv/bin/python"
+  LAUNCHER="$REPO/examples/benchmarks/openfhe_post_rms_bound_launch.py"
+  git worktree add --detach "$ROOT" 58d1cab7969ae541a012159eee88f9482c60a7cd &&
+    ln -s "$REPO/.venv/lib/python3.13/site-packages/pllm/_native.abi3.so" \
+      "$ROOT/python/pllm/_native.abi3.so"
+  ```
+
+  The launcher uses `-I -S -B` to exclude ambient `PYTHONPATH`, cwd and
+  site startup hooks. It verifies CPython 3.13.15 executable SHA-256
+  `7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d`,
+  `pyvenv.cfg` SHA-256
+  `7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545`,
+  tracked source identity, reader/controller file digests, and resolved
+  observer path and SHA-256
+  `3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f`.
+  It verifies loaded module origins in the same process before calling
+  the frozen screen. `--binding-only` stops there; `--generated` runs
+  the 60,480-candidate control without a model path. Both passed.
+  Pointing the observer link at the original source-tree extension
+  (`f9de6f73…`) exited 2 before load.
+
+  After separate admission, set `LOCAL_PINNED_QWEN_SNAPSHOT` to the
+  reviewed absolute path and run once. Final supervisor acceptance
+  still follows descriptor retirement.
+
+  ```sh
+  printf '%s  %s\n' \
+    3e571995f360676f0d1d521a213ba141bb2a7c0f5b7e0bbdee139d7feba004e8 \
+    "$LAUNCHER" | shasum -a 256 -c - >&2 &&
+    HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
-    PYTHONPATH="$PWD/python:$PWD" timeout -k 10s 300s \
-    "$PYTHON_BIN" -u -m examples.benchmarks.openfhe_post_rms_ideal_screen \
-    --single-distractor --checkpoint "$LOCAL_PINNED_QWEN_SNAPSHOT"
+    /usr/bin/timeout -k 10s 300s "$PYTHON_BIN" -I -S -B -u "$LAUNCHER" \
+    --root "$ROOT" --interpreter "$PYTHON_BIN" --checkpoint "$LOCAL_PINNED_QWEN_SNAPSHOT"
   ```
 
   To reproduce the generated timing, run
