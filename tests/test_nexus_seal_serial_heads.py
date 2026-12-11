@@ -422,3 +422,36 @@ def test_serial_quote_prices_extended_pair_lifetime(monkeypatch):
     assert two["launch_available_bytes"] == preflight.SERIAL_FLOOR == 11_291_728_800
     with pytest.raises(SystemExit, match="reason=quote"):
         preflight.check(single, None, None, None, serial_heads=True)
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_generated_entry_checks_lanes_and_stops_before_decode(session, transport, monkeypatch, tmp_path, fault):
+    client, provider, _, inputs, encrypted = session
+    connection, exited = transport
+    marks = []
+    resources = SimpleNamespace(
+        observe=lambda *, launch: marks.append(("admission", launch)), phase=marks.append, connect=object(),
+    )
+    opened = []
+
+    def open_session(*args, **kwargs):
+        opened.append(kwargs)
+        return client, connection
+
+    # Socket setup has already gone through the real entry with fake keys.
+    monkeypatch.setattr(ckks_provider, "open_session", open_session)
+    if fault:
+        with pytest.raises(ValueError, match="evaluator refused the wrong second head"):
+            serial.generated_control(None, None, tmp_path, resources, fault=True)
+        assert exited.result(timeout=1) == 1
+        assert marks == [("admission", True), b"S", b"P", b"R"]
+        assert len(inputs) == 3 and len(encrypted) == 4
+    else:
+        report = serial.generated_control(None, None, tmp_path, resources)
+        assert exited.result(timeout=1) == 0
+        assert marks == [("admission", True), b"S", b"P", b"D", b"R"]
+        assert (report["setup_count"], report["exchanges"], report["input_ciphertexts"],
+                report["context_lanes_checked"]) == (1, 4, 8, 640)
+        assert len(inputs) == len(encrypted) == 8
+    assert len(opened) == 1 and opened[0]["queries"] == 4
+    assert not client.alive and not provider.alive and all(ref() is None for ref in inputs)

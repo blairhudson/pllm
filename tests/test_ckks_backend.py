@@ -1222,6 +1222,64 @@ with closing(socket.socket(fileno=int(sys.argv[1]))) as control, \\
     assert list(tmp_path.iterdir()) == ([output] if fault is None else [])
 
 
+@pytest.mark.parametrize("fault", [False, True])
+def test_supervised_nexus_generated_phase_observations(monkeypatch, tmp_path, fault):
+    from examples.benchmarks import qwen_thor_diagonal_attention as experiment
+    from pllm.runtime import host_swap
+    from pllm.runtime.benchmark_resources import ExecutionResourceScope
+
+    launch = ExecutionResourceScope.launch
+    children = []
+    scope = None
+    output = tmp_path / "generated.json"
+
+    def launch_fake(resources, factory, command, **kwargs):
+        nonlocal scope
+        scope = resources
+        if "--nexus-generated-worker" in command:
+            assert command[-3] == ("fault" if fault else "success")
+            code = """
+import json, socket, sys
+with socket.socket(fileno=int(sys.argv[1])) as control, socket.socket(fileno=int(sys.argv[2])) as client:
+    bad = sys.argv[3] == "fault"
+    for marker in (b"L", b"S", b"E", b"P"):
+        control.sendall(marker)
+        assert control.recv(1) == marker
+    client.sendall(b"F" if bad else b"C")
+    assert client.recv(1) == b"X"
+    for marker in ([b"R"] if bad else [b"D", b"R"]):
+        control.sendall(marker)
+        assert control.recv(1) == marker
+    print(json.dumps({"error": "ValueError: generated NEXUS evaluator refused the wrong second head"}
+                     if bad else {"report": {"input_ciphertexts": 8}}))
+"""
+            command = [sys.executable, "-c", code, *command[-2:], command[-3]]
+        else:
+            assert command[-2] == "--serial-evaluator"
+            code = ("import socket, sys; s=socket.socket(fileno=int(sys.argv[1]));"
+                    "bad=s.recv(1)==b'F'; s.sendall(b'X'); assert not s.recv(1); sys.exit(int(bad))")
+            command = [sys.executable, "-c", code, command[-1]]
+        child = launch(resources, factory, command, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(12))
+    monkeypatch.setattr(ExecutionResourceScope, "launch", launch_fake)
+    if fault:
+        with pytest.raises(ValueError, match="wrong second head"):
+            experiment.supervised_nexus(None, output, serial_heads=True, generated_fault=True)
+        assert "decode" not in scope.phase_rss and not output.exists()
+    else:
+        experiment.supervised_nexus(None, output, serial_heads=True)
+        report = json.loads(output.read_text())
+        assert set(report["phase_rss"]) == {"startup", "setup", "prefill", "decode", "retirement", "retired"}
+        assert all(row["samples"] >= 1 and row["sampled_peak_aggregate_rss_bytes"] > 0
+                   for row in report["phase_rss"].values())
+        assert report["complete"] and report["evaluator_exit_code"] == 0
+    assert [child.returncode for child in children] == [0, int(fault)]
+    assert scope.monitor_exited
+
+
 @pytest.mark.parametrize("rows,prefix", [(4, 4), (1, 5)])
 def test_nexus_feedback_generated_recipe(rows, prefix):
     from examples.benchmarks import qwen_thor_diagonal_attention as experiment

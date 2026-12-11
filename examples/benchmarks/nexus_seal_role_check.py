@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 from importlib.machinery import ExtensionFileLoader, SourceFileLoader
+from importlib.metadata import version
 from importlib.util import find_spec
 from pathlib import Path
 import sys
@@ -28,6 +29,8 @@ def check(role, site, *, serial_heads=False):
     }[role]
     if serial_heads:
         provider_hash = SERIAL_PROVIDER_SHA256
+        if version("tenseal") != "0.3.17":
+            raise ValueError("wrong TenSEAL version")
     if (sys.flags.isolated != (role == "evaluator") or not sys.dont_write_bytecode
             or sys.pycache_prefix != "/dev/null" or not Path("/dev/null").is_char_device()):
         raise ValueError("wrong role or bytecode-cache mode")

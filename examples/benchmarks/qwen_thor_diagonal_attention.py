@@ -409,8 +409,11 @@ class _NexusWorkerControl:
         self._request(b"E")
         return self.evaluator
 
+    def phase(self, marker):
+        self._request(marker)
 
-def _nexus_worker(checkpoint, control_fd, evaluator_fd, *, serial_heads=False):
+
+def _nexus_worker(checkpoint, control_fd, evaluator_fd, *, serial_heads=False, generated_fault=False):
     with socket.socket(fileno=control_fd) as channel, socket.socket(fileno=evaluator_fd) as evaluator:
         resources = _NexusWorkerControl(channel, evaluator)
         try:
@@ -421,15 +424,21 @@ def _nexus_worker(checkpoint, control_fd, evaluator_fd, *, serial_heads=False):
 
                 nexus_seal_role_check.check("controller", Path(get_path("purelib")), serial_heads=True)
             resources.check()
-            report = benchmark(nexus=True, checkpoint=checkpoint, resources=resources,
-                               connect=resources.connect, serial_heads=serial_heads)
+            if checkpoint is None:
+                import _sealapi_cpp as seal
+
+                with TemporaryDirectory(prefix="pllm-ckks-diagonal-") as directory:
+                    report = serial.generated_control(seal, _native, Path(directory), resources, fault=generated_fault)
+            else:
+                report = benchmark(nexus=True, checkpoint=checkpoint, resources=resources,
+                                   connect=resources.connect, serial_heads=serial_heads)
             result = json.dumps({"report": report}, allow_nan=False)
         except Exception as exc:
             result = json.dumps({"error": f"{type(exc).__name__}: {exc}"[:4096]})
         print(result, flush=True)
 
 
-def _run_nexus_worker(checkpoint, resources, scratch, *, serial_heads=False):
+def _run_nexus_worker(checkpoint, resources, scratch, *, serial_heads=False, generated_fault=False):
     deadline = resources.operation_deadline(NEXUS_TIMEOUT)
     environment = dict(os.environ, TMPDIR=str(scratch))
     module = "examples.benchmarks.qwen_thor_diagonal_attention"
@@ -439,16 +448,18 @@ def _run_nexus_worker(checkpoint, resources, scratch, *, serial_heads=False):
         # Both children are direct scope-owned processes. The benchmark worker
         # receives only the client endpoint; the evaluator receives its peer.
         fds = (worker_control.fileno(), client.fileno())
+        worker_args = (["--nexus-generated-worker", "fault" if generated_fault else "success"] if checkpoint is None
+                       else ["--nexus-serial-worker" if serial_heads else "--nexus-worker", str(checkpoint)])
         worker = resources.launch(
             subprocess.Popen, [sys.executable, "-B", "-X", "pycache_prefix=/dev/null", "-m", module,
-                                "--nexus-serial-worker" if serial_heads else "--nexus-worker",
-                                str(checkpoint), *(str(fd) for fd in fds)],
+                               *worker_args, *(str(fd) for fd in fds)],
             pass_fds=fds, env=environment, result_limit=NEXUS_RESULT_BYTES,
         )
         worker_control.close()
         client.close()
         evaluator_process = None
-        checkpoint_admitted = False
+        worker_admitted = False
+        generated_phase = None
         while True:
             resources.check()
             control.settimeout(min(resources.policy.interval_seconds, resources.remaining(deadline)))
@@ -458,10 +469,11 @@ def _run_nexus_worker(checkpoint, resources, scratch, *, serial_heads=False):
                 continue
             if not operation:
                 break
-            if operation == b"L" and not checkpoint_admitted:
+            if operation == b"L" and not worker_admitted:
                 resources.observe(launch=True)
-                checkpoint_admitted = True
-            elif operation == b"E" and checkpoint_admitted and evaluator_process is None:
+                worker_admitted = True
+            elif (operation == b"E" and worker_admitted and evaluator_process is None
+                  and (checkpoint is not None or generated_phase == b"S")):
                 fd = evaluator.fileno()
                 command = ckks_provider.evaluator_command(fd, pinned=True)
                 if serial_heads:
@@ -473,31 +485,73 @@ def _run_nexus_worker(checkpoint, resources, scratch, *, serial_heads=False):
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 evaluator.close()
+            elif checkpoint is None and (
+                (operation == b"S" and worker_admitted and generated_phase is None)
+                or (operation == b"P" and evaluator_process is not None and generated_phase == b"S")
+                or (operation == b"D" and not generated_fault and generated_phase == b"P")
+                or (operation == b"R" and generated_phase in (b"S", b"P", b"D"))
+            ):
+                generated_phase = operation
+                resources.mark_phase({b"S": "setup", b"P": "prefill", b"D": "decode", b"R": "retirement"}[operation])
             elif operation != b"C":
                 raise ValueError("invalid NEXUS worker resource gate sequence")
             control.sendall(operation)
 
         if evaluator_process is not None:
-            resources.communicate(evaluator_process, timeout=min(1, resources.remaining(deadline)))
+            remaining = resources.remaining(deadline)
+            resources.communicate(evaluator_process, timeout=remaining if checkpoint is None else min(1, remaining))
         result = json.loads(resources.collect_bounded_result(worker, timeout=resources.remaining(deadline)))
         if isinstance(result, dict) and result.keys() == {"error"} and isinstance(result["error"], str):
+            if generated_fault and result["error"] == f"ValueError: {serial.GENERATED_FAULT_REFUSAL}":
+                if generated_phase != b"R" or evaluator_process is None or evaluator_process.returncode != 1:
+                    raise RuntimeError("generated NEXUS fault did not retire the refusing evaluator")
             raise ValueError(f"NEXUS benchmark worker failed: {result['error']}")
         if evaluator_process is None or evaluator_process.returncode != 0:
             raise RuntimeError("CKKS evaluator retirement failed")
         if not isinstance(result, dict) or result.keys() != {"report"} or not isinstance(result["report"], dict):
             raise ValueError("invalid NEXUS benchmark worker result")
+        if checkpoint is None and (generated_fault or generated_phase != b"R"):
+            raise RuntimeError("incomplete generated NEXUS resource gate sequence")
         report = result["report"]
         report["evaluator_exit_code"] = evaluator_process.returncode
         return report
 
 
-def supervised_nexus(checkpoint, output, *, serial_heads=False):
+def _generated_resource_scope(base, policy):
+    """Label the supervisor's own checked aggregate samples, with no second sampler."""
+
+    class GeneratedResourceScope(base):
+        def __init__(self):
+            super().__init__(policy)
+            self.phase = "startup"
+            self.phase_rss = {}
+
+        def mark_phase(self, phase):
+            with self._owned(self.operation_deadline()):
+                self.phase = phase
+            self.observe()
+
+        def _process_sample(self, started, *, enforce=True, failure_record=None):
+            aggregate = super()._process_sample(started, enforce=enforce, failure_record=failure_record)
+            row = self.phase_rss.setdefault(self.phase, {"samples": 0, "sampled_peak_aggregate_rss_bytes": 0})
+            row["samples"] += 1
+            row["sampled_peak_aggregate_rss_bytes"] = max(row["sampled_peak_aggregate_rss_bytes"], aggregate)
+            return aggregate
+
+    return GeneratedResourceScope()
+
+
+def supervised_nexus(checkpoint, output, *, serial_heads=False, generated_fault=False):
     from examples.benchmarks.openfhe_ckks_continuation import ckks_resource_policy
     from pllm.metrics.benchmark_runner import _ReportStage
     from pllm.runtime.benchmark_resources import ExecutionResourceScope
 
+    if (checkpoint is None and not serial_heads) or (generated_fault and checkpoint is not None):
+        raise ValueError("generated NEXUS requires the checkpoint-free serial schedule")
     quote = nexus_resource_quote(serial_heads=serial_heads)
-    resources = ExecutionResourceScope(ckks_resource_policy(quote))
+    policy = ckks_resource_policy(quote)
+    resources = (_generated_resource_scope(ExecutionResourceScope, policy) if checkpoint is None
+                 else ExecutionResourceScope(policy))
     entry = resources._scopefull
     scratch = None
     try:
@@ -505,11 +559,16 @@ def supervised_nexus(checkpoint, output, *, serial_heads=False):
         if shutil.disk_usage(gettempdir()).free < quote["temporary_frame_cache_and_disk_bytes"]:
             raise ValueError("insufficient temporary disk space for NEXUS SEAL frames")
         scratch = Path(mkdtemp(prefix="pllm-nexus-"))
-        report = _run_nexus_worker(checkpoint, resources, scratch, serial_heads=serial_heads)
+        report = _run_nexus_worker(checkpoint, resources, scratch, serial_heads=serial_heads,
+                                   generated_fault=generated_fault)
         resources.begin_terminal()
         entry.run(entry.records["retire"])
         retired_scratch, scratch = scratch, None
         shutil.rmtree(retired_scratch)
+        if checkpoint is None:
+            resources.mark_phase("retired")
+            with resources._owned(resources.operation_deadline()):
+                report["phase_rss"] = {phase: row.copy() for phase, row in resources.phase_rss.items()}
         report["resource_quote"] = quote
         report["resource_policy"] = resources.freeze_diagnostics()
         report["complete"] = True
@@ -526,6 +585,8 @@ def supervised_nexus(checkpoint, output, *, serial_heads=False):
         try:
             entry.fail(exc)
         finally:
+            if checkpoint is None and resources.monitor_exited and resources.phase_rss:
+                exc.add_note(f"NEXUS generated phase RSS before refusal: {json.dumps(resources.phase_rss)}")
             if scratch is not None and entry.records["retire"].action_ack:
                 try:
                     shutil.rmtree(scratch)
@@ -535,6 +596,9 @@ def supervised_nexus(checkpoint, output, *, serial_heads=False):
 
 
 def main():
+    if len(sys.argv) == 5 and sys.argv[1] == "--nexus-generated-worker" and sys.argv[2] in ("success", "fault"):
+        _nexus_worker(None, int(sys.argv[3]), int(sys.argv[4]), serial_heads=True, generated_fault=sys.argv[2] == "fault")
+        return
     if len(sys.argv) == 5 and sys.argv[1] in ("--nexus-worker", "--nexus-serial-worker"):
         _nexus_worker(Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]),
                       serial_heads=sys.argv[1] == "--nexus-serial-worker")
@@ -544,6 +608,7 @@ def main():
     method.add_argument("--encrypted-softmax", action="store_true", help="use THOR-inspired encrypted softmax")
     method.add_argument("--nexus-softmax", action="store_true", help="use NEXUS-inspired encrypted softmax")
     method.add_argument("--resident-cache", action="store_true", help="keep one encrypted K/V pair across decode")
+    method.add_argument("--generated-serial", choices=("success", "fault"), help="run supervised checkpoint-free NEXUS")
     parser.add_argument("--checkpoint", type=Path, help="require trained supervision for the NEXUS feedback arm")
     parser.add_argument("--serial-heads", action="store_true", help="evaluate NEXUS query heads 0 and 1 serially")
     parser.add_argument("--output", type=Path, required=True)
@@ -552,6 +617,11 @@ def main():
         parser.error("--serial-heads requires trained --nexus-softmax")
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
+    if args.generated_serial:
+        if args.checkpoint is not None:
+            parser.error("--generated-serial forbids --checkpoint")
+        supervised_nexus(None, args.output, serial_heads=True, generated_fault=args.generated_serial == "fault")
+        return
     if args.nexus_softmax:
         if args.checkpoint is None or args.checkpoint.name != REVISION:
             parser.error("--nexus-softmax requires --checkpoint pointing to the pinned snapshot directory")

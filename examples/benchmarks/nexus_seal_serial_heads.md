@@ -81,6 +81,58 @@ native copies and destructors still need live confirmation. Estimated two-head
 inner traffic is 65,061,512 B (four exchanges, excluding outer framing);
 measured one-head traffic was 560,248,500 B including 511,980,352 B of setup.
 
+## Checkpoint-free live control
+
+After the artifact check, independent review and exclusive native slot, use
+the normal `nexus_seal_preflight --serial-heads`, then
+`qwen_thor_diagonal_attention --generated-serial success --output NEW.json`
+(both modules under `examples.benchmarks`). The separate `--generated-serial
+fault` attempt mislabels the second prefill head. It must get a framed refusal,
+retire the evaluator with status 1, skip decode, and leave no output. A generic
+setup error or disconnect is not evidence of the targeted refusal. Neither
+mode accepts a checkpoint. Success requires one setup, four exchanges, eight
+encrypted inputs and all 640 independently checked context lanes.
+
+The existing supervisor labels its own controller-plus-owned-process sampled
+RSS as `startup`, `setup`, `prefill`, `decode`, `retirement`, and `retired`. The
+setup window includes client key generation and worker/evaluator public-key
+transfer. During prefill and decode both workers coexist with the supervisor:
+one circuit, one Q at a time and one phase-local K/V pair, including the
+first-reply/second-encryption overlap. At retirement the last role objects,
+native pools, sockets and temporary files can still be live; `retired` is
+sampled after child waits and scratch removal. The fault logs the sampled
+phases on refusal. Each phase peak is a maximum of same-window aggregate
+samples, not a sum of independent role peaks or a continuous RSS guarantee.
+
+Keep the full serial quote as a conservative estimate even though generated
+work has no loaded model or checkpoint cache: **8,474,496,640 B**
+estimated, with **115,437,952 B** slack to the sampled 8 GiB limit. The
+launch floor remains **11,291,728,800 B**; normal pressure, 1 GiB ongoing
+reserve, zero swap-used growth and unchanged Swapouts apply at 100 ms
+sampling. The supervised worker/role window remains 180 s. No generated
+live RSS measurements exist yet.
+
+### Restore requirements
+
+Use a clean disposable checkout and an isolated Python 3.13 environment.
+The historical installed `pllm/_native.abi3.so` matches the full `3c85c3f2`
+pin and its installed SHA-256/size `RECORD`; copy only those verified bytes
+into the disposable checkout. Install TenSEAL 0.3.17 from the locked CP313
+arm64 wheel; its `_sealapi_cpp` must match `218c23e6`. Leave the primary
+checkout and environment untouched.
+
+The historical installed runtime has provider `8373cfce`; the reviewed
+serial source is `a30911ea`. No inspected retained ordinary wheel contains
+serial `a30911ea` plus native `3c85c3f2`. The evaluator still needs an
+ordinary wheel install that passes both pins and all seven helper comparisons.
+Do not overlay the installed provider or native by hand. If a later normal
+wheel built from reviewed source cannot reproduce `3c85c3f2`, review it as
+a separate replacement artifact: bind the exact source revision, wheel SHA,
+installed `RECORD`, native SHA and interpreter/platform to the evaluator role;
+retain `a30911ea`, helper parity and TenSEAL pins; independently check the
+replacement's CKKS parameter geometry before approving any explicit new
+evaluator-native pin. The controller's historical pin remains separate.
+
 ## Gate for later trained 4+2
 
 1. Independently review the live scope, including phase/role memory, levels,
