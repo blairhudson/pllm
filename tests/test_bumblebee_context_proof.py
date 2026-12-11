@@ -80,3 +80,98 @@ def test_strict_weighted_limit(owner, delta):
 def test_score_only_owner_cannot_grant_context(owner):
     with pytest.raises(ValueError, match="generated-only admission"):
         replace(owner, generated_context=False).context_plan()
+
+
+@pytest.fixture
+def selected_owner():
+    """Synthetic pins exercise binding without claiming trained authentication."""
+    pins = proof.SelectionPins(*(str(n) * 64 for n in range(1, 5)))
+    rows, gamma, k, v, q = generated.fixture()
+    owner = resident._prepare(rows, gamma, (k, v, q), b"s" * 32, b"r" * 32,
+                              pins=pins.ordered()).composition
+    return owner, pins
+
+
+def test_selected_certificate_agrees_with_independent_oracle(selected_owner):
+    owner, pins = selected_owner
+    certificate = proof.certify_selected_owner(owner, pins)
+    proof.check_selected_owner(certificate, owner, pins)
+    scores, values = proof.owner_envelopes(owner)
+    expected = proof.range_oracle(scores, owner.projection.floor_scale * owner.kv.keys[0].floor_scale, values)
+    assert certificate.score_code_bound == expected["score_code_bound"]
+    assert certificate.weighted_code_bound == expected["weighted_code_bound"]
+    # floor25 maps the largest allowed signed-magnitude endpoint to 2**37.
+    # Even five such V endpoints fit the strict accumulator gap.
+    assert certificate.weighted_code_bound <= 5 * 2**58 < 2**62
+    with pytest.raises(ValueError, match="generated-only admission"):
+        owner.context_plan()
+
+
+@pytest.mark.parametrize("pin", ["publisher_config", "publisher_shard", "query_key", "key_value"])
+def test_selected_certificate_refuses_wrong_pin(selected_owner, pin):
+    owner, pins = selected_owner
+    certificate = proof.certify_selected_owner(owner, pins)
+    with pytest.raises(ValueError, match="differs from authenticated selection or owner"):
+        proof.check_selected_owner(certificate, owner, replace(pins, **{pin: "f" * 64}))
+
+
+@pytest.mark.parametrize("field", ["score_code_bound", "weighted_code_bound"])
+def test_selected_certificate_refuses_changed_bound(selected_owner, field):
+    owner, pins = selected_owner
+    certificate = proof.certify_selected_owner(owner, pins)
+    altered = replace(certificate, **{field: getattr(certificate, field) - 1})
+    with pytest.raises(ValueError, match="differs from authenticated selection or owner"):
+        proof.check_selected_owner(altered, owner, pins)
+
+
+def test_selected_certificate_refuses_replay_into_another_request(selected_owner):
+    owner, pins = selected_owner
+    certificate = proof.certify_selected_owner(owner, pins)
+    rows, gamma, k, v, q = generated.fixture()
+    other = resident._prepare(
+        rows, gamma, (k, v, q), b"s" * 32, b"x" * 32, pins=pins.ordered(),
+    ).composition
+    assert other.projection.plan == owner.projection.plan
+    with pytest.raises(ValueError, match="differs from authenticated selection or owner"):
+        proof.check_selected_owner(certificate, other, pins)
+
+
+@pytest.mark.parametrize("role,index", [("keys", 2), ("values", 3), ("query", None)])
+def test_selected_certificate_refuses_substituted_row_or_role(selected_owner, role, index):
+    owner, pins = selected_owner
+    certificate = proof.certify_selected_owner(owner, pins)
+    # Simulate distinct producer bytes at one slot, retaining valid geometry
+    # and units. A certificate from a different role or row cannot be reused.
+    if role == "query":
+        row = replace(owner.projection, row=replace(owner.projection.row, bias_digest="f" * 64))
+        other = replace(owner, query=replace(owner.query, projection=row))
+    else:
+        rows = list(getattr(owner.kv, role))
+        row = rows[index]
+        rows[index] = replace(row, row=replace(row.row, bias_digest="f" * 64))
+        kv = replace(owner.kv, **{role: tuple(rows)})
+        other = replace(owner, kv=kv, query=replace(owner.query, keys=kv.keys))
+    with pytest.raises(ValueError, match="differs from authenticated selection or owner"):
+        proof.check_selected_owner(certificate, other, pins)
+
+
+def test_selected_certificate_refuses_transposed_roles_and_schedule(selected_owner):
+    owner, pins = selected_owner
+    certificate = proof.certify_selected_owner(owner, pins)
+    with pytest.raises(ValueError, match="differs from authenticated selection or owner"):
+        proof.check_selected_owner(certificate, owner, replace(pins, query_key=pins.key_value, key_value=pins.query_key))
+    for rows in (owner.kv.keys, tuple(reversed(owner.kv.values))):
+        with pytest.raises(ValueError, match="row binding differs"):
+            replace(owner.kv, values=rows)
+
+
+def test_selected_certificate_refuses_context_wide_score_owner(selected_owner):
+    _, pins = selected_owner
+    rows, gamma, k, v, (qw, qb) = generated.fixture()
+    owner = resident._prepare(rows, gamma, (k, v, (2 * qw, qb)), b"s" * 32, b"r" * 32,
+                              pins=pins.ordered()).composition
+    score_scale = owner.projection.floor_scale * owner.kv.keys[0].floor_scale
+    bound = max(map(max, owner.query.score_bounds))
+    assert 4 * score_scale < bound < 2**62
+    with pytest.raises(ValueError, match="public logit bound"):
+        proof.certify_selected_owner(owner, pins)

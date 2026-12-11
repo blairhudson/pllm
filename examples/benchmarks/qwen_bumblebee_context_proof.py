@@ -1,9 +1,76 @@
 """Checkpoint-free oracle for the existing Q20 context profile and its owner bounds."""
 
+from dataclasses import dataclass
 from fractions import Fraction
+from hashlib import sha256
+import json
 
 from examples.benchmarks import qwen_bumblebee_generated_context as generated
 from examples.benchmarks import qwen_bumblebee_resident_qk as resident
+from pllm.runtime.shared_context import ExactDecodeContext
+
+
+@dataclass(frozen=True)
+class SelectionPins:
+    publisher_config: str
+    publisher_shard: str
+    query_key: str
+    key_value: str
+
+    def ordered(self):
+        pins = self.publisher_config, self.publisher_shard, self.query_key, self.key_value
+        if any(type(pin) is not str or len(pin) != 64
+               or any(c not in "0123456789abcdef" for c in pin) for pin in pins):
+            raise ValueError("invalid context selection pins")
+        if self.query_key == self.key_value:
+            raise ValueError("context selection transcripts must be distinct")
+        return pins
+
+
+@dataclass(frozen=True)
+class ContextRangeCertificate:
+    """Public producer envelope and commitment; carries no scores or shares."""
+
+    binding_sha256: str
+    score_code_bound: int
+    weighted_code_bound: int
+
+
+def certify_selected_owner(owner, authenticated_pins: SelectionPins):
+    """Derive a certificate from one trusted owner's public descriptors.
+
+    The caller must obtain the pins and owner together from authenticated
+    preparation. Never supply pins from the certificate or an untrusted peer.
+    This benchmark proof does not grant trained admission.
+    """
+    pins = authenticated_pins.ordered()
+    query = owner.projection
+    score_scale = query.floor_scale * owner.kv.keys[0].floor_scale
+    value_bounds = tuple(row.floor_bounds for row in owner.kv.values)
+    context = ExactDecodeContext(
+        f"{owner.score_operation()}.sum", score_scale, owner.query.score_bounds,
+        tuple(row.operation().hex() for row in owner.kv.values),
+        owner.kv.values[0].floor_scale, value_bounds,
+    )
+    # The composition already commits ordered row and role digests; the
+    # context digest also commits both bound tables, scales and Q20 schedule.
+    binding = sha256(json.dumps([
+        "pllm.bumblebee.selected-context-range.v1", pins,
+        query.plan.hex(), query.session.hex(), query.request.hex(),
+        owner.context_fingerprint(context),
+    ], separators=(",", ":")).encode()).hexdigest()
+    return ContextRangeCertificate(
+        binding,
+        max(map(max, context.score_bounds)),
+        2**21 * max(map(sum, zip(*value_bounds, strict=True))),
+    )
+
+
+def check_selected_owner(certificate, owner, authenticated_pins: SelectionPins):
+    if type(certificate) is not ContextRangeCertificate or certificate != certify_selected_owner(
+        owner, authenticated_pins,
+    ):
+        raise ValueError("context range certificate differs from authenticated selection or owner")
 
 
 def owner_envelopes(composition):
