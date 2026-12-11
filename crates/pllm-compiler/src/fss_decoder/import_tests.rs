@@ -62,9 +62,10 @@ fn mixed_ieee_1_plus_2_matches_independent_source_pins() {
     use pllm_types::Digest;
     use WeightDtype::{Bf16, F16, F32};
 
-    // Independent Python reference: tests/fixtures/fss_decoder/source_digest_reference.py.
+    // Independent source and semantic-plan references: tests/fixtures/fss_decoder/.
     const IEEE: &str = "c1a3fe59c1124a174a4864d2a69bc69eebf9de564d309f015781f800dfb25df6";
     const Q12: &str = "15982cb0ad1e19d65de4f8f7036c4974bf7e86b1f19b5491e6af68cbe3edc963";
+    const SEMANTIC_PLAN: &str = "f064ff8ee1153f7047635c01c0993aaae79fea5414c388ce9e09419c31a38728";
     const BASE_EMBEDDING: u32 = 0x3e00_0000;
     const BASE_COSINE: u32 = 0x3f0a_5140;
 
@@ -170,6 +171,7 @@ fn mixed_ieee_1_plus_2_matches_independent_source_pins() {
             ("layer.0.rope_q", BASE_COSINE),
         ];
         let admitted = builder.admitted().unwrap();
+        assert_eq!(admitted.plan.digest().as_str(), SEMANTIC_PLAN);
         assert_eq!(
             admitted
                 .source_shapes
