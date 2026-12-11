@@ -91,42 +91,45 @@ def resource_quote(payload_bytes):
     }
 
 
+def measure_identity(probe, resources, gamma, operands):
+    """Run the generated pairs inside the caller's already-active resource scope."""
+    start = perf_counter()
+    runs = []
+    for replicate in range(REPLICATES):
+        for phase, expected in enumerate(operands):
+            payload = expected.tobytes()
+            print(f"CKKS identity: replicate={replicate} fixture_phase={phase}", file=sys.stderr, flush=True)
+            launch = perf_counter()
+            remaining = TIMEOUT - (launch - start)
+            if remaining <= 0:
+                raise TimeoutError("identity floor campaign deadline expired")
+            output = run_roles(
+                probe, payload, identity_floor_42=True, resources=resources,
+                continuation_evaluator_threads=1, timeout=remaining,
+            )
+            retired = perf_counter()
+            runs.append({
+                "replicate": replicate, "fixture_phase": phase,
+                "fixture_sha256": hashlib.sha256(payload).hexdigest(),
+                "role_launch_through_both_joins_seconds": retired - launch,
+                **compare(output, expected, gamma),
+            })
+    return {
+        "scope": "generated zero-operation diagnostics; no composed precision qualification",
+        "profile": {"ring": 131072, "slots": SLOTS, "scale_bits": 42, "scaling": "FLEXIBLEAUTO", "decode": "REAL"},
+        "arms": dict(zip(ARMS, ({"towers": towers, "level": 54 - towers, "degree": 1}
+                                 for towers in (ENTRY_TOWERS, RMS_TOWERS)), strict=True)),
+        "elapsed_seconds": perf_counter() - start,
+        "runs": runs,
+    }
+
+
 def live(probe):
     gamma, operands = fixture()
     quote = resource_quote(sum(expected.nbytes for expected in operands))
-
-    def measure(resources):
-        start = perf_counter()
-        runs = []
-        for replicate in range(REPLICATES):
-            for phase, expected in enumerate(operands):
-                payload = expected.tobytes()
-                print(f"CKKS identity: replicate={replicate} fixture_phase={phase}", file=sys.stderr, flush=True)
-                launch = perf_counter()
-                remaining = TIMEOUT - (launch - start)
-                if remaining <= 0:
-                    raise TimeoutError("identity floor campaign deadline expired")
-                output = run_roles(
-                    probe, payload, identity_floor_42=True, resources=resources,
-                    continuation_evaluator_threads=1, timeout=remaining,
-                )
-                retired = perf_counter()
-                runs.append({
-                    "replicate": replicate, "fixture_phase": phase,
-                    "fixture_sha256": hashlib.sha256(payload).hexdigest(),
-                    "role_launch_through_both_joins_seconds": retired - launch,
-                    **compare(output, expected, gamma),
-                })
-        return {
-            "scope": "generated zero-operation diagnostics; no composed precision qualification",
-            "profile": {"ring": 131072, "slots": SLOTS, "scale_bits": 42, "scaling": "FLEXIBLEAUTO", "decode": "REAL"},
-            "arms": dict(zip(ARMS, ({"towers": towers, "level": 54 - towers, "degree": 1}
-                                     for towers in (ENTRY_TOWERS, RMS_TOWERS)), strict=True)),
-            "elapsed_seconds": perf_counter() - start,
-            "runs": runs,
-        }
-
-    return supervise_ckks_control(measure, quote, stage_report=_encode_report)
+    return supervise_ckks_control(
+        lambda resources: measure_identity(probe, resources, gamma, operands), quote, stage_report=_encode_report,
+    )
 
 
 def main():
