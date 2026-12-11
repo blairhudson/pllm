@@ -1078,36 +1078,83 @@ was 11.4592 GiB with normal pressure. Fixture temp was empty; native
 processes, detached worktree registration and both scratch paths were
 verified gone. The exclusive slot was released.
 
-**Next generated proof on the trained path.** Extend the same one-pair
-896-input fixture with a role-local, material-free import stand-in. Reuse
-the retained `control::frame`/`receive` binding and pinned endpoint roles,
-the locally derived `NormSchedule`/gamma and `pair_binding` issuance, and
-the `ManagedRequest` single-use slot pattern (consume before pair I/O; no
-reconnect or new slot on refusal). Independently pin each role's expected
-descriptors and numerical certificate at local schedule admission. After the
-bilateral control barrier, issue a public test token per role tied to that
-admission and spend the corresponding role slot once at the mock importer.
-Require one dealer issue and one mock import per role on success, with
-original backing custody through the consuming call. For pre-issuance
-faults, require zero issue/import entries and exact retirement: authentic
-stale issuance from the correct role, independent descriptor and certificate
-mutations, deadline after first ACK, second ADMIT send failure, and malformed
-DELIVERED. Separately reject swapped-role or replayed tokens at the mock
-import boundary without another import or a reissued slot.
+### Generated one-use mock import
 
-**Mock import selector (source-only; native run pending).**
+**Native result (2026-12-11).** Frozen `55cb53553361854392964fcbb79bbf4b727ec343`
+passed this exact selector once under offline Rust 1.85.1 (`-j1`,
+`--exact --test-threads=1`); Cargo status was 0 and libtest reported one
+pass in 2.42 seconds:
 `masked_wire_reference::public_projection::residual_floor::row_energy::retained::owned::process::fixture::generated_pair_successor_imports_one_opaque_mock_token_per_role`
-uses the same 896-input pair and inherited role endpoints. The dealer sends
-one fixed-size public fixture record per role after both validated
-`DELIVERED` receipts. Each evaluator stages its local admission before pair
-I/O, burns it before validating the role and actual payload bytes, and checks
-that repeating the exact record cannot spend the slot again. The selector
-also checks prior-issuance ACK replay, independent descriptor and certificate
-mismatch, expiry after ACK 0, failed second `ADMIT`, malformed `DELIVERED`,
-wrong-role token, and changed payload bytes. It checks zero successor
-material bytes and the existing original-backing retirement observations.
 
-Actual per-role native import remains held on the combined-transcript review
-above, including fresh independent roots and binding of exact correction/key
-bytes to the actual native nonce and admission. The mock test cannot clear
-that hold or qualify trained execution.
+| Case | ACK | ADMIT | DELIVERED | Dealer callback | Token writes | Accepted mock imports |
+| --- | --- | --- | --- | ---: | --- | --- |
+| Success | `11` | `11` | `11` | 1 | `11` | `11` |
+| Prior-issuance role-1 ACK replay | `11` | `00` | `00` | 0 | `00` | `00` |
+| Role-1 descriptor mismatch | `01` | `00` | `00` | 0 | `00` | `00` |
+| Role-1 certificate mismatch | `01` | `00` | `00` | 0 | `00` | `00` |
+| Deadline expires after ACK 0 | `01` | `00` | `00` | 0 | `00` | `00` |
+| Second ADMIT send fails | `11` | `01` | `00` | 0 | `00` | `00` |
+| Malformed role-1 DELIVERED | `11` | `11` | `01` | 0 | `00` | `00` |
+| Role-0 token on role-1 endpoint | `11` | `11` | `11` | 1 | `11` | `01` |
+| Role-1 payload byte changed | `11` | `11` | `11` | 1 | `11` | `01` |
+
+Role 0 is the low bit. The dealer reads a recognizable ACK before
+validating it, so `11` includes the stale role-1 ACK. The malformed
+`DELIVERED` is rejected and its altered kind does not count in the trace.
+Both evaluators stage their own admission before pair I/O and burn it before
+validating the received role and exact payload bytes. Every complete token
+read also checks that replaying the same bytes on the spent slot yields
+`Consumed`, including after failed validation.
+
+Late role-1 corruption leaves role 0's local mock import accepted. The
+dealer returns `Ok(None)` after both token writes because `DELIVERED`
+acknowledges the earlier `ADMIT` record; it never confirms import. All nine
+cases check original backing identity, destruction before lease refunds, zero
+final ledgers, zero successor material bytes, and no oracle files. This proves
+one-use mock custody and no output. It does not prove atomic import,
+bilateral import completion, or protected ingress.
+
+The log is `target/sigma-55cb5355-native.log`. Observer syntax check and
+smoke passed; fresh launch availability was 10.2408 GiB with 42.6566 GiB
+disk and normal pressure. Build/link took 51.12 seconds and peaked at
+1,859,715,072 sampled aggregate RSS bytes; fixture peak was 77,627,392 bytes.
+Minimum availability was 8,650,768,384 bytes. Peak and final swap-used deltas
+were 0 bytes; peak and final Mach `Swapouts` deltas were 0 pages. All evaluator
+children were reaped. Fixture temp was empty; owned native processes,
+detached worktree registration, checkout and disposable target were verified
+gone (`retired=True`). Post-cleanup availability was 10.7283 GiB with
+42.6582 GiB disk and normal pressure; the exclusive slot was released.
+
+**Next generated proof: gate successor use on both import receipts.**
+Extend the same one-pair fixture with public bytes and a counting successor
+callback. Reuse `control::frame`/`receive` on the original authenticated
+role endpoints, the `ManagedRequest` one-use admission pattern, and the
+conditional-output mailbox pattern in `typed/linear_activation/roles.rs`:
+local completion retains a private owner and grants no use by itself. Pin
+each role's expected context independently at local schedule admission:
+pair and issuance, ordered descriptors, certificate, a generated nonce, and
+the expected digest of its exact fixture payload. Never recover those
+expectations from the incoming record. Burn the role's slot before
+validation and retain the original backing with its lease in the staged
+mailbox through import or abort.
+
+An evaluator returns a distinct role-bound `IMPORTED` receipt only after
+consuming and validating its record. Bind the receipt to the same local
+admission and exact public payload digest; include no private word, mask,
+or digest of masked values. The dealer's one-use successor permit may enter
+the counting callback only after validating both exact `IMPORTED` receipts.
+Success must show one import per role and one successor use. Keep the
+late-corruption case (only role 0 imports) and add loss of the second
+`IMPORTED` receipt after both local imports, plus stale or wrong-role receipt
+substitution. Each fault must give zero successor use, no reissue or
+publication, and retirement of any staged owner before refund. This tests an
+authorization barrier without assuming that remote local imports roll back
+atomically.
+
+Actual per-role native import still requires independent combined-transcript
+review of each permitted principal's view across predecessor masks, fresh
+independent gate/up roots, refresh correction, native keys/messages and
+partial-delivery, abort and replay paths. Bind exact correction and key bytes
+to the actual native nonce, admission and role, and quote the charged refresh
+overlap through destruction before refund. Neither mock proof qualifies
+protected ingress or trained execution.
