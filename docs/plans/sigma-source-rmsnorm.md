@@ -376,3 +376,64 @@ first floor/energy attempt. It does not retain a separately scheduled
 one-use Q24 branch for the second norm. Wiring must wait for those owner
 contracts; a public pin, a native release packet or the first Q12 floor
 cannot substitute for them.
+
+### Owning the original O+skip row across the first norm
+
+The current bridge has no scheduled retention operation. `Attempt::prepare`
+in `retained/owned/tiled.rs` consumes `into_retained_q24` and obtains one
+zeroizing Q24 backing per principal with its original storage lease. The
+dealer's `prepare_backing` and each evaluator's `evaluate_backing` take a
+`Release` by value. Underneath, `issue_tiles` and `evaluate_tiles` already
+read borrowed slices, but `finish_energy` returns only the new Q12 floor
+owners and energy. The Q24 owners are gone before both energy receipts are
+accepted. `typed/internal_use.rs` has an ordered-use ledger and
+`typed/gapars_terminal.rs` has a parent-owned borrow for its fixed D43
+schedule. Neither authorizes a second use of this SIGMA residual.
+
+Use a single private generated request owner for both norm sites:
+
+1. Before O+skip issuance, have the protected range-gated path check a
+   fixed two-use schedule: first floor/energy, then operand 1 (`O+skip`) of
+   the `[down, O+skip]` join. Bind the schedule to the checked range
+   commitment (including phase and the original context and skip bindings),
+   the full first and second positions (plan, request, session, row,
+   operation, consumer and use ordinal), and the expected down predecessor.
+   Require the same request/session/row and the scheduled distinct consumer
+   slots. Include the schedule in the generated attempt commitment; keep
+   existing first-norm-only callers and their bindings unchanged.
+2. After `into_retained_q24` succeeds and all three `Slot::accept` calls
+   pass, bind the completed producer's nonce and backing binding to that
+   schedule. Keep each `Release`, `Wire` and original lease under the same
+   attempt. Factor the existing floor routines to borrow the local backing
+   and take a fresh metadata-only floor `Wire`; `bind` mutates its binding,
+   so it must not rewrite the retained Q24 identity. Keep the role-local
+   backings and leases together throughout the scoped evaluator workers.
+   The underlying tile protocols and completion exchange stay unchanged.
+3. Keep the pending second slot private until `finish_energy` accepts both
+   ordered receipts and both evaluator permits. The first-norm outputs can
+   drive the next operations within the owning request; the pending Q24
+   backing has no separate public handle. On second entry, take the pending
+   slot before checking the exact completed down producer and all three
+   scheduled roles and bindings. Only then move the originals into the
+   private ordered sum. A mismatch burns the slot (`Context` on the first
+   refusal, `Consumed` on reentry). Any error, cancellation or drop before
+   the join destroys the request-owned Q24 backings before refunding their
+   original leases. Do not accept raw `Release` or a public pin as authority
+   for this entry.
+
+The smallest checkpoint-free validation slice is the generated range-gated
+fixture with a private, test-only consuming assertion at the second slot.
+Use its second lane: `(-17 * -7) + (-2 * 4096) = -8073` Q24, which must
+survive the first `-2` Q12 floor bit-for-bit. A test-only `-1` Q24 down term
+gives `-8074` (floor `-2`) with the original, versus `-8193` (floor `-3`)
+if the first floor was lifted back to Q24. Check the moved backing addresses
+and each original lease across completion: 896 `u64` words (7,168 bytes)
+per principal, no second Q24
+allocation and no added openings or protocol frames. Reject same-value
+reissuance and wrong request, phase, row, ordinal and role; assert no second
+use after either success or refusal. Drop an evaluator completion with the
+existing fault hook and cancel or drop after both receipts but before the
+join; assert no second-slot entry and all three retained budgets back at
+baseline. The test-only assertion must not accept a synthetic down owner
+in a real entry point. A production-shaped join still needs the authenticated
+completed down owner described above.
