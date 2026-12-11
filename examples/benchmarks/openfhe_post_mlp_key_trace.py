@@ -10,8 +10,19 @@ expire before KeySpool::load and checks the exact tagged registry. Its public
 enter/finish cursor only counts MLP phases. A native variant needs a checked
 per-phase call cursor at synchronous packed Rotate/Multiply, dense baby/giant
 rotations, and the gated EvalMult; finish must also require exhausted calls.
+Specifically: evaluate_packed_plan (Multiply and each physical Rotate),
+accumulate_dense_projection (baby and nonempty giant), evaluate_mlp_delta
+(activation times up). Validate phase/operator/substep/ID before each call;
+invoke replace at changes, verify registry at use, abort on missing/extra calls.
 Never hold a registry/key reference across replacement. Keep the inherited
 pipe, no-cache unlinked spool, reload digest, residual binding and guards.
+
+The independent epoch source is the client's freshly generated secret key's
+GetKeyTag() before write_refresh_keys. The frozen evaluator has no separate
+authenticated copy. Deliver that tag in trusted current role/request metadata
+before KeySpool construction; another unauthenticated stream header or a
+tag inferred from decoded ciphertext would not establish request freshness.
+AuthenticatedRequest below models the result, not transport authentication.
 
 Singleton reads 8,690,597,888 logical bytes. Even dedicating the full 285 s
 to reads requires 30.5 MB/s; the real budget also covers setup, spool writes,
@@ -22,6 +33,7 @@ decoding/hashing/installation, evaluation, transfers and retirement. The
 import hashlib
 import json
 import struct
+from dataclasses import dataclass
 from itertools import groupby
 
 import numpy as np
@@ -95,11 +107,18 @@ def records(epoch):
     return result
 
 
-def ingress(stream):
+@dataclass(frozen=True)
+class AuthenticatedRequest:
+    """Trusted role/request metadata supplied by the caller, never by key records."""
+
+    expected_key_epoch: str
+
+
+def ingress(stream, binding):
     if len(stream) != len(KEY_IDS):
         raise ValueError("missing or extra key")
     spool = {}
-    epoch = stream[0][1]  # Native pipe supplies the first epoch, not an external freshness anchor.
+    epoch = binding.expected_key_epoch
     if len(epoch) != 32 or any(c not in "0123456789abcdef" for c in epoch):
         raise ValueError("invalid epoch")
     for expected, (key, tag, payload, claimed) in zip(KEY_IDS, stream, strict=True):
@@ -109,12 +128,56 @@ def ingress(stream):
     return epoch, spool
 
 
-def replay(events, epoch, spool, staged):
+def physical_key(event):
+    rotation = event[-1]
+    return pow(5, rotation, 2 * RING) if rotation else 0
+
+
+def schedule(keys, capacity, policy):
+    """Demand-load equal-size records; ties evict the smaller physical ID."""
+    last = {}
+    states = []
+    for cursor, key in enumerate(keys):
+        if key not in last and len(last) == capacity:
+            if policy == "lru":
+                victim = min(last, key=last.get)
+            else:
+                future = keys[cursor + 1:]
+                def priority(candidate):
+                    next_use = future.index(candidate) if candidate in future else len(future)
+                    return next_use, -candidate
+                victim = max(last, key=priority)
+            del last[victim]
+        last[key] = cursor
+        states.append(frozenset(last))
+    return states
+
+
+def minimum_installs(keys, capacity):
+    """Independent exhaustive dynamic program over resident subsets."""
+    costs = {frozenset(): 0}
+    for key in keys:
+        following = {}
+        for resident, cost in costs.items():
+            if key in resident or len(resident) < capacity:
+                options = [resident | {key}]
+            else:
+                options = [(resident - {old}) | {key} for old in resident]
+            for option in options:
+                candidate = cost + (key not in resident)
+                following[option] = min(following.get(option, candidate), candidate)
+        costs = following
+    return min(costs.values())
+
+
+def replay(events, epoch, spool, states):
     installed, seen = set(), set()
     loads = peak = 0
-    for *_, rotation in events:
-        key = pow(5, rotation, 2 * RING) if rotation else 0
-        desired = set(KEY_IDS) if staged else {key}
+    transitions = []
+    for cursor, (event, desired) in enumerate(zip(events, states, strict=True)):
+        key = physical_key(event)
+        if installed != desired:
+            transitions.append([cursor, sorted(installed - desired), sorted(desired - installed)])
         installed.intersection_update(desired)
         for pending in sorted(desired - installed):
             payload, claimed = spool[pending]
@@ -131,27 +194,33 @@ def replay(events, epoch, spool, staged):
         raise ValueError("incomplete key coverage")
     return dict(peak_keys=peak, peak_coefficient_bytes=peak * KEY_BYTES,
                 loads=loads, read_bytes=loads * KEY_BYTES, reloads=loads - len(seen),
-                reload_bytes=(loads - len(seen)) * KEY_BYTES)
+                reload_bytes=(loads - len(seen)) * KEY_BYTES,
+                peak_with_one_extra_decode_key_allowance=(peak + 1) * KEY_BYTES,
+                transitions_cursor_retire_install=transitions)
 
 
 def main():
     events = trace(fixture()[1])
     good = records(EPOCH)
-    epoch, spool = ingress(good)
+    binding = AuthenticatedRequest(EPOCH)
+    epoch, spool = ingress(good, binding)
+    keys = list(map(physical_key, events))
+    singleton_states = schedule(keys, 1, "offline")
     prior = records("1" * 32)
     faults = {"missing": good[:-1], "wrong_id": good[::-1], "duplicate": [good[0], *good[:-1]],
               "prior_epoch_record_replay": [*good[:-1], prior[-1]],
+              "whole_prior_epoch_replay": prior,
               "wrong_digest": [(*good[0][:3], bytes(32)), *good[1:]]}
     for name, stream in faults.items():
         try:
-            ingress(stream)
+            ingress(stream, binding)
         except ValueError:
             continue
         raise AssertionError(f"accepted {name}")
     damaged = dict(spool)
     damaged[KEY_IDS[0]] = spool[KEY_IDS[1]]
     try:
-        replay(events, epoch, damaged, False)
+        replay(events, epoch, damaged, singleton_states)
     except ValueError as error:
         if str(error) != "reload digest differs":
             raise
@@ -161,13 +230,33 @@ def main():
     for (phase, name), calls in groupby(events, lambda call: call[:2]):
         phases.setdefault(phase, {})[name] = [
             [rotation, sum(1 for _ in run)] for rotation, run in groupby(calls, lambda call: call[-1])]
-    staged = replay(events, epoch, spool, True)
-    singleton = replay(events, epoch, spool, False)
+    staged = replay(events, epoch, spool, [set(KEY_IDS)] * len(keys))
+    singleton = replay(events, epoch, spool, singleton_states)
+    comparisons = {}
+    for capacity in range(2, 6):
+        row = {}
+        for policy in ("offline", "lru"):
+            states = schedule(keys, capacity, policy)
+            row[policy] = replay(events, epoch, spool, states)
+            if row[policy]["peak_keys"] > capacity:
+                raise ValueError("capacity exceeded")
+        if row["offline"]["loads"] != minimum_installs(keys, capacity):
+            raise ValueError("nonminimal schedule")
+        # 783d0cef-worktree-continuation-generated-stage-local.log: sum all
+        # nonzero-import transitions (43-bit). Includes read/hash/decode and
+        # registry work. Neither a disk benchmark nor a 42-bit deadline bound.
+        imported_bytes_per_second = 11_022_630_912 / 95.11147
+        for result in row.values():
+            estimated = result["read_bytes"] / imported_bytes_per_second
+            result["estimated_import_seconds_at_43bit_reference_rate"] = estimated
+            # e6c63672-9f4.log measured the 42-bit spool interval once.
+            result["estimated_remaining_seconds_after_imports_and_spooling"] = 285 - 7.08397 - estimated
+        comparisons[capacity] = row
     if len(events) != 200 or staged["loads"] != 6 or singleton["loads"] != 28:
         raise ValueError("frozen key schedule differs")
     print(json.dumps(dict(phase_runs_rotation_zero_is_relin=phases, physical_ids=KEY_IDS,
                           keyed_calls=len(events), staged=staged, singleton=singleton,
-                          whole_prior_epoch_accepted_at_ingress=(ingress(prior)[0] == prior[0][1]),
+                          retained_capacity=comparisons,
                           rejected=[*faults, "substituted_reload"]),
                      indent=2))
 
