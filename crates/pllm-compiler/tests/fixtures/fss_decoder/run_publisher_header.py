@@ -20,12 +20,18 @@ MAX_RECORD = 1 << 20
 
 
 class ExactWheelImports:
-    def __init__(self, environment, archive, digest):
+    def __init__(self, environment, archive, digest, *, no_site=False):
+        # Python 3.13 sets the venv prefix in site.py. In the no-site scalar
+        # entry, add exactly the verified venv's package directory ourselves.
+        prefix = sys.exec_prefix if not no_site else environment
         if (not sys.flags.isolated or not sys.dont_write_bytecode
-                or Path(sys.prefix).resolve() != environment
+                or Path(prefix).resolve() != environment
+                or (no_site and (not sys.flags.no_site or "site" in sys.modules))
                 or Path(sys.executable) != environment / "bin/python"):
             raise ValueError("expected isolated frozen runtime")
-        self.site = Path(sysconfig.get_path("platlib")).resolve()
+        self.site = Path(sysconfig.get_path(
+            "platlib", vars={"platbase": str(environment)} if no_site else None,
+        )).resolve(strict=True)
         if not self.site.is_relative_to(environment):
             raise ValueError("unexpected runtime package directory")
         cache = environment / ".publisher-header-no-bytecode"
@@ -52,6 +58,8 @@ class ExactWheelImports:
                     if name in self.records:
                         raise ValueError("duplicate publisher-header wheel member")
                     self.records[name] = (checksum, size)
+        if no_site:
+            sys.path.append(str(self.site))
         installed = distribution("pllm.run")
         if json.loads(installed.read_text("direct_url.json"))["url"] != archive.as_uri():
             raise ValueError("publisher-header wheel install origin differs")

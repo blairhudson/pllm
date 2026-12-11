@@ -4,12 +4,14 @@ import json
 import math
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import time
 from dataclasses import asdict
+from enum import Enum
 from pathlib import Path
 
 from pllm.deployment.resources import (
@@ -197,14 +199,18 @@ def _scalar(value):
     return type(value) is int and 0 <= value < 1 << 53
 
 
+class _ScalarTerminalError(ValueError):
+    """An explicit rejection of the scalar terminal envelope."""
+
+
 def _timing(row):
     if (type(row) is not dict or set(row) != set(TIMING_FIELDS)
             or any(value is not None and not _scalar(value) for value in row.values())):
-        raise ValueError("generated scalar timing differs")
+        raise _ScalarTerminalError("generated scalar timing differs")
     phases = tuple(row[key] is not None for key in TIMING_FIELDS)
     if phases not in ((False, False, False), (True, False, False),
                       (True, True, False), (True, True, True)):
-        raise ValueError("generated scalar timing differs")
+        raise _ScalarTerminalError("generated scalar timing differs")
     return sum(phases)
 
 
@@ -219,18 +225,60 @@ class ScalarRefusal(RuntimeError):
             f"{key}={value}" for key, value in values.items() if value is not None))
 
 
+class ParentScalarGate(Enum):
+    NATIVE_NOT_READY = ("supervisor", "native_not_ready")
+    READER_NONZERO = ("reader", "child_nonzero")
+    READER_HANDOFF = ("reader", "handoff_invalid")
+    TERMINAL = ("terminal", "rejected")
+    COMPARISON = ("comparison", "rejected")
+
+
+class ParentScalarRefusal(ValueError):
+    def __init__(self, gate):
+        if type(gate) is not ParentScalarGate:
+            raise ValueError("unknown qualification scalar gate")
+        self.gate = gate
+        super().__init__("qualification scalar parent refused")
+
+
+class ScalarComparisonRefusal(ParentScalarRefusal):
+    """Bounded comparison diagnostic, publishable only after a healthy drain."""
+
+    def __init__(self, reason, counters, binding):
+        super().__init__(ParentScalarGate.COMPARISON)
+        self.diagnostic = {
+            "schema": "pllm.fss.scalar-comparison-refusal.v1",
+            "stage": "post_scan", "reason": reason,
+            "retired": True, "execution_admitted": False, "qualification_eligible": False,
+            "commitment_binding": binding, **counters,
+        }
+
+
+def _open_reader_digest(path, flags):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1):
+            raise ValueError("qualification reader digest custody differs")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _scalar_refusal(row):
     if set(row) != {"schema", "stage", "detail", "gate", "error", "required",
                     "used", "limit", "timing"}:
-        raise ValueError("generated scalar refusal differs")
+        raise _ScalarTerminalError("generated scalar refusal differs")
     stage, detail, gate, error = (row[key] for key in ("stage", "detail", "gate", "error"))
     if (type(stage) is not str or type(error) is not str
             or any(value is not None and type(value) is not str for value in (detail, gate))):
-        raise ValueError("generated scalar refusal differs")
+        raise _ScalarTerminalError("generated scalar refusal differs")
     required, used, limit = (row[key] for key in ("required", "used", "limit"))
     counters = required, used, limit
     if any(value is not None and not _scalar(value) for value in counters):
-        raise ValueError("generated scalar refusal differs")
+        raise _ScalarTerminalError("generated scalar refusal differs")
     phases = _timing(row["timing"])
     if stage == "compile":
         if counters == (None, None, None):
@@ -254,14 +302,14 @@ def _scalar_refusal(row):
         valid = (detail is gate is None and counters == (None, None, None)
                  and error in kinds and phases in timings)
     if not valid:
-        raise ValueError("generated scalar refusal differs")
+        raise _ScalarTerminalError("generated scalar refusal differs")
     return ScalarRefusal(row)
 
 
 def _unique_object(pairs):
     row = dict(pairs)
     if len(row) != len(pairs):
-        raise ValueError("generated scalar terminal repeats a field")
+        raise _ScalarTerminalError("generated scalar terminal repeats a field")
     return row
 
 
@@ -271,17 +319,19 @@ def _scalar_terminal(raw, layout=LAYOUT):
         return _scalar_refusal(row)
     if (type(row) is not dict or set(row) != {
             "schema", "profile", "execution_admitted", "layout", "timing", *DIGESTS, *COUNTS}
-            or row["schema"] != SCHEMA or row["profile"] != PROFILE
+            or row["schema"] != SCHEMA or type(row["profile"]) is not str
             or row["execution_admitted"] is not False
-            or row["layout"] != list(layout)
+            or type(row["layout"]) is not list
             or any(type(n) is not int for n in row["layout"])
             or any(type(row[k]) is not list or len(row[k]) != 32
                    or any(type(n) is not int or not 0 <= n < 256 for n in row[k])
                    for k in DIGESTS)
             or any(not _scalar(row[k]) for k in COUNTS)):
-        raise ValueError("generated scalar receipt differs")
+        raise _ScalarTerminalError("generated scalar receipt differs")
     if _timing(row["timing"]) != 3:
-        raise ValueError("generated scalar receipt lacks complete timing")
+        raise _ScalarTerminalError("generated scalar receipt lacks complete timing")
+    if row["profile"] != PROFILE or row["layout"] != list(layout):
+        raise ValueError("generated scalar receipt binding differs")
     return row
 
 
@@ -305,7 +355,8 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
     )
 
 
-def _supervise_pinned(model, plan, *, reader, quote, directory, timeout, cancelled=lambda: False):
+def _supervise_pinned(model, plan, *, reader, quote, directory, timeout,
+                      scope=None, deadline=None, stage_scalar=None, cancelled=lambda: False):
     """Private call: commands and independently bound plan are trusted local inputs."""
     from pllm.runtime.fss_benchmark_audit import SNAPSHOT_PINS
 
@@ -315,7 +366,8 @@ def _supervise_pinned(model, plan, *, reader, quote, directory, timeout, cancell
         lambda check: _select_pinned_lock(model, cancelled=check),
         dict(plan.pins), plan.reader_inventory(), reader=reader, quote=quote, directory=directory,
         timeout=timeout, snapshot=None, cancelled=cancelled, stream_backing=plan.backing_bytes,
-        plan=plan, pinned_totals=plan.native_totals,
+        plan=plan, pinned_totals=plan.native_totals, scope=scope, deadline=deadline,
+        stage_scalar=stage_scalar,
     )
 
 
@@ -368,7 +420,7 @@ def _supervise_metadata(select, contract, *, lock_grant, metadata_grant, reader,
 
 def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, snapshot, cancelled,
                stream_backing, plan=None, metadata_contract=None, pinned_metadata=False,
-               pinned_totals=None):
+               pinned_totals=None, scope=None, deadline=None, stage_scalar=None):
     if type(timeout) not in (float, int) or not 0 < timeout <= 600:
         raise ValueError("generated quote requires finite deadline at most 600s")
     policy = estimated_continuation_resource_policy()
@@ -379,9 +431,11 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
         disk_bytes = metadata_contract.price.disk_bytes
     if memory_bytes > policy.aggregate_rss_bytes:
         raise ValueError("qualification memory exceeds scope cap")
-    scope = ExecutionResourceScope(policy, snapshot=snapshot)
+    started = scope is not None
+    if not started:
+        scope = ExecutionResourceScope(policy, snapshot=snapshot)
+        deadline = scope.clock() + timeout
     entry = scope._scopefull
-    deadline = scope.clock() + timeout
     slot = scratch = memory = disk_manager = disk = None
     drain_started = False
 
@@ -418,23 +472,66 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
         if not slot.closed:
             raise RuntimeError("generated cleanup slot retirement unconfirmed")
 
-    def finish(selection, *, report=False):
+    def check_retired():
+        info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700
+                or (info.st_dev, info.st_ino) != directory_identity
+                or any(directory.iterdir())):
+            raise RuntimeError("qualification scratch retirement unconfirmed")
+
+    def refuse(selection, refusal):
+        # Hold the refusal privately until physical and resource checks pass.
+        # Never run the success decision or result record.
+        try:
+            selection.recheck()
+            if not drain_started:
+                drain()
+            if stage_scalar is not None or isinstance(refusal, ParentScalarRefusal):
+                check_retired()
+                selection.recheck()
+            scope.publication_eligible()
+            scope._stop_monitor()
+            if stage_scalar is not None:
+                check_retired()
+            running()
+        except BaseException as veto:
+            raise veto from refusal
+        raise refusal
+
+    def finish(selection, *, report=False, scalar=None):
         running()
         selection.recheck()
         drain()
+        if stage_scalar is not None:
+            check_retired()
         diagnostics = scope.freeze_diagnostics() if report else {}
-        entry.run(entry.records["result"].bind(lambda: None))
-        running()
-        scope.finish()
-        running()
-        scope._success_handoff()
-        return {key: diagnostics[key] for key in (
+        observed = {key: diagnostics[key] for key in (
             "sampled_peak_aggregate_rss_bytes", "minimum_available_bytes",
             "maximum_swap_used_growth_bytes", "maximum_swapout_growth_bytes",
         )} if report else {}
+        if stage_scalar is not None:
+            try:
+                staged = stage_scalar(scalar | observed)
+            except ParentScalarRefusal as refusal:
+                refuse(selection, refusal)
+            check_retired()
+            selection.recheck()
+        else:
+            staged = observed
+        running()
+        entry.run(entry.records["result"].bind(lambda: None))
+        running()
+        scope.finish()
+        if stage_scalar is not None:
+            check_retired()
+        running()
+        scope._success_handoff()
+        return staged
 
     try:
-        scope.start()
+        if not started:
+            scope.start()
         slot = reserve_cleanup_slot()
         slot.retain(scope, retire)
         memory = reserve_incremental_memory(memory_bytes)
@@ -443,10 +540,19 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
             disk_bytes, directory=directory, minimum_free_bytes=RESERVE_BYTES)
         disk = disk_manager.__enter__()
         running()
+        info = directory.stat()
+        directory_identity = info.st_dev, info.st_ino
         scratch = Path(tempfile.mkdtemp(prefix="generated-fss-", dir=directory))
-        if scratch.stat().st_dev != disk.observation.device:
+        if scratch.stat().st_dev != disk.observation.device or info.st_dev != disk.observation.device:
             raise ValueError("generated scratch device differs from admitted lease")
-        env = {**os.environ, "TMPDIR": str(scratch), "PYTHONDONTWRITEBYTECODE": "1"}
+        if stage_scalar is not None:
+            # The exact trusted shell execs the native leaf in the same PID.
+            # The no-site reader is also a leaf. No inherited startup hooks,
+            # dynamic-loader settings, libtest or fixture overrides.
+            env = {"HF_HUB_OFFLINE": "1", "RUST_MIN_STACK": "8388608"}
+        else:
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        env["TMPDIR"] = str(scratch)
         packet = scratch / "quote.packet"
         reader_input = scratch / "reader.json"
         reader_output = scratch / "reader.frames"
@@ -553,21 +659,46 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
         if plan is not None:
             _write_input(packet, struct.pack("<I", len(selection.config)), selection.config,
                          plan.manifest)
-            while not (scratch / "quote.ready").is_file():
+            ready = scratch / "quote.ready"
+            exited = False
+            while True:
                 running()
-                if quote_child.poll() is not None:
-                    raise RuntimeError("native qualification preflight refused")
-                time.sleep(0.01)
+                try:
+                    readiness = ready.lstat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    if exited or quote_child.poll() is not None:
+                        raise ValueError("qualification readiness observed for exited child")
+                    if (not stat.S_ISREG(readiness.st_mode) or readiness.st_uid != os.geteuid()
+                            or readiness.st_nlink != 1):
+                        raise ValueError("qualification readiness custody differs")
+                    break
+                if exited:
+                    refuse(selection, ParentScalarRefusal(ParentScalarGate.NATIVE_NOT_READY))
+                exited = quote_child.poll() is not None
+                if not exited:
+                    time.sleep(0.01)
             selection.recheck()
             running()
         _write_input(reader_input, metadata)
         scope.communicate(reader_child, timeout=scope.remaining(deadline))
         if reader_child.returncode != 0:
+            if plan is not None:
+                refuse(selection, ParentScalarRefusal(ParentScalarGate.READER_NONZERO))
             raise RuntimeError("generated reader child failed")
         if streaming:
-            with reader_output.with_suffix(".digest").open("rb") as stream:
-                frames = stream.read(33)
-            if len(frames) != 32:
+            try:
+                with open(reader_output.with_suffix(".digest"), "rb",
+                          opener=_open_reader_digest if plan is not None else None) as stream:
+                    frames = stream.read(33)
+            except FileNotFoundError:
+                if plan is None:
+                    raise
+                frames = None
+            if frames is None or len(frames) != 32:
+                if plan is not None:
+                    refuse(selection, ParentScalarRefusal(ParentScalarGate.READER_HANDOFF))
                 raise ValueError("generated spool digest envelope")
         else:
             with reader_output.open("rb") as stream:
@@ -583,25 +714,20 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
             _write_input(scratch / "quote.digest", frames)
         running()
         raw = scope.collect_bounded_result(quote_child, timeout=scope.remaining(deadline))
-        result = _scalar_terminal(raw, LAYOUT if plan is None else RECEIPT_LAYOUT)
+        try:
+            result = _scalar_terminal(raw, LAYOUT if plan is None else RECEIPT_LAYOUT)
+        except (_ScalarTerminalError, json.JSONDecodeError, UnicodeDecodeError):
+            if plan is not None:
+                refuse(selection, ParentScalarRefusal(ParentScalarGate.TERMINAL))
+            raise
         if isinstance(result, ScalarRefusal):
-            # Hold the semantic refusal privately while checking custody and
-            # live health. Never run the success decision or result record.
-            try:
-                selection.recheck()
-                drain()
-                scope.publication_eligible()
-                scope._stop_monitor()
-                running()
-            except BaseException as veto:
-                raise veto from result
-            raise result
+            refuse(selection, result)
         if plan is not None:
             if (result["work"] > WORK_LIMIT or result["source_disk_bytes"] != plan.backing_bytes
                     or result["scan_peak_bytes"] > plan.memory_bytes):
                 raise ValueError("qualification scalar exceeds funded plan")
-        result.update(finish(selection, report=plan is not None))
-        return result
+        staged = finish(selection, report=plan is not None, scalar=result)
+        return staged if stage_scalar is not None else result | staged
     except BaseException as error:
         try:
             scope.begin_terminal(error)
@@ -620,7 +746,7 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
                 # Process-scope release does not prove lease retirement.
                 # Leave cleanup with its slot and retain the child refusal.
                 raise drain_error from error
-        if isinstance(error, ScalarRefusal):
+        if isinstance(error, (ScalarRefusal, ParentScalarRefusal)):
             if entry.state != "RELEASED":
                 raise scope.terminal_failure from error
         raise

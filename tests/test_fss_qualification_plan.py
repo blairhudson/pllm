@@ -238,8 +238,83 @@ def test_full_width_scalar_prices_whole_request_tape_and_guard(scalar_receipt, t
     assert report["request_disk_fits_observed_free"]
     assert report["qualification_eligible"] is False
     assert report["commitment_binding"] == "authenticated_input_lineage_only"
-    with pytest.raises(ValueError, match="original budget"):
+    with pytest.raises(ValueError, match="qualification scalar parent refused"):
         _compare(scalar_receipt | {"guard_disk_bytes_per_holder": 33 * 32}, tmp_path)
+
+
+def test_scalar_disk_gate_samples_private_scratch_through_final_check(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(FIXTURE))
+    import run_pinned_quote as pinned
+    from pllm.runtime import host_swap
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    host = Mock(return_value={"swap_used_bytes": 100, "swapout_bytes": 200})
+    disk = Mock(side_effect=[
+        SimpleNamespace(free=pinned.SCALAR_DISK - 1),
+        SimpleNamespace(free=pinned.SCALAR_DISK),
+        SimpleNamespace(free=2 << 30),
+        SimpleNamespace(free=(2 << 30) - 1),
+    ])
+    monkeypatch.setattr(host_swap, "host_snapshot", host)
+    monkeypatch.setattr(pinned.shutil, "disk_usage", disk)
+    sample = pinned._scalar_snapshot(scratch, 2 << 30)
+    with pytest.raises(ValueError, match="scratch resource observation refused"):
+        sample()
+    assert sample() is host.return_value
+    assert sample() is host.return_value
+    with pytest.raises(ValueError, match="scratch resource observation refused"):
+        sample()
+    assert host.call_count == 2
+    assert all(call.args == (scratch,) for call in disk.call_args_list)
+    scratch.rename(tmp_path / "retired")
+    scratch.mkdir(mode=0o700)
+    disk.side_effect = None
+    disk.return_value = SimpleNamespace(free=pinned.SCALAR_DISK)
+    with pytest.raises(ValueError, match="scratch resource observation refused"):
+        sample()
+    assert host.call_count == 2
+
+
+@pytest.mark.parametrize("updates", [{"swap_used_bytes": 99}, {"swapout_bytes": 201}])
+def test_scalar_requires_flat_swap_usage_and_swapouts(tmp_path, monkeypatch, updates):
+    monkeypatch.syspath_prepend(str(FIXTURE))
+    import run_pinned_quote as pinned
+    from pllm.runtime import host_swap
+
+    baseline = {"swap_used_bytes": 100, "swapout_bytes": 200}
+    monkeypatch.setattr(host_swap, "host_snapshot", Mock(side_effect=[baseline, baseline | updates]))
+    monkeypatch.setattr(pinned.shutil, "disk_usage",
+                        lambda _: SimpleNamespace(free=pinned.SCALAR_DISK))
+    sample = pinned._scalar_snapshot(tmp_path, 2 << 30)
+    assert sample() == baseline
+    with pytest.raises(ValueError, match="qualification swap changed"):
+        sample()
+
+
+def test_scalar_commands_bind_only_frozen_no_site_and_same_pid_leaves(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(FIXTURE))
+    import run_pinned_quote as pinned
+    from run_supervised_quote import CHILD
+
+    environment = tmp_path / "runtime"
+    wheel = tmp_path / "retained.whl"
+    executable = tmp_path / "retained-libtest"
+    verify = Mock(side_effect=lambda path, _: path)
+    monkeypatch.setattr(pinned, "_verified_artifact", verify)
+    with pytest.raises(ValueError, match="artifact pins differ"):
+        pinned._scalar_commands(environment, wheel, pinned.SCALAR_WHEEL, executable, "changed")
+    verify.assert_not_called()
+
+    reader, quote = pinned._scalar_commands(
+        environment, wheel, pinned.SCALAR_WHEEL, executable, pinned.SCALAR_LIBTEST)
+    assert reader[:2] == (str(environment / "bin/python"), "-IBS")
+    assert reader[3:] == ("--scalar-reader", str(environment), str(wheel), pinned.SCALAR_WHEEL)
+    assert quote == ("/bin/bash", "--noprofile", "--norc", "-c", CHILD, "pinned-qualification",
+                     str(executable), pinned.SELECTOR + "::generated_quote_child")
+    assert 'exec "$exe" "$selector" --exact --ignored --nocapture' in CHILD
+    assert [call.args for call in verify.call_args_list] == [
+        (Path("/bin/bash"), pinned.SCALAR_SHELL), (executable, pinned.SCALAR_LIBTEST)]
 
 
 @pytest.mark.parametrize("case", [
@@ -247,12 +322,12 @@ def test_full_width_scalar_prices_whole_request_tape_and_guard(scalar_receipt, t
     "stale_entry", "stale_retirement", "cleanup_veto", "resource_veto",
     "resource_evidence", "unexpected_price", "unrelated_tape_error",
     "source_substitution", "plan_substitution", "input_digest_substitution", "pinned_disk_budget",
+    "comparison_gate", "source_only_success",
 ])
 def test_scalar_comparison_failure_cli(case, scalar_receipt, tmp_path, monkeypatch, capsys):
     import run_pinned_quote as pinned
     import run_publisher_header
     import supervised_quote as join
-    from pllm.configuration import Model
     from pllm.runtime.fss_tape import MaterialTape, MaterialTapeError
 
     scratch = tmp_path / "scratch"
@@ -263,12 +338,13 @@ def test_scalar_comparison_failure_cli(case, scalar_receipt, tmp_path, monkeypat
     if case == "stale_entry":
         stale.write_text("stale private output")
 
-    def supervise(*args, **kwargs):
+    def supervise(_join, _environment, _wheel, _digest, operands):
+        assert pinned._scratch(operands[1]) == scratch
         if case == "stale_retirement":
             stale.write_text("stale private output")
         if case in {"cleanup_veto", "resource_veto"}:
             raise RuntimeError("private cleanup or resource failure")
-        return scalar_receipt
+        return pinned._stage_scalar(scalar_receipt, scratch)
 
     if case in {"tape_budget", "malformed", "incomplete", "wrong_binding", "stale_entry",
                 "stale_retirement", "cleanup_veto", "resource_veto", "resource_evidence"}:
@@ -283,6 +359,8 @@ def test_scalar_comparison_failure_cli(case, scalar_receipt, tmp_path, monkeypat
         scalar_receipt["timing"]["scan_ns"] = None
     if case == "wrong_binding":
         scalar_receipt["ingestion_peak_bytes"] += 1
+    if case == "comparison_gate":
+        scalar_receipt["records_per_holder"] = 0
     if case == "resource_evidence":
         scalar_receipt["maximum_swapout_growth_bytes"] = 1
     if case == "unexpected_price":
@@ -290,44 +368,52 @@ def test_scalar_comparison_failure_cli(case, scalar_receipt, tmp_path, monkeypat
     if case == "unrelated_tape_error":
         monkeypatch.setattr(MaterialTape, "price",
                             Mock(side_effect=MaterialTapeError("material tape file bound exceeds limit")))
-    if case.endswith("_substitution") or case == "pinned_disk_budget":
-        # Independent generated expectations, not copied from the result under test.
-        monkeypatch.setattr(pinned, "SCALAR_COMMITMENTS",
-                            {"source": b"\x01" * 32, "plan": b"\x02" * 32, "input_digest": b"\x03" * 32})
-        if case.endswith("_substitution"):
-            scalar_receipt[case.removesuffix("_substitution")] = [17] * 32
+    scalar_receipt["source"] = list(bytes.fromhex(
+        "229f5b1f2951a1717f60b7693f0911344f40b6f5f6f590f0b78da6210d0c6671"))
+    scalar_receipt["input_digest"] = list(bytes.fromhex(
+        "0b8e9708f8bc3c44ccaa8b1aa46d4731efdc190ba5d3f50e4b67cca63435e3d8"))
+    if case.endswith("_substitution"):
+        scalar_receipt[case.removesuffix("_substitution")] = [17] * 32
 
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setattr(sys, "path", sys.path.copy())
     monkeypatch.setattr(sys, "meta_path", sys.meta_path.copy())
     wheel_imports = Mock(find_spec=Mock(return_value=None))
-    monkeypatch.setattr(run_publisher_header, "ExactWheelImports", lambda *_: wheel_imports)
-    monkeypatch.setattr(pinned, "_read_attestation", lambda *_: None)
-    monkeypatch.setattr(pinned, "_bind", lambda *_: (None, object()))
-    monkeypatch.setattr(Model, "hf", lambda *a, **kw: object())
+    monkeypatch.setattr(run_publisher_header, "ExactWheelImports", lambda *_, **__: wheel_imports)
+    monkeypatch.setattr(pinned, "_verified_artifact", lambda *_: None)
     supervisor = Mock(side_effect=supervise)
-    monkeypatch.setattr(join, "_supervise_pinned", supervisor)
-    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=14_068_226_048))
+    monkeypatch.setattr(pinned, "_run_scalar", supervisor)
+    success = case in {"plan_substitution", "source_only_success"}
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(
+        free=(16 << 30) if success else 14_068_226_048))
 
-    with pytest.raises(SystemExit) as stopped:
-        pinned._cli(["--scalar", str(tmp_path), str(executable), "unused-wheel-digest",
-                     "unused-attestation", str(scratch), str(executable),
-                     hashlib.sha256(executable.read_bytes()).hexdigest()])
-    assert capsys.readouterr() == ("", "")
-    assert supervisor.call_count == (0 if case == "stale_entry" else 1)
+    status = pinned._cli(["--scalar", str(tmp_path), str(executable), pinned.SCALAR_WHEEL,
+                          "unused-attestation", str(scratch), str(executable), "unused-executable-digest"])
+    out, err = capsys.readouterr()
+    supervisor.assert_called_once()
     assert list(scratch.iterdir()) == ([stale] if case.startswith("stale_") else [])
+    if success:
+        assert status == 0 and not err
+        report = json.loads(out)
+        assert report["scope"] == "source-only"
+        assert report["execution_admitted"] is report["qualification_eligible"] is False
+        assert not (report.keys() & set(join.DIGESTS))
+        return
+    assert status == 1 and not out
+    if case == "comparison_gate":
+        assert err == _parent_terminal("comparison", "rejected") + "\n"
+        return
     if case in {"unexpected_price", "unrelated_tape_error"}:
         MaterialTape.price.assert_called_once()
     if case not in {"tape_budget", "disk_budget", "pinned_disk_budget"}:
-        assert stopped.value.code == "pinned FuseFSS qualification refused"
+        assert err == "pinned FuseFSS qualification refused\n"
         return
 
-    diagnostic = json.loads(stopped.value.code)
+    diagnostic = json.loads(err)
     expected = dict(schema="pllm.fss.scalar-comparison-refusal.v1", stage="post_scan",
                     reason="material_tape_budget" if case == "tape_budget" else "request_disk_budget",
                     retired=True, execution_admitted=False, qualification_eligible=False,
-                    commitment_binding=("independently_pinned" if case == "pinned_disk_budget"
-                                        else "authenticated_input_lineage_only"))
+                    commitment_binding="independently_pinned_source_only")
     expected.update({key: scalar_receipt[key] for key in join.COUNTS})
     if case in {"disk_budget", "pinned_disk_budget"}:
         expected.update(source_three_owners_bytes=11_920_742_400, tape_per_holder_bytes=1880,
@@ -424,8 +510,28 @@ assert not Path(output).exists()
     assert domain["_CONTROLLED_ENTRY"] is None
 
 
-def test_funded_exact_lock_withholds_reader_input_on_native_refusal(contract, tmp_path, monkeypatch):
+def _parent_terminal(stage, reason):
+    return json.dumps(dict(schema="pllm.fss.scalar-parent-refusal.v1", stage=stage, reason=reason,
+                           retired=True, execution_admitted=False, qualification_eligible=False),
+                      sort_keys=True)
+
+
+@pytest.mark.parametrize(("fault", "gate"), [
+    ("native_not_ready", ("supervisor", "native_not_ready")),
+    ("reader_nonzero", ("reader", "child_nonzero")),
+    ("missing_digest", ("reader", "handoff_invalid")),
+    ("short_digest", ("reader", "handoff_invalid")),
+    ("terminal", ("terminal", "rejected")),
+    ("cleanup", None), ("resource", None), ("binding", None), ("digest_custody", None),
+    ("unknown_parser", None), ("wrong_profile", None), ("wrong_layout", None),
+    ("exited_with_ready", None),
+])
+def test_scalar_parent_refusal_cli(contract, scalar_receipt, tmp_path, monkeypatch, capsys, fault, gate):
     import supervised_quote as join
+    import run_pinned_quote as pinned
+    import run_publisher_header
+    from pllm.runtime import host_swap
+    from test_benchmark_resource_policy import observation
 
     manifest, native, pins, config = contract
     plan = _bind(manifest, native, pins)
@@ -452,13 +558,31 @@ def test_funded_exact_lock_withholds_reader_input_on_native_refusal(contract, tm
 
     monkeypatch.setattr(join, "_select_pinned_lock", select)
     children = []
+    scopes = []
     published = []
+    late_ready = []
     launch = join.ExecutionResourceScope.launch
     write_input = join._write_input
 
     def track_launch(scope, *args, **kwargs):
         child = launch(scope, *args, **kwargs)
+        if not children and fault == "exited_with_ready":
+            poll = child.poll
+            ready = kwargs["cwd"] / "quote.ready"
+
+            def observe_exit():
+                status = poll()
+                if status is not None and not late_ready:
+                    # Force the marker to appear between the exit observation
+                    # and the parent's next readiness check.
+                    assert not ready.exists()
+                    ready.touch()
+                    late_ready.append(status)
+                return status
+
+            monkeypatch.setattr(child, "poll", observe_exit)
         children.append(child)
+        scopes.append(scope)
         return child
 
     def track_input(path, *parts):
@@ -467,44 +591,132 @@ def test_funded_exact_lock_withholds_reader_input_on_native_refusal(contract, tm
 
     monkeypatch.setattr(join.ExecutionResourceScope, "launch", track_launch)
     monkeypatch.setattr(join, "_write_input", track_input)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
     watching = tmp_path / "watching"
-    sentinel = tmp_path / "copied"
+    copied = tmp_path / "copied"
+    private = f"{tmp_path}/private-{hashlib.sha256(config).hexdigest()}"
+    retired_rechecks = []
+
+    def recheck():
+        if not list(scratch.iterdir()):
+            retired_rechecks.append(True)
+            if fault == "binding":
+                raise ValueError(private)
+
+    selection.recheck.side_effect = recheck
+    if fault == "unknown_parser":
+        monkeypatch.setattr(join, "_scalar_terminal", Mock(side_effect=ValueError(private)))
+    if fault == "cleanup":
+        drain = ledger._CleanupSlot.drain
+
+        def refuse_drain(slot):
+            drain(slot)
+            raise RuntimeError(private)
+
+        monkeypatch.setattr(ledger._CleanupSlot, "drain", refuse_drain)
+
+    def snapshot():
+        scope = domain["_CONTROLLED_ENTRY"].scope
+        if scope.final_request:
+            assert not list(scratch.iterdir())
+            assert all(child.returncode is not None for child in children)
+            assert dict(ledger._capacity._owners) == owners[0]
+            assert dict(ledger._disk_capacity._owners) == owners[1]
+            if fault == "resource":
+                return observation(pressure="critical")
+        return observation()
+
+    monkeypatch.setattr(host_swap, "host_snapshot", snapshot)
+    receipt = {key: value for key, value in scalar_receipt.items() if key not in pinned.RESOURCE_FIELDS}
+    if fault == "wrong_profile":
+        receipt["profile"] = private
+    if fault == "wrong_layout":
+        receipt["layout"] = [*receipt["layout"][:-1], receipt["layout"][-1] + 1]
+    quote_output = json.dumps(receipt) if fault in {"wrong_profile", "wrong_layout"} else private
     reader = """
 import sys, time
 from pathlib import Path
-watching, copied, reader_input, output, deadline, mode = sys.argv[1:]
+fault, private, watching, copied, reader_input, output, deadline, mode = sys.argv[1:]
 assert Path(reader_input).name == "reader.json" and mode == "--pinned-stream"
 Path(watching).touch()
 while not Path(reader_input).exists():
     time.sleep(.01)
 Path(copied).touch()
+print(private, file=sys.stderr)
+print(private)
+if fault in {"reader_nonzero", "cleanup", "resource", "binding"}:
+    sys.exit(47)
+digest = Path(output).with_suffix(".digest")
+if fault == "digest_custody":
+    digest.symlink_to(private)
+elif fault != "missing_digest":
+    digest.write_bytes(b"x" * (20 if fault == "short_digest" else 32))
 """
     quote = """
 import os, sys, time
 from pathlib import Path
-pin, watching, memory, disk, device, config, packet, deadline = sys.argv[1:]
+fault, output, pin, watching, memory, disk, device, config, packet, deadline = sys.argv[1:]
 packet = Path(packet)
 while not packet.exists() or not Path(watching).exists():
     time.sleep(.01)
 assert not packet.with_name("reader.json").exists()
 assert os.environ["PLLM_FSS_QUOTE_PHYSICAL_MANIFEST"] == pin
 assert os.environ["PLLM_FSS_QUOTE_METADATA_TOTALS"]
-sys.exit(48)
+if fault in {"native_not_ready", "exited_with_ready"}:
+    print(output)
+    sys.exit(48)
+packet.with_name("quote.ready").touch()
+while not packet.with_name("quote.digest").exists():
+    time.sleep(.01)
+print(output)
 """
-    with pytest.raises(RuntimeError, match="native qualification preflight refused"):
-        join._supervise_pinned(
-            object(), plan, directory=tmp_path, timeout=10,
-            reader=(sys.executable, "-c", reader, os.fspath(watching), os.fspath(sentinel)),
-            quote=(sys.executable, "-c", quote, plan.manifest_digest, os.fspath(watching)),
+    def commands(*_):
+        return (
+            (sys.executable, "-IBS", "-c", reader, fault, private, str(watching), str(copied)),
+            (sys.executable, "-IBS", "-c", quote, fault, quote_output, plan.manifest_digest, str(watching)),
         )
+
+    monkeypatch.setattr(pinned, "_scalar_commands", commands)
+    monkeypatch.setattr(pinned, "_verified_artifact", lambda *_: None)
+    monkeypatch.setattr(pinned, "SCALAR_SECONDS", 10)
+    monkeypatch.setattr(pinned, "SCALAR_DISK", plan.disk_bytes + join.RESERVE_BYTES)
+    monkeypatch.setattr(pinned, "_read_attestation", lambda *_: None)
+    monkeypatch.setattr(pinned, "_bind", lambda *_: (None, plan))
+    monkeypatch.setattr(run_publisher_header, "ExactWheelImports",
+                        lambda *_, **__: SimpleNamespace(find_spec=lambda *_: None))
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "meta_path", sys.meta_path.copy())
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    executable = tmp_path / "identity"
+    executable.write_bytes(b"generated executable identity")
+    status = pinned._cli(["--scalar", str(tmp_path), str(executable), pinned.SCALAR_WHEEL,
+                          "unused-attestation", str(scratch), str(executable), "unused-executable-digest"])
+    expected = _parent_terminal(*gate) if gate else "pinned FuseFSS qualification refused"
+    assert status == 1
+    assert capsys.readouterr() == ("", expected + "\n")
     quote_child, reader_child = children
-    assert quote_child.returncode == 48
-    assert reader_child.returncode is not None
+    assert all(child.returncode is not None for child in (quote_child, reader_child))
+    assert quote_child.stdout.closed
+    assert not scopes[0].thread.is_alive()
+    assert not scopes[0]._scopefull.records["result"].started
+    if gate:
+        assert scopes[0].final_ack >= scopes[0].final_request > 0
+    if gate or fault in {"resource", "binding"}:
+        assert retired_rechecks == [True]
     assert watching.is_file()
-    assert not sentinel.exists()
-    assert published == ["quote.packet"]
-    selection.recheck.assert_called_once_with()
-    assert list(tmp_path.iterdir()) == [watching]
+    pre_reader = fault in {"native_not_ready", "exited_with_ready"}
+    assert copied.exists() != pre_reader
+    if pre_reader:
+        assert quote_child.returncode == 48
+    assert late_ready == ([48] if fault == "exited_with_ready" else [])
+    expected_inputs = ["quote.packet"]
+    if not pre_reader:
+        expected_inputs.append("reader.json")
+    if fault in {"terminal", "unknown_parser", "wrong_profile", "wrong_layout"}:
+        expected_inputs.append("quote.digest")
+    assert published == expected_inputs
+    assert not list(scratch.iterdir())
     assert dict(ledger._capacity._owners) == owners[0]
     assert dict(ledger._disk_capacity._owners) == owners[1]
     assert domain["_CONTROLLED_ENTRY"] is None

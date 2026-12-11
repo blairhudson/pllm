@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import stat
 import sys
 from pathlib import Path
@@ -28,9 +29,18 @@ RESOURCE_FIELDS = (
     "sampled_peak_aggregate_rss_bytes", "minimum_available_bytes",
     "maximum_swap_used_growth_bytes", "maximum_swapout_growth_bytes",
 )
-# No independently reviewed full-width canonical commitments exist yet.
-# Publisher pins authenticate the input files, not these three native digests.
-SCALAR_COMMITMENTS = None
+# Independent source-only oracle. The generated Program digest remains
+# schema-only; it is neither the semantic plan nor the ordinary Program pin.
+SCALAR_COMMITMENTS = {
+    "input_digest": bytes.fromhex("0b8e9708f8bc3c44ccaa8b1aa46d4731efdc190ba5d3f50e4b67cca63435e3d8"),
+    "source": bytes.fromhex("229f5b1f2951a1717f60b7693f0911344f40b6f5f6f590f0b78da6210d0c6671"),
+}
+SCALAR_WHEEL = "1d7bed7484cf9c79521524407e847a5f51cebd28deb9405cae94f151adb87f13"
+SCALAR_PYTHON = "7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d"
+SCALAR_LIBTEST = "8c2cb9d8ef397fc7c426724c6ef0a58630a5ab54592845b735f1004ce0cac3bc"
+SCALAR_SHELL = "e0236611691e8bca51b778405812219ff7b64b52057c12538f298dfcdab81e39"
+SCALAR_DISK = 7_110_437_712
+SCALAR_SECONDS = 600
 
 
 def _digest(raw):
@@ -123,26 +133,12 @@ def _bind(storage):
     return contract, plan
 
 
-class _ComparisonRefusal(Exception):
-    """Only raised by a recognized budget gate after binding and retirement."""
-
-    def __init__(self, reason, counters, binding):
-        super().__init__(reason)
-        self.diagnostic = {
-            "schema": "pllm.fss.scalar-comparison-refusal.v1",
-            "stage": "post_scan", "reason": reason,
-            "retired": True, "execution_admitted": False, "qualification_eligible": False,
-            "commitment_binding": binding, **counters,
-        }
-
-
 def _compare(result, directory, *, expected_commitments=None):
-    import shutil
-
     from pllm.runtime._fss_resource_policy import estimated_continuation_resource_policy
     from pllm.runtime.fss_tape import MaterialTape, MAX_PACKET_BYTES, _HEADER, _TAG_BYTES, capacity_limits
     from supervised_quote import (
-        COUNTS, DIGESTS, RECEIPT_LAYOUT, RESERVE_BYTES, _scalar, _scalar_terminal,
+        COUNTS, DIGESTS, RECEIPT_LAYOUT, RESERVE_BYTES, ParentScalarGate, ParentScalarRefusal,
+        ScalarComparisonRefusal, _scalar, _scalar_terminal,
     )
 
     # Supervision supplies fresh fd-3 bytes and returns only after lock recheck,
@@ -155,10 +151,10 @@ def _compare(result, directory, *, expected_commitments=None):
         raise ValueError("qualification requires a complete scalar receipt")
     binding = "authenticated_input_lineage_only"
     if expected_commitments is not None:
-        if (expected_commitments.keys() != set(DIGESTS)
-                or any(bytes(receipt[key]) != expected_commitments[key] for key in DIGESTS)):
+        if (expected_commitments.keys() != {"source", "input_digest"}
+                or any(bytes(receipt[key]) != value for key, value in expected_commitments.items())):
             raise ValueError("qualification scalar commitment differs")
-        binding = "independently_pinned"
+        binding = "independently_pinned_source_only"
     if (result["source_disk_bytes"] != TOTALS["source_disk_bytes"]
             or result["ingestion_peak_bytes"] != TOTALS["ingestion_peak_bound"]
             or result["compile_prepare_peak_bytes"] != TOTALS["compile_prepare_peak_bound"]):
@@ -177,23 +173,23 @@ def _compare(result, directory, *, expected_commitments=None):
     if not (0 < records <= 1 << 25 and 0 < packet <= cumulative <= records * packet
             and records <= cumulative and result["frames_per_holder"] > 0
             and result["work"] > 0 and result["scan_peak_bytes"] > 0):
-        raise ValueError("qualification scan counts differ")
+        raise ParentScalarRefusal(ParentScalarGate.COMPARISON)
     guard = 33 * (1 << (2 * records - 1).bit_length())
     if (guard != result["guard_disk_bytes_per_holder"] or result["work"] > TOTALS["work_limit"]
             or result["scan_peak_bytes"] > TOTALS["scan_allocation_cap"]
             or result["frame_bytes"] > 8 << 30 or result["material_bytes"] > 32 << 30
             or result["public_copy_bytes"] > 32 << 30 or cumulative > 32 << 30):
-        raise ValueError("qualification scan exceeds original budget")
+        raise ParentScalarRefusal(ParentScalarGate.COMPARISON)
 
     counters = {key: result[key] for key in COUNTS}
     packet_limit, file_limit = capacity_limits("decoder")
     if packet > MAX_PACKET_BYTES or cumulative > packet_limit:
-        raise ValueError("qualification tape packet limits differ")
+        raise ParentScalarRefusal(ParentScalarGate.COMPARISON)
     # The counts above prove cumulative <= records * packet. External AAD
     # stores no metadata, so this is the exact file ceiling used by price().
     file_bytes = cumulative + records * (_HEADER.size + _TAG_BYTES)
     if file_bytes > file_limit:
-        raise _ComparisonRefusal("material_tape_budget", counters, binding)
+        raise ScalarComparisonRefusal("material_tape_budget", counters, binding)
     tape_price = MaterialTape.price(
         records=records, packet_bytes=packet, total_packet_bytes=cumulative,
         capacity="decoder", metadata_storage="external_aad",
@@ -212,12 +208,116 @@ def _compare(result, directory, *, expected_commitments=None):
         "request_disk_with_reserve_bytes": disk, "observed_free_disk_bytes": free,
     }
     if disk > free:
-        raise _ComparisonRefusal("request_disk_budget", counters | disk_report, binding)
+        raise ScalarComparisonRefusal("request_disk_budget", counters | disk_report, binding)
     return {key: value for key, value in result.items() if key not in DIGESTS} | disk_report | {
         "request_disk_fits_observed_free": True,
         "qualification_eligible": False,
         "commitment_binding": binding,
     }
+
+
+def _verified_artifact(path, digest):
+    def identity(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    path = path.resolve(strict=True)
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with os.fdopen(os.open(path, os.O_RDONLY | flags), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= 256 << 20
+                or hashlib.file_digest(stream, "sha256").hexdigest() != digest
+                or identity(path.stat()) != identity(before)
+                or identity(os.fstat(stream.fileno())) != identity(before)):
+            raise ValueError("qualification executable identity differs")
+    return path
+
+
+def _scratch(path):
+    directory = Path(path).resolve(strict=True)
+    info = directory.stat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o700 or any(directory.iterdir())):
+        raise ValueError("qualification scratch custody differs")
+    return directory
+
+
+def _scalar_snapshot(directory, reserve):
+    from pllm.runtime import host_swap
+
+    info = directory.lstat()
+    identity = info.st_dev, info.st_ino
+    floor = SCALAR_DISK
+    swap_baseline = None
+
+    def snapshot():
+        nonlocal floor, swap_baseline
+        before = directory.lstat()
+        free = shutil.disk_usage(directory).free
+        after = directory.lstat()
+        if (any((row.st_dev, row.st_ino) != identity or not stat.S_ISDIR(row.st_mode)
+                or row.st_uid != os.geteuid() or stat.S_IMODE(row.st_mode) != 0o700
+                for row in (before, after)) or type(free) is not int or free < floor):
+            raise ValueError("qualification scratch resource observation refused")
+        floor = reserve
+        row = host_swap.host_snapshot()
+        swap = row["swap_used_bytes"], row["swapout_bytes"]
+        if swap_baseline is None:
+            swap_baseline = swap
+        elif swap != swap_baseline:
+            raise ValueError("qualification swap changed")
+        return row
+
+    return snapshot
+
+
+def _scalar_commands(environment, wheel, digest, executable, executable_digest):
+    from run_supervised_quote import CHILD
+
+    if digest != SCALAR_WHEEL or executable_digest != SCALAR_LIBTEST:
+        raise ValueError("qualification artifact pins differ")
+    shell = _verified_artifact(Path("/bin/bash"), SCALAR_SHELL)
+    native = _verified_artifact(Path(executable), SCALAR_LIBTEST)
+    reader = (str(environment / "bin/python"), "-IBS", str(Path(__file__).resolve()),
+              "--scalar-reader", str(environment), str(wheel), digest)
+    quote = (str(shell), "--noprofile", "--norc", "-c", CHILD, "pinned-qualification",
+             str(native), SELECTOR + "::generated_quote_child")
+    return reader, quote
+
+
+def _stage_scalar(result, directory):
+    report = _compare(result, directory, expected_commitments=SCALAR_COMMITMENTS)
+    return 0, json.dumps({"phase": "scalar", "scope": "source-only", "retired": True,
+                          **report}, sort_keys=True)
+
+
+def _run_scalar(join, environment, wheel, digest, operands):
+    storage, scratch, executable, executable_digest = operands
+    directory = _scratch(scratch)
+    policy = join.estimated_continuation_resource_policy()
+    if (policy.launch_available_bytes, policy.ongoing_available_bytes, policy.aggregate_rss_bytes,
+            policy.interval_seconds, policy.allowed_swap_growth_bytes) != (5 << 30, 1 << 30, 8 << 30, .1, 0):
+        raise ValueError("qualification resource policy differs")
+    scope = join.ExecutionResourceScope(policy, snapshot=_scalar_snapshot(directory, join.RESERVE_BYTES))
+    deadline = scope.clock() + SCALAR_SECONDS
+    try:
+        scope.start()
+        from pllm.configuration import Model
+        from pllm.runtime.fss_benchmark_audit import MODEL, REVISION
+
+        reader, quote = _scalar_commands(environment, wheel, digest, executable, executable_digest)
+        _, plan = _bind(_read_attestation(Path(storage).absolute()))
+        if plan.disk_bytes + join.RESERVE_BYTES != SCALAR_DISK:
+            raise ValueError("qualification disk envelope differs")
+        model = Model.hf(MODEL, revision=REVISION, local_files_only=True)
+        scope.remaining(deadline)
+        scope.check()
+        return join._supervise_pinned(model, plan, reader=reader, quote=quote, directory=directory,
+                                      timeout=SCALAR_SECONDS, scope=scope, deadline=deadline,
+                                      stage_scalar=lambda result: _stage_scalar(result, directory))
+    except BaseException as error:
+        if scope._scopefull.state in {"PREPARED", "ACTIVE"}:
+            scope._failure_handoff(error, error)
+        raise
 
 
 def _main(args):
@@ -228,14 +328,17 @@ def _main(args):
     mode, environment_arg, wheel_arg, wheel_digest, *operands = args
     environment = Path(environment_arg).resolve(strict=True)
     wheel = Path(wheel_arg).resolve(strict=True)
-    sys.meta_path.insert(0, ExactWheelImports(environment, wheel, wheel_digest))
+    scalar = mode in {"--scalar", "--scalar-reader"}
+    if scalar:
+        if wheel_digest != SCALAR_WHEEL:
+            raise ValueError("qualification wheel pin differs")
+        _verified_artifact(environment / "bin/python", SCALAR_PYTHON)
+    sys.meta_path.insert(0, ExactWheelImports(environment, wheel, wheel_digest, no_site=scalar))
     import supervised_quote as join
-    from metadata_quote import LOCK_PRICE
-    from run_supervised_quote import CHILD
 
-    if mode == "--reader":
+    if mode in {"--reader", "--scalar-reader"}:
         control, output, end, reader_mode = operands
-        if reader_mode not in {"--pinned-metadata", "--pinned-stream"}:
+        if reader_mode != ("--pinned-stream" if scalar else "--pinned-metadata"):
             raise ValueError("qualification reader mode differs")
         if reader_mode == "--pinned-metadata":
             join._read_shard(Path(control), float(end), None, pinned=True, metadata_only=True)
@@ -246,53 +349,49 @@ def _main(args):
 
     if mode not in {"--metadata", "--scalar"} or os.environ.get("HF_HUB_OFFLINE") != "1":
         raise ValueError("qualification requires explicit offline mode")
+    if scalar:
+        try:
+            return _run_scalar(join, environment, wheel, wheel_digest, operands)
+        except join.ScalarRefusal as error:
+            return 1, str(error)
+        except join.ScalarComparisonRefusal as error:
+            return 1, json.dumps(error.diagnostic, sort_keys=True)
+        except join.ParentScalarRefusal as error:
+            stage, reason = error.gate.value
+            return 1, json.dumps({
+                "schema": "pllm.fss.scalar-parent-refusal.v1",
+                "stage": stage, "reason": reason,
+                "retired": True, "execution_admitted": False, "qualification_eligible": False,
+            }, sort_keys=True)
+    from metadata_quote import LOCK_PRICE
+    from run_supervised_quote import CHILD
+
     storage, scratch, executable, executable_digest = operands
     contract, plan = _bind(_read_attestation(Path(storage).absolute()))
-    executable = Path(executable).resolve(strict=True)
-    with executable.open("rb") as stream:
-        if (not stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
-                or hashlib.file_digest(stream, "sha256").hexdigest() != executable_digest):
-            raise ValueError("qualification executable identity differs")
-    directory = Path(scratch).resolve(strict=True)
-    info = directory.stat()
-    if (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700
-            or any(directory.iterdir())):
-        raise ValueError("qualification scratch custody differs")
+    executable = _verified_artifact(Path(executable), executable_digest)
+    directory = _scratch(scratch)
     reader = (sys.executable, "-IB", str(Path(__file__).resolve()), "--reader",
               str(environment), str(wheel), wheel_digest)
-    selector = SELECTOR + ("::metadata::generated_metadata_child" if mode == "--metadata"
-                           else "::generated_quote_child")
+    selector = SELECTOR + "::metadata::generated_metadata_child"
     quote = ("/bin/sh", "-c", CHILD, "pinned-qualification", str(executable), selector)
-    if mode == "--metadata":
-        result = join.supervise_pinned_metadata(
-            contract, lock_grant=LOCK_PRICE, metadata_grant=contract.price, reader=reader,
-            quote=quote, directory=directory, timeout=120,
-        )
-    else:
-        from pllm.configuration import Model
-        from pllm.runtime.fss_benchmark_audit import MODEL, REVISION
-
-        model = Model.hf(MODEL, revision=REVISION, local_files_only=True)
-        try:
-            scalar = join._supervise_pinned(
-                model, plan, reader=reader, quote=quote, directory=directory, timeout=600,
-            )
-        except join.ScalarRefusal as error:
-            raise SystemExit(str(error)) from None
-        try:
-            result = _compare(scalar, directory, expected_commitments=SCALAR_COMMITMENTS)
-        except _ComparisonRefusal as error:
-            # SystemExit with a message writes only stderr and exits 1.
-            raise SystemExit(json.dumps(error.diagnostic, sort_keys=True)) from None
-    print(json.dumps({"phase": mode[2:], "retired": True, **result}, sort_keys=True), flush=True)
+    result = join.supervise_pinned_metadata(
+        contract, lock_grant=LOCK_PRICE, metadata_grant=contract.price, reader=reader,
+        quote=quote, directory=directory, timeout=120,
+    )
+    return 0, json.dumps({"phase": "metadata", "retired": True, **result}, sort_keys=True)
 
 
 def _cli(args):
     try:
-        _main(args)
+        outcome = _main(args)
     except Exception:
-        raise SystemExit("pinned FuseFSS qualification refused") from None
+        outcome = (1, "pinned FuseFSS qualification refused")
+    if outcome is None:
+        return 0
+    status, line = outcome
+    print(line, file=sys.stderr if status else sys.stdout, flush=True)
+    return status
 
 
 if __name__ == "__main__":
-    _cli(sys.argv[1:])
+    raise SystemExit(_cli(sys.argv[1:]))
