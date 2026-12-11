@@ -2308,8 +2308,7 @@ def _qualify_radix_projected_kv(case, monkeypatch, tmp_path, policy, *, native=F
 
 
 def _run_radix_projected_kv(case, monkeypatch, resources, *, native, prepared=None):
-    from fractions import Fraction
-
+    from examples.benchmarks import qwen_bumblebee_clear_kv as clear_kv
     from examples.benchmarks import qwen_bumblebee_qk_precision as precision
     from examples.benchmarks import qwen_bumblebee_wide_rope as wide
     from pllm.runtime.shared_mpc import PartyRuntime, PreprocessingBurnLedger, ReferenceDealer, reconstruct
@@ -2339,7 +2338,8 @@ def _run_radix_projected_kv(case, monkeypatch, resources, *, native, prepared=No
         x, (vw, vb), book, ids, k, v = prepared
     plan, session, request = (value.hex() for value in ids)
     kv, products, inputs, steps = trained._radix_kv_schedule((k[0], k[-1]), (v[0], v[-1]))
-    assert v[1][0].floor_scale * 8 == k[1][0].floor_scale
+    if prepared is None:
+        assert v[1][0].floor_scale * 8 == k[1][0].floor_scale
     assert all(trained._radix_k_wire_quote(src[2], src[4]) == 10_696_292 for src in (k, v))
     assert tuple(p.projection.rotate for p in products) == ((True,) * 4 + (False,) * 4) * 5
     for i in range(0, len(inputs), 8):
@@ -2475,7 +2475,7 @@ def _run_radix_projected_kv(case, monkeypatch, resources, *, native, prepared=No
                     return consume
 
                 stats = await asyncio.to_thread(
-                    trained._run_projection, x, None, kb, trained.SCHEDULE, resources=resources, owned=True,
+                    trained._run_projection, x, None, None, trained.SCHEDULE, resources=resources, owned=True,
                     generated_sinks=lambda *_: (sink(0), sink(1)), generated_radix=(k[0], k[-1]),
                     generated_radix_value=(v[0], v[-1]),
                 )
@@ -2512,6 +2512,7 @@ def _run_radix_projected_kv(case, monkeypatch, resources, *, native, prepared=No
             pairs = len(native_lifts.issued)
             assert not native_lifts.pending and len(native_lifts.retired) == 2 * pairs
             assert native_lifts.cancelled_addresses == len(addresses) - pairs
+            assert native_lifts.inner_bytes == pairs * 1831
             traffic["inner_lift_bytes"] = native_lifts.inner_bytes
         else:
             assert 2 * pairs == len(spent) and len(spent) + cancelled == 10240
@@ -2527,25 +2528,7 @@ def _run_radix_projected_kv(case, monkeypatch, resources, *, native, prepared=No
         resources.begin_terminal()
         resources.observe()
 
-        # Independent full-word dot (no limbs or planner coefficients).
-        scales = [Fraction(float(np.float32(float(np.max(np.abs(lane))) / 32512))) for lane in vw]
-        envelope = Fraction(1)
-        while envelope / 2 >= max(scales):
-            envelope /= 2
-        inverse = 2**16 / (book.scale * envelope) / 2**25
-        assert inverse.denominator == 1
-        denominator = inverse.numerator
-        units = [book.scale * s for s in scales]
-        weight_codes = [[round(Fraction(float(w)) / scale) for w in lane]
-                        for lane, scale in zip(vw, scales, strict=True)]
-        expected = []
-        for row in x:
-            activation = [round(Fraction(float(a)) / book.scale) for a in row]
-            expected.append([
-                ((sum(a * int(w) for a, w in zip(activation, lane, strict=True)) +
-                  round(Fraction(float(b)) / unit)) * round(unit * denominator * (1 << 25))) // (1 << 25)
-                for lane, b, unit in zip(weight_codes, vb, units, strict=True)
-            ])
+        expected, denominator = clear_kv._scalar_value_codes(x, vw, vb, book.scale)
         assert all(t.scale == denominator for t in result)
         actual = reconstruct(*result).view("<i8")[0].transpose(1, 0, 2).reshape(5, 128)
         np.testing.assert_array_equal(actual, expected)
@@ -2562,6 +2545,7 @@ def _run_radix_projected_kv(case, monkeypatch, resources, *, native, prepared=No
 
 
 @pytest.mark.parametrize("case, error", [
+    ("projection", None),
     ("late-v", None),
     ("qk-pin", r"K\+V source digest differs"),
     ("substituted-v", r"K\+V source digest differs"),
@@ -2643,7 +2627,12 @@ def test_pinned_radix_kv_generated_source(case, error, tmp_path, pinned_sparse_s
             _qualify_radix_projected_kv("late-v", monkeypatch, tmp_path, policy, prepared=prepared)
         assert not (tmp_path / "generated-v.json").exists()
         return
-    report = _qualify_radix_projected_kv("late-v", monkeypatch, tmp_path, policy, prepared=prepared)
+    report = _qualify_radix_projected_kv(case, monkeypatch, tmp_path, policy, prepared=prepared)
+    if case == "projection":
+        assert (report["signed_v_codes"], report["lift_pairs_spent"], report["signed_floors"],
+                report["terminal_openings"]) == (640, 5120, 10, 1)
+        assert (tmp_path / "generated-v.json").is_file()
+        return
     assert (report["retained_kv_rows_per_role"], report["lift_pairs_spent"], report["signed_floors"],
             report["terminal_openings"]) == (4, 5120, 9, 0)
     assert report["final_v_floor_cancelled"]
@@ -3078,6 +3067,48 @@ def test_live_generated_radix_kv(case, monkeypatch, tmp_path, record_property):
     policy = trained._priced_policy(_generated_radix_kv_launch_bytes() - reserve, reserve)
     report = _qualify_radix_projected_kv(case, monkeypatch, tmp_path, policy, native=True)
     record_property("generated_radix_kv", json.dumps(report, allow_nan=False))
+
+
+def _pinned_kv_inputs():
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    source = trained._source_digest(os.environ.get("PLLM_BUMBLEBEE_PINNED_KV_SHA256"))
+    cache_root = Path(os.environ["PLLM_BUMBLEBEE_PINNED_KV_CACHE"])
+    if not cache_root.is_absolute() or ".." in cache_root.parts:
+        raise ValueError("pinned K+V cache must be absolute without parent traversal")
+    return source, cache_root, wide.pinned_radix_kv_resource_quote(source)
+
+
+@pytest.mark.parametrize("pin", [None, "", "not-a-sha256"])
+def test_pinned_kv_requires_external_pin(monkeypatch, pin):
+    monkeypatch.delenv("PLLM_BUMBLEBEE_PINNED_KV_CACHE", raising=False)
+    if pin is None:
+        monkeypatch.delenv("PLLM_BUMBLEBEE_PINNED_KV_SHA256", raising=False)
+    else:
+        monkeypatch.setenv("PLLM_BUMBLEBEE_PINNED_KV_SHA256", pin)
+    with pytest.raises(ValueError, match="SHA-256"):
+        _pinned_kv_inputs()
+
+
+@pytest.mark.he
+@pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_PINNED_RADIX_KV") != "1",
+                    reason="opt-in pinned radix floor25 K/V qualification")
+@pytest.mark.parametrize("case", ["late-v", "projection"])
+def test_live_pinned_radix_kv(case, monkeypatch, tmp_path, record_property):
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    source, cache_root, quote = _pinned_kv_inputs()
+    reserve = quote["reserve_bytes"]
+    policy = trained._priced_policy(quote["launch_available_bytes"] - reserve, reserve)
+
+    def prepared():
+        return wide.prepare_pinned_radix_kv(
+            cache_root=cache_root, expected_source_digest=source,
+            session=os.urandom(32), request=os.urandom(32),
+        )
+
+    report = _qualify_radix_projected_kv(case, monkeypatch, tmp_path, policy, native=True, prepared=prepared)
+    record_property("pinned_radix_kv", json.dumps(report, allow_nan=False))
 
 
 def _qualify_radix_refusal(policy, run):
