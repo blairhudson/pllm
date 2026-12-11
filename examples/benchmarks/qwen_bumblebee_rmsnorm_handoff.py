@@ -140,7 +140,8 @@ class _DryHandoff:
         # Copying the issuer would fork the state protected by its lock.
         raise TypeError("dry RMSNorm issuers cannot be copied or serialized")
 
-    def __init__(self, inputs, gamma, sources, *, pins, roles, session, request, epsilon=screen.EPSILON):
+    def __init__(self, inputs, gamma, sources, *, pins, roles, session, request, epsilon=screen.EPSILON,
+                 _generated_emission=None):
         if (type(pins) is not _Pins or type(epsilon) is not Fraction or epsilon != screen.EPSILON
                 or type(roles) is not tuple or len(roles) != 2
                 or any(type(role) is not _Role or role.owner is None or type(role.peer) is not bytes
@@ -150,7 +151,13 @@ class _DryHandoff:
         raw, gamma, sources = _freeze_fixture(inputs, gamma, sources)
         if _fixture_pins(raw, gamma, sources, epsilon) != (pins.fixture, pins.gamma, pins.contract):
             raise ValueError("dry RMSNorm fixture, gamma or numeric contract differs")
-        self._screen = screen._GeneratedScreen(raw, gamma, sources, session=session, request=request, epsilon=epsilon)
+        if _generated_emission is None:
+            self._screen = screen._GeneratedScreen(raw, gamma, sources, session=session, request=request, epsilon=epsilon)
+        else:
+            normalized, planes = _generated_emission
+            self._screen = screen._GeneratedScreen._from_emission(
+                raw, gamma, sources, session, request, epsilon, normalized, planes,
+            )
         self.prepared = self._screen._prepared
         if _execution_pin(self.prepared) != pins.execution:
             raise ValueError("dry RMSNorm ordered execution planes differ from pin")

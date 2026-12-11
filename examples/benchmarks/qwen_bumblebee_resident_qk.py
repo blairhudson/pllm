@@ -111,8 +111,20 @@ def _read_joined_source(cache_root):
 
 
 def _prepare(rows, gamma, sources, session, request, *, pins=(), context=False, refined_context=False):
+    prepared = _describe_radix(rows, gamma, sources, session, request, pins=pins, context=context,
+                              refined_context=refined_context)
+    with _issuance_lock:
+        _issued[prepared] = prepared.composition.execution_identity()
+    return prepared
+
+
+def _describe_radix(rows, gamma, sources, session, request, *, pins=(), context=False, refined_context=False,
+                    emitted_planes=None):
+    """Build descriptors; supplied generated planes confer no provisioning authority."""
     if context and (pins or refined_context):
         raise ValueError("resident context is generated-only")
+    if emitted_planes is not None and (pins or context or not refined_context):
+        raise ValueError("sealed emitted planes require the generated refined descriptor")
     if (any(type(value) is not bytes or len(value) != 32 or not any(value) for value in (session, request))
             or session == request):
         raise ValueError("invalid composed radix session or request identity")
@@ -133,7 +145,9 @@ def _prepare(rows, gamma, sources, session, request, *, pins=(), context=False, 
     ], separators=(",", ":")).encode()).digest()
     ids = plan, session, request
     book = wide.codebook("radix255", gamma)
-    planes = tuple(tuple(map(wide._freeze_array, book.encode(row[None]))) for row in rows)
+    planes = emitted_planes
+    if planes is None:
+        planes = tuple(tuple(map(wide._freeze_array, book.encode(row[None]))) for row in rows)
     keys = wide._prepare_radix_kv_planes(sources[0], ids, book, planes, rotate=True, immutable=refined_context)
     values = wide._prepare_radix_kv_planes(sources[1], ids, book, planes, rotate=False, immutable=refined_context)
     kv, _, _, _ = key._radix_kv_schedule((keys[0], keys[-1]), (values[0], values[-1]))
@@ -147,11 +161,8 @@ def _prepare(rows, gamma, sources, session, request, *, pins=(), context=False, 
     composition = handoff.RadixKVQueryPlan(kv, join, generated_context=context, refined_context=refined_context)
     if context:
         composition.context_plan()
-    prepared = PreparedScore(rows, sources, keys, values, weights, wide._freeze_array(bias_words), planes[-1],
-                             composition, pins)
-    with _issuance_lock:
-        _issued[prepared] = composition.execution_identity()
-    return prepared
+    return PreparedScore(rows, sources, keys, values, weights, wide._freeze_array(bias_words), planes[-1],
+                         composition, pins)
 
 
 def _source_array(array, shape):

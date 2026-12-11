@@ -130,35 +130,54 @@ class _GeneratedScreen:
         prepared = resident._prepare(normalized, gamma, sources, session, request, refined_context=True)
         try:
             resident._check_issued(prepared, context=True)
-            owner = prepared.composition
-            k_weights, k_rows, _, _, _, k_bias, bound_rows = prepared.keys
-            q = owner.projection
-            if (prepared.verified_pins or k_rows != owner.kv.keys
-                    or tuple(row for row, _ in bound_rows) != k_rows
-                    or tuple((row.phase, row.position) for row in k_rows) != key.SCHEDULE
-                    or (q.phase, q.position) != key.SCHEDULE[-1] or q.position != 4
-                    or any(row.codebook != book for row in (*k_rows, q))):
-                raise ValueError("generated RMSNorm producer geometry differs")
-            if (not np.array_equal(prepared.rows, normalized)
-                    or not _same_planes(prepared.query_planes, planes[-1])
-                    or not all(_same_planes(actual, expected)
-                               for (_, actual), expected in zip(bound_rows, planes, strict=True))):
-                raise ValueError("generated RMSNorm producer rows differ")
-            for array in (raw, gamma, prepared.rows, prepared.query_weights.values, prepared.query_weights.scales,
-                          prepared.query_bias, k_weights.values, k_weights.scales, *k_bias,
-                          *prepared.query_planes, *(plane for _, pair in bound_rows for plane in pair)):
-                box._require_bytes_backing(array)
-            digest = sha256()
-            digest.update(repr((NORMALIZATION, epsilon, epsilon_f32.tobytes(), book, key.SCHEDULE)).encode())
-            for payload in (raw.tobytes(), gamma.tobytes(), prepared.rows.tobytes(), owner.operation()):
-                digest.update(payload)
+            self._bind(raw, gamma, epsilon, normalized, planes, book, prepared)
         finally:
             # Descriptor-only: nothing from this screen can provision roles.
             resident._revoke(prepared)
+
+    @classmethod
+    def _from_emission(cls, raw, gamma, sources, session, request, epsilon, normalized, planes):
+        book = resident.wide.codebook("radix255", gamma)
+        prepared = resident._describe_radix(
+            normalized, gamma, sources, session, request, refined_context=True, emitted_planes=planes,
+        )
+        bound_rows = prepared.keys[-1]
+        if (prepared.query_planes is not planes[-1]
+                or any(actual is not expected for (_, actual), expected in zip(bound_rows, planes, strict=True))):
+            raise ValueError("generated RMSNorm emitted plane custody differs")
+        bound = cls.__new__(cls)
+        bound._bind(raw, gamma, epsilon, normalized, planes, book, prepared)
+        return bound
+
+    def _bind(self, raw, gamma, epsilon, normalized, planes, book, prepared):
+        key, wide = resident.key, resident.wide
+        owner = prepared.composition
+        k_weights, k_rows, _, _, _, k_bias, bound_rows = prepared.keys
+        q = owner.projection
+        if (prepared.verified_pins or k_rows != owner.kv.keys
+                or tuple(row for row, _ in bound_rows) != k_rows
+                or tuple((row.phase, row.position) for row in k_rows) != key.SCHEDULE
+                or (q.phase, q.position) != key.SCHEDULE[-1] or q.position != 4
+                or any(row.codebook != book for row in (*k_rows, q))):
+            raise ValueError("generated RMSNorm producer geometry differs")
+        if (prepared.rows.tobytes() != normalized.tobytes()
+                or not _same_planes(prepared.query_planes, planes[-1])
+                or not all(_same_planes(actual, expected)
+                           for (_, actual), expected in zip(bound_rows, planes, strict=True))):
+            raise ValueError("generated RMSNorm producer rows differ")
+        for array in (raw, gamma, prepared.rows, prepared.query_weights.values, prepared.query_weights.scales,
+                      prepared.query_bias, k_weights.values, k_weights.scales, *k_bias,
+                      *prepared.query_planes, *(plane for _, pair in bound_rows for plane in pair)):
+            box._require_bytes_backing(array)
+        digest = sha256()
+        epsilon_f32 = np.float32(float(epsilon))
+        digest.update(repr((NORMALIZATION, epsilon, epsilon_f32.tobytes(), book, key.SCHEDULE)).encode())
+        for payload in (raw.tobytes(), gamma.tobytes(), prepared.rows.tobytes(), owner.operation()):
+            digest.update(payload)
         self._prepared = prepared
         self._provenance = digest.hexdigest()
         self._book = book
-        self._radius_squared = radius_squared
+        self._radius_squared = key.WIDTH * Fraction(wide.DOMAIN_SLACK)**2
         self._used = False
         self._lock = Lock()
 
