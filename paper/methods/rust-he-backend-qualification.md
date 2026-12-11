@@ -1543,8 +1543,14 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   | CacheMir | `cachemir-seal.json` | Same normalization, evaluator-resident encrypted K/V with first-key shift and append-only decode input; 14 remaining levels per K/V head after both phases; max CKKS-vs-recipe error `6.709e-6` rounded up. Next common encrypted continuation uses the same plan gate, with resident K/V verified separately from CacheMir's level DAG, refresh and server-weight custody. |
   | NEXUS | No trained SEAL feedback artifact recorded | Distinct repeated-squaring operator already selectable. Requires its own admitted trained feedback run, range/oracle checks and role retirement; no THOR or CacheMir credit. |
 
-  **NEXUS SEAL preflight.** Use clean checkout `1cc6be7d776d9e313d3d8a612996d5e89dace434`
-  (tree `a859bdf0dbbfcaf1f2998872f58acc701968a428`, based on `3f62ff89`).
+  **NEXUS SEAL preflight.** The single `1cc6be7d` attempt passed exclusivity,
+  linked-library, role, quote and scratch checks, then exited 1 with
+  `NEXUS post-import admission refused` in preliminary host sampling.
+  The refusing predicate and its measurements were not logged. No trained
+  controller, checkpoint access, evaluator, role lease, scratch directory or
+  report followed; the slot was released without retry.
+  Diagnostic revision for review: `cf1617d2e1a12ba91690ddc9b9609dc0f3d0b856`
+  (tree `e85b1e482f5510c978d982aac8597266edd671a1`, based on `1cc6be7d`).
   Freeze its benchmark and `python/pllm` imports, plus
   the offline interpreter and its installed Python packages. The controller
   imports from the checkout; the evaluator uses `python -I` and loads the
@@ -1599,8 +1605,8 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   ROOT=/Users/blairhudson/workspace/pllm
   PYTHON="$ROOT/.venv/bin/python"
   SITE="$ROOT/.venv/lib/python3.13/site-packages"
-  cd "$ROOT/target/qwen-resource-runs/nexus-checked"
-  test "$(git rev-parse HEAD)" = 1cc6be7d776d9e313d3d8a612996d5e89dace434
+  cd "$ROOT/target/qwen-resource-runs/nexus-diagnostics"
+  test "$(git rev-parse HEAD)" = cf1617d2e1a12ba91690ddc9b9609dc0f3d0b856
   test -z "$(git status --porcelain --untracked-files=all)"
   test "$(shasum -a 256 "$PYTHON" | cut -d' ' -f1)" = 7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d
   export PYTHONPATH="$PWD/python" PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
@@ -1610,27 +1616,9 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   role_check=$(cat "$CHECK")
   "$PYTHON" -B -X pycache_prefix=/dev/null -c "$role_check" controller "$SITE"
   "$PYTHON" -I -B -X pycache_prefix=/dev/null -c "$role_check" evaluator "$SITE"
-  "$PYTHON" -B -X pycache_prefix=/dev/null -c '
-  from shutil import disk_usage
-  from tempfile import gettempdir
-  from time import sleep
-  from examples.benchmarks.qwen_thor_diagonal_attention import nexus_resource_quote
-  from pllm.runtime.host_swap import host_snapshot
-  quote = nexus_resource_quote()
-  floor = 11_272_057_760
-  if quote["launch_available_bytes"] != floor or disk_usage(gettempdir()).free < quote["temporary_frame_cache_and_disk_bytes"]:
-      raise SystemExit("NEXUS quote or scratch check failed")
-  first = host_snapshot()
-  for _ in range(5):
-      sample = host_snapshot()
-      if (sample["pressure"] != "normal" or sample["available_estimate_bytes"] < floor
-              or sample["swap_used_bytes"] > first["swap_used_bytes"]
-              or sample["swapout_pages"] != first["swapout_pages"]):
-          raise SystemExit("NEXUS post-import admission refused")
-      sleep(0.25)
-  '
+  "$PYTHON" -B -X pycache_prefix=/dev/null -m examples.benchmarks.nexus_seal_preflight
   SNAPSHOT="$HOME/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775"
-  NEW_REPORT="$ROOT/target/qwen-resource-runs/nexus-seal-1cc6be7d.json"
+  NEW_REPORT="$ROOT/target/qwen-resource-runs/nexus-seal-cf1617d2.json"
   /usr/bin/time -l "$PYTHON" -B -X pycache_prefix=/dev/null -u -m examples.benchmarks.qwen_thor_diagonal_attention \
      --nexus-softmax --checkpoint "$SNAPSHOT" --output "$NEW_REPORT"
   )
