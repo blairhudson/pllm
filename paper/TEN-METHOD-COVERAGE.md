@@ -3598,7 +3598,7 @@ gate; no wrapper or argument takes a candidate report.
 
    ```sh
    SELECTOR=tests/test_qwen_bumblebee_trained_key.py::test_live_pinned_radix_kv
-   set -- "$SELECTOR[late-v]" "$SELECTOR[projection]"
+   set -- "${SELECTOR}[late-v]" "${SELECTOR}[projection]"
    ```
 
    Keep `RUN` and its disk check. Wrap the two existing `SCRATCH`/`JUNIT`
@@ -3674,13 +3674,13 @@ gate; no wrapper or argument takes a candidate report.
    Keep both unset for binding-only. The launcher does not supply the
    pin or read either evidence report.
 
-After successful pytest exit, check both distinct aggregates using
+After successful real pytest exit, check both distinct aggregates using
 `"$PYTHON" -B -I - "$JUNIT" "$SCRATCH" <<'PY'` with the body below and
 closing `PY`. Do this before retiring scratch; save its success JSON
 under `RUN` without replacement:
 
 ```python
-import json, sys, xml.etree.ElementTree as ET
+import json, os, stat, sys, tempfile, xml.etree.ElementTree as ET
 from pathlib import Path
 cases = ET.parse(sys.argv[1]).findall(".//testcase")
 assert [case.attrib["name"] for case in cases] == [
@@ -3707,25 +3707,60 @@ for scope in (fault["resource_observation"], success["resource_policy"]):
     assert scope["maximum_swap_used_growth_bytes"] == scope["maximum_swapout_growth_bytes"] == 0
     assert scope["minimum_available_bytes"] >= 2**31 and scope["sampled_peak_aggregate_rss_bytes"] <= 8 * 2**30
     assert scope["last_observation"]["pressure"] == "normal"
-    assert scope["launch_available_bytes"] == 4_325_568_968
+    policy = scope["policy"]
+    assert policy["launch_available_bytes"] == 4_325_568_968
+    assert policy["ongoing_available_bytes"] == 2**31
+    assert policy["aggregate_rss_bytes"] == 8 * 2**30 and policy["allowed_swap_growth_bytes"] == 0
 scratch = Path(sys.argv[2])
 assert not list(scratch.rglob(".generated-v.json-*"))
 report, = scratch.rglob("generated-v.json")
-assert not report.is_symlink() and json.loads(report.read_text()) == success
-with Path(sys.argv[1]).with_name("generated-v.json").open("xb") as retained:
-    retained.write(report.read_bytes())
+limit = 64 * 1024
+with os.fdopen(os.open(report, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+    assert stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
+    data = stream.read(limit + 1)
+assert len(data) <= limit and json.loads(data) == success
+destination = Path(sys.argv[1]).with_name("generated-v.json")
+with tempfile.TemporaryDirectory(prefix=".retained-v-", dir=destination.parent) as staging:
+    staged = Path(staging) / destination.name
+    with staged.open("xb") as stream:
+        if stream.write(data) != len(data):
+            raise OSError("short retained-report write")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.link(staged, destination)
 ```
 
-The assembled [launcher](../target/bumblebee-pinned-kv-binding.0l6gb8nH/launcher.sh)
-has SHA-256 `8775ddb6744cd4af663a7b784e820e100538024fe393ef2365ee3c7e2b77579f`.
-Its shell syntax and [standalone binding gate](../target/bumblebee-pinned-kv-binding.0l6gb8nH/binding-final.log)
-passed in the exact clean checkout with cache, report and pin unset; all
-11 hashes matched. The temporary checkout and TenSEAL staging were
-removed. The aggregate checker accepted two adapted generated JUnit
-fixtures and rejected a preexisting destination and an omitted arm.
-No new pytest process was needed in the FuseFSS window. The external pin
-is approved for the exact selection above; the combined launcher still
-requires independent review and protected execution remains unauthorized.
+Use the revised assembled
+[launcher](../target/bumblebee-pinned-kv-review.Olf0pxg8/launcher.sh),
+SHA-256 `9639e9f2ef949392b26f8fab53ba99a2a187cd5979f97408facb00c06313047a`.
+It supersedes the held `aa6e04e9` launcher: the selectors are braced for
+zsh, both arms read launch headroom from the nested resource policy
+(the fault has no top-level launch headroom), and retention stages a
+bounded, flushed report privately before a no-replace hard link.
+
+From clean `fe8425df`, use separate fresh absolute `RUN` directories
+under `target/`. Invoke `/bin/zsh "$LAUNCHER"` with:
+
+| Mode | Environment | Action |
+| --- | --- | --- |
+| Binding | `BINDING_ONLY=1 COLLECT_ONLY=0` | Require pin, cache and report unset; check 11 hashes and origins without importing PLLM, TenSEAL or pytest. |
+| Collection | `BINDING_ONLY=0 COLLECT_ONLY=1` | Require pin, cache and report unset; bind both reviewed Python overlays, block native and TenSEAL imports, and collect exactly `late-v` then `projection`. No test runs or report access. |
+| Protected | `BINDING_ONLY=0 COLLECT_ONLY=0` | Supply the separately approved external pin and offline cache explicitly; require the preflight and separate authorization below. Run the same ordered nodes with `-x`. |
+
+Shell syntax passed in sh and zsh. [Binding](../target/bumblebee-pinned-kv-review.Olf0pxg8/binding.log)
+and [ordered collection](../target/bumblebee-pinned-kv-review.Olf0pxg8/collection.log)
+passed with the exact retained interpreter; collection verified the
+dedicated test and `clear_kv` origins. No competing validation was found
+before the checkpoint-free checks; the temporary checkout and TenSEAL
+staging were removed. The [verifier checks](../target/bumblebee-pinned-kv-review.Olf0pxg8/verifier.log)
+used the real retained generated fault and projection aggregates, changing
+only the node/property labels and quoted launch floor while preserving
+the property shapes. They covered both arms, absent and swapped arms,
+occupied destination, oversized input, and injected write, flush and
+fsync failures; no partial report or private staging remained. The external
+pin is approved for the exact selection above; the revised combined
+launcher requires independent re-review and protected execution remains
+unauthorized.
 
 Replace the generated launch floor with **4,325,568,968 B**, retaining
 the **2 GiB** ongoing reserve, **8 GiB** sampled owned aggregate RSS cap,
