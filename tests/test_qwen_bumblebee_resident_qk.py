@@ -7,7 +7,10 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import signal
 import struct
+import subprocess
+import sys
 import threading
 
 import numpy as np
@@ -731,18 +734,19 @@ def test_approved_context_unwinds_without_open_or_publication(fault, monkeypatch
     assert not output.exists() and not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("fault", [None, "pre-read", "pins", "range", "quote", "terminal"])
+@pytest.mark.parametrize("fault", [None, "pre-read", "pins", "range", "quote", "terminal", "cleanup", "late-swap"])
 def test_pinned_context_cpu_admission_control(fault, monkeypatch, tmp_path, admitted_darwin):
     from examples.benchmarks import qwen_bumblebee_context_admission as admission
     from examples.benchmarks import qwen_bumblebee_generated_context as generated
     from pllm.runtime import host_swap
     from pllm.runtime.benchmark_resources import ResourcePolicyViolation
 
-    cache, output = tmp_path / "unopened-cache", tmp_path / "admission.json"
+    cache, output = tmp_path / "unopened-cache", tmp_path / "accepted/admission.json"
     snapshot = host_swap.host_snapshot()
     reads = []
     quote = admission._check_quote
     finish = key.ExecutionResourceScope._finish
+    rmtree = admission.shutil.rmtree
 
     def banned(*args, **kwargs):
         pytest.fail("CPU admission reached execution")
@@ -766,6 +770,17 @@ def test_pinned_context_cpu_admission_control(fault, monkeypatch, tmp_path, admi
             snapshot["swap_used_bytes"] += snapshot["page_bytes"]
         return finish(scope, **kwargs)
 
+    def cleanup(path, *args, **kwargs):
+        if fault == "cleanup" and Path(path).name.startswith(".admission.json-"):
+            assert (Path(path).parent / "admission.json").is_file() and not output.exists()
+            raise OSError("injected staging cleanup refusal")
+        return rmtree(path, *args, **kwargs)
+
+    def worker(report):
+        admission._stage_report(cache, report)
+        if fault == "late-swap":
+            snapshot["swap_used_bytes"] += snapshot["page_bytes"]
+
     if fault == "pre-read":
         target = admission.LAUNCH_BYTES - 1
         snapshot["available_estimate_bytes"] = target - target % snapshot["page_bytes"]
@@ -776,6 +791,7 @@ def test_pinned_context_cpu_admission_control(fault, monkeypatch, tmp_path, admi
     monkeypatch.setattr(resident, "_read_joined_source", read)
     monkeypatch.setattr(admission, "_check_quote", check)
     monkeypatch.setattr(key.ExecutionResourceScope, "_finish", terminal)
+    monkeypatch.setattr(admission.shutil, "rmtree", cleanup)
     monkeypatch.setattr(shared_mpc, "ReferenceDealer", banned)
     monkeypatch.setattr(shared_mpc, "reconstruct", banned)
     monkeypatch.setattr(LocalPreprocessingInventory, "__init__", banned)
@@ -787,20 +803,88 @@ def test_pinned_context_cpu_admission_control(fault, monkeypatch, tmp_path, admi
             "range": (ValueError, "bound|range"),
             "quote": (ValueError, "reviewed costs"),
             "terminal": (ResourcePolicyViolation, "swap growth"),
+            "cleanup": (OSError, "staging cleanup refusal"),
+            "late-swap": (ValueError, "publication telemetry veto"),
         }
         error, message = expected[fault]
         with pytest.raises(error, match=message):
-            admission.run(cache, output)
+            admission.publish(tmp_path, worker)
         assert not list(tmp_path.iterdir())
     else:
-        admission.run(cache, output)
+        admission.publish(tmp_path, worker)
         report = json.loads(output.read_text())
         assert report["complete"] and report["approval_retired"] and report["replay_refused"]
         assert len(report["context_sha256"]) == 64
         assert report["pre_read_quote"]["launch_available_bytes"] == admission.LAUNCH_BYTES
         assert report["exact_quote"]["source_backing_bytes"] == key.CHECKPOINT_BYTES
-        assert list(tmp_path.iterdir()) == [output]
+        assert list(tmp_path.iterdir()) == [output.parent]
+        assert list(output.parent.iterdir()) == [output]
     assert reads == ([] if fault == "pre-read" else [cache])
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_pinned_context_cpu_timeout_retires_only_owned_staging(
+        cleanup_fails, monkeypatch, tmp_path, admitted_darwin):
+    from examples.benchmarks import qwen_bumblebee_context_admission as admission
+
+    owned = []
+    children = []
+    prior = tmp_path / "accepted/admission.json"
+    popen = subprocess.Popen
+
+    def track_child(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", track_child)
+
+    def worker(report):
+        owned.append(report.parent)
+        report.write_text("private incomplete result")
+        (report.parent / ".admission.json-unfinished").mkdir()
+        # An unrelated writer committed while our worker was running.
+        prior.parent.mkdir()
+        prior.write_bytes(b"prior report")
+        admission.run_timed([sys.executable, "-I", "-S", "-c", "import signal; signal.pause()"], timeout=0.25)
+
+    if cleanup_fails:
+        def refuse(path):
+            assert Path(path) == owned[0]
+            raise OSError("injected persistent cleanup failure")
+
+        monkeypatch.setattr(admission.shutil, "rmtree", refuse)
+        with pytest.raises(RuntimeError, match="staging cleanup failed") as error:
+            admission.publish(tmp_path, worker)
+        assert isinstance(error.value.__cause__.__context__, subprocess.TimeoutExpired)
+        assert owned[0].is_dir()
+    else:
+        with pytest.raises(subprocess.TimeoutExpired):
+            admission.publish(tmp_path, worker)
+        assert not owned[0].exists()
+    child, = children
+    assert child.returncode == -signal.SIGKILL
+    with pytest.raises(ChildProcessError):
+        os.waitpid(child.pid, os.WNOHANG)
+    assert prior.read_bytes() == b"prior report"
+    assert list(prior.parent.iterdir()) == [prior]
+
+
+def test_pinned_context_cpu_publication_does_not_replace_late_destination(tmp_path, admitted_darwin):
+    from examples.benchmarks import qwen_bumblebee_context_admission as admission
+
+    accepted = tmp_path / "accepted"
+    inodes = []
+
+    def worker(report):
+        report.write_text("unpublished result")
+        accepted.mkdir()
+        inodes.append(accepted.stat().st_ino)
+
+    with pytest.raises(FileExistsError):
+        admission.publish(tmp_path, worker)
+    assert accepted.stat().st_ino == inodes[0]
+    assert list(tmp_path.iterdir()) == [accepted] and not list(accepted.iterdir())
 
 
 @pytest.mark.he

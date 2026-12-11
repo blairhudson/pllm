@@ -1,11 +1,17 @@
 """CPU-only pinned range and resource admission; no context execution."""
 
-import argparse
+import ctypes
+import os
 from pathlib import Path
 import secrets
+import shutil
+import stat
+import subprocess
+from tempfile import mkdtemp
 
 from examples.benchmarks import qwen_bumblebee_generated_context as generated
 from examples.benchmarks import qwen_bumblebee_resident_qk as resident
+from pllm.runtime import host_swap
 
 
 LAUNCH_BYTES = 4_819_638_888
@@ -77,7 +83,7 @@ def _admit(resources, read, ceiling):
     }
 
 
-def run(cache_root, output):
+def _stage_report(cache_root, output):
     key = resident.key
     if (key.PUBLISHER_CONFIG_SHA256, key.PUBLISHER_SHARD_SHA256, resident.QK_SHA256, resident.KV_SHA256) != PINS:
         raise ValueError("pinned context reader pins differ from reviewed pins")
@@ -91,11 +97,44 @@ def run(cache_root, output):
     ))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cache-root", required=True, type=Path)
-    parser.add_argument("--report", required=True, type=Path)
-    args = parser.parse_args()
-    if any(not path.is_absolute() or ".." in path.parts for path in (args.cache_root, args.report)):
-        parser.error("cache root and report must be explicit absolute paths without parent traversal")
-    run(args.cache_root, args.report)
+def _publish_exclusive(stage, accepted, baseline):
+    # Darwin RENAME_EXCL refuses even an existing empty directory.
+    rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    rename.argtypes = ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint
+    rename.restype = ctypes.c_int
+    source, destination = os.fsencode(stage), os.fsencode(accepted)
+    end = host_swap.host_snapshot()
+    host_swap.validate_counter_identity(end, baseline)
+    if (end["pressure"] != "normal" or end["available_estimate_bytes"] < generated.CONTEXT_RESERVE_BYTES
+            or any(end[key] != baseline[key] for key in ("swap_used_bytes", "swapout_pages"))):
+        raise ValueError("CPU admission publication telemetry veto")
+    if rename(source, destination, 0x00000004) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), accepted)
+
+
+def publish(run_dir, worker):
+    """Own staging outside the timed worker; publish only after it exits cleanly."""
+    accepted = run_dir / "accepted"
+    if accepted.exists() or accepted.is_symlink():
+        raise FileExistsError(accepted)
+    baseline = host_swap.validate_observation(host_swap.host_snapshot())
+    stage = Path(mkdtemp(prefix=".private.", dir=run_dir))
+    try:
+        report = stage / "admission.json"
+        worker(report)
+        if set(stage.iterdir()) != {report} or not stat.S_ISREG(report.lstat().st_mode):
+            raise ValueError("CPU admission staging did not retire cleanly")
+        _publish_exclusive(stage, accepted, baseline)
+    except BaseException:
+        try:
+            shutil.rmtree(stage)
+        except OSError as cleanup:
+            raise RuntimeError(f"CPU admission staging cleanup failed: {stage}") from cleanup
+        raise
+
+
+def run_timed(command, timeout=600):
+    # subprocess.run kills and reaps the direct CPU worker on timeout before
+    # propagating TimeoutExpired to the staging owner.
+    subprocess.run(command, check=True, timeout=timeout)
