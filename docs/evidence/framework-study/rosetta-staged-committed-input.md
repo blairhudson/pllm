@@ -1,8 +1,9 @@
 # ROSETTA staged committed-input preflight
 
 **No fit through installed contracts.** A staged literal design has room under
-the reference wire cap before authentication costs. No audited candidate
-provides the committed role input **and** the authenticated inter-stage link.
+the reference wire cap before authentication costs. A generated label-only
+edge works with a trusted test dealer; no installed primitive combines that
+edge with committed role inputs and protected publication.
 
 | Reusable piece | Scope and missing contract |
 | --- | --- |
@@ -22,8 +23,24 @@ rolling schedule and the original 60-bit phase. The fourth checks the
 with a private validity bit. No stage exposes SHA state, blind, phase or a
 per-owner verdict. The final arithmetic stage would take the two linked
 verified phases, form the 61-bit sum, reduce mod `M`, round exactly to Q25,
-and combine with the separately admitted body contributions under joint
-validity. There is no second caller-supplied copy of either phase.
+align by `−16,370` (`23,410 → 7,040`), and combine with the separately
+admitted body contributions under joint validity. There is no second
+caller-supplied copy of either phase.
+
+The existing 86-bit add includes alignment without increasing gate count.
+Write `Q = Q25`, `a = ALIGNMENT mod Q`, and `p = (p0 + p1) mod M`.
+Canonical inputs sum to at most `2M−2`, so one conditional subtraction
+gives `0 ≤ p < M`. Odd `M` precludes ties, and the frozen round formula
+equals `floor((Qp + floor(M/2))/M) mod Q`. Use the constant
+`floor(M/2) + M·a`: division shifts the quotient by exactly `a` and the low
+25 bits implement the signed alignment modulo `Q`. The constant is less
+than `MQ`, so the numerator is nonnegative and less than `2MQ < 2^86`.
+During restoring division the shifted remainder stays below `2M < 2^61`.
+The two separately supplied body words may each range over `[0,Q)`; their
+two 25-bit additions preserve the same modulo result for the whole range.
+Generated vectors compare the fixed-width model against the frozen seal
+and an independent centered rational oracle, including negative centered
+phases, the alignment wrap, and the cyclic rounding edge.
 
 | Stage | Boolean wires |
 | --- | ---: |
@@ -41,12 +58,30 @@ authentication/proofs, dealer and outer session codecs, public topology
 metadata, admission, sampler and ciphertext publication. The computation
 tariff is not an end-to-end wire or resource quote.
 
-## Required link
+## Generated label-only edge and remaining contract
 
-The generated one-bit fixture distinguishes a masked handoff from a consistent
-one: holding the predecessor fixed, both canonical XOR-share values can be
-encoded for the next circuit; only one preserves the predecessor bit. This
-is an algebraic discriminator, not a transport or garbling test.
+The cost probe's algebraic control shows that a plain XOR handoff does not
+enforce continuity. `benchmarks/research/rosetta_label_link.py` instead
+models a single label-only edge using two independent circuit deltas and
+issuances. A trusted test dealer sees both encoding sets at setup and seals
+each semantic predecessor label's matching successor label in a row keyed
+by that predecessor label. The low label bit selects a row, not a semantic
+bit. Dealer signs the full capsule under the exact admitted link context.
+Evaluator receives one active predecessor label and a 152-byte public
+capsule, gets only the corresponding active successor label, and has no
+intermediate decoder, input pair, or OT. Tests exercise both semantic
+branches, wrong label, swapped/tampered rows, wrong role/cohort/positions/
+epochs, and refusal after failure or success. The tests pass a locally
+authenticated evaluator identity as fixture data; no transport is
+implemented. Capsule bytes are separate from the XOR baseline tariff.
+
+This assumes **new deployment setup trust**: a dealer authorized for both
+encodings, pinned credential, and a path that releases exactly one
+predecessor label and accepts only its translated successor input. A dealer
+retaining the encoding sets can decode any active label it later sees.
+The experiment has no actual predecessor/successor garbling execution,
+remote setup, cross-edge atomicity, malicious-security proof or erasure
+claim. Only the single-edge admission burns in the fixture.
 
 A viable handoff must prove/select only the successor label for the same
 predecessor bit (or authenticate both shares and verify them **inside** the

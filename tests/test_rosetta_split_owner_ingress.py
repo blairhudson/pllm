@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
+from secrets import token_bytes
 from struct import pack
 from threading import Barrier
 
@@ -14,6 +15,13 @@ from benchmarks.research.rosetta_committed_input import (
     SHARED_CIRCUIT_MAX_WIRES,
     check_fixture_openings,
     literal_sha256_wire_floor,
+)
+from benchmarks.research.rosetta_label_link import (
+    CAPSULE_BYTES,
+    ROW_BYTES,
+    Link,
+    issue_fixture_link,
+    translate_fixture_label,
 )
 from benchmarks.research.rosetta_split_owner import M, N, Q25, extract_constant, phase_share
 from benchmarks.research.rosetta_split_owner_ingress import (
@@ -70,6 +78,103 @@ def refuse(issued, frames, ledger):
 
 def flip(value, index):
     return value[:index] + bytes([value[index] ^ 1]) + value[index + 1:]
+
+
+def fixture_label_pair():
+    zero = token_bytes(16)
+    delta = int.from_bytes(token_bytes(16)) | 1
+    return zero, (int.from_bytes(zero) ^ delta).to_bytes(16)
+
+
+@pytest.fixture
+def label_edge(issuance, owner_frames):
+    binding, _ = issuance
+    frames, _, _ = owner_frames
+    attested = admit_owner_inputs(binding, frames, PreprocessingBurnLedger(capacity=1))
+    dealer = Ed25519PrivateKey.generate()
+    link = Link(binding, attested, token_bytes(32), token_bytes(32), 11, 17, 1,
+                token_bytes(32), token_bytes(32))
+    return link, dealer, fixture_label_pair(), fixture_label_pair()
+
+
+@pytest.mark.parametrize("bit", [0, 1])
+def test_label_link_returns_only_the_matching_active_successor_label(label_edge, bit):
+    link, dealer, predecessor, successor = label_edge
+    capsule = issue_fixture_link(link, dealer, predecessor, successor)
+    assert len(capsule) == CAPSULE_BYTES
+    ledger = PreprocessingBurnLedger(capacity=1)
+    assert translate_fixture_label(
+        link, link.evaluator, dealer.public_key(), capsule, predecessor[bit], ledger,
+    ) == successor[bit]
+    with pytest.raises(IngressRefused, match="^label link refused$"):
+        translate_fixture_label(
+            link, link.evaluator, dealer.public_key(), capsule, predecessor[bit], ledger,
+        )
+
+
+def test_label_link_setup_requires_separate_issuance_and_delta(label_edge):
+    link, dealer, predecessor, successor = label_edge
+    moved = tuple(flip(label, 0) for label in predecessor)
+    with pytest.raises(IngressRefused, match="^label link refused$"):
+        issue_fixture_link(link, dealer, predecessor, moved)
+    with pytest.raises(IngressRefused, match="^label link refused$"):
+        issue_fixture_link(replace(link, successor=link.predecessor), dealer, predecessor, successor)
+
+
+@pytest.mark.parametrize("fault", [
+    "row-swap", "capsule-tamper", "signature-tamper", "invalid-label", "foreign-wire",
+    "foreign-dealer", "authenticated-evaluator", "predecessor", "successor",
+    "output-position", "input-position", "owner-role", "channel", "signed-pair",
+    "material-id", "source-epoch", "target-epoch",
+])
+def test_label_link_burns_local_edge_on_fault(label_edge, owner_frames, owners, fault):
+    link, dealer, predecessor, successor = label_edge
+    good = issue_fixture_link(link, dealer, predecessor, successor)
+    supplied = link
+    capsule, active, peer, public_key = good, predecessor[0], link.evaluator, dealer.public_key()
+    if fault == "row-swap":
+        capsule = good[ROW_BYTES:2 * ROW_BYTES] + good[:ROW_BYTES] + good[2 * ROW_BYTES:]
+    elif fault == "capsule-tamper":
+        capsule = flip(good, 0)
+    elif fault == "signature-tamper":
+        capsule = flip(good, len(good) - 1)
+    elif fault == "invalid-label":
+        active = flip(active, 0)
+    elif fault == "foreign-wire":
+        active = fixture_label_pair()[0]
+    elif fault == "foreign-dealer":
+        public_key = Ed25519PrivateKey.generate().public_key()
+    elif fault == "authenticated-evaluator":
+        peer = flip(peer, 0)
+    elif fault in ("signed-pair", "material-id", "source-epoch", "target-epoch"):
+        binding = link.binding
+        _, phases, blinds = owner_frames
+        if fault == "signed-pair":
+            blinds = tuple(flip(blind, 0) for blind in blinds)
+        else:
+            field = fault.replace("-", "_")
+            binding = replace(binding, **{field: flip(getattr(binding, field), 0)})
+        frames = tuple(
+            attest_owner_input(binding, role, owners[role], phases[role], blinds[role])
+            for role in (0, 1)
+        )
+        supplied = replace(link, binding=binding, attested=admit_owner_inputs(
+            binding, frames, PreprocessingBurnLedger(capacity=1),
+        ))
+    else:
+        field = fault.replace("-", "_")
+        value = getattr(link, field)
+        supplied = replace(link, **{field: flip(value, 0) if type(value) is bytes else value ^ 1})
+    if supplied != link:
+        capsule = issue_fixture_link(supplied, dealer, predecessor, successor)
+
+    ledger = PreprocessingBurnLedger(capacity=1)
+    with pytest.raises(IngressRefused, match="^label link refused$"):
+        translate_fixture_label(link, peer, public_key, capsule, active, ledger)
+    with pytest.raises(IngressRefused, match="^label link refused$"):
+        translate_fixture_label(
+            link, link.evaluator, dealer.public_key(), good, predecessor[0], ledger,
+        )
 
 
 def test_admits_only_two_public_commitments(issuance, owner_frames, owners):

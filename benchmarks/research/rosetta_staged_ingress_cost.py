@@ -8,7 +8,7 @@ Run: .venv/bin/python -B -m benchmarks.research.rosetta_staged_ingress_cost
 from dataclasses import dataclass
 
 from benchmarks.research.rosetta_committed_input import SHARED_CIRCUIT_MAX_WIRES
-from benchmarks.research.rosetta_split_owner import M, Q25
+from benchmarks.research.rosetta_split_owner import ALIGNMENT, M, Q25
 from benchmarks.research.rosetta_split_owner_ingress import _phase_prefix, _phase_preimage
 
 
@@ -68,6 +68,14 @@ PHASE_BITS = M.bit_length()
 MASK_BITS = Q25.bit_length() - 1
 HASH_STATE_BITS = (8 + 16) * 32 + PHASE_BITS
 VERIFIED_PHASE_BITS = PHASE_BITS + 1
+REDUCED_WIDTH = PHASE_BITS + 1
+NUMERATOR_WIDTH = REDUCED_WIDTH + MASK_BITS
+ALIGNED_ROUNDING_CONSTANT = M // 2 + M * (ALIGNMENT % Q25)
+
+# Both admitted phase inputs are below M. After a single subtraction the
+# reduced p is at most M-1, so the aligned numerator fits without truncation.
+assert 0 <= ALIGNED_ROUNDING_CONSTANT < M * Q25
+assert ((M - 1) << MASK_BITS) + ALIGNED_ROUNDING_CONSTANT < 1 << NUMERATOR_WIDTH
 
 
 def hash_stages(role):
@@ -105,14 +113,12 @@ def conversion_stage():
     """Arithmetic through XOR-masked body/validity; excludes publication."""
     linked = 2 * VERIFIED_PHASE_BITS
     stage = Stage(linked + MASK_BITS, linked + MASK_BITS, linked, MASK_BITS + 1)
-    reduced_width = PHASE_BITS + 1
-    numerator_width = reduced_width + MASK_BITS
-    stage.add(reduced_width)  # Exact sum of the two *linked* canonical phases.
-    stage.subtract_and_select(reduced_width)
-    stage.add(numerator_width)  # (p << 25) + floor(M / 2).
+    stage.add(REDUCED_WIDTH)  # Exact sum of the two *linked* canonical phases.
+    stage.subtract_and_select(REDUCED_WIDTH)
+    stage.add(NUMERATOR_WIDTH)  # (p << 25) + ALIGNED_ROUNDING_CONSTANT.
     # Restoring division by public M. A shifted remainder is less than 2*M;
     # invert the borrow for each of the low 25 retained quotient bits.
-    stage.subtract_and_select(reduced_width, numerator_width)
+    stage.subtract_and_select(REDUCED_WIDTH, NUMERATOR_WIDTH)
     stage.gates(MASK_BITS)
     stage.add(MASK_BITS, 2)  # Independent owner body contributions, mod Q25.
     stage.gates(1 + MASK_BITS, 1 + MASK_BITS)  # AND validity bits and gate body.
@@ -142,7 +148,7 @@ def main():
     assert sum(stage.wires for stage in first) > SHARED_CIRCUIT_MAX_WIRES
     assert peak <= SHARED_CIRCUIT_MAX_WIRES
     check_generated_handoff_discriminator()
-    print("ROSETTA generated source model; no implemented or authenticated stage handoff")
+    print("ROSETTA generated source model; excludes authenticated stage handoff costs")
     for name, group in (("role 0 SHA", first), ("role 1 SHA", second), ("Q25 arithmetic", stages[-1:])):
         print(f"{name} stage wires: {[stage.wires for stage in group]}")
     print(f"peak wires: {peak:,} / {SHARED_CIRCUIT_MAX_WIRES:,}")
