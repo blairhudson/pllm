@@ -97,9 +97,12 @@ def test_checked_energy_exact_audit_checks_three_program_pins_and_both_tapes(mon
     with pytest.raises(ProtocolError, match="acceptance failed"):
         exact.check(good, source, [9707], 2)
     exact.require_manifests([correct] * 3)
-    for records in ((18, 19), (19, 18), audit.TAPE_RECORDS):
+    for selected, records in (
+        ((2, 1), pins.tape_records), ((1, 0), pins.tape_records),
+        ((2, 0), (18, 19)), ((2, 0), (19, 18)), ((2, 0), audit.TAPE_RECORDS),
+    ):
         with pytest.raises(ProtocolError, match="acceptance failed"):
-            exact.check(SimpleNamespace(selected=(2, 0), tape_records=records), source, [9707], 2)
+            exact.check(SimpleNamespace(selected=selected, tape_records=records), source, [9707], 2)
         assert not exact.passed
     exact.check(good, source, [9707], 2)
     assert exact.passed
@@ -342,16 +345,24 @@ def test_oracle_literal_diagnostics_are_fixed(failure, expected):
     assert str(error.value) == str(expected)
 
 
-@pytest.mark.parametrize("failure", [
-    "missing_policy", "weakened_policy", "mixed_suite", "mismatch", "timeout",
-    "late_policy", "estimated_policy", None,
+@pytest.mark.parametrize(("failure", "checked_energy"), [
+    ("missing_policy", False), ("weakened_policy", False), ("mixed_suite", False),
+    ("mismatch", False), ("timeout", False), ("late_policy", False),
+    ("estimated_policy", False), ("success", False),
+    pytest.param("late_holder", True, id="checked-energy-late-holder"),
+    pytest.param("late_policy", True, id="checked-energy-late-policy"),
+    pytest.param("success", True, id="checked-energy-success"),
 ])
 def test_exact_report_publishes_only_after_final_resource_decision(
-        failure, tmp_path, monkeypatch, host_readings):
+        failure, checked_energy, tmp_path, monkeypatch, host_readings):
+    import json
     from dataclasses import replace
-    from examples.papers.fusefss_qwen_minimal import qwen_checked_tensor_private_feedback
+    from examples.papers.fusefss import (
+        qwen_checked_energy_tensor_private_feedback, qwen_checked_tensor_private_feedback,
+    )
     from pllm.metrics import BenchmarkCase, BenchmarkSuite, BenchmarkTarget, Sampling, Scenario
     from pllm.metrics import benchmark_runner as runner
+    from pllm.runtime import fss_benchmark_audit as audit
     from pllm.runtime.client import ProtocolError
     from pllm.runtime.fss_benchmark_audit import (
         ExactContinuation, SNAPSHOT_PINS, TAPE_RECORDS,
@@ -359,10 +370,18 @@ def test_exact_report_publishes_only_after_final_resource_decision(
     )
     from pllm.runtime.fss_transport import FssResult
 
-    case = BenchmarkCase("literal", BenchmarkTarget.response(qwen_checked_tensor_private_feedback(),
+    factory = (qwen_checked_energy_tensor_private_feedback if checked_energy
+               else qwen_checked_tensor_private_feedback)
+    profile = audit.CHECKED_ENERGY if checked_energy else audit.CHECKED_RANGES
+    records = TAPE_RECORDS
+    if checked_energy:
+        pins = audit._ProgramPins(source="11" * 32, program="22" * 32, tape_records=(19, 21))
+        records = pins.tape_records
+        monkeypatch.setattr(audit, "_CHECKED_ENERGY_PINS", pins)
+    case = BenchmarkCase("literal", BenchmarkTarget.response(factory(),
         scenario=Scenario.cold(max_output_tokens=2), backend="native", local_dispatch=True))
     policy = None if failure == "missing_policy" else trained_resource_policy()
-    if failure in ("estimated_policy", "weakened_policy", "mixed_suite", "late_policy"):
+    if not checked_energy and failure in ("estimated_policy", "weakened_policy", "mixed_suite", "late_policy"):
         policy = estimated_continuation_resource_policy()
         host_readings.available = 6 << 30
     if failure == "weakened_policy":
@@ -375,21 +394,32 @@ def test_exact_report_publishes_only_after_final_resource_decision(
     monkeypatch.setattr(runner, "inspect_build", lambda *a, **k: build)
     output = tmp_path / "report.json"
     publish = runner._ReportStage.publish
+    published = []
 
     def publish_after_join(stage):
         assert stage.scope.finished and not stage.scope.thread.is_alive()
-        return publish(stage)
+        result = publish(stage)
+        published.append(True)
+        return result
 
     def execute(case, sampling, private, salt, directory, *, _resources):
         assert failure not in ("missing_policy", "weakened_policy", "mixed_suite")
         assert not output.exists()
         if failure == "timeout":
             return {"status": "timeout", "failure_code": "timeout"}
-        exact = ExactContinuation(private["fss_expected_ids"])
+        exact = ExactContinuation(private["fss_expected_ids"], numeric_profile=profile)
+        if checked_energy:
+            manifest = json.dumps(dict(source=pins.source, program=pins.program, profile=profile))
+            exact.require_manifests([manifest] * 3)
+        if failure == "late_holder":
+            # Model the failed worker result after admission. The generated SDK
+            # fault test, not this publication test, exercises the FINISH seam.
+            assert not exact.passed
+            return {"status": "failed", "failure_code": "worker_failed"}
         selected = (17, 24) if failure == "mismatch" else (17, 23)
         try:
-            exact.check(FssResult(selected, TAPE_RECORDS),
-                        SimpleNamespace(snapshot_pins=SNAPSHOT_PINS), (9707,), 2)
+            exact.check(FssResult(selected, records), SimpleNamespace(
+                snapshot_pins=SNAPSHOT_PINS, contract={"numeric_profile": profile}), (9707,), 2)
         except ProtocolError:
             return {"status": "failed", "failure_code": "worker_failed"}
         if failure == "late_policy":
@@ -397,7 +427,7 @@ def test_exact_report_publishes_only_after_final_resource_decision(
             finish = ExecutionResourceScope._finish
 
             def refuse(scope, **kwargs):
-                host_readings.available = (1 << 30) - 16384
+                host_readings.available = policy.ongoing_available_bytes - 16384
                 return finish(scope, **kwargs)
 
             monkeypatch.setattr(ExecutionResourceScope, "_finish", refuse)
@@ -427,10 +457,13 @@ def test_exact_report_publishes_only_after_final_resource_decision(
     else:
         result = runner.benchmark_suite(suite, inputs=inputs, output=output)
         assert result.results[0].to_dict()["status"] == {
-            None: "completed", "mismatch": "failed", "timeout": "timeout",
-            "estimated_policy": "completed",
+            "success": "completed", "mismatch": "failed", "timeout": "timeout",
+            "estimated_policy": "completed", "late_holder": "failed",
         }[failure]
-    completed = failure in (None, "estimated_policy")
+        if failure == "late_holder":
+            assert result.results[0].to_dict().get("oracle") is None
+    completed = failure in ("success", "estimated_policy")
+    assert published == ([True] if completed else [])
     assert output.exists() is completed
     assert list(tmp_path.iterdir()) == ([output] if completed else [])
 
@@ -635,14 +668,22 @@ def test_exact_continuation_private_inputs_survive_owned_prompt_preflight():
         preflight_response_inputs(parameters, {**owned, "fss_expected_ids": [17, False]})
 
 
-@pytest.mark.parametrize("mismatch", [None, "peak", "margin", "pins"])
-def test_priced_response_checks_quote_and_passes_same_cutoff_to_client_transport(tmp_path, monkeypatch, mismatch):
+@pytest.mark.parametrize(("mismatch", "checked_energy"), [
+    (None, False), ("peak", False), ("margin", False), ("pins", False),
+    pytest.param(None, True, id="checked-energy-late-holder"),
+])
+def test_priced_response_checks_quote_and_passes_same_cutoff_to_client_transport(
+        tmp_path, monkeypatch, mismatch, checked_energy):
+    import json
     import time
 
-    from examples.papers.fusefss import qwen_checked_tensor_private_feedback
+    from examples.papers.fusefss import (
+        qwen_checked_energy_tensor_private_feedback, qwen_checked_tensor_private_feedback,
+    )
     from pllm.metrics import BenchmarkTarget, Sampling, Scenario
     from pllm._benchmark_contract import TargetUnavailable
     from pllm.runtime import benchmark_cli, benchmark_memory, fss_transport, response_execution
+    from pllm.runtime import fss_benchmark_audit as audit
     from pllm.runtime.benchmark_response_target import execute_response
     from pllm.runtime.client import ProtocolError
     from pllm.runtime.fss_benchmark_audit import (
@@ -650,11 +691,17 @@ def test_priced_response_checks_quote_and_passes_same_cutoff_to_client_transport
     )
     from pllm.runtime.fss_client import FssClient
 
-    target = BenchmarkTarget.response(qwen_checked_tensor_private_feedback(),
+    factory = (qwen_checked_energy_tensor_private_feedback if checked_energy
+               else qwen_checked_tensor_private_feedback)
+    policy = audit.trained_resource_policy() if checked_energy else estimated_continuation_resource_policy()
+    if checked_energy:
+        pins = audit._ProgramPins(source="11" * 32, program="22" * 32, tape_records=(19, 21))
+        monkeypatch.setattr(audit, "_CHECKED_ENERGY_PINS", pins)
+    target = BenchmarkTarget.response(factory(),
         scenario=Scenario.cold(max_output_tokens=2), backend="native", local_dispatch=True)
     measurement = SimpleNamespace(
         sampling=Sampling(processes=1, repetitions=1, warmups=0, memory_bytes=8 << 30,
-                          timeout_seconds=60, resource_policy=estimated_continuation_resource_policy()),
+                          timeout_seconds=60, resource_policy=policy),
         inputs={"prompt": {"kind": "token_ids", "ids": [9707]}, "fss_expected_ids": [17, 23]},
         directory=tmp_path, salt="fixture", details={}, admit=lambda _: None,
         run=lambda execute: [execute(None)],
@@ -675,13 +722,24 @@ def test_priced_response_checks_quote_and_passes_same_cutoff_to_client_transport
         quote["estimate"]["fss_admission"]["source_pins"] = {}
     monkeypatch.setattr(benchmark_memory, "execution_memory_admission", lambda *a, **k: quote)
     client = SimpleNamespace(role_connections={}, timeout=60, _declaration=None)
-    source = SimpleNamespace(snapshot_pins=SNAPSHOT_PINS)
+    source = SimpleNamespace(snapshot_pins=SNAPSHOT_PINS, contract={
+        "numeric_profile": audit.CHECKED_ENERGY if checked_energy else audit.CHECKED_RANGES,
+    })
+    admitted = []
+    primary = (ProtocolError("fixture rejected late worker_b receipt") if checked_energy
+               else ProtocolError("fixture expired before disclosure", 499))
 
     def transport(experiment, source, ids, count, connections, timeout, attempt, **options):
         assert (ids, count, timeout) == ((9707,), 2, 60)
+        if checked_energy:
+            verify = options.pop("admitted_manifests")
+            manifests = [json.dumps(dict(source=pins.source, program=pins.program,
+                                         profile=audit.CHECKED_ENERGY)).encode()] * 3
+            verify(manifests)
+            admitted.append(active_exact_check.get())
         assert set(options) == {"work_deadline", "completed_program"}
         assert options["work_deadline"] == cutoff
-        raise ProtocolError("fixture expired before disclosure", 499)
+        raise primary
 
     def loopback(**options):
         assert mismatch is None
@@ -695,11 +753,15 @@ def test_priced_response_checks_quote_and_passes_same_cutoff_to_client_transport
             execute_response(target.to_spec()["parameters"], measurement)
         assert active_exact_check.get() is None
         return
-    with pytest.raises(ProtocolError, match="expired before disclosure"):
+    with pytest.raises(ProtocolError) as rejected:
         execute_response(target.to_spec()["parameters"], measurement)
+    assert rejected.value is primary
     assert active_exact_check.get() is None
     assert "fss_exact_continuation" not in measurement.details
     assert client._completed_program is None
+    if checked_energy:
+        exact, = admitted
+        assert not exact.passed
 
 
 @pytest.mark.parametrize("selected,records", [
