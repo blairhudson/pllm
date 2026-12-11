@@ -43,17 +43,50 @@ LAYOUT = [1, 2, 2, 3]
 SCHEMA = "pllm.fss.source-qualification-quote.v2"
 REFUSAL_SCHEMA = "pllm.fss.scalar-qualification-refusal.v1"
 TIMING_FIELDS = ("native_import_ns", "compile_ns", "scan_ns")
-COMPILE_STAGES = {"source_seal", "compile_ownership", "source_compile",
-                  "runtime_preflight", "resource_quote"}
-COMPILE_GATES = {"source_assembly", "ownership", "program_construction",
-                 "kernel_construction", "resource_accounting", "kernels", "work",
-                 "material_bytes", "frame_bytes", "public_copy_bytes", "native_bytes"}
-SCAN_STAGES = {"manifest", "replay_guard", "schedule_walk", "plan_transport",
-               "wavefront", "kernel_counts", "cumulative_packets", "transport_peak",
-               "schedule_consistency", "aggregate_owners", "aggregate_arithmetic",
-               "batch_resources", "aggregate_reservation"}
-NATIVE_ERRORS = {"domain", "unsupported", "resource", "allocation", "randomness",
-                 "context", "consumed"}
+# Decoder caps in Limits::for_capacity, Quote::finish_body and
+# admit_with_receive_diagnostic. These are wire invariants, not new budget knobs.
+NATIVE_ALLOCATION_CAP = 64 << 20
+CUMULATIVE_PACKET_CAP = 32 << 30
+COMPILE_CAPS = {
+    "kernels": 1 << 22, "work": WORK_LIMIT, "material_bytes": 32 << 30,
+    "frame_bytes": 8 << 30, "public_copy_bytes": 32 << 30,
+    "native_bytes": NATIVE_ALLOCATION_CAP,
+}
+PUBLIC_QUOTE_ERRORS = {"domain", "unsupported", "resource", "allocation", "context"}
+UNCOUNTED_COMPILE = {
+    (None, None): {"resource", "allocation", "context"},  # disk_backing
+    ("source_compile", "program_construction"): PUBLIC_QUOTE_ERRORS,
+    ("runtime_preflight", "program_construction"): PUBLIC_QUOTE_ERRORS,
+    ("runtime_preflight", "kernel_construction"): PUBLIC_QUOTE_ERRORS,
+    ("resource_quote", "resource_accounting"): {"resource", "unsupported"},
+}
+UNCOUNTED_SCAN = {
+    "manifest": {"context"},
+    "replay_guard": {"resource"},
+    "schedule_walk": PUBLIC_QUOTE_ERRORS,
+    "plan_transport": {"domain", "unsupported", "resource", "allocation"},
+    "wavefront": PUBLIC_QUOTE_ERRORS,
+    "kernel_counts": {"resource"},
+    "cumulative_packets": {"resource"},  # checked addition failed before recording a bound
+    "transport_peak": {"resource"},
+    "schedule_consistency": {"context"},
+    "aggregate_owners": {"resource"},
+    "aggregate_arithmetic": {"resource"},
+    "batch_resources": {"resource"},
+}
+SCAN_CAPS = {
+    "cumulative_packets": CUMULATIVE_PACKET_CAP,
+    "aggregate_reservation": NATIVE_ALLOCATION_CAP,
+}
+# receive_draft has already recorded import timing before the fd-3 quote
+# path starts. Receipt-side cancellation can also occur after a full scan.
+BARE_REFUSALS = {
+    "seal": ({"domain", "resource", "allocation", "context"}, (1,)),
+    "binding": ({"context"}, (1, 2)),
+    "ownership": ({"resource"}, (2,)),
+    "counts": ({"context"}, (3,)),
+    "timeout": ({"cancelled"}, (1, 2, 3)),
+}
 DIGESTS = ("source", "plan", "input_digest")
 COUNTS = ("work", "material_bytes", "frame_bytes", "public_copy_bytes",
           "source_disk_bytes", "source_reservation_bytes", "ingestion_peak_bytes",
@@ -184,22 +217,29 @@ def _scalar_refusal(row):
         raise ValueError("generated scalar refusal differs")
     required, used, limit = (row[key] for key in ("required", "used", "limit"))
     counters = required, used, limit
+    if any(value is not None and not _scalar(value) for value in counters):
+        raise ValueError("generated scalar refusal differs")
     phases = _timing(row["timing"])
     if stage == "compile":
-        valid = (phases == 2 and error in NATIVE_ERRORS
-                 and ((detail in COMPILE_STAGES and gate in COMPILE_GATES)
-                      or (detail is gate is None and counters == (None, None, None))))
+        if counters == (None, None, None):
+            valid = error in UNCOUNTED_COMPILE.get((detail, gate), ())
+        else:
+            valid = (detail == "resource_quote" and gate in COMPILE_CAPS and error == "resource"
+                     and used is None and limit == COMPILE_CAPS[gate]
+                     and required is not None and required > limit)
+        valid = phases == 2 and valid
     elif stage == "scan":
-        valid = (phases == 3 and error in NATIVE_ERRORS and detail in SCAN_STAGES
-                 and gate is required is None and (used is None) == (limit is None))
+        if counters == (None, None, None):
+            valid = error in UNCOUNTED_SCAN.get(detail, ())
+        else:
+            valid = (detail in SCAN_CAPS and error == "resource"
+                     and limit == SCAN_CAPS[detail] and used is not None and used > limit)
+        valid = phases == 3 and gate is required is None and valid
     else:
-        valid = (detail is gate is None and counters == (None, None, None) and (
-            (stage == "timeout" and error == "cancelled")
-            or (stage == "ownership" and error in NATIVE_ERRORS and phases == 2)
-            or (stage == "seal" and error in NATIVE_ERRORS and phases == 1)
-            or (stage == "binding" and error == "context" and phases in (1, 2))
-            or (stage == "counts" and error == "context" and phases == 3)))
-    if not valid or any(value is not None and not _scalar(value) for value in counters):
+        kinds, timings = BARE_REFUSALS.get(stage, ((), ()))
+        valid = (detail is gate is None and counters == (None, None, None)
+                 and error in kinds and phases in timings)
+    if not valid:
         raise ValueError("generated scalar refusal differs")
     return ScalarRefusal(row)
 

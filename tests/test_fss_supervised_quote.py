@@ -194,12 +194,95 @@ raise SystemExit(44)
         assert domain["_CONTROLLED_ENTRY"] is None and entry.state == "RELEASED"
 
 
+def _scalar_refusal_frame(join, *, phases=3, **fields):
+    return {
+        "schema": join.REFUSAL_SCHEMA, "stage": "scan",
+        "detail": None, "gate": None, "error": "resource",
+        "required": None, "used": None, "limit": None,
+        "timing": dict(zip(join.TIMING_FIELDS, (17, 19, 23)[:phases] + (None,) * (3 - phases))),
+    } | fields
+
+
+def test_scalar_refusal_native_matrix(monkeypatch):
+    monkeypatch.syspath_prepend(str(FIXTURE))
+    import supervised_quote as join
+
+    valid = [
+        _scalar_refusal_frame(join, stage="seal", phases=1, error="context"),
+        _scalar_refusal_frame(join, stage="binding", phases=1, error="context"),
+        _scalar_refusal_frame(join, stage="binding", phases=2, error="context"),
+        _scalar_refusal_frame(join, stage="ownership", phases=2),
+        _scalar_refusal_frame(join, stage="counts", error="context"),
+        _scalar_refusal_frame(join, stage="compile", phases=2, error="allocation"),
+        _scalar_refusal_frame(join, stage="compile", phases=2, error="domain",
+                              detail="source_compile", gate="program_construction"),
+        _scalar_refusal_frame(join, stage="compile", phases=2,
+                              detail="resource_quote", gate="resource_accounting"),
+        _scalar_refusal_frame(join, detail="schedule_consistency", error="context"),
+        _scalar_refusal_frame(join, detail="cumulative_packets"),  # checked-add overflow
+    ]
+    invalid = [
+        valid[0] | {"error": "randomness"},
+        valid[3] | {"error": "domain"},
+        valid[5] | {"error": "unsupported"},
+        valid[6] | {"gate": "kernel_construction"},
+        valid[6] | {"detail": "source_seal", "gate": "source_assembly"},
+        valid[6] | {"detail": "compile_ownership", "gate": "ownership"},
+        valid[7] | {"error": "context"},
+        valid[8] | {"error": "resource"},
+        valid[9] | {"used": (32 << 30) + 1},
+        _scalar_refusal_frame(join, stage="timeout", phases=0, error="cancelled"),
+        _scalar_refusal_frame(join, stage="timeout", phases=1, error="resource"),
+        _scalar_refusal_frame(join, stage="timeout", error="cancelled",
+                              timing=valid[4]["timing"] | {"compile_ns": None}),
+        _scalar_refusal_frame(join, detail="aggregate_reservation", error="domain", used=4, limit=7),
+        _scalar_refusal_frame(join, detail="aggregate_reservation"),
+        _scalar_refusal_frame(join, detail="transport_peak", used=(64 << 20) + 1, limit=64 << 20),
+    ]
+    valid.extend([
+        valid[7] | {"error": "unsupported"},  # wavefront backing rejected before costing
+        _scalar_refusal_frame(join, detail="plan_transport", error="allocation"),
+        _scalar_refusal_frame(join, detail="wavefront", error="context"),
+    ])
+    for phases in (1, 2, 3):
+        valid.append(_scalar_refusal_frame(join, stage="timeout", phases=phases, error="cancelled"))
+
+    for gate, cap in (
+        ("kernels", 1 << 22), ("work", 1 << 38), ("material_bytes", 32 << 30),
+        ("frame_bytes", 8 << 30), ("public_copy_bytes", 32 << 30), ("native_bytes", 64 << 20),
+    ):
+        frame = _scalar_refusal_frame(join, stage="compile", phases=2, detail="resource_quote",
+                                      gate=gate, required=cap + 1, limit=cap)
+        valid.append(frame)
+        invalid.extend(frame | change for change in (
+            {"required": cap}, {"required": None}, {"limit": cap - 1}, {"used": 0},
+            {"error": "domain"}, {"timing": valid[4]["timing"]},
+        ))
+
+    for detail, cap in (("aggregate_reservation", 64 << 20), ("cumulative_packets", 32 << 30)):
+        frame = _scalar_refusal_frame(join, detail=detail, used=cap + 1, limit=cap)
+        valid.append(frame)
+        invalid.extend(frame | change for change in (
+            {"used": cap - 1}, {"used": cap}, {"used": None}, {"limit": 0}, {"required": 1},
+            {"gate": "work"}, {"used": 1 << 53}, {"used": True}, {"error": "domain"},
+            {"timing": valid[0]["timing"]},
+        ))
+
+    for frame in valid:
+        parsed = join._scalar_terminal(json.dumps(frame))
+        assert isinstance(parsed, join.ScalarRefusal)
+        assert parsed.diagnostics == frame
+    for frame in invalid:
+        with pytest.raises(ValueError, match="generated scalar (refusal|timing) differs"):
+            join._scalar_terminal(json.dumps(frame))
+
+
 @pytest.mark.parametrize(("streaming", "fault"), [
     (False, fault) for fault in (
         None, "memory", "disk", "lock", "reader", "frame", "quote", "cancel", "receipt",
         "oversize", "late_veto", "scratch_unknown",
-        "compile_refusal", "scan_refusal", "wrong_stage", "terminal_timeout",
-        "refusal_cleanup", "refusal_resource",
+        "compile_refusal", "scan_refusal", "timeout_refusal", "wrong_stage", "terminal_timeout",
+        "impossible_scan", "impossible_timeout", "refusal_cleanup", "refusal_resource",
     )
 ] + [(True, fault) for fault in (None, "stream_disk", "late_veto")])
 def test_generated_supervised_quote(tmp_path, monkeypatch, streaming, fault):
@@ -257,21 +340,23 @@ def test_generated_supervised_quote(tmp_path, monkeypatch, streaming, fault):
     } | {k: [1] * 32 for k in join.DIGESTS} | {k: 0 for k in join.COUNTS}
     result["records_per_holder"] = 4037
     result["timing"] = dict(zip(join.TIMING_FIELDS, (17, 19, 23)))
-    refusal = {
-        "schema": join.REFUSAL_SCHEMA, "stage": "scan",
-        "detail": "aggregate_reservation", "gate": None, "error": "resource",
-        "required": None, "used": 67108865, "limit": 67108864,
-        "timing": result["timing"],
-    }
+    refusal = _scalar_refusal_frame(join, detail="aggregate_reservation",
+                                    used=(64 << 20) + 1, limit=64 << 20)
     if fault == "compile_refusal":
-        refusal.update(stage="compile", detail="source_compile", gate="work",
-                       required=7, used=11, limit=16,
-                       timing=result["timing"] | {"scan_ns": None})
+        refusal = _scalar_refusal_frame(join, stage="compile", phases=2, detail="resource_quote",
+                                        gate="work", required=(1 << 38) + 1, limit=1 << 38)
+    elif fault in {"timeout_refusal", "impossible_timeout"}:
+        refusal = _scalar_refusal_frame(join, stage="timeout",
+                                        phases=1 if fault == "timeout_refusal" else 0,
+                                        error="cancelled")
+    elif fault == "impossible_scan":
+        refusal.update(error="domain", used=4, limit=7)
     elif fault == "wrong_stage":
         # Valid detail for compilation, paired with an incompatible scan stage.
         refusal.update(detail="source_compile")
     refusal_fault = fault in {
-        "compile_refusal", "scan_refusal", "wrong_stage", "refusal_cleanup", "refusal_resource",
+        "compile_refusal", "scan_refusal", "timeout_refusal", "wrong_stage",
+        "impossible_scan", "impossible_timeout", "refusal_cleanup", "refusal_resource",
     }
     reader_code = """
 import io, os, sys
@@ -388,9 +473,12 @@ sys.exit({2 if fault == "quote" else 0})
             "oversize": "exceeds byte limit", "late_veto": "observation|pressure",
             "scratch_unknown": "scratch retirement unconfirmed",
             "stream_disk": "generated streaming disk envelope",
-            "compile_refusal": "stage=compile detail=source_compile gate=work error=resource",
+            "compile_refusal": "stage=compile detail=resource_quote gate=work error=resource",
             "scan_refusal": "stage=scan detail=aggregate_reservation error=resource",
+            "timeout_refusal": "stage=timeout error=cancelled native_import_ns=17",
             "wrong_stage": "generated scalar refusal differs",
+            "impossible_scan": "generated scalar refusal differs",
+            "impossible_timeout": "generated scalar refusal differs",
             "terminal_timeout": "deadline expired",
             "refusal_cleanup": "scratch retirement unconfirmed",
             "refusal_resource": "observation|pressure",
@@ -400,7 +488,7 @@ sys.exit({2 if fault == "quote" else 0})
         if refusal_fault or fault == "terminal_timeout":
             assert terminal_reached == [True]
             assert not scope[0]._scopefull.records["result"].started
-            if fault in {"compile_refusal", "scan_refusal"}:
+            if fault in {"compile_refusal", "scan_refusal", "timeout_refusal"}:
                 assert type(caught.value) is join.ScalarRefusal
                 assert caught.value.diagnostics == refusal
             else:
