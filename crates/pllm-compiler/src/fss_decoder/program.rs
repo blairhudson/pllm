@@ -698,6 +698,12 @@ impl Program {
         selected: Option<(super::sdk::CompleteSelection, super::sdk::OriginalIdentity)>,
     ) -> Result<Self, Error> {
         let capacity = source.capacity();
+        if source.checked_energy()
+            && !source.generated_exact_energy()
+            && (capacity != Capacity::Decoder || online != OnlineSchedule::TensorV1)
+        {
+            return Err(Error::Context);
+        }
         if let Some((selection, original)) = selected.as_ref() {
             use super::sdk::SelectedKernel as K;
             for kernel in [K::Source, K::Numeric, K::Material, K::Schedule, K::Transport, K::Topology, K::State, K::Cpu] {
@@ -1088,7 +1094,7 @@ impl Program {
                     }
                     let normalized = if energy.is_some() {
                         let mut input_energy = row_energy(input)?.ok_or(Error::Context)?;
-                        let norm_range = if source.generated_exact_energy() {
+                        let norm_range = if source.checked_energy() {
                             if layer || beta.is_some() || width > 896 {
                                 return Err(Error::Unsupported);
                             }
@@ -1139,7 +1145,7 @@ impl Program {
                             layer,
                         },
                         copied(&n.shape)?,
-                        if source.generated_exact_energy() {
+                        if source.checked_energy() {
                             union(range, Range::new(0, 0)?)
                         } else {
                             range
@@ -1612,8 +1618,13 @@ impl Program {
         }
         let mut hash = Sha256::new();
         hash.update(b"pllm.fss-decoder.program.fixed-T.full-prefix.v2\0rotary=floor(l*c)+floor((-r)*s),floor(r*c)+floor(l*s)\0");
-        if source.generated_exact_energy() {
-            hash.update(super::sdk::GENERATED_EXACT_ENERGY_NUMERIC.as_bytes());
+        if source.checked_energy() {
+            let profile = if source.generated_exact_energy() {
+                super::sdk::GENERATED_EXACT_ENERGY_NUMERIC
+            } else {
+                super::sdk::DENSE_ROPE_CHECKED_ENERGY_NUMERIC
+            };
+            hash.update(profile.as_bytes());
             hash.update(b"rms-all-rows:energy<=2^49-2;fallback=whole-row-zero;sticky-a50-and;all-selections;final-unscaled-token-mask\0");
         } else if checked_ranges {
             hash.update(super::sdk::DENSE_ROPE_CHECKED_NUMERIC.as_bytes());
@@ -1778,7 +1789,7 @@ impl Program {
             return Err(Error::Context);
         }
         let energy = ledger.row(self.source.digest(), input, input_node)?;
-        let energy = if self.source.generated_exact_energy() {
+        let energy = if self.source.checked_energy() {
             // The protected tree establishes this premise even when the
             // producer ledger's public upper bound exceeds it.
             HALF as u128 - 2
@@ -1890,6 +1901,8 @@ impl Program {
     pub fn profile(&self) -> &'static str {
         if self.source.generated_exact_energy() {
             super::sdk::GENERATED_EXACT_ENERGY_NUMERIC
+        } else if self.source.checked_energy() {
+            super::sdk::DENSE_ROPE_CHECKED_ENERGY_NUMERIC
         } else if self.checked_ranges() {
             super::sdk::DENSE_ROPE_CHECKED_NUMERIC
         } else if self

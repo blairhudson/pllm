@@ -518,7 +518,9 @@ class FuseFssSourceDecoder(ProtocolMethod):
     GPT2_NUMERIC_PROFILE = "fusefss.gpt2-complete-ring50-q12.v1"
     DENSE_ROPE_NUMERIC_PROFILE = "fusefss.dense-rope-ring50-q12.v1"
     DENSE_ROPE_CHECKED_NUMERIC_PROFILE = "fusefss.dense-rope-checked-ranges-ring50-q12.v1"
-    NUMERIC_PROFILES = (GPT2_NUMERIC_PROFILE, DENSE_ROPE_NUMERIC_PROFILE, DENSE_ROPE_CHECKED_NUMERIC_PROFILE)
+    DENSE_ROPE_CHECKED_ENERGY_NUMERIC_PROFILE = "fusefss.dense-rope-checked-energy-ring50-q12.v1"
+    NUMERIC_PROFILES = (GPT2_NUMERIC_PROFILE, DENSE_ROPE_NUMERIC_PROFILE,
+                        DENSE_ROPE_CHECKED_NUMERIC_PROFILE, DENSE_ROPE_CHECKED_ENERGY_NUMERIC_PROFILE)
     MATERIAL_DELIVERIES = ("single", "batch-v1")
     ONLINE_SCHEDULES = ("serial", "wavefront-v1", "tensor-v1")
     RING_BITS = 50
@@ -544,7 +546,8 @@ class FuseFssSourceDecoder(ProtocolMethod):
 
     def __init__(self, *, numeric_profile: Literal[
             "fusefss.gpt2-complete-ring50-q12.v1", "fusefss.dense-rope-ring50-q12.v1",
-            "fusefss.dense-rope-checked-ranges-ring50-q12.v1"],
+            "fusefss.dense-rope-checked-ranges-ring50-q12.v1",
+            "fusefss.dense-rope-checked-energy-ring50-q12.v1"],
              weights: Literal["public"] = "public", capacity: Literal["capsule", "decoder"] = "capsule",
               material_delivery: Literal["single", "batch-v1"] = "single",
               online_schedule: Literal["serial", "wavefront-v1", "tensor-v1"] = "serial") -> None:
@@ -558,6 +561,9 @@ class FuseFssSourceDecoder(ProtocolMethod):
             raise ConfigurationError("FuseFSS material_delivery must be single or batch-v1")
         if type(online_schedule) is not str or online_schedule not in self.ONLINE_SCHEDULES:
             raise ConfigurationError("FuseFSS online_schedule must be serial, wavefront-v1 or tensor-v1")
+        if (numeric_profile == self.DENSE_ROPE_CHECKED_ENERGY_NUMERIC_PROFILE
+                and (capacity, material_delivery, online_schedule) != ("decoder", "batch-v1", "tensor-v1")):
+            raise ConfigurationError("FuseFSS checked energy requires decoder/batch-v1/tensor-v1")
         params = {"numeric_profile": numeric_profile}
         if capacity != "capsule":
             params["capacity"] = capacity

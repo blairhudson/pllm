@@ -20,9 +20,9 @@ const SCHEMA: &[u8] = b"pllm.fss.channel.program.v1";
 const GPT2: &str = "fusefss.gpt2-complete-ring50-q12.v1";
 const ROPE: &str = "fusefss.dense-rope-ring50-q12.v1";
 const CHECKED_ROPE: &str = "fusefss.dense-rope-checked-ranges-ring50-q12.v1";
+const CHECKED_ENERGY_ROPE: &str = "fusefss.dense-rope-checked-energy-ring50-q12.v1";
 #[cfg(test)]
 const GENERATED_EXACT_ENERGY: &str = "fusefss.generated-exact-energy-ring50-q12.v1";
-const MAX_PROFILE: u8 = if cfg!(test) { 3 } else { 2 };
 const SCRATCH_BYTES: usize = 4096;
 
 /// Actual-byte identity of the bounded public SDK source contract. Source-file
@@ -68,7 +68,7 @@ impl Geometry {
             || self.program == [0; 32]
             || self.source == [0; 32]
             || self.input == [0; 32]
-            || self.profile > MAX_PROFILE
+            || !(matches!(self.profile, 0..=2 | 4) || cfg!(test) && self.profile == 3)
             || self.initial == 0
             || self.initial > hard.max_sequence
             || self.selections == 0
@@ -91,6 +91,7 @@ impl Geometry {
             1 => ROPE,
             #[cfg(test)]
             3 => GENERATED_EXACT_ENERGY,
+            4 => CHECKED_ENERGY_ROPE,
             _ => CHECKED_ROPE,
         }
     }
@@ -134,6 +135,7 @@ impl Manifest {
             CHECKED_ROPE => 2,
             #[cfg(test)]
             GENERATED_EXACT_ENERGY => 3,
+            CHECKED_ENERGY_ROPE => 4,
             _ => return Err(Error::Unsupported),
         };
         if program.checked_ranges() != (profile >= 2) {
@@ -215,6 +217,9 @@ impl Manifest {
         } else if input.remaining().starts_with(CHECKED_ROPE.as_bytes()) {
             input.literal(CHECKED_ROPE.as_bytes())?;
             2
+        } else if input.remaining().starts_with(CHECKED_ENERGY_ROPE.as_bytes()) {
+            input.literal(CHECKED_ENERGY_ROPE.as_bytes())?;
+            4
         } else {
             input.literal(ROPE.as_bytes())?;
             1

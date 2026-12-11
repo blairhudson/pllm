@@ -145,6 +145,8 @@ class FssClient(ProtectedClient):
         if exact is not None:
             exact.require_source(source, ids, count)
             options["work_deadline"] = exact.work_deadline
+            if exact.program_pins is not None:
+                options["admitted_manifests"] = exact.require_manifests
         from .fss_transport import execute_request
         self._completed_program = None
         def completed(manifest):

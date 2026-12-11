@@ -38,6 +38,8 @@ pub const STATE: &str = "pllm/fixed-count-private-prefix/v1";
 pub const GPT2_NUMERIC: &str = "fusefss.gpt2-complete-ring50-q12.v1";
 pub const DENSE_ROPE_NUMERIC: &str = "fusefss.dense-rope-ring50-q12.v1";
 pub const DENSE_ROPE_CHECKED_NUMERIC: &str = "fusefss.dense-rope-checked-ranges-ring50-q12.v1";
+pub const DENSE_ROPE_CHECKED_ENERGY_NUMERIC: &str =
+    "fusefss.dense-rope-checked-energy-ring50-q12.v1";
 pub(super) const GENERATED_EXACT_ENERGY_NUMERIC: &str =
     "fusefss.generated-exact-energy-ring50-q12.v1";
 pub const MAX_CONFIG_BYTES: usize = 16 << 10;
@@ -298,6 +300,7 @@ fn numeric(profile: &str) -> Result<&'static str, String> {
         GPT2_NUMERIC => Ok(GPT2_NUMERIC),
         DENSE_ROPE_NUMERIC => Ok(DENSE_ROPE_NUMERIC),
         DENSE_ROPE_CHECKED_NUMERIC => Ok(DENSE_ROPE_CHECKED_NUMERIC),
+        DENSE_ROPE_CHECKED_ENERGY_NUMERIC => Ok(DENSE_ROPE_CHECKED_ENERGY_NUMERIC),
         _ => Err(reject(
             "explicit D13 complete-decoder numeric_profile required",
         )),
@@ -598,6 +601,13 @@ pub(crate) fn validate(document: &ExperimentDocument) -> Result<Option<CompleteS
     let capacity = capacity(document)?;
     let delivery = material_delivery(document)?;
     let online = online_schedule(document)?;
+    if chosen == DENSE_ROPE_CHECKED_ENERGY_NUMERIC
+        && (capacity != Capacity::Decoder
+            || delivery != MaterialDelivery::BatchV1
+            || online != super::OnlineSchedule::TensorV1)
+    {
+        return Err(reject("checked energy requires decoder/batch-v1/tensor-v1"));
+    }
     let limits = Limits::default();
     sequence(
         usize::try_from(document.budget.max_input_tokens)
@@ -1130,6 +1140,9 @@ fn preflight_plan_with_capacity(
     capacity: Capacity,
 ) -> Result<SourcePreflight, String> {
     let chosen = numeric(numeric_profile)?;
+    if chosen == DENSE_ROPE_CHECKED_ENERGY_NUMERIC && capacity != Capacity::Decoder {
+        return Err(reject("checked energy requires decoder capacity"));
+    }
     let rows = usize::try_from(plan.prefill.query_sequence).map_err(|_| reject("row overflow"))?;
     let geometry = sequence(rows, outputs)?;
     let maximum_sequence = geometry.padded_rows();
@@ -1189,7 +1202,7 @@ fn preflight_plan_with_capacity(
             || ops
                 .iter()
                 .any(|v| matches!(v.operator, Op::Silu | Op::RmsNorm | Op::Multiply))))
-        || (matches!(chosen, DENSE_ROPE_NUMERIC | DENSE_ROPE_CHECKED_NUMERIC)
+        || (matches!(chosen, DENSE_ROPE_NUMERIC | DENSE_ROPE_CHECKED_NUMERIC | DENSE_ROPE_CHECKED_ENERGY_NUMERIC)
             && (!rotary
                 || positions
                 || layer_norm
@@ -1471,7 +1484,7 @@ fn preflight_selected_source(
     config: &[u8], rows: usize, outputs: usize, numeric_profile: &str,
     capacity: Capacity, selection: Option<&CompleteSelection>,
 ) -> Result<SourcePreflight, String> {
-    numeric(numeric_profile)?;
+    let chosen = numeric(numeric_profile)?;
     sequence(rows, outputs)?;
     if config.is_empty() || config.len() > MAX_CONFIG_BYTES {
         return Err(reject("source config byte bound"));
@@ -1479,12 +1492,6 @@ fn preflight_selected_source(
     let document = bounded_json_value(config)?;
     // Approval-policy filtering precedes expansion as well. Final compatibility
     // still follows actual semantic operators, never a model-family branch.
-    let chosen = match numeric_profile {
-        GPT2_NUMERIC => GPT2_NUMERIC,
-        DENSE_ROPE_NUMERIC => DENSE_ROPE_NUMERIC,
-        DENSE_ROPE_CHECKED_NUMERIC => DENSE_ROPE_CHECKED_NUMERIC,
-        _ => return Err(reject("unapproved numeric profile")),
-    };
     if document.get("rope_scaling").is_some_and(|v| !v.is_null()) {
         return Err(reject("scaled/partial rotary is not approved"));
     }

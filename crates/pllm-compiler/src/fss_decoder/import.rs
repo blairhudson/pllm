@@ -401,6 +401,8 @@ impl SourceBuilder {
         let mut source = Source::new_with_capacity(pending.tensors, pending.admitted.capacity)?;
         if pending.admitted.numeric_profile == sdk::DENSE_ROPE_CHECKED_NUMERIC {
             source = source.with_checked_ranges();
+        } else if pending.admitted.numeric_profile == sdk::DENSE_ROPE_CHECKED_ENERGY_NUMERIC {
+            source = source.with_checked_energy();
         }
         if !pending.rotary.is_empty() {
             source = source.with_rotary(pending.rotary)?;

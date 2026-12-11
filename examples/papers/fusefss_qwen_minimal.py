@@ -22,9 +22,9 @@ from pllm.runtime.tokenizer_admission import (
 from pllm.state import FixedCountPrivatePrefix
 
 if __package__:
-    from .fusefss import qwen_checked_tensor_private_feedback
+    from .fusefss import qwen_checked_energy_tensor_private_feedback, qwen_checked_tensor_private_feedback
 else:
-    from fusefss import qwen_checked_tensor_private_feedback
+    from fusefss import qwen_checked_energy_tensor_private_feedback, qwen_checked_tensor_private_feedback
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
@@ -53,19 +53,23 @@ def experiment_for(model):
     )
 
 
-def benchmark_private_feedback(*, timeout, output):
+def benchmark_private_feedback(*, timeout, output, checked_energy=False):
     from pllm.metrics import BenchmarkCase, BenchmarkSuite, BenchmarkTarget, Sampling, Scenario
     from pllm.metrics.benchmark_runner import _ExecutionEpisode, _environment, benchmark_suite
     from pllm.runtime.fss_benchmark_audit import (
-        ORACLE_RSS_BYTES, estimated_continuation_resource_policy, pinned_snapshot,
+        CHECKED_ENERGY, ORACLE_RSS_BYTES, continuation_program_pins,
+        estimated_continuation_resource_policy, pinned_snapshot, trained_resource_policy,
     )
 
+    experiment = (qwen_checked_energy_tensor_private_feedback() if checked_energy
+                  else qwen_checked_tensor_private_feedback())
     case = BenchmarkCase("pinned-literal-1-plus-2", BenchmarkTarget.response(
-        qwen_checked_tensor_private_feedback(), scenario=Scenario.cold(max_output_tokens=2),
+        experiment, scenario=Scenario.cold(max_output_tokens=2),
         backend="native", local_dispatch=True, expected_input_tokens=1, expected_output_tokens=2,
     ))
+    policy = trained_resource_policy() if checked_energy else estimated_continuation_resource_policy()
     sampling = Sampling(processes=1, repetitions=1, warmups=0, timeout_seconds=timeout,
-                        memory_bytes=8 << 30, resource_policy=estimated_continuation_resource_policy())
+                        memory_bytes=8 << 30, resource_policy=policy)
     suite = BenchmarkSuite((case,), sampling=sampling, name="fusefss-qwen-private-feedback")
 
     def setup(entry):
@@ -77,6 +81,8 @@ def benchmark_private_feedback(*, timeout, output):
 
         scope = entry.scope
         scope.observe(launch=True)  # Before even the pinned cache lookup.
+        if checked_energy:
+            continuation_program_pins(CHECKED_ENERGY)
         # Python topology admission and Rust tempfile must price the same
         # directory. Python can fall back if TMPDIR is unset or unusable.
         native_tmp = Path(os.environ.get("TMPDIR", ""))
@@ -97,7 +103,10 @@ def benchmark_private_feedback(*, timeout, output):
             script = Path(__file__).with_name("fusefss_qwen_oracle.py").resolve()
             episode = _ExecutionEpisode(scope)
             try:
-                child = scope.launch(subprocess.Popen, [sys.executable, "-I", str(script)],
+                command = [sys.executable, "-I", str(script)]
+                if checked_energy:
+                    command.append("--checked-energy")
+                child = scope.launch(subprocess.Popen, command,
                                      stdin=subprocess.PIPE, stdout=result, stderr=subprocess.DEVNULL,
                                      env=_environment(sampling.threads))
                 scope.communicate(child, str(snapshot).encode(), timeout=120)
@@ -174,7 +183,8 @@ def main(argv=None):
         parser.error("--estimated-memory requires --private-feedback")
 
     if args.private_feedback:
-        run = benchmark_private_feedback(timeout=args.timeout or 5400, output=args.output)
+        run = benchmark_private_feedback(timeout=args.timeout or 5400, output=args.output,
+                                         checked_energy=not args.estimated_memory)
         if run.results[0].to_dict()["status"] != "completed":
             raise RuntimeError(f"FuseFSS benchmark did not complete: {args.output}")
     else:

@@ -59,7 +59,7 @@ def dense_tensor_smoke(path=Path("target/fusefss-dense-delivery-smoke")):
         name="generated-fss-dense-tensor", pipeline__components__linear__online_schedule="tensor-v1")
 
 
-def checked_experiment(path, *, requests=4, input_rows=2):
+def checked_experiment(path, *, requests=4, input_rows=2, feedback_discriminator=False):
     """Shared exact-Q12 fixture: ``safe`` selects 0 twice; ``hello`` rejects on feedback."""
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
@@ -78,10 +78,20 @@ def checked_experiment(path, *, requests=4, input_rows=2):
         count = (spec["data_offsets"][1] - spec["data_offsets"][0]) // 4
         norm = "layernorm.weight" in name or name == "model.norm.weight"
         tensors[name] = (spec["shape"], [4096 if norm else 0] * count)
-    # The first feedback embedding for "hello" exceeds the checked Q12 norm bound.
-    tensors["model.embed_tokens.weight"] = ([3, 2], [0, 0, -256, 1024, 1 << 24, 1 << 24])
-    tensors["lm_head.weight"] = ([3, 2], [0, 0, 0, 0, -4096, 4096])
+    if feedback_discriminator:
+        tensors["model.embed_tokens.weight"] = ([3, 2], [0, 4096, 4096, 0, -4096, 0])
+        tensors["lm_head.weight"] = ([3, 2], [-4096, 0, 0, 4096, 4096, 0])
+    else:
+        # The first feedback embedding for "hello" exceeds the checked Q12 norm bound.
+        tensors["model.embed_tokens.weight"] = ([3, 2], [0, 0, -256, 1024, 1 << 24, 1 << 24])
+        tensors["lm_head.weight"] = ([3, 2], [0, 0, 0, 0, -4096, 4096])
     _write_tensors(root, tensors)
+    if feedback_discriminator:
+        return Experiment("generated-fss-checked-energy-feedback",
+            FuseFssSourceCpu(base.pipeline.model,
+                numeric_profile=FuseFssSourceDecoder.DENSE_ROPE_CHECKED_ENERGY_NUMERIC_PROFILE,
+                capacity="decoder", material_delivery="batch-v1", online_schedule="tensor-v1"),
+            base.deployment, ExecutionBudget(requests=requests, max_input_tokens=input_rows, max_new_tokens=2))
     return Experiment("generated-fss-checked-sdk",
         FuseFssSourceCpu(base.pipeline.model, numeric_profile=CHECKED_PROFILE, capacity="decoder"),
         base.deployment, ExecutionBudget(requests=requests, max_input_tokens=input_rows, max_new_tokens=2))

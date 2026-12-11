@@ -37,6 +37,94 @@ def test_private_feedback_launcher_refuses_before_snapshot_or_child(tmp_path, mo
     assert not output.exists()
 
 
+def test_checked_energy_factory_requires_exact_topology_and_unqualified_launch_refuses(tmp_path, monkeypatch):
+    from examples.papers.fusefss_qwen_minimal import (
+        benchmark_private_feedback, qwen_checked_energy_tensor_private_feedback,
+        qwen_checked_tensor_private_feedback,
+    )
+    from pllm.configuration import ConfigurationError
+    from pllm.metrics import benchmark_runner
+    from pllm.protocols import FuseFssSourceDecoder
+    from pllm.runtime import fss_benchmark_audit as audit
+    from pllm.runtime.client import ProtocolError
+
+    candidate = qwen_checked_energy_tensor_private_feedback()
+    legacy = qwen_checked_tensor_private_feedback()
+    assert audit.is_pinned_continuation(candidate) and audit.is_pinned_continuation(legacy)
+    assert candidate.pipeline.model == legacy.pipeline.model and candidate.budget == legacy.budget
+    assert candidate.configuration_digest() != legacy.configuration_digest()
+    assert legacy.pipeline.components["linear"].params["numeric_profile"] == audit.CHECKED_RANGES
+    with pytest.raises(ConfigurationError, match="requires decoder/batch-v1/tensor-v1"):
+        FuseFssSourceDecoder(numeric_profile=audit.CHECKED_ENERGY, capacity="decoder",
+                             material_delivery="batch-v1")
+
+    observed = []
+
+    def run(suite, *, output, _private_setup):
+        assert suite.sampling.resource_policy == audit.trained_resource_policy()
+        return _private_setup(SimpleNamespace(
+            scope=SimpleNamespace(observe=lambda *, launch: observed.append(launch))))
+
+    monkeypatch.setattr(audit, "pinned_snapshot", lambda: pytest.fail("unqualified checkpoint lookup"))
+    monkeypatch.setattr(benchmark_runner, "benchmark_suite", run)
+    output = tmp_path / "report.json"
+    with pytest.raises(ProtocolError, match="lacks independent program, tape and price qualification"):
+        benchmark_private_feedback(timeout=5400, output=output, checked_energy=True)
+    assert observed == [True] and not output.exists()
+
+
+def test_checked_energy_exact_audit_checks_three_program_pins_and_both_tapes(monkeypatch):
+    import json
+
+    from pllm.runtime import fss_benchmark_audit as audit
+    from pllm.runtime.client import ProtocolError
+
+    pins = audit._ProgramPins(source="11" * 32, program="22" * 32, tape_records=(19, 19))
+    monkeypatch.setattr(audit, "_CHECKED_ENERGY_PINS", pins)
+    exact = audit.ExactContinuation((2, 0), numeric_profile=audit.CHECKED_ENERGY)
+    manifest = dict(source=pins.source, program=pins.program, profile=audit.CHECKED_ENERGY)
+    correct = json.dumps(manifest).encode()
+    for offender in range(3):
+        for field, value in (("program", "33" * 32), ("source", "33" * 32),
+                             ("profile", audit.CHECKED_RANGES)):
+            manifests = [correct] * 3
+            manifests[offender] = json.dumps({**manifest, field: value}).encode()
+            with pytest.raises(ProtocolError, match="program differs"):
+                exact.require_manifests(manifests)
+    source = SimpleNamespace(snapshot_pins=audit.SNAPSHOT_PINS,
+                             contract={"numeric_profile": audit.CHECKED_ENERGY})
+    good = SimpleNamespace(selected=(2, 0), tape_records=pins.tape_records)
+    with pytest.raises(ProtocolError, match="acceptance failed"):
+        exact.check(good, source, [9707], 2)
+    exact.require_manifests([correct] * 3)
+    for records in ((18, 19), (19, 18), audit.TAPE_RECORDS):
+        with pytest.raises(ProtocolError, match="acceptance failed"):
+            exact.check(SimpleNamespace(selected=(2, 0), tape_records=records), source, [9707], 2)
+        assert not exact.passed
+    exact.check(good, source, [9707], 2)
+    assert exact.passed
+
+
+def test_checked_energy_oracle_checks_padded_rows_with_unbounded_integer_energy():
+    from math import isqrt
+
+    import numpy as np
+    from examples.papers import fusefss_qwen_oracle as oracle
+
+    ref = oracle.scalar_reference()
+    width = 2
+    gamma = np.full(width, oracle.ONE, dtype=np.int64)
+    outside_legacy = isqrt((oracle.HALF - 2) // width) + 1
+    rows = np.asarray([[outside_legacy, 0], [0, 0]], dtype=np.int64)
+    assert oracle.rms(ref, rows, gamma, checked_energy=True)[0, 0] > 0
+    with pytest.raises(oracle._RmsGuardError, match="checked-range"):
+        oracle.rms(ref, rows, gamma)
+    # This square would overflow an int64 accumulator; padded rows still count.
+    rows[1, 0] = 1 << 48
+    with pytest.raises(oracle._RmsGuardError, match="checked-energy"):
+        oracle.rms(ref, rows, gamma, checked_energy=True)
+
+
 @pytest.fixture
 def host_readings(monkeypatch):
     from pllm.runtime import fss_benchmark_audit, host_swap

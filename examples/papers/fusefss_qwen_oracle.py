@@ -170,12 +170,21 @@ def ring(value):
     return value
 
 
-def rms(ref, x, gamma):
-    guard = math.isqrt((HALF - 2) // x.shape[-1])
-    if np.any(np.abs(x) > guard):
-        raise _RmsGuardError("oracle RMS row violates the checked-range profile")
-    return np.asarray(ref.norm(x.tolist(), gamma.tolist(), [0] * x.shape[-1],
-                               "rms", ref.Trace(), "rms"), dtype=np.int64)
+def rms(ref, x, gamma, *, checked_energy=False):
+    rows = x.tolist()
+    if checked_energy:
+        # Python integers are essential: neither the squares nor their sum
+        # may wrap. Validate every row, including the padded row.
+        if any(1 + sum(value * value for value in row) >= HALF for row in rows):
+            raise _RmsGuardError("oracle RMS row violates the checked-energy profile")
+    else:
+        guard = math.isqrt((HALF - 2) // x.shape[-1])
+        if np.any(np.abs(x) > guard):
+            raise _RmsGuardError("oracle RMS row violates the checked-range profile")
+    # Scalar reference uses the pinned reciprocal bins and two signed floors.
+    # In particular, the signed gamma product must fit before its floor.
+    return np.asarray(ref.norm(rows, gamma.tolist(), [0] * x.shape[-1],
+                                "rms", ref.Trace(), "rms"), dtype=np.int64)
 
 
 def silu_activation(ref, gate, table):
@@ -219,7 +228,7 @@ def attention(ref, tables, rope, prefix, q, k, v):
     return np.asarray(result, dtype=np.int64).transpose(1, 0, 2).reshape(len(q[0]), WIDTH)
 
 
-def logits(ref, checkpoint, prefix, tables, rope):
+def logits(ref, checkpoint, prefix, tables, rope, *, checked_energy=False):
     embedding = "model.embed_tokens.weight"
     tokens = prefix + [0] * (2 - len(prefix))
     with _literal_stage(_LiteralStage.EMBEDDING, ref):
@@ -227,7 +236,8 @@ def logits(ref, checkpoint, prefix, tables, rope):
     for layer in range(LAYERS):
         base = f"model.layers.{layer}."
         with _literal_stage(_LiteralStage.INPUT_NORM, ref):
-            a = rms(ref, x, checkpoint.vector(base + "input_layernorm.weight", WIDTH))
+            a = rms(ref, x, checkpoint.vector(base + "input_layernorm.weight", WIDTH),
+                    checked_energy=checked_energy)
         with _literal_stage(_LiteralStage.QKV, ref):
             q, k, v = [
                 checkpoint.project(a, base + f"self_attn.{name}_proj.weight", width,
@@ -239,7 +249,8 @@ def logits(ref, checkpoint, prefix, tables, rope):
         with _literal_stage(_LiteralStage.ATTENTION_RESIDUAL, ref):
             x = ring(x + checkpoint.project(merged, base + "self_attn.o_proj.weight", WIDTH))
         with _literal_stage(_LiteralStage.POST_ATTENTION_NORM, ref):
-            a = rms(ref, x, checkpoint.vector(base + "post_attention_layernorm.weight", WIDTH))
+            a = rms(ref, x, checkpoint.vector(base + "post_attention_layernorm.weight", WIDTH),
+                    checked_energy=checked_energy)
         with _literal_stage(_LiteralStage.MLP_PROJECTIONS, ref):
             gate = checkpoint.project(a, base + "mlp.gate_proj.weight", MLP)
             up = checkpoint.project(a, base + "mlp.up_proj.weight", MLP)
@@ -251,12 +262,12 @@ def logits(ref, checkpoint, prefix, tables, rope):
         with _literal_stage(_LiteralStage.MLP_RESIDUAL, ref):
             x = ring(x + checkpoint.project(gated, base + "mlp.down_proj.weight", WIDTH))
     with _literal_stage(_LiteralStage.FINAL_NORM, ref):
-        final = rms(ref, x, checkpoint.vector("model.norm.weight", WIDTH))
+        final = rms(ref, x, checkpoint.vector("model.norm.weight", WIDTH), checked_energy=checked_energy)
     with _literal_stage(_LiteralStage.TIED_HEAD, ref):
         return checkpoint.project(final[len(prefix) - 1:len(prefix)], embedding, VOCAB)[0]
 
 
-def run(snapshot):
+def run(snapshot, *, checked_energy=False):
     with oracle_phase(21):  # Source metadata and literal token.
         from tokenizers import Tokenizer
 
@@ -279,7 +290,7 @@ def run(snapshot):
             checkpoint = Checkpoint(stream)
             with oracle_phase(24):  # Exact prefix evaluation.
                 for _ in range(2):
-                    scores = logits(ref, checkpoint, prefix, tables, rope)
+                    scores = logits(ref, checkpoint, prefix, tables, rope, checked_energy=checked_energy)
                     token = int(np.argmax(scores))  # First maximum wins ties.
                     states.append({"prefix": prefix.copy(), "selected": token,
                                    "logits_sha256": hashlib.sha256(scores.astype("<i8").tobytes()).hexdigest()})
@@ -295,10 +306,16 @@ if __name__ == "__main__":
         sys.dont_write_bytecode = True
         resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
         # The suite withholds stdin until it has registered and observed this child.
-        locator = sys.argv[1] if len(sys.argv) == 2 else sys.stdin.buffer.read(8193).decode()
+        args = sys.argv[1:]
+        checked_energy = args[:1] == ["--checked-energy"]
+        if checked_energy:
+            args = args[1:]
+        if len(args) > 1:
+            raise ValueError("oracle accepts at most one snapshot path")
+        locator = args[0] if args else sys.stdin.buffer.read(8193).decode()
         if not locator or len(locator) > 8192 or not Path(locator).is_absolute():
             raise ValueError("oracle requires a bounded absolute snapshot path")
-    states = run(Path(locator))
+    states = run(Path(locator), checked_energy=checked_energy)
     with oracle_phase(25):  # Serialize and flush inside the diagnostic boundary.
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         print(json.dumps({"states": states, "seconds": time.monotonic() - started,

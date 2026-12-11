@@ -281,8 +281,8 @@ def execute_response(p, m):
     priced_continuation = False
     if "fss_expected_ids" in inputs:
         from .fss_benchmark_audit import (
-            ExactContinuation, active_exact_check, admits_continuation_resource_policy,
-            continuation_quote_fits, estimated_continuation_resource_policy,
+            CHECKED_ENERGY, ExactContinuation, active_exact_check, admits_continuation_resource_policy,
+            continuation_quote_fits, estimated_continuation_resource_policy, trained_resource_policy,
         )
 
         if not admits_continuation_resource_policy(m.sampling):
@@ -295,7 +295,6 @@ def execute_response(p, m):
         if deadline <= now:
             raise TargetUnavailable("timeout", status="timeout")
         exact_options = {"_work_deadline": deadline, "_local_graceful_stop": True}
-        exact = ExactContinuation(inputs["fss_expected_ids"], work_deadline=deadline)
     prompt = inputs[field]
     budget = p["model"]["experiment"].get("budget")
     try:
@@ -314,6 +313,19 @@ def execute_response(p, m):
     original = inputs.experiment if type(inputs) is _ResponseInputs else None
     experiment = (original if original is not None else
         Experiment.from_spec(declared["experiment"]).with_params(pipeline__profile=declared["profile"]))
+    if exact_options:
+        from .client import ProtocolError
+
+        numeric_profile = experiment.pipeline.components["linear"].params["numeric_profile"]
+        if numeric_profile == CHECKED_ENERGY:
+            if m.sampling.resource_policy != trained_resource_policy():
+                raise TargetUnavailable("fss_trained_resource_policy_required", status="blocked")
+            priced_continuation = True
+        try:
+            exact = ExactContinuation(inputs["fss_expected_ids"], work_deadline=deadline,
+                                      numeric_profile=numeric_profile)
+        except ProtocolError:
+            raise TargetUnavailable("fss_continuation_program_tape_price_unqualified", status="blocked") from None
     from .prompt_input import is_token_input
     if any(is_token_input(value) for value in (prompt if scenario.kind == "sequence" else (prompt,))):
         # Bind the complete declaration, not merely matching token ceilings.

@@ -221,7 +221,7 @@ class FuseFssSourceCpu(Pipeline):
     PROFILE: str
     SLOT_NAMES: tuple[str, ...]
     def __init__(self, model: ModelSource, *, linear: ProtocolMethod | None = ...,
-                 numeric_profile: Literal["fusefss.gpt2-complete-ring50-q12.v1", "fusefss.dense-rope-ring50-q12.v1", "fusefss.dense-rope-checked-ranges-ring50-q12.v1"] | None = ...,
+                 numeric_profile: Literal["fusefss.gpt2-complete-ring50-q12.v1", "fusefss.dense-rope-ring50-q12.v1", "fusefss.dense-rope-checked-ranges-ring50-q12.v1", "fusefss.dense-rope-checked-energy-ring50-q12.v1"] | None = ...,
                  capacity: Literal["capsule", "decoder"] = "capsule",
                  material_delivery: Literal["single", "batch-v1"] = "single",
                  online_schedule: Literal["serial", "wavefront-v1", "tensor-v1"] = "serial",

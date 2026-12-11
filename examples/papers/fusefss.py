@@ -176,6 +176,15 @@ def qwen_checked_tensor_private_feedback():
     )
 
 
+def qwen_checked_energy_tensor_private_feedback():
+    """Exact checked-energy candidate for the same pinned 1+2 source."""
+    return qwen_checked_tensor_private_feedback().with_params(
+        name="fusefss-qwen-checked-energy-private-feedback",
+        pipeline__components__linear__numeric_profile=(
+            FuseFssSourceDecoder.DENSE_ROPE_CHECKED_ENERGY_NUMERIC_PROFILE),
+    )
+
+
 def qwen_empty_system():
     """Empty-system ChatML candidate; token count and material admission unverified."""
     return qwen_checked_tensor_smoke().with_params(

@@ -664,6 +664,7 @@ pub struct Source {
     disk_bytes: u64,
     capacity: Capacity,
     checked_ranges: bool,
+    checked_energy: bool,
     #[cfg(test)]
     generated_exact_energy: bool,
 }
@@ -733,6 +734,7 @@ impl Source {
             disk_bytes,
             capacity,
             checked_ranges: false,
+            checked_energy: false,
             #[cfg(test)]
             generated_exact_energy: false,
         })
@@ -813,6 +815,14 @@ impl Source {
     }
     pub fn checked_ranges(&self) -> bool {
         self.checked_ranges
+    }
+    pub(super) fn with_checked_energy(mut self) -> Self {
+        self.checked_ranges = true;
+        self.checked_energy = true;
+        self
+    }
+    pub(super) fn checked_energy(&self) -> bool {
+        self.checked_energy || self.generated_exact_energy()
     }
     #[cfg(test)]
     pub(super) fn with_generated_exact_energy(mut self) -> Self {

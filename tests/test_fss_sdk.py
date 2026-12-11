@@ -283,6 +283,65 @@ def _dense_sdk_reference(source_root, monkeypatch):
     return descriptor, expected_ids, expected_text
 
 
+def _checked_energy_feedback_reference(root):
+    """Independent scalar Q12 selection over the generated residual-only decoder."""
+    import struct
+
+    import numpy as np
+    from examples.papers import fusefss_qwen_oracle as oracle
+    from pllm.runtime.tokenizer_admission import _DescriptorPolicy, _source_descriptor
+    from pllm.runtime.transformer_client import TokenizersJSONTokenizer
+    from tokenizers import Tokenizer
+
+    data = (root / "model.safetensors").read_bytes()
+    size, = struct.unpack_from("<Q", data)
+    header = json.loads(data[8:8 + size])
+
+    def codes(name):
+        start, end = header[name]["data_offsets"]
+        return np.frombuffer(data[8 + size + start:8 + size + end], dtype="<f4") * oracle.ONE
+
+    embedding = "model.embed_tokens.weight"
+    head = "lm_head.weight"
+    assert all(not codes(name).any() for name in header
+               if name not in (embedding, head) and "norm" not in name)
+    gamma = codes("model.norm.weight").astype(np.int64)
+    rows = codes(embedding).astype(np.int64).reshape(3, 2)
+    weights = codes(head).astype(np.int64).reshape(3, 2)
+    ref = oracle.scalar_reference()
+
+    def select(prefix):
+        padded = prefix + [0] * (2 - len(prefix))
+        norm = oracle.rms(ref, rows[padded], gamma, checked_energy=True)
+        logits = ref.linear([norm[len(prefix) - 1].tolist()], weights.tolist(),
+                            [0] * len(weights), ref.Trace(), "head")[0]
+        return logits.index(max(logits))
+
+    first = select([1])
+    second = select([1, first])
+    assert (first, second) == (2, 0)
+    assert second != select([1])  # Repeating the first active prefix cannot pass.
+    assert all(second != select([1, wrong]) for wrong in set(range(3)) - {first})
+
+    raw = (root / "tokenizer.json").read_bytes()
+    config = json.loads((root / "config.json").read_bytes())
+    options = json.loads((root / "tokenizer_config.json").read_bytes())
+    descriptor = _source_descriptor(raw, config, options, policy=_DescriptorPolicy.FSS,
+        vocabulary=3, max_entries=3, allow_model_padding=True, manifest_template=None,
+        error=ValueError, label="generated checked-energy reference")
+    tokenizer = TokenizersJSONTokenizer(Tokenizer.from_buffer(raw),
+                                        descriptor["bos_token_id"], descriptor["eos_token_id"])
+    return descriptor, (first, second), tokenizer.decode([first, second])
+
+
+def test_checked_energy_generated_reference_discriminates_feedback(tmp_path):
+    from examples.papers.fusefss_smoke import checked_experiment
+
+    experiment = checked_experiment(tmp_path, input_rows=1, feedback_discriminator=True)
+    assert _checked_energy_feedback_reference(tmp_path / "source")[1] == (2, 0)
+    assert experiment.budget.max_input_tokens == 1
+
+
 def test_selected_twenty_dense_rope_public_sdk_real_qualification_and_private_feedback(tmp_path, monkeypatch):
     """Generated selected decoder, not a new numeric trace or security proof.
 
@@ -568,22 +627,29 @@ async def test_async_cancellation_drains_and_closes_children(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("online_schedule", "failure"), [
-    pytest.param("serial", "malformed", id="serial-malformed"),
-    pytest.param("serial", "cancel", id="serial-cancel"),
-    pytest.param("wavefront-v1", "malformed", id="wavefront-v1-malformed"),
-    pytest.param("wavefront-v1", "cancel", id="wavefront-v1-cancel"),
-    pytest.param("tensor-v1", "malformed", id="tensor-v1-malformed"),
-    pytest.param("tensor-v1", "cancel", id="tensor-v1-cancel"),
+@pytest.mark.parametrize(("online_schedule", "failure", "checked_energy"), [
+    pytest.param("serial", "malformed", False, id="serial-malformed"),
+    pytest.param("serial", "cancel", False, id="serial-cancel"),
+    pytest.param("wavefront-v1", "malformed", False, id="wavefront-v1-malformed"),
+    pytest.param("wavefront-v1", "cancel", False, id="wavefront-v1-cancel"),
+    pytest.param("tensor-v1", "malformed", False, id="tensor-v1-malformed"),
+    pytest.param("tensor-v1", "cancel", False, id="tensor-v1-cancel"),
+    pytest.param("tensor-v1", "malformed", True, id="checked-energy-late-fault"),
 ])
-async def test_dense_rope_late_finish_failure(tmp_path, monkeypatch, online_schedule, failure):
+async def test_dense_rope_late_finish_failure(tmp_path, monkeypatch, online_schedule, failure, checked_energy):
     """Late holder failure must retire without publishing any SDK event."""
-    from examples.papers.fusefss_smoke import dense_experiment
+    from examples.papers.fusefss_smoke import checked_experiment, dense_experiment
 
     source = tmp_path / "dense"
-    experiment = dense_experiment(source).with_params(
-        pipeline__components__linear__online_schedule=online_schedule)
-    descriptor, expected_ids, expected_text = _dense_sdk_reference(source / "source", monkeypatch)
+    if checked_energy:
+        experiment = checked_experiment(source, input_rows=1, feedback_discriminator=True)
+        descriptor, expected_ids, expected_text = _checked_energy_feedback_reference(source / "source")
+        prompt = {"kind": "token_ids", "ids": [1]}
+    else:
+        experiment = dense_experiment(source).with_params(
+            pipeline__components__linear__online_schedule=online_schedule)
+        descriptor, expected_ids, expected_text = _dense_sdk_reference(source / "source", monkeypatch)
+        prompt = "hello"
     test_loop = asyncio.get_running_loop()
     ready, b_exited = asyncio.Event(), asyncio.Event()
     original_post, original_receipt = transport._Peers._post, transport._receipt
@@ -692,7 +758,7 @@ async def test_dense_rope_late_finish_failure(tmp_path, monkeypatch, online_sche
                 stream = None
                 try:
                     stream = await client.responses.create(
-                        input="hello", max_output_tokens=2, stream=True, store=False)
+                        input=prompt, max_output_tokens=2, stream=True, store=False)
                     async for event in stream:
                         events.append(event)
                 finally:
@@ -766,6 +832,7 @@ async def test_dense_rope_late_finish_failure(tmp_path, monkeypatch, online_sche
                     io = gate["io"]
                     if io is not None:
                         assert io.closed and not io.thread.is_alive()
+                        assert not io._fss_finish_pending
                 except BaseException as error:
                     record_failure("I/O retirement", error)
 
@@ -801,7 +868,7 @@ async def test_dense_rope_late_finish_failure(tmp_path, monkeypatch, online_sche
                 try:
                     fresh_core._result_hook = captured.append
                     response = await fresh_client.responses.create(
-                        input="hello", max_output_tokens=2, store=False)
+                        input=prompt, max_output_tokens=2, store=False)
                     assert len(request_ids) == 2 and request_ids[0] == gate["request_id"]
                     assert request_ids[1] != request_ids[0]
                     result, = captured

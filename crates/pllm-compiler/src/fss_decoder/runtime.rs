@@ -1735,12 +1735,48 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
                 });
                 let beta = beta.map_or(zeros.as_slice(), |b| p.source.tensors[b].values.as_slice());
                 let original_range = p.nodes[input].range;
+                let source = p.source.digest();
+                if p.source.checked_energy() && !p.source.generated_exact_energy() {
+                    p.norm_row_energy(self.node)?.ok_or(Error::Context)?;
+                    let rows = x.len() / width;
+                    let mut validity = Zeroizing::new([0u64; 16]);
+                    let validity = validity.get_mut(..rows).ok_or(Error::Resource)?;
+                    let spec = norm::Spec {
+                        kind: norm::Kind::Rms,
+                        input_min: original_range.lo,
+                        input_max: original_range.hi,
+                        gamma,
+                        beta,
+                    };
+                    self.lanes(
+                        rows,
+                        true,
+                        |tables| norm::compile_checked_energy_tree(source, &spec, tables),
+                        |row, values| {
+                            values.extend_from_slice(&x[row * width..(row + 1) * width]);
+                            Ok(())
+                        },
+                        |row, values| {
+                            out[row * width..(row + 1) * width].copy_from_slice(&values[..width]);
+                            validity[row] = values[width];
+                            Ok(())
+                        },
+                    )?;
+                    let binding = self.binding();
+                    for &row_valid in validity.iter() {
+                        let pair = Zeroizing::new([*self.validity, row_valid]);
+                        let combined = self.kernel_context(&pair[..], 1, |budget| {
+                            Ok(kernels::validity_and(binding, budget)?.0)
+                        })?;
+                        *self.validity = combined[0];
+                    }
+                    return Ok(out);
+                }
                 let range = if p.checked_ranges() {
                     super::energy::rms_guard(width)?
                 } else {
                     original_range
                 };
-                let source = p.source.digest();
                 let input_energy = p.norm_row_energy(self.node)?;
                 if p.online.uses_wavefront() && !p.checked_ranges() {
                     let spec = norm::Spec {

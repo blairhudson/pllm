@@ -461,7 +461,7 @@ def _finish_receipts(peers, boundary, failure, **receipt_options):
 
 
 def execute_request(experiment, source, ids, outputs, connections, timeout, attempt, *,
-                    completed_program=None, work_deadline=None):
+                    completed_program=None, work_deadline=None, admitted_manifests=None):
     """Return fixed-count token IDs after both complete one-use holder responses."""
     capacity = transport_capacity(source.contract)
     delivery = transport_material_delivery(source.contract)
@@ -566,7 +566,10 @@ def execute_request(experiment, source, ids, outputs, connections, timeout, atte
             boundary("client", "client_request", "entered")
             # Native admission accepts only exact built-in sequences.
             tokens = tuple(ids) if type(ids) is _OwnedIds else ids
-            native = _native.FssClientRequest(contract, bytes.fromhex(peers.request_id), tuple(manifests), tokens)
+            manifests = tuple(manifests)
+            if admitted_manifests is not None:
+                admitted_manifests(manifests)
+            native = _native.FssClientRequest(contract, bytes.fromhex(peers.request_id), manifests, tokens)
             payload = pack({"request_frame": native.request_bytes()}, limit=CONTROL_LIMIT)
             boundary("client", "client_request", "validated")
             for index in range(3):

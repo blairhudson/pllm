@@ -1,12 +1,30 @@
-//! Generated-only exact checked A50 row lowering. No SDK registration.
+//! Exact checked A50 row lowering for protected RMS.
 use super::*;
 
-/// Compile RMS with a secret row-validity output following the affine outputs.
-/// Invalid rows are zero even after affine; only zero beta is admitted here.
+#[cfg(any(test, feature = "generated-exact-energy-tests"))]
 pub fn compile_generated_checked_tree<'a>(
     source: [u8; 32],
     spec: &Spec<'_>,
     tables: &super::super::cache::SourceTableCache<'a>,
+) -> Result<Plan<'a>, Error> {
+    compile_tree(source, spec, tables, b"generated-only-a50-checked-tree-rms.v1")
+}
+
+/// Compile RMS with a secret row-validity output following the affine outputs.
+/// Invalid rows are zero even after affine; only zero beta is admitted here.
+pub fn compile_checked_energy_tree<'a>(
+    source: [u8; 32],
+    spec: &Spec<'_>,
+    tables: &super::super::cache::SourceTableCache<'a>,
+) -> Result<Plan<'a>, Error> {
+    compile_tree(source, spec, tables, b"a50-checked-tree-rms.v1")
+}
+
+fn compile_tree<'a>(
+    source: [u8; 32],
+    spec: &Spec<'_>,
+    tables: &super::super::cache::SourceTableCache<'a>,
+    domain: &[u8],
 ) -> Result<Plan<'a>, Error> {
     let width = spec.gamma.len();
     if !(1..=896).contains(&width)
@@ -38,7 +56,7 @@ pub fn compile_generated_checked_tree<'a>(
     let mut outputs = allocate(width + 1, budget)?;
     let mut b = Builder::new(
         source,
-        b"generated-only-a50-checked-tree-rms.v1",
+        domain,
         &[BITS; 896][..width],
         budget,
     )?;
