@@ -365,6 +365,11 @@ def validate_radix_activation_planes(planes):
 
 def prepare_radix_kv_projection(source, ids, book, rows, *, rotate):
     """Prepare one ordered projection before any dealer inventory is issued."""
+    planes = (tuple(map(_freeze_array, book.encode(row[None]))) for row in rows)
+    return _prepare_radix_kv_planes(source, ids, book, planes, rotate=rotate)
+
+
+def _prepare_radix_kv_planes(source, ids, book, activation_planes, *, rotate):
     from examples.benchmarks.qwen_bumblebee_qk_precision import _radix_weights
 
     matrix, bias = source
@@ -374,8 +379,8 @@ def prepare_radix_kv_projection(source, ids, book, rows, *, rotate):
     weights = _radix_weights(matrix)
     admitted = tuple(admit_radix(*ids, weights, bias, step, book, heads=key.HEADS, rotate=rotate)
                      for step in key.SCHEDULE)
-    bound_rows = tuple((binding, tuple(map(_freeze_array, book.encode(row[None]))))
-                       for (binding, _, _), row in zip(admitted, rows, strict=True))
+    bound_rows = tuple((binding, planes) for (binding, _, _), planes in
+                       zip(admitted, activation_planes, strict=True))
     bindings, products, inputs, steps = key._radix_projection_schedule(weights, bound_rows, rotate=rotate)
     return weights, bindings, products, inputs, steps, tuple(b for _, b, _ in admitted), bound_rows
 

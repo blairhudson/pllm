@@ -300,16 +300,25 @@ def derive_kv_diagnostic_source(cache_root):
 
 def _read_bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None,
                              expected_config_digest=None, include_norm=False, include_query=False,
-                             include_value=False, cache_root=None, attest_ranges=None):
+                             include_value=False, cache_root=None, attest_ranges=None,
+                             expected_kv_digest=None):
     from pllm.runtime import source_io
 
     if expected_source_digest is not None:
         _source_digest(expected_source_digest)
+    composed = include_query and include_value
+    if composed:
+        _source_digest(expected_source_digest)
+        _source_digest(expected_kv_digest)
+        if expected_source_digest == expected_kv_digest:
+            raise ValueError("composed source requires distinct Q+K and K+V selection pins")
+    elif expected_kv_digest is not None:
+        raise ValueError("second selection pin requires composed Q/K/V staging")
     extended = include_query or include_value
     if attest_ranges is not None and (not include_value or include_query or expected_source_digest is not None):
         raise ValueError("range attestation requires the publisher-only K+V source")
-    selection = "kv" if include_value else "qk" if include_query else "k"
-    label = "K+V" if include_value else "Q+K"
+    selection = "qk" if include_query else "kv" if include_value else "k"
+    label = "Q+K" if include_query else "K+V"
     if extended:
         if whole_file_pins is None or cache_root is None:
             raise ValueError(f"{label} staging requires a cache root and publisher config and shard pins")
@@ -348,12 +357,14 @@ def _read_bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=Non
     if (config.get("num_hidden_layers"), config.get("intermediate_size"),
             config.get("tie_word_embeddings")) != (24, 4864, True):
         raise ValueError("checkpoint differs from the pinned tensor inventory")
-    digest = None
-    if attest_ranges is None and (expected_source_digest is not None or whole_file_pins is not None):
-        domain = f"pllm.bumblebee.layer0-{selection}.source.v1\0{linear.MODEL}\0{linear.REVISION}\0"
-        digest = sha256(domain.encode())
-        digest.update(struct.pack("<QQ", CHECKPOINT_BYTES, len(config_bytes)))
-        digest.update(config_bytes)
+    def selection_digest(kind):
+        domain = f"pllm.bumblebee.layer0-{kind}.source.v1\0{linear.MODEL}\0{linear.REVISION}\0"
+        return sha256(domain.encode() + struct.pack("<QQ", CHECKPOINT_BYTES, len(config_bytes)) + config_bytes)
+
+    digest = (selection_digest(selection)
+              if attest_ranges is None and (expected_source_digest is not None or whole_file_pins is not None)
+              else None)
+    kv_digest = selection_digest("kv") if composed else None
 
     if attest_ranges is not None:
         def attest(specs, metadata, read_tensor):
@@ -369,13 +380,18 @@ def _read_bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=Non
     arrays, accounting = _stage_source(
         shard, _pinned_tensor_shapes(), identity=shard_identity, check_inventory=check_inventory,
         digest=digest, expected_shard_digest=None if whole_file_pins is None else whole_file_pins[1],
-        include_query=include_query, include_value=include_value,
+        include_query=include_query, include_value=include_value, kv_digest=kv_digest,
     )
     inputs, gamma, weights, bias, *second_projection = arrays
     if extended:
         selected = digest.hexdigest()
         if expected_source_digest is not None and not compare_digest(selected, expected_source_digest):
             raise ValueError(f"bounded {label} source digest differs from independently supplied pin")
+        if composed:
+            selected_kv = kv_digest.hexdigest()
+            if not compare_digest(selected_kv, expected_kv_digest):
+                raise ValueError("bounded K+V source digest differs from independently supplied pin")
+            accounting["verified_kv_sha256"] = selected_kv
         accounting.update(verified_source_sha256=selected, config_read_bytes=len(config_bytes),
                           authenticated_shard_bytes=shard_identity[9])
         normalized = _normalize(inputs, gamma, config["rms_norm_eps"])
@@ -399,7 +415,8 @@ def _read_bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=Non
 
 
 def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None, digest=None,
-                  expected_shard_digest=None, include_query=False, include_value=False, attest_ranges=None):
+                  expected_shard_digest=None, include_query=False, include_value=False, attest_ranges=None,
+                  kv_digest=None):
     """Validate all physical ranges, stage only selected tensors with one descriptor."""
     import os
 
@@ -411,6 +428,10 @@ def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None,
     bf16 = checkpoint_shards.FLOAT_DTYPES["BF16"]
     metadata_bytes = tensor_bytes = largest_tensor_read = 0
     metadata = [] if attest_ranges is not None else None
+    if (kv_digest is not None or include_query and include_value) and (
+            kv_digest is None or digest is None or not (include_query and include_value)
+            or expected_shard_digest is None):
+        raise ValueError("joint staging requires two selections on an authenticated shard")
     if attest_ranges is not None and (digest is not None or expected_shard_digest is None):
         raise ValueError("independent ranges require publisher authentication without a production digest")
 
@@ -425,7 +446,7 @@ def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None,
                     or source_io._checkpoint_identity(path) != identity):
                 raise ValueError("staged source identity changed")
 
-        def read_exact(offset, count, limit):
+        def read_exact(offset, count, limit, selection=None):
             if not 0 <= offset <= size or not 0 < count <= min(limit, size - offset):
                 raise ValueError("staged source read exceeds bounded range")
             check_identity()
@@ -433,9 +454,11 @@ def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None,
             if len(raw) != count:
                 raise ValueError("staged source short read")
             check_identity()
-            if digest is not None:
-                digest.update(struct.pack("<QQ", offset, count))
-                digest.update(raw)
+            for transcript in (digest if selection != "value" else None,
+                               kv_digest if selection != "query" else None):
+                if transcript is not None:
+                    transcript.update(struct.pack("<QQ", offset, count))
+                    transcript.update(raw)
             return raw
 
         def read_metadata(_name, _entry, offset, count):
@@ -466,9 +489,9 @@ def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None,
         if any(spec[2] != "BF16" for spec in specs.values()):
             raise ValueError("staged source requires BF16 tensors")
 
-        def read_tensor(offset, count):
+        def read_tensor(offset, count, selection=None):
             nonlocal tensor_bytes, largest_tensor_read
-            raw = read_exact(offset, count, STAGED_WEIGHT_ROWS * WIDTH * bf16.itemsize)
+            raw = read_exact(offset, count, STAGED_WEIGHT_ROWS * WIDTH * bf16.itemsize, selection)
             tensor_bytes += count
             largest_tensor_read = max(largest_tensor_read, count)
             return raw
@@ -482,13 +505,13 @@ def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None,
                 "file_cache_measured": False,
             }
 
-        def stage_rows(key, output, first, stop):
+        def stage_rows(key, output, first, stop, selection=None):
             _, shape, _, offset, extent = specs[key]
             row_bytes = (shape[1] if len(shape) == 2 else shape[0]) * bf16.itemsize
             count = (stop - first) * row_bytes
             if first < 0 or first * row_bytes + count > extent:
                 raise ValueError("staged slice exceeds tensor range")
-            raw = read_tensor(offset + first * row_bytes, count)
+            raw = read_tensor(offset + first * row_bytes, count, selection)
             output[...] = np.frombuffer(raw, dtype=bf16).reshape(output.shape)
 
         inputs = np.empty((len(TOKENS), WIDTH), dtype=np.float32)
@@ -496,20 +519,20 @@ def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None,
         for index, token in enumerate(TOKENS):
             stage_rows(STAGED_EMBEDDING, inputs[index], token, token + 1)
         stage_rows(STAGED_NORM, norm, 0, 1)
-        def projection(weight_name, bias_name, channels):
+        def projection(weight_name, bias_name, channels, selection=None):
             weights = np.empty((channels, WIDTH), dtype=np.float32)
             biases = np.empty(channels, dtype=np.float32)
             for first in range(0, channels, STAGED_WEIGHT_ROWS):
                 stop = min(first + STAGED_WEIGHT_ROWS, channels)
-                stage_rows(weight_name, weights[first:stop], first, stop)
-            stage_rows(bias_name, biases, 0, 1)
+                stage_rows(weight_name, weights[first:stop], first, stop, selection)
+            stage_rows(bias_name, biases, 0, 1, selection)
             return weights, biases
 
         arrays = (inputs, norm, *projection(STAGED_WEIGHT, STAGED_BIAS, CHANNELS))
         if include_query:
-            arrays += projection(STAGED_QUERY_WEIGHT, STAGED_QUERY_BIAS, WIDTH)
+            arrays += projection(STAGED_QUERY_WEIGHT, STAGED_QUERY_BIAS, WIDTH, "query" if kv_digest else None)
         if include_value:
-            arrays += projection(STAGED_VALUE_WEIGHT, STAGED_VALUE_BIAS, CHANNELS)
+            arrays += projection(STAGED_VALUE_WEIGHT, STAGED_VALUE_BIAS, CHANNELS, "value" if kv_digest else None)
         check_identity()
     finally:
         os.close(fd)

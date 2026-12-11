@@ -278,6 +278,40 @@ class RadixKVPlan:
         return _radix_floor_slots(row for pair in zip(self.keys, self.values, strict=True) for row in pair)
 
 
+@dataclass(frozen=True)
+class RadixKVQueryPlan:
+    """Score-only composition sharing one K schedule, owner and exact admission."""
+
+    kv: RadixKVPlan
+    query: WideQueryPlan
+
+    def __post_init__(self):
+        if (type(self.kv) is not RadixKVPlan or type(self.query) is not WideQueryPlan
+                or self.query.keys != self.kv.keys):
+            raise ValueError("radix Q and projected KV must bind the same K schedule")
+
+    @property
+    def projection(self):
+        return self.query.projection
+
+    @property
+    def score_shape(self):
+        return (1, _QUERY_HEADS, 1, self.query.generation, key.DIM)
+
+    def operation(self):
+        return sha256(b"generated.bfv.radix255-kv-query.v1\0" + self.kv.operation()
+                      + self.query.operation()).digest()
+
+    def score_operation(self):
+        return f"{self.operation().hex()}.raw_qk"
+
+    def exact_slots(self):
+        return (*self.kv.exact_slots(), *_radix_floor_slots((self.projection,)))
+
+    def scale_fingerprint(self):
+        return sha256(b"".join(row.operation() for row in self.kv.keys) + self.operation()).hexdigest()
+
+
 def _check_query_residues(residues):
     if (type(residues) is not np.ndarray or residues.shape != (1, _QUERY_HEADS * key.DIM)
             or residues.dtype != key.linear.SHARE_DTYPE or np.any(residues >= key.MODULUS)):
@@ -364,7 +398,7 @@ async def _lift_residues(binding, operation, lanes, role, residues, lift_lane):
 class NativeKeyCache:
     """Generated-only role-local centered lift and shared KV append."""
 
-    def __init__(self, compute, bindings, *, query=None, resident=None, projected_kv=None):
+    def __init__(self, compute, bindings, *, query=None, resident=None, projected_kv=None, composition=None):
         self._bindings = tuple(bindings)
         schedule = tuple((binding.phase, binding.position) for binding in self._bindings)
         raw = bool(self._bindings) and self._bindings[0].wire_kind != _KIND
@@ -378,13 +412,18 @@ class NativeKeyCache:
         from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection
 
         radix = type(self._bindings[0]) is RadixProjection
+        if composition is not None:
+            if (type(composition) is not RadixKVQueryPlan or not radix or resident is not None
+                    or query is not None or projected_kv is not None):
+                raise ValueError("invalid composed radix KV/Q owner")
+            projected_kv = composition.kv
         if projected_kv is not None and (type(projected_kv) is not RadixKVPlan
                 or projected_kv.keys != self._bindings or query is not None or raw_decode):
             raise ValueError("generated projected KV commitment differs")
-        exact = projected_kv if projected_kv is not None else query
+        exact = composition or projected_kv or query
         if (radix and (exact is None or compute.truncation_method != "exact"
-                       or compute.preprocessing.exact_admission is None
-                       or compute.preprocessing.exact_admission.slots != exact.exact_slots())):
+                        or compute.preprocessing.exact_admission is None
+                        or compute.preprocessing.exact_admission.slots != exact.exact_slots())):
             raise ValueError("radix join requires its peer-bound exact floor schedule")
         if (resident is not None) != raw_decode:
             raise ValueError("only a standalone wide decode requires a resident KV prefix")
@@ -396,6 +435,13 @@ class NativeKeyCache:
             operations += query.operation()
         if projected_kv is not None:
             operations += projected_kv.operation()
+        scale_fingerprint = sha256(operations).hexdigest()
+        if composition is not None:
+            scale_fingerprint = composition.scale_fingerprint()
+            admission = compute.preprocessing.exact_admission
+            if (commitment.schedule_digest != admission.schedule_digest
+                    or commitment.graph_fingerprint != admission.graph_digest):
+                raise ValueError("composed radix KV/Q exact admission digest differs")
         if (
             any(
                 binding.plan.hex() != commitment.model_fingerprint
@@ -403,7 +449,7 @@ class NativeKeyCache:
                 or binding.request.hex() != commitment.graph_fingerprint
                 for binding in self._bindings
             )
-            or commitment.scale_fingerprint != sha256(operations).hexdigest()
+            or commitment.scale_fingerprint != scale_fingerprint
         ):
             raise ValueError("generated KV peer commitment differs")
         self._compute = compute
@@ -412,7 +458,8 @@ class NativeKeyCache:
         self._radix_dot = None
         self._busy = False
         self._retired = False
-        self._query = query
+        self._query = composition or query
+        self._composition = composition
         self._query_spent = False
         self._projected_kv = projected_kv
         self._pending_key = None
@@ -519,7 +566,7 @@ class NativeKeyCache:
             if self._next >= len(rows) or binding != rows[self._next]:
                 raise ValueError("generated projected KV cohort differs")
             local = await self._consume_radix(binding, frame, digits, take_endpoint, client_bias,
-                                              join=plan.operation())
+                                              join=(self._composition or plan).operation())
             if local is not None:
                 if self._pending_key is None:
                     self._pending_key = local
@@ -546,7 +593,8 @@ class NativeKeyCache:
         frame = None
         if (phase, position) == (binding.phase, binding.position):
             try:
-                frame = radix_frame(binding, self._cache.party, product.digits, residues, join=plan.operation())
+                frame = radix_frame(binding, self._cache.party, product.digits, residues,
+                                    join=(self._composition or plan).operation())
             except ValueError:
                 # Route malformed replies through the common abort/retirement path.
                 pass
@@ -619,18 +667,27 @@ class NativeKeyCache:
         self._busy = True
         peer = self._compute.peer
         try:
-            if (self._query_spent or binding is None or binding != self._query
-                    or binding.generation != self._next or type(role) is not int or role != self._cache.party):
+            generation = binding.query.generation if type(binding) is RadixKVQueryPlan else getattr(
+                binding, "generation", None)
+            if (self._query_spent or binding is None or binding != self._query or self._pending_key is not None
+                    or generation != self._next or type(role) is not int or role != self._cache.party):
                 raise ValueError("generated Q binding or resident generation differs")
             from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection
 
-            wide = isinstance(binding, WideQueryPlan)
+            wide = isinstance(binding, (WideQueryPlan, RadixKVQueryPlan))
             operation = binding.operation()
             if wide and type(binding.projection) is RadixProjection:
                 query = await self._consume_radix(binding.projection, residues, digits, take_endpoint,
                                                   client_bias, join=operation)
                 if query is None:
                     return None
+                if self._composition is not None:
+                    keys, values = self._cache.tensors()
+                    shape = (1, key.HEADS, generation, key.DIM)
+                    if (keys.shape != shape or values.shape != shape or keys.scale != binding.kv.keys[0].floor_scale
+                            or values.scale != binding.kv.values[0].floor_scale
+                            or query.scale != binding.projection.floor_scale):
+                        raise ValueError("composed radix KV/Q resident geometry or floor unit differs")
                 self._query_spent = True
                 if await peer.exchange("centered_lift.q_ready", operation.hex(), b"") != b"":
                     raise ValueError("invalid generated Q readiness frame")
@@ -667,6 +724,7 @@ class NativeKeyCache:
                 return await self._score_resident(query, operation=binding.score_operation())
             return await self._raw_qk(query, binding.aligned_heads(), operation=binding.score_operation())
         except BaseException:
+            self._pending_key = None
             self._clear_radix()
             self._retired = True
             peer.state.abort("generated Q join failed")
