@@ -3,8 +3,12 @@
 use super::*;
 use crate::masked_wire_reference::{
     self as native,
-    public_projection::{sigma_down, Release, TiledProjection},
+    public_projection::{
+        residual_floor::row_energy::retained::{join_completed_rows, Position},
+        sigma_down, Release, TiledProjection,
+    },
 };
+use std::{cell::Cell, rc::Rc};
 
 pub(in crate::masked_wire_reference) struct Inputs<C: AllocationContext> {
     pub masks: [DealerMaskFor<C, Ring>; 2],
@@ -17,8 +21,44 @@ pub(in crate::masked_wire_reference) struct Pin {
 
 pub(in crate::masked_wire_reference) struct Completed<C: AllocationContext> {
     // Backings retire before the overlap reservation.
-    pub rows: [Release; 3],
+    rows: [Release; 3],
+    _sample: RefundSample<C>,
     _lease: LeaseFor<C>,
+}
+
+type Sample = Rc<Cell<Option<usize>>>;
+
+struct RefundSample<C: AllocationContext>(Option<(C, Sample)>);
+
+impl<C: AllocationContext> Drop for RefundSample<C> {
+    fn drop(&mut self) {
+        if let Some((context, sample)) = &self.0 {
+            sample.set(Some(context.budget().used_bytes()));
+        }
+    }
+}
+
+impl<C: AllocationContext> Completed<C> {
+    pub(in crate::masked_wire_reference) fn rows(&self) -> &[Release; 3] {
+        &self.rows
+    }
+
+    pub(in crate::masked_wire_reference) fn join_residual(
+        mut self,
+        position: Position,
+        binding: [u8; 32],
+        residuals: [&Release; 3],
+    ) -> Result<Self, native::Error> {
+        join_completed_rows(position, binding, &mut self.rows, residuals)?;
+        Ok(self)
+    }
+
+    /// Observe the budget after all backing destructors and before lease drop.
+    pub(in crate::masked_wire_reference) fn sample_before_refund(&mut self) -> Sample {
+        let sample = Rc::new(Cell::new(None));
+        self._sample.0 = Some((self._lease.budget.share(), Rc::clone(&sample)));
+        sample
+    }
 }
 
 fn projection_error(error: native::Error) -> Error {
@@ -125,6 +165,7 @@ impl Pin {
         .map_err(projection_error)?;
         Ok(Completed {
             rows,
+            _sample: RefundSample(None),
             _lease: lease,
         })
     }

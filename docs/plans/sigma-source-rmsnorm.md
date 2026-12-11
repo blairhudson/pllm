@@ -484,3 +484,16 @@ RUST_MIN_STACK=8388608 cargo +1.85.1 test --locked --offline -j1 \
   masked_wire_reference::public_projection::residual_floor::row_energy::retained::owned::tiled::tests::generated_typed_down_joins_original_q24_and_burns_on_refusal \
   -- --exact --test-threads=1
 ```
+
+Completed down rows stay private to their overlap reservation. The consuming
+join updates the rows in place and returns the same owner; diagnostics borrow
+its rows. The ownership regression samples the ledger after all three backing
+destructors and before the overlap refund, then checks the original baseline
+after drop:
+
+```sh
+RUST_MIN_STACK=8388608 cargo +1.85.1 test --locked --offline -j1 \
+  -p pllm-garble --lib \
+  masked_wire_reference::public_projection::residual_floor::row_energy::retained::owned::tiled::tests::generated_typed_down_drops_backings_before_overlap_refund \
+  -- --exact --test-threads=1
+```

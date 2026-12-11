@@ -4,6 +4,7 @@ use crate::masked_wire_reference::typed::{
     approved_implementation, causal_softmax_bootstrap_bytes, causal_softmax_from_reserved,
     causal_softmax_resources,
     public_projection_residual::{generated_tiled_o_digest, generated_tiled_projection_residual},
+    rmsnorm_down,
     rmsnorm_range_inputs::issuance_count,
     BoundRange, CausalSoftmaxSpec, CausalSoftmaxStepFor, CausalSoftmaxWorkLimit, CommonMaskedFor,
     DealerMaskFor, GeneratedAttentionValuesInputPin, GeneratedPinnedAttentionValuesMask,
@@ -26,8 +27,47 @@ type C = OwnedBudgetContext;
 
 #[test]
 fn generated_typed_down_joins_original_q24_and_burns_on_refusal() {
-    use crate::masked_wire_reference::typed::rmsnorm_down;
+    generated_typed_down(
+        &[
+            "none",
+            "producer",
+            "source",
+            "row",
+            "reissue",
+            "weights",
+            "last-frame",
+        ],
+        |joined, _, _| {
+            let [mask_row, left, right] = joined.rows();
+            for row in [left, right] {
+                assert_eq!((row.binding, row.nonce), (mask_row.binding, mask_row.nonce));
+                let q24 = signed(row.masks[1].wrapping_sub(mask_row.masks[1]) & mask(N), N);
+                assert_eq!(q24, -8074);
+                assert_eq!(q24 >> SHIFT, -2);
+                assert_eq!((((-8073i64 >> SHIFT) << SHIFT) - 1) >> SHIFT, -3);
+            }
+        },
+    );
+}
 
+#[test]
+fn generated_typed_down_drops_backings_before_overlap_refund() {
+    generated_typed_down(&["none"], |mut joined, budget, baseline| {
+        let charged = budget.budget().used_bytes();
+        assert!(charged > baseline);
+        let sample = joined.sample_before_refund();
+        assert!(joined.rows().iter().all(|row| row.masks.len() == WIDTH));
+        assert_eq!(sample.get(), None);
+        drop(joined);
+        assert_eq!(sample.get(), Some(charged));
+        assert_eq!(budget.budget().used_bytes(), baseline);
+    });
+}
+
+fn generated_typed_down(
+    faults: &[&str],
+    inspect: impl Fn(rmsnorm_down::Completed<C>, &OwnedBudget, usize),
+) {
     let first = position();
     let second = Position {
         operation: [71; 32],
@@ -96,15 +136,7 @@ fn generated_typed_down_joins_original_q24_and_burns_on_refusal() {
     let typed = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
     let origin = typed.budget().used_bytes();
     let budgets = budgets();
-    for fault in [
-        "none",
-        "producer",
-        "source",
-        "row",
-        "reissue",
-        "weights",
-        "last-frame",
-    ] {
+    for &fault in faults {
         let (mut dealer, o, skip, [s0, s1]) =
             skip_roots(first, source, &typed, &weights, &skip_words);
         let mut original = Some(roots(&mut dealer, edges));
@@ -166,19 +198,6 @@ fn generated_typed_down_joins_original_q24_and_burns_on_refusal() {
             &runtime_weights,
             fault == "last-frame",
         );
-        if fault == "none" {
-            let joined = actual.unwrap();
-            let [mask_row, left, right] = &joined.rows;
-            for row in [left, right] {
-                assert_eq!((row.binding, row.nonce), (mask_row.binding, mask_row.nonce));
-                let q24 = signed(row.masks[1].wrapping_sub(mask_row.masks[1]) & mask(N), N);
-                assert_eq!(q24, -8074);
-                assert_eq!(q24 >> SHIFT, -2);
-                assert_eq!((((-8073i64 >> SHIFT) << SHIFT) - 1) >> SHIFT, -3);
-            }
-        } else {
-            assert!(matches!(actual, Err(Error::Context)), "{fault}");
-        }
         let retry = roots(&mut dealer, edges);
         assert!(matches!(
             request.join_down(&dealer, retry, &down, false),
@@ -189,6 +208,11 @@ fn generated_typed_down_joins_original_q24_and_burns_on_refusal() {
             "{fault}"
         );
         drop(dealer);
+        if fault == "none" {
+            inspect(actual.unwrap(), &typed, origin);
+        } else {
+            assert!(matches!(actual, Err(Error::Context)), "{fault}");
+        }
         assert_eq!(typed.budget().used_bytes(), origin, "{fault}");
     }
 }

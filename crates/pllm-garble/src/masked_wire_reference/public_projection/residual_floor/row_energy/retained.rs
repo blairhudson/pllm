@@ -12,6 +12,8 @@ mod owned;
 mod producer_range;
 mod row_sum;
 mod source_producer;
+#[cfg(test)]
+pub(in crate::masked_wire_reference) use row_sum::join_completed_rows;
 pub(crate) use producer_range::checked_dot_range;
 pub use producer_range::checked_projection_residual_range;
 pub use source_producer::{SourceProducer, SourceProducerPin};

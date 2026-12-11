@@ -213,7 +213,6 @@ impl<'b> CompletedRequest<'b> {
         weights: &[u64; WIDTH],
         fail_last_receipt: bool,
     ) -> Result<rmsnorm_down::Completed<C>, Error> {
-        use super::super::super::row_sum::join_in_place;
         let mut ready = self.0.take().ok_or(Error::Consumed)?;
         let Down {
             second,
@@ -230,7 +229,7 @@ impl<'b> CompletedRequest<'b> {
             operation: range.down_predecessor,
             first_tensor_index: second.first_tensor_index,
         };
-        let mut down = pin
+        let down = pin
             .evaluate(
                 dealer,
                 context,
@@ -240,10 +239,11 @@ impl<'b> CompletedRequest<'b> {
                 fail_last_receipt,
             )
             .map_err(arithmetic_error)?;
-        for (projection, (_, _, residual)) in down.rows.iter_mut().zip(ready.rows()) {
-            join_in_place(second, ready.identity, projection, residual)?;
-        }
-        Ok(down)
+        down.join_residual(
+            second,
+            ready.identity,
+            ready.rows().each_ref().map(|(_, _, row)| row),
+        )
     }
 
     /// Test witness only. A real continuation must receive authenticated down

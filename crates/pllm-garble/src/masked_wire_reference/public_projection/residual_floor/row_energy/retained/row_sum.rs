@@ -13,7 +13,20 @@ pub(super) fn join(
     Ok((wire, projection))
 }
 
-pub(super) fn join_in_place(
+#[cfg(test)]
+pub(in crate::masked_wire_reference) fn join_completed_rows(
+    position: Position,
+    binding: [u8; 32],
+    projections: &mut [Release; 3],
+    residuals: [&Release; 3],
+) -> Result<(), Error> {
+    for (projection, residual) in projections.iter_mut().zip(residuals) {
+        join_in_place(position, binding, projection, residual)?;
+    }
+    Ok(())
+}
+
+fn join_in_place(
     position: Position,
     binding: [u8; 32],
     projection: &mut Release,
