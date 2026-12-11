@@ -734,14 +734,14 @@ def test_approved_context_unwinds_without_open_or_publication(fault, monkeypatch
     assert not output.exists() and not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("fault", [None, "pre-read", "pins", "range", "quote", "terminal", "cleanup", "late-swap"])
+@pytest.mark.parametrize("fault", [None, "pre-read", "pins", "range", "quote", "terminal", "cleanup"])
 def test_pinned_context_cpu_admission_control(fault, monkeypatch, tmp_path, admitted_darwin):
     from examples.benchmarks import qwen_bumblebee_context_admission as admission
     from examples.benchmarks import qwen_bumblebee_generated_context as generated
     from pllm.runtime import host_swap
     from pllm.runtime.benchmark_resources import ResourcePolicyViolation
 
-    cache, output = tmp_path / "unopened-cache", tmp_path / "accepted/admission.json"
+    cache, output = tmp_path / "unopened-cache", tmp_path / "admission.json"
     snapshot = host_swap.host_snapshot()
     reads = []
     quote = admission._check_quote
@@ -772,14 +772,9 @@ def test_pinned_context_cpu_admission_control(fault, monkeypatch, tmp_path, admi
 
     def cleanup(path, *args, **kwargs):
         if fault == "cleanup" and Path(path).name.startswith(".admission.json-"):
-            assert (Path(path).parent / "admission.json").is_file() and not output.exists()
+            assert output.is_file()
             raise OSError("injected staging cleanup refusal")
         return rmtree(path, *args, **kwargs)
-
-    def worker(report):
-        admission._stage_report(cache, report)
-        if fault == "late-swap":
-            snapshot["swap_used_bytes"] += snapshot["page_bytes"]
 
     if fault == "pre-read":
         target = admission.LAUNCH_BYTES - 1
@@ -804,21 +799,19 @@ def test_pinned_context_cpu_admission_control(fault, monkeypatch, tmp_path, admi
             "quote": (ValueError, "reviewed costs"),
             "terminal": (ResourcePolicyViolation, "swap growth"),
             "cleanup": (OSError, "staging cleanup refusal"),
-            "late-swap": (ValueError, "publication telemetry veto"),
         }
         error, message = expected[fault]
         with pytest.raises(error, match=message):
-            admission.publish(tmp_path, worker)
-        assert not list(tmp_path.iterdir())
+            admission._stage_report(cache, output)
+        assert output.exists() == (fault == "cleanup")
     else:
-        admission.publish(tmp_path, worker)
+        admission._stage_report(cache, output)
         report = json.loads(output.read_text())
         assert report["complete"] and report["approval_retired"] and report["replay_refused"]
         assert len(report["context_sha256"]) == 64
         assert report["pre_read_quote"]["launch_available_bytes"] == admission.LAUNCH_BYTES
         assert report["exact_quote"]["source_backing_bytes"] == key.CHECKPOINT_BYTES
-        assert list(tmp_path.iterdir()) == [output.parent]
-        assert list(output.parent.iterdir()) == [output]
+        assert list(tmp_path.iterdir()) == [output]
     assert reads == ([] if fault == "pre-read" else [cache])
 
 
@@ -830,23 +823,25 @@ def test_pinned_context_cpu_timeout_retires_only_owned_staging(
     owned = []
     children = []
     prior = tmp_path / "accepted/admission.json"
-    popen = subprocess.Popen
+    launch = admission.ExecutionResourceScope.launch
 
-    def track_child(*args, **kwargs):
-        child = popen(*args, **kwargs)
+    def track_child(resources, *args, **kwargs):
+        child = launch(resources, *args, **kwargs)
         children.append(child)
         return child
 
-    monkeypatch.setattr(subprocess, "Popen", track_child)
+    monkeypatch.setattr(admission.ExecutionResourceScope, "launch", track_child)
 
-    def worker(report):
+    def worker(report, resources):
         owned.append(report.parent)
         report.write_text("private incomplete result")
         (report.parent / ".admission.json-unfinished").mkdir()
         # An unrelated writer committed while our worker was running.
         prior.parent.mkdir()
         prior.write_bytes(b"prior report")
-        admission.run_timed([sys.executable, "-I", "-S", "-c", "import signal; signal.pause()"], timeout=0.25)
+        admission.run_timed(resources, [sys.executable, "-I", "-S", "-c",
+            "import signal, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); sys.stdin.read(); signal.pause()"],
+            timeout=0.5)
 
     if cleanup_fails:
         def refuse(path):
@@ -876,8 +871,8 @@ def test_pinned_context_cpu_publication_does_not_replace_late_destination(tmp_pa
     accepted = tmp_path / "accepted"
     inodes = []
 
-    def worker(report):
-        report.write_text("unpublished result")
+    def worker(report, resources):
+        report.write_text("{}")
         accepted.mkdir()
         inodes.append(accepted.stat().st_ino)
 
@@ -885,6 +880,98 @@ def test_pinned_context_cpu_publication_does_not_replace_late_destination(tmp_pa
         admission.publish(tmp_path, worker)
     assert accepted.stat().st_ino == inodes[0]
     assert list(tmp_path.iterdir()) == [accepted] and not list(accepted.iterdir())
+
+
+@pytest.mark.parametrize("fault", [None, "descendant", "combined", "late-rss", "late-swap", "missing-rss", "cleanup"])
+def test_pinned_context_cpu_packet_resources(fault, monkeypatch, tmp_path, admitted_darwin):
+    from types import SimpleNamespace
+    import psutil
+    from examples.benchmarks import qwen_bumblebee_context_admission as admission
+    from pllm.runtime import benchmark_resources, host_swap
+    from pllm.runtime.benchmark_resources import ResourcePolicyViolation
+
+    snapshot = host_swap.host_snapshot()
+    memory_info = psutil.Process.memory_info
+    controller = os.getpid()
+    sampled = set()
+    terminal = False
+    ack = tmp_path / "descendant-sampled"
+
+    if fault == "missing-rss":
+        # Uncertain discovery intentionally quarantines the process-wide scope.
+        # Isolate that test-only state so later independent cases can run.
+        assert benchmark_resources._CONTROLLED_ENTRY is None
+        monkeypatch.setattr(benchmark_resources, "_CONTROLLED_ENTRY", None)
+
+    def rss(process):
+        sampled.add(process.pid)
+        if fault == "missing-rss" and process.pid != controller:
+            raise psutil.AccessDenied(process.pid)
+        if fault == "combined":
+            return SimpleNamespace(rss=5 << 30)
+        if fault == "descendant":
+            return SimpleNamespace(rss=1 << 30)
+        if terminal and fault == "late-rss":
+            return SimpleNamespace(rss=(8 << 30) + 1)
+        return memory_info(process)
+
+    observe = admission.ExecutionResourceScope.observe
+
+    def sample(resources, **kwargs):
+        nonlocal terminal
+        if resources.finished:
+            terminal = True
+            if fault == "late-swap":
+                snapshot["swap_used_bytes"] += snapshot["page_bytes"]
+        result = observe(resources, **kwargs)
+        if fault == "descendant" and resources.peak_rss == 3 << 30:
+            ack.touch()
+        return result
+
+    monkeypatch.setattr(psutil.Process, "memory_info", rss)
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: snapshot.copy())
+    monkeypatch.setattr(admission.ExecutionResourceScope, "observe", sample)
+
+    def worker(report, resources):
+        code = "import pathlib, sys; sys.stdin.read(); pathlib.Path(sys.argv[1]).write_text('{}')"
+        if fault == "descendant":
+            code += """
+import subprocess, time
+child = subprocess.Popen([sys.executable, "-I", "-S", "-c", "import signal; signal.pause()"])
+try:
+    while not pathlib.Path(sys.argv[2]).exists():
+        time.sleep(0.01)
+finally:
+    child.terminate()
+    child.wait()
+"""
+        admission.run_timed(resources, [sys.executable, "-I", "-S", "-c", code, str(report), str(ack)],
+                            timeout=5)
+        if fault == "cleanup":
+            raise OSError("injected worker staging cleanup failure")
+
+    if fault in (None, "descendant"):
+        admission.publish(tmp_path, worker)
+        report = json.loads((tmp_path / "accepted/admission.json").read_text())
+        assert 0 < report["packet_sampled_peak_aggregate_rss_bytes"] <= 8 << 30
+        if fault == "descendant":
+            assert report["packet_sampled_peak_aggregate_rss_bytes"] == 3 << 30
+    else:
+        match = {"combined": "launch failed", "late-rss": "aggregate", "late-swap": "observation failed",
+                 "missing-rss": "launch failed", "cleanup": "staging cleanup failure"}[fault]
+        with pytest.raises(OSError if fault == "cleanup" else ResourcePolicyViolation, match=match) as error:
+            admission.publish(tmp_path, worker)
+        if fault == "combined":
+            assert "aggregate" in str(error.value.__cause__)
+        if fault == "late-swap":
+            assert "swap growth" in str(error.value.__cause__)
+        if fault == "missing-rss":
+            child, = sampled - {controller}
+            with pytest.raises(ChildProcessError):
+                os.waitpid(child, os.WNOHANG)
+        assert not list(tmp_path.iterdir())
+    assert controller in sampled and len(sampled) == (3 if fault == "descendant" else 2)
+    assert terminal == (fault in (None, "descendant", "late-rss", "late-swap"))
 
 
 @pytest.mark.he

@@ -1,6 +1,7 @@
 """CPU-only pinned range and resource admission; no context execution."""
 
 import ctypes
+import json
 import os
 from pathlib import Path
 import secrets
@@ -11,10 +12,11 @@ from tempfile import mkdtemp
 
 from examples.benchmarks import qwen_bumblebee_generated_context as generated
 from examples.benchmarks import qwen_bumblebee_resident_qk as resident
-from pllm.runtime import host_swap
+from pllm.runtime.benchmark_resources import ExecutionResourceScope
 
 
 LAUNCH_BYTES = 4_819_638_888
+AGGREGATE_RSS_BYTES = 8 << 30
 PINS = (
     "18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45",
     "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe",
@@ -97,20 +99,33 @@ def _stage_report(cache_root, output):
     ))
 
 
-def _publish_exclusive(stage, accepted, baseline):
+def _prepare_publication(stage, accepted, resources):
     # Darwin RENAME_EXCL refuses even an existing empty directory.
     rename = ctypes.CDLL(None, use_errno=True).renamex_np
     rename.argtypes = ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint
     rename.restype = ctypes.c_int
     source, destination = os.fsencode(stage), os.fsencode(accepted)
-    end = host_swap.host_snapshot()
-    host_swap.validate_counter_identity(end, baseline)
-    if (end["pressure"] != "normal" or end["available_estimate_bytes"] < generated.CONTEXT_RESERVE_BYTES
-            or any(end[key] != baseline[key] for key in ("swap_used_bytes", "swapout_pages"))):
-        raise ValueError("CPU admission publication telemetry veto")
-    if rename(source, destination, 0x00000004) != 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error), accepted)
+    report = stage / "admission.json"
+    with report.open("r+b", buffering=0) as stream:
+        document = json.load(stream)
+        document["packet_sampled_peak_aggregate_rss_bytes"] = "@packet-rss@"
+        encoded = resources._action(resources._scopefull.records["result"],
+            lambda: (json.dumps(document, sort_keys=True) + "\n").encode())
+        marker = b'"@packet-rss@"'
+        offset = encoded.index(marker)
+        if encoded.count(marker) != 1 or stream.seek(0) != 0 or stream.write(encoded) != len(encoded):
+            raise OSError("CPU admission report staging failed")
+        stream.truncate()
+        stream.seek(offset)
+        resources.finish()
+        # Monitor is joined, and owned process retirement and private
+        # cleanup have completed. Retain the maximum from this last sample too.
+        resources.observe()
+        peak = f"{resources.peak_rss:{len(marker)}d}".encode()
+        if stream.write(peak) != len(marker):
+            raise OSError("CPU admission RSS report staging failed")
+    resources._success_handoff()
+    return rename, source, destination
 
 
 def publish(run_dir, worker):
@@ -118,23 +133,47 @@ def publish(run_dir, worker):
     accepted = run_dir / "accepted"
     if accepted.exists() or accepted.is_symlink():
         raise FileExistsError(accepted)
-    baseline = host_swap.validate_observation(host_swap.host_snapshot())
-    stage = Path(mkdtemp(prefix=".private.", dir=run_dir))
+    policy = generated.approval_policy(pinned=True)
+    if policy.aggregate_rss_bytes != AGGREGATE_RSS_BYTES:
+        raise ValueError("CPU admission aggregate RSS policy changed")
+    resources = ExecutionResourceScope(policy)
+    entry = resources._scopefull
+    stage = None
+    released = False
     try:
+        resources.start()
+        stage = Path(mkdtemp(prefix=".private.", dir=run_dir))
         report = stage / "admission.json"
-        worker(report)
+        worker(report, resources)
+        resources.begin_terminal()
+        entry.run(entry.records["retire"])
         if set(stage.iterdir()) != {report} or not stat.S_ISREG(report.lstat().st_mode):
             raise ValueError("CPU admission staging did not retire cleanly")
-        _publish_exclusive(stage, accepted, baseline)
-    except BaseException:
+        rename, source, destination = _prepare_publication(stage, accepted, resources)
+        released = True
+        if rename(source, destination, 0x00000004) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), accepted)
+    except BaseException as error:
+        # Retire the writer before removing its staging, keeping the packet
+        # monitor alive through cleanup. Retry neither a wait nor a signal.
+        if not released:
+            entry.root(error, "cpu_admission")
+            for name in ("terminal_budget", "retire"):
+                entry.attempt(entry.records[name])
         try:
-            shutil.rmtree(stage)
+            if stage is not None:
+                shutil.rmtree(stage)
         except OSError as cleanup:
             raise RuntimeError(f"CPU admission staging cleanup failed: {stage}") from cleanup
+        finally:
+            if not released:
+                entry.fail(error)
         raise
 
 
-def run_timed(command, timeout=600):
-    # subprocess.run kills and reaps the direct CPU worker on timeout before
-    # propagating TimeoutExpired to the staging owner.
-    subprocess.run(command, check=True, timeout=timeout)
+def run_timed(resources, command, timeout=600):
+    process = resources.launch(subprocess.Popen, command, stdin=subprocess.PIPE)
+    resources.communicate(process, b"1", timeout=timeout)
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command)
