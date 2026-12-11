@@ -1270,3 +1270,114 @@ earlier authentic issuance, and lose the second receipt after both imports.
 Assert the expected importer/receipt/authorization counts, no re-entry or
 start, and destruction-before-refund with exact charge tracking. This proof
 would qualify custody and binding only; protected integration remains held.
+
+#### Frozen generated-lane review packet
+
+The test-only definitions are in
+`crates/pllm-garble/src/masked_wire_reference/transport/sigma_successor_review.rs`.
+They freeze the layout, quote and fault expectations; no issuer or delivery
+hook is wired. The profile is one lane, `Unfused`, `Full`, with the existing
+two 896-input dots. Counts below are proposed assertions, not run results.
+
+**Wire and state.** After both `DELIVERED` records, reserve dealer overlap,
+draw fresh independent gate/up ring40 roots once, and derive the correction
+and both role packets from that one native issuance. Send on the original
+private authenticated `ControlLink` endpoints, in role order: offer, exact
+body, then receive that role's `IMPORTED`. No control-link replacement,
+public digest, or peer forwarding. All I/O uses the original deadline.
+
+| Offer (`PLLMSO01`) offsets | Field |
+| --- | --- |
+| `0..8` | kind/version |
+| `8` | endpoint role (0 or 1) |
+| `9..41` | role-specific admission digest |
+| `41..73` | actual native issuer nonce |
+| `73..77`, `77..81` | correction and key lengths, `u32` LE, exactly 16 and 722 |
+| `81..113` | SHA-256 commitment to header prefix and exact body |
+
+Use distinct NUL-terminated SHA-256 domains
+`pllm.sigma.generated.native-admission.v1`,
+`pllm.sigma.generated.native-payload.v1`,
+`pllm.sigma.generated.native-imported.v1`, and
+`pllm.sigma.generated.native-marker.v1`. Admission hashes, in order:
+existing acknowledged pair binding (including request/position, source,
+predecessor issuance, ordered descriptors and certificate), native context
+(`plan`, `session`, `operation`, `first_tensor_index` as `u64` LE), one-byte
+Unfused tag `0`, one-byte Full tag `0`, lane count as `u16` LE, and role byte.
+Each evaluator compares against independently scheduled pins. The private
+113-byte offer is the issuer's commitment on that role's authenticated
+endpoint. Payload commitment hashes offer bytes `0..81`, then two canonical
+ring40 words (gate then up, each `u64` LE with high bits zero), then the
+722-byte `PLLMMK01` packet. Refuse lengths before allocation; read exactly
+738 body bytes. Spend the locally scheduled slot and reserve its quote
+before reading the offer. Compare accepted offer, payload commitment, live
+deadline and packet header (including its nonce at `40..72`) before import.
+No importing on a partial read. A replay or re-entry cannot spend again.
+
+`IMPORTED` uses the existing 41-byte exact control format: kind `PLLMSI01`,
+role, then SHA-256 over the imported domain and that role's full offer.
+Send only after native import succeeds and the original pair and imported
+owner are both charged in staging. The dealer validates each receipt on its
+pinned endpoint and records distinct role bits. The sole marker is a
+`PLLMSX01` frame to role 0 with a digest over the marker domain and role 0's
+full offer; issue it only after both role bits and final deadline check.
+Do not include role 1's private commitment in that marker. Role 1 waits
+for endpoint retirement. Neither side calls `Party::start` or publishes an
+output. This marker tests the dealer's authorization transition, not
+bilateral start or distributed commit.
+
+**Incremental peak and leases (logical bytes).** The unfused profile has
+5,162 encoded key bits (646 body bytes) per party and a 76-byte native
+header. Use the existing *combined* one-lane native allocation estimate
+of 156,416 bytes conservatively at each principal, without halving it.
+It covers native issuance/client/state or decode/import overlap for this
+quote, subject to reviewing actual capacities and transient allocations.
+Add the following full increments to each principal's existing live
+`PairPermit`/predecessor ledger; the 3,584-byte packed coefficient charge
+stays once per principal.
+
+| Charged component | Dealer | Each evaluator |
+| --- | ---: | ---: |
+| Native allowance (including issue or import/decode) | 156,416 | 156,416 |
+| Both exports and one encoder scratch / one exact receive buffer | 2 × 722 + 646 | 738 |
+| Correction / refreshed input words | 16 | 16 |
+| Offer and control storage | 2 × 113 + 3 × 41 | 113 + 2 × 41 |
+| Additional heap allowances (64 per allocation) | 192 | 64 |
+| Additional private inline/transition scratch allowance | 4,096 | 4,096 |
+| **Incremental reserved peak** | **163,159** | **161,525** |
+
+These are conservative reservation targets, not measured peaks. Before
+delivery, check concrete owner layouts and enforce bounded capacities
+against this quote. `Bits::new` grows the export buffer, and DPF issuance
+and `Select::issue_with` grow secret vectors. A final `Zeroizing<Vec<_>>`
+does not wipe earlier allocations moved by growth. Review exact
+preallocation or equivalent audited wiping before those paths can meet
+the retirement requirement; do not claim final drop alone covers them.
+Hold the refresh lease until export scratch and packets (including unsent
+role 1), partial receives, failed decode allocations, and staged native
+party/input all retire. On failure, observe the ledger before destruction,
+after destruction while charged, and after refund. Preserve original dots
+zeroization and tile destruction before native/gamma/pair refunds.
+
+**Process fixture cases.** Keep the original nine- and seven-case selectors.
+For each new case, check dealer and evaluator owner destruction and zero
+ledgers at exit. Inject faults only on role 1, after role 0 imports and its
+receipt is accepted. Both role slots are spent in every case; exact replay
+and dealer re-entry change no counters. Use the earlier authentic same-role
+offer/body for the issuance splice. For nonce mismatch, keep the accepted
+offer nonce and change the native header nonce, recomputing the fixture
+commitment to exercise the explicit nonce comparison. Expire after a
+complete second body read but before validation; truncate after accepting
+the second offer and before the last key byte.
+
+| Cases | Native import entries / staged | Accepted receipts | Markers |
+| --- | ---: | ---: | ---: |
+| Both exact | 2 / 2 | 2 | 1 |
+| Wrong role; changed correction; changed key; mismatched nonce; prior issuance splice; truncated second body; second-body expiry | 1 / 1 | 1 | 0 |
+| Lost second receipt after successful staging | 2 / 2 | 1 | 0 |
+
+Assert zero starts and oracle publications throughout. Keep role 0's
+already-accepted local import visible in late failures. Review provenance
+and the combined transcript—including failure timing and exact partial
+delivery/retirement views—before protected integration. This packet stages
+source and expectations for review; it does not authorize real delivery.

@@ -14,6 +14,10 @@ const INPUT: &[u8; 8] = b"PLLMMI01";
 const OUTPUT: &[u8; 8] = b"PLLMMO01";
 pub const PACKET_HEADER: usize = 76;
 
+#[cfg(test)]
+#[path = "transport/sigma_successor_review.rs"]
+mod sigma_successor_review;
+
 impl From<DecodeError> for Error {
     fn from(_: DecodeError) -> Self {
         Self::Context
