@@ -557,6 +557,33 @@ aggregate RSS, 1 GiB ongoing available reserve, zero swap-used/swapout growth,
 285 s operation budget and 300 s external watchdog. Never reuse historical
 process IDs, headroom, samples or retirement as live evidence.
 
+At each ownership/resource check, run this **single** inventory from this
+runbook checkout (`$HANDOFF` absolute), with the serial handoff environment
+and current workload working directory. Supply both integer counters from
+the **start of this quiet window**, unchanged across stages:
+
+```sh
+"$PYTHON_BIN" -B "$HANDOFF/benchmarks/native/openfhe_refresh/slot_inventory.py" \
+  "$baseline_swapout_pages" "$baseline_swap_used_bytes" || exit 1
+```
+
+This replaces the retained `slot-inspect-9f4.py` and the additional inline
+argv filter. It accepts `[-zsh]` and `[-/bin/zsh, -l]` only with the local
+UID, resolved `/bin/zsh`, a controlling tty shared with the observed root
+`/usr/bin/login` parent and its Orca login wrapper. Independently examine
+descendants; an unfamiliar descendant, a contender or unavailable identity
+refuses. The stopped preflight retained `[-zsh]` but did not bind that PID's
+parent, executable or tty; its historical identity remains unknown.
+
+Before disposing of any future build with a SHA mismatch, retain ordinary
+`shasum -a 256` for the adapter, probe and CMake object files, `ar -tv` for
+archive member order/sizes/metadata, CMake `link.txt` and `otool -L` for the
+probe. Archive metadata or indexing can change archive bytes without a source
+change; the digest alone does not identify the cause. Either mismatch stops
+this packet even if the other SHA matches. No rebinding, rebuild or ingress
+in that attempt: independent review and a freshly dispatched full linked
+ingress on the new artifact are prerequisites to considering a diagnostic.
+
 After build and before diagnostic, change working directory to the clean
 Python checkout; keep `$probe`, `$run`, `$PYTHON_BIN` absolute. Repeat the
 serial handoff environment exports with this checkout's `$PWD`, a fresh empty
