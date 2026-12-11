@@ -100,6 +100,48 @@ is the authenticated Q/K bound and exact scale for the trained
 selection, or a tighter verified producer derivation if its existing
 bound table is too wide.
 
+## Which gate to try next
+
+Try the existing envelope first, then the exact per-lane producer box.
+Both are deterministic admission from authenticated public descriptors,
+before any online material. The box uses the existing quantized weights,
+encoded bias, radix code limit and integer RoPE coefficients. For output
+lane `i` with partner `j`, combine coefficient vectors **before** taking
+absolute values: `m = a_i*w_i + b_i*w_j`. Center is
+`a_i*bias_i + b_i*bias_j`; radius is `32512 * sum(abs(m))`. These endpoints
+are exact on the full signed activation code box, a superset of the
+admitted normalized input domain. Apply mathematical floor25 to both
+endpoints, bound each Q/K product by its four corners and sum signed
+intervals over the 64 lanes. The resulting score envelope is
+conservative: it ignores cross-lane and shared-row dependencies.
+This does not change any execution rounding or the Q20 approximation.
+
+Generated public corners exercise negative floors, bias, and partner
+coefficient cancellation. A generated rescued owner has coarse
+`B = 155,735,634,382,008`, exact-box envelope `129,888,031,034,886`,
+and limit `140,737,488,355,328`. The doubled-Q control remains ring-safe
+but refuses even with the box: `103,910,086,993,684` exceeds
+`70,368,744,177,664`. Weights and bias must match the owner commitments,
+and the proof commits its algorithm and bound tables. The proof code
+only makes and verifies the descriptor certificate; current runtime
+admission still uses the old envelope and generated-only ownership.
+
+| Option | Reuse and sequencing | Numeric and resource impact |
+| --- | --- | --- |
+| Exact producer box | Reuse authenticated Q/K inputs, exact floor25, score and V owners, and Q20 checks; verify before issuing material. Bind proof version, bound tables, owner and selection, then use that same certificate in schedule admission. | No added numeric error or MPC slots/bytes. Price public integer scans over `(896 + 5*128)*896 = 1,376,256` coefficient pairs, scratch and certificate custody; prototype uses bulk Python lists, so measure or bound a streamed version before a trained quote. |
+| Request-private two-role gate | After QK retires its score material, keep scores shared; compare each signed `c` to inclusive `±4*S_q*S_k`, securely AND all results and reveal one bit. Release prequoted context material only after authenticated accept; refusal must retire gate material and produce no context. Requires separately admitted one-use comparison, reduction, and two-phase custody; existing floor protocol does not provide a reviewed signed interval comparison. | Same accepted numeric profile; a straightforward shape has 140 signed predicates plus 69 binary ANDs combining 70 lane flags (and 70 ANDs to make flags from the two predicates). Price comparisons, rounds, buffers, deadline and retirement separately. Avoid signed wrap in predicate construction. The bit, including its timing/publication behavior, explicitly leaks whether all 70 logits are in range; repeated or adaptive requests can amplify leakage. No private scores or per-lane flags may open. |
+| Wider fixed profile | Keep ring-safe QK and resident V, but require a new public envelope and reviewed schedule. Admit before material issuance. For example at `|x| ≤ 1`, the same quadratic has ideal denominator range `[2.5,12.5]` over five rows, so current reciprocal start `1/5` can exceed Newton's safe initial product 2. | At `x=-1` ideal quadratic is `0.5` versus `exp(-1)≈0.368`; existing parity cannot transfer. Reprove finite-word positivity, reciprocal convergence, error/mass, and strict V accumulation; quote any changed coefficients, shifts, masks, products and peak resources. No wider profile proposed for activation. |
+
+The cheapest discriminating trained evidence is the actual Q/K producer
+box maximum and exact `S_q*S_k` (with signed-gap check) derived inside
+the authenticated selected owner's preparation, compared alongside
+the existing coarse maximum. Retain provenance, algorithm ID and the
+public checked inequalities, not observed request scores. If the box
+passes, the existing numeric profile can proceed to independent
+trained-context parity after reviewed admission integration. If both
+envelopes refuse, this certifier cannot admit the existing trained owner;
+that result alone does not prove an actual request exceeds the domain.
+
 ## Checkpoint-free evidence and resource estimates
 
 `examples.benchmarks.qwen_bumblebee_context_proof` recomputes the owner

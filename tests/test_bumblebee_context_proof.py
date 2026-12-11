@@ -2,7 +2,9 @@
 
 from dataclasses import replace
 from fractions import Fraction
+from itertools import product
 
+import numpy as np
 import pytest
 
 from examples.benchmarks import qwen_bumblebee_context_proof as proof
@@ -175,3 +177,70 @@ def test_selected_certificate_refuses_context_wide_score_owner(selected_owner):
     assert 4 * score_scale < bound < 2**62
     with pytest.raises(ValueError, match="public logit bound"):
         proof.certify_selected_owner(owner, pins)
+
+
+def test_box_certificate_checks_same_prepared_producer_and_bound():
+    pins = proof.SelectionPins(*(str(n) * 64 for n in range(1, 5)))
+    rows, gamma, k, v, q = generated.fixture()
+    prepared = resident._prepare(rows, gamma, (k, v, q), b"s" * 32, b"r" * 32, pins=pins.ordered())
+    owner = prepared.composition
+    cert = proof.certify_selected_owner(owner, pins, public_producer=prepared)
+    proof.check_selected_owner(cert, owner, pins, public_producer=prepared)
+    assert cert.score_code_bound <= max(map(max, owner.query.score_bounds))
+    with pytest.raises(ValueError, match="same prepared owner"):
+        proof.check_selected_owner(cert, replace(owner), pins, public_producer=prepared)
+    with pytest.raises(ValueError, match="differs from committed producer"):
+        proof.certify_selected_owner(
+            owner, pins, public_producer=replace(prepared, query_bias=prepared.query_bias + 1),
+        )
+    with pytest.raises(ValueError, match="weights differ from commitment"):
+        proof.certify_selected_owner(owner, pins, public_producer=replace(
+            prepared, query_weights=replace(prepared.query_weights, values=prepared.query_weights.values + 1),
+        ))
+
+
+def test_box_projection_matches_exhaustive_public_corners():
+    rows, gamma, k, v, (qw, qb) = generated.fixture()
+    qw[:, 1] = qw[:, 0]
+    qw[1::2, 1] *= -1
+    qb[:] = np.linspace(-0.01, 0.02, qb.size, dtype=np.float32)
+    prepared = resident.prepare_generated(rows, gamma, k, v, (qw, qb), session=b"s" * 32, request=b"r" * 32)
+    row = prepared.composition.projection
+    weights, bias = prepared.query_weights, prepared.query_bias
+    intervals = proof.floor_box_intervals(row, weights, bias)
+    radius = resident.wide.PROFILES["radix255"]
+    corners = []
+    for x, y in product((-radius, radius), repeat=2):
+        dot = [int(w0) * x + int(w1) * y + int(b) for (w0, w1), b in zip(weights.values[:, :2], bias, strict=True)]
+        corners.append(tuple((a * dot[i] + b * dot[j]) // 2**25
+                             for i, (j, a, b) in enumerate(zip(row.partner, row.diagonal, row.cross, strict=True))))
+    assert intervals == tuple((min(values), max(values)) for values in zip(*corners, strict=True))
+    assert any(lo != -hi for lo, hi in intervals)
+    assert any(max(abs(lo), abs(hi)) < cap for (lo, hi), cap in zip(intervals, row.floor_bounds, strict=True))
+
+
+def test_box_certificate_still_refuses_ring_safe_too_wide_owner():
+    pins = proof.SelectionPins(*(str(n) * 64 for n in range(1, 5)))
+    rows, gamma, k, v, (qw, qb) = generated.fixture()
+    prepared = resident._prepare(rows, gamma, (k, v, (2 * qw, qb)), b"s" * 32, b"r" * 32,
+                                 pins=pins.ordered())
+    owner = prepared.composition
+    scale = owner.projection.floor_scale * owner.kv.keys[0].floor_scale
+    assert 4 * scale < max(map(max, proof.producer_box_score_bounds(prepared))) < 2**62
+    with pytest.raises(ValueError, match="public logit bound"):
+        proof.certify_selected_owner(owner, pins, public_producer=prepared)
+
+
+def test_box_certificate_admits_owner_that_coarse_envelope_refuses():
+    pins = proof.SelectionPins(*(str(n) * 64 for n in range(1, 5)))
+    rows, gamma, k, v, (qw, qb) = generated.fixture()
+    prepared = resident._prepare(rows, gamma, (k, v, (np.float32(1.25) * qw, qb)),
+                                 b"s" * 32, b"r" * 32, pins=pins.ordered())
+    owner = prepared.composition
+    limit = 4 * owner.projection.floor_scale * owner.kv.keys[0].floor_scale
+    assert limit == 140_737_488_355_328 < max(map(max, owner.query.score_bounds))
+    with pytest.raises(ValueError, match="public logit bound"):
+        proof.certify_selected_owner(owner, pins)
+    cert = proof.certify_selected_owner(owner, pins, public_producer=prepared)
+    assert cert.score_code_bound == 129_888_031_034_886 < limit
+    proof.check_selected_owner(cert, owner, pins, public_producer=prepared)

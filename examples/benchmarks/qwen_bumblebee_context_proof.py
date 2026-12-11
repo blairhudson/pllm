@@ -5,6 +5,8 @@ from fractions import Fraction
 from hashlib import sha256
 import json
 
+import numpy as np
+
 from examples.benchmarks import qwen_bumblebee_generated_context as generated
 from examples.benchmarks import qwen_bumblebee_resident_qk as resident
 from pllm.runtime.shared_context import ExactDecodeContext
@@ -36,7 +38,57 @@ class ContextRangeCertificate:
     weighted_code_bound: int
 
 
-def certify_selected_owner(owner, authenticated_pins: SelectionPins):
+def floor_box_intervals(row, weights, bias):
+    """Exact per-lane interval over the full signed radix input code box."""
+    row.validate_weights(weights)
+    if (bias.shape != (len(row.wide_bounds),) or bias.dtype != np.dtype("<i8")
+            or sha256(bias.tobytes()).hexdigest() != row.bias_digest):
+        raise ValueError("box proof bias differs from committed producer")
+
+    wide = resident.wide
+    radius = wide.PROFILES[row.codebook.profile]
+    divisor = 1 << wide.RADIX_FLOOR_BITS
+    words = weights.values.tolist()
+    bias_codes = bias.tolist()
+    result = []
+    for i, (j, a, b) in enumerate(zip(row.partner, row.diagonal, row.cross, strict=True)):
+        center = a * bias_codes[i] + b * bias_codes[j]
+        spread = radius * sum(abs(a * x + b * y) for x, y in zip(words[i], words[j], strict=True))
+        lo, hi = center - spread, center + spread
+        if max(abs(lo), abs(hi)) > row.wide_bounds[i]:
+            raise ValueError("box proof exceeds committed projection envelope")
+        result.append((lo // divisor, hi // divisor))
+    return tuple(result)
+
+
+def producer_box_score_bounds(prepared):
+    """Conservative score intervals from authenticated public Q/K producer coefficients."""
+    owner = prepared.composition
+    query = floor_box_intervals(owner.projection, prepared.query_weights, prepared.query_bias)
+    weights, bindings, _, _, _, biases, _ = prepared.keys
+    if bindings != owner.kv.keys:
+        raise ValueError("box proof K rows differ from committed owner")
+    keys = tuple(floor_box_intervals(row, weights, bias)
+                 for row, bias in zip(bindings, biases, strict=True))
+    width = resident.key.DIM
+    repeats = resident.QUERY_HEADS // resident.key.HEADS
+    score_bounds = []
+    for h in range(resident.QUERY_HEADS):
+        q = query[h * width:(h + 1) * width]
+        start = h // repeats * width
+        head = []
+        for row in keys:
+            lower, upper = 0, 0
+            for (a, b), (c, d) in zip(q, row[start:start + width], strict=True):
+                products = a * c, a * d, b * c, b * d
+                lower += min(products)
+                upper += max(products)
+            head.append(max(abs(lower), abs(upper)))
+        score_bounds.append(tuple(head))
+    return tuple(score_bounds)
+
+
+def certify_selected_owner(owner, authenticated_pins: SelectionPins, *, public_producer=None):
     """Derive a certificate from one trusted owner's public descriptors.
 
     The caller must obtain the pins and owner together from authenticated
@@ -47,15 +99,22 @@ def certify_selected_owner(owner, authenticated_pins: SelectionPins):
     query = owner.projection
     score_scale = query.floor_scale * owner.kv.keys[0].floor_scale
     value_bounds = tuple(row.floor_bounds for row in owner.kv.values)
+    score_bounds = owner.query.score_bounds
+    proof = "owner-envelope"
+    if public_producer is not None:
+        if public_producer.composition is not owner:
+            raise ValueError("box proof must use the same prepared owner")
+        score_bounds = producer_box_score_bounds(public_producer)
+        proof = "producer-box-v1"
     context = ExactDecodeContext(
-        f"{owner.score_operation()}.sum", score_scale, owner.query.score_bounds,
+        f"{owner.score_operation()}.sum", score_scale, score_bounds,
         tuple(row.operation().hex() for row in owner.kv.values),
         owner.kv.values[0].floor_scale, value_bounds,
     )
     # The composition already commits ordered row and role digests; the
     # context digest also commits both bound tables, scales and Q20 schedule.
     binding = sha256(json.dumps([
-        "pllm.bumblebee.selected-context-range.v1", pins,
+        "pllm.bumblebee.selected-context-range.v1", proof, pins,
         query.plan.hex(), query.session.hex(), query.request.hex(),
         owner.context_fingerprint(context),
     ], separators=(",", ":")).encode()).hexdigest()
@@ -66,9 +125,9 @@ def certify_selected_owner(owner, authenticated_pins: SelectionPins):
     )
 
 
-def check_selected_owner(certificate, owner, authenticated_pins: SelectionPins):
+def check_selected_owner(certificate, owner, authenticated_pins: SelectionPins, *, public_producer=None):
     if type(certificate) is not ContextRangeCertificate or certificate != certify_selected_owner(
-        owner, authenticated_pins,
+        owner, authenticated_pins, public_producer=public_producer,
     ):
         raise ValueError("context range certificate differs from authenticated selection or owner")
 
