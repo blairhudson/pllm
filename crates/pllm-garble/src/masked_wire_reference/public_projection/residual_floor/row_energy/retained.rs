@@ -10,6 +10,7 @@ pub const GENERATED_ENERGY_GUARD: u64 = 15_032;
 mod control;
 mod owned;
 mod producer_range;
+mod row_sum;
 mod source_producer;
 pub(crate) use producer_range::checked_dot_range;
 pub use producer_range::checked_projection_residual_range;

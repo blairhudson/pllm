@@ -87,6 +87,19 @@ mod tests {
         ));
     }
 
+    fn completed_tile(row: &mut ProjectionRow<'_, '_>, index: usize, evaluating: bool) {
+        // Stand-in for a completed native tile. Only the fixture touches words.
+        const VALUES: [i64; 2] = [-1024, -6144];
+        let mask_word = mask(N) - index as u64;
+        let word = if evaluating {
+            mask_word.wrapping_add(VALUES[index] as u64) & mask(N)
+        } else {
+            mask_word
+        };
+        row.evaluating = Some(evaluating);
+        row.add([index as u8; 32], &[word; WIDTH]);
+    }
+
     #[test]
     fn consumes_distinct_local_rows_and_adds_in_the_ring() {
         let coeffs = [1; WIDTH];
@@ -103,37 +116,74 @@ mod tests {
         let mut masks = d.rows().unwrap();
         let mut values = e.rows().unwrap();
         assert_ne!(masks[0].binding, masks[1].binding);
-        // Stand-ins for completed opaque native rows. Only this test accesses
-        // raw backing; the handoff constructor cannot be called with words.
         for (i, (dealer, evaluator)) in masks.iter_mut().zip(&mut values).enumerate() {
-            let r = (1 << N) - 1 - i as u64;
-            let x = -((i as i64 + 1) << SHIFT);
-            dealer.evaluating = Some(false);
-            evaluator.evaluating = Some(true);
-            dealer.add([i as u8; 32], &[r; WIDTH]);
-            evaluator.add(
-                [i as u8; 32],
-                &[(r.wrapping_add(x as u64)) & mask(N); WIDTH],
-            );
+            completed_tile(dealer, i, false);
+            completed_tile(evaluator, i, true);
         }
+        let expected_nonce: [u8; 32] = Sha256::new()
+            .chain_update(b"pllm.sigma.role-local-rmsnorm-sum.v1\0")
+            .chain_update(d.binding)
+            .chain_update(masks[0].nonce.clone().finalize())
+            .chain_update(masks[1].nonce.clone().finalize())
+            .finalize()
+            .into();
         let (dealer, masks) = d.finish(masks, false).unwrap();
         let (evaluator, values) = e.finish(values, true).unwrap();
         assert_eq!(
             (dealer.binding, dealer.nonce),
             (evaluator.binding, evaluator.nonce)
         );
+        assert_eq!(dealer.nonce, expected_nonce);
+        assert_eq!(dealer.session, POSITION.session);
+        assert_eq!(dealer.first, POSITION.first_tensor_index);
+        assert_eq!(masks.magic, RESIDUAL_OUTPUT);
         for (&value, &r) in values.masks.iter().zip(masks.masks.iter()) {
-            assert_eq!(signed(value.wrapping_sub(r) & mask(N), N) >> SHIFT, -3);
+            // Negative fractional Q24 sum; flooring either input loses bits.
+            assert_eq!(signed(value.wrapping_sub(r) & mask(N), N), -7168);
         }
+
         let owner = producer();
-        let [left, right] = owner.rows().unwrap();
+        let [mut left, mut right] = owner.rows().unwrap();
+        completed_tile(&mut left, 0, true);
+        completed_tile(&mut right, 1, true);
         assert!(matches!(
             owner.finish([right, left], true),
             Err(Error::Context)
         ));
+
+        // The replacement has the same projection, position and words, but
+        // belongs to a different issuance. The first slot has already finished.
         let owner = producer();
-        let rows = owner.rows().unwrap();
-        assert!(matches!(owner.finish(rows, true), Err(Error::Context)));
+        let foreign = SourceProducer::new(POSITION, pair, pin, &gamma, [12; 32]).unwrap();
+        let [mut left, mut original] = owner.rows().unwrap();
+        let [_, mut replacement] = foreign.rows().unwrap();
+        completed_tile(&mut left, 0, true);
+        completed_tile(&mut original, 1, true);
+        completed_tile(&mut replacement, 1, true);
+        assert_eq!(original.words.as_slice(), replacement.words.as_slice());
+        assert_ne!(original.binding, replacement.binding);
+        assert!(matches!(
+            owner.finish([left, replacement], true),
+            Err(Error::Context)
+        ));
+
+        let owner = producer();
+        let [mut left, incomplete] = owner.rows().unwrap();
+        completed_tile(&mut left, 0, true);
+        assert!(matches!(
+            owner.finish([left, incomplete], true),
+            Err(Error::Context)
+        ));
+
+        for short in 0..2 {
+            let owner = producer();
+            let mut rows = owner.rows().unwrap();
+            for (i, row) in rows.iter_mut().enumerate() {
+                completed_tile(row, i, true);
+            }
+            rows[short].words.truncate(WIDTH - 1);
+            assert!(matches!(owner.finish(rows, true), Err(Error::Context)));
+        }
     }
 }
 
@@ -315,29 +365,10 @@ impl<'p, 'a> SourceProducer<'p, 'a> {
             row.finish(evaluating)
         };
         let [projection, residual] = rows;
-        let mut sum = finish(0, projection)?;
-        let residual = finish(1, residual)?;
-        let nonce = Sha256::new()
-            .chain_update(b"pllm.sigma.role-local-rmsnorm-sum.v1\0")
-            .chain_update(self.binding)
-            .chain_update(sum.nonce)
-            .chain_update(residual.nonce)
-            .finalize()
-            .into();
-        for (word, addend) in sum.masks.iter_mut().zip(residual.masks.iter()) {
-            *word = word.wrapping_add(*addend) & mask(N);
-        }
-        sum.binding = self.binding;
-        sum.nonce = nonce;
-        sum.magic = RESIDUAL_OUTPUT;
-        Ok((
-            Wire {
-                binding: self.binding,
-                nonce,
-                session: self.position.session,
-                first: self.position.first_tensor_index,
-            },
-            sum,
-        ))
+        super::row_sum::join(
+            self.position,
+            self.binding,
+            [finish(0, projection)?, finish(1, residual)?],
+        )
     }
 }
