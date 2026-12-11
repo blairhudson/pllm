@@ -3408,6 +3408,95 @@ swapouts (92,303,281 pages) were unchanged through handoff and
 Checkout and staging were absent after cleanup, processes retired, and
 the slot was released. This establishes pinned CPU evidence only.
 
+**Independent K+V selection attestation (execution held).** Source
+`b9bb0b1225ff5b7076d86c76cff4ca921878bcfb` independently serializes the
+ordered raw BF16 transcript with little-endian `int.to_bytes`, after
+publisher authentication and inventory validation. It reads the metadata
+and five embedding rows, norm, K and V weights (16-row chunks) and
+biases from the same descriptor that authenticated the full shard.
+It neither invokes the production digest serializer nor stages FP32 or
+accepts an expected selection digest. A final descriptor/membership check
+and source retirement precede the resource-supervised, no-replace
+aggregate publication. The report contains only the independently
+attested digest, publisher/source provenance, and resource and
+retirement observations.
+
+Quote: **3,761,767,528 B** launch headroom. It charges 988,097,824 B
+of shard backing; 256 MiB for the sole CPU interpreter; 1,339,392 B for
+streamed hash, bounded config/header work and one 28,672 B tensor read;
+32 MiB for monitoring and reporting; a 25% margin (322,856,776 B); and
+the unchanged 2 GiB reserve. No projection, BFV, provider or FP32 oracle
+is included. Preserve the 8 GiB sampled owned aggregate RSS cap, normal
+pressure, the availability identity, and zero growth in swap-used and
+cumulative swapouts through retirement/handoff and cleanup.
+
+Use the corrected CPU launcher above from `f68c9415`, with its four
+installed dependency hashes and single hash-pinned `checked_file.py`
+binding. In that block replace the checkout pin with the full pin above,
+and replace the `qwen_bumblebee_clear_kv` import through `audit.main()` with this
+Python tail, retaining the shell closing quote and parenthesis:
+
+```python
+from examples.benchmarks import qwen_bumblebee_attest_kv as audit
+from pllm.runtime import host_swap
+for module in (numpy, pllm, host_swap):
+    assert Path(module.__file__).resolve().is_relative_to(site)
+for module in (audit, audit.key, audit.key.linear):
+    assert Path(module.__file__).resolve().parent == source / "examples/benchmarks"
+assert audit.REVISION == audit.key.linear.REVISION == "7ae557604adf67be50417f59c2c2f167def9a775"
+assert audit.resource_quote()["launch_available_bytes"] == 3_761_767_528
+assert not {"pllm._native", "tenseal", "_sealapi_cpp", "_tenseal_cpp"} & sys.modules.keys()
+binding, generated = os.environ["BINDING_ONLY"], os.environ["GENERATED_CHECKS"]
+assert (binding, generated) in {("1", "0"), ("1", "1"), ("0", "0")}
+print("Verified isolated CPU K+V attestation binding", flush=True)
+if binding == "1":
+    assert "CACHE" not in os.environ and "REPORT" not in os.environ
+    if generated == "1":
+        import pytest
+        assert Path(pytest.__file__).resolve().is_relative_to(site)
+        raise SystemExit(pytest.main([
+            "-q", "-o", "pythonpath=", "--import-mode=importlib", "-m", "not he",
+            "tests/test_qwen_bumblebee_trained_key.py", "-k", "independent_kv_attestation",
+        ]))
+else:
+    cache, report = os.environ["CACHE"], os.environ["REPORT"]
+    assert Path(report).is_absolute()
+    sys.argv = [audit.__file__, "--cache-root", cache, "--output", report]
+    audit.main()
+```
+
+For a separately authorized run, use a clean detached source checkout,
+the isolated retained interpreter, fresh owned output and scratch, and
+the launcher's 120 s deadline with 15 s kill grace and offline/thread
+settings. With `CACHE` and `REPORT` unset, require the standalone
+`BINDING_ONLY=1 GENERATED_CHECKS=0` gate. Before the real invocation
+require exclusive custody, ≥1 GiB free on scratch/report storage, the
+launch headroom above, normal pressure and recorded swap-used/swapout
+baselines. Set absolute `CACHE` to the local HF hub root and absolute
+`REPORT` to a nonexistent file in an existing owned directory; run
+`BINDING_ONLY=0 GENERATED_CHECKS=0`. Require exit zero, a complete
+aggregate with `source_retired: true`, the expected publisher provenance,
+and passing resource observations. After publication only, compare
+`attested_selection_sha256` from that report to
+`candidate_selection_sha256` from the earlier CPU report in a separate
+process that reads only the two JSON reports. Equality is evidence for
+the independent adoption review; nothing writes or arms a protected pin.
+Check post-handoff and post-cleanup pressure, both swap counters,
+staging and processes before releasing custody; no fallback or unchanged
+retry.
+
+Checkpoint-free validation: 218 lightweight tests passed (3 skipped,
+33 deselected), including parity with the production and fixture
+serializers, same-descriptor reads, publisher refusal, final-range
+mutation and snapshot substitution, destination preservation, and late
+handoff veto without output. Shell syntax and both isolated binding and
+generated modes passed (6 generated checks). The local binding exercise
+verified the frozen executable paths against Git in the shared checkout
+instead of requiring the unrelated worktree edits to be absent; the
+future invocation retains the clean-checkout gate. Independent review
+is requested for the serializer, launcher, workload quote and publication
+gates.
+
 **Pinned protected K+V packet definition (execution held).** Source
 `fe8425dfe93da33a2d8e20db83ca059f4fad8857` defines two opt-in cases,
 fault first, with `PLLM_TEST_BUMBLEBEE_PINNED_RADIX_KV=1`:
