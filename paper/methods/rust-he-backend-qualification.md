@@ -1543,7 +1543,8 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   | CacheMir | `cachemir-seal.json` | Same normalization, evaluator-resident encrypted K/V with first-key shift and append-only decode input; 14 remaining levels per K/V head after both phases; max CKKS-vs-recipe error `6.709e-6` rounded up. Next common encrypted continuation uses the same plan gate, with resident K/V verified separately from CacheMir's level DAG, refresh and server-weight custody. |
   | NEXUS | No trained SEAL feedback artifact recorded | Distinct repeated-squaring operator already selectable. Requires its own admitted trained feedback run, range/oracle checks and role retirement; no THOR or CacheMir credit. |
 
-  **NEXUS SEAL preflight.** Use clean checkout `3f62ff8910e1298b1de113d095a0a22f66793c37`.
+  **NEXUS SEAL preflight.** Use clean checkout `1cc6be7d776d9e313d3d8a612996d5e89dace434`
+  (tree `a859bdf0dbbfcaf1f2998872f58acc701968a428`, based on `3f62ff89`).
   Freeze its benchmark and `python/pllm` imports, plus
   the offline interpreter and its installed Python packages. The controller
   imports from the checkout; the evaluator uses `python -I` and loads the
@@ -1578,7 +1579,9 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
 
   Verify no concurrent qualification process, a new output path, normal
   Darwin pressure and stable swap-used/Swapouts. The launcher rechecks
-  admission before checkpoint reads and evaluator launch and monitors
+  the full launch floor in the monitored controller after SEAL, Torch,
+  Transformers, Qwen modeling and reader imports, immediately before the
+  first checkpoint inventory. It rechecks admission at evaluator launch and monitors
   through evaluator retirement and final acceptance. Use the same local SEAL measurement
   (`/usr/bin/time -l`);
   allow 180 seconds plus cleanup in the serialized slot. THOR and CacheMir
@@ -1596,44 +1599,18 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   ROOT=/Users/blairhudson/workspace/pllm
   PYTHON="$ROOT/.venv/bin/python"
   SITE="$ROOT/.venv/lib/python3.13/site-packages"
-  cd "$ROOT/target/qwen-resource-runs/nexus-3f62ff89"
-  test "$(git rev-parse HEAD)" = 3f62ff8910e1298b1de113d095a0a22f66793c37
+  cd "$ROOT/target/qwen-resource-runs/nexus-checked"
+  test "$(git rev-parse HEAD)" = 1cc6be7d776d9e313d3d8a612996d5e89dace434
   test -z "$(git status --porcelain --untracked-files=all)"
   test "$(shasum -a 256 "$PYTHON" | cut -d' ' -f1)" = 7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d
   export PYTHONPATH="$PWD/python" PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
   export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 UV_OFFLINE=1
-  role_check='
-  from hashlib import file_digest
-  from importlib.util import find_spec
-  from pathlib import Path
-  import sys
-
-  role, site = sys.argv[1], Path(sys.argv[2])
-  source = Path.cwd() / "python"
-  base, provider_hash = {
-      "controller": (source, "e43f4e9afcc40b6654bbe8b4bb6c3651cb833caa121929b3bbd3c4d3c8640783"),
-      "evaluator": (site, "8373cfce75cf9ff47cb01ab2f59220952e40cbdac7425c36f156a6eb3e39efb4"),
-  }[role]
-  def verify(module, path, expected):
-      spec = find_spec(module)
-      if spec is None or spec.origin != str(path):
-          sys.exit(f"{role}: wrong origin for {module}")
-      with path.open("rb") as stream:
-          if file_digest(stream, "sha256").hexdigest() != expected:
-              sys.exit(f"{role}: wrong hash for {module}")
-
-  verify("pllm.runtime.ckks_provider", base / "pllm/runtime/ckks_provider.py", provider_hash)
-  verify("pllm._native", base / "pllm/_native.abi3.so", "3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f")
-  verify("_sealapi_cpp", site / "_sealapi_cpp.cpython-313-darwin.so", "218c23e6ce1291f5ef91f5db35be19fe6dbe901132366732acdb8895bde51b14")
-  for helper in ("ckks_reference", "ckks_diagonal_attention", "ckks_diagonal_chain",
-                 "ckks_interleaved_cache", "ckks_softmax", "framing", "seal_frames"):
-      relative = Path("pllm/runtime") / (helper + ".py")
-      with (source / relative).open("rb") as stream:
-          verify("pllm.runtime." + helper, base / relative, file_digest(stream, "sha256").hexdigest())
-  '
-  "$PYTHON" -c "$role_check" controller "$SITE"
-  "$PYTHON" -I -c "$role_check" evaluator "$SITE"
-  "$PYTHON" -c '
+  CHECK=examples/benchmarks/nexus_seal_role_check.py
+  test "$(shasum -a 256 "$CHECK" | cut -d' ' -f1)" = 14036ebf5a22dbff0ecfacd85ad1c4b0b03a69c02ad93cddb742a0778c7ecc7f
+  role_check=$(cat "$CHECK")
+  "$PYTHON" -B -X pycache_prefix=/dev/null -c "$role_check" controller "$SITE"
+  "$PYTHON" -I -B -X pycache_prefix=/dev/null -c "$role_check" evaluator "$SITE"
+  "$PYTHON" -B -X pycache_prefix=/dev/null -c '
   from shutil import disk_usage
   from tempfile import gettempdir
   from time import sleep
@@ -1653,8 +1630,8 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
       sleep(0.25)
   '
   SNAPSHOT="$HOME/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775"
-  NEW_REPORT="$ROOT/target/qwen-resource-runs/nexus-seal-3f62ff89.json"
-  /usr/bin/time -l "$PYTHON" -u -m examples.benchmarks.qwen_thor_diagonal_attention \
+  NEW_REPORT="$ROOT/target/qwen-resource-runs/nexus-seal-1cc6be7d.json"
+  /usr/bin/time -l "$PYTHON" -B -X pycache_prefix=/dev/null -u -m examples.benchmarks.qwen_thor_diagonal_attention \
      --nexus-softmax --checkpoint "$SNAPSHOT" --output "$NEW_REPORT"
   )
   ```
