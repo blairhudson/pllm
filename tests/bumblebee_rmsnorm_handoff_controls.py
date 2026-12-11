@@ -1,5 +1,6 @@
 """Standalone generated dry controls, with native, material and child creation blocked."""
 
+from copy import copy, deepcopy
 from dataclasses import replace
 from fractions import Fraction
 import json
@@ -42,10 +43,10 @@ def _issue(roles=None, inputs=None, **changes):
     return handoff._DryHandoff(raw, gamma, tuple(sources), **(defaults | changes))
 
 
-def _refuse(phrase, call):
+def _refuse(phrase, call, *, error_type=ValueError):
     try:
         call()
-    except ValueError as error:
+    except error_type as error:
         assert phrase in str(error), str(error)
         return str(error)
     raise AssertionError(f"expected refusal: {phrase}")
@@ -73,8 +74,20 @@ def _test_pair(faults, case, change):
     dry = _issue(roles)
     grants = dry.claim(dry.prepared, lambda quote: True)
     candidates = _candidates(grants, roles)
+    aliases = dry, dry
     faults[case] = _refuse("missing or wrong role", lambda: dry.bind_pair(*change(candidates)))
     _verify_terminal(dry, candidates, faults, case)
+    for index, alias in enumerate(aliases, 1):
+        faults[f"{case}_saved_pair_alias_{index}"] = _refuse(
+            "pair not claimable", lambda: alias.bind_pair(*candidates),
+        )
+
+
+def _copy_refusals(dry, faults, stage):
+    for copier in (copy, deepcopy):
+        faults[f"{copier.__name__}_issuer_{stage}"] = _refuse(
+            "dry RMSNorm issuers cannot be copied", lambda: copier(dry), error_type=TypeError,
+        )
 
 
 def _inputs(faults):
@@ -199,6 +212,7 @@ def main():
     _ties(faults)
     roles = _roles()
     dry = _issue(roles)
+    _copy_refusals(dry, faults, "issued")
     faults["prepared_copy"] = _refuse(
         "not issued", lambda: dry.claim(replace(dry.prepared), _forbidden),
     )
@@ -212,6 +226,7 @@ def main():
         return True
 
     grants = dry.claim(dry.prepared, admit)
+    _copy_refusals(dry, faults, "claimed")
     assert grants[0] is not grants[1] and grants[0].role == 0 and grants[1].role == 1
     assert grants[0].binding == grants[1].binding
     assert quote_seen["provisional_rmsnorm_proof_bytes"] == 158_924_800
@@ -224,7 +239,12 @@ def main():
     assert quote_seen["margin_bytes"] == (subtotal + 3) // 4
     assert quote_seen["launch_available_bytes"] == subtotal + (subtotal + 3) // 4 + quote_seen["reserve_bytes"]
     candidates = _candidates(grants, roles)
-    dry.bind_pair(*candidates)
+    first_alias, second_alias = dry, dry
+    first_alias.bind_pair(*candidates)
+    faults["success_saved_pair_second_alias"] = _refuse(
+        "pair not claimable", lambda: second_alias.bind_pair(*candidates),
+    )
+    _copy_refusals(dry, faults, "retired")
     _verify_terminal(dry, candidates, faults, "success_retirement")
     veto = _issue()
     faults["quote_veto"] = _refuse("reprice refused", lambda: veto.claim(veto.prepared, lambda quote: False))

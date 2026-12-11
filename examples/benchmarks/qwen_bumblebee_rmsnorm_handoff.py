@@ -136,6 +136,10 @@ def _dry_quote(context):
 class _DryHandoff:
     """One issued preparation, one claim, one all-or-nothing inert pair."""
 
+    def __reduce_ex__(self, protocol):
+        # Copying the issuer would fork the state protected by its lock.
+        raise TypeError("dry RMSNorm issuers cannot be copied or serialized")
+
     def __init__(self, inputs, gamma, sources, *, pins, roles, session, request, epsilon=screen.EPSILON):
         if (type(pins) is not _Pins or type(epsilon) is not Fraction or epsilon != screen.EPSILON
                 or type(roles) is not tuple or len(roles) != 2
