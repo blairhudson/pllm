@@ -839,9 +839,9 @@ until they receive matching admission on those same endpoints; one role's
 receipt alone must not start ingress. The native side needs an in-owner
 start path that borrows the original role-local words with ring reduction
 at use, plus a one-use admission binding the exact keys to that pair and
-role. Before implementing the successor, settle whether its material
-contract accepts the coupled projected masks or requires a reviewed
-refresh. A focused generated regression should drop the second
+role. Direct use of the projected masks as native input roots is rejected;
+the refresh contract below is a separate dependency. A focused generated
+regression should drop the second
 acknowledgment after both markers arrive and observe zero native issuance
 and backing destruction before refund on all principals. No existing
 terminal or import API supplies that contract.
@@ -986,9 +986,49 @@ original tile identities and zeroization before lease refunds on success
 and late abort. The latest native selectors and existing terminal loss
 fixture remain independent of these checks.
 
-The remaining material blocker is a reviewed opaque issuer/importer that can
-spend the original pair under the correct coupled-mask contract and provide
-role-local, pair-bound one-use admission. The existing native packet import
-only checks its own native context and leaves monotonic admission to the
-caller. Until the successor contract is supplied, the barrier can be checked
-with a stand-in but cannot qualify protected native ingress.
+### Required refresh before native material
+
+The independent mask audit rejects direct reuse. On the original terminal
+rows, every coefficient in both rows is odd, so the two projected masks
+have equal parity even after reduction to ring40. The numeric certificate
+for separate ingress rows proves signed input bounds only; it does not
+certify any mask distribution. The native supplied-mask callback accepts
+words without proving independence or predecessor authority, and the native
+packet import checks its native context while leaving monotonic admission
+to the caller. Neither is permission to reuse the projected masks.
+
+The opaque issuer must use fresh, mutually independent gate/up ring40
+roots `S`, independent of predecessor masks and other issuances. Reuse the
+algebra of `Projection::project` and `Client::prepare_public_projection`
+in `public_projection.rs`, without reusing that path's generic correction
+packet as authority. In ring40, write `P` for the dealer's projected masks,
+`Z` for the unmasked Q24 pair, and `M = Z + P` for the evaluators' common
+masked pair (reduce each original ring50 word to ring40 at use). The
+dealer computes `C = P − S`; locally subtracting `C` gives each evaluator
+`M − C = Z + S`, the input to native material keyed to `S`. This identity
+proves arithmetic equivalence only. The signed guard checks still apply to
+`Z` under the independently pinned numerical certificate.
+
+| Principal | Local data and permitted transfer |
+| --- | --- |
+| Trusted dealer | Holds original `P` under its `PairPermit`, generates `S`, and derives `C` and native role-local material. After the bilateral ACK barrier, sends each authenticated role only its bound correction envelope and its own opaque material. Receives control receipts only, never `M`, `Z + S`, or a digest of either. |
+| Evaluator 0 or 1 | Holds its original common `M` under its own `PairPermit`. Receives only its role's correction envelope and opaque material, verifies its exact admission digest, role and freshness, then applies the correction in its private, charged ingress path. Never receives raw `P` or `S`, the other role's envelope or keys, or a dealer owner. |
+
+The correction words are the same for both roles because they start with
+the same `M` and must reach the same masked native input; envelopes and
+native material are role-bound, not interchangeable. Bind correction and
+native material together under the same request, predecessor pair, numerical
+certificate, successor issuance, native context and role. Spend the admission
+once and burn all correction and native material on refusal, timeout or
+partial delivery. Missing second terminal ACK still gives zero draws for
+successor roots, zero correction/material issuance and zero evaluator starts.
+
+The remaining blocker is a **separate combined-transcript review**: check
+each permitted principal's complete view across the correlated predecessor
+masks, refreshed correction, native keys/messages, and abort/replay paths.
+Fresh roots and the algebra alone are not a privacy proof for that view.
+Role-local refresh storage, packets, and native state also need an explicit
+overlap quote and in-owner destruction-before-refund checks; the numerical
+certificate and original pair custody requirements remain independent.
+The ACK barrier can be checked with a stand-in, but protected native ingress
+requires the reviewed refresh and bound one-use issuer/importer.
