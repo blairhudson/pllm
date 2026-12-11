@@ -23,6 +23,8 @@ GQA_CACHE = "interleaved_gqa"
 DIAGONAL_ATTENTION = "diagonal_attention"
 ENCRYPTED_DIAGONAL_ATTENTION = "encrypted_diagonal_attention"
 NEXUS_DIAGONAL_ATTENTION = "nexus_diagonal_attention"
+SERIAL_NEXUS_ATTENTION = "serial_nexus_attention"
+SERIAL_NEXUS_HEADS = (0, 1)
 RESIDENT_DIAGONAL_ATTENTION = "resident_diagonal_attention"
 PROJECTED_DIAGONAL_ATTENTION = "projected_diagonal_attention"
 PROJECTED_NEXUS_ATTENTION = "projected_nexus_attention"
@@ -48,8 +50,11 @@ def _options(operator, width, queries):
     from . import ckks_diagonal_attention as diagonal, ckks_diagonal_chain as chain
     from . import ckks_interleaved_cache as cache, ckks_softmax
 
-    if (operator in _ENCRYPTED_ATTENTION_OPERATORS and type(width) is int and width == diagonal.POSITIONS
-            and type(queries) is int and queries == len(chain.SHAPES)):
+    serial = operator == SERIAL_NEXUS_ATTENTION
+    attention_queries = len(chain.SHAPES) * (len(SERIAL_NEXUS_HEADS) if serial else 1)
+    if ((serial or operator in _ENCRYPTED_ATTENTION_OPERATORS)
+            and type(width) is int and width == diagonal.POSITIONS
+            and type(queries) is int and queries == attention_queries):
         return dict(depth=chain.OUTPUT_DEPTH, rotation_steps=chain.ROTATIONS, live_ciphertexts=32,
                     attention_profile=True, attention_residual=operator in _RESIDUAL_OPERATORS)
     if (operator == DIAGONAL_ATTENTION and type(width) is int and width == diagonal.SLOTS
@@ -101,7 +106,7 @@ class Connection:
                 launch = subprocess.Popen if resources is None else lambda *a, **kw: resources.launch(
                     subprocess.Popen, *a, **kw,
                 )
-                pinned = resources is not None and operator == NEXUS_DIAGONAL_ATTENTION
+                pinned = resources is not None and operator in (NEXUS_DIAGONAL_ATTENTION, SERIAL_NEXUS_ATTENTION)
                 self.process = launch(
                     evaluator_command(child.fileno(), pinned=pinned),
                     pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
@@ -175,6 +180,89 @@ def open_session(seal, native, directory, *, operator, width, queries, binding,
         raise
 
 
+class _SerialNexusEvaluator:
+    """One provider/key set, one phase-local K/V pair, one query at a time."""
+
+    def __init__(self, provider, *, base_correction):
+        self.provider = provider
+        self.base_correction = base_correction
+        self._kv = None
+
+    @property
+    def payload_limit(self):
+        capacity = self.provider.parameters["ciphertext_frame_bytes"]
+        first = self.provider.next_ordinal % len(SERIAL_NEXUS_HEADS) == 0
+        return ckks.HEADER_BYTES + (3 if first else 1) * capacity
+
+    def close(self):
+        self._kv = None
+        self.provider.retire()
+
+    def exchange(self, phase, head, request):
+        from . import ckks_diagonal_chain as chain
+
+        provider = self.provider
+        if not provider.alive:
+            raise ValueError("serial NEXUS evaluator is retired")
+        try:
+            expected_phase, head_index = divmod(provider.next_ordinal, len(SERIAL_NEXUS_HEADS))
+            if (type(phase) is not int or type(head) is not int
+                    or (phase, head) != (expected_phase, SERIAL_NEXUS_HEADS[head_index])):
+                raise ValueError("serial NEXUS phase or query head differs")
+            first = head_index == 0
+            capacity = provider.parameters["ciphertext_frame_bytes"]
+            end_query = ckks.HEADER_BYTES + capacity
+            if len(request) != self.payload_limit:
+                raise ValueError("serial NEXUS requires K/V only on the first head of each phase")
+            if first != (self._kv is None):
+                raise ValueError("serial NEXUS K/V lifetime differs from the phase")
+            payload = memoryview(request)
+
+            def evaluate(arithmetic, query):
+                if first:
+                    self._kv = (provider.load_input(payload[end_query:end_query + capacity]),
+                                provider.load_input(payload[end_query + capacity:]))
+                result = chain.evaluate(
+                    arithmetic, query, *self._kv, ordinal=phase,
+                    nexus=True, base_correction=self.base_correction,
+                )
+                if arithmetic.level(result) != 0 or result.scale != arithmetic.scale:
+                    raise ValueError("serial NEXUS output differs from the fixed level or scale")
+                return result
+
+            # Verify session, binding and ordinal before importing any operand.
+            result = provider.evaluate(payload[:end_query], evaluate)
+            if not first:
+                self._kv = None
+            return result
+        except BaseException:
+            self.close()
+            raise
+
+
+def _serve_serial_nexus(channel, provider):
+    from . import ckks_diagonal_chain as chain
+
+    evaluator = _SerialNexusEvaluator(provider, base_correction=None)
+    try:
+        evaluator.base_correction = chain.seal_nexus_base_correction(provider.context)
+        channel.sendall(encode_frame({"status": "ready"}))
+        while provider.alive:
+            frame = recv_frame(channel, max_header=_MAX_HEADER, max_payload=evaluator.payload_limit)
+            if (frame.header.keys() != {"operation", "phase", "head"}
+                    or frame.header["operation"] != "evaluate"):
+                raise ValueError("invalid serial NEXUS operation")
+            output = evaluator.exchange(frame.header["phase"], frame.header["head"], frame.payload)
+            del frame
+            channel.sendall(encode_frame({
+                "status": "ok", "operation_counts": dict(provider.arithmetic.counts),
+                "output_state": {"remaining_levels": 0, "scale": provider.arithmetic.scale},
+            }, output))
+            del output
+    finally:
+        evaluator.close()
+
+
 def _serve(channel, directory):
     import _sealapi_cpp as seal
     from pllm import _native
@@ -200,6 +288,8 @@ def _serve(channel, directory):
         return frame.payload
 
     provider = ckks.import_provider(seal, directory, parameters, session, binding, queries, read_key)
+    if operator == SERIAL_NEXUS_ATTENTION:
+        return _serve_serial_nexus(channel, provider)
     capacity = parameters["ciphertext_frame_bytes"]
     cache = None
     resident_pair = None

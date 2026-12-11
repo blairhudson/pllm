@@ -1120,7 +1120,8 @@ def test_trained_ckks_quotes_fail_closed(monkeypatch):
 
 
 @pytest.mark.parametrize("fault", [None, "admission", "disk", "post-import", "oracle", "exit", "final sample"])
-def test_supervised_nexus_feedback_publication(monkeypatch, tmp_path, fault):
+@pytest.mark.parametrize("serial_heads", [False, True])
+def test_supervised_nexus_feedback_publication(monkeypatch, tmp_path, fault, serial_heads):
     from tempfile import mkdtemp
     from time import monotonic_ns
 
@@ -1144,9 +1145,10 @@ def test_supervised_nexus_feedback_publication(monkeypatch, tmp_path, fault):
     def launch_fake(scope, factory, command, **kwargs):
         nonlocal active
         active = scope
-        if "--nexus-worker" in command:
+        worker_option = "--nexus-serial-worker" if serial_heads else "--nexus-worker"
+        if worker_option in command:
             assert command[1:7] == ["-B", "-X", "pycache_prefix=/dev/null", "-m", experiment.__name__,
-                                    "--nexus-worker"]
+                                    worker_option]
             assert command[-3] == str(tmp_path)
             assert kwargs["pass_fds"] == tuple(map(int, command[-2:]))
             code = """
@@ -1172,8 +1174,12 @@ with closing(socket.socket(fileno=int(sys.argv[1]))) as control, \\
 """
             command = [sys.executable, "-c", code, *command[-2:], fault or ""]
         else:
-            assert command[1:-1] == ["-I", "-B", "-X", "pycache_prefix=/dev/null",
-                                      "-m", "pllm.runtime.ckks_provider"]
+            assert command[1:5] == ["-I", "-B", "-X", "pycache_prefix=/dev/null"]
+            if serial_heads:
+                assert Path(command[-3]).name == "nexus_seal_role_check.py"
+                assert command[-2] == "--serial-evaluator"
+            else:
+                assert command[5:-1] == ["-m", "pllm.runtime.ckks_provider"]
             assert kwargs["pass_fds"] == (int(command[-1]),)
             code = ("import socket, sys; s=socket.socket(fileno=int(sys.argv[1]));"
                     "assert s.recv(4096) == b'ciphertext'; s.sendall(b'R');"
@@ -1189,7 +1195,7 @@ with closing(socket.socket(fileno=int(sys.argv[1]))) as control, \\
     monkeypatch.setattr(experiment.shutil, "disk_usage",
                         lambda _: SimpleNamespace(free=0 if fault == "disk" else 1 << 30))
     if fault is None:
-        experiment.supervised_nexus(tmp_path, output)
+        experiment.supervised_nexus(tmp_path, output, serial_heads=serial_heads)
         report = json.loads(output.read_text())
         assert report["selected_ids"] == [34208, 916]
         assert report["evaluator_exit_code"] == 0
@@ -1206,7 +1212,7 @@ with closing(socket.socket(fileno=int(sys.argv[1]))) as control, \\
                   "final sample": (ResourcePolicyViolation, "memory pressure refusal")}
         error, message = errors[fault]
         with pytest.raises(error, match=message):
-            experiment.supervised_nexus(tmp_path, output)
+            experiment.supervised_nexus(tmp_path, output, serial_heads=serial_heads)
         assert not output.exists()
     assert len(children) == {"admission": 0, "disk": 0, "post-import": 1, "oracle": 1}.get(fault, 2)
     assert all(child.returncode is not None for child in children)

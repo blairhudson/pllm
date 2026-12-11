@@ -6,10 +6,12 @@ from time import sleep
 
 
 FLOOR = 11_272_057_760
+SERIAL_FLOOR = 11_291_728_800
 
 
-def check(quote, read_scratch_free, snapshot, wait):
-    if quote["launch_available_bytes"] != FLOOR:
+def check(quote, read_scratch_free, snapshot, wait, *, serial_heads=False):
+    floor = SERIAL_FLOOR if serial_heads else FLOOR
+    if quote["launch_available_bytes"] != floor:
         raise SystemExit("NEXUS preliminary refusal: reason=quote")
     scratch_floor = quote["temporary_frame_cache_and_disk_bytes"]
     scratch_free = read_scratch_free()
@@ -26,19 +28,25 @@ def check(quote, read_scratch_free, snapshot, wait):
         swapout_delta = sample["swapout_pages"] - baseline["swapout_pages"]
         reasons = [name for name, refused in (
             ("pressure", pressure != "normal"),
-            ("available", available < FLOOR),
+            ("available", available < floor),
             ("swap_used_growth", swap_delta > 0),
             ("swapouts_changed", swapout_delta != 0),
         ) if refused]
         if reasons:
             raise SystemExit(f"NEXUS preliminary refusal: reason={','.join(reasons)} sample={index} "
-                             f"available_bytes={available} required_bytes={FLOOR} pressure={pressure} "
+                             f"available_bytes={available} required_bytes={floor} pressure={pressure} "
                              f"swap_used_delta_bytes={swap_delta} swapout_delta_pages={swapout_delta}")
         wait(0.25)
 
 
 if __name__ == "__main__":
+    import argparse
+
     from examples.benchmarks.qwen_thor_diagonal_attention import nexus_resource_quote
     from pllm.runtime.host_swap import host_snapshot
 
-    check(nexus_resource_quote(), lambda: disk_usage(gettempdir()).free, host_snapshot, sleep)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serial-heads", action="store_true")
+    args = parser.parse_args()
+    check(nexus_resource_quote(serial_heads=args.serial_heads),
+          lambda: disk_usage(gettempdir()).free, host_snapshot, sleep, serial_heads=args.serial_heads)

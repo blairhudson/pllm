@@ -1,49 +1,56 @@
 # NEXUS SEAL: two serial query heads
 
-Generated CPU control only. Baseline: `2616db6b` implementation, `f4f79ecc`
-qualification, and `target/qwen-resource-runs/nexus-seal-2616db6b.json`. The
+Socket integration validated with generated CPU data. Baseline: `2616db6b`
+implementation, `f4f79ecc` qualification, and
+`target/qwen-resource-runs/nexus-seal-2616db6b.json`. The
 trained baseline is local layer 0, Q head 0, KV head 0, four prefill rows and
 one decode row, two selected tokens. Its **observed** aggregate sampled RSS
 was **7,881,621,504 B (7.34 GiB)**, leaving 708,313,088 B to the 8 GiB sampled
 ceiling. This is neither a two-head measurement nor an instantaneous bound.
 
-## Pinned boundary and generated control
+## Socket and benchmark boundary
 
-- `qwen_thor_diagonal_attention.py` installs one hook, feeds back head 0 only,
-  binds the model/revision/layer/head and opens one two-exchange session.
-  The external supervisor owns both the client/model worker and isolated
-  evaluator. `nexus_seal_role_check.py` pins checkout-vs-installed origins,
-  loader/content, interpreter isolation/cache modes and native artifacts.
-- `ckks_provider._options` rejects four NEXUS exchanges; `_serve` expects
-  `header + Q + K + V` on **every** encrypted-attention exchange and uses
-  transport ordinal directly as phase index into the two shapes. NEXUS never
-  installs `resident_pair`; that branch and its encrypted anchor implement
-  the polynomial arm, which the client explicitly rejects with NEXUS. Calling
-  `open_session` twice creates two key sets; resetting an ordinal would bypass
-  one-use state. The fixed **circuit** can share one key set: degree 32,768,
-  16,384 slots, 14 rescale levels, scale `2^40`, rotations `(4,32,256)`, one
-  relinearization key and unchanged relative-K, repeated-square and output
-  layouts. Neither the arithmetic nor key geometry depends on head identity.
-- `nexus_seal_serial_heads.py` tests the smallest dispatch seam: map
+- Default `--nexus-softmax` still feeds back head 0 using operator
+  `nexus_diagonal_attention`, two exchanges, and `Q + K + V` per phase.
+  `--serial-heads` selects `serial_nexus_attention` on the supervised route.
+  The existing locked reader verifies config and shard digests; serial
+  dispatch binds the config digest, model/revision, layer, ordered Q heads,
+  KV head, Q/KV counts, head width and phase shapes into the fresh CKKS session
+  alongside its cryptographic parameters. The loaded geometry is checked in
+  the layer-0 hook: 14 Q heads, two KV heads, seven Q heads per KV head,
+  mapping both Q heads 0 and 1 to KV head 0. The hook opens and checks both
+  contexts against their own clear recipe and eager FP32 before layer feedback.
+- The new operator keeps one setup and one unchanged arithmetic circuit:
+  degree 32,768, 16,384 slots, 14 rescale levels, scale `2^40`, rotations
+  `(4,32,256)`, one relinearization key, and the same relative-K,
+  repeated-square and output layouts. The polynomial resident-cache arm
+  still owns its distinct anchor/cache path.
+- `ckks_provider.py` and `nexus_seal_serial_heads.py` map transport
   ordinals `0,1,2,3` to `(prefill,0), (prefill,1), (decode,0), (decode,1)`
   and install **one phase-local K/V pair** with the first Q. The second Q
   uses that pair, then drops it. Decode installs a new full-prefix pair;
-  this does not implement cross-phase encrypted cache or a second key domain.
-  Setup is represented by one reference client and provider with one
-  arithmetic instance. Tests use clear slots, real request/reply state and
-  actual NEXUS packing/circuit; no keys are generated or serialized. They
-  compare 640 opened context lanes with separate dense causal softmax and
-  scalar NEXUS recipe references, check rotations, count four Q plus two K
-  plus two V imports, and check last-reference retirement in the fixture.
+  no encrypted K/V survives across phases. Tests use a real inherited-style
+  socket pair, `open_session`, `Connection`, evaluator entry and frame codecs
+  with fake setup/slots and actual NEXUS packing/circuit. They compare 640
+  opened lanes against dense causal softmax and scalar recipe references,
+  check rotations, and observe one mock key exchange and four Q plus two K
+  plus two V imports. Model-hook tests cover swapped heads and second-head
+  failure with unchanged output and phase records.
 - The outer phase/head and the inner session/binding/ordinal are checked
   before the evaluator loads operands. Wrong head, extra K/V, stale
   session/binding/phase, replayed query/reply and circuit failure burn state;
-  EOF requires explicit owner close and retirement. These are local lifecycle
+  premature EOF retires the evaluator with a failure exit. These are local lifecycle
   checks: the ordinal header does not authenticate ciphertext contents, and a
   trusted client can still mislabel Q or supply wrong K/V in a correctly formed
   first request. Per-head numerical references catch such mix-ups in the
-  qualification harness. Last-reference release is not native pool release or
-  secure erasure.
+   qualification harness. Last-reference release is not native pool release or
+   secure erasure.
+- The supervisor still owns the client/model worker and isolated evaluator.
+  Serial mode checks controller provenance before checkpoint admission and
+  evaluator provenance before its socket entry. `nexus_seal_role_check.py`
+  checks checkout versus installed origins, source/native loaders, provider
+  bytes, helper parity, interpreter isolation and cache flags. Both roles
+  pin the same new provider source; one-head checks retain historical pins.
 
 ## Coexistence estimates (bytes)
 
@@ -62,28 +69,31 @@ The baseline budget uses the matched **5,194,514,432 B** client RSS basis
 runtime/context/RNS allowance, then adds 25%: **8,454,825,600 B (7.87 GiB)**
 estimated process peak, just 135,108,992 B below the cap. Serial dispatch
 keeps the same key and circuit geometry; it adds a pair lifetime during the
-first open/second encryption. As a sensitivity, charging a whole additional
-full-sized pair on top of the original quote gives **8,474,496,640 B** after
-margin (115,437,952 B below cap). Neither estimate proves fit: changed
-overlap, context/pool high water, role transport and destructors can exceed
-these charges. Confirm phase-inclusive pricing before reusing or changing the
-one-head launch quote. Estimated two-head inner traffic is 65,061,512 B for
-four request/reply exchanges (no outer framing), plus one setup; measured
-one-head traffic was 560,248,500 B including 511,980,352 B of setup.
+first open/second encryption. The serial quote charges a full extra pair
+(15,736,832 B) before the same 25% margin: **8,474,496,640 B (7.89 GiB)**,
+**115,437,952 B (110.09 MiB) below the 8 GiB cap**. Head evaluation and both
+roles' first-request staging (up to four copies, 94,421,316 B combined before
+headers) fit in the quoted ingress-sized workspace alongside the same
+251,789,312 B circuit charge; the old and new Q never run concurrently.
+The serial launch floor is **11,291,728,800 B**, including the unchanged
+host reserve and cache allowances. This is an estimate. SEAL pool high water,
+native copies and destructors still need live confirmation. Estimated two-head
+inner traffic is 65,061,512 B (four exchanges, excluding outer framing);
+measured one-head traffic was 560,248,500 B including 511,980,352 B of setup.
 
 ## Gate for later trained 4+2
 
-1. Add an opt-in four-exchange **NEXUS-only** schedule to both actual socket
-   roles, preserving the one-head route and all other layouts. Bind model,
-   revision, layer, ordered head pair, KV group and schedule to the fresh
-   session; verify both Q heads map to KV head 0 from locked metadata. Use one
-   key generation/import and SEAL's real scale correction. Exercise the
-   actual transport under bad head/order, stale state, failure and EOF,
-   proving bounded requests, no partial phase feedback, zero old-phase
-   K/V and confirmed role retirement. Refresh both role/source provenance
-   checks to the exact reviewed code and artifact hashes before execution.
-2. Freeze offline interpreter, native dependencies, import roles and the
-   pinned local snapshot identity. Keep the independent FP32 pass. Use
+1. Independently review the live scope, including phase/role memory, levels,
+   termination and artifact custody. Check both roles offline on the frozen
+   interpreter and checkout before running. From the checkout root, run
+   `nexus_seal_role_check.py controller SITE --serial-heads` under
+   `-B -X pycache_prefix=/dev/null` with checkout `PYTHONPATH`, and
+   `nexus_seal_role_check.py evaluator SITE --serial-heads` under
+   `-I -B -X pycache_prefix=/dev/null`. The present checkout native artifact
+   fails the historical native hash; isolated installed provider is still
+   the old source and fails the new pin. Provide the reviewed pinned
+   artifacts in their respective environments before execution.
+2. Freeze the pinned local snapshot identity. Keep the independent FP32 pass. Use
    prompt IDs `[785,3974,13876,38835]`; feed back **both** layer-0 contexts
    in each phase and match the two selected IDs `[34208,916]` against FP32.
    Record per-phase **and per-head** score ranges (`|shifted| ≤ 2`), reciprocal
@@ -91,13 +101,12 @@ one-head traffic was 560,248,500 B including 511,980,352 B of setup.
    approximation versus independent FP32 (≤ `1e-4`), CKKS versus clear
    recipe (≤ `5e-5`), output level/scale and operation counts. Count
    one setup, four opens, eight input ciphertexts and all-link bytes.
-3. Validate the simultaneous phase/role quote, including native SEAL pool,
-   transport and failure/exit overlap, against the existing cap before a
-   serialized attempt. Preserve preflight and post-import launch checks,
-   evaluator admission, the 180 s worker deadline, normal pressure,
-   unchanged headroom policy, zero Swapouts and zero swap-used growth, and
-   **≤ 8,589,934,592 B aggregate sampled RSS**. The one-head launch floor
-   was 11,272,057,760 B and the ongoing floor 1 GiB. Record role-labeled
+3. Use `nexus_seal_preflight --serial-heads` and the benchmark's
+   `--nexus-softmax --serial-heads` in a serialized attempt only after review.
+   Preserve preflight and post-import launch checks, evaluator admission,
+   the 180 s worker deadline, normal pressure, 1 GiB ongoing reserve,
+   zero Swapouts and zero swap-used growth, and
+   **≤ 8,589,934,592 B aggregate sampled RSS**. Record role-labeled
    samples from startup/key import through both phases and retirement,
    including peak aggregate and minimum available; keep the external
    monitor active through cleanup and publication. Require clean child exits,

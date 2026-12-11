@@ -5,6 +5,10 @@ from importlib.machinery import ExtensionFileLoader, SourceFileLoader
 from importlib.util import find_spec
 from pathlib import Path
 import sys
+from sysconfig import get_path
+
+
+SERIAL_PROVIDER_SHA256 = "a30911ea061460fa8e9ce86c32fbd6641a04354795d8bfe9fe446a3ad368cee6"
 
 
 def verify(module, path, digest, loader_type):
@@ -16,12 +20,14 @@ def verify(module, path, digest, loader_type):
         raise ValueError(f"wrong content for {module}")
 
 
-def check(role, site):
+def check(role, site, *, serial_heads=False):
     source = Path.cwd() / "python"
     base, provider_hash = {
         "controller": (source, "93511a97d4840d777256cc75c9503e7f187f1af899a1444a61c53c50a1de0c89"),
         "evaluator": (site, "8373cfce75cf9ff47cb01ab2f59220952e40cbdac7425c36f156a6eb3e39efb4"),
     }[role]
+    if serial_heads:
+        provider_hash = SERIAL_PROVIDER_SHA256
     if (sys.flags.isolated != (role == "evaluator") or not sys.dont_write_bytecode
             or sys.pycache_prefix != "/dev/null" or not Path("/dev/null").is_char_device()):
         raise ValueError("wrong role or bytecode-cache mode")
@@ -39,4 +45,11 @@ def check(role, site):
 
 
 if __name__ == "__main__":
-    check(sys.argv[1], Path(sys.argv[2]))
+    if len(sys.argv) == 3 and sys.argv[1] == "--serial-evaluator":
+        check("evaluator", Path(get_path("purelib")), serial_heads=True)
+        from pllm.runtime.ckks_provider import _main
+
+        raise SystemExit(_main(int(sys.argv[2])))
+    if len(sys.argv) != 3 and sys.argv[3:] != ["--serial-heads"]:
+        raise SystemExit("expected ROLE SITE [--serial-heads] or --serial-evaluator FD")
+    check(sys.argv[1], Path(sys.argv[2]), serial_heads=sys.argv[3:] == ["--serial-heads"])
