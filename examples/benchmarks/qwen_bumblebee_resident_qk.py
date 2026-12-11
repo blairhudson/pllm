@@ -129,7 +129,7 @@ def _prepare(rows, gamma, sources, session, request, *, pins=(), context=False, 
         PROFILE, key.linear.MODEL, key.linear.REVISION, pins, public, key.TOKENS, key.SCHEDULE,
         rows.shape, [matrix.shape for matrix, _ in sources], "float32",
         key.WIDTH, QUERY_HEADS, key.HEADS, key.DIM, wide.RADIX, wide.RADIX_FLOOR_BITS,
-        *(["producer-box-context-v1"] if refined_context else []),
+        *(["paired-column-context-v1"] if refined_context else []),
     ], separators=(",", ":")).encode()).digest()
     ids = plan, session, request
     book = wide.codebook("radix255", gamma)

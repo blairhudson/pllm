@@ -65,21 +65,128 @@ def _validate_producer(row, weights, bias):
 
 def floor_box_intervals(row, weights, bias):
     """Exact per-lane interval over the full signed radix input code box."""
+    return _projection_box(row, weights, bias)[1]
+
+
+def _projection_box(row, weights, bias, *, paired=False):
     _validate_producer(row, weights, bias)
     wide = resident.wide
     radius = wide.PROFILES["radix255"]
     divisor = 1 << wide.RADIX_FLOOR_BITS
     words = weights.values.tolist()
     bias_codes = bias.tolist()
-    result = []
+    affine, intervals = [], []
     for i, (j, a, b) in enumerate(zip(row.partner, row.diagonal, row.cross, strict=True)):
+        if paired and j != (i ^ (resident.key.DIM // 2)):
+            raise ValueError("paired column proof requires canonical RoPE partners")
         center = a * bias_codes[i] + b * bias_codes[j]
-        spread = radius * sum(abs(a * x + b * y) for x, y in zip(words[i], words[j], strict=True))
+        coefficients = tuple(a * x + b * y for x, y in zip(words[i], words[j], strict=True))
+        spread = radius * sum(map(abs, coefficients))
         lo, hi = center - spread, center + spread
         if max(abs(lo), abs(hi)) > row.wide_bounds[i]:
             raise ValueError("box proof exceeds committed projection envelope")
-        result.append((lo // divisor, hi // divisor))
-    return tuple(result)
+        intervals.append((lo // divisor, hi // divisor))
+        if paired:
+            affine.append((center, coefficients))
+    return tuple(affine), tuple(intervals)
+
+
+def _product_interval(q, k):
+    products = tuple(a * b for a in q for b in k)
+    return min(products), max(products)
+
+
+def _pair_support(affine, rectangle, radius, divisor):
+    """Enclose the pair dot using one common input box on the affine side."""
+    center0, center1, columns = affine
+    endpoints = []
+    for k0 in set(rectangle[0]):
+        for k1 in set(rectangle[1]):
+            center = k0 * center0 + k1 * center1
+            spread = radius * sum(abs(k0 * a + k1 * b) for a, b in columns)
+            # floor(A/D)=(A-r)/D, including negative A, with 0 <= r <= D-1.
+            lower = center - spread - (divisor - 1) * (max(k0, 0) + max(k1, 0))
+            upper = center + spread + (divisor - 1) * (max(-k0, 0) + max(-k1, 0))
+            endpoints.append((-(-lower // divisor), upper // divisor))
+    return min(lo for lo, _ in endpoints), max(hi for _, hi in endpoints)
+
+
+def _paired_interval(q_affine, q_box, k_affine, k_box, radius, divisor):
+    (lo0, hi0), (lo1, hi1) = (_product_interval(q, k) for q, k in zip(q_box, k_box, strict=True))
+    q_lo, q_hi = _pair_support(q_affine, k_box, radius, divisor)
+    k_lo, k_hi = _pair_support(k_affine, q_box, radius, divisor)
+    # A second rectangle in the sum/difference basis preserves cancellation
+    # when both producers are correlated. Its dot is twice the original dot.
+    q_axes = tuple(_pair_support(q_affine, ((1, 1), (sign, sign)), radius, divisor) for sign in (1, -1))
+    k_axes = tuple(_pair_support(k_affine, ((1, 1), (sign, sign)), radius, divisor) for sign in (1, -1))
+    (plus_lo, plus_hi), (minus_lo, minus_hi) = (
+        _product_interval(q, k) for q, k in zip(q_axes, k_axes, strict=True)
+    )
+    lower = max(lo0 + lo1, q_lo, k_lo, -(-(plus_lo + minus_lo) // 2))
+    upper = min(hi0 + hi1, q_hi, k_hi, (plus_hi + minus_hi) // 2)
+    if lower > upper:
+        raise ValueError("paired column score interval is empty")
+    return lower, upper
+
+
+def _pair_columns(affine, width):
+    half = width // 2
+    pairs = {}
+    for start in range(0, len(affine), width):
+        for lane in range(start, start + half):
+            center0, cols0 = affine[lane]
+            center1, cols1 = affine[lane + half]
+            pairs[lane] = (center0, center1, tuple((a, b) for a, b in zip(cols0, cols1, strict=True) if a or b))
+    return pairs
+
+
+def producer_paired_score_intervals(prepared):
+    """Bound independent token boxes using the same columns within each RoPE pair."""
+    owner = prepared.composition
+    weights, bindings, _, _, _, biases, _ = prepared.keys
+    if bindings != owner.kv.keys:
+        raise ValueError("paired proof K rows differ from committed owner")
+    for array in (prepared.query_weights.values, prepared.query_weights.scales, prepared.query_bias,
+                  weights.values, weights.scales, *biases):
+        _require_bytes_backing(array)
+    width = resident.key.DIM
+    query, q_box = _projection_box(owner.projection, prepared.query_weights, prepared.query_bias, paired=True)
+    query = _pair_columns(query, width)
+    half = width // 2
+    repeats = resident.QUERY_HEADS // resident.key.HEADS
+    radius = resident.wide.PROFILES["radix255"]
+    divisor = 1 << resident.wide.RADIX_FLOOR_BITS
+    heads = [[] for _ in range(resident.QUERY_HEADS)]
+    for row, bias in zip(bindings, biases, strict=True):
+        keys, k_box = _projection_box(row, weights, bias, paired=True)
+        keys = _pair_columns(keys, width)
+        for h, head in enumerate(heads):
+            lower, upper = 0, 0
+            for lane in range(half):
+                q = h * width + lane
+                k = h // repeats * width + lane
+                lo, hi = _paired_interval(
+                    query[q], (q_box[q], q_box[q + half]),
+                    keys[k], (k_box[k], k_box[k + half]), radius, divisor,
+                )
+                lower += lo
+                upper += hi
+            head.append((lower, upper))
+    return tuple(map(tuple, heads))
+
+
+def _score_bounds(intervals):
+    return tuple(tuple(max(abs(lo), abs(hi)) for lo, hi in head) for head in intervals)
+
+
+def _score_range_summary(bounds, scale):
+    bound, head, position = max(
+        (bound, -h, -t) for h, row in enumerate(bounds) for t, bound in enumerate(row)
+    )
+    return {
+        "max_score_code_bound": bound, "head": -head, "key_index": -position, "score_scale": scale,
+        "logit_range_pass": bound <= 4 * scale, "signed_gap_pass": bound < 2**62,
+    }
 
 
 def producer_box_score_bounds(prepared):
@@ -184,13 +291,18 @@ class _ContextApproval:
         for row, bias in zip(v_rows, v_bias, strict=True):
             _validate_producer(row, v, bias)
         q = owner.projection
+        scale = q.floor_scale * k_rows[0].floor_scale
+        bounds = _score_bounds(producer_paired_score_intervals(prepared))
+        summary = _score_range_summary(bounds, scale)
+        if not (summary["logit_range_pass"] and summary["signed_gap_pass"]):
+            raise ValueError(f"paired public score certificate refused: {json.dumps(summary, sort_keys=True)}")
         self._context = ExactDecodeContext(
-            f"{owner.score_operation()}.sum", q.floor_scale * k_rows[0].floor_scale,
-            producer_box_score_bounds(prepared), tuple(row.operation().hex() for row in v_rows),
+            f"{owner.score_operation()}.sum", scale,
+            bounds, tuple(row.operation().hex() for row in v_rows),
             v_rows[0].floor_scale, tuple(row.floor_bounds for row in v_rows),
         )
         self._fingerprint = sha256(json.dumps([
-            "pllm.bumblebee.producer-box-context-approval.v1", resident.PROFILE, pins,
+            "pllm.bumblebee.paired-column-context-approval.v1", resident.PROFILE, pins,
             q.plan.hex(), q.session.hex(), q.request.hex(), owner.context_fingerprint(self._context),
         ], separators=(",", ":")).encode()).hexdigest()
         self._prepared = prepared
@@ -270,7 +382,8 @@ def owner_envelopes(composition):
 
 def range_oracle(score_bounds, score_scale, value_bounds):
     """Exact arithmetic only; inputs must already have authenticated owner geometry."""
-    score = max(map(max, score_bounds))
+    summary = _score_range_summary(score_bounds, score_scale)
+    score = summary["max_score_code_bound"]
     weighted = 2**21 * max(map(sum, zip(*value_bounds, strict=True)))
     return {
         "score_code_bound": score,
@@ -278,7 +391,8 @@ def range_oracle(score_bounds, score_scale, value_bounds):
         "logit_score_limit_inclusive": 4 * score_scale,
         "weighted_code_bound": weighted,
         "weighted_code_limit_exclusive": 2**62,
-        "logit_range_pass": score <= 4 * score_scale and score < 2**62,
+        "logit_range_pass": summary["logit_range_pass"],
+        "signed_gap_pass": summary["signed_gap_pass"],
         "weighted_range_pass": weighted < 2**62,
     }
 

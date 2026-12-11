@@ -3,6 +3,7 @@
 from dataclasses import replace
 from fractions import Fraction
 from itertools import product
+import json
 
 import numpy as np
 import pytest
@@ -20,6 +21,7 @@ def no_material(monkeypatch):
 
     monkeypatch.setattr(shared_mpc, "ReferenceDealer", forbidden)
     monkeypatch.setattr(resident.key, "_read_bounded_checkpoint", forbidden)
+    monkeypatch.setattr(resident, "_read_joined_source", forbidden)
 
 
 @pytest.fixture
@@ -33,7 +35,7 @@ def test_generated_owner_and_exact_quote():
     evidence = proof.generated_proof()
     assert evidence["profile"] == "pllm.generated.exact-decode-context.q20.v1"
     assert evidence["score_bounds_match_owner"] and evidence["value_bounds_match_owner"]
-    assert evidence["logit_range_pass"] and evidence["weighted_range_pass"]
+    assert evidence["logit_range_pass"] and evidence["signed_gap_pass"] and evidence["weighted_range_pass"]
     assert evidence["logit_absolute_bound"] == Fraction(62_294_101_428_965, 140_737_488_355_328)
     assert evidence["weighted_code_bound"] == 10_909_216_931_840
     quote = evidence["generated_estimate"]
@@ -350,3 +352,98 @@ def test_context_approval_rejects_writable_backing_even_with_readonly_flags(role
         object.__setattr__(prepared, name, (aliased(weights), *rest))
     with pytest.raises(ValueError, match="immutable bytes backing"):
         proof._ContextApproval(prepared)
+
+
+def test_paired_interval_contains_exhaustive_negative_biased_floor_products():
+    radius, divisor = 2, 4
+    inputs = tuple(product(range(-radius, radius + 1), repeat=2))
+
+    def points(affine):
+        c0, c1, columns = affine
+        return tuple(
+            ((c0 + sum(x * a for x, (a, _) in zip(row, columns, strict=True))) // divisor,
+             (c1 + sum(x * b for x, (_, b) in zip(row, columns, strict=True))) // divisor)
+            for row in inputs
+        )
+
+    affines = tuple((c0, c1, ((a, b), (b, -a)))
+                    for c0, c1, a, b in product((-3, 1), (-5, 2), range(-2, 3), range(-2, 3)))
+    samples = tuple((affine, points(affine)) for affine in affines)
+    for (q, q_points), (k, k_points) in product(samples, repeat=2):
+        q_box, k_box = (tuple((min(axis), max(axis)) for axis in zip(*pts)) for pts in (q_points, k_points))
+        lo, hi = proof._paired_interval(q, q_box, k, k_box, radius, divisor)
+        actual = [q0 * k0 + q1 * k1 for (q0, q1), (k0, k1) in product(q_points, k_points)]
+        assert lo <= min(actual) <= max(actual) <= hi
+
+
+def _prepared_paired(kind):
+    rows, gamma, k, v, q = generated.fixture()
+    if kind == "dense":
+        rows, gamma, (q, k) = resident.precision._fixture()
+        v = np.roll(k[0], 9, axis=1) * np.float32(8), -k[1] * np.float32(8)
+    elif kind in ("cancel", "aligned"):
+        for weights, _ in (q, k):
+            weights[:, 0] = 2**-14  # Keep both BFV limb planes admissible.
+            weights[31::64, 0] = weights[63::64, 0] = 2**-4
+        if kind == "cancel":
+            k[0][63::64, 0] *= -1
+    elif kind == "rescued":
+        q[0][:] *= np.float32(1.25)
+    return resident._prepare(rows, gamma, (k, v, q), b"s" * 32, b"r" * 32, refined_context=True)
+
+
+@pytest.mark.parametrize("kind", ["sparse", "rescued", "cancel", "aligned", "dense"])
+def test_paired_producer_certificate_generated_profiles(kind, monkeypatch):
+    prepared = _prepared_paired(kind)
+    owner = prepared.composition
+    scale = owner.projection.floor_scale * owner.kv.keys[0].floor_scale
+    old = proof.producer_box_score_bounds(prepared)
+    signed = proof.producer_paired_score_intervals(prepared)
+    bounds = proof._score_bounds(signed)
+    assert all(new <= original for row, prior in zip(bounds, old, strict=True)
+               for new, original in zip(row, prior, strict=True))
+    if kind == "cancel":
+        assert max(map(max, old)) > 4 * scale >= max(map(max, bounds))
+    # Approval must consume the paired result in the existing bound descriptor.
+    monkeypatch.setattr(proof, "producer_paired_score_intervals", lambda instance: signed if instance is prepared else ())
+    if kind in ("aligned", "dense"):
+        with pytest.raises(ValueError, match="paired public score certificate refused") as exc:
+            proof._ContextApproval(prepared)
+        summary = json.loads(str(exc.value).split(": ", 1)[1])
+        assert not summary["logit_range_pass"]
+        assert summary["max_score_code_bound"] == bounds[summary["head"]][summary["key_index"]] > 4 * scale
+        assert summary["signed_gap_pass"] == (summary["max_score_code_bound"] < 2**62)
+    else:
+        approval = proof._ContextApproval(prepared)
+        assert approval.context.score_bounds == bounds
+        assert owner.context_fingerprint(approval.context) != owner.context_fingerprint(
+            replace(approval.context, score_bounds=((0,) * 5,) * resident.QUERY_HEADS)
+        )
+        approval.retire()
+        with pytest.raises(ValueError, match="not issued"):
+            proof._ContextApproval(prepared)
+
+
+@pytest.mark.parametrize("bound,scale,ranged,gap", [
+    (4, 1, True, True), (5, 1, False, True),
+    (2**62, 2**60, True, False), (2**62, 1, False, False),
+])
+def test_score_diagnostic_keeps_range_and_signed_gap_independent(bound, scale, ranged, gap):
+    assert proof._score_range_summary(((0, bound), (bound, 0)), scale) == {
+        "max_score_code_bound": bound, "head": 0, "key_index": 1, "score_scale": scale,
+        "logit_range_pass": ranged, "signed_gap_pass": gap,
+    }
+
+
+def test_paired_proof_rejects_substituted_k_rows_and_immutable_bias():
+    prepared = _prepared_paired("sparse")
+    weights, rows, products, inputs, steps, biases, limbs = prepared.keys
+    with pytest.raises(ValueError, match="K rows differ"):
+        proof.producer_paired_score_intervals(replace(
+            prepared, keys=(weights, rows[::-1], products, inputs, steps, biases, limbs),
+        ))
+    altered = resident.wide._freeze_array(biases[0] + 1)
+    with pytest.raises(ValueError, match="differs from committed producer"):
+        proof.producer_paired_score_intervals(replace(
+            prepared, keys=(weights, rows, products, inputs, steps, (altered, *biases[1:]), limbs),
+        ))
