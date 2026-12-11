@@ -80,6 +80,34 @@ def _stat_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
             info.st_mtime_ns, info.st_ctime_ns)
 
 
+def _open_checked_regular(path, target_identity, *, changed, follow_symlinks):
+    """Return an owned descriptor after a nonblocking open and target check."""
+    nonblock = getattr(os, "O_NONBLOCK", None)
+    nofollow = 0 if follow_symlinks else getattr(os, "O_NOFOLLOW", None)
+    if nonblock is None or nofollow is None:
+        raise changed
+    fd = os.open(path, os.O_RDONLY | nonblock | nofollow | getattr(os, "O_CLOEXEC", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or _stat_identity(info) != target_identity:
+            raise changed
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_checkpoint_stream(path, target_identity, *, changed):
+    # Logical snapshot entries may be symlinks; callers also check the
+    # admitted directory entry and target identities after reading.
+    fd = _open_checked_regular(path, target_identity, changed=changed, follow_symlinks=True)
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _checkpoint_identity(path: Path) -> tuple[int, ...]:
     info = path.stat()
     if not stat.S_ISREG(info.st_mode):
@@ -100,9 +128,9 @@ def _read_range(path, identity, offset, size, *, limit=_MAX_SOURCE_BYTES):
     if (type(offset) is not int or type(size) is not int or offset < 0
             or not 0 <= size <= min(limit, _DECODER_METADATA_BYTES) or offset + size > identity[9]):
         raise DelegatedSourceError("GKM source read range exceeds admitted file bounds")
-    with path.open("rb") as stream:
-        if _stat_identity(os.fstat(stream.fileno())) != identity[6:]:
-            raise DelegatedSourceError("GKM source changed before reading")
+    with _open_checkpoint_stream(
+        path, identity[6:], changed=DelegatedSourceError("GKM source changed before reading"),
+    ) as stream:
         stream.seek(offset)
         raw = stream.read(size)
         if len(raw) != size or _stat_identity(os.fstat(stream.fileno())) != identity[6:]:
@@ -201,7 +229,9 @@ class _FixedReader:
             raise DelegatedSourceError("GKM source changed while hashing")
 
     def __enter__(self):
-        self.stream = self.path.open("rb")
+        self.stream = _open_checkpoint_stream(
+            self.path, self.identity[6:], changed=DelegatedSourceError("GKM source changed while hashing"),
+        )
         try:
             self._check()
         except BaseException:

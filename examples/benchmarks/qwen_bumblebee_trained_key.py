@@ -201,17 +201,15 @@ def _pinned_qk_files(cache_root):
 
 
 def _read_pinned_qk_config(path, identity, check_membership):
-    from pllm.runtime.source_io import _stat_identity
+    from pllm.runtime.source_io import _open_checked_regular, _stat_identity
 
     size = identity[9]
     if not 0 < size <= STAGED_HEADER_LIMIT:
         raise ValueError("Q+K config exceeds bounded read size")
     check_membership()
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    fd = _open_checked_regular(path, identity[6:], follow_symlinks=False,
+                               changed=ValueError("Q+K config changed before reading"))
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or _stat_identity(info) != identity[6:]:
-            raise ValueError("Q+K config changed before reading")
         raw = os.read(fd, size)
         if len(raw) != size or _stat_identity(os.fstat(fd)) != identity[6:]:
             raise ValueError("Q+K config changed while reading")

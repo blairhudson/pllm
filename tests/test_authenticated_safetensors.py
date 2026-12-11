@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sys
+import time
 import weakref
 from dataclasses import replace
 from pathlib import Path
@@ -168,13 +169,20 @@ def generated_hub_lock(tmp_path):
 def test_generated_exact_lock_to_authenticated_frames(generated_hub_lock, monkeypatch):
     root, logical, blob, model, pins, inventory = generated_hub_lock
     open_path = type(root).open
+    open_fd = os.open
 
     def metadata_only(path, *args, **kwargs):
         assert path not in (logical, blob), "weight opened outside the retained descriptor"
         return open_path(path, *args, **kwargs)
 
+    def metadata_fd_only(path, *args, **kwargs):
+        assert path not in (logical, blob), "weight opened during metadata lock selection"
+        return open_fd(path, *args, **kwargs)
+
     monkeypatch.setattr(type(root), "open", metadata_only)
-    selection = _select_lock(root, model, pins, source_limit=4 * LEAF, cancelled=lambda: False)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "open", metadata_fd_only)
+        selection = _select_lock(root, model, pins, source_limit=4 * LEAF, cancelled=lambda: False)
     assert selection.shard_name == logical.name and selection.blob.path == str(blob)
     assert selection.config == b'{"model_type":"qwen2"}'
     assert selection.snapshot_pins == pins
@@ -217,6 +225,7 @@ def test_generated_exact_lock_to_authenticated_metadata(generated_hub_lock, monk
 @pytest.mark.parametrize("fault", [
     None, "manifest", "inventory", "rotary", "totals", "trailing", "overflow",
     "terminal", "lock_budget", "metadata_budget", "late_retirement", "blob",
+    "valid_cache_metadata", "config_fifo", "resolver_fifo", "tokenizer_fifo",
 ])
 def test_supervised_metadata_packet(generated_hub_lock, tmp_path, monkeypatch, fault):
     fixture = Path(__file__).resolve().parents[1] / "crates/pllm-compiler/tests/fixtures/fss_decoder"
@@ -227,6 +236,24 @@ def test_supervised_metadata_packet(generated_hub_lock, tmp_path, monkeypatch, f
     from metadata_quote import LOCK_PRICE, MetadataContract, canonical
 
     root, _, blob, model, _, _ = generated_hub_lock
+    fifo_member = {
+        "config_fifo": "config.json",
+        "resolver_fifo": ".pllm-model.json",
+        "tokenizer_fifo": "tokenizer.json",
+    }.get(fault)
+    if fifo_member and not (hasattr(os, "mkfifo") and hasattr(os, "O_NONBLOCK")):
+        pytest.skip("requires nonblocking FIFO support")
+    if fault in {"valid_cache_metadata", "resolver_fifo"}:
+        (root / ".pllm-model.json").write_text(json.dumps({
+            "schema": 1, "repo_id": model.source, "revision": model.revision,
+            "commit": model.revision, "files": [],
+        }), encoding="utf-8")
+    if fault in {"valid_cache_metadata", "tokenizer_fifo"}:
+        for name in ("config.json", "tokenizer.json"):
+            logical = root / name
+            target = blob.parent / hashlib.sha256(logical.read_bytes()).hexdigest()
+            logical.rename(target)
+            logical.symlink_to(f"../../blobs/{target.name}")
     # Pins are frozen independently of the selected files and child output.
     pins = {
         "checkpoint": "fe8f2df1f404d3d6f109f02012312f575dc2b010953b2e0ecdaabb4866fefe9f",
@@ -306,6 +333,43 @@ sys.stdout.buffer.write(bytes.fromhex(terminal))
         published.append(path.name)
         write(path, *parts)
 
+    fifo_descriptors, cache_opens = [], []
+    if fifo_member:
+        logical = root / fifo_member
+        target = logical.resolve(strict=True)
+        open_fd, open_path = os.open, Path.open
+
+        def swap_at_open(path, flags, *args, **kwargs):
+            if path != logical:
+                return open_fd(path, flags, *args, **kwargs)
+            assert flags & os.O_NONBLOCK  # Fail before creating a FIFO on regression.
+            assert len(children) == 2 and all(child.returncode is None for child in children)
+            assert domain["_CONTROLLED_ENTRY"].scope.thread.is_alive()
+            assert dict(ledger._capacity._owners) != owners[0]
+            assert dict(ledger._disk_capacity._owners) != owners[1]
+            target.rename(target.with_name("original-" + target.name))
+            os.mkfifo(target)
+            fd = open_fd(path, flags, *args, **kwargs)
+            fifo_descriptors.append(fd)
+            return fd
+
+        def refuse_blocking_path_open(path, *args, **kwargs):
+            assert path != logical, "exact lock attempted a blocking metadata open"
+            return open_path(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", swap_at_open)
+        monkeypatch.setattr(Path, "open", refuse_blocking_path_open)
+    elif fault == "valid_cache_metadata":
+        open_fd = os.open
+
+        def track_cache_open(path, flags, *args, **kwargs):
+            if isinstance(path, Path) and path.parent == root:
+                assert flags & os.O_NONBLOCK
+                cache_opens.append(path.name)
+            return open_fd(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", track_cache_open)
+
     monkeypatch.setattr(join.ExecutionResourceScope, "launch", track_launch)
     monkeypatch.setattr(join, "_select_lock", track_lookup)
     monkeypatch.setattr(join, "_write_input", track_write)
@@ -322,7 +386,7 @@ sys.stdout.buffer.write(bytes.fromhex(terminal))
 
         monkeypatch.setattr(join.ExecutionResourceScope, "_join_monitor", veto_after_retirement)
 
-    if fault is None:
+    if fault in {None, "valid_cache_metadata"}:
         remove_scratch = shutil.rmtree
 
         def inspect_scratch(path, *args, **kwargs):
@@ -347,7 +411,8 @@ sys.stdout.buffer.write(bytes.fromhex(terminal))
     def run():
         result.append(join.supervise_generated_metadata(root, model, contract, **options))
 
-    if fault is None:
+    started = time.monotonic()
+    if fault in {None, "valid_cache_metadata"}:
         run()
         assert result[0] == dict(execution_admitted=False, tensors=2, rotary_tables=1,
                                  lock_read_bytes=LOCK_PRICE.read_bytes,
@@ -365,16 +430,30 @@ sys.stdout.buffer.write(bytes.fromhex(terminal))
             "terminal": "metadata terminal differs",
             "blob": "metadata reader failed",
             "late_retirement": "late metadata publication veto",
+            "config_fifo": "source changed before reading",
+            "resolver_fifo": r"invalid \.pllm-model\.json",
+            "tokenizer_fifo": "source changed while hashing",
         }.get(fault, "metadata acknowledgement differs")
         with pytest.raises((ValueError, RuntimeError), match=reason):
             run()
         assert result == []
+    if fifo_member:
+        assert time.monotonic() - started < options["timeout"]
+        fd, = fifo_descriptors
+        with pytest.raises(OSError):
+            os.fstat(fd)
+    if fault == "valid_cache_metadata":
+        assert cache_opens == [".pllm-model.json", "config.json", "tokenizer.json"]
     if fault in {"lock_budget", "metadata_budget"}:
         assert not lookup and not children and not published
     else:
         assert lookup == [True] and all(child.returncode is not None for child in children)
-        expected = ["quote.packet", "reader.json"] if fault in {
-            None, "terminal", "late_retirement", "blob"} else ["quote.packet"]
+        if fifo_member:
+            expected = []
+        elif fault in {None, "valid_cache_metadata", "terminal", "late_retirement", "blob"}:
+            expected = ["quote.packet", "reader.json"]
+        else:
+            expected = ["quote.packet"]
         assert published == expected
     assert list(scratch.iterdir()) == []
     assert dict(ledger._capacity._owners) == owners[0]

@@ -1291,6 +1291,9 @@ The generated-only `supervise_generated_metadata` caller uses the same
 scope, children, leases and terminal handoff as the generated streaming
 quote. It charges the lock's logical reads, hashes and membership walks
 before lookup, separately from the retained reader's header/hash price.
+The exact lock opens config, resolver and streamed metadata nonblocking
+and checks regular-file descriptor identity before reading, including for
+permitted Hugging Face cache symlinks.
 The quote role receives the locked config, reviewed manifest and independent
 manifest pin. Its `quote.ack` must be atomic, at most 4 KiB, and exactly match
 the canonical acknowledgement (manifest, inventory and rotary digests and
@@ -1306,8 +1309,10 @@ Frozen checkpoint-free command from repository root:
 ```
 
 This packet uses an owned Python subprocess double for the native role and
-fixture telemetry; it does not validate a Rust acknowledgement producer or
-real resource fit. For a real packet, still obtain independently reviewed
+fixture telemetry. It exercises FIFO swaps at config, resolver and streamed
+tokenizer open, plus a valid direct resolver and cache-linked metadata.
+It does not validate a Rust acknowledgement producer or real resource fit.
+For a real packet, still obtain independently reviewed
 exact-revision lock/config/tokenizer/checkpoint pins, the shard extent and
 physical layout and dtypes, per-table rotary digests, native totals and peak
 bound for the exact executable, and validate the real native metadata

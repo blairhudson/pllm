@@ -935,7 +935,9 @@ def test_shared_hasher_uses_finite_reads_and_detects_mutation(tmp_path, monkeypa
     write_source_fixture(tmp_path)
     admitted = admit(tmp_path)
     target = tmp_path / "model.safetensors"
-    original_open = Path.open
+    from pllm.runtime import source_io
+
+    original_open = source_io._open_checkpoint_stream
     reads = []
 
     class ChangingStream:
@@ -950,15 +952,15 @@ def test_shared_hasher_uses_finite_reads_and_detects_mutation(tmp_path, monkeypa
             assert len(reads) == 1, "hasher chased a mutated source tail"
             assert 0 < count <= min(64 << 10, dict(admitted._identities)[target.name][9])
             value = self.inner.read(count)
-            with original_open(target, "ab" if change == "grow" else "wb") as writer:
+            with target.open("ab" if change == "grow" else "wb") as writer:
                 writer.write(b"changed")
             return value
 
-    def opened(path, mode="r", *args, **kwargs):
-        stream = original_open(path, mode, *args, **kwargs)
-        return ChangingStream(stream) if path == target and mode == "rb" else stream
+    def opened(path, *args, **kwargs):
+        stream = original_open(path, *args, **kwargs)
+        return ChangingStream(stream) if path == target else stream
 
-    monkeypatch.setattr(Path, "open", opened)
+    monkeypatch.setattr(source_io, "_open_checkpoint_stream", opened)
     with pytest.raises(ValueError, match="changed"):
         source._locked(admitted.path, admitted.model, admitted.source_float32_bytes,
                        admitted._identities)

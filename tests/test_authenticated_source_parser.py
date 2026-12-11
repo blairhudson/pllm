@@ -537,7 +537,7 @@ def test_per_read_identity_check_cannot_be_replaced_by_initial_or_final_check(
 
 def _change_inside_stream_read(monkeypatch, root, boundary, change, restore=None):
     """Keep real open/seek/read/stat calls; change only after the fd precheck."""
-    original_open = Path.open
+    original_open = source_io._open_checkpoint_stream
     original_range = source_io._read_range
     reads = []
 
@@ -567,7 +567,7 @@ def _change_inside_stream_read(monkeypatch, root, boundary, change, restore=None
 
     def open_stream(path, *args, **kwargs):
         stream = original_open(path, *args, **kwargs)
-        if path == root / boundary[0] and args == ("rb",) and not kwargs:
+        if path == root / boundary[0]:
             return ChangingStream(stream, path)
         return stream
 
@@ -580,7 +580,7 @@ def _change_inside_stream_read(monkeypatch, root, boundary, change, restore=None
             if restore is not None:
                 restore()
 
-    monkeypatch.setattr(Path, "open", open_stream)
+    monkeypatch.setattr(source_io, "_open_checkpoint_stream", open_stream)
     monkeypatch.setattr(source_io, "_read_range", range_then_restore)
     return reads
 
