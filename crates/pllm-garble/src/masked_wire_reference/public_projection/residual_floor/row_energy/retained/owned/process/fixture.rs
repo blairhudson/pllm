@@ -267,7 +267,11 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
     assert_eq!(trace.gamma_receipts.get(), 0b11);
     assert!(paths.iter().all(|path| !path.exists()));
     let material_before = trace.sent_material.get();
-    let result = rmsnorm::issue_pair(gamma, schedule.into(), reissued);
+    let retired = Cell::new(None);
+    let result = rmsnorm::issue_pair(gamma, schedule.into(), reissued, &retired);
+    if matches!(case, PAIR | PAIR_LATE) {
+        assert_eq!(retired.get(), Some(true), "{case}: dealer retirement");
+    }
     let (ready, grants, staged) = match case {
         PAIR => (0b11, 0b11, 0b11),
         PAIR_LATE => (0b11, 0b11, 0b01),

@@ -2,12 +2,15 @@
 //! linear images of gamma's words; no new mask or activation material exists.
 use super::*;
 use pllm_core::streamed_matrix::{accumulate_resident, MatrixGeometry, MatrixLayout};
+use std::cell::Cell;
 
 const READY: &[u8; 8] = b"PLLMUR01";
 const GRANT: &[u8; 8] = b"PLLMUG01";
 const STAGED: &[u8; 8] = b"PLLMUS01";
 const TERMINAL: [u8; 1] = [10];
 const RING_MASK: u64 = (1 << OUTPUT_BITS) - 1;
+const PACKED_COEFFICIENT_BYTES: usize = size_of::<[[i16; WIDTH]; 2]>();
+const _: () = assert!(PACKED_COEFFICIENT_BYTES == 3_584);
 
 fn row_key(row: Position) -> [u8; 32] {
     Sha256::new()
@@ -56,27 +59,70 @@ fn pair_binding(
     Ok(h.finalize().into())
 }
 
-struct PairPermit<'b, Owner> {
+struct PairPermit<'b, 'trace, Tile, Predecessor> {
     dots: Zeroizing<[u64; 2]>,
-    owner: Owner,
-    _lease: Lease<'b>,
+    tiles: Option<[Tile; TILES]>,
+    gamma_lease: Option<Lease<'b>>,
+    predecessor: Predecessor,
+    lease: Lease<'b>,
+    retirement: Retirement<'trace, Tile>,
 }
 
-fn reserve<'b, Owner>(budget: &'b arithmetic::Budget) -> Result<Lease<'b>, Error> {
-    // Borrow fixture coefficient rows and gamma's charged backings. Charge
-    // transition metadata, one reused decoded tile, control and peer scratch.
-    budget
-        .reserve(
-            size_of::<PairPermit<'_, Owner>>()
-                + size_of::<GammaSchedule>()
-                + size_of::<Sha256>()
-                + size_of::<MatrixGeometry>()
-                + size_of::<[u64; MAX_LANES]>()
-                + size_of::<[*const u64; TILES]>()
-                + 4 * CONTROL_BYTES
-                + 3 * 32,
-        )
-        .map_err(arithmetic_error)
+struct Retirement<'trace, Tile> {
+    before_gamma: usize,
+    native_tile_charge: usize,
+    addresses: [*const u64; TILES],
+    values: fn(&Tile) -> &[u64],
+    observed: &'trace Cell<Option<bool>>,
+}
+
+impl<Tile, Predecessor> PairPermit<'_, '_, Tile, Predecessor> {
+    fn workspace_bytes() -> usize {
+        size_of::<Self>()
+            + size_of::<GammaSchedule>()
+            + size_of::<Sha256>()
+            + size_of::<MatrixGeometry>()
+            + size_of::<[u64; MAX_LANES]>()
+            + 4 * CONTROL_BYTES
+            + 3 * 32
+    }
+
+    fn reserve(budget: &arithmetic::Budget) -> Result<Lease<'_>, Error> {
+        // The borrowed static rows have no admitted source owner. Charge their
+        // packed representation once per principal, plus the reused decode tile.
+        budget
+            .reserve(PACKED_COEFFICIENT_BYTES + Self::workspace_bytes())
+            .map_err(arithmetic_error)
+    }
+}
+
+impl<Tile, Predecessor> Drop for PairPermit<'_, '_, Tile, Predecessor> {
+    fn drop(&mut self) {
+        let budget = self.lease.budget;
+        let gamma_lease = self.gamma_lease.take().unwrap();
+        let gamma_charge = gamma_lease.bytes;
+        let tiles = self.tiles.take().unwrap();
+        let trace = &self.retirement;
+        let same_backings =
+            tiles.each_ref().map(|tile| (trace.values)(tile).as_ptr()) == trace.addresses;
+        let before_tiles = budget.used_bytes();
+        // The native owners zeroize/free their Vec fields before their native
+        // leases drop. Sample before that destruction and between drop steps,
+        // with the original gamma wrapper charge and new pair charge still live.
+        drop(tiles);
+        let after_tiles = budget.used_bytes();
+        drop(gamma_lease);
+        let after_gamma = budget.used_bytes();
+        let expected_pair = Self::workspace_bytes() + 3_584;
+        trace.observed.set(Some(
+            same_backings
+                && self.lease.bytes == expected_pair
+                && before_tiles == after_tiles + trace.native_tile_charge
+                && after_tiles == after_gamma + gamma_charge
+                && after_gamma == trace.before_gamma + expected_pair,
+        ));
+        // Ancestors and the pair lease drop only after the observations.
+    }
 }
 
 fn project<'a>(
@@ -119,6 +165,7 @@ impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {
         gamma: &PublicGamma<'_>,
         next: GammaPosition,
         rows: [&[i16; WIDTH]; 2],
+        retired: &Cell<Option<bool>>,
     ) -> Result<Zeroizing<[u64; 2]>, Error> {
         let prev = &self.0.predecessor.0;
         let row = &prev.row;
@@ -135,17 +182,37 @@ impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {
             self.0._masks.iter().map(|tile| tile.values().len()),
         )?;
         let binding = pair_binding(self.0.binding, expected, row.position, gamma, rows)?;
-        let budget = row._lease.budget;
-        let original_bytes = budget.used_bytes();
-        let backings = self.0._masks.each_ref().map(|tile| tile.values().as_ptr());
-        let lease = reserve::<Self>(budget)?;
+        let lease =
+            PairPermit::<arithmetic::OutputMasks<'_>, AcceptedNormalization<'_, Link>>::reserve(
+                row._lease.budget,
+            )?;
+        let native_tile_charge = (0..TILES).try_fold(0, |bytes, tile| {
+            let quote =
+                arithmetic::resources(profile(tile_lanes(tile))).map_err(arithmetic_error)?;
+            Ok::<_, Error>(bytes + quote.dealer_reservation_bytes)
+        })?;
+        let GammaCustody {
+            predecessor,
+            _masks: tiles,
+            before_gamma,
+            _lease: gamma_lease,
+            ..
+        } = self.0;
         let mut pair = PairPermit {
             dots: Zeroizing::new([0; 2]),
-            owner: self,
-            _lease: lease,
+            retirement: Retirement {
+                before_gamma,
+                native_tile_charge,
+                addresses: tiles.each_ref().map(|tile| tile.values().as_ptr()),
+                values: arithmetic::OutputMasks::values,
+                observed: retired,
+            },
+            tiles: Some(tiles),
+            gamma_lease: Some(gamma_lease),
+            predecessor,
+            lease,
         };
-        let owner = &mut pair.owner.0;
-        let links = &mut owner.predecessor.0.row.continuations;
+        let links = &mut pair.predecessor.0.row.continuations;
         for (role, link) in links.iter_mut().enumerate() {
             live(deadline)?;
             receive(READY, binding, role as u8, |record| {
@@ -153,7 +220,11 @@ impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {
             })?;
         }
         project(
-            owner._masks.iter().map(|tile| tile.values()),
+            pair.tiles
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|tile| tile.values()),
             rows,
             deadline,
             &mut pair.dots,
@@ -170,11 +241,6 @@ impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {
         }
         // This existing material transport carries only a test marker after
         // both receipts. No role gets an oracle on partial completion.
-        assert_eq!(
-            owner._masks.each_ref().map(|tile| tile.values().as_ptr()),
-            backings
-        );
-        assert!(budget.used_bytes() > original_bytes);
         for link in links {
             live(deadline)?;
             link.send_material(&TERMINAL, deadline)?;
@@ -194,6 +260,7 @@ impl<'b, Link: ControlLink> PendingGamma<'b, Link> {
         role: u8,
         peer: &mut Peer,
         mut exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+        retired: &Cell<Option<bool>>,
     ) -> Result<Zeroizing<[u64; 2]>, Error> {
         let prev = &self.predecessor;
         let row = &prev.row;
@@ -213,23 +280,47 @@ impl<'b, Link: ControlLink> PendingGamma<'b, Link> {
             self._outputs.iter().map(|tile| tile.values().len()),
         )?;
         let binding = pair_binding(self.binding, expected, row.position, gamma, rows)?;
-        let budget = row._lease.budget;
-        let original_bytes = budget.used_bytes();
-        let backings = self._outputs.each_ref().map(|tile| tile.values().as_ptr());
-        let lease = reserve::<Self>(budget)?;
+        let lease =
+            PairPermit::<arithmetic::MaskedOutput<'_>, PendingNormalization<'_, Link>>::reserve(
+                row._lease.budget,
+            )?;
+        let PendingGamma {
+            _outputs: tiles,
+            predecessor,
+            before_gamma,
+            _lease: gamma_lease,
+            ..
+        } = self;
+        // Independent native output quote: ring words, one owner and one
+        // logical 64-byte allocator allowance per zeroizing tile.
+        let native_tile_charge =
+            WIDTH * size_of::<u64>() + TILES * (size_of::<arithmetic::MaskedOutput<'_>>() + 64);
         let mut pair = PairPermit {
             dots: Zeroizing::new([0; 2]),
-            owner: self,
-            _lease: lease,
+            retirement: Retirement {
+                before_gamma,
+                native_tile_charge,
+                addresses: tiles.each_ref().map(|tile| tile.values().as_ptr()),
+                values: arithmetic::MaskedOutput::values,
+                observed: retired,
+            },
+            tiles: Some(tiles),
+            gamma_lease: Some(gamma_lease),
+            predecessor,
+            lease,
         };
-        let link = &mut pair.owner.predecessor.row.link;
+        let link = &mut pair.predecessor.row.link;
         live(deadline)?;
         link.send_control(&frame(READY, binding, role), deadline)?;
         receive(GRANT, binding, role, |record| {
             link.read_control(record, deadline)
         })?;
         project(
-            pair.owner._outputs.iter().map(|tile| tile.values()),
+            pair.tiles
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|tile| tile.values()),
             rows,
             deadline,
             &mut pair.dots,
@@ -243,14 +334,6 @@ impl<'b, Link: ControlLink> PendingGamma<'b, Link> {
             .chain_update(pair.dots[1].to_le_bytes());
         confirm(agreement, role, peer, deadline, &mut exchange)?;
         live(deadline)?;
-        assert_eq!(
-            pair.owner
-                ._outputs
-                .each_ref()
-                .map(|tile| tile.values().as_ptr()),
-            backings
-        );
-        assert!(budget.used_bytes() > original_bytes);
         link.send_control(&frame(STAGED, binding, role), deadline)?;
         let mut marker = [0];
         link.read_material(&mut marker, deadline)?;

@@ -297,6 +297,8 @@ struct GammaCustody<'b, Link> {
     predecessor: AcceptedNormalization<'b, Link>,
     _masks: [arithmetic::OutputMasks<'b>; TILES],
     binding: [u8; 32],
+    #[cfg(all(test, unix))]
+    before_gamma: usize,
     _lease: Lease<'b>,
 }
 
@@ -340,6 +342,8 @@ impl<'b, Link: ControlLink> AcceptedNormalization<'b, Link> {
             next,
             self.0.masks.iter().map(|tile| tile.values().len()),
         )?;
+        #[cfg(all(test, unix))]
+        let before_gamma = row._lease.budget.used_bytes();
         let mut lease = row
             ._lease
             .budget
@@ -372,6 +376,8 @@ impl<'b, Link: ControlLink> AcceptedNormalization<'b, Link> {
             predecessor: self,
             _masks: masks.map(|tile| tile.expect("complete scheduled coverage")),
             binding: schedule.binding,
+            #[cfg(all(test, unix))]
+            before_gamma,
             _lease: lease,
         })))
     }
@@ -382,6 +388,8 @@ pub(in super::super::super::super::super::super::super) struct PendingGamma<'b, 
     predecessor: PendingNormalization<'b, Link>,
     #[cfg(all(test, unix))]
     binding: [u8; 32],
+    #[cfg(all(test, unix))]
+    before_gamma: usize,
     _lease: Lease<'b>,
 }
 
@@ -407,6 +415,8 @@ impl<'b, Link: ControlLink> PendingNormalization<'b, Link> {
             self.outputs.iter().map(|tile| tile.values().len()),
         )?;
         let budget = row._lease.budget;
+        #[cfg(all(test, unix))]
+        let before_gamma = budget.used_bytes();
         let mut lease = budget
             .reserve(GammaResources::for_link::<Link>()?.evaluator_per_role)
             .map_err(arithmetic_error)?;
@@ -464,6 +474,8 @@ impl<'b, Link: ControlLink> PendingNormalization<'b, Link> {
             predecessor: self,
             #[cfg(all(test, unix))]
             binding: schedule.binding,
+            #[cfg(all(test, unix))]
+            before_gamma,
             _lease: lease,
         })
     }

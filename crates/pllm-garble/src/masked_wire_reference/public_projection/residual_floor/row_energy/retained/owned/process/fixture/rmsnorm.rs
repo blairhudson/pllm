@@ -246,6 +246,7 @@ fn evaluate_gamma(
                 _ => {}
             }
         }
+        let retired = Cell::new(None);
         let result = output.pair_terminal_oracle(
             position,
             &expected_gamma,
@@ -254,7 +255,11 @@ fn evaluate_gamma(
             role,
             peer,
             Peer::exchange,
+            &retired,
         );
+        if matches!(case, PAIR | PAIR_LATE) {
+            assert_eq!(retired.get(), Some(true), "{case}: evaluator {}", peer.role);
+        }
         if case == PAIR {
             let words = result?;
             write_oracle(words.iter());
@@ -288,6 +293,7 @@ pub(super) fn issue_pair(
     owner: AcceptedGamma<'_, Link>,
     schedule: NormSchedule,
     reissued: bool,
+    retired: &Cell<Option<bool>>,
 ) -> Result<Zeroizing<[u64; 2]>, Error> {
     let gamma_codes = gamma_codes();
     let expected = bind_gamma(schedule, &gamma_codes)?;
@@ -297,6 +303,7 @@ pub(super) fn issue_pair(
         &expected,
         gamma_position(schedule, reissued),
         [gate, up],
+        retired,
     )
 }
 
