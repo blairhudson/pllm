@@ -1,0 +1,216 @@
+"""Fixed checkpoint-free, two-role 42-bit post-RMSNorm → MLP control."""
+
+import argparse
+import hashlib
+import math
+import os
+import shutil
+from pathlib import Path
+from time import perf_counter
+
+import numpy as np
+
+from examples.benchmarks.openfhe_ckks_continuation import (
+    CONTINUATION_LAUNCH_FLOOR, KEY_SPOOL_CACHE_ALLOWANCE, SLOTS, TRAINED_LIVE_SCRATCH_FLOOR,
+    TRAINED_POST_RMS, _encode_report, _schedule_quote, supervise_ckks_control,
+)
+from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
+from examples.benchmarks.openfhe_post_rms_domain_control import PLAN_LIMIT, RELATIVE_TARGET, chebyshev_seed
+from examples.benchmarks.openfhe_post_rms_replacement_control import (
+    REPEATED_CONTROL, REPEATED_ENERGY, UPSTREAM_L2_MARGIN, blocked_chebyshev, inflate_energy, replacement_plan,
+)
+from examples.benchmarks.openfhe_refresh_roles import refresh_memory_quote, run_roles
+from pllm.runtime.ckks_diagonal_chain import CONTEXT_CKKS_ATOL
+from pllm.runtime.ckks_mlp import GATE_RANGE, mlp_projection_diagonals, packed_silu
+
+
+WIDTH, STRIDE, ROWS = 128, 32, 4
+ENTRY_TOWERS, RMS_TOWERS, TERMINAL_TOWERS = 20, 10, 2
+LIVE_CAP = 195
+TIMEOUT = 285
+ROTATIONS = (32, 64, 256, 512, 2048)
+
+
+def _pack(rows):
+    slots = np.zeros((WIDTH, STRIDE))
+    slots[:, :ROWS] = rows.T
+    return slots.ravel()
+
+
+def _generated_rows(energies, *, phase):
+    # Dyadic directions give equal squared length while exercising signs,
+    # nonuniform feature magnitudes, and all BSGS diagonals.
+    features = np.arange(WIDTH)
+    directions = np.stack([
+        np.roll(np.tile([0.5, -1.5, -0.5, 1.5], WIDTH // 4), row) *
+        np.where((features >> (row + phase)) & 1, -1, 1)
+        for row in range(ROWS)
+    ])
+    profile = TRAINED_POST_RMS
+    rms = np.sqrt(np.asarray(energies) / profile.gain**2 - profile.epsilon)
+    return directions * (rms / math.sqrt(1.25))[:, None]
+
+
+def _require_energy(energy):
+    low, high = REPEATED_CONTROL
+    if not np.all(np.isfinite(energy) & (energy >= low) & (energy <= high)):
+        raise ValueError("generated post-MLP energy outside the fixed domain")
+
+
+def _oracle(residual, gamma, weights):
+    profile = TRAINED_POST_RMS
+    energy = np.array([
+        (math.fsum(float(x)**2 for x in row) / WIDTH + profile.epsilon) * profile.gain**2
+        for row in residual
+    ])
+    _require_energy(energy)
+    normalized = (profile.gain * residual / np.sqrt(energy)[:, None]) * gamma
+    gate, up = (normalized @ weight.T for weight in weights[:2])
+    if not np.all(np.abs(gate) <= GATE_RANGE):
+        raise ValueError("generated gate outside the fixed SiLU domain")
+    activated = gate / (1 + np.exp(-gate))
+    return np.stack((_pack(normalized), _pack(residual + (activated * up) @ weights[2].T))), energy
+
+
+def fixture():
+    low, high = REPEATED_CONTROL
+    # Closest intended endpoint fixtures allow a small binary64 summation
+    # margin for the native client, including arm64 long double == double.
+    endpoint_guard = 16 * np.finfo(float).eps
+    energies = (
+        [low * (1 + endpoint_guard), low + 2**-20, high - 2**-20, high * (1 - endpoint_guard)],
+        [*REPEATED_ENERGY, *inflate_energy(REPEATED_ENERGY, UPSTREAM_L2_MARGIN)],
+    )
+    rng = np.random.default_rng(1043)
+    gamma = np.linspace(0.75, 1.25, WIDTH)
+    weights = [np.eye(WIDTH) * strength + rng.choice((-2**-12, 2**-12), (WIDTH, WIDTH))
+               for strength in (0.75, 0.5, 0.25)]
+    coeff, approximation_bound = chebyshev_seed(REPEATED_CONTROL)
+    inputs, parts, expected, measured_energy, quotes = [], [], [], [], []
+    for phase, target in enumerate(energies):
+        rows = _generated_rows(target, phase=phase)
+        result, energy = _oracle(rows, gamma, weights)
+        plan, out, _ = replacement_plan(
+            lambda a, t, _: blocked_chebyshev(a, t, coeff),
+            REPEATED_CONTROL, 0, ENTRY_TOWERS, gamma, ROWS,
+        )
+        quotes.append(_schedule_quote(plan, out))
+        parts.append(plan.encode(out, output_towers=RMS_TOWERS))
+        inputs.append(_pack(rows))
+        expected.append(result)
+        measured_energy.append(energy.tolist())
+
+    silu = PackedSchedule(SLOTS, RMS_TOWERS - 1, unary=True)
+    activated = packed_silu(silu, 0)
+    parts.append(silu.encode(activated, output_towers=TERMINAL_TOWERS + 2))
+    parts.extend(table.astype("<f8").tobytes() for table in mlp_projection_diagonals(*weights, WIDTH, 8))
+    silu_quote = _schedule_quote(silu, activated)
+    if any(q["operations"] != 114 or q["operations"] > PLAN_LIMIT or q["live_towers"] != 193
+           or q["live_towers"] > LIVE_CAP or not set(q["logical_rotations"]) <= set(ROTATIONS) for q in quotes):
+        raise ValueError("generated RMS schedule differs from the fixed control")
+    if silu_quote["operations"] != 26 or silu_quote["operations"] > PLAN_LIMIT or silu_quote["live_towers"] > LIVE_CAP:
+        raise ValueError("generated SiLU schedule exceeds the packed limits")
+
+    return np.asarray(inputs, dtype="<f8").tobytes(), b"".join(parts), np.asarray(expected), {
+        "scaled_energies": measured_energy,
+        "series_relative_bound_before_coefficient_rounding": approximation_bound,
+        "rms": quotes,
+        "silu": silu_quote,
+        "packed_operation_limit": PLAN_LIMIT,
+        "rms_live_tower_limit": LIVE_CAP,
+        "dense_bsgs_operations_per_projection": {"rotation": 22, "multiply_plain": 128, "add": 127, "rescale": 1},
+        "tower_path": [ENTRY_TOWERS, RMS_TOWERS, 9, 4, 3, TERMINAL_TOWERS],
+    }
+
+
+def resource_quote(data, plan, schedule):
+    mib = 1 << 20
+    key_bytes = 4 * (54 + 20) * mib
+    # One held RMS+MLP pair overlaps phase 2; keep full allowance for both
+    # role contexts, streaming one key, HYBRID and native arithmetic scratch.
+    retained = RMS_TOWERS + TERMINAL_TOWERS
+    rms_live = max(q["live_towers"] for q in schedule["rms"])
+    # Dense: eight baby operands, up to three accumulators/terms, and the
+    # current residual plus a held gate. SiLU also retains RMS, up, residual.
+    dense_live = 8 * RMS_TOWERS + 3 * 9 + ENTRY_TOWERS + 9
+    silu_live = schedule["silu"]["live_towers"] + RMS_TOWERS + 9 + ENTRY_TOWERS
+    live = max(rms_live, dense_live, silu_live) + retained
+    if live > LIVE_CAP + retained:
+        raise ValueError("post-MLP phase exceeds its live-tower allowance")
+    common = (640 + 128) * mib
+    phases = {
+        "key_spooling": key_bytes + 512 * mib,
+        "key_import": (len(ROTATIONS) + 1) * key_bytes + (416 + 320) * mib + 2 * ENTRY_TOWERS * mib,
+        "evaluation": (len(ROTATIONS) + 2) * key_bytes + (416 + 320) * mib + 2 * live * mib,
+        "reply_after_keys_retire": (416 + 320) * mib + 4 * retained * mib,
+    }
+    quote = refresh_memory_quote(common + max(phases.values()), 3 * len(data) + 2 * len(plan) + 2 * mib)
+    quote["launch_available_bytes"] = max(
+        CONTINUATION_LAUNCH_FLOOR, quote["launch_available_bytes"] + KEY_SPOOL_CACHE_ALLOWANCE,
+    )
+    return {
+        **quote, "status": "provisional isolated-control estimate",
+        "prior_composed_estimated_peak_gib": 6.96,
+        "phase_basis_bytes": phases, "common_basis_bytes": common,
+        "peak_evaluation_live_towers_including_held_results": live,
+        "minimum_scratch_disk_bytes": max(TRAINED_LIVE_SCRATCH_FLOOR, (len(ROTATIONS) + 1) * key_bytes + len(plan)),
+        "rotation_keys": ROTATIONS, "relinearization_keys": 1,
+    }
+
+
+def verify(output, expected):
+    actual = np.frombuffer(output, dtype="<f8").reshape(expected.shape)
+    if not np.isfinite(actual).all():
+        raise ValueError("nonfinite post-MLP output")
+    rms_actual, rms_expected = (x[:, 0].reshape(-1, WIDTH, STRIDE) for x in (actual, expected))
+    difference = rms_actual - rms_expected
+    relative = np.linalg.norm(difference[:, :, :ROWS], axis=1) / np.linalg.norm(rms_expected[:, :, :ROWS], axis=1)
+    padding = np.max(np.abs(difference[:, :, ROWS:]), axis=(1, 2))
+    mlp = np.max(np.abs(actual[:, 1] - expected[:, 1]), axis=1)
+    if np.any(relative > RELATIVE_TARGET) or np.any(padding > RELATIVE_TARGET):
+        raise ValueError(f"encrypted RMS exceeds output bounds: relative={relative.tolist()}, padding={padding.tolist()}")
+    if np.any(mlp > CONTEXT_CKKS_ATOL):
+        raise ValueError(f"encrypted MLP exceeds output bound: {mlp.tolist()}")
+    return {
+        "checked_terminal_slots": actual.size,
+        "rms_relative_l2_per_row": relative.tolist(),
+        "rms_padding_abs_error_per_phase": padding.tolist(),
+        "mlp_max_abs_error_per_phase": mlp.tolist(),
+    }
+
+
+def live(probe):
+    data, plan, expected, schedule = fixture()
+    quote = resource_quote(data, plan, schedule)
+
+    def measure(resources):
+        if shutil.disk_usage(os.environ.get("TMPDIR", "/tmp")).free < quote["minimum_scratch_disk_bytes"]:
+            raise ValueError("insufficient temporary disk space for post-MLP evaluation keys")
+        start = perf_counter()
+        output = run_roles(
+            probe, data, packed_plan=plan, resources=resources, post_mlp_42=True,
+            continuation_evaluator_threads=1, timeout=TIMEOUT,
+        )
+        return {
+            "scope": "measured generated post-RMSNorm and MLP only; mixed-token domain uncertified",
+            "schedule": schedule,
+            "packed_plan_sha256": hashlib.sha256(plan).hexdigest(),
+            "fixture_sha256": hashlib.sha256(data).hexdigest(),
+            "rms_target": RELATIVE_TARGET, "mlp_target": CONTEXT_CKKS_ATOL,
+            "elapsed_seconds": perf_counter() - start,
+            **verify(output, expected),
+        }
+
+    return supervise_ckks_control(measure, quote, stage_report=_encode_report)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--openfhe-probe", type=Path, required=True)
+    args = parser.parse_args()
+    # Resource scope and both roles retire before any success report is printed.
+    print(live(args.openfhe_probe.resolve(strict=True)), end="")
+
+
+if __name__ == "__main__":
+    main()

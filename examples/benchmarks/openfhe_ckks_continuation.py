@@ -584,10 +584,9 @@ def _encode_report(report):
     return json.dumps(report, indent=2, allow_nan=False) + "\n"
 
 
-def _supervise_trained(measure, *, live, stage_report=None):
+def supervise_ckks_control(measure, quote, *, stage_report=None):
     from pllm.runtime.benchmark_resources import ExecutionResourceScope
 
-    quote = trained_continuation_quote(live=live)
     resources = ExecutionResourceScope(ckks_resource_policy(quote))
     entry = resources._scopefull
     try:
@@ -608,6 +607,10 @@ def _supervise_trained(measure, *, live, stage_report=None):
     except BaseException as exc:
         entry.fail(exc)
         raise
+
+
+def _supervise_trained(measure, *, live, stage_report=None):
+    return supervise_ckks_control(measure, trained_continuation_quote(live=live), stage_report=stage_report)
 
 
 def _trained_live_control(probe, checkpoint, timeout, *, evaluator_threads, stage_report=None):

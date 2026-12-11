@@ -46,6 +46,60 @@ and `OMP_NUM_THREADS=4`, `OMP_DYNAMIC=FALSE`, and `OMP_WAIT_POLICY=PASSIVE`.
 The evaluator prints its OpenFHE thread limit to stderr. The checkpoint,
 oracle, and resource policy are independent of this setting.
 
+### Generated 42-bit post-RMSNorm and MLP control (native run pending)
+
+Review the frozen commit before taking the native slot. Use a clean checkout
+at that SHA, a fresh serial adapter build, and a disposable standalone Cargo
+directory. Reuse only the reviewed pinned v1.6.1 install from the build above.
+Set `OPENFHE_INSTALL` to that absolute install path and `PYTHON_BIN` to the
+reviewed existing interpreter with the Darwin host observer available. Run
+from the frozen checkout root on Darwin:
+
+```sh
+set -e
+test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
+test -z "$(git status --porcelain)"
+mkdir -p "$PWD/target"
+run="$(mktemp -d "$PWD/target/post-mlp-42.XXXXXXXX")"
+uv tool run --from cmake==3.31.10 cmake -S benchmarks/native/openfhe_refresh \
+  -B "$run/ingress" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$OPENFHE_INSTALL"
+uv tool run --from cmake==3.31.10 cmake --build "$run/ingress" --parallel 1
+PLLM_OPENFHE_PROBE_LIBDIR="$run/ingress" PLLM_OPENFHE_LIBDIR="$OPENFHE_INSTALL/lib" \
+  CARGO_TARGET_DIR="$run/cargo" cargo +1.85.1 build --offline --locked --release -j1 \
+  --manifest-path benchmarks/native/openfhe_refresh/Cargo.toml
+probe="$run/cargo/release/pllm-openfhe-refresh-probe"
+shasum -a 256 "$probe" >&2
+TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 \
+  VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
+  /usr/bin/timeout 300 "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_mlp_42 \
+  --openfhe-probe "$probe"
+```
+
+The two roles run under a 285-second operation deadline. The 8 GiB sampled
+RSS cap, zero swap growth, normal pressure, 9,219,061,234 B launch headroom,
+and 1 GiB ongoing reserve apply. Retire both roles before releasing the slot,
+including on faults. The command emits success JSON only after resource
+and output checks and role retirement.
+
+Inputs are generated residuals at 20 towers. No checkpoint, earlier layer,
+or bootstrap runs. Four rows approach the `[1/128, 5/32]` endpoints from the
+inside (within `1e-15` at the closest rows); four cover retained repeated-token
+extrema and the assumed upstream margin. The client rejects out-of-domain
+generated input before context setup or key generation. The evaluator sees
+ciphertexts and public fixture weights; only the local client decrypts the RMS
+and MLP terminal outputs. All slots are checked, including padding:
+RMS relative row L2 and absolute padding error ≤ `1e-7`, MLP absolute
+error ≤ `5e-5`. Native validation also checks the CKKS levels and scales.
+
+The static RMS plan prices 114/128 records and 193/195 live towers; held
+outputs from the first phase bring the second phase's provision to 205
+towers. The isolated aggregate peak is provisionally 4.87 GiB with margin;
+6.96 GiB is the earlier provisional **composed** comparison. Neither is
+measured RSS for this control. This experiment cannot certify mixed-token
+energy, native upstream error, or the composed 42-bit profile.
+
+### Other probe commands
+
 - `ingress` runs a small, same-process HYBRID rotate/square control. The
   imported keys reproduce the ciphertext coefficients, level and scale of
   the original keys; Rust checks all eight terminal plaintext slots. The

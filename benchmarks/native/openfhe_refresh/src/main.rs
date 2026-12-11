@@ -24,6 +24,7 @@ enum UnaryMode {
     Dense,
     ComposedAttention,
     Continuation,
+    PostMlp42,
 }
 
 unsafe extern "C" {
@@ -517,13 +518,15 @@ fn main() -> ExitCode {
             Some("--unary-dense") => UnaryMode::Dense,
             Some("--composed-attention") => UnaryMode::ComposedAttention,
             Some("--continuation-43") => UnaryMode::Continuation,
+            Some("--post-mlp-42") => UnaryMode::PostMlp42,
             _ => UnaryMode::None,
         };
         if unary != UnaryMode::None {
             args.pop();
         }
         if evaluator_threads.is_some()
-            && (unary != UnaryMode::Continuation || args[0] != "refresh-evaluator-v1")
+            && (!matches!(unary, UnaryMode::Continuation | UnaryMode::PostMlp42)
+                || args[0] != "refresh-evaluator-v1")
         {
             return finish(Err("evaluator threads require the continuation evaluator"));
         }
@@ -560,6 +563,11 @@ fn main() -> ExitCode {
             args.pop();
         }
         let phases = RESIDUAL_PHASES + usize::from(two_decodes);
+        if unary == UnaryMode::PostMlp42 && two_decodes {
+            return finish(Err(
+                "post-MLP control requires exactly two generated phases",
+            ));
+        }
         let resident_kv = args.last().is_some_and(|arg| arg == "--resident-kv");
         if resident_kv {
             args.pop();
@@ -650,7 +658,11 @@ fn main() -> ExitCode {
                         phases,
                         block,
                         unary,
-                        evaluator_threads.unwrap_or(4),
+                        evaluator_threads.unwrap_or(if unary == UnaryMode::PostMlp42 {
+                            1
+                        } else {
+                            4
+                        }),
                     ),
                     _ => Err("invalid packed plan descriptor"),
                 }

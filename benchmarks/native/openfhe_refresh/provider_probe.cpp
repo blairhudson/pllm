@@ -240,8 +240,11 @@ constexpr RefreshProfile continuation_profile{FLEXIBLEAUTO, 60, 43, 2, 73};
 constexpr RefreshProfile continuation_extra_tower_profile{FLEXIBLEAUTO, 60, 42, 2, 74};
 
 CryptoContext<DCRTPoly> prepare_refresh_context(bool precision, bool reduced = false, bool bootstrap = true,
-                                                bool composed = false, bool continuation = false) {
-    auto context = continuation
+                                                bool composed = false, bool continuation = false,
+                                                bool post_mlp = false) {
+    auto context = post_mlp
+        ? refresh_context(continuation_extra_tower_profile, composed_ring, refresh_slots, HEStd_128_classic, 54)
+        : continuation
         ? refresh_context(continuation_profile, composed_ring, refresh_slots, HEStd_128_classic, 53)
         : composed
         ? refresh_context(composed_profile, composed_ring, refresh_slots, HEStd_128_classic, composed_towers)
@@ -498,8 +501,8 @@ enum class KeyStage : unsigned { Norm, Qkv, Repack, Attention, Mlp, Count };
 class ContinuationKeys {
 public:
     ContinuationKeys(std::istream& request, const CryptoContext<DCRTPoly>& context,
-                     const std::vector<uint32_t>& indices)
-        : context_(context), spool_(request, context, indices) {
+                     const std::vector<uint32_t>& indices, bool post_mlp = false)
+        : post_mlp_(post_mlp), context_(context), spool_(request, context, indices) {
         require_no_evaluation_keys();
         std::cerr << "CKKS continuation: eval_key_spool_written_bytes=" << spool_.written_bytes()
                   << " spool_seconds="
@@ -515,7 +518,8 @@ public:
 
     void enter(KeyStage stage) {
         constexpr auto stages = static_cast<unsigned>(KeyStage::Count);
-        require(next_ < stages * two_decode_phases && next_ % stages == static_cast<unsigned>(stage),
+        require(post_mlp_ ? next_ < residual_phases && stage == KeyStage::Mlp
+                          : next_ < stages * two_decode_phases && next_ % stages == static_cast<unsigned>(stage),
                 "continuation evaluation key stage out of order");
         const auto started = std::chrono::steady_clock::now();
         std::set<uint32_t> desired;
@@ -525,13 +529,14 @@ public:
         if (stage == KeyStage::Norm || stage == KeyStage::Attention || stage == KeyStage::Mlp) {
             desired.insert(0);
         }
-        std::cerr << "CKKS continuation: phase=" << next_ / stages << " key_stage=" << next_ % stages << '\n';
+        std::cerr << "CKKS continuation: phase=" << (post_mlp_ ? next_ : next_ / stages)
+                  << " key_stage=" << static_cast<unsigned>(stage) << '\n';
         replace(desired);
         ++next_;
     }
 
     void finish() {
-        require(next_ == static_cast<unsigned>(KeyStage::Count) * two_decode_phases,
+        require(next_ == (post_mlp_ ? residual_phases : static_cast<unsigned>(KeyStage::Count) * two_decode_phases),
                 "unfinished continuation key stages");
         retire_except({});
         require_no_evaluation_keys();
@@ -541,6 +546,7 @@ public:
     }
 
 private:
+    const bool post_mlp_;
     friend void check_stage_key_faults(const CryptoContext<DCRTPoly>&, const PrivateKey<DCRTPoly>&);
 
     void replace(const std::set<uint32_t>& desired) {
@@ -807,13 +813,19 @@ constexpr uint32_t max_live_packed_values = 24;
 constexpr uint32_t unary_dense_live_towers = 184;
 constexpr uint32_t composed_normalization_live_towers = 540;
 
-enum class UnaryMode : uint8_t { None, Refresh, Dense, ComposedAttention, Continuation };
+enum class UnaryMode : uint8_t { None, Refresh, Dense, ComposedAttention, Continuation, PostMlp42 };
+constexpr uint32_t post_mlp_input_towers = 20;
+constexpr uint32_t post_mlp_norm_towers = 10;
+constexpr uint32_t post_mlp_live_tower_cap = 195;
 
 bool composed_attention(UnaryMode mode) {
     return mode == UnaryMode::ComposedAttention || mode == UnaryMode::Continuation;
 }
 
 uint32_t unary_towers(UnaryMode mode) {
+    if (mode == UnaryMode::PostMlp42) {
+        return post_mlp_input_towers;
+    }
     if (mode == UnaryMode::Continuation) {
         return 53;
     }
@@ -880,10 +892,13 @@ bool is_binary(PackedOp op) {
 PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& context,
                             const std::vector<uint32_t>& indices, uint32_t slots, uint32_t retained_ciphertexts,
                             const PackedBlock& block, UnaryMode unary,
-                            uint32_t unary_input = 0, uint32_t unary_output = 0) {
+                            uint32_t unary_input = 0, uint32_t unary_output = 0, uint32_t held_towers = 0) {
+    const bool post_mlp = unary == UnaryMode::PostMlp42;
     const auto count = read_u16(wire);
     const auto operation_cap = block.evaluator_centered ? 144 : max_packed_operations;
     require(count > 0 && count <= operation_cap, "packed plan operation limit exceeded");
+    require(!post_mlp || count == (unary_input == post_mlp_input_towers ? 114 : 26),
+            "post-MLP packed operation count differs");
     auto towers = unary == UnaryMode::None
         ? std::vector<uint32_t>{block.score_towers(), block.score_towers(), block.value_towers()}
         : std::vector<uint32_t>{unary_input ? unary_input : unary_towers(unary)};
@@ -921,7 +936,9 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
         step.coefficients.reserve(coefficients);
         for (uint32_t i = 0; i < coefficients; ++i) {
             const auto value = read_f64(wire, "short packed coefficient");
-            require(value >= -2 && value <= 2, "packed coefficient outside the profile");
+            // The fixed generated inverse-root polynomial has coefficients up to 4.684.
+            const auto bound = post_mlp && unary_input == post_mlp_input_towers ? 5.0 : 2.0;
+            require(value >= -bound && value <= bound, "packed coefficient outside the profile");
             step.coefficients.push_back(value);
         }
         towers.push_back(step.towers);
@@ -938,6 +955,8 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
             "unused packed value");
     uint32_t live = inputs + retained_ciphertexts;
     auto live_towers = std::accumulate(towers.begin(), towers.begin() + inputs, 0U);
+    // The RMS input is already counted in live_towers even when retained
+    // by the caller: the fixed plan uses it through its final multiply.
     const auto retire = [&](uint32_t operand) {
         if (--uses[operand] == 0) {
             live_towers -= towers[operand];
@@ -954,7 +973,10 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
         require(unary != UnaryMode::ComposedAttention || live_towers <= composed_normalization_live_towers,
                  "composed normalization live RNS tower limit exceeded");
         require(unary != UnaryMode::Continuation || live_towers <= (unary_input ? 195 : 671),
-                 "continuation normalization live RNS tower limit exceeded");
+                  "continuation normalization live RNS tower limit exceeded");
+        require(!post_mlp || (live_towers <= post_mlp_live_tower_cap &&
+                    live_towers + held_towers <= post_mlp_live_tower_cap + post_mlp_norm_towers + entry_towers),
+                "post-MLP phase live RNS tower limit exceeded");
         retire(step.left);
         if (is_binary(step.op)) {
             retire(step.rhs);
@@ -1024,13 +1046,12 @@ bool admitted_rotation(const CryptoContext<DCRTPoly>& context, const std::vector
     return std::find(indices.begin(), indices.end(), index) != indices.end();
 }
 
-std::vector<double> read_block_diagonals(std::istream& wire, const PackedBlock& block,
+std::vector<double> read_block_diagonals(std::istream& wire, uint32_t hidden,
                                          const CryptoContext<DCRTPoly>& context,
                                          const std::vector<uint32_t>& indices) {
     require(admitted_rotation(context, indices, PackedBlock::feature_stride) &&
                 admitted_rotation(context, indices, PackedBlock::feature_stride * PackedBlock::baby_count),
             "dense projection rotation needs another key");
-    const auto hidden = block.heads * PackedBlock::width;
     std::vector<double> diagonals(hidden * hidden);
     for (auto& coefficient : diagonals) {
         coefficient = read_f64(wire, "short dense projection");
@@ -1045,6 +1066,13 @@ constexpr uint32_t unary_dense_tiles = 2;
 
 std::vector<uint32_t> operator_indices(const CryptoContext<DCRTPoly>& context, uint32_t slots, bool reduced,
                                         int32_t projection_rotation, UnaryMode unary) {
+    if (unary == UnaryMode::PostMlp42) {
+        std::vector<uint32_t> indices;
+        for (auto rotation : {32, 64, 256, 512, 2048}) {
+            indices.push_back(context->FindAutomorphismIndex(rotation));
+        }
+        return indices;
+    }
     if (unary == UnaryMode::Continuation) {
         std::vector<uint32_t> indices;
         for (auto rotation : {-32, 1, 4, 32, 64, 256, 512, 2048}) {
@@ -1203,6 +1231,9 @@ std::size_t packed_output_count(const PackedBlock& block, UnaryMode unary) {
 }
 
 uint32_t packed_output_towers(bool reduced, const PackedBlock& block, UnaryMode unary, std::size_t index) {
+    if (unary == UnaryMode::PostMlp42) {
+        return index % 2 == 0 ? post_mlp_norm_towers : entry_towers;
+    }
     if (unary == UnaryMode::Dense || composed_attention(unary)) {
         return entry_towers;
     }
@@ -1211,6 +1242,9 @@ uint32_t packed_output_towers(bool reduced, const PackedBlock& block, UnaryMode 
 }
 
 char packed_admission(std::size_t phases, bool resident_kv, const PackedBlock& block, UnaryMode unary) {
+    if (unary == UnaryMode::PostMlp42) {
+        return 102;
+    }
     if (unary == UnaryMode::Continuation) {
         return 101;
     }
@@ -1237,10 +1271,12 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     require_refresh_memory_limit(false, reduced);
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
     const bool composed = composed_attention(unary);
-    const auto context = prepare_refresh_context(true, reduced, unary != UnaryMode::Dense && !composed, composed,
-                                                 block.continuation);
-    if (block.continuation) {
-        check_continuation_scales(context, 43);
+    const bool post_mlp = unary == UnaryMode::PostMlp42;
+    const bool leveled = block.continuation || post_mlp;
+    const auto context = prepare_refresh_context(true, reduced, unary != UnaryMode::Dense && !composed && !post_mlp,
+                                                  composed, block.continuation, post_mlp);
+    if (leveled) {
+        check_continuation_scales(context, post_mlp ? 42 : 43);
     }
     const auto level = context->GetCryptoParameters()->GetElementParams()->GetParams().size() - entry_towers;
     const auto indices = operator_indices(context, slots, reduced, projection_rotation, unary);
@@ -1252,22 +1288,22 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
                 "evaluator did not admit the packed plan");
     }
     auto keys = context->KeyGen();
-    if (block.continuation) {
+    if (leveled) {
         keys.publicKey.reset();
     }
     std::ofstream request("/dev/fd/" + std::to_string(send), std::ios::binary);
     require(request.is_open(), "could not open refresh request pipe");
     require(close(send) == 0, "could not close original refresh request descriptor");
-    write_refresh_keys(request, keys.secretKey, indices, block.continuation);
-    if (block.continuation) {
+    write_refresh_keys(request, keys.secretKey, indices, leveled);
+    if (leveled) {
         report_continuation_peak("client keys retired");
     }
     const auto encrypt_operand = [&](const double* start, uint32_t towers) {
         const auto plaintext = context->MakeCKKSPackedPlaintext(
             std::vector<double>(start, start + slots), 1, level + entry_towers - towers);
-        const auto ciphertext = block.continuation ? context->Encrypt(keys.secretKey, plaintext)
+        const auto ciphertext = leveled ? context->Encrypt(keys.secretKey, plaintext)
                                                   : context->Encrypt(keys.publicKey, plaintext);
-        write_refresh_ciphertext(request, context, ciphertext, towers, slots, block.continuation);
+        write_refresh_ciphertext(request, context, ciphertext, towers, slots, leveled);
     };
     const double* block_input = inputs;
     for (std::size_t phase = 0; phase < phases; ++phase) {
@@ -1330,7 +1366,7 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     }
     request.close();
     require(!request.fail(), "could not finish refresh request");
-    if (block.continuation) {
+    if (leveled) {
         report_continuation_peak("client ingress closed");
     }
 
@@ -1344,7 +1380,7 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
         // terminal outputs. Neither is opened before the evaluator finishes.
         const auto towers = packed_output_towers(reduced, block, unary, i);
         const auto ciphertext = read_refresh_ciphertext(reply, context, keys.secretKey->GetKeyTag(),
-                                                        towers, slots, block.continuation);
+                                                        towers, slots, leveled);
         Plaintext plaintext;
         try {
             require(context->Decrypt(keys.secretKey, ciphertext, &plaintext).isValid,
@@ -1357,7 +1393,7 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
         std::copy(actual.begin(), actual.end(), decoded + i * slots);
     }
     pllm::openfhe::require_end_of_key_stream(reply);
-    if (block.continuation) {
+    if (leveled) {
         report_continuation_peak("client terminal decoded");
     }
 }
@@ -1485,11 +1521,14 @@ Ciphertext<DCRTPoly> canonical_continuation(const CryptoContext<DCRTPoly>& conte
 using MlpDiagonals = std::array<std::vector<double>, 3>;
 
 Ciphertext<DCRTPoly> evaluate_mlp(const CryptoContext<DCRTPoly>& context, Ciphertext<DCRTPoly> residual,
-                                 const PackedPlan& norm, const PackedPlan& silu, const MlpDiagonals& weights,
-                                 uint32_t rows) {
+                                  const PackedPlan& norm, const PackedPlan& silu, const MlpDiagonals& weights,
+                                  uint32_t rows, Ciphertext<DCRTPoly>* norm_output = nullptr) {
     constexpr auto stride = PackedBlock::feature_stride;
     constexpr auto width = refresh_slots / stride;
     auto normalized = evaluate_packed_plan(context, norm, {residual}, true);
+    if (norm_output != nullptr) {
+        *norm_output = normalized;
+    }
     std::vector<Ciphertext<DCRTPoly>> tiles(1);
     accumulate_dense_projection(context, normalized, weights[0].data(), rows, width, stride, false, tiles);
     auto gate = canonical_continuation(context, std::move(tiles[0]), 9);
@@ -1591,10 +1630,12 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     require_refresh_memory_limit(true, reduced);
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
     const bool composed = composed_attention(unary);
-    const auto context = prepare_refresh_context(true, reduced, unary != UnaryMode::Dense && !composed, composed,
-                                                 block.continuation);
-    if (block.continuation) {
-        check_continuation_scales(context, 43);
+    const bool post_mlp = unary == UnaryMode::PostMlp42;
+    const bool leveled = block.continuation || post_mlp;
+    const auto context = prepare_refresh_context(true, reduced, unary != UnaryMode::Dense && !composed && !post_mlp,
+                                                  composed, block.continuation, post_mlp);
+    if (leveled) {
+        check_continuation_scales(context, post_mlp ? 42 : 43);
     }
     const auto indices = operator_indices(context, slots, reduced, projection_rotation, unary);
     const bool packed_inputs = plan_fd >= 0;
@@ -1609,14 +1650,14 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
         std::ifstream plan("/dev/fd/" + std::to_string(plan_fd), std::ios::binary);
         require(plan.is_open() && close(plan_fd) == 0, "could not open packed plan");
         plans.reserve(phases);
-        for (uint32_t phase = 0; phase < phases; ++phase) {
+        for (uint32_t phase = 0; !post_mlp && phase < phases; ++phase) {
             // Reserve the residual, held replies and (if resident) raw K/V and anchor.
             const auto retained_ciphertexts = unary != UnaryMode::None ? 2 * phase : 1 + phase + (resident_kv ? 3 : 0);
             plans.push_back(read_packed_plan(plan, context, indices, slots, block.heads ? 2 : retained_ciphertexts,
                                               block, composed ? UnaryMode::None : unary));
         }
         if (block.heads) {
-            block_diagonals = read_block_diagonals(plan, block, context, indices);
+            block_diagonals = read_block_diagonals(plan, block.heads * PackedBlock::width, context, indices);
         }
         if (composed) {
             for (uint32_t phase = 0; phase < phases; ++phase) {
@@ -1628,30 +1669,37 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
                 unary_projections.push_back(read_unary_dense(plan, phase == 0 ? unary_dense_stride : 1));
             }
         }
-        if (block.continuation) {
+        if (leveled) {
+            constexpr auto reply_towers = post_mlp_norm_towers + entry_towers;
             for (uint32_t phase = 0; phase < phases; ++phase) {
-                post_normalization.push_back(read_packed_plan(plan, context, indices, slots, 1, {}, unary, 19, 10));
+                post_normalization.push_back(read_packed_plan(plan, context, indices, slots,
+                    1 + (post_mlp ? 2 * phase : 0), {}, unary,
+                    post_mlp ? post_mlp_input_towers : 19, post_mlp_norm_towers,
+                    post_mlp ? phase * reply_towers : 0));
             }
-            silu = read_packed_plan(plan, context, indices, slots, 2, {}, unary, 9, 4);
+            // In phase two, SiLU overlaps the first reply pair and this
+            // phase's residual, up projection and RMS output.
+            silu = read_packed_plan(plan, context, indices, slots, post_mlp ? 5 : 2, {}, unary, 9, 4,
+                                   post_mlp ? reply_towers + post_mlp_input_towers + 9 + post_mlp_norm_towers : 0);
             for (auto& weights : mlp) {
-                weights = read_block_diagonals(plan, block, context, indices);
+                weights = read_block_diagonals(plan, refresh_slots / PackedBlock::feature_stride, context, indices);
             }
         }
         pllm::openfhe::require_end_of_key_stream(plan);
-        if (block.continuation) {
+        if (leveled) {
             report_continuation_peak("evaluator plan staged");
         }
         require(static_cast<bool>(std::cout.put(packed_admission(phases, resident_kv, block, unary)).flush()),
                 "could not admit the packed plan");
     }
-    if (unary != UnaryMode::Dense && !composed) {
+    if (unary != UnaryMode::Dense && !composed && !post_mlp) {
         context->EvalBootstrapPrecompute(slots);
     }
     std::ifstream request("/dev/stdin", std::ios::binary);
     require(request.is_open(), "could not open refresh request pipe");
     std::unique_ptr<ContinuationKeys> stage_keys;
-    if (block.continuation) {
-        stage_keys = std::make_unique<ContinuationKeys>(request, context, indices);
+    if (leveled) {
+        stage_keys = std::make_unique<ContinuationKeys>(request, context, indices, post_mlp);
     } else {
         auto keys = read_refresh_keys(request, context, indices, refresh_pipe_tag);
         Context::InsertEvalAutomorphismKey(std::move(keys.rotations), refresh_pipe_tag);
@@ -1668,12 +1716,25 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     Ciphertext<DCRTPoly> cached_key, cached_value, negative_anchor;
     const auto read_packed_input = [&](uint32_t towers = packed_input_towers) {
         const auto& tag = stage_keys ? stage_keys->tag() : refresh_pipe_tag;
-        auto input = read_refresh_ciphertext(request, context, tag, towers, slots, block.continuation);
+        auto input = read_refresh_ciphertext(request, context, tag, towers, slots, leveled);
         require(input->GetScalingFactor() == crypto->GetScalingFactorReal(input->GetLevel()),
                 "packed input differs from its nominal scale");
         return input;
     };
     for (std::size_t phase = 0; phase < phases; ++phase) {
+        if (post_mlp) {
+            const auto started = Clock::now();
+            stage_keys->enter(KeyStage::Mlp);
+            const auto offset = phase * outputs_per_phase;
+            results[offset + 1] = evaluate_mlp(context, read_packed_input(post_mlp_input_towers),
+                post_normalization[phase], silu, mlp, PackedBlock::max_rows, &results[offset]);
+            check_continuation_state(context, results[offset], post_mlp_norm_towers, true);
+            check_continuation_state(context, results[offset + 1], entry_towers, true);
+            post_normalization[phase] = {};
+            report_continuation_peak("post-MLP terminal tiles ready");
+            evaluation_seconds[phase] = std::chrono::duration<double>(Clock::now() - started).count();
+            continue;
+        }
         if (unary != UnaryMode::None && !composed) {
             const auto started = Clock::now();
             const auto output = evaluate_packed_plan(context, plans[phase], {read_packed_input(unary_towers(unary))});
@@ -1788,10 +1849,14 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     }
     for (std::size_t i = 0; i < results.size(); ++i) {
         const auto towers = packed_output_towers(reduced, block, unary, i);
-        write_refresh_ciphertext(std::cout, context, results[i], towers, slots, block.continuation);
+        write_refresh_ciphertext(std::cout, context, results[i], towers, slots, leveled);
     }
     require(static_cast<bool>(std::cout.flush()), "could not finish refresh reply");
-    if (projected || packed_inputs) {
+    if (post_mlp) {
+        std::cerr << "post-MLP evaluator: setup_seconds=" << setup_seconds
+                  << " endpoint_phase_seconds=" << evaluation_seconds[0]
+                  << " extrema_phase_seconds=" << evaluation_seconds[1] << '\n';
+    } else if (projected || packed_inputs) {
         std::cerr << "refresh evaluator: setup_seconds=" << setup_seconds
                   << " prefill_seconds=" << evaluation_seconds[0]
                   << " decode_seconds=" << evaluation_seconds[1];
@@ -2038,7 +2103,9 @@ extern "C" int pllm_openfhe_refresh_client(
     const auto vectors = unary != UnaryMode::None ? 1 : (projection_rotation != 0 || packed_inputs ? 4 : 2);
     const PackedBlock block{heads, groups, evaluator_centered, unary == UnaryMode::Continuation};
     const bool composed = composed_attention(unary);
-    if (unary > UnaryMode::Continuation || (block.continuation && (heads != 2 || groups != 1)) ||
+    const bool post_mlp = unary == UnaryMode::PostMlp42;
+    if (unary > UnaryMode::PostMlp42 || (post_mlp && phases != residual_phases) ||
+        (block.continuation && (heads != 2 || groups != 1)) ||
         (composed && (!packed_inputs || !heads || !evaluator_centered)) ||
         (!composed && unary != UnaryMode::None &&
          (!packed_inputs || resident_kv || reduced || projection_rotation || heads))) {
@@ -2057,7 +2124,29 @@ extern "C" int pllm_openfhe_refresh_client(
         return 1;
     }
     try {
-        if (block.continuation) {
+        if (post_mlp) {
+            // Generated clear input only: refuse outside the fixed domain before context setup or keygen.
+            constexpr auto stride = PackedBlock::feature_stride;
+            constexpr auto rows = PackedBlock::max_rows;
+            constexpr auto width = refresh_slots / stride;
+            for (std::size_t phase = 0; phase < phases; ++phase) {
+                std::array<long double, rows> squares{};
+                for (uint32_t slot = 0; slot < slots; ++slot) {
+                    const auto value = static_cast<long double>(inputs[phase * slots + slot]);
+                    const auto row = slot % stride;
+                    require(std::isfinite(value) && (row < rows || value == 0), "invalid generated post-MLP input");
+                    if (row < rows) {
+                        squares[row] += value * value;
+                    }
+                }
+                for (const auto squared : squares) {
+                    const auto energy = 256 * (squared / width + static_cast<long double>(1e-6));
+                    require(energy >= 1.0L / 128 && energy <= 5.0L / 32,
+                            "generated post-MLP input energy outside the fixed domain");
+                }
+            }
+        }
+        if (block.continuation || post_mlp) {
             set_continuation_threads("client", 1);
         }
         refresh_client(inputs, output, send, receive, reduced, projection_rotation, packed_inputs, resident_kv, phases,
@@ -2076,17 +2165,22 @@ extern "C" int pllm_openfhe_refresh_evaluator(
     uint32_t heads, uint32_t groups, bool evaluator_centered, uint8_t mode, uint8_t evaluator_threads) noexcept {
     try {
         const auto unary = static_cast<UnaryMode>(mode);
+        const bool post_mlp = unary == UnaryMode::PostMlp42;
         const PackedBlock block{heads, groups, evaluator_centered, unary == UnaryMode::Continuation};
         require(heads ? (block.valid() && resident_kv && !reduced && !projection_rotation && phases == two_decode_phases)
                       : groups == 0 && !evaluator_centered, "invalid packed attention block");
         const bool composed = composed_attention(unary);
-        require(unary <= UnaryMode::Continuation && (!block.continuation || (heads == 2 && groups == 1)) &&
+        require(unary <= UnaryMode::PostMlp42 && (!post_mlp || phases == residual_phases) &&
+                    (!block.continuation || (heads == 2 && groups == 1)) &&
                     (unary == UnaryMode::None ||
                      (composed ? (plan_fd >= 0 && heads && evaluator_centered)
                                : (plan_fd >= 0 && !resident_kv && !reduced && !projection_rotation && !heads))),
                 "invalid unary packed plan");
         require(valid_refresh_schedule(phases, plan_fd >= 0, resident_kv), "invalid refresh phase schedule");
-        if (block.continuation) {
+        if (post_mlp) {
+            require(evaluator_threads == 1, "post-MLP control requires one evaluator thread");
+        }
+        if (block.continuation || post_mlp) {
             require(evaluator_threads == 1 || evaluator_threads == 4, "continuation evaluator threads must be 1 or 4");
             set_continuation_threads("evaluator", evaluator_threads);
         }

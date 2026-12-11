@@ -90,10 +90,10 @@ def refine(a, initial, half_energy, rounds):
     return value
 
 
-def _cost(evaluate, domain, rounds, entry):
+def replacement_plan(evaluate, domain, rounds, entry, gamma, rows):
+    """Build the generated replacement with the same packing as post_plan."""
     profile = TRAINED_POST_RMS
-    rows = 4
-    plan, old_out = post_plan(entry, np.ones(profile.width), rows, profile)
+    plan, old_out = post_plan(entry, gamma, rows, profile)
     old = PackedSchedule(SLOTS, entry - 2, unary=True)
     polynomial(old, 0, _INVERSE_RMS)
     # Keep the shared reduction and final gamma mask; replace the affine
@@ -119,6 +119,13 @@ def _cost(evaluate, domain, rounds, entry):
                                      active * (0.5 * eps))
     inverse = evaluate(plan, t, half_energy)
     weighted = plan.multiply_plain(plan.multiply(scaled, inverse), gamma)
+    return plan, weighted, old_bytes
+
+
+def _cost(evaluate, domain, rounds, entry):
+    plan, weighted, old_bytes = replacement_plan(
+        evaluate, domain, rounds, entry, np.ones(TRAINED_POST_RMS.width), 4,
+    )
     quote = _schedule_quote(plan, weighted)
     output = quote["output_towers"]
     return {

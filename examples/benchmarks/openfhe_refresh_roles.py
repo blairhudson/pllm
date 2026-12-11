@@ -223,10 +223,10 @@ def _collect(client, evaluator, fixture, deadline, monitor):
 def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed_plan=None, resident_kv=False,
               two_decodes=False, attention_block=None, evaluator_centered=False, unary=False, unary_dense=False, timeout=90,
               composed_attention=False, continuation_quote=None, continuation_evaluator_threads=4,
-              resource_report=None, resources=None):
+              resource_report=None, resources=None, post_mlp_42=False):
     """Collect terminal tiles after both role exits; caller owns any supplied scope."""
     if (type(continuation_evaluator_threads) is not int or continuation_evaluator_threads not in (1, 4)
-            or (continuation_evaluator_threads != 4 and continuation_quote is None)):
+            or (continuation_evaluator_threads != 4 and continuation_quote is None and not post_mlp_42)):
         raise ValueError("one evaluator thread requires the native continuation profile")
     mode = ["--reduced"] if reduced else []
     if projection_rotation is not None:
@@ -269,7 +269,14 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         mode.append("--unary-dense" if unary_dense else "--unary-packed")
         retained_bytes = (UNARY_DENSE_WORKING_ALLOWANCE if unary_dense
                           else MAX_PACKED_VALUES * UNARY_INPUT_TOWERS << 20)
-    if continuation_quote is not None:
+    if post_mlp_42:
+        if (sys.platform != "darwin" or packed_plan is None or resources is None or continuation_evaluator_threads != 1
+                or reduced or projection_rotation is not None or resident_kv or two_decodes
+                or attention_block is not None or evaluator_centered or unary or unary_dense
+                or composed_attention or continuation_quote is not None):
+            raise ValueError("post-MLP 42 requires its own Darwin resource-supervised packed plan")
+        mode.append("--post-mlp-42")
+    elif continuation_quote is not None:
         if (sys.platform != "darwin" or attention_block != (2, 1) or not composed_attention
                 or packed_plan is None or reduced):
             raise ValueError("continuation requires Darwin and the composed two-head profile")
