@@ -8,6 +8,7 @@ execution path; this module does not implement that path or a successor.
 from dataclasses import dataclass
 from hashlib import sha256
 from secrets import token_bytes
+from sqlite3 import Error as SQLiteError
 from struct import pack
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
@@ -113,8 +114,14 @@ def translate_fixture_label(
     try:
         # Local admission selects the one-use cohort before reading wire data.
         ledger.burn("rosetta-generated-label", 0, "edge", admitted.binding.material_id.hex())
+    except (SQLiteError, SharedMPCError):
+        # Refuse before translation. A failed ledger operation does not
+        # confirm that the burn was recorded.
+        raise IngressRefused("label link refused") from None
+    try:
         if (
-            authenticated_evaluator != admitted.evaluator
+            not _word(authenticated_evaluator)
+            or authenticated_evaluator != admitted.evaluator
             or type(capsule) is not bytes or len(capsule) != CAPSULE_BYTES
             or type(active) is not bytes or len(active) != 16
         ):
@@ -126,5 +133,5 @@ def translate_fixture_label(
         row = payload[slot * ROW_BYTES:(slot + 1) * ROW_BYTES]
         cipher, aad = _row_cipher(digest, active, slot)
         return cipher.decrypt(row[:12], row[12:], aad)
-    except (InvalidSignature, InvalidTag, SharedMPCError):
+    except (InvalidSignature, InvalidTag):
         raise IngressRefused("label link refused") from None

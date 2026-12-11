@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
 from secrets import token_bytes
+from sqlite3 import connect
 from struct import pack
 from threading import Barrier
 
@@ -123,7 +124,7 @@ def test_label_link_setup_requires_separate_issuance_and_delta(label_edge):
 
 @pytest.mark.parametrize("fault", [
     "row-swap", "capsule-tamper", "signature-tamper", "invalid-label", "foreign-wire",
-    "foreign-dealer", "authenticated-evaluator", "predecessor", "successor",
+    "foreign-dealer", "authenticated-evaluator", "evaluator-bytearray", "predecessor", "successor",
     "output-position", "input-position", "owner-role", "channel", "signed-pair",
     "material-id", "source-epoch", "target-epoch",
 ])
@@ -146,6 +147,8 @@ def test_label_link_burns_local_edge_on_fault(label_edge, owner_frames, owners, 
         public_key = Ed25519PrivateKey.generate().public_key()
     elif fault == "authenticated-evaluator":
         peer = flip(peer, 0)
+    elif fault == "evaluator-bytearray":
+        peer = bytearray(peer)
     elif fault in ("signed-pair", "material-id", "source-epoch", "target-epoch"):
         binding = link.binding
         _, phases, blinds = owner_frames
@@ -175,6 +178,30 @@ def test_label_link_burns_local_edge_on_fault(label_edge, owner_frames, owners, 
         translate_fixture_label(
             link, link.evaluator, dealer.public_key(), good, predecessor[0], ledger,
         )
+
+
+def test_label_link_sqlite_failure_publishes_no_label(label_edge, tmp_path, monkeypatch):
+    link, dealer, predecessor, successor = label_edge
+    capsule = issue_fixture_link(link, dealer, predecessor, successor)
+    path = tmp_path / "label-edge.sqlite3"
+    ledger = SQLitePreprocessingBurnLedger(path)
+
+    def unexpected_translation(*args):
+        pytest.fail("row translation reached after failed ledger admission")
+
+    monkeypatch.setattr("benchmarks.research.rosetta_label_link._row_cipher", unexpected_translation)
+    db = connect(path)
+    try:
+        # Force a real OperationalError from the ledger's INSERT.
+        db.execute("ALTER TABLE burned RENAME TO retired_for_test")
+        with pytest.raises(IngressRefused, match="^label link refused$"):
+            translate_fixture_label(
+                link, link.evaluator, dealer.public_key(), capsule, predecessor[0], ledger,
+            )
+        assert db.execute("SELECT count(*) FROM retired_for_test").fetchone() == (0,)
+    finally:
+        db.close()
+        ledger.close()
 
 
 def test_admits_only_two_public_commitments(issuance, owner_frames, owners):

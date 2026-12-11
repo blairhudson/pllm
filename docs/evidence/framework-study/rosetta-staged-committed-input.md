@@ -83,6 +83,52 @@ The experiment has no actual predecessor/successor garbling execution,
 remote setup, cross-edge atomicity, malicious-security proof or erasure
 claim. Only the single-edge admission burns in the fixture.
 
+Evaluator identity must be canonical 32-byte `bytes`; equal-valued
+mutable aliases are refused. If ledger admission fails, translation never
+starts and no active successor label is published. A ledger error does
+not confirm a burn.
+
+### Staged real-label unit test (source design only)
+
+Proposed sole shared source change: a generated test inside the existing
+`#[cfg(test)] mod tests` in `crates/pllm-garble/src/boolean.rs`. It needs
+that module's private access to wire encodings and active output labels;
+`shared_circuit.rs`, the public Boolean API, the Cargo manifest, and
+deployment wiring need no change. The file is clean at the audit snapshot;
+repository history shows `f15bd437` (Blair Hudson) as its latest change and
+does not name a delegated owner. Shared-file write ownership still needs
+coordinator assignment; no Rust source was edited or executed.
+
+1. Build two fresh `BooleanCircuitBuilder`s: `x AND y` and a unary `NOT`.
+   After `finish`, while both `BooleanCircuitClient`s are dealer-local,
+   pair the actual predecessor output encoding and actual successor input
+   encoding by semantic bit. Check distinct issuance IDs and deltas. Seal
+   a two-row fixture capsule under the active labels. For the minimum
+   Rust-only test, use separately domain-separated SHA-256 mask/tag rows
+   and a dealer-pinned capsule digest in local admission, with no new
+   dependencies. This tests real-label custody and continuity, not parity
+   with the Python fixture's AES-GCM/Ed25519 codec.
+2. Transfer only active `x,y` input labels and the predecessor program to
+   the evaluator. Drop the predecessor client without making a decoder;
+   retain the successor's **final** decoder only and drop its input pairs
+   before evaluation. Use `BooleanCircuitProgram::evaluate` to produce one
+   opaque predecessor output. A test-private consuming relay checks its
+   issuance and shape, admits the locally selected one-use cohort, validates
+   the capsule and opens exactly one row. Bind both exact circuit IDs,
+   output and input positions, ordered owner role, authenticated evaluator
+   and channel, request/lane, signed commitment pair, cohort and both key
+   epochs. Move the translated label into the successor's sole input slot
+   with the successor issuance ID. No alternate input, decoder or OT at
+   the edge. Decode only the final successor output.
+3. Use fresh material for all four truth-table entries and compare the
+   final bit with `!(x && y)`. Refuse after a row swap, tamper, unrelated
+   predecessor active label/issuance, wrong successor issuance, position,
+   role, channel, commitment pair, cohort or key epoch. A second use of
+   successful or faulted admission must fail; admission failure must return
+   no label and make no burn claim. Check the final result stays unpublished
+   on every refusal. A test-local authenticated context is a fixture,
+   retaining the existing trusted-dealer and one-active-label assumptions.
+
 A viable handoff must prove/select only the successor label for the same
 predecessor bit (or authenticate both shares and verify them **inside** the
 successor). Bind position, ordered role, predecessor and successor circuit
