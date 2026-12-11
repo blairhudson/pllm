@@ -490,10 +490,11 @@ def test_live_generated_public_bias_rope(tmp_path, monkeypatch, late_fault):
     assert sum(opened) == 640 and all(proc.poll() == 0 for _, proc in providers)
 
 
-def _independent_k_source_pin(path, *, include_query=False):
+def _independent_k_source_pin(path, *, include_query=False, include_value=False):
     config = (path.parent / "config.json").read_bytes()
+    selection = b"kv" if include_value else b"qk" if include_query else b"k"
     data = (
-        (b"pllm.bumblebee.layer0-qk.source.v1" if include_query else b"pllm.bumblebee.layer0-k.source.v1")
+        b"pllm.bumblebee.layer0-" + selection + b".source.v1"
         + b"\0Qwen/Qwen2.5-0.5B-Instruct\0"
         b"7ae557604adf67be50417f59c2c2f167def9a775\0"
         + struct.pack("<QQ", path.stat().st_size, len(config)) + config
@@ -512,6 +513,10 @@ def _independent_k_source_pin(path, *, include_query=False):
                 *(("model.layers.0.self_attn.q_proj.weight", row, 16, 1792) for row in range(0, 896, 16)),
                 ("model.layers.0.self_attn.q_proj.bias", 0, 1, 1792),
             ] if include_query else []),
+            *([
+                *(("model.layers.0.self_attn.v_proj.weight", row, 16, 1792) for row in range(0, 128, 16)),
+                ("model.layers.0.self_attn.v_proj.bias", 0, 1, 256),
+            ] if include_value else []),
         ]:
             ranges.append((base + header[tensor]["data_offsets"][0] + first * row_bytes, count * row_bytes))
         digest = sha256(data)
@@ -2161,14 +2166,15 @@ def test_generated_radix_projected_kv(case, monkeypatch, tmp_path, admitted_darw
         record_property("generated_v", json.dumps(report, allow_nan=False))
 
 
-def _qualify_radix_projected_kv(case, monkeypatch, tmp_path, policy, *, native=False):
+def _qualify_radix_projected_kv(case, monkeypatch, tmp_path, policy, *, native=False, prepared=None):
     if case == "wide-overflow":
         _run_radix_projected_kv(case, monkeypatch, None, native=native)
         return None
     output = tmp_path / "generated-v.json"
 
     def run(resources):
-        return _run_radix_projected_kv(case, monkeypatch, resources, native=native)
+        return _run_radix_projected_kv(case, monkeypatch, resources, native=native,
+                                       prepared=None if prepared is None else prepared())
 
     if case == "projection":
         trained._controlled_report(output, policy, run)
@@ -2181,7 +2187,7 @@ def _qualify_radix_projected_kv(case, monkeypatch, tmp_path, policy, *, native=F
     return report
 
 
-def _run_radix_projected_kv(case, monkeypatch, resources, *, native):
+def _run_radix_projected_kv(case, monkeypatch, resources, *, native, prepared=None):
     from fractions import Fraction
 
     from examples.benchmarks import qwen_bumblebee_qk_precision as precision
@@ -2190,35 +2196,28 @@ def _run_radix_projected_kv(case, monkeypatch, resources, *, native):
     from pllm.runtime.shared_party import LocalPreprocessingInventory, SharedComputeParty
     from pllm.runtime.shared_session import SharedPeerConnection, SharedSessionCommitment, SharedSessionState
 
-    x, gamma, sources = precision._fixture()
-    kw, kb = sources[1]
-    del sources
-    # Different weights, independent unit, signed bias, and no RoPE on V.
-    vw, vb = np.roll(kw, 9, axis=1) * np.float32(8), -kb * np.float32(8)
-    book = wide.codebook("radix255", gamma)
-    ids = (b"p" * 32, os.urandom(32), os.urandom(32)) if native else (b"p" * 32, b"s" * 32, b"r" * 32)
+    if prepared is None:
+        x, gamma, sources = precision._fixture()
+        kw, kb = sources[1]
+        del sources
+        # Different weights, independent unit, signed bias, and no RoPE on V.
+        vw, vb = np.roll(kw, 9, axis=1) * np.float32(8), -kb * np.float32(8)
+        book = wide.codebook("radix255", gamma)
+        ids = (b"p" * 32, os.urandom(32), os.urandom(32)) if native else (b"p" * 32, b"s" * 32, b"r" * 32)
+        k = wide.prepare_radix_kv_projection((kw, kb), ids, book, x, rotate=True)
+        if case == "wide-overflow":
+            def no_dealer(*args, **kwargs):
+                pytest.fail("V admission must fail before dealer issue")
+
+            monkeypatch.setattr(ReferenceDealer, "__init__", no_dealer)
+            with pytest.raises(wide.PublicWideRefusal, match="strict signed gap|signed wide range"):
+                wide.prepare_radix_kv_projection((vw, np.full_like(vb, 1e8)), ids, book, x, rotate=False)
+                ReferenceDealer(ids[1].hex())
+            return
+        v = wide.prepare_radix_kv_projection((vw, vb), ids, book, x, rotate=False)
+    else:
+        x, (vw, vb), book, ids, k, v = prepared
     plan, session, request = (value.hex() for value in ids)
-
-    def prepare(matrix, bias, *, rotate):
-        weights = precision._radix_weights(matrix)
-        admitted = tuple(wide.admit_radix(*ids, weights, bias, step, book, heads=trained.HEADS,
-                                         rotate=rotate) for step in trained.SCHEDULE)
-        rows = tuple((binding, tuple(map(wide._freeze_array, book.encode(row[None]))))
-                     for (binding, _, _), row in zip(admitted, x, strict=True))
-        bindings, products, inputs, steps = trained._radix_projection_schedule(weights, rows, rotate=rotate)
-        return weights, bindings, products, inputs, steps, tuple(bias for _, bias, _ in admitted), rows
-
-    k = prepare(kw, kb, rotate=True)
-    if case == "wide-overflow":
-        def no_dealer(*args, **kwargs):
-            pytest.fail("V admission must fail before dealer issue")
-
-        monkeypatch.setattr(ReferenceDealer, "__init__", no_dealer)
-        with pytest.raises(wide.PublicWideRefusal, match="strict signed gap|signed wide range"):
-            prepare(vw, np.full_like(vb, 1e8), rotate=False)
-            ReferenceDealer(session)
-        return
-    v = prepare(vw, vb, rotate=False)
     kv, products, inputs, steps = trained._radix_kv_schedule((k[0], k[-1]), (v[0], v[-1]))
     assert v[1][0].floor_scale * 8 == k[1][0].floor_scale
     assert all(trained._radix_k_wire_quote(src[2], src[4]) == 10_696_292 for src in (k, v))
@@ -2440,6 +2439,95 @@ def _run_radix_projected_kv(case, monkeypatch, resources, *, native):
                 "max_error_over_reference_rms": max_error}
 
     return asyncio.run(run())
+
+
+@pytest.mark.parametrize("case, error", [
+    ("late-v", None),
+    ("qk-pin", r"K\+V source digest differs"),
+    ("substituted-v", r"K\+V source digest differs"),
+    ("v-shape", "shape"),
+    ("v-dtype", "requires BF16"),
+    ("v-bias-overflow", "strict signed gap|signed wide range"),
+])
+def test_pinned_radix_kv_generated_source(case, error, tmp_path, pinned_sparse_source,
+                                         admitted_darwin, monkeypatch):
+    from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+    from pllm.runtime.shared_mpc import ReferenceDealer
+
+    def change(entries):
+        weight = entries[trained.STAGED_VALUE_WEIGHT]
+        if case == "v-shape":
+            weight["shape"] = weight["shape"][::-1]
+        if case == "v-dtype":
+            weight["dtype"] = "F16"  # Same byte extent; still wrong storage dtype.
+
+    path, header_length = pinned_sparse_source(change)
+    cache = tmp_path / "cache"
+    path = _cache_qk_fixture(cache, path)
+    _, gamma, (_, (kw, kb)) = precision._fixture()
+    vw, vb = np.roll(kw, 9, axis=1) * np.float32(8), -kb * np.float32(8)
+    if case == "v-bias-overflow":
+        vb.fill(1e8)
+    with path.open("r+b") as file:
+        file.seek(8)
+        header = json.loads(file.read(header_length))
+
+        def write(name, data):
+            file.seek(8 + header_length + header[name]["data_offsets"][0])
+            file.write(data.astype(FLOAT_DTYPES["BF16"]).tobytes())
+
+        for name, array in ((trained.STAGED_NORM, gamma), (trained.STAGED_WEIGHT, kw),
+                            (trained.STAGED_BIAS, kb), (trained.STAGED_VALUE_WEIGHT, vw),
+                            (trained.STAGED_VALUE_BIAS, vb)):
+            write(name, array)
+        file.flush()
+        pin = _independent_k_source_pin(path, include_value=True)
+        qk_pin = _independent_k_source_pin(path, include_query=True)
+        assert pin != qk_pin
+        if case == "substituted-v":
+            write(trained.STAGED_VALUE_WEIGHT, kw)
+            write(trained.STAGED_VALUE_BIAS, kb)
+    if case == "qk-pin":
+        pin = qk_pin
+    # Sparse fixture: isolate the independent selected-byte gate from the
+    # publisher check. The existing compact tests exercise real shard hashing.
+    stream_pin = sha256(b"generated K+V shard stream")
+    monkeypatch.setattr(trained, "PUBLISHER_CONFIG_SHA256",
+                        sha256((path.parent / "config.json").read_bytes()).hexdigest())
+    monkeypatch.setattr(trained, "PUBLISHER_SHARD_SHA256", stream_pin.hexdigest())
+    monkeypatch.setattr(trained, "file_digest", lambda *_: stream_pin)
+
+    def prepared():
+        admitted = wide.prepare_pinned_radix_kv(cache_root=cache, expected_source_digest=pin,
+                                                session=b"s" * 32, request=b"r" * 32)
+        rows, value_source, _, _, k, v = admitted
+        assert rows.shape == (5, 896) and rows.dtype == np.float32 and not rows.flags.writeable
+        for actual, expected in zip(value_source, (vw, vb), strict=True):
+            assert actual.dtype == np.float32 and not actual.flags.writeable
+            np.testing.assert_array_equal(actual, expected.astype(FLOAT_DTYPES["BF16"]).astype(np.float32))
+        assert v[1][0].floor_scale * 8 == k[1][0].floor_scale
+        return admitted
+
+    quote = wide.pinned_radix_kv_resource_quote(pin)
+    assert quote["source_backing_bytes"] == trained.CHECKPOINT_BYTES
+    assert quote["launch_available_bytes"] > _generated_radix_kv_launch_bytes()
+    policy = trained._priced_policy(quote["launch_available_bytes"] - quote["reserve_bytes"],
+                                    quote["reserve_bytes"])
+    if error is not None:
+        def no_dealer(*args, **kwargs):
+            pytest.fail("unadmitted pinned V must not reach the dealer")
+
+        monkeypatch.setattr(ReferenceDealer, "__init__", no_dealer)
+        with pytest.raises(ValueError, match=error):
+            _qualify_radix_projected_kv("late-v", monkeypatch, tmp_path, policy, prepared=prepared)
+        assert not (tmp_path / "generated-v.json").exists()
+        return
+    report = _qualify_radix_projected_kv("late-v", monkeypatch, tmp_path, policy, prepared=prepared)
+    assert (report["retained_kv_rows_per_role"], report["lift_pairs_spent"], report["signed_floors"],
+            report["terminal_openings"]) == (4, 5120, 9, 0)
+    assert report["final_v_floor_cancelled"]
+    assert not (tmp_path / "generated-v.json").exists()
 
 
 def _check_radix_floor_join(case, monkeypatch, resources=None):
@@ -2859,17 +2947,7 @@ class _RadixNativeLifts:
 def _generated_radix_kv_launch_bytes():
     from examples.benchmarks import qwen_bumblebee_wide_rope as wide
 
-    base = trained.resource_quote()
-    lift = wide.supervised_generated_quote()
-    # One client/provider setup and one live cohort; omit checkpoint backing
-    # and reader work. Charge both K/V matrices plus floor, staging and fixture
-    # scratch, including the unused generated Q source allocated by the fixture.
-    subtotal = (sum(base["process_peak_bytes_estimate"].values()) - base["source_work_bytes_estimate"]
-                + base["launcher_and_report_bytes_estimate"]
-                + sum(lift[name] for name in ("row_staging_bytes", "overlapping_pair_provisioning_bytes",
-                                              "peer_buffer_allowance_bytes", "terminal_and_kv_bytes"))
-                + 2 * 64 * trained.CHANNELS * trained.WIDTH + 16 * trained.MIB)
-    return subtotal + (subtotal + 3) // 4 + base["host_reserve_bytes"]
+    return wide.radix_kv_resource_quote()["launch_available_bytes"]
 
 
 @pytest.mark.he

@@ -77,6 +77,8 @@ STAGED_WEIGHT = "model.layers.0.self_attn.k_proj.weight"
 STAGED_BIAS = "model.layers.0.self_attn.k_proj.bias"
 STAGED_QUERY_WEIGHT = "model.layers.0.self_attn.q_proj.weight"
 STAGED_QUERY_BIAS = "model.layers.0.self_attn.q_proj.bias"
+STAGED_VALUE_WEIGHT = "model.layers.0.self_attn.v_proj.weight"
+STAGED_VALUE_BIAS = "model.layers.0.self_attn.v_proj.bias"
 STAGED_TENSORS = {
     STAGED_EMBEDDING: (151936, WIDTH),
     STAGED_NORM: (WIDTH,),
@@ -277,15 +279,20 @@ def _source_digest(value):
 
 
 def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None,
-                         expected_config_digest=None, include_norm=False, include_query=False,
-                         cache_root=None):
+                          expected_config_digest=None, include_norm=False, include_query=False,
+                          include_value=False, cache_root=None):
     from pllm.runtime import source_io
 
     if expected_source_digest is not None:
         _source_digest(expected_source_digest)
-    if include_query:
+    if include_value and (include_query or expected_source_digest is None):
+        raise ValueError("K+V staging requires its own independently supplied selection pin")
+    extended = include_query or include_value
+    selection = "kv" if include_value else "qk" if include_query else "k"
+    label = "K+V" if include_value else "Q+K"
+    if extended:
         if whole_file_pins is None or cache_root is None:
-            raise ValueError("Q+K staging requires a cache root and publisher config and shard pins")
+            raise ValueError(f"{label} staging requires a cache root and publisher config and shard pins")
         bound = _pinned_qk_files(cache_root)
         root, config_path, config_identity, shard_identity = bound
         shard = root / "model.safetensors"
@@ -298,9 +305,9 @@ def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None,
         raise ValueError("checkpoint shard size changed before staging")
 
     def check_inventory():
-        if include_query:
+        if extended:
             if _pinned_qk_files(cache_root) != bound:
-                raise ValueError("Q+K cache snapshot identity changed")
+                raise ValueError(f"{label} cache snapshot identity changed")
             return
         # The pinned shard is unindexed. Check this independently of its inode.
         if (list(root.glob("*.safetensors")) != [shard]
@@ -308,7 +315,7 @@ def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None,
                 or source_io._checkpoint_identity(config_path) != config_identity):
             raise ValueError("checkpoint inventory or config identity changed")
 
-    if include_query:
+    if extended:
         config_bytes = _read_pinned_qk_config(config_path, config_identity, check_inventory)
     else:
         config_bytes = source_io._read_range(config_path, config_identity, 0, config_identity[9],
@@ -323,7 +330,6 @@ def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None,
         raise ValueError("checkpoint differs from the pinned tensor inventory")
     digest = None
     if expected_source_digest is not None or whole_file_pins is not None:
-        selection = "qk" if include_query else "k"
         domain = f"pllm.bumblebee.layer0-{selection}.source.v1\0{linear.MODEL}\0{linear.REVISION}\0"
         digest = sha256(domain.encode())
         digest.update(struct.pack("<QQ", CHECKPOINT_BYTES, len(config_bytes)))
@@ -331,19 +337,19 @@ def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None,
     arrays, accounting = _stage_source(
         shard, _pinned_tensor_shapes(), identity=shard_identity, check_inventory=check_inventory,
         digest=digest, expected_shard_digest=None if whole_file_pins is None else whole_file_pins[1],
-        include_query=include_query,
+        include_query=include_query, include_value=include_value,
     )
-    inputs, gamma, weights, bias, *query = arrays
-    if include_query:
+    inputs, gamma, weights, bias, *second_projection = arrays
+    if extended:
         selected = digest.hexdigest()
         if expected_source_digest is not None and not compare_digest(selected, expected_source_digest):
-            raise ValueError("bounded Q+K source digest differs from independently supplied pin")
+            raise ValueError(f"bounded {label} source digest differs from independently supplied pin")
         accounting.update(verified_source_sha256=selected, config_read_bytes=len(config_bytes),
                           authenticated_shard_bytes=shard_identity[9])
         normalized = _normalize(inputs, gamma, config["rms_norm_eps"])
-        for array in (normalized, gamma, weights, bias, *query):
+        for array in (normalized, gamma, weights, bias, *second_projection):
             array.flags.writeable = False
-        return normalized, gamma, (weights, bias), tuple(query), accounting
+        return normalized, gamma, (weights, bias), tuple(second_projection), accounting
     if whole_file_pins is not None:
         return {
             "model": linear.MODEL, "revision": linear.REVISION,
@@ -361,7 +367,7 @@ def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None,
 
 
 def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None, digest=None,
-                  expected_shard_digest=None, include_query=False):
+                  expected_shard_digest=None, include_query=False, include_value=False):
     """Validate all physical ranges, stage only selected tensors with one descriptor."""
     import os
 
@@ -452,6 +458,8 @@ def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None,
         arrays = (inputs, norm, *projection(STAGED_WEIGHT, STAGED_BIAS, CHANNELS))
         if include_query:
             arrays += projection(STAGED_QUERY_WEIGHT, STAGED_QUERY_BIAS, WIDTH)
+        if include_value:
+            arrays += projection(STAGED_VALUE_WEIGHT, STAGED_VALUE_BIAS, CHANNELS)
         check_identity()
     finally:
         os.close(fd)

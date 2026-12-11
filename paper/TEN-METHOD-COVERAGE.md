@@ -3138,7 +3138,68 @@ a clean detached checkout. All six hash checks and expected origins
 matched; the checkout and staged copies were removed. Logs:
 [`projection`](../target/bumblebee-generated-kv-binding.eU9Z0QDn/projection/binding.log)
 and [`faults`](../target/bumblebee-generated-kv-binding.eU9Z0QDn/faults/binding.log).
-The real-import launcher branch and native cases have not run.
+The generated native K/V packet passed in two clean invocations of
+`1fea5fffee179b777ef581d7adcf55c7ceae6e6a` with launcher
+`d9e9803c4bb74615ee1298b274e77ceaf67f1e55`. Both real-import invocations
+checked all six hashes and origins. Retained evidence:
+[`projection/native.xml`](../target/bumblebee-generated-kv-live.tovbT4NV/projection/native.xml),
+[`projection/native.log`](../target/bumblebee-generated-kv-live.tovbT4NV/projection/native.log),
+[`projection/generated-v.json`](../target/bumblebee-generated-kv-live.tovbT4NV/projection/generated-v.json),
+[`faults/native.xml`](../target/bumblebee-generated-kv-live.tovbT4NV/faults/native.xml),
+and [`faults/native.log`](../target/bumblebee-generated-kv-live.tovbT4NV/faults/native.log).
+After both roles retired, the projection opened V once: **640/640** signed
+codes matched; independent FP64 NRMSE was **0.05843388%**, maximum error
+over reference RMS **0.20822031%**. Each case measured **16,571,072 B**
+framed BFV and 40 positive reply budgets.
+
+| Case | 21 / 22-bit replies | Lift pairs spent / canceled | Signed floors | Inner lift bytes | Sampled aggregate RSS (B) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Projection | 31 / 9 | 5,120 / 0 | 10 | 9,374,720 | 199,294,976 |
+| Late V lane | 12 / 28 | 5,120 / 0 | 9 | 9,374,720 | 207,978,496 |
+| Swapped V cohort | 13 / 27 | 4,992 / 128 | 9 | 9,140,352 | 218,808,320 |
+
+Each refusal canceled the final V floor, preserved four prior K/V rows
+per role byte-for-byte, retired both roles, and emitted neither an
+opening nor a report. Wall time was 44.79 s for projection and 83.14 s
+for the combined fault invocation. Both roles ran in one process; the
+table reports monitored aggregate peaks, without per-role RSS. The
+3,086,785,888 B launch floor, 2 GiB ongoing reserve, and 8 GiB sampled
+aggregate cap passed. Pressure stayed normal and swap use stayed at
+2,294,087,680 B with 92,303,281 cumulative swapout pages through cleanup.
+Checkout and scratch were removed, owned processes were gone, and the
+exclusive slot was released. See
+[`post-cleanup.json`](../target/bumblebee-generated-kv-live.tovbT4NV/post-cleanup.json).
+This establishes generated K/V projection and rollback only.
+
+The checkpoint-free pinned V prerequisite extends the same bounded
+Q+K reader with a separate **K+V** selection. It binds the same five
+embedding rows and layer-0 RMSNorm, K, and V from one verified shard
+descriptor. It stages `v_proj.weight` as BF16 `[128,896]` in 16-row
+chunks and `v_proj.bias` as BF16 `[128]`, before making immutable FP32
+inputs. The separate `pllm.bumblebee.layer0-kv.source.v1` digest cannot
+reuse the Q+K or K selection pin. The prepared K/V plan binds that
+digest, publisher pins, rows, schedule, dtype and head geometry; the
+shared radix admission certifies each BFV product, recombined dot and
+bias against signed bounds before the exact-floor K/V handoff can issue
+material. V derives its own ring unit and applies no RoPE.
+
+The fixed-geometry, pre-read K/V launch estimate is **4,325,568,968 B**
+including 988,097,824 B of shard backing, 2,928,640 B of additional
+source staging and hash scratch, a 25% margin, and the same 2 GiB
+reserve; this is a quote, not measured pinned RSS or a Q+K+V quote.
+Generated checks rejected a Q+K pin, substituted V bytes, invalid V
+shape/dtype and validly pinned overflowing V bias before dealer issue.
+A generated BF16 source staged through this reader also passed the
+late-V refusal and left prior K/V untouched. The scoped non-HE suite
+passed 202 tests (3 skipped, 31 deselected).
+
+The already recorded publisher config and full-shard hashes cover V;
+the independently derived **K+V selection SHA-256 is still missing**.
+No real checkpoint was resolved or read for this prerequisite. Freeze
+and independently attest the selection pin and a pinned V integer/FP64
+admission screen before protected qualification; generated V accuracy
+does not establish the pinned numeric screen. Existing pinned QK and
+INT8 paths retain their previous selectors and commitments.
 
 The next consumer still needs a protected conversion from QK's
 `S_q*S_k` denominator to the softmax unit with the exact `1/8` factor,

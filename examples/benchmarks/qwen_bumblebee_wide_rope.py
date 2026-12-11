@@ -363,6 +363,75 @@ def validate_radix_activation_planes(planes):
         raise ValueError("invalid supervised radix activation planes")
 
 
+def prepare_radix_kv_projection(source, ids, book, rows, *, rotate):
+    """Prepare one ordered projection before any dealer inventory is issued."""
+    from examples.benchmarks.qwen_bumblebee_qk_precision import _radix_weights
+
+    matrix, bias = source
+    if (matrix.shape != (key.CHANNELS, key.WIDTH) or matrix.dtype != np.float32
+            or not np.isfinite(matrix).all()):
+        raise ValueError("radix K/V weight must be a finite float32 projection matrix")
+    weights = _radix_weights(matrix)
+    admitted = tuple(admit_radix(*ids, weights, bias, step, book, heads=key.HEADS, rotate=rotate)
+                     for step in key.SCHEDULE)
+    bound_rows = tuple((binding, tuple(map(_freeze_array, book.encode(row[None]))))
+                       for (binding, _, _), row in zip(admitted, rows, strict=True))
+    bindings, products, inputs, steps = key._radix_projection_schedule(weights, bound_rows, rotate=rotate)
+    return weights, bindings, products, inputs, steps, tuple(b for _, b, _ in admitted), bound_rows
+
+
+def prepare_pinned_radix_kv(*, cache_root, expected_source_digest, session, request):
+    """Stage a separately pinned K+V slice and bind both projections to it."""
+    source = key._source_digest(expected_source_digest)
+    x, gamma, k, v, accounting = key._bounded_checkpoint(
+        expected_source_digest=source, include_value=True, cache_root=cache_root,
+        whole_file_pins=(key.PUBLISHER_CONFIG_SHA256, key.PUBLISHER_SHARD_SHA256),
+    )
+    if accounting["verified_source_sha256"] != source:
+        raise ValueError("radix K+V source differs from independently attested pin")
+    x, gamma, kw, kb, vw, vb = map(_freeze_array, (x, gamma, *k, *v))
+    if x.shape != (len(key.SCHEDULE), key.WIDTH) or x.dtype != np.float32:
+        raise ValueError("invalid pinned K+V normalized row geometry")
+    book = codebook("radix255", gamma)
+    plan = sha256(json.dumps([
+        "pllm.bumblebee.layer0-kv.protected-radix255-floor25.v1",
+        key.linear.MODEL, key.linear.REVISION, key.PUBLISHER_CONFIG_SHA256,
+        key.PUBLISHER_SHARD_SHA256, source, key.TOKENS, key.SCHEDULE, "BF16", "float32",
+        key.WIDTH, key.HEADS, key.DIM, RADIX, RADIX_FLOOR_BITS,
+    ], separators=(",", ":")).encode()).digest()
+    ids = plan, session, request
+    keys = prepare_radix_kv_projection((kw, kb), ids, book, x, rotate=True)
+    values = prepare_radix_kv_projection((vw, vb), ids, book, x, rotate=False)
+    key._radix_kv_schedule((keys[0], keys[-1]), (values[0], values[-1]))
+    return x, (vw, vb), book, ids, keys, values
+
+
+def radix_kv_resource_quote(*, source_backing_bytes=0):
+    """Quote fixed K/V geometry; source admission must also verify its own pin."""
+    base = key.resource_quote()
+    lift = supervised_generated_quote()
+    source_arrays = 4 * (2 * key.CHANNELS * (key.WIDTH + 1) + (len(key.SCHEDULE) + 1) * key.WIDTH)
+    source_work = 2 * source_arrays + key.MIB           # Staged + frozen FP32, bounded hash scratch.
+    subtotal = (sum(base["process_peak_bytes_estimate"].values()) - base["source_work_bytes_estimate"]
+                + base["launcher_and_report_bytes_estimate"]
+                + sum(lift[name] for name in ("row_staging_bytes", "overlapping_pair_provisioning_bytes",
+                                              "peer_buffer_allowance_bytes", "terminal_and_kv_bytes"))
+                + 2 * 64 * key.CHANNELS * key.WIDTH + 16 * key.MIB)
+    if source_backing_bytes:
+        subtotal += source_backing_bytes + source_work
+    margin = (subtotal + 3) // 4
+    return {"source_backing_bytes": source_backing_bytes,
+            "source_work_bytes": source_work if source_backing_bytes else 0,
+            "subtotal_bytes": subtotal, "margin_bytes": margin, "reserve_bytes": base["host_reserve_bytes"],
+            "launch_available_bytes": subtotal + margin + base["host_reserve_bytes"]}
+
+
+def pinned_radix_kv_resource_quote(expected_source_digest):
+    """Pre-open quote requires a supplied selection pin, not a K or QK fallback."""
+    key._source_digest(expected_source_digest)
+    return radix_kv_resource_quote(source_backing_bytes=key.CHECKPOINT_BYTES)
+
+
 def admit(plan, session, request, weights, bias, *, public_codebook=None):
     return _plan_row(plan, session, request, weights, bias, key.SCHEDULE[-1], public_codebook)
 
