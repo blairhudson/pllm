@@ -207,22 +207,115 @@ def test_reviewed_full_width_manifest_rejects_storage_dtype_substitution(contrac
         bind_pinned(((name, shape, "F16"), *rows[1:]))
 
 
-def test_full_width_scalar_prices_whole_request_tape_and_guard(contract, tmp_path, monkeypatch):
-    from run_pinned_quote import TOTALS, _compare
+@pytest.fixture
+def scalar_receipt(contract):
+    import supervised_quote as join
+    from run_pinned_quote import TOTALS
 
-    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=14_068_226_048))
-    receipt = {
+    return dict.fromkeys(join.COUNTS, 0) | {
+        "schema": join.SCHEMA, "profile": join.PROFILE,
+        "execution_admitted": False, "layout": list(join.RECEIPT_LAYOUT),
+        **{key: [n] * 32 for n, key in enumerate(join.DIGESTS, 1)},
+        "timing": dict.fromkeys(join.TIMING_FIELDS, 15),
         "records_per_holder": 17, "largest_packet_bytes": 100,
         "cumulative_packet_bytes_per_holder": 1_200, "guard_disk_bytes_per_holder": 33 * 64,
-        "work": 200, "frame_bytes": 1_200, "material_bytes": 1_200, "public_copy_bytes": 0,
+        "work": 200, "frames_per_holder": 6, "frame_bytes": 1_200, "material_bytes": 1_200,
         "scan_peak_bytes": 1024, "source_disk_bytes": TOTALS["source_disk_bytes"],
+        "ingestion_peak_bytes": TOTALS["ingestion_peak_bound"],
+        "compile_prepare_peak_bytes": TOTALS["compile_prepare_peak_bound"],
+        "sampled_peak_aggregate_rss_bytes": 200 << 20, "minimum_available_bytes": 8 << 30,
+        "maximum_swap_used_growth_bytes": 0, "maximum_swapout_growth_bytes": 0,
     }
-    report = _compare(receipt, tmp_path)
+
+
+def test_full_width_scalar_prices_whole_request_tape_and_guard(scalar_receipt, tmp_path, monkeypatch):
+    from run_pinned_quote import _compare
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=15 << 30))
+    report = _compare(scalar_receipt, tmp_path)
     assert report["tape_per_holder_bytes"] == 1_200 + 17 * 40
     assert report["request_disk_with_reserve_bytes"] == 14_068_226_048 + 2 * (1_880 + 2_112)
-    assert not report["request_disk_fits_observed_free"]
+    assert report["request_disk_fits_observed_free"]
     with pytest.raises(ValueError, match="original budget"):
-        _compare(receipt | {"guard_disk_bytes_per_holder": 33 * 32}, tmp_path)
+        _compare(scalar_receipt | {"guard_disk_bytes_per_holder": 33 * 32}, tmp_path)
+
+
+@pytest.mark.parametrize("case", [
+    "tape_budget", "disk_budget", "malformed", "incomplete", "wrong_binding",
+    "stale_entry", "stale_retirement", "cleanup_veto", "resource_veto",
+    "resource_evidence", "unexpected_price",
+])
+def test_scalar_comparison_failure_cli(case, scalar_receipt, tmp_path, monkeypatch, capsys):
+    import run_pinned_quote as pinned
+    import run_publisher_header
+    import supervised_quote as join
+    from pllm.configuration import Model
+    from pllm.runtime.fss_tape import MaterialTape
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    executable = tmp_path / "identity-only"
+    executable.write_bytes(b"generated executable identity")
+    stale = scratch / "old-receipt"
+    if case == "stale_entry":
+        stale.write_text("stale private output")
+
+    def supervise(*args, **kwargs):
+        if case == "stale_retirement":
+            stale.write_text("stale private output")
+        if case in {"cleanup_veto", "resource_veto"}:
+            raise RuntimeError("private cleanup or resource failure")
+        return scalar_receipt
+
+    if case != "disk_budget":
+        # Reach the real tape file-bound refusal after all native checks pass:
+        # 4096 records at 8 MiB each already exhaust the 32 GiB payload budget.
+        scalar_receipt.update(records_per_holder=4096, largest_packet_bytes=8 << 20,
+                              cumulative_packet_bytes_per_holder=32 << 30,
+                              guard_disk_bytes_per_holder=33 * 8192)
+    if case == "malformed":
+        scalar_receipt["frame_bytes"] = 1 << 53
+    if case == "incomplete":
+        scalar_receipt["timing"]["scan_ns"] = None
+    if case == "wrong_binding":
+        scalar_receipt["ingestion_peak_bytes"] += 1
+    if case == "resource_evidence":
+        scalar_receipt["maximum_swapout_growth_bytes"] = 1
+    if case == "unexpected_price":
+        monkeypatch.setattr(MaterialTape, "price", Mock(side_effect=RuntimeError("private error")))
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "meta_path", sys.meta_path.copy())
+    wheel_imports = Mock(find_spec=Mock(return_value=None))
+    monkeypatch.setattr(run_publisher_header, "ExactWheelImports", lambda *_: wheel_imports)
+    monkeypatch.setattr(pinned, "_read_attestation", lambda *_: None)
+    monkeypatch.setattr(pinned, "_bind", lambda *_: (None, object()))
+    monkeypatch.setattr(Model, "hf", lambda *a, **kw: object())
+    supervisor = Mock(side_effect=supervise)
+    monkeypatch.setattr(join, "_supervise_pinned", supervisor)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=14_068_226_048))
+
+    with pytest.raises(SystemExit) as stopped:
+        pinned._cli(["--scalar", str(tmp_path), str(executable), "unused-wheel-digest",
+                     "unused-attestation", str(scratch), str(executable),
+                     hashlib.sha256(executable.read_bytes()).hexdigest()])
+    assert capsys.readouterr() == ("", "")
+    assert supervisor.call_count == (0 if case == "stale_entry" else 1)
+    assert list(scratch.iterdir()) == ([stale] if case.startswith("stale_") else [])
+    if case not in {"tape_budget", "disk_budget"}:
+        assert stopped.value.code == "pinned FuseFSS qualification refused"
+        return
+
+    diagnostic = json.loads(stopped.value.code)
+    expected = dict(schema="pllm.fss.scalar-comparison-refusal.v1", stage="post_scan",
+                    reason="material_tape_budget" if case == "tape_budget" else "request_disk_budget",
+                    retired=True, execution_admitted=False)
+    expected.update({key: scalar_receipt[key] for key in join.COUNTS})
+    if case == "disk_budget":
+        expected.update(source_three_owners_bytes=11_920_742_400, tape_per_holder_bytes=1880,
+                        request_disk_with_reserve_bytes=14_068_234_032, observed_free_disk_bytes=14_068_226_048)
+    assert diagnostic == expected
 
 
 def test_pinned_metadata_retires_quote_before_releasing_reader(contract, tmp_path, monkeypatch):

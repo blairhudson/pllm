@@ -24,6 +24,10 @@ TOTALS = {
 }
 METADATA_PEAK_ESTIMATE = 96 << 20
 SELECTOR = "fss_decoder::transport::tests::exact_energy_completion::quote_adapter::supervised"
+RESOURCE_FIELDS = (
+    "sampled_peak_aggregate_rss_bytes", "minimum_available_bytes",
+    "maximum_swap_used_growth_bytes", "maximum_swapout_growth_bytes",
+)
 
 
 def _digest(raw):
@@ -116,33 +120,84 @@ def _bind(storage):
     return contract, plan
 
 
+class _ComparisonRefusal(Exception):
+    """Only raised by a recognized budget gate after binding and retirement."""
+
+    def __init__(self, reason, counters):
+        super().__init__(reason)
+        self.diagnostic = {
+            "schema": "pllm.fss.scalar-comparison-refusal.v1",
+            "stage": "post_scan", "reason": reason,
+            "retired": True, "execution_admitted": False, **counters,
+        }
+
+
 def _compare(result, directory):
     import shutil
 
-    from pllm.runtime.fss_tape import MaterialTape
-    from supervised_quote import RESERVE_BYTES
+    from pllm.runtime._fss_resource_policy import estimated_continuation_resource_policy
+    from pllm.runtime.fss_tape import MaterialTape, MaterialTapeError
+    from supervised_quote import (
+        COUNTS, DIGESTS, RECEIPT_LAYOUT, RESERVE_BYTES, _scalar, _scalar_terminal,
+    )
+
+    # Supervision supplies fresh fd-3 bytes and returns only after lock recheck,
+    # retirement and the health handoff. Reuse its receipt schema at this output
+    # boundary; never publish data from a retained file or a refusal terminal.
+    resource = {key: result[key] for key in RESOURCE_FIELDS}
+    native = {key: value for key, value in result.items() if key not in RESOURCE_FIELDS}
+    receipt = _scalar_terminal(json.dumps(native), RECEIPT_LAYOUT)
+    if type(receipt) is not dict:
+        raise ValueError("qualification requires a complete scalar receipt")
+    if (result["source_disk_bytes"] != TOTALS["source_disk_bytes"]
+            or result["ingestion_peak_bytes"] != TOTALS["ingestion_peak_bound"]
+            or result["compile_prepare_peak_bytes"] != TOTALS["compile_prepare_peak_bound"]):
+        raise ValueError("qualification scalar binding differs")
+    policy = estimated_continuation_resource_policy()
+    rss, available, swap, swapouts = resource.values()
+    if (not all(_scalar(value) for value in resource.values())
+            or not 0 < rss <= policy.aggregate_rss_bytes
+            or available < policy.ongoing_available_bytes or swap != 0 or swapouts != 0
+            or any(directory.iterdir())):
+        raise ValueError("qualification scalar retirement or resource evidence differs")
 
     records = result["records_per_holder"]
-    if not 0 < records <= 1 << 25:
-        raise ValueError("qualification replay records exceed original cap")
+    packet = result["largest_packet_bytes"]
+    cumulative = result["cumulative_packet_bytes_per_holder"]
+    if not (0 < records <= 1 << 25 and 0 < packet <= cumulative <= records * packet
+            and records <= cumulative and result["frames_per_holder"] > 0
+            and result["work"] > 0 and result["scan_peak_bytes"] > 0):
+        raise ValueError("qualification scan counts differ")
     guard = 33 * (1 << (2 * records - 1).bit_length())
-    tape = MaterialTape.price(
-        records=records, packet_bytes=result["largest_packet_bytes"],
-        total_packet_bytes=result["cumulative_packet_bytes_per_holder"],
-        capacity="decoder", metadata_storage="external_aad",
-    ).max_file_bytes
     if (guard != result["guard_disk_bytes_per_holder"] or result["work"] > TOTALS["work_limit"]
             or result["scan_peak_bytes"] > TOTALS["scan_allocation_cap"]
             or result["frame_bytes"] > 8 << 30 or result["material_bytes"] > 32 << 30
-            or result["public_copy_bytes"] > 32 << 30):
+            or result["public_copy_bytes"] > 32 << 30 or cumulative > 32 << 30):
         raise ValueError("qualification scan exceeds original budget")
+
+    counters = {key: result[key] for key in COUNTS}
+    try:
+        tape_price = MaterialTape.price(
+            records=records, packet_bytes=packet, total_packet_bytes=cumulative,
+            capacity="decoder", metadata_storage="external_aad",
+        )
+    except MaterialTapeError:
+        raise _ComparisonRefusal("material_tape_budget", counters) from None
+
+    tape = tape_price.max_file_bytes
     source = 3 * result["source_disk_bytes"]
     disk = source + 2 * (tape + guard) + RESERVE_BYTES
     free = shutil.disk_usage(directory).free
-    return {key: value for key, value in result.items() if key not in {"source", "plan", "input_digest"}} | {
+    if not _scalar(free):
+        raise ValueError("qualification free disk evidence differs")
+    disk_report = {
         "source_three_owners_bytes": source, "tape_per_holder_bytes": tape,
         "request_disk_with_reserve_bytes": disk, "observed_free_disk_bytes": free,
-        "request_disk_fits_observed_free": disk <= free,
+    }
+    if disk > free:
+        raise _ComparisonRefusal("request_disk_budget", counters | disk_report)
+    return {key: value for key, value in result.items() if key not in DIGESTS} | disk_report | {
+        "request_disk_fits_observed_free": True,
     }
 
 
@@ -203,12 +258,20 @@ def _main(args):
             )
         except join.ScalarRefusal as error:
             raise SystemExit(str(error)) from None
-        result = _compare(scalar, directory)
+        try:
+            result = _compare(scalar, directory)
+        except _ComparisonRefusal as error:
+            # SystemExit with a message writes only stderr and exits 1.
+            raise SystemExit(json.dumps(error.diagnostic, sort_keys=True)) from None
     print(json.dumps({"phase": mode[2:], "retired": True, **result}, sort_keys=True), flush=True)
 
 
-if __name__ == "__main__":
+def _cli(args):
     try:
-        _main(sys.argv[1:])
+        _main(args)
     except Exception:
         raise SystemExit("pinned FuseFSS qualification refused") from None
+
+
+if __name__ == "__main__":
+    _cli(sys.argv[1:])
