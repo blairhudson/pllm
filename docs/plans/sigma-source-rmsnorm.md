@@ -497,3 +497,65 @@ RUST_MIN_STACK=8388608 cargo +1.85.1 test --locked --offline -j1 \
   masked_wire_reference::public_projection::residual_floor::row_energy::retained::owned::tiled::tests::generated_typed_down_drops_backings_before_overlap_refund \
   -- --exact --test-threads=1
 ```
+
+### Trained producer ownership map (static audit)
+
+The pinned Qwen2.5-0.5B-Instruct revision above lowers through the dense
+decoder graph in `crates/pllm-models/src/lib.rs`. In both prefill and decode,
+layer 0 has these biasless output/input weight matrices:
+
+| Operation | Checkpoint key / shape | Required protected owner at the handoff |
+| --- | --- | --- |
+| `layer.0.o_proj` | `model.layers.0.self_attn.o_proj.weight` `[896,896]` | Ordered Q12 `attention_hidden` from one completed context row and original Q12 `token_lookup` skip. Q12 dot plus one Q12→Q24 skip lift produces the original Q24 `attention_residual`. |
+| `layer.0.gate_proj` | `model.layers.0.mlp.gate_proj.weight` `[4864,896]` | Same-request `layer.0.post_norm` Q12 input; signed Q24 full dot, 4864 lanes, consumed by `layer.0.silu`. |
+| `layer.0.up_proj` | `model.layers.0.mlp.up_proj.weight` `[4864,896]` | Same `post_norm` row; separate signed Q24 full dot in the same lane order, paired with the gate in `layer.0.gated_multiply`. |
+| `layer.0.down_proj` | `model.layers.0.mlp.down_proj.weight` `[896,4864]` | Completed Q12 SiLU/up product, after the existing native input and product floors; full Q24 down dot, with all 19 256-input tiles accumulated before joining the original Q24 residual. |
+
+The context input follows `softmax` + `value_view` → `attention_values` →
+`attention_hidden`: for the selected query, bind the ordered active keys to
+the retained V cache and concatenate query-head/feature lanes in the semantic
+reshape order. The generated `PinnedValuesMask` proves a bilateral completion
+for its pinned probability and V owners; it does not vouch for the complete
+trained layout or for the original `token_lookup` owner.
+
+Reuse `SourceIdentity`, `EdgeDescriptor`, `ConsumerUse` and the native typed
+binding for source/revision/implementation, selected semantic phase and
+operation, exact wire/shape/numeric descriptor, row's first tensor index,
+session, dealer namespace, issuance, and consumer. The retained `Position`
+also binds request, row and use ordinal. The scheduled row must agree with the
+descriptors for context, skip, `post_norm`, gate/up and down; each input must
+come from its actual producer in the selected phase, with the complete lane
+coverage checked before downstream material. The semantic final add orders
+`[attention_residual, down_proj]`; the retained join orders `[down, residual]`
+and floors after adding. The `layer.0.post_norm` branch needs its own bound
+gamma and checked Q12 result; it cannot replace the original Q24 residual.
+Before the gate/up ring50→ring40 handoff, check the signed Q24 bounds
+`±(48 << 24)` and `±(128 << 24)` respectively. Floor each input to Q12, apply
+the existing SIGMA SiLU profile, then floor the Q24 product once. Retain the
+separate pre-floor ring checks for the down dot and the final residual sum.
+
+**Missing dependency for the first new live gate:** a compiler/runtime owner
+that consumes the bilaterally completed protected `layer.0.post_norm` row
+and yields the exact two source-backed pre-floor gate/up owners under the
+same request/row. The existing `remote_gated_block` takes client float32 gate
+and up and returns client float32 product; its plan/session routing does not
+preserve these integer projection owners. The separate compiler
+`sigma_linear_activation` facade authenticates a bounded private slice, then
+floors its dot and executes a different activation profile. Its pinned gate
+fixture covers only 1×256 of `[4864,896]`; it cannot supply even one complete
+896-input gate dot under its 256-element cap, a matching trained up owner,
+or the pair of Q24 outputs this continuation requires. The O/down source
+reader emits candidate matrix pins only. No approved full gate/up coefficient
+pins or runtime bridge from source verification to these exact protected
+owners were found.
+
+The generated `rmsnorm_down::Pin::capture` verifies the supplied descriptors
+against their actual owners, the dealer and row, and the declared Q24
+envelopes; it does not derive the expected gate/up producer descriptors from
+the admitted source graph. `Pin::evaluate` rejects substitutions before
+`sigma_down::evaluate`, but uses one lane and local fixture roots. The next
+checkpoint-free gate should compare two independently scheduled gate/up
+descriptors against the producer-issued owners before any down material,
+then test acceptance and matching-value wrong-source/row/producer refusals.
+Without the paired producer owner, an extra generated root or a caller-pinned
+digest would test a declaration without closing this dependency.
