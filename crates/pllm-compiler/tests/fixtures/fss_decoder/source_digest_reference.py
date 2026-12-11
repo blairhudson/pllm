@@ -1,7 +1,7 @@
-"""Independent source-format pins for a generated dense 1+2 import.
+"""Independent source-format pins for dense 1+2 imports.
 
-No checkpoint, native import, compiler ledger, or candidate receipt is an
-input. The literals below describe the entire admitted source inventory.
+The generated known answer uses only literals. The streaming encoder also
+accepts authenticated raw tensor chunks, without a native import or receipt.
 
 Format (reviewed against import.rs and source.rs):
 * Original IEEE: domain, then tensors in UTF-8 name order. Each record is
@@ -27,9 +27,10 @@ source.digest() against these literal pins for full and one-element frames.
 Repeat with the named IEEE mutations and assert their respective effects.
 """
 
+from functools import lru_cache
 from hashlib import sha256
 from math import prod
-from struct import pack
+from struct import iter_unpack, pack
 
 from oracle import ieee_q12
 
@@ -93,17 +94,59 @@ def _q12(dtype, words):
     return b"".join(pack("<q", ieee_q12(dtype, word)) for word in words)
 
 
+@lru_cache(maxsize=1 << 16)
+def _bf16_q12(word):
+    # Reuse the exact rational decoder; BF16 has only 65,536 bit patterns.
+    return pack("<q", ieee_q12("bf16", f"{word:04x}"))
+
+
+def _raw_q12(dtype, raw):
+    if dtype == "bf16":
+        return b"".join(_bf16_q12(word) for word, in iter_unpack("<H", raw))
+    return _q12(dtype, (f"{word:0{8 if dtype == 'f32' else 4}x}"
+                        for word, in iter_unpack("<I" if dtype == "f32" else "<H", raw)))
+
+
 def source_digests(tensors, rotary):
     """Serialize trusted fixture records; return original IEEE and Q12 hex."""
+    def payload(dtype, words):
+        digits = 8 if dtype == "f32" else 4
+        if any(len(word) != digits or any(c not in "0123456789abcdef" for c in word)
+               for word in words):
+            raise ValueError("canonical lowercase IEEE hex required")
+        return b"".join(map(_ieee, words))
+
+    return streaming_source_digests(
+        ((name, dtype, shape, (payload(dtype, words),))
+         for name, (dtype, shape, words) in sorted(tensors.items())),
+        rotary,
+    )
+
+
+def streaming_source_digests(tensors, rotary):
+    """Hash strictly ordered tensors with word-aligned little-endian chunks."""
     original = sha256(IEEE_DOMAIN)
     source = sha256(Q12_DOMAIN)
-    for name, (dtype, shape, words) in sorted(tensors.items()):
-        if len(words) != prod(shape):
-            raise ValueError("tensor word count differs from shape")
+    previous = b""
+    for name, dtype, shape, chunks in tensors:
+        encoded = name.encode("utf-8")
+        if encoded <= previous:
+            raise ValueError("tensor order differs")
+        previous = encoded
         shape_bytes = pack(f"<{len(shape) + 1}Q", len(shape), *shape)
         name_bytes = _name(name)
-        source.update(name_bytes + shape_bytes + _q12(dtype, words))
-        original.update(name_bytes + DTYPE_TAG[dtype] + shape_bytes + b"".join(map(_ieee, words)))
+        source.update(name_bytes + shape_bytes)
+        original.update(name_bytes + DTYPE_TAG[dtype] + shape_bytes)
+        word_size = 4 if dtype == "f32" else 2
+        remaining = prod(shape) * word_size
+        for raw in chunks:
+            if not raw or len(raw) % word_size or len(raw) > remaining:
+                raise ValueError("invalid tensor chunk size")
+            remaining -= len(raw)
+            original.update(raw)
+            source.update(_raw_q12(dtype, raw))
+        if remaining:
+            raise ValueError("tensor word count differs from shape")
 
     if rotary:
         source = sha256(ROTARY_SOURCE_DOMAIN + source.digest())
