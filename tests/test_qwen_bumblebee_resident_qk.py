@@ -129,7 +129,9 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
         stats = {"profile": resident.PROFILE, "plan_sha256": plan.hex(), "resource_quote": quote,
                  "composition_sha256": join.operation().hex()}
         if pinned:
-            stats.update(qk_source_sha256=resident.QK_SHA256, kv_source_sha256=resident.KV_SHA256)
+            stats.update(publisher_config_sha256=key.PUBLISHER_CONFIG_SHA256,
+                         publisher_shard_sha256=key.PUBLISHER_SHARD_SHA256,
+                         qk_source_sha256=resident.QK_SHA256, kv_source_sha256=resident.KV_SHA256)
         rng = np.random.default_rng(97)
         original_open = shared_mpc.reconstruct
         openings = []
@@ -399,7 +401,10 @@ def test_composition_commits_both_projections_and_order():
         replace(join.kv, values=(*join.kv.values[:-1], wrong_unit))
 
 
-@pytest.mark.parametrize("fault", [None, "qk-pin", "kv-pin", "substituted-v", "publisher"])
+@pytest.mark.parametrize("fault", [
+    None, "qk-pin", "kv-pin", "swapped-pins", "substituted-q", "substituted-v", "substituted-row",
+    "publisher-config", "publisher",
+])
 def test_pinned_composition_authenticates_both_selections_on_one_descriptor(
         fault, tmp_path, pinned_sparse_source, monkeypatch):
     path, header_length = pinned_sparse_source()
@@ -424,8 +429,16 @@ def test_pinned_composition_authenticates_both_selections_on_one_descriptor(
         file.flush()
         qk_pin = _independent_k_source_pin(path, include_query=True)
         kv_pin = _independent_k_source_pin(path, include_value=True)
+        if fault == "swapped-pins":
+            qk_pin, kv_pin = kv_pin, qk_pin
+        if fault == "substituted-q":
+            file.seek(offset(key.STAGED_QUERY_BIAS))
+            file.write((q[1] + 1).astype(checkpoint_shards.FLOAT_DTYPES["BF16"]).tobytes())
         if fault == "substituted-v":
             write(key.STAGED_VALUE_BIAS, k[1])
+        if fault == "substituted-row":
+            file.seek(offset(key.STAGED_EMBEDDING) + key.TOKENS[-1] * key.WIDTH * 2)
+            file.write(np.ones(key.WIDTH, dtype=checkpoint_shards.FLOAT_DTYPES["BF16"]).tobytes())
 
     stream_pin = sha256(b"composed sparse fixture")
     opened, read_offsets, normalized = [], [], []
@@ -446,7 +459,8 @@ def test_pinned_composition_authenticates_both_selections_on_one_descriptor(
         normalized.append(True)
         return normalize(*args)
 
-    monkeypatch.setattr(key, "PUBLISHER_CONFIG_SHA256", sha256((path.parent / "config.json").read_bytes()).hexdigest())
+    config_pin = sha256((path.parent / "config.json").read_bytes()).hexdigest()
+    monkeypatch.setattr(key, "PUBLISHER_CONFIG_SHA256", "0" * 64 if fault == "publisher-config" else config_pin)
     monkeypatch.setattr(key, "PUBLISHER_SHARD_SHA256", "0" * 64 if fault == "publisher" else stream_pin.hexdigest())
     monkeypatch.setattr(key, "file_digest", authenticate)
     monkeypatch.setattr(os, "pread", read)
@@ -464,16 +478,73 @@ def test_pinned_composition_authenticates_both_selections_on_one_descriptor(
     else:
         with pytest.raises(ValueError, match={
             "qk-pin": r"Q\+K source digest differs", "kv-pin": r"K\+V source digest differs",
+            "swapped-pins": r"Q\+K source digest differs",
+            "substituted-q": r"Q\+K source digest differs",
             "substituted-v": r"K\+V source digest differs", "publisher": "shard differs from publisher",
+            "substituted-row": r"Q\+K source digest differs",
+            "publisher-config": "config differs from publisher",
         }[fault]):
             resident.prepare_pinned(**args)
         assert not normalized
+    if fault == "publisher-config":
+        assert not opened and not read_offsets
+        return
     assert len(opened) == 1
     with pytest.raises(OSError):
         os.fstat(opened[0])
     if fault != "publisher":
         for name in (key.STAGED_WEIGHT, key.STAGED_QUERY_WEIGHT, key.STAGED_VALUE_WEIGHT):
             assert read_offsets.count(offset(name)) == 1
+        for token in key.TOKENS:
+            assert read_offsets.count(offset(key.STAGED_EMBEDDING) + token * key.WIDTH * 2) == 1
+
+
+def test_pinned_score_launch_veto_precedes_source(monkeypatch, tmp_path, admitted_darwin):
+    from pllm.runtime import host_swap
+    from pllm.runtime.benchmark_resources import ResourcePolicyViolation
+
+    snapshot = host_swap.host_snapshot()
+    floor = resident.resource_quote(pinned=True)["launch_available_bytes"]
+    page = snapshot["page_bytes"]
+    available_pages = (floor - 1) // page
+    free_pages = min(available_pages, snapshot["free_count_including_speculative"])
+    snapshot.update(available_estimate_bytes=available_pages * page, free_bytes=free_pages * page,
+                    free_count_including_speculative=free_pages, speculative_count=0,
+                    inactive_count=available_pages - free_pages)
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: snapshot.copy())
+    monkeypatch.setattr(resident, "prepare_pinned", lambda **_: pytest.fail("source reached before admission"))
+    with pytest.raises(ResourcePolicyViolation, match="launch"):
+        _qualify("score", monkeypatch, tmp_path, pinned=True, cache=tmp_path / "unopened")
+    assert not list(tmp_path.iterdir())
+
+
+def test_pinned_score_final_resource_veto_keeps_report_private(monkeypatch, tmp_path, admitted_darwin):
+    from pllm.runtime import host_swap
+    from pllm.runtime.benchmark_resources import ResourcePolicyViolation
+
+    snapshot = host_swap.host_snapshot()
+    observe = key.ExecutionResourceScope._final_observation
+    final = False
+    output = tmp_path / "bumblebee-resident-qk-score.json"
+
+    def veto_after_sealing(scope):
+        nonlocal final
+        assert not output.exists()
+        sealed = list(tmp_path.glob(f".{output.name}-*/report.json"))
+        if sealed:
+            (report,) = sealed
+            assert json.loads(report.read_text())["signed_scores"] == 70
+            final = True
+        return observe(scope)
+
+    monkeypatch.setattr(resident, "prepare_pinned", lambda **_: _prepare())
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: {
+        **snapshot, "swap_used_bytes": snapshot["swap_used_bytes"] + int(final),
+    })
+    monkeypatch.setattr(key.ExecutionResourceScope, "_final_observation", veto_after_sealing)
+    with pytest.raises(ResourcePolicyViolation, match="swap growth"):
+        _qualify("score", monkeypatch, tmp_path, pinned=True, cache=tmp_path / "unopened")
+    assert final and not list(tmp_path.iterdir())
 
 
 def test_composed_quote_charges_source_once():
