@@ -796,3 +796,52 @@ issued. This can stop at admission; any refresh or material delivery needs
 its own reviewed role-local consumer. Trained execution still needs
 authenticated BF16/Q12 source pins, full 4,864-lane bindings and envelopes,
 and the trained Q24 residual/down join.
+
+### Role-local ingress: contract gap
+
+The current producer cannot hand off the charged pair after bilateral
+terminal acknowledgment. The two `STAGED` receipts in `gate_up.rs` arrive
+*before* terminal delivery. The dealer sends the markers sequentially and
+never reads acknowledgments; each evaluator returns after its own marker.
+`confirm` establishes peer agreement on masked words before staging, not
+receipt of the markers. The second-terminal-send-loss fixture reaches
+exactly this gap. Also, `pair_terminal_oracle` copies the two words out of
+`PairPermit` and drops the original owner and lease before returning. That
+test-only return cannot serve as an ingress token.
+
+The ring40 implementation has reusable primitives: `issue_reference_inner`
+accepts supplied masks, `transport::{export_party, import_party}` carries
+one role's keys, and `Party::start` checks the native binding and nonce and
+spends its phase. But transport import delegates monotonic admission to its
+caller. Its binding covers the native plan/session/operation/index and
+layout, not the predecessor pair issuance, coefficient pins, descriptors,
+or bilateral receipts. The existing input path uses a separately owned
+`MaskedInputs` vector; `sigma_down::evaluate` constructs both vectors and
+drives both roles in one call. Neither path spends an authenticated original
+pair or holds its charge through destruction.
+
+There is a separate range-proof gap. For the existing generated rows, the
+guard-derived absolute Q12 gamma bound times each row's L1 norm gives Q24
+bounds of `22_097_803_476_992` and `65_215_468_797_952`. Both pass the
+pair's ring50 guard but exceed `805_306_368` and `2_147_483_648`, the
+native gate and up limits. These are conservative proof bounds, not
+observations of the private dots. The oracle's small exact results cannot
+substitute for a certified tighter envelope. A successor fixture needs
+independently certified tighter gamma intervals or separately pinned
+coefficient rows with provably small envelopes; the terminal coefficients
+and expected results stay unchanged.
+
+The minimum missing interface is a private consuming successor with a
+role- and issuance-bound acknowledgment phase after terminal delivery.
+The dealer may admit successor material only after both acknowledgments
+for the same pinned pair. Evaluators keep the original pair and leases
+until they receive matching admission on those same endpoints; one role's
+receipt alone must not start ingress. The native side needs an in-owner
+start path that borrows the original role-local words with ring reduction
+at use, plus a one-use admission binding the exact keys to that pair and
+role. Before implementing the successor, settle whether its material
+contract accepts the coupled projected masks or requires a reviewed
+refresh. A focused generated regression should drop the second
+acknowledgment after both markers arrive and observe zero native issuance
+and backing destruction before refund on all principals. No existing
+terminal or import API supplies that contract.
