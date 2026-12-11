@@ -1514,6 +1514,13 @@ The test oracle checks retained, unfloored Q24 at three lanes. Down headroom
 accounts for up to 780,140,544 Q24 before the residual add. This discriminator
 does not create replacement gate/up owners to drive down.
 
+Both generated discriminators passed at `ed97177e` with Rust 1.85.1:
+
+```sh
+RUST_MIN_STACK=8388608 cargo +1.85.1 test --offline --locked -j 1 \
+  -p pllm-garble --lib distinct_source_ -- --test-threads=1
+```
+
 **Logical overlap.** Range preflight temporarily holds a 7,168-byte down
 sum vector and one tile descriptor vector in `TiledProjection::new`; both
 retire before typed O issuance. Public fixture coefficient arrays are live
