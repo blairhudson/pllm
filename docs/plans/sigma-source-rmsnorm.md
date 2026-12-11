@@ -845,3 +845,33 @@ refresh. A focused generated regression should drop the second
 acknowledgment after both markers arrive and observe zero native issuance
 and backing destruction before refund on all principals. No existing
 terminal or import API supplies that contract.
+
+### Checkpoint-free numerical ingress certificate
+
+`python -m benchmarks.research.sigma_gate_up_envelope` checks a separate
+generated pair, each row covering `256/256/256/128` input lanes. The proof
+keeps each coordinate's energy coupled to its inverse: `x_i² < E` by the
+positive guard, and `128 E < (129/128) D` by bucket selection. Combining
+these with the inverse formula bounds `(x_i T / 4096)²` strictly below
+`896 × 4096² × 129/128`. The first signed floor therefore lies in
+`[-123085, 123084]`. Multiply both endpoints by the exact signed gamma
+code, floor by `4096`, and order the resulting endpoints. Summing the
+signed minima and maxima of each Q12 coefficient product gives the exact
+Q24 extrema of the enclosing box; the box corners are witnesses for
+interval arithmetic and need not be realizable RMSNorm inputs.
+
+| Generated lane-0 branch | Accepted Q24 interval | Limit | After increasing the magnitude of coefficient 1 by one Q12 code |
+| --- | ---: | ---: | ---: |
+| Gate | `[-804479904, 804481160]` | `805306368` | `[-805464576, 805465840]` |
+| Up | `[-2147087600, 2147085856]` | `2147483648` | `[-2148072280, 2148070528]` |
+
+The check also accepts both exact limit endpoints and rejects either
+single-code overrun independently. Later admission must independently
+derive and compare the scalar numeric binding
+`3d2ca6bf2183a71e7e0ed93da576824153d2453dc0fbd11150722a5a6266186d`
+alongside its existing source, gamma/table commitment, gamma issuance/wire,
+request, row, ordered gate/up descriptors and role checks. The digest commits to the proof
+domain, width, guard, exact gamma codes, lane intervals, ordered packed
+coefficient digests, output intervals and limits. It is a numeric
+certificate, not a custody token. Existing terminal coefficients, outputs
+and tests are unchanged.
