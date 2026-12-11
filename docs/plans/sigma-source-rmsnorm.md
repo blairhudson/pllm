@@ -559,3 +559,74 @@ descriptors against the producer-issued owners before any down material,
 then test acceptance and matching-value wrong-source/row/producer refusals.
 Without the paired producer owner, an extra generated root or a caller-pinned
 digest would test a declaration without closing this dependency.
+
+### First complete gate/up dot: row 0 in each matrix
+
+Reuse the retained gamma stage and `pllm_core::streamed_matrix` resident
+accumulator, conditional on approval of coefficients as public to the dealer
+and both evaluators. Each principal can apply the same two ordered coefficient
+rows to its own original gamma backing over the same ring. There are no
+partial floors: `256/256/256/128` input tiles feed two scalar accumulators,
+and reducing the low 50 bits once is exact. A coupled output owner must bind
+the exact predecessor and both coefficient rows. Do not assume two linear
+images of the same mask are independent new root masks; keep them in the same
+custody and review any refresh and the ring40 SiLU/up material interface
+before exposing a successor. If the weights must stay private from the
+dealer, the local public MAC is inapplicable. Four bounded private matrix
+contractions cannot be dropped into the D22 facade: it has neither gamma
+ingress nor a checked pre-floor partial-sum owner.
+
+On the dealer, `GammaDealer::accept` already spends the pending owner and
+checks both `GAMMA` staged receipts. The evaluator's `PendingGamma` retains
+its four output backings and predecessor leases, but can only wait for
+retirement or use a test-only terminal oracle that copies its words. The
+current `GAMMA` permit precedes the staged receipts. A paired projection
+needs a new successor authorization after both receipts, on those same
+private endpoints; it cannot treat the existing permit as completion.
+Preflight the scheduled source, phase, `post_norm` site, request, row,
+gamma issuance/wire, and both projection descriptors and ranges before
+sending that authorization or issuing successor material. Move the pending
+and accepted owners once, keep leases until their output backings die, and
+withhold both outputs on mismatch, replay, or late peer loss. This requires
+coordination on the retained gamma/control interface and the paired gate/up
+material ingress; the frozen retained-Q24 continuation ends earlier at
+energy and cannot supply this owner.
+
+**Slice quote (prospective, not an admission or RSS measurement):** exactly
+1792 coefficient lanes and 1792 MACs per principal. Two complete 896-input
+rows mean 3584 source BF16 bytes and 3584 ordered signed-i16 Q12 bytes.
+The dealer and two evaluators already hold 21,504 bytes of original gamma
+word payload in aggregate; a continuation must borrow/move it without
+copying. Budget 3584 packed coefficient bytes per principal if held
+separately, one reusable 2048-byte decoded tile and two 8-byte accumulators
+per principal: 16,944 incremental bytes for these buffers across all three.
+This is below the 64 MiB limit for these buffers alone. A real admission
+also needs exact wrapper, auth/read, control, cancellation, and any material/
+refresh and overlap charges alongside the existing gamma/predecessor
+reservations, with no refund-and-reacquire gap. One output lane per branch
+does not cover the 4864-lane MLP or qualify down.
+
+**Required source pins:** authenticate the locked config and exact local
+shard first. Pin `layer.0.post_norm` (`model.layers.0.post_attention_layernorm.weight`,
+original BF16 `[896]` bytes and ordered signed-i16 Q12 bytes), its epsilon
+guard, and the protected affine output descriptor. For each gate/up tensor
+in the table, bind the original biasless BF16 `[4864,896]` geometry and
+output/input layout, exact row selection `[0,1)` × `[0,896)`, SHA-256 of
+that row's original 1792 little-endian bytes and independently derived
+1792 little-endian signed-i16 floor-Q12 bytes, and the two-phase
+`post_norm`→projection graph/implementation identities. The published
+1×256 gate digest cannot authenticate this row. Use the authenticated
+descriptor plus verified range reads; do not load both full matrices.
+With 64 KiB leaves, the three selected intervals are at most six covered
+leaves per pass, in addition to header reads and the existing whole-shard
+seal. Pins and certified gamma intervals must jointly prove the native
+`±(48 << 24)` and `±(128 << 24)` limits before entering the ring40 consumer.
+
+The generated Rust fixture
+`generated_post_norm_gate_up_contracts_all_896_inputs_before_floor` uses
+the shared accumulator on masked test words and expects exact signed Q24
+`[-30688, -214816]`, whose Q12 floors are `[-8, -53]`. This fixture covers
+dot arithmetic and tail lanes. It does not instantiate or authenticate
+gamma owners or issue material. The actual continuation still needs
+accepted-owner and wrong-owner/source/row/replay controls at the new
+pre-authorization seam.

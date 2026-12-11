@@ -2,6 +2,9 @@
 //! only its own first-floor words; a fresh GapARS converts Q24 back to Q12.
 use super::*;
 
+#[cfg(test)]
+mod gate_up_tests;
+
 const NORMALIZED_BOUND: u64 = (BOUND * native::TABLE_MAX).div_ceil(1 << SHIFT);
 const PRODUCT_LIMIT: u64 = 1 << (OUTPUT_BITS - 2);
 const GAMMA: Staging = Staging {
