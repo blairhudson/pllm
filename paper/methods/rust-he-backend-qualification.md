@@ -1543,8 +1543,8 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   | CacheMir | `cachemir-seal.json` | Same normalization, evaluator-resident encrypted K/V with first-key shift and append-only decode input; 14 remaining levels per K/V head after both phases; max CKKS-vs-recipe error `6.709e-6` rounded up. Next common encrypted continuation uses the same plan gate, with resident K/V verified separately from CacheMir's level DAG, refresh and server-weight custody. |
   | NEXUS | No trained SEAL feedback artifact recorded | Distinct repeated-squaring operator already selectable. Requires its own admitted trained feedback run, range/oracle checks and role retirement; no THOR or CacheMir credit. |
 
-  **NEXUS SEAL preflight.** Use a clean checkout of the commit introducing
-  supervised NEXUS. Freeze its benchmark and `python/pllm` imports, plus
+  **NEXUS SEAL preflight.** Use clean checkout `3f62ff8910e1298b1de113d095a0a22f66793c37`.
+  Freeze its benchmark and `python/pllm` imports, plus
   the offline interpreter and its installed Python packages. The controller
   imports from the checkout; the evaluator uses `python -I` and loads the
   installed `pllm.runtime.ckks_provider`. Its pinned SHA-256 is
@@ -1585,12 +1585,78 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   measured 12.83 s and 11.69 s locally; NEXUS runtime/RSS are unmeasured.
   This arm uses no OpenFHE probe or key spool.
 
+  Run the following single fail-closed shell block only on serial handoff,
+  after the process and linked-library checks above. Keep both environments
+  frozen through retirement. The two origin checks use the same import
+  modes as the controller and isolated child; neither starts the evaluator.
+
   ```sh
+  (
+  set -eu
+  ROOT=/Users/blairhudson/workspace/pllm
+  PYTHON="$ROOT/.venv/bin/python"
+  SITE="$ROOT/.venv/lib/python3.13/site-packages"
+  cd "$ROOT/target/qwen-resource-runs/nexus-3f62ff89"
+  test "$(git rev-parse HEAD)" = 3f62ff8910e1298b1de113d095a0a22f66793c37
+  test -z "$(git status --porcelain --untracked-files=all)"
+  test "$(shasum -a 256 "$PYTHON" | cut -d' ' -f1)" = 7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d
+  export PYTHONPATH="$PWD/python" PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+  export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 UV_OFFLINE=1
+  role_check='
+  from hashlib import file_digest
+  from importlib.util import find_spec
+  from pathlib import Path
+  import sys
+
+  role, site = sys.argv[1], Path(sys.argv[2])
+  source = Path.cwd() / "python"
+  base, provider_hash = {
+      "controller": (source, "e43f4e9afcc40b6654bbe8b4bb6c3651cb833caa121929b3bbd3c4d3c8640783"),
+      "evaluator": (site, "8373cfce75cf9ff47cb01ab2f59220952e40cbdac7425c36f156a6eb3e39efb4"),
+  }[role]
+  def verify(module, path, expected):
+      spec = find_spec(module)
+      if spec is None or spec.origin != str(path):
+          sys.exit(f"{role}: wrong origin for {module}")
+      with path.open("rb") as stream:
+          if file_digest(stream, "sha256").hexdigest() != expected:
+              sys.exit(f"{role}: wrong hash for {module}")
+
+  verify("pllm.runtime.ckks_provider", base / "pllm/runtime/ckks_provider.py", provider_hash)
+  verify("pllm._native", base / "pllm/_native.abi3.so", "3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f")
+  verify("_sealapi_cpp", site / "_sealapi_cpp.cpython-313-darwin.so", "218c23e6ce1291f5ef91f5db35be19fe6dbe901132366732acdb8895bde51b14")
+  for helper in ("ckks_reference", "ckks_diagonal_attention", "ckks_diagonal_chain",
+                 "ckks_interleaved_cache", "ckks_softmax", "framing", "seal_frames"):
+      relative = Path("pllm/runtime") / (helper + ".py")
+      with (source / relative).open("rb") as stream:
+          verify("pllm.runtime." + helper, base / relative, file_digest(stream, "sha256").hexdigest())
+  '
+  "$PYTHON" -c "$role_check" controller "$SITE"
+  "$PYTHON" -I -c "$role_check" evaluator "$SITE"
+  "$PYTHON" -c '
+  from shutil import disk_usage
+  from tempfile import gettempdir
+  from time import sleep
+  from examples.benchmarks.qwen_thor_diagonal_attention import nexus_resource_quote
+  from pllm.runtime.host_swap import host_snapshot
+  quote = nexus_resource_quote()
+  floor = 11_272_057_760
+  if quote["launch_available_bytes"] != floor or disk_usage(gettempdir()).free < quote["temporary_frame_cache_and_disk_bytes"]:
+      raise SystemExit("NEXUS quote or scratch check failed")
+  first = host_snapshot()
+  for _ in range(5):
+      sample = host_snapshot()
+      if (sample["pressure"] != "normal" or sample["available_estimate_bytes"] < floor
+              or sample["swap_used_bytes"] > first["swap_used_bytes"]
+              or sample["swapout_pages"] != first["swapout_pages"]):
+          raise SystemExit("NEXUS post-import admission refused")
+      sleep(0.25)
+  '
   SNAPSHOT="$HOME/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775"
-  PYTHONPATH="$PWD/python" PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 \
-    TRANSFORMERS_OFFLINE=1 UV_OFFLINE=1 \
-    /usr/bin/time -l "$PYTHON" -u -m examples.benchmarks.qwen_thor_diagonal_attention \
-    --nexus-softmax --checkpoint "$SNAPSHOT" --output "$NEW_REPORT"
+  NEW_REPORT="$ROOT/target/qwen-resource-runs/nexus-seal-3f62ff89.json"
+  /usr/bin/time -l "$PYTHON" -u -m examples.benchmarks.qwen_thor_diagonal_attention \
+     --nexus-softmax --checkpoint "$SNAPSHOT" --output "$NEW_REPORT"
+  )
   ```
 
   Freeze the pinned local snapshot for this run. Reuse the bounded config
