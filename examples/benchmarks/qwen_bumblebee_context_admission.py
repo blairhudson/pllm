@@ -10,6 +10,7 @@ import stat
 import subprocess
 from tempfile import mkdtemp
 
+from examples.benchmarks import qwen_bumblebee_context_proof as proof
 from examples.benchmarks import qwen_bumblebee_generated_context as generated
 from examples.benchmarks import qwen_bumblebee_resident_qk as resident
 from pllm.runtime.benchmark_resources import (
@@ -80,6 +81,7 @@ def _admit(resources, read, ceiling):
         "pins": dict(zip(("publisher_config", "publisher_shard", "qk_selection", "kv_selection"), PINS, strict=True)),
         "context_sha256": context.operation("context").split(".")[0],
         "plan_sha256": prepared.composition.projection.plan.hex(),
+        "public_score_certificate": proof._score_range_summary(context.score_bounds, context.score_scale),
         "pre_read_quote": ceiling,
         "exact_quote": quote,
         "approval_retired": True,

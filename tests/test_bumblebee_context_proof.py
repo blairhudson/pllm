@@ -4,6 +4,7 @@ from dataclasses import replace
 from fractions import Fraction
 from itertools import product
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -447,3 +448,42 @@ def test_paired_proof_rejects_substituted_k_rows_and_immutable_bias():
         proof.producer_paired_score_intervals(replace(
             prepared, keys=(weights, rows, products, inputs, steps, (altered, *biases[1:]), limbs),
         ))
+
+
+@pytest.mark.parametrize("refuse", [False, True])
+def test_paired_cpu_admission_reports_only_bounded_certificate(refuse, monkeypatch):
+    from examples.benchmarks import qwen_bumblebee_context_admission as admission
+
+    observed = []
+    resources = SimpleNamespace(
+        monitor_started=True, policy=generated.approval_policy(pinned=True),
+        observe=lambda *, launch=False: observed.append(launch),
+    )
+    rows, gamma, *sources = generated.fixture()
+    if refuse:
+        sources[-1][0][:] *= 2
+    ceiling = generated.approval_launch_quote(pinned=True)
+
+    def read():
+        assert observed == [True]
+        return rows, gamma, sources, admission.PINS
+
+    if refuse:
+        def no_quote(*args, **kwargs):
+            pytest.fail("range refusal reached exact quote")
+
+        monkeypatch.setattr(proof._ContextApproval, "claim", no_quote)
+        with pytest.raises(ValueError, match="paired public score certificate refused") as error:
+            admission._admit(resources, read, ceiling)
+        summary = json.loads(str(error.value).split(": ", 1)[1])
+        assert observed == [True, False]
+    else:
+        report = admission._admit(resources, read, ceiling)
+        summary = report["public_score_certificate"]
+        assert report["approval_retired"] and report["replay_refused"]
+        assert report["exact_quote"]["launch_available_bytes"] <= ceiling["launch_available_bytes"]
+    assert set(summary) == {
+        "max_score_code_bound", "head", "key_index", "score_scale", "logit_range_pass", "signed_gap_pass",
+    }
+    assert summary["logit_range_pass"] is not refuse and summary["signed_gap_pass"]
+    assert 0 <= summary["head"] < 14 and 0 <= summary["key_index"] < 5
