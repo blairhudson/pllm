@@ -815,7 +815,7 @@ def test_pinned_context_cpu_admission_control(fault, monkeypatch, tmp_path, admi
     assert reads == ([] if fault == "pre-read" else [cache])
 
 
-@pytest.mark.parametrize("cleanup_fails", [False, True])
+@pytest.mark.parametrize("cleanup_fails", [False, True, "uncertain"])
 def test_pinned_context_cpu_timeout_retires_only_owned_staging(
         cleanup_fails, monkeypatch, tmp_path, admitted_darwin):
     from examples.benchmarks import qwen_bumblebee_context_admission as admission
@@ -831,6 +831,16 @@ def test_pinned_context_cpu_timeout_retires_only_owned_staging(
         return child
 
     monkeypatch.setattr(admission.ExecutionResourceScope, "launch", track_child)
+    if cleanup_fails == "uncertain":
+        from pllm.runtime import benchmark_resources
+
+        assert benchmark_resources._CONTROLLED_ENTRY is None
+        monkeypatch.setattr(benchmark_resources, "_CONTROLLED_ENTRY", None)
+
+        def refuse_retirement(*args, **kwargs):
+            raise benchmark_resources.ResourcePolicyViolation("injected writer retirement uncertainty")
+
+        monkeypatch.setattr(admission.ExecutionResourceScope, "_retire", refuse_retirement)
 
     def worker(report, resources):
         owned.append(report.parent)
@@ -843,7 +853,17 @@ def test_pinned_context_cpu_timeout_retires_only_owned_staging(
             "import signal, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); sys.stdin.read(); signal.pause()"],
             timeout=0.5)
 
-    if cleanup_fails:
+    if cleanup_fails == "uncertain":
+        def forbidden_cleanup(*args, **kwargs):
+            pytest.fail("rmtree called without verified writer retirement")
+
+        monkeypatch.setattr(admission.shutil, "rmtree", forbidden_cleanup)
+        with pytest.raises(RuntimeError, match="writer retirement uncertain; retained staging:") as error:
+            admission.publish(tmp_path, worker)
+        assert str(owned[0]) in str(error.value)
+        assert isinstance(error.value.__context__, subprocess.TimeoutExpired)
+        assert (owned[0] / "admission.json").read_text() == "private incomplete result"
+    elif cleanup_fails:
         def refuse(path):
             assert Path(path) == owned[0]
             raise OSError("injected persistent cleanup failure")
@@ -882,7 +902,8 @@ def test_pinned_context_cpu_publication_does_not_replace_late_destination(tmp_pa
     assert list(tmp_path.iterdir()) == [accepted] and not list(accepted.iterdir())
 
 
-@pytest.mark.parametrize("fault", [None, "descendant", "combined", "late-rss", "late-swap", "missing-rss", "cleanup"])
+@pytest.mark.parametrize("fault", [None, "descendant", "combined", "late-rss", "late-swap", "late-pressure",
+                                   "missing-rss", "cleanup"])
 def test_pinned_context_cpu_packet_resources(fault, monkeypatch, tmp_path, admitted_darwin):
     from types import SimpleNamespace
     import psutil
@@ -913,24 +934,40 @@ def test_pinned_context_cpu_packet_resources(fault, monkeypatch, tmp_path, admit
             return SimpleNamespace(rss=1 << 30)
         if terminal and fault == "late-rss":
             return SimpleNamespace(rss=(8 << 30) + 1)
+        if terminal and fault is None:
+            return SimpleNamespace(rss=4 << 30)
         return memory_info(process)
 
     observe = admission.ExecutionResourceScope.observe
 
     def sample(resources, **kwargs):
-        nonlocal terminal
-        if resources.finished:
-            terminal = True
-            if fault == "late-swap":
-                snapshot["swap_used_bytes"] += snapshot["page_bytes"]
         result = observe(resources, **kwargs)
         if fault == "descendant" and resources.peak_rss == 3 << 30:
             ack.touch()
         return result
 
+    final_peak = admission._final_peak
+
+    def sample_final(resources):
+        nonlocal terminal
+        terminal = True
+        if fault == "late-swap":
+            snapshot["swap_used_bytes"] += snapshot["page_bytes"]
+        return final_peak(resources)
+
+    success_handoff = admission.ExecutionResourceScope._success_handoff
+
+    def settle(resources):
+        success_handoff(resources)
+        if fault == "late-pressure":
+            assert not (tmp_path / "accepted").exists()
+            snapshot["pressure"] = "critical"
+
     monkeypatch.setattr(psutil.Process, "memory_info", rss)
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: snapshot.copy())
     monkeypatch.setattr(admission.ExecutionResourceScope, "observe", sample)
+    monkeypatch.setattr(admission.ExecutionResourceScope, "_success_handoff", settle)
+    monkeypatch.setattr(admission, "_final_peak", sample_final)
 
     def worker(report, resources):
         code = "import pathlib, sys; sys.stdin.read(); pathlib.Path(sys.argv[1]).write_text('{}')"
@@ -953,13 +990,13 @@ finally:
     if fault in (None, "descendant"):
         admission.publish(tmp_path, worker)
         report = json.loads((tmp_path / "accepted/admission.json").read_text())
-        assert 0 < report["packet_sampled_peak_aggregate_rss_bytes"] <= 8 << 30
-        if fault == "descendant":
-            assert report["packet_sampled_peak_aggregate_rss_bytes"] == 3 << 30
+        assert report["packet_sampled_peak_aggregate_rss_bytes"] == (3 if fault == "descendant" else 4) << 30
     else:
-        match = {"combined": "launch failed", "late-rss": "aggregate", "late-swap": "observation failed",
-                 "missing-rss": "launch failed", "cleanup": "staging cleanup failure"}[fault]
-        with pytest.raises(OSError if fault == "cleanup" else ResourcePolicyViolation, match=match) as error:
+        match = {"combined": "launch failed", "late-rss": "aggregate", "late-swap": "swap growth",
+                 "late-pressure": "memory pressure refusal", "missing-rss": "writer retirement uncertain",
+                 "cleanup": "staging cleanup failure"}[fault]
+        error_type = {"cleanup": OSError, "missing-rss": RuntimeError}.get(fault, ResourcePolicyViolation)
+        with pytest.raises(error_type, match=match) as error:
             admission.publish(tmp_path, worker)
         if fault == "combined":
             assert "aggregate" in str(error.value.__cause__)
@@ -969,9 +1006,12 @@ finally:
             child, = sampled - {controller}
             with pytest.raises(ChildProcessError):
                 os.waitpid(child, os.WNOHANG)
-        assert not list(tmp_path.iterdir())
+            stage, = tmp_path.iterdir()
+            assert stage.name.startswith(".private.") and str(stage) in str(error.value)
+        else:
+            assert not list(tmp_path.iterdir())
     assert controller in sampled and len(sampled) == (3 if fault == "descendant" else 2)
-    assert terminal == (fault in (None, "descendant", "late-rss", "late-swap"))
+    assert terminal == (fault in (None, "descendant", "late-rss", "late-swap", "late-pressure"))
 
 
 @pytest.mark.he

@@ -12,7 +12,9 @@ from tempfile import mkdtemp
 
 from examples.benchmarks import qwen_bumblebee_generated_context as generated
 from examples.benchmarks import qwen_bumblebee_resident_qk as resident
-from pllm.runtime.benchmark_resources import ExecutionResourceScope
+from pllm.runtime.benchmark_resources import (
+    ExecutionResourceScope, ResourcePolicyViolation, _policy_host_observation,
+)
 
 
 LAUNCH_BYTES = 4_819_638_888
@@ -99,33 +101,46 @@ def _stage_report(cache_root, output):
     ))
 
 
-def _prepare_publication(stage, accepted, resources):
+def _final_peak(resources):
+    """Sample after settlement, when verified retirement leaves only this PID."""
+    started = resources.clock()
+    try:
+        resources.readings.observe(_policy_host_observation(resources.snapshot()))
+        if resources.members or resources.roots or resources.controller[0] != os.getpid():
+            raise ValueError("supervisor process ownership uncertain")
+        rss = resources._fresh(resources.controller).memory_info().rss
+        resources._fresh(resources.controller)
+        if type(rss) is not int or rss < 0:
+            raise ValueError("invalid supervisor RSS")
+        resources._budget(started)
+    except Exception as error:
+        raise ResourcePolicyViolation(f"CPU admission final observation failed: {error}") from error
+    peak = max(resources.peak_rss, rss)
+    if peak > resources.policy.aggregate_rss_bytes:
+        raise ResourcePolicyViolation("CPU admission final aggregate RSS ceiling violated")
+    return peak
+
+
+def _stage_publication(stream, resources):
+    document = json.load(stream)
+    document["packet_sampled_peak_aggregate_rss_bytes"] = "@packet-rss@"
+    encoded = resources._action(resources._scopefull.records["result"],
+        lambda: (json.dumps(document, sort_keys=True) + "\n").encode())
+    marker = b'"@packet-rss@"'
+    offset = encoded.index(marker)
+    if encoded.count(marker) != 1 or stream.seek(0) != 0 or stream.write(encoded) != len(encoded):
+        raise OSError("CPU admission report staging failed")
+    stream.truncate()
+    stream.seek(offset)
+    return len(marker)
+
+
+def _exclusive_rename():
     # Darwin RENAME_EXCL refuses even an existing empty directory.
     rename = ctypes.CDLL(None, use_errno=True).renamex_np
     rename.argtypes = ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint
     rename.restype = ctypes.c_int
-    source, destination = os.fsencode(stage), os.fsencode(accepted)
-    report = stage / "admission.json"
-    with report.open("r+b", buffering=0) as stream:
-        document = json.load(stream)
-        document["packet_sampled_peak_aggregate_rss_bytes"] = "@packet-rss@"
-        encoded = resources._action(resources._scopefull.records["result"],
-            lambda: (json.dumps(document, sort_keys=True) + "\n").encode())
-        marker = b'"@packet-rss@"'
-        offset = encoded.index(marker)
-        if encoded.count(marker) != 1 or stream.seek(0) != 0 or stream.write(encoded) != len(encoded):
-            raise OSError("CPU admission report staging failed")
-        stream.truncate()
-        stream.seek(offset)
-        resources.finish()
-        # Monitor is joined, and owned process retirement and private
-        # cleanup have completed. Retain the maximum from this last sample too.
-        resources.observe()
-        peak = f"{resources.peak_rss:{len(marker)}d}".encode()
-        if stream.write(peak) != len(marker):
-            raise OSError("CPU admission RSS report staging failed")
-    resources._success_handoff()
-    return rename, source, destination
+    return rename
 
 
 def publish(run_dir, worker):
@@ -138,6 +153,7 @@ def publish(run_dir, worker):
         raise ValueError("CPU admission aggregate RSS policy changed")
     resources = ExecutionResourceScope(policy)
     entry = resources._scopefull
+    retirement = entry.records["retire"]
     stage = None
     released = False
     try:
@@ -146,11 +162,19 @@ def publish(run_dir, worker):
         report = stage / "admission.json"
         worker(report, resources)
         resources.begin_terminal()
-        entry.run(entry.records["retire"])
+        entry.run(retirement)
         if set(stage.iterdir()) != {report} or not stat.S_ISREG(report.lstat().st_mode):
             raise ValueError("CPU admission staging did not retire cleanly")
-        rename, source, destination = _prepare_publication(stage, accepted, resources)
-        released = True
+        rename = _exclusive_rename()
+        source, destination = os.fsencode(stage), os.fsencode(accepted)
+        with report.open("r+b", buffering=0) as stream:
+            width = _stage_publication(stream, resources)
+            resources.finish()
+            resources._success_handoff()
+            released = True
+            peak = f"{_final_peak(resources):{width}d}".encode()
+            if stream.write(peak) != width:
+                raise OSError("CPU admission RSS report staging failed")
         if rename(source, destination, 0x00000004) != 0:
             error = ctypes.get_errno()
             raise OSError(error, os.strerror(error), accepted)
@@ -163,6 +187,10 @@ def publish(run_dir, worker):
                 entry.attempt(entry.records[name])
         try:
             if stage is not None:
+                if (not retirement.action_ack or retirement.raw_error is not None
+                        or retirement.capture_error is not None or retirement.bookkeeping_error is not None
+                        or resources.discovery_unknown or resources.roots or resources.members):
+                    raise RuntimeError(f"CPU admission writer retirement uncertain; retained staging: {stage}")
                 shutil.rmtree(stage)
         except OSError as cleanup:
             raise RuntimeError(f"CPU admission staging cleanup failed: {stage}") from cleanup
