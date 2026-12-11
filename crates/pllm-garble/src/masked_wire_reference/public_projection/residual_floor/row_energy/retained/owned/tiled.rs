@@ -106,8 +106,9 @@ impl<'b, C: AllocationContext> LocalTiledNormRequest<'b, C> {
         let [l, r] = row.evaluators;
         let pair = evaluate_pair(
             &row.prepared,
-            [(&left, l.row, l.storage), (&right, r.row, r.storage)],
+            [(&left, &l.row, l.storage), (&right, &r.row, r.storage)],
         )?;
+        drop((l.row, r.row));
         finish_energy(row.prepared, pair)
     }
 
@@ -127,9 +128,45 @@ impl<'b, C: AllocationContext> LocalTiledNormRequest<'b, C> {
 
 impl<'b, C: AllocationContext> Attempt<'b, C> {
     fn prepare(
-        mut self,
+        self,
         roles: [ProjectionResidualRole<'_, C, 4>; 2],
     ) -> Result<PreparedTiledRow<'b>, Error> {
+        let ClaimedTiledRow {
+            admissions,
+            rows: [(position, wire, backing), left_row, right_row],
+            storage: (dealer_storage, [left_storage, right_storage]),
+            leases,
+            _attempt,
+        } = self.claim(roles)?;
+        let limit = energy_limit(WIDTH, GENERATED_ENERGY_GUARD)?;
+        let prepared =
+            admissions[0].prepare_backing(position, wire, backing, limit, dealer_storage)?;
+        Ok(PreparedTiledRow {
+            admissions,
+            row: ProducedRow {
+                #[cfg(unix)]
+                position,
+                prepared,
+                evaluators: [
+                    ProducedEvaluator {
+                        row: left_row,
+                        storage: left_storage,
+                    },
+                    ProducedEvaluator {
+                        row: right_row,
+                        storage: right_storage,
+                    },
+                ],
+                _rows: leases,
+            },
+            _attempt,
+        })
+    }
+
+    fn claim(
+        mut self,
+        roles: [ProjectionResidualRole<'_, C, 4>; 2],
+    ) -> Result<ClaimedTiledRow<'b>, Error> {
         let [dealer, left, right] = &mut self.slots;
         let dealer_storage = dealer.admission.reserve_dealer(WIDTH)?;
         let left_storage = left.admission.reserve_evaluator(WIDTH)?;
@@ -172,35 +209,25 @@ impl<'b, C: AllocationContext> Attempt<'b, C> {
             })
         };
         let [d, l, r] = rows;
-        let (position, wire, backing) = accept(dealer, d)?;
+        let dealer_row = accept(dealer, d)?;
         let left_row = accept(left, l)?;
         let right_row = accept(right, r)?;
-        let limit = energy_limit(WIDTH, GENERATED_ENERGY_GUARD)?;
-        let prepared =
-            dealer
-                .admission
-                .prepare_backing(position, wire, backing, limit, dealer_storage)?;
-        Ok(PreparedTiledRow {
+        Ok(ClaimedTiledRow {
             admissions: self.slots.map(|slot| slot.admission),
-            row: ProducedRow {
-                #[cfg(unix)]
-                position,
-                prepared,
-                evaluators: [
-                    ProducedEvaluator {
-                        row: left_row,
-                        storage: left_storage,
-                    },
-                    ProducedEvaluator {
-                        row: right_row,
-                        storage: right_storage,
-                    },
-                ],
-                _rows: [d_lease, l_lease, r_lease],
-            },
+            rows: [dealer_row, left_row, right_row],
+            storage: (dealer_storage, [left_storage, right_storage]),
+            leases: [d_lease, l_lease, r_lease],
             _attempt: self._lease,
         })
     }
+}
+
+struct ClaimedTiledRow<'b> {
+    admissions: [Admission<'b>; 3],
+    rows: [(Position, Wire, Release); 3],
+    storage: (DealerStorage<'b>, [EvaluatorStorage<'b>; 2]),
+    leases: [Lease<'b>; 3],
+    _attempt: Lease<'b>,
 }
 
 #[cfg(test)]
@@ -215,6 +242,8 @@ pub(super) fn drop_test_completion() -> bool {
 
 #[cfg(test)]
 mod range_gate;
+#[cfg(test)]
+mod retention;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, unix))]

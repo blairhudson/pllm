@@ -170,7 +170,7 @@ impl<'b> Attempt<'_, '_, 'b> {
     ) -> Result<LocalGeneratedEnergy<'b>, Error> {
         let ProducedRow {
             prepared,
-            evaluators: [left, right],
+            evaluators: [left_row, right_row],
             _rows,
             ..
         } = self.prepare(gate, up, residual)?;
@@ -178,10 +178,11 @@ impl<'b> Attempt<'_, '_, 'b> {
         let [(left, l), (right, r)] = evaluate_pair(
             &prepared,
             [
-                (&left_slot.admission, left.row, left.storage),
-                (&right_slot.admission, right.row, right.storage),
+                (&left_slot.admission, &left_row.row, left_row.storage),
+                (&right_slot.admission, &right_row.row, right_row.storage),
             ],
         )?;
+        drop((left_row.row, right_row.row));
         finish_energy(prepared, [(left, l), (right, r)])
     }
 
@@ -354,9 +355,23 @@ fn seal(
 
 type Evaluator<'a, 'b> = (
     &'a Admission<'b>,
-    (Position, Wire, Release),
+    &'a (Position, Wire, Release),
     EvaluatorStorage<'b>,
 );
+
+fn floor_wire(wire: &Wire) -> Wire {
+    Wire {
+        binding: wire.binding,
+        nonce: wire.nonce,
+        session: wire.session,
+        first: wire.first,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PAIR_TRAFFIC: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
 
 fn evaluate_pair<'b>(
     prepared: &Prepared<'_>,
@@ -364,6 +379,10 @@ fn evaluate_pair<'b>(
 ) -> Result<[(Completed<'b>, Ready<'b>); 2], Error> {
     #[cfg(test)]
     let drop_completion = tiled::drop_test_completion();
+    #[cfg(test)]
+    let traffic = std::sync::atomic::AtomicUsize::new(0);
+    #[cfg(test)]
+    let reads = std::sync::atomic::AtomicUsize::new(0);
     let (send_a, recv_b) = mpsc::sync_channel(1);
     let (send_b, recv_a) = mpsc::sync_channel(1);
     thread::scope(|scope| {
@@ -379,9 +398,9 @@ fn evaluate_pair<'b>(
                     tile.product[role as usize].as_bytes(),
                 ]
             });
-            admission.evaluate_backing(
-                position,
-                wire,
+            admission.evaluate_borrowed(
+                *position,
+                floor_wire(wire),
                 backing,
                 role,
                 storage,
@@ -391,6 +410,8 @@ fn evaluate_pair<'b>(
                         if bytes.len() != packet.len() {
                             return Err(arithmetic::Error::Context);
                         }
+                        #[cfg(test)]
+                        reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         bytes.copy_from_slice(packet);
                         Ok(())
                     },
@@ -399,6 +420,8 @@ fn evaluate_pair<'b>(
                         if drop_completion && role == 0 && expected == 32 {
                             return Err(Error::Context);
                         }
+                        #[cfg(test)]
+                        traffic.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         send.send(Zeroizing::new(outgoing.to_vec()))
                             .map_err(|_| Error::Context)?;
                         let incoming = receive.recv().map_err(|_| Error::Context)?;
@@ -415,6 +438,13 @@ fn evaluate_pair<'b>(
             .map_err(|_| Error::Resource)?;
         let right = worker(right, send_b, recv_b);
         let left = left.join().map_err(|_| Error::Context)?;
+        #[cfg(test)]
+        PAIR_TRAFFIC.with(|counts| {
+            counts.set([
+                reads.load(std::sync::atomic::Ordering::Relaxed),
+                traffic.load(std::sync::atomic::Ordering::Relaxed),
+            ]);
+        });
         Ok([left?, right?])
     })
 }

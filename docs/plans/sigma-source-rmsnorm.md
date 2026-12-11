@@ -437,3 +437,17 @@ join; assert no second-slot entry and all three retained budgets back at
 baseline. The test-only assertion must not accept a synthetic down owner
 in a real entry point. A production-shaped join still needs the authenticated
 completed down owner described above.
+
+The generated-only slice keeps the first-norm result and all three original
+backings in one private request. Its consuming test witness checks the
+scheduled continuation against the completed producer nonce and binding.
+The test compares both dealer packet reads and evaluator exchanges with the
+first-norm-only path; the continuation itself runs no new protocol. Run
+separately from the frozen native packet:
+
+```sh
+RUST_MIN_STACK=8388608 cargo +1.85.1 test --locked --offline -j1 \
+  -p pllm-garble --lib \
+  masked_wire_reference::public_projection::residual_floor::row_energy::retained::owned::tiled::tests::generated_q24_retention_borrows_then_moves_original_owners \
+  -- --exact --test-threads=1
+```

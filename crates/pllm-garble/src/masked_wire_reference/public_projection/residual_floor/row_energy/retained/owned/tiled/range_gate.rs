@@ -168,6 +168,64 @@ pub(super) fn admit<'w, 'b, C: AllocationContext>(
     ),
     Error,
 > {
+    admit_inner(
+        dealer, position, pin, expected, o, weights, down, inputs, budgets, None,
+    )
+}
+
+pub(super) fn admit_retaining<'w, 'b, C: AllocationContext>(
+    dealer: &mut LocalDealerFor<C>,
+    position: Position,
+    pin: RangePin,
+    expected: [u8; 32],
+    o: GeneratedTiledProjectionResidualPin,
+    weights: &'w [u64],
+    down: &[u64],
+    inputs: Inputs<C>,
+    budgets: [&'b arithmetic::Budget; 3],
+    second: Position,
+) -> Result<
+    (
+        retention::Pending<'b, C>,
+        [ProjectionResidualRole<'w, C, 4>; 2],
+    ),
+    Error,
+> {
+    let schedule = retention::Schedule::check(position, second, expected)?;
+    let (request, roles) = admit_inner(
+        dealer,
+        position,
+        pin,
+        expected,
+        o,
+        weights,
+        down,
+        inputs,
+        budgets,
+        Some(&schedule),
+    )?;
+    Ok((retention::Pending { request, schedule }, roles))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_inner<'w, 'b, C: AllocationContext>(
+    dealer: &mut LocalDealerFor<C>,
+    position: Position,
+    pin: RangePin,
+    expected: [u8; 32],
+    o: GeneratedTiledProjectionResidualPin,
+    weights: &'w [u64],
+    down: &[u64],
+    inputs: Inputs<C>,
+    budgets: [&'b arithmetic::Budget; 3],
+    schedule: Option<&retention::Schedule>,
+) -> Result<
+    (
+        LocalTiledNormRequest<'b, C>,
+        [ProjectionResidualRole<'w, C, 4>; 2],
+    ),
+    Error,
+> {
     use crate::masked_wire_reference::typed::public_projection_residual::generated_tiled_projection_residual;
     let (binding, ranges) = pin.bind(position, &o, dealer, &inputs.context, &inputs.skip)?;
     if binding != expected {
@@ -183,6 +241,7 @@ pub(super) fn admit<'w, 'b, C: AllocationContext>(
         inputs.skip,
     )
     .map_err(arithmetic_error)?;
-    let request = LocalTiledNormRequest::admit_bound(position, &o, producer, binding, budgets)?;
+    let commitment = schedule.map_or(binding, |schedule| schedule.commitment);
+    let request = LocalTiledNormRequest::admit_bound(position, &o, producer, commitment, budgets)?;
     Ok((request, roles))
 }

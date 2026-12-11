@@ -305,10 +305,24 @@ impl<'b> Admission<'b> {
     fn prepare_backing(
         &self,
         position: Position,
-        mut wire: Wire,
+        wire: Wire,
         residual: Release,
         limit: u64,
-        DealerStorage { mut floors, staging }: DealerStorage<'b>,
+        storage: DealerStorage<'b>,
+    ) -> Result<Prepared<'b>, Error> {
+        self.prepare_borrowed(position, wire, &residual, limit, storage)
+    }
+
+    fn prepare_borrowed(
+        &self,
+        position: Position,
+        mut wire: Wire,
+        residual: &Release,
+        limit: u64,
+        DealerStorage {
+            mut floors,
+            staging,
+        }: DealerStorage<'b>,
     ) -> Result<Prepared<'b>, Error> {
         let binding = bind(
             position,
@@ -421,8 +435,23 @@ impl<'b> Admission<'b> {
     fn evaluate_backing(
         &self,
         position: Position,
-        mut wire: Wire,
+        wire: Wire,
         residual: Release,
+        role: u8,
+        storage: EvaluatorStorage<'b>,
+        io: (
+            impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
+            impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
+        ),
+    ) -> Result<(Completed<'b>, Ready<'b>), Error> {
+        self.evaluate_borrowed(position, wire, &residual, role, storage, io)
+    }
+
+    fn evaluate_borrowed(
+        &self,
+        position: Position,
+        mut wire: Wire,
+        residual: &Release,
         role: u8,
         storage: EvaluatorStorage<'b>,
         (read, mut exchange): (

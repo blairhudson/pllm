@@ -404,6 +404,210 @@ fn generated_rmsnorm_range_gate_binds_inputs_before_issuance() {
 }
 
 #[test]
+fn generated_q24_retention_borrows_then_moves_original_owners() {
+    let first = position();
+    let second = Position {
+        operation: [71; 32],
+        consumer: [72; 32],
+        use_ordinal: first.use_ordinal + 1,
+        ..first
+    };
+    let source = Sha256::digest(b"fixture/generated-qwen2-norm").into();
+    let typed = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let origin = typed.budget().used_bytes();
+    let budgets = budgets();
+    let mut weights = [0; WIDTH];
+    weights[..2].copy_from_slice(&[32767, (-17i64 as u64) & mask(50)]);
+    let mut skip = [0; WIDTH];
+    skip[..2].copy_from_slice(&[3, -2]);
+    let down = [0; 2 * WIDTH];
+    let mut codes = [0u8; 2 * WIDTH];
+    codes[..2].copy_from_slice(&32767i16.to_le_bytes());
+    codes[2..4].copy_from_slice(&(-17i16).to_le_bytes());
+    let pin = range_gate::RangePin {
+        phase: range_gate::Phase::Decode,
+        projection: [12; 32],
+        down_predecessor: [13; 32],
+        o_q12: Sha256::digest(codes).into(),
+        down_q12: Sha256::digest([0; 4 * WIDTH]).into(),
+        down_inputs: 2,
+        gate_up: [1, 1],
+    };
+    let run = |retain, swap_roles| {
+        let (mut dealer, o, skip, [s0, s1]) = skip_roots(first, source, &typed, &weights, &skip);
+        let (context, [x0, x1]) =
+            pinned_context(&mut dealer, &typed, o.context, -7, false).unwrap();
+        let inputs = range_gate::Inputs { context, skip };
+        let (expected, _) = pin
+            .bind(first, &o, &dealer, &inputs.context, &inputs.skip)
+            .unwrap();
+        let prefill = range_gate::RangePin {
+            phase: range_gate::Phase::Prefill,
+            ..pin
+        };
+        let (wrong_phase, _) = prefill
+            .bind(first, &o, &dealer, &inputs.context, &inputs.skip)
+            .unwrap();
+        let before = issuance_count(&dealer);
+        let evaluate = |roles: &mut [ProjectionResidualRole<'_, C, 4>; 2]| {
+            let [left, right] = roles;
+            left.evaluate_tiles(x0, s0, &mut || false).unwrap();
+            right.evaluate_tiles(x1, s1, &mut || false).unwrap();
+        };
+        if retain {
+            let (request, mut roles) = range_gate::admit_retaining(
+                &mut dealer,
+                first,
+                pin,
+                expected,
+                o,
+                &weights,
+                &down,
+                inputs,
+                budgets.each_ref(),
+                second,
+            )
+            .unwrap();
+            evaluate(&mut roles);
+            if swap_roles {
+                roles.swap(0, 1);
+            }
+            let result = request.complete(roles);
+            assert_eq!(issuance_count(&dealer), before + 4);
+            (
+                result.map(Some),
+                expected,
+                wrong_phase,
+                budgets.each_ref().map(|budget| budget.used_bytes()),
+            )
+        } else {
+            let (mut request, mut roles) = range_gate::admit(
+                &mut dealer,
+                first,
+                pin,
+                expected,
+                o,
+                &weights,
+                &down,
+                inputs,
+                budgets.each_ref(),
+            )
+            .unwrap();
+            evaluate(&mut roles);
+            let energy = request.execute(roles).unwrap();
+            assert_eq!(issuance_count(&dealer), before + 4);
+            let used = budgets.each_ref().map(|budget| budget.used_bytes());
+            drop(energy);
+            (Ok(None), expected, wrong_phase, used)
+        }
+    };
+    let check_retired = || {
+        assert_eq!(typed.budget().used_bytes(), origin);
+        assert!(budgets.iter().all(|budget| budget.used_bytes() == 0));
+    };
+    let schedule = |expected| retention::Schedule::check(first, second, expected).unwrap();
+    let (legacy, _, _, legacy_used) = run(false, false);
+    assert!(legacy.unwrap().is_none());
+    let legacy_traffic = PAIR_TRAFFIC.with(|traffic| traffic.get());
+    assert!(legacy_traffic.into_iter().all(|count| count > 0));
+    check_retired();
+    let (result, expected, _, retained_used) = run(true, false);
+    let mut completed = result.unwrap().unwrap();
+    assert_eq!(PAIR_TRAFFIC.with(|traffic| traffic.get()), legacy_traffic);
+    assert_eq!(
+        retained_used,
+        [
+            legacy_used[0] + 7168 + size_of::<Attempt<'_, C>>(),
+            legacy_used[1] + 7168,
+            legacy_used[2] + 7168
+        ],
+    );
+    let predecessor = completed.witness().unwrap();
+    let ready = completed
+        .take_for_assertion(schedule(expected), &predecessor)
+        .unwrap();
+    let [dealer, left, right] = &ready.rows;
+    for ((_, _, row), address) in ready.rows.iter().zip(ready.addresses) {
+        assert_eq!(row.masks.as_ptr() as usize, address);
+        assert_eq!(row.masks.len() * size_of::<u64>(), 7168);
+    }
+    for (evaluator, (_, _, row)) in ready.energy.evaluators.iter().zip([left, right]) {
+        assert_eq!(
+            evaluator.word.wrapping_sub(*ready.energy.dealer.mask) & (RING - 1),
+            GENERATED_ENERGY_GUARD + 53 * 53 + 2 * 2,
+        );
+        let original = signed(row.masks[1].wrapping_sub(dealer.2.masks[1]) & mask(N), N);
+        assert_eq!(original, -8073);
+        assert_eq!(original - 1, -8074);
+        assert_eq!(((original >> SHIFT) << SHIFT) - 1, -8193);
+    }
+    assert!(matches!(
+        completed.take_for_assertion(schedule(expected), &predecessor),
+        Err(Error::Consumed)
+    ));
+    assert_eq!(PAIR_TRAFFIC.with(|traffic| traffic.get()), legacy_traffic);
+    drop(ready);
+    check_retired();
+
+    let (original, expected, _, _) = run(true, false);
+    let (replacement, _, _, _) = run(true, false);
+    let mut original = original.unwrap().unwrap();
+    let replacement = replacement.unwrap().unwrap();
+    let foreign = replacement.witness().unwrap();
+    drop(replacement);
+    assert_ne!(original.witness().unwrap().nonce, foreign.nonce);
+    assert!(matches!(
+        original.take_for_assertion(schedule(expected), &foreign),
+        Err(Error::Context)
+    ));
+    assert!(matches!(
+        original.take_for_assertion(schedule(expected), &predecessor),
+        Err(Error::Consumed)
+    ));
+    check_retired();
+
+    for wrong in [
+        Position {
+            request: [81; 32],
+            ..second
+        },
+        Position {
+            first_tensor_index: second.first_tensor_index + 1,
+            ..second
+        },
+        Position {
+            use_ordinal: second.use_ordinal + 1,
+            ..second
+        },
+    ] {
+        assert!(matches!(
+            retention::Schedule::check(first, wrong, expected),
+            Err(Error::Context)
+        ));
+    }
+    let (result, expected, wrong_phase, _) = run(true, false);
+    let mut completed = result.unwrap().unwrap();
+    let witness = completed.witness().unwrap();
+    assert!(matches!(
+        completed.take_for_assertion(schedule(wrong_phase), &witness),
+        Err(Error::Context)
+    ));
+    assert!(matches!(
+        completed.take_for_assertion(schedule(expected), &witness),
+        Err(Error::Consumed)
+    ));
+    check_retired();
+
+    DROP_COMPLETION.with(|drop| drop.set(true));
+    assert!(matches!(run(true, false).0, Err(Error::Context)));
+    check_retired();
+    assert!(matches!(run(true, true).0, Err(Error::Context)));
+    check_retired();
+    drop(run(true, false).0.unwrap().unwrap());
+    check_retired();
+}
+
+#[test]
 fn tiled_q24_ingress_matches_floor_and_energy_oracle() {
     let position = position();
     let typed_budget = OwnedBudget::new(1 << 20).unwrap();
