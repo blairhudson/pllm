@@ -531,12 +531,13 @@ class _OwnedPipe:
 class _LaunchEpisode:
     """One admitted process acquisition, with non-replayed required cleanup."""
 
-    def __init__(self, scope, factory, initializer, args, kwargs, result_limit):
+    def __init__(self, scope, factory, initializer, args, kwargs, result_limit, stderr_limit):
         self.scope = scope
         self.entry = scope._scopefull
         self.previous = self.entry.launches
         self.process = self.birth = None
         self.result_limit = result_limit
+        self.stderr_limit = stderr_limit
         self.result_started = False
         self.initialized = False
         self.pipes = [None, None, None]
@@ -624,8 +625,8 @@ class _LaunchEpisode:
 
     def _drain(self):
         if self.result_limit is not None:
-            # No captured stderr or pending input. Close the result pipe
-            # without reading, including after partial capture or launch.
+            # No pending input. Close owned result pipes without reading,
+            # including after partial capture or launch.
             return
         if not self.records["adapters"].action_ack:
             # Partial ctor/adapter installation never authorizes Popen-internal
@@ -1354,9 +1355,13 @@ class ExecutionResourceScope:
                 raise
             raise ResourcePolicyViolation("resource monitor startup failed") from exc
 
-    def launch(self, factory, *args, result_limit=None, **kwargs):
+    def launch(self, factory, *args, result_limit=None, stderr_limit=None, **kwargs):
+        """Launch an owned process; stderr_limit opts into a second bounded pipe."""
         self._claim_entry()
         self.check()
+        if stderr_limit is not None and (result_limit is None or type(stderr_limit) is not int
+                                        or not 1 <= stderr_limit <= _MAX_OWNED_RESULT_BYTES):
+            raise ValueError("bounded stderr requires a bounded stdout result and valid byte limit")
         if result_limit is not None:
             if (type(result_limit) is not int or not 1 <= result_limit <= _MAX_OWNED_RESULT_BYTES
                     or factory is not _TRUSTED_POPEN
@@ -1365,7 +1370,8 @@ class ExecutionResourceScope:
                     or kwargs.get("shell")):
                 raise ValueError("bounded result requires direct binary child with scope-owned stdio")
             kwargs.update(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, bufsize=0)
+                          stderr=subprocess.DEVNULL if stderr_limit is None else subprocess.PIPE,
+                          bufsize=0)
         with self._state():
             active = self.state == "ACTIVE"
         if not active:
@@ -1380,7 +1386,7 @@ class ExecutionResourceScope:
             initializer = _TRUSTED_CLIENT_POPEN_INIT
         else:
             raise ResourcePolicyViolation("untrusted controlled process constructor")
-        owner = _LaunchEpisode(self, factory, initializer, args, kwargs, result_limit)
+        owner = _LaunchEpisode(self, factory, initializer, args, kwargs, result_limit, stderr_limit)
         try:
             with self._owned(deadline):
                 if len(self.members) + 1 >= _POLICY_MAX_IDENTITIES:
@@ -1452,12 +1458,14 @@ class ExecutionResourceScope:
             self.observe()
             return result
 
-    def collect_bounded_result(self, process, *, timeout):
+    def collect_bounded_result(self, process, *, timeout, allowed_exit_codes=(0,)):
         """Collect once, retire owned processes, and return private staged bytes.
 
-        The limit covers stdout (+ one private overflow byte); stdin/stderr
-        are disabled. The caller still owns the scope's final finish/handoff,
-        including any other backing owners, before publication.
+        By default return stdout bytes after exit 0, with stderr disabled.
+        With stderr_limit at launch, return (waited status, stdout, stderr);
+        allowed_exit_codes may then explicitly admit nonzero normal exits.
+        Each pipe has one private overflow byte. The caller validates record
+        framing and owns final finish/handoff before publishing anything.
         """
         owner = self._pipe_owner(process)
         if (owner.result_limit is None or owner.result_started
@@ -1465,52 +1473,66 @@ class ExecutionResourceScope:
             raise ResourcePolicyViolation("bounded result requires a fresh adopted child")
         if type(timeout) not in (float, int) or not 0 < timeout <= threading.TIMEOUT_MAX:
             raise ValueError("bounded result requires a finite positive timeout")
+        if (type(allowed_exit_codes) is not tuple or not allowed_exit_codes
+                or any(type(code) is not int or not 0 <= code <= 255 for code in allowed_exit_codes)
+                or (owner.stderr_limit is None and allowed_exit_codes != (0,))):
+            raise ValueError("invalid bounded result exit codes")
         owner.result_started = True
         deadline = self.operation_deadline(timeout)
         try:
             self.check()
-            fd = owner.pipes[1].fileno()
-            os.set_blocking(fd, False)
             poll = select.poll()
-            poll.register(fd, select.POLLIN)
-            count = 0
+            limits = (owner.result_limit,)
+            if owner.stderr_limit is not None:
+                limits += (owner.stderr_limit,)
+            buffers = [bytearray(limit + 1) for limit in limits]
+            counts = [0] * len(limits)
+            pending = {}
+            for index, pipe in enumerate(owner.pipes[1:1 + len(limits)]):
+                fd = pipe.fileno()
+                os.set_blocking(fd, False)
+                poll.register(fd, select.POLLIN)
+                pending[fd] = index
             next_check = self.clock() + self.policy.interval_seconds
-            with memoryview(bytearray(owner.result_limit + 1)) as result:
-                while True:
-                    now = self.clock()
-                    if now >= next_check:
-                        self.check()
-                        next_check = now + self.policy.interval_seconds
-                    interval = min(self.remaining(deadline), next_check - now)
-                    if not poll.poll(math.ceil(interval * 1000)):
-                        continue
+            while pending:
+                now = self.clock()
+                if now >= next_check:
+                    self.check()
+                    next_check = now + self.policy.interval_seconds
+                interval = min(self.remaining(deadline), next_check - now)
+                for fd, _ in poll.poll(math.ceil(interval * 1000)):
                     self.remaining(deadline)
-                    with result[count:] as tail:
+                    index = pending[fd]
+                    with memoryview(buffers[index])[counts[index]:] as tail:
                         try:
                             size = os.readv(fd, [tail])
                         except BlockingIOError:
                             continue
                     if not size:
-                        break
-                    count += size
-                    if count > owner.result_limit:
+                        poll.unregister(fd)
+                        del pending[fd]
+                    counts[index] += size
+                    if counts[index] > limits[index]:
                         raise ResourcePolicyViolation("owned child result exceeds byte limit")
 
-                # EOF alone is insufficient. Poll until wait can acknowledge
-                # without spending or replaying the terminal wait on a stall.
-                while _TRUSTED_POPEN_POLL(process) is None:
-                    self.check()
-                    time.sleep(min(self.remaining(deadline), self.policy.interval_seconds))
-                self.remaining(deadline)
+            # EOF alone is insufficient. Poll until wait can acknowledge
+            # without spending or replaying the terminal wait on a stall.
+            while _TRUSTED_POPEN_POLL(process) is None:
                 self.check()
-                status = self._scopefull.run(owner.records["wait"])
-                if status != 0:
-                    raise ResourcePolicyViolation("bounded result child failed")
-                self.retire()
-                self.observe()
-                self.check()
-                self.remaining(deadline)
-                return bytes(result[:count])
+                time.sleep(min(self.remaining(deadline), self.policy.interval_seconds))
+            self.remaining(deadline)
+            self.check()
+            status = self._scopefull.run(owner.records["wait"])
+            if type(status) is not int or status not in allowed_exit_codes:
+                raise ResourcePolicyViolation("bounded result child failed")
+            self.retire()
+            self.observe()
+            self.check()
+            self.remaining(deadline)
+            streams = tuple(bytes(memoryview(buffer)[:count]) for buffer, count in zip(buffers, counts))
+            if owner.stderr_limit is None:
+                return streams[0]
+            return status, *streams
         except BaseException as exc:
             entry = self._scopefull
             self._fail_safely(exc, entry.records["failure"])
