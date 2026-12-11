@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from safetensors.numpy import save_file
 
+from benchmarks.research.sigma_source_rmsnorm import _bf16_code, _matrix_pin
 from pllm.runtime import checkpoint_shards, rms_norm_source_reference, source_io
 from pllm.runtime.delegated_source import _MetadataTensorStore
 from pllm.runtime.rms_norm_source_reference import (
@@ -175,6 +176,19 @@ def test_projection_certificate_checks_stats_and_exact_signed_endpoints(tmp_path
     # the native signed dot envelope.
     with pytest.raises(NormSourceError, match="retained down"):
         result.q12_ranges(context=(0, 0), skip=(0, 0), gate_bound=16, up_bound=16)
+
+
+def test_candidate_pin_derivation_matches_independent_fixture_bytes(tmp_path):
+    _, _, _, pin = _projection_fixture(tmp_path)
+    store = SafeTensorStore(tmp_path)
+    for matrix, tiled in ((pin.o, False), (pin.down, True)):
+        assert _matrix_pin(store, matrix.weight, matrix.shape, tiled=tiled) == matrix
+    assert _bf16_code(0x8001) == -1  # Negative subnormal floors down.
+    assert _bf16_code(0x8000) == 0   # Raw hash, not Q12 bytes, binds signed zero.
+    assert _bf16_code(0xC100) == -32768
+    for word in (0x4100, 0x7F80, 0x7FC1):
+        with pytest.raises(ValueError):
+            _bf16_code(word)
 
 
 def test_projection_certificate_refuses_intermediate_overrun_even_when_sum_fits(tmp_path):

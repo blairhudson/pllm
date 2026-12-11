@@ -3,7 +3,8 @@ use super::*;
 use crate::masked_wire_reference::typed::{
     approved_implementation,
     public_projection_residual::{generated_tiled_o_digest, generated_tiled_projection_residual},
-    BoundRange, OwnedLocalDealer,
+    rmsnorm_range_inputs::issuance_count,
+    BoundRange, CommonMaskedFor, OwnedLocalDealer, Ring,
 };
 use crate::shared_allocation::{OwnedBudget, OwnedBudgetContext};
 use pllm_core::{
@@ -28,6 +29,39 @@ fn producer<'w>(
     GeneratedTiledProjectionResidualPin,
     ProjectionResidualDealer<C, 4>,
     [ProjectionResidualRole<'w, C, 4>; 2],
+) {
+    let (mut dealer, pin, inputs, [(x0, skip0), (x1, skip1)]) =
+        roots(position, checkpoint, budget, weights, skip, -7);
+    let (pending, [mut left, mut right]) = generated_tiled_projection_residual(
+        &mut dealer,
+        pin,
+        LAYOUT,
+        weights,
+        inputs.context,
+        inputs.skip,
+    )
+    .unwrap();
+    left.evaluate_tiles(x0, skip0, &mut || false).unwrap();
+    if right_ready {
+        right.evaluate_tiles(x1, skip1, &mut || false).unwrap();
+    }
+    (pin, pending, [left, right])
+}
+
+type RoleInputs = (CommonMaskedFor<C, Ring>, [CommonMaskedFor<C, Ring>; 4]);
+
+fn roots(
+    position: Position,
+    checkpoint: [u8; 32],
+    budget: &OwnedBudget,
+    weights: &[u64; WIDTH],
+    skip: &[i64; WIDTH],
+    context_min: i128,
+) -> (
+    OwnedLocalDealer,
+    GeneratedTiledProjectionResidualPin,
+    range_gate::Inputs<C>,
+    [RoleInputs; 2],
 ) {
     producer_at_source(position, [6; 32], budget, weights, skip, right_ready)
 }
@@ -70,7 +104,11 @@ pub(in super::super) fn producer_at_source<'w>(
         coefficients: generated_tiled_o_digest(LAYOUT, weights).unwrap(),
     };
     let (context, [x0, x1]) = dealer
-        .prepare_root(pin.context, BoundRange::new(-7, -6).unwrap(), RESIDUAL)
+        .prepare_root(
+            pin.context,
+            BoundRange::new(context_min, -6).unwrap(),
+            RESIDUAL,
+        )
         .unwrap()
         .encode(&[-7])
         .unwrap();
@@ -81,23 +119,152 @@ pub(in super::super) fn producer_at_source<'w>(
             .encode(&skip[256 * i..256 * i + spans[i]])
             .unwrap()
     });
-    let (pending, [mut left, mut right]) = generated_tiled_projection_residual(
-        &mut dealer,
+    (
+        dealer,
         pin,
-        LAYOUT,
-        weights,
-        context,
-        [a, b, c, d],
+        range_gate::Inputs {
+            context,
+            skip: [a, b, c, d],
+        },
+        [(x0, [a0, b0, c0, d0]), (x1, [a1, b1, c1, d1])],
     )
-    .unwrap();
-    left.evaluate_tiles(x0, [a0, b0, c0, d0], &mut || false)
-        .unwrap();
-    if right_ready {
-        right
-            .evaluate_tiles(x1, [a1, b1, c1, d1], &mut || false)
+}
+
+#[test]
+fn generated_rmsnorm_range_gate_binds_inputs_before_issuance() {
+    let position = position();
+    let source = Sha256::digest(b"fixture/generated-qwen2-norm").into();
+    let typed = OwnedBudget::new(1 << 20).unwrap();
+    let origin = typed.budget().used_bytes();
+    let budgets = budgets();
+    let mut o = [0i16; WIDTH];
+    o[..2].copy_from_slice(&[32767, -17]);
+    let mut down = [0i16; 2 * WIDTH];
+    down[..2].copy_from_slice(&[31, -2]);
+    let digest = |codes: &[i16]| -> [u8; 32] {
+        Sha256::digest(
+            codes
+                .iter()
+                .flat_map(|code| code.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .into()
+    };
+    let pin = range_gate::RangePin {
+        phase: range_gate::Phase::Decode,
+        projection: [12; 32],
+        down_predecessor: [13; 32],
+        o_q12: digest(&o),
+        down_q12: digest(&down),
+        down_inputs: 2,
+        gate_up: [1, 1],
+    };
+    let weights = o.map(|code| code as u64 & mask(50));
+    let down = down.map(|code| code as u64 & mask(N));
+
+    for fault in [
+        "valid",
+        "o-order",
+        "down-order",
+        "down-coefficient",
+        "range",
+        "cast",
+        "predecessor",
+        "phase",
+        "request",
+        "row",
+        "mask",
+        "bounds",
+    ] {
+        let context_min = if fault == "range" { -65536 } else { -7 };
+        let mut weights = weights;
+        if fault == "o-order" {
+            // Build a self-consistent typed O schedule for the wrong order.
+            // Only the independently derived source digest can reject it.
+            weights.swap(0, 1);
+        }
+        let (mut dealer, mut o, mut inputs, role_inputs) =
+            roots(position, source, &typed, &weights, &[0; WIDTH], context_min);
+        let (expected, _) = pin
+            .bind(position, &o, &dealer, &inputs.context, &inputs.skip)
             .unwrap();
+        let mut actual = pin;
+        let mut position = position;
+        let mut down = down;
+        match fault {
+            "down-order" => down.swap(0, 1),
+            "down-coefficient" => down[1] = 2,
+            "cast" => {
+                o.context = EdgeDescriptor::new(
+                    o.context.identity(),
+                    o.context.shape(),
+                    Numeric::new(50, 24, Interpretation::Signed).unwrap(),
+                    Representation::CommonAdditiveMasked,
+                    None,
+                )
+                .unwrap();
+            }
+            "predecessor" => actual.down_predecessor = [14; 32],
+            "phase" => actual.phase = range_gate::Phase::Prefill,
+            "request" => position.request = [15; 32],
+            "row" => position.first_tensor_index += 1,
+            "mask" => {
+                let (replacement, _) = dealer
+                    .prepare_root(o.context, BoundRange::new(-7, -6).unwrap(), RESIDUAL)
+                    .unwrap()
+                    .encode(&[-7])
+                    .unwrap();
+                inputs.context = replacement;
+            }
+            "bounds" => actual.gate_up = [2, 1],
+            "range" | "valid" | "o-order" => (),
+            _ => unreachable!(),
+        }
+        let before = issuance_count(&dealer);
+        let result = range_gate::admit(
+            &mut dealer,
+            position,
+            actual,
+            expected,
+            o,
+            &weights,
+            &down,
+            inputs,
+            budgets.each_ref(),
+        );
+        if fault == "valid" {
+            let (mut request, [mut left, mut right]) = result.unwrap();
+            let [(x0, s0), (x1, s1)] = role_inputs;
+            left.evaluate_tiles(x0, s0, &mut || false).unwrap();
+            right.evaluate_tiles(x1, s1, &mut || false).unwrap();
+            let energy = request.execute([left, right]).unwrap();
+            // The fixture runs O+skip only: (-7*32767)//4096=-56; (-7*-17)//4096=0.
+            for evaluator in &energy.evaluators {
+                assert_eq!(
+                    evaluator.word.wrapping_sub(*energy.dealer.mask) & (RING - 1),
+                    GENERATED_ENERGY_GUARD + 56 * 56
+                );
+            }
+        } else {
+            let expected_error = if matches!(fault, "range" | "cast") {
+                Error::Domain
+            } else {
+                Error::Context
+            };
+            assert!(
+                matches!(result, Err(error) if error == expected_error),
+                "{fault}"
+            );
+            assert_eq!(issuance_count(&dealer), before, "{fault}");
+            drop(role_inputs);
+        }
+        drop(dealer);
+        assert_eq!(typed.budget().used_bytes(), origin, "{fault}");
+        assert!(
+            budgets.iter().all(|budget| budget.used_bytes() == 0),
+            "{fault}"
+        );
     }
-    (pin, pending, [left, right])
 }
 
 #[test]

@@ -192,6 +192,7 @@ class NormProjectionReference:
         ranges = []
         for dot, skip, (d_neg, d_pos) in zip(dots, skips, self.down_rows, strict=True):
             lift_lo, lift_hi = (code * _Q12 for code in skip)
+            _check_interval((lift_lo, lift_hi), -_Q50_QUARTER, _Q50_QUARTER - 1, "lifted skip")
             _check_interval(dot, -_Q50_QUARTER, _Q50_QUARTER - 1, "O dot")
             attention = (dot[0] + lift_lo, dot[1] + lift_hi)
             _check_interval(attention, -_Q50_QUARTER, _Q50_QUARTER - 1, "O plus skip")

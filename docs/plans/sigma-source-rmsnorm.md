@@ -286,3 +286,40 @@ request, row and one-use masks. The context proof must cover the trained
 head/key layout and retained V; the down proof still needs protected gate/up
 owners and exact casts. Native admission must refuse before material when
 any link is missing or out of range.
+
+### Candidate pin derivation and generated issuance gate
+
+Derive the trained O/down candidate pins from a local snapshot with:
+
+```sh
+python -m benchmarks.research.sigma_source_rmsnorm <snapshot> --derive-projection-pins
+```
+
+The experiment checks the existing config and gamma pins first. It reads the
+biasless `[896,896]` O and `[896,4864]` down matrices, independently quantizes
+the original BF16 words with signed integer shifts, and hashes both the
+original bytes and the ordered little-endian i16 Q12 codes. O uses output/input
+order; down uses 256-input tiles, then output/input within each tile. Ordinary
+source admission independently checks those digests and the ordered prefill
+and decode graphs. The command emits candidate pins; approve them against the
+existing checkpoint inventory before using them as independent expectations.
+
+The generated native gate binds the checked coefficient digests, phase,
+projection commitment, predecessor, down geometry and native gate/up bounds
+to the retained request/row position and the five original O/skip mask
+bindings. It reads the intervals from those owners, checks the Q24 lift and
+dot, combines the result with the existing native down envelope, and verifies
+the retained ring and signed Q12 floor before issuing any O+skip output mask.
+The checked binding follows the O+skip owner into the retained energy stage.
+The test checks correct energy and unchanged issuance counters on rejection.
+Its one-channel context and gate/up bound are generated fixture contracts;
+it does not issue or consume a down row.
+
+For one trained row, first verify the candidate pins in the checkpoint slot.
+Then issue same-request, phase- and lane-bound intervals from the protected
+probability/retained-V context producer, original skip owner and protected
+gate/SiLU/up producers. Use the approved full-head O layout and the exact down
+product/cast schedule, consume the actual original Q24 predecessors in native
+`[down, attention residual]` order, and proceed through both RMSNorm floors and
+gamma only after bilateral completion. Full-head context, the protected down
+owner, and their trained range/custody qualification remain open.

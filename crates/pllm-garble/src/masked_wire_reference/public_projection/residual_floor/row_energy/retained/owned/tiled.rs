@@ -30,6 +30,16 @@ impl<'b, C: AllocationContext> LocalTiledNormRequest<'b, C> {
         position: Position,
         expected: &GeneratedTiledProjectionResidualPin,
         producer: ProjectionResidualDealer<C, 4>,
+        budgets: [&'b arithmetic::Budget; 3],
+    ) -> Result<Self, Error> {
+        Self::admit_bound(position, expected, producer, expected.digest(), budgets)
+    }
+
+    fn admit_bound(
+        position: Position,
+        expected: &GeneratedTiledProjectionResidualPin,
+        producer: ProjectionResidualDealer<C, 4>,
+        producer_pin: [u8; 32],
         [dealer, left, right]: [&'b arithmetic::Budget; 3],
     ) -> Result<Self, Error> {
         let identity = expected.output_tiles[0].identity();
@@ -56,7 +66,6 @@ impl<'b, C: AllocationContext> LocalTiledNormRequest<'b, C> {
             .map_err(arithmetic_error)?;
         let mut issuance = [0; 32];
         getrandom::fill(&mut issuance).map_err(|_| Error::Randomness)?;
-        let producer_pin = expected.digest();
         let commitment = edge_binding(position, producer_pin, issuance);
         let slot = |budget, principal| Slot {
             admission: Admission {
@@ -204,6 +213,8 @@ pub(super) fn drop_test_completion() -> bool {
     DROP_COMPLETION.with(|drop| drop.replace(false))
 }
 
+#[cfg(test)]
+mod range_gate;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, unix))]
