@@ -1178,6 +1178,33 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   straddles an endpoint is inconclusive. No pinned check was
   performed in this audit.
 
+  **Streamed necessary-condition screen.** The ideal-screen command
+  above also accepts `--repeated-tokens`. That mode reads the same
+  pinned source and streams all BF16 embedding rows from the same
+  verified descriptor, without retaining a skip table or using a spool.
+  For each batch, the outward-rounded V and both O-block projections
+  yield a row-local residual interval; distances to its nearest and
+  farthest corners bound scaled energy. The report exposes only
+  enclosures for the global minimum and maximum, the public source
+  and profile, and the status. It reports `refused` only when the
+  minimum's upper bound is strictly below the domain or the maximum's
+  lower bound is strictly above it. It reports
+  `passes-necessary-condition` when both extrema fit, or `indeterminate`
+  when neither a fit nor a violation is proved. All rows are consumed
+  before report publication, even when an early row proves refusal.
+  Generated BF16 controls exercise fit, lower and upper refusals,
+  endpoint overlap, source replacement, digest mismatch, deadlines and
+  final resource acceptance. A separate high-precision signed control
+  checks both extrema against independent arithmetic.
+
+  For the one-shot pinned screen use the previous ideal-screen command
+  with `--repeated-tokens` added, the same local source/import pins,
+  work budget, staged launch quote and supervision. Source logical
+  read volume is unchanged; active numerical storage now depends on
+  the batch size rather than the vocabulary length. No native roles
+  or keys are used. A pass leaves general causal prefixes, the uniform
+  CKKS error allowance and the composed terminal tolerance unqualified.
+
   At pinned size, direct two-head support for one direction per
   skip requires `2*N²` 64-wide dots (46.17 billion dots,
   2.95 trillion dot terms), before search or outward rounding.

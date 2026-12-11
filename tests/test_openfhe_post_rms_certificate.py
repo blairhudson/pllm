@@ -1,3 +1,4 @@
+from decimal import Decimal, localcontext
 from fractions import Fraction
 from itertools import product
 import math
@@ -5,7 +6,8 @@ import math
 import numpy as np
 import pytest
 
-from examples.benchmarks.openfhe_post_rms_batch import certify_batched
+from examples.benchmarks.openfhe_ckks_continuation import GENERATED_POST_RMS
+from examples.benchmarks.openfhe_post_rms_batch import certify_batched, repeated_token_energy_extrema
 from examples.benchmarks.openfhe_post_rms_certificate import (
     PublicSource, _outward_float, _sqrt_bounds, certify_generated, source_digest,
 )
@@ -155,3 +157,46 @@ def test_batch_refuses_invalid_inputs(fault):
         batch_rows = 257
     with pytest.raises(ValueError, match="nonfinite|missing|digest|batch size"):
         certify_batched(source, **data, upstream_error=error, batch_rows=batch_rows)
+
+
+def test_repeated_token_extrema_enclose_independent_signed_oracle():
+    data = public_tensors()
+    x, gamma, value_weight, value_bias, output_weight = data.values()
+    gamma[:2] = [-0.75, 1.25]
+    value_weight[:2, :2] = [[1 / 8, -3 / 16], [-1 / 4, -1 / 8]]
+    value_bias[1] = -1 / 4
+    output_weight[:, [1, 65]] = [1 / 1024, 1 / 4096]
+    profile = GENERATED_POST_RMS
+    with localcontext() as context:
+        context.prec = 80
+        epsilon = Decimal.from_float(profile.epsilon)
+        energies = []
+        for row in x:
+            skip = Decimal.from_float(float(row[0]))  # All source channels match.
+            rms = (skip * skip + epsilon).sqrt()
+            values = [
+                Decimal.from_float(float(value_bias[i])) + sum(
+                    Decimal.from_float(float(value_weight[i, j] * gamma[j])) * skip / rms
+                    for j in range(2)
+                )
+                for i in range(2)
+            ]
+            # Output channels also match, so the mean square is one square.
+            residual = skip + sum(
+                Decimal.from_float(float(output_weight[0, offset + i])) * values[i]
+                for offset in (0, 64) for i in range(2)
+            )
+            energies.append((residual * residual + epsilon) * profile.gain**2)
+    bounds = repeated_token_energy_extrema(
+        (x[:1], x[1:]), gamma, value_weight, value_bias, output_weight, profile, vocabulary_size=len(x),
+    )
+    for (lo, hi), oracle in zip(bounds, sorted(energies), strict=True):
+        assert Decimal.from_float(lo) <= oracle <= Decimal.from_float(hi)
+        assert hi - lo < 1e-10
+
+
+@pytest.mark.parametrize("size", [0, 1, 3])
+def test_repeated_token_scan_requires_complete_vocabulary(size):
+    x, *operands = public_tensors().values()
+    with pytest.raises(ValueError, match="embedding batch|embedding stream"):
+        repeated_token_energy_extrema([x], *operands, GENERATED_POST_RMS, vocabulary_size=size)

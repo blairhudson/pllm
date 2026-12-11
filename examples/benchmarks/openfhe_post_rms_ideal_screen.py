@@ -10,7 +10,9 @@ from types import SimpleNamespace
 import numpy as np
 
 from examples.benchmarks import openfhe_ckks_continuation as continuation
-from examples.benchmarks.openfhe_post_rms_batch import HEAD_WIDTH, MAX_BATCH_ROWS, _energy_bounds
+from examples.benchmarks.openfhe_post_rms_batch import (
+    HEAD_WIDTH, MAX_BATCH_ROWS, _energy_bounds, repeated_token_energy_extrema,
+)
 from examples.benchmarks.openfhe_post_rms_certificate import _outward_float, _sqrt_bounds
 
 
@@ -18,11 +20,8 @@ VOCABULARY_SIZE = 151936
 WORK_SECONDS = 285
 
 
-def _ideal_report(lower, upper, profile):
-    if not np.isfinite([lower, upper]).all() or not 0 <= lower <= upper:
-        raise ValueError("nonfinite or invalid ideal energy enclosure")
-    low, high = profile.binding()["scaled_energy"]
-    report = {
+def _source_report(profile):
+    return {
         "scope": "public-model ideal residual only; no CKKS error qualification",
         "source": {
             "revision": continuation.CHECKPOINT_REVISION,
@@ -32,6 +31,15 @@ def _ideal_report(lower, upper, profile):
         },
         "geometry": {"hidden": continuation.HIDDEN, "query_heads": 2, "kv_heads": 1, "head_width": HEAD_WIDTH},
         "profile": profile.binding(),
+    }
+
+
+def _ideal_report(lower, upper, profile):
+    if not np.isfinite([lower, upper]).all() or not 0 <= lower <= upper:
+        raise ValueError("nonfinite or invalid ideal energy enclosure")
+    low, high = profile.binding()["scaled_energy"]
+    report = {
+        **_source_report(profile),
         "ideal_scaled_energy_bounds": [lower, upper],
         "status": "not-certified",
     }
@@ -49,7 +57,24 @@ def _ideal_report(lower, upper, profile):
     return report
 
 
-def _screen(checkpoint, resources, deadline):
+def _repeated_token_report(minimum, maximum, profile):
+    low, high = profile.binding()["scaled_energy"]
+    if minimum[1] < low or maximum[0] > high:
+        status = "refused"
+    elif low <= minimum[0] and maximum[1] <= high:
+        status = "passes-necessary-condition"
+    else:
+        status = "indeterminate"
+    return {
+        **_source_report(profile),
+        "token_domain": "every vocabulary entry in all-equal causal prefixes",
+        "ideal_min_scaled_energy_bounds": list(minimum),
+        "ideal_max_scaled_energy_bounds": list(maximum),
+        "status": status,
+    }
+
+
+def _screen(checkpoint, resources, deadline, *, repeated_tokens=False):
     def check():
         resources.check()
         if monotonic() >= deadline:
@@ -77,19 +102,27 @@ def _screen(checkpoint, resources, deadline):
                     slice(start, min(start + MAX_BATCH_ROWS, VOCABULARY_SIZE)), preserve_bf16=True,
                 )
 
-        try:
-            with np.errstate(over="raise", divide="raise", invalid="raise", under="ignore"):
-                bounds = _energy_bounds(batches(), gamma, value, bias, output, profile.epsilon, 0, profile.gain,
-                                        check=check)
-        except FloatingPointError as exc:
-            raise ValueError("nonfinite ideal residual arithmetic") from exc
+        if repeated_tokens:
+            bounds = repeated_token_energy_extrema(
+                batches(), gamma, value, bias, output, profile, vocabulary_size=VOCABULARY_SIZE,
+            )
+        else:
+            try:
+                with np.errstate(over="raise", divide="raise", invalid="raise", under="ignore"):
+                    bounds = _energy_bounds(batches(), gamma, value, bias, output, profile.epsilon, 0, profile.gain,
+                                             check=check)
+            except FloatingPointError as exc:
+                raise ValueError("nonfinite ideal residual arithmetic") from exc
     check()
-    return _ideal_report(*bounds, profile)
+    report = _repeated_token_report if repeated_tokens else _ideal_report
+    return report(*bounds, profile)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True, type=Path)
+    parser.add_argument("--repeated-tokens", action="store_true",
+                        help="screen the necessary condition for all-equal causal prefixes")
     args = parser.parse_args()
     deadline = monotonic() + WORK_SECONDS
 
@@ -102,7 +135,8 @@ def main():
                            if key not in ("resource_policy", "resource_quote")}, allow_nan=False) + "\n"
 
     staged = continuation._supervise_trained(
-        lambda resources: _screen(args.checkpoint, resources, deadline), live=False, stage_report=stage,
+        lambda resources: _screen(args.checkpoint, resources, deadline, repeated_tokens=args.repeated_tokens),
+        live=False, stage_report=stage,
     )
     if monotonic() >= deadline:
         raise TimeoutError("public residual screen exceeded its work budget")

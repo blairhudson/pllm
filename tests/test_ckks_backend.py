@@ -649,8 +649,11 @@ def test_trained_ckks_reads_verified_slice_from_same_descriptor(monkeypatch, syn
             os.fstat(fd)
 
 
-@pytest.mark.parametrize("case", ["fit", "miss", "nonfinite", "digest", "replacement", "budget", "launch", "late"])
-def test_monitored_public_ideal_screen(monkeypatch, tmp_path, capsys, case):
+@pytest.mark.parametrize("repeated", [False, True], ids=["hull", "repeated"])
+@pytest.mark.parametrize("case", [
+    "fit", "miss", "high", "endpoint", "nonfinite", "digest", "replacement", "budget", "launch", "late",
+])
+def test_monitored_public_ideal_screen(monkeypatch, tmp_path, capsys, case, repeated):
     import numpy as np
     from examples.benchmarks import openfhe_ckks_continuation as experiment
     from examples.benchmarks import openfhe_post_rms_ideal_screen as screen
@@ -676,8 +679,13 @@ def test_monitored_public_ideal_screen(monkeypatch, tmp_path, capsys, case):
         prefix + "o_proj.weight": np.zeros((896, 896), dtype=bf16),
     }
     if case == "miss":
+        x[0] = 7 / 64
         weights[prefix + "v_proj.bias"][0] = 1
         weights[prefix + "o_proj.weight"][:128, 0] = -1 / 16
+    if case == "high":
+        x[0] = 1 / 8
+    if case == "endpoint":
+        monkeypatch.setattr(experiment, "SCALED_ENERGY_RANGE", (1 + 256e-6, 2.0))
     header, payload = {}, bytearray()
     for key, tensor in weights.items():
         start = len(payload)
@@ -696,7 +704,10 @@ def test_monitored_public_ideal_screen(monkeypatch, tmp_path, capsys, case):
     monkeypatch.setattr(experiment, "CONFIG_SHA256", hashlib.sha256(config).hexdigest())
     monkeypatch.setattr(screen, "VOCABULARY_SIZE", 2)
     monkeypatch.setattr(screen, "MAX_BATCH_ROWS", 1)
-    monkeypatch.setattr(sys, "argv", ["ideal-screen", "--checkpoint", str(checkpoint)])
+    argv = ["ideal-screen", "--checkpoint", str(checkpoint)]
+    if repeated:
+        argv.append("--repeated-tokens")
+    monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr(experiment, "run_roles", Mock(side_effect=AssertionError("native role launch")))
     available = 0 if case == "launch" else 12
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(available))
@@ -752,12 +763,28 @@ def test_monitored_public_ideal_screen(monkeypatch, tmp_path, capsys, case):
     else:
         screen.main()
         report = json.loads(capsys.readouterr().out)
-        assert report["status"] == ("fits-ideal" if case == "fit" else "not-certified")
+        if repeated:
+            assert report["status"] == {
+                "fit": "passes-necessary-condition", "miss": "refused",
+                "high": "refused", "endpoint": "indeterminate",
+            }[case]
+            assert set(report) == {
+                "scope", "source", "geometry", "profile", "token_domain", "status",
+                "ideal_min_scaled_energy_bounds", "ideal_max_scaled_energy_bounds",
+            }
+            expected = {"fit": (1, 1), "miss": (0, 9 / 16), "high": (1, 4), "endpoint": (1, 1)}[case]
+            for name, energy in zip(("min", "max"), expected, strict=True):
+                lo, hi = report[f"ideal_{name}_scaled_energy_bounds"]
+                assert lo <= energy + 256e-6 <= hi
+            # Even a witness in the first batch must not short-circuit source coverage.
+            assert sum(count == 896 * 2 and offset > len(header) for _, count, offset in reads) == 3
+        else:
+            assert report["status"] == ("fits-ideal" if case == "fit" else "not-certified")
         assert "no CKKS error qualification" in report["scope"]
         assert report["profile"]["gain"] == 16
         assert "resource_policy" not in report and "resource_quote" not in report
         assert {fd for fd, _, _ in reads[1:]} == {reads[-1][0]}
-        if case == "fit":
+        if not repeated and case == "fit":
             assert 0 < report["available_uniform_residual_error_l2"] < 1
         else:
             assert "available_uniform_residual_error_l2" not in report

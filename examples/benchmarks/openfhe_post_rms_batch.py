@@ -1,4 +1,4 @@
-"""Bounded binary64 interval scan for the generated post-RMS public domain."""
+"""Bounded binary64 interval scans for the post-RMS public domain."""
 
 import math
 
@@ -68,6 +68,51 @@ def _project(block, gamma, value_weight, value_bias, output_weight, epsilon):
         _dot(value_lo, value_hi, output_weight[:, :HEAD_WIDTH], zero),
         _dot(value_lo, value_hi, output_weight[:, HEAD_WIDTH:], zero),
     )
+
+
+def repeated_token_energy_extrema(batches, gamma, value_weight, value_bias, output_weight,
+                                  profile, *, vocabulary_size):
+    """Enclose both energy extrema on an ordered, already bound public source.
+
+    In a repeated-token causal prefix every V is the same, and each exact
+    softmax row sums to one. The two heads therefore contribute their two
+    projections of the same V, regardless of Q/K and position.
+    """
+    min_lower = min_upper = math.inf
+    max_lower = max_upper = 0.0
+    seen = 0
+    try:
+        with np.errstate(over="raise", divide="raise", invalid="raise", under="ignore"):
+            for block in batches:
+                if (block.ndim != 2 or block.shape[1] != HIDDEN
+                        or not 1 <= len(block) <= min(MAX_BATCH_ROWS, vocabulary_size - seen)):
+                    raise ValueError("invalid public embedding batch")
+                seen += len(block)
+                rows = np.asarray(block, dtype=np.float64)
+                if not np.isfinite(rows).all():
+                    raise ValueError("nonfinite public embeddings")
+                (lo0, hi0), (lo1, hi1) = _project(
+                    rows, gamma, value_weight, value_bias, output_weight, profile.epsilon,
+                )
+                skip = rows[:, :WIDTH]
+                left = _down(skip + _down(lo0 + lo1))
+                right = _up(skip + _up(hi0 + hi1))
+                near = np.maximum(0, np.maximum(left, -right))
+                far = np.maximum(np.abs(left), np.abs(right))
+                factor = profile.gain**2
+                lower = _down(_down(_down(_squares_sum(near, _down) / WIDTH) + profile.epsilon) * factor)
+                upper = _up(_up(_up(_squares_sum(far, _up) / WIDTH) + profile.epsilon) * factor)
+                if not (np.isfinite(lower).all() and np.isfinite(upper).all()):
+                    raise ValueError("nonfinite repeated-token energy enclosure")
+                min_lower = min(min_lower, float(lower.min()))
+                min_upper = min(min_upper, float(upper.min()))
+                max_lower = max(max_lower, float(lower.max()))
+                max_upper = max(max_upper, float(upper.max()))
+    except FloatingPointError as exc:
+        raise ValueError("nonfinite repeated-token energy arithmetic") from exc
+    if not seen or seen != vocabulary_size:
+        raise ValueError("incomplete public embedding stream")
+    return (min_lower, min_upper), (max_lower, max_upper)
 
 
 def _energy_bounds(batches, gamma, value_weight, value_bias, output_weight, epsilon, error, gain, *, check=None):
