@@ -787,6 +787,126 @@ def test_clear_qk_real_hash_refuses_substituted_query_payload(sparse_staged_sour
         trained._stage_source(path, shapes, expected_shard_digest=shard_pin, include_query=True)
 
 
+@pytest.mark.parametrize("fault", [None, "publisher", "final-v-mutation", "handoff", "occupied"])
+def test_clear_kv_diagnostic_source_and_publication(tmp_path, pinned_sparse_source, admitted_darwin,
+                                                    monkeypatch, fault):
+    from examples.benchmarks import qwen_bumblebee_clear_kv as audit
+    from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+
+    cache = tmp_path / "cache"
+    path, header_length = pinned_sparse_source()
+    path = _cache_qk_fixture(cache, path)
+    _, gamma, (_, (kw, kb)) = precision._fixture()
+    # Use materially different K/V weights and units without the generated
+    # native case's fixed 8:1 unit relation.
+    vw, vb = np.roll(kw, 11, axis=1) * np.float32(3), -kb * np.float32(2)
+    with path.open("r+b") as file:
+        file.seek(8)
+        header = json.loads(file.read(header_length))
+        base = 8 + header_length
+        for tensor, values in ((trained.STAGED_NORM, gamma), (trained.STAGED_WEIGHT, kw),
+                               (trained.STAGED_BIAS, kb), (trained.STAGED_VALUE_WEIGHT, vw),
+                               (trained.STAGED_VALUE_BIAS, vb)):
+            file.seek(base + header[tensor]["data_offsets"][0])
+            file.write(values.astype(FLOAT_DTYPES["BF16"]).tobytes())
+    last_offset = base + header[trained.STAGED_VALUE_BIAS]["data_offsets"][0]
+    selected = _independent_k_source_pin(path, include_value=True)
+    assert selected not in {_independent_k_source_pin(path), _independent_k_source_pin(path, include_query=True)}
+
+    def no_fallback(*_args, **_kwargs):
+        pytest.fail("diagnostic must use the exact offline snapshot and CPU-only reader")
+
+    monkeypatch.setattr(trained, "resolve_huggingface_source", no_fallback)
+    monkeypatch.setattr(trained, "_run_projection", no_fallback)
+    config_pin = sha256((path.parent / "config.json").read_bytes()).hexdigest()
+    stream_pin = sha256(b"synthetic sparse K+V stream verifier")
+    monkeypatch.setattr(trained, "PUBLISHER_CONFIG_SHA256", config_pin)
+    monkeypatch.setattr(trained, "PUBLISHER_SHARD_SHA256",
+                        "0" * 64 if fault == "publisher" else stream_pin.hexdigest())
+    opened = []
+    reads = []
+    pread = os.pread
+
+    def verify(stream, algorithm):
+        assert algorithm == "sha256" and os.fstat(stream.fileno()).st_size == trained.CHECKPOINT_BYTES
+        opened.append(stream.fileno())
+        return stream_pin
+
+    def read(fd, size, offset):
+        assert opened == [fd]
+        reads.append((size, offset))
+        result = pread(fd, size, offset)
+        if fault == "final-v-mutation" and offset == last_offset:
+            stamp = path.stat()
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
+        return result
+
+    def checked_diagnose(*args, **kwargs):
+        with pytest.raises(OSError):
+            os.fstat(opened[0])
+        assert kwargs == {"selection_sha256": selected}
+        assert all(not array.flags.writeable for array in (*args[:2], *args[2], *args[3]))
+        return diagnose(*args, **kwargs)
+
+    diagnose = audit.diagnose
+    monkeypatch.setattr(audit, "diagnose", checked_diagnose)
+    monkeypatch.setattr(trained, "file_digest", verify)
+    monkeypatch.setattr(os, "pread", read)
+    if fault == "handoff":
+        def veto(_):
+            raise RuntimeError("late resource veto")
+        monkeypatch.setattr(trained.ExecutionResourceScope, "_success_handoff", veto)
+
+    output = tmp_path / "kv.json"
+    if fault == "occupied":
+        output.write_bytes(b"prior report")
+    errors = {"publisher": (ValueError, "publisher SHA-256"),
+              "final-v-mutation": (ValueError, r"K\+V cache snapshot identity changed"),
+              "handoff": (RuntimeError, "late resource veto"), "occupied": (FileExistsError, "kv.json")}
+    if fault is None:
+        audit.publish(output, cache_root=cache)
+        report = json.loads(output.read_text())
+        assert report["complete"] and report["diagnostic_only"] and report["status"] == "pass"
+        assert report["candidate_selection_sha256"] == selected
+        assert report["signed_v_codes"] == 640
+        assert report["source_accounting"]["tensor_read_bytes"] == 470_016
+        assert report["source_accounting"]["largest_tensor_read_bytes"] == 28_672
+        assert report["resource_quote"]["launch_available_bytes"] == 4_325_568_968
+        assert set(report["fp64"]) == set(audit.SCREENS)
+        assert all(report["fp64"][name] <= limit for name, limit in audit.SCREENS.items())
+        for certificate in report["certificates"].values():
+            assert len(certificate["bfv_dot_bounds_per_product"]) == 4
+            assert 2 * max(certificate["bfv_dot_bounds_per_product"]) < trained.MODULUS
+            assert certificate["wide_bound"] < 1 << 62
+            assert certificate["floor25_bound"] <= 1 << 37
+        # Derivation returns a candidate but cannot arm protection implicitly.
+        with pytest.raises(ValueError, match="independently supplied selection pin"):
+            trained._bounded_checkpoint(include_value=True, cache_root=cache)
+    else:
+        error, message = errors[fault]
+        with pytest.raises(error, match=message):
+            audit.publish(output, cache_root=cache)
+        if fault == "occupied":
+            assert output.read_bytes() == b"prior report" and not opened
+        else:
+            assert not output.exists()
+    assert not list(tmp_path.glob(".kv.json-*"))
+    if opened:
+        with pytest.raises(OSError):
+            os.fstat(opened[0])
+    if fault in {None, "handoff", "final-v-mutation"}:
+        assert reads[-1] == (256, last_offset)
+
+
+def test_clear_kv_integer_oracle_floors_negative_half():
+    from examples.benchmarks import qwen_bumblebee_clear_kv as audit
+
+    unit = Fraction(1, 1 << 20)
+    rows = np.array([[-float(unit)], [float(unit)]], dtype=np.float32)
+    matrix = np.array([[32512 * float(unit)]], dtype=np.float32)
+    assert audit._scalar_value_codes(rows, matrix, np.zeros(1, dtype=np.float32), unit) == ([[-64], [63]], 1 << 31)
+
+
 def test_attest_sparse_source_reuses_open_shard_and_range_transcript(pinned_sparse_source, monkeypatch):
     path, _ = pinned_sparse_source()
     pin = _independent_k_source_pin(path)

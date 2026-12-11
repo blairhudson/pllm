@@ -279,14 +279,32 @@ def _source_digest(value):
 
 
 def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None,
-                          expected_config_digest=None, include_norm=False, include_query=False,
-                          include_value=False, cache_root=None):
+                        expected_config_digest=None, include_norm=False, include_query=False,
+                        include_value=False, cache_root=None):
+    if include_value and (include_query or expected_source_digest is None):
+        raise ValueError("K+V staging requires its own independently supplied selection pin")
+    return _read_bounded_checkpoint(
+        expected_source_digest=expected_source_digest, whole_file_pins=whole_file_pins,
+        expected_config_digest=expected_config_digest, include_norm=include_norm, include_query=include_query,
+        include_value=include_value, cache_root=cache_root,
+    )
+
+
+def derive_kv_diagnostic_source(cache_root):
+    """Derive a candidate K+V commitment from publisher-authenticated bytes only."""
+    return _read_bounded_checkpoint(
+        include_value=True, cache_root=cache_root,
+        whole_file_pins=(PUBLISHER_CONFIG_SHA256, PUBLISHER_SHARD_SHA256),
+    )
+
+
+def _read_bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None,
+                             expected_config_digest=None, include_norm=False, include_query=False,
+                             include_value=False, cache_root=None):
     from pllm.runtime import source_io
 
     if expected_source_digest is not None:
         _source_digest(expected_source_digest)
-    if include_value and (include_query or expected_source_digest is None):
-        raise ValueError("K+V staging requires its own independently supplied selection pin")
     extended = include_query or include_value
     selection = "kv" if include_value else "qk" if include_query else "k"
     label = "K+V" if include_value else "Q+K"
