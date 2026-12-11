@@ -1151,20 +1151,28 @@ publication, and retirement of any staged owner before refund. This tests an
 authorization barrier without assuming that remote local imports roll back
 atomically.
 
-**Receipt-barrier fixture (source only; native review pending).**
+**Receipt-barrier native result (2026-12-11).** Frozen
+`73840c0e535705a126af4f644e479ad11f00ac14` passed:
 `masked_wire_reference::public_projection::residual_floor::row_energy::retained::owned::process::fixture::generated_pair_successor_requires_both_import_receipts`
-extends the same pair without replacing the nine-case selector above.
+One offline Rust 1.85.1 invocation (`--locked --offline -j1`,
+`--exact --test-threads=1`) returned status 0: one parent pass in 1.81 s,
+with seven cases and 14 evaluator completions. The `55cb5355` nine-case
+qualification remains separate.
 Both roles pin the generated nonce and exact public payload digest locally;
 the underlying admission already binds pair, ordered descriptors, certificate
 and issuance. The staged owner is the existing `PairPermit`, which retains
 the original backings and their charges until marker/EOF or abort. Receipts
 use the same fixed role endpoints and exact control-frame matcher.
 
-| Case | Local imports | Validated `IMPORTED` | Successor markers |
-| --- | ---: | ---: | ---: |
-| Success | 2 | 2 | 1 |
-| Wrong role or mutated payload with a matching tag | 1 | 1 | 0 |
-| Second receipt lost, stale, duplicated or expired | 2 | 1 | 0 |
+| Case | Token writes | Local imports | Validated `IMPORTED` | Successor markers |
+| --- | ---: | ---: | ---: | ---: |
+| Success | 2 | 2 | 2 | 1 |
+| Wrong role | 2 | 1 | 1 | 0 |
+| Mutated payload with a matching tag | 2 | 1 | 1 | 0 |
+| Second receipt lost | 2 | 2 | 1 | 0 |
+| Second receipt stale | 2 | 2 | 1 | 0 |
+| Second receipt duplicated | 2 | 2 | 1 | 0 |
+| Second receipt expired | 2 | 2 | 1 | 0 |
 
 The stale receipt is captured from an earlier successful issuance; the
 duplicate is the current role-0 receipt substituted on role 1's endpoint.
@@ -1173,11 +1181,92 @@ read. Exact token replay and dealer release reentry encounter a spent slot.
 The sole marker is a public fixture control record; no real material or
 oracle output is produced. Successful local imports can precede failure
 of the bilateral barrier, so this still gives no atomic import guarantee.
+Every case checked backing identity, dot zeroization, destruction before
+refund and zero final ledgers.
 
-Actual per-role native import still requires independent combined-transcript
-review of each permitted principal's view across predecessor masks, fresh
-independent gate/up roots, refresh correction, native keys/messages and
-partial-delivery, abort and replay paths. Bind exact correction and key bytes
-to the actual native nonce, admission and role, and quote the charged refresh
-overlap through destruction before refund. Neither mock proof qualifies
-protected ingress or trained execution.
+Log: `target/sigma-73840c0e-native.log`. Observer syntax and smoke passed;
+fresh preflight had 10.2872 GiB available, 40.4739 GiB free disk and normal
+pressure. Build/link took 50.65 s, with sampled aggregate RSS peak
+1,786,298,368 bytes; fixture peak was 81,444,864 bytes. Minimum available
+memory was 9,375,825,920 bytes. Peak and final swap-used and Mach `Swapouts`
+deltas were all zero. Fixture temp was empty; owned processes, detached
+checkout and worktree registration, and disposable target were verified
+gone (`retired=True`). The exclusive slot was released.
+
+### Smallest native successor seam for independent review
+
+- **Request and transport owner.** Extend the opt-in branch in
+  `retained/control/coordinate/truncation/index/inverse/normalization/gamma/gate_up.rs`
+  (paths relative to `public_projection/residual_floor/row_energy/`).
+  `acknowledgement.rs` already binds the pair to its schedule and issuance;
+  the owning `PairPermit` holds the role-local predecessor and lease.
+  Keep the original pinned `ControlLink` endpoints and shared absolute
+  deadline; use `send_material`/`read_material` for bounded private bytes
+  and exact control records for state transitions. Follow `ManagedRequest`'s
+  `take()` pattern on each role. Authentication comes from the trusted
+  endpoint contract; packet checks or a payload hash alone do not provide it.
+- **Native issuer and importer.** In `masked_wire_reference.rs`,
+  `issue_reference_inner` draws the actual native nonce and uses the supplied
+  input roots to create both parties. A private dealer continuation can use
+  that seam with newly drawn independent gate/up ring40 roots and derive
+  the correction from the original dealer `PairPermit` as described above.
+  Use `masked_wire_reference/transport.rs::export_party` to consume each
+  fresh native party into its zeroizing role packet. The packet already
+  carries native binding, nonce, role, layout and lanes.
+  `import_party_with_material` checks length, encoding, role and context
+  but takes its nonce from the packet and delegates replay prevention to
+  its caller. Wrap it at the private role owner; do not make raw import or
+  `Party::start` the authorization boundary.
+- **Exact admission.** Pin request/position, predecessor pair and issuance,
+  ordered descriptors, certificate, native context, layout, encoding, lane
+  count and endpoint role at local schedule admission. After both `DELIVERED`
+  receipts, the issuer can mint one authenticated, role-local commitment
+  to those pins, the actual issuer-generated nonce and the exact canonical
+  correction and native packet bytes (including lengths). The fresh nonce
+  and byte commitment come from that phase-bound issuer record, not from the
+  incoming payload, and cannot overwrite local pins. Spend the one-use role
+  slot before payload validation; check exact bytes and native header nonce
+  against the accepted commitment before invoking native import. Keep
+  correction/key commitments confined to their authorized role and dealer;
+  send no masked input, or digest of it, back to the dealer. Only a staged
+  imported owner can acknowledge `IMPORTED`; require both distinct bound
+  receipts before granting successor use.
+- **Charged ownership.** Quote actual simultaneous dealer root/client,
+  correction, export scratch and serialized key storage; quote evaluator
+  receive scratch, zeroizing correction and refreshed input, decode scratch,
+  and imported key/state overlap. Reserve before draw, allocation or read
+  and retain original pair and new backing charges across each fallible
+  step. Retire bytes and owners before their leases refund; burn unused
+  material on send failure, EOF, deadline, rejection or abort. A spent
+  slot cannot be reopened by retry or reconnect. Verify destruction order
+  at refund, with success and partial import observed separately.
+
+**Combined-transcript obligations.** Review complete views for the trusted
+dealer and each single evaluator under the stated non-collusion assumption.
+Include predecessor gamma and pair messages, cross-branch mask parity,
+correction and refreshed masked input, native role key bytes (including
+seed/tape if seeded), all native rounds and outputs, and commitments and
+receipts. Show fresh roots independent across branches, lanes and issuances,
+with no recovery of old or new roots or hidden values from an evaluator's
+joint view. Check that dealer learns no evaluator words or value-dependent
+digests, and that peer or observer sees no unauthorized material. Include
+length, timing and failure leakage; cross-role swaps, cross-issuance mixing
+of correction and keys, truncation, replay/reconnect, second-send failure,
+and late loss after local import. Establish one-use burn, bounded retirement,
+and withholding of successor use and output even if one local import
+succeeded. The mock demonstrates the control barrier only.
+
+**Next proof, subject to independent review.** Review the private owner,
+exact frame/commitment layout, charge quote and combined transcript before
+authorizing real correction/key delivery. Use one generated pair of
+896-input dots and one native lane, with no trained or compiler route.
+Keep both frozen fixtures; add a separate process-separated selector using
+the existing full native encoding and one private staged correction/key
+owner per role. Verify exact refreshed-input arithmetic in a fixture oracle,
+actual nonce and byte binding before import, and two receipts before a
+single successor authorization; stop before native evaluation and output.
+Separately mutate role, correction bytes, key bytes and nonce, splice in an
+earlier authentic issuance, and lose the second receipt after both imports.
+Assert the expected importer/receipt/authorization counts, no re-entry or
+start, and destruction-before-refund with exact charge tracking. This proof
+would qualify custody and binding only; protected integration remains held.
