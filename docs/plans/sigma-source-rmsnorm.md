@@ -749,3 +749,50 @@ markers are sequential and provide no atomic cross-socket publication.
 A future successor must keep endpoint results private and place any
 externally visible success behind one publication owner that checks
 bilateral completion.
+
+**Generated native reproduction, 2026-12-11.** Frozen
+`59fca2b5163fde5e96d34c89daa1401899d21952` (`sigma/6f89fc8c-test-type`)
+is the direct child of `6f89fc8c` with only the test closure type annotation.
+The staged command used Rust 1.85.1 and one 600-second bounded offline run:
+`cargo test --locked --offline -j1 -p pllm-garble --lib generated_post_norm_pair_permit_ -- --test-threads=1`.
+All four cases passed: `binds_bilateral_owners`, `refuses_before_issue`,
+`reserves_before_scan`, and `second_terminal_send_loss` (4 passed, 1,209
+filtered, 2.79 s; cold build 44.62 s). Ordinary output is retained locally at
+`target/sigma-59fca2b5-native.log`.
+
+Sampled process-tree RSS peaked at 1,817,559,040 bytes (1.693 GiB) during
+build/link and 81,559,552 bytes (77.78 MiB) during fixtures. Available memory
+was 9.7076 GiB at preflight, 9.3359 GiB before Cargo, and 8.9948 GiB at
+the sampled minimum. Peak and final swap-used and Mach `Swapouts` deltas
+were zero. Pressure was normal at preflight and cleanup; the fixture temp
+was empty, and owned processes, the detached worktree, and Cargo scratch
+retired before slot release. This run qualifies the generated terminal
+fixture only.
+
+**First unbound successor gate.** `gate_up.rs::pair_binding` checks admitted
+gamma custody and hashes both supplied coefficient rows in order. Its
+L1 check certifies ring50 fit, but neither authenticates those rows against
+independently scheduled source pins nor certifies the narrower per-branch
+SiLU/up envelopes. `pair_terminal_oracle` then returns two zeroizing words
+per principal and retires the private `PairPermit`; it exports no
+producer-issued, consuming pair owner. `rmsnorm_down::Pin::capture` pins
+already-issued one-lane fixture roots against their supplied descriptors.
+It cannot authenticate this predecessor; `Pin::evaluate` co-locates masks
+and both evaluator inputs and is not a process-separated ingress.
+
+The smallest useful next test is one generated pair with both 896-input
+dots and an independently scheduled `[gate, up]` descriptor and coefficient
+pin for lane 0. Derive the signed Q24 bound for each branch from the admitted
+gamma interval and the exact ordered coefficients; enforce gate
+`±(48 << 24)` and up `±(128 << 24)` before any ring40 material. Consume the
+original per-principal pair owner once at that admission seam after both
+staged receipts, without publishing words, minting roots, or treating the
+two correlated linear images as independent masks. Keep the current terminal
+fixture as a separate sink. Check acceptance with exact Q24
+`[-30688, -214816]`; refuse swapped rows or descriptors, a ring50-valid but
+out-of-envelope branch, same-value replacement issuance, wrong source or
+row, and missing receipt or replay, with zero SiLU/up or down material
+issued. This can stop at admission; any refresh or material delivery needs
+its own reviewed role-local consumer. Trained execution still needs
+authenticated BF16/Q12 source pins, full 4,864-lane bindings and envelopes,
+and the trained Q24 residual/down join.
