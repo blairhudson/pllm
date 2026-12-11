@@ -1368,11 +1368,82 @@ and retire both children, scratch and leases with successful terminal resource
 handoff.
 Confirm empty scratch, unchanged swap counters and provider/party inventory,
 and normal pressure on postflight; remove disposable paths before releasing the
-exclusive window. The native command is frozen but has not been run.
+exclusive window.
 
-For a real packet, still obtain independently reviewed
-exact-revision lock/config/tokenizer/checkpoint pins, the shard extent and
-physical layout and dtypes, per-table rotary digests, native totals and peak
-bound for the exact executable, then validate the full-width metadata
-acknowledgement producer. Later consuming ingest/seal and source-derived scan
-need separate grants and validation.
+**Observed generated qualification (`691a9fb4`).** One exclusive attempt
+from clean `691a9fb413d9fdc86d54c81f63c97ba3bb6aa86e` built the locked offline
+release wheel with Rust 1.85.1 and installed it into both locked environments.
+`Verified wheel origins` appeared for `build-env` before pytest and for
+`runtime` before Cargo. The installed runtime's live `macos_host_memory()`
+sample reported 11,238,064,128 available bytes, normal pressure, and
+`macos_mach_dispatch_v2`. Log:
+`target/fusefss-691a9fb4-ack.H5e06ai3/validation.log`.
+
+The installed-wheel suite used the build interpreter with
+`-EsB -m pytest -o pythonpath= -q` and a 60-second external timeout.
+All 401 tests passed in 16.94 s. Exact file selection (last file passed
+by absolute path in the detached checkout):
+
+```text
+tests/test_authenticated_safetensors.py
+tests/test_authenticated_source_file.py
+tests/test_fss_supervised_quote.py
+tests/test_fss_qualification_plan.py
+tests/test_bounded_owned_result.py
+tests/test_benchmark_resource_policy.py
+tests/test_benchmark_timeouts.py
+crates/pllm-compiler/tests/fixtures/fss_decoder/test_exact_energy_reference.py
+```
+
+The exact `metadata::exact_energy_generated_metadata_ack` selector above
+passed (1 passed, 3,258 filtered out, 1.56 s; clean test build 1m29s).
+Success matched the bounded acknowledgement and returned aggregate
+metadata for 14 tensors and two rotary tables with `execution_admitted: false`.
+The fixture checked all ten classified refusals: config digest
+(41), rotary digest (42), packet envelope (46), manifest pin (48), native
+totals (50), FIFO (52), symlink (53), noncanonical manifest (54), orientation
+(55), and dtype (56). The wrong-earlier-gate control returned 48 and was
+rejected as evidence for 55 after clean retirement. Refusals withheld the
+reader input and result; both children retired, scratch emptied, and
+resource ownership returned to baseline.
+
+The monitored Cargo command including compilation peaked at
+4,635,443,200 bytes sampled aggregate RSS, with 10,775,805,952 minimum
+available bytes. The separate wheel build and scoped pytest peaks were
+2,638,233,600 and 275,169,280 bytes. Pressure stayed normal through
+postflight, sampled swap use and swapouts stayed at 2,294,087,680 bytes
+and 92,303,281 pages, provider/party inventory was unchanged, scratch was
+empty, disposable paths were removed, and the slot was released. These
+are generated-packet observations, including compiler processes where
+stated; they do not bound a pinned metadata child's RSS.
+
+#### Independent inputs for a later real metadata-only packet
+
+| Input | Recorded evidence and remaining work |
+| --- | --- |
+| Exact revision, file membership, and four parent digests | The reviewed `tests/fixtures/qwen25_checkpoint_files.json` records the seven canonical file rows, including the 659-byte config and tokenizer SHA-256. `fss_benchmark_audit.SNAPSHOT_PINS` already records all four parent digests for this revision. Independently reconstruct the aggregate checkpoint and SourceLock digests from the sorted recorded rows and the exact Hugging Face repo/revision/commit using `_lock_rows`' domain-separated canonical encoding. Match the committed digests before any lookup; the supervised caller still has to verify real membership and identity. For no-weight preflight, use raw config bytes from the reviewed exact-revision publisher artifact and verify their SHA-256; the reformatted test config carries geometry, not those pinned bytes. |
+| Raw shard extent and header identity | The exact-revision publisher tree recorded in `paper/TEN-METHOD-COVERAGE.md` supplies the LFS SHA-256 and **988,097,824-byte** extent, also present in the seven-file fixture. This SHA-256 identifies the shard, distinct from the aggregate checkpoint digest. The completed GKM source audit in `docs/research/gkm-checkpoint-bounds.md` records a **32,280-byte** header (excluding the 8-byte prefix) and SHA-256 `bd808652be103f0e4e29786b9aa8829e0f38607880486926c7246ee2de577a76`; the remaining 988,065,536 bytes are tensor payload. These are independent extent and header-identity expectations. |
+| Canonical physical manifest and SHA-256 | Native geometry gives the expected 290 semantic names, shapes and layouts, including `[151936, 896]` tied embedding in `rows_features`. The recorded publisher tree and header digest do not supply the full per-tensor rows. Obtain those rows from authenticated publisher header metadata or an independently reviewed inventory bound to the above header/shard; otherwise use a separate retained-descriptor attestation. Join observed names, storage shapes and dtypes with reviewed semantic layout rules (especially orientation of square matrices, which shape cannot distinguish). Neither config `torch_dtype` nor matching total bytes resolves per-tensor dtype. Freeze and review canonical manifest bytes and their SHA-256 before the attempted reader can observe the source. |
+| Rotary digests | Source-independent: the public config geometry and the checked 1+2 semantic plan determine 48 rotary IDs, `[2, 64]` windows, theta 1,000,000 and split-half pairing. The independent Python host F32 reference (`fss_source._rotary_specs` / `_rotary_frames`) can produce SHA-256 over little-endian cosine bytes followed by sine bytes for each ID without a weight read. The `e2b2f216` geometry test already compared the reference's common digest (`0d057add69453c97e0cd97aa293ecdfbdc80db10dca05913190d4ec656254bf3`) to native results. Bind the actual host ID-to-digest map to the hash-verified exact config before freezing the real manifest; the host libm encoding is not a portable exact-real specification. The generated acknowledgement fixture's theta 10,000 is not the pinned contract. |
+| Native acknowledgement totals and metadata-child bound | Source-independent given exact config, checked profile, decoder capacity and frozen build. Static limits are 64 MiB scan allocation and `2^38` work. The `df885bd0` geometry run supplies prior quote values: 3,973,580,800 bytes native backing per owner, 16,708,449 bytes ingestion peak, 46,134,985 bytes compile/prepare peak. Native backing is not raw shard extent or metadata scratch. Re-derive/review those three exact values from `preflight_source_with_capacity` in a separate no-weight preflight bound to the intended executable and exact config. Independently bound that executable's metadata-child peak (including packet read/parse, inventory, rotary and acknowledgement) and price reader/owner overlap; the generated 64 MiB child allowance and compile-inclusive RSS do not establish that bound. |
+
+**First attestation step:** reconstruct the parent lock from recorded rows
+and seek a reviewed copy of the full bounded header or inventory tied to the
+recorded header SHA-256. With header bytes, compare extent and digest and
+extract names, storage shapes and dtypes, then cross-check the independent
+semantic layouts; no checkpoint access is needed for that route. If only the
+digest is available, separately authorize one supervised, read-only,
+retained-descriptor pass against the exact lock: authenticate the complete
+file by the pre-pinned LFS SHA-256, verify the bounded prefix/header on
+that descriptor and match the recorded header digest. Retire ownership before
+releasing private metadata for review. Do not decode values or let the later
+qualification attempt set its own expected pins.
+
+The real private launcher still needs to join that reviewed packet and
+`_select_pinned_lock` to the metadata-only branch under the existing grants,
+lease and retirement checks. `supervise_generated_metadata` restricts model
+and shard size; the qualified Rust child's preflight accepts only the
+generated config. Add the exact-config native acknowledgement path and keep
+the generated refusal checks. Later consuming ingest/seal and source-derived
+compile/scan need separate grants and validation; this evidence establishes
+neither full-width metadata admission nor end-to-end resource fit.
