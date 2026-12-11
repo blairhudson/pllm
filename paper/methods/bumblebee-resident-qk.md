@@ -81,7 +81,37 @@ Ordinary output is retained locally at
 samples. This pass covers one trained layer-0 score join. Trained softmax,
 context, and full generation remain unqualified.
 
-## First attention gate
+## Generated five-row decode context: one-shot PASS
+
+Source `7c1c766bbffb10cdec2e2b3133aa9d16a27c81a3` and launcher SHA-256
+`5afe3eb0cf97a8bb342b5494ba8287a8e5a4744d3857fffee3668a764849bfb9`
+passed all three selectors in 157.00 s using the
+[generated score prerequisite](../../target/bumblebee-resident-qk-packet/run.0rzxLv1E/native.xml).
+BFV projections and centered lifts ran natively. Exact MPC for floors,
+causal softmax, and weighted resident V used two local reference roles.
+
+| Generated case | Result |
+| --- | --- |
+| Dense refusal | Public logit bound refused before material issuance; no opening. |
+| Sparse late-floor fault | Both roles retained five byte-identical K/V rows. After 494 multiplication rounds per role, the unused final floor and carries were canceled; peers and material retired with no opening, staged file, or published context. |
+| Sparse success | After 513 multiplication rounds per role and retirement, only terminal context opened. All 896 signed codes matched the independent integer oracle. Against independent FP64 exp-softmax, NRMSE was 0.00380010 (limit 0.01); maximum error/reference RMS was 0.00380613 (limit 0.05). |
+
+Each sparse arm recorded 40 K/V and 16 Q positive BFV noise budgets,
+38,563,680 framed BFV bytes, and 8,704 spent and retired lift pairs
+(15,937,024 inner lift bytes). Launch availability was 11,089,248,256 B
+against the 3,398,187,968 B floor. Across sparse arms the lowest sampled
+availability was 8,639,545,344 B (2 GiB ongoing floor); peak sampled
+aggregate RSS was 261,472,256 B (8 GiB cap, 50 ms sampling). Pressure
+was normal and neither swap-used nor Mach Swapouts grew through the
+post-exit check. No owned native process or binding staging remained.
+
+Ordinary local outputs: [run log](../../target/bumblebee-native-context-packet/run.c8KXyLzC/native.log),
+[three-case JUnit](../../target/bumblebee-native-context-packet/run.c8KXyLzC/native.xml),
+and [sole success JSON](../../target/bumblebee-native-context-packet/run.c8KXyLzC/pytest/test_live_generated_resident_c1/bumblebee-context.json).
+This pass covers one generated decode position. Trained context and full
+generation remain unqualified.
+
+## First trained attention gate
 
 Replace the terminal score opening with a protected conversion at decode
 position 4. For signed score code `c`, the real logit is
