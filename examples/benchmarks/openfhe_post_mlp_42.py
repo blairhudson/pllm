@@ -180,7 +180,7 @@ def resource_quote(data, plan, schedule):
     }
 
 
-def verify(output, expected):
+def verify(output, expected, *, fixture_payload=None):
     actual = np.frombuffer(output, dtype="<f8").reshape(expected.shape)
     if not np.isfinite(actual).all():
         raise ValueError("nonfinite post-MLP output")
@@ -189,10 +189,20 @@ def verify(output, expected):
     relative = np.linalg.norm(difference[:, :, :ROWS], axis=1) / np.linalg.norm(rms_expected[:, :, :ROWS], axis=1)
     padding = np.max(np.abs(difference[:, :, ROWS:]), axis=(1, 2))
     mlp = np.max(np.abs(actual[:, 1] - expected[:, 1]), axis=1)
-    if np.any(relative > RELATIVE_TARGET) or np.any(padding > RELATIVE_TARGET):
-        raise ValueError(f"encrypted RMS exceeds output bounds: relative={relative.tolist()}, padding={padding.tolist()}")
-    if np.any(mlp > CONTEXT_CKKS_ATOL):
-        raise ValueError(f"encrypted MLP exceeds output bound: {mlp.tolist()}")
+    rms_failed = np.any(relative > RELATIVE_TARGET) or np.any(padding > RELATIVE_TARGET)
+    if rms_failed or np.any(mlp > CONTEXT_CKKS_ATOL):
+        stage = "RMS" if rms_failed else "MLP"
+        detail = (f"relative={relative.tolist()}, padding_max={padding.tolist()}, "
+                  f"mlp_max={mlp.tolist()}")
+        if fixture_payload is not None:
+            from examples.benchmarks.openfhe_post_mlp_clear_replay import replay, row_components
+
+            clear = replay(*fixture_payload)
+            parallel, orthogonal = row_components(rms_actual, clear)
+            padding_rms = np.sqrt(np.mean(difference[:, :, ROWS:]**2, axis=(1, 2)))
+            detail += (f", generated_clear_signed_parallel={parallel.tolist()}, "
+                       f"generated_clear_orthogonal_l2={orthogonal.tolist()}, padding_rms={padding_rms.tolist()}")
+        raise ValueError(f"encrypted {stage} exceeds output bounds: {detail}")
     return {
         "checked_terminal_slots": actual.size,
         "rms_relative_l2_per_row": relative.tolist(),
@@ -220,7 +230,7 @@ def live(probe):
             "fixture_sha256": hashlib.sha256(data).hexdigest(),
             "rms_target": RELATIVE_TARGET, "mlp_target": CONTEXT_CKKS_ATOL,
             "elapsed_seconds": perf_counter() - start,
-            **verify(output, expected),
+            **verify(output, expected, fixture_payload=(data, plan)),
         }
 
     return supervise_ckks_control(measure, quote, stage_report=_encode_report)

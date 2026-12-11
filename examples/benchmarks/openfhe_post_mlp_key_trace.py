@@ -39,6 +39,7 @@ from itertools import groupby
 import numpy as np
 
 from examples.benchmarks.openfhe_post_mlp_42 import ROTATIONS, SLOTS, STRIDE, WIDTH, fixture
+from examples.benchmarks.openfhe_packed_schedule import packed_records
 
 
 RING = 131072
@@ -49,14 +50,8 @@ PLAN_SHA = "b3ef1df2044a05d10a8cd7fba8abbbcb38026d20ccb1e2eaab94aa394e67edbb"
 
 def packed_keys(plan, offset, count):
     """Identify every keyed call by packed record and physical substep."""
-    if struct.unpack_from("<H", plan, offset) != (count,):
-        raise ValueError("packed record count differs")
-    offset += 2
-    payload = {0: 0, 1: 0, 2: 8, 3: 8 * SLOTS, 4: 0, 5: 0, 6: 8 * SLOTS}
     calls = []
-    for record in range(count):
-        op, _, rhs = struct.unpack_from("<HHH", plan, offset)
-        offset += 6 + payload[op]
+    for record, (op, _, rhs, _, offset) in enumerate(packed_records(plan, offset, count, SLOTS)):
         if op == 1:
             calls.append((record, 0, 0))
         elif op == 5:

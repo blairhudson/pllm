@@ -501,3 +501,20 @@ supervisor samples independently and reports whole-run aggregate extrema.
 There are no transition-aligned aggregate peaks, separate read/hash/decode
 timings, physical I/O counts, or instantaneous peak guarantees. Spool-write
 time is not import time. A failed transition may have no completion marker.
+
+### Generated 42-bit RMS precision discriminator
+
+`python -m examples.benchmarks.openfhe_post_mlp_clear_replay` replays the two
+114-record RMS plans from the hash-pinned `044f1d80` fixture in binary64.
+Across all eight active rows, relative L2 error against the same-input ideal
+oracle was `3.665e-9` to `1.875e-8`; the component orthogonal to the ideal
+row was below `8e-17`. Both phase padding maxima were exactly zero.
+Clear plan arithmetic does not reproduce the encrypted failure or identify
+its stage. The native positive remains failed; no trained claim follows.
+
+For this generated input only, a finite terminal precision rejection includes
+signed parallel and orthogonal relative RMS-row errors versus clear replay,
+padding RMS and maximum absolute error, and the all-slot MLP maximum absolute
+error for each phase. These exception metrics use existing decoded outputs.
+They require no extra encrypted operation or decryption and do not change
+admission, deadlines, thresholds, or the final stdout publication barrier.
