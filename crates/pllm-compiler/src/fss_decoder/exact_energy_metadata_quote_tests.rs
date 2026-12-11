@@ -25,7 +25,7 @@ fn preflight(config: &[u8]) -> Result<SourcePreflight, &'static str> {
         .map_err(|_| "config")
 }
 
-fn totals(admitted: &SourcePreflight) -> BTreeMap<&'static str, u64> {
+pub(super) fn totals(admitted: &SourcePreflight) -> BTreeMap<&'static str, u64> {
     let phase = admitted.phase_admission;
     BTreeMap::from([
         ("source_disk_bytes", admitted.source_disk_bytes),
@@ -113,6 +113,7 @@ fn acknowledgement(
     config_pin: &str,
     manifest_pin: &str,
     expected: &str,
+    pinned: bool,
 ) -> Result<Vec<u8>, &'static str> {
     let prefix = raw.get(..CONFIG_PREFIX).ok_or("packet envelope")?;
     let length = u32::from_le_bytes(prefix.try_into().map_err(|_| "packet envelope")?) as usize;
@@ -139,8 +140,29 @@ fn acknowledgement(
     }) {
         return Err("invalid manifest field pin");
     }
-    let admitted = preflight(config)?;
-    manifest_value.validate(&admitted, false)?;
+    let admitted = if pinned {
+        let admitted = preflight_source_with_capacity(
+            config,
+            1,
+            2,
+            DENSE_ROPE_CHECKED_NUMERIC,
+            Capacity::Decoder,
+        )
+        .map_err(|_| "config")?;
+        if (
+            admitted.width,
+            admitted.vocabulary,
+            admitted.maximum_sequence,
+        ) != (896, 151936, 2)
+            || admitted.source_shapes.len() != 290
+        {
+            return Err("config");
+        }
+        admitted
+    } else {
+        preflight(config)?
+    };
+    manifest_value.validate(&admitted, pinned)?;
     let totals = totals(&admitted);
     if serde_json::to_string(&totals).map_err(|_| "encode")? != expected {
         return Err("totals");
@@ -169,10 +191,11 @@ fn acknowledgement(
 }
 
 #[test]
-#[ignore = "private generated metadata child; launched only by its supervisor test"]
+#[ignore = "private metadata child; launched only by its owned supervisor"]
 fn generated_metadata_child() {
     let arg = |name: &str| std::env::var(format!("{ARG_PREFIX}{name}")).unwrap();
-    assert_eq!(arg("METADATA_ONLY"), "1");
+    let mode = arg("METADATA_ONLY");
+    assert!(matches!(mode.as_str(), "1" | "pinned"));
     let budget = arg("SECONDS").parse::<f64>().unwrap();
     assert!(budget > 0. && budget <= 600.);
     let deadline = Instant::now() + Duration::from_secs_f64(budget);
@@ -198,6 +221,7 @@ fn generated_metadata_child() {
             &arg("CONFIG_DIGEST"),
             &arg("PHYSICAL_MANIFEST"),
             &arg("METADATA_TOTALS"),
+            mode == "pinned",
         )
     })();
     assert_eq!(fds(), before);

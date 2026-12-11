@@ -179,6 +179,40 @@ def test_pinned_geometry_refuses_substitution(contract, substitution, reason):
         _bind(manifest, native, pins, digest=digest, rss=rss)
 
 
+def test_reviewed_full_width_manifest_rejects_storage_dtype_substitution(contract):
+    from run_pinned_quote import MANIFEST, _bind as bind_pinned
+
+    generated, *_ = contract
+    rows = tuple((name, tuple(shape), dtype)
+                 for name, (shape, _, dtype) in sorted(generated["tensors"].items()))
+    metadata, plan = bind_pinned(rows)
+    assert (metadata.manifest_pin, metadata.rotary_count, len(metadata.inventory)) == (
+        MANIFEST, 48, 290)
+    assert plan.spool.disk_bytes == 988_324_688
+    assert metadata.native_totals == plan.native_totals
+    name, shape, _ = rows[0]
+    with pytest.raises(ValueError, match="attested shape/dtype"):
+        bind_pinned(((name, shape, "F16"), *rows[1:]))
+
+
+def test_full_width_scalar_prices_whole_request_tape_and_guard(contract, tmp_path, monkeypatch):
+    from run_pinned_quote import TOTALS, _compare
+
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=14_068_226_048))
+    receipt = {
+        "records_per_holder": 17, "largest_packet_bytes": 100,
+        "cumulative_packet_bytes_per_holder": 1_200, "guard_disk_bytes_per_holder": 33 * 64,
+        "work": 200, "frame_bytes": 1_200, "material_bytes": 1_200, "public_copy_bytes": 0,
+        "scan_peak_bytes": 1024, "source_disk_bytes": TOTALS["source_disk_bytes"],
+    }
+    report = _compare(receipt, tmp_path)
+    assert report["tape_per_holder_bytes"] == 1_200 + 17 * 40
+    assert report["request_disk_with_reserve_bytes"] == 14_068_226_048 + 2 * (1_880 + 2_112)
+    assert not report["request_disk_fits_observed_free"]
+    with pytest.raises(ValueError, match="original budget"):
+        _compare(receipt | {"guard_disk_bytes_per_holder": 33 * 32}, tmp_path)
+
+
 def test_funded_exact_lock_withholds_reader_input_on_native_refusal(contract, tmp_path, monkeypatch):
     import supervised_quote as join
 
@@ -243,6 +277,7 @@ while not packet.exists() or not Path(watching).exists():
     time.sleep(.01)
 assert not packet.with_name("reader.json").exists()
 assert os.environ["PLLM_FSS_QUOTE_PHYSICAL_MANIFEST"] == pin
+assert os.environ["PLLM_FSS_QUOTE_METADATA_TOTALS"]
 sys.exit(48)
 """
     with pytest.raises(RuntimeError, match="native qualification preflight refused"):

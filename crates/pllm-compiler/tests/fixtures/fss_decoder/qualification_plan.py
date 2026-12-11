@@ -75,6 +75,7 @@ class QualificationPlan:
     backing_bytes: int
     memory_bytes: int
     disk_bytes: int
+    native_totals: tuple
 
     def verify_selection(self, selection):
         verify_lock_selection(selection, dict(self.pins), self.shard_bytes)
@@ -140,6 +141,11 @@ class QualificationPlan:
             if digest_host.hexdigest() != expected[name]:
                 raise ValueError("qualification host rotary coefficients differ")
 
+        return cls._fund(manifest, digest, pins, spool, shard_bytes, reader, native,
+                         aggregate_rss_bytes)
+
+    @classmethod
+    def _fund(cls, manifest, digest, pins, spool, shard_bytes, reader, native, aggregate_rss_bytes):
         def count(name, maximum):
             value = native.get(name)
             if type(value) is not int or not 0 < value <= maximum:
@@ -164,7 +170,8 @@ class QualificationPlan:
         return cls(manifest, digest, tuple(sorted(pins.items())), spool, shard_bytes,
                    reader.hash_input_bytes, reader.seal_requested_bytes + reader.range_leaf_bytes,
                    reader.bridge_payload_peak_bytes, backing, memory,
-                   spool.disk_bytes + backing + CONTROL_BYTES)
+                   spool.disk_bytes + backing + CONTROL_BYTES,
+                   tuple(sorted((key, native[key]) for key in NATIVE_TOTALS)))
 
     def reader_inventory(self):
         return {name: (shape, dtype) for name, shape, dtype, *_ in self.spool.inventory}

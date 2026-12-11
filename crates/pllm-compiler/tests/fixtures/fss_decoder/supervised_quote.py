@@ -15,6 +15,7 @@ from pathlib import Path
 from pllm.deployment.resources import (
     reserve_cleanup_slot, reserve_incremental_disk, reserve_incremental_memory,
 )
+from pllm.runtime import source_io
 from pllm.runtime._authenticated_safetensors import _append_sealed_shard, _verify_shard_metadata
 from pllm.runtime._authenticated_source_file import _SelectedFile
 from pllm.runtime._fss_qualification_lock import _select_lock, _select_pinned_lock
@@ -39,9 +40,10 @@ STREAM_CONTROL_BYTES = 64 << 10  # Control files, 32-byte digest and filesystem 
 RESERVE_BYTES = 2 << 30
 PROFILE = "fusefss.generated-exact-energy-ring50-q12.v1"
 LAYOUT = [1, 2, 2, 3]
-SCHEMA = "pllm.fss.source-qualification-quote.v1"
+SCHEMA = "pllm.fss.source-qualification-quote.v2"
 DIGESTS = ("source", "plan", "input_digest")
-COUNTS = ("work", "source_disk_bytes", "source_reservation_bytes", "ingestion_peak_bytes",
+COUNTS = ("work", "material_bytes", "frame_bytes", "public_copy_bytes",
+          "source_disk_bytes", "source_reservation_bytes", "ingestion_peak_bytes",
           "compile_prepare_peak_bytes", "records_per_holder", "frames_per_holder",
           "largest_packet_bytes", "cumulative_packet_bytes_per_holder",
           "guard_disk_bytes_per_holder", "scan_peak_bytes", "native_batch_bytes",
@@ -79,7 +81,8 @@ def _read_shard(path, deadline, output, *, streaming=False, pinned=False, metada
         if funding:
             raise ValueError("unexpected metadata reader controls")
         inventory = {name: (tuple(shape), dtype) for name, (shape, dtype) in shapes.items()}
-        _verify_shard_metadata(shard, row, inventory, file_limit=METADATA_FIXTURE_SHARD_BYTES,
+        file_limit = (source_io._DECODER_SOURCE_BYTES if pinned else METADATA_FIXTURE_SHARD_BYTES)
+        _verify_shard_metadata(shard, row, inventory, file_limit=file_limit,
                                header_limit=HEADER_BYTES,
                                cancelled=lambda: time.monotonic() >= deadline)
         return
@@ -178,7 +181,7 @@ def _supervise_pinned(model, plan, *, reader, quote, directory, timeout, cancell
         lambda check: _select_pinned_lock(model, cancelled=check),
         dict(plan.pins), plan.reader_inventory(), reader=reader, quote=quote, directory=directory,
         timeout=timeout, snapshot=None, cancelled=cancelled, stream_backing=plan.backing_bytes,
-        plan=plan,
+        plan=plan, pinned_totals=plan.native_totals,
     )
 
 
@@ -189,20 +192,49 @@ def supervise_generated_metadata(root, model, contract, *, lock_grant, metadata_
     if (model.source != "fixture/generated" or model.local_files_only is not True
             or contract.shard_bytes > METADATA_FIXTURE_SHARD_BYTES):
         raise ValueError("generated metadata fixture source required")
-    LOCK_PRICE.require(lock_grant)
-    contract.price.require(metadata_grant)
     pins = dict(contract.pins)
-    inventory = {name: (shape, dtype) for name, shape, dtype, *_ in contract.inventory}
-    return _supervise(
+    return _supervise_metadata(
         lambda check: _select_lock(root, model, pins, source_limit=METADATA_FIXTURE_SHARD_BYTES,
                                    cancelled=check),
-        pins, inventory, reader=reader, quote=quote, directory=directory, timeout=timeout,
-        snapshot=snapshot, cancelled=cancelled, stream_backing=None, metadata_contract=contract,
+        contract, lock_grant=lock_grant, metadata_grant=metadata_grant, reader=reader,
+        quote=quote, directory=directory, timeout=timeout, snapshot=snapshot, cancelled=cancelled,
+    )
+
+
+def supervise_pinned_metadata(contract, *, lock_grant, metadata_grant, reader, quote,
+                              directory, timeout, cancelled=lambda: False):
+    """Private metadata-only verification of a separately reviewed physical manifest."""
+    from pllm.configuration import Model
+    from pllm.runtime.fss_benchmark_audit import MODEL, REVISION, SNAPSHOT_PINS
+
+    from attest_publisher_header import PINNED_HEADER
+
+    if (dict(contract.pins) != SNAPSHOT_PINS or contract.shard_bytes != PINNED_HEADER.shard_bytes
+            or len(contract.inventory) != PINNED_HEADER.tensor_count or contract.rotary_count != 48):
+        raise ValueError("qualification metadata differs from pinned source envelope")
+    model = Model.hf(MODEL, revision=REVISION, local_files_only=True)
+    return _supervise_metadata(
+        lambda check: _select_pinned_lock(model, cancelled=check),
+        contract, lock_grant=lock_grant, metadata_grant=metadata_grant, reader=reader,
+        quote=quote, directory=directory, timeout=timeout, cancelled=cancelled, pinned=True,
+    )
+
+
+def _supervise_metadata(select, contract, *, lock_grant, metadata_grant, reader, quote,
+                        directory, timeout, cancelled, snapshot=None, pinned=False):
+    LOCK_PRICE.require(lock_grant)
+    contract.price.require(metadata_grant)
+    inventory = {name: (shape, dtype) for name, shape, dtype, *_ in contract.inventory}
+    return _supervise(
+        select, dict(contract.pins), inventory, reader=reader, quote=quote, directory=directory,
+        timeout=timeout, snapshot=snapshot, cancelled=cancelled, stream_backing=None,
+        metadata_contract=contract, pinned_metadata=pinned,
     )
 
 
 def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, snapshot, cancelled,
-               stream_backing, plan=None, metadata_contract=None):
+               stream_backing, plan=None, metadata_contract=None, pinned_metadata=False,
+               pinned_totals=None):
     if type(timeout) not in (float, int) or not 0 < timeout <= 600:
         raise ValueError("generated quote requires finite deadline at most 600s")
     policy = estimated_continuation_resource_policy()
@@ -252,15 +284,20 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
         if not slot.closed:
             raise RuntimeError("generated cleanup slot retirement unconfirmed")
 
-    def finish(selection):
+    def finish(selection, *, report=False):
         running()
         selection.recheck()
         drain()
+        diagnostics = scope.freeze_diagnostics() if report else {}
         entry.run(entry.records["result"].bind(lambda: None))
         running()
         scope.finish()
         running()
         scope._success_handoff()
+        return {key: diagnostics[key] for key in (
+            "sampled_peak_aggregate_rss_bytes", "minimum_available_bytes",
+            "maximum_swap_used_growth_bytes", "maximum_swapout_growth_bytes",
+        )} if report else {}
 
     try:
         scope.start()
@@ -280,12 +317,15 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
         reader_input = scratch / "reader.json"
         reader_output = scratch / "reader.frames"
         streaming = stream_backing is not None
-        reader_mode = (["--metadata-only"] if metadata_contract is not None
+        reader_mode = (["--pinned-metadata"] if pinned_metadata
+                       else ["--metadata-only"] if metadata_contract is not None
                        else ["--pinned-stream"] if plan else ["--streaming"] if streaming else [])
         env["PLLM_FSS_QUOTE_STREAM"] = "1" if streaming else "0"
         env["PLLM_FSS_QUOTE_PHYSICAL_MANIFEST"] = "" if plan is None else plan.manifest_digest
+        if pinned_totals is not None:
+            env["PLLM_FSS_QUOTE_METADATA_TOTALS"] = canonical(dict(pinned_totals)).decode("ascii")
         if metadata_contract is not None:
-            env["PLLM_FSS_QUOTE_METADATA_ONLY"] = "1"
+            env["PLLM_FSS_QUOTE_METADATA_ONLY"] = "pinned" if pinned_metadata else "1"
             env["PLLM_FSS_QUOTE_PHYSICAL_MANIFEST"] = metadata_contract.manifest_pin
             env["PLLM_FSS_QUOTE_METADATA_TOTALS"] = canonical(
                 dict(metadata_contract.native_totals)).decode("ascii")
@@ -339,13 +379,14 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
             raw = scope.collect_bounded_result(quote_child, timeout=scope.remaining(deadline))
             if raw != metadata_contract.acknowledgement:
                 raise ValueError("qualification metadata terminal differs")
-            finish(selection)
+            observed = finish(selection, report=pinned_metadata)
             return {
                 "execution_admitted": False, "tensors": len(inventory),
                 "rotary_tables": metadata_contract.rotary_count,
                 **dict(metadata_contract.native_totals),
                 **asdict(metadata_contract.price),
                 **{f"lock_{key}": value for key, value in asdict(LOCK_PRICE).items()},
+                **observed,
             }
         if plan is not None:
             plan.verify_selection(selection)
@@ -415,7 +456,7 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
             if (result["work"] > WORK_LIMIT or result["source_disk_bytes"] != plan.backing_bytes
                     or result["scan_peak_bytes"] > plan.memory_bytes):
                 raise ValueError("qualification scalar exceeds funded plan")
-        finish(selection)
+        result.update(finish(selection, report=plan is not None))
         return result
     except BaseException as error:
         try:
@@ -440,10 +481,12 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
 
 if __name__ == "__main__":
     path, output, end, *mode = sys.argv[1:]
-    if mode not in ([], ["--streaming"], ["--pinned-stream"], ["--metadata-only"]):
+    if mode not in ([], ["--streaming"], ["--pinned-stream"], ["--metadata-only"],
+                    ["--pinned-metadata"]):
         raise ValueError("invalid generated reader mode")
-    if mode == ["--metadata-only"]:
-        _read_shard(Path(path), float(end), None, metadata_only=True)
+    if mode in (["--metadata-only"], ["--pinned-metadata"]):
+        _read_shard(Path(path), float(end), None, metadata_only=True,
+                    pinned=mode == ["--pinned-metadata"])
     else:
         _await_input(Path(path), float(end))
 

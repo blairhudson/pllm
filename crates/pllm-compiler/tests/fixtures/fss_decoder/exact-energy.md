@@ -1566,13 +1566,78 @@ Post-commit diagnostics are best effort; a broken stderr cannot replace exit
 74 or 75. Keep `storage.json` intact on either exit. An unexpected process
 status does not establish whether publication completed. Do not retry, report
 or commit the rows. Confirm scratch emptiness before accepting a clean result.
-This pass does not establish a full-width executable quote.
 
-The real private launcher still needs to join that reviewed packet and
-`_select_pinned_lock` to the metadata-only branch under the existing grants,
-lease and retirement checks. `supervise_generated_metadata` restricts model
-and shard size; the qualified Rust child's preflight accepts only the
-generated config. Add the exact-config native acknowledgement path and keep
-the generated refusal checks. Later consuming ingest/seal and source-derived
-compile/scan need separate grants and validation; this evidence establishes
-neither full-width metadata admission nor end-to-end resource fit.
+##### Authenticated inventory and full-width quote slot
+
+The isolated offline CPU-only header run at `281e4180` passed in 2.11 s.
+Same-source wheel SHA-256:
+`89e675b6bdb28605efdd5c53555f08a713346f532065a2b15dac3a4772e03046`.
+The four parent pins, publisher shard SHA-256, 32,280-byte header SHA-256 and
+290-row count matched. Pressure was normal before and after, swap and swapouts
+did not increase, and the reader, scratch and disposable build retired.
+
+`run_pinned_quote.py` consumes the existing private reviewer output in memory.
+The independently constructed Qwen2 tensor contract agrees with all 290
+authenticated shapes and dtypes; it fixes oriented projections as `[out, in]`,
+including square Q/O. The frozen layout digest also matches the earlier
+checkpoint-free Rust geometry fixture. Two positions, split-half width 64 and
+theta 1,000,000 produce the independently pinned coefficient digest, bound to
+48 reviewed graph labels. The canonical manifest matches the independently
+derived manifest pin. Native totals below remain **expected** from `df885bd0`
+until the new executable agrees; the historical attestation cannot establish
+the exact-config native totals or the native child peak.
+
+| Charge | Expected before the new slot |
+| --- | ---: |
+| Metadata hash / positioned request bytes / positioned calls | 1,984,715,328 / 996,617,505 / 15,209 |
+| Metadata aggregate memory / scratch excluding reserve | 386,924,544 / 1,048,576 bytes |
+| Scalar aggregate memory / scratch excluding reserve | 336,592,896 / 4,962,954,064 bytes |
+| Scalar backing per owner / raw spool | 3,973,580,800 / 988,324,688 bytes |
+| Three request source owners / with 2 GiB reserve | 11,920,742,400 / 14,068,226,048 bytes |
+| Request disk cap envelope including max tapes and replay guards | 87,216,887,808 bytes |
+
+The metadata memory charge budgets an estimated 96 MiB for the child, covering
+the 64 MiB native phase ceiling plus 32 MiB for executable/runtime and packet,
+parse and acknowledgement owners. It is a planned charge, not measured RSS.
+The pinned launcher reports the scope's sampled aggregate and swap extrema
+separately; those are not a lifetime peak bound for either child.
+The scalar gate repeats exact native totals before publishing reader readiness.
+A complete receipt is compared to original work, material, frame, public-copy
+and 64 MiB live-scan limits. Tape and guard use full-request records and maxima:
+external-AAD tape pricing and whole-request indexed rounding. Actual full-width
+tape, replay and disk fit are unobserved. Quote resources belong to the
+qualification-only generated exact-energy program (`execution_admitted=false`).
+The ordinary checked-energy profile
+`fusefss.dense-rope-checked-energy-ring50-q12.v1` needs its own plan and binding.
+
+Next exclusive slot: use a frozen clean checkout, an exact installed
+same-source release wheel and its digest, and a test executable from an ordinary
+locked single-job Cargo build of the same source. First run the checkpoint-free
+geometry command and verify the installed wheel:
+
+```sh
+RUST_MIN_STACK=8388608 cargo +1.85.1 test --offline --locked -j 1 \
+  -p pllm-compiler --lib exact_energy_pinned_geometry_metadata_only -- --nocapture
+"$RUNTIME/bin/python" -IB "$F/run_publisher_header.py" \
+  --verify "$RUNTIME" "$WHEEL" "$WHEEL_SHA256"
+HF_HUB_OFFLINE=1 "$RUNTIME/bin/python" -IB "$F/run_pinned_quote.py" \
+  --metadata "$RUNTIME" "$WHEEL" "$WHEEL_SHA256" \
+  "$REVIEW/storage.json" "$SCRATCH" "$TEST_EXE" "$TEST_EXE_SHA256"
+```
+
+`F` is the frozen checkout's `crates/pllm-compiler/tests/fixtures/fss_decoder`;
+`SCRATCH` is an empty mode-0700 directory on the admitted device. Bind the test
+executable from the same Cargo invocation and capture its digest. Use ordinary
+offline uv/Maturin with one job and a disposable target, then recheck disk,
+pressure, available memory, aggregate RSS and swapouts before the metadata
+command. That command reauthenticates the shard without decoding or copying
+tensor payloads. Its bounded native and reader handoffs are private and retired
+by the existing admission scope; no new reviewer output is published.
+The separate `--scalar` command needs review of metadata success and its own
+real-source authorization.
+
+PUMA still needs the sealed proof-free leaf wired through compact RMS/rotary
+caller query and control accounting. Its current universal validation quote
+charges 806,701,248 visits per call versus 1,198,272 previously. A measured
+whole-request debit including those callers under the original SOURCE cap
+remains the feasibility gap; isolated leaf/control passes do not close it.

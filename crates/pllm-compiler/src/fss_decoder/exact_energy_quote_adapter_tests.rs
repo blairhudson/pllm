@@ -60,6 +60,9 @@ struct Receipt {
     input_digest: [u8; 32],
     layout: (usize, usize, usize, usize),
     work: usize,
+    material_bytes: usize,
+    frame_bytes: usize,
+    public_copy_bytes: usize,
     source_disk_bytes: u64,
     source_reservation_bytes: usize,
     ingestion_peak_bytes: usize,
@@ -101,7 +104,7 @@ fn quote_only(
     serde_json::to_writer(
         &mut writer,
         &Receipt {
-            schema: "pllm.fss.source-qualification-quote.v1",
+            schema: "pllm.fss.source-qualification-quote.v2",
             execution_admitted: false,
             profile: price.binding.profile,
             source: price.binding.source,
@@ -109,6 +112,9 @@ fn quote_only(
             input_digest: price.input_digest,
             layout: price.binding.layout,
             work: price.resources.work,
+            material_bytes: price.resources.material_bytes,
+            frame_bytes: price.resources.frame_bytes,
+            public_copy_bytes: price.resources.public_copy_bytes,
             source_disk_bytes: price.source_disk_bytes,
             source_reservation_bytes: price.source_reservation_bytes,
             ingestion_peak_bytes: price.phases.ingestion_peak_bound,

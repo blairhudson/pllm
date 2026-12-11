@@ -132,6 +132,13 @@ fn receive_quote(
     // Fund native phases plus a conservative allowance for the Python owners
     // and all staged packet/control bytes, through final backing retirement.
     let stream = if let Some(expected) = manifest_digest {
+        let expected_totals =
+            std::env::var(format!("{ARG_PREFIX}METADATA_TOTALS")).map_err(|_| "pinned totals")?;
+        if serde_json::to_string(&metadata::totals(admitted)).map_err(|_| "pinned totals")?
+            != expected_totals
+        {
+            return Err("pinned totals");
+        }
         let mut raw = vec![0; info.len() as usize - CONFIG_PREFIX - length];
         packet.read_exact(&mut raw).map_err(|_| "stream envelope")?;
         if raw.is_empty() || packet.read(&mut [0]).map_err(|_| "stream envelope")? != 0 {
@@ -264,6 +271,7 @@ fn generated_quote_child() {
                 "stream frame" => 47,
                 "stream manifest pin" | "stream inventory" | "native config binding" => 48,
                 "funding" => 49,
+                "pinned totals" => 50,
                 _ => panic!("unexpected generated quote refusal: {reason}"),
             });
         }
@@ -317,6 +325,16 @@ fn exact_energy_pinned_geometry_metadata_only() {
     let admitted = builder.admitted().unwrap();
     assert_eq!(admitted.source_shapes.len(), 290);
     assert_eq!(admitted.rotary_shapes.len(), 48);
+    assert_eq!(
+        metadata::totals(admitted),
+        std::collections::BTreeMap::from([
+            ("source_disk_bytes", 3_973_580_800),
+            ("ingestion_peak_bound", 16_708_449),
+            ("compile_prepare_peak_bound", 46_134_985),
+            ("scan_allocation_cap", 64 << 20),
+            ("work_limit", 1 << 38),
+        ])
+    );
     assert_eq!(
         admitted.source_shapes["model.embed_tokens.weight"],
         [151936, 896]
