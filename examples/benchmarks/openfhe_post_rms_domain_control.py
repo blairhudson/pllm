@@ -24,7 +24,7 @@ def _parameters(domain):
     return ((lower + upper) / 2)**2, (upper - lower) / (upper + lower)
 
 
-def chebyshev_seed(domain):
+def chebyshev_seed(domain, *, tail_target=RELATIVE_TARGET / 2):
     """Return ascending Chebyshev weights with spare approximation allowance."""
     center, ratio = _parameters(domain)
     k, beta, power = 1, 0.5, ratio
@@ -33,7 +33,7 @@ def chebyshev_seed(domain):
     # truncation degree, beta[j+k] <= beta[k], so the sum of both
     # signed-frequency tails, times sqrt(maximum energy), has this bound.
     tail = 4 * beta * power / math.sqrt(1 - ratio**2)
-    while tail > RELATIVE_TARGET / 2:
+    while tail > tail_target:
         k += 1
         beta *= (2 * k - 1) / (2 * k)
         power *= ratio

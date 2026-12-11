@@ -1245,6 +1245,55 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
     "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_rms_domain_control
   ```
 
+  **Replacement control after the repeated-token refusal.** The retained
+  all-vocabulary scan places the smallest and largest ideal energies near
+  `0.008201011865` and `0.153432303384`. Both are below `5/32`. An assumed
+  upstream residual L2 allowance of `1e-3` inflates the necessary control
+  envelope to approximately `[0.00795090, 0.15454129]`; use
+  `[1/128, 5/32]` for generated samples. This allowance is a stress
+  assumption. It does not certify an encrypted input error or the range
+  of mixed-token prefixes. The prior public box, with the same allowance,
+  still reaches the epsilon floor and has upper bound about `0.707591`.
+
+  | Generated arm | Sampled inverse relative error | Post ops / 128 | Post input → output → terminal towers |
+  |---|---:|---:|---:|
+  | Balanced degree 35, 43-bit, repeated control | `1.87e-8` | 198 | 19 → 8 → 0 |
+  | Blocked degree 35, 43-bit, repeated control | `1.87e-8` | 114 | 19 → 9 → 1 |
+  | Blocked degree 35, 42-bit, repeated control | `1.87e-8` | 114 | 20 → 10 → 2 |
+  | Degree 18 + one Newton step, 42-bit | `5.18e-9` | 84 | 20 → 8 → 0 |
+  | Degree 10 + two Newton steps, 42-bit | `2.50e-10` | 70 | 20 → 6; exhausts before terminal |
+  | Blocked degree 440, 42-bit, broad control | `2.48e-8` | 933 | 20 → 7; exhausts before terminal |
+
+  The repeated-domain blocked polynomial has a `3.75e-8` ideal
+  relative bound before coefficient rounding (`4.24e-7` normalized L2
+  per unit max gamma against the same-input ideal). In contrast, the
+  assumed upstream allowance alone gives a conservative normalized L2
+  bound of `0.180` per unit max gamma. Neither result establishes terminal
+  CKKS accuracy. The 42-bit blocked post schedule peaks at 193 live
+  towers (limit 195), needs no new keys, and quotes 6.96 GiB aggregate
+  peak, 8.59 GiB launch headroom and 2.60 GiB coefficient spool under the
+  existing owner assumptions. It cannot run in the current 43-bit
+  composed probe. The Q54 upstream quotes also exceed the existing
+  input RMS (685 vs 671) and attention (442 vs 430) live-tower limits.
+  A full continuation needs separate validation of those stages.
+
+  The existing two-iteration sparse refresh is a different context with
+  19 evaluation keys, restores four towers before the terminal square,
+  and measured `3.15e-6` absolute error after that square on its own
+  generated control. That evidence does not establish the depth,
+  precision, or key/live-memory fit of an RMS refresh composition.
+  First discriminate the 42-bit blocked option with a generated,
+  Qwen-shaped **post-only** RMS+MLP comparison at the 20-tower entry:
+  endpoints and margin, inactive lanes, independent high-precision
+  oracle, terminal-only decryption, and unchanged resource/error gates.
+  Mixed-token certification remains independent. Reproduce the
+  checkpoint-free comparison with:
+
+  ```sh
+  PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+    "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_rms_replacement_control
+  ```
+
   At pinned size, direct two-head support for one direction per
   skip requires `2*N²` 64-wide dots (46.17 billion dots,
   2.95 trillion dot terms), before search or outward rounding.
