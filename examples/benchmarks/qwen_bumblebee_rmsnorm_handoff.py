@@ -250,6 +250,12 @@ class _LocalProjection:
     def __reduce_ex__(self, protocol):
         raise TypeError("local projection enrollments cannot be copied or serialized")
 
+    def _seal_reply(self, role, product, index, frame):
+        return frame
+
+    def _open_reply(self, role, product, index, reply):
+        return reply
+
     def _retire(self):
         self._closed = True
         self._lease = None
@@ -289,9 +295,9 @@ class _LocalProjection:
                     if role in self._replies:
                         raise ValueError("local projection duplicate sender")
                     frame = wire.radix_frame(binding, role, product.digits, residues, join=self._join)
-                    issued = object(), frame
+                    issued = object(), self._seal_reply(role, product, index, frame), frame
                     self._replies[role] = issued
-                    return issued
+                    return issued[:2]
                 except BaseException:
                     self._retire()
                     raise
@@ -322,7 +328,7 @@ class _LocalProjection:
                 if self._lease is not lease or len(self._replies) != 2:
                     raise ValueError("local projection missing sender completion")
                 self._ready = True
-                return self._replies[0], self._replies[1]
+                return self._replies[0][:2], self._replies[1][:2]
         except BaseException:
             with self._lock:
                 self._retire()
@@ -341,11 +347,14 @@ class _LocalProjection:
                 if (type(session) is not bytes or session != self._session
                         or type(request) is not bytes or request != self._request
                         or not self._ready or role in self._accepted
-                        or issued is None or receipt is not issued[0] or type(frame) is not bytes):
+                        or issued is None or receipt is not issued[0]):
                     raise ValueError("local projection reply attribution differs")
                 product = self._products[self._cursor]
+                frame = self._open_reply(role, product, self._cursor, frame)
+                if type(frame) is not bytes:
+                    raise ValueError("local projection reply attribution differs")
                 _resident.handoff._check_radix_reply(product.projection, role, product.digits, self._join, frame)
-                if frame != issued[1]:
+                if frame != issued[2]:
                     raise ValueError("local projection reply bytes differ")
                 self._accepted.add(role)
                 if len(self._accepted) == 2:
