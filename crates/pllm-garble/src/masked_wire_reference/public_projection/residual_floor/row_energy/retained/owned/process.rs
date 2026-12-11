@@ -358,6 +358,7 @@ struct Link {
     replay_row: Option<ControlFrame>,
     replay_pair_ready: Option<ControlFrame>,
     lose_pair_terminal: bool,
+    corrupt_ack_byte: Option<usize>,
 }
 
 #[derive(Default)]
@@ -371,6 +372,10 @@ struct Trace {
     right_pair_ready: Cell<Option<ControlFrame>>,
     pair_grants: Cell<u8>,
     pair_staged: Cell<u8>,
+    pair_final: Cell<u8>,
+    pair_ack: Cell<u8>,
+    pair_admit: Cell<u8>,
+    pair_delivered: Cell<u8>,
 }
 
 impl Link {
@@ -383,6 +388,7 @@ impl Link {
             replay_row: None,
             replay_pair_ready: None,
             lose_pair_terminal: false,
+            corrupt_ack_byte: None,
         }
     }
 }
@@ -424,6 +430,16 @@ impl ControlLink for Link {
                 .pair_staged
                 .set(self.trace.pair_staged.get() | (1 << self.role));
         }
+        if frame.starts_with(b"PLLMUA01") {
+            self.trace
+                .pair_ack
+                .set(self.trace.pair_ack.get() | (1 << self.role));
+        }
+        if frame.starts_with(b"PLLMUV01") {
+            self.trace
+                .pair_delivered
+                .set(self.trace.pair_delivered.get() | (1 << self.role));
+        }
         Ok(())
     }
 
@@ -437,6 +453,13 @@ impl ControlLink for Link {
                 .map_err(|_| Error::Context)?;
             return Ok(());
         }
+        if frame.starts_with(b"PLLMUA01") {
+            if let Some(index) = self.corrupt_ack_byte.take() {
+                let mut corrupt = *frame;
+                corrupt[index] ^= 1;
+                return write(&mut self.socket, &corrupt, deadline);
+            }
+        }
         let frame = if frame.starts_with(ROW_STAGED) {
             self.replay_row.as_ref().unwrap_or(frame)
         } else {
@@ -449,6 +472,18 @@ impl ControlLink for Link {
             self.trace
                 .pair_grants
                 .set(self.trace.pair_grants.get() | (1 << self.role));
+        }
+        if frame.starts_with(b"PLLMUF01") {
+            assert_eq!(self.trace.pair_staged.get(), 0b11);
+            self.trace
+                .pair_final
+                .set(self.trace.pair_final.get() | (1 << self.role));
+        }
+        if frame.starts_with(b"PLLMUD01") {
+            assert_eq!(self.trace.pair_ack.get(), 0b11);
+            self.trace
+                .pair_admit
+                .set(self.trace.pair_admit.get() | (1 << self.role));
         }
         Ok(())
     }

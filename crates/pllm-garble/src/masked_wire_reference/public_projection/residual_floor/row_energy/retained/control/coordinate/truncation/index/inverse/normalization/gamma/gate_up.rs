@@ -3,6 +3,9 @@
 use super::*;
 use pllm_core::streamed_matrix::{accumulate_resident, MatrixGeometry, MatrixLayout};
 use std::cell::Cell;
+use zeroize::Zeroize;
+
+mod acknowledgement;
 
 const READY: &[u8; 8] = b"PLLMUR01";
 const GRANT: &[u8; 8] = b"PLLMUG01";
@@ -76,6 +79,7 @@ struct Retirement<'trace, Tile> {
     addresses: [*const u64; TILES],
     values: fn(&Tile) -> &[u64],
     observed: &'trace Cell<Option<bool>>,
+    successor: bool,
 }
 
 impl<Tile, Predecessor> PairPermit<'_, '_, Tile, Predecessor> {
@@ -89,11 +93,20 @@ impl<Tile, Predecessor> PairPermit<'_, '_, Tile, Predecessor> {
             + 3 * 32
     }
 
-    fn reserve(budget: &arithmetic::Budget) -> Result<Lease<'_>, Error> {
+    fn charge(successor: bool) -> usize {
+        let successor_bytes = if successor {
+            size_of::<&dyn Fn()>() + size_of::<Sha256>() + 3 * 32
+        } else {
+            0
+        };
+        PACKED_COEFFICIENT_BYTES + Self::workspace_bytes() + successor_bytes
+    }
+
+    fn reserve(budget: &arithmetic::Budget, successor: bool) -> Result<Lease<'_>, Error> {
         // The borrowed static rows have no admitted source owner. Charge their
         // packed representation once per principal, plus the reused decode tile.
         budget
-            .reserve(PACKED_COEFFICIENT_BYTES + Self::workspace_bytes())
+            .reserve(Self::charge(successor))
             .map_err(arithmetic_error)
     }
 }
@@ -108,6 +121,8 @@ impl<Tile, Predecessor> Drop for PairPermit<'_, '_, Tile, Predecessor> {
         let same_backings =
             tiles.each_ref().map(|tile| (trace.values)(tile).as_ptr()) == trace.addresses;
         let before_tiles = budget.used_bytes();
+        self.dots.zeroize();
+        let dots_retired = *self.dots == [0; 2];
         // The native owners zeroize/free their Vec fields before their native
         // leases drop. Sample before that destruction and between drop steps,
         // with the original gamma wrapper charge and new pair charge still live.
@@ -115,9 +130,10 @@ impl<Tile, Predecessor> Drop for PairPermit<'_, '_, Tile, Predecessor> {
         let after_tiles = budget.used_bytes();
         drop(gamma_lease);
         let after_gamma = budget.used_bytes();
-        let expected_pair = Self::workspace_bytes() + 3_584;
+        let expected_pair = Self::charge(trace.successor);
         trace.observed.set(Some(
-            same_backings
+            dots_retired
+                && same_backings
                 && self.lease.bytes == expected_pair
                 && before_tiles == after_tiles + trace.native_tile_charge
                 && after_tiles == after_gamma + gamma_charge
@@ -170,6 +186,44 @@ impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {
         scanned: &Cell<bool>,
         retired: &Cell<Option<bool>>,
     ) -> Result<Zeroizing<[u64; 2]>, Error> {
+        self.complete_pair(position, gamma, next, rows, scanned, retired, None)?
+            .ok_or(Error::Context)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::masked_wire_reference) fn pair_successor_stand_in(
+        self,
+        position: Position,
+        gamma: &PublicGamma<'_>,
+        next: GammaPosition,
+        rows: [&[i16; WIDTH]; 2],
+        scanned: &Cell<bool>,
+        retired: &Cell<Option<bool>>,
+        on_admitted: &dyn Fn(),
+    ) -> Result<(), Error> {
+        self.complete_pair(
+            position,
+            gamma,
+            next,
+            rows,
+            scanned,
+            retired,
+            Some(on_admitted),
+        )
+        .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_pair(
+        self,
+        position: Position,
+        gamma: &PublicGamma<'_>,
+        next: GammaPosition,
+        rows: [&[i16; WIDTH]; 2],
+        scanned: &Cell<bool>,
+        retired: &Cell<Option<bool>>,
+        successor: Option<&dyn Fn()>,
+    ) -> Result<Option<Zeroizing<[u64; 2]>>, Error> {
         let prev = &self.0.predecessor.0;
         let row = &prev.row;
         let deadline = row.deadline;
@@ -187,8 +241,12 @@ impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {
         let lease =
             PairPermit::<arithmetic::OutputMasks<'_>, AcceptedNormalization<'_, Link>>::reserve(
                 row._lease.budget,
+                successor.is_some(),
             )?;
         let binding = pair_binding(self.0.binding, expected, row.position, gamma, rows, scanned)?;
+        let admission = successor
+            .map(|_| acknowledgement::binding(binding, position, row.issuance, next, gamma, rows))
+            .transpose()?;
         let native_tile_charge = (0..TILES).try_fold(0, |bytes, tile| {
             let quote =
                 arithmetic::resources(profile(tile_lanes(tile))).map_err(arithmetic_error)?;
@@ -209,6 +267,7 @@ impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {
                 addresses: tiles.each_ref().map(|tile| tile.values().as_ptr()),
                 values: arithmetic::OutputMasks::values,
                 observed: retired,
+                successor: successor.is_some(),
             },
             tiles: Some(tiles),
             gamma_lease: Some(gamma_lease),
@@ -242,6 +301,11 @@ impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {
                 link.read_control(record, deadline)
             })?;
         }
+        if let (Some(admission), Some(on_admitted)) = (admission, successor) {
+            acknowledgement::admit(links, admission, deadline)?;
+            on_admitted();
+            return Ok(None);
+        }
         // No marker before both staged receipts. These test-only sends are
         // sequential: a failed second send cannot retract the first marker.
         // The dealer returns no masks unless both sends succeed.
@@ -249,7 +313,7 @@ impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {
             live(deadline)?;
             link.send_material(&TERMINAL, deadline)?;
         }
-        Ok(Zeroizing::new(*pair.dots))
+        Ok(Some(Zeroizing::new(*pair.dots)))
     }
 }
 
@@ -263,10 +327,49 @@ impl<'b, Link: ControlLink> PendingGamma<'b, Link> {
         rows: [&[i16; WIDTH]; 2],
         role: u8,
         peer: &mut Peer,
-        mut exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+        exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
         scanned: &Cell<bool>,
         retired: &Cell<Option<bool>>,
     ) -> Result<Zeroizing<[u64; 2]>, Error> {
+        self.complete_pair(
+            position, gamma, next, rows, role, peer, exchange, scanned, retired, false,
+        )?
+        .ok_or(Error::Context)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::masked_wire_reference) fn pair_successor_stand_in<Peer>(
+        self,
+        position: Position,
+        gamma: &PublicGamma<'_>,
+        next: GammaPosition,
+        rows: [&[i16; WIDTH]; 2],
+        role: u8,
+        peer: &mut Peer,
+        exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+        scanned: &Cell<bool>,
+        retired: &Cell<Option<bool>>,
+    ) -> Result<(), Error> {
+        self.complete_pair(
+            position, gamma, next, rows, role, peer, exchange, scanned, retired, true,
+        )
+        .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_pair<Peer>(
+        self,
+        position: Position,
+        gamma: &PublicGamma<'_>,
+        next: GammaPosition,
+        rows: [&[i16; WIDTH]; 2],
+        role: u8,
+        peer: &mut Peer,
+        mut exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+        scanned: &Cell<bool>,
+        retired: &Cell<Option<bool>>,
+        successor: bool,
+    ) -> Result<Option<Zeroizing<[u64; 2]>>, Error> {
         let prev = &self.predecessor;
         let row = &prev.row;
         let deadline = row.deadline;
@@ -287,8 +390,12 @@ impl<'b, Link: ControlLink> PendingGamma<'b, Link> {
         let lease =
             PairPermit::<arithmetic::MaskedOutput<'_>, PendingNormalization<'_, Link>>::reserve(
                 row._lease.budget,
+                successor,
             )?;
         let binding = pair_binding(self.binding, expected, row.position, gamma, rows, scanned)?;
+        let admission = successor
+            .then(|| acknowledgement::binding(binding, position, row.issuance, next, gamma, rows))
+            .transpose()?;
         let PendingGamma {
             _outputs: tiles,
             predecessor,
@@ -308,6 +415,7 @@ impl<'b, Link: ControlLink> PendingGamma<'b, Link> {
                 addresses: tiles.each_ref().map(|tile| tile.values().as_ptr()),
                 values: arithmetic::MaskedOutput::values,
                 observed: retired,
+                successor,
             },
             tiles: Some(tiles),
             gamma_lease: Some(gamma_lease),
@@ -340,12 +448,17 @@ impl<'b, Link: ControlLink> PendingGamma<'b, Link> {
         confirm(agreement, role, peer, deadline, &mut exchange)?;
         live(deadline)?;
         link.send_control(&frame(STAGED, binding, role), deadline)?;
+        if let Some(admission) = admission {
+            acknowledgement::receive_admission(link, admission, role, deadline)?;
+            link.wait_for_retirement(deadline)?;
+            return Ok(None);
+        }
         let mut marker = [0];
         link.read_material(&mut marker, deadline)?;
         if marker != TERMINAL {
             return Err(Error::Context);
         }
         live(deadline)?;
-        Ok(Zeroizing::new(*pair.dots))
+        Ok(Some(Zeroizing::new(*pair.dots)))
     }
 }

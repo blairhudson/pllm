@@ -1032,3 +1032,22 @@ overlap quote and in-owner destruction-before-refund checks; the numerical
 certificate and original pair custody requirements remain independent.
 The ACK barrier can be checked with a stand-in, but protected native ingress
 requires the reviewed refresh and bound one-use issuer/importer.
+
+### Generated acknowledgment stand-in
+
+The Unix test-only pair continuation shares the existing prefix and owns the
+same charged `PairPermit` through completion. Its dealer callback takes no
+words or material and runs only after `FINAL → ACK → ADMIT → DELIVERED`:
+both roles return an authenticated `DELIVERED` on their original links
+after validating `ADMIT`. A completed control write alone cannot invoke the
+callback. Evaluators hold the owner until dealer endpoint retirement after
+delivery; the dealer holds it through the callback. There are no successor
+mask/key draws, correction bytes, native ingress, or oracle outputs.
+
+New native selector, separate from all frozen terminal selectors:
+`masked_wire_reference::public_projection::residual_floor::row_energy::retained::owned::process::fixture::generated_pair_successor_waits_for_both_acknowledged_deliveries`.
+It covers success, missing second ACK, wrong role and binding in the second
+ACK, and missing second delivery receipt. The fixture requires no callback on
+any fault and checks zeroized pair dots, original tile identity and
+destruction before charge retirement. Source/static checks only; selector
+execution is pending a coordinated native window.

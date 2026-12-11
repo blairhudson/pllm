@@ -19,6 +19,20 @@ static PAIR_WEIGHTS: [[i16; WIDTH]; 2] = {
     weights
 };
 
+static SUCCESSOR_WEIGHTS: [[i16; WIDTH]; 2] = {
+    let tiles = [[2, -3, 4, -6], [-8, 10, -11, 13]];
+    let mut weights = [[0; WIDTH]; 2];
+    let mut lane = 0;
+    while lane < WIDTH {
+        weights[0][lane] = tiles[0][lane / 256];
+        weights[1][lane] = tiles[1][lane / 256];
+        lane += 1;
+    }
+    weights[0][1] = 159;
+    weights[1][1] = -236;
+    weights
+};
+
 #[derive(Clone, Copy)]
 pub(super) struct NormSchedule {
     pub(super) position: Position,
@@ -249,6 +263,28 @@ fn evaluate_gamma(
         let short = (case == PAIR_SHORT).then(|| fill_pair_budget(budget));
         let scanned = Cell::new(false);
         let retired = Cell::new(None);
+        if successor_case(case) {
+            let [gate, up] = &SUCCESSOR_WEIGHTS;
+            let result = output.pair_successor_stand_in(
+                position,
+                &expected_gamma,
+                expected_next,
+                [gate, up],
+                role,
+                peer,
+                Peer::exchange,
+                &scanned,
+                &retired,
+            );
+            assert!(scanned.get());
+            assert_eq!(retired.get(), Some(true), "{case}: evaluator {role}");
+            if matches!(case, PAIR_ACK_LOSS | PAIR_ACK_ROLE | PAIR_ACK_BINDING) {
+                assert!(matches!(result, Err(Error::Context)));
+            } else {
+                result?;
+            }
+            return Ok(None);
+        }
         let result = output.pair_terminal_oracle(
             position,
             &expected_gamma,
@@ -316,6 +352,27 @@ pub(super) fn issue_pair(
         [gate, up],
         scanned,
         retired,
+    )
+}
+
+pub(super) fn issue_successor_stand_in(
+    owner: AcceptedGamma<'_, Link>,
+    schedule: NormSchedule,
+    scanned: &Cell<bool>,
+    retired: &Cell<Option<bool>>,
+    on_admitted: &dyn Fn(),
+) -> Result<(), Error> {
+    let gamma_codes = gamma_codes();
+    let expected = bind_gamma(schedule, &gamma_codes)?;
+    let [gate, up] = &SUCCESSOR_WEIGHTS;
+    owner.pair_successor_stand_in(
+        schedule.position,
+        &expected,
+        gamma_position(schedule, false),
+        [gate, up],
+        scanned,
+        retired,
+        on_admitted,
     )
 }
 

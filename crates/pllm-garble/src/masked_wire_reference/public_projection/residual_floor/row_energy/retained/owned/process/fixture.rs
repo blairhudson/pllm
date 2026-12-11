@@ -33,6 +33,18 @@ const PAIR_REPLAY: &str = "post-norm-pair-replay";
 const PAIR_LATE: &str = "post-norm-pair-late";
 const PAIR_SHORT: &str = "post-norm-pair-short";
 const PAIR_TERMINAL_LOSS: &str = "post-norm-pair-terminal-loss";
+const PAIR_SUCCESSOR: &str = "post-norm-pair-successor";
+const PAIR_ACK_LOSS: &str = "post-norm-pair-ack-loss";
+const PAIR_ACK_ROLE: &str = "post-norm-pair-ack-role";
+const PAIR_ACK_BINDING: &str = "post-norm-pair-ack-binding";
+const PAIR_ADMIT_LOSS: &str = "post-norm-pair-admit-delivery-loss";
+
+fn successor_case(case: &str) -> bool {
+    matches!(
+        case,
+        PAIR_SUCCESSOR | PAIR_ACK_LOSS | PAIR_ACK_ROLE | PAIR_ACK_BINDING | PAIR_ADMIT_LOSS
+    )
+}
 const TERMINAL: u8 = 9;
 const GATE: [i64; 2] = [Q24, 0];
 const UP: [i64; 2] = [Q24, Q24 / 2];
@@ -43,6 +55,19 @@ fn weights() -> [u64; WIDTH * 2] {
         2 => (-Q12) as u64 & mask(N),
         _ => 0,
     })
+}
+
+#[test]
+fn generated_pair_successor_waits_for_both_acknowledged_deliveries() {
+    for case in [
+        PAIR_SUCCESSOR,
+        PAIR_ACK_LOSS,
+        PAIR_ACK_ROLE,
+        PAIR_ACK_BINDING,
+        PAIR_ADMIT_LOSS,
+    ] {
+        run_pair(case, None);
+    }
 }
 
 fn residual() -> [i64; WIDTH] {
@@ -123,6 +148,13 @@ fn generated_evaluator() {
         (1, LATE) => Some(b"PLLMIS01"),
         (1, GAMMA_LATE) => Some(b"PLLMGS01"),
         (1, PAIR_LATE) => Some(b"PLLMUS01"),
+        (1, PAIR_ACK_LOSS) => Some(b"PLLMUA01"),
+        (1, PAIR_ADMIT_LOSS) => Some(b"PLLMUV01"),
+        _ => None,
+    };
+    link.corrupt_ack_byte = match (role, case.as_str()) {
+        (1, PAIR_ACK_ROLE) => Some(8),
+        (1, PAIR_ACK_BINDING) => Some(9),
         _ => None,
     };
     let wrong_pin = case == WRONG_PIN && role == 1;
@@ -283,10 +315,22 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
     let short = (case == PAIR_SHORT).then(|| fill_pair_budget(&budget));
     let scanned = Cell::new(false);
     let retired = Cell::new(None);
-    let result = rmsnorm::issue_pair(gamma, schedule.into(), reissued, &scanned, &retired);
+    let callbacks = Cell::new(0);
+    let result = if successor_case(case) {
+        rmsnorm::issue_successor_stand_in(gamma, schedule.into(), &scanned, &retired, &|| {
+            assert_eq!(trace.pair_ack.get(), 0b11);
+            assert_eq!(trace.pair_delivered.get(), 0b11);
+            assert_eq!(retired.get(), None);
+            assert!(budget.used_bytes() > 3_584);
+            callbacks.set(callbacks.get() + 1);
+        })
+        .map(|()| None)
+    } else {
+        rmsnorm::issue_pair(gamma, schedule.into(), reissued, &scanned, &retired).map(Some)
+    };
     drop(short);
     assert_eq!(scanned.get(), case != PAIR_SHORT, "{case}: dealer scan");
-    if matches!(case, PAIR | PAIR_LATE | PAIR_TERMINAL_LOSS) {
+    if matches!(case, PAIR | PAIR_LATE | PAIR_TERMINAL_LOSS) || successor_case(case) {
         assert_eq!(retired.get(), Some(true), "{case}: dealer retirement");
     }
     let (ready, grants, staged) = match case {
@@ -294,6 +338,7 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
         PAIR_LATE => (0b11, 0b11, 0b01),
         PAIR_REPLAY => (0b11, 0, 0),
         PAIR_SHORT => (0, 0, 0),
+        case if successor_case(case) => (0b11, 0b11, 0b11),
         _ => (0b01, 0, 0),
     };
     assert_eq!(trace.pair_ready.get(), ready, "{case}");
@@ -311,7 +356,7 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
         worker.reap(deadline, case);
     }
     if case == PAIR {
-        let masks = result.unwrap();
+        let masks = result.unwrap().unwrap();
         let words = read_oracles::<2>(&paths);
         let q24 = std::array::from_fn(|i| {
             signed(
@@ -321,6 +366,24 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
         });
         assert_eq!(q24, [-30_688, -214_816]);
         assert_eq!(q24.map(|dot| dot.div_euclid(Q12)), [-8, -53]);
+    } else if successor_case(case) {
+        assert_eq!(trace.pair_final.get(), 0b11);
+        let (acks, admits, delivered, entries) = match case {
+            PAIR_SUCCESSOR => (0b11, 0b11, 0b11, 1),
+            PAIR_ADMIT_LOSS => (0b11, 0b11, 0b01, 0),
+            PAIR_ACK_LOSS => (0b01, 0, 0, 0),
+            _ => (0b11, 0, 0, 0), // Second frame arrived but failed validation.
+        };
+        assert_eq!(trace.pair_ack.get(), acks);
+        assert_eq!(trace.pair_admit.get(), admits);
+        assert_eq!(trace.pair_delivered.get(), delivered);
+        assert_eq!(callbacks.get(), entries);
+        if entries == 1 {
+            assert!(result.unwrap().is_none());
+        } else {
+            assert!(matches!(result, Err(Error::Context)));
+        }
+        assert!(paths.iter().all(|path| !path.exists()));
     } else if case == PAIR_TERMINAL_LOSS {
         // Role 0 can emit its common masked words, but role 1 emits nothing
         // and the dealer error withholds the masks needed to publish a result.
