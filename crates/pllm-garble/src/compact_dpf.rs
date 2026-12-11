@@ -131,10 +131,18 @@ struct Correction {
     seed: u128,
     control: [u8; 2],
 }
+
+#[cfg(test)]
+std::thread_local! {
+    static CORRECTION_RETIRED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 impl Drop for Correction {
     fn drop(&mut self) {
         self.seed.zeroize();
         self.control.zeroize();
+        #[cfg(test)]
+        CORRECTION_RETIRED.set(Some(self.seed == 0 && self.control == [0; 2]));
     }
 }
 
@@ -372,12 +380,14 @@ impl Key {
         let root = Zeroizing::new(input.random(128, RandomField::BothParties)?);
         let mut words = Vec::with_capacity(usize::from(bits - 7));
         for _ in 7..bits {
-            let seed = Zeroizing::new(input.take(128)?);
-            let control = [input.take(1)? as u8, input.take(1)? as u8];
-            words.push(Correction {
-                seed: *seed,
-                control,
-            });
+            let mut correction = Correction {
+                seed: input.take(128)?,
+                control: [0; 2],
+            };
+            for bit in &mut correction.control {
+                *bit = input.take(1)? as u8;
+            }
+            words.push(correction);
         }
         let leaf = input.take(128)?;
         Ok(Self {
@@ -392,6 +402,19 @@ impl Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_second_control_bit_retires_partial_correction() {
+        let mut bytes = [0xff; 33];
+        bytes[32] = 1;
+        // Exactly one root, one correction seed, and the first control bit.
+        let mut reader = BitReader::new(&bytes, 257).unwrap();
+        CORRECTION_RETIRED.set(None);
+
+        assert!(matches!(Key::decode(8, &mut reader), Err(DecodeError)));
+        assert_eq!(reader.position, 257);
+        assert_eq!(CORRECTION_RETIRED.get(), Some(true));
+    }
 
     #[test]
     fn reserved_bit_writer_preserves_bytes_without_growing() {
