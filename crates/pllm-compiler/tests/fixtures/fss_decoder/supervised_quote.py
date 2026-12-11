@@ -9,22 +9,27 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 from pllm.deployment.resources import (
     reserve_cleanup_slot, reserve_incremental_disk, reserve_incremental_memory,
 )
-from pllm.runtime._authenticated_safetensors import _append_sealed_shard
+from pllm.runtime._authenticated_safetensors import _append_sealed_shard, _verify_shard_metadata
 from pllm.runtime._authenticated_source_file import _SelectedFile
 from pllm.runtime._fss_qualification_lock import _select_lock, _select_pinned_lock
 from pllm.runtime._fss_resource_policy import estimated_continuation_resource_policy
 from pllm.runtime.benchmark_resources import ExecutionResourceScope
 
+from metadata_quote import LOCK_PRICE, check_ack
 from qualification_frames import WeightSpool
-from qualification_plan import CONTRACT_BYTES, HEADER_BYTES, RECEIPT_LAYOUT, READER_OVERLAP, WORK_LIMIT
+from qualification_plan import (
+    CONTRACT_BYTES, HEADER_BYTES, RECEIPT_LAYOUT, READER_OVERLAP, WORK_LIMIT, verify_lock_selection,
+)
 
 
 SHARD_BYTES = 16 << 10
+METADATA_FIXTURE_SHARD_BYTES = 256 << 10  # Exercises more than one 64 KiB leaf.
 FRAME_BYTES = 32 << 10
 CONFIG_BYTES = 16 << 10
 RESULT_BYTES = 4 << 10
@@ -60,9 +65,9 @@ def _await_input(path, deadline):
     raise TimeoutError("generated input deadline expired")
 
 
-def _read_shard(path, deadline, output, *, streaming=False, pinned=False):
+def _read_shard(path, deadline, output, *, streaming=False, pinned=False, metadata_only=False):
     _await_input(path, deadline)
-    control_limit = CONTRACT_BYTES if pinned else SHARD_BYTES
+    control_limit = CONTRACT_BYTES if pinned or metadata_only else SHARD_BYTES
     with path.open("rb") as stream:
         raw = stream.read(control_limit + 1)
     if len(raw) > control_limit:
@@ -70,6 +75,14 @@ def _read_shard(path, deadline, output, *, streaming=False, pinned=False):
     selected, shard, shapes, *funding = json.loads(raw)
     blob, basename, size, identity, digest = selected
     row = _SelectedFile(blob, basename, size, tuple(identity), bytes.fromhex(digest))
+    if metadata_only:
+        if funding:
+            raise ValueError("unexpected metadata reader controls")
+        inventory = {name: (tuple(shape), dtype) for name, (shape, dtype) in shapes.items()}
+        _verify_shard_metadata(shard, row, inventory, file_limit=METADATA_FIXTURE_SHARD_BYTES,
+                               header_limit=HEADER_BYTES,
+                               cancelled=lambda: time.monotonic() >= deadline)
+        return
     if streaming:
         spool = WeightSpool.quote(shapes)
         header = HEADER_BYTES if pinned else SHARD_BYTES
@@ -169,13 +182,35 @@ def _supervise_pinned(model, plan, *, reader, quote, directory, timeout, cancell
     )
 
 
+def supervise_generated_metadata(root, model, contract, *, lock_grant, metadata_grant,
+                                 reader, quote, directory, timeout, snapshot=None,
+                                 cancelled=lambda: False):
+    """Generated-only caller; both commands are fixed trusted fixture inputs."""
+    if (model.source != "fixture/generated" or model.local_files_only is not True
+            or contract.shard_bytes > METADATA_FIXTURE_SHARD_BYTES):
+        raise ValueError("generated metadata fixture source required")
+    LOCK_PRICE.require(lock_grant)
+    contract.price.require(metadata_grant)
+    pins = dict(contract.pins)
+    inventory = {name: (shape, dtype) for name, shape, dtype, *_ in contract.inventory}
+    return _supervise(
+        lambda check: _select_lock(root, model, pins, source_limit=METADATA_FIXTURE_SHARD_BYTES,
+                                   cancelled=check),
+        pins, inventory, reader=reader, quote=quote, directory=directory, timeout=timeout,
+        snapshot=snapshot, cancelled=cancelled, stream_backing=None, metadata_contract=contract,
+    )
+
+
 def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, snapshot, cancelled,
-               stream_backing, plan=None):
+               stream_backing, plan=None, metadata_contract=None):
     if type(timeout) not in (float, int) or not 0 < timeout <= 600:
         raise ValueError("generated quote requires finite deadline at most 600s")
     policy = estimated_continuation_resource_policy()
     memory_bytes = MEMORY_BYTES if plan is None else plan.memory_bytes
     disk_bytes = SCRATCH_BYTES if plan is None else plan.disk_bytes
+    if metadata_contract is not None:
+        memory_bytes = metadata_contract.price.memory_bytes
+        disk_bytes = metadata_contract.price.disk_bytes
     if memory_bytes > policy.aggregate_rss_bytes:
         raise ValueError("qualification memory exceeds scope cap")
     scope = ExecutionResourceScope(policy, snapshot=snapshot)
@@ -217,6 +252,16 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
         if not slot.closed:
             raise RuntimeError("generated cleanup slot retirement unconfirmed")
 
+    def finish(selection):
+        running()
+        selection.recheck()
+        drain()
+        entry.run(entry.records["result"].bind(lambda: None))
+        running()
+        scope.finish()
+        running()
+        scope._success_handoff()
+
     try:
         scope.start()
         slot = reserve_cleanup_slot()
@@ -235,8 +280,13 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
         reader_input = scratch / "reader.json"
         reader_output = scratch / "reader.frames"
         streaming = stream_backing is not None
+        reader_mode = (["--metadata-only"] if metadata_contract is not None
+                       else ["--pinned-stream"] if plan else ["--streaming"] if streaming else [])
         env["PLLM_FSS_QUOTE_STREAM"] = "1" if streaming else "0"
         env["PLLM_FSS_QUOTE_PHYSICAL_MANIFEST"] = "" if plan is None else plan.manifest_digest
+        if metadata_contract is not None:
+            env["PLLM_FSS_QUOTE_METADATA_ONLY"] = "1"
+            env["PLLM_FSS_QUOTE_PHYSICAL_MANIFEST"] = metadata_contract.manifest_pin
         quote_child = scope.launch(
             subprocess.Popen,
             [*quote, str(memory_bytes), str(disk_bytes + RESERVE_BYTES),
@@ -246,12 +296,52 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
         )
         reader_child = scope.launch(
             subprocess.Popen, [*reader, str(reader_input), str(reader_output), str(deadline),
-                                *(["--pinned-stream"] if plan else ["--streaming"] if streaming else [])],
+                                 *reader_mode],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             cwd=scratch, env=env,
         )
         running()
         selection = select(check)
+        if metadata_contract is not None:
+            verify_lock_selection(selection, pins, metadata_contract.shard_bytes)
+            if not 0 < len(selection.config) <= CONFIG_BYTES:
+                raise ValueError("generated config exceeds transfer envelope")
+            _write_input(packet, struct.pack("<I", len(selection.config)), selection.config,
+                         metadata_contract.manifest)
+            ack = scratch / "quote.ack"
+            while not os.path.lexists(ack):
+                running()
+                if quote_child.poll() is not None:
+                    if os.path.lexists(ack):  # An atomic acknowledgement can race exit.
+                        break
+                    raise RuntimeError("native metadata acknowledgement missing")
+                time.sleep(0.01)
+            running()
+            check_ack(ack, metadata_contract.acknowledgement)
+            if quote_child.poll() not in (None, 0):
+                raise RuntimeError("native metadata preflight refused")
+            selection.recheck()
+            blob = selection.blob
+            metadata = json.dumps(((blob.path, blob.basename, blob.size, blob.identity,
+                                     blob.sha256.hex()), selection.shard_name, inventory)).encode()
+            if len(metadata) > CONTRACT_BYTES:
+                raise ValueError("generated reader input exceeds bound")
+            running()
+            _write_input(reader_input, metadata)
+            scope.communicate(reader_child, timeout=scope.remaining(deadline))
+            if reader_child.returncode != 0:
+                raise RuntimeError("generated metadata reader failed")
+            raw = scope.collect_bounded_result(quote_child, timeout=scope.remaining(deadline))
+            if raw != metadata_contract.acknowledgement:
+                raise ValueError("qualification metadata terminal differs")
+            finish(selection)
+            return {
+                "execution_admitted": False, "tensors": len(inventory),
+                "rotary_tables": metadata_contract.rotary_count,
+                **dict(metadata_contract.native_totals),
+                **asdict(metadata_contract.price),
+                **{f"lock_{key}": value for key, value in asdict(LOCK_PRICE).items()},
+            }
         if plan is not None:
             plan.verify_selection(selection)
         if not 0 < len(selection.config) <= CONFIG_BYTES:
@@ -320,14 +410,7 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
             if (result["work"] > WORK_LIMIT or result["source_disk_bytes"] != plan.backing_bytes
                     or result["scan_peak_bytes"] > plan.memory_bytes):
                 raise ValueError("qualification scalar exceeds funded plan")
-        running()
-        selection.recheck()
-        drain()
-        entry.run(entry.records["result"].bind(lambda: None))
-        running()
-        scope.finish()
-        running()
-        scope._success_handoff()
+        finish(selection)
         return result
     except BaseException as error:
         try:
@@ -352,14 +435,18 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
 
 if __name__ == "__main__":
     path, output, end, *mode = sys.argv[1:]
-    if mode not in ([], ["--streaming"], ["--pinned-stream"]):
+    if mode not in ([], ["--streaming"], ["--pinned-stream"], ["--metadata-only"]):
         raise ValueError("invalid generated reader mode")
-    _await_input(Path(path), float(end))
-    def private_open(path, flags):
-        return os.open(path, flags, 0o600)
+    if mode == ["--metadata-only"]:
+        _read_shard(Path(path), float(end), None, metadata_only=True)
+    else:
+        _await_input(Path(path), float(end))
 
-    with open(output, "xb", opener=private_open if mode else None) as stream:
-        digest = _read_shard(Path(path), float(end), stream, streaming=bool(mode),
-                             pinned=mode == ["--pinned-stream"])
-    if mode:
-        _write_input(Path(output).with_suffix(".digest"), digest)
+        def private_open(path, flags):
+            return os.open(path, flags, 0o600)
+
+        with open(output, "xb", opener=private_open if mode else None) as stream:
+            digest = _read_shard(Path(path), float(end), stream, streaming=bool(mode),
+                                 pinned=mode == ["--pinned-stream"])
+        if mode:
+            _write_input(Path(output).with_suffix(".digest"), digest)

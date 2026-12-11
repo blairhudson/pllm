@@ -19,6 +19,8 @@ WORK_LIMIT = 1 << 38
 CONTROL_BYTES = 4 * CONTRACT_BYTES  # control files, scratch metadata and block rounding
 EXTERNAL_MEMORY = 256 << 20  # retained supervisor/children and bounded control owners
 READER_OVERLAP = 16 << 20  # covers full reader table and two maximum header buffers
+NATIVE_TOTALS = ("source_disk_bytes", "ingestion_peak_bound", "compile_prepare_peak_bound",
+                 "scan_allocation_cap", "work_limit")
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +30,34 @@ class MetadataPrice:
     pread_calls: int
     memory_bytes: int
     disk_bytes: int
+
+    @classmethod
+    def quote(cls, shard_bytes, tensor_count, native_metadata_peak):
+        if type(native_metadata_peak) is not int or not 0 < native_metadata_peak < (8 << 30):
+            raise ValueError("invalid native metadata peak bound")
+        quote = _import_bound(shard_bytes, tensor_count, HEADER_BYTES, metadata_only=True)
+        if quote.bridge_payload_peak_bytes > READER_OVERLAP:
+            raise ValueError("qualification metadata reader exceeds overlap")
+        return cls(quote.hash_input_bytes, quote.seal_requested_bytes + quote.range_leaf_bytes,
+                   quote.seal_pread_calls + quote.range_pread_calls,
+                   native_metadata_peak + READER_OVERLAP + EXTERNAL_MEMORY + CONTROL_BYTES,
+                   CONTROL_BYTES)
+
+    def require(self, grant):
+        for name in self.__dataclass_fields__:
+            available = getattr(grant, name)
+            if type(available) is not int or available < getattr(self, name):
+                raise ValueError(f"qualification metadata {name} unfunded")
+        if grant.memory_bytes > 8 << 30:
+            raise ValueError("qualification metadata grant exceeds aggregate RSS cap")
+
+
+def verify_lock_selection(selection, pins, shard_bytes):
+    if (selection.snapshot_pins != pins
+            or hashlib.sha256(selection.config).hexdigest() != pins["config"]
+            or selection.blob.size != shard_bytes):
+        raise ValueError("qualification lock differs from funded plan")
+    selection.recheck()
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,12 +77,7 @@ class QualificationPlan:
     disk_bytes: int
 
     def verify_selection(self, selection):
-        pins = dict(self.pins)
-        if (selection.snapshot_pins != pins
-                or hashlib.sha256(selection.config).hexdigest() != pins["config"]
-                or selection.blob.size != self.shard_bytes):
-            raise ValueError("qualification lock differs from funded plan")
-        selection.recheck()
+        verify_lock_selection(selection, dict(self.pins), self.shard_bytes)
 
     @classmethod
     def bind(cls, manifest, digest, native, pins, *, aggregate_rss_bytes):
@@ -148,8 +173,7 @@ class QualificationPlan:
     def bind_metadata(cls, manifest, digest, native, pins, *, expected_native_totals,
                       aggregate_rss_bytes):
         """Bind native preflight scalars against an independent reviewed contract."""
-        keys = {"source_disk_bytes", "ingestion_peak_bound", "compile_prepare_peak_bound",
-                "scan_allocation_cap", "work_limit"}
+        keys = set(NATIVE_TOTALS)
         if (expected_native_totals.keys() != keys
                 or any(type(expected_native_totals[key]) is not int
                        or native.get(key) != expected_native_totals[key] for key in keys)):
@@ -158,31 +182,12 @@ class QualificationPlan:
 
     def metadata_price(self, *, native_metadata_peak):
         """Price overlap with an independently bounded native metadata child."""
-        if type(native_metadata_peak) is not int or not 0 < native_metadata_peak < (8 << 30):
-            raise ValueError("invalid native metadata peak bound")
-        quote = _import_bound(self.shard_bytes, len(self.spool.inventory), HEADER_BYTES,
-                              metadata_only=True)
-        if quote.bridge_payload_peak_bytes > READER_OVERLAP:
-            raise ValueError("qualification metadata reader exceeds overlap")
-        return MetadataPrice(
-            quote.hash_input_bytes, quote.seal_requested_bytes + quote.range_leaf_bytes,
-            quote.seal_pread_calls + quote.range_pread_calls,
-            native_metadata_peak + READER_OVERLAP + EXTERNAL_MEMORY + CONTROL_BYTES,
-            CONTROL_BYTES,
-        )
+        return MetadataPrice.quote(self.shard_bytes, len(self.spool.inventory), native_metadata_peak)
 
     def fund_metadata(self, *, native_metadata_peak, grant):
         """Check phase allowances before entering exact-lock selection."""
         price = self.metadata_price(native_metadata_peak=native_metadata_peak)
-        for name, required in (
-                ("memory_bytes", price.memory_bytes), ("disk_bytes", price.disk_bytes),
-                ("pread_bytes", price.pread_bytes), ("hash_bytes", price.hash_bytes),
-                ("pread_calls", price.pread_calls)):
-            available = getattr(grant, name)
-            if type(available) is not int or available < required:
-                raise ValueError(f"qualification metadata {name} unfunded")
-        if grant.memory_bytes > 8 << 30:
-            raise ValueError("qualification metadata grant exceeds aggregate RSS cap")
+        price.require(grant)
         return price
 
     def verify_metadata(self, selection, *, native_metadata_peak, grant, cancelled):

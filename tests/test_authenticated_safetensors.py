@@ -2,15 +2,19 @@ import hashlib
 import io
 import json
 import os
+import shutil
+import sys
 import weakref
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from pllm import model_loader
 from pllm.configuration import Model
-from pllm.runtime import checkpoint_shards, source_io
+from pllm.deployment import resources as ledger
+from pllm.runtime import benchmark_memory, checkpoint_shards, source_io
 from pllm.runtime import _authenticated_source_file as source
 from pllm.runtime._authenticated_safetensors import (
     _append_sealed_shard,
@@ -18,6 +22,7 @@ from pllm.runtime._authenticated_safetensors import (
     _verify_shard_metadata,
 )
 from pllm.runtime._fss_qualification_lock import _select_lock
+from test_benchmark_resource_policy import _install_registry_domain, observation
 
 
 LEAF = source._LEAF_BYTES
@@ -207,6 +212,174 @@ def test_generated_exact_lock_to_authenticated_metadata(generated_hub_lock, monk
     lock.recheck()
     assert len(sealed) == 1
     assert quote.append_payload_peak_bytes == 0
+
+
+@pytest.mark.parametrize("fault", [
+    None, "manifest", "inventory", "rotary", "totals", "trailing", "overflow",
+    "terminal", "lock_budget", "metadata_budget", "late_retirement", "blob",
+])
+def test_supervised_metadata_packet(generated_hub_lock, tmp_path, monkeypatch, fault):
+    fixture = Path(__file__).resolve().parents[1] / "crates/pllm-compiler/tests/fixtures/fss_decoder"
+    python_source = fixture.parents[4] / "python"
+    monkeypatch.syspath_prepend(str(fixture))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(python_source), str(fixture))))
+    import supervised_quote as join
+    from metadata_quote import LOCK_PRICE, MetadataContract, canonical
+
+    root, _, blob, model, _, _ = generated_hub_lock
+    # Pins are frozen independently of the selected files and child output.
+    pins = {
+        "checkpoint": "fe8f2df1f404d3d6f109f02012312f575dc2b010953b2e0ecdaabb4866fefe9f",
+        "source_lock": "2d043f14bd3e7936cab6dc4b12300433c950e261cf0df0de8712cef716c7c0d6",
+        "config": "3ea011c96fbc6ca4f0bd3efa020370e6fd34dda1c1dfd67c39c9fb559aa07d20",
+        "tokenizer": "540151cbc170b0654c5162f4742c2073679348782e909fbe3f97e1509f5b2a39",
+    }
+    tensors = {"a": [[1, LEAF // 2 + 1], "output_input", "BF16"], "z": [[1], "features", "F32"]}
+    rotary = {"fixture.rope": "a" * 64}
+    totals = dict(source_disk_bytes=1024, ingestion_peak_bound=2048,
+                  compile_prepare_peak_bound=4096, scan_allocation_cap=8192, work_limit=1 << 38)
+    manifest = canonical(dict(pins=pins, shard_bytes=2 * LEAF + 181, tensors=tensors,
+                              rotary_sha256=rotary))
+    manifest_pin = "73a1a7e6fa34d1c48d610f48ca81183c58011dc2c52be4729fa6716f946c81f2"
+    contract = MetadataContract.bind(manifest, manifest_pin=manifest_pin, pins=pins,
+                                     expected_native_totals=totals, native_metadata_peak=32 << 20)
+    assert contract.shard_bytes == blob.stat().st_size
+    observed = {
+        "schema": "pllm.fss.metadata-ack.v1", "manifest_sha256": manifest_pin,
+        "inventory_sha256": hashlib.sha256(canonical(tensors)).hexdigest(),
+        "rotary_sha256": hashlib.sha256(canonical(rotary)).hexdigest(), "totals": dict(totals),
+    }
+    if fault in {"manifest", "inventory", "rotary"}:
+        observed[f"{fault}_sha256"] = "0" * 64
+    if fault == "totals":
+        observed["totals"]["scan_allocation_cap"] -= 1
+    ack = canonical(observed)
+    if fault == "trailing":
+        ack += b"\n"
+    if fault == "overflow":
+        ack += b" " * 4096
+    terminal = b"wrong" if fault == "terminal" else ack
+    if fault == "blob":
+        raw = blob.read_bytes()
+        blob.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    native_stub = """
+import hashlib, os, sys, time
+from pathlib import Path
+from supervised_quote import _await_input, _write_input
+ack, terminal, memory, disk, device, pin, packet, remaining = sys.argv[1:]
+packet = Path(packet)
+_await_input(packet, time.monotonic() + float(remaining))
+raw = packet.read_bytes()
+size = int.from_bytes(raw[:4], 'little')
+assert hashlib.sha256(raw[4:4 + size]).hexdigest() == pin
+assert hashlib.sha256(raw[4 + size:]).hexdigest() == os.environ["PLLM_FSS_QUOTE_PHYSICAL_MANIFEST"]
+assert os.environ["PLLM_FSS_QUOTE_METADATA_ONLY"] == "1"
+assert not packet.with_name('reader.json').exists()
+_write_input(packet.with_name('quote.ack'), bytes.fromhex(ack))
+sys.stdout.buffer.write(bytes.fromhex(terminal))
+"""
+    domain = _install_registry_domain(monkeypatch)
+    monkeypatch.setattr(benchmark_memory, "host_memory", lambda: SimpleNamespace(
+        available=8 << 30, total=16 << 30, reserve=1 << 30, pressure="normal"))
+    monkeypatch.setattr(ledger, "_linux_memory_headroom", lambda: None)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(
+        total=16 << 30, free=8 << 30))
+    owners = dict(ledger._capacity._owners), dict(ledger._disk_capacity._owners)
+    scratch = tmp_path / "supervised"
+    scratch.mkdir()
+    children, published, lookup = [], [], []
+    select, launch, write = join._select_lock, join.ExecutionResourceScope.launch, join._write_input
+
+    def track_launch(scope, *args, **kwargs):
+        child = launch(scope, *args, **kwargs)
+        children.append(child)
+        return child
+
+    def track_lookup(*args, **kwargs):
+        lookup.append(True)
+        assert len(children) == 2 and domain["_CONTROLLED_ENTRY"].scope.thread.is_alive()
+        assert contract.price.memory_bytes in ledger._capacity._owners.values()
+        assert dict(ledger._disk_capacity._owners) != owners[1]
+        return select(*args, **kwargs)
+
+    def track_write(path, *parts):
+        published.append(path.name)
+        write(path, *parts)
+
+    monkeypatch.setattr(join.ExecutionResourceScope, "launch", track_launch)
+    monkeypatch.setattr(join, "_select_lock", track_lookup)
+    monkeypatch.setattr(join, "_write_input", track_write)
+    if fault == "late_retirement":
+        join_monitor = join.ExecutionResourceScope._join_monitor
+
+        def veto_after_retirement(scope):
+            assert all(child.returncode == 0 for child in children)
+            assert not list(scratch.iterdir())
+            assert dict(ledger._capacity._owners) == owners[0]
+            assert dict(ledger._disk_capacity._owners) == owners[1]
+            join_monitor(scope)
+            raise RuntimeError("late metadata publication veto")
+
+        monkeypatch.setattr(join.ExecutionResourceScope, "_join_monitor", veto_after_retirement)
+
+    if fault is None:
+        remove_scratch = shutil.rmtree
+
+        def inspect_scratch(path, *args, **kwargs):
+            assert {child.name for child in path.iterdir()} == {
+                "quote.packet", "quote.ack", "reader.json",
+            }
+            return remove_scratch(path, *args, **kwargs)
+
+        monkeypatch.setattr(join.shutil, "rmtree", inspect_scratch)
+
+    options = dict(
+        lock_grant=replace(LOCK_PRICE, read_bytes=LOCK_PRICE.read_bytes - 1)
+        if fault == "lock_budget" else LOCK_PRICE,
+        metadata_grant=replace(contract.price, hash_bytes=contract.price.hash_bytes - 1)
+        if fault == "metadata_budget" else contract.price,
+        reader=(sys.executable, "-sB", str(fixture / "supervised_quote.py")),
+        quote=(sys.executable, "-sB", "-c", native_stub, ack.hex(), terminal.hex()),
+        directory=scratch, snapshot=observation, timeout=15,
+    )
+    result = []
+
+    def run():
+        result.append(join.supervise_generated_metadata(root, model, contract, **options))
+
+    if fault is None:
+        run()
+        assert result[0] == dict(execution_admitted=False, tensors=2, rotary_tables=1,
+                                 lock_read_bytes=LOCK_PRICE.read_bytes,
+                                 lock_hash_bytes=LOCK_PRICE.hash_bytes,
+                                 lock_directory_entries=LOCK_PRICE.directory_entries,
+                                 hash_bytes=contract.price.hash_bytes,
+                                 pread_bytes=contract.price.pread_bytes,
+                                 pread_calls=contract.price.pread_calls,
+                                 memory_bytes=contract.price.memory_bytes,
+                                 disk_bytes=contract.price.disk_bytes, **totals)
+    else:
+        reason = {
+            "lock_budget": "exact-lock read_bytes unfunded",
+            "metadata_budget": "metadata hash_bytes unfunded",
+            "terminal": "metadata terminal differs",
+            "blob": "metadata reader failed",
+            "late_retirement": "late metadata publication veto",
+        }.get(fault, "metadata acknowledgement differs")
+        with pytest.raises((ValueError, RuntimeError), match=reason):
+            run()
+        assert result == []
+    if fault in {"lock_budget", "metadata_budget"}:
+        assert not lookup and not children and not published
+    else:
+        assert lookup == [True] and all(child.returncode is not None for child in children)
+        expected = ["quote.packet", "reader.json"] if fault in {
+            None, "terminal", "late_retirement", "blob"} else ["quote.packet"]
+        assert published == expected
+    assert list(scratch.iterdir()) == []
+    assert dict(ledger._capacity._owners) == owners[0]
+    assert dict(ledger._disk_capacity._owners) == owners[1]
+    assert domain["_CONTROLLED_ENTRY"] is None
 
 
 @pytest.fixture
