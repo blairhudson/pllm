@@ -5,14 +5,15 @@ use std::time::{Duration, Instant};
 
 mod coordinate;
 mod source;
-pub use source::{SourceDealerRequest, SourceEvaluatorRequest};
 pub use coordinate::{
     AcceptedGamma, AcceptedIndex, AcceptedInverse, AcceptedNormalization, AcceptedProduct,
     AcceptedTruncation, GammaDealer, GammaPosition, GammaResources, IndexDealer, IndexPosition,
     IndexResources, InverseDealer, InversePosition, InverseResources, NormalizationDealer,
-    NormalizationPosition, NormalizationResources, ProductDealer, ProductPosition, ProductResources,
-    PublicGamma, PublicGammaPin, TruncationDealer, TruncationPosition, TruncationResources,
+    NormalizationPosition, NormalizationResources, ProductDealer, ProductPosition,
+    ProductResources, PublicGamma, PublicGammaPin, TruncationDealer, TruncationPosition,
+    TruncationResources,
 };
+pub use source::{SourceDealerRequest, SourceEvaluatorRequest};
 
 const ROW: Staging = Staging {
     ready: b"PLLMMR01",
@@ -38,6 +39,36 @@ pub trait ControlLink {
     fn send_material(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), Error>;
     /// Hold custody until EOF, cancellation or the absolute deadline.
     fn wait_for_retirement(&mut self, deadline: Instant) -> Result<(), Error>;
+
+    #[cfg(test)]
+    fn mock_pair_pins(&self, _descriptors: &mut [[u8; 32]; 2], _certificate: &mut [u8; 32]) {}
+
+    #[cfg(test)]
+    fn mock_pair_after_ack(&self, deadline: Instant) -> Instant {
+        deadline
+    }
+
+    #[cfg(test)]
+    fn mock_pair_arm(&mut self, _admission: [u8; 32]) {}
+
+    #[cfg(test)]
+    fn mock_pair_deliver(
+        &mut self,
+        _admission: [u8; 32],
+        _budget: &arithmetic::Budget,
+        _deadline: Instant,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn mock_pair_import(
+        &mut self,
+        _budget: &arithmetic::Budget,
+        _deadline: Instant,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 fn live(deadline: Instant) -> Result<(), Error> {

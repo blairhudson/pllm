@@ -43,7 +43,7 @@ fn successor_case(case: &str) -> bool {
     matches!(
         case,
         PAIR_SUCCESSOR | PAIR_ACK_LOSS | PAIR_ACK_ROLE | PAIR_ACK_BINDING | PAIR_ADMIT_LOSS
-    )
+    ) || mock_pair::Case::from_name(case).is_some()
 }
 const TERMINAL: u8 = 9;
 const GATE: [i64; 2] = [Q24, 0];
@@ -67,6 +67,26 @@ fn generated_pair_successor_waits_for_both_acknowledged_deliveries() {
         PAIR_ADMIT_LOSS,
     ] {
         run_pair(case, None);
+    }
+}
+
+#[test]
+fn generated_pair_successor_imports_one_opaque_mock_token_per_role() {
+    let stale = run_pair("post-norm-pair-mock-success", None).unwrap();
+    for fault in [
+        "stale-ack",
+        "descriptor",
+        "certificate",
+        "deadline",
+        "second-admit",
+        "malformed-delivered",
+        "swapped-token",
+        "altered-payload",
+    ] {
+        run_pair(
+            &format!("post-norm-pair-mock-{fault}"),
+            (fault == "stale-ack").then_some(stale),
+        );
     }
 }
 
@@ -144,6 +164,7 @@ fn generated_evaluator() {
     let dealer = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
     let peer = UnixStream::from(io::stderr().as_fd().try_clone_to_owned().unwrap());
     let mut link = Link::new(dealer, role);
+    link.mock_pair = mock_pair::Case::from_name(&case);
     link.lose_receipt = match (role, case.as_str()) {
         (1, LATE) => Some(b"PLLMIS01"),
         (1, GAMMA_LATE) => Some(b"PLLMGS01"),
@@ -270,6 +291,8 @@ fn generated_post_norm_pair_permit_second_terminal_send_loss() {
 }
 
 fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
+    use mock_pair::Case;
+    let mock = Case::from_name(case);
     let weights = weights();
     let projection = TiledProjection::new(2, WIDTH, &weights, 1, 1).unwrap();
     let budget = arithmetic::Budget::new(MEMORY).unwrap();
@@ -283,7 +306,17 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
     let trace = Rc::new(Trace::default());
     let links = [(d0, 0), (d1, 1)].map(|(socket, role)| Link {
         trace: trace.clone(),
-        replay_pair_ready: if role == 1 { stale } else { None },
+        replay_pair_ready: if role == 1 && mock.is_none() {
+            stale
+        } else {
+            None
+        },
+        stale_ack: if role == 1 && mock == Some(Case::StaleAck) {
+            stale
+        } else {
+            None
+        },
+        mock_pair: mock,
         lose_pair_terminal: role == 1 && case == PAIR_TERMINAL_LOSS,
         ..Link::new(socket, role)
     });
@@ -366,6 +399,28 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
         });
         assert_eq!(q24, [-30_688, -214_816]);
         assert_eq!(q24.map(|dot| dot.div_euclid(Q12)), [-8, -53]);
+    } else if let Some(mock) = mock {
+        assert_eq!(trace.pair_final.get(), 0b11);
+        let (acks, admits, delivered, entries, tokens) = match mock {
+            Case::Success | Case::SwappedToken | Case::AlteredPayload => {
+                (0b11, 0b11, 0b11, 1, 0b11)
+            }
+            Case::StaleAck => (0b11, 0, 0, 0, 0),
+            Case::Descriptor | Case::Certificate | Case::Deadline => (0b01, 0, 0, 0, 0),
+            Case::SecondAdmit => (0b11, 0b01, 0, 0, 0),
+            Case::MalformedDelivered => (0b11, 0b11, 0b01, 0, 0),
+        };
+        assert_eq!(trace.pair_ack.get(), acks, "{case}");
+        assert_eq!(trace.pair_admit.get(), admits, "{case}");
+        assert_eq!(trace.pair_delivered.get(), delivered, "{case}");
+        assert_eq!(trace.mock_delivery.get(), tokens, "{case}");
+        assert_eq!(callbacks.get(), entries, "{case}");
+        if entries == 1 {
+            assert!(matches!(result, Ok(None)), "{case}");
+        } else {
+            assert!(matches!(result, Err(Error::Context)), "{case}");
+        }
+        assert!(paths.iter().all(|path| !path.exists()));
     } else if successor_case(case) {
         assert_eq!(trace.pair_final.get(), 0b11);
         let (acks, admits, delivered, entries) = match case {
@@ -399,7 +454,11 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
         assert!(paths.iter().all(|path| !path.exists()), "{case}");
     }
     assert_eq!(budget.used_bytes(), 0, "{case}: dealer retained a charge");
-    trace.right_pair_ready.get()
+    if mock.is_some() {
+        trace.right_ack.get()
+    } else {
+        trace.right_pair_ready.get()
+    }
 }
 
 fn fill_pair_budget(budget: &arithmetic::Budget) -> crate::shared_allocation::Lease<'_> {

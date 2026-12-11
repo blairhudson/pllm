@@ -1095,6 +1095,18 @@ mutations, deadline after first ACK, second ADMIT send failure, and malformed
 DELIVERED. Separately reject swapped-role or replayed tokens at the mock
 import boundary without another import or a reissued slot.
 
+**Mock import selector (source-only; native run pending).**
+`masked_wire_reference::public_projection::residual_floor::row_energy::retained::owned::process::fixture::generated_pair_successor_imports_one_opaque_mock_token_per_role`
+uses the same 896-input pair and inherited role endpoints. The dealer sends
+one fixed-size public fixture record per role after both validated
+`DELIVERED` receipts. Each evaluator stages its local admission before pair
+I/O, burns it before validating the role and actual payload bytes, and checks
+that repeating the exact record cannot spend the slot again. The selector
+also checks prior-issuance ACK replay, independent descriptor and certificate
+mismatch, expiry after ACK 0, failed second `ADMIT`, malformed `DELIVERED`,
+wrong-role token, and changed payload bytes. It checks zero successor
+material bytes and the existing original-backing retirement observations.
+
 Actual per-role native import remains held on the combined-transcript review
 above, including fresh independent roots and binding of exact correction/key
 bytes to the actual native nonce and admission. The mock test cannot clear

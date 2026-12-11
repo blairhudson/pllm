@@ -7,6 +7,7 @@ use super::*;
 use std::{cell::Cell, io::Read, net::Shutdown, os::unix::net::UnixStream, rc::Rc, time::Instant};
 
 mod fixture;
+mod mock_pair;
 
 const PREFLIGHT: [u8; 1] = [1];
 const ROW_STAGED: &[u8; 8] = b"PLLMMS01";
@@ -359,6 +360,9 @@ struct Link {
     replay_pair_ready: Option<ControlFrame>,
     lose_pair_terminal: bool,
     corrupt_ack_byte: Option<usize>,
+    mock_pair: Option<mock_pair::Case>,
+    mock_import_slot: Option<mock_pair::ImportSlot>,
+    stale_ack: Option<ControlFrame>,
 }
 
 #[derive(Default)]
@@ -376,6 +380,8 @@ struct Trace {
     pair_ack: Cell<u8>,
     pair_admit: Cell<u8>,
     pair_delivered: Cell<u8>,
+    right_ack: Cell<Option<ControlFrame>>,
+    mock_delivery: Cell<u8>,
 }
 
 impl Link {
@@ -389,6 +395,9 @@ impl Link {
             replay_pair_ready: None,
             lose_pair_terminal: false,
             corrupt_ack_byte: None,
+            mock_pair: None,
+            mock_import_slot: None,
+            stale_ack: None,
         }
     }
 }
@@ -434,6 +443,13 @@ impl ControlLink for Link {
             self.trace
                 .pair_ack
                 .set(self.trace.pair_ack.get() | (1 << self.role));
+            if self.role == 1 && self.mock_pair.is_some() {
+                self.trace.right_ack.set(Some(*frame));
+                if let Some(stale) = self.stale_ack.take() {
+                    assert_ne!(*frame, stale);
+                    *frame = stale;
+                }
+            }
         }
         if frame.starts_with(b"PLLMUV01") {
             self.trace
@@ -444,6 +460,20 @@ impl ControlLink for Link {
     }
 
     fn send_control(&mut self, frame: &ControlFrame, deadline: Instant) -> Result<(), Error> {
+        use mock_pair::Case;
+        if self.role == 1 {
+            match self.mock_pair {
+                Some(Case::SecondAdmit) if frame.starts_with(b"PLLMUD01") => {
+                    return Err(Error::Context);
+                }
+                Some(Case::MalformedDelivered) if frame.starts_with(b"PLLMUV01") => {
+                    let mut malformed = *frame;
+                    malformed[0] ^= 1;
+                    return write(&mut self.socket, &malformed, deadline);
+                }
+                _ => {}
+            }
+        }
         if self
             .lose_receipt
             .is_some_and(|kind| frame.starts_with(kind))
@@ -514,5 +544,47 @@ impl ControlLink for Link {
             Ok(0) => Ok(()),
             _ => Err(Error::Context),
         }
+    }
+
+    fn mock_pair_pins(&self, descriptors: &mut [[u8; 32]; 2], certificate: &mut [u8; 32]) {
+        if self.role == 1 {
+            match self.mock_pair {
+                Some(mock_pair::Case::Descriptor) => descriptors[0][0] ^= 1,
+                Some(mock_pair::Case::Certificate) => certificate[0] ^= 1,
+                _ => {}
+            }
+        }
+    }
+
+    fn mock_pair_after_ack(&self, deadline: Instant) -> Instant {
+        if self.mock_pair == Some(mock_pair::Case::Deadline) {
+            Instant::now()
+        } else {
+            deadline
+        }
+    }
+
+    fn mock_pair_arm(&mut self, admission: [u8; 32]) {
+        if self.mock_pair.is_some() {
+            assert!(self.mock_import_slot.is_none());
+            self.mock_import_slot = Some(mock_pair::ImportSlot::new(self.role, admission));
+        }
+    }
+
+    fn mock_pair_deliver(
+        &mut self,
+        admission: [u8; 32],
+        budget: &arithmetic::Budget,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        mock_pair::deliver(self, admission, budget, deadline)
+    }
+
+    fn mock_pair_import(
+        &mut self,
+        budget: &arithmetic::Budget,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        mock_pair::import(self, budget, deadline)
     }
 }

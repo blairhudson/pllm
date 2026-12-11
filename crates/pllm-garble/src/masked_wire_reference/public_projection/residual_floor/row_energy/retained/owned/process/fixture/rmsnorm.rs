@@ -278,7 +278,16 @@ fn evaluate_gamma(
             );
             assert!(scanned.get());
             assert_eq!(retired.get(), Some(true), "{case}: evaluator {role}");
-            if matches!(case, PAIR_ACK_LOSS | PAIR_ACK_ROLE | PAIR_ACK_BINDING) {
+            if let Some(mock) = mock_pair::Case::from_name(case) {
+                if mock.expects_import(role) {
+                    result?;
+                } else {
+                    assert!(
+                        matches!(result, Err(Error::Context)),
+                        "{case}: evaluator {role}"
+                    );
+                }
+            } else if matches!(case, PAIR_ACK_LOSS | PAIR_ACK_ROLE | PAIR_ACK_BINDING) {
                 assert!(matches!(result, Err(Error::Context)));
             } else {
                 result?;

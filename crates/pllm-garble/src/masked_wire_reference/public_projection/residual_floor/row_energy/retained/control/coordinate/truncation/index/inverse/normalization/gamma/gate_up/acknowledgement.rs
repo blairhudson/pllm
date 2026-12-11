@@ -43,6 +43,7 @@ pub(super) fn binding(
     gamma_position: GammaPosition,
     gamma: &PublicGamma<'_>,
     rows: [&[i16; WIDTH]; 2],
+    #[cfg(test)] link: &impl ControlLink,
 ) -> Result<[u8; 32], Error> {
     if gamma.energy_guard != Some(15_032)
         || packed_digest(gamma.codes) != GAMMA
@@ -70,12 +71,23 @@ pub(super) fn binding(
             .chain_update(branch)
             .finalize()
     };
+    let pins: ([[u8; 32]; 2], [u8; 32]) = (
+        [descriptor(b"gate").into(), descriptor(b"up").into()],
+        CERTIFICATE,
+    );
+    #[cfg(test)]
+    let pins = {
+        let (mut descriptors, mut certificate) = pins;
+        link.mock_pair_pins(&mut descriptors, &mut certificate);
+        (descriptors, certificate)
+    };
+    let ([gate, up], certificate) = pins;
     Ok(Sha256::new()
         .chain_update(b"pllm.sigma.generated.successor-admission.v1\0")
         .chain_update(pair)
-        .chain_update(descriptor(b"gate"))
-        .chain_update(descriptor(b"up"))
-        .chain_update(CERTIFICATE)
+        .chain_update(gate)
+        .chain_update(up)
+        .chain_update(certificate)
         .chain_update(issuance)
         .finalize()
         .into())
@@ -86,6 +98,8 @@ pub(super) fn admit(
     binding: [u8; 32],
     deadline: Instant,
 ) -> Result<(), Error> {
+    #[cfg(test)]
+    let mut deadline = deadline;
     for (sent, received) in [(FINAL, ACK), (ADMIT, DELIVERED)] {
         for (role, link) in links.iter_mut().enumerate() {
             live(deadline)?;
@@ -96,6 +110,10 @@ pub(super) fn admit(
             receive(received, binding, role as u8, |record| {
                 link.read_control(record, deadline)
             })?;
+            #[cfg(test)]
+            if received == ACK && role == 0 {
+                deadline = link.mock_pair_after_ack(deadline);
+            }
         }
     }
     live(deadline)

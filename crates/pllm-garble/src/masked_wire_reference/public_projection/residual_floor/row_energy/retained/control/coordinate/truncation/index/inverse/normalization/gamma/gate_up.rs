@@ -245,7 +245,18 @@ impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {
             )?;
         let binding = pair_binding(self.0.binding, expected, row.position, gamma, rows, scanned)?;
         let admission = successor
-            .map(|_| acknowledgement::binding(binding, position, row.issuance, next, gamma, rows))
+            .map(|_| {
+                acknowledgement::binding(
+                    binding,
+                    position,
+                    row.issuance,
+                    next,
+                    gamma,
+                    rows,
+                    #[cfg(test)]
+                    &row.continuations[0],
+                )
+            })
             .transpose()?;
         let native_tile_charge = (0..TILES).try_fold(0, |bytes, tile| {
             let quote =
@@ -304,6 +315,10 @@ impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {
         if let (Some(admission), Some(on_admitted)) = (admission, successor) {
             acknowledgement::admit(links, admission, deadline)?;
             on_admitted();
+            #[cfg(test)]
+            for link in links {
+                link.mock_pair_deliver(admission, pair.lease.budget, deadline)?;
+            }
             return Ok(None);
         }
         // No marker before both staged receipts. These test-only sends are
@@ -394,7 +409,18 @@ impl<'b, Link: ControlLink> PendingGamma<'b, Link> {
             )?;
         let binding = pair_binding(self.binding, expected, row.position, gamma, rows, scanned)?;
         let admission = successor
-            .then(|| acknowledgement::binding(binding, position, row.issuance, next, gamma, rows))
+            .then(|| {
+                acknowledgement::binding(
+                    binding,
+                    position,
+                    row.issuance,
+                    next,
+                    gamma,
+                    rows,
+                    #[cfg(test)]
+                    &row.link,
+                )
+            })
             .transpose()?;
         let PendingGamma {
             _outputs: tiles,
@@ -423,6 +449,10 @@ impl<'b, Link: ControlLink> PendingGamma<'b, Link> {
             lease,
         };
         let link = &mut pair.predecessor.row.link;
+        #[cfg(test)]
+        if let Some(admission) = admission {
+            link.mock_pair_arm(admission);
+        }
         live(deadline)?;
         link.send_control(&frame(READY, binding, role), deadline)?;
         receive(GRANT, binding, role, |record| {
@@ -450,6 +480,8 @@ impl<'b, Link: ControlLink> PendingGamma<'b, Link> {
         link.send_control(&frame(STAGED, binding, role), deadline)?;
         if let Some(admission) = admission {
             acknowledgement::receive_admission(link, admission, role, deadline)?;
+            #[cfg(test)]
+            link.mock_pair_import(pair.lease.budget, deadline)?;
             link.wait_for_retirement(deadline)?;
             return Ok(None);
         }
