@@ -52,21 +52,25 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
     resources.observe()
     join, x = prepared.composition, prepared.rows
     q, kv = join.projection, join.kv
-    slots = join.exact_slots()
+    context_case = case in ("context", "late-context")
+    assert not context_case or not (native or pinned)
+    context = join.context_plan() if context_case else None
+    projection_slots = join.exact_slots()
+    slots = projection_slots + (context.exact_slots() if context_case else ())
     plan, session, request = q.plan, q.session.hex(), q.request.hex()
     _, products, inputs, steps = key._radix_kv_schedule(
         (prepared.keys[0], prepared.keys[-1]), (prepared.values[0], prepared.values[-1]),
     )
     q_products = q.bfv_products()
     assert tuple(p.projection.floor_operation() for p in (*products, *q_products)[::4]) == tuple(
-        slot.operation_id for slot in slots)
+        slot.operation_id for slot in projection_slots)
     assert all(a[1] is b[1] for a, b in zip(prepared.keys[-1], prepared.values[-1], strict=True))
     assert prepared.query_planes is prepared.keys[-1][-1][1]
     addresses = tuple((p.operation(), lane) for p in (*products, *q_products)
                       for lane in range(p.projection.heads * key.DIM))
     assert len(addresses) == len(set(addresses)) == 8704
     assert len(join.query.score_bounds) == 14 and all(len(head) == 5 for head in join.query.score_bounds)
-    assert sum(int(np.prod(s.shape)) for s in slots) == 2176
+    assert sum(int(np.prod(s.shape)) for s in projection_slots) == 2176
     assert int(np.prod(join.score_shape)) == 4480
     kv_wire = key._radix_k_wire_quote(products, steps, weight_frames=2)
     q_wire = _radix_q_wire_quote(q_products, join.operation())
@@ -75,9 +79,13 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
     fault_projection = {"late-v": products[-1], "late-q": q_products[-1]}.get(case)
     fail_at = (None if fault_projection is None else
                (fault_projection.operation(), fault_projection.projection.heads * key.DIM - 1))
-    cancelled_from = {"late-v": 9, "late-q": 10, "early-q": 9, "score": 11}[case]
+    cancelled_from = {"late-v": 9, "late-q": 10, "early-q": 9, "score": 11,
+                      "context": len(slots), "late-context": len(slots) - 1}[case]
+    success = case in ("score", "context")
+    scored = success or case == "late-context"
     score_op = join.score_operation()
-    capacity = sum(s.bits for s in slots) + 1
+    context_triples = context.triples() if context_case else ()
+    capacity = sum(s.bits for s in slots) + 1 + len(context_triples)
 
     class Inventory(LocalPreprocessingInventory):
         def cancel(self):
@@ -86,11 +94,11 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
                 assert set(self._exact_masks) == {s.operation_id for s in remaining}
                 assert set(self._triples) == (
                     {f"{s.operation_id}.carry.{i}" for s in remaining for i in range(1, s.bits)}
-                    | ({score_op} if case != "score" else set())
+                    | ({score_op} if not scored else set())
                 )
             super().cancel()
 
-    dealer = shared_mpc.ReferenceDealer(session, opened_element_budget=2176)
+    dealer = shared_mpc.ReferenceDealer(session, opened_element_budget=sum(int(np.prod(s.shape)) for s in slots))
     admission = dealer.admit_exact_session(request, slots)
     inventories = [Inventory(session, role, capacity=capacity) for role in (0, 1)]
     for slot in slots:
@@ -101,14 +109,17 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
             op = f"{slot.operation_id}.carry.{bit}"
             for inventory, triple in zip(inventories, dealer.multiplication_triples(slot.shape, op), strict=True):
                 inventory.add_triple(op, triple)
-    for inventory, triple in zip(inventories, dealer.multiplication_triples(join.score_shape, score_op), strict=True):
-        inventory.add_triple(score_op, triple)
+    for op, shape in ((score_op, join.score_shape), *context_triples):
+        for inventory, triple in zip(inventories, dealer.multiplication_triples(shape, op), strict=True):
+            inventory.add_triple(op, triple)
+    for inventory in inventories:
         inventory.bind_exact_admission(admission)
 
     async def run():
         fingerprints = "a" * 64, "b" * 64
         commitment = SharedSessionCommitment(
-            session, resident.PROFILE, plan.hex(), request, join.scale_fingerprint(), fingerprints,
+            session, resident.PROFILE, plan.hex(), request,
+            join.context_fingerprint(context) if context_case else join.scale_fingerprint(), fingerprints,
             2 * len(addresses) + capacity + len(kv.keys) + 1, schedule_digest=admission.schedule_digest,
         )
         a, b = asyncio.Queue(maxsize=2), asyncio.Queue(maxsize=2)
@@ -123,11 +134,29 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
             )
             for role, socket in enumerate(sockets)
         ]
-        owners = [handoff.NativeKeyCache(c, kv.keys, composition=join) for c in computes]
+        owners = [handoff.NativeKeyCache(c, kv.keys, composition=join, context=context) for c in computes]
         lifts = _RadixNativeLifts(resources, (plan, q.session), addresses, fail_at) if native else None
         issued, refusals, appends, saved, pending = set(), [], [[], []], {}, {}
         stats = {"profile": resident.PROFILE, "plan_sha256": plan.hex(), "resource_quote": quote,
                  "composition_sha256": join.operation().hex()}
+        if context_case:
+            stats = {
+                "status": "generated protected reference; BFV and centered lift stubbed",
+                "plan_sha256": plan.hex(), "composition_sha256": join.operation().hex(),
+                "context_sha256": context.operation("context").split(".")[0],
+                **context.element_estimate(),
+            }
+        if case == "late-context":
+            truncate = SharedComputeParty.truncate_exact
+
+            async def fail_context_floor(self, value, operation_id, **kwargs):
+                if operation_id == context.operation("context_floor"):
+                    assert len(self.preprocessing._exact_masks) == 1
+                    assert value.shape == (1, 14, 1, 64) and value.scale == (1 << 20) * context.value_scale
+                    raise ValueError("injected terminal context floor refusal")
+                return await truncate(self, value, operation_id, **kwargs)
+
+            monkeypatch.setattr(SharedComputeParty, "truncate_exact", fail_context_floor)
         if pinned:
             stats.update(qk_source_sha256=resident.QK_SHA256, kv_source_sha256=resident.KV_SHA256)
         rng = np.random.default_rng(97)
@@ -135,9 +164,11 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
         openings = []
 
         def terminal_open(left, right):
-            assert case == "score" and not openings
+            assert success and not openings
             assert all(owner._retired for owner in owners) and all(s.closed for s in sockets)
-            assert all(t.shape == (1, 14, 1, 5) and t.tensor_id == f"{score_op}.sum" for t in (left, right))
+            shape = (1, 14, 1, 64) if context_case else (1, 14, 1, 5)
+            op = f'{context.operation("context_floor")}.result' if context_case else f"{score_op}.sum"
+            assert all(t.shape == shape and t.tensor_id == op for t in (left, right))
             openings.append(left.tensor_id)
             return original_open(left, right)
 
@@ -197,6 +228,8 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
                     assert str(exc) == "injected final V lift refusal"
                 elif case == "early-q" and is_query:
                     assert str(exc) == "generated Q binding or resident generation differs"
+                elif case == "late-context" and is_query:
+                    assert str(exc) == "injected terminal context floor refusal"
                 else:
                     raise
                 refusals.append(role)
@@ -262,7 +295,7 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
             assert not openings
             floor_ops = [slot.operation_id for slot in slots[:min(cancelled_from, 10)]]
             assert appends == [floor_ops, floor_ops]  # Every K once; every V went through typed append.
-            if case != "score":
+            if not success:
                 assert sorted(refusals) == [0, 1] and result in (None, [None, None])
                 for role, owner in enumerate(owners):
                     assert owner._next == min(cancelled_from // 2, 5)
@@ -279,36 +312,48 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
                 lifts.cancel()
             await asyncio.gather(*(owner.retire() for owner in owners))
         assert all(s.closed for s in sockets) and all(inv.remaining == 0 for inv in inventories)
-        pairs = {"early-q": 4608, "late-v": 5120, "late-q": 8704, "score": 8704}[case]
+        pairs = {"early-q": 4608, "late-v": 5120}.get(case, 8704)
         if lifts is None:
             assert issued == {(r, a) for a in addresses[:pairs] for r in (0, 1)}
         else:
             assert tuple(lifts.issued) == addresses[:pairs] and len(lifts.retired) == 2 * pairs and not lifts.pending
             assert lifts.cancelled_addresses == len(addresses) - pairs and lifts.inner_bytes == 1831 * pairs
             stats["inner_lift_bytes"] = lifts.inner_bytes
-        assert all(c.runtime.stats.multiplication_rounds == cancelled_from * 24 + (case == "score")
-                   for c in computes)
+        rounds = sum(s.bits - 1 for s in slots[:cancelled_from]) + scored + len(context_triples)
+        assert all(c.runtime.stats.multiplication_rounds == rounds for c in computes)
         stats.update(signed_floors=cancelled_from, lift_pairs_spent=pairs,
-                     lift_addresses_cancelled=len(addresses) - pairs, terminal_openings=int(case == "score"))
-        if case != "score":
+                     lift_addresses_cancelled=len(addresses) - pairs, terminal_openings=int(success))
+        if context_case:
+            stats["observed_reference_multiplication_rounds_per_role"] = rounds
+            stats["observed_reference_mpc_uploaded_bytes_by_role"] = [
+                c.runtime.stats.uploaded_bytes for c in computes]
+        if not success:
             assert not openings
-            raise _ExpectedRadixRefusal({**stats, "retained_kv_rows_per_role": cancelled_from // 2,
-                                       "floor_slots_cancelled": len(slots) - cancelled_from, "score_triple_cancelled": True})
+            raise _ExpectedRadixRefusal({**stats, "retained_kv_rows_per_role": min(cancelled_from // 2, 5),
+                                       "floor_slots_cancelled": len(slots) - cancelled_from,
+                                       "score_triple_cancelled": not scored})
         resources.begin_terminal()
         resources.observe()
 
         def codes(row, projection, weights, bias):
             return tuple(v // (1 << wide.RADIX_FLOOR_BITS) for v in wide._scalar_oracle(
-                row, weights, bias, projection.codebook, projection.position, projection.target_scale,
+                row, weights, bias, projection.codebook, projection.position if projection.rotate else 0,
+                projection.target_scale,
             ))
 
-        k_source, _, q_source = prepared.sources
+        k_source, v_source, q_source = prepared.sources
         k_codes = [codes(row, projection, prepared.keys[0], k_source[1])
                    for row, projection in zip(x, kv.keys, strict=True)]
         q_codes = codes(x[-1], q, prepared.query_weights, q_source[1])
         expected = [[sum(q_codes[h * 64 + i] * k[h // 7 * 64 + i] for i in range(64))
                      for k in k_codes] for h in range(14)]
         scale = q.floor_scale * kv.keys[0].floor_scale
+        if context_case:
+            assert all(t.scale == context.value_scale for t in result)
+            v_codes = [codes(row, projection, prepared.values[0], v_source[1])
+                       for row, projection in zip(x, kv.values, strict=True)]
+            actual = shared_mpc.reconstruct(*result).view("<i8")[0, :, 0]
+            return {**stats, **_check_context(prepared, expected, v_codes, actual)}
         assert all(t.scale == scale for t in result)
         actual = shared_mpc.reconstruct(*result).view("<i8")[0, :, 0, :]
         np.testing.assert_array_equal(actual, expected)
@@ -317,6 +362,100 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
         return {**stats, **exact}
 
     return asyncio.run(run())
+
+
+def _check_context(prepared, scores, values, actual):
+    join = prepared.composition
+    score_scale = join.projection.floor_scale * join.kv.keys[0].floor_scale
+    unit = 1 << 20
+    expected = []
+    for head, row in enumerate(scores):
+        logits = [score * unit // (8 * score_scale) for score in row]
+        exps = [unit + x + x**2 // (2 * unit) for x in logits]
+        total = sum(exps)
+        reciprocal = (unit + 2) // 5
+        for _ in range(4):
+            reciprocal = reciprocal * (2 * unit - total * reciprocal // unit) // unit
+        probs = [exp * reciprocal // unit for exp in exps]
+        assert abs(sum(probs) - unit) <= 586
+        expected.append([
+            sum(p * words[(head // 7) * 64 + lane] for p, words in zip(probs, values, strict=True)) // unit
+            for lane in range(64)
+        ])
+    np.testing.assert_array_equal(actual, expected)
+    assert np.all(actual[:7] > 0)
+    assert np.all(actual[7:, ::2] < 0)
+    assert np.all(actual[7:, 1::2] > 0)
+
+    # FP64 reference uses original source matrices and exp-softmax, independent
+    # of admitted weights, exact masks, quadratic exponent and Newton schedule.
+    keys, values, query = prepared.sources
+
+    def project(row, source):
+        weights, bias = source
+        return (weights.astype(np.float64) @ row.astype(np.float64) + bias).reshape(-1, 64)
+
+    def rope(heads, position):
+        angle = position / key.linear.QWEN_THETA ** (np.arange(32) / 32)
+        lo, hi = np.split(heads, 2, axis=1)
+        return np.concatenate((lo * np.cos(angle) - hi * np.sin(angle),
+                               hi * np.cos(angle) + lo * np.sin(angle)), axis=1)
+
+    q = rope(project(prepared.rows[-1], query), 4)
+    k = np.stack([rope(project(row, keys), i).repeat(7, axis=0) for i, row in enumerate(prepared.rows)])
+    v = np.stack([project(row, values).repeat(7, axis=0) for row in prepared.rows])
+    logits = np.einsum("hd,thd->ht", q, k) / 8
+    exp = np.exp(logits - logits.max(axis=1, keepdims=True))
+    ref = np.einsum("ht,thd->hd", exp / exp.sum(axis=1, keepdims=True), v)
+    assert np.all(np.ptp(logits, axis=1) > 0) and np.all(np.ptp(v, axis=0) > 0)
+    error = actual / join.kv.values[0].floor_scale - ref
+    rms = np.sqrt(np.mean(ref**2))
+    nrmse = float(np.sqrt(np.mean(error**2)) / rms)
+    max_error = float(np.max(np.abs(error)) / rms)
+    assert nrmse <= 0.01 and max_error <= 0.05
+    return {"signed_context_codes": actual.size, "context_nrmse": nrmse, "context_max_error_over_rms": max_error}
+
+
+@pytest.mark.parametrize("case", ["context", "late-context"])
+def test_generated_resident_context(case, monkeypatch, tmp_path, admitted_darwin, record_property):
+    from examples.benchmarks.qwen_bumblebee_generated_context import fixture
+
+    prepared = resident.prepare_generated(*fixture(), session=b"s" * 32, request=b"r" * 32, context=True)
+    output = tmp_path / "bumblebee-context.json"
+    quote = resident.resource_quote()
+    reserve = quote["reserve_bytes"]
+    # Reuse the mocked host monitor to test report lifecycle only. This does
+    # not size or authorize a native context run.
+    policy = key._priced_policy(quote["launch_available_bytes"] - reserve, reserve)
+
+    def run(resources):
+        return _run(prepared, case, monkeypatch, resources, native=False, pinned=False)
+
+    if case == "late-context":
+        report = _qualify_radix_refusal(policy, run)
+        assert report["retained_kv_rows_per_role"] == 5
+        assert report["terminal_openings"] == 0 and report["floor_slots_cancelled"] == 1
+        assert not output.exists() and not list(tmp_path.glob(f".{output.name}-*"))
+    else:
+        key._controlled_report(output, policy, run)
+        report = json.loads(output.read_text())
+        assert report["complete"] and report["terminal_openings"] == 1
+        assert report["signed_context_codes"] == 896
+    assert report["estimated_beaver_elements"] == 4732
+    assert report["estimated_exact_mask_elements"] == 1218
+    assert report["estimated_carry_elements"] == 23772
+    record_property("generated_resident_context", json.dumps(report, allow_nan=False))
+
+
+def test_dense_resident_context_refuses_before_reference_material(monkeypatch):
+    def no_material(*args, **kwargs):
+        pytest.fail("unadmitted context reached material issuance")
+
+    monkeypatch.setattr(shared_mpc, "ReferenceDealer", no_material)
+    with pytest.raises(ValueError, match="public logit bound"):
+        resident.prepare_generated(*_fixture(), session=b"s" * 32, request=b"r" * 32, context=True)
+    with pytest.raises(ValueError, match="generated-only admission"):
+        _prepare().composition.context_plan()
 
 
 def _qualify(case, monkeypatch, tmp_path, *, native=False, pinned=False, cache=None):

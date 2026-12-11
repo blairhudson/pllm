@@ -30,8 +30,8 @@ class PreparedScore:
     composition: handoff.RadixKVQueryPlan
 
 
-def prepare_generated(rows, gamma, keys, values, query, *, session, request):
-    return _prepare(rows, gamma, (keys, values, query), session, request)
+def prepare_generated(rows, gamma, keys, values, query, *, session, request, context=False):
+    return _prepare(rows, gamma, (keys, values, query), session, request, context=context)
 
 
 def prepare_pinned(*, cache_root, session, request):
@@ -48,7 +48,9 @@ def prepare_pinned(*, cache_root, session, request):
     return _prepare(rows, gamma, (keys, (vw, vb), (qw, qb)), session, request, pins=pins)
 
 
-def _prepare(rows, gamma, sources, session, request, *, pins=()):
+def _prepare(rows, gamma, sources, session, request, *, pins=(), context=False):
+    if context and pins:
+        raise ValueError("resident context is generated-only")
     if (any(type(value) is not bytes or len(value) != 32 or not any(value) for value in (session, request))
             or session == request):
         raise ValueError("invalid composed radix session or request identity")
@@ -77,8 +79,11 @@ def _prepare(rows, gamma, sources, session, request, *, pins=()):
     query, bias_words, _ = wide.admit_radix(*ids, weights, bias, key.SCHEDULE[-1], book, heads=QUERY_HEADS)
     query.bfv_weight_planes(weights)
     join = handoff.WideQueryPlan(kv.keys, query, len(kv.keys))
+    composition = handoff.RadixKVQueryPlan(kv, join, generated_context=context)
+    if context:
+        composition.context_plan()
     return PreparedScore(rows, sources, keys, values, weights, wide._freeze_array(bias_words), planes[-1],
-                         handoff.RadixKVQueryPlan(kv, join))
+                         composition)
 
 
 def _source_array(array, shape):

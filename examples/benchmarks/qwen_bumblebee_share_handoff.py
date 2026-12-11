@@ -284,6 +284,7 @@ class RadixKVQueryPlan:
 
     kv: RadixKVPlan
     query: WideQueryPlan
+    generated_context: bool = False
 
     def __post_init__(self):
         if (type(self.kv) is not RadixKVPlan or type(self.query) is not WideQueryPlan
@@ -310,6 +311,20 @@ class RadixKVQueryPlan:
 
     def scale_fingerprint(self):
         return sha256(b"".join(row.operation() for row in self.kv.keys) + self.operation()).hexdigest()
+
+    def context_plan(self):
+        from pllm.runtime.shared_context import ExactDecodeContext
+
+        if not self.generated_context:
+            raise ValueError("resident context requires generated-only admission")
+        return ExactDecodeContext(
+            f"{self.score_operation()}.sum", self.projection.floor_scale * self.kv.keys[0].floor_scale,
+            self.query.score_bounds, tuple(row.operation().hex() for row in self.kv.values),
+            self.kv.values[0].floor_scale, tuple(row.floor_bounds for row in self.kv.values),
+        )
+
+    def context_fingerprint(self, context):
+        return sha256(bytes.fromhex(self.scale_fingerprint()) + context.operation("context").encode()).hexdigest()
 
 
 def _check_query_residues(residues):
@@ -398,7 +413,8 @@ async def _lift_residues(binding, operation, lanes, role, residues, lift_lane):
 class NativeKeyCache:
     """Generated-only role-local centered lift and shared KV append."""
 
-    def __init__(self, compute, bindings, *, query=None, resident=None, projected_kv=None, composition=None):
+    def __init__(self, compute, bindings, *, query=None, resident=None, projected_kv=None, composition=None,
+                 context=None):
         self._bindings = tuple(bindings)
         schedule = tuple((binding.phase, binding.position) for binding in self._bindings)
         raw = bool(self._bindings) and self._bindings[0].wire_kind != _KIND
@@ -421,9 +437,14 @@ class NativeKeyCache:
                 or projected_kv.keys != self._bindings or query is not None or raw_decode):
             raise ValueError("generated projected KV commitment differs")
         exact = composition or projected_kv or query
+        if composition is not None and composition.generated_context != (context is not None):
+            raise ValueError("resident context owner does not match generated admission")
+        if context is not None and (composition is None or context != composition.context_plan()):
+            raise ValueError("generated context does not bind the resident QK/KV composition")
         if (radix and (exact is None or compute.truncation_method != "exact"
                         or compute.preprocessing.exact_admission is None
-                        or compute.preprocessing.exact_admission.slots != exact.exact_slots())):
+                        or compute.preprocessing.exact_admission.slots != (
+                            exact.exact_slots() + (context.exact_slots() if context is not None else ())))):
             raise ValueError("radix join requires its peer-bound exact floor schedule")
         if (resident is not None) != raw_decode:
             raise ValueError("only a standalone wide decode requires a resident KV prefix")
@@ -437,7 +458,8 @@ class NativeKeyCache:
             operations += projected_kv.operation()
         scale_fingerprint = sha256(operations).hexdigest()
         if composition is not None:
-            scale_fingerprint = composition.scale_fingerprint()
+            scale_fingerprint = (composition.scale_fingerprint() if context is None
+                                 else composition.context_fingerprint(context))
             admission = compute.preprocessing.exact_admission
             if (commitment.schedule_digest != admission.schedule_digest
                     or commitment.graph_fingerprint != admission.graph_digest):
@@ -460,6 +482,7 @@ class NativeKeyCache:
         self._retired = False
         self._query = composition or query
         self._composition = composition
+        self._context = context
         self._query_spent = False
         self._projected_kv = projected_kv
         self._pending_key = None
@@ -691,7 +714,10 @@ class NativeKeyCache:
                 self._query_spent = True
                 if await peer.exchange("centered_lift.q_ready", operation.hex(), b"") != b"":
                     raise ValueError("invalid generated Q readiness frame")
-                return await self._score_resident(query, operation=binding.score_operation())
+                scores = await self._score_resident(query, operation=binding.score_operation())
+                if self._context is not None:
+                    return await self._context.run(self._compute, scores, values)
+                return scores
             if digits is not None:
                 raise ValueError("legacy Q does not accept radix products")
             self._query_spent = True
