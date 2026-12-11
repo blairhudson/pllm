@@ -3513,7 +3513,11 @@ the two published reports:
 The [comparison](../target/bumblebee-kv-attest-live.hFMX2rjH/comparison.json)
 recorded `match: true`: both selections are exactly
 `4ca4e34c16da5d175781d4bd8bab1af4dae14ff6f9dcef0da90d091142b5d455`.
-This is adoption evidence; no pin was installed or passed to a protected run.
+Independent adoption review approved that exact digest as the mandatory
+external pin for the ordered layer-0 K+V BF16 selection at revision
+`7ae557604adf67be50417f59c2c2f167def9a775` only. This approval does not
+extend to K-only, Q+K, other layers, revisions or token selections. No
+pin was installed or passed to a protected run.
 
 Wall time was 1.14 s. Preflight disk had 50,788,780 KiB free; launch
 headroom was 11,626,741,760 B, serialized minimum was 11,464,589,312 B,
@@ -3556,9 +3560,9 @@ tests/test_qwen_bumblebee_trained_key.py::test_live_pinned_radix_kv[late-v]
 tests/test_qwen_bumblebee_trained_key.py::test_live_pinned_radix_kv[projection]
 ```
 
-Both require `PLLM_BUMBLEBEE_PINNED_KV_SHA256` supplied from a separately
-reviewed adoption decision and `PLLM_BUMBLEBEE_PINNED_KV_CACHE` as an
-absolute offline cache root. No default, diagnostic report reader,
+Both require `PLLM_BUMBLEBEE_PINNED_KV_SHA256` supplied from the
+independent adoption decision above and `PLLM_BUMBLEBEE_PINNED_KV_CACHE`
+as an absolute offline cache root. No default, diagnostic report reader,
 K/QK fallback or candidate auto-adoption exists. Before any dealer
 issuance, the monitored source bridge authenticates the pinned config
 and full shard, verifies the ordered K+V selection on the same shard
@@ -3663,8 +3667,12 @@ gate; no wrapper or argument takes a candidate report.
    In the binding-only branch use
    `assert not {"PLLM_BUMBLEBEE_PINNED_KV_SHA256", "PLLM_BUMBLEBEE_PINNED_KV_CACHE", "CACHE", "REPORT"} & os.environ.keys()`.
    Change the real branch headroom assertion to `4_325_568_968`.
-   Supply the externally adopted pin and cache root only in the real
-   branch of a separately authorized invocation.
+   For the real branch of a separately authorized invocation, explicitly
+   set `PLLM_BUMBLEBEE_PINNED_KV_SHA256` to the reviewed external value
+   `4ca4e34c16da5d175781d4bd8bab1af4dae14ff6f9dcef0da90d091142b5d455`
+   and `PLLM_BUMBLEBEE_PINNED_KV_CACHE` to the absolute offline cache root.
+   Keep both unset for binding-only. The launcher does not supply the
+   pin or read either evidence report.
 
 After successful pytest exit, check both distinct aggregates using
 `"$PYTHON" -B -I - "$JUNIT" "$SCRATCH" <<'PY'` with the body below and
@@ -3715,8 +3723,9 @@ passed in the exact clean checkout with cache, report and pin unset; all
 11 hashes matched. The temporary checkout and TenSEAL staging were
 removed. The aggregate checker accepted two adapted generated JUnit
 fixtures and rejected a preexisting destination and an omitted arm.
-No new pytest process was needed in the FuseFSS window. Pin adoption
-and protected execution authorization remain separate.
+No new pytest process was needed in the FuseFSS window. The external pin
+is approved for the exact selection above; the combined launcher still
+requires independent review and protected execution remains unauthorized.
 
 Replace the generated launch floor with **4,325,568,968 B**, retaining
 the **2 GiB** ongoing reserve, **8 GiB** sampled owned aggregate RSS cap,
