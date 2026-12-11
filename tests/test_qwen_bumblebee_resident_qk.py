@@ -1,12 +1,14 @@
 """Generated and opt-in pinned score-only K/V/Q qualification."""
 
 import asyncio
+from contextlib import ExitStack
 from dataclasses import replace
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import struct
+import threading
 
 import numpy as np
 import pytest
@@ -49,29 +51,30 @@ def _prepare(native=False):
 
 
 def _run(prepared, case, monkeypatch, resources, *, native, pinned, approval=None):
+    with ExitStack() as custody:
+        return _run_owned(prepared, case, monkeypatch, resources, custody,
+                          native=native, pinned=pinned, approval=approval)
+
+
+def _run_owned(prepared, case, monkeypatch, resources, custody, *, native, pinned, approval):
+    context_case = case in ("context", "late-context")
+    prepared.check_execution_mode(context=context_case)
     if prepared.composition.refined_context != (approval is not None):
         raise ValueError("refined context requires its one-use approval")
-    if approval is None:
-        return _run_claimed(prepared, case, monkeypatch, resources, native=native, pinned=pinned)
-    if native or pinned or prepared.verified_pins or case not in ("context", "late-context"):
-        raise ValueError("approved context execution is checkpoint-free reference only")
-    from examples.benchmarks.qwen_bumblebee_context_proof import _ContextApproval
+    approval_quote = None
+    if approval is not None:
+        from examples.benchmarks.qwen_bumblebee_context_proof import _ContextApproval
 
-    if type(approval) is not _ContextApproval:
-        raise ValueError("invalid refined context approval")
-    quote = approval.claim(prepared, resources)
-    try:
-        return _run_claimed(prepared, case, monkeypatch, resources, native=False, pinned=False,
-                            approval=approval, approval_quote=quote)
-    finally:
-        approval.retire()
+        if native or pinned or prepared.verified_pins:
+            raise ValueError("approved context execution is checkpoint-free reference only")
+        if type(approval) is not _ContextApproval:
+            raise ValueError("invalid refined context approval")
+        approval_quote = approval.claim(prepared, resources)
+        custody.callback(approval.retire)
 
-
-def _run_claimed(prepared, case, monkeypatch, resources, *, native, pinned, approval=None, approval_quote=None):
     resources.observe()
     join, x = prepared.composition, prepared.rows
     q, kv = join.projection, join.kv
-    context_case = case in ("context", "late-context")
     assert not context_case or not pinned
     context = approval.context if approval is not None else join.context_plan() if context_case else None
     projection_slots = join.exact_slots()
@@ -108,7 +111,8 @@ def _run_claimed(prepared, case, monkeypatch, resources, *, native, pinned, appr
 
     class Inventory(LocalPreprocessingInventory):
         def cancel_setup(self):
-            super().cancel()
+            if not self._cancelled:
+                super().cancel()
 
         def cancel(self):
             if not self._cancelled:
@@ -122,7 +126,11 @@ def _run_claimed(prepared, case, monkeypatch, resources, *, native, pinned, appr
 
     dealer = shared_mpc.ReferenceDealer(session, opened_element_budget=sum(int(np.prod(s.shape)) for s in slots))
     admission = dealer.admit_exact_session(request, slots)
-    inventories = [Inventory(session, role, capacity=capacity) for role in (0, 1)]
+    inventories = []
+    for role in (0, 1):
+        inventory = Inventory(session, role, capacity=capacity)
+        custody.callback(inventory.cancel_setup)
+        inventories.append(inventory)
     for slot in slots:
         for inventory, mask in zip(inventories, dealer.exact_truncation_masks(
                 slot.shape, slot.operation_id, bits=slot.bits), strict=True):
@@ -390,9 +398,11 @@ def _run_claimed(prepared, case, monkeypatch, resources, *, native, pinned, appr
             assert all(t.scale == context.value_scale for t in result)
             v_codes = [codes(row, projection, prepared.values[0], v_source[1])
                        for row, projection in zip(x, kv.values, strict=True)]
+            resources.observe()
             actual = shared_mpc.reconstruct(*result).view("<i8")[0, :, 0]
             return {**stats, **_check_context(prepared, expected, v_codes, actual)}
         assert all(t.scale == scale for t in result)
+        resources.observe()
         actual = shared_mpc.reconstruct(*result).view("<i8")[0, :, 0, :]
         np.testing.assert_array_equal(actual, expected)
         exact = _check_fp64_scores(x, (k_source, q_source), actual, 1 / scale)
@@ -539,10 +549,12 @@ def test_approved_context_rejects_absent_swapped_downgraded_or_replayed_before_d
         prepared, approval = prepare(b"r" * 32)
         swapped, _ = prepare(b"t" * 32)
         downgraded = replace(prepared, composition=replace(prepared.composition, refined_context=False))
+        transplanted = replace(prepared, composition=swapped.composition)
         for candidate, token, message in (
             (prepared, None, "one-use approval"),
             (swapped, approval, "another prepared owner"),
-            (downgraded, approval, "one-use approval"),
+            (downgraded, approval, "execution identity"),
+            (transplanted, approval, "execution identity"),
         ):
             with pytest.raises(ValueError, match=message):
                 _run(candidate, "context", monkeypatch, resources, native=False, pinned=False, approval=token)
@@ -559,7 +571,30 @@ def test_approved_context_rejects_absent_swapped_downgraded_or_replayed_before_d
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("fault", ["second-role", "late-veto"])
+@pytest.mark.parametrize("case", ["score", "context"])
+def test_approved_context_mode_cannot_be_downgraded_without_token(case, monkeypatch, tmp_path, admitted_darwin):
+    from examples.benchmarks import qwen_bumblebee_generated_context as generated
+
+    def no_dealer(*args, **kwargs):
+        pytest.fail("downgraded request reached dealer")
+
+    monkeypatch.setattr(shared_mpc, "ReferenceDealer", no_dealer)
+
+    def run(resources):
+        prepared, _ = resident.prepare_approved_generated(
+            session=b"s" * 32, request=b"r" * 32, resources=resources,
+        )
+        downgraded = replace(prepared, composition=replace(
+            prepared.composition, refined_context=False, generated_context=case == "context",
+        ))
+        _run(downgraded, case, monkeypatch, resources, native=False, pinned=False)
+
+    with pytest.raises(ValueError, match="execution identity"):
+        key._controlled_report(tmp_path / "downgraded.json", generated.approval_policy(pinned=False), run)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("fault", ["second-role", "first-mask-role-1", "late-veto", "oracle-veto"])
 def test_approved_context_unwinds_without_open_or_publication(fault, monkeypatch, tmp_path, admitted_darwin):
     from examples.benchmarks import qwen_bumblebee_generated_context as generated
     from pllm.runtime import host_swap
@@ -567,12 +602,25 @@ def test_approved_context_unwinds_without_open_or_publication(fault, monkeypatch
 
     output = tmp_path / "approved.json"
     snapshot = host_swap.host_snapshot()
+    baseline = snapshot.copy()
     seen = []
     create = handoff.NativeKeyCache.__init__
     original_retire = handoff.NativeKeyCache.retire
     original_begin = key.ExecutionResourceScope.begin_terminal
+    scalar_oracle = wide._scalar_oracle
+    add_mask = LocalPreprocessingInventory.add_exact_truncation
     retired = []
+    inventories = []
     scope = None
+    vetoes = {"late-veto", "oracle-veto"}
+
+    def inject_mask(self, operation, mask):
+        if fault == "first-mask-role-1":
+            inventories.append(self)
+            if self.party == 1:
+                assert inventories[0].remaining == 1 and self.remaining == 0
+                raise ValueError("injected approved-context first mask refusal")
+        return add_mask(self, operation, mask)
 
     def inject_setup(self, compute, *args, **kwargs):
         seen.append(compute)
@@ -590,14 +638,29 @@ def test_approved_context_unwinds_without_open_or_publication(fault, monkeypatch
             snapshot["swap_used_bytes"] += snapshot["page_bytes"]
         return original_begin(resources, error, **kwargs)
 
+    def inject_oracle(*args, **kwargs):
+        result = scalar_oracle(*args, **kwargs)
+        if fault == "oracle-veto" and len(retired) == 2:
+            snapshot["swap_used_bytes"] += snapshot["page_bytes"]
+        return result
+
+    def observe_host():
+        # Force the oracle fault to reach the foreground gate; a background
+        # sample must not make a missing terminal observation look sufficient.
+        if fault == "oracle-veto" and threading.current_thread() is not threading.main_thread():
+            return baseline.copy()
+        return snapshot.copy()
+
     def not_opened(*args, **kwargs):
         pytest.fail("approved context opened despite refusal")
 
     monkeypatch.setattr(handoff.NativeKeyCache, "__init__", inject_setup)
     monkeypatch.setattr(handoff.NativeKeyCache, "retire", retire)
     monkeypatch.setattr(key.ExecutionResourceScope, "begin_terminal", inject_terminal)
+    monkeypatch.setattr(wide, "_scalar_oracle", inject_oracle)
+    monkeypatch.setattr(LocalPreprocessingInventory, "add_exact_truncation", inject_mask)
     monkeypatch.setattr(shared_mpc, "reconstruct", not_opened)
-    monkeypatch.setattr(host_swap, "host_snapshot", lambda: snapshot.copy())
+    monkeypatch.setattr(host_swap, "host_snapshot", observe_host)
 
     def run(resources):
         nonlocal scope
@@ -611,15 +674,20 @@ def test_approved_context_unwinds_without_open_or_publication(fault, monkeypatch
             with pytest.raises(ValueError, match="already claimed"):
                 approval.claim(prepared, resources)
 
-    error = ValueError if fault == "second-role" else ResourcePolicyViolation
-    message = "injected approved-context" if fault == "second-role" else None
+    error = ResourcePolicyViolation if fault in vetoes else ValueError
+    message = None if fault in vetoes else "injected approved-context"
     with pytest.raises(error, match=message):
         key._controlled_report(output, generated.approval_policy(pinned=False), run)
-    assert sorted(retired) == ([0] if fault == "second-role" else [0, 1])
-    assert len(seen) == 2 and all(c.preprocessing._cancelled and c.preprocessing.remaining == 0 for c in seen)
+    if fault == "first-mask-role-1":
+        assert not seen and not retired and [inv.party for inv in inventories] == [0, 1]
+    else:
+        assert sorted(retired) == ([0] if fault == "second-role" else [0, 1])
+        assert len(seen) == 2
+        inventories = [c.preprocessing for c in seen]
+    assert all(inv._cancelled and inv.remaining == 0 for inv in inventories)
     assert all(c.peer.socket.closed for c in seen)
-    assert all(bool(c.runtime._burn_ledger._burned) == (fault == "late-veto") for c in seen)
-    if fault == "late-veto":
+    assert all(bool(c.runtime._burn_ledger._burned) == (fault in vetoes) for c in seen)
+    if fault in vetoes:
         assert scope.first_failure["message"] == "resource policy swap growth violated"
     assert scope.monitor_exited and not scope.thread.is_alive()
     assert not output.exists() and not list(tmp_path.iterdir())

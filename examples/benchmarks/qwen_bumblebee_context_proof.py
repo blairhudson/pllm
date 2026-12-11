@@ -167,6 +167,7 @@ class _ContextApproval:
     """Internal, request-local approval with one claim and one attach per role."""
 
     def __init__(self, prepared):
+        prepared.check_execution_mode(context=True)
         owner = prepared.composition
         if not owner.refined_context:
             raise ValueError("refined context owner required")

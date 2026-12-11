@@ -28,7 +28,13 @@ class PreparedScore:
     query_bias: np.ndarray
     query_planes: tuple
     composition: handoff.RadixKVQueryPlan
+    _execution_identity: tuple
     verified_pins: tuple = ()
+
+    def check_execution_mode(self, *, context):
+        identity = self.composition.execution_identity()
+        if identity != self._execution_identity or context != (identity[0] != "score"):
+            raise ValueError("resident context execution identity differs from prepared request")
 
 
 def prepare_generated(rows, gamma, keys, values, query, *, session, request, context=False):
@@ -120,7 +126,7 @@ def _prepare(rows, gamma, sources, session, request, *, pins=(), context=False, 
     if context:
         composition.context_plan()
     return PreparedScore(rows, sources, keys, values, weights, wide._freeze_array(bias_words), planes[-1],
-                         composition, pins)
+                         composition, composition.execution_identity(), pins)
 
 
 def _source_array(array, shape):

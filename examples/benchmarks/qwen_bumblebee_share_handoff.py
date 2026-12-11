@@ -302,7 +302,14 @@ class RadixKVQueryPlan:
 
     def operation(self):
         return sha256(b"generated.bfv.radix255-kv-query.v1\0" + self.kv.operation()
-                      + self.query.operation()).digest()
+                      + self.query.operation()
+                      + (b"\0producer-box-context-v1" if self.refined_context else b"")).digest()
+
+    def execution_identity(self):
+        mode = ("refined-context" if self.refined_context else
+                "generated-context" if self.generated_context else "score")
+        q = self.projection
+        return mode, q.plan, q.session, q.request, self.operation()
 
     def score_operation(self):
         return f"{self.operation().hex()}.raw_qk"
