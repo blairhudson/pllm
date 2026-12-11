@@ -81,8 +81,13 @@ class Connection:
                 launch = subprocess.Popen if resources is None else lambda *a, **kw: resources.launch(
                     subprocess.Popen, *a, **kw,
                 )
+                flags = ["-I"]
+                if resources is not None and operator == NEXUS_DIAGONAL_ATTENTION:
+                    # Match the frozen evaluator origin check: a device cannot
+                    # contain a Python cache tree, including pre-existing pycs.
+                    flags.extend(["-B", "-X", "pycache_prefix=/dev/null"])
                 self.process = launch(
-                    [sys.executable, "-I", "-m", "pllm.runtime.ckks_provider", str(child.fileno())],
+                    [sys.executable, *flags, "-m", "pllm.runtime.ckks_provider", str(child.fileno())],
                     pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )

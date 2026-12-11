@@ -133,7 +133,7 @@ def encrypted_attention(engine, eager, phases, module, query, key, value, attent
 def _load_pinned_model(checkpoint, resources, model_class, config_class, dtype):
     from examples.benchmarks.openfhe_ckks_continuation import _locked_checkpoint_reader
 
-    with _locked_checkpoint_reader(checkpoint, resources) as (config, _):
+    with _locked_checkpoint_reader(checkpoint, resources, require_launch_headroom=True) as (config, _):
         return model_class.from_pretrained(
             checkpoint, config=config_class.from_dict(config), dtype=dtype,
             attn_implementation="eager", local_files_only=True, use_safetensors=True,
