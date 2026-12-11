@@ -59,6 +59,7 @@ def test_static_refusal_precedes_sampling(floor, free, reason):
 
 
 def test_main_invalid_quote_skips_scratch_and_telemetry(monkeypatch):
+    monkeypatch.setattr(sys, "argv", [gate.__file__])
     quote = Mock(return_value={"launch_available_bytes": gate.FLOOR - 1})
     monkeypatch.setitem(sys.modules, "examples.benchmarks.qwen_thor_diagonal_attention",
                         SimpleNamespace(nexus_resource_quote=quote))
@@ -71,7 +72,7 @@ def test_main_invalid_quote_skips_scratch_and_telemetry(monkeypatch):
     with pytest.raises(SystemExit) as refusal:
         runpy.run_path(gate.__file__, run_name="__main__")
     assert str(refusal.value) == "NEXUS preliminary refusal: reason=quote"
-    quote.assert_called_once_with()
+    quote.assert_called_once_with(serial_heads=False)
     scratch_dir.assert_not_called()
     disk.assert_not_called()
     snapshot.assert_not_called()
