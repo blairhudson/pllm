@@ -69,6 +69,8 @@ public:
         ++next_;
     }
 
+    std::size_t consumed() const { return next_; }
+
     void finish() {
         const bool complete = !closed_ && started_ && next_ == calls_.size();
         closed_ = true;

@@ -1,5 +1,6 @@
 from fractions import Fraction
 import os
+import re
 from subprocess import run
 import sys
 from types import SimpleNamespace
@@ -60,6 +61,21 @@ def test_post_mlp_refuses_false_admission_at_row_preflight():
     assert 256 * (Fraction(float(inward[0, 0]))**2 + Fraction(1e-6)) < Fraction(5, 32)
     with pytest.raises(ValueError, match="outside or uncertain"):
         control._row_preflight(inward)
+
+
+@pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_POST_MLP_PROBE"), reason="requires the frozen post-MLP probe")
+def test_post_mlp_native_consumes_both_phases_under_three_key_bound():
+    proc = run(
+        [sys.executable, "-m", "examples.benchmarks.openfhe_post_mlp_42",
+         "--openfhe-probe", os.environ["PLLM_OPENFHE_POST_MLP_PROBE"]],
+        capture_output=True, timeout=300, check=False,
+    )
+    assert proc.returncode == 0 and proc.stdout, proc.stderr
+    assert re.findall(rb"phase=(\d+) cumulative_key_calls=(\d+)", proc.stderr) == [(b"0", b"100"), (b"1", b"200")]
+    transitions = re.findall(rb"installed_keys=(\d+) imports_bytes=(\d+) reload_bytes=(\d+)", proc.stderr)
+    assert len(transitions) == 11 and max(int(count) for count, _, _ in transitions) == 3
+    assert all(int(loaded) > 0 for _, loaded, _ in transitions)
+    assert sum(int(reloaded) > 0 for _, _, reloaded in transitions) == 5
 
 
 @pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_POST_MLP_PROBE"), reason="requires the frozen post-MLP probe")

@@ -23,7 +23,7 @@ def test_three_key_schedule_from_admitted_fixture():
     states = trace.schedule(keys, 3, "offline")
     epoch, spool = trace.ingress(trace.records(trace.EPOCH), trace.AuthenticatedRequest(trace.EPOCH))
     result = trace.replay(calls, epoch, spool, states)
-    assert len(calls) == 200
+    assert [call[0] for call in calls] == [0] * 100 + [1] * 100
     wire = json.dumps(calls, separators=(",", ":")).encode()
     assert hashlib.sha256(wire).hexdigest() == "d61beeb16f795cde503858072cf6aec424f92c4e8501dc7bef29dad6761d4197"
     assert result["loads"] == trace.minimum_installs(keys, 3) == 11

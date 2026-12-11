@@ -403,11 +403,13 @@ not cover hostile local processes or remote roles.
 tuples from admitted packed steps, physical rotations and actual nonzero
 projection groups. Its consume operation takes the existing registry
 replacement as a callback; it evicts the farthest next use at capacity three
-and poisons the cursor on failure. The evaluator currently constructs this
-cursor at admission; **no live operator consumes it yet**. The existing
-stage-wide installs remain live. The generated contract tests pin 200 ordered
-calls, 11 installs and 5 reloads. Live cursor exhaustion must precede output
-before claiming that bound for native execution.
+and poisons the cursor on failure. Bound-v2 moves the admitted cursor into
+`ContinuationKeys`. Both phases consume it before each physical keyed call.
+Cursor exhaustion, registry retirement and spool closure precede the first
+terminal write. Other profiles retain their existing key policies. Generated
+controls pin 100 calls per phase, 11 installs and 5 reloads in total. A native
+test checks these counts on the existing supervised positive; native execution
+and a measured 42-bit authenticated read/hash/decode/install remain pending.
 
 Run `python -m pytest -q tests/test_openfhe_key_call_contract.py` for
 generated controls. Native fault controls are defined
