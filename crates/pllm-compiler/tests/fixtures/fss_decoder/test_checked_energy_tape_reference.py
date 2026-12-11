@@ -1,8 +1,8 @@
-"""Checkpoint-free record interval and tape floor for ordinary TensorV1 1+2.
+"""Checkpoint-free record and tape bounds for ordinary TensorV1 1+2.
 
 Prices scalar material steps, not wavefront peer exchanges. Each virtual
 material step gets one record per holder. SiLU's source-dependent sign width
-is priced at its minimum and optional clamps are excluded from the byte floor.
+and optional clamps are priced at their extremes to bound tape bytes.
 """
 
 from collections import Counter
@@ -46,6 +46,18 @@ def lookup(entries):
 def one_hot(entries):
     bits = (entries - 1).bit_length()
     return ENVELOPE + (8 + dcf_key(bits) if bits else 0)
+
+
+def silu_packets(lo, hi):
+    """Price a generated signed38/Q12 input corridor after ledger tightening."""
+    if not -(1 << 37) <= lo <= hi < 1 << 37:
+        raise ValueError("SiLU corridor exceeds signed38")
+    lower, upper = lo // 64, hi // 64
+    bits = max(10, 1 + max(upper, -1 - lower).bit_length())
+    packets = [conversion(6, bits + 6, bits), predicate(bits), PRODUCT, PRODUCT]
+    if lower < -1023 or upper > 1023:
+        packets.extend((predicate(bits), PRODUCT, PRODUCT))
+    return packets + [one_hot(1024), PRODUCT, PRODUCT]
 
 
 ARS12 = conversion(12, 50, 50)
@@ -124,10 +136,7 @@ def selection_packets(plan, prefix, padded_rows):
                 recipe.update(softmax_row(min(query + 1, prefix)))
             copies = shape[1]
         elif kind == "silu":
-            # TR6, sign predicate, B2A/Phi in the index ring, lookup,
-            # B2A/Phi in A50. Only the range-dependent clamp is optional.
-            recipe = Counter([conversion(6, 16, 10), predicate(10), PRODUCT, PRODUCT,
-                              one_hot(1024), PRODUCT, PRODUCT])
+            recipe = Counter(silu_packets(0, 0))
             copies = lanes
             optional_clamps += lanes
         elif kind == "greedy_token_selection":
@@ -141,7 +150,7 @@ def selection_packets(plan, prefix, padded_rows):
     return packets, optional_clamps
 
 
-def tape_floor(plan):
+def tape_bounds(plan):
     selections = (1, 2)
     packets = Counter()
     optional_clamps = 0
@@ -153,7 +162,15 @@ def tape_floor(plan):
     packets[PRODUCT] += len(selections)  # Final unscaled mask over both tokens.
     records = packets.total()
     packet_floor = sum(size * count for size, count in packets.items())
-    return records, records + 3 * optional_clamps, packet_floor + TAPE_OVERHEAD * records
+    file_floor = packet_floor + TAPE_OVERHEAD * records
+    # Signed38 input floors into signed32 with TR6. TR's only DCF key is
+    # six bits at either width, and both B2A packets are one ring triple.
+    # Charge the widest sign predicate plus the full clamp on every lane.
+    small = silu_packets(0, 0)
+    wide = silu_packets(-(1 << 37), (1 << 37) - 1)
+    max_records = records + (len(wide) - len(small)) * optional_clamps
+    max_packets = packet_floor + (sum(wide) - sum(small)) * optional_clamps
+    return records, file_floor, max_records, max_packets, max(max(packets), max(wide))
 
 
 def test_generated_norm_matches_existing_native_packet_census():
@@ -179,12 +196,25 @@ def test_generated_schedule_counts_both_selections_and_causal_masks():
     assert first["silu"].total() == second["silu"].total() == 4 * 7
 
 
-def test_pinned_full_width_tape_floor(pinned_metadata):
+def test_generated_silu_corridor_pricing_uses_signed_floor_and_absolute_clamp():
+    assert silu_packets(-512 * 64, 511 * 64)[:2] == [316, predicate(10)]
+    assert silu_packets(-512 * 64 - 1, 511 * 64)[:2] == [316, predicate(11)]
+    assert len(silu_packets(-1023 * 64, 1024 * 64 - 1)) == 7
+    assert len(silu_packets(-1023 * 64 - 1, 0)) == 10
+    assert silu_packets(0, 1024 * 64)[4:7] == [predicate(12), PRODUCT, PRODUCT]
+
+
+def test_pinned_full_width_tape_bounds(pinned_metadata):
     plan = pinned_semantic_plan(*pinned_metadata)
-    records, maximum, tape = tape_floor(plan)
-    assert (records, maximum, tape) == (10_463_138, 11_863_970, 9_240_362_688)
+    records, tape, maximum, payload_ceiling, largest = tape_bounds(plan)
+    assert (records, tape, maximum) == (10_463_138, 9_240_362_688, 11_863_970)
     # Compare with the existing pinned request-device formula. Both ends of
     # the record interval use the same indexed replay bucket.
     guard = 33 * (1 << (2 * records - 1).bit_length())
     assert guard == 33 * (1 << (2 * maximum - 1).bit_length()) == 1_107_296_256
     assert 3 * 3_973_580_800 + 2 * (tape + guard) + (2 << 30) == 34_763_543_936
+    assert largest == 43_256 < 16 << 20
+    assert payload_ceiling == 10_443_066_736
+    file_ceiling = payload_ceiling + maximum * TAPE_OVERHEAD
+    assert file_ceiling == 10_917_625_536 < 32 << 30
+    assert 3 * 3_973_580_800 + 2 * (file_ceiling + guard) + (2 << 30) == 38_118_069_632

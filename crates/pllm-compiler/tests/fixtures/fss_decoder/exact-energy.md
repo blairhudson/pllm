@@ -1887,20 +1887,24 @@ geometry and costs.
 
 That semantic pin is an input to the compiled program commitment, not the
 scalar receipt's `plan` field, which holds the **compiled program** digest.
-The publisher shard, layout, and rotary metadata commitments do not supply
-the canonical coefficient streams. Independently deriving `input_digest` and
-`source` still needs authorized authenticated weight ranges: ordered IEEE
-bytes for the former, Q12 words for the latter, and the specified rotary
-encoding for both. `pinned_source_reference.py` implements bounded authenticated
-streaming of those ranges. Independent review accepted these reference
-results for `1534c45b`; they do not establish native parity or activation:
+The reviewed `1534c45b` source-only oracle completed and retired after
+streaming the authenticated publisher ranges. It hashed ordered IEEE bytes
+for `input_digest`, Q12 words for `source`, and the specified rotary encoding
+for both. These accepted reference pins have not been compared with native
+output and do not authorize activation:
 
 | Full-width source commitment | SHA-256 |
 | --- | --- |
 | Ordered IEEE `input_digest` | `0b8e9708f8bc3c44ccaa8b1aa46d4731efdc190ba5d3f50e4b67cca63435e3d8` |
 | Q12 `source` | `229f5b1f2951a1717f60b7693f0911344f40b6f5f6f590f0b78da6210d0c6671` |
 
-##### Independent holder tape floor
+The witnessed handoff records completion, worker retirement and the matching
+semantic pin above. The acceptance message does not include the raw
+resource summary, so elapsed time, sampled peak RSS, minimum headroom and
+disk, swap deltas and final sample counters are not reported here. Source-only
+telemetry cannot qualify a native scan or protected request.
+
+##### Independent holder tape and request-device bounds
 
 `test_checked_energy_tape_reference.py` enumerates material steps from the
 public graph for ordinary checked-energy TensorV1. Fixed geometry gives two
@@ -1912,27 +1916,43 @@ exchanges. Tiny schedule controls cover causal support and both selections;
 the RMS and unclamped SiLU step counts agree with existing generated Rust
 assertions. The census itself does not invoke native code.
 
-| Full-width 1+2 quantity | Per holder |
+| Full-width 1+2 quantity | Bytes or records |
 | --- | ---: |
-| Mandatory records | 10,463,138 |
-| Records if every SiLU lane adds the three-step clamp | 11,863,970 |
-| Minimum external-AAD tape record bytes | 9,240,362,688 |
-| Indexed replay guard bytes at either end of that interval | 1,107,296,256 |
+| Mandatory records per holder | 10,463,138 |
+| Maximum records per holder | 11,863,970 |
+| Largest packet ceiling | 43,256 |
+| Cumulative packet ceiling per holder | 10,443,066,736 |
+| External-AAD tape byte floor per holder | 9,240,362,688 |
+| External-AAD tape byte ceiling per holder | 10,917,625,536 |
+| Indexed replay file bytes per holder (same bucket for either end) | 1,107,296,256 |
+| Request-device floor, including reserve | 34,763,543,936 |
+| Request-device ceiling, including reserve | 38,118,069,632 |
 
 The first selection contributes 5,228,712 records and the second 5,234,424.
 Each includes 1,432,074 RMS/sticky records and 607,740 tournament records.
 The final two token masks add one record each.
 
-The floor prices conversions, ring triples, nontrivial comparisons, and
-lookup and compact one-hot packets from their layouts, plus 40 B of
-external-AAD record framing. Source-dependent SiLU sign predicates use the
-minimum 10-bit width; optional clamps and fixed file headers add nothing
-to the floor. Under the scalar comparator's existing formula (three source
-owners, two tapes and guards, 2 GiB reserve), the corresponding request-device
-floor is **34,763,543,936 B (32.38 GiB)**,
-separate from the 7,110,437,712 B diagnostic launch preflight. The tape floor
-is below the per-holder cap and cannot establish fit, actual usage, or exact
-holder pins.
+The census prices transport packet bounds plus 40 B per external-AAD
+record. It brackets all 466,944 SiLU visits: minimum 10-bit sign predicate
+without a clamp, up to a 32-bit predicate and three more steps for the clamp.
+TR6 and triple packet sizes stay constant across this range; the largest
+packet is the 32-chunk RMS inverse lookup. The 16 MiB packet, 32 GiB
+decoder cumulative and file, and 4 GiB indexed replay file caps all clear
+statically for this schedule. The replay file uses 33 bytes per indexed
+slot and is separate from its live memory.
+
+The request-device bracket is **32.38–35.50 GiB**, using the comparator's
+three pinned 3,973,580,800 B source owners, two tapes, two replay files and
+2 GiB reserve. A fresh scratch-device reading at or above the ceiling
+closes that disk arithmetic; below the floor proves a refusal; between
+the two, fit depends on the actual tape price. The 7,110,437,712 B diagnostic
+launch preflight is a separate gate. A read-only December 11 `target/`
+sample had 42,180,120,576 B free, 4,062,050,944 B above this ceiling; use a
+fresh reading on the actual scratch device when admitting the request.
+Neither the disk ceiling nor tape and
+replay file caps price native scan/compile peak, live dealer/evaluator and
+replay memory, or observed RSS. These are ordinary checked-energy bounds,
+separate from the diagnostic profile and native parity.
 
 Schedule tags, geometry, semantic digest, and ordered operation identities
 come from public metadata. Exact tape count and cumulative packet bytes
@@ -1953,8 +1973,17 @@ still needs these certificates; source hashes cannot substitute for them:
 | Ordered node seals | Replay scalar interval tightening and squared row-energy propagation for every node, including local ops. Seal ordered op code, padded shape, tight scalar/energy, and optional dot/affine certificates; combine the ledger digest with Q12 source, ordinary profile, capacity, TensorV1, semantic digest and geometry. |
 
 Replay requires authenticated coefficients but no protected inference. The
-tiny reference cannot bind the separate diagnostic profile. The full-width
-ordinary program digest and exact holder tape counts remain unpinned.
+generator can feed the same independently authenticated, named BF16 ranges
+through the existing nearest-even Q12 conversion, accumulating bounded
+per-tensor and per-row statistics plus the gamma-weighted passes. The replay
+needs the semantic graph's name/ordinal and transpose mapping, exact affine
+and bias words, pinned rotary words, and the ordered per-node certificate
+chain; it must verify the accepted IEEE, Q12 and semantic pins before
+releasing a program digest or per-SiLU corridor census. Only digests came
+out of the accepted source-only run, so its output alone cannot supply these
+statistics. The tiny direct-source witness cannot bind a separate diagnostic
+profile or any resolved identity it does not model. The full-width ordinary
+program digest and exact holder tape counts remain unpinned.
 
 PUMA still needs the sealed proof-free leaf wired through compact RMS/rotary
 caller query and control accounting. Its current universal validation quote
