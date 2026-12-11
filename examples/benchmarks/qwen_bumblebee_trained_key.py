@@ -703,6 +703,16 @@ def _radix_k_wire_quote(products, schedule, *, weight_frames=1):
     )
 
 
+def _encode_projection_row(encode, rows, index):
+    return encode(rows[index])
+
+
+def _complete_projection_reply(consume, phase, position, residues, limb):
+    if limb is None:
+        return consume(phase, position, residues)
+    return consume(phase, position, residues, limb)
+
+
 def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, public_rope=False,
               raw_bindings=None, limbs=None, resources=None, radix=False, radix_value_bindings=None):
     from tenseal import sealapi as seal
@@ -781,10 +791,8 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, 
             rotated = _key_layout(share.astype(linear.SHARE_DTYPE))
             if consume is None:
                 _send(terminal, encode_frame(_header("rotated_provider_key", phase, position), rotated.tobytes()))
-            elif limb is None:
-                consume(phase, position, rotated)
             else:
-                consume(phase, position, rotated, limb)
+                _complete_projection_reply(consume, phase, position, rotated, limb)
 
 
 def _biased_plan(weights, bias, activation_scale, position, *, public_plan=None):
@@ -1084,7 +1092,8 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
                     resources.check()
                 started = perf_counter()
                 query = seal.Ciphertext()
-                encryptor.encrypt_symmetric(coefficient._polynomial(seal, input_rows[row]), query)
+                polynomial = _encode_projection_row(lambda plane: coefficient._polynomial(seal, plane), input_rows, row)
+                encryptor.encrypt_symmetric(polynomial, query)
                 payload = coefficient.save_frame(query, directory / "query", coefficient.CIPHERTEXT_BYTES)
                 request = encode_frame(_header("coefficient_query", phase, position, limb), payload)
                 _send(connection, request, resources)
@@ -1113,10 +1122,8 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
                     raw = _payload(frame, "rotated_provider_key", phase, position, SHARE_BYTES)
                     shares.append((rotated, np.frombuffer(raw, dtype=linear.SHARE_DTYPE).reshape(rotated.shape)))
                     terminal_bytes = len(frame)
-                elif limb is None:
-                    consume_client(phase, position, rotated)
                 else:
-                    consume_client(phase, position, rotated, limb)
+                    _complete_projection_reply(consume_client, phase, position, rotated, limb)
                 records.append({
                     "phase": phase, "position": position, "masked_reply_noise_bits": noise,
                     **({} if raw_dot else {"rotation_fraction_bits": bits, "signed_code_bound_with_bias": bound}),

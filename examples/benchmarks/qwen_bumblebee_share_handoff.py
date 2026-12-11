@@ -356,6 +356,26 @@ def radix_frame(binding, role, digits, residues, *, join=None):
     return encode_frame(_radix_header(binding, role, digits, join), residues.tobytes())
 
 
+def _check_radix_reply(binding, role, digits, join, frame):
+    expected = _radix_header(binding, role, digits, join)
+    size = binding.heads * key.DIM * key.linear.SHARE_DTYPE.itemsize
+    decoded = decode_frame(frame, max_header=key.linear.SHARE_HEADER_LIMIT, max_payload=size)
+    if decoded.header != expected or type(decoded.header.get("role")) is not int or len(decoded.payload) != size:
+        raise ValueError("radix product frame binding differs")
+    residues = np.frombuffer(decoded.payload, dtype=key.linear.SHARE_DTYPE)
+    if np.any(residues >= key.MODULUS):
+        raise ValueError("noncanonical radix product residues")
+    return expected["operation"], residues
+
+
+def _radix_query_input(planes, product):
+    return planes[product.digits[0]]
+
+
+def _complete_radix_query_reply(consume, residues, *metrics):
+    return consume(residues, *metrics)
+
+
 @dataclass(frozen=True)
 class LocalKeyRow:
     binding: KeyPlan
@@ -686,15 +706,7 @@ class NativeKeyCache:
             raise ValueError("invalid staged radix product order or frame")
         if digits != RADIX_PRODUCTS[-1] and client_bias is not None:
             raise ValueError("radix bias is accepted only on the final product")
-        expected = _radix_header(binding, role, digits, join)
-        size = binding.heads * key.DIM * key.linear.SHARE_DTYPE.itemsize
-        decoded = decode_frame(frame, max_header=key.linear.SHARE_HEADER_LIMIT, max_payload=size)
-        if decoded.header != expected or type(decoded.header.get("role")) is not int or len(decoded.payload) != size:
-            raise ValueError("radix product frame binding differs")
-        residues = np.frombuffer(decoded.payload, dtype=key.linear.SHARE_DTYPE)
-        if np.any(residues >= key.MODULUS):
-            raise ValueError("noncanonical radix product residues")
-        operation = expected["operation"]
+        operation, residues = _check_radix_reply(binding, role, digits, join, frame)
         lanes = tuple((bound, binding.lift_scale) for bound in binding.weight_limb_bounds[digits[1]])
         words = await _lift_residues(binding, operation, lanes, role, residues,
                                      lambda *lane: self._lift_lane(take_endpoint, *lane))

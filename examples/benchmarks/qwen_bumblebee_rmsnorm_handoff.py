@@ -204,3 +204,158 @@ class _DryHandoff:
                     raise ValueError("dry RMSNorm missing or wrong role grant, owner or peer")
             if _execution_pin(self._screen._prepared) != self._pins.execution:
                 raise ValueError("dry RMSNorm ordered execution planes differ from pin")
+
+    def enroll(self, first, second):
+        """Spend the dry pair on a local discriminator, never on a cache."""
+        self.bind_pair(first, second)
+        return _LocalProjection(self._screen._prepared, self._roles, self._lock)
+
+
+class _LocalProjection:
+    """In-process attribution only; encoder callbacks are trusted and test-only."""
+
+    def __init__(self, prepared, roles, lock):
+        self._lock = lock
+        self._roles = roles
+        owner = prepared.composition
+        self._session = owner.projection.session
+        self._request = owner.projection.request
+        self._join = owner.operation()
+        kv, products, rows, _ = _key._radix_kv_schedule(
+            (prepared.keys[0], prepared.keys[-1]), (prepared.values[0], prepared.values[-1]),
+        )
+        handles = {(binding.phase, binding.position): planes for binding, planes in prepared.keys[-1]}
+        if (kv != owner.kv or prepared.query_planes is not handles[("decode", 4)]
+                or any(plane is not handles[(p.projection.phase, p.projection.position)][p.digits[0]]
+                       for p, plane in zip(products, rows, strict=True))):
+            raise ValueError("local projection sealed row handle differs")
+        # Bytes are already immutable. Keep private ndarray metadata and reuse
+        # the same sealed low/high pair wherever the position appears.
+        handles = {step: tuple(plane.view() for plane in planes) for step, planes in handles.items()}
+        for planes in handles.values():
+            _wide.validate_radix_activation_planes(planes)
+            for plane in planes:
+                screen.box._require_bytes_backing(plane)
+        self._kv_rows = tuple(handles[(p.projection.phase, p.projection.position)][p.digits[0]] for p in products)
+        self._query_planes = handles[("decode", 4)]
+        self._kv_count = len(products)
+        self._products = products + owner.projection.bfv_products()
+        self._cursor = 0
+        self._lease = None
+        self._ready = False
+        self._replies = {}
+        self._accepted = set()
+        self._closed = False
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("local projection enrollments cannot be copied or serialized")
+
+    def _retire(self):
+        self._closed = True
+        self._lease = None
+        self._ready = False
+        self._replies.clear()
+        self._accepted.clear()
+        self._kv_rows = self._query_planes = ()
+
+    def close(self):
+        with self._lock:
+            incomplete = self._cursor != len(self._products)
+            self._retire()
+            if incomplete:
+                raise ValueError("local projection closed with missing delivery")
+
+    def dispatch(self, product, encode):
+        """Run the trusted synthetic encoder and its two private reply senders."""
+        wire = _resident.handoff
+        with self._lock:
+            if self._closed:
+                raise ValueError("local projection already retired")
+            expected = self._products[self._cursor]
+            if self._lease is not None or type(product) is not type(expected) or product != expected:
+                self._retire()
+                raise ValueError("local projection dispatch order differs")
+            product = expected
+            index = self._cursor
+            lease = self._lease = object()
+            kv_rows, query_planes = self._kv_rows, self._query_planes
+        binding = product.projection
+
+        def complete(role, residues):
+            with self._lock:
+                if self._lease is not lease:
+                    raise ValueError("local projection stale sender")
+                try:
+                    if role in self._replies:
+                        raise ValueError("local projection duplicate sender")
+                    frame = wire.radix_frame(binding, role, product.digits, residues, join=self._join)
+                    issued = object(), frame
+                    self._replies[role] = issued
+                    return issued
+                except BaseException:
+                    self._retire()
+                    raise
+
+        def sender(role):
+            if index < self._kv_count:
+                def send(residues):
+                    return _key._complete_projection_reply(
+                        lambda phase, position, raw, limb: complete(role, raw),
+                        binding.phase, binding.position, residues, product,
+                    )
+            else:
+                def send(residues):
+                    return wire._complete_radix_query_reply(lambda raw: complete(role, raw), residues)
+            return send
+
+        try:
+            client, provider = sender(0), sender(1)
+
+            def encode_view(plane):
+                return encode(plane.view(), client, provider)
+
+            if index < self._kv_count:
+                _key._encode_projection_row(encode_view, kv_rows, index)
+            else:
+                encode_view(wire._radix_query_input(query_planes, product))
+            with self._lock:
+                if self._lease is not lease or len(self._replies) != 2:
+                    raise ValueError("local projection missing sender completion")
+                self._ready = True
+                return self._replies[0], self._replies[1]
+        except BaseException:
+            with self._lock:
+                self._retire()
+            raise
+
+    def accept(self, role, owner, peer, session, request, receipt, frame):
+        """Check exact issued reply, then the same wire checks as both cache paths."""
+        with self._lock:
+            if self._closed:
+                raise ValueError("local projection already retired")
+            if (type(role) is not int or role not in (0, 1) or owner is not self._roles[role].owner
+                    or type(peer) is not bytes or peer != self._roles[role].peer):
+                raise ValueError("local projection role, owner or peer differs")
+            try:
+                issued = self._replies.get(role)
+                if (type(session) is not bytes or session != self._session
+                        or type(request) is not bytes or request != self._request
+                        or not self._ready or role in self._accepted
+                        or issued is None or receipt is not issued[0] or type(frame) is not bytes):
+                    raise ValueError("local projection reply attribution differs")
+                product = self._products[self._cursor]
+                _resident.handoff._check_radix_reply(product.projection, role, product.digits, self._join, frame)
+                if frame != issued[1]:
+                    raise ValueError("local projection reply bytes differ")
+                self._accepted.add(role)
+                if len(self._accepted) == 2:
+                    self._cursor += 1
+                    self._lease = None
+                    self._ready = False
+                    self._replies.clear()
+                    self._accepted.clear()
+                    if self._cursor == len(self._products):
+                        self._retire()
+            except BaseException:
+                self._retire()
+                raise
