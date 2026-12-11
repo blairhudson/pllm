@@ -145,6 +145,45 @@ def framed(raw_words, rows, columns):
     )
 
 
+def i64le_remaining_work_floor(norm_words, fast_words, frames, room):
+    """Independently count omitted work for the unchanged scanner composition."""
+    assert fast_words % FRAME_WORDS == 0
+    # integer_bounds.rs: minimum payload extent on the pinned 64-bit target.
+    # Pending: Vec header + 3 usize + 5 u128. Each enum slot below must
+    # accommodate its largest payload; discriminants, padding and small
+    # endpoints can only increase the original quote.
+    core_pending = 24 + 3 * 8 + 5 * 16
+    core_entry = 7 * core_pending + 24 * 8 + (8 + 8 + 2 * 4 + 12 + 4 + 4 + 8)
+    core_value = 4 * 8 + (32 + 5 + 6 + 5) * 16 + 24 * 8 + (8 + 8 + 12 + 4 * 8 + 4 + 12 + 8)
+    # source_norms.rs: KN + 48, and the adapter V. Source Pending adds
+    # four usize and a Vec header around the optional matrix scan.
+    source_pending = 4 * 8 + core_pending + 24
+    source_append = 5 * source_pending + 32 * 8 + 16 + 3 * 16 + 48
+    adapter_append = 2 * 8 + 2 * 8 + 2 * 16 + 8
+    norm_singletons = norm_words * (source_append + adapter_append + core_entry + core_value)
+
+    # Fixed-lane successful quote excludes referent traffic and all scratch.
+    # Count only the fast matrix branch: original F32 read, Q18 store, scanner
+    # SHA read, and full-frame zero-init/wipe. Writer write/SHA already in floor.
+    scanner_views = fast_words * (4 + 8 + 8)
+    scratch = (fast_words // FRAME_WORDS) * 2 * FRAME_WORDS * 8
+    # public_byte_write_logical_quote_v1: both writers still own H+V=27
+    # per frame and 46*F control work. Leave the private typed slot size F open.
+    writer_calls_and_visits = 2 * frames * 27
+    additional = norm_singletons + scanner_views + scratch + writer_calls_and_visits
+    return {
+        "norm_singletons": norm_words,
+        "norm_partial_units_per_singleton": source_append + adapter_append + core_entry + core_value,
+        "norm_singleton_work_lower_bound": norm_singletons,
+        "fast_scanner_f32_q18_and_sha_views": scanner_views,
+        "fast_scanner_frame_zero_init_and_wipe": scratch,
+        "byte_writer_calls_and_visits_only": writer_calls_and_visits,
+        "signed_i8_maximum_work_for_i64le": 0,
+        "additional_work_lower_bound": additional,
+        "over_remaining_before_other_controls": additional - room,
+    }
+
+
 def qwen_4_plus_2_ledger():
     """Reconcile disjoint, partial quotes; do not use these for admission."""
     layers, width, intermediate, kv, vocab = 24, 896, 4864, 128, 151_936
@@ -198,6 +237,11 @@ def qwen_4_plus_2_ledger():
     receipt_partial = common + 2 * raw_bytes + coefficient_write
     typed_i64le_floor = common + 2 * (raw_bytes + q18_bytes)
     assert (receipt_partial - remaining, replay_write) == (449_746_154_283, 546_605_794_424)
+    # The 96 block-certificate requests cover Q/K matrices and Q/K biases;
+    # the V bias and inline gamma tensors don't run BlockScan.
+    norm_words = qk_words + layers * (width + kv)
+    i64le = i64le_remaining_work_floor(norm_words, matrix_words, frames, remaining - typed_i64le_floor)
+    assert (norm_words, i64le["over_remaining_before_other_controls"]) == (22_044_672, 6_821_548_799)
     return {
         "scope": "pinned Qwen 4+2, 64-bit logical work, incomplete; never admission",
         "geometry": {"tensors": len(tensor_sizes), "source_words": words, "frames": frames},
@@ -234,8 +278,9 @@ def qwen_4_plus_2_ledger():
             "typed_i64le_room_before_unpriced_work": remaining - typed_i64le_floor,
         },
         "typed_i64le_fixed_writer_controls_owed": f"{2 * frames} * (27 + 46 * F)",
-        "other_work_owed": ["scanner and digest controls", "norm certificates and scratch",
-                            "adoption and EOF", "retirement"],
+        "typed_i64le_excluded_work_reconciliation": i64le,
+        "other_work_owed": ["remaining scanner and digest controls", "remaining norm and scratch work",
+                            "writer typed slots and lifecycle", "adoption and EOF", "retirement"],
     }
 
 
