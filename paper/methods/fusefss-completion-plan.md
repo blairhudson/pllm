@@ -69,6 +69,31 @@ not current; canonical party packets are a separate quantity. Native 64 MiB peak
 fit remains unknown. This evidence authorizes no trained execution, prompt/
 vocabulary/layer truncation or cap shortcuts. Historical failures stay historical.
 
+## Generated ordinary TensorV1 tape census
+
+At `096885f6`, one native test passed all three generated imports. It compared
+the per-node packet histogram and frame counts with an independently priced
+ledger, then checked two-holder dealer delivery against the public schedule.
+
+| Generated SiLU case | Records per holder | Peer frames per holder | Payload bytes per holder | Tape overhead bytes per holder |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 4,037 | 549 | 3,975,644 | 161,480 |
+| Wider signed range | 4,037 | 549 | 3,976,060 | 161,480 |
+| Wider signed range with clamp | 4,061 | 557 | 3,986,780 | 162,440 |
+
+The ordinary schedule batches the two RMS trees. The older generated
+exact-energy schedule serialized them and used 951 frames for its baseline.
+The dealer and order check use the same public scheduler. These three
+cases verify small-fixture widening and clamp costs; full-width counts
+still need the authenticated trained program and its ordered range ledger.
+
+```sh
+RUST_MIN_STACK=8388608 cargo +1.85.1 test --offline --locked -j 1 \
+  -p pllm-compiler --lib \
+  fss_decoder::import::tests::tensor_tape_census::ordinary_tensor_holder_census \
+  -- --exact --test-threads=1
+```
+
 ## Implemented paths
 
 - Shared absolute-position model lowering lives in
