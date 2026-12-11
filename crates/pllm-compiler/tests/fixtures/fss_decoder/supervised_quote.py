@@ -224,9 +224,11 @@ def _scalar_refusal(row):
         if counters == (None, None, None):
             valid = error in UNCOUNTED_COMPILE.get((detail, gate), ())
         else:
+            # The native quote checks after each single kernel increment.
             valid = (detail == "resource_quote" and gate in COMPILE_CAPS and error == "resource"
                      and used is None and limit == COMPILE_CAPS[gate]
-                     and required is not None and required > limit)
+                     and required is not None and required > limit
+                     and (gate != "kernels" or required == limit + 1))
         valid = phases == 2 and valid
     elif stage == "scan":
         if counters == (None, None, None):

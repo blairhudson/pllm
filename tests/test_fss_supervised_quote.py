@@ -258,6 +258,8 @@ def test_scalar_refusal_native_matrix(monkeypatch):
             {"required": cap}, {"required": None}, {"limit": cap - 1}, {"used": 0},
             {"error": "domain"}, {"timing": valid[4]["timing"]},
         ))
+        # Kernel count advances one step; the other counters may jump.
+        (invalid if gate == "kernels" else valid).append(frame | {"required": cap + 2})
 
     for detail, cap in (("aggregate_reservation", 64 << 20), ("cumulative_packets", 32 << 30)):
         frame = _scalar_refusal_frame(join, detail=detail, used=cap + 1, limit=cap)
