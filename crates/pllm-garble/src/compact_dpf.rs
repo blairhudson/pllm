@@ -53,6 +53,13 @@ impl Bits {
             len: 0,
         }
     }
+
+    pub(crate) fn with_capacity(bytes: usize) -> Self {
+        Self {
+            data: Zeroizing::new(Vec::with_capacity(bytes)),
+            len: 0,
+        }
+    }
 }
 
 impl BitSink for Bits {
@@ -213,10 +220,12 @@ impl Key {
                 leaf,
             }));
         }
-        let roots = Zeroizing::new([random(0)?, random(1)?]);
+        let mut roots = Zeroizing::new([0; 2]);
+        roots[0] = random(0)?;
+        roots[1] = random(1)?;
         let mut seeds = Zeroizing::new(*roots);
         let mut controls = [0u8, 1];
-        let mut words = [Vec::new(), Vec::new()];
+        let mut words = std::array::from_fn(|_| Vec::with_capacity(usize::from(bits - 7)));
         for level in (7..bits).rev() {
             let keep = ((point >> level) & 1) as usize;
             let a = children(seeds[0]);
@@ -363,16 +372,19 @@ impl Key {
         let root = Zeroizing::new(input.random(128, RandomField::BothParties)?);
         let mut words = Vec::with_capacity(usize::from(bits - 7));
         for _ in 7..bits {
+            let seed = Zeroizing::new(input.take(128)?);
+            let control = [input.take(1)? as u8, input.take(1)? as u8];
             words.push(Correction {
-                seed: input.take(128)?,
-                control: [input.take(1)? as u8, input.take(1)? as u8],
+                seed: *seed,
+                control,
             });
         }
+        let leaf = input.take(128)?;
         Ok(Self {
             bits,
             root: *root,
             words,
-            leaf: input.take(128)?,
+            leaf,
         })
     }
 }
@@ -380,6 +392,24 @@ impl Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_bit_writer_preserves_bytes_without_growing() {
+        let mut reserved = Bits::with_capacity(646);
+        let mut ordinary = Bits::new();
+        let address = reserved.data.as_ptr();
+        let capacity = reserved.data.capacity();
+        for i in 0..646 {
+            let width = if i == 645 { 2 } else { 8 };
+            let value = (i ^ (i >> 3)) as u128;
+            reserved.put(value, width);
+            ordinary.put(value, width);
+            assert_eq!(reserved.data.as_ptr(), address);
+            assert_eq!(reserved.data.capacity(), capacity);
+        }
+        assert_eq!(reserved.len, 5162);
+        assert_eq!(*reserved.data, *ordinary.data);
+    }
 
     #[test]
     fn paired_children_preserve_every_prg_word() {

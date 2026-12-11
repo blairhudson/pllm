@@ -180,37 +180,31 @@ impl Shift {
         assert!(shift > 0 && shift < n - 1);
         let keys = coins.key(shift, rin & mask(shift))?;
         let out_bits = if gap { n } else { n - shift };
-        let c = coins.share(random(1)?, out_bits)?;
-        let wrap = if gap {
+        let c = Zeroizing::new(coins.share(random(1)?, out_bits)?);
+        let wrap = Zeroizing::new(if gap {
             coins.share((rin >> (n - 1)) << (n - shift), n)?
         } else {
             [0; 2]
-        };
+        });
         // GapARS uses the public offset x=v+2^(n-2). The -2^(n-f-2)
         // offset is folded into output-mask shares, not discarded.
-        let r = coins.share(
+        let r = Zeroizing::new(coins.share(
             rout.wrapping_sub(rin >> shift).wrapping_sub(if gap {
                 1 << (n - shift - 2)
             } else {
                 0
             }),
             out_bits,
-        )?;
-        let [k0, k1] = keys;
-        Ok([k0, k1]
-            .into_iter()
-            .enumerate()
-            .map(|(b, dpf)| Self {
-                dpf,
-                n,
-                shift,
-                gap,
-                constants: Zeroizing::new([c[b], wrap[b], r[b]]),
-            })
-            .collect::<Vec<_>>()
-            .try_into()
-            .ok()
-            .unwrap())
+        )?);
+        let [left, right] = keys;
+        let make = |b: usize, dpf| Self {
+            dpf,
+            n,
+            shift,
+            gap,
+            constants: Zeroizing::new([c[b], wrap[b], r[b]]),
+        };
+        Ok([make(0, left), make(1, right)])
     }
     fn adjusted(&self, x: u64) -> u64 {
         rescale::adjusted(x, self.n, self.gap)
@@ -375,10 +369,10 @@ impl Select {
         affine: &[[i64; 2]],
         coins: &mut Coins,
     ) -> Result<[Self; 2], Error> {
-        let mut rows = [Zeroizing::new(Vec::new()), Zeroizing::new(Vec::new())];
+        let mut rows = std::array::from_fn(|_| Zeroizing::new(Vec::with_capacity(affine.len())));
         for s in 0..affine.len() {
             let [a, c] = affine[s ^ selector_mask];
-            let left = coins.share(a as u64, bits)?;
+            let left = Zeroizing::new(coins.share(a as u64, bits)?);
             let right = coins.share(
                 (c as u64)
                     .wrapping_add(rout)

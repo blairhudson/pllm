@@ -45,10 +45,11 @@ fn read_shift(input: &mut impl BitSource, n: u8, shift: u8, gap: bool) -> Result
 fn read_select(input: &mut impl BitSource, bits: u8, rows: usize) -> Result<Select, Error> {
     let mut coefficients = Zeroizing::new(Vec::with_capacity(rows));
     for _ in 0..rows {
-        coefficients.push([
-            input.random(bits.into(), RandomField::FirstParty)? as u64,
-            input.random(bits.into(), RandomField::FirstParty)? as u64,
-        ]);
+        let mut row = Zeroizing::new([0; 2]);
+        for word in row.iter_mut() {
+            *word = input.random(bits.into(), RandomField::FirstParty)? as u64;
+        }
+        coefficients.push(*row);
     }
     Ok(Select { bits, coefficients })
 }
@@ -66,30 +67,34 @@ fn read_lane(input: &mut impl BitSource, layout: Layout) -> Result<Lane, Error> 
     let up = read_gap_shift(input, layout)?;
     let (n, shift) = layout.reduce_bits();
     let reduce = read_shift(input, n, shift, false)?;
+    let sign_key = Key::decode(layout.sign_bits() - 1, input)?;
+    let mut sign_constants = Zeroizing::new([0; 2]);
+    for word in sign_constants.iter_mut() {
+        *word = input.random(1, RandomField::FirstParty)? as u64;
+    }
     let signs = Signs {
-        key: Key::decode(layout.sign_bits() - 1, input)?,
+        key: sign_key,
         bits: layout.sign_bits(),
         scale: if layout == Layout::Fused { 18 } else { 0 },
-        constants: Zeroizing::new([
-            input.random(1, RandomField::FirstParty)? as u64,
-            input.random(1, RandomField::FirstParty)? as u64,
-        ]),
+        constants: sign_constants,
     };
     let clip = read_select(input, 10, 4)?;
     let relu = read_select(input, N, 2)?;
+    let lookup_key = Key::decode(10, input)?;
+    let mut lookup_constants = Zeroizing::new([0; 2]);
+    for word in lookup_constants.iter_mut() {
+        *word = input.random(N.into(), RandomField::FirstParty)? as u64;
+    }
     let lookup = Lookup {
-        dpf: Key::decode(10, input)?,
-        constants: Zeroizing::new([
-            input.random(N.into(), RandomField::FirstParty)? as u64,
-            input.random(N.into(), RandomField::FirstParty)? as u64,
-        ]),
+        dpf: lookup_key,
+        constants: lookup_constants,
     };
+    let mut product_coefficients = Zeroizing::new([0; 3]);
+    for word in product_coefficients.iter_mut() {
+        *word = input.random(N.into(), RandomField::FirstParty)? as u64;
+    }
     let product = Multiply {
-        coefficients: Zeroizing::new([
-            input.random(N.into(), RandomField::FirstParty)? as u64,
-            input.random(N.into(), RandomField::FirstParty)? as u64,
-            input.random(N.into(), RandomField::FirstParty)? as u64,
-        ]),
+        coefficients: product_coefficients,
     };
     let output = read_gap_shift(input, layout)?;
     Ok(Lane {
@@ -113,7 +118,9 @@ pub fn material_packet_bytes(
 ) -> Result<[usize; 2], Error> {
     let resource = resources_with_layout(lanes, layout)?;
     match material {
-        MaterialEncoding::Full => Ok([PACKET_HEADER + resource.party_key_bytes; 2]),
+        MaterialEncoding::Full => Ok([PACKET_HEADER
+            .checked_add(resource.party_key_bytes)
+            .ok_or(Error::Resource)?; 2]),
         MaterialEncoding::Seeded => Ok([
             PACKET_HEADER + 32 + seeded_codec::bits(lanes, layout, 0)?.div_ceil(8),
             PACKET_HEADER + 32 + seeded_codec::bits(lanes, layout, 1)?.div_ceil(8),
@@ -163,7 +170,16 @@ pub fn export_party(mut party: Party) -> Result<Zeroizing<Vec<u8>>, Error> {
         }
         writer.body
     } else {
-        let mut body = Bits::new();
+        // Confirm the shape before writing: a final length check alone would
+        // allow an oversized encoder to grow a live secret buffer.
+        let mut count = BitCount::default();
+        for lane in &party.keys {
+            lane.encode(&mut count);
+        }
+        if count.0 != resource.party_key_bits {
+            return Err(Error::Resource);
+        }
+        let mut body = Bits::with_capacity(resource.party_key_bytes);
         for lane in &party.keys {
             lane.encode(&mut body);
         }

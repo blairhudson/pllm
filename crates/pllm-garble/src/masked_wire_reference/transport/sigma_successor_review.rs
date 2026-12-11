@@ -41,6 +41,7 @@ const EVALUATOR_REFRESH_LEASE: usize = NATIVE_ALLOWANCE
     + 2 * CONTROL_BYTES
     + ALLOCATOR_ALLOWANCE
     + PRIVATE_SCRATCH_ALLOWANCE;
+const PRIOR_ISSUANCE_SPLICE_LEASE: usize = OFFER_BYTES + PAYLOAD_BYTES + ALLOCATOR_ALLOWANCE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fault {
@@ -133,6 +134,8 @@ fn generated_sigma_native_successor_review_constants() {
     );
     assert_eq!(DEALER_REFRESH_LEASE, 163_159);
     assert_eq!(EVALUATOR_REFRESH_LEASE, 161_525);
+    assert_eq!(PRIOR_ISSUANCE_SPLICE_LEASE, 915);
+    assert_eq!(DEALER_REFRESH_LEASE + PRIOR_ISSUANCE_SPLICE_LEASE, 164_074);
     for expected in CASES {
         assert!(expected.accepted_receipts <= expected.staged);
         assert!(expected.staged <= expected.entered_native_import);

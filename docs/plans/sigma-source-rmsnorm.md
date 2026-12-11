@@ -1346,18 +1346,40 @@ stays once per principal.
 | Additional private inline/transition scratch allowance | 4,096 | 4,096 |
 | **Incremental reserved peak** | **163,159** | **161,525** |
 
-These are conservative reservation targets, not measured peaks. Before
-delivery, check concrete owner layouts and enforce bounded capacities
-against this quote. `Bits::new` grows the export buffer, and DPF issuance
-and `Select::issue_with` grow secret vectors. A final `Zeroizing<Vec<_>>`
-does not wipe earlier allocations moved by growth. Review exact
-preallocation or equivalent audited wiping before those paths can meet
-the retirement requirement; do not claim final drop alone covers them.
-Hold the refresh lease until export scratch and packets (including unsent
-role 1), partial receives, failed decode allocations, and staged native
-party/input all retire. On failure, observe the ledger before destruction,
-after destruction while charged, and after refund. Preserve original dots
-zeroization and tile destruction before native/gamma/pair refunds.
+These are conservative, conditional reservation targets, not measured
+peaks. The prior-issuance splice additionally holds one packed 851-byte
+copy (113-byte offer and 738-byte body) in one zeroizing owner, plus 64
+bytes logical allocator allowance: **915 bytes**, reserved before capture
+and held across requests. The dealer's overlap for the splice is therefore
+**164,074 bytes** above the live pair ledger. Send borrowed slices of the
+saved copy; do not clone it. Ordinary sends borrow the correction words
+and serialized packet without building a second contiguous dealer body.
+Requote if the fixture or link adds any extra buffering. Each evaluator
+still uses one 738-byte receive owner.
+
+Full export now counts encoded bits before writing, checks the native quote
+and preallocates its zeroizing encoder body (646 bytes here). The separate
+722-byte output packet remains live during the copy. Both long DPF key
+vectors reserve `bits - 7` `Correction` entries; both issuer `Select`
+vectors reserve `affine.len()` two-word rows. `Shift` assembles its two
+owners directly as an array. No wire bytes or randomness order change.
+The pure reserved-writer fixture pins byte parity and stable pointer and
+capacity across all 5,162 bits. Seeded export, evaluation frames, and
+unrelated layouts outside the proposed proof retain their existing paths.
+
+Before delivery, review concrete owner sizes and actual capacities against
+the quote, including native client buffers, both expanded key vectors and
+nested capacities, decode locals and both packet buffers. Full decode
+reads directly from the receive slice; already-decoded corrections drop
+with their key on error, and partial DPF roots/seeds and fixed decoded
+coefficient arrays use zeroizing owners. No staging receipt may precede
+ownership transfer. Hold the refresh lease until export scratch and
+packets (including unsent role 1), the saved splice copy under its own
+lease, partial receive buffers, failed decode allocations and staged
+native party/input all retire. On failure, observe the ledger before
+destruction, after destruction while charged, and after refund. Preserve
+original dots zeroization and tile destruction before native/gamma/pair
+refunds. These checks remain outstanding for the process proof.
 
 **Process fixture cases.** Keep the original nine- and seven-case selectors.
 For each new case, check dealer and evaluator owner destruction and zero
