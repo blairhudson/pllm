@@ -1533,13 +1533,24 @@ Native refresh would add the frozen 163,159 dealer / 161,525 per evaluator
 increments to the **entire** live pair and predecessor ledger (plus 915 on
 the dealer for the splice case). These are logical quotes, not RSS.
 
-**Unwired owner seam.** `RangePin` and `pair_binding` share fixed profile
-metadata but currently run in separate fixtures. `PairPermit` has no typed
-transfer into `rmsnorm_down::Pin::capture`: that capture requires both
-same-request down input owners up front, while the genuine gate/up outputs
-exist only after the first norm. Keep the already-bound O+skip owner intact
-while admitting the later, source/row/issuance-bound successor; do not wire
-placeholder roots through this dependency. Separately, the native refresh
+**Deferred down admission.** The distinct BF16 range profile retains a
+charged down schedule with the original O+skip request and rejects the
+legacy diagnostic roots at admission. The schedule binds the request and
+row, original typed input identities, profile, exact down coefficients
+and gate/up bounds before O output issuance. Its lease stays charged
+while the original Q24 backings retire.
+
+**Unwired owner seam.** The local typed O+skip completion exposes
+`LocalGeneratedEnergy`, while the process-separated gamma path builds its
+`PairPermit` from a separate role-local control predecessor. There is no
+handoff carrying the exact typed O+skip issuance from the former into the
+latter. Matching public positions or profile hashes cannot establish
+that provenance. The terminal oracle returns diagnostic words after
+retiring the permit, and the acknowledgement path retires it after mock
+import. Neither can supply an owning post-norm pair to the deferred
+schedule. The missing interface is a role-local transfer carrying the
+original issuance through gamma and retaining the projected Q24 permit
+until it can be consumed by the reviewed successor. Separately, the native refresh
 needs an owning transition from the dealer permit's two projected masks to
 independent ring40 roots and canonical `P−S`, plus an evaluator transition
 from the common masked dots to a staged `Party` and refreshed input under

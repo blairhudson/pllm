@@ -38,6 +38,10 @@ pub(super) fn ordered_codes(words: &[u64], bits: u8) -> Result<[u8; 32], Error> 
 }
 
 impl RangePin {
+    pub(super) fn is_generated_source_pair(self) -> bool {
+        self.projection == generated_source_pair::CERTIFICATE
+    }
+
     pub(super) fn generated_source_pair(phase: Phase, down_predecessor: [u8; 32]) -> Self {
         Self {
             phase,
@@ -60,7 +64,7 @@ impl RangePin {
         context: &GeneratedPinnedAttentionValuesMask<C>,
         skip: &[DealerMaskFor<C, Ring>; 4],
     ) -> Result<([u8; 32], [[i128; 2]; 5]), Error> {
-        if self.projection == generated_source_pair::CERTIFICATE
+        if self.is_generated_source_pair()
             && (self.o_q12 != generated_source_pair::O_Q12
                 || self.down_q12 != generated_source_pair::DOWN_Q12
                 || self.down_inputs != 1
@@ -216,7 +220,14 @@ pub(super) fn admit_retaining<'w, 'b, C: AllocationContext>(
     Error,
 > {
     let mut schedule = retention::Schedule::check(position, second, expected)?;
-    if let Some((edges, masks)) = down_inputs {
+    if pin.is_generated_source_pair() {
+        if down_inputs.is_some() {
+            // The BF16 profile must consume the later PairPermit issuance.
+            // Diagnostic roots cannot stand in for those typed inputs.
+            return Err(Error::Context);
+        }
+        schedule.retain_down(second, pin, budgets[0])?;
+    } else if let Some((edges, masks)) = down_inputs {
         schedule.bind_down(dealer, second, pin, edges, masks, budgets[0])?;
     }
     let (request, roles) = admit_inner(

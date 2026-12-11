@@ -12,7 +12,7 @@ pub(super) struct Schedule<'b> {
 struct Down<'b> {
     second: Position,
     range: range_gate::RangePin,
-    inputs: rmsnorm_down::Pin,
+    fixture_inputs: Option<rmsnorm_down::Pin>,
     _lease: Lease<'b>,
 }
 
@@ -72,7 +72,27 @@ impl<'b> Schedule<'b> {
         self.down = Some(Down {
             second,
             range,
-            inputs,
+            fixture_inputs: Some(inputs),
+            _lease: lease,
+        });
+        Ok(())
+    }
+
+    /// Retain the preflighted down schedule without constructing gate/up roots.
+    /// The schedule commitment already binds the profile and original owners.
+    pub(super) fn retain_down(
+        &mut self,
+        second: Position,
+        range: range_gate::RangePin,
+        budget: &'b arithmetic::Budget,
+    ) -> Result<(), Error> {
+        let lease = budget
+            .reserve(size_of::<Down<'_>>())
+            .map_err(arithmetic_error)?;
+        self.down = Some(Down {
+            second,
+            range,
+            fixture_inputs: None,
             _lease: lease,
         });
         Ok(())
@@ -159,6 +179,17 @@ impl ReadyRequest<'_> {
     pub(super) fn rows(&self) -> &[(Position, Wire, Release); 3] {
         &self.original.backing.rows
     }
+
+    pub(super) fn assert_deferred_down(&self, second: Position, profile: [u8; 32]) -> usize {
+        let down = self.down.as_ref().unwrap();
+        assert!(down.fixture_inputs.is_none());
+        assert_eq!(down.range.projection, profile);
+        assert_eq!(
+            edge_binding(down.second, profile, [0; 32]),
+            edge_binding(second, profile, [0; 32])
+        );
+        size_of::<Down<'_>>()
+    }
 }
 
 struct OriginalQ24<'b> {
@@ -217,9 +248,11 @@ impl<'b> CompletedRequest<'b> {
         let Down {
             second,
             range,
-            inputs: pin,
-            _lease,
-        } = ready.down.take().ok_or(Error::Context)?;
+            fixture_inputs,
+            ..
+        } = ready.down.as_mut().ok_or(Error::Context)?;
+        let pin = fixture_inputs.take().ok_or(Error::Context)?;
+        let second = *second;
         if range_gate::ordered_codes(weights, N)? != range.down_q12 {
             return Err(Error::Context);
         }
@@ -254,7 +287,10 @@ impl<'b> CompletedRequest<'b> {
         predecessor: &Wire,
     ) -> Result<ReadyRequest<'b>, Error> {
         let ready = self.0.take().ok_or(Error::Consumed)?;
-        if ready.down.is_some()
+        if ready
+            .down
+            .as_ref()
+            .is_some_and(|down| down.fixture_inputs.is_some())
             || continuation_binding(schedule.commitment, predecessor) != ready.identity
         {
             return Err(Error::Context);

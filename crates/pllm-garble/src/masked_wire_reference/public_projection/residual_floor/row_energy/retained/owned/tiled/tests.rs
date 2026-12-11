@@ -633,7 +633,16 @@ fn distinct_source_range_admission_retains_unfloored_q24() {
     let pin = range_gate::RangePin::generated_source_pair(range_gate::Phase::Decode, [13; 32]);
     let mut skip_words = [0; WIDTH];
     skip_words[..2].copy_from_slice(&[3, -2]);
-    for fault in ["none", "down-order", "skip-owner", "bounds"] {
+    for fault in [
+        "none",
+        "down-order",
+        "skip-owner",
+        "bounds",
+        "first-request",
+        "second-request",
+        "source",
+    ] {
+        let foreign_source = [77; 32];
         let (mut dealer, o, skip, [s0, s1]) =
             skip_roots(first, source, &typed, &weights, &skip_words);
         let (context, [x0, x1]) =
@@ -644,6 +653,9 @@ fn distinct_source_range_admission_retains_unfloored_q24() {
             .unwrap();
         let mut proposed = pin;
         let mut runtime_down = down;
+        let mut runtime_first = first;
+        let mut runtime_second = second;
+        let mut runtime_o = o;
         match fault {
             "down-order" => runtime_down.swap(0, 1),
             "skip-owner" => {
@@ -655,20 +667,30 @@ fn distinct_source_range_admission_retains_unfloored_q24() {
                 inputs.skip[0] = foreign;
             }
             "bounds" => proposed.gate_up = [1, 1],
+            "first-request" => {
+                runtime_first.request = [76; 32];
+                runtime_second.request = runtime_first.request;
+            }
+            "second-request" => runtime_second.request = [76; 32],
+            "source" => {
+                let (_, foreign, _, _) =
+                    skip_roots(first, foreign_source, &typed, &weights, &skip_words);
+                runtime_o = foreign;
+            }
             _ => (),
         }
         let before = issuance_count(&dealer);
         let admitted = range_gate::admit_retaining(
             &mut dealer,
-            first,
+            runtime_first,
             proposed,
             expected,
-            o,
+            runtime_o,
             &weights,
             &runtime_down,
             inputs,
             budgets.each_ref(),
-            second,
+            runtime_second,
             None,
         );
         if fault == "none" {
@@ -680,6 +702,8 @@ fn distinct_source_range_admission_retains_unfloored_q24() {
             let witness = completed.witness().unwrap();
             let schedule = retention::Schedule::check(first, second, expected).unwrap();
             let ready = completed.take_for_assertion(schedule, &witness).unwrap();
+            let schedule_bytes =
+                ready.assert_deferred_down(second, generated_source_pair::CERTIFICATE);
             let [mask_row, left, right] = ready.rows();
             for evaluator in [left, right] {
                 for (lane, q24) in [(0, 12_267), (1, -8_073), (WIDTH - 1, -35)] {
@@ -689,8 +713,11 @@ fn distinct_source_range_admission_retains_unfloored_q24() {
             }
             let [[dealer, left, right], refunded] = retention::observe_refund(|| drop(ready));
             let attempt = size_of::<Attempt<'_, C>>();
-            assert_eq!([dealer, left, right], [attempt + 7168, 7168, 7168]);
-            assert_eq!(refunded, [attempt, 0, 0]);
+            assert_eq!(
+                [dealer, left, right],
+                [attempt + schedule_bytes + 7168, 7168, 7168]
+            );
+            assert_eq!(refunded, [attempt + schedule_bytes, 0, 0]);
         } else {
             assert!(matches!(admitted, Err(Error::Context)), "{fault}");
             assert_eq!(issuance_count(&dealer), before, "{fault}");
