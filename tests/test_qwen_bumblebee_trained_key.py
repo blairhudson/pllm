@@ -898,6 +898,100 @@ def test_clear_kv_diagnostic_source_and_publication(tmp_path, pinned_sparse_sour
         assert reads[-1] == (256, last_offset)
 
 
+@pytest.mark.parametrize("fault", [None, "publisher", "mutation", "substitution", "handoff", "occupied"])
+def test_independent_kv_attestation(tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch, fault):
+    from examples.benchmarks import qwen_bumblebee_attest_kv as attest
+
+    path, header_length = pinned_sparse_source()
+    cache = tmp_path / "cache"
+    path = _cache_qk_fixture(cache, path)
+    with path.open("r+b") as file:
+        file.seek(8)
+        header = json.loads(file.read(header_length))
+        last = 8 + header_length + header[trained.STAGED_VALUE_BIAS]["data_offsets"][0]
+        file.seek(last)
+        file.write(b"\x80\x3f" * 128)
+    expected = _independent_k_source_pin(path, include_value=True)
+    config_pin = sha256((path.parent / "config.json").read_bytes()).hexdigest()
+    shard_pin = sha256(b"sparse fixture publisher stream")
+    monkeypatch.setattr(trained, "PUBLISHER_CONFIG_SHA256", config_pin)
+    monkeypatch.setattr(trained, "PUBLISHER_SHARD_SHA256", shard_pin.hexdigest())
+    monkeypatch.setattr(trained, "file_digest", lambda *args: shard_pin)
+    if fault is None:
+        *_, production = trained.derive_kv_diagnostic_source(cache)
+        assert production["verified_source_sha256"] == expected
+    if fault == "publisher":
+        monkeypatch.setattr(trained, "PUBLISHER_SHARD_SHA256", "0" * 64)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("independent attestation must not stage FP32 or use production framing")
+
+    monkeypatch.setattr(trained, "struct", type("NoProductionFraming", (), {"pack": staticmethod(forbidden)}))
+    monkeypatch.setattr(trained, "_normalize", forbidden)
+    opened = []
+    pread = os.pread
+
+    def authenticate(stream, algorithm):
+        fd = stream.fileno()
+        assert algorithm == "sha256" and os.fstat(fd).st_ino == path.stat().st_ino
+        opened.append(fd)
+        return shard_pin
+
+    def read(fd, size, offset):
+        assert opened == [fd]
+        raw = pread(fd, size, offset)
+        if offset == last:
+            if fault == "mutation":
+                with path.open("r+b") as file:
+                    file.seek(last)
+                    file.write(b"\0\0")
+            if fault == "substitution":
+                # Different snapshot entry, same previously authenticated target.
+                target = os.readlink(path)
+                path.unlink()
+                path.symlink_to(target)
+        return raw
+
+    monkeypatch.setattr(trained, "file_digest", authenticate)
+    monkeypatch.setattr(os, "pread", read)
+    if fault == "handoff":
+        def veto(_):
+            raise RuntimeError("late resource veto")
+
+        monkeypatch.setattr(trained.ExecutionResourceScope, "_success_handoff", veto)
+
+    output = tmp_path / "attestation.json"
+    if fault == "occupied":
+        output.write_bytes(b"prior")
+    errors = {"publisher": (ValueError, "shard differs from publisher"),
+              "mutation": (ValueError, "snapshot identity changed"),
+              "substitution": (ValueError, "snapshot identity changed"),
+              "handoff": (RuntimeError, "late resource veto"), "occupied": (FileExistsError, "attestation.json")}
+    if fault is None:
+        attest.publish(output, cache_root=cache)
+        report = json.loads(output.read_text())
+        assert report["complete"] and report["attested_selection_sha256"] == expected
+        assert report["source_accounting"]["source_retired"]
+        assert report["source_accounting"]["retained_fp32_array_bytes"] == 0
+        assert report["source_accounting"]["tensor_read_bytes"] == 470_016
+        assert report["source_accounting"]["largest_tensor_read_bytes"] == 28_672
+        assert report["publisher_config_sha256"] == config_pin
+        assert report["publisher_shard_sha256"] == shard_pin.hexdigest()
+        assert report["resource_quote"]["launch_available_bytes"] == attest.resource_quote()["launch_available_bytes"]
+    else:
+        error, message = errors[fault]
+        with pytest.raises(error, match=message):
+            attest.publish(output, cache_root=cache)
+        if fault == "occupied":
+            assert output.read_bytes() == b"prior" and not opened
+        else:
+            assert not output.exists()
+    if opened:
+        with pytest.raises(OSError):
+            os.fstat(opened[0])
+    assert not list(tmp_path.glob(".attestation.json-*"))
+
+
 def test_clear_kv_integer_oracle_floors_negative_half():
     from examples.benchmarks import qwen_bumblebee_clear_kv as audit
 
