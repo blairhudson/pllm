@@ -1553,9 +1553,15 @@ HF_HUB_OFFLINE=1 "$RUNTIME/bin/python" -IB "$F/run_publisher_header.py" \
 ```
 
 `storage.json` is private reviewer output; refusal creates no destination
-and leaves an existing destination untouched. Do not report or commit its rows. Stderr on success is
-aggregate-only. Confirm scratch emptiness before accepting the result. Do not
-retry on refusal or treat this as a full-width executable quote.
+and leaves an existing destination untouched. Exit **74** with
+`publisher header output committed; staging cleanup failed` means the complete
+file was committed after the final resource check, but its private staging
+sibling could not be removed. Keep `storage.json` intact and do not rerun.
+Treat cleanup as incomplete; reconcile only the private `.storage.json.*.tmp`
+sibling after confirming it is a hard link to the same file. Do not report or
+commit the rows. Stderr on clean success is aggregate-only. Confirm scratch
+emptiness before accepting a clean result. Do not retry on refusal or treat
+this as a full-width executable quote.
 
 The real private launcher still needs to join that reviewed packet and
 `_select_pinned_lock` to the metadata-only branch under the existing grants,

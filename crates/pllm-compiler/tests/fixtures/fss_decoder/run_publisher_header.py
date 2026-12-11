@@ -76,6 +76,15 @@ class ExactWheelImports:
         return spec
 
 
+def _publish_pinned(attestation, scratch, destination, reader):
+    try:
+        attestation._run_pinned(scratch, destination, reader=reader)
+    except attestation.PublishedOutputCleanupError as error:
+        print(str(error), file=sys.stderr)
+        return 74
+    return 0
+
+
 def _main(args):
     mode, environment_arg, wheel_arg, digest, *operands = args
     environment = Path(environment_arg).resolve(strict=True)
@@ -111,7 +120,7 @@ def _main(args):
         case "--pinned", [scratch, destination]:
             reader = (sys.executable, "-IB", str(Path(__file__).resolve()), "--reader",
                       str(environment), str(wheel), digest)
-            attestation._run_pinned(Path(scratch), Path(destination), reader=reader)
+            return _publish_pinned(attestation, Path(scratch), Path(destination), reader)
         case "--reader", [control, end]:
             attestation._read_child(Path(control), float(end), expected_pins=attestation.PINNED_HEADER)
         case _:
@@ -120,6 +129,6 @@ def _main(args):
 
 if __name__ == "__main__":
     try:
-        _main(sys.argv[1:])
+        raise SystemExit(_main(sys.argv[1:]))
     except Exception:
         raise SystemExit("publisher header attestation refused") from None

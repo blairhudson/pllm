@@ -31,7 +31,7 @@ def _digest(raw):
 @pytest.mark.parametrize("fault", [
     None, "lock_grant", "hash_grant", "memory_grant", "scratch_grant", "parent",
     "member", "extent", "publisher", "header", "substitution", "late_member", "late_veto", "oversize",
-    "output_write", "output_flush", "output_fsync", "occupied",
+    "output_write", "output_flush", "output_fsync", "occupied", "post_link_unlink",
 ])
 def test_supervised_publisher_header(tmp_path, monkeypatch, capsys, fault):
     monkeypatch.syspath_prepend(str(FIXTURE))
@@ -80,11 +80,21 @@ def test_supervised_publisher_header(tmp_path, monkeypatch, capsys, fault):
     def fsync_fault(_):
         raise OSError("injected output fsync failure")
 
+    unlink = Path.unlink
+
+    def unlink_fault(path, *args, **kwargs):
+        if path.parent == review and path.name.startswith(".storage.json."):
+            assert destination.samefile(path)
+            raise OSError("injected post-link staging cleanup failure")
+        return unlink(path, *args, **kwargs)
+
     if fault in {"output_write", "output_flush"}:
         monkeypatch.setattr(benchmark_output.tempfile, "NamedTemporaryFile",
                             lambda *args, **kwargs: FaultyStage(make_temp(*args, **kwargs)))
     if fault == "output_fsync":
         monkeypatch.setattr(benchmark_output.os, "fsync", fsync_fault)
+    if fault == "post_link_unlink":
+        monkeypatch.setattr(Path, "unlink", unlink_fault)
     model = Model.hf("fixture/generated", revision="a" * 40, local_files_only=True)
     cache = tmp_path.resolve() / "models--fixture--generated"
     root = cache / "snapshots" / model.revision
@@ -200,6 +210,11 @@ def test_supervised_publisher_header(tmp_path, monkeypatch, capsys, fault):
 
     if fault is None:
         assert run() == (("a", (1,), "F32"), ("z", (1, 2), "BF16"))
+    elif fault == "post_link_unlink":
+        from run_publisher_header import _publish_pinned
+
+        monkeypatch.setattr(attestation, "_run_pinned", lambda *_args, **_kwargs: run())
+        assert _publish_pinned(attestation, scratch, destination, ()) == 74
     else:
         match = {
             "lock_grant": "read_bytes unfunded", "hash_grant": "hash_input_bytes unfunded",
@@ -221,16 +236,24 @@ def test_supervised_publisher_header(tmp_path, monkeypatch, capsys, fault):
     assert all(child.stdout.closed and not psutil.pid_exists(child.pid) and scope._scopefull.state == "RELEASED"
                for scope, child in launches)
     assert not list(scratch.iterdir())
-    if fault is None:
+    if fault in {None, "post_link_unlink"}:
         assert destination.read_bytes() == b'[["a",[1],"F32"],["z",[1,2],"BF16"]]'
         assert destination.stat().st_mode & 0o777 == 0o600
-        assert list(review.iterdir()) == [destination]
+        if fault is None:
+            assert list(review.iterdir()) == [destination]
+        else:
+            sibling, = review.glob(".storage.json.*.tmp")
+            assert sibling.samefile(destination)
+            unlink(sibling)
     elif fault == "occupied":
         assert destination.read_bytes() == b"previous reviewer result"
         assert list(review.iterdir()) == [destination]
     else:
         assert not list(review.iterdir())
-    assert capsys.readouterr() == ("", "")
+    assert capsys.readouterr() == ("", (
+        "publisher header output committed; staging cleanup failed\n"
+        if fault == "post_link_unlink" else ""
+    ))
     assert domain["_CONTROLLED_ENTRY"] is None
     assert (resources._capacity._owners, resources._disk_capacity._owners,
             resources._capacity._cleanup) == originals

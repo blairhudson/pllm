@@ -42,6 +42,10 @@ RUNTIME_BYTES = 2 * (128 << 20)
 BUFFER_BYTES = 8 * (RESULT_BYTES + CONTROL_BYTES)
 
 
+class PublishedOutputCleanupError(RuntimeError):
+    """Final output committed; private staging sibling retirement failed."""
+
+
 @dataclass(frozen=True, slots=True)
 class HeaderPins:
     shard_bytes: int
@@ -129,7 +133,7 @@ def _supervise(select, lock_pins, pins, *, lock_grant, read_grant, memory_grant,
     entry = scope._scopefull
     deadline = scope.clock() + timeout
     slot = scratch = memory = disk = disk_manager = None
-    draining = handed_off = False
+    draining = handed_off = published = False
 
     def check():
         scope.remaining(deadline)
@@ -213,8 +217,12 @@ def _supervise(select, lock_pins, pins, *, lock_grant, read_grant, memory_grant,
             scope._success_handoff()
             handed_off = True
             os.link(staged, destination)
+            published = True
         return result
     except BaseException as error:
+        if published and isinstance(error, OSError):
+            raise PublishedOutputCleanupError(
+                "publisher header output committed; staging cleanup failed") from error
         if handed_off:
             raise
         try:
