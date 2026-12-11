@@ -1294,6 +1294,68 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
     "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_rms_replacement_control
   ```
 
+  **Mixed causal rows: exact discriminator.** Write `r_i = s_i +
+  Σ_h O_h v_i` for the repeated residual and `d_h = Σ_{j<t}
+  p_h(j) O_h(v_j-v_i)` for a head's change, where `i` is the current
+  token and `j` indexes earlier positions. The mixed residual squared norm
+  differs from `||r_i||²` by
+  `2 r_i·(d_0+d_1) + ||d_0||² + ||d_1||² + 2 d_0·d_1`.
+  Repeated extrema bound none of these terms: the signed residual cross
+  term can erase or amplify the skip-plus-self signal, and the two head
+  changes can cancel or align even though they share V. Causal self
+  inclusion alone imposes no useful upper bound on non-self mass.
+
+  With gain 16, width 128 and an assumed uniform upstream L2 error
+  `0.001`, the ideal norm must be in `[0.0624674710721,
+  0.2782794299622]` to contain the whole error ball in `[1/128, 5/32]`.
+  At the outer bounds of the retained repeated extrema, only
+  `0.00056035` of downward and `0.00153379` of upward norm slack remain,
+  respectively. The corresponding one-sided limits on the squared-norm
+  change above are about `−7.03210e-5` and `+8.51289e-4`.
+  A per-head triangle bound can prove containment if it clears both
+  limits, but loses direction and cross-head cancellation information.
+  A causal directional support bound as above can prove a tighter lower
+  bound if verified score-gap and support data exist; the measured public
+  box's epsilon floor and inflated upper `0.707591` clear neither end.
+  An inconclusive proof enclosure does not refute the domain.
+
+  The exact generated control uses a 128-wide row with one nonzero
+  coordinate, shared V coordinates `(0, 1/4, -1/4)`, O blocks `1/2`,
+  and per-token skip `1/8 - v_i`. All logits are zero. Every repeated
+  row has energy `0.031506` and passes even with the error ball. Across
+  the six ordered distinct-token pairs, the second causal row's
+  minimum and maximum are `0.000256` and `0.281506`;
+  each end has a witness outside the target for the entire error ball.
+  This shows why the repeated result cannot imply general containment;
+  it establishes no trained-model extrema. Reproduce with:
+
+  ```sh
+  PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+    "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_rms_mixed_control
+  ```
+
+  **Next mathematical experiment, pending separate checkpoint admission.**
+  Extend the existing verified-descriptor stream once to retain an internal
+  shortlist of the 32 smallest and 32 largest repeated energy bounds
+  (lower endpoint ascending and upper endpoint descending; deterministic
+  token-order tie break). For each ordered pair of distinct shortlisted
+  tokens, use one as current token and fill all previous slots with it
+  except a single occurrence of the other token. Enumerate all 15
+  `(earlier position, current position)` pairs over the six-position
+  geometry: at most 60,480 mixed rows. Recompute exact-source input RMS,
+  Q/K/V including biases, each position's RoPE, causal scores and
+  normalized softmax using directed bounds, plus both O blocks and skip.
+  Identical tokens at different positions can have different logits.
+  Use an independent high-precision oracle on generated rows before
+  checkpoint admission. Publish only independent aggregate min/max
+  enclosures, whether either end refutes ideal containment or the assumed
+  error-ball contract, and whether interval overlap prevents a decision.
+  A strict nominal witness refutes the domain; failure only under an
+  admissible perturbation refutes a proof based solely on the uniform
+  error radius; a shortlist pass is not an all-prefix certificate.
+  Reprice work against the existing resource and deadline gates before
+  any checkpoint request.
+
   At pinned size, direct two-head support for one direction per
   skip requires `2*N²` 64-wide dots (46.17 billion dots,
   2.95 trillion dot terms), before search or outward rounding.
