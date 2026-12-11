@@ -356,6 +356,7 @@ struct Link {
     trace: Rc<Trace>,
     lose_receipt: Option<&'static [u8; 8]>,
     replay_row: Option<ControlFrame>,
+    replay_pair_ready: Option<ControlFrame>,
 }
 
 #[derive(Default)]
@@ -365,6 +366,10 @@ struct Trace {
     right_row: Cell<Option<ControlFrame>>,
     interval_receipts: Cell<usize>,
     gamma_receipts: Cell<u8>,
+    pair_ready: Cell<u8>,
+    right_pair_ready: Cell<Option<ControlFrame>>,
+    pair_grants: Cell<u8>,
+    pair_staged: Cell<u8>,
 }
 
 impl Link {
@@ -375,6 +380,7 @@ impl Link {
             trace: Rc::default(),
             lose_receipt: None,
             replay_row: None,
+            replay_pair_ready: None,
         }
     }
 }
@@ -400,6 +406,22 @@ impl ControlLink for Link {
             assert_eq!(received, (1 << self.role) - 1);
             self.trace.gamma_receipts.set(received | (1 << self.role));
         }
+        if frame.starts_with(b"PLLMUR01") {
+            self.trace
+                .pair_ready
+                .set(self.trace.pair_ready.get() | (1 << self.role));
+            if self.role == 1 {
+                self.trace.right_pair_ready.set(Some(*frame));
+                if let Some(stale) = self.replay_pair_ready.take() {
+                    *frame = stale;
+                }
+            }
+        }
+        if frame.starts_with(b"PLLMUS01") {
+            self.trace
+                .pair_staged
+                .set(self.trace.pair_staged.get() | (1 << self.role));
+        }
         Ok(())
     }
 
@@ -418,7 +440,15 @@ impl ControlLink for Link {
         } else {
             frame
         };
-        write(&mut self.socket, frame, deadline)
+        write(&mut self.socket, frame, deadline)?;
+        if frame.starts_with(b"PLLMUG01") {
+            assert_eq!(self.trace.gamma_receipts.get(), 0b11);
+            assert_eq!(self.trace.pair_ready.get(), 0b11);
+            self.trace
+                .pair_grants
+                .set(self.trace.pair_grants.get() | (1 << self.role));
+        }
+        Ok(())
     }
 
     fn read_material(&mut self, bytes: &mut [u8], deadline: Instant) -> Result<(), Error> {
@@ -426,6 +456,9 @@ impl ControlLink for Link {
     }
 
     fn send_material(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), Error> {
+        if bytes == [10] {
+            assert_eq!(self.trace.pair_staged.get(), 0b11);
+        }
         write(&mut self.socket, bytes, deadline)?;
         self.trace
             .sent_material

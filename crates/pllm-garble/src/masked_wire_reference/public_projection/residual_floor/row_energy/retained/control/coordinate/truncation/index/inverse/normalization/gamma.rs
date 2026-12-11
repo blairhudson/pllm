@@ -2,6 +2,8 @@
 //! only its own first-floor words; a fresh GapARS converts Q24 back to Q12.
 use super::*;
 
+#[cfg(all(test, unix))]
+mod gate_up;
 #[cfg(test)]
 mod gate_up_tests;
 
@@ -378,6 +380,8 @@ impl<'b, Link: ControlLink> AcceptedNormalization<'b, Link> {
 pub(in super::super::super::super::super::super::super) struct PendingGamma<'b, Link> {
     _outputs: [arithmetic::MaskedOutput<'b>; TILES],
     predecessor: PendingNormalization<'b, Link>,
+    #[cfg(all(test, unix))]
+    binding: [u8; 32],
     _lease: Lease<'b>,
 }
 
@@ -458,6 +462,8 @@ impl<'b, Link: ControlLink> PendingNormalization<'b, Link> {
         Ok(PendingGamma {
             _outputs: outputs.map(|tile| tile.expect("complete scheduled coverage")),
             predecessor: self,
+            #[cfg(all(test, unix))]
+            binding: schedule.binding,
             _lease: lease,
         })
     }

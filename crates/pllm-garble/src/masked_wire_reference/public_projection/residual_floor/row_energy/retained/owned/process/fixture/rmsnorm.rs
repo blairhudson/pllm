@@ -7,6 +7,18 @@ use crate::masked_wire_reference::public_projection::residual_floor::row_energy:
 
 pub(super) const GAMMA: [i16; 8] = [13312, -32768, 4095, -2047, 0, 1, -1, 4096];
 
+static PAIR_WEIGHTS: [[i16; WIDTH]; 2] = {
+    let tiles = [[3, -5, 7, -11], [-13, 17, -19, 23]];
+    let mut weights = [[0; WIDTH]; 2];
+    let mut lane = 0;
+    while lane < WIDTH {
+        weights[0][lane] = tiles[0][lane / 256];
+        weights[1][lane] = tiles[1][lane / 256];
+        lane += 1;
+    }
+    weights
+};
+
 #[derive(Clone, Copy)]
 pub(super) struct NormSchedule {
     pub(super) position: Position,
@@ -107,10 +119,31 @@ fn accept_once<T>(mut accept: impl FnMut() -> Result<T, Error>) -> Result<T, Err
     accepted
 }
 
+fn gamma_position(schedule: NormSchedule, reissued: bool) -> GammaPosition {
+    let mut next = Successors::new(schedule).gamma;
+    if reissued {
+        next.issuance = Sha256::new()
+            .chain_update(b"generated-width-896-process/gamma-reissue/v1\0")
+            .chain_update(next.issuance)
+            .finalize()
+            .into();
+    }
+    next
+}
+
 pub(super) fn issue<'b>(
     row: AcceptedPair<'b, Link>,
     schedule: NormSchedule,
     budget: &'b arithmetic::Budget,
+) -> Result<AcceptedGamma<'b, Link>, Error> {
+    issue_gamma(row, schedule, budget, false)
+}
+
+pub(super) fn issue_gamma<'b>(
+    row: AcceptedPair<'b, Link>,
+    schedule: NormSchedule,
+    budget: &'b arithmetic::Budget,
+    reissued: bool,
 ) -> Result<AcceptedGamma<'b, Link>, Error> {
     let next = Successors::new(schedule);
     let coefficients = gamma_codes();
@@ -127,7 +160,7 @@ pub(super) fn issue<'b>(
     let inverse = accept_once(|| inverse.accept())?;
     let mut normalization = inverse.issue_normalization(next.normalization)?;
     let normalization = accept_once(|| normalization.accept())?;
-    let mut dealer = normalization.issue_gamma(&gamma, next.gamma)?;
+    let mut dealer = normalization.issue_gamma(&gamma, gamma_position(schedule, reissued))?;
     assert!(budget.used_bytes() > 0);
     let result = accept_once(|| dealer.accept());
     println!(
@@ -144,7 +177,19 @@ pub(super) fn evaluate(
     budget: &arithmetic::Budget,
     terminal: bool,
 ) -> Result<Option<Zeroizing<Vec<u64>>>, Error> {
+    evaluate_gamma(row, peer, schedule, budget, terminal, None)
+}
+
+fn evaluate_gamma(
+    row: PrivateStage<'_, Link>,
+    peer: &mut Peer<'_>,
+    schedule: NormSchedule,
+    budget: &arithmetic::Budget,
+    terminal: bool,
+    pair_case: Option<&str>,
+) -> Result<Option<Zeroizing<Vec<u64>>>, Error> {
     let next = Successors::new(schedule);
+    let reissued = pair_case == Some(PAIR_REISSUE);
     let coefficients = gamma_codes();
     let gamma = bind_gamma(schedule, &coefficients)?;
     let output = row
@@ -156,19 +201,103 @@ pub(super) fn evaluate(
         .stage_index(next.index, peer, Peer::exchange)?
         .stage_inverse(next.inverse, peer, Peer::exchange)?
         .stage_normalization(next.normalization, peer, Peer::exchange)?
-        .stage_gamma(&gamma, next.gamma, peer, Peer::exchange)?;
+        .stage_gamma(
+            &gamma,
+            gamma_position(schedule, reissued),
+            peer,
+            Peer::exchange,
+        )?;
     assert!(budget.used_bytes() > size_of::<Peer<'_>>() + row_frame_bytes()?);
     println!(
         "generated RMSNorm evaluator {} logical peak: {}",
         peer.role,
         budget.admitted_peak_bytes()
     );
-    if terminal {
+    if let Some(case) = pair_case {
+        let [gate, up] = &PAIR_WEIGHTS;
+        let mut position = schedule.position;
+        let mut role = peer.role;
+        // Role 1 still authorizes only the original gamma issuance. The
+        // replacement above actually executes with the same inputs and codes.
+        let expected_next = gamma_position(schedule, reissued && role == 0);
+        let mut expected_gamma = bind_gamma(schedule, &coefficients)?;
+        if role == 1 {
+            match case {
+                PAIR_SOURCE => {
+                    let source = [66; 32];
+                    let norm_site = position.operation;
+                    expected_gamma = PublicGamma::bind_at_guard(
+                        PublicGammaPin {
+                            source,
+                            norm_site,
+                            commitment: PublicGamma::commitment_at_guard(
+                                source,
+                                norm_site,
+                                schedule.guard,
+                                &coefficients,
+                            )?,
+                        },
+                        schedule.guard,
+                        &coefficients,
+                    )?;
+                }
+                PAIR_ROW => position.first_tensor_index += 1,
+                PAIR_ROLE => role = 0,
+                _ => {}
+            }
+        }
+        let result = output.pair_terminal_oracle(
+            position,
+            &expected_gamma,
+            expected_next,
+            [gate, up],
+            role,
+            peer,
+            Peer::exchange,
+        );
+        if case == PAIR {
+            let words = result?;
+            write_oracle(words.iter());
+        } else {
+            assert!(
+                matches!(result, Err(Error::Context)),
+                "{case}: role {}",
+                peer.role
+            );
+        }
+        Ok(None)
+    } else if terminal {
         output.terminal_oracle(TERMINAL).map(Some)
     } else {
         output.wait_for_retirement()?;
         Ok(None)
     }
+}
+
+pub(super) fn evaluate_pair(
+    row: PrivateStage<'_, Link>,
+    peer: &mut Peer<'_>,
+    schedule: NormSchedule,
+    budget: &arithmetic::Budget,
+    case: &str,
+) -> Result<(), Error> {
+    evaluate_gamma(row, peer, schedule, budget, false, Some(case)).map(|_| ())
+}
+
+pub(super) fn issue_pair(
+    owner: AcceptedGamma<'_, Link>,
+    schedule: NormSchedule,
+    reissued: bool,
+) -> Result<Zeroizing<[u64; 2]>, Error> {
+    let gamma_codes = gamma_codes();
+    let expected = bind_gamma(schedule, &gamma_codes)?;
+    let [gate, up] = &PAIR_WEIGHTS;
+    owner.pair_terminal_oracle(
+        schedule.position,
+        &expected,
+        gamma_position(schedule, reissued),
+        [gate, up],
+    )
 }
 
 pub(super) fn compare(words: [u64; WIDTH], masks: &[u64]) {

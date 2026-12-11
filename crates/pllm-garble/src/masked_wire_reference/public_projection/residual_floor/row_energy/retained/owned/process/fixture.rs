@@ -24,6 +24,13 @@ const GAMMA_LATE: &str = "gamma-late-receipt";
 const WRONG_PIN: &str = "wrong-pin";
 const WRONG_ROLE: &str = "wrong-role";
 const SHORT: &str = "projection-preflight-short";
+const PAIR: &str = "post-norm-pair";
+const PAIR_SOURCE: &str = "post-norm-pair-source";
+const PAIR_ROW: &str = "post-norm-pair-row";
+const PAIR_ROLE: &str = "post-norm-pair-role";
+const PAIR_REISSUE: &str = "post-norm-pair-reissue";
+const PAIR_REPLAY: &str = "post-norm-pair-replay";
+const PAIR_LATE: &str = "post-norm-pair-late";
 const TERMINAL: u8 = 9;
 const GATE: [i64; 2] = [Q24, 0];
 const UP: [i64; 2] = [Q24, Q24 / 2];
@@ -113,6 +120,7 @@ fn generated_evaluator() {
     link.lose_receipt = match (role, case.as_str()) {
         (1, LATE) => Some(b"PLLMIS01"),
         (1, GAMMA_LATE) => Some(b"PLLMGS01"),
+        (1, PAIR_LATE) => Some(b"PLLMUS01"),
         _ => None,
     };
     let wrong_pin = case == WRONG_PIN && role == 1;
@@ -168,6 +176,8 @@ fn generated_evaluator() {
                 if let Some(words) = output {
                     write_oracle(words.iter());
                 }
+            } else if case.starts_with(PAIR) {
+                rmsnorm::evaluate_pair(row, &mut peer, schedule.into(), &budget, &case).unwrap();
             } else {
                 let pending = row
                     .read_interval(next)
@@ -193,6 +203,104 @@ fn generated_evaluator() {
         }
     }
     assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
+fn generated_post_norm_pair_permit_binds_bilateral_owners() {
+    run_pair(PAIR, None);
+}
+
+#[test]
+fn generated_post_norm_pair_permit_refuses_before_issue() {
+    let stale = run_pair(PAIR, None);
+    for case in [
+        PAIR_SOURCE,
+        PAIR_ROW,
+        PAIR_ROLE,
+        PAIR_REISSUE,
+        PAIR_REPLAY,
+        PAIR_LATE,
+    ] {
+        run_pair(case, (case == PAIR_REPLAY).then_some(stale.unwrap()));
+    }
+}
+
+fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
+    let weights = weights();
+    let projection = TiledProjection::new(2, WIDTH, &weights, 1, 1).unwrap();
+    let budget = arithmetic::Budget::new(MEMORY).unwrap();
+    let issuance = fresh();
+    let schedule = schedule(&projection, issuance);
+    let (d0, e0) = UnixStream::pair().unwrap();
+    let (d1, e1) = UnixStream::pair().unwrap();
+    let (p0, p1) = UnixStream::pair().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [0, 1].map(|role| dir.path().join(format!("oracle-{role}")));
+    let trace = Rc::new(Trace::default());
+    let links = [(d0, 0), (d1, 1)].map(|(socket, role)| Link {
+        trace: trace.clone(),
+        replay_pair_ready: if role == 1 { stale } else { None },
+        ..Link::new(socket, role)
+    });
+    let deadline = deadline();
+    let ready = prepare(
+        Dealer::new(schedule, &projection, links, &budget, deadline).unwrap(),
+        Inputs {
+            gate: &GATE,
+            up: &UP,
+            residual: &residual(),
+        },
+    )
+    .unwrap();
+    let mut workers = [
+        Worker::spawn(0, case, issuance, &paths[0], e0, p0),
+        Worker::spawn(1, case, issuance, &paths[1], e1, p1),
+    ];
+    let reissued = case == PAIR_REISSUE;
+    let gamma = rmsnorm::issue_gamma(
+        ready.accept_row().unwrap(),
+        schedule.into(),
+        &budget,
+        reissued,
+    )
+    .unwrap();
+    assert_eq!(trace.gamma_receipts.get(), 0b11);
+    assert!(paths.iter().all(|path| !path.exists()));
+    let material_before = trace.sent_material.get();
+    let result = rmsnorm::issue_pair(gamma, schedule.into(), reissued);
+    let (ready, grants, staged) = match case {
+        PAIR => (0b11, 0b11, 0b11),
+        PAIR_LATE => (0b11, 0b11, 0b01),
+        PAIR_REPLAY => (0b11, 0, 0),
+        _ => (0b01, 0, 0),
+    };
+    assert_eq!(trace.pair_ready.get(), ready, "{case}");
+    assert_eq!(trace.pair_grants.get(), grants, "{case}");
+    assert_eq!(trace.pair_staged.get(), staged, "{case}");
+    assert_eq!(
+        trace.sent_material.get() - material_before,
+        if case == PAIR { 2 } else { 0 }
+    );
+    for worker in &mut workers {
+        worker.reap(deadline, case);
+    }
+    if case == PAIR {
+        let masks = result.unwrap();
+        let words = read_oracles::<2>(&paths);
+        let q24 = std::array::from_fn(|i| {
+            signed(
+                words[i].wrapping_sub(masks[i]) & mask(OUTPUT_BITS),
+                OUTPUT_BITS,
+            )
+        });
+        assert_eq!(q24, [-30_688, -214_816]);
+        assert_eq!(q24.map(|dot| dot.div_euclid(Q12)), [-8, -53]);
+    } else {
+        assert!(matches!(result, Err(Error::Context)), "{case}");
+        assert!(paths.iter().all(|path| !path.exists()), "{case}");
+    }
+    assert_eq!(budget.used_bytes(), 0, "{case}: dealer retained a charge");
+    trace.right_pair_ready.get()
 }
 
 fn write_oracle<'a>(words: impl IntoIterator<Item = &'a u64>) {
