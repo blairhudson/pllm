@@ -151,15 +151,61 @@ trained-context parity after reviewed admission integration. If both
 envelopes refuse, this certifier cannot admit the existing trained owner;
 that result alone does not prove an actual request exceeds the domain.
 
-Proposed live seam for separate review: inside authenticated preparation,
-reuse the exact immutable Q/K coefficients and encoded biases already
-used by the projection owner. Carry the four verified pins from that
-reader directly into the proof; caller-supplied pins and external
-coefficient arrays are not acceptable at this seam. Verify against
-that same owner before creating context slots or material. Bind the
-admitted bound tables into the existing context fingerprint, and fail
-closed on selection, representation, producer or request mismatch.
-This proposal changes no live shared-owner contract.
+### Live seam to review before shared changes
+
+1. Start in `resident.prepare_pinned`, after
+   `key._read_bounded_checkpoint(..., include_query=True, include_value=True)`
+   succeeds. It checks the publisher config against the bytes read,
+   stages both selections using one publisher-pinned shard descriptor
+   and compares both selection digests. `prepare_pinned` checks both
+   returned selection digests again. Carry those verified digests and
+   the exact publisher pair checked by that call in one internal
+   preparation result; don't accept replacement pins from a caller,
+   verifier, certificate or peer. Bind to the resulting prepared
+   composition, plan, session, request and ordered Q/K/V descriptors.
+2. At `_prepare` / `_prepare_radix_kv_planes`, make the canonical Q/K/V
+   signed weights and per-lane units immutable before packing and
+   certification. `_source_array`, `_freeze_array`-backed activation
+   planes and Q bias, and `RawDotPlan`'s immutable tuples already have
+   suitable backing; the radix quantizer's int32 values and float32
+   scales only clear `WRITEABLE` on owned arrays, which can be set
+   again. Use the existing `_freeze_array` bytes snapshot once per
+   producer array, not after proof or at each row. `_plan_rotation`'s
+   encoded K/V biases likewise only clear the flag on their allocations;
+   freeze them once at preparation as well. Peak quote
+   must cover original and frozen arrays overlapping: the three
+   weight/unit snapshots alone account for 4,133,376 B before copy
+   temporaries, bias and proof work.
+3. Pass that same frozen prepared bundle through certificate production
+   and dispatch. Q packing (`_deliver_radix_query`) and K/V scheduling
+   and packing (`_radix_kv_schedule`, `_run_projection`) consume the same
+   coefficient and scale arrays; role-local final lanes consume its
+   exact encoded biases. Any necessary wire serialization derives from
+   those arrays in canonical order and is checked by the existing
+   receiver digest/limb admission. Retain immutable backing through
+   final consumption and retirement; do not re-quantize, re-read, or
+   accept a replacement bundle between certification and use. Exact
+   typed/role-ordered proof checks precede context quote/slots, provider
+   setup, dealer inventory, and report staging. Reject mismatched
+   request, selection, bytes, order, or bounds before these effects.
+4. A caller-only integration cannot execute the refined schedule:
+   `_prepare` refuses `context=True` with pins, `RadixKVQueryPlan`
+   constructs context from the coarse table and generated-only flag,
+   and `NativeKeyCache.__init__` checks equality with
+   `composition.context_plan()`, then exact slots and peer fingerprint.
+   Audit regression confirms it rejects a refined descriptor before
+   looking at peer or material, even when the coarse table also
+   passes. The smallest reviewed change must let the composition
+   own the certificate-approved descriptor and use it consistently
+   for quote, slot creation, fingerprint and both role checks, while
+   retaining coarse generated and score-only callers. Keep the
+   current runtime paths unchanged until that shared change is reviewed.
+
+Checkpoint-free tests check the proposed bytes backing against writable
+aliases and round-trip the exact Q/K/V words consumed by projection
+packing. Certifier tests cover substitution/replay and strict V bounds
+without issuance. Terminal integer/FP64 parity of the existing generated
+path is separate evidence; it does not execute the refined certificate.
 
 ## Checkpoint-free evidence and resource estimates
 

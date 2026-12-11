@@ -282,3 +282,51 @@ def test_box_certificate_admits_owner_that_coarse_envelope_refuses():
     cert = proof.certify_selected_owner(owner, pins, public_producer=prepared)
     assert cert.score_code_bound == 129_888_031_034_886 < limit
     proof.check_selected_owner(cert, owner, pins, public_producer=prepared)
+
+
+@pytest.mark.parametrize("role", ["Q", "K", "V"])
+def test_bytes_backed_producer_feeds_proof_and_projection_planes(role):
+    rows, gamma, k, v, q = generated.fixture()
+    prepared = resident.prepare_generated(rows, gamma, k, v, q, session=b"s" * 32, request=b"r" * 32)
+    q_owner, kv = prepared.composition.projection, prepared.composition.kv
+    if role == "Q":
+        weights, bindings, biases = prepared.query_weights, (q_owner,), (prepared.query_bias,)
+    else:
+        weights, bindings, _, _, _, biases, _ = prepared.keys if role == "K" else prepared.values
+
+    # Current quantizer clears the flag on an owning allocation; that is
+    # reversible. Freeze once before both proof and use, using the existing
+    # immutable bytes snapshot primitive on the caller's producer fields.
+    weights.values.setflags(write=True)
+    weights.values.setflags(write=False)
+    freeze = resident.wide._freeze_array
+    owned = replace(weights, values=freeze(weights.values), scales=freeze(weights.scales))
+    owned_biases = tuple(map(freeze, biases))
+    for value in (owned.values, owned.scales, *owned_biases):
+        for alias in (value, value.view(), value.view(np.int8)):
+            with pytest.raises(ValueError, match="WRITEABLE"):
+                alias.setflags(write=True)
+    for original, frozen in ((weights.values, owned.values), (weights.scales, owned.scales)):
+        assert original.tobytes() == frozen.tobytes()
+        assert not np.shares_memory(original, frozen)
+    admitted_words = owned.values.tobytes()
+    for binding, original_bias, bias in zip(bindings, biases, owned_biases, strict=True):
+        assert original_bias.tobytes() == bias.tobytes()
+        intervals = proof.floor_box_intervals(binding, owned, bias)
+        assert max(max(abs(lo), abs(hi)) for lo, hi in intervals) <= max(binding.floor_bounds)
+        low, high = binding.bfv_weight_planes(owned)
+        used_words = low.astype(np.int32) + resident.wide.RADIX * high.astype(np.int32)
+        assert used_words.tobytes() == admitted_words
+
+
+def test_refined_descriptor_cannot_substitute_for_shared_owner_context():
+    prepared = resident.prepare_generated(*generated.fixture(), session=b"s" * 32, request=b"r" * 32,
+                                          context=True)
+    owner = prepared.composition
+    coarse = owner.context_plan()
+    refined = replace(coarse, score_bounds=proof.producer_box_score_bounds(prepared))
+    assert refined != coarse and owner.context_fingerprint(refined) != owner.context_fingerprint(coarse)
+    # Existing shared constructor rejects before accessing material or peer
+    # state. A caller-only substitution cannot exercise refined admission.
+    with pytest.raises(ValueError, match="does not bind the resident QK/KV composition"):
+        resident.handoff.NativeKeyCache(None, owner.kv.keys, composition=owner, context=refined)
