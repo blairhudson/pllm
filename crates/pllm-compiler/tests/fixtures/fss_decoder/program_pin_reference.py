@@ -361,6 +361,10 @@ def program_witness(plan=None):
     nodes = lowered_nodes(plan)
     context, seals = seal_nodes(nodes, source, semantic)
     ledger = sha256(context + b"".join(seals)).digest()
+    return nodes, seals, ledger.hex(), program_digest(nodes, ledger, source, semantic)
+
+
+def program_digest(nodes, ledger, source, semantic):
     # Decoder matrices are file-backed. At least one projection spans two
     # physical rows, so column-major full-dot floors are committed.
     assert any(node.code[0] == 1 and prod(node.shape[:-1]) > 1 for node in nodes)
@@ -377,4 +381,4 @@ def program_witness(plan=None):
         + b"online=tensor-v1;compact-template-lanes;bounded-frontier;balanced-stable-selection\0"
         + semantic.encode("ascii") + u64(1, 2, SEQUENCE, 3)
     )
-    return nodes, seals, ledger.hex(), sha256(stream).hexdigest()
+    return sha256(stream).hexdigest()

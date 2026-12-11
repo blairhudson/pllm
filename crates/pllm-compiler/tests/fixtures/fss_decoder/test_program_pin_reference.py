@@ -1,8 +1,11 @@
+from dataclasses import replace
 from hashlib import sha256
 
-from program_pin_reference import Dot, Matrix, NO_TENSOR, norm_bounds, program_witness, seal_nodes
+from program_pin_reference import (
+    Dot, Matrix, NO_TENSOR, norm_bounds, program_digest, program_witness, seal_nodes,
+)
 from semantic_plan_reference import PLAN_SCHEMA, PLAN_SHA256, canonical_stream, semantic_plan
-from source_digest_reference import EXPECTED_SOURCE
+from source_digest_reference import EXPECTED_IEEE, EXPECTED_SOURCE, ROTARY, TENSORS, source_digests
 
 LEDGER = "37d7ceb002ee1b5f0f144581b4b606501da2308e602afb8e4430855cad1dcd04"
 PROGRAM = "c7c6c88cab1a431a80aa970dfa499762ba2d6dfe5690a25920cba74b772d8110"
@@ -104,3 +107,41 @@ def test_decode_only_rename_rebinds_every_seal_without_relowering():
     assert all(a != b for a, b in zip(seals, mutated_seals, strict=True))
     assert mutated_ledger == "22957fa630b3a99958b36f26d7ae379f4f8cdd6076a3c2388b5b31dd48b30c60"
     assert mutated_program == "accea66eb8b9af6397cfb35bc8527558f44a01c5dc54a3774e072c801e0efaf3"
+
+
+def test_affine_row_l1_only_rebinds_node_two_and_program():
+    nodes, seals, ledger, program = program_witness()
+    node = nodes[2]
+    proof = node.affine
+    assert proof.weighted.row_l1 == 14_745_600
+    weighted = replace(proof.weighted, row_l1=14_745_601)
+    mutant = replace(proof, weighted=weighted)
+    assert weighted.operator_bound() == proof.weighted.operator_bound() == weighted.frobenius
+    assert mutant.output_energy((64, -32)) == proof.output_energy((64, -32))
+    # Positive and negative weight sums for each of the two Q projection rows.
+    for positive, negative in ((1024, -512), (2048, -1536)):
+        for prefix in (False, True):
+            assert mutant.raw_bounds(positive, negative, prefix=prefix) == proof.raw_bounds(
+                positive, negative, prefix=prefix,
+            )
+
+    # The negative changes one serialized proof field after deriving all bounds.
+    # Both sides use the same untouched IEEE/Q12 source and semantic plan.
+    variant_node = replace(node, affine=mutant)
+    assert replace(variant_node, affine=proof) == node
+    variant = nodes[:2] + (variant_node,) + nodes[3:]
+    ieee, q12 = source_digests(TENSORS, ROTARY)
+    semantic = sha256(canonical_stream(PLAN_SCHEMA, semantic_plan())).hexdigest()
+    assert (ieee, q12, semantic) == (EXPECTED_IEEE, EXPECTED_SOURCE, PLAN_SHA256)
+    source = bytes.fromhex(q12)
+    baseline_context, _ = seal_nodes(nodes, source, semantic)
+    context, mutant_seals = seal_nodes(variant, source, semantic)
+    assert context == baseline_context
+    assert [i for i, (a, b) in enumerate(zip(seals, mutant_seals, strict=True)) if a != b] == [2]
+    assert mutant_seals[2].hex() == "eda84f74b97afeff55eed29b9ba0957bbdc5fbaab3186dd46e841d004ffad86b"
+    mutant_ledger = sha256(context + b"".join(mutant_seals)).digest()
+    assert mutant_ledger.hex() != ledger
+    assert mutant_ledger.hex() == "8778ab4a08342c7bba6567caf82251be02ce73ad1ec9675a2143cd4102ad538f"
+    mutant_program = program_digest(variant, mutant_ledger, source, semantic)
+    assert mutant_program != program
+    assert mutant_program == "3a5dbb2e0d3c5c18cf54b7554bffc6cdac311a45882126058ba388ac3d0d8b3f"

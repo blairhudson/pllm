@@ -57,167 +57,172 @@ fn decoder_file_import_preserves_original_and_canonical_source_identities() {
     }
 }
 
+// Independent fixture references: tests/fixtures/fss_decoder/.
+const IEEE: &str = "c1a3fe59c1124a174a4864d2a69bc69eebf9de564d309f015781f800dfb25df6";
+const Q12: &str = "15982cb0ad1e19d65de4f8f7036c4974bf7e86b1f19b5491e6af68cbe3edc963";
+const SEMANTIC_PLAN: &str = "f064ff8ee1153f7047635c01c0993aaae79fea5414c388ce9e09419c31a38728";
+const BASE_EMBEDDING: u32 = 0x3e00_0000;
+const BASE_COSINE: u32 = 0x3f0a_5140;
+
+fn mixed_ieee_1_plus_2_builder(embedding: u32, key_cosine: u32, chunk: usize) -> SourceBuilder {
+    use WeightDtype::{Bf16, F16, F32};
+    let mut builder = SourceBuilder::new_with_capacity(
+        &canonical_bytes(&config(true)),
+        1,
+        2,
+        sdk::DENSE_ROPE_CHECKED_ENERGY_NUMERIC,
+        Capacity::Decoder,
+    )
+    .unwrap();
+    let tensors: [(&str, WeightDtype, &[usize], &[u32]); 14] = [
+        (
+            "model.embed_tokens.weight",
+            F32,
+            &[3, 2],
+            &[
+                embedding,
+                0xbe80_0000,
+                0x3e80_0000,
+                0x3ec0_0000,
+                0xbf00_0000,
+                0x3f20_0000,
+            ],
+        ),
+        (
+            "model.layers.0.input_layernorm.weight",
+            Bf16,
+            &[2],
+            &[0x3f81, 0x3f80],
+        ),
+        (
+            "model.layers.0.mlp.down_proj.weight",
+            F16,
+            &[2, 2],
+            &[0x3000, 0xb400, 0x3800, 0x3400],
+        ),
+        (
+            "model.layers.0.mlp.gate_proj.weight",
+            F16,
+            &[2, 2],
+            &[0xb000, 0x3400, 0x3000, 0xb800],
+        ),
+        (
+            "model.layers.0.mlp.up_proj.weight",
+            Bf16,
+            &[2, 2],
+            &[0x3e00, 0x3e80, 0xbe00, 0x3f00],
+        ),
+        (
+            "model.layers.0.post_attention_layernorm.weight",
+            F16,
+            &[2],
+            &[0x3c00, 0x3c10],
+        ),
+        (
+            "model.layers.0.self_attn.k_proj.bias",
+            F32,
+            &[2],
+            &[0x3c80_0000, 0xbc00_0000],
+        ),
+        (
+            "model.layers.0.self_attn.k_proj.weight",
+            Bf16,
+            &[2, 2],
+            &[0x3e80, 0xbf00, 0x3e00, 0xbe80],
+        ),
+        (
+            "model.layers.0.self_attn.o_proj.weight",
+            F16,
+            &[2, 2],
+            &[0x3400, 0x3800, 0xb400, 0x3000],
+        ),
+        (
+            "model.layers.0.self_attn.q_proj.bias",
+            F16,
+            &[2],
+            &[0x2400, 0xa000],
+        ),
+        (
+            "model.layers.0.self_attn.q_proj.weight",
+            F32,
+            &[2, 2],
+            &[0x3e80_0000, 0xbe00_0000, 0x3f00_0000, 0xbec0_0000],
+        ),
+        (
+            "model.layers.0.self_attn.v_proj.bias",
+            Bf16,
+            &[2],
+            &[0xbc00, 0x3d00],
+        ),
+        (
+            "model.layers.0.self_attn.v_proj.weight",
+            Bf16,
+            &[2, 2],
+            &[0xbe80, 0x3e00, 0x3f00, 0x3e80],
+        ),
+        ("model.norm.weight", Bf16, &[2], &[0x3f80, 0x3f82]),
+    ];
+    let operations = [
+        ("layer.0.rope_k", key_cosine),
+        ("layer.0.rope_q", BASE_COSINE),
+    ];
+    let admitted = builder.admitted().unwrap();
+    assert_eq!(admitted.plan.digest().as_str(), SEMANTIC_PLAN);
+    assert_eq!(
+        admitted
+            .source_shapes
+            .iter()
+            .map(|(name, shape)| (name.as_str(), shape.as_slice()))
+            .collect::<Vec<_>>(),
+        tensors.map(|(name, _, shape, _)| (name, shape)),
+    );
+    assert_eq!(
+        admitted
+            .rotary_shapes
+            .iter()
+            .map(|(name, shape)| (name.as_str(), shape.as_slice()))
+            .collect::<Vec<_>>(),
+        operations.map(|(name, _)| (name, &[2, 2][..])),
+    );
+
+    for (name, dtype, shape, words) in tensors {
+        assert_eq!(words.len(), elements(shape).unwrap());
+        let width = if matches!(dtype, F32) { 4 } else { 2 };
+        for (frame, words) in words.chunks(chunk).enumerate() {
+            let mut payload = Vec::with_capacity(width * words.len());
+            for word in words {
+                payload.extend_from_slice(&word.to_le_bytes()[..width]);
+            }
+            builder
+                .append(name, dtype, frame * chunk, &payload)
+                .unwrap();
+        }
+    }
+    for (operation, cosine) in operations {
+        let cosine = [0x3f80_0000, 0x3f80_0000, cosine, cosine].map(u32::to_le_bytes);
+        let sine = [0u32, 0, 0x3f57_6aa4, 0x3f57_6aa4].map(u32::to_le_bytes);
+        for (frame, (cosine, sine)) in cosine.chunks(chunk).zip(sine.chunks(chunk)).enumerate() {
+            builder
+                .append_rotary(
+                    operation,
+                    frame * chunk,
+                    cosine.as_flattened(),
+                    sine.as_flattened(),
+                )
+                .unwrap();
+        }
+    }
+    builder
+}
+
 #[test]
 fn mixed_ieee_1_plus_2_matches_independent_source_pins() {
     use pllm_types::Digest;
-    use WeightDtype::{Bf16, F16, F32};
 
-    // Independent source and semantic-plan references: tests/fixtures/fss_decoder/.
-    const IEEE: &str = "c1a3fe59c1124a174a4864d2a69bc69eebf9de564d309f015781f800dfb25df6";
-    const Q12: &str = "15982cb0ad1e19d65de4f8f7036c4974bf7e86b1f19b5491e6af68cbe3edc963";
-    const SEMANTIC_PLAN: &str = "f064ff8ee1153f7047635c01c0993aaae79fea5414c388ce9e09419c31a38728";
-    const BASE_EMBEDDING: u32 = 0x3e00_0000;
-    const BASE_COSINE: u32 = 0x3f0a_5140;
-
-    let import = |embedding: u32, key_cosine: u32, chunk: usize| {
-        let mut builder = SourceBuilder::new_with_capacity(
-            &canonical_bytes(&config(true)),
-            1,
-            2,
-            sdk::DENSE_ROPE_CHECKED_ENERGY_NUMERIC,
-            Capacity::Decoder,
-        )
-        .unwrap();
-        let tensors: [(&str, WeightDtype, &[usize], &[u32]); 14] = [
-            (
-                "model.embed_tokens.weight",
-                F32,
-                &[3, 2],
-                &[
-                    embedding,
-                    0xbe80_0000,
-                    0x3e80_0000,
-                    0x3ec0_0000,
-                    0xbf00_0000,
-                    0x3f20_0000,
-                ],
-            ),
-            (
-                "model.layers.0.input_layernorm.weight",
-                Bf16,
-                &[2],
-                &[0x3f81, 0x3f80],
-            ),
-            (
-                "model.layers.0.mlp.down_proj.weight",
-                F16,
-                &[2, 2],
-                &[0x3000, 0xb400, 0x3800, 0x3400],
-            ),
-            (
-                "model.layers.0.mlp.gate_proj.weight",
-                F16,
-                &[2, 2],
-                &[0xb000, 0x3400, 0x3000, 0xb800],
-            ),
-            (
-                "model.layers.0.mlp.up_proj.weight",
-                Bf16,
-                &[2, 2],
-                &[0x3e00, 0x3e80, 0xbe00, 0x3f00],
-            ),
-            (
-                "model.layers.0.post_attention_layernorm.weight",
-                F16,
-                &[2],
-                &[0x3c00, 0x3c10],
-            ),
-            (
-                "model.layers.0.self_attn.k_proj.bias",
-                F32,
-                &[2],
-                &[0x3c80_0000, 0xbc00_0000],
-            ),
-            (
-                "model.layers.0.self_attn.k_proj.weight",
-                Bf16,
-                &[2, 2],
-                &[0x3e80, 0xbf00, 0x3e00, 0xbe80],
-            ),
-            (
-                "model.layers.0.self_attn.o_proj.weight",
-                F16,
-                &[2, 2],
-                &[0x3400, 0x3800, 0xb400, 0x3000],
-            ),
-            (
-                "model.layers.0.self_attn.q_proj.bias",
-                F16,
-                &[2],
-                &[0x2400, 0xa000],
-            ),
-            (
-                "model.layers.0.self_attn.q_proj.weight",
-                F32,
-                &[2, 2],
-                &[0x3e80_0000, 0xbe00_0000, 0x3f00_0000, 0xbec0_0000],
-            ),
-            (
-                "model.layers.0.self_attn.v_proj.bias",
-                Bf16,
-                &[2],
-                &[0xbc00, 0x3d00],
-            ),
-            (
-                "model.layers.0.self_attn.v_proj.weight",
-                Bf16,
-                &[2, 2],
-                &[0xbe80, 0x3e00, 0x3f00, 0x3e80],
-            ),
-            ("model.norm.weight", Bf16, &[2], &[0x3f80, 0x3f82]),
-        ];
-        let operations = [
-            ("layer.0.rope_k", key_cosine),
-            ("layer.0.rope_q", BASE_COSINE),
-        ];
-        let admitted = builder.admitted().unwrap();
-        assert_eq!(admitted.plan.digest().as_str(), SEMANTIC_PLAN);
-        assert_eq!(
-            admitted
-                .source_shapes
-                .iter()
-                .map(|(name, shape)| (name.as_str(), shape.as_slice()))
-                .collect::<Vec<_>>(),
-            tensors.map(|(name, _, shape, _)| (name, shape)),
-        );
-        assert_eq!(
-            admitted
-                .rotary_shapes
-                .iter()
-                .map(|(name, shape)| (name.as_str(), shape.as_slice()))
-                .collect::<Vec<_>>(),
-            operations.map(|(name, _)| (name, &[2, 2][..])),
-        );
-
-        for (name, dtype, shape, words) in tensors {
-            assert_eq!(words.len(), elements(shape).unwrap());
-            let width = if matches!(dtype, F32) { 4 } else { 2 };
-            for (frame, words) in words.chunks(chunk).enumerate() {
-                let mut payload = Vec::with_capacity(width * words.len());
-                for word in words {
-                    payload.extend_from_slice(&word.to_le_bytes()[..width]);
-                }
-                builder
-                    .append(name, dtype, frame * chunk, &payload)
-                    .unwrap();
-            }
-        }
-        for (operation, cosine) in operations {
-            let cosine = [0x3f80_0000, 0x3f80_0000, cosine, cosine].map(u32::to_le_bytes);
-            let sine = [0u32, 0, 0x3f57_6aa4, 0x3f57_6aa4].map(u32::to_le_bytes);
-            for (frame, (cosine, sine)) in cosine.chunks(chunk).zip(sine.chunks(chunk)).enumerate()
-            {
-                builder
-                    .append_rotary(
-                        operation,
-                        frame * chunk,
-                        cosine.as_flattened(),
-                        sine.as_flattened(),
-                    )
-                    .unwrap();
-            }
-        }
-        let imported = builder.seal_source().unwrap();
+    let import = |embedding, key_cosine, chunk| {
+        let imported = mixed_ieee_1_plus_2_builder(embedding, key_cosine, chunk)
+            .seal_source()
+            .unwrap();
         (
             Digest::from_sha256(imported.input_digest),
             Digest::from_sha256(imported.source.digest()),
@@ -240,6 +245,36 @@ fn mixed_ieee_1_plus_2_matches_independent_source_pins() {
     let (ieee, q12) = import(BASE_EMBEDDING, 0x3f0a_5141, 1); // Rotary binds raw F32 too.
     assert_ne!(ieee.as_str(), IEEE);
     assert_ne!(q12.as_str(), Q12);
+}
+
+#[test]
+fn mixed_ieee_1_plus_2_matches_independent_program_pin() {
+    use super::super::OnlineSchedule;
+    use pllm_types::Digest;
+
+    const PROGRAM: &str = "c7c6c88cab1a431a80aa970dfa499762ba2d6dfe5690a25920cba74b772d8110";
+    const AFFINE_ONLY_NEGATIVE: &str =
+        "3a5dbb2e0d3c5c18cf54b7554bffc6cdac311a45882126058ba388ac3d0d8b3f";
+
+    let builder = mixed_ieee_1_plus_2_builder(BASE_EMBEDDING, BASE_COSINE, 6);
+    let semantic = builder.admitted().unwrap().plan.digest();
+    assert_eq!(semantic.as_str(), SEMANTIC_PLAN);
+    let imported = builder
+        .seal_with_schedule(OnlineSchedule::TensorV1)
+        .unwrap();
+    let ieee = Digest::from_sha256(imported.input_digest);
+    let q12 = Digest::from_sha256(imported.program.source_digest());
+    let program = Digest::from_sha256(imported.program.digest());
+
+    let identities = (
+        ieee.as_str(),
+        q12.as_str(),
+        semantic.as_str(),
+        program.as_str(),
+    );
+    assert_eq!(identities, (IEEE, Q12, SEMANTIC_PLAN, PROGRAM));
+    // Same genuine import; only the independent expected program pin changes.
+    assert_ne!(identities, (IEEE, Q12, SEMANTIC_PLAN, AFFINE_ONLY_NEGATIVE));
 }
 
 #[test]
