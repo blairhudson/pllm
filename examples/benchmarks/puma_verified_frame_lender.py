@@ -6,6 +6,9 @@ import struct
 import tempfile
 from contextlib import ExitStack
 from dataclasses import dataclass
+from unittest.mock import patch
+
+from puma_scanner_geometry import framed_q18, oracle_q18
 
 
 FRAME = 32_768
@@ -27,12 +30,12 @@ class Fixture:
 
 
 def fixture(words):
-    # All values are exact binary fractions, including a final negative zero.
-    integers = [(i % 31 - 15) * 4096 for i in range(words)]
-    values = [v / (1 << 18) for v in integers]
+    # Fractional Q18 values of both signs, including a final negative zero.
+    values = [(i % 47 - 23) / 37 for i in range(words)]
     values[-1] = -0.0
-    integers[-1] = 0
     raw = struct.pack(f"<{words}f", *values)
+    integers = [framed_q18(raw[i : i + 4]) for i in range(0, len(raw), 4)]
+    assert integers == [oracle_q18(bits) for (bits,) in struct.iter_unpack("<I", raw)]
     encoded = struct.pack(f"<{words}q", *integers)
     return Fixture(
         raw, encoded, tuple(sha(encoded[i : i + FRAME]) for i in range(0, len(encoded), FRAME))
@@ -114,7 +117,7 @@ class Import:
             self.live = False
             raise
 
-    def finish(self):
+    def finish(self, *, fold_at_eof=False):
         if not self.live:
             raise Refused("retired importer")
         self.live = False
@@ -122,18 +125,30 @@ class Import:
         if len(pending) != len(self.expected):
             raise Refused("incomplete importer EOF")
         coverage = []
+        folded = []
         for file, length, digest, frames in pending:
             physical_size(file, length)
             if len(frames) != (length + FRAME - 1) // FRAME:
                 raise Refused("frame count")
             full = hashlib.sha256()
+            ring = 0
             for index in range(len(frames)):
-                full.update(checked_frame(file, length, frames, index))
+                data = checked_frame(file, length, frames, index)
+                full.update(data)
+                if fold_at_eof:
+                    # Ordered private use of exactly the bytes that passed
+                    # the read and frame digest check. Publish only at EOF.
+                    start = index * (FRAME // 8) + 1
+                    for position, (value,) in enumerate(struct.iter_unpack("<q", data), start):
+                        ring = (ring + position * value) % (1 << 64)
+                del data
             physical_size(file, length)
             if full.digest() != digest:
                 raise Refused("tensor digest")
             coverage.append((len(frames), length))
-        return Lender(pending), coverage
+            if fold_at_eof:
+                folded.append(ring)
+        return Lender(pending), coverage, tuple(folded)
 
 
 class Lender:
@@ -155,6 +170,7 @@ class Lender:
                 base = index * FRAME
                 # Borrow the immutable object that passed the digest check.
                 consumer(memoryview(data)[max(begin - base, 0) : min(end - base, len(data))])
+                del data
             physical_size(file, length)
         except BaseException:
             self.files = None
@@ -217,7 +233,7 @@ def run(case):
             if case == "pre-eof":
                 last_file = files[1][1]
                 os.pwrite(last_file.fileno(), b"\xff", len(references[1].encoded) - 1)
-                rejects(importer.finish, "encoded frame digest")
+                rejects(lambda: importer.finish(fold_at_eof=True), "encoded frame digest")
             elif case == "trailing":
                 os.pwrite(encoded.fileno(), b"\0", tail + 1)
                 rejects(importer.finish, "physical extent")
@@ -225,7 +241,25 @@ def run(case):
                 encoded.truncate(tail)
                 rejects(importer.finish, "physical extent")
             else:
-                lender, coverage = importer.finish()
+                if case == "fused":
+                    with patch.object(os, "pread", wraps=os.pread) as pread:
+                        lender, coverage, folded = importer.finish(fold_at_eof=True)
+                        assert coverage == [(2, 34_848), (1, 56)]
+                        eof_reads = [call.args[1] for call in pread.call_args_list]
+                        assert eof_reads == [32_768, 2_080, 56]
+                        for index, reference in enumerate(references):
+                            words = [
+                                oracle_q18(bits) for (bits,) in struct.iter_unpack("<I", reference.raw)
+                            ]
+                            expected = sum(i * v for i, v in enumerate(words, 1)) % (1 << 64)
+                            assert folded[index] == expected
+                            lender.consume(index, 0, len(reference.encoded), lambda _: None)
+                        assert [call.args[1] for call in pread.call_args_list] == eof_reads * 2
+                    print(f"fused ordered fold: {len(eof_reads)} EOF reads / {sum(eof_reads):,} bytes; "
+                          "later full use repeats those reads")
+                    return
+                lender, coverage, folded = importer.finish()
+                assert not folded
                 assert coverage == [(2, 34_848), (1, 56)]
                 if case == "cancel":
                     lender.cancel()
@@ -293,6 +327,7 @@ if __name__ == "__main__":
         "pre-eof",
         "trailing",
         "truncate",
+        "fused",
         "reuse",
         "cancel",
     )

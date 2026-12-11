@@ -363,6 +363,65 @@ corruption, order/replay and cancellation. Python bytes model a lexical
 loan; the control does not prove Rust borrow/close behavior, write
 exclusion, a tariff, or native throughput.
 
+### Same-read EOF and private use
+
+**Decision for 4+2: no fit under current accounting.** The latest compact
+publisher work still has separate fixtures: `019aad7c` checks short frames
+in the fixed scanner lane, `ea7bfbd6` moves a typed *raw* backing
+but still adopts a legacy `PublicFile`, and installed I64LE replay exercises
+the real EOF refusal. None supplies typed EOF authority or sealed encoded
+backing. The live constructor debit alone misses its remaining budget by
+**4,928,484,502,209** units. Even removing the vocabulary-square operand,
+unchanged legacy full-frame append and seal still exceed the entire
+1,000,000,000,000-unit ceiling separately. The following grants hypothetical
+repricing of those phases to isolate the lender.
+
+The same physical encoded read can feed the full-tensor EOF SHA, the frame
+check, and an **ordered private** fold. Stage the fold's result until all
+tensors pass physical EOF; release the frame after that one visit. This
+removes a later read for work actually done during the visit, plus any
+consumer staging copy. It cannot remove the physical encoded EOF read:
+hashing the scanner's pre-write buffer does not see the backing. Compact
+execution also attaches custody after EOF, can read out of order, and can
+revisit the tied table. A later borrow must reauthenticate physical bytes
+or keep the exact verified backing under an immutability guarantee; a
+prior successful visit is not a reusable authorization. Re-converting
+independently checked raw bytes without creating encoded backing changes
+the physical encoded EOF contract and would also need a separate exact
+conversion/replay quote.
+
+| Pinned estimate | Quantity |
+| --- | ---: |
+| Original canonical raw physical verification (unchanged fixture charge, already in the floor) | 1,976,131,072 bytes / 126,987,038,720 work |
+| Source and writer partials before encoded EOF, including that raw charge | 937,236,587,838 work |
+| Room under the conditional ledger | 44,001,014,017 work |
+| Physical encoded EOF, byte component alone at 64 units/byte | 3,952,262,144 bytes / 252,944,777,216 work |
+| **Deficit even with zero later reads, EOF controls and extra copy work** | **208,943,763,199 work** |
+| Deficit using the complete existing fixture tariff for that pass | 209,477,418,751 work |
+| Frame SHA payload + inline gamma + retained norm values (one copy; owners/maps/handles extra) | 3,862,944 + 351,232 + 36,864 bytes |
+| One raw F32 window / one per-use encoded Q18 window | 16,384 / 32,768 bytes |
+| If both windows overlap / if typed I64 and separate LE output also overlap | 49,152 / 81,920 bytes |
+| Extra consumer staging copy with same-buffer lending | 0 bytes per frame |
+| Exact verified Q18 payload retained through future reads, excess over 64 MiB | 3,885,153,280 bytes |
+| Tied table alone, excess over 64 MiB even if granted the entire cap | 1,021,968,384 bytes |
+
+File payload is separate from resident allocation: the two physical files
+per tensor total 5,928,393,216 bytes across the source. The bounded windows
+alone fit; that is no proof for the remaining map, owner, directory,
+retirement, quote/control or concurrent-reader charges. The deficit is a
+bound for the carried-forward tariff, not an intrinsic cost of hashing.
+The cheaper read/hash sensitivity above remains unqualified.
+
+**Generated measurement:** `python3 -B examples/benchmarks/puma_verified_frame_lender.py`
+passes 12 controls. An EOF fold across two tensors uses three actual
+positional reads (32,768, 2,080 and 56 bytes), with no separate consumer read.
+A later full traversal repeats all three. The folded ring64 values match
+the independent bit-level Q18 oracle, including signed fractional inputs
+(source conversion truncates toward zero) and negative zero. Late
+physical corruption of the final tensor refuses the fused operation before
+it returns any result. This is a private generated fold, not a compact
+runtime reorder, durable immutability witness or native custody test.
+
 ## Proposed ownership seam
 
 1. **Issue:** Use the existing directory-sponsored typed byte writer for the

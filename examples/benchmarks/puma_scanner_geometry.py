@@ -359,6 +359,37 @@ def span_reconciliation(geometries, tensor_count, frames, encoded_bytes, room, p
     }
 
 
+def verified_window_screen(tensor_sizes, gamma_words, blocks, frames, room):
+    """Best case for same-buffer EOF/use; controls and native storage stay open."""
+    cap = 64 * 1024 * 1024
+    frame = FRAME_WORDS * 8
+    encoded = 8 * sum(tensor_sizes)
+    tied_table = 8 * tensor_sizes[0]
+    owner_payload = 32 * frames + 8 * gamma_words + 3 * 16 * blocks
+    # Give the disk route all possible reuse credit: no later reads, no extra
+    # staging copy and no verification control or scratch work. EOF still
+    # needs one physical byte visit, at the existing receipt fixture rate.
+    eof_byte_work = 64 * encoded
+    return {
+        "allocation_cap_bytes": cap,
+        "raw_and_encoded_backing_extent_bytes": encoded // 2 + encoded,
+        "frame_digest_payload_bytes": 32 * frames,
+        "inline_gamma_and_norm_record_payload_bytes": owner_payload - 32 * frames,
+        "owner_payload_bytes_before_maps_and_handles": owner_payload,
+        "scratch_raw_f32_window_bytes": frame // 2,
+        "scratch_encoded_q18_window_bytes": frame,
+        "scratch_raw_plus_q18_if_overlapping_bytes": frame // 2 + frame,
+        "scratch_with_additional_i64_to_le_frame_copy_bytes": frame // 2 + 2 * frame,
+        "additional_consumer_staging_copy_bytes_per_full_frame": 0,
+        "resident_encoded_payload_over_cap_bytes": encoded - cap,
+        # Even if the whole cap were available for verified encoded payload
+        # alone, a later full tied readout could not keep every verified byte.
+        "tied_readout_bytes_outside_max_possible_retention": tied_table - cap,
+        "encoded_eof_64_units_per_byte_only": eof_byte_work,
+        "over_room_even_with_zero_later_reads_and_copy_work": eof_byte_work - room,
+    }
+
+
 def qwen_4_plus_2_ledger():
     """Reconcile disjoint, partial quotes; do not use these for admission."""
     layers, width, intermediate, kv, vocab = 24, 896, 4864, 128, 151_936
@@ -435,6 +466,7 @@ def qwen_4_plus_2_ledger():
             "cap": cap,
             "constructor_remaining_before_debit": entry_remaining,
             "constructor_requested": live_constructor,
+            "constructor_deficit": live_constructor - entry_remaining,
             "constructor_unused_width_square": width_square,
             "remaining_after_conditional_reprice": remaining,
             "conditional_full_append_without_width_square": 256 * (678 + 1)**2 * (16384 + 1),
@@ -458,6 +490,10 @@ def qwen_4_plus_2_ledger():
         "typed_i64le_fixed_writer_controls_owed": f"{2 * frames} * (27 + 46 * F)",
         "typed_i64le_excluded_work_reconciliation": i64le,
         "block_span_reconciliation": spans,
+        "verified_window_screen": verified_window_screen(
+            tensor_sizes, sum(gamma), spans["block_finishes"], frames,
+            spans["remaining_before_encoded_verify_and_open_terms"],
+        ),
         "other_work_owed": ["remaining scanner and digest controls", "remaining norm and scratch work",
                             "writer typed slots and lifecycle", "adoption and EOF", "retirement"],
     }
