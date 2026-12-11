@@ -1334,27 +1334,72 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
     "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_rms_mixed_control
   ```
 
-  **Next mathematical experiment, pending separate checkpoint admission.**
-  Extend the existing verified-descriptor stream once to retain an internal
+  **Single-distractor screen, pending separate checkpoint admission.**
+  The existing verified-descriptor stream now supports retaining an internal
   shortlist of the 32 smallest and 32 largest repeated energy bounds
   (lower endpoint ascending and upper endpoint descending; deterministic
   token-order tie break). For each ordered pair of distinct shortlisted
   tokens, use one as current token and fill all previous slots with it
   except a single occurrence of the other token. Enumerate all 15
   `(earlier position, current position)` pairs over the six-position
-  geometry: at most 60,480 mixed rows. Recompute exact-source input RMS,
-  Q/K/V including biases, each position's RoPE, causal scores and
-  normalized softmax using directed bounds, plus both O blocks and skip.
+  geometry: at most 60,480 mixed rows. Bound exact-source input RMS and
+  biased Q/K/V with outward binary64 operations. For RoPE, bisect the
+  32nd root of `theta^-k` on a rational grid and bound the sine/cosine
+  Taylor remainder and angle uncertainty. Softmax uses a common exact
+  shift, degree-14 outward interval Taylor with remainder below
+  `2^-54` on `[-750/2048, 0]`, then eleven outward squarings. For
+  shifted scores below `-750`, use zero below and `exp(-750)` above;
+  if the denominator cannot be bounded away from zero, use `[0,1]`
+  for distractor mass. Bound both O blocks and skip with
+  `O_h v_i + p_h(distractor) O_h(v_j-v_i)` for each head.
   Identical tokens at different positions can have different logits.
-  Use an independent high-precision oracle on generated rows before
-  checkpoint admission. Publish only independent aggregate min/max
+  The independent Decimal80 oracle computes absolute RoPE with decimal
+  powers and sums all causal values explicitly for each generated
+  candidate. The command publishes only independent aggregate min/max
   enclosures, whether either end refutes ideal containment or the assumed
   error-ball contract, and whether interval overlap prevents a decision.
-  A strict nominal witness refutes the domain; failure only under an
-  admissible perturbation refutes a proof based solely on the uniform
-  error radius; a shortlist pass is not an all-prefix certificate.
-  Reprice work against the existing resource and deadline gates before
-  any checkpoint request.
+  `refused-ideal` requires a strict nominal witness;
+  `refused-uniform-error-ball` refutes a proof based solely on the assumed
+  uniform error radius. An overlapping enclosure without either witness
+  yields `inconclusive` unless containment of the whole error ball is
+  proved, in which case the result is `passes-screened-family-only`.
+
+  **Quote and offline command.** At most `64*63*15 = 60,480` mixed
+  rows, in at most 240 candidate blocks of at most 256 rows. The
+  authenticated scan reads the same 151,936 embedding rows once, plus
+  344,448 B for selected Q/K weights and biases; total logical reads
+  are at most **1,262,122,536 B** including the whole-shard digest pass
+  and worst-case config/header. No reread for retained rows and no spool.
+  The 64 retained binary64 rows occupy 458,752 B. The full-count
+  generated candidate stage took 1.28 s wall and 57,622,528 B peak RSS
+  (including imports) on the arm64 host. Use **125 s** as a planning
+  estimate based on the historical 107.85 s repeated scan, the
+  generated timing and 15 s allowance for ranking, extra slices and
+  variance. This is not a bound or a pinned-source measurement.
+  Retain the existing staging quote (832,942,080 B estimated RSS
+  including margin, 2,894,798,112 B available at launch, 1 GiB ongoing,
+  sampled 8 GiB aggregate cap, normal pressure and zero swap growth),
+  285 s cooperative and 300 s external deadlines. Run from an
+  independently reviewed isolated checkout with the reviewed interpreter
+  and exact installed resource observer pinned above; verify import
+  origins and observer hash before launch, then require final supervisor
+  acceptance after descriptor retirement. Set `LOCAL_PINNED_QWEN_SNAPSHOT`
+  and `PYTHON_BIN` to their reviewed absolute paths:
+
+  ```sh
+  HF_HUB_OFFLINE=1 UV_OFFLINE=1 PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
+    OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
+    PYTHONPATH="$PWD/python:$PWD" timeout -k 10s 300s \
+    "$PYTHON_BIN" -u -m examples.benchmarks.openfhe_post_rms_ideal_screen \
+    --single-distractor --checkpoint "$LOCAL_PINNED_QWEN_SNAPSHOT"
+  ```
+
+  To reproduce the generated timing, run
+  `python -m examples.benchmarks.openfhe_post_rms_single_distractor`
+  with the same import paths and thread settings. Review must cover
+  interval primitives, shortlist/source custody and final report gating.
+  The screen does not qualify upstream CKKS error, arbitrary prefixes,
+  or the separate `e6c63672` native control.
 
   At pinned size, direct two-head support for one direction per
   skip requires `2*N²` 64-wide dots (46.17 billion dots,

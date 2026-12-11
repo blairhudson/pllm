@@ -14,6 +14,10 @@ from examples.benchmarks.openfhe_post_rms_batch import (
     HEAD_WIDTH, MAX_BATCH_ROWS, _energy_bounds, repeated_token_energy_extrema,
 )
 from examples.benchmarks.openfhe_post_rms_certificate import _outward_float, _sqrt_bounds
+from examples.benchmarks.openfhe_post_rms_replacement_control import REPEATED_CONTROL
+from examples.benchmarks.openfhe_post_rms_single_distractor import (
+    POSITIONS, Shortlist, UPSTREAM_ERROR, discriminate, squared_norm_batches,
+)
 
 
 VOCABULARY_SIZE = 151936
@@ -74,7 +78,7 @@ def _repeated_token_report(minimum, maximum, profile):
     }
 
 
-def _screen(checkpoint, resources, deadline, *, repeated_tokens=False):
+def _screen(checkpoint, resources, deadline, *, repeated_tokens=False, single_distractor=False):
     def check():
         resources.check()
         if monotonic() >= deadline:
@@ -85,7 +89,7 @@ def _screen(checkpoint, resources, deadline, *, repeated_tokens=False):
         raise ValueError("expected pinned local Qwen snapshot")
     profile = continuation.TRAINED_POST_RMS
     hidden, width = continuation.HIDDEN, continuation.WIDTH
-    with continuation._locked_checkpoint_reader(checkpoint, SimpleNamespace(check=check)) as (_, read):
+    with continuation._locked_checkpoint_reader(checkpoint, SimpleNamespace(check=check)) as (config, read):
         prefix = "model.layers.0.self_attn."
         gamma = read("model.layers.0.input_layernorm.weight", (hidden,), slice(None)).astype(np.float64)
         value = read(prefix + "v_proj.weight", (2 * HEAD_WIDTH, hidden), slice(HEAD_WIDTH)).astype(np.float64)
@@ -102,9 +106,11 @@ def _screen(checkpoint, resources, deadline, *, repeated_tokens=False):
                     slice(start, min(start + MAX_BATCH_ROWS, VOCABULARY_SIZE)), preserve_bf16=True,
                 )
 
-        if repeated_tokens:
+        shortlist = Shortlist() if single_distractor else None
+        if repeated_tokens or single_distractor:
             bounds = repeated_token_energy_extrema(
                 batches(), gamma, value, bias, output, profile, vocabulary_size=VOCABULARY_SIZE,
+                observe_batch=None if shortlist is None else shortlist.observe,
             )
         else:
             try:
@@ -113,7 +119,35 @@ def _screen(checkpoint, resources, deadline, *, repeated_tokens=False):
                                              check=check)
             except FloatingPointError as exc:
                 raise ValueError("nonfinite ideal residual arithmetic") from exc
+        if shortlist is not None:
+            projections = []
+            for name, full, selected in (("q", hidden, width), ("k", 2 * HEAD_WIDTH, HEAD_WIDTH)):
+                weight = read(prefix + f"{name}_proj.weight", (full, hidden), slice(selected)).astype(np.float64)
+                offset = read(prefix + f"{name}_proj.bias", (full,), slice(selected)).astype(np.float64)
+                if not (np.isfinite(weight).all() and np.isfinite(offset).all()):
+                    raise ValueError("nonfinite public query/key weights")
+                projections.append((weight, offset))
+            mixed = discriminate(squared_norm_batches(
+                shortlist.rows(), gamma, (*projections, (value, bias)), output,
+                config["rms_norm_eps"], config["rope_theta"], check=check,
+            ), check=check)
     check()
+    if single_distractor:
+        report = _source_report(profile)
+        report.pop("profile")
+        return {
+            **report,
+            "token_domain": "shortlisted ordered token pairs, one distractor at each earlier causal position",
+            "positions": POSITIONS,
+            "width": width,
+            "gain": profile.gain,
+            "epsilon": profile.epsilon,
+            "target_scaled_energy": REPEATED_CONTROL,
+            "upstream_l2_stress": float(UPSTREAM_ERROR),
+            "repeated_ideal_minimum": bounds[0],
+            "repeated_ideal_maximum": bounds[1],
+            **mixed,
+        }
     report = _repeated_token_report if repeated_tokens else _ideal_report
     return report(*bounds, profile)
 
@@ -121,8 +155,11 @@ def _screen(checkpoint, resources, deadline, *, repeated_tokens=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True, type=Path)
-    parser.add_argument("--repeated-tokens", action="store_true",
-                        help="screen the necessary condition for all-equal causal prefixes")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--repeated-tokens", action="store_true",
+                       help="screen the necessary condition for all-equal causal prefixes")
+    modes.add_argument("--single-distractor", action="store_true",
+                       help="screen a bounded mixed-token family against the generated domain")
     args = parser.parse_args()
     deadline = monotonic() + WORK_SECONDS
 
@@ -135,7 +172,8 @@ def main():
                            if key not in ("resource_policy", "resource_quote")}, allow_nan=False) + "\n"
 
     staged = continuation._supervise_trained(
-        lambda resources: _screen(args.checkpoint, resources, deadline, repeated_tokens=args.repeated_tokens),
+        lambda resources: _screen(args.checkpoint, resources, deadline, repeated_tokens=args.repeated_tokens,
+                                  single_distractor=args.single_distractor),
         live=False, stage_report=stage,
     )
     if monotonic() >= deadline:

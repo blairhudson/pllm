@@ -53,16 +53,19 @@ def _dot(low, high, weights, bias):
     return lower, upper
 
 
-def _project(block, gamma, value_weight, value_bias, output_weight, epsilon):
+def normalized_bounds(block, gamma, epsilon):
     low = _root_lower(_down(_down(_squares_sum(block, _down) / HIDDEN) + epsilon))[:, None]
     high = _root_upper(_up(_up(_squares_sum(block, _up) / HIDDEN) + epsilon))[:, None]
     lo = _down(block / np.where(block >= 0, high, low))
     hi = _up(block / np.where(block >= 0, low, high))
-    value_lo, value_hi = _dot(
+    return (
         _down(np.where(gamma >= 0, lo, hi) * gamma),
         _up(np.where(gamma >= 0, hi, lo) * gamma),
-        value_weight, value_bias,
     )
+
+
+def _project(block, gamma, value_weight, value_bias, output_weight, epsilon):
+    value_lo, value_hi = _dot(*normalized_bounds(block, gamma, epsilon), value_weight, value_bias)
     zero = np.zeros(WIDTH)
     return (
         _dot(value_lo, value_hi, output_weight[:, :HEAD_WIDTH], zero),
@@ -71,7 +74,7 @@ def _project(block, gamma, value_weight, value_bias, output_weight, epsilon):
 
 
 def repeated_token_energy_extrema(batches, gamma, value_weight, value_bias, output_weight,
-                                  profile, *, vocabulary_size):
+                                  profile, *, vocabulary_size, observe_batch=None):
     """Enclose both energy extrema on an ordered, already bound public source.
 
     In a repeated-token causal prefix every V is the same, and each exact
@@ -104,6 +107,8 @@ def repeated_token_energy_extrema(batches, gamma, value_weight, value_bias, outp
                 upper = _up(_up(_up(_squares_sum(far, _up) / WIDTH) + profile.epsilon) * factor)
                 if not (np.isfinite(lower).all() and np.isfinite(upper).all()):
                     raise ValueError("nonfinite repeated-token energy enclosure")
+                if observe_batch is not None:
+                    observe_batch(seen - len(rows), rows, lower, upper)
                 min_lower = min(min_lower, float(lower.min()))
                 min_upper = min(min_upper, float(upper.min()))
                 max_lower = max(max_lower, float(lower.max()))
