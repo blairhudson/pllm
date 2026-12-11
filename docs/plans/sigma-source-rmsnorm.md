@@ -1044,10 +1044,58 @@ callback. Evaluators hold the owner until dealer endpoint retirement after
 delivery; the dealer holds it through the callback. There are no successor
 mask/key draws, correction bytes, native ingress, or oracle outputs.
 
-New native selector, separate from all frozen terminal selectors:
+**Native result (2026-12-11).** Frozen `317dde0f7056248e549cb6109edc21fceac3ad32`
+passed this exact selector, separate from all frozen terminal selectors:
 `masked_wire_reference::public_projection::residual_floor::row_energy::retained::owned::process::fixture::generated_pair_successor_waits_for_both_acknowledged_deliveries`.
-It covers success, missing second ACK, wrong role and binding in the second
-ACK, and missing second delivery receipt. The fixture requires no callback on
-any fault and checks zeroized pair dots, original tile identity and
-destruction before charge retirement. Source/static checks only; selector
-execution is pending a coordinated native window.
+One offline Rust 1.85.1 invocation (`-j1`, `--exact --test-threads=1`)
+returned Cargo status 0: one test passed in 1.28 seconds, covering five cases.
+
+| Case | ACK | ADMIT | DELIVERED | Dealer callback |
+| --- | --- | --- | --- | ---: |
+| Success | `11` | `11` | `11` | 1 |
+| Second ACK lost | `01` | `00` | `00` | 0 |
+| Second ACK wrong role | `11` | `00` | `00` | 0 |
+| Second ACK wrong binding | `11` | `00` | `00` | 0 |
+| Second DELIVERED lost | `11` | `11` | `01` | 0 |
+
+Role 0 is the low bit. The ACK trace counts frame arrivals, including an
+invalid second frame before rejection. Success entered the callback with
+both validated receipts and the original dealer permit still live and
+charged. On all five cases the dealer and both evaluators verified original
+tile identity, zeroized pair dots, native tile destruction/refund before
+gamma wrapper refund, and the exact outstanding pair charge at that seam
+(including 3,584 packed coefficient bytes). All ledgers returned to zero;
+both evaluator children were reaped per case, with zero post-gamma material
+bytes and no oracle files. `DELIVERED` acknowledges a control record;
+neither it nor the counting callback demonstrates protected import.
+
+The ordinary log is `target/sigma-317dde0f-native.log`. Sampled aggregate RSS
+peaked at 1,917,992,960 bytes during build/link and 79,872,000 bytes during
+the test. Launch availability was 10.7923 GiB; the sampled minimum was
+10,072,293,376 bytes. Peak and final swap-used deltas were 0 bytes; peak
+and final Mach `Swapouts` deltas were 0 pages. After cleanup, availability
+was 11.4592 GiB with normal pressure. Fixture temp was empty; native
+processes, detached worktree registration and both scratch paths were
+verified gone. The exclusive slot was released.
+
+**Next generated proof on the trained path.** Extend the same one-pair
+896-input fixture with a role-local, material-free import stand-in. Reuse
+the retained `control::frame`/`receive` binding and pinned endpoint roles,
+the locally derived `NormSchedule`/gamma and `pair_binding` issuance, and
+the `ManagedRequest` single-use slot pattern (consume before pair I/O; no
+reconnect or new slot on refusal). Independently pin each role's expected
+descriptors and numerical certificate at local schedule admission. After the
+bilateral control barrier, issue a public test token per role tied to that
+admission and spend the corresponding role slot once at the mock importer.
+Require one dealer issue and one mock import per role on success, with
+original backing custody through the consuming call. For pre-issuance
+faults, require zero issue/import entries and exact retirement: authentic
+stale issuance from the correct role, independent descriptor and certificate
+mutations, deadline after first ACK, second ADMIT send failure, and malformed
+DELIVERED. Separately reject swapped-role or replayed tokens at the mock
+import boundary without another import or a reissued slot.
+
+Actual per-role native import remains held on the combined-transcript review
+above, including fresh independent roots and binding of exact correction/key
+bytes to the actual native nonce and admission. The mock test cannot clear
+that hold or qualify trained execution.
