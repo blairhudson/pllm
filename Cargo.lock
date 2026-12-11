@@ -464,6 +464,7 @@ name = "pllm-compiler"
 version = "0.1.0-alpha.2"
 dependencies = [
  "getrandom 0.3.3",
+ "libc",
  "pllm-core",
  "pllm-garble",
  "pllm-models",

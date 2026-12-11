@@ -224,7 +224,7 @@ def test_generated_exact_lock_to_authenticated_metadata(generated_hub_lock, monk
 
 @pytest.mark.parametrize("fault", [
     None, "manifest", "inventory", "rotary", "totals", "trailing", "overflow",
-    "terminal", "lock_budget", "metadata_budget", "late_retirement", "blob",
+    "terminal", "ack_then_fail", "lock_budget", "metadata_budget", "late_retirement", "blob",
     "valid_cache_metadata", "config_fifo", "resolver_fifo", "tokenizer_fifo",
 ])
 def test_supervised_metadata_packet(generated_hub_lock, tmp_path, monkeypatch, fault):
@@ -293,7 +293,7 @@ def test_supervised_metadata_packet(generated_hub_lock, tmp_path, monkeypatch, f
 import hashlib, os, sys, time
 from pathlib import Path
 from supervised_quote import _await_input, _write_input
-ack, terminal, memory, disk, device, pin, packet, remaining = sys.argv[1:]
+ack, terminal, status, memory, disk, device, pin, packet, remaining = sys.argv[1:]
 packet = Path(packet)
 _await_input(packet, time.monotonic() + float(remaining))
 raw = packet.read_bytes()
@@ -304,6 +304,7 @@ assert os.environ["PLLM_FSS_QUOTE_METADATA_ONLY"] == "1"
 assert not packet.with_name('reader.json').exists()
 _write_input(packet.with_name('quote.ack'), bytes.fromhex(ack))
 sys.stdout.buffer.write(bytes.fromhex(terminal))
+sys.exit(int(status))
 """
     domain = _install_registry_domain(monkeypatch)
     monkeypatch.setattr(benchmark_memory, "host_memory", lambda: SimpleNamespace(
@@ -403,7 +404,8 @@ sys.stdout.buffer.write(bytes.fromhex(terminal))
         metadata_grant=replace(contract.price, hash_bytes=contract.price.hash_bytes - 1)
         if fault == "metadata_budget" else contract.price,
         reader=(sys.executable, "-sB", str(fixture / "supervised_quote.py")),
-        quote=(sys.executable, "-sB", "-c", native_stub, ack.hex(), terminal.hex()),
+        quote=(sys.executable, "-sB", "-c", native_stub, ack.hex(), terminal.hex(),
+               "51" if fault == "ack_then_fail" else "0"),
         directory=scratch, snapshot=observation, timeout=15,
     )
     result = []
@@ -428,6 +430,7 @@ sys.stdout.buffer.write(bytes.fromhex(terminal))
             "lock_budget": "exact-lock read_bytes unfunded",
             "metadata_budget": "metadata hash_bytes unfunded",
             "terminal": "metadata terminal differs",
+            "ack_then_fail": "native metadata preflight refused",
             "blob": "metadata reader failed",
             "late_retirement": "late metadata publication veto",
             "config_fifo": "source changed before reading",

@@ -21,7 +21,7 @@ from pllm.runtime._fss_qualification_lock import _select_lock, _select_pinned_lo
 from pllm.runtime._fss_resource_policy import estimated_continuation_resource_policy
 from pllm.runtime.benchmark_resources import ExecutionResourceScope
 
-from metadata_quote import LOCK_PRICE, check_ack
+from metadata_quote import LOCK_PRICE, canonical, check_ack
 from qualification_frames import WeightSpool
 from qualification_plan import (
     CONTRACT_BYTES, HEADER_BYTES, RECEIPT_LAYOUT, READER_OVERLAP, WORK_LIMIT, verify_lock_selection,
@@ -287,6 +287,8 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
         if metadata_contract is not None:
             env["PLLM_FSS_QUOTE_METADATA_ONLY"] = "1"
             env["PLLM_FSS_QUOTE_PHYSICAL_MANIFEST"] = metadata_contract.manifest_pin
+            env["PLLM_FSS_QUOTE_METADATA_TOTALS"] = canonical(
+                dict(metadata_contract.native_totals)).decode("ascii")
         quote_child = scope.launch(
             subprocess.Popen,
             [*quote, str(memory_bytes), str(disk_bytes + RESERVE_BYTES),
@@ -318,7 +320,10 @@ def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, sn
                 time.sleep(0.01)
             running()
             check_ack(ack, metadata_contract.acknowledgement)
-            if quote_child.poll() not in (None, 0):
+            while quote_child.poll() is None:
+                running()
+                time.sleep(0.01)
+            if quote_child.returncode != 0:
                 raise RuntimeError("native metadata preflight refused")
             selection.recheck()
             blob = selection.blob

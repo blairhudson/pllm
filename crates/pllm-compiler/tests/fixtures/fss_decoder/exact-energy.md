@@ -1298,9 +1298,11 @@ The quote role receives the locked config, reviewed manifest and independent
 manifest pin. Its `quote.ack` must be atomic, at most 4 KiB, and exactly match
 the canonical acknowledgement (manifest, inventory and rotary digests and
 five reviewed native totals) before `reader.json` is created. The reader
-exits without writing frames. The quote role's bounded stdout must match the
-same acknowledgement. Only after retirement and final resource handoff does
-the caller construct the aggregate result.
+exits without writing frames. The quote role must exit successfully before
+the supervisor releases the reader, even after a valid acknowledgement. The
+quote role's bounded stdout must match the same acknowledgement. Only after
+retirement and final resource handoff does the caller construct the aggregate
+result.
 
 Frozen checkpoint-free command from repository root:
 
@@ -1308,13 +1310,64 @@ Frozen checkpoint-free command from repository root:
 .venv/bin/python -m pytest -q tests/test_authenticated_safetensors.py -k supervised_metadata_packet
 ```
 
-This packet uses an owned Python subprocess double for the native role and
-fixture telemetry. It exercises FIFO swaps at config, resolver and streamed
-tokenizer open, plus a valid direct resolver and cache-linked metadata.
-It does not validate a Rust acknowledgement producer or real resource fit.
+The lightweight suite retains an owned subprocess double and fixture telemetry
+to test caller faults, including a correct acknowledgement followed by a failed
+child exit, FIFO swaps at config, resolver and tokenizer opens, and valid direct
+resolver and cache-linked metadata.
+
+#### Generated native acknowledgement validation
+
+The private Rust child replaces the double in the native validation packet. It
+reads one bounded, nonblocking, no-follow regular-file descriptor on the leased
+scratch device. It matches the locked config and exact manifest bytes to their
+pins, checks canonical manifest encoding, derives the 1+2 semantic inventory
+and rotary coefficients, and compares all five recomputed native totals to the
+parent's separate pins. The generated fixture pins the two phase bounds from
+native preflight of its frozen config before staging any packet, fixes backing,
+allocation and work limits separately, and hashes rotary bytes with the Python
+host reference. This exercises binding to pinned totals; it does not provide an
+independent implementation of the phase-pricing arithmetic. No draft or spool
+is created. The same canonical acknowledgement (strictly under 4 KiB) goes to
+the inherited result descriptor and the atomic private marker.
+
+For one validation attempt, use a clean detached checkout of the commit that
+contains this packet. Take the exclusive validation window, use disposable
+checkout, build/runtime environments, Cargo targets, wheel and scratch, and
+record provider/party inventory, available memory, pressure, swap-used bytes,
+swapouts and free scratch before starting. Use the two locked offline syncs
+above (skip Torch in the build environment), then run the documented standard
+same-source `uv run --offline --no-sync maturin build --release --locked --offline
+-j 1` with Rust 1.85.1 and a 600-second external timeout. Install that single
+wheel offline with `--no-deps` into both environments. Require the corrected
+`verify_wheel "$packet/build-env"` success line before running the exact scoped
+`-EsB -m pytest -o pythonpath=` suite above. Require the isolated
+`verify_wheel "$packet/runtime" --darwin-telemetry` success line and real Darwin
+sample before Cargo. Recheck exclusive ownership and resource baselines before
+build, pytest and Cargo. Keep the 5 GiB launch / 1 GiB ongoing headroom, 8 GiB
+aggregate RSS, normal pressure, zero swap growth and 2 GiB scratch reserve.
+Run only:
+
+```sh
+mkdir "$packet/scratch"
+PLLM_GENERATED_BRIDGE_PYTHON="$packet/runtime/bin/python" \
+CARGO_TARGET_DIR="$packet/test-cargo" TMPDIR="$packet/scratch" RUST_MIN_STACK=8388608 \
+  /usr/bin/timeout 600s cargo +1.85.1 test --locked --offline -j 1 \
+  -p pllm-compiler --lib \
+  fss_decoder::transport::tests::exact_energy_completion::quote_adapter::supervised::metadata::exact_energy_generated_metadata_ack \
+  -- --exact --ignored --nocapture
+```
+
+Require the generated success and all classified refusals (config, manifest,
+packet envelope and encoding, FIFO/symlink, physical orientation/dtype, rotary
+and total substitutions). Refusals must withhold reader input and publication and retire
+both children, scratch and leases with successful terminal resource handoff.
+Confirm empty scratch, unchanged swap counters and provider/party inventory,
+and normal pressure on postflight; remove disposable paths before releasing the
+exclusive window. The native command is frozen but has not been run.
+
 For a real packet, still obtain independently reviewed
 exact-revision lock/config/tokenizer/checkpoint pins, the shard extent and
 physical layout and dtypes, per-table rotary digests, native totals and peak
-bound for the exact executable, and validate the real native metadata
+bound for the exact executable, then validate the full-width metadata
 acknowledgement producer. Later consuming ingest/seal and source-derived scan
 need separate grants and validation.

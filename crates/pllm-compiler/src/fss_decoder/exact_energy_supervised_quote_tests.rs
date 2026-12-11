@@ -13,6 +13,8 @@ use std::{
 
 use super::super::descriptor::{fixture_shard, import_frames};
 
+#[path = "exact_energy_metadata_quote_tests.rs"]
+mod metadata;
 #[path = "exact_energy_streaming_quote_tests.rs"]
 mod streaming;
 

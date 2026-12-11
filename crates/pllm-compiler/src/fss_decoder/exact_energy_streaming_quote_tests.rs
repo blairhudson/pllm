@@ -9,13 +9,13 @@ const TERMINAL: &[u8; 4] = b"done";
 const PAYLOAD_LIMIT: u64 = 4 << 30;
 pub(super) const CONTRACT_BYTES: usize = 256 << 10;
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PhysicalManifest {
-    pins: BTreeMap<String, String>,
+    pub(super) pins: BTreeMap<String, String>,
+    pub(super) rotary_sha256: BTreeMap<String, String>,
     shard_bytes: u64,
-    tensors: BTreeMap<String, (Vec<usize>, String, String)>,
-    rotary_sha256: BTreeMap<String, String>,
+    pub(super) tensors: BTreeMap<String, (Vec<usize>, String, String)>,
 }
 
 impl PhysicalManifest {
@@ -24,35 +24,54 @@ impl PhysicalManifest {
         digest: &str,
         admitted: &SourcePreflight,
     ) -> Result<(Vec<TensorSpec>, u64, Vec<RotarySpec>), &'static str> {
+        let this = Self::parse(raw, digest)?;
+        this.validate(admitted, true)
+    }
+
+    pub(super) fn parse(raw: &[u8], digest: &str) -> Result<Self, &'static str> {
         if format!("{:x}", Sha256::digest(raw)) != digest {
             return Err("stream manifest pin");
         }
-        let this: Self = serde_json::from_slice(raw).map_err(|_| "stream inventory")?;
-        if this.pins.len() != 4
+        serde_json::from_slice(raw).map_err(|_| "stream inventory")
+    }
+
+    pub(super) fn validate(
+        &self,
+        admitted: &SourcePreflight,
+        pinned: bool,
+    ) -> Result<(Vec<TensorSpec>, u64, Vec<RotarySpec>), &'static str> {
+        if self.pins.len() != 4
             || !["config", "checkpoint", "source_lock", "tokenizer"]
                 .iter()
-                .all(|name| this.pins.contains_key(*name))
-            || this.pins["config"] != admitted.source_config_sha256
-            || this.tensors.len() != admitted.source_shapes.len()
-            || this.shard_bytes > PAYLOAD_LIMIT
+                .all(|name| self.pins.contains_key(*name))
+            || self.pins["config"] != admitted.source_config_sha256
+            || self.tensors.len() != admitted.source_shapes.len()
+            || self.shard_bytes > PAYLOAD_LIMIT
         {
             return Err("stream inventory");
         }
         let (tensors, wire) = inventory(admitted, |name, shape| {
-            let (expected_shape, expected_layout, dtype) = this.tensors.get(name)?;
-            (shape == expected_shape && admitted.source_layouts.get(name)? == expected_layout)
-                .then_some(dtype.as_str())
+            let (expected_shape, expected_layout, dtype) = self.tensors.get(name)?;
+            (shape == expected_shape
+                && admitted.source_layouts.get(name)? == expected_layout
+                && (pinned || dtype == fixture_dtype(shape)))
+            .then_some(dtype.as_str())
         })?;
         let payload: u64 = tensors.iter().map(|tensor| tensor.bytes as u64).sum();
-        if !(payload + 9..=payload + 8 + (4 << 20)).contains(&this.shard_bytes) {
+        if !(payload + 9..=payload + 8 + (4 << 20)).contains(&self.shard_bytes) {
             return Err("stream inventory");
         }
         let rotary = rotary_inventory(admitted)?;
-        if rotary.len() != 48 || rotary.len() != this.rotary_sha256.len() {
+        let (count, geometry) = if pinned {
+            (48, (2, 64, 1_000_000))
+        } else {
+            (2, (2, 2, 10_000))
+        };
+        if rotary.len() != count || rotary.len() != self.rotary_sha256.len() {
             return Err("stream rotary");
         }
         for table in &rotary {
-            if (table.rows, table.width, table.theta) != (2, 64, 1_000_000) {
+            if (table.rows, table.width, table.theta) != geometry {
                 return Err("stream rotary");
             }
             let mut cosine = Vec::new();
@@ -61,7 +80,7 @@ impl PhysicalManifest {
             let mut hash = Sha256::new();
             hash.update(cosine);
             hash.update(sine);
-            if this.rotary_sha256.get(&table.operation) != Some(&format!("{:x}", hash.finalize())) {
+            if self.rotary_sha256.get(&table.operation) != Some(&format!("{:x}", hash.finalize())) {
                 return Err("stream rotary");
             }
         }

@@ -41,6 +41,24 @@ def _reader_command():
     return sys.executable, "-EsB", str(Path(join.__file__).resolve())
 
 
+def check_refusal_retirement(scope, error, fault):
+    entry = scope._scopefull
+    # The original error only proves a refusal after successful lease drain
+    # and independent process-scope shutdown acknowledgements.
+    assert entry.state == "RELEASED", f"{fault}: resource scope did not release"
+    assert entry.failed and entry.primaryraw is error
+    for phase in ("terminal_budget", "retire", "monitor_stop", "monitor_join",
+                  "monitor_run", "monitor_exit"):
+        record = entry.records[phase]
+        assert record.action_ack and record.raw_error is None, (
+            f"{fault}: resource terminal phase failed: {phase}")
+    assert scope.local_error is None and not scope.cleanup_errors
+    assert all(record.raw_error is None for record in entry.records_iter()
+               if record.phase in {"monitor_wait", "observation"}), (
+        f"{fault}: resource monitor failed")
+    scope.remaining(entry.deadline)
+
+
 def run(fixture, executable, selector, fault, *, stream_backing=None):
     store = fixture / fault
     model = Model("fixture/generated", revision="a" * 40, local_files_only=True)
@@ -115,21 +133,7 @@ def run(fixture, executable, selector, fault, *, stream_backing=None):
         if fault == "success" or str(error) != "bounded result child failed":
             raise
         scope, = scopes
-        entry = scope._scopefull
-        # The supervisor only propagates the original refusal after a successful
-        # lease drain. Process-scope shutdown still needs its own acknowledgements.
-        assert entry.state == "RELEASED", f"{fault}: resource scope did not release"
-        assert entry.failed and entry.primaryraw is error
-        for phase in ("terminal_budget", "retire", "monitor_stop", "monitor_join",
-                      "monitor_run", "monitor_exit"):
-            record = entry.records[phase]
-            assert record.action_ack and record.raw_error is None, (
-                f"{fault}: resource terminal phase failed: {phase}")
-        assert scope.local_error is None and not scope.cleanup_errors
-        assert all(record.raw_error is None for record in entry.records_iter()
-                   if record.phase in {"monitor_wait", "observation"}), (
-            f"{fault}: resource monitor failed")
-        scope.remaining(entry.deadline)
+        check_refusal_retirement(scope, error, fault)
     else:
         assert fault == "success", f"{fault} produced a receipt"
         assert result["records_per_holder"] == 4037
