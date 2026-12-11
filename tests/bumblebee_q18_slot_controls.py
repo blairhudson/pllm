@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 import json
 
-from bumblebee_rmsnorm_projection_controls import KEY, REQUEST, _accept, _dispatch, _enroll, _expected, _roles
+from bumblebee_rmsnorm_projection_controls import KEY, REQUEST, WIRE, _accept, _dispatch, _enroll, _expected, _roles
 from pllm.runtime.shared_mpc import PreprocessingBurnLedger, SharedMPCError
 
 
@@ -14,6 +14,7 @@ BOUND = 392960
 LANE, WEIGHT, DOT = 7, 888, 895
 WRAPPED = (RING - 1, RING - 32639)
 REFUSAL = "slot refused"
+PARITY_FAULTS = ("altered_masked_residue", "wrong_return_share", "wrong_return_sign", "wrong_coefficient_slot")
 
 
 def bits(value, width):
@@ -116,9 +117,14 @@ class PadFixture:
         return {lane + WEIGHT: (residue + pad) % P for lane, residue in masked_input.items()}
 
 
+class OracleMismatch(AssertionError):
+    pass
+
+
 def oracle(final_dot):
     expected = tuple(127 if i == DOT else 0 for i in range(KEY.coefficient.DEGREE))
-    assert final_dot == expected
+    if final_dot != expected:
+        raise OracleMismatch("synthetic polynomial differs")
 
 
 class Refused(ValueError):
@@ -146,21 +152,33 @@ def attempt(ledger, expected, presented, request, roles, enrolled, prepared, mod
         if not accepted:
             raise Refused
 
+        masked_off_target = []
+        return_shares = []
+
         def complete(_unused_clear_fixture_plane, decryptor, provider):
             callbacks.append(provider)
             projected = pads.provider_projection({LANE: masked_digits[0]}, digit_pads[0])
-            return_mask = tuple((i * 8317 + 17) % P for i in range(KEY.coefficient.DEGREE))
-            masked_return = tuple((projected.get(i, 0) - mask) % P for i, mask in enumerate(return_mask))
-            for send, residue in ((decryptor, masked_return[DOT]), (provider, return_mask[DOT])):
+            if mode == "wrong_coefficient_slot":
+                projected[DOT + 1] = projected.pop(DOT)
+            return_mask = [(i * 8317 + 17) % P for i in range(KEY.coefficient.DEGREE)]
+            masked_dot = (projected.get(DOT, 0) - return_mask[DOT]) % P
+            if mode == "altered_masked_residue":
+                masked_dot = (masked_dot + 1) % P
+            # The radix marker carries the dot only; stage remaining modeled
+            # masked coefficients separately for the final fixture observer.
+            masked_off_target.extend((projected.get(i, 0) - mask) % P
+                                     for i, mask in enumerate(return_mask) if i != DOT)
+            if mode == "wrong_return_share":
+                return_mask[DOT] = (return_mask[DOT] + 1) % P
+            if mode == "wrong_return_sign":
+                return_mask[DOT] = -return_mask[DOT] % P
+            return_shares.extend(return_mask)
+            for send, residue in ((decryptor, masked_dot), (provider, return_mask[DOT])):
                 marker = KEY.np.zeros(products[0].projection.shape, dtype=KEY.linear.SHARE_DTYPE)
                 marker.flat[0] = residue
                 send(marker)
-            # Only final plaintext polynomial of the inert fixture, for its
-            # independent oracle. No role sink receives this value.
-            return projected
 
-        oracle_replay = []
-        replies = enrolled.dispatch(products[0], lambda *args: oracle_replay.append(complete(*args)))
+        replies = enrolled.dispatch(products[0], complete)
         assert replies[0][0] is not replies[1][0]
         _accept(enrolled, roles, 0, replies[0])
         assert enrolled._cursor == 0
@@ -179,9 +197,26 @@ def attempt(ledger, expected, presented, request, roles, enrolled, prepared, mod
         _accept(enrolled, roles, 1, replies[0] if mode == "mismatch" else replies[1])
         assert mode != "mismatch"
         assert enrolled._cursor == 1
-        final = oracle_replay.pop()
-        oracle(tuple(final.get(i, 0) for i in range(KEY.coefficient.DEGREE)))
-        events.extend(("both receipts", "oracle dot"))
+        events.append("both receipts")
+
+        # Test observer only, after both receipts. Read the actual accepted
+        # role-0 marker, never the provider's unmasked projection.
+        product = products[0]
+        _, decryptor_marker = WIRE._check_radix_reply(
+            product.projection, 0, product.digits, prepared.composition.operation(), replies[0][1])
+        _, provider_marker = WIRE._check_radix_reply(
+            product.projection, 1, product.digits, prepared.composition.operation(), replies[1][1])
+        assert int(provider_marker[0]) == return_shares[DOT]
+        masked_off_target.insert(DOT, int(decryptor_marker[0]))
+        final = tuple((residue + share) % P for residue, share in zip(masked_off_target, return_shares, strict=True))
+        try:
+            oracle(final)
+        except OracleMismatch:
+            assert mode in PARITY_FAULTS
+            events.append("oracle parity mismatch")
+            return {"outcome": "oracle parity mismatch", "pad_draws": pads.draws,
+                    "provider_insertions": pads.insertions}
+        events.append("oracle dot")
         for role, receipt in enumerate(_dispatch(enrolled, products[1])):
             _accept(enrolled, roles, role, receipt)
         assert enrolled._cursor == 2
@@ -228,7 +263,8 @@ def main():
                 checked += 1
     assert convert(WRAPPED, (127, 127)) == (True, (127, P - 1))
     cases = {}
-    for mode in ("success", "missing", "mismatch", "successor_early", "duplicate", "range", "foreign_input"):
+    for mode in ("success", "missing", "mismatch", "successor_early", "duplicate", "range", "foreign_input",
+                 *PARITY_FAULTS):
         ledger = PreprocessingBurnLedger(capacity=4)
         roles = _roles()
         prepared, enrolled = _enroll(roles)
@@ -244,12 +280,20 @@ def main():
         supplied = expected if mode != "foreign_input" else (expected[0], InertInput(roles[1].owner, values[1]))
         events = []
         result = attempt(ledger, expected, supplied, REQUEST, roles, enrolled, prepared, mode, events)
-        assert result["outcome"] == ("accepted" if mode == "success" else REFUSAL)
-        assert events == (["both receipts", "oracle dot", "inert successor"] if mode == "success" else [])
+        if mode == "success":
+            assert result["outcome"] == "accepted"
+            assert events == ["both receipts", "oracle dot", "inert successor"]
+        elif mode in PARITY_FAULTS:
+            assert result["outcome"] == "oracle parity mismatch"
+            assert events == ["both receipts", "oracle parity mismatch"]
+        else:
+            assert result["outcome"] == REFUSAL and not events
         assert result["provider_insertions"] == (0 if mode in ("range", "foreign_input") else 1)
+        first_trace = tuple(events)
         for replay_request in (REQUEST, b"f" * 32):
             replay = attempt(ledger, expected, expected, replay_request, roles, enrolled, prepared, mode, events)
             assert replay == {"outcome": REFUSAL, "pad_draws": 0, "provider_insertions": 0}
+            assert tuple(events) == first_trace
         cases[mode] = {**result, "trace": events, "same_and_fresh_request_replay": REFUSAL}
     print(json.dumps({"classification": "clear circuit and inert custody only", "ands": 613,
                       "ands_by_stage": [128, 129, 32, 84, 240],
