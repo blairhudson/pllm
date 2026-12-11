@@ -145,6 +145,114 @@ def framed(raw_words, rows, columns):
     )
 
 
+def norm_spans(offset, count, block_words):
+    """Split one ordered frame at the same boundaries as BlockScan::append."""
+    end = offset + count
+    while offset < end:
+        next_offset = min(end, (offset // block_words + 1) * block_words)
+        yield offset, next_offset
+        offset = next_offset
+
+
+def oracle_blocks(words, rows, columns, block_rows):
+    matrix = [words[i:i + columns] for i in range(0, rows * columns, columns)]
+    certificates = []
+    for i in range(0, rows, block_rows):
+        block = matrix[i:i + block_rows]
+        certificates.append((
+            max(sum(map(abs, row)) for row in block),
+            max(sum(map(abs, column)) for column in zip(*block, strict=True)),
+            sum(word**2 for row in block for word in row),
+        ))
+    return certificates
+
+
+def span_control(raw, rows, columns, block_rows, norm_fault=False):
+    """Generated transaction model; one norm-owner entry per accepted frame."""
+    count = rows * columns
+    assert len(raw) == count * 4
+    block_words = block_rows * columns
+    staged = bytearray()
+    accepted_sha = hashlib.sha256()
+    records = []
+    column_l1 = [0] * columns
+    row_l1 = max_row_l1 = energy = frames = spans = 0
+    for offset in range(0, count, FRAME_WORDS):
+        end = min(count, offset + FRAME_WORDS)
+        frame_words = []
+        for index in range(offset, end):
+            try:
+                frame_words.append(framed_q18(raw[4 * index:4 * (index + 1)]))
+            except ValueError:
+                break
+        frame = struct.pack(f"<{len(frame_words)}q", *frame_words)
+        accepted_sha.update(frame)
+        if len(frame_words) != end - offset:
+            return None, accepted_sha.digest(), len(staged) // 8, frames, spans
+        frames += 1
+        for left, right in norm_spans(offset, end - offset, block_words):
+            spans += 1
+            for index in range(left, right):
+                if norm_fault and index == count - 1:
+                    return None, accepted_sha.digest(), len(staged) // 8, frames, spans
+                word = frame_words[index - offset]
+                column = index % columns
+                column_l1[column] += abs(word)
+                row_l1 += abs(word)
+                energy += word * word
+                if column + 1 == columns:
+                    max_row_l1 = max(max_row_l1, row_l1)
+                    row_l1 = 0
+            if right % block_words == 0 or right == count:
+                records.append((max_row_l1, max(column_l1), energy))
+                column_l1 = [0] * columns
+                max_row_l1 = energy = 0
+        staged.extend(frame)
+    return (bytes(staged), records), accepted_sha.digest(), count, frames, spans
+
+
+def check_norm_spans():
+    rows, columns, block_rows = 134, 67, 17
+    count = rows * columns
+    raw = b"".join(
+        struct.pack("<f", 0.0 if index == count - 1 else (index % 47 - 23) / 37)
+        for index in range(count)
+    )
+    words = [oracle_q18(bits) for (bits,) in struct.iter_unpack("<I", raw)]
+    encoded = struct.pack(f"<{count}q", *words)
+    expected = oracle_blocks(words, rows, columns, block_rows)
+    publication, digest, committed, frames, spans = span_control(raw, rows, columns, block_rows)
+    assert publication == (encoded, expected)
+    assert digest == hashlib.sha256(encoded).digest()
+    assert (committed, frames, spans, len(expected)) == (count, 3, 10, 8)
+    # Refused final frame has an accepted-prefix diagnostic, no staged write,
+    # and no finalized certificates. A norm refusal also aborts after encoding.
+    for invalid in (math.nan, float(1 << 23)):
+        bad_raw = raw[:-4] + struct.pack("<f", invalid)
+        refused, prefix_sha, committed, _, _ = span_control(bad_raw, rows, columns, block_rows)
+        assert refused is None and committed == 2 * FRAME_WORDS
+        assert prefix_sha == hashlib.sha256(encoded[:-8]).digest()
+    refused, prefix_sha, committed, _, _ = span_control(raw, rows, columns, block_rows, norm_fault=True)
+    assert refused is None and committed == 2 * FRAME_WORDS and prefix_sha == digest
+
+    def accept_eof(raw_backing, encoded_backing, complete):
+        return (
+            complete and len(raw_backing) == len(raw) and len(encoded_backing) == len(encoded)
+            and hashlib.sha256(raw_backing).digest() == hashlib.sha256(raw).digest()
+            and hashlib.sha256(encoded_backing).digest() == digest
+        )
+
+    assert accept_eof(raw, encoded, True)
+    signed_zero = raw[:-4] + struct.pack("<f", -0.0)
+    assert framed_q18(signed_zero[-4:]) == words[-1]
+    assert not accept_eof(signed_zero, encoded, True)
+    assert not accept_eof(raw, encoded[:-1] + b"\x01", True)
+    assert not accept_eof(raw, encoded[:-1], True)
+    assert not accept_eof(raw, encoded, False)
+    return {"words": count, "frames": frames, "spans": spans, "blocks": len(expected),
+            "sha256": digest.hex(), "controls": "exact, late encoder/norm faults, raw/encoded/EOF refusal"}
+
+
 def i64le_remaining_work_floor(norm_words, fast_words, frames, room):
     """Independently count omitted work for the unchanged scanner composition."""
     assert fast_words % FRAME_WORDS == 0
@@ -174,6 +282,7 @@ def i64le_remaining_work_floor(norm_words, fast_words, frames, room):
     return {
         "norm_singletons": norm_words,
         "norm_partial_units_per_singleton": source_append + adapter_append + core_entry + core_value,
+        "norm_partial_core_value_units": core_value,
         "norm_singleton_work_lower_bound": norm_singletons,
         "fast_scanner_f32_q18_and_sha_views": scanner_views,
         "fast_scanner_frame_zero_init_and_wipe": scratch,
@@ -181,6 +290,72 @@ def i64le_remaining_work_floor(norm_words, fast_words, frames, room):
         "signed_i8_maximum_work_for_i64le": 0,
         "additional_work_lower_bound": additional,
         "over_remaining_before_other_controls": additional - room,
+    }
+
+
+def span_reconciliation(geometries, tensor_count, frames, encoded_bytes, room, prior):
+    norm_frames = spans = blocks = rows_seen = columns_seen = 0
+    internal_cuts = continuing_frames = short_tensor_frames = short_blocks = 0
+    for rows, columns, block_rows in geometries:
+        words = rows * columns
+        block_words = block_rows * columns
+        for left in range(0, words, FRAME_WORDS):
+            count = min(words - left, FRAME_WORDS)
+            frame_spans = list(norm_spans(left, count, block_words))
+            norm_frames += 1
+            continuing_frames += left % block_words != 0
+            short_tensor_frames += count != FRAME_WORDS
+            spans += len(frame_spans)
+            internal_cuts += len(frame_spans) - 1
+        block_count = (rows + block_rows - 1) // block_rows
+        blocks += block_count
+        rows_seen += rows
+        columns_seen += block_count * columns
+        short_blocks += rows % block_rows != 0
+
+    # Same conservative core minima as c558b50a. Source K_N was a union
+    # for a singleton call (outer entry plus one inner iteration): keep it
+    # per span as a reservation while a split source-span quote is absent.
+    rate = prior["norm_partial_units_per_singleton"]
+    core_value = prior["norm_partial_core_value_units"]
+    norm_base = prior["norm_singletons"] * core_value + spans * (rate - core_value)
+    core_row_close = rows_seen * (12 * 16 + 2 * 4 + 2 * 2)
+    fast_payload = prior["fast_scanner_f32_q18_and_sha_views"]
+    fast_payload += prior["fast_scanner_frame_zero_init_and_wipe"]
+    # Six writer storage/Pending containers in BYTE_WRITE_FIXED_BYTES.
+    # Each must fit directory (fat Arc), size/written, expected digest. Ignore
+    # SHA state, file, tags, padding, and non-container slots for this floor.
+    writer_f_min = 6 * (16 + 2 * 8 + 32)
+    writer_fixed = 2 * frames * (27 + 46 * writer_f_min)
+    # Same authorized SHA read schedule as the fixture (64 * actual bytes),
+    # with one exact attempt per 32 KiB encoded frame and separate scratch.
+    # This is one concrete carry-forward tariff, not a cryptographic lower bound.
+    verify_fixed = 4096 * (tensor_count + frames) + 4 * FRAME_WORDS * 8 * tensor_count
+    verify_tariff = verify_fixed + 64 * encoded_bytes
+    before_verify = norm_base + core_row_close + fast_payload + writer_fixed
+    assert (norm_frames, spans, blocks, rows_seen, columns_seen) == (5424, 5760, 768, 49152, 344448)
+    return {
+        "source_append_entries": norm_frames,
+        "core_append_spans": spans,
+        "in_frame_block_cuts": internal_cuts,
+        "frames_continuing_a_partial_block": continuing_frames,
+        "short_tensor_frames": short_tensor_frames,
+        "short_final_blocks": short_blocks,
+        "row_closes": rows_seen,
+        "block_finishes": blocks,
+        "block_successors": blocks - len(geometries),
+        "core_column_initializes_and_reads_each": columns_seen,
+        "source_constructors_and_final_validations_each": len(geometries),
+        "final_validation_block_visits": blocks,
+        "norm_partial_work": norm_base + core_row_close,
+        "fast_scanner_views_and_scratch": fast_payload,
+        "byte_writer_fixed_partial_work": writer_fixed,
+        "encoded_verification_attempts": frames,
+        "encoded_verification_bytes": encoded_bytes,
+        "encoded_verification_same_fixture_tariff": verify_tariff,
+        "remaining_before_encoded_verify_and_open_terms": room - before_verify,
+        "max_encoded_units_per_byte_before_open_terms": (room - before_verify - verify_fixed) // encoded_bytes,
+        "over_remaining_at_same_verify_tariff_before_open_terms": before_verify + verify_tariff - room,
     }
 
 
@@ -242,6 +417,9 @@ def qwen_4_plus_2_ledger():
     norm_words = qk_words + layers * (width + kv)
     i64le = i64le_remaining_work_floor(norm_words, matrix_words, frames, remaining - typed_i64le_floor)
     assert (norm_words, i64le["over_remaining_before_other_controls"]) == (22_044_672, 6_821_548_799)
+    block_geometries = [(rows, cols, 64) for rows, cols in qk + layers * [(width, 1), (kv, 1)]]
+    spans = span_reconciliation(block_geometries, len(tensor_sizes), frames, q18_bytes,
+                                remaining - typed_i64le_floor, i64le)
     return {
         "scope": "pinned Qwen 4+2, 64-bit logical work, incomplete; never admission",
         "geometry": {"tensors": len(tensor_sizes), "source_words": words, "frames": frames},
@@ -279,6 +457,7 @@ def qwen_4_plus_2_ledger():
         },
         "typed_i64le_fixed_writer_controls_owed": f"{2 * frames} * (27 + 46 * F)",
         "typed_i64le_excluded_work_reconciliation": i64le,
+        "block_span_reconciliation": spans,
         "other_work_owed": ["remaining scanner and digest controls", "remaining norm and scratch work",
                             "writer typed slots and lifecycle", "adoption and EOF", "retirement"],
     }
@@ -290,6 +469,7 @@ def main():
     if parser.parse_args().qwen_4_plus_2_ledger:
         print(json.dumps(qwen_4_plus_2_ledger(), indent=2))
         return
+    print(json.dumps({"case": "norm_spans", **check_norm_spans()}))
 
     # At one column, the last admissible row count has energy below 2^128;
     # the next lands exactly on overflow. Check without allocating a tensor.
