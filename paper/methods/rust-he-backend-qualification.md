@@ -1636,15 +1636,21 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   swapout delta 0 pages. No trained controller, checkpoint access, evaluator
   or report; slot released. Retained evidence:
   `target/qwen-resource-runs/nexus-seal-76355df8-attempt.log`.
-  Diagnostic revision for review: `76355df88fdd13097bb1d854f1358b057f56fe2b`
-  (tree `250a559feb3fbe66da6bfa1ec038c25cbfca8909`, based on `1cc6be7d`).
-  Freeze its benchmark and `python/pllm` imports, plus
-  the offline interpreter and its installed Python packages. The controller
-  imports from the checkout; the evaluator uses `python -I` and loads the
+  A later `76355df8` attempt passed admission and loaded all 290 tensors,
+  but stopped before evaluator launch with a stale monitor observation.
+  A checkpoint-free run measured a 1.23 s GIL hold in Galois key
+  serialization, longer than the 0.5 s observation limit. Revision
+  `2616db6b` runs the client in a supervised process so native calls
+  cannot block the supervisor's monitor. The supervisor owns both child
+  processes and retains the original admission and observation limits.
+
+  Freeze the benchmark and `python/pllm` imports, plus the offline
+  interpreter and its installed packages. The supervisor and client
+  worker import from the checkout; the evaluator uses `python -I` and loads the
   installed `pllm.runtime.ckks_provider`. Its pinned SHA-256 is
   `8373cfce75cf9ff47cb01ab2f59220952e40cbdac7425c36f156a6eb3e39efb4`;
   its evaluator code and wire protocol match the checkout (ownership
-  changes are controller-only). Verify the installed CKKS arithmetic,
+  changes are supervisor/client-only). Verify the installed CKKS arithmetic,
   framing and SEAL helper Python modules against the checkout. Verify these
   local binaries and their `otool -L` identities before a serialized run:
 
@@ -1667,24 +1673,23 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   reserve: **11,272,057,760 B** available at launch. The ongoing reserve
   covers the bounded receive workspace between samples, with a separate
   pressure, zero-swap and 8 GiB sampled aggregate check. This estimate
-  uses geometry and matched workload measurements, not NEXUS parity or
-  measured simultaneous NEXUS RSS.
+  was set from geometry and matched workloads before measuring NEXUS.
 
   Verify no concurrent qualification process, a new output path, normal
   Darwin pressure and stable swap-used/Swapouts. The launcher rechecks
-  the full launch floor in the monitored controller after SEAL, Torch,
+  the full launch floor after the client worker imports SEAL, Torch,
   Transformers, Qwen modeling and reader imports, immediately before the
   first checkpoint inventory. It rechecks admission at evaluator launch and monitors
   through evaluator retirement and final acceptance. Use the same local SEAL measurement
   (`/usr/bin/time -l`);
   allow 180 seconds plus cleanup in the serialized slot. THOR and CacheMir
-  measured 12.83 s and 11.69 s locally; NEXUS runtime/RSS are unmeasured.
+  measured 12.83 s and 11.69 s locally.
   This arm uses no OpenFHE probe or key spool.
 
   Run the following single fail-closed shell block only on serial handoff,
   after the process and linked-library checks above. Keep both environments
   frozen through retirement. The two origin checks use the same import
-  modes as the controller and isolated child; neither starts the evaluator.
+  modes as the client worker and isolated evaluator; neither starts the evaluator.
 
   ```sh
   (
@@ -1692,20 +1697,18 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   ROOT=/Users/blairhudson/workspace/pllm
   PYTHON="$ROOT/.venv/bin/python"
   SITE="$ROOT/.venv/lib/python3.13/site-packages"
-  cd "$ROOT/target/qwen-resource-runs/nexus-short-circuit"
-  test "$(git rev-parse HEAD)" = 76355df88fdd13097bb1d854f1358b057f56fe2b
+  cd "$ROOT/target/qwen-resource-runs/nexus-supervised-worker"
+  test "$(git rev-parse HEAD)" = 2616db6b0cb5f7f542563eb3dd8be5a5737274f2
   test -z "$(git status --porcelain --untracked-files=all)"
   test "$(shasum -a 256 "$PYTHON" | cut -d' ' -f1)" = 7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d
   export PYTHONPATH="$PWD/python" PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
   export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 UV_OFFLINE=1
-  CHECK=examples/benchmarks/nexus_seal_role_check.py
-  test "$(shasum -a 256 "$CHECK" | cut -d' ' -f1)" = 14036ebf5a22dbff0ecfacd85ad1c4b0b03a69c02ad93cddb742a0778c7ecc7f
-  role_check=$(cat "$CHECK")
+  role_check=$(cat examples/benchmarks/nexus_seal_role_check.py)
   "$PYTHON" -B -X pycache_prefix=/dev/null -c "$role_check" controller "$SITE"
   "$PYTHON" -I -B -X pycache_prefix=/dev/null -c "$role_check" evaluator "$SITE"
   "$PYTHON" -B -X pycache_prefix=/dev/null -m examples.benchmarks.nexus_seal_preflight
   SNAPSHOT="$HOME/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775"
-  NEW_REPORT="$ROOT/target/qwen-resource-runs/nexus-seal-76355df8.json"
+  NEW_REPORT="$ROOT/target/qwen-resource-runs/nexus-seal-2616db6b.json"
   /usr/bin/time -l "$PYTHON" -B -X pycache_prefix=/dev/null -u -m examples.benchmarks.qwen_thor_diagonal_attention \
      --nexus-softmax --checkpoint "$SNAPSHOT" --output "$NEW_REPORT"
   )
@@ -1719,9 +1722,18 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   Require both phases, 320 checked lanes,
   repeated-squaring range and reciprocal admission, CKKS error at most
   `5e-5`, approximation error at most `1e-4`, clean evaluator exit, and
-  report publication only after final monitor acceptance. Generated tests
-  cover the clear recipe and supervised publication using a synthetic
-  socket evaluator; trained encryption and token parity remain unrun.
+  report publication only after final monitor acceptance.
+
+  **Trained NEXUS SEAL result (`2616db6b`, local).** The one-head 4+2
+  Qwen2.5-0.5B-Instruct run matched both FP32 token IDs `[34208, 916]`.
+  Across all 320 context lanes, maximum CKKS-vs-recipe error was `4.96e-6`
+  and maximum approximation error against FP32 was `6.85e-5`. The run
+  took 12.78 s wall time and sent 560,248,500 framed bytes, including
+  511,980,352 setup bytes. Sampled aggregate RSS peaked at 7.34 GiB;
+  swap-used and Swapouts growth were zero. Both roles retired, scratch was
+  removed, and the final monitor gates passed before report publication.
+  Local outputs: `target/qwen-resource-runs/nexus-seal-2616db6b.json`
+  and `target/qwen-resource-runs/nexus-seal-2616db6b.log`.
   This path does not qualify NEXUS's two-key
   coefficient packing, encrypted Argmax, or persistent state.
 
