@@ -171,6 +171,38 @@ measured RSS for this control. The opt-in native row-boundary regression in
 Mixed-token energy, native upstream error, and the composed 42-bit profile
 remain uncertified.
 
+### Generated 42-bit CKKS identity floors
+
+Use a freshly linked serial probe from the reviewed source, following the
+isolated build and executable binding above. Run from that checkout:
+
+```sh
+test "$(shasum -a 256 "$probe" | cut -d ' ' -f 1)" = "$REVIEWED_PROBE_SHA256"
+TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 \
+  VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
+  /usr/bin/timeout 300 "$PYTHON_BIN" -m examples.benchmarks.openfhe_identity_floor_42 \
+  --openfhe-probe "$probe"
+```
+
+Each of two replicates runs both generated fixture phases in separate local
+client/evaluator process pairs with fresh keys. The evaluator echoes exact
+ciphertexts on inherited pipes. The client encrypts the residual at 20
+towers and an independently computed clear RMS result at 10 towers using
+the composed profile's degree-one scale at each level. Only the client uses
+OpenFHE's standard REAL decode. Native stderr records exact state, role
+timing, and role peak RSS. The JSON report keeps per-row errors and padding
+statistics for each arm and replicate and records the shared resource
+measurements under the 8 GiB aggregate cap and zero-swap policy.
+
+The residual arm estimates the entry encode/encrypt/decode floor; the RMS
+arm estimates the corresponding terminal-level floor for a fresh encryption.
+The clear RMS sensitivity check projects the decoded residual error through
+the clear formula. Compare these scales with the composed-run errors to see
+whether identity noise alone is comparable. Fresh encryption does not
+reproduce the composed ciphertext's accumulated noise, so these floors
+cannot be subtracted from the composed error or used to qualify it. The
+identity command runs no packed operations and has no checkpoint input.
+
 ### Other probe commands
 
 - `ingress` runs a small, same-process HYBRID rotate/square control. The

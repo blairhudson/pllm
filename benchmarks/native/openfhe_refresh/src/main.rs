@@ -25,6 +25,7 @@ enum UnaryMode {
     ComposedAttention,
     Continuation,
     PostMlp42,
+    IdentityFloor42 = 7,
 }
 
 unsafe extern "C" {
@@ -397,7 +398,9 @@ fn run_refresh_client(
         2
     };
     let (heads, groups) = (block.0 as usize, block.1 as usize);
-    let (vectors, outputs) = if matches!(
+    let (vectors, outputs) = if unary == UnaryMode::IdentityFloor42 {
+        (phases, phases)
+    } else if matches!(
         unary,
         UnaryMode::ComposedAttention | UnaryMode::Continuation
     ) {
@@ -418,7 +421,7 @@ fn run_refresh_client(
     };
     let bound = if block.2 {
         32.0
-    } else if packed_inputs {
+    } else if packed_inputs || unary == UnaryMode::IdentityFloor42 {
         2.0
     } else {
         1.0
@@ -519,14 +522,17 @@ fn main() -> ExitCode {
             Some("--composed-attention") => UnaryMode::ComposedAttention,
             Some("--continuation-43") => UnaryMode::Continuation,
             Some("--post-mlp-42") => UnaryMode::PostMlp42,
+            Some("--identity-floor-42-v1") => UnaryMode::IdentityFloor42,
             _ => UnaryMode::None,
         };
         if unary != UnaryMode::None {
             args.pop();
         }
         if evaluator_threads.is_some()
-            && (!matches!(unary, UnaryMode::Continuation | UnaryMode::PostMlp42)
-                || args[0] != "refresh-evaluator-v1")
+            && (!matches!(
+                unary,
+                UnaryMode::Continuation | UnaryMode::PostMlp42 | UnaryMode::IdentityFloor42
+            ) || args[0] != "refresh-evaluator-v1")
         {
             return finish(Err("evaluator threads require the continuation evaluator"));
         }
@@ -603,7 +609,20 @@ fn main() -> ExitCode {
         if block.0 != 0 && !(resident_kv && two_decodes) {
             return finish(Err("attention block requires a resident 4+2 packed plan"));
         }
-        if matches!(
+        if unary == UnaryMode::IdentityFloor42 {
+            if reduced
+                || projection_rotation != 0
+                || packed_inputs
+                || resident_kv
+                || two_decodes
+                || block.0 != 0
+                || (args[0] == "refresh-evaluator-v1" && evaluator_threads != Some(1))
+            {
+                return finish(Err(
+                    "identity floor requires isolated full-size roles and one evaluator thread",
+                ));
+            }
+        } else if matches!(
             unary,
             UnaryMode::ComposedAttention | UnaryMode::Continuation
         ) {
@@ -645,8 +664,8 @@ fn main() -> ExitCode {
                 false,
                 phases,
                 block,
-                UnaryMode::None,
-                4,
+                unary,
+                evaluator_threads.unwrap_or(4),
             ),
             [mode, fd] if mode == "refresh-evaluator-v1" && packed_inputs => {
                 match fd.to_str().and_then(|fd| fd.parse::<i32>().ok()) {

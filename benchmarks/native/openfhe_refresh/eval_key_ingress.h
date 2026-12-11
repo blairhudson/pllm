@@ -77,5 +77,8 @@ void write_polynomials(std::ostream& record, const std::vector<lbcrypto::DCRTPol
 RecordDigest read_bound_ciphertext_frame(
     std::istream& wire, uint32_t phase, const std::string& epoch,
     const lbcrypto::DCRTPoly::Params& basis, const std::function<void(std::istream&)>& decode);
+RecordDigest write_bound_ciphertext_frame(
+    std::ostream& wire, uint32_t phase, const std::string& epoch,
+    const lbcrypto::DCRTPoly::Params& basis, const std::function<void(std::ostream&)>& encode);
 
 }  // namespace pllm::openfhe

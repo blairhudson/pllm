@@ -68,14 +68,19 @@ def _row_preflight(residual):
                 raise ValueError("generated post-MLP input energy outside or uncertain at the fixed domain")
 
 
-def _oracle(residual, gamma, weights):
-    _row_preflight(residual)
+def _rms_oracle(residual, gamma):
     profile = TRAINED_POST_RMS
     energy = np.array([
         (math.fsum(float(x)**2 for x in row) / WIDTH + profile.epsilon) * profile.gain**2
         for row in residual
     ])
     normalized = (profile.gain * residual / np.sqrt(energy)[:, None]) * gamma
+    return normalized, energy
+
+
+def _oracle(residual, gamma, weights):
+    _row_preflight(residual)
+    normalized, energy = _rms_oracle(residual, gamma)
     gate, up = (normalized @ weight.T for weight in weights[:2])
     if not np.all(np.abs(gate) <= GATE_RANGE):
         raise ValueError("generated gate outside the fixed SiLU domain")
@@ -83,7 +88,7 @@ def _oracle(residual, gamma, weights):
     return np.stack((_pack(normalized), _pack(residual + (activated * up) @ weights[2].T))), energy
 
 
-def fixture():
+def _generated_fixture_inputs():
     low, high = REPEATED_CONTROL
     # Closest intended endpoint fixtures allow a small margin for outward rounding.
     endpoint_guard = 16 * np.finfo(float).eps
@@ -91,14 +96,18 @@ def fixture():
         [low * (1 + endpoint_guard), low + 2**-20, high - 2**-20, high * (1 - endpoint_guard)],
         [*REPEATED_ENERGY, *inflate_energy(REPEATED_ENERGY, UPSTREAM_L2_MARGIN)],
     )
-    rng = np.random.default_rng(1043)
     gamma = np.linspace(0.75, 1.25, WIDTH)
+    return gamma, tuple(_generated_rows(target, phase=phase) for phase, target in enumerate(energies))
+
+
+def fixture():
+    gamma, residuals = _generated_fixture_inputs()
+    rng = np.random.default_rng(1043)
     weights = [np.eye(WIDTH) * strength + rng.choice((-2**-12, 2**-12), (WIDTH, WIDTH))
                for strength in (0.75, 0.5, 0.25)]
     coeff, approximation_bound = chebyshev_seed(REPEATED_CONTROL)
     inputs, parts, expected, measured_energy, quotes, retained_quotes = [], [], [], [], [], []
-    for phase, target in enumerate(energies):
-        rows = _generated_rows(target, phase=phase)
+    for rows in residuals:
         result, energy = _oracle(rows, gamma, weights)
         plan, out, _ = replacement_plan(
             lambda a, t, _: blocked_chebyshev(a, t, coeff),

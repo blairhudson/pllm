@@ -1,5 +1,6 @@
 #include "eval_key_ingress.h"
 #include "scheme/ckksrns/ckksrns-fhe.h"
+#include "utils/prng/blake2.h"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -815,7 +817,7 @@ constexpr uint32_t max_live_packed_values = 24;
 constexpr uint32_t unary_dense_live_towers = 184;
 constexpr uint32_t composed_normalization_live_towers = 540;
 
-enum class UnaryMode : uint8_t { None, Refresh, Dense, ComposedAttention, Continuation, PostMlp42 };
+enum class UnaryMode : uint8_t { None, Refresh, Dense, ComposedAttention, Continuation, PostMlp42, IdentityFloor42 = 7 };
 constexpr uint32_t post_mlp_input_towers = 20;
 constexpr uint32_t post_mlp_norm_towers = 10;
 constexpr uint32_t post_mlp_live_tower_cap = 195;
@@ -1263,6 +1265,147 @@ char packed_admission(std::size_t phases, bool resident_kv, const PackedBlock& b
 bool valid_refresh_schedule(std::size_t phases, bool packed_inputs, bool resident_kv) {
     return packed_inputs ? phases == residual_phases || phases == two_decode_phases
                          : !resident_kv && phases == residual_phases;
+}
+
+// Identity has its own admission byte and frame namespace; arm fixes the CKKS
+// profile (including level, degree and slot count). No plan or evaluation keys.
+constexpr char identity_admission = 126;
+constexpr std::array<uint32_t, 2> identity_towers{post_mlp_input_towers, post_mlp_norm_towers};
+constexpr uint32_t identity_frame = 0x49440000;
+using IdentityClock = std::chrono::steady_clock;
+
+void report_identity_timing(const char* role, IdentityClock::time_point started, IdentityClock::time_point ready) {
+    const auto ns = [](auto t) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+    };
+    std::cerr << "CKKS identity " << role << ": start_ns=" << ns(started)
+              << " setup_end_ns=" << ns(ready) << " work_end_ns=" << ns(IdentityClock::now()) << '\n';
+    report_continuation_peak(role);
+}
+
+CryptoContext<DCRTPoly> prepare_identity_context(const char* role, bool evaluator) {
+    require_refresh_memory_limit(evaluator, false);
+    set_continuation_threads(role, 1);
+    auto context = prepare_refresh_context(true, false, false, false, false, true);
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    require(params->GetCKKSDataType() == REAL && params->GetScalingTechnique() == FLEXIBLEAUTO,
+            "wrong identity CKKS profile");
+    check_continuation_scales(context, 42);
+    require_no_evaluation_keys();
+    return context;
+}
+
+void identity_client(const double* inputs, double* decoded, int send, int receive) {
+    const auto started = IdentityClock::now();
+    // These digests pin both 4096-slot fixture arms, including their order
+    // and all zero padding. Refuse any other clear input before setup/keygen.
+    std::ostringstream fixture(std::ios::binary);
+    for (std::size_t i = 0; i < identity_towers.size() * refresh_slots; ++i) {
+        write_f64(fixture, inputs[i]);
+    }
+    const auto bytes = fixture.str();
+    pllm::openfhe::RecordDigest digest;
+    require(blake2b(digest.data(), digest.size(), bytes.data(), bytes.size(), nullptr, 0) == 0,
+            "could not hash generated identity fixture");
+    constexpr char digits[] = "0123456789abcdef";
+    std::string hex;
+    for (auto byte : digest) {
+        hex += digits[byte >> 4];
+        hex += digits[byte & 15];
+    }
+    require(hex == "ac778963e0d11e6196db7d74bc69c2dea4565877318ca0eaa404c02bae687eb1" ||
+                hex == "d74804f2fda843259109fe8891b46ec5a6de1f5b7639225696b9f27dc069696a",
+            "identity input does not match either generated fixture");
+    auto context = prepare_identity_context("identity client", false);
+    std::ifstream reply("/dev/fd/" + std::to_string(receive), std::ios::binary);
+    require(reply.is_open() && close(receive) == 0, "could not open identity reply pipe");
+    std::array<char, 32> challenge;
+    require(reply.get() == identity_admission &&
+                static_cast<bool>(reply.read(challenge.data(), challenge.size())),
+            "identity evaluator did not admit the fixture");
+    auto keys = context->KeyGen();
+    require(keys.good(), "identity key generation failed");
+    keys.publicKey.reset();
+    const auto& tag = keys.secretKey->GetKeyTag();
+    require(tag.size() == 32, "invalid identity key epoch length");
+    std::ofstream request("/dev/fd/" + std::to_string(send), std::ios::binary);
+    require(request.is_open() && close(send) == 0, "could not open identity request pipe");
+    require(static_cast<bool>(request.write(challenge.data(), challenge.size()).write(tag.data(), tag.size())),
+            "could not write identity request binding");
+    const auto ready = IdentityClock::now();
+    std::array<pllm::openfhe::RecordDigest, identity_towers.size()> sent;
+    for (uint32_t arm = 0; arm < identity_towers.size(); ++arm) {
+        const auto towers = identity_towers[arm];
+        const auto level = context->GetCryptoParameters()->GetElementParams()->GetParams().size() - towers;
+        const auto* first = inputs + arm * refresh_slots;
+        // Match the actual composed terminal declaration: packed evaluation
+        // checks degree one and sets GetScalingFactorReal(level) after each op.
+        // Encode with this scale at the target level, never relabel coefficients.
+        const auto plaintext = context->MakeCKKSPackedPlaintext(
+            std::vector<double>(first, first + refresh_slots), 1, level, nullptr, refresh_slots);
+        const auto encrypted = context->Encrypt(keys.secretKey, plaintext);
+        sent[arm] = pllm::openfhe::write_bound_ciphertext_frame(request, identity_frame + arm, tag,
+            *ciphertext_basis(context, towers), [&](std::ostream& frame) {
+                write_refresh_ciphertext(frame, context, encrypted, towers, refresh_slots, true);
+            });
+        std::cerr << "CKKS identity arm=" << arm << " slots=" << encrypted->GetSlots()
+                  << " level=" << encrypted->GetLevel() << " towers=" << towers
+                  << " degree=" << encrypted->GetNoiseScaleDeg() << " scale="
+                  << std::setprecision(std::numeric_limits<double>::max_digits10)
+                  << encrypted->GetScalingFactor() << '\n';
+    }
+    request.close();
+    require(!request.fail(), "could not finish identity request");
+    for (uint32_t arm = 0; arm < identity_towers.size(); ++arm) {
+        const auto towers = identity_towers[arm];
+        Ciphertext<DCRTPoly> encrypted;
+        const auto returned = pllm::openfhe::read_bound_ciphertext_frame(reply, identity_frame + arm, tag,
+            *ciphertext_basis(context, towers), [&](std::istream& frame) {
+                encrypted = read_refresh_ciphertext(frame, context, tag, towers, refresh_slots, true);
+            });
+        require(returned == sent[arm], "identity reply differs from the exact input ciphertext");
+        Plaintext plaintext;
+        require(context->Decrypt(keys.secretKey, encrypted, &plaintext).isValid, "identity decryption failed");
+        const auto actual = plaintext->GetRealPackedValue();
+        require(actual.size() == refresh_slots, "wrong identity decoded slot count");
+        std::copy(actual.begin(), actual.end(), decoded + arm * refresh_slots);
+    }
+    pllm::openfhe::require_end_of_key_stream(reply);
+    keys.secretKey.reset();
+    require_no_evaluation_keys();
+    report_identity_timing("client", started, ready);
+}
+
+void identity_evaluator() {
+    const auto started = IdentityClock::now();
+    auto context = prepare_identity_context("identity evaluator", true);
+    std::array<char, 32> challenge, received;
+    {
+        std::ifstream random("/dev/urandom", std::ios::binary);
+        require(static_cast<bool>(random.read(challenge.data(), challenge.size())), "identity challenge unavailable");
+    }
+    // Anonymous inherited pipes authenticate the local roles. The challenge
+    // binds the live admission; the record digest checks exact echo, not identity.
+    require(static_cast<bool>(std::cout.put(identity_admission).write(challenge.data(), challenge.size()).flush()),
+            "could not admit identity fixture");
+    const auto ready = IdentityClock::now();
+    std::ifstream request("/dev/stdin", std::ios::binary);
+    std::string tag(32, '\0');
+    require(static_cast<bool>(request.read(received.data(), received.size()).read(tag.data(), tag.size())) &&
+                received == challenge && tag.find_first_not_of("0123456789abcdef") == std::string::npos,
+            "invalid identity request binding");
+    std::array<Ciphertext<DCRTPoly>, identity_towers.size()> records;
+    for (uint32_t arm = 0; arm < records.size(); ++arm) {
+        records[arm] = read_refresh_ciphertext(request, context, tag, identity_towers[arm], refresh_slots, true);
+    }
+    pllm::openfhe::require_end_of_key_stream(request);
+    for (uint32_t arm = 0; arm < records.size(); ++arm) {
+        write_refresh_ciphertext(std::cout, context, records[arm], identity_towers[arm], refresh_slots, true);
+        records[arm].reset();
+    }
+    require(static_cast<bool>(std::cout.flush()), "could not finish identity reply");
+    require_no_evaluation_keys();
+    report_identity_timing("evaluator", started, ready);
 }
 
 void refresh_client(const double* inputs, double* decoded, int send, int receive, bool reduced,
@@ -2131,6 +2274,23 @@ extern "C" int pllm_openfhe_refresh_client(
     bool resident_kv, std::size_t phases, uint32_t heads, uint32_t groups, bool evaluator_centered, uint8_t mode) noexcept {
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
     const auto unary = static_cast<UnaryMode>(mode);
+    if (unary == UnaryMode::IdentityFloor42) {
+        if (reduced || projection_rotation || packed_inputs || resident_kv || phases != residual_phases ||
+            heads || groups || evaluator_centered || !inputs || !output ||
+            input_words != identity_towers.size() * refresh_slots || output_words != input_words ||
+            send <= 2 || receive <= 2 || send == receive) {
+            return 1;
+        }
+        try {
+            identity_client(inputs, output, send, receive);
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        } catch (...) {
+            return 1;
+        }
+    }
     const auto vectors = unary != UnaryMode::None ? 1 : (projection_rotation != 0 || packed_inputs ? 4 : 2);
     const PackedBlock block{heads, groups, evaluator_centered, unary == UnaryMode::Continuation};
     const bool composed = composed_attention(unary);
@@ -2212,6 +2372,13 @@ extern "C" int pllm_openfhe_refresh_evaluator(
     uint32_t heads, uint32_t groups, bool evaluator_centered, uint8_t mode, uint8_t evaluator_threads) noexcept {
     try {
         const auto unary = static_cast<UnaryMode>(mode);
+        if (unary == UnaryMode::IdentityFloor42) {
+            require(!reduced && !projection_rotation && plan_fd == -1 && !resident_kv &&
+                        phases == residual_phases && !heads && !groups && !evaluator_centered && evaluator_threads == 1,
+                    "invalid identity evaluator configuration");
+            identity_evaluator();
+            return 0;
+        }
         const bool post_mlp = unary == UnaryMode::PostMlp42;
         const PackedBlock block{heads, groups, evaluator_centered, unary == UnaryMode::Continuation};
         require(heads ? (block.valid() && resident_kv && !reduced && !projection_rotation && phases == two_decode_phases)

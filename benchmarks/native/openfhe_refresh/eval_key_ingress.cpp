@@ -212,17 +212,28 @@ private:
 class KeyWriteBuffer : public std::streambuf {
 public:
     KeyWriteBuffer(std::ostream& out, RecordHash& hash) : out_(out), hash_(hash) {}
+    uint64_t written() const { return written_; }
 
 private:
+    int_type overflow(int_type value) override {
+        if (traits_type::eq_int_type(value, traits_type::eof())) {
+            return traits_type::not_eof(value);
+        }
+        const auto byte = traits_type::to_char_type(value);
+        return xsputn(&byte, 1) == 1 ? value : traits_type::eof();
+    }
+
     std::streamsize xsputn(const char* bytes, std::streamsize count) override {
         if (!out_.write(bytes, count)) {
             return 0;
         }
         hash_.update(bytes, count);
+        written_ += count;
         return count;
     }
     std::ostream& out_;
     RecordHash& hash_;
+    uint64_t written_ = 0;
 };
 
 class KeyReadBuffer : public std::streambuf {
@@ -282,6 +293,18 @@ RecordDigest read_bound_ciphertext_frame(
     std::istream frame(&buffer);
     decode(frame);
     check(frame.good() && wire.good() && buffer.remaining() == 0, "ciphertext frame length differs");
+    return hash.finish();
+}
+
+RecordDigest write_bound_ciphertext_frame(
+    std::ostream& wire, uint32_t phase, const std::string& epoch, const Params& basis,
+    const std::function<void(std::ostream&)>& encode) {
+    const auto size = 8 + uint64_t{16} * basis.GetRingDimension() * basis.GetParams().size();
+    RecordHash hash(phase, epoch, basis, size);
+    KeyWriteBuffer buffer(wire, hash);
+    std::ostream frame(&buffer);
+    encode(frame);
+    check(frame.good() && wire.good() && buffer.written() == size, "ciphertext frame length differs");
     return hash.finish();
 }
 
