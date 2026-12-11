@@ -28,6 +28,9 @@ RESOURCE_FIELDS = (
     "sampled_peak_aggregate_rss_bytes", "minimum_available_bytes",
     "maximum_swap_used_growth_bytes", "maximum_swapout_growth_bytes",
 )
+# No independently reviewed full-width canonical commitments exist yet.
+# Publisher pins authenticate the input files, not these three native digests.
+SCALAR_COMMITMENTS = None
 
 
 def _digest(raw):
@@ -123,20 +126,21 @@ def _bind(storage):
 class _ComparisonRefusal(Exception):
     """Only raised by a recognized budget gate after binding and retirement."""
 
-    def __init__(self, reason, counters):
+    def __init__(self, reason, counters, binding):
         super().__init__(reason)
         self.diagnostic = {
             "schema": "pllm.fss.scalar-comparison-refusal.v1",
             "stage": "post_scan", "reason": reason,
-            "retired": True, "execution_admitted": False, **counters,
+            "retired": True, "execution_admitted": False, "qualification_eligible": False,
+            "commitment_binding": binding, **counters,
         }
 
 
-def _compare(result, directory):
+def _compare(result, directory, *, expected_commitments=None):
     import shutil
 
     from pllm.runtime._fss_resource_policy import estimated_continuation_resource_policy
-    from pllm.runtime.fss_tape import MaterialTape, MaterialTapeError
+    from pllm.runtime.fss_tape import MaterialTape, MAX_PACKET_BYTES, _HEADER, _TAG_BYTES, capacity_limits
     from supervised_quote import (
         COUNTS, DIGESTS, RECEIPT_LAYOUT, RESERVE_BYTES, _scalar, _scalar_terminal,
     )
@@ -149,6 +153,12 @@ def _compare(result, directory):
     receipt = _scalar_terminal(json.dumps(native), RECEIPT_LAYOUT)
     if type(receipt) is not dict:
         raise ValueError("qualification requires a complete scalar receipt")
+    binding = "authenticated_input_lineage_only"
+    if expected_commitments is not None:
+        if (expected_commitments.keys() != set(DIGESTS)
+                or any(bytes(receipt[key]) != expected_commitments[key] for key in DIGESTS)):
+            raise ValueError("qualification scalar commitment differs")
+        binding = "independently_pinned"
     if (result["source_disk_bytes"] != TOTALS["source_disk_bytes"]
             or result["ingestion_peak_bytes"] != TOTALS["ingestion_peak_bound"]
             or result["compile_prepare_peak_bytes"] != TOTALS["compile_prepare_peak_bound"]):
@@ -176,15 +186,22 @@ def _compare(result, directory):
         raise ValueError("qualification scan exceeds original budget")
 
     counters = {key: result[key] for key in COUNTS}
-    try:
-        tape_price = MaterialTape.price(
-            records=records, packet_bytes=packet, total_packet_bytes=cumulative,
-            capacity="decoder", metadata_storage="external_aad",
-        )
-    except MaterialTapeError:
-        raise _ComparisonRefusal("material_tape_budget", counters) from None
+    packet_limit, file_limit = capacity_limits("decoder")
+    if packet > MAX_PACKET_BYTES or cumulative > packet_limit:
+        raise ValueError("qualification tape packet limits differ")
+    # The counts above prove cumulative <= records * packet. External AAD
+    # stores no metadata, so this is the exact file ceiling used by price().
+    file_bytes = cumulative + records * (_HEADER.size + _TAG_BYTES)
+    if file_bytes > file_limit:
+        raise _ComparisonRefusal("material_tape_budget", counters, binding)
+    tape_price = MaterialTape.price(
+        records=records, packet_bytes=packet, total_packet_bytes=cumulative,
+        capacity="decoder", metadata_storage="external_aad",
+    )
 
     tape = tape_price.max_file_bytes
+    if tape != file_bytes:
+        raise ValueError("qualification tape price differs")
     source = 3 * result["source_disk_bytes"]
     disk = source + 2 * (tape + guard) + RESERVE_BYTES
     free = shutil.disk_usage(directory).free
@@ -195,9 +212,11 @@ def _compare(result, directory):
         "request_disk_with_reserve_bytes": disk, "observed_free_disk_bytes": free,
     }
     if disk > free:
-        raise _ComparisonRefusal("request_disk_budget", counters | disk_report)
+        raise _ComparisonRefusal("request_disk_budget", counters | disk_report, binding)
     return {key: value for key, value in result.items() if key not in DIGESTS} | disk_report | {
         "request_disk_fits_observed_free": True,
+        "qualification_eligible": False,
+        "commitment_binding": binding,
     }
 
 
@@ -259,7 +278,7 @@ def _main(args):
         except join.ScalarRefusal as error:
             raise SystemExit(str(error)) from None
         try:
-            result = _compare(scalar, directory)
+            result = _compare(scalar, directory, expected_commitments=SCALAR_COMMITMENTS)
         except _ComparisonRefusal as error:
             # SystemExit with a message writes only stderr and exits 1.
             raise SystemExit(json.dumps(error.diagnostic, sort_keys=True)) from None

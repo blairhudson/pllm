@@ -236,6 +236,8 @@ def test_full_width_scalar_prices_whole_request_tape_and_guard(scalar_receipt, t
     assert report["tape_per_holder_bytes"] == 1_200 + 17 * 40
     assert report["request_disk_with_reserve_bytes"] == 14_068_226_048 + 2 * (1_880 + 2_112)
     assert report["request_disk_fits_observed_free"]
+    assert report["qualification_eligible"] is False
+    assert report["commitment_binding"] == "authenticated_input_lineage_only"
     with pytest.raises(ValueError, match="original budget"):
         _compare(scalar_receipt | {"guard_disk_bytes_per_holder": 33 * 32}, tmp_path)
 
@@ -243,14 +245,15 @@ def test_full_width_scalar_prices_whole_request_tape_and_guard(scalar_receipt, t
 @pytest.mark.parametrize("case", [
     "tape_budget", "disk_budget", "malformed", "incomplete", "wrong_binding",
     "stale_entry", "stale_retirement", "cleanup_veto", "resource_veto",
-    "resource_evidence", "unexpected_price",
+    "resource_evidence", "unexpected_price", "unrelated_tape_error",
+    "source_substitution", "plan_substitution", "input_digest_substitution", "pinned_disk_budget",
 ])
 def test_scalar_comparison_failure_cli(case, scalar_receipt, tmp_path, monkeypatch, capsys):
     import run_pinned_quote as pinned
     import run_publisher_header
     import supervised_quote as join
     from pllm.configuration import Model
-    from pllm.runtime.fss_tape import MaterialTape
+    from pllm.runtime.fss_tape import MaterialTape, MaterialTapeError
 
     scratch = tmp_path / "scratch"
     scratch.mkdir(mode=0o700)
@@ -267,7 +270,8 @@ def test_scalar_comparison_failure_cli(case, scalar_receipt, tmp_path, monkeypat
             raise RuntimeError("private cleanup or resource failure")
         return scalar_receipt
 
-    if case != "disk_budget":
+    if case in {"tape_budget", "malformed", "incomplete", "wrong_binding", "stale_entry",
+                "stale_retirement", "cleanup_veto", "resource_veto", "resource_evidence"}:
         # Reach the real tape file-bound refusal after all native checks pass:
         # 4096 records at 8 MiB each already exhaust the 32 GiB payload budget.
         scalar_receipt.update(records_per_holder=4096, largest_packet_bytes=8 << 20,
@@ -283,6 +287,15 @@ def test_scalar_comparison_failure_cli(case, scalar_receipt, tmp_path, monkeypat
         scalar_receipt["maximum_swapout_growth_bytes"] = 1
     if case == "unexpected_price":
         monkeypatch.setattr(MaterialTape, "price", Mock(side_effect=RuntimeError("private error")))
+    if case == "unrelated_tape_error":
+        monkeypatch.setattr(MaterialTape, "price",
+                            Mock(side_effect=MaterialTapeError("material tape file bound exceeds limit")))
+    if case.endswith("_substitution") or case == "pinned_disk_budget":
+        # Independent generated expectations, not copied from the result under test.
+        monkeypatch.setattr(pinned, "SCALAR_COMMITMENTS",
+                            {"source": b"\x01" * 32, "plan": b"\x02" * 32, "input_digest": b"\x03" * 32})
+        if case.endswith("_substitution"):
+            scalar_receipt[case.removesuffix("_substitution")] = [17] * 32
 
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setattr(sys, "path", sys.path.copy())
@@ -303,16 +316,20 @@ def test_scalar_comparison_failure_cli(case, scalar_receipt, tmp_path, monkeypat
     assert capsys.readouterr() == ("", "")
     assert supervisor.call_count == (0 if case == "stale_entry" else 1)
     assert list(scratch.iterdir()) == ([stale] if case.startswith("stale_") else [])
-    if case not in {"tape_budget", "disk_budget"}:
+    if case in {"unexpected_price", "unrelated_tape_error"}:
+        MaterialTape.price.assert_called_once()
+    if case not in {"tape_budget", "disk_budget", "pinned_disk_budget"}:
         assert stopped.value.code == "pinned FuseFSS qualification refused"
         return
 
     diagnostic = json.loads(stopped.value.code)
     expected = dict(schema="pllm.fss.scalar-comparison-refusal.v1", stage="post_scan",
                     reason="material_tape_budget" if case == "tape_budget" else "request_disk_budget",
-                    retired=True, execution_admitted=False)
+                    retired=True, execution_admitted=False, qualification_eligible=False,
+                    commitment_binding=("independently_pinned" if case == "pinned_disk_budget"
+                                        else "authenticated_input_lineage_only"))
     expected.update({key: scalar_receipt[key] for key in join.COUNTS})
-    if case == "disk_budget":
+    if case in {"disk_budget", "pinned_disk_budget"}:
         expected.update(source_three_owners_bytes=11_920_742_400, tape_per_holder_bytes=1880,
                         request_disk_with_reserve_bytes=14_068_234_032, observed_free_disk_bytes=14_068_226_048)
     assert diagnostic == expected

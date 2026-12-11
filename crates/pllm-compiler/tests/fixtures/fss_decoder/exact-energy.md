@@ -1795,26 +1795,28 @@ real read, import, compile, scan and retirement. Do not retry on a stop.
    full-width costs remain unknown until measured; an incomplete scan or
    `request_disk_fits_observed_free: false` cannot qualify a request.
 
-Before spending the real slot, confirm how the reviewer will receive complete
-scan counters on a **post-scan** tape/budget refusal. Today `run_pinned_quote.py`
-calls `_compare` before emitting anything and collapses its exceptions to
-`pinned FuseFSS qualification refused`; a tape-price refusal can therefore
-erase the last useful numbers even when native scan and retirement passed.
-Resolve this at the comparison boundary with bounded public scalars and a
-failing exit, keeping the completed scalar quote distinct from any request
-admission. The native refusal parser does not own this decision.
+After a complete scan, `run_pinned_quote.py` emits bounded public counters on a
+proven external-AAD tape file-cap or observed request disk veto, to stderr with
+a failing exit. An exception from tape pricing does not establish a cap veto.
+The native refusal parser does not own this comparison.
 
-The physical source expectations above are independently pinned. Full-width
-canonical Q12 source and compiled program digests are **not** independently
-pinned: the latter covers the actual source and derived energy ledger as well
-as profile, geometry, plan and schedule. `QuoteBinding::of` plus scan enforces
-same-object binding; the terminal's digest syntax and matching physical totals
-do not establish independent commitment parity. Treat any first complete
-scalar result as diagnostic. Independently reconcile the source/program
-commitments before using evidence for a later admission decision, without
-promoting same-attempt digests to expected pins. An ordinary checked-energy
-trained request still needs its own binding and evidence; this scalar terminal
-cannot admit execution.
+The first full-width result is diagnostic only, even if the disk fits.
+`authenticated_input_lineage_only` means the pinned executable and installed
+wheel, authenticated publisher files and spool handoff, fresh bounded fd-3
+terminal, independent physical geometry checks, and completed supervision
+through retirement. Native `QuoteBinding::of` plus scan checks the same
+compiled object. The report boundary has no independently known values for
+the canonical Q12 source digest, compiled program digest, or original IEEE
+stream digest. Publisher shard and metadata hashes use different byte
+contracts. Same-shaped replacements of these three fields cannot be detected
+from syntax or physical totals alone in that first diagnostic. The comparator
+rejects substitutions when all three independent commitments are available;
+its generated controls exercise this check. It does not reuse child-returned
+digests as expectations or expose them in the diagnostic. All scalar
+comparison output sets `qualification_eligible: false` and
+`execution_admitted: false`. Reconcile the three commitments independently
+before using later evidence for qualification. The ordinary checked-energy
+trained request still needs its own binding and evidence.
 
 PUMA still needs the sealed proof-free leaf wired through compact RMS/rotary
 caller query and control accounting. Its current universal validation quote
