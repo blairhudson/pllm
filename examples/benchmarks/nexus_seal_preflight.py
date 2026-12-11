@@ -8,10 +8,11 @@ from time import sleep
 FLOOR = 11_272_057_760
 
 
-def check(quote, scratch_free, snapshot, wait):
+def check(quote, read_scratch_free, snapshot, wait):
     if quote["launch_available_bytes"] != FLOOR:
         raise SystemExit("NEXUS preliminary refusal: reason=quote")
     scratch_floor = quote["temporary_frame_cache_and_disk_bytes"]
+    scratch_free = read_scratch_free()
     if scratch_free < scratch_floor:
         raise SystemExit(f"NEXUS preliminary refusal: reason=scratch free_bytes={scratch_free} "
                          f"required_bytes={scratch_floor}")
@@ -40,4 +41,4 @@ if __name__ == "__main__":
     from examples.benchmarks.qwen_thor_diagonal_attention import nexus_resource_quote
     from pllm.runtime.host_swap import host_snapshot
 
-    check(nexus_resource_quote(), disk_usage(gettempdir()).free, host_snapshot, sleep)
+    check(nexus_resource_quote(), lambda: disk_usage(gettempdir()).free, host_snapshot, sleep)

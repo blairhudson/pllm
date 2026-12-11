@@ -1,3 +1,8 @@
+import runpy
+import shutil
+import sys
+import tempfile
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -25,7 +30,7 @@ def test_sample_refusal(available, pressure, swap, swapouts, reasons):
     snapshot = Mock(side_effect=[BASE, BASE, sample])
     wait = Mock()
     with pytest.raises(SystemExit) as refusal:
-        gate.check(QUOTE, 755_376_128, snapshot, wait)
+        gate.check(QUOTE, lambda: 755_376_128, snapshot, wait)
     assert str(refusal.value) == (
         f"NEXUS preliminary refusal: reason={reasons} sample=2 available_bytes={available} "
         f"required_bytes=11272057760 pressure={pressure} swap_used_delta_bytes={swap} "
@@ -36,7 +41,7 @@ def test_sample_refusal(available, pressure, swap, swapouts, reasons):
 def test_equality_and_swap_decrease_pass():
     snapshot = Mock(side_effect=[BASE] + [BASE | {"swap_used_bytes": 299}] * 5)
     wait = Mock()
-    gate.check(QUOTE, 755_376_128, snapshot, wait)
+    gate.check(QUOTE, lambda: 755_376_128, snapshot, wait)
     assert snapshot.call_count == 6
     assert wait.call_args_list == [((0.25,), {})] * 5
 
@@ -48,6 +53,25 @@ def test_equality_and_swap_decrease_pass():
 def test_static_refusal_precedes_sampling(floor, free, reason):
     snapshot = Mock()
     with pytest.raises(SystemExit) as refusal:
-        gate.check(QUOTE | {"launch_available_bytes": floor}, free, snapshot, Mock())
+        gate.check(QUOTE | {"launch_available_bytes": floor}, lambda: free, snapshot, Mock())
     assert str(refusal.value) == f"NEXUS preliminary refusal: reason={reason}"
+    snapshot.assert_not_called()
+
+
+def test_main_invalid_quote_skips_scratch_and_telemetry(monkeypatch):
+    quote = Mock(return_value={"launch_available_bytes": gate.FLOOR - 1})
+    monkeypatch.setitem(sys.modules, "examples.benchmarks.qwen_thor_diagonal_attention",
+                        SimpleNamespace(nexus_resource_quote=quote))
+    snapshot = Mock(side_effect=AssertionError("unexpected telemetry"))
+    monkeypatch.setitem(sys.modules, "pllm.runtime.host_swap", SimpleNamespace(host_snapshot=snapshot))
+    scratch_dir = Mock(side_effect=AssertionError("unexpected scratch lookup"))
+    disk = Mock(side_effect=AssertionError("unexpected disk probe"))
+    monkeypatch.setattr(tempfile, "gettempdir", scratch_dir)
+    monkeypatch.setattr(shutil, "disk_usage", disk)
+    with pytest.raises(SystemExit) as refusal:
+        runpy.run_path(gate.__file__, run_name="__main__")
+    assert str(refusal.value) == "NEXUS preliminary refusal: reason=quote"
+    quote.assert_called_once_with()
+    scratch_dir.assert_not_called()
+    disk.assert_not_called()
     snapshot.assert_not_called()
