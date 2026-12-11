@@ -1204,6 +1204,46 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   the batch size rather than the vocabulary length. No native roles
   or keys are used. A pass leaves general causal prefixes, the uniform
   CKKS error allowance and the composed terminal tolerance unqualified.
+  Use the absolute local Hugging Face snapshot path shown below, not
+  a repository ID. Its revision, shard symlink target and file sizes
+  were checked without opening model payloads; config and shard digest
+  verification stays in the admitted command. Run from the isolated
+  repeated-token revision (`940fedda`), with the prior wheel's native
+  observer present in that checkout's `python/pllm/` as in the prior
+  screen. Check import origins and the observer digest before launch:
+  this worktree's in-place extension shadows the pinned wheel extension,
+  and importing everything from the wheel would select a different
+  benchmark resource controller.
+
+  **Checkpoint-free replacement control.** With gain still 16, compare
+  inverse-root polynomials on scaled energy `e = 256*(mean(r²) + epsilon)`.
+  The comparison target is uniform relative error `|sqrt(e)*p(e) - 1|`
+  at most `1e-7`, before noise and terminal-error propagation. On
+  `[5/32, 3/4]`, balanced degree-16 Chebyshev evaluation has analytic
+  series-tail bound `3.10e-8` before coefficient rounding. On 131,074
+  generated uniform and endpoint-heavy samples, the 43-bit rounding
+  surrogate gives maximum `1.56e-8` versus `3.53e-2` for the old
+  polynomial. The packed quote gives 103 post-RMS operations (limit
+  128), 19 input and 10 output towers, with unchanged rotation and
+  relinearization keys. This is conditional on a certified inflated
+  energy interval: even ideally the replacement requires residual
+  norms at least `0.2792794…`. Neither repeated-token extrema alone nor
+  a generated grid can establish that lower bound for general prefixes.
+
+  The broad control `[2^-12, 3/4]` contains the prior public ideal box,
+  but has only `1.18594e-5` scaled energy of spare room below its
+  epsilon-only floor. Any degree-64 polynomial has uniform relative
+  error at least `2.37e-4` there, from its first omitted Chebyshev
+  coefficient. Degree 440 reaches `2.49e-8` sampled error but quotes
+  2,223 operations and 19 → 5 towers, exceeding the operation cap and
+  leaving too few towers for the frozen MLP. If the narrow domain is
+  ruled out, the broad interval needs a different schedule or refresh
+  contract; it is not a drop-in profile. Run the generated comparison:
+
+  ```sh
+  PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+    "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_rms_domain_control
+  ```
 
   At pinned size, direct two-head support for one direction per
   skip requires `2*N²` 64-wide dots (46.17 billion dots,
