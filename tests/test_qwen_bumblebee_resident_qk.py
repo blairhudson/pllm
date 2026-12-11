@@ -48,13 +48,32 @@ def _prepare(native=False):
     return prepared
 
 
-def _run(prepared, case, monkeypatch, resources, *, native, pinned):
+def _run(prepared, case, monkeypatch, resources, *, native, pinned, approval=None):
+    if prepared.composition.refined_context != (approval is not None):
+        raise ValueError("refined context requires its one-use approval")
+    if approval is None:
+        return _run_claimed(prepared, case, monkeypatch, resources, native=native, pinned=pinned)
+    if native or pinned or prepared.verified_pins or case not in ("context", "late-context"):
+        raise ValueError("approved context execution is checkpoint-free reference only")
+    from examples.benchmarks.qwen_bumblebee_context_proof import _ContextApproval
+
+    if type(approval) is not _ContextApproval:
+        raise ValueError("invalid refined context approval")
+    quote = approval.claim(prepared, resources)
+    try:
+        return _run_claimed(prepared, case, monkeypatch, resources, native=False, pinned=False,
+                            approval=approval, approval_quote=quote)
+    finally:
+        approval.retire()
+
+
+def _run_claimed(prepared, case, monkeypatch, resources, *, native, pinned, approval=None, approval_quote=None):
     resources.observe()
     join, x = prepared.composition, prepared.rows
     q, kv = join.projection, join.kv
     context_case = case in ("context", "late-context")
     assert not context_case or not pinned
-    context = join.context_plan() if context_case else None
+    context = approval.context if approval is not None else join.context_plan() if context_case else None
     projection_slots = join.exact_slots()
     slots = projection_slots + (context.exact_slots() if context_case else ())
     plan, session, request = q.plan, q.session.hex(), q.request.hex()
@@ -88,6 +107,9 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
     capacity = sum(s.bits for s in slots) + 1 + len(context_triples)
 
     class Inventory(LocalPreprocessingInventory):
+        def cancel_setup(self):
+            super().cancel()
+
         def cancel(self):
             if not self._cancelled:
                 remaining = slots[cancelled_from:]
@@ -117,24 +139,36 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
 
     async def run():
         fingerprints = "a" * 64, "b" * 64
+        scale_fingerprint = (approval.fingerprint if approval is not None else
+                             join.context_fingerprint(context) if context_case else join.scale_fingerprint())
         commitment = SharedSessionCommitment(
             session, resident.PROFILE, plan.hex(), request,
-            join.context_fingerprint(context) if context_case else join.scale_fingerprint(), fingerprints,
+            scale_fingerprint, fingerprints,
             2 * len(addresses) + capacity + len(kv.keys) + 1, schedule_digest=admission.schedule_digest,
         )
         a, b = asyncio.Queue(maxsize=2), asyncio.Queue(maxsize=2)
         sockets = _LiftLoopback(a, b), _LiftLoopback(b, a)
-        computes = [
-            SharedComputeParty(
-                shared_mpc.PartyRuntime(session, role, burn_ledger=shared_mpc.PreprocessingBurnLedger(capacity=capacity)),
-                SharedPeerConnection(SharedSessionState(commitment, party=role), socket,
-                                     max_payload_bytes=1 << 20, timeout_seconds=5,
-                                     authenticated_peer_fingerprint=fingerprints[1 - role]),
-                inventories[role], max_opening_elements=int(np.prod(join.score_shape)), truncation="exact",
-            )
-            for role, socket in enumerate(sockets)
-        ]
-        owners = [handoff.NativeKeyCache(c, kv.keys, composition=join, context=context) for c in computes]
+        computes, owners = [], []
+        try:
+            for role, socket in enumerate(sockets):
+                compute = SharedComputeParty(
+                    shared_mpc.PartyRuntime(
+                        session, role, burn_ledger=shared_mpc.PreprocessingBurnLedger(capacity=capacity)),
+                    SharedPeerConnection(SharedSessionState(commitment, party=role), socket,
+                                         max_payload_bytes=1 << 20, timeout_seconds=5,
+                                         authenticated_peer_fingerprint=fingerprints[1 - role]),
+                    inventories[role], max_opening_elements=int(np.prod(join.score_shape)), truncation="exact",
+                )
+                computes.append(compute)
+                owners.append(handoff.NativeKeyCache(compute, kv.keys, composition=join, context=context,
+                                                     context_approval=approval))
+        except BaseException:
+            for inventory in inventories:
+                inventory.cancel_setup()
+            await asyncio.gather(*(owner.retire() for owner in owners))
+            await asyncio.gather(*(compute.peer.close() for compute in computes[len(owners):]))
+            await asyncio.gather(*(socket.close() for socket in sockets if not socket.closed))
+            raise
         lifts = _RadixNativeLifts(resources, (plan, q.session), addresses, fail_at) if native else None
         issued, refusals, appends, saved, pending = set(), [], [[], []], {}, {}
         stats = {"profile": resident.PROFILE, "plan_sha256": plan.hex(), "resource_quote": quote,
@@ -147,7 +181,7 @@ def _run(prepared, case, monkeypatch, resources, *, native, pinned):
                            "generated protected reference; BFV and centered lift stubbed"),
                 "plan_sha256": plan.hex(), "composition_sha256": join.operation().hex(),
                 "context_sha256": context.operation("context").split(".")[0],
-                "resource_quote": resource_quote(context),
+                "resource_quote": approval_quote if approval is not None else resource_quote(context),
                 **context.element_estimate(),
             }
         if case == "late-context":
@@ -426,6 +460,171 @@ def test_generated_resident_context(case, monkeypatch, tmp_path, admitted_darwin
         _qualify_context(case, monkeypatch, tmp_path, native=False), allow_nan=False))
 
 
+@pytest.mark.parametrize("case,rescued", [("context", False), ("late-context", False), ("context", True)])
+def test_approved_generated_context(case, rescued, monkeypatch, tmp_path, admitted_darwin, record_property):
+    from examples.benchmarks import qwen_bumblebee_generated_context as generated
+
+    if rescued:
+        fixture = generated.fixture
+
+        def scaled():
+            rows, gamma, k, v, (qw, qb) = fixture()
+            return rows, gamma, k, v, (np.float32(1.25) * qw, qb)
+
+        monkeypatch.setattr(generated, "fixture", scaled)
+    record_property("approved_generated_context", json.dumps(
+        _qualify_context(case, monkeypatch, tmp_path, native=False, approved=True, rescued=rescued),
+        allow_nan=False))
+
+
+def test_approved_join_requires_monitored_source_and_exact_quote(monkeypatch, tmp_path, admitted_darwin):
+    from examples.benchmarks import qwen_bumblebee_generated_context as generated
+
+    cache = tmp_path / "unused-cache"
+    reads = []
+
+    def reader(**kwargs):
+        reads.append(kwargs)
+        rows, gamma, k, (vw, vb), (qw, qb) = generated.fixture()
+        assert kwargs["whole_file_pins"] == (key.PUBLISHER_CONFIG_SHA256, key.PUBLISHER_SHARD_SHA256)
+        assert kwargs["include_query"] and kwargs["include_value"]
+        return rows, gamma, k, (qw, qb, vw, vb), {
+            "verified_source_sha256": resident.QK_SHA256, "verified_kv_sha256": resident.KV_SHA256,
+        }
+
+    monkeypatch.setattr(key, "_read_bounded_checkpoint", reader)
+
+    def prepare(resources):
+        return resident._prepare_approved_join(
+            lambda: resident._read_joined_source(cache), session=b"s" * 32, request=b"r" * 32,
+            resources=resources, pinned=True,
+        )
+
+    with pytest.raises(ValueError, match="monitored resource policy"):
+        key._controlled_report(tmp_path / "wrong-policy.json", generated.approval_policy(pinned=False), prepare)
+    assert not reads
+
+    def run(resources):
+        prepared, approval = prepare(resources)
+        assert prepared.verified_pins == (key.PUBLISHER_CONFIG_SHA256, key.PUBLISHER_SHARD_SHA256,
+                                          resident.QK_SHA256, resident.KV_SHA256)
+        quote = approval.claim(prepared, resources)
+        try:
+            assert quote["source_backing_bytes"] == key.CHECKPOINT_BYTES
+            assert quote["snapshot_overlap_bytes"] > 0 and quote["proof_work_bytes"] > 0
+            assert quote["margin_bytes"] == (quote["subtotal_bytes"] + 3) // 4
+            assert quote["launch_available_bytes"] < resources.policy.launch_available_bytes
+        finally:
+            approval.retire()
+        raise ValueError("synthetic descriptor only")
+
+    with pytest.raises(ValueError, match="synthetic descriptor only"):
+        key._controlled_report(tmp_path / "synthetic.json", generated.approval_policy(pinned=True), run)
+    assert len(reads) == 1 and not list(tmp_path.iterdir())
+
+
+def test_approved_context_rejects_absent_swapped_downgraded_or_replayed_before_dealer(
+        monkeypatch, tmp_path, admitted_darwin):
+    from examples.benchmarks import qwen_bumblebee_generated_context as generated
+
+    def no_dealer(*args, **kwargs):
+        pytest.fail("invalid approval reached the dealer")
+
+    monkeypatch.setattr(shared_mpc, "ReferenceDealer", no_dealer)
+
+    def run(resources):
+        def prepare(request):
+            return resident.prepare_approved_generated(session=b"s" * 32, request=request, resources=resources)
+
+        prepared, approval = prepare(b"r" * 32)
+        swapped, _ = prepare(b"t" * 32)
+        downgraded = replace(prepared, composition=replace(prepared.composition, refined_context=False))
+        for candidate, token, message in (
+            (prepared, None, "one-use approval"),
+            (swapped, approval, "another prepared owner"),
+            (downgraded, approval, "one-use approval"),
+        ):
+            with pytest.raises(ValueError, match=message):
+                _run(candidate, "context", monkeypatch, resources, native=False, pinned=False, approval=token)
+        approval.claim(prepared, resources)
+        with pytest.raises(ValueError, match="descriptor or lifecycle"):
+            approval.check(prepared.composition, replace(approval.context))
+        approval.retire()
+        with pytest.raises(ValueError, match="already claimed"):
+            _run(prepared, "context", monkeypatch, resources, native=False, pinned=False, approval=approval)
+        raise ValueError("no issuance")
+
+    with pytest.raises(ValueError, match="no issuance"):
+        key._controlled_report(tmp_path / "invalid.json", generated.approval_policy(pinned=False), run)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("fault", ["second-role", "late-veto"])
+def test_approved_context_unwinds_without_open_or_publication(fault, monkeypatch, tmp_path, admitted_darwin):
+    from examples.benchmarks import qwen_bumblebee_generated_context as generated
+    from pllm.runtime import host_swap
+    from pllm.runtime.benchmark_resources import ResourcePolicyViolation
+
+    output = tmp_path / "approved.json"
+    snapshot = host_swap.host_snapshot()
+    seen = []
+    create = handoff.NativeKeyCache.__init__
+    original_retire = handoff.NativeKeyCache.retire
+    original_begin = key.ExecutionResourceScope.begin_terminal
+    retired = []
+    scope = None
+
+    def inject_setup(self, compute, *args, **kwargs):
+        seen.append(compute)
+        if fault == "second-role" and compute.runtime.party == 1:
+            raise ValueError("injected approved-context role setup refusal")
+        create(self, compute, *args, **kwargs)
+
+    async def retire(self):
+        await original_retire(self)
+        retired.append(self._compute.runtime.party)
+
+    def inject_terminal(resources, error=None, **kwargs):
+        if fault == "late-veto" and error is None and resources.terminal_deadline is None:
+            assert sorted(retired) == [0, 1]
+            snapshot["swap_used_bytes"] += snapshot["page_bytes"]
+        return original_begin(resources, error, **kwargs)
+
+    def not_opened(*args, **kwargs):
+        pytest.fail("approved context opened despite refusal")
+
+    monkeypatch.setattr(handoff.NativeKeyCache, "__init__", inject_setup)
+    monkeypatch.setattr(handoff.NativeKeyCache, "retire", retire)
+    monkeypatch.setattr(key.ExecutionResourceScope, "begin_terminal", inject_terminal)
+    monkeypatch.setattr(shared_mpc, "reconstruct", not_opened)
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: snapshot.copy())
+
+    def run(resources):
+        nonlocal scope
+        scope = resources
+        prepared, approval = resident.prepare_approved_generated(
+            session=b"s" * 32, request=b"r" * 32, resources=resources,
+        )
+        try:
+            return _run(prepared, "context", monkeypatch, resources, native=False, pinned=False, approval=approval)
+        finally:
+            with pytest.raises(ValueError, match="already claimed"):
+                approval.claim(prepared, resources)
+
+    error = ValueError if fault == "second-role" else ResourcePolicyViolation
+    message = "injected approved-context" if fault == "second-role" else None
+    with pytest.raises(error, match=message):
+        key._controlled_report(output, generated.approval_policy(pinned=False), run)
+    assert sorted(retired) == ([0] if fault == "second-role" else [0, 1])
+    assert len(seen) == 2 and all(c.preprocessing._cancelled and c.preprocessing.remaining == 0 for c in seen)
+    assert all(c.peer.socket.closed for c in seen)
+    assert all(bool(c.runtime._burn_ledger._burned) == (fault == "late-veto") for c in seen)
+    if fault == "late-veto":
+        assert scope.first_failure["message"] == "resource policy swap growth violated"
+    assert scope.monitor_exited and not scope.thread.is_alive()
+    assert not output.exists() and not list(tmp_path.iterdir())
+
+
 @pytest.mark.he
 @pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_RESIDENT_CONTEXT") != "1",
                     reason="opt-in generated native BFV/lift to causal context")
@@ -435,15 +634,24 @@ def test_live_generated_resident_context(case, monkeypatch, tmp_path, record_pro
         _qualify_context(case, monkeypatch, tmp_path, native=True), allow_nan=False))
 
 
-def _qualify_context(case, monkeypatch, tmp_path, *, native):
+def _qualify_context(case, monkeypatch, tmp_path, *, native, approved=False, rescued=False):
     from examples.benchmarks import qwen_bumblebee_generated_context as generated
 
     output = tmp_path / "bumblebee-context.json"
     reserve = generated.CONTEXT_RESERVE_BYTES
-    policy = key._priced_policy(generated.CONTEXT_LAUNCH_BYTES - reserve, reserve)
+    policy = (generated.approval_policy(pinned=False) if approved else
+              key._priced_policy(generated.CONTEXT_LAUNCH_BYTES - reserve, reserve))
 
     def run(resources):
         session, request = (os.urandom(32), os.urandom(32)) if native else (b"s" * 32, b"r" * 32)
+        if approved:
+            prepared, approval = resident.prepare_approved_generated(
+                session=session, request=request, resources=resources,
+            )
+            if rescued:
+                assert (max(map(max, approval.context.score_bounds)) <= 4 * approval.context.score_scale
+                        < max(map(max, prepared.composition.query.score_bounds)))
+            return _run(prepared, case, monkeypatch, resources, native=native, pinned=False, approval=approval)
         inputs = generated.fixture()
         resources.observe()
         prepared = resident.prepare_generated(*inputs, session=session, request=request, context=True)

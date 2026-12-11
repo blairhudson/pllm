@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from hashlib import sha256
 import json
+from threading import Lock
 
 import numpy as np
 
@@ -38,8 +39,7 @@ class ContextRangeCertificate:
     weighted_code_bound: int
 
 
-def floor_box_intervals(row, weights, bias):
-    """Exact per-lane interval over the full signed radix input code box."""
+def _validate_producer(row, weights, bias):
     wide = resident.wide
     channels = row.heads * resident.key.DIM
     radius = wide.PROFILES["radix255"]
@@ -61,8 +61,15 @@ def floor_box_intervals(row, weights, bias):
 
     # Same weight and limb validation used by the projection execution path.
     row.bfv_weight_planes(weights)
+
+
+def floor_box_intervals(row, weights, bias):
+    """Exact per-lane interval over the full signed radix input code box."""
+    _validate_producer(row, weights, bias)
+    wide = resident.wide
+    radius = wide.PROFILES["radix255"]
     divisor = 1 << wide.RADIX_FLOOR_BITS
-    words = words.tolist()
+    words = weights.values.tolist()
     bias_codes = bias.tolist()
     result = []
     for i, (j, a, b) in enumerate(zip(row.partner, row.diagonal, row.cross, strict=True)):
@@ -144,6 +151,93 @@ def check_selected_owner(certificate, owner, authenticated_pins: SelectionPins, 
         owner, authenticated_pins, public_producer=public_producer,
     ):
         raise ValueError("context range certificate differs from authenticated selection or owner")
+
+
+def _require_bytes_backing(array):
+    backing = array
+    while type(backing) is np.ndarray:
+        if backing.flags.writeable:
+            raise ValueError("context producer requires immutable bytes backing")
+        backing = backing.base
+    if type(backing) is not bytes:
+        raise ValueError("context producer requires immutable bytes backing")
+
+
+class _ContextApproval:
+    """Internal, request-local approval with one claim and one attach per role."""
+
+    def __init__(self, prepared):
+        owner = prepared.composition
+        if not owner.refined_context:
+            raise ValueError("refined context owner required")
+        pins = prepared.verified_pins
+        if pins:
+            pins = SelectionPins(*pins).ordered()
+        k, k_rows, _, _, _, k_bias, _ = prepared.keys
+        v, v_rows, _, _, _, v_bias, _ = prepared.values
+        if k_rows != owner.kv.keys or v_rows != owner.kv.values:
+            raise ValueError("context producer ordered rows differ from owner")
+        for weights, biases in ((prepared.query_weights, (prepared.query_bias,)), (k, k_bias), (v, v_bias)):
+            for array in (weights.values, weights.scales, *biases):
+                _require_bytes_backing(array)
+        for row, bias in zip(v_rows, v_bias, strict=True):
+            _validate_producer(row, v, bias)
+        q = owner.projection
+        self._context = ExactDecodeContext(
+            f"{owner.score_operation()}.sum", q.floor_scale * k_rows[0].floor_scale,
+            producer_box_score_bounds(prepared), tuple(row.operation().hex() for row in v_rows),
+            v_rows[0].floor_scale, tuple(row.floor_bounds for row in v_rows),
+        )
+        self._fingerprint = sha256(json.dumps([
+            "pllm.bumblebee.producer-box-context-approval.v1", resident.PROFILE, pins,
+            q.plan.hex(), q.session.hex(), q.request.hex(), owner.context_fingerprint(self._context),
+        ], separators=(",", ":")).encode()).hexdigest()
+        self._prepared = prepared
+        self._state = "issued"
+        self._roles = set()
+        self._lock = Lock()
+
+    @property
+    def context(self):
+        return self._context
+
+    @property
+    def fingerprint(self):
+        return self._fingerprint
+
+    def claim(self, prepared, resources):
+        from examples.benchmarks import qwen_bumblebee_generated_context as generated
+
+        with self._lock:
+            if prepared is not self._prepared or self._state != "issued":
+                raise ValueError("context approval belongs to another prepared owner or was already claimed")
+            # Burn even if the resource check vetoes this attempt.
+            self._state = "retired"
+            pinned = bool(prepared.verified_pins)
+            quote = generated.resource_quote(self.context, approved=True, pinned=pinned)
+            generated._observe_approval_quote(resources, quote, pinned=pinned, launch=True)
+            self._state = "claimed"
+            return quote
+
+    def check(self, owner, context):
+        with self._lock:
+            if self._state != "claimed" or owner is not self._prepared.composition or context is not self.context:
+                raise ValueError("context approval owner, descriptor or lifecycle differs")
+
+    def attach(self, role):
+        with self._lock:
+            if self._state != "claimed" or role not in (0, 1) or role in self._roles:
+                raise ValueError("context approval role already attached or unavailable")
+            self._roles.add(role)
+
+    def require_pair(self):
+        with self._lock:
+            if self._state != "claimed" or self._roles != {0, 1}:
+                raise ValueError("context approval requires both role owners")
+
+    def retire(self):
+        with self._lock:
+            self._state = "retired"
 
 
 def owner_envelopes(composition):

@@ -28,13 +28,46 @@ class PreparedScore:
     query_bias: np.ndarray
     query_planes: tuple
     composition: handoff.RadixKVQueryPlan
+    verified_pins: tuple = ()
 
 
 def prepare_generated(rows, gamma, keys, values, query, *, session, request, context=False):
     return _prepare(rows, gamma, (keys, values, query), session, request, context=context)
 
 
+def prepare_approved_generated(*, session, request, resources):
+    from examples.benchmarks import qwen_bumblebee_generated_context as generated
+
+    def read():
+        rows, gamma, *sources = generated.fixture()
+        return rows, gamma, sources, ()
+
+    return _prepare_approved_join(read, session=session, request=request, resources=resources, pinned=False)
+
+
+def _prepare_approved_join(read, *, session, request, resources, pinned):
+    """Price and prepare a joined reader result; no live trained caller yet."""
+    from examples.benchmarks import qwen_bumblebee_context_proof as proof
+    from examples.benchmarks import qwen_bumblebee_generated_context as generated
+
+    generated._observe_approval_quote(resources, generated.approval_launch_quote(pinned=pinned),
+                                      pinned=pinned, launch=True)
+    rows, gamma, sources, pins = read()
+    if bool(pins) != pinned:
+        raise ValueError("context approval source does not match pre-read policy")
+    resources.observe()
+    prepared = _prepare(rows, gamma, sources, session, request, pins=pins, refined_context=True)
+    approval = proof._ContextApproval(prepared)
+    resources.observe()
+    return prepared, approval
+
+
 def prepare_pinned(*, cache_root, session, request):
+    rows, gamma, sources, pins = _read_joined_source(cache_root)
+    return _prepare(rows, gamma, sources, session, request, pins=pins)
+
+
+def _read_joined_source(cache_root):
     if not cache_root.is_absolute() or ".." in cache_root.parts:
         raise ValueError("composed pinned cache must be absolute without parent traversal")
     pins = key.PUBLISHER_CONFIG_SHA256, key.PUBLISHER_SHARD_SHA256, QK_SHA256, KV_SHA256
@@ -45,11 +78,12 @@ def prepare_pinned(*, cache_root, session, request):
     if (accounting["verified_source_sha256"], accounting["verified_kv_sha256"]) != pins[2:]:
         raise ValueError("composed pinned source differs from reviewed selections")
     qw, qb, vw, vb = projections
-    return _prepare(rows, gamma, (keys, (vw, vb), (qw, qb)), session, request, pins=pins)
+    verified_pins = (*pins[:2], accounting["verified_source_sha256"], accounting["verified_kv_sha256"])
+    return rows, gamma, (keys, (vw, vb), (qw, qb)), verified_pins
 
 
-def _prepare(rows, gamma, sources, session, request, *, pins=(), context=False):
-    if context and pins:
+def _prepare(rows, gamma, sources, session, request, *, pins=(), context=False, refined_context=False):
+    if context and (pins or refined_context):
         raise ValueError("resident context is generated-only")
     if (any(type(value) is not bytes or len(value) != 32 or not any(value) for value in (session, request))
             or session == request):
@@ -67,23 +101,26 @@ def _prepare(rows, gamma, sources, session, request, *, pins=(), context=False):
         PROFILE, key.linear.MODEL, key.linear.REVISION, pins, public, key.TOKENS, key.SCHEDULE,
         rows.shape, [matrix.shape for matrix, _ in sources], "float32",
         key.WIDTH, QUERY_HEADS, key.HEADS, key.DIM, wide.RADIX, wide.RADIX_FLOOR_BITS,
+        *(["producer-box-context-v1"] if refined_context else []),
     ], separators=(",", ":")).encode()).digest()
     ids = plan, session, request
     book = wide.codebook("radix255", gamma)
     planes = tuple(tuple(map(wide._freeze_array, book.encode(row[None]))) for row in rows)
-    keys = wide._prepare_radix_kv_planes(sources[0], ids, book, planes, rotate=True)
-    values = wide._prepare_radix_kv_planes(sources[1], ids, book, planes, rotate=False)
+    keys = wide._prepare_radix_kv_planes(sources[0], ids, book, planes, rotate=True, immutable=refined_context)
+    values = wide._prepare_radix_kv_planes(sources[1], ids, book, planes, rotate=False, immutable=refined_context)
     kv, _, _, _ = key._radix_kv_schedule((keys[0], keys[-1]), (values[0], values[-1]))
     matrix, bias = sources[2]
     weights = precision._radix_weights(matrix)
+    if refined_context:
+        weights = wide._immutable_radix_weights(weights)
     query, bias_words, _ = wide.admit_radix(*ids, weights, bias, key.SCHEDULE[-1], book, heads=QUERY_HEADS)
     query.bfv_weight_planes(weights)
     join = handoff.WideQueryPlan(kv.keys, query, len(kv.keys))
-    composition = handoff.RadixKVQueryPlan(kv, join, generated_context=context)
+    composition = handoff.RadixKVQueryPlan(kv, join, generated_context=context, refined_context=refined_context)
     if context:
         composition.context_plan()
     return PreparedScore(rows, sources, keys, values, weights, wide._freeze_array(bias_words), planes[-1],
-                         composition)
+                         composition, pins)
 
 
 def _source_array(array, shape):

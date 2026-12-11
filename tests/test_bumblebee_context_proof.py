@@ -330,3 +330,23 @@ def test_refined_descriptor_cannot_substitute_for_shared_owner_context():
     # state. A caller-only substitution cannot exercise refined admission.
     with pytest.raises(ValueError, match="does not bind the resident QK/KV composition"):
         resident.handoff.NativeKeyCache(None, owner.kv.keys, composition=owner, context=refined)
+
+
+@pytest.mark.parametrize("role", ["Q", "K", "V"])
+def test_context_approval_rejects_writable_backing_even_with_readonly_flags(role):
+    rows, gamma, *sources = generated.fixture()
+    prepared = resident._prepare(rows, gamma, sources, b"s" * 32, b"r" * 32, refined_context=True)
+
+    def aliased(weights):
+        words = weights.values.copy()
+        words.flags.writeable = False
+        return replace(weights, values=words)
+
+    if role == "Q":
+        tampered = replace(prepared, query_weights=aliased(prepared.query_weights))
+    else:
+        name = {"K": "keys", "V": "values"}[role]
+        weights, *rest = getattr(prepared, name)
+        tampered = replace(prepared, **{name: (aliased(weights), *rest)})
+    with pytest.raises(ValueError, match="immutable bytes backing"):
+        proof._ContextApproval(tampered)

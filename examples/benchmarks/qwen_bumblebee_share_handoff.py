@@ -285,10 +285,11 @@ class RadixKVQueryPlan:
     kv: RadixKVPlan
     query: WideQueryPlan
     generated_context: bool = False
+    refined_context: bool = False
 
     def __post_init__(self):
         if (type(self.kv) is not RadixKVPlan or type(self.query) is not WideQueryPlan
-                or self.query.keys != self.kv.keys):
+                or self.query.keys != self.kv.keys or (self.generated_context and self.refined_context)):
             raise ValueError("radix Q and projected KV must bind the same K schedule")
 
     @property
@@ -414,7 +415,7 @@ class NativeKeyCache:
     """Generated-only role-local centered lift and shared KV append."""
 
     def __init__(self, compute, bindings, *, query=None, resident=None, projected_kv=None, composition=None,
-                 context=None):
+                 context=None, context_approval=None):
         self._bindings = tuple(bindings)
         schedule = tuple((binding.phase, binding.position) for binding in self._bindings)
         raw = bool(self._bindings) and self._bindings[0].wire_kind != _KIND
@@ -437,10 +438,20 @@ class NativeKeyCache:
                 or projected_kv.keys != self._bindings or query is not None or raw_decode):
             raise ValueError("generated projected KV commitment differs")
         exact = composition or projected_kv or query
-        if composition is not None and composition.generated_context != (context is not None):
-            raise ValueError("resident context owner does not match generated admission")
-        if context is not None and (composition is None or context != composition.context_plan()):
-            raise ValueError("generated context does not bind the resident QK/KV composition")
+        refined = composition is not None and composition.refined_context
+        if refined:
+            from examples.benchmarks.qwen_bumblebee_context_proof import _ContextApproval
+
+            if type(context_approval) is not _ContextApproval:
+                raise ValueError("resident context requires a claimed approval")
+            context_approval.check(composition, context)
+        else:
+            if context_approval is not None:
+                raise ValueError("unexpected resident context approval")
+            if composition is not None and composition.generated_context != (context is not None):
+                raise ValueError("resident context owner does not match generated admission")
+            if context is not None and (composition is None or context != composition.context_plan()):
+                raise ValueError("generated context does not bind the resident QK/KV composition")
         if (radix and (exact is None or compute.truncation_method != "exact"
                         or compute.preprocessing.exact_admission is None
                         or compute.preprocessing.exact_admission.slots != (
@@ -460,6 +471,8 @@ class NativeKeyCache:
         if composition is not None:
             scale_fingerprint = (composition.scale_fingerprint() if context is None
                                  else composition.context_fingerprint(context))
+            if refined:
+                scale_fingerprint = context_approval.fingerprint
             admission = compute.preprocessing.exact_admission
             if (commitment.schedule_digest != admission.schedule_digest
                     or commitment.graph_fingerprint != admission.graph_digest):
@@ -483,6 +496,7 @@ class NativeKeyCache:
         self._query = composition or query
         self._composition = composition
         self._context = context
+        self._context_approval = context_approval
         self._query_spent = False
         self._projected_kv = projected_kv
         self._pending_key = None
@@ -497,6 +511,8 @@ class NativeKeyCache:
                 raise ValueError("wide decode resident prefix differs")
             for tensor in self._cache.tensors():
                 tensor.values.flags.writeable = False
+        if refined:
+            context_approval.attach(compute.runtime.party)
 
     async def append(self, binding, frame, value, take_endpoint, *, client_bias=None, limb=None, digits=None):
         """Take one native endpoint per lane; the dealer receives no residue."""
@@ -609,6 +625,8 @@ class NativeKeyCache:
 
     async def consume_kv_reply(self, phase, position, residues, product, take_endpoint, *, client_bias=None):
         """Owned BFV sink after role-local masked reply validation."""
+        if self._context_approval is not None:
+            self._context_approval.require_pair()
         plan = self._projected_kv
         if plan is None:
             raise ValueError("generated projected KV owner unavailable")
@@ -685,6 +703,8 @@ class NativeKeyCache:
 
     async def consume_query(self, binding, role, residues, take_endpoint, *, client_bias=None, digits=None):
         """Lift a complete local BFV Q cohort and score against its committed K."""
+        if self._context_approval is not None:
+            self._context_approval.require_pair()
         if self._busy or self._retired:
             raise ValueError("generated Q owner unavailable")
         self._busy = True
