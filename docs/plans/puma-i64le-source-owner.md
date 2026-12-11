@@ -258,6 +258,111 @@ A writer-free raw-reader redesign cannot claim that write savings pays
 for runtime F32 conversion, certification and repeated role/epoch reads;
 it has no equivalent priced consumer in current PUMA.
 
+## Physical EOF and verified lending design
+
+**Ingress seam.** `source_entry.rs::CollectedReplay::adopt_scanner_receipt`
+checks the original root/directory, calls `PublicSourceImport::check_scanner_receipt`
+for the importer cursor and ordered manifest, and independently verifies
+the raw backing before adopting encoded backing. Keep all those checks,
+including inline gamma equality and exact raw SHA. `PublicSourceImport::finish`
+currently refuses the test-only typed owner; ordinary `PublicSource::check_files`
+only checks cached digest and size. The new private typed EOF must consume
+the pending owner *before* compact admission can attach public custody:
+`SourceRequestImport::finish` → `sdk.rs::finish_compact` →
+`compile_compact_storage` / compact sealed attachment. Keep the existing
+role, epoch, source-instance and request-commitment checks; never synthesize
+a `PublicFile` or expose an `Arc<PublicByteFile>` as an alternate read path.
+
+**Consumer seam.** Carry a private coefficient owner through compact sealed
+storage and prefer one bounded reader adapter at the existing `PublicSource`
+consumer edges, with legacy dispatch unchanged:
+
+| Edge | Coverage and failure requirements |
+| --- | --- |
+| `runtime.rs::word` | File-backed public gather reads one eight-byte word. Authenticate its containing frame, then decode that subrange; check the index before multiplying by eight. Generated public values and local slices keep their own owners. |
+| `Kind::PublicProduct` → `public_source::multiply_components` → `streamed_matrix::multiply` | Full scan, currently in 64 KiB buffers; feed checked 32 KiB spans in source order, with unchanged coefficient index, orientation, and both replicated components. A read failure retires/clears the whole partial product before `store_local`. |
+| `Active::Lookup` → `BulkLookup::finish_step` → `accumulate_rows` | After a selector tile completes, borrow only its public row range. Authenticate full intersecting frames and use only the requested bytes. Ranges can straddle a frame; preserve accumulated ring64 values until complete or retire the entire lookup output on refusal. |
+| Trie constructor / `TrieLookup::finish_inner` → `Step::Stream` → `accumulate_rows` | Retain source-owner/digest/extent validation each step. Range derives from the public stream cursor, not private selector values. Tied lookup/readout share backing only where the sealed graph proves the same tensor; they do not inherit an earlier verification. |
+
+**Publication transaction.** One non-cloneable receipt per ordered tensor.
+The scanner's sealed private table binds exact ordered `(offset, len, SHA)`
+entries to that tensor, receipt identity and exact backing, with no
+caller-supplied table or handle. Require exact file size from the descriptor
+before and after scanning (including no trailing bytes), exact reads of all
+`[0, 32768), …, [last, extent)` spans, checked cursor advances, valid
+last-frame length (no padding), and independent full-tensor SHA on physical
+bytes. Compare the sealed manifest graph/digest/geometry and require the
+last tensor, zero offset and no pending writers/norm state before publishing
+anything. An implementation can check only the full SHA at EOF if scanner
+table creation/binding is trusted; the generated control also checks each
+entry at EOF. EOF coverage on a mutable file proves only what each read
+observed. If the required contract is that the **whole backing is still
+verified at the instant of publication**, enforce write exclusion over the
+complete EOF and commit interval; repeated `stat` and pread cannot do this.
+
+**Use and lifetime.** Lend an immutable slice via a lexical callback with
+no escapable buffer reference or file descriptor. Scratch has one writer
+before authentication and no writable alias during use. Role/epoch/reader
+authorization is distinct from content authentication. Re-read and recheck
+every touched frame after its loan ends; reuse only within that same loan.
+A mutable file can change after pread without changing the lent bytes, but
+the next intersecting read must reject corruption before decoding that
+frame. Wrong owner/ordinal/extent, short read, I/O failure, digest mismatch,
+late consumer refusal and cancellation retire the pending or active owner,
+invalidate remaining loans, and discard partial private results before
+publication; no retries, refunds or legacy fallback. Backing, table and
+scratch charges outlive their last borrower, including workers and tied
+uses; do not revoke a live borrow by dropping its funding.
+
+**Conservative budget decision.** For the disk-backed transaction, the
+current comparable EOF debit already requires `253,478,432,768` (one
+read/full SHA per encoded tensor, using the receipt fixture profile).
+The span composition requires at least `937,236,587,838` before encoded
+EOF; together they require **1,190,715,020,606** against **981,237,601,855**
+after conditional constructor repricing. This prices a smaller prefix
+than the full lender, so refusing it is conservative before any allocation.
+For a full quote, in addition to the lifecycle table above, compose:
+
+1. **Issue**: one extra frame digest per encoded frame while bytes are in
+   scanner custody, including 3,952,262,144 SHA-input byte views, 120,717
+   finalizations, 3,862,944 digest bytes written/retained, table metadata,
+   allocation and worst-prefix cleanup. A separate frame SHA at physical
+   EOF, if selected, incurs a second set of hash/compare costs there.
+2. **Publish**: bind table/descriptor ownership, two extent observations
+   per tensor, full scan/hash/compare, typed manifest/reader transfer, plus
+   the unreachable-tail and retirement costs from the lifecycle table.
+3. **Reuse**: for each authorized nonempty read range `[a,b)`, count
+   `floor((b-1)/32768) - floor(a/32768) + 1` frame attempts. Sum exact
+   intersecting *physical frame lengths* across every scheduled role,
+   operation and epoch, counting repeated ranges and boundary frames
+   again. Price each frame's positional call/debit, read bytes,
+   hash update/finalization/compare, immutable borrow/slice and its release;
+   price extent checks, scratch initialization/wipe per actual lifetime,
+   checked range/cursor and cancellation controls, and failure retirement.
+   An eight-byte read can require 32,768 authenticated bytes (4,096×).
+   Reserve the failure prefix before backend/file custody and charge the
+   real runtime owner separately unless it already shares this ledger.
+   No runtime source-read schedule or qualified accounting owner exists
+   for this path, so there is no complete numeric approval quote.
+
+Keeping the exact verified buffers from EOF would remove repeated hashing
+but requires at least **3,952,262,144 resident bytes** even for one source.
+`MAX_PROGRAM_BYTES` and `MAX_ALLOCATION_BYTES` are both 67,108,864 bytes:
+the buffer floor alone exceeds either by **3,885,153,280 bytes**. The
+smallest potentially viable architecture is disk backing plus the private
+lender, write exclusion for physical EOF if required, and a qualified
+read/hash/lifecycle quote under the existing budget. Neither architecture
+is admissible on current evidence.
+
+`python3 examples/benchmarks/puma_verified_frame_lender.py` checks the
+protocol against generated odd-row and tail bytes using actual temporary
+files and positional reads. It exercises full physical EOF, exact
+Q18/ring64 parity, mutation during a loan followed by refusal on reuse,
+late corruption/truncation/trailing bytes, backing alias, signed-zero raw
+corruption, order/replay and cancellation. Python bytes model a lexical
+loan; the control does not prove Rust borrow/close behavior, write
+exclusion, a tariff, or native throughput.
+
 ## Proposed ownership seam
 
 1. **Issue:** Use the existing directory-sponsored typed byte writer for the
