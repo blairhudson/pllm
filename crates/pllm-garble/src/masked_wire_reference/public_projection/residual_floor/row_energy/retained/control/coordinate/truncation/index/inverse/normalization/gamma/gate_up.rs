@@ -31,6 +31,7 @@ fn pair_binding(
     row: Position,
     gamma: &PublicGamma<'_>,
     rows: [&[i16; WIDTH]; 2],
+    scanned: &Cell<bool>,
 ) -> Result<[u8; 32], Error> {
     if actual != expected.binding || row_key(row) != row_key(expected.row) {
         return Err(Error::Context);
@@ -46,6 +47,7 @@ fn pair_binding(
         .chain_update(b"pllm.sigma.generated.post-norm-pair.v1\0q12*q12->q24|gate,up\0")
         .chain_update(row_key(row))
         .chain_update(actual);
+    scanned.set(true);
     for coefficients in rows {
         let mut l1 = 0u128;
         for &code in coefficients {
@@ -165,6 +167,7 @@ impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {
         gamma: &PublicGamma<'_>,
         next: GammaPosition,
         rows: [&[i16; WIDTH]; 2],
+        scanned: &Cell<bool>,
         retired: &Cell<Option<bool>>,
     ) -> Result<Zeroizing<[u64; 2]>, Error> {
         let prev = &self.0.predecessor.0;
@@ -181,11 +184,11 @@ impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {
             next,
             self.0._masks.iter().map(|tile| tile.values().len()),
         )?;
-        let binding = pair_binding(self.0.binding, expected, row.position, gamma, rows)?;
         let lease =
             PairPermit::<arithmetic::OutputMasks<'_>, AcceptedNormalization<'_, Link>>::reserve(
                 row._lease.budget,
             )?;
+        let binding = pair_binding(self.0.binding, expected, row.position, gamma, rows, scanned)?;
         let native_tile_charge = (0..TILES).try_fold(0, |bytes, tile| {
             let quote =
                 arithmetic::resources(profile(tile_lanes(tile))).map_err(arithmetic_error)?;
@@ -239,8 +242,9 @@ impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {
                 link.read_control(record, deadline)
             })?;
         }
-        // This existing material transport carries only a test marker after
-        // both receipts. No role gets an oracle on partial completion.
+        // No marker before both staged receipts. These test-only sends are
+        // sequential: a failed second send cannot retract the first marker.
+        // The dealer returns no masks unless both sends succeed.
         for link in links {
             live(deadline)?;
             link.send_material(&TERMINAL, deadline)?;
@@ -260,6 +264,7 @@ impl<'b, Link: ControlLink> PendingGamma<'b, Link> {
         role: u8,
         peer: &mut Peer,
         mut exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+        scanned: &Cell<bool>,
         retired: &Cell<Option<bool>>,
     ) -> Result<Zeroizing<[u64; 2]>, Error> {
         let prev = &self.predecessor;
@@ -279,11 +284,11 @@ impl<'b, Link: ControlLink> PendingGamma<'b, Link> {
             next,
             self._outputs.iter().map(|tile| tile.values().len()),
         )?;
-        let binding = pair_binding(self.binding, expected, row.position, gamma, rows)?;
         let lease =
             PairPermit::<arithmetic::MaskedOutput<'_>, PendingNormalization<'_, Link>>::reserve(
                 row._lease.budget,
             )?;
+        let binding = pair_binding(self.binding, expected, row.position, gamma, rows, scanned)?;
         let PendingGamma {
             _outputs: tiles,
             predecessor,

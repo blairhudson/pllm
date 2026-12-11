@@ -730,6 +730,22 @@ Two linear images of one gamma mask are not independent roots.
   arrives there is still no bilateral pair owner or successor issuance.
   Observe original destruction before refund on success and late failure.
 
-This is a reviewable interface proposal. The fixture names above are
-planned selectors. The original arithmetic fixture exists but does not
-exercise the control contract.
+**Generated terminal fixture boundary.** The two pair selectors above
+exercise test-only control; no successor material or production publication
+path is attached. `generated_post_norm_pair_permit_reserves_before_scan`
+leaves 3,583 bytes free after gamma on each principal and requires resource
+refusal before the first coefficient scan or pair record. The 3,584-byte
+charge covers the borrowed static rows once per principal, including binding.
+
+Loss of the second pair-STAGED receipt withholds both terminal markers and
+both evaluator oracle files. A separate
+`generated_post_norm_pair_permit_second_terminal_send_loss` fixture injects
+failure before writing the second marker, after both receipts. The first
+evaluator can write a temporary oracle containing two common masked words;
+the second writes nothing and the dealer returns an error without masks.
+Only the successful fixture branch combines words and masks, so no
+reconstructed result is published by this harness on that fault. The
+markers are sequential and provide no atomic cross-socket publication.
+A future successor must keep endpoint results private and place any
+externally visible success behind one publication owner that checks
+bilateral completion.

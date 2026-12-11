@@ -357,6 +357,7 @@ struct Link {
     lose_receipt: Option<&'static [u8; 8]>,
     replay_row: Option<ControlFrame>,
     replay_pair_ready: Option<ControlFrame>,
+    lose_pair_terminal: bool,
 }
 
 #[derive(Default)]
@@ -381,6 +382,7 @@ impl Link {
             lose_receipt: None,
             replay_row: None,
             replay_pair_ready: None,
+            lose_pair_terminal: false,
         }
     }
 }
@@ -458,6 +460,9 @@ impl ControlLink for Link {
     fn send_material(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), Error> {
         if bytes == [10] {
             assert_eq!(self.trace.pair_staged.get(), 0b11);
+            if self.lose_pair_terminal {
+                return Err(Error::Context);
+            }
         }
         write(&mut self.socket, bytes, deadline)?;
         self.trace

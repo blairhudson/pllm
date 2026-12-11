@@ -31,6 +31,8 @@ const PAIR_ROLE: &str = "post-norm-pair-role";
 const PAIR_REISSUE: &str = "post-norm-pair-reissue";
 const PAIR_REPLAY: &str = "post-norm-pair-replay";
 const PAIR_LATE: &str = "post-norm-pair-late";
+const PAIR_SHORT: &str = "post-norm-pair-short";
+const PAIR_TERMINAL_LOSS: &str = "post-norm-pair-terminal-loss";
 const TERMINAL: u8 = 9;
 const GATE: [i64; 2] = [Q24, 0];
 const UP: [i64; 2] = [Q24, Q24 / 2];
@@ -225,6 +227,16 @@ fn generated_post_norm_pair_permit_refuses_before_issue() {
     }
 }
 
+#[test]
+fn generated_post_norm_pair_permit_reserves_before_scan() {
+    run_pair(PAIR_SHORT, None);
+}
+
+#[test]
+fn generated_post_norm_pair_permit_second_terminal_send_loss() {
+    run_pair(PAIR_TERMINAL_LOSS, None);
+}
+
 fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
     let weights = weights();
     let projection = TiledProjection::new(2, WIDTH, &weights, 1, 1).unwrap();
@@ -240,6 +252,7 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
     let links = [(d0, 0), (d1, 1)].map(|(socket, role)| Link {
         trace: trace.clone(),
         replay_pair_ready: if role == 1 { stale } else { None },
+        lose_pair_terminal: role == 1 && case == PAIR_TERMINAL_LOSS,
         ..Link::new(socket, role)
     });
     let deadline = deadline();
@@ -267,15 +280,20 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
     assert_eq!(trace.gamma_receipts.get(), 0b11);
     assert!(paths.iter().all(|path| !path.exists()));
     let material_before = trace.sent_material.get();
+    let short = (case == PAIR_SHORT).then(|| fill_pair_budget(&budget));
+    let scanned = Cell::new(false);
     let retired = Cell::new(None);
-    let result = rmsnorm::issue_pair(gamma, schedule.into(), reissued, &retired);
-    if matches!(case, PAIR | PAIR_LATE) {
+    let result = rmsnorm::issue_pair(gamma, schedule.into(), reissued, &scanned, &retired);
+    drop(short);
+    assert_eq!(scanned.get(), case != PAIR_SHORT, "{case}: dealer scan");
+    if matches!(case, PAIR | PAIR_LATE | PAIR_TERMINAL_LOSS) {
         assert_eq!(retired.get(), Some(true), "{case}: dealer retirement");
     }
     let (ready, grants, staged) = match case {
-        PAIR => (0b11, 0b11, 0b11),
+        PAIR | PAIR_TERMINAL_LOSS => (0b11, 0b11, 0b11),
         PAIR_LATE => (0b11, 0b11, 0b01),
         PAIR_REPLAY => (0b11, 0, 0),
+        PAIR_SHORT => (0, 0, 0),
         _ => (0b01, 0, 0),
     };
     assert_eq!(trace.pair_ready.get(), ready, "{case}");
@@ -283,7 +301,11 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
     assert_eq!(trace.pair_staged.get(), staged, "{case}");
     assert_eq!(
         trace.sent_material.get() - material_before,
-        if case == PAIR { 2 } else { 0 }
+        match case {
+            PAIR => 2,
+            PAIR_TERMINAL_LOSS => 1,
+            _ => 0,
+        }
     );
     for worker in &mut workers {
         worker.reap(deadline, case);
@@ -299,12 +321,29 @@ fn run_pair(case: &str, stale: Option<ControlFrame>) -> Option<ControlFrame> {
         });
         assert_eq!(q24, [-30_688, -214_816]);
         assert_eq!(q24.map(|dot| dot.div_euclid(Q12)), [-8, -53]);
+    } else if case == PAIR_TERMINAL_LOSS {
+        // Role 0 can emit its common masked words, but role 1 emits nothing
+        // and the dealer error withholds the masks needed to publish a result.
+        assert!(matches!(result, Err(Error::Context)));
+        assert_eq!(fs::metadata(&paths[0]).unwrap().len(), 16);
+        assert!(!paths[1].exists());
     } else {
-        assert!(matches!(result, Err(Error::Context)), "{case}");
+        if case == PAIR_SHORT {
+            assert!(matches!(result, Err(Error::Resource)));
+        } else {
+            assert!(matches!(result, Err(Error::Context)), "{case}");
+        }
         assert!(paths.iter().all(|path| !path.exists()), "{case}");
     }
     assert_eq!(budget.used_bytes(), 0, "{case}: dealer retained a charge");
     trace.right_pair_ready.get()
+}
+
+fn fill_pair_budget(budget: &arithmetic::Budget) -> crate::shared_allocation::Lease<'_> {
+    // Allow gamma to finish, then leave fewer bytes than the packed rows alone.
+    budget
+        .reserve(MEMORY - budget.used_bytes() - 3_583)
+        .unwrap()
 }
 
 fn write_oracle<'a>(words: impl IntoIterator<Item = &'a u64>) {
