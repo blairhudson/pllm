@@ -1,5 +1,4 @@
-//! Generated precondition only. The down bound comes from the native schedule;
-//! this fixture does not produce a protected down row.
+//! Generated precondition. The down bound comes from the native schedule.
 use super::*;
 use crate::masked_wire_reference::typed::{
     public_projection_residual::generated_tiled_o_digest, rmsnorm_range_inputs::range_input,
@@ -25,7 +24,7 @@ pub(super) struct RangePin {
     pub gate_up: [u64; 2],
 }
 
-fn ordered_codes(words: &[u64], bits: u8) -> Result<[u8; 32], Error> {
+pub(super) fn ordered_codes(words: &[u64], bits: u8) -> Result<[u8; 32], Error> {
     let mut hash = Sha256::new();
     for &word in words {
         if word > mask(bits) {
@@ -184,6 +183,10 @@ pub(super) fn admit_retaining<'w, 'b, C: AllocationContext>(
     inputs: Inputs<C>,
     budgets: [&'b arithmetic::Budget; 3],
     second: Position,
+    down_inputs: Option<(
+        [pllm_core::edge_contract::EdgeDescriptor; 2],
+        &[DealerMaskFor<C, Ring>; 2],
+    )>,
 ) -> Result<
     (
         retention::Pending<'b, C>,
@@ -191,7 +194,10 @@ pub(super) fn admit_retaining<'w, 'b, C: AllocationContext>(
     ),
     Error,
 > {
-    let schedule = retention::Schedule::check(position, second, expected)?;
+    let mut schedule = retention::Schedule::check(position, second, expected)?;
+    if let Some((edges, masks)) = down_inputs {
+        schedule.bind_down(dealer, second, pin, edges, masks, budgets[0])?;
+    }
     let (request, roles) = admit_inner(
         dealer,
         position,
@@ -218,7 +224,7 @@ fn admit_inner<'w, 'b, C: AllocationContext>(
     down: &[u64],
     inputs: Inputs<C>,
     budgets: [&'b arithmetic::Budget; 3],
-    schedule: Option<&retention::Schedule>,
+    schedule: Option<&retention::Schedule<'b>>,
 ) -> Result<
     (
         LocalTiledNormRequest<'b, C>,

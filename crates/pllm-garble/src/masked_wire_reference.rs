@@ -714,6 +714,18 @@ pub fn issue_reference_with_material(
     layout: Layout,
     material: MaterialEncoding,
 ) -> Result<(Client, [Party; 2]), Error> {
+    issue_reference_inner(context, lanes, layout, material, |_| {
+        Ok([random(N)?, random(N)?])
+    })
+}
+
+fn issue_reference_inner(
+    context: Context,
+    lanes: usize,
+    layout: Layout,
+    material: MaterialEncoding,
+    mut input_masks: impl FnMut(usize) -> Result<[u64; 2], Error>,
+) -> Result<(Client, [Party; 2]), Error> {
     let resource = resources_with_layout(lanes, layout)?;
     context
         .first_tensor_index
@@ -735,10 +747,11 @@ pub fn issue_reference_with_material(
     let mut inputs = Zeroizing::new(Vec::with_capacity(lanes));
     let mut outputs = Zeroizing::new(Vec::with_capacity(lanes));
     let mut parties = [Vec::with_capacity(lanes), Vec::with_capacity(lanes)];
-    for _ in 0..lanes {
+    for lane in 0..lanes {
+        let [gate_mask, up_mask] = input_masks(lane)?;
         let r = Zeroizing::new([
-            random(N)?,
-            random(N)?,
+            gate_mask,
+            up_mask,
             random(N)?,
             random(N)?,
             random(Y)?,

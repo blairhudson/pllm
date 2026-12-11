@@ -449,12 +449,38 @@ its Q24 backing has been zeroized and freed, immediately before and after the
 row refunds. The original charge is 7,168 bytes per role; the dealer's attempt
 charge remains live until those refunds finish.
 
-Run this exact generated selector from the retention-fix commit in a separate
-native slot; it is outside the frozen `cd41802d` packet:
+Queued for a separate native slot at `29366f756214e05d43ff134707929f00eb8471bf`;
+this exact selector is outside the frozen `cd41802d` packet:
 
 ```sh
 RUST_MIN_STACK=8388608 cargo +1.85.1 test --locked --offline -j1 \
   -p pllm-garble --lib \
   masked_wire_reference::public_projection::residual_floor::row_energy::retained::owned::tiled::tests::generated_q24_retention_borrows_then_moves_original_owners \
+  -- --exact --test-threads=1
+```
+
+The follow-up generated down join pins the two exact typed Q24 gate/up input
+owners before O+skip issuance. Their ordered bindings cover source, plan,
+session, producer, row, interval and issuance namespace. The native generated
+producer consumes those owners, runs the existing floor-to-Q12, SiLU/up
+product and Q12-weight down projection, and requires both role completions
+before adding the down Q24 row to the original unfloored O+skip backing. The
+test uses one gate/up lane and 896 outputs; changing producer, source, row,
+issuance or coefficient order, or dropping the last valid peer frame, burns
+the continuation. The expected lane is `-8074` Q24 (`-2` after floor);
+flooring the residual early instead yields `-8193` (`-3`).
+
+This is generated-only and local: gate/up inputs come from typed fixture
+roots, the adapter uses the existing 40-bit native ring after checking the
+typed input bounds, and the accounting is a fixture allocation estimate. It
+does not establish an upstream trained gate/up producer, remote custody of
+the down row, second-norm completion, or activation. Queue its own checkpoint-free
+selector for native validation of this change, separately from both frozen
+packets:
+
+```sh
+RUST_MIN_STACK=8388608 cargo +1.85.1 test --locked --offline -j1 \
+  -p pllm-garble --lib \
+  masked_wire_reference::public_projection::residual_floor::row_energy::retained::owned::tiled::tests::generated_typed_down_joins_original_q24_and_burns_on_refusal \
   -- --exact --test-threads=1
 ```

@@ -79,6 +79,8 @@ mod linear_activation;
 mod material;
 pub mod public_projection_residual;
 #[cfg(test)]
+pub(super) mod rmsnorm_down;
+#[cfg(test)]
 pub(super) mod rmsnorm_range_inputs;
 mod region;
 mod role_coordination;

@@ -1,12 +1,22 @@
 //! Generated fixture only. The first floor borrows from a single owning
 //! request; no independently usable Q24 or first-norm handle is issued.
 use super::*;
+use crate::masked_wire_reference::typed::{rmsnorm_down, DealerMaskFor, LocalDealerFor, Ring};
+use pllm_core::edge_contract::EdgeDescriptor;
 
-pub(super) struct Schedule {
+pub(super) struct Schedule<'b> {
     pub(super) commitment: [u8; 32],
+    down: Option<Down<'b>>,
 }
 
-impl Schedule {
+struct Down<'b> {
+    second: Position,
+    range: range_gate::RangePin,
+    inputs: rmsnorm_down::Pin,
+    _lease: Lease<'b>,
+}
+
+impl<'b> Schedule<'b> {
     pub(super) fn check(
         first: Position,
         second: Position,
@@ -28,13 +38,50 @@ impl Schedule {
             range_binding,
             Sha256::digest(b"pllm.sigma.generated-retained-o-skip/second-add-operand-1").into(),
         );
-        Ok(Self { commitment })
+        Ok(Self {
+            commitment,
+            down: None,
+        })
+    }
+
+    pub(super) fn bind_down<C: AllocationContext>(
+        &mut self,
+        dealer: &LocalDealerFor<C>,
+        second: Position,
+        range: range_gate::RangePin,
+        edges: [EdgeDescriptor; 2],
+        masks: &[DealerMaskFor<C, Ring>; 2],
+        budget: &'b arithmetic::Budget,
+    ) -> Result<(), Error> {
+        if range.down_inputs != 1 {
+            return Err(Error::Domain);
+        }
+        let lease = budget
+            .reserve(size_of::<Down<'_>>())
+            .map_err(arithmetic_error)?;
+        let inputs = rmsnorm_down::Pin::capture(
+            dealer,
+            edges,
+            masks,
+            range.down_predecessor,
+            second.first_tensor_index,
+            range.gate_up,
+        )
+        .map_err(arithmetic_error)?;
+        self.commitment = edge_binding(second, self.commitment, inputs.commitment());
+        self.down = Some(Down {
+            second,
+            range,
+            inputs,
+            _lease: lease,
+        });
+        Ok(())
     }
 }
 
 pub(super) struct Pending<'b, C: AllocationContext> {
     pub(super) request: LocalTiledNormRequest<'b, C>,
-    pub(super) schedule: Schedule,
+    pub(super) schedule: Schedule<'b>,
 }
 
 impl<'b, C: AllocationContext> Pending<'b, C> {
@@ -83,6 +130,7 @@ impl<'b, C: AllocationContext> Pending<'b, C> {
             original,
             addresses,
             identity,
+            down: self.schedule.down,
         })))
     }
 }
@@ -104,6 +152,7 @@ pub(super) struct ReadyRequest<'b> {
     original: OriginalQ24<'b>,
     pub(super) addresses: [usize; 3],
     identity: [u8; 32],
+    down: Option<Down<'b>>,
 }
 
 impl ReadyRequest<'_> {
@@ -157,15 +206,57 @@ pub(super) fn observe_refund(drop_request: impl FnOnce()) -> [[usize; 3]; 2] {
 }
 
 impl<'b> CompletedRequest<'b> {
+    pub(super) fn join_down<C: AllocationContext>(
+        &mut self,
+        dealer: &LocalDealerFor<C>,
+        inputs: rmsnorm_down::Inputs<C>,
+        weights: &[u64; WIDTH],
+        fail_last_receipt: bool,
+    ) -> Result<rmsnorm_down::Completed<C>, Error> {
+        use super::super::super::row_sum::join_in_place;
+        let mut ready = self.0.take().ok_or(Error::Consumed)?;
+        let Down {
+            second,
+            range,
+            inputs: pin,
+            _lease,
+        } = ready.down.take().ok_or(Error::Context)?;
+        if range_gate::ordered_codes(weights, N)? != range.down_q12 {
+            return Err(Error::Context);
+        }
+        let context = Context {
+            plan: ready.identity,
+            session: second.session,
+            operation: range.down_predecessor,
+            first_tensor_index: second.first_tensor_index,
+        };
+        let mut down = pin
+            .evaluate(
+                dealer,
+                context,
+                inputs,
+                weights,
+                range.gate_up,
+                fail_last_receipt,
+            )
+            .map_err(arithmetic_error)?;
+        for (projection, (_, _, residual)) in down.rows.iter_mut().zip(ready.rows()) {
+            join_in_place(second, ready.identity, projection, residual)?;
+        }
+        Ok(down)
+    }
+
     /// Test witness only. A real continuation must receive authenticated down
     /// owners rather than a schedule and metadata from this fixture.
     pub(super) fn take_for_assertion(
         &mut self,
-        schedule: Schedule,
+        schedule: Schedule<'_>,
         predecessor: &Wire,
     ) -> Result<ReadyRequest<'b>, Error> {
         let ready = self.0.take().ok_or(Error::Consumed)?;
-        if continuation_binding(schedule.commitment, predecessor) != ready.identity {
+        if ready.down.is_some()
+            || continuation_binding(schedule.commitment, predecessor) != ready.identity
+        {
             return Err(Error::Context);
         }
         Ok(ready)

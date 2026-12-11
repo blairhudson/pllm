@@ -9,6 +9,16 @@ pub(super) fn join(
     binding: [u8; 32],
     [mut projection, residual]: [Release; 2],
 ) -> Result<(Wire, Release), Error> {
+    let wire = join_in_place(position, binding, &mut projection, &residual)?;
+    Ok((wire, projection))
+}
+
+pub(super) fn join_in_place(
+    position: Position,
+    binding: [u8; 32],
+    projection: &mut Release,
+    residual: &Release,
+) -> Result<Wire, Error> {
     if projection.masks.len() != WIDTH || residual.masks.len() != WIDTH {
         return Err(Error::Context);
     }
@@ -25,13 +35,10 @@ pub(super) fn join(
     projection.binding = binding;
     projection.nonce = nonce;
     projection.magic = RESIDUAL_OUTPUT;
-    Ok((
-        Wire {
-            binding,
-            nonce,
-            session: position.session,
-            first: position.first_tensor_index,
-        },
-        projection,
-    ))
+    Ok(Wire {
+        binding,
+        nonce,
+        session: position.session,
+        first: position.first_tensor_index,
+    })
 }

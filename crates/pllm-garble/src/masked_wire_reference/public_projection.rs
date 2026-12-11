@@ -5,6 +5,8 @@ use super::*;
 use pllm_core::streamed_matrix::{accumulate_resident, MatrixGeometry, MatrixLayout};
 
 pub mod residual_floor;
+#[cfg(test)]
+pub(super) mod sigma_down;
 
 const MAX_OUTPUTS: usize = 4096;
 const MAX_COEFFICIENTS: usize = 1 << 23;
@@ -357,6 +359,19 @@ impl ProjectionRow<'_, '_> {
         self.evaluating = Some(true);
         self.add(output.nonce, &projected);
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn prepare_next_masked(&mut self, client: &mut Client) -> Result<Zeroizing<Vec<u8>>, Error> {
+        if self.evaluating == Some(true) {
+            return Err(Error::Context);
+        }
+        let tile = self.tile(client.binding)?;
+        drop(client.inputs.take().ok_or(Error::Consumed)?);
+        let (release, correction) = client.prepare_public_projection(tile)?;
+        self.evaluating = Some(false);
+        self.add(release.nonce, &release.masks);
+        Ok(Zeroizing::new(correction))
     }
 
     /// Drive the next ordered tile on its already authenticated role and peer

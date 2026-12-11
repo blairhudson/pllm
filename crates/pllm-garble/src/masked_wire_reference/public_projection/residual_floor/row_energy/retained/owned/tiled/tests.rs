@@ -24,6 +24,175 @@ const RESIDUAL: [u8; 32] = [5; 32];
 const LAYOUT: MatrixLayout = MatrixLayout::OutputInput;
 type C = OwnedBudgetContext;
 
+#[test]
+fn generated_typed_down_joins_original_q24_and_burns_on_refusal() {
+    use crate::masked_wire_reference::typed::rmsnorm_down;
+
+    let first = position();
+    let second = Position {
+        operation: [71; 32],
+        consumer: [72; 32],
+        use_ordinal: first.use_ordinal + 1,
+        ..first
+    };
+    let source = Sha256::digest(b"fixture/generated-qwen2-norm").into();
+    let input_edges = |checkpoint, producer, row| {
+        let source = SourceIdentity::new(checkpoint, [7; 32], approved_implementation());
+        [producer, 16].map(|id| {
+            EdgeDescriptor::new(
+                EdgeIdentity::new(source, first.plan, [id; 32], [id + 16; 32], row),
+                Shape::new(&[1]).unwrap(),
+                Numeric::new(50, 24, Interpretation::Signed).unwrap(),
+                Representation::CommonAdditiveMasked,
+                None,
+            )
+            .unwrap()
+        })
+    };
+    let mut weights = [0; WIDTH];
+    weights[..2].copy_from_slice(&[32767, (-17i64 as u64) & mask(50)]);
+    let mut skip_words = [0; WIDTH];
+    skip_words[..2].copy_from_slice(&[3, -2]);
+    let mut down = [0; WIDTH];
+    down[1] = 1;
+    let mut o_codes = [0u8; 2 * WIDTH];
+    o_codes[..2].copy_from_slice(&32767i16.to_le_bytes());
+    o_codes[2..4].copy_from_slice(&(-17i16).to_le_bytes());
+    let mut down_codes = [0u8; 2 * WIDTH];
+    down_codes[2..4].copy_from_slice(&1i16.to_le_bytes());
+    let pin = range_gate::RangePin {
+        phase: range_gate::Phase::Decode,
+        projection: [12; 32],
+        down_predecessor: [13; 32],
+        o_q12: Sha256::digest(o_codes).into(),
+        down_q12: Sha256::digest(down_codes).into(),
+        down_inputs: 1,
+        gate_up: [1, 1],
+    };
+    let roots = |dealer: &mut OwnedLocalDealer, [gate, up]| {
+        let make = |dealer: &mut OwnedLocalDealer, edge, value: i64| {
+            dealer
+                .prepare_root(
+                    edge,
+                    BoundRange::new(i128::from(value), i128::from(value) + 1).unwrap(),
+                    pin.down_predecessor,
+                )
+                .unwrap()
+                .encode(&[value])
+                .unwrap()
+        };
+        let (gate, [g0, g1]) = make(dealer, gate, 1 << 24);
+        let (up, [u0, u1]) = make(dealer, up, -4096);
+        rmsnorm_down::Inputs {
+            masks: [gate, up],
+            values: [[g0, u0], [g1, u1]],
+        }
+    };
+    assert_eq!(
+        pllm_core::residual_silu_reference::Profile::new().evaluate(1 << 24, -4096),
+        Ok(-1),
+    );
+    let edges = input_edges(source, 15, first.first_tensor_index);
+    let typed = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let origin = typed.budget().used_bytes();
+    let budgets = budgets();
+    for fault in [
+        "none",
+        "producer",
+        "source",
+        "row",
+        "reissue",
+        "weights",
+        "last-frame",
+    ] {
+        let (mut dealer, o, skip, [s0, s1]) =
+            skip_roots(first, source, &typed, &weights, &skip_words);
+        let mut original = Some(roots(&mut dealer, edges));
+        let (context, [x0, x1]) =
+            pinned_context(&mut dealer, &typed, o.context, -7, false).unwrap();
+        let inputs = range_gate::Inputs { context, skip };
+        let (expected, _) = pin
+            .bind(first, &o, &dealer, &inputs.context, &inputs.skip)
+            .unwrap();
+        let (request, [mut left, mut right]) = range_gate::admit_retaining(
+            &mut dealer,
+            first,
+            pin,
+            expected,
+            o,
+            &weights,
+            &down,
+            inputs,
+            budgets.each_ref(),
+            second,
+            Some((edges, &original.as_ref().unwrap().masks)),
+        )
+        .unwrap();
+        left.evaluate_tiles(x0, s0, &mut || false).unwrap();
+        right.evaluate_tiles(x1, s1, &mut || false).unwrap();
+        let mut request = request.complete([left, right]).unwrap();
+        let replacement = match fault {
+            "producer" => roots(
+                &mut dealer,
+                input_edges(source, 17, first.first_tensor_index),
+            ),
+            "source" => {
+                let other_source = [91; 32];
+                let other_identity =
+                    SourceIdentity::new(other_source, [7; 32], approved_implementation());
+                let mut other =
+                    OwnedLocalDealer::new(other_identity, first.plan, first.session, &typed)
+                        .unwrap();
+                roots(
+                    &mut other,
+                    input_edges(other_source, 15, first.first_tensor_index),
+                )
+            }
+            "row" => roots(
+                &mut dealer,
+                input_edges(source, 15, first.first_tensor_index + 1),
+            ),
+            "reissue" => roots(&mut dealer, edges),
+            _ => original.take().unwrap(),
+        };
+        drop(original);
+        let mut runtime_weights = down;
+        if fault == "weights" {
+            runtime_weights.swap(0, 1);
+        }
+        let actual = request.join_down(
+            &dealer,
+            replacement,
+            &runtime_weights,
+            fault == "last-frame",
+        );
+        if fault == "none" {
+            let joined = actual.unwrap();
+            let [mask_row, left, right] = &joined.rows;
+            for row in [left, right] {
+                assert_eq!((row.binding, row.nonce), (mask_row.binding, mask_row.nonce));
+                let q24 = signed(row.masks[1].wrapping_sub(mask_row.masks[1]) & mask(N), N);
+                assert_eq!(q24, -8074);
+                assert_eq!(q24 >> SHIFT, -2);
+                assert_eq!((((-8073i64 >> SHIFT) << SHIFT) - 1) >> SHIFT, -3);
+            }
+        } else {
+            assert!(matches!(actual, Err(Error::Context)), "{fault}");
+        }
+        let retry = roots(&mut dealer, edges);
+        assert!(matches!(
+            request.join_down(&dealer, retry, &down, false),
+            Err(Error::Consumed)
+        ));
+        assert!(
+            budgets.iter().all(|budget| budget.used_bytes() == 0),
+            "{fault}"
+        );
+        drop(dealer);
+        assert_eq!(typed.budget().used_bytes(), origin, "{fault}");
+    }
+}
+
 fn producer<'w>(
     position: Position,
     budget: &OwnedBudget,
@@ -466,6 +635,7 @@ fn generated_q24_retention_borrows_then_moves_original_owners() {
                 inputs,
                 budgets.each_ref(),
                 second,
+                None,
             )
             .unwrap();
             evaluate(&mut roles);
