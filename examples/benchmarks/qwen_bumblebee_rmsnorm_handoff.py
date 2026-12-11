@@ -78,12 +78,19 @@ def _freeze_fixture(inputs, gamma, sources):
     return raw, gamma, ((kw, kb), (vw, vb), (qw, qb))
 
 
-def _fixture_pins(raw, gamma, sources, epsilon):
+def _fixture_pins(raw, gamma, sources, epsilon, *, q18_fields=None):
     book = _wide.codebook("radix255", gamma)
     gamma_pin = _array_digest(gamma, "<f4", (_key.WIDTH,))
     fixture = _digest("fixture", [_array_digest(raw, "<f4", raw.shape), gamma_pin,
                                   tuple(tuple(_array_digest(a, "<f4", a.shape) for a in projection)
                                         for projection in sources)])
+    if q18_fields is not None:
+        if epsilon is not None:
+            raise ValueError("generated Q18 refuses binary32 epsilon descriptor")
+        contract = _digest("q18-contract", [
+            screen._q18_pin(q18_fields), gamma_pin, _key.SCHEDULE, _wide.RADIX_FLOOR_BITS,
+        ])
+        return fixture, gamma_pin, contract
     slack = Fraction(_wide.DOMAIN_SLACK)
     contract = _digest("contract", [
         "generated-layer0-input-rmsnorm", screen.NORMALIZATION, (epsilon.numerator, epsilon.denominator),
@@ -141,15 +148,19 @@ class _DryHandoff:
         raise TypeError("dry RMSNorm issuers cannot be copied or serialized")
 
     def __init__(self, inputs, gamma, sources, *, pins, roles, session, request, epsilon=screen.EPSILON,
-                 _generated_emission=None):
-        if (type(pins) is not _Pins or type(epsilon) is not Fraction or epsilon != screen.EPSILON
+                 _generated_emission=None, _q18_fields=None):
+        q18 = _q18_fields is not None
+        if (type(pins) is not _Pins
+                or (not q18 and (type(epsilon) is not Fraction or epsilon != screen.EPSILON))
+                or (q18 and _generated_emission is None)
                 or type(roles) is not tuple or len(roles) != 2
                 or any(type(role) is not _Role or role.owner is None or type(role.peer) is not bytes
                        or len(role.peer) != 32 or not any(role.peer) for role in roles)
                 or roles[0].owner is roles[1].owner or roles[0].peer == roles[1].peer):
             raise ValueError("invalid dry RMSNorm independent expectations")
         raw, gamma, sources = _freeze_fixture(inputs, gamma, sources)
-        if _fixture_pins(raw, gamma, sources, epsilon) != (pins.fixture, pins.gamma, pins.contract):
+        if _fixture_pins(raw, gamma, sources, epsilon, q18_fields=_q18_fields) != (
+                pins.fixture, pins.gamma, pins.contract):
             raise ValueError("dry RMSNorm fixture, gamma or numeric contract differs")
         if _generated_emission is None:
             self._screen = screen._GeneratedScreen(raw, gamma, sources, session=session, request=request, epsilon=epsilon)
@@ -157,6 +168,7 @@ class _DryHandoff:
             normalized, planes = _generated_emission
             self._screen = screen._GeneratedScreen._from_emission(
                 raw, gamma, sources, session, request, epsilon, normalized, planes,
+                q18_fields=_q18_fields,
             )
         self.prepared = self._screen._prepared
         if _execution_pin(self.prepared) != pins.execution:

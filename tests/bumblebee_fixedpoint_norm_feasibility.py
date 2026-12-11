@@ -1,12 +1,13 @@
 """Pure generated bound for the existing shared_norm signed-floor schedule."""
 
 from fractions import Fraction as F
+from dataclasses import replace
 import json
 
 import numpy as np
 
 from bumblebee_rmsnorm_handoff_controls import handoff
-from bumblebee_rmsnorm_projection_controls import KEY, REQUEST, SESSION, _refuse
+from bumblebee_rmsnorm_projection_controls import KEY, REQUEST, SESSION, _candidates, _refuse, _roles
 from bumblebee_rmsnorm_screen_controls import _summarize
 
 
@@ -174,21 +175,24 @@ def main():
 
     def screen(projections):
         dry = handoff.screen._GeneratedScreen._from_emission(
-            raw, gamma, projections, SESSION, REQUEST, handoff.screen.EPSILON, normalized, tuple(planes),
+            raw, gamma, projections, SESSION, REQUEST, None, normalized, tuple(planes),
+            q18_fields=handoff.screen._Q18_FIELDS,
         )
         report = dry.run(dry._prepared)
-        return report, _summarize(dry, report)
+        return dry, report, _summarize(dry, report)
 
-    admitted, admitted_witness = screen(sources)
+    descriptor, admitted, admitted_witness = screen(sources)
     assert admitted["logit_range_pass"] and admitted["signed_gap_pass"] and admitted["weighted_range_pass"]
     aligned = (sources[0], sources[1], (sources[2][0] * np.float32(2048), sources[2][1]))
-    rejected, rejected_witness = screen(aligned)
+    _, rejected, rejected_witness = screen(aligned)
     assert not rejected["logit_range_pass"] and rejected["signed_gap_pass"]
     assert abs(rejected_witness["witness_position4"]) > rejected["logit_score_limit_inclusive"]
     exact_v_boundary = handoff.screen.box.range_oracle(((0,),), 1, ((1 << 41,),))
     assert not exact_v_boundary["weighted_range_pass"]
     zero_stat, zero_output = norm((0,) * D, (S,) * D)
     assert zero_stat == E and zero_stat < NARROW_MIN and not any(zero_output)
+    numeric_pin, pin_faults = check_pin(descriptor, raw, gamma, sources, normalized, tuple(planes), radius)
+    slot = ordered_slot(descriptor)
     prime = KEY.linear.MODULUS
     # Independent mod-p reduction of ring shares loses the wrap correction.
     assert ((2**64 - 1) % prime + 2 % prime) % prime != 1
@@ -205,6 +209,8 @@ def main():
         "radius_per_sqrt_width": str(radius), "normalized_relative_l2_narrow_upper": str(error),
         "radix_step": str(book.scale), "radix_max_quantization_error": str(maximum_error),
         "max_protected_operand": max_protected_operand, "old_emitted": str(F(old_inv, old_s)),
+        "numeric_pin": numeric_pin, "numeric_pin_faults": pin_faults,
+        "prospective_bfv_slot": slot,
         "score": handoff.screen.box._score_range_summary(admitted["intersected_bounds"],
                                                          admitted["logit_score_limit_inclusive"] // 4),
         "weighted_v": {k: v for k, v in admitted.items() if "weighted" in k},
@@ -219,6 +225,88 @@ def main():
         "boolean_conversion_1024_and_per_lane_half_gate_table_bytes": D * ROWS * 1024 * 32,
         "arithmetic_backend_subtotal": cost(shift),
     }, indent=2, sort_keys=True))
+
+
+def check_pin(descriptor, raw, gamma, sources, normalized, planes, radius):
+    fields = handoff.screen._Q18_FIELDS
+    numeric = dict(fields)
+    pin = handoff.screen._q18_pin(fields)
+    assert pin == "f5dfa5e95064edfb969602b36bb3ec71d2b25c051cc931bc126b0433eca6d80c"
+    assert (numeric["scale"], numeric["epsilon_word"], numeric["intercept_word"], numeric["slope_word"],
+            numeric["mean_coefficient"], numeric["radius_per_sqrt_width"]) == (
+                S, E, I, L, MEAN_COEFFICIENT, (radius.numerator, radius.denominator))
+    roles = _roles()
+    execution = handoff._execution_pin(descriptor._prepared)
+    pins = handoff._Pins(*handoff._fixture_pins(raw, gamma, sources, None, q18_fields=fields), execution)
+    old_pins = handoff._Pins(*handoff._fixture_pins(raw, gamma, sources, handoff.screen.EPSILON), execution)
+
+    def issue(*, expected=pins, epsilon=None, profile=fields, session=SESSION, request=REQUEST,
+              emitted=planes):
+        return handoff._DryHandoff(
+            raw, gamma, sources, pins=expected, roles=roles, session=session, request=request,
+            epsilon=epsilon, _generated_emission=(normalized, emitted), _q18_fields=profile,
+        )
+
+    def change(name, value):
+        return tuple((key, value if key == name else existing) for key, existing in fields)
+
+    swapped_shifts = (("square", 28), ("mean", 18), *numeric["signed_floor_shifts"][2:])
+    faults = {
+        "old_contract": _refuse("numeric contract differs", lambda: issue(expected=old_pins)),
+        "old_epsilon": _refuse("binary32 epsilon descriptor",
+                               lambda: issue(epsilon=handoff.screen.EPSILON)),
+        "wrong_epsilon_code": _refuse("numeric profile", lambda: issue(profile=change("epsilon_word", 0))),
+        "wrong_mean_coefficient": _refuse("numeric profile",
+                                          lambda: issue(profile=change("mean_coefficient", 299594))),
+        "wrong_shifts": _refuse("signed-floor shifts",
+                               lambda: issue(profile=change("signed_floor_shifts", swapped_shifts))),
+        "wrong_session": _refuse("execution planes differ", lambda: issue(session=b"x" * 32)),
+        "wrong_request": _refuse("execution planes differ", lambda: issue(request=b"x" * 32)),
+        "wrong_execution_pin": _refuse("execution planes differ",
+                                       lambda: issue(expected=replace(pins, execution="0" * 64))),
+        "wrong_plane": _refuse("ordered planes differ", lambda: issue(emitted=(*planes[:-1], planes[-1][::-1]))),
+    }
+    for failure in ("missing_second", "wrong_second_peer", "accepted"):
+        dry = issue()
+        _refuse("not issued", lambda: handoff._resident._check_issued(dry.prepared, context=True))
+        pair = _candidates(dry.claim(dry.prepared, lambda quote: bool(quote)), roles)
+        if failure == "accepted":
+            dry.bind_pair(*pair)
+        else:
+            second = None if failure == "missing_second" else (*pair[1][:2], roles[0].peer)
+            faults[failure] = _refuse("missing or wrong role grant", lambda: dry.bind_pair(pair[0], second))
+        faults[f"{failure}_replay"] = _refuse("not claimable", lambda: dry.bind_pair(*pair))
+    return pin, faults
+
+
+def ordered_slot(descriptor):
+    """Record actual coefficient-query metadata; no stand-in for HE conversion."""
+    prepared = descriptor._prepared
+    owner, products, _, steps = KEY._radix_kv_schedule(
+        (prepared.keys[0], prepared.keys[-1]), (prepared.values[0], prepared.values[-1]))
+    assert owner == prepared.composition.kv
+    product = products[0]
+    assert steps[0] == ("prefill", 0) and product.digits == (0, 0)
+    header = KEY._header("coefficient_query", *steps[0], product)
+
+    ring, lane = 1 << 64, 7
+    words = ring - 1, ring - 32639
+    wrapped = sum(words) % ring
+    signed = wrapped - ring
+    assert sum(words) >= ring and signed == -32640
+    assert round(F(signed, 256)) == rne(signed, 8) == -128
+    assert limbs(-128) == (127, -1)
+    assert sum(word % KEY.MODULUS for word in words) % KEY.MODULUS != signed % KEY.MODULUS
+    return {
+        "status": "blocked: no protected ring-to-radix BFV coefficient input adapter",
+        "ordinal": 0, "phase": steps[0][0], "position": steps[0][1],
+        "digits": product.digits, "lane_coefficient": lane,
+        "query_frame_empty_payload_bytes": len(KEY.encode_frame(header)),
+        "serialized_ciphertext_bytes": None, "protected_bridge_wire_bytes": None,
+        "paired_oracle_weight_coefficient": D - 1 - lane,
+        "ring_shares_hex": [f"{word:016x}" for word in words],
+        "test_only_expected_q18": signed, "test_only_expected_radix": [127, -1],
+    }
 
 
 if __name__ == "__main__":
