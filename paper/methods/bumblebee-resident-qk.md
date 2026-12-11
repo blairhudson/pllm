@@ -123,15 +123,66 @@ unit `S_l`, and the exact signed rounding rule. Certify that
 Fail closed if public bounds cannot establish it; do not open or clip
 scores to enter the polynomial.
 
-**Retained evidence cannot certify the trained Q20 domain.** The accepted
-JSON/JUnit and earlier trained score evidence retain source/plan digests,
-parity, and resource measurements. They do not retain producer lane bounds
-or an authenticated inequality against the exact trained score scale.
-The digests bind descriptors; they do not reveal their bound tables.
-BFV noise budgets, ring64 safety, and integer/FP64 parity do not bound
-every admitted logit. Observed private scores are not admission inputs.
+### Trained CPU-only admission: two spent refusals
 
-The smallest missing producer certificate can reuse the existing owners.
+The [original four-pin read](../../target/bumblebee-cpu-admission-packet/evidence.Iu5JHwCS/admission.log)
+(`38d27c7e`) passed pre-read admission and refused at the combined range
+check. Its log did not distinguish the softmax and signed-gap predicates.
+The [paired-RoPE-column read](../../target/bumblebee-paired-cpu-admission-packet/run.uEm43trW-result.md)
+(`026d6f6d1bcf623f81fd666f01884a43f33aad5d`, launcher SHA-256
+`b5347bacbc91840522ffe5c8cc2b23ed6651b3f49f281d61e902480192882d9f`)
+used a separate one-shot handoff (`ctx_fc77e97e3ae4`). It passed the
+4,819,638,888 B pre-read floor and refused in **2.97 s** (exit 1):
+
+| Public certificate field | Result |
+| --- | ---: |
+| Maximal query head / causal key index (zero-based) | 11 / 4 |
+| Encoded score bound `B` | 167,338,226,803,238,479 |
+| Score inverse unit `S = S_q*S_k` | 1,073,741,824 |
+| Softmax range `B <= 4*S` (4,294,967,296 codes) | false |
+| Signed gap `B < 2^62` | true |
+
+The certificate misses `4*S` by about **39 million-fold**. This is an
+upper bound over producer inputs; it gives neither an observed logit nor
+a witness that any legal input exceeds the evaluator range. There was no
+approval, exact execution quote, or accepted admission report. The
+supervisor observed worker exit, cleaned private staging, and verified no
+packet process remained. Pressure was normal before launch and after
+retirement, with swap-used unchanged at 2,143,027,200 B and Swapouts
+unchanged at 92,303,281 pages. Both handoffs are spent, neither was
+retried, and the paired run released the quiet window. Keep the existing
+quadratic profile and gate; the certificate gives no basis to retune them.
+
+### Score-unit audit
+
+In `qwen_bumblebee_wide_rope.py` the declared wide real step for each
+projection is `target_scale = input_codebook_step * dyadic_weight_envelope
+/ 2^16`. The signed floor25 divides integer codes by `2^25` and divides
+their inverse unit by the same factor: `S_q` or `S_k` is
+`target_scale.denominator >> 25`. The joined owner checks a common K
+unit across the five rows. `qwen_bumblebee_share_handoff.py` sums the 64
+lane products without a normalization shift; query head `h` uses K head
+`h//7`. The integer oracle checks the exact dot `c`, with inverse unit
+`S_q*S_k`. The trained FP64 score oracle compares `c/S` to the unnormalized
+dot of independently projected and rotated Q/K. The trained score report
+does not expose individual Q/K scales or score extrema.
+
+`shared_context.py` applies the one attention factor `1/sqrt(64)` by
+reinterpreting the same code at inverse unit `8*S = 2^33`, then floors
+right by `33-20 = 13` to enter Q20. This agrees with the independent
+context oracle, which divides the FP64 dot by 8 before exp-softmax. The
+certificate bounds the **pre-shift signed dot**; the evaluator needs
+`x in [-524288,524288]` in Q20 for `1+x+x^2/2` in real units. At
+`c = +/-4*S` both endpoints are exact. At `c = 4*S+1` the floor still
+lands on the positive endpoint, but at `c = -4*S-1` it falls one code
+outside. The symmetric `B <= 4*S` gate is correct. The strict signed
+gap checks exact-truncation arithmetic; truncation trusts the public
+bound and does not test a secret score for softmax membership.
+
+### Next discriminator
+
+Use the existing owners and upstream activation contract for a sharper
+producer-domain proof.
 For the exact authenticated trained selection, bind the publisher and both
 selection pins, score-composition digest, ordered Q/K floor owners and
 their exact scales and bounds (or a verified derivation of those bounds).
@@ -139,16 +190,59 @@ Take each lane bound as `ceil(wide_bound/2^25)`, which covers mathematical
 floor at the negative endpoint. For each query head `h` and causal key `t`
 compute `B[h,t] = sum_i Q[h,i]*K[t,h//7,i]` over 64 lanes. The current
 profile needs `max(B[h,t]) <= 4*S_q*S_k` and `max(B[h,t]) < 2^62`,
-using the same committed scale and conversion at admission. A Q20 context
-certificate would also bind the ordered V owners and establish
+using the same committed scale and conversion at admission. The paired
+column proof improves on the lane sum, but still admits independent
+radix boxes per token and adds per-pair intervals. The pinned reader
+actually stages RMSNorm (`x = gamma*u/sqrt(mean(u^2)+epsilon)`); the
+codebook checks zero-gamma lanes, the gamma-normalized norm with slack
+`1+2^-16`, and the radix code limit. For step `a`, write
+`a*z = diag(gamma)*y + e`, with `||y||_2 <= sqrt(896)*(1+2^-16)` and
+`|e_i| <= a/2` (zero on zero-gamma lanes). A proof can bound the whole
+head dot over that domain: compose the authenticated affine RoPE rows
+as a bilinear form, bound its gamma-weighted operator norm with an
+outward-certified upper bound, and include both affine biases, rounding
+errors, and the signed floor25 remainders. Intersect with the existing
+box bounds. For key index 4, Q and K use the same encoded row; the
+quadratic form can use its symmetric part. Do not assume such row
+correlation at other positions. Require the actual producer to enforce
+or prove the same activation contract; no empirical activation maxima.
+A Q20 context certificate must also bind ordered V owners and establish
 `2^21 * max_c(sum_t V[t,c]) < 2^62` before issuing context material.
 
-The checkpoint-free oracle in `ebd889b8` checks the same owner derivation
-on generated descriptors: the inclusive score endpoint passes, one code
-over refuses, and the weighted endpoint at `2^62` refuses. This validates
-the control, not a trained envelope. A producer must still attest the
-actual trained bounds for the authenticated selection; missing, mismatched,
-or over-limit certificates fail closed before context material issuance.
+Generated arithmetic discriminator: take integer inputs `z` in
+`[-4,4]^2` with `||z||_2 <= 4`, and one nonzero lane per projected head
+with `q(z)=k(z)=z_0+z_1`. The box gives `B=64`; the shared norm gives
+`B<=32` by Cauchy–Schwarz (exact enumeration gives 25). At toy `S=8`
+this rescues the range gate. Double both projection gains and the legal
+witness `z_q=z_k=(3,2)` gives `c=100`, so a sound proof must refuse.
+Then test the real Q20 boundary with `c=+/-4*S` and `c=+/- (4*S+1)`
+before any lossy shift. These are generated controls, with no trained
+range or parity claim.
+
+The smallest semantics-preserving next step is that generated-only
+RMSNorm-domain proof screen, including the legal violating witness. A
+producer proof adds no online comparisons or request-dependent disclosure,
+but it may still fail to certify the trained owner. A request-private
+alternative would check 140 signed threshold predicates over the 70
+unshifted score codes, reduce them to one secret accept bit and reveal
+only that bit if the trust contract permits it. Accepted requests keep
+the current evaluator; refusal leaks one aggregate range bit and needs
+material retirement and no context output. Price signed comparison,
+reduction, slots, rounds, and bytes separately; the current exact-floor
+path does not provide this check.
+
+Existing PUMA guarded softmax
+(`crates/pllm-core/src/puma/tensor_numeric.rs`, `softmax_recipe`) shows
+in-protocol enforcement: secret row maximum, strict shifted-tail cutoff,
+secret selection before powers, and a final mask before normalization.
+It uses a different replicated backend and numeric contract. Secret
+clamping to `[-1/2,1/2]` would also ensure a bounded polynomial input
+without exposing per-lane decisions, but changes score differences and
+weighted context. Either clipping route would require a distinct
+profile, comparison and selection costs, ring/domain proofs, and
+independent accuracy checks against unclipped FP64. Neither qualifies
+this trained composition. Trained context stays blocked pending a sound
+range proof or a separately reviewed protected enforcement contract.
 
 Then commit a five-position normalization and weighted-V schedule, with
 certified positive normalizer/reciprocal range, probability error and
