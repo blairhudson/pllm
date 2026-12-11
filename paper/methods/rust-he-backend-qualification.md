@@ -1484,6 +1484,52 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   branches as well as a priced selection circuit. These results reject
   the two constructions, not all possible range reductions.
 
+  **Checkpoint-free range-reduction decision.** Reproduce with
+  `PYTHONPATH=python:. .venv/bin/python -B -m examples.benchmarks.openfhe_post_rms_range_reduction`.
+  Two schedules were priced against the same 20-tower residual, 128 post
+  records, 195 live towers and 10-tower RMS output required for the MLP/skip:
+
+  * A broad degree-226 seed plus one Newton step has ideal inverse relative
+    bound `3.71e-8` before coefficient rounding and sampled rounded error
+    `9.02e-9`. It uses 509 records, peaks at 272 towers and consumes 15
+    levels, leaving five. No conversion is needed. The existing two-iteration
+    refresh uses a different basis and 19 keys, returns only four towers
+    and measures `3.15e-6` absolute **post-square** error on its own control.
+    It cannot be inserted as a same-context ten-tower restoration.
+  * Private range reduction needs only one degree-35 polynomial **if**
+    exact selection supplies correlated encrypted factors `s` and `sqrt(s)`,
+    with `s` in `{64,4,1/4}` and `sE` in `[1/64,5/16]`. Fold the public
+    coordinate multiplier into the first returned factor; multiply the
+    residual by the second in parallel. The CKKS portion then costs 116
+    records, 192 live towers and ten levels (20 → 10 → 2 including MLP).
+    Sampled inverse relative error with correct factors is `1.88e-8`;
+    this excludes conversion, residual error and RLWE noise. The quote
+    assumes consumable inputs, with no conversion workspace or transport.
+    It is **not admitted**: each phase needs one protected packed energy
+    export, two private threshold decisions and two correlated CKKS factor
+    returns. The present unary entry cannot ingest them. No unpriced
+    conversion or approximate off-band label counts as a pass.
+
+  `crates/pllm-core/src/puma/conversion.rs` computes private signed MSBs on
+  replicated three-party ring shares. Its compact form assumes a proven
+  signed bucket. `crates/pllm-garble/src/fusefss_backend/composition/norm.rs`
+  computes an exact private exponent/index on A50 codes under a public
+  range assumption; its Q12 table is not the CKKS inverse-error contract.
+  `crates/pllm-garble/src/shared_centered_lift.rs` binds dealer-aided
+  canonical BFV residues, not approximate CKKS slots. None authenticates
+  conversion from this CKKS phase, basis and residual or the paired return
+  under its key epoch. The current replay digest proves the same skip
+  ciphertext returns, not that third-party factors derive from that frame.
+
+  Cheapest evidence that could reopen range reduction: identify an **existing**
+  same-trust conversion contract and use generated boundary rows to bound
+  total ingress error inside the overlaps, reject crossed residuals, phases
+  and factor pairs, and price its full custody/return lifetimes in the three
+  remaining live towers and twelve remaining records, with no serial level
+  to spare. Without that contract, prefer a tighter public same-residual
+  energy enclosure that eliminates selection. Neither decision changes the
+  separate native queue.
+
   **Separate queued native packet:** generated 42-bit repeated-domain
   RMS→MLP+skip only, commit `e6c636721bfe00cd22c64babf3b1668c2b73f964`,
   tree `9b32f41526578e3ce039494c924d5f6f830d81a7`, command and artifact
