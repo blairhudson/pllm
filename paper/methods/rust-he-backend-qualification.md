@@ -1549,8 +1549,8 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   The refusing predicate and its measurements were not logged. No trained
   controller, checkpoint access, evaluator, role lease, scratch directory or
   report followed; the slot was released without retry.
-  Diagnostic revision for review: `cf1617d2e1a12ba91690ddc9b9609dc0f3d0b856`
-  (tree `e85b1e482f5510c978d982aac8597266edd671a1`, based on `1cc6be7d`).
+  Diagnostic revision for review: `76355df88fdd13097bb1d854f1358b057f56fe2b`
+  (tree `250a559feb3fbe66da6bfa1ec038c25cbfca8909`, based on `1cc6be7d`).
   Freeze its benchmark and `python/pllm` imports, plus
   the offline interpreter and its installed Python packages. The controller
   imports from the checkout; the evaluator uses `python -I` and loads the
@@ -1605,8 +1605,8 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   ROOT=/Users/blairhudson/workspace/pllm
   PYTHON="$ROOT/.venv/bin/python"
   SITE="$ROOT/.venv/lib/python3.13/site-packages"
-  cd "$ROOT/target/qwen-resource-runs/nexus-diagnostics"
-  test "$(git rev-parse HEAD)" = cf1617d2e1a12ba91690ddc9b9609dc0f3d0b856
+  cd "$ROOT/target/qwen-resource-runs/nexus-short-circuit"
+  test "$(git rev-parse HEAD)" = 76355df88fdd13097bb1d854f1358b057f56fe2b
   test -z "$(git status --porcelain --untracked-files=all)"
   test "$(shasum -a 256 "$PYTHON" | cut -d' ' -f1)" = 7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d
   export PYTHONPATH="$PWD/python" PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
@@ -1618,7 +1618,7 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   "$PYTHON" -I -B -X pycache_prefix=/dev/null -c "$role_check" evaluator "$SITE"
   "$PYTHON" -B -X pycache_prefix=/dev/null -m examples.benchmarks.nexus_seal_preflight
   SNAPSHOT="$HOME/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775"
-  NEW_REPORT="$ROOT/target/qwen-resource-runs/nexus-seal-cf1617d2.json"
+  NEW_REPORT="$ROOT/target/qwen-resource-runs/nexus-seal-76355df8.json"
   /usr/bin/time -l "$PYTHON" -B -X pycache_prefix=/dev/null -u -m examples.benchmarks.qwen_thor_diagonal_attention \
      --nexus-softmax --checkpoint "$SNAPSHOT" --output "$NEW_REPORT"
   )
