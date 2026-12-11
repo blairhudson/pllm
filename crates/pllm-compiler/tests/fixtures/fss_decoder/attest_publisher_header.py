@@ -11,6 +11,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from pllm._cli.benchmark_output import staged_output
 from pllm.configuration import Model
 from pllm.deployment.resources import (
     reserve_cleanup_slot, reserve_incremental_disk, reserve_incremental_memory,
@@ -59,7 +60,7 @@ class HeaderPins:
         return _header_attestation_bound(self.shard_bytes, self.tensor_count, self.header_bytes)
 
 
-def _read_child(control, deadline):
+def _read_child(control, deadline, *, expected_pins=None):
     _await_input(control, deadline)
     fd = os.open(control, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with os.fdopen(fd, "rb") as stream:
@@ -71,6 +72,8 @@ def _read_child(control, deadline):
     blob, basename, identity, pins = json.loads(raw)
     pins = HeaderPins(**pins)
     pins.quote()
+    if expected_pins is not None and pins != expected_pins:
+        raise ValueError("publisher header reader pins differ")
     row = _SelectedFile(blob, basename, pins.shard_bytes, tuple(identity),
                         bytes.fromhex(pins.publisher_sha256))
     result = canonical(_attest_shard_header(
@@ -106,7 +109,8 @@ def _memory_bytes(quote):
 
 
 def _supervise(select, lock_pins, pins, *, lock_grant, read_grant, memory_grant, disk_grant,
-               directory, timeout, snapshot=None, cancelled=lambda: False):
+               directory, timeout, destination, reader, snapshot=None,
+               cancelled=lambda: False):
     if type(timeout) not in (float, int) or not 0 < timeout <= 600:
         raise ValueError("attestation requires finite deadline at most 600s")
     LOCK_PRICE.require(lock_grant)
@@ -116,15 +120,16 @@ def _supervise(select, lock_pins, pins, *, lock_grant, read_grant, memory_grant,
         if type(grant) is not int or grant < needed:
             raise ValueError(f"attestation {key} unfunded")
     memory_bytes = _memory_bytes(price)
+    disk_bytes = SCRATCH_BYTES + RESULT_BYTES
     policy = estimated_continuation_resource_policy()
     if (type(memory_grant) is not int or not memory_bytes <= memory_grant <= policy.aggregate_rss_bytes
-            or type(disk_grant) is not int or disk_grant < SCRATCH_BYTES):
+            or type(disk_grant) is not int or disk_grant < disk_bytes):
         raise ValueError("attestation memory or scratch unfunded")
     scope = ExecutionResourceScope(policy, snapshot=snapshot)
     entry = scope._scopefull
     deadline = scope.clock() + timeout
     slot = scratch = memory = disk = disk_manager = None
-    draining = False
+    draining = handed_off = False
 
     def check():
         scope.remaining(deadline)
@@ -164,16 +169,19 @@ def _supervise(select, lock_pins, pins, *, lock_grant, read_grant, memory_grant,
         memory = reserve_incremental_memory(memory_bytes)
         memory.__enter__()
         disk_manager = reserve_incremental_disk(
-            SCRATCH_BYTES, directory=directory, minimum_free_bytes=RESERVE_BYTES)
+            disk_bytes, directory=directory, minimum_free_bytes=RESERVE_BYTES)
         disk = disk_manager.__enter__()
         running()
         scratch = Path(tempfile.mkdtemp(prefix="fss-header-", dir=directory))
         if scratch.stat().st_dev != disk.observation.device:
             raise ValueError("attestation scratch device differs from admitted lease")
+        parent = destination.parent.lstat()
+        if (not stat.S_ISDIR(parent.st_mode) or stat.S_IMODE(parent.st_mode) != 0o700
+                or parent.st_uid != os.geteuid() or parent.st_dev != disk.observation.device):
+            raise ValueError("attestation output needs a private directory on the admitted device")
         control = scratch / "header.json"
         child = scope.launch(
-            subprocess.Popen, (sys.executable, "-E", "-B", __file__, "--reader", str(control),
-                               str(deadline)),
+            subprocess.Popen, (*reader, str(control), str(deadline)),
             env={**os.environ, "TMPDIR": str(scratch)}, result_limit=RESULT_BYTES,
         )
         running()
@@ -191,16 +199,24 @@ def _supervise(select, lock_pins, pins, *, lock_grant, read_grant, memory_grant,
         _write_input(control, packet)
         raw = scope.collect_bounded_result(child, timeout=scope.remaining(deadline))
         result = _decode(raw, pins.tensor_count)
+        payload = canonical(result)
+        if len(payload) > RESULT_BYTES:
+            raise ValueError("attestation output exceeds bound")
         running()
         selection.recheck()
-        drain()
-        entry.run(entry.records["result"].bind(lambda: None))
-        running()
-        scope.finish()
-        running()
-        scope._success_handoff()
+        with staged_output(destination, payload) as staged:
+            drain()
+            entry.run(entry.records["result"].bind(lambda: None))
+            running()
+            scope.finish()
+            running()
+            scope._success_handoff()
+            handed_off = True
+            os.link(staged, destination)
         return result
     except BaseException as error:
+        if handed_off:
+            raise
         try:
             scope.begin_terminal(error)
         except BaseException:
@@ -225,34 +241,21 @@ PINNED_HEADER = HeaderPins(
 )
 
 
-def _run_pinned(directory):
+def _run_pinned(directory, destination, *, reader):
     from pllm.runtime.fss_benchmark_audit import MODEL, REVISION, SNAPSHOT_PINS
 
     model = Model.hf(MODEL, revision=REVISION, local_files_only=True)
     quote = PINNED_HEADER.quote()
-    rows = _supervise(
+    _supervise(
         lambda check: _select_pinned_lock(model, cancelled=check), SNAPSHOT_PINS, PINNED_HEADER,
         lock_grant=LOCK_PRICE, read_grant=quote, memory_grant=_memory_bytes(quote),
-        disk_grant=SCRATCH_BYTES, directory=directory, timeout=120,
+        disk_grant=SCRATCH_BYTES + RESULT_BYTES, directory=directory, timeout=120,
+        destination=destination, reader=reader,
     )
-    # Stdout is the private reviewer channel; stderr contains aggregates only.
-    sys.stdout.buffer.write(canonical(rows) + b"\n")
     print(canonical({
         **asdict(PINNED_HEADER), "revision": REVISION, "pins": SNAPSHOT_PINS,
         "lock_ceiling": asdict(LOCK_PRICE), "header_ceiling": asdict(quote),
-        "reserved_memory_bytes": _memory_bytes(quote), "reserved_scratch_bytes": SCRATCH_BYTES,
+        "reserved_memory_bytes": _memory_bytes(quote),
+        "reserved_disk_bytes": SCRATCH_BYTES + RESULT_BYTES,
         "retired": True,
     }).decode(), file=sys.stderr)
-
-
-if __name__ == "__main__":
-    match sys.argv[1:]:
-        case ["--reader", control, end]:
-            _read_child(Path(control), float(end))
-        case ["--pinned", directory]:
-            try:
-                _run_pinned(Path(directory))
-            except Exception:
-                raise SystemExit("publisher header attestation refused") from None
-        case _:
-            raise SystemExit("expected --pinned SCRATCH_DIRECTORY")

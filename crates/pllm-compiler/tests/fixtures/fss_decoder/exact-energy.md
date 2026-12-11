@@ -1517,12 +1517,15 @@ the expected manifest, operate a quote child or qualify those later gates.
 parent pins to the retained-descriptor primitive. Before lookup it requires
 the separate lock and shard work ceilings, **270,055,808 bytes** for overlapping
 supervisor/reader runtimes, parser, descriptor and bounded controls/results,
-and **64 KiB** of scratch with the existing **2 GiB** disk reserve. These are
+and **128 KiB** for scratch and a staged result on the same device, with the
+existing **2 GiB** disk reserve. These are
 admission charges; live aggregate RSS, headroom, pressure, swap and the
 monotonic **120 s** deadline still apply. The owned reader gets a private
 control file only after selection agrees with the pins. Its output is capped
-at 64 KiB and withheld until it exits successfully, the exact lock rechecks,
-scratch and leases retire, and a fresh monitored sample and handoff pass.
+at 64 KiB. The supervisor stages it in a mode-0600 sibling and flushes and
+`fsync`s it under the lease. It publishes with a no-replace hard link only
+after reader exit, lock recheck, scratch/lease retirement and a fresh monitored
+handoff. An occupied destination stays intact.
 Generated coverage is in `tests/test_fss_publisher_header.py`.
 
 Later, from a clean checkout of this packet and an exact same-source offline
@@ -1530,23 +1533,27 @@ wheel already installed in a private Python 3.13 runtime, verify provenance
 and live Darwin telemetry as below. Only after separate authorization for the
 real cache read, invoke once with the trusted offline cache and private,
 pre-created empty scratch and reviewer directories (`RUNTIME`, `WHEEL`,
-`SCRATCH`, and `REVIEW` are absolute paths; reviewer directory mode 0700).
+`SCRATCH`, and `REVIEW` are absolute paths; reviewer directory mode 0700, owned
+by the invoking user and on the scratch device). Set `WHEEL_SHA256` to the
+recorded SHA-256 of the exact wheel produced by the clean frozen build.
+Verifier, supervisor and reader use the same `-IB` launcher, verify the exact
+wheel digest and installation origin, and check imported PLLM module origins
+and hashes against that wheel's `RECORD` before loading them.
 The native package supplies only the existing Darwin telemetry; the reader
 does no native model work. Use a trusted checkout and Python environment.
 
 ```sh
 set -eu
-set -C
 umask 077
 F="$PWD/crates/pllm-compiler/tests/fixtures/fss_decoder"
-"$RUNTIME/bin/python" -EB "$F/verify_quote_wheel.py" \
-  "$F" "$RUNTIME" "$WHEEL" --darwin-telemetry
-HF_HUB_OFFLINE=1 "$RUNTIME/bin/python" -EB "$F/attest_publisher_header.py" \
-  --pinned "$SCRATCH" >"$REVIEW/storage.json"
+"$RUNTIME/bin/python" -IB "$F/run_publisher_header.py" \
+  --verify "$RUNTIME" "$WHEEL" "$WHEEL_SHA256"
+HF_HUB_OFFLINE=1 "$RUNTIME/bin/python" -IB "$F/run_publisher_header.py" \
+  --pinned "$RUNTIME" "$WHEEL" "$WHEEL_SHA256" "$SCRATCH" "$REVIEW/storage.json"
 ```
 
-The redirected file is the private reviewer channel and stays empty on an
-attestation refusal; do not report or commit its rows. Stderr on success is
+`storage.json` is private reviewer output; refusal creates no destination
+and leaves an existing destination untouched. Do not report or commit its rows. Stderr on success is
 aggregate-only. Confirm scratch emptiness before accepting the result. Do not
 retry on refusal or treat this as a full-width executable quote.
 

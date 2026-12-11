@@ -5,6 +5,7 @@ Only the ordinary comparison builder can replace it with a final report.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -14,29 +15,37 @@ import tempfile
 from .errors import LocalIOError
 
 
-def write_atomic_json(path: Path, document: dict, *, replace: bool) -> None:
-    payload = json.dumps(document, allow_nan=False, indent=2, sort_keys=True) + "\n"
+@contextmanager
+def staged_output(path: Path, payload: bytes):
+    """Flush a private sibling before giving the caller a publication handle."""
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent,
                 prefix=f".{path.name}.", suffix=".tmp", delete=False) as destination:
             temporary = Path(destination.name)
-            destination.write(payload)
+            if destination.write(payload) != len(payload):
+                raise OSError("short output write")
             destination.flush()
             os.fsync(destination.fileno())
-        if replace:
-            os.replace(temporary, path)
-        else:
-            # Publish the first document without racing another writer.
-            os.link(temporary, path)
+        yield temporary
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def write_atomic_json(path: Path, document: dict, *, replace: bool) -> None:
+    payload = (json.dumps(document, allow_nan=False, indent=2, sort_keys=True) + "\n").encode()
+    try:
+        with staged_output(path, payload) as temporary:
+            if replace:
+                os.replace(temporary, path)
+            else:
+                os.link(temporary, path)
     except FileExistsError as exc:
         raise LocalIOError("OUTPUT_EXISTS",
             f"output already exists; use --force to replace it: {path}") from exc
     except OSError as exc:
         raise LocalIOError("OUTPUT_WRITE", f"cannot write output: {path}") from exc
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 class BenchmarkOutput:

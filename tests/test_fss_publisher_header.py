@@ -1,7 +1,10 @@
+import base64
 import hashlib
 import json
 import os
 import shutil
+import sys
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,11 +31,13 @@ def _digest(raw):
 @pytest.mark.parametrize("fault", [
     None, "lock_grant", "hash_grant", "memory_grant", "scratch_grant", "parent",
     "member", "extent", "publisher", "header", "substitution", "late_member", "late_veto", "oversize",
+    "output_write", "output_flush", "output_fsync", "occupied",
 ])
 def test_supervised_publisher_header(tmp_path, monkeypatch, capsys, fault):
     monkeypatch.syspath_prepend(str(FIXTURE))
     monkeypatch.setenv("PYTHONPATH", str(ROOT / "python"))
     import attest_publisher_header as attestation
+    from pllm._cli import benchmark_output
 
     domain = _install_registry_domain(monkeypatch)
     monkeypatch.setattr(benchmark_memory, "host_memory", lambda: SimpleNamespace(
@@ -42,6 +47,44 @@ def test_supervised_publisher_header(tmp_path, monkeypatch, capsys, fault):
                         lambda _: SimpleNamespace(free=32 << 30, total=64 << 30, used=32 << 30))
     scratch = tmp_path / "scratch"
     scratch.mkdir()
+    review = tmp_path / "review"
+    review.mkdir(mode=0o700)
+    destination = review / "storage.json"
+    if fault == "occupied":
+        destination.write_bytes(b"previous reviewer result")
+    make_temp = benchmark_output.tempfile.NamedTemporaryFile
+
+    class FaultyStage:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            self.stream.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.stream.__exit__(*args)
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+        def write(self, payload):
+            if fault == "output_write":
+                self.stream.write(payload[:1])
+                raise OSError("injected output write failure")
+            return self.stream.write(payload)
+
+        def flush(self):
+            raise OSError("injected output flush failure")
+
+    def fsync_fault(_):
+        raise OSError("injected output fsync failure")
+
+    if fault in {"output_write", "output_flush"}:
+        monkeypatch.setattr(benchmark_output.tempfile, "NamedTemporaryFile",
+                            lambda *args, **kwargs: FaultyStage(make_temp(*args, **kwargs)))
+    if fault == "output_fsync":
+        monkeypatch.setattr(benchmark_output.os, "fsync", fsync_fault)
     model = Model.hf("fixture/generated", revision="a" * 40, local_files_only=True)
     cache = tmp_path.resolve() / "models--fixture--generated"
     root = cache / "snapshots" / model.revision
@@ -79,11 +122,20 @@ def test_supervised_publisher_header(tmp_path, monkeypatch, capsys, fault):
     launch = attestation.ExecutionResourceScope.launch
     collect = attestation.ExecutionResourceScope.collect_bounded_result
     stage = attestation._write_input
+    link = attestation.os.link
+
+    def publish(staged_path, final_path):
+        scope, child = launches[0]
+        assert child.stdout.closed and not psutil.pid_exists(child.pid)
+        assert scope.final_request and not list(scratch.iterdir())
+        assert resources._capacity._owners == originals[0]
+        assert resources._disk_capacity._owners == originals[1]
+        assert staged_path.read_bytes() == b'[["a",[1],"F32"],["z",[1,2],"BF16"]]'
+        assert final_path == destination
+        return link(staged_path, final_path)
 
     def track_launch(scope, factory, args, **kwargs):
         assert not Path(args[-2]).exists()
-        # Only generated tests use checkout Python. The frozen command uses the installed runtime.
-        args = tuple(arg for arg in args if arg != "-E")
         if fault == "oversize":
             args = (args[0], "-c", f"print('x' * {attestation.RESULT_BYTES + 1})")
         child = launch(scope, factory, args, **kwargs)
@@ -119,23 +171,31 @@ def test_supervised_publisher_header(tmp_path, monkeypatch, capsys, fault):
             assert child.stdout.closed and not psutil.pid_exists(child.pid)
             assert not list(scratch.iterdir()) and resources._capacity._owners == originals[0]
             assert resources._disk_capacity._owners == originals[1]
+            assert not destination.exists() and len(list(review.iterdir())) == 1
             return observation(pressure="critical")
         return observation()
 
     monkeypatch.setattr(attestation.ExecutionResourceScope, "launch", track_launch)
     monkeypatch.setattr(attestation.ExecutionResourceScope, "collect_bounded_result", collect_result)
     monkeypatch.setattr(attestation, "_write_input", stage_input)
+    monkeypatch.setattr(attestation.os, "link", publish)
     lock_grant = attestation.LOCK_PRICE
     if fault == "lock_grant":
         lock_grant = replace(lock_grant, read_bytes=lock_grant.read_bytes - 1)
     read_grant = replace(price, hash_input_bytes=price.hash_input_bytes - 1) if fault == "hash_grant" else price
 
     def run():
+        # Generated controls inject their fixture reader; real invocations use the frozen launcher.
+        reader = (sys.executable, "-B", "-c",
+                  f"import sys; sys.path.insert(0, {str(FIXTURE)!r}); "
+                  "from pathlib import Path; from attest_publisher_header import _read_child; "
+                  "_read_child(Path(sys.argv[1]), float(sys.argv[2]))")
         return attestation._supervise(
             select, lock_pins, pins, lock_grant=lock_grant, read_grant=read_grant,
             memory_grant=memory - int(fault == "memory_grant"),
-            disk_grant=attestation.SCRATCH_BYTES - int(fault == "scratch_grant"),
-            directory=scratch, timeout=10, snapshot=snapshot,
+            disk_grant=attestation.SCRATCH_BYTES + attestation.RESULT_BYTES
+            - int(fault == "scratch_grant"),
+            directory=scratch, timeout=10, snapshot=snapshot, destination=destination, reader=reader,
         )
 
     if fault is None:
@@ -149,8 +209,10 @@ def test_supervised_publisher_header(tmp_path, monkeypatch, capsys, fault):
             "header": "child failed", "substitution": "child failed",
             "late_member": "changed", "late_veto": "observation|pressure",
             "oversize": "exceeds byte limit",
+            "output_write": "injected output write", "output_flush": "injected output flush",
+            "output_fsync": "injected output fsync", "occupied": "File exists",
         }[fault]
-        with pytest.raises((RuntimeError, ValueError), match=match):
+        with pytest.raises((RuntimeError, ValueError, OSError), match=match):
             run()
 
     unfunded = fault in {"lock_grant", "hash_grant", "memory_grant", "scratch_grant"}
@@ -159,7 +221,55 @@ def test_supervised_publisher_header(tmp_path, monkeypatch, capsys, fault):
     assert all(child.stdout.closed and not psutil.pid_exists(child.pid) and scope._scopefull.state == "RELEASED"
                for scope, child in launches)
     assert not list(scratch.iterdir())
+    if fault is None:
+        assert destination.read_bytes() == b'[["a",[1],"F32"],["z",[1,2],"BF16"]]'
+        assert destination.stat().st_mode & 0o777 == 0o600
+        assert list(review.iterdir()) == [destination]
+    elif fault == "occupied":
+        assert destination.read_bytes() == b"previous reviewer result"
+        assert list(review.iterdir()) == [destination]
+    else:
+        assert not list(review.iterdir())
     assert capsys.readouterr() == ("", "")
     assert domain["_CONTROLLED_ENTRY"] is None
     assert (resources._capacity._owners, resources._disk_capacity._owners,
             resources._capacity._cleanup) == originals
+
+
+@pytest.mark.parametrize("fault", [None, "wheel", "module", "origin", "install"])
+def test_publisher_header_wheel_binding(tmp_path, monkeypatch, fault):
+    monkeypatch.syspath_prepend(str(FIXTURE))
+    import run_publisher_header as launcher
+
+    root = tmp_path.resolve()
+    site = root / "site"
+    module = site / "pllm/__init__.py"
+    module.parent.mkdir(parents=True)
+    data = b"frozen = 1\n"
+    module.write_bytes(data if fault != "module" else b"frozen = 2\n")
+    archive = root / "frozen.whl"
+    checksum = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+    with zipfile.ZipFile(archive, "w") as wheel:
+        wheel.writestr("pllm/__init__.py", data)
+        wheel.writestr("pllm_run.dist-info/RECORD", f"pllm/__init__.py,sha256={checksum},{len(data)}\n")
+    monkeypatch.setattr(launcher, "sys", SimpleNamespace(
+        flags=SimpleNamespace(isolated=True), dont_write_bytecode=True, prefix=str(root),
+        executable=str(root / "bin/python"), modules={},
+    ))
+    monkeypatch.setattr(launcher.sysconfig, "get_path", lambda _: str(site))
+    monkeypatch.setattr(launcher, "distribution", lambda _: SimpleNamespace(
+        read_text=lambda _: json.dumps({"url": archive.as_uri() if fault != "install" else "wrong"}),
+        locate_file=lambda entry: site / entry,
+        files=["pllm/__init__.py"] if fault != "origin" else [],
+    ))
+    digest = _digest(archive.read_bytes())
+    if fault in {"wheel", "install"}:
+        with pytest.raises(ValueError, match="SHA-256 differs|install origin differs"):
+            launcher.ExactWheelImports(root, archive, digest if fault == "install" else "0" * 64)
+        return
+    verifier = launcher.ExactWheelImports(root, archive, digest)
+    if fault in {"module", "origin"}:
+        with pytest.raises(ImportError, match="digest|origin"):
+            verifier.find_spec("pllm")
+    else:
+        assert verifier.find_spec("pllm").origin == str(module)
