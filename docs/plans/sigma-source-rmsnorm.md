@@ -1403,28 +1403,48 @@ observer stopped with `Missing phase RSS sample`. Its second fixture
 `0` is an unset sample, not zero RSS. Both correctness passes stand;
 the resource packet is unqualified. No retry.
 
-**Recommendation for sub-sample tests.** After separate review, use a
-Cargo target runner as the immediate parent and sole reaper of the exact
-libtest binary. Reuse the exact-PID exit-usage pattern in
-`python/pllm/runtime/process_usage.py` (`UsagePopen`), subject to its
-launcher and Python compatibility constraints. Preserve the exact
-binary/argv, exit status and timeout group. Record Darwin `wait4`
-`ru_maxrss` in bytes at that child's exit, keyed to the selector; fail
-closed on missing usage, lost ownership or nonzero exit. A `wait4` on the
-outer timeout/Cargo process cannot attribute its result to libtest.
+**Supplemental exit RSS for sub-sample tests.** Independent review
+`ctx_11abfc398db4` cleared only a separately labeled Darwin exact-child
+lifetime high-water mark. The existing raw synchronous `UsagePopen` in
+`python/pllm/runtime/process_usage.py` uses exact-PID `wait4` in both
+CPython 3.11–3.13 wait paths under Popen's original wait lock. Pin a
+supported Darwin CPython and the raw `Popen` path; no multiprocessing,
+asyncio, second reaper, or `wait4` on the outer timeout/Cargo process.
 
-Record that high-water mark separately from live sampled aggregate RSS.
-It is the kernel's maximum individual RSS in the reaped family (the
-libtest process for a confirmed child-free selector), not a simultaneous
-sum across Cargo, libtest and helpers. Keep the existing aggregate
-sampler, cadence, pressure, swap and cleanup gates. Review exact-child
-attribution, descendant exclusions, exit/timeout and retirement handling,
-and whether policy allows that scalar to satisfy the otherwise missing
-fixture observation. If policy still requires a live aggregate sample
-while libtest is present, the scalar is supplemental only; a reviewed
-launch handshake would need to prove the sample includes the actual
-libtest image, not a paused pre-exec runner. No observer or gate changes
-are made here.
+For a future separately reviewed run, the minimal Cargo path is a target
+runner that launches Cargo's exact libtest directly through that owner.
+Bind the canonical binary path to the frozen checkout's disposable Cargo
+artifact, check the argv against the pinned selector and exact test flags,
+and bind the returned birth PID to that path/argv and the same-PID
+terminal wait. Inherit the existing timeout process group without a new
+session, forward the child's terminal status, and retain the normal
+sampler and deadline. Check exactly one named pass, exit zero, same-child
+usage and retirement of the child, runner and whole owned group before
+releasing scratch. If identity, terminal usage, or child-free attribution
+cannot be established, do not report an exact-child scalar. Both current
+selectors are child-free by source inspection.
+
+Report Darwin `ru_maxrss` in bytes as process lifetime high-water. For a
+child-free selector it covers that exact libtest; generally `wait4` can
+include reaped descendants and reports a maximum individual, not the
+simultaneous aggregate. This scalar cannot fill a missing live sample,
+establish continuous aggregate coverage, or change the spent packet.
+
+**Live observation blocker.** No supported handshake is wired in the
+current Cargo/Popen runner or observer. A pre-exec latch samples the
+runner; signaling after ordinary launch races a sub-sample libtest.
+The smallest platform candidate is Darwin's documented
+`POSIX_SPAWN_START_SUSPENDED` on the actual libtest executable. A
+separately reviewed sole owner would confirm the stopped PID, verify the
+loaded image and timeout group, wait for the existing aggregate sampler
+to acknowledge that PID in a normal-cadence sample, then send `SIGCONT`
+within the unchanged deadline and collect terminal status. The stopped
+image sample is launch readiness only and does not establish a live
+execution peak. This flag is not exposed by the current raw Popen path;
+it needs review of a distinct launch/reap path, timeout and stopped-child
+retirement, and whether a pre-user-code live sample meets the gate.
+Until that review, there is no supported way here to guarantee the
+required live sample without changing the test or the measurement path.
 
 **Process fixture cases.** Keep the original nine- and seven-case selectors.
 For each new case, check dealer and evaluator owner destruction and zero
