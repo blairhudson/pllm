@@ -7,6 +7,10 @@ import numpy as np
 from examples.benchmarks import qwen_bumblebee_resident_qk as resident
 
 
+CONTEXT_LAUNCH_BYTES = 3_398_187_968
+CONTEXT_RESERVE_BYTES = 2 << 30
+
+
 def fixture():
     key = resident.key
     rows = np.zeros((5, key.WIDTH), dtype=np.float32)

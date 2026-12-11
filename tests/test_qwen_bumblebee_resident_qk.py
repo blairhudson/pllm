@@ -436,17 +436,22 @@ def test_live_generated_resident_context(case, monkeypatch, tmp_path, record_pro
 
 
 def _qualify_context(case, monkeypatch, tmp_path, *, native):
-    from examples.benchmarks.qwen_bumblebee_generated_context import fixture, resource_quote
+    from examples.benchmarks import qwen_bumblebee_generated_context as generated
 
-    session, request = (os.urandom(32), os.urandom(32)) if native else (b"s" * 32, b"r" * 32)
-    prepared = resident.prepare_generated(*fixture(), session=session, request=request, context=True)
     output = tmp_path / "bumblebee-context.json"
-    quote = resource_quote(prepared.composition.context_plan())
-    assert quote["launch_available_bytes"] == 3_398_187_968
-    reserve = quote["reserve_bytes"]
-    policy = key._priced_policy(quote["launch_available_bytes"] - reserve, reserve)
+    reserve = generated.CONTEXT_RESERVE_BYTES
+    policy = key._priced_policy(generated.CONTEXT_LAUNCH_BYTES - reserve, reserve)
 
     def run(resources):
+        session, request = (os.urandom(32), os.urandom(32)) if native else (b"s" * 32, b"r" * 32)
+        inputs = generated.fixture()
+        resources.observe()
+        prepared = resident.prepare_generated(*inputs, session=session, request=request, context=True)
+        quote = generated.resource_quote(prepared.composition.context_plan())
+        resources.observe()
+        assert quote["launch_available_bytes"] == policy.launch_available_bytes
+        assert quote["reserve_bytes"] == policy.ongoing_available_bytes
+        del inputs
         return _run(prepared, case, monkeypatch, resources, native=native, pinned=False)
 
     if case == "late-context":
@@ -462,12 +467,56 @@ def _qualify_context(case, monkeypatch, tmp_path, *, native):
     assert report["estimated_beaver_elements"] == 4732
     assert report["estimated_exact_mask_elements"] == 1218
     assert report["estimated_carry_elements"] == 23772
-    assert report["resource_quote"] == quote
     if native:
         assert len(report["kv_noise_bits"]) == 40 and len(report["q_noise_bits"]) == 16
         assert report["framed_bfv_bytes"] == 38_563_680
         assert report["inner_lift_bytes"] == 15_937_024
     return report
+
+
+@pytest.mark.parametrize("case", ["context", "late-context"])
+def test_generated_context_preparation_swap_veto(case, monkeypatch, tmp_path, admitted_darwin):
+    from examples.benchmarks import qwen_bumblebee_generated_context as generated
+    from pllm.runtime import host_swap
+    from pllm.runtime.benchmark_resources import ResourcePolicyViolation
+
+    snapshot = host_swap.host_snapshot()
+    scope = None
+    start = key.ExecutionResourceScope.start
+    fixture = generated.fixture
+    prepare = resident.prepare_generated
+
+    def capture(resources):
+        nonlocal scope
+        assert scope is None
+        scope = resources
+        start(resources)
+
+    def checked_fixture():
+        assert scope is not None and scope.monitor_started and scope.thread.is_alive()
+        assert scope.policy.launch_available_bytes == generated.CONTEXT_LAUNCH_BYTES
+        assert scope.policy.ongoing_available_bytes == generated.CONTEXT_RESERVE_BYTES
+        return fixture()
+
+    def grow_swap_after_quantization(*args, **kwargs):
+        prepared = prepare(*args, **kwargs)
+        snapshot["swap_used_bytes"] += snapshot["page_bytes"]
+        return prepared
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("preparation veto reached projection or correlation issuance")
+
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: snapshot.copy())
+    monkeypatch.setattr(key.ExecutionResourceScope, "start", capture)
+    monkeypatch.setattr(generated, "fixture", checked_fixture)
+    monkeypatch.setattr(resident, "prepare_generated", grow_swap_after_quantization)
+    monkeypatch.setattr(key, "_run_projection", forbidden)
+    monkeypatch.setattr(shared_mpc, "ReferenceDealer", forbidden)
+    with pytest.raises(ResourcePolicyViolation):
+        _qualify_context(case, monkeypatch, tmp_path, native=True)
+    assert scope.first_failure["message"] == "resource policy swap growth violated"
+    assert scope.monitor_exited and not scope.thread.is_alive()
+    assert not list(tmp_path.iterdir())
 
 
 def test_dense_resident_context_refuses_before_reference_material(monkeypatch):
