@@ -452,6 +452,45 @@ def _refresh_observation(available_gib, *, pressure="normal", swap_used=1000, sw
     )
 
 
+def test_nexus_requires_fresh_launch_floor_before_inventory(monkeypatch):
+    from examples.benchmarks import openfhe_ckks_continuation as continuation
+    from examples.benchmarks import qwen_thor_diagonal_attention as thor
+    from pllm.runtime.benchmark_memory import BenchmarkMemoryError, ResourcePolicyReadings
+
+    quote = thor.nexus_resource_quote()
+    assert quote["launch_available_bytes"] == 11_272_057_760
+    readings = ResourcePolicyReadings(continuation.ckks_resource_policy(quote))
+    readings.observe(_refresh_observation(11), launch=True)
+    post_import = _refresh_observation(10)
+    readings.observe(post_import, launch=False)
+    inventory = Mock(side_effect=AssertionError("unexpected checkpoint inventory"))
+    monkeypatch.setattr(continuation, "_checkpoint_inventory", inventory)
+    resources = SimpleNamespace(check=Mock(), observe=lambda *, launch: readings.observe(post_import, launch=launch))
+    with pytest.raises(BenchmarkMemoryError, match="available floor violated"):
+        thor._load_pinned_model(None, resources, None, None, None)
+    inventory.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["role", "origin", "content", "loader"])
+def test_nexus_role_verification_refuses(fault, tmp_path, monkeypatch):
+    from importlib.machinery import SourceFileLoader, SourcelessFileLoader
+    from examples.benchmarks import nexus_seal_role_check as roles
+
+    if fault == "role":
+        monkeypatch.setattr(roles, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=0)))
+        with pytest.raises(ValueError, match="wrong role"):
+            roles.check("evaluator", tmp_path)
+        return
+    path = tmp_path / "provider.py"
+    path.write_bytes(b"pass\n")
+    origin = str(tmp_path / "other.py" if fault == "origin" else path)
+    loader = (SourcelessFileLoader if fault == "loader" else SourceFileLoader)("provider", origin)
+    monkeypatch.setattr(roles, "find_spec", lambda _: SimpleNamespace(origin=origin, loader=loader))
+    digest = hashlib.sha256(b"return\n" if fault == "content" else path.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="wrong content" if fault == "content" else "wrong origin or loader"):
+        roles.verify("provider", path, digest, SourceFileLoader)
+
+
 def test_refresh_pressure_refusal_reports_through_role_retirement(monkeypatch):
     from examples.benchmarks import openfhe_refresh_roles as roles
     from pllm.runtime.benchmark_memory import BenchmarkMemoryError
@@ -1098,7 +1137,8 @@ def test_supervised_nexus_feedback_publication(monkeypatch, tmp_path, fault):
         return _refresh_observation(10 if fault == "admission" else 11, pressure=pressure)
 
     def launch_fake(scope, factory, command, **kwargs):
-        assert command[1:4] == ["-I", "-m", "pllm.runtime.ckks_provider"]
+        assert command[1:-1] == ["-I", "-B", "-X", "pycache_prefix=/dev/null",
+                                  "-m", "pllm.runtime.ckks_provider"]
         code = ("import socket, sys; s=socket.socket(fileno=int(sys.argv[1]));"
                 "assert s.recv(4096); assert not s.recv(1); sys.exit(int(sys.argv[2]))")
         child = launch(scope, factory, [sys.executable, "-c", code, command[-1],

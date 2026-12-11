@@ -301,7 +301,7 @@ def _checkpoint_inventory(checkpoint):
 
 
 @contextmanager
-def _locked_checkpoint_reader(checkpoint, resources):
+def _locked_checkpoint_reader(checkpoint, resources, *, require_launch_headroom=False):
     from pllm.runtime import checkpoint_shards, source_io
 
     def open_source(stack, name, maximum, *, exact=False):
@@ -336,6 +336,8 @@ def _locked_checkpoint_reader(checkpoint, resources):
         return size, read_range, check_identity
 
     resources.check()
+    if require_launch_headroom:
+        resources.observe(launch=True)
     _checkpoint_inventory(checkpoint)
     with ExitStack() as files:
         config_size, config_range, check_config = open_source(files, "config.json", CHECKPOINT_CONFIG_LIMIT)
