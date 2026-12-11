@@ -15,6 +15,13 @@ const CONTROL_BYTES: u64 = 1 << 20;
 const EXTERNAL_BYTES: usize = 256 << 20;
 const READER_BYTES: usize = 16 << 20;
 
+// Full-width 1+2 semantic reference pins in tests/fixtures/fss_decoder.
+const PINNED_CONFIG_BYTES: &str =
+    "18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45";
+const PINNED_CONFIG: &str = "c3f15d3ec0180623ac2f54236c022490dd79bc6a00b5fbc4a1ffd038a43f7668";
+const PINNED_SEMANTIC_PLAN: &str =
+    "9789aca4a6a9f8623ad463f4ecf63a1608feb8c71ce1b830563566784dccd19a";
+
 fn preflight(config: &[u8]) -> Result<SourcePreflight, &'static str> {
     if serde_json::from_slice::<serde_json::Value>(config).map_err(|_| "config")?
         != dense_fixture_config(2)
@@ -163,6 +170,13 @@ fn acknowledgement(
         preflight(config)?
     };
     manifest_value.validate(&admitted, pinned)?;
+    if pinned
+        && (config_pin != PINNED_CONFIG_BYTES
+            || admitted.plan.config_digest.as_str() != PINNED_CONFIG
+            || admitted.plan.digest().as_str() != PINNED_SEMANTIC_PLAN)
+    {
+        return Err("config");
+    }
     let totals = totals(&admitted);
     if serde_json::to_string(&totals).map_err(|_| "encode")? != expected {
         return Err("totals");
