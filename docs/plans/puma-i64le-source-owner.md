@@ -138,6 +138,126 @@ mutation, same-length encoded mutation, truncation and incomplete EOF.
 This models the leaf and EOF verdicts; it does not qualify native receipt
 authority, resource retirement or contraction.
 
+## Encoded integrity and tariff audit
+
+There are three different checks. The Python source lock binds the original
+checkpoint files; `ScannerReceipt::verify_raw` authenticates the exact
+canonical F32 snapshot backing independently on the original request ledger
+(a signed-zero change can leave Q18 unchanged). Keep both. The encoded
+scanner/writer agreement authenticates the Q18 bytes passed to the writer
+and the expected tensor extent. It cannot detect a later change in file
+contents. Encoded backing verification must compare bytes from a trusted
+read to the scanner commitment and either retain those very bytes through
+use or cover every later read. A successful reread followed by ordinary
+reads is insufficient if backing can change between them.
+
+| Existing path | What it supplies | Encoded integrity gap |
+| --- | --- | --- |
+| `public_file.rs::PublicByteFile` and `finish_typed` | Private temporary file, exact logical length and SHA of accepted input, cloneable backing retention | Anonymity, `stat`, read-only API and cached SHA are not content sealing or live authentication. |
+| `public_file.rs::read_authorized`, `resident_fd.rs::FileLease`, `verified_source/raw_owner.rs::RawTensor::read` | Bounded I/O authorization, descriptor retention or source-root and backing identity checks | These do not authenticate bytes returned on each read. `RawWindow` authorizes original raw bytes only, and a new file lease gives no receipt authority. |
+| `streamed_matrix.rs::accumulate`, compact scalar reads in `runtime.rs`, lookup and trie selection | Consumers already decode from the same buffer filled by I/O; the streamed matrix path clears output on read failure | No digest gate. Read order/extent can differ: 64 KiB sweeps, partial/row reads, repeated epochs, and tied lookup/readout. A one-shot sequential SHA at first use cannot prove global coverage or protect later reads. |
+| `gated_tensor.rs` verified-chunk decode | Reads, hashes, then decodes a single buffer with sequence checks | Distinct ordered transport representation; no pinned Q18 frame commitment table, arbitrary-offset authorization, typed EOF, or PUMA tariff. |
+
+No existing owner combines immutable/authenticated encoded backing, full
+prepublication validation, and every compact consumer. In particular,
+authorized descriptor operations are not a shortcut to content verification.
+The current native witnesses for `PublicByteFile` therefore do not justify
+removing the serialized pass or the late-corruption check.
+
+### Existing tariffs and the counterfactual
+
+Let `B = 3,952,262,144` encoded bytes, `N = 120,717` frames,
+`T = 290` tensors, and `F = 32,768` scratch bytes in the proposed
+encoded verifier. The conditional post-constructor room is
+`981,237,601,855`; the common typed floor leaves `89,006,597,311`.
+The span/writer partial above leaves `44,001,014,017`. All three figures
+are on the same request ledger, with the existing raw SHA charge retained.
+
+- **Independent verification at the receipt fixture tariff:** `64B +
+  4096(N+T) + 4FT = 253,478,432,768`. Even treating *all* other open
+  costs and the span/writer partial as free, the **64B byte charge alone**
+  exceeds the full contingent room by **163,938,179,905**. With the
+  recorded span/writer partial and verification controls, the deficit is
+  **209,477,418,751**. These are tariff bounds, not inherent SHA costs.
+- **A split read/hash tariff has concrete precedents but is unqualified.**
+  `source_entry.rs::collected_raw_read_work` tests `len + 1` on the
+  same ledger for a read proposal only; the Core read facade explicitly
+  excludes qualified control pricing. `public_byte_write_logical_quote_v1`
+  counts one SHA input view per byte, with SHA internals opaque.
+  `verified_source/raw_owner.rs::PassLedger` independently counts read
+  bytes, read calls, SHA input views (in its write leaf), and `128+32`
+  per finish; `RAW_WINDOW_WORK` separately funds `8*FRAME + NAME + 256 +
+  4` for a different fixed-window owner. None qualifies a PUMA
+  read/compare/wipe transaction at a transferable units-per-byte rate.
+- Keeping `4096(N+T)+4FT` and substituting one read byte plus one SHA-input
+  byte for the `64B` would count **8,438,179,840** and leave
+  **35,562,834,177** after the span/writer partial. This is a sensitivity
+  calculation, not a charge to use. It requires a new source-level bound
+  for the actual reusable scratch, positional read and exact attempt
+  guard, SHA update/finalization, compare, retirement, and publication
+  endpoints, plus an immutability or authenticated-use witness. No native
+  SHA/I/O claim follows. Neither this diagnostic nor the nominal 10
+  units/byte ceiling establishes fit.
+
+### Lifecycle reconciliation
+
+The following is a composition recipe, with existing quote selectors and
+open imports marked. It must be funded before the corresponding work on
+the same root, including the longest reached failure prefix. Amounts from
+different scopes must not be added twice.
+
+| Phase | Charge and disposition |
+| --- | --- |
+| Bootstrap and directory | Existing admission/ENTRY stays charged. Conditional constructor repricing requires its own proof; typed descriptor, quote-result and map/sponsor overlaps require a fresh quote. For concrete directory calls use `directory_interior_logical_quote_v1` with the actual `OwnedFallback`, `OwnedPendingRaw` or `DirectRaw` selection, at most three path calls and one check per create; creation/latch, lease and last-directory retirement remain separate. |
+| Stage and seal | 580 computed byte-writer creates and 580 `finish_file` quotes using `public_byte_file_lifecycle_logical_quote_v1` (select authenticated create if provided an expected digest up front, never both). Charge 241,434 byte writes at `27+46F_writer+2*len`, with `2*len` already in the common floor. Charge actual extent and independent scanner/writer digest comparisons, scan/proof setup, bounded scratch, 96 norm lifecycles and span/record retirement. Exact scan, frame-control and directory/native boundaries remain open. |
+| Receipt | 290 one-use moves with original instance/root, directory, request/role, tensor ordinal/key/geometry, commitments and backing checks. Raw SHA and inline gamma checks stay in the common floor. Pay receipt issue/binding, actual map operations and consumed/unconsumed owner retirement. Typed encoded backing checks cannot reuse a raw read capability or debit. |
+| Encoded verification | Existing fixture tariff above disproves fit for the serialized encoded pass. A different tariff needs an owner-specific quote; runtime-only verification also needs the actual complete coverage, read counts and authentication work on every touched frame, including repetitions and range amplification. |
+| EOF and consumers | One consuming typed EOF with all 290 typed bindings, final cursor/extent, no pending writer, manifest and sponsor transfer, then role/epoch and reader authority. No typed body exists to price. Existing tested replay deliberately refuses typed EOF. A strictly global EOF check cannot be deferred to computation. |
+| Success and refusal retirement | Charge `release_snapshot_handle` for each raw/encoded snapshot handle (580 base owners, plus any copies) and `release_last_file_backing` once per file (580 total), followed by actual last-directory/root/controller and record/reader release. Use `discard_pending_file` only for still-pending owners; write and finish refusal already own failed-leaf retirement. Use the maximum valid prefix plus actual remaining owners, with no retry or work refund. |
+
+For the two-file success composition, using `total_work()` on each
+`File,()` lifecycle quote, the priced local writer lifecycle contribution
+is `580 × (create + finish + release_handle + release_backing)` before
+extra handle releases and actual directory interiors. The directory bound
+at the creator boundary is `1,740 × path + 580 × check`, plus directory
+lifecycle. Neither symbolic amount includes opaque internals or a
+typed-EOF implementation. An exact numerical sum for *all* terms does
+not exist on current source; replacing the open terms with zeros would
+invalidate an admission conclusion, but cannot rescue the existing
+64-units/byte comparison.
+
+### Smallest structural redesign
+
+Keep files, the raw receipt pass and the existing full-tensor Q18 SHA.
+Introduce a PUMA-private checked-frame lender at the receipt-to-reader seam:
+scanner certifies frame commitments over the same Q18 buffers, binds them
+to tensor ordinal, offset, exact length and request/source owner, and moves
+the private commitment table with the single-use receipt. A read obtains one
+bounded frame, checks it, then lends only that same buffer to contraction or
+selection. The table alone is at least `32*N = 3,862,944` retained bytes
+per full source, before keys, binding and ownership; producer hashing and
+consumer hashing both cost work. Partial/random access, late mutation,
+tail/EOF, repeated reads and cancellation need explicit verification and
+retirement tests. This avoids a separate read pass **only** if publication
+is fenced until complete encoded coverage is established and all later
+reads stay authenticated or consume the exact bytes already verified.
+Existing partial/out-of-order compact consumers have no such coverage
+guarantee. If the contract demands *physical verification at importer EOF*,
+the least change is to keep the independent pass and qualify its narrower
+read/hash quote while proving stable backing through use; otherwise a
+genuinely sealed checked-byte backing is needed. Holding the verified tensor
+bytes in ordinary resident memory would itself require 3,952,262,144 bytes
+per full source before other demand, so it cannot be treated as a free
+fallback. There is no qualified route or end-to-end fit yet.
+
+Discarding the encoded store and only quantizing verified raw windows
+would also avoid encoded storage corruption, but reintroduces conversion
+on runtime reads. The existing checked collector plus repeated installed
+replay writes already owe `546,605,794,424` for the replay writes alone.
+A writer-free raw-reader redesign cannot claim that write savings pays
+for runtime F32 conversion, certification and repeated role/epoch reads;
+it has no equivalent priced consumer in current PUMA.
+
 ## Proposed ownership seam
 
 1. **Issue:** Use the existing directory-sponsored typed byte writer for the
