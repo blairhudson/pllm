@@ -213,6 +213,95 @@ def test_full_width_scalar_prices_whole_request_tape_and_guard(contract, tmp_pat
         _compare(receipt | {"guard_disk_bytes_per_holder": 33 * 32}, tmp_path)
 
 
+def test_pinned_metadata_retires_quote_before_releasing_reader(contract, tmp_path, monkeypatch):
+    import supervised_quote as join
+    from metadata_quote import MetadataContract, canonical
+    from run_pinned_quote import METADATA_PEAK_ESTIMATE, TOTALS
+    from test_benchmark_resource_policy import observation
+
+    generated, _, pins, config = contract
+    manifest = canonical(generated)
+    metadata = MetadataContract.bind(
+        manifest, manifest_pin=hashlib.sha256(manifest).hexdigest(), pins=pins,
+        expected_native_totals=TOTALS, native_metadata_peak=METADATA_PEAK_ESTIMATE,
+    )
+    domain = _install_registry_domain(monkeypatch)
+    monkeypatch.setattr(benchmark_memory, "host_memory", lambda: SimpleNamespace(
+        available=8 << 30, total=16 << 30, reserve=1 << 30, pressure="normal"))
+    monkeypatch.setattr(ledger, "_linux_memory_headroom", lambda: None)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(
+        total=32 << 30, free=16 << 30))
+    owners = dict(ledger._capacity._owners), dict(ledger._disk_capacity._owners)
+    selection = SimpleNamespace(
+        snapshot_pins=dict(metadata.pins), config=config, shard_name="stub.safetensors",
+        blob=SimpleNamespace(path="/unopened", basename="unopened",
+                             size=metadata.shard_bytes, identity=(), sha256=bytes(32)),
+        recheck=Mock(),
+    )
+    children = []
+    launch = join.ExecutionResourceScope.launch
+    write = join._write_input
+
+    def track_launch(scope, *args, **kwargs):
+        child = launch(scope, *args, **kwargs)
+        children.append(child)
+        return child
+
+    def publish(path, *parts):
+        if path.name == "reader.json":
+            assert children[0].returncode == 0
+            assert selection.recheck.call_count == 2
+            assert metadata.price.memory_bytes in ledger._capacity._owners.values()
+        return write(path, *parts)
+
+    monkeypatch.setattr(join.ExecutionResourceScope, "launch", track_launch)
+    monkeypatch.setattr(join, "_write_input", publish)
+    quote = """
+import os, sys, time
+from pathlib import Path
+ack, memory, disk, _, _, packet, _ = sys.argv[1:]
+assert int(memory) == 386_924_544 and int(disk) == (2 << 30) + (1 << 20)
+assert os.environ["PLLM_FSS_QUOTE_METADATA_ONLY"] == "pinned"
+packet = Path(packet)
+while not packet.exists():
+    time.sleep(.01)
+assert not packet.with_name("reader.json").exists()
+pending = packet.with_name("ack.pending")
+pending.write_text(ack)
+pending.rename(packet.with_name("quote.ack"))
+sys.stdout.write(ack)
+"""
+    reader = """
+import json, sys, time
+from pathlib import Path
+control, output, deadline, mode = sys.argv[1:]
+assert mode == "--pinned-metadata"
+control = Path(control)
+while not control.exists() and time.monotonic() < float(deadline):
+    time.sleep(.01)
+selected, _, inventory = json.loads(control.read_bytes())
+assert selected[0] == "/unopened" and len(inventory) == 290
+assert not Path(output).exists()
+"""
+    report = join._supervise_metadata(
+        lambda _: selection, metadata, lock_grant=join.LOCK_PRICE, metadata_grant=metadata.price,
+        reader=(sys.executable, "-c", reader),
+        quote=(sys.executable, "-c", quote, metadata.acknowledgement.decode()),
+        directory=tmp_path, timeout=10, pinned=True, snapshot=observation, cancelled=lambda: False,
+    )
+    assert report["execution_admitted"] is False
+    assert report["sampled_peak_aggregate_rss_bytes"] > 0
+    assert report["maximum_swap_used_growth_bytes"] == report["maximum_swapout_growth_bytes"] == 0
+    assert report["memory_bytes"] == 386_924_544
+    assert set(report).isdisjoint({"profile", "source", "plan", "records_per_holder"})
+    assert selection.recheck.call_count == 3
+    assert [child.returncode for child in children] == [0, 0]
+    assert not list(tmp_path.iterdir())
+    assert dict(ledger._capacity._owners) == owners[0]
+    assert dict(ledger._disk_capacity._owners) == owners[1]
+    assert domain["_CONTROLLED_ENTRY"] is None
+
+
 def test_funded_exact_lock_withholds_reader_input_on_native_refusal(contract, tmp_path, monkeypatch):
     import supervised_quote as join
 

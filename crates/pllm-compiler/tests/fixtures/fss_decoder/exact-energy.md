@@ -1599,8 +1599,27 @@ the exact-config native totals or the native child peak.
 The metadata memory charge budgets an estimated 96 MiB for the child, covering
 the 64 MiB native phase ceiling plus 32 MiB for executable/runtime and packet,
 parse and acknowledgement owners. It is a planned charge, not measured RSS.
-The pinned launcher reports the scope's sampled aggregate and swap extrema
-separately; those are not a lifetime peak bound for either child.
+The 386,924,544-byte reservation adds 256 MiB external, 16 MiB reader overlap
+and 1 MiB control. It is an incremental host ledger charge, not the enforced
+RSS ceiling. The live policy separately enforces 5 GiB launch and 1 GiB ongoing
+free-plus-inactive floors, an 8 GiB sampled aggregate RSS ceiling for controller
+and owned processes, and zero swap growth. It does not enforce the estimate as
+a budget for process residency.
+
+The waiting Python reader can overlap Rust preflight. The reader receives its
+first source control only after the valid native acknowledgement, native exit
+zero and a fresh lock recheck; the shard hash and native preflight therefore
+do not overlap. The checkpoint-free full-width synthetic supervisor test
+observed this ordering, telemetry, zero exits and lease/scratch retirement.
+A local source-Python startup probe (inert `_native` stub, generated rows,
+one RSS reading per process, no real lock or wheel verifier) sampled 72,892,416
+bytes for the controller and 59,670,528 bytes for the waiting reader.
+Their 132,562,944-byte sum plus the estimated native, reader and control
+charges yields 251,052,032 bytes, 135,872,512 below the reservation. This
+supports keeping the estimate for planning; exact-wheel verifier/import RSS,
+native test executable residency, and occupied reader RSS remain unmeasured.
+The reservation is therefore plausible but not a proven bound on concurrent
+residency.
 The scalar gate repeats exact native totals before publishing reader readiness.
 A complete receipt is compared to original work, material, frame, public-copy
 and 64 MiB live-scan limits. Tape and guard use full-request records and maxima:
@@ -1620,7 +1639,7 @@ RUST_MIN_STACK=8388608 cargo +1.85.1 test --offline --locked -j 1 \
   -p pllm-compiler --lib exact_energy_pinned_geometry_metadata_only -- --nocapture
 "$RUNTIME/bin/python" -IB "$F/run_publisher_header.py" \
   --verify "$RUNTIME" "$WHEEL" "$WHEEL_SHA256"
-HF_HUB_OFFLINE=1 "$RUNTIME/bin/python" -IB "$F/run_pinned_quote.py" \
+HF_HUB_OFFLINE=1 /usr/bin/time -lp "$RUNTIME/bin/python" -IB "$F/run_pinned_quote.py" \
   --metadata "$RUNTIME" "$WHEEL" "$WHEEL_SHA256" \
   "$REVIEW/storage.json" "$SCRATCH" "$TEST_EXE" "$TEST_EXE_SHA256"
 ```
@@ -1633,6 +1652,13 @@ pressure, available memory, aggregate RSS and swapouts before the metadata
 command. That command reauthenticates the shard without decoding or copying
 tensor payloads. Its bounded native and reader handoffs are private and retired
 by the existing admission scope; no new reviewer output is published.
+Record wall time and the redacted receipt's `sampled_peak_aggregate_rss_bytes`,
+`minimum_available_bytes`, `maximum_swap_used_growth_bytes`, and
+`maximum_swapout_growth_bytes`; recheck pressure and swapouts after retirement.
+Compare the sampled aggregate with the reservation separately from the policy
+ceiling. An over-reservation sample invalidates the estimate even if metadata
+verification succeeds. Neither the 100 ms scope samples nor `time -lp`
+establish a simultaneous process-lifetime peak bound.
 The separate `--scalar` command needs review of metadata success and its own
 real-source authorization.
 
