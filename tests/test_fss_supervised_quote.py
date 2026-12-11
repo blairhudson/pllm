@@ -96,7 +96,7 @@ assert origins.splitlines() == [sys.prefix, pllm.__file__]
 
 
 @pytest.mark.parametrize("valid_digest", [True, False])
-def test_pinned_stream_reader_writes_spool_before_digest(tmp_path, monkeypatch, valid_digest):
+def test_pinned_stream_reader_writes_spool_before_digest(tmp_path, monkeypatch, capsys, valid_digest):
     monkeypatch.syspath_prepend(str(FIXTURE))
     monkeypatch.setattr(sys, "meta_path", sys.meta_path.copy())
     import run_pinned_quote as launcher
@@ -106,8 +106,18 @@ def test_pinned_stream_reader_writes_spool_before_digest(tmp_path, monkeypatch, 
 
     # Exercise pinned reader dispatch and real authenticated streaming with a
     # generated shard; installed-wheel verification has separate tests.
-    monkeypatch.setattr(publisher, "ExactWheelImports",
-                        lambda *_: SimpleNamespace(find_spec=lambda *_: None))
+    verified = []
+
+    def verify_runtime(path, digest):
+        verified.append((path, digest))
+
+    def verify_wheel(root, archive, digest, *, no_site):
+        assert no_site
+        verified.append((root, archive, digest))
+        return SimpleNamespace(find_spec=lambda *_: None)
+
+    monkeypatch.setattr(launcher, "_verified_artifact", verify_runtime)
+    monkeypatch.setattr(publisher, "ExactWheelImports", verify_wheel)
     header = b'{"x":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}'
     payload = struct.pack("<H", 0x3FC0)
     shard = struct.pack("<Q", len(header)) + header + payload
@@ -123,16 +133,22 @@ def test_pinned_stream_reader_writes_spool_before_digest(tmp_path, monkeypatch, 
          digest if valid_digest else "0" * 64],
         "model.safetensors", inventory, spool.disk_bytes,
     ]))
-    args = ["--reader", str(tmp_path), str(blob), "unused", str(control),
+    args = ["--scalar-reader", str(tmp_path), str(blob), launcher.SCALAR_WHEEL, str(control),
             str(output), str(time.monotonic() + 10), "--pinned-stream"]
+    assert launcher._cli(args) == (0 if valid_digest else 1)
+    assert verified == [
+        (tmp_path.resolve() / "bin/python", launcher.SCALAR_PYTHON),
+        (tmp_path.resolve(), blob, launcher.SCALAR_WHEEL),
+    ]
+    captured = capsys.readouterr()
+    assert captured.out == ""
     if not valid_digest:
-        with pytest.raises(SystemExit, match="^pinned FuseFSS qualification refused$"):
-            launcher._cli(args)
+        assert captured.err == "pinned FuseFSS qualification refused\n"
         assert output.read_bytes() == b""
         assert not output.with_suffix(".digest").exists()
         return
 
-    launcher._cli(args)
+    assert captured.err == ""
     expected = struct.pack("<IBQI", 0, 2, 0, len(payload)) + payload + b"done"
     assert output.read_bytes() == expected
     assert stat.S_IMODE(output.stat().st_mode) == 0o600

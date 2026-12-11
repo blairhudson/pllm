@@ -5,8 +5,78 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
+from importlib.util import spec_from_file_location
 from pathlib import Path
+
+
+SCALAR_PYTHON_FLAGS = ("-IBS", "-X", "pycache_prefix=/dev/null")
+SCALAR_RESULT_BYTES = 8192
+SCALAR_STDLIB = "b802817d6d1e28c67061e1f769b14975f99c9ce172c40424459943b26e58956b"
+SCALAR_DEPENDENCIES = "a3645f46f130d7d124f841bab6d90b2c568582ce99fbd7fc6b82dc2a48c76817"
+SCALAR_FIXTURES = frozenset({
+    "run_publisher_header", "supervised_quote", "metadata_quote",
+    "qualification_frames", "qualification_plan", "run_supervised_quote",
+})
+
+
+def _import_tree_digest(root):
+    """Bind installed paths and bytes; cache directories are unreachable under -X."""
+    if not root.is_dir() or root.resolve() != root:
+        raise ValueError("qualification import root differs")
+    digest = hashlib.sha256()
+    for directory, dirs, files in os.walk(root, onerror=_raise_walk_error):
+        directory = Path(directory)
+        dirs[:] = sorted(name for name in dirs if name != "__pycache__")
+        for name in sorted(dirs + files):
+            path = directory / name
+            mode = path.lstat().st_mode
+            digest.update(os.fsencode(path.relative_to(root)) + b"\0")
+            if stat.S_ISDIR(mode):
+                digest.update(b"d")
+            elif stat.S_ISREG(mode):
+                with path.open("rb") as stream:
+                    digest.update(b"f" + hashlib.file_digest(stream, "sha256").digest())
+            else:
+                raise ValueError("qualification import entry differs")
+    return digest.hexdigest()
+
+
+def _raise_walk_error(error):
+    raise error
+
+
+class _ScalarFixtureImports:
+    def __init__(self, directory):
+        self.directory = directory
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname not in SCALAR_FIXTURES:
+            return None
+        source = self.directory / (fullname + ".py")
+        if not stat.S_ISREG(source.lstat().st_mode):
+            raise ImportError("qualification fixture source differs")
+        return spec_from_file_location(fullname, source)
+
+
+def _verify_scalar_imports(environment):
+    # Startup itself relies on the externally frozen interpreter and stdlib.
+    # Refuse changes to either import tree before loading wheel/fixture code.
+    base = Path(sys.base_prefix) / "lib"
+    stdlib = base / "python3.13"
+    archive = base / "python313.zip"
+    paths = (archive, stdlib, stdlib / "lib-dynload")
+    if (not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode
+            or sys.pycache_prefix != "/dev/null" or "site" in sys.modules
+            or tuple(Path(path).resolve() for path in sys.path) != paths
+            or os.path.lexists(archive)):
+        raise ValueError("qualification scalar startup differs")
+    sys.path[:] = list(map(str, paths))
+    dependencies = environment / "lib/python3.13/site-packages"
+    if (_import_tree_digest(stdlib) != SCALAR_STDLIB
+            or _import_tree_digest(dependencies) != SCALAR_DEPENDENCIES):
+        raise ValueError("qualification import tree pin differs")
 
 # Independent expectations: reviewed Qwen2 storage/rotary semantics and the
 # historical df885bd0 geometry quote with numeric RMS epsilon (lowered to
@@ -277,7 +347,7 @@ def _scalar_commands(environment, wheel, digest, executable, executable_digest):
         raise ValueError("qualification artifact pins differ")
     shell = _verified_artifact(Path("/bin/bash"), SCALAR_SHELL)
     native = _verified_artifact(Path(executable), SCALAR_LIBTEST)
-    reader = (str(environment / "bin/python"), "-IBS", str(Path(__file__).resolve()),
+    reader = (str(environment / "bin/python"), *SCALAR_PYTHON_FLAGS, str(Path(__file__).resolve()),
               "--scalar-reader", str(environment), str(wheel), digest)
     quote = (str(shell), "--noprofile", "--norc", "-c", CHILD, "pinned-qualification",
              str(native), SELECTOR + "::generated_quote_child")
@@ -290,15 +360,21 @@ def _stage_scalar(result, directory):
                           **report}, sort_keys=True)
 
 
-def _run_scalar(join, environment, wheel, digest, operands):
-    storage, scratch, executable, executable_digest = operands
-    directory = _scratch(scratch)
+def _scalar_policy(join):
     policy = join.estimated_continuation_resource_policy()
     if (policy.launch_available_bytes, policy.ongoing_available_bytes, policy.aggregate_rss_bytes,
             policy.interval_seconds, policy.allowed_swap_growth_bytes) != (5 << 30, 1 << 30, 8 << 30, .1, 0):
         raise ValueError("qualification resource policy differs")
-    scope = join.ExecutionResourceScope(policy, snapshot=_scalar_snapshot(directory, join.RESERVE_BYTES))
-    deadline = scope.clock() + SCALAR_SECONDS
+    return policy
+
+
+def _run_scalar(join, environment, wheel, digest, operands, *, deadline=None):
+    storage, scratch, executable, executable_digest = operands
+    directory = _scratch(scratch)
+    scope = join.ExecutionResourceScope(
+        _scalar_policy(join), snapshot=_scalar_snapshot(directory, join.RESERVE_BYTES))
+    local_deadline = scope.clock() + SCALAR_SECONDS
+    deadline = local_deadline if deadline is None else min(local_deadline, deadline)
     try:
         scope.start()
         from pllm.configuration import Model
@@ -320,23 +396,35 @@ def _run_scalar(join, environment, wheel, digest, operands):
         raise
 
 
-def _main(args):
+def _load_runtime(mode, environment_arg, wheel_arg, wheel_digest, *, script=False):
     fixture = Path(__file__).resolve().parent
-    sys.path.insert(0, str(fixture))
-    from run_publisher_header import ExactWheelImports
-
-    mode, environment_arg, wheel_arg, wheel_digest, *operands = args
     environment = Path(environment_arg).resolve(strict=True)
     wheel = Path(wheel_arg).resolve(strict=True)
-    scalar = mode in {"--scalar", "--scalar-reader"}
+    scalar = mode in {"--scalar", "--scalar-reader", "--scalar-controller"}
     if scalar:
         if wheel_digest != SCALAR_WHEEL:
             raise ValueError("qualification wheel pin differs")
         _verified_artifact(environment / "bin/python", SCALAR_PYTHON)
+    if scalar and script:
+        _verify_scalar_imports(environment)
+        if SCALAR_FIXTURES.intersection(sys.modules):
+            raise ValueError("qualification fixture loaded before binding")
+        sys.meta_path.insert(0, _ScalarFixtureImports(fixture))
+    else:
+        sys.path.insert(0, str(fixture))
+    from run_publisher_header import ExactWheelImports
+
     sys.meta_path.insert(0, ExactWheelImports(environment, wheel, wheel_digest, no_site=scalar))
     import supervised_quote as join
 
+    return join, environment, wheel
+
+
+def _main(args, *, script=False):
+    mode, environment_arg, wheel_arg, wheel_digest, *operands = args
+    join, environment, wheel = _load_runtime(mode, environment_arg, wheel_arg, wheel_digest, script=script)
     if mode in {"--reader", "--scalar-reader"}:
+        scalar = mode == "--scalar-reader"
         control, output, end, reader_mode = operands
         if reader_mode != ("--pinned-stream" if scalar else "--pinned-metadata"):
             raise ValueError("qualification reader mode differs")
@@ -347,10 +435,13 @@ def _main(args):
                                       streaming=True, pinned=True)
         return
 
-    if mode not in {"--metadata", "--scalar"} or os.environ.get("HF_HUB_OFFLINE") != "1":
+    if mode not in {"--metadata", "--scalar", "--scalar-controller"} or os.environ.get("HF_HUB_OFFLINE") != "1":
         raise ValueError("qualification requires explicit offline mode")
-    if scalar:
+    if mode in {"--scalar", "--scalar-controller"}:
         try:
+            if mode == "--scalar-controller":
+                deadline = float(operands.pop())
+                return _run_scalar(join, environment, wheel, wheel_digest, operands, deadline=deadline)
             return _run_scalar(join, environment, wheel, wheel_digest, operands)
         except join.ScalarRefusal as error:
             return 1, str(error)
@@ -381,9 +472,49 @@ def _main(args):
     return 0, json.dumps({"phase": "metadata", "retired": True, **result}, sort_keys=True)
 
 
-def _cli(args):
+def _decode_controller_result(raw):
+    status, line = json.loads(raw)
+    if (type(status) is not int or status not in {0, 1}
+            or not isinstance(line, str) or line.splitlines() != [line]):
+        raise ValueError("qualification controller result differs")
+    return status, line
+
+
+def _run_bootstrap(args):
+    mode, environment_arg, wheel_arg, digest, storage, scratch, exe, exe_digest = args
+    if os.environ.get("HF_HUB_OFFLINE") != "1" or exe_digest != SCALAR_LIBTEST:
+        raise ValueError("qualification bootstrap pins differ")
+    join, environment, wheel = _load_runtime(mode, environment_arg, wheel_arg, digest, script=True)
+    directory = _scratch(scratch)
+    scope = join.ExecutionResourceScope(
+        _scalar_policy(join), snapshot=_scalar_snapshot(directory, join.RESERVE_BYTES))
+    deadline = scope.clock() + SCALAR_SECONDS
+    env = {key: os.environ[key] for key in ("HOME", "HF_HUB_CACHE") if key in os.environ}
+    env["HF_HUB_OFFLINE"] = "1"
     try:
-        outcome = _main(args)
+        scope.start()
+        command = (str(environment / "bin/python"), *SCALAR_PYTHON_FLAGS, str(Path(__file__).resolve()),
+                   "--scalar-controller", str(environment), str(wheel), digest,
+                   str(Path(storage).absolute()), str(directory), str(Path(exe).absolute()),
+                   exe_digest, str(deadline))
+        child = scope.launch(subprocess.Popen, command, result_limit=SCALAR_RESULT_BYTES,
+                             cwd=directory, env=env)
+        staged = scope.collect_bounded_result(child, timeout=scope.remaining(deadline))
+        entry = scope._scopefull
+        result = entry.run(entry.records["result"].bind(lambda: _decode_controller_result(staged)))
+        scope.finish()
+        _scratch(directory)
+        scope.remaining(deadline)
+        scope._success_handoff()
+        return result
+    except BaseException as error:
+        scope._failure_handoff(error, error)
+        raise
+
+
+def _cli(args, *, script=False):
+    try:
+        outcome = _main(args, script=True) if script else _main(args)
     except Exception:
         outcome = (1, "pinned FuseFSS qualification refused")
     if outcome is None:
@@ -393,5 +524,34 @@ def _cli(args):
     return status
 
 
+def _script(args):
+    if not args or args[0] not in {"--scalar", "--scalar-controller"}:
+        return _cli(args, script=True)
+    # Keep incidental output away from the public streams and private result
+    # pipe. Only the post-retirement record uses the saved descriptors.
+    with (os.fdopen(os.dup(1), "wb") as output,
+          os.fdopen(os.dup(2), "wb") as diagnostic,
+          open(os.devnull, "wb") as sink):
+        os.dup2(sink.fileno(), 1)
+        os.dup2(sink.fileno(), 2)
+        try:
+            if args[0] == "--scalar-controller":
+                import math
+
+                if not stat.S_ISFIFO(os.fstat(output.fileno()).st_mode) or not math.isfinite(float(args[-1])):
+                    raise ValueError("qualification controller transport differs")
+                packet = json.dumps(_main(args, script=True)).encode("utf-8")
+                if len(packet) > SCALAR_RESULT_BYTES:
+                    raise ValueError("qualification controller result exceeds bound")
+                output.write(packet)
+                return 0
+            status, line = _run_bootstrap(args)
+        except Exception:
+            status, line = 1, "pinned FuseFSS qualification refused"
+        stream = diagnostic if status else output
+        stream.write((line + "\n").encode("utf-8"))
+        return status
+
+
 if __name__ == "__main__":
-    raise SystemExit(_cli(sys.argv[1:]))
+    raise SystemExit(_script(sys.argv[1:]))

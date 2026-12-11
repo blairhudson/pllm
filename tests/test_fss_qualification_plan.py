@@ -308,13 +308,128 @@ def test_scalar_commands_bind_only_frozen_no_site_and_same_pid_leaves(tmp_path, 
 
     reader, quote = pinned._scalar_commands(
         environment, wheel, pinned.SCALAR_WHEEL, executable, pinned.SCALAR_LIBTEST)
-    assert reader[:2] == (str(environment / "bin/python"), "-IBS")
-    assert reader[3:] == ("--scalar-reader", str(environment), str(wheel), pinned.SCALAR_WHEEL)
+    assert reader[:4] == (str(environment / "bin/python"), "-IBS", "-X", "pycache_prefix=/dev/null")
+    assert reader[5:] == ("--scalar-reader", str(environment), str(wheel), pinned.SCALAR_WHEEL)
     assert quote == ("/bin/bash", "--noprofile", "--norc", "-c", CHILD, "pinned-qualification",
                      str(executable), pinned.SELECTOR + "::generated_quote_child")
     assert 'exec "$exe" "$selector" --exact --ignored --nocapture' in CHILD
     assert [call.args for call in verify.call_args_list] == [
         (Path("/bin/bash"), pinned.SCALAR_SHELL), (executable, pinned.SCALAR_LIBTEST)]
+
+
+def test_scalar_fixture_imports_ignore_unlisted_files_and_package_shadows(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(FIXTURE))
+    from run_pinned_quote import _ScalarFixtureImports
+
+    source = tmp_path / "supervised_quote.py"
+    source.write_text("trusted = True\n")
+    shadow = tmp_path / "supervised_quote"
+    shadow.mkdir()
+    (shadow / "__init__.py").write_text("trusted = False\n")
+    finder = _ScalarFixtureImports(tmp_path)
+    assert finder.find_spec("supervised_quote").origin == str(source)
+    assert finder.find_spec("json") is None
+    source.unlink()
+    source.symlink_to(shadow / "__init__.py")
+    with pytest.raises(ImportError, match="fixture source differs"):
+        finder.find_spec("supervised_quote")
+
+
+def test_scalar_import_tree_binds_paths_and_bytes_but_not_unreachable_cache(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(FIXTURE))
+    from run_pinned_quote import _import_tree_digest
+
+    module = tmp_path / "example.py"
+    module.write_text("v = 1\n")
+    baseline = _import_tree_digest(tmp_path)
+    cache = tmp_path / "__pycache__"
+    cache.mkdir()
+    (cache / "example.cpython-313.pyc").write_bytes(b"ignored")
+    assert _import_tree_digest(tmp_path) == baseline
+    module.write_text("v = 2\n")
+    assert _import_tree_digest(tmp_path) != baseline
+    (tmp_path / "alias.py").symlink_to(module)
+    with pytest.raises(ValueError, match="import entry differs"):
+        _import_tree_digest(tmp_path)
+
+
+@pytest.mark.parametrize("fault", [None, "collector", "framing", "finish"])
+def test_scalar_bootstrap_hands_off_only_after_owned_controller_exit(tmp_path, monkeypatch, fault):
+    monkeypatch.syspath_prepend(str(FIXTURE))
+    import run_pinned_quote as pinned
+
+    events = []
+    child = object()
+    scope = Mock()
+    scope.clock.return_value = 20
+    scope.remaining.return_value = pinned.SCALAR_SECONDS
+    scope.launch.return_value = child
+    scope._scopefull.records = {"result": SimpleNamespace(bind=lambda action: action)}
+    scope._scopefull.run.side_effect = lambda action: action()
+
+    def collect(process, *, timeout):
+        assert process is child and timeout == pinned.SCALAR_SECONDS
+        if fault == "collector":
+            raise ValueError("collector")
+        events.append("controller exited")
+        return b'[true, "bad"]' if fault == "framing" else b'[0, "source-only"]'
+
+    def finish():
+        assert events == ["controller exited"]
+        if fault == "finish":
+            raise ValueError("finish")
+        events.append("scope finished")
+
+    scope.collect_bounded_result.side_effect = collect
+    scope.finish.side_effect = finish
+    scope._success_handoff.side_effect = lambda: events.append("scope released")
+    join = SimpleNamespace(ExecutionResourceScope=Mock(return_value=scope), RESERVE_BYTES=2 << 30)
+    wheel = tmp_path / "retained.whl"
+    monkeypatch.setattr(pinned, "_load_runtime", lambda *_, **__: (join, tmp_path, wheel))
+    monkeypatch.setattr(pinned, "_scalar_policy", lambda _: object())
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("PYTHONPATH", "ignore")
+    monkeypatch.setenv("DYLD_INSERT_LIBRARIES", "ignore")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    args = ("--scalar", str(tmp_path), str(wheel), pinned.SCALAR_WHEEL,
+            "review", str(scratch), "libtest", pinned.SCALAR_LIBTEST)
+    if fault:
+        with pytest.raises(ValueError):
+            pinned._run_bootstrap(args)
+        scope._success_handoff.assert_not_called()
+        scope._failure_handoff.assert_called_once()
+    else:
+        assert pinned._run_bootstrap(args) == (0, "source-only")
+        assert events == ["controller exited", "scope finished", "scope released"]
+        scope._failure_handoff.assert_not_called()
+    launch = scope.launch.call_args
+    assert launch.args[1][1:4] == pinned.SCALAR_PYTHON_FLAGS
+    assert launch.args[1][5] == "--scalar-controller"
+    assert launch.kwargs["result_limit"] == pinned.SCALAR_RESULT_BYTES
+    assert set(launch.kwargs["env"]) <= {"HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE"}
+
+
+@pytest.mark.parametrize("status", [0, 1])
+def test_scalar_script_keeps_incidental_output_private(monkeypatch, capfd, status):
+    monkeypatch.syspath_prepend(str(FIXTURE))
+    import run_pinned_quote as pinned
+
+    def run(_):
+        os.write(1, b"private stdout\n")
+        os.write(2, b"private stderr\n")
+        return status, "final record"
+
+    monkeypatch.setattr(pinned, "_run_bootstrap", run)
+    stdout, stderr = os.dup(1), os.dup(2)
+    try:
+        assert pinned._script(["--scalar"]) == status
+    finally:
+        os.dup2(stdout, 1)
+        os.dup2(stderr, 2)
+        os.close(stdout)
+        os.close(stderr)
+    assert capfd.readouterr() == (("", "final record\n") if status else ("final record\n", ""))
 
 
 @pytest.mark.parametrize("case", [

@@ -23,21 +23,22 @@ class ExactWheelImports:
     def __init__(self, environment, archive, digest, *, no_site=False):
         # Python 3.13 sets the venv prefix in site.py. In the no-site scalar
         # entry, add exactly the verified venv's package directory ourselves.
-        prefix = sys.exec_prefix if not no_site else environment
+        prefix = sys.prefix if not no_site else environment
         if (not sys.flags.isolated or not sys.dont_write_bytecode
                 or Path(prefix).resolve() != environment
-                or (no_site and (not sys.flags.no_site or "site" in sys.modules))
+                or (no_site and (not sys.flags.no_site or "site" in sys.modules
+                                 or sys.pycache_prefix != "/dev/null"))
                 or Path(sys.executable) != environment / "bin/python"):
             raise ValueError("expected isolated frozen runtime")
-        self.site = Path(sysconfig.get_path(
-            "platlib", vars={"platbase": str(environment)} if no_site else None,
-        )).resolve(strict=True)
+        self.site = Path(sysconfig.get_path("platlib", vars={"platbase": str(environment)})
+                         if no_site else sysconfig.get_path("platlib")).resolve(strict=True)
         if not self.site.is_relative_to(environment):
             raise ValueError("unexpected runtime package directory")
-        cache = environment / ".publisher-header-no-bytecode"
-        if os.path.lexists(cache):
-            raise ValueError("publisher-header bytecode cache must be absent")
-        sys.pycache_prefix = str(cache)
+        if not no_site:
+            cache = environment / ".publisher-header-no-bytecode"
+            if os.path.lexists(cache):
+                raise ValueError("publisher-header bytecode cache must be absent")
+            sys.pycache_prefix = str(cache)
         if any(name == "pllm" or name.startswith("pllm.") for name in sys.modules):
             raise ValueError("publisher-header modules loaded before verification")
 
