@@ -48,28 +48,64 @@ oracle, and resource policy are independent of this setting.
 
 ### Generated 42-bit post-RMSNorm and MLP control (native run pending)
 
-Review the frozen commit before taking the native slot. Use a clean checkout
-at that SHA, a fresh serial adapter build, and a disposable standalone Cargo
-directory. Reuse only the reviewed pinned v1.6.1 install from the build above.
-Set `OPENFHE_INSTALL` to that absolute install path and `PYTHON_BIN` to the
-reviewed existing interpreter with the Darwin host observer available. Run
-from the frozen checkout root on Darwin:
+Review the frozen commit and tree below the dispatch before taking the native
+slot. Use a clean detached checkout at that SHA, a fresh serial adapter build,
+and a disposable standalone Cargo directory. Bind `OPENFHE_INSTALL` to the
+serial `target/openfhe-v1.6.1/install` and `PYTHON_BIN` to the existing
+`.venv/bin/python`, both absolute paths from the main checkout. Keep the
+isolated source first and exclude ignored binaries in its import roots.
+
+Pre-build pins observed on Darwin arm64 (SHA-256):
+
+| Input | Pin |
+| --- | --- |
+| CPython 3.13.15 resolved executable (`~/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/bin/python3.13`) | `7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d` |
+| `.venv/pyvenv.cfg` | `7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545` |
+| Frozen `python/pllm/runtime/host_swap.py` | `9126fa048ebace61bf1816eae57a9da083c9dcf7e0b1fce74eb28d4ca38804ce` |
+| Frozen `python/pllm/runtime/benchmark_resources.py` | `e3b598a406d81430273b3a7e0793671379e824874c193faa338e1f067a07b82e` |
+| Installed `psutil/_psutil_osx.abi3.so` (psutil 7.2.2) | `ff4568b9187ca7b37c5134aaf614ffb061e7fedccebd84158343afb05991b8e2` |
+| `lib/OpenFHE/OpenFHEConfig.cmake` (static, 64-bit, OpenMP off) | `c60612856acd2a1192e9ca7da69fc39564213024e774109529b84f4dab44482e` |
+| `lib/libOPENFHEpke_static.a` | `2b2907f3353b574e3ee34f3bb6345dcd05be23100919fbf0745a4201b0a1f75d` |
+| `lib/libOPENFHEcore_static.a` | `fa03ad534192711b791ecb8d850354c95782b6797d585f87f3e133fae3fc15ce` |
+| `lib/libOPENFHEbinfhe_static.a` | `f721d786aec236cffbf7bf1a6f1954c86ac95d2e5c36eca8bd306d9fb27d30f3` |
+
+The serial install's checkout identifies tag `v1.6.1`, commit
+`b59e1f291965f14fbee5172cd83a20f5b856204f`, tree
+`d377bab0e2062ff8eba59967b2e7e17a1d3441c1`. Before executing the control,
+compare the hashes above with `shasum -a 256`, and verify actual module paths
+with the same environment as the control. `host_swap` and
+`benchmark_resources` must resolve to the frozen checkout; `psutil` and
+`psutil._psutil_osx` to the pinned interpreter's venv. This control imports no
+PLLM native extension. The freshly linked probe and adapter have no reviewed
+hash yet. Record those after the authorized build, confirm only expected
+system dylibs with `otool -L`, and bind the exact executable digest before
+launch; an older linked probe cannot substitute.
 
 ```sh
 set -e
+unset PLLM_OPENFHE_OPENMP_LIBRARY CXXFLAGS RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
 test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
+test "$(git rev-parse HEAD^{tree})" = "$REVIEWED_TREE"
 test -z "$(git status --porcelain)"
+test -z "$(git ls-files --others --ignored --exclude-standard -- python examples benchmarks/native/openfhe_refresh)"
 mkdir -p "$PWD/target"
 run="$(mktemp -d "$PWD/target/post-mlp-42.XXXXXXXX")"
-uv tool run --from cmake==3.31.10 cmake -S benchmarks/native/openfhe_refresh \
-  -B "$run/ingress" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$OPENFHE_INSTALL"
-uv tool run --from cmake==3.31.10 cmake --build "$run/ingress" --parallel 1
+uv tool run --offline --from cmake==3.31.10 cmake -S benchmarks/native/openfhe_refresh \
+  -B "$run/ingress" -DCMAKE_BUILD_TYPE=Release -DOpenFHE_DIR="$OPENFHE_INSTALL/lib/OpenFHE"
+uv tool run --offline --from cmake==3.31.10 cmake --build "$run/ingress" --parallel 1
 PLLM_OPENFHE_PROBE_LIBDIR="$run/ingress" PLLM_OPENFHE_LIBDIR="$OPENFHE_INSTALL/lib" \
   CARGO_TARGET_DIR="$run/cargo" cargo +1.85.1 build --offline --locked --release -j1 \
   --manifest-path benchmarks/native/openfhe_refresh/Cargo.toml
 probe="$run/cargo/release/pllm-openfhe-refresh-probe"
-shasum -a 256 "$probe" >&2
-TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 \
+shasum -a 256 "$run/ingress/libpllm_openfhe_probe.a" "$probe" >&2
+otool -L "$probe" >&2
+```
+
+After artifact binding, run:
+
+```sh
+test "$(shasum -a 256 "$probe" | cut -d ' ' -f 1)" = "$REVIEWED_PROBE_SHA256"
+TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 \
   VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
   /usr/bin/timeout 300 "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_mlp_42 \
   --openfhe-probe "$probe"
@@ -84,19 +120,35 @@ and output checks and role retirement.
 Inputs are generated residuals at 20 towers. No checkpoint, earlier layer,
 or bootstrap runs. Four rows approach the `[1/128, 5/32]` endpoints from the
 inside (within `1e-15` at the closest rows); four cover retained repeated-token
-extrema and the assumed upstream margin. The client rejects out-of-domain
-generated input before context setup or key generation. The evaluator sees
+extrema and the assumed upstream margin. The client encloses each real row
+energy by outward-rounded squares and pairwise sums, refusing if the full
+interval is not inside the domain, before context setup or key generation.
+The evaluator sees
 ciphertexts and public fixture weights; only the local client decrypts the RMS
 and MLP terminal outputs. All slots are checked, including padding:
 RMS relative row L2 and absolute padding error ≤ `1e-7`, MLP absolute
 error ≤ `5e-5`. Native validation also checks the CKKS levels and scales.
 
-The static RMS plan prices 114/128 records and 193/195 live towers; held
-outputs from the first phase bring the second phase's provision to 205
-towers. The isolated aggregate peak is provisionally 4.87 GiB with margin;
+The original custody path failed the same 195-tower ceiling: retaining the
+skip operand while RMS runs yields 213 towers, or 225 including phase one's
+12 held towers. The corrected path sends the exact 20-tower ciphertext twice
+from the same client object through the existing bounded private pipe. The
+first deserialization has a single evaluator owner and retires after its
+last RMS use; the second is read only for the unchanged terminal
+`EvalAdd(delta, skip)`. The wire writes the same nominal scale and canonical
+RNS coefficients and restores the same level, tag, and noise degree on both
+reads. No CKKS operation, encryption, rescale or plaintext computation was
+added to recover the skip. This adds 83,886,096 local wire bytes across two
+phases and reserves 40 MiB for the client-held ciphertext during evaluation.
+
+The corrected static RMS path prices 114/128 records and 193/195 live
+towers; held phase-one outputs bring phase two to 205/207 towers. The
+isolated aggregate estimate is 5,286,465,845 B (4.92 GiB) with margin;
 6.96 GiB is the earlier provisional **composed** comparison. Neither is
-measured RSS for this control. This experiment cannot certify mixed-token
-energy, native upstream error, or the composed 42-bit profile.
+measured RSS for this control. The opt-in native row-boundary regression in
+`tests/test_openfhe_post_mlp_42.py` still needs the exact linked probe.
+Mixed-token energy, native upstream error, and the composed 42-bit profile
+remain uncertified.
 
 ### Other probe commands
 

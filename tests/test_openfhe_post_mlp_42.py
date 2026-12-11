@@ -1,4 +1,6 @@
-from functools import reduce
+from fractions import Fraction
+import os
+from subprocess import run
 from types import SimpleNamespace
 
 import numpy as np
@@ -15,19 +17,19 @@ def test_post_mlp_fixture_checks_endpoints_and_prices_held_outputs():
     endpoints = schedule["scaled_energies"][0]
     assert low <= endpoints[0] < low + 1e-15 < endpoints[1]
     assert endpoints[2] < high - 1e-15 < endpoints[-1] <= high
-    # The native client uses a sequential sum; check its binary64 form too.
     slots = np.frombuffer(data, dtype="<f8").reshape(2, control.WIDTH, control.STRIDE)
     for phase in slots:
-        for row in phase[:, :control.ROWS].T:
-            squares = reduce(float.__add__, (float(value) * float(value) for value in row), 0.0)
-            assert low <= 256 * (squares / control.WIDTH + 1e-6) <= high
+        control._row_preflight(phase[:, :control.ROWS].T)
         assert not phase[:, control.ROWS:].any()
     assert [q["operations"] for q in schedule["rms"]] == [114, 114]
     assert [q["live_towers"] for q in schedule["rms"]] == [193, 193]
+    assert [q["live_towers"] for q in schedule["rms_with_original_retained_skip"]] == [213, 213]
     assert schedule["tower_path"] == [20, 10, 9, 4, 3, 2]
     quote = control.resource_quote(data, plan, schedule)
     assert quote["peak_evaluation_live_towers_including_held_results"] == 205
-    assert quote["estimated_peak_bytes"] == 5_234_037_045
+    assert quote["original_peak_evaluation_live_towers_with_retained_skip"] == 225
+    assert quote["additional_request_wire_bytes"] == 83_886_096
+    assert quote["estimated_peak_bytes"] == 5_286_465_845
     assert control.verify(expected.astype("<f8").tobytes(), expected)["checked_terminal_slots"] == 16_384
 
 
@@ -40,12 +42,34 @@ def test_post_mlp_refuses_outside_either_endpoint(side):
         control._oracle(rows, np.ones(control.WIDTH), [np.eye(control.WIDTH)] * 3)
 
 
-def test_post_mlp_accepts_exact_endpoints_only_on_the_inside():
-    low, high = control.REPEATED_CONTROL
-    control._require_energy(np.array([low, high]))
-    for outside in (np.nextafter(low, -np.inf), np.nextafter(high, np.inf)):
-        with pytest.raises(ValueError, match="energy outside"):
-            control._require_energy(np.array([outside]))
+def _upper_endpoint_fixture():
+    value = float.fromhex("0x1.947097c36ce23p-6")
+    rows = np.full((control.ROWS, control.WIDTH), value)
+    assert 256 * (Fraction(value)**2 + Fraction(1e-6)) > Fraction(5, 32)
+    return rows
+
+
+def test_post_mlp_refuses_false_admission_at_row_preflight():
+    rows = _upper_endpoint_fixture()
+    with pytest.raises(ValueError, match="outside or uncertain"):
+        control._row_preflight(rows)
+    # This step inside the endpoint is still too close to certify.
+    inward = np.nextafter(rows, 0.0)
+    assert 256 * (Fraction(float(inward[0, 0]))**2 + Fraction(1e-6)) < Fraction(5, 32)
+    with pytest.raises(ValueError, match="outside or uncertain"):
+        control._row_preflight(inward)
+
+
+@pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_POST_MLP_PROBE"), reason="requires the frozen post-MLP probe")
+def test_post_mlp_native_client_refuses_false_admission_before_role_io():
+    rows = control._pack(_upper_endpoint_fixture()).astype("<f8").tobytes()
+    proc = run(
+        [os.environ["PLLM_OPENFHE_POST_MLP_PROBE"], "refresh-client-v1",
+         "2147483647", "2147483647", "--packed-inputs", "--post-mlp-42"],
+        input=rows * 2, capture_output=True, timeout=10, check=False,
+    )
+    assert proc.returncode != 0 and not proc.stdout
+    assert b"generated post-MLP input energy outside or uncertain at the fixed domain" in proc.stderr
 
 
 @pytest.mark.parametrize(("phase", "output", "slot", "error", "message"), [

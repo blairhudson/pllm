@@ -11,6 +11,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -955,8 +956,6 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
             "unused packed value");
     uint32_t live = inputs + retained_ciphertexts;
     auto live_towers = std::accumulate(towers.begin(), towers.begin() + inputs, 0U);
-    // The RMS input is already counted in live_towers even when retained
-    // by the caller: the fixed plan uses it through its final multiply.
     const auto retire = [&](uint32_t operand) {
         if (--uses[operand] == 0) {
             live_towers -= towers[operand];
@@ -1298,12 +1297,17 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     if (leveled) {
         report_continuation_peak("client keys retired");
     }
-    const auto encrypt_operand = [&](const double* start, uint32_t towers) {
+    const auto encrypt_operand = [&](const double* start, uint32_t towers, bool replay = false) {
         const auto plaintext = context->MakeCKKSPackedPlaintext(
             std::vector<double>(start, start + slots), 1, level + entry_towers - towers);
         const auto ciphertext = leveled ? context->Encrypt(keys.secretKey, plaintext)
                                                   : context->Encrypt(keys.publicKey, plaintext);
         write_refresh_ciphertext(request, context, ciphertext, towers, slots, leveled);
+        if (replay) {
+            // Same ciphertext object and exact wire encoding, with no second
+            // encryption. The evaluator reads this copy only at the final skip.
+            write_refresh_ciphertext(request, context, ciphertext, towers, slots, leveled);
+        }
     };
     const double* block_input = inputs;
     for (std::size_t phase = 0; phase < phases; ++phase) {
@@ -1317,7 +1321,7 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
             continue;
         }
         if (unary != UnaryMode::None) {
-            encrypt_operand(inputs + phase * slots, unary_towers(unary));
+            encrypt_operand(inputs + phase * slots, unary_towers(unary), post_mlp);
             continue;
         }
         if (block.heads) {
@@ -1520,15 +1524,10 @@ Ciphertext<DCRTPoly> canonical_continuation(const CryptoContext<DCRTPoly>& conte
 
 using MlpDiagonals = std::array<std::vector<double>, 3>;
 
-Ciphertext<DCRTPoly> evaluate_mlp(const CryptoContext<DCRTPoly>& context, Ciphertext<DCRTPoly> residual,
-                                  const PackedPlan& norm, const PackedPlan& silu, const MlpDiagonals& weights,
-                                  uint32_t rows, Ciphertext<DCRTPoly>* norm_output = nullptr) {
+Ciphertext<DCRTPoly> evaluate_mlp_delta(const CryptoContext<DCRTPoly>& context, Ciphertext<DCRTPoly> normalized,
+                                       const PackedPlan& silu, const MlpDiagonals& weights, uint32_t rows) {
     constexpr auto stride = PackedBlock::feature_stride;
     constexpr auto width = refresh_slots / stride;
-    auto normalized = evaluate_packed_plan(context, norm, {residual}, true);
-    if (norm_output != nullptr) {
-        *norm_output = normalized;
-    }
     std::vector<Ciphertext<DCRTPoly>> tiles(1);
     accumulate_dense_projection(context, normalized, weights[0].data(), rows, width, stride, false, tiles);
     auto gate = canonical_continuation(context, std::move(tiles[0]), 9);
@@ -1542,7 +1541,14 @@ Ciphertext<DCRTPoly> evaluate_mlp(const CryptoContext<DCRTPoly>& context, Cipher
     context->GetScheme()->ModReduceInternalInPlace(gated, 1);
     gated = canonical_continuation(context, std::move(gated), 3);
     accumulate_dense_projection(context, gated, weights[2].data(), rows, width, stride, false, tiles);
-    auto delta = canonical_continuation(context, std::move(tiles[0]), entry_towers);
+    return canonical_continuation(context, std::move(tiles[0]), entry_towers);
+}
+
+Ciphertext<DCRTPoly> evaluate_mlp(const CryptoContext<DCRTPoly>& context, Ciphertext<DCRTPoly> residual,
+                                  const PackedPlan& norm, const PackedPlan& silu, const MlpDiagonals& weights,
+                                  uint32_t rows) {
+    auto delta = evaluate_mlp_delta(context, evaluate_packed_plan(context, norm, {residual}, true),
+                                    silu, weights, rows);
     return canonical_continuation(context, context->EvalAdd(delta, residual), entry_towers);
 }
 
@@ -1678,9 +1684,9 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
                     post_mlp ? phase * reply_towers : 0));
             }
             // In phase two, SiLU overlaps the first reply pair and this
-            // phase's residual, up projection and RMS output.
-            silu = read_packed_plan(plan, context, indices, slots, post_mlp ? 5 : 2, {}, unary, 9, 4,
-                                   post_mlp ? reply_towers + post_mlp_input_towers + 9 + post_mlp_norm_towers : 0);
+            // phase's up projection and RMS output.
+            silu = read_packed_plan(plan, context, indices, slots, post_mlp ? 4 : 2, {}, unary, 9, 4,
+                                   post_mlp ? reply_towers + 9 + post_mlp_norm_towers : 0);
             for (auto& weights : mlp) {
                 weights = read_block_diagonals(plan, refresh_slots / PackedBlock::feature_stride, context, indices);
             }
@@ -1726,8 +1732,13 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
             const auto started = Clock::now();
             stage_keys->enter(KeyStage::Mlp);
             const auto offset = phase * outputs_per_phase;
-            results[offset + 1] = evaluate_mlp(context, read_packed_input(post_mlp_input_towers),
-                post_normalization[phase], silu, mlp, PackedBlock::max_rows, &results[offset]);
+            std::vector<Ciphertext<DCRTPoly>> norm_inputs;
+            norm_inputs.push_back(read_packed_input(post_mlp_input_towers));
+            require(norm_inputs.front().use_count() == 1, "post-MLP RMS input has a second evaluator owner");
+            results[offset] = evaluate_packed_plan(context, post_normalization[phase], std::move(norm_inputs), true);
+            auto delta = evaluate_mlp_delta(context, results[offset], silu, mlp, PackedBlock::max_rows);
+            auto skip = read_packed_input(post_mlp_input_towers);
+            results[offset + 1] = canonical_continuation(context, context->EvalAdd(delta, skip), entry_towers);
             check_continuation_state(context, results[offset], post_mlp_norm_towers, true);
             check_continuation_state(context, results[offset + 1], entry_towers, true);
             post_normalization[phase] = {};
@@ -1869,7 +1880,8 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
         // The wire writes one f64 scale and two fixed-width RNS polynomials.
         const auto ring = crypto->GetElementParams()->GetRingDimension();
         const auto frame_bytes = [ring](uint32_t towers) { return 8 + 2ULL * ring * towers * 8; };
-        const auto request_bytes = composed ? frame_bytes(unary_towers(unary)) + block.tiles() * frame_bytes(block.residual_towers())
+        const auto request_bytes = post_mlp ? 2 * frame_bytes(post_mlp_input_towers)
+            : composed ? frame_bytes(unary_towers(unary)) + block.tiles() * frame_bytes(block.residual_towers())
             : block.heads
             ? (block.groups + block.heads) * frame_bytes(block.score_towers())
                 + block.groups * frame_bytes(block.value_towers())
@@ -2129,20 +2141,36 @@ extern "C" int pllm_openfhe_refresh_client(
             constexpr auto stride = PackedBlock::feature_stride;
             constexpr auto rows = PackedBlock::max_rows;
             constexpr auto width = refresh_slots / stride;
+            static_assert(std::numeric_limits<double>::is_iec559 && width == 128);
+            const auto infinity = std::numeric_limits<double>::infinity();
             for (std::size_t phase = 0; phase < phases; ++phase) {
-                std::array<long double, rows> squares{};
-                for (uint32_t slot = 0; slot < slots; ++slot) {
-                    const auto value = static_cast<long double>(inputs[phase * slots + slot]);
-                    const auto row = slot % stride;
-                    require(std::isfinite(value) && (row < rows || value == 0), "invalid generated post-MLP input");
-                    if (row < rows) {
-                        squares[row] += value * value;
+                for (uint32_t row = 0; row < stride; ++row) {
+                    std::array<double, width> lower{}, upper{};
+                    for (uint32_t feature = 0; feature < width; ++feature) {
+                        const auto value = inputs[phase * slots + feature * stride + row];
+                        require(std::isfinite(value) && (row < rows || value == 0),
+                                "invalid generated post-MLP input");
+                        if (row < rows) {
+                            const double square = value * value;
+                            lower[feature] = std::nextafter(square, -infinity);
+                            upper[feature] = std::nextafter(square, infinity);
+                        }
                     }
-                }
-                for (const auto squared : squares) {
-                    const auto energy = 256 * (squared / width + static_cast<long double>(1e-6));
-                    require(energy >= 1.0L / 128 && energy <= 5.0L / 32,
-                            "generated post-MLP input energy outside the fixed domain");
+                    if (row >= rows) {
+                        continue;
+                    }
+                    // Outward at each rounded step. Pairwise reduction
+                    // avoids widening by 128 sequential additions.
+                    for (uint32_t count = width; count > 1; count /= 2) {
+                        for (uint32_t i = 0; i < count / 2; ++i) {
+                            lower[i] = std::nextafter(lower[2 * i] + lower[2 * i + 1], -infinity);
+                            upper[i] = std::nextafter(upper[2 * i] + upper[2 * i + 1], infinity);
+                        }
+                    }
+                    const double low = std::nextafter(2 * lower[0] + 256 * 1e-6, -infinity);
+                    const double high = std::nextafter(2 * upper[0] + 256 * 1e-6, infinity);
+                    require(low >= 1.0 / 128 && high <= 5.0 / 32,
+                            "generated post-MLP input energy outside or uncertain at the fixed domain");
                 }
             }
         }

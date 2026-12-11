@@ -156,11 +156,13 @@ def screen(bits):
     }
 
 
-def _schedule_quote(plan, output):
+def _schedule_quote(plan, output, *, retained_inputs=()):
     steps = [unpack_from("<HHH", record) for record in plan.records]
     inputs = len(plan.towers) - len(steps)
     operands = [(left, rhs) if op in (0, 1) else (left,) for op, left, rhs in steps]
     uses = Counter(operand for step in operands for operand in step)
+    # A caller-owned input stays resident after its last packed operation.
+    uses.update(retained_inputs)
     live = sum(plan.towers[:inputs])
     peak = live
     for tower_count, step in zip(plan.towers[inputs:], operands, strict=True):

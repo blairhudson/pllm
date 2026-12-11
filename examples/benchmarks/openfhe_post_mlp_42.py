@@ -51,19 +51,30 @@ def _generated_rows(energies, *, phase):
     return directions * (rms / math.sqrt(1.25))[:, None]
 
 
-def _require_energy(energy):
+def _row_preflight(residual):
     low, high = REPEATED_CONTROL
-    if not np.all(np.isfinite(energy) & (energy >= low) & (energy <= high)):
-        raise ValueError("generated post-MLP energy outside the fixed domain")
+    if residual.shape != (ROWS, WIDTH) or not np.isfinite(residual).all():
+        raise ValueError("invalid generated post-MLP rows")
+    # Mirror the native client: enclose the real energy of the binary64
+    # payload with pairwise outward-rounded sums, including each square.
+    with np.errstate(over="ignore", under="ignore"):
+        squares = np.square(residual)
+        for endpoint, direction in ((low, -np.inf), (high, np.inf)):
+            bound = np.nextafter(squares, direction)
+            while bound.shape[1] > 1:
+                bound = np.nextafter(bound[:, ::2] + bound[:, 1::2], direction)
+            bound = np.nextafter(2 * bound[:, 0] + 256 * TRAINED_POST_RMS.epsilon, direction)
+            if not np.all(bound >= endpoint if direction < 0 else bound <= endpoint):
+                raise ValueError("generated post-MLP input energy outside or uncertain at the fixed domain")
 
 
 def _oracle(residual, gamma, weights):
+    _row_preflight(residual)
     profile = TRAINED_POST_RMS
     energy = np.array([
         (math.fsum(float(x)**2 for x in row) / WIDTH + profile.epsilon) * profile.gain**2
         for row in residual
     ])
-    _require_energy(energy)
     normalized = (profile.gain * residual / np.sqrt(energy)[:, None]) * gamma
     gate, up = (normalized @ weight.T for weight in weights[:2])
     if not np.all(np.abs(gate) <= GATE_RANGE):
@@ -74,8 +85,7 @@ def _oracle(residual, gamma, weights):
 
 def fixture():
     low, high = REPEATED_CONTROL
-    # Closest intended endpoint fixtures allow a small binary64 summation
-    # margin for the native client, including arm64 long double == double.
+    # Closest intended endpoint fixtures allow a small margin for outward rounding.
     endpoint_guard = 16 * np.finfo(float).eps
     energies = (
         [low * (1 + endpoint_guard), low + 2**-20, high - 2**-20, high * (1 - endpoint_guard)],
@@ -86,7 +96,7 @@ def fixture():
     weights = [np.eye(WIDTH) * strength + rng.choice((-2**-12, 2**-12), (WIDTH, WIDTH))
                for strength in (0.75, 0.5, 0.25)]
     coeff, approximation_bound = chebyshev_seed(REPEATED_CONTROL)
-    inputs, parts, expected, measured_energy, quotes = [], [], [], [], []
+    inputs, parts, expected, measured_energy, quotes, retained_quotes = [], [], [], [], [], []
     for phase, target in enumerate(energies):
         rows = _generated_rows(target, phase=phase)
         result, energy = _oracle(rows, gamma, weights)
@@ -95,6 +105,7 @@ def fixture():
             REPEATED_CONTROL, 0, ENTRY_TOWERS, gamma, ROWS,
         )
         quotes.append(_schedule_quote(plan, out))
+        retained_quotes.append(_schedule_quote(plan, out, retained_inputs=(0,)))
         parts.append(plan.encode(out, output_towers=RMS_TOWERS))
         inputs.append(_pack(rows))
         expected.append(result)
@@ -115,6 +126,7 @@ def fixture():
         "scaled_energies": measured_energy,
         "series_relative_bound_before_coefficient_rounding": approximation_bound,
         "rms": quotes,
+        "rms_with_original_retained_skip": retained_quotes,
         "silu": silu_quote,
         "packed_operation_limit": PLAN_LIMIT,
         "rms_live_tower_limit": LIVE_CAP,
@@ -130,18 +142,19 @@ def resource_quote(data, plan, schedule):
     # role contexts, streaming one key, HYBRID and native arithmetic scratch.
     retained = RMS_TOWERS + TERMINAL_TOWERS
     rms_live = max(q["live_towers"] for q in schedule["rms"])
-    # Dense: eight baby operands, up to three accumulators/terms, and the
-    # current residual plus a held gate. SiLU also retains RMS, up, residual.
-    dense_live = 8 * RMS_TOWERS + 3 * 9 + ENTRY_TOWERS + 9
-    silu_live = schedule["silu"]["live_towers"] + RMS_TOWERS + 9 + ENTRY_TOWERS
-    live = max(rms_live, dense_live, silu_live) + retained
+    # Dense: eight baby operands, up to three accumulators/terms, and a held
+    # gate. SiLU also retains RMS and up. The skip is read at terminal add.
+    dense_live = 8 * RMS_TOWERS + 3 * 9 + 9
+    silu_live = schedule["silu"]["live_towers"] + RMS_TOWERS + 9
+    skip_live = RMS_TOWERS + 2 * ENTRY_TOWERS + 3 * TERMINAL_TOWERS
+    live = max(rms_live, dense_live, silu_live, skip_live) + retained
     if live > LIVE_CAP + retained:
         raise ValueError("post-MLP phase exceeds its live-tower allowance")
     common = (640 + 128) * mib
     phases = {
         "key_spooling": key_bytes + 512 * mib,
         "key_import": (len(ROTATIONS) + 1) * key_bytes + (416 + 320) * mib + 2 * ENTRY_TOWERS * mib,
-        "evaluation": (len(ROTATIONS) + 2) * key_bytes + (416 + 320) * mib + 2 * live * mib,
+        "evaluation": (len(ROTATIONS) + 2) * key_bytes + (416 + 320) * mib + 2 * (live + ENTRY_TOWERS) * mib,
         "reply_after_keys_retire": (416 + 320) * mib + 4 * retained * mib,
     }
     quote = refresh_memory_quote(common + max(phases.values()), 3 * len(data) + 2 * len(plan) + 2 * mib)
@@ -153,6 +166,10 @@ def resource_quote(data, plan, schedule):
         "prior_composed_estimated_peak_gib": 6.96,
         "phase_basis_bytes": phases, "common_basis_bytes": common,
         "peak_evaluation_live_towers_including_held_results": live,
+        "original_peak_evaluation_live_towers_with_retained_skip":
+            max(q["live_towers"] for q in schedule["rms_with_original_retained_skip"]) + retained,
+        "client_replay_ciphertext_allowance_bytes": 2 * ENTRY_TOWERS * mib,
+        "additional_request_wire_bytes": 2 * (8 + 2 * ENTRY_TOWERS * mib),
         "minimum_scratch_disk_bytes": max(TRAINED_LIVE_SCRATCH_FLOOR, (len(ROTATIONS) + 1) * key_bytes + len(plan)),
         "rotation_keys": ROTATIONS, "relinearization_keys": 1,
     }
