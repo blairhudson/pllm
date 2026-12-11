@@ -1495,3 +1495,50 @@ already-accepted local import visible in late failures. Review provenance
 and the combined transcript—including failure timing and exact partial
 delivery/retirement views—before protected integration. This packet stages
 source and expectations for review; it does not authorize real delivery.
+
+#### Distinct generated BF16 source profile
+
+`benchmarks/research/sigma_gate_up_envelope.py::generated_source_profile`
+recomputes the BF16 gamma (`7d58693a` in Q12), both 896-input gate/up
+envelopes and certificate `e306bf09`. The Rust source test at `pair_binding`
+checks the actual ordered `PairPermit` operands against the 48/128 bounds
+and certificate before staging. It rejects either out-of-envelope branch
+and an in-range coefficient substitution. The existing acknowledgement
+profile (`d11f98f2` gamma) and its control roots stay frozen.
+
+The local range discriminator uses independent BF16 and ordered Q12 pins
+for nonzero O and down matrices, both `[896,1]`. `admit_retaining` checks the
+original pinned `AttentionValues` owner and four original skip masks, a
+fixed 48/128 down quote, and exact coefficients before O output issuance.
+The test oracle checks retained, unfloored Q24 at three lanes. Down headroom
+accounts for up to 780,140,544 Q24 before the residual add. This discriminator
+does not create replacement gate/up owners to drive down.
+
+**Logical overlap.** Range preflight temporarily holds a 7,168-byte down
+sum vector and one tile descriptor vector in `TiledProjection::new`; both
+retire before typed O issuance. Public fixture coefficient arrays are live
+through admission (14,336 bytes combined in decoded ring form); that is
+fixture stack storage, separate from the arithmetic ledger. Retention
+keeps 7,168 additional bytes per principal live while the first norm borrows
+the very same Q24 backings, plus the dealer's attempt lease. The refund
+assertion observes these leases after backing destruction and before refund.
+Native refresh would add the frozen 163,159 dealer / 161,525 per evaluator
+increments to the **entire** live pair and predecessor ledger (plus 915 on
+the dealer for the splice case). These are logical quotes, not RSS.
+
+**Unwired owner seam.** `RangePin` and `pair_binding` share fixed profile
+metadata but currently run in separate fixtures. `PairPermit` has no typed
+transfer into `rmsnorm_down::Pin::capture`: that capture requires both
+same-request down input owners up front, while the genuine gate/up outputs
+exist only after the first norm. Keep the already-bound O+skip owner intact
+while admitting the later, source/row/issuance-bound successor; do not wire
+placeholder roots through this dependency. Separately, the native refresh
+needs an owning transition from the dealer permit's two projected masks to
+independent ring40 roots and canonical `P−S`, plus an evaluator transition
+from the common masked dots to a staged `Party` and refreshed input under
+one spend-and-retire owner. `transport::import_party` parses keys but
+explicitly leaves monotonic admission to its caller; it cannot yield a
+receipt by itself. Review that ownership and charge transfer, the private
+delivery transcript, and burn-before-refund on late role-1 failure before
+wiring real `IMPORTED` receipts or a successor marker. Frozen mock
+`DELIVERED`/callback hooks do not implement this seam.

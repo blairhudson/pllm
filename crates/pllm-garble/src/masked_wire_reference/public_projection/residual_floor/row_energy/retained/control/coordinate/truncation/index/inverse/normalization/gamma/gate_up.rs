@@ -1,6 +1,7 @@
 //! Generated role-local pair authorization. The projections remain coupled
 //! linear images of gamma's words; no new mask or activation material exists.
 use super::*;
+use crate::masked_wire_reference::public_projection::residual_floor::row_energy::retained::generated_source_pair;
 use pllm_core::streamed_matrix::{accumulate_resident, MatrixGeometry, MatrixLayout};
 use std::cell::Cell;
 use zeroize::Zeroize;
@@ -46,11 +47,17 @@ fn pair_binding(
     let inverse = (square_limit.isqrt() as u64).min(native::TABLE_MAX);
     let first = (BOUND * inverse).div_ceil(1 << SHIFT);
     let second = (u128::from(first) * u128::from(i16::MIN.unsigned_abs())).div_ceil(1 << SHIFT);
+    scanned.set(true);
+    // Certify the exact PairPermit operands before staging and before
+    // allocating the pair binding hash state. Legacy bindings stay intact.
+    let source_profile = generated_source_pair::digest(gamma.codes) == generated_source_pair::GAMMA;
+    if source_profile {
+        generated_source_pair::certify(guard, gamma.codes, rows)?;
+    }
     let mut h = Sha256::new()
         .chain_update(b"pllm.sigma.generated.post-norm-pair.v1\0q12*q12->q24|gate,up\0")
         .chain_update(row_key(row))
         .chain_update(actual);
-    scanned.set(true);
     for coefficients in rows {
         let mut l1 = 0u128;
         for &code in coefficients {
@@ -60,6 +67,9 @@ fn pair_binding(
         if second * l1 >= u128::from(PRODUCT_LIMIT) {
             return Err(Error::Domain);
         }
+    }
+    if source_profile {
+        h.update(generated_source_pair::CERTIFICATE);
     }
     Ok(h.finalize().into())
 }
@@ -174,6 +184,74 @@ fn project<'a>(
         *dot &= RING_MASK;
     }
     live(deadline)
+}
+
+#[test]
+fn distinct_source_pair_checks_actual_operands_before_staging() {
+    let gamma_codes = generated_source_pair::decode_bf16(
+        std::array::from_fn(|lane| {
+            [0x4050, 0xc100, 0x3f80, 0xbf00, 0, 0x3980, 0xb980, 0x3f80][lane % 8]
+        }),
+        *b"\xf3\x84\xc1\x41\xd9\xfe\x9c\x47\x03\x78\x45\x9b\xa1\xa0\x21\xc8\x5b\xf5\x71\x3e\x38\x52\x3e\x93\x17\x21\x6f\x9c\x05\x32\x2b",
+    );
+    let row = |tiles: [i16; 4], lane_one| {
+        let mut row = std::array::from_fn(|lane| tiles[lane / MAX_LANES]);
+        row[1] = lane_one;
+        row
+    };
+    let gate = row([2, -3, 4, -6], 159);
+    let up = row([-8, 10, -11, 13], -236);
+    let guard = 15_032;
+    let position = Position {
+        plan: [1; 32],
+        request: [2; 32],
+        session: [3; 32],
+        operation: [4; 32],
+        first_tensor_index: 0,
+        consumer: [5; 32],
+        use_ordinal: 0,
+    };
+    let gamma = PublicGamma::bind_at_guard(
+        PublicGammaPin {
+            source: [6; 32],
+            norm_site: position.operation,
+            commitment: PublicGamma::commitment_at_guard(
+                [6; 32],
+                position.operation,
+                guard,
+                &gamma_codes,
+            )
+            .unwrap(),
+        },
+        guard,
+        &gamma_codes,
+    )
+    .unwrap();
+    let scanned = Cell::new(false);
+    let bind = |rows| {
+        pair_binding(
+            [7; 32],
+            GammaSchedule {
+                row: position,
+                binding: [7; 32],
+            },
+            position,
+            &gamma,
+            rows,
+            &scanned,
+        )
+    };
+    assert!(bind([&gate, &up]).is_ok());
+    assert!(scanned.get());
+    let mut wide_gate = gate;
+    wide_gate[1] += 1;
+    let mut wide_up = up;
+    wide_up[1] -= 1;
+    assert!(matches!(bind([&wide_gate, &up]), Err(Error::Domain)));
+    assert!(matches!(bind([&gate, &wide_up]), Err(Error::Domain)));
+    let mut replaced = gate;
+    replaced[1] -= 1;
+    assert!(matches!(bind([&replaced, &up]), Err(Error::Context)));
 }
 
 impl<'b, Link: ControlLink> AcceptedGamma<'b, Link> {

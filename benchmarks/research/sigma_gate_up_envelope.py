@@ -59,16 +59,28 @@ def fits(interval: tuple[int, int], limit: int) -> bool:
     return -limit <= lo <= hi <= limit
 
 
-def certificate() -> dict:
-    intervals = tuple(map(gamma_interval, GAMMA))
+def certificate(*, bf16_source: bool = False) -> dict:
+    gamma = GAMMA
+    if bf16_source:
+        # Read the BF16 encodings back before deriving Q12 bounds.
+        raw_gamma = _bf16_bytes(gamma)
+        gamma = tuple(_bf16_codes(raw_gamma))
+        assert hashlib.sha256(raw_gamma).hexdigest() == (
+            "f384c141d9fe9c470378459ba1a021c85bf5713e385cab23e9317216f9c0532b"
+        )
+    intervals = tuple(map(gamma_interval, gamma))
     rows = (coefficient_row((2, -3, 4, -6), 159),
             coefficient_row((-8, 10, -11, 13), -236))
     refusals = (coefficient_row((2, -3, 4, -6), 160),
                 coefficient_row((-8, 10, -11, 13), -237))
     bounds = tuple(dot_interval(intervals, row) for row in rows)
     refused = tuple(dot_interval(intervals, row) for row in refusals)
-    assert bounds == ((-804479904, 804481160), (-2147087600, 2147085856))
-    assert refused == ((-805464576, 805465840), (-2148072280, 2148070528))
+    if bf16_source:
+        assert bounds == ((-804503136, 804504392), (-2147156368, 2147154544))
+        assert refused == ((-805487808, 805489072), (-2148141048, 2148139216))
+    else:
+        assert bounds == ((-804479904, 804481160), (-2147087600, 2147085856))
+        assert refused == ((-805464576, 805465840), (-2148072280, 2148070528))
     for row, bound, rejected, limit in zip(rows, bounds, refused, LIMITS, strict=True):
         assert fits(bound, limit) and not fits(rejected, limit)
         assert fits((-limit, limit), limit)
@@ -81,7 +93,7 @@ def certificate() -> dict:
                           for code, interval in zip(row, intervals, strict=True))
             assert witness == bound[end]
 
-    gamma_digest = hashlib.sha256(struct.pack("<896h", *GAMMA)).digest()
+    gamma_digest = hashlib.sha256(struct.pack("<896h", *gamma)).digest()
     row_digests = tuple(hashlib.sha256(struct.pack("<896h", *row)).digest() for row in rows)
     statement = hashlib.sha256(b"pllm.sigma.generated.gate-up-envelope.v1\0"
                                b"recsqrt-floor-floor|q12*q12->q24|gate,up\0")
@@ -93,7 +105,10 @@ def certificate() -> dict:
         statement.update(digest)
         statement.update(struct.pack("<qqQ", *bound, limit))
     numeric_binding = statement.hexdigest()
-    assert numeric_binding == "3d2ca6bf2183a71e7e0ed93da576824153d2453dc0fbd11150722a5a6266186d"
+    assert numeric_binding == (
+        "e306bf097fb86013fbc26077e3610e36776e344a253f98743b8eb36a6ab45c39" if bf16_source
+        else "3d2ca6bf2183a71e7e0ed93da576824153d2453dc0fbd11150722a5a6266186d"
+    )
     return {
         "normalized_q12": normalized_interval(),
         "gamma_q12_sha256": gamma_digest.hex(),
@@ -103,6 +118,44 @@ def certificate() -> dict:
         "limits_q24": LIMITS,
         "numeric_binding_sha256": numeric_binding,
     }
+
+
+def _bf16_bytes(codes: tuple[int, ...]) -> bytes:
+    words = []
+    for code in codes:
+        word, = struct.unpack("<I", struct.pack("<f", code / Q12))
+        words.append((word + 0x7FFF + ((word >> 16) & 1)) >> 16)
+    return struct.pack(f"<{len(words)}H", *words)
+
+
+def _bf16_codes(raw: bytes):
+    for (word,) in struct.iter_unpack("<H", raw):
+        value, = struct.unpack("<f", struct.pack("<I", word << 16))
+        yield int(value // (1 / Q12))
+
+
+def generated_source_profile() -> dict:
+    """Independent oracle for the Rust range and PairPermit source tests."""
+    report = certificate(bf16_source=True)
+    o = (3, -17) + (0,) * (WIDTH - 3) + (5,)
+    down = (31, -2) + (0,) * (WIDTH - 3) + (-7,)
+    for name, codes, raw_hash, q12_hash in (
+        ("o", o, "f88897ecd14198162bfbed7e607be1ff7d4ae3ff3010e3d4e219bafc7cc6175b",
+         "089d0bce4664460a6d0e10027d16a7f4d50966c03fe83993d2775cad61a43824"),
+        ("down", down, "793897c72f82959b69699a58e5ed019c31c1115c42b8532e546243af14fbe513",
+         "218f45c4beb5c768b926f36ace90a35146461af1f406223dec74ddc103843454"),
+    ):
+        raw = _bf16_bytes(codes)
+        assert hashlib.sha256(raw).hexdigest() == raw_hash
+        ordered = struct.pack("<896h", *_bf16_codes(raw))
+        assert hashlib.sha256(ordered).hexdigest() == q12_hash
+        report[f"{name}_q12_sha256"] = q12_hash
+    residual = (-7 * o[0] + 3 * Q12, -7 * o[1] - 2 * Q12, -7 * o[-1])
+    down_bound = max(map(abs, down)) * 48 * 128 * Q12
+    assert residual == (12_267, -8_073, -35)
+    assert down_bound == 780_140_544
+    assert max(map(abs, residual)) + down_bound < 1 << 31
+    return {**report, "original_q24": residual, "down_q24_bound": down_bound}
 
 
 if __name__ == "__main__":

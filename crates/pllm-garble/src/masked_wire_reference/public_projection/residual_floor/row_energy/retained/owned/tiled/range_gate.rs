@@ -1,5 +1,6 @@
 //! Generated precondition. The down bound comes from the native schedule.
 use super::*;
+use crate::masked_wire_reference::public_projection::residual_floor::row_energy::retained::generated_source_pair;
 use crate::masked_wire_reference::typed::{
     public_projection_residual::generated_tiled_o_digest, rmsnorm_range_inputs::range_input,
     DealerMaskFor, GeneratedPinnedAttentionValuesMask, LocalDealerFor, Ring,
@@ -37,6 +38,18 @@ pub(super) fn ordered_codes(words: &[u64], bits: u8) -> Result<[u8; 32], Error> 
 }
 
 impl RangePin {
+    pub(super) fn generated_source_pair(phase: Phase, down_predecessor: [u8; 32]) -> Self {
+        Self {
+            phase,
+            down_predecessor,
+            projection: generated_source_pair::CERTIFICATE,
+            o_q12: generated_source_pair::O_Q12,
+            down_q12: generated_source_pair::DOWN_Q12,
+            down_inputs: 1,
+            gate_up: generated_source_pair::LIMITS,
+        }
+    }
+
     /// Bind the phase and exact request/row to the original typed input masks.
     /// The expected binding is captured before substitutable execution inputs.
     pub(super) fn bind<C: AllocationContext>(
@@ -47,6 +60,14 @@ impl RangePin {
         context: &GeneratedPinnedAttentionValuesMask<C>,
         skip: &[DealerMaskFor<C, Ring>; 4],
     ) -> Result<([u8; 32], [[i128; 2]; 5]), Error> {
+        if self.projection == generated_source_pair::CERTIFICATE
+            && (self.o_q12 != generated_source_pair::O_Q12
+                || self.down_q12 != generated_source_pair::DOWN_Q12
+                || self.down_inputs != 1
+                || self.gate_up != generated_source_pair::LIMITS)
+        {
+            return Err(Error::Context);
+        }
         let output = o.output_tiles[0].identity();
         let residual = output.producer();
         let source: [u8; 32] = Sha256::digest(b"fixture/generated-qwen2-norm").into();

@@ -8,6 +8,8 @@ pub(in crate::masked_wire_reference) const WIDTH: usize = 896;
 pub const GENERATED_ENERGY_GUARD: u64 = 15_032;
 
 mod control;
+#[cfg(test)]
+mod generated_source_pair;
 mod owned;
 mod producer_range;
 mod row_sum;

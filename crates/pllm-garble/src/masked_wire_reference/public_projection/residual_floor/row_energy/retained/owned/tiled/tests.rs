@@ -1,5 +1,6 @@
 use super::super::tests::{budgets, position};
 use super::*;
+use crate::masked_wire_reference::public_projection::residual_floor::row_energy::retained::generated_source_pair;
 use crate::masked_wire_reference::typed::{
     approved_implementation, causal_softmax_bootstrap_bytes, causal_softmax_from_reserved,
     causal_softmax_resources,
@@ -593,6 +594,111 @@ fn generated_rmsnorm_range_gate_binds_inputs_before_issuance() {
             budgets.iter().all(|budget| budget.used_bytes() == 0),
             "{fault}"
         );
+    }
+}
+
+#[test]
+fn distinct_source_range_admission_retains_unfloored_q24() {
+    let first = position();
+    let second = Position {
+        operation: [71; 32],
+        consumer: [72; 32],
+        use_ordinal: first.use_ordinal + 1,
+        ..first
+    };
+    // Exact generated BF16 [896,1] matrices, output-major. A single down
+    // lane is also the complete tiled input axis. Hash raw bytes before cast.
+    let decode = |first: u16, second, last, raw_pin: [u8; 32], bits| {
+        let mut raw = [0u16; WIDTH];
+        raw[0] = first;
+        raw[1] = second;
+        raw[WIDTH - 1] = last;
+        generated_source_pair::decode_bf16(raw, raw_pin)
+            .map(|code| i64::from(code) as u64 & mask(bits))
+    };
+    let weights = decode(
+        0x3a40, 0xbb88, 0x3aa0,
+        *b"\xf8\x88\x97\xec\xd1\x41\x98\x16\x2b\xfb\xed\x7e\x60\x7b\xe1\xff\x7d\x4a\xe3\xff\x30\x10\xe3\xd4\xe2\x19\xba\xfc\x7c\xc6\x17\x5b",
+        50,
+    );
+    let down = decode(
+        0x3bf8, 0xba00, 0xbae0,
+        *b"\x79\x38\x97\xc7\x2f\x82\x95\x9b\x69\x69\x9a\x58\xe5\xed\x01\x9c\x31\xc1\x11\x5c\x42\xb8\x53\x2e\x54\x62\x43\xaf\x14\xfb\xe5\x13",
+        N,
+    );
+    let typed = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let origin = typed.budget().used_bytes();
+    let budgets = budgets();
+    let source = Sha256::digest(b"fixture/generated-qwen2-norm").into();
+    let pin = range_gate::RangePin::generated_source_pair(range_gate::Phase::Decode, [13; 32]);
+    let mut skip_words = [0; WIDTH];
+    skip_words[..2].copy_from_slice(&[3, -2]);
+    for fault in ["none", "down-order", "skip-owner", "bounds"] {
+        let (mut dealer, o, skip, [s0, s1]) =
+            skip_roots(first, source, &typed, &weights, &skip_words);
+        let (context, [x0, x1]) =
+            pinned_context(&mut dealer, &typed, o.context, -7, false).unwrap();
+        let mut inputs = range_gate::Inputs { context, skip };
+        let (expected, _) = pin
+            .bind(first, &o, &dealer, &inputs.context, &inputs.skip)
+            .unwrap();
+        let mut proposed = pin;
+        let mut runtime_down = down;
+        match fault {
+            "down-order" => runtime_down.swap(0, 1),
+            "skip-owner" => {
+                let (foreign, _) = dealer
+                    .prepare_root(o.skip_tiles[0], BoundRange::new(-4, 5).unwrap(), RESIDUAL)
+                    .unwrap()
+                    .encode(&skip_words[..256])
+                    .unwrap();
+                inputs.skip[0] = foreign;
+            }
+            "bounds" => proposed.gate_up = [1, 1],
+            _ => (),
+        }
+        let before = issuance_count(&dealer);
+        let admitted = range_gate::admit_retaining(
+            &mut dealer,
+            first,
+            proposed,
+            expected,
+            o,
+            &weights,
+            &runtime_down,
+            inputs,
+            budgets.each_ref(),
+            second,
+            None,
+        );
+        if fault == "none" {
+            let (request, [mut left, mut right]) = admitted.unwrap();
+            left.evaluate_tiles(x0, s0, &mut || false).unwrap();
+            right.evaluate_tiles(x1, s1, &mut || false).unwrap();
+            let mut completed = request.complete([left, right]).unwrap();
+            assert_eq!(issuance_count(&dealer), before + 4);
+            let witness = completed.witness().unwrap();
+            let schedule = retention::Schedule::check(first, second, expected).unwrap();
+            let ready = completed.take_for_assertion(schedule, &witness).unwrap();
+            let [mask_row, left, right] = ready.rows();
+            for evaluator in [left, right] {
+                for (lane, q24) in [(0, 12_267), (1, -8_073), (WIDTH - 1, -35)] {
+                    let word = evaluator.2.masks[lane].wrapping_sub(mask_row.2.masks[lane]);
+                    assert_eq!(signed(word & mask(N), N), q24);
+                }
+            }
+            let [[dealer, left, right], refunded] = retention::observe_refund(|| drop(ready));
+            let attempt = size_of::<Attempt<'_, C>>();
+            assert_eq!([dealer, left, right], [attempt + 7168, 7168, 7168]);
+            assert_eq!(refunded, [attempt, 0, 0]);
+        } else {
+            assert!(matches!(admitted, Err(Error::Context)), "{fault}");
+            assert_eq!(issuance_count(&dealer), before, "{fault}");
+            drop((x0, x1, s0, s1));
+        }
+        drop(dealer);
+        assert_eq!(typed.budget().used_bytes(), origin);
+        assert!(budgets.iter().all(|budget| budget.used_bytes() == 0));
     }
 }
 
