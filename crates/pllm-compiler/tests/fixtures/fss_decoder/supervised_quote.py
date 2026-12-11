@@ -181,6 +181,18 @@ def _check_frames(raw, inventory):
         raise ValueError("generated frame terminal differs")
 
 
+def _write_reader_output(control, deadline, output, *, streaming, pinned=False):
+    _await_input(control, deadline)
+
+    def private_open(path, flags):
+        return os.open(path, flags, 0o600)
+
+    with open(output, "xb", opener=private_open if streaming else None) as stream:
+        digest = _read_shard(control, deadline, stream, streaming=streaming, pinned=pinned)
+    if streaming:
+        _write_input(output.with_suffix(".digest"), digest)
+
+
 def _scalar(value):
     return type(value) is int and 0 <= value < 1 << 53
 
@@ -623,13 +635,5 @@ if __name__ == "__main__":
         _read_shard(Path(path), float(end), None, metadata_only=True,
                     pinned=mode == ["--pinned-metadata"])
     else:
-        _await_input(Path(path), float(end))
-
-        def private_open(path, flags):
-            return os.open(path, flags, 0o600)
-
-        with open(output, "xb", opener=private_open if mode else None) as stream:
-            digest = _read_shard(Path(path), float(end), stream, streaming=bool(mode),
-                                 pinned=mode == ["--pinned-stream"])
-        if mode:
-            _write_input(Path(output).with_suffix(".digest"), digest)
+        _write_reader_output(Path(path), float(end), Path(output), streaming=bool(mode),
+                             pinned=mode == ["--pinned-stream"])

@@ -2,9 +2,11 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -91,6 +93,50 @@ assert origins.splitlines() == [sys.prefix, pllm.__file__]
 """, str(FIXTURE)],
         cwd=tmp_path, check=True, timeout=15,
     )
+
+
+@pytest.mark.parametrize("valid_digest", [True, False])
+def test_pinned_stream_reader_writes_spool_before_digest(tmp_path, monkeypatch, valid_digest):
+    monkeypatch.syspath_prepend(str(FIXTURE))
+    monkeypatch.setattr(sys, "meta_path", sys.meta_path.copy())
+    import run_pinned_quote as launcher
+    import run_publisher_header as publisher
+    from pllm.runtime.source_io import _checkpoint_identity
+    from qualification_frames import WeightSpool
+
+    # Exercise pinned reader dispatch and real authenticated streaming with a
+    # generated shard; installed-wheel verification has separate tests.
+    monkeypatch.setattr(publisher, "ExactWheelImports",
+                        lambda *_: SimpleNamespace(find_spec=lambda *_: None))
+    header = b'{"x":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}'
+    payload = struct.pack("<H", 0x3FC0)
+    shard = struct.pack("<Q", len(header)) + header + payload
+    digest = hashlib.sha256(shard).hexdigest()
+    blob = tmp_path.resolve() / digest
+    blob.write_bytes(shard)
+    output = tmp_path / "reader.frames"
+    control = tmp_path / "reader.json"
+    inventory = {"x": ([1], "BF16")}
+    spool = WeightSpool.quote(inventory)
+    control.write_text(json.dumps([
+        [str(blob), blob.name, len(shard), _checkpoint_identity(blob)[6:],
+         digest if valid_digest else "0" * 64],
+        "model.safetensors", inventory, spool.disk_bytes,
+    ]))
+    args = ["--reader", str(tmp_path), str(blob), "unused", str(control),
+            str(output), str(time.monotonic() + 10), "--pinned-stream"]
+    if not valid_digest:
+        with pytest.raises(SystemExit, match="^pinned FuseFSS qualification refused$"):
+            launcher._cli(args)
+        assert output.read_bytes() == b""
+        assert not output.with_suffix(".digest").exists()
+        return
+
+    launcher._cli(args)
+    expected = struct.pack("<IBQI", 0, 2, 0, len(payload)) + payload + b"done"
+    assert output.read_bytes() == expected
+    assert stat.S_IMODE(output.stat().st_mode) == 0o600
+    assert output.with_suffix(".digest").read_bytes() == hashlib.sha256(expected).digest()
 
 
 @pytest.mark.parametrize("fault", [None, "missing_ack", "after_ack", "memory_close"])

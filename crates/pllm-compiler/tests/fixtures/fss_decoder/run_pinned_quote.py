@@ -237,9 +237,11 @@ def _main(args):
         control, output, end, reader_mode = operands
         if reader_mode not in {"--pinned-metadata", "--pinned-stream"}:
             raise ValueError("qualification reader mode differs")
-        metadata = reader_mode == "--pinned-metadata"
-        join._read_shard(Path(control), float(end), None if metadata else Path(output),
-                         pinned=True, metadata_only=metadata, streaming=not metadata)
+        if reader_mode == "--pinned-metadata":
+            join._read_shard(Path(control), float(end), None, pinned=True, metadata_only=True)
+        else:
+            join._write_reader_output(Path(control), float(end), Path(output),
+                                      streaming=True, pinned=True)
         return
 
     if mode not in {"--metadata", "--scalar"} or os.environ.get("HF_HUB_OFFLINE") != "1":
