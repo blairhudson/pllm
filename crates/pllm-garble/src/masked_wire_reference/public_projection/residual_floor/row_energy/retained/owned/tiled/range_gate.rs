@@ -3,7 +3,7 @@
 use super::*;
 use crate::masked_wire_reference::typed::{
     public_projection_residual::generated_tiled_o_digest, rmsnorm_range_inputs::range_input,
-    DealerMaskFor, LocalDealerFor, Ring,
+    DealerMaskFor, GeneratedPinnedAttentionValuesMask, LocalDealerFor, Ring,
 };
 use pllm_core::edge_contract::{Interpretation, Numeric};
 use pllm_core::streamed_matrix::MatrixLayout;
@@ -45,7 +45,7 @@ impl RangePin {
         position: Position,
         o: &GeneratedTiledProjectionResidualPin,
         dealer: &LocalDealerFor<C>,
-        context: &DealerMaskFor<C, Ring>,
+        context: &GeneratedPinnedAttentionValuesMask<C>,
         skip: &[DealerMaskFor<C, Ring>; 4],
     ) -> Result<([u8; 32], [[i128; 2]; 5]), Error> {
         let output = o.output_tiles[0].identity();
@@ -91,7 +91,7 @@ impl RangePin {
             .chain_update(self.gate_up[0].to_le_bytes())
             .chain_update(self.gate_up[1].to_le_bytes());
         let mut ranges = [[0; 2]; 5];
-        let owners = std::iter::once(context).chain(skip);
+        let owners = std::iter::once(context.as_mask()).chain(skip);
         let edges = std::iter::once(o.context).chain(o.skip_tiles);
         for ((owner, edge), range) in owners.zip(edges).zip(&mut ranges) {
             let (interval, binding) =
@@ -145,7 +145,7 @@ impl RangePin {
 }
 
 pub(super) struct Inputs<C: AllocationContext> {
-    pub context: DealerMaskFor<C, Ring>,
+    pub context: GeneratedPinnedAttentionValuesMask<C>,
     pub skip: [DealerMaskFor<C, Ring>; 4],
 }
 
@@ -179,7 +179,7 @@ pub(super) fn admit<'w, 'b, C: AllocationContext>(
         o,
         MatrixLayout::OutputInput,
         weights,
-        inputs.context,
+        inputs.context.into_mask(),
         inputs.skip,
     )
     .map_err(arithmetic_error)?;

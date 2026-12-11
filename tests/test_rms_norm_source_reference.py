@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from safetensors.numpy import save_file
 
-from benchmarks.research.sigma_source_rmsnorm import _bf16_code, _matrix_pin
+from benchmarks.research.sigma_source_rmsnorm import SHARD, _bf16_code, _matrix_pin, _open_projection_source
 from pllm.runtime import checkpoint_shards, rms_norm_source_reference, source_io
 from pllm.runtime.delegated_source import _MetadataTensorStore
 from pllm.runtime.rms_norm_source_reference import (
@@ -30,6 +30,36 @@ Q = 4096
 WEIGHT = "model.layers.1.input_layernorm.weight"
 SITE = "layer.1.input_norm"
 CUSTODY = "public:dealer,evaluator-0,evaluator-1"
+
+
+def test_projection_derivation_uses_only_the_authenticated_shard(tmp_path):
+    locked = tmp_path / SHARD
+    original = tmp_path / "publisher-blob"
+    redirect = tmp_path / "redirect.safetensors"
+    header = b'{"x":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}'
+    prefix = len(header).to_bytes(8, "little") + header
+    trusted, substituted = b"\x80\x3f", b"\x00\x40"
+    original.write_bytes(prefix + trusted)
+    redirect.write_bytes(prefix + substituted)
+    locked.symlink_to(original)
+    (tmp_path / "arbitrary.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"x": redirect.name}})
+    )
+    assert SafeTensorStore(tmp_path).read_float_vector_bytes("x", width=1, dtype="BF16") == substituted
+    pins = dict(digest=hashlib.sha256(prefix + trusted).digest(), size=len(prefix) + 2,
+                tensor_count=1, header_limit=len(header), shapes={"x": (1,)})
+    with _open_projection_source(tmp_path, **pins) as store:
+        assert store.read_float_vector_bytes("x", width=1, dtype="BF16") == trusted
+
+    with pytest.raises(ValueError, match="locked shard path changed"):
+        with _open_projection_source(tmp_path, **pins) as store:
+            locked.unlink()
+            locked.symlink_to(redirect)
+            assert store.read_float_vector_bytes("x", width=1, dtype="BF16") == trusted
+
+    with pytest.raises(RuntimeError, match="whole SHA-256 mismatch"):
+        with _open_projection_source(tmp_path, **pins):
+            pytest.fail("redirected shard passed authentication")
 
 
 def _pin(config, raw, *, dtype="BF16", weight=WEIGHT, site=SITE):

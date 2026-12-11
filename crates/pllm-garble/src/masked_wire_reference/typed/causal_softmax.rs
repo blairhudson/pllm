@@ -29,9 +29,11 @@ pub use quote::{
     CausalSoftmaxResources, CausalSoftmaxWork, PublicFloorWork as CausalSoftmaxPublicFloorWork,
 };
 pub use region::values::{
-    attention_values as generated_attention_values, ValuesDealer as GeneratedAttentionValuesDealer,
-    ValuesFrame as GeneratedAttentionValuesFrame, ValuesInputPin as GeneratedAttentionValuesInputPin,
-    ValuesRole as GeneratedAttentionValuesRole,
+    attention_values as generated_attention_values,
+    PinnedValuesDealer as GeneratedPinnedAttentionValuesDealer,
+    PinnedValuesMask as GeneratedPinnedAttentionValuesMask,
+    ValuesDealer as GeneratedAttentionValuesDealer, ValuesFrame as GeneratedAttentionValuesFrame,
+    ValuesInputPin as GeneratedAttentionValuesInputPin, ValuesRole as GeneratedAttentionValuesRole,
 };
 pub use spec::{CausalSoftmaxSpec, CausalSoftmaxWorkLimit};
 

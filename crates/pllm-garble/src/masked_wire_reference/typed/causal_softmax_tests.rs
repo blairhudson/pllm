@@ -154,7 +154,7 @@ mod attention_values {
         OwnedBudget,
         Result<
             (
-                GeneratedAttentionValuesDealer<C>,
+                GeneratedPinnedAttentionValuesDealer<C>,
                 [GeneratedAttentionValuesRole<C>; 2],
             ),
             Error,
@@ -244,6 +244,7 @@ mod attention_values {
             .unwrap()
             .is_none());
         let mask = dealer.finish().unwrap();
+        let mask = mask.as_mask();
         let [left, right] = roles;
         // For active scores [0,1], E=[4095,4096], Z=127, R=2064.
         // Independent integer oracle; no helper from the protected schedule.

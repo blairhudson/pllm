@@ -1,12 +1,15 @@
 use super::super::tests::{budgets, position};
 use super::*;
 use crate::masked_wire_reference::typed::{
-    approved_implementation,
+    approved_implementation, causal_softmax_bootstrap_bytes, causal_softmax_from_reserved,
+    causal_softmax_resources,
     public_projection_residual::{generated_tiled_o_digest, generated_tiled_projection_residual},
     rmsnorm_range_inputs::issuance_count,
-    BoundRange, CommonMaskedFor, OwnedLocalDealer, Ring,
+    BoundRange, CausalSoftmaxSpec, CausalSoftmaxStepFor, CausalSoftmaxWorkLimit, CommonMaskedFor,
+    DealerMaskFor, GeneratedAttentionValuesInputPin, GeneratedPinnedAttentionValuesMask,
+    OwnedLocalDealer, Ring,
 };
-use crate::shared_allocation::{OwnedBudget, OwnedBudgetContext};
+use crate::shared_allocation::{allocate, OwnedBudget, OwnedBudgetContext, MAX_ALLOCATION_BYTES};
 use pllm_core::{
     edge_contract::{
         EdgeDescriptor, EdgeIdentity, Interpretation, Numeric, Representation, Shape,
@@ -14,6 +17,8 @@ use pllm_core::{
     },
     streamed_matrix::MatrixLayout,
 };
+use std::mem::size_of;
+use zeroize::Zeroizing;
 
 const RESIDUAL: [u8; 32] = [5; 32];
 const LAYOUT: MatrixLayout = MatrixLayout::OutputInput;
@@ -45,17 +50,16 @@ pub(in super::super) fn producer_at_source<'w>(
     ProjectionResidualDealer<C, 4>,
     [ProjectionResidualRole<'w, C, 4>; 2],
 ) {
-    let (mut dealer, pin, inputs, [(x0, skip0), (x1, skip1)]) =
-        roots(position, checkpoint, budget, weights, skip, -7);
-    let (pending, [mut left, mut right]) = generated_tiled_projection_residual(
-        &mut dealer,
-        pin,
-        LAYOUT,
-        weights,
-        inputs.context,
-        inputs.skip,
-    )
-    .unwrap();
+    let (mut dealer, pin, skip, [skip0, skip1]) =
+        skip_roots(position, checkpoint, budget, weights, skip);
+    let (context, [x0, x1]) = dealer
+        .prepare_root(pin.context, BoundRange::new(-7, -6).unwrap(), RESIDUAL)
+        .unwrap()
+        .encode(&[-7])
+        .unwrap();
+    let (pending, [mut left, mut right]) =
+        generated_tiled_projection_residual(&mut dealer, pin, LAYOUT, weights, context, skip)
+            .unwrap();
     left.evaluate_tiles(x0, skip0, &mut || false).unwrap();
     if right_ready {
         right.evaluate_tiles(x1, skip1, &mut || false).unwrap();
@@ -63,20 +67,17 @@ pub(in super::super) fn producer_at_source<'w>(
     (pin, pending, [left, right])
 }
 
-type RoleInputs = (CommonMaskedFor<C, Ring>, [CommonMaskedFor<C, Ring>; 4]);
-
-fn roots(
+fn skip_roots(
     position: Position,
     checkpoint: [u8; 32],
     budget: &OwnedBudget,
     weights: &[u64; WIDTH],
     skip: &[i64; WIDTH],
-    context_min: i128,
 ) -> (
     OwnedLocalDealer,
     GeneratedTiledProjectionResidualPin,
-    range_gate::Inputs<C>,
-    [RoleInputs; 2],
+    [DealerMaskFor<C, Ring>; 4],
+    [[CommonMaskedFor<C, Ring>; 4]; 2],
 ) {
     let source = SourceIdentity::new(checkpoint, [7; 32], approved_implementation());
     let mut dealer =
@@ -103,15 +104,6 @@ fn roots(
         recipient: position.operation,
         coefficients: generated_tiled_o_digest(LAYOUT, weights).unwrap(),
     };
-    let (context, [x0, x1]) = dealer
-        .prepare_root(
-            pin.context,
-            BoundRange::new(context_min, -6).unwrap(),
-            RESIDUAL,
-        )
-        .unwrap()
-        .encode(&[-7])
-        .unwrap();
     let [(a, [a0, a1]), (b, [b0, b1]), (c, [c0, c1]), (d, [d0, d1])] = std::array::from_fn(|i| {
         dealer
             .prepare_root(pin.skip_tiles[i], BoundRange::new(-4, 5).unwrap(), RESIDUAL)
@@ -122,19 +114,134 @@ fn roots(
     (
         dealer,
         pin,
-        range_gate::Inputs {
-            context,
-            skip: [a, b, c, d],
-        },
-        [(x0, [a0, b0, c0, d0]), (x1, [a1, b1, c1, d1])],
+        [a, b, c, d],
+        [[a0, b0, c0, d0], [a1, b1, c1, d1]],
     )
+}
+
+fn pinned_context(
+    dealer: &mut OwnedLocalDealer,
+    budget: &OwnedBudget,
+    context: EdgeDescriptor,
+    value_min: i128,
+    substitute_v: bool,
+) -> Result<
+    (
+        GeneratedPinnedAttentionValuesMask<C>,
+        [CommonMaskedFor<C, Ring>; 2],
+    ),
+    arithmetic::Error,
+> {
+    let identity = context.identity();
+    let edge = |producer, wire, shape: &[usize]| {
+        EdgeDescriptor::new(
+            EdgeIdentity::new(
+                identity.source(),
+                identity.plan(),
+                [producer; 32],
+                [wire; 32],
+                identity.first_tensor_index(),
+            ),
+            Shape::new(shape).unwrap(),
+            context.numeric(),
+            Representation::CommonAdditiveMasked,
+            None,
+        )
+        .unwrap()
+    };
+    let operation = identity.producer();
+    let spec = CausalSoftmaxSpec::checked(
+        edge(40, 41, &[2]),
+        edge(40, 42, &[2]),
+        &[0, 1],
+        [40; 32],
+        operation,
+    )
+    .unwrap();
+    let scores = budget
+        .charge_external(2 * size_of::<i64>())
+        .unwrap()
+        .try_build(|budget| {
+            let mut scores = allocate(2, budget)?;
+            scores.extend([0i64, 0]);
+            Ok(Zeroizing::new(scores))
+        })
+        .unwrap();
+    let mut working = budget
+        .charge_external(causal_softmax_bootstrap_bytes().unwrap())
+        .unwrap();
+    let quote = causal_softmax_resources(dealer, &spec, &scores, &working).unwrap();
+    working.resize_payload(quote.total_reserved_bytes).unwrap();
+    let (probability, control, [mut p0, mut p1]) = causal_softmax_from_reserved(
+        dealer,
+        spec,
+        scores,
+        working,
+        CausalSoftmaxWorkLimit(quote.work.total),
+    )
+    .unwrap();
+    let (mut a, mut b) = (
+        p0.begin(&mut || false).unwrap(),
+        p1.begin(&mut || false).unwrap(),
+    );
+    loop {
+        match (a, b) {
+            (CausalSoftmaxStepFor::Frame(left), CausalSoftmaxStepFor::Frame(right)) => {
+                a = p0.advance(right.bytes().unwrap(), &mut || false).unwrap();
+                b = p1.advance(left.bytes().unwrap(), &mut || false).unwrap();
+            }
+            (CausalSoftmaxStepFor::Ready, CausalSoftmaxStepFor::Ready) => break,
+            _ => panic!("unpaired softmax steps"),
+        }
+    }
+    let mut issue_v = || {
+        dealer
+            .prepare_root(
+                edge(43, 44, &[2, 1]),
+                BoundRange::new(value_min, -6).unwrap(),
+                operation,
+            )
+            .unwrap()
+            .encode(&[-7, -7])
+            .unwrap()
+    };
+    let (value, roles) = issue_v();
+    let pin =
+        GeneratedAttentionValuesInputPin::from_owners(&probability, &value, context, RESIDUAL);
+    let (value, [v0, v1]) = if substitute_v {
+        issue_v()
+    } else {
+        (value, roles)
+    };
+    let before = issuance_count(dealer);
+    let issued = pin.issue(dealer, probability, control, value);
+    assert_eq!(issuance_count(dealer), before + u64::from(issued.is_ok()));
+    let (pending, [mut left, mut right]) = issued?;
+    let mut a = left.begin(p0.finish().unwrap(), v0, &mut || false).unwrap();
+    let mut b = right
+        .begin(p1.finish().unwrap(), v1, &mut || false)
+        .unwrap();
+    loop {
+        match (
+            left.advance(b.bytes().unwrap(), &mut || false).unwrap(),
+            right.advance(a.bytes().unwrap(), &mut || false).unwrap(),
+        ) {
+            (Some(next_a), Some(next_b)) => (a, b) = (next_a, next_b),
+            (None, None) => break,
+            _ => panic!("unpaired AttentionValues steps"),
+        }
+    }
+    Ok((
+        pending.finish().unwrap(),
+        [left.finish().unwrap(), right.finish().unwrap()],
+    ))
 }
 
 #[test]
 fn generated_rmsnorm_range_gate_binds_inputs_before_issuance() {
     let position = position();
     let source = Sha256::digest(b"fixture/generated-qwen2-norm").into();
-    let typed = OwnedBudget::new(1 << 20).unwrap();
+    let typed = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
     let origin = typed.budget().used_bytes();
     let budgets = budgets();
     let mut o = [0i16; WIDTH];
@@ -175,6 +282,7 @@ fn generated_rmsnorm_range_gate_binds_inputs_before_issuance() {
         "phase",
         "request",
         "row",
+        "v-owner",
         "mask",
         "bounds",
     ] {
@@ -185,8 +293,28 @@ fn generated_rmsnorm_range_gate_binds_inputs_before_issuance() {
             // Only the independently derived source digest can reject it.
             weights.swap(0, 1);
         }
-        let (mut dealer, mut o, mut inputs, role_inputs) =
-            roots(position, source, &typed, &weights, &skip, context_min);
+        let (mut dealer, mut o, skip_masks, [s0, s1]) =
+            skip_roots(position, source, &typed, &weights, &skip);
+        let context = pinned_context(
+            &mut dealer,
+            &typed,
+            o.context,
+            (context_min / 2).min(-7),
+            fault == "v-owner",
+        );
+        if fault == "v-owner" {
+            assert!(matches!(context, Err(arithmetic::Error::Context)));
+            drop((dealer, skip_masks, s0, s1));
+            assert_eq!(typed.budget().used_bytes(), origin);
+            assert!(budgets.iter().all(|budget| budget.used_bytes() == 0));
+            continue;
+        }
+        let (context, [x0, x1]) = context.unwrap();
+        let mut inputs = range_gate::Inputs {
+            context,
+            skip: skip_masks,
+        };
+        let role_inputs = [(x0, s0), (x1, s1)];
         let (expected, _) = pin
             .bind(position, &o, &dealer, &inputs.context, &inputs.skip)
             .unwrap();
@@ -211,11 +339,8 @@ fn generated_rmsnorm_range_gate_binds_inputs_before_issuance() {
             "request" => position.request = [15; 32],
             "row" => position.first_tensor_index += 1,
             "mask" => {
-                let (replacement, _) = dealer
-                    .prepare_root(o.context, BoundRange::new(-7, -6).unwrap(), RESIDUAL)
-                    .unwrap()
-                    .encode(&[-7])
-                    .unwrap();
+                let (replacement, _) =
+                    pinned_context(&mut dealer, &typed, o.context, -7, false).unwrap();
                 inputs.context = replacement;
             }
             "bounds" => actual.gate_up = [2, 1],

@@ -6,20 +6,26 @@ representable in both BF16 and Q12; no trained activations or evaluator run.
 
 from fractions import Fraction
 from hashlib import sha256
-from math import floor, isqrt
+from math import floor, isqrt, prod
 from pathlib import Path
 import argparse
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 import json
 import struct
 
 from benchmarks.research import decoder_numeric_reference as decoder
 from benchmarks.research.maverick_numeric_encoding_oracle import decode_bf16, round_bf16_bits
+from pllm.runtime import source_io
+from pllm.runtime._authenticated_safetensors import (
+    _import_bound, _open_authenticated_shard, _parse_header,
+)
+from pllm.runtime._authenticated_source_file import _LEAF_BYTES, _SelectedFile
 from pllm.runtime.rms_norm_source_reference import (
     NormHandoffPin, NormMatrixPin, NormProducerPin, NormProjectionPhase, NormProjectionPin,
     NormSourcePin, admit_rms_norm_source,
 )
-from pllm.runtime.safetensors_store import SafeTensorStore
+from pllm.runtime.safetensors_store import SafeTensorStore, TensorStoreError
 
 
 SOURCE = NormSourcePin(
@@ -39,6 +45,54 @@ HANDOFF = NormHandoffPin(
 )
 Q12 = 4096
 WIDTH = 896
+SHARD = "model.safetensors"
+# Whole-file pin from docs/evidence/orthogonal-frontier-qwen25-source-lock.json.
+SHARD_SIZE = 988097824
+SHARD_SHA256 = bytes.fromhex("fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe")
+# Geometry from the retained publisher header attestation for the same shard.
+SHARD_TENSORS = 290
+SHARD_HEADER_BYTES = 32280
+O_KEY = "model.layers.0.self_attn.o_proj.weight"
+DOWN_KEY = "model.layers.0.mlp.down_proj.weight"
+PIN_TENSORS = {SOURCE.weight: (WIDTH,), O_KEY: (WIDTH, WIDTH), DOWN_KEY: (WIDTH, 4864)}
+
+
+@contextmanager
+def _open_projection_source(snapshot, *, digest, size, tensor_count, header_limit, shapes):
+    """Resolve the exact local lock name once; never consult a shard index."""
+    locked_name = snapshot / SHARD
+    path = locked_name.resolve(strict=True)
+    row = _SelectedFile(str(path), path.name, size, source_io._stat_identity(path.lstat()), digest)
+    quote = _import_bound(size, tensor_count, header_limit, metadata_only=True)
+    # Candidate derivation and independent admission each read a tensor once.
+    calls = 2 * sum((2 * prod(shape) + _LEAF_BYTES - 1) // _LEAF_BYTES
+                    for shape in shapes.values())
+    quote = replace(quote, range_calls=quote.range_calls + calls,
+                    range_leaf_bytes=quote.range_leaf_bytes + 2 * calls * _LEAF_BYTES)
+    with _open_authenticated_shard(SHARD, row, quote, file_limit=size,
+                                   cancelled=None) as (owner, read):
+        specs = _parse_header(
+            SHARD, size, read,
+            lambda raw, label, _: source_io._checkpoint_json(raw, label),
+            lambda *_: True, tensor_count, header_limit,
+        )
+
+        class Store:
+            def read_float_tensor_bytes(self, key, *, shape, dtype):
+                spec = specs.get(key)
+                if (shapes.get(key) != shape or dtype != "BF16"
+                        or spec is None or spec[1:3] != (shape, dtype)):
+                    raise TensorStoreError("float tensor metadata differs from its pin")
+                _, _, _, offset, extent = spec
+                return b"".join(owner.read_verified(offset + start, min(_LEAF_BYTES, extent - start))
+                                for start in range(0, extent, _LEAF_BYTES))
+
+            def read_float_vector_bytes(self, key, *, width, dtype):
+                return self.read_float_tensor_bytes(key, shape=(width,), dtype=dtype)
+
+        yield Store()
+    if locked_name.resolve(strict=True) != path:
+        raise ValueError("locked shard path changed before derivation completed")
 
 
 def _manifest_digest(domain, fields):
@@ -81,24 +135,33 @@ def _matrix_pin(store, key, shape, *, tiled=False):
 
 def derive_projection_pins(snapshot: Path) -> None:
     """Emit candidate pins and cross-check the independent derivation with admission."""
-    store = SafeTensorStore(snapshot)
     with (snapshot / "config.json").open("rb") as config_file:
         config = config_file.read(1 << 20)
+    if sha256(config).hexdigest() != SOURCE.config_sha256:
+        raise ValueError("config differs from its independent checkpoint pin")
+    with _open_projection_source(
+        snapshot, digest=SHARD_SHA256, size=SHARD_SIZE, tensor_count=SHARD_TENSORS,
+        header_limit=SHARD_HEADER_BYTES, shapes=PIN_TENSORS,
+    ) as store:
+        candidate = _derive_projection_pins(config, store)
+    print(json.dumps(candidate, indent=2))
+
+
+def _derive_projection_pins(config, store):
     # Refuse an unexpected config/gamma before reading the candidate matrices.
     admit_rms_norm_source(config, store, SOURCE, handoff=HANDOFF)
-    down_shape = (WIDTH, 4864)
-    down_key = "model.layers.0.mlp.down_proj.weight"
+    down_shape = PIN_TENSORS[DOWN_KEY]
     producer_fields = (
         "layer.0.attention_residual", ("token_lookup", "layer.0.o_proj"),
-        "layer.0.down_proj", "layer.0.gated_multiply", down_key, down_shape, 0,
+        "layer.0.down_proj", "layer.0.gated_multiply", DOWN_KEY, down_shape, 0,
         "signed-q12-by-q12-dot-q24-add-q24-floor-to-q12",
     )
     producer = NormProducerPin(*producer_fields, _manifest_digest(
         b"pllm.rms-norm-source-producer.v1", [HANDOFF.commitment, *producer_fields],
     ))
     handoff = replace(HANDOFF, producer=producer)
-    o = _matrix_pin(store, "model.layers.0.self_attn.o_proj.weight", (WIDTH, WIDTH))
-    down = _matrix_pin(store, down_key, down_shape, tiled=True)
+    o = _matrix_pin(store, O_KEY, PIN_TENSORS[O_KEY])
+    down = _matrix_pin(store, DOWN_KEY, down_shape, tiled=True)
     phases = tuple(NormProjectionPhase(
         phase, "layer.0.o_proj", "layer.0.attention_hidden", "token_lookup",
         "layer.0.down_proj", "layer.0.gated_multiply",
@@ -111,12 +174,12 @@ def derive_projection_pins(snapshot: Path) -> None:
          asdict(o), asdict(down), [asdict(phase) for phase in phases]],
     ))
     admit_rms_norm_source(config, store, SOURCE, handoff=handoff, projections=projections)
-    print(json.dumps({
+    return {
         "status": "candidate; requires independent checkpoint provenance approval",
         "source": asdict(SOURCE),
         "handoff": asdict(handoff),
         "projections": asdict(projections),
-    }, indent=2))
+    }
 
 
 def fixed_point_row(row: tuple[int, ...], gamma: tuple[int, ...], guard: int) -> tuple[int, ...]:

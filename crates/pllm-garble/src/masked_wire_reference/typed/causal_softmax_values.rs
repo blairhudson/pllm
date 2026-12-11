@@ -127,6 +127,28 @@ pub struct ValuesInputPin {
     next: [u8; 32],
 }
 
+/// Only the checked input-pin path can create this dealer owner.
+pub struct PinnedValuesDealer<C: AllocationContext>(ValuesDealer<C>);
+
+/// Bilaterally completed context from the exact pinned predecessor owners.
+pub struct PinnedValuesMask<C: AllocationContext>(DealerMaskFor<C, Ring>);
+
+impl<C: AllocationContext> PinnedValuesDealer<C> {
+    pub fn finish(self) -> Result<PinnedValuesMask<C>, Error> {
+        self.0.finish().map(PinnedValuesMask)
+    }
+}
+
+impl<C: AllocationContext> PinnedValuesMask<C> {
+    pub(in crate::masked_wire_reference) fn as_mask(&self) -> &DealerMaskFor<C, Ring> {
+        &self.0
+    }
+
+    pub(in crate::masked_wire_reference) fn into_mask(self) -> DealerMaskFor<C, Ring> {
+        self.0
+    }
+}
+
 impl ValuesInputPin {
     pub fn from_owners<C: AllocationContext>(
         probability: &Mask<C>,
@@ -148,18 +170,19 @@ impl ValuesInputPin {
         parent: Mask<C>,
         parent_control: Coordinator<C>,
         value: DealerMaskFor<C, Ring>,
-    ) -> Result<(ValuesDealer<C>, [ValuesRole<C>; 2]), Error> {
+    ) -> Result<(PinnedValuesDealer<C>, [ValuesRole<C>; 2]), Error> {
         if parent.binding != self.probability || value.binding != self.value {
             return Err(Error::Context);
         }
-        attention_values(
+        let (pending, roles) = attention_values(
             dealer,
             parent,
             parent_control,
             value,
             self.output,
             self.next,
-        )
+        )?;
+        Ok((PinnedValuesDealer(pending), roles))
     }
 }
 
