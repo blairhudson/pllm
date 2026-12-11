@@ -203,7 +203,7 @@ def _pinned_qk_files(cache_root):
 
 
 def _read_pinned_qk_config(path, identity, check_membership):
-    from pllm.runtime.source_io import _open_checked_regular, _stat_identity
+    from pllm.runtime.checked_file import _open_checked_regular, _stat_identity
 
     size = identity[9]
     if not 0 < size <= STAGED_HEADER_LIMIT:
