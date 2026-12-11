@@ -109,7 +109,7 @@ fn generated_typed_down(
         down_inputs: 1,
         gate_up: [1, 1],
     };
-    let roots = |dealer: &mut OwnedLocalDealer, [gate, up]| {
+    let roots = |dealer: &mut OwnedLocalDealer, [gate, up]: [EdgeDescriptor; 2]| {
         let make = |dealer: &mut OwnedLocalDealer, edge, value: i64| {
             dealer
                 .prepare_root(
