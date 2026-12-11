@@ -1892,13 +1892,51 @@ the canonical coefficient streams. Independently deriving `input_digest` and
 `source` still needs authorized authenticated weight ranges: ordered IEEE
 bytes for the former, Q12 words for the latter, and the specified rotary
 encoding for both. The generated source reference establishes the format
-and mutation controls; its in-memory fixture serializer is not a full-width
-streaming implementation. The compiled pin also needs independently derived
-coefficient-dependent bounds, ordered proof seals and the correct profile,
-capacity and schedule. The tiny ordinary checked-energy program reference
-cannot pin the separate scalar diagnostic profile or the full-width trained
-program. The three independent full-width trained pins and tape counts
-remain unknown.
+and mutation controls. `pinned_source_reference.py` extends it with bounded
+authenticated streaming; its full-width IEEE and Q12 digests have not been
+run.
+
+##### Independent holder tape floor
+
+`test_checked_energy_tape_reference.py` enumerates material steps from the
+public graph for ordinary checked-energy TensorV1. Fixed geometry gives two
+padded rows in each selection, with active prefixes 1 then 2. It includes 196
+RMS row visits and their sticky ANDs, each of the two vocabulary tournaments,
+and both final unscaled validity masks. Virtual lane expansion preserves
+one record per material step per holder even when wavefront groups peer
+exchanges. Tiny schedule controls cover causal support and both selections;
+the RMS and unclamped SiLU step counts agree with existing generated Rust
+assertions. The census itself does not invoke native code.
+
+| Full-width 1+2 quantity | Per holder |
+| --- | ---: |
+| Mandatory records | 10,463,138 |
+| Records if every SiLU lane adds the three-step clamp | 11,863,970 |
+| Minimum external-AAD tape record bytes | 6,321,711,296 |
+| Indexed replay guard bytes at either end of that interval | 1,107,296,256 |
+
+The floor prices signed floors and ring triples from their packet layouts
+plus 40 B of external-AAD record framing. Predicates, lookups and compact
+one-hot packets contribute only their 120 B envelope; optional clamps and
+fixed file headers add nothing to the floor. Under the scalar comparator's
+existing formula (three source owners, two tapes and guards, 2 GiB reserve),
+the corresponding request-device floor is **28,926,241,152 B (26.94 GiB)**,
+separate from the 7,110,437,712 B diagnostic launch preflight. The tape floor
+is below the per-holder cap and cannot establish fit, actual usage, or exact
+holder pins.
+
+Schedule tags, geometry, semantic digest, and ordered operation identities
+come from public metadata. The exact tape count still needs the source-derived
+SiLU input corridors to resolve clamp decisions; packet pricing also needs
+their narrowed widths and the actual predicate/lookup layouts. For the
+ordinary compiled digest, `program_pin_reference.py` supplies the tiny
+generated proof-ledger and program-wire comparison, including profile,
+capacity, TensorV1 and ordered node seals. Full-width extension still needs
+the Q12 source digest and coefficient-derived row ranges and energy, matrix
+row statistics, affine/bias bounds, and rotary-dependent proof nodes. These
+derive from authenticated source and public coefficients without protected
+inference. The tiny reference cannot bind the separate diagnostic profile.
+Full-width trained commitments and exact tape counts remain unpinned.
 
 PUMA still needs the sealed proof-free leaf wired through compact RMS/rotary
 caller query and control accounting. Its current universal validation quote
