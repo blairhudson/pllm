@@ -422,6 +422,43 @@ physical corruption of the final tensor refuses the fused operation before
 it returns any result. This is a private generated fold, not a compact
 runtime reorder, durable immutability witness or native custody test.
 
+### 128 KiB slabs and reuse limit
+
+The generated [slab comparison](../../examples/benchmarks/puma_verified_frame_lender.py)
+in `0cfe78fd` preserved exact Q18 and signed-zero parity and cut positional
+reads for one 128×896 lookup tile from 28 to 7. The
+[public 4+2 geometry replay](../../examples/benchmarks/puma_scanner_geometry.py)
+models issue/use windows falling from 120,717/307,808 to 30,270/77,060.
+It still visits 10,081,976,320 encoded bytes per owner. The break-even
+tariff moves from 2.7258 to 2.8114 work per byte before open costs, or
+2.5298 with the extra physical EOF digest view. These are conditional
+ledger calculations; the generated tile did not measure native costs.
+
+Even granting the entire 64 MiB owner cap as free verified reuse at each
+of the six lookup/body/head sweeps, across lifetimes the current owner
+does not support, the fixed 64-work/byte charge gives:
+
+| Optimistic per-owner 4+2 bound | Work | Over conditional budget (981,237,601,855) |
+| --- | ---: | ---: |
+| I64LE: `64 × (1,976,131,072 raw + 3,952,262,144 encoded EOF + 8 × 1,260,191,744 matrix lanes − 6 × 67,108,864 cached bytes)` | 998,865,534,976 | 17,627,933,121 |
+| Virtual BF16: `973 × 471,940,992 scan lanes + 351 × (1,260,191,744 matrix lanes − 6 × 67,108,864 / 8) + 64 × (2 × 1,260,191,744 − 6 × 67,108,864)` | 1,019,394,218,368 | 38,156,616,513 |
+
+The I64LE bound excludes scanner, control and bias work. The virtual BF16
+bound uses the [row-span model](../../examples/benchmarks/puma_bf16_row_spans.py),
+counterfactually drops both independent physical EOF obligations, grants
+free Q/K scanner work, and gives the full cache discount separately to
+decoding and authentication. Both components already share reads within
+a sweep, and feedback from the tied head determines the next stochastic
+prefix. A checkpoint-lock scan cannot authenticate later reads from a
+mutable backing.
+
+Schedule fusion alone therefore cannot admit either modeled route. A new
+route would need a qualified read/authentication tariff or a reviewed
+source-, request-, and role-bound BF16 backing contract that replaces both
+physical EOF checks while preserving exact signed-zero and Q18
+truncation semantics, authenticates later reads, and also reduces
+scanner/decode work.
+
 ## Proposed ownership seam
 
 1. **Issue:** Use the existing directory-sponsored typed byte writer for the
