@@ -1,0 +1,311 @@
+"""CPU discriminator for the fixed Q54 upstream candidate.
+
+The packed programs and dense tables use the existing wire serializers.
+The manifest is experiment-local: the native continuation owner still
+hard-binds Q53/43-bit, QKV43, score/value42/23 and terminal19. Its Q54
+profile inspector does not provide a Q54 continuation ingress/evaluator.
+
+Replay treats serialized binary64 plaintexts and FP32-folded RoPE as
+exact slot values. It excludes CKKS encoding, RNS/scale alignment and
+rescale error, noise, resource qualification and execution authentication.
+"""
+
+from fractions import Fraction
+from hashlib import sha256
+from struct import pack, unpack_from
+
+import numpy as np
+
+from examples.benchmarks.openfhe_ckks_continuation import ROTATION_KEYS, _schedule_quote
+from examples.benchmarks.openfhe_fixed_tail import UPSTREAM_L2, _packed_rows
+from examples.benchmarks.openfhe_fixed_tail_source import (
+    CHECKPOINT_TOKENS,
+    EPSILON,
+    POSITIONS,
+    THETA,
+    FixedTailSource,
+    _bind,
+    descriptor_operand_digest,
+    enclose_fixed_tail,
+)
+from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
+from examples.benchmarks.openfhe_post_mlp_42 import STRIDE, WIDTH, _pack
+from examples.benchmarks.openfhe_post_mlp_gain import _records
+from examples.benchmarks.openfhe_post_rms_batch import _dot, _down, _up
+from examples.benchmarks.openfhe_post_rms_certificate import _outward_float, _sqrt_bounds
+from examples.benchmarks.openfhe_post_rms_single_distractor import _add, _mul, _sub
+from examples.benchmarks.openfhe_refresh_roles import BLOCK_SCORE_TOWERS, BLOCK_VALUE_TOWERS
+from examples.benchmarks.qwen_ckks_backend_residual import SLOTS, TWO_DECODE_SHAPES
+from examples.benchmarks.qwen_ckks_qkv import TILE_WIDTH, projection_table
+from examples.benchmarks.qwen_ckks_rms_norm import HIDDEN, INPUT_GAIN, normalization_plan, pack_rows
+from pllm.runtime.ckks_diagonal_chain import (
+    FEATURES,
+    MEAN_CENTERED_SCORE_RANGE,
+    ROWS,
+    _layout,
+    _pack_plane,
+    dense_projection_diagonals,
+    mean_centered_attention_context,
+)
+from pllm.runtime.ckks_normalization import SCALED_ENERGY_RANGE
+from pllm.runtime.rotary_coefficients import default_rotary_coefficients
+
+
+# Source profile: continuation_extra_tower_profile and sealed post-MLP entry.
+Q, P, SCALE_BITS = 54, 20, 42
+RMS_TOWERS, QKV_TOWERS = 45, 44
+SCORE_TOWERS, VALUE_TOWERS = BLOCK_SCORE_TOWERS + 18, BLOCK_VALUE_TOWERS + 18
+CONTEXT_TOWERS, RESIDUAL_TOWERS = 21, 20
+_MANIFEST = b"pllm/ckks-fixed-upstream-clear/v1\0"
+
+
+def generated_control():
+    """Same asymmetric seed-642 operands as the fixed ideal tail control."""
+    rng = np.random.default_rng(642)
+
+    def signed(shape, divisor):
+        values = rng.integers(1, 17, shape) * rng.choice((-1, 1), shape)
+        return (values / divisor).astype(np.float32)
+
+    operands = (
+        signed((6, HIDDEN), 1024), 1 + signed(HIDDEN, 128),
+        ((signed((WIDTH, HIDDEN), 512), signed(WIDTH, 128)),
+         (signed((FEATURES, HIDDEN), 512), signed(FEATURES, 128)),
+         (signed((FEATURES, HIDDEN), 1024), signed(FEATURES, 256))),
+        signed((WIDTH, WIDTH), 8192), 1 + signed(WIDTH, 128),
+        tuple(signed((WIDTH, WIDTH), 512) for _ in range(3)), EPSILON, THETA,
+    )
+    binding = FixedTailSource(CHECKPOINT_TOKENS, POSITIONS, tuple((p, r) for r, p in TWO_DECODE_SHAPES),
+                              descriptor_operand_digest(operands))
+    return operands, binding, operands[0][:, :WIDTH].copy()
+
+
+def _candidate(staged, binding, skip):
+    embeddings, gamma, projections, output, _, _ = _bind(staged, binding)
+    if type(skip) is not np.ndarray or skip.dtype != np.float32 or skip.shape != (len(POSITIONS), WIDTH):
+        raise ValueError("fixed upstream skip shape or dtype differs")
+    skip = np.array(skip, dtype="<f8", order="C", copy=True)
+    if not np.array_equal(skip, embeddings[:, :WIDTH]):
+        raise ValueError("independent skip differs from bound residual operand")
+    cosine, sine = default_rotary_coefficients(np.array(POSITIONS), FEATURES, THETA)
+    cosine, sine = cosine[0, 0].astype(np.float64), sine[0, 0].astype(np.float64)
+    output_table = dense_projection_diagonals(output).astype("<f8").tobytes()
+    parts = [_MANIFEST, pack("<4H", Q, P, SCALE_BITS, 0), bytes.fromhex(binding.sha256)]
+    phases, quotes = [], []
+    for ordinal, (rows, prefix) in enumerate(TWO_DECODE_SHAPES):
+        start = prefix - rows
+        active = slice(start, prefix)
+        norm = normalization_plan(gamma, EPSILON, rows, input_towers=Q, rotation_keys=ROTATION_KEYS)
+        table = projection_table(projections, cosine[active], sine[active], attention_layout=True)
+        attention = PackedSchedule(SLOTS, SCORE_TOWERS, value_towers=VALUE_TOWERS)
+        context = mean_centered_attention_context(attention, 0, 1, 2, ordinal=ordinal, shapes=TWO_DECODE_SHAPES)
+        program = attention.encode(context, output_towers=CONTEXT_TOWERS)
+        residual = _pack(skip[active]).astype("<f8", copy=False).tobytes()
+        phases.append((pack_rows(embeddings[active]), norm, table, program, residual))
+        metadata = (ordinal, rows, prefix, start, *POSITIONS[active], RMS_TOWERS, QKV_TOWERS,
+                    SCORE_TOWERS, VALUE_TOWERS, CONTEXT_TOWERS, RESIDUAL_TOWERS)
+        parts.extend((pack(f"<{len(metadata)}H", *metadata), norm, table, program, residual))
+        quotes.append({"prefix": prefix, "rows": rows, "rms_bytes": len(norm), "qkv_bytes": len(table),
+                       "attention": _schedule_quote(attention, context), "skip_bytes": len(residual)})
+    parts.append(output_table)
+    return b"".join(parts), phases, output_table, embeddings, quotes
+
+
+def serialize_candidate(staged, binding, skip):
+    """Serialize fixed-order metadata, three RMS/QKV/attention/skip parts, then O."""
+    return _candidate(staged, binding, skip)[0]
+
+
+def _point(value):
+    return value, value
+
+
+def _zero(box):
+    return (box[0] == 0) & (box[1] == 0)
+
+
+def _plus(a, b):
+    # Keep structurally inactive lanes exact instead of widening 0 + 0.
+    return tuple(np.where(_zero(a), y, np.where(_zero(b), x, z))
+                 for x, y, z in zip(a, b, _add(a, b), strict=True))
+
+
+def _times(a, b):
+    return tuple(np.where(_zero(a) | _zero(b), 0, v) for v in _mul(a, b))
+
+
+def _extent(box):
+    return float(np.min(box[0])), float(np.max(box[1]))
+
+
+def _program(data, inputs, towers, terminal, *, rows, prefix=None):
+    records, end = _records(data, 0, unpack_from("<H", data)[0])
+    if end != len(data):
+        raise ValueError("fixed upstream packed program length differs")
+    values, levels = list(inputs), list(towers)
+    active = np.tile(_layout(rows, prefix)[1].ravel(), SLOTS // STRIDE) if prefix is not None else None
+    centered, denominators = None, []
+    rms_coordinate = None
+    mean = None
+    for record in records:
+        op, left, rhs = unpack_from("<HHH", record)
+        a = values[left]
+        level = levels[left]
+        if op in (0, 1):
+            level = min(level, levels[rhs]) - (op == 1)
+            result = (_plus if op == 0 else _times)(a, values[rhs])
+            if active is not None and centered is None and op == 0 and rhs == mean:
+                centered = _extent(tuple(v[active] for v in result))
+                if not np.all(_zero(result)[~active]):
+                    raise ValueError("nonzero inactive centered score lanes")
+                lower, upper = MEAN_CENTERED_SCORE_RANGE
+                if not lower <= 16 * centered[0] <= 16 * centered[1] <= upper:
+                    return None, centered, denominators
+        elif op in (2, 3, 6):
+            coefficient = np.frombuffer(record, dtype="<f8", offset=6)
+            result = (_times if op == 3 else _plus)(a, _point(coefficient))
+            level -= op == 3
+            if active is not None and op == 3 and mean is None:
+                mean = len(values)
+            if active is None and op == 6 and rms_coordinate is None:
+                rms_coordinate = _extent(tuple(v[:rows] for v in result))
+                if not -1 <= rms_coordinate[0] <= rms_coordinate[1] <= 1:
+                    return None, rms_coordinate, denominators
+        elif op == 4:
+            if active is not None:
+                denominators.append(_extent(tuple(v.reshape(-1, STRIDE)[:, :rows] for v in a)))
+                lo, hi = denominators[-1]
+                if not 0 < lo <= hi < np.inf:
+                    return None, centered, denominators
+            result = -a[1], -a[0]
+        elif op == 5:
+            result = tuple(np.roll(v, -rhs) for v in a)
+        else:
+            raise ValueError("fixed upstream packed opcode differs")
+        values.append(result)
+        levels.append(level)
+    if (levels[-1] != terminal or (active is None and rms_coordinate is None)
+            or (active is not None and (centered is None or len(denominators) != 3))):
+        raise ValueError("fixed upstream packed levels or reciprocal stages differ")
+    return values[-1], centered if active is not None else rms_coordinate, denominators
+
+
+def _dense_weights(diagonals, rows, cols, width, tile):
+    # Invert the shared dense table's BSGS indexing for only consumed lanes.
+    output = np.asarray(rows)[:, None]
+    step = (np.arange(cols) - output) % width
+    return diagonals[step, (output + step // 8 * 8) % tile]
+
+
+def _qkv(table, normalized, rows):
+    values = np.frombuffer(table, dtype="<f8")
+    diags = values[:2 * TILE_WIDTH**2 * rows].reshape(2, TILE_WIDTH, TILE_WIDTH, rows)
+    biases = values[-2 * SLOTS:].reshape(2, TILE_WIDTH, ROWS)
+    lanes = TILE_WIDTH // (2 * FEATURES)
+    features = np.arange(FEATURES) * lanes
+    outputs = []
+    for tile, channels in ((0, features), (0, features + 1), (1, features), (1, features + 1)):
+        outputs.append(np.stack([
+            _dot(*(v.reshape(TILE_WIDTH, ROWS)[:HIDDEN, row][None] for v in normalized),
+                 _dense_weights(diags[tile, :, :, row], channels, HIDDEN, TILE_WIDTH, TILE_WIDTH),
+                 biases[tile, channels, row])
+            for row in range(rows)
+        ]).squeeze(2).transpose(1, 0, 2))
+    return outputs
+
+
+def _repack(box, rows, prefix, *, query, gain):
+    # Equivalent slot map to repack_attention_operand. K/V are appended
+    # only in new absolute positions; V level-aligns before its mask.
+    _, mask = _layout(rows, prefix)
+    tokens = (np.arange(STRIDE // ROWS)[:, None] + np.arange(ROWS)) % (STRIDE // ROWS)
+    if query:
+        slots = tuple(np.where(mask, np.pad(v.T, ((0, 0), (0, ROWS - rows)))[:, None, :], 0) for v in box)
+    else:
+        slots = tuple(np.pad(v.T, ((0, 0), (prefix - rows, STRIDE // ROWS - prefix)))[:, tokens] for v in box)
+    return _times(tuple(np.array(_pack_plane(v, SLOTS)) for v in slots), _point(gain))
+
+
+def _energy(embeddings):
+    return tuple(sum(Fraction(float(x))**2 for x in row) * INPUT_GAIN**2 / HIDDEN
+                 + Fraction(EPSILON) * INPUT_GAIN**2 for row in embeddings)
+
+
+def _row_deficits(candidate, ideal, prefix, rows):
+    ideal_box = tuple(_packed_rows(getattr(ideal, field), rows) for field in ("ideal_lower", "ideal_upper"))
+    packed = tuple(_packed_rows(v, rows) for v in candidate)
+    result = []
+    for position, (low, high) in enumerate(zip(*_sub(packed, ideal_box), strict=True), prefix - rows):
+        nearest = np.maximum(0, np.maximum(low, -high))
+        farthest = np.maximum(np.abs(low), np.abs(high))
+        lower, upper = (_sqrt_bounds(sum(Fraction(float(x))**2 for x in extreme))[side]
+                        for side, extreme in enumerate((nearest, farthest)))
+        result.append({"position": position, "l2_lower": _outward_float(lower, -1),
+                       "l2_upper": _outward_float(upper, 1),
+                       "remaining_slack": _outward_float(UPSTREAM_L2 - upper, -1)})
+    return result
+
+
+def discriminate(staged, binding, skip, serialized):
+    """Return the first domain refusal or a deterministic residual bound."""
+    wire, phases, output, embeddings, quotes = _candidate(staged, binding, skip)
+    if type(serialized) is not bytes or serialized != wire:
+        raise ValueError("fixed upstream profile, position, append or operand binding differs")
+    report = {"sha256": sha256(wire).hexdigest(), "serialized_bytes": len(wire), "phases": quotes,
+              "input_towers": Q, "special_towers": P, "scale_bits": SCALE_BITS, "bootstrap": False,
+              "tower_path": (Q, RMS_TOWERS, QKV_TOWERS, (SCORE_TOWERS, VALUE_TOWERS),
+                             CONTEXT_TOWERS, RESIDUAL_TOWERS),
+              "scope": "deterministic clear slots only; CKKS slack and resource/owner qualification unclaimed"}
+    energies = _energy(embeddings)
+    report["scaled_energy"] = [(_outward_float(v, -1), _outward_float(v, 1)) for v in energies]
+    outside = [pos for pos, v in enumerate(energies) if not SCALED_ENERGY_RANGE[0] <= v <= SCALED_ENERGY_RANGE[1]]
+    if outside:
+        return dict(report, status="input-energy-refusal", positions=outside)
+    ideal = enclose_fixed_tail(staged, binding)
+    output = np.frombuffer(output, dtype="<f8").reshape(2, FEATURES, WIDTH)
+    cache, resident_prefix, deficits = None, 0, []
+    for ordinal, ((rows, prefix), parts) in enumerate(zip(TWO_DECODE_SHAPES, phases, strict=True)):
+        if resident_prefix != prefix - rows:
+            raise ValueError("stale fixed upstream resident KV")
+        source, norm, table, attention, residual = parts
+        normalized, rms_coordinate, _ = _program(norm, (_point(source),), (Q,), RMS_TOWERS, rows=rows)
+        if normalized is None:
+            return dict(report, status="rms-coordinate-unresolved", phase=ordinal, coordinate=rms_coordinate)
+        if any(np.any(v.reshape(-1, ROWS)[HIDDEN:]) or np.any(v.reshape(-1, ROWS)[:, rows:])
+               for v in normalized):
+            raise ValueError("nonzero inactive normalized lanes")
+        queries = _qkv(table, normalized, rows)
+        k = _repack(queries[2], rows, prefix, query=False, gain=1 / 8)
+        v = _repack(queries[3], rows, prefix, query=False, gain=1)
+        if cache is not None:
+            k, v = _plus(cache[0], k), _plus(cache[1], v)
+        cache, resident_prefix = (k, v), prefix
+        totals = _point(np.zeros((rows, WIDTH)))
+        checks = []
+        for head in range(2):
+            q = _repack(queries[head], rows, prefix, query=True, gain=1 / 16)
+            context, centered, denominators = _program(
+                attention, (q, k, v), (SCORE_TOWERS, SCORE_TOWERS, VALUE_TOWERS), CONTEXT_TOWERS,
+                rows=rows, prefix=prefix,
+            )
+            lower, upper = MEAN_CENTERED_SCORE_RANGE
+            scaled_centered = tuple(16 * x for x in centered)
+            if not lower <= scaled_centered[0] <= scaled_centered[1] <= upper:
+                return dict(report, status="centered-range-refusal", phase=ordinal, head=head,
+                            scaled_centered=scaled_centered)
+            if context is None:
+                return dict(report, status="denominator-unresolved", phase=ordinal, head=head,
+                            denominator_bounds=denominators)
+            checks.append({"centered_scores": scaled_centered, "denominators": denominators})
+            weights = _dense_weights(output[head], np.arange(WIDTH), FEATURES, FEATURES, WIDTH)
+            projected = _dot(*(v.reshape(-1, STRIDE)[:FEATURES, :rows].T for v in context),
+                             weights, np.zeros(WIDTH))
+            totals = _plus(totals, projected)
+        candidate = _plus(tuple(_pack(v) for v in totals), _point(np.frombuffer(residual, dtype="<f8")))
+        deficits.extend(_row_deficits(candidate, ideal[ordinal], prefix, rows))
+        quotes[ordinal]["rms_coordinate"] = rms_coordinate
+        quotes[ordinal]["heads"] = checks
+    status = "deterministic-slack" if all(row["remaining_slack"] > 0 for row in deficits) else "deficit-unresolved"
+    if any(Fraction(row["l2_lower"]) >= UPSTREAM_L2 for row in deficits):
+        status = "deterministic-deficit"
+    return dict(report, status=status, rows=deficits)
