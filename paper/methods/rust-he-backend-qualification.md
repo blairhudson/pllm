@@ -1677,13 +1677,27 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   | Self-doubling | `2.915e-8` / `8.314e-9` | `2.915e-8` | `1.179e-8` |
   | Fresh identity | `3.285e-9` / `9.282e-10` | `3.285e-9` | `1.333e-9` |
 
-  Rotation exceeded the matched doubling arm by about 224× in full-slot
-  RMS error at the same 128× gain. This implicates the rotation path in
-  this comparison, without isolating key-switch noise or qualifying
-  composed RMSNorm. One phase and replicate have been measured. The
-  combined control and comparison run took 48.96 s, peaked at 3.29 GiB
-  sampled aggregate RSS and retired all processes with zero swap growth.
-  Output and supervisor logs: `target/ckks-reduction-d868126a.aDsKWEC1/`.
+  The remaining draws used the same frozen source and probe. Full-slot RMS
+  errors against the clear reference:
+
+  | Phase / replicate | Rotation | Self-doubling | Fresh identity |
+  | --- | ---: | ---: | ---: |
+  | 0 / 0 | `1.860e-6` | `8.314e-9` | `9.282e-10` |
+  | 0 / 1 | `7.632e-7` | `8.281e-9` | `9.451e-10` |
+  | 1 / 0 | `2.515e-6` | `8.390e-9` | `9.421e-10` |
+  | 1 / 1 | `1.050e-6` | `8.416e-9` | `9.370e-10` |
+
+  Across both phases and both replicates, rotation had 92–300× the
+  full-slot RMS error of matched doubling at the same 128× gain.
+  Maximum absolute padding error was `1.971e-6`–`5.719e-6` for rotation
+  and at most `3.857e-8` for doubling. This implicates the rotation path
+  across these generated draws, without isolating key-switch noise or
+  qualifying composed RMSNorm. The first run including controls took
+  48.96 s; the remaining draws took 35.26–35.69 s each. Peak sampled
+  aggregate RSS stayed under 3.30 GiB, all processes retired, and swap
+  did not grow. Outputs and supervisor logs:
+  `target/ckks-reduction-d868126a.aDsKWEC1/` and
+  `target/ckks-reduction-remaining.Zg2i7yjE/`.
 
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
