@@ -1822,12 +1822,27 @@ constexpr char rms_plan_digest[] = "c9e2b304ff00f65f9db4dc054fa8eb0bed7e51f010ed
 constexpr std::size_t rms_plan_bytes = 2655970;
 constexpr char rms_admission = 125;
 constexpr char rms_bound = 124;
+constexpr std::size_t rms_selector_bytes = 3;
+constexpr std::size_t rms_challenge_bytes = 32;
 static_assert(sizeof(rms_fixture_digest) == 65 && sizeof(rms_plan_digest) == 65);
+
+enum class RmsArm : uint8_t { Eval = 0, Identity = 1, Rotate = 2, Double = 3 };
 
 struct GeneratedRms {
     RmsStage stage;
     uint8_t phase;
-    bool identity;
+    RmsArm arm;
+
+    bool identity() const { return arm == RmsArm::Identity; }
+    bool matched() const { return arm == RmsArm::Rotate || arm == RmsArm::Double; }
+    bool uses_keys() const { return arm == RmsArm::Eval || arm == RmsArm::Rotate; }
+    uint32_t entry_towers() const { return arm == RmsArm::Eval ? post_mlp_input_towers : towers(); }
+
+    void validate() const {
+        index();
+        require(arm == RmsArm::Eval || identity() || (matched() && stage == RmsStage::Reduced),
+                "invalid generated RMS arm for terminal record");
+    }
 
     std::size_t index() const {
         switch (stage) {
@@ -1855,19 +1870,29 @@ struct GeneratedRms {
         return digests[phase][index()];
     }
 
-    uint32_t frame() const {
-        return 0x524d0000 | (uint32_t{identity} << 9) | (uint32_t{phase} << 8) | static_cast<uint8_t>(stage);
+    const char* operand_digest() const {
+        constexpr const char* digests[] = {
+            "de8b9a126fab082a7e0c3526fb8e125e4b9ce15f91ac4d477b63cde48df6fed8",
+            "7c4548278bc219f56cdc08fe46cb54361ba84e39356f3cda24520908a6cd7329",
+        };
+        return digests[phase];
     }
 
-    using Binding = std::array<char, 3 + 64 + 64 + 32>;
+    uint32_t frame() const {
+        return 0x524d0000 | (static_cast<uint32_t>(arm) << 9) | (uint32_t{phase} << 8) |
+               static_cast<uint8_t>(stage);
+    }
 
-    Binding binding() const {
-        Binding result{};
+    std::string binding() const {
+        std::string result(rms_selector_bytes, '\0');
         result[0] = static_cast<char>(stage);
         result[1] = static_cast<char>(phase);
-        result[2] = static_cast<char>(identity);
-        std::copy_n(rms_fixture_digest, 64, result.begin() + 3);
-        std::copy_n(rms_plan_digest, 64, result.begin() + 67);
+        result[2] = static_cast<char>(arm);
+        result += rms_fixture_digest;
+        result += rms_plan_digest;
+        if (matched()) {
+            result += operand_digest();
+        }
         return result;
     }
 };
@@ -1876,17 +1901,25 @@ void rms_stage_client(const double* inputs, double* decoded, int send, int recei
     require(generated_digest(inputs, residual_phases * refresh_slots) == rms_fixture_digest,
             "input does not match the generated RMS fixture");
     const auto* operand = inputs + selected.phase * refresh_slots;
-    if (selected.identity) {
+    if (selected.identity() || selected.matched()) {
         operand = inputs + residual_phases * refresh_slots;
-        require(generated_digest(operand, refresh_slots) == selected.identity_digest(),
-                "input does not match the selected generated RMS identity");
+        require(generated_digest(operand, refresh_slots) ==
+                    (selected.identity() ? selected.identity_digest() : selected.operand_digest()),
+                selected.identity() ? "input does not match the selected generated RMS identity"
+                                    : "input does not match the pinned generated RMS reduction operand");
     }
     // Inherited private pipes authenticate the roles. Check their agreement
     // before setup/keygen and echo the evaluator's fresh admission challenge.
-    GeneratedRms::Binding admission;
     const auto expected = selected.binding();
-    require(pllm::openfhe::read_pipe_admission(receive, rms_admission, admission) &&
-                std::equal(admission.begin(), admission.end() - 32, expected.begin()),
+    std::string admission(expected.size() + rms_challenge_bytes, '\0');
+    char marker = 0;
+    // Reject a different arm before choosing how many remaining bytes to read.
+    require(pllm::openfhe::read_pipe_exact(receive, &marker, 1) && marker == rms_admission &&
+                pllm::openfhe::read_pipe_exact(receive, admission.data(), rms_selector_bytes) &&
+                admission.compare(0, rms_selector_bytes, expected, 0, rms_selector_bytes) == 0 &&
+                pllm::openfhe::read_pipe_exact(receive, admission.data() + rms_selector_bytes,
+                                              admission.size() - rms_selector_bytes) &&
+                admission.compare(0, expected.size(), expected) == 0,
             "generated RMS evaluator binding mismatch");
     std::ofstream request("/dev/fd/" + std::to_string(send), std::ios::binary);
     require(request.is_open() && close(send) == 0, "could not open generated RMS request");
@@ -1903,13 +1936,13 @@ void rms_stage_client(const double* inputs, double* decoded, int send, int recei
     keys.publicKey.reset();
     const auto& tag = keys.secretKey->GetKeyTag();
     require(tag.size() == 32, "invalid generated RMS key epoch length");
-    if (selected.identity) {
-        require(static_cast<bool>(request.write(tag.data(), tag.size())), "could not write generated RMS identity epoch");
+    if (!selected.uses_keys()) {
+        require(static_cast<bool>(request.write(tag.data(), tag.size())), "could not write generated RMS epoch");
     } else {
         write_refresh_keys(request, keys.secretKey,
                            operator_indices(context, refresh_slots, false, 0, UnaryMode::PostMlp42), true);
     }
-    const auto entry = selected.identity ? selected.towers() : post_mlp_input_towers;
+    const auto entry = selected.entry_towers();
     const auto level = context->GetCryptoParameters()->GetElementParams()->GetParams().size() - entry;
     const auto encoded = context->MakeCKKSPackedPlaintext(
         std::vector<double>(operand, operand + refresh_slots), 1, level, nullptr, refresh_slots);
@@ -1924,7 +1957,7 @@ void rms_stage_client(const double* inputs, double* decoded, int send, int recei
         *ciphertext_basis(context, selected.towers()), [&](std::istream& frame) {
             terminal = read_refresh_ciphertext(frame, context, tag, selected.towers(), refresh_slots, true);
         });
-    require(!selected.identity || returned == sent, "generated RMS identity reply differs from its ciphertext");
+    require(!selected.identity() || returned == sent, "generated RMS identity reply differs from its ciphertext");
     pllm::openfhe::require_end_of_key_stream(reply);
     check_continuation_state(context, terminal, selected.towers(), true);
     Plaintext plaintext;
@@ -1962,22 +1995,66 @@ PackedPlan admit_generated_rms(const std::string& bytes, const CryptoContext<DCR
     return std::move(chosen);
 }
 
+PackedPlan matched_rms_reduction(const PackedPlan& admitted, const GeneratedRms& selected) {
+    constexpr uint16_t square = static_cast<uint8_t>(RmsStage::Square);
+    constexpr uint16_t reduced = static_cast<uint8_t>(RmsStage::Reduced);
+    constexpr uint16_t additions = 7;
+    const auto towers = selected.towers();
+    if (selected.arm == RmsArm::Double) {
+        PackedPlan plan{{}, std::vector<uint32_t>(additions + 1, 2)};
+        for (uint16_t i = 0; i < additions; ++i) {
+            plan.steps.push_back({PackedOp::Add, i, i, towers, {}});
+        }
+        plan.uses.back() = 0;
+        return plan;
+    }
+
+    // Use the admitted record 6..21 suffix with record 5 replaced by input 0.
+    PackedPlan plan{{}, std::vector<uint32_t>(reduced - square + 1)};
+    uint16_t added = 0;
+    for (uint16_t i = square; i < reduced; ++i) {
+        auto step = admitted.steps.at(i);
+        require(step.towers == towers && step.left >= square && step.left <= i &&
+                    (step.op == PackedOp::Add || step.op == PackedOp::Rotate),
+                "invalid generated RMS reduction suffix");
+        step.left -= square;
+        ++plan.uses[step.left];
+        if (step.op == PackedOp::Add) {
+            require(step.rhs >= square && step.rhs <= i, "invalid generated RMS add operand");
+            step.rhs -= square;
+            ++plan.uses[step.rhs];
+            ++added;
+        }
+        plan.steps.push_back(std::move(step));
+    }
+    require(added == additions, "wrong generated RMS reduction add count");
+    return plan;
+}
+
 void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& selected) {
     auto bytes = read_generated_rms_plan(plan_fd);
     auto context = prepare_identity_context("generated RMS evaluator", true);
     const auto indices = operator_indices(context, refresh_slots, false, 0, UnaryMode::PostMlp42);
     auto plan = admit_generated_rms(bytes, context, indices, selected);
+    if (selected.matched()) {
+        plan = matched_rms_reduction(plan, selected);
+    }
     std::string{}.swap(bytes);
     auto admission = selected.binding();
+    const auto challenge_offset = admission.size();
+    admission.resize(challenge_offset + rms_challenge_bytes);
     {
         std::ifstream random("/dev/urandom", std::ios::binary);
-        require(static_cast<bool>(random.read(admission.data() + admission.size() - 32, 32)),
+        require(static_cast<bool>(random.read(admission.data() + challenge_offset, rms_challenge_bytes)),
                 "generated RMS challenge unavailable");
     }
     require(static_cast<bool>(std::cout.put(rms_admission).write(admission.data(), admission.size()).flush()),
             "could not admit generated RMS plan");
-    GeneratedRms::Binding echo;
-    require(pllm::openfhe::read_pipe_exact(STDIN_FILENO, echo.data(), echo.size()) && echo == admission,
+    std::string echo(admission.size(), '\0');
+    require(pllm::openfhe::read_pipe_exact(STDIN_FILENO, echo.data(), rms_selector_bytes) &&
+                echo.compare(0, rms_selector_bytes, admission, 0, rms_selector_bytes) == 0 &&
+                pllm::openfhe::read_pipe_exact(STDIN_FILENO, echo.data() + rms_selector_bytes,
+                                              echo.size() - rms_selector_bytes) && echo == admission,
             "generated RMS client binding mismatch");
     require(static_cast<bool>(std::cout.put(rms_bound).flush()), "could not confirm generated RMS binding");
     std::ifstream request("/dev/stdin", std::ios::binary);
@@ -1994,14 +2071,24 @@ void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& select
         check_continuation_state(context, input, towers, true);
         return input;
     };
+    const auto evaluate = [&](ContinuationKeys* keys) {
+        std::vector<Ciphertext<DCRTPoly>> inputs;
+        inputs.push_back(read_input(selected.entry_towers()));
+        require(inputs.front().use_count() == 1, "generated RMS input has a second evaluator owner");
+        if (keys) {
+            keys->enter(KeyStage::Mlp);
+        }
+        return evaluate_packed_plan(context, plan, std::move(inputs), true,
+                                    selected.matched() ? nullptr : &selected.stage);
+    };
     Ciphertext<DCRTPoly> terminal;
-    if (selected.identity) {
+    if (!selected.uses_keys()) {
         require(close(scratch_fd) == 0, "could not close generated RMS scratch descriptor");
         tag.resize(32);
         require(static_cast<bool>(request.read(tag.data(), tag.size())) &&
                     tag.find_first_not_of("0123456789abcdef") == std::string::npos,
-                "invalid generated RMS identity epoch");
-        terminal = read_input(selected.towers());
+                selected.identity() ? "invalid generated RMS identity epoch" : "invalid generated RMS doubling epoch");
+        terminal = selected.identity() ? read_input(selected.towers()) : evaluate(nullptr);
     } else {
         // Use the inherited directory itself, even if its original pathname
         // changes. Recheck available blocks on that device at spool creation.
@@ -2014,11 +2101,9 @@ void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& select
                 "could not select pinned generated RMS scratch directory");
         ContinuationKeys keys(request, context, indices, 1);
         tag = keys.tag();
-        std::vector<Ciphertext<DCRTPoly>> inputs;
-        inputs.push_back(read_input(post_mlp_input_towers));
-        require(inputs.front().use_count() == 1, "generated RMS input has a second evaluator owner");
-        keys.enter(KeyStage::Mlp);
-        terminal = evaluate_packed_plan(context, plan, std::move(inputs), true, &selected.stage);
+        // Ingest the ciphertext before importing evaluator keys, as in the
+        // original RMS path, to keep key/ciphertext overlap within the quote.
+        terminal = evaluate(&keys);
         keys.finish();
     }
     plan = {};
@@ -2648,14 +2733,14 @@ extern "C" int pllm_openfhe_refresh_evaluator(
 
 extern "C" int pllm_openfhe_rms_stage_client(
     const double* inputs, std::size_t input_words, double* output, std::size_t output_words,
-    int send, int receive, uint8_t phase, uint8_t record, bool identity) noexcept {
+    int send, int receive, uint8_t phase, uint8_t record, uint8_t arm) noexcept {
     try {
-        require(inputs && output && input_words == (residual_phases + identity) * refresh_slots &&
+        require(inputs && output && input_words == (residual_phases + (arm != 0)) * refresh_slots &&
                     output_words == refresh_slots && send > 2 && receive > 2 && send != receive &&
                     phase < residual_phases,
                 "invalid generated RMS client configuration");
-        const GeneratedRms selected{static_cast<RmsStage>(record), phase, identity};
-        selected.index();
+        const GeneratedRms selected{static_cast<RmsStage>(record), phase, static_cast<RmsArm>(arm)};
+        selected.validate();
         rms_stage_client(inputs, output, send, receive, selected);
         return 0;
     } catch (const std::exception& error) {
@@ -2667,12 +2752,12 @@ extern "C" int pllm_openfhe_rms_stage_client(
 }
 
 extern "C" int pllm_openfhe_rms_stage_evaluator(
-    int plan_fd, int scratch_fd, uint8_t phase, uint8_t record, bool identity) noexcept {
+    int plan_fd, int scratch_fd, uint8_t phase, uint8_t record, uint8_t arm) noexcept {
     try {
         require(plan_fd >= 3 && scratch_fd >= 3 && plan_fd != scratch_fd && phase < residual_phases,
                 "invalid generated RMS evaluator configuration");
-        const GeneratedRms selected{static_cast<RmsStage>(record), phase, identity};
-        selected.index();
+        const GeneratedRms selected{static_cast<RmsStage>(record), phase, static_cast<RmsArm>(arm)};
+        selected.validate();
         rms_stage_evaluator(plan_fd, scratch_fd, selected);
         return 0;
     } catch (const std::exception& error) {

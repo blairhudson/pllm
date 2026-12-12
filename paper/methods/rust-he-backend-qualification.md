@@ -1608,6 +1608,37 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   The discriminator itself cannot qualify a fix; the unchanged composed
   gate must still pass every active row and all padding and MLP slots.
 
+  **Matched record-21 reduction.** Record 21 reports per-lane feature
+  spread and max/RMS of `y[f,l] - y[f+64,l]` across all 2,048 unique
+  pairs, including padding, for evaluated and fresh identity replies.
+  The generated-only `--comparison reduction` runs three serial role
+  pairs. The first two independently encrypt the same pinned little-endian
+  broadcast `clear_record_21 / 128` at 19 towers, level 35, degree 1 and
+  nominal scale. The rotation arm runs the exact admitted records 6–21
+  (seven adds and nine rotations, including the composed rotations);
+  the doubling arm runs seven self-adds with no evaluation keys. Both
+  target the same full-slot clear record 21. A third, fresh identity
+  returns an encryption of that target at the same state. Compare the
+  raw full-slot errors, within-lane spread and opposite-feature contrast
+  to the clear target; do not subtract the identity floor. The fixture,
+  full plan, phase, arm, and matched operand digest bind admission before
+  key ingress, and only terminal ciphertexts cross the reply boundary.
+
+  After independent source review and approval of a freshly built probe,
+  run this command for both phases and both replicates:
+
+  ```sh
+  python -m examples.benchmarks.openfhe_rms_stage_diagnostic \
+    --openfhe-probe "$REVIEWED_PROBE" --comparison reduction --phase 0 --replicate 0
+  ```
+
+  Each command shares the 285 s deadline including retirement and report
+  staging. The rotation arm retains the existing five rotation keys plus
+  relin and rechecks the pinned 3 GiB scratch floor; the other pairs are
+  keyless. Serial admission retains the existing 5,294,436,970 B peak
+  estimate, 9,219,061,234 B launch floor, 8 GiB RSS cap and zero-swap
+  gate. This is a source-level experiment definition pending native results.
+
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
   plan (106,108,308 B) measured 632,799,232 B maximum RSS using

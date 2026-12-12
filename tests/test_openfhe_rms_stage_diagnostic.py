@@ -21,7 +21,7 @@ def generated():
     return data, plan, clear, gamma
 
 
-@pytest.mark.parametrize("comparison", diagnostic.COMPARISONS)
+@pytest.mark.parametrize("comparison", ["square-sum", "gamma-mask"])
 @pytest.mark.parametrize("phase,replicate", [(0, 0), (0, 1), (1, 0), (1, 1)])
 def test_generated_stage_pairs_are_independent_full_slot_observations(
     monkeypatch, generated, comparison, phase, replicate, tmp_path,
@@ -84,14 +84,84 @@ def test_generated_stage_pairs_are_independent_full_slot_observations(
         assert len(result["downstream_across_feature_spread_per_lane"]) == diagnostic.STRIDE
         assert result["downstream_across_feature_spread_per_lane"][0] == pytest.approx(1e-5)
         assert errors["max_abs"] == pytest.approx(1e-5)
+        for arm, delta in [("eval", 1e-5), ("identity", 2e-5)]:
+            contrast = result["stages"]["reduced"][arm]["opposite_feature_contrast"]
+            assert contrast["checked_pairs"] == diagnostic.SLOTS // 2
+            assert contrast["max_abs"] == pytest.approx(delta)
+            assert contrast["rms"] == pytest.approx(delta / np.sqrt(contrast["checked_pairs"]))
     else:
         assert result["downstream_max_abs_where_gamma_mask_is_zero"] == pytest.approx(3e-5)
         assert errors["padding_max_abs"] == pytest.approx(3e-5)
 
 
+@pytest.mark.parametrize("phase,replicate", [(0, 0), (0, 1), (1, 0), (1, 1)])
+def test_generated_matched_reduction_comparison(monkeypatch, generated, phase, replicate, tmp_path):
+    data, plan, reference, _ = generated
+    square, reduced = reference[phase, :2]
+    operand = diagnostic._reduction_operand(reduced, phase)
+    broadcast = np.frombuffer(operand, dtype="<f8").reshape(diagnostic.WIDTH, diagnostic.STRIDE)
+    expected_sum = square.reshape(broadcast.shape).sum(axis=0)
+    np.testing.assert_allclose(broadcast * 128, np.broadcast_to(expected_sum, broadcast.shape), rtol=1e-14, atol=0)
+    np.testing.assert_array_equal(broadcast.ravel() * 128, reduced)
+    with pytest.raises(ValueError, match="pinned generated RMS reduction operand"):
+        diagnostic._reduction_operand(reduced, 1 - phase)
+
+    calls, checks = [], []
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    scope = SimpleNamespace(remaining=lambda deadline: deadline)
+
+    def scratch(fd):
+        checks.append(fd)
+        return SimpleNamespace(f_bavail=1 << 20, f_frsize=4096)
+
+    def supervise(measure, quote, *, stage_report, deadline):
+        assert deadline == 285
+        assert quote["estimated_peak_bytes"] == 5_294_436_970
+        assert quote["launch_available_bytes"] == 9_219_061_234
+        return json.loads(stage_report(measure(scope)))
+
+    def run_roles(probe, payload, **kwargs):
+        arm, selected_phase, record = kwargs["rms_stage_42"]
+        assert (selected_phase, record) == (phase, 21)
+        assert kwargs["packed_plan"] == plan and kwargs["resources"] is scope
+        assert kwargs["rms_scratch_fd"] == checks[0] and kwargs["deadline"] == 255
+        calls.append(arm)
+        actual = reduced.copy()
+        if arm == "identity":
+            assert payload == data + reduced.astype("<f8").tobytes()
+            actual[0] += 1e-5
+        else:
+            assert payload == data + operand
+            if arm == "rotate":
+                # Opposite features in a padding lane: cover both halves and padding.
+                actual[diagnostic.ROWS] += 3e-5
+                actual[diagnostic.SLOTS // 2 + diagnostic.ROWS] -= 2e-5
+            else:
+                actual += 2e-5
+        return actual.astype("<f8").tobytes()
+
+    monkeypatch.setattr(diagnostic.os, "fstatvfs", scratch)
+    monkeypatch.setattr(diagnostic, "supervise_ckks_control", supervise)
+    monkeypatch.setattr(diagnostic, "run_roles", run_roles)
+    report = diagnostic.live("pinned", "reduction", phase, replicate, deadline=285)
+    assert calls == ["rotate", "double", "identity"] and len(checks) == 1
+    assert report["gain"] == 128
+    assert report["operand_blake2b256"] == blake2b(operand, digest_size=32).hexdigest()
+    assert report["clear_reduction_geometry"]["opposite_feature_contrast"]["max_abs"] == 0
+    stage = report["stages"]["reduced"]
+    assert (stage["record"], stage["towers"], stage["level"], stage["degree"]) == (21, 19, 35, 1)
+    for arm, error, contrast in [("rotate", 3e-5, 5e-5), ("double", 2e-5, 0), ("identity", 1e-5, 1e-5)]:
+        assert stage[arm]["checked_slots"] == diagnostic.SLOTS
+        assert stage[arm]["max_abs"] == pytest.approx(error)
+        assert stage[arm]["opposite_feature_contrast"]["max_abs"] == pytest.approx(contrast)
+    assert stage["rotate"]["across_feature_spread_per_lane"][diagnostic.ROWS] == pytest.approx(5e-5)
+
+
 @pytest.mark.parametrize("selection,kwargs,match", [
     (("eval", 0, 20), {}, "invalid generated RMS terminal"),
     (("eval", 2, 5), {}, "invalid generated RMS terminal"),
+    (("rotate", 0, 5), {}, "invalid generated RMS terminal"),
+    (("double", 1, 114), {}, "invalid generated RMS terminal"),
     (("eval", 0, 5), {"post_mlp_42": True}, "isolated Darwin"),
     (("eval", 0, 5), {"identity_floor_42": True}, "isolated Darwin"),
     (("eval", 0, 5), {"unary": True}, "isolated Darwin"),
@@ -108,6 +178,8 @@ def test_generated_selector_cannot_be_combined_with_existing_modes(monkeypatch, 
 @pytest.mark.parametrize("selection,options", [
     ("--rms-stage-42=eval:1:21", {"rms_stage_42": ("eval", 1, 21)}),
     ("--rms-stage-42=identity:0:113", {"rms_stage_42": ("identity", 0, 113)}),
+    ("--rms-stage-42=rotate:0:21", {"rms_stage_42": ("rotate", 0, 21)}),
+    ("--rms-stage-42=double:1:21", {"rms_stage_42": ("double", 1, 21)}),
     ("--post-mlp-42", {"post_mlp_42": True}),
 ])
 def test_both_roles_receive_the_same_isolated_selector(monkeypatch, selection, options):
@@ -223,7 +295,10 @@ def scratch_fd(tmp_path):
         os.close(fd)
 
 
-@pytest.mark.parametrize("target", ["plan", "truncated-plan", "fixture", "non-generated", "stage", "identity"])
+@pytest.mark.parametrize("target", [
+    "plan", "truncated-plan", "fixture", "non-generated", "stage", "identity",
+    "wrong-operand-phase", "altered-operand", "wrong-matched-stage",
+])
 def test_native_rejects_substituted_generated_inputs_before_role_io(native_probe, generated, scratch_fd, target):
     data, plan, clear, _ = generated
     probe = [native_probe]
@@ -247,6 +322,18 @@ def test_native_rejects_substituted_generated_inputs_before_role_io(native_probe
         elif target == "stage":
             selector = "eval:0:6"
             message = b"invalid generated RMS terminal record"
+        elif target == "wrong-matched-stage":
+            selector = "double:0:5"
+            message = b"generated RMS matched arms require record 21"
+        elif target in ("wrong-operand-phase", "altered-operand"):
+            selector = "rotate:0:21" if target == "wrong-operand-phase" else "double:0:21"
+            operand = diagnostic._reduction_operand(clear[1, 1], 1) if target == "wrong-operand-phase" else (
+                diagnostic._reduction_operand(clear[0, 1], 0)
+            )
+            if target == "altered-operand":
+                operand = bytes([operand[0] ^ 1]) + operand[1:]
+            data += operand
+            message = b"input does not match the pinned generated RMS reduction operand"
         else:
             selector = "identity:0:5"
             data += clear[1, 0].astype("<f8").tobytes()  # correct stage, wrong phase
@@ -260,22 +347,34 @@ def test_native_rejects_substituted_generated_inputs_before_role_io(native_probe
     assert message in result.stderr
 
 
-@pytest.mark.parametrize("substitution", ["stage", "phase", "arm", "fixture", "plan", "mode"])
+@pytest.mark.parametrize("substitution", ["stage", "phase", "arm", "fixture", "plan", "mode", "matched-arm", "operand"])
 def test_native_client_rejects_wrong_evaluator_binding(native_probe, generated, substitution):
-    data, plan, _, _ = generated
+    data, plan, clear, _ = generated
     # A substituted local peer supplies admission but must never receive
     # even an echo, let alone key material.
     hashes = b"".join(blake2b(x, digest_size=32).hexdigest().encode() for x in (data, plan))
-    payload = bytearray(bytes([125, 5, 0, 0]) + hashes + bytes(32))
-    index = {"mode": 0, "stage": 1, "phase": 2, "arm": 3, "fixture": 4, "plan": 68}[substitution]
-    payload[index] ^= 1
+    if substitution in ("matched-arm", "operand"):
+        selector = "rotate:0:21"
+        operand = diagnostic._reduction_operand(clear[0, 1], 0)
+        data += operand
+        digest = blake2b(operand, digest_size=32).hexdigest().encode()
+        if substitution == "matched-arm":
+            # Legacy evaluator is still waiting for an echo after its smaller frame.
+            payload = bytes([125, 21, 0, 0]) + hashes + bytes(32)
+        else:
+            payload = bytes([125, 21, 0, 2]) + hashes + b"!" + digest[1:] + bytes(32)
+    else:
+        selector = "eval:0:5"
+        payload = bytearray(bytes([125, 5, 0, 0]) + hashes + bytes(32))
+        index = {"mode": 0, "stage": 1, "phase": 2, "arm": 3, "fixture": 4, "plan": 68}[substitution]
+        payload[index] ^= 1
     req_r, req_w = os.pipe()
     reply_r, reply_w = os.pipe()
     try:
         os.write(reply_w, payload)
         result = run(
             [native_probe, "refresh-client-v1", str(req_w), str(reply_r), "--packed-inputs",
-             "--rms-stage-42=eval:0:5"],
+             f"--rms-stage-42={selector}"],
             input=data, pass_fds=(req_w, reply_r), capture_output=True, timeout=10,
         )
         os.set_blocking(req_r, False)
@@ -303,14 +402,21 @@ def test_native_evaluator_rejects_wrong_client_before_key_ingress(native_probe, 
     assert b"eval_key_spool" not in result.stderr
 
 
-def test_native_evaluator_confirms_exact_echo_while_request_writer_stays_open(native_probe, generated, scratch_fd):
+@pytest.mark.parametrize("selector,record,arm,corrupt", [
+    ("identity:0:5", 5, 1, False),
+    ("double:0:21", 21, 3, False),
+    ("rotate:0:21", 21, 2, True),
+])
+def test_native_evaluator_confirms_exact_echo_while_request_writer_stays_open(
+    native_probe, generated, scratch_fd, selector, record, arm, corrupt,
+):
     _, plan, _, _ = generated
     with TemporaryFile() as plan_fd:
         plan_fd.write(plan)
         plan_fd.seek(0)
         with Popen(
             [native_probe, "refresh-evaluator-v1", str(plan_fd.fileno()), str(scratch_fd), "--packed-inputs",
-             "--rms-stage-42=identity:0:5", "--evaluator-threads=1"],
+             f"--rms-stage-42={selector}", "--evaluator-threads=1"],
             stdin=PIPE, stdout=PIPE, stderr=PIPE, pass_fds=(plan_fd.fileno(), scratch_fd),
         ) as evaluator:
             reply = evaluator.stdout.fileno()
@@ -328,17 +434,27 @@ def test_native_evaluator_confirms_exact_echo_while_request_writer_stays_open(na
                 return result
 
             try:
-                admission = receive(164, monotonic() + 30)
-                assert admission[:4] == bytes((125, 5, 0, 1))
+                admission = receive(164 if arm == 1 else 228, monotonic() + 30)
+                assert admission[:4] == bytes((125, record, 0, arm))
+                if arm != 1:
+                    assert admission[132:196] == diagnostic.REDUCTION_OPERAND_DIGESTS[0].encode()
+                if corrupt:
+                    admission[132] ^= 1
                 request = evaluator.stdin.fileno()
                 assert os.write(request, admission[1:18]) == 17
                 assert not pending.poll(50), "evaluator confirmed a partial echo"
-                assert os.write(request, admission[18:]) == 146
+                assert os.write(request, admission[18:]) == len(admission) - 18
+                if corrupt:
+                    output, errors = evaluator.communicate(timeout=2)
+                    assert evaluator.returncode != 0 and not output
+                    assert b"generated RMS client binding mismatch" in errors
+                    return
                 assert receive(1, monotonic() + 2) == bytes((124,))
                 # Only now close the request; no epoch or ciphertext follows.
                 output, errors = evaluator.communicate(timeout=2)
                 assert evaluator.returncode != 0 and not output
-                assert b"invalid generated RMS identity epoch" in errors
+                mode = b"identity" if arm == 1 else b"doubling"
+                assert b"invalid generated RMS " + mode + b" epoch" in errors
             finally:
                 if evaluator.poll() is None:
                     evaluator.kill()

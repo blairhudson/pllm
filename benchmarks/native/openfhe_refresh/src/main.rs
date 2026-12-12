@@ -95,14 +95,14 @@ unsafe extern "C" {
         receive: i32,
         phase: u8,
         record: u8,
-        identity: bool,
+        arm: u8,
     ) -> i32;
     fn pllm_openfhe_rms_stage_evaluator(
         plan_fd: i32,
         scratch_fd: i32,
         phase: u8,
         record: u8,
-        identity: bool,
+        arm: u8,
     ) -> i32;
 }
 
@@ -524,9 +524,11 @@ fn run_generated_rms(
     let (arm, rest) = selector
         .split_once(':')
         .ok_or("invalid generated RMS selector")?;
-    let identity = match arm {
-        "eval" => false,
-        "identity" => true,
+    let arm = match arm {
+        "eval" => 0,
+        "identity" => 1,
+        "rotate" => 2,
+        "double" => 3,
         _ => return Err("invalid generated RMS arm"),
     };
     let (phase, record) = rest
@@ -544,6 +546,9 @@ fn run_generated_rms(
         "114" => 114,
         _ => return Err("invalid generated RMS terminal record"),
     };
+    if arm >= 2 && record != 21 {
+        return Err("generated RMS matched arms require record 21");
+    }
     let fd = |arg: &std::ffi::OsString| {
         arg.to_str()
             .and_then(|value| value.parse::<i32>().ok())
@@ -561,8 +566,8 @@ fn run_generated_rms(
             // native digest checks still admit only the pinned clear bytes.
             let inputs = read_residual_fixture(
                 RESIDUAL_SLOTS,
-                RESIDUAL_PHASES + usize::from(identity),
-                if identity { 20.0 } else { 2.0 },
+                RESIDUAL_PHASES + usize::from(arm != 0),
+                if arm == 1 { 20.0 } else { 2.0 },
             )?;
             let mut output = vec![f64::NAN; RESIDUAL_SLOTS];
             let status = unsafe {
@@ -575,7 +580,7 @@ fn run_generated_rms(
                     receive,
                     phase,
                     record,
-                    identity,
+                    arm,
                 )
             };
             if status != 0 || output.iter().any(|slot| !slot.is_finite()) {
@@ -592,7 +597,7 @@ fn run_generated_rms(
                 return Err("generated RMS evaluator requires binary input and output pipes");
             }
             if unsafe {
-                pllm_openfhe_rms_stage_evaluator(fd(plan)?, fd(scratch)?, phase, record, identity)
+                pllm_openfhe_rms_stage_evaluator(fd(plan)?, fd(scratch)?, phase, record, arm)
             } != 0
             {
                 return Err("OpenFHE generated RMS evaluator failed");
