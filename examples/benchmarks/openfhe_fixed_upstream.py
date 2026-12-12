@@ -17,7 +17,7 @@ from struct import pack, unpack_from
 import numpy as np
 
 from examples.benchmarks.openfhe_ckks_continuation import ROTATION_KEYS, _schedule_quote
-from examples.benchmarks.openfhe_fixed_tail import UPSTREAM_L2, _packed_rows
+from examples.benchmarks.openfhe_fixed_tail import UPSTREAM_L2, _coefficient_limit, _packed_coefficients, _packed_rows
 from examples.benchmarks.openfhe_fixed_tail_source import (
     CHECKPOINT_TOKENS,
     EPSILON,
@@ -58,6 +58,26 @@ SCORE_TOWERS, VALUE_TOWERS = BLOCK_SCORE_TOWERS + 18, BLOCK_VALUE_TOWERS + 18
 CONTEXT_TOWERS, RESIDUAL_TOWERS = 21, 20
 _MANIFEST = b"pllm/ckks-fixed-upstream-clear/v1\0"
 
+# Reuse the installed continuation's wire domains for this CPU candidate.
+# The post-MLP-only packed coefficient limit of 5 does not apply upstream.
+_WIRE_COEFFICIENT_LIMIT, _WIRE_BIAS_LIMIT = 2, 256
+
+
+def _audit_packed_wire(program, label):
+    records, end = _records(program, 0, unpack_from("<H", program)[0])
+    if end != len(program):
+        raise ValueError("fixed upstream packed program length differs")
+    _packed_coefficients(records, _WIRE_COEFFICIENT_LIMIT, label)
+
+
+def _audit_qkv_wire(table, rows):
+    coefficients = np.frombuffer(table, dtype="<f8")
+    bias_start = 2 * TILE_WIDTH**2 * rows
+    if len(coefficients) != bias_start + 2 * SLOTS:
+        raise ValueError("fixed upstream QKV table length differs")
+    _coefficient_limit(coefficients[:bias_start], _WIRE_COEFFICIENT_LIMIT, "Q54 QKV")
+    _coefficient_limit(coefficients[bias_start:], _WIRE_BIAS_LIMIT, "Q54 QKV bias")
+
 
 def generated_control():
     """Same asymmetric seed-642 operands as the fixed ideal tail control."""
@@ -90,16 +110,22 @@ def _candidate(staged, binding, skip):
     cosine, sine = default_rotary_coefficients(np.array(POSITIONS), FEATURES, THETA)
     cosine, sine = cosine[0, 0].astype(np.float64), sine[0, 0].astype(np.float64)
     output_table = dense_projection_diagonals(output).astype("<f8").tobytes()
+    _coefficient_limit(np.frombuffer(output_table, dtype="<f8"), _WIRE_COEFFICIENT_LIMIT, "Q54 O")
     parts = [_MANIFEST, pack("<4H", Q, P, SCALE_BITS, 0), bytes.fromhex(binding.sha256)]
     phases, quotes = [], []
     for ordinal, (rows, prefix) in enumerate(TWO_DECODE_SHAPES):
         start = prefix - rows
         active = slice(start, prefix)
         norm = normalization_plan(gamma, EPSILON, rows, input_towers=Q, rotation_keys=ROTATION_KEYS)
+        _audit_packed_wire(norm, "Q54 RMS")
+        # Widen FP32 RoPE before folding, as qkv_plan does. The resulting
+        # coefficients remain binary64 through packing and the wire audit.
         table = projection_table(projections, cosine[active], sine[active], attention_layout=True)
+        _audit_qkv_wire(table, rows)
         attention = PackedSchedule(SLOTS, SCORE_TOWERS, value_towers=VALUE_TOWERS)
         context = mean_centered_attention_context(attention, 0, 1, 2, ordinal=ordinal, shapes=TWO_DECODE_SHAPES)
         program = attention.encode(context, output_towers=CONTEXT_TOWERS)
+        _audit_packed_wire(program, "Q54 attention")
         residual = _pack(skip[active]).astype("<f8", copy=False).tobytes()
         phases.append((pack_rows(embeddings[active]), norm, table, program, residual))
         metadata = (ordinal, rows, prefix, start, *POSITIONS[active], RMS_TOWERS, QKV_TOWERS,
