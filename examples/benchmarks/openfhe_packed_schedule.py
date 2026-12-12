@@ -1,7 +1,7 @@
 """Record shared CKKS arithmetic as a bounded public plan for the local probe."""
 
 from functools import reduce
-from struct import pack
+from struct import pack, unpack_from
 from types import SimpleNamespace
 
 import numpy as np
@@ -19,6 +19,7 @@ class PackedSchedule:
         if score_shift:
             self.towers.append(input_towers - 1)
         self.records = []
+        self.reductions = set()
 
     def level(self, value):
         return self.towers[value] - 1
@@ -32,6 +33,11 @@ class PackedSchedule:
 
     def add(self, left, right):
         return self._append(0, left, right, min(self.towers[left], self.towers[right]))
+
+    def first_reduction_add(self, left, right):
+        result = self.add(left, right)
+        self.reductions.add(result)
+        return result
 
     def multiply(self, left, right):
         return self._append(1, left, right, min(self.towers[left], self.towers[right]) - 1)
@@ -62,7 +68,28 @@ class PackedSchedule:
         products = (self.multiply(left, right) for left, right in pairs)
         return sum_rotated(self, reduce(self.add, products), rotations)
 
-    def encode(self, result, *, output_towers=2):
+    def _early_reduction_records(self, result):
+        inputs = len(self.towers) - len(self.records)
+        steps = [unpack_from("<HHH", record) for record in self.records]
+        # Anchors are original SSA indices. A reduction follows whichever
+        # operand is emitted later. Equal anchors keep original order.
+        anchors = list(range(inputs))
+        for index, (_, left, rhs) in enumerate(steps, inputs):
+            anchor = index
+            if index in self.reductions and index != result:
+                anchor = max(anchors[left], anchors[rhs])
+            anchors.append(anchor)
+        order = sorted(range(inputs, len(anchors)), key=anchors.__getitem__)
+        mapped = list(range(len(anchors)))
+        for new, old in enumerate(order, inputs):
+            mapped[old] = new
+        for old in order:
+            op, left, rhs = steps[old - inputs]
+            right = mapped[rhs] if op in (0, 1) else rhs
+            yield pack("<HHH", op, mapped[left], right) + self.records[old - inputs][6:]
+
+    def encode(self, result, *, output_towers=2, early_reductions=False):
         if result != len(self.towers) - 1 or self.towers[result] != output_towers:
             raise ValueError("packed schedule did not finish at its scheduled tower count")
-        return pack("<H", len(self.records)) + b"".join(self.records)
+        records = self._early_reduction_records(result) if early_reductions else self.records
+        return pack("<H", len(self.records)) + b"".join(records)

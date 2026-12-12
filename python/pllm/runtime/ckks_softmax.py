@@ -87,7 +87,11 @@ def polynomial(a, x, coefficients=THOR_EXP):
     # keeps the complete polynomial within the admitted live-ciphertext bound.
     powers.clear()
     result = terms[0]
-    for term in terms[1:]:
+    if len(terms) > 1:
+        # Packed lowering can place this add at its dependencies without
+        # changing the sum tree or the eager evaluator's lifetime.
+        result = getattr(a, "first_reduction_add", a.add)(result, terms[1])
+    for term in terms[2:]:
         result = a.add(result, term)
     return a.add_plain(result, coefficients[0])
 

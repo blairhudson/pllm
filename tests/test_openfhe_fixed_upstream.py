@@ -1,13 +1,18 @@
+from collections import Counter
 from dataclasses import replace
 from decimal import Decimal, localcontext
-from struct import pack
+from hashlib import sha256
+from struct import pack, unpack_from
 
 import numpy as np
 import pytest
 
 from examples.benchmarks import openfhe_fixed_upstream as upstream
+from examples.benchmarks import openfhe_fixed_tail as tail
+from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
 from examples.benchmarks.qwen_ckks_qkv import folded_projection, projection_table
-from pllm.runtime.ckks_diagonal_chain import _QUARTER_EXP
+from examples.benchmarks.qwen_ckks_rms_norm import normalization_plan
+from pllm.runtime.ckks_diagonal_chain import _QUARTER_EXP, mean_centered_attention_context
 from pllm.runtime.ckks_normalization import _INVERSE_RMS
 from pllm.runtime.rotary_coefficients import default_rotary_coefficients
 
@@ -34,7 +39,138 @@ def test_seed_642_refuses_out_of_range_without_retuning(control):
     assert report["status"] == "input-energy-refusal"
     assert report["positions"] == list(range(6))
     assert all(0.35 < lo <= hi < 0.41 for lo, hi in report["scaled_energy"])
-    assert report["sha256"] == "4339188984c3c3d67c1bad3590cef1513e70652fb7fc2fee8238b205286d4794"
+    assert report["sha256"] == "188f8bd9a52a2b6a13dae37c85c540675b17d74c52964d29b9361c1becd6c2c3"
+
+
+def _wire_graph(wire, offset, inputs):
+    # Independently read record lengths, fingerprint ordered operands, and
+    # record last-use intervals directly from the bytes in the manifest.
+    count, = unpack_from("<H", wire, offset)
+    offset += 2
+    nodes = [sha256(pack("<H", i)).digest() for i in range(len(inputs))]
+    towers, last = list(inputs), [None] * len(inputs)
+    for _ in range(count):
+        op, left, rhs = unpack_from("<HHH", wire, offset)
+        size = {2: 8, 3: 32768, 6: 32768}.get(op, 0)
+        end = offset + 6 + size
+        binary = op in (0, 1)
+        deps = (left, rhs) if binary else (left,)
+        descriptor = pack("<HH", op, 0 if binary else rhs) + wire[offset + 6:end]
+        for i in deps:
+            descriptor += nodes[i]
+            last[i] = len(nodes)
+        nodes.append(sha256(descriptor).digest())
+        towers.append(min(towers[i] for i in deps) - (op in (1, 3)))
+        last.append(None)
+        offset = end
+    assert all(use is not None for use in last[:-1])
+    return offset, nodes, towers, last
+
+
+def _wire_peak(graph, input_count, *, reserved=0, retain=()):
+    _, _, towers, last = graph
+    active = [
+        [t for i, t in enumerate(towers[:step + 1]) if i == step or i in retain or last[i] >= step]
+        for step in range(input_count, len(towers))
+    ]
+    return max(map(sum, active)), max(map(len, active)) + reserved
+
+
+def test_frozen_upstream_wire_counts_and_ordered_graph_equivalence(control):
+    staged, binding, skip, wire = control
+    report = upstream.discriminate(*control)
+    assert len(wire) == 104_042_758
+    position = len(upstream._MANIFEST) + 8 + 32
+    legacy = bytearray(wire)
+    legacy[len(upstream._MANIFEST) - 2] = ord("1")
+    counts = ((4, 4, 67_174_400), (1, 5, 16_842_752), (1, 6, 16_842_752))
+    for ordinal, ((rows, prefix, table_bytes), phase) in enumerate(zip(counts, report["phases"], strict=True)):
+        assert (phase["rows"], phase["prefix"], phase["qkv_bytes"]) == (rows, prefix, table_bytes)
+        assert wire[position:position + 8] == pack("<4H", ordinal, rows, prefix, prefix - rows)
+        norm_start = position + 2 * (10 + rows)
+        attn_start, *_ = norm = _wire_graph(wire, norm_start, (54,))
+        attn_start += table_bytes
+        attn_end, *_ = attn = _wire_graph(wire, attn_start, (43, 43, 24))
+        position = attn_end + 32_768
+
+        legacy_norm = normalization_plan(staged[1], staged[-2], rows, input_towers=54,
+                                         rotation_keys=upstream.ROTATION_KEYS)
+        schedule = PackedSchedule(4096, 43, value_towers=24)
+        out = mean_centered_attention_context(schedule, 0, 1, 2, ordinal=ordinal, shapes=upstream.TWO_DECODE_SHAPES)
+        legacy_attn = schedule.encode(out, output_towers=21)
+        for stage, graph, start, old_wire, inputs, values in (
+            ("input_norm", norm, norm_start, legacy_norm, (54,), (72, 128, 634, 671, 13, 0, 45, 491_962, 685)),
+            ("attention", attn, attn_start, legacy_attn, (43, 43, 24), (136, 144, 402, 430, 13, 2, 21, 492_482, 442)),
+        ):
+            ops, op_cap, peak, cap, live, reserved, terminal, size, old_peak = values
+            end, nodes, towers, _ = graph
+            old_graph = _wire_graph(old_wire, 0, inputs)
+            assert Counter(nodes) == Counter(old_graph[1])
+            assert nodes[-1] == old_graph[1][-1]
+            assert (len(nodes) - len(inputs), towers[-1], end - start) == (ops, terminal, size)
+            assert _wire_peak(graph, len(inputs), reserved=reserved) == (peak, live)
+            assert _wire_peak(old_graph, len(inputs), reserved=reserved)[0] == old_peak
+            assert phase[stage] == {
+                "sha256": sha256(wire[start:end]).hexdigest(), "input_towers": list(inputs),
+                "output_towers": terminal, "plan_bytes": size, "operations": ops, "operation_cap": op_cap,
+                "live_values": live, "live_value_cap": 24, "live_towers": peak, "live_tower_cap": cap,
+                "logical_rotations": ([4, 32, 64, 256, 512, 2048] if stage == "input_norm"
+                                      else [4, 16, 32, 64, 256, 512, 1024]),
+            }
+            with pytest.raises(ValueError, match=rf"{old_peak}/{cap} towers"):
+                upstream._packed_admission(old_wire, stage, inputs, terminal, operation_cap=op_cap,
+                                           tower_cap=cap, retained_values=reserved)
+            legacy[start:end] = old_wire
+
+        # Parser reserves two value slots, but its tower cap excludes the
+        # caller's K/V references and the other head/output tile.
+        assert _wire_peak(attn, 3, reserved=2, retain=(1, 2)) == (445, 14)
+    assert len(wire) - position == 131_072
+    assert sha256(legacy).hexdigest() == "4339188984c3c3d67c1bad3590cef1513e70652fb7fc2fee8238b205286d4794"
+    with pytest.raises(ValueError, match="profile, position, append or operand binding differs"):
+        upstream.discriminate(staged, binding, skip, bytes(legacy))
+
+
+def test_first_reduction_moves_to_dependency_and_only_opt_in_changes_wire():
+    schedule = PackedSchedule(4, 10, unary=True)
+    first = schedule.multiply(0, 0)
+    second = schedule.rotate(first, 1)
+    other = schedule.multiply(first, first)
+    reduction = schedule.first_reduction_add(first, second)
+    result = schedule.add(reduction, other)
+    legacy = pack("<16H", 5, 1, 0, 0, 5, 1, 1, 1, 1, 1, 0, 1, 2, 0, 4, 3)
+    early = pack("<16H", 5, 1, 0, 0, 5, 1, 1, 0, 1, 2, 1, 1, 1, 0, 3, 4)
+    assert schedule.encode(result, output_towers=8) == legacy
+    assert schedule.encode(result, output_towers=8, early_reductions=True) == early
+    assert schedule.encode(result, output_towers=8) == legacy
+
+
+def test_fixed_tail_still_refuses_at_continuation_coefficient_gate(control):
+    gamma, weights = control[0][4:6]
+    coefficients, _ = tail.control.chebyshev_seed(tail.control.REPEATED_CONTROL)
+    suffix, _ = tail.control._mlp_suffix(weights)
+    silu_end, *_ = silu = _wire_graph(suffix, 0, (9,))
+    assert (silu_end, len(silu[1]) - 1, silu[2][-1]) == (295_078, 26, 4)
+    assert _wire_peak(silu, 1, reserved=2) == (57, 12)
+    for rows in (4, 1, 1):
+        plan, _, _ = tail.control.replacement_plan(
+            lambda a, t, _: tail.control.blocked_chebyshev(a, t, coefficients),
+            tail.control.REPEATED_CONTROL, 0, 20, gamma, rows,
+        )
+        encoded, *_ = tail.packed._build(plan.records, tail.packed.SQUARE_RECORD, 64)
+        rms = _wire_graph(encoded, 0, (20,))
+        assert (rms[0], len(rms[1]) - 1, rms[2][-1]) == (983_874, 120, 10)
+        assert _wire_peak(rms, 1, reserved=1)[0] == 193
+        assert _wire_peak(rms, 1, retain=(0,))[0] == 213
+        records, _ = tail.packed._records(encoded, 0, 120)
+        over_bound = [
+            (ordinal, float(peak)) for ordinal, record in enumerate(records, 1)
+            if len(record) > 6 and (peak := np.max(np.abs(np.frombuffer(record, dtype="<f8", offset=6)))) > 2
+        ]
+        assert over_bound == [(31, 3.1032801523424496), (42, 4.683978311947074)]
+        with pytest.raises(ValueError, match="tail RMS coefficient outside profile"):
+            upstream._packed_admission(encoded, "Q54 tail RMS", (20,), 10, operation_cap=128,
+                                       tower_cap=195, retained_values=1)
 
 
 @pytest.mark.parametrize(("word", "value"), [(0, 53), (2, 43), (3, 1), (7, 3), (8, 4)])

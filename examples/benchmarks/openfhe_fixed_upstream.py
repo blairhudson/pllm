@@ -10,13 +10,14 @@ exact slot values. It excludes CKKS encoding, RNS/scale alignment and
 rescale error, noise, resource qualification and execution authentication.
 """
 
+from collections import Counter
 from fractions import Fraction
 from hashlib import sha256
 from struct import pack, unpack_from
 
 import numpy as np
 
-from examples.benchmarks.openfhe_ckks_continuation import ROTATION_KEYS, _schedule_quote
+from examples.benchmarks.openfhe_ckks_continuation import ROTATION_CHAINS, ROTATION_KEYS
 from examples.benchmarks.openfhe_fixed_tail import UPSTREAM_L2, _coefficient_limit, _packed_coefficients, _packed_rows
 from examples.benchmarks.openfhe_fixed_tail_source import (
     CHECKPOINT_TOKENS,
@@ -56,11 +57,14 @@ Q, P, SCALE_BITS = 54, 20, 42
 RMS_TOWERS, QKV_TOWERS = 45, 44
 SCORE_TOWERS, VALUE_TOWERS = BLOCK_SCORE_TOWERS + 18, BLOCK_VALUE_TOWERS + 18
 CONTEXT_TOWERS, RESIDUAL_TOWERS = 21, 20
-_MANIFEST = b"pllm/ckks-fixed-upstream-clear/v1\0"
+_MANIFEST = b"pllm/ckks-fixed-upstream-clear/v2\0"
 
 # Reuse the installed continuation's wire domains for this CPU candidate.
 # The post-MLP-only packed coefficient limit of 5 does not apply upstream.
 _WIRE_COEFFICIENT_LIMIT, _WIRE_BIAS_LIMIT = 2, 256
+# Existing continuation parser limits, applied here to the Q54 tower path.
+_RMS_OPERATIONS, _ATTENTION_OPERATIONS, _LIVE_VALUES = 128, 144, 24
+_RMS_LIVE_TOWERS, _ATTENTION_LIVE_TOWERS = 671, 430
 
 
 def _audit_packed_wire(program, label):
@@ -68,6 +72,52 @@ def _audit_packed_wire(program, label):
     if end != len(program):
         raise ValueError("fixed upstream packed program length differs")
     _packed_coefficients(records, _WIRE_COEFFICIENT_LIMIT, label)
+    return records
+
+
+def _packed_admission(program, label, inputs, terminal, *, operation_cap, tower_cap, retained_values=0):
+    """Quote serialized SSA with the parser's reservation and last-use rules."""
+    records = _audit_packed_wire(program, label)
+    if not 0 < len(records) <= operation_cap:
+        raise ValueError(f"{label} packed operation limit exceeded")
+    towers, operands, rotations = list(inputs), [], set()
+    for record in records:
+        op, left, rhs = unpack_from("<HHH", record)
+        deps = (left, rhs) if op in (0, 1) else (left,)
+        if op > 6 or max(deps) >= len(towers) or (op not in (0, 1, 5) and rhs):
+            raise ValueError(f"{label} invalid packed operand")
+        if op == 5:
+            if not 0 < rhs < SLOTS or any(key not in ROTATION_KEYS for key in ROTATION_CHAINS.get(rhs, (rhs,))):
+                raise ValueError(f"{label} packed rotation needs another key")
+            rotations.add(rhs)
+        level = min(towers[i] for i in deps) - (op in (1, 3))
+        if level < 2:
+            raise ValueError(f"{label} packed plan exhausts the entry basis")
+        towers.append(level)
+        operands.append(deps)
+    uses = Counter(i for deps in operands for i in deps)
+    if towers[-1] != terminal or any(not uses[i] for i in range(len(towers) - 1)):
+        raise ValueError(f"{label} packed terminal or operand use differs")
+
+    live, live_towers = len(inputs) + retained_values, sum(inputs)
+    peak, peak_towers = live, live_towers
+    for level, deps in zip(towers[len(inputs):], operands, strict=True):
+        live += 1
+        live_towers += level
+        peak, peak_towers = max(peak, live), max(peak_towers, live_towers)
+        for i in deps:
+            uses[i] -= 1
+            if uses[i] == 0:
+                live -= 1
+                live_towers -= towers[i]
+    if peak > _LIVE_VALUES or peak_towers > tower_cap:
+        raise ValueError(f"{label} packed liveness {peak}/{_LIVE_VALUES} values, {peak_towers}/{tower_cap} towers")
+    return {
+        "sha256": sha256(program).hexdigest(), "operations": len(records), "operation_cap": operation_cap,
+        "live_values": peak, "live_value_cap": _LIVE_VALUES, "live_towers": peak_towers, "live_tower_cap": tower_cap,
+        "input_towers": list(inputs), "output_towers": terminal,
+        "plan_bytes": len(program), "logical_rotations": sorted(rotations),
+    }
 
 
 def _audit_qkv_wire(table, rows):
@@ -116,23 +166,30 @@ def _candidate(staged, binding, skip):
     for ordinal, (rows, prefix) in enumerate(TWO_DECODE_SHAPES):
         start = prefix - rows
         active = slice(start, prefix)
-        norm = normalization_plan(gamma, EPSILON, rows, input_towers=Q, rotation_keys=ROTATION_KEYS)
-        _audit_packed_wire(norm, "Q54 RMS")
+        norm = normalization_plan(gamma, EPSILON, rows, input_towers=Q, rotation_keys=ROTATION_KEYS,
+                                  early_reductions=True)
+        rms_quote = _packed_admission(norm, "Q54 RMS", (Q,), RMS_TOWERS,
+                                      operation_cap=_RMS_OPERATIONS, tower_cap=_RMS_LIVE_TOWERS)
         # Widen FP32 RoPE before folding, as qkv_plan does. The resulting
         # coefficients remain binary64 through packing and the wire audit.
         table = projection_table(projections, cosine[active], sine[active], attention_layout=True)
         _audit_qkv_wire(table, rows)
         attention = PackedSchedule(SLOTS, SCORE_TOWERS, value_towers=VALUE_TOWERS)
         context = mean_centered_attention_context(attention, 0, 1, 2, ordinal=ordinal, shapes=TWO_DECODE_SHAPES)
-        program = attention.encode(context, output_towers=CONTEXT_TOWERS)
-        _audit_packed_wire(program, "Q54 attention")
+        program = attention.encode(context, output_towers=CONTEXT_TOWERS, early_reductions=True)
+        # The parser reserves outer value slots but does not charge their
+        # towers, or caller-held K/V aliases, to this plan's tower limit.
+        attention_quote = _packed_admission(
+            program, "Q54 attention", (SCORE_TOWERS, SCORE_TOWERS, VALUE_TOWERS), CONTEXT_TOWERS,
+            operation_cap=_ATTENTION_OPERATIONS, tower_cap=_ATTENTION_LIVE_TOWERS, retained_values=2,
+        )
         residual = _pack(skip[active]).astype("<f8", copy=False).tobytes()
         phases.append((pack_rows(embeddings[active]), norm, table, program, residual))
         metadata = (ordinal, rows, prefix, start, *POSITIONS[active], RMS_TOWERS, QKV_TOWERS,
                     SCORE_TOWERS, VALUE_TOWERS, CONTEXT_TOWERS, RESIDUAL_TOWERS)
         parts.extend((pack(f"<{len(metadata)}H", *metadata), norm, table, program, residual))
         quotes.append({"prefix": prefix, "rows": rows, "rms_bytes": len(norm), "qkv_bytes": len(table),
-                       "attention": _schedule_quote(attention, context), "skip_bytes": len(residual)})
+                        "input_norm": rms_quote, "attention": attention_quote, "skip_bytes": len(residual)})
     parts.append(output_table)
     return b"".join(parts), phases, output_table, embeddings, quotes
 
