@@ -8,6 +8,7 @@ neither checkpoint provenance nor a protected-execution error bound.
 from dataclasses import dataclass
 from fractions import Fraction
 from hashlib import sha256
+from math import gcd
 from struct import pack
 
 import numpy as np
@@ -198,6 +199,17 @@ def _matches_scope(claim, expected):
             and claim == expected)
 
 
+def _valid_proof_radius(bound):
+    if type(bound) is not Fraction:
+        return False
+    numerator, denominator = bound.numerator, bound.denominator
+    # Fraction can retain non-builtin components supplied by its constructor.
+    # Reject them before gcd or cross-multiplication can coerce or overflow.
+    return (type(numerator) is int and type(denominator) is int
+            and numerator >= 0 and denominator > 0 and gcd(numerator, denominator) == 1
+            and numerator * UPSTREAM_L2.denominator <= denominator * UPSTREAM_L2.numerator)
+
+
 def replay_fixed_tail(staged, binding, *, execution_sha256, proof=None, verify_proof=None):
     """CPU replay only, after a caller-supplied trusted verifier accepts evidence.
 
@@ -209,7 +221,7 @@ def replay_fixed_tail(staged, binding, *, execution_sha256, proof=None, verify_p
     phases = _phases(snapshot)
     scope = protected_residual_scope(binding, phases, execution_sha256)
     if (type(proof) is not ProtectedResidualProof or not _matches_scope(proof.scope, scope)
-            or type(proof.row_l2_bound) is not Fraction or not 0 <= proof.row_l2_bound <= UPSTREAM_L2
+            or not _valid_proof_radius(proof.row_l2_bound)
             or type(proof.evidence) is not bytes or not proof.evidence
             or verify_proof is None or verify_proof(proof) is not True):
         raise ValueError("fixed-tail protected residual L2 proof missing or out of scope")

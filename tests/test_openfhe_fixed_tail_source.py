@@ -186,10 +186,24 @@ def proof(operands, binding):
     return source.ProtectedResidualProof(scope, Fraction(1, 1000), b"generated verifier fixture")
 
 
+def _proof_tag(claim):
+    scope = claim.scope
+    bound = claim.row_l2_bound
+    message = "|".join((scope.source_sha256, scope.enclosure_sha256, scope.execution_sha256,
+                        f"{bound.numerator}/{bound.denominator}")).encode("ascii")
+    return hmac.digest(b"generated-only proof fixture key", message, "sha256")
+
+
 def test_fixed_tail_cpu_replay_requires_separate_verified_evidence(operands, binding, proof):
+    proof = replace(proof, evidence=_proof_tag(proof))
+
+    def verify(claim):
+        assert claim is proof
+        assert claim.row_l2_bound == Fraction(1, 1000)
+        return hmac.compare_digest(claim.evidence, _proof_tag(claim))
+
     report = source.replay_fixed_tail(
-        operands, binding, execution_sha256=proof.scope.execution_sha256,
-        proof=proof, verify_proof=lambda claim: claim == proof,
+        operands, binding, execution_sha256=proof.scope.execution_sha256, proof=proof, verify_proof=verify,
     )
     assert report["status"] == "fixed-token-pass"
     assert report["checked_terminal_slots"] == 24_576
@@ -235,15 +249,9 @@ class _NoncanonicalDigest(str):
 def test_fixed_tail_rejects_authentic_noncanonical_scope_before_verifier(
     operands, binding, proof, monkeypatch, field,
 ):
-    def tag(claim):
-        scope = claim.scope
-        message = "|".join((scope.source_sha256, scope.enclosure_sha256,
-                            scope.execution_sha256, str(claim.row_l2_bound))).encode("ascii")
-        return hmac.digest(b"generated-only proof fixture key", message, "sha256")
-
     def verify(claim):
         calls.append("verifier")
-        return hmac.compare_digest(claim.evidence, tag(claim))
+        return hmac.compare_digest(claim.evidence, _proof_tag(claim))
 
     def replay(*_):
         calls.append("replay")
@@ -255,10 +263,10 @@ def test_fixed_tail_rejects_authentic_noncanonical_scope_before_verifier(
         expected_execution = different_digest
         different_digest = proof.scope.execution_sha256
     signed = replace(proof, scope=replace(proof.scope, **{field: different_digest}))
-    signed = replace(signed, evidence=tag(signed))
+    signed = replace(signed, evidence=_proof_tag(signed))
     noncanonical = replace(signed, scope=replace(signed.scope, **{field: _NoncanonicalDigest(different_digest)}))
     assert noncanonical.evidence is signed.evidence
-    assert hmac.compare_digest(noncanonical.evidence, tag(noncanonical))
+    assert hmac.compare_digest(noncanonical.evidence, _proof_tag(noncanonical))
     monkeypatch.setattr(source, "fixed_tail_clear", replay)
 
     for claim in (signed, noncanonical):
@@ -303,3 +311,63 @@ def test_fixed_tail_rejects_substitute_objects_before_field_access(operands, bin
 
     with pytest.raises(ValueError, match="source binding type or digest|proof missing or out of scope"):
         source.replay_fixed_tail(operands, binding, execution_sha256="0" * 64, proof=proof, verify_proof=verify)
+
+
+class _NoIntCoercion(int):
+    def __int__(self):
+        pytest.fail("proof radius component was coerced to int")
+
+    def __index__(self):
+        pytest.fail("proof radius component was coerced to an index")
+
+
+def _fraction_with_ratio(numerator, denominator):
+    # The public constructor accepts float.as_integer_ratio() directly.
+    class RatioFloat(float):
+        def as_integer_ratio(self):
+            return numerator, denominator
+
+    return Fraction(RatioFloat())
+
+
+@pytest.mark.parametrize(("bound", "expect_gcd"), [
+    pytest.param(Fraction(np.int64(1), np.int64(1000)), False, id="fixed-width-components"),
+    pytest.param(_fraction_with_ratio(_NoIntCoercion(1), 1000), False, id="custom-numerator"),
+    pytest.param(_fraction_with_ratio(1, _NoIntCoercion(1000)), False, id="custom-denominator"),
+    pytest.param(_fraction_with_ratio(True, 1000), False, id="bool-numerator"),
+    pytest.param(_fraction_with_ratio(0, True), False, id="bool-denominator"),
+    pytest.param(_fraction_with_ratio(1, 0), False, id="zero-denominator"),
+    pytest.param(_fraction_with_ratio(0, -1), False, id="negative-denominator"),
+    pytest.param(_fraction_with_ratio(2, 2000), True, id="unreduced"),
+    pytest.param(_fraction_with_ratio(0, 1000), True, id="unreduced-zero"),
+    pytest.param(Fraction(-1, 1000), False, id="negative-radius"),
+    pytest.param(Fraction(1, 1000) + Fraction(1, 10**30), True, id="exact-increment-over-bound"),
+])
+def test_fixed_tail_rejects_authentic_invalid_radius_before_verifier(
+    operands, binding, proof, monkeypatch, bound, expect_gcd,
+):
+    claim = replace(proof, row_l2_bound=bound)
+    claim = replace(claim, evidence=_proof_tag(claim))
+    assert hmac.compare_digest(claim.evidence, _proof_tag(claim))
+    assert type(claim.row_l2_bound) is Fraction
+    gcd_calls = []
+    gcd = source.gcd
+
+    def checked_gcd(numerator, denominator):
+        assert expect_gcd and type(numerator) is int and type(denominator) is int
+        gcd_calls.append((numerator, denominator))
+        return gcd(numerator, denominator)
+
+    def verify(_):
+        pytest.fail("invalid authenticated radius reached verifier")
+
+    def replay(*_):
+        pytest.fail("invalid authenticated radius reached replay")
+
+    monkeypatch.setattr(source, "gcd", checked_gcd)
+    monkeypatch.setattr(source, "fixed_tail_clear", replay)
+    with pytest.raises(ValueError, match="proof missing or out of scope"):
+        source.replay_fixed_tail(
+            operands, binding, execution_sha256=proof.scope.execution_sha256, proof=claim, verify_proof=verify,
+        )
+    assert bool(gcd_calls) is expect_gcd
