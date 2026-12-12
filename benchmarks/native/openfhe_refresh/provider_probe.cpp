@@ -1965,8 +1965,7 @@ void read_leveled_tail(std::istream& plan, const CryptoContext<DCRTPoly>& contex
     }
 }
 
-// Dormant generated admission only. Neither reader is called by a role,
-// exported ABI, CLI selector or evaluation-key path.
+// Dormant generated admission only. Callers exist only in the standalone check.
 constexpr std::size_t q54_generated_plan_bytes = 107584483;
 constexpr std::size_t q54_generated_fixture_bytes = 3 * 2 * refresh_slots * sizeof(double);
 constexpr char q54_generated_plan_digest[] = "0b079e8b008ff3a3289c922c165916d94560c9c18ce4a927d5e26e9f288aac9e";
@@ -1982,23 +1981,7 @@ struct GeneratedQ54Plan {
     MlpDiagonals mlp;
 };
 
-[[maybe_unused]] GeneratedQ54Plan read_generated_q54_plan(std::istream& wire,
-                                                         const CryptoContext<DCRTPoly>& context) {
-    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
-    const auto& profile = continuation_extra_tower_profile;
-    const auto& basis = params->GetElementParams()->GetParams();
-    require(basis.size() == 54 && basis.front()->GetModulus().GetMSB() == profile.first_modulus &&
-            params->GetParamsQP()->GetParams().size() == profile.qp_limbs && params->GetNumPartQ() == profile.digits &&
-            params->GetScalingTechnique() == profile.scaling && context->GetRingDimension() == composed_ring &&
-            params->GetBatchSize() == refresh_slots && params->GetKeySwitchTechnique() == HYBRID &&
-            params->GetStdLevel() == HEStd_128_classic && params->GetSecretKeyDist() == UNIFORM_TERNARY &&
-            params->GetCKKSDataType() == REAL,
-            "wrong generated Q54 context");
-    check_continuation_scales(context, profile.scale_modulus);
-    require_no_evaluation_keys();
-    const auto bytes = read_generated_payload(wire, q54_generated_plan_bytes, q54_generated_plan_digest,
-                                               "generated Q54 provider plan pin differs");
-    std::istringstream plan(bytes, std::ios::binary);
+GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoContext<DCRTPoly>& context) {
     constexpr char manifest[] = "pllm/ckks-fixed-continuation-pre64-sealed/v1";
     char header[sizeof(manifest)]{};
     require(static_cast<bool>(plan.read(header, sizeof(header))) && std::memcmp(header, manifest, sizeof(header)) == 0,
@@ -2041,6 +2024,26 @@ struct GeneratedQ54Plan {
     read_leveled_tail(plan, context, indices, 3, mode, result.residual_normalization, result.silu, result.mlp, 114, true);
     pllm::openfhe::require_end_of_key_stream(plan);
     return result;
+}
+
+[[maybe_unused]] GeneratedQ54Plan read_generated_q54_plan(std::istream& wire,
+                                                         const CryptoContext<DCRTPoly>& context) {
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const auto& profile = continuation_extra_tower_profile;
+    const auto& basis = params->GetElementParams()->GetParams();
+    require(basis.size() == 54 && basis.front()->GetModulus().GetMSB() == profile.first_modulus &&
+            params->GetParamsQP()->GetParams().size() == profile.qp_limbs && params->GetNumPartQ() == profile.digits &&
+            params->GetScalingTechnique() == profile.scaling && context->GetRingDimension() == composed_ring &&
+            params->GetBatchSize() == refresh_slots && params->GetKeySwitchTechnique() == HYBRID &&
+            params->GetStdLevel() == HEStd_128_classic && params->GetSecretKeyDist() == UNIFORM_TERNARY &&
+            params->GetCKKSDataType() == REAL,
+            "wrong generated Q54 context");
+    check_continuation_scales(context, profile.scale_modulus);
+    require_no_evaluation_keys();
+    const auto bytes = read_generated_payload(wire, q54_generated_plan_bytes, q54_generated_plan_digest,
+                                               "generated Q54 provider plan pin differs");
+    std::istringstream plan(bytes, std::ios::binary);
+    return decode_generated_q54_plan(plan, context);
 }
 
 [[maybe_unused]] std::string read_generated_q54_client_fixture(std::istream& wire) {
@@ -2822,6 +2825,7 @@ void check_residual(const double* inputs, double* decoded) {
 }  // namespace
 
 // Rust supplies eight input and eight output slots, in separate buffers.
+#ifndef PLLM_OPENFHE_Q54_PARSER_TEST
 extern "C" int pllm_openfhe_check_ingress(const double* slots, double* decoded, std::size_t count) noexcept {
     if (count != 8) {
         return 1;
@@ -3184,3 +3188,4 @@ extern "C" int pllm_openfhe_rms_stage_evaluator(
         return 1;
     }
 }
+#endif  // PLLM_OPENFHE_Q54_PARSER_TEST

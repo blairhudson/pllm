@@ -369,7 +369,11 @@ def test_sealed_generated_client_and_clear_predecessor_pins(sealed, monkeypatch)
 def test_sealed_generated_quote_cadence_and_refusals(sealed, monkeypatch):
     candidate, _, _ = sealed
     quote = upstream._sealed_continuation_quote(candidate)
-    assert quote["stage_towers"] == {"input_rms": 634, "attention_with_coowners": 488, "tail_rms": 193, "tail_mlp": 116}
+    assert quote["stage_towers"] == {"input_rms": 634, "attention_with_coowners": 488, "tail_rms": 193, "tail_mlp": 119}
+    mib = 1 << 20
+    assert quote["stage_towers"]["tail_mlp"] - (8 * 10 + 4 * 9) == 3
+    assert quote["stage_coefficient_bytes"]["tail_mlp"] - 2 * 116 * mib == (6 + 10) * mib
+    assert max(quote["stage_coefficient_bytes"].values()) == 2 * 634 * mib
     assert quote["key_spool"]["stage_key_counts"] == [[7, 2, 4, 6, 6]] * 3
     assert quote["key_spool"]["read_bytes"] == 36 * (296 << 20)
     assert quote["ciphertext_spool_bytes"] == (246 << 20) + 72
@@ -380,7 +384,7 @@ def test_sealed_generated_quote_cadence_and_refusals(sealed, monkeypatch):
     assert quote["memory"]["host_reserve_bytes"] == 1 << 30
     with pytest.raises(ValueError, match="ciphertext cadence has unpriced overlap"):
         upstream._sealed_continuation_quote(replace(
-            candidate, tail_ownership=dict(candidate.tail_ownership, dense_stage_towers=117),
+            candidate, tail_ownership=dict(candidate.tail_ownership, dense_stage_towers=120),
         ))
     with monkeypatch.context() as patch:
         patch.setattr(upstream, "TRAINED_LIVE_SCRATCH_FLOOR", quote["conservative_disk_bytes"] - 1)
@@ -722,7 +726,7 @@ def test_generated_composition_replays_packed_residuals_against_dense_oracles(co
     assert owners["kv_spool"]["tower_pair"] == [43, 24]
     assert owners["kv_spool"]["pair_frame_bytes"] == 140_509_200
     assert (owners["silu"]["live_towers"], owners["silu_with_rms_and_up_towers"]) == (57, 76)
-    assert (owners["dense_stage_towers"], owners["skip_stage_towers"]) == (116, 56)
+    assert (owners["dense_stage_towers"], owners["skip_stage_towers"]) == (119, 56)
     owner_phases = owners["phases"]
     assert [p["rms_with_unspooled_prior_reply_towers"] for p in owner_phases] == [193, 205, 217]
     assert [p["rms_with_resident_kv_towers"] for p in owner_phases] == [260, 260, 193]

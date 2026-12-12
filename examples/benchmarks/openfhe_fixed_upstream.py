@@ -533,7 +533,11 @@ def _tail_ownership_model(tail_plan, upstream_phases):
         ),
         "silu": silu,
         "silu_with_rms_and_up_towers": silu["live_towers"] + tail_control.RMS_TOWERS + 9,
-        "dense_stage_towers": 8 * tail_control.RMS_TOWERS + 4 * 9,
+        # During the up projection the gate is already Q9. The input and
+        # seven baby rotations remain Q10, as do the old sum, current term,
+        # and new sum before ModReduce. The term's encoded plaintext is
+        # separately priced as one polynomial in the sealed quote.
+        "dense_stage_towers": (8 + 3) * tail_control.RMS_TOWERS + (tail_control.RMS_TOWERS - 1),
         "skip_stage_towers": tail_control.RMS_TOWERS + 2 * RESIDUAL_TOWERS + 3 * tail_control.TERMINAL_TOWERS,
         "phases": phases,
     }
@@ -644,7 +648,7 @@ def _sealed_continuation_quote(candidate):
         "tail_rms": max(phase[tail_rms]["live_towers"] for phase in phases),
         "tail_mlp": max(tail["dense_stage_towers"], tail["silu_with_rms_and_up_towers"], tail["skip_stage_towers"]),
     }
-    if stage_towers != {"input_rms": 634, "attention_with_coowners": 488, "tail_rms": 193, "tail_mlp": 116}:
+    if stage_towers != {"input_rms": 634, "attention_with_coowners": 488, "tail_rms": 193, "tail_mlp": 119}:
         raise ValueError("generated Q54 ciphertext cadence has unpriced overlap")
     spool_bytes = (tail["kv_spool"]["pair_frame_bytes"] + tail["residual_spool"]["frame_bytes"]
                    + len(phases) * (16 + 2 * mib * (tail_control.RMS_TOWERS + tail_control.TERMINAL_TOWERS)))
@@ -653,11 +657,13 @@ def _sealed_continuation_quote(candidate):
     if conservative_disk > TRAINED_LIVE_SCRATCH_FLOOR:
         raise ValueError("generated Q54 scratch estimate exceeds the 3 GiB floor")
     common = {"contexts_and_driver": 768 * mib, "pipe_buffers": 3 * mib}
+    stage_coefficients = {stage: 2 * mib * towers for stage, towers in stage_towers.items()}
+    stage_coefficients["tail_mlp"] += tail_control.RMS_TOWERS * mib  # Current one-polynomial Q10 plaintext.
     concurrent = {
         # Staged initial key generation completes before any evaluator import.
         "keygen": key + 512 * mib,
         "evaluation": (7 * key + key + 416 * mib + 320 * mib
-                       + 2 * mib * (max(stage_towers.values()) + Q)),
+                       + max(stage_coefficients.values()) + 2 * mib * Q),
         "client_reply_decode": 75_497_520 + 20 * mib,
     }
     allowances = {
@@ -674,7 +680,8 @@ def _sealed_continuation_quote(candidate):
     )
     return {
         "scope": "conditional generated admission estimate; no native allocation measured",
-        "stage_towers": stage_towers, "key_spool": keys, "ciphertext_spool_bytes": spool_bytes,
+        "stage_towers": stage_towers, "stage_coefficient_bytes": stage_coefficients,
+        "key_spool": keys, "ciphertext_spool_bytes": spool_bytes,
         "disk_bytes": disk, "conservative_disk_bytes": conservative_disk,
         "minimum_scratch_disk_bytes": TRAINED_LIVE_SCRATCH_FLOOR,
         "common_bytes": common, "concurrent_stage_bytes": concurrent, "allowance_bytes": allowances,

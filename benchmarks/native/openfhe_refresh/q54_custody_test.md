@@ -61,6 +61,13 @@ attention's owner quote to 488 towers; they do not raise its parser cap.
 
 Conditional admission (bytes unless noted):
 
+- The MLP dense transient holds `8×10 + 9 + 3×10 = 119` ciphertext
+  towers before ModReduce: input plus seven baby rotations, the gate,
+  and the old sum, term and new sum. This is three towers (6 MiB) above
+  the prior estimate. The concurrent encoded Q10 plaintext adds 10 MiB
+  for one polynomial. The resulting 248 MiB remains below tail RMS
+  (386 MiB) and input RMS (1,268 MiB); neither the global peak nor disk
+  quote changes.
 - Nine 296 MiB keys on disk; install 7/2/4/6/6 keys per phase for
   Norm/QKV/Repack/Attention/MLP, retire before import, 36 reads across three
   phases. The residency quote allows seven installed plus one key of scratch.
@@ -89,11 +96,14 @@ point, keeping the symlink so Python selects that venv. Freeze the checkout,
 venv, serial OpenFHE source/install and Xcode inputs through build, review,
 test and shutdown. Use a fresh exclusive native slot on the pinned Darwin
 arm64 host, with no concurrent builds or native runs. Run preflight and build
-in the same shell; proceed only after comparing every pin.
+in the same shell; proceed only after comparing every pin. Set `fixture=q54-parser`
+for the new generated parser check or `fixture=q54-custody` for a separately
+authorized repetition of the custody check.
 
 ```sh
 set -e -o pipefail
 umask 077
+case "$fixture" in q54-parser|q54-custody) ;; *) exit 1 ;; esac
 case "$REVIEWED_SOURCE" in /*) ;; *) exit 1 ;; esac
 cd "$REVIEWED_SOURCE"
 branch="$(git branch --show-current)"
@@ -124,6 +134,14 @@ f88e3c724e87f1fbe07e115904989a43e54a259f091a6c51955b4d31dd1a2c67  eval_key_ingre
 0370d633f0e80e08e4ca7f473bc2a445a3a39628c76f0b21928c87ae4aa41fbe  q54_custody_test.cpp
 PINS
 )
+if test "$fixture" = q54-parser; then
+  (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
+cb0ebc13b0d773f0d54adbc65f31c9eed8256fbc481a9f17431bad321ceab5a2  provider_probe.cpp
+2e2be154acd1b0f685f111e4287f9df2300e6fb630210d896643c9a598848036  pipe_admission.h
+1d314aac9b951163ecca05f6aecf82b147de82582c3286097ee20d07e8b44056  q54_parser_test.cpp
+PINS
+  )
+fi
 /usr/bin/shasum -a 256 "$install/lib/OpenFHE/OpenFHEConfig.cmake" \
   "$install/lib/libOPENFHEpke_static.a" "$install/lib/libOPENFHEbinfhe_static.a" \
   "$install/lib/libOPENFHEcore_static.a" "$tools/c++" "$tools/ld" \
@@ -157,7 +175,9 @@ ongoing headroom, normal pressure, 8 GiB sampled aggregate RSS and zero growth
 in both Mach swapouts and swap used. Measure free space on the actual output
 and compiler temporary volume (the same private directory); reuse the
 existing CKKS 3 GiB scratch floor as build admission, and recheck after
-inspection. The serial compiler argv is unchanged: 600-second timeout plus
+inspection. The parser build substitutes `q54_parser_test.cpp` for
+`q54_custody_test.cpp` and omits the custody instrumentation define. All
+other serial compiler options and linked objects are unchanged: 600-second timeout plus
 10-second kill grace, with a 610-second supervised stage budget and the
 existing bounded retirement. Stdout and stderr stay visible. This invocation
 compiles, links and inspects the output; it never launches the fixture.
@@ -165,14 +185,14 @@ compiles, links and inspects the output; it never launches the fixture.
 ```sh
 mkdir -p "$REVIEWED_SOURCE/target"
 test ! -L "$REVIEWED_SOURCE/target"
-run="$(mktemp -d "$REVIEWED_SOURCE/target/q54-custody.XXXXXXXX")"
+run="$(mktemp -d "$REVIEWED_SOURCE/target/$fixture.XXXXXXXX")"
 mkdir -m 700 "$run/scratch"
-bin="$run/q54-custody"
+bin="$run/$fixture"
 /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run" \
   PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 \
   VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
   "$PYTHON_BIN" -Bs - "$PYTHON_BIN" "$run" "$bin" "$src" "$inc" \
-  "$install" "$xcode" "$tools" "$sdk" "$resource" <<'PY'
+  "$install" "$xcode" "$tools" "$sdk" "$resource" "$fixture" <<'PY'
 import json
 from pathlib import Path
 import shutil
@@ -185,7 +205,11 @@ from psutil import _psutil_osx
 from examples.benchmarks import openfhe_ckks_continuation as ckks, openfhe_refresh_roles
 from pllm.runtime import benchmark_resources, host_swap
 
-python, run, binary, src, inc, install, xcode, tools, sdk, resource = sys.argv[1:]
+python, run, binary, src, inc, install, xcode, tools, sdk, resource, fixture = sys.argv[1:]
+source, defines = {
+    "q54-custody": ("q54_custody_test.cpp", ["-DPLLM_OPENFHE_Q54_CUSTODY_TEST"]),
+    "q54-parser": ("q54_parser_test.cpp", []),
+}[fixture]
 checkout = Path.cwd()
 venv = Path(python).parents[1]
 assert sys.executable == python and Path(sys.prefix).resolve() == venv.resolve()
@@ -235,9 +259,9 @@ def build(resources):
         "/usr/bin/timeout", "-k", "10", "600", f"{tools}/c++",
         "-arch", "arm64", "-isysroot", sdk, "-resource-dir", resource,
         f"-fuse-ld={tools}/ld", "-mmacosx-version-min=27.2",
-        "-O3", "-DNDEBUG", "-std=gnu++17", "-DPLLM_OPENFHE_Q54_CUSTODY_TEST",
+        "-O3", "-DNDEBUG", "-std=gnu++17", *defines,
         "-isystem", inc, "-isystem", f"{inc}/core", "-isystem", f"{inc}/pke",
-        "-isystem", f"{inc}/binfhe", f"{src}/q54_custody_test.cpp",
+        "-isystem", f"{inc}/binfhe", f"{src}/{source}",
         f"{src}/eval_key_ingress.cpp", f"{install}/lib/libOPENFHEpke_static.a",
         f"{install}/lib/libOPENFHEbinfhe_static.a", f"{install}/lib/libOPENFHEcore_static.a",
         f"-Wl,-map,{link_map}", "-o", binary,
@@ -277,6 +301,8 @@ identity blocks the test.
 
 ## Test separately after fresh executable binding and exclusive authorization
 
+### Standalone custody (`fixture=q54-custody`)
+
 Keep `run`, `bin` and frozen inputs from that build; set `REVIEWED_BINARY_SHA256`
 to its reviewed hash. Keep the slot until timeout/process retirement, scratch
 and executable identity are checked. This is a single process with no worker
@@ -301,3 +327,120 @@ test "$test_rc" = 0
 
 This check does not qualify the consuming schedule, encrypted arithmetic
 parity, or peak allocation and does not enable a route.
+
+### Standalone parser (`fixture=q54-parser`)
+
+Use only the freshly inspected parser artifact above. Keep `run`, `bin`,
+the source and environment frozen; bind `REVIEWED_BINARY_SHA256` during
+artifact review. Prepare the two generated inputs in the private build
+directory using the frozen Python writer. There is no checkpoint input.
+Generation and the check are separate from the build command.
+
+```sh
+set -e -o pipefail
+umask 077
+cd "$REVIEWED_SOURCE"
+test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
+test "$(git rev-parse 'HEAD^{tree}')" = "$REVIEWED_TREE"
+test -z "$(git status --porcelain --untracked-files=all)"
+test "$bin" = "$run/q54-parser"
+test "$(/usr/bin/shasum -a 256 "$bin" | cut -d ' ' -f 1)" = "$REVIEWED_BINARY_SHA256"
+mkdir -m 700 "$run/inputs"
+/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run" \
+  PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 \
+  VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
+  "$PYTHON_BIN" -Bs - "$run/inputs" <<'PY'
+from pathlib import Path
+import sys
+from examples.benchmarks.openfhe_fixed_upstream import generated_sealed_continuation
+
+provider, client, _ = generated_sealed_continuation()
+for name, payload in (("provider.plan", provider), ("client.fixture", client)):
+    with (Path(sys.argv[1]) / name).open("xb") as stream:
+        stream.write(payload)
+PY
+chmod 400 "$run/inputs/provider.plan" "$run/inputs/client.fixture"
+```
+
+Run the single parser check under the same isolated-group observer.
+The generated inputs and executable are verified again after retirement,
+while the observer is still active. Native stdout stays private until
+retirement and terminal acceptance; require exact `PASS check_q54_generated_parser`
+and the resource report. Stop on pin, preflight, status, retirement or
+scratch mismatch.
+
+```sh
+/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run" \
+  PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 \
+  VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
+  "$PYTHON_BIN" -Bs - "$run" "$bin" "$REVIEWED_BINARY_SHA256" <<'PY'
+from hashlib import file_digest
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+from examples.benchmarks import openfhe_ckks_continuation as ckks
+
+run, binary = map(Path, sys.argv[1:3])
+scratch = run / "scratch"
+provider = run / "inputs/provider.plan"
+client = run / "inputs/client.fixture"
+quote = {
+    "launch_available_bytes": ckks.CONTINUATION_LAUNCH_FLOOR,
+    "host_reserve_bytes": ckks.REFRESH_HOST_RESERVE,
+    "minimum_scratch_disk_bytes": ckks.TRAINED_LIVE_SCRATCH_FLOOR,
+}
+
+def check_inputs():
+    for path, digest in (
+        (binary, sys.argv[3]),
+        (provider, "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd"),
+        (client, "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745"),
+    ):
+        with path.open("rb") as stream:
+            if file_digest(stream, "sha256").hexdigest() != digest:
+                raise RuntimeError(f"Q54 parser input pin differs: {path}")
+    if any(scratch.iterdir()) or shutil.disk_usage(scratch).free < quote["minimum_scratch_disk_bytes"]:
+        raise RuntimeError("Q54 parser scratch not empty or below disk floor")
+
+def check(resources):
+    check_inputs()
+    deadline = resources.operation_deadline(610)
+    with (run / "parser.stdout").open("x+b") as output:
+        # The existing isolated-group supervisor requires inherited stdio.
+        sys.stdout.flush()
+        saved_stdout = os.dup(1)
+        try:
+            os.dup2(output.fileno(), 1)
+            child = resources.launch(
+                subprocess.Popen, [
+                    "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C", f"TMPDIR={scratch}",
+                    "/usr/bin/timeout", "-k", "10", "600", str(binary), "check_q54_generated_parser",
+                    str(provider), str(client),
+                ], cwd=scratch, stdin=subprocess.DEVNULL, isolated_group=True,
+            )
+        finally:
+            os.dup2(saved_stdout, 1)
+            os.close(saved_stdout)
+        resources.communicate(child, timeout=resources.remaining(deadline))
+        resources.remaining(deadline)
+        resources.retire()
+        resources.remaining(deadline)
+        output.seek(0)
+        expected = b"PASS check_q54_generated_parser\n"
+        if output.read(len(expected) + 1) != expected:
+            raise RuntimeError("Q54 parser success output differs")
+    check_inputs()
+    return {"result": expected.decode().strip()}
+
+print(ckks.supervise_ckks_control(check, quote, stage_report=ckks._encode_report), end="")
+PY
+```
+
+The check tests both pins and exact EOF, the real Q54 context and Q53
+refusal, phase and append refusal, parsed tower cuts and rotation sets.
+Only leveled operations for public rotation-index lookup are enabled;
+PKE is disabled and evaluation-key registries must stay empty. No
+encrypted source, skip, KV or tail stage executes in this check.
