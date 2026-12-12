@@ -58,16 +58,18 @@ The evaluator writes each 10/2-tower pair to an unlinked scratch file and
 releases both ciphertexts before the next phase. It checks request EOF,
 retires keys, verifies the spool, streams the records, checks spool close,
 and then sends one count/root commit. The client sends its entire request
-before reading replies. It verifies all six records, commit, and EOF before
-decrypting. The inherited local pipe provides peer custody; the transcript
-digest binds records and detects corruption.
+before reading replies. It verifies all six records, commit, and clean pipe EOF
+before decrypting. A trailing byte or final read error after a valid commit
+prevents all decoding. The inherited local pipe provides peer custody; the
+transcript digest binds records and detects corruption.
 
 With a fresh probe built from the reviewed mixed commit in an authorized
 native slot using the serial recipe below, run the offline native faults
 from scratch and the local role check with the same pinned probe:
 
 ```sh
-(cd "$run" && "$probe" private-reply-check-v1)
+test "$(shasum -a 256 "$probe" | cut -d ' ' -f 1)" = "$REVIEWED_PROBE_SHA256"
+(cd "$run" && TMPDIR="$run" "$probe" private-reply-check-v1)
 TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
   OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
   /usr/bin/timeout 300 "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_mlp_gain \
@@ -103,7 +105,7 @@ Pre-build pins observed on Darwin arm64 (SHA-256):
 | CPython 3.13.15 resolved executable (`~/.local/share/uv/python/cpython-3.13.15-macos-aarch64-none/bin/python3.13`) | `7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d` |
 | `.venv/pyvenv.cfg` | `7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545` |
 | Frozen `python/pllm/runtime/host_swap.py` | `9126fa048ebace61bf1816eae57a9da083c9dcf7e0b1fce74eb28d4ca38804ce` |
-| Frozen `python/pllm/runtime/benchmark_resources.py` | `e3b598a406d81430273b3a7e0793671379e824874c193faa338e1f067a07b82e` |
+| Frozen `python/pllm/runtime/benchmark_resources.py` | `a3c600b1ca2e3c2cf9b538b2279b08ef051bf60393532c592bc71debfb4393d1` |
 | Installed `psutil/_psutil_osx.abi3.so` (psutil 7.2.2) | `ff4568b9187ca7b37c5134aaf614ffb061e7fedccebd84158343afb05991b8e2` |
 | `lib/OpenFHE/OpenFHEConfig.cmake` (static, 64-bit, OpenMP off) | `c60612856acd2a1192e9ca7da69fc39564213024e774109529b84f4dab44482e` |
 | `lib/libOPENFHEpke_static.a` | `2b2907f3353b574e3ee34f3bb6345dcd05be23100919fbf0745a4201b0a1f75d` |

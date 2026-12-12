@@ -1,4 +1,5 @@
 #include "eval_key_ingress.h"
+#include "pipe_admission.h"
 #include "utils/prng/blake2.h"
 
 #include <algorithm>
@@ -303,6 +304,13 @@ private:
     std::FILE* file_;
 };
 
+class StagedReplyBuffer : public std::streambuf {
+public:
+    explicit StagedReplyBuffer(std::string& frame) {
+        setg(frame.data(), frame.data(), frame.data() + frame.size());
+    }
+};
+
 void copy_reply(std::istream& in, std::ostream* out, uint64_t remaining) {
     std::array<char, 4096> block;
     while (remaining) {
@@ -519,6 +527,26 @@ void ReplyTranscript::read_commit(std::istream& wire) const {
     require_end_of_key_stream(wire);
 }
 
+void receive_private_reply(std::istream& wire, ReplyTranscript transcript,
+                           const std::array<RecordDigest, ReplyTranscript::phases>& inputs,
+                           const std::function<void(std::istream&, std::size_t)>& decode) {
+    std::array<std::string, ReplyTranscript::count> frames;
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        auto& raw = frames[i];
+        raw.resize(transcript.frame_bytes(i));
+        transcript.read(wire, i, inputs[i / 2], [&](std::istream& frame) {
+            check(static_cast<bool>(frame.read(raw.data(), raw.size())), "short mixed reply");
+        });
+    }
+    transcript.read_commit(wire);  // A valid commit alone cannot authorize decoding.
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        StagedReplyBuffer buffer(frames[i]);
+        std::istream frame(&buffer);
+        decode(frame, i);
+        require_end_of_key_stream(frame);
+    }
+}
+
 ReplySpool::ReplySpool(ReplyTranscript transcript) : initial_(transcript), appended_(std::move(transcript)) {
     // Generated evaluator already selected and pinned its scratch directory.
     char path[] = "./pllm-openfhe-replies.XXXXXX";
@@ -660,6 +688,61 @@ void check_reply_spool(const std::array<ReplyTranscript::Basis, 2>& bases) {
     const auto bytes = valid.str();
     const auto payload = bytes.substr(0, initial.bytes());
     const auto commit = bytes.substr(initial.bytes());
+    using TestFile = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
+    class FinalReadFault : public std::streambuf {
+    public:
+        FinalReadFault(TestFile& file, PipeInputBuffer& pipe, off_t expected)
+            : file_(file), pipe_(pipe), expected_(expected) {}
+
+        bool triggered = false;
+
+    private:
+        std::streamsize xsgetn(char* bytes, std::streamsize count) override {
+            return pipe_.sgetn(bytes, count);
+        }
+
+        int_type underflow() override {
+            // Let every frame and the full commit arrive before causing a real
+            // read(2) error on the final EOF probe.
+            check(lseek(fileno(file_.get()), 0, SEEK_CUR) == expected_, "final read fault fired early");
+            check(std::fclose(file_.release()) == 0, "could not set final read fault");
+            triggered = true;
+            return pipe_.sgetc();
+        }
+
+        TestFile& file_;
+        PipeInputBuffer& pipe_;
+        off_t expected_;
+    };
+    enum class ReplyEnd { Clean, Trailing, ReadError };
+    for (const auto end : {ReplyEnd::Clean, ReplyEnd::Trailing, ReplyEnd::ReadError}) {
+        TestFile file(std::tmpfile(), &std::fclose);
+        check(file && std::fwrite(bytes.data(), 1, bytes.size(), file.get()) == bytes.size() &&
+                  (end != ReplyEnd::Trailing || std::fputc('x', file.get()) == 'x') &&
+                  fseeko(file.get(), 0, SEEK_SET) == 0, "could not stage committed test reply");
+        PipeInputBuffer pipe(fileno(file.get()));
+        FinalReadFault fault(file, pipe, bytes.size());
+        std::istream wire(end == ReplyEnd::ReadError ? static_cast<std::streambuf*>(&fault) : &pipe);
+        unsigned decode_calls = 0;
+        std::ostringstream output;
+        const auto receive = [&] {
+            receive_private_reply(wire, initial, {input(0), input(1), input(2)},
+                [&](std::istream& frame, std::size_t i) {
+                    ++decode_calls;
+                    copy_reply(frame, &output, initial.frame_bytes(i));
+                });
+        };
+        if (end == ReplyEnd::Clean) {
+            receive();
+            check(wire.eof() && !wire.bad() && decode_calls == ReplyTranscript::count && output.str() == payload,
+                  "clean committed reply did not reach the decoder exactly once per frame");
+        } else {
+            refuses(receive, "evaluation key record did not end at the expected length");
+            check(end == ReplyEnd::ReadError ? fault.triggered && wire.bad() : wire.good(),
+                  "private reply final read reported the wrong stream state");
+            check(decode_calls == 0 && output.str().empty(), "unverified private reply reached the decoder");
+        }
+    }
     const auto residual = [&](const std::string& raw, uint32_t phase) {
         std::istringstream request(raw);
         return read_bound_ciphertext_frame(request, phase, std::string(32, 'a'), *bases[0],

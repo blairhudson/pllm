@@ -109,6 +109,12 @@ private:
     uint32_t next_ = 0;
 };
 
+// Validate the complete transcript and clean EOF before exposing any frame to
+// the decoder. The caller's stream must distinguish read errors from EOF.
+void receive_private_reply(std::istream& wire, ReplyTranscript transcript,
+                           const std::array<RecordDigest, ReplyTranscript::phases>& inputs,
+                           const std::function<void(std::istream&, std::size_t)>& decode);
+
 class ReplySpool {
 public:
     explicit ReplySpool(ReplyTranscript transcript);

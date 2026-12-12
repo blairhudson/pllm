@@ -1458,11 +1458,27 @@ pllm::openfhe::ReplyTranscript private_reply_transcript(
     return {binding, epoch, {ciphertext_basis(context, post_mlp_norm_towers), ciphertext_basis(context, entry_towers)}};
 }
 
-class StagedReplyBuffer : public std::streambuf {
+class PrivateReplyFd {
 public:
-    explicit StagedReplyBuffer(std::string& frame) {
-        setg(frame.data(), frame.data(), frame.data() + frame.size());
+    explicit PrivateReplyFd(int fd) : fd_(fd) {}
+    PrivateReplyFd(const PrivateReplyFd&) = delete;
+    PrivateReplyFd& operator=(const PrivateReplyFd&) = delete;
+
+    ~PrivateReplyFd() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
     }
+
+    int get() const { return fd_; }
+    void close() {
+        const int fd = fd_;
+        fd_ = -1;
+        require(::close(fd) == 0, "could not close private refresh reply descriptor");
+    }
+
+private:
+    int fd_;
 };
 
 std::string read_generated_plan(int plan_fd, std::size_t size, const char* digest, const char* error) {
@@ -1585,8 +1601,9 @@ void identity_evaluator() {
 void refresh_client(const double* inputs, double* decoded, int send, int receive, bool reduced,
                     int32_t projection_rotation, bool packed_inputs, bool resident_kv, std::size_t phases,
                     const PackedBlock& block, UnaryMode unary, const ComposedGain* gain = nullptr) {
-    const auto admission = gain ? gain->epoch().read_admission(receive, gain->binding()) : std::string{};
     const bool private_reply = gain && gain->private_reply;
+    PrivateReplyFd private_receive(private_reply ? receive : -1);
+    const auto admission = gain ? gain->epoch().read_admission(receive, gain->binding()) : std::string{};
     require_refresh_memory_limit(false, reduced);
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
     const bool composed = composed_attention(unary);
@@ -1721,9 +1738,6 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
         report_continuation_peak("client ingress closed");
     }
 
-    std::ifstream reply("/dev/fd/" + std::to_string(receive), std::ios::binary);
-    require(reply.is_open(), "could not open refresh reply pipe");
-    require(close(receive) == 0, "could not close original refresh reply descriptor");
     const auto outputs_per_phase = packed_output_count(block, unary);
     const auto outputs = phases * outputs_per_phase;
     const auto decode = [&](std::istream& frame, std::size_t i) {
@@ -1743,24 +1757,18 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
         std::copy(actual.begin(), actual.end(), decoded + i * slots);
     };
     if (private_reply) {
-        auto transcript = private_reply_transcript(context, gain->epoch().confirmation(admission, tag), tag);
-        std::array<std::string, pllm::openfhe::ReplyTranscript::count> frames;
-        for (std::size_t i = 0; i < frames.size(); ++i) {
-            auto& raw = frames[i];
-            raw.resize(transcript.frame_bytes(i));
-            transcript.read(reply, i, input_digests[i / 2], [&](std::istream& frame) {
-                require(static_cast<bool>(frame.read(raw.data(), raw.size())), "short mixed reply");
-            });
+        {
+            pllm::openfhe::PipeInputBuffer buffer(private_receive.get());
+            std::istream reply(&buffer);
+            pllm::openfhe::receive_private_reply(
+                reply, private_reply_transcript(context, gain->epoch().confirmation(admission, tag), tag),
+                input_digests, decode);
         }
-        transcript.read_commit(reply);
-        // No ciphertext is decoded, let alone decrypted, until commit and EOF.
-        for (std::size_t i = 0; i < frames.size(); ++i) {
-            StagedReplyBuffer buffer(frames[i]);
-            std::istream frame(&buffer);
-            decode(frame, i);
-            pllm::openfhe::require_end_of_key_stream(frame);
-        }
+        private_receive.close();
     } else {
+        std::ifstream reply("/dev/fd/" + std::to_string(receive), std::ios::binary);
+        require(reply.is_open(), "could not open refresh reply pipe");
+        require(close(receive) == 0, "could not close original refresh reply descriptor");
         for (std::size_t i = 0; i < outputs; ++i) {
             decode(reply, i);
         }
