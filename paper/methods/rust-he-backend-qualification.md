@@ -1727,6 +1727,28 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   Outputs and supervisor logs: `target/ckks-reduction-order-00.uctD67hR/`
   and `target/ckks-reduction-order-remaining.blm78r0q/`.
 
+  **Matched 16× gain, generated phase 0 / replicate 0.** The `701eba50`
+  probe's `--comparison reduction-gain` squares the generated residual
+  before reducing it. It compares no gain, four self-additions before
+  rotation, and the same four self-additions after rotation. All arms
+  use the same rotation and relinearization keys, with 57 peak live
+  towers and 19 output towers. All 46 linked controls passed.
+
+  | Arm | Gain-normalized full-slot max / RMS error | Gain-normalized padding max / RMS error |
+  | --- | ---: | ---: |
+  | Baseline | `2.843e-5` / `1.468e-6` | `4.171e-6` / `6.003e-7` |
+  | Gain before rotation | `5.305e-7` / `1.027e-7` | `3.907e-7` / `1.004e-7` |
+  | Gain after rotation | `7.508e-6` / `6.445e-7` | `3.501e-6` / `4.349e-7` |
+
+  Gain before rotation reduced normalized full-slot RMS error by 14.3×
+  versus baseline and 6.3× versus gain after rotation in this draw.
+  Normalization happened after decryption for measurement. The arms used
+  independent encryptions; this measures the reduction prefix only and
+  does not qualify inverse RMS, padding after the gamma mask, or MLP.
+  The run took 111.95 s including controls, peaked at 3.30 GiB sampled
+  aggregate RSS, and retired all processes with zero swap growth.
+  Outputs and supervisor log: `target/ckks-reduction-gain-00.jeg17gp6/`.
+
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
   plan (106,108,308 B) measured 632,799,232 B maximum RSS using
