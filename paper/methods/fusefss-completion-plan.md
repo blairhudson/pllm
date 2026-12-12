@@ -186,13 +186,22 @@ same-extent coefficient replacement between authentication and replay. The
 existing affine-only substitution and all three ordinary tape cases stay in
 place.
 
-The grouped Rust discriminator is defined but unrun. Its exact selector for a
-separately authorized native run is:
+The grouped Rust discriminator passed on the frozen `f6ad0135` source. Exact
+selector:
 
 ```sh
 cargo test --locked --offline -j 1 -p pllm-compiler --lib \
   fss_decoder::import::tests::mixed_ieee_grouped_1_plus_2_matches_independent_program_pin -- --exact
 ```
+
+The generated native packet passed 5/5: grouped Program parity, mixed IEEE
+source pins, mixed IEEE Program pin, ordinary holder census, and ordinary
+source-quote/holder census parity, respectively. Evidence:
+`target/fusefss-f6ad0135.k_vytwq9/{01,02,03,04,05}.log`. The worker reported
+4.65 GiB peak sampled RSS, normal memory pressure, unchanged swap used and
+Swapouts, waited cleanup, and no checkpoint access. This packet qualifies
+only `f6ad0135`; fused replay at `6824782f` and the tied-head differential
+have checkpoint-free Python evidence only.
 
 The width-two generated tied head replays the same authenticated embedding
 once for lookup and once for the head after source authentication. At 16,384
