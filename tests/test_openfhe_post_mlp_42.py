@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from examples.benchmarks import openfhe_post_mlp_42 as control
+from examples.benchmarks import openfhe_rms_stage_diagnostic as diagnostic
 from pllm.runtime import host_swap
 from pllm.runtime.benchmark_resources import ExecutionResourceScope
 
@@ -33,6 +34,25 @@ def test_post_mlp_fixture_checks_endpoints_and_prices_held_outputs():
     assert quote["replay_binding_allowance_bytes"] == 16_384
     assert quote["estimated_peak_bytes"] == 5_286_486_325
     assert control.verify(expected.astype("<f8").tobytes(), expected)["checked_terminal_slots"] == 16_384
+
+
+def test_clear_rms_stage_diagnostic_localizes_reduction_and_mask_errors():
+    for phase in diagnostic.clear_report()["phases"]:
+        final = phase["masked_vs_ideal_rms"]
+        assert max(final["relative_l2_per_row"]) < control.RELATIVE_TARGET
+        assert final["padding_max_abs"] == 0
+        assert max(phase["reduction_active_row_spread"]) < 1e-14
+
+    data, plan, expected, _ = control.fixture()
+    clear, gamma = diagnostic._clear_stages(data, plan)
+    observed = clear.copy()
+    observed[0, 1, 0] += 1e-5  # one feature in the otherwise broadcast reduction
+    observed[1, 3, control.ROWS] += 2e-7  # one masked output padding slot
+    reduction, mask = diagnostic._summarize(observed, clear, gamma, expected[:, 0])
+    assert reduction["reduction_active_row_spread"][0] == pytest.approx(1e-5)
+    assert reduction["mask_vs_decoded_pre_mask"]["padding_max_abs"] == 0
+    assert mask["reduction_vs_decoded_square_sum"]["padding_max_abs"] == 0
+    assert mask["mask_vs_decoded_pre_mask"]["padding_max_abs"] == 2e-7
 
 
 @pytest.mark.parametrize("side", [0, 1])

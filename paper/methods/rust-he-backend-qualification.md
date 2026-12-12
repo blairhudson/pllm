@@ -1538,6 +1538,76 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   handoff, clean frozen checkout, linked-probe verification and unchanged
   9,219,061,234 B launch floor. Neither wider construction enters that run.
 
+  **Generated numerical follow-up (no trained coverage).** The zero-operation
+  run at `84d1b0a3` (`target/openfhe-v1.6.1/identity-only-84d1b0a3-log.zynLmyQc/`)
+  echoed the same generated input at 20 towers and fresh clear RMS at 10
+  towers. Two fresh-key replicates of both phases exceeded the `1e-7` RMS
+  row bound on **8 of 16 rows** after propagating the decoded active entry
+  slots through clear RMS. The same rows failed in both replicates (0/1 in
+  the endpoint phase, 0/2 in the extrema phase). Peak relative L2 was
+  `1.8613e-7`, almost entirely orthogonal (`1.8610e-7`; peak absolute signed
+  parallel component `5.331e-9`). Fresh terminal identity passed all 16
+  rows and all padding checks (maxima `1.025e-9` and `4.029e-9`).
+
+  Both earlier composed runs failed all eight RMS rows and both padding
+  checks: `044f1d80-bce600/positive.log` reached `5.729e-7` row L2 and
+  `1.067e-6` padding; `45c211d3-terminal-diagnostic/terminal.stderr` reached
+  `8.457e-7` and `6.595e-7` (MLP max error `2.082e-7`, within `5e-5`).
+  Binary64 replay of the same serialized RMS programs gives `1.875e-8`
+  and `1.711e-8` phase maxima, with exactly zero padding. Entry-path error
+  is a plausible active-row contributor. These independent echoes include
+  their own randomized REAL decode error, exclude inactive lanes from
+  the propagation check, and do not carry the composed ciphertext's
+  noise. They cannot isolate ingress encryption, explain composed padding,
+  or be subtracted from the composed errors.
+
+  Both native paths encode the same feature-major `128 × 32` slot layout
+  at the scheduled level, with degree one and symmetric encryption. The
+  wire preserves the nominal per-level scale and both RNS polynomials;
+  receive restores the metadata, and the client uses OpenFHE REAL decode
+  directly. The REAL decoder applies the actual scale and estimates and
+  adds noise from the decoded polynomial before the slot FFT. The packed
+  evaluator doubles four times (slot gain 16), squares, reduces over
+  feature rotations in multiples of 32, applies the energy affine map
+  and inverse-root polynomial, multiplies by the gained residual, then
+  applies gamma and the inactive-lane mask together. Multiplications
+  reduce once; each result must match the scheduled basis and scale
+  before its metadata is canonicalized. The evidence gives no basis for
+  changing packing or scale: the clear program matches the layout and a
+  scalar correction cannot remove the observed orthogonal error.
+
+  **Next discriminator, generated only.** The clear reference in
+  `examples/benchmarks/openfhe_rms_stage_diagnostic.py` binds the fixture and
+  plan hashes and names four result records in each 114-record RMS program:
+  square (5, 19 towers), feature sum (21, 19), pre-mask (113, 11), and
+  masked (114, 10). Neither the accepted `84d1b0a3` probe (SHA-256
+  `0798d8e269290c80ccd9af879cd2287dc278708c88195248bdf150001129c8e2`)
+  nor the prior composed diagnostic can return records 5, 21 or 113.
+  The identity selector only echoes, and the post-MLP selector requires
+  the full program and fixes the reply to RMS and MLP+skip. Shortening the
+  plan fails admission.
+
+  For the next reviewed native packet, add a generated-only diagnostic
+  selector binding the exact hashes above the role boundary and rejecting
+  live/checkpoint inputs. In two replicates of both phases, run the same
+  RMS evaluator and terminate at one selected record per invocation; use
+  its normal rescale/state checks, release other state and keys, and decode
+  only that terminal record in the client. Keep matching fresh identity
+  controls at the selected tower counts and finite full-slot metrics.
+  Compare record 21 against the independently summed decoded squares,
+  including across-feature spread within each lane; compare record 114
+  against decoded record 113 times the exact packed gamma/mask. A large
+  discrepancy already at 5 implicates entry/square/decode; growth at 21
+  beyond propagated square and equal-state control errors implicates the
+  reduction/rotations. Growth between 21 and 113 localizes to the
+  downstream normalization operations; excess at 114, especially where
+  the exact mask is zero, implicates the final multiply/rescale or REAL
+  decode of the evaluated ciphertext. Independent encryptions/decodes
+  require replicated comparisons, not a sample-by-sample noise subtraction.
+  Keep thresholds, backend parameters, roles and resource limits fixed.
+  The discriminator itself cannot qualify a fix; the unchanged composed
+  gate must still pass every active row and all padding and MLP slots.
+
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
   plan (106,108,308 B) measured 632,799,232 B maximum RSS using
