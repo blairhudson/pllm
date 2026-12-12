@@ -1800,6 +1800,25 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   `target/ckks-composed-gain-pre.fqckxjz5/accepted/`, and
   `target/ckks-composed-gain-pre.e4e95vj3/accepted/`.
 
+  **Generated 4/1/1 clear replay.** Commit `a28c85d1` exercises four
+  prefill rows and two single-row decode phases at the same 128-feature
+  width. Sparse and dense rows have exactly equal energy near the lower
+  endpoint. Across 24,576 terminal slots, every inactive slot was exactly
+  zero, worst RMS row relative L2 was `1.824e-8`, and worst MLP absolute
+  error was `1.422e-7` against the independent float64 oracle. This
+  exercises the phase geometry without checkpoint inputs or encrypted
+  execution.
+
+  The current evaluator keeps each completed phase's 10-tower RMS and
+  2-tower MLP ciphertexts until request EOF and final validation. A third
+  RMS phase would require `193 + 2 × 12 = 217` live towers, above the
+  held cap of 207. Two serial, independently admitted packets could
+  test the 4/1 and 1 phase groups at modeled peaks of 205 and 193 towers;
+  they would have separate keys and no request or KV continuity.
+  Single-request execution instead needs a protocol that retires each
+  phase's ciphertexts before evaluating the next phase while keeping
+  client output private until final success. Neither path has run.
+
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
   plan (106,108,308 B) measured 632,799,232 B maximum RSS using
