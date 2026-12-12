@@ -8,6 +8,9 @@ and optional clamps are priced at their extremes to bound tape bytes.
 from collections import Counter
 from math import prod
 
+import pytest
+
+from program_pin_reference import silu_width
 from semantic_plan_reference import pinned_semantic_plan, semantic_plan
 from test_semantic_plan_reference import pinned_metadata
 
@@ -50,12 +53,9 @@ def one_hot(entries):
 
 def silu_packets(lo, hi):
     """Price a generated signed38/Q12 input corridor after ledger tightening."""
-    if not -(1 << 37) <= lo <= hi < 1 << 37:
-        raise ValueError("SiLU corridor exceeds signed38")
-    lower, upper = lo // 64, hi // 64
-    bits = max(10, 1 + max(upper, -1 - lower).bit_length())
+    bits, clamp = silu_width(lo, hi)
     packets = [conversion(6, bits + 6, bits), predicate(bits), PRODUCT, PRODUCT]
-    if lower < -1023 or upper > 1023:
+    if clamp:
         packets.extend((predicate(bits), PRODUCT, PRODUCT))
     return packets + [one_hot(1024), PRODUCT, PRODUCT]
 
@@ -202,6 +202,17 @@ def test_generated_silu_corridor_pricing_uses_signed_floor_and_absolute_clamp():
     assert len(silu_packets(-1023 * 64, 1024 * 64 - 1)) == 7
     assert len(silu_packets(-1023 * 64 - 1, 0)) == 10
     assert silu_packets(0, 1024 * 64)[4:7] == [predicate(12), PRODUCT, PRODUCT]
+
+
+def test_silu_signed38_endpoints_have_widest_clamped_recipe():
+    limit = 1 << 37
+    max_recipe = silu_packets(-limit, limit - 1)
+    assert max_recipe[:2] == [conversion(6, 38, 32), predicate(32)]
+    assert max_recipe[4:7] == [predicate(32), PRODUCT, PRODUCT]
+    assert silu_packets(-limit, 0) == silu_packets(0, limit - 1) == max_recipe
+    for lo, hi in ((-limit - 1, 0), (0, limit)):
+        with pytest.raises(ValueError, match="exceeds signed38"):
+            silu_packets(lo, hi)
 
 
 def test_pinned_full_width_tape_bounds(pinned_metadata):

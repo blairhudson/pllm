@@ -106,6 +106,20 @@ def test_existing_scalar_norm_agrees_where_coordinate_guard_is_satisfied():
         tuple(norm([row], gamma, ZERO, "rms", Trace(), "rms")[0]), True)
 
 
+def test_width896_one_past_coordinate_guard_depends_on_complete_row():
+    boundary = isqrt((HALF - 2) // WIDTH)
+    value = -(boundary + 1)
+    sparse = (value,) + ZERO[1:]
+    dense = (value,) * WIDTH
+    gamma = (-ONE,) + GAMMA[1:]
+    # Same offending coordinate for the scalar guard, opposite decisions for
+    # the ordinary complete-row guard. Failures zero the whole row after affine.
+    assert abs(sparse[0]) == abs(dense[0]) > boundary
+    output, valid = rms_row(sparse, gamma)
+    assert valid and output[0] > 0 and output[1:] == ZERO[1:]
+    assert rms_row(dense, gamma) == (ZERO, False)
+
+
 @pytest.mark.parametrize(("bad_token", "expected", "released"), [
     (None, ((2, 3), True), (2, 3)),
     (0, ((0, 0), False), None),

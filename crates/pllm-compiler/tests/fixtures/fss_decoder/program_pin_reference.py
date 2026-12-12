@@ -27,6 +27,7 @@ SEQUENCE = 2
 PROFILE = b"fusefss.dense-rope-checked-energy-ring50-q12.v1"
 READ_BYTES = 128 << 10
 MAX_MATRIX_AXIS = 16_384
+MAX_RMS_WIDTH = 896
 MAX_VOCABULARY = 1 << 18  # Decoder capacity; not a matrix certificate limit.
 SIGNED_SUM_BYTES = 16
 ROW_SUM_BYTES = 2 * SIGNED_SUM_BYTES
@@ -153,6 +154,15 @@ def floor_scale(bounds, coefficient):
     return raw[0] // Q, raw[1] // Q
 
 
+def silu_width(lo, hi):
+    """Return the signed width after flooring Q12 to Q6 and the clamp flag."""
+    if not -(1 << 37) <= lo <= hi < 1 << 37:
+        raise ValueError("SiLU corridor exceeds signed38")
+    lower, upper = lo // 64, hi // 64
+    bits = max(10, 1 + max(upper, -1 - lower).bit_length())
+    return bits, lower < -1023 or upper > 1023
+
+
 def nearest_even(numerator, denominator):
     quotient, remainder = divmod(numerator, denominator)
     midpoint = 2 * remainder
@@ -175,12 +185,29 @@ def attention_scale(head_dim):
 
 
 def clamp(lo, hi, radius):
+    if radius is None:
+        return interval(lo, hi)
     return interval(max(lo, -radius), min(hi, radius))
+
+
+def dot_radius(left, right):
+    squared = left * right
+    return ceil_root(squared) if squared < 1 << 128 else None
 
 
 def minimum_energy(bounds, width):
     lo, hi = bounds
     return width * max(lo, -hi, 0) ** 2
+
+
+def ledger_row(scalar, width, derived):
+    if width <= 0:
+        raise ValueError("invalid row width")
+    ceiling = width * max(map(abs, scalar)) ** 2
+    squared = ceiling if derived is None else min(derived, ceiling)
+    if minimum_energy(scalar, width) > squared:
+        raise ValueError("inconsistent row energy")
+    return clamp(*scalar, isqrt(squared)), squared
 
 
 @dataclass(frozen=True)
@@ -313,19 +340,20 @@ class Dot:
     right: int
     raw: tuple
 
-    @classmethod
-    def derive(cls, a, b, inner, left, right):
-        if minimum_energy(a, inner) > left or minimum_energy(b, inner) > right:
-            raise ValueError("inconsistent dot premises")
-        radius = ceil_root(left * right)
-        products = tuple(x * y for x, y in product(a, b))
-        lo, hi = min(products), max(products)
-        clamp(lo, hi, radius)
-        clamp(min(0, inner * lo), max(0, inner * hi), radius)
-        return cls(inner, left, right, clamp(inner * lo, inner * hi, radius))
-
     def encode(self):
         return u64(self.inner) + wide(self.left) + wide(self.right) + pack("<2q", *self.raw)
+
+
+def dot_bounds(a, b, inner, left, right):
+    if inner <= 0 or minimum_energy(a, inner) > left or minimum_energy(b, inner) > right:
+        raise ValueError("inconsistent dot premises")
+    radius = dot_radius(left, right)
+    products = tuple(x * y for x, y in product(a, b))
+    lo, hi = min(products), max(products)
+    clamp(lo, hi, radius)
+    clamp(min(0, inner * lo), max(0, inner * hi), radius)
+    raw = clamp(inner * lo, inner * hi, radius)
+    return raw, None if radius is None else Dot(inner, left, right, raw)
 
 
 @dataclass(frozen=True)
@@ -348,6 +376,8 @@ class Node:
 
 
 def norm_bounds(width):
+    if not 1 <= width <= MAX_RMS_WIDTH:
+        raise ValueError("invalid checked-energy RMS width")
     # The rsqrt index bin gives the strict raw energy bound 129*k*2^41.
     # The first signed floor adds at most Q-1 raw remainder per coordinate.
     raw_energy = 129 * width * (1 << 41) - 1
@@ -388,7 +418,7 @@ def scan_tied_head(rows, height, width):
 def linear_bounds(node, signs, bias, max_row_energy, affine):
     if len(signs) != len(bias) * ROW_SUM_BYTES:
         raise ValueError("projection row sums extent differs")
-    radius = ceil_root(node.energy * max_row_energy)
+    radius = dot_radius(node.energy, max_row_energy)
 
     def output_ranges():
         for start, offset in zip(range(0, len(signs), ROW_SUM_BYTES), bias, strict=True):
@@ -426,6 +456,8 @@ def lowered_nodes(plan, coefficients, rotary):
             scalar = interval(lo, hi)
         elif kind == "rms_norm":
             a, = operands
+            if attrs.get("bias") is not None:
+                raise ValueError("checked-energy RMS does not admit a beta tensor")
             gamma = names.index(attrs["weight"])
             gamma_values = coefficients.vector(names[gamma], shape[-1])
             bounds, normalized = norm_bounds(len(gamma_values))
@@ -484,21 +516,21 @@ def lowered_nodes(plan, coefficients, rotary):
             if kind != "multiply" and (not group or a.shape[1] != b.shape[1] * group):
                 raise ValueError("invalid attention grouping")
             if kind == "attention_scores":
-                dot = Dot.derive(a.scalar, b.scalar, a.shape[-1], a.energy, b.energy)
+                raw, dot = dot_bounds(a.scalar, b.scalar, a.shape[-1], a.energy, b.energy)
                 code, shape = (10, *inputs, group, 0), (1, a.shape[1], SEQUENCE, SEQUENCE)
             elif kind == "attention_values":
                 # The right dot vector gathers one feature across physical rows.
                 gathered = SEQUENCE * min(b.energy, max(map(abs, b.scalar)) ** 2)
-                dot = Dot.derive(a.scalar, b.scalar, SEQUENCE, a.energy, gathered)
+                raw, dot = dot_bounds(a.scalar, b.scalar, SEQUENCE, a.energy, gathered)
                 code, shape = (14, *inputs, group, 0), (1, a.shape[1], SEQUENCE, b.shape[-1])
                 squared = rescaled(SEQUENCE * a.energy * b.energy, shape[-1])
             else:
-                dot = Dot.derive(a.scalar, b.scalar, 1, a.energy, b.energy)
+                raw, dot = dot_bounds(a.scalar, b.scalar, 1, a.energy, b.energy)
                 code, shape = (4, *inputs, 0, 0), a.shape
                 squared = rescaled(min(a.energy * b.energy,
                                        a.energy * max(map(abs, b.scalar)) ** 2,
                                        b.energy * max(map(abs, a.scalar)) ** 2), shape[-1])
-            scalar = tuple(word // Q for word in dot.raw)
+            scalar = tuple(word // Q for word in raw)
         elif kind == "attention_scale":
             a, = operands
             coefficient = attention_scale(attrs["head_dim"])
@@ -519,6 +551,7 @@ def lowered_nodes(plan, coefficients, rotary):
             if kind not in ("last_token", "greedy_token_selection", "token_feedback"):
                 shape = a.shape
             if kind == "silu":
+                silu_width(*a.scalar)
                 scalar = -65536, max(a.scalar[1], 0)
                 squared = sum_energy(a.energy, shape[-1] * 65536 ** 2)
             elif kind == "softmax":
@@ -528,11 +561,7 @@ def lowered_nodes(plan, coefficients, rotary):
             elif kind != "token_feedback":
                 squared = a.energy
 
-        scalar_energy = shape[-1] * max(map(abs, scalar)) ** 2
-        squared = scalar_energy if squared is None else min(squared, scalar_energy)
-        if minimum_energy(scalar, shape[-1]) > squared:
-            raise ValueError(f"inconsistent row energy for {node_id}")
-        scalar = clamp(*scalar, isqrt(squared))
+        scalar, squared = ledger_row(scalar, shape[-1], squared)
         index[node_id] = len(nodes)
         nodes.append(Node(node_id, code, shape, scalar, squared, dot, affine))
     return tuple(nodes)

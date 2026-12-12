@@ -8,8 +8,9 @@ from struct import pack
 import pytest
 
 from program_pin_reference import (
-    Affine, Coefficients, Dot, HALF, MAX_MATRIX_AXIS, Matrix, NO_TENSOR, READ_BYTES, linear_bounds,
-    literal_coefficients, norm_bounds, program_digest, program_witness, raw_linear_bounds,
+    Affine, Coefficients, Dot, HALF, MAX_MATRIX_AXIS, Matrix, NO_TENSOR, READ_BYTES, dot_bounds,
+    ledger_row, linear_bounds, literal_coefficients, norm_bounds, program_digest, program_witness,
+    raw_linear_bounds,
     scan_projection, scan_tied_head, seal_nodes, wide,
 )
 from semantic_plan_reference import (
@@ -345,6 +346,73 @@ def test_dot_inner_axes_and_raw_endpoints():
     assert nodes[18].dot.right == 2 * 3399 ** 2  # One value per retained row.
     assert nodes[18].dot.right != nodes[13].energy
     assert nodes[26].dot == Dot(1, 8_589_934_592, 11_985_444, (-199_360_512, 199_426_048))
+
+
+def test_signed50_dot_proof_checks_terms_prefix_and_complete():
+    magnitude = 1 << 24
+    row = (-magnitude, magnitude)
+    energy = magnitude ** 2
+    raw, proof = dot_bounds(row, row, 64, energy, energy)
+    assert 64 * energy >= HALF
+    assert raw == (-energy, energy)
+    assert proof == Dot(64, energy, energy, raw)
+
+    # -2^49 fits, +2^49 does not. Neither permits a wider prefix.
+    assert dot_bounds((-magnitude, 0), (0, 2 * magnitude), 1, energy, 4 * energy)[0] == (-HALF, 0)
+    with pytest.raises(ValueError, match="signed50"):
+        dot_bounds((0, magnitude), (0, 2 * magnitude), 1, energy, 4 * energy)
+    with pytest.raises(ValueError, match="inconsistent dot premises"):
+        dot_bounds((1, 2), row, 64, 63, energy)
+
+
+def test_optional_dot_overflow_keeps_scalar_proof():
+    # Synthetic unsigned128 overflow at the helper boundary. Omitting the
+    # optional certificate still requires all scalar terms and prefixes to fit.
+    large = 1 << 64
+    assert dot_bounds((-1, 2), (0, 3), 2, large, large) == ((-6, 12), None)
+    with pytest.raises(ValueError, match="signed50"):
+        dot_bounds((-(1 << 24), 1 << 24), (-1 << 24, 1 << 24), 2, large, large)
+    node = replace(program_witness()[0][0], scalar=(-4, 7), energy=large)
+    sums = wide(4096, signed=True) + wide(-4096, signed=True)
+    assert linear_bounds(node, sums, (2,), large, None) == (-9, 13)
+    node = replace(node, scalar=(-1 << 47, 1 << 47))
+    with pytest.raises(ValueError, match="signed50"):
+        linear_bounds(node, sums, (2,), large, None)
+
+
+def test_ledger_row_uses_width_and_tightens_without_losing_signed_endpoints():
+    assert ledger_row((-4, 3), 64, None) == ((-4, 3), 1024)
+    assert ledger_row((-4, 3), 64, 1025) == ((-4, 3), 1024)
+    assert ledger_row((-4, 3), 64, 15) == ((-3, 3), 15)
+    for scalar in ((2, 4), (-4, -2)):
+        assert ledger_row(scalar, 64, 256) == (scalar, 256)
+        with pytest.raises(ValueError, match="inconsistent row energy"):
+            ledger_row(scalar, 64, 255)
+
+
+def test_ordinary_rms_proof_width_guard_and_zero_gamma():
+    assert norm_bounds(896) == ((-123085, 123084), 15_157_193_792)
+    for invalid in (0, 897):
+        with pytest.raises(ValueError, match="RMS width"):
+            norm_bounds(invalid)
+
+    tensors = dict(TENSORS)
+    name = "model.layers.0.input_layernorm.weight"
+    dtype, shape, words = tensors[name]
+    tensors[name] = (dtype, shape, ("0000",) * len(words))
+    nodes, _, _, _ = program_witness(
+        tensors=literal_coefficients(tensors), expected_source=source_digests(tensors, ROTARY),
+    )
+    assert (nodes[1].scalar, nodes[1].energy) == ((0, 0), 0)
+    assert nodes[2].affine.weighted.max_row_energy == 0
+    # Bias survives; the certificate still charges one floor unit per coordinate.
+    assert (nodes[2].scalar, nodes[2].energy) == ((-32, 64), (2 + 72) ** 2)
+
+    plan = semantic_plan()
+    norm = next(op for op in plan["prefill"]["operations"] if op["operator"] == "rms_norm")
+    norm["attributes"]["bias"] = name
+    with pytest.raises(ValueError, match="does not admit a beta tensor"):
+        program_witness(plan)
 
 
 def test_ordered_seals_ledger_and_program_pin():
