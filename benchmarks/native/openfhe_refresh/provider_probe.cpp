@@ -901,12 +901,13 @@ bool is_binary(PackedOp op) {
 PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& context,
                             const std::vector<uint32_t>& indices, uint32_t slots, uint32_t retained_ciphertexts,
                             const PackedBlock& block, UnaryMode unary,
-                            uint32_t unary_input = 0, uint32_t unary_output = 0, uint32_t held_towers = 0) {
+                            uint32_t unary_input = 0, uint32_t unary_output = 0, uint32_t held_towers = 0,
+                            uint16_t post_mlp_rms_records = 114) {
     const bool post_mlp = unary == UnaryMode::PostMlp42;
     const auto count = read_u16(wire);
     const auto operation_cap = block.evaluator_centered ? 144 : max_packed_operations;
     require(count > 0 && count <= operation_cap, "packed plan operation limit exceeded");
-    require(!post_mlp || count == (unary_input == post_mlp_input_towers ? 114 : 26),
+    require(!post_mlp || count == (unary_input == post_mlp_input_towers ? post_mlp_rms_records : 26),
             "post-MLP packed operation count differs");
     auto towers = unary == UnaryMode::None
         ? std::vector<uint32_t>{block.score_towers(), block.score_towers(), block.value_towers()}
@@ -1327,6 +1328,129 @@ std::string generated_digest(const double* inputs, std::size_t words) {
     return generated_digest(fixture.str());
 }
 
+// BLAKE2b-256 of the ordered two-phase generated fixture and baseline full plan.
+constexpr char rms_fixture_digest[] = "a7ca5a80e7371c1ebe1c1b79836862bf5e6f4b3115a2ff94e8c65be9b6fbf59c";
+constexpr char rms_plan_digest[] = "c9e2b304ff00f65f9db4dc054fa8eb0bed7e51f010edd1e56cb61a1b302233a9";
+constexpr std::size_t rms_plan_bytes = 2655970;
+constexpr std::size_t rms_selector_bytes = 3;
+
+struct GeneratedEpoch {
+    char admit;
+    char bound;
+    std::size_t selector_bytes;
+    const char* domain;
+    const char* label;
+    static constexpr std::size_t challenge_bytes = 32;
+    static constexpr std::size_t epoch_bytes = 32;
+
+    std::string error(const char* detail) const { return std::string(label) + detail; }
+
+    std::string confirmation(const std::string& admission, const std::string& tag) const {
+        return generated_digest(domain + admission + tag);
+    }
+
+    void check_tag(const std::string& tag) const {
+        require(tag.size() == epoch_bytes && tag.find_first_not_of("0123456789abcdef") == std::string::npos,
+                (std::string("invalid ") + label + " key epoch").c_str());
+    }
+
+    bool read_binding(int fd, std::string& received, const std::string& expected) const {
+        // Check selector first: different RMS arms can carry different binding lengths.
+        return pllm::openfhe::read_pipe_exact(fd, received.data(), selector_bytes) &&
+               received.compare(0, selector_bytes, expected, 0, selector_bytes) == 0 &&
+               pllm::openfhe::read_pipe_exact(fd, received.data() + selector_bytes, received.size() - selector_bytes) &&
+               received.compare(0, expected.size(), expected) == 0;
+    }
+
+    std::string read_admission(int fd, const std::string& expected) const {
+        std::string received(expected.size() + challenge_bytes, '\0');
+        char marker = 0;
+        require(pllm::openfhe::read_pipe_exact(fd, &marker, 1) && marker == admit &&
+                    read_binding(fd, received, expected),
+                error(" evaluator binding mismatch").c_str());
+        return received;
+    }
+
+    void bind_client(std::ostream& request, int receive, const std::string& admission, const std::string& tag) const {
+        check_tag(tag);
+        require(static_cast<bool>(request.write(admission.data(), admission.size()).write(tag.data(), tag.size()).flush()),
+                error(" could not bind admission to key epoch").c_str());
+        std::array<char, 64> actual;
+        const auto expected = confirmation(admission, tag);
+        char marker = 0;
+        require(pllm::openfhe::read_pipe_exact(receive, &marker, 1) && marker == bound &&
+                    pllm::openfhe::read_pipe_exact(receive, actual.data(), actual.size()) &&
+                    std::equal(actual.begin(), actual.end(), expected.begin()),
+                error(" evaluator did not confirm the key epoch binding").c_str());
+    }
+
+    std::string bind_evaluator(std::string admission) const {
+        const auto offset = admission.size();
+        admission.resize(offset + challenge_bytes);
+        {
+            std::ifstream random("/dev/urandom", std::ios::binary);
+            require(static_cast<bool>(random.read(admission.data() + offset, challenge_bytes)),
+                    error(" challenge unavailable").c_str());
+        }
+        require(static_cast<bool>(std::cout.put(admit).write(admission.data(), admission.size()).flush()),
+                error(" could not send admission").c_str());
+        std::string echo(admission.size(), '\0');
+        require(read_binding(STDIN_FILENO, echo, admission), error(" client binding mismatch").c_str());
+        std::string tag(epoch_bytes, '\0');
+        require(pllm::openfhe::read_pipe_exact(STDIN_FILENO, tag.data(), tag.size()),
+                (std::string("invalid ") + label + " key epoch").c_str());
+        check_tag(tag);
+        require(static_cast<bool>((std::cout.put(bound) << confirmation(admission, tag)).flush()),
+                error(" could not confirm key epoch binding").c_str());
+        return tag;
+    }
+};
+
+constexpr GeneratedEpoch rms_epoch{125, 124, rms_selector_bytes, "pllm-openfhe-generated-rms-epoch-v1:",
+                                    "generated RMS"};
+constexpr GeneratedEpoch composed_gain_epoch{123, 122, 1, "pllm-openfhe-composed-gain-epoch-v1:",
+                                              "generated composed gain"};
+
+struct ComposedGain {
+    uint8_t arm;
+    std::size_t plan_bytes;
+    const char* plan_digest;
+    uint16_t rms_records;
+
+    std::string binding() const {
+        return std::string(1, static_cast<char>(arm)) + rms_fixture_digest + plan_digest;
+    }
+};
+
+const ComposedGain& composed_gain(uint8_t arm) {
+    static constexpr ComposedGain arms[] = {
+        {0, rms_plan_bytes, rms_plan_digest, 114},
+        {1, 2656018, "8ac410b4fe52e9e7fe349e80953fae6f40278fba11cbc3a7c3ec2bddf9368b33", 118},
+        {2, 2656018, "301f721ca48b98c512f8dfc645d14518922e395e7c84d1c620ed85129d865ea6", 118},
+    };
+    require(arm < sizeof(arms) / sizeof(arms[0]), "invalid generated composed gain arm");
+    return arms[arm];
+}
+
+std::string read_generated_plan(int plan_fd, std::size_t size, const char* digest, const char* error) {
+    std::ifstream plan("/dev/fd/" + std::to_string(plan_fd), std::ios::binary);
+    require(plan.is_open() && close(plan_fd) == 0, "could not open generated plan");
+    std::string bytes(size, '\0');
+    require(static_cast<bool>(plan.read(bytes.data(), bytes.size())) &&
+                plan.peek() == std::char_traits<char>::eof() && !plan.bad() && generated_digest(bytes) == digest,
+            error);
+    return bytes;
+}
+
+void select_generated_scratch(int scratch_fd, const char* disk_error, const char* directory_error) {
+    // Recheck the pinned device, then use the directory even if its original pathname changes.
+    constexpr uint64_t scratch_floor = uint64_t{3} << 30;
+    struct statvfs scratch{};
+    require(fstatvfs(scratch_fd, &scratch) == 0 && scratch.f_frsize > 0 &&
+                scratch.f_bavail >= (scratch_floor - 1) / scratch.f_frsize + 1, disk_error);
+    require(fchdir(scratch_fd) == 0 && close(scratch_fd) == 0 && setenv("TMPDIR", ".", 1) == 0, directory_error);
+}
+
 void identity_client(const double* inputs, double* decoded, int send, int receive) {
     const auto started = IdentityClock::now();
     // Pin both fixture arms, including their order and all zero padding.
@@ -1427,7 +1551,8 @@ void identity_evaluator() {
 
 void refresh_client(const double* inputs, double* decoded, int send, int receive, bool reduced,
                     int32_t projection_rotation, bool packed_inputs, bool resident_kv, std::size_t phases,
-                    const PackedBlock& block, UnaryMode unary) {
+                    const PackedBlock& block, UnaryMode unary, const ComposedGain* gain = nullptr) {
+    const auto admission = gain ? composed_gain_epoch.read_admission(receive, gain->binding()) : std::string{};
     require_refresh_memory_limit(false, reduced);
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
     const bool composed = composed_attention(unary);
@@ -1440,19 +1565,25 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     }
     const auto level = context->GetCryptoParameters()->GetElementParams()->GetParams().size() - entry_towers;
     const auto indices = operator_indices(context, slots, reduced, projection_rotation, unary);
-    if (packed_inputs) {
+    if (packed_inputs && !gain) {
         std::array<char, 0> payload;
         require(pllm::openfhe::read_pipe_admission(
                     receive, packed_admission(phases, resident_kv, block, unary), payload),
                 "evaluator did not admit the packed plan");
     }
     auto keys = context->KeyGen();
+    if (gain) {
+        require(keys.good(), "generated composed gain key generation failed");
+    }
     if (leveled) {
         keys.publicKey.reset();
     }
     std::ofstream request("/dev/fd/" + std::to_string(send), std::ios::binary);
     require(request.is_open(), "could not open refresh request pipe");
     require(close(send) == 0, "could not close original refresh request descriptor");
+    if (gain) {
+        composed_gain_epoch.bind_client(request, receive, admission, keys.secretKey->GetKeyTag());
+    }
     write_refresh_keys(request, keys.secretKey, indices, leveled);
     if (leveled) {
         report_continuation_peak("client keys retired");
@@ -1798,14 +1929,15 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
 
 void read_leveled_tail(std::istream& plan, const CryptoContext<DCRTPoly>& context,
                        const std::vector<uint32_t>& indices, std::size_t phases, UnaryMode unary,
-                       std::vector<PackedPlan>& post_normalization, PackedPlan& silu, MlpDiagonals& mlp) {
+                       std::vector<PackedPlan>& post_normalization, PackedPlan& silu, MlpDiagonals& mlp,
+                       uint16_t post_mlp_rms_records = 114) {
     const bool post_mlp = unary == UnaryMode::PostMlp42;
     constexpr auto reply_towers = post_mlp_norm_towers + entry_towers;
     for (uint32_t phase = 0; phase < phases; ++phase) {
         post_normalization.push_back(read_packed_plan(plan, context, indices, refresh_slots,
             1 + (post_mlp ? 2 * phase : 0), {}, unary,
             post_mlp ? post_mlp_input_towers : 19, post_mlp_norm_towers,
-            post_mlp ? phase * reply_towers : 0));
+            post_mlp ? phase * reply_towers : 0, post_mlp_rms_records));
     }
     // In phase two, SiLU overlaps the first reply pair and this
     // phase's up projection and RMS output.
@@ -1814,26 +1946,6 @@ void read_leveled_tail(std::istream& plan, const CryptoContext<DCRTPoly>& contex
     for (auto& weights : mlp) {
         weights = read_block_diagonals(plan, refresh_slots / PackedBlock::feature_stride, context, indices);
     }
-}
-
-// These BLAKE2b-256 pins cover the same exact bytes as the SHA-256 pins
-// in openfhe_rms_stage_diagnostic.py. Reuse OpenFHE's existing digest backend.
-constexpr char rms_fixture_digest[] = "a7ca5a80e7371c1ebe1c1b79836862bf5e6f4b3115a2ff94e8c65be9b6fbf59c";
-constexpr char rms_plan_digest[] = "c9e2b304ff00f65f9db4dc054fa8eb0bed7e51f010edd1e56cb61a1b302233a9";
-constexpr std::size_t rms_plan_bytes = 2655970;
-constexpr char rms_admission = 125;
-constexpr char rms_bound = 124;
-constexpr std::size_t rms_selector_bytes = 3;
-constexpr std::size_t rms_challenge_bytes = 32;
-constexpr std::size_t rms_epoch_bytes = 32;
-static_assert(sizeof(rms_fixture_digest) == 65 && sizeof(rms_plan_digest) == 65);
-
-bool valid_rms_epoch(const std::string& tag) {
-    return tag.size() == rms_epoch_bytes && tag.find_first_not_of("0123456789abcdef") == std::string::npos;
-}
-
-std::string rms_confirmation(const std::string& admission, const std::string& tag) {
-    return generated_digest("pllm-openfhe-generated-rms-epoch-v1:" + admission + tag);
 }
 
 enum class RmsArm : uint8_t {
@@ -1967,36 +2079,15 @@ void rms_stage_client(const double* inputs, double* decoded, int send, int recei
                 selected.identity() ? "input does not match the selected generated RMS identity"
                                     : "input does not match the pinned generated RMS reduction operand");
     }
-    // Inherited private pipes authenticate the roles. Check their agreement
-    // before setup/keygen. Bind the actual fresh private key tag to this
-    // admission before creating or sending any evaluation keys.
-    const auto expected = selected.binding();
-    std::string admission(expected.size() + rms_challenge_bytes, '\0');
-    char marker = 0;
-    // Reject a different arm before choosing how many remaining bytes to read.
-    require(pllm::openfhe::read_pipe_exact(receive, &marker, 1) && marker == rms_admission &&
-                pllm::openfhe::read_pipe_exact(receive, admission.data(), rms_selector_bytes) &&
-                admission.compare(0, rms_selector_bytes, expected, 0, rms_selector_bytes) == 0 &&
-                pllm::openfhe::read_pipe_exact(receive, admission.data() + rms_selector_bytes,
-                                              admission.size() - rms_selector_bytes) &&
-                admission.compare(0, expected.size(), expected) == 0,
-            "generated RMS evaluator binding mismatch");
+    const auto admission = rms_epoch.read_admission(receive, selected.binding());
     auto context = prepare_identity_context("generated RMS client", false);
     auto keys = context->KeyGen();
     require(keys.good(), "generated RMS key generation failed");
     keys.publicKey.reset();
     const auto& tag = keys.secretKey->GetKeyTag();
-    require(valid_rms_epoch(tag), "invalid generated RMS key epoch");
     std::ofstream request("/dev/fd/" + std::to_string(send), std::ios::binary);
     require(request.is_open() && close(send) == 0, "could not open generated RMS request");
-    require(static_cast<bool>(request.write(admission.data(), admission.size()).write(tag.data(), tag.size()).flush()),
-            "could not bind generated RMS admission to key epoch");
-    std::array<char, 64> confirmation;
-    const auto expected_confirmation = rms_confirmation(admission, tag);
-    require(pllm::openfhe::read_pipe_exact(receive, &marker, 1) && marker == rms_bound &&
-                pllm::openfhe::read_pipe_exact(receive, confirmation.data(), confirmation.size()) &&
-                std::equal(confirmation.begin(), confirmation.end(), expected_confirmation.begin()),
-            "generated RMS evaluator did not confirm the key epoch binding");
+    rms_epoch.bind_client(request, receive, admission, tag);
     std::ifstream reply("/dev/fd/" + std::to_string(receive), std::ios::binary);
     require(reply.is_open() && close(receive) == 0, "could not open generated RMS reply");
     if (selected.uses_keys()) {
@@ -2027,17 +2118,6 @@ void rms_stage_client(const double* inputs, double* decoded, int send, int recei
     require(actual.size() == refresh_slots, "wrong generated RMS decoded slot count");
     std::copy(actual.begin(), actual.end(), decoded);
     require_no_evaluation_keys();
-}
-
-std::string read_generated_rms_plan(int plan_fd) {
-    std::ifstream plan_file("/dev/fd/" + std::to_string(plan_fd), std::ios::binary);
-    require(plan_file.is_open() && close(plan_fd) == 0, "could not open generated RMS plan");
-    std::string bytes(rms_plan_bytes, '\0');
-    require(static_cast<bool>(plan_file.read(bytes.data(), bytes.size())) &&
-                plan_file.peek() == std::char_traits<char>::eof() && !plan_file.bad() &&
-                generated_digest(bytes) == rms_plan_digest,
-            "plan does not match the generated RMS plan");
-    return bytes;
 }
 
 PackedPlan admit_generated_rms(const std::string& bytes, const CryptoContext<DCRTPoly>& context,
@@ -2195,29 +2275,32 @@ PackedPlan gain_rms_prefix(const PackedPlan& admitted, const GeneratedRms& selec
     return plan;
 }
 
-void check_rms_gain_headroom(const CryptoContext<DCRTPoly>& context, const GeneratedRms& selected) {
+void check_ideal_slot_headroom(const CryptoContext<DCRTPoly>& context, uint32_t towers, uint32_t degree,
+                               double slot_bound) {
     const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto& basis = crypto->GetElementParams()->GetParams();
-    const auto check = [&](uint32_t towers, uint32_t degree, double slot_bound) {
-        double modulus_bits = 0;
-        for (uint32_t i = 0; i < towers; ++i) {
-            modulus_bits += basis.at(i)->GetModulus().GetMSB() - 1;
-        }
-        const auto scale = crypto->GetScalingFactorReal(basis.size() - towers);
-        // Charge a full ring factor for the inverse embedding, plus one bit
-        // for rounding. This checks ideal coefficients, not ciphertext noise.
-        const auto bound = std::log2(slot_bound) + degree * std::log2(scale) +
-                           std::log2(context->GetRingDimension()) + 1;
-        require(std::isfinite(bound) && bound < modulus_bits - 1, "generated RMS gain ideal slot headroom exhausted");
-    };
+    double modulus_bits = 0;
+    for (uint32_t i = 0; i < towers; ++i) {
+        modulus_bits += basis.at(i)->GetModulus().GetMSB() - 1;
+    }
+    const auto scale = crypto->GetScalingFactorReal(basis.size() - towers);
+    // Charge a full ring factor for the inverse embedding, plus one bit
+    // for rounding. This checks ideal coefficients, not ciphertext noise.
+    const auto bound = std::log2(slot_bound) + degree * std::log2(scale) +
+                       std::log2(context->GetRingDimension()) + 1;
+    require(std::isfinite(bound) && bound < modulus_bits - 1, "generated RMS gain ideal slot headroom exhausted");
+}
+
+void check_rms_gain_headroom(const CryptoContext<DCRTPoly>& context, const GeneratedRms& selected) {
     // |input| <= 1/16, existing gain 16, then a square at degree 2
     // before rescale. Each lane sums at most 128 unit squares.
-    check(selected.entry_towers(), 2, 1);
-    check(selected.towers(), 1, 128 * selected.normalizer());
+    check_ideal_slot_headroom(context, selected.entry_towers(), 2, 1);
+    check_ideal_slot_headroom(context, selected.towers(), 1, 128 * selected.normalizer());
 }
 
 void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& selected) {
-    auto bytes = read_generated_rms_plan(plan_fd);
+    auto bytes = read_generated_plan(plan_fd, rms_plan_bytes, rms_plan_digest,
+                                     "plan does not match the generated RMS plan");
     auto context = prepare_identity_context("generated RMS evaluator", true);
     const auto indices = operator_indices(context, refresh_slots, false, 0, UnaryMode::PostMlp42);
     auto plan = admit_generated_rms(bytes, context, indices, selected);
@@ -2232,27 +2315,7 @@ void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& select
         check_rms_gain_headroom(context, selected);
     }
     std::string{}.swap(bytes);
-    auto admission = selected.binding();
-    const auto challenge_offset = admission.size();
-    admission.resize(challenge_offset + rms_challenge_bytes);
-    {
-        std::ifstream random("/dev/urandom", std::ios::binary);
-        require(static_cast<bool>(random.read(admission.data() + challenge_offset, rms_challenge_bytes)),
-                "generated RMS challenge unavailable");
-    }
-    require(static_cast<bool>(std::cout.put(rms_admission).write(admission.data(), admission.size()).flush()),
-            "could not admit generated RMS plan");
-    std::string echo(admission.size(), '\0');
-    require(pllm::openfhe::read_pipe_exact(STDIN_FILENO, echo.data(), rms_selector_bytes) &&
-                echo.compare(0, rms_selector_bytes, admission, 0, rms_selector_bytes) == 0 &&
-                pllm::openfhe::read_pipe_exact(STDIN_FILENO, echo.data() + rms_selector_bytes,
-                                              echo.size() - rms_selector_bytes) && echo == admission,
-            "generated RMS client binding mismatch");
-    std::string tag(rms_epoch_bytes, '\0');
-    require(pllm::openfhe::read_pipe_exact(STDIN_FILENO, tag.data(), tag.size()) && valid_rms_epoch(tag),
-            "invalid generated RMS key epoch");
-    require(static_cast<bool>((std::cout.put(rms_bound) << rms_confirmation(admission, tag)).flush()),
-            "could not confirm generated RMS key epoch binding");
+    const auto tag = rms_epoch.bind_evaluator(selected.binding());
     pllm::openfhe::PipeInputBuffer request_buffer(STDIN_FILENO);
     std::istream request(&request_buffer);
 
@@ -2281,15 +2344,8 @@ void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& select
         require(close(scratch_fd) == 0, "could not close generated RMS scratch descriptor");
         terminal = selected.identity() ? read_input(selected.towers()) : evaluate(nullptr);
     } else {
-        // Use the inherited directory itself, even if its original pathname
-        // changes. Recheck available blocks on that device at spool creation.
-        constexpr uint64_t scratch_floor = uint64_t{3} << 30;
-        struct statvfs scratch{};
-        require(fstatvfs(scratch_fd, &scratch) == 0 && scratch.f_frsize > 0 &&
-                    scratch.f_bavail >= (scratch_floor - 1) / scratch.f_frsize + 1,
-                "insufficient temporary disk space for generated RMS evaluation keys");
-        require(fchdir(scratch_fd) == 0 && close(scratch_fd) == 0 && setenv("TMPDIR", ".", 1) == 0,
-                "could not select pinned generated RMS scratch directory");
+        select_generated_scratch(scratch_fd, "insufficient temporary disk space for generated RMS evaluation keys",
+                                 "could not select pinned generated RMS scratch directory");
         ContinuationKeys keys(request, context, indices, 1, tag);
         // Ingest the ciphertext before importing evaluator keys, as in the
         // original RMS path, to keep key/ciphertext overlap within the quote.
@@ -2306,10 +2362,13 @@ void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& select
 }
 
 void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
-                       bool resident_kv, std::size_t phases, const PackedBlock& block, UnaryMode unary) {
+                       bool resident_kv, std::size_t phases, const PackedBlock& block, UnaryMode unary,
+                       const ComposedGain* gain = nullptr, int scratch_fd = -1) {
     using Clock = std::chrono::steady_clock;
     const auto setup_start = Clock::now();
     require_refresh_memory_limit(true, reduced);
+    auto generated_bytes = gain ? read_generated_plan(plan_fd, gain->plan_bytes, gain->plan_digest,
+        "plan does not match the generated composed gain arm") : std::string{};
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
     const bool composed = composed_attention(unary);
     const bool post_mlp = unary == UnaryMode::PostMlp42;
@@ -2328,7 +2387,29 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     std::vector<PackedPlan> post_normalization;
     PackedPlan silu;
     MlpDiagonals mlp;
-    if (packed_inputs) {
+    std::string epoch;
+    if (gain) {
+        {
+            std::istringstream plan(generated_bytes, std::ios::binary);
+            read_leveled_tail(plan, context, indices, phases, unary, post_normalization, silu, mlp,
+                              gain->rms_records);
+            pllm::openfhe::require_end_of_key_stream(plan);
+        }
+        std::string{}.swap(generated_bytes);
+        // The pinned operands are bounded by 1/16, and the original plan
+        // multiplies by 16 before squaring. Bound both gained reductions
+        // by 128 unit squares times the extra gain, then the masked affine.
+        const auto reduction_gain = gain->arm == 0 ? 1 : 16;
+        const auto reduced_bound = 128.0 * reduction_gain;
+        check_ideal_slot_headroom(context, post_mlp_input_towers, 2, 1);
+        check_ideal_slot_headroom(context, post_mlp_input_towers - 1, 1, reduced_bound);
+        check_ideal_slot_headroom(context, post_mlp_input_towers - 1, 2,
+                                  reduced_bound * (2.0 / (19 * reduction_gain)));
+        report_continuation_peak("evaluator plan staged");
+        select_generated_scratch(scratch_fd, "insufficient temporary disk space for composed gain evaluation keys",
+                                 "could not select pinned composed gain scratch directory");
+        epoch = composed_gain_epoch.bind_evaluator(gain->binding());
+    } else if (packed_inputs) {
         std::ifstream plan("/dev/fd/" + std::to_string(plan_fd), std::ios::binary);
         require(plan.is_open() && close(plan_fd) == 0, "could not open packed plan");
         plans.reserve(phases);
@@ -2364,11 +2445,18 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     if (unary != UnaryMode::Dense && !composed && !post_mlp) {
         context->EvalBootstrapPrecompute(slots);
     }
-    std::ifstream request("/dev/stdin", std::ios::binary);
-    require(request.is_open(), "could not open refresh request pipe");
+    std::ifstream legacy_request;
+    if (!gain) {
+        legacy_request.open("/dev/stdin", std::ios::binary);
+        require(legacy_request.is_open(), "could not open refresh request pipe");
+    }
+    // Generated ingress must not read ahead past a mismatched first key header.
+    pllm::openfhe::PipeInputBuffer request_buffer(STDIN_FILENO);
+    std::istream generated_request(&request_buffer);
+    std::istream& request = gain ? generated_request : legacy_request;
     std::unique_ptr<ContinuationKeys> stage_keys;
     if (leveled) {
-        stage_keys = std::make_unique<ContinuationKeys>(request, context, indices, post_mlp ? residual_phases : 0);
+        stage_keys = std::make_unique<ContinuationKeys>(request, context, indices, post_mlp ? residual_phases : 0, epoch);
     } else {
         auto keys = read_refresh_keys(request, context, indices, refresh_pipe_tag);
         Context::InsertEvalAutomorphismKey(std::move(keys.rotations), refresh_pipe_tag);
@@ -2912,6 +3000,44 @@ extern "C" int pllm_openfhe_refresh_evaluator(
         }
         std::cerr << "OpenFHE evaluator thread limit: " << OpenFHEParallelControls.GetNumThreads() << '\n';
         refresh_evaluator(reduced, projection_rotation, plan_fd, resident_kv, phases, block, unary);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
+extern "C" int pllm_openfhe_composed_gain_client(
+    const double* inputs, std::size_t input_words, double* output, std::size_t output_words,
+    int send, int receive, uint8_t arm) noexcept {
+    try {
+        require(inputs && output && input_words == residual_phases * refresh_slots && output_words == 2 * input_words &&
+                    send >= 3 && receive >= 3 && send != receive, "invalid generated composed gain client configuration");
+        const auto& gain = composed_gain(arm);
+        require(generated_digest(inputs, input_words) == rms_fixture_digest &&
+                    std::all_of(inputs, inputs + input_words, [](double x) { return std::abs(x) <= 1.0 / 16; }),
+                "input does not match the ordered generated composed gain fixture");
+        set_continuation_threads("client", 1);
+        refresh_client(inputs, output, send, receive, false, 0, true, false, residual_phases, {},
+                       UnaryMode::PostMlp42, &gain);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
+extern "C" int pllm_openfhe_composed_gain_evaluator(int plan_fd, int scratch_fd, uint8_t arm) noexcept {
+    try {
+        require(plan_fd >= 3 && scratch_fd >= 3 && plan_fd != scratch_fd,
+                "invalid generated composed gain evaluator configuration");
+        const auto& gain = composed_gain(arm);
+        set_continuation_threads("evaluator", 1);
+        refresh_evaluator(false, 0, plan_fd, false, residual_phases, {}, UnaryMode::PostMlp42, &gain, scratch_fd);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

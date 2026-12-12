@@ -144,7 +144,7 @@ def fixture():
     }
 
 
-def resource_quote(data, plan, schedule):
+def resource_quote(data, plan, schedule, *, plan_copies=2):
     mib = 1 << 20
     key_bytes = 4 * (54 + 20) * mib
     # One held RMS+MLP pair overlaps phase 2; keep full allowance for both
@@ -170,7 +170,7 @@ def resource_quote(data, plan, schedule):
                        2 * (live + ENTRY_TOWERS) * mib + replay_binding),
         "reply_after_keys_retire": (416 + 320) * mib + 4 * retained * mib,
     }
-    quote = refresh_memory_quote(common + max(phases.values()), 3 * len(data) + 2 * len(plan) + 2 * mib)
+    quote = refresh_memory_quote(common + max(phases.values()), 3 * len(data) + plan_copies * len(plan) + 2 * mib)
     quote["launch_available_bytes"] = max(
         CONTINUATION_LAUNCH_FLOOR, quote["launch_available_bytes"] + KEY_SPOOL_CACHE_ALLOWANCE,
     )
@@ -189,8 +189,7 @@ def resource_quote(data, plan, schedule):
     }
 
 
-def verify(output, expected):
-    actual = np.frombuffer(output, dtype="<f8").reshape(expected.shape)
+def terminal_metrics(actual, expected):
     if not np.isfinite(actual).all():
         raise ValueError("nonfinite post-MLP output")
     rms_actual, rms_expected = (x[:, 0].reshape(-1, WIDTH, STRIDE) for x in (actual, expected))
@@ -198,16 +197,24 @@ def verify(output, expected):
     relative = np.linalg.norm(difference[:, :, :ROWS], axis=1) / np.linalg.norm(rms_expected[:, :, :ROWS], axis=1)
     padding = np.max(np.abs(difference[:, :, ROWS:]), axis=(1, 2))
     mlp = np.max(np.abs(actual[:, 1] - expected[:, 1]), axis=1)
-    if np.any(relative > RELATIVE_TARGET) or np.any(padding > RELATIVE_TARGET):
-        raise ValueError(f"encrypted RMS exceeds output bounds: relative={relative.tolist()}, padding={padding.tolist()}")
-    if np.any(mlp > CONTEXT_CKKS_ATOL):
-        raise ValueError(f"encrypted MLP exceeds output bound: {mlp.tolist()}")
     return {
         "checked_terminal_slots": actual.size,
         "rms_relative_l2_per_row": relative.tolist(),
         "rms_padding_abs_error_per_phase": padding.tolist(),
         "mlp_max_abs_error_per_phase": mlp.tolist(),
     }
+
+
+def verify(output, expected):
+    metrics = terminal_metrics(np.frombuffer(output, dtype="<f8").reshape(expected.shape), expected)
+    relative = metrics["rms_relative_l2_per_row"]
+    padding = metrics["rms_padding_abs_error_per_phase"]
+    mlp = metrics["mlp_max_abs_error_per_phase"]
+    if np.any(np.asarray(relative) > RELATIVE_TARGET) or max(padding) > RELATIVE_TARGET:
+        raise ValueError(f"encrypted RMS exceeds output bounds: relative={relative}, padding={padding}")
+    if max(mlp) > CONTEXT_CKKS_ATOL:
+        raise ValueError(f"encrypted MLP exceeds output bound: {mlp}")
+    return metrics
 
 
 def live(probe):

@@ -104,6 +104,16 @@ unsafe extern "C" {
         record: u8,
         arm: u8,
     ) -> i32;
+    fn pllm_openfhe_composed_gain_client(
+        inputs: *const f64,
+        input_words: usize,
+        output: *mut f64,
+        output_words: usize,
+        send: i32,
+        receive: i32,
+        arm: u8,
+    ) -> i32;
+    fn pllm_openfhe_composed_gain_evaluator(plan_fd: i32, scratch_fd: i32, arm: u8) -> i32;
 }
 
 fn check_ingress() -> Result<(), &'static str> {
@@ -516,6 +526,69 @@ fn write_residual_output(output: Vec<f64>) -> Result<(), &'static str> {
         .map_err(|_| "could not write the terminal residual output")
 }
 
+fn generated_fd(arg: &std::ffi::OsString) -> Result<i32, &'static str> {
+    arg.to_str()
+        .and_then(|value| value.parse::<i32>().ok())
+        .filter(|&value| value >= 3)
+        .ok_or("invalid generated role descriptor")
+}
+
+fn run_composed_gain(
+    args: &[std::ffi::OsString],
+    selector: &str,
+    evaluator_threads: Option<u8>,
+) -> Result<(), &'static str> {
+    let arm = match selector {
+        "baseline" => 0,
+        "pre" => 1,
+        "post" => 2,
+        _ => return Err("invalid generated composed gain arm"),
+    };
+    match args {
+        [role, send, receive, packed]
+            if role == "refresh-client-v1"
+                && packed == "--packed-inputs"
+                && evaluator_threads.is_none() =>
+        {
+            let (send, receive) = (generated_fd(send)?, generated_fd(receive)?);
+            let inputs = read_residual_fixture(RESIDUAL_SLOTS, RESIDUAL_PHASES, 1.0 / 16.0)?;
+            let mut output = vec![f64::NAN; 2 * inputs.len()];
+            let status = unsafe {
+                pllm_openfhe_composed_gain_client(
+                    inputs.as_ptr(),
+                    inputs.len(),
+                    output.as_mut_ptr(),
+                    output.len(),
+                    send,
+                    receive,
+                    arm,
+                )
+            };
+            if status != 0 || output.iter().any(|slot| !slot.is_finite()) {
+                return Err("OpenFHE generated composed gain client failed");
+            }
+            write_residual_output(output)
+        }
+        [role, plan, scratch, packed]
+            if role == "refresh-evaluator-v1"
+                && packed == "--packed-inputs"
+                && evaluator_threads == Some(1) =>
+        {
+            if io::stdin().is_terminal() || io::stdout().is_terminal() {
+                return Err("generated composed gain evaluator requires binary input and output pipes");
+            }
+            if unsafe {
+                pllm_openfhe_composed_gain_evaluator(generated_fd(plan)?, generated_fd(scratch)?, arm)
+            } != 0
+            {
+                return Err("OpenFHE generated composed gain evaluator failed");
+            }
+            Ok(())
+        }
+        _ => Err("generated composed gain requires isolated packed roles and one evaluator thread"),
+    }
+}
+
 fn run_generated_rms(
     args: &[std::ffi::OsString],
     selector: &str,
@@ -630,6 +703,16 @@ fn main() -> ExitCode {
         };
         if evaluator_threads.is_some() {
             args.pop();
+        }
+        if let Some(selector) = args
+            .last()
+            .and_then(|arg| arg.to_str()?.strip_prefix("--post-mlp-gain-42="))
+        {
+            return finish(run_composed_gain(
+                &args[..args.len() - 1],
+                selector,
+                evaluator_threads,
+            ));
         }
         if let Some(selector) = args
             .last()

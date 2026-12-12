@@ -1,9 +1,13 @@
-"""CPU-only composed gain comparison on the fixed generated post-MLP fixture."""
+"""Composed gain comparison on the fixed generated post-MLP fixture."""
 
+import argparse
 import json
+import os
 from fractions import Fraction
 from hashlib import blake2b, sha256
+from pathlib import Path
 from struct import unpack_from
+from time import perf_counter
 from types import SimpleNamespace
 
 import numpy as np
@@ -228,5 +232,97 @@ def comparison():
     return _comparison(*control.fixture())
 
 
+def _terminal_report(output, expected):
+    actual = np.frombuffer(output, dtype="<f8").reshape(expected.shape)
+    metrics = control.terminal_metrics(actual, expected)
+    difference = np.abs(actual - expected).reshape(2, 2, control.WIDTH, control.STRIDE)
+    failures = {
+        "rms_relative_l2_rows": (np.asarray(metrics["rms_relative_l2_per_row"]) > control.RELATIVE_TARGET).tolist(),
+        "rms_padding_phases": (np.asarray(metrics["rms_padding_abs_error_per_phase"]) > control.RELATIVE_TARGET).tolist(),
+        "mlp_phases": (np.asarray(metrics["mlp_max_abs_error_per_phase"]) > control.CONTEXT_CKKS_ATOL).tolist(),
+    }
+    return {
+        **metrics,
+        "max_abs_error_active_by_phase_and_terminal": difference[..., :control.ROWS].max(axis=(2, 3)).tolist(),
+        "max_abs_error_padding_by_phase_and_terminal": difference[..., control.ROWS:].max(axis=(2, 3)).tolist(),
+        "threshold_failures": failures,
+        "numeric_pass": not any(np.any(flags) for flags in failures.values()),
+    }
+
+
+def _resource_quote(data, plan, schedule, expected):
+    # Charge the original plan buffers plus the native snapshot and C++17 parser copy.
+    quote = control.resource_quote(data, plan, schedule, plan_copies=4)
+    tower_bytes = 2 * 131072 * 8
+    return {
+        **quote,
+        "fixture_bytes": len(data),
+        "plan_bytes": len(plan),
+        "decoded_terminal_bytes": expected.nbytes,
+        "ciphertext_upload_bytes": 4 * (8 + control.ENTRY_TOWERS * tower_bytes),
+        "ciphertext_download_bytes": 2 * (16 + (control.RMS_TOWERS + control.TERMINAL_TOWERS) * tower_bytes),
+        # Admission marker, arm, two hexadecimal pins, challenge; then epoch and confirmation.
+        "admission_upload_bytes": 1 + 2 * 64 + 32 + 32,
+        "admission_download_bytes": (1 + 1 + 2 * 64 + 32) + (1 + 64),
+    }
+
+
+def live(probe, arm):
+    if arm not in ARMS:
+        raise ValueError("invalid generated composed gain arm")
+    data, legacy, expected, schedule = control.fixture()
+    plans, clear = _comparison(data, legacy, expected, schedule)
+    plan = plans[arm]
+    del plans, legacy
+    selected = clear["arms"][arm]
+    schedule["rms"] = selected["rms_schedules"]
+    schedule["rms_with_original_retained_skip"] = [
+        {"live_towers": phase["original_retained_skip_live_towers"]} for phase in schedule["rms"]
+    ]
+    quote = _resource_quote(data, plan, schedule, expected)
+
+    def measure(resources):
+        scratch_fd = os.open(os.environ.get("TMPDIR", "/tmp"), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            scratch = os.fstatvfs(scratch_fd)
+            if scratch.f_frsize * scratch.f_bavail < quote["minimum_scratch_disk_bytes"]:
+                raise ValueError("insufficient temporary disk space for composed gain evaluation keys")
+            started = perf_counter()
+            output = control.run_roles(
+                probe, data, packed_plan=plan, resources=resources, composed_gain_42=arm,
+                rms_scratch_fd=scratch_fd, continuation_evaluator_threads=1, timeout=control.TIMEOUT,
+            )
+        finally:
+            os.close(scratch_fd)
+        return {
+            "scope": "encrypted generated composed RMS and MLP; mixed-token domain uncertified",
+            "arm": arm,
+            "fixture_sha256": FIXTURE_SHA256,
+            "clear_comparison": selected,
+            "schedule": schedule,
+            "rms_target": control.RELATIVE_TARGET,
+            "mlp_target": control.CONTEXT_CKKS_ATOL,
+            "elapsed_seconds": perf_counter() - started,
+            **_terminal_report(output, expected),
+        }
+
+    # A finite numerical failure is a measurement. Failed role, resource, or
+    # retirement gates still prevent publication.
+    return control.supervise_ckks_control(measure, quote, stage_report=control._encode_report)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--openfhe-probe", type=Path)
+    parser.add_argument("--arm", choices=ARMS)
+    args = parser.parse_args()
+    if (args.openfhe_probe is None) != (args.arm is None):
+        parser.error("--openfhe-probe and --arm must be supplied together")
+    if args.openfhe_probe is None:
+        print(json.dumps(comparison()[1], indent=2, allow_nan=False))
+    else:
+        print(live(args.openfhe_probe.resolve(strict=True), args.arm), end="")
+
+
 if __name__ == "__main__":
-    print(json.dumps(comparison()[1], indent=2, allow_nan=False))
+    main()

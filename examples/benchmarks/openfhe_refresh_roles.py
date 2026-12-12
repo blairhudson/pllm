@@ -224,13 +224,14 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
               two_decodes=False, attention_block=None, evaluator_centered=False, unary=False, unary_dense=False, timeout=90,
               composed_attention=False, continuation_quote=None, continuation_evaluator_threads=4,
               resource_report=None, resources=None, post_mlp_42=False, identity_floor_42=False, rms_stage_42=None,
-              rms_scratch_fd=None, deadline=None):
+              rms_scratch_fd=None, deadline=None, composed_gain_42=None):
     """Collect terminal tiles after both role exits; caller owns any supplied scope."""
     if deadline is not None and resources is None:
         raise ValueError("an absolute role deadline requires shared resource supervision")
     if (type(continuation_evaluator_threads) is not int or continuation_evaluator_threads not in (1, 4)
             or (continuation_evaluator_threads != 4 and continuation_quote is None
-                 and not (post_mlp_42 or identity_floor_42 or rms_stage_42 is not None))):
+                 and not (post_mlp_42 or identity_floor_42 or rms_stage_42 is not None
+                          or composed_gain_42 is not None))):
         raise ValueError("one evaluator thread requires the native continuation profile")
     mode = ["--reduced"] if reduced else []
     if projection_rotation is not None:
@@ -285,25 +286,29 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
                 or continuation_evaluator_threads != 1 or reduced or projection_rotation is not None
                 or resident_kv or two_decodes or attention_block is not None or evaluator_centered
                 or unary or unary_dense or composed_attention or continuation_quote is not None
-                or post_mlp_42 or identity_floor_42 or type(rms_scratch_fd) is not int or rms_scratch_fd < 3):
+                or post_mlp_42 or identity_floor_42 or composed_gain_42 is not None
+                or type(rms_scratch_fd) is not int or rms_scratch_fd < 3):
             raise ValueError("generated RMS selector requires isolated Darwin resource-supervised packed roles")
         mode.append(f"--rms-stage-42={arm}:{phase}:{record}")
-    elif rms_scratch_fd is not None:
+    elif rms_scratch_fd is not None and composed_gain_42 is None:
         raise ValueError("generated RMS scratch descriptor requires the generated RMS selector")
     elif identity_floor_42:
         if (sys.platform != "darwin" or resources is None or continuation_evaluator_threads != 1
                 or packed_plan is not None or reduced or projection_rotation is not None or resident_kv
                 or two_decodes or attention_block is not None or evaluator_centered or unary or unary_dense
-                or composed_attention or continuation_quote is not None or post_mlp_42):
+                or composed_attention or continuation_quote is not None or post_mlp_42 or composed_gain_42 is not None):
             raise ValueError("identity floor requires isolated Darwin resource-supervised roles")
         mode.append("--identity-floor-42-v1")
-    elif post_mlp_42:
+    elif post_mlp_42 or composed_gain_42 is not None:
         if (sys.platform != "darwin" or packed_plan is None or resources is None or continuation_evaluator_threads != 1
                 or reduced or projection_rotation is not None or resident_kv or two_decodes
                 or attention_block is not None or evaluator_centered or unary or unary_dense
-                or composed_attention or continuation_quote is not None):
+                or composed_attention or continuation_quote is not None
+                or (composed_gain_42 is not None and (
+                    post_mlp_42 or composed_gain_42 not in ("baseline", "pre", "post")
+                    or type(rms_scratch_fd) is not int or rms_scratch_fd < 3))):
             raise ValueError("post-MLP 42 requires its own Darwin resource-supervised packed plan")
-        mode.append("--post-mlp-42")
+        mode.append("--post-mlp-42" if post_mlp_42 else f"--post-mlp-gain-42={composed_gain_42}")
     elif continuation_quote is not None:
         if (sys.platform != "darwin" or attention_block != (2, 1) or not composed_attention
                 or packed_plan is None or reduced):
@@ -363,7 +368,7 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
             plan.write(packed_plan)
             plan.seek(0)
             evaluator_fds = (plan.fileno(),)
-            if rms_stage_42 is not None:
+            if rms_stage_42 is not None or composed_gain_42 is not None:
                 evaluator_fds += (rms_scratch_fd,)
             mode_start = len(evaluator_cmd) - len(mode)
             evaluator_cmd[mode_start:mode_start] = map(str, evaluator_fds)
