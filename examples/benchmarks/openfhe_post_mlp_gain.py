@@ -5,6 +5,7 @@ import json
 import os
 from fractions import Fraction
 from hashlib import blake2b, sha256
+from math import log2
 from pathlib import Path
 from struct import unpack_from
 from time import perf_counter
@@ -46,7 +47,21 @@ ARMS = {
         "016ede8a8199c66850fab46efeba5a5f4fb1df755a2ec53f3f67e541588b1c08",
     ),
 }
+# CPU-only; these are deliberately separate from the live arm selectors.
+HIGHER_GAIN_PINS = {
+    32: (
+        "ccd8e98e3a35c719c3e1f8f8a066899495819060e9d55c65968969e0b6621500",
+        "fcab28298ba03a7fd5258d3e424646a249b9721e5ed0e4f41d718757f4ae25a8",
+        "359947d5d5b3bca8130290105cac25691a21246b0da7b5a4dbb6cff2fb1a940a",
+    ),
+    64: (
+        "8f47bd02f299b04b7743e9287ef475474d9aac1e16e31ec238e02ca01f680640",
+        "c87d1f935399ebbfef0917a7358eca983e1925beaed3b309bd255dbb5a507e81",
+        "a92a3b3adca41834fba44df5ad4d20fe7ba02f1964309b35b8d1d122a6fd0faa",
+    ),
+}
 AFFINE_RECORD = 22
+SQUARE_RECORD = 5
 BABIES = 8
 TOWER_PATH = [20, 10, 9, 4, 3, 2]
 PAYLOAD_BYTES = {2: 8, 3: 8 * control.SLOTS, 6: 8 * control.SLOTS}
@@ -66,7 +81,17 @@ def _records(data, offset, expected_count):
     return records, offset
 
 
-def _build(records, insert_after):
+def _gain_steps(gain):
+    if type(gain) is not int or gain not in (1, 16, 32, 64):
+        raise ValueError("unsupported composed reduction gain")
+    return gain.bit_length() - 1
+
+
+def _build(records, insert_after, gain):
+    doublings = _gain_steps(gain)
+    valid_insertions = {1: (None,), 16: (SQUARE_RECORD, 21), 32: (SQUARE_RECORD,), 64: (SQUARE_RECORD,)}
+    if insert_after not in valid_insertions[gain]:
+        raise ValueError("invalid composed reduction gain insertion")
     schedule = PackedSchedule(control.SLOTS, control.ENTRY_TOWERS, unary=True)
     mapped = [0]
     for index, record in enumerate(records, 1):
@@ -80,8 +105,8 @@ def _build(records, insert_after):
             result = schedule.add_plain(value, unpack_from("<d", record, 6)[0])
         elif op == 3:
             coefficient = np.frombuffer(record, dtype="<f8", offset=6)
-            if index == AFFINE_RECORD and insert_after is not None:
-                coefficient = coefficient / 16
+            if index == AFFINE_RECORD and doublings:
+                coefficient = coefficient / gain
             result = schedule.multiply_plain(value, coefficient)
         elif op == 4:
             result = schedule.negate(value)
@@ -92,7 +117,7 @@ def _build(records, insert_after):
         else:
             raise ValueError("unexpected composed gain opcode")
         if index == insert_after:
-            for _ in range(4):
+            for _ in range(doublings):
                 result = schedule.add(result, result)
         mapped.append(result)
         if index == 21:
@@ -111,7 +136,8 @@ def _domain(source, records, gain, *, active_rows=control.ROWS):
     epsilon = Fraction(profile.epsilon) * profile.gain**2
     coefficient = 2 / ((high - low) * control.WIDTH)
     offset = (2 * epsilon - high - low) / (high - low)
-    affine, shift = 21 + (4 if gain == 16 else 0), 22 + (4 if gain == 16 else 0)
+    affine = AFFINE_RECORD - 1 + _gain_steps(gain)
+    shift = affine + 1
     active = np.tile(np.arange(control.STRIDE) < active_rows, control.WIDTH)
     for index, opcode, scalar in ((affine, 3, coefficient / gain), (shift, 6, offset)):
         record = records[index]
@@ -152,11 +178,12 @@ def _replay_rms(source, records, gain, active_rows):
     error = np.abs(affine[:, :active_rows] - coordinates)
     if not np.isfinite(affine).all() or error.max() > 2**-30 or np.any(affine[:, active_rows:]):
         raise ValueError("rounded affine replay differs from the exact domain coordinate")
-    return values[-1], energies, error.max(axis=0)
+    return values, energies, error.max(axis=0)
 
 
 def _clear_outputs(source, records, silu, matrices, gain):
-    rms, _, _ = _replay_rms(source, records, gain, control.ROWS)
+    values, _, _ = _replay_rms(source, records, gain, control.ROWS)
+    rms = values[-1]
     rows = rms.reshape(control.WIDTH, control.STRIDE)[:, :control.ROWS].T
     gate, up = (rows @ weights.T for weights in matrices[:2])
     if np.any(np.abs(gate) > 1):  # Serialized gate weights already include 1 / GATE_RANGE.
@@ -174,13 +201,14 @@ def _pin(data, digest, label):
 
 def _check_rms_quote(prefix_peaks, quote, original_retained, count):
     if (prefix_peaks != (57, 77) or quote["operations"] != count or quote["live_towers"] != 193
+            or count > control.PLAN_LIMIT or quote["live_towers"] > control.LIVE_CAP
             or original_retained != 213
             or quote["input_towers"] != TOWER_PATH[:1] or quote["output_towers"] != TOWER_PATH[1]
             or quote["logical_rotations"] != list(control.ROTATIONS)):
         raise ValueError("composed gain operation or last-use quote drift")
 
 
-def _comparison(data, legacy, expected, schedule):
+def _pinned_fixture(data, legacy, schedule):
     _pin(data, FIXTURE_SHA256, "fixture")
     _pin(legacy, ARMS["baseline"][3], "legacy full plan")
     if schedule["tower_path"] != TOWER_PATH or schedule["rms_live_tower_limit"] != 195:
@@ -195,6 +223,11 @@ def _comparison(data, legacy, expected, schedule):
         original.append(records)
     suffix = legacy[offset:]
     _pin(suffix, SUFFIX_SHA256, "SiLU/MLP suffix")
+    return source, original, suffix
+
+
+def _comparison(data, legacy, expected, schedule):
+    source, original, suffix = _pinned_fixture(data, legacy, schedule)
     silu, offset = _records(suffix, 0, 26)
     matrices = _projection_matrices(suffix[offset:])
     held = control.RMS_TOWERS + control.TERMINAL_TOWERS
@@ -205,7 +238,7 @@ def _comparison(data, legacy, expected, schedule):
         count = 114 if insert is None else 118
         gain = 1 if insert is None else 16
         for operand, records in zip(source, original, strict=True):
-            encoded, prefix, prefix_peaks, quote, original_retained = _build(records, insert)
+            encoded, prefix, prefix_peaks, quote, original_retained = _build(records, insert, gain)
             _pin(encoded, rms_digest, f"{arm} RMS")
             if blake2b(prefix, digest_size=32).hexdigest() != prefix_digest:
                 raise ValueError("composed gain prefix graph drift")
@@ -338,11 +371,12 @@ def mixed_comparison():
             lambda a, t, _: control.blocked_chebyshev(a, t, coeff),
             control.REPEATED_CONTROL, 0, control.ENTRY_TOWERS, gamma, active_rows,
         )
-        encoded, reduction_prefix, prefix_peaks, quote, retained = _build(plan.records, ARMS["pre"][0])
+        encoded, reduction_prefix, prefix_peaks, quote, retained = _build(plan.records, ARMS["pre"][0], 16)
         _check_rms_quote(prefix_peaks, quote, retained, 118)
         parts.append(encoded)
         records, _ = _records(encoded, 0, 118)
-        rms, energies, affine_error = _replay_rms(source, records, 16, active_rows)
+        values, energies, affine_error = _replay_rms(source, records, 16, active_rows)
+        rms = values[-1]
         _check_mixed_energy(energies, bounds, oracle_energy)
         phase_energies.append(energies)
         mlp, gate = _packed_mlp_replay(source, rms, silu, tables, active_rows)
@@ -423,6 +457,108 @@ def _resource_quote(data, plan, schedule, expected):
     }
 
 
+def _prefix_headroom(source, records, values, gain):
+    """Bound ideal coefficients using the existing checked 42-bit scale profile."""
+    if not np.all(np.abs(source) <= 1 / 16):
+        raise ValueError("generated higher-gain residual exceeds the 1/16 ceiling")
+    doublings = _gain_steps(gain)
+    reduction = AFFINE_RECORD - 1 + doublings
+    coefficient = np.frombuffer(records[reduction], dtype="<f8", offset=6)
+    reduced_bound = control.WIDTH * gain
+    # Use the same unit-square ceiling and affine coefficient as the native
+    # ideal check, conservatively including half a 42-bit quantum in the affine.
+    arithmetic = RoundedArithmetic(42)
+    checks = (
+        ("pre_rescale_square", control.ENTRY_TOWERS, 2,
+         np.square(values[SQUARE_RECORD - 1]).max(), 1),
+        ("gained_reduction", control.ENTRY_TOWERS - 1, 1,
+         np.abs(values[SQUARE_RECORD:reduction + 1]).max(), reduced_bound),
+        ("pre_rescale_affine", control.ENTRY_TOWERS - 1, 2,
+         np.abs(values[reduction] * arithmetic.encode(coefficient)).max(),
+         reduced_bound * (np.abs(coefficient).max() + 2**-43)),
+    )
+    report = {}
+    for label, towers, degree, actual, bound in checks:
+        # Scales are within 1e-4 of 2**42. The checked rescale relation
+        # implies each dropped prime q > 2**41; omit the two unchecked
+        # base limbs. Charge a full 2**17 ring factor and one rounding bit.
+        modulus_floor_bits = 41 * (towers - 2)
+        margin = modulus_floor_bits - 1 - (log2(bound) + degree * 43 + 17 + 1)
+        if not 0 <= actual <= bound or margin <= 0:
+            raise ValueError(f"generated higher-gain {label} ideal slot headroom exhausted")
+        report[label] = {
+            "actual_slot_max_abs": float(actual), "conservative_slot_bound": float(bound),
+            "towers": towers, "scale_degree": degree, "modulus_floor_bits": modulus_floor_bits,
+            "conservative_coefficient_margin_bits": margin,
+        }
+    return report
+
+
+def higher_gain_comparison():
+    """Compare the pinned 32× and 64× pre-rotation plans on CPU only."""
+    data, legacy, expected, schedule = control.fixture()
+    source, original, suffix = _pinned_fixture(data, legacy, schedule)
+    silu, offset = _records(suffix, 0, 26)
+    tables = np.frombuffer(suffix, dtype="<f8", offset=offset).reshape(3, control.WIDTH, control.WIDTH)
+    baseline_quote = _resource_quote(data, legacy, schedule, expected)
+    plans, results = {}, {}
+    for gain, (prefix_digest, rms_digest, plan_digest) in HIGHER_GAIN_PINS.items():
+        doublings = _gain_steps(gain)
+        count = 114 + doublings
+        parts, phases, outputs, headroom = [], [], [], []
+        for operand, records in zip(source, original, strict=True):
+            encoded, prefix, prefix_peaks, quote, retained = _build(records, SQUARE_RECORD, gain)
+            _pin(prefix, prefix_digest, f"{gain}x prefix")
+            _pin(encoded, rms_digest, f"{gain}x RMS")
+            _check_rms_quote(prefix_peaks, quote, retained, count)
+            parts.append(encoded)
+            phases.append(dict(quote, original_retained_skip_live_towers=retained))
+            decoded, _ = _records(encoded, 0, count)
+            values, _, _ = _replay_rms(operand, decoded, gain, control.ROWS)
+            headroom.append(_prefix_headroom(operand, decoded, values, gain))
+            mlp, _ = _packed_mlp_replay(operand, values[-1], silu, tables, control.ROWS)
+            outputs.append(np.stack((values[-1], mlp)))
+        plan = b"".join(parts) + suffix
+        _pin(plan, plan_digest, f"{gain}x full plan")
+        outputs = np.asarray(outputs, dtype="<f8")
+        if np.any(outputs.reshape(2, 2, control.WIDTH, control.STRIDE)[..., control.ROWS:]):
+            raise ValueError("higher composed gain changed terminal padding")
+        metrics = _terminal_report(outputs.tobytes(), expected)
+        if not metrics["numeric_pass"]:
+            raise ValueError("higher composed gain clear terminal bounds exceeded")
+        quote = _resource_quote(data, plan, {
+            **schedule, "rms": phases,
+            "rms_with_original_retained_skip": [{"live_towers": p["original_retained_skip_live_towers"]} for p in phases],
+        }, expected)
+        added_bytes = len(plan) - len(legacy)
+        peak_delta = quote["estimated_peak_bytes"] - baseline_quote["estimated_peak_bytes"]
+        # Six-byte self-adds, four plan copies, then the existing 25% margin.
+        if (added_bytes != len(source) * 6 * doublings
+                or peak_delta != 5 * added_bytes
+                or quote["peak_evaluation_live_towers_including_held_results"] != 205):
+            raise ValueError("higher composed gain byte or peak quote drift")
+        results[gain] = {
+            "reduction_gain": gain, "inserted_self_adds": doublings,
+            "prefix_operations": unpack_from("<H", prefix)[0], "prefix_sha256": prefix_digest,
+            "rms_plan_sha256": rms_digest, "full_plan_sha256": plan_digest,
+            "full_plan_blake2b256": blake2b(plan, digest_size=32).hexdigest(),
+            "rms_schedules": phases, "ideal_headroom_per_phase": headroom,
+            "extra_plan_bytes_vs_baseline": added_bytes, "extra_estimated_peak_bytes_vs_baseline": peak_delta,
+            "resource_quote": quote,
+            **metrics,
+        }
+        plans[gain] = plan
+    return plans, {
+        "scope": "generated 4/4 CPU clear 42-bit packed replay and ideal coefficient bounds; no CKKS noise or native admission",
+        "fixture_sha256": FIXTURE_SHA256, "operand_blake2b256": OPERANDS, "silu_mlp_suffix_sha256": SUFFIX_SHA256,
+        "tower_path": TOWER_PATH, "rotation_keys": control.ROTATIONS, "relinearization_keys": 1,
+        "packed_operation_limit": control.PLAN_LIMIT, "rms_live_tower_cap": control.LIVE_CAP,
+        "held_reply_live_tower_cap": control.LIVE_CAP + control.RMS_TOWERS + control.TERMINAL_TOWERS,
+        "rms_target": control.RELATIVE_TARGET, "mlp_target": control.CONTEXT_CKKS_ATOL,
+        "estimated_peak_bytes_baseline": baseline_quote["estimated_peak_bytes"], "arms": results,
+    }
+
+
 def live(probe, arm):
     if arm not in ARMS:
         raise ValueError("invalid generated composed gain arm")
@@ -471,14 +607,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--openfhe-probe", type=Path)
     parser.add_argument("--arm", choices=ARMS)
-    parser.add_argument("--mixed-clear", action="store_true", help="run the generated 4/1/1 CPU-only comparison")
+    clear = parser.add_mutually_exclusive_group()
+    clear.add_argument("--mixed-clear", action="store_true", help="run the generated 4/1/1 CPU-only comparison")
+    clear.add_argument("--higher-gain-clear", action="store_true", help="run the 32x/64x generated 4/4 CPU-only comparison")
     args = parser.parse_args()
     if (args.openfhe_probe is None) != (args.arm is None):
         parser.error("--openfhe-probe and --arm must be supplied together")
-    if args.mixed_clear:
+    if args.mixed_clear or args.higher_gain_clear:
         if args.openfhe_probe is not None:
-            parser.error("--mixed-clear is CPU-only")
-        print(json.dumps(mixed_comparison(), indent=2, allow_nan=False))
+            parser.error(f"{'--mixed-clear' if args.mixed_clear else '--higher-gain-clear'} is CPU-only")
+        report = mixed_comparison() if args.mixed_clear else higher_gain_comparison()[1]
+        print(json.dumps(report, indent=2, allow_nan=False))
     elif args.openfhe_probe is None:
         print(json.dumps(comparison()[1], indent=2, allow_nan=False))
     else:

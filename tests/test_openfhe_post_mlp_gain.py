@@ -3,6 +3,7 @@ import os
 import sys
 from fractions import Fraction
 from hashlib import blake2b, sha256
+from struct import unpack_from
 from subprocess import PIPE, Popen, run
 from tempfile import TemporaryFile
 from types import SimpleNamespace
@@ -43,6 +44,107 @@ def test_composed_gain_clear_parity_with_unchanged_legacy():
         assert np.max(result["rms_relative_l2_per_row"]) < 2e-8
         assert max(result["mlp_max_abs_error_per_phase"]) < 7e-8
     assert len(set(plans.values())) == 3
+
+
+def test_higher_gain_clear_parity_headroom_and_resource_quote():
+    plans, report = gain.higher_gain_comparison()
+    assert report["fixture_sha256"] == gain.FIXTURE_SHA256
+    assert report["operand_blake2b256"] == gain.OPERANDS
+    assert report["silu_mlp_suffix_sha256"] == gain.SUFFIX_SHA256
+    assert report["tower_path"] == [20, 10, 9, 4, 3, 2]
+    assert report["rotation_keys"] == (32, 64, 256, 512, 2048)
+    assert report["relinearization_keys"] == 1
+    assert report["packed_operation_limit"] == 128
+    assert (report["rms_live_tower_cap"], report["held_reply_live_tower_cap"]) == (195, 207)
+    _, legacy, _, _ = control.fixture()
+    original, original_end = gain._records(legacy, 0, 114)
+    _, suffix_offset = gain._records(legacy, original_end, 114)
+    _, pre = gain.comparison()
+    pre_bytes = pre["arms"]["pre"]["rms_schedules"][0]["plan_bytes"] * 2 + len(legacy[suffix_offset:])
+    for boost, added, count, digest, peak in (
+        (32, 5, 119, "d2b2a7d768aff84ce3dfec2ed036f36fb119da527051a13d39a78a0f3d1b3524", 5_293_126_550),
+        (64, 6, 120, "bd5a8c52ec3e4b250dc003378b24169ed0c54caeff6dd43f494628f5eabce4cc", 5_293_126_610),
+    ):
+        plan, row = plans[boost], report["arms"][boost]
+        records, end = gain._records(plan, 0, count)
+        phase_two, end = gain._records(plan, end, count)
+        assert phase_two == records
+        assert plan[end:] == legacy[suffix_offset:]
+        assert row["full_plan_sha256"] == sha256(plan).hexdigest()
+        assert row["full_plan_blake2b256"] == blake2b(plan, digest_size=32).hexdigest() == digest
+        assert row["inserted_self_adds"] == added
+        assert row["prefix_operations"] == 21 + added
+        assert records[:5] == original[:5]
+        assert [unpack_from("<HHH", record) for record in records[5:5 + added]] == [
+            (0, step, step) for step in range(5, 5 + added)
+        ]
+        # Every old opcode is preserved. The affine coefficient absorbs the
+        # reciprocal; epsilon, gamma and the original scaled skip stay fixed.
+        for index, (before, after) in enumerate(zip(original, records[:5] + records[5 + added:], strict=True), 1):
+            op, left, rhs = unpack_from("<HHH", before)
+            assert unpack_from("<HHH", after) == (
+                op, left + (added if left >= 5 else 0), rhs + (added if op in (0, 1) and rhs >= 5 else 0),
+            )
+            if index == 22:
+                np.testing.assert_array_equal(
+                    np.frombuffer(after, dtype="<f8", offset=6) * boost, np.frombuffer(before, dtype="<f8", offset=6),
+                )
+            else:
+                assert after[6:] == before[6:]
+        assert row["checked_terminal_slots"] == 16_384 and row["numeric_pass"]
+        assert np.max(row["rms_relative_l2_per_row"]) < 2e-8
+        assert max(row["mlp_max_abs_error_per_phase"]) < 7e-8
+        assert row["max_abs_error_padding_by_phase_and_terminal"] == [[0, 0], [0, 0]]
+        for schedule, headroom in zip(row["rms_schedules"], row["ideal_headroom_per_phase"], strict=True):
+            assert (schedule["operations"], schedule["live_towers"]) == (count, 193)
+            assert schedule["plan_bytes"] == 983_838 + 6 * added
+            assert headroom["pre_rescale_square"]["conservative_slot_bound"] == 1
+            assert headroom["gained_reduction"]["conservative_slot_bound"] == 128 * boost
+            assert headroom["pre_rescale_affine"]["conservative_slot_bound"] == pytest.approx(256 / 19)
+            for stage in headroom.values():
+                assert 0 < stage["actual_slot_max_abs"] < stage["conservative_slot_bound"]
+                assert stage["conservative_coefficient_margin_bits"] > 588
+        quote = row["resource_quote"]
+        assert quote["plan_bytes"] == len(plan) == 2_655_970 + 12 * added
+        assert len(plan) - pre_bytes == 12 * (added - 4)
+        assert quote["estimated_peak_bytes"] == peak
+        assert quote["peak_evaluation_live_towers_including_held_results"] == 205
+        assert quote["ciphertext_upload_bytes"] == (160 << 20) + 32
+        assert quote["ciphertext_download_bytes"] == (48 << 20) + 32
+    assert report["arms"][32]["rms_relative_l2_per_row"] == report["arms"][64]["rms_relative_l2_per_row"]
+    assert report["arms"][32]["mlp_max_abs_error_per_phase"] == report["arms"][64]["mlp_max_abs_error_per_phase"]
+
+
+@pytest.mark.parametrize("boost", [0, 2, 31, 65, 128, 32.0, True])
+def test_composed_gain_refuses_out_of_profile_gain(boost):
+    with pytest.raises(ValueError, match="unsupported composed reduction gain"):
+        gain._build([], gain.SQUARE_RECORD, boost)
+
+
+def test_higher_gain_refuses_post_rotation_and_live_selection():
+    with pytest.raises(ValueError, match="invalid composed reduction gain insertion"):
+        gain._build([], 21, 32)
+    with pytest.raises(ValueError, match="invalid generated composed gain arm"):
+        gain.live("unused", "pre32")
+
+
+def test_higher_gain_refuses_ideal_slot_bound_violation():
+    source = np.zeros(control.SLOTS)
+    _, plan, _, _ = control.fixture()
+    records, _ = gain._records(plan, 0, 114)
+    encoded, *_ = gain._build(records, gain.SQUARE_RECORD, 32)
+    records, _ = gain._records(encoded, 0, 119)
+    values = gain.replay(SimpleNamespace(records=records), source)
+    values[10][0] = 4097
+    with pytest.raises(ValueError, match="gained_reduction ideal slot headroom exhausted"):
+        gain._prefix_headroom(source, records, values, 32)
+
+
+def test_higher_gain_refuses_unpinned_plan(monkeypatch):
+    prefix, rms, plan = gain.HIGHER_GAIN_PINS[32]
+    monkeypatch.setitem(gain.HIGHER_GAIN_PINS, 32, (prefix, rms, "0" + plan[1:]))
+    with pytest.raises(ValueError, match="32x full plan digest drift"):
+        gain.higher_gain_comparison()
 
 
 def test_mixed_generated_packed_replay_checks_all_rows_and_slots():
@@ -153,8 +255,8 @@ def test_mixed_generated_refuses_decode_terminal_contradictions(monkeypatch, ter
 def test_mixed_generated_refuses_packed_plan_drift(monkeypatch):
     build = gain._build
 
-    def flip_inactive_gamma_sign(records, insert):
-        encoded, *quotes = build(records, insert)
+    def flip_inactive_gamma_sign(records, insert, boost):
+        encoded, *quotes = build(records, insert, boost)
         # Signed zero is numerically equivalent, but different packed plan bytes.
         assert encoded[-1] == 0
         return encoded[:-1] + b"\x80", *quotes
@@ -167,7 +269,7 @@ def test_mixed_generated_refuses_packed_plan_drift(monkeypatch):
 def test_mixed_generated_decode_refuses_prefill_mask():
     _, legacy, _, _ = control.fixture()
     records, _ = gain._records(legacy, 0, 114)
-    prefill, *_ = gain._build(records, gain.ARMS["pre"][0])
+    prefill, *_ = gain._build(records, gain.ARMS["pre"][0], 16)
     records, _ = gain._records(prefill, 0, 118)
     decode = control._pack(gain._mixed_rows()[1])
     with pytest.raises(ValueError, match="affine coefficient or epsilon offset drift"):
@@ -189,8 +291,8 @@ def test_composed_gain_refuses_legacy_drift(index, message):
 def test_composed_gain_refuses_candidate_drift(monkeypatch):
     build = gain._build
 
-    def shifted_insert(records, insert):
-        return build(records, 7 if insert == 5 else insert)
+    def shifted_insert(records, insert, boost):
+        return build(records, 21 if insert == 5 else insert, boost)
 
     monkeypatch.setattr(gain, "_build", shifted_insert)
     with pytest.raises(ValueError, match="pre RMS digest drift"):
