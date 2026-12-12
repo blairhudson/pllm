@@ -509,6 +509,46 @@ immutability across verification and use, or authenticate reads. Prepay that
 work separately; cached size/digest cannot satisfy this check. The floor
 above excludes this cost and already exceeds the allowance.
 
+### Generated observed-byte discriminator
+
+`compact_publisher_authenticated_read.rs` adds a macOS Rust test seam for
+one generated tensor that fits one 128 KiB slab. It moves the collector's
+actual raw and encoded byte files once, under the original source plan,
+controller, directory and collection reservation. It binds the pair to
+source, composition, session, role, epoch, ordinal, key and shape. The
+generated control supplies role and epoch; these do not come from runtime
+dispatch. The collection reservation is the fixture sponsor; this does not
+implement the final `SourceBackingSponsor` transfer.
+
+Before I/O, the original ledger prepays the fixture work and the same
+root covers the lexical scratch. The read checks each descriptor's
+identity and exact extent before and after its one positional attempt.
+In the same allocation it checks the raw digest, hashes exact Q18
+conversion, then reads and checks the physical encoded bytes against the
+conversion and manifest. Reuse consumes the receipt, rereads the encoded
+slab and verifies its digest before passing those exact scratch bytes to
+the borrower. Failure, cancellation and unwind leave no reusable receipt.
+
+This authenticates observed bytes only. A stable inode and matching
+extent do not exclude concurrent writes; there is no atomic write
+exclusion through final EOF. The generated borrower does not implement a
+complete EOF census, tied-head runtime dispatch, or a file-to-coefficient
+owner transfer. Those obligations and the full scanner/constructor,
+read-control and retirement quotes remain open before trained admission.
+
+The joint physical-read sensitivity in `--qwen-4-plus-2-ledger` replaces
+only the prior raw verification fixture debit. After the issue and extra
+EOF SHA views it leaves **163,083,528,449** units for **16,010,369,536**
+physical bytes, including raw reads, independent encoded EOF and both
+tied-head uses. More than 10 whole units/byte cannot fit even before open
+costs. At a target of 8 all-in amortized units/byte, **35,000,572,161**
+units remain for other open terms. The target must cover attempts and
+observations, SHA/comparison, loans and scratch; it is not a qualified
+tariff. The 64 MiB accounting includes the **968,640-byte** digest table
+inside the **1,584,064-byte** conservative payload union. Concurrent
+scratch, retiring owners and their control overhead are incremental.
+The **5,928,393,216-byte** raw/encoded disk extent per owner is separate.
+
 ## Shared boundaries and validation
 
 - `crates/pllm-core/src/streamed_matrix.rs` already has generic private

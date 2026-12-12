@@ -296,6 +296,30 @@ impl<M> PublicFileStorage<File, M> {
         })
     }
 
+    /// Observe the same owned descriptor used by the authorized reader.
+    /// This is a snapshot of extent and identity, not write exclusion.
+    #[cfg(all(unix, feature = "insecure-test-support"))]
+    #[doc(hidden)]
+    pub fn observe_authorized_for_tests<E>(
+        &self, authorize: &mut impl FnMut(IoAttempt) -> Result<(), E>,
+    ) -> Result<FileObservation, FacadeError<E>> {
+        use std::os::fd::AsFd;
+        authorize(IoAttempt::Observe).map_err(FacadeError::Authorization)?;
+        observe_once(self.file.file.as_fd()).map_err(FacadeError::Observe)
+    }
+
+    /// Inject an overwrite or trailing bytes without changing the sealed metadata.
+    /// Keep the descriptor private and require exclusive test mutation.
+    #[cfg(all(unix, feature = "insecure-test-support"))]
+    #[doc(hidden)]
+    pub fn overwrite_snapshot_for_tests(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        if bytes.is_empty() || bytes.len() > 8 || offset > self.size {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.file.file.write_all_at(bytes, offset)
+    }
+
     /// Deliberately invalidate this anonymous snapshot for EOF regressions.
     /// Cached size/digest remain sealed; no file, path or descriptor escapes.
     /// Requires exclusive per-test ownership of snapshot mutation.
