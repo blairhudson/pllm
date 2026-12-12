@@ -408,15 +408,26 @@ signed-convolution/CRT/rounding oracle after both roles finish. Header
 faults cover plan, mode, BFV profile, key epoch, request, address/order,
 role, stage, shape and noncanonical limbs. A second-role failure vetoes
 joint publication even after the first role has finished its local work.
-Three exact generated word pairs also pin the Rust handoff regression,
-which remains unrun. The seven earlier Rust label tests are recorded in
-`1e33074c`. These synthetic mode labels do not establish BFV mode parity;
-the linked BFV result above remains a separate single-process test.
+Three exact generated word pairs also pin the Rust handoff regression.
+The synthetic mode labels do not establish BFV mode parity; the linked
+BFV result above remains a separate single-process test.
 
 `python -m pytest -q tests/test_bumblebee_private_return.py` passed **20**.
 Together with `tests/test_bumblebee_blinded_phase.py` and
 `tests/test_bumblebee_packed_parity.py`, excluding
 `live_generated_packed_parity`, the suite passed **53**, with **1 deselected**.
+
+One generated native handoff test passed at `70f86bf7` on Rust 1.85.1:
+
+```sh
+RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build_dir" \
+  cargo test --locked -j 1 -p pllm-garble --lib \
+  shared_coefficient_carry::tests::generated_role_local_crt_divmod_handoff \
+  -- --exact --test-threads=1
+```
+
+The test took 0.07 s (47.97 s with compilation), swap stayed flat, and
+owned processes retired before cleanup.
 
 Next seam: bind these role-local words and selected addresses to native
 carry material and live peer frames. This requires independent issuer
@@ -479,11 +490,9 @@ stayed flat, and build/test processes retired before the disposable Cargo
 directory was cleaned. This qualifies generated native carry labels with
 in-process role material.
 
-Next integration seam: replace the joint `check_selected` oracle's
-clear carry in a separate generated arm with role-local CRT/divmod after
-each blinded polynomial opening. Bind selected coefficient order and BFV
-context to authenticated peer frames and issuer material before staging
-the carry. Current role material is a move-only in-memory handoff; no
+Bind selected coefficient order and BFV context to authenticated peer
+frames and issuer material before staging the carry. Current role
+material is a move-only in-memory handoff; no
 authenticated material codec, independent issuer custody, cross-process
 transport or cross-issuance inventory guarantee is established. The
 second-phase receiver header does not attest successful evaluation;
