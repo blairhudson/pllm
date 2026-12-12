@@ -3,11 +3,17 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 
 namespace pllm::openfhe {
 namespace {
@@ -155,14 +161,60 @@ uint64_t record_size(const Shape& shape) {
     return uint64_t{16} * shape.digits * shape.basis->GetRingDimension() * shape.basis->GetParams().size();
 }
 
+using ScratchFile = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
+
+struct ScratchErrors {
+    const char* create;
+    const char* unlink;
+    const char* secure;
+    const char* open;
+};
+
+ScratchFile open_unlinked_scratch(std::string path, ScratchErrors errors = {
+    "cannot create private OpenFHE scratch", "cannot unlink private OpenFHE scratch",
+    "cannot secure private OpenFHE scratch", "cannot open private OpenFHE scratch"}) {
+#ifdef __linux__
+    const auto fd = mkostemp(path.data(), O_CLOEXEC);
+#else
+    // The isolated evaluator does not spawn or exec.
+    const auto fd = mkstemp(path.data());
+#endif
+    check(fd >= 0, errors.create);
+    if (unlink(path.c_str()) != 0) {
+        ::close(fd);
+        throw std::runtime_error(errors.unlink);
+    }
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1
+#ifdef __APPLE__
+        || fcntl(fd, F_NOCACHE, 1) == -1
+#endif
+    ) {
+        ::close(fd);
+        throw std::runtime_error(errors.secure);
+    }
+    ScratchFile file(fdopen(fd, "w+b"), &std::fclose);
+    if (!file) {
+        ::close(fd);
+        throw std::runtime_error(errors.open);
+    }
+    return file;
+}
+
+void require_epoch(const std::string& epoch, const char* message) {
+    check(epoch.size() == 32 && epoch.find_first_not_of("0123456789abcdef") == std::string::npos, message);
+}
+
 class RecordHash {
 public:
-    RecordHash(uint32_t id, const std::string& epoch, const Shape& shape) {
-        check(epoch.size() == 32 && epoch.find_first_not_of("0123456789abcdef") == std::string::npos,
-              "invalid evaluation key epoch");
-        check(blake2b_init(&state_, KeySpool::Digest{}.size()) == 0, "evaluation key digest init failed");
-        constexpr char domain[] = "pllm/openfhe/local-key-spool/v1";
-        update(domain, sizeof(domain));
+    template <size_t N>
+    explicit RecordHash(const char (&domain)[N]) {
+        check(blake2b_init(&state_, RecordDigest{}.size()) == 0, "record digest init failed");
+        update(domain, N);
+    }
+
+    RecordHash(uint32_t id, const std::string& epoch, const Shape& shape)
+        : RecordHash("pllm/openfhe/local-key-spool/v1") {
+        require_epoch(epoch, "invalid evaluation key epoch");
         update(epoch.data(), epoch.size());
         for (auto value : {uint64_t{id}, uint64_t{shape.digits}, uint64_t{shape.basis->GetRingDimension()},
                            record_size(shape)}) {
@@ -171,12 +223,9 @@ public:
         bind_basis(*shape.basis);
     }
 
-    RecordHash(uint32_t phase, const std::string& epoch, const Params& basis, uint64_t size) {
-        check(epoch.size() == 32 && epoch.find_first_not_of("0123456789abcdef") == std::string::npos,
-              "invalid ciphertext frame epoch");
-        check(blake2b_init(&state_, RecordDigest{}.size()) == 0, "ciphertext digest init failed");
-        constexpr char domain[] = "pllm/openfhe/local-post-mlp-residual/v1";
-        update(domain, sizeof(domain));
+    RecordHash(uint32_t phase, const std::string& epoch, const Params& basis, uint64_t size)
+        : RecordHash("pllm/openfhe/local-post-mlp-residual/v1") {
+        require_epoch(epoch, "invalid ciphertext frame epoch");
         update(epoch.data(), epoch.size());
         for (auto value : {uint64_t{phase}, uint64_t{basis.GetRingDimension()}, size}) {
             word(value);
@@ -194,7 +243,6 @@ public:
         return digest;
     }
 
-private:
     void bind_basis(const Params& basis) {
         for (const auto& limb : basis.GetParams()) {
             word(limb->GetModulus().ConvertToInt());
@@ -206,12 +254,17 @@ private:
         const auto bytes = little_endian(value);
         update(bytes.data(), bytes.size());
     }
+
+private:
     blake2b_state state_{};
 };
 
-class KeyWriteBuffer : public std::streambuf {
+class HashWriteBuffer : public std::streambuf {
 public:
-    KeyWriteBuffer(std::ostream& out, RecordHash& hash) : out_(out), hash_(hash) {}
+    HashWriteBuffer(std::ostream& out, RecordHash& hash)
+        : out_(&out), hash_(hash), cap_(std::numeric_limits<uint64_t>::max()) {}
+    HashWriteBuffer(std::FILE* file, RecordHash& hash, uint64_t cap)
+        : file_(file), hash_(hash), cap_(cap) {}
     uint64_t written() const { return written_; }
 
 private:
@@ -224,25 +277,40 @@ private:
     }
 
     std::streamsize xsputn(const char* bytes, std::streamsize count) override {
-        if (!out_.write(bytes, count)) {
+        if (count <= 0 || static_cast<uint64_t>(count) > cap_ - written_) {
+            return 0;
+        }
+        if (file_ ? std::fwrite(bytes, 1, count, file_) != static_cast<size_t>(count)
+                  : !out_->write(bytes, count)) {
             return 0;
         }
         hash_.update(bytes, count);
         written_ += count;
         return count;
     }
-    std::ostream& out_;
+    std::ostream* out_ = nullptr;
+    std::FILE* file_ = nullptr;
     RecordHash& hash_;
+    uint64_t cap_;
     uint64_t written_ = 0;
 };
 
-class KeyReadBuffer : public std::streambuf {
+class HashFileReadBuffer : public std::streambuf {
 public:
-    KeyReadBuffer(std::FILE* file, RecordHash& hash, uint64_t size) : file_(file), hash_(hash), remaining_(size) {}
+    HashFileReadBuffer(std::FILE* file, RecordHash& hash, uint64_t size)
+        : file_(file), hash_(hash), remaining_(size) {}
     uint64_t remaining() const { return remaining_; }
 
 private:
+    int_type uflow() override {
+        char byte;
+        return xsgetn(&byte, 1) == 1 ? traits_type::to_int_type(byte) : traits_type::eof();
+    }
+
     std::streamsize xsgetn(char* bytes, std::streamsize count) override {
+        if (count <= 0 || remaining_ == 0) {
+            return 0;
+        }
         const auto got = std::fread(bytes, 1, std::min<uint64_t>(count, remaining_), file_);
         hash_.update(bytes, got);
         remaining_ -= got;
@@ -301,7 +369,7 @@ RecordDigest write_bound_ciphertext_frame(
     const std::function<void(std::ostream&)>& encode) {
     const auto size = 8 + uint64_t{16} * basis.GetRingDimension() * basis.GetParams().size();
     RecordHash hash(phase, epoch, basis, size);
-    KeyWriteBuffer buffer(wire, hash);
+    HashWriteBuffer buffer(wire, hash);
     std::ostream frame(&buffer);
     encode(frame);
     check(frame.good() && wire.good() && buffer.written() == size, "ciphertext frame length differs");
@@ -314,7 +382,7 @@ void KeySpool::write(std::ostream& out, const Key& key, uint32_t id, const std::
     const auto identity = little_endian(id);
     out.write(reinterpret_cast<const char*>(identity.data()), identity.size());
     out.write(epoch.data(), epoch.size());
-    KeyWriteBuffer buffer(out, hash);
+    HashWriteBuffer buffer(out, hash);
     std::ostream record(&buffer);
     write_eval_key(record, key);
     const auto digest = hash.finish();
@@ -331,26 +399,9 @@ KeySpool::KeySpool(std::istream& in, Context context, const std::vector<uint32_t
     order.push_back(0);
     check(order.size() <= 9, "too many spool evaluation keys");
     const auto* temp = std::getenv("TMPDIR");
-    std::string path = std::string(temp ? temp : "/tmp") + "/pllm-openfhe-keys.XXXXXX";
-    const auto fd = mkstemp(path.data());
-    check(fd >= 0, "cannot create private evaluation key spool");
-    if (unlink(path.c_str()) != 0) {
-        ::close(fd);
-        throw std::runtime_error("cannot unlink private evaluation key spool");
-    }
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1
-#ifdef __APPLE__
-        || fcntl(fd, F_NOCACHE, 1) == -1
-#endif
-    ) {
-        ::close(fd);
-        throw std::runtime_error("cannot secure evaluation key spool");
-    }
-    file_.reset(fdopen(fd, "w+b"));
-    if (!file_) {
-        ::close(fd);
-        throw std::runtime_error("cannot open evaluation key spool");
-    }
+    file_ = open_unlinked_scratch(std::string(temp ? temp : "/tmp") + "/pllm-openfhe-keys.XXXXXX", {
+        "cannot create private evaluation key spool", "cannot unlink private evaluation key spool",
+        "cannot secure evaluation key spool", "cannot open evaluation key spool"});
     Block block;
     for (const auto id : order) {
         const auto identity = little_endian(id);
@@ -384,6 +435,7 @@ KeySpool::KeySpool(std::istream& in, Context context, const std::vector<uint32_t
         records_.emplace(id, Record{offset, digest});
         check(std::fflush(file_.get()) == 0, "evaluation key spool flush failed");
 #ifdef __linux__
+        const auto fd = fileno(file_.get());
         check(fdatasync(fd) == 0 && posix_fadvise(fd, offset, record_bytes_, POSIX_FADV_DONTNEED) == 0,
               "evaluation key spool cache release failed");
 #endif
@@ -395,7 +447,7 @@ KeySpool::Key KeySpool::load(uint32_t id) {
     check(file_ && fseeko(file_.get(), static_cast<off_t>(record.offset), SEEK_SET) == 0,
           "evaluation key spool seek failed");
     RecordHash hash(id, epoch_, key_shape(context_));
-    KeyReadBuffer buffer(file_.get(), hash, record_bytes_);
+    HashFileReadBuffer buffer(file_.get(), hash, record_bytes_);
     std::istream input(&buffer);
     auto key = read_eval_key_record(input, context_, epoch_);
     check(buffer.remaining() == 0 && hash.finish() == record.digest, "evaluation key reload digest mismatch");
@@ -414,6 +466,506 @@ KeySpool::Key KeySpool::load(uint32_t id) {
 void KeySpool::close() {
     if (file_) {
         check(std::fclose(file_.release()) == 0, "evaluation key spool close failed");
+    }
+}
+
+namespace {
+
+// A scratch record has no in-file header or trusted digest. Offsets and
+// lengths are assigned by the evaluator before accepting any payload.
+struct ScratchRecord {
+    uint64_t offset;
+    uint64_t length;
+
+    void check_range(std::FILE* file, uint64_t cap) const {
+        check(cap <= static_cast<uint64_t>(std::numeric_limits<off_t>::max()) &&
+                  offset <= cap && length <= cap - offset &&
+                  ftello(file) == static_cast<off_t>(offset) && !std::ferror(file),
+              "invalid private scratch record range or position");
+    }
+
+    template <class Encode>
+    RecordDigest append(std::FILE* file, uint64_t cap, RecordHash hash, Encode encode) const {
+        check_range(file, cap);
+        HashWriteBuffer buffer(file, hash, length);
+        std::ostream bytes(&buffer);
+        encode(bytes);
+        check(bytes.good() && buffer.written() == length && std::fflush(file) == 0 && !std::ferror(file) &&
+                  ftello(file) == static_cast<off_t>(offset + length),
+              "private scratch record write or length failed");
+#ifdef __linux__
+        const auto fd = fileno(file);
+        check(fdatasync(fd) == 0 && posix_fadvise(fd, offset, length, POSIX_FADV_DONTNEED) == 0,
+              "private scratch cache release failed");
+#endif
+        return hash.finish();
+    }
+
+    template <class Read>
+    void replay(std::FILE* file, uint64_t cap, RecordHash hash, const RecordDigest& expected, Read read) const {
+        check_range(file, cap);
+        HashFileReadBuffer buffer(file, hash, length);
+        std::istream bytes(&buffer);
+        read(bytes);
+        check(bytes.good() && buffer.remaining() == 0 && !std::ferror(file) &&
+                  ftello(file) == static_cast<off_t>(offset + length),
+              "private scratch record read or length failed");
+        check(hash.finish() == expected, "private scratch record digest mismatch");
+    }
+};
+
+void require_scratch_end(std::FILE* file, uint64_t cap) {
+    check(ftello(file) == static_cast<off_t>(cap) && !std::ferror(file) &&
+              std::fgetc(file) == EOF && std::feof(file) && !std::ferror(file),
+          "private scratch did not end cleanly at the expected offset");
+}
+
+using Custody = Q54CiphertextCustody;
+constexpr uint32_t q54_ring = 131072;
+constexpr uint32_t q54_slots = 4096;
+
+enum class CustodyRole : uint64_t { Residual = 1, Key = 2, Value = 3 };
+
+void check_coordinates(const Q54CustodyBinding& binding, Custody::Kind kind) {
+    require_epoch(binding.epoch, "invalid Q54 custody epoch");
+    const bool pair = kind == Custody::Kind::Kv;
+    check((pair || kind == Custody::Kind::Residual) && binding.phase < (pair ? 2U : 3U) &&
+              binding.group == 0 && binding.active_rows == (binding.phase == 0 ? 4U : 1U) &&
+              binding.source_prefix == 4 + binding.phase &&
+              binding.target_prefix == binding.source_prefix + (pair ? 1U : 0U),
+          "invalid Q54 custody coordinates");
+}
+
+uint64_t scale_word(double scale) {
+    static_assert(sizeof(double) == sizeof(uint64_t) && std::numeric_limits<double>::is_iec559);
+    uint64_t word;
+    std::memcpy(&word, &scale, sizeof(word));
+    return word;
+}
+
+struct CustodyRecord {
+    CustodyRole role;
+    std::shared_ptr<Params> basis;
+    uint32_t level;
+    double scale;
+    ScratchRecord scratch;
+
+    RecordHash hash(const Q54CustodyBinding& binding) const {
+        RecordHash hash("pllm/openfhe/q54-local-ciphertext-custody/v1");
+        hash.update(binding.plan.data(), binding.plan.size());
+        hash.update(binding.epoch.data(), binding.epoch.size());
+        for (auto word : {static_cast<uint64_t>(role), uint64_t{binding.phase}, uint64_t{binding.active_rows},
+                          uint64_t{binding.group}, uint64_t{binding.source_prefix}, uint64_t{binding.target_prefix},
+                          uint64_t{basis->GetRingDimension()}, uint64_t{basis->GetParams().size()},
+                          uint64_t{level}, uint64_t{q54_slots}, scale_word(scale), scratch.offset, scratch.length}) {
+            hash.word(word);
+        }
+        hash.bind_basis(*basis);
+        return hash;
+    }
+
+    void check_ciphertext(const Custody::Context& context, const std::string& epoch,
+                          const Custody::Ciphertext& ciphertext) const {
+        check(ciphertext && ciphertext.use_count() == 1, "Q54 custody requires a sole ciphertext owner");
+        check(ciphertext->GetCryptoContext() == context && ciphertext->GetKeyTag() == epoch &&
+                  ciphertext->GetEncodingType() == lbcrypto::CKKS_PACKED_ENCODING &&
+                  ciphertext->GetSlots() == q54_slots && ciphertext->GetLevel() == level &&
+                  ciphertext->GetNoiseScaleDeg() == 1 && scale_word(ciphertext->GetScalingFactor()) == scale_word(scale) &&
+                  ciphertext->GetElements().size() == 2,
+              "Q54 custody ciphertext state or tag differs");
+        const auto& limbs = basis->GetParams();
+        for (const auto& poly : ciphertext->GetElements()) {
+            check(poly.GetFormat() == Format::EVALUATION && poly.GetParams() && *poly.GetParams() == *basis &&
+                      poly.GetAllElements().size() == limbs.size(),
+                  "Q54 custody ciphertext basis differs");
+            for (size_t i = 0; i < limbs.size(); ++i) {
+                const auto& limb = poly.GetElementAtIndex(i);
+                check(limb.GetFormat() == Format::EVALUATION && limb.GetParams() && *limb.GetParams() == *limbs[i] &&
+                          limb.GetValues().GetLength() == q54_ring,
+                      "Q54 custody ciphertext limb differs");
+            }
+        }
+    }
+
+    Custody::Ciphertext decode(std::istream& in, const Custody::Context& context, const std::string& epoch) const {
+        Word received{};
+        check(static_cast<bool>(in.read(reinterpret_cast<char*>(received.data()), received.size())) &&
+                  received == little_endian(scale_word(scale)),
+              "Q54 custody scale word differs");
+        auto value = std::make_shared<lbcrypto::CiphertextImpl<DCRTPoly>>(context, epoch, lbcrypto::CKKS_PACKED_ENCODING);
+        value->SetElements(read_polynomials(in, basis, 2));
+        value->SetSlots(q54_slots);
+        value->SetLevel(level);
+        value->SetNoiseScaleDeg(1);
+        value->SetScalingFactor(scale);
+        return value;
+    }
+};
+
+std::vector<CustodyRecord> custody_layout(const Custody::Context& context, Custody::Kind kind) {
+    check(static_cast<bool>(context), "missing Q54 custody context");
+    const auto crypto = std::dynamic_pointer_cast<lbcrypto::CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    check(static_cast<bool>(crypto), "Q54 custody requires CKKS parameters");
+    const auto& q = crypto->GetElementParams();
+    check(q && q->GetRingDimension() == q54_ring && q->GetParams().size() == 54,
+          "Q54 custody context geometry differs");
+    std::vector<CustodyRecord> layout;
+    uint64_t offset = 0;
+    const auto add = [&](CustodyRole role, uint32_t towers) {
+        const auto level = 54 - towers;
+        const auto scale = crypto->GetScalingFactorReal(level);
+        check(std::isfinite(scale) && scale > 0, "invalid Q54 custody nominal scale");
+        const auto length = 8 + uint64_t{16} * q54_ring * towers;
+        layout.push_back({role, std::make_shared<Params>(q->GetCyclotomicOrder(), q->GetParamPartition(0, towers - 1)),
+                          level, scale, {offset, length}});
+        offset += length;
+    };
+    if (kind == Custody::Kind::Residual) {
+        add(CustodyRole::Residual, 20);
+    } else {
+        add(CustodyRole::Key, 43);
+        add(CustodyRole::Value, 24);
+    }
+    return layout;
+}
+
+}  // namespace
+
+Q54CiphertextCustody::Q54CiphertextCustody(Context context, Q54CustodyBinding binding, Kind kind)
+    : context_(std::move(context)), binding_(std::move(binding)), kind_(kind) {
+    check_coordinates(binding_, kind_);
+}
+
+void Q54CiphertextCustody::seal_residual(const Ciphertext& residual) {
+    seal(Kind::Residual, residual, nullptr);
+}
+
+void Q54CiphertextCustody::seal_kv(const Ciphertext& key, const Ciphertext& value) {
+    seal(Kind::Kv, key, &value);
+}
+
+void Q54CiphertextCustody::seal(Kind kind, const Ciphertext& first, const Ciphertext* second) {
+    const bool already_used = used_;
+    abort();
+    check(!already_used && kind == kind_, "wrong or spent Q54 custody seal");
+    const auto layout = custody_layout(context_, kind_);
+    const auto cap = layout.back().scratch.offset + layout.back().scratch.length;
+    const std::array<const Ciphertext*, 2> members{&first, second};
+    for (size_t i = 0; i < layout.size(); ++i) {
+        layout[i].check_ciphertext(context_, binding_.epoch, *members[i]);
+    }
+
+    auto file = open_unlinked_scratch("./pllm-openfhe-custody.XXXXXX");
+    // Rewind for decode must read the file again, including bytes that would
+    // otherwise remain in a stdio read-ahead buffer from verification.
+    check(std::setvbuf(file.get(), nullptr, _IONBF, 0) == 0, "cannot disable Q54 scratch buffering");
+    std::array<RecordDigest, 2> digests{};
+    for (size_t i = 0; i < layout.size(); ++i) {
+        const auto& record = layout[i];
+        digests[i] = record.scratch.append(file.get(), cap, record.hash(binding_), [&](std::ostream& out) {
+            const auto scale = little_endian(scale_word((*members[i])->GetScalingFactor()));
+            out.write(reinterpret_cast<const char*>(scale.data()), scale.size());
+            write_polynomials(out, (*members[i])->GetElements(), record.basis, 2);
+        });
+    }
+    for (size_t i = 0; i < layout.size(); ++i) {
+        originals_[i] = *members[i];
+    }
+    expected_digests_ = digests;
+    file_ = std::move(file);
+}
+
+Q54CiphertextCustody::Ciphertext Q54CiphertextCustody::take_residual(const Q54CustodyBinding& expected) {
+    auto pending = take(Kind::Residual, expected);
+    return std::move(pending[0]);
+}
+
+std::array<Q54CiphertextCustody::Ciphertext, 2> Q54CiphertextCustody::take_kv(const Q54CustodyBinding& expected) {
+    return take(Kind::Kv, expected);
+}
+
+std::array<Q54CiphertextCustody::Ciphertext, 2> Q54CiphertextCustody::take(
+    Kind kind, const Q54CustodyBinding& expected) {
+    // Burn the slot before any lifetime, binding, or file verification.
+    used_ = true;
+    auto file = std::move(file_);
+    const auto digests = expected_digests_;
+    const bool originals_retired = originals_[0].expired() && originals_[1].expired();
+    abort();
+    check(file && kind == kind_, "wrong, empty or spent Q54 custody load");
+    check(originals_retired, "Q54 custody original is still live");
+    check_coordinates(expected, kind_);
+    check(expected.plan == binding_.plan && expected.epoch == binding_.epoch && expected.phase == binding_.phase &&
+              expected.active_rows == binding_.active_rows && expected.group == binding_.group &&
+              expected.source_prefix == binding_.source_prefix && expected.target_prefix == binding_.target_prefix,
+          "Q54 custody binding differs");
+    const auto layout = custody_layout(context_, kind_);
+    const auto cap = layout.back().scratch.offset + layout.back().scratch.length;
+    const auto rewind = [&] {
+        check(fseeko(file.get(), 0, SEEK_SET) == 0 && !std::ferror(file.get()), "cannot rewind Q54 scratch");
+    };
+
+    rewind();
+    for (size_t i = 0; i < layout.size(); ++i) {
+        const auto& record = layout[i];
+        record.scratch.replay(file.get(), cap, record.hash(expected), digests[i], [&](std::istream& in) {
+            Block block;
+            for (auto remaining = record.scratch.length; remaining != 0;) {
+                const auto count = std::min<uint64_t>(block.size(), remaining);
+                const bool complete = static_cast<bool>(in.read(reinterpret_cast<char*>(block.data()), count));
+                check(!std::ferror(file.get()), "Q54 scratch read I/O failed");
+                check(complete, "short Q54 scratch record");
+                remaining -= count;
+            }
+        });
+    }
+    require_scratch_end(file.get(), cap);
+
+    rewind();
+    std::array<Ciphertext, 2> pending;
+    for (size_t i = 0; i < layout.size(); ++i) {
+        const auto& record = layout[i];
+        record.scratch.replay(file.get(), cap, record.hash(expected), digests[i], [&](std::istream& in) {
+            pending[i] = record.decode(in, context_, expected.epoch);
+        });
+    }
+    require_scratch_end(file.get(), cap);
+    check(std::fclose(file.release()) == 0, "Q54 custody close failed");
+    return pending;
+}
+
+void Q54CiphertextCustody::abort() noexcept {
+    used_ = true;
+    file_.reset();
+    originals_ = {};
+    expected_digests_ = {};
+}
+
+void check_q54_ciphertext_custody(const Custody::Context& context, const std::string& epoch) {
+    const auto refuses = [](const auto& run, const char* message) {
+        try {
+            run();
+        } catch (const std::runtime_error& error) {
+            check(std::strcmp(error.what(), message) == 0, "unexpected Q54 custody refusal");
+            return;
+        }
+        throw std::logic_error("Q54 custody fault was accepted");
+    };
+    const auto check_closed = [](int fd) {
+        check(fcntl(fd, F_GETFD) == -1 && errno == EBADF, "Q54 scratch survived retirement");
+    };
+    const Q54CustodyBinding residual{{1}, epoch, 0, 4, 0, 4, 4};
+    auto kv = residual;
+    ++kv.target_prefix;
+    const auto residual_layout = custody_layout(context, Custody::Kind::Residual);
+    const auto kv_layout = custody_layout(context, Custody::Kind::Kv);
+    const auto make = [&](const CustodyRecord& record, uint64_t marker, std::shared_ptr<Params> basis = {}) {
+        auto value = std::make_shared<lbcrypto::CiphertextImpl<DCRTPoly>>(context, epoch, lbcrypto::CKKS_PACKED_ENCODING);
+        if (!basis) {
+            basis = record.basis;
+        }
+        std::vector<DCRTPoly> polys;
+        for (uint32_t i = 0; i < 2; ++i) {
+            DCRTPoly poly(basis, Format::EVALUATION, true);
+            const auto& first = basis->GetParams().front();
+            NativeVector words(q54_ring, first->GetModulus());
+            words[q54_ring - 1] = marker + i;
+            NativePoly limb(first, Format::EVALUATION);
+            limb.SetValues(std::move(words), Format::EVALUATION);
+            poly.SetElementAtIndex(0, std::move(limb));
+            polys.push_back(std::move(poly));
+        }
+        value->SetElements(std::move(polys));
+        value->SetSlots(q54_slots);
+        value->SetLevel(record.level);
+        value->SetNoiseScaleDeg(1);
+        value->SetScalingFactor(record.scale);
+        return value;
+    };
+    const auto check_marker = [&](const CustodyRecord& record, const Custody::Ciphertext& value, uint64_t marker) {
+        record.check_ciphertext(context, epoch, value);
+        for (size_t i = 0; i < 2; ++i) {
+            check(value->GetElements()[i].GetElementAtIndex(0)[q54_ring - 1].ConvertToInt() == marker + i,
+                  "Q54 custody changed a coefficient");
+        }
+    };
+    const auto spent = [&](Custody& slot) {
+        refuses([&] { slot.take_residual(residual); }, "wrong, empty or spent Q54 custody load");
+    };
+    const auto seal_residual = [&](Custody& slot) {
+        slot.seal_residual(make(residual_layout[0], 7));
+        const auto fd = fileno(slot.file_.get());
+        const auto flags = fcntl(fd, F_GETFD);
+        struct stat info;
+        check(flags >= 0 && (flags & FD_CLOEXEC) != 0 && fstat(fd, &info) == 0 && info.st_nlink == 0,
+              "Q54 scratch is not unlinked and close-on-exec");
+        return fd;
+    };
+    {
+        auto file = open_unlinked_scratch("./pllm-openfhe-custody-check.XXXXXX");
+        const auto encode = [](std::ostream& out) { out.write("xx", 2); };
+        const RecordHash hash("pllm/openfhe/private-scratch-check/v1");
+        refuses([&] { ScratchRecord{0, 2}.append(file.get(), 1, hash, encode); },
+                "invalid private scratch record range or position");
+        refuses([&] { ScratchRecord{1, 1}.append(file.get(), 2, hash, encode); },
+                "invalid private scratch record range or position");
+        refuses([&] { ScratchRecord{0, 1}.append(file.get(), 1, hash, encode); },
+                "private scratch record write or length failed");
+        require_scratch_end(file.get(), 0);
+        const auto io_fd = open("/dev/null", O_WRONLY);
+        check(io_fd >= 0, "cannot open Q54 EOF fault sink");
+        const auto replaced = dup2(io_fd, fileno(file.get()));
+        ::close(io_fd);
+        check(replaced == fileno(file.get()) && fseeko(file.get(), 0, SEEK_SET) == 0,
+              "cannot inject Q54 EOF read fault");
+        refuses([&] { require_scratch_end(file.get(), 0); },
+                "private scratch did not end cleanly at the expected offset");
+        check(std::ferror(file.get()) && !std::feof(file.get()), "Q54 fixture did not produce a read error");
+    }
+    {
+        Custody slot(context, residual, Custody::Kind::Residual);
+        const auto fd = seal_residual(slot);
+        check_marker(residual_layout[0], slot.take_residual(residual), 7);
+        check_closed(fd);
+        spent(slot);
+        refuses([&] { slot.seal_residual({}); }, "wrong or spent Q54 custody seal");
+    }
+    {
+        Custody slot(context, residual, Custody::Kind::Residual);
+        spent(slot);
+        refuses([&] { slot.seal_residual({}); }, "wrong or spent Q54 custody seal");
+    }
+    {
+        Custody slot(context, residual, Custody::Kind::Residual);
+        const auto fd = seal_residual(slot);
+        slot.abort();
+        check_closed(fd);
+        spent(slot);
+    }
+    {
+        Custody slot(context, residual, Custody::Kind::Residual);
+        auto original = make(residual_layout[0], 7);
+        slot.seal_residual(original);
+        const auto fd = fileno(slot.file_.get());
+        refuses([&] { slot.take_residual(residual); }, "Q54 custody original is still live");
+        check_closed(fd);
+        original.reset();
+        spent(slot);
+    }
+    {
+        Custody slot(context, residual, Custody::Kind::Residual);
+        auto original = make(residual_layout[0], 7);
+        auto alias = original;
+        refuses([&] { slot.seal_residual(original); }, "Q54 custody requires a sole ciphertext owner");
+        spent(slot);
+    }
+    for (const auto* fault : {"tag", "scale", "basis"}) {
+        Custody slot(context, residual, Custody::Kind::Residual);
+        auto limbs = residual_layout[0].basis->GetParams();
+        std::swap(limbs[0], limbs[1]);
+        auto wrong_basis = std::make_shared<Params>(2 * q54_ring, std::move(limbs));
+        const std::string field(fault);
+        auto original = make(residual_layout[0], 7, field == "basis" ? wrong_basis : nullptr);
+        if (field == "tag") {
+            original->SetKeyTag(std::string(32, epoch[0] == 'a' ? 'b' : 'a'));
+        } else if (field == "scale") {
+            original->SetScalingFactor(std::nextafter(residual_layout[0].scale, 0.0));
+        }
+        refuses([&] { slot.seal_residual(original); },
+                field == "basis" ? "Q54 custody ciphertext basis differs" : "Q54 custody ciphertext state or tag differs");
+        spent(slot);
+    }
+    for (const auto* fault : {"plan", "epoch", "later-phase", "rows", "source", "target", "group"}) {
+        Custody slot(context, residual, Custody::Kind::Residual);
+        const auto fd = seal_residual(slot);
+        const std::string field(fault);
+        auto wrong = residual;
+        const char* message = "Q54 custody binding differs";
+        if (field == "plan") {
+            ++wrong.plan[0];
+        } else if (field == "epoch") {
+            wrong.epoch[0] = epoch[0] == 'a' ? 'b' : 'a';
+        } else if (field == "later-phase") {
+            ++wrong.phase;
+            wrong.active_rows = 1;
+            ++wrong.source_prefix;
+            ++wrong.target_prefix;
+        } else {
+            message = "invalid Q54 custody coordinates";
+            if (field == "rows") {
+                --wrong.active_rows;
+            } else if (field == "source") {
+                ++wrong.source_prefix;
+            } else if (field == "target") {
+                ++wrong.target_prefix;
+            } else {
+                ++wrong.group;
+            }
+        }
+        refuses([&] { slot.take_residual(wrong); }, message);
+        check_closed(fd);
+        spent(slot);
+    }
+    for (const auto* fault : {"corrupt", "short", "trailing", "io", "role"}) {
+        Custody slot(context, residual, Custody::Kind::Residual);
+        const auto fd = seal_residual(slot);
+        const auto bytes = residual_layout[0].scratch.length;
+        const std::string field(fault);
+        if (field == "role") {
+            refuses([&] { slot.take_kv(kv); }, "wrong, empty or spent Q54 custody load");
+        } else {
+            const char* message = "private scratch record digest mismatch";
+            if (field == "corrupt") {
+                check(pwrite(fd, "\1", 1, 8) == 1, "cannot corrupt Q54 fixture");
+            } else if (field == "short" || field == "trailing") {
+                check(ftruncate(fd, field == "short" ? bytes - 1 : bytes + 1) == 0, "cannot resize Q54 fixture");
+                message = field == "short" ? "short Q54 scratch record" :
+                                             "private scratch did not end cleanly at the expected offset";
+            } else {
+                const auto writer = open("/dev/null", O_WRONLY);
+                check(writer >= 0, "cannot open Q54 I/O fault sink");
+                const auto replaced = dup2(writer, fd);
+                ::close(writer);
+                check(replaced == fd, "cannot inject Q54 read error");
+                message = "Q54 scratch read I/O failed";
+            }
+            refuses([&] { slot.take_residual(residual); }, message);
+        }
+        check_closed(fd);
+        spent(slot);
+    }
+    {
+        Custody slot(context, kv, Custody::Kind::Kv);
+        refuses([&] { slot.seal_kv(make(kv_layout[1], 13), make(kv_layout[0], 11)); },
+                "Q54 custody ciphertext state or tag differs");
+        refuses([&] { slot.take_kv(kv); }, "wrong, empty or spent Q54 custody load");
+    }
+    for (bool bad_value : {false, true}) {
+        Custody slot(context, kv, Custody::Kind::Kv);
+        slot.seal_kv(make(kv_layout[0], 11), make(kv_layout[1], 13));
+        const auto fd = fileno(slot.file_.get());
+        std::array<Custody::Ciphertext, 2> outputs;
+        if (bad_value) {
+            const auto& value = kv_layout[1];
+            const auto cap = value.scratch.offset + value.scratch.length;
+            check(fseeko(slot.file_.get(), value.scratch.offset, SEEK_SET) == 0, "cannot seek Q54 value fixture");
+            // A matching fixture digest lets both records pass preflight; V24
+            // then fails its codec after K43 has been decoded into quarantine.
+            const auto fixture = make(value, 13);
+            slot.expected_digests_[1] = value.scratch.append(slot.file_.get(), cap, value.hash(kv), [&](std::ostream& out) {
+                const Word wrong_scale{};
+                out.write(reinterpret_cast<const char*>(wrong_scale.data()), wrong_scale.size());
+                write_polynomials(out, fixture->GetElements(), value.basis, 2);
+            });
+            refuses([&] { outputs = slot.take_kv(kv); }, "Q54 custody scale word differs");
+            check(!outputs[0] && !outputs[1], "failed Q54 value released a pair member");
+        } else {
+            outputs = slot.take_kv(kv);
+            check_marker(kv_layout[0], outputs[0], 11);
+            check_marker(kv_layout[1], outputs[1], 13);
+        }
+        check_closed(fd);
+        refuses([&] { slot.take_kv(kv); }, "wrong, empty or spent Q54 custody load");
     }
 }
 

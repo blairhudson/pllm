@@ -2,11 +2,14 @@
 
 #include <array>
 #include <cstdio>
+#include <cstdint>
 #include <functional>
 #include <istream>
 #include <map>
 #include <memory>
 #include <ostream>
+#include <string>
+#include <vector>
 
 #include "openfhe.h"
 
@@ -81,5 +84,57 @@ RecordDigest read_bound_ciphertext_frame(
 RecordDigest write_bound_ciphertext_frame(
     std::ostream& wire, uint32_t phase, const std::string& epoch,
     const lbcrypto::DCRTPoly::Params& basis, const std::function<void(std::ostream&)>& encode);
+
+// Evaluator-local, unwired Q54 custody. Coordinates describe the producing
+// phase and the prefix at which the object is needed again. The admitted
+// evaluator supplies both bindings; neither comes from the scratch file.
+struct Q54CustodyBinding {
+    RecordDigest plan;
+    std::string epoch;
+    uint32_t phase;
+    uint32_t active_rows;
+    uint32_t group;
+    uint32_t source_prefix;
+    uint32_t target_prefix;
+};
+
+class Q54CiphertextCustody {
+public:
+    using Context = KeySpool::Context;
+    using Ciphertext = lbcrypto::Ciphertext<lbcrypto::DCRTPoly>;
+    enum class Kind { Residual, Kv };
+
+    // Scratch is relative to the evaluator's already pinned private directory.
+    // A slot cannot be copied, moved, or reused, even after a failed attempt.
+    Q54CiphertextCustody(Context context, Q54CustodyBinding binding, Kind kind);
+    Q54CiphertextCustody(const Q54CiphertextCustody&) = delete;
+    Q54CiphertextCustody& operator=(const Q54CiphertextCustody&) = delete;
+
+    // Seal before moving the sole R20 owner into RMS, or before retiring the
+    // sole K43 and V24 owners after attention. All originals must have expired
+    // before loading. The caller still owns evaluation-stage ordering.
+    void seal_residual(const Ciphertext& residual);
+    void seal_kv(const Ciphertext& key, const Ciphertext& value);
+    Ciphertext take_residual(const Q54CustodyBinding& expected);
+    std::array<Ciphertext, 2> take_kv(const Q54CustodyBinding& expected);
+    void abort() noexcept;
+
+private:
+    friend void check_q54_ciphertext_custody(const Context&, const std::string&);
+    void seal(Kind kind, const Ciphertext& first, const Ciphertext* second);
+    std::array<Ciphertext, 2> take(Kind kind, const Q54CustodyBinding& expected);
+
+    Context context_;
+    Q54CustodyBinding binding_;
+    Kind kind_;
+    bool used_ = false;
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file_{nullptr, &std::fclose};
+    std::array<RecordDigest, 2> expected_digests_{};
+    std::array<std::weak_ptr<lbcrypto::CiphertextImpl<lbcrypto::DCRTPoly>>, 2> originals_;
+};
+
+// Generated linked check definition; caller supplies the exact local Q54
+// context, evaluator epoch, and pinned scratch. No evaluator route calls it.
+void check_q54_ciphertext_custody(const Q54CiphertextCustody::Context& context, const std::string& epoch);
 
 }  // namespace pllm::openfhe

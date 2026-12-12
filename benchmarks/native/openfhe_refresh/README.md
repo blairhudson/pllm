@@ -46,6 +46,25 @@ and `OMP_NUM_THREADS=4`, `OMP_DYNAMIC=FALSE`, and `OMP_WAIT_POLICY=PASSIVE`.
 The evaluator prints its OpenFHE thread limit to stderr. The checkpoint,
 oracle, and resource policy are independent of this setting.
 
+### Q54 evaluator-local custody seam (source only)
+
+`Q54CiphertextCustody` reuses the evaluation-key spool's unlinked scratch
+opener, digest machinery, and canonical RNS codec. It takes the fixed Q54
+R20 residual before its sole owner moves into tail RMS, or K43 and V24 in
+that order before both owners retire after attention. Restore requires all
+tracked original owners to expire. Exact record digests stay in evaluator
+memory, bound to the admitted plan, key epoch, phase, active rows, group,
+source and target prefixes, role, basis, exact scale, and length. A take
+burns the slot, verifies every record and file EOF, then rehashes during
+decode; a pair stays private until both records validate and the file closes.
+
+This seam has no route. The linked `check_q54_ciphertext_custody` fixture
+still needs an exclusive run against a provenance-verified serial OpenFHE
+install. Route integration must prove actual last-use retirement and restore
+ordering, request/key/reply barriers, encrypted parity, and peak allocation
+across keys, live ciphertexts, decoder quarantine, and scratch. The 430-tower
+attention limit applies to the packed-plan parser's inventory only.
+
 ### Generated 42-bit post-RMSNorm and MLP control (native run pending)
 
 Review the frozen commit and tree below the dispatch before taking the native
