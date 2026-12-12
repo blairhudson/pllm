@@ -44,6 +44,10 @@ mod ordered;
 #[path = "compact_publisher_bounded_read.rs"]
 mod bounded_read;
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "compact_publisher_authenticated_read.rs"]
+mod authenticated_read;
+
 const fn readiness_callback() -> impl FnOnce(&CompactDirectoryCustody) -> bool + Copy {
     |c: &CompactDirectoryCustody| matches!(c.state, CompactDirectoryState::Started)
 }

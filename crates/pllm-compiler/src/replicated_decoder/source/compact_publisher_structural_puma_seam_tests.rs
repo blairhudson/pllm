@@ -1882,6 +1882,26 @@ fn feed_geometry_o(p: &mut Publisher, refuse: bool, keep_encoded_file: bool) -> 
     })
 }
 
+#[cfg(target_os = "macos")]
+pub(in crate::replicated_decoder::source::compact_publisher) fn with_geometry_byte_pair(
+    body: impl FnOnce(&mut Publisher, &str),
+) {
+    let _probe = collected_header_probe::Scope::arm();
+    retire_after(replay_publisher(66), |p| {
+        p.compact_start().unwrap();
+        feed_replay_fixture(p, QFixture::SignedZero, |p, key, offset, bytes| {
+            if key != O_WEIGHT {
+                return p.append_compact_typed(key, offset, bytes);
+            }
+            let bytes: Vec<_> = (offset..offset + bytes.len() / 4)
+                .flat_map(|i| (if i == 0 { -0.0f32 } else { o_raw(i) }).to_le_bytes())
+                .collect();
+            append_geometry_o(p, offset, &bytes, true, |_, offset| offset)
+        }).unwrap();
+        body(p, O_WEIGHT);
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn geometry_byte_o_actual_collection_custody_replays_into_independent_installed_file() {

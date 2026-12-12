@@ -640,6 +640,16 @@ def qwen_4_plus_2_ledger():
     block_geometries = [(rows, cols, 64) for rows, cols in qk + layers * [(width, 1), (kv, 1)]]
     spans = span_reconciliation(block_geometries, len(tensor_sizes), frames, q18_bytes,
                                 remaining - typed_i64le_floor, i64le)
+    authentication = authentication_screen(
+        vocab * width * 8,
+        [rows * columns * 8 for rows, columns in matrices[1:] + qk],
+        [size * 8 for size in biases],
+        [size * 8 for size in gamma],
+        width,
+        spans["block_finishes"],
+        remaining,
+        spans["remaining_before_encoded_verify_and_open_terms"],
+    )
     return {
         "scope": "pinned Qwen 4+2, 64-bit logical work, incomplete; never admission",
         "geometry": {"tensors": len(tensor_sizes), "source_words": words, "frames": frames},
@@ -683,18 +693,75 @@ def qwen_4_plus_2_ledger():
             tensor_sizes, sum(gamma), spans["block_finishes"], frames,
             spans["remaining_before_encoded_verify_and_open_terms"],
         ),
-        "authenticated_window_discriminator": authentication_screen(
-            vocab * width * 8,
-            [rows * columns * 8 for rows, columns in matrices[1:] + qk],
-            [size * 8 for size in biases],
-            [size * 8 for size in gamma],
-            width,
-            spans["block_finishes"],
-            remaining,
+        "authenticated_window_discriminator": authentication,
+        "joint_physical_read_sensitivity": joint_physical_read_sensitivity(
+            authentication["arms_by_window_bytes"][SLAB_BYTES],
+            raw_bytes, q18_bytes, frames, raw_verification,
             spans["remaining_before_encoded_verify_and_open_terms"],
         ),
         "other_work_owed": ["remaining scanner and digest controls", "remaining norm and scratch work",
                             "writer typed slots and lifecycle", "adoption and EOF", "retirement"],
+    }
+
+
+def joint_physical_read_sensitivity(slab, raw_bytes, encoded_bytes, raw_frames, old_raw_debit, room):
+    """Replace only the old raw verification fixture; retain all unaffected work."""
+    issue_view = eof_view = encoded_bytes
+    allowance = room + old_raw_debit - issue_view - eof_view
+    physical_bytes = raw_bytes + slab["physical_eof"]["physical_bytes"] + slab["use"]["physical_bytes"]
+    target = 8
+    target_remainder = allowance - target * physical_bytes
+    attempts = raw_frames + slab["physical_eof"]["attempts"] + slab["use"]["attempts"]
+    observations = 2 * raw_frames + slab["extent_observations_at_two_per_range_eof_and_use"]
+    loans = slab["use"]["attempts"]
+    digest_checks = 2 * slab["physical_eof"]["ranges"] + slab["physical_eof"]["attempts"] + loans
+    # Sensitivity inside the target envelope, with illustrative logical rates
+    # only. Count a full scratch initialization and wipe per attempt even on
+    # short tails, with the raw visit schedule inherited from the fixture.
+    illustrative_units = {
+        "read_destination_byte_view_at_one_unit": physical_bytes,
+        "physical_sha_input_view_at_one_unit": physical_bytes,
+        "attempt_and_extent_controls_at_4096_units_each": 4096 * (attempts + observations),
+        "digest_finalize_controls_at_4096_and_comparison_at_32": (4096 + 32) * digest_checks,
+        "loan_and_release_controls_at_4096_units_each": 4096 * 2 * loans,
+        "scratch_initialization_and_wipe_at_one_unit_per_byte_each": 2 * attempts * SLAB_BYTES,
+    }
+    assert (allowance, physical_bytes, target_remainder) == (163_083_528_449, 16_010_369_536, 35_000_572_161)
+    overlap = slab["owner_overlap"]
+    digest_bytes = slab["issue"]["digest_table_bytes"]
+    assert (digest_bytes, overlap["one_owner_payload_union"]) == (968_640, 1_584_064)
+    return {
+        "scope": "conditional 4+2 logical sensitivity; no native tariff, timing, or admission",
+        "prior_room": room,
+        "displaced_raw_fixture_debit": old_raw_debit,
+        "issue_sha_views_at_one_unit": issue_view,
+        "extra_eof_sha_views_at_one_unit": eof_view,
+        "allowance_after_issue_and_eof_views": allowance,
+        "raw_physical_bytes": raw_bytes,
+        "encoded_eof_physical_bytes": slab["physical_eof"]["physical_bytes"],
+        "encoded_use_physical_bytes_including_tied_head": slab["use"]["physical_bytes"],
+        "total_physical_read_bytes": physical_bytes,
+        "whole_charged_units_per_byte_ceiling_before_open_costs": allowance // physical_bytes,
+        "all_in_amortized_target_units_per_byte": target,
+        "room_at_target_before_unaffected_open_terms": target_remainder,
+        "all_in_target_must_cover": {
+            "one_attempt_read_slots_including_raw_frames": attempts,
+            "extent_observation_slots": observations,
+            "physical_read_write_to_scratch_and_sha_input_views_each": physical_bytes,
+            "sha_finalizations_and_digest_comparisons": digest_checks,
+            "max_use_loans_if_one_per_window": loans,
+            "scratch_init_and_wipe_bytes_each_if_one_full_slab_per_attempt": attempts * SLAB_BYTES,
+            "still_owed": "target control slots, loan/release, failure prefixes and retirement rates",
+        },
+        "illustrative_unqualified_units_inside_all_in_target": {
+            **illustrative_units,
+            "remaining_inside_target": target * physical_bytes - sum(illustrative_units.values()),
+        },
+        "64MiB_owner_payload": {
+            "digest_table_bytes_in_union": digest_bytes,
+            **overlap,
+            "still_owed": "maps, handles, controller, graph, allocation and retiring-owner overhead",
+        },
     }
 
 
