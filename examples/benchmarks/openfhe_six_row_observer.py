@@ -3,6 +3,7 @@
 import argparse
 from base64 import urlsafe_b64encode
 import csv
+import errno
 from fractions import Fraction
 import hashlib
 import importlib
@@ -35,6 +36,8 @@ MODULES = {
         "7fa0f3f49a9879f4d876d81ce3e406e84c75c5bf8225e506efa81bdf74c34b52",
     "examples.benchmarks.openfhe_packed_schedule":
         "2b1c2654017de842dd0269c9bd20afb7cd3270d302c00debb22fcb2ae62859f4",
+    "examples.benchmarks.openfhe_refresh_roles":
+        "843729fb87be1bf192635339bf1b8cdffe92d424d1186a50f37c602dd7d0a60d",
     "examples.benchmarks.qwen_ckks_rms_norm":
         "14a7ecc03819909eaf6cae78d710a70d22ec70f153a56919538ef07819195cf1",
     "pllm.runtime.benchmark_resources":
@@ -63,7 +66,7 @@ ENV = {
 }
 FLAGS = ("-I", "-S", "-B", "-u", "-X", "pycache_prefix=/dev/null")
 WORKER_ENTRY = (
-    "import runpy, sys; deadline = float(sys.argv.pop(1)); del sys.argv[0]; "
+    "import os, runpy, sys; os.chdir('/'); deadline = float(sys.argv.pop(1)); del sys.argv[0]; "
     "runpy.run_path(sys.argv[0])['main'](worker_deadline=deadline)"
 )
 TOKENS = (9707, 11, 1495, 0, 198, 785)
@@ -82,6 +85,8 @@ COMPLETE = frozenset(("deterministic-deficit", "deterministic-slack", "deficit-u
 BINDING = "binding-verified"
 MAX_FRAME = 4096
 GIB = 1 << 30
+TRAINED_RSS_BASIS = 632_799_232
+TRAINED_STAGING = 32 << 20
 
 
 def _sha(path):
@@ -287,20 +292,16 @@ def _completed_status(rows):
 
 
 def _published_slack(upper, slack):
-    if slack <= 0:
-        return slack
     # Upstream rounds its exact upper bound up and remaining slack down.
     # The predecessor bounds that exact upper from below; use it only to
     # reject implausible private input, never to certify published slack.
-    predecessor = math.nextafter(upper, -math.inf)
+    predecessor = max(0.0, math.nextafter(upper, -math.inf))
     _require(Fraction(slack) <= RADIUS - Fraction(predecessor))
     cap = RADIUS - Fraction(upper)
-    if cap <= 0:
-        return 0.0
     if Fraction(slack) <= cap:
         return slack
     rounded = float(cap)
-    return math.nextafter(rounded, 0.0) if Fraction(rounded) > cap else rounded
+    return math.nextafter(rounded, -math.inf) if Fraction(rounded) > cap else rounded
 
 
 def _project(report):
@@ -346,6 +347,7 @@ def _project(report):
     for position, row in enumerate(_count(report["rows"], 6)):
         _require(type(row["position"]) is int and row["position"] == position)
         lo, hi = _interval((row["l2_lower"], row["l2_upper"]))
+        _require(lo >= 0)
         rows.append((lo, hi, _number(row["remaining_slack"])))
     _require(status == _completed_status(rows))
     rows = [(lo, hi, _published_slack(hi, slack)) for lo, hi, slack in rows]
@@ -372,9 +374,7 @@ def _validate_public(result):
     for box, slack in zip(_count(result["l2"], 6), _count(result["slack_lower"], 6), strict=True):
         lo, hi = _interval(box)
         slack = _number(slack)
-        _require(lo >= 0 and Fraction(slack) <= RADIUS - Fraction(lo))
-        if slack > 0:
-            _require(Fraction(slack) <= RADIUS - Fraction(hi))
+        _require(lo >= 0 and Fraction(slack) <= RADIUS - Fraction(hi))
         rows.append((lo, hi, slack))
     _require(status == _completed_status(rows))
 
@@ -420,9 +420,29 @@ def _observe(resources, deadline, issue, source, candidate):
     return result
 
 
+# Admission arithmetic shared by the isolated parent and measuring worker.
+# The worker checks it against the pinned continuation quote before use.
+def _trained_peak_estimate(peak):
+    subtotal = max(TRAINED_RSS_BASIS, peak) + TRAINED_STAGING
+    estimate = subtotal + (subtotal + 3) // 4
+    if estimate > 8 * GIB:
+        raise ValueError("refresh memory estimate exceeds the 8 GiB sampled RSS cap")
+    return estimate
+
+
+def _validate_generated_peak(peak):
+    _require(type(peak) is int and 0 < peak <= 8 * GIB)
+    _trained_peak_estimate(peak)
+
+
 def _quote(continuation, peak):
     base = continuation.trained_continuation_quote(live=False)
-    quote = continuation.refresh_memory_quote(max(base["rss_basis_bytes"], peak), 32 << 20)
+    estimate = _trained_peak_estimate(peak)
+    _require(base["rss_basis_bytes"] == TRAINED_RSS_BASIS
+             and base["payload_allowance_bytes"] == TRAINED_STAGING
+             and continuation.REFRESH_RSS_CAP == 8 * GIB)
+    quote = continuation.refresh_memory_quote(max(base["rss_basis_bytes"], peak), TRAINED_STAGING)
+    _require(quote["estimated_peak_bytes"] == estimate)
     quote["checkpoint_cache_bytes"] = base["checkpoint_cache_bytes"]
     quote["key_spool_cache_bytes"] = base["key_spool_cache_bytes"]
     quote["minimum_scratch_disk_bytes"] = base["minimum_scratch_disk_bytes"]
@@ -478,8 +498,7 @@ def _run_worker(args, deadline):
         # Private second field only on the generated route. Darwin ru_maxrss
         # is bytes; it includes in-process startup and inter-sample peaks.
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        _require(type(peak) is int and 0 < peak <= 8 * GIB)
-        _quote(continuation, peak)
+        _validate_generated_peak(peak)
         return _encode({"report": json.loads(staged), "generated_peak_bytes": peak})
     return staged
 
@@ -499,15 +518,58 @@ def _absent_group(pid):
     return False
 
 
-def _retire(process):
-    if not _absent_group(process.pid):
+def _reap(pid, deadline, check_cancelled):
+    while True:
+        check_cancelled()
+        budget = min(0.1, _remaining(deadline))
+        waited, status = os.waitpid(pid, os.WNOHANG)
+        if waited == pid:
+            return status
+        time.sleep(budget)
+
+
+def _retire(pid, anchored):
+    # Use the unreaped leader as the group identity. A failed probe must not
+    # suppress signaling or reaping. After reaping, only probe the group: the
+    # numeric PID alone no longer authorizes sending a signal.
+    try:
+        if anchored:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            finally:
+                _reap(pid, time.monotonic() + 5, lambda: None)
+    finally:
+        deadline = time.monotonic() + 5
+        while not _absent_group(pid):
+            time.sleep(min(0.1, _remaining(deadline)))
+
+
+def _spawn_actions(read_fd, write_fd):
+    _require(min(read_fd, write_fd) > 2)
+    actions = [
+        (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
+        (os.POSIX_SPAWN_DUP2, write_fd, 1),
+        (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0),
+        (os.POSIX_SPAWN_CLOSE, read_fd),
+        (os.POSIX_SPAWN_CLOSE, write_fd),
+    ]
+    # The isolated single-threaded launcher has no competing FD allocations.
+    # Preserve close_fds=True for any inherited descriptors from its caller.
+    for entry in os.listdir("/dev/fd"):
+        fd = int(entry)
+        if fd <= 2 or fd in (read_fd, write_fd):
+            continue
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    process.wait(timeout=10)
-    if not _absent_group(process.pid):
-        raise RuntimeError("observer process group did not retire")
+            inheritable = os.get_inheritable(fd)
+        except OSError as error:
+            if error.errno != errno.EBADF:  # Directory enumeration's own FD.
+                raise
+        else:
+            if inheritable:
+                actions.append((os.POSIX_SPAWN_CLOSE, fd))
+    return actions
 
 
 def _collect(command, deadline, check_cancelled):
@@ -515,46 +577,53 @@ def _collect(command, deadline, check_cancelled):
         check_cancelled()
         return min(0.1, _remaining(deadline))
 
-    process = None
+    check_cancelled()
+    read_fd, write_fd = os.pipe()
+    pid = None
+    anchored = True
     retired = False
     try:
-        check_cancelled()
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, env=ENV, cwd="/", start_new_session=True)
+        try:
+            actions = _spawn_actions(read_fd, write_fd)
+            check_cancelled()
+            # One spawn operation sets up the session and child descriptors.
+            # Adopt its PID before closing any parent descriptor or arming I/O.
+            pid = os.posix_spawn(command[0], command, ENV, setsid=True, file_actions=actions)
+        finally:
+            os.close(write_fd)
         data = bytearray()
         with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
+            selector.register(read_fd, selectors.EVENT_READ)
             while True:
                 if not selector.select(wait_budget()):
                     continue
-                chunk = os.read(process.stdout.fileno(), MAX_FRAME + 1 - len(data))
+                chunk = os.read(read_fd, MAX_FRAME + 1 - len(data))
                 if not chunk:
                     break
                 data.extend(chunk)
                 _require(len(data) <= MAX_FRAME)
-        while True:
-            budget = wait_budget()
-            try:
-                exit_status = process.wait(timeout=budget)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-        _require(_absent_group(process.pid))
+        try:
+            status = _reap(pid, deadline, check_cancelled)
+        except ChildProcessError:
+            # No waitable child: fail closed and do not signal an unanchored PID.
+            anchored = False
+            raise
+        anchored = False
+        _require(_absent_group(pid))
         retired = True
         check_cancelled()
-        _require(exit_status == 0)
+        _require(status == 0)
         _require(data.endswith(b"\n") and data.count(b"\n") == 1)
         result = json.loads(data)
         _require(_encode(result) == data)
         _remaining(deadline)
         return result
     finally:
-        if process is not None:
-            try:
-                if not retired:
-                    _retire(process)
-            finally:
-                process.stdout.close()
+        try:
+            if pid is not None and not retired:
+                _retire(pid, anchored)
+        finally:
+            os.close(read_fd)
 
 
 class _PrivateParser(argparse.ArgumentParser):
@@ -594,8 +663,8 @@ def main(*, worker_deadline=None):
             return
         launch = Path(__file__).resolve(strict=True)
         _require(not launch.is_relative_to(args.root.resolve(strict=True)))
-        # Signal handlers record intent without unwinding Popen before its
-        # result is adopted, or interrupting group kill/wait during retirement.
+        # Signals record intent without unwinding spawn before PID adoption or
+        # interrupting group kill/wait during retirement.
         cancelled = False
 
         def cancel(signum, frame):
@@ -615,7 +684,7 @@ def main(*, worker_deadline=None):
         if args.generated:
             _require(set(result) == {"report", "generated_peak_bytes"})
             peak = result["generated_peak_bytes"]
-            _require(type(peak) is int and 0 < peak <= 8 * GIB)
+            _validate_generated_peak(peak)
             result = result["report"]
             _require(result["status"] == "deterministic-slack")
         elif args.binding_only:

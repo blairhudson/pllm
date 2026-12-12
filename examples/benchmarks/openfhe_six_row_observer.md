@@ -27,7 +27,7 @@ observer pinned above, the generated command (once authorized) is:
 
 ```sh
 PYTHON_BIN=/Users/blairhudson/workspace/pllm/.venv/bin/python
-LAUNCHER_SHA256=301c0d4ba4c1ad5544d7371c461adcd342a777cfded13298d145bf599f48ed34
+LAUNCHER_SHA256=650e7a0b2b9c55d2f558468c3010bbd97768ee45f6da9334650f925a877a3b99
 if printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >/dev/null 2>&1; then
   /usr/bin/env -i PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
@@ -48,8 +48,9 @@ bounded result on stdout and, only on this generated route, a private
 successful exit. It is Darwin worker `ru_maxrss`, covering inter-sample peaks
 and startup in that process. The resource scope separately enforces sampled
 aggregate RSS. Keep stderr private. A policy refusal on the approved host
-leaves the peak unqualified. The measured peak must also fit the same
-margin-adjusted trained quote below before the generated result is released.
+leaves the peak unqualified. Both worker and parent check the measured peak
+against the margin-adjusted trained quote before release. With these pins,
+6,838,393,241 bytes fits the 8 GiB estimate cap; one byte more exceeds it.
 
 ## Trained authorization and release
 
@@ -80,10 +81,16 @@ report, performs fresh publication and finish observations, joins its monitor,
 and checks successful handoff and deadline. The outer launcher holds at most
 one private 4096-byte frame and releases it only after EOF, zero exit status,
 absence of the worker process group, schema validation and deadline check.
-SIGINT and SIGTERM record cancellation without unwinding spawn or retirement.
-The launcher checks for cancellation during collection and before publication.
-It aborts on timeout, cancellation, extra output or uncertain retirement. On
-any failure the parent treats custody/output as failed and does not retry.
+The launcher adopts the PID directly from POSIX spawn with the session and
+child descriptors already configured, before closing its copy of the pipe's
+write end or registering the read end. SIGINT and SIGTERM record cancellation
+without unwinding spawn or retirement. On failure, the launcher signals the
+group while it still owns its waitable leader and separately bounds the reap
+and group checks to five seconds each.
+After reaping, it probes group absence without signaling by a potentially
+reused PID. Timeout, cancellation, extra output or uncertain retirement
+prevents release. On any failure the parent treats custody/output as failed
+and does not retry.
 
 The public result is one strict JSON line. An early or late domain or known
 coefficient refusal is a fixed status only. Completed runs include six
@@ -92,7 +99,9 @@ centered and three-denominator interval sets per phase, and six L2 intervals
 and slack lower bounds, in implicit fixed order. The threshold is per row:
 a lower bound at or above `1/1000` is a deterministic deficit; positive
 conservative slack in every row yields deterministic slack; the remaining
-case is unresolved. Each positive slack is at most the exact rational
-`1/1000` minus the published binary64 L2 upper endpoint. An upward-rounded
-endpoint can reduce published slack compared with the private calculation.
+case is unresolved. Each `slack_lower` entry is a signed numeric lower bound
+on remaining slack, at most the exact rational `1/1000` minus the published
+binary64 L2 upper endpoint. A nonpositive bound gives no positive-slack
+certificate and does not by itself establish a deterministic deficit.
+An upward-rounded L2 endpoint can reduce published slack below zero.
 Keep raw diagnostics, paths, bindings and operands private.

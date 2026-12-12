@@ -6,7 +6,6 @@ import json
 import math
 import os
 from pathlib import Path
-import select
 import signal
 import subprocess
 import sys
@@ -123,8 +122,23 @@ def test_slack_loses_positive_status_when_exposed_upper_crosses_radius():
     report = _result()
     report["rows"][0].update(l2_upper=hi, remaining_slack=float((observer.RADIUS - predecessor) / 2))
     projected = observer._project(report)
-    assert projected["slack_lower"][0] == 0
     assert projected["status"] == "deficit-unresolved"
+    slack = projected["slack_lower"][0]
+    cap = observer.RADIUS - Fraction(hi)
+    assert Fraction(slack) <= cap < Fraction(math.nextafter(slack, math.inf))
+
+
+@pytest.mark.parametrize("bad_slack", [0, -0.5, None, False])
+def test_unresolved_row_requires_a_conservative_signed_bound(bad_slack):
+    report = _result()
+    report["status"] = "deficit-unresolved"
+    report["rows"][0].update(l2_upper=1, remaining_slack=-0.999)
+    projected = observer._project(report)
+    assert projected["status"] == "deficit-unresolved"
+    assert Fraction(projected["slack_lower"][0]) <= observer.RADIUS - 1
+    projected["slack_lower"][0] = bad_slack
+    with pytest.raises(ValueError, match="invalid six-row observer result"):
+        observer._validate_public(projected)
 
 
 @pytest.mark.parametrize("operation", ["serialize_candidate", "discriminate", "reader", "unknown"])
@@ -257,6 +271,35 @@ def test_mocked_generated_peak_must_fit_trained_quote(monkeypatch, over_limit):
     continuation.run_roles.assert_not_called()
 
 
+def _invoke_parent(monkeypatch, root, mode):
+    monkeypatch.setattr(observer, "_runtime", lambda interpreter: None)
+    monkeypatch.setattr(sys, "argv", ["observer", "--root", str(root),
+                                     "--interpreter", sys.executable, mode])
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        observer.main()
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+
+
+@pytest.mark.parametrize("peak", [6838393241, 6838393242, 8 * observer.GIB])
+def test_parent_revalidates_private_peak_before_any_release(tmp_path, monkeypatch, capsysbinary, peak):
+    report = observer._project(_result())
+    monkeypatch.setattr(observer, "_collect", lambda *args: {"report": report, "generated_peak_bytes": peak})
+    if peak == 6838393241:
+        _invoke_parent(monkeypatch, tmp_path, "--generated")
+        assert capsysbinary.readouterr() == (
+            observer._encode(report), b"generated worker peak RSS bytes: 6838393241\n",
+        )
+        assert observer._quote(continuation, peak)["estimated_peak_bytes"] == 8 * observer.GIB
+    else:
+        with pytest.raises(SystemExit) as error:
+            _invoke_parent(monkeypatch, tmp_path, "--generated")
+        assert error.value.code == 1
+        assert capsysbinary.readouterr() == (b"", b"six-row observer aborted; no authorized result\n")
+
+
 @pytest.mark.parametrize("fault", ["launch", "cancel", "timeout", "pressure", "swap", "memory", "retire", "join"])
 def test_generated_worker_faults_never_return_staged_frame(monkeypatch, fault):
     _mock_generated_binding(monkeypatch)
@@ -308,7 +351,7 @@ def test_generated_worker_faults_never_return_staged_frame(monkeypatch, fault):
     ('print(\'{"status":"binding-verified"}\\n{}\')', ValueError),
     ('print("x" * 4097)', ValueError),
     ('print(\'{"status":"binding-verified","status":"binding-verified"}\')', ValueError),
-    ('import signal; signal.pause()', TimeoutError),
+    ('import signal; signal.alarm(5); signal.pause()', TimeoutError),
 ])
 def test_parent_releases_only_one_bounded_frame_after_process_exit(program, error):
     command = [sys.executable, "-I", "-S", "-B", "-c", program]
@@ -321,55 +364,160 @@ def test_parent_releases_only_one_bounded_frame_after_process_exit(program, erro
 
 
 def test_parent_refuses_unretired_group(monkeypatch):
-    absent = Mock(side_effect=[False, True, True])
+    absent = Mock(side_effect=[False, True])
     monkeypatch.setattr(observer, "_absent_group", absent)
     command = [sys.executable, "-I", "-S", "-B", "-c", 'print(\'{"status":"binding-verified"}\')']
     with pytest.raises(ValueError):
         observer._collect(command, time.monotonic() + 5, lambda: None)
+    assert absent.call_count == 2
+
+
+def test_parent_closes_inherited_nonstandard_descriptors():
+    read_fd, write_fd = os.pipe()
+    try:
+        os.set_inheritable(write_fd, True)
+        program = (
+            "import os\n"
+            f"try: os.fstat({write_fd})\n"
+            "except OSError: print('{\"status\":\"binding-verified\"}')\n"
+        )
+        command = [sys.executable, "-I", "-S", "-B", "-c", program]
+        assert observer._collect(command, time.monotonic() + 5, lambda: None) == {"status": "binding-verified"}
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def _assert_reaped(pid, waitpid=os.waitpid):
+    assert observer._absent_group(pid)
+    with pytest.raises(ChildProcessError):
+        waitpid(pid, os.WNOHANG)
 
 
 @pytest.mark.parametrize("cancel_signal", [signal.SIGINT, signal.SIGTERM])
 def test_parent_cancellation_during_spawn_and_retirement_never_releases_or_leaks(
     tmp_path, monkeypatch, capsys, cancel_signal,
 ):
-    child = None
-    popen = subprocess.Popen
-    wait = popen.wait
+    spawn = os.posix_spawn
+    waitpid = os.waitpid
+    pid = None
+    reaped = []
 
-    def spawn(command, **kwargs):
-        nonlocal child
-        child = popen([sys.executable, "-u", "-c",
-                       'import signal; print(\'{"status":"binding-verified"}\'); signal.pause()'], **kwargs)
-        assert select.select([child.stdout], [], [], 5)[0] == [child.stdout]
+    def interrupt_spawn(executable, command, env, **kwargs):
+        nonlocal pid
+        pid = spawn(sys.executable, [sys.executable, "-I", "-S", "-B", "-c",
+                                     "import signal; signal.alarm(5); signal.pause()"], env, **kwargs)
         signal.raise_signal(cancel_signal)
-        return child
+        return pid
 
-    def interrupt_wait(process, *, timeout):
-        assert process is child
+    def interrupt_wait(waited_pid, options):
+        assert waited_pid == pid and options == os.WNOHANG
         signal.raise_signal(cancel_signal)
-        return wait(process, timeout=timeout)
+        waited, status = waitpid(waited_pid, options)
+        if waited:
+            reaped.append(os.waitstatus_to_exitcode(status))
+        return waited, status
 
-    monkeypatch.setattr(observer, "_runtime", lambda interpreter: None)
-    monkeypatch.setattr(sys, "argv", ["observer", "--root", str(tmp_path),
-                                      "--interpreter", sys.executable, "--binding-only"])
-    monkeypatch.setattr(observer.subprocess, "Popen", spawn)
-    monkeypatch.setattr(popen, "wait", interrupt_wait)
-    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
-    try:
-        with pytest.raises(SystemExit) as error:
-            observer.main()
-        assert error.value.code == 1
-        assert capsys.readouterr() == ("", "six-row observer aborted; no authorized result\n")
-        assert child is not None and child.returncode == -signal.SIGKILL and child.stdout.closed
-        assert observer._absent_group(child.pid)
-        with pytest.raises(ChildProcessError):
-            os.waitpid(child.pid, os.WNOHANG)
-    finally:
-        for sig, handler in handlers.items():
-            signal.signal(sig, handler)
-        if child is not None and child.returncode is None:
-            child.kill()
-            wait(child, timeout=5)
+    monkeypatch.setattr(os, "posix_spawn", interrupt_spawn)
+    monkeypatch.setattr(os, "waitpid", interrupt_wait)
+    with pytest.raises(SystemExit) as error:
+        _invoke_parent(monkeypatch, tmp_path, "--binding-only")
+    assert error.value.code == 1
+    assert capsys.readouterr() == ("", "six-row observer aborted; no authorized result\n")
+    assert reaped == [-signal.SIGKILL]
+    _assert_reaped(pid)
+
+
+@pytest.mark.parametrize("fault", ["spawn", "parent-close", "wait", "probe"])
+def test_parent_spawn_and_retirement_faults_fail_closed(tmp_path, monkeypatch, capsys, fault):
+    spawn, close, waitpid, absent = os.posix_spawn, os.close, os.waitpid, observer._absent_group
+    killpg = os.killpg
+    pid = None
+    write_fd = None
+    reaped = []
+    probed = []
+    closed = []
+    killed = []
+    pipe = os.pipe
+
+    def track_pipe():
+        nonlocal write_fd
+        read_fd, write_fd = pipe()
+        return read_fd, write_fd
+
+    def track_spawn(executable, command, env, **kwargs):
+        nonlocal pid
+        program = {
+            "spawn": None, "parent-close": "import signal; signal.alarm(5); signal.pause()",
+            "wait": "import os, signal; signal.alarm(5); os.close(1); signal.pause()",
+            "probe": 'print(\'{"status":"binding-verified"}\')',
+        }[fault]
+        executable = sys.executable if program is not None else str(tmp_path / "missing")
+        pid = spawn(executable, [executable, "-I", "-S", "-B", "-c", program or ""], env, **kwargs)
+        return pid
+
+    def track_close(fd):
+        close(fd)
+        closed.append(fd)
+        if fault == "parent-close" and fd == write_fd:
+            raise OSError("injected parent-side failure after OS spawn and close")
+
+    def track_wait(waited_pid, options):
+        if fault == "wait" and not reaped:
+            reaped.append("fault")
+            raise OSError("injected failure before waitpid")
+        waited, status = waitpid(waited_pid, options)
+        if waited:
+            reaped.append(os.waitstatus_to_exitcode(status))
+        return waited, status
+
+    def track_probe(group):
+        probed.append(group)
+        if fault == "probe":
+            raise PermissionError("injected unavailable group probe")
+        return absent(group)
+
+    def track_signal(group, sig):
+        if sig:
+            killed.append((group, sig))
+        killpg(group, sig)
+
+    monkeypatch.setattr(os, "pipe", track_pipe)
+    monkeypatch.setattr(os, "posix_spawn", track_spawn)
+    monkeypatch.setattr(os, "close", track_close)
+    monkeypatch.setattr(os, "waitpid", track_wait)
+    monkeypatch.setattr(os, "killpg", track_signal)
+    monkeypatch.setattr(observer, "_absent_group", track_probe)
+    with pytest.raises(SystemExit) as error:
+        _invoke_parent(monkeypatch, tmp_path, "--binding-only")
+    assert error.value.code == 1
+    assert capsys.readouterr() == ("", "six-row observer aborted; no authorized result\n")
+    assert len(closed) == 2
+    assert killed == ([(pid, signal.SIGKILL)] if fault in ("parent-close", "wait") else [])
+    if fault == "spawn":
+        assert pid is None and not reaped and not probed
+    else:
+        assert reaped[-1] == (0 if fault == "probe" else -signal.SIGKILL)
+        assert probed == [pid] * (2 if fault == "probe" else 1)
+        monkeypatch.setattr(observer, "_absent_group", absent)
+        _assert_reaped(pid)
+
+
+def test_retirement_reap_and_group_checks_have_independent_budgets(monkeypatch):
+    clock = [0.]
+    kill = Mock(side_effect=PermissionError("signal refused"))
+    wait = Mock(return_value=(0, 0))
+    probe = Mock(return_value=False)
+    monkeypatch.setattr(observer.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(observer.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    monkeypatch.setattr(os, "killpg", kill)
+    monkeypatch.setattr(os, "waitpid", wait)
+    monkeypatch.setattr(observer, "_absent_group", probe)
+    with pytest.raises(TimeoutError):
+        observer._retire(1234, True)
+    kill.assert_called_once_with(1234, signal.SIGKILL)
+    assert wait.call_count >= 50 and probe.call_count >= 50
+    assert clock[0] == pytest.approx(10)
 
 
 def test_pinned_observer_mutation_refuses_before_import(tmp_path, monkeypatch):
