@@ -1,4 +1,6 @@
+from fractions import Fraction
 from itertools import product
+from math import ceil
 from random import Random
 
 import pytest
@@ -87,6 +89,13 @@ def test_pinned_experiment_and_costs():
     report = phase.run()
     assert report["measured_clear"]["phase_coefficients"] == 4096
     assert report["measured_clear"]["pinned_circuit_cases"] == 5442
+    for pack in report["modeled_packed_phases"].values():
+        assert pack["lanes"] == 256
+        assert pack["first_address"] == [0, 0]
+        assert pack["last_address"] == [0, 255]
+        assert pack["automorphisms"] == 1279
+        assert pack["dot_extrema"] == [-14_451_584, 14_451_584]
+        assert 0 < pack["max_generated_residual"] < pack["error_ceiling"]
     quote = report["estimated_only"]
     assert quote["polynomial_bytes"] == 65_536
     assert quote["dealer_payload_total_bytes"] == 14 << 20
@@ -95,3 +104,54 @@ def test_pinned_experiment_and_costs():
     assert quote["carry_wires_per_slot"] < 65_536
     assert quote["carry_online_per_slot_bytes"] == 5457
     assert quote["carry_online_total_bytes"] == 47_497_728
+
+
+@pytest.mark.parametrize("count,traces,pairs", [(128, 5, 7), (256, 4, 8)])
+def test_all_selected_addresses_backtrack_to_their_own_embedded_constant(count, traces, pairs):
+    elements, operations = phase.packing_schedule(count)
+    assert len(elements) == traces + pairs == 12
+    assert operations == count * traces + count - 1
+    for address in range(count):
+        source, weights = phase.backtrack_lane(count, address)
+        assert source == (address, 0, 4096)
+        assert weights == tuple(2**step for step in range(traces + pairs))
+        assert sum(weights) == 4095
+
+
+def test_exact_source_bounds_and_failed_margin():
+    symmetric = phase.packed_error_bound("symmetric_q")
+    public = phase.packed_error_bound("public_qp_to_q")
+    assert symmetric[0] == public[0] == Fraction(24_206_929_936_912_385, 274_877_644_802)
+    assert symmetric[0] < 88_065
+    assert symmetric[1:] == (22, 389_889_589_795_728_127)
+    assert public[1] == Fraction(563_361_733_365_805, 274_877_644_802)
+    assert public[1] < 2050
+    assert public[2] == 637_665_836_913_848_575
+    assert Fraction(public[2], phase.Q) < Fraction(136, 1_000_000)
+    boundary = Fraction((phase.SEAL_GAMMA - 3) * phase.Q, 2 * phase.SEAL_GAMMA)
+    assert phase.has_rounding_margin(ceil(boundary) - 1)
+    assert not phase.has_rounding_margin(boundary)
+    assert not phase.has_rounding_margin(ceil(boundary))
+    with pytest.raises(ValueError, match="failed analytic"):
+        phase.packed_error_bound("public_qp_to_q", switch_ceiling=phase.Q)
+    with pytest.raises(ValueError, match="invalid key-switch ceiling"):
+        phase.packed_error_bound("public_qp_to_q", switch_ceiling=88_064)
+    with pytest.raises(ValueError, match="unsupported fresh"):
+        phase.packed_error_bound("public_q_at_q")
+
+
+def test_generated_premise_rejections():
+    activation, rows = phase.generated_packed_fixture(256)
+    phase.check_packed_fixture(activation, rows, scale=1)
+    zeros = (0,) * phase.WIDTH
+    for bad in (zeros, (-127, *zeros[1:]), (127, *zeros[1:])):
+        with pytest.raises(ValueError, match="zero or singleton"):
+            phase.check_packed_fixture(activation, (bad, *rows[1:]), scale=1)
+    with pytest.raises(ValueError, match="signed digit"):
+        phase.check_packed_fixture((128, *activation[1:]), rows, scale=1)
+    with pytest.raises(ValueError, match="signed digit"):
+        phase.check_packed_fixture(activation, ((-128, *rows[0][1:]), *rows[1:]), scale=1)
+    with pytest.raises(ValueError, match="scale"):
+        phase.check_packed_fixture(activation, rows, scale=2)
+    with pytest.raises(ValueError, match="without fillers"):
+        phase.check_packed_fixture(activation, rows[:-1], scale=1)

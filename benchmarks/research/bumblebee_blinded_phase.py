@@ -8,13 +8,14 @@ from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import product
-from math import floor, prod
+from math import ceil, floor, gcd, prod
 from operator import add, sub
 from random import Random
 import json
 
+from pllm.runtime.coefficient_repacking import DEGREE, geometry
 
-DEGREE = 4096
+
 DATA_MODULI = (68_719_230_977, 68_719_403_009)
 SPECIAL_MODULUS = 137_438_822_401
 Q = prod(DATA_MODULI)
@@ -25,6 +26,10 @@ INPUT_WIDTHS = (37, 37, 31)
 PACKED_PRODUCTS = 56
 SELECTED_COEFFICIENTS = 8_704
 RING64 = 1 << 64
+WIDTH = 896
+DIGIT_MAX = 127
+CBD_MAX = 21
+PACK_COUNTS = (128, 256)
 
 type Polynomial = tuple[int, ...]
 
@@ -242,7 +247,146 @@ def seal_rounding_model(phase):
 def seal_rounding_margin(phase, unwrapped_code):
     """Sufficient honest-code condition, in integer numerator units."""
     error = abs(T * phase - Q * unwrapped_code)
-    return SEAL_GAMMA * (Q - 2 * error) > 3 * Q
+    return has_rounding_margin(error)
+
+
+def has_rounding_margin(error):
+    return 0 <= error and SEAL_GAMMA * (Q - 2 * error) > 3 * Q
+
+
+def packing_schedule(count):
+    padded, elements, operations = geometry(DEGREE, count)
+    if padded != count or count not in PACK_COUNTS:
+        raise ValueError("expected a 128- or 256-lane owned pack without fillers")
+    return elements, operations
+
+
+def backtrack_lane(count, address):
+    """Return (input lane, coefficient, weight) and the selected switch weights."""
+    elements, _ = packing_schedule(count)
+    if not 0 <= address < count:
+        raise ValueError("packed address out of range")
+    lane = 0
+    weight = 1
+    switches = []
+    for element in elements:
+        h = DEGREE // (element - 1)
+        # At multiples of h, g=1+N/h fixes the index mod N and
+        # contributes sign (-1)^(address/h). g is invertible mod 2N.
+        if address % h or gcd(element, 2 * DEGREE) != 1:
+            raise AssertionError("invalid Galois preimage")
+        exponent = address * element % (2 * DEGREE)
+        if exponent % DEGREE != address:
+            raise AssertionError("Galois map moved the selected address")
+        switches.append(weight)
+        if h < count:
+            # total + g(diff) doubles left if sign=+1 and shifted right
+            # if sign=-1. Selecting right undoes the positive shift by h.
+            if exponent >= DEGREE:
+                lane += h
+                address -= h
+        elif address != 0 or exponent >= DEGREE:
+            raise AssertionError("trace must backtrack to the embedded constant")
+        weight *= 2
+    return (lane, address, weight), tuple(switches)
+
+
+def packed_error_bound(encryption, *, switch_ceiling=None):
+    """Conditional SEAL 4.3.3 bounds; inputs are public profile constants only."""
+    rounding = Fraction(DEGREE + 1, 2)
+    switch = Fraction(CBD_MAX * DEGREE * (sum(DATA_MODULI) - 2), SPECIAL_MODULUS) + rounding
+    if encryption == "symmetric_q":
+        fresh = Fraction(CBD_MAX + 1)
+    elif encryption == "public_qp_to_q":
+        fresh = Fraction(CBD_MAX * (2 * DEGREE + 1), SPECIAL_MODULUS) + rounding + 1
+    else:
+        raise ValueError("unsupported fresh encryption path")
+    switch_ceiling = ceil(switch) if switch_ceiling is None else switch_ceiling
+    if switch_ceiling < switch:
+        raise ValueError("invalid key-switch ceiling")
+    error = T * ((DEGREE - 1) * switch_ceiling + WIDTH * DIGIT_MAX * ceil(fresh))
+    if not has_rounding_margin(error):
+        raise ValueError("failed analytic rounding margin")
+    return switch, fresh, error
+
+
+def check_packed_fixture(activation, rows, *, scale):
+    """Generated-only premise guard; do not use to inspect private production weights."""
+    packing_schedule(len(rows))
+    if scale != 1:
+        raise ValueError("unsupported BFV ciphertext scale")
+    for digits in (activation, *rows):
+        if len(digits) != WIDTH or any(type(d) is not int or abs(d) > DIGIT_MAX for d in digits):
+            raise ValueError("unsupported signed digit or width")
+    for row in rows:
+        if sum(d != 0 for d in row) < 2:
+            raise ValueError("unsupported zero or singleton weight row")
+
+
+def generated_packed_fixture(count):
+    packing_schedule(count)
+    activation = tuple((-1)**j * DIGIT_MAX for j in range(WIDTH))
+    rows = [activation, tuple(-x for x in activation)]
+    rows.append((1, 1) + (0,) * (WIDTH - 2))  # supported zero dot
+    rows.extend((lane - count // 2, 1, *activation[2:]) for lane in range(3, count))
+    return activation, tuple(rows)
+
+
+def packed_phase_cases(encryption, count, rng):
+    """Inject modeled phase errors, never execute SEAL or infer its samples."""
+    activation, rows = generated_packed_fixture(count)
+    check_packed_fixture(activation, rows, scale=1)
+    switch, fresh, error = packed_error_bound(encryption)
+    # Key-switch terms and fresh error align in both directions across lanes.
+    # These are synthetic errors inside the proven envelopes, not HE samples.
+    inverse = pow(DEGREE, -1, Q)
+    for qi in DATA_MODULI:
+        limb_inverse = pow((qi + 1) // 2, DEGREE.bit_length() - 1, qi)
+        if inverse % qi != limb_inverse or DEGREE * limb_inverse % qi != 1:
+            raise AssertionError("modular pre-scaling differs from native source")
+    phases = [0] * DEGREE
+    dots = []
+    max_residual = 0
+    # SEAL scales the canonical plaintext residue with (t+1)/2;
+    # subtract Q for negative digits to select the signed lift.
+    scaled = tuple((Q * (a % T) + (T + 1) // 2) // T - (Q if a < 0 else 0) for a in activation)
+    for lane, row in enumerate(rows):
+        source, weights = backtrack_lane(count, lane)
+        if source != (lane, 0, DEGREE) or sum(weights) != DEGREE - 1:
+            raise AssertionError("wrong source address or gain")
+        dot = sum(a * w for a, w in zip(activation, row, strict=True))
+        direction = -1 if lane % 2 else 1
+        before_pack = sum(a * w for a, w in zip(scaled, row, strict=True))
+        before_pack += direction * floor(fresh - 1) * sum(map(abs, row))
+        phases[lane] = (source[2] * (before_pack * inverse % Q)
+                        + direction * floor(switch) * sum(weights)) % Q
+        residual = (T * phases[lane] - Q * dot + Q * T // 2) % (Q * T) - Q * T // 2
+        if abs(residual) > error or not has_rounding_margin(abs(residual)):
+            raise AssertionError("modeled packed phase escaped its error envelope")
+        max_residual = max(max_residual, abs(residual))
+        dots.append(dot)
+    key = (1, -1) + (0,) * (DEGREE - 2)
+    c1 = uniform(rng, DEGREE, Q)
+    c0 = combine(Q, sub, phases, negacyclic(c1, key, Q))
+    dealer = GeneratedDealer(DEGREE, Q, rng)
+    provider, client = dealer.exchange(dealer.issue(), c0, c1, key)
+    for lane, dot in enumerate(dots):
+        left, right = provider.phase_share[lane], client.phase_share[lane]
+        if not (left + right) % Q == phase_oracle(c0, c1, key, Q, lane) == phases[lane]:
+            raise AssertionError("wrong packed phase")
+        words, expected = carry_check(left, right)
+        mask = rng.getrandbits(64)
+        masked, _ = carry_circuit(*words, mask)
+        if (expected != dot or (masked + mask) % RING64 != dot % RING64
+                or seal_rounding_model(phases[lane]) != dot % T):
+            raise AssertionError("generated packed rounding disagreement")
+    return {
+        "lanes": count, "first_address": [0, 0], "last_address": [0, count - 1],
+        "automorphisms": packing_schedule(count)[1], "switch_weight_per_address": DEGREE - 1,
+        "dot_extrema": [min(dots), max(dots)], "switch_bound": str(switch),
+        "fresh_bound": str(fresh), "error_ceiling": error,
+        "max_generated_residual": max_residual,
+    }
 
 
 def exact_opening_counts(secret, first_c1, second_c1):
@@ -358,6 +502,10 @@ def run():
             "toy_share_pairs": toy, "toy_joint_opening_bins": len(openings),
             "toy_assignments_per_bin": next(iter(openings.values())), "primitive_wires_per_slot": counts,
             "nearest_above_half": {"phase": near_half, "ideal": exact_at_half, "seal_source_model": seal_at_half},
+        },
+        "modeled_packed_phases": {
+            encryption: packed_phase_cases(encryption, 256, rng)
+            for encryption in ("symmetric_q", "public_qp_to_q")
         },
         "estimated_only": cost_quote(counts),
     }

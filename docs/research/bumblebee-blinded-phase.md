@@ -72,16 +72,134 @@ The upward half threshold can be delayed by up to \(3/(2\gamma)\) in
 and the source-derived kernel model gives `288253494`. This is a
 generated canonical phase witness; no backend executed.
 
-For an honest unwrapped expected integer code \(m\), a sufficient
-condition is a public analytic bound \(E\) on \(|tx-Qm|\), with
-\(\gamma(Q-2E)>3Q\). The bound must cover actual encryption scaling and
-noise, plaintext multiplication, coefficient extraction/packing,
-automorphisms and key-switch error, and all intermediate moduli. A
-positive observed noise budget or a successful sampled phase alone
-cannot establish this margin. The current clear model therefore
-qualifies ideal rounding only; arbitrary canonical input parity would
-require modeling actual kernel rounding inside the shared reduction
-or an independently justified admissible domain.
+## Conditional packed-block bound from source
+
+For signed dot \(m\), use an integer lift \(x\) of the packed phase such
+that \(|tx-Qm|\le E\). The sufficient condition
+\(\gamma(Q-2E)>3Q\) leaves room for the RNS quotient correction in
+addition to ideal rounding. Restrict the theorem to the following
+source profile:
+
+- Unmodified SEAL tag `v4.3.3`, commit
+  `02a5c345a48281da2cdd382daec0ece02a3fae3f`. Use the BFV first-data
+  level in the ordered chain \((q_0,q_1,P)\to(q_0,q_1)\), with \(P\)
+  the special prime above. Use the 61-bit internal-prime selection and
+  the `decrypt_scale_and_round` kernel above. The ciphertexts have
+  size two, coefficient form, scale 1 and correction factor 1.
+- `SEAL_USE_GAUSSIAN_NOISE=OFF`, standard deviation 3.2 with the
+  [stock CBD sampler][sampler]: each side counts \(8+8+5\) bits, so
+  \(|e_j|\le21\) coefficientwise. Generate the secret with the stock
+  ternary sampler, and generate the public and Galois keys from that
+  same secret and key context. Public encryption also samples ternary
+  \(u\). Do not rely on independence, Hamming weight, a noise-budget
+  sample, or the configured deviation alone for these bounds. Build
+  options, patches, dependencies and bindings must preserve the
+  listed sampling and exact modular arithmetic branches.
+- Width 896, activation and reversed weight polynomial supported
+  on indices \(0,\ldots,895\); each signed digit is in
+  \([-127,127]\). This is the individual balanced radix-255 digit
+  bound (`low = word - 255*high`, `high = (word+127)//255`), not a
+  bound for the recombined word. Require at least two nonzero weights
+  per row: [SEAL's generic lift][plainlift] subtracts \(t\) for negative
+  coefficients modulo each \(q_i\); with fast lift active (\(q_i>t\)),
+  the negative monomial shortcut instead uses \(t-|w|\), and the zero
+  row can produce a forbidden transparent ciphertext. The pack's
+  own shifts use positive unit monomials with ciphertext negation if
+  needed, so they do not take the negative shortcut.
+  \(2\cdot895<N\), so coefficient 895 of the product is the signed
+  dot, without wrapped products. \(|m|\le896\cdot127^2=14{,}451{,}584<t/2\).
+
+**Fresh phase and switch errors.** [Plaintext scaling][scaling] adds
+\(\lfloor (Qa_{\mathrm{can}}+(t+1)/2)/t\rfloor\) to the fresh zero
+encryption at \(Q\), where \(a_{\mathrm{can}}=a\bmod t\).
+For a negative digit subtract \(Q\) from this lift; the result is
+within 1 of \(Qa/t\). Symmetric zero encryption directly at \(Q\)
+adds one CBD error, so the per-input phase error including scaling
+is bounded by 22. The [coefficient-pair benchmark][pair] instead uses
+public `Encryptor(context, public).encrypt`: [Encryptor][encryptor]
+encrypts zero at the previous \(QP\) level and drops \(P\) first.
+There the phase error is \(e_{\rm pk}u+e_0+e_1s\), of magnitude at most
+\(21(2N+1)\) coefficientwise. [RNSTool][rnsdrop] subtracts the centered
+\(P\)-residue of each of the two components and multiplies by \(P^{-1}\)
+modulo \(Q\); combining those component roundings contributes at most
+\((N+1)/2\) to the phase. Including scaling gives
+\(21(2N+1)/P+(N+1)/2+1<2050\). The
+[trained benchmark](../../examples/benchmarks/qwen_bumblebee_trained_key.py)
+has a separate `encrypt_symmetric` call; neither case covers another
+context or inferred encryption mode.
+
+For each coefficient-form Galois switch, [KeyGenerator][keygen]
+encrypts zero under the original secret at \(QP\) and adds
+\(P s(X^g)\) only on the decomposition key's own data limb. The other
+data limb and \(P\) carry only the encryption of zero. The
+[switch implementation][switch] uses the two canonical coefficient
+digits \(d_i\in[0,q_i-1]\), extending each to all limbs for NTT
+convolution. Summing the key products gives the transformed \(c_1\)
+secret term times \(P\), plus phase error \(\sum_i d_i e_i\).
+Each output error coefficient is bounded by
+\(21N(q_0+q_1-2)\). SEAL's BFV branch inverse-transforms the products,
+subtracts each component's centered \(P\)-residue using
+\((P-1)/2\), and divides by \(P\) modulo the data primes, then adds to
+the existing ciphertext. The resulting phase error has a lift
+bounded by
+\[
+ K\le \frac{21\cdot4096(q_0+q_1-2)}{P}+\frac{4097}{2}
+   = \frac{24206929936912385}{274877644802}<88065.
+\]
+The component corrections cost at most \(1/2\) for \(c_0\) and
+\(N/2\) after the negacyclic convolution of the \(c_1\) correction with
+ternary \(s\). This bounds each switch even when its input contains
+earlier errors.
+
+**Address and error weights.** The [Rust owner][nativepack] extracts
+\((b,a)\) at coefficient 895 with the negacyclic sign on the wrapped
+entries and embeds it with that same phase at coefficient zero.
+It multiplies both ciphertext polynomials by the inverse of 4096
+modulo each data prime (12 modular halvings). This is exact RNS
+pre-scaling of both signal and pre-pack error. The [Python owner][pack]
+traces at \(h=b,2b,\ldots,2048\) for padded count \(b\), then pairs at
+\(h=b/2,\ldots,1\). The generated owned cases fill \(b=128\) or \(256\)
+exactly; no extra zero encryptions. They use respectively five traces
+and seven pair levels, or four and eight, for 767 or 1,279 switches
+over the whole block.
+
+Backtrack from output address \(i\in[0,b)\). At a multiple \(k\) of
+\(h\), \(g=1+N/h\) fixes the index modulo \(N\) with sign
+\((-1)^{k/h}\); odd \(g\) is invertible modulo \(2N\), so no other
+coefficient maps there. In `total + g(diff)`, even \(k/h\) doubles the
+left input; odd \(k/h\) doubles the right input after undoing its
+shift by \(h\). Each merge thus clears the current address bit,
+selects the corresponding child, and introduces one switch error
+at that output address. After backtracking through \(h=1,2,\ldots,b/2\)
+the owner is \(i\) and the address is zero. Every preceding trace
+retains zero, doubles its input there, and introduces one new switch
+error. With initial weight 1, each reverse step charges the current
+weight to its switch and doubles the weight moving to its child.
+The twelve steps give input weight \(4096\) (canceling the exact
+inverse) and switch weights \(1,2,\ldots,2048\) in powers of two,
+summing to 4095. Hence pack addresses are \((0,i)\); no off-address
+embedded coefficient or independent-error assumption enters their
+bounds.
+
+**Result.** Define \(C=22\) for symmetric-at-\(Q\), \(C=2050\) for
+public-at-\(QP\)-then-drop. The public, uniform numerator ceiling is
+\[
+ E=t\,[4095\cdot88065+896\cdot127\,C].
+\]
+It is `389889589795728127` or `637665836913848575`, respectively. Both
+are below \(0.000136Q\) and satisfy the strict gamma inequality with
+exact integers. CPU controls backtrack every selected address in both
+geometries and compare modeled 256-lane phase/carry cases for both
+encryption paths, including signed maximal dots and a supported zero
+dot. Regressions reject zero/singleton weight rows, out-of-range
+digits, unsupported scale and a failed analytic margin; the canonical
+near-half disagreement remains a separate control. Nothing here
+inspects private weights or changes admitted behavior. Applying the
+bound to other blocks would require proving their actual plane and
+encryption premises without exposing rows. This is a source theorem
+and generated arithmetic check; linked-source verification and
+native observations are still open. It does not imply total parity,
+composed QK fit, security or admission.
 
 ## Resource estimates
 
@@ -120,34 +238,87 @@ before any admission decision.
 
 ## Next gate: one real generated packed SEAL block (unrun)
 
-1. Bind the exact installed TenSEAL/SEAL/native artifacts, first-data
-   parameter ID, data primes in order, special prime, BFV coefficient
-   form, size two, and Galois keys. Generate one 256-lane projection
-   block with the existing
-   [owned coefficient pack schedule](../../examples/benchmarks/qwen_bumblebee_coefficient_pair.py);
-   generate inputs and signed weights locally and compute each packed
-   dot by independent scalar arithmetic. Capture the packed object
-   before the current plaintext mask, using a test-only seam. Reject
-   unexpected level, layout, size, or coefficient indices.
-2. In a generated-only isolated oracle arm, compute the raw
-   \(c_0+c_1s\) coefficient residues independently per data limb
-   (bringing the secret into coefficient form if needed), reconstruct
-   each phase by CRT, and obtain SEAL's decrypt of the same packed
-   ciphertext. In the separated candidate arm use fresh pads, compare
-   all selected phase-share sums in the isolated oracle, and compare the
-   exact carry result to rational rounding, SEAL plaintext residues, and
-   the direct centered dots. Derive and check the sufficient honest
-   packed-error margin above for all selected addresses. Keep evaluated
-   ciphertext, key, raw phase and noise diagnostics out of peer frames.
-   In the isolated oracle separately try the crafted near-half phase
-   as a source-model check, without treating it as an honest pack.
-3. Reject any mismatch, unsupported shape, exhausted material, or
-   missing analytic margin. Record actual selected counts, setup and
-   online bytes, timing, and resource/retirement outcomes; keep the
-   existing caps and run under the monitored generated policy. A pass
-   would establish generated honest-block parity only.
+This is an implementation recipe for an explicitly opt-in isolated
+test, not an existing native selector. One block per selected encryption
+path; a public-path pass cannot certify symmetric encryption or vice versa.
+
+1. Before HE execution, bind the imported TenSEAL `sealapi` extension,
+   the actual SEAL code linked into or loaded by it, and the imported
+   PLLM `_native` artifact by resolved path and digest. Require
+   corresponding source/link provenance and generated build configuration
+   establishing the stock SEAL commit, CBD selection, sampler constants,
+   prime selection, BFV kernel and packing source above. A wheel version,
+   serialization header, dependency version declaration, or matching
+   samples do not establish linked-source verification; refuse if the
+   build cannot be bound. Bind actual scheme, degree, \(t\), ordered data
+   and key moduli and parameter IDs, `prev_context_data` (the key level
+   for the public case), first-data size/form/scale/correction factor,
+   and Galois key IDs and elements from `geometry(4096, 256)`. A test-only
+   linked probe may be needed where the binding cannot expose a premise.
+2. Use `generated_packed_fixture(256)` and `check_packed_fixture` before
+   encrypting; run the premise rejections separately. Reuse [coefficient
+   pair][pair] `_context`, `_polynomial`, and `save_frame`; generate keys
+   locally and explicitly choose public `encrypt` for the pair path
+   or secret-key `encrypt_symmetric` for the symmetric-at-\(Q\) path.
+   Call `_project_and_mask(..., pack_owned=capture)` with a test-local
+   wrapper that delegates its exact args to `packing.pack_lwes_owned`.
+   In that callback, immediately snapshot the returned packed object
+   **before** returning it to the caller (which mutates it in place),
+   and check all returned addresses and the 1,279 operations. Use
+   bounded serialization and reload the snapshot into a separate
+   object, or finish diagnostics inline before returning. Ignore the
+   downstream masked result. No production hook or routing edit needed.
+3. In the isolated test, independently read both packed ciphertext
+   components at both data primes. Obtain the coefficient-form secret
+   by inverse NTT of the key-level limbs in an isolated test-only reader
+   (e.g. same-linked SEAL probe using the context NTT tables on a copied
+   secret buffer). Check all signed coefficients are ternary and
+   consistent across limbs. For every \(i=0,\ldots,255\), use the scalar
+   negacyclic coefficient sum on each limb, independently CRT-compose
+   with the two primes, and set \(r_i\) to the centered residue of
+   \(t\,\mathrm{CRT}(c_0+c_1s)_i-Qm_i\) modulo \(tQ\), for scalar signed
+   dot \(m_i=\sum_j a_jw_{ij}\). Require \(|r_i|\le E\) and the strict
+   analytic margin independently of the observed errors.
+4. For this same packed object, CRT-compose `c0` and `c1` for the
+   blinded-phase fixture. Draw independent fresh uniform \(A,B,C_p\)
+   with an OS-backed RNG for the block, issue one slot, and burn it on
+   first evaluation or failure. For **all 256** selected addresses,
+   require the modeled role-share sum to equal the independent CRT
+   phase, and the reconstructed centered carry to equal direct rational
+   rounding and the exact signed dot. Compare its residue modulo \(t\)
+   against the same object's actual SEAL decryption (missing trailing
+   coefficients are zero).
+   The canonical near-half source mismatch is a separate control,
+   outside the honest-pack envelope. Reject missing premises, failed
+   margin, reused material or any lane mismatch before publishing.
+   Keep raw ciphertext, secret, pads, phase and per-lane residuals
+   inside the isolated test; no peer frames are required for this gate.
+5. Quote the 256-lane traced frontier (32 MiB raw ciphertext words),
+   twelve two-entry Galois keys (4.5 MiB raw), query, public key if
+   needed, retained key/NTT contexts, pair/trace workspace, bounded
+   pack/serialization and CRT/Python object overlap, and four pad plus
+   two opening polynomials (384 KiB raw). Charge the actual additional
+   snapshots, conversion scratch and carry strategy; these payload
+   floors are not RSS or a launch quote. Use the existing monitored
+   generated policy with unchanged caps, deadline, offline execution,
+   owned scratch and cleanup through verdict publication. Measure
+   aggregate RSS/headroom, pressure and swap, timing and retirement;
+   report observed local serialization/payload bytes separately from
+   modeled dealer, opening and carry traffic (zero peer network bytes
+   for this isolated fixture). This gate uses no checkpoint and
+   establishes generated pre-mask block parity only.
 
 [cmake]: https://github.com/OpenMined/TenSEAL/blob/v0.3.17/cmake/seal.cmake
 [bazel]: https://github.com/OpenMined/TenSEAL/blob/v0.3.17/tenseal/deps.bzl
 [rns]: https://github.com/microsoft/SEAL/blob/v4.3.3/native/src/seal/util/rns.cpp
 [resources]: ../../crates/pllm-garble/src/shared_circuit.rs
+[pair]: ../../examples/benchmarks/qwen_bumblebee_coefficient_pair.py
+[pack]: ../../python/pllm/runtime/coefficient_repacking.py
+[nativepack]: ../../crates/pllm-core/src/coefficient_repacking.rs
+[sampler]: https://github.com/microsoft/SEAL/blob/02a5c345a48281da2cdd382daec0ece02a3fae3f/native/src/seal/util/rlwe.cpp#L21-L101
+[plainlift]: https://github.com/microsoft/SEAL/blob/02a5c345a48281da2cdd382daec0ece02a3fae3f/native/src/seal/evaluator.cpp#L2014-L2121
+[scaling]: https://github.com/microsoft/SEAL/blob/02a5c345a48281da2cdd382daec0ece02a3fae3f/native/src/seal/util/scalingvariant.cpp#L69-L113
+[encryptor]: https://github.com/microsoft/SEAL/blob/02a5c345a48281da2cdd382daec0ece02a3fae3f/native/src/seal/encryptor.cpp#L122-L214
+[rnsdrop]: https://github.com/microsoft/SEAL/blob/02a5c345a48281da2cdd382daec0ece02a3fae3f/native/src/seal/util/rns.cpp#L789-L827
+[keygen]: https://github.com/microsoft/SEAL/blob/02a5c345a48281da2cdd382daec0ece02a3fae3f/native/src/seal/keygenerator.cpp#L301-L333
+[switch]: https://github.com/microsoft/SEAL/blob/02a5c345a48281da2cdd382daec0ece02a3fae3f/native/src/seal/evaluator.cpp#L2575-L2817
