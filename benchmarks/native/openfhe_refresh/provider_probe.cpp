@@ -1315,10 +1315,7 @@ CryptoContext<DCRTPoly> prepare_identity_context(const char* role, bool evaluato
     return context;
 }
 
-std::string generated_digest(const std::string& bytes) {
-    pllm::openfhe::RecordDigest digest;
-    require(blake2b(digest.data(), digest.size(), bytes.data(), bytes.size(), nullptr, 0) == 0,
-            "could not hash generated identity fixture");
+std::string digest_hex(const pllm::openfhe::RecordDigest& digest) {
     constexpr char digits[] = "0123456789abcdef";
     std::string hex;
     for (auto byte : digest) {
@@ -1326,6 +1323,13 @@ std::string generated_digest(const std::string& bytes) {
         hex += digits[byte & 15];
     }
     return hex;
+}
+
+std::string generated_digest(const std::string& bytes) {
+    pllm::openfhe::RecordDigest digest;
+    require(blake2b(digest.data(), digest.size(), bytes.data(), bytes.size(), nullptr, 0) == 0,
+            "could not hash generated identity fixture");
+    return digest_hex(digest);
 }
 
 std::string generated_digest(const double* inputs, std::size_t words) {
@@ -1864,13 +1868,57 @@ Ciphertext<DCRTPoly> evaluate_mlp(const CryptoContext<DCRTPoly>& context, Cipher
     return canonical_continuation(context, context->EvalAdd(delta, residual), entry_towers);
 }
 
+using Q54Custody = pllm::openfhe::Q54CiphertextCustody;
+using Q54Binding = pllm::openfhe::Q54CustodyBinding;
+
+Q54Binding q54_binding(const pllm::openfhe::RecordDigest& plan, const std::string& epoch, uint32_t phase,
+                       Q54Custody::Kind kind) {
+    const auto prefix = PackedBlock::max_rows + phase;
+    return {plan, epoch, phase, phase == 0 ? PackedBlock::max_rows : 1, 0, prefix,
+            prefix + (kind == Q54Custody::Kind::Kv)};
+}
+
+class GeneratedQ54Kv {
+public:
+    void restore_before_append(ResidentKV& state, const Q54Binding& previous) {
+        auto slot = std::move(slot_);
+        require(!state.key && !state.value && !state.negative_anchor, "Q54 restore needs an empty KV owner");
+        require(slot != nullptr, "missing or spent Q54 KV pair");
+        auto pair = slot->take_kv(previous);
+        state.key = std::move(pair[0]);
+        state.value = std::move(pair[1]);
+    }
+
+    void retire_after_heads(const CryptoContext<DCRTPoly>& context, ResidentKV& state, const Q54Binding& binding,
+                            bool final_phase) {
+        require(!slot_ && state.key.use_count() == 1 && state.value.use_count() == 1 && !state.negative_anchor,
+                "Q54 retirement needs sole KV owners");
+        if (!final_phase) {
+            auto slot = std::make_unique<Q54Custody>(context, binding, Q54Custody::Kind::Kv);
+            slot->seal_kv(state.key, state.value);
+            slot_ = std::move(slot);
+        }
+        state = {};
+    }
+
+    bool empty() const { return !slot_; }
+    void abort() noexcept { slot_.reset(); }
+
+private:
+    std::unique_ptr<Q54Custody> slot_;
+};
+
 template <typename ReadInput>
 void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedBlock& block,
                            const PackedPlan& plan, const std::vector<double>& diagonals,
                            std::vector<ResidentKV>& cache, std::size_t phase, bool final_phase,
                            const ReadInput& read_input, Ciphertext<DCRTPoly>* results,
-                           std::vector<Ciphertext<DCRTPoly>> qkv = {}, ContinuationKeys* keys = nullptr) {
+                           std::vector<Ciphertext<DCRTPoly>> qkv = {}, ContinuationKeys* keys = nullptr,
+                           GeneratedQ54Kv* sealed_kv = nullptr, const Q54Binding* kv_binding = nullptr) {
     const bool composed = !qkv.empty();
+    require(!sealed_kv || (kv_binding && keys && qkv.size() == 2 && block.heads == 2 && block.groups == 1 &&
+                           block.evaluator_centered && block.continuation && block.extra_tower && cache.size() == 1),
+            "invalid Q54 packed ownership schedule");
     const auto rows = phase == 0 ? PackedBlock::max_rows : 1;
     const auto prefix = PackedBlock::max_rows + phase;
     for (uint32_t group = 0; group < cache.size(); ++group) {
@@ -1880,7 +1928,20 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
             ? repack_attention_operand(context, qkv[1], AttentionOperand::Value, block.groups + group, 0, rows, prefix, block)
             : read_input(block.value_towers());
         auto anchor = phase == 0 && block.anchors() ? read_input(block.score_towers()) : nullptr;
+        if (sealed_kv) {
+            // The generated route has exactly one centered group. Retire the
+            // K/V projection tile before importing the previous pair.
+            qkv[1].reset();
+            if (phase != 0) {
+                sealed_kv->restore_before_append(cache[group], q54_binding(
+                    kv_binding->plan, kv_binding->epoch, phase - 1, Q54Custody::Kind::Kv));
+            }
+        }
         cache[group].append(context, std::move(key), std::move(value), anchor);
+        if (sealed_kv) {
+            check_continuation_state(context, cache[group].key, block.score_towers(), true);
+            check_continuation_state(context, cache[group].value, block.value_towers(), true);
+        }
     }
     if (composed) {
         qkv[1].reset();
@@ -1903,19 +1964,26 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
     const auto heads_per_group = block.heads / block.groups;
     for (uint32_t group = 0; group < block.groups; ++group) {
         auto& state = cache[group];
-        const auto key = state.negative_anchor ? context->EvalAdd(state.key, state.negative_anchor) : state.key;
-        for (uint32_t head = group * heads_per_group; head < (group + 1) * heads_per_group; ++head) {
-            auto query = keys ? std::move(queries[head])
-                              : (composed ? repack_query(head) : read_input(block.score_towers()));
-            std::vector<Ciphertext<DCRTPoly>> inputs{std::move(query), key, state.value};
-            if (!block.evaluator_centered) {
-                inputs.push_back(read_input(PackedBlock::shift_towers));
+        {
+            const auto key = state.negative_anchor ? context->EvalAdd(state.key, state.negative_anchor) : state.key;
+            for (uint32_t head = group * heads_per_group; head < (group + 1) * heads_per_group; ++head) {
+                std::vector<Ciphertext<DCRTPoly>> inputs;
+                inputs.reserve(block.evaluator_centered ? 3 : 4);
+                inputs.push_back(keys ? std::move(queries[head])
+                                      : (composed ? repack_query(head) : read_input(block.score_towers())));
+                inputs.push_back(key);
+                inputs.push_back(state.value);
+                if (!block.evaluator_centered) {
+                    inputs.push_back(read_input(PackedBlock::shift_towers));
+                }
+                auto activation = evaluate_packed_plan(context, plan, std::move(inputs), block.continuation);
+                accumulate_dense_projection(context, activation, diagonals.data() + head * head_coefficients, rows,
+                                             PackedBlock::width, PackedBlock::feature_stride, false, tiles);
             }
-            auto activation = evaluate_packed_plan(context, plan, std::move(inputs), block.continuation);
-            accumulate_dense_projection(context, activation, diagonals.data() + head * head_coefficients, rows,
-                                         PackedBlock::width, PackedBlock::feature_stride, false, tiles);
         }
-        if (final_phase) {
+        if (sealed_kv) {
+            sealed_kv->retire_after_heads(context, state, *kv_binding, final_phase);
+        } else if (final_phase) {
             state = {};
         }
     }
@@ -1968,7 +2036,10 @@ void read_leveled_tail(std::istream& plan, const CryptoContext<DCRTPoly>& contex
 // Dormant generated admission only. Callers exist only in the standalone check.
 constexpr std::size_t q54_generated_plan_bytes = 107584483;
 constexpr std::size_t q54_generated_fixture_bytes = 3 * 2 * refresh_slots * sizeof(double);
-constexpr char q54_generated_plan_digest[] = "0b079e8b008ff3a3289c922c165916d94560c9c18ce4a927d5e26e9f288aac9e";
+constexpr pllm::openfhe::RecordDigest q54_generated_plan_digest{
+    0x0b, 0x07, 0x9e, 0x8b, 0x00, 0x8f, 0xf3, 0xa3, 0x28, 0x9c, 0x92, 0x2c, 0x16, 0x59, 0x16, 0xd9,
+    0x45, 0x60, 0xc9, 0xc1, 0x8c, 0xe4, 0xa9, 0x27, 0xd5, 0xe2, 0x6e, 0x9f, 0x28, 0x8a, 0xac, 0x9e,
+};
 constexpr char q54_generated_fixture_digest[] = "ca44d0ca9cafeda3534c892b443357d6c311cab241dd7d460958f3e89e56d53c";
 
 struct GeneratedQ54Plan {
@@ -2040,7 +2111,7 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
             "wrong generated Q54 context");
     check_continuation_scales(context, profile.scale_modulus);
     require_no_evaluation_keys();
-    const auto bytes = read_generated_payload(wire, q54_generated_plan_bytes, q54_generated_plan_digest,
+    const auto bytes = read_generated_payload(wire, q54_generated_plan_bytes, digest_hex(q54_generated_plan_digest).c_str(),
                                                "generated Q54 provider plan pin differs");
     std::istringstream plan(bytes, std::ios::binary);
     return decode_generated_q54_plan(plan, context);
@@ -2050,6 +2121,159 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
     return read_generated_payload(wire, q54_generated_fixture_bytes, q54_generated_fixture_digest,
                                   "generated Q54 client fixture pin differs");
 }
+
+enum class Q54RequestOperand : uint32_t { Source, Skip };
+
+uint32_t q54_request_frame(uint32_t phase, Q54RequestOperand operand) {
+    require(phase < two_decode_phases, "invalid Q54 request phase");
+    return 0x51353400U + 2 * phase + static_cast<uint32_t>(operand);
+}
+
+uint32_t q54_request_towers(Q54RequestOperand operand) {
+    return operand == Q54RequestOperand::Source ? 54 : 20;
+}
+
+void write_q54_request_operand(std::ostream& request, const CryptoContext<DCRTPoly>& context,
+                               const std::string& epoch, uint32_t phase, Q54RequestOperand operand,
+                               const Ciphertext<DCRTPoly>& value) {
+    require(value && value->GetKeyTag() == epoch, "Q54 request operand belongs to another epoch");
+    const auto towers = q54_request_towers(operand);
+    const auto digest = pllm::openfhe::write_bound_ciphertext_frame(
+        request, q54_request_frame(phase, operand), epoch, *ciphertext_basis(context, towers),
+        [&](std::ostream& frame) { write_refresh_ciphertext(frame, context, value, towers, refresh_slots, true); });
+    require(static_cast<bool>(request.write(reinterpret_cast<const char*>(digest.data()), digest.size())),
+            "Q54 request digest write failed");
+}
+
+Ciphertext<DCRTPoly> read_q54_request_operand(std::istream& request, const CryptoContext<DCRTPoly>& context,
+                                            const std::string& epoch, uint32_t phase, Q54RequestOperand operand) {
+    const auto towers = q54_request_towers(operand);
+    Ciphertext<DCRTPoly> value;
+    const auto digest = pllm::openfhe::read_bound_ciphertext_frame(
+        request, q54_request_frame(phase, operand), epoch, *ciphertext_basis(context, towers),
+        [&](std::istream& frame) { value = read_refresh_ciphertext(frame, context, epoch, towers, refresh_slots, true); });
+    pllm::openfhe::RecordDigest received{};
+    require(static_cast<bool>(request.read(reinterpret_cast<char*>(received.data()), received.size())) &&
+                received == digest, "Q54 request frame binding differs");
+    require(value.use_count() == 1, "Q54 request operand has a second owner");
+    return value;
+}
+
+// Only the client owns the fixture stream and its supplied secret. Process
+// the pinned (source, skip) bytes in order without keeping both encryptions.
+[[maybe_unused]] void write_generated_q54_request(std::ostream& request, std::istream& client_fixture,
+                                                  const PrivateKey<DCRTPoly>& secret) {
+    require(secret != nullptr, "missing Q54 client secret");
+    const auto context = secret->GetCryptoContext();
+    require(context->GetRingDimension() == composed_ring &&
+                context->GetCryptoParameters()->GetElementParams()->GetParams().size() == 54,
+            "wrong generated Q54 client context");
+    const auto& epoch = secret->GetKeyTag();
+    std::istringstream fixture(read_generated_q54_client_fixture(client_fixture), std::ios::binary);
+    for (uint32_t phase = 0; phase < two_decode_phases; ++phase) {
+        for (const auto operand : {Q54RequestOperand::Source, Q54RequestOperand::Skip}) {
+            std::vector<double> slots(refresh_slots);
+            for (auto& slot : slots) {
+                slot = read_f64(fixture, "short Q54 client operand");
+            }
+            const auto plain = context->MakeCKKSPackedPlaintext(
+                slots, 1, 54 - q54_request_towers(operand), nullptr, refresh_slots);
+            write_q54_request_operand(request, context, epoch, phase, operand, context->Encrypt(secret, plain));
+        }
+    }
+    pllm::openfhe::require_end_of_key_stream(fixture);
+}
+
+// Internal tail boundary only. The caller moves the original into RMS in a
+// later slice. The token keeps the private sealed copy tied to that boundary.
+class GeneratedQ54Prefix;
+class GeneratedQ54TailInput {
+public:
+    GeneratedQ54TailInput(const CryptoContext<DCRTPoly>& context, const Q54Binding& binding,
+                          Ciphertext<DCRTPoly>&& original)
+        : sealed_(std::make_shared<Q54Custody>(context, binding, Q54Custody::Kind::Residual)),
+          original_(std::move(original)) {
+        sealed_->seal_residual(original_);
+    }
+
+    GeneratedQ54TailInput(GeneratedQ54TailInput&&) = default;
+
+    Ciphertext<DCRTPoly> take_original_for_tail() {
+        require(sealed_ && original_.use_count() == 1, "Q54 tail needs the sole residual owner");
+        return std::move(original_);
+    }
+
+private:
+    friend class GeneratedQ54Prefix;
+    std::shared_ptr<Q54Custody> sealed_;
+    Ciphertext<DCRTPoly> original_;
+};
+
+class GeneratedQ54Prefix {
+public:
+    GeneratedQ54Prefix(std::istream& plan, const CryptoContext<DCRTPoly>& context)
+        : plan_(read_generated_q54_plan(plan, context)), context_(context) {}
+
+    GeneratedQ54TailInput evaluate(ContinuationKeys& keys, std::istream& request, uint32_t phase) {
+        try {
+            const auto& context = context_;
+            require(!failed_ && phase == next_phase_ && phase < two_decode_phases &&
+                        previous_original_.expired() && previous_seal_.expired() &&
+                        kv_.empty() == (phase == 0), "Q54 prefix ownership or phase differs");
+            const auto& epoch = keys.tag();
+            require(next_phase_ == 0 || epoch == epoch_, "Q54 prefix epoch differs");
+            epoch_ = epoch;
+            auto binding = q54_binding(q54_generated_plan_digest, epoch, phase, Q54Custody::Kind::Kv);
+            keys.enter(KeyStage::Norm);
+            std::vector<Ciphertext<DCRTPoly>> input;
+            input.push_back(read_q54_request_operand(request, context, epoch, phase, Q54RequestOperand::Source));
+            auto normalized = evaluate_packed_plan(context, plan_.normalization[phase], std::move(input), true);
+            keys.enter(KeyStage::Qkv);
+            auto qkv = evaluate_unary_dense(context, normalized, plan_.qkv[phase]);
+            normalized.reset();
+            for (const auto& tile : qkv) {
+                check_continuation_state(context, tile, 44, true);
+            }
+            keys.enter(KeyStage::Repack);
+
+            constexpr PackedBlock block{2, 1, true, true, true};
+            std::vector<ResidentKV> cache(block.groups);
+            const bool final_phase = phase + 1 == two_decode_phases;
+            const auto read_skip = [&](uint32_t towers) {
+                require(towers == 20, "Q54 packed block requested a non-skip input");
+                return read_q54_request_operand(request, context, epoch, phase, Q54RequestOperand::Skip);
+            };
+            Ciphertext<DCRTPoly> residual;
+            evaluate_packed_block(context, block, plan_.attention[phase], plan_.output_projection, cache, phase,
+                                  final_phase, read_skip, &residual, std::move(qkv), &keys, &kv_, &binding);
+            require(kv_.empty() == final_phase && !cache[0].key && !cache[0].value,
+                    "Q54 KV retirement differs");
+            if (final_phase) {
+                pllm::openfhe::require_end_of_key_stream(request);
+            }
+            GeneratedQ54TailInput tail(context,
+                q54_binding(q54_generated_plan_digest, epoch, phase, Q54Custody::Kind::Residual), std::move(residual));
+            previous_original_ = tail.original_;
+            previous_seal_ = tail.sealed_;
+            ++next_phase_;
+            return tail;
+        } catch (...) {
+            failed_ = true;
+            kv_.abort();
+            throw;
+        }
+    }
+
+private:
+    GeneratedQ54Plan plan_;
+    CryptoContext<DCRTPoly> context_;
+    GeneratedQ54Kv kv_;
+    std::weak_ptr<CiphertextImpl<DCRTPoly>> previous_original_;
+    std::weak_ptr<Q54Custody> previous_seal_;
+    std::string epoch_;
+    uint32_t next_phase_ = 0;
+    bool failed_ = false;
+};
 
 enum class RmsArm : uint8_t {
     Eval = 0, Identity = 1, Rotate = 2, Double = 3, Forward = 4, Reverse = 5,

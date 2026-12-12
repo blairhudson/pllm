@@ -79,6 +79,98 @@ void check_wrong_context(const char* plan_path) {
     CryptoContextFactory<DCRTPoly>::ReleaseAllContexts();
 }
 
+// Dormant definitions for the next linked review. Synthetic canonical RNS
+// words exercise ownership/transport only; no key generation or HE oracle.
+[[maybe_unused]] void check_generated_q54_prefix_boundaries(const CryptoContext<DCRTPoly>& context) {
+    const std::string epoch(32, 'a');
+    const auto make = [&](uint32_t towers) {
+        const auto level = 54 - towers;
+        const auto basis = ciphertext_basis(context, towers);
+        auto value = std::make_shared<CiphertextImpl<DCRTPoly>>(context, epoch, CKKS_PACKED_ENCODING);
+        std::vector<DCRTPoly> elements;
+        elements.emplace_back(basis, Format::EVALUATION, true);
+        elements.emplace_back(basis, Format::EVALUATION, true);
+        value->SetElements(std::move(elements));
+        value->SetSlots(refresh_slots);
+        value->SetLevel(level);
+        value->SetNoiseScaleDeg(1);
+        value->SetScalingFactor(nominal_scale(context, level));
+        return value;
+    };
+    const auto binding = [&](uint32_t phase) {
+        return q54_binding(q54_generated_plan_digest, epoch, phase, Q54Custody::Kind::Kv);
+    };
+    ResidentKV state;
+    GeneratedQ54Kv kv;
+    expect_refusal(context, "missing or spent Q54 KV pair", [&] { kv.restore_before_append(state, binding(0)); });
+    state.key = make(43);
+    state.value = make(24);
+    {
+        auto alias = state.value;
+        expect_refusal(context, "Q54 retirement needs sole KV owners", [&] {
+            kv.retire_after_heads(context, state, binding(0), false);
+        });
+        require(kv.empty(), "alias refusal sealed a KV pair");
+    }
+    kv.retire_after_heads(context, state, binding(0), false);
+    expect_refusal(context, "Q54 custody binding differs", [&] { kv.restore_before_append(state, binding(1)); });
+    require(kv.empty() && !state.key && !state.value, "stale restore released a pair or left a replayable slot");
+
+    state.key = make(43);
+    state.value = make(24);
+    kv.retire_after_heads(context, state, binding(0), false);
+    state.key = make(43);
+    expect_refusal(context, "Q54 restore needs an empty KV owner", [&] { kv.restore_before_append(state, binding(0)); });
+    require(kv.empty() && state.key && !state.value, "occupied restore changed resident KV or left a replayable slot");
+    state.key.reset();
+
+    state.key = make(43);
+    state.value = make(24);
+    for (uint32_t phase = 0; phase < 2; ++phase) {
+        const auto expected = binding(phase);
+        kv.retire_after_heads(context, state, expected, false);
+        require(!state.key && !state.value, "Q54 original KV survived retirement");
+        kv.restore_before_append(state, expected);
+        require(kv.empty() && state.key.use_count() == 1 && state.value.use_count() == 1,
+                "Q54 restore did not transfer sole KV ownership");
+        check_continuation_state(context, state.key, 43, true);
+        check_continuation_state(context, state.value, 24, true);
+    }
+    kv.retire_after_heads(context, state, binding(2), true);
+    expect_refusal(context, "missing or spent Q54 KV pair", [&] { kv.restore_before_append(state, binding(1)); });
+    require(kv.empty() && !state.key && !state.value, "Q54 final discard retained KV");
+
+    std::stringstream frame(std::ios::in | std::ios::out | std::ios::binary);
+    write_q54_request_operand(frame, context, epoch, 1, Q54RequestOperand::Skip, make(20));
+    const auto read_skip = [&](const std::string& expected_epoch, uint32_t phase) {
+        frame.clear();
+        frame.seekg(0);
+        return read_q54_request_operand(frame, context, expected_epoch, phase, Q54RequestOperand::Skip);
+    };
+    expect_refusal(context, "Q54 request frame binding differs", [&] { read_skip(epoch, 2); });
+    expect_refusal(context, "Q54 request frame binding differs", [&] { read_skip(std::string(32, 'b'), 1); });
+    auto skip = read_skip(epoch, 1);
+    require(skip.use_count() == 1 && skip->GetKeyTag() == epoch, "Q54 skip did not transfer sole ownership");
+    check_continuation_state(context, skip, 20, true);
+    pllm::openfhe::require_end_of_key_stream(frame);
+
+    const auto residual_binding = q54_binding(q54_generated_plan_digest, epoch, 1, Q54Custody::Kind::Residual);
+    {
+        auto alias = skip;
+        expect_refusal(context, "Q54 custody requires a sole ciphertext owner", [&] {
+            GeneratedQ54TailInput tail(context, residual_binding, std::move(skip));
+        });
+        require(!skip && alias.use_count() == 1, "Q54 rejected tail retained a ciphertext");
+    }
+    auto residual = make(20);
+    std::weak_ptr<CiphertextImpl<DCRTPoly>> original = residual;
+    GeneratedQ54TailInput tail(context, residual_binding, std::move(residual));
+    auto into_rms = tail.take_original_for_tail();
+    require(!residual && !original.owner_before(into_rms) && !into_rms.owner_before(original) && into_rms.use_count() == 1,
+            "Q54 tail failed to transfer the identical sole residual");
+    expect_refusal(context, "Q54 tail needs the sole residual owner", [&] { tail.take_original_for_tail(); });
+}
+
 void check_refusals(const char* plan_path, const char* client_path, const CryptoContext<DCRTPoly>& context) {
     constexpr auto plan_pin = "generated Q54 provider plan pin differs";
     constexpr auto client_pin = "generated Q54 client fixture pin differs";
@@ -92,7 +184,8 @@ void check_refusals(const char* plan_path, const char* client_path, const Crypto
     }
 
     auto file = open_fixture(plan_path);
-    auto bytes = read_generated_payload(file, q54_generated_plan_bytes, q54_generated_plan_digest, plan_pin);
+    auto bytes = read_generated_payload(file, q54_generated_plan_bytes, digest_hex(q54_generated_plan_digest).c_str(),
+                                        plan_pin);
     auto reject_plan = [&] {
         std::istringstream wire(bytes, std::ios::binary);
         expect_refusal(context, plan_pin, [&] { read_generated_q54_plan(wire, context); });

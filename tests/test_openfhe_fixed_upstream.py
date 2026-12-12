@@ -278,9 +278,11 @@ def test_sealed_generated_wire_and_independent_client_pairing(sealed):
         196_608, "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745",
     )
     provider_cpp = (Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh/provider_probe.cpp").read_text()
-    for name, payload in (("plan", plan), ("fixture", client)):
-        digest = blake2b(payload, digest_size=32).hexdigest()
-        assert f'q54_generated_{name}_digest[] = "{digest}";' in provider_cpp
+    native_plan_pin = provider_cpp.split("q54_generated_plan_digest{", 1)[1].split("};", 1)[0]
+    assert bytes(int(word, 16) for word in native_plan_pin.split(",") if word.strip()) == blake2b(
+        plan, digest_size=32,
+    ).digest()
+    assert f'q54_generated_fixture_digest[] = "{blake2b(client, digest_size=32).hexdigest()}";' in provider_cpp
 
     manifest = b"pllm/ckks-fixed-continuation-pre64-sealed/v1\0"
     assert plan[:len(manifest)] == manifest
@@ -369,10 +371,18 @@ def test_sealed_generated_client_and_clear_predecessor_pins(sealed, monkeypatch)
 def test_sealed_generated_quote_cadence_and_refusals(sealed, monkeypatch):
     candidate, _, _ = sealed
     quote = upstream._sealed_continuation_quote(candidate)
-    assert quote["stage_towers"] == {"input_rms": 634, "attention_with_coowners": 488, "tail_rms": 193, "tail_mlp": 119}
+    assert quote["stage_towers"] == {
+        "input_rms": 634, "qkv_dense": 539, "kv_restore_append": 264, "repack": 462,
+        "attention_with_coowners": 488, "output_dense": 341, "residual_add_seal": 60,
+        "tail_rms": 193, "tail_mlp": 119,
+    }
+    assert quote["kv_spool_prefixes"] == [(4, 5), (5, 6)]
     mib = 1 << 20
     assert quote["stage_towers"]["tail_mlp"] - (8 * 10 + 4 * 9) == 3
     assert quote["stage_coefficient_bytes"]["tail_mlp"] - 2 * 116 * mib == (6 + 10) * mib
+    assert quote["stage_coefficient_bytes"]["qkv_dense"] == (2 * 539 + 45) * mib
+    assert quote["stage_coefficient_bytes"]["repack"] == (2 * 462 + 44) * mib + 36 * 32768
+    assert quote["stage_coefficient_bytes"]["output_dense"] == (2 * 341 + 21) * mib
     assert max(quote["stage_coefficient_bytes"].values()) == 2 * 634 * mib
     assert quote["key_spool"]["stage_key_counts"] == [[7, 2, 4, 6, 6]] * 3
     assert quote["key_spool"]["read_bytes"] == 36 * (296 << 20)

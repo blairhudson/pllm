@@ -450,3 +450,37 @@ refusal, phase and append refusal, parsed tower cuts and rotation sets.
 Only leveled operations for public rotation-index lookup are enabled;
 PKE is disabled and evaluation-key registries must stay empty. No
 encrypted source, skip, KV or tail stage executes in this check.
+
+### Dormant generated evaluator prefix
+
+The client encrypts one fixture operand at a time: Q54 source then Q20
+skip in each of the three phases. The inherited request stream binds
+each ciphertext's role, phase, epoch and basis with a 32-byte digest.
+The evaluator reads source into the input RMS and reads skip only after
+attention, KV retirement and output projection. The final phase checks
+request EOF before handing the computed Q20 residual to the internal
+tail boundary.
+
+The evaluator restores Q43/Q24 immediately before append, after
+dropping the K/V projection tile. Both heads borrow the resident
+pair. After their temporary owners expire, phases 0 and 1 seal one
+pair (4→5 and 5→6); phase 2 discards it. The Q20 tail boundary token
+seals the computed residual and transfers the original once. The
+prefix requires both the original and token to retire before advancing.
+The existing key owner still expects its MLP stage before the next
+Norm; the tail implementation will own that transition.
+
+Additional modeled peaks (ciphertext towers) are 539 at QKV dense,
+264 at restore/append, 462 at repack, 341 at output dense, and 60 at
+residual add/seal. QKV dense, repack and output dense also charge one
+Q45, Q44 and Q21 plaintext, respectively. Repack charges its 36
+clear masks. These remain below input RMS, leaving the modeled
+aggregate at 7,744,199,620 B and conservative scratch at 3,159,039,018 B.
+One KV pair and one residual record can coexist on disk; KV and R20
+do not coexist as live operands. No resource measurements were taken.
+
+`check_generated_q54_prefix_boundaries` in `q54_parser_test.cpp`
+defines synthetic no-key regressions for phase and epoch refusal,
+occupied and stale KV restoration, alias rejection, final discard,
+zero pair on refused restoration, and one-use Q20 ownership transfer.
+It is dormant; the frozen no-key parser command above does not call it.
