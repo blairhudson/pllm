@@ -1923,13 +1923,33 @@ pub(in crate::replicated_decoder::source::compact_publisher) fn with_tied_geomet
         p.compact_start().unwrap();
         assert!(p.shapes().iter().all(|(key, _)| key != "lm_head.weight"));
         feed_replay_fixture(p, QFixture::SignedZero, |p, key, offset, bytes| {
-            if key != EMBEDDING {
-                return p.append_compact_typed(key, offset, bytes);
+            // Arm per frame so earlier successful appends cannot fill the
+            // trace. The last point distinguishes admission from a refusal
+            // inside the checked append, before the failed owner is retired.
+            let root = owner(p).payload().unwrap().root.budget() as *const _ as usize;
+            let admission = seal_resize_probe::arm(root);
+            let (operation, result) = if key == EMBEDDING {
+                let bytes: Vec<_> = (offset..offset + bytes.len() / 4)
+                    .flat_map(|i| (if i == 0 { -0.0f32 } else { 0.25f32 }).to_le_bytes())
+                    .collect();
+                ("append_geometry_pair", append_geometry_pair(p, key, offset, &bytes, true, |_, offset| offset))
+            } else {
+                ("append_compact_typed", p.append_compact_typed(key, offset, bytes))
+            };
+            if let Err(error) = result {
+                let trace = admission.trace();
+                let last = trace.events[..trace.len].last().copied().flatten();
+                let debit = trace.events[..trace.len].iter().flatten()
+                    .find(|event| event.point == seal_resize_probe::Point::BeforeDebit);
+                panic!(
+                    "tied fixture {operation}: {error:?}; key={key}, word_offset={offset}, frame_bytes={}, \
+                     last_phase_point={:?}, requested_work={:?}, ledger_before_debit(used,limit,burned)={:?}, \
+                     ledger_at_last_point(used,limit,burned)={:?}",
+                    bytes.len(), last.map(|event| event.point), debit.map(|event| event.visits),
+                    debit.map(|event| event.ledger), last.map(|event| event.ledger),
+                );
             }
-            let bytes: Vec<_> = (offset..offset + bytes.len() / 4)
-                .flat_map(|i| (if i == 0 { -0.0f32 } else { 0.25f32 }).to_le_bytes())
-                .collect();
-            append_geometry_pair(p, key, offset, &bytes, true, |_, offset| offset)
+            Ok(())
         }).unwrap();
         body(p, EMBEDDING);
     });
