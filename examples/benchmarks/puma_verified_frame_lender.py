@@ -55,14 +55,17 @@ def issue_windows(encoded, window):
 
 
 class Receipt:
-    def __init__(self, root, index, raw_file, encoded_file, reference, window=FRAME):
+    def __init__(
+        self, root, index, raw_file, encoded_file, reference, window=FRAME, *, scanner=None
+    ):
         self.root = root
         self.index = index
         self.files = (raw_file, encoded_file)
         self.raw = (len(reference.raw), sha(reference.raw))
-        self.encoded = (
-            len(reference.encoded), sha(reference.encoded), issue_windows(reference.encoded, window)
+        full, slabs = scanner if scanner is not None else (
+            sha(reference.encoded), issue_windows(reference.encoded, window)
         )
+        self.encoded = (len(reference.encoded), full, slabs)
         self.window = window
 
     def take_files(self):

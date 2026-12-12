@@ -579,15 +579,20 @@ def authentication_screen(table, body, biases, gamma, width, blocks, remaining, 
     }
 
 
-def qwen_4_plus_2_ledger():
-    """Reconcile disjoint, partial quotes; do not use these for admission."""
+def qwen_4_plus_2_plain_matrices():
+    """Public matrix geometry eligible for the no-gamma/no-norm fixed loop."""
     layers, width, intermediate, kv, vocab = 24, 896, 4864, 128, 151_936
-    # Match pinned_qwen_metadata_inventory_and_legacy_negative_screen.
     # The embedding and LM head share one source tensor.
-    matrices = [(vocab, width)] + layers * [
+    return [(vocab, width)] + layers * [
         (width, width), (kv, width), (intermediate, width),
         (width, intermediate), (intermediate, width),
     ]
+
+
+def qwen_4_plus_2_ledger():
+    """Reconcile disjoint, partial quotes; do not use these for admission."""
+    layers, width, kv, vocab = 24, 896, 128, 151_936
+    matrices = qwen_4_plus_2_plain_matrices()
     qk = layers * [(width, width), (kv, width)]
     biases = layers * [width, kv, kv]
     gamma = [width] * (2 * layers + 1)
