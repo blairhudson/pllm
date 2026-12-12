@@ -535,21 +535,21 @@ without refund. Authorization callbacks are followed by a second
 cancellation check before descriptor I/O; positive short reads cannot
 authorize another physical attempt.
 
-For the **257 × 66** tied fixture, issue covers **67,848 raw bytes** and
-**135,696 encoded bytes**. Incremental closure reads **131,072 + 4,624**
+For the **131 × 130** tied fixture, issue covers **68,120 raw bytes** and
+**136,240 encoded bytes**. Incremental closure reads **131,072 + 5,168**
 encoded bytes in two positional attempts, plus two extent/identity
 observations. Its generated integer debit is:
 
 | EOF increment | Units |
 | --- | ---: |
-| Read destination, slab SHA input and full SHA input (one view each) | 407,088 |
+| Read destination, slab SHA input and full SHA input (one view each) | 408,720 |
 | One slab initialization and wipe (128 KiB each) | 262,144 |
 | Two reads and two observations (4,096 each) | 16,384 |
 | Two table entries and digest comparisons (48 + 32 each) | 160 |
 | Two slab finalizations, two table/control slots, one full finalization, one terminal/retirement slot (4,096 each), plus 32-byte full comparison | 24,608 |
-| **Total** | **710,384** |
+| **Total** | **712,016** |
 
-Issue and each tied pass debit **1,214,024** and **578,752** respectively
+Issue and each tied pass debit **1,217,560** and **579,840** respectively
 on that same ledger. On 64-bit targets the two-entry census (104 bytes)
 and its charge (16 bytes) overlap one scratch (131,072 bytes), `Vec`
 metadata (24 bytes) and scratch charge (16 bytes): **131,232 incremental
@@ -583,7 +583,9 @@ The fixture closes one complete tensor census. It leaves all-source EOF
 publication, actual tied multiplication/selection, sponsor transfer and
 trained admission open.
 
-On macOS, Rust 1.85.1 passed all eight generated tests at `2fb48690`:
+On macOS, Rust 1.85.1 passed all 19 generated tests at `ef80e656` (10
+tied, 9 untied), including the eight observed EOF controls and the live
+writer refusal:
 
 ```sh
 RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build_dir" \
@@ -592,9 +594,9 @@ RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build_dir" \
   -- --test-threads=1
 ```
 
-Cargo took 87 s including compilation; tests took 0.33 s. Swap used and
-Mach swap-in/out counts stayed flat. Build/test processes retired before
-the disposable Cargo directory was cleaned.
+Cargo took 90.10 s including compilation; tests took 0.94 s. Swap used
+stayed flat. Cargo and its supervisor exited before disposable build
+cleanup; a post-cleanup process-table check confirmed retirement.
 
 The joint physical-read sensitivity in `--qwen-4-plus-2-ledger` replaces
 only the prior raw verification fixture debit. After the issue and extra
