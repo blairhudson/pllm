@@ -528,22 +528,51 @@ def _reap(pid, deadline, check_cancelled):
         time.sleep(budget)
 
 
-def _retire(pid, anchored):
-    # Use the unreaped leader as the group identity. A failed probe must not
-    # suppress signaling or reaping. After reaping, only probe the group: the
-    # numeric PID alone no longer authorizes sending a signal.
+class _UnresolvedRetirement(RuntimeError):
+    pass
+
+
+def _kill_group(pid):
     try:
-        if anchored:
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            finally:
-                _reap(pid, time.monotonic() + 5, lambda: None)
-    finally:
-        deadline = time.monotonic() + 5
-        while not _absent_group(pid):
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _retry_retirement(operation, deadline):
+    while True:
+        _remaining(deadline)
+        try:
+            return operation()
+        except ChildProcessError:
+            # A missing waitable child cannot anchor another attempt.
+            raise
+        except OSError:
             time.sleep(min(0.1, _remaining(deadline)))
+
+
+def _retire(pid, anchored):
+    try:
+        try:
+            if anchored:
+                deadline = time.monotonic() + 5
+                # Keep the unreaped leader as group identity through all signal
+                # attempts. Never signal again after attempting to reap it.
+                try:
+                    _retry_retirement(lambda: _kill_group(pid), deadline)
+                    _retry_retirement(lambda: _reap(pid, deadline, lambda: None), deadline)
+                except TimeoutError:
+                    # Collect an already exited leader if possible without
+                    # extending the exhausted cleanup budget.
+                    os.waitpid(pid, os.WNOHANG)
+                    raise
+        finally:
+            # Probing does not signal a potentially reused group ID.
+            deadline = time.monotonic() + 5
+            while not _retry_retirement(lambda: _absent_group(pid), deadline):
+                time.sleep(min(0.1, _remaining(deadline)))
+    except OSError as error:
+        raise _UnresolvedRetirement("worker retirement unresolved") from error
 
 
 def _spawn_actions(read_fd, write_fd):
@@ -700,6 +729,8 @@ def main(*, worker_deadline=None):
         check_cancelled()
         sys.stdout.buffer.write(frame)
         sys.stdout.buffer.flush()
+    except _UnresolvedRetirement:
+        parser.exit(1, "six-row observer aborted; worker retirement unresolved; no authorized result\n")
     except BaseException:
         parser.exit(1, "six-row observer aborted; no authorized result\n")
 

@@ -395,13 +395,16 @@ def _assert_reaped(pid, waitpid=os.waitpid):
 
 
 @pytest.mark.parametrize("cancel_signal", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.parametrize("fault", [None, "group-signal", "retirement-wait"])
 def test_parent_cancellation_during_spawn_and_retirement_never_releases_or_leaks(
-    tmp_path, monkeypatch, capsys, cancel_signal,
+    tmp_path, monkeypatch, capsys, cancel_signal, fault,
 ):
     spawn = os.posix_spawn
+    killpg = os.killpg
     waitpid = os.waitpid
     pid = None
     reaped = []
+    attempts = []
 
     def interrupt_spawn(executable, command, env, **kwargs):
         nonlocal pid
@@ -410,22 +413,89 @@ def test_parent_cancellation_during_spawn_and_retirement_never_releases_or_leaks
         signal.raise_signal(cancel_signal)
         return pid
 
+    def interrupt_kill(group, sig):
+        if sig:
+            assert group == pid and sig == signal.SIGKILL
+            assert not reaped
+            attempts.append("group-signal")
+            if fault == "group-signal" and attempts.count("group-signal") == 1:
+                raise OSError("injected failure before killpg")
+        killpg(group, sig)
+
     def interrupt_wait(waited_pid, options):
         assert waited_pid == pid and options == os.WNOHANG
         signal.raise_signal(cancel_signal)
+        attempts.append("retirement-wait")
+        if fault == "retirement-wait" and attempts.count("retirement-wait") == 1:
+            raise OSError("injected failure before retirement waitpid")
         waited, status = waitpid(waited_pid, options)
         if waited:
             reaped.append(os.waitstatus_to_exitcode(status))
         return waited, status
 
     monkeypatch.setattr(os, "posix_spawn", interrupt_spawn)
+    monkeypatch.setattr(os, "killpg", interrupt_kill)
     monkeypatch.setattr(os, "waitpid", interrupt_wait)
     with pytest.raises(SystemExit) as error:
         _invoke_parent(monkeypatch, tmp_path, "--binding-only")
     assert error.value.code == 1
     assert capsys.readouterr() == ("", "six-row observer aborted; no authorized result\n")
+    signal_attempts = 2 if fault == "group-signal" else 1
+    assert attempts[:signal_attempts] == ["group-signal"] * signal_attempts
+    assert attempts[signal_attempts:] == ["retirement-wait"] * attempts.count("retirement-wait")
+    if fault == "retirement-wait":
+        assert attempts.count("retirement-wait") >= 2
     assert reaped == [-signal.SIGKILL]
     _assert_reaped(pid)
+
+
+def test_collect_keeps_first_error_after_retiring_worker_and_descendant(monkeypatch):
+    spawn, killpg, waitpid = os.posix_spawn, os.killpg, os.waitpid
+    leader = None
+    first = OSError("injected collection wait failure")
+    wait_attempts = 0
+    signals = []
+    program = (
+        "import os, signal\n"
+        "signal.alarm(5)\n"
+        "if os.fork():\n"
+        "    os.write(1, b'{\"status\":\"binding-verified\"}\\n')\n"
+        "else:\n"
+        "    signal.alarm(5)\n"
+        "os.close(1)\n"
+        "signal.pause()\n"
+    )
+
+    def track_spawn(*args, **kwargs):
+        nonlocal leader
+        leader = spawn(*args, **kwargs)
+        return leader
+
+    def track_wait(pid, options):
+        nonlocal wait_attempts
+        wait_attempts += 1
+        if wait_attempts == 1:
+            raise first
+        return waitpid(pid, options)
+
+    def track_signal(group, sig):
+        if sig:
+            assert group == leader and sig == signal.SIGKILL
+            assert wait_attempts == 1
+            signals.append(sig)
+            if len(signals) == 1:
+                raise OSError("injected group signal failure")
+        killpg(group, sig)
+
+    monkeypatch.setattr(os, "posix_spawn", track_spawn)
+    monkeypatch.setattr(os, "waitpid", track_wait)
+    monkeypatch.setattr(os, "killpg", track_signal)
+    command = [sys.executable, "-I", "-S", "-B", "-c", program]
+    with pytest.raises(OSError) as error:
+        observer._collect(command, time.monotonic() + 5, lambda: None)
+    assert error.value is first
+    assert signals == [signal.SIGKILL, signal.SIGKILL]
+    _assert_reaped(leader)
 
 
 @pytest.mark.parametrize("fault", ["spawn", "parent-close", "wait", "probe"])
@@ -473,7 +543,7 @@ def test_parent_spawn_and_retirement_faults_fail_closed(tmp_path, monkeypatch, c
 
     def track_probe(group):
         probed.append(group)
-        if fault == "probe":
+        if fault == "probe" and len(probed) == 1:
             raise PermissionError("injected unavailable group probe")
         return absent(group)
 
@@ -503,21 +573,52 @@ def test_parent_spawn_and_retirement_faults_fail_closed(tmp_path, monkeypatch, c
         _assert_reaped(pid)
 
 
-def test_retirement_reap_and_group_checks_have_independent_budgets(monkeypatch):
+@pytest.mark.parametrize("fault", ["group-signal", "retirement-wait", "lost-anchor", "group-probe"])
+def test_parent_reports_unresolved_retirement_within_existing_budgets(tmp_path, monkeypatch, capsys, fault):
     clock = [0.]
-    kill = Mock(side_effect=PermissionError("signal refused"))
-    wait = Mock(return_value=(0, 0))
-    probe = Mock(return_value=False)
+    attempts = Mock()
+    kill = attempts.kill
+    wait = attempts.wait
+    probe = attempts.probe
+    kill.side_effect = PermissionError("signal refused") if fault == "group-signal" else None
+    wait.side_effect = {
+        "group-signal": None,
+        "retirement-wait": OSError("wait failed"),
+        "lost-anchor": ChildProcessError("no child"),
+        "group-probe": None,
+    }[fault]
+    wait.return_value = (1234, 0) if fault == "group-probe" else (0, 0)
+    probe.side_effect = PermissionError("probe failed") if fault == "group-probe" else None
+    probe.return_value = False
+
+    def cancel_spawn(*args, **kwargs):
+        signal.raise_signal(signal.SIGINT)
+        return 1234
+
     monkeypatch.setattr(observer.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(observer.time, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    monkeypatch.setattr(os, "posix_spawn", cancel_spawn)
     monkeypatch.setattr(os, "killpg", kill)
     monkeypatch.setattr(os, "waitpid", wait)
     monkeypatch.setattr(observer, "_absent_group", probe)
-    with pytest.raises(TimeoutError):
-        observer._retire(1234, True)
-    kill.assert_called_once_with(1234, signal.SIGKILL)
-    assert wait.call_count >= 50 and probe.call_count >= 50
-    assert clock[0] == pytest.approx(10)
+    with pytest.raises(SystemExit) as error:
+        _invoke_parent(monkeypatch, tmp_path, "--binding-only")
+    assert error.value.code == 1
+    assert capsys.readouterr() == (
+        "", "six-row observer aborted; worker retirement unresolved; no authorized result\n",
+    )
+    if fault == "group-signal":
+        assert kill.call_count >= 50
+    else:
+        kill.assert_called_once_with(1234, signal.SIGKILL)
+    if fault == "retirement-wait":
+        assert wait.call_count >= 50
+    else:
+        wait.assert_called_once_with(1234, os.WNOHANG)
+    assert probe.call_count >= 50
+    names = [attempt[0] for attempt in attempts.mock_calls]
+    assert names == ["kill"] * kill.call_count + ["wait"] * wait.call_count + ["probe"] * probe.call_count
+    assert clock[0] == pytest.approx(5 if fault in ("lost-anchor", "group-probe") else 10)
 
 
 def test_pinned_observer_mutation_refuses_before_import(tmp_path, monkeypatch):

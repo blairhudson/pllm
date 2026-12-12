@@ -27,7 +27,7 @@ observer pinned above, the generated command (once authorized) is:
 
 ```sh
 PYTHON_BIN=/Users/blairhudson/workspace/pllm/.venv/bin/python
-LAUNCHER_SHA256=650e7a0b2b9c55d2f558468c3010bbd97768ee45f6da9334650f925a877a3b99
+LAUNCHER_SHA256=93895bb99136f0b0b791087fd8f2795c75220d4af4e86f1fe47043cfdfec628d
 if printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >/dev/null 2>&1; then
   /usr/bin/env -i PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
@@ -84,13 +84,14 @@ absence of the worker process group, schema validation and deadline check.
 The launcher adopts the PID directly from POSIX spawn with the session and
 child descriptors already configured, before closing its copy of the pipe's
 write end or registering the read end. SIGINT and SIGTERM record cancellation
-without unwinding spawn or retirement. On failure, the launcher signals the
-group while it still owns its waitable leader and separately bounds the reap
-and group checks to five seconds each.
-After reaping, it probes group absence without signaling by a potentially
-reused PID. Timeout, cancellation, extra output or uncertain retirement
-prevents release. On any failure the parent treats custody/output as failed
-and does not retry.
+without unwinding spawn or retirement. On failure, signal and wait retries
+share a five-second budget. The launcher retries group signals only while it
+owns the unreaped leader. It separately bounds group absence checks and
+retries to five seconds and never sends a signal after reaping. The original
+failure prevents release even if retirement succeeds. If retirement cannot
+be confirmed, the launcher reports `worker retirement unresolved` on stderr.
+On any failure the parent treats custody/output as failed and does not retry
+the invocation.
 
 The public result is one strict JSON line. An early or late domain or known
 coefficient refusal is a fixed status only. Completed runs include six
