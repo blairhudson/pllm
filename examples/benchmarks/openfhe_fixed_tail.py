@@ -121,6 +121,12 @@ def fixed_tail_clear(tokens, phases, gamma, weights):
     and prove the upstream L2 bound. This function performs no source I/O
     and publishes no executable plan, admission signal, or ciphertext.
     """
+    return _fixed_tail_clear(tokens, phases, gamma, weights)
+
+
+def _fixed_tail_clear(tokens, phases, gamma, weights, *, replay_residuals=None):
+    # The generated composition may supply replayed slots after proving their
+    # row L2 bound to the ideal boxes. The dense reference stays on ideal rows.
     tokens, phases = tuple(tokens), tuple(phases)
     if (any(type(token) is not int for token in tokens) or tokens != CHECKPOINT_TOKENS
             or any(type(phase.prefix) is not int or type(phase.rows) is not int for phase in phases)
@@ -132,8 +138,9 @@ def fixed_tail_clear(tokens, phases, gamma, weights):
     _coefficient_limit(gamma, 5, "RMS")
     # Folded gate/3, up and 2*down are the actual wire coefficients.
     _coefficient_limit(weights * np.array([1 / control.GATE_RANGE, 1, 2])[:, None, None], 2, "dense")
+    residuals = (None,) * len(phases) if replay_residuals is None else replay_residuals
     reports, operands = [], []
-    for phase in phases:
+    for phase, residual in zip(phases, residuals, strict=True):
         rows = _packed_rows(phase.residual, phase.rows)
         lower = _packed_rows(phase.ideal_lower, phase.rows)
         upper = _packed_rows(phase.ideal_upper, phase.rows)
@@ -141,7 +148,7 @@ def fixed_tail_clear(tokens, phases, gamma, weights):
             raise ValueError("fixed-tail centre outside ideal enclosure")
         domains = [_row_domain(lo, hi) for lo, hi in zip(lower, upper, strict=True)]
         reports.append({"prefix": phase.prefix, "rows": phase.rows, "domains": domains})
-        operands.append((rows, lower, upper))
+        operands.append((rows, lower, upper, residual))
     statuses = {domain["status"] for report in reports for domain in report["domains"]}
     profile = {
         "scale_bits": SCALE_BITS, "tower_path": tuple(packed.TOWER_PATH), "reduction_gain": REDUCTION_GAIN,
@@ -158,9 +165,10 @@ def fixed_tail_clear(tokens, phases, gamma, weights):
     _coefficient_limit(tables, 2, "dense")
     coeff, _ = control.chebyshev_seed(control.REPEATED_CONTROL)
     plan_bytes = len(suffix)
-    for (rows, lower, upper), report in zip(operands, reports, strict=True):
+    for (rows, lower, upper, residual), report in zip(operands, reports, strict=True):
         active_rows = len(rows)
-        source = control._pack(rows)
+        source = control._pack(rows) if residual is None else residual
+        source_rows = rows if residual is None else _packed_rows(source, active_rows)
         _gate_ball(lower, upper, report["domains"], gamma, weights[0])
         expected, oracle_energy = control._oracle(rows, gamma, weights, active_rows=active_rows)
         plan, _, _ = control.replacement_plan(
@@ -172,7 +180,11 @@ def fixed_tail_clear(tokens, phases, gamma, weights):
         records, _ = packed._records(encoded, 0, RMS_RECORDS)
         _packed_coefficients(records, 5, "RMS")
         values, energies, _ = packed._replay_rms(source, records, REDUCTION_GAIN, active_rows)
-        packed._check_mixed_energy(energies, control._row_preflight(rows, active_rows=active_rows), oracle_energy)
+        if residual is not None:
+            _, oracle_energy = control._rms_oracle(source_rows, gamma)
+        packed._check_mixed_energy(
+            energies, control._row_preflight(source_rows, active_rows=active_rows), oracle_energy,
+        )
         mlp, _ = packed._packed_mlp_replay(source, values[-1], silu, tables, active_rows)
         metrics = packed._mixed_terminal_report(np.stack((values[-1], mlp)), expected, active_rows)
         report.update(metrics, rms_schedule=quote)

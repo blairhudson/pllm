@@ -8,8 +8,14 @@ profile inspector does not provide a Q54 continuation ingress/evaluator.
 Replay treats serialized binary64 plaintexts and FP32-folded RoPE as
 exact slot values. It excludes CKKS encoding, RNS/scale alignment and
 rescale error, noise, resource qualification and execution authentication.
+
+Run as a module to report the generated Q54 → pre64 → MLP composition.
+The tail consumes the packed residual replay midpoint after the upstream
+L2 check; an independent dense ideal residual supplies its reference.
 """
 
+import json
+from dataclasses import replace
 from fractions import Fraction
 from hashlib import sha256
 from struct import pack, unpack_from
@@ -17,7 +23,9 @@ from struct import pack, unpack_from
 import numpy as np
 
 from examples.benchmarks.openfhe_ckks_continuation import ROTATION_KEYS, _schedule_quote
-from examples.benchmarks.openfhe_fixed_tail import UPSTREAM_L2, _coefficient_limit, _packed_coefficients, _packed_rows
+from examples.benchmarks.openfhe_fixed_tail import (
+    UPSTREAM_L2, _coefficient_limit, _fixed_tail_clear, _packed_coefficients, _packed_rows,
+)
 from examples.benchmarks.openfhe_fixed_tail_source import (
     CHECKPOINT_TOKENS,
     EPSILON,
@@ -274,6 +282,11 @@ def _row_deficits(candidate, ideal, prefix, rows):
 
 def discriminate(staged, binding, skip, serialized):
     """Return the first domain refusal or a deterministic residual bound."""
+    report, _ = _replay_candidate(staged, binding, skip, serialized)
+    return report
+
+
+def _replay_candidate(staged, binding, skip, serialized):
     wire, phases, output, embeddings, quotes = _candidate(staged, binding, skip)
     if type(serialized) is not bytes or serialized != wire:
         raise ValueError("fixed upstream profile, position, append or operand binding differs")
@@ -286,17 +299,18 @@ def discriminate(staged, binding, skip, serialized):
     report["scaled_energy"] = [(_outward_float(v, -1), _outward_float(v, 1)) for v in energies]
     outside = [pos for pos, v in enumerate(energies) if not SCALED_ENERGY_RANGE[0] <= v <= SCALED_ENERGY_RANGE[1]]
     if outside:
-        return dict(report, status="input-energy-refusal", positions=outside)
+        return dict(report, status="input-energy-refusal", positions=outside), ()
     ideal = enclose_fixed_tail(staged, binding)
     output = np.frombuffer(output, dtype="<f8").reshape(2, FEATURES, WIDTH)
     cache, resident_prefix, deficits = None, 0, []
+    residual_boxes = []
     for ordinal, ((rows, prefix), parts) in enumerate(zip(TWO_DECODE_SHAPES, phases, strict=True)):
         if resident_prefix != prefix - rows:
             raise ValueError("stale fixed upstream resident KV")
         source, norm, table, attention, residual = parts
         normalized, rms_coordinate, _ = _program(norm, (_point(source),), (Q,), RMS_TOWERS, rows=rows)
         if normalized is None:
-            return dict(report, status="rms-coordinate-unresolved", phase=ordinal, coordinate=rms_coordinate)
+            return dict(report, status="rms-coordinate-unresolved", phase=ordinal, coordinate=rms_coordinate), ()
         if any(np.any(v.reshape(-1, ROWS)[HIDDEN:]) or np.any(v.reshape(-1, ROWS)[:, rows:])
                for v in normalized):
             raise ValueError("nonzero inactive normalized lanes")
@@ -318,10 +332,10 @@ def discriminate(staged, binding, skip, serialized):
             scaled_centered = tuple(16 * x for x in centered)
             if not lower <= scaled_centered[0] <= scaled_centered[1] <= upper:
                 return dict(report, status="centered-range-refusal", phase=ordinal, head=head,
-                            scaled_centered=scaled_centered)
+                            scaled_centered=scaled_centered), ()
             if context is None:
                 return dict(report, status="denominator-unresolved", phase=ordinal, head=head,
-                            denominator_bounds=denominators)
+                            denominator_bounds=denominators), ()
             checks.append({"centered_scores": scaled_centered, "denominators": denominators})
             weights = _dense_weights(output[head], np.arange(WIDTH), FEATURES, FEATURES, WIDTH)
             projected = _dot(*(v.reshape(-1, STRIDE)[:FEATURES, :rows].T for v in context),
@@ -329,9 +343,43 @@ def discriminate(staged, binding, skip, serialized):
             totals = _plus(totals, projected)
         candidate = _plus(tuple(_pack(v) for v in totals), _point(np.frombuffer(residual, dtype="<f8")))
         deficits.extend(_row_deficits(candidate, ideal[ordinal], prefix, rows))
+        residual_boxes.append((ideal[ordinal], candidate))
         quotes[ordinal]["rms_coordinate"] = rms_coordinate
         quotes[ordinal]["heads"] = checks
     status = "deterministic-slack" if all(row["remaining_slack"] > 0 for row in deficits) else "deficit-unresolved"
     if any(Fraction(row["l2_lower"]) >= UPSTREAM_L2 for row in deficits):
         status = "deterministic-deficit"
-    return dict(report, status=status, rows=deficits)
+    return dict(report, status=status, rows=deficits), tuple(residual_boxes)
+
+
+def _composed_clear(staged, binding, skip, serialized):
+    upstream, boxes = _replay_candidate(staged, binding, skip, serialized)
+    report = {"operand_sha256": binding.sha256, "upstream": upstream,
+              "scope": "generated CPU replay only; no native, trained or protected-execution qualification"}
+    if upstream["status"] != "deterministic-slack":
+        return dict(report, status=upstream["status"])
+    # Use the packed replay interval midpoint, which inherits its proved L2
+    # bound. Keep the independent dense ideal boxes and centre for comparison.
+    phases, intervals = zip(*boxes, strict=True)
+    residuals = tuple(np.clip(lower / 2 + upper / 2, lower, upper) for lower, upper in intervals)
+    tail = _fixed_tail_clear(binding.tokens, phases, staged[4], staged[5], replay_residuals=residuals)
+    return dict(report, status=tail["status"], tail=tail)
+
+
+def _generated_composition_operands():
+    staged, binding, _ = generated_control()
+    bits = np.random.default_rng(643).integers(0, 2, (len(POSITIONS), HIDDEN))
+    embeddings = np.copysign((15 + bits) / 1024, staged[0]).astype(np.float32)
+    staged = (embeddings, *staged[1:3], staged[3] / 32, *staged[4:])
+    binding = replace(binding, sha256=descriptor_operand_digest(staged))
+    return staged, binding, embeddings[:, :WIDTH].copy()
+
+
+def generated_composition():
+    """Replay shared Q54 attention → pre64 RMS → MLP on generated CPU slots."""
+    staged, binding, skip = _generated_composition_operands()
+    return _composed_clear(staged, binding, skip, serialize_candidate(staged, binding, skip))
+
+
+if __name__ == "__main__":
+    print(json.dumps(generated_composition(), indent=2))

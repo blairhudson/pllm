@@ -6,10 +6,13 @@ import numpy as np
 import pytest
 
 from examples.benchmarks import openfhe_fixed_upstream as upstream
+from examples.benchmarks import openfhe_post_mlp_42 as tail_control
+from examples.benchmarks import openfhe_post_mlp_gain as tail_packed
 from examples.benchmarks.qwen_ckks_qkv import folded_projection, projection_table
 from pllm.runtime.ckks_diagonal_chain import _QUARTER_EXP
 from pllm.runtime.ckks_normalization import _INVERSE_RMS
 from pllm.runtime.rotary_coefficients import default_rotary_coefficients
+from test_openfhe_fixed_tail_source import _decimal_residuals
 
 
 @pytest.fixture(scope="module")
@@ -241,3 +244,119 @@ def test_separate_in_domain_dense_fixture_checks_every_replayed_coordinate(in_do
     assert min(row["remaining_slack"] for row in report["rows"]) == pytest.approx(
         0.0009999085939994177, rel=0, abs=1e-14
     )
+
+
+@pytest.fixture(scope="module")
+def composed():
+    staged, binding, skip = upstream._generated_composition_operands()
+    return staged, binding, skip, upstream.serialize_candidate(staged, binding, skip)
+
+
+def test_generated_composition_replays_packed_residuals_against_dense_oracles(composed, monkeypatch):
+    staged, _, skip, _ = composed
+    ideal = np.asarray(_decimal_residuals(staged), dtype=np.float64)
+    replayed = np.asarray(_dense_decimal(staged, skip), dtype=np.float64)
+    replay_rms = tail_packed._replay_rms
+    terminal_report = tail_packed._mixed_terminal_report
+    offset = 0
+
+    def check_source(source, records, gain, rows):
+        actual = source.reshape(128, 32).T
+        np.testing.assert_allclose(actual[:rows], replayed[offset:offset + rows], rtol=0, atol=2e-15)
+        assert np.max(np.abs(actual[:rows] - ideal[offset:offset + rows])) > 1e-11
+        assert not actual[rows:].any()
+        return replay_rms(source, records, gain, rows)
+
+    def check_terminals(actual, expected, rows):
+        nonlocal offset
+        dense, _ = tail_control._oracle(ideal[offset:offset + rows], staged[4], staged[5], active_rows=rows)
+        np.testing.assert_allclose(expected, dense, rtol=0, atol=2e-12)
+        terminal_report(actual, dense, rows)
+        offset += rows
+        return terminal_report(actual, expected, rows)
+
+    monkeypatch.setattr(tail_packed, "_replay_rms", check_source)
+    monkeypatch.setattr(tail_packed, "_mixed_terminal_report", check_terminals)
+    report = upstream.generated_composition()
+    assert offset == 6
+    assert report["status"] == "fixed-token-pass"
+    assert report["operand_sha256"] == "98777c568b7c4591dd096cb446e9146ece01736c301dabca8329977e03da3e41"
+    assert report["upstream"]["sha256"] == "359d77976e5ecacffd243df2012feb7c629710d797bd6ea9bd09160f23faa77c"
+    assert report["upstream"]["status"] == "deterministic-slack"
+    assert 0 < max(row["l2_upper"] for row in report["upstream"]["rows"]) <= 2.857e-9
+    assert report["tail"]["checked_terminal_slots"] == 24_576
+    phases = report["tail"]["phases"]
+    assert [(phase["prefix"], phase["rows"]) for phase in phases] == [(4, 4), (5, 1), (6, 1)]
+    for phase in phases:
+        assert max(phase["rms_relative_l2_per_row"]) <= 1e-7
+        assert phase["mlp_max_abs_error_all_slots"] <= 5e-5
+        assert phase["max_abs_inactive_by_terminal"] == [0, 0]
+        for domain in phase["domains"]:
+            lo, hi = domain["energy_with_error"]
+            assert 0.0581516 <= lo <= hi <= 0.0601297
+
+
+def test_unscaled_output_projection_fails_composed_rms(in_domain, monkeypatch):
+    staged, binding, skip = in_domain
+    wire = upstream.serialize_candidate(staged, binding, skip)
+    assert upstream.discriminate(staged, binding, skip, wire)["status"] == "deterministic-slack"
+    terminal_report = tail_packed._mixed_terminal_report
+    observed = []
+
+    def check(actual, expected, rows):
+        rms, oracle = (v[0].reshape(128, 32)[:, :rows] for v in (actual, expected))
+        observed.extend(np.linalg.norm(rms - oracle, axis=0) / np.linalg.norm(oracle, axis=0))
+        return terminal_report(actual, expected, rows)
+
+    monkeypatch.setattr(tail_packed, "_mixed_terminal_report", check)
+    with pytest.raises(ValueError, match="mixed generated RMS exceeds output bounds"):
+        upstream._composed_clear(staged, binding, skip, wire)
+    assert 5e-7 < max(observed) < 5.3e-7
+
+
+def test_composition_detects_dropped_prior_kv(composed, monkeypatch):
+    program, repack = upstream._program, upstream._repack
+    latest_kv = []
+
+    def retain_latest(box, rows, prefix, *, query, gain):
+        slots = repack(box, rows, prefix, query=query, gain=gain)
+        if not query:
+            latest_kv.append(slots)
+        return slots
+
+    def omit_prior(data, inputs, towers, terminal, *, rows, prefix=None):
+        if prefix is not None and prefix > rows:
+            inputs = (inputs[0], *latest_kv[-2:])
+        return program(data, inputs, towers, terminal, rows=rows, prefix=prefix)
+
+    monkeypatch.setattr(upstream, "_repack", retain_latest)
+    monkeypatch.setattr(upstream, "_program", omit_prior)
+    with pytest.raises(ValueError, match="mixed generated RMS exceeds output bounds"):
+        upstream._composed_clear(*composed)
+
+
+def test_composition_detects_wrong_output_projection(composed, monkeypatch):
+    dense_weights = upstream._dense_weights
+
+    def wrong_output(diagonals, rows, cols, width, tile):
+        weights = dense_weights(diagonals, rows, cols, width, tile)
+        return -weights if tile == upstream.WIDTH else weights
+
+    monkeypatch.setattr(upstream, "_dense_weights", wrong_output)
+    report = upstream._composed_clear(*composed)
+    assert report["status"] == "deterministic-deficit"
+    assert "tail" not in report
+
+
+def test_composition_rejects_misordered_decode_phases(composed):
+    staged, binding, skip, wire = composed
+    _, phases, _, _, _ = upstream._candidate(staged, binding, skip)
+    start = len(upstream._MANIFEST) + 8 + 32
+    lengths = [2 * (10 + rows) + sum(map(len, phase[1:]))
+               for phase, (rows, _) in zip(phases, upstream.TWO_DECODE_SHAPES, strict=True)]
+    first = start + lengths[0]
+    second = first + lengths[1]
+    end = second + lengths[2]
+    swapped = wire[:first] + wire[second:end] + wire[first:second] + wire[end:]
+    with pytest.raises(ValueError, match="profile, position, append or operand binding differs"):
+        upstream._composed_clear(staged, binding, skip, swapped)
