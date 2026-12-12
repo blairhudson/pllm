@@ -507,8 +507,9 @@ enum class KeyStage : unsigned { Norm, Qkv, Repack, Attention, Mlp, Count };
 class ContinuationKeys {
 public:
     ContinuationKeys(std::istream& request, const CryptoContext<DCRTPoly>& context,
-                     const std::vector<uint32_t>& indices, unsigned post_mlp_phases = 0)
-        : post_mlp_phases_(post_mlp_phases), context_(context), spool_(request, context, indices) {
+                     const std::vector<uint32_t>& indices, unsigned post_mlp_phases = 0,
+                     const std::string& expected_epoch = {})
+        : post_mlp_phases_(post_mlp_phases), context_(context), spool_(request, context, indices, expected_epoch) {
         require_no_evaluation_keys();
         std::cerr << "CKKS continuation: eval_key_spool_written_bytes=" << spool_.written_bytes()
                   << " spool_seconds="
@@ -1824,7 +1825,16 @@ constexpr char rms_admission = 125;
 constexpr char rms_bound = 124;
 constexpr std::size_t rms_selector_bytes = 3;
 constexpr std::size_t rms_challenge_bytes = 32;
+constexpr std::size_t rms_epoch_bytes = 32;
 static_assert(sizeof(rms_fixture_digest) == 65 && sizeof(rms_plan_digest) == 65);
+
+bool valid_rms_epoch(const std::string& tag) {
+    return tag.size() == rms_epoch_bytes && tag.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+std::string rms_confirmation(const std::string& admission, const std::string& tag) {
+    return generated_digest("pllm-openfhe-generated-rms-epoch-v1:" + admission + tag);
+}
 
 enum class RmsArm : uint8_t { Eval = 0, Identity = 1, Rotate = 2, Double = 3 };
 
@@ -1909,7 +1919,8 @@ void rms_stage_client(const double* inputs, double* decoded, int send, int recei
                                     : "input does not match the pinned generated RMS reduction operand");
     }
     // Inherited private pipes authenticate the roles. Check their agreement
-    // before setup/keygen and echo the evaluator's fresh admission challenge.
+    // before setup/keygen. Bind the actual fresh private key tag to this
+    // admission before creating or sending any evaluation keys.
     const auto expected = selected.binding();
     std::string admission(expected.size() + rms_challenge_bytes, '\0');
     char marker = 0;
@@ -1921,24 +1932,25 @@ void rms_stage_client(const double* inputs, double* decoded, int send, int recei
                                               admission.size() - rms_selector_bytes) &&
                 admission.compare(0, expected.size(), expected) == 0,
             "generated RMS evaluator binding mismatch");
-    std::ofstream request("/dev/fd/" + std::to_string(send), std::ios::binary);
-    require(request.is_open() && close(send) == 0, "could not open generated RMS request");
-    require(static_cast<bool>(request.write(admission.data(), admission.size()).flush()),
-            "could not echo generated RMS admission");
-    std::array<char, 0> confirmation;
-    require(pllm::openfhe::read_pipe_admission(receive, rms_bound, confirmation),
-            "generated RMS evaluator did not confirm the binding");
-    std::ifstream reply("/dev/fd/" + std::to_string(receive), std::ios::binary);
-    require(reply.is_open() && close(receive) == 0, "could not open generated RMS reply");
     auto context = prepare_identity_context("generated RMS client", false);
     auto keys = context->KeyGen();
     require(keys.good(), "generated RMS key generation failed");
     keys.publicKey.reset();
     const auto& tag = keys.secretKey->GetKeyTag();
-    require(tag.size() == 32, "invalid generated RMS key epoch length");
-    if (!selected.uses_keys()) {
-        require(static_cast<bool>(request.write(tag.data(), tag.size())), "could not write generated RMS epoch");
-    } else {
+    require(valid_rms_epoch(tag), "invalid generated RMS key epoch");
+    std::ofstream request("/dev/fd/" + std::to_string(send), std::ios::binary);
+    require(request.is_open() && close(send) == 0, "could not open generated RMS request");
+    require(static_cast<bool>(request.write(admission.data(), admission.size()).write(tag.data(), tag.size()).flush()),
+            "could not bind generated RMS admission to key epoch");
+    std::array<char, 64> confirmation;
+    const auto expected_confirmation = rms_confirmation(admission, tag);
+    require(pllm::openfhe::read_pipe_exact(receive, &marker, 1) && marker == rms_bound &&
+                pllm::openfhe::read_pipe_exact(receive, confirmation.data(), confirmation.size()) &&
+                std::equal(confirmation.begin(), confirmation.end(), expected_confirmation.begin()),
+            "generated RMS evaluator did not confirm the key epoch binding");
+    std::ifstream reply("/dev/fd/" + std::to_string(receive), std::ios::binary);
+    require(reply.is_open() && close(receive) == 0, "could not open generated RMS reply");
+    if (selected.uses_keys()) {
         write_refresh_keys(request, keys.secretKey,
                            operator_indices(context, refresh_slots, false, 0, UnaryMode::PostMlp42), true);
     }
@@ -2056,11 +2068,14 @@ void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& select
                 pllm::openfhe::read_pipe_exact(STDIN_FILENO, echo.data() + rms_selector_bytes,
                                               echo.size() - rms_selector_bytes) && echo == admission,
             "generated RMS client binding mismatch");
-    require(static_cast<bool>(std::cout.put(rms_bound).flush()), "could not confirm generated RMS binding");
-    std::ifstream request("/dev/stdin", std::ios::binary);
-    require(request.is_open(), "could not open generated RMS evaluator request");
+    std::string tag(rms_epoch_bytes, '\0');
+    require(pllm::openfhe::read_pipe_exact(STDIN_FILENO, tag.data(), tag.size()) && valid_rms_epoch(tag),
+            "invalid generated RMS key epoch");
+    require(static_cast<bool>((std::cout.put(rms_bound) << rms_confirmation(admission, tag)).flush()),
+            "could not confirm generated RMS key epoch binding");
+    pllm::openfhe::PipeInputBuffer request_buffer(STDIN_FILENO);
+    std::istream request(&request_buffer);
 
-    std::string tag;
     const auto read_input = [&](uint32_t towers) {
         Ciphertext<DCRTPoly> input;
         pllm::openfhe::read_bound_ciphertext_frame(request, selected.frame(), tag,
@@ -2084,10 +2099,6 @@ void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& select
     Ciphertext<DCRTPoly> terminal;
     if (!selected.uses_keys()) {
         require(close(scratch_fd) == 0, "could not close generated RMS scratch descriptor");
-        tag.resize(32);
-        require(static_cast<bool>(request.read(tag.data(), tag.size())) &&
-                    tag.find_first_not_of("0123456789abcdef") == std::string::npos,
-                selected.identity() ? "invalid generated RMS identity epoch" : "invalid generated RMS doubling epoch");
         terminal = selected.identity() ? read_input(selected.towers()) : evaluate(nullptr);
     } else {
         // Use the inherited directory itself, even if its original pathname
@@ -2099,8 +2110,7 @@ void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& select
                 "insufficient temporary disk space for generated RMS evaluation keys");
         require(fchdir(scratch_fd) == 0 && close(scratch_fd) == 0 && setenv("TMPDIR", ".", 1) == 0,
                 "could not select pinned generated RMS scratch directory");
-        ContinuationKeys keys(request, context, indices, 1);
-        tag = keys.tag();
+        ContinuationKeys keys(request, context, indices, 1, tag);
         // Ingest the ciphertext before importing evaluator keys, as in the
         // original RMS path, to keep key/ciphertext overlap within the quote.
         terminal = evaluate(&keys);

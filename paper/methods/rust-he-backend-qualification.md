@@ -1646,6 +1646,11 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   to the clear target; do not subtract the identity floor. The fixture,
   full plan, phase, arm, and matched operand digest bind admission before
   key ingress, and only terminal ciphertexts cross the reply boundary.
+  The client echoes this admission and its fresh evaluator challenge
+  with the actual OpenFHE private-key tag. It sends evaluation keys or
+  ciphertext only after the evaluator confirms a digest of that full
+  transcript. The staged key reader compares the prebound tag on every
+  header, including the first, before consuming any key payload bytes.
 
   After independent source review and approval of a freshly built probe,
   run this command for both phases and both replicates:

@@ -402,13 +402,35 @@ def test_native_evaluator_rejects_wrong_client_before_key_ingress(native_probe, 
     assert b"eval_key_spool" not in result.stderr
 
 
-@pytest.mark.parametrize("selector,record,arm,corrupt", [
-    ("identity:0:5", 5, 1, False),
-    ("double:0:21", 21, 3, False),
-    ("rotate:0:21", 21, 2, True),
+def _receive_handshake(fd, size, timeout):
+    pending = poll()
+    pending.register(fd, POLLIN)
+    deadline = monotonic() + timeout
+    result = bytearray()
+    while len(result) < size:
+        time_left = deadline - monotonic()
+        assert time_left > 0 and pending.poll(max(1, int(time_left * 1000))), "RMS handshake timed out"
+        chunk = os.read(fd, size - len(result))
+        assert chunk, "RMS handshake ended early"
+        result.extend(chunk)
+    return bytes(result)
+
+
+def _confirmation(admission, epoch):
+    domain = b"pllm-openfhe-generated-rms-epoch-v1:"
+    return bytes([124]) + blake2b(domain + admission + epoch, digest_size=32).hexdigest().encode()
+
+
+@pytest.mark.parametrize("selector,record,arm,fault", [
+    ("identity:0:5", 5, 1, None),
+    ("double:0:21", 21, 3, None),
+    ("rotate:0:21", 21, 2, "operand"),
+    ("rotate:0:21", 21, 2, "challenge"),
+    ("rotate:0:21", 21, 2, "missing-epoch"),
+    ("rotate:0:21", 21, 2, "invalid-epoch"),
 ])
-def test_native_evaluator_confirms_exact_echo_while_request_writer_stays_open(
-    native_probe, generated, scratch_fd, selector, record, arm, corrupt,
+def test_native_evaluator_confirms_only_exact_admission_and_valid_epoch(
+    native_probe, generated, scratch_fd, selector, record, arm, fault,
 ):
     _, plan, _, _ = generated
     with TemporaryFile() as plan_fd:
@@ -419,43 +441,128 @@ def test_native_evaluator_confirms_exact_echo_while_request_writer_stays_open(
              f"--rms-stage-42={selector}", "--evaluator-threads=1"],
             stdin=PIPE, stdout=PIPE, stderr=PIPE, pass_fds=(plan_fd.fileno(), scratch_fd),
         ) as evaluator:
-            reply = evaluator.stdout.fileno()
+            reply, request = evaluator.stdout.fileno(), evaluator.stdin.fileno()
             pending = poll()
             pending.register(reply, POLLIN)
-
-            def receive(size, deadline):
-                result = bytearray()
-                while len(result) < size:
-                    time_left = deadline - monotonic()
-                    assert time_left > 0 and pending.poll(max(1, int(time_left * 1000))), "RMS handshake timed out"
-                    chunk = os.read(reply, size - len(result))
-                    assert chunk, "RMS handshake ended early"
-                    result.extend(chunk)
-                return result
-
             try:
-                admission = receive(164 if arm == 1 else 228, monotonic() + 30)
+                admission = bytearray(_receive_handshake(reply, 164 if arm == 1 else 228, 30))
                 assert admission[:4] == bytes((125, record, 0, arm))
                 if arm != 1:
                     assert admission[132:196] == diagnostic.REDUCTION_OPERAND_DIGESTS[0].encode()
-                if corrupt:
+                if fault == "operand":
                     admission[132] ^= 1
-                request = evaluator.stdin.fileno()
+                if fault == "challenge":
+                    admission[-1] ^= 1
                 assert os.write(request, admission[1:18]) == 17
                 assert not pending.poll(50), "evaluator confirmed a partial echo"
                 assert os.write(request, admission[18:]) == len(admission) - 18
-                if corrupt:
-                    output, errors = evaluator.communicate(timeout=2)
-                    assert evaluator.returncode != 0 and not output
-                    assert b"generated RMS client binding mismatch" in errors
-                    return
-                assert receive(1, monotonic() + 2) == bytes((124,))
-                # Only now close the request; no epoch or ciphertext follows.
+                if fault not in ("operand", "challenge"):
+                    assert not pending.poll(50), "evaluator confirmed before receiving an epoch"
+                    if fault != "missing-epoch":
+                        epoch = (b"x" if fault == "invalid-epoch" else b"1") * 32
+                        assert os.write(request, epoch) == 32
+                if fault is None:
+                    assert _receive_handshake(reply, 65, 2) == _confirmation(admission[1:], epoch)
+                # No ciphertext follows, even on successful admission.
                 output, errors = evaluator.communicate(timeout=2)
                 assert evaluator.returncode != 0 and not output
-                mode = b"identity" if arm == 1 else b"doubling"
-                assert b"invalid generated RMS " + mode + b" epoch" in errors
+                if fault in ("operand", "challenge"):
+                    assert b"generated RMS client binding mismatch" in errors
+                elif fault is not None:
+                    assert b"invalid generated RMS key epoch" in errors
+                assert b"eval_key_spool" not in errors
             finally:
                 if evaluator.poll() is None:
                     evaluator.kill()
                 evaluator.wait(timeout=2)
+
+
+@pytest.mark.parametrize("fault", ["missing", "marker", "challenge", "epoch"])
+def test_native_client_sends_no_key_bytes_without_matching_confirmation(native_probe, generated, fault):
+    data, plan, clear, _ = generated
+    operand = diagnostic._reduction_operand(clear[0, 1], 0)
+    hashes = b"".join(blake2b(x, digest_size=32).hexdigest().encode() for x in (data, plan, operand))
+    admission = bytes([21, 0, 2]) + hashes + bytes(range(32))
+    req_r, req_w = os.pipe()
+    reply_r, reply_w = os.pipe()
+    try:
+        with TemporaryFile() as inputs:
+            inputs.write(data + operand)
+            inputs.seek(0)
+            with Popen(
+                [native_probe, "refresh-client-v1", str(req_w), str(reply_r), "--packed-inputs",
+                 "--rms-stage-42=rotate:0:21"],
+                stdin=inputs, stdout=PIPE, stderr=PIPE, pass_fds=(req_w, reply_r),
+            ) as client:
+                try:
+                    os.write(reply_w, bytes([125]) + admission)
+                    echo = _receive_handshake(req_r, len(admission) + 32, 30)
+                    assert echo[:-32] == admission
+                    epoch = echo[-32:]
+                    assert all(byte in b"0123456789abcdef" for byte in epoch)
+                    pending = poll()
+                    pending.register(req_r, POLLIN)
+                    assert not pending.poll(50), "client sent key bytes before confirmation"
+                    if fault == "marker":
+                        os.write(reply_w, b"x")
+                    elif fault == "challenge":
+                        os.write(reply_w, _confirmation(admission[:-1] + b"x", epoch))
+                    elif fault == "epoch":
+                        os.write(reply_w, _confirmation(admission, (b"0" if epoch[:1] != b"0" else b"1") + epoch[1:]))
+                    if fault == "missing":
+                        os.close(reply_w)
+                        reply_w = None
+                    output, errors = client.communicate(timeout=2)
+                    assert client.returncode != 0 and not output
+                    assert b"generated RMS evaluator did not confirm the key epoch binding" in errors
+                    os.set_blocking(req_r, False)
+                    with pytest.raises(BlockingIOError):
+                        os.read(req_r, 1)
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+                    client.wait(timeout=2)
+    finally:
+        for fd in (req_r, req_w, reply_r, reply_w):
+            if fd is not None:
+                os.close(fd)
+
+
+def test_native_evaluator_leaves_payload_unread_on_first_key_epoch_mismatch(native_probe, generated):
+    _, plan, _, _ = generated
+    # Real scratch-device availability still applies, even to this header-only test.
+    with TemporaryFile() as plan_fd:
+        plan_fd.write(plan)
+        plan_fd.seek(0)
+        scratch = os.open(os.environ.get("TMPDIR", "/tmp"), os.O_RDONLY | os.O_DIRECTORY)
+        req_r, req_w = os.pipe()
+        try:
+            with Popen(
+                [native_probe, "refresh-evaluator-v1", str(plan_fd.fileno()), str(scratch), "--packed-inputs",
+                 "--rms-stage-42=rotate:0:21", "--evaluator-threads=1"],
+                stdin=req_r, stdout=PIPE, stderr=PIPE, pass_fds=(plan_fd.fileno(), scratch),
+            ) as evaluator:
+                try:
+                    reply = evaluator.stdout.fileno()
+                    admission = _receive_handshake(reply, 228, 30)[1:]
+                    epoch = b"1" * 32
+                    os.write(req_w, admission + epoch)
+                    assert _receive_handshake(reply, 65, 2) == _confirmation(admission, epoch)
+                    # First key is rotation 32: CKKS generator 5 modulo 2 * ring dimension.
+                    identity = pow(5, 32, 2 * 131072).to_bytes(4, "little")
+                    payload = b"unread key payload sentinel"
+                    os.write(req_w, identity + b"2" * 32 + payload)
+                    # Keep the writer open; a receiver trying to read a key would block.
+                    output, errors = evaluator.communicate(timeout=2)
+                    assert evaluator.returncode != 0 and not output
+                    assert b"evaluation key epoch changed" in errors
+                    assert b"eval_key_spool" not in errors
+                    os.set_blocking(req_r, False)
+                    assert os.read(req_r, len(payload)) == payload
+                finally:
+                    if evaluator.poll() is None:
+                        evaluator.kill()
+                    evaluator.wait(timeout=2)
+        finally:
+            for fd in (scratch, req_r, req_w):
+                os.close(fd)
