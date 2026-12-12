@@ -1,7 +1,12 @@
-"""Mock-only resource policy regressions. No spawns, host probes or model reads."""
+"""Resource policy regressions using mock host observations and harmless children."""
 from copy import deepcopy
 import ctypes
 import math
+import os
+import signal
+import subprocess
+import sys
+import time
 from io import BytesIO
 from types import FunctionType, SimpleNamespace as NS
 
@@ -70,6 +75,168 @@ def available(value):
     row.update(free_count_including_speculative=value // page, inactive_count=0,
                speculative_count=0, free_bytes=value, available_estimate_bytes=value)
     return row
+
+
+@pytest.fixture
+def isolated_scope(monkeypatch):
+    if not hasattr(os, "waitid"):
+        pytest.skip("requires POSIX waitid with WNOWAIT")
+    domain = _install_registry_domain(monkeypatch)
+    constructor = resources.ExecutionResourceScope
+    monkeypatch.setattr(resources, "ExecutionResourceScope",
+                        lambda policy: constructor(policy, snapshot=observation))
+    return domain
+
+
+def _supervise_group(measure):
+    from examples.benchmarks.openfhe_ckks_continuation import supervise_ckks_control
+
+    return supervise_ckks_control(measure, {
+        "launch_available_bytes": 8 * GiB, "host_reserve_bytes": GiB,
+    })
+
+
+def test_isolated_group_normal_retirement_and_next_launch(isolated_scope, monkeypatch):
+    killpg = os.killpg
+    probes = []
+
+    def track(pgid, sig):
+        probes.append((pgid, sig))
+        return killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", track)
+    children = []
+
+    def measure(scope):
+        for _ in range(2):
+            child = scope.launch(subprocess.Popen, [sys.executable, "-c", "pass"],
+                                 stdin=subprocess.DEVNULL, isolated_group=True)
+            children.append(child.pid)
+            assert scope.communicate(child, timeout=3) == (None, None)
+            scope.retire()
+        return {"artifact": "eligible"}
+
+    assert _supervise_group(measure)["artifact"] == "eligible"
+    assert probes == [(pid, 0) for pid in children]
+    assert isolated_scope["_CONTROLLED_ENTRY"] is None
+
+
+@pytest.mark.parametrize("exit_code", [None, 7])
+def test_isolated_group_aborts_unobserved_reparented_child(
+        isolated_scope, monkeypatch, tmp_path, exit_code):
+    # Deterministically model a missed sample: the intermediate exits and the
+    # sleeper is reparented before we ask for timeout/nonzero-exit retirement.
+    monkeypatch.setattr(psutil.Process, "children", lambda *args, **kwargs: [])
+    ready = tmp_path / "ready"
+    command = [sys.executable, "-c", """
+import os, sys, time
+from pathlib import Path
+if not (intermediate := os.fork()):
+    parent = os.getpid()
+    if os.fork():
+        os._exit(0)
+    while os.getppid() == parent:
+        time.sleep(0.01)
+    Path(sys.argv[1]).write_text(str(os.getpid()))
+    time.sleep(5)
+    os._exit(0)
+os.waitpid(intermediate, 0)
+while not Path(sys.argv[1]).exists():
+    time.sleep(0.01)
+if sys.argv[2] == "None":
+    time.sleep(5)
+else:
+    sys.exit(int(sys.argv[2]))
+""", str(ready), str(exit_code)]
+    killpg = os.killpg
+    events = []
+
+    def retry_kill(pgid, sig):
+        events.append((pgid, sig))
+        if sig and sum(bool(item[1]) for item in events) == 1:
+            raise OSError("injected transient abort signal failure")
+        return killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", retry_kill)
+    leaders = []
+
+    def measure(scope):
+        leader = scope.launch(subprocess.Popen, command, stdin=subprocess.DEVNULL, isolated_group=True)
+        leaders.append(leader.pid)
+        deadline = scope.operation_deadline(3)
+        while not ready.exists() or not ready.read_text():
+            time.sleep(min(0.01, scope.remaining(deadline)))
+        orphan = int(ready.read_text())
+        assert os.getpgid(orphan) == leader.pid
+        assert psutil.Process(orphan).ppid() != leader.pid
+        assert all(identity[0] != orphan for identity in scope.members)
+        scope.communicate(leader, timeout=0.2 if exit_code is None else 3)
+        pytest.fail("failed stage returned an artifact")
+
+    expected = resources.ResourcePolicyViolation if exit_code is None else subprocess.CalledProcessError
+    with pytest.raises(expected):
+        _supervise_group(measure)
+    assert [sig for _, sig in events[:2]] == [signal.SIGKILL, signal.SIGKILL]
+    assert len(events) >= 3 and all(event == (leaders[0], 0) for event in events[2:])
+    with pytest.raises(ProcessLookupError):
+        killpg(leaders[0], 0)
+    entry = isolated_scope["_CONTROLLED_ENTRY"]
+    assert entry is None, [(record.phase, record.raw_error, record.capture_error)
+                           for record in entry.records_iter() if record.started and
+                           (record.raw_error or record.capture_error)]
+
+
+@pytest.mark.parametrize("fault", ["lost_anchor", "reap_ack", "group_present", "group_permission"])
+def test_isolated_group_uncertainty_vetoes_artifact_without_post_reap_signal(
+        isolated_scope, monkeypatch, fault):
+    waitpid, waitid = os.waitpid, os.waitid
+    signals = []
+    reaped = []
+    monkeypatch.setattr(resources, "_POLICY_CLEANUP_SECONDS", 0.25)
+
+    def observed_wait(pid, flags):
+        result = waitpid(pid, flags)
+        if result[0] == pid:
+            reaped.append(pid)
+            if fault == "reap_ack":
+                raise OSError("lost reap acknowledgement")
+        return result
+
+    def observe_exit(kind, pid, flags):
+        result = waitid(kind, pid, flags)
+        if result is not None and fault == "lost_anchor":
+            # Adversarial fault injection: another reaper consumed the child.
+            assert waitpid(pid, os.WNOHANG)[0] == pid
+            reaped.append(pid)
+            raise ChildProcessError("isolated group leader is no longer waitable")
+        return result
+
+    def uncertain_group(pgid, sig):
+        assert reaped == [pgid]
+        signals.append(sig)
+        if fault == "group_permission":
+            raise PermissionError("group visibility uncertain")
+        return None  # Group still present throughout the observation budget.
+
+    monkeypatch.setattr(os, "waitpid", observed_wait)
+    monkeypatch.setattr(os, "waitid", observe_exit)
+    monkeypatch.setattr(os, "killpg", uncertain_group)
+
+    def measure(scope):
+        child = scope.launch(subprocess.Popen, [sys.executable, "-c", "pass"],
+                             stdin=subprocess.DEVNULL, isolated_group=True)
+        scope.communicate(child, timeout=3)
+        pytest.fail("uncertain retirement returned an artifact")
+
+    with pytest.raises((OSError, resources.ResourcePolicyViolation)):
+        _supervise_group(measure)
+    assert reaped and set(signals) <= {0}
+    assert bool(signals) == fault.startswith("group_")
+    entry = isolated_scope["_CONTROLLED_ENTRY"]
+    assert entry.state == "QUARANTINED"
+    assert not resources._physical_custody_complete(entry)
+    with pytest.raises(RuntimeError, match="controlled benchmark custody unavailable"):
+        _supervise_group(lambda scope: pytest.fail("quarantined slot was reused"))
 
 
 @pytest.mark.parametrize("changes", [

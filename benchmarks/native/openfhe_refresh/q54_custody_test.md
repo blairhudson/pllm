@@ -149,11 +149,12 @@ link_map = f"{run}/link.map"
 def build(resources):
     def stage(seconds, argv):
         deadline = resources.operation_deadline(seconds)
-        child = resources.launch(subprocess.Popen, argv, stdin=subprocess.DEVNULL)
+        child = resources.launch(subprocess.Popen, argv, stdin=subprocess.DEVNULL,
+                                 isolated_group=True)
         resources.communicate(child, timeout=resources.remaining(deadline))
-        if child.returncode != 0:
-            raise subprocess.CalledProcessError(child.returncode, argv)
+        resources.remaining(deadline)
         resources.retire()
+        resources.remaining(deadline)
 
     def disk_free():
         free = shutil.disk_usage(run).free
@@ -193,23 +194,21 @@ print(ckks.supervise_ckks_control(build, quote, stage_report=ckks._encode_report
 PY
 ```
 
-Require exit 0 and the terminal resource report. A status failure, timeout or
-late check failure enters the same bounded supervisor cleanup for registered
-processes and observed descendants while the monitor is still active. The
-terminal report is released only after retirement, fresh observations, monitor
-join and custody handoff. An error or missing report leaves the artifact
-unaccepted; keep the slot and frozen inputs until custody is resolved. Do not
-retry or infer retirement from the timeout wrapper's exit.
+Require exit 0 and the terminal resource report. Use the isolated group option
+only for these trusted tools, whose descendants stay in the original group.
+The direct `env` → `timeout` command is the session leader; the supervisor is
+the sole reaper. A timeout or nonzero status permits group cancellation only
+while that leader is still waitable, before any reap attempt. Success and
+failure both require an acknowledged reap and `killpg(pgid, 0)` returning
+`ESRCH`, including for children reparented between RSS samples. No group signal
+is sent after a possible reap. The check does not cover tools that detach or
+change process groups.
 
-**Coverage limit for launch review:** the shared scope samples parent links and
-retains birth-identified descendants it has seen. It does not enumerate the
-isolated launch session or prove absence of a descendant first reparented
-between samples. `/usr/bin/timeout` is a command deadline, not that proof.
-If the slot requires affirmative retirement of even unobserved descendants,
-keep launch on hold: reuse this exact compiler argv and resource scope, but
-add a reviewed containment/emptiness check for the isolated launch to the
-scope's terminal retirement on both success and failure. A command-name
-search or signal to a cached process-group ID cannot establish that custody.
+Keep the monitor active through the bounded cleanup and late inspections.
+Only acknowledged retirement, fresh observations, monitor join and custody
+handoff release the terminal report. An error or missing report leaves the
+artifact unaccepted; keep the slot and frozen inputs until custody is resolved.
+Do not retry or infer retirement from the timeout wrapper's exit.
 
 Review the resulting Mach-O arm64 type, link map (OpenFHE objects only from
 the three exact static archives) and `otool -L` output (only `/usr/lib/` or

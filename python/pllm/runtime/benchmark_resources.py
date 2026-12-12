@@ -531,13 +531,16 @@ class _OwnedPipe:
 class _LaunchEpisode:
     """One admitted process acquisition, with non-replayed required cleanup."""
 
-    def __init__(self, scope, factory, initializer, args, kwargs, result_limit, stderr_limit):
+    def __init__(self, scope, factory, initializer, args, kwargs, result_limit, stderr_limit,
+                 isolated_group):
         self.scope = scope
         self.entry = scope._scopefull
         self.previous = self.entry.launches
         self.process = self.birth = None
         self.result_limit = result_limit
         self.stderr_limit = stderr_limit
+        self.isolated_group = isolated_group
+        self.group_pid = None
         self.result_started = False
         self.initialized = False
         self.pipes = [None, None, None]
@@ -560,12 +563,18 @@ class _LaunchEpisode:
         self.records["drain"].bind(self._drain)
         for index, name in enumerate(("stdin", "stdout", "stderr")):
             self.records[name].bind(self._close_pipe, index)
+        if isolated_group:
+            for name, action in (("group_kill", self._kill_group), ("group_absent", self._group_absent)):
+                self.records[name] = _ScopeRecord("process_" + name)
+                self.records[name].bind(action)
         self.entry.launches = self  # BEFORE factory/OS work.
 
     def _create(self):
         shell = object.__new__(self.factory)
         self.process = shell  # SAME raw owner, BEFORE the single initializer call.
         self.initializer(shell, *self.args, **self.kwargs)
+        if self.isolated_group:
+            self.group_pid = shell.pid
         self.initialized = True
         return shell
 
@@ -617,11 +626,100 @@ class _LaunchEpisode:
             self.scope.discovery_unknown = True
             raise
 
-    def _wait(self):
+    def _wait(self, deadline=None):
         if self.process is None:
             raise ResourcePolicyViolation("process acquisition uncertain")
+        if self.isolated_group:
+            return self._wait_group(deadline)
         return _TRUSTED_POPEN_WAIT(self.process,
             timeout=self.scope.remaining(self.scope.operation_deadline(30.0)))
+
+    def _group_leader(self):
+        # Only a returned trusted Popen with start_new_session=True establishes
+        # that the direct child started as session and group leader. Darwin
+        # getpgid/getsid can fail for a zombie, even while it is still waitable.
+        if not self.initialized or type(self.group_pid) is not int or self.group_pid <= 1:
+            raise ResourcePolicyViolation("isolated group leader acquisition uncertain")
+        return self.group_pid
+
+    @contextmanager
+    def _group_wait_lock(self, deadline):
+        # The caller never polls or waits this handle directly. Serialize with
+        # Popen's own wait/poll as well; no other child reaper is allowed.
+        lock = self.process._waitpid_lock
+        if not lock.acquire(timeout=self.scope.remaining(deadline)):
+            raise ResourcePolicyViolation("isolated group leader wait lock uncertain")
+        try:
+            if self.process.returncode is not None:
+                raise ResourcePolicyViolation("isolated group leader already reaped")
+            yield
+        finally:
+            lock.release()
+
+    def _group_status(self, pid):
+        status = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if status is not None and status.si_pid != pid:
+            raise ResourcePolicyViolation("isolated group leader wait identity uncertain")
+        return status
+
+    def _kill_group(self):
+        # Once wait is attempted its side effects may be unknown. Never signal
+        # a group then, even if the stored Popen returncode is still None.
+        if self.records["wait"].started:
+            return
+        pid = self._group_leader()
+        deadline = self.scope.operation_deadline(_POLICY_CLEANUP_SECONDS)
+        with self._group_wait_lock(deadline):
+            while True:
+                self.scope.remaining(deadline)
+                self._group_status(pid)  # ECHILD refuses; WNOWAIT keeps the PID anchored.
+                self.scope.remaining(deadline)
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                    return
+                except ProcessLookupError:
+                    return  # The actual wait and subsequent ESRCH are still required.
+                except PermissionError:
+                    raise  # Never infer absence from EPERM.
+                except OSError:
+                    # Retrying a signal is safe only while the leader is anchored.
+                    time.sleep(min(self.scope.policy.interval_seconds, self.scope.remaining(deadline)))
+
+    def _wait_group(self, deadline=None):
+        pid = self._group_leader()
+        bound = self.scope.operation_deadline(_POLICY_CLEANUP_SECONDS)
+        if deadline is not None:
+            bound = min(bound, deadline)
+        with self._group_wait_lock(bound):
+            while True:
+                self.scope.remaining(bound)
+                waited, status = os.waitpid(pid, os.WNOHANG)
+                if waited == pid:
+                    self.process.returncode = os.waitstatus_to_exitcode(status)
+                    return self.process.returncode
+                if waited != 0:
+                    raise ResourcePolicyViolation("isolated group leader reap uncertain")
+                time.sleep(min(self.scope.policy.interval_seconds, self.scope.remaining(bound)))
+
+    def _group_absent(self, deadline=None):
+        if not self.records["wait"].action_ack:
+            raise ResourcePolicyViolation("isolated group leader reap unacknowledged")
+        pid = self._group_leader()
+        bound = self.scope.operation_deadline(_POLICY_CLEANUP_SECONDS)
+        if deadline is not None:
+            bound = min(bound, deadline)
+        while True:
+            self.scope.remaining(bound)
+            try:
+                os.killpg(pid, 0)  # Observation only, never signal a reused ID.
+            except ProcessLookupError:
+                self.scope.remaining(bound)
+                return
+            except PermissionError:
+                # Darwin can return EPERM while a just-exited member is still
+                # visible. Only a subsequent ESRCH resolves that uncertainty.
+                pass
+            time.sleep(min(self.scope.policy.interval_seconds, self.scope.remaining(bound)))
 
     def _drain(self):
         if self.result_limit is not None:
@@ -652,6 +750,10 @@ class _LaunchEpisode:
         if not self.records["create"].started:
             return
         self.entry.attempt(self.records["pipes"])
+        if self.isolated_group:
+            for name in ("group_kill", "wait", "group_absent"):
+                self.entry.attempt(self.records[name])
+            return  # Inherited/DEVNULL stdio; no direct member signals or Popen drain.
         for name in ("discovery_before", "term", "kill", "discovery_after", "wait",
                      "drain", "stdin", "stdout", "stderr"):
             self.entry.attempt(self.records[name])
@@ -661,6 +763,7 @@ class _LaunchEpisode:
             return True
         return (self.initialized and self.process is not None and self.birth is not None
                 and self.records["wait"].action_ack
+                and (not self.isolated_group or self.records["group_absent"].action_ack)
                 and all(state in ("ABSENT", "CLOSED") for state in self.pipe_states))
 
 
@@ -668,6 +771,7 @@ class _MemberEpisode:
     def __init__(self, scope, identity):
         self.scope, self.identity = scope, identity
         self.entry = scope._scopefull
+        self.group_owner = scope.active_group
         self.previous = self.entry.members
         self.process = None
         self.absent = False
@@ -705,10 +809,14 @@ class _MemberEpisode:
         return process.wait(timeout=self.scope.remaining(self.scope.operation_deadline(30.0)))
 
     def cleanup(self):
+        if self.group_owner is not None:
+            return  # Group owner alone can signal or reap the leader.
         for name in ("term", "kill", "wait"):
             self.entry.attempt(self.records[name])
 
     def physical_complete(self):
+        if self.group_owner is not None:
+            return self.group_owner.physical_complete()
         return self.absent or self.records["wait"].action_ack
 
 
@@ -806,6 +914,7 @@ class ExecutionResourceScope:
         self.thread = None
         self.members = {}
         self.roots = {}
+        self.active_group = None
         self.first_failure = None
         self.primary_error = None
         self.terminal_error = None
@@ -1352,8 +1461,14 @@ class ExecutionResourceScope:
                 raise
             raise ResourcePolicyViolation("resource monitor startup failed") from exc
 
-    def launch(self, factory, *args, result_limit=None, stderr_limit=None, **kwargs):
-        """Launch an owned process; stderr_limit opts into a second bounded pipe."""
+    def launch(self, factory, *args, result_limit=None, stderr_limit=None,
+               isolated_group=False, **kwargs):
+        """Launch an owned process; stderr_limit opts into a second bounded pipe.
+
+        isolated_group is for trusted non-detaching POSIX tools with no pipes.
+        The scope must be the only child reaper; use communicate/retire, never
+        operate directly on the returned handle. Groups run alone in the scope.
+        """
         self._claim_entry()
         self.check()
         if stderr_limit is not None and (result_limit is None or type(stderr_limit) is not int
@@ -1383,11 +1498,22 @@ class ExecutionResourceScope:
             initializer = _TRUSTED_CLIENT_POPEN_INIT
         else:
             raise ResourcePolicyViolation("untrusted controlled process constructor")
-        owner = _LaunchEpisode(self, factory, initializer, args, kwargs, result_limit, stderr_limit)
+        if isolated_group and (factory is not _TRUSTED_POPEN or len(args) != 1 or kwargs.get("shell")
+                or kwargs.get("preexec_fn") is not None or kwargs.get("process_group", -1) != -1
+                or result_limit is not None or any(kwargs.get(name) not in (None, subprocess.DEVNULL)
+                    for name in ("stdin", "stdout", "stderr"))
+                or not hasattr(os, "waitid") or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL):
+            raise ValueError("isolated group requires direct POSIX Popen with inherited or DEVNULL stdio")
+        owner = _LaunchEpisode(self, factory, initializer, args, kwargs, result_limit, stderr_limit,
+                               isolated_group)
         try:
             with self._owned(deadline):
+                if self.active_group is not None or (isolated_group and (self.roots or self.members)):
+                    raise ResourcePolicyViolation("isolated group requires exclusive process ownership")
                 if len(self.members) + 1 >= _POLICY_MAX_IDENTITIES:
                     raise ResourcePolicyViolation("owned registry capacity before launch")
+                if isolated_group:
+                    self.active_group = owner
                 process = self._scopefull.run(owner.records["create"])
                 self._scopefull.run(owner.records["pipes"])
                 self._scopefull.run(owner.records["adapters"])
@@ -1417,6 +1543,10 @@ class ExecutionResourceScope:
 
     def communicate(self, process, body=None, *, timeout):
         owner = self._pipe_owner(process)
+        if owner.isolated_group:
+            if body is not None:
+                raise ValueError("isolated group does not accept piped input")
+            return self._communicate_group(owner, timeout)
         if owner.result_limit is not None:
             raise ResourcePolicyViolation("bounded child requires collect_bounded_result")
         deadline = self.clock() + timeout
@@ -1454,6 +1584,34 @@ class ExecutionResourceScope:
             self.check()
             self.observe()
             return result
+
+    def _communicate_group(self, owner, timeout):
+        # Popen.communicate/poll may reap as a side effect; inspect exit without
+        # reap so that failure still has an anchored abort path.
+        deadline = self.operation_deadline(timeout)
+        pid = owner._group_leader()
+        while True:
+            self.check()
+            with owner._group_wait_lock(deadline):
+                status = owner._group_status(pid)
+            self.remaining(deadline)
+            if status is not None:
+                break
+            time.sleep(min(self.policy.interval_seconds, self.remaining(deadline)))
+            self.observe()
+        if status.si_code != os.CLD_EXITED or status.si_status != 0:
+            code = status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
+            raise subprocess.CalledProcessError(code, owner.process.args)
+        wait = owner.records["wait"]
+        wait.kwargs["deadline"] = deadline
+        if self._scopefull.run(wait) != 0:
+            raise ResourcePolicyViolation("isolated group leader exit changed at reap")
+        absence = owner.records["group_absent"]
+        absence.kwargs["deadline"] = deadline
+        self._scopefull.run(absence)
+        self.observe()
+        self.remaining(deadline)
+        return None, None
 
     def collect_bounded_result(self, process, *, timeout, allowed_exit_codes=(0,)):
         """Collect once, retire owned processes, and return private staged bytes.
@@ -1596,6 +1754,7 @@ class ExecutionResourceScope:
         old_members, old_roots = self.members, self.roots
         with self._owned(deadline):
             self.members, self.roots = {}, {}
+            self.active_group = None
         old_members = old_roots = None
         self.cleanup_deadline = None
         if _check:
