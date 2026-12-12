@@ -392,7 +392,11 @@ def test_exact_report_publishes_only_after_final_resource_decision(
     inputs = {case.name: {"prompt": {"kind": "token_ids", "ids": [9707]}, "fss_expected_ids": (17, 23)}}
     build = {"attributes": {"fixture": True}, "digest": runner.digest({"fixture": True})}
     monkeypatch.setattr(runner, "inspect_build", lambda *a, **k: build)
-    output = tmp_path / "report.json"
+    output_dir = tmp_path
+    if failure == "late_holder":
+        output_dir = tmp_path / "output"
+        output_dir.mkdir()
+    output = output_dir / "report.json"
     publish = runner._ReportStage.publish
     published = []
 
@@ -415,7 +419,14 @@ def test_exact_report_publishes_only_after_final_resource_decision(
             # Model the failed worker result after admission. The generated SDK
             # fault test, not this publication test, exercises the FINISH seam.
             assert not exact.passed
-            return {"status": "failed", "failure_code": "worker_failed"}
+            return {
+                "status": "failed",
+                "failure_code": "target_execution_failed",
+                "details": {"fss_late_holder_refusal": dict.fromkeys((
+                    "collector_rejected_replacement", "client_preserved_parser_failure",
+                    "channels_retired", "providers_retired", "no_sdk_result",
+                ), True)},
+            }
         selected = (17, 24) if failure == "mismatch" else (17, 23)
         try:
             exact.check(FssResult(selected, records), SimpleNamespace(
@@ -461,11 +472,24 @@ def test_exact_report_publishes_only_after_final_resource_decision(
             "estimated_policy": "completed", "late_holder": "failed",
         }[failure]
         if failure == "late_holder":
-            assert result.results[0].to_dict().get("oracle") is None
+            fixture = (Path(__file__).resolve().parents[1]
+                       / "crates/pllm-compiler/tests/fixtures/fss_decoder")
+            monkeypatch.syspath_prepend(str(fixture))
+            from late_holder import _require_qualified
+
+            scratch = tmp_path / "scratch"
+            scratch.mkdir()
+            _require_qualified(result.to_dict(), output, scratch)
+            for field, value in (("oracle", None), ("details", {}),
+                                 ("failure_code", "worker_failed")):
+                bad = result.to_dict()
+                bad["results"][0]["execution"][field] = value
+                with pytest.raises(ValueError, match="late-holder refusal unqualified"):
+                    _require_qualified(bad, output, scratch)
     completed = failure in ("success", "estimated_policy")
     assert published == ([True] if completed else [])
     assert output.exists() is completed
-    assert list(tmp_path.iterdir()) == ([output] if completed else [])
+    assert list(output_dir.iterdir()) == ([output] if completed else [])
 
 
 def test_bf16_oracle_rounding_matches_scalar_contract():
