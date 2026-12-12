@@ -2188,14 +2188,23 @@ Ciphertext<DCRTPoly> read_q54_request_operand(std::istream& request, const Crypt
     pllm::openfhe::require_end_of_key_stream(fixture);
 }
 
-// Internal tail boundary only. The caller moves the original into RMS in a
-// later slice. The token keeps the private sealed copy tied to that boundary.
+// Same norm/final order as the existing post-MLP reply pair.
+using GeneratedQ54ReplyPair = std::array<Ciphertext<DCRTPoly>, 2>;
+
+void check_q54_tail_operand(const CryptoContext<DCRTPoly>& context, const Ciphertext<DCRTPoly>& value,
+                           const std::string& epoch, uint32_t towers) {
+    require(value.use_count() == 1 && value->GetKeyTag() == epoch, "Q54 tail operand owner or epoch differs");
+    check_continuation_state(context, value, towers, true);
+}
+
+// The token owns the original and the private sealed copy until RMS starts.
 class GeneratedQ54TailRetirement;
 class GeneratedQ54TailInput {
 public:
     GeneratedQ54TailInput(const CryptoContext<DCRTPoly>& context, const Q54Binding& binding,
                           Ciphertext<DCRTPoly>&& original)
-        : sealed_(std::make_shared<Q54Custody>(context, binding, Q54Custody::Kind::Residual)),
+        : phase_(binding.phase), epoch_(binding.epoch),
+          sealed_(std::make_shared<Q54Custody>(context, binding, Q54Custody::Kind::Residual)),
           original_(std::move(original)) {
         sealed_->seal_residual(original_);
     }
@@ -2207,8 +2216,41 @@ public:
         return std::move(original_);
     }
 
+    template <typename Normalize, typename Delta, typename AddSkip>
+    GeneratedQ54ReplyPair evaluate(const CryptoContext<DCRTPoly>& context, const Q54Binding& expected,
+                                  const Normalize& normalize, const Delta& delta, const AddSkip& add_skip) && {
+        Ciphertext<DCRTPoly> normalized;
+        std::shared_ptr<Q54Custody> slot;
+        {
+            // Consume before checking anything. Any refusal destroys the token
+            // and closes its scratch, including a surviving input alias.
+            auto token = std::move(*this);
+            auto original = token.take_original_for_tail();
+            require(token.phase_ == expected.phase && token.epoch_ == expected.epoch,
+                    "Q54 tail phase or epoch differs");
+            check_q54_tail_operand(context, original, expected.epoch, post_mlp_input_towers);
+            const std::weak_ptr<CiphertextImpl<DCRTPoly>> before_rms = original;
+            normalized = normalize(std::move(original));
+            require(before_rms.expired(), "Q54 tail RMS kept the original alive");
+            slot = std::move(token.sealed_);
+        }
+        check_q54_tail_operand(context, normalized, expected.epoch, post_mlp_norm_towers);
+        auto update = delta(normalized);
+        check_q54_tail_operand(context, normalized, expected.epoch, post_mlp_norm_towers);
+        check_q54_tail_operand(context, update, expected.epoch, entry_towers);
+        auto skip = slot->take_residual(expected);
+        slot.reset();
+        check_q54_tail_operand(context, skip, expected.epoch, post_mlp_input_towers);
+        auto final = add_skip(std::move(update), std::move(skip));
+        check_q54_tail_operand(context, normalized, expected.epoch, post_mlp_norm_towers);
+        check_q54_tail_operand(context, final, expected.epoch, entry_towers);
+        return {std::move(normalized), std::move(final)};
+    }
+
 private:
     friend class GeneratedQ54TailRetirement;
+    uint32_t phase_;
+    std::string epoch_;
     std::shared_ptr<Q54Custody> sealed_;
     Ciphertext<DCRTPoly> original_;
 };
@@ -2220,14 +2262,20 @@ public:
         seal_ = tail.sealed_;
     }
 
+    void track_replies(const GeneratedQ54ReplyPair& replies) {
+        replies_ = {replies[0], replies[1]};
+    }
+
     void require_retired() const {
         require(seal_.expired(), "Q54 previous tail token is live");
         require(original_.expired(), "Q54 previous residual original is live");
+        require(replies_[0].expired() && replies_[1].expired(), "Q54 previous reply pair is live");
     }
 
 private:
     std::weak_ptr<CiphertextImpl<DCRTPoly>> original_;
     std::weak_ptr<Q54Custody> seal_;
+    std::array<std::weak_ptr<CiphertextImpl<DCRTPoly>>, 2> replies_;
 };
 
 GeneratedQ54TailInput seal_q54_tail_input(std::istream& request, const CryptoContext<DCRTPoly>& context,
@@ -2243,7 +2291,7 @@ public:
     GeneratedQ54Prefix(std::istream& plan, const CryptoContext<DCRTPoly>& context)
         : plan_(read_generated_q54_plan(plan, context)), context_(context) {}
 
-    GeneratedQ54TailInput evaluate(ContinuationKeys& keys, std::istream& request, uint32_t phase) {
+    GeneratedQ54ReplyPair evaluate(ContinuationKeys& keys, std::istream& request, uint32_t phase) {
         try {
             const auto& context = context_;
             require(!failed_ && phase == next_phase_ && phase < two_decode_phases &&
@@ -2277,11 +2325,26 @@ public:
                                   final_phase, read_skip, &residual, std::move(qkv), &keys, &kv_, &binding);
             require(kv_.empty() == final_phase && !cache[0].key && !cache[0].value,
                     "Q54 KV retirement differs");
-            auto tail = seal_q54_tail_input(request, context,
-                q54_binding(q54_generated_plan_digest, epoch, phase, Q54Custody::Kind::Residual), std::move(residual));
+            const auto tail_binding = q54_binding(q54_generated_plan_digest, epoch, phase, Q54Custody::Kind::Residual);
+            auto tail = seal_q54_tail_input(request, context, tail_binding, std::move(residual));
             tail_retirement_.track(tail);
+            keys.enter(KeyStage::Mlp);
+            auto replies = std::move(tail).evaluate(context, tail_binding,
+                [&](Ciphertext<DCRTPoly> original) {
+                    std::vector<Ciphertext<DCRTPoly>> inputs;
+                    inputs.push_back(std::move(original));
+                    return evaluate_packed_plan(context, plan_.residual_normalization[phase], std::move(inputs), true);
+                },
+                [&](const Ciphertext<DCRTPoly>& norm) {
+                    return evaluate_mlp_delta(context, norm, plan_.silu, plan_.mlp, tail_binding.active_rows);
+                },
+                [&](Ciphertext<DCRTPoly> delta, Ciphertext<DCRTPoly> skip) {
+                    return canonical_continuation(context, context->EvalAdd(delta, skip), entry_towers);
+                });
+            tail_retirement_.require_retired();
+            tail_retirement_.track_replies(replies);
             ++next_phase_;
-            return tail;
+            return replies;
         } catch (...) {
             failed_ = true;
             kv_.abort();

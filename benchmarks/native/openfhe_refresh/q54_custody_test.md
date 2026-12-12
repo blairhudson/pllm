@@ -66,7 +66,7 @@ Conditional admission (bytes unless noted):
   and the old sum, term and new sum. This is three towers (6 MiB) above
   the prior estimate. The concurrent encoded Q10 plaintext adds 10 MiB
   for one polynomial. The resulting 248 MiB remains below tail RMS
-  (386 MiB) and input RMS (1,268 MiB); neither the global peak nor disk
+  (406 MiB, including one Q20 plaintext) and input RMS (1,268 MiB); neither the global peak nor disk
   quote changes.
 - Nine 296 MiB keys on disk; install 7/2/4/6/6 keys per phase for
   Norm/QKV/Repack/Attention/MLP, retire before import, 36 reads across three
@@ -147,9 +147,9 @@ PINS
 )
 if test "$fixture" = q54-parser; then
   (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
-0e89147366a2232432cda8b50c3e3ce390aeec2391c87c507282b13b239dd2f3  provider_probe.cpp
+db04ca8dc1a2f48d20b90ef801413459ff4b3f0941fa1764dc01dd8211bdedba  provider_probe.cpp
 2e2be154acd1b0f685f111e4287f9df2300e6fb630210d896643c9a598848036  pipe_admission.h
-8b42e08730f430f437d202e0a05eceffe69915436d57c5559dc83bef94956d97  q54_parser_test.cpp
+683d154f0898e02b3625c295a19917e7fd7619d34c999554a9933951d3766653  q54_parser_test.cpp
 PINS
   )
 fi
@@ -347,9 +347,9 @@ Sampled aggregate peak RSS was 813,367,296 B, with zero swap growth and
 clean isolated-group retirement. Post-run scratch, input pins and executable
 identity passed. This qualifies the no-key parser fixture at that source pin.
 
-For either selector, use only the freshly inspected parser artifact above. Keep `run`, `bin`,
+For any selector, use only the freshly inspected parser artifact above. Keep `run`, `bin`,
 the source and environment frozen; bind `REVIEWED_BINARY_SHA256` during
-artifact review. Run this preflight for either selector:
+artifact review. Run this preflight for each selector:
 
 ```sh
 set -e -o pipefail
@@ -387,20 +387,23 @@ PY
 chmod 400 "$run/inputs/provider.plan" "$run/inputs/client.fixture"
 ```
 
-For the separately granted prefix-boundary selector, set the selector
-without generating any files. It creates synthetic RNS operands in the
-fixture and accepts no positional inputs:
+The prefix and tail boundary checks create synthetic RNS operands in
+the fixture and take no positional inputs. Set only the separately
+granted selector:
 
 ```sh
 selector=check_generated_q54_prefix_boundaries
 ```
 
+```sh
+selector=check_generated_q54_tail_boundaries
+```
+
 Run only the selected check under the same isolated-group observer.
 The executable and any input files are verified before launch and after
 retirement, while the observer is still active. Native stdout stays
-private until retirement and terminal acceptance; require the exact
-`PASS check_q54_generated_parser` or
-`PASS check_generated_q54_prefix_boundaries` line and the resource report.
+private until retirement and terminal acceptance; require exactly
+`PASS <selector>` with one terminating LF and the resource report.
 Stop on pin, preflight, status, retirement or scratch mismatch.
 
 ```sh
@@ -425,7 +428,7 @@ if selector == "check_q54_generated_parser":
         (run / "inputs/provider.plan", "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd"),
         (run / "inputs/client.fixture", "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745"),
     )
-elif selector == "check_generated_q54_prefix_boundaries":
+elif selector in ("check_generated_q54_prefix_boundaries", "check_generated_q54_tail_boundaries"):
     inputs = ()
 else:
     raise ValueError("unknown Q54 fixture selector")
@@ -483,7 +486,7 @@ Only leveled operations for public rotation-index lookup are enabled;
 PKE is disabled and evaluation-key registries must stay empty. No
 encrypted source, skip, KV or tail stage executes in this check.
 
-### Dormant generated evaluator prefix
+### Dormant generated evaluator
 
 The frozen `a0844a3bef008aeec6f05e525f384487cb962167`
 fixture returned exact `PASS check_generated_q54_prefix_boundaries` with
@@ -506,11 +509,16 @@ tail boundary.
 The evaluator restores Q43/Q24 immediately before append, after
 dropping the K/V projection tile. Both heads borrow the resident
 pair. After their temporary owners expire, phases 0 and 1 seal one
-pair (4→5 and 5→6); phase 2 discards it. The Q20 tail boundary token
-seals the computed residual and transfers the original once. The
-prefix requires both the original and token to retire before advancing.
-The existing key owner still expects its MLP stage before the next
-Norm; the tail implementation will own that transition.
+pair (4→5 and 5→6); phase 2 discards it. The Q20 tail token seals
+the computed residual. The evaluator enters the existing MLP key stage
+and consumes the token by moving the original into packed RMS with
+one coefficient owner. The original and token retire before the sealed
+slot is taken. RMS yields Q10; gate/up are Q9, SiLU Q4, gated product
+Q3 and down projection Q2. Only after the delta succeeds does custody
+verify and reload the exact sealed Q20 once for the Q2 skip add.
+The internal pair is ordered Q10 RMS, Q2 final output. Neither member
+is returned on refusal, and both must expire before the next Norm.
+A failed phase burns the sealed slots and the evaluator cannot advance.
 
 Additional modeled peaks (ciphertext towers) are 539 at QKV dense,
 264 at restore/append, 462 at repack, 341 at output dense, and 60 at
@@ -518,13 +526,27 @@ residual add/seal. QKV dense, repack and output dense also charge one
 Q45, Q44 and Q21 plaintext, respectively. Repack charges its 36
 clear masks. These remain below input RMS, leaving the modeled
 aggregate at 7,893,621,700 B and conservative scratch at 3,159,039,018 B.
-One KV pair and one residual record can coexist on disk; KV and R20
-do not coexist as live operands. No resource measurements were taken.
+In the tail, the 193-tower RMS graph has no additional Q20 or prior
+reply owner; adding either would exceed 195 towers. The separate
+ciphertext/encoded plaintext allowances are 386/20 MiB for RMS,
+238/10 MiB for dense, 152/9 MiB for SiLU with retained RMS and up,
+112/0 MiB for final skip add (including alignment clone/temporaries),
+and 24/0 MiB for the completed pair. Shared arithmetic and codec
+scratch remain in the existing allowances. The peak ciphertext
+spool/cache charge is a 134 MiB + 16 B KV pair, 40 MiB + 8 B residual,
+and the previously reserved 72 MiB + 48 B for three reply pairs.
+No reply spool is written by this slice. No resource measurements were
+taken for the encrypted evaluator.
 
 `check_generated_q54_prefix_boundaries` in `q54_parser_test.cpp`
 runs synthetic no-key regressions for both Q54 and Q20 request roles,
 phase and epoch mismatches, coefficient mutation, payload/digest truncation,
 trailing bytes, occupied and stale KV restoration, alias rejection, abort
 and final discard with zero KV release, independent live token/original
-gates, and one-use Q20 ownership transfer. It is pending separate native
-validation; it does not run the encrypted prefix or tail.
+gates, and one-use Q20 ownership transfer.
+`check_generated_q54_tail_boundaries` exercises the actual ownership and
+custody path with arithmetic stand-ins: exact original transfer and
+coefficient restoration, live-owner and pair-retirement gates, wrong
+phase/epoch/plan/cuts, failures during RMS/MLP/final add, destruction of
+pending results, and replay refusal. Linked execution of this selector
+remains pending; it does not qualify encrypted arithmetic or publication.

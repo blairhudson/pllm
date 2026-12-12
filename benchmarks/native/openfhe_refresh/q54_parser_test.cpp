@@ -79,23 +79,25 @@ void check_wrong_context(const char* plan_path) {
     CryptoContextFactory<DCRTPoly>::ReleaseAllContexts();
 }
 
+auto synthetic_q54_operand(const CryptoContext<DCRTPoly>& context, const std::string& epoch, uint32_t towers) {
+    const auto level = 54 - towers;
+    const auto basis = ciphertext_basis(context, towers);
+    auto value = std::make_shared<CiphertextImpl<DCRTPoly>>(context, epoch, CKKS_PACKED_ENCODING);
+    std::vector<DCRTPoly> elements;
+    elements.emplace_back(basis, Format::EVALUATION, true);
+    elements.emplace_back(basis, Format::EVALUATION, true);
+    value->SetElements(std::move(elements));
+    value->SetSlots(refresh_slots);
+    value->SetLevel(level);
+    value->SetNoiseScaleDeg(1);
+    value->SetScalingFactor(nominal_scale(context, level));
+    return value;
+}
+
 // Synthetic canonical RNS words exercise ownership and transport only.
 void check_generated_q54_prefix_boundaries(const CryptoContext<DCRTPoly>& context) {
     const std::string epoch(32, 'a');
-    const auto make = [&](uint32_t towers) {
-        const auto level = 54 - towers;
-        const auto basis = ciphertext_basis(context, towers);
-        auto value = std::make_shared<CiphertextImpl<DCRTPoly>>(context, epoch, CKKS_PACKED_ENCODING);
-        std::vector<DCRTPoly> elements;
-        elements.emplace_back(basis, Format::EVALUATION, true);
-        elements.emplace_back(basis, Format::EVALUATION, true);
-        value->SetElements(std::move(elements));
-        value->SetSlots(refresh_slots);
-        value->SetLevel(level);
-        value->SetNoiseScaleDeg(1);
-        value->SetScalingFactor(nominal_scale(context, level));
-        return value;
-    };
+    const auto make = [&](uint32_t towers) { return synthetic_q54_operand(context, epoch, towers); };
     const auto binding = [&](uint32_t phase) {
         return q54_binding(q54_generated_plan_digest, epoch, phase, Q54Custody::Kind::Kv);
     };
@@ -229,6 +231,97 @@ void check_generated_q54_prefix_boundaries(const CryptoContext<DCRTPoly>& contex
     retirement.require_retired();
 }
 
+void check_generated_q54_tail_boundaries(const CryptoContext<DCRTPoly>& context) {
+    const std::string epoch(32, 'a');
+    const auto binding = q54_binding(q54_generated_plan_digest, epoch, 1, Q54Custody::Kind::Residual);
+    const auto make = [&](uint32_t towers) { return synthetic_q54_operand(context, epoch, towers); };
+    const auto mark = [](const Ciphertext<DCRTPoly>& value, uint64_t word) {
+        auto& limb = value->GetElements().back().GetAllElements().back();
+        limb[composed_ring - 1] = NativeInteger(word);
+    };
+
+    // The callbacks are arithmetic stand-ins. Exercise the actual consume,
+    // verify, one-use restore and all-or-nothing return implementation.
+    enum class Fault { None, Alias, Rms, RetainedOriginal, BadNorm, Delta, BadDelta, Add, BadFinal };
+    auto run = [&](const Q54Binding& expected, Fault fault, const char* diagnostic) {
+        auto original = make(20);
+        mark(original, 1);
+        std::weak_ptr<CiphertextImpl<DCRTPoly>> original_identity = original;
+        GeneratedQ54TailInput token(context, binding, std::move(original));
+        GeneratedQ54TailRetirement retirement;
+        retirement.track(token);
+        auto survivor = fault == Fault::Alias ? original_identity.lock() : Ciphertext<DCRTPoly>{};
+        std::weak_ptr<CiphertextImpl<DCRTPoly>> norm_owner, update_owner, skip_owner, final_owner;
+        unsigned entered = 0;
+        const auto normalize = [&](Ciphertext<DCRTPoly> value) {
+            require(++entered == 1 && value.use_count() == 1 && !original_identity.owner_before(value) &&
+                        !value.owner_before(original_identity), "Q54 RMS received another residual");
+            require(fault != Fault::Rms, "injected Q54 RMS failure");
+            // Mutate the consumed original after sealing. The restored
+            // coefficient must still be 1, not 2.
+            mark(value, 2);
+            if (fault == Fault::RetainedOriginal) {
+                survivor = std::move(value);
+            }
+            auto norm = make(fault == Fault::BadNorm ? 9 : 10);
+            norm_owner = norm;
+            return norm;
+        };
+        const auto delta = [&](const Ciphertext<DCRTPoly>& value) {
+            require(++entered == 2 && value && original_identity.expired(), "Q54 original survived into MLP");
+            require(fault != Fault::Delta, "injected Q54 MLP failure");
+            auto update = make(fault == Fault::BadDelta ? 3 : 2);
+            update_owner = update;
+            return update;
+        };
+        const auto add = [&](Ciphertext<DCRTPoly> update, Ciphertext<DCRTPoly> skip) {
+            skip_owner = skip;
+            require(++entered == 3 && update && skip.use_count() == 1 && original_identity.expired() &&
+                        skip->GetElements().back().GetAllElements().back()[composed_ring - 1].ConvertToInt() == 1,
+                    "Q54 final add received another residual");
+            require(fault != Fault::Add, "injected Q54 final add failure");
+            auto result = make(fault == Fault::BadFinal ? 3 : 2);
+            final_owner = result;
+            return result;
+        };
+        const auto evaluate = [&] { return std::move(token).evaluate(context, expected, normalize, delta, add); };
+        if (diagnostic) {
+            expect_refusal(context, diagnostic, evaluate);
+            require(norm_owner.expired() && update_owner.expired() && skip_owner.expired() && final_owner.expired(),
+                    "Q54 refusal retained a pending result");
+            survivor.reset();
+        } else {
+            auto replies = evaluate();
+            require(entered == 3 && !norm_owner.owner_before(replies[0]) && !replies[0].owner_before(norm_owner) &&
+                        !final_owner.owner_before(replies[1]) && !replies[1].owner_before(final_owner) &&
+                        skip_owner.expired() && update_owner.expired(), "Q54 did not commit the complete pair");
+            retirement.require_retired();
+            retirement.track_replies(replies);
+            expect_refusal(context, "Q54 previous reply pair is live", [&] { retirement.require_retired(); });
+            replies[0].reset();
+            expect_refusal(context, "Q54 previous reply pair is live", [&] { retirement.require_retired(); });
+        }
+        retirement.require_retired();
+        expect_refusal(context, "Q54 tail needs the sole residual owner", evaluate);
+    };
+    run(binding, Fault::None, nullptr);
+    run(binding, Fault::Alias, "Q54 tail needs the sole residual owner");
+    run(binding, Fault::Rms, "injected Q54 RMS failure");
+    run(binding, Fault::RetainedOriginal, "Q54 tail RMS kept the original alive");
+    run(binding, Fault::BadNorm, "continuation ciphertext differs from its scheduled CKKS state");
+    run(binding, Fault::Delta, "injected Q54 MLP failure");
+    run(binding, Fault::BadDelta, "continuation ciphertext differs from its scheduled CKKS state");
+    run(binding, Fault::Add, "injected Q54 final add failure");
+    run(binding, Fault::BadFinal, "continuation ciphertext differs from its scheduled CKKS state");
+    run(q54_binding(q54_generated_plan_digest, epoch, 2, Q54Custody::Kind::Residual), Fault::None,
+        "Q54 tail phase or epoch differs");
+    run(q54_binding(q54_generated_plan_digest, std::string(32, 'b'), 1, Q54Custody::Kind::Residual), Fault::None,
+        "Q54 tail phase or epoch differs");
+    auto wrong = binding;
+    wrong.plan[0] ^= 1;
+    run(wrong, Fault::None, "Q54 custody binding differs");
+}
+
 void check_refusals(const char* plan_path, const char* client_path, const CryptoContext<DCRTPoly>& context) {
     constexpr auto plan_pin = "generated Q54 provider plan pin differs";
     constexpr auto client_pin = "generated Q54 client fixture pin differs";
@@ -301,9 +394,11 @@ int main(int argc, char** argv) {
     const std::string_view selector = argc > 1 ? argv[1] : "";
     const bool parser = argc == 4 && selector == "check_q54_generated_parser";
     const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
-    if (!parser && !prefix) {
+    const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
+    if (!parser && !prefix && !tail) {
         std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
-                     "       q54-parser check_generated_q54_prefix_boundaries\n";
+                     "       q54-parser check_generated_q54_prefix_boundaries\n"
+                     "       q54-parser check_generated_q54_tail_boundaries\n";
         return 2;
     }
     try {
@@ -327,8 +422,10 @@ int main(int argc, char** argv) {
                                 client.eof() && !client.bad(), "Q54 client did not consume exact EOF");
                 }
                 check_refusals(argv[2], argv[3], context);
-            } else {
+            } else if (prefix) {
                 check_generated_q54_prefix_boundaries(context);
+            } else {
+                check_generated_q54_tail_boundaries(context);
             }
             check_no_keys(context);
         }

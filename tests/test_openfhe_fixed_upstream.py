@@ -379,6 +379,12 @@ def test_sealed_generated_quote_cadence_and_refusals(sealed, monkeypatch):
     assert quote["kv_spool_prefixes"] == [(4, 5), (5, 6)]
     mib = 1 << 20
     assert quote["stage_towers"]["tail_mlp"] - (8 * 10 + 4 * 9) == 3
+    assert quote["tail_towers"] == {"dense": 119, "silu": 76, "skip_add": 56, "internal_pair": 12}
+    assert quote["stage_coefficient_bytes"]["tail_rms"] == (2 * 193 + 20) * mib
+    assert quote["tail_coefficient_bytes"] == {
+        "dense": (2 * 119 + 10) * mib, "silu": (2 * 76 + 9) * mib,
+        "skip_add": 2 * 56 * mib, "internal_pair": 2 * 12 * mib,
+    }
     assert quote["stage_coefficient_bytes"]["tail_mlp"] - 2 * 116 * mib == (6 + 10) * mib
     assert quote["stage_coefficient_bytes"]["qkv_dense"] == (2 * 539 + 45) * mib
     assert quote["stage_coefficient_bytes"]["repack"] == (2 * 462 + 44) * mib + 36 * 32768
@@ -387,6 +393,10 @@ def test_sealed_generated_quote_cadence_and_refusals(sealed, monkeypatch):
     assert quote["key_spool"]["stage_key_counts"] == [[7, 2, 4, 6, 6]] * 3
     assert quote["key_spool"]["read_bytes"] == 36 * (296 << 20)
     assert quote["ciphertext_spool_bytes"] == (246 << 20) + 72
+    assert quote["ciphertext_spools"] == {
+        "kv": 134 * mib + 16, "residual": 40 * mib + 8, "reserved_replies": 72 * mib + 48,
+    }
+    assert quote["allowance_bytes"]["ciphertext_spool_cache"] == sum(quote["ciphertext_spools"].values())
     assert quote["disk_bytes"] == 3_158_940_715
     assert quote["conservative_disk_bytes"] == 3_159_039_018 < quote["minimum_scratch_disk_bytes"] == 3 << 30
     assert quote["client_encrypt_bytes"] == {"source": 432 * mib, "skip": 214 * mib}
@@ -414,6 +424,10 @@ def test_sealed_generated_quote_cadence_and_refusals(sealed, monkeypatch):
     with pytest.raises(ValueError, match="ciphertext cadence has unpriced overlap"):
         upstream._sealed_continuation_quote(replace(
             candidate, tail_ownership=dict(candidate.tail_ownership, dense_stage_towers=120),
+        ))
+    with pytest.raises(ValueError, match="ciphertext cadence has unpriced overlap"):
+        upstream._sealed_continuation_quote(replace(
+            candidate, tail_ownership=dict(candidate.tail_ownership, skip_stage_towers=57),
         ))
     with monkeypatch.context() as patch:
         patch.setattr(upstream, "TRAINED_LIVE_SCRATCH_FLOOR", quote["conservative_disk_bytes"] - 1)

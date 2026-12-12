@@ -640,8 +640,14 @@ def _sealed_continuation_quote(candidate):
         )["live_towers"]
         for phase in candidate.phases
     )
-    # Tail RMS has sole R20 ownership; an extra R20, prior replies or
-    # resident KV are inadmissible. Replay replies only after key retirement.
+    # RMS takes the original without copying it; the sealed slot owns no
+    # coefficient arrays. Both previous reply owners must expire before Norm.
+    tail_towers = {
+        "dense": tail["dense_stage_towers"],
+        "silu": tail["silu_with_rms_and_up_towers"],
+        "skip_add": tail["skip_stage_towers"],
+        "internal_pair": tail_control.RMS_TOWERS + tail_control.TERMINAL_TOWERS,
+    }
     stage_towers = {
         "input_rms": max(phase[norm]["live_towers"] for phase in phases),
         # Eight Q45 source/baby owners, sum/term/result, and the completed Q44 tile.
@@ -657,16 +663,21 @@ def _sealed_continuation_quote(candidate):
         # Output tile, encrypted skip and computed result; no resident KV.
         "residual_add_seal": 3 * RESIDUAL_TOWERS,
         "tail_rms": max(phase[tail_rms]["live_towers"] for phase in phases),
-        "tail_mlp": max(tail["dense_stage_towers"], tail["silu_with_rms_and_up_towers"], tail["skip_stage_towers"]),
+        "tail_mlp": max(tail_towers.values()),
     }
     if stage_towers != {
         "input_rms": 634, "qkv_dense": 539, "kv_restore_append": 264, "repack": 462,
         "attention_with_coowners": 488, "output_dense": 341, "residual_add_seal": 60,
         "tail_rms": 193, "tail_mlp": 119,
-    }:
+    } or tail_towers != {"dense": 119, "silu": 76, "skip_add": 56, "internal_pair": 12}:
         raise ValueError("generated Q54 ciphertext cadence has unpriced overlap")
-    spool_bytes = (tail["kv_spool"]["pair_frame_bytes"] + tail["residual_spool"]["frame_bytes"]
-                   + len(phases) * (16 + 2 * mib * (tail_control.RMS_TOWERS + tail_control.TERMINAL_TOWERS)))
+    ciphertext_spools = {
+        "kv": tail["kv_spool"]["pair_frame_bytes"],
+        "residual": tail["residual_spool"]["frame_bytes"],
+        # Publication is dormant; reserve the prior quote's three reply pairs.
+        "reserved_replies": len(phases) * (16 + 2 * mib * tail_towers["internal_pair"]),
+    }
+    spool_bytes = sum(ciphertext_spools.values())
     disk = keys["coefficient_bytes_on_disk"] + _PROVIDER_PIN[0] + spool_bytes
     conservative_disk = keys["coefficient_bytes_on_disk"] + _CLEAR_BYTES + spool_bytes
     if conservative_disk > TRAINED_LIVE_SCRATCH_FLOOR:
@@ -676,7 +687,13 @@ def _sealed_continuation_quote(candidate):
     stage_coefficients["qkv_dense"] += RMS_TOWERS * mib
     stage_coefficients["repack"] += QKV_TOWERS * mib + (32 + 4) * _SLOT_BYTES
     stage_coefficients["output_dense"] += CONTEXT_TOWERS * mib
-    stage_coefficients["tail_mlp"] += tail_control.RMS_TOWERS * mib  # Current one-polynomial Q10 plaintext.
+    # One encoded plaintext at most; generic arithmetic/encoding scratch
+    # remains in the shared evaluator allowance.
+    stage_coefficients["tail_rms"] += RESIDUAL_TOWERS * mib
+    tail_coefficients = {stage: 2 * mib * towers for stage, towers in tail_towers.items()}
+    tail_coefficients["dense"] += tail_control.RMS_TOWERS * mib
+    tail_coefficients["silu"] += 9 * mib
+    stage_coefficients["tail_mlp"] = max(tail_coefficients.values())
     # OpenFHE PKERNS::Encrypt takes a by-value DCRT plaintext while the
     # client's original remains live. At a*s + ns*e, a, e, both products
     # and the sum coexist with both plaintexts and the secret.
@@ -719,8 +736,9 @@ def _sealed_continuation_quote(candidate):
     return {
         "scope": "conditional generated admission estimate; no native allocation measured",
         "stage_towers": stage_towers, "stage_coefficient_bytes": stage_coefficients,
+        "tail_towers": tail_towers, "tail_coefficient_bytes": tail_coefficients,
         "kv_spool_prefixes": [(prefix, prefix + 1) for _, prefix in TWO_DECODE_SHAPES[:-1]],
-        "key_spool": keys, "ciphertext_spool_bytes": spool_bytes,
+        "key_spool": keys, "ciphertext_spool_bytes": spool_bytes, "ciphertext_spools": ciphertext_spools,
         "disk_bytes": disk, "conservative_disk_bytes": conservative_disk,
         "minimum_scratch_disk_bytes": TRAINED_LIVE_SCRATCH_FLOOR,
         "common_bytes": common, "concurrent_stage_bytes": concurrent, "allowance_bytes": allowances,
