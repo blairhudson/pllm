@@ -428,10 +428,22 @@ regressions assert the counts and stage local words and opaque frames, then
 reassemble output in a test oracle after both roles finish. They cover
 signed extrema, low-limb carry, `Q-1/Q/Q+1`, the 73rd sum bit, both
 center/wrap boundaries, the covered positive control and the ideal
-near-half output `288253495`. They also define wrong role/context/shape,
-stale issuance, cancellation and one-use checks. Native validation is
-pending a serialized run of `cargo test -p pllm-garble
-shared_coefficient_carry -j1`.
+near-half output `288253495`. They also cover wrong role/context/shape,
+stale issuance, cancellation and one-use checks.
+
+An isolated run at `4ee91d18` with Rust 1.85.1 passed all seven generated
+native regressions:
+
+```sh
+RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build_dir" \
+  cargo test --locked -p pllm-garble --lib -j 1 shared_coefficient_carry \
+  -- --test-threads=1
+```
+
+Cargo took 47.52 s including compilation; tests took 0.87 s. Swap used
+stayed flat, and build/test processes retired before the disposable Cargo
+directory was cleaned. This qualifies generated native carry labels with
+in-process role material.
 
 Next integration seam: replace the joint `check_selected` oracle's
 clear carry in a separate generated arm with role-local CRT/divmod after
