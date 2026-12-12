@@ -549,7 +549,8 @@ def test_native_evaluator_leaves_payload_unread_on_first_key_epoch_mismatch(nati
                     os.write(req_w, admission + epoch)
                     assert _receive_handshake(reply, 65, 2) == _confirmation(admission, epoch)
                     # First key is rotation 32: CKKS generator 5 modulo 2 * ring dimension.
-                    identity = pow(5, 32, 2 * 131072).to_bytes(4, "little")
+                    # The spool serializes even uint32_t identities as 8-byte LE words.
+                    identity = pow(5, 32, 2 * 131072).to_bytes(8, "little")
                     payload = b"unread key payload sentinel"
                     os.write(req_w, identity + b"2" * 32 + payload)
                     # Keep the writer open; a receiver trying to read a key would block.
