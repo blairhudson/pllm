@@ -98,13 +98,20 @@ fn census_charge() -> usize {
     size_of::<Census>() + size_of::<OwnedExternalCharge>()
 }
 
-const TIED_BYTES: usize = 257 * 66 * 8;
+const TIED_BYTES: usize = 131 * 130 * 8;
 const TAIL_BYTES: usize = TIED_BYTES - SLAB_BYTES;
 const HEAD_READ: IoAttempt = IoAttempt::Read { bytes: SLAB_BYTES, offset: 0 };
 const TAIL_READ: IoAttempt = IoAttempt::Read { bytes: TAIL_BYTES, offset: SLAB_BYTES as u64 };
 
 fn with_tied_pair(run: impl FnOnce(Pair<'_>)) {
-    with_tied_geometry_pair(|p, key| take_pair(p, key, run));
+    with_tied_geometry_pair(|p, key| take_pair(p, key, |pair| {
+        assert_eq!(pair.authority.original.plan().model_family, "qwen3");
+        assert!(pair.tied_embedding, "prefill and decode must both tie lookup and readout");
+        assert_eq!(pair.authority.scope.shape, &[131, 130]);
+        assert_eq!(pair.raw.size(), (TIED_BYTES / 2) as u64);
+        assert_eq!(pair.encoded.size(), TIED_BYTES as u64);
+        run(pair);
+    }));
 }
 
 #[test]
@@ -113,7 +120,19 @@ fn observed_eof_covers_two_slabs_then_both_tied_edges_reread_the_same_owner() {
         let authority = pair.authority;
         let root = pair.root.budget();
         let prior_bytes = root.used_bytes();
-        let before = authority.original.append_ledger_for_test().unwrap();
+        assert_eq!((TIED_BYTES, TAIL_BYTES), (136_240, 5_168));
+        let issue_work = work(TIED_BYTES / 2, TIED_BYTES);
+        let eof_work = encoded_pass_work(TIED_BYTES, true);
+        let use_work = work(0, TIED_BYTES);
+        let total_work = issue_work + eof_work + 2 * use_work;
+        assert_eq!((issue_work, eof_work, use_work, total_work),
+            (1_217_560, 712_016, 579_840, 3_089_256));
+        let ledger = || authority.original.append_ledger_for_test().unwrap();
+        let (used, limit, burned) = ledger();
+        assert!(!burned);
+        let remaining = limit.checked_sub(used).expect("tied fixture ledger within limit");
+        assert!(remaining >= total_work,
+            "tied fixture ledger has {remaining} work left before issue; need {total_work}");
         let mut proposals = Vec::new();
         let receipt = pair.authenticate(authority, || false, |op| proposals.push(op)).unwrap();
         assert_eq!(proposals, [
@@ -123,13 +142,16 @@ fn observed_eof_covers_two_slabs_then_both_tied_edges_reread_the_same_owner() {
             IoAttempt::Read { bytes: TAIL_BYTES / 2, offset: (SLAB_BYTES / 2) as u64 }, IoAttempt::Observe,
             TAIL_READ, IoAttempt::Observe,
         ]);
+        assert_eq!(ledger(), (used + issue_work, limit, false));
         let identity = receipt.encoded_identity;
         proposals.clear();
         let mut closed = Some(receipt.close_observed(authority, || false, |op| proposals.push(op)).unwrap());
         assert_eq!(proposals, [IoAttempt::Observe, HEAD_READ, TAIL_READ, IoAttempt::Observe]);
         assert!(closed.as_ref().unwrap().receipt.encoded_identity == identity);
         assert_eq!(root.used_bytes(), prior_bytes + census_charge());
-        for edge in [Edge::Lookup, Edge::Readout] {
+        let mut expected_used = used + issue_work + eof_work;
+        assert_eq!(ledger(), (expected_used, limit, false));
+        for (edge, retained_bytes) in [(Edge::Lookup, census_charge()), (Edge::Readout, 0)] {
             proposals.clear();
             let mut observed = 0;
             ObservedEof::tied_use(&mut closed, edge, authority, || false, |op| proposals.push(op),
@@ -143,19 +165,16 @@ fn observed_eof_covers_two_slabs_then_both_tied_edges_reread_the_same_owner() {
                     observed += bytes.len();
                     Ok(())
                 }).unwrap();
-        assert_eq!(observed, TIED_BYTES);
+            assert_eq!(observed, TIED_BYTES);
             assert_eq!(proposals, [
                 IoAttempt::Observe, HEAD_READ, IoAttempt::Observe,
                 IoAttempt::Observe, TAIL_READ, IoAttempt::Observe,
             ]);
+            expected_used += use_work;
+            assert_eq!(ledger(), (expected_used, limit, false));
+            assert_eq!(root.used_bytes(), prior_bytes + retained_bytes);
         }
         assert!(closed.is_none());
-        assert_eq!(root.used_bytes(), prior_bytes);
-        let expected = work(TIED_BYTES / 2, TIED_BYTES)
-            + encoded_pass_work(TIED_BYTES, true) + 2 * work(0, TIED_BYTES);
-        assert_eq!(encoded_pass_work(TIED_BYTES, true), 710_384);
-        assert_eq!(expected, 3_081_912);
-        assert_eq!(authority.original.append_ledger_for_test().unwrap(), (before.0 + expected, before.1, false));
         assert_eq!(ObservedEof::tied_use(&mut closed, Edge::Readout, authority, || false,
             |_| panic!(), |_, _| panic!()), Err(Refusal::Retired));
     });
