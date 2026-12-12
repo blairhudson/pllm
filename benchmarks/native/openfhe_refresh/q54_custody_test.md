@@ -330,6 +330,12 @@ parity, or peak allocation and does not enable a route.
 
 ### Standalone parser (`fixture=q54-parser`)
 
+The frozen `872e519fa574a22a36ba932822adf75e00010b3e` parser check returned
+exact `PASS check_q54_generated_parser` (Orca `msg_0c4f61563935`).
+Sampled aggregate peak RSS was 813,367,296 B, with zero swap growth and
+clean isolated-group retirement. Post-run scratch, input pins and executable
+identity passed. This qualifies the no-key parser fixture at that source pin.
+
 Use only the freshly inspected parser artifact above. Keep `run`, `bin`,
 the source and environment frozen; bind `REVIEWED_BINARY_SHA256` during
 artifact review. Prepare the two generated inputs in the private build
