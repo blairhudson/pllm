@@ -1727,27 +1727,32 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   Outputs and supervisor logs: `target/ckks-reduction-order-00.uctD67hR/`
   and `target/ckks-reduction-order-remaining.blm78r0q/`.
 
-  **Matched 16× gain, generated phase 0 / replicate 0.** The `701eba50`
+  **Matched 16× gain, four generated draws.** The `701eba50`
   probe's `--comparison reduction-gain` squares the generated residual
   before reducing it. It compares no gain, four self-additions before
   rotation, and the same four self-additions after rotation. All arms
   use the same rotation and relinearization keys, with 57 peak live
   towers and 19 output towers. All 46 linked controls passed.
 
-  | Arm | Gain-normalized full-slot max / RMS error | Gain-normalized padding max / RMS error |
-  | --- | ---: | ---: |
-  | Baseline | `2.843e-5` / `1.468e-6` | `4.171e-6` / `6.003e-7` |
-  | Gain before rotation | `5.305e-7` / `1.027e-7` | `3.907e-7` / `1.004e-7` |
-  | Gain after rotation | `7.508e-6` / `6.445e-7` | `3.501e-6` / `4.349e-7` |
+  | Phase / replicate | Baseline RMS / padding max | Gain before rotation RMS / padding max | Gain after rotation RMS / padding max |
+  | --- | ---: | ---: | ---: |
+  | 0 / 0 | `1.468e-6` / `4.171e-6` | `1.027e-7` / `3.907e-7` | `6.445e-7` / `3.501e-6` |
+  | 0 / 1 | `1.118e-6` / `4.780e-6` | `7.908e-8` / `2.594e-7` | `1.898e-6` / `6.770e-6` |
+  | 1 / 0 | `1.228e-6` / `4.314e-6` | `1.196e-7` / `2.648e-7` | `1.470e-6` / `4.242e-6` |
+  | 1 / 1 | `1.871e-6` / `5.263e-6` | `7.955e-8` / `1.560e-7` | `1.506e-6` / `4.652e-6` |
 
-  Gain before rotation reduced normalized full-slot RMS error by 14.3×
-  versus baseline and 6.3× versus gain after rotation in this draw.
+  Gain before rotation reduced normalized full-slot RMS error by
+  10.3–23.5× versus baseline and 6.3–24.0× versus gain after rotation.
   Normalization happened after decryption for measurement. The arms used
   independent encryptions; this measures the reduction prefix only and
   does not qualify inverse RMS, padding after the gamma mask, or MLP.
-  The run took 111.95 s including controls, peaked at 3.30 GiB sampled
-  aggregate RSS, and retired all processes with zero swap growth.
-  Outputs and supervisor log: `target/ckks-reduction-gain-00.jeg17gp6/`.
+  The first draw took 111.95 s including controls; the other draws took
+  91.16–94.27 s each. Peak sampled aggregate RSS was 3.34 GiB, all
+  processes retired, and swap did not grow. Outputs and supervisor logs:
+  `target/ckks-reduction-gain-00.jeg17gp6/`,
+  `target/ckks-reduction-gain-01.abjxs5wa/`,
+  `target/ckks-reduction-gain-10.fnt3vuus/`, and
+  `target/ckks-reduction-gain-11.8f7trfn6/`.
 
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
