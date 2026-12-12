@@ -1664,8 +1664,26 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   staging. The rotation arm retains the existing five rotation keys plus
   relin and rechecks the pinned 3 GiB scratch floor; the other pairs are
   keyless. Serial admission retains the existing 5,294,436,970 B peak
-  estimate, 9,219,061,234 B launch floor, 8 GiB RSS cap and zero-swap
-  gate. This is a source-level experiment definition pending native results.
+  estimate, 9,219,061,234 B launch floor, 8 GiB RSS cap and zero-swap gate.
+
+  **Measured matched reduction, generated phase 0 / replicate 0.** All 29
+  linked controls passed with the corrected fixture (`d868126a`) and the
+  unchanged `98574a2b` probe. All three serial arms returned 4,096 finite
+  slots at the matched state:
+
+  | Arm | Full-slot max / RMS error | Padding max error | Opposite-feature contrast RMS |
+  | --- | ---: | ---: | ---: |
+  | Rotation | `3.741e-5` / `1.860e-6` | `2.453e-6` | `7.808e-7` |
+  | Self-doubling | `2.915e-8` / `8.314e-9` | `2.915e-8` | `1.179e-8` |
+  | Fresh identity | `3.285e-9` / `9.282e-10` | `3.285e-9` | `1.333e-9` |
+
+  Rotation exceeded the matched doubling arm by about 224× in full-slot
+  RMS error at the same 128× gain. This implicates the rotation path in
+  this comparison, without isolating key-switch noise or qualifying
+  composed RMSNorm. One phase and replicate have been measured. The
+  combined control and comparison run took 48.96 s, peaked at 3.29 GiB
+  sampled aggregate RSS and retired all processes with zero swap growth.
+  Output and supervisor logs: `target/ckks-reduction-d868126a.aDsKWEC1/`.
 
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
