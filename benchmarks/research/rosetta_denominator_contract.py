@@ -346,6 +346,29 @@ def check_bound_selector():
           "ambiguous off-grid inputs and tau_end refuse.")
 
 
+def check_affine_cell_observability():
+    threshold = SEGMENT_STARTS[1]
+    x = Fraction(threshold, Q20)
+    left, right = reciprocal_indices(threshold - 1), reciprocal_indices(threshold)
+    assert (left, right) == ((0, 2047), (1, 0))
+    for segment, index in (left, right):
+        width = Fraction(1 << (9 + segment), Q20)
+        lo = Fraction(SEGMENT_STARTS[segment], Q20) + index * width
+        hi = lo + width
+        assert x == (hi if segment == left[0] else lo)
+        slope, intercept = -1 / (lo * hi), 1 / lo + 1 / hi
+        assert slope * x + intercept == Fraction(1, 2)
+        # The frozen rounded coefficients also let either cell pass the
+        # reciprocal tolerance, even with no encrypted noise.
+        rounded_value = (
+            Fraction(round(slope * (1 << 24)), 1 << 24) * x
+            + Fraction(round(intercept * (1 << 44)), 1 << 44)
+        )
+        assert abs(rounded_value - 1 / x) < Fraction(1, 1 << 18)
+    print("  At x=2, both adjacent secants give 1/2 ideally and pass 2^-18 after "
+          "coefficient rounding; affine output tolerance cannot verify cell identity.")
+
+
 def check_local_switch(step, grid_error, switch_bound):
     q = SELECTOR_Q
     # All active masks sit just below an RNE half-cell of the 35-bit modulus.
@@ -514,13 +537,15 @@ def check_selector_work():
     print(f"  Outlined route: {rotations} BR, {affine_products} products, {affine_products} rescales, "
           f"{trace_switches} trace KS including entry, {lwe_switches} LWE KS.")
     print(f"  Example four-row BR key: {raw_br_bytes >> 20} MiB raw, excluding prepared backing.")
-    print("  Encrypted feasibility: BLOCKED. Compatible carries, both index corrections, odd-ring "
-          "controls, recovery, key/noise schedules and complete owner costs are missing.")
+    print("  Specification verdict: encrypted feasibility BLOCKED. Compatible carries, both index "
+          "corrections, odd-ring controls, recovery, key/noise schedules and complete owner costs "
+          "are missing; this arithmetic ledger does not exercise an encrypted gate.")
     print("  Fit unproved: 32 PBS/HomComp, 256 vector failure events/round trip and 8 GiB aggregate.")
 
 
 def check_selector_precision():
     check_bound_selector()
+    check_affine_cell_observability()
     check_comparison_switch()
     print("Corrected local floor (RNE), against integer divmod:")
     check_local_floor()

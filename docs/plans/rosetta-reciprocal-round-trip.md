@@ -241,7 +241,10 @@ The client decrypts only the final CKKS ciphertext; the evaluator gets no
 clear selector bits, intermediate phases, accumulator plaintexts or secret
 keys. Exact cell identity is checked independently of the final `2^-18`
 reciprocal absolute error limit. Neither gives credit toward the independent
-190-code Q25 ingress guard. The encrypted route remains unavailable.
+190-code Q25 ingress guard. The Python reference executes arithmetic, public
+fixture binding/refusal checks, and counts known work. Its blocked verdict
+reports missing attachments; it does not implement encrypted admission,
+provenance verification, row/replay enforcement, or state retirement.
 
 For each segment construct, online and still encrypted,
 
@@ -453,7 +456,19 @@ Even a successful R-Q2 would not qualify source-evaluated constants, universal
 range/security, automatic joint scheme/level placement, multi-head sharing,
 private KV/output/feedback, full-model quality or complete ROSETTA performance.
 
-### Smallest future native selector canary (before wider R-Q2)
+### Next feasibility discriminator
+
+First price a concrete odd-q0, L1024 whole-phase encrypted carry/sign-to-β
+schedule with bound client-generated keys. It must separate the fixed
+opposite-sign `K−1`/`K` pair at each `e_X∈{−1024,0,+1024}` (the affine
+comparison doubles that perturbation), fit ≤32 internal PBS per HomComp and
+prove summed S error `<1/4` rotation cell across all three comparisons.
+The arithmetic switch bound alone does not establish any of these encrypted
+properties. This is an attachment review, with execution held; both corrected
+quantizers, encrypted odd-ring rotation and complete round-trip fit remain
+open.
+
+### Future native canaries (before wider R-Q2)
 
 Before requesting execution, attach an exact reviewed prime/gadget/level/key
 manifest and named native primitives for whole-phase sign, quantization and
@@ -463,28 +478,44 @@ and owner bounds under §5. Freeze fixture/source identity, exact command and
 fault list; obtain separate authorization. Missing an attachment blocks the
 request for an encrypted test.
 
-* Use one fresh client-owned key epoch and one thread. Provision evaluation
-  material for H→S, extraction/KS `vec(S)2048→L1024`, HomComp and both
-  quantizers, odd-q0 rotation under S, trace at Q1/q0, and `S→H→E→H`
-  recovery. Only logical lane0 is active. Bind source/graph/context, exact
-  level and scale (entry `4/36→1/36`, q0 affine output `0/44`, return
-  `0/44→17→13→5→4/36`), keys, request, predecessor and row order.
-* First use four fresh requests: the fixed zero-dot comparison pair and the
-  two one-third-mask cases (segment and local index). Use real encrypted
-  odd-ring accumulators with distinct signed cells. Return only final CKKS
-  sentinel ciphertexts that distinguish the expected cell from the wrong
-  cell within the final decoding error budget. No intermediate decryptions or
-  public selector injection. Crafted fixtures exercise the boundary; they
-  give no reachability claim about natural CKKS inputs.
-* For separate affine coverage under the existing cap, use all three
-  `K−1/K/K+1` triples at each original phase perturbation `−1024/0/+1024`
-  (27 fresh requests), the widest segment's last interior local boundary and
-  its two neighbors, and the two valid endpoints (32 total). Check exact cell
-  identity against an independent oracle and final lane0 absolute error
-  `≤2^-18` against `1/x`, plus all padding within that bound. Numeric agreement
-  alone cannot show which cell was selected. No warmups or retry credit.
-* Reject `tau_end`, missing grid/range proof or an ambiguous off-grid fixture,
-  wrong key/epoch, level/scale, lane/layout, row, predecessor or request
-  substitution and replay. Faults must yield no returned ciphertext, retire
-  admitted one-use state and leave retained input unchanged. Stop on any
-  missing ledger entry, wrong cell, fault bypass or error-budget miss.
+**Honest selector qualification stays held pending a priced independent
+binding witness.** At `X=2·2^20`, the adjacent ideal secants for `(S,I)=(0,2047)`
+and `(1,0)` both return `1/2`; even after coefficient rounding, either passes
+the final `2^-18` tolerance. An independently computed expected cell tells
+us what should happen, but does not identify the cell actually used in an
+encrypted return. Require a witness that binds the actual S and I used in
+the affine route and any crafted intermediate words to their derivation
+from the same honest authenticated entry. Price its keys, work, error,
+failure events, state and owner peak, and preserve client-only final
+decryption. No such witness or entry provenance construction is available.
+
+Each campaign below is a separate candidate for future authorization, with
+its own ledger, one fresh client-owned key epoch, one thread and the full
+§5 ceilings. Use fresh request identities except for the deliberate replay.
+For a full route, provision evaluation material for H→S, extraction/KS
+`vec(S)2048→L1024`, HomComp and both quantizers, odd-q0 rotation under S,
+trace at Q1/q0, and `S→H→E→H` recovery. Only logical lane0 is active.
+Bind source/graph/context, exact level and scale (entry `4/36→1/36`,
+q0 affine output `0/44`, return `0/44→17→13→5→4/36`), keys, request,
+predecessor and row order.
+
+| Campaign | Candidate roster and acceptance | Maximum charged requests |
+| --- | --- | ---: |
+| Synthetic marker | Fixed zero-dot comparison pair at zero perturbation (two), plus the one-third-mask segment and local-index cases (two). A separately qualified test circuit may return only final CKKS markers distinguishing signed cells in real encrypted odd-ring accumulators, without public selector injection or intermediate decryption. This could establish a synthetic circuit property only; it provides no honest entry, affine-route or reachability evidence. | 4 |
+| Honest affine | All three `K−1/K/K+1` triples at each `e_X∈{−1024,0,+1024}` (27); last interior local boundary in segment 3 at `X=16·2^20−4096` and both grid neighbors (3); `X=2^20` and `X=16·2^20−1` (2). The binding witness must pass for the actual cell in every request. Final lane0 error against `1/x` must be `≤2^-18`, with all padding within the same bound. | 32 |
+| Honest-route faults | One successful request at `X=2^20` seeds the replay test; submit that request once again (one replay probe). Use one attempt each for `tau_end`, missing grid proof, missing range proof, ambiguous off-grid fixture, wrong key, epoch, level, scale, lane, layout, row, predecessor, or substituted request identity (13 probes). Faults must yield no returned ciphertext, retire admitted one-use state and leave retained input unchanged. | 15 |
+
+Charge every request entering encrypted execution, even if it fails before
+return; reserve capacity for every fault attempt, including replay, until a
+pre-execution refusal is verified. The seed is counted once and also provides
+the replay target; the replay attempt is a separate charge. There is no
+cross-campaign reuse, no warmup, and no retry credit. Stop on missing ledger
+entries, wrong cell, fault bypass or an error-budget miss. These refusal
+criteria are future native requirements, independent of CPU fixtures.
+
+With the required ≤256 vector events per charged request at `≤2^-93` per
+event, the conditional union bound for any one campaign is `≤2^-80`.
+Conservatively charging the entire proposed roster across all three gives
+`(4+32+15)·256·2^-93 = 51·2^-85 < 2^-79`, without independence. The original
+`2^-80` bound does not apply to the combined roster. No tail bound, native
+fault result or encrypted acceptance is established here.
