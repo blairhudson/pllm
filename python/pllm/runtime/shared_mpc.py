@@ -45,13 +45,19 @@ class PreprocessingBurnLedger:
         self._truncation: dict[tuple[str, int], tuple[tuple[int, int, int], int]] = {}
 
     def burn(self, session_id: str, party: int, kind: str, material_id: str) -> None:
-        key = (session_id, party, kind, material_id)
+        self.burn_batch(((session_id, party, kind, material_id),))
+
+    def burn_batch(self, keys: tuple[tuple[str, int, str, str], ...]) -> None:
+        """Reserve all bounded process-local burn identities or none."""
         with self._lock:
-            if key in self._burned:
-                raise SharedMPCError(f"{kind} preprocessing was already consumed")
-            if len(self._burned) >= self.capacity:
+            if len(set(keys)) != len(keys):
+                raise SharedMPCError("duplicate preprocessing burn identity")
+            for key in keys:
+                if key in self._burned:
+                    raise SharedMPCError(f"{key[2]} preprocessing was already consumed")
+            if len(self._burned) + len(keys) > self.capacity:
                 raise SharedMPCError("preprocessing burn ledger is full")
-            self._burned.add(key)
+            self._burned.update(keys)
 
     def burn_truncation(
         self,

@@ -30,6 +30,7 @@ mod offset_transport;
 mod owned_arguments;
 mod owned_raw_input;
 mod centered_lift;
+mod coefficient_carry;
 mod packed_embedding;
 mod paged;
 mod polynomial_shift;
@@ -1865,6 +1866,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     mixed_gated::register(module)?;
     secret_replication::register(module)?;
     centered_lift::register(module)?;
+    coefficient_carry::register(module)?;
     packed_embedding::register(module)?;
     ckks::register(module)?;
     token_pruning::register(module)?;

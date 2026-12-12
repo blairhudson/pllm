@@ -391,6 +391,50 @@ scratch. This run establishes local generated parity. Protected
 cross-process carry, trained-input admission, and end-to-end Qwen
 parity remain unverified.
 
+## Signed generated return block
+
+`benchmarks/research/bumblebee_authenticated_return.py` stages one full
+256-lane block over a synchronous in-process link. A long-lived fixture
+issuer atomically burns both the batch and request/product/consumer
+identities in its bounded process-local ledger before any delivery.
+Pinned Ed25519 identities sign exact hello, channel-confirmation, opening,
+carry and DONE bytes. The signed scope also binds ordered addresses,
+numeric profile, mode, key epochs, request, destination and consumer.
+The receiving side verifies the signature before decoding the shared
+session frame and then checks its exact operation and phase.
+
+The native adapter owns one lane of material at a time. Its slot accepts
+no caller-supplied material object. The fixture verifies role-specific
+delivery and proof of possession, consumes the slot once, and retains
+both native outputs until the local gate. The provider completes first
+on the final lane. If client evaluation fails, the gate withholds both
+blocks. There are no background tasks: both synchronous roles must finish
+all lanes and both signed DONEs must verify before one joint return.
+Issuer, link, native adapter and release gate are trusted in-process;
+this is neither distributed atomic commit nor independent key custody.
+
+Bytes per generated block, using the modeled native frame lengths:
+
+| Component | Bytes |
+| --- | ---: |
+| Opening payload | 131,072 |
+| Carry payload (modeled) | 1,396,992 |
+| Opening/carry framing and signatures | 209,396 |
+| Signed hello / confirmation / DONE | 834 / 468 / 676 |
+| Private pad delivery payload | 262,144 |
+| Signed delivery statements and claim proofs | 138,188 |
+
+Model-backed checks measure the signed Python envelopes and cover both
+mode labels, a changed opening byte, role/phase/operation/channel faults,
+substituted material identity, replay, expiry, incomplete issuance,
+duplicate claims and failure before joint release. The native adapter
+and its two opt-in integration cases have not been built or run. They
+need serialized validation on both clean and corrupted final-label paths.
+Further work needs independently reviewed peer transport and private
+material serialization, independent issuer custody, and ordered radix
+join with exact floor25. No WAN, HE or trained evidence comes from this
+slice.
+
 ## Generated role-local CRT/divmod handoff
 
 `benchmarks/research/bumblebee_private_return.py` builds carry input from
