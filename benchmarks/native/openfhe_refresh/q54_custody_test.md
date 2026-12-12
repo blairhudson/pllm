@@ -25,20 +25,29 @@ quarantine and weak-owner expiry on unwind, with neither member returned.
 
 Set `REVIEWED_SOURCE` to an absolute path to the clean detached checkout,
 and `REVIEWED_COMMIT` and `REVIEWED_TREE` to the reviewed commit and tree.
-Freeze the checkout, serial OpenFHE source/install and Xcode inputs through
-build, review, test and shutdown. Use a private run directory. The commands
-below are for the pinned Darwin arm64 host and serial install.
+Set `PYTHON_BIN` to the reviewed existing absolute `/.venv/bin/python` entry
+point, keeping the symlink so Python selects that venv. Freeze the checkout,
+venv, serial OpenFHE source/install and Xcode inputs through build, review,
+test and shutdown. Use a fresh exclusive native slot on the pinned Darwin
+arm64 host, with no concurrent builds or native runs. Run preflight and build
+in the same shell; proceed only after comparing every pin.
 
 ```sh
 set -e -o pipefail
 umask 077
+case "$REVIEWED_SOURCE" in /*) ;; *) exit 1 ;; esac
 cd "$REVIEWED_SOURCE"
-test -z "$(git branch --show-current)"
+branch="$(git branch --show-current)"
+test -z "$branch"
 test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
 test "$(git rev-parse 'HEAD^{tree}')" = "$REVIEWED_TREE"
-test -z "$(git status --porcelain)"
+dirty="$(git status --porcelain --untracked-files=all)"
+test -z "$dirty"
 src="$REVIEWED_SOURCE/benchmarks/native/openfhe_refresh"
-test -z "$(git ls-files --others --ignored --exclude-standard -- benchmarks/native/openfhe_refresh)"
+ignored="$(git ls-files --others --ignored --exclude-standard -- python examples benchmarks/native/openfhe_refresh)"
+test -z "$ignored"
+case "$PYTHON_BIN" in /*/.venv/bin/python) ;; *) exit 1 ;; esac
+test -x "$PYTHON_BIN"
 work=/Users/blairhudson/workspace/pllm/target/openfhe-v1.6.1
 install="$work/install"
 inc="$install/include/openfhe"
@@ -50,20 +59,25 @@ test "$(uname -m)" = arm64
 test "$(git -C "$work/source" rev-parse HEAD)" = b59e1f291965f14fbee5172cd83a20f5b856204f
 test "$(git -C "$work/source" rev-parse 'HEAD^{tree}')" = d377bab0e2062ff8eba59967b2e7e17a1d3441c1
 test "$(git -C "$work/source/third-party/cereal" rev-parse HEAD)" = 984e3f194862b17916536b5fade40cba6e47a6fe
-/usr/bin/shasum -a 256 "$src/eval_key_ingress.cpp" "$src/eval_key_ingress.h" "$src/q54_custody_test.cpp"
+(cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
+dc0cd0cfeac8b6c33fe1b9c428abdfc6b2280d936b45f69152bab318d35d4c28  eval_key_ingress.cpp
+f88e3c724e87f1fbe07e115904989a43e54a259f091a6c51955b4d31dd1a2c67  eval_key_ingress.h
+0370d633f0e80e08e4ca7f473bc2a445a3a39628c76f0b21928c87ae4aa41fbe  q54_custody_test.cpp
+PINS
+)
 /usr/bin/shasum -a 256 "$install/lib/OpenFHE/OpenFHEConfig.cmake" \
   "$install/lib/libOPENFHEpke_static.a" "$install/lib/libOPENFHEbinfhe_static.a" \
   "$install/lib/libOPENFHEcore_static.a" "$tools/c++" "$tools/ld" \
   "$tools/../lib/libLTO.dylib" /usr/bin/timeout
 test -z "$(find "$install/include" -type l -print)"
 (cd "$install" && LC_ALL=C find include -type f -print0 | LC_ALL=C sort -z | xargs -0 /usr/bin/shasum -a 256 | /usr/bin/shasum -a 256)
-for dir in "$sdk" "$resource"; do
+for dir in "$sdk" "$resource" "$tools/../include"; do
   (cd "$dir" && LC_ALL=C find . -type f -print0 | LC_ALL=C sort -z | xargs -0 /usr/bin/shasum -a 256 | /usr/bin/shasum -a 256)
 done
 ```
 
-Compare the three source digests with the reviewed caller pins, and the
-OpenFHE config and archives with the [serial pins](README.md#generated-42-bit-post-rmsnorm-and-mlp-control-native-run-pending).
+Compare the OpenFHE config and archives with the
+[serial pins](README.md#generated-42-bit-post-rmsnorm-and-mlp-control-native-run-pending).
 Check the remaining pins below, in the printed order. Stop at any mismatch.
 
 | Input | SHA-256 |
@@ -75,36 +89,133 @@ Check the remaining pins below, in the printed order. Stop at any mismatch.
 | 348 installed OpenFHE header files | `3b460a1c1c33344f42ed6dbdae1caddfa63cf37b3756307777c01b3315c0aeb3` |
 | MacOSX27.2.sdk regular files | `b079f1c00239e044a3ad2ce5aad003c39843783eaea7435afba35d0ae1dd072b` |
 | Clang 21 resource regular files | `97f2dbafc1e03369d591a11d01533ee9c52e77f197d8a815d9d54f9807acd774` |
+| Xcode toolchain `usr/include` regular files | `ceac8bcf49998cd3c0f4b575d4987bc72c5af4afe3b92da7afacc928b4255490` |
 
-Use one ordinary serial C++ invocation with a 600-second timeout and 10-second
-kill grace. Stdout and stderr stay visible. This command only compiles and
-links.
+Use the same `supervise_ckks_control` and `ExecutionResourceScope` launch,
+communicate and retire sequence as the [OpenFHE identity build](README.md#generated-42-bit-ckks-identity-floors).
+The unchanged policy requires 9,219,061,234 B launch availability, 1 GiB
+ongoing headroom, normal pressure, 8 GiB sampled aggregate RSS and zero growth
+in both Mach swapouts and swap used. Measure free space on the actual output
+and compiler temporary volume (the same private directory); reuse the
+existing CKKS 3 GiB scratch floor as build admission, and recheck after
+inspection. The serial compiler argv is unchanged: 600-second timeout plus
+10-second kill grace, with a 610-second supervised stage budget and the
+existing bounded retirement. Stdout and stderr stay visible. This invocation
+compiles, links and inspects the output; it never launches the fixture.
 
 ```sh
 mkdir -p "$REVIEWED_SOURCE/target"
+test ! -L "$REVIEWED_SOURCE/target"
 run="$(mktemp -d "$REVIEWED_SOURCE/target/q54-custody.XXXXXXXX")"
 mkdir -m 700 "$run/scratch"
 bin="$run/q54-custody"
-/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run" DEVELOPER_DIR="$xcode" \
-  /usr/bin/timeout -k 10 600 "$tools/c++" -arch arm64 -isysroot "$sdk" \
-  -resource-dir "$resource" -fuse-ld="$tools/ld" -mmacosx-version-min=27.2 \
-  -O3 -DNDEBUG -std=gnu++17 -DPLLM_OPENFHE_Q54_CUSTODY_TEST \
-  -isystem "$inc" -isystem "$inc/core" -isystem "$inc/pke" -isystem "$inc/binfhe" \
-  "$src/q54_custody_test.cpp" "$src/eval_key_ingress.cpp" \
-  "$install/lib/libOPENFHEpke_static.a" "$install/lib/libOPENFHEbinfhe_static.a" \
-  "$install/lib/libOPENFHEcore_static.a" -Wl,-map,"$run/link.map" -o "$bin"
-/usr/bin/file "$bin"
-/usr/bin/otool -L "$bin"
-/usr/bin/sed -n '/^# Object files:/,/^# Sections:/p' "$run/link.map"
-/usr/bin/shasum -a 256 "$bin"
+/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run" \
+  PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 \
+  VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
+  "$PYTHON_BIN" -Bs - "$PYTHON_BIN" "$run" "$bin" "$src" "$inc" \
+  "$install" "$xcode" "$tools" "$sdk" "$resource" <<'PY'
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+import numpy
+import psutil
+from psutil import _psutil_osx
+from examples.benchmarks import openfhe_ckks_continuation as ckks, openfhe_refresh_roles
+from pllm.runtime import benchmark_resources, host_swap
+
+python, run, binary, src, inc, install, xcode, tools, sdk, resource = sys.argv[1:]
+checkout = Path.cwd()
+venv = Path(python).parents[1]
+assert sys.executable == python and Path(sys.prefix).resolve() == venv.resolve()
+for module, root in (
+    (ckks, checkout / "examples/benchmarks"),
+    (openfhe_refresh_roles, checkout / "examples/benchmarks"),
+    (benchmark_resources, checkout / "python/pllm/runtime"),
+    (host_swap, checkout / "python/pllm/runtime"),
+    (numpy, venv), (psutil, venv), (_psutil_osx, venv),
+):
+    assert Path(module.__file__).resolve().is_relative_to(root.resolve()), module.__name__
+
+quote = {
+    "launch_available_bytes": ckks.CONTINUATION_LAUNCH_FLOOR,
+    "host_reserve_bytes": ckks.REFRESH_HOST_RESERVE,
+    "minimum_scratch_disk_bytes": ckks.TRAINED_LIVE_SCRATCH_FLOOR,
+}
+link_map = f"{run}/link.map"
+
+def build(resources):
+    def stage(seconds, argv):
+        deadline = resources.operation_deadline(seconds)
+        child = resources.launch(subprocess.Popen, argv, stdin=subprocess.DEVNULL)
+        resources.communicate(child, timeout=resources.remaining(deadline))
+        if child.returncode != 0:
+            raise subprocess.CalledProcessError(child.returncode, argv)
+        resources.retire()
+
+    def disk_free():
+        free = shutil.disk_usage(run).free
+        if free < quote["minimum_scratch_disk_bytes"]:
+            raise RuntimeError(f"Q54 build scratch disk below floor: {free} B free")
+        return free
+
+    before = disk_free()
+    resources.observe(launch=True)
+    preflight = resources.diagnostics()
+    print(json.dumps({"q54_build_preflight": {
+        "disk_free_bytes": before,
+        "host": preflight["last_observation"],
+        "sampled_peak_aggregate_rss_bytes": preflight["sampled_peak_aggregate_rss_bytes"],
+    }}), file=sys.stderr, flush=True)
+    stage(610, [
+        "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
+        f"TMPDIR={run}", f"DEVELOPER_DIR={xcode}",
+        "/usr/bin/timeout", "-k", "10", "600", f"{tools}/c++",
+        "-arch", "arm64", "-isysroot", sdk, "-resource-dir", resource,
+        f"-fuse-ld={tools}/ld", "-mmacosx-version-min=27.2",
+        "-O3", "-DNDEBUG", "-std=gnu++17", "-DPLLM_OPENFHE_Q54_CUSTODY_TEST",
+        "-isystem", inc, "-isystem", f"{inc}/core", "-isystem", f"{inc}/pke",
+        "-isystem", f"{inc}/binfhe", f"{src}/q54_custody_test.cpp",
+        f"{src}/eval_key_ingress.cpp", f"{install}/lib/libOPENFHEpke_static.a",
+        f"{install}/lib/libOPENFHEbinfhe_static.a", f"{install}/lib/libOPENFHEcore_static.a",
+        f"-Wl,-map,{link_map}", "-o", binary,
+    ])
+    stage(10, ["/usr/bin/file", binary])
+    stage(10, ["/usr/bin/otool", "-L", binary])
+    stage(10, ["/usr/bin/sed", "-n", "/^# Object files:/,/^# Sections:/p", link_map])
+    stage(10, ["/usr/bin/shasum", "-a", "256", binary])
+    return {"binary_pending_review": binary, "disk_free_bytes_before": before,
+            "disk_free_bytes_after": disk_free()}
+
+print(ckks.supervise_ckks_control(build, quote, stage_report=ckks._encode_report), end="")
+PY
 ```
 
-Before leaving the build stage, verify the compiler and linker exited, the
-binary is Mach-O arm64, the link map resolves OpenFHE objects only from the
-three exact installed static archive paths, and `otool -L` shows only system
-dylibs (`/usr/lib/` or `/System/Library/`; no OpenFHE or OpenMP dylib).
-Record the fresh executable digest for review. A failed status, unresolved
-process or wrong identity blocks the test.
+Require exit 0 and the terminal resource report. A status failure, timeout or
+late check failure enters the same bounded supervisor cleanup for registered
+processes and observed descendants while the monitor is still active. The
+terminal report is released only after retirement, fresh observations, monitor
+join and custody handoff. An error or missing report leaves the artifact
+unaccepted; keep the slot and frozen inputs until custody is resolved. Do not
+retry or infer retirement from the timeout wrapper's exit.
+
+**Coverage limit for launch review:** the shared scope samples parent links and
+retains birth-identified descendants it has seen. It does not enumerate the
+isolated launch session or prove absence of a descendant first reparented
+between samples. `/usr/bin/timeout` is a command deadline, not that proof.
+If the slot requires affirmative retirement of even unobserved descendants,
+keep launch on hold: reuse this exact compiler argv and resource scope, but
+add a reviewed containment/emptiness check for the isolated launch to the
+scope's terminal retirement on both success and failure. A command-name
+search or signal to a cached process-group ID cannot establish that custody.
+
+Review the resulting Mach-O arm64 type, link map (OpenFHE objects only from
+the three exact static archives) and `otool -L` output (only `/usr/lib/` or
+`/System/Library/` dylibs; no OpenFHE or OpenMP). Bind the fresh executable
+digest during that review. A failed status, unresolved process or wrong
+identity blocks the test.
 
 ## Test separately after fresh executable binding and exclusive authorization
 
@@ -119,15 +230,15 @@ set -e
 test "$(/usr/bin/shasum -a 256 "$bin" | cut -d ' ' -f 1)" = "$REVIEWED_BINARY_SHA256"
 cd "$run/scratch"
 test -z "$(ls -A)"
-status=0
+test_rc=0
 /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$PWD" \
-  /usr/bin/timeout -k 10 600 "$bin" check_q54_ciphertext_custody </dev/null || status=$?
+  /usr/bin/timeout -k 10 600 "$bin" check_q54_ciphertext_custody </dev/null || test_rc=$?
 retired=0
 /usr/bin/pgrep -x q54-custody || retired=$?
 test "$retired" = 1
 test -z "$(ls -A)"
 test "$(/usr/bin/shasum -a 256 "$bin" | cut -d ' ' -f 1)" = "$REVIEWED_BINARY_SHA256"
-test "$status" = 0
+test "$test_rc" = 0
 ```
 
 This check does not qualify the consuming schedule, encrypted arithmetic
