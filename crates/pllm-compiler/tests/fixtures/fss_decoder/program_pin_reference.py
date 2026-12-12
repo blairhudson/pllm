@@ -8,6 +8,7 @@ The eventual native comparison is
 separate IEEE, Q12, and semantic-plan pins have matched.
 """
 
+from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import product, repeat
@@ -616,6 +617,9 @@ def _coefficient_witness(plan, coefficients, rotary, semantic):
 
 def retained_program_pin(path, inventory, plan, rotary, *, expected_semantic, expected_source, **pins):
     """Return only bounded candidate output, after authenticated replay and close."""
+    inventory = deepcopy(inventory)
+    plan = deepcopy(plan)
+    rotary = deepcopy(rotary)
     semantic = sha256(canonical_stream(PLAN_SCHEMA, plan)).hexdigest()
     if semantic != expected_semantic:
         raise ValueError("semantic plan pin differs")

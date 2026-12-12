@@ -1,7 +1,10 @@
+from contextlib import contextmanager
+from copy import deepcopy
 import json
 from dataclasses import replace
 from hashlib import sha256
 from itertools import accumulate, product
+import os
 from pathlib import Path
 from struct import pack
 from weakref import ref
@@ -114,9 +117,11 @@ def test_retained_program_exhausts_exact_passes_and_releases_matrix_sums(
 
 @pytest.mark.parametrize(("fault", "error"), (
     ("semantic", "semantic plan pin"),
-    ("source", "coefficient source pins"),
+    ("ieee", "coefficient source pins"),
+    ("q12", "coefficient source pins"),
     ("shard", "shard digest"),
     ("extent", "regular file of the pinned size"),
+    ("symlink", "regular file of the pinned size"),
     ("replay", "changed after authentication"),
     ("identity", "descriptor identity changed"),
     ("abandon", "pass did not exhaust"),
@@ -148,12 +153,17 @@ def test_retained_program_does_not_return_candidate_on_failure(
     monkeypatch.setattr(pinned_source_reference, "_checked_chunks", fault_chunks)
     if fault == "semantic":
         pins["expected_semantic"] = "0" * 64
-    elif fault == "source":
+    elif fault == "ieee":
         pins["expected_source"] = ("0" * 64, pins["expected_source"][1])
+    elif fault == "q12":
+        pins["expected_source"] = (pins["expected_source"][0], "0" * 64)
     elif fault == "shard":
         pins["shard_digest"] = "0" * 64
     elif fault == "extent":
         path.write_bytes(path.read_bytes()[:-1])
+    elif fault == "symlink":
+        target = path.rename(path.with_suffix(".original"))
+        path.symlink_to(target)
     elif fault == "abandon":
         def abandon(plan, coefficients, rotary, semantic):
             next(coefficients.rows(EMBEDDING))
@@ -164,6 +174,90 @@ def test_retained_program_does_not_return_candidate_on_failure(
     with pytest.raises(ValueError, match=error):
         result = retained_program_pin(path, inventory, plan, ROTARY, **pins)
     assert result is None and all(stream.closed for stream in streams)
+
+
+def test_retained_program_uses_snapshots_after_source_pins(retained_bf16_fixture, monkeypatch):
+    path, inventory, plan, _, pins = retained_bf16_fixture
+    rotary = deepcopy(ROTARY)
+    expected = retained_program_pin(path, inventory, plan, rotary, **pins)
+    replay = program_pin_reference._coefficient_witness
+    expected_inventory, expected_plan, expected_rotary = deepcopy((inventory, plan, rotary))
+
+    def mutate_callers(owned_plan, coefficients, owned_rotary, semantic):
+        assert coefficients.source.hex() == pins["expected_source"][1]
+        inventory[EMBEDDING][1] = 100
+        plan["prefill"]["operations"][1]["attributes"]["weight"] = "other"
+        name = next(iter(rotary))
+        theta, shape, cosine, sine = rotary[name]
+        rotary[name] = (theta, shape, sine, cosine)
+        assert owned_plan == expected_plan and owned_rotary == expected_rotary
+        assert {name: list(coefficients.shape(name)) for name in coefficients.tensors} == expected_inventory
+        return replay(owned_plan, coefficients, owned_rotary, semantic)
+
+    monkeypatch.setattr(program_pin_reference, "_coefficient_witness", mutate_callers)
+    assert retained_program_pin(path, inventory, plan, rotary, **pins) == expected
+
+
+@pytest.mark.parametrize("phase", ("open", "source", "close"))
+def test_retained_program_rejects_replaced_parent_and_path(
+        retained_bf16_fixture, tmp_path, monkeypatch, phase):
+    original, inventory, plan, _, pins = retained_bf16_fixture
+    parent = tmp_path / "publisher"
+    parent.mkdir()
+    path = original.rename(parent / original.name)
+    data = path.read_bytes()
+    moved = tmp_path / "publisher-moved"
+    result = None
+    streams = []
+
+    def replace_path(stream):
+        before = pinned_source_reference._file_identity(os.fstat(stream.fileno()))
+        parent.rename(moved)
+        parent.mkdir()
+        path.write_bytes(data)
+        assert pinned_source_reference._file_identity(os.fstat(stream.fileno())) == before
+
+    @contextmanager
+    def open_and_replace(*args, **kwargs):
+        with open(*args, **kwargs) as stream:
+            streams.append(stream)
+            if phase == "open":
+                replace_path(stream)
+            yield stream
+            if phase == "close":
+                # This runs after the final pass check, just before actual close.
+                replace_path(stream)
+
+    checked_chunks = pinned_source_reference._checked_chunks
+
+    def replace_during_source(shard, offset, size, expected):
+        yield from checked_chunks(shard, offset, size, expected)
+        if phase == "source" and shard._phase == "source" and not moved.exists():
+            replace_path(shard._stream)
+
+    monkeypatch.setattr(pinned_source_reference, "open", open_and_replace, raising=False)
+    monkeypatch.setattr(pinned_source_reference, "_checked_chunks", replace_during_source)
+    with pytest.raises(ValueError, match="publisher pathname identity changed"):
+        result = retained_program_pin(path, inventory, plan, ROTARY, **pins)
+    assert result is None and len(streams) == 1 and streams[0].closed
+
+
+def test_retained_program_suppresses_candidate_on_close_failure(retained_bf16_fixture, monkeypatch):
+    path, inventory, plan, _, pins = retained_bf16_fixture
+    streams = []
+    result = None
+
+    @contextmanager
+    def failing_close(*args, **kwargs):
+        with open(*args, **kwargs) as stream:
+            streams.append(stream)
+            yield stream
+        raise OSError("simulated close failure")
+
+    monkeypatch.setattr(pinned_source_reference, "open", failing_close, raising=False)
+    with pytest.raises(OSError, match="simulated close failure"):
+        result = retained_program_pin(path, inventory, plan, ROTARY, **pins)
+    assert result is None and len(streams) == 1 and streams[0].closed
 
 
 def grouped_fixture():

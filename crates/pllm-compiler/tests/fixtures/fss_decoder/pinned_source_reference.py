@@ -107,14 +107,25 @@ def _source_digests(inventory, rotary, chunks):
     )
 
 
+def _file_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
+
+
+def _path_identity(path):
+    parent = path.parent.stat()
+    return (parent.st_dev, parent.st_ino), _file_identity(path.lstat())
+
+
 class RetainedShard:
     """One descriptor and exact, sequential passes over authenticated ranges."""
 
-    def __init__(self, stream, inventory, **pins):
+    def __init__(self, stream, path, path_identity, inventory, **pins):
         self._stream = stream
-        self._identity = self._file_identity()
-        if not stat.S_ISREG(self._identity[2]) or self._identity[3] != pins["shard_size"]:
-            raise ValueError("publisher blob is not a regular file of the pinned size")
+        self._path = path
+        self._path_identity = path_identity
+        self._check_descriptor()
+        self.check_path()
         self._phase = "authenticate"
         self._budget = pins["shard_size"]
         self._remaining = {}
@@ -122,16 +133,23 @@ class RetainedShard:
         self.bytes_read = {self._phase: 0}
         self._payloads = _authenticate(self, inventory, **pins)
 
-    def _file_identity(self):
-        info = os.fstat(self._stream.fileno())
-        return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
-                info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
+    def _check_descriptor(self):
+        if _file_identity(os.fstat(self._stream.fileno())) != self._path_identity[1]:
+            raise ValueError("publisher descriptor identity changed")
+
+    def check_path(self):
+        try:
+            current = _path_identity(self._path)
+        except OSError as exc:
+            raise ValueError("publisher pathname identity changed") from exc
+        if current != self._path_identity:
+            raise ValueError("publisher pathname identity changed")
 
     def finish_pass(self):
         if self._active or self._remaining or self.bytes_read[self._phase] != self._budget:
             raise ValueError("publisher pass did not exhaust its exact ranges")
-        if self._file_identity() != self._identity:
-            raise ValueError("publisher descriptor identity changed")
+        self._check_descriptor()
+        self.check_path()
 
     def begin_pass(self, phase, *, reread=None):
         self.finish_pass()
@@ -171,10 +189,17 @@ def retained_shard(path, inventory, **pins):
     def open_blob(path, flags):
         return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
+    path = Path(path).absolute()
+    path_identity = _path_identity(path)
+    _, file_identity = path_identity
+    if not stat.S_ISREG(file_identity[2]) or file_identity[3] != pins["shard_size"]:
+        raise ValueError("publisher blob is not a regular file of the pinned size")
+
     with open(path, "rb", buffering=0, opener=open_blob) as stream:
-        shard = RetainedShard(stream, inventory, **pins)
+        shard = RetainedShard(stream, path, path_identity, inventory, **pins)
         yield shard
         shard.finish_pass()
+    shard.check_path()
 
 
 def pinned_rotary(plan):

@@ -152,15 +152,17 @@ uses a different numeric profile and cannot supply it.
     272,269,312 B tied-embedding reread). Total projection: **3,236,498,208 B**,
     64,576 B below the earlier three-whole-shard estimate because the two
     later passes skip the header. Rehash every range on exhaustion; check
-    descriptor identity at pass boundaries and before close. Reuse each norm
+    descriptor and pathname identity at open, pass boundaries and before
+    close, then recheck the pathname after close. Reuse each norm
     gamma across consecutive consumers. Keep one matrix's packed signed row
     sums at a time (two i128 per row; maximum 4,861,952 B), up to two 4,864-word
-    rows during iterator handoff, and at most 4,864 column accumulators in
-    total (one per column, or two 896-column vectors for norm-fed projections).
-    Also account for one gamma vector, projection bias, the 678-node ledger,
-    inventories and hashes, 128 KiB raw chunks, up to 512 KiB decoded Q12 per
-    chunk, and Python's BF16 conversion scratch (up to 65,536 cached words
-    and per-chunk join references). No weight spool, Q12 file, tape or replay
+    rows during iterator handoff plus the retained 896-word lookup row, and
+    at most 4,864 column accumulators in total (one per column, or two
+    896-column vectors for norm-fed projections). Also account for one
+    gamma vector, projection bias, the 678-node ledger, input snapshots
+    (inventory, plan and rotary), hashes, 128 KiB raw chunks, up to 512 KiB
+    decoded Q12 per chunk, and Python's BF16 conversion scratch (up to 65,536
+    cached words and per-chunk join references). No weight spool, Q12 file, tape or replay
     file is needed. These are algorithmic bounds, not RSS or elapsed
     qualification. Apply a separately reviewed execution grant before opening
     the checkpoint.
