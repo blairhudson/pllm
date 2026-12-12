@@ -1608,6 +1608,29 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   The discriminator itself cannot qualify a fix; the unchanged composed
   gate must still pass every active row and all padding and MLP slots.
 
+  **Measured stage errors, generated phase 0 / replicate 0.** At `1b7c597d`,
+  the square-sum and gamma-mask invocations each returned four finite
+  4,096-slot terminal arrays. Errors below are maximum absolute differences
+  against each stage's clear reference.
+
+  | Record | Evaluated | Fresh identity at same tower count |
+  | --- | ---: | ---: |
+  | 5: square | `6.417e-9` | `3.427e-9` |
+  | 21: feature sum | `1.067e-5` | `3.231e-9` |
+  | 113: pre-mask | `4.748e-6` | `3.560e-9` |
+  | 114: gamma and mask | `7.631e-6` | `4.074e-9` |
+
+  Summing decoded squares in clear differed from the ideal feature sum by
+  at most `5.391e-8`; the encrypted feature sum differed from that decoded
+  reference by `1.068e-5`. At record 114, decoded padding still had max/RMS
+  error `4.480e-7` / `1.118e-7`, despite exact zero padding after applying
+  the mask in clear. These independent encryptions localize error but do not
+  isolate the contributions of rotation, rescale or decoding. Neither run
+  qualifies composed RMSNorm. Both retired all processes with zero swap
+  growth; peak sampled aggregate RSS was 3.33 and 3.55 GiB, respectively.
+  Outputs and supervisor logs: `target/ckks-square-sum-phase0-rep0.ETdhu1Ir/`
+  and `target/ckks-gamma-mask-phase0-rep0.SdWMYITu/`.
+
   **Matched record-21 reduction.** Record 21 reports per-lane feature
   spread and max/RMS of `y[f,l] - y[f+64,l]` across all 2,048 unique
   pairs, including padding, for evaluated and fresh identity replies.
