@@ -223,11 +223,11 @@ def _collect(client, evaluator, fixture, deadline, monitor):
 def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed_plan=None, resident_kv=False,
               two_decodes=False, attention_block=None, evaluator_centered=False, unary=False, unary_dense=False, timeout=90,
               composed_attention=False, continuation_quote=None, continuation_evaluator_threads=4,
-              resource_report=None, resources=None, post_mlp_42=False, identity_floor_42=False):
+              resource_report=None, resources=None, post_mlp_42=False, identity_floor_42=False, rms_stage_42=None):
     """Collect terminal tiles after both role exits; caller owns any supplied scope."""
     if (type(continuation_evaluator_threads) is not int or continuation_evaluator_threads not in (1, 4)
             or (continuation_evaluator_threads != 4 and continuation_quote is None
-                and not (post_mlp_42 or identity_floor_42))):
+                 and not (post_mlp_42 or identity_floor_42 or rms_stage_42 is not None))):
         raise ValueError("one evaluator thread requires the native continuation profile")
     mode = ["--reduced"] if reduced else []
     if projection_rotation is not None:
@@ -270,7 +270,19 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         mode.append("--unary-dense" if unary_dense else "--unary-packed")
         retained_bytes = (UNARY_DENSE_WORKING_ALLOWANCE if unary_dense
                           else MAX_PACKED_VALUES * UNARY_INPUT_TOWERS << 20)
-    if identity_floor_42:
+    if rms_stage_42 is not None:
+        arm, phase, record = rms_stage_42
+        if (arm not in ("eval", "identity") or type(phase) is not int or phase not in (0, 1)
+                or type(record) is not int or record not in (5, 21, 113, 114)):
+            raise ValueError("invalid generated RMS terminal selection")
+        if (sys.platform != "darwin" or packed_plan is None or resources is None
+                or continuation_evaluator_threads != 1 or reduced or projection_rotation is not None
+                or resident_kv or two_decodes or attention_block is not None or evaluator_centered
+                or unary or unary_dense or composed_attention or continuation_quote is not None
+                or post_mlp_42 or identity_floor_42):
+            raise ValueError("generated RMS selector requires isolated Darwin resource-supervised packed roles")
+        mode.append(f"--rms-stage-42={arm}:{phase}:{record}")
+    elif identity_floor_42:
         if (sys.platform != "darwin" or resources is None or continuation_evaluator_threads != 1
                 or packed_plan is not None or reduced or projection_rotation is not None or resident_kv
                 or two_decodes or attention_block is not None or evaluator_centered or unary or unary_dense

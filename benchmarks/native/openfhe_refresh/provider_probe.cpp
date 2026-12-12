@@ -506,8 +506,8 @@ enum class KeyStage : unsigned { Norm, Qkv, Repack, Attention, Mlp, Count };
 class ContinuationKeys {
 public:
     ContinuationKeys(std::istream& request, const CryptoContext<DCRTPoly>& context,
-                     const std::vector<uint32_t>& indices, bool post_mlp = false)
-        : post_mlp_(post_mlp), context_(context), spool_(request, context, indices) {
+                     const std::vector<uint32_t>& indices, unsigned post_mlp_phases = 0)
+        : post_mlp_phases_(post_mlp_phases), context_(context), spool_(request, context, indices) {
         require_no_evaluation_keys();
         std::cerr << "CKKS continuation: eval_key_spool_written_bytes=" << spool_.written_bytes()
                   << " spool_seconds="
@@ -523,7 +523,7 @@ public:
 
     void enter(KeyStage stage) {
         constexpr auto stages = static_cast<unsigned>(KeyStage::Count);
-        require(post_mlp_ ? next_ < residual_phases && stage == KeyStage::Mlp
+        require(post_mlp_phases_ ? next_ < post_mlp_phases_ && stage == KeyStage::Mlp
                           : next_ < stages * two_decode_phases && next_ % stages == static_cast<unsigned>(stage),
                 "continuation evaluation key stage out of order");
         const auto started = std::chrono::steady_clock::now();
@@ -534,14 +534,14 @@ public:
         if (stage == KeyStage::Norm || stage == KeyStage::Attention || stage == KeyStage::Mlp) {
             desired.insert(0);
         }
-        std::cerr << "CKKS continuation: phase=" << (post_mlp_ ? next_ : next_ / stages)
+        std::cerr << "CKKS continuation: phase=" << (post_mlp_phases_ ? next_ : next_ / stages)
                   << " key_stage=" << static_cast<unsigned>(stage) << '\n';
         replace(desired);
         ++next_;
     }
 
     void finish() {
-        require(next_ == (post_mlp_ ? residual_phases : static_cast<unsigned>(KeyStage::Count) * two_decode_phases),
+        require(next_ == (post_mlp_phases_ ? post_mlp_phases_ : static_cast<unsigned>(KeyStage::Count) * two_decode_phases),
                 "unfinished continuation key stages");
         retire_except({});
         require_no_evaluation_keys();
@@ -551,7 +551,7 @@ public:
     }
 
 private:
-    const bool post_mlp_;
+    const unsigned post_mlp_phases_;
     friend void check_stage_key_faults(const CryptoContext<DCRTPoly>&, const PrivateKey<DCRTPoly>&);
 
     void replace(const std::set<uint32_t>& desired) {
@@ -883,6 +883,8 @@ struct PackedPlan {
     std::vector<uint32_t> uses;
 };
 
+enum class RmsStage : uint8_t { Square = 5, Reduced = 21, PreMask = 113, Masked = 114 };
+
 uint16_t read_u16(std::istream& wire) {
     const auto lo = wire.get();
     const auto hi = wire.get();
@@ -989,7 +991,8 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
 }
 
 Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context, const PackedPlan& plan,
-                                          std::vector<Ciphertext<DCRTPoly>> values, bool continuation = false) {
+                                          std::vector<Ciphertext<DCRTPoly>> values, bool continuation = false,
+                                          const RmsStage* generated_stage = nullptr) {
     const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto basis_size = crypto->GetElementParams()->GetParams().size();
     auto uses = plan.uses;
@@ -1038,8 +1041,13 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
         if (is_binary(step.op) && --uses[step.rhs] == 0) {
             values[step.rhs].reset();
         }
+        if (generated_stage && values.size() == static_cast<uint8_t>(*generated_stage)) {
+            // Keep the full admitted liveness ledger; all other owners retire here.
+            return result;
+        }
         values.push_back(std::move(result));
     }
+    require(!generated_stage, "generated RMS terminal record was not reached");
     return std::move(values.back());
 }
 
@@ -1296,15 +1304,7 @@ CryptoContext<DCRTPoly> prepare_identity_context(const char* role, bool evaluato
     return context;
 }
 
-void identity_client(const double* inputs, double* decoded, int send, int receive) {
-    const auto started = IdentityClock::now();
-    // These digests pin both 4096-slot fixture arms, including their order
-    // and all zero padding. Refuse any other clear input before setup/keygen.
-    std::ostringstream fixture(std::ios::binary);
-    for (std::size_t i = 0; i < identity_towers.size() * refresh_slots; ++i) {
-        write_f64(fixture, inputs[i]);
-    }
-    const auto bytes = fixture.str();
+std::string generated_digest(const std::string& bytes) {
     pllm::openfhe::RecordDigest digest;
     require(blake2b(digest.data(), digest.size(), bytes.data(), bytes.size(), nullptr, 0) == 0,
             "could not hash generated identity fixture");
@@ -1314,6 +1314,21 @@ void identity_client(const double* inputs, double* decoded, int send, int receiv
         hex += digits[byte >> 4];
         hex += digits[byte & 15];
     }
+    return hex;
+}
+
+std::string generated_digest(const double* inputs, std::size_t words) {
+    std::ostringstream fixture(std::ios::binary);
+    for (std::size_t i = 0; i < words; ++i) {
+        write_f64(fixture, inputs[i]);
+    }
+    return generated_digest(fixture.str());
+}
+
+void identity_client(const double* inputs, double* decoded, int send, int receive) {
+    const auto started = IdentityClock::now();
+    // Pin both fixture arms, including their order and all zero padding.
+    const auto hex = generated_digest(inputs, identity_towers.size() * refresh_slots);
     require(hex == "ac778963e0d11e6196db7d74bc69c2dea4565877318ca0eaa404c02bae687eb1" ||
                 hex == "d74804f2fda843259109fe8891b46ec5a6de1f5b7639225696b9f27dc069696a",
             "identity input does not match either generated fixture");
@@ -1779,6 +1794,230 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
     }
 }
 
+void read_leveled_tail(std::istream& plan, const CryptoContext<DCRTPoly>& context,
+                       const std::vector<uint32_t>& indices, std::size_t phases, UnaryMode unary,
+                       std::vector<PackedPlan>& post_normalization, PackedPlan& silu, MlpDiagonals& mlp) {
+    const bool post_mlp = unary == UnaryMode::PostMlp42;
+    constexpr auto reply_towers = post_mlp_norm_towers + entry_towers;
+    for (uint32_t phase = 0; phase < phases; ++phase) {
+        post_normalization.push_back(read_packed_plan(plan, context, indices, refresh_slots,
+            1 + (post_mlp ? 2 * phase : 0), {}, unary,
+            post_mlp ? post_mlp_input_towers : 19, post_mlp_norm_towers,
+            post_mlp ? phase * reply_towers : 0));
+    }
+    // In phase two, SiLU overlaps the first reply pair and this
+    // phase's up projection and RMS output.
+    silu = read_packed_plan(plan, context, indices, refresh_slots, post_mlp ? 4 : 2, {}, unary, 9, 4,
+                           post_mlp ? reply_towers + 9 + post_mlp_norm_towers : 0);
+    for (auto& weights : mlp) {
+        weights = read_block_diagonals(plan, refresh_slots / PackedBlock::feature_stride, context, indices);
+    }
+}
+
+// These BLAKE2b-256 pins cover the same exact bytes as the SHA-256 pins
+// in openfhe_rms_stage_diagnostic.py. Reuse OpenFHE's existing digest backend.
+constexpr char rms_fixture_digest[] = "a7ca5a80e7371c1ebe1c1b79836862bf5e6f4b3115a2ff94e8c65be9b6fbf59c";
+constexpr char rms_plan_digest[] = "c9e2b304ff00f65f9db4dc054fa8eb0bed7e51f010edd1e56cb61a1b302233a9";
+constexpr std::size_t rms_plan_bytes = 2655970;
+constexpr char rms_admission = 125;
+constexpr char rms_bound = 124;
+static_assert(sizeof(rms_fixture_digest) == 65 && sizeof(rms_plan_digest) == 65);
+
+struct GeneratedRms {
+    RmsStage stage;
+    uint8_t phase;
+    bool identity;
+
+    std::size_t index() const {
+        switch (stage) {
+            case RmsStage::Square: return 0;
+            case RmsStage::Reduced: return 1;
+            case RmsStage::PreMask: return 2;
+            case RmsStage::Masked: return 3;
+        }
+        throw std::runtime_error("invalid generated RMS terminal record");
+    }
+
+    uint32_t towers() const { return std::array<uint32_t, 4>{19, 19, 11, 10}[index()]; }
+
+    const char* identity_digest() const {
+        constexpr const char* digests[2][4] = {
+            {"6b1a229cee8bae048671f0efb0b3c02857b2153b7d484777e7f16aece901b125",
+             "ee58f16777f615a2fa7ccd1af24446f5d1041b5b0fc89bb081878097eae6c53a",
+             "2d4a14fc0944225d28c34b611115f017754537dbd449fcbf60bfee7bca6f05f7",
+             "d3806192cb1db4266d4d1d187d2382c3f701d1621c166ed9873fac84b76693a6"},
+            {"35a472402e1e5c22a9e9eac825a3c3676b282fec7c266335f2a73d75b797d236",
+             "f0a3fa2fc49dfaafdacf6f70a0cd5388d2f46c21e4515bfd21bceaa19325c572",
+             "3982b29160428d83155463865ac0fc884b9d22eed2156612545f4ab8692c51da",
+             "6d0c3bb1293e7c194fb0150894fb300a6675f8ed0ea90fb9343e2bcccda53b5c"},
+        };
+        return digests[phase][index()];
+    }
+
+    uint32_t frame() const {
+        return 0x524d0000 | (uint32_t{identity} << 9) | (uint32_t{phase} << 8) | static_cast<uint8_t>(stage);
+    }
+
+    using Binding = std::array<char, 3 + 64 + 64 + 32>;
+
+    Binding binding() const {
+        Binding result{};
+        result[0] = static_cast<char>(stage);
+        result[1] = static_cast<char>(phase);
+        result[2] = static_cast<char>(identity);
+        std::copy_n(rms_fixture_digest, 64, result.begin() + 3);
+        std::copy_n(rms_plan_digest, 64, result.begin() + 67);
+        return result;
+    }
+};
+
+void rms_stage_client(const double* inputs, double* decoded, int send, int receive, const GeneratedRms& selected) {
+    require(generated_digest(inputs, residual_phases * refresh_slots) == rms_fixture_digest,
+            "input does not match the generated RMS fixture");
+    const auto* operand = inputs + selected.phase * refresh_slots;
+    if (selected.identity) {
+        operand = inputs + residual_phases * refresh_slots;
+        require(generated_digest(operand, refresh_slots) == selected.identity_digest(),
+                "input does not match the selected generated RMS identity");
+    }
+    // Inherited private pipes authenticate the roles. Check their agreement
+    // before setup/keygen and echo the evaluator's fresh admission challenge.
+    GeneratedRms::Binding admission;
+    const auto expected = selected.binding();
+    require(pllm::openfhe::read_pipe_admission(receive, rms_admission, admission) &&
+                std::equal(admission.begin(), admission.end() - 32, expected.begin()),
+            "generated RMS evaluator binding mismatch");
+    std::ofstream request("/dev/fd/" + std::to_string(send), std::ios::binary);
+    require(request.is_open() && close(send) == 0, "could not open generated RMS request");
+    require(static_cast<bool>(request.write(admission.data(), admission.size()).flush()),
+            "could not echo generated RMS admission");
+    std::array<char, 0> confirmation;
+    require(pllm::openfhe::read_pipe_admission(receive, rms_bound, confirmation),
+            "generated RMS evaluator did not confirm the binding");
+    std::ifstream reply("/dev/fd/" + std::to_string(receive), std::ios::binary);
+    require(reply.is_open() && close(receive) == 0, "could not open generated RMS reply");
+    auto context = prepare_identity_context("generated RMS client", false);
+    auto keys = context->KeyGen();
+    require(keys.good(), "generated RMS key generation failed");
+    keys.publicKey.reset();
+    const auto& tag = keys.secretKey->GetKeyTag();
+    require(tag.size() == 32, "invalid generated RMS key epoch length");
+    if (selected.identity) {
+        require(static_cast<bool>(request.write(tag.data(), tag.size())), "could not write generated RMS identity epoch");
+    } else {
+        write_refresh_keys(request, keys.secretKey,
+                           operator_indices(context, refresh_slots, false, 0, UnaryMode::PostMlp42), true);
+    }
+    const auto entry = selected.identity ? selected.towers() : post_mlp_input_towers;
+    const auto level = context->GetCryptoParameters()->GetElementParams()->GetParams().size() - entry;
+    const auto encoded = context->MakeCKKSPackedPlaintext(
+        std::vector<double>(operand, operand + refresh_slots), 1, level, nullptr, refresh_slots);
+    const auto sent = pllm::openfhe::write_bound_ciphertext_frame(request, selected.frame(), tag,
+        *ciphertext_basis(context, entry), [&](std::ostream& frame) {
+            write_refresh_ciphertext(frame, context, context->Encrypt(keys.secretKey, encoded), entry, refresh_slots, true);
+        });
+    request.close();
+    require(!request.fail(), "could not finish generated RMS request");
+    Ciphertext<DCRTPoly> terminal;
+    const auto returned = pllm::openfhe::read_bound_ciphertext_frame(reply, selected.frame(), tag,
+        *ciphertext_basis(context, selected.towers()), [&](std::istream& frame) {
+            terminal = read_refresh_ciphertext(frame, context, tag, selected.towers(), refresh_slots, true);
+        });
+    require(!selected.identity || returned == sent, "generated RMS identity reply differs from its ciphertext");
+    pllm::openfhe::require_end_of_key_stream(reply);
+    check_continuation_state(context, terminal, selected.towers(), true);
+    Plaintext plaintext;
+    require(context->Decrypt(keys.secretKey, terminal, &plaintext).isValid, "generated RMS decryption failed");
+    const auto actual = plaintext->GetRealPackedValue();
+    require(actual.size() == refresh_slots, "wrong generated RMS decoded slot count");
+    std::copy(actual.begin(), actual.end(), decoded);
+    require_no_evaluation_keys();
+}
+
+std::string read_generated_rms_plan(int plan_fd) {
+    std::ifstream plan_file("/dev/fd/" + std::to_string(plan_fd), std::ios::binary);
+    require(plan_file.is_open() && close(plan_fd) == 0, "could not open generated RMS plan");
+    std::string bytes(rms_plan_bytes, '\0');
+    require(static_cast<bool>(plan_file.read(bytes.data(), bytes.size())) &&
+                plan_file.peek() == std::char_traits<char>::eof() && !plan_file.bad() &&
+                generated_digest(bytes) == rms_plan_digest,
+            "plan does not match the generated RMS plan");
+    return bytes;
+}
+
+PackedPlan admit_generated_rms(const std::string& bytes, const CryptoContext<DCRTPoly>& context,
+                               const std::vector<uint32_t>& indices, const GeneratedRms& selected) {
+    // Parse the exact snapshot that was hashed. Both full RMS programs, SiLU
+    // and all diagonals pass the same admission as the composed control.
+    std::istringstream plan(bytes, std::ios::binary);
+    std::vector<PackedPlan> rms;
+    PackedPlan silu;
+    MlpDiagonals mlp;
+    read_leveled_tail(plan, context, indices, residual_phases, UnaryMode::PostMlp42, rms, silu, mlp);
+    pllm::openfhe::require_end_of_key_stream(plan);
+    auto& chosen = rms[selected.phase];
+    require(chosen.steps.at(static_cast<uint8_t>(selected.stage) - 1).towers == selected.towers(),
+            "generated RMS terminal tower count differs from admission");
+    return std::move(chosen);
+}
+
+void rms_stage_evaluator(int plan_fd, const GeneratedRms& selected) {
+    auto bytes = read_generated_rms_plan(plan_fd);
+    auto context = prepare_identity_context("generated RMS evaluator", true);
+    const auto indices = operator_indices(context, refresh_slots, false, 0, UnaryMode::PostMlp42);
+    auto plan = admit_generated_rms(bytes, context, indices, selected);
+    std::string{}.swap(bytes);
+    auto admission = selected.binding();
+    {
+        std::ifstream random("/dev/urandom", std::ios::binary);
+        require(static_cast<bool>(random.read(admission.data() + admission.size() - 32, 32)),
+                "generated RMS challenge unavailable");
+    }
+    require(static_cast<bool>(std::cout.put(rms_admission).write(admission.data(), admission.size()).flush()),
+            "could not admit generated RMS plan");
+    std::ifstream request("/dev/stdin", std::ios::binary);
+    GeneratedRms::Binding echo;
+    require(static_cast<bool>(request.read(echo.data(), echo.size())) && echo == admission,
+            "generated RMS client binding mismatch");
+    require(static_cast<bool>(std::cout.put(rms_bound).flush()), "could not confirm generated RMS binding");
+
+    std::string tag;
+    const auto read_input = [&](uint32_t towers) {
+        Ciphertext<DCRTPoly> input;
+        pllm::openfhe::read_bound_ciphertext_frame(request, selected.frame(), tag,
+            *ciphertext_basis(context, towers), [&](std::istream& frame) {
+                input = read_refresh_ciphertext(frame, context, tag, towers, refresh_slots, true);
+            });
+        pllm::openfhe::require_end_of_key_stream(request);
+        check_continuation_state(context, input, towers, true);
+        return input;
+    };
+    Ciphertext<DCRTPoly> terminal;
+    if (selected.identity) {
+        tag.resize(32);
+        require(static_cast<bool>(request.read(tag.data(), tag.size())) &&
+                    tag.find_first_not_of("0123456789abcdef") == std::string::npos,
+                "invalid generated RMS identity epoch");
+        terminal = read_input(selected.towers());
+    } else {
+        ContinuationKeys keys(request, context, indices, 1);
+        tag = keys.tag();
+        std::vector<Ciphertext<DCRTPoly>> inputs;
+        inputs.push_back(read_input(post_mlp_input_towers));
+        require(inputs.front().use_count() == 1, "generated RMS input has a second evaluator owner");
+        keys.enter(KeyStage::Mlp);
+        terminal = evaluate_packed_plan(context, plan, std::move(inputs), true, &selected.stage);
+        keys.finish();
+    }
+    plan = {};
+    require_no_evaluation_keys();
+    pllm::openfhe::write_bound_ciphertext_frame(std::cout, selected.frame(), tag,
+        *ciphertext_basis(context, selected.towers()), [&](std::ostream& frame) {
+            write_refresh_ciphertext(frame, context, terminal, selected.towers(), refresh_slots, true);
+        });
+    require(static_cast<bool>(std::cout.flush()), "could not finish generated RMS reply");
+}
+
 void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
                        bool resident_kv, std::size_t phases, const PackedBlock& block, UnaryMode unary) {
     using Clock = std::chrono::steady_clock;
@@ -1826,20 +2065,7 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
             }
         }
         if (leveled) {
-            constexpr auto reply_towers = post_mlp_norm_towers + entry_towers;
-            for (uint32_t phase = 0; phase < phases; ++phase) {
-                post_normalization.push_back(read_packed_plan(plan, context, indices, slots,
-                    1 + (post_mlp ? 2 * phase : 0), {}, unary,
-                    post_mlp ? post_mlp_input_towers : 19, post_mlp_norm_towers,
-                    post_mlp ? phase * reply_towers : 0));
-            }
-            // In phase two, SiLU overlaps the first reply pair and this
-            // phase's up projection and RMS output.
-            silu = read_packed_plan(plan, context, indices, slots, post_mlp ? 4 : 2, {}, unary, 9, 4,
-                                   post_mlp ? reply_towers + 9 + post_mlp_norm_towers : 0);
-            for (auto& weights : mlp) {
-                weights = read_block_diagonals(plan, refresh_slots / PackedBlock::feature_stride, context, indices);
-            }
+            read_leveled_tail(plan, context, indices, phases, unary, post_normalization, silu, mlp);
         }
         pllm::openfhe::require_end_of_key_stream(plan);
         if (leveled) {
@@ -1855,7 +2081,7 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     require(request.is_open(), "could not open refresh request pipe");
     std::unique_ptr<ContinuationKeys> stage_keys;
     if (leveled) {
-        stage_keys = std::make_unique<ContinuationKeys>(request, context, indices, post_mlp);
+        stage_keys = std::make_unique<ContinuationKeys>(request, context, indices, post_mlp ? residual_phases : 0);
     } else {
         auto keys = read_refresh_keys(request, context, indices, refresh_pipe_tag);
         Context::InsertEvalAutomorphismKey(std::move(keys.rotations), refresh_pipe_tag);
@@ -2399,6 +2625,42 @@ extern "C" int pllm_openfhe_refresh_evaluator(
         }
         std::cerr << "OpenFHE evaluator thread limit: " << OpenFHEParallelControls.GetNumThreads() << '\n';
         refresh_evaluator(reduced, projection_rotation, plan_fd, resident_kv, phases, block, unary);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
+extern "C" int pllm_openfhe_rms_stage_client(
+    const double* inputs, std::size_t input_words, double* output, std::size_t output_words,
+    int send, int receive, uint8_t phase, uint8_t record, bool identity) noexcept {
+    try {
+        require(inputs && output && input_words == (residual_phases + identity) * refresh_slots &&
+                    output_words == refresh_slots && send > 2 && receive > 2 && send != receive &&
+                    phase < residual_phases,
+                "invalid generated RMS client configuration");
+        const GeneratedRms selected{static_cast<RmsStage>(record), phase, identity};
+        selected.index();
+        rms_stage_client(inputs, output, send, receive, selected);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
+extern "C" int pllm_openfhe_rms_stage_evaluator(
+    int plan_fd, uint8_t phase, uint8_t record, bool identity) noexcept {
+    try {
+        require(plan_fd >= 3 && phase < residual_phases, "invalid generated RMS evaluator configuration");
+        const GeneratedRms selected{static_cast<RmsStage>(record), phase, identity};
+        selected.index();
+        rms_stage_evaluator(plan_fd, selected);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

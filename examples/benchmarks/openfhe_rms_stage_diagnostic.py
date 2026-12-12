@@ -1,21 +1,31 @@
-"""Clear stage references for the fixed generated OpenFHE RMS diagnostic."""
+"""Isolated, generated OpenFHE RMS terminal diagnostics and clear references."""
 
+import argparse
 from hashlib import sha256
 import json
+import os
+from pathlib import Path
+import shutil
 from struct import unpack_from
+from time import perf_counter
 
 import numpy as np
 
+from examples.benchmarks.openfhe_ckks_continuation import (
+    CONTINUATION_LAUNCH_FLOOR, KEY_SPOOL_CACHE_ALLOWANCE, _encode_report, supervise_ckks_control,
+)
 from examples.benchmarks.openfhe_identity_floor_42 import error_components
 from examples.benchmarks.openfhe_post_mlp_42 import (
-    ROWS, SLOTS, STRIDE, TRAINED_POST_RMS, WIDTH, fixture,
+    ROWS, SLOTS, STRIDE, TIMEOUT, TRAINED_POST_RMS, WIDTH, fixture, resource_quote as composed_quote,
 )
+from examples.benchmarks.openfhe_refresh_roles import refresh_memory_quote, run_roles
 
 
 FIXTURE_SHA256 = "5ec6dd9bd87ae48eb12b79437d0fa5814f30957e78be5de7fd7f6d9a0da5705f"
 PLAN_SHA256 = "b3ef1df2044a05d10a8cd7fba8abbbcb38026d20ccb1e2eaab94aa394e67edbb"
 # One-based result IDs in each serialized RMS program, after the normal rescale.
 STAGES = {"square": (5, 19), "reduced": (21, 19), "pre_mask": (113, 11), "masked": (114, 10)}
+COMPARISONS = {"square-sum": ("square", "reduced"), "gamma-mask": ("pre_mask", "masked")}
 
 
 def _clear_stages(data, plan):
@@ -96,5 +106,114 @@ def clear_report():
     }
 
 
+def _full_slot_errors(actual, reference):
+    difference = actual - reference
+    return {
+        "checked_slots": difference.size,
+        "max_abs": float(np.max(np.abs(difference))),
+        "rms": float(np.sqrt(np.mean(difference**2))),
+        **error_components(actual, reference),
+    }
+
+
+def _compare(comparison, observed, clear, gamma):
+    upstream, downstream = observed
+    if comparison == "square-sum":
+        propagated = np.tile(upstream.reshape(WIDTH, STRIDE).sum(axis=0), WIDTH)
+    else:
+        propagated = upstream * gamma
+    result = {
+        "downstream_vs_propagated_decoded_upstream": _full_slot_errors(downstream, propagated),
+        "propagated_decoded_upstream_vs_clear_downstream": _full_slot_errors(propagated, clear[1]),
+    }
+    if comparison == "square-sum":
+        result["downstream_across_feature_spread_per_lane"] = np.ptp(
+            downstream.reshape(WIDTH, STRIDE), axis=0,
+        ).tolist()
+    else:
+        result["downstream_max_abs_where_gamma_mask_is_zero"] = float(np.max(np.abs(downstream[gamma == 0])))
+    return result
+
+
+def resource_quote(data, plan, schedule):
+    base = composed_quote(data, plan, schedule)
+    # Retain all existing role/key/live allowances. Charge the immutable
+    # evaluator snapshot + stream copy separately, and bound the clear
+    # references, controls and decoded comparison buffers by another MiB.
+    extra = 2 * len(plan) + (1 << 20)
+    quote = refresh_memory_quote(base["rss_basis_bytes"], base["payload_allowance_bytes"] + extra)
+    quote["launch_available_bytes"] = max(
+        CONTINUATION_LAUNCH_FLOOR, quote["launch_available_bytes"] + KEY_SPOOL_CACHE_ALLOWANCE,
+    )
+    return {
+        **quote, "status": "provisional serial generated RMS terminal estimate",
+        "additional_snapshot_and_clear_buffer_bytes": extra,
+        "minimum_scratch_disk_bytes": base["minimum_scratch_disk_bytes"],
+    }
+
+
+def live(probe, comparison, phase, replicate):
+    stages = COMPARISONS[comparison]
+    if phase not in (0, 1) or replicate not in (0, 1):
+        raise ValueError("generated RMS phase and replicate must each be 0 or 1")
+    data, plan, expected, schedule = fixture()
+    reference, gamma = _clear_stages(data, plan)
+    clear = [reference[phase, tuple(STAGES).index(stage)] for stage in stages]
+    quote = resource_quote(data, plan, schedule)
+
+    def measure(resources):
+        if shutil.disk_usage(os.environ.get("TMPDIR", "/tmp")).free < quote["minimum_scratch_disk_bytes"]:
+            raise ValueError("insufficient temporary disk space for generated RMS evaluation keys")
+        observed, reports = [], {}
+        for stage, reference_slots in zip(stages, clear, strict=True):
+            record, towers = STAGES[stage]
+            stage_report = {"record": record, "towers": towers, "level": 54 - towers, "degree": 1}
+            for arm in ("eval", "identity"):
+                payload = data if arm == "eval" else data + reference_slots.astype("<f8").tobytes()
+                started = perf_counter()
+                output = run_roles(
+                    probe, payload, packed_plan=plan, resources=resources, rms_stage_42=(arm, phase, record),
+                    continuation_evaluator_threads=1, timeout=TIMEOUT,
+                )
+                actual = np.frombuffer(output, dtype="<f8")
+                if actual.shape != (SLOTS,) or not np.isfinite(actual).all():
+                    raise ValueError("expected one finite full-slot generated RMS terminal")
+                stage_report[arm] = {
+                    **_full_slot_errors(actual, reference_slots),
+                    "role_launch_through_both_joins_seconds": perf_counter() - started,
+                }
+                if arm == "eval":
+                    observed.append(actual)
+            reports[stage] = stage_report
+        return {
+            "scope": "generated RMS terminal diagnostics; no composed precision qualification",
+            "fixture_sha256": FIXTURE_SHA256, "plan_sha256": PLAN_SHA256,
+            "comparison": comparison, "phase": phase, "replicate": replicate,
+            "independent_encryptions": True,
+            "stages": reports,
+            **_compare(comparison, observed, clear, gamma[phase]),
+            **({"masked_vs_ideal_rms": _full_slot_errors(observed[1], expected[phase, 0])}
+               if comparison == "gamma-mask" else {}),
+        }
+
+    return supervise_ckks_control(measure, quote, stage_report=_encode_report)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--openfhe-probe", type=Path)
+    parser.add_argument("--comparison", choices=COMPARISONS)
+    parser.add_argument("--phase", choices=(0, 1), type=int)
+    parser.add_argument("--replicate", choices=(0, 1), type=int)
+    args = parser.parse_args()
+    selector = (args.comparison, args.phase, args.replicate)
+    if args.openfhe_probe is None and all(value is None for value in selector):
+        print(json.dumps(clear_report(), indent=2, allow_nan=False))
+        return
+    if args.openfhe_probe is None or any(value is None for value in selector):
+        parser.error("native diagnostics require --openfhe-probe, --comparison, --phase and --replicate")
+    print(live(args.openfhe_probe.resolve(strict=True), *selector), end="")
+
+
 if __name__ == "__main__":
-    print(json.dumps(clear_report(), indent=2, allow_nan=False))
+    main()

@@ -86,6 +86,19 @@ unsafe extern "C" {
         unary: u8,
         evaluator_threads: u8,
     ) -> i32;
+    fn pllm_openfhe_rms_stage_client(
+        inputs: *const f64,
+        input_words: usize,
+        output: *mut f64,
+        output_words: usize,
+        send: i32,
+        receive: i32,
+        phase: u8,
+        record: u8,
+        identity: bool,
+    ) -> i32;
+    fn pllm_openfhe_rms_stage_evaluator(plan_fd: i32, phase: u8, record: u8, identity: bool)
+        -> i32;
 }
 
 fn check_ingress() -> Result<(), &'static str> {
@@ -498,6 +511,91 @@ fn write_residual_output(output: Vec<f64>) -> Result<(), &'static str> {
         .map_err(|_| "could not write the terminal residual output")
 }
 
+fn run_generated_rms(
+    args: &[std::ffi::OsString],
+    selector: &str,
+    evaluator_threads: Option<u8>,
+) -> Result<(), &'static str> {
+    let (arm, rest) = selector
+        .split_once(':')
+        .ok_or("invalid generated RMS selector")?;
+    let identity = match arm {
+        "eval" => false,
+        "identity" => true,
+        _ => return Err("invalid generated RMS arm"),
+    };
+    let (phase, record) = rest
+        .split_once(':')
+        .ok_or("invalid generated RMS selector")?;
+    let phase = match phase {
+        "0" => 0,
+        "1" => 1,
+        _ => return Err("invalid generated RMS phase"),
+    };
+    let record = match record {
+        "5" => 5,
+        "21" => 21,
+        "113" => 113,
+        "114" => 114,
+        _ => return Err("invalid generated RMS terminal record"),
+    };
+    let fd = |arg: &std::ffi::OsString| {
+        arg.to_str()
+            .and_then(|value| value.parse::<i32>().ok())
+            .filter(|&value| value >= 3)
+            .ok_or("invalid generated RMS descriptor")
+    };
+    match args {
+        [role, send, receive, packed]
+            if role == "refresh-client-v1"
+                && packed == "--packed-inputs"
+                && evaluator_threads.is_none() =>
+        {
+            let (send, receive) = (fd(send)?, fd(receive)?);
+            // The equal-state reduction reference reaches ~20. Exact
+            // native digest checks still admit only the pinned clear bytes.
+            let inputs = read_residual_fixture(
+                RESIDUAL_SLOTS,
+                RESIDUAL_PHASES + usize::from(identity),
+                if identity { 20.0 } else { 2.0 },
+            )?;
+            let mut output = vec![f64::NAN; RESIDUAL_SLOTS];
+            let status = unsafe {
+                pllm_openfhe_rms_stage_client(
+                    inputs.as_ptr(),
+                    inputs.len(),
+                    output.as_mut_ptr(),
+                    output.len(),
+                    send,
+                    receive,
+                    phase,
+                    record,
+                    identity,
+                )
+            };
+            if status != 0 || output.iter().any(|slot| !slot.is_finite()) {
+                return Err("OpenFHE generated RMS client failed");
+            }
+            write_residual_output(output)
+        }
+        [role, plan, packed]
+            if role == "refresh-evaluator-v1"
+                && packed == "--packed-inputs"
+                && evaluator_threads == Some(1) =>
+        {
+            if io::stdin().is_terminal() || io::stdout().is_terminal() {
+                return Err("generated RMS evaluator requires binary input and output pipes");
+            }
+            if unsafe { pllm_openfhe_rms_stage_evaluator(fd(plan)?, phase, record, identity) } != 0
+            {
+                return Err("OpenFHE generated RMS evaluator failed");
+            }
+            Ok(())
+        }
+        _ => Err("generated RMS requires isolated packed roles and one evaluator thread"),
+    }
+}
+
 fn main() -> ExitCode {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
     if args
@@ -515,6 +613,16 @@ fn main() -> ExitCode {
         };
         if evaluator_threads.is_some() {
             args.pop();
+        }
+        if let Some(selector) = args
+            .last()
+            .and_then(|arg| arg.to_str()?.strip_prefix("--rms-stage-42="))
+        {
+            return finish(run_generated_rms(
+                &args[..args.len() - 1],
+                selector,
+                evaluator_threads,
+            ));
         }
         let unary = match args.last().and_then(|arg| arg.to_str()) {
             Some("--unary-packed") => UnaryMode::Refresh,
