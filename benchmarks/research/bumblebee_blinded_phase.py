@@ -13,9 +13,7 @@ from operator import add, sub
 from random import Random
 import json
 
-from pllm.runtime.coefficient_repacking import DEGREE, geometry
-
-
+DEGREE = 4096
 DATA_MODULI = (68_719_230_977, 68_719_403_009)
 SPECIAL_MODULUS = 137_438_822_401
 Q = prod(DATA_MODULI)
@@ -255,6 +253,8 @@ def has_rounding_margin(error):
 
 
 def packing_schedule(count):
+    from pllm.runtime.coefficient_repacking import geometry
+
     padded, elements, operations = geometry(DEGREE, count)
     if padded != count or count not in PACK_COUNTS:
         raise ValueError("expected a 128- or 256-lane owned pack without fillers")

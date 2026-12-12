@@ -240,7 +240,33 @@ before any admission decision.
 
 [`bumblebee_packed_parity.py`][gate] defines one width-896, 256-lane
 block for each of `symmetric_q` and `public_qp_to_q`, with fresh keys
-and pads per block. Execute only after reviewing a specific build:
+and pads per block. Execute only after independently reviewing these
+separate build prerequisites:
+
+1. **TenSEAL/SEAL:** use stock TenSEAL `v0.3.17` at
+   `c394345018f780821701771523b04f735f6a8384`. Its [CMake path][cmake]
+   fetches SEAL `v4.3.3` at `02a5c345a48281da2cdd382daec0ece02a3fae3f`.
+   Use a clean CMake build, explicitly setting
+   `-DSEAL_USE_GAUSSIAN_NOISE:BOOL=OFF -DSEAL_USE_INTEL_HEXL:BOOL=OFF
+   -DBUILD_SHARED_LIBS:BOOL=OFF`. Build the two ordinary targets
+   (`cmake --build <build-dir> --target _sealapi_cpp _tenseal_cpp -j 1`);
+   both must link the **same** static `seal` archive. Audit their
+   actual link inputs and the archive's compiler inputs/configuration
+   for stock CBD (3.2), ternary sampling, and no overrides.
+   Place both native modules at top level in the clean interpreter's
+   import path, with the matching reviewed `tenseal` package wrapper.
+   If the stock inverse-NTT API fails, qualify a copied-buffer probe
+   against the same extension linkage before proposing a different
+   selector.
+2. **PLLM:** use the standard frozen release wheel workflow in
+   [CONTRIBUTING.md](../../CONTRIBUTING.md#build-a-wheel): locked
+   uv environment, disposable Cargo target, `uv run --no-sync maturin
+   build --release --locked -j 1`, then ordinary wheel installation
+   before cleanup. Review the frozen source commit, normal compiler
+   inputs/output, wheel and installed package/extension file origins
+   together. Run the experiment/test sources from the frozen checkout
+   with an installed wheel in the selected interpreter's site
+   directory, without an editable install or source-package overlay.
 
 - The reviewed build record is a JSON object with `tenseal_commit`
   (`c394345018f780821701771523b04f735f6a8384`), `seal_commit`
@@ -248,22 +274,23 @@ and pads per block. Execute only after reviewing a specific build:
   (`cmake-4.3.3-static`), `sampler` (`stock-cbd-3.2`), `pllm_build`
   (`uv-maturin`), a full `pllm_commit`, and `files`. Each `files` entry
   is `{"path": "<absolute canonical path>", "sha256": "<digest>"}`.
-  Exact keys: `tenseal` and `sealapi` (Python wrappers),
-  `tenseal_extension`, `sealapi_extension`, `pllm_native`, `packing`
-  and `projection` (executed Python packing and coefficient-pair
-  sources), `seal_cmake_cache`, `seal_config` (generated `config.h`),
+  Exact keys: `tenseal`, `sealapi` and `pllm_package` (Python package
+  initializers), `tenseal_extension`, `sealapi_extension`, `pllm_native`,
+  `packing` (installed `coefficient_repacking.py`), `projection` and
+  `resource_runner` (frozen checkout coefficient-pair and resource
+  wrapper sources), `seal_cmake_cache`, `seal_config` (generated `config.h`),
   `seal_archive` (actual static SEAL archive), `seal_link` (ordinary
   link evidence for both extensions), `pllm_build` (ordinary
   source/build evidence for installed `_native`).
-- The reviewer must trace the installed binaries to the frozen source
-  and exact compiler/link inputs, including the static archive, its
-  configuration, stock CBD constants and ternary sampling, and verify
-  symbol/dependency resolution in the isolated interpreter. The gate
-  consumes that decision via a separately supplied reviewed record
-  SHA-256; hashing opaque link output does not itself prove which code
-  executed. Keep reviewed inputs immutable through the run. The gate
-  rejects different origins/digests, preloaded extensions, missing
-  evidence, and configuration inconsistent with the reviewed build
+- The reviewer must verify symbol/dependency resolution in the isolated
+  interpreter and provide the external artifact pins and record SHA-256
+  separately. The gate checks consistency with those pins; a caller
+  supplying matching digests does not establish origin or linkage.
+  Keep reviewed sources, interpreter and artifacts immutable through
+  the run. Before importing packing, projection, or the native
+  modules, the gate rejects preloaded packages, wrong origins,
+  package-local SEAL extension fallbacks, missing evidence and mismatched
+  digests. It also rejects configuration inconsistent with the reviewed build
   (`SEAL_USE_GAUSSIAN_NOISE`, `SEAL_USE_INTEL_HEXL`, `BUILD_SHARED_LIBS`
   all `OFF`). Dynamic SEAL and the [Bazel 4.1.1 dependency][bazel] are
   outside this selector; a TenSEAL package version, SEAL header, or
@@ -272,14 +299,17 @@ and pads per block. Execute only after reviewing a specific build:
 With the reviewed fresh interpreter and resource admission, use an
 offline, thread-limited, owned-process launch with a **600 s outer
 deadline**, isolated writable scratch and ordinary JUnit. Supply a
-fresh `$SCRATCH` directory and the reviewed digest:
+fresh private `$SCRATCH` directory and the reviewed digest. Run in the
+frozen checkout with a clean interpreter, no `PYTHONPATH`, and no
+third-party pytest plugin autoload:
 
 ```sh
+env -u PYTHONPATH PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
 PLLM_TEST_BUMBLEBEE_PACKED_PARITY=1 \
 PLLM_BUMBLEBEE_PACKED_BUILD_RECORD=/reviewed/build.json \
 PLLM_BUMBLEBEE_PACKED_BUILD_SHA256="$REVIEWED_SHA256" \
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
-python -m pytest -q -o junit_family=legacy \
+python -m pytest -q -o pythonpath= -o junit_family=legacy \
   --basetemp "$SCRATCH/pytest" --junitxml "$SCRATCH/generated-packed-parity.xml" \
   tests/test_bumblebee_packed_parity.py::test_live_generated_packed_parity
 ```
@@ -307,11 +337,21 @@ compares rational rounding, the signed scalar dot and SEAL's actual
 plaintext residue (omitted trailing coefficients are zero). It then
 uses one `SystemRandom` dealer slot, consumed before evaluation, to
 compare both modeled share sums and masked clear carry outputs against
-the independent results. A separately synthesized near-half ciphertext
-checks the expected linked-SEAL discrepancy outside the honest-block
-envelope. CPU tests retain generated premise, provenance and lane
-rejections. Raw ciphertext, keys, pads, phases and residuals do not
-leave the isolated process.
+the independent results. A separate control checks the expected
+linked-SEAL discrepancy outside the honest-block envelope. It never
+receives the packed ciphertext or the packed-block key. It uses a
+fresh disposable key in its own context and loads the crafted
+ciphertext in memory if the reviewed binding exposes `load_bytes`.
+Stock TenSEAL exposes a path-based loader: only the disposable
+control frame (131,185 B) goes to an exclusive `0600` file under an
+owner-only `0700` temporary directory. Require private scratch on the
+isolated launcher and discard it after a hard kill before any retry;
+normal return and exceptions remove the control directory before the
+verdict. Unlinking does not imply secure media erasure. The packed-block
+key and its copied coefficients are never serialized; ordinary pack
+scratch still contains ciphertexts. Reports contain aggregate checks
+only, with no keys, pads, phases or residuals. CPU tests cover generated
+premises, origin/API refusals, scratch cleanup, and terminal veto.
 
 The resource estimate charges a 32 MiB traced frontier, 4.5 MiB
 Galois keys, 384 KiB for four pads and two openings, and separate query,
