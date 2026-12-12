@@ -275,9 +275,10 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
                           else MAX_PACKED_VALUES * UNARY_INPUT_TOWERS << 20)
     if rms_stage_42 is not None:
         arm, phase, record = rms_stage_42
-        if (arm not in ("eval", "identity", "rotate", "double") or type(phase) is not int or phase not in (0, 1)
+        if (arm not in ("eval", "identity", "rotate", "double", "forward", "reverse")
+                or type(phase) is not int or phase not in (0, 1)
                 or type(record) is not int or record not in (5, 21, 113, 114)
-                or (arm in ("rotate", "double") and record != 21)):
+                or (arm not in ("eval", "identity") and record != 21)):
             raise ValueError("invalid generated RMS terminal selection")
         if (sys.platform != "darwin" or packed_plan is None or resources is None
                 or continuation_evaluator_threads != 1 or reduced or projection_rotation is not None

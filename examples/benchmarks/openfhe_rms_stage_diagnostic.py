@@ -29,12 +29,17 @@ COMPARISONS = {
     "square-sum": ("square", "reduced"),
     "gamma-mask": ("pre_mask", "masked"),
     "reduction": ("reduced",),
+    "reduction-order": ("reduced",),
 }
 REDUCTION_GAIN = 128
 REDUCTION_OPERAND_DIGESTS = (
     "de8b9a126fab082a7e0c3526fb8e125e4b9ce15f91ac4d477b63cde48df6fed8",
     "7c4548278bc219f56cdc08fe46cb54361ba84e39356f3cda24520908a6cd7329",
 )
+REDUCTION_ORDER_DIGESTS = {
+    "forward": "c2d280f9da65cb240ff36f7a2415bdd771e730ecaf89b686128bf9bd766ec217",
+    "reverse": "4e1b6039eec7874ac5316f2e5d21e710c20086c600854040dab5b356b8130b1d",
+}
 
 
 def _clear_stages(data, plan):
@@ -147,6 +152,15 @@ def _reduction_operand(clear, phase):
     return operand
 
 
+def _lane_errors(actual, clear):
+    error = (actual - clear).reshape(WIDTH, STRIDE)
+    return {
+        name: {"checked_slots": part.size, "max_abs": float(np.max(np.abs(part))),
+               "rms": float(np.sqrt(np.mean(part**2)))}
+        for name, part in (("active", error[:, :ROWS]), ("padding", error[:, ROWS:]))
+    }
+
+
 def _compare(comparison, observed, clear, gamma):
     upstream, downstream = observed
     if comparison == "square-sum":
@@ -206,7 +220,8 @@ def live(probe, comparison, phase, replicate, *, deadline=None):
     data, plan, expected, schedule = fixture()
     reference, gamma = _clear_stages(data, plan)
     clear = [reference[phase, tuple(STAGES).index(stage)] for stage in stages]
-    matched = comparison == "reduction"
+    ordered = comparison == "reduction-order"
+    matched = ordered or comparison == "reduction"
     operand = _reduction_operand(clear[0], phase) if matched else None
     quote = resource_quote(data, plan, schedule)
 
@@ -228,9 +243,12 @@ def live(probe, comparison, phase, replicate, *, deadline=None):
         for stage, reference_slots in zip(stages, clear, strict=True):
             record, towers = STAGES[stage]
             stage_report = {"record": record, "towers": towers, "level": 54 - towers, "degree": 1}
-            arms = ("rotate", "double", "identity") if matched else ("eval", "identity")
+            if ordered:
+                arms = (*REDUCTION_ORDER_DIGESTS, "identity")
+            else:
+                arms = ("rotate", "double", "identity") if matched else ("eval", "identity")
             for arm in arms:
-                if arm in ("eval", "rotate"):
+                if arm in ("eval", "rotate", *REDUCTION_ORDER_DIGESTS):
                     resources.remaining(work_deadline)
                     check_scratch(scratch_fd)
                 payload = data
@@ -253,6 +271,8 @@ def live(probe, comparison, phase, replicate, *, deadline=None):
                     **(_reduction_geometry(actual) if record == 21 else {}),
                     "role_launch_through_both_joins_seconds": perf_counter() - started,
                 }
+                if ordered:
+                    stage_report[arm]["errors_by_lane_region"] = _lane_errors(actual, reference_slots)
                 if arm == "eval":
                     observed.append(actual)
             reports[stage] = stage_report
@@ -264,6 +284,13 @@ def live(probe, comparison, phase, replicate, *, deadline=None):
             }
         else:
             comparison_report = _compare(comparison, observed, clear, gamma[phase])
+        if ordered:
+            comparison_report.update({
+                "executable_suffix_blake2b256": REDUCTION_ORDER_DIGESTS,
+                "comparison_basis": "independent key epochs and encryptions; identity is context only",
+                "matched_schedule": {"rotation_keys": [32, 64, 256, 512, 2048], "relinearization_keys": 1,
+                                     "key_switches": 9, "additions": 7},
+            })
         return {
             "scope": "generated RMS terminal diagnostics; no composed precision qualification",
             "fixture_sha256": FIXTURE_SHA256, "plan_sha256": PLAN_SHA256,

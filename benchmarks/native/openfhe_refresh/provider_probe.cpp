@@ -1836,7 +1836,7 @@ std::string rms_confirmation(const std::string& admission, const std::string& ta
     return generated_digest("pllm-openfhe-generated-rms-epoch-v1:" + admission + tag);
 }
 
-enum class RmsArm : uint8_t { Eval = 0, Identity = 1, Rotate = 2, Double = 3 };
+enum class RmsArm : uint8_t { Eval = 0, Identity = 1, Rotate = 2, Double = 3, Forward = 4, Reverse = 5 };
 
 struct GeneratedRms {
     RmsStage stage;
@@ -1844,8 +1844,9 @@ struct GeneratedRms {
     RmsArm arm;
 
     bool identity() const { return arm == RmsArm::Identity; }
-    bool matched() const { return arm == RmsArm::Rotate || arm == RmsArm::Double; }
-    bool uses_keys() const { return arm == RmsArm::Eval || arm == RmsArm::Rotate; }
+    bool ordered() const { return arm == RmsArm::Forward || arm == RmsArm::Reverse; }
+    bool matched() const { return arm == RmsArm::Rotate || arm == RmsArm::Double || ordered(); }
+    bool uses_keys() const { return arm == RmsArm::Eval || arm == RmsArm::Rotate || ordered(); }
     uint32_t entry_towers() const { return arm == RmsArm::Eval ? post_mlp_input_towers : towers(); }
 
     void validate() const {
@@ -1888,6 +1889,12 @@ struct GeneratedRms {
         return digests[phase];
     }
 
+    const char* suffix_digest() const {
+        return arm == RmsArm::Forward
+            ? "c2d280f9da65cb240ff36f7a2415bdd771e730ecaf89b686128bf9bd766ec217"
+            : "4e1b6039eec7874ac5316f2e5d21e710c20086c600854040dab5b356b8130b1d";
+    }
+
     uint32_t frame() const {
         return 0x524d0000 | (static_cast<uint32_t>(arm) << 9) | (uint32_t{phase} << 8) |
                static_cast<uint8_t>(stage);
@@ -1902,6 +1909,9 @@ struct GeneratedRms {
         result += rms_plan_digest;
         if (matched()) {
             result += operand_digest();
+        }
+        if (ordered()) {
+            result += suffix_digest();
         }
         return result;
     }
@@ -2043,6 +2053,57 @@ PackedPlan matched_rms_reduction(const PackedPlan& admitted, const GeneratedRms&
     return plan;
 }
 
+PackedPlan ordered_rms_reduction(const PackedPlan& suffix, const GeneratedRms& selected) {
+    // Each block rotates the preceding sum through a whole chain, then adds
+    // that arm back to the same sum. Verify topology before rebasing it.
+    std::vector<std::pair<uint16_t, uint16_t>> blocks;
+    uint16_t start = 0;
+    for (uint16_t i = 0; i < suffix.steps.size(); ++i) {
+        const auto& step = suffix.steps[i];
+        if (step.op == PackedOp::Add) {
+            require(i > start && step.left == start && step.rhs == i, "invalid generated RMS add block");
+            blocks.emplace_back(start, i);
+            start = i + 1;
+        } else {
+            require(step.op == PackedOp::Rotate && step.left == i, "invalid generated RMS rotation chain");
+        }
+    }
+    require(blocks.size() == 7 && start == suffix.steps.size(), "incomplete generated RMS reduction blocks");
+    if (selected.arm == RmsArm::Reverse) {
+        std::reverse(blocks.begin(), blocks.end());
+    }
+    PackedPlan plan{{}, std::vector<uint32_t>(suffix.uses.size())};
+    for (const auto& [begin, end] : blocks) {
+        const auto root = static_cast<uint16_t>(plan.steps.size());
+        for (auto i = begin; i <= end; ++i) {
+            auto step = suffix.steps[i];
+            step.left = i == end ? root : static_cast<uint16_t>(root + i - begin);
+            ++plan.uses[step.left];
+            if (i == end) {
+                step.rhs = static_cast<uint16_t>(plan.steps.size());
+                ++plan.uses[step.rhs];
+            }
+            plan.steps.push_back(std::move(step));
+        }
+    }
+
+    // Canonical unary PackedSchedule encoding: u16 count, then u16 op,
+    // left and RHS for each add or rotate; no coefficient payload.
+    std::string encoded;
+    const auto append = [&](uint16_t word) {
+        encoded.push_back(static_cast<char>(word & 0xff));
+        encoded.push_back(static_cast<char>(word >> 8));
+    };
+    append(static_cast<uint16_t>(plan.steps.size()));
+    for (const auto& step : plan.steps) {
+        append(static_cast<uint16_t>(step.op));
+        append(step.left);
+        append(step.rhs);
+    }
+    require(generated_digest(encoded) == selected.suffix_digest(), "generated RMS executable suffix digest mismatch");
+    return plan;
+}
+
 void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& selected) {
     auto bytes = read_generated_rms_plan(plan_fd);
     auto context = prepare_identity_context("generated RMS evaluator", true);
@@ -2050,6 +2111,9 @@ void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& select
     auto plan = admit_generated_rms(bytes, context, indices, selected);
     if (selected.matched()) {
         plan = matched_rms_reduction(plan, selected);
+    }
+    if (selected.ordered()) {
+        plan = ordered_rms_reduction(plan, selected);
     }
     std::string{}.swap(bytes);
     auto admission = selected.binding();

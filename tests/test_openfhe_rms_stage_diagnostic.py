@@ -2,6 +2,7 @@ from hashlib import blake2b
 import json
 import os
 from select import poll, POLLIN
+from struct import iter_unpack, unpack_from
 from subprocess import PIPE, Popen, run
 from tempfile import TemporaryFile
 from time import monotonic
@@ -12,6 +13,8 @@ import pytest
 
 from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks import openfhe_rms_stage_diagnostic as diagnostic
+from examples.benchmarks.openfhe_ckks_continuation import _schedule_quote
+from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
 
 
 @pytest.fixture(scope="module")
@@ -95,7 +98,8 @@ def test_generated_stage_pairs_are_independent_full_slot_observations(
 
 
 @pytest.mark.parametrize("phase,replicate", [(0, 0), (0, 1), (1, 0), (1, 1)])
-def test_generated_matched_reduction_comparison(monkeypatch, generated, phase, replicate, tmp_path):
+@pytest.mark.parametrize("comparison", ["reduction", "reduction-order"])
+def test_generated_matched_reduction_comparison(monkeypatch, generated, phase, replicate, comparison, tmp_path):
     data, plan, reference, _ = generated
     square, reduced = reference[phase, :2]
     operand = diagnostic._reduction_operand(reduced, phase)
@@ -132,7 +136,7 @@ def test_generated_matched_reduction_comparison(monkeypatch, generated, phase, r
             actual[0] += 1e-5
         else:
             assert payload == data + operand
-            if arm == "rotate":
+            if arm in ("rotate", "forward"):
                 # Opposite features in a padding lane: cover both halves and padding.
                 actual[diagnostic.ROWS] += 3e-5
                 actual[diagnostic.SLOTS // 2 + diagnostic.ROWS] -= 2e-5
@@ -143,18 +147,80 @@ def test_generated_matched_reduction_comparison(monkeypatch, generated, phase, r
     monkeypatch.setattr(diagnostic.os, "fstatvfs", scratch)
     monkeypatch.setattr(diagnostic, "supervise_ckks_control", supervise)
     monkeypatch.setattr(diagnostic, "run_roles", run_roles)
-    report = diagnostic.live("pinned", "reduction", phase, replicate, deadline=285)
-    assert calls == ["rotate", "double", "identity"] and len(checks) == 1
+    report = diagnostic.live("pinned", comparison, phase, replicate, deadline=285)
+    ordered = comparison == "reduction-order"
+    first, second = ("forward", "reverse") if ordered else ("rotate", "double")
+    assert calls == [first, second, "identity"] and len(checks) == (2 if ordered else 1)
     assert report["gain"] == 128
     assert report["operand_blake2b256"] == blake2b(operand, digest_size=32).hexdigest()
     assert report["clear_reduction_geometry"]["opposite_feature_contrast"]["max_abs"] == 0
     stage = report["stages"]["reduced"]
     assert (stage["record"], stage["towers"], stage["level"], stage["degree"]) == (21, 19, 35, 1)
-    for arm, error, contrast in [("rotate", 3e-5, 5e-5), ("double", 2e-5, 0), ("identity", 1e-5, 1e-5)]:
+    for arm, error, contrast in [(first, 3e-5, 5e-5), (second, 2e-5, 0), ("identity", 1e-5, 1e-5)]:
         assert stage[arm]["checked_slots"] == diagnostic.SLOTS
         assert stage[arm]["max_abs"] == pytest.approx(error)
         assert stage[arm]["opposite_feature_contrast"]["max_abs"] == pytest.approx(contrast)
-    assert stage["rotate"]["across_feature_spread_per_lane"][diagnostic.ROWS] == pytest.approx(5e-5)
+    assert stage[first]["across_feature_spread_per_lane"][diagnostic.ROWS] == pytest.approx(5e-5)
+    if ordered:
+        assert report["matched_schedule"] == {
+            "rotation_keys": [32, 64, 256, 512, 2048], "relinearization_keys": 1,
+            "key_switches": 9, "additions": 7,
+        }
+        assert report["executable_suffix_blake2b256"] == diagnostic.REDUCTION_ORDER_DIGESTS
+        assert report["independent_encryptions"]
+        regions = stage[first]["errors_by_lane_region"]
+        assert regions["active"]["checked_slots"] == diagnostic.WIDTH * diagnostic.ROWS
+        assert regions["active"]["max_abs"] == 0
+        assert regions["padding"]["checked_slots"] + regions["active"]["checked_slots"] == diagnostic.SLOTS
+        assert regions["padding"]["max_abs"] == pytest.approx(3e-5)
+        assert stage["identity"]["errors_by_lane_region"]["active"]["max_abs"] == pytest.approx(1e-5)
+
+
+def test_ordered_suffix_pins_exact_feature_support_and_matched_schedule(generated):
+    _, full_plan, _, _ = generated
+    blocks = ((32,), (64,), (64, 64), (256,), (512,), (512, 512), (2048,))
+    width, stride, rows = diagnostic.WIDTH, diagnostic.STRIDE, diagnostic.ROWS
+    operand = np.zeros((width, stride), dtype=np.int64)
+    operand[:, :rows] = np.arange(1, width + 1)[:, None] * np.arange(1, rows + 1)[None, :]
+    for arm, order in (("forward", blocks), ("reverse", blocks[::-1])):
+        packed = PackedSchedule(diagnostic.SLOTS, 19, unary=True)
+        result = 0
+        support = {0}
+        for chain in order:
+            rotated = result
+            for step in chain:
+                assert step % stride == 0
+                rotated = packed.rotate(rotated, step)
+            result = packed.add(result, rotated)
+            shifted = {(feature + sum(chain) // stride) % width for feature in support}
+            assert support.isdisjoint(shifted)
+            support |= shifted
+        assert support == set(range(width))
+        assert _schedule_quote(packed, result) == {
+            "input_towers": [19], "output_towers": 19, "live_towers": 57,
+            "plan_bytes": 98, "operations": 16, "logical_rotations": [32, 64, 256, 512, 2048],
+        }
+        encoded = packed.encode(result, output_towers=19)
+        assert blake2b(encoded, digest_size=32).hexdigest() == diagnostic.REDUCTION_ORDER_DIGESTS[arm]
+        values = [operand.ravel()]
+        for op, left, rhs in iter_unpack("<HHH", encoded[2:]):
+            values.append(np.roll(values[left], -rhs) if op == 5 else values[left] + values[rhs])
+        expected = np.broadcast_to(operand.sum(axis=0), operand.shape)
+        np.testing.assert_array_equal(values[-1].reshape(operand.shape), expected)
+        if arm == "forward":
+            # The forward pin describes records 6–21 of both admitted RMS
+            # programs, with record 5 replaced by the unary input.
+            offset = 0
+            for _ in range(2):
+                count, = unpack_from("<H", full_plan, offset)
+                offset += 2
+                for record in range(1, count + 1):
+                    op, left, rhs = unpack_from("<HHH", full_plan, offset)
+                    offset += 6 + {2: 8, 3: diagnostic.SLOTS * 8, 6: diagnostic.SLOTS * 8}.get(op, 0)
+                    if 6 <= record <= 21:
+                        assert unpack_from("<HHH", encoded, 2 + 6 * (record - 6)) == (
+                            op, left - 5, rhs - 5 if op == 0 else rhs,
+                        )
 
 
 @pytest.mark.parametrize("selection,kwargs,match", [
@@ -162,6 +228,8 @@ def test_generated_matched_reduction_comparison(monkeypatch, generated, phase, r
     (("eval", 2, 5), {}, "invalid generated RMS terminal"),
     (("rotate", 0, 5), {}, "invalid generated RMS terminal"),
     (("double", 1, 114), {}, "invalid generated RMS terminal"),
+    (("forward", 0, 5), {}, "invalid generated RMS terminal"),
+    (("reverse", 1, 114), {}, "invalid generated RMS terminal"),
     (("eval", 0, 5), {"post_mlp_42": True}, "isolated Darwin"),
     (("eval", 0, 5), {"identity_floor_42": True}, "isolated Darwin"),
     (("eval", 0, 5), {"unary": True}, "isolated Darwin"),
@@ -347,22 +415,33 @@ def test_native_rejects_substituted_generated_inputs_before_role_io(native_probe
     assert message in result.stderr
 
 
-@pytest.mark.parametrize("substitution", ["stage", "phase", "arm", "fixture", "plan", "mode", "matched-arm", "operand"])
+@pytest.mark.parametrize("substitution", [
+    "stage", "phase", "arm", "fixture", "plan", "mode", "matched-arm", "operand",
+    "order-arm", "order-digest", "swapped-order-digest",
+])
 def test_native_client_rejects_wrong_evaluator_binding(native_probe, generated, substitution):
     data, plan, clear, _ = generated
     # A substituted local peer supplies admission but must never receive
     # even an echo, let alone key material.
     hashes = b"".join(blake2b(x, digest_size=32).hexdigest().encode() for x in (data, plan))
-    if substitution in ("matched-arm", "operand"):
-        selector = "rotate:0:21"
+    if substitution in ("matched-arm", "operand", "order-arm", "order-digest", "swapped-order-digest"):
+        ordered = substitution.startswith("order-") or substitution == "swapped-order-digest"
+        selector = "reverse:0:21" if ordered else "rotate:0:21"
         operand = diagnostic._reduction_operand(clear[0, 1], 0)
         data += operand
         digest = blake2b(operand, digest_size=32).hexdigest().encode()
         if substitution == "matched-arm":
             # Legacy evaluator is still waiting for an echo after its smaller frame.
             payload = bytes([125, 21, 0, 0]) + hashes + bytes(32)
-        else:
+        elif substitution == "operand":
             payload = bytes([125, 21, 0, 2]) + hashes + b"!" + digest[1:] + bytes(32)
+        else:
+            arm = 4 if substitution == "order-arm" else 5
+            suffix_arm = "forward" if substitution == "swapped-order-digest" else "reverse"
+            suffix = diagnostic.REDUCTION_ORDER_DIGESTS[suffix_arm].encode()
+            if substitution == "order-digest":
+                suffix = b"!" + suffix[1:]
+            payload = bytes([125, 21, 0, arm]) + hashes + digest + suffix + bytes(32)
     else:
         selector = "eval:0:5"
         payload = bytearray(bytes([125, 5, 0, 0]) + hashes + bytes(32))
@@ -428,6 +507,8 @@ def _confirmation(admission, epoch):
     ("rotate:0:21", 21, 2, "challenge"),
     ("rotate:0:21", 21, 2, "missing-epoch"),
     ("rotate:0:21", 21, 2, "invalid-epoch"),
+    ("forward:0:21", 21, 4, "suffix"),
+    ("reverse:0:21", 21, 5, "suffix"),
 ])
 def test_native_evaluator_confirms_only_exact_admission_and_valid_epoch(
     native_probe, generated, scratch_fd, selector, record, arm, fault,
@@ -445,7 +526,8 @@ def test_native_evaluator_confirms_only_exact_admission_and_valid_epoch(
             pending = poll()
             pending.register(reply, POLLIN)
             try:
-                admission = bytearray(_receive_handshake(reply, 164 if arm == 1 else 228, 30))
+                admission_size = 164 if arm == 1 else (292 if arm in (4, 5) else 228)
+                admission = bytearray(_receive_handshake(reply, admission_size, 30))
                 assert admission[:4] == bytes((125, record, 0, arm))
                 if arm != 1:
                     assert admission[132:196] == diagnostic.REDUCTION_OPERAND_DIGESTS[0].encode()
@@ -453,10 +535,14 @@ def test_native_evaluator_confirms_only_exact_admission_and_valid_epoch(
                     admission[132] ^= 1
                 if fault == "challenge":
                     admission[-1] ^= 1
+                if fault == "suffix":
+                    order = selector.split(":")[0]
+                    assert admission[196:260] == diagnostic.REDUCTION_ORDER_DIGESTS[order].encode()
+                    admission[196] ^= 1
                 assert os.write(request, admission[1:18]) == 17
                 assert not pending.poll(50), "evaluator confirmed a partial echo"
                 assert os.write(request, admission[18:]) == len(admission) - 18
-                if fault not in ("operand", "challenge"):
+                if fault not in ("operand", "challenge", "suffix"):
                     assert not pending.poll(50), "evaluator confirmed before receiving an epoch"
                     if fault != "missing-epoch":
                         epoch = (b"x" if fault == "invalid-epoch" else b"1") * 32
@@ -466,7 +552,7 @@ def test_native_evaluator_confirms_only_exact_admission_and_valid_epoch(
                 # No ciphertext follows, even on successful admission.
                 output, errors = evaluator.communicate(timeout=2)
                 assert evaluator.returncode != 0 and not output
-                if fault in ("operand", "challenge"):
+                if fault in ("operand", "challenge", "suffix"):
                     assert b"generated RMS client binding mismatch" in errors
                 elif fault is not None:
                     assert b"invalid generated RMS key epoch" in errors
@@ -477,12 +563,14 @@ def test_native_evaluator_confirms_only_exact_admission_and_valid_epoch(
                 evaluator.wait(timeout=2)
 
 
-@pytest.mark.parametrize("fault", ["missing", "marker", "challenge", "epoch"])
+@pytest.mark.parametrize("fault", ["missing", "marker", "challenge", "epoch", "suffix"])
 def test_native_client_sends_no_key_bytes_without_matching_confirmation(native_probe, generated, fault):
     data, plan, clear, _ = generated
     operand = diagnostic._reduction_operand(clear[0, 1], 0)
     hashes = b"".join(blake2b(x, digest_size=32).hexdigest().encode() for x in (data, plan, operand))
-    admission = bytes([21, 0, 2]) + hashes + bytes(range(32))
+    arm = "reverse" if fault == "suffix" else "rotate"
+    suffix = diagnostic.REDUCTION_ORDER_DIGESTS[arm].encode() if fault == "suffix" else b""
+    admission = bytes([21, 0, 5 if fault == "suffix" else 2]) + hashes + suffix + bytes(range(32))
     req_r, req_w = os.pipe()
     reply_r, reply_w = os.pipe()
     try:
@@ -491,7 +579,7 @@ def test_native_client_sends_no_key_bytes_without_matching_confirmation(native_p
             inputs.seek(0)
             with Popen(
                 [native_probe, "refresh-client-v1", str(req_w), str(reply_r), "--packed-inputs",
-                 "--rms-stage-42=rotate:0:21"],
+                 f"--rms-stage-42={arm}:0:21"],
                 stdin=inputs, stdout=PIPE, stderr=PIPE, pass_fds=(req_w, reply_r),
             ) as client:
                 try:
@@ -509,6 +597,9 @@ def test_native_client_sends_no_key_bytes_without_matching_confirmation(native_p
                         os.write(reply_w, _confirmation(admission[:-1] + b"x", epoch))
                     elif fault == "epoch":
                         os.write(reply_w, _confirmation(admission, (b"0" if epoch[:1] != b"0" else b"1") + epoch[1:]))
+                    elif fault == "suffix":
+                        wrong = diagnostic.REDUCTION_ORDER_DIGESTS["forward"].encode()
+                        os.write(reply_w, _confirmation(admission[:-96] + wrong + admission[-32:], epoch))
                     if fault == "missing":
                         os.close(reply_w)
                         reply_w = None

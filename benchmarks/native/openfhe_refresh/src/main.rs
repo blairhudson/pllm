@@ -529,6 +529,8 @@ fn run_generated_rms(
         "identity" => 1,
         "rotate" => 2,
         "double" => 3,
+        "forward" => 4,
+        "reverse" => 5,
         _ => return Err("invalid generated RMS arm"),
     };
     let (phase, record) = rest
