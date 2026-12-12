@@ -427,9 +427,21 @@ Bytes per generated block, using the modeled native frame lengths:
 Model-backed checks measure the signed Python envelopes and cover both
 mode labels, a changed opening byte, role/phase/operation/channel faults,
 substituted material identity, replay, expiry, incomplete issuance,
-duplicate claims and failure before joint release. The native adapter
-and its two opt-in integration cases have not been built or run. They
-need serialized validation on both clean and corrupted final-label paths.
+duplicate claims and failure before joint release.
+
+An installed wheel built from `94d45ad2` with Rust 1.85.1 passed both
+generated native cases (2 passed, 0 skipped, 23 deselected):
+
+```sh
+PLLM_RUN_GENERATED_BUMBLEBEE_NATIVE=1 python -m pytest -o pythonpath= -q \
+  tests/test_bumblebee_authenticated_return.py -k native_generated_authenticated_block
+```
+
+The negative case reached native decoding on the last client lane after
+provider completion. It refused the invalid label, consumed admission,
+and released neither share. Tests took 2.48 s; the wheel build took
+161.76 s. Swap stayed flat and the process group retired before cleanup.
+
 Further work needs independently reviewed peer transport and private
 material serialization, independent issuer custody, and ordered radix
 join with exact floor25. No WAN, HE or trained evidence comes from this
