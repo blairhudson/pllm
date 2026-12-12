@@ -36,6 +36,7 @@ pub mod shared_affine_lookup_reference;
 pub mod shared_allocation;
 pub mod shared_arithmetic_reference;
 pub mod shared_circuit;
+pub mod shared_coefficient_carry;
 pub mod shared_gated_block_reference;
 pub mod shared_lut_reference;
 pub mod shared_piecewise_gated_reference;

@@ -391,10 +391,66 @@ scratch. This run establishes local generated parity. Protected
 cross-process carry, trained-input admission, and end-to-end Qwen
 parity remain unverified.
 
+## Generated native carry slice
+
+[`shared_coefficient_carry`][nativecarry] starts at the three post-divmod
+words for one coefficient. Physical client (sharing role 0, Yao receiver
+1) submits the unshifted divmod and gets the centered result minus a fresh
+ring-64 mask. Physical provider (sharing role 1, Yao sender 0) submits the
+divmod with the public `floor(Q/2)` numerator offset and gets the mask.
+The carry, reconstructed phase and unmasked result have no role-local
+output path.
+The component checks local word widths, canonical remainder and role
+quotient range. It assumes honest, correctly bound local CRT/divmod;
+range checks do not prove provenance or coverage of the rounding margin.
+
+Exact counts derived from the native topology and the existing
+[`Resources`][resources] formulas, per coefficient:
+
+| Field | Bytes or count |
+| --- | ---: |
+| Input / total wires (cap 65,536) | 210 / 1,960 |
+| AND / XOR / NOT / constant wires | 670 / 738 / 266 / 76 |
+| `key_bytes` [provider, client] | [10,088, 28,537] B |
+| `phase_bytes` [provider, client], by phase | [[78, 183], [5,118, 78]] B |
+| Total online frame bytes | 5,457 B |
+| `ciphertext_bytes` (half gates) | 21,440 B |
+| `constant_bytes` | 1,216 B |
+| `public_metadata_bytes` (encoding estimate) | 32,498 B |
+| `allocation_bytes` (working-storage formula) | 1,974,272 B |
+
+Generated clear and mock checks: **33 passed, 1 deselected** with
+`python -m pytest -q tests/test_bumblebee_blinded_phase.py
+tests/test_bumblebee_packed_parity.py -k 'not live_generated_packed_parity'`.
+A separate integer spot check matched 23 fixture cases against the clear
+model. These checks do not execute native labels or transport. Native
+regressions assert the counts and stage local words and opaque frames, then
+reassemble output in a test oracle after both roles finish. They cover
+signed extrema, low-limb carry, `Q-1/Q/Q+1`, the 73rd sum bit, both
+center/wrap boundaries, the covered positive control and the ideal
+near-half output `288253495`. They also define wrong role/context/shape,
+stale issuance, cancellation and one-use checks. Native validation is
+pending a serialized run of `cargo test -p pllm-garble
+shared_coefficient_carry -j1`.
+
+Next integration seam: replace the joint `check_selected` oracle's
+clear carry in a separate generated arm with role-local CRT/divmod after
+each blinded polynomial opening. Bind selected coefficient order and BFV
+context to authenticated peer frames and issuer material before staging
+the carry. Current role material is a move-only in-memory handoff; no
+authenticated material codec, independent issuer custody, cross-process
+transport or cross-issuance inventory guarantee is established. The
+second-phase receiver header does not attest successful evaluation;
+bilateral completion and publication belong to the enclosing protocol.
+Before a trained run, the private return must compose with the ordered radix join
+and exact floor25, and trained inputs must pass a reviewed range and
+rounding-margin admission.
+
 [cmake]: https://github.com/OpenMined/TenSEAL/blob/v0.3.17/cmake/seal.cmake
 [bazel]: https://github.com/OpenMined/TenSEAL/blob/v0.3.17/tenseal/deps.bzl
 [rns]: https://github.com/microsoft/SEAL/blob/v4.3.3/native/src/seal/util/rns.cpp
 [resources]: ../../crates/pllm-garble/src/shared_circuit.rs
+[nativecarry]: ../../crates/pllm-garble/src/shared_coefficient_carry.rs
 [gate]: ../../benchmarks/research/bumblebee_packed_parity.py
 [pair]: ../../examples/benchmarks/qwen_bumblebee_coefficient_pair.py
 [pack]: ../../python/pllm/runtime/coefficient_repacking.py

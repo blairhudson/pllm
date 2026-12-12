@@ -328,6 +328,16 @@ impl Party {
         Ok(&frame[HEADER..])
     }
     pub fn start(&mut self, values: &[u64]) -> Result<Vec<u8>, Error> {
+        self.start_checked(values, |_| true)
+    }
+
+    /// Apply a component's local range contract after taking the one-use
+    /// material, before encoding any input bit.
+    pub(crate) fn start_checked(
+        &mut self,
+        values: &[u64],
+        admit: impl FnOnce(&[u64]) -> bool,
+    ) -> Result<Vec<u8>, Error> {
         let mut material = self.material.take().ok_or(Error::Consumed)?;
         if self.phase != 0
             || values.len() != self.words
@@ -335,6 +345,7 @@ impl Party {
                 .iter()
                 .zip(&self.input_widths)
                 .any(|(&v, &bits)| v > mask(bits))
+            || !admit(values)
         {
             return Err(Error::Domain);
         }
