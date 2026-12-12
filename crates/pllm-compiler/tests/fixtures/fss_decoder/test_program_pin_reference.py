@@ -1,19 +1,21 @@
+import json
 from dataclasses import replace
 from hashlib import sha256
 from itertools import accumulate, product
+from pathlib import Path
 from struct import pack
 
 import pytest
 
 from program_pin_reference import (
-    Affine, Coefficients, Dot, HALF, Matrix, NO_TENSOR, READ_BYTES, linear_bounds,
+    Affine, Coefficients, Dot, HALF, MAX_MATRIX_AXIS, Matrix, NO_TENSOR, READ_BYTES, linear_bounds,
     literal_coefficients, norm_bounds, program_digest, program_witness, raw_linear_bounds,
-    scan_projection, seal_nodes, wide,
+    scan_projection, scan_tied_head, seal_nodes, wide,
 )
 from semantic_plan_reference import (
     PLAN_SCHEMA, PLAN_SHA256, _plan, canonical_stream, normalized_config, semantic_plan,
 )
-from source_digest_reference import EXPECTED_IEEE, EXPECTED_SOURCE, ROTARY, TENSORS, source_digests
+from source_digest_reference import EMBEDDING, EXPECTED_IEEE, EXPECTED_SOURCE, ROTARY, TENSORS, source_digests
 
 LEDGER = "37d7ceb002ee1b5f0f144581b4b606501da2308e602afb8e4430855cad1dcd04"
 PROGRAM = "c7c6c88cab1a431a80aa970dfa499762ba2d6dfe5690a25920cba74b772d8110"
@@ -144,6 +146,80 @@ def test_file_backed_grouped_program_pin(grouped_files):
     assert program_digest(variant, changed_ledger, bytes.fromhex(GROUPED_SOURCE), GROUPED_PLAN) != program
 
 
+def tied_head_fixture(path, height):
+    plan = _plan({**normalized_config(), "vocab_size": height})
+    first, middle, last = (5121, -8193), (17, -29), (-10241, 3073)
+    words = tuple(pack(">f", value / 4096).hex()
+                  for row in (first, *([middle] * (height - 2)), last) for value in row)
+    tensors = {**TENSORS, EMBEDDING: ("f32", (height, 2), words)}
+    inventory = literal_coefficients(tensors)
+    _, _, literal = inventory[EMBEDDING]
+    path.write_bytes(b"".join(literal()))
+    opens = []
+
+    def read():
+        opens.append(None)
+        with path.open("rb") as source:
+            yield from iter(lambda: source.read(4092), b"")  # Split rows across chunks.
+
+    inventory[EMBEDDING] = "f32", (height, 2), read
+    return plan, inventory, source_digests(tensors, ROTARY), opens
+
+
+@pytest.mark.parametrize("height", (MAX_MATRIX_AXIS, MAX_MATRIX_AXIS + 1))
+def test_tied_head_file_backed_program_pin(tmp_path, height):
+    plan, inventory, source, opens = tied_head_fixture(tmp_path / "embedding", height)
+    assert "lm_head.weight" not in inventory
+    nodes, seals, ledger, program = program_witness(plan, tensors=inventory, expected_source=source)
+    assert len(opens) == 3  # Source, lookup, then one authenticated head reread.
+    lookup, head = nodes[0], nodes[31]
+    assert head.code == (1, 30, lookup.code[1], NO_TENSOR, 0)
+    assert (lookup.scalar, lookup.energy) == ((-10241, 5121), 10241 ** 2 + 3073 ** 2)
+    # Signed floor of a negative raw bound differs from truncation toward zero.
+    assert head.scalar == (-15428, 15427)
+    scalar_fallback = height * max(map(abs, head.scalar)) ** 2
+    if height > MAX_MATRIX_AXIS:
+        assert head.affine is None
+        assert head.energy == scalar_fallback
+        coefficients = Coefficients(inventory, ROTARY, source)
+        maximum, signs = scan_tied_head(coefficients.rows(EMBEDDING), height, 2)
+        assert maximum == lookup.energy
+        assert signs[:32] == wide(5121, signed=True) + wide(-8193, signed=True)
+        assert signs[-32:] == wide(3073, signed=True) + wide(-10241, signed=True)
+        assert linear_bounds(nodes[30], signs, (0,) * height, maximum, None) == head.scalar
+    else:
+        assert head.energy < scalar_fallback
+    assert nodes[32].scalar == (0, height - 1)
+    pins = json.loads(Path(__file__).with_name("tied_head_program_pins.json").read_text())
+    assert {
+        "height": height, "ieee": source[0], "source": source[1],
+        "semantic": sha256(canonical_stream(PLAN_SCHEMA, plan)).hexdigest(),
+        "lookup_seal": seals[0].hex(), "head_seal": seals[31].hex(),
+        "ordered_seals": sha256(b"".join(seals)).hexdigest(), "ledger": ledger, "program": program,
+    } == pins[height - MAX_MATRIX_AXIS]
+
+
+def test_tied_head_refuses_tail_substitution_on_head_reread(tmp_path):
+    path = tmp_path / "embedding"
+    plan, inventory, source, opens = tied_head_fixture(path, MAX_MATRIX_AXIS + 1)
+    dtype, shape, read = inventory[EMBEDDING]
+
+    def substituted_head():
+        if len(opens) == 2:
+            with path.open("r+b") as target:
+                offset = target.seek(-4, 2)
+                # Change only the lowest mantissa bit of the final word.
+                changed = target.read(1)[0] ^ 1
+                target.seek(offset)
+                target.write(bytes([changed]))
+        yield from read()
+
+    inventory[EMBEDDING] = dtype, shape, substituted_head
+    with pytest.raises(ValueError, match="coefficient replay differs"):
+        program_witness(plan, tensors=inventory, expected_source=source)
+    assert len(opens) == 3
+
+
 def test_rectangular_signed_prefix_complete_and_bias(tmp_path):
     # Positive-only input makes complete and prefix differ. Exhaust the corners
     # independently; bias belongs after the signed floor of the complete dot.
@@ -187,7 +263,9 @@ def test_rectangular_signed_prefix_complete_and_bias(tmp_path):
         assert bounded_prefix[0] <= min(prefix) <= max(prefix) <= bounded_prefix[1]
         assert bounded_complete == (min(complete), max(complete))
         outputs.extend(value // 4096 + offset for value in complete)
-    assert linear_bounds(producer, signs, bias, matrix, proof) == (min(outputs), max(outputs)) == (-4, 5)
+    assert linear_bounds(producer, signs, bias, matrix.max_row_energy, proof) == (
+        min(outputs), max(outputs),
+    ) == (-4, 5)
     unit_input = replace(producer, scalar=(1, 1))
     assert raw_linear_bounds(unit_input, 0, -HALF, HALF, None) == ((-HALF, 0), (-HALF, -HALF))
     assert raw_linear_bounds(unit_input, HALF - 1, 0, HALF, None) == (

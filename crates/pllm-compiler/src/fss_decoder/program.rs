@@ -670,6 +670,17 @@ impl Program {
         Ok((joined, split))
     }
 
+    #[cfg(test)]
+    pub(super) fn construct_for_program_pin(
+        plan: &DecoderPlan,
+        source: Source,
+        selections: usize,
+        online: OnlineSchedule,
+    ) -> Result<Self, Error> {
+        let limits = Limits::for_capacity(source.capacity());
+        Self::construct_with_schedule(plan, source, selections, limits, online)
+    }
+
     fn construct_with_schedule(
         plan: &DecoderPlan,
         source: Source,
@@ -1880,6 +1891,7 @@ impl Program {
             affine,
         )
     }
+
     pub fn source_disk_bytes(&self) -> u64 {
         self.source.disk_bytes()
     }

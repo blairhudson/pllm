@@ -74,7 +74,7 @@ fn mixed_ieee_1_plus_2_builder(embedding: u32, key_cosine: u32, chunk: usize) ->
 mod tensor_tape_census;
 
 fn mixed_gate_builder(embedding: u32, key_cosine: u32, chunk: usize, gate: u32) -> SourceBuilder {
-    mixed_projection_builder(embedding, key_cosine, chunk, gate, false)
+    mixed_projection_builder(embedding, key_cosine, chunk, gate, false, None)
 }
 
 fn mixed_projection_builder(
@@ -83,10 +83,14 @@ fn mixed_projection_builder(
     chunk: usize,
     gate: u32,
     grouped: bool,
+    tied_head: Option<(usize, &str)>,
 ) -> SourceBuilder {
     use WeightDtype::{Bf16, F16, F32};
     let mut config = config(true);
-    let expected_plan = if grouped {
+    let expected_plan = if let Some((height, semantic)) = tied_head {
+        config["vocab_size"] = json!(height);
+        semantic
+    } else if grouped {
         config["hidden_size"] = json!(4);
         config["num_attention_heads"] = json!(2);
         GROUPED_SEMANTIC_PLAN
@@ -216,6 +220,17 @@ fn mixed_projection_builder(
         let width = if matches!(dtype, F32) { 4 } else { 2 };
         let mut shape = shape.to_vec();
         let mut words = words.to_vec();
+        if let Some((height, _)) = tied_head.filter(|_| name == "model.embed_tokens.weight") {
+            shape[0] = height;
+            let row = |codes: [i32; 2]| codes.map(|code| (code as f32 / 4096.0).to_bits());
+            let first = row([5121, -8193]);
+            let middle = row([17, -29]);
+            let last = row([-10241, 3073]);
+            words.clear();
+            words.extend(first);
+            words.extend((0..height - 2).flat_map(|_| middle));
+            words.extend(last);
+        }
         if grouped {
             if name.ends_with("down_proj.weight") {
                 shape[0] *= 2;
@@ -338,7 +353,7 @@ fn mixed_ieee_grouped_1_plus_2_matches_independent_program_pin() {
     const LEDGER: &str = "780f18a190ba6606f302dd3b2aa508f7a9b01db44bf35bcd9e4718f5b534b271";
     const PROGRAM: &str = "0d26343516542dc8d1d6980aeae0533e9d6433701caa1b82d609c94f52d5b00b";
 
-    let builder = mixed_projection_builder(BASE_EMBEDDING, BASE_COSINE, 3, 0xb800, true);
+    let builder = mixed_projection_builder(BASE_EMBEDDING, BASE_COSINE, 3, 0xb800, true, None);
     assert_eq!(
         builder.admitted().unwrap().plan.digest().as_str(),
         GROUPED_SEMANTIC_PLAN
@@ -358,6 +373,98 @@ fn mixed_ieee_grouped_1_plus_2_matches_independent_program_pin() {
         LEDGER
     );
     assert_eq!(Digest::from_sha256(program.digest()).as_str(), PROGRAM);
+}
+
+#[test]
+fn mixed_ieee_tied_head_matches_independent_program_pins_at_matrix_cap() {
+    use super::super::{program::Code, OnlineSchedule};
+    use pllm_types::Digest as PinnedDigest;
+
+    #[derive(serde::Deserialize)]
+    struct Pin {
+        height: usize,
+        ieee: String,
+        source: String,
+        semantic: String,
+        lookup_seal: String,
+        head_seal: String,
+        ordered_seals: String,
+        ledger: String,
+        program: String,
+    }
+
+    let pins: [Pin; 2] = serde_json::from_str(include_str!(
+        "../../tests/fixtures/fss_decoder/tied_head_program_pins.json"
+    ))
+    .unwrap();
+    let cap = pllm_core::integer_bounds::MAX_ROWS;
+    assert_eq!(pins.each_ref().map(|pin| pin.height), [cap, cap + 1]);
+    let hex = |digest| PinnedDigest::from_sha256(digest).as_str().to_owned();
+    for pin in pins {
+        let builder = mixed_projection_builder(
+            BASE_EMBEDDING,
+            BASE_COSINE,
+            1023,
+            0xb800,
+            false,
+            Some((pin.height, &pin.semantic)),
+        );
+        let imported = builder.seal_source().unwrap();
+        assert_eq!(hex(imported.input_digest), pin.ieee);
+        // Compare the ordinary identity at construction, before tape admission.
+        let program = Program::construct_for_program_pin(
+            &imported.plan,
+            imported.source,
+            imported.outputs,
+            OnlineSchedule::TensorV1,
+        )
+        .unwrap();
+        let source = program.source_digest();
+        assert_eq!(hex(source), pin.source);
+        let lookup = &program.nodes[0];
+        let head = &program.nodes[31];
+        let Code::Embedding {
+            weight,
+            positions: false,
+        } = lookup.code
+        else {
+            panic!("expected token embedding");
+        };
+        assert!(matches!(head.code, Code::Linear {
+            input: 30, weight: tied, bias: None, input_output: false,
+        } if tied == weight));
+        let embedding = &program.source.tensors()[weight];
+        assert!(embedding.is_file_backed());
+        assert_eq!(embedding.shape(), [pin.height, 2]);
+        assert_eq!(embedding.maximum_row_energy().unwrap(), Some(114_321_410));
+        assert_eq!(
+            embedding.matrix_certificate().unwrap().is_some(),
+            pin.height == cap
+        );
+        for (row, minimum, maximum) in [(0, -8193, 5121), (pin.height - 1, -10241, 3073)] {
+            let stats = embedding.row_statistics(row).unwrap();
+            assert_eq!((stats.minimum, stats.maximum), (minimum, maximum));
+            assert_eq!(stats.positive_sum, i128::from(maximum));
+            assert_eq!(stats.negative_sum, i128::from(minimum));
+        }
+        assert_eq!((head.range.lo, head.range.hi), (-15428, 15427));
+        let ledger = program.energy.as_ref().unwrap();
+        let squared = ledger.row(source, 31, head).unwrap();
+        if pin.height > cap {
+            assert_eq!(squared, pin.height as u128 * 15428u128.pow(2));
+        } else {
+            assert_eq!(squared, 476_461_584);
+        }
+        assert_eq!(hex(ledger.node_seals().next().unwrap()), pin.lookup_seal);
+        assert_eq!(hex(ledger.node_seals().nth(31).unwrap()), pin.head_seal);
+        let mut seals = Sha256::new();
+        for seal in ledger.node_seals() {
+            seals.update(seal);
+        }
+        assert_eq!(hex(seals.finalize().into()), pin.ordered_seals);
+        assert_eq!(hex(ledger.digest()), pin.ledger);
+        assert_eq!(hex(program.digest()), pin.program);
+    }
 }
 
 #[test]

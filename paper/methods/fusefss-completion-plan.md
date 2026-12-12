@@ -194,13 +194,26 @@ cargo test --locked --offline -j 1 -p pllm-compiler --lib \
   fss_decoder::import::tests::mixed_ieee_grouped_1_plus_2_matches_independent_program_pin -- --exact
 ```
 
-Next checkpoint-free slice: authenticate the tied embedding reread and cover the
-row-energy-only head above `MAX_ROWS = 16,384`. Preserve exact maximum row
-energy and signed row bounds, omit the matrix operator proof, and verify the
-scalar-derived energy fallback. Before any live command, qualify full-width
-GQA and head-width-64 scale/rotary with pinned inputs, exercise remaining
-numeric fallback cases, compare every node seal against the Rust discriminator,
-and integrate retained descriptors under the full-width read budget above.
+The width-two generated tied head replays the same authenticated embedding
+once for lookup and once for the head after source authentication. At 16,384
+rows it retains the matrix energy bound; at 16,385 it retains exact maximum row
+energy and signed row sums without a matrix operator certificate. Both produce
+signed bounds `[-15428, 15427]`. The oversized head uses scalar-derived energy
+`3,900,009,869,840`. An IEEE-only tail substitution during the head reread
+fails before any witness is released.
+
+The next native differential is defined and unrun. It compares both cases at
+ordinary TensorV1 Program construction, before tape admission: lookup and head
+seals individually, all ordered seals as a digest, ledger, and Program.
+
+```sh
+cargo test --locked --offline -j 1 -p pllm-compiler --lib \
+  fss_decoder::import::tests::mixed_ieee_tied_head_matches_independent_program_pins_at_matrix_cap -- --exact
+```
+
+Before any live command, qualify full-width GQA and head-width-64 scale/rotary
+with pinned inputs, exercise remaining numeric fallback cases, and integrate
+retained descriptors under the full-width read budget above.
 
 Then reuse `qualification_frames.py::WeightSpool` and the verified reader
 handoff in `supervised_quote.py`: wait for the reader, recheck the source lock,

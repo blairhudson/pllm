@@ -387,6 +387,10 @@ impl Ledger {
         }
         hash.finalize().into()
     }
+    #[cfg(test)]
+    pub(super) fn node_seals(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.entries.iter().map(|entry| entry.seal)
+    }
     pub(super) fn resident_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.entries.capacity() * std::mem::size_of::<Entry>()
     }

@@ -27,6 +27,7 @@ SEQUENCE = 2
 PROFILE = b"fusefss.dense-rope-checked-energy-ring50-q12.v1"
 READ_BYTES = 128 << 10
 MAX_MATRIX_AXIS = 16_384
+MAX_VOCABULARY = 1 << 18  # Decoder capacity; not a matrix certificate limit.
 SIGNED_SUM_BYTES = 16
 ROW_SUM_BYTES = 2 * SIGNED_SUM_BYTES
 
@@ -46,8 +47,10 @@ class Coefficients:
         self.tensors = dict(tensors)
         self.digests = {}
         for dtype, shape, _ in self.tensors.values():
-            if dtype not in DTYPE_TAG or not 1 <= len(shape) <= 2 or any(
-                type(dim) is not int or not 1 <= dim <= MAX_MATRIX_AXIS for dim in shape
+            limits = (MAX_MATRIX_AXIS,) if len(shape) == 1 else (MAX_VOCABULARY, MAX_MATRIX_AXIS)
+            if dtype not in DTYPE_TAG or len(shape) != len(limits) or any(
+                type(dim) is not int or not 1 <= dim <= limit
+                for dim, limit in zip(shape, limits, strict=True)
             ):
                 raise ValueError("unsupported coefficient extent")
         ieee, source = streaming_source_digests(
@@ -194,14 +197,7 @@ class MatrixScan:
         self.row_l1 = self.frobenius = self.max_row_energy = 0
 
     def push(self, row):
-        positive = negative = energy = 0
-        for column, value in zip(range(len(self.columns)), row, strict=True):
-            if not -(1 << 63) <= value < 1 << 63:
-                raise ValueError("matrix coefficient exceeds signed64")
-            positive += max(value, 0)
-            negative += min(value, 0)
-            self.columns[column] += abs(value)
-            energy += value * value
+        positive, negative, energy = row_statistics(row, len(self.columns), self.columns)
         self.row_l1 = max(self.row_l1, positive - negative)
         self.frobenius += energy
         self.max_row_energy = max(self.max_row_energy, energy)
@@ -212,6 +208,19 @@ class MatrixScan:
             raise ValueError("matrix energy exceeds unsigned128")
         return Matrix(self.height, len(self.columns), self.row_l1, max(self.columns),
                       self.frobenius, self.max_row_energy)
+
+
+def row_statistics(row, width, columns=None):
+    positive = negative = energy = 0
+    for column, value in zip(range(width), row, strict=True):
+        if not -(1 << 63) <= value < 1 << 63:
+            raise ValueError("matrix coefficient exceeds signed64")
+        positive += max(value, 0)
+        negative += min(value, 0)
+        if columns is not None:
+            columns[column] += abs(value)
+        energy += value * value
+    return positive, negative, energy
 
 
 def scan_projection(rows, height, width, gamma=None):
@@ -340,10 +349,25 @@ def raw_linear_bounds(node, positive, negative, radius, affine):
     return clamp(*prefixes, radius), clamp(*complete, radius)
 
 
-def linear_bounds(node, signs, bias, matrix, affine):
-    if len(signs) != matrix.rows * ROW_SUM_BYTES:
+def scan_tied_head(rows, height, width):
+    """Keep exact row energy and signed sums without column totals or Frobenius."""
+    if not MAX_MATRIX_AXIS < height <= MAX_VOCABULARY or not 0 < width <= MAX_MATRIX_AXIS:
+        raise ValueError("invalid row-only head extent")
+    maximum = 0
+    signs = bytearray(height * ROW_SUM_BYTES)
+    for start, row in zip(range(0, len(signs), ROW_SUM_BYTES), rows, strict=True):
+        positive, negative, squared = row_statistics(row, width)
+        signs[start:start + ROW_SUM_BYTES] = wide(positive, signed=True) + wide(negative, signed=True)
+        maximum = max(maximum, squared)
+    if maximum >= 1 << 128:
+        raise ValueError("row energy exceeds unsigned128")
+    return maximum, signs
+
+
+def linear_bounds(node, signs, bias, max_row_energy, affine):
+    if len(signs) != len(bias) * ROW_SUM_BYTES:
         raise ValueError("projection row sums extent differs")
-    radius = ceil_root(node.energy * matrix.max_row_energy)
+    radius = ceil_root(node.energy * max_row_energy)
 
     def output_ranges():
         for start, offset in zip(range(0, len(signs), ROW_SUM_BYTES), bias, strict=True):
@@ -361,6 +385,8 @@ def lowered_nodes(plan, coefficients, rotary):
     names = sorted(coefficients.tensors)
     nodes = []
     index = {}
+    embedding = None
+    vocabulary = None
     for op in plan["prefill"]["operations"]:
         node_id, kind, attrs = op["id"], op["operator"], op["attributes"]
         inputs = [index[name] for name in op["inputs"] if name in index]
@@ -369,6 +395,8 @@ def lowered_nodes(plan, coefficients, rotary):
         squared = dot = affine = None
         if kind == "token_lookup":
             weight = names.index(attrs["weight"])
+            embedding = weight
+            vocabulary, _ = coefficients.shape(names[weight])
             code, shape = (0, weight, 0, 0, 0), (1, SEQUENCE, shape[-1])
             lo, hi, squared = HALF, -HALF, 0
             for row in coefficients.rows(names[weight]):
@@ -392,15 +420,21 @@ def lowered_nodes(plan, coefficients, rotary):
             if (height, width) != (shape[-1], a.shape[-1]):
                 raise ValueError("projection extent differs")
             offsets = (0,) * height if bias == NO_TENSOR else coefficients.vector(names[bias], height)
-            gamma = coefficients.vector(names[a.code[2]], width) if a.code[0] == 2 else None
-            matrix, weighted, signs = scan_projection(coefficients.rows(name), height, width, gamma)
-            if weighted is not None:
-                affine = Affine.from_scan(inputs[0], a, matrix, weighted)
-            scalar = linear_bounds(a, signs, offsets, matrix, affine)
-            squared = sum_energy(rescaled(a.energy * matrix.operator_bound(), height),
-                                 row_energy(offsets))
-            if affine:
-                squared = min(squared, affine.output_energy(offsets))
+            if height > MAX_MATRIX_AXIS:
+                if kind != "output_head" or weight != embedding or bias != NO_TENSOR:
+                    raise ValueError("row-only proof requires the tied embedding")
+                max_row_energy, signs = scan_tied_head(coefficients.rows(name), height, width)
+            else:
+                gamma = coefficients.vector(names[a.code[2]], width) if a.code[0] == 2 else None
+                matrix, weighted, signs = scan_projection(coefficients.rows(name), height, width, gamma)
+                max_row_energy = matrix.max_row_energy
+                if weighted is not None:
+                    affine = Affine.from_scan(inputs[0], a, matrix, weighted)
+                squared = sum_energy(rescaled(a.energy * matrix.operator_bound(), height),
+                                     row_energy(offsets))
+                if affine:
+                    squared = min(squared, affine.output_energy(offsets))
+            scalar = linear_bounds(a, signs, offsets, max_row_energy, affine)
             code, shape = (1, inputs[0], weight, bias, 0), (*a.shape[:-1], height)
         elif kind == "reshape":
             a, = operands
@@ -471,7 +505,7 @@ def lowered_nodes(plan, coefficients, rotary):
             elif kind == "softmax":
                 scalar = 0, Q
             elif kind == "greedy_token_selection":
-                scalar = 0, 2
+                scalar = 0, vocabulary - 1
             elif kind != "token_feedback":
                 squared = a.energy
 
@@ -517,6 +551,7 @@ def program_digest(nodes, ledger, source, semantic):
     # Decoder matrices are file-backed. At least one projection spans two
     # physical rows, so column-major full-dot floors are committed.
     assert any(node.code[0] == 1 and prod(node.shape[:-1]) > 1 for node in nodes)
+    vocabulary = next(node.shape[-1] for node in nodes if node.id == "output_head")
     stream = (
         b"pllm.fss-decoder.program.fixed-T.full-prefix.v2\0"
         b"rotary=floor(l*c)+floor((-r)*s),floor(r*c)+floor(l*s)\0"
@@ -528,6 +563,6 @@ def program_digest(nodes, ledger, source, semantic):
         b"source-derived-complete-row-energy.v1\0"
         + ledger + source
         + b"online=tensor-v1;compact-template-lanes;bounded-frontier;balanced-stable-selection\0"
-        + semantic.encode("ascii") + u64(1, 2, SEQUENCE, 3)
+        + semantic.encode("ascii") + u64(1, 2, SEQUENCE, vocabulary)
     )
     return sha256(stream).hexdigest()
