@@ -1,6 +1,7 @@
-"""Generated-only PUMA physical EOF and same-buffer lending control."""
+"""Generated physical EOF and same-buffer lending over 32 KiB and 128 KiB windows."""
 
 import hashlib
+import json
 import os
 import struct
 import tempfile
@@ -8,10 +9,8 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from unittest.mock import patch
 
-from puma_scanner_geometry import framed_q18, oracle_q18
-
-
-FRAME = 32_768
+from puma_scanner_geometry import FRAME_BYTES as FRAME
+from puma_scanner_geometry import LOOKUP_TILE_ROWS, SLAB_BYTES, framed_q18, oracle_q18
 
 
 class Refused(Exception):
@@ -26,7 +25,6 @@ def sha(data):
 class Fixture:
     raw: bytes
     encoded: bytes
-    frames: tuple[bytes, ...]
 
 
 def fixture(words):
@@ -37,18 +35,35 @@ def fixture(words):
     integers = [framed_q18(raw[i : i + 4]) for i in range(0, len(raw), 4)]
     assert integers == [oracle_q18(bits) for (bits,) in struct.iter_unpack("<I", raw)]
     encoded = struct.pack(f"<{words}q", *integers)
-    return Fixture(
-        raw, encoded, tuple(sha(encoded[i : i + FRAME]) for i in range(0, len(encoded), FRAME))
-    )
+    return Fixture(raw, encoded)
+
+
+def issue_windows(encoded, window):
+    """Hash ordered scanner frames into tensor-local commitments; no slab copy."""
+    assert window in (FRAME, SLAB_BYTES)
+    digests = []
+    current = hashlib.sha256()
+    source = memoryview(encoded)
+    for offset in range(0, len(encoded), FRAME):
+        end = min(offset + FRAME, len(encoded))
+        current.update(source[offset:end])
+        if end % window == 0 or end == len(encoded):
+            digests.append(current.digest())
+            if end < len(encoded):
+                current = hashlib.sha256()
+    return tuple(digests)
 
 
 class Receipt:
-    def __init__(self, root, index, raw_file, encoded_file, reference):
+    def __init__(self, root, index, raw_file, encoded_file, reference, window=FRAME):
         self.root = root
         self.index = index
         self.files = (raw_file, encoded_file)
         self.raw = (len(reference.raw), sha(reference.raw))
-        self.encoded = (len(reference.encoded), sha(reference.encoded), reference.frames)
+        self.encoded = (
+            len(reference.encoded), sha(reference.encoded), issue_windows(reference.encoded, window)
+        )
+        self.window = window
 
     def take_files(self):
         files, self.files = self.files, None
@@ -79,20 +94,21 @@ def check_raw(file, length, digest):
         raise Refused("raw digest")
 
 
-def checked_frame(file, length, frames, index):
-    if not 0 <= index < len(frames):
-        raise Refused("frame ordinal")
-    offset = index * FRAME
-    data = exact_read(file, offset, min(FRAME, length - offset))
-    if sha(data) != frames[index]:
-        raise Refused("encoded frame digest")
+def checked_window(file, length, digests, index, window):
+    if not 0 <= index < len(digests):
+        raise Refused("authentication window ordinal")
+    offset = index * window
+    data = exact_read(file, offset, min(window, length - offset))
+    if sha(data) != digests[index]:
+        raise Refused("encoded window digest")
     return data
 
 
 class Import:
-    def __init__(self, root, expected):
+    def __init__(self, root, expected, window=FRAME):
         self.root = root
         self.expected = expected
+        self.window = window
         self.pending = []
         self.live = True
 
@@ -106,6 +122,7 @@ class Import:
                 receipt.root is not self.root
                 or receipt.index != index
                 or index >= len(self.expected)
+                or receipt.window != self.window
             ):
                 raise Refused("source or ordinal")
             if self.expected[index] != (raw, encoded):
@@ -126,34 +143,35 @@ class Import:
             raise Refused("incomplete importer EOF")
         coverage = []
         folded = []
-        for file, length, digest, frames in pending:
+        for file, length, digest, digests in pending:
             physical_size(file, length)
-            if len(frames) != (length + FRAME - 1) // FRAME:
-                raise Refused("frame count")
+            if len(digests) != (length + self.window - 1) // self.window:
+                raise Refused("authentication window count")
             full = hashlib.sha256()
             ring = 0
-            for index in range(len(frames)):
-                data = checked_frame(file, length, frames, index)
+            for index in range(len(digests)):
+                data = checked_window(file, length, digests, index, self.window)
                 full.update(data)
                 if fold_at_eof:
                     # Ordered private use of exactly the bytes that passed
-                    # the read and frame digest check. Publish only at EOF.
-                    start = index * (FRAME // 8) + 1
+                    # the read and window digest check. Publish only at EOF.
+                    start = index * (self.window // 8) + 1
                     for position, (value,) in enumerate(struct.iter_unpack("<q", data), start):
                         ring = (ring + position * value) % (1 << 64)
                 del data
             physical_size(file, length)
             if full.digest() != digest:
                 raise Refused("tensor digest")
-            coverage.append((len(frames), length))
+            coverage.append((len(digests), length))
             if fold_at_eof:
                 folded.append(ring)
-        return Lender(pending), coverage, tuple(folded)
+        return Lender(pending, self.window), coverage, tuple(folded)
 
 
 class Lender:
-    def __init__(self, files):
+    def __init__(self, files, window):
         self.files = files
+        self.window = window
 
     def consume(self, tensor, begin, end, consumer):
         if self.files is None:
@@ -161,15 +179,16 @@ class Lender:
         try:
             if not 0 <= tensor < len(self.files):
                 raise Refused("tensor ordinal")
-            file, length, _, frames = self.files[tensor]
+            file, length, _, digests = self.files[tensor]
             if not 0 <= begin < end <= length:
                 raise Refused("range")
             physical_size(file, length)
-            for index in range(begin // FRAME, (end - 1) // FRAME + 1):
-                data = checked_frame(file, length, frames, index)
-                base = index * FRAME
+            for index in range(begin // self.window, (end - 1) // self.window + 1):
+                data = checked_window(file, length, digests, index, self.window)
+                base = index * self.window
                 # Borrow the immutable object that passed the digest check.
-                consumer(memoryview(data)[max(begin - base, 0) : min(end - base, len(data))])
+                with memoryview(data)[max(begin - base, 0) : min(end - base, len(data))] as view:
+                    consumer(view)
                 del data
             physical_size(file, length)
         except BaseException:
@@ -189,16 +208,21 @@ def rejects(operation, reason):
         raise AssertionError(f"expected refusal: {reason}")
 
 
+def write_fixtures(stack, references):
+    files = []
+    for reference in references:
+        pair = tuple(stack.enter_context(tempfile.TemporaryFile(buffering=0)) for _ in range(2))
+        for file, data in zip(pair, (reference.raw, reference.encoded), strict=True):
+            assert file.write(data) == len(data)
+        files.append(pair)
+    return files
+
+
 def run(case):
     references = (fixture(66 * 66), fixture(7))
     root = object()
     with ExitStack() as stack:
-        files = []
-        for reference in references:
-            pair = tuple(stack.enter_context(tempfile.TemporaryFile(buffering=0)) for _ in range(2))
-            for file, data in zip(pair, (reference.raw, reference.encoded), strict=True):
-                assert file.write(data) == len(data)
-            files.append(pair)
+        files = write_fixtures(stack, references)
         receipts = [Receipt(root, i, *pair, references[i]) for i, pair in enumerate(files)]
         importer = Import(root, files)
         if case == "incomplete":
@@ -233,7 +257,7 @@ def run(case):
             if case == "pre-eof":
                 last_file = files[1][1]
                 os.pwrite(last_file.fileno(), b"\xff", len(references[1].encoded) - 1)
-                rejects(lambda: importer.finish(fold_at_eof=True), "encoded frame digest")
+                rejects(lambda: importer.finish(fold_at_eof=True), "encoded window digest")
             elif case == "trailing":
                 os.pwrite(encoded.fileno(), b"\0", tail + 1)
                 rejects(importer.finish, "physical extent")
@@ -305,7 +329,7 @@ def run(case):
                 lender.consume(0, tail, tail + 1, mutate_during_loan)
                 staged = bytearray()
                 rejects(
-                    lambda: lender.consume(0, 0, tail + 1, staged.extend), "encoded frame digest"
+                    lambda: lender.consume(0, 0, tail + 1, staged.extend), "encoded window digest"
                 )
                 assert staged == references[0].encoded[:FRAME]
                 staged.clear()  # Consumers must retire private prefix on failure.
@@ -313,6 +337,194 @@ def run(case):
                 assert not staged
                 return
         assert importer.pending == []
+        rejects(importer.finish, "retired importer")
+
+
+def slab_discriminator(window):
+    width = 896
+    rows = LOOKUP_TILE_ROWS + 1
+    references = (fixture(rows * width), fixture(7))
+    table, small = references
+    tile_bytes = LOOKUP_TILE_ROWS * width * 8
+    table_bytes = len(table.encoded)
+    assert tile_bytes == 7 * SLAB_BYTES and table_bytes - tile_bytes == 7168
+    assert table.raw[-4:] == b"\0\0\0\x80" and table.encoded[-8:] == bytes(8)
+    words = [oracle_q18(bits) for (bits,) in struct.iter_unpack("<I", table.raw)]
+    ring_mask = (1 << 64) - 1
+    selectors = [[row % 7 - 3 for row in range(LOOKUP_TILE_ROWS)],
+                 [row % 11 - 5 for row in range(LOOKUP_TILE_ROWS)]]
+
+    with ExitStack() as stack:
+        root = object()
+        files = write_fixtures(stack, references)
+        importer = Import(root, files, window)
+        for i, (pair, reference) in enumerate(zip(files, references, strict=True)):
+            receipt = Receipt(root, i, *pair, reference, window)
+            assert receipt.encoded[-1] == tuple(
+                sha(reference.encoded[at:at + window])
+                for at in range(0, len(reference.encoded), window)
+            )
+            importer.accept(receipt)
+        table_file = files[0][1]
+        pread = os.pread
+        reads = []
+        last_read_id = None
+
+        def observe(fd, length, offset):
+            nonlocal last_read_id
+            data = pread(fd, length, offset)
+            last_read_id = id(data)
+            reads.append((fd, offset, len(data)))
+            return data
+
+        with patch.object(os, "pread", side_effect=observe):
+            lender, coverage, folded = importer.finish(fold_at_eof=True)
+            tile_reads = [(table_file.fileno(), i, window) for i in range(0, tile_bytes, window)]
+            full_table_reads = [*tile_reads, (table_file.fileno(), tile_bytes, 7168)]
+            assert reads == [*full_table_reads, (files[1][1].fileno(), 0, len(small.encoded))]
+            assert coverage == [(len(full_table_reads), table_bytes), (1, len(small.encoded))]
+            assert folded[0] == sum(i * word for i, word in enumerate(words, 1)) & ring_mask
+            eof_reads = len(reads)
+            reads.clear()
+            lookup = [[0] * width for _ in selectors]
+            position = 0
+
+            def select(view):
+                nonlocal position
+                assert view.readonly and id(view.obj) == last_read_id
+                for (word,) in struct.iter_unpack("<q", view):
+                    row, column = divmod(position, width)
+                    for component, weights in zip(lookup, selectors, strict=True):
+                        component[column] = (component[column] + weights[row] * word) & ring_mask
+                    position += 1
+
+            lender.consume(0, 0, tile_bytes, select)
+            assert reads == tile_reads
+            assert position == LOOKUP_TILE_ROWS * width
+            assert lookup == [
+                [sum(words[row * width + col] * weight for row, weight in enumerate(weights))
+                 & ring_mask for col in range(width)]
+                for weights in selectors
+            ]
+            reads.clear()
+            # Readout over the same owner is a new complete physical traversal.
+            readout = [0] * rows
+            position = 0
+
+            def contract(view):
+                nonlocal position
+                assert view.readonly and id(view.obj) == last_read_id
+                for (word,) in struct.iter_unpack("<q", view):
+                    row, column = divmod(position, width)
+                    readout[row] = (readout[row] + (column + 1) * word) & ring_mask
+                    position += 1
+
+            lender.consume(0, 0, table_bytes, contract)
+            assert reads == full_table_reads and position == len(words)
+            assert readout == [
+                sum((col + 1) * words[row * width + col] for col in range(width)) & ring_mask
+                for row in range(rows)
+            ]
+            reads.clear()
+            # Unaligned range, boundary crossing into a short final window, and
+            # two repeated scalars; none inherit the earlier verification.
+            for begin, end in ((tile_bytes + 2, tile_bytes + 17), (tile_bytes - 3, tile_bytes + 17),
+                               (8, 16), (8, 16)):
+                output = bytearray()
+                lender.consume(0, begin, end, output.extend)
+                assert output == table.encoded[begin:end]
+            assert reads == [full_table_reads[-1], *full_table_reads[-2:], tile_reads[0], tile_reads[0]]
+            irregular_bytes = sum(n for _, _, n in reads)
+            reads.clear()
+
+            def mutate(view):
+                assert view.readonly and id(view.obj) == last_read_id
+                assert os.pwrite(table_file.fileno(), b"\xff", table_bytes - 1) == 1
+                assert view[-1] == table.encoded[-1]
+
+            lender.consume(0, table_bytes - 1, table_bytes, mutate)
+            assert reads == full_table_reads[-1:]
+            reads.clear()
+            published = []
+
+            def publish_if_complete():
+                private_digest = hashlib.sha256()
+                lender.consume(0, 0, table_bytes, private_digest.update)
+                published.append(private_digest.digest())
+
+            rejects(publish_if_complete, "encoded window digest")
+            assert reads == full_table_reads and not published
+            rejects(publish_if_complete, "retired lender")
+            assert reads == full_table_reads
+
+    for fault in ("mutation", "short", "interrupted", "signed-zero"):
+        slab_refusal(window, references, fault)
+    return {
+        "case": "generated_authenticated_windows",
+        "window_bytes": window,
+        "issue_scanner_frames": tile_bytes // FRAME + 2,
+        "issue_digests": sum(count for count, _ in coverage),
+        "physical_eof_attempts": eof_reads,
+        "physical_eof_bytes": table_bytes + len(small.encoded),
+        "lookup_tile": [LOOKUP_TILE_ROWS, width],
+        "lookup_attempts": len(tile_reads),
+        "lookup_physical_bytes": tile_bytes,
+        "tied_readout_attempts": len(full_table_reads),
+        "tied_readout_physical_bytes": table_bytes,
+        "irregular_attempts": 5,
+        "irregular_physical_bytes": irregular_bytes,
+        "signed_zero_and_q18": "exact",
+        "retirement_controls": "late EOF mutation/short/EINTR, signed-zero raw, and mutation on reuse",
+    }
+
+
+def slab_refusal(window, references, fault):
+    root = object()
+    with ExitStack() as stack:
+        files = write_fixtures(stack, references)
+        importer = Import(root, files, window)
+        receipts = [Receipt(root, i, *pair, references[i], window) for i, pair in enumerate(files)]
+        importer.accept(receipts[0])
+        raw, encoded = files[1]
+        length = len(references[1].encoded)
+        if fault == "signed-zero":
+            assert os.pwrite(raw.fileno(), bytes(4), len(references[1].raw) - 4) == 4
+            rejects(lambda: importer.accept(receipts[1]), "raw digest")
+        else:
+            importer.accept(receipts[1])
+            pread = os.pread
+            attempts = []
+            published = []
+
+            def fault_at_last_read(fd, size, offset):
+                attempts.append((fd, size, offset))
+                if fd == encoded.fileno():
+                    if fault == "short":
+                        # After the initial fstat, make the real pread short.
+                        encoded.truncate(length - 1)
+                    if fault == "interrupted":
+                        raise InterruptedError("injected EINTR")
+                return pread(fd, size, offset)
+
+            def finish_and_publish():
+                published.append(importer.finish(fold_at_eof=True))
+
+            if fault == "mutation":
+                assert os.pwrite(encoded.fileno(), b"\xff", length - 1) == 1
+            with patch.object(os, "pread", side_effect=fault_at_last_read):
+                if fault == "interrupted":
+                    try:
+                        finish_and_publish()
+                    except InterruptedError as error:
+                        assert str(error) == "injected EINTR"
+                    else:
+                        raise AssertionError("expected refusal: injected EINTR")
+                else:
+                    rejects(finish_and_publish, "short read" if fault == "short" else "encoded window digest")
+                assert not published
+                assert attempts[-1] == (encoded.fileno(), length, 0)
+                assert sum(fd == encoded.fileno() for fd, _, _ in attempts) == 1
+        assert not importer.pending
         rejects(importer.finish, "retired importer")
 
 
@@ -334,3 +546,5 @@ if __name__ == "__main__":
     for case in cases:
         run(case)
     print(f"{len(cases)} generated controls passed; EOF covered 3 frames / 34,904 encoded bytes")
+    for window in (FRAME, SLAB_BYTES):
+        print(json.dumps(slab_discriminator(window)))

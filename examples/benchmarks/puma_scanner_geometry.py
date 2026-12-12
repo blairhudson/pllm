@@ -13,6 +13,9 @@ import struct
 from dataclasses import asdict, dataclass
 
 FRAME_WORDS = 4096
+FRAME_BYTES = FRAME_WORDS * 8
+SLAB_BYTES = 4 * FRAME_BYTES
+LOOKUP_TILE_ROWS = 128
 Q18_SHIFT = 18
 MAX_WORD = 1 << 40
 
@@ -390,6 +393,192 @@ def verified_window_screen(tensor_sizes, gamma_words, blocks, frames, room):
     }
 
 
+@dataclass
+class ReadTrace:
+    ranges: int = 0
+    requested_bytes: int = 0
+    attempts: int = 0
+    physical_bytes: int = 0
+    tail_windows: int = 0
+
+    def visit(self, extent, start, end, window):
+        assert 0 <= start < end <= extent
+        self.ranges += 1
+        self.requested_bytes += end - start
+        for offset in range(start - start % window, end, window):
+            length = min(window, extent - offset)
+            self.attempts += 1
+            self.physical_bytes += length
+            self.tail_windows += length < window
+
+
+def authentication_screen(table, body, biases, gamma, width, blocks, remaining, room):
+    """Replay public consumer ranges for one owner, assuming successful 4+2.
+
+    Trace uses proposed lexical loans at the consumer range boundary, not
+    inside each existing 64 KiB read in Core streamed_matrix::accumulate.
+    Neither native custody nor any read quote is established by this replay.
+    """
+    tensor_bytes = [table, *body, *biases, *gamma]
+    encoded = sum(tensor_bytes)
+    tile = LOOKUP_TILE_ROWS * width * 8
+    assert tile == 7 * SLAB_BYTES and table % tile == 0
+    parties = 3
+    files = 2 * len(tensor_bytes)
+    scanner_frames = sum((extent + FRAME_BYTES - 1) // FRAME_BYTES for extent in tensor_bytes)
+    lifecycle = {
+        "scope": "one owner, successful two-file route; carried-forward raw checks",
+        "create_computed_in": files,
+        "finish_file": files,
+        "write_typed_scanner_frames": 2 * scanner_frames,
+        "receipt_moves": len(tensor_bytes),
+        "import_eof_publications": 1,
+        "release_snapshot_handle_base": files,
+        "release_last_file_backing": files,
+        "directory_path_calls_upper_bound": 3 * files,
+        "directory_check_calls_upper_bound": files,
+        "core_lifecycle_quote_formula": (
+            f"{files} * sum(total_work(create_computed_in, finish_file, "
+            "release_snapshot_handle, release_last_file_backing)) for File,()"
+        ),
+        "refusal": (
+            "Reserve longest reached prefix plus remaining owners; discard_pending_file "
+            "only for still-pending writers, not failed write/finish leaves. Include "
+            "extra handle releases and last backing/directory/controller retirement."
+        ),
+    }
+    arms = {}
+    for window in (FRAME_BYTES, SLAB_BYTES):
+        eof = ReadTrace()
+        for extent in tensor_bytes:
+            eof.visit(extent, 0, extent, window)
+        stages = {}
+        legacy_matrix_reads = ReadTrace()
+        for prefix in (4, 5):
+            lookup, matrices, offsets, readout = (ReadTrace() for _ in range(4))
+            for start in range(0, table, tile):
+                end = min(table, start + tile)
+                lookup.visit(table, start, end, window)
+                for chunk in range(start, end, 64 << 10):
+                    legacy_matrix_reads.visit(table, chunk, min(end, chunk + (64 << 10)), window)
+            for extent in body:
+                matrices.visit(extent, 0, extent, window)
+            for extent in biases:
+                offsets.visit(extent, 0, extent, window)
+            readout.visit(table, 0, table, window)
+            for extent in [*body, table]:
+                for chunk in range(0, extent, 64 << 10):
+                    legacy_matrix_reads.visit(extent, chunk, min(extent, chunk + (64 << 10)), window)
+            stages[prefix] = {"lookup": lookup, "body": matrices, "bias": offsets, "readout": readout}
+        use = ReadTrace(**{
+            field: sum(getattr(trace, field) for stage in stages.values() for trace in stage.values())
+            for field in asdict(eof)
+        })
+        # Independent stage totals: all tensors but inline gamma, plus tied
+        # head again. This equality holds only for the aligned lexical replay.
+        assert use.physical_bytes == use.requested_bytes == 2 * (encoded - sum(gamma) + table)
+        assert eof.attempts == sum((extent + window - 1) // window for extent in tensor_bytes)
+        tail_lengths = [extent % window for extent in tensor_bytes if extent % window]
+        assert eof.tail_windows == len(tail_lengths)
+        assert use.attempts == 2 * (eof.attempts - len(gamma) + table // window)
+        assert eof.physical_bytes == eof.requested_bytes == encoded
+        legacy_amplification = legacy_matrix_reads.physical_bytes - (
+            use.requested_bytes - 2 * sum(biases)
+        )
+
+        # Keep Astra's sensitivity comparable: issue SHA costs one view per
+        # byte, EOF and use share rate, borrow scratch policy from prior EOF
+        # fixture. Fixed covers attempt+per-tensor EOF only, not whole lifecycle.
+        byte_basis = eof.physical_bytes + use.physical_bytes
+        fixed = 4096 * (eof.attempts + use.attempts + len(tensor_bytes))
+        fixed += 4 * window * len(tensor_bytes)
+        rate_room = room - encoded - fixed
+        deficit = 64 * byte_basis - rate_room
+        owner_payload = 32 * eof.attempts + sum(gamma) + 3 * 16 * blocks
+        norm_columns = 16 * width
+        scanner_overlap = FRAME_BYTES // 2 + 2 * FRAME_BYTES
+        payload_union = owner_payload + norm_columns + scanner_overlap + window
+        arms[window] = {
+            "issue": {
+                "scanner_frame_updates": scanner_frames,
+                "authentication_digests": eof.attempts,
+                "extra_sha_input_bytes": encoded,
+                "digest_table_bytes": 32 * eof.attempts,
+            },
+            "physical_eof": asdict(eof),
+            "physical_eof_tail_bytes": sum(tail_lengths),
+            "prefixes": {n: {edge: asdict(trace) for edge, trace in stage.items()}
+                         for n, stage in stages.items()},
+            "use": asdict(use),
+            "extent_observations_at_two_per_range_eof_and_use": 2 * (eof.ranges + use.ranges),
+            "scalar_8_byte_full_window_amplification": window // 8,
+            "if_wrapping_each_legacy_64KiB_matrix_or_lookup_read": {
+                **asdict(legacy_matrix_reads),
+                "extra_physical_bytes_excludes_bias": legacy_amplification,
+            },
+            "owner_overlap": {
+                "persistent_digest_gamma_norm_payload": owner_payload,
+                "one_norm_column_accumulator": norm_columns,
+                "scanner_windows_if_overlapped": scanner_overlap,
+                "one_reader_window": window,
+                "one_owner_payload_union": payload_union,
+                "one_owner_room_against_64MiB_before_other_owners": (64 << 20) - payload_union,
+                "three_party_payload_union": parties * payload_union,
+                "extra_bytes_per_concurrent_reader_window": window,
+                "extra_persistent_bytes_per_retiring_owner": owner_payload,
+                "one_owner_disk_extent": encoded // 2 + encoded,
+                "three_owner_disk_extent": parties * (encoded // 2 + encoded),
+            },
+            "conditional_tariff": {
+                "combined_physical_eof_and_use_bytes": byte_basis,
+                "issue_sha_byte_views_at_one_unqualified_unit": encoded,
+                "additional_eof_digest_sha_byte_views_in_generated_control": encoded,
+                "fixture_fixed_allowance": fixed,
+                "room_for_eof_and_use_byte_tariff_before_open_costs": rate_room,
+                "break_even_work_per_byte_before_open_costs": rate_room / byte_basis,
+                "break_even_if_extra_eof_digest_visit_costs_one_unit": (rate_room - encoded) / byte_basis,
+                "whole_units_per_byte_ceiling_before_open_costs": rate_room // byte_basis,
+                "deficit_at_fixture_64_units_per_byte": deficit,
+                "partial_work_at_64_units_per_byte": remaining + deficit,
+                "room_at_unqualified_2_units_per_byte": rate_room - 2 * byte_basis,
+                "current_tariff_fits": deficit <= 0,
+            },
+        }
+    return {
+        "scope": (
+            "metadata trace per source owner/party for successful hypothetical 4+2, "
+            "not observed syscalls, disk traffic, timing, complete quote, or admission"
+        ),
+        "schedule": (
+            "prefixes 4 and 5 each stream every 128-row lookup tile, seven body matrices "
+            "and three bias tensors per layer, and the tied readout once. Each operation "
+            "shares its scan across rows and both replicated components. Inline gamma "
+            "does not read backing during use; no coefficient gather in this trace."
+        ),
+        "core_read_boundary": (
+            "public_file.rs read_authorized bounds dst to 1 MiB and authorizes each "
+            "remaining suffix before descriptor/read; positive short can propose "
+            "another attempt, zero/oversize/backend error refuses. One exact attempt "
+            "per window needs a caller gate. One-shot native leaf is macOS-only. "
+            "No digest, loan or qualified read pricing."
+        ),
+        "lifecycle": lifecycle,
+        "arms_by_window_bytes": arms,
+        "open_costs": [
+            "target K/V/P for authorization/read, SHA update/finalize/compare, same-buffer "
+            "loan/release, extent observations and scratch init/wipe/retirement",
+            "EOF above grants full tensor SHA alone; checking the per-window digest "
+            "too as in the generated control adds another full encoded SHA input visit",
+            "table binding, digest writes, receipt/EOF, filesystem and directory interior "
+            "and lifecycle, caller authorization and worst-prefix failure",
+            "map/handle/controller/graph and retiring-owner overlap, extra concurrent "
+            "reader windows, allocator/physical storage and write exclusion through commit",
+            "scalar or irregular consumer reads outside this trace and actual per-role "
+            "custody/execution; no cross-prefix/tied verification credit",
+        ],
+    }
+
+
 def qwen_4_plus_2_ledger():
     """Reconcile disjoint, partial quotes; do not use these for admission."""
     layers, width, intermediate, kv, vocab = 24, 896, 4864, 128, 151_936
@@ -492,6 +681,16 @@ def qwen_4_plus_2_ledger():
         "block_span_reconciliation": spans,
         "verified_window_screen": verified_window_screen(
             tensor_sizes, sum(gamma), spans["block_finishes"], frames,
+            spans["remaining_before_encoded_verify_and_open_terms"],
+        ),
+        "authenticated_window_discriminator": authentication_screen(
+            vocab * width * 8,
+            [rows * columns * 8 for rows, columns in matrices[1:] + qk],
+            [size * 8 for size in biases],
+            [size * 8 for size in gamma],
+            width,
+            spans["block_finishes"],
+            remaining,
             spans["remaining_before_encoded_verify_and_open_terms"],
         ),
         "other_work_owed": ["remaining scanner and digest controls", "remaining norm and scratch work",
