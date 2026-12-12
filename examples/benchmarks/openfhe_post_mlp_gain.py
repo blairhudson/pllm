@@ -61,7 +61,6 @@ def _records(data, offset, expected_count):
 def _build(records, insert_after):
     schedule = PackedSchedule(control.SLOTS, control.ENTRY_TOWERS, unary=True)
     mapped = [0]
-    prefix_peak = None
     for index, record in enumerate(records, 1):
         op, left, rhs = unpack_from("<HHH", record)
         value = mapped[left]
@@ -90,10 +89,12 @@ def _build(records, insert_after):
         mapped.append(result)
         if index == 21:
             prefix = schedule.encode(result, output_towers=19)
-            prefix_peak = _schedule_quote(schedule, result, retained_inputs=(0,))["live_towers"]
+            prefix_peak = _schedule_quote(schedule, result)["live_towers"]
+            prefix_retained = _schedule_quote(schedule, result, retained_inputs=(0,))["live_towers"]
     encoded = schedule.encode(mapped[-1], output_towers=control.RMS_TOWERS)
     quote = _schedule_quote(schedule, mapped[-1])
-    return encoded, prefix, prefix_peak, quote
+    original_retained = _schedule_quote(schedule, mapped[-1], retained_inputs=(0,))["live_towers"]
+    return encoded, prefix, (prefix_peak, prefix_retained), quote, original_retained
 
 
 def _domain(source, records, gain):
@@ -182,18 +183,19 @@ def _comparison(data, legacy, expected, schedule):
         count = 114 if insert is None else 118
         gain = 1 if insert is None else 16
         for operand, records in zip(source, original, strict=True):
-            encoded, prefix, prefix_peak, quote = _build(records, insert)
+            encoded, prefix, prefix_peaks, quote, original_retained = _build(records, insert)
             _pin(encoded, rms_digest, f"{arm} RMS")
             if blake2b(prefix, digest_size=32).hexdigest() != prefix_digest:
                 raise ValueError("composed gain prefix graph drift")
-            if (prefix_peak != 77 or quote["operations"] != count or quote["live_towers"] != 193
+            if (prefix_peaks != (57, 77) or quote["operations"] != count or quote["live_towers"] != 193
+                    or original_retained != 213
                     or quote["input_towers"] != TOWER_PATH[:1] or quote["output_towers"] != TOWER_PATH[1]
                     or quote["logical_rotations"] != list(control.ROTATIONS)):
                 raise ValueError("composed gain operation or last-use quote drift")
             parts.append(encoded)
             decoded, _ = _records(encoded, 0, count)
             outputs.append(_clear_outputs(operand, decoded, silu, matrices, gain))
-            phases.append(quote)
+            phases.append(dict(quote, original_retained_skip_live_towers=original_retained))
         full_plan = b"".join(parts) + suffix
         _pin(full_plan, plan_digest, f"{arm} full plan")
         outputs = np.asarray(outputs)
@@ -204,7 +206,8 @@ def _comparison(data, legacy, expected, schedule):
             "full_plan_sha256": plan_digest, "rms_plan_sha256": rms_digest,
             "prefix_blake2b256": prefix_digest, "reduction_gain": gain,
             "prefix_operations": unpack_from("<H", prefix)[0],
-            "prefix_live_towers_with_original_skip": prefix_peak,
+            "prefix_live_towers_trimmed": prefix_peaks[0],
+            "prefix_live_towers_with_original_skip": prefix_peaks[1],
             "rms_schedules": phases,
             "peak_live_towers_with_held_reply": max(phase["live_towers"] for phase in phases) + held,
             "rms_max_abs_error_per_phase": np.max(np.abs(outputs[:, 0] - expected[:, 0]), axis=1).tolist(),

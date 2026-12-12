@@ -20,9 +20,11 @@ def test_composed_gain_clear_parity_with_unchanged_legacy():
         result = report["arms"][arm]
         assert sha256(plans[arm]).hexdigest() == result["full_plan_sha256"]
         assert result["prefix_operations"] == prefix_count
+        assert result["prefix_live_towers_trimmed"] == 57
         assert result["prefix_live_towers_with_original_skip"] == 77
         assert result["peak_live_towers_with_held_reply"] == 205
         assert [(p["operations"], p["live_towers"]) for p in result["rms_schedules"]] == [(rms_count, 193)] * 2
+        assert [p["original_retained_skip_live_towers"] for p in result["rms_schedules"]] == [213, 213]
         assert result["checked_terminal_slots"] == 16_384
         assert result["rms_padding_abs_error_per_phase"] == [0, 0]
         assert result["mlp_padding_max_abs"] == 0
