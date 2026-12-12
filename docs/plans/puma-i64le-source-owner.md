@@ -611,6 +611,38 @@ inside the **1,584,064-byte** conservative payload union. Concurrent
 scratch, retiring owners and their control overhead are incremental.
 The **5,928,393,216-byte** raw/encoded disk extent per owner is separate.
 
+### Generated row-span quote discriminator: no-go
+
+Run `python3 -B examples/benchmarks/puma_i64le_row_span_quote.py`. The
+prior lane quote omitted at least **288 driver + 160 field-referent
+units/lane**. Over 471,941,120 lanes this adds **211,429,621,760** against
+**170,988,052,737** available with free reads, a **40,441,569,023**
+deficit. Removing the 401-unit per-lane row test helps: 532,552 ordered
+frame∩row spans preserve 431,488 row closes. The modeled loop saves
+187,844,153,892 units versus the same word loop with both omissions
+restored. It still adds 130,479,856,664 to the old charged scanner partial.
+
+Even with the iterator layout minimum, free split/close controls and the
+full 401-unit credit, the row-span loop is **63,635,121,919** over the
+illustrative 8-unit all-in read scenario. At the carried-forward
+64-unit/byte verification comparison, physical read bytes alone cost
+**1,024,663,650,304**, over the entire 1T cap. The separate unqualified
+slot sensitivity inventories destinations, SHA views, typed slots,
+identity/extent, scratch, loans and retirement allowances; it also fails
+and cannot certify external-owner retirement or whole-owner memory.
+The variant with 48-byte table entries and an additional encoded array
+shell models 2,101,152 resident payload bytes before unpriced owners,
+distinct from disk extent and the 64 MiB limit. These are logical
+quotes, with no native timing, tariff qualification, or admission.
+
+The generated 131×131 fixture compares the word and span loops, rejects
+an underestimated quote by independent lane replay, and retains debits
+on cancellation, pre-commit failure and final-lane refusal. The raw SHA
+distinguishes signed zeros. Scanner-issued slab commitments feed an
+independent physical full-plus-slab EOF; lookup and tied readout each
+reread and borrow the verified 131,072 + 6,216 bytes. A later foreign
+write remains possible; this check grants observed-byte custody only.
+
 ## Shared boundaries and validation
 
 - `crates/pllm-core/src/streamed_matrix.rs` already has generic private
