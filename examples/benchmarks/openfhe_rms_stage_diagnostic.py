@@ -5,9 +5,8 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import shutil
 from struct import unpack_from
-from time import perf_counter
+from time import monotonic, perf_counter
 
 import numpy as np
 
@@ -16,7 +15,8 @@ from examples.benchmarks.openfhe_ckks_continuation import (
 )
 from examples.benchmarks.openfhe_identity_floor_42 import error_components
 from examples.benchmarks.openfhe_post_mlp_42 import (
-    ROWS, SLOTS, STRIDE, TIMEOUT, TRAINED_POST_RMS, WIDTH, fixture, resource_quote as composed_quote,
+    RMS_TOWERS, ROWS, SLOTS, STRIDE, TERMINAL_TOWERS, TIMEOUT, TRAINED_POST_RMS, WIDTH,
+    fixture, resource_quote as composed_quote,
 )
 from examples.benchmarks.openfhe_refresh_roles import refresh_memory_quote, run_roles
 
@@ -137,22 +137,36 @@ def _compare(comparison, observed, clear, gamma):
 
 def resource_quote(data, plan, schedule):
     base = composed_quote(data, plan, schedule)
+    phases = dict(base["phase_basis_bytes"])
+    # Both roles can hold the same terminal: two ciphertexts at 2 MiB/tower.
+    reply_pair = 4 * max(towers for _, towers in STAGES.values()) << 20
+    phases["reply_after_keys_retire"] += reply_pair - (4 * (RMS_TOWERS + TERMINAL_TOWERS) << 20)
     # Retain all existing role/key/live allowances. Charge the immutable
     # evaluator snapshot + stream copy separately, and bound the clear
     # references, controls and decoded comparison buffers by another MiB.
     extra = 2 * len(plan) + (1 << 20)
-    quote = refresh_memory_quote(base["rss_basis_bytes"], base["payload_allowance_bytes"] + extra)
+    quote = refresh_memory_quote(base["common_basis_bytes"] + max(phases.values()),
+                                 base["payload_allowance_bytes"] + extra)
     quote["launch_available_bytes"] = max(
         CONTINUATION_LAUNCH_FLOOR, quote["launch_available_bytes"] + KEY_SPOOL_CACHE_ALLOWANCE,
     )
     return {
         **quote, "status": "provisional serial generated RMS terminal estimate",
+        "phase_basis_bytes": phases,
+        "terminal_reply_pair_bytes": reply_pair,
         "additional_snapshot_and_clear_buffer_bytes": extra,
         "minimum_scratch_disk_bytes": base["minimum_scratch_disk_bytes"],
     }
 
 
-def live(probe, comparison, phase, replicate):
+def live(probe, comparison, phase, replicate, *, deadline=None):
+    from pllm.runtime.benchmark_resources import _POLICY_CLEANUP_SECONDS
+
+    if deadline is None:
+        deadline = monotonic() + TIMEOUT
+    # A timed-out role must leave time for the existing bounded retirement
+    # episode. Resource supervision and report staging share the full deadline.
+    work_deadline = deadline - _POLICY_CLEANUP_SECONDS
     stages = COMPARISONS[comparison]
     if phase not in (0, 1) or replicate not in (0, 1):
         raise ValueError("generated RMS phase and replicate must each be 0 or 1")
@@ -162,19 +176,35 @@ def live(probe, comparison, phase, replicate):
     quote = resource_quote(data, plan, schedule)
 
     def measure(resources):
-        if shutil.disk_usage(os.environ.get("TMPDIR", "/tmp")).free < quote["minimum_scratch_disk_bytes"]:
+        resources.remaining(work_deadline)
+        scratch_fd = os.open(os.environ.get("TMPDIR", "/tmp"), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            return measure_stages(resources, scratch_fd)
+        finally:
+            os.close(scratch_fd)
+
+    def check_scratch(scratch_fd):
+        scratch = os.fstatvfs(scratch_fd)
+        if scratch.f_bavail * scratch.f_frsize < quote["minimum_scratch_disk_bytes"]:
             raise ValueError("insufficient temporary disk space for generated RMS evaluation keys")
+
+    def measure_stages(resources, scratch_fd):
         observed, reports = [], {}
         for stage, reference_slots in zip(stages, clear, strict=True):
             record, towers = STAGES[stage]
             stage_report = {"record": record, "towers": towers, "level": 54 - towers, "degree": 1}
             for arm in ("eval", "identity"):
                 payload = data if arm == "eval" else data + reference_slots.astype("<f8").tobytes()
+                if arm == "eval":
+                    resources.remaining(work_deadline)
+                    check_scratch(scratch_fd)
+                resources.remaining(work_deadline)
                 started = perf_counter()
                 output = run_roles(
                     probe, payload, packed_plan=plan, resources=resources, rms_stage_42=(arm, phase, record),
-                    continuation_evaluator_threads=1, timeout=TIMEOUT,
+                    rms_scratch_fd=scratch_fd, continuation_evaluator_threads=1, deadline=work_deadline,
                 )
+                resources.remaining(work_deadline)
                 actual = np.frombuffer(output, dtype="<f8")
                 if actual.shape != (SLOTS,) or not np.isfinite(actual).all():
                     raise ValueError("expected one finite full-slot generated RMS terminal")
@@ -196,10 +226,11 @@ def live(probe, comparison, phase, replicate):
                if comparison == "gamma-mask" else {}),
         }
 
-    return supervise_ckks_control(measure, quote, stage_report=_encode_report)
+    return supervise_ckks_control(measure, quote, stage_report=_encode_report, deadline=deadline)
 
 
 def main():
+    deadline = monotonic() + TIMEOUT
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--openfhe-probe", type=Path)
     parser.add_argument("--comparison", choices=COMPARISONS)
@@ -212,7 +243,10 @@ def main():
         return
     if args.openfhe_probe is None or any(value is None for value in selector):
         parser.error("native diagnostics require --openfhe-probe, --comparison, --phase and --replicate")
-    print(live(args.openfhe_probe.resolve(strict=True), *selector), end="")
+    report = live(args.openfhe_probe.resolve(strict=True), *selector, deadline=deadline)
+    if monotonic() >= deadline:
+        raise TimeoutError("generated RMS command deadline expired before publication")
+    print(report, end="")
 
 
 if __name__ == "__main__":

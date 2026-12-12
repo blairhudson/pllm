@@ -97,8 +97,13 @@ unsafe extern "C" {
         record: u8,
         identity: bool,
     ) -> i32;
-    fn pllm_openfhe_rms_stage_evaluator(plan_fd: i32, phase: u8, record: u8, identity: bool)
-        -> i32;
+    fn pllm_openfhe_rms_stage_evaluator(
+        plan_fd: i32,
+        scratch_fd: i32,
+        phase: u8,
+        record: u8,
+        identity: bool,
+    ) -> i32;
 }
 
 fn check_ingress() -> Result<(), &'static str> {
@@ -578,7 +583,7 @@ fn run_generated_rms(
             }
             write_residual_output(output)
         }
-        [role, plan, packed]
+        [role, plan, scratch, packed]
             if role == "refresh-evaluator-v1"
                 && packed == "--packed-inputs"
                 && evaluator_threads == Some(1) =>
@@ -586,7 +591,9 @@ fn run_generated_rms(
             if io::stdin().is_terminal() || io::stdout().is_terminal() {
                 return Err("generated RMS evaluator requires binary input and output pipes");
             }
-            if unsafe { pllm_openfhe_rms_stage_evaluator(fd(plan)?, phase, record, identity) } != 0
+            if unsafe {
+                pllm_openfhe_rms_stage_evaluator(fd(plan)?, fd(scratch)?, phase, record, identity)
+            } != 0
             {
                 return Err("OpenFHE generated RMS evaluator failed");
             }

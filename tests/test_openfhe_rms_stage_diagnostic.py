@@ -1,8 +1,10 @@
 from hashlib import blake2b
 import json
 import os
-from subprocess import run
+from select import poll, POLLIN
+from subprocess import PIPE, Popen, run
 from tempfile import TemporaryFile
+from time import monotonic
 from types import SimpleNamespace
 
 import numpy as np
@@ -22,16 +24,28 @@ def generated():
 @pytest.mark.parametrize("comparison", diagnostic.COMPARISONS)
 @pytest.mark.parametrize("phase,replicate", [(0, 0), (0, 1), (1, 0), (1, 1)])
 def test_generated_stage_pairs_are_independent_full_slot_observations(
-    monkeypatch, generated, comparison, phase, replicate,
+    monkeypatch, generated, comparison, phase, replicate, tmp_path,
 ):
     data, plan, clear, _ = generated
     calls = []
-    scope = object()
-    monkeypatch.setattr(diagnostic.shutil, "disk_usage", lambda _: SimpleNamespace(free=4 << 30))
+    scope = SimpleNamespace(remaining=lambda deadline: deadline)
+    scratch_checks = []
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
 
-    def supervise(measure, quote, *, stage_report):
+    def scratch_space(fd):
+        scratch_checks.append(fd)
+        assert os.fstat(fd).st_ino == tmp_path.stat().st_ino
+        return SimpleNamespace(f_bavail=1 << 20, f_frsize=4096)
+
+    monkeypatch.setattr(diagnostic.os, "fstatvfs", scratch_space)
+
+    def supervise(measure, quote, *, stage_report, deadline):
+        assert deadline == 285
         assert quote["launch_available_bytes"] == 9_219_061_234
+        assert quote["estimated_peak_bytes"] == 5_294_436_970
         assert quote["minimum_scratch_disk_bytes"] == 3 << 30
+        assert quote["terminal_reply_pair_bytes"] == 76 << 20
+        assert quote["phase_basis_bytes"]["reply_after_keys_retire"] == (416 + 320 + 76) << 20
         return json.loads(stage_report(measure(scope)))
 
     def run_roles(probe, payload, **kwargs):
@@ -41,7 +55,8 @@ def test_generated_stage_pairs_are_independent_full_slot_observations(
         identity = arm == "identity"
         assert probe == "pinned"
         assert kwargs["packed_plan"] == plan and kwargs["resources"] is scope
-        assert kwargs["continuation_evaluator_threads"] == 1 and kwargs["timeout"] == diagnostic.TIMEOUT
+        assert kwargs["continuation_evaluator_threads"] == 1 and kwargs["deadline"] == 255
+        assert kwargs["rms_scratch_fd"] == scratch_checks[0]
         assert payload == (data + expected.astype("<f8").tobytes() if identity else data)
         actual = expected.copy()
         # Different errors for each fresh encryption. Downstream comparison
@@ -53,11 +68,14 @@ def test_generated_stage_pairs_are_independent_full_slot_observations(
 
     monkeypatch.setattr(diagnostic, "supervise_ckks_control", supervise)
     monkeypatch.setattr(diagnostic, "run_roles", run_roles)
-    result = diagnostic.live("pinned", comparison, phase, replicate)
+    result = diagnostic.live("pinned", comparison, phase, replicate, deadline=285)
     stages = diagnostic.COMPARISONS[comparison]
     assert calls == [(arm, phase, diagnostic.STAGES[stage][0]) for stage in stages for arm in ("eval", "identity")]
     assert (result["phase"], result["replicate"]) == (phase, replicate)
     assert result["independent_encryptions"]
+    assert scratch_checks == [scratch_checks[0]] * 2
+    with pytest.raises(OSError):
+        os.fstat(scratch_checks[0])
     for stage in stages:
         assert result["stages"][stage]["eval"]["checked_slots"] == diagnostic.SLOTS
         assert result["stages"][stage]["identity"]["max_abs"] == pytest.approx(2e-5)
@@ -99,8 +117,9 @@ def test_both_roles_receive_the_same_isolated_selector(monkeypatch, selection, o
     def launch(_factory, argv, **kwargs):
         if not processes:
             assert argv[:2] == ["probe", "refresh-evaluator-v1"]
-            assert argv[3:] == ["--packed-inputs", selection, "--evaluator-threads=1"]
-            assert kwargs["pass_fds"] == (int(argv[2]),)
+            extra = (options["rms_scratch_fd"],) if "rms_scratch_fd" in options else ()
+            assert argv[3:] == [*map(str, extra), "--packed-inputs", selection, "--evaluator-threads=1"]
+            assert kwargs["pass_fds"] == (int(argv[2]), *extra)
             assert os.pread(int(argv[2]), 4, 0) == b"plan"
         else:
             assert argv[:2] == ["probe", "refresh-client-v1"]
@@ -122,10 +141,69 @@ def test_both_roles_receive_the_same_isolated_selector(monkeypatch, selection, o
         operation_deadline=lambda timeout: timeout, remaining=lambda _: 1,
         launch=launch, communicate=communicate,
     )
-    assert roles.run_roles(
-        "probe", b"fixture", packed_plan=b"plan", resources=resources,
-        continuation_evaluator_threads=1, **options,
-    ) == b"terminal"
+    scratch_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if "rms_stage_42" in options:
+            options["rms_scratch_fd"] = scratch_fd
+        assert roles.run_roles(
+            "probe", b"fixture", packed_plan=b"plan", resources=resources,
+            continuation_evaluator_threads=1, **options,
+        ) == b"terminal"
+    finally:
+        os.close(scratch_fd)
+
+
+@pytest.mark.parametrize("failure", ["scratch", "deadline"])
+def test_generated_command_stops_before_next_spool_and_withholds_report(monkeypatch, tmp_path, failure):
+    calls, checks = [], []
+    now = 0
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    pinned = scratch.stat()
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    monkeypatch.setattr(diagnostic, "monotonic", lambda: now)
+
+    def scratch_space(fd):
+        checks.append(fd)
+        current = os.fstat(fd)
+        assert (current.st_dev, current.st_ino) == (pinned.st_dev, pinned.st_ino)
+        if len(checks) == 2:
+            assert scratch.stat().st_ino != pinned.st_ino
+        blocks = 0 if len(checks) == 2 else 1 << 20
+        return SimpleNamespace(f_bavail=blocks, f_frsize=4096)
+
+    def remaining(deadline):
+        if now >= deadline:
+            raise TimeoutError("shared deadline")
+        return deadline - now
+
+    def supervise(measure, quote, *, stage_report, deadline):
+        assert deadline == 285
+        return stage_report(measure(SimpleNamespace(remaining=remaining)))
+
+    def role_pair(*args, rms_stage_42, deadline, **kwargs):
+        nonlocal now
+        calls.append(rms_stage_42)
+        assert deadline == 255
+        if failure == "scratch" and len(calls) == 1:
+            scratch.rename(tmp_path / "pinned")
+            scratch.mkdir()
+        now += 130 if failure == "deadline" else 1
+        return bytes(diagnostic.SLOTS * 8)
+
+    monkeypatch.setattr(diagnostic.os, "fstatvfs", scratch_space)
+    monkeypatch.setattr(diagnostic, "supervise_ckks_control", supervise)
+    monkeypatch.setattr(diagnostic, "run_roles", role_pair)
+    monkeypatch.setattr(diagnostic, "_encode_report", lambda _: pytest.fail("report must stay private"))
+    error = pytest.raises(TimeoutError, match="shared deadline") if failure == "deadline" else pytest.raises(
+        ValueError, match="insufficient temporary disk space",
+    )
+    with error:
+        diagnostic.live("pinned", "square-sum", 0, 0)
+    assert calls == [("eval", 0, 5), ("identity", 0, 5)]
+    assert checks == [checks[0]] * (1 if failure == "deadline" else 2)
+    with pytest.raises(OSError):
+        os.fstat(checks[0])
 
 
 @pytest.fixture
@@ -136,8 +214,17 @@ def native_probe():
     return probe
 
 
+@pytest.fixture
+def scratch_fd(tmp_path):
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
 @pytest.mark.parametrize("target", ["plan", "truncated-plan", "fixture", "non-generated", "stage", "identity"])
-def test_native_rejects_substituted_generated_inputs_before_role_io(native_probe, generated, target):
+def test_native_rejects_substituted_generated_inputs_before_role_io(native_probe, generated, scratch_fd, target):
     data, plan, clear, _ = generated
     probe = [native_probe]
     if target in ("plan", "truncated-plan"):
@@ -145,9 +232,9 @@ def test_native_rejects_substituted_generated_inputs_before_role_io(native_probe
             plan_fd.write(plan[:64] if target == "truncated-plan" else plan[:-1] + bytes([plan[-1] ^ 1]))
             plan_fd.seek(0)
             result = run(
-                probe + ["refresh-evaluator-v1", str(plan_fd.fileno()), "--packed-inputs",
+                probe + ["refresh-evaluator-v1", str(plan_fd.fileno()), str(scratch_fd), "--packed-inputs",
                          "--rms-stage-42=eval:0:5", "--evaluator-threads=1"],
-                input=b"", pass_fds=(plan_fd.fileno(),), capture_output=True, timeout=10,
+                input=b"", pass_fds=(plan_fd.fileno(), scratch_fd), capture_output=True, timeout=10,
             )
         message = b"plan does not match the generated RMS plan"
     else:
@@ -201,16 +288,58 @@ def test_native_client_rejects_wrong_evaluator_binding(native_probe, generated, 
     assert b"generated RMS evaluator binding mismatch" in result.stderr
 
 
-def test_native_evaluator_rejects_wrong_client_before_key_ingress(native_probe, generated):
+def test_native_evaluator_rejects_wrong_client_before_key_ingress(native_probe, generated, scratch_fd):
     _, plan, _, _ = generated
     with TemporaryFile() as plan_fd:
         plan_fd.write(plan)
         plan_fd.seek(0)
         result = run(
-            [native_probe, "refresh-evaluator-v1", str(plan_fd.fileno()), "--packed-inputs",
+            [native_probe, "refresh-evaluator-v1", str(plan_fd.fileno()), str(scratch_fd), "--packed-inputs",
              "--rms-stage-42=eval:0:5", "--evaluator-threads=1"],
-            input=bytes(163), pass_fds=(plan_fd.fileno(),), capture_output=True, timeout=30,
+            input=bytes(163), pass_fds=(plan_fd.fileno(), scratch_fd), capture_output=True, timeout=30,
         )
     assert result.returncode != 0 and len(result.stdout) == 164  # admission only
     assert b"generated RMS client binding mismatch" in result.stderr
     assert b"eval_key_spool" not in result.stderr
+
+
+def test_native_evaluator_confirms_exact_echo_while_request_writer_stays_open(native_probe, generated, scratch_fd):
+    _, plan, _, _ = generated
+    with TemporaryFile() as plan_fd:
+        plan_fd.write(plan)
+        plan_fd.seek(0)
+        with Popen(
+            [native_probe, "refresh-evaluator-v1", str(plan_fd.fileno()), str(scratch_fd), "--packed-inputs",
+             "--rms-stage-42=identity:0:5", "--evaluator-threads=1"],
+            stdin=PIPE, stdout=PIPE, stderr=PIPE, pass_fds=(plan_fd.fileno(), scratch_fd),
+        ) as evaluator:
+            reply = evaluator.stdout.fileno()
+            pending = poll()
+            pending.register(reply, POLLIN)
+
+            def receive(size, deadline):
+                result = bytearray()
+                while len(result) < size:
+                    time_left = deadline - monotonic()
+                    assert time_left > 0 and pending.poll(max(1, int(time_left * 1000))), "RMS handshake timed out"
+                    chunk = os.read(reply, size - len(result))
+                    assert chunk, "RMS handshake ended early"
+                    result.extend(chunk)
+                return result
+
+            try:
+                admission = receive(164, monotonic() + 30)
+                assert admission[:4] == bytes((125, 5, 0, 1))
+                request = evaluator.stdin.fileno()
+                assert os.write(request, admission[1:18]) == 17
+                assert not pending.poll(50), "evaluator confirmed a partial echo"
+                assert os.write(request, admission[18:]) == 146
+                assert receive(1, monotonic() + 2) == bytes((124,))
+                # Only now close the request; no epoch or ciphertext follows.
+                output, errors = evaluator.communicate(timeout=2)
+                assert evaluator.returncode != 0 and not output
+                assert b"invalid generated RMS identity epoch" in errors
+            finally:
+                if evaluator.poll() is None:
+                    evaluator.kill()
+                evaluator.wait(timeout=2)

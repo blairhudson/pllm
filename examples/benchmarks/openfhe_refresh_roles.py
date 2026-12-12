@@ -223,8 +223,11 @@ def _collect(client, evaluator, fixture, deadline, monitor):
 def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed_plan=None, resident_kv=False,
               two_decodes=False, attention_block=None, evaluator_centered=False, unary=False, unary_dense=False, timeout=90,
               composed_attention=False, continuation_quote=None, continuation_evaluator_threads=4,
-              resource_report=None, resources=None, post_mlp_42=False, identity_floor_42=False, rms_stage_42=None):
+              resource_report=None, resources=None, post_mlp_42=False, identity_floor_42=False, rms_stage_42=None,
+              rms_scratch_fd=None, deadline=None):
     """Collect terminal tiles after both role exits; caller owns any supplied scope."""
+    if deadline is not None and resources is None:
+        raise ValueError("an absolute role deadline requires shared resource supervision")
     if (type(continuation_evaluator_threads) is not int or continuation_evaluator_threads not in (1, 4)
             or (continuation_evaluator_threads != 4 and continuation_quote is None
                  and not (post_mlp_42 or identity_floor_42 or rms_stage_42 is not None))):
@@ -279,9 +282,11 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
                 or continuation_evaluator_threads != 1 or reduced or projection_rotation is not None
                 or resident_kv or two_decodes or attention_block is not None or evaluator_centered
                 or unary or unary_dense or composed_attention or continuation_quote is not None
-                or post_mlp_42 or identity_floor_42):
+                or post_mlp_42 or identity_floor_42 or type(rms_scratch_fd) is not int or rms_scratch_fd < 3):
             raise ValueError("generated RMS selector requires isolated Darwin resource-supervised packed roles")
         mode.append(f"--rms-stage-42={arm}:{phase}:{record}")
+    elif rms_scratch_fd is not None:
+        raise ValueError("generated RMS scratch descriptor requires the generated RMS selector")
     elif identity_floor_42:
         if (sys.platform != "darwin" or resources is None or continuation_evaluator_threads != 1
                 or packed_plan is not None or reduced or projection_rotation is not None or resident_kv
@@ -330,7 +335,8 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         deadline = time.monotonic() + timeout
         launch = subprocess.Popen
     else:
-        deadline = resources.operation_deadline(timeout)
+        if deadline is None:
+            deadline = resources.operation_deadline(timeout)
 
         def launch(*args, **kwargs):
             resources.remaining(deadline)
@@ -354,7 +360,9 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
             plan.write(packed_plan)
             plan.seek(0)
             evaluator_fds = (plan.fileno(),)
-            evaluator_cmd.insert(len(evaluator_cmd) - len(mode), str(plan.fileno()))
+            if rms_stage_42 is not None:
+                evaluator_fds += (rms_scratch_fd,)
+            evaluator_cmd[2:2] = map(str, evaluator_fds)
         if continuation_evaluator_threads == 1:
             evaluator_cmd.append("--evaluator-threads=1")
         evaluator = launch(

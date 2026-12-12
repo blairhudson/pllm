@@ -588,12 +588,14 @@ def _encode_report(report):
     return json.dumps(report, indent=2, allow_nan=False) + "\n"
 
 
-def supervise_ckks_control(measure, quote, *, stage_report=None):
+def supervise_ckks_control(measure, quote, *, stage_report=None, deadline=None):
     from pllm.runtime.benchmark_resources import ExecutionResourceScope
 
     resources = ExecutionResourceScope(ckks_resource_policy(quote))
     entry = resources._scopefull
     try:
+        if deadline is not None:
+            resources.command_deadline = deadline
         resources.start()
         report = measure(resources)
         # Keep the exact stdout text private until final resource acceptance.
@@ -607,10 +609,12 @@ def supervise_ckks_control(measure, quote, *, stage_report=None):
         resources.publication_eligible()
         resources.finish()
         resources._success_handoff()
-        return staged
     except BaseException as exc:
         entry.fail(exc)
         raise
+    if deadline is not None:
+        resources.remaining(deadline)
+    return staged
 
 
 def _supervise_trained(measure, *, live, stage_report=None):

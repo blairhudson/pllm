@@ -23,6 +23,7 @@
 #include <utility>
 #include <unistd.h>
 #include <sys/resource.h>
+#include <sys/statvfs.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
 #endif
@@ -1961,7 +1962,7 @@ PackedPlan admit_generated_rms(const std::string& bytes, const CryptoContext<DCR
     return std::move(chosen);
 }
 
-void rms_stage_evaluator(int plan_fd, const GeneratedRms& selected) {
+void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& selected) {
     auto bytes = read_generated_rms_plan(plan_fd);
     auto context = prepare_identity_context("generated RMS evaluator", true);
     const auto indices = operator_indices(context, refresh_slots, false, 0, UnaryMode::PostMlp42);
@@ -1975,11 +1976,12 @@ void rms_stage_evaluator(int plan_fd, const GeneratedRms& selected) {
     }
     require(static_cast<bool>(std::cout.put(rms_admission).write(admission.data(), admission.size()).flush()),
             "could not admit generated RMS plan");
-    std::ifstream request("/dev/stdin", std::ios::binary);
     GeneratedRms::Binding echo;
-    require(static_cast<bool>(request.read(echo.data(), echo.size())) && echo == admission,
+    require(pllm::openfhe::read_pipe_exact(STDIN_FILENO, echo.data(), echo.size()) && echo == admission,
             "generated RMS client binding mismatch");
     require(static_cast<bool>(std::cout.put(rms_bound).flush()), "could not confirm generated RMS binding");
+    std::ifstream request("/dev/stdin", std::ios::binary);
+    require(request.is_open(), "could not open generated RMS evaluator request");
 
     std::string tag;
     const auto read_input = [&](uint32_t towers) {
@@ -1994,12 +1996,22 @@ void rms_stage_evaluator(int plan_fd, const GeneratedRms& selected) {
     };
     Ciphertext<DCRTPoly> terminal;
     if (selected.identity) {
+        require(close(scratch_fd) == 0, "could not close generated RMS scratch descriptor");
         tag.resize(32);
         require(static_cast<bool>(request.read(tag.data(), tag.size())) &&
                     tag.find_first_not_of("0123456789abcdef") == std::string::npos,
                 "invalid generated RMS identity epoch");
         terminal = read_input(selected.towers());
     } else {
+        // Use the inherited directory itself, even if its original pathname
+        // changes. Recheck available blocks on that device at spool creation.
+        constexpr uint64_t scratch_floor = uint64_t{3} << 30;
+        struct statvfs scratch{};
+        require(fstatvfs(scratch_fd, &scratch) == 0 && scratch.f_frsize > 0 &&
+                    scratch.f_bavail >= (scratch_floor - 1) / scratch.f_frsize + 1,
+                "insufficient temporary disk space for generated RMS evaluation keys");
+        require(fchdir(scratch_fd) == 0 && close(scratch_fd) == 0 && setenv("TMPDIR", ".", 1) == 0,
+                "could not select pinned generated RMS scratch directory");
         ContinuationKeys keys(request, context, indices, 1);
         tag = keys.tag();
         std::vector<Ciphertext<DCRTPoly>> inputs;
@@ -2655,12 +2667,13 @@ extern "C" int pllm_openfhe_rms_stage_client(
 }
 
 extern "C" int pllm_openfhe_rms_stage_evaluator(
-    int plan_fd, uint8_t phase, uint8_t record, bool identity) noexcept {
+    int plan_fd, int scratch_fd, uint8_t phase, uint8_t record, bool identity) noexcept {
     try {
-        require(plan_fd >= 3 && phase < residual_phases, "invalid generated RMS evaluator configuration");
+        require(plan_fd >= 3 && scratch_fd >= 3 && plan_fd != scratch_fd && phase < residual_phases,
+                "invalid generated RMS evaluator configuration");
         const GeneratedRms selected{static_cast<RmsStage>(record), phase, identity};
         selected.index();
-        rms_stage_evaluator(plan_fd, selected);
+        rms_stage_evaluator(plan_fd, scratch_fd, selected);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

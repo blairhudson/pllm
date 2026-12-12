@@ -1605,6 +1605,36 @@ def test_ordinary_retirement_resets_episode_not_terminal(machine):
     assert m.scope.operation_deadline(30) == terminal
 
 
+def test_ckks_command_deadline_caps_retirement_and_vetoes_late_report(machine, monkeypatch):
+    from examples.benchmarks.openfhe_ckks_continuation import supervise_ckks_control
+
+    m = machine
+    m.now = 270
+    monkeypatch.setattr(resources, "ExecutionResourceScope", lambda policy: m.scope)
+    quote = {"launch_available_bytes": 8 << 30, "host_reserve_bytes": 1 << 30}
+
+    def measure(scope):
+        assert scope.command_deadline == 285
+        scope.launch(m.Popen, ["worker"])
+        return {"result": "private"}
+
+    def wait(process, *, timeout):
+        assert timeout == 15
+        return 0
+
+    def stage(report):
+        assert report["result"] == "private"
+        m.now = 285
+        return "private serialized report"
+
+    m.hooks["trusted_wait"] = wait
+    with pytest.raises(resources.ResourcePolicyViolation, match="shared terminal deadline expired"):
+        supervise_ckks_control(measure, quote, stage_report=stage, deadline=285)
+    assert m.scope.terminal_deadline == 285
+    assert m.scope._scopefull.launches.records["wait"].action_ack
+    assert not m.scope.finished
+
+
 def test_retirement_wait_and_drain_consume_same_episode(machine):
     m = machine
     m.scope.start()

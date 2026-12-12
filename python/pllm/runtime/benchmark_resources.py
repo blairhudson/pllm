@@ -251,7 +251,7 @@ class _ControlledEntry:
             clock = time.monotonic if scope is None else getattr(scope, "clock", time.monotonic)
             self.deadline = clock() + _POLICY_CLEANUP_SECONDS
             if scope is not None:
-                for name in ("terminal_deadline", "cleanup_deadline", "local_deadline"):
+                for name in ("command_deadline", "terminal_deadline", "cleanup_deadline", "local_deadline"):
                     value = getattr(scope, name, None)
                     if value is not None:
                         self.deadline = min(self.deadline, value)
@@ -821,6 +821,7 @@ class ExecutionResourceScope:
         self.latest = None
         self.last_observed = None
         self.peak_rss = 0
+        self.command_deadline = None
         self.cleanup_deadline = None
         self.terminal_deadline = None
         self.local_deadline = None
@@ -932,11 +933,11 @@ class ExecutionResourceScope:
 
     def operation_deadline(self, seconds=_POLICY_OBSERVATION_SECONDS):
         return min([self.clock() + seconds] + [v for v in
-            (self.cleanup_deadline, self.terminal_deadline, self.local_deadline) if v is not None])
+            (self.command_deadline, self.cleanup_deadline, self.terminal_deadline, self.local_deadline) if v is not None])
 
     def remaining(self, deadline):
         end = min([deadline] + [v for v in
-            (self.cleanup_deadline, self.terminal_deadline, self.local_deadline) if v is not None])
+            (self.command_deadline, self.cleanup_deadline, self.terminal_deadline, self.local_deadline) if v is not None])
         left = end - self.clock()
         if left <= 0:
             raise ResourcePolicyViolation("resource operation/shared terminal deadline expired")
@@ -982,11 +983,7 @@ class ExecutionResourceScope:
     def begin_terminal(self, error=None, *, _format=None):
         if error is not None:
             self._root_primary(error, "terminal")
-        candidate = self.clock() + _POLICY_CLEANUP_SECONDS
-        if self.local_deadline is not None:
-            candidate = min(candidate, self.local_deadline)
-        if self.cleanup_deadline is not None:
-            candidate = min(candidate, self.cleanup_deadline)
+        candidate = self.operation_deadline(_POLICY_CLEANUP_SECONDS)
         # Preserve the first absolute terminal budget even when diagnostic
         # construction or lock publication fails. Never restart it for abort.
         if self.terminal_deadline is None:
