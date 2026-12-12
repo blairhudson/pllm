@@ -153,6 +153,27 @@ def floor_scale(bounds, coefficient):
     return raw[0] // Q, raw[1] // Q
 
 
+def nearest_even(numerator, denominator):
+    quotient, remainder = divmod(numerator, denominator)
+    midpoint = 2 * remainder
+    return quotient + (midpoint > denominator or (midpoint == denominator and quotient % 2))
+
+
+def attention_scale(head_dim):
+    """Round sqrt and reciprocal separately to binary32, then quantize to Q12."""
+    if type(head_dim) is not int or not 1 <= head_dim <= 4096:
+        raise ValueError("invalid attention head dimension")
+    fraction_bits = 23
+    sqrt_exponent = (head_dim.bit_length() - 1) // 2
+    radicand = head_dim << (2 * (fraction_bits - sqrt_exponent))
+    root = isqrt(radicand)
+    # The midpoint squared has an odd numerator over four, so no ties.
+    root += 4 * radicand > (2 * root + 1) ** 2
+    reciprocal_exponent = -sqrt_exponent - (root != 1 << fraction_bits)
+    reciprocal = nearest_even(1 << (2 * fraction_bits - sqrt_exponent - reciprocal_exponent), root)
+    return nearest_even(reciprocal * Q, 1 << (fraction_bits - reciprocal_exponent))
+
+
 def clamp(lo, hi, radius):
     return interval(max(lo, -radius), min(hi, radius))
 
@@ -480,9 +501,7 @@ def lowered_nodes(plan, coefficients, rotary):
             scalar = tuple(word // Q for word in dot.raw)
         elif kind == "attention_scale":
             a, = operands
-            if attrs["head_dim"] != 2:
-                raise ValueError("unsupported generated attention scale")
-            coefficient = 2896  # Nearest-even Q12 to 1/sqrt(2).
+            coefficient = attention_scale(attrs["head_dim"])
             scalar, shape = floor_scale(a.scalar, coefficient), a.shape
             squared = rescaled(a.energy * coefficient ** 2, shape[-1])
             code = (11, inputs[0], coefficient, 0, 0)
@@ -527,7 +546,7 @@ def seal_nodes(nodes, source, semantic):
     return context, tuple(seals)
 
 
-def program_witness(plan=None, *, tensors=None, expected_source=None):
+def program_witness(plan=None, *, tensors=None, rotary=ROTARY, expected_source=None):
     if plan is None:
         plan = semantic_plan()
     semantic = sha256(canonical_stream(PLAN_SCHEMA, plan)).hexdigest()
@@ -536,12 +555,12 @@ def program_witness(plan=None, *, tensors=None, expected_source=None):
         # The tape census also uses this entry point with three trusted literal
         # variants. File-backed callers supply their independently pinned pair.
         if expected_source is None:
-            expected_source = source_digests(TENSORS, ROTARY)
+            expected_source = source_digests(TENSORS, rotary)
     if expected_source is None:
         raise ValueError("coefficient source pins required")
-    coefficients = Coefficients(tensors, ROTARY, expected_source)
+    coefficients = Coefficients(tensors, rotary, expected_source)
     source = coefficients.source
-    nodes = lowered_nodes(plan, coefficients, ROTARY)
+    nodes = lowered_nodes(plan, coefficients, rotary)
     context, seals = seal_nodes(nodes, source, semantic)
     ledger = sha256(context + b"".join(seals)).digest()
     return nodes, seals, ledger.hex(), program_digest(nodes, ledger, source, semantic)

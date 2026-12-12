@@ -468,6 +468,126 @@ fn mixed_ieee_tied_head_matches_independent_program_pins_at_matrix_cap() {
 }
 
 #[test]
+fn grouped_width64_attention_matches_independent_program_pin() {
+    use super::super::{program::Code, OnlineSchedule};
+    use pllm_types::Digest as PinnedDigest;
+
+    #[derive(serde::Deserialize)]
+    struct Pin {
+        ieee: String,
+        source: String,
+        semantic: String,
+        ordered_seals: String,
+        ledger: String,
+        program: String,
+    }
+
+    // Independent generated BF16 rows and signed F32 tables; see
+    // test_grouped_attention_program_pin.py for the replay and literal pins.
+    let pin: Pin = serde_json::from_str(include_str!(
+        "../../tests/fixtures/fss_decoder/grouped_attention_program_pins.json"
+    ))
+    .unwrap();
+    let mut config = config(true);
+    config["hidden_size"] = json!(896);
+    config["intermediate_size"] = json!(8);
+    config["num_attention_heads"] = json!(14);
+    config["num_key_value_heads"] = json!(2);
+    let mut builder = SourceBuilder::new_with_capacity(
+        &canonical_bytes(&config),
+        1,
+        2,
+        sdk::DENSE_ROPE_CHECKED_ENERGY_NUMERIC,
+        Capacity::Decoder,
+    )
+    .unwrap();
+    let admitted = builder.admitted().unwrap();
+    assert_eq!(admitted.plan.digest().as_str(), pin.semantic);
+    for (name, shape) in admitted.source_shapes.clone() {
+        if let &[height, width] = shape.as_slice() {
+            for row in 0..height {
+                let mut payload = vec![0; 2 * width];
+                let pivot = 2 * (row % width);
+                let weight = if row % 2 == 0 { 0x3d80u16 } else { 0xbd80 };
+                payload[pivot..pivot + 2].copy_from_slice(&weight.to_le_bytes());
+                builder
+                    .append(&name, WeightDtype::Bf16, row * width, &payload)
+                    .unwrap();
+            }
+        } else {
+            let payload: Vec<_> = (0..shape[0])
+                .flat_map(|i| {
+                    let word = if name.ends_with("norm.weight") {
+                        0x3f80u16
+                    } else if i % 2 == 0 {
+                        0x3b80
+                    } else {
+                        0xbb80
+                    };
+                    word.to_le_bytes()
+                })
+                .collect();
+            builder
+                .append(&name, WeightDtype::Bf16, 0, &payload)
+                .unwrap();
+        }
+    }
+    for (shift, operation) in ["layer.0.rope_k", "layer.0.rope_q"].into_iter().enumerate() {
+        let words = |pattern: [i32; 4], identity: f32| {
+            (0..64)
+                .flat_map(|_| identity.to_le_bytes())
+                .chain((0..64).flat_map(|i| {
+                    (pattern[(i % 32 + shift) % 4] as f32 / 8192.0).to_le_bytes()
+                }))
+                .collect::<Vec<_>>()
+        };
+        builder
+            .append_rotary(
+                operation,
+                0,
+                &words([6145, -3071, 1235, -2001], 1.0),
+                &words([-6657, 2049, 4095, -1251], 0.0),
+            )
+            .unwrap();
+    }
+    let hex = |digest| PinnedDigest::from_sha256(digest).as_str().to_owned();
+    let imported = builder.seal_source().unwrap();
+    assert_eq!(hex(imported.input_digest), pin.ieee);
+    let program = Program::construct_for_program_pin(
+        &imported.plan,
+        imported.source,
+        imported.outputs,
+        OnlineSchedule::TensorV1,
+    )
+    .unwrap();
+    let source = program.source_digest();
+    assert_eq!(hex(source), pin.source);
+    let ledger = program.energy.as_ref().unwrap();
+    let nodes = &program.nodes;
+    assert!(matches!(nodes[14].code, Code::Scores { group: 7, .. }));
+    assert!(matches!(nodes[15].code, Code::Scale { coefficient: 512, .. }));
+    assert!(matches!(nodes[18].code, Code::Values { group: 7, .. }));
+    let scores = ledger.dot(source, 14, &nodes[14]).unwrap().unwrap();
+    let values = ledger.dot(source, 18, &nodes[18]).unwrap().unwrap();
+    assert_eq!(
+        (scores.inner, values.inner, values.right),
+        (64, 2, 118_857_362)
+    );
+    assert_eq!(nodes[19].shape, [1, 2, 896]);
+    assert_eq!(
+        ledger.row(source, 19, &nodes[19]).unwrap(),
+        14 * ledger.row(source, 18, &nodes[18]).unwrap()
+    );
+    let mut seals = Sha256::new();
+    for seal in ledger.node_seals() {
+        seals.update(seal);
+    }
+    assert_eq!(hex(seals.finalize().into()), pin.ordered_seals);
+    assert_eq!(hex(ledger.digest()), pin.ledger);
+    assert_eq!(hex(program.digest()), pin.program);
+}
+
+#[test]
 fn partial_decoder_file_and_bad_ieee_retire_the_entire_import() {
     let mut builder = builder_with_capacity(true, Capacity::Decoder);
     let name = builder

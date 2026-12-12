@@ -199,6 +199,23 @@ def pinned_config_bytes(public_fixture):
     ).replace(b'"rms_norm_eps": 1e-6', b'"rms_norm_eps": 1e-06')
 
 
+def tensor_shapes(plan, phase, vocabulary):
+    inventory = {}
+    shapes = {}
+    for op in plan[phase]["operations"]:
+        kind, attrs, shape = op["operator"], op["attributes"], op["output_shape"]
+        if kind == "token_lookup":
+            inventory[attrs["weight"]] = [vocabulary, shape[-1]]
+        elif kind == "rms_norm":
+            inventory[attrs["weight"]] = [shape[-1]]
+        elif kind in ("linear", "output_head"):
+            inventory[attrs["weight"]] = [shape[-1], shapes[op["inputs"][0]][-1]]
+            if attrs.get("bias"):
+                inventory[attrs["bias"]] = [shape[-1]]
+        shapes[op["id"]] = shape
+    return inventory
+
+
 def pinned_semantic_plan(config_bytes, storage_bytes):
     """Derive from publisher config and retained authenticated storage metadata."""
     if sha256(config_bytes).hexdigest() != PINNED_CONFIG_BYTES_SHA256:
@@ -212,19 +229,7 @@ def pinned_semantic_plan(config_bytes, storage_bytes):
     plan = _plan(config)
     attested = json.loads(storage_bytes)
     for phase in ("prefill", "decode"):
-        inventory = {}
-        shapes = {}
-        for op in plan[phase]["operations"]:
-            kind, attrs, shape = op["operator"], op["attributes"], op["output_shape"]
-            if kind == "token_lookup":
-                inventory[attrs["weight"]] = [config["vocab_size"], shape[-1]]
-            elif kind == "rms_norm":
-                inventory[attrs["weight"]] = [shape[-1]]
-            elif kind in ("linear", "output_head"):
-                inventory[attrs["weight"]] = [shape[-1], shapes[op["inputs"][0]][-1]]
-                if attrs.get("bias"):
-                    inventory[attrs["bias"]] = [shape[-1]]
-            shapes[op["id"]] = shape
+        inventory = tensor_shapes(plan, phase, config["vocab_size"])
         if [[name, dims, "BF16"] for name, dims in sorted(inventory.items())] != attested:
             raise ValueError("semantic tensor inventory differs from attestation")
     return plan

@@ -220,9 +220,22 @@ cargo test --locked --offline -j 1 -p pllm-compiler --lib \
   fss_decoder::import::tests::mixed_ieee_tied_head_matches_independent_program_pins_at_matrix_cap -- --exact
 ```
 
-Before any live command, qualify full-width GQA and head-width-64 scale/rotary
-with pinned inputs, exercise remaining numeric fallback cases, and integrate
-retained descriptors under the full-width read budget above.
+A separate generated fixture covers 14 query heads, 2 KV heads, and width
+64 in both phases. Its binary32 scale quantizes to Q12 `512`; score and
+gathered V dots contract width 64 and the two physical positions,
+respectively, and concatenation multiplies the per-head energy by 14.
+Distinct signed split-half tables exercise nearest-even source quantization
+and flooring each rotary product separately. The ordinary Rust construction
+differential is defined and unrun:
+
+```sh
+cargo test --locked --offline -j 1 -p pllm-compiler --lib \
+  fss_decoder::import::tests::grouped_width64_attention_matches_independent_program_pin -- --exact
+```
+
+Before any live command, check Rust parity on the generated geometry, exercise
+remaining numeric fallback cases, and integrate retained full-width
+descriptors under the read budget above.
 
 Then reuse `qualification_frames.py::WeightSpool` and the verified reader
 handoff in `supervised_quote.py`: wait for the reader, recheck the source lock,
