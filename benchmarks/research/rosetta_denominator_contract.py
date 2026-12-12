@@ -29,10 +29,13 @@ INPUT_PHASE_ERROR = INPUT_PHASE_SCALE // 64
 SEGMENT_STARTS = tuple(Q20 << segment for segment in range(4))
 RECIPROCAL_END = 16 * Q20
 ROTATION_MODULUS = 4096
+SIGN_SWITCH = 1 << 47
 LOCAL_SWITCH = 1 << 35
 SELECTOR_DIMENSION = 1024
 # Synthetic odd 53-bit modulus, not an adopted prime or parameter.
 SELECTOR_Q = (1 << 53) - 131071
+# Installed opaque rotation ring (rotation.rs uses main.rs's modulus).
+INSTALLED_ROTATION_Q = 18_014_398_509_404_161
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,17 @@ class TapBinding:
     context: str
     key: str
     request: str
+
+
+@dataclass(frozen=True)
+class BoundSelectorInput:
+    """Public fixture envelope; equality here is not ciphertext authentication."""
+
+    binding: TapBinding
+    epoch: int
+    predecessor: str
+    encoded: int
+    phase_error: int
 
 
 @dataclass(frozen=True)
@@ -212,6 +226,7 @@ def check_comparison_switch():
     switch_cases = (
         (-1, q - 131072, (-16, 0, 16), (-1056, -1024, -992)),
         (0, 0, (1008, 1024, 1040), (992, 1024, 1056)),
+        (1, 131072, (2032, 2048, 2064), (3040, 3072, 3104)),
     )
     margin = INPUT_PHASE_SCALE - 2 * INPUT_PHASE_ERROR
     assert margin == 63488
@@ -231,7 +246,7 @@ def check_comparison_switch():
             ) < Fraction(q, 2)
         for offset, body, expected46, expected47 in switch_cases:
             nominal = comparison_phase(INPUT_PHASE_SCALE * (threshold + offset), threshold)
-            assert nominal == (-65536 if offset == -1 else 65536)
+            assert nominal == (2 * offset + 1) * INPUT_PHASE_SCALE
             for error, word46, word47 in zip(
                 perturbations, expected46, expected47, strict=True
             ):
@@ -247,15 +262,15 @@ def check_comparison_switch():
                 assert true_phase == comparison_phase(input_phase, threshold) == nominal + error
                 assert abs(true_phase) >= margin
                 phase46 = switched_phase(perturbed_body, masks, secret, q, 1 << 46)
-                phase47 = switched_phase(perturbed_body, masks, secret, q, 1 << 47)
+                phase47 = switched_phase(perturbed_body, masks, secret, q, SIGN_SWITCH)
                 assert (phase46, phase47) == (word46, word47)
                 assert abs(Fraction(phase46 * q, 1 << 46) - true_phase) <= bound46
                 assert abs(Fraction(phase47 * q, 1 << 47) - true_phase) <= bound47
-                assert (phase46 >= 0) == (offset == 0 or error >= 0)
-                assert (phase47 >= 0) == (offset == 0)
-    print(f"Q20 threshold D at all three K: nominal ±65536, perturbed margin {margin}.")
+                assert (phase46 >= 0) == (offset >= 0 or error >= 0)
+                assert (phase47 >= 0) == (offset >= 0)
+    print(f"Q20 threshold D at all three K: nominal ±65536 at K−1/K, perturbed margin {margin}.")
     print(f"  Synthetic q={q}, 1024 plus masks of 64, all-ones binary key.")
-    print(f"  RNE switched K−1/K (b=q−131072/0) at D perturbations {perturbations}:")
+    print(f"  RNE switched K−1/K/K+1 at D perturbations {perturbations}:")
     for offset, _, phases46, phases47 in switch_cases:
         print(f"  X=K{offset:+}: 46-bit {phases46}; 47-bit {phases47}.")
     for bits, bound in ((46, bound46), (47, bound47)):
@@ -276,6 +291,61 @@ def reciprocal_indices(encoded):
     return segment, round(local_index_cell(encoded - SEGMENT_STARTS[segment], step))
 
 
+def bound_selector_indices(expected, supplied):
+    """Check the frozen public fixture, then evaluate its exact grid oracle."""
+    if (
+        supplied.binding != expected.binding
+        or supplied.epoch != expected.epoch
+        or supplied.predecessor != expected.predecessor
+    ):
+        raise ValueError("wrong selector binding")
+    if type(supplied.encoded) is not int:
+        raise ValueError("outside reciprocal Q20 grid")
+    if (
+        type(supplied.phase_error) is not int
+        or abs(supplied.phase_error) > INPUT_PHASE_ERROR
+        or (supplied.encoded, supplied.phase_error) != (expected.encoded, expected.phase_error)
+    ):
+        raise ValueError("wrong selector fixture phase")
+    return reciprocal_indices(supplied.encoded)
+
+
+def check_bound_selector():
+    binding = TapBinding("generated", "odd-ring-reciprocal", 0, 1, "Q1/scale36", "s_S", "request")
+    fixture = BoundSelectorInput(binding, 1, "entry-trace", Q20, 0)
+    for segment, threshold in enumerate(SEGMENT_STARTS[1:], 1):
+        for offset, indices in ((-1, (segment - 1, 2047)), (0, (segment, 0)), (1, (segment, 0))):
+            for error in (-INPUT_PHASE_ERROR, 0, INPUT_PHASE_ERROR):
+                case = replace(fixture, encoded=threshold + offset, phase_error=error)
+                assert bound_selector_indices(case, case) == indices
+
+    for field in ("source", "graph", "lane", "level", "context", "key", "request"):
+        wrong = replace(binding, **{field: 7 if field in ("lane", "level") else "wrong"})
+        refuses("wrong selector binding", bound_selector_indices, fixture, replace(fixture, binding=wrong))
+    for wrong in (replace(fixture, epoch=2), replace(fixture, predecessor="wrong")):
+        refuses("wrong selector binding", bound_selector_indices, fixture, wrong)
+    for wrong in (replace(fixture, phase_error=1025), replace(fixture, encoded=fixture.encoded + 1)):
+        refuses("wrong selector fixture phase", bound_selector_indices, fixture, wrong)
+
+    # Two possible exact off-grid inputs, one observation, opposite true cells.
+    # Bound is in X units (1024 original phase units), not Q25 codes.
+    step = ROTATION_MODULUS
+    for cut in (*SEGMENT_STARTS[1:], SEGMENT_STARTS[3] + step):
+        left, right = reciprocal_indices(cut - 1), reciprocal_indices(cut)
+        assert left != right
+        for exact, expected in ((cut - Fraction(1, 128), left), (cut + Fraction(1, 128), right)):
+            assert abs(exact - cut) * INPUT_PHASE_SCALE <= INPUT_PHASE_ERROR
+            segment = sum(exact >= k for k in SEGMENT_STARTS[1:])
+            index = floor((exact - SEGMENT_STARTS[segment]) / (1 << (9 + segment)))
+            assert (segment, index) == expected
+            off_grid = replace(fixture, encoded=exact)
+            refuses("outside reciprocal Q20 grid", bound_selector_indices, off_grid, off_grid)
+    invalid_end = replace(fixture, encoded=RECIPROCAL_END)
+    refuses("outside reciprocal Q20 grid", bound_selector_indices, invalid_end, invalid_end)
+    print("  Bound selector: all K−1/K/K+1 at X error −1024/0/+1024; metadata substitutions, "
+          "ambiguous off-grid inputs and tau_end refuse.")
+
+
 def check_local_switch(step, grid_error, switch_bound):
     q = SELECTOR_Q
     # All active masks sit just below an RNE half-cell of the 35-bit modulus.
@@ -284,9 +354,15 @@ def check_local_switch(step, grid_error, switch_bound):
     secret = (1,) * SELECTOR_DIMENSION
     source_encoding_bound = Fraction(ROTATION_MODULUS, 2 * q)
     assert grid_error + switch_bound + source_encoding_bound < Fraction(1, 2 * step)
-    for offset in (0, step - 1, step, step + 1, 2048 * step - 1):
+    neighbors = tuple(
+        boundary * step + delta
+        for boundary in (1, 1024, 2047)
+        for delta in (-1, 0, 1)
+    )
+    offsets = (0, *neighbors, 2048 * step - 1)
+    for offset in offsets:
         expected, _ = divmod(offset, step)
-        for error in (-grid_error, grid_error):
+        for error in (-grid_error, 0, grid_error):
             requested_cell = local_index_cell(offset, step) + error
             source_phase = round(requested_cell * Fraction(q, ROTATION_MODULUS))
             source_cell = Fraction(source_phase * ROTATION_MODULUS, q)
@@ -355,11 +431,101 @@ def check_tfhepp_selector():
         print(f"  TFHEpp {route} witness: floor/RHU J={naive} (−c2047), phase RNE J={expected} (c0).")
 
 
+def rotation_words(body, masks, modulus):
+    """Componentwise RNE4096, using integer remainders rather than Fraction."""
+    words = []
+    for word in (body, *masks):
+        cell, rem = divmod(ROTATION_MODULUS * word, modulus)
+        cell += 2 * rem > modulus or (2 * rem == modulus and cell % 2 == 1)
+        words.append(cell % ROTATION_MODULUS)
+    return tuple(words)
+
+
+def rotation_constant(words, secret, coefficients, modulus):
+    """Clear operation semantics: odd-ring body shift and signed row updates.
+
+    For a binary key the negative-shift branch's phase delta is either the
+    retained accumulator or zero. Both rows and ciphertext components would
+    still be needed in the native operation; this oracle models plaintext only.
+    """
+    degree = len(coefficients)
+
+    def rotated(poly, shift):
+        out = [0] * degree
+        for source, value in enumerate(poly):
+            sign, target = divmod((source + shift) % (2 * degree), degree)
+            out[target] = (-value if sign else value) % modulus
+        return out
+
+    body, *masks = words
+    acc = rotated(coefficients, -body)
+    for shift, bit in zip(masks, secret, strict=True):
+        delta = [bit * value for value in acc]
+        acc = [
+            (old + moved - product) % modulus
+            for old, moved, product in zip(acc, rotated(delta, -shift), delta, strict=True)
+        ]
+    return acc[0]
+
+
+def check_installed_rotation_obstructions():
+    rotations = ROTATION_MODULUS
+    coefficients = [17] + [0] * (rotations // 2 - 2) + [29]
+    secret = (1, 1)  # the remaining coordinates have zero shifts
+    for q in (SELECTOR_Q, INSTALLED_ROTATION_Q):
+        # Nonzero fixed masks with zero dot modulo q. Hold row material and
+        # accumulator fixed, so identical public shifts give the same update.
+        masks = (q // 3, q - q // 3)
+        assert sum(masks) % q == 0
+        inputs = tuple(comparison_phase((2 * Q20 + offset) * INPUT_PHASE_SCALE, 2 * Q20)
+                       for offset in (-1, 0))
+        assert inputs == (-65536, 65536)
+        assert tuple(int(phase >= 0) for phase in inputs) == (0, 1)
+        shifts = tuple(rotation_words(phase % q, masks, q) for phase in inputs)
+        assert shifts[0] == shifts[1] and shifts[0][0] == 0
+        assert rotation_constant(shifts[0], secret, coefficients, q) == 17
+        assert rotation_constant(shifts[1], secret, coefficients, q) == 17
+
+        # One-third cell masks: compare the immediate segment and biased
+        # interval routes to one RNE of the exact recombined phase.
+        mask = q // (3 * rotations)
+        cell = local_index_cell(rotations // 2, rotations)
+        for phase in (0, round(cell * Fraction(q, rotations))):
+            body = q - 2 * mask + phase
+            exact = round(Fraction(rotations * ((body + 2 * mask) % q), q)) % rotations
+            separate = rotation_words(body, (mask, mask), q)
+            assert separate == (4095, 0, 0) and exact == 0
+            assert rotation_constant(separate, secret, coefficients, q) == (-29) % q
+            assert rotation_constant((exact,), (), coefficients, q) == 17
+    print("  Separate RNE4096 loses ±65536 sign at fixed zero dot; both index routes give "
+          "4095 (−c2047), exact 0 (c0), under the signed rotation updates.")
+
+
+def check_selector_work():
+    segments = len(SEGMENT_STARTS)
+    rotations = 1 + segments + 1  # index selection, local lookups, final gather
+    affine_products = 1 + segments  # index polynomial and affine accumulators
+    degree = ROTATION_MODULUS // 2
+    trace_switches = (1 + segments + 1) * (degree.bit_length() - 1)
+    lwe_switches = 2  # entry companion X and extracted index I
+    raw_br_bytes = SELECTOR_DIMENSION * 4 * 2 * degree * 8
+    assert (rotations, affine_products, trace_switches, lwe_switches) == (6, 5, 66, 2)
+    assert raw_br_bytes == 128 << 20
+    print(f"  Outlined route: {rotations} BR, {affine_products} products, {affine_products} rescales, "
+          f"{trace_switches} trace KS including entry, {lwe_switches} LWE KS.")
+    print(f"  Example four-row BR key: {raw_br_bytes >> 20} MiB raw, excluding prepared backing.")
+    print("  Encrypted feasibility: BLOCKED. Compatible carries, both index corrections, odd-ring "
+          "controls, recovery, key/noise schedules and complete owner costs are missing.")
+    print("  Fit unproved: 32 PBS/HomComp, 256 vector failure events/round trip and 8 GiB aggregate.")
+
+
 def check_selector_precision():
+    check_bound_selector()
     check_comparison_switch()
     print("Corrected local floor (RNE), against integer divmod:")
     check_local_floor()
     check_tfhepp_selector()
+    check_installed_rotation_obstructions()
     # Each width-preserving 3→2 compressor reduces word count by one.
     # Count allocated full-adder cells, including the top bit before pruning.
     full_adders = (SELECTOR_DIMENSION + 1 - 2) * 47
@@ -372,6 +538,7 @@ def check_selector_precision():
     print("  Client alone owns HE secrets; encrypted sum/sign, β-bit outputs and CMUX bits")
     print("  for both odd-ring components need client-generated evaluation keys and")
     print("  noise, key-cycle, circuit privacy and cost qualification.")
+    check_selector_work()
 
 
 def refuses(reason, operation, *args):

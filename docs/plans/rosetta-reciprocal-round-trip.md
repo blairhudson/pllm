@@ -211,6 +211,38 @@ cost qualification. The 190-code ingress guard gives no selector margin,
 and these grid bounds do not resolve approximate CKKS inputs straddling a
 threshold.
 
+**Installed rotation obstruction.** Even if the caller uses RNE for both
+body and masks, take two fixed complementary masks with binary secret bits
+one: their dot is zero modulo q. The `K−1` and `K` comparison bodies encode
+−65,536 and +65,536; both body shifts become zero modulo 4096 and the mask
+shifts are identical. Once only shifts reach the rotation, there is no
+remaining phase information to distinguish those signs. The two one-third-cell
+masks above also give `4095` against whole-phase `0` on both index routes
+under separate RNE. The generated test compares exact recombined-phase RNE
+with integer-remainder component RNE and the negacyclic `C + (Y^shift−1)D`
+update in [`rotation.rs`](../../benchmarks/native/rosetta_cggi_step/src/rotation.rs).
+Distinct sentinels verify `−c2047` versus `c0`. These are deterministic
+arithmetic counterexamples; they give no reachability or frequency bound.
+
+**Bound-selector feasibility gate.**
+
+Each interface below is required. Missing compatibility, provenance, schedule,
+key/error bound, or complete cost rejects before encrypted evaluation. A
+working public oracle cannot satisfy an encrypted interface.
+
+| Interface | Required binding and semantics |
+| --- | --- |
+| `BoundSelectorInput` | Authenticate immutable source, graph, context and exact parameters, active lane, scale/level, source/destination keys, request, epoch and predecessor/ordered rows. StC from H level4/scale36, rank32 downswitch and entry trace to rank-one S at Q1/scale36; keep that parent for the affine accumulators. Companion restrict/extract/KS goes to L at q0. Require a producer proof of the exact Q20 grid and half-open range plus a uniform `abs(e_X)≤1024` bound in **original phase units**. Public fixtures check bindings by equality only. Approximate off-grid intervals can contain two possible inputs on opposite sides of K or a local boundary; reject without the required producer proof. No rounding onto the grid or hidden exclusion zone. |
+| `WholePhaseSign` | For each of three thresholds, preserve a whole signed 47-bit modular phase (or prove equivalent exact behavior) through encrypted carry/sum before sign. Produce LWE under L with phase `beta*bit` plus bounded noise. Sum the encrypted bits to form S; prove its output-cell budget separately. The 47-bit clear bound leaves more than 30,688 original phase units beyond the component-switch charge; it does not price or qualify encrypted sign. |
+| `Quant4096` | Produce encrypted canonical rotation controls for S and I. For I, rotate the encrypted biased affine index by S, extract without trace and switch 2048→1024. Require the exact grid floor via whole-phase RNE (35-bit conditional route above), with all affine, rotation, extraction, switching and control errors inside the strict cell margin. S requires the separate `<1/4` cell budget from §5. Both require correction/encoding proofs and keys. |
+| `EncryptedRotation` | Apply `Y^(-J)` to both components of the actual encrypted accumulator at degree2048 and odd q0 under S. Bind controls to the same request/epoch and accumulator edge. Price either a phase-faithful direct LWE blind rotation with compatible coordinate rows, or an encrypted index-bit→odd-ring CMUX attachment with compatible bit material. Native CGGI consumes public shifts and coordinate rows at its fixed 54-bit odd modulus (the dense Q25 route uses dimension1305); it does not compute carries or produce encrypted index bits. `torus_cmux` consumes already aligned words and wraps modulo `2^64`; its ciphertexts and rows do not supply odd-q0 rotation. |
+
+The client decrypts only the final CKKS ciphertext; the evaluator gets no
+clear selector bits, intermediate phases, accumulator plaintexts or secret
+keys. Exact cell identity is checked independently of the final `2^-18`
+reciprocal absolute error limit. Neither gives credit toward the independent
+190-code Q25 ingress guard. The encrypted route remains unavailable.
+
 For each segment construct, online and still encrypted,
 
 ```text
@@ -351,6 +383,21 @@ modulus rounding, StC and complete recovery including the additional restoration
 product. Count internal HomComp PBS/BR/KS/traces separately; do not bill recovery
 as ModRaise alone, or equate a round trip with one generic public-LUT PBS.
 
+For this outlined route: six BR (one index selection, four local lookups,
+one gather selection), five affine products **and** five rescales, six
+normalized traces × eleven key switches = **66 trace KS** including entry,
+and **two LWE KS** (X and I), before internal or additional conversion work.
+One example four-row binary BR key is
+`1024 coordinates × 4 rows × 2 components × 2048 coefficients × 8 bytes =
+128 MiB` raw. This is example geometry; it gives no gadget qualification,
+owner-peak bound or required number of independent BR keys. Prepared backing,
+coexistence and additional key families are unpriced. Encrypted carries,
+correction/encoding for both selectors, and recovery (including the extra
+restoration product/rescale) remain unknown. The complete ≤32 PBS **per
+HomComp**, ≤256 vector failure events **per round trip** at ≤`2^-93` each,
+and §5 complete owner/resource ceilings (including ≤8 GiB aggregate) have
+no demonstrated fit.
+
 Reuse `PublicHybridRoundTrip(entry,evaluate,recover)` only after all three costs
 are known. Bind it to `PublicCiphertextCapability`/shared SSA, physical states,
 immutable parents and owner lifetimes. The validator checks consistency, **not**
@@ -405,3 +452,39 @@ status substitution, public LUT, client refresh or threshold weakening.
 Even a successful R-Q2 would not qualify source-evaluated constants, universal
 range/security, automatic joint scheme/level placement, multi-head sharing,
 private KV/output/feedback, full-model quality or complete ROSETTA performance.
+
+### Smallest future native selector canary (before wider R-Q2)
+
+Before requesting execution, attach an exact reviewed prime/gadget/level/key
+manifest and named native primitives for whole-phase sign, quantization and
+odd-ring encrypted rotation. Attach the complete priced schedule through
+recovery and its per-edge key, mask distribution, circuit privacy, error/tail
+and owner bounds under §5. Freeze fixture/source identity, exact command and
+fault list; obtain separate authorization. Missing an attachment blocks the
+request for an encrypted test.
+
+* Use one fresh client-owned key epoch and one thread. Provision evaluation
+  material for H→S, extraction/KS `vec(S)2048→L1024`, HomComp and both
+  quantizers, odd-q0 rotation under S, trace at Q1/q0, and `S→H→E→H`
+  recovery. Only logical lane0 is active. Bind source/graph/context, exact
+  level and scale (entry `4/36→1/36`, q0 affine output `0/44`, return
+  `0/44→17→13→5→4/36`), keys, request, predecessor and row order.
+* First use four fresh requests: the fixed zero-dot comparison pair and the
+  two one-third-mask cases (segment and local index). Use real encrypted
+  odd-ring accumulators with distinct signed cells. Return only final CKKS
+  sentinel ciphertexts that distinguish the expected cell from the wrong
+  cell within the final decoding error budget. No intermediate decryptions or
+  public selector injection. Crafted fixtures exercise the boundary; they
+  give no reachability claim about natural CKKS inputs.
+* For separate affine coverage under the existing cap, use all three
+  `K−1/K/K+1` triples at each original phase perturbation `−1024/0/+1024`
+  (27 fresh requests), the widest segment's last interior local boundary and
+  its two neighbors, and the two valid endpoints (32 total). Check exact cell
+  identity against an independent oracle and final lane0 absolute error
+  `≤2^-18` against `1/x`, plus all padding within that bound. Numeric agreement
+  alone cannot show which cell was selected. No warmups or retry credit.
+* Reject `tau_end`, missing grid/range proof or an ambiguous off-grid fixture,
+  wrong key/epoch, level/scale, lane/layout, row, predecessor or request
+  substitution and replay. Faults must yield no returned ciphertext, retire
+  admitted one-use state and leave retained input unchanged. Stop on any
+  missing ledger entry, wrong cell, fault bypass or error-budget miss.
