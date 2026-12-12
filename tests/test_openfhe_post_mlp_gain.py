@@ -147,12 +147,14 @@ def test_higher_gain_refuses_unpinned_plan(monkeypatch):
         gain.higher_gain_comparison()
 
 
-def test_mixed_generated_packed_replay_checks_all_rows_and_slots():
-    report = gain.mixed_comparison()
+@pytest.mark.parametrize("reduction_gain", [16, 64])
+def test_mixed_generated_packed_replay_checks_all_rows_and_slots(reduction_gain):
+    report = gain.mixed_comparison(reduction_gain)
+    doublings = reduction_gain.bit_length() - 1
     assert report["fixture_sha256"] != gain.FIXTURE_SHA256
     assert report["full_plan_sha256"] != gain.ARMS["pre"][3]
     assert report["silu_mlp_suffix_sha256"] == gain.SUFFIX_SHA256
-    assert (report["reduction_gain"], report["inverse_rms_degree"]) == (16, 35)
+    assert (report["reduction_gain"], report["inverse_rms_degree"]) == (reduction_gain, 35)
     assert report["tower_path"] == [20, 10, 9, 4, 3, 2]
     assert report["rotation_keys"] == (32, 64, 256, 512, 2048)
     assert report["relinearization_keys"] == 1
@@ -180,8 +182,8 @@ def test_mixed_generated_packed_replay_checks_all_rows_and_slots():
         assert max(phase["gate_max_abs_error_per_row"]) < 4e-8
         assert phase["max_abs_error_active_by_terminal"][1] == phase["mlp_max_abs_error_all_slots"]
         assert phase["mlp_max_abs_error_all_slots"] < 1.5e-7
-        assert phase["reduction_prefix_operations"] == 25
-        assert (phase["rms_schedule"]["operations"], phase["rms_schedule"]["live_towers"]) == (118, 193)
+        assert phase["reduction_prefix_operations"] == 21 + doublings
+        assert (phase["rms_schedule"]["operations"], phase["rms_schedule"]["live_towers"]) == (114 + doublings, 193)
         packed = control._pack(rows).reshape(control.WIDTH, control.STRIDE)
         np.testing.assert_array_equal(packed[:, :count], rows.T)
         assert not packed[:, count:].any()
@@ -209,8 +211,9 @@ def test_mixed_generated_packed_replay_checks_all_rows_and_slots():
 
 
 @pytest.mark.parametrize("widen_first_decode", [False, True], ids=["4-1-1", "decode-uses-four-lanes"])
-def test_mixed_packed_mlp_masks_match_serialized_diagonals(monkeypatch, widen_first_decode):
-    baseline = gain.mixed_comparison()
+@pytest.mark.parametrize("reduction_gain", [16, 64])
+def test_mixed_packed_mlp_masks_match_serialized_diagonals(monkeypatch, widen_first_decode, reduction_gain):
+    baseline = gain.mixed_comparison(reduction_gain)
     _, plan, _, _ = control.fixture()
     _, offset = gain._records(plan, 0, 114)
     _, offset = gain._records(plan, offset, 114)
@@ -260,7 +263,7 @@ def test_mixed_packed_mlp_masks_match_serialized_diagonals(monkeypatch, widen_fi
         assert next(expected, None) is None, "missing dense multiply_plain call"
 
     monkeypatch.setattr(gain, "_dense_tiles", inspect_tiles)
-    observed = gain.mixed_comparison()
+    observed = gain.mixed_comparison(reduction_gain)
     assert next(calls, None) is None
     assert checked == {
         (phase, name): np.count_nonzero(tile.any(axis=1))
@@ -393,24 +396,96 @@ def test_mixed_generated_decode_refuses_prefill_mask():
         gain._replay_rms(decode, records, 16, active_rows=1)
 
 
+def test_mixed_pre64_pins_and_preserves_fixture_oracle_and_suffix():
+    data16, plan16, expected16, _, clear16 = gain._mixed_live_fixture()
+    data, plan, expected, schedule, clear = gain._mixed_live_fixture(64)
+    assert data == data16
+    np.testing.assert_array_equal(expected, expected16)
+    assert blake2b(plan16, digest_size=32).hexdigest() == (
+        "037e7e516afc49652b5086494c5cb508bf15b6848cb5e73d129367b83d488421"
+    )
+    assert len(plan) == 3_639_916
+    assert sha256(plan).hexdigest() == "beab5f31a0640a120f2379e240d43338809fcf6afdbdd69fa211a441aa79ac50"
+    assert blake2b(plan, digest_size=32).hexdigest() == (
+        "b155f8120087d43be20867001e429866933d85a6482286f0c1a6636b74847e7d"
+    )
+    offset16 = offset = 0
+    for phase in range(3):
+        previous = offset
+        _, offset = gain._records(plan, offset, 120)
+        _, offset16 = gain._records(plan16, offset16, 118)
+        if phase:
+            assert sha256(plan[previous:offset]).hexdigest() == (
+                "9c06fc44815520120622fa2b7c62da25d376ce427f57540b589d8dec49adc500"
+            )
+        assert clear["phases"][phase]["scaled_energy_exact_per_row"] == (
+            clear16["phases"][phase]["scaled_energy_exact_per_row"]
+        )
+    assert plan[offset:] == plan16[offset16:]
+    quote = gain._resource_quote(data, plan, schedule, expected, private_reply=True)
+    assert quote["evaluation_live_towers_per_phase"] == [193, 193, 193]
+    assert quote["prior_reply_ciphertext_towers"] == 0
+    assert (clear["rms_live_tower_cap"], clear["held_reply_live_tower_cap"]) == (195, 207)
+    assert (quote["payload_allowance_bytes"], quote["estimated_peak_bytes"], quote["launch_available_bytes"]) == (
+        16_951_728, 5_362_394_200, 9_219_061_234,
+    )
+
+
+@pytest.mark.parametrize(("arm_args", "reduction_gain"), [([], 16), (["--arm", "mixed-pre64"], 64)])
+def test_mixed_clear_cli_selects_gain(monkeypatch, capsys, arm_args, reduction_gain):
+    monkeypatch.setattr(sys, "argv", ["gain", "--mixed-clear", *arm_args])
+    gain.main()
+    out, err = capsys.readouterr()
+    report = json.loads(out)
+    assert not err
+    assert (report["reduction_gain"], report["checked_terminal_slots"]) == (reduction_gain, 24_576)
+
+
+@pytest.mark.parametrize("fault", ["phase", "affine", "epsilon"])
+def test_mixed_pre64_rejects_substituted_phase_and_coefficients(monkeypatch, fault):
+    build = gain._build
+    _, plan, _, _, _ = gain._mixed_live_fixture(64)
+    _, offset = gain._records(plan, 0, 120)
+    prefill = plan[:offset]
+
+    def substitute(records, insert_after, reduction_gain):
+        encoded, prefix, peaks, quote, kept = build(records, insert_after, reduction_gain)
+        if sha256(encoded).hexdigest() == gain._MIXED_PRE64_DECODE_SHA256:
+            if fault == "phase":
+                encoded = prefill
+            else:
+                parsed, _ = gain._records(encoded, 0, 120)
+                affine = gain.AFFINE_RECORD - 1 + 6
+                index = affine + (fault == "epsilon")
+                encoded = _flip_byte(encoded, 2 + sum(map(len, parsed[:index])) + 6)
+        return encoded, prefix, peaks, quote, kept
+
+    monkeypatch.setattr(gain, "_build", substitute)
+    with pytest.raises(ValueError, match="mixed phase RMS digest drift"):
+        gain.mixed_comparison(64)
+
+
+@pytest.mark.parametrize("arm,reduction_gain", [("mixed-pre", 16), ("mixed-pre64", 64)])
 @pytest.mark.parametrize("fault", [
     None, "late-child", "short-decode", "padding", "retirement", "final-sample", "padding-and-final-sample",
 ])
-def test_mixed_private_reply_publication(monkeypatch, tmp_path, capsys, fault):
-    data, plan, expected, schedule, clear = gain._mixed_live_fixture()
-    assert len(data) == 98_304 and len(plan) == 3_639_880
+def test_mixed_private_reply_publication(monkeypatch, tmp_path, capsys, fault, arm, reduction_gain):
+    data, plan, expected, schedule, clear = gain._mixed_live_fixture(reduction_gain)
+    assert len(data) == 98_304 and len(plan) == (3_639_916 if reduction_gain == 64 else 3_639_880)
     assert blake2b(data, digest_size=32).hexdigest() == (
         "36bf3ccbe0c73238d9cadf7e69816306dd8904bc669614a910df7fcfdfadd350"
     )
-    assert blake2b(plan, digest_size=32).hexdigest() == (
-        "037e7e516afc49652b5086494c5cb508bf15b6848cb5e73d129367b83d488421"
-    )
-    monkeypatch.setattr(gain, "_mixed_live_fixture", lambda: (data, plan, expected, schedule, clear))
+
+    def select_fixture(selected_gain):
+        assert selected_gain == reduction_gain
+        return data, plan, expected, schedule, clear
+
+    monkeypatch.setattr(gain, "_mixed_live_fixture", select_fixture)
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(26))
     monkeypatch.setattr(gain.os, "fstatvfs", lambda _: SimpleNamespace(f_frsize=4096, f_bavail=1 << 20))
     probe = tmp_path / "probe"
     probe.touch()
-    monkeypatch.setattr(sys, "argv", ["gain", "--openfhe-probe", str(probe), "--arm", "mixed-pre"])
+    monkeypatch.setattr(sys, "argv", ["gain", "--openfhe-probe", str(probe), "--arm", arm])
     scratch = []
     actual = expected.copy()
     # The native oracle tolerates CKKS noise in unused rows.
@@ -418,7 +493,7 @@ def test_mixed_private_reply_publication(monkeypatch, tmp_path, capsys, fault):
 
     def run_roles(binary, fixture, **options):
         assert binary == probe and fixture == data and options["packed_plan"] == plan
-        assert options["composed_gain_42"] == "mixed-pre" and options["continuation_evaluator_threads"] == 1
+        assert options["composed_gain_42"] == arm and options["continuation_evaluator_threads"] == 1
         scratch.append(options["rms_scratch_fd"])
         if fault == "late-child":
             raise RuntimeError("late child exit failure")
@@ -466,7 +541,7 @@ def test_mixed_private_reply_publication(monkeypatch, tmp_path, capsys, fault):
         assert quote["final_reply_spool_bytes"] == quote["client_raw_reply_allowance_bytes"] == (72 << 20) + 48
         assert quote["key_spool_bytes"] == (6 * 296) << 20
         assert quote["key_spool_records"] == 6
-        assert quote["estimated_peak_bytes"] == 5_362_394_020
+        assert quote["estimated_peak_bytes"] == (5_362_394_200 if reduction_gain == 64 else 5_362_394_020)
         assert quote["minimum_scratch_disk_bytes"] == 3 << 30
         assert quote["reply_commit_bytes"] == 55
     assert len(scratch) == 1
@@ -687,11 +762,17 @@ def test_composed_native_refuses_unbound_selector(composed_native_probe, arm):
 
 
 @pytest.mark.parametrize("fault", ["cross-arm", "changed-gain"])
-def test_composed_native_pre64_rejects_unbound_plan(composed_native_probe, composed_generated, tmp_path, fault):
-    _, plans = composed_generated
-    plan = plans["pre64"]
+@pytest.mark.parametrize("arm", ["pre64", "mixed-pre64"])
+def test_composed_native_pre64_rejects_unbound_plan(composed_native_probe, composed_generated, tmp_path, fault, arm):
+    if arm == "mixed-pre64":
+        other_plan = gain._mixed_live_fixture()[1]
+        pinned_plan = gain._mixed_live_fixture(64)[1]
+    else:
+        _, plans = composed_generated
+        other_plan, pinned_plan = plans["pre"], plans["pre64"]
+    plan = pinned_plan
     if fault == "cross-arm":
-        plan = plans["pre"]
+        plan = other_plan
     else:
         # Keep the exact byte length and graph; change the first affine coefficient from /64 to /32.
         records, _ = gain._records(plan, 0, 120)
@@ -700,7 +781,7 @@ def test_composed_native_pre64_rejects_unbound_plan(composed_native_probe, compo
         coefficient, = unpack_from("<d", plan, offset)
         assert coefficient != 0
         plan = plan[:offset] + pack("<d", 2 * coefficient) + plan[offset + 8:]
-        assert len(plan) == len(plans["pre64"])
+        assert len(plan) == len(pinned_plan)
     scratch = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         with TemporaryFile() as stream:
@@ -708,7 +789,7 @@ def test_composed_native_pre64_rejects_unbound_plan(composed_native_probe, compo
             stream.seek(0)
             result = run(
                 [composed_native_probe, "refresh-evaluator-v1", str(stream.fileno()), str(scratch),
-                 "--packed-inputs", "--post-mlp-gain-42=pre64", "--evaluator-threads=1"],
+                 "--packed-inputs", f"--post-mlp-gain-42={arm}", "--evaluator-threads=1"],
                 input=b"", pass_fds=(stream.fileno(), scratch), capture_output=True, timeout=30,
             )
         assert result.returncode != 0 and not result.stdout
@@ -815,7 +896,7 @@ def test_composed_native_evaluator_refuses_wrong_peer_before_key_payload(
             os.close(fd)
 
 
-@pytest.mark.parametrize("arm", ["pre", "pre64", "mixed-pre"])
+@pytest.mark.parametrize("arm", ["pre", "pre64", "mixed-pre", "mixed-pre64"])
 def test_composed_native_refuses_reencrypted_skip(composed_native_probe, arm):
     result = run(
         [sys.executable, "-m", "examples.benchmarks.openfhe_post_mlp_gain",
@@ -827,7 +908,7 @@ def test_composed_native_refuses_reencrypted_skip(composed_native_probe, arm):
     assert result.stderr.count(b"post-MLP terminal tiles ready peak_rss_bytes=") == 1, result.stderr
     assert b"post-MLP replay ciphertext differs from its phase RMS input" in result.stderr
     assert b"evaluator keys retired peak_rss_bytes=" not in result.stderr
-    if arm == "mixed-pre":
+    if arm in ("mixed-pre", "mixed-pre64"):
         assert result.stderr.count(b"post-MLP terminal pair retired peak_rss_bytes=") == 1
         assert b"post-MLP private reply committed" not in result.stderr
 

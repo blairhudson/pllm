@@ -25,6 +25,12 @@ from pllm.runtime.ckks_mlp import _dense_tiles
 FIXTURE_SHA256 = "5ec6dd9bd87ae48eb12b79437d0fa5814f30957e78be5de7fd7f6d9a0da5705f"
 MIXED_FIXTURE_SHA256 = "9073dc5411b9985365937e80fba18e72d33daebc0ff9976e6faa0bb68b3fd435"
 MIXED_PLAN_SHA256 = "141f084e065343f554f678bc8f16a5a7c36a9b41ef15c31577c4ffd8de5d43b0"
+_MIXED_GAINS = {"mixed-pre": 16, "mixed-pre64": 64}
+_MIXED_PLAN_PINS = {
+    16: MIXED_PLAN_SHA256,
+    64: "beab5f31a0640a120f2379e240d43338809fcf6afdbdd69fa211a441aa79ac50",
+}
+_MIXED_PRE64_DECODE_SHA256 = "9c06fc44815520120622fa2b7c62da25d376ce427f57540b589d8dec49adc500"
 
 
 class _MixedPhase(Enum):
@@ -408,8 +414,10 @@ def _check_mixed_energy(energies, bounds, oracle):
             raise ValueError("mixed generated energy outside outward bounds")
 
 
-def _mixed_fixture():
+def _mixed_fixture(gain=16):
     """Build the pinned 4/1/1 operands, plan, and independent terminal oracle."""
+    plan_digest = _MIXED_PLAN_PINS[gain]
+    rms_records = 114 + _gain_steps(gain)
     gamma, weights = control._generated_gamma(), control._generated_weights()
     coeff, _ = control.chebyshev_seed(control.REPEATED_CONTROL)
     suffix, suffix_schedule = control._mlp_suffix(weights)
@@ -430,11 +438,16 @@ def _mixed_fixture():
             lambda a, t, _: control.blocked_chebyshev(a, t, coeff),
             control.REPEATED_CONTROL, 0, control.ENTRY_TOWERS, gamma, active_rows,
         )
-        encoded, reduction_prefix, prefix_peaks, quote, retained = _build(plan.records, ARMS["pre"][0], 16)
-        _check_rms_quote(prefix_peaks, quote, retained, 118)
+        encoded, reduction_prefix, prefix_peaks, quote, retained = _build(plan.records, SQUARE_RECORD, gain)
+        if gain == 64:
+            prefix_digest, prefill_rms_digest, _ = HIGHER_GAIN_PINS[gain]
+            _pin(reduction_prefix, prefix_digest, "mixed reduction prefix")
+            _pin(encoded, prefill_rms_digest if active_rows == control.ROWS else _MIXED_PRE64_DECODE_SHA256,
+                 "mixed phase RMS")
+        _check_rms_quote(prefix_peaks, quote, retained, rms_records)
         parts.append(encoded)
-        records, _ = _records(encoded, 0, 118)
-        values, energies, affine_error = _replay_rms(source, records, 16, active_rows)
+        records, _ = _records(encoded, 0, rms_records)
+        values, energies, affine_error = _replay_rms(source, records, gain, active_rows)
         rms = values[-1]
         _check_mixed_energy(energies, bounds, oracle_energy)
         phase_energies.append(energies)
@@ -463,16 +476,16 @@ def _mixed_fixture():
     data = np.asarray(inputs, dtype="<f8").tobytes()
     plan = b"".join(parts) + suffix
     _pin(data, MIXED_FIXTURE_SHA256, "mixed fixture")
-    _pin(plan, MIXED_PLAN_SHA256, "mixed full plan")
+    _pin(plan, plan_digest, "mixed full plan")
     held_pair = control.RMS_TOWERS + control.TERMINAL_TOWERS
     held = held_pair * (len(phases) - 1)
     peak = max(phase["rms_schedule"]["live_towers"] for phase in phases) + held
     cap = control.LIVE_CAP + held_pair
     report = {
         "scope": "generated 4/1/1 CPU clear replay at 42 bits; no CKKS noise or native admission",
-        "fixture_sha256": MIXED_FIXTURE_SHA256, "full_plan_sha256": MIXED_PLAN_SHA256,
+        "fixture_sha256": MIXED_FIXTURE_SHA256, "full_plan_sha256": plan_digest,
         "silu_mlp_suffix_sha256": SUFFIX_SHA256,
-        "reduction_gain": 16, "inverse_rms_degree": len(coeff) - 1, "tower_path": TOWER_PATH,
+        "reduction_gain": gain, "inverse_rms_degree": len(coeff) - 1, "tower_path": TOWER_PATH,
         "rotation_keys": control.ROTATIONS, "relinearization_keys": 1,
         "rms_target": control.RELATIVE_TARGET, "mlp_target": control.CONTEXT_CKKS_ATOL,
         "rms_live_tower_cap": control.LIVE_CAP, "held_reply_live_tower_cap": cap,
@@ -484,9 +497,9 @@ def _mixed_fixture():
     return data, plan, np.asarray(terminals), suffix_schedule, report
 
 
-def mixed_comparison():
+def mixed_comparison(gain=16):
     """Replay the generated 4/1/1 case; report CPU evidence only."""
-    return _mixed_fixture()[-1]
+    return _mixed_fixture(gain)[-1]
 
 
 def _terminal_report(output, expected):
@@ -636,8 +649,8 @@ def _higher_gain_comparison(data, legacy, expected, schedule, *, gains):
     }
 
 
-def _mixed_live_fixture():
-    data, plan, expected, silu, clear = _mixed_fixture()
+def _mixed_live_fixture(gain=16):
+    data, plan, expected, silu, clear = _mixed_fixture(gain)
     rms = [phase["rms_schedule"] for phase in clear["phases"]]
     schedule = {
         "phases": [{"prefix_length": prefix, "active_rows": rows} for prefix, rows in MIXED_PHASES],
@@ -666,9 +679,9 @@ def _mixed_live_report(output, expected):
 def live(probe, arm):
     if arm not in COMPOSED_GAIN_ARMS:
         raise ValueError("invalid generated composed gain arm")
-    private_reply = arm == "mixed-pre"
+    private_reply = arm in _MIXED_GAINS
     if private_reply:
-        data, plan, expected, schedule, selected = _mixed_live_fixture()
+        data, plan, expected, schedule, selected = _mixed_live_fixture(_MIXED_GAINS[arm])
     else:
         data, legacy, expected, schedule = control.fixture()
         if arm == "pre64":
@@ -739,16 +752,20 @@ def main():
     parser.add_argument("--openfhe-probe", type=Path)
     parser.add_argument("--arm", choices=COMPOSED_GAIN_ARMS)
     clear = parser.add_mutually_exclusive_group()
-    clear.add_argument("--mixed-clear", action="store_true", help="run the generated 4/1/1 CPU-only comparison")
+    clear.add_argument("--mixed-clear", action="store_true",
+                       help="run the generated 4/1/1 CPU-only comparison (default 16x; select 64x with --arm mixed-pre64)")
     clear.add_argument("--higher-gain-clear", action="store_true", help="run the 32x/64x generated 4/4 CPU-only comparison")
     args = parser.parse_args()
-    if (args.openfhe_probe is None) != (args.arm is None):
+    if args.mixed_clear:
+        if args.arm is not None and args.arm not in _MIXED_GAINS:
+            parser.error("--mixed-clear requires a mixed arm")
+    elif (args.openfhe_probe is None) != (args.arm is None):
         parser.error("--openfhe-probe and --arm must be supplied together")
     try:
         if args.mixed_clear or args.higher_gain_clear:
             if args.openfhe_probe is not None:
                 parser.error(f"{'--mixed-clear' if args.mixed_clear else '--higher-gain-clear'} is CPU-only")
-            report = mixed_comparison() if args.mixed_clear else higher_gain_comparison()[1]
+            report = mixed_comparison(_MIXED_GAINS.get(args.arm, 16)) if args.mixed_clear else higher_gain_comparison()[1]
             print(json.dumps(report, indent=2, allow_nan=False))
         elif args.openfhe_probe is None:
             print(json.dumps(comparison()[1], indent=2, allow_nan=False))

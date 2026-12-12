@@ -32,7 +32,7 @@ BLOCK_WIDE_WORKING_ALLOWANCE = 64 << 20
 # contexts, client key streaming, native operation scratch and the driver.
 COMPOSED_RSS_BASIS = (11 * 216 + 1536) << 20
 COMPOSED_NORMALIZATION_LIVE_TOWERS = 540
-COMPOSED_GAIN_ARMS = ("baseline", "pre", "post", "pre64", "mixed-pre")
+COMPOSED_GAIN_ARMS = ("baseline", "pre", "post", "pre64", "mixed-pre", "mixed-pre64")
 
 
 def packed_refresh_memory_quote(fixture_bytes, plan_bytes, *, retained_bytes=0):

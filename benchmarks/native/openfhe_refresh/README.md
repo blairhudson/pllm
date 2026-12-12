@@ -54,6 +54,20 @@ plan to a fresh admission and one key epoch. The `(prefix, active rows)`
 schedule is `(4, 4), (5, 1), (6, 1)`. The prefix labels describe the fixture;
 this tail has no KV state or attention continuity.
 
+`--arm mixed-pre64` uses the same fixture and private-reply schedule with a
+separately bound 64× plan (selector 5, 120 RMS records per phase). Run the CPU
+oracle with `--mixed-clear --arm mixed-pre64`; `--mixed-clear` defaults to 16×.
+The 64× plan models 193 live towers per phase against a 195-tower phase cap,
+with zero prior reply ciphertext towers. The 207-tower comparison cap assumes
+one retained 12-tower reply pair. The modeled payload, peak memory and launch
+floor for 64× are 16,951,728, 5,362,394,200 and 9,219,061,234 bytes.
+
+Mixed terminal refusals emit a fixed `mixed_terminal_refused` line on stderr
+and no result on stdout. Supervisors may match a complete line against
+`MIXED_REFUSAL_ALLOWLIST` only after a nonzero exit, verified child retirement
+and scratch cleanup. The line identifies the clear/encrypted check, phase,
+and first failed criterion.
+
 The evaluator writes each 10/2-tower pair to an unlinked scratch file and
 releases both ciphertexts before the next phase. It checks request EOF,
 retires keys, verifies the spool, streams the records, checks spool close,
@@ -77,8 +91,14 @@ TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBY
 TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
   OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
   PLLM_OPENFHE_COMPOSED_GAIN_PROBE="$probe" "$PYTHON_BIN" -m pytest -q \
-  tests/test_openfhe_post_mlp_gain.py -k 'native and reencrypted_skip and mixed'
+  'tests/test_openfhe_post_mlp_gain.py::test_composed_native_refuses_reencrypted_skip[mixed-pre]'
 ```
+
+Qualify `mixed-pre64` separately with a fresh pinned build, the linked
+private-reply control, the exact replay node ending in `[mixed-pre64]`, and
+four predeclared independent draws without replacement. Each draw checks all
+24,576 slots: RMS row relative L2 and both padding maxima ≤ 1e-7, and MLP
+all-slot maximum error ≤ 5e-5.
 
 Record three terminal-pair retirements, key retirement before commit, role
 exits, phase times, sampled aggregate RSS, available memory, pressure and

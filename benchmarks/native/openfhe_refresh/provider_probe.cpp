@@ -1419,6 +1419,7 @@ constexpr GeneratedEpoch private_reply_epoch{121, 120, 1, "pllm-openfhe-private-
 constexpr std::array<std::pair<uint32_t, uint32_t>, pllm::openfhe::ReplyTranscript::phases> mixed_schedule{{
     {4, 4}, {5, 1}, {6, 1},
 }};
+constexpr auto mixed_fixture_digest = "36bf3ccbe0c73238d9cadf7e69816306dd8904bc669614a910df7fcfdfadd350";
 
 struct ComposedGain {
     uint8_t arm;
@@ -1447,7 +1448,9 @@ const ComposedGain& composed_gain(uint8_t arm) {
         {2, 2656018, "301f721ca48b98c512f8dfc645d14518922e395e7c84d1c620ed85129d865ea6", 118, 16},
         {3, 2656042, "bd5a8c52ec3e4b250dc003378b24169ed0c54caeff6dd43f494628f5eabce4cc", 120, 64},
         {4, 3639880, "037e7e516afc49652b5086494c5cb508bf15b6848cb5e73d129367b83d488421", 118, 16,
-         "36bf3ccbe0c73238d9cadf7e69816306dd8904bc669614a910df7fcfdfadd350", true},
+          mixed_fixture_digest, true},
+        {5, 3639916, "b155f8120087d43be20867001e429866933d85a6482286f0c1a6636b74847e7d", 120, 64,
+          mixed_fixture_digest, true},
     };
     require(arm < sizeof(arms) / sizeof(arms[0]), "invalid generated composed gain arm");
     return arms[arm];

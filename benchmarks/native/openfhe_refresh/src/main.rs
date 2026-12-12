@@ -539,12 +539,13 @@ fn run_composed_gain(
     selector: &str,
     evaluator_threads: Option<u8>,
 ) -> Result<(), &'static str> {
-    let arm = match selector {
-        "baseline" => 0,
-        "pre" => 1,
-        "post" => 2,
-        "pre64" => 3,
-        "mixed-pre" => 4,
+    let (arm, phases) = match selector {
+        "baseline" => (0, RESIDUAL_PHASES),
+        "pre" => (1, RESIDUAL_PHASES),
+        "post" => (2, RESIDUAL_PHASES),
+        "pre64" => (3, RESIDUAL_PHASES),
+        "mixed-pre" => (4, RESIDUAL_PHASES + 1),
+        "mixed-pre64" => (5, RESIDUAL_PHASES + 1),
         _ => return Err("invalid generated composed gain arm"),
     };
     match args {
@@ -554,7 +555,6 @@ fn run_composed_gain(
                 && evaluator_threads.is_none() =>
         {
             let (send, receive) = (generated_fd(send)?, generated_fd(receive)?);
-            let phases = RESIDUAL_PHASES + usize::from(arm == 4);
             let inputs = read_residual_fixture(RESIDUAL_SLOTS, phases, 1.0 / 16.0)?;
             let mut output = vec![f64::NAN; 2 * inputs.len()];
             let status = unsafe {
