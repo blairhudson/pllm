@@ -536,6 +536,19 @@ complete EOF census, tied-head runtime dispatch, or a file-to-coefficient
 owner transfer. Those obligations and the full scanner/constructor,
 read-control and retirement quotes remain open before trained admission.
 
+On macOS, Rust 1.85.1 passed all eight generated tests at `2fb48690`:
+
+```sh
+RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build_dir" \
+  cargo test --locked -j 1 -p pllm-compiler --lib \
+  replicated_decoder::source::compact_publisher::authenticated_read::tests:: \
+  -- --test-threads=1
+```
+
+Cargo took 87 s including compilation; tests took 0.33 s. Swap used and
+Mach swap-in/out counts stayed flat. Build/test processes retired before
+the disposable Cargo directory was cleaned.
+
 The joint physical-read sensitivity in `--qwen-4-plus-2-ledger` replaces
 only the prior raw verification fixture debit. After the issue and extra
 EOF SHA views it leaves **163,083,528,449** units for **16,010,369,536**
