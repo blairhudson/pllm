@@ -24,7 +24,9 @@ from source_digest_reference import (
 Q = 4096
 HALF = 1 << 49
 NO_TENSOR = (1 << 64) - 1
-SEQUENCE = 2
+INPUT_TOKENS = 1
+SELECTIONS = 2
+SEQUENCE = INPUT_TOKENS + SELECTIONS - 1
 PROFILE = b"fusefss.dense-rope-checked-energy-ring50-q12.v1"
 READ_BYTES = 128 << 10
 MAX_MATRIX_AXIS = 16_384
@@ -652,6 +654,6 @@ def program_digest(nodes, ledger, source, semantic):
         b"source-derived-complete-row-energy.v1\0"
         + ledger + source
         + b"online=tensor-v1;compact-template-lanes;bounded-frontier;balanced-stable-selection\0"
-        + semantic.encode("ascii") + u64(1, 2, SEQUENCE, vocabulary)
+        + semantic.encode("ascii") + u64(INPUT_TOKENS, SELECTIONS, SEQUENCE, vocabulary)
     )
     return sha256(stream).hexdigest()

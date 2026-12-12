@@ -1,4 +1,4 @@
-"""Offline Qwen 1+2 source-only oracle; no runtime, compiler, or tape imports."""
+"""Offline Qwen 1+2 source and ordinary Program reference."""
 
 import argparse
 from contextlib import contextmanager
@@ -10,8 +10,9 @@ from pathlib import Path
 import stat
 from struct import pack, unpack
 
+from run_pinned_quote import SCALAR_COMMITMENTS
 from semantic_plan_reference import (
-    PLAN_SCHEMA, canonical_stream, pinned_config_bytes, pinned_semantic_plan,
+    EMBEDDING, PLAN_SCHEMA, canonical_stream, pinned_config_bytes, pinned_semantic_plan,
 )
 from source_digest_reference import streaming_source_digests
 
@@ -24,6 +25,9 @@ HEADER_SHA256 = "bd808652be103f0e4e29786b9aa8829e0f38607880486926c7246ee2de577a7
 ROTARY_SHA256 = "0d057add69453c97e0cd97aa293ecdfbdc80db10dca05913190d4ec656254bf3"
 PLAN_SHA256 = "9789aca4a6a9f8623ad463f4ecf63a1608feb8c71ce1b830563566784dccd19a"
 CHUNK_BYTES = 128 << 10
+PUBLISHER_PINS = dict(shard_size=SHARD_BYTES, shard_digest=SHARD_SHA256,
+                      header_size=HEADER_BYTES, header_digest=HEADER_SHA256)
+PROGRAM_GEOMETRY = (1, 2, 2, 151_936)  # Input, selections, physical prefix, vocabulary.
 
 
 def _read_exact(stream, size):
@@ -212,11 +216,31 @@ def pinned_rotary(plan):
     return rotary
 
 
-def main():
+def _pinned_program(path, inventory, plan, rotary):
+    from program_pin_reference import INPUT_TOKENS, PROFILE, SELECTIONS, SEQUENCE, retained_program_pin
+
+    geometry = INPUT_TOKENS, SELECTIONS, SEQUENCE, inventory[EMBEDDING][0]
+    if (geometry != PROGRAM_GEOMETRY or plan["prefill"]["query_sequence"] != INPUT_TOKENS
+            or plan["decode"]["maximum_key_sequence"] != SEQUENCE
+            or inventory[EMBEDDING][1:] != [896] or len(inventory) != 290):
+        raise ValueError("full-width ordinary Program geometry differs")
+
+    ieee, q12 = (SCALAR_COMMITMENTS[key].hex() for key in ("input_digest", "source"))
+    candidate = retained_program_pin(
+        path, inventory, plan, rotary, expected_semantic=PLAN_SHA256,
+        expected_source=(ieee, q12), **PUBLISHER_PINS,
+    )
+    return dict(candidate, ordered_ieee=ieee, q12_source=q12, semantic_plan=PLAN_SHA256,
+                geometry=geometry, profile=PROFILE.decode("ascii"),
+                capacity="decoder.v1", schedule="tensor-v1")
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--program", action="store_true", help="derive an ordinary Program candidate")
     parser.add_argument("publisher_blob", type=Path, help="local regular blob, not snapshot symlink")
     parser.add_argument("inventory", type=Path, help="retained canonical publisher inventory")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     fixture = Path(__file__).resolve().parents[5] / "tests/fixtures/qwen25_0_5b_config.json"
     with args.inventory.open("rb") as stream:
@@ -227,13 +251,14 @@ def main():
         raise ValueError("full-width semantic plan pin differs")
     rotary = pinned_rotary(plan)
     inventory = {name: shape for name, shape, _ in json.loads(storage)}
-    with retained_shard(args.publisher_blob, inventory, shard_size=SHARD_BYTES,
-                        shard_digest=SHARD_SHA256, header_size=HEADER_BYTES,
-                        header_digest=HEADER_SHA256) as shard:
-        shard.begin_pass("source")
-        ieee, q12 = _source_digests(inventory, rotary, shard.chunks)
-    print(json.dumps({"ordered_ieee": ieee, "q12_source": q12, "semantic_plan": semantic},
-                     sort_keys=True))
+    if args.program:
+        result = _pinned_program(args.publisher_blob, inventory, plan, rotary)
+    else:
+        with retained_shard(args.publisher_blob, inventory, **PUBLISHER_PINS) as shard:
+            shard.begin_pass("source")
+            ieee, q12 = _source_digests(inventory, rotary, shard.chunks)
+        result = {"ordered_ieee": ieee, "q12_source": q12, "semantic_plan": semantic}
+    print(json.dumps(result, sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -248,11 +248,53 @@ descriptor integration at `e40485aa` have checkpoint-free Python evidence.
 BF16 shard with an above-cap tied head. The generated test checks exact pass
 bytes, one live packed row-sum buffer, digest and identity failures, and
 close before return; its seals and Program lowering use the existing reference
-path. No full-width descriptor has been exercised. Before any live command,
-bind the retained reader to the attested
-full-width inventory, semantic/rotary inputs and independently established
-IEEE/Q12 pins, and review the exact invocation, resource gates and supervised
-close/retirement publication predicate.
+path. No full-width descriptor has been exercised.
+
+**Staged independent reference invocation (unrun).** From the reviewed
+checkout, with the exact local Python interpreter and Hugging Face Hub cache
+root substituted and reviewed before launch:
+
+```sh
+<reviewed-python> -EBS -X pycache_prefix=/dev/null \
+  crates/pllm-compiler/tests/fixtures/fss_decoder/pinned_source_reference.py \
+  --program \
+  <reviewed-hub-cache>/models--Qwen--Qwen2.5-0.5B-Instruct/blobs/fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe \
+  target/fss-publisher-281e4180.WkjrLqlq/review/storage.json
+```
+
+`--program` binds the exact public config and canonical storage metadata,
+both semantic phases, all 48 host F32 rotary literals by digest, and the
+ordinary checked-energy Decoder/TensorV1 geometry `(1, 2, 2, 151936)`.
+It takes both independent source expectations from `SCALAR_COMMITMENTS`
+(`input_digest` is ordered IEEE; `source` is Q12). The publisher input is
+the direct regular LFS blob. With no flag the CLI retains its three-field
+source-only JSON.
+
+Expected stdout is one compact JSON line: `ledger` and `program` (candidate
+SHA-256 hex digests); `ordered_ieee`, `q12_source`, and `semantic_plan`
+(verified parent pins); `profile`, `capacity`, `schedule`, and `geometry`;
+and `read_bytes` with actual logical counters `authenticate=988097824`,
+`source=988065536`, and `replay=1260334848`. The counters here are projections
+until compared with the completed run. They exclude metadata and do not
+measure kernel or physical I/O. No native Program digest is an input.
+
+Before launch, review the immutable source revision, exact interpreter and
+input argv, device headroom, actual memory availability and the one-shot
+deadline. Keep the trained-source 24 GiB launch and 16 GiB ongoing
+availability floors, 8 GiB sampled aggregate RSS ceiling, normal pressure
+and no growth in swap used or Swapouts. Size the projected working set from
+the bounds above and review a finite enforced deadline against the expected
+Python replay time; the ordinary 600 s window is a planning baseline, with
+no measured full-width runtime. This reference needs no staged weights or
+tape disk; price bounded private output and monitor scratch on the selected
+device and verify its reserve. Record separately the observed aggregate RSS
+peak, minimum available memory, memory pressure, swap-used and Swapouts
+deltas, minimum free disk and elapsed time through retirement. Keep the JSON
+private until successful process wait, descriptor close, final enforcing
+sample, monitor join and release of the separately authorized slot. Any
+timeout, mismatch, resource veto or unconfirmed retirement suppresses
+publication. A reviewed independent candidate pin must precede the native
+comparison. The spent Section B window supplies no launch authority.
 
 Then reuse `qualification_frames.py::WeightSpool` and the verified reader
 handoff in `supervised_quote.py`: wait for the reader, recheck the source lock,

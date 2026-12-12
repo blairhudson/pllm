@@ -5,6 +5,8 @@ from struct import pack
 
 import pytest
 
+import pinned_source_reference
+import program_pin_reference
 from pinned_source_reference import _authenticate, _checked_chunks, _shard_digests, pinned_rotary
 from semantic_plan_reference import pinned_semantic_plan
 from source_digest_reference import ROTARY, _raw_q12, source_digests
@@ -74,3 +76,78 @@ def test_full_width_rotary_joins_independent_semantics_with_metadata_pin(pinned_
     rope["attributes"]["theta"] //= 2
     with pytest.raises(ValueError, match="rotary semantics"):
         pinned_rotary(plan)
+
+
+def test_program_cli_binds_full_width_metadata_and_independent_source_pins(
+        pinned_metadata, tmp_path, monkeypatch, capsys):
+    config, storage = pinned_metadata
+    inventory_path = tmp_path / "storage.json"
+    inventory_path.write_bytes(storage)
+    absent_blob = tmp_path / "not-a-checkpoint"
+    argv = ["--program", str(absent_blob), str(inventory_path)]
+    expected_source = (
+        "0b8e9708f8bc3c44ccaa8b1aa46d4731efdc190ba5d3f50e4b67cca63435e3d8",
+        "229f5b1f2951a1717f60b7693f0911344f40b6f5f6f590f0b78da6210d0c6671",
+    )
+    read_bytes = dict(authenticate=988_097_824, source=988_065_536, replay=1_260_334_848)
+
+    def assert_bindings(path, inventory, plan, rotary, *, expected_semantic, **pins):
+        assert path == absent_blob
+        assert len(inventory) == 290 and inventory["model.embed_tokens.weight"] == [151_936, 896]
+        assert plan == pinned_semantic_plan(config, storage)
+        assert len(rotary) == 48 and rotary == pinned_rotary(plan)
+        assert expected_semantic == "9789aca4a6a9f8623ad463f4ecf63a1608feb8c71ce1b830563566784dccd19a"
+        assert pins["expected_source"] == expected_source
+        assert pins["shard_size"] == 988_097_824 and pins["header_size"] == 32_280
+        return dict(ledger="a" * 64, program="b" * 64, read_bytes=read_bytes)
+
+    monkeypatch.setattr(program_pin_reference, "retained_program_pin", assert_bindings)
+    pinned_source_reference.main(argv)
+    assert json.loads(capsys.readouterr().out) == {
+        "capacity": "decoder.v1", "schedule": "tensor-v1", "geometry": [1, 2, 2, 151_936],
+        "profile": "fusefss.dense-rope-checked-energy-ring50-q12.v1",
+        "ordered_ieee": expected_source[0], "q12_source": expected_source[1],
+        "semantic_plan": pinned_source_reference.PLAN_SHA256, "read_bytes": read_bytes,
+        "ledger": "a" * 64, "program": "b" * 64,
+    }
+
+    inventory_path.write_bytes(storage.replace(b'"BF16"', b'"F16"', 1))
+    with pytest.raises(ValueError, match="storage pin"):
+        pinned_source_reference.main(argv)
+    assert capsys.readouterr().out == ""
+
+    inventory_path.write_bytes(storage)
+    monkeypatch.setattr(pinned_source_reference, "ROTARY_SHA256", "0" * 64)
+    with pytest.raises(ValueError, match="rotary F32 pin"):
+        pinned_source_reference.main(argv)
+    assert capsys.readouterr().out == ""
+
+
+def test_program_geometry_refuses_before_open(pinned_metadata, tmp_path):
+    plan = pinned_semantic_plan(*pinned_metadata)
+    inventory = {name: shape for name, shape, _ in json.loads(pinned_metadata[1])}
+    plan["decode"]["maximum_key_sequence"] = 3
+    with pytest.raises(ValueError, match="ordinary Program geometry"):
+        pinned_source_reference._pinned_program(tmp_path / "absent", inventory, plan, {})
+
+
+def test_source_cli_keeps_source_only_output(tmp_path, monkeypatch, capsys):
+    data, shapes, pins = generated_shard()
+    inventory = tmp_path / "storage.json"
+    inventory.write_text(json.dumps([[name, shape, "BF16"] for name, shape in shapes.items()]))
+    blob = tmp_path / "generated.safetensors"
+    blob.write_bytes(data)
+    plan = {}
+    semantic = sha256(pinned_source_reference.canonical_stream(
+        pinned_source_reference.PLAN_SCHEMA, plan,
+    )).hexdigest()
+    monkeypatch.setattr(pinned_source_reference, "PUBLISHER_PINS", pins)
+    monkeypatch.setattr(pinned_source_reference, "pinned_semantic_plan", lambda *_: plan)
+    monkeypatch.setattr(pinned_source_reference, "PLAN_SHA256", semantic)
+    monkeypatch.setattr(pinned_source_reference, "pinned_rotary", lambda _: ROTARY)
+
+    pinned_source_reference.main([str(blob), str(inventory)])
+    ieee, q12 = _shard_digests(BytesIO(data), shapes, ROTARY, **pins)
+    assert json.loads(capsys.readouterr().out) == dict(
+        ordered_ieee=ieee, q12_source=q12, semantic_plan=semantic,
+    )
