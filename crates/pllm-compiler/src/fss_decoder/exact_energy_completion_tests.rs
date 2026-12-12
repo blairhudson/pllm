@@ -8,6 +8,7 @@ use crate::fss_decoder::{
     source::TensorImport,
     Capacity, OnlineSchedule, RotaryCoefficients, WeightDtype,
 };
+use pllm_types::Digest;
 
 const SPARSE: i64 = 18_000_000;
 const DENSE: i64 = 17_000_000;
@@ -139,19 +140,23 @@ impl CandidateQuote {
     }
 
     fn scan(self, binding: QuoteBinding) -> Result<Admission, AdmissionFailure> {
-        if binding != QuoteBinding::of(&self.0) {
-            return Err(AdmissionFailure::new(
-                AdmissionStage::Manifest,
-                Error::Context,
-            ));
-        }
-        admit_with_receive_diagnostic(
-            &self.0,
-            context(&self.0),
-            MaterialDelivery::BatchV1,
-            MaterialReceive::FrozenWindow,
-        )
+        scan_bound_program(&self.0, binding)
     }
+}
+
+fn scan_bound_program(program: &Program, binding: QuoteBinding) -> Result<Admission, AdmissionFailure> {
+    if binding != QuoteBinding::of(program) {
+        return Err(AdmissionFailure::new(
+            AdmissionStage::Manifest,
+            Error::Context,
+        ));
+    }
+    admit_with_receive_diagnostic(
+        program,
+        context(program),
+        MaterialDelivery::BatchV1,
+        MaterialReceive::FrozenWindow,
+    )
 }
 
 /// Test-only terminal for a bounded source stream. Successful sealing is not
@@ -163,7 +168,7 @@ fn scan_imported_candidate(
 }
 
 #[derive(Clone, Copy, Default, serde::Serialize)]
-struct QuoteTimings {
+pub(in crate::fss_decoder) struct QuoteTimings {
     native_import_ns: Option<u64>,
     compile_ns: Option<u64>,
     scan_ns: Option<u64>,
@@ -212,16 +217,94 @@ fn scan_imported_candidate_checked(
     {
         return Err(Binding);
     }
-    let resources = quote.0.resources();
-    if resources.metadata_bytes < ownership.schedule_metadata_credit_floor {
+    if quote.0.resources().metadata_bytes < ownership.schedule_metadata_credit_floor {
         return Err(Binding);
     }
-    let source_disk_bytes = quote.0.source_disk_bytes();
-    let source_reservation_bytes = quote.0.source.reservation_bytes();
     // No additional descriptor or semantic plan lives through the scan.
     drop(imported.plan);
+    scan_price(
+        quote.0,
+        binding,
+        imported.input_digest,
+        ownership.phases,
+        check,
+        timings,
+    )
+}
+
+pub(in crate::fss_decoder) struct OrdinaryQuotePins<'a> {
+    pub semantic: &'a str,
+    pub ieee: &'a str,
+    pub q12: &'a str,
+    /// None records a native Program commitment without claiming independent parity.
+    pub program: Option<&'a str>,
+}
+
+/// Checkpoint-free entry seam for a future authenticated reader. The caller owns
+/// authentication, ingress funding and retirement. This consumes the ordinary
+/// source, preserving the compiler's admission and ordered proof ledger.
+pub(in crate::fss_decoder) fn scan_ordinary_source(
+    builder: SourceBuilder,
+    pins: OrdinaryQuotePins<'_>,
+    check: &mut impl FnMut() -> Result<(), ImportedCandidateRefusal>,
+    timings: &mut QuoteTimings,
+) -> Result<ImportedCandidatePrice, ImportedCandidateRefusal> {
+    use crate::fss_decoder::sdk::DENSE_ROPE_CHECKED_ENERGY_NUMERIC;
+    use ImportedCandidateRefusal::*;
+
     check()?;
-    let scan = measure(&mut timings.scan_ns, || quote.scan(binding)).map_err(Scan)?;
+    let admitted = builder.admitted().map_err(Seal)?;
+    if admitted.capacity != Capacity::Decoder
+        || admitted.numeric_profile != DENSE_ROPE_CHECKED_ENERGY_NUMERIC
+        || admitted.plan.digest().as_str() != pins.semantic
+    {
+        return Err(Binding);
+    }
+    let imported =
+        measure(&mut timings.native_import_ns, || builder.seal_source()).map_err(Seal)?;
+    if imported.resolved.is_some()
+        || imported.outputs != 2
+        || imported.plan.prefill.query_sequence != 1
+        || Digest::from_sha256(imported.input_digest).as_str() != pins.ieee
+        || Digest::from_sha256(imported.source.digest()).as_str() != pins.q12
+    {
+        return Err(Binding);
+    }
+    check()?;
+    let imported = measure(&mut timings.compile_ns, || {
+        SourceBuilder::compile_sealed_source(imported, OnlineSchedule::TensorV1)
+    })
+    .map_err(Compile)?;
+    let binding = QuoteBinding::of(&imported.program);
+    if pins.program.is_some_and(|pin| Digest::from_sha256(binding.plan).as_str() != pin) {
+        return Err(Binding);
+    }
+    scan_price(
+        imported.program,
+        binding,
+        imported.input_digest,
+        imported.ownership.phases,
+        check,
+        timings,
+    )
+}
+
+fn scan_price(
+    program: Program,
+    binding: QuoteBinding,
+    input_digest: [u8; 32],
+    phases: crate::fss_decoder::sdk::SourcePhaseAdmission,
+    check: &mut impl FnMut() -> Result<(), ImportedCandidateRefusal>,
+    timings: &mut QuoteTimings,
+) -> Result<ImportedCandidatePrice, ImportedCandidateRefusal> {
+    use ImportedCandidateRefusal::*;
+
+    let resources = program.resources();
+    let source_disk_bytes = program.source_disk_bytes();
+    let source_reservation_bytes = program.source.reservation_bytes();
+    check()?;
+    let scan = measure(&mut timings.scan_ns, || scan_bound_program(&program, binding))
+        .map_err(Scan)?;
     check()?;
     if scan.kernels() != resources.kernels
         || scan.primitive_requests_per_party() != resources.primitive_requests_per_party
@@ -232,10 +315,10 @@ fn scan_imported_candidate_checked(
     let receive = scan.material_receive().ok_or(Counts)?;
     Ok(ImportedCandidatePrice {
         binding,
-        input_digest: imported.input_digest,
+        input_digest,
         source_disk_bytes,
         source_reservation_bytes,
-        phases: ownership.phases,
+        phases,
         resources,
         records: scan.primitive_requests_per_party(),
         largest_packet: scan.largest_packet_bytes(),
@@ -251,7 +334,7 @@ fn scan_imported_candidate_checked(
 }
 
 #[derive(Debug)]
-enum ImportedCandidateRefusal {
+pub(in crate::fss_decoder) enum ImportedCandidateRefusal {
     Seal(Error),
     Binding,
     Ownership(Error),
@@ -261,23 +344,24 @@ enum ImportedCandidateRefusal {
     Cancelled,
 }
 
-struct ImportedCandidatePrice {
+#[derive(Debug)]
+pub(in crate::fss_decoder) struct ImportedCandidatePrice {
     binding: QuoteBinding,
     input_digest: [u8; 32],
-    source_disk_bytes: u64,
+    pub source_disk_bytes: u64,
     source_reservation_bytes: usize,
     phases: crate::fss_decoder::sdk::SourcePhaseAdmission,
     resources: crate::fss_decoder::program::Resources,
-    records: usize,
-    largest_packet: usize,
-    cumulative_packets: usize,
-    guard_disk_bytes: u64,
+    pub records: usize,
+    pub largest_packet: usize,
+    pub cumulative_packets: usize,
+    pub guard_disk_bytes: u64,
     peak_bytes: usize,
     native_batch_bytes: usize,
     python_batch_bytes: usize,
     native_receive_bytes: usize,
     python_receive_bytes: usize,
-    frames: usize,
+    pub frames: usize,
 }
 
 #[test]

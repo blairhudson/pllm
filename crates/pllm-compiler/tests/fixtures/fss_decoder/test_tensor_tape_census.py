@@ -11,6 +11,7 @@ from struct import pack
 from unittest.mock import patch
 
 import program_pin_reference as proof
+from source_digest_reference import ROTARY, source_digests
 from test_checked_energy_tape_reference import PRODUCT, TAPE_OVERHEAD, selection_packets, silu_packets
 
 
@@ -75,6 +76,7 @@ def census(word):
     dtype, shape, words = proof.TENSORS[gate]
     with patch.dict(proof.TENSORS, {gate: (dtype, shape, (*words[:-1], word))}):
         nodes, _, _, program = proof.program_witness(plan)
+        ieee, q12 = source_digests(proof.TENSORS, ROTARY)
     activation, = (i for i, node in enumerate(nodes) if node.id.endswith(".silu"))
     lo, hi = nodes[nodes[activation].code[1]].scalar
     lower, upper = lo // 64, hi // 64
@@ -99,7 +101,7 @@ def census(word):
     assert records == 4037 + 8 * 3 * clamp
     assert payload == 3975644 + 8 * (1184 * clamp + 52 * excess)
     return (word, program, ledger.hexdigest(), lo, hi, clamp, excess, records,
-            sum(frames.values()), payload, records * TAPE_OVERHEAD)
+            sum(frames.values()), payload, records * TAPE_OVERHEAD, ieee, q12)
 
 
 def test_tensor_tape_census():

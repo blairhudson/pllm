@@ -448,6 +448,15 @@ impl SourceBuilder {
         }
         let imported = self.seal_source().map_err(|error| AdmissionFailure::from(error)
             .with_context_if_absent(AdmissionContext::new(AdmissionStage::SourceSeal, AdmissionGate::SourceAssembly)))?;
+        Self::compile_sealed_source(imported, online)
+    }
+
+    /// Lower a source minted by `seal_source`. Resolved callers must have
+    /// already checked the selected schedule before sealing.
+    pub(super) fn compile_sealed_source(
+        imported: ImportedSource,
+        online: super::OnlineSchedule,
+    ) -> Result<ImportedProgram, AdmissionFailure<Error>> {
         let ownership = compile_ownership(&imported.plan, &imported.source, imported.phases)
             .map_err(|error| AdmissionFailure::from(error).with_context_if_absent(
                 AdmissionContext::new(AdmissionStage::CompileOwnership, AdmissionGate::Ownership)))?;

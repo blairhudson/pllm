@@ -3,7 +3,13 @@
 //! of dealer callbacks; neither packet contents nor keys are retained.
 use super::{mixed_gate_builder, BASE_COSINE, BASE_EMBEDDING};
 use crate::fss_decoder::{
-    import::FloorTransportQuote, program::Code, sdk, transport::{self, DealerTransport, MaterialRequest},
+    import::FloorTransportQuote,
+    program::Code,
+    sdk,
+    transport::tests::exact_energy_completion::{
+        scan_ordinary_source, ImportedCandidateRefusal, OrdinaryQuotePins, QuoteTimings,
+    },
+    transport::{self, DealerTransport, MaterialRequest},
     Error, MaterialVisitor, OnlineSchedule,
 };
 use pllm_garble::{
@@ -17,6 +23,7 @@ use std::collections::BTreeMap;
 #[derive(serde::Deserialize)]
 struct Pin(
     String, String, String, i64, i64, usize, usize, usize, usize, usize, usize,
+    String, String,
 );
 
 struct Step {
@@ -157,7 +164,7 @@ fn ordinary_tensor_holder_census() {
     )).unwrap();
     assert!(!ordinary(sdk::GENERATED_EXACT_ENERGY_NUMERIC, OnlineSchedule::TensorV1));
     assert!(!ordinary(sdk::DENSE_ROPE_CHECKED_ENERGY_NUMERIC, OnlineSchedule::WavefrontV1));
-    for Pin(word, program, ledger, lo, hi, c, w, records, frames, payload, overhead) in pins {
+    for Pin(word, program, ledger, lo, hi, c, w, records, frames, payload, overhead, _, _) in pins {
         let gate = u32::from_str_radix(&word, 16).unwrap();
         let p = mixed_gate_builder(BASE_EMBEDDING, BASE_COSINE, 6, gate)
             .seal_with_schedule(OnlineSchedule::TensorV1).unwrap().program;
@@ -218,6 +225,65 @@ fn ordinary_tensor_holder_census() {
         for bytes in check.payload {
             assert_eq!(bytes, payload);
             assert_eq!(bytes + 40 * (check.index / 2), payload + overhead);
+        }
+    }
+}
+
+#[test]
+fn ordinary_tensor_source_quote_matches_holder_census() {
+    let pins: [Pin; 3] = serde_json::from_str(include_str!(
+        "../../tests/fixtures/fss_decoder/tensor_tape_census.json"
+    ))
+    .unwrap();
+    for Pin(word, program, _, _, _, _, _, records, frames, payload, overhead, ieee, q12) in pins {
+        let gate = u32::from_str_radix(&word, 16).unwrap();
+        let builder = || mixed_gate_builder(BASE_EMBEDDING, BASE_COSINE, 6, gate);
+        let expected = || OrdinaryQuotePins {
+            semantic: super::SEMANTIC_PLAN,
+            ieee: &ieee,
+            q12: &q12,
+            program: Some(&program),
+        };
+        let quote_source = builder();
+        let source_disk = quote_source.admitted().unwrap().source_disk_bytes;
+        let price = scan_ordinary_source(
+            quote_source,
+            expected(),
+            &mut || Ok(()),
+            &mut QuoteTimings::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            (price.records, price.frames, price.cumulative_packets),
+            (records, frames, payload)
+        );
+        assert_eq!(price.largest_packet, 43_256);
+        assert_eq!(price.guard_disk_bytes, 270_336);
+        assert_eq!(price.source_disk_bytes, source_disk);
+        assert_eq!(
+            price.cumulative_packets + 40 * price.records,
+            payload + overhead
+        );
+
+        for wrong in [
+            OrdinaryQuotePins {
+                ieee: &q12,
+                ..expected()
+            },
+            OrdinaryQuotePins {
+                program: Some(&q12),
+                ..expected()
+            },
+        ] {
+            assert!(matches!(
+                scan_ordinary_source(
+                    builder(),
+                    wrong,
+                    &mut || Ok(()),
+                    &mut QuoteTimings::default()
+                ),
+                Err(ImportedCandidateRefusal::Binding)
+            ));
         }
     }
 }
