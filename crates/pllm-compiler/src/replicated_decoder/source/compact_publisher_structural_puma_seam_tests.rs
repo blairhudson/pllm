@@ -1223,19 +1223,19 @@ fn check_second_q_retirement(fault: ReplayFault) {
 }
 
 fn replay_publisher(hidden_size: usize) -> Publisher {
-    replay_publisher_with_readout(hidden_size, 3, false)
-}
-
-fn replay_publisher_with_readout(hidden_size: usize, vocab: usize, tied: bool) -> Publisher {
-    let config = serde_json::to_vec(&serde_json::json!({
+    replay_publisher_from_config(serde_json::json!({
         "model_type": "qwen2", "hidden_size": hidden_size, "intermediate_size": 2,
         "num_hidden_layers": 1, "num_attention_heads": hidden_size / 2, "num_key_value_heads": 1,
-        "head_dim": 2, "vocab_size": vocab, "tie_word_embeddings": tied,
+        "head_dim": 2, "vocab_size": 3, "tie_word_embeddings": false,
         "hidden_act": "silu", "attention_bias": true,
         "max_position_embeddings": 64, "rope_theta": 10000,
         "rms_norm_eps": 0.000001, "attention_dropout": 0.0,
         "use_sliding_window": false, "use_cache": true, "max_window_layers": 1
-    })).unwrap();
+    }))
+}
+
+fn replay_publisher_from_config(config: serde_json::Value) -> Publisher {
+    let config = serde_json::to_vec(&config).unwrap();
     Publisher::prepare_compact_source_request(
         &experiment(), &config, 4, 2, [2; 32], [3; 32],
     ).unwrap_or_else(|error| {
@@ -1919,8 +1919,30 @@ pub(in crate::replicated_decoder::source::compact_publisher) fn with_tied_geomet
 ) {
     const EMBEDDING: &str = "model.embed_tokens.weight";
     let _probe = collected_header_probe::Scope::arm();
-    retire_after(replay_publisher_with_readout(66, 257, true), |p| {
+    // Explicit head width keeps attention projections small while the tied
+    // embedding still crosses a slab boundary under the original append tariff.
+    let publisher = replay_publisher_from_config(serde_json::json!({
+        "model_type": "qwen3", "hidden_size": 130, "intermediate_size": 2,
+        "num_hidden_layers": 1, "num_attention_heads": 1, "num_key_value_heads": 1,
+        "head_dim": 2, "vocab_size": 131, "tie_word_embeddings": true,
+        "hidden_act": "silu", "attention_bias": false,
+        "max_position_embeddings": 64, "rope_theta": 10000,
+        "rms_norm_eps": 0.000001, "attention_dropout": 0.0,
+        "use_sliding_window": false, "use_cache": true, "max_window_layers": 1
+    }));
+    retire_after(publisher, |p| {
         p.compact_start().unwrap();
+        let shape = |key: &str| p.shapes().iter().find(|(name, _)| name == key)
+            .expect("tied fixture source shape").1.as_slice();
+        assert_eq!(shape(EMBEDDING), &[131, 130]);
+        assert_eq!(shape(Q_WEIGHT), &[2, 130]);
+        // The shared feed gives this short Q projection zero words and gives
+        // both Q/K RMSNorm gamma tensors unit words.
+        let gamma_keys = &owner(p).payload().unwrap().gamma_keys;
+        for key in ["model.layers.0.self_attn.q_norm.weight", "model.layers.0.self_attn.k_norm.weight"] {
+            assert_eq!(shape(key), &[2]);
+            assert!(gamma_keys.contains(key));
+        }
         assert!(p.shapes().iter().all(|(key, _)| key != "lm_head.weight"));
         feed_replay_fixture(p, QFixture::SignedZero, |p, key, offset, bytes| {
             // Arm per frame so earlier successful appends cannot fill the
