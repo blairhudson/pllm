@@ -1,13 +1,14 @@
 from dataclasses import replace
 from hashlib import sha256
 from itertools import accumulate, product
+from struct import pack
 
 import pytest
 
 from program_pin_reference import (
     Affine, Coefficients, Dot, HALF, Matrix, NO_TENSOR, READ_BYTES, linear_bounds,
     literal_coefficients, norm_bounds, program_digest, program_witness, raw_linear_bounds,
-    seal_nodes,
+    scan_projection, seal_nodes, wide,
 )
 from semantic_plan_reference import (
     PLAN_SCHEMA, PLAN_SHA256, _plan, canonical_stream, normalized_config, semantic_plan,
@@ -78,7 +79,7 @@ def test_file_backed_replay_rejects_source_and_replay_substitution(grouped_files
         # Same extent, same path, still valid BF16: change a coefficient after
         # the source pass. No witness may escape even when the changed row fits.
         original = path.read_bytes()
-        path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
 
     inventory[name] = dtype, shape, changed_after_authentication
     with pytest.raises(ValueError, match="coefficient replay differs"):
@@ -101,10 +102,21 @@ def test_file_backed_grouped_program_pin(grouped_files):
     source = GROUPED_IEEE, GROUPED_SOURCE
     assert source_digests(tensors, ROTARY) == source
     assert sha256(canonical_stream(PLAN_SCHEMA, plan)).hexdigest() == GROUPED_PLAN
-    inventory = {name: entry for name, (_, entry) in files.items()}
+    opens = []
+
+    def count_reads(name, read):
+        opens.append(name)
+        return read()
+
+    inventory = {name: (dtype, shape, lambda name=name, read=read: count_reads(name, read))
+                 for name, (_, (dtype, shape, read)) in files.items()}
     witness = program_witness(plan, tensors=inventory, expected_source=source)
+    for role in ("q", "k", "v"):
+        for kind in ("weight", "bias"):
+            # Source authentication and exactly one replay of each projection input.
+            assert opens.count(f"model.layers.0.self_attn.{role}_proj.{kind}") == 2
     assert witness == program_witness(plan, tensors=literal_coefficients(tensors), expected_source=source)
-    nodes, _, ledger, program = witness
+    nodes, seals, ledger, program = witness
     assert (ledger, program) == (GROUPED_LEDGER, GROUPED_PROGRAM)
     key = nodes[3]
     assert key.affine.original == Matrix(2, 4, 6144, 3072, 13_107_200, 10_485_760)
@@ -116,38 +128,74 @@ def test_file_backed_grouped_program_pin(grouped_files):
     assert nodes[19].energy == 2 * nodes[18].energy
     assert nodes[31].code[2] == nodes[0].code[1]  # Tied output head.
 
+    weighted = replace(key.affine.weighted, row_l1=key.affine.weighted.row_l1 + 1)
+    changed = replace(key.affine, weighted=weighted)
+    assert changed.output_energy((64, -32)) == key.affine.output_energy((64, -32))
+    for prefix in (True, False):
+        assert changed.raw_bounds(4096, -2048, prefix=prefix) == key.affine.raw_bounds(
+            4096, -2048, prefix=prefix,
+        )
+    variant = nodes[:3] + (replace(key, affine=changed),) + nodes[4:]
+    context, changed_seals = seal_nodes(variant, bytes.fromhex(GROUPED_SOURCE), GROUPED_PLAN)
+    assert [i for i, (before, after) in enumerate(zip(seals, changed_seals, strict=True))
+            if before != after] == [3]
+    changed_ledger = sha256(context + b"".join(changed_seals)).digest()
+    assert changed_ledger.hex() != ledger
+    assert program_digest(variant, changed_ledger, bytes.fromhex(GROUPED_SOURCE), GROUPED_PLAN) != program
 
-def test_rectangular_signed_prefix_complete_and_bias():
+
+def test_rectangular_signed_prefix_complete_and_bias(tmp_path):
     # Positive-only input makes complete and prefix differ. Exhaust the corners
     # independently; bias belongs after the signed floor of the complete dot.
     rows = ((511, -1025, 513), (-2049, 513, 256))
     bias = (-3, 5)
-    producer = replace(program_witness()[0][1], code=(2, 0, 1, 42, 0),
-                       shape=(1, 2, 3), scalar=(1, 3), energy=27)
-    matrix = Matrix.scan(rows, 2, 3)
-    proof = Affine.derive(1, producer, (-4096, 2048, 8192), (4, -7, 2), iter(rows), matrix)
+    producer = replace(program_witness()[0][1], shape=(1, 2, 3), scalar=(1, 3), energy=27)
+    words = tuple(pack(">f", value / 4096).hex() for row in rows for value in row)
+    path = tmp_path / "projection"
+    path.write_bytes(b"".join(bytes.fromhex(word)[::-1] for word in words))
+
+    def chunks():
+        with path.open("rb") as source:
+            yield from iter(lambda: source.read(8), b"")
+
+    expected = source_digests({"projection": ("f32", (2, 3), words)}, {})
+    coefficients = Coefficients({"projection": ("f32", (2, 3), chunks)}, {}, expected)
+    matrix, weighted, signs = scan_projection(
+        coefficients.rows("projection"), 2, 3, (-4096, 2048, 8192),
+    )
+    proof = Affine.from_scan(1, producer, matrix, weighted)
+    assert (proof.beta, proof.beta_min, proof.beta_max, proof.beta_prefix,
+            proof.beta_energy) == (NO_TENSOR, 0, 0, 0, 0)
+    with pytest.raises(ValueError, match="requires zero beta"):
+        Affine.from_scan(1, replace(producer, code=(2, 0, 1, 42, 0)), matrix, weighted)
     assert proof.original == Matrix(2, 3, 2818, 2560, 6_102_021, 4_527_106)
     assert proof.weighted == Matrix(2, 3, 11_540_480, 10_485_760,
                                     102_387_834_421_248, 75_939_337_732_096)
-    assert (proof.beta_min, proof.beta_max, proof.beta_prefix, proof.beta_energy) == (
-        -11_275, 10_245, 11_787, 232_085_650,
-    )
+    signed_totals = ((1024, -1025), (769, -2049))
+    assert signs == b"".join(wide(sum_, signed=True) for pair in signed_totals for sum_ in pair)
     outputs = []
     conservative_prefixes = ((-3075, 3072), (-6147, 2307))
-    for row, offset, expected_prefix in zip(rows, bias, conservative_prefixes, strict=True):
+    for row, totals, offset, expected_prefix in zip(
+        rows, signed_totals, bias, conservative_prefixes, strict=True,
+    ):
         prefixes = [(0, *accumulate(x * w for x, w in zip(xs, row, strict=True)))
                     for xs in product(producer.scalar, repeat=3)]
         complete = [sums[-1] for sums in prefixes]
         prefix = [value for sums in prefixes for value in sums]
-        bounded_prefix, bounded_complete = raw_linear_bounds(producer, row, HALF - 1, proof)
+        bounded_prefix, bounded_complete = raw_linear_bounds(producer, *totals, HALF - 1, proof)
         assert bounded_prefix == expected_prefix
         assert bounded_prefix[0] <= min(prefix) <= max(prefix) <= bounded_prefix[1]
         assert bounded_complete == (min(complete), max(complete))
         outputs.extend(value // 4096 + offset for value in complete)
-    assert linear_bounds(producer, iter(rows), bias, matrix, proof) == (min(outputs), max(outputs))
+    assert linear_bounds(producer, signs, bias, matrix, proof) == (min(outputs), max(outputs)) == (-4, 5)
+    unit_input = replace(producer, scalar=(1, 1))
+    assert raw_linear_bounds(unit_input, 0, -HALF, HALF, None) == ((-HALF, 0), (-HALF, -HALF))
+    assert raw_linear_bounds(unit_input, HALF - 1, 0, HALF, None) == (
+        (0, HALF - 1), (HALF - 1, HALF - 1),
+    )
     # Completed dot is exactly zero, but the first prefix is out of signed50.
     with pytest.raises(ValueError, match="signed50"):
-        raw_linear_bounds(replace(producer, scalar=(2, 2)), (HALF // 2, -HALF // 2), HALF, None)
+        raw_linear_bounds(replace(producer, scalar=(2, 2)), HALF // 2, -HALF // 2, HALF, None)
 
 
 def test_matrix_scan_consumes_rectangular_integer_rows_once():

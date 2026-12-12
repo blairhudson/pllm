@@ -174,10 +174,13 @@ uses a different numeric profile and cannot supply it.
 
 The checkpoint-free coefficient replay now hashes a bounded IEEE inventory
 against both source pins, then rehashes each tensor stream on every pass
-before releasing a witness. It scans original and gamma-weighted coefficients,
-checks signed prefixes before complete-dot floors, and adds projection bias
-after flooring. The generated grouped fixture uses two query heads and one KV
-head, biased file-backed `2 × 4` K/V projections, and a tied output head. Python
+before releasing a witness. One authenticated output-input replay per
+projection collects original and signed gamma-weighted statistics in separate
+column accumulators. After exhaustion, it reduces packed signed row sums to
+scalar extrema using the global maxima, checks signed prefixes separately from
+complete dots, floors complete bounds, and adds the separately read Q/K/V
+biases. RMS beta is zero. The generated grouped fixture uses two query heads and
+one KV head, biased file-backed `2 × 4` K/V projections, and a tied output head. Python
 pins the semantic plan, ordered ledger and ordinary Program and rejects
 same-extent coefficient replacement between authentication and replay. The
 existing affine-only substitution and all three ordinary tape cases stay in
@@ -191,14 +194,13 @@ cargo test --locked --offline -j 1 -p pllm-compiler --lib \
   fss_decoder::import::tests::mixed_ieee_grouped_1_plus_2_matches_independent_program_pin -- --exact
 ```
 
-Next checkpoint-free slice: cover the row-energy-only certificate for the tied
-embedding/head above `MAX_ROWS = 16,384`. Preserve exact maximum row energy
-and signed row bounds, omit the matrix operator proof, and verify that the
-head falls back to scalar-derived energy. The grouped fixture exercises the
-bounded matrix certificate; it still replays original, gamma-weighted and signed
-bounds separately. Full-width replay also needs the fused pass and read budget
-above, head-width-64 scale and pinned rotary inputs, and authenticated
-retained-descriptor integration.
+Next checkpoint-free slice: authenticate the tied embedding reread and cover the
+row-energy-only head above `MAX_ROWS = 16,384`. Preserve exact maximum row
+energy and signed row bounds, omit the matrix operator proof, and verify the
+scalar-derived energy fallback. Before any live command, qualify full-width
+GQA and head-width-64 scale/rotary with pinned inputs, exercise remaining
+numeric fallback cases, compare every node seal against the Rust discriminator,
+and integrate retained descriptors under the full-width read budget above.
 
 Then reuse `qualification_frames.py::WeightSpool` and the verified reader
 handoff in `supervised_quote.py`: wait for the reader, recheck the source lock,

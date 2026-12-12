@@ -27,6 +27,8 @@ SEQUENCE = 2
 PROFILE = b"fusefss.dense-rope-checked-energy-ring50-q12.v1"
 READ_BYTES = 128 << 10
 MAX_MATRIX_AXIS = 16_384
+SIGNED_SUM_BYTES = 16
+ROW_SUM_BYTES = 2 * SIGNED_SUM_BYTES
 
 
 def literal_coefficients(tensors):
@@ -169,25 +171,10 @@ class Matrix:
     @classmethod
     def scan(cls, rows, height, width):
         """Reduce ordered integer rows with one column accumulator and no matrix copy."""
-        if not 0 < height <= MAX_MATRIX_AXIS or not 0 < width <= MAX_MATRIX_AXIS:
-            raise ValueError("invalid matrix extent")
-        column_l1 = [0] * width
-        row_l1 = frobenius = max_row_energy = 0
+        scan = MatrixScan(height, width)
         for _, row in zip(range(height), rows, strict=True):
-            l1 = energy = 0
-            for column, value in zip(range(width), row, strict=True):
-                if not -(1 << 63) <= value < 1 << 63:
-                    raise ValueError("matrix coefficient exceeds signed64")
-                magnitude = abs(value)
-                l1 += magnitude
-                column_l1[column] += magnitude
-                energy += value * value
-            row_l1 = max(row_l1, l1)
-            frobenius += energy
-            max_row_energy = max(max_row_energy, energy)
-        if frobenius >= 1 << 128:
-            raise ValueError("matrix energy exceeds unsigned128")
-        return cls(height, width, row_l1, max(column_l1), frobenius, max_row_energy)
+            scan.push(row)
+        return scan.finish()
 
     def operator_bound(self):
         return min(self.row_l1 * self.column_l1, self.frobenius)
@@ -196,6 +183,50 @@ class Matrix:
         return u64(self.rows, self.columns) + b"".join(map(wide, (
             self.row_l1, self.column_l1, self.frobenius, self.max_row_energy,
         )))
+
+
+class MatrixScan:
+    def __init__(self, height, width):
+        if not 0 < height <= MAX_MATRIX_AXIS or not 0 < width <= MAX_MATRIX_AXIS:
+            raise ValueError("invalid matrix extent")
+        self.height = height
+        self.columns = [0] * width
+        self.row_l1 = self.frobenius = self.max_row_energy = 0
+
+    def push(self, row):
+        positive = negative = energy = 0
+        for column, value in zip(range(len(self.columns)), row, strict=True):
+            if not -(1 << 63) <= value < 1 << 63:
+                raise ValueError("matrix coefficient exceeds signed64")
+            positive += max(value, 0)
+            negative += min(value, 0)
+            self.columns[column] += abs(value)
+            energy += value * value
+        self.row_l1 = max(self.row_l1, positive - negative)
+        self.frobenius += energy
+        self.max_row_energy = max(self.max_row_energy, energy)
+        return positive, negative
+
+    def finish(self):
+        if self.frobenius >= 1 << 128:
+            raise ValueError("matrix energy exceeds unsigned128")
+        return Matrix(self.height, len(self.columns), self.row_l1, max(self.columns),
+                      self.frobenius, self.max_row_energy)
+
+
+def scan_projection(rows, height, width, gamma=None):
+    """Reduce one physical output-input stream, each row a replayable sequence."""
+    original = MatrixScan(height, width)
+    weighted = MatrixScan(height, width) if gamma is not None else None
+    signs = bytearray(height * ROW_SUM_BYTES)
+    for offset, row in zip(range(0, len(signs), ROW_SUM_BYTES), rows, strict=True):
+        positive, negative = original.push(row)
+        signs[offset:offset + ROW_SUM_BYTES] = (
+            wide(positive, signed=True) + wide(negative, signed=True)
+        )
+        if weighted is not None:
+            weighted.push(w * g for w, g in zip(row, gamma, strict=True))
+    return original.finish(), weighted.finish() if weighted is not None else None, signs
 
 
 @dataclass(frozen=True)
@@ -212,26 +243,11 @@ class Affine:
     beta_energy: int
 
     @classmethod
-    def derive(cls, norm, node, gamma, beta, rows, original):
-        beta_min = beta_max = None
-        beta_prefix = beta_energy = 0
-
-        def weighted_rows():
-            nonlocal beta_min, beta_max, beta_prefix, beta_energy
-            for row in rows:
-                total = 0
-                for weight, offset in zip(row, beta, strict=True):
-                    term = weight * offset
-                    total += term
-                    beta_prefix = max(beta_prefix, abs(term), abs(total))
-                beta_min = total if beta_min is None else min(beta_min, total)
-                beta_max = total if beta_max is None else max(beta_max, total)
-                beta_energy += total ** 2
-                yield (w * g for w, g in zip(row, gamma, strict=True))
-
-        weighted = Matrix.scan(weighted_rows(), original.rows, original.columns)
-        return cls(norm, node.code[2], node.code[3], norm_bounds(len(gamma))[1],
-                   weighted, original, beta_min, beta_max, beta_prefix, beta_energy)
+    def from_scan(cls, norm, node, original, weighted):
+        if node.code[3] != NO_TENSOR:
+            raise ValueError("checked-energy affine projection requires zero beta")
+        return cls(norm, node.code[2], NO_TENSOR, norm_bounds(original.columns)[1],
+                   weighted, original, 0, 0, 0, 0)
 
     def encode(self):
         return (
@@ -311,10 +327,8 @@ def norm_bounds(width):
     return ((-radius) // Q, radius // Q), normalized
 
 
-def raw_linear_bounds(node, row, radius, affine):
+def raw_linear_bounds(node, positive, negative, radius, affine):
     lo, hi = node.scalar
-    positive = sum(w for w in row if w > 0)
-    negative = sum(w for w in row if w < 0)
     prefixes = (min(lo, 0) * positive + max(hi, 0) * negative,
                 max(hi, 0) * positive + min(lo, 0) * negative)
     complete = (lo * positive + hi * negative, hi * positive + lo * negative)
@@ -326,12 +340,17 @@ def raw_linear_bounds(node, row, radius, affine):
     return clamp(*prefixes, radius), clamp(*complete, radius)
 
 
-def linear_bounds(node, rows, bias, matrix, affine):
+def linear_bounds(node, signs, bias, matrix, affine):
+    if len(signs) != matrix.rows * ROW_SUM_BYTES:
+        raise ValueError("projection row sums extent differs")
     radius = ceil_root(node.energy * matrix.max_row_energy)
 
     def output_ranges():
-        for row, offset in zip(rows, bias, strict=True):
-            _, (lower, upper) = raw_linear_bounds(node, row, radius, affine)
+        for start, offset in zip(range(0, len(signs), ROW_SUM_BYTES), bias, strict=True):
+            middle = start + SIGNED_SUM_BYTES
+            positive = int.from_bytes(signs[start:middle], "little", signed=True)
+            negative = int.from_bytes(signs[middle:start + ROW_SUM_BYTES], "little", signed=True)
+            _, (lower, upper) = raw_linear_bounds(node, positive, negative, radius, affine)
             yield interval(lower // Q + offset, upper // Q + offset)
 
     return union(output_ranges())
@@ -373,14 +392,11 @@ def lowered_nodes(plan, coefficients, rotary):
             if (height, width) != (shape[-1], a.shape[-1]):
                 raise ValueError("projection extent differs")
             offsets = (0,) * height if bias == NO_TENSOR else coefficients.vector(names[bias], height)
-            matrix = Matrix.scan(coefficients.rows(name), height, width)
-            if a.code[0] == 2:
-                # Checked-energy RMS admits no beta; projection bias is separate.
-                gamma = coefficients.vector(names[a.code[2]], width)
-                affine = Affine.derive(
-                    inputs[0], a, gamma, (0,) * width, coefficients.rows(name), matrix,
-                )
-            scalar = linear_bounds(a, coefficients.rows(name), offsets, matrix, affine)
+            gamma = coefficients.vector(names[a.code[2]], width) if a.code[0] == 2 else None
+            matrix, weighted, signs = scan_projection(coefficients.rows(name), height, width, gamma)
+            if weighted is not None:
+                affine = Affine.from_scan(inputs[0], a, matrix, weighted)
+            scalar = linear_bounds(a, signs, offsets, matrix, affine)
             squared = sum_energy(rescaled(a.energy * matrix.operator_bound(), height),
                                  row_energy(offsets))
             if affine:
