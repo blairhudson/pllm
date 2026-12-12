@@ -1836,7 +1836,15 @@ std::string rms_confirmation(const std::string& admission, const std::string& ta
     return generated_digest("pllm-openfhe-generated-rms-epoch-v1:" + admission + tag);
 }
 
-enum class RmsArm : uint8_t { Eval = 0, Identity = 1, Rotate = 2, Double = 3, Forward = 4, Reverse = 5 };
+enum class RmsArm : uint8_t {
+    Eval = 0, Identity = 1, Rotate = 2, Double = 3, Forward = 4, Reverse = 5,
+    GainBaseline = 6, GainPre = 7, GainPost = 8,
+};
+
+void append_rms_word(std::string& bytes, uint16_t word) {
+    bytes.push_back(static_cast<char>(word & 0xff));
+    bytes.push_back(static_cast<char>(word >> 8));
+}
 
 struct GeneratedRms {
     RmsStage stage;
@@ -1846,12 +1854,14 @@ struct GeneratedRms {
     bool identity() const { return arm == RmsArm::Identity; }
     bool ordered() const { return arm == RmsArm::Forward || arm == RmsArm::Reverse; }
     bool matched() const { return arm == RmsArm::Rotate || arm == RmsArm::Double || ordered(); }
-    bool uses_keys() const { return arm == RmsArm::Eval || arm == RmsArm::Rotate || ordered(); }
-    uint32_t entry_towers() const { return arm == RmsArm::Eval ? post_mlp_input_towers : towers(); }
+    bool gain_test() const { return arm == RmsArm::GainBaseline || arm == RmsArm::GainPre || arm == RmsArm::GainPost; }
+    bool uses_keys() const { return arm == RmsArm::Eval || arm == RmsArm::Rotate || ordered() || gain_test(); }
+    uint32_t entry_towers() const { return arm == RmsArm::Eval || gain_test() ? post_mlp_input_towers : towers(); }
+    uint16_t normalizer() const { return arm == RmsArm::GainBaseline ? 1 : 16; }
 
     void validate() const {
         index();
-        require(arm == RmsArm::Eval || identity() || (matched() && stage == RmsStage::Reduced),
+        require(arm == RmsArm::Eval || identity() || ((matched() || gain_test()) && stage == RmsStage::Reduced),
                 "invalid generated RMS arm for terminal record");
     }
 
@@ -1895,6 +1905,23 @@ struct GeneratedRms {
             : "4e1b6039eec7874ac5316f2e5d21e710c20086c600854040dab5b356b8130b1d";
     }
 
+    const char* residual_digest() const {
+        constexpr const char* digests[] = {
+            "9e3875b2767966f5d98ed508b6fd94a025d5022a9c1816205c3ceeca83d2fde7",
+            "80b5d12228c3f16a9c068f30ab5451f730a533a8b86cef4b36f890eae775f0fc",
+        };
+        return digests[phase];
+    }
+
+    const char* prefix_digest() const {
+        constexpr const char* digests[] = {
+            "5e441e07c5ad688ee438d44277336751ab2b5e7bc9d347489a2113aa464b8da7",
+            "5cbee70de3ede69ec74a43a8239a329a2d607a2c1849f30dd0ede8944c68abd6",
+            "007fc565b29f1ff0a385b2176be3500ed854deb405365cc8bf560f5441ad3926",
+        };
+        return digests[static_cast<uint8_t>(arm) - static_cast<uint8_t>(RmsArm::GainBaseline)];
+    }
+
     uint32_t frame() const {
         return 0x524d0000 | (static_cast<uint32_t>(arm) << 9) | (uint32_t{phase} << 8) |
                static_cast<uint8_t>(stage);
@@ -1913,6 +1940,13 @@ struct GeneratedRms {
         if (ordered()) {
             result += suffix_digest();
         }
+        if (gain_test()) {
+            result += residual_digest();
+            result += prefix_digest();
+            append_rms_word(result, static_cast<uint16_t>(frame()));
+            append_rms_word(result, static_cast<uint16_t>(frame() >> 16));
+            append_rms_word(result, normalizer());
+        }
         return result;
     }
 };
@@ -1921,6 +1955,11 @@ void rms_stage_client(const double* inputs, double* decoded, int send, int recei
     require(generated_digest(inputs, residual_phases * refresh_slots) == rms_fixture_digest,
             "input does not match the generated RMS fixture");
     const auto* operand = inputs + selected.phase * refresh_slots;
+    if (selected.gain_test()) {
+        require(generated_digest(operand, refresh_slots) == selected.residual_digest() &&
+                    std::all_of(operand, operand + refresh_slots, [](double x) { return std::abs(x) <= 1.0 / 16; }),
+                "input does not match the bounded generated RMS gain operand");
+    }
     if (selected.identity() || selected.matched()) {
         operand = inputs + residual_phases * refresh_slots;
         require(generated_digest(operand, refresh_slots) ==
@@ -2053,6 +2092,19 @@ PackedPlan matched_rms_reduction(const PackedPlan& admitted, const GeneratedRms&
     return plan;
 }
 
+std::string rms_arithmetic_digest(const PackedPlan& plan) {
+    // Canonical unary PackedSchedule encoding for add/multiply/rotate.
+    std::string encoded;
+    append_rms_word(encoded, static_cast<uint16_t>(plan.steps.size()));
+    for (const auto& step : plan.steps) {
+        require(step.coefficients.empty(), "unexpected generated RMS coefficient payload");
+        append_rms_word(encoded, static_cast<uint16_t>(step.op));
+        append_rms_word(encoded, step.left);
+        append_rms_word(encoded, step.rhs);
+    }
+    return generated_digest(encoded);
+}
+
 PackedPlan ordered_rms_reduction(const PackedPlan& suffix, const GeneratedRms& selected) {
     // Each block rotates the preceding sum through a whole chain, then adds
     // that arm back to the same sum. Verify topology before rebasing it.
@@ -2087,21 +2139,81 @@ PackedPlan ordered_rms_reduction(const PackedPlan& suffix, const GeneratedRms& s
         }
     }
 
-    // Canonical unary PackedSchedule encoding: u16 count, then u16 op,
-    // left and RHS for each add or rotate; no coefficient payload.
-    std::string encoded;
-    const auto append = [&](uint16_t word) {
-        encoded.push_back(static_cast<char>(word & 0xff));
-        encoded.push_back(static_cast<char>(word >> 8));
-    };
-    append(static_cast<uint16_t>(plan.steps.size()));
-    for (const auto& step : plan.steps) {
-        append(static_cast<uint16_t>(step.op));
-        append(step.left);
-        append(step.rhs);
-    }
-    require(generated_digest(encoded) == selected.suffix_digest(), "generated RMS executable suffix digest mismatch");
+    require(rms_arithmetic_digest(plan) == selected.suffix_digest(), "generated RMS executable suffix digest mismatch");
     return plan;
+}
+
+PackedPlan gain_rms_prefix(const PackedPlan& admitted, const GeneratedRms& selected) {
+    constexpr uint16_t square = static_cast<uint8_t>(RmsStage::Square);
+    constexpr uint16_t reduced = static_cast<uint8_t>(RmsStage::Reduced);
+    PackedPlan plan{{}, {0}};
+    std::array<uint16_t, reduced + 1> mapped{};
+    std::vector<uint32_t> towers{selected.entry_towers()};
+    const auto append = [&](PackedStep step) {
+        ++plan.uses[step.left];
+        if (is_binary(step.op)) {
+            ++plan.uses[step.rhs];
+        }
+        towers.push_back(step.towers);
+        plan.steps.push_back(std::move(step));
+        plan.uses.push_back(0);
+        return static_cast<uint16_t>(plan.steps.size());
+    };
+    for (uint16_t record = 1; record <= reduced; ++record) {
+        auto step = admitted.steps.at(record - 1);
+        step.left = mapped.at(step.left);
+        if (is_binary(step.op)) {
+            step.rhs = mapped.at(step.rhs);
+        }
+        mapped[record] = append(std::move(step));
+        if ((record == square && selected.arm == RmsArm::GainPre) ||
+            (record == reduced && selected.arm == RmsArm::GainPost)) {
+            for (int i = 0; i < 4; ++i) {
+                const auto source = mapped[record];
+                mapped[record] = append({PackedOp::Add, source, source, selected.towers(), {}});
+            }
+        }
+    }
+    require(rms_arithmetic_digest(plan) == selected.prefix_digest(), "generated RMS executable prefix digest mismatch");
+    auto uses = plan.uses;
+    auto live = towers.front();
+    auto peak = live;
+    const auto retire = [&](uint16_t id) {
+        if (--uses[id] == 0) {
+            live -= towers[id];
+        }
+    };
+    for (const auto& step : plan.steps) {
+        live += step.towers;
+        peak = std::max(peak, live);
+        retire(step.left);
+        if (is_binary(step.op)) {
+            retire(step.rhs);
+        }
+    }
+    require(peak == 57 && live == selected.towers(), "generated RMS gain prefix liveness differs");
+    return plan;
+}
+
+void check_rms_gain_headroom(const CryptoContext<DCRTPoly>& context, const GeneratedRms& selected) {
+    const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const auto& basis = crypto->GetElementParams()->GetParams();
+    const auto check = [&](uint32_t towers, uint32_t degree, double slot_bound) {
+        double modulus_bits = 0;
+        for (uint32_t i = 0; i < towers; ++i) {
+            modulus_bits += basis.at(i)->GetModulus().GetMSB() - 1;
+        }
+        const auto scale = crypto->GetScalingFactorReal(basis.size() - towers);
+        // Charge a full ring factor for the inverse embedding, plus one bit
+        // for rounding. This checks ideal coefficients, not ciphertext noise.
+        const auto bound = std::log2(slot_bound) + degree * std::log2(scale) +
+                           std::log2(context->GetRingDimension()) + 1;
+        require(std::isfinite(bound) && bound < modulus_bits - 1, "generated RMS gain ideal slot headroom exhausted");
+    };
+    // |input| <= 1/16, existing gain 16, then a square at degree 2
+    // before rescale. Each lane sums at most 128 unit squares.
+    check(selected.entry_towers(), 2, 1);
+    check(selected.towers(), 1, 128 * selected.normalizer());
 }
 
 void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& selected) {
@@ -2114,6 +2226,10 @@ void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& select
     }
     if (selected.ordered()) {
         plan = ordered_rms_reduction(plan, selected);
+    }
+    if (selected.gain_test()) {
+        plan = gain_rms_prefix(plan, selected);
+        check_rms_gain_headroom(context, selected);
     }
     std::string{}.swap(bytes);
     auto admission = selected.binding();
@@ -2158,7 +2274,7 @@ void rms_stage_evaluator(int plan_fd, int scratch_fd, const GeneratedRms& select
             keys->enter(KeyStage::Mlp);
         }
         return evaluate_packed_plan(context, plan, std::move(inputs), true,
-                                    selected.matched() ? nullptr : &selected.stage);
+                                    selected.matched() || selected.gain_test() ? nullptr : &selected.stage);
     };
     Ciphertext<DCRTPoly> terminal;
     if (!selected.uses_keys()) {
@@ -2809,12 +2925,13 @@ extern "C" int pllm_openfhe_rms_stage_client(
     const double* inputs, std::size_t input_words, double* output, std::size_t output_words,
     int send, int receive, uint8_t phase, uint8_t record, uint8_t arm) noexcept {
     try {
-        require(inputs && output && input_words == (residual_phases + (arm != 0)) * refresh_slots &&
-                    output_words == refresh_slots && send > 2 && receive > 2 && send != receive &&
+        require(inputs && output && output_words == refresh_slots && send > 2 && receive > 2 && send != receive &&
                     phase < residual_phases,
                 "invalid generated RMS client configuration");
         const GeneratedRms selected{static_cast<RmsStage>(record), phase, static_cast<RmsArm>(arm)};
         selected.validate();
+        require(input_words == (residual_phases + (selected.identity() || selected.matched())) * refresh_slots,
+                "invalid generated RMS client input count");
         rms_stage_client(inputs, output, send, receive, selected);
         return 0;
     } catch (const std::exception& error) {

@@ -275,7 +275,8 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
                           else MAX_PACKED_VALUES * UNARY_INPUT_TOWERS << 20)
     if rms_stage_42 is not None:
         arm, phase, record = rms_stage_42
-        if (arm not in ("eval", "identity", "rotate", "double", "forward", "reverse")
+        if (arm not in ("eval", "identity", "rotate", "double", "forward", "reverse",
+                        "gain-baseline", "gain-pre", "gain-post")
                 or type(phase) is not int or phase not in (0, 1)
                 or type(record) is not int or record not in (5, 21, 113, 114)
                 or (arm not in ("eval", "identity") and record != 21)):

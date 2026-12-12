@@ -3,6 +3,7 @@
 import argparse
 from hashlib import blake2b, sha256
 import json
+from math import fsum
 import os
 from pathlib import Path
 from struct import unpack_from
@@ -11,9 +12,10 @@ from time import monotonic, perf_counter
 import numpy as np
 
 from examples.benchmarks.openfhe_ckks_continuation import (
-    CONTINUATION_LAUNCH_FLOOR, KEY_SPOOL_CACHE_ALLOWANCE, _encode_report, supervise_ckks_control,
+    CONTINUATION_LAUNCH_FLOOR, KEY_SPOOL_CACHE_ALLOWANCE, _encode_report, _schedule_quote, supervise_ckks_control,
 )
 from examples.benchmarks.openfhe_identity_floor_42 import error_components
+from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
 from examples.benchmarks.openfhe_post_mlp_42 import (
     RMS_TOWERS, ROWS, SLOTS, STRIDE, TERMINAL_TOWERS, TIMEOUT, TRAINED_POST_RMS, WIDTH,
     fixture, resource_quote as composed_quote,
@@ -30,6 +32,7 @@ COMPARISONS = {
     "gamma-mask": ("pre_mask", "masked"),
     "reduction": ("reduced",),
     "reduction-order": ("reduced",),
+    "reduction-gain": ("reduced",),
 }
 REDUCTION_GAIN = 128
 REDUCTION_OPERAND_DIGESTS = (
@@ -40,6 +43,15 @@ REDUCTION_ORDER_DIGESTS = {
     "forward": "c2d280f9da65cb240ff36f7a2415bdd771e730ecaf89b686128bf9bd766ec217",
     "reverse": "4e1b6039eec7874ac5316f2e5d21e710c20086c600854040dab5b356b8130b1d",
 }
+REDUCTION_GAIN_PREFIXES = {
+    "gain-baseline": (None, 1, "5e441e07c5ad688ee438d44277336751ab2b5e7bc9d347489a2113aa464b8da7"),
+    "gain-pre": (5, 16, "5cbee70de3ede69ec74a43a8239a329a2d607a2c1849f30dd0ede8944c68abd6"),
+    "gain-post": (21, 16, "007fc565b29f1ff0a385b2176be3500ed854deb405365cc8bf560f5441ad3926"),
+}
+GAIN_RESIDUAL_DIGESTS = (
+    "9e3875b2767966f5d98ed508b6fd94a025d5022a9c1816205c3ceeca83d2fde7",
+    "80b5d12228c3f16a9c068f30ab5451f730a533a8b86cef4b36f890eae775f0fc",
+)
 
 
 def _clear_stages(data, plan):
@@ -161,6 +173,56 @@ def _lane_errors(actual, clear):
     }
 
 
+def _gain_reference(data, phase):
+    operand = data[phase * SLOTS * 8 : (phase + 1) * SLOTS * 8]
+    residual = np.frombuffer(operand, dtype="<f8").reshape(WIDTH, STRIDE)
+    if (blake2b(operand, digest_size=32).hexdigest() != GAIN_RESIDUAL_DIGESTS[phase]
+            or not np.all(np.abs(residual) <= 1 / 16) or np.any(residual[:, ROWS:])):
+        raise ValueError("not the bounded generated RMS gain operand")
+    return np.tile([fsum((TRAINED_POST_RMS.gain * float(x)) ** 2 for x in lane)
+                    for lane in residual.T], WIDTH)
+
+
+def _gain_prefix_quotes(plan, phase):
+    # The first 21 records of the admitted phase contain no coefficient payloads.
+    offset = 0
+    if phase == 1:
+        count, = unpack_from("<H", plan, offset)
+        offset += 2
+        for _ in range(count):
+            op, = unpack_from("<H", plan, offset)
+            offset += 6 + {2: 8, 3: SLOTS * 8, 6: SLOTS * 8}.get(op, 0)
+    quotes = {}
+    for arm, (insert_after, normalizer, digest) in REDUCTION_GAIN_PREFIXES.items():
+        packed = PackedSchedule(SLOTS, 20, unary=True)
+        mapped = [0]
+        for record in range(1, 22):
+            op, left, rhs = unpack_from("<HHH", plan, offset + 2 + 6 * (record - 1))
+            if op == 5:
+                result = packed.rotate(mapped[left], rhs)
+            elif op == 1:
+                result = packed.multiply(mapped[left], mapped[rhs])
+            elif op == 0:
+                result = packed.add(mapped[left], mapped[rhs])
+            else:
+                raise ValueError("unexpected generated RMS gain operation")
+            if record == insert_after:
+                for _ in range(4):
+                    result = packed.add(result, result)
+            mapped.append(result)
+        encoded = packed.encode(result, output_towers=19)
+        quote = _schedule_quote(packed, result)
+        if blake2b(encoded, digest_size=32).hexdigest() != digest or quote["live_towers"] != 57:
+            raise ValueError("generated RMS executable prefix digest or liveness mismatch")
+        quotes[arm] = {**quote, "executable_prefix_blake2b256": digest, "normalizer": normalizer}
+    return quotes
+
+
+def _gain_metrics(actual, clear):
+    return {**_full_slot_errors(actual, clear), **_reduction_geometry(actual),
+            "errors_by_lane_region": _lane_errors(actual, clear)}
+
+
 def _compare(comparison, observed, clear, gamma):
     upstream, downstream = observed
     if comparison == "square-sum":
@@ -221,9 +283,22 @@ def live(probe, comparison, phase, replicate, *, deadline=None):
     reference, gamma = _clear_stages(data, plan)
     clear = [reference[phase, tuple(STAGES).index(stage)] for stage in stages]
     ordered = comparison == "reduction-order"
+    gain_test = comparison == "reduction-gain"
     matched = ordered or comparison == "reduction"
     operand = _reduction_operand(clear[0], phase) if matched else None
     quote = resource_quote(data, plan, schedule)
+    if gain_test:
+        clear = [_gain_reference(data, phase)]
+        gain_quotes = _gain_prefix_quotes(plan, phase)
+        # Prefix peaks are below the existing full-plan budget; all three
+        # keyed pairs retire serially. No extra spool or ciphertext is held.
+        quote["gain_arms"] = {
+            arm: {**prefix, "estimated_peak_bytes": quote["estimated_peak_bytes"],
+                  "minimum_scratch_disk_bytes": quote["minimum_scratch_disk_bytes"],
+                  "input_ciphertext_coefficient_bytes": 40 << 20,
+                  "terminal_reply_pair_bytes": quote["terminal_reply_pair_bytes"]}
+            for arm, prefix in gain_quotes.items()
+        }
 
     def measure(resources):
         resources.remaining(work_deadline)
@@ -243,12 +318,14 @@ def live(probe, comparison, phase, replicate, *, deadline=None):
         for stage, reference_slots in zip(stages, clear, strict=True):
             record, towers = STAGES[stage]
             stage_report = {"record": record, "towers": towers, "level": 54 - towers, "degree": 1}
-            if ordered:
+            if gain_test:
+                arms = REDUCTION_GAIN_PREFIXES
+            elif ordered:
                 arms = (*REDUCTION_ORDER_DIGESTS, "identity")
             else:
                 arms = ("rotate", "double", "identity") if matched else ("eval", "identity")
             for arm in arms:
-                if arm in ("eval", "rotate", *REDUCTION_ORDER_DIGESTS):
+                if gain_test or arm in ("eval", "rotate", *REDUCTION_ORDER_DIGESTS):
                     resources.remaining(work_deadline)
                     check_scratch(scratch_fd)
                 payload = data
@@ -266,17 +343,36 @@ def live(probe, comparison, phase, replicate, *, deadline=None):
                 actual = np.frombuffer(output, dtype="<f8")
                 if actual.shape != (SLOTS,) or not np.isfinite(actual).all():
                     raise ValueError("expected one finite full-slot generated RMS terminal")
+                elapsed = perf_counter() - started
+                if gain_test:
+                    normalizer = gain_quotes[arm]["normalizer"]
+                    stage_report[arm] = {
+                        **gain_quotes[arm],
+                        "raw": _gain_metrics(actual, reference_slots * normalizer),
+                        "unscaled": _gain_metrics(actual / normalizer, reference_slots),
+                        "role_launch_through_both_joins_seconds": elapsed,
+                    }
+                    continue
                 stage_report[arm] = {
                     **_full_slot_errors(actual, reference_slots),
                     **(_reduction_geometry(actual) if record == 21 else {}),
-                    "role_launch_through_both_joins_seconds": perf_counter() - started,
+                    "role_launch_through_both_joins_seconds": elapsed,
                 }
                 if ordered:
                     stage_report[arm]["errors_by_lane_region"] = _lane_errors(actual, reference_slots)
                 if arm == "eval":
                     observed.append(actual)
             reports[stage] = stage_report
-        if matched:
+        if gain_test:
+            comparison_report = {
+                "operand_blake2b256": GAIN_RESIDUAL_DIGESTS[phase],
+                "comparison_basis": "independent key epochs and encryptions; post-tree gain is a matched negative",
+                "square_towers": [20, 19],
+                "matched_schedule": {"rotation_keys": [32, 64, 256, 512, 2048], "relinearization_keys": 1,
+                                     "key_switches": 9},
+                "ideal_slot_bounds_not_noise": {"pre_rescale_square": 1, "boosted_terminal": 2048},
+            }
+        elif matched:
             comparison_report = {
                 "operand_blake2b256": REDUCTION_OPERAND_DIGESTS[phase],
                 "gain": REDUCTION_GAIN,

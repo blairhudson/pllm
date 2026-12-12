@@ -531,6 +531,9 @@ fn run_generated_rms(
         "double" => 3,
         "forward" => 4,
         "reverse" => 5,
+        "gain-baseline" => 6,
+        "gain-pre" => 7,
+        "gain-post" => 8,
         _ => return Err("invalid generated RMS arm"),
     };
     let (phase, record) = rest
@@ -568,7 +571,7 @@ fn run_generated_rms(
             // native digest checks still admit only the pinned clear bytes.
             let inputs = read_residual_fixture(
                 RESIDUAL_SLOTS,
-                RESIDUAL_PHASES + usize::from(arm != 0),
+                RESIDUAL_PHASES + usize::from((1..=5).contains(&arm)),
                 if arm == 1 { 20.0 } else { 2.0 },
             )?;
             let mut output = vec![f64::NAN; RESIDUAL_SLOTS];
