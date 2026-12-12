@@ -39,9 +39,13 @@ fn exact_oracle(provider: u128, client: u128) -> i64 {
 }
 
 fn staged_result(provider_phase: u128, client_phase: u128) -> i64 {
-    let ([mut client, mut provider], resources) = parties();
     let provider_input = local_words(provider_phase, Provider);
     let client_input = local_words(client_phase, Client);
+    staged_words(provider_input, client_input)
+}
+
+fn staged_words(provider_input: [u64; 3], client_input: [u64; 3]) -> i64 {
+    let ([mut client, mut provider], resources) = parties();
     let client_start = client.start(&client_input).unwrap();
     let provider_start = provider.start(&provider_input).unwrap();
     assert_eq!(
@@ -73,6 +77,31 @@ fn staged_result(provider_phase: u128, client_phase: u128) -> i64 {
     ));
     // Test-only assembly, after both roles have consumed their material.
     client_share[0].wrapping_add(provider_share[0]) as i64
+}
+
+#[test]
+fn generated_role_local_crt_divmod_handoff() {
+    // Exact words pinned by test_native_carry_handoff_words in the generated
+    // Python polynomial fixture (provider first, client second).
+    for (provider, client, expected) in [
+        (
+            [5_145_896_379, 14_367_649_644, 185_795_773],
+            [4_330_766_764, 19_991_928_981, 902_348_484],
+            14_451_584,
+        ),
+        (
+            [43_698_795_267, 49_429_757_602, 624_057_014],
+            [51_782_165_911, 53_648_978_272, 435_184_074],
+            -14_451_584,
+        ),
+        (
+            [42_682_382_716, 62_369_582_303, 1_010_802_892],
+            [44_156_167_813, 6_349_574_946, 351_143_275],
+            288_253_495,
+        ),
+    ] {
+        assert_eq!(staged_words(provider, client), expected);
+    }
 }
 
 #[test]

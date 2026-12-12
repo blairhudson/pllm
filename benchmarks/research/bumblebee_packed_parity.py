@@ -19,6 +19,8 @@ from benchmarks.research import bumblebee_blinded_phase as phase
 
 
 LANES = 256
+PACKED_ADDRESSES = tuple((0, lane) for lane in range(LANES))
+MODES = ("symmetric_q", "public_qp_to_q")
 KEY_MODULI = (*phase.DATA_MODULI, phase.SPECIAL_MODULUS)
 TENSEAL_COMMIT = "c394345018f780821701771523b04f735f6a8384"
 SEAL_COMMIT = "02a5c345a48281da2cdd382daec0ece02a3fae3f"
@@ -394,7 +396,7 @@ def run_block(pair, packing, seal, util, native, mode, directory, check):
             return product
 
         packed, addresses, count = packing.pack_lwes_owned(*args, take_product=take, **kwargs)
-        require(not result and addresses == [(0, i) for i in range(LANES)] and count == operations,
+        require(not result and addresses == list(PACKED_ADDRESSES) and count == operations,
                 "unexpected pre-mask callback or packed address schedule")
         check_ciphertext(seal, context, packed)
         plain = decrypted_coefficients(seal, decryptor, packed, LANES)
@@ -425,7 +427,7 @@ def run_reviewed(record, digest, directory, resources):
     require(pair.packing is packing, "loaded projection packing binding mismatch")
     try:
         modes = {}
-        for mode in ("symmetric_q", "public_qp_to_q"):
+        for mode in MODES:
             mode_start = monotonic()
             modes[mode] = run_block(pair, packing, seal, util, native, mode, directory, check)
             modes[mode]["elapsed_seconds"] = monotonic() - mode_start

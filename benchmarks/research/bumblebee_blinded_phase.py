@@ -122,9 +122,17 @@ def exchange_fixture(modulus, a, b, cp, c0, c1, secret):
     cc = combine(modulus, sub, negacyclic(a, b, modulus), cp)
     d = combine(modulus, sub, c1, a)
     e = combine(modulus, sub, secret, b)
-    provider = combine(modulus, add, combine(modulus, add, c0, cp), negacyclic(a, e, modulus))
-    client = combine(modulus, add, cc, negacyclic(d, secret, modulus))
+    provider = provider_phase_share(modulus, c0, a, cp, e)
+    client = client_phase_share(modulus, secret, cc, d)
     return ProviderView(c0, c1, a, cp, d, e, provider), ClientView(secret, b, cc, e, d, client)
+
+
+def provider_phase_share(modulus, c0, a, cp, e):
+    return combine(modulus, add, combine(modulus, add, c0, cp), negacyclic(a, e, modulus))
+
+
+def client_phase_share(modulus, secret, cc, d):
+    return combine(modulus, add, cc, negacyclic(d, secret, modulus))
 
 
 def local_words(share, modulus, plaintext, limb_bits, *, round_here):

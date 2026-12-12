@@ -391,6 +391,40 @@ scratch. This run establishes local generated parity. Protected
 cross-process carry, trained-input admission, and end-to-end Qwen
 parity remain unverified.
 
+## Generated role-local CRT/divmod handoff
+
+`benchmarks/research/bumblebee_private_return.py` builds carry input from
+each role's own first-data RNS limbs after `D = c1 − a` and `E = s − b`.
+Each role computes its own polynomial contribution, performs canonical
+CRT in `q0, q1` order, and submits `[lo36, hi36, quotient]` in the pinned
+`(0, 0)` through `(0, 255)` packed address order. Only the provider adds
+`floor(Q/2)` before divmod. A test-only dealer issues the independent pads
+and product shares. Role state retires on finish, refusal or abort.
+
+Generated tests cover 256 lanes under each mode identifier, including both
+signed dot extrema, centered edges, wrap, and the ideal near-half
+control. The mock carry returns ring-64 shares; tests run the independent
+signed-convolution/CRT/rounding oracle after both roles finish. Header
+faults cover plan, mode, BFV profile, key epoch, request, address/order,
+role, stage, shape and noncanonical limbs. A second-role failure vetoes
+joint publication even after the first role has finished its local work.
+Three exact generated word pairs also pin the Rust handoff regression,
+which remains unrun. The seven earlier Rust label tests are recorded in
+`1e33074c`. These synthetic mode labels do not establish BFV mode parity;
+the linked BFV result above remains a separate single-process test.
+
+`python -m pytest -q tests/test_bumblebee_private_return.py` passed **20**.
+Together with `tests/test_bumblebee_blinded_phase.py` and
+`tests/test_bumblebee_packed_parity.py`, excluding
+`live_generated_packed_parity`, the suite passed **53**, with **1 deselected**.
+
+Next seam: bind these role-local words and selected addresses to native
+carry material and live peer frames. This requires independent issuer
+custody, an independently reviewed authenticated material codec and
+transport, and dual completion before publication. The generated envelope
+checks establish expected metadata equality only. Ordered radix join and
+exact floor25 still need private composition.
+
 ## Generated native carry slice
 
 [`shared_coefficient_carry`][nativecarry] starts at the three post-divmod
