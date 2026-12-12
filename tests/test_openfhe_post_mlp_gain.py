@@ -208,6 +208,73 @@ def test_mixed_generated_packed_replay_checks_all_rows_and_slots():
     assert np.abs(sparse).max() == 2 * np.abs(dense).max()
 
 
+@pytest.mark.parametrize("widen_first_decode", [False, True], ids=["4-1-1", "decode-uses-four-lanes"])
+def test_mixed_packed_mlp_masks_match_serialized_diagonals(monkeypatch, widen_first_decode):
+    baseline = gain.mixed_comparison()
+    _, plan, _, _ = control.fixture()
+    _, offset = gain._records(plan, 0, 114)
+    _, offset = gain._records(plan, offset, 114)
+    suffix = plan[offset:]
+    assert sha256(suffix).hexdigest() == gain.SUFFIX_SHA256
+    _, offset = gain._records(suffix, 0, 26)
+    gate, up, down = np.frombuffer(suffix, dtype="<f8", offset=offset).reshape(3, control.WIDTH, control.WIDTH)
+
+    projections = (("gate", gate), ("up", up), ("down", down))
+    calls = iter(
+        (phase, lanes, group)
+        for phase, lanes in enumerate((4, 1, 1))
+        for group in (projections[:2], projections[2:])
+    )
+    dense_tiles = gain._dense_tiles
+    checked = {}
+    mismatches = {}
+
+    def inspect_tiles(arithmetic, source, diagonals, active_rows, stride, babies):
+        phase, lanes, group = next(calls)
+        assert (stride, babies) == (control.STRIDE, 8)
+        # BSGS visits giant blocks in reverse, but baby steps in forward order.
+        ordered = [
+            (name, weights)
+            for name, tile in group
+            for weights in tile.reshape(-1, 8, control.WIDTH)[::-1].reshape(-1, control.WIDTH)
+            if weights.any()
+        ]
+        expected = iter(ordered)
+        lane_mask = np.arange(stride) < lanes
+        multiply_plain = arithmetic.multiply_plain
+
+        def inspect_mask(value, coefficients):
+            name, weights = next(expected)
+            key = phase, name
+            checked[key] = checked.get(key, 0) + 1
+            mask = np.asarray(coefficients).reshape(control.WIDTH, stride)
+            if not np.array_equal(mask, np.where(lane_mask, weights[:, None], 0.0)):
+                mismatches[key] = mismatches.get(key, 0) + 1
+            return multiply_plain(value, coefficients)
+
+        if widen_first_decode and phase == 1:
+            active_rows = 4
+        with monkeypatch.context() as patch:
+            patch.setattr(arithmetic, "multiply_plain", inspect_mask)
+            yield from dense_tiles(arithmetic, source, diagonals, active_rows, stride, babies)
+        assert next(expected, None) is None, "missing dense multiply_plain call"
+
+    monkeypatch.setattr(gain, "_dense_tiles", inspect_tiles)
+    observed = gain.mixed_comparison()
+    assert next(calls, None) is None
+    assert checked == {
+        (phase, name): np.count_nonzero(tile.any(axis=1))
+        for phase in range(3) for name, tile in projections
+    }
+    assert all(checked.values())
+    assert observed == baseline
+    assert observed["phases"][1]["max_abs_inactive_by_terminal"] == [0, 0]
+    if widen_first_decode:
+        assert mismatches == {key: count for key, count in checked.items() if key[0] == 1}
+    else:
+        assert not mismatches, f"serialized dense masks differ by phase and projection: {mismatches}"
+
+
 @pytest.mark.parametrize(("fault", "message"), [
     ("order", "mixed fixture digest drift"),
     ("shape", "invalid generated post-MLP rows"),
