@@ -389,7 +389,26 @@ def test_sealed_generated_quote_cadence_and_refusals(sealed, monkeypatch):
     assert quote["ciphertext_spool_bytes"] == (246 << 20) + 72
     assert quote["disk_bytes"] == 3_158_940_715
     assert quote["conservative_disk_bytes"] == 3_159_039_018 < quote["minimum_scratch_disk_bytes"] == 3 << 30
-    assert quote["memory"]["estimated_peak_bytes"] == 7_744_199_620
+    assert quote["client_encrypt_bytes"] == {"source": 432 * mib, "skip": 214 * mib}
+    assert quote["evaluation_owners"] == {
+        "installed_keys": 7 * 296 * mib,
+        "key_import_or_hybrid_scratch": 296 * mib,
+        "evaluator_arithmetic_scratch": 416 * mib,
+        "evaluator_live_coefficients": 2 * 634 * mib,
+        "client_ingress_encryption": 8 * 54 * mib,
+        "client_streamed_ciphertext": 2 * 54 * mib,
+    }
+    assert quote["concurrent_stage_bytes"]["evaluation"] == 4_815_060_992
+    assert quote["concurrent_stage_bytes"]["key_ingress"] == (2 * 296 + 512) * mib
+    assert quote["plan_copy_bytes"] == dict.fromkeys(
+        ("parent_payload", "native_read_buffer", "native_stream", "decoded_tables"), 107_682_786,
+    )
+    assert quote["allowance_bytes"]["plan_copies"] == 430_731_144
+    assert quote["allowance_bytes"]["decoded_plan_metadata"] == mib
+    subtotal = sum(quote["common_bytes"].values()) + 4_815_060_992 + sum(quote["allowance_bytes"].values())
+    assert subtotal == 6_314_897_360
+    assert quote["memory"]["estimated_peak_bytes"] == subtotal + (subtotal + 3) // 4 == 7_893_621_700
+    assert (8 << 30) - quote["memory"]["estimated_peak_bytes"] == 696_312_892
     assert quote["memory"]["launch_available_bytes"] == 9_219_061_234
     assert quote["memory"]["host_reserve_bytes"] == 1 << 30
     with pytest.raises(ValueError, match="ciphertext cadence has unpriced overlap"):
@@ -400,7 +419,7 @@ def test_sealed_generated_quote_cadence_and_refusals(sealed, monkeypatch):
         patch.setattr(upstream, "TRAINED_LIVE_SCRATCH_FLOOR", quote["conservative_disk_bytes"] - 1)
         with pytest.raises(ValueError, match="scratch estimate exceeds"):
             upstream._sealed_continuation_quote(candidate)
-    monkeypatch.setattr("examples.benchmarks.openfhe_refresh_roles.REFRESH_RSS_CAP", 7_744_199_619)
+    monkeypatch.setattr("examples.benchmarks.openfhe_refresh_roles.REFRESH_RSS_CAP", 7_893_621_699)
     with pytest.raises(ValueError, match="sampled RSS cap"):
         upstream._sealed_continuation_quote(candidate)
 

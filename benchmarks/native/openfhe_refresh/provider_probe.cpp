@@ -2138,8 +2138,10 @@ void write_q54_request_operand(std::ostream& request, const CryptoContext<DCRTPo
                                const Ciphertext<DCRTPoly>& value) {
     require(value && value->GetKeyTag() == epoch, "Q54 request operand belongs to another epoch");
     const auto towers = q54_request_towers(operand);
+    const auto frame_id = q54_request_frame(phase, operand);
+    require(static_cast<bool>(request.put(static_cast<char>(frame_id & 0xff))), "Q54 request header write failed");
     const auto digest = pllm::openfhe::write_bound_ciphertext_frame(
-        request, q54_request_frame(phase, operand), epoch, *ciphertext_basis(context, towers),
+        request, frame_id, epoch, *ciphertext_basis(context, towers),
         [&](std::ostream& frame) { write_refresh_ciphertext(frame, context, value, towers, refresh_slots, true); });
     require(static_cast<bool>(request.write(reinterpret_cast<const char*>(digest.data()), digest.size())),
             "Q54 request digest write failed");
@@ -2148,9 +2150,11 @@ void write_q54_request_operand(std::ostream& request, const CryptoContext<DCRTPo
 Ciphertext<DCRTPoly> read_q54_request_operand(std::istream& request, const CryptoContext<DCRTPoly>& context,
                                             const std::string& epoch, uint32_t phase, Q54RequestOperand operand) {
     const auto towers = q54_request_towers(operand);
+    const auto frame_id = q54_request_frame(phase, operand);
+    require(request.get() == static_cast<int>(frame_id & 0xff), "Q54 request role or phase differs");
     Ciphertext<DCRTPoly> value;
     const auto digest = pllm::openfhe::read_bound_ciphertext_frame(
-        request, q54_request_frame(phase, operand), epoch, *ciphertext_basis(context, towers),
+        request, frame_id, epoch, *ciphertext_basis(context, towers),
         [&](std::istream& frame) { value = read_refresh_ciphertext(frame, context, epoch, towers, refresh_slots, true); });
     pllm::openfhe::RecordDigest received{};
     require(static_cast<bool>(request.read(reinterpret_cast<char*>(received.data()), received.size())) &&
@@ -2186,7 +2190,7 @@ Ciphertext<DCRTPoly> read_q54_request_operand(std::istream& request, const Crypt
 
 // Internal tail boundary only. The caller moves the original into RMS in a
 // later slice. The token keeps the private sealed copy tied to that boundary.
-class GeneratedQ54Prefix;
+class GeneratedQ54TailRetirement;
 class GeneratedQ54TailInput {
 public:
     GeneratedQ54TailInput(const CryptoContext<DCRTPoly>& context, const Q54Binding& binding,
@@ -2204,10 +2208,35 @@ public:
     }
 
 private:
-    friend class GeneratedQ54Prefix;
+    friend class GeneratedQ54TailRetirement;
     std::shared_ptr<Q54Custody> sealed_;
     Ciphertext<DCRTPoly> original_;
 };
+
+class GeneratedQ54TailRetirement {
+public:
+    void track(const GeneratedQ54TailInput& tail) {
+        original_ = tail.original_;
+        seal_ = tail.sealed_;
+    }
+
+    void require_retired() const {
+        require(seal_.expired(), "Q54 previous tail token is live");
+        require(original_.expired(), "Q54 previous residual original is live");
+    }
+
+private:
+    std::weak_ptr<CiphertextImpl<DCRTPoly>> original_;
+    std::weak_ptr<Q54Custody> seal_;
+};
+
+GeneratedQ54TailInput seal_q54_tail_input(std::istream& request, const CryptoContext<DCRTPoly>& context,
+                                        const Q54Binding& binding, Ciphertext<DCRTPoly> residual) {
+    if (binding.phase + 1 == two_decode_phases) {
+        pllm::openfhe::require_end_of_key_stream(request);
+    }
+    return GeneratedQ54TailInput(context, binding, std::move(residual));
+}
 
 class GeneratedQ54Prefix {
 public:
@@ -2218,8 +2247,8 @@ public:
         try {
             const auto& context = context_;
             require(!failed_ && phase == next_phase_ && phase < two_decode_phases &&
-                        previous_original_.expired() && previous_seal_.expired() &&
                         kv_.empty() == (phase == 0), "Q54 prefix ownership or phase differs");
+            tail_retirement_.require_retired();
             const auto& epoch = keys.tag();
             require(next_phase_ == 0 || epoch == epoch_, "Q54 prefix epoch differs");
             epoch_ = epoch;
@@ -2248,13 +2277,9 @@ public:
                                   final_phase, read_skip, &residual, std::move(qkv), &keys, &kv_, &binding);
             require(kv_.empty() == final_phase && !cache[0].key && !cache[0].value,
                     "Q54 KV retirement differs");
-            if (final_phase) {
-                pllm::openfhe::require_end_of_key_stream(request);
-            }
-            GeneratedQ54TailInput tail(context,
+            auto tail = seal_q54_tail_input(request, context,
                 q54_binding(q54_generated_plan_digest, epoch, phase, Q54Custody::Kind::Residual), std::move(residual));
-            previous_original_ = tail.original_;
-            previous_seal_ = tail.sealed_;
+            tail_retirement_.track(tail);
             ++next_phase_;
             return tail;
         } catch (...) {
@@ -2268,8 +2293,7 @@ private:
     GeneratedQ54Plan plan_;
     CryptoContext<DCRTPoly> context_;
     GeneratedQ54Kv kv_;
-    std::weak_ptr<CiphertextImpl<DCRTPoly>> previous_original_;
-    std::weak_ptr<Q54Custody> previous_seal_;
+    GeneratedQ54TailRetirement tail_retirement_;
     std::string epoch_;
     uint32_t next_phase_ = 0;
     bool failed_ = false;

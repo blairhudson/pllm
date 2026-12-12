@@ -71,12 +71,23 @@ Conditional admission (bytes unless noted):
 - Nine 296 MiB keys on disk; install 7/2/4/6/6 keys per phase for
   Norm/QKV/Repack/Attention/MLP, retire before import, 36 reads across three
   phases. The residency quote allows seven installed plus one key of scratch.
-- The evaluation peak subtotal is `768 + 8×296 + 416 + 320 + 2×(634+54) + 3`
-  MiB for contexts/driver, keys, evaluator/client scratch, coefficients
-  including ingress, and buffers. Add four full clear-plan copies, three
-  client fixture copies, 16,384 metadata bytes and the full `246 MiB + 72`
-  KV/residual/reply cache: 6,195,359,696 bytes before the 25% margin,
-  7,744,199,620 bytes after it. Client replay/decode allowance is
+- The evaluation peak subtotal is `768 + 8×296 + 416 + 432 + 2×(634+54) + 4`
+  MiB for contexts/driver, keys, evaluator scratch, client encryption,
+  evaluator and streamed ciphertext coefficients, and pipe/slot buffers.
+  OpenFHE 1.6.1 `PKERNS::Encrypt` takes the encoded plaintext by value.
+  At `a*s + ns*e`, count eight Q54 polynomials: secret, original and
+  by-value plaintexts, `a`, `e`, two products, and the sum (432 MiB).
+  Q20 skip costs 214 MiB: full secret and eight Q20 polynomials, including
+  the cloned short secret. Source and skip encrypt serially; charge the
+  source maximum against the full evaluator peak and an extra Q54 frame.
+  No cross-phase send/drain exclusion is assumed. Initial key ingress
+  charges two 296 MiB keys plus 512 MiB client keygen scratch.
+- Add four full clear-plan copies (parent payload, native read buffer,
+  native stream, decoded tables), 1 MiB decoded-plan metadata, three
+  client fixture copies, 16,384 binding bytes and the full `246 MiB + 72`
+  KV/residual/reply cache: 6,314,897,360 bytes before the 25% margin,
+  7,893,621,700 bytes after it, 696,312,892 bytes below the cap.
+  Client replay/decode allowance is
   75,497,520 raw bytes plus 20 MiB after evaluation-key retirement.
 - Key, sanitized plan and ciphertext scratch total 3,158,940,715 bytes;
   reserving the larger clear size gives 3,159,039,018, under the 3 GiB floor.
@@ -136,9 +147,9 @@ PINS
 )
 if test "$fixture" = q54-parser; then
   (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
-cb0ebc13b0d773f0d54adbc65f31c9eed8256fbc481a9f17431bad321ceab5a2  provider_probe.cpp
+0e89147366a2232432cda8b50c3e3ce390aeec2391c87c507282b13b239dd2f3  provider_probe.cpp
 2e2be154acd1b0f685f111e4287f9df2300e6fb630210d896643c9a598848036  pipe_admission.h
-1d314aac9b951163ecca05f6aecf82b147de82582c3286097ee20d07e8b44056  q54_parser_test.cpp
+8b42e08730f430f437d202e0a05eceffe69915436d57c5559dc83bef94956d97  q54_parser_test.cpp
 PINS
   )
 fi
@@ -336,21 +347,29 @@ Sampled aggregate peak RSS was 813,367,296 B, with zero swap growth and
 clean isolated-group retirement. Post-run scratch, input pins and executable
 identity passed. This qualifies the no-key parser fixture at that source pin.
 
-Use only the freshly inspected parser artifact above. Keep `run`, `bin`,
+For either selector, use only the freshly inspected parser artifact above. Keep `run`, `bin`,
 the source and environment frozen; bind `REVIEWED_BINARY_SHA256` during
-artifact review. Prepare the two generated inputs in the private build
-directory using the frozen Python writer. There is no checkpoint input.
-Generation and the check are separate from the build command.
+artifact review. Run this preflight for either selector:
 
 ```sh
 set -e -o pipefail
 umask 077
 cd "$REVIEWED_SOURCE"
+branch="$(git branch --show-current)"
+test -z "$branch"
 test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
 test "$(git rev-parse 'HEAD^{tree}')" = "$REVIEWED_TREE"
-test -z "$(git status --porcelain --untracked-files=all)"
+dirty="$(git status --porcelain --untracked-files=all)"
+test -z "$dirty"
 test "$bin" = "$run/q54-parser"
 test "$(/usr/bin/shasum -a 256 "$bin" | cut -d ' ' -f 1)" = "$REVIEWED_BINARY_SHA256"
+```
+
+For the parser selector only, prepare the two generated inputs in the
+private build directory using the frozen Python writer.
+
+```sh
+selector=check_q54_generated_parser
 mkdir -m 700 "$run/inputs"
 /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run" \
   PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 \
@@ -368,18 +387,27 @@ PY
 chmod 400 "$run/inputs/provider.plan" "$run/inputs/client.fixture"
 ```
 
-Run the single parser check under the same isolated-group observer.
-The generated inputs and executable are verified again after retirement,
-while the observer is still active. Native stdout stays private until
-retirement and terminal acceptance; require exact `PASS check_q54_generated_parser`
-and the resource report. Stop on pin, preflight, status, retirement or
-scratch mismatch.
+For the separately granted prefix-boundary selector, set the selector
+without generating any files. It creates synthetic RNS operands in the
+fixture and accepts no positional inputs:
+
+```sh
+selector=check_generated_q54_prefix_boundaries
+```
+
+Run only the selected check under the same isolated-group observer.
+The executable and any input files are verified before launch and after
+retirement, while the observer is still active. Native stdout stays
+private until retirement and terminal acceptance; require the exact
+`PASS check_q54_generated_parser` or
+`PASS check_generated_q54_prefix_boundaries` line and the resource report.
+Stop on pin, preflight, status, retirement or scratch mismatch.
 
 ```sh
 /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run" \
   PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 \
   VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
-  "$PYTHON_BIN" -Bs - "$run" "$bin" "$REVIEWED_BINARY_SHA256" <<'PY'
+  "$PYTHON_BIN" -Bs - "$run" "$bin" "$REVIEWED_BINARY_SHA256" "$selector" <<'PY'
 from hashlib import file_digest
 import os
 from pathlib import Path
@@ -391,8 +419,16 @@ from examples.benchmarks import openfhe_ckks_continuation as ckks
 
 run, binary = map(Path, sys.argv[1:3])
 scratch = run / "scratch"
-provider = run / "inputs/provider.plan"
-client = run / "inputs/client.fixture"
+selector = sys.argv[4]
+if selector == "check_q54_generated_parser":
+    inputs = (
+        (run / "inputs/provider.plan", "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd"),
+        (run / "inputs/client.fixture", "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745"),
+    )
+elif selector == "check_generated_q54_prefix_boundaries":
+    inputs = ()
+else:
+    raise ValueError("unknown Q54 fixture selector")
 quote = {
     "launch_available_bytes": ckks.CONTINUATION_LAUNCH_FLOOR,
     "host_reserve_bytes": ckks.REFRESH_HOST_RESERVE,
@@ -400,11 +436,7 @@ quote = {
 }
 
 def check_inputs():
-    for path, digest in (
-        (binary, sys.argv[3]),
-        (provider, "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd"),
-        (client, "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745"),
-    ):
+    for path, digest in ((binary, sys.argv[3]), *inputs):
         with path.open("rb") as stream:
             if file_digest(stream, "sha256").hexdigest() != digest:
                 raise RuntimeError(f"Q54 parser input pin differs: {path}")
@@ -414,7 +446,7 @@ def check_inputs():
 def check(resources):
     check_inputs()
     deadline = resources.operation_deadline(610)
-    with (run / "parser.stdout").open("x+b") as output:
+    with (run / f"{selector}.stdout").open("x+b") as output:
         # The existing isolated-group supervisor requires inherited stdio.
         sys.stdout.flush()
         saved_stdout = os.dup(1)
@@ -423,8 +455,8 @@ def check(resources):
             child = resources.launch(
                 subprocess.Popen, [
                     "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C", f"TMPDIR={scratch}",
-                    "/usr/bin/timeout", "-k", "10", "600", str(binary), "check_q54_generated_parser",
-                    str(provider), str(client),
+                    "/usr/bin/timeout", "-k", "10", "600", str(binary), selector,
+                    *(str(path) for path, _ in inputs),
                 ], cwd=scratch, stdin=subprocess.DEVNULL, isolated_group=True,
             )
         finally:
@@ -435,7 +467,7 @@ def check(resources):
         resources.retire()
         resources.remaining(deadline)
         output.seek(0)
-        expected = b"PASS check_q54_generated_parser\n"
+        expected = f"PASS {selector}\n".encode()
         if output.read(len(expected) + 1) != expected:
             raise RuntimeError("Q54 parser success output differs")
     check_inputs()
@@ -454,8 +486,9 @@ encrypted source, skip, KV or tail stage executes in this check.
 ### Dormant generated evaluator prefix
 
 The client encrypts one fixture operand at a time: Q54 source then Q20
-skip in each of the three phases. The inherited request stream binds
-each ciphertext's role, phase, epoch and basis with a 32-byte digest.
+skip in each of the three phases. The request stream carries a role/phase
+byte and binds each ciphertext's role, phase, epoch and basis with a
+32-byte digest.
 The evaluator reads source into the input RMS and reads skip only after
 attention, KV retirement and output projection. The final phase checks
 request EOF before handing the computed Q20 residual to the internal
@@ -475,12 +508,14 @@ Additional modeled peaks (ciphertext towers) are 539 at QKV dense,
 residual add/seal. QKV dense, repack and output dense also charge one
 Q45, Q44 and Q21 plaintext, respectively. Repack charges its 36
 clear masks. These remain below input RMS, leaving the modeled
-aggregate at 7,744,199,620 B and conservative scratch at 3,159,039,018 B.
+aggregate at 7,893,621,700 B and conservative scratch at 3,159,039,018 B.
 One KV pair and one residual record can coexist on disk; KV and R20
 do not coexist as live operands. No resource measurements were taken.
 
 `check_generated_q54_prefix_boundaries` in `q54_parser_test.cpp`
-defines synthetic no-key regressions for phase and epoch refusal,
-occupied and stale KV restoration, alias rejection, final discard,
-zero pair on refused restoration, and one-use Q20 ownership transfer.
-It is dormant; the frozen no-key parser command above does not call it.
+runs synthetic no-key regressions for both Q54 and Q20 request roles,
+phase and epoch mismatches, coefficient mutation, payload/digest truncation,
+trailing bytes, occupied and stale KV restoration, alias rejection, abort
+and final discard with zero KV release, independent live token/original
+gates, and one-use Q20 ownership transfer. It is pending separate native
+validation; it does not run the encrypted prefix or tail.

@@ -671,23 +671,43 @@ def _sealed_continuation_quote(candidate):
     conservative_disk = keys["coefficient_bytes_on_disk"] + _CLEAR_BYTES + spool_bytes
     if conservative_disk > TRAINED_LIVE_SCRATCH_FLOOR:
         raise ValueError("generated Q54 scratch estimate exceeds the 3 GiB floor")
-    common = {"contexts_and_driver": 768 * mib, "pipe_buffers": 3 * mib}
+    common = {"contexts_and_driver": 768 * mib, "pipe_buffers": 3 * mib, "client_slot_workspace": mib}
     stage_coefficients = {stage: 2 * mib * towers for stage, towers in stage_towers.items()}
     stage_coefficients["qkv_dense"] += RMS_TOWERS * mib
     stage_coefficients["repack"] += QKV_TOWERS * mib + (32 + 4) * _SLOT_BYTES
     stage_coefficients["output_dense"] += CONTEXT_TOWERS * mib
     stage_coefficients["tail_mlp"] += tail_control.RMS_TOWERS * mib  # Current one-polynomial Q10 plaintext.
+    # OpenFHE PKERNS::Encrypt takes a by-value DCRT plaintext while the
+    # client's original remains live. At a*s + ns*e, a, e, both products
+    # and the sum coexist with both plaintexts and the secret.
+    client_encrypt_bytes = {
+        "source": (3 + 5) * Q * mib,
+        # The reduced-level branch also clones the short secret.
+        "skip": (Q + (2 + 5 + 1) * RESIDUAL_TOWERS) * mib,
+    }
+    evaluation_owners = {
+        "installed_keys": 7 * key,
+        "key_import_or_hybrid_scratch": key,
+        "evaluator_arithmetic_scratch": 416 * mib,
+        "evaluator_live_coefficients": max(stage_coefficients.values()),
+        # Charge full overlap: the writer can begin another source while
+        # the evaluator still owns a previous phase's coefficients/keys.
+        "client_ingress_encryption": max(client_encrypt_bytes.values()),
+        "client_streamed_ciphertext": 2 * Q * mib,
+    }
     concurrent = {
-        # Staged initial key generation completes before any evaluator import.
-        "keygen": key + 512 * mib,
-        "evaluation": (7 * key + key + 416 * mib + 320 * mib
-                       + max(stage_coefficients.values()) + 2 * mib * Q),
+        # Client emits each key before source; evaluator can ingest a key
+        # while the client generates the next, before installing any stage.
+        "key_ingress": 2 * key + 512 * mib,
+        "evaluation": sum(evaluation_owners.values()),
         "client_reply_decode": 75_497_520 + 20 * mib,
     }
+    # Native admission holds both the exact read buffer and stream's copy
+    # while decoding. Also charge a full parent/writer copy concurrently.
+    plan_copies = dict.fromkeys(("parent_payload", "native_read_buffer", "native_stream", "decoded_tables"), _CLEAR_BYTES)
     allowances = {
-        # Retain the conservative clear-plan size for each of four copies;
-        # disk uses the smaller exact provider plan.
-        "plan_copies": 4 * _CLEAR_BYTES,
+        "plan_copies": sum(plan_copies.values()),
+        "decoded_plan_metadata": mib,
         "client_fixture_copies": 3 * _CLIENT_PIN[0],
         "binding_metadata": 16_384,
         "ciphertext_spool_cache": spool_bytes,
@@ -704,6 +724,8 @@ def _sealed_continuation_quote(candidate):
         "disk_bytes": disk, "conservative_disk_bytes": conservative_disk,
         "minimum_scratch_disk_bytes": TRAINED_LIVE_SCRATCH_FLOOR,
         "common_bytes": common, "concurrent_stage_bytes": concurrent, "allowance_bytes": allowances,
+        "client_encrypt_bytes": client_encrypt_bytes, "evaluation_owners": evaluation_owners,
+        "plan_copy_bytes": plan_copies,
         "memory": memory,
     }
 

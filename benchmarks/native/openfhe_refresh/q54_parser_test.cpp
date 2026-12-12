@@ -79,9 +79,8 @@ void check_wrong_context(const char* plan_path) {
     CryptoContextFactory<DCRTPoly>::ReleaseAllContexts();
 }
 
-// Dormant definitions for the next linked review. Synthetic canonical RNS
-// words exercise ownership/transport only; no key generation or HE oracle.
-[[maybe_unused]] void check_generated_q54_prefix_boundaries(const CryptoContext<DCRTPoly>& context) {
+// Synthetic canonical RNS words exercise ownership and transport only.
+void check_generated_q54_prefix_boundaries(const CryptoContext<DCRTPoly>& context) {
     const std::string epoch(32, 'a');
     const auto make = [&](uint32_t towers) {
         const auto level = 54 - towers;
@@ -126,6 +125,14 @@ void check_wrong_context(const char* plan_path) {
 
     state.key = make(43);
     state.value = make(24);
+    kv.retire_after_heads(context, state, binding(0), false);
+    require(!kv.empty(), "Q54 abort did not start with a sealed pair");
+    kv.abort();
+    expect_refusal(context, "missing or spent Q54 KV pair", [&] { kv.restore_before_append(state, binding(0)); });
+    require(kv.empty() && !state.key && !state.value, "Q54 abort left a releasable pair");
+
+    state.key = make(43);
+    state.value = make(24);
     for (uint32_t phase = 0; phase < 2; ++phase) {
         const auto expected = binding(phase);
         kv.retire_after_heads(context, state, expected, false);
@@ -140,35 +147,86 @@ void check_wrong_context(const char* plan_path) {
     expect_refusal(context, "missing or spent Q54 KV pair", [&] { kv.restore_before_append(state, binding(1)); });
     require(kv.empty() && !state.key && !state.value, "Q54 final discard retained KV");
 
-    std::stringstream frame(std::ios::in | std::ios::out | std::ios::binary);
-    write_q54_request_operand(frame, context, epoch, 1, Q54RequestOperand::Skip, make(20));
-    const auto read_skip = [&](const std::string& expected_epoch, uint32_t phase) {
-        frame.clear();
-        frame.seekg(0);
-        return read_q54_request_operand(frame, context, expected_epoch, phase, Q54RequestOperand::Skip);
-    };
-    expect_refusal(context, "Q54 request frame binding differs", [&] { read_skip(epoch, 2); });
-    expect_refusal(context, "Q54 request frame binding differs", [&] { read_skip(std::string(32, 'b'), 1); });
-    auto skip = read_skip(epoch, 1);
-    require(skip.use_count() == 1 && skip->GetKeyTag() == epoch, "Q54 skip did not transfer sole ownership");
-    check_continuation_state(context, skip, 20, true);
-    pllm::openfhe::require_end_of_key_stream(frame);
+    for (const auto role : {Q54RequestOperand::Source, Q54RequestOperand::Skip}) {
+        const auto other = role == Q54RequestOperand::Source ? Q54RequestOperand::Skip : Q54RequestOperand::Source;
+        const auto towers = role == Q54RequestOperand::Source ? 54 : 20;
+        auto bytes = [&] {
+            std::ostringstream writer(std::ios::binary);
+            write_q54_request_operand(writer, context, epoch, 1, role, make(towers));
+            return writer.str();
+        }();
+        const auto read = [&](const std::string& tag, uint32_t phase, Q54RequestOperand expected) {
+            std::istringstream frame(bytes, std::ios::binary);
+            auto operand = read_q54_request_operand(frame, context, tag, phase, expected);
+            pllm::openfhe::require_end_of_key_stream(frame);
+            return operand;
+        };
+        expect_refusal(context, "Q54 request role or phase differs", [&] { read(epoch, 1, other); });
+        expect_refusal(context, "Q54 request role or phase differs", [&] { read(epoch, 2, role); });
+        expect_refusal(context, "Q54 request frame binding differs", [&] { read(std::string(32, 'b'), 1, role); });
+        // Flip an in-range coefficient, past the role/phase byte and scale.
+        bytes.at(1 + 8) ^= 1;
+        expect_refusal(context, "Q54 request frame binding differs", [&] { read(epoch, 1, role); });
+        bytes.at(1 + 8) ^= 1;
+        const char last = bytes.back();
+        bytes.pop_back();
+        expect_refusal(context, "Q54 request frame binding differs", [&] { read(epoch, 1, role); });
+        bytes.push_back(last);
+        const auto suffix = bytes.substr(bytes.size() - 33);
+        bytes.resize(bytes.size() - suffix.size());  // Last coefficient and digest are incomplete.
+        expect_refusal(context, "short evaluation key record", [&] { read(epoch, 1, role); });
+        bytes += suffix;
+        bytes.push_back('\0');
+        expect_refusal(context, "evaluation key record did not end at the expected length", [&] { read(epoch, 1, role); });
+        bytes.pop_back();
+        auto operand = read(epoch, 1, role);
+        require(operand.use_count() == 1 && operand->GetKeyTag() == epoch, "Q54 operand has a second owner or wrong tag");
+        check_continuation_state(context, operand, towers, true);
+    }
 
     const auto residual_binding = q54_binding(q54_generated_plan_digest, epoch, 1, Q54Custody::Kind::Residual);
     {
+        auto skip = make(20);
         auto alias = skip;
         expect_refusal(context, "Q54 custody requires a sole ciphertext owner", [&] {
             GeneratedQ54TailInput tail(context, residual_binding, std::move(skip));
         });
         require(!skip && alias.use_count() == 1, "Q54 rejected tail retained a ciphertext");
     }
-    auto residual = make(20);
-    std::weak_ptr<CiphertextImpl<DCRTPoly>> original = residual;
-    GeneratedQ54TailInput tail(context, residual_binding, std::move(residual));
-    auto into_rms = tail.take_original_for_tail();
-    require(!residual && !original.owner_before(into_rms) && !into_rms.owner_before(original) && into_rms.use_count() == 1,
-            "Q54 tail failed to transfer the identical sole residual");
-    expect_refusal(context, "Q54 tail needs the sole residual owner", [&] { tail.take_original_for_tail(); });
+    const auto final_binding = q54_binding(q54_generated_plan_digest, epoch, 2, Q54Custody::Kind::Residual);
+    {
+        std::istringstream trailing("x");
+        auto rejected = make(20);
+        std::weak_ptr<CiphertextImpl<DCRTPoly>> original = rejected;
+        expect_refusal(context, "evaluation key record did not end at the expected length", [&] {
+            seal_q54_tail_input(trailing, context, final_binding, std::move(rejected));
+        });
+        require(original.expired(), "Q54 final EOF refusal retained a residual");
+    }
+    GeneratedQ54TailRetirement retirement;
+    Ciphertext<DCRTPoly> into_rms;
+    {
+        auto residual = make(20);
+        std::weak_ptr<CiphertextImpl<DCRTPoly>> original = residual;
+        std::istringstream request;
+        auto tail = seal_q54_tail_input(request, context, final_binding, std::move(residual));
+        retirement.track(tail);
+        expect_refusal(context, "Q54 previous tail token is live", [&] { retirement.require_retired(); });
+        into_rms = tail.take_original_for_tail();
+        require(!residual && !original.owner_before(into_rms) && !into_rms.owner_before(original) &&
+                    into_rms.use_count() == 1, "Q54 tail failed to transfer the identical sole residual");
+        expect_refusal(context, "Q54 tail needs the sole residual owner", [&] { tail.take_original_for_tail(); });
+    }
+    expect_refusal(context, "Q54 previous residual original is live", [&] { retirement.require_retired(); });
+    into_rms.reset();
+    retirement.require_retired();
+    {
+        GeneratedQ54TailInput tail(context, residual_binding, make(20));
+        retirement.track(tail);
+        tail.take_original_for_tail().reset();
+        expect_refusal(context, "Q54 previous tail token is live", [&] { retirement.require_retired(); });
+    }
+    retirement.require_retired();
 }
 
 void check_refusals(const char* plan_path, const char* client_path, const CryptoContext<DCRTPoly>& context) {
@@ -240,30 +298,39 @@ void check_refusals(const char* plan_path, const char* client_path, const Crypto
 }  // namespace
 
 int main(int argc, char** argv) {
-    constexpr std::string_view selector = "check_q54_generated_parser";
-    if (argc != 4 || std::string_view(argv[1]) != selector) {
-        std::cerr << "usage: q54-parser " << selector << " PROVIDER_PLAN CLIENT_FIXTURE\n";
+    const std::string_view selector = argc > 1 ? argv[1] : "";
+    const bool parser = argc == 4 && selector == "check_q54_generated_parser";
+    const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
+    if (!parser && !prefix) {
+        std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
+                     "       q54-parser check_generated_q54_prefix_boundaries\n";
         return 2;
     }
     try {
         require_no_evaluation_keys();
-        check_wrong_context(argv[2]);
+        if (parser) {
+            check_wrong_context(argv[2]);
+        }
         {
             const auto context = refresh_context(continuation_extra_tower_profile, composed_ring, refresh_slots,
                                                  HEStd_128_classic, 54);
             context->Enable(LEVELEDSHE);
             check_no_keys(context);
-            {
-                auto provider = open_fixture(argv[2]);
-                auto plan = read_generated_q54_plan(provider, context);
-                require(provider.eof() && !provider.bad(), "Q54 provider did not consume exact EOF");
-                check_generated_plan(plan, context);
-                auto client = open_fixture(argv[3]);
-                require(read_generated_q54_client_fixture(client).size() == 196608 &&
-                            client.eof() && !client.bad(), "Q54 client did not consume exact EOF");
+            if (parser) {
+                {
+                    auto provider = open_fixture(argv[2]);
+                    auto plan = read_generated_q54_plan(provider, context);
+                    require(provider.eof() && !provider.bad(), "Q54 provider did not consume exact EOF");
+                    check_generated_plan(plan, context);
+                    auto client = open_fixture(argv[3]);
+                    require(read_generated_q54_client_fixture(client).size() == 196608 &&
+                                client.eof() && !client.bad(), "Q54 client did not consume exact EOF");
+                }
+                check_refusals(argv[2], argv[3], context);
+            } else {
+                check_generated_q54_prefix_boundaries(context);
             }
             check_no_keys(context);
-            check_refusals(argv[2], argv[3], context);
         }
         CryptoContextFactory<DCRTPoly>::ReleaseAllContexts();
         require_no_evaluation_keys();
