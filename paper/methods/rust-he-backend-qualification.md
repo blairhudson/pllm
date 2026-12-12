@@ -1800,6 +1800,24 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   `target/ckks-composed-gain-pre.fqckxjz5/accepted/`, and
   `target/ckks-composed-gain-pre.e4e95vj3/accepted/`.
 
+  **Generated 64× pre-rotation gain.** The linked `99d57bd0` probe passed
+  all 77 generated controls. Its replay test rejected a fresh encryption
+  of the same skip input without returning output. One encrypted draw on
+  the two-phase fixture passed the unchanged limits:
+
+  | Phase | Worst RMS row relative L2 | Max RMS padding error | Max MLP absolute error |
+  | --- | ---: | ---: | ---: |
+  | Prefill | `2.987e-8` | `2.103e-8` | `6.443e-8` |
+  | Decode | `3.077e-8` | `1.594e-8` | `5.317e-8` |
+
+  The local benchmark took 71.15 s (73.00 s supervised) and peaked at
+  4.18 GiB sampled aggregate RSS under the supervisor. Swap did not grow,
+  and all owned processes retired. This draw does not establish fresh-key
+  repeatability or trained applicability.
+  Reports: `target/ckks-composed-gain-pre64-test.ft4qkpmd/accepted/report.json`,
+  `target/ckks-composed-gain-pre64-replay.0bp3l84a/accepted/report.json`, and
+  `target/ckks-composed-gain-pre64.ankg4xd_/accepted/report.json`.
+
   **Generated 4/1/1 clear replay.** Commit `a28c85d1` exercises four
   prefill rows and two single-row decode phases at the same 128-feature
   width. Sparse and dense rows have exactly equal energy near the lower
