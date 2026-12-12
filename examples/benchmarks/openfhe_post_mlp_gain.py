@@ -88,11 +88,18 @@ def _gain_steps(gain):
     return gain.bit_length() - 1
 
 
-def _build(records, insert_after, gain):
+def _continuation_coefficient(coefficient, limit):
+    if not np.isfinite(coefficient).all() or np.any(np.abs(coefficient) > limit):
+        raise ValueError("unsupported pre64 continuation coefficient")
+
+
+def _build(records, insert_after, gain, *, continuation=False):
     doublings = _gain_steps(gain)
     valid_insertions = {1: (None,), 16: (SQUARE_RECORD, 21), 32: (SQUARE_RECORD,), 64: (SQUARE_RECORD,)}
     if insert_after not in valid_insertions[gain]:
         raise ValueError("invalid composed reduction gain insertion")
+    if continuation and gain != 64:
+        raise ValueError("continuation lowering requires pre64")
     schedule = PackedSchedule(control.SLOTS, control.ENTRY_TOWERS, unary=True)
     mapped = [0]
     for index, record in enumerate(records, 1):
@@ -103,18 +110,41 @@ def _build(records, insert_after, gain):
         elif op == 1:
             result = schedule.multiply(value, mapped[rhs])
         elif op == 2:
-            result = schedule.add_plain(value, unpack_from("<d", record, 6)[0])
+            coefficient, = unpack_from("<d", record, 6)
+            if continuation:
+                _continuation_coefficient(coefficient, 6)
+                # This profile only admits the three-add split. For |c| > 4,
+                # the signed remainder after subtracting 4 is exact binary64.
+                if 2 < abs(coefficient) <= 4:
+                    raise ValueError("unsupported pre64 continuation scalar coefficient")
+                if abs(coefficient) > 4:
+                    step = 2.0 if coefficient > 0 else -2.0
+                    value = schedule.add_plain(schedule.add_plain(value, step), step)
+                    coefficient -= 2 * step
+            result = schedule.add_plain(value, coefficient)
         elif op == 3:
             coefficient = np.frombuffer(record, dtype="<f8", offset=6)
             if index == AFFINE_RECORD and doublings:
                 coefficient = coefficient / gain
-            result = schedule.multiply_plain(value, coefficient)
+            if continuation:
+                _continuation_coefficient(coefficient, 4)
+            if continuation and np.any(np.abs(coefficient) > 2):
+                half = coefficient / 2
+                if not np.array_equal(half * 2, coefficient):
+                    raise ValueError("pre64 continuation slot coefficients cannot be halved exactly")
+                product = schedule.multiply_plain(value, half)
+                result = schedule.add(product, product)
+            else:
+                result = schedule.multiply_plain(value, coefficient)
         elif op == 4:
             result = schedule.negate(value)
         elif op == 5:
             result = schedule.rotate(value, rhs)
         elif op == 6:
-            result = schedule.add_plain(value, np.frombuffer(record, dtype="<f8", offset=6))
+            coefficient = np.frombuffer(record, dtype="<f8", offset=6)
+            if continuation:
+                _continuation_coefficient(coefficient, 2)
+            result = schedule.add_plain(value, coefficient)
         else:
             raise ValueError("unexpected composed gain opcode")
         if index == insert_after:

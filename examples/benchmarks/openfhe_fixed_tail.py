@@ -26,6 +26,8 @@ RESIDUAL_LIMIT = Fraction(1, 16)
 SCALE_BITS = 42
 REDUCTION_GAIN = 64
 RMS_RECORDS = 120
+CONTINUATION_RMS_RECORDS = 123
+SILU_RECORDS = 26
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,16 @@ class FixedTailPhase:
     residual: np.ndarray
     ideal_lower: np.ndarray
     ideal_upper: np.ndarray
+
+
+@dataclass(frozen=True)
+class _ContinuationTailPlan:
+    rms: tuple[tuple[bytes, dict], ...]
+    suffix: bytes
+    silu_schedule: dict
+
+    def wire(self):
+        return b"".join([*(encoded for encoded, _ in self.rms), self.suffix])
 
 
 def _packed_rows(value, rows):
@@ -124,7 +136,27 @@ def fixed_tail_clear(tokens, phases, gamma, weights):
     return _fixed_tail_clear(tokens, phases, gamma, weights)
 
 
-def _fixed_tail_clear(tokens, phases, gamma, weights, *, replay_residuals=None):
+def _rms_plan(gamma, rows, coefficients, *, continuation=False):
+    plan, _, _ = control.replacement_plan(
+        lambda a, t, _: control.blocked_chebyshev(a, t, coefficients),
+        control.REPEATED_CONTROL, 0, control.ENTRY_TOWERS, gamma, rows,
+    )
+    encoded, _, peaks, quote, retained = packed._build(
+        plan.records, packed.SQUARE_RECORD, REDUCTION_GAIN, continuation=continuation,
+    )
+    count = CONTINUATION_RMS_RECORDS if continuation else RMS_RECORDS
+    packed._check_rms_quote(peaks, quote, retained, count)
+    return encoded, quote
+
+
+def _continuation_tail_plan(gamma, weights):
+    coefficients, _ = control.chebyshev_seed(control.REPEATED_CONTROL)
+    rms = tuple(_rms_plan(gamma, rows, coefficients, continuation=True) for _, rows in packed.MIXED_PHASES)
+    suffix, silu_schedule = control._mlp_suffix(weights)
+    return _ContinuationTailPlan(rms, suffix, silu_schedule)
+
+
+def _fixed_tail_clear(tokens, phases, gamma, weights, *, replay_residuals=None, continuation_plan=None):
     # The generated composition may supply replayed slots after proving their
     # row L2 bound to the ideal boxes. The dense reference stays on ideal rows.
     tokens, phases = tuple(tokens), tuple(phases)
@@ -158,27 +190,29 @@ def _fixed_tail_clear(tokens, phases, gamma, weights, *, replay_residuals=None):
         if refusal in statuses:
             return {"status": refusal, "phases": reports, "checked_terminal_slots": 0, "profile": profile}
 
-    suffix, silu_schedule = control._mlp_suffix(weights)
-    silu, offset = packed._records(suffix, 0, 26)
+    if continuation_plan is None:
+        suffix, silu_schedule = control._mlp_suffix(weights)
+        coeff, _ = control.chebyshev_seed(control.REPEATED_CONTROL)
+        rms_plans = (None,) * len(operands)
+        rms_records = RMS_RECORDS
+    else:
+        suffix, silu_schedule = continuation_plan.suffix, continuation_plan.silu_schedule
+        rms_plans = continuation_plan.rms
+        rms_records = CONTINUATION_RMS_RECORDS
+    silu, offset = packed._records(suffix, 0, SILU_RECORDS)
     _packed_coefficients(silu, 2, "SiLU")
     tables = np.frombuffer(suffix, dtype="<f8", offset=offset).reshape(weights.shape)
     _coefficient_limit(tables, 2, "dense")
-    coeff, _ = control.chebyshev_seed(control.REPEATED_CONTROL)
     plan_bytes = len(suffix)
-    for (rows, lower, upper, residual), report in zip(operands, reports, strict=True):
+    for (rows, lower, upper, residual), report, rms_plan in zip(operands, reports, rms_plans, strict=True):
         active_rows = len(rows)
         source = control._pack(rows) if residual is None else residual
         source_rows = rows if residual is None else _packed_rows(source, active_rows)
         _gate_ball(lower, upper, report["domains"], gamma, weights[0])
         expected, oracle_energy = control._oracle(rows, gamma, weights, active_rows=active_rows)
-        plan, _, _ = control.replacement_plan(
-            lambda a, t, _: control.blocked_chebyshev(a, t, coeff),
-            control.REPEATED_CONTROL, 0, control.ENTRY_TOWERS, gamma, active_rows,
-        )
-        encoded, _, peaks, quote, retained = packed._build(plan.records, packed.SQUARE_RECORD, REDUCTION_GAIN)
-        packed._check_rms_quote(peaks, quote, retained, RMS_RECORDS)
-        records, _ = packed._records(encoded, 0, RMS_RECORDS)
-        _packed_coefficients(records, 5, "RMS")
+        encoded, quote = _rms_plan(gamma, active_rows, coeff) if rms_plan is None else rms_plan
+        records, _ = packed._records(encoded, 0, rms_records)
+        _packed_coefficients(records, 5 if continuation_plan is None else 2, "RMS")
         values, energies, _ = packed._replay_rms(source, records, REDUCTION_GAIN, active_rows)
         if residual is not None:
             _, oracle_energy = control._rms_oracle(source_rows, gamma)

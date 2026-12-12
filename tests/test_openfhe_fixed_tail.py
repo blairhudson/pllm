@@ -151,8 +151,8 @@ def test_fixed_tail_refuses_nonreal_ingress_before_cast(operand, imaginary):
 def test_fixed_tail_rechecks_serialized_rms_coefficients(monkeypatch):
     build = tail.packed._build
 
-    def fault(*args):
-        wire, *rest = build(*args)
+    def fault(*args, **kwargs):
+        wire, *rest = build(*args, **kwargs)
         record = pack("<d", 5.000001)
         records, _ = tail.packed._records(wire, 0, 120)
         index = next(i for i, op in enumerate(records) if op[:2] == b"\x02\x00")
@@ -168,8 +168,8 @@ def test_fixed_tail_rechecks_serialized_rms_coefficients(monkeypatch):
 def test_fixed_tail_rejects_alternate_rms_schedule(monkeypatch, fault):
     build = tail.packed._build
 
-    def alter(records, insert, gain):
-        wire, prefix, peaks, quote, retained = build(records, insert, 16 if fault == "gain-16" else gain)
+    def alter(records, insert, gain, **kwargs):
+        wire, prefix, peaks, quote, retained = build(records, insert, 16 if fault == "gain-16" else gain, **kwargs)
         if fault == "entry-19":
             quote["input_towers"] = [19]
         return wire, prefix, peaks, quote, retained

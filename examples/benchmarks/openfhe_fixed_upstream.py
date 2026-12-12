@@ -10,22 +10,35 @@ exact slot values. It excludes CKKS encoding, RNS/scale alignment and
 rescale error, noise, resource qualification and execution authentication.
 
 Run as a module to report the generated Q54 → pre64 → MLP composition.
+Use --continuation-pre64 to bind the coefficient-bounded tail to its own
+manifest version.
 The tail consumes the packed residual replay midpoint after the upstream
 L2 check; an independent dense ideal residual supplies its reference.
 """
 
+import argparse
 import json
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from enum import Enum
 from fractions import Fraction
 from hashlib import sha256
 from struct import pack, unpack_from
 
 import numpy as np
 
+from examples.benchmarks import openfhe_post_mlp_42 as tail_control
 from examples.benchmarks.openfhe_ckks_continuation import ROTATION_CHAINS, ROTATION_KEYS
 from examples.benchmarks.openfhe_fixed_tail import (
-    UPSTREAM_L2, _coefficient_limit, _fixed_tail_clear, _packed_coefficients, _packed_rows,
+    CONTINUATION_RMS_RECORDS,
+    SILU_RECORDS,
+    UPSTREAM_L2,
+    _ContinuationTailPlan,
+    _coefficient_limit,
+    _continuation_tail_plan,
+    _fixed_tail_clear,
+    _packed_coefficients,
+    _packed_rows,
 )
 from examples.benchmarks.openfhe_fixed_tail_source import (
     CHECKPOINT_TOKENS,
@@ -75,6 +88,21 @@ _RMS_OPERATIONS, _ATTENTION_OPERATIONS, _LIVE_VALUES = 128, 144, 24
 _RMS_LIVE_TOWERS, _ATTENTION_LIVE_TOWERS = 671, 430
 
 
+class TailProfile(Enum):
+    CONTINUATION_PRE64 = b"pllm/ckks-fixed-continuation-pre64-clear/v1\0"
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    wire: bytes
+    phases: list
+    output: bytes
+    embeddings: np.ndarray
+    quotes: list[dict]
+    tail_plan: _ContinuationTailPlan | None
+    tail_ownership: dict | None
+
+
 def _audit_packed_wire(program, label):
     records, end = _records(program, 0, unpack_from("<H", program)[0])
     if end != len(program):
@@ -83,7 +111,9 @@ def _audit_packed_wire(program, label):
     return records
 
 
-def _packed_admission(program, label, inputs, terminal, *, operation_cap, tower_cap, retained_values=0):
+def _packed_admission(
+    program, label, inputs, terminal, *, operation_cap, tower_cap, retained_values=0, retained_inputs=(),
+):
     """Quote serialized SSA with the parser's reservation and last-use rules."""
     records = _audit_packed_wire(program, label)
     if not 0 < len(records) <= operation_cap:
@@ -106,6 +136,7 @@ def _packed_admission(program, label, inputs, terminal, *, operation_cap, tower_
     uses = Counter(i for deps in operands for i in deps)
     if towers[-1] != terminal or any(not uses[i] for i in range(len(towers) - 1)):
         raise ValueError(f"{label} packed terminal or operand use differs")
+    uses.update(retained_inputs)
 
     live, live_towers = len(inputs) + retained_values, sum(inputs)
     peak, peak_towers = live, live_towers
@@ -158,8 +189,10 @@ def generated_control():
     return operands, binding, operands[0][:, :WIDTH].copy()
 
 
-def _candidate(staged, binding, skip):
-    embeddings, gamma, projections, output, _, _ = _bind(staged, binding)
+def _candidate(staged, binding, skip, *, tail_profile=None):
+    if tail_profile is not None and tail_profile is not TailProfile.CONTINUATION_PRE64:
+        raise ValueError("unknown fixed upstream tail profile")
+    embeddings, gamma, projections, output, post_gamma, mlp_weights = _bind(staged, binding)
     if type(skip) is not np.ndarray or skip.dtype != np.float32 or skip.shape != (len(POSITIONS), WIDTH):
         raise ValueError("fixed upstream skip shape or dtype differs")
     skip = np.array(skip, dtype="<f8", order="C", copy=True)
@@ -169,7 +202,8 @@ def _candidate(staged, binding, skip):
     cosine, sine = cosine[0, 0].astype(np.float64), sine[0, 0].astype(np.float64)
     output_table = dense_projection_diagonals(output).astype("<f8").tobytes()
     _coefficient_limit(np.frombuffer(output_table, dtype="<f8"), _WIRE_COEFFICIENT_LIMIT, "Q54 O")
-    parts = [_MANIFEST, pack("<4H", Q, P, SCALE_BITS, 0), bytes.fromhex(binding.sha256)]
+    manifest = _MANIFEST if tail_profile is None else tail_profile.value
+    parts = [manifest, pack("<4H", Q, P, SCALE_BITS, 0), bytes.fromhex(binding.sha256)]
     phases, quotes = [], []
     for ordinal, (rows, prefix) in enumerate(TWO_DECODE_SHAPES):
         start = prefix - rows
@@ -199,12 +233,17 @@ def _candidate(staged, binding, skip):
         quotes.append({"prefix": prefix, "rows": rows, "rms_bytes": len(norm), "qkv_bytes": len(table),
                         "input_norm": rms_quote, "attention": attention_quote, "skip_bytes": len(residual)})
     parts.append(output_table)
-    return b"".join(parts), phases, output_table, embeddings, quotes
+    tail_plan = tail_ownership = None
+    if tail_profile is not None:
+        tail_plan = _continuation_tail_plan(post_gamma, mlp_weights)
+        tail_ownership = _tail_ownership_model(tail_plan, quotes)
+        parts.append(tail_plan.wire())
+    return _Candidate(b"".join(parts), phases, output_table, embeddings, quotes, tail_plan, tail_ownership)
 
 
-def serialize_candidate(staged, binding, skip):
-    """Serialize fixed-order metadata, three RMS/QKV/attention/skip parts, then O."""
-    return _candidate(staged, binding, skip)[0]
+def serialize_candidate(staged, binding, skip, *, tail_profile=None):
+    """Serialize upstream, optionally with a separately versioned three-phase tail after O."""
+    return _candidate(staged, binding, skip, tail_profile=tail_profile).wire
 
 
 def _point(value):
@@ -339,12 +378,14 @@ def _row_deficits(candidate, ideal, prefix, rows):
 
 def discriminate(staged, binding, skip, serialized):
     """Return the first domain refusal or a deterministic residual bound."""
-    report, _ = _replay_candidate(staged, binding, skip, serialized)
+    report, _ = _replay_candidate(staged, binding, serialized, _candidate(staged, binding, skip))
     return report
 
 
-def _replay_candidate(staged, binding, skip, serialized):
-    wire, phases, output, embeddings, quotes = _candidate(staged, binding, skip)
+def _replay_candidate(staged, binding, serialized, candidate):
+    wire, phases, output, embeddings, quotes = (
+        candidate.wire, candidate.phases, candidate.output, candidate.embeddings, candidate.quotes,
+    )
     if type(serialized) is not bytes or serialized != wire:
         raise ValueError("fixed upstream profile, position, append or operand binding differs")
     report = {"sha256": sha256(wire).hexdigest(), "serialized_bytes": len(wire), "phases": quotes,
@@ -409,8 +450,81 @@ def _replay_candidate(staged, binding, skip, serialized):
     return dict(report, status=status, rows=deficits), tuple(residual_boxes)
 
 
-def _composed_clear(staged, binding, skip, serialized):
-    upstream, boxes = _replay_candidate(staged, binding, skip, serialized)
+def _tail_ownership_model(tail_plan, upstream_phases):
+    # These are static ciphertext inventories, excluding allocator, key and
+    # CKKS scratch. No ciphertext spool or native ownership is exercised.
+    kv_towers = SCORE_TOWERS + VALUE_TOWERS
+    prior_reply_towers = tail_control.RMS_TOWERS + tail_control.TERMINAL_TOWERS
+
+    def frame_bytes(towers):
+        # Canonical scale word and two uint64 coefficient arrays for ring N.
+        return 8 + (16 * 131_072) * towers
+
+    silu_end = _records(tail_plan.suffix, 0, SILU_RECORDS)[1]
+    silu_wire = tail_plan.suffix[:silu_end]
+    silu = _packed_admission(
+        silu_wire, "Q54 tail SiLU", (9,), 4, operation_cap=_RMS_OPERATIONS,
+        tower_cap=tail_control.LIVE_CAP, retained_values=2,
+    )
+    if silu["operations"] != SILU_RECORDS or silu["live_towers"] != 57:
+        raise ValueError("Q54 continuation SiLU schedule drift")
+    _coefficient_limit(np.frombuffer(tail_plan.suffix, dtype="<f8", offset=silu_end), 2, "Q54 tail dense")
+    phases = []
+    for ordinal, ((encoded, _), upstream_phase) in enumerate(zip(tail_plan.rms, upstream_phases, strict=True)):
+        rms = _packed_admission(
+            encoded, "Q54 tail RMS", (RESIDUAL_TOWERS,), tail_control.RMS_TOWERS,
+            operation_cap=_RMS_OPERATIONS, tower_cap=tail_control.LIVE_CAP, retained_values=1,
+        )
+        if rms["operations"] != CONTINUATION_RMS_RECORDS or rms["live_towers"] != 193:
+            raise ValueError("Q54 continuation tail schedule drift")
+        with_residual = rms["live_towers"] + RESIDUAL_TOWERS
+        kv_at_tail = kv_towers if ordinal + 1 < len(upstream_phases) else 0
+        phases.append({
+            "prefix": upstream_phase["prefix"],
+            "rms_sole_owner": rms,
+            "rms_retained_residual": {
+                "live_towers": with_residual, "live_tower_cap": tail_control.LIVE_CAP, "status": "tower-limit-refusal",
+            },
+            "rms_with_unspooled_prior_reply_towers": rms["live_towers"] + ordinal * prior_reply_towers,
+            "rms_with_resident_kv_towers": rms["live_towers"] + kv_at_tail,
+            "input_rms_with_resident_prior_kv_towers": (
+                upstream_phase["input_norm"]["live_towers"] + (kv_towers if ordinal else 0)
+            ),
+            "kv_restore_before_append_towers": kv_towers if ordinal else 0,
+            "kv_spool_after_attention_towers": kv_at_tail,
+        })
+    return {
+        "status": "conditional packed-plan fit only; evaluator isolation unqualified",
+        "residual_spool": {
+            "owner": "evaluator-local", "towers": RESIDUAL_TOWERS, "frame_bytes": frame_bytes(RESIDUAL_TOWERS),
+            "write": "before sole-owner tail RMS", "reload": "same ciphertext, only at terminal skip",
+        },
+        "kv_spool": {
+            "owner": "evaluator-local", "tower_pair": [SCORE_TOWERS, VALUE_TOWERS],
+            "pair_frame_bytes": frame_bytes(SCORE_TOWERS) + frame_bytes(VALUE_TOWERS),
+            "write": "after attention at prefixes 4 and 5",
+            "reload": "after next input RMS, before append; retire after final attention",
+        },
+        "required_isolation": (
+            "exact one-use residual and KV reloads; retire or spool prior reply pairs; "
+            "qualify attention co-owners, key schedule and scratch/RSS separately"
+        ),
+        "required_spool_binding": (
+            "evaluator-held digest of exact ciphertext, bound to epoch, phase, basis, role and prefix; "
+            "ordered one-use reload, abort and retire on mismatch, truncation or replay"
+        ),
+        "silu": silu,
+        "silu_with_rms_and_up_towers": silu["live_towers"] + tail_control.RMS_TOWERS + 9,
+        "dense_stage_towers": 8 * tail_control.RMS_TOWERS + 4 * 9,
+        "skip_stage_towers": tail_control.RMS_TOWERS + 2 * RESIDUAL_TOWERS + 3 * tail_control.TERMINAL_TOWERS,
+        "phases": phases,
+    }
+
+
+def _composed_clear(staged, binding, skip, serialized, *, tail_profile=None):
+    candidate = _candidate(staged, binding, skip, tail_profile=tail_profile)
+    tail_plan = candidate.tail_plan
+    upstream, boxes = _replay_candidate(staged, binding, serialized, candidate)
     report = {"operand_sha256": binding.sha256, "upstream": upstream,
               "scope": "generated CPU replay only; no native, trained or protected-execution qualification"}
     if upstream["status"] != "deterministic-slack":
@@ -419,7 +533,13 @@ def _composed_clear(staged, binding, skip, serialized):
     # bound. Keep the independent dense ideal boxes and centre for comparison.
     phases, intervals = zip(*boxes, strict=True)
     residuals = tuple(np.clip(lower / 2 + upper / 2, lower, upper) for lower, upper in intervals)
-    tail = _fixed_tail_clear(binding.tokens, phases, staged[4], staged[5], replay_residuals=residuals)
+    tail = _fixed_tail_clear(
+        binding.tokens, phases, staged[4], staged[5], replay_residuals=residuals, continuation_plan=tail_plan,
+    )
+    if tail_plan is not None:
+        tail["profile"] = dict(tail["profile"], wire_profile=tail_profile.name)
+        tail["sha256"] = sha256(tail_plan.wire()).hexdigest()
+        tail["ownership_model"] = candidate.tail_ownership
     return dict(report, status=tail["status"], tail=tail)
 
 
@@ -432,11 +552,17 @@ def _generated_composition_operands():
     return staged, binding, embeddings[:, :WIDTH].copy()
 
 
-def generated_composition():
+def generated_composition(*, tail_profile=None):
     """Replay shared Q54 attention → pre64 RMS → MLP on generated CPU slots."""
     staged, binding, skip = _generated_composition_operands()
-    return _composed_clear(staged, binding, skip, serialize_candidate(staged, binding, skip))
+    serialized = serialize_candidate(staged, binding, skip, tail_profile=tail_profile)
+    return _composed_clear(staged, binding, skip, serialized, tail_profile=tail_profile)
 
 
 if __name__ == "__main__":
-    print(json.dumps(generated_composition(), indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--continuation-pre64", action="store_true", help="opt into the bounded CPU-only tail wire")
+    args = parser.parse_args()
+    print(json.dumps(generated_composition(
+        tail_profile=TailProfile.CONTINUATION_PRE64 if args.continuation_pre64 else None,
+    ), indent=2))

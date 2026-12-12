@@ -127,7 +127,9 @@ def test_frozen_upstream_wire_counts_and_ordered_graph_equivalence(control):
 
         # Parser reserves two value slots, but its tower cap excludes the
         # caller's K/V references and the other head/output tile.
-        assert _wire_peak(attn, 3, reserved=2, retain=(1, 2)) == (445, 14)
+        coowned_peak, coowned_values = _wire_peak(attn, 3, reserved=2, retain=(1, 2))
+        assert (coowned_peak, coowned_values) == (445, 14)
+        assert (coowned_peak + 43, coowned_peak + 20) == (488, 465)  # Other Q or prior O tile.
     assert len(wire) - position == 131_072
     assert sha256(legacy).hexdigest() == "4339188984c3c3d67c1bad3590cef1513e70652fb7fc2fee8238b205286d4794"
     with pytest.raises(ValueError, match="profile, position, append or operand binding differs"):
@@ -174,6 +176,143 @@ def test_fixed_tail_still_refuses_at_continuation_coefficient_gate(control):
         with pytest.raises(ValueError, match="tail RMS coefficient outside profile"):
             upstream._packed_admission(encoded, "Q54 tail RMS", (20,), 10, operation_cap=128,
                                        tower_cap=195, retained_values=1)
+
+
+def _expected_lowered_rms(legacy):
+    # Independent byte oracle: old result IDs >=31 shift by one and IDs
+    # >=42 shift by three. All records except the two replacements are intact.
+    remap = lambda old: old + (old >= 31) + 2 * (old >= 42)
+    offset, records = 2, []
+    for index in range(1, 121):
+        op, left, rhs = unpack_from("<HHH", legacy, offset)
+        end = offset + 6 + {2: 8, 3: 32_768, 6: 32_768}.get(op, 0)
+        payload = legacy[offset + 6:end]
+        left = remap(left)
+        if op in (0, 1):
+            rhs = remap(rhs)
+        if index == 31:
+            assert op == 3
+            half = (np.frombuffer(payload, dtype="<f8") / 2).astype("<f8").tobytes()
+            records.extend([pack("<HHH", 3, left, 0) + half, pack("<HHH", 0, 31, 31)])
+        elif index == 42:
+            assert op == 2
+            shift, = unpack_from("<d", payload)
+            records.extend(pack("<HHHd", 2, operand, 0, value)
+                           for operand, value in zip((left, 43, 44), (2, 2, shift - 4), strict=True))
+        else:
+            records.append(pack("<HHH", op, left, rhs) + payload)
+        offset = end
+    assert offset == len(legacy)
+    return pack("<H", len(records)) + b"".join(records)
+
+
+def test_continuation_exact_wire_and_version_binding():
+    staged, binding, skip = upstream._generated_composition_operands()
+    profile = upstream.TailProfile.CONTINUATION_PRE64
+    legacy = upstream.serialize_candidate(staged, binding, skip)
+    wire = upstream.serialize_candidate(staged, binding, skip, tail_profile=profile)
+    assert wire.startswith(b"pllm/ckks-fixed-continuation-pre64-clear/v1\0" + pack("<4H", 54, 20, 42, 0)
+                           + bytes.fromhex(binding.sha256))
+    tail_start = len(legacy) - len(upstream._MANIFEST) + len(profile.value)
+    assert wire[len(profile.value):tail_start] == legacy[len(upstream._MANIFEST):]
+    assert len(wire) == 107_682_786
+    assert sha256(wire).hexdigest() == "b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0"
+
+    offset = tail_start
+    coefficients, _ = tail_control.chebyshev_seed(tail_control.REPEATED_CONTROL)
+    for rows in (4, 1, 1):
+        old, _ = tail._rms_plan(staged[4], rows, coefficients)
+        end, nodes, towers, _ = graph = _wire_graph(wire, offset, (20,))
+        encoded = wire[offset:end]
+        assert encoded == _expected_lowered_rms(old)
+        assert (len(encoded), len(nodes) - 1, towers[-1]) == (983_908, 123, 10)
+        assert _wire_peak(graph, 1, reserved=1) == (193, 13)
+        assert _wire_peak(graph, 1, reserved=1, retain=(0,))[0] == 213
+        with pytest.raises(ValueError, match="213/195 towers"):
+            upstream._packed_admission(encoded, "Q54 tail RMS", (20,), 10, operation_cap=128,
+                                       tower_cap=195, retained_values=1, retained_inputs=(0,))
+        records = upstream._audit_packed_wire(encoded, "Q54 tail RMS")
+        assert [unpack_from("<H", record, 4)[0] for record in records if record[:2] == pack("<H", 5)] == [
+            unpack_from("<H", record, 4)[0] for record in tail_packed._records(old, 0, 120)[0]
+            if record[:2] == pack("<H", 5)
+        ]
+        offset = end
+    assert wire[offset:] == tail_control._mlp_suffix(staged[5])[0]
+    end, nodes, towers, _ = graph = _wire_graph(wire, offset, (9,))
+    assert (end - offset, len(nodes) - 1, towers[-1], _wire_peak(graph, 1, reserved=2)) == (295_078, 26, 4, (57, 12))
+    silu = upstream._audit_packed_wire(wire[offset:end], "Q54 tail SiLU")
+    assert max(np.abs(np.frombuffer(record, dtype="<f8", offset=6)).max() for record in silu if len(record) > 6) == (
+        1.1249768163454372
+    )
+
+    wrong_version = len(profile.value) - 2
+    digest_start = len(profile.value) + 8
+    for start, stop, replacement in (
+        (wrong_version, wrong_version + 1, b"2"),
+        (digest_start, digest_start + 1, bytes([wire[digest_start] ^ 1])),
+        (tail_start + 1, tail_start + 2, b"\xff"),
+        (-1, len(wire), b""),
+        (len(wire), len(wire), b"\0"),
+    ):
+        with pytest.raises(ValueError, match="profile, position, append or operand binding differs"):
+            upstream._composed_clear(staged, binding, skip, wire[:start] + replacement + wire[stop:], tail_profile=profile)
+    with pytest.raises(ValueError, match="profile, position, append or operand binding differs"):
+        upstream._composed_clear(staged, binding, skip, legacy, tail_profile=profile)
+    with pytest.raises(ValueError, match="profile, position, append or operand binding differs"):
+        upstream._composed_clear(staged, binding, skip, wire)
+
+
+def _pre64_source_records(gamma):
+    coeff, _ = tail_control.chebyshev_seed(tail_control.REPEATED_CONTROL)
+    plan, _, _ = tail_control.replacement_plan(
+        lambda a, t, _: tail_control.blocked_chebyshev(a, t, coeff),
+        tail_control.REPEATED_CONTROL, 0, 20, gamma, 4,
+    )
+    return list(plan.records)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_pre64_lowering_accepts_signed_inclusive_edges(control, sign):
+    records = _pre64_source_records(control[0][4])
+    multiply, scalar = 24, 35  # Pre-gain indexes for records 31 and 42.
+    assert records[multiply][:2] == pack("<H", 3) and records[scalar][:2] == pack("<H", 2)
+    records[multiply] = records[multiply][:6] + pack("<d", sign * 4) * 4096
+    records[scalar] = records[scalar][:6] + pack("<d", sign * 6)
+    wire, *_ = tail_packed._build(records, tail_packed.SQUARE_RECORD, 64, continuation=True)
+    lowered = upstream._audit_packed_wire(wire, "Q54 tail RMS")
+    assert np.all(np.frombuffer(lowered[30], dtype="<f8", offset=6) == sign * 2)
+    assert lowered[31] == pack("<HHH", 0, 31, 31)
+    assert [unpack_from("<d", rec, 6)[0] for rec in lowered[42:45]] == [sign * 2] * 3
+
+    records[multiply] = records[multiply][:-8] + pack("<d", np.nextafter(0., 1.))
+    with pytest.raises(ValueError, match="cannot be halved exactly"):
+        tail_packed._build(records, tail_packed.SQUARE_RECORD, 64, continuation=True)
+
+
+def test_continuation_serializer_refuses_unsupported_tail_table(control):
+    staged, binding, skip, _ = control
+    gate, up, down = staged[5]
+    up = up.copy()
+    up[0, 0] = np.nextafter(np.float32(2), np.float32(np.inf))
+    staged = (*staged[:5], (gate, up, down), *staged[6:])
+    binding = replace(binding, sha256=upstream.descriptor_operand_digest(staged))
+    with pytest.raises(ValueError, match="Q54 tail dense coefficient outside profile"):
+        upstream.serialize_candidate(staged, binding, skip, tail_profile=upstream.TailProfile.CONTINUATION_PRE64)
+
+
+@pytest.mark.parametrize(("opcode", "value"), [
+    (2, 3.0), (2, -4.0), (2, np.nextafter(6., np.inf)), (2, np.nan),
+    (3, np.nextafter(4., np.inf)), (3, -np.inf), (6, np.nextafter(2., np.inf)), (6, np.nan),
+])
+def test_pre64_lowering_refuses_unsupported_coefficients(control, opcode, value):
+    records = _pre64_source_records(control[0][4])
+    # The first MultiplySlots is the energy affine and already divided by 64
+    # as part of the original pre64 schedule. Mutate a polynomial coefficient.
+    index = next(i for i, rec in enumerate(records) if rec[:2] == pack("<H", opcode) and i + 1 != tail_packed.AFFINE_RECORD)
+    record = records[index]
+    records[index] = record[:6] + pack("<d", value) * ((len(record) - 6) // 8)
+    with pytest.raises(ValueError, match="unsupported pre64 continuation"):
+        tail_packed._build(records, tail_packed.SQUARE_RECORD, 64, continuation=True)
 
 
 @pytest.mark.parametrize(("word", "value"), [(0, 53), (2, 43), (3, 1), (7, 3), (8, 4)])
@@ -382,13 +521,18 @@ def test_separate_in_domain_dense_fixture_checks_every_replayed_coordinate(in_do
     )
 
 
+@pytest.fixture(scope="module", params=[None, upstream.TailProfile.CONTINUATION_PRE64], ids=["legacy", "continuation"])
+def tail_profile(request):
+    return request.param
+
+
 @pytest.fixture(scope="module")
-def composed():
+def composed(tail_profile):
     staged, binding, skip = upstream._generated_composition_operands()
-    return staged, binding, skip, upstream.serialize_candidate(staged, binding, skip)
+    return staged, binding, skip, upstream.serialize_candidate(staged, binding, skip, tail_profile=tail_profile)
 
 
-def test_generated_composition_replays_packed_residuals_against_dense_oracles(composed, monkeypatch):
+def test_generated_composition_replays_packed_residuals_against_dense_oracles(composed, tail_profile, monkeypatch):
     staged, _, skip, _ = composed
     ideal = np.asarray(_decimal_residuals(staged), dtype=np.float64)
     replayed = np.asarray(_dense_decimal(staged, skip), dtype=np.float64)
@@ -401,7 +545,14 @@ def test_generated_composition_replays_packed_residuals_against_dense_oracles(co
         np.testing.assert_allclose(actual[:rows], replayed[offset:offset + rows], rtol=0, atol=2e-15)
         assert np.max(np.abs(actual[:rows] - ideal[offset:offset + rows])) > 1e-11
         assert not actual[rows:].any()
-        return replay_rms(source, records, gain, rows)
+        values, energies, error = replay_rms(source, records, gain, rows)
+        if tail_profile is not None:
+            coeff, _ = tail_control.chebyshev_seed(tail_control.REPEATED_CONTROL)
+            legacy, _ = tail._rms_plan(staged[4], rows, coeff)
+            legacy_records, _ = tail_packed._records(legacy, 0, 120)
+            baseline, _, _ = replay_rms(source, legacy_records, gain, rows)
+            np.testing.assert_allclose(values[-1], baseline[-1], rtol=0, atol=2**-41)
+        return values, energies, error
 
     def check_terminals(actual, expected, rows):
         nonlocal offset
@@ -413,23 +564,46 @@ def test_generated_composition_replays_packed_residuals_against_dense_oracles(co
 
     monkeypatch.setattr(tail_packed, "_replay_rms", check_source)
     monkeypatch.setattr(tail_packed, "_mixed_terminal_report", check_terminals)
-    report = upstream.generated_composition()
+    report = upstream.generated_composition(tail_profile=tail_profile)
     assert offset == 6
     assert report["status"] == "fixed-token-pass"
     assert report["operand_sha256"] == "98777c568b7c4591dd096cb446e9146ece01736c301dabca8329977e03da3e41"
-    assert report["upstream"]["sha256"] == "29b5f198fdd41f71e6ebef651e95b5527ceb83b5e0fe69655323ab305ffa7d1b"
+    expected_digest = ("29b5f198fdd41f71e6ebef651e95b5527ceb83b5e0fe69655323ab305ffa7d1b" if tail_profile is None
+                       else "b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0")
+    assert report["upstream"]["sha256"] == expected_digest
     assert report["upstream"]["status"] == "deterministic-slack"
     assert 0 < max(row["l2_upper"] for row in report["upstream"]["rows"]) <= 2.857e-9
     assert report["tail"]["checked_terminal_slots"] == 24_576
     phases = report["tail"]["phases"]
     assert [(phase["prefix"], phase["rows"]) for phase in phases] == [(4, 4), (5, 1), (6, 1)]
     for phase in phases:
-        assert max(phase["rms_relative_l2_per_row"]) <= 1e-7
-        assert phase["mlp_max_abs_error_all_slots"] <= 5e-5
+        assert max(phase["rms_relative_l2_per_row"]) <= 1.701e-8
+        assert phase["mlp_max_abs_error_all_slots"] <= 3.608e-8
         assert phase["max_abs_inactive_by_terminal"] == [0, 0]
         for domain in phase["domains"]:
             lo, hi = domain["energy_with_error"]
             assert 0.0581516 <= lo <= hi <= 0.0601297
+    if tail_profile is None:
+        assert "ownership_model" not in report["tail"]
+        return
+    assert report["tail"]["profile"]["wire_profile"] == "CONTINUATION_PRE64"
+    assert report["tail"]["sha256"] == "376f8dc4d6da057686c08ddacabb302d0c89cd503c28cc7f804a14e4653c4fae"
+    owners = report["tail"]["ownership_model"]
+    assert owners["residual_spool"]["frame_bytes"] == 41_943_048
+    assert owners["kv_spool"]["tower_pair"] == [43, 24]
+    assert owners["kv_spool"]["pair_frame_bytes"] == 140_509_200
+    assert (owners["silu"]["live_towers"], owners["silu_with_rms_and_up_towers"]) == (57, 76)
+    assert (owners["dense_stage_towers"], owners["skip_stage_towers"]) == (116, 56)
+    owner_phases = owners["phases"]
+    assert [p["rms_with_unspooled_prior_reply_towers"] for p in owner_phases] == [193, 205, 217]
+    assert [p["rms_with_resident_kv_towers"] for p in owner_phases] == [260, 260, 193]
+    assert [p["input_rms_with_resident_prior_kv_towers"] for p in owner_phases] == [634, 701, 701]
+    assert [p["kv_spool_after_attention_towers"] for p in owner_phases] == [67, 67, 0]
+    assert [p["kv_restore_before_append_towers"] for p in owner_phases] == [0, 67, 67]
+    for phase in owner_phases:
+        assert phase["rms_retained_residual"] == {
+            "live_towers": 213, "live_tower_cap": 195, "status": "tower-limit-refusal",
+        }
 
 
 def test_unscaled_output_projection_fails_composed_rms(in_domain, monkeypatch):
@@ -450,7 +624,7 @@ def test_unscaled_output_projection_fails_composed_rms(in_domain, monkeypatch):
     assert 5e-7 < max(observed) < 5.3e-7
 
 
-def test_composition_detects_dropped_prior_kv(composed, monkeypatch):
+def test_composition_detects_dropped_prior_kv(composed, tail_profile, monkeypatch):
     program, repack = upstream._program, upstream._repack
     latest_kv = []
 
@@ -468,10 +642,10 @@ def test_composition_detects_dropped_prior_kv(composed, monkeypatch):
     monkeypatch.setattr(upstream, "_repack", retain_latest)
     monkeypatch.setattr(upstream, "_program", omit_prior)
     with pytest.raises(ValueError, match="mixed generated RMS exceeds output bounds"):
-        upstream._composed_clear(*composed)
+        upstream._composed_clear(*composed, tail_profile=tail_profile)
 
 
-def test_composition_detects_wrong_output_projection(composed, monkeypatch):
+def test_composition_detects_wrong_output_projection(composed, tail_profile, monkeypatch):
     dense_weights = upstream._dense_weights
 
     def wrong_output(diagonals, rows, cols, width, tile):
@@ -479,15 +653,16 @@ def test_composition_detects_wrong_output_projection(composed, monkeypatch):
         return -weights if tile == upstream.WIDTH else weights
 
     monkeypatch.setattr(upstream, "_dense_weights", wrong_output)
-    report = upstream._composed_clear(*composed)
+    report = upstream._composed_clear(*composed, tail_profile=tail_profile)
     assert report["status"] == "deterministic-deficit"
     assert "tail" not in report
 
 
-def test_composition_rejects_misordered_decode_phases(composed):
+def test_composition_rejects_misordered_decode_phases(composed, tail_profile):
     staged, binding, skip, wire = composed
-    _, phases, _, _, _ = upstream._candidate(staged, binding, skip)
-    start = len(upstream._MANIFEST) + 8 + 32
+    phases = upstream._candidate(staged, binding, skip).phases
+    manifest = upstream._MANIFEST if tail_profile is None else tail_profile.value
+    start = len(manifest) + 8 + 32
     lengths = [2 * (10 + rows) + sum(map(len, phase[1:]))
                for phase, (rows, _) in zip(phases, upstream.TWO_DECODE_SHAPES, strict=True)]
     first = start + lengths[0]
@@ -495,4 +670,4 @@ def test_composition_rejects_misordered_decode_phases(composed):
     end = second + lengths[2]
     swapped = wire[:first] + wire[second:end] + wire[first:second] + wire[end:]
     with pytest.raises(ValueError, match="profile, position, append or operand binding differs"):
-        upstream._composed_clear(staged, binding, skip, swapped)
+        upstream._composed_clear(staged, binding, skip, swapped, tail_profile=tail_profile)
