@@ -287,23 +287,68 @@ def test_native_generated_authenticated_block(fault, fixture, monkeypatch, polyn
     admission, signers, _, run = fixture
     from pllm._native import generated_coefficient_carry
 
-    monkeypatch.setattr(auth, "_native_block", generated_coefficient_carry)
     if fault:
-        # Re-sign a changed final data label as the pinned provider. Transport
-        # accepts it; native client evaluation must fail after provider completion.
+        block = generated_coefficient_carry()
+        provider_completions = 0
+        damaged = None
+        refusal = None
+        native_refusal = "generated carry block refused"
+
+        class ObservedBlock:
+            def __getattr__(self, name):
+                return getattr(block, name)
+
+            def advance(self, role, frame):
+                nonlocal provider_completions, refusal
+                if role == auth.CLIENT and damaged is not None and frame == damaged.payload:
+                    # Earlier errors cannot satisfy this check: only the exact
+                    # re-signed final payload reaches this observed native call.
+                    assert provider_completions == packed.LANES
+                    try:
+                        block.advance(role, frame)
+                    except ValueError as error:
+                        assert str(error) == native_refusal
+                        refusal = error
+                        raise
+                    pytest.fail("native client accepted a malformed selected label")
+                progress = block.advance(role, frame)
+                if role == auth.PROVIDER and progress is None:
+                    provider_completions += 1
+                return progress
+
+            def release(self):
+                pytest.fail("joint release after corrupted final label")
+
         def corrupt(self, sender, kind, packet):
+            nonlocal damaged
             if sender != auth.PROVIDER or kind != "labels":
                 return packet
             frame = PeerFrame.unpack(packet[64:], max_payload_bytes=auth.FRAME_SIZES[sender][1])
             if frame.operation_id != f"{packed.LANES - 1}:labels":
                 return packet
-            body = replace(frame, payload=frame.payload[:-1] + bytes([frame.payload[-1] ^ 1])).pack()
-            return auth._sign(signers[sender], self._scope, sender, kind, body)
+            assert damaged is None and provider_completions == packed.LANES
+            assert self._admission == admission and frame.sender_party == auth.PROVIDER
+            assert frame.channel_id == self._states[auth.PROVIDER].channel_id
+            # The final OT pair encodes the top quotient bit in choice order.
+            # Client hints are <= T-1, so only choice 0's 16 bytes are read.
+            assert (phase.T - 1) >> (phase.INPUT_WIDTHS[-1] - 1) == 0
+            lo, hi = len(frame.payload) - 32, len(frame.payload) - 16
+            bad_label = bytes(byte ^ 0xff for byte in frame.payload[lo:hi])
+            damaged = replace(frame, payload=frame.payload[:lo] + bad_label + frame.payload[hi:])
+            return auth._sign(signers[sender], self._scope, sender, kind, damaged.pack())
 
+        monkeypatch.setattr(auth, "_native_block", ObservedBlock)
         monkeypatch.setattr(auth._Link, "_deliver", corrupt)
-        with pytest.raises(ValueError, match="generated carry block refused"):
+        monkeypatch.setattr(phase, "rounding_oracle", lambda *_: pytest.fail("oracle called on refused block"))
+        with pytest.raises(ValueError, match=f"^{native_refusal}$") as caught:
+            run(admission)
+        assert damaged is not None and refusal is caught.value
+        with pytest.raises(ValueError, match=f"^{native_refusal}$"):
+            block.issue(admission.binding.plan, damaged.channel_id, admission.consumer)
+        with pytest.raises(SharedMPCError, match="already consumed"):
             run(admission)
     else:
+        monkeypatch.setattr(auth, "_native_block", generated_coefficient_carry)
         result = run(admission)
         _, _, _, targets = polynomials
         assert tuple((c + p) % phase.RING64 for c, p in zip(result.client, result.provider, strict=True)) == tuple(
