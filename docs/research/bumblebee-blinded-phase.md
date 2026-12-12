@@ -236,82 +236,104 @@ and is not a reply-only number to subtract wholesale. Reprice the
 overlap, retained keys and pack buffers, context, monitoring and deadline
 before any admission decision.
 
-## Next gate: one real generated packed SEAL block (unrun)
+## Isolated generated packed SEAL parity gate (unrun)
 
-This is an implementation recipe for an explicitly opt-in isolated
-test, not an existing native selector. One block per selected encryption
-path; a public-path pass cannot certify symmetric encryption or vice versa.
+[`bumblebee_packed_parity.py`][gate] defines one width-896, 256-lane
+block for each of `symmetric_q` and `public_qp_to_q`, with fresh keys
+and pads per block. Execute only after reviewing a specific build:
 
-1. Before HE execution, bind the imported TenSEAL `sealapi` extension,
-   the actual SEAL code linked into or loaded by it, and the imported
-   PLLM `_native` artifact by resolved path and digest. Require
-   corresponding source/link provenance and generated build configuration
-   establishing the stock SEAL commit, CBD selection, sampler constants,
-   prime selection, BFV kernel and packing source above. A wheel version,
-   serialization header, dependency version declaration, or matching
-   samples do not establish linked-source verification; refuse if the
-   build cannot be bound. Bind actual scheme, degree, \(t\), ordered data
-   and key moduli and parameter IDs, `prev_context_data` (the key level
-   for the public case), first-data size/form/scale/correction factor,
-   and Galois key IDs and elements from `geometry(4096, 256)`. A test-only
-   linked probe may be needed where the binding cannot expose a premise.
-2. Use `generated_packed_fixture(256)` and `check_packed_fixture` before
-   encrypting; run the premise rejections separately. Reuse [coefficient
-   pair][pair] `_context`, `_polynomial`, and `save_frame`; generate keys
-   locally and explicitly choose public `encrypt` for the pair path
-   or secret-key `encrypt_symmetric` for the symmetric-at-\(Q\) path.
-   Call `_project_and_mask(..., pack_owned=capture)` with a test-local
-   wrapper that delegates its exact args to `packing.pack_lwes_owned`.
-   In that callback, immediately snapshot the returned packed object
-   **before** returning it to the caller (which mutates it in place),
-   and check all returned addresses and the 1,279 operations. Use
-   bounded serialization and reload the snapshot into a separate
-   object, or finish diagnostics inline before returning. Ignore the
-   downstream masked result. No production hook or routing edit needed.
-3. In the isolated test, independently read both packed ciphertext
-   components at both data primes. Obtain the coefficient-form secret
-   by inverse NTT of the key-level limbs in an isolated test-only reader
-   (e.g. same-linked SEAL probe using the context NTT tables on a copied
-   secret buffer). Check all signed coefficients are ternary and
-   consistent across limbs. For every \(i=0,\ldots,255\), use the scalar
-   negacyclic coefficient sum on each limb, independently CRT-compose
-   with the two primes, and set \(r_i\) to the centered residue of
-   \(t\,\mathrm{CRT}(c_0+c_1s)_i-Qm_i\) modulo \(tQ\), for scalar signed
-   dot \(m_i=\sum_j a_jw_{ij}\). Require \(|r_i|\le E\) and the strict
-   analytic margin independently of the observed errors.
-4. For this same packed object, CRT-compose `c0` and `c1` for the
-   blinded-phase fixture. Draw independent fresh uniform \(A,B,C_p\)
-   with an OS-backed RNG for the block, issue one slot, and burn it on
-   first evaluation or failure. For **all 256** selected addresses,
-   require the modeled role-share sum to equal the independent CRT
-   phase, and the reconstructed centered carry to equal direct rational
-   rounding and the exact signed dot. Compare its residue modulo \(t\)
-   against the same object's actual SEAL decryption (missing trailing
-   coefficients are zero).
-   The canonical near-half source mismatch is a separate control,
-   outside the honest-pack envelope. Reject missing premises, failed
-   margin, reused material or any lane mismatch before publishing.
-   Keep raw ciphertext, secret, pads, phase and per-lane residuals
-   inside the isolated test; no peer frames are required for this gate.
-5. Quote the 256-lane traced frontier (32 MiB raw ciphertext words),
-   twelve two-entry Galois keys (4.5 MiB raw), query, public key if
-   needed, retained key/NTT contexts, pair/trace workspace, bounded
-   pack/serialization and CRT/Python object overlap, and four pad plus
-   two opening polynomials (384 KiB raw). Charge the actual additional
-   snapshots, conversion scratch and carry strategy; these payload
-   floors are not RSS or a launch quote. Use the existing monitored
-   generated policy with unchanged caps, deadline, offline execution,
-   owned scratch and cleanup through verdict publication. Measure
-   aggregate RSS/headroom, pressure and swap, timing and retirement;
-   report observed local serialization/payload bytes separately from
-   modeled dealer, opening and carry traffic (zero peer network bytes
-   for this isolated fixture). This gate uses no checkpoint and
-   establishes generated pre-mask block parity only.
+- The reviewed build record is a JSON object with `tenseal_commit`
+  (`c394345018f780821701771523b04f735f6a8384`), `seal_commit`
+  (`02a5c345a48281da2cdd382daec0ece02a3fae3f`), `seal_build`
+  (`cmake-4.3.3-static`), `sampler` (`stock-cbd-3.2`), `pllm_build`
+  (`uv-maturin`), a full `pllm_commit`, and `files`. Each `files` entry
+  is `{"path": "<absolute canonical path>", "sha256": "<digest>"}`.
+  Exact keys: `tenseal` and `sealapi` (Python wrappers),
+  `tenseal_extension`, `sealapi_extension`, `pllm_native`, `packing`
+  and `projection` (executed Python packing and coefficient-pair
+  sources), `seal_cmake_cache`, `seal_config` (generated `config.h`),
+  `seal_archive` (actual static SEAL archive), `seal_link` (ordinary
+  link evidence for both extensions), `pllm_build` (ordinary
+  source/build evidence for installed `_native`).
+- The reviewer must trace the installed binaries to the frozen source
+  and exact compiler/link inputs, including the static archive, its
+  configuration, stock CBD constants and ternary sampling, and verify
+  symbol/dependency resolution in the isolated interpreter. The gate
+  consumes that decision via a separately supplied reviewed record
+  SHA-256; hashing opaque link output does not itself prove which code
+  executed. Keep reviewed inputs immutable through the run. The gate
+  rejects different origins/digests, preloaded extensions, missing
+  evidence, and configuration inconsistent with the reviewed build
+  (`SEAL_USE_GAUSSIAN_NOISE`, `SEAL_USE_INTEL_HEXL`, `BUILD_SHARED_LIBS`
+  all `OFF`). Dynamic SEAL and the [Bazel 4.1.1 dependency][bazel] are
+  outside this selector; a TenSEAL package version, SEAL header, or
+  matching output cannot substitute for build provenance.
+
+With the reviewed fresh interpreter and resource admission, use an
+offline, thread-limited, owned-process launch with a **600 s outer
+deadline**, isolated writable scratch and ordinary JUnit. Supply a
+fresh `$SCRATCH` directory and the reviewed digest:
+
+```sh
+PLLM_TEST_BUMBLEBEE_PACKED_PARITY=1 \
+PLLM_BUMBLEBEE_PACKED_BUILD_RECORD=/reviewed/build.json \
+PLLM_BUMBLEBEE_PACKED_BUILD_SHA256="$REVIEWED_SHA256" \
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+python -m pytest -q -o junit_family=legacy \
+  --basetemp "$SCRATCH/pytest" --junitxml "$SCRATCH/generated-packed-parity.xml" \
+  tests/test_bumblebee_packed_parity.py::test_live_generated_packed_parity
+```
+
+Startup checks the BFV scheme, degree, \(t\), ordered data/key moduli,
+parameter IDs, previous key context, gamma and fast plaintext lift.
+`is_valid_for` on the query, projected products and packed ciphertext
+enforces BFV correction factor 1 alongside explicit first-data,
+size-two, coefficient-form and scale-1 checks. Each generated Galois
+key set must match all twelve requested elements and two decomposition
+entries per element. The inverse NTT reads a **copy** of each
+`SecretKey.data()` limb via `NTTTables(12, qi)` and reduces the result
+modulo its prime (TenSEAL's named wrapper invokes the lazy kernel).
+All three decoded limbs must agree on a ternary secret. If the reviewed
+binding cannot expose or execute this API, refuse and identify a
+same-linked test probe using the actual key-context NTT tables; a
+separately linked replacement is not a fallback.
+
+The [owned callback][pair] checks all addresses and 1,279 operations,
+then reads and decrypts the **same** returned ciphertext inline before
+the caller mutates it with a plaintext mask. For every lane it checks
+the centered numerator residual against the analytic ceiling using
+scalar negacyclic sums at both data primes and independent CRT, and
+compares rational rounding, the signed scalar dot and SEAL's actual
+plaintext residue (omitted trailing coefficients are zero). It then
+uses one `SystemRandom` dealer slot, consumed before evaluation, to
+compare both modeled share sums and masked clear carry outputs against
+the independent results. A separately synthesized near-half ciphertext
+checks the expected linked-SEAL discrepancy outside the honest-block
+envelope. CPU tests retain generated premise, provenance and lane
+rejections. Raw ciphertext, keys, pads, phases and residuals do not
+leave the isolated process.
+
+The resource estimate charges a 32 MiB traced frontier, 4.5 MiB
+Galois keys, 384 KiB for four pads and two openings, and separate query,
+key/context, pool, serialization, CRT/NTT, clear-carry and interpreter
+allowances. Its peak estimate with 25% margin is 530,677,760 B;
+adding 2 GiB reserve gives a 2,678,161,408 B launch floor. The existing
+priced policy keeps the 8 GiB aggregate
+sampled RSS cap, 2 GiB ongoing reserve, normal pressure, zero growth of
+swap used and Mach Swapouts, and 50 ms sampling through retirement
+and report publication. The gate checks a 540 s work deadline with
+30 s reserved for monitored retirement; cooperative checks and sampled
+RSS do not replace the external deadline or supervise unowned work.
+The report separates local query frame bytes, zero peer traffic and
+composed traffic estimates (including 54,837,760 B estimated online
+payload plus dealer/setup). No linked parity, build origin, measured
+resources or terminal timing has been established by the CPU runs.
 
 [cmake]: https://github.com/OpenMined/TenSEAL/blob/v0.3.17/cmake/seal.cmake
 [bazel]: https://github.com/OpenMined/TenSEAL/blob/v0.3.17/tenseal/deps.bzl
 [rns]: https://github.com/microsoft/SEAL/blob/v4.3.3/native/src/seal/util/rns.cpp
 [resources]: ../../crates/pllm-garble/src/shared_circuit.rs
+[gate]: ../../benchmarks/research/bumblebee_packed_parity.py
 [pair]: ../../examples/benchmarks/qwen_bumblebee_coefficient_pair.py
 [pack]: ../../python/pllm/runtime/coefficient_repacking.py
 [nativepack]: ../../crates/pllm-core/src/coefficient_repacking.rs
