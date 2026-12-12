@@ -32,8 +32,10 @@ ROTATIONS = (32, 64, 256, 512, 2048)
 
 
 def _pack(rows):
+    if rows.ndim != 2 or rows.shape[1] != WIDTH or not 1 <= len(rows) <= STRIDE:
+        raise ValueError("invalid generated post-MLP pack shape")
     slots = np.zeros((WIDTH, STRIDE))
-    slots[:, :ROWS] = rows.T
+    slots[:, :len(rows)] = rows.T
     return slots.ravel()
 
 
@@ -51,12 +53,13 @@ def _generated_rows(energies, *, phase):
     return directions * (rms / math.sqrt(1.25))[:, None]
 
 
-def _row_preflight(residual):
+def _row_preflight(residual, *, active_rows=ROWS):
     low, high = REPEATED_CONTROL
-    if residual.shape != (ROWS, WIDTH) or not np.isfinite(residual).all():
+    if residual.shape != (active_rows, WIDTH) or not np.isfinite(residual).all():
         raise ValueError("invalid generated post-MLP rows")
     # Mirror the native client: enclose the real energy of the binary64
     # payload with pairwise outward-rounded sums, including each square.
+    bounds = []
     with np.errstate(over="ignore", under="ignore"):
         squares = np.square(residual)
         for endpoint, direction in ((low, -np.inf), (high, np.inf)):
@@ -66,6 +69,8 @@ def _row_preflight(residual):
             bound = np.nextafter(2 * bound[:, 0] + 256 * TRAINED_POST_RMS.epsilon, direction)
             if not np.all(bound >= endpoint if direction < 0 else bound <= endpoint):
                 raise ValueError("generated post-MLP input energy outside or uncertain at the fixed domain")
+            bounds.append(bound)
+    return np.stack(bounds, axis=1)
 
 
 def _rms_oracle(residual, gamma):
@@ -78,8 +83,8 @@ def _rms_oracle(residual, gamma):
     return normalized, energy
 
 
-def _oracle(residual, gamma, weights):
-    _row_preflight(residual)
+def _oracle(residual, gamma, weights, *, active_rows=ROWS):
+    _row_preflight(residual, active_rows=active_rows)
     normalized, energy = _rms_oracle(residual, gamma)
     gate, up = (normalized @ weight.T for weight in weights[:2])
     if not np.all(np.abs(gate) <= GATE_RANGE):
@@ -96,15 +101,34 @@ def _generated_fixture_inputs():
         [low * (1 + endpoint_guard), low + 2**-20, high - 2**-20, high * (1 - endpoint_guard)],
         [*REPEATED_ENERGY, *inflate_energy(REPEATED_ENERGY, UPSTREAM_L2_MARGIN)],
     )
-    gamma = np.linspace(0.75, 1.25, WIDTH)
+    gamma = _generated_gamma()
     return gamma, tuple(_generated_rows(target, phase=phase) for phase, target in enumerate(energies))
+
+
+def _generated_gamma():
+    return np.linspace(0.75, 1.25, WIDTH)
+
+
+def _generated_weights():
+    rng = np.random.default_rng(1043)
+    return [np.eye(WIDTH) * strength + rng.choice((-2**-12, 2**-12), (WIDTH, WIDTH))
+            for strength in (0.75, 0.5, 0.25)]
+
+
+def _mlp_suffix(weights):
+    silu = PackedSchedule(SLOTS, RMS_TOWERS - 1, unary=True)
+    activated = packed_silu(silu, 0)
+    silu_quote = _schedule_quote(silu, activated)
+    if silu_quote["operations"] != 26 or silu_quote["operations"] > PLAN_LIMIT or silu_quote["live_towers"] > LIVE_CAP:
+        raise ValueError("generated SiLU schedule exceeds the packed limits")
+    parts = [silu.encode(activated, output_towers=TERMINAL_TOWERS + 2)]
+    parts.extend(table.astype("<f8").tobytes() for table in mlp_projection_diagonals(*weights, WIDTH, 8))
+    return b"".join(parts), silu_quote
 
 
 def fixture():
     gamma, residuals = _generated_fixture_inputs()
-    rng = np.random.default_rng(1043)
-    weights = [np.eye(WIDTH) * strength + rng.choice((-2**-12, 2**-12), (WIDTH, WIDTH))
-               for strength in (0.75, 0.5, 0.25)]
+    weights = _generated_weights()
     coeff, approximation_bound = chebyshev_seed(REPEATED_CONTROL)
     inputs, parts, expected, measured_energy, quotes, retained_quotes = [], [], [], [], [], []
     for rows in residuals:
@@ -120,17 +144,11 @@ def fixture():
         expected.append(result)
         measured_energy.append(energy.tolist())
 
-    silu = PackedSchedule(SLOTS, RMS_TOWERS - 1, unary=True)
-    activated = packed_silu(silu, 0)
-    parts.append(silu.encode(activated, output_towers=TERMINAL_TOWERS + 2))
-    parts.extend(table.astype("<f8").tobytes() for table in mlp_projection_diagonals(*weights, WIDTH, 8))
-    silu_quote = _schedule_quote(silu, activated)
+    suffix, silu_quote = _mlp_suffix(weights)
+    parts.append(suffix)
     if any(q["operations"] != 114 or q["operations"] > PLAN_LIMIT or q["live_towers"] != 193
            or q["live_towers"] > LIVE_CAP or not set(q["logical_rotations"]) <= set(ROTATIONS) for q in quotes):
         raise ValueError("generated RMS schedule differs from the fixed control")
-    if silu_quote["operations"] != 26 or silu_quote["operations"] > PLAN_LIMIT or silu_quote["live_towers"] > LIVE_CAP:
-        raise ValueError("generated SiLU schedule exceeds the packed limits")
-
     return np.asarray(inputs, dtype="<f8").tobytes(), b"".join(parts), np.asarray(expected), {
         "scaled_energies": measured_energy,
         "series_relative_bound_before_coefficient_rounding": approximation_bound,

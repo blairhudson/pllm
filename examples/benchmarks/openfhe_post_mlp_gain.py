@@ -1,4 +1,4 @@
-"""Composed gain comparison on the fixed generated post-MLP fixture."""
+"""Composed gain comparisons on fixed generated post-MLP fixtures."""
 
 import argparse
 import json
@@ -13,12 +13,16 @@ from types import SimpleNamespace
 import numpy as np
 
 from examples.benchmarks import openfhe_post_mlp_42 as control
-from examples.benchmarks.openfhe_ckks_continuation import _schedule_quote
+from examples.benchmarks.openfhe_ckks_continuation import RoundedArithmetic, _schedule_quote
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
 from examples.benchmarks.openfhe_post_rms_gamma_order import replay
+from pllm.runtime.ckks_mlp import _dense_tiles
 
 
 FIXTURE_SHA256 = "5ec6dd9bd87ae48eb12b79437d0fa5814f30957e78be5de7fd7f6d9a0da5705f"
+MIXED_FIXTURE_SHA256 = "9073dc5411b9985365937e80fba18e72d33daebc0ff9976e6faa0bb68b3fd435"
+MIXED_PLAN_SHA256 = "141f084e065343f554f678bc8f16a5a7c36a9b41ef15c31577c4ffd8de5d43b0"
+MIXED_PHASES = ((4, 4), (5, 1), (6, 1))  # (prefix length, active rows starting at lane zero)
 OPERANDS = (
     "9e3875b2767966f5d98ed508b6fd94a025d5022a9c1816205c3ceeca83d2fde7",
     "80b5d12228c3f16a9c068f30ab5451f730a533a8b86cef4b36f890eae775f0fc",
@@ -101,31 +105,32 @@ def _build(records, insert_after):
     return encoded, prefix, (prefix_peak, prefix_retained), quote, original_retained
 
 
-def _domain(source, records, gain):
+def _domain(source, records, gain, *, active_rows=control.ROWS):
     low, high = map(Fraction, control.REPEATED_CONTROL)
     profile = control.TRAINED_POST_RMS
     epsilon = Fraction(profile.epsilon) * profile.gain**2
     coefficient = 2 / ((high - low) * control.WIDTH)
     offset = (2 * epsilon - high - low) / (high - low)
     affine, shift = 21 + (4 if gain == 16 else 0), 22 + (4 if gain == 16 else 0)
-    active = np.tile(np.arange(control.STRIDE) < control.ROWS, control.WIDTH)
+    active = np.tile(np.arange(control.STRIDE) < active_rows, control.WIDTH)
     for index, opcode, scalar in ((affine, 3, coefficient / gain), (shift, 6, offset)):
         record = records[index]
         if (unpack_from("<HHH", record) != (opcode, index, 0)
                 or not np.array_equal(np.frombuffer(record, dtype="<f8", offset=6), active * float(scalar))):
             raise ValueError("composed gain affine coefficient or epsilon offset drift")
     rows = source.reshape(control.WIDTH, control.STRIDE).T
-    if np.any(rows[control.ROWS:]):
-        raise ValueError("nonzero generated residual padding")
-    coordinates = []
-    for row in rows[:control.ROWS]:
+    if not np.isfinite(rows).all() or np.any(rows[active_rows:]):
+        raise ValueError("nonfinite generated residual or nonzero generated residual padding")
+    coordinates, energies = [], []
+    for row in rows[:active_rows]:
         total = sum(Fraction(float(value))**2 for value in row) * profile.gain**2
         energy = total / control.WIDTH + epsilon
         coordinate = (gain * total) * (coefficient / gain) + offset
         if not low <= energy <= high or coordinate != (2 * energy - high - low) / (high - low):
             raise ValueError("generated energy or conjugated coordinate outside fixed domain")
         coordinates.append(float(coordinate))
-    return shift + 1, np.asarray(coordinates)
+        energies.append(energy)
+    return shift + 1, np.asarray(coordinates), energies
 
 
 def _projection_matrices(data):
@@ -140,13 +145,18 @@ def _projection_matrices(data):
     return matrices
 
 
-def _clear_outputs(source, records, silu, matrices, gain):
-    affine_output, coordinates = _domain(source, records, gain)
+def _replay_rms(source, records, gain, active_rows):
+    affine_output, coordinates, energies = _domain(source, records, gain, active_rows=active_rows)
     values = replay(SimpleNamespace(records=records), source)
     affine = values[affine_output].reshape(control.WIDTH, control.STRIDE)
-    if np.max(np.abs(affine[:, :control.ROWS] - coordinates)) > 2**-30 or np.any(affine[:, control.ROWS:]):
+    error = np.abs(affine[:, :active_rows] - coordinates)
+    if not np.isfinite(affine).all() or error.max() > 2**-30 or np.any(affine[:, active_rows:]):
         raise ValueError("rounded affine replay differs from the exact domain coordinate")
-    rms = values[-1]
+    return values[-1], energies, error.max(axis=0)
+
+
+def _clear_outputs(source, records, silu, matrices, gain):
+    rms, _, _ = _replay_rms(source, records, gain, control.ROWS)
     rows = rms.reshape(control.WIDTH, control.STRIDE)[:, :control.ROWS].T
     gate, up = (rows @ weights.T for weights in matrices[:2])
     if np.any(np.abs(gate) > 1):  # Serialized gate weights already include 1 / GATE_RANGE.
@@ -160,6 +170,14 @@ def _clear_outputs(source, records, silu, matrices, gain):
 def _pin(data, digest, label):
     if sha256(data).hexdigest() != digest:
         raise ValueError(f"composed gain {label} digest drift")
+
+
+def _check_rms_quote(prefix_peaks, quote, original_retained, count):
+    if (prefix_peaks != (57, 77) or quote["operations"] != count or quote["live_towers"] != 193
+            or original_retained != 213
+            or quote["input_towers"] != TOWER_PATH[:1] or quote["output_towers"] != TOWER_PATH[1]
+            or quote["logical_rotations"] != list(control.ROTATIONS)):
+        raise ValueError("composed gain operation or last-use quote drift")
 
 
 def _comparison(data, legacy, expected, schedule):
@@ -191,11 +209,7 @@ def _comparison(data, legacy, expected, schedule):
             _pin(encoded, rms_digest, f"{arm} RMS")
             if blake2b(prefix, digest_size=32).hexdigest() != prefix_digest:
                 raise ValueError("composed gain prefix graph drift")
-            if (prefix_peaks != (57, 77) or quote["operations"] != count or quote["live_towers"] != 193
-                    or original_retained != 213
-                    or quote["input_towers"] != TOWER_PATH[:1] or quote["output_towers"] != TOWER_PATH[1]
-                    or quote["logical_rotations"] != list(control.ROTATIONS)):
-                raise ValueError("composed gain operation or last-use quote drift")
+            _check_rms_quote(prefix_peaks, quote, original_retained, count)
             parts.append(encoded)
             decoded, _ = _records(encoded, 0, count)
             outputs.append(_clear_outputs(operand, decoded, silu, matrices, gain))
@@ -230,6 +244,148 @@ def _comparison(data, legacy, expected, schedule):
 def comparison():
     """Return generated plan bytes by arm and their independently replayed clear report."""
     return _comparison(*control.fixture())
+
+
+def _mixed_rows():
+    profile = control.TRAINED_POST_RMS
+    low, _ = control.REPEATED_CONTROL
+    targets = (low * (1 + 16 * np.finfo(np.float64).eps), low + 2**-20)
+    features = np.arange(control.WIDTH)
+    pairs = []
+    for index, target in enumerate(targets):
+        amplitude = np.sqrt(target / profile.gain**2 - profile.epsilon)
+        signs = np.where((features >> (index + 2)) & 1, -1, 1)
+        dense = amplitude * signs
+        sparse = np.where(features % 4 == index, 2 * amplitude * signs, 0.0)
+        pairs.append((dense, sparse))
+    dense, sparse = pairs[0]
+    # Decode phases are independent operands; neither inherits a prefill lane.
+    return np.array([*pairs[0], *pairs[1]]), sparse[None, :], dense[None, :]
+
+
+def _packed_mlp_replay(source, rms, silu, tables, active_rows):
+    """Replay serialized BSGS diagonals with one rounding after each projection."""
+    arithmetic = RoundedArithmetic(42)
+    dense = SimpleNamespace(
+        encoder=SimpleNamespace(slot_count=lambda: control.SLOTS),
+        rotate=lambda value, step: np.roll(value, -step),
+        multiply_plain=lambda value, coefficients: value * arithmetic.encode(coefficients),
+        add=np.add,
+    )
+    gate, up = map(arithmetic.encode, _dense_tiles(dense, rms, tables[:2], active_rows, control.STRIDE, BABIES))
+    if not np.isfinite(gate).all() or np.any(np.abs(gate) > 1):
+        raise ValueError("generated packed gate outside the scaled SiLU interval")
+    if np.any(np.stack((gate, up)).reshape(2, control.WIDTH, control.STRIDE)[..., active_rows:]):
+        raise ValueError("nonzero mixed generated projection padding")
+    activation = replay(SimpleNamespace(records=silu), gate)[-1]
+    gated = arithmetic.multiply(activation, up)
+    delta, = _dense_tiles(dense, gated, tables[2:], active_rows, control.STRIDE, BABIES)
+    return arithmetic.add(arithmetic.encode(source), arithmetic.encode(delta)), gate * control.GATE_RANGE
+
+
+def _mixed_terminal_report(actual, expected, active_rows):
+    if actual.shape != (2, control.SLOTS) or expected.shape != actual.shape:
+        raise ValueError("invalid mixed generated terminal shape")
+    if not np.isfinite(actual).all() or not np.isfinite(expected).all():
+        raise ValueError("nonfinite mixed generated terminal")
+    actual, expected = (value.reshape(2, control.WIDTH, control.STRIDE) for value in (actual, expected))
+    if np.any(actual[..., active_rows:]) or np.any(expected[..., active_rows:]):
+        raise ValueError("nonzero mixed generated terminal padding")
+    error = np.abs(actual - expected)
+    reference_norm = np.linalg.norm(expected[0, :, :active_rows], axis=0)
+    relative = np.linalg.norm(error[0, :, :active_rows], axis=0) / reference_norm
+    padding = error[..., active_rows:].max(axis=(1, 2))
+    mlp_error = float(error[1].max())
+    if not np.isfinite(relative).all() or np.any(relative > control.RELATIVE_TARGET) or np.any(
+        padding > control.RELATIVE_TARGET
+    ):
+        raise ValueError("mixed generated RMS exceeds output bounds")
+    if mlp_error > control.CONTEXT_CKKS_ATOL:
+        raise ValueError("mixed generated MLP exceeds output bound")
+    return {
+        "checked_terminal_slots": actual.size,
+        "rms_relative_l2_per_row": relative.tolist(),
+        "max_abs_error_active_by_terminal": error[..., :active_rows].max(axis=(1, 2)).tolist(),
+        "max_abs_error_inactive_by_terminal": padding.tolist(),
+        "max_abs_inactive_by_terminal": np.abs(actual[..., active_rows:]).max(axis=(1, 2)).tolist(),
+        "mlp_max_abs_error_all_slots": mlp_error,
+    }
+
+
+def _check_mixed_energy(energies, bounds, oracle):
+    for exact, (low, high), measured in zip(energies, bounds, oracle, strict=True):
+        if not (Fraction(float(low)) <= exact <= Fraction(float(high)) and low <= measured <= high):
+            raise ValueError("mixed generated energy outside outward bounds")
+
+
+def mixed_comparison():
+    """Build and replay the generated 4/1/1 case; report CPU evidence only."""
+    gamma, weights = control._generated_gamma(), control._generated_weights()
+    coeff, _ = control.chebyshev_seed(control.REPEATED_CONTROL)
+    suffix, _ = control._mlp_suffix(weights)
+    _pin(suffix, SUFFIX_SHA256, "SiLU/MLP suffix")
+    silu, offset = _records(suffix, 0, 26)
+    tables = np.frombuffer(suffix, dtype="<f8", offset=offset).reshape(3, control.WIDTH, control.WIDTH)
+    inputs, parts, phases, phase_energies = [], [], [], []
+    for (prefix, active_rows), rows in zip(MIXED_PHASES, _mixed_rows(), strict=True):
+        bounds = control._row_preflight(rows, active_rows=active_rows)
+        if np.any(np.abs(rows) > 1 / 16):
+            raise ValueError("mixed generated residual exceeds the 1/16 ceiling")
+        source = control._pack(rows)
+        inputs.append(source)
+        expected, oracle_energy = control._oracle(rows, gamma, weights, active_rows=active_rows)
+        plan, _, _ = control.replacement_plan(
+            lambda a, t, _: control.blocked_chebyshev(a, t, coeff),
+            control.REPEATED_CONTROL, 0, control.ENTRY_TOWERS, gamma, active_rows,
+        )
+        encoded, reduction_prefix, prefix_peaks, quote, retained = _build(plan.records, ARMS["pre"][0])
+        _check_rms_quote(prefix_peaks, quote, retained, 118)
+        parts.append(encoded)
+        records, _ = _records(encoded, 0, 118)
+        rms, energies, affine_error = _replay_rms(source, records, 16, active_rows)
+        _check_mixed_energy(energies, bounds, oracle_energy)
+        phase_energies.append(energies)
+        mlp, gate = _packed_mlp_replay(source, rms, silu, tables, active_rows)
+        gate = gate.reshape(control.WIDTH, control.STRIDE)[:, :active_rows].T
+        oracle_gate = expected[0].reshape(control.WIDTH, control.STRIDE)[:, :active_rows].T @ weights[0].T
+        phases.append({
+            "prefix_length": prefix, "active_rows": active_rows,
+            "nonzero_features_per_row": np.count_nonzero(rows, axis=1).tolist(),
+            "scaled_energy_exact_per_row": [str(energy) for energy in energies],
+            "scaled_energy_outward_bounds_per_row": bounds.tolist(),
+            "scaled_energy_oracle_per_row": oracle_energy.tolist(),
+            "affine_max_abs_error_per_row": affine_error.tolist(),
+            "packed_gate_max_abs_per_row": np.abs(gate).max(axis=1).tolist(),
+            "oracle_gate_max_abs_per_row": np.abs(oracle_gate).max(axis=1).tolist(),
+            "gate_max_abs_error_per_row": np.abs(gate - oracle_gate).max(axis=1).tolist(),
+            "residual_max_abs": float(np.abs(rows).max()),
+            "reduction_prefix_operations": unpack_from("<H", reduction_prefix)[0],
+            "rms_schedule": dict(quote, original_retained_skip_live_towers=retained),
+            **_mixed_terminal_report(np.stack((rms, mlp)), expected, active_rows),
+        })
+
+    (near_dense, near_sparse, offset_dense, offset_sparse), (decode_sparse,), (decode_dense,) = phase_energies
+    if not near_dense == near_sparse == decode_sparse == decode_dense or offset_dense != offset_sparse:
+        raise ValueError("mixed generated paired energies differ")
+    _pin(np.asarray(inputs, dtype="<f8").tobytes(), MIXED_FIXTURE_SHA256, "mixed fixture")
+    _pin(b"".join(parts) + suffix, MIXED_PLAN_SHA256, "mixed full plan")
+    held_pair = control.RMS_TOWERS + control.TERMINAL_TOWERS
+    held = held_pair * (len(phases) - 1)
+    peak = max(phase["rms_schedule"]["live_towers"] for phase in phases) + held
+    cap = control.LIVE_CAP + held_pair
+    return {
+        "scope": "generated 4/1/1 CPU clear replay at 42 bits; no CKKS noise or native admission",
+        "fixture_sha256": MIXED_FIXTURE_SHA256, "full_plan_sha256": MIXED_PLAN_SHA256,
+        "silu_mlp_suffix_sha256": SUFFIX_SHA256,
+        "reduction_gain": 16, "inverse_rms_degree": len(coeff) - 1, "tower_path": TOWER_PATH,
+        "rotation_keys": control.ROTATIONS, "relinearization_keys": 1,
+        "rms_target": control.RELATIVE_TARGET, "mlp_target": control.CONTEXT_CKKS_ATOL,
+        "rms_live_tower_cap": control.LIVE_CAP, "held_reply_live_tower_cap": cap,
+        "held_reply_live_towers": held, "peak_live_towers_with_held_replies": peak,
+        "held_reply_live_tower_excess": max(0, peak - cap),
+        "checked_terminal_slots": sum(phase["checked_terminal_slots"] for phase in phases),
+        "phases": phases,
+    }
 
 
 def _terminal_report(output, expected):
@@ -315,10 +471,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--openfhe-probe", type=Path)
     parser.add_argument("--arm", choices=ARMS)
+    parser.add_argument("--mixed-clear", action="store_true", help="run the generated 4/1/1 CPU-only comparison")
     args = parser.parse_args()
     if (args.openfhe_probe is None) != (args.arm is None):
         parser.error("--openfhe-probe and --arm must be supplied together")
-    if args.openfhe_probe is None:
+    if args.mixed_clear:
+        if args.openfhe_probe is not None:
+            parser.error("--mixed-clear is CPU-only")
+        print(json.dumps(mixed_comparison(), indent=2, allow_nan=False))
+    elif args.openfhe_probe is None:
         print(json.dumps(comparison()[1], indent=2, allow_nan=False))
     else:
         print(live(args.openfhe_probe.resolve(strict=True), args.arm), end="")

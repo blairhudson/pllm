@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+from fractions import Fraction
 from hashlib import blake2b, sha256
 from subprocess import PIPE, Popen, run
 from tempfile import TemporaryFile
@@ -42,6 +43,135 @@ def test_composed_gain_clear_parity_with_unchanged_legacy():
         assert np.max(result["rms_relative_l2_per_row"]) < 2e-8
         assert max(result["mlp_max_abs_error_per_phase"]) < 7e-8
     assert len(set(plans.values())) == 3
+
+
+def test_mixed_generated_packed_replay_checks_all_rows_and_slots():
+    report = gain.mixed_comparison()
+    assert report["fixture_sha256"] != gain.FIXTURE_SHA256
+    assert report["full_plan_sha256"] != gain.ARMS["pre"][3]
+    assert report["silu_mlp_suffix_sha256"] == gain.SUFFIX_SHA256
+    assert (report["reduction_gain"], report["inverse_rms_degree"]) == (16, 35)
+    assert report["tower_path"] == [20, 10, 9, 4, 3, 2]
+    assert report["rotation_keys"] == (32, 64, 256, 512, 2048)
+    assert report["relinearization_keys"] == 1
+    assert report["checked_terminal_slots"] == 24_576
+    assert report["rms_live_tower_cap"] == 195
+    assert report["held_reply_live_towers"] == 24
+    assert report["peak_live_towers_with_held_replies"] == 217
+    assert report["held_reply_live_tower_cap"] == 207
+    assert report["held_reply_live_tower_excess"] == 10
+
+    observed_energies = []
+    for phase, rows, prefix, features in zip(
+        report["phases"], gain._mixed_rows(), (4, 5, 6), ([128, 32, 128, 32], [32], [128]), strict=True,
+    ):
+        count = len(features)
+        assert (phase["active_rows"], phase["prefix_length"]) == (count, prefix)
+        assert phase["nonzero_features_per_row"] == features
+        assert phase["checked_terminal_slots"] == 8192
+        assert phase["residual_max_abs"] <= 1 / 16
+        assert phase["max_abs_inactive_by_terminal"] == [0, 0]
+        assert phase["max_abs_error_inactive_by_terminal"] == [0, 0]
+        assert len(phase["rms_relative_l2_per_row"]) == count
+        assert max(phase["rms_relative_l2_per_row"]) < 2e-8
+        assert max(phase["packed_gate_max_abs_per_row"]) < control.GATE_RANGE
+        assert max(phase["gate_max_abs_error_per_row"]) < 4e-8
+        assert phase["max_abs_error_active_by_terminal"][1] == phase["mlp_max_abs_error_all_slots"]
+        assert phase["mlp_max_abs_error_all_slots"] < 1.5e-7
+        assert phase["reduction_prefix_operations"] == 25
+        assert (phase["rms_schedule"]["operations"], phase["rms_schedule"]["live_towers"]) == (118, 193)
+        packed = control._pack(rows).reshape(control.WIDTH, control.STRIDE)
+        np.testing.assert_array_equal(packed[:, :count], rows.T)
+        assert not packed[:, count:].any()
+        low, high = control.REPEATED_CONTROL
+        for row, exact, (lower, upper) in zip(
+            rows, phase["scaled_energy_exact_per_row"], phase["scaled_energy_outward_bounds_per_row"], strict=True,
+        ):
+            scale = control.TRAINED_POST_RMS
+            energy = (sum(Fraction(float(x))**2 for x in row) / control.WIDTH + Fraction(scale.epsilon)) * scale.gain**2
+            assert low <= lower <= energy == Fraction(exact) <= upper <= high
+            nonzero = row[row != 0]
+            assert np.unique(np.abs(nonzero)).size == 1 and nonzero.min() < 0 < nonzero.max()
+            observed_energies.append(energy)
+    near = low * (1 + 16 * np.finfo(np.float64).eps)
+    np.testing.assert_array_max_ulp(
+        [float(energy) for energy in observed_energies],
+        [near, near, low + 2**-20, low + 2**-20, near, near], maxulp=1,
+    )
+    assert observed_energies[0] == observed_energies[1] == observed_energies[4] == observed_energies[5]
+    assert observed_energies[2] == observed_energies[3]
+    prefill, sparse, dense = gain._mixed_rows()
+    assert np.abs(prefill[1]).max() == 2 * np.abs(prefill[0]).max()
+    assert np.abs(prefill[3]).max() == 2 * np.abs(prefill[2]).max()
+    assert np.abs(sparse).max() == 2 * np.abs(dense).max()
+
+
+@pytest.mark.parametrize(("fault", "message"), [
+    ("order", "mixed fixture digest drift"),
+    ("shape", "invalid generated post-MLP rows"),
+    ("nonfinite", "invalid generated post-MLP rows"),
+    ("energy", "paired energies differ"),
+    ("ceiling", "exceeds the 1/16 ceiling"),
+])
+def test_mixed_generated_refuses_input_contradictions(monkeypatch, fault, message):
+    prefill, sparse, dense = gain._mixed_rows()
+    if fault == "order":
+        sparse, dense = dense, sparse
+    elif fault == "shape":
+        dense = dense[:, :-1]
+    elif fault == "nonfinite":
+        dense[0, 0] = np.inf
+    elif fault == "energy":
+        dense[0, 0] = np.nextafter(dense[0, 0], np.inf)
+    else:
+        dense[0, 0] = np.nextafter(1 / 16, np.inf)
+    monkeypatch.setattr(gain, "_mixed_rows", lambda: (prefill, sparse, dense))
+    with pytest.raises(ValueError, match=message):
+        gain.mixed_comparison()
+
+
+@pytest.mark.parametrize(("terminal", "slot", "value", "message"), [
+    (0, 1, 2**-42, "nonzero mixed generated terminal padding"),
+    (1, 3, 2**-42, "nonzero mixed generated terminal padding"),
+    (1, 0, np.nan, "nonfinite mixed generated terminal"),
+    (0, 0, 1e-4, "mixed generated RMS exceeds output bounds"),
+    (1, 0, 1e-4, "mixed generated MLP exceeds output bound"),
+])
+def test_mixed_generated_refuses_decode_terminal_contradictions(monkeypatch, terminal, slot, value, message):
+    validate = gain._mixed_terminal_report
+
+    def corrupt_decode(actual, expected, active_rows):
+        if active_rows == 1:
+            actual[terminal, slot] += value
+        return validate(actual, expected, active_rows)
+
+    monkeypatch.setattr(gain, "_mixed_terminal_report", corrupt_decode)
+    with pytest.raises(ValueError, match=message):
+        gain.mixed_comparison()
+
+
+def test_mixed_generated_refuses_packed_plan_drift(monkeypatch):
+    build = gain._build
+
+    def flip_inactive_gamma_sign(records, insert):
+        encoded, *quotes = build(records, insert)
+        # Signed zero is numerically equivalent, but different packed plan bytes.
+        assert encoded[-1] == 0
+        return encoded[:-1] + b"\x80", *quotes
+
+    monkeypatch.setattr(gain, "_build", flip_inactive_gamma_sign)
+    with pytest.raises(ValueError, match="mixed full plan digest drift"):
+        gain.mixed_comparison()
+
+
+def test_mixed_generated_decode_refuses_prefill_mask():
+    _, legacy, _, _ = control.fixture()
+    records, _ = gain._records(legacy, 0, 114)
+    prefill, *_ = gain._build(records, gain.ARMS["pre"][0])
+    records, _ = gain._records(prefill, 0, 118)
+    decode = control._pack(gain._mixed_rows()[1])
+    with pytest.raises(ValueError, match="affine coefficient or epsilon offset drift"):
+        gain._replay_rms(decode, records, 16, active_rows=1)
 
 
 def _flip_byte(data, index):
