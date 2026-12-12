@@ -362,7 +362,8 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
             evaluator_fds = (plan.fileno(),)
             if rms_stage_42 is not None:
                 evaluator_fds += (rms_scratch_fd,)
-            evaluator_cmd[2:2] = map(str, evaluator_fds)
+            mode_start = len(evaluator_cmd) - len(mode)
+            evaluator_cmd[mode_start:mode_start] = map(str, evaluator_fds)
         if continuation_evaluator_threads == 1:
             evaluator_cmd.append("--evaluator-threads=1")
         evaluator = launch(

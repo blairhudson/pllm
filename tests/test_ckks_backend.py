@@ -538,6 +538,49 @@ def test_refresh_pressure_refusal_reports_through_role_retirement(monkeypatch):
     assert "private fixture" not in note
 
 
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("packed_plan", [b"plan", None], ids=["packed", "ordinary"])
+def test_refresh_role_argv_preserves_wrapper_and_plan_descriptor(monkeypatch, platform, packed_plan):
+    from examples.benchmarks import openfhe_refresh_roles as roles
+
+    monkeypatch.setattr(roles, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(roles.shutil, "which", Mock(return_value="/usr/bin/prlimit"))
+    headroom, swapout = Mock(), Mock(return_value=42)
+    monkeypatch.setattr(roles, "_require_linux_headroom", headroom)
+    monkeypatch.setattr(roles, "_swapout_pages", swapout)
+    monkeypatch.setattr(roles, "DarwinRefreshMemory", Mock())
+    monkeypatch.setattr(roles, "_collect", Mock(return_value=b"terminal"))
+
+    def prefix(gib):
+        size = gib << 30
+        return ["/usr/bin/prlimit", f"--as={size}:{size}", "--"] if platform == "linux" else []
+
+    mode = ["--packed-inputs"] if packed_plan is not None else []
+    processes = []
+
+    def launch(argv, **kwargs):
+        fds = kwargs["pass_fds"]
+        if not processes:
+            if packed_plan is not None:
+                (plan_fd,) = fds
+                assert os.pread(plan_fd, len(packed_plan), 0) == packed_plan
+            else:
+                assert fds == ()
+            assert argv == [*prefix(7), "probe", "refresh-evaluator-v1", *map(str, fds), *mode]
+        else:
+            assert len(fds) == 2
+            assert argv == [*prefix(1), "probe", "refresh-client-v1", *map(str, fds), *mode]
+        process = MagicMock(returncode=0)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(roles.subprocess, "Popen", launch)
+    assert roles.run_roles("probe", b"fixture", packed_plan=packed_plan) == b"terminal"
+    assert len(processes) == 2
+    assert headroom.call_count == (platform == "linux")
+    assert swapout.call_count == (2 if platform == "linux" else 0)
+
+
 @pytest.mark.parametrize("threads", [1, 4])
 def test_continuation_thread_option_is_evaluator_only(monkeypatch, threads):
     from examples.benchmarks import openfhe_refresh_roles as roles
