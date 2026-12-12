@@ -1699,6 +1699,27 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   `target/ckks-reduction-d868126a.aDsKWEC1/` and
   `target/ckks-reduction-remaining.Zg2i7yjE/`.
 
+  **Matched rotation order, generated phase 0 / replicate 0.** The
+  `2a40bb7a` probe's `--comparison reduction-order` holds the key set,
+  nine rotations, seven additions, and terminal state fixed. It reverses
+  the seven rotate/add blocks while preserving the switches inside each
+  block. Both orders sum all 128 features per lane. All 35 linked controls
+  passed before the first encrypted comparison.
+
+  | Arm | Full-slot max / RMS error | Padding max error | Opposite-feature contrast RMS |
+  | --- | ---: | ---: | ---: |
+  | Forward | `9.582e-6` / `9.431e-7` | `3.727e-6` | `1.065e-6` |
+  | Reverse | `2.058e-5` / `1.808e-6` | `6.729e-6` | `2.585e-6` |
+  | Fresh identity | `3.897e-9` / `9.345e-10` | `3.897e-9` | `1.324e-9` |
+
+  Half the opposite-feature contrast isolates the antisymmetric error.
+  It accounted for 31.9% and 51.1% of squared error in the forward and
+  reverse arms, respectively; both also had substantial pair-common error.
+  These independent draws do not rank the schedules or qualify RMSNorm.
+  The run took 79.82 s including controls, peaked at 3.32 GiB sampled
+  aggregate RSS, and retired all processes with zero swap growth.
+  Outputs and supervisor log: `target/ckks-reduction-order-00.uctD67hR/`.
+
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
   plan (106,108,308 B) measured 632,799,232 B maximum RSS using
