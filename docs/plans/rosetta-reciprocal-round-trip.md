@@ -190,6 +190,27 @@ rotations. No real floor of a noisy guess, clamp or public reciprocal LUT.
 4096 is the rotation group size, not an adopted torus coefficient modulus;
 encrypted accumulators and normalized traces remain over odd q0.
 
+**Generated precision discriminator.** Run
+`python -B benchmarks/research/rosetta_denominator_contract.py` from the repository
+root. At a Q20 boundary, a synthetic odd 53-bit modulus gives true phase
+−65,536 for `X=K−1`. Componentwise RNE plus modular summation gives zero
+at 46 bits (selects equality incorrectly) and −1,024 at 47 bits. On the
+declared grid with `|e_X|≤1024`, 47-bit switching spends less than 32,800
+source-phase units of the 63,488-unit sign margin, assuming exact encrypted
+summation before sign. For the local floor, 35-bit switching spends at most
+`1025/16777216` rotation cells and leaves a strict residual budget of
+`959/16777216` cells after grid error in the widest segment.
+
+This identifies a precision target, not a fitting encrypted algorithm.
+A naive 47-bit carry-save sum of 1,025 words uses 48,081 full-adder cells
+before final carry. One PBS per cell would exceed the 32-PBS HomComp cap;
+that cost assumption is not a lower bound on every implementation. Exact
+encrypted summation, sign, output-cell encoding and odd-ring CMUX still
+need compatible client-generated evaluation keys and a noise, privacy and
+cost qualification. The 190-code ingress guard gives no selector margin,
+and these grid bounds do not resolve approximate CKKS inputs straddling a
+threshold.
+
 For each segment construct, online and still encrypted,
 
 ```text
