@@ -207,8 +207,7 @@ source-quote/holder census parity, respectively. Evidence:
 `target/fusefss-f6ad0135.k_vytwq9/{01,02,03,04,05}.log`. The worker reported
 4.65 GiB peak sampled RSS, normal memory pressure, unchanged swap used and
 Swapouts, waited cleanup, and no checkpoint access. This packet qualifies
-only `f6ad0135`; fused replay at `6824782f` and the tied-head differential
-have checkpoint-free Python evidence only.
+only `f6ad0135`.
 
 The width-two generated tied head replays the same authenticated embedding
 once for lookup and once for the head after source authentication. At 16,384
@@ -218,34 +217,39 @@ signed bounds `[-15428, 15427]`. The oversized head uses scalar-derived energy
 `3,900,009,869,840`. An IEEE-only tail substitution during the head reread
 fails before any witness is released.
 
-The next native differential is defined and unrun. It compares both cases at
-ordinary TensorV1 Program construction, before tape admission: lookup and head
-seals individually, all ordered seals as a digest, ledger, and Program.
-
-```sh
-cargo test --locked --offline -j 1 -p pllm-compiler --lib \
-  fss_decoder::import::tests::mixed_ieee_tied_head_matches_independent_program_pins_at_matrix_cap -- --exact
-```
+The native differential compares both cases at ordinary TensorV1 Program
+construction, before tape admission: lookup and head seals individually, all
+ordered seals as a digest, ledger, and Program.
 
 A separate generated fixture covers 14 query heads, 2 KV heads, and width
 64 in both phases. Its binary32 scale quantizes to Q12 `512`; score and
 gathered V dots contract width 64 and the two physical positions,
 respectively, and concatenation multiplies the per-head energy by 14.
 Distinct signed split-half tables exercise nearest-even source quantization
-and flooring each rotary product separately. The ordinary Rust construction
-differential is defined and unrun:
+and flooring each rotary product separately.
 
-```sh
-cargo test --locked --offline -j 1 -p pllm-compiler --lib \
-  fss_decoder::import::tests::grouped_width64_attention_matches_independent_program_pin -- --exact
-```
+Four exact generated native tests passed on frozen `4c7d5c8d`. Each used
+`cargo test --locked --offline -j 1 -p pllm-compiler --lib <selector> -- --exact`.
+
+| Log under `target/fusefss-4c7d5c8d.seq56v1p/` | Exact selector |
+| --- | --- |
+| `01.log` | `fss_decoder::import::tests::mixed_ieee_tied_head_matches_independent_program_pins_at_matrix_cap` |
+| `02.log` | `fss_decoder::import::tests::grouped_width64_attention_matches_independent_program_pin` |
+| `03.log` | `fss_decoder::import::tests::mixed_ieee_1_plus_2_matches_independent_program_pin` |
+| `04.log` | `fss_decoder::import::tests::mixed_ieee_grouped_1_plus_2_matches_independent_program_pin` |
+
+The worker reported 4.61 GiB peak sampled aggregate RSS, normal memory
+pressure, unchanged swap used and Swapouts, and waited cleanup. These passes
+cover the generated tied-head and width-64 cases and the two prior Program
+pins at `4c7d5c8d`. The numeric replay changes at `111960a3` and retained
+descriptor integration at `e40485aa` have checkpoint-free Python evidence.
 
 `retained_program_pin` now exercises the shared descriptor on a generated
 BF16 shard with an above-cap tied head. The generated test checks exact pass
 bytes, one live packed row-sum buffer, digest and identity failures, and
 close before return; its seals and Program lowering use the existing reference
 path. No full-width descriptor has been exercised. Before any live command,
-check the staged Rust differentials, bind the retained reader to the attested
+bind the retained reader to the attested
 full-width inventory, semantic/rotary inputs and independently established
 IEEE/Q12 pins, and review the exact invocation, resource gates and supervised
 close/retirement publication predicate.
