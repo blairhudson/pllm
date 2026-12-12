@@ -120,7 +120,12 @@ public:
     void abort() noexcept;
 
 private:
+#ifdef PLLM_OPENFHE_Q54_CUSTODY_TEST
     friend void check_q54_ciphertext_custody(const Context&, const std::string&);
+    std::function<void(int)> after_verify_;
+    std::function<void(int)> before_close_;
+    std::function<void(size_t, const Ciphertext&)> on_decode_;
+#endif
     void seal(Kind kind, const Ciphertext& first, const Ciphertext* second);
     std::array<Ciphertext, 2> take(Kind kind, const Q54CustodyBinding& expected);
 
@@ -133,8 +138,9 @@ private:
     std::array<std::weak_ptr<lbcrypto::CiphertextImpl<lbcrypto::DCRTPoly>>, 2> originals_;
 };
 
-// Generated linked check definition; caller supplies the exact local Q54
-// context, evaluator epoch, and pinned scratch. No evaluator route calls it.
+#ifdef PLLM_OPENFHE_Q54_CUSTODY_TEST
+// Generated check for the standalone test executable only.
 void check_q54_ciphertext_custody(const Q54CiphertextCustody::Context& context, const std::string& epoch);
+#endif
 
 }  // namespace pllm::openfhe

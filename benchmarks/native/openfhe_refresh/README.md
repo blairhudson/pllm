@@ -58,11 +58,12 @@ source and target prefixes, role, basis, exact scale, and length. A take
 burns the slot, verifies every record and file EOF, then rehashes during
 decode; a pair stays private until both records validate and the file closes.
 
-This seam has no route. The linked `check_q54_ciphertext_custody` fixture
-still needs an exclusive run against a provenance-verified serial OpenFHE
-install. Route integration must prove actual last-use retirement and restore
-ordering, request/key/reply barriers, encrypted parity, and peak allocation
-across keys, live ciphertexts, decoder quarantine, and scratch. The 430-tower
+This seam has no route. The
+[generated linked custody check](q54_custody_test.md) still needs an exclusive
+run against the pinned serial OpenFHE install. Route integration must prove
+actual last-use retirement and restore ordering, request/key/reply barriers,
+encrypted parity, and peak allocation across keys, live ciphertexts, decoder
+quarantine, and scratch. The 430-tower
 attention limit applies to the packed-plan parser's inventory only.
 
 ### Generated 42-bit post-RMSNorm and MLP control (native run pending)
