@@ -11,7 +11,10 @@ from examples.benchmarks import openfhe_fixed_tail as tail
 def test_generated_fixed_tail_checks_every_terminal_slot_and_prices():
     report = tail.fixed_tail_clear(*tail.generated_fixture())
     assert report["status"] == "fixed-token-pass"
-    assert report["profile"] == {"scale_bits": 42, "tower_path": (20, 10, 9, 4, 3, 2), "reduction_gain": 64}
+    assert report["profile"] == {
+        "scale_bits": 42, "tower_path": (20, 10, 9, 4, 3, 2), "reduction_gain": 64,
+        "upstream_l2_radius": "1/1000",
+    }
     assert [(phase["prefix"], phase["rows"]) for phase in report["phases"]] == [(4, 4), (5, 1), (6, 1)]
     assert report["checked_terminal_slots"] == 24_576
     assert report["plan_bytes"] == 3_639_916
@@ -24,6 +27,7 @@ def test_generated_fixed_tail_checks_every_terminal_slot_and_prices():
     assert prices["generated_private_reply_live_towers"] == 193
     assert prices["provisional_live_towers"] == 195
     assert prices["generated_private_reply_estimated_peak_bytes"] == 5_362_394_200
+    assert prices["provisional_unowned_allowance_bytes"] == 104_857_600
     assert prices["provisional_evaluator_estimated_peak_bytes"] == 5_493_466_200
 
 
@@ -46,12 +50,43 @@ def test_fixed_tail_energy_classification_and_decimal_enclosure(norm, radius, st
     observed, = report["phases"][2]["domains"]
     with localcontext() as ctx:
         ctx.prec = 80
-        floor, l2 = Decimal("0.000256"), Decimal("0.001")
+        l2 = Decimal("0.001")
         lo, hi = (sum(Decimal(float(x))**2 for x in slots[::32]).sqrt() for slots in (lower, upper))
-        assert Decimal(observed["ideal_energy"][0]) <= 2 * lo**2 + floor
-        assert Decimal(observed["ideal_energy"][1]) >= 2 * hi**2 + floor
-        assert Decimal(observed["energy_with_error"][0]) <= 2 * (lo - l2)**2 + floor
-        assert Decimal(observed["energy_with_error"][1]) >= 2 * (hi + l2)**2 + floor
+        for floor in (256 * Decimal.from_float(1e-6), Decimal("0.000256")):
+            assert Decimal(observed["ideal_energy"][0]) <= 2 * lo**2 + floor
+            assert Decimal(observed["ideal_energy"][1]) >= 2 * hi**2 + floor
+            assert Decimal(observed["energy_with_error"][0]) <= 2 * (lo - l2)**2 + floor
+            assert Decimal(observed["energy_with_error"][1]) >= 2 * (hi + l2)**2 + floor
+
+
+@pytest.mark.parametrize(("endpoint", "coords"), [
+    ("lower", [0.04, 0.04798108942223184, 9.82602871554677e-10]),
+    ("upper", [0.05] * 30 + [0.049390698922728675, 9.5570884442344e-10]),
+])
+def test_fixed_tail_refuses_epsilon_convention_overlap_before_replay(endpoint, coords):
+    tokens, phases, gamma, weights = tail.generated_fixture()
+    row = np.zeros((1, 128))
+    row[0, :len(coords)] = coords
+    source = tail.control._pack(row)
+    phases = (*phases[:2], replace(phases[2], residual=source, ideal_lower=source, ideal_upper=source))
+    report = tail.fixed_tail_clear(tokens, phases, gamma, weights)
+    assert report["status"] == "uncertainty-overlap"
+    assert report["profile"]["upstream_l2_radius"] == "1/1000"
+    assert report["checked_terminal_slots"] == 0
+    domain, = report["phases"][2]["domains"]
+    assert domain["status"] == "uncertainty-overlap"
+    with localcontext() as ctx:
+        ctx.prec = 85
+        radius = Decimal("0.001")
+        norm = sum(Decimal.from_float(x)**2 for x in coords).sqrt()
+        if endpoint == "lower":
+            squared, boundary = (norm - radius)**2, Decimal(1) / 128
+        else:
+            squared, boundary = (norm + radius)**2, Decimal(5) / 32
+        binary = 2 * squared + 256 * Decimal.from_float(1e-6)
+        decimal = 2 * squared + Decimal("0.000256")
+        assert Decimal(domain["energy_with_error"][0]) <= binary < boundary < decimal
+        assert decimal <= Decimal(domain["energy_with_error"][1])
 
 
 def test_component_ceiling_includes_upstream_uncertainty():
@@ -89,6 +124,26 @@ def test_fixed_tail_refuses_contract_faults(fault, match):
     elif fault == "ideal-gate":
         normalized, _ = tail.control._rms_oracle(tail._packed_rows(phases[0].residual, 4), gamma)
         weights[0, 0] = np.sign(normalized[0])
+    with pytest.raises(ValueError, match=match):
+        tail.fixed_tail_clear(tokens, phases, gamma, weights)
+
+
+@pytest.mark.parametrize("imaginary", [1.0, float("nan")])
+@pytest.mark.parametrize("operand", ["down", "gamma", "residual"])
+def test_fixed_tail_refuses_nonreal_ingress_before_cast(operand, imaginary):
+    tokens, phases, gamma, weights = tail.generated_fixture()
+    match = "coefficients require a real numeric dtype"
+    if operand == "down":
+        weights = weights.astype(np.complex128)
+        weights[2, 0, 0] = complex(weights[2, 0, 0].real, imaginary)
+    elif operand == "gamma":
+        gamma = gamma.astype(np.complex128)
+        gamma[0] = complex(gamma[0].real, imaginary)
+    else:
+        residual = phases[2].residual.astype(np.complex128)
+        residual[0] = complex(residual[0].real, imaginary)
+        phases = (*phases[:2], replace(phases[2], residual=residual))
+        match = "invalid fixed-tail residual slots"
     with pytest.raises(ValueError, match=match):
         tail.fixed_tail_clear(tokens, phases, gamma, weights)
 

@@ -1864,9 +1864,10 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   **Fixed-token CPU numeric/dense gate.** `examples/benchmarks/openfhe_fixed_tail.py`
   accepts six supplied residual rows and outward ideal enclosures, with
   phases `(prefix, active rows) = (4, 4), (5, 1), (6, 1)` and fixed tokens
-  `9707, 11, 1495, 0, 198, 785`. It encloses `2‖r‖² + 0.000256`
-  under the fixed L2 perturbation allowance `0.001`, checks `[1/128, 5/32]`
-  and `|r_i| ≤ 1/16` including that allowance, and distinguishes ideal
+  `9707, 11, 1495, 0, 198, 785`. It encloses `2‖r‖² + 256ε` for both
+  the exact decimal and executable binary64 `ε = 1e-6`. With the fixed
+  exact L2 radius `1/1000`, it checks `[1/128, 5/32]` and `|r_i| ≤ 1/16`
+  including that allowance, and distinguishes ideal
   counterexamples, uniform-ball counterexamples, uncertainty overlap and
   a pass on the six supplied rows. This result is independent of the
   single-distractor screen, which covers only its screened family. The
@@ -1891,11 +1892,11 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
 
   The private-reply quote from `2d4ad603` reconstructs **193 live towers**
   and **5,362,394,200 B** modeled peak. The provisional **195 live towers**
-  is the phase ceiling; **5,493,466,200 B** adds 100 MiB before the
-  existing 25% margin. Reconcile that increment by owner before using it
-  for admission. Neither figure is an observed trained peak. These
-  estimates do not replace existing host, scratch, deadline or custody
-  checks.
+  is the phase ceiling; **5,493,466,200 B** adds a provisional, unowned
+  100 MiB before the existing 25% margin. Reconcile that increment by
+  owner before using it for admission. Neither figure is an observed
+  trained peak. These estimates do not replace existing host, scratch,
+  deadline or custody checks.
 
   There is no checkpoint or encrypted entry point in this slice. Before
   a trained CPU plan result can pass, independently review and bind the

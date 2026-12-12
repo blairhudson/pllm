@@ -15,7 +15,12 @@ from examples.benchmarks.qwen_ckks_backend_residual import CHECKPOINT_TOKENS
 
 
 ENERGY_RANGE = tuple(map(Fraction, control.REPEATED_CONTROL))
-ENERGY_FLOOR = Fraction("0.000256")
+# Enclose the mathematical decimal epsilon and the exact binary64 epsilon
+# used by the packed replay, both scaled by the square of the RMS input gain.
+ENERGY_FLOORS = tuple(sorted((
+    Fraction("0.000256"),
+    Fraction(control.TRAINED_POST_RMS.epsilon) * control.TRAINED_POST_RMS.gain**2,
+)))
 UPSTREAM_L2 = Fraction("0.001")
 RESIDUAL_LIMIT = Fraction(1, 16)
 SCALE_BITS = 42
@@ -42,8 +47,8 @@ def _packed_rows(value, rows):
     return columns[:rows]
 
 
-def _energy(squared_norm):
-    return 2 * squared_norm + ENERGY_FLOOR
+def _energy_bounds(squared_norms):
+    return tuple(2 * norm + floor for norm, floor in zip(squared_norms, ENERGY_FLOORS, strict=True))
 
 
 def _row_domain(lower, upper):
@@ -51,10 +56,10 @@ def _row_domain(lower, upper):
     nearest = np.maximum(0, np.maximum(lower, -upper))
     farthest = np.maximum(np.abs(lower), np.abs(upper))
     squared = tuple(sum(Fraction(float(x))**2 for x in row) for row in (nearest, farthest))
-    ideal = tuple(map(_energy, squared))
+    ideal = _energy_bounds(squared)
     norms = _sqrt_bounds(squared[0])[0], _sqrt_bounds(squared[1])[1]
-    minimum = tuple(_energy(max(0, norm - UPSTREAM_L2)**2) for norm in norms)
-    maximum = tuple(_energy((norm + UPSTREAM_L2)**2) for norm in norms)
+    minimum = _energy_bounds(max(0, norm - UPSTREAM_L2)**2 for norm in norms)
+    maximum = _energy_bounds((norm + UPSTREAM_L2)**2 for norm in norms)
     min_abs, max_abs = (Fraction(float(row.max())) for row in (nearest, farthest))
     low, high = ENERGY_RANGE
     if ideal[1] < low or ideal[0] > high or min_abs > RESIDUAL_LIMIT:
@@ -76,6 +81,13 @@ def _row_domain(lower, upper):
 def _coefficient_limit(values, limit, label):
     if not np.isfinite(values).all() or np.any(np.abs(values) > limit):
         raise ValueError(f"fixed-tail {label} coefficient outside profile")
+
+
+def _real_coefficients(value):
+    values = np.array(value, copy=True)
+    if values.dtype.kind not in "iuf":
+        raise ValueError("fixed-tail coefficients require a real numeric dtype")
+    return values.astype(np.float64, copy=False)
 
 
 def _packed_coefficients(records, limit, label):
@@ -114,7 +126,7 @@ def fixed_tail_clear(tokens, phases, gamma, weights):
             or any(type(phase.prefix) is not int or type(phase.rows) is not int for phase in phases)
             or tuple((phase.prefix, phase.rows) for phase in phases) != packed.MIXED_PHASES):
         raise ValueError("fixed-tail token or phase binding differs")
-    gamma, weights = (np.array(value, dtype=np.float64, copy=True) for value in (gamma, weights))
+    gamma, weights = map(_real_coefficients, (gamma, weights))
     if gamma.shape != (control.WIDTH,) or weights.shape != (3, control.WIDTH, control.WIDTH):
         raise ValueError("fixed-tail coefficient shape differs")
     _coefficient_limit(gamma, 5, "RMS")
@@ -131,9 +143,13 @@ def fixed_tail_clear(tokens, phases, gamma, weights):
         reports.append({"prefix": phase.prefix, "rows": phase.rows, "domains": domains})
         operands.append((rows, lower, upper))
     statuses = {domain["status"] for report in reports for domain in report["domains"]}
+    profile = {
+        "scale_bits": SCALE_BITS, "tower_path": tuple(packed.TOWER_PATH), "reduction_gain": REDUCTION_GAIN,
+        "upstream_l2_radius": str(UPSTREAM_L2),
+    }
     for refusal in ("ideal-counterexample", "uniform-ball-counterexample", "uncertainty-overlap"):
         if refusal in statuses:
-            return {"status": refusal, "phases": reports, "checked_terminal_slots": 0}
+            return {"status": refusal, "phases": reports, "checked_terminal_slots": 0, "profile": profile}
 
     suffix, silu_schedule = control._mlp_suffix(weights)
     silu, offset = packed._records(suffix, 0, 26)
@@ -164,7 +180,7 @@ def fixed_tail_clear(tokens, phases, gamma, weights):
     return {
         "status": "fixed-token-pass", "phases": reports, "plan_bytes": plan_bytes,
         "checked_terminal_slots": sum(phase["checked_terminal_slots"] for phase in reports),
-        "profile": {"scale_bits": SCALE_BITS, "tower_path": tuple(packed.TOWER_PATH), "reduction_gain": REDUCTION_GAIN},
+        "profile": profile,
         "silu_live_towers": silu_schedule["live_towers"],
     }
 
@@ -194,13 +210,14 @@ def provisional_prices():
                  + (416 + 320 + 2 * (193 + control.ENTRY_TOWERS) + 1) * mib
                  + (16 << 10) + len(packed.MIXED_PHASES) * pair_bytes)
     baseline = refresh_memory_quote(rss_basis, payload)["estimated_peak_bytes"]
-    # The proposed figure is the historical model plus 100 MiB before its
-    # 25% margin. This cross-check does not establish an owner-by-owner bound.
-    estimate = refresh_memory_quote(rss_basis, payload + 100 * mib)["estimated_peak_bytes"]
+    # The provisional increment has no allocation by owner.
+    unowned_allowance = 100 * mib
+    estimate = refresh_memory_quote(rss_basis, payload + unowned_allowance)["estimated_peak_bytes"]
     return {
         "status": "modeled only; no trained peak or admission",
         "generated_private_reply_live_towers": 193,
         "provisional_live_towers": control.LIVE_CAP,
         "generated_private_reply_estimated_peak_bytes": baseline,
+        "provisional_unowned_allowance_bytes": unowned_allowance,
         "provisional_evaluator_estimated_peak_bytes": estimate,
     }
