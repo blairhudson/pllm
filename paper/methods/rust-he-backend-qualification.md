@@ -1754,6 +1754,33 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   `target/ckks-reduction-gain-10.fnt3vuus/`, and
   `target/ckks-reduction-gain-11.8f7trfn6/`.
 
+  **Composed encrypted RMSNorm → MLP, one generated draw per arm.**
+  `examples/benchmarks/openfhe_post_mlp_gain.py` runs the no-gain,
+  gain-before-rotation, and gain-after-rotation plans with a fresh role
+  pair and keys per arm. The gain arms fold the reciprocal into the
+  existing plaintext multiply before inverse RMS, with the same CKKS
+  depth and key set. The linked probe from `f75b1706` passed 65 controls
+  at `bbe69a37`; both legacy and pre-gain second-phase replay tests
+  rejected a fresh encryption of the same plaintext without returning
+  an output.
+
+  | Arm | Worst RMS row relative L2 | Max RMS padding error | Max MLP absolute error | Failed RMS rows / padding phases / MLP phases | Measured time |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | No gain | `1.325e-6` | `7.810e-7` | `4.681e-7` | 8 / 2 / 0 | 70.44 s |
+  | 16× before rotation | `7.997e-8` | `8.746e-8` | `8.143e-8` | 0 / 0 / 0 | 71.12 s |
+  | 16× after rotation | `3.144e-7` | `6.517e-7` | `8.622e-8` | 8 / 2 / 0 | 71.17 s |
+
+  All 16,384 terminal slots per arm were checked. Pre-rotation gain
+  passed the `1e-7` RMS row and padding limits and the `5e-5` MLP limit.
+  Worst RMS row error fell 16.56× versus no gain and 3.93× versus gain
+  after rotation. Peak sampled aggregate RSS was 3.98 GiB or less; all
+  runs retired cleanly with zero swap growth. This single generated
+  draw per arm does not establish repeatability or certify the trained
+  mixed-token energy domain. Reports:
+  `target/ckks-composed-gain-baseline.5f2r4a_m/accepted/`,
+  `target/ckks-composed-gain-pre.mb7q3hgp/accepted/`, and
+  `target/ckks-composed-gain-post.wngjv6a2/accepted/`.
+
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
   plan (106,108,308 B) measured 632,799,232 B maximum RSS using
