@@ -844,6 +844,7 @@ struct PackedBlock {
     uint32_t groups;
     bool evaluator_centered;
     bool continuation = false;
+    bool extra_tower = false;
     static constexpr uint32_t width = 64;
     static constexpr uint32_t feature_stride = 32;
     static constexpr uint32_t max_rows = 4;
@@ -855,9 +856,9 @@ struct PackedBlock {
     static constexpr uint32_t wide_live_towers = 240;
     static constexpr uint32_t projected_towers = wide_score_towers + 1;
 
-    uint32_t score_towers() const { return continuation ? 42 : (evaluator_centered ? wide_score_towers : packed_input_towers); }
-    uint32_t value_towers() const { return continuation ? 23 : (evaluator_centered ? wide_value_towers : packed_input_towers); }
-    uint32_t residual_towers() const { return continuation ? 19 : entry_towers; }
+    uint32_t score_towers() const { return continuation ? 42 + extra_tower : (evaluator_centered ? wide_score_towers : packed_input_towers); }
+    uint32_t value_towers() const { return continuation ? 23 + extra_tower : (evaluator_centered ? wide_value_towers : packed_input_towers); }
+    uint32_t residual_towers() const { return continuation ? 19 + extra_tower : entry_towers; }
     uint32_t head_inputs() const { return evaluator_centered ? 1 : 2; }
     uint32_t anchors() const { return evaluator_centered ? 0 : groups; }
     uint32_t tiles() const { return heads / 2; }
@@ -885,6 +886,11 @@ struct PackedPlan {
     std::vector<uint32_t> uses;
 };
 
+struct PackedReadLimits {
+    uint16_t exact_operations = 0;
+    uint32_t unary_live_towers = 0;
+};
+
 enum class RmsStage : uint8_t { Square = 5, Reduced = 21, PreMask = 113, Masked = 114 };
 
 uint16_t read_u16(std::istream& wire) {
@@ -902,11 +908,12 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
                             const std::vector<uint32_t>& indices, uint32_t slots, uint32_t retained_ciphertexts,
                             const PackedBlock& block, UnaryMode unary,
                             uint32_t unary_input = 0, uint32_t unary_output = 0, uint32_t held_towers = 0,
-                            uint16_t post_mlp_rms_records = 114) {
+                            uint16_t post_mlp_rms_records = 114, PackedReadLimits limits = {}) {
     const bool post_mlp = unary == UnaryMode::PostMlp42;
     const auto count = read_u16(wire);
     const auto operation_cap = block.evaluator_centered ? 144 : max_packed_operations;
     require(count > 0 && count <= operation_cap, "packed plan operation limit exceeded");
+    require(!limits.exact_operations || count == limits.exact_operations, "generated packed operation count differs");
     require(!post_mlp || count == (unary_input == post_mlp_input_towers ? post_mlp_rms_records : 26),
             "post-MLP packed operation count differs");
     auto towers = unary == UnaryMode::None
@@ -956,7 +963,7 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
     }
     const auto output_towers = unary_output ? unary_output
         : (composed_attention(unary) ? unary_towers(unary) - 9
-           : (block.continuation ? 20
+           : (block.continuation ? block.residual_towers() + 1
               : (block.heads || unary == UnaryMode::Dense ? PackedBlock::context_towers : entry_towers)));
     require(towers.back() == output_towers, block.heads ? "packed context differs from its scheduled tower count"
                                                        : "packed output did not reach the refresh entry");
@@ -980,7 +987,8 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
                  "unary dense plan live RNS tower limit exceeded");
         require(unary != UnaryMode::ComposedAttention || live_towers <= composed_normalization_live_towers,
                  "composed normalization live RNS tower limit exceeded");
-        require(unary != UnaryMode::Continuation || live_towers <= (unary_input ? 195 : 671),
+        require(unary != UnaryMode::Continuation ||
+                    live_towers <= (limits.unary_live_towers ? limits.unary_live_towers : (unary_input ? 195 : 671)),
                   "continuation normalization live RNS tower limit exceeded");
         require(!post_mlp || (live_towers <= post_mlp_live_tower_cap &&
                     live_towers + held_towers <= post_mlp_live_tower_cap + post_mlp_norm_towers + entry_towers),
@@ -1434,14 +1442,18 @@ const ComposedGain& composed_gain(uint8_t arm) {
     return arms[arm];
 }
 
-std::string read_generated_plan(int plan_fd, std::size_t size, const char* digest, const char* error) {
-    std::ifstream plan("/dev/fd/" + std::to_string(plan_fd), std::ios::binary);
-    require(plan.is_open() && close(plan_fd) == 0, "could not open generated plan");
+std::string read_generated_payload(std::istream& plan, std::size_t size, const char* digest, const char* error) {
     std::string bytes(size, '\0');
     require(static_cast<bool>(plan.read(bytes.data(), bytes.size())) &&
                 plan.peek() == std::char_traits<char>::eof() && !plan.bad() && generated_digest(bytes) == digest,
             error);
     return bytes;
+}
+
+std::string read_generated_plan(int plan_fd, std::size_t size, const char* digest, const char* error) {
+    std::ifstream plan("/dev/fd/" + std::to_string(plan_fd), std::ios::binary);
+    require(plan.is_open() && close(plan_fd) == 0, "could not open generated plan");
+    return read_generated_payload(plan, size, digest, error);
 }
 
 void select_generated_scratch(int scratch_fd, const char* disk_error, const char* directory_error) {
@@ -1932,22 +1944,108 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
 void read_leveled_tail(std::istream& plan, const CryptoContext<DCRTPoly>& context,
                        const std::vector<uint32_t>& indices, std::size_t phases, UnaryMode unary,
                        std::vector<PackedPlan>& post_normalization, PackedPlan& silu, MlpDiagonals& mlp,
-                       uint16_t post_mlp_rms_records = 114) {
+                       uint16_t post_mlp_rms_records = 114, bool generated_q54 = false) {
     const bool post_mlp = unary == UnaryMode::PostMlp42;
+    const PackedBlock unary_block{0, 0, false, generated_q54, generated_q54};
     constexpr auto reply_towers = post_mlp_norm_towers + entry_towers;
     for (uint32_t phase = 0; phase < phases; ++phase) {
         post_normalization.push_back(read_packed_plan(plan, context, indices, refresh_slots,
-            1 + (post_mlp ? 2 * phase : 0), {}, unary,
-            post_mlp ? post_mlp_input_towers : 19, post_mlp_norm_towers,
-            post_mlp ? phase * reply_towers : 0, post_mlp_rms_records));
+            1 + (post_mlp ? 2 * phase : 0), unary_block, unary,
+            post_mlp ? post_mlp_input_towers : (generated_q54 ? 20 : 19), post_mlp_norm_towers,
+            post_mlp ? phase * reply_towers : 0, post_mlp_rms_records,
+            {static_cast<uint16_t>(generated_q54 ? 123 : 0)}));
     }
     // In phase two, SiLU overlaps the first reply pair and this
     // phase's up projection and RMS output.
-    silu = read_packed_plan(plan, context, indices, refresh_slots, post_mlp ? 4 : 2, {}, unary, 9, 4,
-                           post_mlp ? reply_towers + 9 + post_mlp_norm_towers : 0);
+    silu = read_packed_plan(plan, context, indices, refresh_slots, post_mlp ? 4 : 2, unary_block, unary, 9, 4,
+                           post_mlp ? reply_towers + 9 + post_mlp_norm_towers : 0, 114,
+                           {static_cast<uint16_t>(generated_q54 ? 26 : 0)});
     for (auto& weights : mlp) {
         weights = read_block_diagonals(plan, refresh_slots / PackedBlock::feature_stride, context, indices);
     }
+}
+
+// Dormant generated admission only. Neither reader is called by a role,
+// exported ABI, CLI selector or evaluation-key path.
+constexpr std::size_t q54_generated_plan_bytes = 107584483;
+constexpr std::size_t q54_generated_fixture_bytes = 3 * 2 * refresh_slots * sizeof(double);
+constexpr char q54_generated_plan_digest[] = "0b079e8b008ff3a3289c922c165916d94560c9c18ce4a927d5e26e9f288aac9e";
+constexpr char q54_generated_fixture_digest[] = "ca44d0ca9cafeda3534c892b443357d6c311cab241dd7d460958f3e89e56d53c";
+
+struct GeneratedQ54Plan {
+    std::vector<PackedPlan> normalization;
+    std::vector<DenseProjectionPlan> qkv;
+    std::vector<PackedPlan> attention;
+    std::vector<double> output_projection;
+    std::vector<PackedPlan> residual_normalization;
+    PackedPlan silu;
+    MlpDiagonals mlp;
+};
+
+[[maybe_unused]] GeneratedQ54Plan read_generated_q54_plan(std::istream& wire,
+                                                         const CryptoContext<DCRTPoly>& context) {
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const auto& profile = continuation_extra_tower_profile;
+    const auto& basis = params->GetElementParams()->GetParams();
+    require(basis.size() == 54 && basis.front()->GetModulus().GetMSB() == profile.first_modulus &&
+            params->GetParamsQP()->GetParams().size() == profile.qp_limbs && params->GetNumPartQ() == profile.digits &&
+            params->GetScalingTechnique() == profile.scaling && context->GetRingDimension() == composed_ring &&
+            params->GetBatchSize() == refresh_slots && params->GetKeySwitchTechnique() == HYBRID &&
+            params->GetStdLevel() == HEStd_128_classic && params->GetSecretKeyDist() == UNIFORM_TERNARY &&
+            params->GetCKKSDataType() == REAL,
+            "wrong generated Q54 context");
+    check_continuation_scales(context, profile.scale_modulus);
+    require_no_evaluation_keys();
+    const auto bytes = read_generated_payload(wire, q54_generated_plan_bytes, q54_generated_plan_digest,
+                                               "generated Q54 provider plan pin differs");
+    std::istringstream plan(bytes, std::ios::binary);
+    constexpr char manifest[] = "pllm/ckks-fixed-continuation-pre64-sealed/v1";
+    char header[sizeof(manifest)]{};
+    require(static_cast<bool>(plan.read(header, sizeof(header))) && std::memcmp(header, manifest, sizeof(header)) == 0,
+            "wrong generated Q54 manifest");
+    for (const auto value : {54, 20, 42, 0}) {
+        require(read_u16(plan) == value, "wrong generated Q54 profile");
+    }
+    char operand[32]{};
+    constexpr char binding[] =
+        "\x98\x77\x7c\x56\x8b\x7c\x45\x91\xdd\x09\x6c\xb4\x46\xe9\x14\x6e"
+        "\xce\x01\x73\x6c\x30\x1d\xab\xca\x83\x29\x97\x7e\x03\xda\x3e\x41";
+    require(static_cast<bool>(plan.read(operand, sizeof(operand))) && std::memcmp(operand, binding, sizeof(operand)) == 0,
+            "wrong generated Q54 operand binding");
+    constexpr PackedBlock block{2, 1, true, true, true};
+    // The unary programs share continuation rotation aliases but use unary
+    // operation and tower budgets, without attention's reserved owners.
+    constexpr PackedBlock unary_block{0, 0, false, true, true};
+    constexpr auto mode = UnaryMode::Continuation;
+    const auto indices = operator_indices(context, refresh_slots, false, 0, mode);
+    GeneratedQ54Plan result;
+    for (uint16_t phase = 0; phase < 3; ++phase) {
+        const uint16_t rows = phase == 0 ? 4 : 1;
+        const uint16_t prefix = 4 + phase, append = prefix - rows;
+        require(read_u16(plan) == phase && read_u16(plan) == rows && read_u16(plan) == prefix &&
+                read_u16(plan) == append, "wrong generated Q54 phase or append");
+        for (uint16_t position = append; position < prefix; ++position) {
+            require(read_u16(plan) == position, "wrong generated Q54 position");
+        }
+        for (const auto towers : {45U, 44U, block.score_towers(), block.value_towers(),
+                                  block.residual_towers() + 1, block.residual_towers()}) {
+            require(read_u16(plan) == towers, "wrong generated Q54 tower cut");
+        }
+        result.normalization.push_back(read_packed_plan(plan, context, indices, refresh_slots, 0, unary_block, mode,
+                                                        54, 45, 0, 114, {72, 671}));
+        result.qkv.push_back(read_unary_dense(plan, rows));
+        result.attention.push_back(read_packed_plan(plan, context, indices, refresh_slots, 2, block, UnaryMode::None,
+                                                    0, block.residual_towers() + 1, 0, 114, {136}));
+    }
+    result.output_projection = read_block_diagonals(plan, block.heads * PackedBlock::width, context, indices);
+    read_leveled_tail(plan, context, indices, 3, mode, result.residual_normalization, result.silu, result.mlp, 114, true);
+    pllm::openfhe::require_end_of_key_stream(plan);
+    return result;
+}
+
+[[maybe_unused]] std::string read_generated_q54_client_fixture(std::istream& wire) {
+    return read_generated_payload(wire, q54_generated_fixture_bytes, q54_generated_fixture_digest,
+                                  "generated Q54 client fixture pin differs");
 }
 
 enum class RmsArm : uint8_t {

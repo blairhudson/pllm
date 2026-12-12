@@ -1,7 +1,8 @@
 from collections import Counter
 from dataclasses import replace
 from decimal import Decimal, localcontext
-from hashlib import sha256
+from hashlib import blake2b, sha256
+from pathlib import Path
 from struct import pack, unpack_from
 
 import numpy as np
@@ -260,6 +261,134 @@ def test_continuation_exact_wire_and_version_binding():
         upstream._composed_clear(staged, binding, skip, legacy, tail_profile=profile)
     with pytest.raises(ValueError, match="profile, position, append or operand binding differs"):
         upstream._composed_clear(staged, binding, skip, wire)
+
+
+@pytest.fixture(scope="module")
+def sealed():
+    candidate = upstream._checked_generated_candidate(*upstream._generated_composition_operands())
+    return candidate, *upstream._split_generated_candidate(candidate)
+
+
+def test_sealed_generated_wire_and_independent_client_pairing(sealed):
+    candidate, plan, client = sealed
+    assert (len(plan), sha256(plan).hexdigest()) == (
+        107_584_483, "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd",
+    )
+    assert (len(client), sha256(client).hexdigest()) == (
+        196_608, "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745",
+    )
+    provider_cpp = (Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh/provider_probe.cpp").read_text()
+    for name, payload in (("plan", plan), ("fixture", client)):
+        digest = blake2b(payload, digest_size=32).hexdigest()
+        assert f'q54_generated_{name}_digest[] = "{digest}";' in provider_cpp
+
+    manifest = b"pllm/ckks-fixed-continuation-pre64-sealed/v1\0"
+    assert plan[:len(manifest)] == manifest
+    offset = len(manifest) + 40
+    assert unpack_from("<4H", plan, len(manifest)) == (54, 20, 42, 0)
+    assert plan[len(manifest) + 8:offset].hex() == "98777c568b7c4591dd096cb446e9146ece01736c301dabca8329977e03da3e41"
+    rebuild = [upstream.TailProfile.CONTINUATION_PRE64.value]
+    start = len(manifest)
+    for phase, (rows, prefix, dense_bytes) in enumerate(((4, 4, 67_174_400), (1, 5, 16_842_752), (1, 6, 16_842_752))):
+        append = prefix - rows
+        assert unpack_from(f"<{10 + rows}H", plan, offset) == (
+            phase, rows, prefix, append, *range(append, prefix), 45, 44, 43, 24, 21, 20,
+        )
+        graph = _wire_graph(plan, offset + (10 + rows) * 2, (54,))
+        offset, nodes, towers, _ = graph
+        assert (len(nodes) - 1, towers[-1], _wire_peak(graph, 1)[0]) == (72, 45, 634)
+        graph = _wire_graph(plan, offset + dense_bytes, (43, 43, 24))
+        offset, nodes, towers, _ = graph
+        assert (len(nodes) - 3, towers[-1], _wire_peak(graph, 3, reserved=2)) == (136, 21, (402, 13))
+        source_offset = phase * 65_536
+        source = np.frombuffer(client, dtype="<f8", count=4096, offset=source_offset).reshape(1024, 4)
+        skip_bytes = memoryview(client)[source_offset + 32_768:source_offset + 65_536]
+        skip = np.frombuffer(skip_bytes, dtype="<f8").reshape(128, 32)
+        np.testing.assert_array_equal(source[:896, :rows].T, candidate.embeddings[append:prefix])
+        np.testing.assert_array_equal(skip[:, :rows], source[:128, :rows])
+        assert not source[:, rows:].any() and not source[896:].any() and not skip[:, rows:].any()
+        rebuild.extend((memoryview(plan)[start:offset], skip_bytes))
+        start = offset
+    offset += 128**2 * 8
+    for _ in range(3):
+        graph = _wire_graph(plan, offset, (20,))
+        offset, nodes, towers, _ = graph
+        assert (len(nodes) - 1, towers[-1], _wire_peak(graph, 1, reserved=1)) == (123, 10, (193, 13))
+    graph = _wire_graph(plan, offset, (9,))
+    offset, nodes, towers, _ = graph
+    assert (len(nodes) - 1, towers[-1], _wire_peak(graph, 1, reserved=2)) == (26, 4, (57, 12))
+    assert offset + 3 * 128**2 * 8 == len(plan)
+    rebuild.append(memoryview(plan)[start:])
+    digest = sha256()
+    for part in rebuild:
+        digest.update(part)
+    assert digest.hexdigest() == "b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0"
+
+
+@pytest.mark.parametrize("field", ["manifest", "binding", "phase", "append", "position", "order",
+                                   "coefficient", "graph", "length", "eof"])
+def test_sealed_generated_provider_exact_pin_refuses_mutations(sealed, field):
+    _, plan, _ = sealed
+    header = len(b"pllm/ckks-fixed-continuation-pre64-sealed/v1\0")
+    phase = header + 40
+    graph = phase + 28
+    if field == "length":
+        changed = plan[:-1]
+    elif field == "eof":
+        changed = plan + b"\0"
+    else:
+        changed = bytearray(plan)
+        if field == "order":
+            second = _wire_graph(plan, _wire_graph(plan, graph, (54,))[0] + 67_174_400, (43, 43, 24))[0]
+            changed[phase:phase + 2], changed[second:second + 2] = changed[second:second + 2], changed[phase:phase + 2]
+        elif field == "coefficient":
+            cursor = graph + 2
+            while unpack_from("<H", plan, cursor)[0] not in (2, 3, 6):
+                cursor += 6
+            changed[cursor + 6:cursor + 14] = pack("<d", 2.01)
+        else:
+            changed[{"manifest": 0, "binding": header + 8, "phase": phase, "append": phase + 6,
+                     "position": phase + 8, "graph": graph + 4}[field]] ^= 1
+    with pytest.raises(ValueError, match="provider plan pin differs"):
+        upstream._require_generated_payload(changed, upstream._PROVIDER_PIN, "provider plan")
+
+
+def test_sealed_generated_client_and_clear_predecessor_pins(sealed, monkeypatch):
+    candidate, plan, client = sealed
+    for changed in (plan, client[32768:] + client[:32768], client[:-1], client + b"\0"):
+        with pytest.raises(ValueError, match="client fixture pin differs"):
+            upstream._require_generated_payload(changed, upstream._CLIENT_PIN, "client fixture")
+    staged, binding, skip = upstream._generated_composition_operands()
+    with pytest.raises(ValueError, match="operand digest differs"):
+        upstream._checked_generated_candidate(staged, replace(binding, sha256="0" * 64), skip)
+    monkeypatch.setattr(upstream, "_candidate", lambda *a, **kw: replace(candidate, wire=plan))
+    with pytest.raises(ValueError, match="clear plan pin differs"):
+        upstream._checked_generated_candidate(staged, binding, skip)
+
+
+def test_sealed_generated_quote_cadence_and_refusals(sealed, monkeypatch):
+    candidate, _, _ = sealed
+    quote = upstream._sealed_continuation_quote(candidate)
+    assert quote["stage_towers"] == {"input_rms": 634, "attention_with_coowners": 488, "tail_rms": 193, "tail_mlp": 116}
+    assert quote["key_spool"]["stage_key_counts"] == [[7, 2, 4, 6, 6]] * 3
+    assert quote["key_spool"]["read_bytes"] == 36 * (296 << 20)
+    assert quote["ciphertext_spool_bytes"] == (246 << 20) + 72
+    assert quote["disk_bytes"] == 3_158_940_715
+    assert quote["conservative_disk_bytes"] == 3_159_039_018 < quote["minimum_scratch_disk_bytes"] == 3 << 30
+    assert quote["memory"]["estimated_peak_bytes"] == 7_744_199_620
+    assert quote["memory"]["launch_available_bytes"] == 9_219_061_234
+    assert quote["memory"]["host_reserve_bytes"] == 1 << 30
+    with pytest.raises(ValueError, match="ciphertext cadence has unpriced overlap"):
+        upstream._sealed_continuation_quote(replace(
+            candidate, tail_ownership=dict(candidate.tail_ownership, dense_stage_towers=117),
+        ))
+    with monkeypatch.context() as patch:
+        patch.setattr(upstream, "TRAINED_LIVE_SCRATCH_FLOOR", quote["conservative_disk_bytes"] - 1)
+        with pytest.raises(ValueError, match="scratch estimate exceeds"):
+            upstream._sealed_continuation_quote(candidate)
+    monkeypatch.setattr("examples.benchmarks.openfhe_refresh_roles.REFRESH_RSS_CAP", 7_744_199_619)
+    with pytest.raises(ValueError, match="sampled RSS cap"):
+        upstream._sealed_continuation_quote(candidate)
 
 
 def _pre64_source_records(gamma):

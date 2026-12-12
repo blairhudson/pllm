@@ -1,8 +1,8 @@
 # Generated Q54 custody check
 
-Source definitions only; linked result pending. The standalone test is absent
-from CMake/Cargo targets and from the probe's role selector. Its build alone
-enables `PLLM_OPENFHE_Q54_CUSTODY_TEST`, including the instrumentation around
+The standalone test is absent from CMake/Cargo targets and from the probe's
+role selector. Its build alone enables `PLLM_OPENFHE_Q54_CUSTODY_TEST`,
+including the instrumentation around
 the real restore path. No checkpoint, model, keys, bootstrap, or encryption.
 The public context matches `provider_probe.cpp`'s Q54 continuation:
 N131072, 4096 slots, depth 53, `FLEXIBLEAUTO` 60/42, `HYBRID` two digits,
@@ -20,6 +20,65 @@ invalidates the descriptor immediately before the actual checked `fclose`.
 For each malformed V24 (scale and coefficient equal to the modulus), both
 records pass digest preflight. The test observes sole K43 ownership inside
 quarantine and weak-owner expiry on unwind, with neither member returned.
+
+## Linked result
+
+The separately reviewed exclusive Darwin arm64 run at `c69b2efd` exited zero
+and returned exactly `PASS check_q54_ciphertext_custody`. Sampled peak RSS was
+531,316,736 bytes; minimum available memory was 14,613,430,272 bytes. Both
+swap counters were unchanged. The terminal report had no failures or cleanup
+errors; `waitpid` reaped the leader, the group was absent (`killpg` returned
+`ESRCH`), and private scratch was empty. This qualifies the linked
+standalone custody fixture for the pinned inputs below. Continuation ingress,
+full encrypted parity and full-run resource fit are separate.
+
+## Dormant generated continuation plan
+
+`generated_sealed_continuation()` in
+`examples/benchmarks/openfhe_fixed_upstream.py` checks the full seed-643 operand
+and legacy `CONTINUATION_PRE64` wire before removing each 32,768-byte skip
+block. The new provider bytes contain the phase headers, packed programs and
+dense tables. The separate client fixture contains `(source, skip)` pairs in
+prefix order `4, 5, 6`; both arrays in each pair are 4,096 little-endian
+binary64 slots. No role invokes either native reader.
+
+| Input | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Full operand descriptor | — | `98777c568b7c4591dd096cb446e9146ece01736c301dabca8329977e03da3e41` |
+| Clear `CONTINUATION_PRE64` | 107,682,786 | `b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0` |
+| Provider plan | 107,584,483 | `836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd` |
+| Client fixture | 196,608 | `98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745` |
+
+The native exact-byte gates reuse BLAKE2b-256:
+`0b079e8b008ff3a3289c922c165916d94560c9c18ce4a927d5e26e9f288aac9e`
+for the plan and
+`ca44d0ca9cafeda3534c892b443357d6c311cab241dd7d460958f3e89e56d53c`
+for the client fixture. Cuts are 54→45→44→43 with K43/V24, then
+21→20→10→9→4→3→2. RMS, attention, tail RMS and SiLU use 72/136/123/26
+operations and peak at 634/402/193/57 local towers. The parser caps stay
+671/430/195 towers and 24 values. Held K/V and the other head raise
+attention's owner quote to 488 towers; they do not raise its parser cap.
+
+Conditional admission (bytes unless noted):
+
+- Nine 296 MiB keys on disk; install 7/2/4/6/6 keys per phase for
+  Norm/QKV/Repack/Attention/MLP, retire before import, 36 reads across three
+  phases. The residency quote allows seven installed plus one key of scratch.
+- The evaluation peak subtotal is `768 + 8×296 + 416 + 320 + 2×(634+54) + 3`
+  MiB for contexts/driver, keys, evaluator/client scratch, coefficients
+  including ingress, and buffers. Add four full clear-plan copies, three
+  client fixture copies, 16,384 metadata bytes and the full `246 MiB + 72`
+  KV/residual/reply cache: 6,195,359,696 bytes before the 25% margin,
+  7,744,199,620 bytes after it. Client replay/decode allowance is
+  75,497,520 raw bytes plus 20 MiB after evaluation-key retirement.
+- Key, sanitized plan and ciphertext scratch total 3,158,940,715 bytes;
+  reserving the larger clear size gives 3,159,039,018, under the 3 GiB floor.
+  Launch remains 9,219,061,234 bytes available, 1 GiB ongoing reserve,
+  8 GiB aggregate sampled RSS, 100 ms cadence and zero swap growth.
+- The estimate requires prior KV to retire before input RMS, sole R20
+  ownership during tail RMS, and private reply spooling before the next
+  phase. Resident prior KV, retained R20, unspooled prior replies, changed
+  key cadence or other unpriced overlap require a stop and re-quote.
 
 ## Build only, after independent review and exclusive slot assignment
 

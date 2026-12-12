@@ -22,13 +22,20 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
-from hashlib import sha256
+from hashlib import blake2b, sha256
 from struct import pack, unpack_from
 
 import numpy as np
 
 from examples.benchmarks import openfhe_post_mlp_42 as tail_control
-from examples.benchmarks.openfhe_ckks_continuation import ROTATION_CHAINS, ROTATION_KEYS
+from examples.benchmarks.openfhe_ckks_continuation import (
+    CONTINUATION_LAUNCH_FLOOR,
+    KEY_SPOOL_CACHE_ALLOWANCE,
+    ROTATION_CHAINS,
+    ROTATION_KEYS,
+    TRAINED_LIVE_SCRATCH_FLOOR,
+    key_spool_quote,
+)
 from examples.benchmarks.openfhe_fixed_tail import (
     CONTINUATION_RMS_RECORDS,
     SILU_RECORDS,
@@ -56,7 +63,7 @@ from examples.benchmarks.openfhe_post_mlp_gain import _records
 from examples.benchmarks.openfhe_post_rms_batch import _dot, _down, _up
 from examples.benchmarks.openfhe_post_rms_certificate import _outward_float, _sqrt_bounds
 from examples.benchmarks.openfhe_post_rms_single_distractor import _add, _mul, _sub
-from examples.benchmarks.openfhe_refresh_roles import BLOCK_SCORE_TOWERS, BLOCK_VALUE_TOWERS
+from examples.benchmarks.openfhe_refresh_roles import BLOCK_SCORE_TOWERS, BLOCK_VALUE_TOWERS, refresh_memory_quote
 from examples.benchmarks.qwen_ckks_backend_residual import SLOTS, TWO_DECODE_SHAPES
 from examples.benchmarks.qwen_ckks_qkv import TILE_WIDTH, projection_table
 from examples.benchmarks.qwen_ckks_rms_norm import HIDDEN, INPUT_GAIN, normalization_plan, pack_rows
@@ -90,6 +97,17 @@ _RMS_LIVE_TOWERS, _ATTENTION_LIVE_TOWERS = 671, 430
 
 class TailProfile(Enum):
     CONTINUATION_PRE64 = b"pllm/ckks-fixed-continuation-pre64-clear/v1\0"
+
+
+_SEALED_MANIFEST = b"pllm/ckks-fixed-continuation-pre64-sealed/v1\0"
+_GENERATED_OPERAND = "98777c568b7c4591dd096cb446e9146ece01736c301dabca8329977e03da3e41"
+_CLEAR_PLAN = "b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0"
+_CLEAR_BYTES = 107_682_786
+_SLOT_BYTES = SLOTS * 8
+_PROVIDER_PIN = (107_584_483, "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd",
+                 "0b079e8b008ff3a3289c922c165916d94560c9c18ce4a927d5e26e9f288aac9e")
+_CLIENT_PIN = (196_608, "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745",
+               "ca44d0ca9cafeda3534c892b443357d6c311cab241dd7d460958f3e89e56d53c")
 
 
 @dataclass(frozen=True)
@@ -550,6 +568,124 @@ def _generated_composition_operands():
     staged = (embeddings, *staged[1:3], staged[3] / 32, *staged[4:])
     binding = replace(binding, sha256=descriptor_operand_digest(staged))
     return staged, binding, embeddings[:, :WIDTH].copy()
+
+
+def _checked_generated_candidate(staged, binding, skip):
+    if binding.sha256 != _GENERATED_OPERAND or descriptor_operand_digest(staged) != _GENERATED_OPERAND:
+        raise ValueError("generated Q54 operand digest differs")
+    candidate = _candidate(staged, binding, skip, tail_profile=TailProfile.CONTINUATION_PRE64)
+    if len(candidate.wire) != _CLEAR_BYTES or sha256(candidate.wire).hexdigest() != _CLEAR_PLAN:
+        raise ValueError("generated Q54 clear plan pin differs")
+    return candidate
+
+
+def _split_generated_candidate(candidate):
+    # Walk the existing serializer's exact boundaries, with no search for
+    # repeated byte patterns in coefficient tables or in the skip data.
+    legacy_manifest = TailProfile.CONTINUATION_PRE64.value
+    cursor = len(legacy_manifest)
+    start = cursor
+    parts, fixture = [_SEALED_MANIFEST], []
+    cursor += 8 + 32
+    for (rows, _), (source, rms, qkv, attention, skip) in zip(TWO_DECODE_SHAPES, candidate.phases, strict=True):
+        cursor += (10 + rows) * 2 + len(rms) + len(qkv) + len(attention)
+        if len(skip) != _SLOT_BYTES or candidate.wire[cursor:cursor + _SLOT_BYTES] != skip:
+            raise ValueError("generated Q54 skip boundary differs")
+        parts.append(memoryview(candidate.wire)[start:cursor])
+        cursor += _SLOT_BYTES
+        start = cursor
+        fixture.extend((np.asarray(source, dtype="<f8").tobytes(), skip))
+    parts.append(memoryview(candidate.wire)[start:])
+    return (_require_generated_payload(b"".join(parts), _PROVIDER_PIN, "provider plan"),
+            _require_generated_payload(b"".join(fixture), _CLIENT_PIN, "client fixture"))
+
+
+def _require_generated_payload(data, pin, label):
+    length, sha, native_digest = pin
+    if (len(data) != length or sha256(data).hexdigest() != sha
+            or blake2b(data, digest_size=32).hexdigest() != native_digest):
+        raise ValueError(f"generated Q54 {label} pin differs")
+    return data
+
+
+def _sealed_continuation_quote(candidate):
+    """Price the required owner cadence; this is not a measured native fit."""
+    mib = 1 << 20
+    tail = candidate.tail_ownership
+    phases = [dict(phase, post_attention_norm=row["rms_sole_owner"], silu=tail["silu"])
+              for phase, row in zip(candidate.quotes, tail["phases"], strict=True)]
+    norm, attention, tail_rms = ("input_norm", "attention", "post_attention_norm")
+    expected = ((72, 634), (136, 402), (123, 193), (26, 57))
+    for phase in phases:
+        if tuple((phase[arm]["operations"], phase[arm]["live_towers"])
+                 for arm in (norm, attention, tail_rms, "silu")) != expected:
+            raise ValueError("generated Q54 packed schedule drift")
+    # HYBRID2, two polynomials per digit and 74 QP limbs; one limb is 1 MiB.
+    key = 4 * (Q + P) * mib
+    keys = key_spool_quote(key, phases)
+    if (keys["stage_key_counts"] != [[7, 2, 4, 6, 6]] * len(TWO_DECODE_SHAPES)
+            or keys["coefficient_bytes_on_disk"] != 9 * key or keys["read_bytes"] != 36 * key):
+        raise ValueError("generated Q54 key cadence has unpriced overlap")
+    # Retain the existing K/V owners through both heads without cloning their
+    # coefficients. Add the other Q or prior O, whichever is larger.
+    shared_attention = max(
+        _packed_admission(
+            phase[3], "Q54 attention with held K/V", (SCORE_TOWERS, SCORE_TOWERS, VALUE_TOWERS), CONTEXT_TOWERS,
+            operation_cap=_ATTENTION_OPERATIONS, tower_cap=_ATTENTION_LIVE_TOWERS + SCORE_TOWERS + VALUE_TOWERS,
+            retained_values=2, retained_inputs=(1, 2),
+        )["live_towers"]
+        for phase in candidate.phases
+    )
+    # Tail RMS has sole R20 ownership; an extra R20, prior replies or
+    # resident KV are inadmissible. Replay replies only after key retirement.
+    stage_towers = {
+        "input_rms": max(phase[norm]["live_towers"] for phase in phases),
+        "attention_with_coowners": shared_attention + max(SCORE_TOWERS, RESIDUAL_TOWERS),
+        "tail_rms": max(phase[tail_rms]["live_towers"] for phase in phases),
+        "tail_mlp": max(tail["dense_stage_towers"], tail["silu_with_rms_and_up_towers"], tail["skip_stage_towers"]),
+    }
+    if stage_towers != {"input_rms": 634, "attention_with_coowners": 488, "tail_rms": 193, "tail_mlp": 116}:
+        raise ValueError("generated Q54 ciphertext cadence has unpriced overlap")
+    spool_bytes = (tail["kv_spool"]["pair_frame_bytes"] + tail["residual_spool"]["frame_bytes"]
+                   + len(phases) * (16 + 2 * mib * (tail_control.RMS_TOWERS + tail_control.TERMINAL_TOWERS)))
+    disk = keys["coefficient_bytes_on_disk"] + _PROVIDER_PIN[0] + spool_bytes
+    conservative_disk = keys["coefficient_bytes_on_disk"] + _CLEAR_BYTES + spool_bytes
+    if conservative_disk > TRAINED_LIVE_SCRATCH_FLOOR:
+        raise ValueError("generated Q54 scratch estimate exceeds the 3 GiB floor")
+    common = {"contexts_and_driver": 768 * mib, "pipe_buffers": 3 * mib}
+    concurrent = {
+        # Staged initial key generation completes before any evaluator import.
+        "keygen": key + 512 * mib,
+        "evaluation": (7 * key + key + 416 * mib + 320 * mib
+                       + 2 * mib * (max(stage_towers.values()) + Q)),
+        "client_reply_decode": 75_497_520 + 20 * mib,
+    }
+    allowances = {
+        # Retain the conservative clear-plan size for each of four copies;
+        # disk uses the smaller exact provider plan.
+        "plan_copies": 4 * _CLEAR_BYTES,
+        "client_fixture_copies": 3 * _CLIENT_PIN[0],
+        "binding_metadata": 16_384,
+        "ciphertext_spool_cache": spool_bytes,
+    }
+    memory = refresh_memory_quote(sum(common.values()) + max(concurrent.values()), sum(allowances.values()))
+    memory["launch_available_bytes"] = max(
+        CONTINUATION_LAUNCH_FLOOR, memory["launch_available_bytes"] + KEY_SPOOL_CACHE_ALLOWANCE,
+    )
+    return {
+        "scope": "conditional generated admission estimate; no native allocation measured",
+        "stage_towers": stage_towers, "key_spool": keys, "ciphertext_spool_bytes": spool_bytes,
+        "disk_bytes": disk, "conservative_disk_bytes": conservative_disk,
+        "minimum_scratch_disk_bytes": TRAINED_LIVE_SCRATCH_FLOOR,
+        "common_bytes": common, "concurrent_stage_bytes": concurrent, "allowance_bytes": allowances,
+        "memory": memory,
+    }
+
+
+def generated_sealed_continuation():
+    """Return the dormant provider plan, separate client fixture and conditional quote."""
+    candidate = _checked_generated_candidate(*_generated_composition_operands())
+    return (*_split_generated_candidate(candidate), _sealed_continuation_quote(candidate))
 
 
 def generated_composition(*, tail_profile=None):
