@@ -116,6 +116,15 @@ struct TileSchedule<'w> {
     output: Binding,
 }
 
+// Evidence stays attached to the original backing. A matching descriptor or
+// binding digest does not make a partial backing a complete producer output.
+fn check_input_backing(binding: Binding, words: &[u64]) -> Result<(), Error> {
+    if words.len() != binding.descriptor.shape().elements() {
+        return Err(Error::Context);
+    }
+    Ok(())
+}
+
 impl TileSchedule<'_> {
     fn multiply(&self, context: &[u64], output: &mut [u64]) -> Result<(), Error> {
         // Reduce the resulting low words into ring50 after the ring64 kernel.
@@ -323,6 +332,7 @@ fn issue_row<'w, C: AllocationContext, const T: usize>(
         return Err(Error::Context);
     }
     dealer.input(context.binding, operation)?;
+    check_input_backing(context.binding, context.backing.values())?;
     let masks = || std::iter::once(context.binding).chain(skip.iter().map(|owner| owner.binding));
     for (index, binding) in masks().enumerate() {
         if masks()
@@ -368,6 +378,7 @@ fn issue_row<'w, C: AllocationContext, const T: usize>(
         let output = pin.output_tiles[index];
         let owner = &skip[index];
         dealer.input(owner.binding, operation)?;
+        check_input_backing(owner.binding, owner.backing.values())?;
         dealer.validate(output, false)?;
         if owner.binding.descriptor != input
             || input.identity().producer() != skip_source
@@ -696,6 +707,10 @@ impl<C: AllocationContext, const T: usize> ProjectionResidualRole<'_, C, T> {
                     .all(|(tile, value)| value.binding == tile.skip && value.role == self.role)
             {
                 return Err(Error::Context);
+            }
+            check_input_backing(context.binding, context.backing.values())?;
+            for owner in &skip {
+                check_input_backing(owner.binding, owner.backing.values())?;
             }
             let mut state = self.shared.slots[usize::from(self.role)]
                 .state

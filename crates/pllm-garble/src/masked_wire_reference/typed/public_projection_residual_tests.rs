@@ -518,6 +518,83 @@ fn tiled_o_skip_pair_failure_retires_all_spans_and_dealer_mask() {
 }
 
 #[test]
+fn tiled_o_skip_short_owner_refuses_at_dealer_and_evaluator() {
+    let budget = OwnedBudget::new(1 << 20).unwrap();
+    let mut local = dealer(&budget, 1);
+    let coefficients = [1; 896];
+    let pin = tiled_pin(&local, &coefficients);
+    let (mut context, _) = root(&mut local, pin.context, &[1]);
+    let (skip, _) = tiled_skip(&mut local, pin, &[0; 896]);
+    let MaskBackingFor::Fresh(words) = &mut context.backing else {
+        unreachable!();
+    };
+    words.pop();
+    let issuance = local.counter;
+    assert!(matches!(
+        generated_tiled_projection_residual(&mut local, pin, LAYOUT, &coefficients, context, skip),
+        Err(Error::Context)
+    ));
+    assert_eq!(local.counter, issuance);
+
+    let (context, [x0, x1]) = root(&mut local, pin.context, &[1]);
+    let (skip, [s0, mut s1]) = tiled_skip(&mut local, pin, &[0; 896]);
+    let (pending, [mut left, mut right]) =
+        generated_tiled_projection_residual(&mut local, pin, LAYOUT, &coefficients, context, skip)
+            .unwrap();
+    let registry = Arc::clone(&left.shared);
+    left.evaluate_tiles(x0, s0, &mut || false).unwrap();
+    let CommonBackingFor::Root(words) = &mut s1[3].backing else {
+        unreachable!();
+    };
+    words.pop();
+    assert!(matches!(
+        right.evaluate_tiles(x1, s1, &mut || false),
+        Err(Error::Context)
+    ));
+    assert!(pending.finish_pair([left, right]).is_err());
+    for slot in &registry.slots {
+        let state = slot.state.lock().unwrap();
+        assert!(state.pending.is_none());
+        assert!(state.output_lease.is_none());
+        assert!(state.dealer_mask.is_none());
+    }
+}
+
+#[test]
+fn tiled_o_skip_rejects_prior_issuance_with_identical_pin() {
+    let budget = OwnedBudget::new(1 << 20).unwrap();
+    let mut local = dealer(&budget, 1);
+    let coefficients = [1; 896];
+    let pin = tiled_pin(&local, &coefficients);
+    let (context, [x0, stale_x1]) = root(&mut local, pin.context, &[1]);
+    let (skip, [s0, stale_s1]) = tiled_skip(&mut local, pin, &[0; 896]);
+    let (pending, [mut left, right]) =
+        generated_tiled_projection_residual(&mut local, pin, LAYOUT, &coefficients, context, skip)
+            .unwrap();
+    left.evaluate_tiles(x0, s0, &mut || false).unwrap();
+    assert!(pending.finish_pair([left, right]).is_err());
+
+    let (context, [x0, _]) = root(&mut local, pin.context, &[1]);
+    let (skip, [s0, _]) = tiled_skip(&mut local, pin, &[0; 896]);
+    let (pending, [mut left, mut right]) =
+        generated_tiled_projection_residual(&mut local, pin, LAYOUT, &coefficients, context, skip)
+            .unwrap();
+    let registry = Arc::clone(&left.shared);
+    left.evaluate_tiles(x0, s0, &mut || false).unwrap();
+    assert!(matches!(
+        right.evaluate_tiles(stale_x1, stale_s1, &mut || false),
+        Err(Error::Context)
+    ));
+    assert!(pending.finish_pair([left, right]).is_err());
+    for slot in &registry.slots {
+        let state = slot.state.lock().unwrap();
+        assert!(state.pending.is_none());
+        assert!(state.output_lease.is_none());
+        assert!(state.dealer_mask.is_none());
+    }
+}
+
+#[test]
 fn tiled_o_skip_q24_low_bits_preserve_signed_floor_at_norm_edges() {
     let lo = -(1i128 << 31);
     let hi = (1i128 << 31) + 4095;
