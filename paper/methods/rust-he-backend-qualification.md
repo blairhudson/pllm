@@ -1774,12 +1774,31 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   passed the `1e-7` RMS row and padding limits and the `5e-5` MLP limit.
   Worst RMS row error fell 16.56× versus no gain and 3.93× versus gain
   after rotation. Peak sampled aggregate RSS was 3.98 GiB or less; all
-  runs retired cleanly with zero swap growth. This single generated
-  draw per arm does not establish repeatability or certify the trained
-  mixed-token energy domain. Reports:
+  runs retired cleanly with zero swap growth. Reports:
   `target/ckks-composed-gain-baseline.5f2r4a_m/accepted/`,
   `target/ckks-composed-gain-pre.mb7q3hgp/accepted/`, and
   `target/ckks-composed-gain-post.wngjv6a2/accepted/`.
+
+  **Fresh-key repeats of pre-rotation gain.** Three additional draws
+  used the same generated operands and plan, with fresh keys and
+  independent encryptions. Combined with the original draw, three of
+  four passed. The failing draw exceeded the `1e-7` RMS limit on the
+  first row in each phase (`1.846e-7`, `1.636e-7`); padding and MLP
+  passed on every draw.
+
+  | Draw | Worst RMS row relative L2 | Max RMS padding error | Max MLP absolute error | Measured time |
+  | --- | ---: | ---: | ---: | ---: |
+  | Repeat 1 | `3.907e-8` | `5.271e-8` | `6.910e-8` | 71.22 s |
+  | Repeat 2 | `2.815e-8` | `4.409e-8` | `6.446e-8` | 71.80 s |
+  | Repeat 3 | `1.846e-7` | `5.947e-8` | `7.512e-8` | 71.67 s |
+
+  Peak sampled aggregate RSS stayed below 4.20 GiB; all processes
+  retired and swap did not grow. The candidate failed the unchanged
+  tolerance even on this fixed fixture. No trained mixed-token domain
+  or live continuation is qualified. Repeat reports:
+  `target/ckks-composed-gain-pre.hor4q8b3/accepted/`,
+  `target/ckks-composed-gain-pre.fqckxjz5/accepted/`, and
+  `target/ckks-composed-gain-pre.e4e95vj3/accepted/`.
 
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
