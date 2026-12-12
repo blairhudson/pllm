@@ -251,8 +251,9 @@ fn mixed_projection_builder(
                 words.extend_from_within(..);
             }
         }
-        assert_eq!(builder.admitted().unwrap().source_shapes[name], shape);
-        assert_eq!(words.len(), elements(&shape).unwrap());
+        let admitted = builder.admitted().unwrap();
+        assert_eq!(admitted.source_shapes[name], shape);
+        assert_eq!(words.len(), admitted.capacity.source_elements(&shape).unwrap());
         for (frame, words) in words.chunks(chunk).enumerate() {
             let mut payload = Vec::with_capacity(width * words.len());
             for word in words {
