@@ -9,8 +9,11 @@ error, authenticated execution, or protected residual proof is inferred.
 ## Generated qualification command
 
 Run only on the approved Darwin host with a fresh, detached source root at
-commit `f309446119e63e92a19060e93e8f220cb78e5e6e`, tree
-`699fc5ae23e85e9960c0101292bb42aa2e321dea`. Use its ordinary Git files in place.
+commit `8f4416331df7cdd4111468b5df0209a018df8197`, tree
+`5cf129708a10b0350b2f159a14992773da640ce7`. Use its ordinary Git files in place.
+The v2 early-reduction upstream serializer has SHA-256
+`7fa0f3f49a9879f4d876d81ce3e406e84c75c5bf8225e506efa81bdf74c34b52`.
+Its RMS and attention peak live-tower counts are 634 and 402 in each phase.
 The sole extra entry, including ignored entries, must be the
 `python/pllm/_native.abi3.so` symlink to the exact installed extension beneath
 the approved interpreter’s venv. Keep the launcher outside the frozen root.
@@ -20,16 +23,20 @@ are the before/after binding pins. The loaded extension is used for identity
 binding; the observer does not invoke native HE, providers, keys or spools.
 
 Set `ROOT` and `LAUNCHER` to their approved absolute paths. For the installed
-observer pinned in the handoff, the exact generated command is:
+observer pinned above, the generated command (once authorized) is:
 
 ```sh
 PYTHON_BIN=/Users/blairhudson/workspace/pllm/.venv/bin/python
-LAUNCHER_SHA256=d0d1a2b9aebba659e194d5928d031c8db75c35f5ddd6c2970519863e055b84fd
-printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >&2 &&
+LAUNCHER_SHA256=301c0d4ba4c1ad5544d7371c461adcd342a777cfded13298d145bf599f48ed34
+if printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >/dev/null 2>&1; then
   /usr/bin/env -i PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
     /usr/bin/timeout -k 10s 300s "$PYTHON_BIN" -I -S -B -u -X pycache_prefix=/dev/null "$LAUNCHER" \
     --root "$ROOT" --interpreter "$PYTHON_BIN" --generated
+else
+  printf '%s\n' 'six-row observer launcher verification failed' >&2
+  exit 1
+fi
 ```
 
 Use `--binding-only` in a separate fresh invocation for the identity/Darwin
@@ -41,7 +48,8 @@ bounded result on stdout and, only on this generated route, a private
 successful exit. It is Darwin worker `ru_maxrss`, covering inter-sample peaks
 and startup in that process. The resource scope separately enforces sampled
 aggregate RSS. Keep stderr private. A policy refusal on the approved host
-leaves the peak unqualified.
+leaves the peak unqualified. The measured peak must also fit the same
+margin-adjusted trained quote below before the generated result is released.
 
 ## Trained authorization and release
 
@@ -72,6 +80,8 @@ report, performs fresh publication and finish observations, joins its monitor,
 and checks successful handoff and deadline. The outer launcher holds at most
 one private 4096-byte frame and releases it only after EOF, zero exit status,
 absence of the worker process group, schema validation and deadline check.
+SIGINT and SIGTERM record cancellation without unwinding spawn or retirement.
+The launcher checks for cancellation during collection and before publication.
 It aborts on timeout, cancellation, extra output or uncertain retirement. On
 any failure the parent treats custody/output as failed and does not retry.
 
@@ -82,4 +92,7 @@ centered and three-denominator interval sets per phase, and six L2 intervals
 and slack lower bounds, in implicit fixed order. The threshold is per row:
 a lower bound at or above `1/1000` is a deterministic deficit; positive
 conservative slack in every row yields deterministic slack; the remaining
-case is unresolved. Keep raw diagnostics, paths, bindings and operands private.
+case is unresolved. Each positive slack is at most the exact rational
+`1/1000` minus the published binary64 L2 upper endpoint. An upward-rounded
+endpoint can reduce published slack compared with the private calculation.
+Keep raw diagnostics, paths, bindings and operands private.

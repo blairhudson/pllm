@@ -20,8 +20,8 @@ import sys
 import time
 
 
-COMMIT = "f309446119e63e92a19060e93e8f220cb78e5e6e"
-TREE = "699fc5ae23e85e9960c0101292bb42aa2e321dea"
+COMMIT = "8f4416331df7cdd4111468b5df0209a018df8197"
+TREE = "5cf129708a10b0350b2f159a14992773da640ce7"
 PYTHON = "7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d"
 VENV_CFG = "7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545"
 OBSERVER = "3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f"
@@ -32,9 +32,15 @@ MODULES = {
     "examples.benchmarks.openfhe_fixed_tail_source":
         "86d283444a388460af8d2ae821fe7ed15b2c605aafc9ede9ad5f23d8d402b5ee",
     "examples.benchmarks.openfhe_fixed_upstream":
-        "624009cbec7e9d32913131431b0d9e4580a0881d920a299f6c9621c30136dc90",
+        "7fa0f3f49a9879f4d876d81ce3e406e84c75c5bf8225e506efa81bdf74c34b52",
+    "examples.benchmarks.openfhe_packed_schedule":
+        "2b1c2654017de842dd0269c9bd20afb7cd3270d302c00debb22fcb2ae62859f4",
+    "examples.benchmarks.qwen_ckks_rms_norm":
+        "14a7ecc03819909eaf6cae78d710a70d22ec70f153a56919538ef07819195cf1",
     "pllm.runtime.benchmark_resources":
         "a3c600b1ca2e3c2cf9b538b2279b08ef051bf60393532c592bc71debfb4393d1",
+    "pllm.runtime.ckks_softmax":
+        "7beeb4e19f070c65dbf93f286983a4e9c54cdd7d6057d3ca12b9a97bb2eae246",
     "pllm.runtime.host_swap":
         "9126fa048ebace61bf1816eae57a9da083c9dcf7e0b1fce74eb28d4ca38804ce",
     "pllm.runtime.planned_client":
@@ -280,6 +286,23 @@ def _completed_status(rows):
     return "deficit-unresolved"
 
 
+def _published_slack(upper, slack):
+    if slack <= 0:
+        return slack
+    # Upstream rounds its exact upper bound up and remaining slack down.
+    # The predecessor bounds that exact upper from below; use it only to
+    # reject implausible private input, never to certify published slack.
+    predecessor = math.nextafter(upper, -math.inf)
+    _require(Fraction(slack) <= RADIUS - Fraction(predecessor))
+    cap = RADIUS - Fraction(upper)
+    if cap <= 0:
+        return 0.0
+    if Fraction(slack) <= cap:
+        return slack
+    rounded = float(cap)
+    return math.nextafter(rounded, 0.0) if Fraction(rounded) > cap else rounded
+
+
 def _project(report):
     status = report["status"]
     if status in COEFFICIENT_REFUSALS.values():
@@ -322,8 +345,11 @@ def _project(report):
     rows = []
     for position, row in enumerate(_count(report["rows"], 6)):
         _require(type(row["position"]) is int and row["position"] == position)
-        rows.append((row["l2_lower"], row["l2_upper"], row["remaining_slack"]))
-    projected = {"status": status, "scaled_energy": energy, "phases": public_phases,
+        lo, hi = _interval((row["l2_lower"], row["l2_upper"]))
+        rows.append((lo, hi, _number(row["remaining_slack"])))
+    _require(status == _completed_status(rows))
+    rows = [(lo, hi, _published_slack(hi, slack)) for lo, hi, slack in rows]
+    projected = {"status": _completed_status(rows), "scaled_energy": energy, "phases": public_phases,
                  "l2": [row[:2] for row in rows], "slack_lower": [row[2] for row in rows]}
     _validate_public(projected)
     return projected
@@ -347,6 +373,8 @@ def _validate_public(result):
         lo, hi = _interval(box)
         slack = _number(slack)
         _require(lo >= 0 and Fraction(slack) <= RADIUS - Fraction(lo))
+        if slack > 0:
+            _require(Fraction(slack) <= RADIUS - Fraction(hi))
         rows.append((lo, hi, slack))
     _require(status == _completed_status(rows))
 
@@ -451,6 +479,7 @@ def _run_worker(args, deadline):
         # is bytes; it includes in-process startup and inter-sample peaks.
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         _require(type(peak) is int and 0 < peak <= 8 * GIB)
+        _quote(continuation, peak)
         return _encode({"report": json.loads(staged), "generated_peak_bytes": peak})
     return staged
 
@@ -481,36 +510,51 @@ def _retire(process):
         raise RuntimeError("observer process group did not retire")
 
 
-def _cancel(signum, frame):
-    raise KeyboardInterrupt
+def _collect(command, deadline, check_cancelled):
+    def wait_budget():
+        check_cancelled()
+        return min(0.1, _remaining(deadline))
 
-
-def _collect(command, deadline):
-    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, env=ENV, cwd="/", start_new_session=True)
+    process = None
+    retired = False
     try:
+        check_cancelled()
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, env=ENV, cwd="/", start_new_session=True)
         data = bytearray()
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
             while True:
-                if not selector.select(_remaining(deadline)):
-                    raise TimeoutError("observer output deadline")
+                if not selector.select(wait_budget()):
+                    continue
                 chunk = os.read(process.stdout.fileno(), MAX_FRAME + 1 - len(data))
                 if not chunk:
                     break
                 data.extend(chunk)
                 _require(len(data) <= MAX_FRAME)
-        _require(process.wait(timeout=_remaining(deadline)) == 0 and _absent_group(process.pid))
+        while True:
+            budget = wait_budget()
+            try:
+                exit_status = process.wait(timeout=budget)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        _require(_absent_group(process.pid))
+        retired = True
+        check_cancelled()
+        _require(exit_status == 0)
         _require(data.endswith(b"\n") and data.count(b"\n") == 1)
         result = json.loads(data)
         _require(_encode(result) == data)
         _remaining(deadline)
         return result
-    except BaseException:
-        _retire(process)
-        raise
     finally:
-        process.stdout.close()
+        if process is not None:
+            try:
+                if not retired:
+                    _retire(process)
+            finally:
+                process.stdout.close()
 
 
 class _PrivateParser(argparse.ArgumentParser):
@@ -550,10 +594,23 @@ def main(*, worker_deadline=None):
             return
         launch = Path(__file__).resolve(strict=True)
         _require(not launch.is_relative_to(args.root.resolve(strict=True)))
-        signal.signal(signal.SIGTERM, _cancel)
+        # Signal handlers record intent without unwinding Popen before its
+        # result is adopted, or interrupting group kill/wait during retirement.
+        cancelled = False
+
+        def cancel(signum, frame):
+            nonlocal cancelled
+            cancelled = True
+
+        def check_cancelled():
+            if cancelled:
+                raise KeyboardInterrupt
+
+        signal.signal(signal.SIGTERM, cancel)
+        signal.signal(signal.SIGINT, cancel)
         started = time.monotonic()
         result = _collect([args.interpreter, *FLAGS, "-c", WORKER_ENTRY, str(started + 285),
-                           launch, *sys.argv[1:]], started + 290)
+                           launch, *sys.argv[1:]], started + 290, check_cancelled)
         peak = None
         if args.generated:
             _require(set(result) == {"report", "generated_peak_bytes"})
@@ -566,10 +623,12 @@ def main(*, worker_deadline=None):
         if not args.binding_only:
             _validate_public(result)
         frame = _encode(result)
+        check_cancelled()
         _remaining(started + 300)
         if peak is not None:
             print(f"generated worker peak RSS bytes: {peak}", file=sys.stderr, flush=True)
             _remaining(started + 300)
+        check_cancelled()
         sys.stdout.buffer.write(frame)
         sys.stdout.buffer.flush()
     except BaseException:

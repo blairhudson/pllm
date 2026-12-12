@@ -1,8 +1,13 @@
 from copy import deepcopy
 from base64 import urlsafe_b64encode
+from fractions import Fraction
 import hashlib
 import json
+import math
+import os
 from pathlib import Path
+import select
+import signal
 import subprocess
 import sys
 import time
@@ -80,6 +85,48 @@ def test_rows_distinguish_threshold_equality_and_overlap():
         observer._project(report)
 
 
+def test_six_wide_l2_intervals_cannot_publish_positive_slack():
+    report = _result()
+    projected = observer._project(report)
+    projected["l2"] = [[0, 1]] * 6
+    assert projected["slack_lower"] == [0.0009] * 6
+    with pytest.raises(ValueError, match="invalid six-row observer result"):
+        observer._validate_public(projected)
+    for row in report["rows"]:
+        row["l2_upper"] = 1
+    with pytest.raises(ValueError, match="invalid six-row observer result"):
+        observer._project(report)
+
+
+def test_slack_between_exact_and_exposed_upper_is_rounded_down():
+    hi = 1 / 1024
+    cap = observer.RADIUS - Fraction(hi)
+    exact_upper = (Fraction(hi) + Fraction(math.nextafter(hi, 0))) / 2
+    private_slack = float(observer.RADIUS - exact_upper)
+    if Fraction(private_slack) > observer.RADIUS - exact_upper:
+        private_slack = math.nextafter(private_slack, 0)
+    assert Fraction(private_slack) > cap
+    report = _result()
+    report["rows"][0].update(l2_upper=hi, remaining_slack=private_slack)
+    projected = observer._project(report)
+    slack = projected["slack_lower"][0]
+    assert Fraction(slack) <= cap < Fraction(math.nextafter(slack, math.inf))
+    projected["slack_lower"][0] = math.nextafter(slack, math.inf)
+    with pytest.raises(ValueError, match="invalid six-row observer result"):
+        observer._validate_public(projected)
+
+
+def test_slack_loses_positive_status_when_exposed_upper_crosses_radius():
+    hi = float(observer.RADIUS)
+    predecessor = Fraction(math.nextafter(hi, 0))
+    assert predecessor < observer.RADIUS < Fraction(hi)
+    report = _result()
+    report["rows"][0].update(l2_upper=hi, remaining_slack=float((observer.RADIUS - predecessor) / 2))
+    projected = observer._project(report)
+    assert projected["slack_lower"][0] == 0
+    assert projected["status"] == "deficit-unresolved"
+
+
 @pytest.mark.parametrize("operation", ["serialize_candidate", "discriminate", "reader", "unknown"])
 def test_only_exact_candidate_coefficient_refusals_are_publishable(monkeypatch, operation):
     resources = Mock()
@@ -151,13 +198,61 @@ def _mock_generated_binding(monkeypatch):
     monkeypatch.setattr(observer.resource, "getrusage", lambda who: SimpleNamespace(ru_maxrss=123))
 
 
-def test_generated_worker_runs_both_routes_under_real_supervisor(monkeypatch):
+def _generated_reports():
+    complete = _result()
+    complete["rows"][0]["l2_upper"] = 9.140600058213551e-8
+    for row in complete["rows"][1:]:
+        row["l2_upper"] = 8e-8
+    early = {**_result(), "status": "input-energy-refusal", "positions": list(range(6)),
+             "scaled_energy": [(0.3, 0.4)] * 6}
+    return early, complete
+
+
+def test_generated_pinned_v2_cpu_replay_under_mocked_host_and_peak(monkeypatch):
+    if candidate._MANIFEST != b"pllm/ckks-fixed-upstream-clear/v2\0":
+        pytest.skip("run against the pinned detached v2 source root")
+    assert hashlib.sha256(Path(candidate.__file__).read_bytes()).hexdigest() == observer.MODULES[candidate.__name__]
     _mock_generated_binding(monkeypatch)
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(26))
+    discriminate = candidate.discriminate
+    reports = []
+
+    def record(staged, binding, skip, wire):
+        assert wire.startswith(b"pllm/ckks-fixed-upstream-clear/v2\0")
+        report = discriminate(staged, binding, skip, wire)
+        reports.append(report)
+        return report
+
+    monkeypatch.setattr(candidate, "discriminate", record)
     frame = json.loads(observer._run_worker(_generated_args(), time.monotonic() + 30))
+    assert reports[0]["positions"] == list(range(6))
+    assert reports[0]["status"] == "input-energy-refusal"
+    for report in reports:
+        assert [(phase["input_norm"]["live_towers"], phase["attention"]["live_towers"])
+                for phase in report["phases"]] == [(634, 402)] * 3
     assert frame["generated_peak_bytes"] == 123
     assert frame["report"]["status"] == "deterministic-slack"
-    assert max(hi for lo, hi in frame["report"]["l2"]) == pytest.approx(9.140600058213551e-8, abs=1e-14)
+    assert len(frame["report"]["slack_lower"]) == 6 and min(frame["report"]["slack_lower"]) > 0
+    assert max(hi for lo, hi in frame["report"]["l2"]) == pytest.approx(9.140600058213551e-8, rel=0, abs=1e-14)
+    continuation._trained_weights.assert_not_called()
+    continuation.run_roles.assert_not_called()
+
+
+@pytest.mark.parametrize("over_limit", [0, 1])
+def test_mocked_generated_peak_must_fit_trained_quote(monkeypatch, over_limit):
+    _mock_generated_binding(monkeypatch)
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(26))
+    monkeypatch.setattr(observer, "_observe", Mock(side_effect=_generated_reports()))
+    peak = 8 * observer.GIB * 4 // 5 - (32 << 20) + over_limit
+    assert 0 < peak < 8 * observer.GIB
+    monkeypatch.setattr(observer.resource, "getrusage", lambda who: SimpleNamespace(ru_maxrss=peak))
+    if over_limit:
+        with pytest.raises(ValueError, match="refresh memory estimate exceeds the 8 GiB sampled RSS cap"):
+            observer._run_worker(_generated_args(), time.monotonic() + 5)
+    else:
+        frame = json.loads(observer._run_worker(_generated_args(), time.monotonic() + 5))
+        assert frame["generated_peak_bytes"] == peak
+        assert observer._quote(continuation, peak)["estimated_peak_bytes"] == 8 * observer.GIB
     continuation._trained_weights.assert_not_called()
     continuation.run_roles.assert_not_called()
 
@@ -184,12 +279,8 @@ def test_generated_worker_faults_never_return_staged_frame(monkeypatch, fault):
         join(scope)
         raise RuntimeError("injected error after physical monitor join")
 
-    complete = _result()
-    complete["rows"][0]["l2_upper"] = 9.140600058213551e-8
-    for row in complete["rows"][1:]:
-        row["l2_upper"] = 8e-8
-    early = {**_result(), "status": "input-energy-refusal", "positions": list(range(6)),
-             "scaled_energy": [(0.3, 0.4)] * 6}
+    early, complete = _generated_reports()
+    monkeypatch.setattr(candidate, "serialize_candidate", Mock(return_value=b"wire"))
     for error in (KeyboardInterrupt, TimeoutError):
         if fault == ("cancel" if error is KeyboardInterrupt else "timeout"):
             monkeypatch.setattr(candidate, "discriminate", Mock(side_effect=error))
@@ -221,11 +312,12 @@ def test_generated_worker_faults_never_return_staged_frame(monkeypatch, fault):
 ])
 def test_parent_releases_only_one_bounded_frame_after_process_exit(program, error):
     command = [sys.executable, "-I", "-S", "-B", "-c", program]
+    check = lambda: None
     if error is None:
-        assert observer._collect(command, time.monotonic() + 5) == {"status": "binding-verified"}
+        assert observer._collect(command, time.monotonic() + 5, check) == {"status": "binding-verified"}
     else:
         with pytest.raises(error):
-            observer._collect(command, time.monotonic() + (0.2 if error is TimeoutError else 5))
+            observer._collect(command, time.monotonic() + (0.2 if error is TimeoutError else 5), check)
 
 
 def test_parent_refuses_unretired_group(monkeypatch):
@@ -233,7 +325,51 @@ def test_parent_refuses_unretired_group(monkeypatch):
     monkeypatch.setattr(observer, "_absent_group", absent)
     command = [sys.executable, "-I", "-S", "-B", "-c", 'print(\'{"status":"binding-verified"}\')']
     with pytest.raises(ValueError):
-        observer._collect(command, time.monotonic() + 5)
+        observer._collect(command, time.monotonic() + 5, lambda: None)
+
+
+@pytest.mark.parametrize("cancel_signal", [signal.SIGINT, signal.SIGTERM])
+def test_parent_cancellation_during_spawn_and_retirement_never_releases_or_leaks(
+    tmp_path, monkeypatch, capsys, cancel_signal,
+):
+    child = None
+    popen = subprocess.Popen
+    wait = popen.wait
+
+    def spawn(command, **kwargs):
+        nonlocal child
+        child = popen([sys.executable, "-u", "-c",
+                       'import signal; print(\'{"status":"binding-verified"}\'); signal.pause()'], **kwargs)
+        assert select.select([child.stdout], [], [], 5)[0] == [child.stdout]
+        signal.raise_signal(cancel_signal)
+        return child
+
+    def interrupt_wait(process, *, timeout):
+        assert process is child
+        signal.raise_signal(cancel_signal)
+        return wait(process, timeout=timeout)
+
+    monkeypatch.setattr(observer, "_runtime", lambda interpreter: None)
+    monkeypatch.setattr(sys, "argv", ["observer", "--root", str(tmp_path),
+                                      "--interpreter", sys.executable, "--binding-only"])
+    monkeypatch.setattr(observer.subprocess, "Popen", spawn)
+    monkeypatch.setattr(popen, "wait", interrupt_wait)
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with pytest.raises(SystemExit) as error:
+            observer.main()
+        assert error.value.code == 1
+        assert capsys.readouterr() == ("", "six-row observer aborted; no authorized result\n")
+        assert child is not None and child.returncode == -signal.SIGKILL and child.stdout.closed
+        assert observer._absent_group(child.pid)
+        with pytest.raises(ChildProcessError):
+            os.waitpid(child.pid, os.WNOHANG)
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+        if child is not None and child.returncode is None:
+            child.kill()
+            wait(child, timeout=5)
 
 
 def test_pinned_observer_mutation_refuses_before_import(tmp_path, monkeypatch):
