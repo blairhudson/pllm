@@ -539,12 +539,22 @@ Example raw key payloads for 16-byte Q words: 28,672 BR rows
 keys, prepared representations, scratch, transport buffers, peak owner RSS
 or timing. The Q≈106-bit RNS blind rotation and full key switch
 `L1024→S2048→L1024` are missing; the installed odd54/Q25 and torus64 paths
-do not supply them. Review 128-bit security of each relevant L1024 and
-S2048 key/error domain, including the lift, key cycles and joint key
-exposure, and establish sampler behavior, circuit privacy, owner residency
-and scratch, and end-to-end timing before evaluating 8 GiB/600 s fit.
-Both quantizers, the actual-cell/authenticated-entry witness, odd-ring
-selector rotation and recovery remain unqualified.
+do not supply them.
+
+**Native no-go for these parameters.** A static primal lattice security
+screen at the fixture's 106-bit modulus put the L1024 key-switch exposure
+near 48 bits and the S2048 blind-rotation exposure near 75 bits under a
+random-lattice heuristic (ADPS16/Bai–Galbraith GSA with BDGL16 reduction
+cost). These estimates are enough to rule out carrying this candidate
+forward as a 128-bit profile. They do not establish exact security or
+account for public key cycles, joint exposure, or circuit privacy. Dense
+scans also account for about 54.7 GiB of logical key operand reads per
+sign, separate from measured memory or latency. Larger illustrative
+domains bring raw keys above 15 GiB and exceed the projection-error
+seam with the current dense rounding bound. A replacement needs a joint
+128-bit security and `2^-94` projection-tail screen plus priced key
+residency before native work. Both quantizers, the actual-cell/authenticated-entry
+witness, odd-ring selector rotation and recovery remain unqualified.
 
 ### Future native canaries (before wider R-Q2)
 
