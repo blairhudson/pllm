@@ -1,0 +1,206 @@
+"""CPU-only numeric gate for the pinned six-row CKKS residual tail."""
+
+from dataclasses import dataclass
+from fractions import Fraction
+from struct import unpack_from
+
+import numpy as np
+
+from examples.benchmarks import openfhe_post_mlp_42 as control
+from examples.benchmarks import openfhe_post_mlp_gain as packed
+from examples.benchmarks.openfhe_post_rms_batch import _dot, _down, _up
+from examples.benchmarks.openfhe_post_rms_certificate import _outward_float, _sqrt_bounds
+from examples.benchmarks.openfhe_refresh_roles import refresh_memory_quote
+from examples.benchmarks.qwen_ckks_backend_residual import CHECKPOINT_TOKENS
+
+
+ENERGY_RANGE = tuple(map(Fraction, control.REPEATED_CONTROL))
+ENERGY_FLOOR = Fraction("0.000256")
+UPSTREAM_L2 = Fraction("0.001")
+RESIDUAL_LIMIT = Fraction(1, 16)
+SCALE_BITS = 42
+REDUCTION_GAIN = 64
+RMS_RECORDS = 120
+
+
+@dataclass(frozen=True)
+class FixedTailPhase:
+    prefix: int
+    rows: int
+    residual: np.ndarray
+    ideal_lower: np.ndarray
+    ideal_upper: np.ndarray
+
+
+def _packed_rows(value, rows):
+    value = np.array(value, copy=True)
+    if value.dtype != np.float64 or value.shape != (control.SLOTS,) or not np.isfinite(value).all():
+        raise ValueError("invalid fixed-tail residual slots")
+    columns = value.reshape(control.WIDTH, control.STRIDE).T
+    if np.any(columns[rows:]):
+        raise ValueError("nonzero fixed-tail residual padding")
+    return columns[:rows]
+
+
+def _energy(squared_norm):
+    return 2 * squared_norm + ENERGY_FLOOR
+
+
+def _row_domain(lower, upper):
+    """Enclose the ideal row and the attainable extrema of its L2 ball."""
+    nearest = np.maximum(0, np.maximum(lower, -upper))
+    farthest = np.maximum(np.abs(lower), np.abs(upper))
+    squared = tuple(sum(Fraction(float(x))**2 for x in row) for row in (nearest, farthest))
+    ideal = tuple(map(_energy, squared))
+    norms = _sqrt_bounds(squared[0])[0], _sqrt_bounds(squared[1])[1]
+    minimum = tuple(_energy(max(0, norm - UPSTREAM_L2)**2) for norm in norms)
+    maximum = tuple(_energy((norm + UPSTREAM_L2)**2) for norm in norms)
+    min_abs, max_abs = (Fraction(float(row.max())) for row in (nearest, farthest))
+    low, high = ENERGY_RANGE
+    if ideal[1] < low or ideal[0] > high or min_abs > RESIDUAL_LIMIT:
+        status = "ideal-counterexample"
+    elif minimum[1] < low or maximum[0] > high or min_abs + UPSTREAM_L2 > RESIDUAL_LIMIT:
+        status = "uniform-ball-counterexample"
+    elif minimum[0] >= low and maximum[1] <= high and max_abs + UPSTREAM_L2 <= RESIDUAL_LIMIT:
+        status = "fixed-token-pass"
+    else:
+        status = "uncertainty-overlap"
+    return {
+        "status": status,
+        "ideal_energy": (_outward_float(ideal[0], -1), _outward_float(ideal[1], 1)),
+        "energy_with_error": (_outward_float(minimum[0], -1), _outward_float(maximum[1], 1)),
+        "max_abs_with_error": _outward_float(max_abs + UPSTREAM_L2, 1),
+    }
+
+
+def _coefficient_limit(values, limit, label):
+    if not np.isfinite(values).all() or np.any(np.abs(values) > limit):
+        raise ValueError(f"fixed-tail {label} coefficient outside profile")
+
+
+def _packed_coefficients(records, limit, label):
+    for record in records:
+        opcode, = unpack_from("<H", record)
+        if opcode in (2, 3, 6):
+            _coefficient_limit(np.frombuffer(record, dtype="<f8", offset=6), limit, label)
+
+
+def _gate_ball(lower, upper, domains, gamma, gate_weight):
+    # Divide the perturbed component box by the outward RMS denominator.
+    error = _outward_float(UPSTREAM_L2, 1)
+    lo, hi = _down(lower - error), _up(upper + error)
+    energy = np.array([domain["energy_with_error"] for domain in domains])
+    denom_lo, denom_hi = _down(np.sqrt(energy[:, :1])), _up(np.sqrt(energy[:, 1:]))
+    gain = control.TRAINED_POST_RMS.gain
+    norm_lo = _down(gain * lo / np.where(lo < 0, denom_lo, denom_hi))
+    norm_hi = _up(gain * hi / np.where(hi > 0, denom_lo, denom_hi))
+    left, right = _down(np.where(gamma >= 0, norm_lo, norm_hi) * gamma), _up(
+        np.where(gamma >= 0, norm_hi, norm_lo) * gamma,
+    )
+    bound = _dot(left, right, gate_weight, np.zeros(control.WIDTH))
+    if not np.isfinite(bound).all() or np.any(np.abs(bound) > control.GATE_RANGE):
+        raise ValueError("fixed-tail ideal gate enclosure exceeds [-3, 3]")
+
+
+def fixed_tail_clear(tokens, phases, gamma, weights):
+    """Gate six supplied residual enclosures and replay their binary64 centres.
+
+    Caller must independently bind the enclosures to the fixed source/prefix
+    and prove the upstream L2 bound. This function performs no source I/O
+    and publishes no executable plan, admission signal, or ciphertext.
+    """
+    tokens, phases = tuple(tokens), tuple(phases)
+    if (any(type(token) is not int for token in tokens) or tokens != CHECKPOINT_TOKENS
+            or any(type(phase.prefix) is not int or type(phase.rows) is not int for phase in phases)
+            or tuple((phase.prefix, phase.rows) for phase in phases) != packed.MIXED_PHASES):
+        raise ValueError("fixed-tail token or phase binding differs")
+    gamma, weights = (np.array(value, dtype=np.float64, copy=True) for value in (gamma, weights))
+    if gamma.shape != (control.WIDTH,) or weights.shape != (3, control.WIDTH, control.WIDTH):
+        raise ValueError("fixed-tail coefficient shape differs")
+    _coefficient_limit(gamma, 5, "RMS")
+    # Folded gate/3, up and 2*down are the actual wire coefficients.
+    _coefficient_limit(weights * np.array([1 / control.GATE_RANGE, 1, 2])[:, None, None], 2, "dense")
+    reports, operands = [], []
+    for phase in phases:
+        rows = _packed_rows(phase.residual, phase.rows)
+        lower = _packed_rows(phase.ideal_lower, phase.rows)
+        upper = _packed_rows(phase.ideal_upper, phase.rows)
+        if np.any(lower > rows) or np.any(rows > upper):
+            raise ValueError("fixed-tail centre outside ideal enclosure")
+        domains = [_row_domain(lo, hi) for lo, hi in zip(lower, upper, strict=True)]
+        reports.append({"prefix": phase.prefix, "rows": phase.rows, "domains": domains})
+        operands.append((rows, lower, upper))
+    statuses = {domain["status"] for report in reports for domain in report["domains"]}
+    for refusal in ("ideal-counterexample", "uniform-ball-counterexample", "uncertainty-overlap"):
+        if refusal in statuses:
+            return {"status": refusal, "phases": reports, "checked_terminal_slots": 0}
+
+    suffix, silu_schedule = control._mlp_suffix(weights)
+    silu, offset = packed._records(suffix, 0, 26)
+    _packed_coefficients(silu, 2, "SiLU")
+    tables = np.frombuffer(suffix, dtype="<f8", offset=offset).reshape(weights.shape)
+    _coefficient_limit(tables, 2, "dense")
+    coeff, _ = control.chebyshev_seed(control.REPEATED_CONTROL)
+    plan_bytes = len(suffix)
+    for (rows, lower, upper), report in zip(operands, reports, strict=True):
+        active_rows = len(rows)
+        source = control._pack(rows)
+        _gate_ball(lower, upper, report["domains"], gamma, weights[0])
+        expected, oracle_energy = control._oracle(rows, gamma, weights, active_rows=active_rows)
+        plan, _, _ = control.replacement_plan(
+            lambda a, t, _: control.blocked_chebyshev(a, t, coeff),
+            control.REPEATED_CONTROL, 0, control.ENTRY_TOWERS, gamma, active_rows,
+        )
+        encoded, _, peaks, quote, retained = packed._build(plan.records, packed.SQUARE_RECORD, REDUCTION_GAIN)
+        packed._check_rms_quote(peaks, quote, retained, RMS_RECORDS)
+        records, _ = packed._records(encoded, 0, RMS_RECORDS)
+        _packed_coefficients(records, 5, "RMS")
+        values, energies, _ = packed._replay_rms(source, records, REDUCTION_GAIN, active_rows)
+        packed._check_mixed_energy(energies, control._row_preflight(rows, active_rows=active_rows), oracle_energy)
+        mlp, _ = packed._packed_mlp_replay(source, values[-1], silu, tables, active_rows)
+        metrics = packed._mixed_terminal_report(np.stack((values[-1], mlp)), expected, active_rows)
+        report.update(metrics, rms_schedule=quote)
+        plan_bytes += len(encoded)
+    return {
+        "status": "fixed-token-pass", "phases": reports, "plan_bytes": plan_bytes,
+        "checked_terminal_slots": sum(phase["checked_terminal_slots"] for phase in reports),
+        "profile": {"scale_bits": SCALE_BITS, "tower_path": tuple(packed.TOWER_PATH), "reduction_gain": REDUCTION_GAIN},
+        "silu_live_towers": silu_schedule["live_towers"],
+    }
+
+
+def generated_fixture():
+    """Signed dense asymmetric matrices and nonuniform signed residuals."""
+    rng = np.random.default_rng(976)
+    gamma = np.linspace(-1.25, 1.5, control.WIDTH)
+    # Dyadic, no zero coefficients and no symmetric/permutation shortcuts.
+    values = rng.integers(1, 17, size=(3, control.WIDTH, control.WIDTH))
+    weights = values * rng.choice((-1, 1), size=values.shape) / 512
+    phases = []
+    for prefix, rows in packed.MIXED_PHASES:
+        source = control._pack(control._generated_rows([0.015, 0.04, 0.08, 0.14], phase=prefix)[:rows])
+        phases.append(FixedTailPhase(prefix, rows, source, source.copy(), source.copy()))
+    return CHECKPOINT_TOKENS, tuple(phases), gamma, weights
+
+
+def provisional_prices():
+    """Compare provisional figures to the historical private-reply model."""
+    mib = 1 << 20
+    plan_bytes = 3_639_916  # The 2d4ad603 64× plan with the same slot and record geometry.
+    source_bytes = len(packed.MIXED_PHASES) * control.SLOTS * 8
+    payload = 3 * source_bytes + 4 * plan_bytes + 2 * mib
+    pair_bytes = 2 * (control.RMS_TOWERS + control.TERMINAL_TOWERS) * mib + 16
+    rss_basis = ((640 + 128) * mib + (len(control.ROTATIONS) + 2) * 4 * (54 + 20) * mib
+                 + (416 + 320 + 2 * (193 + control.ENTRY_TOWERS) + 1) * mib
+                 + (16 << 10) + len(packed.MIXED_PHASES) * pair_bytes)
+    baseline = refresh_memory_quote(rss_basis, payload)["estimated_peak_bytes"]
+    # The proposed figure is the historical model plus 100 MiB before its
+    # 25% margin. This cross-check does not establish an owner-by-owner bound.
+    estimate = refresh_memory_quote(rss_basis, payload + 100 * mib)["estimated_peak_bytes"]
+    return {
+        "status": "modeled only; no trained peak or admission",
+        "generated_private_reply_live_towers": 193,
+        "provisional_live_towers": control.LIVE_CAP,
+        "generated_private_reply_estimated_peak_bytes": baseline,
+        "provisional_evaluator_estimated_peak_bytes": estimate,
+    }

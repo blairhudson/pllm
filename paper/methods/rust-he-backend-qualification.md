@@ -1861,6 +1861,60 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   `examples/benchmarks/openfhe_post_mlp_gain.py`. Local probe build:
   `target/ckks-mixed-pre64-build.ty_4m5f_/accepted/report.json`.
 
+  **Fixed-token CPU numeric/dense gate.** `examples/benchmarks/openfhe_fixed_tail.py`
+  accepts six supplied residual rows and outward ideal enclosures, with
+  phases `(prefix, active rows) = (4, 4), (5, 1), (6, 1)` and fixed tokens
+  `9707, 11, 1495, 0, 198, 785`. It encloses `2‖r‖² + 0.000256`
+  under the fixed L2 perturbation allowance `0.001`, checks `[1/128, 5/32]`
+  and `|r_i| ≤ 1/16` including that allowance, and distinguishes ideal
+  counterexamples, uniform-ball counterexamples, uncertainty overlap and
+  a pass on the six supplied rows. This result is independent of the
+  single-distractor screen, which covers only its screened family. The
+  supplied ideal boxes and the upstream error allowance are premises;
+  neither the fixed-token result nor a screen pass certifies arbitrary prefixes.
+
+  The generated signed/asymmetric dense control reuses the packed 42-bit
+  `20 → 10 → 9 → 4 → 3 → 2` replay and an independent dense float64
+  RMS/SwiGLU oracle. Reduction gain 64 is internal to the numerics and
+  leaves the energy interval unchanged. All 24,576 terminal slots were
+  checked: worst RMS row relative L2 `1.710e-8`, worst MLP absolute error
+  `2.008e-8`, inactive slots exactly zero. Limits remain `1e-7` for
+  RMS/padding and `5e-5` for MLP, with finite inputs, zero operand
+  padding, ideal gate `±3`, packed gate `±1`, serialized dense
+  coefficients `±2` and RMS coefficients `±5`. Run the generated
+  controls from the repo root:
+
+  ```sh
+  PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+    "$PYTHON" -m pytest -q tests/test_openfhe_fixed_tail.py
+  ```
+
+  The private-reply quote from `2d4ad603` reconstructs **193 live towers**
+  and **5,362,394,200 B** modeled peak. The provisional **195 live towers**
+  is the phase ceiling; **5,493,466,200 B** adds 100 MiB before the
+  existing 25% margin. Reconcile that increment by owner before using it
+  for admission. Neither figure is an observed trained peak. These
+  estimates do not replace existing host, scratch, deadline or custody
+  checks.
+
+  There is no checkpoint or encrypted entry point in this slice. Before
+  a trained CPU plan result can pass, independently review and bind the
+  six residual enclosures to the verified `49b2a986` descriptor/slice
+  loader under the existing shared resource scope: layer 0, full
+  896-channel input RMS, Q0/Q1 with KV0, absolute RoPE and exact causal
+  softmax, leading 128 O/skip/post-gamma and 128-square gate/up/down.
+  Compare the upstream residuals with an independent high-precision
+  reference, verify the score/input ranges, and prove the separate
+  upstream `0.001` L2 bound. Keep the fixed 20-tower profile separate
+  from the refused legacy 19-tower plan. Freeze exact operands,
+  coefficients and phase geometry before the authenticated plan handoff.
+  A later encrypted run separately needs a reviewed trained-operand
+  probe with the private reply spool, fresh exclusive resource admission
+  for the full owner/copy/spool quote, verified source/build/link
+  identity and custody, and complete full-slot encrypted parity.
+  NEXUS head/feedback, THOR refresh and CacheMir KV qualification remain
+  separate.
+
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
   plan (106,108,308 B) measured 632,799,232 B maximum RSS using
