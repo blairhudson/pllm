@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 
 #[derive(serde::Deserialize)]
 struct Pin(
-    String, String, String, i64, i64, usize, usize, usize, usize, usize, usize,
+    String, Digest, String, i64, i64, usize, usize, usize, usize, usize, usize,
     String, String,
 );
 
@@ -242,17 +242,21 @@ fn ordinary_tensor_source_quote_matches_holder_census() {
             semantic: super::SEMANTIC_PLAN,
             ieee: &ieee,
             q12: &q12,
-            program: Some(&program),
+            program: &program,
         };
         let quote_source = builder();
         let source_disk = quote_source.admitted().unwrap().source_disk_bytes;
+        let mut timings = QuoteTimings::default();
         let price = scan_ordinary_source(
             quote_source,
             expected(),
             &mut || Ok(()),
-            &mut QuoteTimings::default(),
+            &mut timings,
         )
         .unwrap();
+        assert!(timings.native_import_ns.is_some());
+        assert!(timings.compile_ns.is_some());
+        assert!(timings.scan_ns.is_some());
         assert_eq!(
             (price.records, price.frames, price.cumulative_packets),
             (records, frames, payload)
@@ -265,25 +269,73 @@ fn ordinary_tensor_source_quote_matches_holder_census() {
             payload + overhead
         );
 
-        for wrong in [
-            OrdinaryQuotePins {
-                ieee: &q12,
-                ..expected()
-            },
-            OrdinaryQuotePins {
-                program: Some(&q12),
-                ..expected()
-            },
+        let wrong_digest = Digest::from_sha256([0; 32]);
+        for (pin, wrong, checks_before_refusal, sealed, compiled) in [
+            (
+                "semantic",
+                OrdinaryQuotePins {
+                    semantic: wrong_digest.as_str(),
+                    ..expected()
+                },
+                1,
+                false,
+                false,
+            ),
+            (
+                "IEEE",
+                OrdinaryQuotePins {
+                    ieee: wrong_digest.as_str(),
+                    ..expected()
+                },
+                1,
+                true,
+                false,
+            ),
+            (
+                "Q12",
+                OrdinaryQuotePins {
+                    q12: wrong_digest.as_str(),
+                    ..expected()
+                },
+                1,
+                true,
+                false,
+            ),
+            (
+                "Program",
+                OrdinaryQuotePins {
+                    program: &wrong_digest,
+                    ..expected()
+                },
+                2,
+                true,
+                true,
+            ),
         ] {
-            assert!(matches!(
-                scan_ordinary_source(
-                    builder(),
-                    wrong,
-                    &mut || Ok(()),
-                    &mut QuoteTimings::default()
+            let mut timings = QuoteTimings::default();
+            let mut checks = 0;
+            assert!(
+                matches!(
+                    scan_ordinary_source(
+                        builder(),
+                        wrong,
+                        &mut || {
+                            checks += 1;
+                            if checks > checks_before_refusal {
+                                return Err(ImportedCandidateRefusal::Cancelled);
+                            }
+                            Ok(())
+                        },
+                        &mut timings,
+                    ),
+                    Err(ImportedCandidateRefusal::Binding)
                 ),
-                Err(ImportedCandidateRefusal::Binding)
-            ));
+                "wrong {pin} must return a binding refusal without a price"
+            );
+            assert_eq!(checks, checks_before_refusal, "{pin}");
+            assert_eq!(timings.native_import_ns.is_some(), sealed, "{pin}");
+            assert_eq!(timings.compile_ns.is_some(), compiled, "{pin}");
+            assert!(timings.scan_ns.is_none(), "{pin}");
         }
     }
 }

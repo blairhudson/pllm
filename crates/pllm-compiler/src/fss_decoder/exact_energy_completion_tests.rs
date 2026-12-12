@@ -169,9 +169,9 @@ fn scan_imported_candidate(
 
 #[derive(Clone, Copy, Default, serde::Serialize)]
 pub(in crate::fss_decoder) struct QuoteTimings {
-    native_import_ns: Option<u64>,
-    compile_ns: Option<u64>,
-    scan_ns: Option<u64>,
+    pub(in crate::fss_decoder) native_import_ns: Option<u64>,
+    pub(in crate::fss_decoder) compile_ns: Option<u64>,
+    pub(in crate::fss_decoder) scan_ns: Option<u64>,
 }
 
 fn measure<T>(elapsed: &mut Option<u64>, operation: impl FnOnce() -> T) -> T {
@@ -236,8 +236,8 @@ pub(in crate::fss_decoder) struct OrdinaryQuotePins<'a> {
     pub semantic: &'a str,
     pub ieee: &'a str,
     pub q12: &'a str,
-    /// None records a native Program commitment without claiming independent parity.
-    pub program: Option<&'a str>,
+    /// Independent expectation, required before any transport scan or quote.
+    pub program: &'a Digest,
 }
 
 /// Checkpoint-free entry seam for a future authenticated reader. The caller owns
@@ -276,7 +276,7 @@ pub(in crate::fss_decoder) fn scan_ordinary_source(
     })
     .map_err(Compile)?;
     let binding = QuoteBinding::of(&imported.program);
-    if pins.program.is_some_and(|pin| Digest::from_sha256(binding.plan).as_str() != pin) {
+    if &Digest::from_sha256(binding.plan) != pins.program {
         return Err(Binding);
     }
     scan_price(
