@@ -10,7 +10,7 @@ use std::sync::Arc;
 #[path = "maverick_rotary.rs"]
 pub(in super::super::super::super) mod rotary;
 
-const WIDTH: usize = 128;
+pub(super) const WIDTH: usize = 128;
 const Q_HEADS: usize = SIDE / WIDTH;
 const HEAD_NORMS: usize = (Q_HEADS + 1) * POSITIONS;
 type Gamma = Zeroizing<[u16; WIDTH]>;
@@ -211,7 +211,7 @@ fn unique<'a>(
     Ok(op)
 }
 
-struct HeadEdges<'a> {
+pub(super) struct HeadEdges<'a> {
     norms: [&'a ModelOperation; 2],
     rotary: [&'a ModelOperation; 2],
     value: &'a ModelOperation,
@@ -229,7 +229,7 @@ fn operation_indices(
     Ok([index(selected[0])?, index(selected[1])?])
 }
 
-fn bind_heads<'a>(
+pub(super) fn bind_heads<'a>(
     ops: &'a [ModelOperation],
     sources: [&RawTensor<'_>; 3],
 ) -> Result<HeadEdges<'a>, Error> {

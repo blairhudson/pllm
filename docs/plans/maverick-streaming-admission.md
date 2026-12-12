@@ -50,3 +50,51 @@ inventory as a physical bound.
   activation binding, integer no-wrap over actual inputs, wide reduction,
   post-attention normalization and MLP composition, and independent trained
   parity remain separate gates. The BF16 source has no protocol publisher.
+
+## From generated Q/K/V to one trained request
+
+Both `bf16_projection::tests::sealed_bf16_qkv_` tests passed in the
+eight-test native BF16 projection suite. The generated fixture seals its
+entire original inventory once. All three
+projections borrow its first-norm reader; matching pins from a second reader
+are insufficient. The existing 64×64 Protocol-2 capsule handles 64 Q, 32 K,
+and 32 V pairs in one ordered local attempt horizon. Each accepted tile is
+lifted only after a per-row, per-position no-wrap check, then summed wide and
+rounded once. All 4,096 BF16 words matched the independent integer oracle.
+Final-V reply corruption, receipt loss and cancellation each withheld all
+three projections and retired their charges.
+
+Keep the same sealed source owner and tile verifier for the trained path.
+The generated role binder expects Q/K head norms, 128-wide heads and no
+bias, so it cannot admit Qwen2.5. The next parity seam after the generated
+gate is a generated biased Q/K/V fixture with 64-wide heads and direct
+reshape-to-RoPE edges. Bind the original bias extents and the exact rounding
+order before admitting those edges. Check signed Q16 reductions and separately
+compare eager-BF16 bits; successful integral reduction does not guarantee
+parity with eager BF16. Then replace the fixture-sized input/reducer buffers
+with funded bounded traversal for Q/K/V at original widths. The trained
+prefill Q/K/V grids require 1,008 pairs; the seven layer projections together
+require 14,560.
+
+The complete layer also needs verified Q/K RoPE, cache append and causal
+attention, BF16 O projection and the first residual, then post-attention
+RMSNorm, gate/up, SiLU and product, down projection and the second residual.
+Reuse the source-bound tile traversal and signed reducer for the remaining
+linears. Existing first-norm and attention fixtures have narrower operand
+contracts; do not substitute unbound activation slices between stages.
+Check both prefill and one cached decode against independent numeric and KV
+oracles before attempting layer chaining, the tied head and private token
+selection.
+
+The local 128-attempt horizon is not a request transcript. A consuming
+request owner must bind the sealed schedule and request nonce to ordered
+phase/layer/operation/tile/slot receipts, operand and private feedback
+lineage, and tentative KV/token state. A receipt loss, replay, extra attempt
+or cancellation burns the request; release token and KV together after
+terminal acceptance. Price a finite horizon including decode and the head
+before the first issuance. The [batch candidate](maverick-window-batch-candidate.md#4-proposed-codes-security-horizon-and-conditional-budget)
+illustrates a conditional per-batch union bound; its FP8 candidate
+parameters and premises do not transfer to this BF16 geometry. Prove the
+bound for the actual codes and adaptive transcript, budgeting code and other
+failure events separately and covering repeated-mask-query privacy. The
+generated identity codes supply numerical and lifecycle evidence only.

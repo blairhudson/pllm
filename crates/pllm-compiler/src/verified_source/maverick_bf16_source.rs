@@ -161,6 +161,10 @@ impl<'r> Bf16Projection<'r> {
         self.bias
     }
 
+    pub(in super::super) fn tensor(&self) -> &RawTensor<'r> {
+        &self.tensor
+    }
+
     pub(in super::super) fn first_norm_prefill<'a>(
         &self,
         norm: &'a RawFirstNormActivation,
@@ -170,7 +174,7 @@ impl<'r> Bf16Projection<'r> {
         if !matches!(self.tensor.graph, RawGraph::Prefill) || self.bias {
             return Err(Error::Binding);
         }
-        if norm.shape() != shape || self.tensor.shape() != [shape[2], shape[2]] {
+        if norm.shape() != shape || self.tensor.shape()[1] != shape[2] {
             return Err(Error::Shape);
         }
         let words = norm.words_for_linear(&self.tensor)?;
