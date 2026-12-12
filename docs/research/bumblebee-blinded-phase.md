@@ -196,9 +196,8 @@ digits, unsupported scale and a failed analytic margin; the canonical
 near-half disagreement remains a separate control. Nothing here
 inspects private weights or changes admitted behavior. Applying the
 bound to other blocks would require proving their actual plane and
-encryption premises without exposing rows. This is a source theorem
-and generated arithmetic check; linked-source verification and
-native observations are still open. It does not imply total parity,
+encryption premises without exposing rows. The linked generated result
+below validates the two tested blocks. It does not imply total parity,
 composed QK fit, security or admission.
 
 ## Resource estimates
@@ -227,16 +226,16 @@ and 1,919,360 B builder allocation per slot. The proposal fits the
 64K-wire/eight-word shape limits. The corresponding builder quote at
 the wire ceiling is 26,387,456 B. Stream one circuit slot at a time;
 four pads and both openings alone account for 393,216 B per packed
-product across roles, before copies. No private setup codec, framing,
-translation or HE polynomial scratch accounting, serialization overlap,
-allocator/worker measurements, or runtime timings exist for this path.
+product across roles, before copies. The isolated parity run below does
+not measure private setup, framing, translation, HE polynomial scratch,
+or serialization and worker overlap in the composed path.
 The 38,563,680 B baseline all-frame BFV quote includes common traffic
 and is not a reply-only number to subtract wholesale. Reprice the
 4,598,597,448 B pinned score launch floor with measured phase/carry
 overlap, retained keys and pack buffers, context, monitoring and deadline
 before any admission decision.
 
-## Isolated generated packed SEAL parity gate (unrun)
+## Isolated generated packed SEAL parity gate
 
 [`bumblebee_packed_parity.py`][gate] defines one width-896, 256-lane
 block for each of `symmetric_q` and `public_qp_to_q`, with fresh keys
@@ -365,9 +364,32 @@ and report publication. The gate checks a 540 s work deadline with
 30 s reserved for monitored retirement; cooperative checks and sampled
 RSS do not replace the external deadline or supervise unowned work.
 The report separates local query frame bytes, zero peer traffic and
-composed traffic estimates (including 54,837,760 B estimated online
-payload plus dealer/setup). No linked parity, build origin, measured
-resources or terminal timing has been established by the CPU runs.
+composed traffic estimates (54,837,760 B estimated online payload,
+excluding dealer/setup).
+
+### Linked generated result (2026-12-12)
+
+The isolated arm64 run used PLLM `ef314dbf` and the static SEAL 4.3.3 /
+TenSEAL builds pinned above. Pytest reported **1 passed, 0 skipped** in
+4.74 s. All 256 lanes in each mode matched the signed-dot and linked
+SEAL results, including reconstruction from blinded phases and masked
+clear carry. Each mode executed 1,279 automorphisms.
+
+| Local measurement | Result |
+| --- | ---: |
+| Symmetric at Q | 1.655 s |
+| Public at QP, then drop to Q | 1.578 s |
+| Total test work | 4.155 s |
+| Peak sampled aggregate RSS | 128,139,264 B (122.2 MiB) |
+| Swap-used / swapout growth | 0 B / 0 B |
+| Peer network traffic | 0 B |
+
+The separate near-half control matched SEAL's `288253494`; ideal
+rounding gave `288253495`, as expected outside the honest-block envelope.
+The supervisor reported clean process retirement and empty temporary
+scratch. This run establishes local generated parity. Protected
+cross-process carry, trained-input admission, and end-to-end Qwen
+parity remain unverified.
 
 [cmake]: https://github.com/OpenMined/TenSEAL/blob/v0.3.17/cmake/seal.cmake
 [bazel]: https://github.com/OpenMined/TenSEAL/blob/v0.3.17/tenseal/deps.bzl
