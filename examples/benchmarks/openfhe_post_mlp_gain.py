@@ -317,13 +317,13 @@ def _packed_mlp_replay(source, rms, silu, tables, active_rows):
     return arithmetic.add(arithmetic.encode(source), arithmetic.encode(delta)), gate * control.GATE_RANGE
 
 
-def _mixed_terminal_report(actual, expected, active_rows):
+def _mixed_terminal_report(actual, expected, active_rows, *, encrypted=False):
     if actual.shape != (2, control.SLOTS) or expected.shape != actual.shape:
         raise ValueError("invalid mixed generated terminal shape")
     if not np.isfinite(actual).all() or not np.isfinite(expected).all():
         raise ValueError("nonfinite mixed generated terminal")
     actual, expected = (value.reshape(2, control.WIDTH, control.STRIDE) for value in (actual, expected))
-    if np.any(actual[..., active_rows:]) or np.any(expected[..., active_rows:]):
+    if (not encrypted and np.any(actual[..., active_rows:])) or np.any(expected[..., active_rows:]):
         raise ValueError("nonzero mixed generated terminal padding")
     error = np.abs(actual - expected)
     reference_norm = np.linalg.norm(expected[0, :, :active_rows], axis=0)
@@ -352,15 +352,15 @@ def _check_mixed_energy(energies, bounds, oracle):
             raise ValueError("mixed generated energy outside outward bounds")
 
 
-def mixed_comparison():
-    """Build and replay the generated 4/1/1 case; report CPU evidence only."""
+def _mixed_fixture():
+    """Build the pinned 4/1/1 operands, plan, and independent terminal oracle."""
     gamma, weights = control._generated_gamma(), control._generated_weights()
     coeff, _ = control.chebyshev_seed(control.REPEATED_CONTROL)
-    suffix, _ = control._mlp_suffix(weights)
+    suffix, suffix_schedule = control._mlp_suffix(weights)
     _pin(suffix, SUFFIX_SHA256, "SiLU/MLP suffix")
     silu, offset = _records(suffix, 0, 26)
     tables = np.frombuffer(suffix, dtype="<f8", offset=offset).reshape(3, control.WIDTH, control.WIDTH)
-    inputs, parts, phases, phase_energies = [], [], [], []
+    inputs, parts, phases, phase_energies, terminals = [], [], [], [], []
     for (prefix, active_rows), rows in zip(MIXED_PHASES, _mixed_rows(), strict=True):
         bounds = control._row_preflight(rows, active_rows=active_rows)
         if np.any(np.abs(rows) > 1 / 16):
@@ -368,6 +368,7 @@ def mixed_comparison():
         source = control._pack(rows)
         inputs.append(source)
         expected, oracle_energy = control._oracle(rows, gamma, weights, active_rows=active_rows)
+        terminals.append(expected)
         plan, _, _ = control.replacement_plan(
             lambda a, t, _: control.blocked_chebyshev(a, t, coeff),
             control.REPEATED_CONTROL, 0, control.ENTRY_TOWERS, gamma, active_rows,
@@ -402,13 +403,15 @@ def mixed_comparison():
     (near_dense, near_sparse, offset_dense, offset_sparse), (decode_sparse,), (decode_dense,) = phase_energies
     if not near_dense == near_sparse == decode_sparse == decode_dense or offset_dense != offset_sparse:
         raise ValueError("mixed generated paired energies differ")
-    _pin(np.asarray(inputs, dtype="<f8").tobytes(), MIXED_FIXTURE_SHA256, "mixed fixture")
-    _pin(b"".join(parts) + suffix, MIXED_PLAN_SHA256, "mixed full plan")
+    data = np.asarray(inputs, dtype="<f8").tobytes()
+    plan = b"".join(parts) + suffix
+    _pin(data, MIXED_FIXTURE_SHA256, "mixed fixture")
+    _pin(plan, MIXED_PLAN_SHA256, "mixed full plan")
     held_pair = control.RMS_TOWERS + control.TERMINAL_TOWERS
     held = held_pair * (len(phases) - 1)
     peak = max(phase["rms_schedule"]["live_towers"] for phase in phases) + held
     cap = control.LIVE_CAP + held_pair
-    return {
+    report = {
         "scope": "generated 4/1/1 CPU clear replay at 42 bits; no CKKS noise or native admission",
         "fixture_sha256": MIXED_FIXTURE_SHA256, "full_plan_sha256": MIXED_PLAN_SHA256,
         "silu_mlp_suffix_sha256": SUFFIX_SHA256,
@@ -421,6 +424,12 @@ def mixed_comparison():
         "checked_terminal_slots": sum(phase["checked_terminal_slots"] for phase in phases),
         "phases": phases,
     }
+    return data, plan, np.asarray(terminals), suffix_schedule, report
+
+
+def mixed_comparison():
+    """Replay the generated 4/1/1 case; report CPU evidence only."""
+    return _mixed_fixture()[-1]
 
 
 def _terminal_report(output, expected):
@@ -441,20 +450,26 @@ def _terminal_report(output, expected):
     }
 
 
-def _resource_quote(data, plan, schedule, expected):
+def _resource_quote(data, plan, schedule, expected, *, private_reply=False):
     # Charge the original plan buffers plus the native snapshot and C++17 parser copy.
-    quote = control.resource_quote(data, plan, schedule, plan_copies=4)
+    quote = control.resource_quote(data, plan, schedule, plan_copies=4, private_reply=private_reply)
     tower_bytes = 2 * 131072 * 8
+    phases = len(MIXED_PHASES) if private_reply else 2
+    commit_bytes = len(b"PLLMCKKSREPLY1\0") + 8 + 32 if private_reply else 0
     return {
         **quote,
         "fixture_bytes": len(data),
         "plan_bytes": len(plan),
         "decoded_terminal_bytes": expected.nbytes,
-        "ciphertext_upload_bytes": 4 * (8 + control.ENTRY_TOWERS * tower_bytes),
-        "ciphertext_download_bytes": 2 * (16 + (control.RMS_TOWERS + control.TERMINAL_TOWERS) * tower_bytes),
+        "ciphertext_upload_bytes": 2 * phases * (8 + control.ENTRY_TOWERS * tower_bytes),
+        "ciphertext_download_bytes": phases * (16 + (control.RMS_TOWERS + control.TERMINAL_TOWERS) * tower_bytes),
         # Admission marker, arm, two hexadecimal pins, challenge; then epoch and confirmation.
         "admission_upload_bytes": 1 + 2 * 64 + 32 + 32,
         "admission_download_bytes": (1 + 1 + 2 * 64 + 32) + (1 + 64),
+        **({
+            "reply_commit_bytes": commit_bytes,
+            "evaluation_key_wire_bytes": quote["key_spool_bytes"] + quote["key_spool_records"] * (8 + 32 + 32),
+        } if private_reply else {}),
     }
 
 
@@ -564,24 +579,51 @@ def _higher_gain_comparison(data, legacy, expected, schedule, *, gains):
     }
 
 
+def _mixed_live_fixture():
+    data, plan, expected, silu, clear = _mixed_fixture()
+    rms = [phase["rms_schedule"] for phase in clear["phases"]]
+    schedule = {
+        "phases": [{"prefix_length": prefix, "active_rows": rows} for prefix, rows in MIXED_PHASES],
+        "rms": rms,
+        "silu": silu,
+        "rms_with_original_retained_skip": [{"live_towers": phase["original_retained_skip_live_towers"]}
+                                           for phase in rms],
+    }
+    return data, plan, expected, schedule, clear
+
+
+def _mixed_live_report(output, expected):
+    actual = np.frombuffer(output, dtype="<f8").reshape(expected.shape)
+    phases = [
+        _mixed_terminal_report(value, oracle, rows, encrypted=True)
+        for value, oracle, (_, rows) in zip(actual, expected, MIXED_PHASES, strict=True)
+    ]
+    return {"checked_terminal_slots": sum(phase["checked_terminal_slots"] for phase in phases),
+            "numeric_pass": True, "terminal_phases": phases}
+
+
 def live(probe, arm):
     if arm not in COMPOSED_GAIN_ARMS:
         raise ValueError("invalid generated composed gain arm")
-    data, legacy, expected, schedule = control.fixture()
-    if arm == "pre64":
-        plans, clear = _higher_gain_comparison(data, legacy, expected, schedule, gains=(64,))
-        selected = clear["arms"][64]
-        plan = plans[64]
+    private_reply = arm == "mixed-pre"
+    if private_reply:
+        data, plan, expected, schedule, selected = _mixed_live_fixture()
     else:
-        plans, clear = _comparison(data, legacy, expected, schedule)
-        selected = clear["arms"][arm]
-        plan = plans[arm]
-    del plans, legacy
-    schedule["rms"] = selected["rms_schedules"]
-    schedule["rms_with_original_retained_skip"] = [
-        {"live_towers": phase["original_retained_skip_live_towers"]} for phase in schedule["rms"]
-    ]
-    quote = _resource_quote(data, plan, schedule, expected)
+        data, legacy, expected, schedule = control.fixture()
+        if arm == "pre64":
+            plans, clear = _higher_gain_comparison(data, legacy, expected, schedule, gains=(64,))
+            selected = clear["arms"][64]
+            plan = plans[64]
+        else:
+            plans, clear = _comparison(data, legacy, expected, schedule)
+            selected = clear["arms"][arm]
+            plan = plans[arm]
+        del plans, legacy
+        schedule["rms"] = selected["rms_schedules"]
+        schedule["rms_with_original_retained_skip"] = [
+            {"live_towers": phase["original_retained_skip_live_towers"]} for phase in schedule["rms"]
+        ]
+    quote = _resource_quote(data, plan, schedule, expected, private_reply=private_reply)
 
     def measure(resources):
         scratch_fd = os.open(os.environ.get("TMPDIR", "/tmp"), os.O_RDONLY | os.O_DIRECTORY)
@@ -597,19 +639,20 @@ def live(probe, arm):
         finally:
             os.close(scratch_fd)
         return {
-            "scope": "encrypted generated composed RMS and MLP; mixed-token domain uncertified",
+            "scope": ("encrypted generated 4/1/1 RMS and MLP tail; no KV or attention continuity"
+                      if private_reply else "encrypted generated composed RMS and MLP; mixed-token domain uncertified"),
             "arm": arm,
-            "fixture_sha256": FIXTURE_SHA256,
+            "fixture_sha256": MIXED_FIXTURE_SHA256 if private_reply else FIXTURE_SHA256,
             "clear_comparison": selected,
             "schedule": schedule,
             "rms_target": control.RELATIVE_TARGET,
             "mlp_target": control.CONTEXT_CKKS_ATOL,
             "elapsed_seconds": perf_counter() - started,
-            **_terminal_report(output, expected),
+            **(_mixed_live_report(output, expected) if private_reply else _terminal_report(output, expected)),
         }
 
-    # A finite numerical failure is a measurement. Failed role, resource, or
-    # retirement gates still prevent publication.
+    # Legacy gain comparisons retain finite numerical failures as measurements.
+    # The mixed arm requires its six-tile oracle to pass before publication.
     return control.supervise_ckks_control(measure, quote, stage_report=control._encode_report)
 
 

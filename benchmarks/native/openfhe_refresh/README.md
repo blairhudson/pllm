@@ -46,6 +46,47 @@ and `OMP_NUM_THREADS=4`, `OMP_DYNAMIC=FALSE`, and `OMP_WAIT_POLICY=PASSIVE`.
 The evaluator prints its OpenFHE thread limit to stderr. The checkpoint,
 oracle, and resource policy are independent of this setting.
 
+### Generated 4/1/1 private reply control (native validation pending)
+
+`examples.benchmarks.openfhe_post_mlp_gain --arm mixed-pre` is a separate
+42-bit, 16× generated tail arm. It binds a distinct fixture and three-phase
+plan to a fresh admission and one key epoch. The `(prefix, active rows)`
+schedule is `(4, 4), (5, 1), (6, 1)`. The prefix labels describe the fixture;
+this tail has no KV state or attention continuity.
+
+The evaluator writes each 10/2-tower pair to an unlinked scratch file and
+releases both ciphertexts before the next phase. It checks request EOF,
+retires keys, verifies the spool, streams the records, checks spool close,
+and then sends one count/root commit. The client sends its entire request
+before reading replies. It verifies all six records, commit, and EOF before
+decrypting. The inherited local pipe provides peer custody; the transcript
+digest binds records and detects corruption.
+
+With a fresh probe built from the reviewed mixed commit in an authorized
+native slot using the serial recipe below, run the offline native faults
+from scratch and the local role check with the same pinned probe:
+
+```sh
+(cd "$run" && "$probe" private-reply-check-v1)
+TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
+  OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
+  /usr/bin/timeout 300 "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_mlp_gain \
+  --openfhe-probe "$probe" --arm mixed-pre
+TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
+  OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
+  PLLM_OPENFHE_COMPOSED_GAIN_PROBE="$probe" "$PYTHON_BIN" -m pytest -q \
+  tests/test_openfhe_post_mlp_gain.py -k 'native and reencrypted_skip and mixed'
+```
+
+Record three terminal-pair retirements, key retirement before commit, role
+exits, phase times, sampled aggregate RSS, available memory, pressure and
+swap growth through final publication. The 24,576-slot oracle checks active
+RMS rows, inactive RMS/MLP padding, and maximum MLP error. The modeled
+evaluator peak is 193 live towers in each phase with no carried reply
+ciphertexts. Prior and final reply spool sizes are 48 MiB + 32 B and
+72 MiB + 48 B, alongside six 296 MiB key records. These sizes and the
+5,362,394,020-byte memory quote are estimates, not RSS measurements.
+
 ### Generated 42-bit post-RMSNorm and MLP control (native run pending)
 
 Review the frozen commit and tree below the dispatch before taking the native

@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fcntl.h>
+#include <sstream>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace pllm::openfhe {
@@ -157,6 +159,11 @@ uint64_t record_size(const Shape& shape) {
 
 class RecordHash {
 public:
+    explicit RecordHash(const char* domain) {
+        check(blake2b_init(&state_, RecordDigest{}.size()) == 0, "record digest init failed");
+        update(domain, std::char_traits<char>::length(domain) + 1);
+    }
+
     RecordHash(uint32_t id, const std::string& epoch, const Shape& shape) {
         check(epoch.size() == 32 && epoch.find_first_not_of("0123456789abcdef") == std::string::npos,
               "invalid evaluation key epoch");
@@ -282,6 +289,32 @@ private:
     uint64_t remaining_;
 };
 
+class ReplyFileBuffer : public std::streambuf {
+public:
+    explicit ReplyFileBuffer(std::FILE* file) : file_(file) {}
+
+private:
+    std::streamsize xsputn(const char* bytes, std::streamsize count) override {
+        return std::fwrite(bytes, 1, count, file_);
+    }
+    std::streamsize xsgetn(char* bytes, std::streamsize count) override {
+        return std::fread(bytes, 1, count, file_);
+    }
+    std::FILE* file_;
+};
+
+void copy_reply(std::istream& in, std::ostream* out, uint64_t remaining) {
+    std::array<char, 4096> block;
+    while (remaining) {
+        const auto count = std::min<uint64_t>(remaining, block.size());
+        check(static_cast<bool>(in.read(block.data(), count)), "short private reply frame");
+        check(!out || static_cast<bool>(out->write(block.data(), count)), "private reply pipe write failed");
+        remaining -= count;
+    }
+}
+
+constexpr char reply_commit_marker[] = "PLLMCKKSREPLY1";
+
 }  // namespace
 
 RecordDigest read_bound_ciphertext_frame(
@@ -306,6 +339,10 @@ RecordDigest write_bound_ciphertext_frame(
     encode(frame);
     check(frame.good() && wire.good() && buffer.written() == size, "ciphertext frame length differs");
     return hash.finish();
+}
+
+void require_residual_replay(const RecordDigest& input, const RecordDigest& replay) {
+    check(input == replay, "post-MLP replay ciphertext differs from its phase RMS input");
 }
 
 void KeySpool::write(std::ostream& out, const Key& key, uint32_t id, const std::string& epoch) {
@@ -414,6 +451,308 @@ KeySpool::Key KeySpool::load(uint32_t id) {
 void KeySpool::close() {
     if (file_) {
         check(std::fclose(file_.release()) == 0, "evaluation key spool close failed");
+    }
+}
+
+ReplyTranscript::ReplyTranscript(std::string request, std::string epoch, std::array<Basis, 2> bases)
+    : epoch_(std::move(epoch)), bases_(std::move(bases)) {
+    RecordHash hash("pllm/openfhe/private-reply/request/v1");
+    hash.update(request.data(), request.size());
+    hash.update(epoch_.data(), epoch_.size());
+    root_ = hash.finish();
+}
+
+uint64_t ReplyTranscript::frame_bytes(uint32_t index) const {
+    const auto& basis = *bases_[index % bases_.size()];
+    return 8 + uint64_t{16} * basis.GetRingDimension() * basis.GetParams().size();
+}
+
+uint64_t ReplyTranscript::bytes() const {
+    return phases * (frame_bytes(0) + frame_bytes(1));
+}
+
+void ReplyTranscript::advance(uint32_t index, const RecordDigest& input, const RecordDigest& output) {
+    RecordHash hash("pllm/openfhe/private-reply/record/v1");
+    hash.update(root_.data(), root_.size());
+    for (const auto value : {uint64_t{index / 2}, uint64_t{index % 2}, frame_bytes(index)}) {
+        const auto word = little_endian(value);
+        hash.update(word.data(), word.size());
+    }
+    hash.update(input.data(), input.size());
+    hash.update(output.data(), output.size());
+    root_ = hash.finish();
+    ++next_;
+}
+
+void ReplyTranscript::write(std::ostream& wire, uint32_t index, const RecordDigest& input,
+                            const std::function<void(std::ostream&)>& encode) {
+    check(index == next_ && index < count, "wrong private reply frame order");
+    const auto output = write_bound_ciphertext_frame(wire, index, epoch_, *bases_[index % 2], encode);
+    advance(index, input, output);
+}
+
+void ReplyTranscript::read(std::istream& wire, uint32_t index, const RecordDigest& input,
+                           const std::function<void(std::istream&)>& consume) {
+    check(index == next_ && index < count, "wrong private reply frame order");
+    const auto output = read_bound_ciphertext_frame(wire, index, epoch_, *bases_[index % 2], consume);
+    advance(index, input, output);
+}
+
+void ReplyTranscript::write_commit(std::ostream& wire) const {
+    const auto word = little_endian(count);
+    check(next_ == count && static_cast<bool>(wire.write(reply_commit_marker, sizeof(reply_commit_marker))
+              .write(reinterpret_cast<const char*>(word.data()), word.size())
+              .write(reinterpret_cast<const char*>(root_.data()), root_.size()).flush()),
+          "could not commit private reply");
+}
+
+void ReplyTranscript::read_commit(std::istream& wire) const {
+    std::array<char, sizeof(reply_commit_marker)> marker;
+    Word count_word;
+    RecordDigest root;
+    check(next_ == count && static_cast<bool>(wire.read(marker.data(), marker.size())
+              .read(reinterpret_cast<char*>(count_word.data()), count_word.size())
+              .read(reinterpret_cast<char*>(root.data()), root.size())) &&
+              std::equal(marker.begin(), marker.end(), reply_commit_marker) &&
+              count_word == little_endian(count) && root == root_,
+          "private reply commit mismatch");
+    require_end_of_key_stream(wire);
+}
+
+ReplySpool::ReplySpool(ReplyTranscript transcript) : initial_(transcript), appended_(std::move(transcript)) {
+    // Generated evaluator already selected and pinned its scratch directory.
+    char path[] = "./pllm-openfhe-replies.XXXXXX";
+#ifdef __linux__
+    const int fd = mkostemp(path, O_CLOEXEC);
+#else
+    // The isolated evaluator never spawns or execs another process.
+    const int fd = mkstemp(path);
+#endif
+    check(fd >= 0, "cannot create private reply spool");
+    if (unlink(path) != 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) == -1
+#ifdef __APPLE__
+        || fcntl(fd, F_NOCACHE, 1) == -1
+#endif
+    ) {
+        ::close(fd);
+        throw std::runtime_error("cannot secure private reply spool");
+    }
+    file_.reset(fdopen(fd, "w+b"));
+    if (!file_) {
+        ::close(fd);
+        throw std::runtime_error("cannot open private reply spool");
+    }
+}
+
+void ReplySpool::append(uint32_t index, const RecordDigest& input, const std::function<void(std::ostream&)>& encode) {
+    check(file_ && index == count_ && index < ReplyTranscript::count &&
+              ftello(file_.get()) == static_cast<off_t>(written_),
+          "wrong private reply spool append position");
+    ReplyFileBuffer buffer(file_.get());
+    std::ostream record(&buffer);
+    appended_.write(record, index, input, encode);
+    const auto bytes = appended_.frame_bytes(index);
+    check(std::fflush(file_.get()) == 0 && ftello(file_.get()) == static_cast<off_t>(written_ + bytes),
+          "private reply spool append failed");
+#ifdef __linux__
+    const int fd = fileno(file_.get());
+    check(fdatasync(fd) == 0 && posix_fadvise(fd, written_, bytes, POSIX_FADV_DONTNEED) == 0,
+          "private reply spool cache release failed");
+#endif
+    inputs_[index] = input;
+    ++count_;
+    written_ += bytes;
+}
+
+void ReplySpool::replay(std::ostream* wire) {
+    check(fseeko(file_.get(), 0, SEEK_SET) == 0, "cannot seek private reply spool");
+    ReplyFileBuffer buffer(file_.get());
+    std::istream record(&buffer);
+    auto verified = initial_;
+    uint64_t offset = 0;
+    for (uint32_t index = 0; index < count_; ++index) {
+        const auto size = verified.frame_bytes(index);
+        verified.read(record, index, inputs_[index], [&](std::istream& frame) { copy_reply(frame, wire, size); });
+        offset += size;
+        check(ftello(file_.get()) == static_cast<off_t>(offset), "private reply spool offset mismatch");
+    }
+    check(offset == written_ && std::fgetc(file_.get()) == EOF && std::feof(file_.get()) &&
+              !std::ferror(file_.get()) && verified.root() == appended_.root(),
+          "private reply spool verification failed");
+}
+
+void ReplySpool::finish(std::istream& request, std::ostream& wire, const std::function<void()>& retire_keys) {
+    require_end_of_key_stream(request);
+    check(file_ && count_ == ReplyTranscript::count && written_ == appended_.bytes(),
+          "incomplete private reply spool");
+    retire_keys();
+    replay(nullptr);
+    replay(&wire);
+    check(static_cast<bool>(wire.flush()), "private reply pipe flush failed");
+    check(std::fclose(file_.release()) == 0, "private reply spool close failed");
+    appended_.write_commit(wire);
+}
+
+void check_reply_spool(const std::array<ReplyTranscript::Basis, 2>& bases) {
+    const auto refuses = [](const auto& run, const char* expected) {
+        try {
+            run();
+        } catch (const std::runtime_error& error) {
+            check(std::string(error.what()) == expected, "wrong private reply runtime refusal");
+            return;
+        } catch (const std::invalid_argument& error) {
+            check(std::string(error.what()) == expected, "wrong private reply input refusal");
+            return;
+        }
+        throw std::logic_error("private reply fault was accepted");
+    };
+    const ReplyTranscript initial("offline request", std::string(32, 'a'), bases);
+    const auto input = [](uint32_t phase) {
+        RecordDigest digest{};
+        digest.front() = phase;
+        return digest;
+    };
+    const auto append = [&](ReplySpool& spool, uint32_t index) {
+        const std::string bytes(initial.frame_bytes(index), static_cast<char>('a' + index));
+        spool.append(index, input(index / 2), [&](std::ostream& out) { out.write(bytes.data(), bytes.size()); });
+    };
+    const auto fill = [&](ReplySpool& spool) {
+        for (uint32_t i = 0; i < ReplyTranscript::count; ++i) {
+            append(spool, i);
+        }
+    };
+    const auto retire = [] {};
+
+    std::ostringstream valid;
+    {
+        ReplySpool spool(initial);
+        const int fd = fileno(spool.file_.get());
+        const int flags = fcntl(fd, F_GETFD);
+        struct stat status{};
+        check(flags >= 0 && (flags & FD_CLOEXEC) && fstat(fd, &status) == 0 &&
+                  status.st_nlink == 0 && (status.st_mode & 0777) == 0600,
+              "private reply spool has unsafe ownership");
+        refuses([&] { append(spool, 2); }, "wrong private reply spool append position");
+        fill(spool);
+        std::istringstream trailing("trailing request");
+        refuses([&] { spool.finish(trailing, valid, retire); },
+                "evaluation key record did not end at the expected length");
+        check(valid.str().empty(), "private reply emitted before request EOF");
+        std::istringstream request;
+        refuses([&] { spool.finish(request, valid, [] { throw std::runtime_error("key retirement failed"); }); },
+                "key retirement failed");
+        check(valid.str().empty(), "private reply emitted before key retirement");
+        // A fresh test stream supplies EOF again; the production owner exits
+        // on the first failure and never retries a spool.
+        std::istringstream finished;
+        spool.finish(finished, valid, retire);
+        check(!spool.file_, "committed spool remained open");
+    }
+    const auto verify = [&](const std::string& bytes, const ReplyTranscript& transcript, bool wrong_input = false) {
+        std::istringstream wire(bytes);
+        auto received = transcript;
+        for (uint32_t i = 0; i < ReplyTranscript::count; ++i) {
+            received.read(wire, i, input(i / 2 + (wrong_input ? 1 : 0)),
+                          [&](std::istream& frame) { copy_reply(frame, nullptr, received.frame_bytes(i)); });
+        }
+        received.read_commit(wire);
+    };
+    const auto bytes = valid.str();
+    const auto payload = bytes.substr(0, initial.bytes());
+    const auto commit = bytes.substr(initial.bytes());
+    const auto residual = [&](const std::string& raw, uint32_t phase) {
+        std::istringstream request(raw);
+        return read_bound_ciphertext_frame(request, phase, std::string(32, 'a'), *bases[0],
+            [&](std::istream& frame) { copy_reply(frame, nullptr, initial.frame_bytes(0)); });
+    };
+    const auto original = payload.substr(0, initial.frame_bytes(0));
+    auto substituted = original;
+    substituted.back() ^= 1;
+    require_residual_replay(residual(original, 0), residual(original, 0));
+    refuses([&] { require_residual_replay(residual(original, 0), residual(substituted, 0)); },
+            "post-MLP replay ciphertext differs from its phase RMS input");
+    refuses([&] { require_residual_replay(residual(original, 0), residual(original, 1)); },
+            "post-MLP replay ciphertext differs from its phase RMS input");
+    refuses([&] { residual(original.substr(0, original.size() - 1), 0); }, "short private reply frame");
+    verify(bytes, initial);
+    refuses([&] { verify(bytes.substr(0, 17), initial); }, "short private reply frame");
+    refuses([&] { verify(payload, initial); }, "private reply commit mismatch");
+    refuses([&] { verify(payload + commit + commit, initial); },
+            "evaluation key record did not end at the expected length");
+    refuses([&] { verify(commit + payload, initial); }, "private reply commit mismatch");
+    refuses([&] { verify(bytes, initial, true); }, "private reply commit mismatch");
+    const auto pair = initial.frame_bytes(0) + initial.frame_bytes(1);
+    refuses([&] { verify(bytes.substr(pair, pair) + bytes.substr(0, pair) + bytes.substr(2 * pair), initial); },
+            "private reply commit mismatch");
+    refuses([&] { verify(bytes, ReplyTranscript("other request", std::string(32, 'b'), bases)); },
+            "private reply commit mismatch");
+
+    for (const bool truncate : {false, true}) {
+        ReplySpool spool(initial);
+        fill(spool);
+        const int fd = fileno(spool.file_.get());
+        const char changed = 'z';
+        check(truncate ? ftruncate(fd, initial.bytes() - 1) == 0 : pwrite(fd, &changed, 1, 0) == 1,
+              "could not set spool verification fault");
+        std::istringstream request;
+        std::ostringstream wire;
+        refuses([&] { spool.finish(request, wire, retire); },
+                truncate ? "short private reply frame" : "private reply spool verification failed");
+        check(wire.str().empty(), "damaged private spool published bytes");
+    }
+    {
+        ReplySpool spool(initial);
+        // Replace the backing with a read-only descriptor to exercise the
+        // failed-write path without filling a real disk.
+        spool.file_.reset(freopen("/dev/null", "rb", spool.file_.release()));
+        check(static_cast<bool>(spool.file_), "could not set spool write fault");
+        refuses([&] { append(spool, 0); }, "ciphertext frame length differs");
+        check(spool.written_bytes() == 0, "failed private spool write advanced");
+    }
+    {
+        ReplySpool spool(initial);
+        fill(spool);
+        class CloseFault : public std::stringbuf {
+        public:
+            explicit CloseFault(int fd) : fd_(fd) {}
+        private:
+            int sync() override { return ::close(fd_); }
+            int fd_;
+        } fault(fileno(spool.file_.get()));
+        std::ostream wire(&fault);
+        std::istringstream request;
+        refuses([&] { spool.finish(request, wire, retire); }, "private reply spool close failed");
+        check(fault.str() == payload, "private reply committed after close failure");
+    }
+    {
+        ReplySpool spool(initial);
+        fill(spool);
+        class DisconnectedReply : public std::streambuf {
+            std::streamsize xsputn(const char*, std::streamsize) override { return 0; }
+        } fault;
+        std::ostream wire(&fault);
+        std::istringstream request;
+        refuses([&] { spool.finish(request, wire, retire); }, "private reply pipe write failed");
+    }
+    {
+        ReplySpool spool(initial);
+        append(spool, 0);
+        std::istringstream request;
+        std::ostringstream wire;
+        refuses([&] { spool.finish(request, wire, retire); }, "incomplete private reply spool");
+        check(wire.str().empty(), "incomplete private reply published bytes");
+    }
+    {
+        ReplySpool spool(initial);
+        fill(spool);
+        class BrokenRequest : public std::streambuf {
+            int_type underflow() override { throw std::ios_base::failure("request pipe read failed"); }
+        } fault;
+        std::istream request(&fault);
+        std::ostringstream wire;
+        refuses([&] { spool.finish(request, wire, retire); },
+                "evaluation key record did not end at the expected length");
+        check(wire.str().empty(), "disconnected request published private reply");
     }
 }
 

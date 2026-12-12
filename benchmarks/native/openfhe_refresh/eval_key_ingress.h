@@ -81,5 +81,53 @@ RecordDigest read_bound_ciphertext_frame(
 RecordDigest write_bound_ciphertext_frame(
     std::ostream& wire, uint32_t phase, const std::string& epoch,
     const lbcrypto::DCRTPoly::Params& basis, const std::function<void(std::ostream&)>& encode);
+void require_residual_replay(const RecordDigest& input, const RecordDigest& replay);
+
+// Generated post-MLP replies only. Frame order is (RMS, residual) per
+// phase. The root binds the fresh admission and each input/output record.
+class ReplyTranscript {
+public:
+    static constexpr uint32_t phases = 3;
+    static constexpr uint32_t count = 2 * phases;
+    using Basis = std::shared_ptr<lbcrypto::DCRTPoly::Params>;
+    ReplyTranscript(std::string request, std::string epoch, std::array<Basis, 2> bases);
+    uint64_t frame_bytes(uint32_t index) const;
+    uint64_t bytes() const;
+    void write(std::ostream& wire, uint32_t index, const RecordDigest& input,
+               const std::function<void(std::ostream&)>& encode);
+    void read(std::istream& wire, uint32_t index, const RecordDigest& input,
+              const std::function<void(std::istream&)>& consume);
+    void write_commit(std::ostream& wire) const;
+    void read_commit(std::istream& wire) const;
+    const RecordDigest& root() const { return root_; }
+
+private:
+    void advance(uint32_t index, const RecordDigest& input, const RecordDigest& output);
+    std::string epoch_;
+    std::array<Basis, 2> bases_;
+    RecordDigest root_;
+    uint32_t next_ = 0;
+};
+
+class ReplySpool {
+public:
+    explicit ReplySpool(ReplyTranscript transcript);
+    void append(uint32_t index, const RecordDigest& input, const std::function<void(std::ostream&)>& encode);
+    // Check exact request EOF and retire keys before writing any reply.
+    void finish(std::istream& request, std::ostream& wire, const std::function<void()>& retire_keys);
+    uint64_t written_bytes() const { return written_; }
+
+private:
+    friend void check_reply_spool(const std::array<ReplyTranscript::Basis, 2>& bases);
+    void replay(std::ostream* wire);
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file_{nullptr, &std::fclose};
+    ReplyTranscript initial_;
+    ReplyTranscript appended_;
+    std::array<RecordDigest, ReplyTranscript::count> inputs_;
+    uint32_t count_ = 0;
+    uint64_t written_ = 0;
+};
+
+void check_reply_spool(const std::array<ReplyTranscript::Basis, 2>& bases);
 
 }  // namespace pllm::openfhe

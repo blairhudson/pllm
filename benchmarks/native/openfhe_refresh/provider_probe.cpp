@@ -1384,7 +1384,7 @@ struct GeneratedEpoch {
                 error(" evaluator did not confirm the key epoch binding").c_str());
     }
 
-    std::string bind_evaluator(std::string admission) const {
+    std::string bind_evaluator(std::string admission, std::string* request_binding = nullptr) const {
         const auto offset = admission.size();
         admission.resize(offset + challenge_bytes);
         {
@@ -1400,8 +1400,12 @@ struct GeneratedEpoch {
         require(pllm::openfhe::read_pipe_exact(STDIN_FILENO, tag.data(), tag.size()),
                 (std::string("invalid ") + label + " key epoch").c_str());
         check_tag(tag);
-        require(static_cast<bool>((std::cout.put(bound) << confirmation(admission, tag)).flush()),
+        const auto confirmed = confirmation(admission, tag);
+        require(static_cast<bool>((std::cout.put(bound) << confirmed).flush()),
                 error(" could not confirm key epoch binding").c_str());
+        if (request_binding) {
+            *request_binding = confirmed;
+        }
         return tag;
     }
 };
@@ -1409,7 +1413,12 @@ struct GeneratedEpoch {
 constexpr GeneratedEpoch rms_epoch{125, 124, rms_selector_bytes, "pllm-openfhe-generated-rms-epoch-v1:",
                                     "generated RMS"};
 constexpr GeneratedEpoch composed_gain_epoch{123, 122, 1, "pllm-openfhe-composed-gain-epoch-v1:",
-                                              "generated composed gain"};
+                                               "generated composed gain"};
+constexpr GeneratedEpoch private_reply_epoch{121, 120, 1, "pllm-openfhe-private-reply-epoch-v1:",
+                                             "generated mixed composed gain"};
+constexpr std::array<std::pair<uint32_t, uint32_t>, pllm::openfhe::ReplyTranscript::phases> mixed_schedule{{
+    {4, 4}, {5, 1}, {6, 1},
+}};
 
 struct ComposedGain {
     uint8_t arm;
@@ -1417,9 +1426,17 @@ struct ComposedGain {
     const char* plan_digest;
     uint16_t rms_records;
     uint32_t reduction_gain;
+    const char* fixture_digest = rms_fixture_digest;
+    bool private_reply = false;
+
+    std::size_t phases() const { return private_reply ? mixed_schedule.size() : residual_phases; }
+    const GeneratedEpoch& epoch() const { return private_reply ? private_reply_epoch : composed_gain_epoch; }
+    uint32_t rows(std::size_t phase) const {
+        return private_reply ? mixed_schedule.at(phase).second : PackedBlock::max_rows;
+    }
 
     std::string binding() const {
-        return std::string(1, static_cast<char>(arm)) + rms_fixture_digest + plan_digest;
+        return std::string(1, static_cast<char>(arm)) + fixture_digest + plan_digest;
     }
 };
 
@@ -1429,10 +1446,24 @@ const ComposedGain& composed_gain(uint8_t arm) {
         {1, 2656018, "8ac410b4fe52e9e7fe349e80953fae6f40278fba11cbc3a7c3ec2bddf9368b33", 118, 16},
         {2, 2656018, "301f721ca48b98c512f8dfc645d14518922e395e7c84d1c620ed85129d865ea6", 118, 16},
         {3, 2656042, "bd5a8c52ec3e4b250dc003378b24169ed0c54caeff6dd43f494628f5eabce4cc", 120, 64},
+        {4, 3639880, "037e7e516afc49652b5086494c5cb508bf15b6848cb5e73d129367b83d488421", 118, 16,
+         "36bf3ccbe0c73238d9cadf7e69816306dd8904bc669614a910df7fcfdfadd350", true},
     };
     require(arm < sizeof(arms) / sizeof(arms[0]), "invalid generated composed gain arm");
     return arms[arm];
 }
+
+pllm::openfhe::ReplyTranscript private_reply_transcript(
+    const CryptoContext<DCRTPoly>& context, const std::string& binding, const std::string& epoch) {
+    return {binding, epoch, {ciphertext_basis(context, post_mlp_norm_towers), ciphertext_basis(context, entry_towers)}};
+}
+
+class StagedReplyBuffer : public std::streambuf {
+public:
+    explicit StagedReplyBuffer(std::string& frame) {
+        setg(frame.data(), frame.data(), frame.data() + frame.size());
+    }
+};
 
 std::string read_generated_plan(int plan_fd, std::size_t size, const char* digest, const char* error) {
     std::ifstream plan("/dev/fd/" + std::to_string(plan_fd), std::ios::binary);
@@ -1554,7 +1585,8 @@ void identity_evaluator() {
 void refresh_client(const double* inputs, double* decoded, int send, int receive, bool reduced,
                     int32_t projection_rotation, bool packed_inputs, bool resident_kv, std::size_t phases,
                     const PackedBlock& block, UnaryMode unary, const ComposedGain* gain = nullptr) {
-    const auto admission = gain ? composed_gain_epoch.read_admission(receive, gain->binding()) : std::string{};
+    const auto admission = gain ? gain->epoch().read_admission(receive, gain->binding()) : std::string{};
+    const bool private_reply = gain && gain->private_reply;
     require_refresh_memory_limit(false, reduced);
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
     const bool composed = composed_attention(unary);
@@ -1584,20 +1616,35 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     require(request.is_open(), "could not open refresh request pipe");
     require(close(send) == 0, "could not close original refresh request descriptor");
     if (gain) {
-        composed_gain_epoch.bind_client(request, receive, admission, keys.secretKey->GetKeyTag());
+        gain->epoch().bind_client(request, receive, admission, keys.secretKey->GetKeyTag());
     }
     write_refresh_keys(request, keys.secretKey, indices, leveled);
     if (leveled) {
         report_continuation_peak("client keys retired");
     }
     const char* replay_fault = post_mlp ? std::getenv("PLLM_OPENFHE_TEST_SUBSTITUTE_POST_MLP_REPLAY") : nullptr;
+    std::array<pllm::openfhe::RecordDigest, mixed_schedule.size()> input_digests;
+    const auto& tag = keys.secretKey->GetKeyTag();
     const auto encrypt_operand = [&](const double* start, uint32_t towers, bool replay = false,
-                                     bool substitute = false) {
+                                     bool substitute = false, uint32_t phase = 0) {
         const auto plaintext = context->MakeCKKSPackedPlaintext(
             std::vector<double>(start, start + slots), 1, level + entry_towers - towers);
         auto ciphertext = leveled ? context->Encrypt(keys.secretKey, plaintext)
                                   : context->Encrypt(keys.publicKey, plaintext);
-        write_refresh_ciphertext(request, context, ciphertext, towers, slots, leveled);
+        const auto emit = [&] {
+            if (private_reply) {
+                return pllm::openfhe::write_bound_ciphertext_frame(request, phase, tag,
+                    *ciphertext_basis(context, towers), [&](std::ostream& frame) {
+                        write_refresh_ciphertext(frame, context, ciphertext, towers, slots, leveled);
+                    });
+            }
+            write_refresh_ciphertext(request, context, ciphertext, towers, slots, leveled);
+            return pllm::openfhe::RecordDigest{};
+        };
+        const auto digest = emit();
+        if (private_reply) {
+            input_digests[phase] = digest;
+        }
         if (replay) {
             if (substitute) {
                 // Test only: release the first owner before re-encrypting the
@@ -1605,7 +1652,7 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
                 ciphertext.reset();
                 ciphertext = context->Encrypt(keys.secretKey, plaintext);
             }
-            write_refresh_ciphertext(request, context, ciphertext, towers, slots, leveled);
+            emit();
         }
     };
     const double* block_input = inputs;
@@ -1621,7 +1668,7 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
         }
         if (unary != UnaryMode::None) {
             encrypt_operand(inputs + phase * slots, unary_towers(unary), post_mlp,
-                            phase == 1 && replay_fault && std::strcmp(replay_fault, "1") == 0);
+                            phase == 1 && replay_fault && std::strcmp(replay_fault, "1") == 0, phase);
             continue;
         }
         if (block.heads) {
@@ -1679,12 +1726,11 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     require(close(receive) == 0, "could not close original refresh reply descriptor");
     const auto outputs_per_phase = packed_output_count(block, unary);
     const auto outputs = phases * outputs_per_phase;
-    for (std::size_t i = 0; i < outputs; ++i) {
+    const auto decode = [&](std::istream& frame, std::size_t i) {
         // Block mode returns the signed residual and its square as two
         // terminal outputs. Neither is opened before the evaluator finishes.
         const auto towers = packed_output_towers(reduced, block, unary, i);
-        const auto ciphertext = read_refresh_ciphertext(reply, context, keys.secretKey->GetKeyTag(),
-                                                        towers, slots, leveled);
+        const auto ciphertext = read_refresh_ciphertext(frame, context, tag, towers, slots, leveled);
         Plaintext plaintext;
         try {
             require(context->Decrypt(keys.secretKey, ciphertext, &plaintext).isValid,
@@ -1695,8 +1741,31 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
         const auto actual = plaintext->GetRealPackedValue();
         require(actual.size() == slots, "wrong refresh terminal slot count");
         std::copy(actual.begin(), actual.end(), decoded + i * slots);
+    };
+    if (private_reply) {
+        auto transcript = private_reply_transcript(context, gain->epoch().confirmation(admission, tag), tag);
+        std::array<std::string, pllm::openfhe::ReplyTranscript::count> frames;
+        for (std::size_t i = 0; i < frames.size(); ++i) {
+            auto& raw = frames[i];
+            raw.resize(transcript.frame_bytes(i));
+            transcript.read(reply, i, input_digests[i / 2], [&](std::istream& frame) {
+                require(static_cast<bool>(frame.read(raw.data(), raw.size())), "short mixed reply");
+            });
+        }
+        transcript.read_commit(reply);
+        // No ciphertext is decoded, let alone decrypted, until commit and EOF.
+        for (std::size_t i = 0; i < frames.size(); ++i) {
+            StagedReplyBuffer buffer(frames[i]);
+            std::istream frame(&buffer);
+            decode(frame, i);
+            pllm::openfhe::require_end_of_key_stream(frame);
+        }
+    } else {
+        for (std::size_t i = 0; i < outputs; ++i) {
+            decode(reply, i);
+        }
+        pllm::openfhe::require_end_of_key_stream(reply);
     }
-    pllm::openfhe::require_end_of_key_stream(reply);
     if (leveled) {
         report_continuation_peak("client terminal decoded");
     }
@@ -1932,19 +2001,20 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
 void read_leveled_tail(std::istream& plan, const CryptoContext<DCRTPoly>& context,
                        const std::vector<uint32_t>& indices, std::size_t phases, UnaryMode unary,
                        std::vector<PackedPlan>& post_normalization, PackedPlan& silu, MlpDiagonals& mlp,
-                       uint16_t post_mlp_rms_records = 114) {
+                       uint16_t post_mlp_rms_records = 114, bool private_reply = false) {
     const bool post_mlp = unary == UnaryMode::PostMlp42;
     constexpr auto reply_towers = post_mlp_norm_towers + entry_towers;
     for (uint32_t phase = 0; phase < phases; ++phase) {
+        const auto prior_pairs = post_mlp && !private_reply ? phase : 0;
         post_normalization.push_back(read_packed_plan(plan, context, indices, refresh_slots,
-            1 + (post_mlp ? 2 * phase : 0), {}, unary,
+            1 + 2 * prior_pairs, {}, unary,
             post_mlp ? post_mlp_input_towers : 19, post_mlp_norm_towers,
-            post_mlp ? phase * reply_towers : 0, post_mlp_rms_records));
+            prior_pairs * reply_towers, post_mlp_rms_records));
     }
     // In phase two, SiLU overlaps the first reply pair and this
     // phase's up projection and RMS output.
-    silu = read_packed_plan(plan, context, indices, refresh_slots, post_mlp ? 4 : 2, {}, unary, 9, 4,
-                           post_mlp ? reply_towers + 9 + post_mlp_norm_towers : 0);
+    silu = read_packed_plan(plan, context, indices, refresh_slots, post_mlp && !private_reply ? 4 : 2, {}, unary, 9, 4,
+                           post_mlp ? (private_reply ? 0 : reply_towers) + 9 + post_mlp_norm_towers : 0);
     for (auto& weights : mlp) {
         weights = read_block_diagonals(plan, refresh_slots / PackedBlock::feature_stride, context, indices);
     }
@@ -2375,6 +2445,7 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     const bool composed = composed_attention(unary);
     const bool post_mlp = unary == UnaryMode::PostMlp42;
     const bool leveled = block.continuation || post_mlp;
+    const bool private_reply = gain && gain->private_reply;
     const auto context = prepare_refresh_context(true, reduced, unary != UnaryMode::Dense && !composed && !post_mlp,
                                                   composed, block.continuation, post_mlp);
     if (leveled) {
@@ -2390,11 +2461,12 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     PackedPlan silu;
     MlpDiagonals mlp;
     std::string epoch;
+    std::unique_ptr<pllm::openfhe::ReplySpool> reply_spool;
     if (gain) {
         {
             std::istringstream plan(generated_bytes, std::ios::binary);
             read_leveled_tail(plan, context, indices, phases, unary, post_normalization, silu, mlp,
-                              gain->rms_records);
+                              gain->rms_records, private_reply);
             pllm::openfhe::require_end_of_key_stream(plan);
         }
         std::string{}.swap(generated_bytes);
@@ -2410,7 +2482,12 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
         report_continuation_peak("evaluator plan staged");
         select_generated_scratch(scratch_fd, "insufficient temporary disk space for composed gain evaluation keys",
                                  "could not select pinned composed gain scratch directory");
-        epoch = composed_gain_epoch.bind_evaluator(gain->binding());
+        std::string binding;
+        epoch = gain->epoch().bind_evaluator(gain->binding(), private_reply ? &binding : nullptr);
+        if (private_reply) {
+            reply_spool = std::make_unique<pllm::openfhe::ReplySpool>(
+                private_reply_transcript(context, binding, epoch));
+        }
     } else if (packed_inputs) {
         std::ifstream plan("/dev/fd/" + std::to_string(plan_fd), std::ios::binary);
         require(plan.is_open() && close(plan_fd) == 0, "could not open packed plan");
@@ -2458,7 +2535,7 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     std::istream& request = gain ? generated_request : legacy_request;
     std::unique_ptr<ContinuationKeys> stage_keys;
     if (leveled) {
-        stage_keys = std::make_unique<ContinuationKeys>(request, context, indices, post_mlp ? residual_phases : 0, epoch);
+        stage_keys = std::make_unique<ContinuationKeys>(request, context, indices, post_mlp ? phases : 0, epoch);
     } else {
         auto keys = read_refresh_keys(request, context, indices, refresh_pipe_tag);
         Context::InsertEvalAutomorphismKey(std::move(keys.rotations), refresh_pipe_tag);
@@ -2470,7 +2547,7 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     const bool projected = projection_rotation != 0;
     std::vector<double> evaluation_seconds(phases);
     const auto outputs_per_phase = packed_output_count(block, unary);
-    std::vector<Ciphertext<DCRTPoly>> results(phases * outputs_per_phase);
+    std::vector<Ciphertext<DCRTPoly>> results(private_reply ? 0 : phases * outputs_per_phase);
     std::vector<ResidentKV> block_cache(block.groups);
     Ciphertext<DCRTPoly> cached_key, cached_value, negative_anchor;
     const auto read_packed_input = [&](uint32_t towers = packed_input_towers) {
@@ -2498,15 +2575,36 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
             std::vector<Ciphertext<DCRTPoly>> norm_inputs;
             norm_inputs.push_back(std::move(residual));
             require(norm_inputs.front().use_count() == 1, "post-MLP RMS input has a second evaluator owner");
-            results[offset] = evaluate_packed_plan(context, post_normalization[phase], std::move(norm_inputs), true);
-            auto delta = evaluate_mlp_delta(context, results[offset], silu, mlp, PackedBlock::max_rows);
+            auto norm = evaluate_packed_plan(context, post_normalization[phase], std::move(norm_inputs), true);
+            auto delta = evaluate_mlp_delta(context, norm, silu, mlp, gain ? gain->rows(phase) : PackedBlock::max_rows);
             Ciphertext<DCRTPoly> skip;
-            require(read_residual(skip) == rms_digest, "post-MLP replay ciphertext differs from its phase RMS input");
-            results[offset + 1] = canonical_continuation(context, context->EvalAdd(delta, skip), entry_towers);
-            check_continuation_state(context, results[offset], post_mlp_norm_towers, true);
-            check_continuation_state(context, results[offset + 1], entry_towers, true);
+            pllm::openfhe::require_residual_replay(rms_digest, read_residual(skip));
+            auto terminal = canonical_continuation(context, context->EvalAdd(delta, skip), entry_towers);
+            check_continuation_state(context, norm, post_mlp_norm_towers, true);
+            check_continuation_state(context, terminal, entry_towers, true);
             post_normalization[phase] = {};
             report_continuation_peak("post-MLP terminal tiles ready");
+            if (reply_spool) {
+                delta.reset();
+                skip.reset();
+                const auto retire = [&](auto& value, uint32_t kind, uint32_t towers) {
+                    require(value.use_count() == 1 && value->GetKeyTag() == epoch,
+                            "private reply ciphertext ownership or epoch differs");
+                    reply_spool->append(offset + kind, rms_digest, [&](std::ostream& frame) {
+                        write_refresh_ciphertext(frame, context, value, towers, slots, true);
+                    });
+                    value.reset();
+                };
+                retire(norm, 0, post_mlp_norm_towers);
+                retire(terminal, 1, entry_towers);
+                std::cerr << "CKKS private reply: phase=" << phase << " prefix=" << mixed_schedule[phase].first
+                          << " active_rows=" << gain->rows(phase) << " spool_bytes=" << reply_spool->written_bytes()
+                          << " retired_towers=" << post_mlp_norm_towers + entry_towers << '\n';
+                report_continuation_peak("post-MLP terminal pair retired");
+            } else {
+                results[offset] = std::move(norm);
+                results[offset + 1] = std::move(terminal);
+            }
             evaluation_seconds[phase] = std::chrono::duration<double>(Clock::now() - started).count();
             continue;
         }
@@ -2614,13 +2712,21 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
         results[phase] = refresh_then_square(context, context->EvalAdd(projection, residual), !reduced);
         evaluation_seconds[phase] = std::chrono::duration<double>(Clock::now() - started).count();
     }
-    pllm::openfhe::require_end_of_key_stream(request);
-    if (stage_keys) {
+    const auto retire_stage_keys = [&] {
         stage_keys->finish();
         report_continuation_peak("evaluator keys retired");
+    };
+    if (reply_spool) {
+        reply_spool->finish(request, std::cout, retire_stage_keys);
+        report_continuation_peak("post-MLP private reply committed");
     } else {
-        Context::ClearEvalAutomorphismKeys(refresh_pipe_tag);
-        Context::ClearEvalMultKeys(refresh_pipe_tag);
+        pllm::openfhe::require_end_of_key_stream(request);
+        if (stage_keys) {
+            retire_stage_keys();
+        } else {
+            Context::ClearEvalAutomorphismKeys(refresh_pipe_tag);
+            Context::ClearEvalMultKeys(refresh_pipe_tag);
+        }
     }
     for (std::size_t i = 0; i < results.size(); ++i) {
         const auto towers = packed_output_towers(reduced, block, unary, i);
@@ -2630,7 +2736,11 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     if (post_mlp) {
         std::cerr << "post-MLP evaluator: setup_seconds=" << setup_seconds
                   << " endpoint_phase_seconds=" << evaluation_seconds[0]
-                  << " extrema_phase_seconds=" << evaluation_seconds[1] << '\n';
+                  << " extrema_phase_seconds=" << evaluation_seconds[1];
+        if (private_reply) {
+            std::cerr << " third_phase_seconds=" << evaluation_seconds[2];
+        }
+        std::cerr << '\n';
     } else if (projected || packed_inputs) {
         std::cerr << "refresh evaluator: setup_seconds=" << setup_seconds
                   << " prefill_seconds=" << evaluation_seconds[0]
@@ -3015,14 +3125,14 @@ extern "C" int pllm_openfhe_composed_gain_client(
     const double* inputs, std::size_t input_words, double* output, std::size_t output_words,
     int send, int receive, uint8_t arm) noexcept {
     try {
-        require(inputs && output && input_words == residual_phases * refresh_slots && output_words == 2 * input_words &&
-                    send >= 3 && receive >= 3 && send != receive, "invalid generated composed gain client configuration");
         const auto& gain = composed_gain(arm);
-        require(generated_digest(inputs, input_words) == rms_fixture_digest &&
+        require(inputs && output && input_words == gain.phases() * refresh_slots && output_words == 2 * input_words &&
+                    send >= 3 && receive >= 3 && send != receive, "invalid generated composed gain client configuration");
+        require(generated_digest(inputs, input_words) == gain.fixture_digest &&
                     std::all_of(inputs, inputs + input_words, [](double x) { return std::abs(x) <= 1.0 / 16; }),
                 "input does not match the ordered generated composed gain fixture");
         set_continuation_threads("client", 1);
-        refresh_client(inputs, output, send, receive, false, 0, true, false, residual_phases, {},
+        refresh_client(inputs, output, send, receive, false, 0, true, false, gain.phases(), {},
                        UnaryMode::PostMlp42, &gain);
         return 0;
     } catch (const std::exception& error) {
@@ -3039,7 +3149,28 @@ extern "C" int pllm_openfhe_composed_gain_evaluator(int plan_fd, int scratch_fd,
                 "invalid generated composed gain evaluator configuration");
         const auto& gain = composed_gain(arm);
         set_continuation_threads("evaluator", 1);
-        refresh_evaluator(false, 0, plan_fd, false, residual_phases, {}, UnaryMode::PostMlp42, &gain, scratch_fd);
+        refresh_evaluator(false, 0, plan_fd, false, gain.phases(), {}, UnaryMode::PostMlp42, &gain, scratch_fd);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
+extern "C" int pllm_openfhe_check_private_reply() noexcept {
+    try {
+        CCParams<CryptoContextCKKSRNS> params;
+        params.SetRingDim(1024);
+        params.SetBatchSize(8);
+        params.SetMultiplicativeDepth(1);
+        params.SetFirstModSize(45);
+        params.SetScalingModSize(40);
+        params.SetScalingTechnique(FIXEDMANUAL);
+        params.SetSecurityLevel(HEStd_NotSet);
+        const auto context = GenCryptoContext(params);
+        pllm::openfhe::check_reply_spool({ciphertext_basis(context, 2), ciphertext_basis(context, 1)});
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -114,6 +114,7 @@ unsafe extern "C" {
         arm: u8,
     ) -> i32;
     fn pllm_openfhe_composed_gain_evaluator(plan_fd: i32, scratch_fd: i32, arm: u8) -> i32;
+    fn pllm_openfhe_check_private_reply() -> i32;
 }
 
 fn check_ingress() -> Result<(), &'static str> {
@@ -543,6 +544,7 @@ fn run_composed_gain(
         "pre" => 1,
         "post" => 2,
         "pre64" => 3,
+        "mixed-pre" => 4,
         _ => return Err("invalid generated composed gain arm"),
     };
     match args {
@@ -552,7 +554,8 @@ fn run_composed_gain(
                 && evaluator_threads.is_none() =>
         {
             let (send, receive) = (generated_fd(send)?, generated_fd(receive)?);
-            let inputs = read_residual_fixture(RESIDUAL_SLOTS, RESIDUAL_PHASES, 1.0 / 16.0)?;
+            let phases = RESIDUAL_PHASES + usize::from(arm == 4);
+            let inputs = read_residual_fixture(RESIDUAL_SLOTS, phases, 1.0 / 16.0)?;
             let mut output = vec![f64::NAN; 2 * inputs.len()];
             let status = unsafe {
                 pllm_openfhe_composed_gain_client(
@@ -918,6 +921,13 @@ fn main() -> ExitCode {
         .and_then(|arg| arg.to_str());
     let result = match mode {
         Some("ingress") if !precision => check_ingress(),
+        Some("private-reply-check-v1") if !precision => {
+            if unsafe { pllm_openfhe_check_private_reply() } == 0 {
+                Ok(())
+            } else {
+                Err("OpenFHE private reply checks failed")
+            }
+        }
         Some("profile") => inspect_profile(precision),
         Some("continuation-profile") if !precision => inspect_continuation_profile(false),
         Some("continuation-profile-extra-tower") if !precision => inspect_continuation_profile(true),
@@ -929,7 +939,7 @@ fn main() -> ExitCode {
         Some("refresh-smoke") => check_refresh_smoke(precision),
         Some("residual-add-v1") if !precision => check_residual(),
         _ => Err("usage: pllm-openfhe-refresh-probe \
-              <ingress|profile|continuation-profile|continuation-profile-extra-tower|\
+              <ingress|private-reply-check-v1|profile|continuation-profile|continuation-profile-extra-tower|\
                refresh-plan|refresh-public-setup|refresh-keygen-setup|\
                refresh-key-stream-v1|refresh-key-import-v1|refresh-smoke|residual-add-v1> [--precision]"),
     };

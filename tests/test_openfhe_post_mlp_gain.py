@@ -343,6 +343,72 @@ def test_mixed_generated_decode_refuses_prefill_mask():
         gain._replay_rms(decode, records, 16, active_rows=1)
 
 
+@pytest.mark.parametrize("fault", [None, "late-child", "short-decode", "padding", "retirement", "final-sample"])
+def test_mixed_private_reply_publication(monkeypatch, tmp_path, capsys, fault):
+    data, plan, expected, schedule, clear = gain._mixed_live_fixture()
+    assert len(data) == 98_304 and len(plan) == 3_639_880
+    assert blake2b(data, digest_size=32).hexdigest() == (
+        "36bf3ccbe0c73238d9cadf7e69816306dd8904bc669614a910df7fcfdfadd350"
+    )
+    assert blake2b(plan, digest_size=32).hexdigest() == (
+        "037e7e516afc49652b5086494c5cb508bf15b6848cb5e73d129367b83d488421"
+    )
+    monkeypatch.setattr(gain, "_mixed_live_fixture", lambda: (data, plan, expected, schedule, clear))
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(26))
+    monkeypatch.setattr(gain.os, "fstatvfs", lambda _: SimpleNamespace(f_frsize=4096, f_bavail=1 << 20))
+    probe = tmp_path / "probe"
+    probe.touch()
+    monkeypatch.setattr(sys, "argv", ["gain", "--openfhe-probe", str(probe), "--arm", "mixed-pre"])
+    scratch = []
+    actual = expected.copy()
+    # The native oracle tolerates CKKS noise in unused rows.
+    actual[1, 0, 1] = 1e-4 if fault == "padding" else 2**-42
+
+    def run_roles(binary, fixture, **options):
+        assert binary == probe and fixture == data and options["packed_plan"] == plan
+        assert options["composed_gain_42"] == "mixed-pre" and options["continuation_evaluator_threads"] == 1
+        scratch.append(options["rms_scratch_fd"])
+        if fault == "late-child":
+            raise RuntimeError("late child exit failure")
+        output = actual.tobytes()
+        return output[:-8] if fault == "short-decode" else output
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(fault)
+
+    monkeypatch.setattr(control, "run_roles", run_roles)
+    if fault == "retirement":
+        monkeypatch.setattr(ExecutionResourceScope, "_retire", fail)
+    elif fault == "final-sample":
+        monkeypatch.setattr(ExecutionResourceScope, "finish", fail)
+    if fault:
+        with pytest.raises((RuntimeError, ValueError), match={
+            "late-child": "late child", "short-decode": "reshape", "padding": "RMS exceeds",
+            "retirement": "retirement", "final-sample": "final-sample",
+        }[fault]):
+            gain.main()
+        assert capsys.readouterr().out == ""
+    else:
+        gain.main()
+        report = json.loads(capsys.readouterr().out)
+        assert report["numeric_pass"] and report["checked_terminal_slots"] == 24_576
+        assert [len(p["rms_relative_l2_per_row"]) for p in report["terminal_phases"]] == [4, 1, 1]
+        quote = report["resource_quote"]
+        assert quote["evaluation_live_towers_per_phase"] == [193, 193, 193]
+        assert quote["prior_reply_ciphertext_towers"] == 0
+        assert quote["serialized_pair_towers"] == 12
+        assert quote["prior_reply_spool_bytes"] == (48 << 20) + 32
+        assert quote["final_reply_spool_bytes"] == quote["client_raw_reply_allowance_bytes"] == (72 << 20) + 48
+        assert quote["key_spool_bytes"] == (6 * 296) << 20
+        assert quote["key_spool_records"] == 6
+        assert quote["estimated_peak_bytes"] == 5_362_394_020
+        assert quote["minimum_scratch_disk_bytes"] == 3 << 30
+        assert quote["reply_commit_bytes"] == 55
+    assert len(scratch) == 1
+    with pytest.raises(OSError):
+        os.fstat(scratch[0])
+
+
 def _flip_byte(data, index):
     return data[:index] + bytes([data[index] ^ 1]) + data[index + 1:]
 
@@ -684,7 +750,7 @@ def test_composed_native_evaluator_refuses_wrong_peer_before_key_payload(
             os.close(fd)
 
 
-@pytest.mark.parametrize("arm", ["pre", "pre64"])
+@pytest.mark.parametrize("arm", ["pre", "pre64", "mixed-pre"])
 def test_composed_native_refuses_reencrypted_skip(composed_native_probe, arm):
     result = run(
         [sys.executable, "-m", "examples.benchmarks.openfhe_post_mlp_gain",
@@ -696,3 +762,12 @@ def test_composed_native_refuses_reencrypted_skip(composed_native_probe, arm):
     assert result.stderr.count(b"post-MLP terminal tiles ready peak_rss_bytes=") == 1, result.stderr
     assert b"post-MLP replay ciphertext differs from its phase RMS input" in result.stderr
     assert b"evaluator keys retired peak_rss_bytes=" not in result.stderr
+    if arm == "mixed-pre":
+        assert result.stderr.count(b"post-MLP terminal pair retired peak_rss_bytes=") == 1
+        assert b"post-MLP private reply committed" not in result.stderr
+
+
+def test_mixed_native_offline_private_reply_faults(composed_native_probe, tmp_path):
+    result = run([composed_native_probe, "private-reply-check-v1"], cwd=tmp_path, capture_output=True, timeout=30)
+    assert result.returncode == 0 and not result.stdout, result.stderr
+    assert not list(tmp_path.iterdir())
