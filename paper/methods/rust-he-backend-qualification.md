@@ -1827,15 +1827,39 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   exercises the phase geometry without checkpoint inputs or encrypted
   execution.
 
-  The current evaluator keeps each completed phase's 10-tower RMS and
+  The original evaluator kept each completed phase's 10-tower RMS and
   2-tower MLP ciphertexts until request EOF and final validation. A third
   RMS phase would require `193 + 2 × 12 = 217` live towers, above the
-  held cap of 207. Two serial, independently admitted packets could
-  test the 4/1 and 1 phase groups at modeled peaks of 205 and 193 towers;
-  they would have separate keys and no request or KV continuity.
-  Single-request execution instead needs a protocol that retires each
-  phase's ciphertexts before evaluating the next phase while keeping
-  client output private until final success. Neither path has run.
+  cap of 207. Splitting into separate `4/1` and `1` requests would
+  reduce the modeled peaks to 205 and 193 towers but lose request
+  continuity.
+
+  **Generated encrypted 4/1/1 with 64× pre-rotation gain.** The private
+  reply spool in probe `2d4ad603` let the evaluator retire each 12-tower
+  pair before the next phase: the resource quote stayed at 193 live
+  towers per phase. Evaluator keys retired before reply commit. The
+  linked controls passed for private reply handling, wrong-arm and
+  changed-gain refusal, and phase-two replay of a fresh encryption of
+  the same skip input without committing output.
+
+  All four predeclared local draws passed, each with fresh keys and
+  24,576 terminal slots checked across one uninterrupted request.
+  Limits were `1e-7` for RMS row relative L2 and both padding maxima,
+  and `5e-5` for MLP absolute error.
+
+  | Draw | Worst RMS row relative L2 | Max padding error (RMS or MLP) | Max MLP absolute error | Child time | Peak sampled aggregate RSS |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | 1 | `4.115e-8` | `2.812e-8` | `1.636e-7` | 92.14 s | 3.67 GiB |
+  | 2 | `6.117e-8` | `3.766e-8` | `1.833e-7` | 94.74 s | 3.72 GiB |
+  | 3 | `3.190e-8` | `3.220e-8` | `1.579e-7` | 92.08 s | 3.65 GiB |
+  | 4 | `6.167e-8` | `2.792e-8` | `1.930e-7` | 92.46 s | 3.66 GiB |
+
+  All runs removed scratch, retired their owned processes, and had zero
+  swap growth. This establishes generated-fixture repeatability and reply
+  retirement across the three phases. Trained mixed-token bounds and
+  trained execution remain unverified. Reusable experiment at `2d4ad603`:
+  `examples/benchmarks/openfhe_post_mlp_gain.py`. Local probe build:
+  `target/ckks-mixed-pre64-build.ty_4m5f_/accepted/report.json`.
 
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
