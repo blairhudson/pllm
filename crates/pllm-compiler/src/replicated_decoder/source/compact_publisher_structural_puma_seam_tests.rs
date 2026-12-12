@@ -1223,10 +1223,14 @@ fn check_second_q_retirement(fault: ReplayFault) {
 }
 
 fn replay_publisher(hidden_size: usize) -> Publisher {
+    replay_publisher_with_readout(hidden_size, 3, false)
+}
+
+fn replay_publisher_with_readout(hidden_size: usize, vocab: usize, tied: bool) -> Publisher {
     let config = serde_json::to_vec(&serde_json::json!({
         "model_type": "qwen2", "hidden_size": hidden_size, "intermediate_size": 2,
         "num_hidden_layers": 1, "num_attention_heads": hidden_size / 2, "num_key_value_heads": 1,
-        "head_dim": 2, "vocab_size": 3, "tie_word_embeddings": false,
+        "head_dim": 2, "vocab_size": vocab, "tie_word_embeddings": tied,
         "hidden_act": "silu", "attention_bias": true,
         "max_position_embeddings": 64, "rope_theta": 10000,
         "rms_norm_eps": 0.000001, "attention_dropout": 0.0,
@@ -1835,12 +1839,19 @@ fn geometry_installed_append(replay: &CollectedReplay<'_>, key: &str, offset: us
 fn append_geometry_o(p: &mut Publisher, offset: usize, bytes: &[u8], keep_encoded_file: bool,
     probe: impl FnOnce(&Collection, usize) -> usize) -> Result<(), Error>
 {
+    append_geometry_pair(p, O_WEIGHT, offset, bytes, keep_encoded_file, probe)
+}
+
+#[cfg(unix)]
+fn append_geometry_pair(p: &mut Publisher, key: &str, offset: usize, bytes: &[u8], keep_encoded_file: bool,
+    probe: impl FnOnce(&Collection, usize) -> usize) -> Result<(), Error>
+{
     let compact = p.compact.as_deref_mut().unwrap();
     if !compact.ready() { return Err(Error::Binding); }
     let Stage::Collecting(owner) = &mut compact.stage else { return Err(Error::Binding); };
     let visits = compact.visits.checked_mul(bytes.len() as u64 + 1).ok_or(Error::Bounds)?;
     let result = owner.phase(compact.manifest_bytes, compact.collection_bytes, visits,
-        append_apply_geometry_bytes(O_WEIGHT, offset, bytes, keep_encoded_file, probe));
+        append_apply_geometry_bytes(key, offset, bytes, keep_encoded_file, probe));
     if result.is_err() { compact.custody.as_mut().unwrap().state = CompactDirectoryState::Failed; }
     result
 }
@@ -1899,6 +1910,28 @@ pub(in crate::replicated_decoder::source::compact_publisher) fn with_geometry_by
             append_geometry_o(p, offset, &bytes, true, |_, offset| offset)
         }).unwrap();
         body(p, O_WEIGHT);
+    });
+}
+
+#[cfg(target_os = "macos")]
+pub(in crate::replicated_decoder::source::compact_publisher) fn with_tied_geometry_pair(
+    body: impl FnOnce(&mut Publisher, &str),
+) {
+    const EMBEDDING: &str = "model.embed_tokens.weight";
+    let _probe = collected_header_probe::Scope::arm();
+    retire_after(replay_publisher_with_readout(66, 257, true), |p| {
+        p.compact_start().unwrap();
+        assert!(p.shapes().iter().all(|(key, _)| key != "lm_head.weight"));
+        feed_replay_fixture(p, QFixture::SignedZero, |p, key, offset, bytes| {
+            if key != EMBEDDING {
+                return p.append_compact_typed(key, offset, bytes);
+            }
+            let bytes: Vec<_> = (offset..offset + bytes.len() / 4)
+                .flat_map(|i| (if i == 0 { -0.0f32 } else { 0.25f32 }).to_le_bytes())
+                .collect();
+            append_geometry_pair(p, key, offset, &bytes, true, |_, offset| offset)
+        }).unwrap();
+        body(p, EMBEDDING);
     });
 }
 

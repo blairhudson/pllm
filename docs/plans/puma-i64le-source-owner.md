@@ -512,29 +512,76 @@ above excludes this cost and already exceeds the allowance.
 ### Generated observed-byte discriminator
 
 `compact_publisher_authenticated_read.rs` adds a macOS Rust test seam for
-one generated tensor that fits one 128 KiB slab. It moves the collector's
-actual raw and encoded byte files once, under the original source plan,
-controller, directory and collection reservation. It binds the pair to
-source, composition, session, role, epoch, ordinal, key and shape. The
-generated control supplies role and epoch; these do not come from runtime
-dispatch. The collection reservation is the fixture sponsor; this does not
-implement the final `SourceBackingSponsor` transfer.
+one generated tensor spanning up to two 128 KiB slabs. After the collector
+reaches the end with no pending local writers, scanner, gamma or norm state,
+the fixture moves its real raw/encoded pair once. Source plan, controller,
+directory and collection reservation stay borrowed. The receipt binds
+source, composition, session, role, epoch, ordinal, key and shape. Role and
+epoch come from the fixture; the original prefill and decode graphs must
+both name the same key for token lookup and tied output head.
 
-Before I/O, the original ledger prepays the fixture work and the same
-root covers the lexical scratch. The read checks each descriptor's
-identity and exact extent before and after its one positional attempt.
-In the same allocation it checks the raw digest, hashes exact Q18
-conversion, then reads and checks the physical encoded bytes against the
-conversion and manifest. Reuse consumes the receipt, rereads the encoded
-slab and verifies its digest before passing those exact scratch bytes to
-the borrower. Failure, cancellation and unwind leave no reusable receipt.
+Issue checks physical raw bytes and exact Q18 conversion against physical
+encoded bytes in one scratch allocation. It retains a private ordered
+slab-digest census under the original root. EOF consumes that receipt,
+validates the exact census (including the unpadded tail), and independently
+reads every encoded slab once. It checks both the slab digests and the
+whole physical encoded SHA against the manifest. Descriptor identity and
+actual extent must agree at both EOF boundaries. The resulting observed
+owner authorizes lookup and then readout as separate one-use edges. Each
+edge rechecks its scope and rereads the same backing into one lexical
+scratch for its own digest checks and loans. Nothing is published by the
+borrower. Failure, cancellation and unwind retire the attempted owner
+without refund. Authorization callbacks are followed by a second
+cancellation check before descriptor I/O; positive short reads cannot
+authorize another physical attempt.
 
-This authenticates observed bytes only. A stable inode and matching
-extent do not exclude concurrent writes; there is no atomic write
-exclusion through final EOF. The generated borrower does not implement a
-complete EOF census, tied-head runtime dispatch, or a file-to-coefficient
-owner transfer. Those obligations and the full scanner/constructor,
-read-control and retirement quotes remain open before trained admission.
+For the **257 × 66** tied fixture, issue covers **67,848 raw bytes** and
+**135,696 encoded bytes**. Incremental closure reads **131,072 + 4,624**
+encoded bytes in two positional attempts, plus two extent/identity
+observations. Its generated integer debit is:
+
+| EOF increment | Units |
+| --- | ---: |
+| Read destination, slab SHA input and full SHA input (one view each) | 407,088 |
+| One slab initialization and wipe (128 KiB each) | 262,144 |
+| Two reads and two observations (4,096 each) | 16,384 |
+| Two table entries and digest comparisons (48 + 32 each) | 160 |
+| Two slab finalizations, two table/control slots, one full finalization, one terminal/retirement slot (4,096 each), plus 32-byte full comparison | 24,608 |
+| **Total** | **710,384** |
+
+Issue and each tied pass debit **1,214,024** and **578,752** respectively
+on that same ledger. On 64-bit targets the two-entry census (104 bytes)
+and its charge (16 bytes) overlap one scratch (131,072 bytes), `Vec`
+metadata (24 bytes) and scratch charge (16 bytes): **131,232 incremental
+charged bytes**. Those coexist with both retained snapshot handles and
+backings and the collector, directory and collection reservation already
+held by the fixture. No overlapping scratch or duplicate file map. Slot
+costs are fixture allowances; native File/Arc destruction, directory
+retirement and general failure-prefix pricing are not qualified by them.
+
+This authenticates **observed bytes only**. `finish_typed` consumes the
+Rust writer but moves its same writable `File` into `PublicFileBacking`;
+it does not close/reopen or seal the underlying object. `PublicByteFile`
+clones share that backing; the test mutation surface can still write
+through an alias. Resident `FileLease` likewise clones registry custody
+and can borrow its descriptor. A generated control changes the first
+slab while the tail is being read: observed EOF can finish, but the next
+lookup reread refuses before lending that slab.
+
+The smallest reusable transition is a consuming handoff from a finished
+writer and its exclusive write capability to an opaque read-only owner,
+retaining the same backing custody and denying live local writer or
+descriptor aliases. Proving no project-owned writer survives requires an
+audited descriptor transition, not just removal of a Rust writer value.
+A read-only descriptor alone cannot revoke an already open foreign writer
+or writable mapping. A stable inode, matching hash or cooperative lock
+cannot prove atomic exclusion. Any stronger EOF contract needs enforced
+storage sealing or an independently justified exclusion boundary through
+EOF and publication; this backing grants no such authority.
+
+The fixture closes one complete tensor census. It leaves all-source EOF
+publication, actual tied multiplication/selection, sponsor transfer and
+trained admission open.
 
 The joint physical-read sensitivity in `--qwen-4-plus-2-ledger` replaces
 only the prior raw verification fixture debit. After the issue and extra
