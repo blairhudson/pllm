@@ -485,6 +485,15 @@ encrypted source, skip, KV or tail stage executes in this check.
 
 ### Dormant generated evaluator prefix
 
+The frozen `a0844a3bef008aeec6f05e525f384487cb962167`
+fixture returned exact `PASS check_generated_q54_prefix_boundaries` with
+one terminating LF (Orca `msg_c4a27981a162`). Sampled peak aggregate RSS
+was 1,085,259,776 B, swap used and swapouts stayed flat, and pressure was
+normal. The terminal report was accepted; exit zero, clean reap/group
+retirement, monitor join, and postflight scratch and hash checks passed.
+This evidence covers only the synthetic no-key boundary cases at that
+source pin.
+
 The client encrypts one fixture operand at a time: Q54 source then Q20
 skip in each of the three phases. The request stream carries a role/phase
 byte and binds each ciphertext's role, phase, epoch and basis with a
