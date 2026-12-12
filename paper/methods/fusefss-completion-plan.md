@@ -172,6 +172,34 @@ uses a different numeric profile and cannot supply it.
    descriptor close and supervised retirement pass. Review and pin that
    independent output before comparing it with the native quote.
 
+The checkpoint-free coefficient replay now hashes a bounded IEEE inventory
+against both source pins, then rehashes each tensor stream on every pass
+before releasing a witness. It scans original and gamma-weighted coefficients,
+checks signed prefixes before complete-dot floors, and adds projection bias
+after flooring. The generated grouped fixture uses two query heads and one KV
+head, biased file-backed `2 × 4` K/V projections, and a tied output head. Python
+pins the semantic plan, ordered ledger and ordinary Program and rejects
+same-extent coefficient replacement between authentication and replay. The
+existing affine-only substitution and all three ordinary tape cases stay in
+place.
+
+The grouped Rust discriminator is defined but unrun. Its exact selector for a
+separately authorized native run is:
+
+```sh
+cargo test --locked --offline -j 1 -p pllm-compiler --lib \
+  fss_decoder::import::tests::mixed_ieee_grouped_1_plus_2_matches_independent_program_pin -- --exact
+```
+
+Next checkpoint-free slice: cover the row-energy-only certificate for the tied
+embedding/head above `MAX_ROWS = 16,384`. Preserve exact maximum row energy
+and signed row bounds, omit the matrix operator proof, and verify that the
+head falls back to scalar-derived energy. The grouped fixture exercises the
+bounded matrix certificate; it still replays original, gamma-weighted and signed
+bounds separately. Full-width replay also needs the fused pass and read budget
+above, head-width-64 scale and pinned rotary inputs, and authenticated
+retained-descriptor integration.
+
 Then reuse `qualification_frames.py::WeightSpool` and the verified reader
 handoff in `supervised_quote.py`: wait for the reader, recheck the source lock,
 and bind the immutable spool digest, extent, identity and ordered frames before

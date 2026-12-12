@@ -1,6 +1,6 @@
-"""Public proof ledger for the mixed IEEE 1+2 Decoder/TensorV1 fixture.
+"""Public proof ledger for generated mixed IEEE 1+2 Decoder/TensorV1 fixtures.
 
-Inputs are the independent semantic graph and fixed IEEE source literals.
+Inputs are the independent semantic graph and replayable IEEE coefficients.
 This covers direct SourceBuilder (no resolved experiment identity). It models
 the ordered public bounds and wire identities, not gate or tape admission.
 The eventual native comparison is
@@ -10,19 +10,90 @@ separate IEEE, Q12, and semantic-plan pins have matched.
 
 from dataclasses import dataclass
 from hashlib import sha256
-from itertools import accumulate, product
+from itertools import product
 from math import isqrt, prod
-from struct import pack
+from struct import iter_unpack, pack
 
 from oracle import ieee_q12
 from semantic_plan_reference import PLAN_SCHEMA, canonical_stream, semantic_plan
-from source_digest_reference import ROTARY, TENSORS, source_digests
+from source_digest_reference import (
+    DTYPE_TAG, ROTARY, TENSORS, _raw_q12, source_digests, streaming_source_digests,
+)
 
 Q = 4096
 HALF = 1 << 49
 NO_TENSOR = (1 << 64) - 1
 SEQUENCE = 2
 PROFILE = b"fusefss.dense-rope-checked-energy-ring50-q12.v1"
+READ_BYTES = 128 << 10
+MAX_MATRIX_AXIS = 16_384
+
+
+def literal_coefficients(tensors):
+    def chunks(words):
+        yield b"".join(bytes.fromhex(word)[::-1] for word in words)
+
+    return {name: (dtype, shape, lambda words=words: chunks(words))
+            for name, (dtype, shape, words) in tensors.items()}
+
+
+class Coefficients:
+    """Replay an exact IEEE inventory using fresh bounded chunks on each pass."""
+
+    def __init__(self, tensors, rotary, expected):
+        self.tensors = dict(tensors)
+        self.digests = {}
+        for dtype, shape, _ in self.tensors.values():
+            if dtype not in DTYPE_TAG or not 1 <= len(shape) <= 2 or any(
+                type(dim) is not int or not 1 <= dim <= MAX_MATRIX_AXIS for dim in shape
+            ):
+                raise ValueError("unsupported coefficient extent")
+        ieee, source = streaming_source_digests(
+            ((name, dtype, shape, self._chunks(name))
+             for name, (dtype, shape, _) in sorted(self.tensors.items())),
+            rotary,
+        )
+        if (ieee, source) != expected:
+            raise ValueError("coefficient source pins differ")
+        self.source = bytes.fromhex(source)
+
+    def _chunks(self, name):
+        dtype, shape, read = self.tensors[name]
+        word_bytes = 4 if dtype == "f32" else 2
+        remaining = prod(shape) * word_bytes
+        digest = sha256()
+        for chunk in read():
+            if (type(chunk) is not bytes or not 0 < len(chunk) <= min(READ_BYTES, remaining)
+                    or len(chunk) % word_bytes):
+                raise ValueError("invalid bounded coefficient chunk")
+            remaining -= len(chunk)
+            digest.update(chunk)
+            yield chunk
+        if remaining:
+            raise ValueError("coefficient extent differs")
+        actual = digest.digest()
+        if self.digests.setdefault(name, actual) != actual:
+            raise ValueError("coefficient replay differs")
+
+    def shape(self, name):
+        return self.tensors[name][1]
+
+    def rows(self, name):
+        dtype, shape, _ = self.tensors[name]
+        width = shape[-1]
+        row = []
+        for chunk in self._chunks(name):
+            for value, in iter_unpack("<q", _raw_q12(dtype, chunk)):
+                row.append(value)
+                if len(row) == width:
+                    yield row
+                    row = []
+
+    def vector(self, name, width):
+        if self.shape(name) != (width,):
+            raise ValueError("coefficient vector extent differs")
+        vector, = self.rows(name)
+        return vector
 
 
 def u64(*values):
@@ -57,8 +128,14 @@ def interval(lo, hi):
 
 
 def union(ranges):
-    ranges = tuple(ranges)
-    return interval(min(lo for lo, _ in ranges), max(hi for _, hi in ranges))
+    ranges = iter(ranges)
+    first = next(ranges, None)
+    if first is None:
+        raise ValueError("empty signed50 interval union")
+    lower, upper = first
+    for lo, hi in ranges:
+        lower, upper = min(lower, lo), max(upper, hi)
+    return interval(lower, upper)
 
 
 def add(left, right):
@@ -92,13 +169,15 @@ class Matrix:
     @classmethod
     def scan(cls, rows, height, width):
         """Reduce ordered integer rows with one column accumulator and no matrix copy."""
-        if height <= 0 or width <= 0:
+        if not 0 < height <= MAX_MATRIX_AXIS or not 0 < width <= MAX_MATRIX_AXIS:
             raise ValueError("invalid matrix extent")
         column_l1 = [0] * width
         row_l1 = frobenius = max_row_energy = 0
         for _, row in zip(range(height), rows, strict=True):
             l1 = energy = 0
             for column, value in zip(range(width), row, strict=True):
+                if not -(1 << 63) <= value < 1 << 63:
+                    raise ValueError("matrix coefficient exceeds signed64")
                 magnitude = abs(value)
                 l1 += magnitude
                 column_l1[column] += magnitude
@@ -106,6 +185,8 @@ class Matrix:
             row_l1 = max(row_l1, l1)
             frobenius += energy
             max_row_energy = max(max_row_energy, energy)
+        if frobenius >= 1 << 128:
+            raise ValueError("matrix energy exceeds unsigned128")
         return cls(height, width, row_l1, max(column_l1), frobenius, max_row_energy)
 
     def operator_bound(self):
@@ -132,13 +213,25 @@ class Affine:
 
     @classmethod
     def derive(cls, norm, node, gamma, beta, rows, original):
-        weighted_rows = ((w * g for w, g in zip(row, gamma, strict=True)) for row in rows)
-        weighted = Matrix.scan(weighted_rows, original.rows, original.columns)
-        terms = [tuple(w * b for w, b in zip(row, beta, strict=True)) for row in rows]
-        sums = [sum(row) for row in terms]
-        max_prefix = max(abs(value) for row in terms for value in (*row, *accumulate(row)))
+        beta_min = beta_max = None
+        beta_prefix = beta_energy = 0
+
+        def weighted_rows():
+            nonlocal beta_min, beta_max, beta_prefix, beta_energy
+            for row in rows:
+                total = 0
+                for weight, offset in zip(row, beta, strict=True):
+                    term = weight * offset
+                    total += term
+                    beta_prefix = max(beta_prefix, abs(term), abs(total))
+                beta_min = total if beta_min is None else min(beta_min, total)
+                beta_max = total if beta_max is None else max(beta_max, total)
+                beta_energy += total ** 2
+                yield (w * g for w, g in zip(row, gamma, strict=True))
+
+        weighted = Matrix.scan(weighted_rows(), original.rows, original.columns)
         return cls(norm, node.code[2], node.code[3], norm_bounds(len(gamma))[1],
-                   weighted, original, min(sums), max(sums), max_prefix, row_energy(sums))
+                   weighted, original, beta_min, beta_max, beta_prefix, beta_energy)
 
     def encode(self):
         return (
@@ -218,32 +311,35 @@ def norm_bounds(width):
     return ((-radius) // Q, radius // Q), normalized
 
 
+def raw_linear_bounds(node, row, radius, affine):
+    lo, hi = node.scalar
+    positive = sum(w for w in row if w > 0)
+    negative = sum(w for w in row if w < 0)
+    prefixes = (min(lo, 0) * positive + max(hi, 0) * negative,
+                max(hi, 0) * positive + min(lo, 0) * negative)
+    complete = (lo * positive + hi * negative, hi * positive + lo * negative)
+    if affine:
+        al, ah = affine.raw_bounds(positive, negative, prefix=True)
+        prefixes = max(prefixes[0], al), min(prefixes[1], ah)
+        al, ah = affine.raw_bounds(positive, negative, prefix=False)
+        complete = max(complete[0], al), min(complete[1], ah)
+    return clamp(*prefixes, radius), clamp(*complete, radius)
+
+
 def linear_bounds(node, rows, bias, matrix, affine):
     radius = ceil_root(node.energy * matrix.max_row_energy)
-    lo, hi = node.scalar
-    result = []
-    for row, offset in zip(rows, bias, strict=True):
-        positive = sum(w for w in row if w > 0)
-        negative = sum(w for w in row if w < 0)
-        prefixes = (min(lo, 0) * positive + max(hi, 0) * negative,
-                    max(hi, 0) * positive + min(lo, 0) * negative)
-        complete = (lo * positive + hi * negative, hi * positive + lo * negative)
-        if affine:
-            al, ah = affine.raw_bounds(positive, negative, prefix=True)
-            prefixes = max(prefixes[0], al), min(prefixes[1], ah)
-            al, ah = affine.raw_bounds(positive, negative, prefix=False)
-            complete = max(complete[0], al), min(complete[1], ah)
-        clamp(*prefixes, radius)
-        lower, upper = clamp(*complete, radius)
-        result.append((lower // Q + offset, upper // Q + offset))
-    return union(result)
+
+    def output_ranges():
+        for row, offset in zip(rows, bias, strict=True):
+            _, (lower, upper) = raw_linear_bounds(node, row, radius, affine)
+            yield interval(lower // Q + offset, upper // Q + offset)
+
+    return union(output_ranges())
 
 
-def lowered_nodes(plan):
+def lowered_nodes(plan, coefficients, rotary):
     """Enumerate sealed nodes in prefill order, widened to the fixed prefix."""
-    names = sorted(TENSORS)
-    values = [tuple(ieee_q12(TENSORS[name][0], word) for word in TENSORS[name][2])
-              for name in names]
+    names = sorted(coefficients.tensors)
     nodes = []
     index = {}
     for op in plan["prefill"]["operations"]:
@@ -254,14 +350,16 @@ def lowered_nodes(plan):
         squared = dot = affine = None
         if kind == "token_lookup":
             weight = names.index(attrs["weight"])
-            codes = values[weight]
             code, shape = (0, weight, 0, 0, 0), (1, SEQUENCE, shape[-1])
-            scalar = min(codes), max(codes)
-            squared = max(row_energy(codes[i:i + shape[-1]]) for i in range(0, len(codes), shape[-1]))
+            lo, hi, squared = HALF, -HALF, 0
+            for row in coefficients.rows(names[weight]):
+                lo, hi = min(lo, min(row)), max(hi, max(row))
+                squared = max(squared, row_energy(row))
+            scalar = interval(lo, hi)
         elif kind == "rms_norm":
             a, = operands
             gamma = names.index(attrs["weight"])
-            gamma_values = values[gamma]
+            gamma_values = coefficients.vector(names[gamma], shape[-1])
             bounds, normalized = norm_bounds(len(gamma_values))
             scalar = union([(0, 0), *(floor_scale(bounds, g) for g in gamma_values)])
             squared = rescaled(normalized * max(map(abs, gamma_values)) ** 2, len(gamma_values))
@@ -270,14 +368,19 @@ def lowered_nodes(plan):
             a, = operands
             weight = names.index(attrs["weight"])
             bias = names.index(attrs["bias"]) if attrs.get("bias") else NO_TENSOR
-            height, width = TENSORS[names[weight]][1]
-            rows = tuple(values[weight][i:i + width] for i in range(0, width * height, width))
-            offsets = (0,) * height if bias == NO_TENSOR else values[bias]
-            matrix = Matrix.scan(rows, height, width)
+            name = names[weight]
+            height, width = coefficients.shape(name)
+            if (height, width) != (shape[-1], a.shape[-1]):
+                raise ValueError("projection extent differs")
+            offsets = (0,) * height if bias == NO_TENSOR else coefficients.vector(names[bias], height)
+            matrix = Matrix.scan(coefficients.rows(name), height, width)
             if a.code[0] == 2:
                 # Checked-energy RMS admits no beta; projection bias is separate.
-                affine = Affine.derive(inputs[0], a, values[a.code[2]], (0,) * width, rows, matrix)
-            scalar = linear_bounds(a, rows, offsets, matrix, affine)
+                gamma = coefficients.vector(names[a.code[2]], width)
+                affine = Affine.derive(
+                    inputs[0], a, gamma, (0,) * width, coefficients.rows(name), matrix,
+                )
+            scalar = linear_bounds(a, coefficients.rows(name), offsets, matrix, affine)
             squared = sum_energy(rescaled(a.energy * matrix.operator_bound(), height),
                                  row_energy(offsets))
             if affine:
@@ -287,27 +390,36 @@ def lowered_nodes(plan):
             a, = operands
             split = len(shape) == 4
             shape = (1, shape[1], SEQUENCE, shape[3]) if split else (1, SEQUENCE, shape[2])
-            scalar, squared = a.scalar, a.energy  # Exactly one head.
+            scalar, squared = a.scalar, a.energy if split else a.energy * a.shape[1]
             code = (7, inputs[0], int(split), 0, 0)
         elif kind == "rotary_embedding":
             a, = operands
-            _, (_, width), cos, sin = ROTARY[node_id]
+            _, (positions, width), cos, sin = rotary[node_id]
+            if positions != SEQUENCE or width != a.shape[-1]:
+                raise ValueError("rotary extent differs")
             pairs = [(ieee_q12("f32", c), ieee_q12("f32", s))
-                     for c, s in zip(cos[::width], sin[::width], strict=True)]
+                     for c, s in zip(cos, sin, strict=True)]
             scalar = union(add(floor_scale(a.scalar, c), floor_scale(a.scalar, s * sign))
                            for c, s in pairs for sign in (-1, 1))
-            squared = max(rescaled(a.energy * (c * c + s * s), width, 2) for c, s in pairs)
-            code, shape = (8, inputs[0], sorted(ROTARY).index(node_id), 0, 0), a.shape
+            squared = max(
+                rescaled(a.energy * max(c * c + s * s for c, s in pairs[start:start + width // 2]),
+                         width, 2)
+                for start in range(0, len(pairs), width)
+            )
+            code, shape = (8, inputs[0], sorted(rotary).index(node_id), 0, 0), a.shape
         elif kind in ("attention_scores", "attention_values", "multiply"):
             a, b = operands
+            group = attrs.get("group_size")
+            if kind != "multiply" and (not group or a.shape[1] != b.shape[1] * group):
+                raise ValueError("invalid attention grouping")
             if kind == "attention_scores":
                 dot = Dot.derive(a.scalar, b.scalar, a.shape[-1], a.energy, b.energy)
-                code, shape = (10, *inputs, 1, 0), (1, 1, SEQUENCE, SEQUENCE)
+                code, shape = (10, *inputs, group, 0), (1, a.shape[1], SEQUENCE, SEQUENCE)
             elif kind == "attention_values":
                 # The right dot vector gathers one feature across physical rows.
                 gathered = SEQUENCE * min(b.energy, max(map(abs, b.scalar)) ** 2)
                 dot = Dot.derive(a.scalar, b.scalar, SEQUENCE, a.energy, gathered)
-                code, shape = (14, *inputs, 1, 0), b.shape
+                code, shape = (14, *inputs, group, 0), (1, a.shape[1], SEQUENCE, b.shape[-1])
                 squared = rescaled(SEQUENCE * a.energy * b.energy, shape[-1])
             else:
                 dot = Dot.derive(a.scalar, b.scalar, 1, a.energy, b.energy)
@@ -318,6 +430,8 @@ def lowered_nodes(plan):
             scalar = tuple(word // Q for word in dot.raw)
         elif kind == "attention_scale":
             a, = operands
+            if attrs["head_dim"] != 2:
+                raise ValueError("unsupported generated attention scale")
             coefficient = 2896  # Nearest-even Q12 to 1/sqrt(2).
             scalar, shape = floor_scale(a.scalar, coefficient), a.shape
             squared = rescaled(a.energy * coefficient ** 2, shape[-1])
@@ -363,12 +477,21 @@ def seal_nodes(nodes, source, semantic):
     return context, tuple(seals)
 
 
-def program_witness(plan=None):
+def program_witness(plan=None, *, tensors=None, expected_source=None):
     if plan is None:
         plan = semantic_plan()
     semantic = sha256(canonical_stream(PLAN_SCHEMA, plan)).hexdigest()
-    source = bytes.fromhex(source_digests(TENSORS, ROTARY)[1])
-    nodes = lowered_nodes(plan)
+    if tensors is None:
+        tensors = literal_coefficients(TENSORS)
+        # The tape census also uses this entry point with three trusted literal
+        # variants. File-backed callers supply their independently pinned pair.
+        if expected_source is None:
+            expected_source = source_digests(TENSORS, ROTARY)
+    if expected_source is None:
+        raise ValueError("coefficient source pins required")
+    coefficients = Coefficients(tensors, ROTARY, expected_source)
+    source = coefficients.source
+    nodes = lowered_nodes(plan, coefficients, ROTARY)
     context, seals = seal_nodes(nodes, source, semantic)
     ledger = sha256(context + b"".join(seals)).digest()
     return nodes, seals, ledger.hex(), program_digest(nodes, ledger, source, semantic)

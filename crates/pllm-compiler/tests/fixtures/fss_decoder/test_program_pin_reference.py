@@ -1,16 +1,153 @@
 from dataclasses import replace
 from hashlib import sha256
+from itertools import accumulate, product
 
 import pytest
 
 from program_pin_reference import (
-    Dot, Matrix, NO_TENSOR, norm_bounds, program_digest, program_witness, seal_nodes,
+    Affine, Coefficients, Dot, HALF, Matrix, NO_TENSOR, READ_BYTES, linear_bounds,
+    literal_coefficients, norm_bounds, program_digest, program_witness, raw_linear_bounds,
+    seal_nodes,
 )
-from semantic_plan_reference import PLAN_SCHEMA, PLAN_SHA256, canonical_stream, semantic_plan
+from semantic_plan_reference import (
+    PLAN_SCHEMA, PLAN_SHA256, _plan, canonical_stream, normalized_config, semantic_plan,
+)
 from source_digest_reference import EXPECTED_IEEE, EXPECTED_SOURCE, ROTARY, TENSORS, source_digests
 
 LEDGER = "37d7ceb002ee1b5f0f144581b4b606501da2308e602afb8e4430855cad1dcd04"
 PROGRAM = "c7c6c88cab1a431a80aa970dfa499762ba2d6dfe5690a25920cba74b772d8110"
+GROUPED_IEEE = "d56789277fb9d40e5dd3c02388708112a9469919e30ed9351caeb3b766e81884"
+GROUPED_SOURCE = "75f9638cab8099400cc6b6054bfc810215c59f0a838fd113d305f2037a146460"
+GROUPED_PLAN = "b7190a09c50a610347adcf5b00f742f1ea13dfdd60c07f5354ad630973f39aad"
+GROUPED_LEDGER = "780f18a190ba6606f302dd3b2aa508f7a9b01db44bf35bcd9e4718f5b534b271"
+GROUPED_PROGRAM = "0d26343516542dc8d1d6980aeae0533e9d6433701caa1b82d609c94f52d5b00b"
+
+
+def grouped_fixture():
+    plan = _plan({**normalized_config(), "hidden_size": 4, "num_attention_heads": 2})
+    tensors = {}
+    for name, (dtype, shape, words) in TENSORS.items():
+        if name.endswith("down_proj.weight"):
+            tensors[name] = dtype, (4, 2), words * 2
+            continue
+        expand_rows = name.endswith(("q_proj.weight", "o_proj.weight"))
+        if len(shape) == 2:
+            rows = []
+            for a, b in zip(words[::2], words[1::2], strict=True):
+                negative_b = f"{int(b, 16) ^ (1 << (len(b) * 4 - 1)):0{len(b)}x}"
+                rows.extend((a, b, negative_b, a))
+            shape, words = (shape[0] * (2 if expand_rows else 1), 4), tuple(rows)
+        if expand_rows or (len(shape) == 1 and name.endswith(("norm.weight", "q_proj.bias"))):
+            if len(shape) == 1:
+                shape = (4,)
+            words = words * 2
+        tensors[name] = dtype, shape, words
+    return plan, tensors
+
+
+@pytest.fixture
+def grouped_files(tmp_path):
+    plan, tensors = grouped_fixture()
+    files = {}
+
+    def chunks(path, size):
+        with path.open("rb") as source:
+            yield from iter(lambda: source.read(size), b"")
+
+    for index, (name, (dtype, shape, read)) in enumerate(literal_coefficients(tensors).items()):
+        path = tmp_path / str(index)
+        path.write_bytes(b"".join(read()))
+        size = 3 * (4 if dtype == "f32" else 2)  # Split four-wide rows across chunks.
+        files[name] = path, (dtype, shape, lambda path=path, size=size: chunks(path, size))
+    return plan, tensors, files
+
+
+def test_file_backed_replay_rejects_source_and_replay_substitution(grouped_files):
+    plan, tensors, files = grouped_files
+    expected = source_digests(tensors, ROTARY)
+    path, _ = files["model.layers.0.self_attn.k_proj.weight"]
+    inventory = {name: entry for name, (_, entry) in files.items()}
+    name = "model.layers.0.self_attn.k_proj.weight"
+    dtype, shape, original_read = inventory[name]
+
+    with pytest.raises(ValueError, match="source pins differ"):
+        program_witness(plan, tensors=inventory, expected_source=(EXPECTED_IEEE, EXPECTED_SOURCE))
+
+    def changed_after_authentication():
+        yield from original_read()
+        # Same extent, same path, still valid BF16: change a coefficient after
+        # the source pass. No witness may escape even when the changed row fits.
+        original = path.read_bytes()
+        path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+
+    inventory[name] = dtype, shape, changed_after_authentication
+    with pytest.raises(ValueError, match="coefficient replay differs"):
+        program_witness(plan, tensors=inventory, expected_source=expected)
+
+
+@pytest.mark.parametrize(("shape", "chunk", "error"), (
+    ((5, 16_384), bytes(READ_BYTES + 2), "invalid bounded coefficient chunk"),
+    ((2,), bytes(1), "invalid bounded coefficient chunk"),
+    ((2,), bytes(2), "coefficient extent differs"),
+))
+def test_coefficient_reader_rejects_oversized_unaligned_or_short_stream(shape, chunk, error):
+    inventory = {"generated": ("bf16", shape, lambda: iter((chunk,)))}
+    with pytest.raises(ValueError, match=error):
+        Coefficients(inventory, {}, (EXPECTED_IEEE, EXPECTED_SOURCE))
+
+
+def test_file_backed_grouped_program_pin(grouped_files):
+    plan, tensors, files = grouped_files
+    source = GROUPED_IEEE, GROUPED_SOURCE
+    assert source_digests(tensors, ROTARY) == source
+    assert sha256(canonical_stream(PLAN_SCHEMA, plan)).hexdigest() == GROUPED_PLAN
+    inventory = {name: entry for name, (_, entry) in files.items()}
+    witness = program_witness(plan, tensors=inventory, expected_source=source)
+    assert witness == program_witness(plan, tensors=literal_coefficients(tensors), expected_source=source)
+    nodes, _, ledger, program = witness
+    assert (ledger, program) == (GROUPED_LEDGER, GROUPED_PROGRAM)
+    key = nodes[3]
+    assert key.affine.original == Matrix(2, 4, 6144, 3072, 13_107_200, 10_485_760)
+    assert key.affine.weighted == Matrix(2, 4, 25_264_128, 12_681_216,
+                                        221_627_023_360_000, 177_301_618_688_000)
+    assert (key.scalar, key.energy) == ((-6466, 6593), 54_390_625)
+    assert nodes[14].code[3] == nodes[18].code[3] == 2
+    assert nodes[19].shape == (1, 2, 4)
+    assert nodes[19].energy == 2 * nodes[18].energy
+    assert nodes[31].code[2] == nodes[0].code[1]  # Tied output head.
+
+
+def test_rectangular_signed_prefix_complete_and_bias():
+    # Positive-only input makes complete and prefix differ. Exhaust the corners
+    # independently; bias belongs after the signed floor of the complete dot.
+    rows = ((511, -1025, 513), (-2049, 513, 256))
+    bias = (-3, 5)
+    producer = replace(program_witness()[0][1], code=(2, 0, 1, 42, 0),
+                       shape=(1, 2, 3), scalar=(1, 3), energy=27)
+    matrix = Matrix.scan(rows, 2, 3)
+    proof = Affine.derive(1, producer, (-4096, 2048, 8192), (4, -7, 2), iter(rows), matrix)
+    assert proof.original == Matrix(2, 3, 2818, 2560, 6_102_021, 4_527_106)
+    assert proof.weighted == Matrix(2, 3, 11_540_480, 10_485_760,
+                                    102_387_834_421_248, 75_939_337_732_096)
+    assert (proof.beta_min, proof.beta_max, proof.beta_prefix, proof.beta_energy) == (
+        -11_275, 10_245, 11_787, 232_085_650,
+    )
+    outputs = []
+    conservative_prefixes = ((-3075, 3072), (-6147, 2307))
+    for row, offset, expected_prefix in zip(rows, bias, conservative_prefixes, strict=True):
+        prefixes = [(0, *accumulate(x * w for x, w in zip(xs, row, strict=True)))
+                    for xs in product(producer.scalar, repeat=3)]
+        complete = [sums[-1] for sums in prefixes]
+        prefix = [value for sums in prefixes for value in sums]
+        bounded_prefix, bounded_complete = raw_linear_bounds(producer, row, HALF - 1, proof)
+        assert bounded_prefix == expected_prefix
+        assert bounded_prefix[0] <= min(prefix) <= max(prefix) <= bounded_prefix[1]
+        assert bounded_complete == (min(complete), max(complete))
+        outputs.extend(value // 4096 + offset for value in complete)
+    assert linear_bounds(producer, iter(rows), bias, matrix, proof) == (min(outputs), max(outputs))
+    # Completed dot is exactly zero, but the first prefix is out of signed50.
+    with pytest.raises(ValueError, match="signed50"):
+        raw_linear_bounds(replace(producer, scalar=(2, 2)), (HALF // 2, -HALF // 2), HALF, None)
 
 
 def test_matrix_scan_consumes_rectangular_integer_rows_once():

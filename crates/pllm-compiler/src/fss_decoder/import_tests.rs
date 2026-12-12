@@ -61,6 +61,8 @@ fn decoder_file_import_preserves_original_and_canonical_source_identities() {
 const IEEE: &str = "c1a3fe59c1124a174a4864d2a69bc69eebf9de564d309f015781f800dfb25df6";
 const Q12: &str = "15982cb0ad1e19d65de4f8f7036c4974bf7e86b1f19b5491e6af68cbe3edc963";
 const SEMANTIC_PLAN: &str = "f064ff8ee1153f7047635c01c0993aaae79fea5414c388ce9e09419c31a38728";
+const GROUPED_SEMANTIC_PLAN: &str =
+    "b7190a09c50a610347adcf5b00f742f1ea13dfdd60c07f5354ad630973f39aad";
 const BASE_EMBEDDING: u32 = 0x3e00_0000;
 const BASE_COSINE: u32 = 0x3f0a_5140;
 
@@ -72,9 +74,27 @@ fn mixed_ieee_1_plus_2_builder(embedding: u32, key_cosine: u32, chunk: usize) ->
 mod tensor_tape_census;
 
 fn mixed_gate_builder(embedding: u32, key_cosine: u32, chunk: usize, gate: u32) -> SourceBuilder {
+    mixed_projection_builder(embedding, key_cosine, chunk, gate, false)
+}
+
+fn mixed_projection_builder(
+    embedding: u32,
+    key_cosine: u32,
+    chunk: usize,
+    gate: u32,
+    grouped: bool,
+) -> SourceBuilder {
     use WeightDtype::{Bf16, F16, F32};
+    let mut config = config(true);
+    let expected_plan = if grouped {
+        config["hidden_size"] = json!(4);
+        config["num_attention_heads"] = json!(2);
+        GROUPED_SEMANTIC_PLAN
+    } else {
+        SEMANTIC_PLAN
+    };
     let mut builder = SourceBuilder::new_with_capacity(
-        &canonical_bytes(&config(true)),
+        &canonical_bytes(&config),
         1,
         2,
         sdk::DENSE_ROPE_CHECKED_ENERGY_NUMERIC,
@@ -174,14 +194,14 @@ fn mixed_gate_builder(embedding: u32, key_cosine: u32, chunk: usize, gate: u32) 
         ("layer.0.rope_q", BASE_COSINE),
     ];
     let admitted = builder.admitted().unwrap();
-    assert_eq!(admitted.plan.digest().as_str(), SEMANTIC_PLAN);
+    assert_eq!(admitted.plan.digest().as_str(), expected_plan);
     assert_eq!(
         admitted
             .source_shapes
             .iter()
-            .map(|(name, shape)| (name.as_str(), shape.as_slice()))
+            .map(|(name, _)| name.as_str())
             .collect::<Vec<_>>(),
-        tensors.map(|(name, _, shape, _)| (name, shape)),
+        tensors.map(|(name, _, _, _)| name),
     );
     assert_eq!(
         admitted
@@ -193,8 +213,31 @@ fn mixed_gate_builder(embedding: u32, key_cosine: u32, chunk: usize, gate: u32) 
     );
 
     for (name, dtype, shape, words) in tensors {
-        assert_eq!(words.len(), elements(shape).unwrap());
         let width = if matches!(dtype, F32) { 4 } else { 2 };
+        let mut shape = shape.to_vec();
+        let mut words = words.to_vec();
+        if grouped {
+            if name.ends_with("down_proj.weight") {
+                shape[0] *= 2;
+                words.extend_from_within(..);
+            } else if shape.len() == 2 {
+                shape[1] *= 2;
+                let sign = 1 << (width * 8 - 1);
+                words = words
+                    .chunks_exact(2)
+                    .flat_map(|row| [row[0], row[1], row[1] ^ sign, row[0]])
+                    .collect();
+                if name.ends_with("q_proj.weight") || name.ends_with("o_proj.weight") {
+                    shape[0] *= 2;
+                    words.extend_from_within(..);
+                }
+            } else if name.ends_with("norm.weight") || name.ends_with("q_proj.bias") {
+                shape[0] *= 2;
+                words.extend_from_within(..);
+            }
+        }
+        assert_eq!(builder.admitted().unwrap().source_shapes[name], shape);
+        assert_eq!(words.len(), elements(&shape).unwrap());
         for (frame, words) in words.chunks(chunk).enumerate() {
             let mut payload = Vec::with_capacity(width * words.len());
             for word in words {
@@ -282,6 +325,39 @@ fn mixed_ieee_1_plus_2_matches_independent_program_pin() {
     assert_eq!(identities, (IEEE, Q12, SEMANTIC_PLAN, PROGRAM));
     // Same genuine import; only the independent expected program pin changes.
     assert_ne!(identities, (IEEE, Q12, SEMANTIC_PLAN, AFFINE_ONLY_NEGATIVE));
+}
+
+#[test]
+fn mixed_ieee_grouped_1_plus_2_matches_independent_program_pin() {
+    use super::super::OnlineSchedule;
+    use pllm_types::Digest;
+
+    // Independent file-backed coefficient replay in test_program_pin_reference.py.
+    const IEEE: &str = "d56789277fb9d40e5dd3c02388708112a9469919e30ed9351caeb3b766e81884";
+    const Q12: &str = "75f9638cab8099400cc6b6054bfc810215c59f0a838fd113d305f2037a146460";
+    const LEDGER: &str = "780f18a190ba6606f302dd3b2aa508f7a9b01db44bf35bcd9e4718f5b534b271";
+    const PROGRAM: &str = "0d26343516542dc8d1d6980aeae0533e9d6433701caa1b82d609c94f52d5b00b";
+
+    let builder = mixed_projection_builder(BASE_EMBEDDING, BASE_COSINE, 3, 0xb800, true);
+    assert_eq!(
+        builder.admitted().unwrap().plan.digest().as_str(),
+        GROUPED_SEMANTIC_PLAN
+    );
+    let imported = builder
+        .seal_with_schedule(OnlineSchedule::TensorV1)
+        .unwrap();
+    assert_eq!(Digest::from_sha256(imported.input_digest).as_str(), IEEE);
+    let program = imported.program;
+    assert_eq!(Digest::from_sha256(program.source_digest()).as_str(), Q12);
+    let key = &program.source.tensors()[7];
+    assert!(key.is_file_backed());
+    assert_eq!(key.shape(), [2, 4]);
+    assert_eq!(program.nodes[19].shape, [1, 2, 4]); // Grouped head merge.
+    assert_eq!(
+        Digest::from_sha256(program.energy.as_ref().unwrap().digest()).as_str(),
+        LEDGER
+    );
+    assert_eq!(Digest::from_sha256(program.digest()).as_str(), PROGRAM);
 }
 
 #[test]
