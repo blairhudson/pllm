@@ -32,6 +32,7 @@ BLOCK_WIDE_WORKING_ALLOWANCE = 64 << 20
 # contexts, client key streaming, native operation scratch and the driver.
 COMPOSED_RSS_BASIS = (11 * 216 + 1536) << 20
 COMPOSED_NORMALIZATION_LIVE_TOWERS = 540
+COMPOSED_GAIN_ARMS = ("baseline", "pre", "post", "pre64")
 
 
 def packed_refresh_memory_quote(fixture_bytes, plan_bytes, *, retained_bytes=0):
@@ -305,7 +306,7 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
                 or attention_block is not None or evaluator_centered or unary or unary_dense
                 or composed_attention or continuation_quote is not None
                 or (composed_gain_42 is not None and (
-                    post_mlp_42 or composed_gain_42 not in ("baseline", "pre", "post")
+                    post_mlp_42 or composed_gain_42 not in COMPOSED_GAIN_ARMS
                     or type(rms_scratch_fd) is not int or rms_scratch_fd < 3))):
             raise ValueError("post-MLP 42 requires its own Darwin resource-supervised packed plan")
         mode.append("--post-mlp-42" if post_mlp_42 else f"--post-mlp-gain-42={composed_gain_42}")

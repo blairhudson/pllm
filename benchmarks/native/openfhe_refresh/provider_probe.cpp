@@ -1416,6 +1416,7 @@ struct ComposedGain {
     std::size_t plan_bytes;
     const char* plan_digest;
     uint16_t rms_records;
+    uint32_t reduction_gain;
 
     std::string binding() const {
         return std::string(1, static_cast<char>(arm)) + rms_fixture_digest + plan_digest;
@@ -1424,9 +1425,10 @@ struct ComposedGain {
 
 const ComposedGain& composed_gain(uint8_t arm) {
     static constexpr ComposedGain arms[] = {
-        {0, rms_plan_bytes, rms_plan_digest, 114},
-        {1, 2656018, "8ac410b4fe52e9e7fe349e80953fae6f40278fba11cbc3a7c3ec2bddf9368b33", 118},
-        {2, 2656018, "301f721ca48b98c512f8dfc645d14518922e395e7c84d1c620ed85129d865ea6", 118},
+        {0, rms_plan_bytes, rms_plan_digest, 114, 1},
+        {1, 2656018, "8ac410b4fe52e9e7fe349e80953fae6f40278fba11cbc3a7c3ec2bddf9368b33", 118, 16},
+        {2, 2656018, "301f721ca48b98c512f8dfc645d14518922e395e7c84d1c620ed85129d865ea6", 118, 16},
+        {3, 2656042, "bd5a8c52ec3e4b250dc003378b24169ed0c54caeff6dd43f494628f5eabce4cc", 120, 64},
     };
     require(arm < sizeof(arms) / sizeof(arms[0]), "invalid generated composed gain arm");
     return arms[arm];
@@ -2397,9 +2399,9 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
         }
         std::string{}.swap(generated_bytes);
         // The pinned operands are bounded by 1/16, and the original plan
-        // multiplies by 16 before squaring. Bound both gained reductions
+        // multiplies by 16 before squaring. Bound the pinned reduction
         // by 128 unit squares times the extra gain, then the masked affine.
-        const auto reduction_gain = gain->arm == 0 ? 1 : 16;
+        const auto reduction_gain = gain->reduction_gain;
         const auto reduced_bound = 128.0 * reduction_gain;
         check_ideal_slot_headroom(context, post_mlp_input_towers, 2, 1);
         check_ideal_slot_headroom(context, post_mlp_input_towers - 1, 1, reduced_bound);

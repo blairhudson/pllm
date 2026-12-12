@@ -17,6 +17,7 @@ from examples.benchmarks import openfhe_post_mlp_42 as control
 from examples.benchmarks.openfhe_ckks_continuation import RoundedArithmetic, _schedule_quote
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
 from examples.benchmarks.openfhe_post_rms_gamma_order import replay
+from examples.benchmarks.openfhe_refresh_roles import COMPOSED_GAIN_ARMS
 from pllm.runtime.ckks_mlp import _dense_tiles
 
 
@@ -47,7 +48,7 @@ ARMS = {
         "016ede8a8199c66850fab46efeba5a5f4fb1df755a2ec53f3f67e541588b1c08",
     ),
 }
-# CPU-only; these are deliberately separate from the live arm selectors.
+# Clear comparison pins; only pre64 is also bound as a generated live arm.
 HIGHER_GAIN_PINS = {
     32: (
         "ccd8e98e3a35c719c3e1f8f8a066899495819060e9d55c65968969e0b6621500",
@@ -496,13 +497,17 @@ def _prefix_headroom(source, records, values, gain):
 
 def higher_gain_comparison():
     """Compare the pinned 32× and 64× pre-rotation plans on CPU only."""
-    data, legacy, expected, schedule = control.fixture()
+    return _higher_gain_comparison(*control.fixture(), gains=HIGHER_GAIN_PINS)
+
+
+def _higher_gain_comparison(data, legacy, expected, schedule, *, gains):
     source, original, suffix = _pinned_fixture(data, legacy, schedule)
     silu, offset = _records(suffix, 0, 26)
     tables = np.frombuffer(suffix, dtype="<f8", offset=offset).reshape(3, control.WIDTH, control.WIDTH)
     baseline_quote = _resource_quote(data, legacy, schedule, expected)
     plans, results = {}, {}
-    for gain, (prefix_digest, rms_digest, plan_digest) in HIGHER_GAIN_PINS.items():
+    for gain in gains:
+        prefix_digest, rms_digest, plan_digest = HIGHER_GAIN_PINS[gain]
         doublings = _gain_steps(gain)
         count = 114 + doublings
         parts, phases, outputs, headroom = [], [], [], []
@@ -560,13 +565,18 @@ def higher_gain_comparison():
 
 
 def live(probe, arm):
-    if arm not in ARMS:
+    if arm not in COMPOSED_GAIN_ARMS:
         raise ValueError("invalid generated composed gain arm")
     data, legacy, expected, schedule = control.fixture()
-    plans, clear = _comparison(data, legacy, expected, schedule)
-    plan = plans[arm]
+    if arm == "pre64":
+        plans, clear = _higher_gain_comparison(data, legacy, expected, schedule, gains=(64,))
+        selected = clear["arms"][64]
+        plan = plans[64]
+    else:
+        plans, clear = _comparison(data, legacy, expected, schedule)
+        selected = clear["arms"][arm]
+        plan = plans[arm]
     del plans, legacy
-    selected = clear["arms"][arm]
     schedule["rms"] = selected["rms_schedules"]
     schedule["rms_with_original_retained_skip"] = [
         {"live_towers": phase["original_retained_skip_live_towers"]} for phase in schedule["rms"]
@@ -606,7 +616,7 @@ def live(probe, arm):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--openfhe-probe", type=Path)
-    parser.add_argument("--arm", choices=ARMS)
+    parser.add_argument("--arm", choices=COMPOSED_GAIN_ARMS)
     clear = parser.add_mutually_exclusive_group()
     clear.add_argument("--mixed-clear", action="store_true", help="run the generated 4/1/1 CPU-only comparison")
     clear.add_argument("--higher-gain-clear", action="store_true", help="run the 32x/64x generated 4/4 CPU-only comparison")

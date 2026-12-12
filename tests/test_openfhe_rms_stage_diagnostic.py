@@ -345,6 +345,7 @@ def test_generated_selector_cannot_be_combined_with_existing_modes(monkeypatch, 
     ("--rms-stage-42=double:1:21", {"rms_stage_42": ("double", 1, 21)}),
     ("--post-mlp-42", {"post_mlp_42": True}),
     ("--post-mlp-gain-42=pre", {"composed_gain_42": "pre"}),
+    ("--post-mlp-gain-42=pre64", {"composed_gain_42": "pre64"}),
 ])
 def test_both_roles_receive_the_same_isolated_selector(monkeypatch, selection, options):
     monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))

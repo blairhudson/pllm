@@ -542,6 +542,7 @@ fn run_composed_gain(
         "baseline" => 0,
         "pre" => 1,
         "post" => 2,
+        "pre64" => 3,
         _ => return Err("invalid generated composed gain arm"),
     };
     match args {
@@ -575,10 +576,16 @@ fn run_composed_gain(
                 && evaluator_threads == Some(1) =>
         {
             if io::stdin().is_terminal() || io::stdout().is_terminal() {
-                return Err("generated composed gain evaluator requires binary input and output pipes");
+                return Err(
+                    "generated composed gain evaluator requires binary input and output pipes",
+                );
             }
             if unsafe {
-                pllm_openfhe_composed_gain_evaluator(generated_fd(plan)?, generated_fd(scratch)?, arm)
+                pllm_openfhe_composed_gain_evaluator(
+                    generated_fd(plan)?,
+                    generated_fd(scratch)?,
+                    arm,
+                )
             } != 0
             {
                 return Err("OpenFHE generated composed gain evaluator failed");

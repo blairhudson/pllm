@@ -3,7 +3,7 @@ import os
 import sys
 from fractions import Fraction
 from hashlib import blake2b, sha256
-from struct import unpack_from
+from struct import pack, unpack_from
 from subprocess import PIPE, Popen, run
 from tempfile import TemporaryFile
 from types import SimpleNamespace
@@ -377,7 +377,8 @@ def test_clear_domain_refuses_coefficient_or_epsilon_drift(index):
 
 
 @pytest.mark.parametrize("fault", [None, "numeric", "nonfinite", "role", "retirement"])
-def test_composed_gain_retains_finite_numeric_failures_only_after_role_success(monkeypatch, fault):
+@pytest.mark.parametrize("arm", ["pre", "pre64"])
+def test_composed_gain_retains_finite_numeric_failures_only_after_role_success(monkeypatch, fault, arm):
     data, legacy, expected, _ = control.fixture()
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(26))
     monkeypatch.setattr(gain.os, "fstatvfs", lambda _: SimpleNamespace(f_frsize=4096, f_bavail=1 << 20))
@@ -393,8 +394,14 @@ def test_composed_gain_retains_finite_numeric_failures_only_after_role_success(m
     def run_roles(probe, fixture, **options):
         assert probe == "probe" and fixture == data
         assert options["resources"] is not None and options["continuation_evaluator_threads"] == 1
-        assert options["composed_gain_42"] == "pre"
-        assert len(options["packed_plan"]) == len(legacy) + 48
+        assert options["composed_gain_42"] == arm
+        plan = options["packed_plan"]
+        assert len(plan) == len(legacy) + (72 if arm == "pre64" else 48)
+        if arm == "pre64":
+            assert sha256(plan).hexdigest() == "a92a3b3adca41834fba44df5ad4d20fe7ba02f1964309b35b8d1d122a6fd0faa"
+            assert blake2b(plan, digest_size=32).hexdigest() == (
+                "bd5a8c52ec3e4b250dc003378b24169ed0c54caeff6dd43f494628f5eabce4cc"
+            )
         descriptors.append(options["rms_scratch_fd"])
         if fault == "role":
             raise RuntimeError("injected role failure")
@@ -408,23 +415,61 @@ def test_composed_gain_retains_finite_numeric_failures_only_after_role_success(m
         monkeypatch.setattr(ExecutionResourceScope, "_retire", retire)
     if fault in ("role", "nonfinite", "retirement"):
         with pytest.raises((RuntimeError, ValueError), match="injected role|nonfinite|injected retirement"):
-            gain.live("probe", "pre")
+            gain.live("probe", arm)
     else:
-        report = json.loads(gain.live("probe", "pre"))
+        report = json.loads(gain.live("probe", arm))
         assert report["numeric_pass"] == (fault is None)
         assert report["checked_terminal_slots"] == 16384
         assert report["threshold_failures"]["rms_relative_l2_rows"][0] == [fault == "numeric", False, False, False]
         assert report["threshold_failures"]["rms_padding_phases"] == [fault == "numeric", False]
         assert report["threshold_failures"]["mlp_phases"] == [False, fault == "numeric"]
         quote = report["resource_quote"]
-        assert quote["plan_bytes"] == 2656018 and quote["fixture_bytes"] == 65536
-        assert quote["estimated_peak_bytes"] == 5_293_126_490
+        assert quote["plan_bytes"] == (2_656_042 if arm == "pre64" else 2_656_018)
+        assert quote["fixture_bytes"] == 65536
+        assert quote["estimated_peak_bytes"] == (5_293_126_610 if arm == "pre64" else 5_293_126_490)
+        if arm == "pre64":
+            clear = report["clear_comparison"]
+            assert clear["reduction_gain"] == 64 and clear["prefix_operations"] == 27
+            assert clear["resource_quote"] == quote
+            assert quote["payload_allowance_bytes"] == 12_917_928
+            assert quote["peak_evaluation_live_towers_including_held_results"] == 205
+            assert [(row["operations"], row["plan_bytes"], row["live_towers"]) for row in report["schedule"]["rms"]] == [
+                (120, 983_874, 193), (120, 983_874, 193),
+            ]
         assert quote["minimum_scratch_disk_bytes"] == 3 << 30
         assert quote["ciphertext_upload_bytes"] == (160 << 20) + 32
         assert quote["ciphertext_download_bytes"] == (48 << 20) + 32
     assert len(descriptors) == 1
     with pytest.raises(OSError):
         os.fstat(descriptors[0])
+
+
+@pytest.mark.parametrize("arm", ["pre64", "pre32", "unknown"])
+def test_composed_gain_cli_selects_only_bound_arms(monkeypatch, capsys, tmp_path, arm):
+    probe = tmp_path / "probe"
+    probe.touch()
+    monkeypatch.setattr(sys, "argv", ["gain", "--openfhe-probe", str(probe), "--arm", arm])
+
+    def live(binary, selection):
+        assert binary == probe and selection == "pre64"
+        return "bound"
+
+    monkeypatch.setattr(gain, "live", live)
+    if arm == "pre64":
+        gain.main()
+        assert capsys.readouterr().out == "bound"
+    else:
+        with pytest.raises(SystemExit, match="2"):
+            gain.main()
+        assert "invalid choice" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("arm", ["pre32", "unknown"])
+def test_role_driver_refuses_unbound_composed_gain_selectors(monkeypatch, arm):
+    monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
+    with pytest.raises(ValueError, match="post-MLP 42 requires its own"):
+        roles.run_roles("probe", b"fixture", packed_plan=b"plan", resources=object(),
+                        composed_gain_42=arm, continuation_evaluator_threads=1, rms_scratch_fd=3)
 
 
 @pytest.mark.parametrize("conflict", ["post_mlp_42", "identity_floor_42", "rms_stage_42", "unary", "scratch"])
@@ -442,7 +487,7 @@ def test_role_driver_refuses_composed_gain_geometry_conflicts(monkeypatch, confl
 
 @pytest.fixture(scope="module")
 def composed_generated():
-    return control.fixture()[0], gain.comparison()[0]
+    return control.fixture()[0], {**gain.comparison()[0], "pre64": gain.higher_gain_comparison()[0][64]}
 
 
 @pytest.fixture
@@ -500,8 +545,50 @@ def test_composed_native_refuses_wrong_plan_before_admission(composed_native_pro
         os.close(scratch)
 
 
-def _composed_admission(data, plan):
-    return b"\1" + b"".join(blake2b(value, digest_size=32).hexdigest().encode() for value in (data, plan)) + bytes(32)
+@pytest.mark.parametrize("arm", ["pre32", "unknown"])
+def test_composed_native_refuses_unbound_selector(composed_native_probe, arm):
+    result = run(
+        [composed_native_probe, "refresh-evaluator-v1", "--packed-inputs",
+         f"--post-mlp-gain-42={arm}", "--evaluator-threads=1"],
+        input=b"", capture_output=True, timeout=10,
+    )
+    assert result.returncode != 0 and not result.stdout and b"invalid generated composed gain arm" in result.stderr
+
+
+@pytest.mark.parametrize("fault", ["cross-arm", "changed-gain"])
+def test_composed_native_pre64_rejects_unbound_plan(composed_native_probe, composed_generated, tmp_path, fault):
+    _, plans = composed_generated
+    plan = plans["pre64"]
+    if fault == "cross-arm":
+        plan = plans["pre"]
+    else:
+        # Keep the exact byte length and graph; change the first affine coefficient from /64 to /32.
+        records, _ = gain._records(plan, 0, 120)
+        affine = gain.AFFINE_RECORD - 1 + 6
+        offset = 2 + sum(map(len, records[:affine])) + 6
+        coefficient, = unpack_from("<d", plan, offset)
+        assert coefficient != 0
+        plan = plan[:offset] + pack("<d", 2 * coefficient) + plan[offset + 8:]
+        assert len(plan) == len(plans["pre64"])
+    scratch = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with TemporaryFile() as stream:
+            stream.write(plan)
+            stream.seek(0)
+            result = run(
+                [composed_native_probe, "refresh-evaluator-v1", str(stream.fileno()), str(scratch),
+                 "--packed-inputs", "--post-mlp-gain-42=pre64", "--evaluator-threads=1"],
+                input=b"", pass_fds=(stream.fileno(), scratch), capture_output=True, timeout=30,
+            )
+        assert result.returncode != 0 and not result.stdout
+        assert b"plan does not match the generated composed gain arm" in result.stderr
+    finally:
+        os.close(scratch)
+
+
+def _composed_admission(data, plan, arm="pre"):
+    arm_id = {"pre": b"\1", "pre64": b"\3"}[arm]
+    return arm_id + b"".join(blake2b(value, digest_size=32).hexdigest().encode() for value in (data, plan)) + bytes(32)
 
 
 def _composed_confirmation(admission, tag):
@@ -510,9 +597,12 @@ def _composed_confirmation(admission, tag):
 
 
 @pytest.mark.parametrize("fault", ["legacy-marker", "cross-arm", "fixture", "plan", "epoch"])
-def test_composed_native_client_withholds_material_on_binding_fault(composed_native_probe, composed_generated, fault):
+@pytest.mark.parametrize("arm", ["pre", "pre64"])
+def test_composed_native_client_withholds_material_on_binding_fault(
+    composed_native_probe, composed_generated, fault, arm,
+):
     data, plans = composed_generated
-    admission = _composed_admission(data, plans["post" if fault == "plan" else "pre"])
+    admission = _composed_admission(data, plans["post" if fault == "plan" else arm], arm)
     if fault == "cross-arm":
         admission = b"\2" + admission[1:]
     elif fault == "fixture":
@@ -525,7 +615,7 @@ def test_composed_native_client_withholds_material_on_binding_fault(composed_nat
             inputs.seek(0)
             with Popen(
                 [composed_native_probe, "refresh-client-v1", str(req_w), str(reply_r), "--packed-inputs",
-                 "--post-mlp-gain-42=pre"], stdin=inputs, stdout=PIPE, stderr=PIPE, pass_fds=(req_w, reply_r),
+                 f"--post-mlp-gain-42={arm}"], stdin=inputs, stdout=PIPE, stderr=PIPE, pass_fds=(req_w, reply_r),
             ) as client:
                 try:
                     os.write(reply_w, (b"\x66" if fault == "legacy-marker" else b"\x7b") + admission)
@@ -549,23 +639,24 @@ def test_composed_native_client_withholds_material_on_binding_fault(composed_nat
 
 
 @pytest.mark.parametrize("fault", ["cross-arm", "challenge", "epoch"])
+@pytest.mark.parametrize("arm", ["pre", "pre64"])
 def test_composed_native_evaluator_refuses_wrong_peer_before_key_payload(
-    composed_native_probe, composed_generated, fault,
+    composed_native_probe, composed_generated, fault, arm,
 ):
     data, plans = composed_generated
     req_r, req_w = os.pipe()
     scratch = os.open(os.environ.get("TMPDIR", "/tmp"), os.O_RDONLY | os.O_DIRECTORY)
     try:
         with TemporaryFile() as plan:
-            plan.write(plans["pre"])
+            plan.write(plans[arm])
             plan.seek(0)
             with Popen(
                 [composed_native_probe, "refresh-evaluator-v1", str(plan.fileno()), str(scratch),
-                 "--packed-inputs", "--post-mlp-gain-42=pre", "--evaluator-threads=1"],
+                 "--packed-inputs", f"--post-mlp-gain-42={arm}", "--evaluator-threads=1"],
                 stdin=req_r, stdout=PIPE, stderr=PIPE, pass_fds=(plan.fileno(), scratch),
             ) as evaluator:
                 try:
-                    expected = _composed_admission(data, plans["pre"])
+                    expected = _composed_admission(data, plans[arm], arm)
                     wire = _receive_handshake(evaluator.stdout.fileno(), 1 + len(expected), 30)
                     assert wire[:-32] == b"\x7b" + expected[:-32]
                     admission, tag = wire[1:], b"1" * 32
@@ -593,13 +684,15 @@ def test_composed_native_evaluator_refuses_wrong_peer_before_key_payload(
             os.close(fd)
 
 
-def test_composed_native_refuses_reencrypted_skip(composed_native_probe):
+@pytest.mark.parametrize("arm", ["pre", "pre64"])
+def test_composed_native_refuses_reencrypted_skip(composed_native_probe, arm):
     result = run(
         [sys.executable, "-m", "examples.benchmarks.openfhe_post_mlp_gain",
-         "--openfhe-probe", composed_native_probe, "--arm", "pre"],
+         "--openfhe-probe", composed_native_probe, "--arm", arm],
         env={**os.environ, "PLLM_OPENFHE_TEST_SUBSTITUTE_POST_MLP_REPLAY": "1"},
         capture_output=True, timeout=300,
     )
     assert result.returncode != 0 and not result.stdout
     assert result.stderr.count(b"post-MLP terminal tiles ready peak_rss_bytes=") == 1, result.stderr
     assert b"post-MLP replay ciphertext differs from its phase RMS input" in result.stderr
+    assert b"evaluator keys retired peak_rss_bytes=" not in result.stderr
