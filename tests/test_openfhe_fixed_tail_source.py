@@ -2,6 +2,7 @@ from dataclasses import replace
 from decimal import Decimal, localcontext
 from fractions import Fraction
 from hashlib import sha256
+import hmac
 
 import numpy as np
 import pytest
@@ -220,3 +221,85 @@ def test_fixed_tail_rejects_missing_or_wrong_scope_proof(operands, binding, proo
         verify = lambda _: False
     with pytest.raises(ValueError, match="proof missing or out of scope"):
         source.replay_fixed_tail(operands, binding, execution_sha256=execution, proof=proof, verify_proof=verify)
+
+
+class _NoncanonicalDigest(str):
+    def __eq__(self, other):
+        pytest.fail("digest subclass reached equality")
+
+    def __ne__(self, other):
+        pytest.fail("digest subclass reached inequality")
+
+
+@pytest.mark.parametrize("field", ["source_sha256", "enclosure_sha256", "execution_sha256"])
+def test_fixed_tail_rejects_authentic_noncanonical_scope_before_verifier(
+    operands, binding, proof, monkeypatch, field,
+):
+    def tag(claim):
+        scope = claim.scope
+        message = "|".join((scope.source_sha256, scope.enclosure_sha256,
+                            scope.execution_sha256, str(claim.row_l2_bound))).encode("ascii")
+        return hmac.digest(b"generated-only proof fixture key", message, "sha256")
+
+    def verify(claim):
+        calls.append("verifier")
+        return hmac.compare_digest(claim.evidence, tag(claim))
+
+    def replay(*_):
+        calls.append("replay")
+
+    expected_execution = proof.scope.execution_sha256
+    different_digest = sha256(f"different {field}".encode()).hexdigest()
+    if field == "execution_sha256":
+        # The signature authenticates execution A, while replay requests B.
+        expected_execution = different_digest
+        different_digest = proof.scope.execution_sha256
+    signed = replace(proof, scope=replace(proof.scope, **{field: different_digest}))
+    signed = replace(signed, evidence=tag(signed))
+    noncanonical = replace(signed, scope=replace(signed.scope, **{field: _NoncanonicalDigest(different_digest)}))
+    assert noncanonical.evidence is signed.evidence
+    assert hmac.compare_digest(noncanonical.evidence, tag(noncanonical))
+    monkeypatch.setattr(source, "fixed_tail_clear", replay)
+
+    for claim in (signed, noncanonical):
+        calls = []
+        with pytest.raises(ValueError, match="proof missing or out of scope"):
+            source.replay_fixed_tail(
+                operands, binding, execution_sha256=expected_execution, proof=claim, verify_proof=verify,
+            )
+        assert calls == []
+
+
+@pytest.mark.parametrize("digest", [_NoncanonicalDigest("0" * 64), "A" * 64, "0" * 63, "g" * 64, b"0" * 64])
+def test_fixed_tail_rejects_noncanonical_source_digest(operands, binding, digest):
+    with pytest.raises(ValueError, match="source binding type or digest"):
+        source.enclose_fixed_tail(operands, replace(binding, sha256=digest))
+
+
+@pytest.mark.parametrize("which", ["source", "scope", "proof"])
+def test_fixed_tail_rejects_substitute_objects_before_field_access(operands, binding, proof, which):
+    if which == "source":
+        class Substitute(source.FixedTailSource):
+            def __getattribute__(self, name):
+                pytest.fail(f"source substitute field accessed: {name}")
+
+        binding = Substitute(binding.tokens, binding.positions, binding.phases, binding.sha256)
+    elif which == "scope":
+        class Substitute(source.ProtectedResidualScope):
+            def __getattribute__(self, name):
+                pytest.fail(f"scope substitute field accessed: {name}")
+
+        scope = proof.scope
+        proof = replace(proof, scope=Substitute(scope.source_sha256, scope.enclosure_sha256, scope.execution_sha256))
+    else:
+        class Substitute(source.ProtectedResidualProof):
+            def __getattribute__(self, name):
+                pytest.fail(f"proof substitute field accessed: {name}")
+
+        proof = Substitute(proof.scope, proof.row_l2_bound, proof.evidence)
+
+    def verify(_):
+        pytest.fail("substitute object reached verifier")
+
+    with pytest.raises(ValueError, match="source binding type or digest|proof missing or out of scope"):
+        source.replay_fixed_tail(operands, binding, execution_sha256="0" * 64, proof=proof, verify_proof=verify)

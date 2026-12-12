@@ -95,13 +95,27 @@ def descriptor_operand_digest(staged):
     return _operand_digest(_snapshot(staged))
 
 
+def _is_sha256(value):
+    return (type(value) is str and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value))
+
+
+def _source_digest(binding):
+    if type(binding) is not FixedTailSource or not _is_sha256(binding.sha256):
+        raise ValueError("fixed-tail source binding type or digest differs")
+    return binding.sha256
+
+
 def _bind(staged, binding):
-    if ((binding.tokens, binding.positions, binding.phases) != (CHECKPOINT_TOKENS, POSITIONS, MIXED_PHASES)
-            or any(type(x) is not int for x in (*binding.tokens, *binding.positions,
-                                               *(x for pair in binding.phases for x in pair)))):
+    expected_digest = _source_digest(binding)
+    tokens, positions, phases = binding.tokens, binding.positions, binding.phases
+    if (any(type(x) is not tuple for x in (tokens, positions, phases))
+            or any(type(pair) is not tuple for pair in phases)
+            or any(type(x) is not int for x in (*tokens, *positions, *(x for pair in phases for x in pair)))
+            or (tokens, positions, phases) != (CHECKPOINT_TOKENS, POSITIONS, MIXED_PHASES)):
         raise ValueError("fixed-tail token, absolute position or phase binding differs")
     snapshot = _snapshot(staged)
-    if _operand_digest(snapshot) != binding.sha256:
+    if _operand_digest(snapshot) != expected_digest:
         raise ValueError("fixed-tail descriptor operand digest differs")
     return snapshot
 
@@ -161,8 +175,8 @@ def enclose_fixed_tail(staged, binding):
 
 def protected_residual_scope(binding, phases, execution_sha256):
     """Bind external evidence to exact operands, six boxes and protected execution."""
-    if (type(execution_sha256) is not str or len(execution_sha256) != 64
-            or any(c not in "0123456789abcdef" for c in execution_sha256)):
+    source_sha256 = _source_digest(binding)
+    if not _is_sha256(execution_sha256):
         raise ValueError("fixed-tail protected execution digest differs")
     if tuple((phase.prefix, phase.rows) for phase in phases) != MIXED_PHASES:
         raise ValueError("fixed-tail protected residual phase binding differs")
@@ -171,7 +185,17 @@ def protected_residual_scope(binding, phases, execution_sha256):
         slots.astype("<f8", copy=False) for phase in phases
         for slots in (phase.residual, phase.ideal_lower, phase.ideal_upper)
     ))
-    return ProtectedResidualScope(binding.sha256, enclosure_sha256, execution_sha256)
+    return ProtectedResidualScope(source_sha256, enclosure_sha256, execution_sha256)
+
+
+def _matches_scope(claim, expected):
+    # Dataclass equality delegates to its fields. Refuse custom comparison
+    # behavior before comparing anything authenticated by the verifier.
+    return (type(claim) is ProtectedResidualScope
+            and all(_is_sha256(digest) for digest in (
+                claim.source_sha256, claim.enclosure_sha256, claim.execution_sha256,
+            ))
+            and claim == expected)
 
 
 def replay_fixed_tail(staged, binding, *, execution_sha256, proof=None, verify_proof=None):
@@ -184,8 +208,7 @@ def replay_fixed_tail(staged, binding, *, execution_sha256, proof=None, verify_p
     snapshot = _bind(staged, binding)
     phases = _phases(snapshot)
     scope = protected_residual_scope(binding, phases, execution_sha256)
-    if (type(proof) is not ProtectedResidualProof or type(proof.scope) is not ProtectedResidualScope
-            or proof.scope != scope
+    if (type(proof) is not ProtectedResidualProof or not _matches_scope(proof.scope, scope)
             or type(proof.row_l2_bound) is not Fraction or not 0 <= proof.row_l2_bound <= UPSTREAM_L2
             or type(proof.evidence) is not bytes or not proof.evidence
             or verify_proof is None or verify_proof(proof) is not True):
