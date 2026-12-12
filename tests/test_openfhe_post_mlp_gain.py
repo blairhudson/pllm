@@ -300,23 +300,73 @@ def test_mixed_generated_refuses_input_contradictions(monkeypatch, fault, messag
 
 
 @pytest.mark.parametrize(("terminal", "slot", "value", "message"), [
-    (0, 1, 2**-42, "nonzero mixed generated terminal padding"),
-    (1, 3, 2**-42, "nonzero mixed generated terminal padding"),
-    (1, 0, np.nan, "nonfinite mixed generated terminal"),
-    (0, 0, 1e-4, "mixed generated RMS exceeds output bounds"),
-    (1, 0, 1e-4, "mixed generated MLP exceeds output bound"),
+    (0, 1, 2**-42, "clear_padding"),
+    (1, 3, 2**-42, "clear_padding"),
+    (1, 0, np.nan, "nonfinite"),
+    (0, 0, 1e-4, "rms_row_relative"),
+    (1, 0, 1e-4, "mlp_all"),
 ])
 def test_mixed_generated_refuses_decode_terminal_contradictions(monkeypatch, terminal, slot, value, message):
     validate = gain._mixed_terminal_report
 
-    def corrupt_decode(actual, expected, active_rows):
-        if active_rows == 1:
+    def corrupt_decode(actual, expected, phase, *, mode):
+        if phase is gain._MixedPhase.FIRST_DECODE:
             actual[terminal, slot] += value
-        return validate(actual, expected, active_rows)
+        return validate(actual, expected, phase, mode=mode)
 
     monkeypatch.setattr(gain, "_mixed_terminal_report", corrupt_decode)
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(gain._MixedTerminalRefused, match=f"^mixed_terminal_refused clear 1 5 1 {message}$"):
         gain.mixed_comparison()
+
+
+def test_mixed_terminal_exact_allowlist():
+    suffixes = "shape nonfinite reference_padding rms_row_relative rms_padding mlp_padding mlp_all".split()
+    expected = {
+        f"mixed_terminal_refused {mode} {phase} {suffix}".encode()
+        for mode in ("clear", "encrypted") for phase in ("0 4 4", "1 5 1", "2 6 1")
+        for suffix in suffixes + (["clear_padding"] if mode == "clear" else [])
+    }
+    assert gain.MIXED_REFUSAL_ALLOWLIST == expected
+    for line in expected:
+        assert b" " + line not in expected and line + b"\n" not in expected and line + b" 1e-4" not in expected
+
+
+@pytest.mark.parametrize("mode", list(gain._MixedMode))
+@pytest.mark.parametrize("phase", list(gain._MixedPhase))
+def test_mixed_terminal_first_criterion_and_phase(mode, phase):
+    index, prefix, rows = phase.value
+    expected = np.zeros((2, control.SLOTS))
+    expected[0, :rows] = 1
+    actual = expected.copy()
+    actual[0, 0] = actual[0, rows] = actual[1, rows] = actual[1, 0] = 2
+    expected[1, rows] = 2
+    actual[1, -1] = np.nan
+
+    def refuses(criterion, value=actual):
+        with pytest.raises(gain._MixedTerminalRefused) as refusal:
+            gain._mixed_terminal_report(value, expected, phase, mode=mode)
+        assert str(refusal.value) == f"mixed_terminal_refused {mode.value} {index} {prefix} {rows} {criterion}"
+
+    refuses("shape", actual[:, :-1])
+    refuses("nonfinite")
+    actual[1, -1] = 0
+    refuses("reference_padding")
+    expected[1, rows] = 0
+    if mode is gain._MixedMode.CLEAR:
+        refuses("clear_padding")
+        actual[:, rows] = 0
+    refuses("rms_row_relative")
+    actual[0, 0] = 1
+    if mode is gain._MixedMode.ENCRYPTED:
+        refuses("rms_padding")
+        actual[0, rows] = 0
+        refuses("mlp_padding")
+        actual[1, rows] = 0
+    refuses("mlp_all")
+    actual[1, 0] = 0
+    assert gain._mixed_terminal_report(actual, expected, phase, mode=mode)["checked_terminal_slots"] == 8192
+    expected[0, 0] = actual[0, 0] = 0
+    refuses("rms_row_relative")  # Zero reference norm is a refusal without a NumPy warning.
 
 
 def test_mixed_generated_refuses_packed_plan_drift(monkeypatch):
@@ -343,7 +393,9 @@ def test_mixed_generated_decode_refuses_prefill_mask():
         gain._replay_rms(decode, records, 16, active_rows=1)
 
 
-@pytest.mark.parametrize("fault", [None, "late-child", "short-decode", "padding", "retirement", "final-sample"])
+@pytest.mark.parametrize("fault", [
+    None, "late-child", "short-decode", "padding", "retirement", "final-sample", "padding-and-final-sample",
+])
 def test_mixed_private_reply_publication(monkeypatch, tmp_path, capsys, fault):
     data, plan, expected, schedule, clear = gain._mixed_live_fixture()
     assert len(data) == 98_304 and len(plan) == 3_639_880
@@ -362,7 +414,7 @@ def test_mixed_private_reply_publication(monkeypatch, tmp_path, capsys, fault):
     scratch = []
     actual = expected.copy()
     # The native oracle tolerates CKKS noise in unused rows.
-    actual[1, 0, 1] = 1e-4 if fault == "padding" else 2**-42
+    actual[1, 0, 1] = 1e-4 if fault in ("padding", "padding-and-final-sample") else 2**-42
 
     def run_roles(binary, fixture, **options):
         assert binary == probe and fixture == data and options["packed_plan"] == plan
@@ -379,12 +431,25 @@ def test_mixed_private_reply_publication(monkeypatch, tmp_path, capsys, fault):
     monkeypatch.setattr(control, "run_roles", run_roles)
     if fault == "retirement":
         monkeypatch.setattr(ExecutionResourceScope, "_retire", fail)
-    elif fault == "final-sample":
+    elif fault in ("final-sample", "padding-and-final-sample"):
         monkeypatch.setattr(ExecutionResourceScope, "finish", fail)
-    if fault:
+    if fault == "padding":
+        def finish_and_check(scope):
+            with pytest.raises(OSError):
+                os.fstat(scratch[0])
+            assert scope._scopefull.records["retire"].action_ack
+            finish(scope)
+            assert scope.final_ack == scope.final_request > 0
+
+        finish = ExecutionResourceScope.finish
+        monkeypatch.setattr(ExecutionResourceScope, "finish", finish_and_check)
+        with pytest.raises(SystemExit, match="^mixed_terminal_refused encrypted 1 5 1 rms_padding$"):
+            gain.main()
+        assert capsys.readouterr() == ("", "")
+    elif fault:
         with pytest.raises((RuntimeError, ValueError), match={
-            "late-child": "late child", "short-decode": "reshape", "padding": "RMS exceeds",
-            "retirement": "retirement", "final-sample": "final-sample",
+            "late-child": "late child", "short-decode": "reply length",
+            "retirement": "retirement", "final-sample": "final-sample", "padding-and-final-sample": "final-sample",
         }[fault]):
             gain.main()
         assert capsys.readouterr().out == ""

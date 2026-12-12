@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+from enum import Enum
 from fractions import Fraction
 from hashlib import blake2b, sha256
 from math import log2
@@ -24,7 +25,48 @@ from pllm.runtime.ckks_mlp import _dense_tiles
 FIXTURE_SHA256 = "5ec6dd9bd87ae48eb12b79437d0fa5814f30957e78be5de7fd7f6d9a0da5705f"
 MIXED_FIXTURE_SHA256 = "9073dc5411b9985365937e80fba18e72d33daebc0ff9976e6faa0bb68b3fd435"
 MIXED_PLAN_SHA256 = "141f084e065343f554f678bc8f16a5a7c36a9b41ef15c31577c4ffd8de5d43b0"
-MIXED_PHASES = ((4, 4), (5, 1), (6, 1))  # (prefix length, active rows starting at lane zero)
+
+
+class _MixedPhase(Enum):
+    PREFILL = (0, 4, 4)
+    FIRST_DECODE = (1, 5, 1)
+    SECOND_DECODE = (2, 6, 1)
+
+
+class _MixedMode(Enum):
+    CLEAR = "clear"
+    ENCRYPTED = "encrypted"
+
+
+class _MixedCriterion(Enum):
+    SHAPE = "shape"
+    NONFINITE = "nonfinite"
+    REFERENCE_PADDING = "reference_padding"
+    CLEAR_PADDING = "clear_padding"
+    RMS_ROW_RELATIVE = "rms_row_relative"
+    RMS_PADDING = "rms_padding"
+    MLP_PADDING = "mlp_padding"
+    MLP_ALL = "mlp_all"
+
+
+MIXED_PHASES = tuple(phase.value[1:] for phase in _MixedPhase)
+# Exact lines for a supervisor to recognize after child retirement and scratch cleanup.
+_MIXED_REFUSAL_LINES = {
+    (mode, phase, criterion): (
+        f"mixed_terminal_refused {mode.value} {phase.value[0]} {phase.value[1]} {phase.value[2]} {criterion.value}"
+    )
+    for mode in _MixedMode for phase in _MixedPhase for criterion in _MixedCriterion
+    if mode is _MixedMode.CLEAR or criterion is not _MixedCriterion.CLEAR_PADDING
+}
+MIXED_REFUSAL_ALLOWLIST = frozenset(line.encode("ascii") for line in _MIXED_REFUSAL_LINES.values())
+
+
+class _MixedTerminalRefused(ValueError):
+    def __init__(self, mode, phase, criterion):
+        self.key = mode, phase, criterion
+        super().__init__(_MIXED_REFUSAL_LINES[self.key])
+
+
 OPERANDS = (
     "9e3875b2767966f5d98ed508b6fd94a025d5022a9c1816205c3ceeca83d2fde7",
     "80b5d12228c3f16a9c068f30ab5451f730a533a8b86cef4b36f890eae775f0fc",
@@ -317,25 +359,39 @@ def _packed_mlp_replay(source, rms, silu, tables, active_rows):
     return arithmetic.add(arithmetic.encode(source), arithmetic.encode(delta)), gate * control.GATE_RANGE
 
 
-def _mixed_terminal_report(actual, expected, active_rows, *, encrypted=False):
+def _mixed_terminal_report(actual, expected, phase, *, mode):
+    if type(phase) is not _MixedPhase or type(mode) is not _MixedMode:
+        raise ValueError("invalid mixed generated terminal binding")
+    _, _, active_rows = phase.value
+
+    def refuse(criterion):
+        raise _MixedTerminalRefused(mode, phase, criterion)
+
     if actual.shape != (2, control.SLOTS) or expected.shape != actual.shape:
-        raise ValueError("invalid mixed generated terminal shape")
+        refuse(_MixedCriterion.SHAPE)
     if not np.isfinite(actual).all() or not np.isfinite(expected).all():
-        raise ValueError("nonfinite mixed generated terminal")
+        refuse(_MixedCriterion.NONFINITE)
     actual, expected = (value.reshape(2, control.WIDTH, control.STRIDE) for value in (actual, expected))
-    if (not encrypted and np.any(actual[..., active_rows:])) or np.any(expected[..., active_rows:]):
-        raise ValueError("nonzero mixed generated terminal padding")
-    error = np.abs(actual - expected)
-    reference_norm = np.linalg.norm(expected[0, :, :active_rows], axis=0)
-    relative = np.linalg.norm(error[0, :, :active_rows], axis=0) / reference_norm
-    padding = error[..., active_rows:].max(axis=(1, 2))
-    mlp_error = float(error[1].max())
-    if not np.isfinite(relative).all() or np.any(relative > control.RELATIVE_TARGET) or np.any(
-        padding > control.RELATIVE_TARGET
+    if np.any(expected[..., active_rows:]):
+        refuse(_MixedCriterion.REFERENCE_PADDING)
+    if mode is _MixedMode.CLEAR and np.any(actual[..., active_rows:]):
+        refuse(_MixedCriterion.CLEAR_PADDING)
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        error = np.abs(actual - expected)
+        reference_norm = np.linalg.norm(expected[0, :, :active_rows], axis=0)
+        relative = np.linalg.norm(error[0, :, :active_rows], axis=0) / reference_norm
+    if not np.isfinite(reference_norm).all() or not np.isfinite(relative).all() or np.any(
+        relative > control.RELATIVE_TARGET
     ):
-        raise ValueError("mixed generated RMS exceeds output bounds")
+        refuse(_MixedCriterion.RMS_ROW_RELATIVE)
+    padding = error[..., active_rows:].max(axis=(1, 2))
+    if padding[0] > control.RELATIVE_TARGET:
+        refuse(_MixedCriterion.RMS_PADDING)
+    if padding[1] > control.RELATIVE_TARGET:
+        refuse(_MixedCriterion.MLP_PADDING)
+    mlp_error = float(error[1].max())
     if mlp_error > control.CONTEXT_CKKS_ATOL:
-        raise ValueError("mixed generated MLP exceeds output bound")
+        refuse(_MixedCriterion.MLP_ALL)
     return {
         "checked_terminal_slots": actual.size,
         "rms_relative_l2_per_row": relative.tolist(),
@@ -361,7 +417,8 @@ def _mixed_fixture():
     silu, offset = _records(suffix, 0, 26)
     tables = np.frombuffer(suffix, dtype="<f8", offset=offset).reshape(3, control.WIDTH, control.WIDTH)
     inputs, parts, phases, phase_energies, terminals = [], [], [], [], []
-    for (prefix, active_rows), rows in zip(MIXED_PHASES, _mixed_rows(), strict=True):
+    for phase, rows in zip(_MixedPhase, _mixed_rows(), strict=True):
+        _, prefix, active_rows = phase.value
         bounds = control._row_preflight(rows, active_rows=active_rows)
         if np.any(np.abs(rows) > 1 / 16):
             raise ValueError("mixed generated residual exceeds the 1/16 ceiling")
@@ -397,7 +454,7 @@ def _mixed_fixture():
             "residual_max_abs": float(np.abs(rows).max()),
             "reduction_prefix_operations": unpack_from("<H", reduction_prefix)[0],
             "rms_schedule": dict(quote, original_retained_skip_live_towers=retained),
-            **_mixed_terminal_report(np.stack((rms, mlp)), expected, active_rows),
+            **_mixed_terminal_report(np.stack((rms, mlp)), expected, phase, mode=_MixedMode.CLEAR),
         })
 
     (near_dense, near_sparse, offset_dense, offset_sparse), (decode_sparse,), (decode_dense,) = phase_energies
@@ -593,10 +650,14 @@ def _mixed_live_fixture():
 
 
 def _mixed_live_report(output, expected):
-    actual = np.frombuffer(output, dtype="<f8").reshape(expected.shape)
+    shape = (len(_MixedPhase), 2, control.SLOTS)
+    if len(output) != np.prod(shape) * np.dtype("<f8").itemsize:
+        # A malformed whole reply is not a phase-local numerical refusal.
+        raise ValueError("invalid mixed generated reply length")
+    actual = np.frombuffer(output, dtype="<f8").reshape(shape)
     phases = [
-        _mixed_terminal_report(value, oracle, rows, encrypted=True)
-        for value, oracle, (_, rows) in zip(actual, expected, MIXED_PHASES, strict=True)
+        _mixed_terminal_report(value, oracle, phase, mode=_MixedMode.ENCRYPTED)
+        for value, oracle, phase in zip(actual, expected, _MixedPhase, strict=True)
     ]
     return {"checked_terminal_slots": sum(phase["checked_terminal_slots"] for phase in phases),
             "numeric_pass": True, "terminal_phases": phases}
@@ -624,8 +685,10 @@ def live(probe, arm):
             {"live_towers": phase["original_retained_skip_live_towers"]} for phase in schedule["rms"]
         ]
     quote = _resource_quote(data, plan, schedule, expected, private_reply=private_reply)
+    refusal = None
 
     def measure(resources):
+        nonlocal refusal
         scratch_fd = os.open(os.environ.get("TMPDIR", "/tmp"), os.O_RDONLY | os.O_DIRECTORY)
         try:
             scratch = os.fstatvfs(scratch_fd)
@@ -638,6 +701,16 @@ def live(probe, arm):
             )
         finally:
             os.close(scratch_fd)
+        if private_reply:
+            try:
+                terminals = _mixed_live_report(output, expected)
+            except _MixedTerminalRefused as error:
+                # Preserve only the allowlisted label. Complete supervision
+                # before handing it off; never stage a numeric result.
+                refusal = error.key
+                return {}
+        else:
+            terminals = _terminal_report(output, expected)
         return {
             "scope": ("encrypted generated 4/1/1 RMS and MLP tail; no KV or attention continuity"
                       if private_reply else "encrypted generated composed RMS and MLP; mixed-token domain uncertified"),
@@ -648,12 +721,17 @@ def live(probe, arm):
             "rms_target": control.RELATIVE_TARGET,
             "mlp_target": control.CONTEXT_CKKS_ATOL,
             "elapsed_seconds": perf_counter() - started,
-            **(_mixed_live_report(output, expected) if private_reply else _terminal_report(output, expected)),
+            **terminals,
         }
 
     # Legacy gain comparisons retain finite numerical failures as measurements.
     # The mixed arm requires its six-tile oracle to pass before publication.
-    return control.supervise_ckks_control(measure, quote, stage_report=control._encode_report)
+    result = control.supervise_ckks_control(
+        measure, quote, stage_report=lambda report: None if refusal is not None else control._encode_report(report),
+    )
+    if refusal is not None:
+        raise _MixedTerminalRefused(*refusal)
+    return result
 
 
 def main():
@@ -666,15 +744,18 @@ def main():
     args = parser.parse_args()
     if (args.openfhe_probe is None) != (args.arm is None):
         parser.error("--openfhe-probe and --arm must be supplied together")
-    if args.mixed_clear or args.higher_gain_clear:
-        if args.openfhe_probe is not None:
-            parser.error(f"{'--mixed-clear' if args.mixed_clear else '--higher-gain-clear'} is CPU-only")
-        report = mixed_comparison() if args.mixed_clear else higher_gain_comparison()[1]
-        print(json.dumps(report, indent=2, allow_nan=False))
-    elif args.openfhe_probe is None:
-        print(json.dumps(comparison()[1], indent=2, allow_nan=False))
-    else:
-        print(live(args.openfhe_probe.resolve(strict=True), args.arm), end="")
+    try:
+        if args.mixed_clear or args.higher_gain_clear:
+            if args.openfhe_probe is not None:
+                parser.error(f"{'--mixed-clear' if args.mixed_clear else '--higher-gain-clear'} is CPU-only")
+            report = mixed_comparison() if args.mixed_clear else higher_gain_comparison()[1]
+            print(json.dumps(report, indent=2, allow_nan=False))
+        elif args.openfhe_probe is None:
+            print(json.dumps(comparison()[1], indent=2, allow_nan=False))
+        else:
+            print(live(args.openfhe_probe.resolve(strict=True), args.arm), end="")
+    except _MixedTerminalRefused as error:
+        raise SystemExit(_MIXED_REFUSAL_LINES[error.key]) from None
 
 
 if __name__ == "__main__":
