@@ -1,6 +1,7 @@
 """Offline Qwen 1+2 source-only oracle; no runtime, compiler, or tape imports."""
 
 import argparse
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 from math import cos, prod, sin
@@ -92,11 +93,84 @@ def _checked_chunks(stream, offset, size, expected):
 
 def _shard_digests(stream, inventory, rotary, **pins):
     payloads = _authenticate(stream, inventory, **pins)
+    return _source_digests(inventory, rotary, lambda name: _checked_chunks(stream, *payloads[name]))
+
+
+def _source_digests(inventory, rotary, chunks):
     return streaming_source_digests(
-        ((name, "bf16", inventory[name], _checked_chunks(stream, *payloads[name]))
-         for name in sorted(inventory)),
+        ((name, "bf16", inventory[name], chunks(name)) for name in sorted(inventory)),
         rotary,
     )
+
+
+class RetainedShard:
+    """One descriptor and exact, sequential passes over authenticated ranges."""
+
+    def __init__(self, stream, inventory, **pins):
+        self._stream = stream
+        self._identity = self._file_identity()
+        if not stat.S_ISREG(self._identity[2]) or self._identity[3] != pins["shard_size"]:
+            raise ValueError("publisher blob is not a regular file of the pinned size")
+        self._phase = "authenticate"
+        self._budget = pins["shard_size"]
+        self._remaining = {}
+        self._active = False
+        self.bytes_read = {self._phase: 0}
+        self._payloads = _authenticate(self, inventory, **pins)
+
+    def _file_identity(self):
+        info = os.fstat(self._stream.fileno())
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
+
+    def finish_pass(self):
+        if self._active or self._remaining or self.bytes_read[self._phase] != self._budget:
+            raise ValueError("publisher pass did not exhaust its exact ranges")
+        if self._file_identity() != self._identity:
+            raise ValueError("publisher descriptor identity changed")
+
+    def begin_pass(self, phase, *, reread=None):
+        self.finish_pass()
+        if phase in self.bytes_read:
+            raise ValueError("duplicate publisher pass")
+        self._phase = phase
+        self._remaining = dict.fromkeys(self._payloads, 1)
+        if reread is not None:
+            self._remaining[reread] += 1
+        self._budget = sum(self._payloads[name][1] * count
+                           for name, count in self._remaining.items())
+        self.bytes_read[phase] = 0
+
+    def read(self, size):
+        data = self._stream.read(size)
+        self.bytes_read[self._phase] += len(data)
+        if self.bytes_read[self._phase] > self._budget:
+            raise ValueError("publisher read budget exceeded")
+        return data
+
+    def seek(self, offset):
+        self._stream.seek(offset)
+
+    def chunks(self, name):
+        if self._active or name not in self._remaining:
+            raise ValueError("unexpected publisher range read")
+        self._active = True
+        yield from _checked_chunks(self, *self._payloads[name])
+        self._active = False
+        self._remaining[name] -= 1
+        if self._remaining[name] == 0:
+            del self._remaining[name]
+
+
+@contextmanager
+def retained_shard(path, inventory, **pins):
+    def open_blob(path, flags):
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+    with open(path, "rb", buffering=0, opener=open_blob) as stream:
+        shard = RetainedShard(stream, inventory, **pins)
+        yield shard
+        shard.finish_pass()
 
 
 def pinned_rotary(plan):
@@ -153,14 +227,11 @@ def main():
         raise ValueError("full-width semantic plan pin differs")
     rotary = pinned_rotary(plan)
     inventory = {name: shape for name, shape, _ in json.loads(storage)}
-    fd = os.open(args.publisher_blob, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size != SHARD_BYTES:
-            raise ValueError("publisher blob is not a regular file of the pinned size")
-        ieee, q12 = _shard_digests(stream, inventory, rotary, shard_size=SHARD_BYTES,
-                                  shard_digest=SHARD_SHA256, header_size=HEADER_BYTES,
-                                  header_digest=HEADER_SHA256)
+    with retained_shard(args.publisher_blob, inventory, shard_size=SHARD_BYTES,
+                        shard_digest=SHARD_SHA256, header_size=HEADER_BYTES,
+                        header_digest=HEADER_SHA256) as shard:
+        shard.begin_pass("source")
+        ieee, q12 = _source_digests(inventory, rotary, shard.chunks)
     print(json.dumps({"ordered_ieee": ieee, "q12_source": q12, "semantic_plan": semantic},
                      sort_keys=True))
 

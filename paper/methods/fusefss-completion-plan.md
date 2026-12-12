@@ -135,9 +135,10 @@ uses a different numeric profile and cannot supply it.
    certificate and signed50 prefix/complete checks, including separate Q/K/V
    biases. Finish each row-extrema reduction using the matrix-wide maximum
    row energy and the already bound producer; replay ordinary and affine
-   energy and use the smaller accepted bound. Reuse the tied embedding's
-   matrix statistics for the head. Carry exact floor order through rotary,
-   grouped score dots, attention value column gathers, head merge,
+    energy and use the smaller accepted bound. Reread the tied embedding for
+    the head's row energy and signed bounds above the matrix axis cap. Carry
+    exact floor order through rotary, grouped score dots, attention value
+    column gathers, head merge,
    residuals, SiLU, and the final head, token selection and feedback. Record
    tight scalar and row-energy values (including the scalar fallback) for
    every node; the 24 SiLU intervals independently determine tape width and
@@ -145,18 +146,24 @@ uses a different numeric profile and cannot supply it.
    `crates/pllm-compiler/src/fss_decoder/{program,energy}.rs` for specification
    only. The reference's matrix-statistics reducer now accepts a one-shot row
    iterator and rejects short, extra or ragged rows.
-3. **Bound the derivation.** Use the reference's 128 KiB read chunks, at most
-   one 4,864-word row and one column-accumulator vector per reduction. For
-   deferred signed bounds retain at most one matrix's row sums (two packed
-   signed i128 values per row, up to 4,861,952 B for embedding), and only
-   bounded gamma/bias vectors and the 678-node ledger. Keep the embedding's
-   row sums until head pricing or reread that single range; the latter caps
-   logical input at 3,236,562,784 B (three shard-sized passes plus one
-   272,269,312 B embedding pass). Rehash each reread against its authenticated
-   tensor commitment. No weight spool, Q12 file, tape or replay file is needed
-   for this reference. These are algorithmic bounds, not an RSS or elapsed
-   qualification. Apply a separately reviewed execution grant before opening
-   the checkpoint.
+ 3. **Bound the derivation.** Count logical bytes on one unbuffered retained
+    descriptor: physical authentication 988,097,824 B; ordered source digests
+    988,065,536 B; Program replay 1,260,334,848 B (all payloads plus one
+    272,269,312 B tied-embedding reread). Total projection: **3,236,498,208 B**,
+    64,576 B below the earlier three-whole-shard estimate because the two
+    later passes skip the header. Rehash every range on exhaustion; check
+    descriptor identity at pass boundaries and before close. Reuse each norm
+    gamma across consecutive consumers. Keep one matrix's packed signed row
+    sums at a time (two i128 per row; maximum 4,861,952 B), up to two 4,864-word
+    rows during iterator handoff, and at most 4,864 column accumulators in
+    total (one per column, or two 896-column vectors for norm-fed projections).
+    Also account for one gamma vector, projection bias, the 678-node ledger,
+    inventories and hashes, 128 KiB raw chunks, up to 512 KiB decoded Q12 per
+    chunk, and Python's BF16 conversion scratch (up to 65,536 cached words
+    and per-chunk join references). No weight spool, Q12 file, tape or replay
+    file is needed. These are algorithmic bounds, not RSS or elapsed
+    qualification. Apply a separately reviewed execution grant before opening
+    the checkpoint.
 4. **Seal and independently compare.** Reuse `seal_nodes` and `program_digest`
    with geometry `(1,2,2,151936)` and the ordinary checked-energy/Decoder/TensorV1
    tags. Hash the Q12 source and ASCII semantic digest into the ledger context;
@@ -233,9 +240,15 @@ cargo test --locked --offline -j 1 -p pllm-compiler --lib \
   fss_decoder::import::tests::grouped_width64_attention_matches_independent_program_pin -- --exact
 ```
 
-Before any live command, check Rust parity on the generated geometry, exercise
-remaining numeric fallback cases, and integrate retained full-width
-descriptors under the read budget above.
+`retained_program_pin` now exercises the shared descriptor on a generated
+BF16 shard with an above-cap tied head. The generated test checks exact pass
+bytes, one live packed row-sum buffer, digest and identity failures, and
+close before return; its seals and Program lowering use the existing reference
+path. No full-width descriptor has been exercised. Before any live command,
+check the staged Rust differentials, bind the retained reader to the attested
+full-width inventory, semantic/rotary inputs and independently established
+IEEE/Q12 pins, and review the exact invocation, resource gates and supervised
+close/retirement publication predicate.
 
 Then reuse `qualification_frames.py::WeightSpool` and the verified reader
 handoff in `supervised_quote.py`: wait for the reader, recheck the source lock,

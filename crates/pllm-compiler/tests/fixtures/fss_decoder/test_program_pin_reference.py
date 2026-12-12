@@ -4,13 +4,17 @@ from hashlib import sha256
 from itertools import accumulate, product
 from pathlib import Path
 from struct import pack
+from weakref import ref
 
 import pytest
 
+import pinned_source_reference
+import program_pin_reference
+from oracle import ieee_q12
 from program_pin_reference import (
     Affine, Coefficients, Dot, HALF, MAX_MATRIX_AXIS, Matrix, NO_TENSOR, READ_BYTES, dot_bounds,
     ledger_row, linear_bounds, literal_coefficients, norm_bounds, program_digest, program_witness,
-    raw_linear_bounds,
+    raw_linear_bounds, retained_program_pin,
     scan_projection, scan_tied_head, seal_nodes, wide,
 )
 from semantic_plan_reference import (
@@ -25,6 +29,141 @@ GROUPED_SOURCE = "75f9638cab8099400cc6b6054bfc810215c59f0a838fd113d305f2037a1464
 GROUPED_PLAN = "b7190a09c50a610347adcf5b00f742f1ea13dfdd60c07f5354ad630973f39aad"
 GROUPED_LEDGER = "780f18a190ba6606f302dd3b2aa508f7a9b01db44bf35bcd9e4718f5b534b271"
 GROUPED_PROGRAM = "0d26343516542dc8d1d6980aeae0533e9d6433701caa1b82d609c94f52d5b00b"
+
+
+@pytest.fixture
+def retained_bf16_fixture(tmp_path):
+    height = MAX_MATRIX_AXIS + 1
+    plan = _plan({**normalized_config(), "vocab_size": height})
+    tensors = {
+        name: ("bf16", shape, tuple(pack(">f", ieee_q12(dtype, word) / 4096)[:2].hex()
+                                    for word in words))
+        for name, (dtype, shape, words) in TENSORS.items()
+    }
+    tensors[EMBEDDING] = "bf16", (height, 2), (
+        ("3e00", "be80") + ("3b80", "bc00") * (height - 2) + ("bf00", "3f20")
+    )
+    header, payload = {}, bytearray()
+    for name, (_, shape, words) in sorted(tensors.items(), reverse=True):
+        start = len(payload)
+        for word in words:
+            payload.extend(bytes.fromhex(word)[::-1])
+        header[name] = {"dtype": "BF16", "shape": list(shape), "data_offsets": [start, len(payload)]}
+    header_bytes = json.dumps(header).encode()
+    data = pack("<Q", len(header_bytes)) + header_bytes + payload
+    path = tmp_path / "generated.safetensors"
+    path.write_bytes(data)
+    inventory = {name: row["shape"] for name, row in header.items()}
+    expected_source = source_digests(tensors, ROTARY)
+    pins = dict(shard_size=len(data), shard_digest=sha256(data).hexdigest(),
+                header_size=len(header_bytes), header_digest=sha256(header_bytes).hexdigest(),
+                expected_source=expected_source,
+                expected_semantic=sha256(canonical_stream(PLAN_SCHEMA, plan)).hexdigest())
+    return path, inventory, plan, tensors, pins
+
+
+def test_retained_program_exhausts_exact_passes_and_releases_matrix_sums(
+        retained_bf16_fixture, monkeypatch):
+    path, inventory, plan, tensors, pins = retained_bf16_fixture
+    reads, streams = [], []
+    checked_chunks = pinned_source_reference._checked_chunks
+
+    def observe(stream, offset, size, expected):
+        streams.append(stream._stream)
+        reads.append((stream._phase, offset, size))
+        yield from checked_chunks(stream, offset, size, expected)
+
+    class RowSums(bytearray):
+        pass
+
+    scans = []
+
+    def observe_scan(scan):
+        def checked(*args):
+            assert all(sums() is None for sums in scans)
+            *stats, sums = scan(*args)
+            tracked = RowSums(sums)
+            scans.append(ref(tracked))
+            return *stats, tracked
+        return checked
+
+    monkeypatch.setattr(pinned_source_reference, "CHUNK_BYTES", 4094)
+    monkeypatch.setattr(pinned_source_reference, "_checked_chunks", observe)
+    for name in ("scan_projection", "scan_tied_head"):
+        monkeypatch.setattr(program_pin_reference, name,
+                            observe_scan(getattr(program_pin_reference, name)))
+    result = retained_program_pin(path, inventory, plan, ROTARY, **pins)
+    assert len({id(stream) for stream in streams}) == 1 and streams[0].closed
+    assert len(scans) == 8 and all(sums() is None for sums in scans)
+    source = [(offset, size) for phase, offset, size in reads if phase == "source"]
+    replay = [(offset, size) for phase, offset, size in reads if phase == "replay"]
+    embedding_size = 4 * inventory[EMBEDDING][0]
+    embedding, = (extent for extent in source if extent[1] == embedding_size)
+    assert len(source) == len(inventory)
+    assert sorted(replay) == sorted(source + [embedding])
+    payload_bytes = sum(size for _, size in source)
+    assert result["read_bytes"] == dict(authenticate=path.stat().st_size, source=payload_bytes,
+                                       replay=payload_bytes + embedding_size)
+
+    # Cross-check unchanged lowering via the pre-existing literal path.
+    _, _, ledger, program = program_witness(
+        plan, tensors=literal_coefficients(tensors), expected_source=pins["expected_source"],
+    )
+    assert (result["ledger"], result["program"]) == (ledger, program)
+
+
+@pytest.mark.parametrize(("fault", "error"), (
+    ("semantic", "semantic plan pin"),
+    ("source", "coefficient source pins"),
+    ("shard", "shard digest"),
+    ("extent", "regular file of the pinned size"),
+    ("replay", "changed after authentication"),
+    ("identity", "descriptor identity changed"),
+    ("abandon", "pass did not exhaust"),
+))
+def test_retained_program_does_not_return_candidate_on_failure(
+        retained_bf16_fixture, monkeypatch, fault, error):
+    path, inventory, plan, _, pins = retained_bf16_fixture
+    result = None
+    streams = []
+    checked_chunks = pinned_source_reference._checked_chunks
+    embedding_size = 4 * inventory[EMBEDDING][0]
+    embedding_replays = 0
+
+    def fault_chunks(stream, offset, size, expected):
+        nonlocal embedding_replays
+        streams.append(stream._stream)
+        if stream._phase == "replay" and size == embedding_size:
+            embedding_replays += 1
+            if fault == "replay" and embedding_replays == 2:
+                with path.open("r+b") as writer:
+                    assert ieee_q12("bf16", "3b80") == ieee_q12("bf16", "3b81")
+                    writer.seek(offset + 4)
+                    writer.write(b"\x81")  # Same extent and Q12, different IEEE.
+        yield from checked_chunks(stream, offset, size, expected)
+        if fault == "identity" and stream._phase == "replay" and embedding_replays == 2:
+            # The final range has already passed its digest check.
+            path.chmod((path.stat().st_mode & 0o777) ^ 0o200)
+
+    monkeypatch.setattr(pinned_source_reference, "_checked_chunks", fault_chunks)
+    if fault == "semantic":
+        pins["expected_semantic"] = "0" * 64
+    elif fault == "source":
+        pins["expected_source"] = ("0" * 64, pins["expected_source"][1])
+    elif fault == "shard":
+        pins["shard_digest"] = "0" * 64
+    elif fault == "extent":
+        path.write_bytes(path.read_bytes()[:-1])
+    elif fault == "abandon":
+        def abandon(plan, coefficients, rotary, semantic):
+            next(coefficients.rows(EMBEDDING))
+            return (), (), "invalid-ledger", "invalid-program"
+
+        monkeypatch.setattr(program_pin_reference, "_coefficient_witness", abandon)
+
+    with pytest.raises(ValueError, match=error):
+        result = retained_program_pin(path, inventory, plan, ROTARY, **pins)
+    assert result is None and all(stream.closed for stream in streams)
 
 
 def grouped_fixture():

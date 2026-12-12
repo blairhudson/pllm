@@ -10,12 +10,13 @@ separate IEEE, Q12, and semantic-plan pins have matched.
 
 from dataclasses import dataclass
 from hashlib import sha256
-from itertools import product
+from itertools import product, repeat
 from math import isqrt, prod
 from struct import iter_unpack, pack
 
 from oracle import ieee_q12
-from semantic_plan_reference import PLAN_SCHEMA, canonical_stream, semantic_plan
+from pinned_source_reference import retained_shard
+from semantic_plan_reference import PLAN_SCHEMA, canonical_stream, semantic_plan, tensor_shapes
 from source_digest_reference import (
     DTYPE_TAG, ROTARY, TENSORS, _raw_q12, source_digests, streaming_source_digests,
 )
@@ -416,12 +417,14 @@ def scan_tied_head(rows, height, width):
 
 
 def linear_bounds(node, signs, bias, max_row_energy, affine):
-    if len(signs) != len(bias) * ROW_SUM_BYTES:
+    height, remainder = divmod(len(signs), ROW_SUM_BYTES)
+    if remainder or (bias is not None and len(bias) != height):
         raise ValueError("projection row sums extent differs")
     radius = dot_radius(node.energy, max_row_energy)
 
     def output_ranges():
-        for start, offset in zip(range(0, len(signs), ROW_SUM_BYTES), bias, strict=True):
+        offsets = repeat(0, height) if bias is None else bias
+        for start, offset in zip(range(0, len(signs), ROW_SUM_BYTES), offsets, strict=True):
             middle = start + SIGNED_SUM_BYTES
             positive = int.from_bytes(signs[start:middle], "little", signed=True)
             negative = int.from_bytes(signs[middle:start + ROW_SUM_BYTES], "little", signed=True)
@@ -438,10 +441,14 @@ def lowered_nodes(plan, coefficients, rotary):
     index = {}
     embedding = None
     vocabulary = None
+    # Only the current norm vector survives its consecutive projection group.
+    gamma_owner = gamma_values = None
     for op in plan["prefill"]["operations"]:
         node_id, kind, attrs = op["id"], op["operator"], op["attributes"]
         inputs = [index[name] for name in op["inputs"] if name in index]
         operands = [nodes[i] for i in inputs]
+        if kind != "linear" or inputs != [gamma_owner]:
+            gamma_owner = gamma_values = None
         shape = tuple(op["output_shape"])
         squared = dot = affine = None
         if kind == "token_lookup":
@@ -459,8 +466,9 @@ def lowered_nodes(plan, coefficients, rotary):
             if attrs.get("bias") is not None:
                 raise ValueError("checked-energy RMS does not admit a beta tensor")
             gamma = names.index(attrs["weight"])
+            bounds, normalized = norm_bounds(shape[-1])
             gamma_values = coefficients.vector(names[gamma], shape[-1])
-            bounds, normalized = norm_bounds(len(gamma_values))
+            gamma_owner = len(nodes)
             scalar = union([(0, 0), *(floor_scale(bounds, g) for g in gamma_values)])
             squared = rescaled(normalized * max(map(abs, gamma_values)) ** 2, len(gamma_values))
             code, shape = (2, inputs[0], gamma, NO_TENSOR, 0), a.shape
@@ -472,22 +480,27 @@ def lowered_nodes(plan, coefficients, rotary):
             height, width = coefficients.shape(name)
             if (height, width) != (shape[-1], a.shape[-1]):
                 raise ValueError("projection extent differs")
-            offsets = (0,) * height if bias == NO_TENSOR else coefficients.vector(names[bias], height)
+            offsets = None if bias == NO_TENSOR else coefficients.vector(names[bias], height)
             if height > MAX_MATRIX_AXIS:
                 if kind != "output_head" or weight != embedding or bias != NO_TENSOR:
                     raise ValueError("row-only proof requires the tied embedding")
                 max_row_energy, signs = scan_tied_head(coefficients.rows(name), height, width)
             else:
-                gamma = coefficients.vector(names[a.code[2]], width) if a.code[0] == 2 else None
-                matrix, weighted, signs = scan_projection(coefficients.rows(name), height, width, gamma)
+                if a.code[0] == 2 and gamma_owner is None:
+                    gamma_values = coefficients.vector(names[a.code[2]], width)
+                    gamma_owner = inputs[0]
+                matrix, weighted, signs = scan_projection(
+                    coefficients.rows(name), height, width, gamma_values,
+                )
                 max_row_energy = matrix.max_row_energy
                 if weighted is not None:
                     affine = Affine.from_scan(inputs[0], a, matrix, weighted)
                 squared = sum_energy(rescaled(a.energy * matrix.operator_bound(), height),
-                                     row_energy(offsets))
+                                     row_energy(offsets or ()))
                 if affine:
-                    squared = min(squared, affine.output_energy(offsets))
+                    squared = min(squared, affine.output_energy(offsets or ()))
             scalar = linear_bounds(a, signs, offsets, max_row_energy, affine)
+            del signs, offsets
             code, shape = (1, inputs[0], weight, bias, 0), (*a.shape[:-1], height)
         elif kind == "reshape":
             a, = operands
@@ -588,11 +601,39 @@ def program_witness(plan=None, *, tensors=None, rotary=ROTARY, expected_source=N
     if expected_source is None:
         raise ValueError("coefficient source pins required")
     coefficients = Coefficients(tensors, rotary, expected_source)
+    return _coefficient_witness(plan, coefficients, rotary, semantic)
+
+
+def _coefficient_witness(plan, coefficients, rotary, semantic):
     source = coefficients.source
     nodes = lowered_nodes(plan, coefficients, rotary)
     context, seals = seal_nodes(nodes, source, semantic)
     ledger = sha256(context + b"".join(seals)).digest()
     return nodes, seals, ledger.hex(), program_digest(nodes, ledger, source, semantic)
+
+
+def retained_program_pin(path, inventory, plan, rotary, *, expected_semantic, expected_source, **pins):
+    """Return only bounded candidate output, after authenticated replay and close."""
+    semantic = sha256(canonical_stream(PLAN_SCHEMA, plan)).hexdigest()
+    if semantic != expected_semantic:
+        raise ValueError("semantic plan pin differs")
+    operations = plan["prefill"]["operations"]
+    embedding, = (op["attributes"]["weight"] for op in operations if op["operator"] == "token_lookup")
+    head, = (op["attributes"]["weight"] for op in operations if op["operator"] == "output_head")
+    if embedding != head:
+        raise ValueError("retained Program replay requires the tied embedding")
+    vocabulary = inventory[embedding][0]
+    if any(tensor_shapes(plan, phase, vocabulary) != inventory for phase in ("prefill", "decode")):
+        raise ValueError("semantic tensor inventory differs")
+    with retained_shard(path, inventory, **pins) as shard:
+        tensors = {name: ("bf16", tuple(shape), lambda name=name: shard.chunks(name))
+                   for name, shape in inventory.items()}
+        shard.begin_pass("source")
+        coefficients = Coefficients(tensors, rotary, expected_source)
+        shard.begin_pass("replay", reread=embedding)
+        _, _, ledger, program = _coefficient_witness(plan, coefficients, rotary, semantic)
+        read_bytes = dict(shard.bytes_read)
+    return {"ledger": ledger, "program": program, "read_bytes": read_bytes}
 
 
 def program_digest(nodes, ledger, source, semantic):
