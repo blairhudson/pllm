@@ -94,6 +94,143 @@ RUST_MIN_STACK=8388608 cargo +1.85.1 test --offline --locked -j 1 \
   -- --exact --test-threads=1
 ```
 
+At `81c806a6`, both ordinary selectors passed independently under locked,
+offline Rust 1.85.1 with `-j1` and `--exact`:
+
+| Selector under `fss_decoder::import::tests::tensor_tape_census` | Result | Test time |
+| --- | --- | ---: |
+| `ordinary_tensor_holder_census` | 1 passed | 3.71 s |
+| `ordinary_tensor_source_quote_matches_holder_census` | 1 passed | 0.60 s |
+
+The second selector matches the quoted records, frames and bytes for all three
+generated cases. Semantic, IEEE, Q12 and Program substitutions refuse before
+scan. Ordinary output: `target/fusefss-81c806a6-parity.igumegj1/selector-{1,2}.log`
+and `resources.log`. Across 186 samples, peak aggregate RSS was 4,990,910,464 B,
+pressure stayed normal, and both swap counters were flat. Both selectors were
+waited; no residual owned process was reported. The detached checkout and
+disposable Cargo directory were removed.
+
+### Full-width 1+2: derive the independent ordinary Program pin first
+
+The accepted IEEE/Q12 source digests and independent semantic digest do not
+identify an ordinary checked-energy Program. Produce the missing pin before
+wiring the live reader into ordinary pricing. The diagnostic Section B Program
+uses a different numeric profile and cannot supply it.
+
+1. **Read and bind.** Extend the offline reference in
+   `crates/pllm-compiler/tests/fixtures/fss_decoder/pinned_source_reference.py`.
+   Reuse its single retained descriptor, `_authenticate`, and `_checked_chunks`;
+   verify the pinned 988,097,824 B publisher shard, header, all 290 BF16 ranges,
+   and the descriptor identity before and after the reads. Rebuild both phase
+   inventories with `semantic_plan_reference.py`; check the approved semantic
+   pin, rotary pin, and both source pins using `source_digest_reference.py`.
+   Reject resolved identities for this direct-source candidate. This adds
+   neither a new runtime reader nor a dependency on the native Program.
+2. **Replay the certificates.** Extend `program_pin_reference.py` to lower
+   the admitted prefill operations in order, using the decode graph in the
+   semantic commitment. Walk the physical `output_input` rows in bounded
+   chunks: stream Q12 tensor extrema, row L1/positive/negative sums, column L1,
+   Frobenius and maximum row energy. For norm-fed matrices stream original
+   and gamma-weighted statistics together, then replay the zero-beta affine
+   certificate and signed50 prefix/complete checks, including separate Q/K/V
+   biases. Finish each row-extrema reduction using the matrix-wide maximum
+   row energy and the already bound producer; replay ordinary and affine
+   energy and use the smaller accepted bound. Reuse the tied embedding's
+   matrix statistics for the head. Carry exact floor order through rotary,
+   grouped score dots, attention value column gathers, head merge,
+   residuals, SiLU, and the final head, token selection and feedback. Record
+   tight scalar and row-energy values (including the scalar fallback) for
+   every node; the 24 SiLU intervals independently determine tape width and
+   clamp choices. Use the native contracts in
+   `crates/pllm-compiler/src/fss_decoder/{program,energy}.rs` for specification
+   only. The reference's matrix-statistics reducer now accepts a one-shot row
+   iterator and rejects short, extra or ragged rows.
+3. **Bound the derivation.** Use the reference's 128 KiB read chunks, at most
+   one 4,864-word row and one column-accumulator vector per reduction. For
+   deferred signed bounds retain at most one matrix's row sums (two packed
+   signed i128 values per row, up to 4,861,952 B for embedding), and only
+   bounded gamma/bias vectors and the 678-node ledger. Keep the embedding's
+   row sums until head pricing or reread that single range; the latter caps
+   logical input at 3,236,562,784 B (three shard-sized passes plus one
+   272,269,312 B embedding pass). Rehash each reread against its authenticated
+   tensor commitment. No weight spool, Q12 file, tape or replay file is needed
+   for this reference. These are algorithmic bounds, not an RSS or elapsed
+   qualification. Apply a separately reviewed execution grant before opening
+   the checkpoint.
+4. **Seal and independently compare.** Reuse `seal_nodes` and `program_digest`
+   with geometry `(1,2,2,151936)` and the ordinary checked-energy/Decoder/TensorV1
+   tags. Hash the Q12 source and ASCII semantic digest into the ledger context;
+   hash ordered node indices, codes, shapes, scalar/energy bounds and optional
+   dot/affine certificates into the seals. Hash the ledger, Q12 source,
+   semantic digest and geometry in the ordinary Program wire. IEEE is checked
+   independently; it is not a second Program-wire input. Before any full-width
+   read, extend the existing generated cross-check to compare grouped head
+   merge, file-backed rectangular affine rows, tied head and all seals against
+   Rust, retaining the affine-only substitution and all three tape cases.
+   Publish only the candidate digest and bounded derived counts after all
+   three parent pins, per-range digests, exact graph/extent checks, deadline,
+   descriptor close and supervised retirement pass. Review and pin that
+   independent output before comparing it with the native quote.
+
+Then reuse `qualification_frames.py::WeightSpool` and the verified reader
+handoff in `supervised_quote.py`: wait for the reader, recheck the source lock,
+and bind the immutable spool digest, extent, identity and ordered frames before
+append and rotary. Pass the consumed builder to
+`exact_energy_completion_tests.rs::scan_ordinary_source`, which checks semantic
+identity before seal, compares the sealed IEEE and Q12 identities, and compares
+the compiled Program with the independent pin before the existing scan. Native
+`QuoteBinding::of` binds the compiled object to its scan. Reuse the bounded
+terminal and comparison/publication checks in `supervised_quote.py` and
+`run_pinned_quote.py`, keyed to the ordinary profile. Price only a complete,
+matched report after resource and retirement checks; never use a native
+self-digest as an expected pin. Full-width static tape/replay/device bounds
+remain estimates (10,463,138–11,863,970 records per holder, 1,107,296,256 B
+indexed replay file per holder, 32.38–35.50 GiB request disk with reserve).
+These do not qualify native live memory, the exact tape price or execution.
+
+### Spent Section B: hold the exclusive window
+
+The original `target/fss-047ac18c-controls.ueAOoL4K/live-report.md`,
+`live-launcher.status` and `live-sinks.zCImbEOS/waited.status` establish the
+foreground wait at status 2 with two empty streams. The preserved scratch
+marker and preflight snapshots do not establish which descendants were
+created or waited, monitor join, final enforcing sample or release. No exact
+owner log in the retained packet supplies those acknowledgments. Physical
+retirement, first fault and checkpoint access remain unknown. A process census
+after the wait does not retrospectively establish retirement.
+
+An operator must either recover decisive original owner acknowledgments or
+explicitly dispose of the unresolved window with a documented isolation and
+new-slot decision before authorizing a fresh one-shot diagnostic. Keep both
+original and staged diagnostic packets frozen. Review the exact proposed
+outer `/bin/bash <fresh-reviewed-packet>/section_b.sh --live` invocation
+(including its hard-coded packet root and fresh 0700 scratch/private sinks),
+and the inner isolated Python argv from `section_b.py::run`:
+
+```text
+<runtime>/bin/python -IBS -X pycache_prefix=/dev/null <fixtures>/run_pinned_quote.py
+  --scalar <runtime> <wheel> <wheel-sha> <attestation> <fresh scratch> <libtest> <libtest-sha>
+```
+
+The staged input paths are based on `target/fss-047ac18c-controls.ueAOoL4K/source`
+(caller), `target/fss-ffa3475d-review.dtiy24iC/source` (payload/fixtures),
+and `target/fss-scalar-3165eab5.akq1mc8Z` (runtime, wheel and libtest).
+Review the exact paths and SHA-256s in the staged `section_b.{sh,py}` and its
+`report.md` before any authorization. Rebind caller and payload revisions,
+interpreter, wheel, libtest, launcher/import probe, offline cache revision
+`7ae557604adf67be50417f59c2c2f167def9a775`, and storage attestation
+`target/fss-publisher-281e4180.WkjrLqlq/review/storage.json`; bind config,
+publisher shard, header, manifest, rotary and native geometry totals.
+Recheck the pre-copy funding and 64 MiB scan allocation gate, plus 5 GiB
+launch and 1 GiB ongoing availability, normal pressure, flat swap usage and
+Swapouts, 8 GiB aggregate RSS, the separate 336,592,896 B inclusive lease,
+7,110,437,712 B launch disk and 2 GiB ongoing reserve on the pinned device,
+600 s shared deadline and 8,192 B per stream. Require
+wait/collection/retirement evidence and a separate bounded 4,096 B private
+first-fault record on veto. Review its chronology and mutually independent
+launch, wait and final cleanup acknowledgments. This diagnostic cannot set
+the ordinary Program pin or admit the request.
+
 ## Implemented paths
 
 - Shared absolute-position model lowering lives in

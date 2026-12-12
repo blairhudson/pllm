@@ -90,12 +90,23 @@ class Matrix:
     max_row_energy: int
 
     @classmethod
-    def scan(cls, rows):
-        return cls(
-            len(rows), len(rows[0]), max(sum(map(abs, row)) for row in rows),
-            max(sum(map(abs, col)) for col in zip(*rows, strict=True)),
-            sum(map(row_energy, rows)), max(map(row_energy, rows)),
-        )
+    def scan(cls, rows, height, width):
+        """Reduce ordered integer rows with one column accumulator and no matrix copy."""
+        if height <= 0 or width <= 0:
+            raise ValueError("invalid matrix extent")
+        column_l1 = [0] * width
+        row_l1 = frobenius = max_row_energy = 0
+        for _, row in zip(range(height), rows, strict=True):
+            l1 = energy = 0
+            for column, value in zip(range(width), row, strict=True):
+                magnitude = abs(value)
+                l1 += magnitude
+                column_l1[column] += magnitude
+                energy += value * value
+            row_l1 = max(row_l1, l1)
+            frobenius += energy
+            max_row_energy = max(max_row_energy, energy)
+        return cls(height, width, row_l1, max(column_l1), frobenius, max_row_energy)
 
     def operator_bound(self):
         return min(self.row_l1 * self.column_l1, self.frobenius)
@@ -121,9 +132,8 @@ class Affine:
 
     @classmethod
     def derive(cls, norm, node, gamma, beta, rows, original):
-        weighted = Matrix.scan(tuple(
-            tuple(w * g for w, g in zip(row, gamma, strict=True)) for row in rows
-        ))
+        weighted_rows = ((w * g for w, g in zip(row, gamma, strict=True)) for row in rows)
+        weighted = Matrix.scan(weighted_rows, original.rows, original.columns)
         terms = [tuple(w * b for w, b in zip(row, beta, strict=True)) for row in rows]
         sums = [sum(row) for row in terms]
         max_prefix = max(abs(value) for row in terms for value in (*row, *accumulate(row)))
@@ -263,7 +273,7 @@ def lowered_nodes(plan):
             height, width = TENSORS[names[weight]][1]
             rows = tuple(values[weight][i:i + width] for i in range(0, width * height, width))
             offsets = (0,) * height if bias == NO_TENSOR else values[bias]
-            matrix = Matrix.scan(rows)
+            matrix = Matrix.scan(rows, height, width)
             if a.code[0] == 2:
                 # Checked-energy RMS admits no beta; projection bias is separate.
                 affine = Affine.derive(inputs[0], a, values[a.code[2]], (0,) * width, rows, matrix)

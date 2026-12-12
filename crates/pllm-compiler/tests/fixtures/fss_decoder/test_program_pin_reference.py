@@ -1,6 +1,8 @@
 from dataclasses import replace
 from hashlib import sha256
 
+import pytest
+
 from program_pin_reference import (
     Dot, Matrix, NO_TENSOR, norm_bounds, program_digest, program_witness, seal_nodes,
 )
@@ -9,6 +11,14 @@ from source_digest_reference import EXPECTED_IEEE, EXPECTED_SOURCE, ROTARY, TENS
 
 LEDGER = "37d7ceb002ee1b5f0f144581b4b606501da2308e602afb8e4430855cad1dcd04"
 PROGRAM = "c7c6c88cab1a431a80aa970dfa499762ba2d6dfe5690a25920cba74b772d8110"
+
+
+def test_matrix_scan_consumes_rectangular_integer_rows_once():
+    rows = ((-2, 0, 3), (4, -5, 1))
+    assert Matrix.scan(map(iter, rows), 2, 3) == Matrix(2, 3, 10, 6, 55, 42)
+    for height, width in ((1, 3), (3, 3), (2, 2), (2, 4)):
+        with pytest.raises(ValueError):
+            Matrix.scan(map(iter, rows), height, width)
 
 
 def test_lowered_order_and_witness_counts():
