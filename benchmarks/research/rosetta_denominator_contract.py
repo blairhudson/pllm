@@ -3,7 +3,8 @@
 Closed rational intervals stand in for outward-rounded producer certificates.
 Bindings model equality checks, not authentication or proof of ciphertext
 provenance. The exact export control is arithmetic only; no native path gets
-an export budget from this module.
+an export budget from this module. The reciprocal selector controls likewise
+use synthetic clear phases, with no encrypted implementation or qualification.
 """
 
 from dataclasses import dataclass, replace
@@ -21,6 +22,17 @@ WEIGHT_UNIT = 1 << 12
 PHASE_SCALE = Q25 // WEIGHT_UNIT
 # Charge all four independent half-Q12 errors, even if one weight is exact.
 Q12_RADIUS = Fraction(WIDTH * PHASE_SCALE, 2 * WEIGHT_UNIT)
+
+Q20 = 1 << 20
+INPUT_PHASE_SCALE = 1 << 16
+INPUT_PHASE_ERROR = INPUT_PHASE_SCALE // 64
+SEGMENT_STARTS = tuple(Q20 << segment for segment in range(4))
+RECIPROCAL_END = 16 * Q20
+ROTATION_MODULUS = 4096
+LOCAL_SWITCH = 1 << 35
+SELECTOR_DIMENSION = 1024
+# Synthetic odd 53-bit modulus, not an adopted prime or parameter.
+SELECTOR_Q = (1 << 53) - 131071
 
 
 @dataclass(frozen=True)
@@ -148,12 +160,11 @@ def check_selector_collision():
     # Keep the denominator in Q20 through selection. This is a separate
     # control from the Q12 producer above; it gives export an exact input.
     threshold = Fraction(2)
-    q20 = 1 << 20
     cases = []
-    for last_weight in (Fraction(1, 4) - Fraction(1, q20), Fraction(1, 4)):
+    for last_weight in (Fraction(1, 4) - Fraction(1, Q20), Fraction(1, 4)):
         weights = (Fraction(1), Fraction(1, 2), Fraction(1, 4), last_weight)
         denominator = sum(weights)
-        encoded = denominator * q20
+        encoded = denominator * Q20
         assert encoded.denominator == 1
         point = tuple((weight, weight) for weight in weights)
         phase, upper = tap_interval(point, threshold)
@@ -170,6 +181,197 @@ def check_selector_collision():
     lower, upper = cases
     assert upper[0] - lower[0] == 1
     assert lower[1] != upper[1] and lower[2:] == upper[2:]
+
+
+def comparison_phase(input_phase, threshold):
+    """Affine comparison before any Q25 export, in original phase units."""
+    return 2 * (input_phase - INPUT_PHASE_SCALE * threshold) + INPUT_PHASE_SCALE
+
+
+def switched_phase(body, masks, secret, source, target):
+    """Plus-phase clear oracle: component RNE, then exact modular accumulation."""
+    phase = round(Fraction(body * target, source)) + sum(
+        bit * round(Fraction(mask * target, source))
+        for mask, bit in zip(masks, secret, strict=True)
+    )
+    return centered(phase, target)
+
+
+def component_rounding_bound(secret_norm, target, units_per_turn):
+    """Body plus norm-weighted masks, expressed in requested units per turn."""
+    return Fraction((1 + secret_norm) * units_per_turn, 2 * target)
+
+
+def check_comparison_switch():
+    q = SELECTOR_Q
+    inv2 = pow(2, -1, q)
+    masks = (64,) * SELECTOR_DIMENSION
+    secret = (1,) * SELECTOR_DIMENSION
+    mask_phase = sum(mask * bit for mask, bit in zip(masks, secret, strict=True))
+    perturbations = (-2 * INPUT_PHASE_ERROR, 0, 2 * INPUT_PHASE_ERROR)
+    switch_cases = (
+        (-1, q - 131072, (-16, 0, 16), (-1056, -1024, -992)),
+        (0, 0, (1008, 1024, 1040), (992, 1024, 1056)),
+    )
+    margin = INPUT_PHASE_SCALE - 2 * INPUT_PHASE_ERROR
+    assert margin == 63488
+    bound46, bound47 = (
+        component_rounding_bound(sum(secret), 1 << bits, q) for bits in (46, 47)
+    )
+    assert Fraction(margin) < bound46
+    assert bound47 < 32800 < margin
+    # Over the entire declared X grid the signed comparison stays centered.
+    # Using 2^53 in the numerator also bounds every odd 53-bit source q.
+    bound47_ceiling = component_rounding_bound(sum(secret), 1 << 47, 1 << 53)
+    assert bound47_ceiling == 32800 and margin - bound47_ceiling == 30688
+    for threshold in SEGMENT_STARTS[1:]:
+        for endpoint in (Q20, RECIPROCAL_END - 1):
+            assert abs(comparison_phase(endpoint * INPUT_PHASE_SCALE, threshold)) + (
+                2 * INPUT_PHASE_ERROR + bound46
+            ) < Fraction(q, 2)
+        for offset, body, expected46, expected47 in switch_cases:
+            nominal = comparison_phase(INPUT_PHASE_SCALE * (threshold + offset), threshold)
+            assert nominal == (-65536 if offset == -1 else 65536)
+            for error, word46, word47 in zip(
+                perturbations, expected46, expected47, strict=True
+            ):
+                # Invert the affine map modulo q to check these are coherent
+                # D components for a C_X with exactly the stated input error.
+                perturbed_body = (body + error) % q
+                input_body = (inv2 * (perturbed_body - INPUT_PHASE_SCALE)
+                              + INPUT_PHASE_SCALE * threshold) % q
+                input_mask_phase = inv2 * mask_phase % q
+                input_phase = centered(input_body + input_mask_phase, q)
+                assert input_phase == INPUT_PHASE_SCALE * (threshold + offset) + error // 2
+                true_phase = centered(perturbed_body + mask_phase, q)
+                assert true_phase == comparison_phase(input_phase, threshold) == nominal + error
+                assert abs(true_phase) >= margin
+                phase46 = switched_phase(perturbed_body, masks, secret, q, 1 << 46)
+                phase47 = switched_phase(perturbed_body, masks, secret, q, 1 << 47)
+                assert (phase46, phase47) == (word46, word47)
+                assert abs(Fraction(phase46 * q, 1 << 46) - true_phase) <= bound46
+                assert abs(Fraction(phase47 * q, 1 << 47) - true_phase) <= bound47
+                assert (phase46 >= 0) == (offset == 0 or error >= 0)
+                assert (phase47 >= 0) == (offset == 0)
+    print(f"Q20 threshold D at all three K: nominal ±65536, perturbed margin {margin}.")
+    print(f"  Synthetic q={q}, 1024 plus masks of 64, all-ones binary key.")
+    print(f"  RNE switched K−1/K (b=q−131072/0) at D perturbations {perturbations}:")
+    for offset, _, phases46, phases47 in switch_cases:
+        print(f"  X=K{offset:+}: 46-bit {phases46}; 47-bit {phases47}.")
+    for bits, bound in ((46, bound46), (47, bound47)):
+        print(f"  {bits}-bit triangle bound {bound}; sign slack {margin - bound} (q phase units).")
+    print(f"  Any odd 53-bit source: 47-bit switching < {bound47_ceiling}, "
+          f"sign slack > {margin - bound47_ceiling} (q phase units).")
+
+
+def local_index_cell(offset, step):
+    return Fraction(2 * offset - step + 1, 2 * step)
+
+
+def reciprocal_indices(encoded):
+    if type(encoded) is not int or not Q20 <= encoded < RECIPROCAL_END:
+        raise ValueError("outside reciprocal Q20 grid")
+    segment = sum(encoded >= threshold for threshold in SEGMENT_STARTS[1:])
+    step = 1 << (9 + segment)
+    return segment, round(local_index_cell(encoded - SEGMENT_STARTS[segment], step))
+
+
+def check_local_switch(step, grid_error, switch_bound):
+    q = SELECTOR_Q
+    # All active masks sit just below an RNE half-cell of the 35-bit modulus.
+    mask = q // (2 * LOCAL_SWITCH)
+    masks = (mask,) * SELECTOR_DIMENSION
+    secret = (1,) * SELECTOR_DIMENSION
+    source_encoding_bound = Fraction(ROTATION_MODULUS, 2 * q)
+    assert grid_error + switch_bound + source_encoding_bound < Fraction(1, 2 * step)
+    for offset in (0, step - 1, step, step + 1, 2048 * step - 1):
+        expected, _ = divmod(offset, step)
+        for error in (-grid_error, grid_error):
+            requested_cell = local_index_cell(offset, step) + error
+            source_phase = round(requested_cell * Fraction(q, ROTATION_MODULUS))
+            source_cell = Fraction(source_phase * ROTATION_MODULUS, q)
+            assert abs(source_cell - requested_cell) <= source_encoding_bound
+            body = (source_phase - sum(masks)) % q
+            switched = switched_phase(body, masks, secret, q, LOCAL_SWITCH)
+            cell = Fraction(switched * ROTATION_MODULUS, LOCAL_SWITCH)
+            assert abs(cell - source_cell) <= switch_bound
+            assert round(cell) == expected
+
+
+def check_local_floor():
+    switch_bound = component_rounding_bound(SELECTOR_DIMENSION, LOCAL_SWITCH, ROTATION_MODULUS)
+    assert switch_bound == Fraction(1025, 16777216)
+    for segment, start in enumerate(SEGMENT_STARTS):
+        step = 1 << (9 + segment)
+        margin = Fraction(1, 2 * step)
+        # Model up to 1/64 of an X grid unit at the local affine input.
+        # This conditional term does not certify the actual retained Q1 path.
+        grid_error = Fraction(1, 64 * step)
+        slack = margin - grid_error - switch_bound
+        assert slack > 0
+        check_local_switch(step, grid_error, switch_bound)
+        for interval in range(2048):
+            # Include right ties and both neighbors where the segment is selected.
+            for delta in (-1, 0, 1):
+                offset = interval * step + delta
+                if offset < 0:
+                    continue
+                expected, remainder = divmod(offset, step)
+                assert expected == interval - (delta < 0) and remainder == delta % step
+                cell = local_index_cell(offset, step)
+                assert reciprocal_indices(start + offset) == (segment, expected)
+                assert Fraction(1, 2) - abs(cell - expected) >= margin
+                assert round(cell - grid_error - switch_bound) == expected
+                assert round(cell + grid_error + switch_bound) == expected
+        assert reciprocal_indices(start + 2048 * step - 1) == (segment, 2047)
+        print(f"  Segment {segment}: cell margin {margin}; after grid error {margin - grid_error}; "
+              f"after 35-bit switch {slack} (strict residual budget).")
+    assert margin - grid_error == Fraction(31, 262144)
+    assert slack == Fraction(959, 16777216)
+    refuses("outside reciprocal Q20 grid", reciprocal_indices, RECIPROCAL_END)
+    print(f"  512.5 × 4096 / 2^35 = {switch_bound} cells, assuming exact modular sum before final RNE.")
+
+
+def check_tfhepp_selector():
+    q, torus, rotations = SELECTOR_Q, 1 << 64, ROTATION_MODULUS
+    mask = q // (3 * rotations)
+    step = 1 << (9 + 3)
+    interval_offset = step // 2
+    interval_cell = local_index_cell(interval_offset, step)
+    assert interval_cell == Fraction(1, 8192)
+    assert reciprocal_indices(SEGMENT_STARTS[3] + interval_offset) == (3, 0)
+    rotation = Fraction(rotations, torus)
+    mask_word = -round(Fraction(torus * mask, q)) % torus
+    for route, ideal_cell in (("segment", 0), ("interval", interval_cell)):
+        phase = round(Fraction(q, rotations) * ideal_cell)
+        body = q - 2 * mask + phase
+        assert (body + 2 * mask) % q == phase
+        body_word = round(Fraction(torus * body, q)) % torus
+        # Other masks and secret bits are zero in the documented witnesses.
+        naive = (floor(rotation * body_word)
+                 - 2 * floor(rotation * mask_word + Fraction(1, 2))) % rotations
+        expected = round(Fraction(rotations * phase, q)) % rotations
+        assert (naive, expected) == (4095, 0)
+        print(f"  TFHEpp {route} witness: floor/RHU J={naive} (−c2047), phase RNE J={expected} (c0).")
+
+
+def check_selector_precision():
+    check_comparison_switch()
+    print("Corrected local floor (RNE), against integer divmod:")
+    check_local_floor()
+    check_tfhepp_selector()
+    # Each width-preserving 3→2 compressor reduces word count by one.
+    # Count allocated full-adder cells, including the top bit before pruning.
+    full_adders = (SELECTOR_DIMENSION + 1 - 2) * 47
+    assert full_adders == 48081
+    print(f"  Naive 47-bit carry-save: {full_adders} bit full-adder cells before final carry;")
+    print("  one PBS per cell would exceed 32 PBS/HomComp (cost assumption, not a lower bound).")
+    print("  No selector credit from the 190-code Q25 ingress guard.")
+    print("  Approximate CKKS inputs straddling a threshold can share an error interval;")
+    print("  the discriminator assumes the declared grid and adds no widening or exclusion gap.")
+    print("  Client alone owns HE secrets; encrypted sum/sign, β-bit outputs and CMUX bits")
+    print("  for both odd-ring components need client-generated evaluation keys and")
+    print("  noise, key-cycle, circuit privacy and cost qualification.")
 
 
 def refuses(reason, operation, *args):
@@ -232,6 +434,7 @@ def main():
           "(ties-even agrees here).")
     check_selector_collision()
     print("width-four denominator contract passed; component rounding refuses and exact export collides")
+    check_selector_precision()
 
 
 if __name__ == "__main__":
