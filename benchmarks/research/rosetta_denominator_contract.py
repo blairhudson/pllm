@@ -9,11 +9,11 @@ use synthetic clear phases, with no encrypted implementation or qualification.
 
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from math import ceil, floor
+from math import ceil, floor, gcd
 
 from rosetta_guarded_q25 import (
     BETA, FAMILY_OFFSET, FORWARD_WIDTH, GRID, MAX_FORWARD_NORM, PBS_ERROR, Q25,
-    centered, f1,
+    centered, f1, f2,
 )
 
 
@@ -524,6 +524,197 @@ def check_installed_rotation_obstructions():
           "4095 (−c2047), exact 0 (c0), under the signed rotation updates.")
 
 
+SIGN_RADIX_BITS = range(48, 12, -3)
+SIGN_PROJECTION_BOUND = 190
+# Arithmetic fixtures only; no parameter adoption or security claim.
+SIGN_Q0_FIXTURE = 9_007_199_252_119_553
+SIGN_AUX_FIXTURE = 9_007_199_249_891_329
+SIGN_PBS_BOUND = 39 * 128 * (1024 * 28 * 2048 + 2048 * 14) + 1
+
+
+def wide_sign_modulus(q0, auxiliary):
+    # These are structural hypotheses. Primality and native compatibility
+    # require a separately reviewed parameter manifest.
+    if not 0 < (1 << 53) - q0 <= 1 << 24 or q0 % (1 << 17) != 1:
+        raise ValueError("outside sign q0 gap/congruence")
+    if not (1 << 52) <= auxiliary < (1 << 53) or auxiliary % (1 << 17) != 1:
+        raise ValueError("outside sign auxiliary geometry")
+    if gcd(q0, auxiliary) != 1:
+        raise ValueError("non-coprime sign moduli")
+    return q0 * auxiliary
+
+
+def wide_projection(wide, scale, code_error):
+    """Phase-level surrogate, not a component sampler or an encrypted operation."""
+    if type(wide) is not int:
+        raise TypeError("projection requires an integer wide phase")
+    exact = wide * scale
+    # Select extremal integer observations within the stipulated *total*
+    # phase error. Do not charge another half-code RNE atop that radius.
+    if code_error < 0:
+        return ceil(exact + code_error)
+    if code_error > 0:
+        return floor(exact + code_error)
+    return round(exact)
+
+
+def wide_sign_round(wide, modulus, k, bias, errors=(0, 0), pbs_errors=(0, 0)):
+    """Use a signed lift of the wide phase, which is equivalent modulo Q."""
+    scale = Fraction(1 << k, modulus)
+    wide += round(bias / scale)
+    for lut, code_error, pbs_error in zip((f1, f2), errors, pbs_errors, strict=True):
+        # Preserve the separate 2^k projection and low-12 lookup boundary.
+        code = wide_projection(wide, scale, code_error) % (1 << k)
+        wide -= round(lut(code % ROTATION_MODULUS) / scale) + pbs_error
+    return wide
+
+
+def check_wide_sign_seams(units, bias, drift):
+    """Prove branches for the entire closed projection interval, not draws."""
+    period = ROTATION_MODULUS
+    half = period // 2
+    # Each integer encoding is RNE; e.g. bias encoding costs ≤ 1/2 wide unit.
+    scale = Fraction(1 << 48, (1 << 52) * ((1 << 53) - (1 << 24)))
+    biased = units + bias
+    carry = biased // period
+    projection_radius = drift + scale / 2 + SIGN_PROJECTION_BOUND
+    lo, hi = biased - projection_radius, biased + projection_radius
+    assert floor(lo / half) == floor(hi / half)
+    first = -1024 if floor(lo / half) % 2 == 0 else 1024
+    assert f1(biased % period) == first
+    # A fresh second projection sees the corrected W, not the first word.
+    # The first projection error selects the branch but does not enter W.
+    first_correction_error = (SIGN_PBS_BOUND + Fraction(1, 2)) * scale
+    lo -= first + first_correction_error
+    hi -= first - first_correction_error
+    assert carry * period + 1024 <= lo <= hi < carry * period + 3072
+    for code in range(ceil(lo), floor(hi) + 1):
+        assert f2(code % period) == code - carry * period
+    # In the identity interval, exact subtraction cancels the phase drift.
+    # Only second projection, second encoding and second PBS errors survive.
+    assert SIGN_PROJECTION_BOUND + first_correction_error < 191
+
+
+def check_wide_sign_case(encoded, threshold, phase_error, q0, auxiliary, modulus):
+    nominal = comparison_phase(encoded * INPUT_PHASE_SCALE, threshold)
+    phase = nominal + 2 * phase_error
+    assert (phase >= 0) == (encoded >= threshold)
+    # Plus-phase convention, with two fixed nonzero masks and the remaining
+    # L1024 masks zero. Lift canonical body and masks, not a rounded view.
+    mask = q0 // 3
+    body = phase % q0
+    masks = (mask, q0 - mask)
+    wide = auxiliary * phase
+    assert (auxiliary * body + sum(auxiliary * word for word in masks)) % modulus == wide % modulus
+    # Independent exact radix oracle: floor the biased multiple-of-32 phase
+    # on the reference power-of-two grid, then consume three bits per stage.
+    ideal = Fraction(nominal, 32)
+    no_noise = wide
+    bounded_states = {-1: wide, 1: wide}
+    for k in SIGN_RADIX_BITS:
+        bias = 1024 if k == 48 else 256
+        period = ROTATION_MODULUS
+        carry = floor((ideal + bias) / period)
+        scale = Fraction(1 << k, modulus)
+        no_noise = wide_sign_round(no_noise, modulus, k, bias)
+        assert abs(no_noise * scale - period * carry) <= Fraction(1, 2) + scale / 2
+        # Exercise endpoints with each independent error sign. The interval
+        # proof above, not these controls, covers interior and adaptive errors.
+        for direction in (-1, 1):
+            error = direction * SIGN_PROJECTION_BOUND
+            pbs = direction * SIGN_PBS_BOUND
+            state = wide_sign_round(bounded_states[direction], modulus, k, bias, (error, -error), (pbs, -pbs))
+            bounded_states[direction] = state
+            assert abs(state * scale - period * carry) < 191
+        ideal = period * carry / Fraction(8)
+    assert ideal == (0 if encoded >= threshold else -512)
+    scale = Fraction(ROTATION_MODULUS, modulus)
+    for state in (no_noise, *bounded_states.values()):
+        for error in (-SIGN_PROJECTION_BOUND, 0, SIGN_PROJECTION_BOUND):
+            code = wide_projection(state + round(256 / scale), scale, error) % ROTATION_MODULUS
+            sign = 1 if code < ROTATION_MODULUS // 2 else -1
+            half_cell = round(Fraction(modulus, 2 * ROTATION_MODULUS))
+            # Model RNE of final LUT and public recenter separately then
+            # phase-level down-round; component down-round uses the bound below.
+            output = round(Fraction((sign * half_cell + half_cell) * q0, modulus))
+            assert output == (round(Fraction(q0, ROTATION_MODULUS)) if encoded >= threshold else 0)
+
+
+def check_wide_sign_controls(q0, auxiliary, modulus):
+    first_bad_gap = (1 << 53) - (1 << 24) - (1 << 17) + 1
+    assert first_bad_gap % (1 << 17) == 1
+    refuses("outside sign q0 gap/congruence", wide_sign_modulus, first_bad_gap, auxiliary)
+    # Carry the exact wide state out of a real noise-free reference stage at
+    # K, e=0. At k45 the next bias places it near code 256.
+    wide = wide_sign_round(auxiliary * INPUT_PHASE_SCALE, modulus, 48, 1024)
+    scale = Fraction(1 << 45, modulus)
+    biased = wide + round(256 / scale)
+    code = wide_projection(biased, scale, -190)
+    correction = round(f1(code % ROTATION_MODULUS) / scale)
+    correct = wide_projection(biased - correction, scale, -190)
+    # Feed back the projected component phase even after re-encoding it in Q.
+    rounded = wide_projection(round(code / scale) - correction, scale, -190)
+    assert (code, correct, rounded) == (67, 1091, 901), (code, correct, rounded)
+    assert (f2(correct), f2(rounded)) == (1091, -2949)
+
+
+def check_wide_sign():
+    q0, auxiliary = SIGN_Q0_FIXTURE, SIGN_AUX_FIXTURE
+    modulus = wide_sign_modulus(q0, auxiliary)
+    thresholds = SEGMENT_STARTS[1:]
+    endpoints = SEGMENT_STARTS[0], RECIPROCAL_END - 1
+    nominal_max = max(abs(comparison_phase(x * INPUT_PHASE_SCALE, k)) for x in endpoints for k in thresholds)
+    q0_min = (1 << 53) - (1 << 24)
+    gap_error = Fraction(nominal_max * (1 << 24), 32 * q0_min)
+    input_error = Fraction(2 * INPUT_PHASE_ERROR * (1 << 48), q0_min)
+    assert gap_error < 130 and input_error < 65
+    assert abs(nominal_max) + 2 * INPUT_PHASE_ERROR < q0_min // 2
+    assert all(comparison_phase(0, k) % (32 * ROTATION_MODULUS) == 65536 for k in thresholds)
+    assert 2 * INPUT_PHASE_SCALE == 32 * ROTATION_MODULUS
+    check_wide_sign_seams(2048, 1024, 195)
+    for residue in range(8):
+        check_wide_sign_seams(512 * residue, 256, Fraction(191, 8))
+    # The ideal recurrence is monotone. For each sign partition, endpoints
+    # and the corresponding K neighbor prove the ideal final cell globally.
+    cases = 0
+    for threshold in thresholds:
+        for encoded in (*endpoints, threshold - 1, threshold):
+            for error in (-INPUT_PHASE_ERROR, 0, INPUT_PHASE_ERROR):
+                check_wide_sign_case(encoded, threshold, error, q0, auxiliary, modulus)
+                cases += 1
+    assert cases == 36
+    final_radius = Fraction(191, 8) + SIGN_PROJECTION_BOUND + Fraction(1, 2)
+    assert 0 < 256 - final_radius < 256 + final_radius < ROTATION_MODULUS // 2
+    check_wide_sign_controls(q0, auxiliary, modulus)
+
+    # Charge actual integer encoding, stipulated wide PBS support, and the
+    # separate component-RNE down-round bound (1025/2) plus beta RNE (1/2).
+    wide_min = (1 << 52) * q0_min
+    assert Fraction(2 * SIGN_PBS_BOUND * (1 << 48), wide_min) < 1
+    sum_error = 3 * ROTATION_MODULUS * (Fraction(SIGN_PBS_BOUND + 1, wide_min) + Fraction(513, q0_min))
+    assert sum_error < Fraction(1, 4)
+    # Conditional Hoeffding: 1025 independent summands of width ≤1 per
+    # projection, with finite-threshold mean drift ≤1025/2^64.
+    assert 189 + Fraction(1025, 1 << 64) < SIGN_PROJECTION_BOUND
+    assert Fraction(2 * 189**2, 1025) > 95 * Fraction(693147180560, 10**12)
+    projections = len(SIGN_RADIX_BITS) * 2 + 1
+    requests = 4 + 32 + 15
+    projection_events = 3 * projections
+    other_events = 256 - projection_events
+    assert projections == 25 and projection_events == 75 and other_events == 181
+    assert projections * SELECTOR_DIMENSION == 25_600
+    rows = 14 * (ROTATION_MODULUS // 2)
+    assert rows == 14 * 2 * SELECTOR_DIMENSION == 28_672
+    assert rows * 2 * (ROTATION_MODULUS // 2) * 16 == 1792 << 20
+    assert rows * (SELECTOR_DIMENSION + 1) * 16 == 470_220_800
+    assert Fraction(requests * 256, 1 << 94) < Fraction(1, 1 << 80)
+    assert Fraction(requests * (projection_events + 2 * other_events), 1 << 94) > Fraction(1, 1 << 80)
+    print(f"  Wide sign: {cases} grid/error cases, eight radix residues, ±190 seams; "
+          "prime-gap and rounded-feedback controls passed.")
+    print("  Conditional sign only: 25 PBS and 25 projections/comparison; "
+          "summed S error <1/4 cell under stipulated support, native fit unproved.")
+
+
 def check_selector_work():
     segments = len(SEGMENT_STARTS)
     rotations = 1 + segments + 1  # index selection, local lookups, final gather
@@ -546,6 +737,7 @@ def check_selector_work():
 def check_selector_precision():
     check_bound_selector()
     check_affine_cell_observability()
+    check_wide_sign()
     check_comparison_switch()
     print("Corrected local floor (RNE), against integer divmod:")
     check_local_floor()

@@ -468,6 +468,84 @@ properties. This is an attachment review, with execution held; both corrected
 quantizers, encrypted odd-ring rotation and complete round-trip fit remain
 open.
 
+**Conditional radix-8 arithmetic discriminator.** The generated denominator
+reference tests a candidate whole-phase sign schedule using `Q=p·q0`. Its
+parameter hypotheses are a reviewed odd 53-bit prime `q0≡1 mod 131072` with
+`0<2^53−q0≤2^24`, and a distinct compatible 53-bit auxiliary prime `p` in
+the same congruence class. The fixtures check range, congruence and
+coprimality only. A prime/root/RNS manifest for the actual key domains
+remains required. Lift every L1024 word exactly by `p`; the signed lifted
+phase is `W=p·(D+2e_X)` modulo Q. In these formulas `D` is the nominal
+comparison, `u=2^k/Q`, and all encoded constants use integer ties-even.
+
+* For `k=48,45,…,15` add `RNE(bias/u)` to W, with bias 1024 once and 256
+  subsequently. For each of `f1`, `f2` in turn independently project each
+  current component to `2^k` and take the resulting phase's low 12 bits
+  for the LUT. Subtract `RNE(f_j(code)/u)` plus that PBS's error from W.
+  The rounded projection is never fed back as a component of W. The
+  phase-level integer surrogate probes extremal codes within total
+  projection error ±190; it does not simulate independently rounded words.
+* At `k=12`, bias by 256 and project once. The signed negacyclic LUT is
+  `+RNE(Q/8192)` on `[0,2048)` and its negative on `[2048,4096)`.
+  Recenter by another `RNE(Q/8192)` and componentwise RNE down to q0 for
+  `beta·bit` plus error, with `beta=RNE(q0/4096)`. The reference checks
+  phase-level final RNE separately from the bound on component down-round.
+* The independent rational oracle starts at `D/32` with residue 2048,
+  takes `c=floor((ideal+bias)/4096)` at each stage, and feeds `512c` to
+  the **oracle** for the next stage. Prime gap contributes `<130` codes
+  at entry and `2e_X` contributes `<65`. At each round the entire first
+  projection interval remains in one f1 half, and the entire corrected
+  second interval stays in that carry's translated `[1024,3072)` f2
+  identity branch. The post-f2 residual is `<191` codes; at the next
+  stage it contributes `<191/8`. The oracle is monotone and reaches
+  `−512` or `0` before the final 256 bias; neither final interval touches a
+  sign seam. Tests cover 36 threshold-neighbor/endpoint and error cases,
+  all eight radix residues, and both projection extrema. The smallest
+  congruent gap outside the assumed window refuses. In the rounded-state
+  negative control at `K,e_X=0`, k45 projection 67 gives f2 index 1091
+  with retained wide phase versus 901 with rounded feedback, crossing
+  the translated seam and changing f2 from 1091 to −2949.
+
+**Error, event and resource ledgers are conditional.** Under full balanced
+base-256 decomposition (14 digits), rank-one degree2048, and absolute row
+error support ≤39, the proposed per-PBS coefficient charge is
+`E=39·128·(1024·28·2048+2048·14)+1 = 293274648577` wide units. The
+arithmetic separately charges ≤1/2 wide unit per rounded correction and
+bias. In projection units `(E+1/2)·2^48/Q` is small enough for the `<191`
+residual bound. The summed S cell bound is
+`3·4096·((E+1)/Q+513/q0)<1/4`, including final two half-cell encodings,
+L1024 component down-round (≤1025/2 q0 units) and β encoding (≤1/2).
+Native decomposition, convolution/KS, hard error support and absence of any
+additional error at those edges are hypotheses. No sampled tails are used.
+
+There are 25 PBS (one BR/extract/KS each), 25 separate component projections
+and 25,600 external products per comparison, with no traces in this
+schedule. The ≤32 PBS ceiling is per HomComp. Three comparisons contribute
+75 projection events per request, leaving 181 of the 256 events for all
+other edges. Conditional on fresh independent width-one rounding terms
+across each projection's 1025 components given prior history (binary or
+ternary secret coefficients), and 64-bit threshold mean drift
+≤`1025/2^64`, Hoeffding gives
+`2·exp(−2·189²/1025)<2^-94` per projection. A combined `2^-80` ledger over
+the 51 candidate requests below would follow if **all** events met
+`2^-94` (`51·256·2^-94<2^-80`); projection alone does not establish that
+ledger and the existing `2^-93` other-edge ceiling is insufficient at
+full occupancy. Conditional centering, independence, sampler arithmetic
+and how support is guaranteed or charged need separate verification.
+
+Example raw key payloads for 16-byte Q words: 28,672 BR rows
+(`28,672·2·2048·16` bytes = 1792 MiB) and 28,672 KS rows
+(`28,672·1025·16` = 470,220,800 bytes). These counts do not bound resident
+keys, prepared representations, scratch, transport buffers, peak owner RSS
+or timing. The Q≈106-bit RNS blind rotation and full key switch
+`L1024→S2048→L1024` are missing; the installed odd54/Q25 and torus64 paths
+do not supply them. Review 128-bit security of each relevant L1024 and
+S2048 key/error domain, including the lift, key cycles and joint key
+exposure, and establish sampler behavior, circuit privacy, owner residency
+and scratch, and end-to-end timing before evaluating 8 GiB/600 s fit.
+Both quantizers, the actual-cell/authenticated-entry witness, odd-ring
+selector rotation and recovery remain unqualified.
+
 ### Future native canaries (before wider R-Q2)
 
 Before requesting execution, attach an exact reviewed prime/gadget/level/key
