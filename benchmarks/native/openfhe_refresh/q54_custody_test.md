@@ -350,6 +350,16 @@ Sampled aggregate peak RSS was 813,367,296 B, with zero swap growth and
 clean isolated-group retirement. Post-run scratch, input pins and executable
 identity passed. This qualifies the no-key parser fixture at that source pin.
 
+Orca `msg_15b170493a5d` reports exact `PASS check_q54_generated_parser`
+followed by LF and EOF, exit zero, at frozen
+`f71889e39b9c365ec2f9aac16f118c4b1521d677`. Peak sampled aggregate RSS
+was 813,826,048 B, pressure was normal, and swap-used and swapout counters
+stayed flat. Anchored reap, process-group absence (`ESRCH`), monitor join
+and terminal acceptance passed. Private scratch, source, binary and map
+pins and both generated input digests, modes and sizes passed before and
+after execution. This qualifies only the no-key parser and handshake
+fixture at that pin.
+
 For any selector, use only the freshly inspected parser artifact above. Keep `run`, `bin`,
 the source and environment frozen; bind `REVIEWED_BINARY_SHA256` during
 artifact review. Run this preflight for each selector:
