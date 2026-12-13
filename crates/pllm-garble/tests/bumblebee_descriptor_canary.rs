@@ -11,6 +11,7 @@ fn main() -> std::io::Result<()> {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod darwin {
+    use pllm_core::fd_close_once::UnixCloseOnceFd;
     use std::env;
     use std::ffi::{c_char, CString};
     use std::fs::{File, OpenOptions};
@@ -27,6 +28,112 @@ mod darwin {
     const PROVIDER: RawFd = 3;
     const CLIENT: RawFd = 4;
     const MARKER_BYTES: usize = 8;
+
+    type UserIds = [libc::uid_t; 2];
+    type CoreLimits = (libc::rlim_t, libc::rlim_t);
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Refusal {
+        CoreLimitSetFailed,
+        CoreLimitQueryFailed,
+        CoreLimitNonzero,
+        IdentityUnknown,
+        IdentityCollision,
+        ConfinementEvidenceMissing,
+    }
+
+    fn query_core_limits() -> io::Result<CoreLimits> {
+        let mut limits = MaybeUninit::<libc::rlimit>::uninit();
+        syscall_result(unsafe { libc::getrlimit(libc::RLIMIT_CORE, limits.as_mut_ptr()) })?;
+        let limits = unsafe { limits.assume_init() };
+        Ok((limits.rlim_cur, limits.rlim_max))
+    }
+
+    fn set_zero_core_limits() -> io::Result<()> {
+        let limits = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        syscall_result(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limits) })?;
+        Ok(())
+    }
+
+    fn require_zero_core_limits(limits: io::Result<CoreLimits>) -> Result<(), Refusal> {
+        match limits {
+            Ok((0, 0)) => Ok(()),
+            Ok(_) => Err(Refusal::CoreLimitNonzero),
+            Err(_) => Err(Refusal::CoreLimitQueryFailed),
+        }
+    }
+
+    fn lower_and_verify_core_limits(
+        set: impl FnOnce() -> io::Result<()>,
+        query: impl FnOnce() -> io::Result<CoreLimits>,
+    ) -> Result<(), Refusal> {
+        set().map_err(|_| Refusal::CoreLimitSetFailed)?;
+        require_zero_core_limits(query())
+    }
+
+    fn user_ids() -> io::Result<UserIds> {
+        let ids = unsafe { [libc::getuid(), libc::geteuid()] };
+        if ids.contains(&libc::uid_t::MAX) {
+            return Err(refused(Refusal::IdentityUnknown));
+        }
+        Ok(ids)
+    }
+
+    // Test-only refusal check. Passing these predicates would establish no
+    // authority to admit material; this executable has no confidential path.
+    fn check_launch_prerequisites(
+        roles: [Option<UserIds>; 2],
+        confinement_verified: bool,
+    ) -> Result<(), Refusal> {
+        let [Some(provider), Some(client)] = roles else {
+            return Err(Refusal::IdentityUnknown);
+        };
+        if provider.contains(&libc::uid_t::MAX) || client.contains(&libc::uid_t::MAX) {
+            return Err(Refusal::IdentityUnknown);
+        }
+        if provider.iter().any(|uid| client.contains(uid)) {
+            return Err(Refusal::IdentityCollision);
+        }
+        if !confinement_verified {
+            return Err(Refusal::ConfinementEvidenceMissing);
+        }
+        Ok(())
+    }
+
+    fn refused(reason: Refusal) -> io::Error {
+        io::Error::other(format!("canary prerequisite refused: {reason:?}"))
+    }
+
+    fn check_refusal_cases() {
+        assert_eq!(
+            lower_and_verify_core_limits(
+                || Err(failure("injected set failure")),
+                || { panic!("limit set failure must stop before query") }
+            ),
+            Err(Refusal::CoreLimitSetFailed)
+        );
+        assert_eq!(
+            lower_and_verify_core_limits(|| Ok(()), || Err(failure("injected query failure"))),
+            Err(Refusal::CoreLimitQueryFailed)
+        );
+        for limits in [(1, 0), (0, 1)] {
+            assert_eq!(
+                lower_and_verify_core_limits(|| Ok(()), || Ok(limits)),
+                Err(Refusal::CoreLimitNonzero)
+            );
+        }
+        assert_eq!(
+            check_launch_prerequisites([Some([101, 101]), None], true),
+            Err(Refusal::IdentityUnknown)
+        );
+        assert_eq!(
+            check_launch_prerequisites([Some([101, 101]), Some([102, 102])], false),
+            Err(Refusal::ConfinementEvidenceMissing)
+        );
+    }
 
     fn failure(message: &'static str) -> io::Error {
         io::Error::other(message)
@@ -141,7 +248,18 @@ mod darwin {
         Ok(())
     }
 
-    fn child(role: RawFd, endpoint: Identity, null: Identity) -> io::Result<()> {
+    fn child(
+        role: RawFd,
+        endpoint: Identity,
+        null: Identity,
+        parent_ids: UserIds,
+    ) -> io::Result<()> {
+        require_zero_core_limits(query_core_limits()).map_err(refused)?;
+        if user_ids()? != parent_ids {
+            return Err(failure(
+                "child credentials differ from inherited credentials",
+            ));
+        }
         let marker = marker(role)?;
         census(role)?;
         for fd in 0..=2 {
@@ -251,6 +369,7 @@ mod darwin {
         null: &OwnedFd,
         endpoint: Identity,
         null_identity: Identity,
+        parent_ids: UserIds,
     ) -> io::Result<Child> {
         let numbers = [
             role.to_string(),
@@ -258,12 +377,14 @@ mod darwin {
             endpoint.1.to_string(),
             null_identity.0.to_string(),
             null_identity.1.to_string(),
+            parent_ids[0].to_string(),
+            parent_ids[1].to_string(),
         ]
         .map(|number| CString::new(number).expect("decimal has no NUL"));
-        let mut argv = [ptr::null_mut::<c_char>(); 8];
+        let mut argv = [ptr::null_mut::<c_char>(); 10];
         argv[0] = executable.as_ptr().cast_mut();
         argv[1] = c"--child".as_ptr().cast_mut();
-        for (slot, number) in argv[2..7].iter_mut().zip(&numbers) {
+        for (slot, number) in argv[2..9].iter_mut().zip(&numbers) {
             *slot = number.as_ptr().cast_mut();
         }
         let envp = [ptr::null_mut::<c_char>()];
@@ -312,6 +433,9 @@ mod darwin {
     }
 
     fn parent() -> io::Result<()> {
+        check_refusal_cases();
+        lower_and_verify_core_limits(set_zero_core_limits, query_core_limits).map_err(refused)?;
+        let parent_ids = user_ids()?;
         let executable = CString::new(env::current_exe()?.as_os_str().as_bytes())?;
         let null = OpenOptions::new()
             .read(true)
@@ -342,6 +466,7 @@ mod darwin {
             &null,
             provider_id,
             null_identity,
+            parent_ids,
         )?;
         let mut client = spawn(
             &executable,
@@ -350,21 +475,32 @@ mod darwin {
             &null,
             client_id,
             null_identity,
+            parent_ids,
         )?;
-        drop((
-            provider_pipe,
-            client_pipe,
-            provider_write,
-            client_write,
-            sentinel,
-            null,
-        ));
+        drop((provider_pipe, client_pipe, sentinel, null));
+        let mut writers = [provider_write, client_write].map(|writer| {
+            let mut owner = UnixCloseOnceFd::new();
+            assert!(owner.adopt(writer.into()).is_ok());
+            owner
+        });
+        let closed = writers.each_mut().map(UnixCloseOnceFd::close);
+        if closed.iter().any(Result::is_err) {
+            return Err(failure("uncertain marker writer close; no retry"));
+        }
 
         provider.require_success(deadline)?;
         client.require_success(deadline)?;
+        // Both public child exits confirm their kernel-observed IDs matched
+        // parent_ids. No distinct identities or confinement were provisioned.
+        if check_launch_prerequisites([Some(parent_ids); 2], false)
+            != Err(Refusal::IdentityCollision)
+        {
+            return Err(failure("expected same-identity launch refusal"));
+        }
         println!(
             "BumbleBee descriptor canary: both role censuses, markers, EOFs and exits verified"
         );
+        println!("BumbleBee launch canary: core limits 0/0; IdentityCollision; confidential launch refused");
         Ok(())
     }
 
@@ -377,11 +513,14 @@ mod darwin {
         let arguments: Vec<_> = env::args().skip(1).collect();
         match arguments.as_slice() {
             [] => parent(),
-            [flag, role, pipe_device, pipe_inode, null_device, null_inode] if flag == "--child" => {
+            [flag, role, pipe_device, pipe_inode, null_device, null_inode, real_uid, effective_uid]
+                if flag == "--child" =>
+            {
                 child(
                     number(role)?,
                     (number(pipe_device)?, number(pipe_inode)?),
                     (number(null_device)?, number(null_inode)?),
+                    [number(real_uid)?, number(effective_uid)?],
                 )
             }
             _ => Err(failure("unexpected descriptor canary arguments")),

@@ -198,12 +198,22 @@ keeps an inheritable sentinel open through both spawns and omits it from
 both action lists. Each child must read its exact marker followed by EOF
 before the deadline; success requires both exact PIDs reaped with status 0.
 
-At clean `1bbeccc4200f5d2598e52ee74d3ea66a35576296`, one local arm64 macOS
-run built in 28.63 s and exited 0. The canary printed
+The core-limit and launch-refusal extension is source-only. The disposable
+test parent sets and reads back `RLIMIT_CORE` soft and hard limits at 0/0
+before spawning. Each child checks both limits and its inherited real and
+effective UIDs before reading its marker. After both public children are
+reaped, the launch check must refuse with `IdentityCollision`; the canary
+has no confidential admission, restore, or publication path. Injected checks
+cover set/query failures, either nonzero limit, unknown identity, and absent
+confinement evidence. Marker writers are closed once; uncertain closure
+fails the canary without a retry.
+
+The earlier descriptor-only run at clean `1bbeccc4200f5d2598e52ee74d3ea66a35576296`
+on local arm64 macOS built in 28.63 s and exited 0. The canary printed
 `BumbleBee descriptor canary: both role censuses, markers, EOFs and exits verified`.
 The post-exit process check found no native processes, including the canary
 and its children. Swap used stayed at 2,003.81 MiB and `Swapouts` stayed at
-92,303,285. Exact command:
+92,303,285. The same command selects the extended canary:
 
 ```sh
 T="$HOME/.rustup/toolchains/1.85.1-aarch64-apple-darwin/bin"
@@ -214,9 +224,10 @@ PATH="$T:$PATH" RUSTC="$T/rustc" RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build
   --test bumblebee_descriptor_canary
 ```
 
-This checks descriptor wiring only. Same-UID process inspection, core dumps,
-distinct restricted identities, authenticated dual-DONE publication and
-confidential transport remain separate gates.
+This checks public descriptor wiring, per-process core limits, and launch
+refusal on shared credentials. It gives no evidence of OS-wide dump suppression
+or denial of same-UID inspection. Distinct restricted identities, authenticated
+dual-DONE publication and confidential transport remain separate gates.
 
 ### Later confidential transport acceptance design
 
