@@ -607,4 +607,16 @@ The separate `check_generated_q54_reply_retirement` fixture covers
 actual frame digest and pair ownership, changed ciphertext with the same
 coordinates, swapped replies, plan/session and epoch mismatch, wrong
 phase, early EOF, request/read faults, spool write/corruption faults and
-late retirement/close refusal. It has no native result at this pin.
+late retirement/close refusal.
+
+Orca `msg_aaa9ee53717f` reports one linked no-key run at frozen
+`d1c7d1b7f85339cb1c5586ce55597bc4e86c5ba8`, with no positional inputs
+or competing native job. Exit was zero and stdout was exactly
+`PASS check_generated_q54_reply_retirement` followed by LF and EOF.
+Peak sampled aggregate RSS was 595,263,488 B, pressure was normal, and
+swap-used and swapout counters stayed flat. The anchored process group
+was reaped and verified absent (`ESRCH`), the monitor joined, and the
+terminal resource report was accepted. Source, executable and link-map
+pins, empty private scratch and the 3 GiB disk floor were verified
+before and after the run. This qualifies only the synthetic no-key
+reply boundaries at that source pin.
