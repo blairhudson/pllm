@@ -330,6 +330,80 @@ def _renumber_events(rows):
 
 
 @pytest.mark.parametrize("mode", REPLAY_MODES)
+@pytest.mark.parametrize(("defect", "message"), [
+    ("missing", "ordered digit precompute overlap"),
+    ("undersized", "ordered digit precompute overlap"),
+    ("oversized", "ordered digit precompute overlap"),
+    ("allocated before partition", "ordered digit precompute overlap"),
+    ("retired before assembly", "ordered digit precompute overlap"),
+    ("partition retired first", "ordered digit precompute overlap"),
+    ("retained into extension", "ordered B/A extension requires complete precomputed digits"),
+    ("duplicate", "ordered digit precompute overlap"),
+    ("recycled identity", "malformed or duplicate allocation"),
+])
+def test_q43_final_digit_requires_exact_partition_complement_overlap(mode, defect, message):
+    site = measurement.Site(3, "arithmetic")
+    rows = list(measurement.generated_events(0, 0, **mode))
+    first_complement, complement = [e for e in rows if e.site == site and e.kind == "digit_complement"]
+    copy, digit = (next(e for e in reversed(rows) if e.site == site and e.kind == kind)
+                   for kind in ("digit_copy", "digits"))
+    free_copy, free_complement = (next(e for e in rows if e.action == "retire" and e.allocation == alloc.allocation)
+                                  for alloc in (copy, complement))
+    if defect == "missing":
+        # Make the independent checkpoint agree with the mutation.
+        rows.remove(complement)
+        rows.remove(free_complement)
+        index = next(i for i, e in enumerate(rows) if e.site == site and e.action == "checkpoint")
+        rows[index] = replace(rows[index], counts=tuple(n - 1 for n in rows[index].counts))
+    elif defect in ("undersized", "oversized"):
+        delta = (-1 if defect == "undersized" else 1) * measurement.LIMB_BYTES
+        rows[rows.index(complement)] = replace(complement, bytes=complement.bytes + delta)
+    elif defect == "allocated before partition":
+        rows.remove(complement)
+        rows.insert(rows.index(copy), complement)
+    elif defect == "retired before assembly":
+        rows.remove(free_complement)
+        rows.insert(rows.index(digit), free_complement)
+    elif defect == "partition retired first":
+        rows.remove(free_copy)
+        rows.insert(rows.index(free_complement), free_copy)
+    elif defect == "retained into extension":
+        extended = next(e for e in rows if e.site == site and e.kind == "extended")
+        rows.remove(extended)
+        rows.insert(rows.index(free_complement), extended)
+    elif defect == "duplicate":
+        rows.insert(rows.index(digit), replace(complement, allocation=len(rows) + 1))
+    else:
+        rows[rows.index(complement)] = replace(complement, allocation=first_complement.allocation)
+    if defect == "recycled identity":
+        events = (replace(e, sequence=i, tick=i) for i, e in enumerate(rows, 1))
+    else:
+        events = _renumber_events(rows)
+    with pytest.raises(ValueError, match=message):
+        measurement.reconstruct(0, 0, events, **mode)
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
+def test_q43_final_digit_assembly_peak_charges_all_live_backing(mode):
+    site = measurement.Site(3, "arithmetic")
+    rows = list(measurement.generated_events(0, 0, **mode))
+    digit = next(e for e in reversed(rows) if e.site == site and e.kind == "digits")
+    index = rows.index(digit)
+    extra = 200 * measurement.MIB
+    identity = len(rows) + 1
+    rows.insert(index, replace(digit, kind="other", bytes=extra, allocation=identity))
+    rows.insert(index + 2, measurement.Event(0, 0, site, "retire", identity))
+    index = next(i for i, e in enumerate(rows) if e.site == site and e.action == "checkpoint")
+    rows[index] = replace(rows[index], counts=tuple(n + 1 for n in rows[index].counts))
+    with pytest.raises(measurement.CapExceeded) as refusal:
+        measurement.reconstruct(0, 0, _renumber_events(rows), **mode)
+    peak = refusal.value.report
+    fixed = sum(measurement.RESERVATIONS.values()) + sum(measurement.EVALUATOR_MINIMUM.values())
+    assert peak.scratch_site == site
+    assert peak.scratch_bytes == (63 + 16 + 47 + 63 + 129) * measurement.MIB + fixed + extra
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
 def test_product_pair_cannot_appear_only_at_final_return(mode):
     site = measurement.Site(3, "arithmetic")
     rows = list(measurement.generated_events(0, 0, **mode))

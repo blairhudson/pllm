@@ -19,7 +19,7 @@ Native hook map for ba85b759 and serial native64 OpenFHE b59e1f29:
   127/129/130/132. Join native `values.size()` to canonical SSA (including
   owner IDs) through `Boundary.site.executed_ssa` for reordered SSA 34–47.
   In keyswitch-hybrid.cpp instrument
-  EvalKeySwitchPrecomputeCore (part copies/extension), EvalFastKeySwitchCoreExt
+  EvalKeySwitchPrecomputeCore (partition, complement and digit copies), EvalFastKeySwitchCoreExt
   (extended accumulators), and the ApproxModDown and AutomorphismTransform
   calls in the core. Include the automorphism map and preserve the preceding
   rotation result through successor allocation if they overlap.
@@ -74,6 +74,14 @@ TOWER_CAP = upstream._ATTENTION_LIVE_TOWERS
 SCRATCH_CAP = 416 * MIB
 SIBLING = -1
 ENTRY = (upstream.SCORE_TOWERS, upstream.SCORE_TOWERS, upstream.VALUE_TOWERS)
+Q_PER_PARTITION = 27
+DIGIT_ASSEMBLY = (
+    ("allocate", "digit_copy"),
+    ("allocate", "digit_complement"),
+    ("allocate", "digits"),
+    ("retire", "digit_complement"),
+    ("retire", "digit_copy"),
+)
 
 
 @dataclass(frozen=True)
@@ -121,6 +129,9 @@ def _switch_footprint(q, *, rotate):
     At first-down fill, the product floor is 3Q + 4(Q+P) + 2Q
     for these two-digit sites: 467 MiB at Q43 and 422 MiB at Q38,
     before the expression limb, observer and other reservations.
+    Earlier, Q43 product digit assembly retains 63 MiB prior digit, 16 MiB
+    source partition, 47 MiB complement, 63 MiB destination and 129 MiB
+    convolution before fixed charges.
     Q42 repeated rotations retain 458.515625 MiB at this earlier seam.
     In the next window the Q answer replaces P storage in the accounting:
     481.515625 MiB at Q42 (427.515625 MiB at Q36), including the parity
@@ -129,7 +140,7 @@ def _switch_footprint(q, *, rotate):
     """
     extended = (q + upstream.P) * LIMB_BYTES
     result = [
-        ("digits", ((q + 26) // 27) * extended), ("extended", 2 * extended),
+        ("digits", ((q + Q_PER_PARTITION - 1) // Q_PER_PARTITION) * extended), ("extended", 2 * extended),
         ("part_p", upstream.P * LIMB_BYTES), ("basis_switch", q * LIMB_BYTES),
     ]
     if rotate:
@@ -278,7 +289,7 @@ class CapExceeded(ValueError):
 SCRATCH_KINDS = frozenset({
     "alignment", "alignment_tail", "add_left_tail", "product", "digits", "extended", "mod_down", "permutation",
     "rotation_result", "encoding", "drop", "part_p", "basis_switch", "transform",
-    "digit_copy", "down_expression", "product_pair", "operation_pair", "other",
+    "digit_copy", "digit_complement", "down_expression", "product_pair", "operation_pair", "other",
 })
 
 
@@ -370,6 +381,9 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
         alignment = minima.pop("alignment", 0)
         add_left_tail = minima.pop("add_left_tail", 0)
         digit_bytes = minima.get("digits", 0)
+        q = minima.get("basis_switch", 0) // LIMB_BYTES
+        qp = (q + upstream.P) * LIMB_BYTES
+        digit_steps = (digit_bytes // qp) * len(DIGIT_ASSEMBLY)
         split_site = split and bool(digit_bytes)
         if split_site:
             del minima["digits"]
@@ -417,7 +431,7 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
         ext_pair = None
         extended_ids = []
         c0_added = False
-        digit_count = 0
+        digit_step = 0
         down_pair = []
         down_buffers = set()
         relinearized = False
@@ -486,7 +500,8 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                 if (adjusted is not None or len(clones) != 1 or len(tails) != 1 or event.pair != (clones, tails)
                         or scratch_kinds["alignment"] < adjusted_bytes
                         or scratch_kinds["alignment_tail"] < clone_tail_bytes
-                        or any(scratch_kinds[k] for k in ("product", "product_pair", "digit_copy", "digits"))
+                        or any(scratch_kinds[k] for k in
+                               ("product", "product_pair", "digit_copy", "digit_complement", "digits"))
                         or (event.allocation, event.bytes, event.kind, event.owner, event.counts, event.position)
                         != (0, 0, "", None, None, None)):
                     raise ValueError("alignment requires complete input clone census before convolution")
@@ -506,7 +521,7 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
             if split_site and event.action == "key_switch_ext_return":
                 if (ext_pair is not None or len(extended_ids) != 2 or event.pair != tuple((i,) for i in extended_ids)
                         or scratch_kinds["extended"] != minima["extended"] or scratch_kinds["digits"] != digit_bytes
-                        or scratch_kinds["digit_copy"] or not carry_in.keys() <= live.keys() or not saw_alignment
+                        or not carry_in.keys() <= live.keys() or not saw_alignment
                         or product and (convolution is None or scratch_kinds["alignment"])
                         or (event.allocation, event.bytes, event.kind, event.owner, event.counts, event.position)
                         != (0, 0, "", None, None, None)):
@@ -617,25 +632,18 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                         original_bytes -= next_tail * LIMB_BYTES
                     if owners[boundary.site.ssa] != original_bytes:
                         raise ValueError("drop expression requires original ciphertext backing")
-                if digit_bytes and event.kind == "digits":
+                if digit_bytes and event.kind == "digit_copy":
                     if aligned_product and (convolution is None or adjusted in live):
                         raise ValueError("convolution must return and release adjusted clones before first digits")
                     if product and convolution is None:
-                        convolution = _product_backing(live, positions, minima["basis_switch"] // LIMB_BYTES)
-                    q = minima["basis_switch"] // LIMB_BYTES
-                    copy = min(27, q - digit_count * 27) * LIMB_BYTES
-                    if event.bytes % LIMB_BYTES:
-                        raise ValueError("scratch backing must contain whole coefficient limbs")
-                    if copy <= 0 or scratch_kinds["digit_copy"] != copy or event.bytes != (q + upstream.P) * LIMB_BYTES:
-                        raise ValueError("missing ordered digit precompute overlap")
-                    digit_count += 1
+                        convolution = _product_backing(live, positions, q)
                 if digit_bytes and event.kind == "extended":
-                    if (scratch_kinds["digits"] != digit_bytes or scratch_kinds["digit_copy"]
+                    if (digit_step != digit_steps or scratch_kinds["digits"] != digit_bytes
                             or len(extended_ids) == 2 or event.bytes != minima["extended"] // 2):
                         raise ValueError("ordered B/A extension requires complete precomputed digits")
                     extended_ids.append(allocation)
                 if split_site:
-                    if event.kind in ("digits", "extended", "digit_copy") and ext_pair is not None:
+                    if event.kind in ("digits", "extended", "digit_copy", "digit_complement") and ext_pair is not None:
                         raise ValueError("digit or extension allocated after extended return")
                     if event.kind in ("permutation", "transform", "part_p", "basis_switch", "mod_down", "down_expression"):
                         if ext_pair is None or scratch_kinds["digits"] or rotation and not c0_added:
@@ -766,6 +774,14 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                     raise ValueError("evaluator vector retired or replaced inside the head")
                 if kind in SCRATCH_KINDS - {"other", "permutation"} and size % LIMB_BYTES:
                     raise ValueError("scratch backing must contain whole coefficient limbs")
+                digit_event = (event.action, kind)
+                if digit_event in DIGIT_ASSEMBLY:
+                    partition, stage = divmod(digit_step, len(DIGIT_ASSEMBLY))
+                    part = min(Q_PER_PARTITION, q - partition * Q_PER_PARTITION) * LIMB_BYTES
+                    sizes = (part, qp - part, qp, qp - part, part)
+                    if digit_step >= digit_steps or digit_event != DIGIT_ASSEMBLY[stage] or size != sizes[stage]:
+                        raise ValueError("missing or incorrect ordered digit precompute overlap")
+                    digit_step += 1
                 scratch_kinds[kind] += delta
                 scratch += delta
             else:
@@ -900,11 +916,15 @@ def generated_events(phase, head, *, return_census=False, split=False, q28=False
             qp_bytes = q_bytes + p_bytes
             digits = []
             q_limbs = q_bytes // LIMB_BYTES
-            for start in range(0, q_limbs, 27):
-                # Complement moves into the digit; the source partition copy
-                # temporarily overlaps the newly retained digit backing.
-                copy = allocate(min(q_limbs - start, 27) * LIMB_BYTES, "digit_copy")
+            for start in range(0, q_limbs, Q_PER_PARTITION):
+                # keyswitch-hybrid.cpp:318–364: GetElementAtIndex returns a
+                # const reference, so std::move still selects the copying
+                # SetElementAtIndex overload. Both locals outlive digit fill.
+                part_bytes = min(q_limbs - start, Q_PER_PARTITION) * LIMB_BYTES
+                copy = allocate(part_bytes, "digit_copy")
+                complement = allocate(qp_bytes - part_bytes, "digit_complement")
                 digits.append(allocate(qp_bytes, "digits"))
+                retire(complement)
                 retire(copy)
             rotate = site.action == "rotate"
             auto_map = allocate(footprint["permutation"], "permutation") if rotate and not split else None
