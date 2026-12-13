@@ -10,6 +10,8 @@ use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
 
+pub(crate) mod shared_codec;
+
 pub(crate) const LABEL_BYTES: usize = 16;
 pub(crate) const CIRCUIT_ID_BYTES: usize = 32;
 pub(crate) const MAX_REFERENCE_WIRES: usize = 2_000_000;

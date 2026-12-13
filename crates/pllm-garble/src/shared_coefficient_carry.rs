@@ -1,7 +1,10 @@
 //! Generated-only carry for the pinned BumbleBee coefficient-phase profile.
 //! Starts after role-local CRT and divmod; uses the in-memory reference issuer.
-use crate::boolean::{BooleanCircuitBuilder as Builder, BooleanWire};
-use crate::shared_circuit::{issue_widths, Party, Progress, Resources, RoleMaterial, MAX_WIRES};
+use crate::boolean::shared_codec::{GateRecipe, PublicSchedule, ScheduleRecorder};
+use crate::shared_circuit::{
+    build_schedule, check_schedule_limits, issue_widths, Party, Progress, Resources, RoleMaterial,
+    MAX_WIRES,
+};
 use crate::shared_rescale_reference::{Context, Error};
 use sha2::{Digest, Sha256};
 
@@ -11,6 +14,8 @@ const LIMB_BITS: usize = 36;
 const RADIX: u64 = 1 << LIMB_BITS;
 // Sum widths include the carry bits, which are zero in each local input.
 const WIDTHS: [usize; 3] = [LIMB_BITS + 1, LIMB_BITS + 1, 31];
+const OUTPUT_BITS: usize = 64;
+const OUTPUTS: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CoefficientCarryRole {
@@ -54,8 +59,14 @@ fn recipient(context: Context, role: CoefficientCarryRole) -> [u8; 32] {
 pub fn issue_generated_coefficient_carry(
     context: Context,
 ) -> Result<([CoefficientCarryMaterial; 2], Resources), Error> {
-    let ([provider, client], resources) =
-        issue_widths(&WIDTHS, 64, 1, MAX_WIRES, context, carry_topology)?;
+    let ([provider, client], resources) = issue_widths(
+        &WIDTHS,
+        OUTPUT_BITS,
+        OUTPUTS,
+        MAX_WIRES,
+        context,
+        carry_topology,
+    )?;
     let client = client.into_role_material(recipient(context, CoefficientCarryRole::Client))?;
     let provider =
         provider.into_role_material(recipient(context, CoefficientCarryRole::Provider))?;
@@ -112,11 +123,27 @@ impl CoefficientCarryParty {
     }
 }
 
-fn increment_if(
-    b: &mut Builder,
-    word: &[BooleanWire],
-    mut carry: BooleanWire,
-) -> Result<Vec<BooleanWire>, String> {
+/// Rebuild only the fixed one-coefficient program, without creating an issuance.
+#[allow(dead_code)] // Typed material import is a separate step.
+pub(crate) fn record_generated_coefficient_carry() -> Result<PublicSchedule, Error> {
+    check_schedule_limits(&WIDTHS, OUTPUT_BITS, OUTPUTS, MAX_WIRES)?;
+    let mut recorder = ScheduleRecorder::new(MAX_WIRES).map_err(|_| Error::Resource)?;
+    let outputs = build_schedule(
+        &mut recorder,
+        &WIDTHS,
+        OUTPUT_BITS,
+        OUTPUTS,
+        carry_topology,
+        |b, bits| b.private_mask_word(bits).map_err(|_| Error::Domain),
+    )?;
+    recorder.finish(outputs).map_err(|_| Error::Domain)
+}
+
+fn increment_if<B: GateRecipe>(
+    b: &mut B,
+    word: &[B::Wire],
+    mut carry: B::Wire,
+) -> Result<Vec<B::Wire>, String> {
     let mut result = Vec::with_capacity(word.len());
     for (index, &bit) in word.iter().enumerate() {
         result.push(b.xor(bit, carry)?);
@@ -127,22 +154,22 @@ fn increment_if(
     Ok(result)
 }
 
-fn carry_topology(
-    b: &mut Builder,
-    words: &[Vec<BooleanWire>],
-) -> Result<Vec<Vec<BooleanWire>>, String> {
+fn carry_topology<B: GateRecipe>(
+    b: &mut B,
+    words: &[Vec<B::Wire>],
+) -> Result<Vec<Vec<B::Wire>>, String> {
     let low = &words[0];
     let mut remainder = low[..LIMB_BITS].to_vec();
     remainder.extend(increment_if(b, &words[1], low[LIMB_BITS])?);
-    let (below_q, _) = b.compare_unsigned_to_constant(&remainder, Q)?;
+    let below_q = b.below_constant(&remainder, Q)?;
     let carry = b.not(below_q)?;
     let quotient = increment_if(b, &words[2], carry)?;
 
     // Quotient is in [0, 2T]. Subtract T or 2T according to the two
     // centered thresholds, then sign-extend before shared-circuit masking.
     let boundary = T / 2 + 1;
-    let (below_first, _) = b.compare_unsigned_to_constant(&quotient, boundary.into())?;
-    let (below_second, _) = b.compare_unsigned_to_constant(&quotient, (boundary + T).into())?;
+    let below_first = b.below_constant(&quotient, boundary.into())?;
+    let below_second = b.below_constant(&quotient, (boundary + T).into())?;
     let correct = b.not(below_first)?;
     let twice = b.not(below_second)?;
     let once = b.xor(correct, twice)?;
@@ -159,9 +186,9 @@ fn carry_topology(
             },
         )
         .collect();
-    let (mut centered, _) = b.add_unsigned(&quotient, &correction)?;
+    let mut centered = b.add_unsigned(&quotient, &correction)?;
     let sign = centered[centered.len() - 1];
-    centered.resize(64, sign);
+    centered.resize(OUTPUT_BITS, sign);
     Ok(vec![centered])
 }
 

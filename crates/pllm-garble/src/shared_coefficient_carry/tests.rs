@@ -129,17 +129,37 @@ fn generated_public_schedule_binding_is_pinned() {
         0x9c, 0x09, 0xa3, 0x67, 0x4c, 0xfa, 0xf7, 0xc8, 0xf2, 0xa4, 0x8c, 0xdc, 0x37, 0x3d, 0xde,
         0xa1, 0xd5,
     ];
-    let ([mut client, mut provider], _) = parties();
-    let ([mut fresh_client, _], _) = parties();
-    let client_open = client.start(&[0; 3]).unwrap();
-    let provider_open = provider.start(&[0; 3]).unwrap();
-    let fresh_open = fresh_client.start(&[0; 3]).unwrap();
-    for open in [&client_open, &provider_open, &fresh_open] {
-        assert_eq!(&open[8..40], &BINDING);
+    // Independently reproduced from the gate recipe behind the pinned binding.
+    const PUBLIC_DIGEST: [u8; 32] = [
+        0x3d, 0xe5, 0x3b, 0x31, 0x94, 0x5e, 0xbf, 0x16, 0x48, 0x37, 0xe8, 0x9e, 0xd3, 0xab, 0x2c,
+        0xd2, 0x32, 0x61, 0xe8, 0xe2, 0xe6, 0x6e, 0xee, 0x59, 0x8c, 0xcd, 0x27, 0x73, 0x04, 0xf1,
+        0xc9, 0x72,
+    ];
+    let schedule = record_generated_coefficient_carry().unwrap();
+    assert_eq!(schedule.digest(), PUBLIC_DIGEST);
+    let binding = crate::shared_circuit::schedule_binding(
+        CONTEXT,
+        &WIDTHS,
+        OUTPUT_BITS,
+        OUTPUTS,
+        schedule.digest(),
+    );
+    assert_eq!(binding, BINDING);
+
+    let mut issuances = Vec::new();
+    for _ in 0..2 {
+        let ([mut client, mut provider], _) = parties();
+        assert!(client.party.matches_schedule(&schedule));
+        assert!(provider.party.matches_schedule(&schedule));
+        let client_open = client.start(&[0; 3]).unwrap();
+        let provider_open = provider.start(&[0; 3]).unwrap();
+        assert_eq!(&client_open[8..40], &BINDING);
+        assert_eq!(&provider_open[8..40], &BINDING);
+        assert_eq!(client_open[40..72], provider_open[40..72]);
+        assert_eq!([client_open[73], provider_open[73]], [1, 0]);
+        issuances.push(client_open);
     }
-    assert_eq!(client_open[40..72], provider_open[40..72]);
-    assert_ne!(client_open[40..72], fresh_open[40..72]);
-    assert_eq!([client_open[73], provider_open[73]], [1, 0]);
+    assert_ne!(issuances[0][40..72], issuances[1][40..72]);
 }
 
 #[test]
