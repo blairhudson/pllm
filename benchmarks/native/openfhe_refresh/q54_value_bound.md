@@ -665,6 +665,75 @@ the rewrite; it reuses the six existing private decodes and publishes
 only aggregates through the existing retirement and publication gates.
 
 The default mathematical replay still covers the original suffix;
-its conditional integer `C1` ceilings remain 14,091 and 9,021. Mode 7
-has no native build or encrypted draw evidence, and no live error,
-causal, or trained qualification.
+its conditional integer `C1` ceilings remain 14,091 and 9,021.
+
+#### One local encrypted early-value draw
+
+Clean detached `5e443f6dea5381b529b12fa3b71c670e3fd6e706` passed the
+serial Release CMake 3.31.10 build with pinned static OpenFHE 1.6.1,
+locked offline Rust/Cargo 1.85.1 Release build and role-argument test,
+and standalone linked no-key parser control. The parser exercised
+selector 7's binding, epoch and reply separation, suffix/rotation/scalar/use
+refusals, and empty evaluation-key registries. The encrypted draw reused
+the retained probe (SHA-256
+`e69f712082fa87971f0789e979d00415673fc4b2780b5e7fd29dfe2ddea96fff`)
+and original mode-0400 full plan and fixture. It ran once with
+`--generated-q54-early-value-probe`, `--timeout 2700`, fresh roles/keys,
+and private scratch. No rebuild, control rerun, or selector-6 retry.
+Aggregate report: `target/q54-early-value-draw.YMLRNCVR/early-value-report.json`.
+
+**Resource and custody: pass.** Preparation took 1.347 s; measured work
+and assessment took 1,317.261 s. Both roles exited zero with exact result
+EOF, process-group retirement and clean supervisor handoff. Under the
+unchanged 9,219,061,234 B launch floor, 1 GiB ongoing floor, 8 GiB sampled
+RSS cap and 3 GiB scratch floor, peak sampled aggregate RSS was
+5,384,060,928 B and minimum availability was 12,393,578,496 B. Pressure
+stayed normal, both swap counters were flat, and cleanup errors were zero.
+Scratch was empty, no probe process remained, and detached source, probe
+and full input pins matched after the run.
+
+**Numeric: pass.** All 24,576 terminal slots were finite and checked
+(8,192 per phase). Every RMS row, RMS padding, MLP padding and all-slot MLP
+gate passed against the unchanged oracle:
+
+| Prefix | Active RMS relative L2 (limit `1e-7`) | RMS padding max (limit `1e-7`) | MLP padding max (limit `1e-7`) | All-slot MLP max error (limit `5e-5`) |
+| --- | --- | ---: | ---: | ---: |
+| 4 | 3.33726e-8, 4.03102e-8, 3.53028e-8, 3.93199e-8 | 5.04146e-8 | 2.12415e-8 | 4.98186e-8 |
+| 5 | 3.41545e-8 | 3.92293e-8 | 1.64371e-8 | 2.76798e-8 |
+| 6 | 3.18499e-8 | 2.67312e-8 | 1.55521e-8 | 3.99115e-8 |
+
+Versus the two recorded mode-6 draws (first pass, then repeat miss),
+mode 7 had lower maximum active RMS relative L2 and all-slot MLP error
+at every prefix. RMS and MLP padding maxima and RMS were lower in every
+nonempty padding split. Below, each cell is inactive-neighbor / columns
+4–31 padding RMS, in units of `1e-8`; prefix 4 has no inactive neighbors.
+
+| Prefix / terminal | Mode 6 first | Mode 6 repeat | Mode 7 |
+| --- | ---: | ---: | ---: |
+| 4 RMS | — / 2.515 | — / 1.582 | — / 1.191 |
+| 5 RMS | 2.552 / 2.471 | 2.687 / 2.894 | 1.119 / 1.050 |
+| 6 RMS | 2.732 / 2.629 | 2.954 / 2.742 | 0.833 / 0.824 |
+| 4 MLP | — / 1.377 | — / 1.284 | — / 0.501 |
+| 5 MLP | 1.103 / 1.114 | 1.216 / 1.229 | 0.443 / 0.453 |
+| 6 MLP | 1.123 / 1.124 | 1.281 / 1.214 | 0.436 / 0.442 |
+
+Against rounded clear replay, the signed parallel range and maximum
+orthogonal relative L2 across the six active rows were:
+
+| Terminal | Mode 6 first | Mode 6 repeat | Mode 7 |
+| --- | --- | --- | --- |
+| RMS | `[-3.63e-9, +2.34e-9]`; `4.65e-8` | `[-8.54e-9, +4.91e-9]`; `1.83e-7` | `[-2.57e-9, +3.26e-9]`; `3.80e-8` |
+| MLP | `[-1.48e-7, +7.98e-8]`; `9.57e-7` | `[-3.64e-7, +5.90e-7]`; `5.41e-6` | `[-3.26e-8, +3.28e-8]`; `6.68e-7` |
+
+Against ideal, RMS remained predominantly orthogonal: mode-7 maximum
+orthogonal relative L2 was `4.03e-8` versus `4.68e-8` and `1.83e-7`;
+signed parallel reached `+9.24e-9` versus `+8.41e-9` and `+1.09e-8`.
+The six private decodes kept the same levels and scales as mode 6, while
+all RMS log-error estimates fell from 17 to 16 and all MLP estimates
+from 18 to 17. The corresponding real-slot RMS proxies halved to
+`1.05367e-8` and `5.26836e-9` (MLP after divide by four).
+
+This single fresh-key discriminator shows a passing draw with lower
+orthogonal error and split padding than both prior draws. It does not
+identify the cause of the mode-6 miss, establish repeatability or certify
+the live `0.001` key-switch error bound.
