@@ -163,3 +163,48 @@ verified source nor its runtime cost.
 Actual encoder/scale checks, ordered basis and no-wrap checks, the
 secret and lift predicates, nonzero upstream radii and independent
 execution verification remain open. No protected proof is emitted.
+
+### Second-component-only discriminator (checkpoint-free)
+
+Keep the bias and secret shape above. Split `1501*C` into `C0 + 1500*C1`.
+For component zero each centered coefficient is in `[-10,10)`, so the
+triangle inequality gives `C0=10N` for free. This leaves **42** proposed
+all-root lift checks instead of 84. With exact W,V,I the rational transfer
+at `C1=5000` gives Q21 error `<0.00810333`. The inclusive integer ceilings
+are **14091** for 0.009 and **9021** for 0.0085; 14092 and 9022 respectively
+fail the sufficient inequality. This stricter test can reject where the
+two-transform test fits. At 0.009 the conditional projection still leaves
+at least `0.000011681750` L2 of the 0.001 budget in every replay row.
+
+Check the underlying sign and division identity independently in
+`Z[X]/(X^4+1)` with Q=17·41, P=73·89. Write L for the unsigned Q lift,
+`b=P*t+e-a*s`, and σ for substitution by X⁵. Take U,V as the unsigned P
+lifts of `σ(L*b), σ(L*a)` respectively. Subtracting `σ(L*t)` from the
+combined tower result with secret `σ(s)` gives, modulo Q,
+
+```text
+[σ(L*e) - U - V*σ(s)] / P.
+```
+
+The toy oracle checks exact divisibility and centered headroom against
+direct modular tower division. It bounds the noise by `4·2Q·4·max|e_i|`
+and each lift by `4P` plus its centered root cap (subtract P per
+coefficient for two primes), weighting V by `||s||₁=3`. Squared root
+magnitudes are `A ± √2 B`, so integer comparisons check all roots,
+including equality and adjacent failures. All 30 cases passed (noise
+−39/0/+39, both secret signs, five digit inputs). Nearest division changed
+the combined result in all 30; lifting before permutation changed the lift
+pair in all 30. Odd moduli have no half ties; both sides were checked.
+
+```sh
+/usr/bin/time -l python3 -B -m examples.benchmarks.openfhe_q54_switch_oracle
+PYTHONPATH=python OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
+  uv run --offline --no-project --with numpy --with msgpack /usr/bin/time -l \
+  python -B -m examples.benchmarks.openfhe_q54_error_bound
+```
+
+Local macOS wall time / peak RSS bytes: toy 0.02 s / 18,202,624;
+generated clear replay and modeled bounds 0.98 s / 662,814,720.
+Neither measures a directed transform or authenticates an OpenFHE key epoch.
+The second lift, actual basis, secret shape and other execution obligations
+above still require independent evidence.

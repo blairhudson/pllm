@@ -281,19 +281,30 @@ def value_bound(counts, bias_max):
     # whole-root L2 / sqrt(2), so sqrt(8) becomes 2. Keep generic relin bounds.
     _, noise, z0, end = value_transfer(1500, 2)
 
-    def biased_z(lift_cap):
-        return z0 + (bias_max + sum(counts.values()) * (lift_cap * 1501 + noise)) / SCALE_FLOOR
+    def biased_z(c0, c1):
+        return z0 + (bias_max + sum(counts.values()) * (c0 + 1500 * c1 + noise)) / SCALE_FLOOR
 
     def biased_end(lift_cap):
-        return end(biased_z(lift_cap), 0)
+        return end(biased_z(lift_cap, lift_cap), 0)
 
     require(biased_end(5000) < TARGET, "bias-aware discriminator changed")
     ceiling = floor_cap(biased_end, 1, 10 * N)
     reserve = floor_cap(biased_end, 1, 10 * N, target=F(85, 10000))
     print("value modeled bias max:", bias_max)
     print("value modeled Z and allowance at lift cap 5000 / 1e-12:",
-          biased_z(5000) // STEP, biased_end(5000) // STEP)
+          biased_z(5000, 5000) // STEP, biased_end(5000) // STEP)
     print("value modeled integer lift ceilings (0.009 cut, 0.0085 cut):", ceiling, reserve)
+
+    # Every normalized unsigned 20-prime lift lies in [0,20) coefficientwise.
+    # Only the second lift is multiplied by the secret.
+    def second_only(c1):
+        return end(biased_z(10 * N, c1), 0)
+
+    cuts = [floor_cap(second_only, 1, 10 * N, target=t) for t in (TARGET, F(85, 10000))]
+    require(cuts == [14091, 9021] and second_only(5000) < F(810333, 10**8),
+            "second-lift-only discriminator changed")
+    print("value C0=10N, C1=5000 allowance / 1e-12:", second_only(5000) // STEP)
+    print("value C0=10N integer C1 ceilings (0.009 cut, 0.0085 cut):", *cuts)
 
 
 def main():
@@ -302,7 +313,7 @@ def main():
     print("matched keys and successful noise cap, local secret norm, actual centered lifts,")
     print("upstream all-root radii, and independently verified execution binding.")
     print("Value early cut assumes exact W,V,I; bias-aware model assumes root-shaped secret cap")
-    print("min(400*r,1500) and common root cap on both actual P lifts after subtracting 10.")
+    print("min(400*r,1500) and root caps on actual P lifts after subtracting 10.")
     source = Path("benchmarks/native/openfhe_refresh/provider_probe.cpp").read_text()
     check_source(source)
     slacks = replay()
