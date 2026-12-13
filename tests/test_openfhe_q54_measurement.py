@@ -1,5 +1,6 @@
 from dataclasses import replace
 from itertools import groupby
+from struct import unpack_from
 
 import pytest
 
@@ -49,6 +50,124 @@ def test_generated_head_census_and_peak(phase, head, towers):
         assert first_down[site] - persistent == int(481.515625 * measurement.MIB)
     assert first_down[measurement.Site(60, "rotate", 1)] - persistent == int(427.515625 * measurement.MIB)
     assert switches[measurement.Site(132, "rotate", 3)] < measurement.SCRATCH_CAP
+
+
+@pytest.mark.parametrize("phase", range(3))
+@pytest.mark.parametrize(("head", "prefix_towers", "global_towers"), [(0, 281, 412), (1, 258, 389)])
+def test_delayed_score_states_and_branch_ownership(phase, head, prefix_towers, global_towers):
+    boundaries = tuple(measurement.attention_boundaries(phase, head, delayed_score=True))
+    eager = tuple(measurement.attention_boundaries(phase, head))
+    site = measurement.Site
+    by_site = {b.site: b for b in boundaries}
+    product = by_site[site(3, "arithmetic")].score_state
+    assert (len(product.basis), product.level, product.degree, product.components, product.format) == (
+        43, 11, 2, 2, "evaluation")
+    assert product.scale.hex() == "0x1.0001801f68b5ep+84"
+    assert product.basis[-1] == 4398094483457
+    assert site(3, "drop") not in by_site
+    rotations = [b for b in boundaries if b.site.ssa <= 23 and b.site.action == "rotate"]
+    assert len(rotations) == 15
+    for b in boundaries:
+        if b.score_state is not None and b.site.action != "drop":
+            assert b.score_state == replace(product, ssa=b.site.ssa)
+            assert "alignment" not in dict(b.footprint)
+    for target, producer, consumer in ((16, 18, 25), (23, 23, 24)):
+        before = by_site[site(producer, "after_last_use")]
+        drop = by_site[site(target, "drop")]
+        assert boundaries[boundaries.index(before) + 1] == drop
+        assert dict(before.owners)[target] == 43
+        assert dict(drop.owners) == dict(before.owners) | {target: 42}
+        assert drop.score_state == replace(product, ssa=target, basis=product.basis[:-1], level=12,
+                                           degree=1, scale=float.fromhex("0x1.0000c91ed8b0dp+42"))
+        assert drop.divided_scale == product.scale / product.basis[-1]
+        assert dict(by_site[site(consumer, "arithmetic")].owners)[target] == 42
+        assert target not in dict(by_site[site(consumer, "after_last_use")].owners)
+    assert tuple(b for b in boundaries if b.site.ssa >= 24) == tuple(b for b in eager if b.site.ssa >= 24)
+    assert all(b.site.ssa != measurement.W_FORK for b in boundaries)
+    assert max(sum(dict(b.owners).values()) for b in boundaries if b.site.ssa <= 25) == prefix_towers
+    assert max(sum(dict(b.owners).values()) for b in boundaries) == global_towers
+
+
+@pytest.mark.parametrize("phase", range(3))
+@pytest.mark.parametrize("head", range(2))
+@pytest.mark.parametrize(("split", "q28"), [(False, False), (True, False), (True, True)])
+def test_delayed_score_replay_caps_and_retained_limb_ids(phase, head, split, q28):
+    mode = dict(split=split, q28=q28, delayed_score=True, strict_drop=True)
+    rows = list(measurement.generated_events(phase, head, **mode))
+    if split:
+        peak = measurement.reconstruct(phase, head, rows, **mode)
+        assert peak.scratch_bytes == 402672348 < measurement.SCRATCH_CAP
+        carry_sites = {s: scratch for s, _, _, scratch in peak.site_peaks
+                       if s.ssa in (15, 22) and s.action == "rotate" and s.substep}
+        assert len(carry_sites) == 4 and set(carry_sites.values()) == {383273692}
+        second_down = dict(peak.second_down_sites)
+        for s in carry_sites:
+            assert second_down[s] == 362302172
+            previous = replace(s, substep=s.substep - 1)
+            assert any(e.site == previous and e.action == "rotation_return"
+                       and sum(map(len, e.pair)) * measurement.LIMB_BYTES == 86 * measurement.MIB for e in rows)
+    else:
+        with pytest.raises(measurement.CapExceeded, match="ssa=3") as refusal:
+            measurement.reconstruct(phase, head, rows, **mode)
+        peak = refusal.value.report
+        assert peak.scratch_bytes == 515394268 > measurement.SCRATCH_CAP
+    assert peak.logical_towers == peak.physical_towers == (412 if head == 0 else 389) < measurement.TOWER_CAP
+    assert any(e.site.ssa == 3 and e.action == "product_return" and tuple(map(len, e.pair)) == (43, 43)
+               for e in rows)
+    for ssa in (16, 23):
+        drop = measurement.Site(ssa, "drop")
+        returned = next(e.pair for e in rows if e.site.ssa == ssa and e.action == "operation_return")
+        assert tuple(map(len, returned)) == (43, 43)
+        assert tuple(e.allocation for e in rows if e.site == drop and e.action == "retire"
+                     and e.allocation in {*returned[0], *returned[1]}) == tuple(p[-1] for p in returned)
+        assert all(e.owner is None for e in rows if e.site == drop)
+
+
+@pytest.mark.parametrize("defect", ["graph", "order", "rotation"])
+def test_delayed_score_rejects_changed_prefix(monkeypatch, defect):
+    u = measurement.upstream
+    records = u._audit_packed_wire(measurement._attention_program(0), "test")
+    nodes = {ssa: unpack_from("<HHH", row) for ssa, row in enumerate(records, 3)}
+    order = u._DELAYED_VALUE_ORDER
+    if defect == "graph":
+        nodes[18] = (0, 15, 17)
+    elif defect == "order":
+        order = (*order[:15], 19, 18, *order[17:])
+    else:
+        monkeypatch.setitem(u.ROTATION_CHAINS, 1024, (1024,))
+    with pytest.raises(ValueError, match="delayed score"):
+        measurement._score_schedule(nodes, order)
+
+
+@pytest.mark.parametrize("ssa", [16, 23])
+@pytest.mark.parametrize("defect", ["early limb", "foreign limb", "reuse", "eager trace"])
+def test_delayed_score_drop_rejects_invalid_backing(ssa, defect):
+    mode = dict(split=True, strict_drop=True, delayed_score=True)
+    rows = list(measurement.generated_events(0, 0, **(mode | {"delayed_score": defect != "eager trace"})))
+    if defect != "eager trace":
+        drop = measurement.Site(ssa, "drop")
+        start = next(i for i, e in enumerate(rows) if e.site == drop)
+        tail = start + 84
+        if defect == "early limb":
+            rows.insert(start, rows.pop(tail))
+        elif defect == "foreign limb":
+            other = 18 if ssa == 16 else 16
+            retained = next(e.pair[0][0] for e in rows if e.site.ssa == other and e.action == "operation_return")
+            rows[tail] = replace(rows[tail], allocation=retained)
+        else:
+            rows[start + 2] = replace(rows[start + 2], allocation=rows[start].allocation)
+        rows = _renumber_events(rows)
+    with pytest.raises(ValueError) as refusal:
+        measurement.reconstruct(0, 0, rows, **mode)
+    assert not isinstance(refusal.value, measurement.CapExceeded)
+    assert "drop" in str(refusal.value) or "duplicate allocation" in str(refusal.value) or defect == "eager trace"
+
+
+def test_delayed_score_requires_strict_last_limb_replay():
+    with pytest.raises(ValueError, match="requires strict last-limb"):
+        list(measurement.generated_events(0, 0, delayed_score=True))
+    with pytest.raises(ValueError, match="requires strict last-limb"):
+        measurement.reconstruct(0, 0, (), delayed_score=True)
 
 
 def _change_allocation(events, allocation_kind, site, **changes):

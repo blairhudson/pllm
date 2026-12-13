@@ -49,18 +49,25 @@ still passes the ordinary plan to evaluate_packed_plan. The delayed fixture
 has no reachable caller. This module supplies no native producer, confirms
 no inter-head projection/KV seal overlap, and cannot authorize native or
 live publication (which still requires 15-stage key retirement and finish).
+
+--delayed-score compares allocation models on the same packed bytes. It
+retains the keyed Q43 score through the rotation/add prefix, then reduces
+two distinct owners in place. It does not measure noise or native fit.
 """
 
 import argparse
 import json
 from collections import Counter
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 from struct import unpack_from
 
 from examples.benchmarks import openfhe_fixed_upstream as upstream
+from examples.benchmarks.openfhe_q54_execution_error_parameters import TOP, public_profile
 from examples.benchmarks.openfhe_q54_measurement_parity import (
     OBSERVER_BYTES,
     RING,
+    State,
     check_public_drop,
     generated_chunks,
 )
@@ -104,10 +111,14 @@ class Boundary:
     footprint: tuple[tuple[str, int], ...] = ()
     rotation_carry: int = 0
     drops_result: bool = False
+    score_state: State | None = None
+    divided_scale: float | None = None
 
 
-def _boundary(site, owners, footprint=(), *, rotation_carry=0, drops_result=False):
-    return Boundary(site, tuple(sorted(owners.items())), tuple(footprint), rotation_carry, drops_result)
+def _boundary(site, owners, footprint=(), *, rotation_carry=0, drops_result=False,
+              score_state=None, divided_scale=None):
+    return Boundary(site, tuple(sorted(owners.items())), tuple(footprint), rotation_carry, drops_result,
+                    score_state, divided_scale)
 
 
 def _switch_footprint(q, *, rotate):
@@ -161,25 +172,84 @@ def _first_down_footprint(footprint):
 
 
 W_FORK = 139  # separate cloned weight; no packed-wire SSA
+SCORE_DROPS_AFTER = {18: 16, 23: 23}
+SCORE_GRAPH = (
+    (1, 0, 1), (5, 3, 32), (0, 3, 4), (5, 5, 64), (0, 5, 6),
+    (5, 7, 64), (5, 8, 64), (0, 7, 9), (5, 10, 256), (0, 10, 11),
+    (5, 12, 512), (0, 12, 13), (5, 14, 1024), (0, 14, 15), (5, 16, 4),
+    (0, 16, 17), (5, 18, 4), (5, 19, 4), (0, 18, 20), (5, 21, 16),
+    (0, 21, 22), (3, 23, 0), (0, 16, 24),
+)
+SCORE_ROTATIONS = (
+    (4, (32,)), (6, (64,)), (8, (64,)), (9, (64,)), (11, (256,)),
+    (13, (512,)), (15, (512, 512)), (17, (4,)), (19, (4,)), (20, (4,)),
+    (22, (4, 4, 4, 4)),
+)
 
 
-def attention_boundaries(phase, head, *, q28=False):
-    """Rebuild census from one pinned attention program, without a full plan."""
+def _attention_program(phase):
     if type(phase) is not int or not 0 <= phase < len(upstream.TWO_DECODE_SHAPES):
         raise ValueError("unsupported phase")
-    if type(head) is not int or head not in (0, 1):
-        raise ValueError("unsupported head")
     plan = upstream.PackedSchedule(upstream.SLOTS, ENTRY[0], value_towers=ENTRY[2])
     terminal = upstream.mean_centered_attention_context(
         plan, 0, 1, 2, ordinal=phase, shapes=upstream.TWO_DECODE_SHAPES,
     )
-    program = plan.encode(terminal, output_towers=upstream.CONTEXT_TOWERS, early_reductions=True)
+    return plan.encode(terminal, output_towers=upstream.CONTEXT_TOWERS, early_reductions=True)
+
+
+def _score_schedule(nodes, order):
+    """Audit the unchanged prefix and its conditional rescale schedule."""
+    prefix = order[:len(SCORE_GRAPH)]
+    if prefix != tuple(range(3, 26)) or tuple(nodes.get(ssa) for ssa in prefix) != SCORE_GRAPH:
+        raise ValueError("delayed score graph or order differs")
+    rotations = tuple((ssa, upstream.ROTATION_CHAINS.get(rhs, (rhs,)))
+                      for ssa in prefix for op, _, rhs in (nodes[ssa],) if op == 5)
+    if rotations != SCORE_ROTATIONS:
+        raise ValueError("delayed score physical rotations differ")
+    profile = public_profile()
+    basis = tuple(modulus for modulus, _ in profile.q[:43])
+    scale43 = float(profile.scale(43))
+    state = (basis, 2, scale43 * scale43)
+    scale42 = float(profile.scale(42))
+    divided = state[2] / basis[-1]
+    # Same binary64 division as ModReduceInternalInPlace, before the
+    # consumer-facing nominal scale reset. Keep both values in the evidence.
+    if ENTRY[:2] != (43, 43) or divided != scale42:
+        raise ValueError("delayed score Q43 to Q42 rescale differs")
+
+    raw = {}
+    live = {}
+    for ssa in range(3, 24):
+        op, left, rhs = nodes[ssa]
+        result = state if op == 1 else live[left]
+        if result != state or op == 0 and result != live[rhs]:
+            raise ValueError("delayed score operands require equal Q43 states")
+        q, degree, scale = result
+        raw[ssa] = State(ssa, TOP - len(q), degree, scale, q, format="evaluation")
+        live[ssa] = result
+        if ssa in SCORE_DROPS_AFTER:
+            live[SCORE_DROPS_AFTER[ssa]] = (basis[:-1], 1, scale42)
+
+    resumed = (basis[:-1], 1, scale42)
+    if live.get(16) != resumed or live.get(23) != resumed:
+        raise ValueError("delayed score consumers require nominal Q42 inputs")
+    drops = {ssa: State(ssa, TOP - 42, 1, scale42, basis[:-1], format="evaluation")
+             for ssa in SCORE_DROPS_AFTER.values()}
+    return raw, drops, divided
+
+
+def attention_boundaries(phase, head, *, q28=False, delayed_score=False):
+    """Rebuild census from one pinned attention program, without a full plan."""
+    program = _attention_program(phase)
+    if type(head) is not int or head not in (0, 1):
+        raise ValueError("unsupported head")
     order = upstream._DELAYED_VALUE_ORDER
     upstream._check_delayed_value_order(program, order)
     schedule = {step.ssa: step for step in upstream._delayed_value_schedule(program)}
     records = upstream._audit_packed_wire(program, "Q54 measurement")
     nodes = {ssa: unpack_from("<HHH", record) for ssa, record in enumerate(records, 3)}
     deps = {ssa: (left, rhs) if op in (0, 1) else (left,) for ssa, (op, left, rhs) in nodes.items()}
+    score, score_drops, divided = _score_schedule(nodes, order) if delayed_score else ({}, {}, None)
     if q28:
         if deps[126] != (103, 2) or nodes[103][0] != 1 or nodes[110][0] != 0:
             raise ValueError("Q28 fork no longer matches the audited wire")
@@ -192,11 +262,20 @@ def attention_boundaries(phase, head, *, q28=False):
     for ssa in order:
         op, left, rhs = nodes[ssa]
         raw_towers = min(owners[dep] for dep in deps[ssa])
+        score_state = score.get(ssa)
+        if score_state is not None and any(owners[dep] != len(score_state.basis) for dep in deps[ssa]):
+            raise ValueError("delayed score operand backing disagrees with Q43 state")
+        if delayed_score and ssa in (24, 25):
+            expected_inputs = (42,) if ssa == 24 else (42, 41)
+            if tuple(owners[dep] for dep in deps[ssa]) != expected_inputs:
+                raise ValueError("delayed score consumer backing differs from eager schedule")
         if q28 and 103 <= ssa <= 110 and raw_towers != 28:
             raise ValueError("Q28 reciprocal window basis mismatch")
         if ssa in schedule and raw_towers != len(schedule[ssa].before_reduce.q):
             raise ValueError("delayed raw basis disagrees with attention schedule")
         drop = (op in (1, 3) and ssa != 126) or ssa == 133
+        if score_state is not None:
+            drop = False
         drop = (drop and not (q28 and ssa == 103)) or (q28 and ssa == 110)
         if op == 5:
             chain = upstream.ROTATION_CHAINS.get(rhs, (rhs,))
@@ -206,7 +285,7 @@ def attention_boundaries(phase, head, *, q28=False):
                     owners[ssa] = raw_towers
                 yield _boundary(
                     Site(ssa, "rotate", index), owners, _switch_footprint(raw_towers, rotate=True),
-                    rotation_carry=0 if last else raw_towers * 2 * LIMB_BYTES,
+                    rotation_carry=0 if last else raw_towers * 2 * LIMB_BYTES, score_state=score_state,
                 )
         else:
             owners[ssa] = raw_towers
@@ -223,7 +302,8 @@ def attention_boundaries(phase, head, *, q28=False):
                     scratch.append(("add_left_tail", 2 * (owners[left] - raw_towers) * LIMB_BYTES))
             elif op in (3, 6):
                 scratch = (("encoding", raw_towers * LIMB_BYTES),)
-            yield _boundary(Site(ssa, "raw" if ssa == 133 else "arithmetic"), owners, scratch, drops_result=drop)
+            yield _boundary(Site(ssa, "raw" if ssa == 133 else "arithmetic"), owners, scratch,
+                            drops_result=drop or ssa in score_drops, score_state=score_state)
         if drop:
             owners[ssa] -= 1
             yield _boundary(Site(ssa, "drop"), owners, (("drop", LIMB_BYTES),))
@@ -232,6 +312,14 @@ def attention_boundaries(phase, head, *, q28=False):
             if not remaining[dep] and dep not in (1, 2):
                 del owners[dep]
         yield _boundary(Site(ssa, "after_last_use"), owners)
+        if delayed_score and ssa in SCORE_DROPS_AFTER:
+            target = SCORE_DROPS_AFTER[ssa]
+            consumer = 25 if target == 16 else 24
+            if remaining[target] != 1 or target not in deps[consumer] or owners.get(target) != 43:
+                raise ValueError("delayed score drop requires one surviving Q43 owner and one consumer")
+            owners[target] -= 1
+            yield _boundary(Site(target, "drop"), owners, (("drop", LIMB_BYTES),),
+                            score_state=score_drops[target], divided_scale=divided)
         if q28 and ssa == 110:
             owners[W_FORK] = owners[103]
             yield _boundary(Site(W_FORK, "fork"), owners)
@@ -325,7 +413,8 @@ def _ordered_operation_pair(live, positions, towers):
     return ids[:towers], ids[towers:]
 
 
-def reconstruct(phase, head, events, *, return_census=False, split=False, q28=False, strict_drop=False):
+def reconstruct(phase, head, events, *, return_census=False, split=False, q28=False, strict_drop=False,
+                delayed_score=False):
     """Replay one head's contiguous, lossless trace; peak after every event.
 
     Payload allocations represent native64 backing limbs (groups permitted
@@ -349,6 +438,8 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
     """
     if split and return_census or q28 and not split:
         raise ValueError("Q28 requires strict split HYBRID; physical return census is separate")
+    if delayed_score and not strict_drop:
+        raise ValueError("delayed score requires strict last-limb replay")
     events = iter(events)
     end = object()
     live = {}
@@ -370,7 +461,7 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
     ext_returns = []
     carry_kind = "physical_rotation" if return_census else "rotation_result"
     physical_carry = 0
-    for boundary in attention_boundaries(phase, head, q28=q28):
+    for boundary in attention_boundaries(phase, head, q28=q28, delayed_score=delayed_score):
         expected = {owner: towers * 2 * LIMB_BYTES for owner, towers in boundary.owners}
         births = expected.keys() - previous_owners.keys()
         carry_in = {identity: size for identity, (size, kind, _) in live.items() if kind == carry_kind}
@@ -824,7 +915,8 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
     return report
 
 
-def generated_events(phase, head, *, return_census=False, split=False, q28=False, strict_drop=False):
+def generated_events(phase, head, *, return_census=False, split=False, q28=False, strict_drop=False,
+                     delayed_score=False):
     """Source-derived retained-buffer model; no native trace or upper bound.
 
     Uses 4-byte uint32_t and assumes a 16-byte shared_ptr plus exact reserve
@@ -832,11 +924,13 @@ def generated_events(phase, head, *, return_census=False, split=False, q28=False
     per-limb expression scratch, plaintext encoder extras and unmodeled
     cache growth are excluded. Rotation refusal needs none of those bytes.
     """
+    if delayed_score and not strict_drop:
+        raise ValueError("delayed score requires strict last-limb replay")
     sequence = allocation = 0
     payload = {}
     rotation_result = ()
     evaluator_vectors = ()
-    for boundary in attention_boundaries(phase, head, q28=q28):
+    for boundary in attention_boundaries(phase, head, q28=q28, delayed_score=delayed_score):
         site = boundary.site
         records = []
 
@@ -1021,25 +1115,39 @@ def main():
     parser.add_argument("--split", action="store_true", help="replay strict split HYBRID candidate")
     parser.add_argument("--q28", action="store_true", help="include the Q28 reciprocal fork in the split candidate")
     parser.add_argument("--strict-drop", action="store_true", help="replay serial warm-table drop temporaries")
+    parser.add_argument("--delayed-score", action="store_true",
+                        help="compare eager Q42 and delayed Q43 scores using strict last-limb replay")
     args = parser.parse_args()
     if args.split and args.return_census or args.q28 and not args.split:
         parser.error("--q28 requires --split; --return-census is a separate diagnostic")
-    mode = dict(return_census=args.return_census, split=args.split, q28=args.q28, strict_drop=args.strict_drop)
+    mode = dict(return_census=args.return_census, split=args.split, q28=args.q28,
+                strict_drop=args.strict_drop or args.delayed_score)
     reports = []
     for phase in range(len(upstream.TWO_DECODE_SHAPES)):
-        for head in range(2):
-            status = "conditional within modeled caps"
-            try:
-                peak = reconstruct(phase, head, generated_events(phase, head, **mode), **mode)
-            except CapExceeded as error:
-                peak, status = error.report, str(error)
-            reports.append({"phase": phase, "head": head, "status": status, **asdict(peak)})
+        for delayed in (False, True) if args.delayed_score else (False,):
+            arm = dict(mode, delayed_score=delayed)
+            for head in range(2):
+                status = "conditional within modeled caps"
+                try:
+                    peak = reconstruct(phase, head, generated_events(phase, head, **arm), **arm)
+                except CapExceeded as error:
+                    peak, status = error.report, str(error)
+                report = {"phase": phase, "head": head, "status": status, **asdict(peak)}
+                if args.delayed_score:
+                    prefix = [row for row in peak.site_peaks if row[0].ssa <= 25]
+                    report.update(score="delayed Q43" if delayed else "eager Q42",
+                                  packed_sha256=sha256(_attention_program(phase)).hexdigest(),
+                                  score_prefix_towers=max(row[1] for row in prefix),
+                                  score_prefix_scratch_bytes=max(row[3] for row in prefix),
+                                  score_rotation_scratch_bytes=max(row[3] for row in prefix
+                                                                   if row[0].action == "rotate"))
+                reports.append(report)
     parity_words = check_public_drop(generated_chunks(), ring=32, chunk_words=7)
     print(json.dumps({"evidence": "CPU model of pinned source lifetimes; no native measurements",
                       "mode": "diagnostic return census" if args.return_census
                       else "strict split HYBRID" if args.split else "strict scratch",
                       "q28": args.q28,
-                      "strict_drop": args.strict_drop,
+                      "strict_drop": mode["strict_drop"],
                       "heads": reports, "parity_words": parity_words}, indent=2))
 
 
