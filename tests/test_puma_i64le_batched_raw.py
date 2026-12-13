@@ -90,6 +90,52 @@ class BatchedRawTests(unittest.TestCase):
                     io.assert_not_called()
                     self.assert_retired(source, scope, files, spent)
 
+    def test_manifest_requires_unique_keys_and_exactly_one_tied_first(self):
+        for tensors in ([], [self.tail], [self.tail, self.tied], [self.tied, self.tied],
+                        [self.tied, self.tail, self.tail], [self.tied, replace(self.tail, key="")]):
+            with self.subTest(keys=[tensor.key for tensor in tensors]):
+                with patch.object(os, "pread") as io, self.assertRaisesRegex(Refused, "manifest keys"):
+                    with traversal(tensors, batched=True):
+                        self.fail("invalid manifest was admitted")
+                io.assert_not_called()
+        with traversal([self.tied, self.tail], batched=True) as (source, scope, files):
+            source.adopt(scope, 0)
+            source.adopt(scope, 1)
+            source.finish(scope)
+            self.assertIsNone(source.use(scope, "lookup"))
+            self.assertIsNotNone(source.use(scope, "readout"))
+            self.assert_retired(source, scope, files, source.debit.spent)
+
+    def test_backing_retirement_failure_or_cancellation_blocks_publication(self):
+        length = len(self.tied.reference.encoded)
+        for failure in ("cancelled", "backing retirement"):
+            with self.subTest(failure=failure):
+                observed_files = []
+
+                def cancelled():
+                    return failure == "cancelled" and bool(observed_files) and all(
+                        file.closed for file in observed_files
+                    )
+
+                with traversal([self.tied], batched=True, cancel=cancelled) as (source, scope, files):
+                    observed_files.extend(files[0])
+                    source.adopt(scope, 0)
+                    source.finish(scope)
+                    self.assertIsNone(source.use(scope, "lookup"))
+                    before = source.debit.spent
+                    close = source._stack.close
+
+                    def retire():
+                        close()
+                        if failure == "backing retirement":
+                            raise OSError("injected retirement failure")
+
+                    with patch.object(source._stack, "close", side_effect=retire) as close_once:
+                        with self.assertRaisesRegex(Refused, failure):
+                            source.use(scope, "readout")
+                        self.assert_retired(source, scope, files, before + fixture_work(length, SLAB_BYTES))
+                        close_once.assert_called_once_with()
+
     def test_signed_zero_change_refuses_after_full_raw_debit(self):
         reference = self.batched.reference
         length = len(reference.raw)

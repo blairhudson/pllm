@@ -63,6 +63,10 @@ class Traversal:
                  cancel=lambda: False, authorize=lambda *_: None):
         if not 0 <= credit <= CAP:
             raise Refused("credit cap")
+        keys = [tensor.key for tensor in tensors]
+        if (not keys or keys[0] != "tied" or any(not isinstance(key, str) or not key for key in keys)
+                or len(set(keys)) != len(keys)):
+            raise Refused("manifest keys")
         self._stack = stack
         self._scope = scope
         self._files = files
@@ -79,7 +83,6 @@ class Traversal:
             self._receipts.append(Receipt(binding, i, *pair, reference, SLAB_BYTES,
                                           scanner=tensor.commitments))
             self._identities.append((self._identity(pair[0], length), self._identity(pair[1], 2 * length)))
-        assert self._manifest[0][0][1] == "tied"
         self.debit = Debit(credit)
         self._batched = batched
         self._cancel = cancel
@@ -97,6 +100,8 @@ class Traversal:
             self._lookup = None
             try:
                 self._stack.close()
+            except OSError as error:
+                raise Refused("backing retirement") from error
             finally:
                 self.debit.retired = True
 
@@ -117,9 +122,12 @@ class Traversal:
         finally:
             self._busy = False
 
-    def _checkpoint(self):
+    def _check_cancelled(self):
         if self._cancel():
             raise Refused("cancelled")
+
+    def _checkpoint(self):
+        self._check_cancelled()
         if self._edge is None:
             raise Refused("retired traversal")
 
@@ -229,6 +237,7 @@ class Traversal:
             return None
         result = self._lookup, value
         self.close()
+        self._check_cancelled()
         return result
 
 
