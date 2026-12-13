@@ -27,7 +27,8 @@ and show the existing generic model separately. These diagnostics do not
 certify the end-to-end 0.001 budget.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from math import prod
 from fractions import Fraction as F
 from functools import cache
 from hashlib import sha256
@@ -523,7 +524,12 @@ def _coupled_measure(head, components):
 
 @cache
 def _cluster_part(prime, roots, amplitude, sign):
-    return _eval_centered(tuple(sign * c for c in _concentrated(prime, roots, amplitude)), prime)
+    return _checked_fixture(tuple(sign * c for c in _concentrated(prime, roots, amplitude)), prime, 8193)
+
+
+def _checked_fixture(words, prime, cap):
+    base.prior.require(sum(map(abs, words)) <= prime * cap, "fixture all-root triangle cap exceeded")
+    return _eval_centered(words, prime)
 
 
 def _coupled_head(head, ordinal):
@@ -536,7 +542,7 @@ def _coupled_head(head, ordinal):
     j = len(orbit) - len(x74) + slot
     roots = tuple(orbit[(j + h) % len(orbit)] for h in ROUTES)
     components = {
-        site: (_eval_centered(_sparse(PRIMES[q], ordinal, sign), PRIMES[q]),
+        site: (_checked_fixture(_sparse(PRIMES[q], ordinal, sign), PRIMES[q], 1),
                _cluster_part(PRIMES[q], roots, amplitude, sign))
         for site, q, amplitude, sign in ((69, 36, 128, 1), (75, 33, 128, -1), (94, 32, 112, 1))
     }
@@ -583,12 +589,18 @@ def _suffix_point(clear_i, clear_t, slope, higher, route_gain, point, total):
 
 
 def _suffix_radii(clear, audited, budget):
+    return _suffix_radii_at(clear, audited, *_window_bounds(budget))
+
+
+def _window_bounds(budget):
+    return budget.point, min(len(ROUTES) * budget.point, len(ROUTES) * budget.mean)
+
+
+def _suffix_radii_at(clear, audited, point, total):
     suffix = clear.suffix
     x110, x125, x137, v = map(_clear_fixed, (suffix.x110, suffix.x125, suffix.x137, suffix.v))
     # Earlier mean is the maximum average of eight point *magnitudes*, not
     # |average of signed errors|. SSA110 sums the eight points (no /8).
-    point = budget.point
-    total = min(len(ROUTES) * point, len(ROUTES) * budget.mean)
     scaled_v = tuple(_mul(_fixed(8 * suffix.c137), value) for value in v)
     # Both sign orbits and every replica use these clear coefficients. The
     # error budget already maximized over both full N/2 orbits with no mask.
@@ -675,6 +687,180 @@ def _charged_headroom(replay, coupled):
     return base.prior.floor_cap(cost, base.UNIT, high, target=GATE)
 
 
+def _fixture_factor_caps(clear):
+    c73, *constants, c101 = clear.coefficients
+    base.prior.require(SECRET == base.S and min(SCALES[q] for q in (35, 32, 31)) >= base.D,
+                       "fixture triangle scale or secret differs")
+    # _checked_fixture verifies these coefficient L1 caps on the integer
+    # fixtures themselves; the cosine proposal does not justify the bound.
+    drop = F(1 + SECRET * 8193) / base.D
+    x74, x75, x82 = map(_clear_fixed, (clear.x74, clear.x75, clear.x82))
+    cap74 = F(max(map(_mag, x74)), Q)
+    # SSA69 contribution plus independent SSA75; each H has eight terms.
+    d = (1 + abs(8 * c73) * cap74) * drop
+    h = _up(8 * d.numerator * Q, d.denominator)
+    numerator = (F(max(map(_mag, x75)), Q) + d)**2 + drop
+    factor = 0
+    for z in x82:
+        extent = 0
+        for coefficient in reversed(_factor_taylor(z, tuple(constants))):
+            extent = _mag(coefficient) + _positive_mul(extent, h)
+        factor = max(factor, extent)
+    return numerator, abs(64 * c101) * numerator, F(factor, Q)
+
+
+def _remainder_split(mode):
+    """Return an all-root sup and a whole-root L2. C=0 retains c0."""
+    if mode == "zero":
+        return 0, 0
+    if mode == "generic":
+        return 0, base._round_l2()
+    return reciprocal._centered_alignment_sup(mode), 0
+
+
+def _q29_switch_l2(digits):
+    # Conditional unsigned-lift bound, same ordered-digit derivation as
+    # reciprocal._digit_noise. Q29's second digit has TWO limbs.
+    base.prior.require(digits == (27, 2), "explicit Q29 HYBRID (27, 2) assumption required")
+    q27 = reciprocal._Q27_PRODUCT_LIMIT
+    q2 = reciprocal._PRIME_LIMIT**2
+    gadget = F(39 * base.N**2 * (27 * q27 + 2 * q2), prod(base.P_BASIS))
+    return (gadget + 20 * base.N * (1 + base.S)) / base.D**2
+
+
+def _weight_split(caps, modes, q29_switch):
+    numerator, left, right = caps
+    u, v, alignment = map(_remainder_split, modes)
+    gain = 1 + base.DRIFT
+    # SSA101 packed scalar encoding, rescale Q31 -> Q30, then centered
+    # Q30 -> Q28 alignment. SSA102 Q29 -> Q28 square/relinearize/rescale.
+    u_sup = gain * (gain * 64 * numerator * base.E + base.DRIFT * left + u[0])
+    u_sup += base.DRIFT * left + alignment[0]
+    u_l2 = gain * u[1] + alignment[1]
+    v_sup = base.DRIFT * right + v[0]
+    v_l2 = gain * q29_switch + v[1]
+    return _product_split(left, right, (u_sup, u_l2), (v_sup, v_l2))
+
+
+def _product_split(left, right, u, v):
+    """Bound B*u + L*v + u*v with complex sup/L2, charging all mixed terms."""
+    us, un = u
+    vs, vn = v
+    sup = base._product(left, us, right, vs)
+    # Either L2 operand has all-root sup <= its whole-root L2 / sqrt(2)
+    # for a real-coefficient ciphertext and conjugate-paired roots.
+    norm = (right + vs) * un + (left + us) * vn + base._routed_l2((0,)) * un * vn
+    return sup, norm
+
+
+def _add_weight_split(budget, sup, norm):
+    point, total = _window_bounds(budget)
+    local = sup + base._routed_l2((0,)) * norm
+    point += _up(local.numerator * Q, local.denominator)
+    routed = len(ROUTES) * sup + base._routed_l2(ROUTES) * norm
+    total += _up(routed.numerator * Q, routed.denominator)
+    return point, min(len(ROUTES) * point, total)
+
+
+def _inflate_reciprocal(head, total):
+    window = head.reciprocal[110 - 104]
+    errors = {110: total}
+    caps = {110: window.clear}
+    nodes = list(head.reciprocal[:110 - 104])
+    for node in head.reciprocal[110 - 104:]:
+        if node.ssa != 110:
+            result = errors[node.left]
+            if node.opcode == 1:
+                result = base._product(caps[node.left], result, caps[node.rhs], errors[node.rhs])
+            else:
+                base.prior.require(node.opcode in (2, 4), "inflated reciprocal operation differs")
+            errors[node.ssa] = base._ceil_units(result) * base.UNIT
+            caps[node.ssa] = node.clear
+        nodes.append(replace(node, clear=node.clear + errors[node.ssa]))
+    return tuple(nodes)
+
+
+@dataclass(frozen=True)
+class SensitivityHead:
+    coupled: F
+    head: base.Head
+    inverse_radius: F
+
+    def radius(self, v_radius):
+        # The retained W drop serves only the value arm. Its rounding goes
+        # to eight distinct roots, while its gain error is a sup.
+        drift = base.DRIFT * self.head.caps[1]
+        r = base._round_l2()
+        # Use full point R for wrap, and only the routed equivalent for
+        # the final error. The full-R call is a check, not a second charge.
+        base._context(self.head, (v_radius, drift + r, self.inverse_radius))
+        w_radius = drift + base._routed_l2(ROUTES) * r / len(ROUTES)
+        return self.coupled + base._context(self.head, (v_radius, w_radius, self.inverse_radius))
+
+
+def _sensitivity_head(clear, head, budget, factor_caps, modes, *, q29_switch):
+    sup, norm = _weight_split(factor_caps, modes, q29_switch)
+    point, total = _add_weight_split(budget, sup, norm + reciprocal._switch_l2())
+    reciprocal._centered(max(*factor_caps, head.reciprocal[110 - 104].clear + F(total, Q),
+                             head.caps[1] + F(point, Q)))
+    _, coupled = _suffix_radii_at(clear, head, point, total)
+    point, total = F(point, Q), F(total, Q)
+    v, w, _, raw, z, t, y = head.caps
+    nodes = _inflate_reciprocal(head, total)
+    caps = (v, w + point, nodes[-1].clear, raw + v * point, z + v * total,
+            t + 8 * abs(clear.suffix.c137) * v * total, y + coupled)
+    perturbed = replace(head, caps=caps, reciprocal=nodes)
+    switches = reciprocal._window_switches(head)
+    window_noise = reciprocal._switch_l2() * sum(base._routed_l2(s.offsets) for s in switches)
+    drop110 = base._rescale(nodes[110 - 104].clear, window_noise)
+    # The routed W perturbation already went through the directed reciprocal
+    # polynomial; propagate only the new reciprocal-window noise here.
+    inverse = base._reciprocal_radius(perturbed, 0, 0, window_radius=drop110)
+    return SensitivityHead(coupled, perturbed, inverse)
+
+
+def _sensitivity_rows(replay, heads, v_radius):
+    radii = tuple(head.radius(v_radius) for head in heads)
+    # Projection uses the original clear caps plus the total SSA138 radius
+    # exactly once. The inflated caps belong only to the additive suffix.
+    return tuple(row.total for row in _charged_rows(replay, radii))
+
+
+def _value_headroom(replay, heads):
+    def cost(v):
+        return max(_sensitivity_rows(replay, heads, v))
+
+    if cost(0) > GATE:
+        return None
+    return base.prior.floor_cap(cost, base.UNIT, 10**9, target=GATE)
+
+
+def _sensitivity(replay, clear, budgets, *, q29_digits):
+    q29_switch = _q29_switch_l2(q29_digits)
+    inputs = tuple(zip(clear, replay.heads, budgets, map(_fixture_factor_caps, clear), strict=True))
+    print("Local and suffix sensitivity, conditional Q29 HYBRID (27, 2), S=4096.")
+    print("Modes at SSA101 drop, SSA102 drop, q29 alignment; zero removes only the named remainder, "
+          "C=0 retains c0. Rows are upper bounds (ceil in 1e-12).")
+    profiles = [
+        ("zero", "zero", "zero"), (0, 0, 0),
+        ("generic", "zero", "zero"), ("zero", "generic", "zero"), ("zero", "zero", "generic"),
+        (500, "zero", "zero"), ("zero", 500, "zero"), ("zero", "zero", 500),
+        ("generic", "generic", "zero"), ("generic", "generic", "generic"), (500, 500, 500),
+    ]
+    for modes in profiles:
+        heads = tuple(_sensitivity_head(*args, modes, q29_switch=q29_switch) for args in inputs)
+        for v in (F(0), F(1, 10**5)):
+            rows = _sensitivity_rows(replay, heads, v)
+            print(f"  {modes}, V={v}: {list(map(base._ceil_units, rows))}; "
+                  f"{sum(bound <= GATE for bound in rows)}/6 within gate")
+    # Final profile above: find adjacent V-grid points at the same row gate.
+    cap = _value_headroom(replay, heads)
+    if cap is not None:
+        bounds = [max(_sensitivity_rows(replay, heads, i * base.UNIT)) for i in (cap, cap + 1)]
+        print(f"  C=500 all, V cap {cap} × {base.UNIT}; worst at/next (ceil in 1e-12): "
+              f"{list(map(base._ceil_units, bounds))}")
+
+
 def _existing_generic_rows(replay, budgets):
     """Existing conservative model with exact V and the same W inputs."""
     radii = dict.fromkeys(base.cut_sites(replay), 0)
@@ -750,6 +936,9 @@ def main():
     print("Charged comparison adds only modeled projection and independent skip costs. "
           "It does not establish shared scale predicates for the synthetic schedule or cover "
           "remaining suffix noise and interactions; additional radius is an allowance, not an error estimate.")
+    _sensitivity(replay, clear, joint_budgets, q29_digits=(27, 2))
+    print("Sensitivity overlays conditional shared-model gains and noise on synthetic fixtures; "
+          "it does not verify actual scale, Q29 digits, residue correlations, the C caps, or omitted upstream noise.")
     print("Live refusal: " + "; ".join(base.MISSING_EXECUTION_EVIDENCE))
 
 

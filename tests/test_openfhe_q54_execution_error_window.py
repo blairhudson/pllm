@@ -290,14 +290,19 @@ def test_suffix_projection_and_fourfold_row_normalization():
     assert window.SCALES[27] < window.base.D
 
 
-def test_suffix_rows_discriminate_generic_and_coupled_joint_bounds():
-    replay = window.base.generated_replay()
+@pytest.fixture
+def joint_budgets():
     # Rounded-up joint S=4096 diagnostics; avoid repeating the N=131072
     # transforms in the suffix regression.
     point_mean = ((213336601, 76138063), (200261265, 63791123), (161177827, 77453577),
                   (151954277, 73194664), (159105737, 87154586), (155184877, 88164399))
-    budgets = tuple(window.CoupledBudget(window._up(p * Q, 10**12), window._up(m * Q, 10**12), 0, 0, 0, 0, 0)
-                    for p, m in point_mean)
+    return tuple(window.CoupledBudget(window._up(p * Q, 10**12), window._up(m * Q, 10**12), 0, 0, 0, 0, 0)
+                 for p, m in point_mean)
+
+
+def test_suffix_rows_discriminate_generic_and_coupled_joint_bounds(joint_budgets):
+    replay = window.base.generated_replay()
+    budgets = joint_budgets
     radii = tuple(window._suffix_radii(clear, audited, budget) for clear, audited, budget in
                   zip(window._clear_heads(), replay.heads, budgets, strict=True))
     existing = window._existing_generic_rows(replay, budgets)
@@ -331,3 +336,64 @@ def test_suffix_rows_discriminate_generic_and_coupled_joint_bounds():
     after = max(row.total for row in window._charged_rows(replay, coupled, (cap + 1) * base.UNIT))
     assert at <= window.GATE < after
     assert window._charged_headroom(replay, tuple(radius + (cap + 1) * base.UNIT for radius in coupled)) is None
+
+
+def test_sensitivity_zero_recovery_and_route_fanout(joint_budgets):
+    base = window.base
+    budget = joint_budgets[0]
+    point, total = window._window_bounds(budget)
+    assert window._add_weight_split(budget, F(0), F(0)) == (point, total)
+    radius = F(1, 1024)
+    assert window._add_weight_split(budget, radius, F(0)) == (point + Q // 1024, total + 8 * Q // 1024)
+    _, routed = window._add_weight_split(budget, F(0), radius)
+    assert routed == total + 2 * Q // 1024
+    assert window._remainder_split("zero") == (0, 0)
+    assert window._remainder_split(0) == (F(base.N, 2) / base.D, 0)
+    assert window._remainder_split(500) == ((F(base.N, 2) + 500 * base.S) / base.D, 0)
+    assert window._remainder_split("generic") == (0, base._round_l2())
+    with pytest.raises(ValueError, match="explicit Q29 HYBRID"):
+        window._q29_switch_l2((27, 1))
+
+
+def test_weight_split_charges_signed_complex_mixed_terms():
+    # Exact Gaussian integers with conjugate copies, two roots per orbit.
+    u_sup = (3 + 4j, -3 - 4j)
+    v_sup = (-5 + 12j, 5 - 12j)
+    u_l2 = (4 - 3j, 0j)
+    v_l2 = (-12 - 5j, 0j)
+    l, b = 2, 3
+    u_norm, v_norm = F(71, 10), F(184, 10)
+    assert u_norm**2 >= 2 * 25 and v_norm**2 >= 2 * 169
+    sup, norm = window._product_split(l, b, (5, u_norm), (13, v_norm))
+    residual_l2_sq = 0
+    for us, vs, un, vn in zip(u_sup, v_sup, u_l2, v_l2, strict=True):
+        u, v = us + un, vs + vn
+        full = (l + u) * (b + v) - l * b
+        fixed = b * us + l * vs + us * vs
+        rest = full - fixed
+        residual_l2_sq += 2 * (F(rest.real)**2 + F(rest.imag)**2)
+        assert F(fixed.real)**2 + F(fixed.imag)**2 <= sup**2
+    assert residual_l2_sq <= norm**2
+    assert norm > b * u_norm + l * v_norm
+
+
+def test_sensitivity_charged_value_gate_at_adjacent_grid_points(joint_budgets):
+    base = window.base
+    replay = base.generated_replay()
+    q29_switch = window._q29_switch_l2((27, 2))
+    clear = window._clear_heads()
+    inputs = tuple(zip(clear, replay.heads, joint_budgets, map(window._fixture_factor_caps, clear), strict=True))
+
+    def for_modes(modes):
+        return tuple(window._sensitivity_head(*args, modes, q29_switch=q29_switch) for args in inputs)
+
+    heads = for_modes((500, 500, 500))
+    rows = window._sensitivity_rows(replay, heads, F(1, 10**5))
+    assert len(rows) == 6 and max(rows) < window.GATE
+    cap = window._value_headroom(replay, heads)
+    assert cap is not None and 15_000_000 < cap < 15_100_000
+    assert max(window._sensitivity_rows(replay, heads, cap * base.UNIT)) <= window.GATE
+    assert max(window._sensitivity_rows(replay, heads, (cap + 1) * base.UNIT)) > window.GATE
+    generic = for_modes(("generic", "generic", "zero"))
+    assert all(bound > window.GATE for bound in window._sensitivity_rows(replay, generic, F(0)))
+    assert window._value_headroom(replay, generic) is None
