@@ -1,11 +1,13 @@
 from hashlib import blake2b, sha256
 import json
 from pathlib import Path
+from struct import unpack_from
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from examples.benchmarks import openfhe_fixed_tail as tail
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks.openfhe_identity_floor_42 import error_components
@@ -40,6 +42,92 @@ def test_pinned_clear_material(material):
     assert report["numeric_pass"] and report["checked_terminal_slots"] == 24_576
     assert max(max(phase["rms_relative_l2_per_row"]) for phase in report["phases"]) < 1.701e-8
     assert max(phase["mlp_max_abs_error_all_slots"] for phase in report["phases"]) < 3.608e-8
+
+
+@pytest.mark.parametrize("phase", range(len(upstream.MIXED_PHASES)))
+def test_generated_tail_lane_support(material, phase):
+    plan, fixture, clear, _ = material
+    _, rows = upstream.MIXED_PHASES[phase]
+    staged, _, _ = upstream._generated_composition_operands()
+    gamma, weights = map(np.asarray, staged[4:6])
+    tail_plan = tail._continuation_tail_plan(gamma, weights)
+    assert plan.endswith(tail_plan.wire())
+    width, stride = tail.control.WIDTH, tail.control.STRIDE
+    source = np.frombuffer(fixture, dtype="<f8").reshape(-1, width, stride)[phase]
+    rms_records, _ = tail.packed._records(tail_plan.rms[phase][0], 0, tail.CONTINUATION_RMS_RECORDS)
+    silu, offset = tail.packed._records(tail_plan.suffix, 0, tail.SILU_RECORDS)
+    tables = np.frombuffer(tail_plan.suffix, dtype="<f8", offset=offset).reshape(weights.shape)
+    active = np.arange(stride) < rows
+    # Distinct signed dyadic values in every inactive column, including wrap edges.
+    poison = ((np.arange(width * stride).reshape(width, stride) % 127) - 63.5) / 4096
+    poisoned = np.where(active, source, poison)
+
+    def check_column_rotation(value, step, rotated):
+        assert 0 < step < width * stride and step % stride == 0
+        features = (np.arange(width) + step // stride) % width
+        np.testing.assert_array_equal(rotated.reshape(width, stride), value.reshape(width, stride)[features])
+
+    rms = tuple(tail.packed.replay(SimpleNamespace(records=rms_records), slots.ravel())
+                for slots in (source, poisoned))
+    affine, _, _ = tail.packed._domain(source.ravel(), rms_records, tail.REDUCTION_GAIN, active_rows=rows)
+    assert rms[1][affine - 2].reshape(width, stride)[:, ~active].any()
+    assert not rms[1][affine].reshape(width, stride)[:, ~active].any()
+    rms_rotations = set()
+    for index, record in enumerate(rms_records, 1):
+        op, left, right = unpack_from("<HHH", record)
+        if op == 5:
+            # Native continuation implements a logical 1024 as two 512 rotations.
+            count = 2 if right == 1024 else 1
+            step = right // count
+            assert step % stride == 0
+            rms_rotations.add(step)
+            check_column_rotation(rms[1][left], right, rms[1][index])
+        np.testing.assert_array_equal(rms[0][index].reshape(width, stride)[:, active],
+                                      rms[1][index].reshape(width, stride)[:, active])
+    assert rms_rotations == set(tail.control.ROTATIONS)
+    assert all(unpack_from("<H", record)[0] != 5 for record in silu)
+    assert not tail.packed.replay(SimpleNamespace(records=silu), np.zeros(width * stride))[-1].any()
+    np.testing.assert_array_equal(rms[0][-1], clear[phase][0])
+    np.testing.assert_array_equal(rms[1][-1], rms[0][-1])
+    assert not rms[1][-1].reshape(width, stride)[:, ~active].any()
+
+    rotations = set()
+
+    def observe(value, step, rotated):
+        rotations.add(step)
+        check_column_rotation(value, step, rotated)
+
+    # Re-inject poison after RMS so the BSGS projection masks are exercised
+    # even though RMS itself already removed the poisoned padding.
+    norm = rms[0][-1].reshape(width, stride)
+    # Fold in the original coefficient dtype, as the wire does before writing f64.
+    gate_weights = (weights[0] * (1 / tail.control.GATE_RANGE)).astype(np.float64)
+    deltas = []
+    for mlp_input, skip in ((norm, source), (np.where(active, norm, poison), poisoned)):
+        delta, gate = tail.packed._packed_mlp_delta(
+            mlp_input.ravel(), silu, tables, rows, observe_rotation=observe,
+        )
+        deltas.append(delta)
+        # Independent dense order on every lane, with explicit output masks at
+        # the same projections as the schedule. Never sanitize the input.
+        raw_gate = (gate_weights @ mlp_input) * tail.control.GATE_RANGE
+        raw_up = weights[1] @ mlp_input
+        assert np.array_equal(np.any(raw_gate[:, ~active], axis=0), np.any(mlp_input[:, ~active], axis=0))
+        gate_ref, up_ref = (value * active for value in (raw_gate, raw_up))
+        delta_ref = (weights[2] @ (gate_ref / (1 + np.exp(-gate_ref)) * up_ref)) * active
+        np.testing.assert_allclose(gate.reshape(width, stride), gate_ref, rtol=0, atol=1e-10)
+        np.testing.assert_allclose(delta.reshape(width, stride), delta_ref, rtol=0, atol=5e-8)
+        assert not delta.reshape(width, stride)[:, ~active].any()
+
+        arithmetic = tail.packed.RoundedArithmetic(42)
+        skip_before_add = arithmetic.encode(skip)
+        np.testing.assert_array_equal(skip_before_add[:, ~active], skip[:, ~active])
+        terminal, _ = tail.packed._packed_mlp_replay(skip.ravel(), mlp_input.ravel(), silu, tables, rows)
+        np.testing.assert_array_equal(terminal.reshape(width, stride)[:, ~active], skip_before_add[:, ~active])
+        np.testing.assert_array_equal(terminal.reshape(width, stride)[:, active],
+                                      clear[phase][1].reshape(width, stride)[:, active])
+    np.testing.assert_array_equal(*deltas)
+    assert rotations == {stride, stride * tail.packed.BABIES}
 
 
 @pytest.mark.parametrize("terminal", [0, 1])

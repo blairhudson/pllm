@@ -327,12 +327,19 @@ def _mixed_rows():
     return np.array([*pairs[0], *pairs[1]]), sparse[None, :], dense[None, :]
 
 
-def _packed_mlp_replay(source, rms, silu, tables, active_rows):
-    """Replay serialized BSGS diagonals with one rounding after each projection."""
+def _packed_mlp_delta(rms, silu, tables, active_rows, *, observe_rotation=None):
+    """Replay serialized BSGS diagonals before the unmasked residual add."""
     arithmetic = RoundedArithmetic(42)
+
+    def rotate(value, step):
+        rotated = np.roll(value, -step)
+        if observe_rotation is not None:
+            observe_rotation(value, step, rotated)
+        return rotated
+
     dense = SimpleNamespace(
         encoder=SimpleNamespace(slot_count=lambda: control.SLOTS),
-        rotate=lambda value, step: np.roll(value, -step),
+        rotate=rotate,
         multiply_plain=lambda value, coefficients: value * arithmetic.encode(coefficients),
         add=np.add,
     )
@@ -344,7 +351,13 @@ def _packed_mlp_replay(source, rms, silu, tables, active_rows):
     activation = replay(SimpleNamespace(records=silu), gate)[-1]
     gated = arithmetic.multiply(activation, up)
     delta, = _dense_tiles(dense, gated, tables[2:], active_rows, control.STRIDE, BABIES)
-    return arithmetic.add(arithmetic.encode(source), arithmetic.encode(delta)), gate * control.GATE_RANGE
+    return arithmetic.encode(delta), gate * control.GATE_RANGE
+
+
+def _packed_mlp_replay(source, rms, silu, tables, active_rows):
+    delta, gate = _packed_mlp_delta(rms, silu, tables, active_rows)
+    arithmetic = RoundedArithmetic(42)
+    return arithmetic.add(arithmetic.encode(source), delta), gate
 
 
 def _mixed_terminal_report(actual, expected, active_rows, *, encrypted=False):

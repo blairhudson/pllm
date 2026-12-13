@@ -887,3 +887,59 @@ peak aggregate RSS (full arm: 5,850,202,112 B), minimum available memory
 13,693,501,440 B, normal memory pressure, and zero growth in swap used or
 Mach swapouts (92,303,285 pages at both endpoints). The accepted aggregate
 report is retained under `target/q54-fresh-tail-93d0a268.DtXQzJHP/stdout.json`.
+
+#### Clear lane-support discriminator
+
+`test_generated_tail_lane_support` in `tests/test_openfhe_q54_fresh_tail.py`
+replays the pinned pre64 RMS records and serialized BSGS/SiLU suffix
+with clean inputs and signed dyadic poison in every inactive column.
+It covers four active rows at prefill and one at each decode. It also
+injects poison directly at the MLP input so the projection masks are
+tested independently of RMS. The independent dense oracle projects
+every input lane, including poison, then applies the schedule's output
+masks; the unmasked gate has nonzero output in the poisoned lanes.
+
+RMS rotations (`32`, `64`, `256`, `512`, `2048`, with logical `1024`
+implemented as two `512`s) and BSGS baby/giant rotations (`32`, `256`)
+can move poison between features within a column, never across columns.
+RMS pointwise operations may retain or create values within inactive
+columns internally; the affine and terminal gamma masks remove inactive
+support at their outputs. Active RMS values are bit-identical with and
+without poison at every record. Gate/up projection masks remove MLP
+input poison; SiLU is slotwise and maps zero to zero, the gated product
+is slotwise, and the down projection masks its output. The clear MLP
+delta has exact zero padding in both cases. The separately checked
+pre-add skip keeps its original support: the clean skip has zero
+padding, and the deliberately poisoned skip passes through the unmasked
+final add unchanged. No cross-column clear support leak was observed.
+This replay omits CKKS encoding, ciphertext arithmetic error and decode
+noise.
+
+#### Next generated-only decode discriminator
+
+On an authorized encrypted fresh-tail run, keep the existing single
+normal REAL decrypt per RMS/MLP reply and the same 24,576-slot gates.
+Capture the terminal ciphertext's actual `GetScalingFactor()` before
+`Decrypt`; after a successful call read `plaintext->GetLogError()` and
+use the same `GetRealPackedValue()` already used for assessment. Stage
+only aggregate values per phase and terminal: actual scale, log-error,
+and padding RMS separately for inactive neighbors and columns 4–31.
+Release these with the accepted report after the existing transcript,
+EOF, retirement and resource checks. No additional decrypt, execution-mode
+change, raw slot logging, or key logging.
+
+OpenFHE v1.6.1's `CryptoContextImpl::Decrypt` copies the actual scale,
+level, degree and slot count and calls `Decode` before returning the
+plaintext. The multi-tower Q10 and Q2 replies use the `Poly` decode path:
+FLEXIBLEAUTO rescales coefficient values by `2^p / actual_scale`
+before estimating the imaginary-component deviation, where `p` is the
+configured encoding plaintext modulus (42 here). Normal REAL decode
+floors that deviation, multiplies it by `sqrt(CKKS_M_FACTOR + 1)`, adds
+Gaussian noise, and stores `L = round(log2(stddev * sqrt(2 * slots)))`
+as `GetLogError()`. Compare the slot-scale proxy `2^(L - p)` with the
+measured padding RMS; `2^(L - p) * actual_scale` is the corresponding
+proxy on the original coefficient scale. `2^L` is already measured on
+the `2^p` scale, so dividing it by the actual scale would be incorrect.
+Agreement in magnitude would be consistent with REAL decode noise; excess padding
+would motivate checking pre-decode error. The rounded aggregate is
+neither a per-lane bound nor a separation of error sources.
