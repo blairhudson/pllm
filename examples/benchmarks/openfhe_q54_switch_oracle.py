@@ -1,7 +1,10 @@
-"""Exact toy one-digit HYBRID arithmetic in Z[X]/(X^4+1); no encryption."""
+"""Exact toy HYBRID arithmetic in Z[X]/(X^4+1); no encryption."""
 
+from dataclasses import dataclass
 from itertools import product
 from math import prod
+from random import Random
+from struct import pack
 
 
 Q_BASIS, P_BASIS = (17, 41), (73, 89)
@@ -64,6 +67,243 @@ def fits(f, cap):
     return gap >= 0 and gap**2 >= 2 * (a * b + b * c + c * d - a * d)**2
 
 
+FULL_Q = (17, 41, 97, 113)
+ACTIVE_Q = FULL_Q[:3]
+EXTENDED = ACTIVE_Q + P_BASIS
+FULL_KEY = FULL_Q + P_BASIS
+DIGITS = (ACTIVE_Q[:2], ACTIVE_Q[2:])
+KEY_COLUMNS = (0, 1, 2, 4, 5)
+ZERO = (0,) * 4
+
+
+@dataclass(frozen=True)
+class Site:
+    operation: str
+    index: int
+    epoch: str
+    context: str
+    key_tag: str
+    level: int
+    degree: int
+    scale_bits: bytes
+    slots: int
+    encoding: str
+    basis: tuple[int, ...]
+    digits: tuple[tuple[int, ...], ...]
+    key_basis: tuple[int, ...]
+    components: tuple[str, str]
+    key_columns: tuple[int, ...]
+    phase: int
+    head: int
+
+
+@dataclass(frozen=True)
+class Case:
+    site: Site
+    inputs: tuple[tuple[int, ...], ...]
+    # By digit, then B/A; key polynomials stored over full QP.
+    keys: tuple[tuple[tuple[tuple[int, ...], ...], ...], ...]
+
+
+def generated_case(seed, operation, index=5):
+    check(operation in ("product", "rotation") and (operation != "rotation" or index in (3, 5, 7)))
+    rng = Random(seed)
+    # Arbitrary nonzero toy key words. No encryption, sampler, or claim
+    # that these keys implement a secret transition.
+    def polynomial(modulus):
+        return tuple(rng.randrange(1, modulus) for _ in range(4))
+
+    keys = tuple(tuple(tuple(polynomial(q) for q in FULL_KEY) for _ in range(2)) for _ in DIGITS)
+    inputs = tuple(polynomial(prod(ACTIVE_Q)) for _ in range(3 if operation == "product" else 2))
+    site = Site(operation, 0 if operation == "product" else index, f"toy-epoch-{seed}",
+                "toy-Q4P2", "toy-eval-key", 1, 2, pack(">d", 42.25), 2, "CKKS",
+                EXTENDED, DIGITS, FULL_KEY, ("B", "A"), KEY_COLUMNS, seed % 3, seed % 2)
+    return Case(site, inputs, keys)
+
+
+def _signed_permute(poly, index):
+    out = [0] * 4
+    for j, coeff in enumerate(poly):
+        k = j * index % 8
+        out[k % 4] = coeff if k < 4 else -coeff
+    return tuple(out)
+
+
+_BIT_REVERSED_ODD = (1, 5, 3, 7)
+
+
+def _eval(poly, modulus):
+    root = next(x for x in range(2, modulus) if pow(x, 4, modulus) == modulus - 1)
+    return tuple(sum(c * pow(root, j * odd, modulus) for j, c in enumerate(poly)) % modulus
+                 for odd in _BIT_REVERSED_ODD)
+
+
+def _coeff(words, modulus):
+    root = next(x for x in range(2, modulus) if pow(x, 4, modulus) == modulus - 1)
+    return tuple(pow(4, -1, modulus) *
+                 sum(c * pow(root, -j * odd, modulus) for c, odd in zip(words, _BIT_REVERSED_ODD, strict=True))
+                 % modulus for j in range(4))
+
+
+def _eval_permute(words, index):
+    return tuple(words[_BIT_REVERSED_ODD.index(index * odd % 8)] for odd in _BIT_REVERSED_ODD)
+
+
+def _mod(poly, modulus):
+    return tuple(x % modulus for x in poly)
+
+
+def _down_towers(component):
+    # Work in Q residues, subtract each unsigned P CRT summand, then
+    # multiply by the inverse of P. No centered reduction of the lift.
+    u, v = P_BASIS
+    p0, p1 = component[len(ACTIVE_Q):]
+    lift_p = tuple((a * pow(v, -1, u) % u) * v + (b * pow(u, -1, v) % v) * u
+                   for a, b in zip(p0, p1, strict=True))
+    down_pair = []
+    for tower, q in zip(component[:len(ACTIVE_Q)], ACTIVE_Q, strict=True):
+        inverse = pow(P, -1, q)
+        down_pair.append(tuple((x - p) * inverse % q for x, p in zip(tower, lift_p, strict=True)))
+    return tuple(down_pair)
+
+
+def _merge_product(case, pair):
+    return tuple(tuple(_mod(add(tower, source), q) for tower, q in zip(component, ACTIVE_Q, strict=True))
+                 for component, source in zip(pair, case.inputs[:2], strict=True))
+
+
+def unsplit(case):
+    """Coefficient-space path with both digits kept through the down-switch."""
+    rotating = case.site.operation == "rotation"
+    digits = tuple(lift(case.inputs[1 if rotating else 2], basis) for basis in DIGITS)
+    pair = []
+    for component in range(2):
+        towers = []
+        for column, modulus in zip(KEY_COLUMNS, EXTENDED, strict=True):
+            poly = add(*(mul(digit, key[component][column]) for digit, key in zip(digits, case.keys, strict=True)))
+            if rotating:
+                if component == 0 and column < len(ACTIVE_Q):
+                    poly = add(poly, scale(P, case.inputs[0]))
+                poly = _signed_permute(poly, case.site.index)
+            towers.append(_mod(poly, modulus))
+        pair.append(tuple(towers))
+    extended = tuple(pair)
+    down_pair = tuple(map(_down_towers, extended))
+    return extended, down_pair if rotating else _merge_product(case, down_pair)
+
+
+class SplitSwitch:
+    """Toy ownership: digits -> completed extended (B,A) -> Q result."""
+
+    def __init__(self, case, expected_site):
+        if case.site != expected_site:
+            raise ValueError("switch basis, metadata, index or epoch differs")
+        expected_inputs = 3 if case.site.operation == "product" else 2
+        if (len(case.inputs) != expected_inputs or any(len(poly) != 4 for poly in case.inputs)
+                or len(case.keys) != len(DIGITS) or any(len(key) != 2 for key in case.keys)
+                or any(len(component) != len(FULL_KEY) for key in case.keys for component in key)
+                or any(len(tower) != 4 or any(not 0 <= word < q for word in tower)
+                       for key in case.keys for component in key
+                       for tower, q in zip(component, FULL_KEY, strict=True))):
+            raise ValueError("wrong input or full key RNS shape/word")
+        self._case = case
+        self._rotating = case.site.operation == "rotation"
+        self._digits = tuple(
+            tuple(_eval(lift(case.inputs[1 if self._rotating else 2], basis), q) for q in EXTENDED)
+            for basis in DIGITS
+        )
+        self._extended = None
+
+    def stage_pair(self):
+        if self._digits is None or self._extended is not None:
+            raise ValueError("extended pair already staged or switch spent")
+        case = self._case
+        pair = []
+        for component in range(2):
+            towers = []
+            for active_column, (key_column, q) in enumerate(zip(case.site.key_columns, case.site.basis, strict=True)):
+                # Key P starts after full Q; digit P starts after active Q.
+                terms = []
+                for digit, key in zip(self._digits, case.keys, strict=True):
+                    key_words = _eval(key[component][key_column], q)
+                    terms.append(tuple(x * y % q for x, y in zip(digit[active_column], key_words, strict=True)))
+                words = add(*terms)
+                if self._rotating:
+                    if component == 0 and active_column < len(ACTIVE_Q):
+                        words = add(words, _eval(scale(P, case.inputs[0]), q))
+                    words = _eval_permute(words, case.site.index)
+                towers.append(_mod(words, q))
+            pair.append(tuple(towers))
+        self._extended = tuple(pair)
+
+    def retire_digits(self):
+        if self._extended is None or self._digits is None:
+            raise ValueError("retirement requires both extended components and live digits")
+        self._digits = None
+
+    def finish(self):
+        if self._extended is None or self._digits is not None:
+            raise ValueError("down-switch requires staged pair and retired digits")
+        extended = tuple(tuple(_coeff(tower, q) for tower, q in zip(component, EXTENDED, strict=True))
+                         for component in self._extended)
+        self._extended = None
+        down_pair = tuple(map(_down_towers, extended))
+        return extended, down_pair if self._rotating else _merge_product(self._case, down_pair)
+
+
+def integer_reference(case):
+    """Reconstruct full key coefficients, multiply over Z, divide over Z."""
+    def crt(words, moduli, reduce):
+        m = prod(moduli)
+        total = sum((m // q) * (word * pow(m // q, -1, q) % q)
+                    for q, word in zip(moduli, words, strict=True))
+        return total % m if reduce else total
+
+    rotating = case.site.operation == "rotation"
+    source = case.inputs[1 if rotating else 2]
+    digits = [tuple(crt((x % q for q in basis), basis, False) for x in source) for basis in DIGITS]
+    raw_pair, final_pair = [], []
+    for lane in range(2):
+        accum = [0] * 8
+        for digit, key in zip(digits, case.keys, strict=True):
+            key_poly = [crt(words, FULL_KEY, True) for words in zip(*key[lane], strict=True)]
+            for i, x in enumerate(digit):
+                for j, y in enumerate(key_poly):
+                    exponent = (i + j) * (case.site.index if rotating else 1) % 8
+                    accum[exponent] += x * y
+        if rotating and lane == 0:
+            for j, x in enumerate(case.inputs[0]):
+                accum[j * case.site.index % 8] += P * x
+        raw = tuple(accum[j] - accum[j + 4] for j in range(4))
+        final = []
+        for j, x in enumerate(raw):
+            remainder = crt((x % q for q in P_BASIS), P_BASIS, False)
+            quotient, rem = divmod(x - remainder, P)
+            check(rem == 0)
+            final.append(quotient + (0 if rotating else case.inputs[lane][j]))
+        raw_pair.append(tuple(_mod(raw, q) for q in EXTENDED))
+        final_pair.append(tuple(_mod(final, q) for q in ACTIVE_Q))
+    return tuple(raw_pair), tuple(final_pair)
+
+
+def split_cases():
+    return (generated_case(seed, op, index) for seed in (643, 644, 645)
+            for op, index in (("product", 0), ("rotation", 3), ("rotation", 5), ("rotation", 7)))
+
+
+def compare_split_cases():
+    cases = words = 0
+    for case in split_cases():
+        split = SplitSwitch(case, case.site)
+        split.stage_pair()
+        split.retire_digits()
+        actual = split.finish()
+        check(actual == unsplit(case) == integer_reference(case))
+        cases += 1
+        words += sum(len(tower) for pair in actual for component in pair for tower in component)
+    return cases, words
+
+
 def main():
     for sign in (-1, 1):
         check(fits((sign * P, 0, 0, 0), P))
@@ -117,6 +357,8 @@ def main():
     check(cases == wrong_round == wrong_order == 30)
     print("toy exact identities and bounds:", cases,
           "nearest mismatches:", wrong_round, "pre-permutation lift mismatches:", wrong_order)
+    cases, words = compare_split_cases()
+    print("toy split/unsplit/integer parity:", cases, "cases;", words, "extended and final words per path")
 
 
 if __name__ == "__main__":
