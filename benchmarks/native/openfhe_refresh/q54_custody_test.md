@@ -716,6 +716,30 @@ another 196,608 B. Modeled peak and conservative scratch remain
 7,893,621,700 B and 3,159,039,018 B; native allocator residency and actual
 encrypted-phase behavior still require separate observation.
 
+### Dormant Python role transport
+
+The offline lifecycle opens the one existing plan and scratch directory once.
+It verifies both plan digests in a single 64 KiB streaming buffer, charged to
+the already-priced parent plan copy, then rewinds that same descriptor. No
+fixture or result files are created. The evaluator inherits only its plan,
+scratch, request read and reply write descriptors. The client inherits its
+request write and reply read descriptors and receives separate fixture/result
+stdio. The parent closes each child-facing duplicate immediately after launch.
+
+Charge four Darwin pipe queues at a conservative 512 KiB each (XNU
+`BIG_PIPE_SIZE` is 64 KiB), plus 64 KiB for native stream/codec buffers:
+2,162,688 B within the existing 3 MiB transport estimate. The parent's
+nonblocking writes borrow fixture slices; reads go directly into one
+196,609-byte private buffer. At handoff the immutable 196,608-byte copy can
+overlap that buffer; with the native 32,768-byte operand vector this accounts
+for 425,985 B of the existing 1 MiB slot workspace. The three fixture copies
+and four plan copies stay charged. Peak and scratch estimates stay unchanged.
+
+The supervisor acknowledges matching zero exits for both roles and handles
+retirement before the client exposes any slots. Mock validation covers this
+lifecycle; actual role dispatch, kernel/native residency and encrypted
+execution remain unqualified.
+
 The existing no-key parser selector now tests handshake-to-key-header
 handoff on one stream. The existing no-key reply selector now also tests
 pipe closure, abort on an unpinned fixture, clean EOF before decode,

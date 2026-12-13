@@ -1,5 +1,7 @@
 import ast
+import os
 import re
+import select
 from collections import Counter
 from dataclasses import replace
 from decimal import Decimal, localcontext
@@ -435,7 +437,233 @@ def test_q54_rust_argument_validation_is_strict_and_unwired():
     assert "descriptors([plan, scratch, receive, send])?" in parser
     assert 'filter(|&value| value >= 3)' in rust.split("fn generated_fd(", 1)[1].split("enum GeneratedQ54Role", 1)[0]
     python = (root / "examples/benchmarks/openfhe_refresh_roles.py").read_text()
-    assert python.count("_generated_q54_role_args(") == 1
+    assert python.count("_run_generated_q54_roles(") == 1
+    assert "_generated_q54_role_args(" not in python.split("def run_roles(", 1)[1]
+
+
+@pytest.mark.parametrize("fault, refusal", [
+    ("none", None),
+    ("plan", "plan pin"),
+    ("scratch", "disk space"),
+    ("evaluator_launch", "launch refused"),
+    ("client_launch", "launch refused"),
+    ("close", "close refused"),
+    ("epipe", "broken fixture pipe"),
+    ("stall", "deadline"),
+    ("no_eof", "deadline"),
+    ("cancel", "cancelled"),
+    ("early_eof", "premature"),
+    ("short", "premature"),
+    ("overflow", "byte limit"),
+    ("nonfinite", "nonfinite"),
+    ("peer_exit", "role exit"),
+    ("early_zero", "before fixture EOF"),
+    ("wait_mismatch", "role exit"),
+    ("terminal", "terminal veto"),
+    ("unpriced", "quoted allowances"),
+])
+def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
+    from examples.benchmarks import openfhe_ckks_continuation as ckks
+    from pllm.runtime import benchmark_resources
+
+    def pin(data):
+        return len(data), sha256(data).hexdigest(), blake2b(data, digest_size=32).hexdigest()
+
+    fixture, plan = b"fixture bytes", b"plan bytes"
+    monkeypatch.setattr(upstream, "_CLIENT_PIN", pin(fixture))
+    monkeypatch.setattr(upstream, "_PROVIDER_PIN", pin(plan))
+    monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
+    assert roles._Q54_RESULT_BYTES == 196_608
+    wire = pack("<d", float("nan") if fault == "nonfinite" else 1.5) * 24_576
+    if fault == "overflow":
+        wire += b"x"
+    elif fault == "short":
+        wire = wire[:-1]
+    elif fault == "early_eof":
+        wire = b""
+
+    events, live, registered, sent, children, waits = [], set(), {}, bytearray(), [], []
+    plan_input = bytearray(plan if fault != "plan" else b"x" * len(plan))
+    roster = iter(range(3, 13))
+    ticks = writes = reads = received = 0
+
+    def acquire():
+        fd = next(roster)
+        live.add(fd)
+        return fd
+
+    def close(fd):
+        assert fd in live
+        live.remove(fd)
+        events.append(("close", fd))
+        if fault == "close" and fd == 3:
+            raise OSError("close refused")
+
+    def open_fd(path, flags):
+        assert path in ("pinned-plan", "pinned-scratch")
+        assert flags & os.O_NOFOLLOW
+        assert bool(flags & os.O_DIRECTORY) == (path == "pinned-scratch")
+        return acquire()
+
+    def read_plan(fd, size):
+        assert fd == 3 and fd in live
+        data = bytes(plan_input[:min(size, 3)])
+        del plan_input[:len(data)]
+        return data
+
+    def rewind(fd, offset, whence):
+        assert (fd, offset, whence) == (3, 0, os.SEEK_SET)
+
+    def set_blocking(fd, blocking):
+        assert fd in {10, 11} and fd in live and blocking is False
+
+    def pipe_write(fd, view):
+        nonlocal writes
+        assert fd == 10 and fd in live and len(view) <= roles._Q54_IO_CHUNK
+        writes += 1
+        if fault == "epipe":
+            raise BrokenPipeError("broken fixture pipe")
+        if writes == 1:
+            raise BlockingIOError
+        count = min(3, len(view))
+        sent.extend(view[:count])
+        return count
+
+    def pipe_read(fd, vectors):
+        nonlocal reads, received
+        assert fd == 11 and fd in live
+        view, = vectors
+        assert len(view) == 196_609 - received
+        reads += 1
+        if reads == 1 or (10 in live and fault != "early_eof"):
+            raise BlockingIOError
+        if fault == "no_eof" and received == 196_608:
+            raise BlockingIOError
+        # Make a trailing byte arrive separately, after a full valid-length result.
+        available = 196_608 if fault == "overflow" and received < 196_608 else len(wire)
+        count = min(70_000, len(view), available - received)
+        view[:count] = wire[received:received + count]
+        received += count
+        return count
+
+    monkeypatch.setattr(roles, "os", SimpleNamespace(
+        O_RDONLY=os.O_RDONLY, O_NOFOLLOW=os.O_NOFOLLOW, O_DIRECTORY=os.O_DIRECTORY,
+        O_NONBLOCK=os.O_NONBLOCK, SEEK_SET=os.SEEK_SET, pipe=lambda: (acquire(), acquire()),
+        open=open_fd, close=close, fstat=lambda fd: SimpleNamespace(st_mode=0o100600, st_size=len(plan)),
+        fstatvfs=lambda fd: SimpleNamespace(f_frsize=4096, f_bavail=int(fault != "scratch")),
+        read=read_plan, lseek=rewind, set_blocking=set_blocking, write=pipe_write, readv=pipe_read,
+    ))
+
+    def poll_events(timeout_ms):
+        nonlocal ticks
+        assert 0 < timeout_ms <= 100
+        ticks += 1
+        return [] if fault == "stall" else list(registered.items())
+
+    monkeypatch.setattr(roles, "select", SimpleNamespace(
+        POLLOUT=select.POLLOUT, POLLIN=select.POLLIN, POLLNVAL=select.POLLNVAL,
+        poll=lambda: SimpleNamespace(register=registered.__setitem__, unregister=registered.pop, poll=poll_events),
+    ))
+
+    def poll_process(process):
+        if process.role == "evaluator" and fault in {"peer_exit", "early_zero"}:
+            return 7 if fault == "peer_exit" else 0
+        return 0 if 10 not in live and 11 not in live else None
+
+    monkeypatch.setattr(benchmark_resources, "_TRUSTED_POPEN_POLL", poll_process)
+
+    def launch(factory, argv, *, stdin, stdout, stderr, pass_fds):
+        assert factory is roles.subprocess.Popen
+        assert stderr == roles.subprocess.DEVNULL
+        evaluator = not children
+        role = "evaluator" if evaluator else "client"
+        events.append(("launch", role))
+        if evaluator:
+            assert (stdin, stdout) == (roles.subprocess.DEVNULL,) * 2
+            assert pass_fds == (3, 4, 5, 8) and live == set(range(3, 13))
+        else:
+            assert (stdin, stdout) == (9, 12)
+            assert pass_fds == (6, 7) and live == {6, 7, 9, 10, 11, 12}
+        assert argv == ["fake probe", f"refresh-{role}-v1", *map(str, pass_fds),
+                        "--packed-inputs", "--generated-q54-v1",
+                        *(["--evaluator-threads=1"] if evaluator else [])]
+        if fault == f"{role}_launch":
+            raise OSError("launch refused")
+        process = SimpleNamespace(role=role)
+        children.append(process)
+        return process
+
+    def remaining(deadline):
+        assert deadline == 90
+        if ticks >= 15:
+            raise TimeoutError("deadline")
+        return 0.1
+
+    def check():
+        if fault == "cancel" and ticks:
+            raise RuntimeError("cancelled")
+
+    def run_record(record):
+        if record == "retire":
+            assert waits == ["evaluator", "client"] and not live
+            events.append("retire")
+            return
+        waits.append(record)
+        return 7 if fault in {"peer_exit", "wait_mismatch"} else 0
+
+    def fail(exc):
+        assert not live
+        assert scope.custody_incomplete == entry.incomplete == (fault == "close")
+        events.append("fail")
+
+    entry = SimpleNamespace(run=run_record, records={"retire": "retire", "result": "result"},
+                            fail=fail, isolated_launch_attempted=False, incomplete=False)
+
+    def handoff():
+        events.append("handoff")
+        if fault == "terminal":
+            raise RuntimeError("terminal veto")
+
+    scope = SimpleNamespace(
+        _scopefull=entry, policy=SimpleNamespace(interval_seconds=0.1), launch=launch, remaining=remaining,
+        check=check, _pipe_owner=lambda process: SimpleNamespace(records={"wait": process.role}),
+        start=lambda: events.append("start"), begin_terminal=lambda: events.append("begin_terminal"),
+        freeze_diagnostics=lambda: {}, _action=lambda record, action: action(),
+        publication_eligible=lambda: events.append("eligible"), finish=lambda: events.append("finish"),
+        _success_handoff=handoff, custody_incomplete=False,
+    )
+    monkeypatch.setattr(benchmark_resources, "ExecutionResourceScope", lambda policy: scope)
+    monkeypatch.setattr(ckks, "ckks_resource_policy", lambda quote: object())
+    real_frombuffer = np.frombuffer
+
+    def publish(*args, **kwargs):
+        assert events[-1] == "handoff" and fault == "none"
+        events.append("publish")
+        return real_frombuffer(*args, **kwargs)
+
+    monkeypatch.setattr(np, "frombuffer", publish)
+    quote = {"common_bytes": {"pipe_buffers": 3 << 20,
+                             "client_slot_workspace": 0 if fault == "unpriced" else 1 << 20},
+             "minimum_scratch_disk_bytes": 4096, "memory": {}}
+
+    def run_roles():
+        return roles._run_generated_q54_roles(
+            "fake probe", fixture, "pinned-plan", "pinned-scratch", quote=quote, deadline=90,
+        )
+
+    if refusal is None:
+        slots = run_roles()
+        assert slots.dtype.str == "<f8" and slots.shape == (24_576,) and not slots.flags.writeable
+        assert (slots == 1.5).all()
+        assert sent == fixture and received == 196_608 and writes > 2 and reads > 2
+        assert events[-6:] == ["begin_terminal", "retire", "eligible", "finish", "handoff", "publish"]
+    else:
+        with pytest.raises((ValueError, OSError, RuntimeError), match=refusal):
+            run_roles()
+        assert "publish" not in events
+        assert events.count("fail") == (fault != "unpriced")
+        assert ("retire" in events) == (fault == "terminal")
+    assert not live
 
 
 def test_q54_epoch_wire_golden(sealed):
