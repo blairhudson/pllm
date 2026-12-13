@@ -215,30 +215,39 @@ impl VerifiedRolePacket<'_> {
         if self.recipient != recipient(context, role) {
             return Err(Error::Context);
         }
-        let schedule = record_generated_coefficient_carry()?;
-        let resources = quote(&schedule)?;
-        let lease = budget
-            .reserve(resources.allocation_bytes)
-            .map_err(allocation)?;
-        let stage = RestoreStage {
-            packet: self.packet,
-            lease,
-        };
-        let party = decode(
-            &stage.packet,
-            schedule,
-            resources,
-            role,
-            context,
-            expected_issuance,
-            budget,
-        )?;
-        drop(stage.packet);
-        Ok(RestoredRole {
-            party,
-            _lease: stage.lease,
-        })
+        restore_packet(self.packet, role, context, expected_issuance, budget)
     }
+}
+
+// Owns the authenticated input until bounded restoration completes. Callers
+// must establish custody or authenticate exact bytes before reaching here.
+fn restore_packet<'b>(
+    packet: MaterialPacket<'_>,
+    role: CoefficientCarryRole,
+    context: Context,
+    expected_issuance: [u8; 32],
+    budget: &'b Budget,
+) -> Result<RestoredRole<'b>, Error> {
+    let schedule = record_generated_coefficient_carry()?;
+    let resources = quote(&schedule)?;
+    let lease = budget
+        .reserve(resources.allocation_bytes)
+        .map_err(allocation)?;
+    let stage = RestoreStage { packet, lease };
+    let party = decode(
+        &stage.packet,
+        schedule,
+        resources,
+        role,
+        context,
+        expected_issuance,
+        budget,
+    )?;
+    drop(stage.packet);
+    Ok(RestoredRole {
+        party,
+        _lease: stage.lease,
+    })
 }
 
 // Private structural decoder: production reaches this only through the sealed

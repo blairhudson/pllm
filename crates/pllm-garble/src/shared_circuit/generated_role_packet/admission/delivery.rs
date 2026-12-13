@@ -2,7 +2,7 @@
 //! Framing does not authenticate bytes or create a carry import capability.
 
 use super::super::allocation;
-use super::{Error, ExpectedRole, LaneContext, AAD_BYTES};
+use super::{Context, Error, ExpectedRole, LaneContext, AAD_BYTES};
 use crate::material_wire::MaterialPacket;
 use crate::shared_allocation::{Budget, Error as AllocationError, Lease};
 use crate::shared_coefficient_carry::record_generated_coefficient_carry;
@@ -11,12 +11,15 @@ use zeroize::Zeroizing;
 
 const TAG_BYTES: usize = 16;
 
+mod aead;
+
 struct DeliverySlot {
     pin: Option<DeliveryPin>,
 }
 
 struct DeliveryPin {
     expected: ExpectedRole,
+    context: Context,
     aad: [u8; AAD_BYTES],
     packet_bytes: usize,
 }
@@ -29,20 +32,27 @@ struct SealedDelivery<'b> {
     _cover: Lease<'b>,
 }
 
-impl DeliverySlot {
-    // Construct once per trusted launch, never per candidate. No wire fields
-    // select the admission, schedule, lengths or deadline.
+impl DeliveryPin {
     fn new(expected: ExpectedRole, lane: &LaneContext, now_ns: u64) -> Result<Self, Error> {
         let schedule = record_generated_coefficient_carry()?;
         let aad = expected.associated_data(lane, &schedule, now_ns)?;
         let packet_bytes =
             usize::try_from(expected.packet_bytes(&schedule)?).map_err(|_| Error::Resource)?;
         Ok(Self {
-            pin: Some(DeliveryPin {
-                expected,
-                aad,
-                packet_bytes,
-            }),
+            expected,
+            context: lane.0,
+            aad,
+            packet_bytes,
+        })
+    }
+}
+
+impl DeliverySlot {
+    // Construct once per trusted launch, never per candidate. No wire fields
+    // select the admission, schedule, lengths or deadline.
+    fn new(expected: ExpectedRole, lane: &LaneContext, now_ns: u64) -> Result<Self, Error> {
+        Ok(Self {
+            pin: Some(DeliveryPin::new(expected, lane, now_ns)?),
         })
     }
 

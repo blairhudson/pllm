@@ -1,4 +1,5 @@
-use super::super::super::{export, Progress, RestoredRole, VerifiedRolePacket};
+use super::super::super::{export, Progress};
+use super::aead::{seal, OneShotKey};
 use super::*;
 use crate::shared_coefficient_carry::{
     issue_generated_coefficient_carry,
@@ -10,16 +11,16 @@ use std::cell::Cell;
 use std::io::{self, ErrorKind};
 use zeroize::Zeroize;
 
-const LIMIT: usize = 4 << 20;
-const NOW: u64 = 100;
-const DEADLINE: u64 = 200;
+pub(super) const LIMIT: usize = 4 << 20;
+pub(super) const NOW: u64 = 100;
+pub(super) const DEADLINE: u64 = 200;
 const TAG: [u8; TAG_BYTES] = [0x42; TAG_BYTES];
 
-fn lane() -> LaneContext {
+pub(super) fn lane() -> LaneContext {
     LaneContext::new(CONTEXT, [4; 32], [5; 32]).unwrap()
 }
 
-fn expected(role: CoefficientCarryRole, id: [u8; 32]) -> ExpectedRole {
+pub(super) fn expected(role: CoefficientCarryRole, id: [u8; 32]) -> ExpectedRole {
     ExpectedRole {
         role,
         issuer: [6; 32],
@@ -30,51 +31,30 @@ fn expected(role: CoefficientCarryRole, id: [u8; 32]) -> ExpectedRole {
     }
 }
 
-fn fixture_frame(issuer: &VerifiedRolePacket<'_>) -> Zeroizing<Vec<u8>> {
-    let mut frame = Zeroizing::new(Vec::with_capacity(
-        issuer.packet.as_bytes().len() + TAG_BYTES,
-    ));
-    frame.extend_from_slice(issuer.packet.as_bytes());
-    frame.extend_from_slice(&TAG);
-    frame
-}
-
-// Existing local custody is the only import authorization here. This oracle
-// compares exact bytes and pins, then restores the original move-only owner.
-// The marker is not an AEAD tag and candidate bytes never become importable.
-fn restore_local_fixture<'b>(
-    sealed: SealedDelivery<'_>,
-    issuer: VerifiedRolePacket<'_>,
-    expected: ExpectedRole,
-    budget: &'b Budget,
-) -> Result<RestoredRole<'b>, Error> {
-    let lane = lane();
-    let schedule = record_generated_coefficient_carry()?;
-    if sealed.pin.aad != expected.associated_data(&lane, &schedule, NOW)? || *sealed.tag != TAG {
-        return Err(Error::Context);
-    }
-    issuer.verify_exact_bytes(sealed.ciphertext.as_bytes())?;
-    drop(sealed);
-    issuer.restore(expected.role, lane.0, expected.issuance, budget)
+pub(super) fn fixture_keys() -> [OneShotKey; 2] {
+    let mut key = Zeroizing::new([0; 32]);
+    getrandom::fill(&mut *key).unwrap();
+    let recipient = Zeroizing::new(*key);
+    [OneShotKey(key), OneShotKey(recipient)]
 }
 
 #[test]
 fn one_attempt_for_each_role_and_joint_fixture_release_only_on_dual_completion() {
     let budget = Budget::new(LIMIT).unwrap();
     let issuer = Budget::new(LIMIT).unwrap();
-    let import = |packet, expected| {
-        let frame = fixture_frame(&packet);
+    let import = |packet, expected: ExpectedRole| {
+        let [sender, receiver] = fixture_keys();
+        let pin = DeliveryPin::new(expected, &lane(), NOW).unwrap();
+        let sealed = seal(packet, pin, sender, || NOW).unwrap();
         let mut slot = DeliverySlot::new(expected, &lane(), NOW).unwrap();
-        let sealed = slot
-            .receive(&mut frame.as_slice(), &budget, || NOW)
+        let restored = slot
+            .open(&mut sealed.reader(), receiver, &budget, || NOW)
             .unwrap();
-        let restored = restore_local_fixture(sealed, packet, expected, &budget).unwrap();
-        let mut replay = frame.as_slice();
+        let [_, replay_key] = fixture_keys();
         assert!(matches!(
-            slot.receive(&mut replay, &budget, || NOW),
+            slot.open(&mut sealed.reader(), replay_key, &budget, || NOW),
             Err(Error::Consumed)
         ));
-        assert_eq!(replay.len(), frame.len());
         restored
     };
     let client_phase = 1_267_804_416_154_685_797_944;
@@ -165,41 +145,6 @@ fn truncated_trailing_expired_and_cancelled_attempts_retire_without_release() {
     ));
     assert_eq!(unread.len(), frame.len());
     assert_eq!(budget.used_bytes(), 0);
-}
-
-#[test]
-fn wrong_pins_or_changed_bytes_never_restore_and_cannot_retry() {
-    let issuer = Budget::new(LIMIT).unwrap();
-    let budget = Budget::new(LIMIT).unwrap();
-    for fault in 0..5 {
-        let ([_, provider], _) = issue_generated_coefficient_carry(lane().0).unwrap();
-        let (id, provider) = export(provider, Provider, lane().0, &issuer).unwrap();
-        let pin = expected(Provider, id);
-        let mut wrong = pin;
-        let mut frame = fixture_frame(&provider);
-        match fault {
-            0 => wrong.recipient[0] ^= 1,
-            1 => wrong.issuance[0] ^= 1,
-            2 => wrong.role = Client,
-            3 => frame[80] ^= 1,
-            4 => *frame.last_mut().unwrap() ^= 1,
-            _ => unreachable!(),
-        }
-        let mut slot = DeliverySlot::new(pin, &lane(), NOW).unwrap();
-        let sealed = slot
-            .receive(&mut frame.as_slice(), &budget, || NOW)
-            .unwrap();
-        assert!(matches!(
-            restore_local_fixture(sealed, provider, wrong, &budget),
-            Err(Error::Context)
-        ));
-        assert_eq!(issuer.used_bytes(), 0);
-        assert_eq!(budget.used_bytes(), 0);
-        assert!(matches!(
-            slot.receive(&mut frame.as_slice(), &budget, || NOW),
-            Err(Error::Consumed)
-        ));
-    }
 }
 
 #[test]

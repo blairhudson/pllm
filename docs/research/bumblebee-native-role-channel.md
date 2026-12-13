@@ -8,24 +8,22 @@ malicious roles, restart/rollback resistance, crash wiping, or production securi
 
 ## AEAD choice
 
-Proposed dependency: RustCrypto `chacha20poly1305 = "=0.10.1"` with
+Fixture-only dev dependency: RustCrypto `chacha20poly1305 = "=0.10.1"` with
 `default-features = false`, using only RFC 8439 `ChaCha20Poly1305` and
-`AeadInPlace::{encrypt_in_place_detached,decrypt_in_place_detached}`. The workspace
-already has `getrandom`, `zeroize`, `sha2`, `subtle` and `aes`; the lock has no
-native AEAD. Reuse the first four for entropy, owned-buffer erasure, existing
-bindings and comparisons where appropriate. AES alone is not an AEAD; wrapping
-AES or the existing material checksum would create a new cryptographic protocol.
-The Python Ed25519 fixture signs but does not encrypt, and is outside native
-secret custody.
+`AeadInPlace::{encrypt_in_place_detached,decrypt_in_place_detached}`. A direct
+dev dependency on `poly1305 = "=0.8.0"` enables `zeroize` with defaults off.
 
 - [Registry release](https://crates.io/crates/chacha20poly1305/0.10.1):
   `10cd79432192d1c0f4e1a0fef9527696cc039165d729fb41b3f4f4f354c2dc35`,
   Apache-2.0 OR MIT. [Tagged manifest and source](https://github.com/RustCrypto/AEADs/tree/chacha20poly1305-v0.10.1/chacha20poly1305):
   Rust 2021, pure Rust, no native build dependency in the manifest. Disabling
   defaults avoids the crate's `alloc` and RNG features; use the workspace's
-  existing OS RNG. Verify the full resolved feature graph, build scripts, licenses,
-  checksums, MSRVs and advisories at the workspace toolchain before landing a
-  lockfile; this review did not resolve or build one.
+  existing OS RNG. Rust 1.85.1 Cargo metadata resolved six new crates:
+  `aead 0.5.2`, `chacha20 0.9.1`, `chacha20poly1305 0.10.1`,
+  `opaque-debug 0.3.1`, `poly1305 0.8.0`, and `universal-hash 0.5.1`.
+  The lock keeps existing versions and adds the `cipher` → `zeroize` edge.
+  `cargo tree -e features` confirms the test-only AEAD edge and Poly1305
+  and ChaCha20 zeroization; Poly1305's transitive default is empty.
 - [NCC Group's public review](https://www.nccgroup.com/research/public-report-rustcrypto-aesgcm-and-chacha20pluspoly1305-implementation-review/)
   found no vulnerabilities in the 2020 snapshot, which predates this release.
   The tagged source verifies the full tag before decrypting, using constant-time
@@ -110,23 +108,20 @@ memory locking alone would not remove them.
 
 ## Staged receive and macOS custody review
 
-`admission/delivery.rs` stages a single fixed-size receive attempt against the
-independently built pin and generated schedule. The slot becomes terminal
-before allocation or I/O, so deadlines, truncation, trailing bytes and
-allocation failure cannot be retried or used to select another reservation.
+The `cfg(test)` module `admission/delivery.rs` stages a single fixed-size
+receive attempt against the independently built pin and generated schedule.
+The slot becomes terminal before allocation or I/O, so deadlines, truncation,
+trailing bytes and allocation failure cannot be retried or used to select
+another reservation.
 `MaterialPacket::read_reserved` receives the ciphertext directly into its
 bounded, zeroizing backing; a separate inline lease covers the tag and frame
-owner. Successful framing yields only a private `SealedDelivery`; there is
-no authenticated import or key/FD adapter. Local fixture tests compare the
-candidate with bytes already in trusted custody and restore the original
-owner. Their fixed tag marker is test data, not authentication.
-
-`Cargo.lock` has AES and zeroization but no `aead`, ChaCha20-Poly1305,
-AES-GCM, ring, rustls, or OpenSSL wrapper. `uv.lock` has Python
-`cryptography`, used by the sealed-state/tape paths; moving native material or
-keys through those paths would change custody. Apple SDK availability is not
-a reviewed binding or feature graph. The RustCrypto dependency and its
-zeroization feature graph still need approval; no dependency was added.
+owner. The test-only AEAD path consumes a locally issued packet and a
+one-shot key to seal, and a separate receiver slot and key to open. It checks
+the pre-pinned AAD, decrypts the same backing in place, and calls the private
+bounded decoder with the trusted context. No received bytes construct a
+`VerifiedRolePacket`. A consumed slot refuses replay before any read.
+This fixture presumes one trusted slot and paired key owners per attempt;
+it does not implement a launch registry or key/FD delivery.
 
 The Python `LocalRoleStop` socketpair (`python/pllm/runtime/_local_role_stop.py`)
 provides a useful precedent for per-spawn allowlists, endpoint retirement and
@@ -166,9 +161,9 @@ RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build_dir" \
 
 The command exited zero, swap usage and swapouts stayed flat, and the
 build and test processes retired. These tests exercise local metadata and
-role packets. Review dependency and native launch/descriptor design before
-adding either. Qualify AEAD with RFC
-8439 known-answer tests, full-byte/AAD substitutions and exact-length tests.
+role packets. The newer in-memory fixture defines an RFC 8439 §2.8.2 known-answer
+test, substitution and exact-length cases, and a dual-completion carry oracle.
+These definitions await a native validation slot.
 Qualify the isolated generated launch with wrong endpoint/role/issuance/context,
 replay, expiry, extra descriptor inheritance, early EOF, blocked/partial I/O,
 allocation failure, and cancellation before the completion barrier. Assert that
@@ -181,13 +176,15 @@ After native execution is authorized, run the current source-only regressions
 with Rust 1.85.1 and a disposable Cargo target directory:
 
 ```sh
+mkdir -p target
+build_dir=$(mktemp -d "$PWD/target/bumblebee-role.XXXXXX")
 RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build_dir" \
   cargo +1.85.1 test --locked -j 1 -p pllm-garble --lib \
   shared_circuit::generated_role_packet -- --test-threads=1
 ```
 
-The following isolated test is the acceptance design for the later AEAD and
-launcher implementation; no executable two-process entry point is present yet.
+The following isolated test is the acceptance design for the later native
+launcher and transport; no executable two-process entry point exists yet.
 
 1. The trusted test parent acts as issuer and launcher. Spawn exactly two
    distinct role processes, Provider and Client, with separate recipient pins,

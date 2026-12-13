@@ -97,6 +97,10 @@ impl<'b> MaterialPacket<'b> {
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
+    #[cfg(test)]
+    pub(crate) fn as_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
     /// Full backing capacity, including spare bytes; not the envelope length.
     pub fn capacity_bytes(&self) -> usize {
         self.bytes.capacity()
