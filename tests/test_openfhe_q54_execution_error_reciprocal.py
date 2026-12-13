@@ -103,3 +103,92 @@ def test_residual_bounds_and_adjacent_alignment_threshold(replay):
     input_cap = 1228256 * unit
     assert max(bound.conditional_rows(replay, input_cap, alignment_l2=0)) <= target
     assert max(bound.conditional_rows(replay, input_cap + unit, alignment_l2=0)) > target
+
+
+@pytest.mark.parametrize("h", (1, 2, 11, 96))
+def test_directed_remainder_encloses_exact_odd_root_maximum(h):
+    q = 97
+    for limb in ((96, 43, 49, 2), (48, 49, 24, 73), (0, 0, 0, 0), (1, 0, 96, 0)):
+        # X^4+1 odd-root max squared is A+sqrt(2)*abs(B). Compare
+        # squared rational endpoints without floats or the Q50 routines.
+        a, b, c, d = ((h * x + q // 2) % q - q // 2 for x in limb)
+        constant = a*a + b*b + c*c + d*d
+        cross = abs(a*b + b*c + c*d - a*d)
+        lo, hi = bound._centered_remainder_bounds(limb, q, h, 4)
+        low_gap = (lo * q)**2 - constant
+        high_gap = (hi * q)**2 - constant
+        assert low_gap <= 0 or low_gap**2 <= 2 * cross**2
+        assert high_gap >= 0 and high_gap**2 >= 2 * cross**2
+        assert hi - lo < F(1, 10**12)
+
+
+def test_no_false_pass_for_ambiguous_or_out_of_cap_remainder():
+    lo, hi = bound._centered_remainder_bounds((48, 0, 0, 0), 97, 1, 4)
+    assert lo < F(48, 97) < hi
+    assert bound.directed.classify(lo, hi, F(48, 97)) == "unresolved refusal"
+    assert bound.directed.classify(lo, hi, F(47, 97)) == "definite rejection"
+    assert bound.directed.classify(lo, hi, F(49, 97)) == "fit"
+    for limb in ((97, 0, 0, 0), (-1, 0, 0, 0), (True, 0, 0, 0)):
+        with pytest.raises(ValueError, match="noncanonical"):
+            bound._centered_remainder_bounds(limb, 97, 1, 4)
+    for limb, modulus, h in (((0,) * 3, 97, 1), ((0,) * 4, 98, 1), ((0,) * 4, 97, False)):
+        with pytest.raises(ValueError, match="metadata or limb extent"):
+            bound._centered_remainder_bounds(limb, modulus, h, 4)
+    with pytest.raises(ArithmeticError, match="twiddle straddles"):
+        bound.directed.floor_cell((bound.directed.INTERVAL - 1, bound.directed.INTERVAL))
+
+
+def test_six_head_synthetic_binding_refuses_substitutions(replay):
+    samples = bound._synthetic_remainders(replay)
+    assert len(bound._check_synthetic_remainders(replay, samples, 500, size=32)) == 6
+    with pytest.raises(ValueError, match="definite rejection"):
+        bound._check_synthetic_remainders(replay, samples, 0, size=32)
+    for changed in (samples[:-1], (*samples[:-1], samples[0]), samples[::-1]):
+        with pytest.raises(ValueError, match="binding differs"):
+            bound._check_synthetic_remainders(replay, changed, 500, size=32)
+    first = samples[0]
+    for field, value in (("ssa", 102), ("component", 0), ("source_towers", 29), ("target_towers", 27),
+                         ("q29", first.q29 - 2), ("h", first.h + 1), ("terms", ()),
+                         ("phase", replace(first.phase, source="wrong"))):
+        changed = (replace(first, **{field: value}), *samples[1:])
+        with pytest.raises(ValueError, match="binding differs"):
+            bound._check_synthetic_remainders(replay, changed, 500, size=32)
+
+
+def test_centered_sup_charged_once_on_w_and_eightfold_on_window(replay, monkeypatch):
+    head = replay.heads[-1]
+    reference = bound.base._rescale
+    charges = []
+
+    def capture(clear, radius, *args):
+        charges.append(radius)
+        return reference(clear, radius, *args)
+
+    monkeypatch.setattr(bound.base, "_rescale", capture)
+    bound._head_radii(head, 0, True, 0)
+    before = charges[:2]
+    charges.clear()
+    sup = bound._centered_alignment_sup(500)
+    assert sup == (65536 + 4096 * 500) / bound.base.D
+    bound._head_radii(head, 0, True, 0, sup)
+    expected = sup * head.weight_inputs[1]
+    assert charges[0] - before[0] == expected
+    assert charges[1] - before[1] == 8 * expected
+
+
+def test_centered_sensitivity_adjacent_thresholds_and_generic_refusal(replay):
+    target, unit = bound.U.UPSTREAM_L2, bound.base.UNIT
+    assert max(bound.conditional_rows(replay)) > target
+    at = bound.centered_sensitivity_rows(replay, 2148)
+    over = bound.centered_sensitivity_rows(replay, 2149)
+    assert max(at) <= target < max(over)
+    assert list(map(bound.base._ceil_units, at)) == [
+        404593430, 404594153, 404592479, 404591791, 999981912, 950559065,
+    ]
+    assert bound.base._ceil_units(max(over)) == 1000040562
+    cap = 1226904 * unit
+    assert max(bound.centered_sensitivity_rows(replay, 500, cap)) <= target
+    assert max(bound.centered_sensitivity_rows(replay, 500, cap + unit)) > target
+    for invalid in (True, 500.0, -1, 65537):
+        with pytest.raises(ValueError, match="centered component-one"):
+            bound.centered_sensitivity_rows(replay, invalid)

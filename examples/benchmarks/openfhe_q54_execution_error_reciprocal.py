@@ -17,15 +17,25 @@ ordered Q28 bases, degree two, and scale a28²; each rotation must preserve
 all three. Each branch resets independently to nominal a27 only after
 its centered drop. Remaining alignment/product predicates are inherited
 from the original Q24 delayed-value and Q27 reciprocal models.
+
+Centered sensitivity is a separate hypothesis. For each head, let r_j
+be the coefficientwise centered q29 residue of h times SSA101 component
+j, divided by q29. On dropping q29 the normalized error is
+-(r_0 + r_1*s)/a28; use ||r_0||_sup <= N/2, ||s||_sup <= 4096 and
+assume ||r_1||_sup <= C over every odd root. Generated coefficient
+fixtures exercise a directed evaluator only. No measured private limb,
+key selection, or publication decision feeds this experiment.
 """
 
 from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction as F
+from functools import lru_cache
 from math import prod
 from struct import unpack_from
 
 from examples.benchmarks import openfhe_q54_execution_error as base
+from examples.benchmarks import openfhe_q54_lift_bound as directed
 
 
 U = base.upstream
@@ -34,6 +44,8 @@ _PRIME_LIMIT = 2**43
 _COEFF_SCALE_LIMIT = 2**86  # also covers a30*h before the Q30 alignment
 _Q27_PRODUCT_LIMIT = prod(U._Q24_MODULI) * _PRIME_LIMIT**3
 _DIGITS = (27, 1)
+# Public stand-ins for arithmetic tests only: neither is the actual q29/h.
+_SYNTHETIC_Q29, _SYNTHETIC_H = U._Q24_MODULI[-1], U._Q24_MODULI[-2]
 
 
 @dataclass(frozen=True)
@@ -164,11 +176,11 @@ def _centered(extent):
     base.prior.require(2 * _COEFF_SCALE_LIMIT * extent < q_floor, "Q28 centered-wrap budget exceeded")
 
 
-def _head_radii(head, input_radius, delayed, alignment_l2):
+def _head_radii(head, input_radius, delayed, alignment_l2, alignment_sup=0):
     left, right = head.weight_inputs
     # Q30 -> Q28: nominal scalar correction, discard Q30 limb, centered
-    # divide by q29. Keep its rounding term in L2 for the delayed window.
-    align_sup = (1 + base.DRIFT) * input_radius + base.DRIFT * left
+    # divide by q29. Only the generic rounding model supplies routed L2.
+    align_sup = (1 + base.DRIFT) * input_radius + base.DRIFT * left + alignment_sup
     rounding = alignment_l2
     product_sup = base._product(left, align_sup, right, input_radius)
     product_l2 = (right + input_radius) * rounding + _switch_l2()
@@ -194,10 +206,10 @@ def _head_radii(head, input_radius, delayed, alignment_l2):
     return w_radius, base._reciprocal_radius(head, w_radius, 0, window_radius=window_radius)
 
 
-def _rows(replay, input_radius, delayed, alignment_l2):
+def _rows(replay, input_radius, delayed, alignment_l2, alignment_sup=0):
     radii = dict.fromkeys(base.cut_sites(replay), input_radius)  # V/Q24
     for head in replay.heads:
-        w, i = _head_radii(head, input_radius, delayed, alignment_l2)
+        w, i = _head_radii(head, input_radius, delayed, alignment_l2, alignment_sup)
         radii[head.phase, head.index, 103, head.cut_digests[1]] = w
         radii[head.phase, head.index, 125, head.cut_digests[2]] = i
     return base._conditional_rows(replay, radii)
@@ -216,6 +228,98 @@ def conditional_rows(replay, input_radius=0, *, delayed=True, alignment_l2=None)
     base.prior.require(type(alignment_l2) in (F, int) and 0 <= alignment_l2 <= base._round_l2(),
                        "expected exact SSA101 alignment L2 within generic bound")
     return _rows(replay, input_radius, delayed, alignment_l2)
+
+
+def _centered_alignment_sup(cap):
+    base.prior.require(type(cap) in (int, F) and 0 <= cap <= F(base.N, 2),
+                       "expected exact centered component-one root cap in [0,N/2]")
+    # c0's normalized centered remainder costs N/2 in sup. For c1 use
+    # the hypothesized all-root cap C and the unchanged matching secret.
+    return (F(base.N, 2) + base.S * cap) / base.D
+
+
+def centered_sensitivity_rows(replay, cap, input_radius=0):
+    """Assume C holds on all six heads; this API never establishes that fact."""
+    generated = base._trusted_replay(replay)
+    base.prior.require(type(input_radius) in (int, F) and input_radius >= 0,
+                       "expected exact nonnegative input radius")
+    # Propagate once on retained W and eight times on the SSA110 window.
+    # No sqrt(8) for a sup input; relinearization/rotation still use L2.
+    return _rows(generated, input_radius, True, 0, _centered_alignment_sup(cap))
+
+
+@lru_cache(maxsize=1)
+def _directed_plan(size):
+    # The reused plan budgets initial complex error of two Q50 units
+    # and exact partial sums up to width (we need only width/2).
+    # Half-angle intervals enclose each twiddle, and ambiguous Q50 floors
+    # raise. If previous complex error is E<1 in real units, the next
+    # costs <=2E + 2*(width+1) +2 in Q50 units: exact twiddle has norm 1,
+    # complex twiddle quantization <2/S, and two coordinate floors cost <2/S.
+    return directed.transform_plan(size, tower_count=2)
+
+
+def _centered_remainder_bounds(limb, q29, h, size):
+    base.prior.require(type(q29) is int and 2 < q29 < _PRIME_LIMIT and q29 % 2 == 1
+                       and type(h) is int and 0 < h < _PRIME_LIMIT and len(limb) == size,
+                       "invalid q29 alignment metadata or limb extent")
+    base.prior.require(all(type(word) is int and 0 <= word < q29 for word in limb),
+                       "noncanonical q29 coefficient residue")
+    # Input is the coefficient-domain q29 limb of SSA101 component one
+    # before h. Removing q30 does not change this remaining residue.
+    scale = directed.S
+    fixed = []
+    for word in limb:
+        residue = h * word % q29
+        centered = residue if 2 * residue < q29 else residue - q29
+        fixed.append(centered * scale // q29)
+    order, stages, error = _directed_plan(size)
+    real, imag = directed.transform(fixed, order, stages)
+    square = max(r * r + i * i for r, i in zip(real, imag, strict=True))
+    # Euclidean complex error is bounded by the plan's recurrence.
+    # isqrt/ceil_sqrt in magnitude_bounds round the norm outward.
+    lower, upper = directed.magnitude_bounds(square, error)
+    return F(lower, scale), F(upper, scale)
+
+
+@dataclass(frozen=True)
+class SyntheticRemainder:
+    phase: base.Phase
+    head: int
+    ssa: int
+    component: int
+    source_towers: int
+    target_towers: int
+    q29: int
+    h: int
+    # Specified nonzero coefficient words, all other coefficients zero.
+    terms: tuple[tuple[int, int], ...]
+
+
+def _synthetic_remainders(replay):
+    return tuple(SyntheticRemainder(head.phase, head.index, 101, 1, 30, 28, _SYNTHETIC_Q29, _SYNTHETIC_H,
+                                    ((head.phase.prefix, 23 + head.index), (17 + head.index, 901)))
+                 for head in replay.heads)
+
+
+def _check_synthetic_remainders(replay, samples, cap, *, size=base.N):
+    generated = base._trusted_replay(replay)
+    _centered_alignment_sup(cap)
+    # Regenerate synthetic identities and coefficient words: no arbitrary
+    # records, caller status, selective heads or adaptive sample selection.
+    expected = _synthetic_remainders(generated)
+    base.prior.require(type(samples) is tuple and samples == expected, "synthetic remainder binding differs")
+    bounds = []
+    for sample in expected:
+        limb = [0] * size
+        for index, word in sample.terms:
+            base.prior.require(index < size, "synthetic coefficient extent differs")
+            limb[index] = word
+        lower, upper = _centered_remainder_bounds(limb, sample.q29, sample.h, size)
+        verdict = directed.classify(lower, upper, cap)
+        base.prior.require(verdict == "fit", f"synthetic directed q29 cap: {verdict}")
+        bounds.append(upper)
+    return tuple(bounds)
 
 
 def main():
@@ -255,10 +359,22 @@ def main():
     cap = base.prior.floor_cap(lambda radius: max(_rows(replay, radius, True, 0)), base.UNIT,
                                10**9, target=target)
     print("Common V/SSA101/SSA102 cap with exact SSA101 rounding (floor in 1e-12):", cap)
+    synth_upper = _check_synthetic_remainders(sample, _synthetic_remainders(replay), 500)
+    print("Synthetic only: max six-head directed q29 root upper (ceil in 1e-12):",
+          base._ceil_units(max(synth_upper)))
+    for cap in (2148, 2149):
+        rows = centered_sensitivity_rows(sample, cap)
+        print(f"Centered remainder sensitivity, C={cap}, exact cuts (ceil in 1e-12):",
+              list(map(base._ceil_units, rows)))
+    cap = base.prior.floor_cap(lambda radius: max(centered_sensitivity_rows(sample, 500, radius)),
+                               base.UNIT, 10**9, target=target)
+    print("Centered remainder sensitivity, C=500 common cut sup (floor in 1e-12):", cap)
     for reason in base.MISSING_EXECUTION_EVIDENCE:
         print(f"- {reason}")
     print("- Q28-specific digit layout, prime/scale/rounded alignment predicates, physical fork and scratch fit")
     print("- all-root V/SSA101/SSA102 radii and a tighter execution-bound SSA101 alignment rounding radius")
+    print("- bind actual component-one q29 coefficient words, h and centered reduction to the "
+          "same SSA101 ciphertext, phase/head, ordered basis, scale state and key epoch")
 
 
 if __name__ == "__main__":
