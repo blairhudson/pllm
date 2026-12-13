@@ -243,3 +243,17 @@ its CKKS specialization reads the first element before the fixture has
 attached the public basis. Anchored reap, group absence and monitor join
 were acknowledged; scratch was empty and source, binary, map and generated
 input pins matched after retirement. No retry was made.
+
+After attaching the basis before `SetLevel`, the freshly linked parser at
+frozen `57eb43013f9b799827db4e71ff7f4e69c2f88e7a` built with GNU++17 and
+no warnings. Its single no-key run exited zero with exactly
+`PASS check_q54_generated_parser`, LF, then EOF. The run passed the generated
+input and public context gates above, including both rounded `h` values and
+the swapped-limb and one-unit rounding refusals. Build/run sampled aggregate
+peak RSS was 486,768,640 / 813,694,976 B, minimum available memory was
+14,272,151,552 / 13,989,838,848 B, pressure stayed normal, and neither swap
+counter grew. Anchored reap, group absence, monitor join and terminal
+acceptance passed. Detached source, executable, link map, input digests,
+input modes/sizes and empty private scratch were verified after retirement.
+This qualifies the generated public-parameter fixture; live key-switch
+error remains unverified.
