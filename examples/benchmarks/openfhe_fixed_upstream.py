@@ -40,6 +40,7 @@ from examples.benchmarks.openfhe_ckks_continuation import (
     TRAINED_LIVE_SCRATCH_FLOOR,
     _encode_report,
     key_spool_quote,
+    supervise_ckks_control,
 )
 from examples.benchmarks.openfhe_fixed_tail import (
     CONTINUATION_RMS_RECORDS,
@@ -71,6 +72,8 @@ from examples.benchmarks.openfhe_post_rms_single_distractor import _add, _mul, _
 from examples.benchmarks.openfhe_refresh_roles import (
     BLOCK_SCORE_TOWERS,
     BLOCK_VALUE_TOWERS,
+    _check_generated_q54_disk,
+    _generated_q54_scratch,
     _run_generated_q54_roles,
     refresh_memory_quote,
 )
@@ -829,37 +832,61 @@ def _read_generated_q54_fixture(path):
 
 def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *, timeout):
     """Produce one accepted report; caller supplies the separately staged pinned artifacts."""
-    if sys.platform != "darwin" or timeout <= 0:
+    if sys.platform != "darwin" or type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
         raise ValueError("generated Q54 benchmark requires Darwin and a positive timeout")
     started = monotonic()
-    fixture = _read_generated_q54_fixture(fixture_path)
-    staged, binding, skip = _generated_composition_operands()
-    # Price the existing checked candidate without splitting it into more
-    # buffers. Neither the candidate nor oracle-building operands enter the roles.
-    quote = _sealed_continuation_quote(_checked_generated_candidate(staged, binding, skip))
-    reference = _generated_q54_reference(staged, binding)
-    del staged, binding, skip
-    # Existing plan disk charge covers the supplied provider plan. Add the
-    # separately staged fixture even when it lives on a different device.
-    for key in ("disk_bytes", "conservative_disk_bytes"):
-        quote[key] += len(fixture)
-    if quote["conservative_disk_bytes"] > quote["minimum_scratch_disk_bytes"]:
-        raise ValueError("generated Q54 benchmark artifacts exceed the quoted disk floor")
     deadline = started + timeout
-    role_start = monotonic()
+    # Pinned memory components of the existing sealed 4/1/1 quote. No
+    # operands are needed for launch admission; reprice below before roles.
+    admitted_memory = refresh_memory_quote(5_624_561_664, 690_335_696)
+    admitted_memory["launch_available_bytes"] = CONTINUATION_LAUNCH_FLOOR
+    scratch_floor = TRAINED_LIVE_SCRATCH_FLOOR
 
-    def assess(slots):
-        report = _generated_q54_report(slots, reference)
+    def measure(resources):
+        work_deadline = resources.child_work_deadline(deadline)
+
+        def check_work():
+            resources.remaining(work_deadline)
+            resources.check(deadline=work_deadline)
+
+        with _generated_q54_scratch(scratch_path, resources) as scratch_fd:
+            _check_generated_q54_disk(scratch_fd, scratch_floor)
+            check_work()
+            fixture = _read_generated_q54_fixture(fixture_path)
+            check_work()
+            staged, binding, skip = _generated_composition_operands()
+            check_work()
+            # Price the existing checked candidate without splitting it into
+            # more buffers. Prep is cooperative between CPU-bound calls.
+            quote = _sealed_continuation_quote(_checked_generated_candidate(staged, binding, skip))
+            check_work()
+            if quote["memory"] != admitted_memory or quote["minimum_scratch_disk_bytes"] != scratch_floor:
+                raise ValueError("materialized generated Q54 quote differs from pre-preparation admission")
+            # Charge the separately staged fixture even on a different device.
+            for key in ("disk_bytes", "conservative_disk_bytes"):
+                quote[key] += len(fixture)
+            if quote["conservative_disk_bytes"] > scratch_floor:
+                raise ValueError("generated Q54 benchmark artifacts exceed the quoted disk floor")
+            reference = _generated_q54_reference(staged, binding)
+            del staged, binding, skip
+            check_work()
+            _check_generated_q54_disk(scratch_fd, scratch_floor)
+            # One phase at a time: error/padding arrays, masks, norms and report.
+            assessment_bytes = sum(phase.nbytes for phase in reference) + 3 * (2 * _SLOT_BYTES)
+            role_start = monotonic()
+            slots = _run_generated_q54_roles(
+                probe, fixture, plan_path, scratch_fd, quote=quote, resources=resources,
+                deadline=work_deadline, assessment_bytes=assessment_bytes,
+            )
+            check_work()
+            report = _generated_q54_report(slots, reference)
+            _read_generated_q54_fixture(fixture_path)
+            _check_generated_q54_disk(scratch_fd, scratch_floor)
+        check_work()
         return dict(report, preparation_seconds=role_start - started,
                     elapsed_seconds=monotonic() - role_start, admission_estimate=quote)
 
-    # One phase at a time: error and padding arrays, plus a bounded allowance
-    # for finite masks, row norms, metrics and the small staged JSON report.
-    assessment_bytes = sum(phase.nbytes for phase in reference) + 3 * (2 * _SLOT_BYTES)
-    return _run_generated_q54_roles(
-        probe, fixture, plan_path, scratch_path, quote=quote, deadline=deadline,
-        assess=assess, stage_report=_encode_report, assessment_bytes=assessment_bytes,
-    )
+    return supervise_ckks_control(measure, admitted_memory, deadline=deadline, stage_report=_encode_report)
 
 
 def main():

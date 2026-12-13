@@ -263,6 +263,7 @@ def _check_q54_plan_fd(fd, pin, resources, deadline):
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_size != size:
         raise ValueError("generated Q54 provider plan size or type differs")
+    os.lseek(fd, 0, os.SEEK_SET)
     blake, sha = blake2b(digest_size=32), sha256()
     left = size
     while left:
@@ -342,36 +343,48 @@ def _q54_duplex(fixture, source, sink, close_source, close_sink, children, resou
     return result
 
 
-def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_path, plan_pin, scratch_floor, resources, deadline):
-    # Each child-facing endpoint has its own once-only close stack. The parent
-    # drops duplicates immediately after the inheriting launch returns.
+def _close_q54_fd(fd, resources):
+    try:
+        os.close(fd)
+    except BaseException:
+        # No second close: the numeric fd may already be reusable.
+        resources.custody_incomplete = resources._scopefull.incomplete = True
+        raise
+
+
+@contextmanager
+def _generated_q54_scratch(path, resources):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_DIRECTORY)
+    try:
+        yield fd
+    finally:
+        _close_q54_fd(fd, resources)
+
+
+def _check_generated_q54_disk(scratch_fd, floor):
+    space = os.fstatvfs(scratch_fd)
+    if space.f_frsize * space.f_bavail < floor:
+        raise ValueError("insufficient temporary disk space for generated Q54 custody")
+
+
+def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin, scratch_floor, resources, deadline):
+    # Close child-facing pipe ends immediately after inheritance. Retain the
+    # plan for the post-run pin check; the caller retains the scratch anchor.
     with ExitStack() as owner:
         def pipe():
             read, write = os.pipe()
             return bind(read), bind(write)
 
-        def close_owned(fd):
-            try:
-                os.close(fd)
-            except BaseException:
-                # No second close: the numeric fd may already be reusable.
-                resources.custody_incomplete = resources._scopefull.incomplete = True
-                raise
-
         def bind(fd):
             lease = owner.enter_context(ExitStack())
-            lease.callback(close_owned, fd)
+            lease.callback(_close_q54_fd, fd, resources)
             return fd, lease.close
 
         resources.check(deadline=deadline)
         resources.remaining(deadline)
         open_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        plan, close_plan = bind(os.open(plan_path, open_flags))
-        scratch, close_scratch = bind(os.open(scratch_path, open_flags | os.O_DIRECTORY))
+        plan, _ = bind(os.open(plan_path, open_flags))
         _check_q54_plan_fd(plan, plan_pin, resources, deadline)
-        space = os.fstatvfs(scratch)
-        if space.f_frsize * space.f_bavail < scratch_floor:
-            raise ValueError("insufficient temporary disk space for generated Q54 custody")
         (request_read, close_request_read), (request_write, close_request_write) = pipe()
         (reply_read, close_reply_read), (reply_write, close_reply_write) = pipe()
         (fixture_read, close_fixture_read), (fixture_write, close_fixture_write) = pipe()
@@ -381,27 +394,29 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_path, plan_p
         (client_argv, client_fds), (eval_argv, eval_fds) = _generated_q54_role_args(
             probe, mode=_GENERATED_Q54_MODE, evaluator_threads=1, resources=resources, deadline=deadline,
             request_read=request_read, request_write=request_write, reply_read=reply_read, reply_write=reply_write,
-            plan_fd=plan, scratch_fd=scratch,
+            plan_fd=plan, scratch_fd=scratch_fd,
         )
+        _check_generated_q54_disk(scratch_fd, scratch_floor)
         evaluator = resources.launch(subprocess.Popen, eval_argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, pass_fds=eval_fds, exact_exit_deadline=deadline)
-        for close in (close_plan, close_scratch, close_request_read, close_reply_write):
+        for close in (close_request_read, close_reply_write):
             close()
         resources.remaining(deadline)
         client = resources.launch(subprocess.Popen, client_argv, stdin=fixture_read, stdout=result_write,
                                   stderr=subprocess.DEVNULL, pass_fds=client_fds, exact_exit_deadline=deadline)
         for close in (close_request_write, close_reply_read, close_fixture_read, close_result_write):
             close()
-        return _q54_duplex(fixture, fixture_write, result_read, close_fixture_write, close_result_read,
-                           (evaluator, client), resources, deadline)
+        staged = _q54_duplex(fixture, fixture_write, result_read, close_fixture_write, close_result_read,
+                             (evaluator, client), resources, deadline)
+        _check_q54_plan_fd(plan, plan_pin, resources, deadline)
+        return staged
 
 
-def _run_generated_q54_roles(probe, fixture, plan_path, scratch_path, *, quote, deadline,
-                             assess=None, stage_report=None, assessment_bytes=0):
-    """Keep slots or the assessed benchmark report private through supervisor handoff."""
+def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, resources, deadline,
+                             assessment_bytes):
+    """Return private slots to the caller that owns this scope and work deadline."""
     import numpy as np
 
-    from examples.benchmarks.openfhe_ckks_continuation import supervise_ckks_control
     from examples.benchmarks.openfhe_fixed_upstream import _CLIENT_PIN, _PROVIDER_PIN, _require_generated_payload
 
     if sys.platform != "darwin" or type(deadline) not in (int, float) or not 0 < deadline < float("inf"):
@@ -421,24 +436,11 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_path, *, quote, 
     if transport > common["pipe_buffers"] or slots + assessment_bytes > common["client_slot_workspace"]:
         raise ValueError("generated Q54 role buffers exceed the quoted allowances")
 
-    def measure(resources):
-        work_deadline = resources.child_work_deadline(deadline)
-        staged = _measure_generated_q54_roles(
-            probe, fixture, plan_path, scratch_path, _PROVIDER_PIN, quote["minimum_scratch_disk_bytes"],
-            resources, work_deadline,
-        )
-        if assess is None:
-            return {"private_slots": staged}
-        resources.check(deadline=work_deadline)
-        report = assess(np.frombuffer(memoryview(staged).toreadonly()[:_Q54_RESULT_BYTES], dtype="<f8"))
-        resources.check(deadline=work_deadline)
-        return report
-
-    if assess is not None:
-        return supervise_ckks_control(measure, quote["memory"], deadline=deadline, stage_report=stage_report)
-    staged = supervise_ckks_control(measure, quote["memory"], deadline=deadline,
-                                    stage_report=lambda report: report["private_slots"])
-    return np.frombuffer(bytes(memoryview(staged)[:_Q54_RESULT_BYTES]), dtype="<f8")
+    staged = _measure_generated_q54_roles(
+        probe, fixture, plan_path, scratch_fd, _PROVIDER_PIN, quote["minimum_scratch_disk_bytes"],
+        resources, deadline,
+    )
+    return np.frombuffer(memoryview(staged).toreadonly()[:_Q54_RESULT_BYTES], dtype="<f8")
 
 
 def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed_plan=None, resident_kv=False,
