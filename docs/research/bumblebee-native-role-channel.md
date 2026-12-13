@@ -198,14 +198,19 @@ keeps an inheritable sentinel open through both spawns and omits it from
 both action lists. Each child must read its exact marker followed by EOF
 before the deadline; success requires both exact PIDs reaped with status 0.
 
-Source only; this canary has not been run. For a later authorized native run:
+At clean `1bbeccc4200f5d2598e52ee74d3ea66a35576296`, one local arm64 macOS
+run built in 28.63 s and exited 0. The canary printed
+`BumbleBee descriptor canary: both role censuses, markers, EOFs and exits verified`.
+The post-exit process check found no native processes, including the canary
+and its children. Swap used stayed at 2,003.81 MiB and `Swapouts` stayed at
+92,303,285. Exact command:
 
 ```sh
 T="$HOME/.rustup/toolchains/1.85.1-aarch64-apple-darwin/bin"
 mkdir -p target
 build_dir=$(mktemp -d "$PWD/target/bumblebee-fd.XXXXXX")
-PATH="$T:$PATH" RUSTC="$T/rustc" CARGO_TARGET_DIR="$build_dir" \
-  "$T/cargo" test --offline --locked -j 1 -p pllm-garble \
+PATH="$T:$PATH" RUSTC="$T/rustc" RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build_dir" \
+  /usr/bin/timeout -k 10 600 "$T/cargo" test --offline --locked -j 1 -p pllm-garble \
   --test bumblebee_descriptor_canary
 ```
 
