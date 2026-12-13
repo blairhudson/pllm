@@ -1260,3 +1260,38 @@ at the preflight and postflight checks, and the frozen source, install
 and executable pins held. Reports: `target/q54-odd-root.7wOQDeQt/`.
 Aggregate RSS sampling did not isolate checker-specific scratch or
 establish its allocation peak. Live evaluator linkage remains unverified.
+
+### Linked no-key SSA15 split-rotation parity
+
+At frozen `315480b0dcf36b71a7492e09e6147b0d9abce51f`, the single arm64
+link above used serial unreduced native64 static OpenFHE 1.6.1
+(`b59e1f291965f14fbee5172cd83a20f5b856204f`). The executable used only
+libc++ and libSystem dynamically; SHA-256:
+`b986f9ecbacf748ad2118a2983b0bbb3a041eba1029cefa8a3aeabe11a5e2fce`.
+
+```sh
+/usr/bin/timeout -k 10 600 "$run/q54-parser" check_generated_q54_ssa15_rotation "$PWD/target/q54-parity.tbyPbP9N/inputs/provider.plan"
+```
+
+Both commands exited zero with empty stderr. The sole parser invocation
+emitted exactly `PASS check_generated_q54_ssa15_rotation` followed by
+LF and EOF. Both `+512` steps at Q42 and counterfactual Q43 matched
+the stock oracle on all 44,564,480 compared words and metadata.
+Ownership and refusal controls passed; key registries stayed empty
+with public synthetic inputs and no actual key generation, encrypted
+execution or model input. The mode-`0400`, 107,584,483 B plan retained
+SHA-256 `836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd`.
+
+| Local supervised operation | Elapsed (s) | Peak sampled aggregate RSS (B) | Minimum sampled availability (B) | Free scratch disk at entry (B) |
+| --- | ---: | ---: | ---: | ---: |
+| Link | 5.925 | 610,615,296 | 14,186,201,088 | 20,765,229,056 |
+| SSA15 split-rotation parity | 6.982 | 1,838,284,800 | 13,318,078,464 | 20,759,396,352 |
+
+Both passed the 9,219,061,234 B launch floor, 1 GiB ongoing floor,
+8 GiB sampled RSS cap and 3 GiB disk floor at 100 ms sampling.
+Pressure stayed normal and swap-use and Mach swapout growth were zero.
+Both process groups retired, both monitors joined cleanly, scratch was
+empty, and source, install, plan and binary pins held. Reports:
+`target/q54-ssa15.6NjQkmUm/`. Sampled aggregate RSS includes the stock
+oracle; internal allocation lifetimes and fit within 416 MiB of rotation
+scratch remain unmeasured.
