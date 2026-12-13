@@ -409,12 +409,14 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_path, *, quote, 
         raise ValueError("generated Q54 requires an immutable client fixture")
     _require_generated_payload(fixture, _CLIENT_PIN, "client fixture")
     # Four Darwin pipe queues at a conservative 512 KiB each (XNU's
-    # BIG_PIPE_SIZE is 64 KiB), plus 64 KiB for native stream/codec buffers.
+    # BIG_PIPE_SIZE is 64 KiB), plus 64 KiB for native stream/codec buffers
+    # and 8 KiB for the bounded client stdout stream.
     # Plan hashing uses one 64 KiB chunk in the existing parent plan charge.
-    # Slots include the private overflow byte and the immutable handoff copy.
+    # Slots include native staging, the parent's private overflow byte,
+    # the immutable handoff copy and one native 32 KiB operand/slot vector.
     common = quote["common_bytes"]
-    transport = 4 * (512 << 10) + _Q54_IO_CHUNK
-    slots = 2 * _Q54_RESULT_BYTES + 1 + (32 << 10)
+    transport = 4 * (512 << 10) + _Q54_IO_CHUNK + (8 << 10)
+    slots = 3 * _Q54_RESULT_BYTES + 1 + (32 << 10)
     if transport > common["pipe_buffers"] or slots > common["client_slot_workspace"]:
         raise ValueError("generated Q54 role buffers exceed the quoted allowances")
 

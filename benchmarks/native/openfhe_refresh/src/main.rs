@@ -116,6 +116,17 @@ unsafe extern "C" {
     fn pllm_openfhe_composed_gain_evaluator(plan_fd: i32, scratch_fd: i32, arm: u8) -> i32;
 }
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn pllm_openfhe_probe_generated_q54_client(send: i32, receive: i32) -> i32;
+    fn pllm_openfhe_probe_generated_q54_evaluator(
+        plan: i32,
+        scratch: i32,
+        receive: i32,
+        send: i32,
+    ) -> i32;
+}
+
 fn check_ingress() -> Result<(), &'static str> {
     let slots = [0.125, -0.25, 0.375, -0.5, 0.625, -0.75, 0.875, -1.0];
     let mut decoded = [f64::NAN; SLOTS];
@@ -533,7 +544,8 @@ fn generated_fd(arg: &std::ffi::OsString) -> Result<i32, &'static str> {
         .ok_or("invalid generated role descriptor")
 }
 
-#[allow(dead_code)] // Validation only; neither role dispatches this profile yet.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Eq, PartialEq)]
 enum GeneratedQ54Role {
     Client {
         send: i32,
@@ -547,7 +559,7 @@ enum GeneratedQ54Role {
     },
 }
 
-#[allow(dead_code)]
+#[cfg(any(target_os = "macos", test))]
 fn parse_generated_q54_role(args: &[std::ffi::OsString]) -> Result<GeneratedQ54Role, &'static str> {
     fn descriptors<const N: usize>(
         args: [&std::ffi::OsString; N],
@@ -587,6 +599,88 @@ fn parse_generated_q54_role(args: &[std::ffi::OsString]) -> Result<GeneratedQ54R
             })
         }
         _ => Err("generated Q54 requires isolated packed roles and one evaluator thread"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_generated_q54_role(args: &[std::ffi::OsString]) -> Result<(), &'static str> {
+    // C++ adopts the distinct raw inherited descriptors; Rust never wraps,
+    // duplicates or closes them. Borrowed stdio stays open until process exit.
+    let status = match parse_generated_q54_role(args)? {
+        GeneratedQ54Role::Client { send, receive } => unsafe {
+            pllm_openfhe_probe_generated_q54_client(send, receive)
+        },
+        GeneratedQ54Role::Evaluator {
+            plan, scratch, receive, send,
+        } => unsafe { pllm_openfhe_probe_generated_q54_evaluator(plan, scratch, receive, send) },
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err("OpenFHE generated Q54 role failed")
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_generated_q54_role(_: &[std::ffi::OsString]) -> Result<(), &'static str> {
+    Err("OpenFHE generated Q54 roles require Darwin")
+}
+
+#[cfg(test)]
+mod generated_q54_role_tests {
+    use super::*;
+
+    #[test]
+    fn only_exact_role_shapes_are_accepted() {
+        let client = [
+            "refresh-client-v1",
+            "4",
+            "5",
+            "--packed-inputs",
+            "--generated-q54-v1",
+        ];
+        let evaluator = [
+            "refresh-evaluator-v1",
+            "7",
+            "8",
+            "3",
+            "6",
+            "--packed-inputs",
+            "--generated-q54-v1",
+            "--evaluator-threads=1",
+        ];
+        let parse = |args: &[&str]| {
+            let args: Vec<_> = args.iter().copied().map(std::ffi::OsString::from).collect();
+            parse_generated_q54_role(&args)
+        };
+        assert_eq!(
+            parse(&client),
+            Ok(GeneratedQ54Role::Client { send: 4, receive: 5 })
+        );
+        assert_eq!(
+            parse(&evaluator),
+            Ok(GeneratedQ54Role::Evaluator {
+                plan: 7,
+                scratch: 8,
+                receive: 3,
+                send: 6,
+            })
+        );
+        for (position, replacement) in [
+            (2, "4"),
+            (1, "2"),
+            (3, "--generated-q54-v1"),
+            (3, "--reduced"),
+        ] {
+            let mut invalid = client;
+            invalid[position] = replacement;
+            assert!(parse(&invalid).is_err());
+        }
+        let mut wrong_threads = evaluator;
+        wrong_threads[7] = "--evaluator-threads=4";
+        assert!(parse(&wrong_threads).is_err());
+        assert!(parse(&evaluator[..7]).is_err());
+        assert!(parse(&[&client[..], &["--continuation-43"]].concat()).is_err());
     }
 }
 
@@ -752,6 +846,9 @@ fn run_generated_rms(
 
 fn main() -> ExitCode {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
+    if args.iter().any(|arg| arg == "--generated-q54-v1") {
+        return finish(run_generated_q54_role(&args));
+    }
     if args
         .first()
         .is_some_and(|mode| mode == "refresh-client-v1" || mode == "refresh-evaluator-v1")

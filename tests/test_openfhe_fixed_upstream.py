@@ -321,7 +321,7 @@ def test_q54_reply_selector_build_guard():
         assert sha256((native / name).read_bytes()).hexdigest() == digest
 
 
-def test_q54_dormant_endpoint_order_and_transport():
+def test_q54_private_endpoint_order_and_transport():
     native = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
     provider = (native / "provider_probe.cpp").read_text()
     client = provider.split("[[maybe_unused]] StagedQ54Result generated_q54_client(", 1)[1].split(
@@ -333,21 +333,38 @@ def test_q54_dormant_endpoint_order_and_transport():
     for endpoint, milestones in (
         (client, ("read_generated_q54_client_fixture", "q54_epoch.read_admission", "KeyGen()",
                   "keys.publicKey.reset()", "q54_epoch.bind_client", "write_refresh_keys",
-                  "write_generated_q54_request", "request.finish()", "stage_generated_q54_reply",
+                  "write_generated_q54_request", "request.finish()", "send_fd.close_checked", "stage_generated_q54_reply",
                   "receive_fd.close_checked", "context->Decrypt", "return staged")),
-        (evaluator, ("GeneratedQ54Prefix evaluator", "select_generated_scratch", "PipeInputBuffer",
+        (evaluator, ("PipeInputBuffer plan_buffer", "GeneratedQ54Prefix evaluator", "plan.eof()",
+                     "plan_fd.close_checked", "select_generated_scratch", "scratch.close_checked",
+                     "PipeInputBuffer request_buffer",
                      "bind_evaluator_session(q54_admission_binding(), request,",
                      "ContinuationKeys keys(request,", "evaluator.evaluate(keys, request,",
-                     "require_no_evaluation_keys", "receive_fd.close_checked", "reply.finish()")),
+                     "receive_fd.close_checked", "require_no_evaluation_keys", "reply.finish()",
+                     "send_fd.close_checked")),
     ):
         positions = [endpoint.index(milestone) for milestone in milestones]
         assert positions == sorted(positions)
-        assert endpoint.count("PipeInputBuffer") == 1
-        assert "std::cout" not in endpoint
+        assert "std::cout" not in endpoint and "/dev/fd/" not in endpoint
+    retire = provider.split("spool.finish(request, wire, [&] {", 1)[1].split("});", 1)[0]
+    assert retire.index("keys.finish()") < retire.index("close_request()")
     rust = (native / "src/main.rs").read_text()
-    for endpoint in ("generated_q54_client(", "generated_q54_evaluator("):
-        assert provider.count(endpoint) == 1
-        assert endpoint not in rust
+    for role, checks in (
+        ("client", ("OwnedProbeFd", "require_generated_q54_pipes", "require_generated_q54_null",
+                    "fixture_buffer(STDIN_FILENO)", "result(STDOUT_FILENO)",
+                    "generated_q54_client(fixture", "write_generated_q54_slots", "result.finish()", "return 0")),
+        ("evaluator", ("OwnedProbeFd", "require_generated_q54_plan_fd", "S_IFDIR",
+                       "require_generated_q54_pipes", "require_generated_q54_null",
+                       "generated_q54_evaluator(plan_fd", "return 0")),
+    ):
+        symbol = f"pllm_openfhe_probe_generated_q54_{role}"
+        boundary = provider.split(f'extern "C" int {symbol}(', 1)[1].split("\n}\n", 1)[0]
+        milestones = ("noexcept", "try {", "require_generated_q54_owned_fds", *checks,
+                      "catch (...)", "return 1")
+        positions = [boundary.index(milestone) for milestone in milestones]
+        assert positions == sorted(positions)
+        assert rust.count(f"{symbol}(") == 2
+        assert symbol not in (native / "eval_key_ingress.h").read_text()
 
 
 @pytest.fixture
@@ -421,11 +438,13 @@ def test_q54_fake_roles_require_darwin_and_propagate_expired_scope(q54_role_argu
     assert refused.value is expired and checks == [42]
 
 
-def test_q54_rust_argument_validation_is_strict_and_unwired():
+def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     root = Path(__file__).resolve().parents[1]
     rust = (root / "benchmarks/native/openfhe_refresh/src/main.rs").read_text()
-    parser = rust.split("fn parse_generated_q54_role(", 1)[1].split("fn run_composed_gain(", 1)[0]
-    assert rust.count("parse_generated_q54_role(") == 1
+    parser = rust.split("fn parse_generated_q54_role(", 1)[1].split("fn run_generated_q54_role(", 1)[0]
+    main = rust.split("fn main()", 1)[1]
+    assert main.index('arg == "--generated-q54-v1"') < main.index("args.pop()")
+    assert main.index("return finish(run_generated_q54_role(&args))") < main.index("args.pop()")
     assert "[role, send, receive, packed, profile]" in parser
     assert "[role, plan, scratch, receive, send, packed, profile, threads]" in parser
     for guard in ('role == "refresh-client-v1"', 'role == "refresh-evaluator-v1"',
@@ -457,10 +476,12 @@ def test_q54_rust_argument_validation_is_strict_and_unwired():
     ("overflow", "byte limit"),
     ("nonfinite", "nonfinite"),
     ("peer_exit", "role exit"),
+    ("late_client_exit", "role exit"),
     ("early_zero", "before fixture EOF"),
     ("wait_mismatch", "exit changed"),
     ("terminal", "terminal veto"),
-    ("unpriced", "quoted allowances"),
+    ("unpriced_slots", "quoted allowances"),
+    ("unpriced_transport", "quoted allowances"),
 ])
 def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
     from examples.benchmarks import openfhe_ckks_continuation as ckks
@@ -575,7 +596,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
         if fault == "wait_mismatch":
             raise RuntimeError("exit changed")
         waits.append(process.role)
-        return 0
+        return 1 if fault == "late_client_exit" and process.role == "client" else 0
 
     def launch(factory, argv, *, stdin, stdout, stderr, pass_fds, exact_exit_deadline):
         remaining(exact_exit_deadline)
@@ -648,8 +669,8 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
         return real_frombuffer(*args, **kwargs)
 
     monkeypatch.setattr(np, "frombuffer", publish)
-    quote = {"common_bytes": {"pipe_buffers": 3 << 20,
-                             "client_slot_workspace": 0 if fault == "unpriced" else 1 << 20},
+    quote = {"common_bytes": {"pipe_buffers": 2_170_880 - int(fault == "unpriced_transport"),
+                             "client_slot_workspace": 622_593 - int(fault == "unpriced_slots")},
              "minimum_scratch_disk_bytes": 4096, "memory": {}}
 
     def run_roles():
@@ -667,7 +688,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
         with pytest.raises((ValueError, OSError, RuntimeError), match=refusal):
             run_roles()
         assert "publish" not in events
-        assert events.count("fail") == (fault != "unpriced")
+        assert events.count("fail") == (not fault.startswith("unpriced"))
         assert ("retire" in events) == (fault == "terminal")
     assert not live
 

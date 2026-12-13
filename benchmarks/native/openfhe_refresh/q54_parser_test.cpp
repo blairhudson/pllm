@@ -416,9 +416,11 @@ void check_generated_q54_endpoint_boundaries(const CryptoContext<DCRTPoly>& cont
     int fds[2];
     require(pipe(fds) == 0, "could not open no-key Q54 endpoint pipe");
     OwnedProbeFd input(fds[0]), output(fds[1]);
-    GeneratedQ54Output send(output);
+    GeneratedQ54Output send(output.get());
     send.stream().put('x');
     send.finish();
+    require(fcntl(output.get(), F_GETFD) >= 0, "Q54 stream closed borrowed descriptor");
+    output.close_checked("could not close no-key Q54 writer");
     PipeInputBuffer buffer(input.get());
     std::istream request(&buffer);
     require(request.get() == 'x', "Q54 endpoint close did not flush");
@@ -427,12 +429,66 @@ void check_generated_q54_endpoint_boundaries(const CryptoContext<DCRTPoly>& cont
 
     require(pipe(fds) == 0, "could not open no-key Q54 abort pipe");
     std::istringstream short_fixture;
-    expect_refusal(context, "generated Q54 client fixture pin differs",
-                   [&] { generated_q54_client(short_fixture, fds[1], fds[0]); });
+    expect_refusal(context, "generated Q54 client fixture pin differs", [&] {
+        OwnedProbeFd receive(fds[0]), request_send(fds[1]);
+        generated_q54_client(short_fixture, request_send, receive);
+    });
     require(fcntl(fds[0], F_GETFD) == -1 && errno == EBADF &&
                 fcntl(fds[1], F_GETFD) == -1 && errno == EBADF,
             "generated Q54 fixture refusal left transport descriptors open");
+
+    StagedQ54Result staged(24576, -1.5);
+    std::ostringstream result;
+    write_generated_q54_slots(result, staged);
+    const auto bytes = result.str();
+    require(bytes.size() == 196608, "wrong generated Q54 output length");
+    for (std::size_t offset = 0; offset < bytes.size(); offset += 8) {
+        require(bytes.compare(offset, 8, "\0\0\0\0\0\0\xf8\xbf", 8) == 0, "wrong generated Q54 LE slot");
+    }
+    std::ostringstream rejected;
+    staged.back() = std::numeric_limits<double>::quiet_NaN();
+    expect_refusal(context, "invalid staged generated Q54 slots", [&] { write_generated_q54_slots(rejected, staged); });
+    staged.pop_back();
+    expect_refusal(context, "invalid staged generated Q54 slots", [&] { write_generated_q54_slots(rejected, staged); });
+    require(rejected.str().empty(), "Q54 invalid staging wrote a slot");
 }
+
+#ifdef __APPLE__
+void check_generated_q54_descriptor_boundaries(const CryptoContext<DCRTPoly>& context) {
+    int fds[2], other[2];
+    require(pipe(fds) == 0, "could not open first Q54 descriptor fixture");
+    OwnedProbeFd read_end(fds[0]), write_end(fds[1]);
+    require(pipe(other) == 0, "could not open second Q54 descriptor fixture");
+    OwnedProbeFd other_read(other[0]), other_write(other[1]);
+    const OwnedProbeFd alias(dup(fds[0]));
+    require(alias.get() >= 3, "could not duplicate Q54 fixture descriptor");
+    require_generated_q54_pipes(std::array{fds[0], other[1]}, std::array{O_RDONLY, O_WRONLY});
+    expect_refusal(context, "invalid generated Q54 owned descriptors", [&] {
+        require_generated_q54_owned_fds(std::array{fds[0], fds[0]});
+    });
+    expect_refusal(context, "aliased generated Q54 pipes", [&] {
+        require_generated_q54_pipes(std::array{fds[0], alias.get()}, std::array{O_RDONLY, O_RDONLY});
+    });
+    expect_refusal(context, "aliased generated Q54 pipes", [&] {
+        require_generated_q54_pipes(std::array{fds[0], fds[1]}, std::array{O_RDONLY, O_WRONLY});
+    });
+    expect_refusal(context, "wrong generated Q54 descriptor type or access mode", [&] {
+        require_generated_q54_pipes(std::array{other[0]}, std::array{O_WRONLY});
+    });
+    require(fcntl(other[0], F_SETFL, O_NONBLOCK) == 0, "could not set nonblocking fixture");
+    expect_refusal(context, "wrong generated Q54 descriptor type or access mode", [&] {
+        require_generated_q54_pipes(std::array{other[0]}, std::array{O_RDONLY});
+    });
+    expect_refusal(context, "wrong generated Q54 descriptor type or access mode", [&] {
+        require_generated_q54_plan_fd(other[0]);
+    });
+    other_read.close_checked("could not close Q54 descriptor fixture reader");
+    GeneratedQ54Output broken(other_write.get());
+    broken.stream().put('x');
+    expect_refusal(context, "could not flush generated Q54 output pipe", [&] { broken.finish(); });
+    require(fcntl(other_write.get(), F_GETFD) >= 0, "Q54 flush failure closed borrowed FD");
+}
+#endif
 
 // A preloaded, closed writer makes every malformed/truncated case bounded.
 class AdmissionPipe {
@@ -724,6 +780,9 @@ int main(int argc, char** argv) {
             } else {
                 check_generated_q54_reply_retirement(context);
                 check_generated_q54_endpoint_boundaries(context);
+#ifdef __APPLE__
+                check_generated_q54_descriptor_boundaries(context);
+#endif
             }
             check_no_keys(context);
         }

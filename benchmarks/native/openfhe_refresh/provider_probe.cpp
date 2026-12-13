@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -23,9 +24,12 @@
 #include <utility>
 #include <unistd.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #ifdef __APPLE__
+#include <libproc.h>
 #include <mach/mach.h>
+#include <sys/proc_info.h>
 #endif
 
 namespace {
@@ -2434,7 +2438,7 @@ public:
     // the matching key owner and a bounded private reply transport.
     // The receiving role must stage decoded outputs until all six succeed.
     void evaluate(ContinuationKeys& keys, std::istream& request, std::ostream& wire,
-                  const pllm::openfhe::RecordDigest& session) {
+                  const pllm::openfhe::RecordDigest& session, const std::function<void()>& close_request) {
         require(!spent_, "Q54 evaluator already spent");
         spent_ = true;
         try {
@@ -2447,6 +2451,7 @@ public:
                 tail_retirement_.require_retired();
                 keys.finish();
                 plan_ = {};
+                close_request();
             });
         } catch (...) {
             kv_.abort();
@@ -2518,9 +2523,10 @@ private:
 
 class OwnedProbeFd {
 public:
-    explicit OwnedProbeFd(int fd) : fd_(fd) {}
+    explicit OwnedProbeFd(int fd) noexcept : fd_(fd) {}
     OwnedProbeFd(const OwnedProbeFd&) = delete;
-    ~OwnedProbeFd() {
+    OwnedProbeFd& operator=(const OwnedProbeFd&) = delete;
+    ~OwnedProbeFd() noexcept {
         if (fd_ >= 0) {
             close(fd_);
         }
@@ -2535,24 +2541,71 @@ private:
     int fd_;
 };
 
-class GeneratedQ54Output {
+// Borrow the exact descriptor. The stream never duplicates or closes it;
+// the caller explicitly flushes on success and closes through its owner.
+class GeneratedQ54Output : private std::streambuf {
 public:
-    explicit GeneratedQ54Output(OwnedProbeFd& fd) {
-        wire_.rdbuf()->pubsetbuf(buffer_.data(), buffer_.size());
-        wire_.open("/dev/fd/" + std::to_string(fd.get()), std::ios::binary);
-        require(wire_.is_open(), "could not open generated Q54 output pipe");
-        fd.close_checked("could not close original generated Q54 output descriptor");
+    explicit GeneratedQ54Output(int fd) : fd_(fd), wire_(this) {
+        setp(buffer_.data(), buffer_.data() + buffer_.size());
+#ifdef __APPLE__
+        require(fcntl(fd_, F_SETNOSIGPIPE, 1) == 0, "could not configure generated Q54 output pipe");
+#endif
     }
 
     std::ostream& stream() { return wire_; }
     void finish() {
-        wire_.close();
-        require(!wire_.fail(), "could not close generated Q54 output pipe");
+        require(static_cast<bool>(wire_.flush()), "could not flush generated Q54 output pipe");
     }
 
 private:
+    int sync() override {
+        if (failed_) {
+            return -1;
+        }
+        for (auto* next = pbase(); next != pptr();) {
+            const auto count = ::write(fd_, next, pptr() - next);
+            if (count < 0 && errno == EINTR) {
+                continue;
+            }
+            if (count <= 0) {
+                failed_ = true;
+                return -1;
+            }
+            next += count;
+        }
+        setp(buffer_.data(), buffer_.data() + buffer_.size());
+        return 0;
+    }
+
+    int_type overflow(int_type ch) override {
+        if (sync() < 0) {
+            return traits_type::eof();
+        }
+        if (!traits_type::eq_int_type(ch, traits_type::eof())) {
+            *pptr() = traits_type::to_char_type(ch);
+            pbump(1);
+        }
+        return traits_type::not_eof(ch);
+    }
+
+    std::streamsize xsputn(const char* bytes, std::streamsize size) override {
+        std::streamsize written = 0;
+        while (!failed_ && written < size) {
+            if (pptr() == epptr() && sync() < 0) {
+                break;
+            }
+            const auto count = std::min<std::streamsize>(epptr() - pptr(), size - written);
+            std::memcpy(pptr(), bytes + written, count);
+            pbump(static_cast<int>(count));
+            written += count;
+        }
+        return written;
+    }
+
+    int fd_;
+    bool failed_ = false;
     std::array<char, 8192> buffer_;
-    std::ofstream wire_;
+    std::ostream wire_;
 };
 
 // This internal value stays private until the later supervisor accepts both
@@ -2576,12 +2629,11 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     return staged;
 }
 
-// Endpoints consume distinct transport descriptors on a valid call and
-// borrow the fixture/plan streams. The caller runs each role in its own process.
-[[maybe_unused]] StagedQ54Result generated_q54_client(std::istream& client_fixture, int send, int receive) {
-    require(send >= 0 && receive >= 0 && send != receive, "invalid generated Q54 client descriptors");
-    OwnedProbeFd send_fd(send), receive_fd(receive);
+// The private role boundary owns these descriptors before endpoint work.
+[[maybe_unused]] StagedQ54Result generated_q54_client(
+    std::istream& client_fixture, OwnedProbeFd& send_fd, OwnedProbeFd& receive_fd) {
     auto fixture = read_generated_q54_client_fixture(client_fixture);
+    require(client_fixture.eof() && !client_fixture.bad(), "generated Q54 client fixture did not reach EOF");
     const auto context = prepare_identity_context("generated Q54 client", false);
     pllm::openfhe::PipeInputBuffer reply_buffer(receive_fd.get());
     std::istream reply(&reply_buffer);
@@ -2593,12 +2645,13 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     pllm::openfhe::RecordDigest session;
     pllm::openfhe::ReplyTranscript::Inputs inputs;
     {
-        GeneratedQ54Output request(send_fd);
+        GeneratedQ54Output request(send_fd.get());
         session = q54_epoch.bind_client(request.stream(), reply, admission, tag);
         write_refresh_keys(request.stream(), keys.secretKey,
                            operator_indices(context, refresh_slots, false, 0, UnaryMode::Continuation), true);
         inputs = write_generated_q54_request(request.stream(), std::move(fixture), keys.secretKey);
         request.finish();
+        send_fd.close_checked("could not close generated Q54 request writer");
     }
     auto staged = stage_generated_q54_reply(reply, q54_reply_transcript(context, session, tag), inputs,
         [&] { receive_fd.close_checked("could not close generated Q54 reply descriptor"); },
@@ -2613,29 +2666,97 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     return staged;
 }
 
-[[maybe_unused]] void generated_q54_evaluator(std::istream& plan, int scratch_fd, int receive, int send) {
-    require(receive >= 0 && send >= 0 && scratch_fd >= 0 &&
-                receive != send && receive != scratch_fd && send != scratch_fd,
-            "invalid generated Q54 evaluator descriptors");
-    OwnedProbeFd scratch(scratch_fd), receive_fd(receive), send_fd(send);
+[[maybe_unused]] void generated_q54_evaluator(
+    OwnedProbeFd& plan_fd, OwnedProbeFd& scratch, OwnedProbeFd& receive_fd, OwnedProbeFd& send_fd) {
     const auto context = prepare_identity_context("generated Q54 evaluator", true);
+    pllm::openfhe::PipeInputBuffer plan_buffer(plan_fd.get());
+    std::istream plan(&plan_buffer);
     GeneratedQ54Prefix evaluator(plan, context);
+    require(plan.eof() && !plan.bad(), "generated Q54 provider plan did not reach EOF");
+    plan_fd.close_checked("could not close generated Q54 provider plan descriptor");
     select_generated_scratch(scratch.get(), "insufficient temporary disk space for generated Q54 custody",
                              "could not select pinned generated Q54 scratch directory", false);
+    // Dedicated evaluator process: cwd now pins the same directory.
     scratch.close_checked("could not close generated Q54 scratch descriptor");
     const auto indices = operator_indices(context, refresh_slots, false, 0, UnaryMode::Continuation);
     pllm::openfhe::PipeInputBuffer request_buffer(receive_fd.get());
     std::istream request(&request_buffer);
-    GeneratedQ54Output reply(send_fd);
+    GeneratedQ54Output reply(send_fd.get());
     const auto binding = q54_epoch.bind_evaluator_session(q54_admission_binding(), request, reply.stream());
     {
         ContinuationKeys keys(request, context, indices, 0, binding.tag);
-        evaluator.evaluate(keys, request, reply.stream(), binding.session);
+        evaluator.evaluate(keys, request, reply.stream(), binding.session,
+            [&] { receive_fd.close_checked("could not close generated Q54 request descriptor"); });
     }
     require_no_evaluation_keys();
-    receive_fd.close_checked("could not close generated Q54 request descriptor");
     reply.finish();
+    send_fd.close_checked("could not close generated Q54 reply writer");
 }
+
+[[maybe_unused]] void write_generated_q54_slots(std::ostream& wire, const StagedQ54Result& staged) {
+    static_assert(std::numeric_limits<double>::is_iec559);
+    constexpr auto slots = pllm::openfhe::ReplyTranscript::count * refresh_slots;
+    static_assert(slots == 24576);
+    require(staged.size() == slots &&
+                std::all_of(staged.begin(), staged.end(), [](double slot) { return std::isfinite(slot); }),
+            "invalid staged generated Q54 slots");
+    for (const auto slot : staged) {
+        write_f64(wire, slot);
+    }
+    require(static_cast<bool>(wire), "could not write generated Q54 slots");
+}
+
+#ifdef __APPLE__
+template <std::size_t N>
+void require_generated_q54_owned_fds(const std::array<int, N>& fds) {
+    for (auto it = fds.begin(); it != fds.end(); ++it) {
+        require(*it >= 3 && std::find(fds.begin(), it, *it) == it, "invalid generated Q54 owned descriptors");
+    }
+}
+
+struct stat generated_q54_fd_stat(int fd, mode_t type, int access, bool blocking = false) {
+    struct stat info{};
+    const auto flags = fcntl(fd, F_GETFL);
+    require(flags >= 0 && (flags & O_ACCMODE) == access && (!blocking || !(flags & O_NONBLOCK)) &&
+                fstat(fd, &info) == 0 && (info.st_mode & S_IFMT) == type,
+            "wrong generated Q54 descriptor type or access mode");
+    return info;
+}
+
+// Darwin fstat() identifies the endpoint, not the pair. Use the pipe and
+// peer handles to reject both dup aliases and crossed ends of one pipe.
+template <std::size_t N>
+void require_generated_q54_pipes(const std::array<int, N>& fds, const std::array<int, N>& access) {
+    std::array<pipe_info, N> pipes{};
+    for (std::size_t i = 0; i < N; ++i) {
+        generated_q54_fd_stat(fds[i], S_IFIFO, access[i], true);
+        struct pipe_fdinfo info{};
+        require(proc_pidfdinfo(getpid(), fds[i], PROC_PIDFDPIPEINFO, &info, PROC_PIDFDPIPEINFO_SIZE) ==
+                    static_cast<int>(PROC_PIDFDPIPEINFO_SIZE) &&
+                    info.pipeinfo.pipe_handle != 0, "could not attribute generated Q54 pipe identity");
+        const auto& pipe = info.pipeinfo;
+        for (std::size_t j = 0; j < i; ++j) {
+            require(pipe.pipe_handle != pipes[j].pipe_handle && pipe.pipe_handle != pipes[j].pipe_peerhandle &&
+                        pipe.pipe_peerhandle != pipes[j].pipe_handle, "aliased generated Q54 pipes");
+        }
+        pipes[i] = pipe;
+    }
+}
+
+[[maybe_unused]] void require_generated_q54_null(int fd) {
+    // subprocess.DEVNULL uses one O_RDWR descriptor for every null stream.
+    const auto info = generated_q54_fd_stat(fd, S_IFCHR, O_RDWR);
+    struct stat device{};
+    require(stat("/dev/null", &device) == 0 && S_ISCHR(device.st_mode) && info.st_rdev == device.st_rdev,
+            "generated Q54 unused stream must be /dev/null");
+}
+
+[[maybe_unused]] void require_generated_q54_plan_fd(int fd) {
+    const auto info = generated_q54_fd_stat(fd, S_IFREG, O_RDONLY);
+    require(info.st_size == static_cast<off_t>(q54_generated_plan_bytes) && lseek(fd, 0, SEEK_CUR) == 0,
+            "invalid generated Q54 provider plan length or offset");
+}
+#endif
 
 enum class RmsArm : uint8_t {
     Eval = 0, Identity = 1, Rotate = 2, Double = 3, Forward = 4, Reverse = 5,
@@ -3409,8 +3530,48 @@ void check_residual(const double* inputs, double* decoded) {
 
 }  // namespace
 
-// Rust supplies eight input and eight output slots, in separate buffers.
 #ifndef PLLM_OPENFHE_Q54_PARSER_TEST
+#ifdef __APPLE__
+// Private standalone-bin ABI. After numeric validation, adopt every owned
+// descriptor before any fallible work; stdio belongs to the process.
+extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive) noexcept {
+    try {
+        require_generated_q54_owned_fds(std::array{send, receive});
+        OwnedProbeFd send_fd(send), receive_fd(receive);
+        require_generated_q54_pipes(std::array{send, receive, STDIN_FILENO, STDOUT_FILENO},
+                                   std::array{O_WRONLY, O_RDONLY, O_RDONLY, O_WRONLY});
+        require_generated_q54_null(STDERR_FILENO);
+        pllm::openfhe::PipeInputBuffer fixture_buffer(STDIN_FILENO);
+        std::istream fixture(&fixture_buffer);
+        GeneratedQ54Output result(STDOUT_FILENO);
+        const auto staged = generated_q54_client(fixture, send_fd, receive_fd);
+        write_generated_q54_slots(result.stream(), staged);
+        result.finish();
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+extern "C" int pllm_openfhe_probe_generated_q54_evaluator(int plan, int scratch, int receive, int send) noexcept {
+    try {
+        require_generated_q54_owned_fds(std::array{plan, scratch, receive, send});
+        OwnedProbeFd plan_fd(plan), scratch_fd(scratch), receive_fd(receive), send_fd(send);
+        require_generated_q54_plan_fd(plan);
+        generated_q54_fd_stat(scratch, S_IFDIR, O_RDONLY);
+        require_generated_q54_pipes(std::array{receive, send}, std::array{O_RDONLY, O_WRONLY});
+        for (const auto fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
+            require_generated_q54_null(fd);
+        }
+        generated_q54_evaluator(plan_fd, scratch_fd, receive_fd, send_fd);
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+#endif
+
+// Rust supplies eight input and eight output slots, in separate buffers.
 extern "C" int pllm_openfhe_check_ingress(const double* slots, double* decoded, std::size_t count) noexcept {
     if (count != 8) {
         return 1;

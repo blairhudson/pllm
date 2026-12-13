@@ -151,8 +151,8 @@ PINS
 )
 if test "$fixture" = q54-parser; then
   (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
-486da42a9b4b6c19c8b6b6bbd7514b6faed315390df6f830f05edfde55838593  provider_probe.cpp
-4b700ee1f3d39d54e5efadc4a828a7b5881585f59fcd5fe62371b7f95aa2a116  q54_parser_test.cpp
+6b83e7556f9902feedd1ce00d00ff966a645c6ee920bc5cb6092fb626064e023  provider_probe.cpp
+f72633c8ce2246ab4001dd0d1955b3a1ceee7e12bafd96ac75ed5eb51d2dd810  q54_parser_test.cpp
 PINS
   )
 fi
@@ -702,7 +702,7 @@ key object still exists when the evaluator starts Norm, that 296 MiB
 object fits the 432 MiB + 108 MiB client evaluation charge, and the
 client cannot encrypt the next frame until the key writer returns.
 
-The endpoint output stream has one 8 KiB buffer per role; `PipeInputBuffer`
+The endpoint transport writer has one 8 KiB buffer per role; `PipeInputBuffer`
 has one-byte lookahead and no full-record copy. Kernel pipe queues and
 native stream/codec buffers fit the existing 3 MiB transport allowance.
 The verified 196,608-byte fixture moves without another heap copy, and
@@ -727,12 +727,15 @@ request write and reply read descriptors and receives separate fixture/result
 stdio. The parent closes each child-facing duplicate immediately after launch.
 
 Charge four Darwin pipe queues at a conservative 512 KiB each (XNU
-`BIG_PIPE_SIZE` is 64 KiB), plus 64 KiB for native stream/codec buffers:
-2,162,688 B within the existing 3 MiB transport estimate. The parent's
+`BIG_PIPE_SIZE` is 64 KiB), plus 64 KiB for native transport/codec buffers
+and 8 KiB for client stdout: 2,170,880 B within the existing 3 MiB transport
+estimate. The parent's
 nonblocking writes borrow fixture slices; reads go directly into one
-196,609-byte private buffer. At handoff the immutable 196,608-byte copy can
-overlap that buffer; with the native 32,768-byte operand vector this accounts
-for 425,985 B of the existing 1 MiB slot workspace. The three fixture copies
+196,609-byte private buffer. Conservatively overlap that buffer, the
+196,608-byte immutable handoff, the 196,608-byte native staged slots, and
+one 32,768-byte native operand/decoded slot vector: 622,593 B within the
+existing 1 MiB slot workspace. Stdout does not allocate a whole wire copy.
+The three fixture copies
 and four plan copies stay charged. Peak and scratch estimates stay unchanged.
 
 Q54 reserves the scope's existing 30 seconds inside the supervisor's absolute
@@ -761,3 +764,63 @@ pipe closure, abort on an unpinned fixture, clean EOF before decode,
 close refusal, and last-output slot-count/nonfinite failures with no
 staged result. Neither selector generates keys or exercises encrypted
 endpoint execution.
+
+### Standalone probe role ownership (source only)
+
+Darwin's standalone Rust probe checks the exact generated role argv before
+legacy flag stripping. The two private C ABI calls return zero on success
+and one on any exception. C++ adopts distinct owned descriptors before
+fallible work and borrows stdio. Client fixture/result and role transports
+must be blocking pipes with the expected directions; Darwin pipe and peer
+handles reject duplicate endpoints and self-connected transports. Unused
+stdio must be the launcher’s `/dev/null`. The evaluator reads the verified
+regular plan from offset zero through EOF and selects scratch with `fchdir`
+on the inherited directory. Neither is reopened by path.
+
+Client verifies fixture EOF before admission and sends keys only after the
+bound ACK. It flushes and closes its request writer before reading the
+terminal reply. Evaluator closes the request reader after strict request EOF
+and key retirement, before replay. It checks reply flush and writer close.
+Client closes the reply reader before decoding. After all six outputs stage,
+it writes exactly 24,576 finite little-endian binary64 values through one
+8 KiB buffer and checks stdout flush. Process exit closes borrowed stdio;
+even complete stdout remains private until the parent accepts both exact
+zero exits, clean EOF, and supervisor handoff.
+
+For a **future separately authorized build-only stage**, use the same frozen
+Darwin arm64 source/toolchain/serial installation preflight above, with
+fresh private `run` storage. Check the ordinary bin inputs in addition to
+the fixture source pins. Run the ordinary adapter and Rust link commands in
+order, with exclusive supervision and no fixture defines:
+
+```sh
+(cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
+6a3dcc84a8d543275e8c7b866feb0ee3859cc24049f23f74cf33c29b5702e3eb  src/main.rs
+460f0fdf85c91082798dc2a0051c89fdbf7f689a3e2fb387d0f0e1cd10449542  build.rs
+b6ce16cb94b50a7e4a8e0529375d86e5703e2aeb63a4cc0f11827da65a4de8f2  CMakeLists.txt
+b5bc846fa0b041c91359191117df5417085a81d7186ec8cd1a0361ef34f91617  Cargo.toml
+6c7bd6e692ee41823807a59739a3bc21bd84c9cdd6b465347cafa22844ba221a  Cargo.lock
+PINS
+)
+unset PLLM_OPENFHE_OPENMP_LIBRARY CXXFLAGS RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+uv tool run --offline --from cmake==3.31.10 cmake -S "$src" -B "$run/ingress" \
+  -DCMAKE_BUILD_TYPE=Release -DOpenFHE_DIR="$install/lib/OpenFHE" \
+  -DCMAKE_CXX_COMPILER="$tools/c++" -DCMAKE_OSX_SYSROOT="$sdk"
+uv tool run --offline --from cmake==3.31.10 cmake --build "$run/ingress" --parallel 1
+PLLM_OPENFHE_PROBE_LIBDIR="$run/ingress" PLLM_OPENFHE_LIBDIR="$install/lib" \
+  CARGO_TARGET_DIR="$run/cargo" cargo +1.85.1 build --offline --locked --release -j1 \
+  --manifest-path "$src/Cargo.toml"
+PLLM_OPENFHE_PROBE_LIBDIR="$run/ingress" PLLM_OPENFHE_LIBDIR="$install/lib" \
+  CARGO_TARGET_DIR="$run/cargo" cargo +1.85.1 test --offline --locked --release -j1 \
+  --manifest-path "$src/Cargo.toml" --bin pllm-openfhe-refresh-probe --no-run
+```
+
+Review the adapter, normal bin, Rust test artifact and fixture binary pins
+before any launch. Separately authorize the Rust test artifact with
+`--exact generated_q54_role_tests::only_exact_role_shapes_are_accepted`
+and the existing supervised `fixture=q54-parser` selectors
+`check_q54_generated_parser` and `check_generated_q54_reply_retirement`.
+The reply selector adds descriptor mode/type and pair-alias refusals,
+borrowed descriptor retention, EPIPE flush refusal, and exact LE output
+from staged synthetic slots. These tests require no keys and do not execute
+either encrypted role.
