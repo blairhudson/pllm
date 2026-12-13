@@ -1,5 +1,6 @@
 """Generated source bytes only; independent integer and real-valued RMSNorm checks."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from decimal import Decimal, localcontext
 from fractions import Fraction
@@ -9,13 +10,17 @@ import json
 import math
 import os
 import struct
+from threading import Event
 
 import numpy as np
 import pytest
 from safetensors.numpy import save_file
 
+from benchmarks.research import sigma_source_rmsnorm
 from benchmarks.research.sigma_gate_up_envelope import coefficient_row
-from benchmarks.research.sigma_source_rmsnorm import SHARD, _bf16_code, _matrix_pin, _open_projection_source
+from benchmarks.research.sigma_source_rmsnorm import (
+    SHARD, _admit_generated_projection, _bf16_code, _matrix_pin, _open_projection_source,
+)
 from pllm.runtime import checkpoint_shards, rms_norm_source_reference, source_io
 from pllm.runtime._authenticated_safetensors import _Bf16RowBinding, _Bf16RowRequest, _Bf16RowSpan
 from pllm.runtime._authenticated_source_file import _AuthenticatedSourceFile
@@ -392,10 +397,9 @@ def test_generated_projection_source_checks_authenticated_o_and_down_rows(
         phases = (pin.phases[0], replace(pin.phases[1], **override))
         pin = _sign_projection(handoff, replace(pin, phases=phases))
     if fault == "foreign_reference":
-        with _open_projection_source(tmp_path, **options) as store:
-            foreign = store.admit_generated_projection(
-                config, source, handoff=handoff, projections=pin,
-            )
+        foreign = _admit_generated_projection(
+            tmp_path, config, source, handoff=handoff, projections=pin, **options,
+        )
         # Change a coefficient outside the selected rows, preserving shape and the
         # four probed words. Re-pin only the shard, leaving the full matrix pins intact.
         shard = tmp_path / SHARD
@@ -429,38 +433,107 @@ def test_generated_projection_source_checks_authenticated_o_and_down_rows(
     monkeypatch.setattr(os, "open", track_open)
     monkeypatch.setattr(_AuthenticatedSourceFile, "close", track_close)
     monkeypatch.setattr(_Bf16RowRequest, "consume", track_bundle)
-    with _open_projection_source(tmp_path, **options) as store:
-        def admit():
-            return store.admit_generated_projection(
-                config, source, handoff=handoff, projections=pin,
-            )
 
-        if fault in ("phase", "producer"):
-            with pytest.raises(NormSourceError, match="projection producer differs from its decode pin"):
-                admit()
-            assert not opens and not retired and not published
-        elif fault == "cross_role":
-            with pytest.raises(ValueError, match="binding differs"):
-                admit()
-            assert len(opens) == 1 and retired == [True] and not published
-        elif fault == "foreign_reference":
+    def admit():
+        return _admit_generated_projection(
+            tmp_path, config, source, handoff=handoff, projections=pin, **options,
+        )
+
+    if fault in ("phase", "producer"):
+        with pytest.raises(NormSourceError, match="projection producer differs from its decode pin"):
+            admit()
+        assert not opens and not retired and not published
+    elif fault == "cross_role":
+        with pytest.raises(ValueError, match="binding differs"):
+            admit()
+        assert len(opens) == 1 and retired == [True] and not published
+    elif fault == "foreign_reference":
+        with _open_projection_source(tmp_path, **options) as store:
             assert not hasattr(store, "check_generated_rows")
-            with pytest.raises(TypeError):
-                store.admit_generated_projection(foreign)
-            assert not opens and not published
-            with pytest.raises(NormSourceError, match="projection.*bytes differ"):
-                admit()
-            assert len(opens) == 1 and retired == [True] and not published
+            assert not hasattr(store, "admit_generated_projection")
+        with pytest.raises(TypeError):
+            _admit_generated_projection(tmp_path, foreign, **options)
+        assert not opens and not published
+        with pytest.raises(NormSourceError, match="projection.*bytes differ"):
+            admit()
+        assert len(opens) == 1 and retired == [True] and not published
+    else:
+        reference = admit()
+        assert reference.projections.o_rows[0] == (-1, 2)
+        assert reference.projections.down_rows[1] == (-1, 3)
+        assert len(opens) == 2 and len(published) == 1
+        row_o, row_down = published[0]
+        assert row_o[:2] == b"\x00\x3a" and row_o[512:514] == b"\x80\xb9"
+        assert row_down[:2] == b"\x00\xb9" and row_down[512:514] == b"\x40\x3a"
+
+
+@pytest.mark.parametrize("change", ["retarget", "replace_link", "replace_target"])
+def test_generated_projection_rejects_lock_change_after_word_check(
+    tmp_path, monkeypatch, generated_projection, change,
+):
+    config, source, handoff, pin, options = generated_projection
+    logical = tmp_path / SHARD
+    blob, other = tmp_path / "fixture-blob", tmp_path / "other-blob"
+    logical.rename(blob)
+    other.write_bytes(blob.read_bytes())
+    logical.symlink_to(blob.name)
+    checked, published = [], []
+    check_words = sigma_source_rmsnorm._check_generated_projection_words
+
+    def change_lock(frames):
+        check_words(frames)
+        if change == "replace_target":
+            other.replace(blob)
         else:
-            reference = admit()
-            assert reference.projections.o_rows[0] == (-1, 2)
-            assert reference.projections.down_rows[1] == (-1, 3)
-            assert len(opens) == 2 and len(published) == 1
-            row_o, row_down = published[0]
-            assert row_o[:2] == b"\x00\x3a" and row_o[512:514] == b"\x80\xb9"
-            assert row_down[:2] == b"\x00\xb9" and row_down[512:514] == b"\x40\x3a"
-        with pytest.raises(TensorStoreError, match="store is closed"):
-            store.read_float_vector_bytes(WEIGHT, width=WIDTH, dtype="BF16")
+            # Create the new link before retiring the old one so identities cannot overlap.
+            replacement = tmp_path / "replacement-link"
+            replacement.symlink_to((blob if change == "replace_link" else other).name)
+            replacement.replace(logical)
+        checked.append(True)
+
+    monkeypatch.setattr(sigma_source_rmsnorm, "_check_generated_projection_words", change_lock)
+    with pytest.raises(ValueError, match="locked shard path changed"):
+        published.append(_admit_generated_projection(
+            tmp_path, config, source, handoff=handoff, projections=pin, **options,
+        ))
+    assert checked == [True] and not published
+
+
+def test_generated_projection_refuses_foreign_thread_before_paused_first_open(
+    tmp_path, monkeypatch, generated_projection,
+):
+    _, _, _, _, options = generated_projection
+    attempted_or_finished, context_exited = Event(), Event()
+    opens = []
+
+    def paused_open(path, *_args, **_kwargs):
+        opens.append(path)
+        attempted_or_finished.set()
+        assert context_exited.wait(timeout=5)
+        pytest.fail("foreign reader reached first shard open")
+
+    def foreign_read(store):
+        try:
+            return store.read_float_vector_bytes(WEIGHT, width=WIDTH, dtype="BF16")
+        finally:
+            attempted_or_finished.set()
+
+    monkeypatch.setattr(os, "open", paused_open)
+    scope = _open_projection_source(tmp_path, **options)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with pytest.raises(TensorStoreError, match="owner thread"):
+            pool.submit(scope.__enter__).result(timeout=5)
+        try:
+            with scope as store:
+                with pytest.raises(TensorStoreError, match="owner thread"):
+                    pool.submit(scope.__exit__, None, None, None).result(timeout=5)
+                future = pool.submit(foreign_read, store)
+                assert attempted_or_finished.wait(timeout=5)
+        finally:
+            context_exited.set()
+        with pytest.raises(TensorStoreError, match="owner thread"):
+            future.result(timeout=5)
+    assert not opens
 
 
 @pytest.mark.parametrize("state", ["unused", "opened", "body_error", "header_error"])

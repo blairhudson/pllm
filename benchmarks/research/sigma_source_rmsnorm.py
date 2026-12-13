@@ -13,6 +13,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 import json
 import struct
+from threading import current_thread
 
 from benchmarks.research import decoder_numeric_reference as decoder
 from benchmarks.research.maverick_numeric_encoding_oracle import decode_bf16, round_bf16_bits
@@ -57,9 +58,33 @@ DOWN_KEY = "model.layers.0.mlp.down_proj.weight"
 PIN_TENSORS = {SOURCE.weight: (WIDTH,), O_KEY: (WIDTH, WIDTH), DOWN_KEY: (WIDTH, 4864)}
 
 
+class _ProjectionSourceContext:
+    """Keep context transitions and descriptor I/O on the same thread."""
+
+    def __init__(self, snapshot, **options):
+        self._owner = current_thread()
+        self._scope = _projection_source_scope(snapshot, self._check_owner, **options)
+
+    def _check_owner(self):
+        if current_thread() is not self._owner:
+            raise TensorStoreError("projection source must be used on its owner thread")
+
+    def __enter__(self):
+        self._check_owner()
+        return self._scope.__enter__()
+
+    def __exit__(self, *error):
+        self._check_owner()
+        return self._scope.__exit__(*error)
+
+
+def _open_projection_source(snapshot, **options):
+    return _ProjectionSourceContext(snapshot, **options)
+
+
 @contextmanager
-def _open_projection_source(snapshot, *, digest, size, tensor_count, header_limit, shapes,
-                            row_shapes=None, generated_row_binding=None):
+def _projection_source_scope(snapshot, check_owner, *, digest, size, tensor_count, header_limit, shapes,
+                             row_shapes=None, generated_row_binding=None):
     """Resolve the exact local lock name once; never consult a shard index."""
     locked_name = snapshot / SHARD
     path = locked_name.resolve(strict=True)
@@ -88,10 +113,14 @@ def _open_projection_source(snapshot, *, digest, size, tensor_count, header_limi
             else:
                 stack.__exit__(type(error), error, error.__traceback__)
 
-        def open_store():
-            nonlocal opened
+        def check_store():
+            check_owner()
             if closed:
                 raise TensorStoreError("projection source store is closed")
+
+        def open_store():
+            nonlocal opened
+            check_store()
             if opened is None:
                 try:
                     owner, read = stack.enter_context(_open_authenticated_shard(
@@ -108,14 +137,15 @@ def _open_projection_source(snapshot, *, digest, size, tensor_count, header_limi
                 opened = owner, specs
             return opened
 
-        request = None
+        request = logical_identity = None
         if generated_row_binding is None:
             open_store()
         else:
             # Keep the full reader lazy so semantic refusal never opens the shard.
+            logical_identity = source_io._checkpoint_identity(locked_name)
             request = _Bf16RowRequest(
                 generated_row_binding, row, logical_path=str(locked_name),
-                logical_identity=source_io._checkpoint_identity(locked_name),
+                logical_identity=logical_identity,
                 header_limit=header_limit,
             )
 
@@ -141,45 +171,13 @@ def _open_projection_source(snapshot, *, digest, size, tensor_count, header_limi
                     raise TensorStoreError("matrix row metadata differs from its pin")
                 return owner.read_verified(spec[3], 2 * shape[1])
 
-            def admit_generated_projection(self, config, source, *, handoff, projections):
-                """Admit this store's full matrices and verify its generated row bundle."""
-                if closed:
-                    raise TensorStoreError("projection source store is closed")
+            def _verify_generated_rows(self, binding):
+                check_store()
                 if request is None:
                     raise ValueError("expected the generated projection fixture")
-                try:
-                    if source.source != "fixture/generated-qwen2-norm" or projections is None:
-                        raise ValueError("expected the generated projection fixture")
-                    reference = admit_rms_norm_source(
-                        config, self, source, handoff=handoff, projections=projections,
-                    )
-                    pin = reference.projections.pin
-                    for matrix, tiled in ((pin.o, False), (pin.down, True)):
-                        if _matrix_pin(self, matrix.weight, matrix.shape, tiled=tiled) != matrix:
-                            raise ValueError("generated full projection digest differs from its pin")
-                    phase = next(item for item in pin.phases if item.phase == "decode")
-                    binding = replace(
-                        generated_row_binding, revision=reference.pin.revision,
-                        config_sha256=bytes.fromhex(reference.pin.config_sha256),
-                        plan_sha256=bytes.fromhex(pin.commitment),
-                        spans=(
-                            _Bf16RowSpan(phase.o, phase.phase, "weight", pin.o.weight,
-                                         "BF16-LE-C", pin.o.shape, 0, 1),
-                            _Bf16RowSpan(phase.down, phase.phase, "weight", pin.down.weight,
-                                         "BF16-LE-C", pin.down.shape, 1, 1),
-                        ),
-                    )
-                    retire_store()
-                    frames = request.consume(
-                        binding, generation=request.generation, grant=request.quote,
-                    )
-                    _check_generated_projection_words(frames)
-                    return reference
-                except BaseException as error:
-                    retire_store(error)
-                    raise
-                finally:
-                    request.invalidate()
+                retire_store()
+                frames = request.consume(binding, generation=request.generation, grant=request.quote)
+                _check_generated_projection_words(frames)
 
         try:
             yield Store()
@@ -188,8 +186,39 @@ def _open_projection_source(snapshot, *, digest, size, tensor_count, header_limi
             opened = None
             if request is not None:
                 request.invalidate()
-    if locked_name.resolve(strict=True) != path:
+    if (locked_name.resolve(strict=True) != path
+            or (logical_identity is not None
+                and source_io._checkpoint_identity(locked_name) != logical_identity)):
         raise ValueError("locked shard path changed before derivation completed")
+
+
+def _admit_generated_projection(snapshot, config, source, *, handoff, projections,
+                                generated_row_binding, **options):
+    """Return generated admission only after full source retirement and path checks."""
+    if (generated_row_binding is None or source.source != "fixture/generated-qwen2-norm"
+            or projections is None):
+        raise ValueError("expected the generated projection fixture")
+    with _open_projection_source(snapshot, generated_row_binding=generated_row_binding, **options) as store:
+        reference = admit_rms_norm_source(
+            config, store, source, handoff=handoff, projections=projections,
+        )
+        pin = reference.projections.pin
+        for matrix, tiled in ((pin.o, False), (pin.down, True)):
+            if _matrix_pin(store, matrix.weight, matrix.shape, tiled=tiled) != matrix:
+                raise ValueError("generated full projection digest differs from its pin")
+        phase = next(item for item in pin.phases if item.phase == "decode")
+        binding = replace(
+            generated_row_binding, revision=reference.pin.revision,
+            config_sha256=bytes.fromhex(reference.pin.config_sha256),
+            plan_sha256=bytes.fromhex(pin.commitment),
+            spans=(
+                _Bf16RowSpan(phase.o, phase.phase, "weight", pin.o.weight, "BF16-LE-C", pin.o.shape, 0, 1),
+                _Bf16RowSpan(phase.down, phase.phase, "weight", pin.down.weight,
+                             "BF16-LE-C", pin.down.shape, 1, 1),
+            ),
+        )
+        store._verify_generated_rows(binding)
+    return reference
 
 
 def _check_generated_projection_words(frames):
