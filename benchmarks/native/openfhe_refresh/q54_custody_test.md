@@ -955,7 +955,7 @@ Records must arrive in phase-major RMS/MLP order, followed by EOF.
 The supervisor charges the trailer and report workspace and checks scratch
 emptiness, role exits and retirement before publication. Only aggregate
 comparisons reach JSON. Default full and fresh-tail result frames are
-unchanged. Native diagnostic execution remains unqualified.
+unchanged.
 
 #### First staged native diagnostic attempt
 
@@ -971,3 +971,48 @@ No native test or encrypted control ran. The post-stop process check
 found no matching native build or Q54 processes. The two parser checks,
 all six decode comparisons, resource acceptance and the 24,576-slot
 numeric verdict remain unmeasured for this diagnostic attempt.
+
+#### Completed native diagnostic draw
+
+The renewed local slot reused the Release probe from the same clean detached
+`d9c9cda74621529a71454ae3eb21686503948d1f` source (probe SHA-256
+`affb8dc21e278c41b746a439a52574315a5c4009db5cefa7df29197a64faa4aa`).
+A setup-only inode check initially stopped continuation: Cargo's two probe
+copies had distinct inodes and identical bytes. Continuation used the retained
+paths and SHA-256 hashes. The exact Rust role-shape filter passed one test.
+The supervised parser and reply retirement checks each returned their exact
+PASS and EOF, with sampled peak RSS of 813,449,216 B and 595,804,160 B,
+respectively, and zero swap growth.
+
+One generated fresh-tail run with `--generated-q54-fresh-tail-diagnostics`
+exited 0 after 102.13 s of measured execution. Both roles retired cleanly,
+result EOF was accepted, scratch was empty, and the probe and input hashes
+matched before and after. The unchanged 2,700 s deadline, 9,219,399,514 B
+launch floor, 1 GiB ongoing floor, 8 GiB sampled RSS cap, normal pressure,
+flat swap and 3 GiB scratch floor passed. Peak sampled RSS was 3,984,506,880 B;
+minimum sampled availability was 13,701,267,456 B. Swap use and Mach swapouts
+showed zero growth.
+
+Padding RMS below is measured against the clear tail. In all phases the RMS
+terminal was level 44 with actual scale `4398263727885.797` and `L=14`; the
+MLP terminal was level 52 with actual scale `4398312280927.176` and `L=18`.
+
+| Prefix | Terminal | Estimated REAL RMS | Inactive neighbors | Columns 4–31 |
+| --- | --- | ---: | ---: | ---: |
+| 4 | RMS | 2.634e-9 | — | 3.162e-9 |
+| 4 | MLP | 4.215e-8 | — | 5.221e-8 |
+| 5 | RMS | 2.634e-9 | 2.504e-9 | 2.449e-9 |
+| 5 | MLP | 4.215e-8 | 4.705e-8 | 5.004e-8 |
+| 6 | RMS | 2.634e-9 | 2.472e-9 | 2.435e-9 |
+| 6 | MLP | 4.215e-8 | 5.140e-8 | 4.967e-8 |
+
+Prefix 4 has no inactive neighbors. Observed RMS was 0.92–1.24× the
+estimated REAL RMS across populated groups, consistent with decode noise at
+this scale in this draw. This agreement does not attribute padding error to
+decode noise or separate it from pre-decode error.
+
+**Numeric verdict: fail.** All 24,576 terminal slots were checked. All six
+active RMS rows and all three all-slot MLP gates passed unchanged thresholds
+(`1e-7` relative L2 and `5e-5` max absolute error, respectively). RMS padding
+passed in every phase; MLP padding max absolute values were `2.087e-7`,
+`1.818e-7`, and `1.917e-7` against the unchanged `1e-7` limit.
