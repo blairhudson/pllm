@@ -314,11 +314,12 @@ def test_q54_private_endpoint_order_and_transport():
         (client, ("read_generated_q54_client_fixture", "epoch.read_admission", "KeyGen()",
                   "keys.publicKey.reset()", "epoch.bind_client", "write_refresh_keys",
                   "write_generated_q54_request", "request.finish()", "send_fd.close_checked", "stage_generated_q54_reply",
-                  "receive_fd.close_checked", "context->Decrypt", "return staged")),
+                  "receive_fd.close_checked", "check_continuation_state(context, ciphertext, towers, true)",
+                  "GetScalingFactor()", "context->Decrypt", "GetLogError()", "GetRealPackedValue()", "return staged")),
         (evaluator, ("PipeInputBuffer plan_buffer", "GeneratedQ54Evaluator evaluator", "plan.eof()",
                      "plan_fd.close_checked", "select_generated_scratch", "scratch.close_checked",
                      "PipeInputBuffer request_buffer",
-                     "bind_evaluator_session(q54_admission_binding(fresh_tail), request,",
+                      "bind_evaluator_session(admission_binding, request,",
                      "ContinuationKeys keys(request,", "evaluator.evaluate(keys, request,",
                      "receive_fd.close_checked", "require_no_evaluation_keys", "reply.finish()",
                      "send_fd.close_checked")),
@@ -326,13 +327,17 @@ def test_q54_private_endpoint_order_and_transport():
         positions = [endpoint.index(milestone) for milestone in milestones]
         assert positions == sorted(positions)
         assert "std::cout" not in endpoint and "/dev/fd/" not in endpoint
+    assert client.count("context->Decrypt") == 1
+    assert "q54_admission_binding(fresh_tail, diagnostics != nullptr)" in client
+    assert "q54_admission_binding(fresh_tail, diagnostics)" in evaluator
     retire = provider.split("spool.finish(request, wire, [&] {", 1)[1].split("});", 1)[0]
     assert retire.index("keys.finish()") < retire.index("close_request()")
     rust = (native / "src/main.rs").read_text()
     for role, checks in (
         ("client", ("OwnedProbeFd", "require_generated_q54_pipes", "require_generated_q54_null",
                     "fixture_buffer(STDIN_FILENO)", "result(STDOUT_FILENO)",
-                    "generated_q54_client(fixture", "write_generated_q54_slots", "result.finish()", "return 0")),
+                     "generated_q54_client(", "write_generated_q54_slots", "write_q54_decode_diagnostics",
+                     "result.finish()", "return 0")),
         ("evaluator", ("OwnedProbeFd", "require_generated_q54_plan_fd", "S_IFDIR",
                        "require_generated_q54_pipes", "require_generated_q54_null",
                        "generated_q54_evaluator(plan_fd", "return 0")),
@@ -423,15 +428,17 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     rust = (root / "benchmarks/native/openfhe_refresh/src/main.rs").read_text()
     parser = rust.split("fn parse_generated_q54_role(", 1)[1].split("fn run_generated_q54_role(", 1)[0]
     main = rust.split("fn main()", 1)[1]
-    assert main.index('arg == "--generated-q54-v1"') < main.index("args.pop()")
-    assert main.index("return finish(run_generated_q54_role(&args))") < main.index("args.pop()")
     assert "[role, send, receive, packed, profile]" in parser
     assert "[role, plan, scratch, receive, send, packed, profile, threads]" in parser
     for guard in ('role == "refresh-client-v1"', 'role == "refresh-evaluator-v1"',
                   'packed == "--packed-inputs"', 'is_generated_q54_selector(profile)'):
         assert guard in parser
-    fresh = main.index('arg == "--generated-q54-fresh-tail-v1"')
-    assert fresh < main.index("return finish(run_generated_q54_role(&args))") < main.index("args.pop()")
+    selector = rust.split("fn is_generated_q54_selector(", 1)[1].split("\n}", 1)[0]
+    assert 'arg == "--generated-q54-v1"' in selector
+    assert 'arg == "--generated-q54-fresh-tail-v1"' in selector
+    assert "arg == Q54_FRESH_TAIL_DIAGNOSTICS" in selector
+    assert (main.index("is_generated_q54_selector(arg)")
+            < main.index("return finish(run_generated_q54_role(&args))") < main.index("args.pop()"))
     assert parser.count('threads == "--evaluator-threads=1"') == 1
     assert "generated_fd(arg)?" in parser and "fds[..index].contains(&fd)" in parser
     assert "descriptors([send, receive])?" in parser
@@ -442,7 +449,7 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     assert "_generated_q54_role_args(" not in python.split("def run_roles(", 1)[1]
 
 
-@pytest.mark.parametrize("fresh_tail", [False, True])
+@pytest.mark.parametrize("profile", ["full", "fresh", "diagnostic"])
 @pytest.mark.parametrize("fault, refusal", [
     ("none", None),
     ("plan", "plan pin"),
@@ -456,6 +463,7 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     ("cancel", "cancelled"),
     ("early_eof", "premature"),
     ("short", "premature"),
+    ("wrong_mode", "byte limit|premature"),
     ("overflow", "byte limit"),
     ("nonfinite", "nonfinite"),
     ("peer_exit", r"^generated Q54 observed evaluator exit status \+7$"),
@@ -468,9 +476,16 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     ("unpriced_slots", "quoted allowances"),
     ("unpriced_transport", "quoted allowances"),
 ])
-def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, fresh_tail):
+def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
     from examples.benchmarks import openfhe_ckks_continuation as ckks
     from pllm.runtime import benchmark_resources
+
+    fresh_tail = profile != "full"
+    diagnostics = profile == "diagnostic"
+    trailer = b"".join(pack("<diBBBB", 2.0**42 + 1, 20, 1, phase, terminal, level)
+                       for phase in range(3) for terminal, level in enumerate((44, 52)))
+    metadata = trailer if diagnostics else b""
+    expected_size = 196_608 + len(metadata)
 
     def pin(data):
         return len(data), sha256(data).hexdigest(), blake2b(data, digest_size=32).hexdigest()
@@ -481,6 +496,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, fresh_tail):
     monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
     assert roles._Q54_RESULT_BYTES == 196_608
     wire = pack("<d", float("nan") if fault == "nonfinite" else 1.5) * 24_576
+    wire += (b"" if diagnostics else trailer) if fault == "wrong_mode" else metadata
     if fault == "overflow":
         wire += b"x"
     elif fault == "short":
@@ -543,14 +559,14 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, fresh_tail):
         nonlocal reads, received
         assert fd == 11 and fd in live
         view, = vectors
-        assert len(view) == 196_609 - received
+        assert len(view) == expected_size + 1 - received
         reads += 1
         if reads == 1 or (10 in live and fault != "early_eof"):
             raise BlockingIOError
-        if fault == "no_eof" and received == 196_608:
+        if fault == "no_eof" and received == expected_size:
             raise BlockingIOError
         # Make a trailing byte arrive separately, after a full valid-length result.
-        available = 196_608 if fault == "overflow" and received < 196_608 else len(wire)
+        available = expected_size if fault == "overflow" and received < expected_size else len(wire)
         count = min(70_000, len(view), available - received)
         view[:count] = wire[received:received + count]
         received += count
@@ -602,8 +618,11 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, fresh_tail):
         else:
             assert (stdin, stdout) == (9, 12)
             assert pass_fds == (6, 7) and live == {3, 4, 6, 7, 9, 10, 11, 12}
-        assert argv == ["fake probe", f"refresh-{role}-v1", *map(str, pass_fds),
-                         "--packed-inputs", "--generated-q54-fresh-tail-v1" if fresh_tail else "--generated-q54-v1",
+        selector = {
+            "full": "--generated-q54-v1", "fresh": "--generated-q54-fresh-tail-v1",
+            "diagnostic": "--generated-q54-fresh-tail-diagnostics-v1",
+        }[profile]
+        assert argv == ["fake probe", f"refresh-{role}-v1", *map(str, pass_fds), "--packed-inputs", selector,
                         *(["--evaluator-threads=1"] if evaluator else [])]
         if fault == f"{role}_launch":
             raise OSError("launch refused")
@@ -663,7 +682,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, fresh_tail):
         return slots
 
     quote = {"common_bytes": {"pipe_buffers": 2_170_880 - int(fault == "unpriced_transport"),
-                             "client_slot_workspace": 622_593 - int(fault == "unpriced_slots")},
+                              "client_slot_workspace": 622_593 + 3 * len(metadata) - int(fault == "unpriced_slots")},
              "minimum_scratch_disk_bytes": 4096, "memory": {}}
 
     def run_roles():
@@ -673,6 +692,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, fresh_tail):
                 slots = roles._run_generated_q54_roles(
                     "fake probe", fixture, "pinned-plan", scratch, quote=quote, resources=resources,
                     deadline=resources.child_work_deadline(90), assessment_bytes=0, fresh_tail=fresh_tail,
+                    diagnostics=diagnostics,
                 )
             return {"slots": slots}
 
@@ -681,10 +701,12 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, fresh_tail):
         return publish(staged)
 
     if refusal is None:
-        slots = run_roles()
+        result = run_roles()
+        slots, received_metadata = result if diagnostics else (result, b"")
+        assert bytes(received_metadata) == metadata
         assert slots.dtype.str == "<f8" and slots.shape == (24_576,) and not slots.flags.writeable
         assert (slots == 1.5).all()
-        assert sent == fixture and received == 196_608 and writes > 2 and reads > 2
+        assert sent == fixture and received == expected_size and writes > 2 and reads > 2
         assert events[-6:] == ["begin_terminal", "retire", "eligible", "finish", "handoff", "publish"]
     else:
         with pytest.raises((ValueError, OSError, RuntimeError), match=refusal):

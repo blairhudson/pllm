@@ -118,13 +118,19 @@ unsafe extern "C" {
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
-    fn pllm_openfhe_probe_generated_q54_client(send: i32, receive: i32, fresh_tail: bool) -> i32;
+    fn pllm_openfhe_probe_generated_q54_client(
+        send: i32,
+        receive: i32,
+        fresh_tail: bool,
+        diagnostics: bool,
+    ) -> i32;
     fn pllm_openfhe_probe_generated_q54_evaluator(
         plan: i32,
         scratch: i32,
         receive: i32,
         send: i32,
         fresh_tail: bool,
+        diagnostics: bool,
     ) -> i32;
 }
 
@@ -560,9 +566,12 @@ enum GeneratedQ54Role {
     },
 }
 
-#[cfg(any(target_os = "macos", test))]
+const Q54_FRESH_TAIL_DIAGNOSTICS: &str = "--generated-q54-fresh-tail-diagnostics-v1";
+
 fn is_generated_q54_selector(arg: &std::ffi::OsStr) -> bool {
-    arg == "--generated-q54-v1" || arg == "--generated-q54-fresh-tail-v1"
+    arg == "--generated-q54-v1"
+        || arg == "--generated-q54-fresh-tail-v1"
+        || arg == Q54_FRESH_TAIL_DIAGNOSTICS
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -613,12 +622,11 @@ fn run_generated_q54_role(args: &[std::ffi::OsString]) -> Result<(), &'static st
     // C++ adopts the distinct raw inherited descriptors; Rust never wraps,
     // duplicates or closes them. Borrowed stdio stays open until process exit.
     let role = parse_generated_q54_role(args)?;
-    let fresh_tail = args
-        .iter()
-        .any(|arg| arg == "--generated-q54-fresh-tail-v1");
+    let diagnostics = args.iter().any(|arg| arg == Q54_FRESH_TAIL_DIAGNOSTICS);
+    let fresh_tail = diagnostics || args.iter().any(|arg| arg == "--generated-q54-fresh-tail-v1");
     let status = match role {
         GeneratedQ54Role::Client { send, receive } => unsafe {
-            pllm_openfhe_probe_generated_q54_client(send, receive, fresh_tail)
+            pllm_openfhe_probe_generated_q54_client(send, receive, fresh_tail, diagnostics)
         },
         GeneratedQ54Role::Evaluator {
             plan,
@@ -626,7 +634,9 @@ fn run_generated_q54_role(args: &[std::ffi::OsString]) -> Result<(), &'static st
             receive,
             send,
         } => unsafe {
-            pllm_openfhe_probe_generated_q54_evaluator(plan, scratch, receive, send, fresh_tail)
+            pllm_openfhe_probe_generated_q54_evaluator(
+                plan, scratch, receive, send, fresh_tail, diagnostics,
+            )
         },
     };
     if status == 0 {
@@ -706,6 +716,13 @@ mod generated_q54_role_tests {
         assert_eq!(parse(&fresh_client), parse(&client));
         assert_eq!(parse(&fresh_evaluator), parse(&evaluator));
         assert!(parse(&[&fresh_client[..], &["--generated-q54-v1"]].concat()).is_err());
+        let mut diagnostic_client = fresh_client;
+        diagnostic_client[4] = Q54_FRESH_TAIL_DIAGNOSTICS;
+        let mut diagnostic_evaluator = fresh_evaluator;
+        diagnostic_evaluator[6] = Q54_FRESH_TAIL_DIAGNOSTICS;
+        assert_eq!(parse(&diagnostic_client), parse(&client));
+        assert_eq!(parse(&diagnostic_evaluator), parse(&evaluator));
+        assert!(parse(&[&fresh_client[..], &[Q54_FRESH_TAIL_DIAGNOSTICS]].concat()).is_err());
     }
 }
 
@@ -871,10 +888,7 @@ fn run_generated_rms(
 
 fn main() -> ExitCode {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
-    if args
-        .iter()
-        .any(|arg| arg == "--generated-q54-v1" || arg == "--generated-q54-fresh-tail-v1")
-    {
+    if args.iter().any(|arg| is_generated_q54_selector(arg)) {
         return finish(run_generated_q54_role(&args));
     }
     if args

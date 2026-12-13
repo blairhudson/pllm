@@ -2120,10 +2120,12 @@ void append_u16_le(std::string& bytes, uint16_t word) {
     bytes.push_back(static_cast<char>(word >> 8));
 }
 
-[[maybe_unused]] std::string q54_admission_binding(bool fresh_tail = false) {
-    // Both selectors fix the remaining CKKS choices. Selector 2 admits
-    // only fresh Q20 operands and the MLP-only key cadence.
-    std::string bytes = std::string(1, fresh_tail ? '\x02' : '\x01') + digest_hex(q54_plan_digest(fresh_tail)) +
+[[maybe_unused]] std::string q54_admission_binding(bool fresh_tail = false, bool diagnostics = false) {
+    require(!diagnostics || fresh_tail, "generated Q54 diagnostics require fresh tail");
+    // Selectors 2 and 3 admit the same fresh Q20 operands and key cadence.
+    // The distinct diagnostic binding refuses a peer in the default mode.
+    const char selector = diagnostics ? '\x03' : (fresh_tail ? '\x02' : '\x01');
+    std::string bytes = std::string(1, selector) + digest_hex(q54_plan_digest(fresh_tail)) +
                         (fresh_tail ? q54_fresh_fixture_digest : q54_generated_fixture_digest);
     const auto append = [&](uint16_t word) { append_u16_le(bytes, word); };
     const auto& profile = continuation_extra_tower_profile;
@@ -2688,6 +2690,13 @@ private:
 // role exits and the terminal report. There is no output stream for slots here.
 using StagedQ54Result = std::vector<double>;
 
+struct Q54DecodeDiagnostic {
+    double actual_scale;
+    int32_t log_error;
+    uint8_t level;
+};
+using Q54DecodeDiagnostics = std::array<Q54DecodeDiagnostic, pllm::openfhe::ReplyTranscript::count>;
+
 template <typename Decode>
 StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::ReplyTranscript transcript,
                                         const pllm::openfhe::ReplyTranscript::Inputs& inputs,
@@ -2707,14 +2716,16 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
 
 // The private role boundary owns these descriptors before endpoint work.
 [[maybe_unused]] StagedQ54Result generated_q54_client(
-    std::istream& client_fixture, OwnedProbeFd& send_fd, OwnedProbeFd& receive_fd, bool fresh_tail = false) {
+    std::istream& client_fixture, OwnedProbeFd& send_fd, OwnedProbeFd& receive_fd, bool fresh_tail = false,
+    Q54DecodeDiagnostics* diagnostics = nullptr) {
+    const auto admission_binding = q54_admission_binding(fresh_tail, diagnostics != nullptr);
     auto fixture = read_generated_q54_client_fixture(client_fixture, fresh_tail);
     require(client_fixture.eof() && !client_fixture.bad(), "generated Q54 client fixture did not reach EOF");
     const auto context = prepare_identity_context("generated Q54 client", false);
     pllm::openfhe::PipeInputBuffer reply_buffer(receive_fd.get());
     std::istream reply(&reply_buffer);
     const auto& epoch = fresh_tail ? q54_fresh_epoch : q54_epoch;
-    const auto admission = epoch.read_admission(reply, q54_admission_binding(fresh_tail));
+    const auto admission = epoch.read_admission(reply, admission_binding);
     auto keys = context->KeyGen();
     require(keys.good(), "generated Q54 key generation failed");
     keys.publicKey.reset();
@@ -2734,8 +2745,21 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
         [&](std::istream& frame, uint32_t index) {
             const auto towers = index % 2 == 0 ? post_mlp_norm_towers : entry_towers;
             const auto ciphertext = read_refresh_ciphertext(frame, context, tag, towers, refresh_slots, true);
+            double actual_scale = 0;
+            if (diagnostics) {
+                check_continuation_state(context, ciphertext, towers, true);
+                actual_scale = ciphertext->GetScalingFactor();
+            }
             Plaintext plaintext;
             require(context->Decrypt(keys.secretKey, ciphertext, &plaintext).isValid, "generated Q54 decryption failed");
+            if (diagnostics) {
+                const auto log_error = plaintext->GetLogError();
+                // Keep both slot-scale proxies finite and positive after normalization by 2^42.
+                require(log_error >= -1032 && log_error <= 1065 && std::trunc(log_error) == log_error,
+                        "invalid generated Q54 decode log error");
+                (*diagnostics)[index] = {actual_scale, static_cast<int32_t>(log_error),
+                                         static_cast<uint8_t>(ciphertext->GetLevel())};
+            }
             return plaintext->GetRealPackedValue();
         });
     require_no_evaluation_keys();
@@ -2743,7 +2767,9 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
 }
 
 [[maybe_unused]] void generated_q54_evaluator(
-    OwnedProbeFd& plan_fd, OwnedProbeFd& scratch, OwnedProbeFd& receive_fd, OwnedProbeFd& send_fd, bool fresh_tail) {
+    OwnedProbeFd& plan_fd, OwnedProbeFd& scratch, OwnedProbeFd& receive_fd, OwnedProbeFd& send_fd, bool fresh_tail,
+    bool diagnostics = false) {
+    const auto admission_binding = q54_admission_binding(fresh_tail, diagnostics);
     const auto context = prepare_identity_context("generated Q54 evaluator", true);
     pllm::openfhe::PipeInputBuffer plan_buffer(plan_fd.get());
     std::istream plan(&plan_buffer);
@@ -2759,7 +2785,7 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     std::istream request(&request_buffer);
     GeneratedQ54Output reply(send_fd.get());
     const auto& epoch = fresh_tail ? q54_fresh_epoch : q54_epoch;
-    const auto binding = epoch.bind_evaluator_session(q54_admission_binding(fresh_tail), request, reply.stream());
+    const auto binding = epoch.bind_evaluator_session(admission_binding, request, reply.stream());
     {
         ContinuationKeys keys(request, context, indices, fresh_tail ? two_decode_phases : 0, binding.tag);
         evaluator.evaluate(keys, request, reply.stream(), binding.session,
@@ -2781,6 +2807,23 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
         write_f64(wire, slot);
     }
     require(static_cast<bool>(wire), "could not write generated Q54 slots");
+}
+
+[[maybe_unused]] void write_q54_decode_diagnostics(std::ostream& wire, const Q54DecodeDiagnostics& diagnostics) {
+    static_assert(pllm::openfhe::ReplyTranscript::count * 16 == 96);
+    for (std::size_t index = 0; index < diagnostics.size(); ++index) {
+        const auto& entry = diagnostics[index];
+        write_f64(wire, entry.actual_scale);
+        const auto word = static_cast<uint32_t>(entry.log_error);
+        for (unsigned byte = 0; byte < 4; ++byte) {
+            wire.put(static_cast<char>(word >> (8 * byte)));
+        }
+        wire.put(1);  // Trailer version.
+        wire.put(static_cast<char>(index / 2));
+        wire.put(static_cast<char>(index % 2));
+        wire.put(static_cast<char>(entry.level));
+    }
+    require(static_cast<bool>(wire), "could not write generated Q54 decode diagnostics");
 }
 
 #ifdef __APPLE__
@@ -3611,7 +3654,7 @@ void check_residual(const double* inputs, double* decoded) {
 #ifdef __APPLE__
 // Private standalone-bin ABI. After numeric validation, adopt every owned
 // descriptor before any fallible work; stdio belongs to the process.
-extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive, bool fresh_tail) noexcept {
+extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive, bool fresh_tail, bool diagnostics) noexcept {
     try {
         require_generated_q54_owned_fds(std::array{send, receive});
         OwnedProbeFd send_fd(send), receive_fd(receive);
@@ -3621,8 +3664,13 @@ extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive, bo
         pllm::openfhe::PipeInputBuffer fixture_buffer(STDIN_FILENO);
         std::istream fixture(&fixture_buffer);
         GeneratedQ54Output result(STDOUT_FILENO);
-        const auto staged = generated_q54_client(fixture, send_fd, receive_fd, fresh_tail);
+        Q54DecodeDiagnostics decode_diagnostics{};
+        const auto staged = generated_q54_client(
+            fixture, send_fd, receive_fd, fresh_tail, diagnostics ? &decode_diagnostics : nullptr);
         write_generated_q54_slots(result.stream(), staged);
+        if (diagnostics) {
+            write_q54_decode_diagnostics(result.stream(), decode_diagnostics);
+        }
         result.finish();
         return 0;
     } catch (...) {
@@ -3631,7 +3679,7 @@ extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive, bo
 }
 
 extern "C" int pllm_openfhe_probe_generated_q54_evaluator(int plan, int scratch, int receive, int send,
-                                                         bool fresh_tail) noexcept {
+                                                          bool fresh_tail, bool diagnostics) noexcept {
     try {
         require_generated_q54_owned_fds(std::array{plan, scratch, receive, send});
         OwnedProbeFd plan_fd(plan), scratch_fd(scratch), receive_fd(receive), send_fd(send);
@@ -3641,7 +3689,7 @@ extern "C" int pllm_openfhe_probe_generated_q54_evaluator(int plan, int scratch,
         for (const auto fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
             require_generated_q54_null(fd);
         }
-        generated_q54_evaluator(plan_fd, scratch_fd, receive_fd, send_fd, fresh_tail);
+        generated_q54_evaluator(plan_fd, scratch_fd, receive_fd, send_fd, fresh_tail, diagnostics);
         return 0;
     } catch (...) {
         return 1;

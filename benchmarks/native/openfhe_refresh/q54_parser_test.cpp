@@ -335,8 +335,14 @@ void check_generated_q54_reply_retirement(const CryptoContext<DCRTPoly>& context
     const auto sealed_admission = q54_admission_binding();
     auto fresh_admission = q54_admission_binding(true);
     require(fresh_admission.front() == '\x02' && fresh_admission.size() + 12 == sealed_admission.size(),
-            "wrong fresh-tail admission selector or tower schedule");
+             "wrong fresh-tail admission selector or tower schedule");
+    const auto diagnostic_admission = q54_admission_binding(true, true);
+    require(diagnostic_admission.front() == '\x03' && diagnostic_admission.substr(1) == fresh_admission.substr(1),
+             "wrong diagnostic admission selector or schedule");
     fresh_admission.append(32, 'c');
+    std::istringstream wrong_mode(std::string(1, q54_fresh_epoch.admit) + fresh_admission);
+    expect_refusal(context, "generated Q54 fresh tail evaluator binding mismatch",
+                   [&] { q54_fresh_epoch.read_admission(wrong_mode, diagnostic_admission); });
     std::istringstream stale(std::string(1, q54_fresh_epoch.admit) + sealed_admission);
     expect_refusal(context, "generated Q54 fresh tail evaluator binding mismatch",
                    [&] { q54_fresh_epoch.read_admission(stale, q54_admission_binding(true)); });

@@ -73,6 +73,8 @@ from examples.benchmarks.openfhe_post_rms_single_distractor import _add, _mul, _
 from examples.benchmarks.openfhe_refresh_roles import (
     BLOCK_SCORE_TOWERS,
     BLOCK_VALUE_TOWERS,
+    _Q54_DIAGNOSTIC_BYTES,
+    _Q54_DIAGNOSTIC_RECORD,
     _check_generated_q54_disk,
     _generated_q54_scratch,
     _run_generated_q54_roles,
@@ -129,6 +131,7 @@ _FRESH_TAIL_PLAN_PIN = (3_640_120, "df75ae8fb535cffd775b2a9004effb709a8c305e7d26
 _FRESH_TAIL_FIXTURE_PIN = (98_304, "9c05309947b9e8289f2f3e55da02ba37e261fc99adbccf704eb5225015846afe",
                            "6a2cf370a25648b0971f369230a03cb3e5d2b79367aa6f4bbd7633473c0b8598")
 _FRESH_TAIL_EXTRA_WORKSPACE = 256 << 10
+_Q54_DIAGNOSTIC_REPORT_WORKSPACE = 8 << 10
 
 
 @dataclass(frozen=True)
@@ -885,6 +888,45 @@ def _fresh_tail_diagnostics(slots, ideal, clear):
     return diagnostics
 
 
+def _q54_decode_comparison(trailer, terminal_errors):
+    """Validate ordered native metadata and pair it with existing clear padding RMS."""
+    if len(trailer) != _Q54_DIAGNOSTIC_BYTES:
+        raise ValueError("wrong generated Q54 decode diagnostic trailer size")
+    phases = []
+    for index, (scale, log_error, version, phase, terminal, level) in enumerate(
+        _Q54_DIAGNOSTIC_RECORD.iter_unpack(trailer),
+    ):
+        expected_phase, expected_terminal = divmod(index, 2)
+        if (version, phase, terminal, level) != (1, expected_phase, expected_terminal, Q - (10, 2)[expected_terminal]):
+            raise ValueError("wrong generated Q54 decode diagnostic version, order or level")
+        # Native ingress checks exact level scale; the supervisor checks the
+        # public schedule envelope without assuming the scale is exactly 2^42.
+        if not abs(scale / 2.0**SCALE_BITS - 1) < 1e-4 or not -1032 <= log_error <= 1065:
+            raise ValueError("invalid generated Q54 decode diagnostic scale or log error")
+        if terminal == 0:
+            errors = terminal_errors[phase]
+            phases.append({"prefix": errors["prefix"], "rows": errors["rows"]})
+        kind = ("rms", "mlp")[terminal]
+        padding = terminal_errors[phase]["against_clear"][kind]
+        complex_proxy = 2.0**(log_error - SCALE_BITS)
+        phases[-1][kind] = {
+            "level": level,
+            "actual_scale": scale,
+            "log_error": log_error,
+            "rounded_complex_slot_proxy": complex_proxy,
+            "estimated_injected_real_slot_rms": complex_proxy / np.sqrt(2),
+            "padding_inactive_neighbors_rms": padding["padding_inactive_neighbors"]["rms"],
+            "padding_columns_4_to_31_rms": padding["padding_columns_4_to_31"]["rms"],
+        }
+    return {"version": 1, "phases": phases}
+
+
+def _require_empty_q54_diagnostic_scratch(scratch_fd):
+    with os.scandir(scratch_fd) as entries:
+        if next(entries, None) is not None:
+            raise ValueError("generated Q54 diagnostic scratch is not empty")
+
+
 def _read_generated_q54_fixture(path, pin=_CLIENT_PIN):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb", buffering=0) as stream:
@@ -895,10 +937,13 @@ def _read_generated_q54_fixture(path, pin=_CLIENT_PIN):
     return _require_generated_payload(fixture, pin, "client fixture")
 
 
-def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *, timeout, fresh_tail=False):
+def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *, timeout, fresh_tail=False,
+                                diagnostics=False):
     """Produce one accepted report; caller supplies the separately staged pinned artifacts."""
     if sys.platform != "darwin" or type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
         raise ValueError("generated Q54 benchmark requires Darwin and a positive timeout")
+    if diagnostics and not fresh_tail:
+        raise ValueError("generated Q54 diagnostics require fresh tail")
     started = monotonic()
     deadline = started + timeout
     # Pinned memory components of the existing sealed 4/1/1 quote. No
@@ -909,10 +954,14 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
     scratch_floor = TRAINED_LIVE_SCRATCH_FLOOR
     fixture_pin = (_FRESH_TAIL_FIXTURE_PIN,) if fresh_tail else ()
     role_mode = {"fresh_tail": True} if fresh_tail else {}
+    if diagnostics:
+        role_mode["diagnostics"] = True
     if fresh_tail:
         # Retain the whole replay/role admission envelope. Charge another
         # 256 KiB for the clear terminals and assessment scratch plus margin.
         extra = _FRESH_TAIL_EXTRA_WORKSPACE
+        if diagnostics:
+            extra += 3 * _Q54_DIAGNOSTIC_BYTES + _Q54_DIAGNOSTIC_REPORT_WORKSPACE
         admitted_memory = refresh_memory_quote(5_624_561_664, 690_335_696 + extra)
         admitted_memory["launch_available_bytes"] = CONTINUATION_LAUNCH_FLOOR + extra * 5 // 4
 
@@ -925,6 +974,8 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
 
         with _generated_q54_scratch(scratch_path, resources) as scratch_fd:
             _check_generated_q54_disk(scratch_fd, scratch_floor)
+            if diagnostics:
+                _require_empty_q54_diagnostic_scratch(scratch_fd)
             check_work()
             fixture = _read_generated_q54_fixture(fixture_path, *fixture_pin)
             check_work()
@@ -967,11 +1018,14 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
             _check_generated_q54_disk(scratch_fd, scratch_floor)
             # One phase at a time: error/padding arrays, masks, norms and report.
             assessment_bytes = sum(phase.nbytes for phase in (*reference, *clear)) + 3 * (2 * _SLOT_BYTES)
+            if diagnostics:
+                assessment_bytes += _Q54_DIAGNOSTIC_REPORT_WORKSPACE
             role_start = monotonic()
-            slots = _run_generated_q54_roles(
+            result = _run_generated_q54_roles(
                 probe, fixture, plan_path, scratch_fd, quote=quote, resources=resources,
                 deadline=work_deadline, assessment_bytes=assessment_bytes, **role_mode,
             )
+            slots, trailer = result if diagnostics else (result, None)
             check_work()
             report = _generated_q54_report(slots, reference)
             if fresh_tail:
@@ -983,6 +1037,11 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
                     continuation_tail_sha256=_CONTINUATION_TAIL,
                     terminal_error_components=_fresh_tail_diagnostics(slots, reference, clear),
                 )
+            if diagnostics:
+                report["decode_noise_diagnostics"] = _q54_decode_comparison(
+                    trailer, report["terminal_error_components"],
+                )
+                _require_empty_q54_diagnostic_scratch(scratch_fd)
             _read_generated_q54_fixture(fixture_path, *fixture_pin)
             _check_generated_q54_disk(scratch_fd, scratch_floor)
         check_work()
@@ -998,11 +1057,15 @@ def main():
     modes.add_argument("--continuation-pre64", action="store_true", help="opt into the bounded CPU-only tail wire")
     modes.add_argument("--generated-q54-probe", type=Path, help="run only the standalone generated 4/1/1 roles")
     modes.add_argument("--generated-q54-fresh-tail-probe", type=Path, help="run the matched generated fresh-tail roles")
+    parser.add_argument("--generated-q54-fresh-tail-diagnostics", action="store_true",
+                        help="append aggregate REAL decode diagnostics to the generated fresh-tail report")
     parser.add_argument("--provider-plan", type=Path)
     parser.add_argument("--client-fixture", type=Path)
     parser.add_argument("--scratch", type=Path)
     parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
+    if args.generated_q54_fresh_tail_diagnostics and args.generated_q54_fresh_tail_probe is None:
+        parser.error("--generated-q54-fresh-tail-diagnostics requires --generated-q54-fresh-tail-probe")
     paths = (args.provider_plan, args.client_fixture, args.scratch)
     probe = args.generated_q54_probe or args.generated_q54_fresh_tail_probe
     if probe is not None:
@@ -1011,6 +1074,7 @@ def main():
         report = run_generated_q54_benchmark(
             probe.resolve(), *paths, timeout=2700 if args.timeout is None else args.timeout,
             fresh_tail=args.generated_q54_fresh_tail_probe is not None,
+            diagnostics=args.generated_q54_fresh_tail_diagnostics,
         )
         sys.stdout.write(report)
         return

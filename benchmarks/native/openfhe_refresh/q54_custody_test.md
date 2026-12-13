@@ -936,10 +936,23 @@ before estimating the imaginary-component deviation, where `p` is the
 configured encoding plaintext modulus (42 here). Normal REAL decode
 floors that deviation, multiplies it by `sqrt(CKKS_M_FACTOR + 1)`, adds
 Gaussian noise, and stores `L = round(log2(stddev * sqrt(2 * slots)))`
-as `GetLogError()`. Compare the slot-scale proxy `2^(L - p)` with the
-measured padding RMS; `2^(L - p) * actual_scale` is the corresponding
-proxy on the original coefficient scale. `2^L` is already measured on
-the `2^p` scale, so dividing it by the actual scale would be incorrect.
+as `GetLogError()`. Compare the rounded complex slot proxy `2^(L - 42)`
+and its estimated injected real-only RMS `2^(L - 42) / sqrt(2)` with the
+measured padding RMS against the clear tail. `2^L` is already measured
+on the `2^42` scale, so dividing it by the actual scale would be incorrect.
 Agreement in magnitude would be consistent with REAL decode noise; excess padding
 would motivate checking pre-decode error. The rounded aggregate is
 neither a per-lane bound nor a separation of error sources.
+
+The dormant host opt-in `--generated-q54-fresh-tail-diagnostics` requires
+`--generated-q54-fresh-tail-probe`. Both roles use
+`--generated-q54-fresh-tail-diagnostics-v1`, which binds a distinct selector
+byte to the existing fresh-tail session. The private client result appends
+96 bytes after the existing 196,608 slot bytes: six little-endian
+`<diBBBB>` records carrying actual scale, signed integral `L`, version 1,
+zero-based phase, terminal (0 RMS, 1 MLP), and level (44 RMS/Q10, 52 MLP/Q2).
+Records must arrive in phase-major RMS/MLP order, followed by EOF.
+The supervisor charges the trailer and report workspace and checks scratch
+emptiness, role exits and retirement before publication. Only aggregate
+comparisons reach JSON. Default full and fresh-tail result frames are
+unchanged. Native diagnostic execution remains unqualified.

@@ -1,7 +1,7 @@
 from hashlib import blake2b, sha256
 import json
 from pathlib import Path
-from struct import unpack_from
+from struct import pack, unpack_from
 from types import SimpleNamespace
 
 import numpy as np
@@ -174,8 +174,14 @@ def test_finite_extreme_padding_remains_a_complete_miss(material):
     json.dumps(diagnostics, allow_nan=False)
 
 
-@pytest.mark.parametrize("fault", ["none", "numeric", "fixture", "plan", "nonfinite", "terminal"])
-def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, fault):
+@pytest.mark.parametrize("diagnostics,fault", [
+    (False, "none"), (False, "numeric"), (False, "fixture"), (False, "plan"),
+    (False, "nonfinite"), (False, "terminal"),
+    (True, "none"), (True, "numeric"), (True, "version"), (True, "phase"), (True, "terminal_order"),
+    (True, "level"), (True, "nan_scale"), (True, "inf_scale"), (True, "log_error"),
+    (True, "terminal"), (True, "cleanup"),
+])
+def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, diagnostics, fault):
     from pllm.runtime import benchmark_resources
 
     plan, fixture, clear, _ = material
@@ -188,13 +194,15 @@ def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, fau
     monkeypatch.setattr(upstream.sys, "argv", [
         "q54", "--generated-q54-fresh-tail-probe", str(tmp_path / "probe"), "--provider-plan", str(plan_path),
         "--client-fixture", str(fixture_path), "--scratch", str(scratch),
+        *(["--generated-q54-fresh-tail-diagnostics"] if diagnostics else []),
     ])
     monkeypatch.setattr(upstream.sys, "platform", "darwin")
     monkeypatch.setattr(roles.os, "fstatvfs", lambda fd: SimpleNamespace(f_frsize=4096, f_bavail=3 << 18))
     events = []
 
-    def measure(probe, data, path, scratch_fd, pin, floor, resources, deadline, *, fresh_tail):
+    def measure(probe, data, path, scratch_fd, pin, floor, resources, deadline, *, fresh_tail, **mode):
         assert fresh_tail and data == fixture and path == plan_path and resources is scope
+        assert mode == ({"diagnostics": True} if diagnostics else {})
         roles._check_generated_q54_disk(scratch_fd, floor)
         with plan_path.open("rb") as stream:
             roles._check_q54_plan_fd(stream.fileno(), pin, resources, deadline)
@@ -204,7 +212,26 @@ def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, fau
             actual[1, 0, 0] += 1e-5
         if fault == "nonfinite":
             actual[2, 1, -1] = np.nan
-        return bytearray(actual.tobytes() + b"\0")
+        if fault == "cleanup":
+            (scratch / "residual").touch()
+        trailer = b""
+        if diagnostics:
+            actual[1, 1, -1] = 5e-8
+            records = [
+                [2.0**42 * (1 + (1 + 2 * phase + terminal) * 1e-5), 20 + 2 * phase + terminal,
+                 1, phase, terminal, level]
+                for phase in range(3) for terminal, level in enumerate((44, 52))
+            ]
+            changes = {
+                "version": (2, 2), "phase": (3, 2), "terminal_order": (4, 0), "level": (5, 44),
+                "nan_scale": (0, float("nan")), "inf_scale": (0, float("inf")), "log_error": (1, 1066),
+            }
+            if fault in changes:
+                field, value = changes[fault]
+                records[3][field] = value
+            trailer = b"".join(pack("<diBBBB", *record) for record in records)
+            assert len(trailer) == 96
+        return bytearray(actual.tobytes() + trailer + b"\0")
 
     def stage(record, encode):
         assert record == "result" and events == ["roles", "retire"]
@@ -218,7 +245,7 @@ def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, fau
             raise ValueError("terminal veto")
 
     def scope_for(policy):
-        assert policy.launch_available_bytes == 9_219_388_914
+        assert policy.launch_available_bytes == 9_219_388_914 + (10_600 if diagnostics else 0)
         assert policy.aggregate_rss_bytes == 8 << 30 and policy.allowed_swap_growth_bytes == 0
         return scope
 
@@ -243,14 +270,49 @@ def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, fau
         assert report["client_fixture_sha256"] == upstream._FRESH_TAIL_FIXTURE_PIN[1]
         assert report["admission_estimate"]["fresh_tail_native_estimate"]["key_stage_counts"] == [6, 6, 6]
         assert len(report["terminal_error_components"]) == 3
+        if diagnostics:
+            comparison = report["decode_noise_diagnostics"]
+            assert comparison["version"] == 1
+            assert len(comparison["phases"]) == 3
+            for i, phase in enumerate(comparison["phases"]):
+                assert set(phase) == {"prefix", "rows", "rms", "mlp"}
+                for j, terminal in enumerate(("rms", "mlp")):
+                    value = phase[terminal]
+                    expected_log = 20 + 2 * i + j
+                    proxy = 2.0**(expected_log - 42)
+                    assert value == {
+                        "level": (44, 52)[j], "actual_scale": 2.0**42 * (1 + (1 + 2 * i + j) * 1e-5),
+                        "log_error": expected_log, "rounded_complex_slot_proxy": proxy,
+                        "estimated_injected_real_slot_rms": proxy / np.sqrt(2),
+                        "padding_inactive_neighbors_rms": 0,
+                        "padding_columns_4_to_31_rms": pytest.approx(
+                            5e-8 / np.sqrt(128 * 28) if (i, j) == (1, 1) else 0,
+                        ),
+                    }
+        else:
+            assert "decode_noise_diagnostics" not in report
         assert events == ["roles", "retire", "staged", "handoff"]
     else:
         message = {
             "fixture": "fixture pin", "plan": "provider plan pin",
             "nonfinite": "invalid generated Q54 result", "terminal": "terminal veto",
+            "version": "version, order or level", "phase": "version, order or level",
+            "terminal_order": "version, order or level", "level": "version, order or level",
+            "nan_scale": "scale or log error", "inf_scale": "scale or log error", "log_error": "scale or log error",
+            "cleanup": "diagnostic scratch is not empty",
         }
         with pytest.raises(ValueError, match=message[fault]):
             upstream.main()
         assert capsys.readouterr().out == ""
         assert "handoff" not in events
         assert ("roles" in events) == (fault not in {"fixture", "plan"})
+
+
+@pytest.mark.parametrize("mode", [[], ["--continuation-pre64"], ["--generated-q54-probe", "probe"]])
+def test_decode_diagnostics_requires_fresh_mode(monkeypatch, capsys, mode):
+    monkeypatch.setattr(upstream.sys, "argv", ["q54", *mode, "--generated-q54-fresh-tail-diagnostics"])
+    with pytest.raises(SystemExit) as error:
+        upstream.main()
+    assert error.value.code == 2
+    out = capsys.readouterr()
+    assert not out.out and "requires --generated-q54-fresh-tail-probe" in out.err
