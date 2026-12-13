@@ -187,8 +187,33 @@ PATH="$T:$PATH" RUSTC="$T/rustc" RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build
   shared_circuit::generated_role_packet -- --test-threads=1
 ```
 
-The following isolated test is the acceptance design for the later native
-launcher and transport; no executable two-process entry point exists yet.
+### Darwin arm64 descriptor canary
+
+The private `bumblebee_descriptor_canary` test target self-spawns two roles
+from a single-threaded main. `POSIX_SPAWN_CLOEXEC_DEFAULT` and explicit
+`dup2` actions map `/dev/null` to stdio and one read-only nonblocking
+public-marker pipe to FD 3 (Provider) or FD 4 (Client). Both children must see
+exactly their expected descriptors, file identities and flags. The parent
+keeps an inheritable sentinel open through both spawns and omits it from
+both action lists. Each child must read its exact marker followed by EOF
+before the deadline; success requires both exact PIDs reaped with status 0.
+
+Source only; this canary has not been run. For a later authorized native run:
+
+```sh
+T="$HOME/.rustup/toolchains/1.85.1-aarch64-apple-darwin/bin"
+mkdir -p target
+build_dir=$(mktemp -d "$PWD/target/bumblebee-fd.XXXXXX")
+PATH="$T:$PATH" RUSTC="$T/rustc" CARGO_TARGET_DIR="$build_dir" \
+  "$T/cargo" test --offline --locked -j 1 -p pllm-garble \
+  --test bumblebee_descriptor_canary
+```
+
+This checks descriptor wiring only. Same-UID process inspection, core dumps,
+distinct restricted identities, authenticated dual-DONE publication and
+confidential transport remain separate gates.
+
+### Later confidential transport acceptance design
 
 1. The trusted test parent acts as issuer and launcher. Spawn exactly two
    distinct role processes, Provider and Client, with separate recipient pins,
