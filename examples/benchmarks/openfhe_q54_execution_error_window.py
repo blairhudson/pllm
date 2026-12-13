@@ -1,4 +1,4 @@
-"""Synthetic SSA75/94 rescale contributions to point W and its eight-route mean.
+"""Synthetic SSA69/75/94 rescale contributions to point W and its eight-route mean.
 
 Effective units divide the isolated error at SSA94 by S/a31 and weight each
 term by |clear102|/max|clear102| for its head. The common SSA101 (64*c101),
@@ -11,10 +11,18 @@ common minus sign, so each component combines r94 + 2*x75*(a32/q32)*r75
 before taking magnitude. The scaled quadratic term is then charged
 separately. The mean routes the weighted magnitude upper bounds; it
 assumes no cancellation between different roots.
+
+The separate unit-gain profile follows both uses of SSA75. Write A=x75,
+B=P(x82)=x102 and K=64*c101. With D the local SSA75 error, H its routed
+sum and E the SSA94 error, the perturbed point is
+K*((A+D)**2+E)*P(x82+H). SSA69 adds 8*c73*x74 times its local error to D
+before either path. All three nonlinear terms are charged before averaging
+eight point bounds. This does not certify the end-to-end 0.001 budget.
 """
 
 from dataclasses import dataclass
 from fractions import Fraction as F
+from functools import cache
 from hashlib import sha256
 from struct import unpack_from
 import sys
@@ -40,12 +48,30 @@ POINT_TARGET, MEAN_TARGET = 410, 200
 Q33, Q32 = reciprocal._TEST_BASIS[29], reciprocal._TEST_BASIS[28]
 A32, A31 = Q32 + 3, Q32 - 7
 GAIN94 = F(A32**2, Q32 * A31)
+SECRET = 4096
+GATE = F(1, 1000)
+# Synthetic primes, not the ordered context basis. Choose exact rational
+# recurrence scales so each modeled drop has gain one. At aligned products
+# this assumes exact nominal alignment to the narrower input's scale.
+PRIMES = dict(zip(range(28, 37), reciprocal._TEST_BASIS[21:30], strict=True))
+SCALES = {36: F(PRIMES[36])}
+for towers in range(36, 27, -1):
+    SCALES[towers - 1] = SCALES[towers] ** 2 / PRIMES[towers]
+
+WINDOW = (
+    (5, 75, 4), (0, 75, 76), (5, 77, 4), (5, 78, 4), (0, 77, 79), (5, 80, 16), (0, 80, 81),
+)
 
 OMITTED = (
     "SSA75 via SSA76–93 into SSA102 (and all cross terms with perturbed SSA102)",
     "ciphertext input/encoding, other rescale and key-switch terms, standalone nominal scale drift",
     "SSA101 scalar encoding/rescale, SSA103 alignment/relinearization/rescale, route switch noise",
     "subsequent reciprocal, value, projection, skip and residual-row propagation",
+)
+COUPLED_OMITTED = (
+    "all other rounding, encoding, input, and key-switch errors (including both route windows)",
+    "real nominal scale drift and imperfect alignment; this synthetic profile has exact unit gains",
+    "native residue correlations, downstream reciprocal/value/projection/skip, and residual-row composition",
 )
 
 
@@ -55,8 +81,12 @@ class ClearHead:
     index: int
     x75: bytes
     x102: bytes
+    x74: bytes = b""
+    x82: bytes = b""
+    coefficients: tuple[F, ...] = ()
 
 
+@cache
 def _clear_heads():
     replay = base.generated_replay()
     staged, binding, skip = U._generated_composition_operands()
@@ -77,27 +107,47 @@ def _clear_heads():
                            and local["execution_order"] == U._DELAYED_VALUE_ORDER
                            and result[0] is local["values"][138], "generated window replay differs")
         levels = local["levels"]
-        base.prior.require(tuple(levels[i] for i in (73, 74, 75, 94, 101, 102, 103)) == (34, 33, 32, 31, 30, 28, 27),
-                           "generated window levels differ")
         records = local["records"]
+
         def op(i):
             return unpack_from("<HHH", records[i - 3])
 
-        base.prior.require(tuple(op(i) for i in (75, 94, 101, 102, 103)) ==
-                           ((1, 73, 74), (1, 75, 75), (3, 100, 0), (1, 93, 93), (1, 101, 102))
-                           and all(op(i) == (0, i - 1, i - 1) for i in range(95, 101)),
-                           "generated numerator/weight flow differs")
-        offsets = {103: (0,)}
-        for ssa in range(104, 111):
+        graph = (
+            (1, 54, 54), *((0, i - 1, i - 1) for i in range(70, 73)), (3, 72, 0), (1, 68, 68),
+            (1, 73, 74), *WINDOW,
+            (4, 82, 0), (2, 83, 0), (2, 84, 0), (1, 84, 84), (2, 86, 0),
+            (2, 87, 0), (1, 85, 88), (1, 87, 87), (2, 90, 0), (2, 91, 0), (1, 89, 92),
+            (1, 75, 75), *((0, i - 1, i - 1) for i in range(95, 101)), (3, 100, 0),
+            (1, 93, 93), (1, 101, 102), *((code, left + 28, rhs if code == 5 else rhs + 28)
+                                          for code, left, rhs in WINDOW),
+        )
+        cuts = (35,) * 4 + (34, 33) + (32,) * 11 + (31,) * 3 + (30,) * 4 + (29,) + (31,) * 7 + (30, 28) + (27,) * 8
+        base.prior.require(tuple(map(op, range(69, 111))) == graph and tuple(levels[69:111]) == cuts
+                           and tuple(levels[i] for i in (54, 68)) == (36, 34),
+                           "generated coupled window graph or levels differ")
+        offsets = {75: (0,), 103: (0,)}
+        physical = []
+        for ssa in (*range(76, 83), *range(104, 111)):
             opcode, left, rhs = op(ssa)
-            base.prior.require(opcode in (0, 5), "generated W route opcode differs")
+            if opcode == 5:
+                steps = U.ROTATION_CHAINS.get(rhs, (rhs,))
+                base.prior.require(sum(steps) == rhs, "generated W physical route offset differs")
+                physical.extend(steps)
             offsets[ssa] = offsets[left] + offsets[rhs] if opcode == 0 else tuple(x + rhs for x in offsets[left])
-        base.prior.require(tuple(sorted(offsets[110])) == ROUTES
+        base.prior.require(offsets[82] == offsets[110] == ROUTES and physical == [4] * 14
                            and len(reciprocal._window_switches(reference)) == 7, "generated W routes differ")
-        x75, x102 = (np.asarray(local["values"][i], dtype="<f8", order="C").tobytes() for i in (75, 102))
+        coefficients = []
+        for ssa in (73, 84, 85, 87, 88, 91, 92, 101):
+            lanes = np.frombuffer(records[ssa - 3], "<f8", offset=6)
+            base.prior.require(len(lanes) == (U.SLOTS if ssa in (73, 101) else 1)
+                               and np.all(lanes == lanes[0]), "window scalar differs by lane")
+            coefficients.append(F(float(lanes[0])))
+
+        x74, x75, x82, x102 = (np.asarray(local["values"][i], dtype="<f8", order="C").tobytes()
+                               for i in (74, 75, 82, 102))
         base.prior.require(sha256(x102).hexdigest() == reference.input_cuts[2].digest,
                            "generated SSA102 clear endpoint digest differs")
-        captured.append(ClearHead(reference.phase, reference.index, x75, x102))
+        captured.append(ClearHead(reference.phase, reference.index, x75, x102, x74, x82, tuple(coefficients)))
 
     previous = sys.getprofile()
     sys.setprofile(observe)
@@ -263,13 +313,189 @@ def _generated_head(head, ordinal, arm):
     return _measure(head, measured)
 
 
+def _fixed(value):
+    value *= Q
+    return value.numerator // value.denominator, _up(value.numerator, value.denominator)
+
+
+def _add(a, b):
+    return a[0] + b[0], a[1] + b[1]
+
+
+def _mul(a, b):
+    products = tuple(x * y for x in a for y in b)
+    return min(products) // Q, _up(max(products), Q)
+
+
+def _mag(a):
+    return max(map(abs, a))
+
+
+def _poly_mul(a, b):
+    out = [(0, 0)] * (len(a) + len(b) - 1)
+    for i, x in enumerate(a):
+        for j, y in enumerate(b):
+            out[i + j] = _add(out[i + j], _mul(x, y))
+    return tuple(out)
+
+
+@cache
+def _factor_taylor(clear82, constants):
+    """Signed Taylor coefficients of the checked SSA83–93→102 graph."""
+    c84, c85, c87, c88, c91, c92 = map(_fixed, constants)
+    neg82 = -clear82[1], -clear82[0]
+    x84 = (_add(neg82, c84), (-Q, -Q))
+    x85 = (_add(x84[0], c85), x84[1])
+    x86 = _poly_mul(x84, x84)
+    x87 = (_add(x86[0], c87), *x86[1:])
+    x88 = (_add(x87[0], c88), *x87[1:])
+    x89 = _poly_mul(x85, x88)
+    x90 = _poly_mul(x87, x87)
+    x92 = (_add(_add(x90[0], c91), c92), *x90[1:])
+    x93 = _poly_mul(x89, x92)
+    return _poly_mul(x93, x93)
+
+
+def _positive_mul(a, b):
+    return _up(a * b, Q)
+
+
+def _remainders(a, b, k, derivative, higher, same, total, own94):
+    """Q50 upper bounds: pure numerator, pure factor, then their cross term."""
+    polynomial = 0
+    for coefficient in reversed(higher):
+        polynomial = coefficient + _positive_mul(polynomial, total)
+    factor = _positive_mul(polynomial, _positive_mul(total, total))
+    square = _positive_mul(same, same)
+    numerator_change = _positive_mul(2 * a, same) + square + own94
+    factor_change = _positive_mul(derivative, total) + factor
+    return (
+        _positive_mul(k, _positive_mul(b, square)),
+        _positive_mul(k, _positive_mul(_positive_mul(a, a), factor)),
+        _positive_mul(k, _positive_mul(numerator_change, factor_change)),
+    )
+
+
+def _weighted_complex(value, coefficient):
+    x, y, error = value
+    lo, hi = coefficient
+    center = (lo + hi) // 2
+    uncertainty = max(center - lo, hi - center)
+    radius = _up(abs(center) * error + uncertainty * (_sqrt_up(x, y) + error), Q) + 2
+    return center * x // Q, center * y // Q, radius
+
+
+def _combined_magnitude(*terms):
+    x, y, error = map(sum, zip(*terms, strict=True))
+    return _sqrt_up(x, y) + error
+
+
+def _rounding_orbit(components, roots, towers):
+    scale = SCALES[towers]
+
+    def normalized(real, imag, error, root):
+        return (-real[root] * scale.denominator // scale.numerator,
+                -imag[root] * scale.denominator // scale.numerator,
+                _up(error * scale.denominator, scale.numerator) + 2)
+
+    return [tuple(normalized(*part, root) for part in components) for root in roots]
+
+
+@dataclass(frozen=True)
+class CoupledBudget:
+    point: int
+    mean: int
+    inactive_point: int
+    inactive_mean: int
+    numerator: int
+    factor: int
+    cross: int
+
+
+def _coupled_measure(head, components):
+    c73, *constants, c101 = head.coefficients
+    k = _fixed(64 * c101)
+    x75, x82, x102 = map(_clear_fixed, (head.x75, head.x82, head.x102))
+    # SSA69 goes through three doublings, the SSA73 plaintext multiplier
+    # and the aligned SSA75 product with untouched x74.
+    lift69 = [_mul(_fixed(8 * c73), a) for a in _clear_fixed(head.x74)]
+    coefficients = []
+    for a, z, b in zip(x75, x82, x102, strict=True):
+        _, slope, *higher = _factor_taylor(z, tuple(constants))
+        square = _mul(a, a)
+        numerator = _mul(k, b)
+        factor = _mul(_mul(k, square), slope)
+        direct = _mul(_add(a, a), numerator)
+        coefficients.append((_add(direct, factor), factor, numerator, _mag(a), _mag(b),
+                             _mag(slope), tuple(map(_mag, higher))))
+    slots = len(x75)
+    active = np.tile(U._layout(head.phase.active_rows, head.phase.prefix)[1].ravel(), slots // base.prior.STRIDE)
+    roots = residual._slot_roots(base.N)
+    extrema = {arm: [0] * 7 for arm in ("coupled75+94", "via69", "joint")}
+    for orbit in (roots, tuple(base.N - 1 - r for r in roots)):
+        e69, e75, e94 = (_rounding_orbit(components[site], orbit, towers)
+                         for site, towers in ((69, 35), (75, 32), (94, 31)))
+        via69 = [tuple(_weighted_complex(part, lift69[j % slots]) for part in pair)
+                 for j, pair in enumerate(e69)]
+        zero = [(0, 0, 0), (0, 0, 0)]
+        for arm in extrema:
+            source = e75 if arm == "coupled75+94" else via69
+            if arm == "joint":
+                source = [tuple((x + u, y + v, e + f) for (x, y, e), (u, v, f) in zip(a, b, strict=True))
+                          for a, b in zip(e75, via69, strict=True)]
+            drop94 = e94 if arm != "via69" else [zero] * len(orbit)
+            radii = [sum(s * _combined_magnitude(part) for s, part in zip((1, SECRET), pair, strict=True))
+                     for pair in source]
+            bounds = []
+            for j, pair in enumerate(source):
+                same, shifted, weight94, a, b, slope, higher = coefficients[j % slots]
+                # Preserve same-root signed combination within each component;
+                # other roots may have unrelated secret values and phases.
+                linear = sum(s * _combined_magnitude(_weighted_complex(x, same), _weighted_complex(y, weight94))
+                             for s, x, y in zip((1, SECRET), pair, drop94[j], strict=True))
+                other = sum(radii[(j + h) % len(orbit)] for h in ROUTES[1:])
+                linear += _positive_mul(_mag(shifted), other)
+                own94 = sum(s * _combined_magnitude(p) for s, p in zip((1, SECRET), drop94[j], strict=True))
+                remainder = _remainders(a, b, _mag(k), slope, higher, radii[j], radii[j] + other, own94)
+                extrema[arm][4:] = [max(x, y) for x, y in zip(extrema[arm][4:], remainder, strict=True)]
+                bounds.append(linear + sum(remainder))
+            means = [_up(sum(bounds[(j + h) % len(orbit)] for h in ROUTES), len(ROUTES)) for j in range(len(orbit))]
+            maxima = [max(bounds), max(means), max(v for j, v in enumerate(bounds) if not active[j % slots]),
+                      max(v for j, v in enumerate(means) if not active[j % slots])]
+            extrema[arm][:4] = [max(x, y) for x, y in zip(extrema[arm][:4], maxima, strict=True)]
+    return {arm: CoupledBudget(*values) for arm, values in extrema.items()}
+
+
+@cache
+def _cluster_part(prime, roots, amplitude, sign):
+    return _eval_centered(tuple(sign * c for c in _concentrated(prime, roots, amplitude)), prime)
+
+
+def _coupled_head(head, ordinal):
+    # Deliberately cluster near maximal direct upstream leverage in the last
+    # embedding replica. Centered-integer fixtures are independently chosen
+    # at all three drops; no claim that one execution realizes this tuple.
+    x74, x75, x102 = map(_clear_fixed, (head.x74, head.x75, head.x102))
+    slot = max(range(len(x74)), key=lambda j: _mag(x74[j]) * _mag(x75[j]) * _mag(x102[j]))
+    orbit = residual._slot_roots(base.N)
+    j = len(orbit) - len(x74) + slot
+    roots = tuple(orbit[(j + h) % len(orbit)] for h in ROUTES)
+    components = {
+        site: (_eval_centered(_sparse(PRIMES[q], ordinal, sign), PRIMES[q]),
+               _cluster_part(PRIMES[q], roots, amplitude, sign))
+        for site, q, amplitude, sign in ((69, 36, 128, 1), (75, 33, 128, -1), (94, 32, 112, 1))
+    }
+    return _coupled_measure(head, components)
+
+
 def main():
     start = perf_counter()
     clear = _clear_heads()
     print(f"Verified generated clear replay: {perf_counter() - start:.2f}s.")
     print(f"Generated synthetic only: six heads × four directed transforms at N={base.N} per arm.")
     print(f"Effective targets: point W <= {POINT_TARGET}, eight-route mean <= {MEAN_TARGET}.")
-    print(f"Synthetic gain94 = {GAIN94}; no live qualification.")
+    print(f"Legacy synthetic arms outside drift profile: gain94 = {GAIN94}, "
+          f"|gain94 - 1| = {float(abs(GAIN94 - 1)):.4g} > {float(base.DRIFT):.4g}.")
     for arm in ("sparse", "single", "cluster"):
         start = perf_counter()
         heads = [_generated_head(head, ordinal, arm) for ordinal, head in enumerate(clear)]
@@ -284,6 +510,16 @@ def main():
                   f"(ceil in 1e-9): {rounded}; upper bounds within targets: "
                   f"{point <= POINT_TARGET * Q}/{mean <= MEAN_TARGET * Q}")
     print("Omitted: " + "; ".join(OMITTED))
+    print(f"Synthetic unit-gain arms, S={SECRET}: local point SSA103 and eight-route mean SSA110/8; gate {GATE}.")
+    print("An upper bound above the gate is uncertified, not a proven failure; the full budget remains uncertified.")
+    for ordinal, head in enumerate(clear):
+        for arm, budget in _coupled_head(head, ordinal).items():
+            bounds = [F(getattr(budget, field), Q) for field in CoupledBudget.__dataclass_fields__]
+            status = ["within gate" if value <= GATE else "uncertified" for value in bounds[:2]]
+            print(f"  prefix={head.phase.prefix} head={head.index} {arm}: "
+                  f"point/mean {status}; point/mean, inactive point/mean, numerator/factor/cross "
+                  f"(ceil in 1e-12): {[_up(v.numerator * 10**12, v.denominator) for v in bounds]}")
+    print("Unit-gain omissions: " + "; ".join(COUPLED_OMITTED))
 
 
 if __name__ == "__main__":

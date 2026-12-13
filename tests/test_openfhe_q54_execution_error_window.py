@@ -121,3 +121,93 @@ def test_concentrated_fixtures_discriminate_point_and_mean_budgets():
     assert cluster.point > 410 * Q and cluster.mean > 200 * Q
     assert single.point < single.separate_point and cluster.mean < cluster.separate_mean
     assert 0 < single.nonlinear < Q and 0 < cluster.nonlinear < Q
+
+
+def test_coupled_arm_uses_distinct_unit_gain_profile():
+    assert abs(window.GAIN94 - 1) > window.base.DRIFT
+    assert len(set(window.PRIMES.values())) == 9
+    for q, prime in window.PRIMES.items():
+        assert window.SCALES[q] ** 2 / (prime * window.SCALES[q - 1]) == 1
+    assert window.SECRET == 4096 and window.GATE == F(1, 1000)
+
+
+@pytest.mark.parametrize("arm", ["coupled75+94", "via69", "joint"])
+def test_directed_remainders_enclose_independent_exact_eight_route_perturbations(arm):
+    c73, c84, c85, c87, c88, c91, c92, c101 = window._clear_heads()[0].coefficients
+    constants = c84, c85, c87, c88, c91, c92
+    clear = [F(j + 1, 100) for j in range(8)]
+    x74 = [F(2 * j + 1, 32) for j in range(8)]
+    own75 = [F((-1) ** j * (j + 1), 7000) for j in range(8)]
+    via69 = [8 * c73 * x74[j] * F(j + 3, 11000) for j in range(8)]
+    d94 = F(-1, 6000) if arm != "via69" else F(0)
+    errors = [a + b if arm == "joint" else a if arm == "coupled75+94" else b
+              for a, b in zip(own75, via69, strict=True)]
+    a, same, z, total = clear[0], errors[0], sum(clear), sum(errors)
+    k = 64 * c101
+
+    def factor(x):
+        return ((c84 + c85 - x) * ((c84 - x) ** 2 + c87 + c88)
+                * (((c84 - x) ** 2 + c87) ** 2 + c91 + c92)) ** 2
+
+    b = factor(z)
+    taylor = window._factor_taylor(window._fixed(z), constants)
+    assert F(taylor[0][0], Q) <= b <= F(taylor[0][1], Q)
+    linear_factor = tuple(F(edge, Q) * total for edge in taylor[1])
+    linear_factor = min(linear_factor), max(linear_factor)
+    change_factor = factor(z + total) - b
+    numerator, nonlinear_factor, cross = (F(bound, Q) for bound in window._remainders(
+        *(window._mag(window._fixed(v)) for v in (a, b, k)),
+        window._mag(taylor[1]), tuple(map(window._mag, taylor[2:])),
+        *(window._mag(window._fixed(v)) for v in (same, sum(map(abs, errors)), d94)),
+    ))
+    assert abs(k * b * same**2) <= numerator
+    assert max(abs(k * a**2 * (change_factor - edge)) for edge in linear_factor) <= nonlinear_factor
+    assert abs(k * (2 * a * same + same**2 + d94) * change_factor) <= cross
+    expected = k * (((a + same)**2 + d94) * factor(z + total) - a**2 * b)
+    linear = [k * (b * (2 * a * same + d94) + a**2 * edge) for edge in linear_factor]
+    assert max(abs(expected - endpoint) for endpoint in linear) <= numerator + nonlinear_factor + cross
+    assert cross > 0
+
+
+def test_same_root_linear_combination_preserves_sign_and_complex_error():
+    same = (Q // 4, Q // 4)
+    t94 = (Q // 2, Q // 2)
+    e75 = (Q // 16, -Q // 8, 2)
+    e94 = (-Q // 32, Q // 16, 2)
+    magnitude = window._combined_magnitude(window._weighted_complex(e75, same), window._weighted_complex(e94, t94))
+    assert 0 < magnitude < 10
+
+
+def test_coupled_bounds_keep_shifted_perturbations_on_inactive_roots(monkeypatch):
+    head = window._clear_heads()[0]
+    n = 64
+    orbit = window.residual._slot_roots(n)
+    monkeypatch.setattr(window.base, "N", n)
+    monkeypatch.setattr(window.residual, "_slot_roots", lambda size: orbit)
+    active = window.U._layout(head.phase.active_rows, head.phase.prefix)[1].ravel()
+    target = next(j for j in range(len(orbit)) if not active[j])
+    source = (target + 4) % len(orbit)
+    # Inject only a known real SSA75 perturbation in the reflected orbit.
+    # The chosen target is shifted-only: its numerator does not change.
+    real = [0] * n
+    real[n - 1 - orbit[source]] = Q
+    zero = ([0] * n, [0] * n, 0)
+    components = {69: (zero, zero), 75: ((real, zero[1], 0), zero), 94: (zero, zero)}
+    _, c84, c85, c87, c88, c91, c92, c101 = head.coefficients
+    a = F(1, 32)
+    b = 8 * a
+
+    def factor(x):
+        square = (c84 - x)**2
+        return ((c85 + c84 - x) * (square + c87 + c88) * ((square + c87)**2 + c91 + c92))**2
+
+    volume = (2, window.base.prior.SLOTS)
+    def constant(value):
+        return np.full(volume, float(value), dtype="<f8").tobytes()
+
+    head = window.ClearHead(head.phase, head.index, constant(a), constant(factor(b)), head.x74, constant(b),
+                            head.coefficients)
+    budget = window._coupled_measure(head, components)["coupled75+94"]
+    change = abs(64 * c101 * a**2 * (factor(b - 1 / window.SCALES[32]) - factor(b)))
+    assert 0 < change <= F(budget.inactive_point, Q)
+    assert F(budget.point, Q) >= F(budget.mean, Q) > 0
