@@ -108,12 +108,22 @@ controls establish otherwise. Review descriptor inheritance, restrict debugging
 and dumps, and explicitly accept residual kernel copies before implementation;
 memory locking alone would not remove them.
 
-## Next validation
+## Validation
 
-First build/run only `shared_circuit::generated_role_packet` tests with the
-existing lock; check the new fixed metadata order, role lengths and refusal
-definitions alongside the linked codec regressions. Then review dependency and
-native launch/descriptor design before adding either. Qualify AEAD with RFC
+At `1674b587`, the existing lock passed all ten
+`shared_circuit::generated_role_packet` tests (four admission, six codec):
+
+```sh
+# Use the rustup Cargo proxy with the matching 1.85.1 rustc on PATH.
+RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build_dir" \
+  cargo +1.85.1 test --locked -j 1 -p pllm-garble --lib \
+  shared_circuit::generated_role_packet -- --test-threads=1
+```
+
+The command exited zero, swap usage and swapouts stayed flat, and the
+build and test processes retired. These tests exercise local metadata and
+role packets. Review dependency and native launch/descriptor design before
+adding either. Qualify AEAD with RFC
 8439 known-answer tests, full-byte/AAD substitutions and exact-length tests.
 Qualify the isolated generated launch with wrong endpoint/role/issuance/context,
 replay, expiry, extra descriptor inheritance, early EOF, blocked/partial I/O,
