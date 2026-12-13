@@ -15,6 +15,7 @@ from ._authenticated_source_file import (
     _AuthenticatedSourceFile,
     _FileBounds,
     _ReadAllowance,
+    _SelectedFile,
     _check_cancel,
     _requirements,
     _validate_row,
@@ -149,7 +150,7 @@ class _Bf16RowBinding:
     spans: tuple[_Bf16RowSpan, ...]
 
 
-def _row_bundle_geometry(binding):
+def _snapshot_row_bundle(binding):
     def label(value):
         return type(value) is str and 0 < len(value) <= 1024 and "\0" not in value
 
@@ -157,8 +158,10 @@ def _row_bundle_geometry(binding):
         return (type(value) is tuple and 1 <= len(value) <= 2
                 and all(type(dim) is int and 0 < dim <= binding.shard_size for dim in value))
 
-    if (type(binding) is not _Bf16RowBinding
-            or type(binding.revision) is not str or len(binding.revision) != 40
+    if type(binding) is not _Bf16RowBinding:
+        raise ValueError("invalid BF16 row bundle binding")
+    binding = replace(binding)
+    if (type(binding.revision) is not str or len(binding.revision) != 40
             or any(c not in "0123456789abcdef" for c in binding.revision)
             or any(type(pin) is not bytes or len(pin) != 32 for pin in
                    (binding.config_sha256, binding.plan_sha256, binding.shard_sha256))
@@ -180,10 +183,12 @@ def _row_bundle_geometry(binding):
             raise ValueError("invalid row bundle tensor inventory")
         inventory[name] = (dims, dtype)
 
-    ranges = []
+    spans, ranges = [], []
     for span in binding.spans:
-        if (type(span) is not _Bf16RowSpan
-                or not all(label(part) for part in (span.operation, span.phase, span.role, span.name))
+        if type(span) is not _Bf16RowSpan:
+            raise ValueError("invalid BF16 row span layout or tensor")
+        span = replace(span)
+        if (not all(label(part) for part in (span.operation, span.phase, span.role, span.name))
                 or type(span.layout) is not str or span.layout != "BF16-LE-C"
                 or not shape(span.shape) or inventory.get(span.name) != (span.shape, "BF16")):
             raise ValueError("invalid BF16 row span layout or tensor")
@@ -196,8 +201,10 @@ def _row_bundle_geometry(binding):
         length = count * row_bytes
         if length > _LEAF_BYTES:
             raise ValueError("BF16 row span exceeds one frame")
+        spans.append(span)
         ranges.append((span.name, first * row_bytes, length))
-    return inventory, tuple(ranges)
+    # Every shared leaf of the validated snapshot is an exact immutable builtin.
+    return replace(binding, spans=tuple(spans)), inventory, tuple(ranges)
 
 
 class _Bf16RowRequest:
@@ -211,10 +218,24 @@ class _Bf16RowRequest:
     """
 
     __slots__ = ("_binding", "_row", "_logical", "_identity", "_header_limit", "_quote",
-                 "_generation", "_lock", "_live", "_spent")
+                 "_generation", "_lock", "_live", "_state")
+
+    def __new__(cls, *args, **kwargs):
+        request = super().__new__(cls)
+        request._generation, request._lock = object(), threading.Lock()
+        request._live, request._state = True, "new"
+        return request
 
     def __init__(self, binding, row, *, logical_path, logical_identity, header_limit):
-        inventory, ranges = _row_bundle_geometry(binding)
+        with self._lock:
+            if self._state != "new":
+                raise ValueError("BF16 row request initialization already attempted")
+            # Claim before snapshotting; even failed initialization cannot be retried.
+            self._state = "initializing"
+        binding, inventory, ranges = _snapshot_row_bundle(binding)
+        if type(row) is not _SelectedFile:
+            raise ValueError("expected one trusted selected file row")
+        row = replace(row)
         _validate_row(row)
         if (row.size != binding.shard_size or row.sha256 != binding.shard_sha256
                 or type(logical_path) is not str or not 0 < len(logical_path) <= 4096
@@ -239,15 +260,15 @@ class _Bf16RowRequest:
         )
         self._binding, self._row = binding, row
         self._logical, self._identity, self._header_limit = logical, logical_identity, header_limit
-        self._generation, self._lock = object(), threading.Lock()
-        self._live, self._spent = True, False
+        with self._lock:
+            self._state = "ready"
 
     def __reduce_ex__(self, protocol):
         raise TypeError("BF16 row request cannot be copied or serialized")
 
     @property
     def quote(self):
-        return self._quote
+        return replace(self._quote)
 
     @property
     def generation(self):
@@ -278,14 +299,19 @@ class _Bf16RowRequest:
     def consume(self, binding, *, generation, grant, cancelled=None):
         """Burn before source work; return immutable frames in bound span order."""
         with self._lock:
-            if self._spent:
+            if self._state == "spent":
                 raise ValueError("BF16 row request already spent")
-            self._spent = True
+            if self._state != "ready":
+                raise ValueError("BF16 row request is not initialized")
+            self._state = "spent"
             self._check_live(generation)
-        inventory, ranges = _row_bundle_geometry(binding)
+        binding, inventory, ranges = _snapshot_row_bundle(binding)
         if binding != self._binding:
             raise ValueError("BF16 row request binding differs")
-        if type(grant) is not _ImportBound or any(
+        if type(grant) is not _ImportBound:
+            raise ValueError("BF16 row request is unfunded")
+        grant = replace(grant)
+        if any(
                 type(getattr(grant, field.name)) is not int
                 or getattr(grant, field.name) < getattr(self._quote, field.name)
                 for field in fields(_ImportBound)):

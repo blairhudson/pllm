@@ -10,8 +10,9 @@ import sys
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import astuple, replace
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,7 @@ from pllm import model_loader
 from pllm.configuration import Model
 from pllm.deployment import resources as ledger
 from pllm.runtime import benchmark_memory, checkpoint_shards, source_io
+from pllm.runtime import _authenticated_safetensors as safetensors
 from pllm.runtime import _authenticated_source_file as source
 from pllm.runtime._authenticated_safetensors import (
     _Bf16RowBinding,
@@ -68,13 +70,13 @@ def bf16_slice(tmp_path):
     logical.symlink_to(blob.name)
     identity = source_io._checkpoint_identity(logical)
     row = source._SelectedFile(str(blob), blob.name, len(raw), identity[6:], binding.shard_sha256)
+    admission = dict(logical_path=str(logical), logical_identity=identity, header_limit=2 * LEAF)
 
     def issue(expected=binding, selected=row):
-        return _Bf16RowRequest(expected, selected, logical_path=str(logical),
-                               logical_identity=identity, header_limit=2 * LEAF)
+        return _Bf16RowRequest(expected, selected, **admission)
 
     return SimpleNamespace(issue=issue, binding=binding, row=row, blob=blob,
-                           logical=logical, raw=raw, data_start=8 + len(header))
+                           logical=logical, raw=raw, data_start=8 + len(header), admission=admission)
 
 
 def _consume_bf16(request, binding, **overrides):
@@ -260,10 +262,138 @@ def test_bf16_slice_rejects_copy_and_concurrent_consume(bf16_slice, monkeypatch)
                 future = executor.submit(_consume_bf16, request, binding)
                 with pytest.raises(ValueError, match="already spent"):
                     future.result(timeout=5)
+                future = executor.submit(
+                    request.__init__, binding, bf16_slice.row, **bf16_slice.admission,
+                )
+                with pytest.raises(ValueError, match="initialization already attempted"):
+                    future.result(timeout=5)
             return read(owner, offset, size, **kwargs)
 
         monkeypatch.setattr(source._AuthenticatedSourceFile, "read_verified", race)
         assert len(_consume_bf16(request, binding)) == 3
+
+
+@pytest.mark.parametrize("consume_first", [False, True])
+def test_bf16_slice_cannot_reinitialize_invalidated_request(bf16_slice, consume_first):
+    fixture = bf16_slice
+    request = fixture.issue()
+    generation, grant = request.generation, request.quote
+    if consume_first:
+        assert len(_consume_bf16(request, fixture.binding)) == 3
+    request.invalidate()
+    with pytest.raises(ValueError, match="initialization already attempted"):
+        request.__init__(fixture.binding, fixture.row, **fixture.admission)
+    assert request.generation is generation
+    with pytest.raises(ValueError, match="already spent|generation is stale"):
+        request.consume(fixture.binding, generation=generation, grant=grant)
+
+
+def test_bf16_slice_only_one_initialization_can_claim_request(bf16_slice, monkeypatch):
+    fixture = bf16_slice
+    request = _Bf16RowRequest.__new__(_Bf16RowRequest)
+    snapshot = safetensors._snapshot_row_bundle
+    started, proceed = Event(), Event()
+
+    def pause_snapshot(binding):
+        started.set()
+        assert proceed.wait(timeout=5)
+        return snapshot(binding)
+
+    monkeypatch.setattr(safetensors, "_snapshot_row_bundle", pause_snapshot)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(request.__init__, fixture.binding, fixture.row, **fixture.admission)
+        try:
+            assert started.wait(timeout=5)
+            with pytest.raises(ValueError, match="initialization already attempted"):
+                request.__init__(fixture.binding, fixture.row, **fixture.admission)
+            request.invalidate()
+        finally:
+            proceed.set()
+        first.result(timeout=5)
+    with pytest.raises(ValueError, match="generation is stale"):
+        _consume_bf16(request, fixture.binding)
+
+
+@pytest.mark.parametrize("record", ["binding", "span"])
+def test_bf16_slice_cannot_rebind_issued_pins_by_reinitializing(bf16_slice, monkeypatch, record):
+    fixture = bf16_slice
+    request = fixture.issue()
+    binding = fixture.binding
+    if record == "span":
+        span = binding.spans[0]
+        span.__init__(span.operation, span.phase, span.role, span.name,
+                      span.layout, span.shape, 0, 1)
+    else:
+        binding.__init__(binding.revision, bytes(32), binding.plan_sha256,
+                         binding.shard_name, binding.shard_size, binding.shard_sha256,
+                         binding.inventory, binding.spans)
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("opened source after the issued binding was changed")
+
+    monkeypatch.setattr(os, "open", unexpected_open)
+    with pytest.raises(ValueError, match="binding differs"):
+        _consume_bf16(request, fixture.binding)
+
+
+@pytest.mark.parametrize("cancel_after_close", [False, True])
+def test_bf16_slice_snapshots_caller_records_and_keeps_cancellation(
+        bf16_slice, monkeypatch, cancel_after_close):
+    fixture = bf16_slice
+    original = replace(fixture.binding, spans=tuple(map(replace, fixture.binding.spans)))
+    request = fixture.issue()
+    presented = replace(original, spans=tuple(map(replace, original.spans)))
+    quote = request.quote
+    issued, mutated, retired = [], False, []
+    close = source._AuthenticatedSourceFile.close
+
+    def track_close(owner):
+        retired.append(close(owner))
+        return retired[-1]
+
+    def cancelled():
+        nonlocal mutated
+        if not mutated:
+            mutated = True
+            for binding in (fixture.binding, presented):
+                span = binding.spans[0]
+                span.__init__(span.operation, span.phase, span.role, span.name,
+                              span.layout, span.shape, 0, 1)
+                binding.__init__("b" * 40, bytes(32), bytes(32), "other.safetensors",
+                                 9, bytes(32), binding.inventory, binding.spans)
+            row = fixture.row
+            row.__init__(str(fixture.blob.with_suffix(".other")), "blob.other",
+                         row.size, row.identity, bytes(32))
+            quote.__init__(*astuple(replace(quote, append_payload_peak_bytes=0)))
+        return cancel_after_close and bool(retired)
+
+    monkeypatch.setattr(source._AuthenticatedSourceFile, "close", track_close)
+    if cancel_after_close:
+        with pytest.raises(source._SourceFileError, match="source operation cancelled"):
+            issued.append(_consume_bf16(request, presented, grant=quote, cancelled=cancelled))
+        assert issued == []
+    else:
+        bundle = _consume_bf16(request, presented, grant=quote, cancelled=cancelled)
+        assert bundle == (struct.pack("<8H", *range(0x3F11, 0x3F19)),
+                          struct.pack("<8H", *range(0x4011, 0x4019)), b"\x81\xbf")
+    assert mutated and retired == [True]
+    with pytest.raises(ValueError, match="already spent"):
+        _consume_bf16(request, original)
+
+
+def test_bf16_slice_inspection_quote_cannot_lower_required_grant(bf16_slice, monkeypatch):
+    request = bf16_slice.issue()
+    quote = request.quote
+    required = quote.append_payload_peak_bytes
+    quote.__init__(*astuple(replace(quote, append_payload_peak_bytes=0)))
+    assert request.quote.append_payload_peak_bytes == required == 131202
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("opened source with an underfunded retained-byte grant")
+
+    monkeypatch.setattr(os, "open", unexpected_open)
+    with pytest.raises(ValueError, match="unfunded"):
+        _consume_bf16(request, bf16_slice.binding, grant=quote)
 
 
 @pytest.mark.parametrize(("fault", "message", "frame_count"), [
