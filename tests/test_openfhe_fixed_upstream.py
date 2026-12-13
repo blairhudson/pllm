@@ -1172,6 +1172,29 @@ def test_q54_epoch_wire_golden(sealed):
     assert ast.literal_eval(legacy_ack) == chr(122) + legacy_hex
 
 
+def test_generated_q54_ssa3_public_drop_source(sealed):
+    candidate, _, _ = sealed
+    for _, _, _, program, _ in candidate.phases:
+        records = upstream._audit_packed_wire(program, "generated SSA3 public drop")
+        assert unpack_from("<HHH", records[0]) == (1, 0, 1)  # Multiply Q and K.
+    parser = (Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh/q54_parser_test.cpp").read_text()
+    selector = "check_generated_q54_ssa3_public_drop"
+    assert f'argc == 3 && selector == "{selector}"' in parser
+    assert 'argc == 3 && selector == "check_generated_q54_public_centered_drop"' in parser
+    fixture = parser.split("void check_q54_ssa3_public_drop(", 1)[1].split("std::string q54_delayed_admission", 1)[0]
+    assert "before_towers = 43, before_level = 11, after_towers = 42, after_level = 12" in fixture
+    assert "2 * 42 * composed_ring == 11010048" in fixture
+    assert "q[before_towers - 1]" in fixture and "GetModReduceFactor(before_towers - 1)" in fixture
+    assert 'expect_refusal(context, "wrong Q54 SSA3 divisor"' in fixture
+    assert fixture.count("check_no_keys(context)") == 2
+    drop = parser.split("void run_q54_public_drop(", 1)[1].split("void check_q54_delayed_public_drop(", 1)[0]
+    assert "basis->GetParams()[after.towers - 1]" in drop  # q[41] quotient wrap.
+    assert drop.index("q54_drop_addresses(fixture)") < drop.index("ModReduceInternalInPlace")
+    assert "q54_round_drop(input(component, (i + 1) / spacing - 1), divisor)" in drop
+    assert "++checked_words" in drop
+    assert "cout" not in fixture + drop and "cerr" not in fixture + drop
+
+
 @pytest.fixture(scope="module")
 def q54_reference():
     staged, binding, _ = upstream._generated_composition_operands()
