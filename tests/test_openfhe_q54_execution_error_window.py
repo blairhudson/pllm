@@ -305,3 +305,29 @@ def test_suffix_rows_discriminate_generic_and_coupled_joint_bounds():
     assert tuple(bound <= window.GATE for bound in existing) == (True,) * 4 + (False,) * 2
     assert tuple(generic <= window.GATE for generic, _ in rows) == (True,) * 4 + (False,) * 2
     assert max(coupled for _, coupled in rows) < F(44, 100000)
+
+    base = window.base
+    coupled = tuple(bound for _, bound in radii)
+    charged = window._charged_rows(replay, coupled)
+    assert tuple(row.ideal for row in charged) == tuple(bound for _, bound in rows)
+    assert max(row.total for row in charged) < window.GATE
+    cursor = 0
+    skip = base.prior.ROW_NORM * base.E + 39 * base.N / base.D
+    for pair, head in enumerate(replay.heads[::2]):
+        projected = sum(base._project(h, p, radius) for h, p, radius in
+                        zip(replay.heads[2 * pair:2 * pair + 2], replay.projections,
+                            coupled[2 * pair:2 * pair + 2], strict=True))
+        for row, clear in zip(charged[cursor:cursor + head.phase.active_rows],
+                              replay.clear_rows[cursor:cursor + head.phase.active_rows], strict=True):
+            assert row.skip_charge == skip / 4
+            assert row.projection_charge == projected / 4 - (row.ideal - clear) > 0
+            assert row.total == clear + (projected + skip) / 4
+        cursor += head.phase.active_rows
+    assert cursor == 6
+
+    cap = window._charged_headroom(replay, coupled)
+    assert cap > 0
+    at = max(row.total for row in window._charged_rows(replay, coupled, cap * base.UNIT))
+    after = max(row.total for row in window._charged_rows(replay, coupled, (cap + 1) * base.UNIT))
+    assert at <= window.GATE < after
+    assert window._charged_headroom(replay, tuple(radius + (cap + 1) * base.UNIT for radius in coupled)) is None

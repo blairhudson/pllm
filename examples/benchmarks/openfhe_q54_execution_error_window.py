@@ -612,18 +612,67 @@ def _suffix_radii(clear, audited, budget):
     return generic, F(coupled, Q)
 
 
-def _suffix_rows(replay, head_bounds):
-    """Same two-head BSGS norm and fourfold row normalization as base."""
+def _row_increments(replay, projected):
+    """Sum both heads and normalize once, matching the generated clear replay."""
     increments = []
     for left, right, bounds in zip(replay.heads[::2], replay.heads[1::2],
-                                   zip(head_bounds[::2], head_bounds[1::2], strict=True), strict=True):
+                                   zip(projected[::2], projected[1::2], strict=True), strict=True):
         base.prior.require(left.phase == right.phase and (left.index, right.index) == (0, 1),
                            "generated suffix head pair differs")
-        extras = tuple(sum(projection.weight_l2 * bound for projection, bound in
-                           zip(replay.projections, arm, strict=True)) / 4 for arm in zip(*bounds, strict=True))
+        extras = tuple(sum(arm) / 4 for arm in zip(*bounds, strict=True))
         increments.extend((extras,) * left.phase.active_rows)
+    return increments
+
+
+def _suffix_rows(replay, head_bounds):
+    projected = [
+        tuple(replay.projections[head.index].weight_l2 * bound for bound in bounds)
+        for head, bounds in zip(replay.heads, head_bounds, strict=True)
+    ]
     return tuple(tuple(clear + extra for extra in extras)
-                 for clear, extras in zip(replay.clear_rows, increments, strict=True))
+                 for clear, extras in zip(replay.clear_rows, _row_increments(replay, projected), strict=True))
+
+
+@dataclass(frozen=True)
+class ChargedRow:
+    ideal: F
+    projection_charge: F
+    skip_charge: F
+
+    @property
+    def total(self):
+        return self.ideal + self.projection_charge + self.skip_charge
+
+
+def _charged_rows(replay, coupled, additional=F(0)):
+    """Apply the existing projection and skip charges conditionally."""
+    additional = base._snapshot_radius(additional, "additional SSA138 radius must be exact and nonnegative")
+    projected = []
+    for head, bound in zip(replay.heads, coupled, strict=True):
+        projection = replay.projections[head.index]
+        radius = bound + additional
+        ideal = projection.weight_l2 * radius
+        projected.append((ideal, base._project(head, projection, radius) - ideal))
+    # Same independent fourfold skip charge as base._conditional_rows.
+    skip = (base.prior.ROW_NORM * base.E + 39 * base.N / base.D) / 4
+    return tuple(ChargedRow(clear + ideal, charge, skip) for clear, (ideal, charge) in
+                 zip(replay.clear_rows, _row_increments(replay, projected), strict=True))
+
+
+def _charged_headroom(replay, coupled):
+    """Largest uniform additional SSA138 radius in shared grid units."""
+    coupled = tuple(coupled)
+
+    def cost(additional):
+        return max(row.total for row in _charged_rows(replay, coupled, additional))
+
+    if cost(0) > GATE:
+        return None
+    # Projection sensitivity alone crosses the gate at this upper bracket:
+    # _project is affine with slope (1 + DRIFT) * encoded_l2 per head.
+    sensitivity = (1 + base.DRIFT) * sum(p.encoded_l2 for p in replay.projections) / 4
+    high = base._ceil_units(GATE / sensitivity) + 1
+    return base.prior.floor_cap(cost, base.UNIT, high, target=GATE)
 
 
 def _existing_generic_rows(replay, budgets):
@@ -681,8 +730,26 @@ def main():
         bounds = (existing, *matched)
         print(f"  row={row}: {[base._ceil_units(bound) for bound in bounds]} (ceil in 1e-12); "
               f"{['within gate' if bound <= GATE else 'uncertified' for bound in bounds]}")
-    print("Unit-gain omissions: " + "; ".join(COUPLED_OMITTED))
+    coupled = tuple(bound for _, bound in suffix_bounds)
+    print("Conditional charged coupled rows, assuming shared projection and skip noise contracts: "
+          "ideal, added projection, added skip, total (ceil in 1e-12).")
+    for row, charged in enumerate(_charged_rows(replay, coupled)):
+        costs = charged.ideal, charged.projection_charge, charged.skip_charge, charged.total
+        print(f"  row={row}: {list(map(base._ceil_units, costs))}; "
+              f"{'within gate' if charged.total <= GATE else 'uncertified'}")
+    headroom = _charged_headroom(replay, coupled)
+    if headroom is None:
+        print("Uniform additional SSA138 radius: charged upper bound already above gate.")
+    else:
+        at = max(row.total for row in _charged_rows(replay, coupled, headroom * base.UNIT))
+        after = max(row.total for row in _charged_rows(replay, coupled, (headroom + 1) * base.UNIT))
+        print(f"Uniform additional SSA138 radius: {headroom} units of {base.UNIT}; "
+              f"worst bound at/next (ceil in 1e-12): {list(map(base._ceil_units, (at, after)))}.")
+    print("Ideal unit-gain omissions: " + "; ".join(COUPLED_OMITTED))
     print(f"Scale floor mismatch: synthetic a27={int(SCALES[27])} (floor), shared D={base.D}.")
+    print("Charged comparison adds only modeled projection and independent skip costs. "
+          "It does not establish shared scale predicates for the synthetic schedule or cover "
+          "remaining suffix noise and interactions; additional radius is an allowance, not an error estimate.")
     print("Live refusal: " + "; ".join(base.MISSING_EXECUTION_EVIDENCE))
 
 
