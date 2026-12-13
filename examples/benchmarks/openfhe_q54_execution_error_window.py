@@ -22,9 +22,10 @@ eight point bounds.
 The ideal suffix sends the same eight W errors to SSA110 and to the
 V-weighted SSA133. It bounds SSA138 with a shared linear coefficient per
 route, the higher terms of the degree-15 reciprocal, and the product cross
-term. Compare independent and coupled propagation under the same omissions,
-and show the existing generic model separately. These diagnostics do not
-certify the end-to-end 0.001 budget.
+term. Compare independent and coupled propagation under the same omissions.
+A separate generated arm uses pinned public moduli and scales, then charges
+selected gain, encoder, local remainder and suffix errors around the signed
+unit reference. These diagnostics do not certify the end-to-end 0.001 budget.
 """
 
 from dataclasses import dataclass, replace
@@ -111,6 +112,7 @@ class ClearHead:
     x82: bytes = b""
     coefficients: tuple[F, ...] = ()
     suffix: ClearSuffix | None = None
+    x69: bytes = b""
 
 
 @cache
@@ -200,7 +202,8 @@ def _clear_heads():
             lo, hi = residual._endpoints(data, U.SLOTS)
             base.prior.require(all(np.array_equal(*np.split(endpoint, 2)) for endpoint in (lo, hi)),
                                "generated suffix feature replicas differ")
-        captured.append(ClearHead(reference.phase, reference.index, x75, x102, x74, x82, tuple(coefficients), suffix))
+        captured.append(ClearHead(reference.phase, reference.index, x75, x102, x74, x82,
+                                  tuple(coefficients), suffix, endpoints(69)))
 
     previous = sys.getprofile()
     sys.setprofile(observe)
@@ -395,6 +398,10 @@ def _poly_mul(a, b):
 @cache
 def _factor_taylor(clear82, constants):
     """Signed Taylor coefficients of the checked SSA83–93→102 graph."""
+    return _factor_stages(clear82, constants)[-1]
+
+
+def _factor_stages(clear82, constants):
     c84, c85, c87, c88, c91, c92 = map(_fixed, constants)
     neg82 = -clear82[1], -clear82[0]
     x84 = (_add(neg82, c84), (-Q, -Q))
@@ -406,7 +413,7 @@ def _factor_taylor(clear82, constants):
     x90 = _poly_mul(x87, x87)
     x92 = (_add(_add(x90[0], c91), c92), *x90[1:])
     x93 = _poly_mul(x89, x92)
-    return _poly_mul(x93, x93)
+    return x84, x85, x86, x87, x88, x89, x90, x92, x93, _poly_mul(x93, x93)
 
 
 def _positive_mul(a, b):
@@ -447,15 +454,43 @@ def _combined_magnitude(*terms):
     return _sqrt_up(x, y) + error
 
 
-def _rounding_orbit(components, roots, towers):
-    scale = SCALES[towers]
+_COUPLED_DROPS = {69: (36, 128, 1), 75: (33, 128, -1), 94: (32, 112, 1)}
+
+
+def _checked_public(public):
+    base.prior.require(public is parameters.public_profile(), "mixed or unchecked pinned window profile")
+    return public
+
+
+def _drop_parameters(site, public):
+    towers, _, sign = _COUPLED_DROPS[site]
+    if public is None:
+        return PRIMES[towers], SCALES[towers - 1], sign
+    public = _checked_public(public)
+    return public.q[towers - 1][0], public.scale(towers - 1), sign
+
+
+@dataclass(frozen=True)
+class DropFixture:
+    site: int
+    prime: int
+    sign: int
+    public: parameters.PublicProfile | None
+    parts: tuple
+
+
+def _rounding_orbit(fixture, roots, site, public):
+    prime, scale, sign = _drop_parameters(site, public)
+    base.prior.require(fixture.public is public, "mixed window fixture profile")
+    base.prior.require((fixture.site, fixture.prime, fixture.sign) == (site, prime, sign),
+                       "wrong window fixture site, limb or sign")
 
     def normalized(real, imag, error, root):
         return (-real[root] * scale.denominator // scale.numerator,
                 -imag[root] * scale.denominator // scale.numerator,
                 _up(error * scale.denominator, scale.numerator) + 2)
 
-    return [tuple(normalized(*part, root) for part in components) for root in roots]
+    return [tuple(normalized(*part, root) for part in fixture.parts) for root in roots]
 
 
 @dataclass(frozen=True)
@@ -467,9 +502,10 @@ class CoupledBudget:
     numerator: int
     factor: int
     cross: int
+    public: parameters.PublicProfile | None = None
 
 
-def _coupled_measure(head, components):
+def _coupled_measure(head, components, public):
     c73, *constants, c101 = head.coefficients
     k = _fixed(64 * c101)
     x75, x82, x102 = map(_clear_fixed, (head.x75, head.x82, head.x102))
@@ -488,10 +524,10 @@ def _coupled_measure(head, components):
     slots = len(x75)
     active = np.tile(U._layout(head.phase.active_rows, head.phase.prefix)[1].ravel(), slots // base.prior.STRIDE)
     roots = residual._slot_roots(base.N)
-    extrema = {arm: [0] * 7 for arm in ("coupled75+94", "via69", "joint")}
+    arms = ("coupled75+94", "via69", "joint") if public is None else ("joint",)
+    extrema = {arm: [0] * 7 for arm in arms}
     for orbit in (roots, tuple(base.N - 1 - r for r in roots)):
-        e69, e75, e94 = (_rounding_orbit(components[site], orbit, towers)
-                         for site, towers in ((69, 35), (75, 32), (94, 31)))
+        e69, e75, e94 = (_rounding_orbit(components[site], orbit, site, public) for site in _COUPLED_DROPS)
         via69 = [tuple(_weighted_complex(part, lift69[j % slots]) for part in pair)
                  for j, pair in enumerate(e69)]
         zero = [(0, 0, 0), (0, 0, 0)]
@@ -520,7 +556,7 @@ def _coupled_measure(head, components):
             maxima = [max(bounds), max(means), max(v for j, v in enumerate(bounds) if not active[j % slots]),
                       max(v for j, v in enumerate(means) if not active[j % slots])]
             extrema[arm][:4] = [max(x, y) for x, y in zip(extrema[arm][:4], maxima, strict=True)]
-    return {arm: CoupledBudget(*values) for arm, values in extrema.items()}
+    return {arm: CoupledBudget(*values, public=public) for arm, values in extrema.items()}
 
 
 @cache
@@ -533,7 +569,7 @@ def _checked_fixture(words, prime, cap):
     return _eval_centered(words, prime)
 
 
-def _coupled_head(head, ordinal):
+def _coupled_head(head, ordinal, *, public=None):
     # Deliberately cluster near maximal direct upstream leverage in the last
     # embedding replica. Centered-integer fixtures are independently chosen
     # at all three drops; no claim that one execution realizes this tuple.
@@ -542,12 +578,13 @@ def _coupled_head(head, ordinal):
     orbit = residual._slot_roots(base.N)
     j = len(orbit) - len(x74) + slot
     roots = tuple(orbit[(j + h) % len(orbit)] for h in ROUTES)
-    components = {
-        site: (_checked_fixture(_sparse(PRIMES[q], ordinal, sign), PRIMES[q], 1),
-               _cluster_part(PRIMES[q], roots, amplitude, sign))
-        for site, q, amplitude, sign in ((69, 36, 128, 1), (75, 33, 128, -1), (94, 32, 112, 1))
-    }
-    return _coupled_measure(head, components)
+    components = {}
+    for site, (_, amplitude, _) in _COUPLED_DROPS.items():
+        prime, _, sign = _drop_parameters(site, public)
+        parts = (_checked_fixture(_sparse(prime, ordinal, sign), prime, 1),
+                 _cluster_part(prime, roots, amplitude, sign))
+        components[site] = DropFixture(site, prime, sign, public, parts)
+    return _coupled_measure(head, components, public)
 
 
 @cache
@@ -688,26 +725,76 @@ def _charged_headroom(replay, coupled):
     return base.prior.floor_cap(cost, base.UNIT, high, target=GATE)
 
 
-def _fixture_factor_caps(clear):
+def _polynomial_extent(coefficients, radius):
+    extent = 0
+    for coefficient in reversed(coefficients):
+        extent = _mag(coefficient) + _positive_mul(extent, radius)
+    return extent
+
+
+def _fixture_factor_caps(clear, public, *, drift, encoder, early_rounding):
+    public = _checked_public(public)
     c73, *constants, c101 = clear.coefficients
-    base.prior.require(SECRET == base.S and min(SCALES[q] for q in (35, 32, 31)) >= base.D,
-                       "fixture triangle scale or secret differs")
+    base.prior.require(SECRET == base.S, "fixture secret differs")
     # _checked_fixture verifies these coefficient L1 caps on the integer
     # fixtures themselves; the cosine proposal does not justify the bound.
-    drop = F(1 + SECRET * 8193) / base.D
+    drop69, drop75, drop94 = (F(1 + SECRET * 8193) / _drop_parameters(site, public)[1]
+                             for site in _COUPLED_DROPS)
     x74, x75, x82 = map(_clear_fixed, (clear.x74, clear.x75, clear.x82))
     cap74 = F(max(map(_mag, x74)), Q)
+    cap75 = F(max(map(_mag, x75)), Q)
     # SSA69 contribution plus independent SSA75; each H has eight terms.
-    d = (1 + abs(8 * c73) * cap74) * drop
+    d = abs(8 * c73) * cap74 * drop69 + drop75
     h = _up(8 * d.numerator * Q, d.denominator)
-    numerator = (F(max(map(_mag, x75)), Q) + d)**2 + drop
-    factor = 0
+    numerator = (cap75 + d)**2 + drop94
+    k = abs(64 * c101)
+    if not (drift or encoder or early_rounding):
+        factor = F(max(_polynomial_extent(_factor_taylor(z, tuple(constants)), h) for z in x82), Q)
+        return (numerator, k * numerator, factor), F(0)
+
+    extents = (0,) * 10
     for z in x82:
-        extent = 0
-        for coefficient in reversed(_factor_taylor(z, tuple(constants))):
-            extent = _mag(coefficient) + _positive_mul(extent, h)
-        factor = max(factor, extent)
-    return numerator, abs(64 * c101) * numerator, F(factor, Q)
+        polys = _factor_stages(z, tuple(constants))
+        extents = tuple(max(old, _polynomial_extent(poly, h)) for old, poly in zip(extents, polys, strict=True))
+    factor = F(extents[-1], Q)
+
+    def gain(error, reference, delta):
+        return (1 + delta) * error + abs(delta) * reference
+
+    def product(out, x, ex, y, ey, reference):
+        return gain(base._product(x, ex, y, ey), reference, public.product_drift(out + 1) if drift else 0)
+
+    def align(source, target, extent, error):
+        delta = public.alignment_drift(source, target, public.scalar(source, target)) if drift else 0
+        rounding = (_remainder_split("generic", public.scale(target))[1] * base._routed_l2((0,))
+                    if early_rounding else 0)
+        return gain(error, extent, delta) + rounding
+
+    cap69 = F(max(map(_mag, _clear_fixed(clear.x69))), Q)
+    e69 = gain(0, cap69, public.product_drift(36) if drift else 0)
+    # SSA73 encodes a packed scalar. Apply its error to the perturbed SSA72
+    # before applying the separate rescale drift at SSA73.
+    cap72 = 8 * (cap69 + drop69)
+    enc73 = base.E if encoder else 0
+    cap73 = abs(c73) * cap72
+    e73 = gain(abs(c73) * 8 * e69 + enc73 * (cap72 + 8 * e69), cap73,
+               public.product_drift(35) if drift else 0)
+    e74 = gain(0, cap74, public.product_drift(34) if drift else 0)
+    e75 = product(32, cap73, align(34, 33, cap73, e73), cap74, e74, cap75 + d - drop75)
+    a = cap75 + d
+    en = product(31, a, e75, a, e75, a**2)
+
+    a84, a85, a86, a87, a88, a89, a90, a92, a93, _ = (F(x, Q) for x in extents)
+    e82 = 8 * e75
+    e86 = product(31, a84, e82, a84, e82, a86)
+    e89 = product(30, a85, align(32, 31, a85, e82), a88, e86, a89)
+    e90 = product(30, a87, e86, a87, e86, a90)
+    e93 = product(29, a89, e89, a92, e90, a93)
+    # SSA102's Q29 -> Q28 drift is charged by _weight_split, not here.
+    # Keep only the extra unit-reference square response in the overlay.
+    ef = base._product(a93, e93, a93, e93)
+    extra_w = k * base._product(numerator, en, factor, ef)
+    return (numerator + en, k * (numerator + en), factor + ef), extra_w
 
 
 def _remainder_split(mode, out_scale):
@@ -806,9 +893,11 @@ class SensitivityHead:
         return self.coupled + base._context(self.head, (v_radius, w_radius, self.inverse_radius))
 
 
-def _sensitivity_head(clear, head, budget, factor_caps, modes, *, public, q29_switch):
+def _sensitivity_head(clear, head, budget, fixture_caps, modes, *, public, q29_switch):
+    base.prior.require(budget.public is _checked_public(public), "mixed window sensitivity profile")
+    factor_caps, overlay_w = fixture_caps
     sup, norm = _weight_split(factor_caps, modes, public, q29_switch)
-    point, total = _add_weight_split(budget, sup, norm + reciprocal._switch_l2())
+    point, total = _add_weight_split(budget, overlay_w + sup, norm + reciprocal._switch_l2())
     reciprocal._centered(max(*factor_caps, head.reciprocal[110 - 104].clear + F(total, Q),
                              head.caps[1] + F(point, Q)))
     _, coupled = _suffix_radii_at(clear, head, point, total)
@@ -843,12 +932,17 @@ def _value_headroom(replay, heads):
     return base.prior.floor_cap(cost, base.UNIT, 10**9, target=GATE)
 
 
-def _sensitivity(replay, clear, budgets, *, q29_digits):
-    public = parameters.public_profile()
-    q29_switch = _q29_switch_l2(public, q29_digits)
-    inputs = tuple(zip(clear, replay.heads, budgets, map(_fixture_factor_caps, clear), strict=True))
-    print("Local and suffix sensitivity, pinned scales at SSA101/102 and alignment; conditional "
-          "Q29 HYBRID (27, 2), matching key layout and coefficient noise ≤39, S=4096.")
+def _sensitivity_inputs(replay, clear, budgets, public, *, drift, encoder, early_rounding=False):
+    caps = (_fixture_factor_caps(head, public, drift=drift, encoder=encoder, early_rounding=early_rounding)
+            for head in clear)
+    return tuple(zip(clear, replay.heads, budgets, caps, strict=True))
+
+
+def _sensitivity(replay, clear, budgets, *, public, q29_digits):
+    q29_switch = _q29_switch_l2(_checked_public(public), q29_digits)
+    inputs = _sensitivity_inputs(replay, clear, budgets, public, drift=True, encoder=True)
+    print("Pinned generated local and suffix sensitivity with upstream gain drift and c73 encoder charge; "
+          "conditional Q29 HYBRID (27, 2), matching key layout and coefficient noise ≤39, S=4096.")
     print("Modes at SSA101 drop, SSA102 drop, q29 alignment; zero removes only the named remainder, "
           "C=0 retains c0. Rows are upper bounds (ceil in 1e-12).")
     profiles = [
@@ -869,6 +963,18 @@ def _sensitivity(replay, clear, budgets, *, q29_digits):
         bounds = [max(_sensitivity_rows(replay, heads, i * base.UNIT)) for i in (cap, cap + 1)]
         print(f"  C=500 all, V cap {cap} × {base.UNIT}; worst at/next (ceil in 1e-12): "
               f"{list(map(base._ceil_units, bounds))}")
+    for label, drift, encoder, early_rounding in (
+        ("fixture only", False, False, False),
+        ("gain drift without c73 encoder", True, False, False),
+        ("gain drift + c73 encoder + generic early alignment rounding", True, True, True),
+    ):
+        diagnostic = _sensitivity_inputs(replay, clear, budgets, public, drift=drift, encoder=encoder,
+                                         early_rounding=early_rounding)
+        heads = tuple(_sensitivity_head(*args, (500, 500, 500), public=public, q29_switch=q29_switch)
+                      for args in diagnostic)
+        worst = max(_sensitivity_rows(replay, heads, F(1, 10**5)))
+        print(f"  {label}, C=500 all, V=1/100000, worst ceil in 1e-12: {base._ceil_units(worst)}; "
+              f"{'within gate' if worst <= GATE else 'uncertified'}")
 
 
 def _existing_generic_rows(replay, budgets):
@@ -912,7 +1018,8 @@ def main():
     for ordinal, (head, audited) in enumerate(zip(clear, replay.heads, strict=True)):
         metrics = _coupled_head(head, ordinal)
         for arm, budget in metrics.items():
-            bounds = [F(getattr(budget, field), Q) for field in CoupledBudget.__dataclass_fields__]
+            bounds = [F(value, Q) for value in (budget.point, budget.mean, budget.inactive_point,
+                                               budget.inactive_mean, budget.numerator, budget.factor, budget.cross)]
             status = ["within gate" if value <= GATE else "uncertified" for value in bounds[:2]]
             print(f"  prefix={head.phase.prefix} head={head.index} {arm}: "
                   f"point/mean {status}; point/mean, inactive point/mean, numerator/factor/cross "
@@ -946,10 +1053,13 @@ def main():
     print("Charged comparison adds only modeled projection and independent skip costs. "
           "It does not establish shared scale predicates for the synthetic schedule or cover "
           "remaining suffix noise and interactions; additional radius is an allowance, not an error estimate.")
-    _sensitivity(replay, clear, joint_budgets, q29_digits=(27, 2))
-    print("Sensitivity overlays pinned local parameters and shared suffix contracts on synthetic fixtures. "
+    public = parameters.public_profile()
+    pinned = tuple(_coupled_head(head, i, public=public)["joint"] for i, head in enumerate(clear))
+    _sensitivity(replay, clear, pinned, public=public, q29_digits=(27, 2))
+    print("Pinned residues are generated independently; suffix contracts retain the shared 2e-12 allowance. "
           "Execution scales, Q29 key layout and noise, centered wrap across raw, alignment and dropped "
-          "intermediates, residue correlations, C caps, and upstream noise remain unqualified.")
+          "intermediates, linked residues, C caps, and other upstream encoding, rounding and switch noise "
+          "remain unqualified. Early alignment rounding is diagnostic only.")
     print("Live refusal: " + "; ".join(base.MISSING_EXECUTION_EVIDENCE))
 
 

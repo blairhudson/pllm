@@ -1,3 +1,4 @@
+from dataclasses import replace
 from fractions import Fraction as F
 from itertools import product
 from math import prod
@@ -194,7 +195,10 @@ def test_coupled_bounds_keep_shifted_perturbations_on_inactive_roots(monkeypatch
     real = [0] * n
     real[n - 1 - orbit[source]] = Q
     zero = ([0] * n, [0] * n, 0)
-    components = {69: (zero, zero), 75: ((real, zero[1], 0), zero), 94: (zero, zero)}
+    components = {}
+    for site, parts in {69: (zero, zero), 75: ((real, zero[1], 0), zero), 94: (zero, zero)}.items():
+        prime, _, sign = window._drop_parameters(site, None)
+        components[site] = window.DropFixture(site, prime, sign, None, parts)
     _, c84, c85, c87, c88, c91, c92, c101 = head.coefficients
     a = F(1, 32)
     b = 8 * a
@@ -209,7 +213,7 @@ def test_coupled_bounds_keep_shifted_perturbations_on_inactive_roots(monkeypatch
 
     head = window.ClearHead(head.phase, head.index, constant(a), constant(factor(b)), head.x74, constant(b),
                             head.coefficients)
-    budget = window._coupled_measure(head, components)["coupled75+94"]
+    budget = window._coupled_measure(head, components, None)["coupled75+94"]
     change = abs(64 * c101 * a**2 * (factor(b - 1 / window.SCALES[32]) - factor(b)))
     assert 0 < change <= F(budget.inactive_point, Q)
     assert F(budget.point, Q) >= F(budget.mean, Q) > 0
@@ -397,20 +401,49 @@ def test_weight_split_charges_signed_complex_mixed_terms():
     assert norm > b * u_norm + l * v_norm
 
 
+@pytest.mark.parametrize("site,limb,out,sign", [(69, 36, 35, 1), (75, 33, 32, -1), (94, 32, 31, 1)])
+def test_pinned_drop_uses_checked_limb_output_scale_and_negative_remainder(site, limb, out, sign):
+    public = window.parameters.public_profile()
+    prime, scale, actual_sign = window._drop_parameters(site, public)
+    assert (prime, scale, actual_sign) == (public.q[limb - 1][0], public.scale(out), sign)
+    fixture = window.DropFixture(site, prime, sign, public, (([sign * Q], [0], 0),) * 2)
+    assert window._rounding_orbit(fixture, [0], site, public)[0][0] == (-sign * Q // scale, 0, 2)
+    for wrong in (replace(fixture, prime=public.q[limb][0]), replace(fixture, sign=-sign)):
+        with pytest.raises(ValueError, match="wrong window fixture site, limb or sign"):
+            window._rounding_orbit(wrong, [0], site, public)
+    with pytest.raises(ValueError, match="mixed window fixture profile"):
+        window._rounding_orbit(replace(fixture, public=None), [0], site, public)
+    with pytest.raises(ValueError, match="mixed or unchecked pinned window profile"):
+        window._rounding_orbit(fixture, [0], site, public._replace(q=public.q[::-1]))
+
+
 def test_sensitivity_charged_value_gate_at_adjacent_grid_points(joint_budgets):
     base = window.base
     replay = base.generated_replay()
     public = window.parameters.public_profile()
     q29_switch = window._q29_switch_l2(public, (27, 2))
     clear = window._clear_heads()
-    inputs = tuple(zip(clear, replay.heads, joint_budgets, map(window._fixture_factor_caps, clear), strict=True))
+    pinned = tuple(window._coupled_head(head, i, public=public)["joint"] for i, head in enumerate(clear))
+    inputs = window._sensitivity_inputs(replay, clear, pinned, public, drift=True, encoder=True)
+    fixture = window._sensitivity_inputs(replay, clear, pinned, public, drift=False, encoder=False)
+    early = window._sensitivity_inputs(replay, clear, pinned, public, drift=True, encoder=True, early_rounding=True)
+    for base_args, overlay_args in zip(fixture, inputs, strict=True):
+        assert base_args[-1][1] == 0 < overlay_args[-1][1]
+        assert all(a < b for a, b in zip(base_args[-1][0], overlay_args[-1][0], strict=True))
+    with pytest.raises(ValueError, match="mixed window sensitivity profile"):
+        window._sensitivity_head(*inputs[0][:2], joint_budgets[0], inputs[0][3], (500, 500, 500),
+                                 public=public, q29_switch=q29_switch)
 
-    def for_modes(modes):
-        return tuple(window._sensitivity_head(*args, modes, public=public, q29_switch=q29_switch) for args in inputs)
+    def for_modes(modes, arms=inputs):
+        return tuple(window._sensitivity_head(*args, modes, public=public, q29_switch=q29_switch) for args in arms)
 
     heads = for_modes((500, 500, 500))
     rows = window._sensitivity_rows(replay, heads, F(1, 10**5))
     assert len(rows) == 6 and max(rows) < window.GATE
+    fixture_rows = window._sensitivity_rows(replay, for_modes((500, 500, 500), fixture), F(1, 10**5))
+    early_rows = window._sensitivity_rows(replay, for_modes((500, 500, 500), early), F(1, 10**5))
+    assert base._ceil_units(max(fixture_rows)) == 996880464
+    assert max(fixture_rows) < max(rows) < window.GATE < max(early_rows)
     cap = window._value_headroom(replay, heads)
     assert cap is not None and 15_000_000 < cap < 15_100_000
     assert max(window._sensitivity_rows(replay, heads, cap * base.UNIT)) <= window.GATE
