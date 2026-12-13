@@ -1181,7 +1181,7 @@ def test_generated_q54_ssa3_public_drop_source(sealed):
     selector = "check_generated_q54_ssa3_public_drop"
     assert f'argc == 3 && selector == "{selector}"' in parser
     assert 'argc == 3 && selector == "check_generated_q54_public_centered_drop"' in parser
-    fixture = parser.split("void check_q54_ssa3_public_drop(", 1)[1].split("std::string q54_delayed_admission", 1)[0]
+    fixture = parser.split("void check_q54_ssa3_public_drop(", 1)[1].split("\n}\n", 1)[0]
     assert "before_towers = 43, before_level = 11, after_towers = 42, after_level = 12" in fixture
     assert "2 * 42 * composed_ring == 11010048" in fixture
     assert "q[before_towers - 1]" in fixture and "GetModReduceFactor(before_towers - 1)" in fixture
