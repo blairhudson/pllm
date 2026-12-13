@@ -139,6 +139,7 @@ class Replay:
     heads: tuple[Head, ...]
     projections: tuple[Projection, ...]
     clear_rows: tuple[F, ...]
+    source_endpoints: tuple[bytes, ...]  # Ordered by source_cut_sites; both real endpoints.
     programs: tuple[bytes, ...]
 
 
@@ -261,6 +262,7 @@ def _regenerate_replay(source):
                       "attention phase program differs")
         phases[prefix] = phase, _value_switches(program, upstream._delayed_value_schedule(program))
     heads = []
+    source_endpoints = {}
     resident_v = None
 
     def observe(frame, event, result):
@@ -290,9 +292,12 @@ def _regenerate_replay(source):
                           "replay all-slot extent or packed replicas differ")
             return max(F(float(np.max(np.abs(v)))) for v in box)
 
-        def digest(ssa):
+        def endpoints(ssa):
             # Hash both directed clear endpoints, in canonical C-order binary64.
-            return sha256(np.asarray(local["values"][ssa], dtype="<f8", order="C").tobytes()).hexdigest()
+            return np.asarray(local["values"][ssa], dtype="<f8", order="C").tobytes()
+
+        def digest(ssa):
+            return sha256(endpoints(ssa)).hexdigest()
 
         caps = tuple(map(cap, VALUE_NODES))
         weight_inputs = (cap(101), cap(102))
@@ -307,6 +312,9 @@ def _regenerate_replay(source):
         v_cut = heads[-1].input_cuts[0] if index else InputCut(phase, None, 2, levels[0], cut_digests[0])
         input_cuts = (v_cut, *(InputCut(phase, index, ssa, local["levels"][ssa], digest(ssa))
                                for ssa in (101, 102)))
+        for cut in input_cuts:
+            box = endpoints(cut.ssa)
+            prior.require(source_endpoints.setdefault(cut, box) == box, "resident endpoint bytes differ")
         heads.append(Head(phase, index, cut_digests, caps, switches + projection_switches[index],
                           _reciprocal_ops(local, cap), weight_inputs, input_cuts))
 
@@ -323,8 +331,10 @@ def _regenerate_replay(source):
                   and tuple(row["position"] for row in report["rows"]) == tuple(range(6))
                   and all(tuple(h["live_towers"] for h in phase["delayed_value_logical_attention"]) == (412, 389)
                           for phase in report["phases"]), "delayed replay coverage or owner quote differs")
-    return Replay(tuple(heads), projections, tuple(F(row["l2_upper"]) for row in report["rows"]),
-                  tuple(phase[3] for phase in candidate.phases))
+    return Replay(heads=tuple(heads), projections=projections,
+                  clear_rows=tuple(F(row["l2_upper"]) for row in report["rows"]),
+                  source_endpoints=tuple(source_endpoints.values()),
+                  programs=tuple(phase[3] for phase in candidate.phases))
 
 
 def _copy_replay(replay):
