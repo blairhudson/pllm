@@ -2,12 +2,15 @@
 
 Run from the repo root: PYTHONPATH=python python -B -m \
     examples.benchmarks.openfhe_q54_execution_error_repeat
+Use --attention-mass 1 to reproduce the old conditional unit-mass arm.
 
-Only the transport of the specified local error terms is modeled. The row
-calculation holds attention coefficients and normalized projection weights
-fixed. It excludes earlier V lane/mask errors, encoder leakage, other key
-switches and drops, centered-wrap verification, client Decode and the tail.
-Neither arm measures noise or establishes a full resident-V or row bound.
+Only multiplicative transport of the specified V errors is modeled. The
+generated arm bounds perturbed attention coefficients through SSA138, with
+fixed clear normalized projection weights. Earlier V lane/mask errors, V/O
+encoding leakage, projection drift/rounding, and V-dependent additive
+key-switch and rounding injections in the attention suffix are separate.
+No linked residue, centered-wrap verification for either repeat placement,
+client Decode, tail, or full resident-V/row bound is established here.
 """
 
 import argparse
@@ -21,8 +24,12 @@ import numpy as np
 from benchmarks.research.rosetta_public_encoder import binary64
 from examples.benchmarks import openfhe_q54_execution_error as base
 from examples.benchmarks import openfhe_q54_execution_error_parameters as parameters
+from examples.benchmarks import openfhe_q54_execution_error_prefix as prefix
 from examples.benchmarks import openfhe_q54_execution_error_reciprocal as reciprocal
 from examples.benchmarks import openfhe_q54_execution_error_routed as routed
+from examples.benchmarks import openfhe_q54_execution_error_score as score
+from examples.benchmarks import openfhe_q54_execution_error_window as window
+from examples.benchmarks import openfhe_q54_execution_error_wrap as wrap
 
 
 P, U = base.prior, base.upstream
@@ -34,6 +41,8 @@ SHAPES = ((4, 4), (1, 5), (1, 6))
 GATE = F(1, 100_000)
 AFTER_CAP, BEFORE_CAP, DROP_CAP = 1807, 1807, 500  # Separate hypotheses.
 GRID = 2**60
+PREFIX_CAP, INCOMING_QK = 500, F(1, 4_000_000)
+HEADS = tuple((p, h) for _, p in SHAPES for h in (0, 1))
 
 
 @dataclass(frozen=True)
@@ -216,6 +225,109 @@ def _row_bounds(points, rows, prefix, *, causal=False):
 
 
 @dataclass(frozen=True)
+class AttentionMass:
+    prefix: int
+    head: int
+    clear_lower: F  # Witness from a consumed row, in the unit-gain clear replay.
+    upper: F
+
+
+def _route_masses(weights):
+    """Directed lower/upper sums of eight clear weight magnitudes (Q50)."""
+    size = len(weights)
+    P.require(ROUTES == window.ROUTES
+              and len({h % size for h in ROUTES}) == len({h % ORBIT for h in ROUTES}) == 8
+              and ORBIT % size == 0, "repeat attention routes alias")
+    lower = tuple(max(lo, -hi, 0) for lo, hi in weights)
+    upper = tuple(map(window._mag, weights))
+    for j in range(size):
+        indices = tuple((j + offset) % size for offset in ROUTES)
+        yield sum(lower[k] for k in indices), sum(upper[k] for k in indices)
+
+
+def _alignment_transport(public, source, target, routes):
+    gain = 1 + public.alignment_drift(source, target, public.scalar(source, target))
+    _, rounding = window._remainder_split("generic", public.scale(target))
+    return gain, base._routed_l2(routes) * rounding
+
+
+def _head_mass(clear, head, sensitivity, endpoints, public):
+    # SSA103 = SSA101 * SSA102 in the unit-gain clear replay. Multiply their
+    # bound directed endpoints; never reconstruct W using ideal softmax.
+    left, right = (window._clear_fixed(endpoints[cut]) for cut in head.input_cuts[1:])
+    weights = tuple(map(window._mul, left, right))
+    inverse = window._clear_fixed(clear.suffix.x125)
+    P.require(len(weights) == len(inverse) == PERIOD, "repeat attention clear coverage differs")
+
+    # _sensitivity_head inflates SSA110 by the ALL-eight-route W disk, and
+    # SSA125 by its polynomial response. inverse_radius adds the independent
+    # reciprocal-window and evaluation errors on those inflated caps.
+    perturbed = sensitivity.head
+    weight_error = perturbed.reciprocal[110 - 104].clear - head.reciprocal[110 - 104].clear
+    inverse_error = perturbed.caps[2] - head.caps[2] + sensitivity.inverse_radius
+    w_gain, w_round = _alignment_transport(public, 27, 24, ROUTES)
+    i_gain, i_round = _alignment_transport(public, 23, 22, (0,))
+    coefficient = abs(clear.suffix.c137)
+    # The coefficient on V[j+h] is W24[j+h] * I22[j] * 8 * c_encoded[j]
+    # times the gains at the SSA133 delayed drop and the SSA137/138 drops.
+    # Additive injections at these V-dependent sites are separate even when
+    # they differ between the two V inputs.
+    gain = prod(1 + public.product_drift(level) for level in (24, 23, 22))
+    scalar = 8 * gain * (coefficient + base.E)
+    upper = lower = F(0)
+    for j, ((w_lo, w_hi), (i_lo, i_hi)) in enumerate(zip(_route_masses(weights), inverse, strict=True)):
+        # Clear bytes repeat, but routed disks/rounding cover distinct roots
+        # on every replica. No causal mask, even for clear zero routes.
+        w_mass = w_gain * (F(w_hi, window.Q) + weight_error) + w_round
+        i_abs = i_gain * (F(window._mag((i_lo, i_hi)), window.Q) + inverse_error) + i_round
+        # Product of inflated magnitudes includes W*I cross terms, including
+        # alignment rounding and scalar encoding error multiplying V error.
+        upper = max(upper, scalar * w_mass * i_abs)
+        if j % STRIDE < head.phase.active_rows:
+            lower = max(lower, 8 * coefficient * F(w_lo * max(i_lo, -i_hi, 0), window.Q**2))
+    return AttentionMass(head.phase.prefix, head.index, lower, upper)
+
+
+def generated_attention_masses():
+    """Bound SSA2 V-error transport to SSA138 under the integrated perturbation profile.
+
+    Includes the specific generated SSA69/75/94 fixtures, not arbitrary
+    centered remainders at those sites. Assumes centered arithmetic on the
+    suffix. The wrap/row checks of integrated_sweep are separate.
+    """
+    replay, public, downstream = score._charged_suffix()
+    expected_replay, reference = wrap._projection_reference()
+    parameters.check_profile(public)
+    P.require(public is parameters.public_profile() and base._same_replay_value(replay, expected_replay),
+              "repeat attention replay or public profile differs")
+    cases = tuple(zip(wrap._clear_replay(), prefix._clear_heads(), downstream, reference, strict=True))
+    P.require(tuple((head.phase.prefix, head.index) for (head, _), _, _, _ in cases) == HEADS,
+              "repeat attention phase/head order differs")
+    for (head, suffix), source, (clear, projected, budget, radii), (_, _, expected_budget, expected_radii) in cases:
+        wrap._bind_integrated_head(head, suffix, source, clear, projected)
+        P.require(base._same_replay_value(budget, expected_budget)
+                  and base._same_replay_value(radii, expected_radii), "repeat attention routed budgets differ")
+
+    endpoints = dict(zip(base.source_cut_sites(replay), replay.source_endpoints, strict=True))
+    noise = window.EarlyNoise(F(0), F(0), 500, None)
+    q29_switch = window._q29_switch_l2(public, (27, 2))
+    qk = prefix._bound(INCOMING_QK)
+    masses = []
+    for (head, _), source, (clear, projected, budget, radii), _ in cases:
+        _, loose = wrap._run_prefix(head, (INCOMING_QK, INCOMING_QK), public, True)
+        orbit = prefix._head_radius(source, PREFIX_CAP, True, qk, qk)
+        e54, score_slots = score._physical_prefix_slots(clear, source, orbit, public)
+        P.require(e54 <= loose[0] and F(max(slot.e68 for slot in score_slots), score.Q) <= loose[1],
+                  "directed cuts exceed their checked prefix envelope")
+        caps, early, slots = window._early_alignment_window(
+            clear, public, (500, 500), noise=noise, routed82=radii, score_slots=score_slots)
+        sensitivity = window._sensitivity_head(clear, projected, budget, caps, (500, 500, 500),
+                                               public=public, q29_switch=q29_switch, early=early, slots=slots)
+        masses.append(_head_mass(clear, projected, sensitivity, endpoints, public))
+    return tuple(masses)
+
+
+@dataclass(frozen=True)
 class PhaseBound:
     prefix: int
     appends: int
@@ -230,14 +342,20 @@ class PhaseBound:
 
 
 def compare(*, attention_mass=1, before_centered_cap=BEFORE_CAP, repeated_clear_sup=1):
-    """Compare conditional bounds; None uses generic unsigned P lifts at Q25.
+    """Diagnostic with a caller-supplied mass hypothesis (default: unit).
 
     Mass bounds sum(abs(effective weights)) per feature, row and head. The
-    all-eight-lane projection does not require exact causal zeros. The
-    repeated-clear sup bounds each ideal repeated append before drift, in
-    normalized value units. Inputs are hypotheses, never assurances.
+    generated replay does not imply unit mass. The separate causal diagnostic
+    also requires exact causal support in both heads.
     """
     mass = base._snapshot_radius(attention_mass, "expected exact nonnegative attention mass")
+    transition, phases, unit_causal = _compare((mass,) * len(SHAPES), before_centered_cap, repeated_clear_sup)
+    return transition, phases, mass * unit_causal
+
+
+def _compare(masses, before_centered_cap, repeated_clear_sup):
+    # None uses generic unsigned P lifts at Q25. repeated_clear_sup bounds
+    # each ideal repeated append before drift, in normalized value units.
     clear = base._snapshot_radius(repeated_clear_sup, "expected exact nonnegative repeated clear sup")
     if before_centered_cap is not None:
         cap = base._snapshot_radius(before_centered_cap, "expected exact nonnegative Q25 centered cap")
@@ -257,29 +375,41 @@ def compare(*, attention_mass=1, before_centered_cap=BEFORE_CAP, repeated_clear_
     # error is carried down both legs of the later repeat. Clear gain drift
     # commutes with the ideal repeat and is charged once on repeated clear V.
     after_drop = 2 * transition.rounding + drift
-    uniform_row_gain = mass * 2 * FEATURES * P.WEIGHT * P.ROW_NORM
     result = []
-    for count, ((rows, prefix), active) in enumerate(zip(SHAPES, coverage, strict=True), 1):
+    for count, ((rows, prefix), active, mass) in enumerate(zip(SHAPES, coverage, masses, strict=True), 1):
+        uniform_row_gain = mass * 2 * FEATURES * P.WEIGHT * P.ROW_NORM
         peak, above, padded = _diagnostic(transition, count, active)
         after_rows = tuple(count * mass * radius for radius in _row_bounds(after, rows, prefix))
         after_with_drop = tuple(row + count * after_drop * uniform_row_gain for row in after_rows)
         before_rows = (count * before_total * uniform_row_gain,) * rows
         result.append(PhaseBound(prefix, count, peak, above, padded, after_rows, after_with_drop,
                                  count * before, count * before_total, before_rows))
-    causal_first = mass * _row_bounds(after, *SHAPES[0], causal=True)[0]
+    causal_first = _row_bounds(after, *SHAPES[0], causal=True)[0]
     return transition, tuple(result), causal_first
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--attention-mass", type=F, default=1)
+    parser.add_argument("--attention-mass", type=F, help="override with an explicitly hypothetical mass")
     parser.add_argument("--repeated-clear-sup", type=F, default=1)
     parser.add_argument("--generic-before", action="store_true")
     args = parser.parse_args()
     cap = None if args.generic_before else BEFORE_CAP
-    transition, phases, causal_first = compare(attention_mass=args.attention_mass,
-                                              repeated_clear_sup=args.repeated_clear_sup,
-                                              before_centered_cap=cap)
+    if args.attention_mass is None:
+        print(f"Generated mass: delayed Q43, Q=K={INCOMING_QK}, prefix C{PREFIX_CAP}, "
+              f"Q36/Q32 C{score.CENTERED_CAP}, integrated downstream caps and SSA69/75/94 fixtures.", flush=True)
+        heads = generated_attention_masses()
+        for head in heads:
+            print(f"  prefix {head.prefix}/head {head.head}: clear witness >= {head.clear_lower // P.STEP}e-12, "
+                  f"perturbed mass <= {ceil(head.upper / P.STEP)}e-12")
+        # Existing physical projection adds both heads; use their larger mass
+        # for each phase, uniformly across all features/rows/replicas.
+        masses = tuple(max(left.upper, right.upper) for left, right in zip(heads[::2], heads[1::2], strict=True))
+    else:
+        mass = base._snapshot_radius(args.attention_mass, "expected exact nonnegative attention mass")
+        masses = (mass,) * len(SHAPES)
+        print(f"Hypothetical attention mass <= {args.attention_mass}.")
+    transition, phases, causal_first = _compare(masses, cap, args.repeated_clear_sup)
     print("Generated CPU-only V half-repeat +2048/index", transition.index,
           "| 65536 physical slots and conjugates; 16 replicas of 4096")
     print(f"After: repeat-only Q24/1 | B/A centered cap {AFTER_CAP} independently assumed")
@@ -292,7 +422,7 @@ def main():
     print(f"Unscaled digit charges Q24/Q25 (ceil 1e-50): "
           f"{[ceil(x * 10**50) for x in transition.digits]}; "
           f"per-drop C{DROP_CAP} charge {ceil(transition.rounding / P.STEP)} (ceil 1e-12)")
-    print(f"Attention mass <= {args.attention_mass}; repeated clear sup <= {args.repeated_clear_sup}; "
+    print(f"Repeated clear sup <= {args.repeated_clear_sup}; "
           "all bounds below rounded up in 1e-12 units (except repeat peaks lower endpoints).")
     for phase in phases:
         lo, hi = (x / P.STEP for x in phase.after_peak)
@@ -305,10 +435,12 @@ def main():
               f"{[ceil(x / P.STEP) for x in phase.after_rows]}, after with separate C500 drop+drift "
               f"{[ceil(x / P.STEP) for x in phase.after_with_drop_rows]}, before switch+drop+drift "
               f"{[ceil(x / P.STEP) for x in phase.before_rows]}")
-    print("Prefill row 0 uses token 0 under exact causal support in both heads; "
+    print("Prefill row 0 diagnostic assumes unit mass and exact causal support in both heads; "
           f"normalized repeat-only row bound {ceil(causal_first / P.STEP)}.")
-    print("Slot gate classifies the analytic charge, not noise. Row increments hold attention/O fixed; "
-          "no earlier errors, encoder leakage, live residue or end-to-end qualification.")
+    print("Slot gate classifies the analytic charge, not noise. Rows transport only the named V terms "
+          "through perturbed attention and clear normalized O; exclude additive suffix/projection noise, "
+          "earlier V errors, live residue and end-to-end qualification.")
+    print("Do not add these increments to integrated rows, which already charge total V.")
 
 
 if __name__ == "__main__":

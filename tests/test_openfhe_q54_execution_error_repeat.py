@@ -1,3 +1,4 @@
+from dataclasses import replace
 from fractions import Fraction as F
 from math import ceil, prod
 
@@ -123,3 +124,85 @@ def test_reject_wrong_source_shape_or_points():
         repeat._row_bounds((0,) * repeat.PERIOD, 4, 4)
     with pytest.raises(ValueError, match="full-orbit"):
         repeat._row_bounds((0,) * (repeat.ORBIT - 1) + (2**63,), 4, 4)
+
+
+@pytest.fixture(scope="module")
+def masses():
+    return repeat.generated_attention_masses()
+
+
+def test_generated_mass_covers_clear_nonunit_witness_and_scales_physical_rows(masses, comparison):
+    assert tuple((m.prefix, m.head) for m in masses) == ((4, 0), (4, 1), (5, 0), (5, 1), (6, 0), (6, 1))
+    assert masses[4].clear_lower > F(1_000_002_864_941, 10**12)
+    assert all(m.upper > m.clear_lower for m in masses)
+    assert [ceil(m.upper / repeat.P.STEP) for m in masses] == [
+        1_328_033_322_402, 1_325_381_214_500, 2_029_570_423_005,
+        2_150_484_351_763, 1_747_342_322_707, 1_742_905_091_664,
+    ]
+    phase_masses = tuple(max(masses[i].upper, masses[i + 1].upper) for i in (0, 2, 4))
+    _, phases, _ = repeat._compare(phase_masses, repeat.BEFORE_CAP, 1)
+    for mass, phase, unit in zip(phase_masses, phases, comparison[1], strict=True):
+        assert phase.after_peak == unit.after_peak
+        assert phase.after_rows == tuple(mass * row for row in unit.after_rows)
+        assert phase.after_with_drop_rows == tuple(mass * row for row in unit.after_with_drop_rows)
+        assert phase.before_rows == tuple(mass * row for row in unit.before_rows)
+    assert ceil(phases[-1].after_rows[0] / repeat.P.STEP) == 4_694_219
+
+
+def test_route_mass_keeps_signed_weights_padding_and_wrap():
+    weights = [(0, 0)] * 64
+    weights[60] = (-3, -2)
+    weights[0] = (1, 2)
+    weights[20] = (-5, 4)
+    weights[24] = (7, 7)  # Route 7 of destination 60; would be masked by ideal causality.
+    weights[28] = (100, 100)  # Ninth route must not affect destination 60.
+    assert tuple(repeat._route_masses(weights))[60] == (10, 17)
+    with pytest.raises(ValueError, match="routes alias"):
+        tuple(repeat._route_masses(weights[:16]))
+
+
+def test_mass_includes_mixed_errors_and_retained_alignment_rounding():
+    w = repeat.window
+    head = repeat.base.generated_replay().heads[0]
+    w_error, i_from_w, i_independent = F(2, 7), F(1, 5), F(1, 11)
+    nodes = tuple(replace(node, clear=node.clear + w_error) if node.ssa == 110 else node
+                  for node in head.reciprocal)
+    caps = (*head.caps[:2], head.caps[2] + i_from_w, *head.caps[3:])
+    sensitivity = w.SensitivityHead(F(0), replace(head, caps=caps, reciprocal=nodes), i_independent)
+    ones = np.ones((2, repeat.PERIOD), dtype="<f8")
+    weights = np.zeros_like(ones)
+    weights[:, repeat.ROUTES] = (1, -1, 1, -1, 1, -1, 0, 0)
+    clear = w.ClearHead(head.phase, head.index, b"", b"", suffix=w.ClearSuffix(
+        b"", ones.tobytes(), b"", b"", (), F(1, 8)))
+    endpoints = dict(zip(head.input_cuts[1:], (ones.tobytes(), weights.tobytes()), strict=True))
+    public = repeat.parameters.public_profile()
+    mass = repeat._head_mass(clear, head, sensitivity, endpoints, public)
+    assert mass.clear_lower == 6
+
+    gw = 1 + public.alignment_drift(27, 24, public.scalar(27, 24))
+    gi = 1 + public.alignment_drift(23, 22, public.scalar(23, 22))
+    rw = repeat.base._routed_l2(repeat.ROUTES) * repeat.wrap.ROUND / public.scale(24)
+    ri = repeat.base._routed_l2((0,)) * repeat.wrap.ROUND / public.scale(22)
+    ew = gw * w_error + rw  # Aggregate applies even if only the two padded routes are perturbed.
+    ei = gi * (i_from_w + i_independent) + ri
+    drift = prod(1 + public.product_drift(level) for level in (24, 23, 22))
+    expected = drift * (1 + 8 * repeat.base.E) * (6 * gw * gi + 6 * gw * ei + gi * ew + ew * ei)
+    assert mass.upper == expected
+    assert mass.upper > drift * (1 + 8 * repeat.base.E) * (6 * gw * gi + 6 * gw * ei + gi * ew)
+
+
+def test_generated_mass_rejects_swapped_head_bindings(masses, monkeypatch):
+    replay, public, downstream = repeat.score._charged_suffix()
+    monkeypatch.setattr(repeat.score, "_charged_suffix", lambda: (replay, public, downstream[::-1]))
+    with pytest.raises(ValueError, match="binding differs"):
+        repeat.generated_attention_masses()
+
+
+def test_generated_mass_rejects_mixed_routed_budgets(masses, monkeypatch):
+    replay, public, downstream = repeat.score._charged_suffix()
+    clear, projected, budget, radii = downstream[0]
+    bad_radii = (radii[0] + 1, *radii[1:])
+    monkeypatch.setattr(repeat.score, "_charged_suffix",
+                        lambda: (replay, public, ((clear, projected, budget, bad_radii), *downstream[1:])))
+    with pytest.raises(ValueError, match="routed budgets differ"):
+        repeat.generated_attention_masses()
