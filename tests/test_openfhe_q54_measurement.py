@@ -84,7 +84,7 @@ def test_peak_caps_include_temporaries_and_observer():
     original = next(event.bytes for event in events if event.site == peak.site and event.kind == "payload")
     _change_allocation(events, "payload", peak.site, bytes=original + 38 * measurement.MIB)
     # An inflated lasting payload is a census mismatch, not merely a cap miss.
-    with pytest.raises(ValueError, match="physical SSA"):
+    with pytest.raises(ValueError, match="plaintext backing retired before complete result"):
         measurement.reconstruct(0, 0, events)
 
 
@@ -430,6 +430,7 @@ def test_split_rejects_bad_lifetime_and_identity_witnesses(defect, message, q28)
 
 SECOND_ROTATION = measurement.Site(15, "rotate", 1)
 ALIGNED_PRODUCT = measurement.Site(30, "arithmetic")
+ALIGNED_ADDS = (25, 29, 46, 48, 52)
 
 
 def _at_second_rotation(rows, kind):
@@ -475,29 +476,168 @@ def test_both_adjusted_clones_survive_through_all_three_convolution_components(m
 
 
 @pytest.mark.parametrize("mode", REPLAY_MODES)
-def test_immediate_retirement_audit_for_product_and_rotation_temporaries(mode):
+def test_aligned_add_refuses_340_mib_and_early_clone_release(mode):
+    site = measurement.Site(25, "arithmetic")
     rows = list(measurement.generated_events(0, 0, **mode))
-    sites = {ALIGNED_PRODUCT, SECOND_ROTATION}
-    allocations = {event.allocation: i for i, event in enumerate(rows)
-                   if event.site in sites and event.action == "allocate"}
-    audited = set()
-    for i, retirement in enumerate(rows):
-        if retirement.site not in sites or retirement.action != "retire" or retirement.allocation not in allocations:
-            continue
-        start = allocations[retirement.allocation]
-        if i == start + 1:
-            continue  # Already retired at its earliest possible event.
-        allocation = rows[start]
-        assert allocation.site == retirement.site
-        audited.add(allocation.kind)
-        early = rows.copy()
-        early.insert(start + 1, early.pop(i))
-        with pytest.raises(ValueError) as failure:
-            measurement.reconstruct(0, 0, _renumber_events(early), **mode)
-        assert not isinstance(failure.value, measurement.CapExceeded), allocation
-        assert "allocation event" not in str(failure.value), allocation
-    assert audited == {"alignment", "alignment_tail", "product", "digit_copy", "digits", "extended",
-                       "permutation", "transform", "part_p", "basis_switch", "mod_down", "down_expression"}
+    tail = next(e for e in rows if e.site == site and e.kind == "add_left_tail")
+    _change_allocation(rows, "alignment", site, bytes=340 * measurement.MIB - tail.bytes)
+    with pytest.raises(measurement.CapExceeded) as failure:
+        measurement.reconstruct(0, 0, rows, **mode)
+    report = failure.value.report
+    fixed = sum(measurement.RESERVATIONS.values()) + sum(measurement.EVALUATOR_MINIMUM.values())
+    assert next(s for at, _, _, s in report.site_peaks if at == site) == 422 * measurement.MIB + fixed
+    assert site in {at for at, _, _ in report.violations}
+
+    right = next(e for e in rows if e.site == site and e.kind == "alignment")
+    index = next(i for i, e in enumerate(rows) if e.action == "retire" and e.allocation == right.allocation)
+    rows.insert(rows.index(right) + 1, rows.pop(index))
+    with pytest.raises(ValueError, match="alignment clone backing retired before add adjustment"):
+        measurement.reconstruct(0, 0, _renumber_events(rows), **mode)
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
+@pytest.mark.parametrize("defect", ["right first", "left pair order", "adjustment order", "return identity"])
+def test_all_aligned_adds_require_ordered_clone_identities(mode, defect):
+    baseline = list(measurement.generated_events(0, 0, **mode))
+    assert tuple(e.site.ssa for e in baseline if e.action == "add_adjusted") == ALIGNED_ADDS
+    for ssa in ALIGNED_ADDS:
+        site = measurement.Site(ssa, "arithmetic")
+        rows = baseline.copy()
+        left = [e for e in rows if e.site == site and e.kind == "operation_pair"]
+        right = next(e for e in rows if e.site == site and e.kind == "alignment")
+        if defect == "right first":
+            rows.remove(right)
+            rows.insert(rows.index(left[0]), right)
+            error = "complete ordered left result pair"
+        elif defect == "left pair order":
+            b, a = rows.index(left[0]), rows.index(left[-1])
+            rows[b], rows[a] = rows[a], rows[b]
+            error = "complete ordered left result pair"
+        else:
+            action = "add_adjusted" if defect == "adjustment order" else "operation_return"
+            index = next(i for i, e in enumerate(rows) if e.site == site and e.action == action)
+            rows[index] = replace(rows[index], pair=tuple(reversed(rows[index].pair)))
+            error = "ordered left result" if defect == "adjustment order" else "unique immutable|backing changed"
+        with pytest.raises(ValueError, match=error):
+            measurement.reconstruct(0, 0, _renumber_events(rows), **mode)
+
+
+def _lifetime_patterns(phase, head, q28):
+    boundaries = tuple(measurement.attention_boundaries(phase, head, q28=q28))
+    drops = {b.site.ssa for b in boundaries if b.site.action == "drop"}
+    patterns = {}
+    preceding = {}
+    carry = False
+    for boundary in boundaries:
+        site = boundary.site
+        owners = dict(boundary.owners)
+        kinds = dict(boundary.footprint)
+        pattern = (site.action,)
+        switch = {"digits", "extended", "part_p", "basis_switch"}
+        expected_kinds = set()
+        if site.action == "rotate":
+            pattern += (carry, bool(boundary.rotation_carry))
+            expected_kinds = switch | {"transform", "permutation"}
+        elif site.action == "arithmetic":
+            if "product" in kinds:
+                pattern += ("product", "alignment" in kinds)
+                expected_kinds = switch | {"product", "product_pair"} | ({"alignment"} & kinds.keys())
+            elif "encoding" in kinds:
+                pattern += ("encoding", site.ssa in drops)
+                expected_kinds = {"encoding"}
+            elif "alignment" in kinds:
+                pattern += ("aligned add", "add_left_tail" in kinds)
+                expected_kinds = {"alignment"} | ({"add_left_tail"} & kinds.keys())
+            else:
+                pattern += ("plain result",)
+        elif site.action == "drop":
+            pattern += (site.ssa == measurement.W_FORK,)
+            expected_kinds = {"drop"}
+        elif site.action == "after_last_use":
+            pattern += (bool(preceding.keys() - owners.keys()),)
+        assert kinds.keys() == expected_kinds, (site, kinds)
+        patterns.setdefault(pattern, site)
+        preceding, carry = owners, bool(boundary.rotation_carry)
+    return patterns
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
+def test_immediate_retirement_audit_all_operation_lifetime_patterns(mode):
+    # Audit every distinct modeled lifetime: only structural aliases share
+    # representatives (e.g. plain operations that only construct a result).
+    # Pin the inventory across all six heads so new patterns cannot go unnoticed.
+    expected = {
+        ("enter",), ("handoff",), ("return",), ("raw",),
+        ("drop", False), ("after_last_use", False), ("after_last_use", True),
+        ("arithmetic", "plain result"), ("arithmetic", "aligned add", True),
+        ("arithmetic", "product", False), ("arithmetic", "product", True),
+        ("arithmetic", "encoding", False), ("arithmetic", "encoding", True),
+        ("rotate", False, False), ("rotate", False, True), ("rotate", True, False), ("rotate", True, True),
+    }
+    q28 = mode.get("q28", False)
+    if q28:
+        expected |= {("fork",), ("drop", True)}
+    for phase in range(3):
+        for head in range(2):
+            assert _lifetime_patterns(phase, head, q28).keys() == expected
+    patterns = _lifetime_patterns(0, 0, q28)
+    rows = list(measurement.generated_events(0, 0, **mode))
+    alloc = {e.allocation: i for i, e in enumerate(rows) if e.action == "allocate"}
+    retire = {e.allocation: i for i, e in enumerate(rows) if e.action == "retire"}
+    checkpoints = {e.site: e for e in rows if e.action == "checkpoint"}
+
+    for pattern, site in patterns.items():
+        relevant = set()
+        for i, event in enumerate(rows):
+            if event.site != site or event.action not in ("allocate", "retire"):
+                continue
+            start = alloc[event.allocation]
+            allocation = rows[start]
+            finish = retire.get(event.allocation)
+            if finish is None and allocation.kind not in measurement.RESERVATIONS:
+                continue  # Outgoing backing transfers to caller, not destroyed.
+            # For equally scoped backing limbs, mutating one per component is
+            # sufficient; still test both B/A for unpositioned scratch.
+            if allocation.position is not None and allocation.position[1] != 0:
+                continue
+            if finish == start + 1:
+                continue  # Already at earliest retirement (the serial drop temporary).
+            if finish is not None and rows[finish].site != allocation.site:
+                key = (allocation.kind, allocation.site.action, rows[finish].site.action)
+                if key in relevant:
+                    continue
+                relevant.add(key)
+            moved = rows.copy()
+            if finish is None:
+                event = replace(allocation, action="retire", bytes=0, kind="")
+            else:
+                event = moved.pop(finish)
+            if finish is None or event.site != allocation.site:
+                changes = {allocation.site: 1}
+                if finish is not None:
+                    changes[event.site] = -1
+                for at, delta in changes.items():
+                    checkpoint = checkpoints[at]
+                    n_alloc, n_free = checkpoint.counts
+                    moved[moved.index(checkpoint)] = replace(checkpoint, counts=(n_alloc, n_free + delta))
+                event = replace(event, site=allocation.site)
+            moved.insert(start + 1, event)
+            with pytest.raises(ValueError) as failure:
+                measurement.reconstruct(0, 0, _renumber_events(moved), **mode)
+            assert not isinstance(failure.value, measurement.CapExceeded), (pattern, allocation)
+            assert "allocation event" not in str(failure.value), (pattern, allocation)
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
+def test_drop_tails_cannot_retire_before_the_drop_expression(mode):
+    rows = list(measurement.generated_events(0, 0, **mode))
+    site = measurement.Site(3, "drop")
+    scratch = next(e for e in rows if e.site == site and e.kind == "drop")
+    retire = next(i for i, e in enumerate(rows) if e.site == site and e.action == "retire"
+                  and e.allocation != scratch.allocation)
+    rows.insert(rows.index(scratch), rows.pop(retire))
+    with pytest.raises(ValueError, match="ciphertext backing retired before drop expression"):
+        measurement.reconstruct(0, 0, _renumber_events(rows), **mode)
 
 
 @pytest.mark.parametrize("mode", REPLAY_MODES)

@@ -203,9 +203,10 @@ def attention_boundaries(phase, head, *, q28=False):
                 if len(set(inputs)) > 1:
                     scratch.append(("alignment", 2 * sum(inputs) * LIMB_BYTES))
             elif op == 0 and owners[left] != owners[rhs]:
-                # EvalAdd clones left into the result, then clones right
-                # before alignment. Charge the extra left limbs separately.
-                scratch = (("alignment", 2 * (owners[rhs] + owners[left] - raw_towers) * LIMB_BYTES),)
+                # EvalAdd clones left into the result, then clones right.
+                scratch = [("alignment", 2 * owners[rhs] * LIMB_BYTES)]
+                if owners[left] > raw_towers:
+                    scratch.append(("add_left_tail", 2 * (owners[left] - raw_towers) * LIMB_BYTES))
             elif op in (3, 6):
                 scratch = (("encoding", raw_towers * LIMB_BYTES),)
             yield _boundary(Site(ssa, "raw" if ssa == 133 else "arithmetic"), owners, scratch)
@@ -273,7 +274,7 @@ class CapExceeded(ValueError):
 
 
 SCRATCH_KINDS = frozenset({
-    "alignment", "alignment_tail", "product", "digits", "extended", "mod_down", "permutation",
+    "alignment", "alignment_tail", "add_left_tail", "product", "digits", "extended", "mod_down", "permutation",
     "rotation_result", "encoding", "drop", "part_p", "basis_switch", "transform",
     "digit_copy", "down_expression", "product_pair", "operation_pair", "other",
 })
@@ -302,6 +303,13 @@ def _product_backing(live, positions, towers):
             or sum(kind == "product_pair" for _, kind, _ in live.values()) != 2 * towers):
         raise ValueError("complete ordered convolution backing required before first digits")
     return tuple(tuple(pair[c, j] for j in range(towers)) for c in range(2)), third[0]
+
+
+def _ordered_operation_pair(live, positions, towers):
+    ids = tuple(i for i, value in live.items() if value == (LIMB_BYTES, "operation_pair", None))
+    if len(ids) != 2 * towers or any(positions.get(i) != divmod(j, towers) for j, i in enumerate(ids)):
+        raise ValueError("right alignment clone requires complete ordered left result pair")
+    return ids[:towers], ids[towers:]
 
 
 def reconstruct(phase, head, events, *, return_census=False, split=False, q28=False):
@@ -353,6 +361,7 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
         counts = [0, 0]
         minima = dict(boundary.footprint)
         alignment = minima.pop("alignment", 0)
+        add_left_tail = minima.pop("add_left_tail", 0)
         digit_bytes = minima.get("digits", 0)
         split_site = split and bool(digit_bytes)
         if split_site:
@@ -371,13 +380,17 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
         rotation = boundary.site.action == "rotate"
         product = "product" in minima
         aligned_product = product and bool(alignment)
+        aligned_add = not product and bool(alignment)
+        encoding = minima.get("encoding", 0)
+        dropping = "drop" in minima
         adjusted_bytes = 4 * minima["product"] if aligned_product else 0
         clone_tail_bytes = alignment - adjusted_bytes if aligned_product else 0
         adjusted = None
+        left_pair = left_tail = right_clone = None
         switch_buffers = {"part_p", "basis_switch"}
         if rotation:
             switch_buffers.add("transform")
-        checked_return = product or (
+        checked_return = product or aligned_add or (
             (return_census or split) and boundary.site.action in ("rotate", "arithmetic", "raw", "fork")
         )
         return_action = "rotation_return" if rotation else "product_return" if product else "operation_return"
@@ -442,6 +455,16 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                 adjusted = clones[0]
                 saw_alignment = True
                 continue
+            if aligned_add and event.action == "add_adjusted":
+                # rns-leveledshe.cpp:78–94: clone left as result, clone right,
+                # adjust and add in place while both clones are live.
+                if (saw_alignment or right_clone not in live or left_pair is None or event.pair != left_pair
+                        or scratch_kinds["alignment"] < alignment
+                        or add_left_tail and left_tail not in live):
+                    raise ValueError("add adjustment requires both live clones and the ordered left result")
+                _pair_ids(event, live, positions, expected[boundary.site.ssa] // (2 * LIMB_BYTES), result_kind)
+                saw_alignment = True
+                continue
             if split_site and event.action == "key_switch_ext_return":
                 if (ext_pair is not None or len(extended_ids) != 2 or event.pair != tuple((i,) for i in extended_ids)
                         or scratch_kinds["extended"] != minima["extended"] or scratch_kinds["digits"] != digit_bytes
@@ -493,6 +516,8 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                 ids = _pair_ids(event, live, positions, towers, result_kind)
                 if product and convolution is not None and event.pair != convolution[0]:
                     raise ValueError("convolution backing changed before keyed return")
+                if aligned_add and event.pair != left_pair:
+                    raise ValueError("add result backing changed after adjustment")
                 remaining = scratch - sum(scratch_kinds[k] for k in (*RESERVATIONS, *EVALUATOR_MINIMUM))
                 if (not (saw_down and saw_footprint and saw_alignment) or remaining != result_bytes + (carry_bytes if split else 0)
                         or not carry_in.keys() <= live.keys()):
@@ -531,6 +556,24 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                     adjusted not in live or scratch_kinds["alignment_tail"]
                 ):
                     raise ValueError("convolution requires both adjusted input clones")
+                if aligned_add and event.kind == "alignment":
+                    if right_clone is not None:
+                        raise ValueError("unexpected second right alignment clone")
+                    left_pair = _ordered_operation_pair(live, positions, expected[boundary.site.ssa] // (2 * LIMB_BYTES))
+                    if add_left_tail and left_tail not in live:
+                        raise ValueError("right alignment clone requires complete left clone including tails")
+                    right_clone = allocation
+                if event.kind == "add_left_tail":
+                    if (not add_left_tail or left_tail is not None or right_clone is not None
+                            or event.bytes < add_left_tail):
+                        raise ValueError("wrong or out-of-order left alignment tail backing")
+                    left_tail = allocation
+                if aligned_add and event.kind == result_kind and right_clone is not None:
+                    raise ValueError("left result backing allocated after right alignment clone")
+                if encoding and (event.kind == result_kind or event.kind == "payload") and scratch_kinds["encoding"] < encoding:
+                    raise ValueError("plaintext backing must be live before the result is constructed")
+                if dropping and event.kind == "drop" and owners[boundary.site.ssa] != previous_owners[boundary.site.ssa]:
+                    raise ValueError("drop expression requires original ciphertext backing")
                 if digit_bytes and event.kind == "digits":
                     if aligned_product and (convolution is None or adjusted in live):
                         raise ValueError("convolution must return and release adjusted clones before first digits")
@@ -598,6 +641,14 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                     if event.allocation != adjusted:
                         raise ValueError("adjusted input clones retired before complete alignment census")
                     convolution = _product_backing(live, positions, minima["basis_switch"] // LIMB_BYTES)
+                if aligned_add and retired_kind in ("alignment", "add_left_tail") and not saw_alignment:
+                    raise ValueError("alignment clone backing retired before add adjustment")
+                if encoding and retired_kind == "encoding":
+                    result_bytes = expected[boundary.site.ssa]
+                    if (scratch_kinds[result_kind] if checked_return else owners[boundary.site.ssa]) != result_bytes:
+                        raise ValueError("plaintext backing retired before complete result")
+                if dropping and retired_kind == "payload" and (not saw_footprint or scratch_kinds["drop"]):
+                    raise ValueError("ciphertext backing retired before drop expression completed")
                 if split_site and retired_kind in ("digits", "extended") and ext_pair is None:
                     raise ValueError("digit or extension retired before extended return")
                 if digit_bytes:
@@ -669,8 +720,6 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                 scratch += delta
             else:
                 raise ValueError("unsupported allocation coverage")
-            if not aligned_product:
-                saw_alignment |= scratch_kinds["alignment"] >= alignment
             # b59e1f29 base-leveledshe.cpp:426–437 and keyswitch-hybrid.cpp:375–386:
             # replace B before starting A. During A, B's Q result is still
             # live; only A's original QP backing remains in the extended pair.
@@ -748,10 +797,12 @@ def generated_events(phase, head, *, return_census=False, split=False, q28=False
         footprint = dict(boundary.footprint)
         operation_pair = None
         is_product = "product" in footprint
+        aligned_add = not is_product and "alignment" in footprint
         clones = None
+        plaintext = allocate(footprint.pop("encoding"), "encoding") if "encoding" in footprint else None
         if "alignment" in footprint:
-            clone_bytes = footprint.pop("alignment")
             if is_product:
+                clone_bytes = footprint.pop("alignment")
                 # Two adjusted Q pairs, charged as one census bucket, plus
                 # the excess limbs discarded during adjustment.
                 adjusted_bytes = 4 * footprint["product"]
@@ -759,13 +810,11 @@ def generated_events(phase, head, *, return_census=False, split=False, q28=False
                 tails = allocate(clone_bytes - adjusted_bytes, "alignment_tail")
                 attest("alignment_adjusted", ((clones,), (tails,)))
                 retire(tails)
-            else:
-                clones = allocate(clone_bytes, "alignment")
         for owner, towers in boundary.owners:
             if owner not in payload:
                 if site.action == "rotate":
                     continue
-                if is_product or ((return_census or split) and site.action != "enter"):
+                if is_product or aligned_add or ((return_census or split) and site.action != "enter"):
                     kind = "product_pair" if is_product else "operation_pair"
                     operation_pair = tuple(
                         tuple(allocate(LIMB_BYTES, kind, position=(component, limb)) for limb in range(towers))
@@ -780,7 +829,15 @@ def generated_events(phase, head, *, return_census=False, split=False, q28=False
                 rest = (allocate(2 * (towers - 1) * LIMB_BYTES, "payload", owner),)
                 payload[owner] = (towers, tails, rest)
 
-        product = allocate(footprint["product"], "product") if "product" in footprint else None
+        if aligned_add:
+            tail = allocate(footprint.pop("add_left_tail"), "add_left_tail") if "add_left_tail" in footprint else None
+            clones = allocate(footprint.pop("alignment"), "alignment")
+            attest("add_adjusted", operation_pair)
+            if tail is not None:
+                retire(tail)
+        if plaintext is not None:
+            retire(plaintext)
+        product = allocate(footprint["product"], "product") if is_product else None
         if clones is not None:
             # The unkeyed multiply returns before keyed EvalMult switches c2.
             retire(clones)
