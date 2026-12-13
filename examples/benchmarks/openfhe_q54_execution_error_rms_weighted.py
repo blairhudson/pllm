@@ -1,12 +1,12 @@
-"""Check synthetic post-scalar c1 limbs for the Q54 delayed RMS joint bound.
+"""Check synthetic post-scalar c0 and c1 limbs for the Q54 delayed RMS joint bound.
 
 Run with PYTHONPATH=python and OPENBLAS_NUM_THREADS=1:
     python -B -m examples.benchmarks.openfhe_q54_execution_error_rms_weighted
 
-The two independent gates cover all odd roots and every active physical V
-destination (including its conjugate). Inputs are canonical coefficient-domain
-residues after scalar alignment and before centered division. This experiment
-does not bind encrypted material or establish c0, secret, or native contracts.
+The independent component sup gates cover all odd roots. The additional c1
+weighted gate covers every active physical V destination and its conjugate.
+Inputs are canonical coefficient-domain residues after scalar alignment and
+before centered division. No actual evaluator, secret, or native fit is asserted.
 """
 
 from dataclasses import dataclass
@@ -26,7 +26,8 @@ from examples.benchmarks import openfhe_q54_execution_error_rms_route as route
 U, require = joint.U, joint.require
 N, ORBIT, ROWS, PERIOD = 131072, 65536, 4, 4096
 ROOT_CAP, WEIGHTED_CAP = 500, 36
-STAGE = "post-scalar predivision c1"
+STAGE = "post-scalar predivision"
+C0_SEED_OFFSET = 2**32
 lift = reciprocal.directed
 
 
@@ -37,6 +38,7 @@ class Site:
     event: events.Drop
     prime: int
     stage: str
+    component: int
     residues: tuple[int, ...]
 
 
@@ -99,9 +101,17 @@ def _weighted_squared(words, supports, weights, *, upper):
 
 
 @dataclass(frozen=True)
-class Bound:
+class RootBound:
     root_lower: F
     root_upper: F
+
+    @property
+    def passes(self):
+        return self.root_upper <= joint.C0
+
+
+@dataclass(frozen=True)
+class Bound(RootBound):
     weighted_lower_squared: F
     weighted_upper_squared: F
     peak_destination: int
@@ -109,6 +119,21 @@ class Bound:
     @property
     def passes(self):
         return self.root_upper <= ROOT_CAP and self.weighted_upper_squared <= WEIGHTED_CAP**2
+
+
+@dataclass(frozen=True)
+class DropBound:
+    c0: RootBound
+    c1: Bound
+
+    @property
+    def passes(self):
+        return self.c0.passes and self.c1.passes
+
+
+def _c0_bound(site, slots):
+    lower, upper = _centered_roots(site.residues, site.prime, slots)
+    return RootBound(F(max(lower), lift.S), F(max(upper), lift.S))
 
 
 def _bound(site, slots, geometry):
@@ -125,22 +150,28 @@ def _check_phase(graph, inputs, slots, geometry):
     ledger = []
     inputs = iter(inputs)
     end = object()
-    for ordinal, expected in enumerate(graph.events):
+
+    def take(ordinal, expected, component):
         site = next(inputs, end)
         require(type(site) is Site
                 and events._same_field(site.phase, graph.phase)
                 and events._same_field(site.ordinal, ordinal)
                 and events._same_field(site.prime, expected.prime)
                 and events._same_field(site.stage, STAGE)
+                and events._same_field(site.component, component)
                 and events._same_event(site.event, expected), "wrong weighted RMS site binding")
-        ledger.append(_bound(site, slots, geometry))
-        del site
+        return site
+
+    for ordinal, expected in enumerate(graph.events):
+        c0 = _c0_bound(take(ordinal, expected, 0), slots)
+        c1 = _bound(take(ordinal, expected, 1), slots, geometry)
+        ledger.append(DropBound(c0, c1))
     require(next(inputs, end) is end, "wrong weighted RMS site binding")
     return tuple(ledger)
 
 
 def check_phase(phase, inputs):
-    """Check one exact phase ledger, streaming one coefficient limb at a time."""
+    """Check one exact phase ledger: c0 then c1 at each ordered drop."""
     joint.qkv._check_source(joint.qkv.base._PROVIDER.read_text())
     graph = next((g for g in events._graphs() if events._same_field(phase, g.phase)), None)
     require(graph is not None, "unknown weighted RMS phase")
@@ -148,19 +179,26 @@ def check_phase(phase, inputs):
     return _check_phase(graph, inputs, slots, _geometry(graph.phase[0]))
 
 
-def _site(graph, ordinal, words):
+def _site(graph, ordinal, words, *, component=1):
     event = graph.events[ordinal]
-    return Site(graph.phase, ordinal, event, event.prime, STAGE, words)
+    return Site(graph.phase, ordinal, event, event.prime, STAGE, component, words)
+
+
+def _pilot_component(graph, ordinal, component):
+    event = graph.events[ordinal]
+    rng = Random(54 + 6 * event.ssa + ordinal + (C0_SEED_OFFSET if component == 0 else 0))
+    prime = event.prime
+    scalar = 1 if event.scalar is None else event.scalar
+    # The seeded draw proposes a pre-scalar word. The checked input is
+    # the canonical word after alignment, at the event's divisor prime.
+    words = tuple(rng.randrange(prime) * scalar % prime for _ in range(N))
+    return _site(graph, ordinal, words, component=component)
 
 
 def _pilot(graph):
-    for ordinal, event in enumerate(graph.events):
-        rng = Random(54 + 6 * event.ssa + ordinal)
-        prime = event.prime
-        scalar = 1 if event.scalar is None else event.scalar
-        # The seeded draw proposes a pre-scalar word. The checked input is
-        # the canonical word after alignment, at the event's divisor prime.
-        yield _site(graph, ordinal, tuple(rng.randrange(prime) * scalar % prime for _ in range(N)))
+    for ordinal in range(len(graph.events)):
+        for component in (0, 1):
+            yield _pilot_component(graph, ordinal, component)
 
 
 def _concentrated(prime, slots, destination, supports, weights):
@@ -189,12 +227,14 @@ def main():
     for graph in graphs:
         geometry = _geometry(graph.phase[0])
         bounds = _check_phase(graph, _pilot(graph), slots, geometry)
-        index = max(range(len(bounds)), key=lambda k: bounds[k].weighted_upper_squared)
-        peak = bounds[index]
+        index = max(range(len(bounds)), key=lambda k: bounds[k].c1.weighted_upper_squared)
+        peak = bounds[index].c1
         require(all(b.passes for b in bounds), "synthetic weighted RMS pilot exceeded a gate")
-        print(f"phase {graph.phase}, {len(bounds)} sites, {len(geometry[0])} V destinations plus mates: "
-              f"root sup <= {_ceil_milli_root(max(b.root_upper for b in bounds)**2)}e-3, "
-              f"weighted L2 <= {_ceil_milli_root(peak.weighted_upper_squared)}e-3 "
+        c0 = _ceil_milli_root(max(b.c0.root_upper for b in bounds)**2)
+        c1 = _ceil_milli_root(max(b.c1.root_upper for b in bounds)**2)
+        print(f"phase {graph.phase}, {len(bounds)} c0/c1 pairs, {N} odd roots per limb, "
+              f"{len(geometry[0])} V destinations plus mates: c0/c1 sup <= {c0}/{c1}e-3, "
+              f"c1 weighted L2 <= {_ceil_milli_root(peak.weighted_upper_squared)}e-3 "
               f"(SSA{graph.events[index].ssa}, ordinal {index}, slot {peak.peak_destination})", flush=True)
         if graph.phase == joint.SHAPES[0]:
             destinations, supports, weights = geometry
@@ -210,7 +250,12 @@ def main():
             for name, bound in (("concentrated", high_weight), ("centered wave", high_root)):
                 print(f"{name}: root sup [{float(bound.root_lower):.3f}, {float(bound.root_upper):.3f}], "
                       f"weighted L2 <= {_ceil_milli_root(bound.weighted_upper_squared)}e-3", flush=True)
-    print("Synthetic c1 only; c0, secret and native linkage remain open.")
+            wave_c0 = _c0_bound(_site(graph, 0, wave, component=0), slots)
+            control = DropBound(wave_c0, bounds[0].c1)
+            require(wave_c0.root_lower > 655 and control.c1.passes and not control.passes,
+                    "c0 wave must refuse with passing c1")
+            print("c0 wave: root sup > 655, refused with passing c1", flush=True)
+    print("Synthetic c0/c1 only; evaluator provenance, actual secret bounds and live fit remain open.")
 
 
 if __name__ == "__main__":
