@@ -328,8 +328,8 @@ def test_q54_private_endpoint_order_and_transport():
         assert positions == sorted(positions)
         assert "std::cout" not in endpoint and "/dev/fd/" not in endpoint
     assert client.count("context->Decrypt") == 1
-    assert "q54_admission_binding(fresh_tail, diagnostics != nullptr)" in client
-    assert "q54_admission_binding(fresh_tail, diagnostics)" in evaluator
+    assert "q54_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp)" in client
+    assert "q54_admission_binding(fresh_tail, diagnostics, balanced_mlp)" in evaluator
     retire = provider.split("spool.finish(request, wire, [&] {", 1)[1].split("});", 1)[0]
     assert retire.index("keys.finish()") < retire.index("close_request()")
     rust = (native / "src/main.rs").read_text()
@@ -367,13 +367,18 @@ def q54_role_arguments(monkeypatch):
     return options, checks
 
 
-def test_q54_fake_role_arguments_and_inheritance(q54_role_arguments):
+@pytest.mark.parametrize("selector", [
+    "--generated-q54-v1", "--generated-q54-fresh-tail-v1", "--generated-q54-fresh-tail-diagnostics-v1",
+    "--generated-q54-fresh-tail-balanced-mlp-v1",
+])
+def test_q54_fake_role_arguments_and_inheritance(q54_role_arguments, selector):
     options, checks = q54_role_arguments
+    options["mode"] = ["--packed-inputs", selector]
     client, evaluator = roles._generated_q54_role_args(Path("fake probe"), **options)
     assert client == (["fake probe", "refresh-client-v1", "4", "5",
-                       "--packed-inputs", "--generated-q54-v1"], (4, 5))
+                       "--packed-inputs", selector], (4, 5))
     assert evaluator == (["fake probe", "refresh-evaluator-v1", "7", "8", "3", "6",
-                          "--packed-inputs", "--generated-q54-v1", "--evaluator-threads=1"], (7, 8, 3, 6))
+                          "--packed-inputs", selector, "--evaluator-threads=1"], (7, 8, 3, 6))
     assert checks == [42]
 
 

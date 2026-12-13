@@ -123,6 +123,7 @@ unsafe extern "C" {
         receive: i32,
         fresh_tail: bool,
         diagnostics: bool,
+        balanced_mlp: bool,
     ) -> i32;
     fn pllm_openfhe_probe_generated_q54_evaluator(
         plan: i32,
@@ -131,6 +132,7 @@ unsafe extern "C" {
         send: i32,
         fresh_tail: bool,
         diagnostics: bool,
+        balanced_mlp: bool,
     ) -> i32;
 }
 
@@ -567,11 +569,13 @@ enum GeneratedQ54Role {
 }
 
 const Q54_FRESH_TAIL_DIAGNOSTICS: &str = "--generated-q54-fresh-tail-diagnostics-v1";
+const Q54_FRESH_TAIL_BALANCED_MLP: &str = "--generated-q54-fresh-tail-balanced-mlp-v1";
 
 fn is_generated_q54_selector(arg: &std::ffi::OsStr) -> bool {
     arg == "--generated-q54-v1"
         || arg == "--generated-q54-fresh-tail-v1"
         || arg == Q54_FRESH_TAIL_DIAGNOSTICS
+        || arg == Q54_FRESH_TAIL_BALANCED_MLP
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -622,11 +626,12 @@ fn run_generated_q54_role(args: &[std::ffi::OsString]) -> Result<(), &'static st
     // C++ adopts the distinct raw inherited descriptors; Rust never wraps,
     // duplicates or closes them. Borrowed stdio stays open until process exit.
     let role = parse_generated_q54_role(args)?;
-    let diagnostics = args.iter().any(|arg| arg == Q54_FRESH_TAIL_DIAGNOSTICS);
+    let balanced_mlp = args.iter().any(|arg| arg == Q54_FRESH_TAIL_BALANCED_MLP);
+    let diagnostics = balanced_mlp || args.iter().any(|arg| arg == Q54_FRESH_TAIL_DIAGNOSTICS);
     let fresh_tail = diagnostics || args.iter().any(|arg| arg == "--generated-q54-fresh-tail-v1");
     let status = match role {
         GeneratedQ54Role::Client { send, receive } => unsafe {
-            pllm_openfhe_probe_generated_q54_client(send, receive, fresh_tail, diagnostics)
+            pllm_openfhe_probe_generated_q54_client(send, receive, fresh_tail, diagnostics, balanced_mlp)
         },
         GeneratedQ54Role::Evaluator {
             plan,
@@ -635,7 +640,7 @@ fn run_generated_q54_role(args: &[std::ffi::OsString]) -> Result<(), &'static st
             send,
         } => unsafe {
             pllm_openfhe_probe_generated_q54_evaluator(
-                plan, scratch, receive, send, fresh_tail, diagnostics,
+                plan, scratch, receive, send, fresh_tail, diagnostics, balanced_mlp,
             )
         },
     };
@@ -723,6 +728,11 @@ mod generated_q54_role_tests {
         assert_eq!(parse(&diagnostic_client), parse(&client));
         assert_eq!(parse(&diagnostic_evaluator), parse(&evaluator));
         assert!(parse(&[&fresh_client[..], &[Q54_FRESH_TAIL_DIAGNOSTICS]].concat()).is_err());
+        diagnostic_client[4] = Q54_FRESH_TAIL_BALANCED_MLP;
+        diagnostic_evaluator[6] = Q54_FRESH_TAIL_BALANCED_MLP;
+        assert_eq!(parse(&diagnostic_client), parse(&client));
+        assert_eq!(parse(&diagnostic_evaluator), parse(&evaluator));
+        assert!(parse(&[&diagnostic_client[..], &[Q54_FRESH_TAIL_DIAGNOSTICS]].concat()).is_err());
     }
 }
 

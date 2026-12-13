@@ -343,6 +343,25 @@ void check_generated_q54_reply_retirement(const CryptoContext<DCRTPoly>& context
     std::istringstream wrong_mode(std::string(1, q54_fresh_epoch.admit) + fresh_admission);
     expect_refusal(context, "generated Q54 fresh tail evaluator binding mismatch",
                    [&] { q54_fresh_epoch.read_admission(wrong_mode, diagnostic_admission); });
+    const auto balanced_admission = q54_admission_binding(true, true, true);
+    require(balanced_admission.front() == '\x04' && balanced_admission.substr(1) == diagnostic_admission.substr(1),
+            "wrong balanced MLP selector or schedule");
+    for (const auto& other : {fresh_admission, diagnostic_admission + std::string(32, 'c')}) {
+        std::istringstream wrong_balance(std::string(1, q54_fresh_epoch.admit) + other);
+        expect_refusal(context, "generated Q54 fresh tail evaluator binding mismatch",
+                       [&] { q54_fresh_epoch.read_admission(wrong_balance, balanced_admission); });
+    }
+    std::istringstream wrong_default(std::string(1, q54_fresh_epoch.admit) + balanced_admission + std::string(32, 'c'));
+    expect_refusal(context, "generated Q54 fresh tail evaluator binding mismatch",
+                   [&] { q54_fresh_epoch.read_admission(wrong_default, diagnostic_admission); });
+    const auto balanced_session = q54_fresh_epoch.confirmation(balanced_admission, epoch);
+    const auto diagnostic_session = q54_fresh_epoch.confirmation(diagnostic_admission, epoch);
+    require(q54_reply_transcript(context, balanced_session, epoch, true).root() !=
+                q54_reply_transcript(context, diagnostic_session, epoch, true).root(),
+            "balanced MLP did not bind private replies");
+    std::istringstream invalid_plan(std::string(q54_fresh_plan_bytes, '\0'));
+    expect_refusal(context, "generated Q54 provider plan pin differs",
+                   [&] { read_generated_q54_plan(invalid_plan, context, true, true); });
     std::istringstream stale(std::string(1, q54_fresh_epoch.admit) + sealed_admission);
     expect_refusal(context, "generated Q54 fresh tail evaluator binding mismatch",
                    [&] { q54_fresh_epoch.read_admission(stale, q54_admission_binding(true)); });

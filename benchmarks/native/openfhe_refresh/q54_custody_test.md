@@ -1016,3 +1016,46 @@ active RMS rows and all three all-slot MLP gates passed unchanged thresholds
 (`1e-7` relative L2 and `5e-5` max absolute error, respectively). RMS padding
 passed in every phase; MLP padding max absolute values were `2.087e-7`,
 `1.818e-7`, and `1.917e-7` against the unchanged `1e-7` limit.
+
+#### Balanced MLP diagnostic: generated CPU evidence
+
+`--generated-q54-fresh-tail-balanced-mlp` requires
+`--generated-q54-fresh-tail-probe` and is exclusive with the baseline
+diagnostics flag. Both roles use `--generated-q54-fresh-tail-balanced-mlp-v1`.
+Admission byte 4 enters the epoch confirmation and private reply transcript.
+The evaluator authenticates and parses the original 3,640,120 B provider
+plan through exact EOF, then applies checked, reversible `ldexp(+2)` to up
+and `ldexp(-2)` to the already-folded down table in place once. Gate/3 and
+SiLU/2 are unchanged. The 98,304 B fixture, keys, masks, operations, levels,
+resource caps and gates are unchanged. The client still performs six private
+REAL decrypts and uses the existing 196,608 B result plus 96 B trailer;
+the supervisor publishes aggregate diagnostics only after EOF, successful
+exits, retirement and cleanup.
+
+The 42-bit rounded CPU replay checked all 24,576 slots against the unchanged
+dense ideal. RMS was bit-for-bit unchanged; the largest MLP change from
+baseline was one `2^-42` quantum (`2.274e-13`) and the largest MLP ideal
+error was `3.580e-8`. Normal padding was exactly zero. Poisoned-input BSGS
+replay agreed with the independent dense projection and preserved active
+lanes; injected skip poison survived only the unmasked residual add.
+Maximum absolute gate, up and folded down coefficients after the transform
+were `0.010416667`, `0.125` and `0.015625`, within the existing magnitude-2
+envelope.
+
+The OpenFHE v1.6.1 native64 prime-generation schedule gives Q3 limb bit
+lengths **60, 43, 43**; the selector checks them on the native context
+before scaling the tables. The CPU estimate uses a 143-bit Q3 modulus floor
+(sum of limb lengths minus one per limb), scale below `2^43`, a full
+`2^17` inverse-embedding factor and one rounding bit. Minima over all
+three phases were 320.77 bits of signed coefficient margin at the Q10 up
+accumulation, 79.33 at the Q4 gated product, 38.63 at the Q3 down
+accumulation (including partial BSGS sums), and 43.98 at the Q2 skip add.
+These are ideal-coefficient headroom estimates, not ciphertext-noise bounds.
+
+If error already present in the gated product dominates after down
+projection and does not itself grow with the up gain, the quarter-sized
+down coefficients should lower the MLP `GetLogError` from `L=18` to `L≤16`.
+Down encoding error, downstream giant-rotation/key-switch error, final
+rescale error and skip error are not attenuated by this change. Neither
+the `L` prediction nor the encrypted padding gate has been tested for this
+selector. Horner is deferred.

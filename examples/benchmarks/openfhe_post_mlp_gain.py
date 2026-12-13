@@ -327,7 +327,7 @@ def _mixed_rows():
     return np.array([*pairs[0], *pairs[1]]), sparse[None, :], dense[None, :]
 
 
-def _packed_mlp_delta(rms, silu, tables, active_rows, *, observe_rotation=None):
+def _packed_mlp_delta(rms, silu, tables, active_rows, *, observe_rotation=None, observe_stage=None):
     """Replay serialized BSGS diagonals before the unmasked residual add."""
     arithmetic = RoundedArithmetic(42)
 
@@ -351,6 +351,8 @@ def _packed_mlp_delta(rms, silu, tables, active_rows, *, observe_rotation=None):
     activation = replay(SimpleNamespace(records=silu), gate)[-1]
     gated = arithmetic.multiply(activation, up)
     delta, = _dense_tiles(dense, gated, tables[2:], active_rows, control.STRIDE, BABIES)
+    if observe_stage is not None:
+        observe_stage(up, activation, gated)
     return arithmetic.encode(delta), gate * control.GATE_RANGE
 
 

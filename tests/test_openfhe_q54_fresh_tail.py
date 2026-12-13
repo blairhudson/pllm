@@ -1,5 +1,6 @@
 from hashlib import blake2b, sha256
 import json
+from math import log2
 from pathlib import Path
 from struct import pack, unpack_from
 from types import SimpleNamespace
@@ -45,7 +46,8 @@ def test_pinned_clear_material(material):
 
 
 @pytest.mark.parametrize("phase", range(len(upstream.MIXED_PHASES)))
-def test_generated_tail_lane_support(material, phase):
+@pytest.mark.parametrize("balanced_mlp", [False, True])
+def test_generated_tail_lane_support(material, phase, balanced_mlp):
     plan, fixture, clear, _ = material
     _, rows = upstream.MIXED_PHASES[phase]
     staged, _, _ = upstream._generated_composition_operands()
@@ -57,6 +59,8 @@ def test_generated_tail_lane_support(material, phase):
     rms_records, _ = tail.packed._records(tail_plan.rms[phase][0], 0, tail.CONTINUATION_RMS_RECORDS)
     silu, offset = tail.packed._records(tail_plan.suffix, 0, tail.SILU_RECORDS)
     tables = np.frombuffer(tail_plan.suffix, dtype="<f8", offset=offset).reshape(weights.shape)
+    if balanced_mlp:
+        tables = tail._balanced_mlp_tables(tables)
     active = np.arange(stride) < rows
     # Distinct signed dyadic values in every inactive column, including wrap edges.
     poison = ((np.arange(width * stride).reshape(width, stride) % 127) - 63.5) / 4096
@@ -124,10 +128,77 @@ def test_generated_tail_lane_support(material, phase):
         np.testing.assert_array_equal(skip_before_add[:, ~active], skip[:, ~active])
         terminal, _ = tail.packed._packed_mlp_replay(skip.ravel(), mlp_input.ravel(), silu, tables, rows)
         np.testing.assert_array_equal(terminal.reshape(width, stride)[:, ~active], skip_before_add[:, ~active])
-        np.testing.assert_array_equal(terminal.reshape(width, stride)[:, active],
-                                      clear[phase][1].reshape(width, stride)[:, active])
+        np.testing.assert_allclose(terminal.reshape(width, stride)[:, active],
+                                   clear[phase][1].reshape(width, stride)[:, active],
+                                   rtol=0, atol=2**-42 if balanced_mlp else 0)
     np.testing.assert_array_equal(*deltas)
     assert rotations == {stride, stride * tail.packed.BABIES}
+
+
+def test_balanced_mlp_clear_headroom(material):
+    plan, fixture, baseline, ideal = material
+    staged, binding, skip = upstream._generated_composition_operands()
+    candidate = upstream._checked_generated_candidate(staged, binding, skip)
+    balanced_plan, balanced_fixture, clear = upstream._fresh_tail_material(
+        staged, binding, candidate, balanced_mlp=True,
+    )
+    assert (balanced_plan, balanced_fixture) == (plan, fixture)
+    report = upstream._generated_q54_report(np.asarray(clear).ravel(), ideal)
+    assert report["numeric_pass"] and report["checked_terminal_slots"] == 24_576
+    np.testing.assert_array_equal(np.asarray(clear)[:, 0], np.asarray(baseline)[:, 0])
+    assert np.abs(np.asarray(clear) - np.asarray(baseline)).max() <= 2**-42
+    silu, offset = tail.packed._records(candidate.tail_plan.suffix, 0, tail.SILU_RECORDS)
+    original = np.frombuffer(candidate.tail_plan.suffix, dtype="<f8", offset=offset).reshape(3, 128, 128)
+    tables = tail._balanced_mlp_tables(original)
+    np.testing.assert_array_equal(tables[0], original[0])
+    np.testing.assert_array_equal(np.ldexp(tables[1], -2), original[1])
+    np.testing.assert_array_equal(np.ldexp(tables[2], 2), original[2])
+    # OpenFHE 1.6.1 native64 base limb bit lengths, checked by the balanced native parser.
+    q3_limb_bits = (60, 43, 43)
+    half_quantum = 2**-43
+    phases = []
+    for index, (_, rows) in enumerate(upstream.MIXED_PHASES):
+        rms, mlp = clear[index]
+        source = np.frombuffer(fixture, dtype="<f8").reshape(3, -1)[index]
+        assert not np.any(clear[index].reshape(2, 128, 32)[..., rows:])
+        observed = []
+        delta, _ = tail.packed._packed_mlp_delta(
+            rms, silu, tables, rows, observe_stage=lambda *values: observed.extend(values),
+        )
+        up, activation, gated = observed
+        # Triangle bounds cover every partial baby/giant sum, not just the
+        # potentially cancelling final vectors. Use <2^43 for each scale,
+        # a full 2^17 inverse-embedding factor, and one rounding bit.
+        up_bound = np.abs(rms).max() * 128 * (np.abs(tables[1]).max() + half_quantum)
+        gated_bound = np.abs(up).max() * np.abs(activation).max()
+        down_bound = np.abs(gated).max() * 128 * (np.abs(tables[2]).max() + half_quantum)
+        checks = (
+            (10, 2, up_bound),
+            (4, 2, gated_bound),
+            (3, 2, down_bound),
+            (2, 1, np.abs(source).max() + np.abs(delta).max() + half_quantum),
+        )
+        margins = []
+        for towers, degree, bound in checks:
+            # For dropped limbs beyond the checked base, the established
+            # FLEXIBLEAUTO scale recurrence puts each prime above 2^41.
+            modulus_floor = sum(bits - 1 for bits in q3_limb_bits[:towers]) + 41 * max(0, towers - 3)
+            margins.append(modulus_floor - 1 - (log2(bound) + degree * 43 + 17 + 1))
+        assert np.abs(mlp).max() <= checks[-1][2]
+        assert min(margins) > 0
+        phases.append(margins)
+    print("balanced coefficient maxima", [float(np.abs(table).max()) for table in tables])
+    print("balanced max drift", np.abs(np.asarray(clear) - np.asarray(baseline)).max())
+    print("balanced max ideal MLP", max(phase["mlp_max_abs_error_all_slots"] for phase in report["phases"]))
+    print("balanced min margin by stage", np.min(phases, axis=0))
+
+
+@pytest.mark.parametrize("index,value", [(1, 1.0), (2, np.nextafter(0.0, 1.0)), (2, np.nan)])
+def test_balanced_mlp_coefficient_refusal(index, value):
+    tables = np.zeros((3, 1, 1))
+    tables[index, 0, 0] = value
+    with pytest.raises(ValueError, match="balanced MLP"):
+        tail._balanced_mlp_tables(tables)
 
 
 @pytest.mark.parametrize("terminal", [0, 1])
@@ -174,16 +245,19 @@ def test_finite_extreme_padding_remains_a_complete_miss(material):
     json.dumps(diagnostics, allow_nan=False)
 
 
-@pytest.mark.parametrize("diagnostics,fault", [
-    (False, "none"), (False, "numeric"), (False, "fixture"), (False, "plan"),
-    (False, "nonfinite"), (False, "terminal"),
-    (True, "none"), (True, "numeric"), (True, "version"), (True, "phase"), (True, "terminal_order"),
-    (True, "level"), (True, "nan_scale"), (True, "inf_scale"), (True, "log_error"),
-    (True, "terminal"), (True, "cleanup"),
+@pytest.mark.parametrize("selector,fault", [
+    ("", "none"), ("", "numeric"), ("", "fixture"), ("", "plan"), ("", "nonfinite"), ("", "terminal"),
+    *(("diagnostics", fault) for fault in (
+        "none", "numeric", "version", "phase", "terminal_order", "level", "nan_scale", "inf_scale", "log_error",
+        "terminal", "cleanup",
+    )),
+    *(("balanced-mlp", fault) for fault in ("none", "plan", "terminal", "cleanup")),
 ])
-def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, diagnostics, fault):
+def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, selector, fault):
     from pllm.runtime import benchmark_resources
 
+    diagnostics = bool(selector)
+    balanced_mlp = selector == "balanced-mlp"
     plan, fixture, clear, _ = material
     plan_path = tmp_path / "provider.plan"
     plan_path.write_bytes(plan if fault != "plan" else b"x" + plan[1:])
@@ -194,7 +268,7 @@ def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, dia
     monkeypatch.setattr(upstream.sys, "argv", [
         "q54", "--generated-q54-fresh-tail-probe", str(tmp_path / "probe"), "--provider-plan", str(plan_path),
         "--client-fixture", str(fixture_path), "--scratch", str(scratch),
-        *(["--generated-q54-fresh-tail-diagnostics"] if diagnostics else []),
+        *([f"--generated-q54-fresh-tail-{selector}"] if selector else []),
     ])
     monkeypatch.setattr(upstream.sys, "platform", "darwin")
     monkeypatch.setattr(roles.os, "fstatvfs", lambda fd: SimpleNamespace(f_frsize=4096, f_bavail=3 << 18))
@@ -202,7 +276,10 @@ def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, dia
 
     def measure(probe, data, path, scratch_fd, pin, floor, resources, deadline, *, fresh_tail, **mode):
         assert fresh_tail and data == fixture and path == plan_path and resources is scope
-        assert mode == ({"diagnostics": True} if diagnostics else {})
+        expected_mode = {"diagnostics": True} if diagnostics else {}
+        if balanced_mlp:
+            expected_mode["balanced_mlp"] = True
+        assert mode == expected_mode
         roles._check_generated_q54_disk(scratch_fd, floor)
         with plan_path.open("rb") as stream:
             roles._check_q54_plan_fd(stream.fileno(), pin, resources, deadline)
@@ -270,6 +347,10 @@ def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, dia
         assert report["client_fixture_sha256"] == upstream._FRESH_TAIL_FIXTURE_PIN[1]
         assert report["admission_estimate"]["fresh_tail_native_estimate"]["key_stage_counts"] == [6, 6, 6]
         assert len(report["terminal_error_components"]) == 3
+        if balanced_mlp:
+            assert report["mlp_balance_exponents"] == {"up": 2, "folded_down": -2}
+        else:
+            assert "mlp_balance_exponents" not in report
         if diagnostics:
             comparison = report["decode_noise_diagnostics"]
             assert comparison["version"] == 1
@@ -309,10 +390,22 @@ def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, dia
 
 
 @pytest.mark.parametrize("mode", [[], ["--continuation-pre64"], ["--generated-q54-probe", "probe"]])
-def test_decode_diagnostics_requires_fresh_mode(monkeypatch, capsys, mode):
-    monkeypatch.setattr(upstream.sys, "argv", ["q54", *mode, "--generated-q54-fresh-tail-diagnostics"])
+@pytest.mark.parametrize("selector", ["diagnostics", "balanced-mlp"])
+def test_decode_diagnostics_requires_fresh_mode(monkeypatch, capsys, mode, selector):
+    monkeypatch.setattr(upstream.sys, "argv", ["q54", *mode, f"--generated-q54-fresh-tail-{selector}"])
     with pytest.raises(SystemExit) as error:
         upstream.main()
     assert error.value.code == 2
     out = capsys.readouterr()
     assert not out.out and "requires --generated-q54-fresh-tail-probe" in out.err
+
+
+def test_q54_diagnostic_selectors_are_exclusive(monkeypatch, capsys):
+    monkeypatch.setattr(upstream.sys, "argv", [
+        "q54", "--generated-q54-fresh-tail-probe", "probe",
+        "--generated-q54-fresh-tail-diagnostics", "--generated-q54-fresh-tail-balanced-mlp",
+    ])
+    with pytest.raises(SystemExit) as error:
+        upstream.main()
+    assert error.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err

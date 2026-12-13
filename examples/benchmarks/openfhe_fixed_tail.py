@@ -156,8 +156,21 @@ def _continuation_tail_plan(gamma, weights):
     return _ContinuationTailPlan(rms, suffix, silu_schedule)
 
 
+def _balanced_mlp_tables(tables):
+    """Mirror the generated evaluator's post-pin dyadic coefficient transform."""
+    scaled = [tables[0]]
+    for coefficients, exponent in zip(tables[1:], (2, -2), strict=True):
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            result = np.ldexp(coefficients, exponent)
+            if np.any(np.ldexp(result, -exponent) != coefficients):
+                raise ValueError("inexact generated Q54 balanced MLP coefficient")
+        _coefficient_limit(result, 2, "balanced MLP")
+        scaled.append(result)
+    return tuple(scaled)
+
+
 def _fixed_tail_clear(tokens, phases, gamma, weights, *, replay_residuals=None, continuation_plan=None,
-                      collect_terminal=None):
+                      collect_terminal=None, balanced_mlp=False):
     # The generated composition may supply replayed slots after proving their
     # row L2 bound to the ideal boxes. The dense reference stays on ideal rows.
     tokens, phases = tuple(tokens), tuple(phases)
@@ -204,6 +217,8 @@ def _fixed_tail_clear(tokens, phases, gamma, weights, *, replay_residuals=None, 
     _packed_coefficients(silu, 2, "SiLU")
     tables = np.frombuffer(suffix, dtype="<f8", offset=offset).reshape(weights.shape)
     _coefficient_limit(tables, 2, "dense")
+    if balanced_mlp:
+        tables = _balanced_mlp_tables(tables)
     plan_bytes = len(suffix)
     for (rows, lower, upper, residual), report, rms_plan in zip(operands, reports, rms_plans, strict=True):
         active_rows = len(rows)

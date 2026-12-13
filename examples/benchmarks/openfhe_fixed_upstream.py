@@ -611,11 +611,18 @@ def _checked_generated_candidate(staged, binding, skip):
     return candidate
 
 
-def _fresh_tail_material(staged, binding, candidate):
+def _fresh_tail_material(staged, binding, candidate, *, balanced_mlp=False):
     """Derive generated-only Q20 ingress from the pinned clear replay."""
     tail = candidate.tail_plan.wire()
     if sha256(tail).hexdigest() != _CONTINUATION_TAIL or not candidate.wire.endswith(tail):
         raise ValueError("generated Q54 continuation tail pin differs")
+    plan = _require_generated_payload(
+        _FRESH_TAIL_MANIFEST + bytes.fromhex(_CLEAR_PLAN) + bytes.fromhex(_CONTINUATION_TAIL) + tail,
+        _FRESH_TAIL_PLAN_PIN, "fresh-tail provider plan",
+    )
+    # The pinned frame owns the wire now. Release its temporary 3.64 MB
+    # tail copy before the balanced replay allocates two 128 KiB tables.
+    del tail
     replay, boxes = _replay_candidate(staged, binding, candidate.wire, candidate)
     if replay["sha256"] != _CLEAR_PLAN or replay["status"] != "deterministic-slack":
         raise ValueError("generated Q54 fresh-tail requires the pinned clear residual enclosure")
@@ -628,14 +635,13 @@ def _fresh_tail_material(staged, binding, candidate):
     terminals = []
     clear = _fixed_tail_clear(
         binding.tokens, phases, staged[4], staged[5], replay_residuals=residuals,
-        continuation_plan=candidate.tail_plan, collect_terminal=terminals.append,
+        continuation_plan=candidate.tail_plan, collect_terminal=terminals.append, balanced_mlp=balanced_mlp,
     )
     if clear["status"] != "fixed-token-pass" or clear["checked_terminal_slots"] != 24_576:
         raise ValueError("generated Q54 fresh-tail clear qualification differs")
-    plan = _FRESH_TAIL_MANIFEST + bytes.fromhex(_CLEAR_PLAN) + bytes.fromhex(_CONTINUATION_TAIL) + tail
     fixture = b"".join(residual.astype("<f8", copy=False).tobytes() for residual in residuals)
     return (
-        _require_generated_payload(plan, _FRESH_TAIL_PLAN_PIN, "fresh-tail provider plan"),
+        plan,
         _require_generated_payload(fixture, _FRESH_TAIL_FIXTURE_PIN, "fresh-tail client fixture"),
         tuple(terminals),
     )
@@ -938,12 +944,14 @@ def _read_generated_q54_fixture(path, pin=_CLIENT_PIN):
 
 
 def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *, timeout, fresh_tail=False,
-                                diagnostics=False):
+                                diagnostics=False, balanced_mlp=False):
     """Produce one accepted report; caller supplies the separately staged pinned artifacts."""
     if sys.platform != "darwin" or type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
         raise ValueError("generated Q54 benchmark requires Darwin and a positive timeout")
     if diagnostics and not fresh_tail:
         raise ValueError("generated Q54 diagnostics require fresh tail")
+    if balanced_mlp and not diagnostics:
+        raise ValueError("generated Q54 balanced MLP requires diagnostics")
     started = monotonic()
     deadline = started + timeout
     # Pinned memory components of the existing sealed 4/1/1 quote. No
@@ -956,6 +964,8 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
     role_mode = {"fresh_tail": True} if fresh_tail else {}
     if diagnostics:
         role_mode["diagnostics"] = True
+    if balanced_mlp:
+        role_mode["balanced_mlp"] = True
     if fresh_tail:
         # Retain the whole replay/role admission envelope. Charge another
         # 256 KiB for the clear terminals and assessment scratch plus margin.
@@ -990,7 +1000,7 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
                 raise ValueError("materialized generated Q54 quote differs from pre-preparation admission")
             clear = ()
             if fresh_tail:
-                _, replay_fixture, clear = _fresh_tail_material(staged, binding, candidate)
+                _, replay_fixture, clear = _fresh_tail_material(staged, binding, candidate, balanced_mlp=balanced_mlp)
                 if replay_fixture != fixture:
                     raise ValueError("generated Q54 fresh-tail replay fixture differs")
                 check_work()
@@ -1041,6 +1051,8 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
                 report["decode_noise_diagnostics"] = _q54_decode_comparison(
                     trailer, report["terminal_error_components"],
                 )
+                if balanced_mlp:
+                    report["mlp_balance_exponents"] = {"up": 2, "folded_down": -2}
                 _require_empty_q54_diagnostic_scratch(scratch_fd)
             _read_generated_q54_fixture(fixture_path, *fixture_pin)
             _check_generated_q54_disk(scratch_fd, scratch_floor)
@@ -1057,8 +1069,11 @@ def main():
     modes.add_argument("--continuation-pre64", action="store_true", help="opt into the bounded CPU-only tail wire")
     modes.add_argument("--generated-q54-probe", type=Path, help="run only the standalone generated 4/1/1 roles")
     modes.add_argument("--generated-q54-fresh-tail-probe", type=Path, help="run the matched generated fresh-tail roles")
-    parser.add_argument("--generated-q54-fresh-tail-diagnostics", action="store_true",
-                        help="append aggregate REAL decode diagnostics to the generated fresh-tail report")
+    diagnostics = parser.add_mutually_exclusive_group()
+    diagnostics.add_argument("--generated-q54-fresh-tail-diagnostics", action="store_true",
+                             help="append aggregate REAL decode diagnostics to the generated fresh-tail report")
+    diagnostics.add_argument("--generated-q54-fresh-tail-balanced-mlp", action="store_true",
+                             help="run fresh-tail diagnostics with compensated up/down scaling")
     parser.add_argument("--provider-plan", type=Path)
     parser.add_argument("--client-fixture", type=Path)
     parser.add_argument("--scratch", type=Path)
@@ -1066,6 +1081,8 @@ def main():
     args = parser.parse_args()
     if args.generated_q54_fresh_tail_diagnostics and args.generated_q54_fresh_tail_probe is None:
         parser.error("--generated-q54-fresh-tail-diagnostics requires --generated-q54-fresh-tail-probe")
+    if args.generated_q54_fresh_tail_balanced_mlp and args.generated_q54_fresh_tail_probe is None:
+        parser.error("--generated-q54-fresh-tail-balanced-mlp requires --generated-q54-fresh-tail-probe")
     paths = (args.provider_plan, args.client_fixture, args.scratch)
     probe = args.generated_q54_probe or args.generated_q54_fresh_tail_probe
     if probe is not None:
@@ -1074,7 +1091,8 @@ def main():
         report = run_generated_q54_benchmark(
             probe.resolve(), *paths, timeout=2700 if args.timeout is None else args.timeout,
             fresh_tail=args.generated_q54_fresh_tail_probe is not None,
-            diagnostics=args.generated_q54_fresh_tail_diagnostics,
+            diagnostics=args.generated_q54_fresh_tail_diagnostics or args.generated_q54_fresh_tail_balanced_mlp,
+            balanced_mlp=args.generated_q54_fresh_tail_balanced_mlp,
         )
         sys.stdout.write(report)
         return
