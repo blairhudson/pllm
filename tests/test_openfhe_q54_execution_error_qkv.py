@@ -1,0 +1,107 @@
+from dataclasses import replace
+from fractions import Fraction as F
+from math import ceil, floor, prod
+from struct import pack_into
+
+import numpy as np
+import pytest
+
+from examples.benchmarks import openfhe_q54_execution_error_qkv as qkv
+
+
+def test_physical_scales_digits_and_directed_keys():
+    public, gamma, output = qkv._profiles()
+    a46, a45, a44 = (public.scale(n) for n in (46, 45, 44))
+    assert gamma.product == a46**2 != public.big(46)
+    assert output.product == a45**2 != public.big(45)
+    assert (gamma.metadata_after, output.metadata_after) == (a45, a44)
+    assert (gamma.prime, output.prime) == (4398088716289, 4398070628353)
+    assert F("1.65e-17") < gamma.gain - 1 < F("1.66e-17")
+    assert -F("1.88e-16") < output.gain - 1 < -F("1.87e-16")
+    assert gamma.error * a45 == output.error * a44 == qkv.N // 2 + qkv.base.S * 500
+    q, p = (tuple(prime for prime, _ in limbs) for limbs in (public.q, public.p))
+    for towers in (45, 46):
+        assert qkv._digits(public, towers) == tuple(
+            F(len(digit) * 39 * qkv.N**2 * prod(digit), prod(p))
+            for digit in (q[:27], q[27:towers])
+        )
+    qkv._orbits()  # Complete directed automorphism/replica check.
+    stock, stock_giants = qkv._switches(qkv.STOCK)
+    raw, raw_giants = qkv._switches(qkv.RAW)
+    assert not stock[0].any() and not raw[0].any()
+    assert np.array_equal(stock_giants, raw_giants)
+    for root in (0, 1, qkv.ORBIT - 4):
+        numerator = F(float(qkv._numerator(45)[root]))
+        assert numerator / a45 <= F(float(stock[1][root]))
+        numerator = F(float(qkv._numerator(46)[root]))
+        assert numerator / (gamma.prime * a45) <= F(float(raw[1][root]))
+        assert raw[1][root] < stock[1][root] / 10**12
+        # Earlier switches enter the last baby through successive +4 reads.
+        chain = sum(F(float(qkv._numerator(45)[(root + i * 4) % qkv.ORBIT])) for i in range(7)) / a45
+        assert chain <= F(float(stock[7][root]))
+
+
+@pytest.mark.parametrize(("arm", "changes", "error"), [
+    (qkv.STOCK, {"baby_step": -4}, "direction"),
+    (qkv.RAW, {"giant_step": -32}, "direction"),
+    (qkv.RAW, {"baby_state": (46, 1)}, "scale degree"),
+    (qkv.RAW, {"giant_state": (45, 1)}, "scale degree"),
+    (qkv.STOCK, {"gamma_drops": 8}, "multiplicity"),
+    (qkv.RAW, {"gamma_drops": 1}, "multiplicity"),
+    (qkv.RAW, {"gamma_drops": 7}, "multiplicity"),
+    (qkv.STOCK, {"giant_switches": 128}, "multiplicity"),
+    (qkv.RAW, {"output_drops": 0}, "multiplicity"),
+])
+def test_rejects_wrong_schedule(arm, changes, error):
+    with pytest.raises(ValueError, match=error):
+        qkv._switches(replace(arm, **changes))
+
+
+def test_rejects_changed_stock_source_rotation():
+    source = qkv.base._PROVIDER.read_text()
+    bad = source.replace("EvalRotate(input, stride);", "EvalRotate(input, -stride);", 1)
+    with pytest.raises(ValueError, match="audited Q54 source region differs: void accumulate_dense_projection"):
+        qkv._check_source(bad)
+
+
+def test_generated_gates_exact_boundary_and_local_wrap():
+    stock, raw = qkv.replay()
+    assert [p.selected_count for p in raw] == [4096, 1024, 1024]
+    assert [ceil(p.baby_only * 10**12) for p in stock] == [20940149, 19960965, 19960965]
+    assert all(p.incoming_limit is None and p.selected_floor > qkv.V_GATE for p in stock)
+    assert [ceil(p.selected_floor * 10**12) for p in raw] == [5832652, 5832588, 5832443]
+    boundary = min((p.boundary for p in raw), key=lambda b: b.limit)
+    rounded = floor(boundary.limit * 10**12)
+    assert rounded == 334048
+    assert boundary.slot % 32 in range(4, 8)
+    assert boundary.error(boundary.limit) == qkv.V_GATE
+    assert boundary.error(F(rounded, 10**12)) <= qkv.V_GATE < boundary.error(F(rounded + 1, 10**12))
+    assert all(p.boundary.error(boundary.limit) <= qkv.V_GATE for p in raw)
+    assert [ceil(p.all_slots(F("1e-5")) * 10**12) for p in (*stock, *raw)] == [
+        331484454, 316047384, 331283770, 163728238, 163723185, 163721773,
+    ]
+    assert all(p.global_floor >= p.selected_floor and p.all_slots(F("1e-5")) < qkv.KV_GATE
+               and p.wrap_bits >= 1816 for p in (*stock, *raw))
+
+
+def test_generated_gamma_mask_weights_and_projection_padding(monkeypatch):
+    u = qkv.U
+    staged, binding, skip = u._generated_composition_operands()
+    source, norm, table, _, _ = u._checked_generated_candidate(staged, binding, skip).phases[-1]
+    box = qkv._normalized(source, norm, staged[1], 1)
+    changed = bytearray(norm)
+    pack_into("<d", changed, len(changed) - qkv.PERIOD * 8 + 8, 1.0)  # inactive row of first gamma feature
+    with pytest.raises(ValueError, match="gamma weight or row/feature mask"):
+        qkv._normalized(source, changed, staged[1], 1)
+    cosine, sine = u.default_rotary_coefficients(np.array(u.POSITIONS), u.FEATURES, u.THETA)
+    diags, bias = qkv._read_table(table, 1)
+    diags, bias = diags.copy(), bias.copy()
+    # Inject a term on an unused output channel instead of a selected V slot.
+    diags[1, 0, 2, 0] = 1 / 1024
+    monkeypatch.setattr(qkv, "_read_table", lambda *_: (diags, bias))
+    with pytest.raises(ValueError, match="weight or diagonal padding"):
+        qkv._dense(1, 6, box, table, staged[2], cosine[0, 0].astype(np.float64), sine[0, 0].astype(np.float64))
+    diags[1, 0, 2, 0] = 0
+    bias[1, 5] = 1 / 256
+    with pytest.raises(ValueError, match="bias or inactive padding"):
+        qkv._dense(1, 6, box, table, staged[2], cosine[0, 0].astype(np.float64), sine[0, 0].astype(np.float64))

@@ -1,0 +1,427 @@
+"""Generated seed-643 QKV switch-order discriminator (CPU only).
+
+Run with PYTHONPATH=python and OPENBLAS_NUM_THREADS=1:
+    python -B -m examples.benchmarks.openfhe_q54_execution_error_qkv
+
+Input radius is an all-root complex disk around the ideal packed gamma
+product, after dividing decryption by the physical scale A46**2 (before the
+last RMS drop/reset). It includes all earlier RMS errors and gamma encoding,
+including errors in clear padding.
+Outputs are mathematical Q44 decryption in nominal A44 units, after bias.
+"""
+
+from dataclasses import dataclass
+from fractions import Fraction as F
+from functools import cache
+from hashlib import sha256
+from math import ceil, prod
+from struct import unpack_from
+
+import numpy as np
+
+from benchmarks.research.rosetta_public_encoder import binary64
+from examples.benchmarks import openfhe_q54_execution_error as base
+from examples.benchmarks import openfhe_q54_execution_error_parameters as parameters
+from examples.benchmarks import openfhe_q54_execution_error_prefix as directed
+from examples.benchmarks import openfhe_q54_execution_error_reciprocal as reciprocal
+from examples.benchmarks import openfhe_q54_execution_error_residual as residual
+from examples.benchmarks import openfhe_q54_execution_error_routed as routed
+from examples.benchmarks import openfhe_q54_execution_error_wrap as wrap
+from examples.benchmarks.qwen_ckks_qkv import folded_projection
+
+
+U, require = base.upstream, base.prior.require
+N, ORBIT, PERIOD = base.N, directed.ORBIT, directed.PERIOD
+ROWS, WIDTH, BABIES = U.ROWS, U.TILE_WIDTH, 8
+GIANTS, GIANT_STEP = WIDTH // BABIES, ROWS * BABIES
+E, CAP = base.E, 500
+V_GATE, KV_GATE = F("8.4e-6"), F("0.73")
+_PROJECTION_HASH = "34319fb0551eece545df70ac7389cb063a3b68b601e61e0ca2147235995c09a2"
+_sum, _mul, _bound, _roll = directed._sum, directed._mul, directed._bound, directed._roll
+
+
+@dataclass(frozen=True)
+class Drop:
+    towers: int
+    product: F
+    prime: int
+    scale: F
+    metadata_after: F
+    modulus: int
+    output_modulus: int
+
+    @property
+    def gain(self):
+        return self.product / (self.prime * self.scale)
+
+    @property
+    def error(self):
+        return reciprocal._centered_alignment_sup(CAP) * base.D / self.scale
+
+
+@dataclass(frozen=True)
+class Arm:
+    baby_state: tuple[int, int]
+    baby_step: int
+    gamma_drops: int
+    giant_state: tuple[int, int]
+    giant_step: int
+    giant_switches: int  # Per tile.
+    output_drops: int    # Per tile.
+
+
+STOCK = Arm((45, 1), 4, 1, (45, 2), 32, 127, 1)
+RAW = Arm((46, 2), 4, 8, (45, 2), 32, 127, 1)
+
+
+@cache
+def _check_source(source):
+    base._check_source(source)
+    start = source.index("std::vector<Ciphertext<DCRTPoly>> evaluate_unary_dense(")
+    projection = source[start:source.index("\n}", start) + 2]
+    require(sha256(projection.encode()).hexdigest() == _PROJECTION_HASH
+            and "static constexpr uint32_t baby_count = 8;" in source
+            and "constexpr uint32_t unary_dense_stride = 4;" in source
+            and "case KeyStage::Norm: return {4, 32, 64, 256, 512, 2048};" in source
+            and "case KeyStage::Qkv: return {4, 32};" in source
+            and "auto normalized = evaluate_packed_plan(context, plan_.normalization[phase], std::move(input), true);"
+            in source and "auto qkv = evaluate_unary_dense(context, normalized, plan_.qkv[phase]);" in source,
+            "wrong stock Q54 RMS/QKV source schedule")
+
+
+def _check_arm(arm):
+    require(arm.baby_step == ROWS and arm.giant_step == GIANT_STEP,
+            "wrong QKV rotation direction or key")
+    require(arm.baby_state in ((45, 1), (46, 2)) and arm.giant_state == (45, 2),
+            "wrong QKV rotation basis or scale degree")
+    require(arm.gamma_drops == (1 if arm.baby_state == (45, 1) else BABIES)
+            and arm.giant_switches == GIANTS - 1 and arm.output_drops == 1,
+            "wrong QKV drop or giant multiplicity")
+
+
+@cache
+def _profiles():
+    public = parameters.public_profile()
+    q = tuple(p for p, _ in public.q)
+    drops = []
+    for towers in (46, 45):
+        prime = q[towers - 1]
+        product = public.scale(towers)**2  # physical; metadata rounds the multiplication
+        meta = binary64(public.big(towers) / prime)
+        drop = Drop(towers, product, prime, public.scale(towers - 1), meta,
+                    prod(q[:towers]), prod(q[:towers - 1]))
+        require(meta == drop.scale and drop.gain - 1 == public.product_drift(towers),
+                "wrong QKV physical gain or reset metadata")
+        drops.append(drop)
+    return public, *drops
+
+
+def _digits(public, towers):
+    require(towers in (45, 46), "wrong QKV HYBRID basis")
+    q = tuple(p for p, _ in public.q[:towers])
+    p = tuple(p for p, _ in public.p)
+    digits = q[:27], q[27:]
+    require(tuple(map(len, digits)) == {45: (27, 18), 46: (27, 19)}[towers]
+            and len(p) == 20, "wrong QKV active HYBRID digits")
+    return tuple(F(39 * N**2 * len(digit) * prod(digit), prod(p)) for digit in digits)
+
+
+@cache
+def _numerator(towers):
+    public, _, _ = _profiles()
+    digit = sum(_digits(public, towers))
+    # Bound the P lift at the switch's destination root, after automorphism:
+    # centered tails <= C independently of the directed unsigned bias, for
+    # both components. Only the second component multiplies the secret.
+    bias = routed._bias_radii()
+    radii = {b: _bound(digit + (1 + base.S) * (CAP + b)) for b in set(bias)}
+    result = np.array([radii[b] for b in bias])
+    result.setflags(write=False)
+    return result
+
+
+@cache
+def _orbits():
+    physical = np.arange(ORBIT)
+    exponents = 2 * np.array(residual._slot_roots(N)) + 1
+    require(ORBIT % PERIOD == 0 and ORBIT * 2 == N
+            and len(np.unique(np.concatenate((exponents, 2 * N - exponents)))) == N,
+            "wrong physical replica or conjugate coverage")
+    for step, index in ((ROWS, 625), (GIANT_STEP, 61313)):
+        require(index == pow(5, step, 2 * N)
+                and np.array_equal(_roll(exponents, step), exponents * index % (2 * N)),
+                "wrong QKV physical key index")
+    physical.setflags(write=False)
+    return physical
+
+
+def _normalized(source, norm, gamma, rows):
+    records = U._audit_packed_wire(norm, "Q54 input RMS")
+    quote = U._packed_admission(norm, "Q54 input RMS", (54,), 45,
+                                operation_cap=U._RMS_OPERATIONS, tower_cap=U._RMS_LIVE_TOWERS)
+    require(len(records) == quote["operations"] == 72
+            and unpack_from("<HHH", records[-2]) == (1, 6, 70)
+            and unpack_from("<HHH", records[-1]) == (3, 71, 0),
+            "wrong Q54 final normalized/gamma product")
+    words = np.frombuffer(records[-1], "<f8", offset=6).reshape(WIDTH, ROWS)
+    expected = np.zeros_like(words)
+    expected[:U.HIDDEN, :rows] = np.asarray(gamma)[:, None]
+    require(np.array_equal(words, expected), "wrong Q54 gamma weight or row/feature mask")
+    box, _, _ = U._program(norm, (U._point(source),), (54,), 45, rows=rows)
+    active = expected.ravel() != 0
+    require(box is not None and all(not endpoint[~active].any() for endpoint in box),
+            "wrong normalized padding or clear RMS domain")
+    return box
+
+
+def _read_table(table, rows):
+    U._audit_qkv_wire(table, rows)
+    words = np.frombuffer(table, "<f8")
+    return (words[:-2 * PERIOD].reshape(2, WIDTH, WIDTH, rows),
+            words[-2 * PERIOD:].reshape(2, PERIOD))
+
+
+def _dense(rows, prefix, box, table, projections, cosine, sine):
+    """Verify source routes against independent unfolded V and folded K weights."""
+    diags, bias = _read_table(table, rows)
+    active = slice(prefix - rows, prefix)
+    k, kb = folded_projection(*projections[1], cosine[active], sine[active])
+    v, vb = projections[2]
+    expected = np.zeros((WIDTH, WIDTH, rows))
+    expected_bias = np.zeros((WIDTH, ROWS))
+    key = np.arange(U.FEATURES) * 8
+    value = key + 1
+    expected[key, :U.HIDDEN] = k.transpose(1, 2, 0)
+    expected[value, :U.HIDDEN] = v[:, :, None]
+    expected_bias[key, :rows] = kb.T
+    expected_bias[value, :rows] = vb[:, None]
+    require(np.array_equal(bias[1], expected_bias.ravel()), "wrong KV bias or inactive padding")
+
+    physical = _orbits()
+    period = physical[:PERIOD]
+    selected = (physical % PERIOD < 32 * U.FEATURES) & (physical // ROWS % 8 == 1) & (physical % ROWS < rows)
+    # Explicit selected destination 32f+4+r in each of the 16 replicas.
+    slots_v = (np.arange(0, ORBIT, PERIOD)[:, None, None]
+               + (32 * np.arange(U.FEATURES) + 4)[None, :, None]
+               + np.arange(rows)[None, None, :]).ravel()
+    require(np.array_equal(np.flatnonzero(selected), slots_v), "wrong selected V replica layout")
+    visited = np.zeros((WIDTH, WIDTH), dtype=bool)
+    for diagonal in range(WIDTH):
+        giant, baby = divmod(diagonal, BABIES)
+        after_giants = (physical + GIANT_STEP * giant) % ORBIT
+        source = (after_giants + ROWS * baby) % ORBIT
+        feature = (physical // ROWS + diagonal) % WIDTH
+        require(np.array_equal(source, ((physical // ROWS + diagonal) * ROWS + physical % ROWS) % ORBIT)
+                and np.array_equal(source % PERIOD, ROWS * feature + physical % ROWS)
+                and np.array_equal(after_giants % ROWS, physical % ROWS),
+                "wrong KV rotated source or row padding")
+        dest = period[::ROWS] // ROWS
+        columns = feature[:PERIOD:ROWS]
+        require(not visited[dest, columns].any(), "overlapping dense source terms")
+        visited[dest, columns] = True
+        wire_feature = after_giants[:PERIOD:ROWS] % PERIOD // ROWS
+        require(np.array_equal(diags[1, diagonal, wire_feature], expected[dest, columns]),
+                "wrong KV weight or diagonal padding")
+    require(visited.all() and np.all(np.any(diags != 0, axis=(2, 3))),
+            "wrong QKV encoded term or giant count")
+
+    # Compute directed clear endpoints, with and without bias (the reset
+    # drift applies only before bias). Cross-check against the pinned replay.
+    pins = U._qkv(table, box, rows)
+    clear = np.zeros((2, WIDTH, ROWS))
+    pre_bias = np.zeros_like(clear)
+    for row in range(rows):
+        x = tuple(endpoint.reshape(WIDTH, ROWS)[:U.HIDDEN, row][None] for endpoint in box)
+        for index, channels in enumerate((key, value), 2):
+            weights = expected[channels, :U.HIDDEN, row]
+            pre_bias[:, channels, row] = np.asarray(U._dot(*x, weights, np.zeros(len(channels))))[:, 0]
+            clear[:, channels, row] = np.asarray(U._dot(*x, weights, expected_bias[channels, row]))[:, 0]
+            require(np.array_equal(clear[:, channels, row], pins[index][:, row]),
+                    "wrong generated KV clear endpoints")
+    return diags[1], clear.reshape(2, PERIOD), pre_bias.reshape(2, PERIOD), slots_v
+
+
+@cache
+def _switches(arm):
+    _check_arm(arm)
+    _, gamma, output = _profiles()
+    raw = arm.baby_state == (46, 2)
+    # The raw switch error divides by the gamma limb before being multiplied
+    # by Q45 diagonals. Giants stay at physical A45**2 until the Q44 drop.
+    divisor = gamma.prime * gamma.scale if raw else gamma.scale
+    one = _mul(_numerator(arm.baby_state[0]), _bound(1 / divisor))
+    babies = [np.zeros(ORBIT)]
+    for _ in range(1, BABIES):
+        babies.append(_sum(_roll(babies[-1], arm.baby_step), one))
+    one_giant = _mul(_numerator(45), _bound(1 / output.product))
+    giants = np.zeros(ORBIT)
+    for _ in range(arm.giant_switches):
+        giants = _sum(_roll(giants, arm.giant_step), one_giant)
+    return babies, giants
+
+
+@dataclass(frozen=True)
+class Boundary:
+    slot: int
+    slope: F
+    constant: F
+
+    @property
+    def limit(self):
+        return (V_GATE - self.constant) / self.slope
+
+    def error(self, radius):
+        return self.constant + self.slope * radius
+
+
+@dataclass(frozen=True)
+class Phase:
+    prefix: int
+    selected_count: int
+    clear_extent: F
+    selected_floor: F
+    baby_only: F
+    boundary: Boundary | None
+    global_floor: F
+    global_slope: F
+    wrap_bits: int
+
+    @property
+    def incoming_limit(self):
+        return None if self.boundary is None else self.boundary.limit
+
+    def all_slots(self, radius):
+        return self.global_floor + self.global_slope * radius
+
+
+def _boundary(slots, slope, constant):
+    """Exact boundary of the outward affine envelopes on selected roots."""
+    if F(float(np.max(constant))) > V_GATE:
+        return None
+    return min((Boundary(int(slot), F(float(a)), F(float(b)))
+                for slot, a, b in zip(slots, slope, constant, strict=True)), key=lambda row: row.limit)
+
+
+def _extent(box):
+    return F(float(np.abs(box).max()))
+
+
+def _local_wrap(arm, box, clear, weights, rho):
+    """All-root extent for every local intermediate, including partial sums.
+
+    Inverse embedding bounds each decrypted coefficient by the root sup.
+    This starts at the gamma product and does not bound individual RNS limbs.
+    """
+    _, gamma, output = _profiles()
+    raw = arm.baby_state == (46, 2)
+    extent = _extent(box)
+    root_max = F(float(_numerator(arm.baby_state[0]).max()))
+    raw_babies = extent + rho + (7 * root_max / gamma.product if raw else 0)
+    q45_babies = gamma.gain * raw_babies + gamma.error + (0 if raw else 7 * root_max / gamma.scale)
+    partial = WIDTH * (_extent(weights) + E) * q45_babies + 127 * F(float(_numerator(45).max())) / output.product
+    # |bias| <= |clear post-bias| + |clear pre-bias| at every slot.
+    bias = _extent(clear) + extent * WIDTH * _extent(weights)
+    post = output.gain * partial + output.error + bias + E
+    states = ((gamma.modulus, gamma.product * raw_babies),
+              (gamma.output_modulus, gamma.scale * q45_babies),
+              (output.modulus, output.product * partial),
+              (output.output_modulus, output.scale * post))
+    require(all(0 < 2 * extent < modulus for modulus, extent in states), "local QKV centered wrap")
+    return min(wrap._headroom(modulus, 2 * extent) for modulus, extent in states)
+
+
+def _phase(arm, prefix, box, diags, clear, pre_bias, slots_v):
+    _, gamma, output = _profiles()
+    babies, giants = _switches(arm)
+    deltas = np.abs(box).max(axis=0)
+    mass = np.zeros(PERIOD)
+    encoder = np.zeros(PERIOD)
+    baby_error = np.zeros(ORBIT)
+    for diagonal, weights in enumerate(diags):
+        giant, baby = divmod(diagonal, BABIES)
+        padded = np.zeros((WIDTH, ROWS))
+        padded[:, :weights.shape[1]] = weights
+        routed_weights = _roll(np.abs(padded.ravel()), giant * arm.giant_step)
+        mass = _sum(mass, routed_weights)
+        # Every executed plaintext includes its encoded zero slots. The
+        # incoming, drop and switch terms all use (abs(weight) + E).
+        encoder = _sum(encoder, _roll(deltas, ROWS * diagonal))
+        if baby:
+            product = _mul(np.tile(_sum(routed_weights, _bound(E)), ORBIT // PERIOD),
+                           _roll(babies[baby], giant * arm.giant_step))
+            baby_error = _sum(baby_error, product)
+    encoded_mass = _sum(mass, _bound(WIDTH * E))
+    slope = _mul(_bound(output.gain * gamma.gain), encoded_mass)
+    # Stock drop error is shared by all rotated babies; the raw arm pays a
+    # separate drop on each baby. In either arm, each diagonal depends on
+    # exactly one gamma drop, so the same absolute envelope is valid.
+    local = _sum(_mul(_bound(gamma.error), encoded_mass),
+                 _mul(_bound(E * gamma.gain), encoder))
+    pre_drop = _sum(_sum(baby_error, giants), np.tile(local, ORBIT // PERIOD))
+    drift = _mul(_bound(abs(output.gain * gamma.gain - 1)), np.abs(pre_bias).max(axis=0))
+    constant = _sum(_sum(_mul(_bound(output.gain), pre_drop), np.tile(drift, ORBIT // PERIOD)),
+                    _bound(output.error + E))
+    boundary = _boundary(slots_v, slope[slots_v % PERIOD], constant[slots_v])
+    wrap_radius = F("1e-5") if boundary is None else max(F("1e-5"), boundary.limit)
+    return Phase(prefix, len(slots_v), _extent(clear), F(float(constant[slots_v].max())),
+                 F(float(_mul(_bound(output.gain), baby_error[slots_v]).max())),
+                 boundary, F(float(constant.max())), F(float(slope.max())),
+                 _local_wrap(arm, box, clear, diags, wrap_radius))
+
+
+@cache
+def replay():
+    """Reproduce both arm envelopes serially without retaining physical traces."""
+    _check_source(base._PROVIDER.read_text())
+    require((U.Q, U.RMS_TOWERS, U.QKV_TOWERS, U.TWO_DECODE_SHAPES)
+            == (54, 45, 44, ((4, 4), (1, 5), (1, 6))), "wrong generated QKV phase/state schedule")
+    staged, binding, skip = U._generated_composition_operands()
+    candidate = U._checked_generated_candidate(staged, binding, skip)
+    generated = candidate.phases
+    del candidate  # The pinned provider wire duplicates the phase tables.
+    fixture = b"".join(np.asarray(source, dtype="<f8").tobytes() + phase_skip
+                       for source, _, _, _, phase_skip in generated)
+    U._require_generated_payload(fixture, U._CLIENT_PIN, "client fixture")
+    cosine, sine = U.default_rotary_coefficients(np.array(U.POSITIONS), U.FEATURES, U.THETA)
+    cosine, sine = cosine[0, 0].astype(np.float64), sine[0, 0].astype(np.float64)
+    stock, raw = [], []
+    for (rows, prefix), (source, norm, table, _, _) in zip(U.TWO_DECODE_SHAPES, generated, strict=True):
+        box = _normalized(source, norm, staged[1], rows)
+        dense = _dense(rows, prefix, box, table, staged[2], cosine, sine)
+        for arm, results in ((STOCK, stock), (RAW, raw)):
+            results.append(_phase(arm, prefix, box, *dense))
+    return tuple(stock), tuple(raw)
+
+
+def main():
+    print("Generated Q54 4/1/1 QKV, CPU only; centered P B/A and drop c1 caps C=500, S=4096, "
+          "key error <=39, diagonal and bias encoder error <=2^-29 over all roots.", flush=True)
+    _, gamma, output = _profiles()
+    for drop in (gamma, output):
+        print(f"  Q{drop.towers}/2 -> Q{drop.towers - 1}/1: prime {drop.prime}, "
+              f"physical gain minus 1 {float(drop.gain - 1):+.8g}, metadata resets to {float(drop.scale):.17g}")
+    print("  Both: seven +4 uses (625), 127 +32 uses (61313) and one Q44 drop per tile. "
+          "Stock: one Q45 drop before Q45/1 babies. Raw: Q46/2 babies, eight separate Q45 drops.")
+    for label, phases in zip(("stock", "raw"), replay(), strict=True):
+        limits = [phase.incoming_limit for phase in phases]
+        limit = None if None in limits else min(limits)
+        print(f"{label}: common max selected incoming radius (floor in 1e-12): "
+              f"{'none' if limit is None else int(limit * 10**12)}.")
+        for phase in phases:
+            threshold = "none" if phase.incoming_limit is None else int(phase.incoming_limit * 10**12)
+            print(f"  prefix {phase.prefix}: {phase.selected_count} selected V slots (+ conjugates), "
+                  f"selected zero-input/baby-only (ceil in 1e-12) "
+                  f"{ceil(phase.selected_floor * 10**12)}/{ceil(phase.baby_only * 10**12)}; "
+                  f"max incoming (floor in 1e-12) {threshold}; "
+                  f"all-slot KV at incoming 1e-5 (ceil in 1e-12) {ceil(phase.all_slots(F('1e-5')) * 10**12)}, "
+                  f"target {float(KV_GATE)}, clear KV sup <= {ceil(phase.clear_extent * 10**9) / 10**9:.9f}, "
+                  f"local centered headroom >= {phase.wrap_bits} bits.")
+    print("Separate conditional gates: selected V <=8.4e-6 at each arm's passing incoming radius; "
+          "all-slot post-bias KV <=0.73 at the stated 1e-5 incoming radius "
+          "(unused channels, row padding, replicas and conjugates included).")
+    print("Still open: source/RMS no-wrap and incoming complex radius, encoder/tail/key cap evidence, "
+          "native scale/state/epoch binding, Q/K or downstream attention admission, and raw-arm key/stage scratch.")
+
+
+if __name__ == "__main__":
+    main()
