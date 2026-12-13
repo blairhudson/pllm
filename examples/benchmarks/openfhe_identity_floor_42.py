@@ -32,23 +32,42 @@ def fixture():
     return gamma, operands
 
 
-def error_components(actual, reference):
-    """Signed parallel and orthogonal L2 divided by each active row's reference norm."""
+def error_components(actual, reference, *, rows=ROWS, split_padding=False):
+    """Relative active-row error components, with optional 4-column padding split."""
     actual = actual.reshape(WIDTH, STRIDE)
     reference = reference.reshape(WIDTH, STRIDE)
     difference = actual - reference
-    active = reference[:, :ROWS]
-    error = difference[:, :ROWS]
-    norm = np.linalg.norm(active, axis=0)
-    parallel = np.sum(error * active, axis=0) / norm**2
-    orthogonal = np.linalg.norm(error - parallel * active, axis=0) / norm
-    padding = difference[:, ROWS:]
+    active = reference[:, :rows]
+    error = difference[:, :rows]
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        norm = np.linalg.norm(active, axis=0)
+        parallel = np.sum(error * active, axis=0) / norm**2
+        orthogonal = np.linalg.norm(error - parallel * active, axis=0) / norm
+
+    def padding_stats(padding):
+        # Rescale before squaring finite padding, including near-float-limit
+        # numerics which still have a valid complete-miss verdict.
+        peak = float(np.max(np.abs(padding), initial=0))
+        return {"max_abs": peak, "rms": peak * float(np.sqrt(np.mean((padding / peak)**2))) if peak else 0.0}
+
+    if split_padding:
+        def finite_rows(values):
+            return [float(value) if np.isfinite(value) else None for value in values]
+
+        return {
+            "signed_parallel_per_row": finite_rows(parallel),
+            "orthogonal_relative_l2_per_row": finite_rows(orthogonal),
+            "padding_inactive_active_columns": padding_stats(difference[:, rows:ROWS]),
+            "padding_columns_4_to_31": padding_stats(difference[:, ROWS:]),
+        }
+
+    padding = padding_stats(difference[:, rows:])
     return {
         "relative_l2_per_row": np.hypot(parallel, orthogonal).tolist(),
         "signed_parallel_per_row": parallel.tolist(),
         "orthogonal_relative_l2_per_row": orthogonal.tolist(),
-        "padding_max_abs": float(np.max(np.abs(padding))),
-        "padding_rms": float(np.sqrt(np.mean(padding**2))),
+        "padding_max_abs": padding["max_abs"],
+        "padding_rms": padding["rms"],
     }
 
 

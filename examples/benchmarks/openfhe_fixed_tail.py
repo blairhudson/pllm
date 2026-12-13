@@ -156,7 +156,8 @@ def _continuation_tail_plan(gamma, weights):
     return _ContinuationTailPlan(rms, suffix, silu_schedule)
 
 
-def _fixed_tail_clear(tokens, phases, gamma, weights, *, replay_residuals=None, continuation_plan=None):
+def _fixed_tail_clear(tokens, phases, gamma, weights, *, replay_residuals=None, continuation_plan=None,
+                      collect_terminal=None):
     # The generated composition may supply replayed slots after proving their
     # row L2 bound to the ideal boxes. The dense reference stays on ideal rows.
     tokens, phases = tuple(tokens), tuple(phases)
@@ -220,7 +221,10 @@ def _fixed_tail_clear(tokens, phases, gamma, weights, *, replay_residuals=None, 
             energies, control._row_preflight(source_rows, active_rows=active_rows), oracle_energy,
         )
         mlp, _ = packed._packed_mlp_replay(source, values[-1], silu, tables, active_rows)
-        metrics = packed._mixed_terminal_report(np.stack((values[-1], mlp)), expected, active_rows)
+        terminal = np.stack((values[-1], mlp))
+        metrics = packed._mixed_terminal_report(terminal, expected, active_rows)
+        if collect_terminal is not None:
+            collect_terminal(terminal)
         report.update(metrics, rms_schedule=quote)
         plan_bytes += len(encoded)
     return {

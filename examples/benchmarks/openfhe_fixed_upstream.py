@@ -63,6 +63,7 @@ from examples.benchmarks.openfhe_fixed_tail_source import (
     descriptor_operand_digest,
     enclose_fixed_tail,
 )
+from examples.benchmarks.openfhe_identity_floor_42 import error_components
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
 from examples.benchmarks.openfhe_post_mlp_42 import STRIDE, WIDTH, _pack
 from examples.benchmarks.openfhe_post_mlp_gain import MIXED_PHASES, _mixed_terminal_report, _records
@@ -121,6 +122,12 @@ _PROVIDER_PIN = (107_584_483, "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcb
                  "0b079e8b008ff3a3289c922c165916d94560c9c18ce4a927d5e26e9f288aac9e")
 _CLIENT_PIN = (196_608, "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745",
                "ca44d0ca9cafeda3534c892b443357d6c311cab241dd7d460958f3e89e56d53c")
+_FRESH_TAIL_MANIFEST = b"pllm/ckks-generated-q54-fresh-tail/v1\0"
+_CONTINUATION_TAIL = "376f8dc4d6da057686c08ddacabb302d0c89cd503c28cc7f804a14e4653c4fae"
+_FRESH_TAIL_PLAN_PIN = (3_640_120, "df75ae8fb535cffd775b2a9004effb709a8c305e7d2633f8ecedf58d3ee40fca",
+                        "2de60cd494acd9b6000cc385f27a12ff56d1a7443996d431c2678f383beb1816")
+_FRESH_TAIL_FIXTURE_PIN = (98_304, "9c05309947b9e8289f2f3e55da02ba37e261fc99adbccf704eb5225015846afe",
+                           "6a2cf370a25648b0971f369230a03cb3e5d2b79367aa6f4bbd7633473c0b8598")
 
 
 @dataclass(frozen=True)
@@ -567,7 +574,7 @@ def _composed_clear(staged, binding, skip, serialized, *, tail_profile=None):
     # Use the packed replay interval midpoint, which inherits its proved L2
     # bound. Keep the independent dense ideal boxes and centre for comparison.
     phases, intervals = zip(*boxes, strict=True)
-    residuals = tuple(np.clip(lower / 2 + upper / 2, lower, upper) for lower, upper in intervals)
+    residuals = _residual_midpoints(intervals)
     tail = _fixed_tail_clear(
         binding.tokens, phases, staged[4], staged[5], replay_residuals=residuals, continuation_plan=tail_plan,
     )
@@ -576,6 +583,10 @@ def _composed_clear(staged, binding, skip, serialized, *, tail_profile=None):
         tail["sha256"] = sha256(tail_plan.wire()).hexdigest()
         tail["ownership_model"] = candidate.tail_ownership
     return dict(report, status=tail["status"], tail=tail)
+
+
+def _residual_midpoints(intervals):
+    return tuple(np.clip(lower / 2 + upper / 2, lower, upper) for lower, upper in intervals)
 
 
 def _generated_composition_operands():
@@ -594,6 +605,43 @@ def _checked_generated_candidate(staged, binding, skip):
     if len(candidate.wire) != _CLEAR_BYTES or sha256(candidate.wire).hexdigest() != _CLEAR_PLAN:
         raise ValueError("generated Q54 clear plan pin differs")
     return candidate
+
+
+def _fresh_tail_material(staged, binding, candidate):
+    """Derive generated-only Q20 ingress from the pinned clear replay."""
+    tail = candidate.tail_plan.wire()
+    if sha256(tail).hexdigest() != _CONTINUATION_TAIL or not candidate.wire.endswith(tail):
+        raise ValueError("generated Q54 continuation tail pin differs")
+    replay, boxes = _replay_candidate(staged, binding, candidate.wire, candidate)
+    if replay["sha256"] != _CLEAR_PLAN or replay["status"] != "deterministic-slack":
+        raise ValueError("generated Q54 fresh-tail requires the pinned clear residual enclosure")
+    phases, intervals = zip(*boxes, strict=True)
+    residuals = _residual_midpoints(intervals)
+    for phase, residual in zip(phases, residuals, strict=True):
+        if (residual.shape != (SLOTS,) or not np.isfinite(residual).all()
+                or np.any(residual.reshape(WIDTH, STRIDE)[:, phase.rows:])):
+            raise ValueError("invalid generated Q54 fresh residual")
+    terminals = []
+    clear = _fixed_tail_clear(
+        binding.tokens, phases, staged[4], staged[5], replay_residuals=residuals,
+        continuation_plan=candidate.tail_plan, collect_terminal=terminals.append,
+    )
+    if clear["status"] != "fixed-token-pass" or clear["checked_terminal_slots"] != 24_576:
+        raise ValueError("generated Q54 fresh-tail clear qualification differs")
+    plan = _FRESH_TAIL_MANIFEST + bytes.fromhex(_CLEAR_PLAN) + bytes.fromhex(_CONTINUATION_TAIL) + tail
+    fixture = b"".join(residual.astype("<f8", copy=False).tobytes() for residual in residuals)
+    return (
+        _require_generated_payload(plan, _FRESH_TAIL_PLAN_PIN, "fresh-tail provider plan"),
+        _require_generated_payload(fixture, _FRESH_TAIL_FIXTURE_PIN, "fresh-tail client fixture"),
+        tuple(terminals),
+    )
+
+
+def generated_fresh_tail():
+    """Return separately pinned provider and client artifacts for the matched Q54 control."""
+    staged, binding, skip = _generated_composition_operands()
+    plan, fixture, _ = _fresh_tail_material(staged, binding, _checked_generated_candidate(staged, binding, skip))
+    return plan, fixture
 
 
 def _split_generated_candidate(candidate):
@@ -818,6 +866,18 @@ def _generated_q54_report(slots, reference):
         "numeric_pass": all(phase["numeric_pass"] for phase in phases),
         "phases": phases,
     }
+
+
+def _fresh_tail_diagnostics(slots, ideal, clear):
+    """Aggregate terminal errors; caller has already checked all slots."""
+    return [
+        {label: {kind: error_components(value, target, rows=rows, split_padding=True)
+                 for kind, value, target in zip(("rms", "mlp"), actual, expected, strict=True)}
+         for label, expected in (("against_ideal", ideal_phase), ("against_clear", clear_phase))}
+        for (_, rows), actual, ideal_phase, clear_phase in zip(
+            MIXED_PHASES, slots.reshape(3, 2, SLOTS), ideal, clear, strict=True,
+        )
+    ]
 
 
 def _read_generated_q54_fixture(path):
