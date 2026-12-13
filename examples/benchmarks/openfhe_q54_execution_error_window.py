@@ -25,14 +25,16 @@ route, the higher terms of the degree-15 reciprocal, and the product cross
 term. Compare independent and coupled propagation under the same omissions.
 A separate generated arm uses pinned public moduli and scales, then charges
 selected gain, encoder, local remainder and suffix errors around the signed
-unit reference. These diagnostics do not certify the end-to-end 0.001 budget.
+unit reference. The remaining-noise sweep adds conditional SSA54/68 input
+radii, the SSA69–101 switch, encoder and drop charges, and a per-physical
+switch cap for the first window. These diagnostics do not certify live accuracy.
 """
 
+from collections import Counter
 from dataclasses import dataclass, replace
 from fractions import Fraction as F
 from functools import cache
 from hashlib import sha256
-from math import prod
 from struct import unpack_from
 import sys
 from time import perf_counter
@@ -43,6 +45,7 @@ from examples.benchmarks import openfhe_q54_execution_error as base
 from examples.benchmarks import openfhe_q54_execution_error_parameters as parameters
 from examples.benchmarks import openfhe_q54_execution_error_reciprocal as reciprocal
 from examples.benchmarks import openfhe_q54_execution_error_residual as residual
+from examples.benchmarks import openfhe_q54_execution_error_wrap as wrap
 from examples.benchmarks import openfhe_q54_lift_bound as directed
 
 
@@ -77,6 +80,12 @@ RECIPROCAL = (
     (1, 119, 119), (2, 122, 0), (2, 123, 0), (1, 121, 124),
 )
 VALUE_WINDOW = tuple((code, left + 51, rhs if code == 5 else rhs + 51) for code, left, rhs in WINDOW)
+EARLY_RELIN = ((69, 36), (74, 34), (75, 33), (86, 32), (89, 31), (90, 31), (93, 30), (94, 32))
+EARLY_DROP = ((73, 34), (74, 33), (86, 31), (89, 30), (90, 30), (93, 29))
+EARLY_ADD = (84, 85, 87, 88, 91, 92)
+EARLY_ROUTES = ((76, 0, 4), (78, 0, 2), (79, 0, 2), *((81, j, 1) for j in range(4)))
+EARLY_SCALARS = (1.2298891151181575, 1.0, 1.0, -0.35072381037698735, 0.6492761896230126,
+                 -0.06150359558267649, 0.3600559748287017, 1.6069620860804377)
 
 OMITTED = (
     "SSA75 via SSA76–93 into SSA102 (and all cross terms with perturbed SSA102)",
@@ -113,6 +122,20 @@ class ClearHead:
     coefficients: tuple[F, ...] = ()
     suffix: ClearSuffix | None = None
     x69: bytes = b""
+    x73: bytes = b""
+
+
+def _early_rotation_uses(op):
+    uses = {75: Counter()}
+    for ssa in range(76, 83):
+        code, left, rhs = op(ssa)
+        if code == 0:
+            uses[ssa] = uses[left] + uses[rhs]
+        else:
+            steps = U.ROTATION_CHAINS.get(rhs, (rhs,))
+            base.prior.require(code == 5 and steps == (4,) * (rhs // 4), "wrong early physical rotations")
+            uses[ssa] = uses[left] + Counter((ssa, j) for j in range(len(steps)))
+    return tuple((ssa, j, count) for (ssa, j), count in sorted(uses[82].items()))
 
 
 @cache
@@ -154,6 +177,10 @@ def _clear_heads():
         base.prior.require(tuple(map(op, range(69, 111))) == graph and tuple(levels[69:111]) == cuts
                            and tuple(levels[i] for i in (54, 68)) == (36, 34),
                            "generated coupled window graph or levels differ")
+        base.prior.require(_early_rotation_uses(op) == EARLY_ROUTES
+                           and all(op(i)[0] == 1 and levels[i] == n - 1 for i, n in EARLY_RELIN)
+                           and tuple((i, levels[i]) for i in (73, 74, 86, 89, 90, 93)) == EARLY_DROP,
+                           "generated remaining-noise sites differ")
         offsets = {75: (0,), 103: (0,)}
         physical = []
         for ssa in (*range(76, 83), *range(104, 111)):
@@ -171,6 +198,8 @@ def _clear_heads():
             base.prior.require(len(lanes) == (U.SLOTS if ssa in (73, 101) else 1)
                                and np.all(lanes == lanes[0]), "window scalar differs by lane")
             coefficients.append(F(float(lanes[0])))
+        base.prior.require(tuple(coefficients) == tuple(map(F, EARLY_SCALARS)),
+                           "generated remaining-noise scalar constants differ")
 
         def endpoints(ssa):
             return np.asarray(local["values"][ssa], dtype="<f8", order="C").tobytes()
@@ -198,12 +227,13 @@ def _clear_heads():
         suffix = ClearSuffix(*map(endpoints, (110, 125, 137, 2)), constants, F(float(coefficient[0])))
         base.prior.require(tuple(sha256(data).hexdigest() for data in (suffix.v, suffix.x125)) ==
                            (reference.cut_digests[0], reference.cut_digests[2]), "generated suffix cut differs")
-        for data in (suffix.x110, suffix.x125, suffix.x137, suffix.v):
+        x69, x73 = map(endpoints, (69, 73))
+        for data in (x69, x73, x74, suffix.x110, suffix.x125, suffix.x137, suffix.v):
             lo, hi = residual._endpoints(data, U.SLOTS)
             base.prior.require(all(np.array_equal(*np.split(endpoint, 2)) for endpoint in (lo, hi)),
                                "generated suffix feature replicas differ")
         captured.append(ClearHead(reference.phase, reference.index, x75, x102, x74, x82,
-                                  tuple(coefficients), suffix, endpoints(69)))
+                                  tuple(coefficients), suffix, x69, x73))
 
     previous = sys.getprofile()
     sys.setprofile(observe)
@@ -776,6 +806,7 @@ class FixtureEnvelope:
     e75: F = F(0)
     e94: F = F(0)
     factor_errors: tuple[F, ...] = ()
+    aligned73: F = F(0)
 
 
 def _fixture_envelope(clear, public, *, drift, encoder, early_rounding):
@@ -826,7 +857,8 @@ def _fixture_envelope(clear, public, *, drift, encoder, early_rounding):
     e73 = gain(abs(c73) * 8 * e69 + enc73 * (cap72 + 8 * e69), cap73,
                public.product_drift(35) if drift else 0)
     e74 = gain(0, cap74, public.product_drift(34) if drift else 0)
-    e75 = product(32, cap73, align(34, 33, cap73, e73), cap74, e74, cap75 + d - drop75)
+    aligned73 = align(34, 33, cap73, e73)
+    e75 = product(32, cap73, aligned73, cap74, e74, cap75 + d - drop75)
     a = cap75 + d
     en = product(31, a, e75, a, e75, a**2)
 
@@ -841,8 +873,13 @@ def _fixture_envelope(clear, public, *, drift, encoder, early_rounding):
     # Keep only the extra unit-reference square response in the overlay.
     ef = base._product(a93, e93, a93, e93)
     extra_w = k * base._product(numerator, en, factor, ef)
+    # The clear SSA73 reference excludes the coupled SSA69 fixture drop.
+    scalar_gain = 1 + (public.product_drift(35) if drift else 0)
+    align_gain = 1 + (public.alignment_drift(34, 33, public.scalar(34, 33)) if drift else 0)
+    baseline73 = aligned73 + align_gain * scalar_gain * abs(8 * c73) * drop69
     return FixtureEnvelope((numerator + en, k * (numerator + en), factor + ef), extra_w,
-                           d, drop94, e74, e75, en, (e82, e85_aligned, e86, e86, e86, e89, e90, e90, e93, ef))
+                           d, drop94, e74, e75, en, (e82, e85_aligned, e86, e86, e86, e89, e90, e90, e93, ef),
+                           baseline73)
 
 
 def _fixture_factor_caps(clear, public, *, drift, encoder, early_rounding):
@@ -855,7 +892,7 @@ def _remainder_split(mode, out_scale):
     if mode == "zero":
         return 0, 0
     if mode == "generic":
-        return 0, F(base.N * (1 + base.S), 2) / out_scale
+        return 0, wrap.ROUND / out_scale
     return reciprocal._centered_alignment_sup(mode) * base.D / out_scale, 0
 
 
@@ -912,8 +949,8 @@ def _early_slots(clear, public):
         stages = tuple((_mag(poly[0]), _positive_mul(h, _polynomial_extent(poly[1:], h)) + overlay)
                        for poly, overlay in zip(polynomials, errors, strict=True))
         slots.append(EarlySlot(_mag(x74), *_alignment_coefficients(x74, a, x94, x102, slope, x88, x92, x93),
-                               (_mag(a), d75 + e75),
-                               (_mag(x94), _positive_mul(2 * _mag(a) + d75, d75) + drop94 + e94), stages))
+                                (_mag(a), d75 + e75),
+                                (_mag(x94), _positive_mul(2 * _mag(a) + d75, d75) + drop94 + e94), stages))
     return envelope, _mag(_fixed(64 * c101)), tuple(slots)
 
 
@@ -925,33 +962,100 @@ def _early_alignment(public, source, target, mode):
     return _fixed(F(remainder))[1], drift
 
 
-def _early_alignment_window(clear, public, modes):
+def _switch_at(public, towers, scale):
+    q, p = (tuple(modulus for modulus, _ in basis) for basis in (public.q[:towers], public.p))
+    return wrap._switch_numerator(q, p) / scale
+
+
+@dataclass(frozen=True)
+class EarlyNoise:
+    e54: F
+    e68: F
+    c73: int | str
+    rotation: F | str  # "generic" or independent conditional sup per physical switch
+
+
+def _early_noise_charges(public, noise):
+    """Named injections in output-scale units; omit only in the matched zero control."""
+    if noise is None:
+        return {}, 0, 0
+    charges = {i: _switch_at(public, n, public.q[n - 1][0] * public.scale(n - 1)) for i, n in EARLY_RELIN}
+    for i, n in EARLY_DROP:
+        sup, norm = _remainder_split(noise.c73 if i == 73 else "generic", public.scale(n))
+        # The full generic whole-root bound is a valid pointwise bound.
+        charges[i] = charges.get(i, 0) + sup + norm
+    for i in EARLY_ADD:
+        charges[i] = base.E
+    rotation = (_switch_at(public, 32, public.scale(32)) if noise.rotation == "generic"
+                else base._snapshot_radius(noise.rotation, "expected exact nonnegative physical-switch cap"))
+    return {i: _fixed(e)[1] for i, e in charges.items()}, _fixed(rotation)[1], sum(n for _, _, n in EARLY_ROUTES)
+
+
+def _early_input_increments(clear, public, envelope, noise, charges, r75, drift75):
+    """Additional SSA75 perturbations around the already perturbed fixture."""
+    c73 = abs(clear.coefficients[0])
+    scale_gain73 = (1 + public.product_drift(35)) * (1 + public.alignment_drift(34, 33, public.scalar(34, 33)))
+    align_gain = 1 + public.alignment_drift(34, 33, public.scalar(34, 33))
+    gain69, gain74 = (_fixed(1 + public.product_drift(n))[1] for n in (36, 34))
+    via69, via73 = map(lambda x: _fixed(x)[1], (8 * (c73 + base.E) * scale_gain73, align_gain))
+    e54, e68 = (_fixed(base._snapshot_radius(e, "expected exact nonnegative upstream radius"))[1]
+                for e in (noise.e54, noise.e68))
+    baseline73, baseline74 = (_fixed(x)[1] for x in (envelope.aligned73, envelope.e74))
+    result = []
+    for x69, x73, x74 in zip(*map(_clear_fixed, (clear.x69, clear.x73, clear.x74)), strict=True):
+        squared54 = _positive_mul(2 * directed.ceil_sqrt(_mag(x69) * Q) + e54, e54)
+        squared68 = _positive_mul(2 * directed.ceil_sqrt(_mag(x74) * Q) + e68, e68)
+        da = _positive_mul(via69, _positive_mul(gain69, squared54) + charges[69])
+        da += _positive_mul(via73, charges[73])
+        db = _positive_mul(gain74, squared68) + charges[74]
+        # Only the original alignment remainder uses the signed shared
+        # coefficient. New paths include mixing with r75 and the fixture.
+        increment = _increment_product((_mag(x73), baseline73), (_mag(x74), baseline74),
+                                       (r75, da), (0, db))
+        result.append(_increment_gain(increment, drift75))
+    return tuple(result)
+
+
+def _early_alignment_window(clear, public, modes, *, noise=None):
     public = _checked_public(public)
     envelope, k, slots = _early_slots(clear, public)
     mode75, mode89 = modes
     r75, _ = _early_alignment(public, 34, 33, mode75)
     r89, align89 = _early_alignment(public, 32, 31, mode89)
-    if r75 == r89 == 0:
+    if noise is None and r75 == r89 == 0:
         return (envelope.caps, envelope.w), (0, 0), (0,) * len(slots)
     g75, g86, g89, g90, g93, g94 = (_mag(_fixed(public.product_drift(q))) for q in (33, 32, 31, 31, 30, 32))
     e74 = _fixed(envelope.e74)[1]
     # r75 is injected after alignment but before multiplication by SSA74.
-    input75 = tuple(_increment_gain((_positive_mul(s.x74, r75), _positive_mul(e74, r75)), g75) for s in slots)
+    charges, rotation, uses = _early_noise_charges(public, noise)
+    if noise is None:
+        input75 = tuple(_increment_gain((_positive_mul(s.x74, r75), _positive_mul(e74, r75)), g75) for s in slots)
+    else:
+        input75 = _early_input_increments(clear, public, envelope, noise, charges, r75, g75)
+        input75 = tuple((linear, residual + charges[75]) for linear, residual in input75)
+
+    def inject(increment, *sites):
+        linear, residual = increment
+        return linear, residual + sum(charges.get(site, 0) for site in sites)
+
     point = []
     cap_x = cap_y = 0
     size = len(slots)
     for j, slot in enumerate(slots):
         routed = tuple(input75[(j + offset) % size] for offset in ROUTES)
         h = tuple(map(sum, zip(*routed, strict=True)))
+        h = h[0], h[1] + uses * rotation
         a84, a85, _, a87, a88, a89, _, a92, a93, b = slot.factor
-        e86 = _increment_gain(_increment_product(a84, a84, h, h), g86)
-        la, ra = _increment_gain(h, align89)
-        e89 = _increment_gain(_increment_product(a85, a88, (la + r89, ra), e86), g89)
-        e90 = _increment_gain(_increment_product(a87, a87, e86, e86), g90)
-        e93 = _increment_gain(_increment_product(a89, a92, e89, e90), g93)
+        e84 = inject(h, 84)
+        e86 = inject(_increment_gain(_increment_product(a84, a84, e84, e84), g86), 86)
+        la, ra = _increment_gain(inject(e84, 85), align89)
+        e87 = inject(e86, 87)
+        e89 = inject(_increment_gain(_increment_product(a85, a88, (la + r89, ra), inject(e87, 88)), g89), 89)
+        e90 = inject(_increment_gain(_increment_product(a87, a87, e87, e87), g90), 90)
+        e93 = inject(_increment_gain(_increment_product(a89, a92, e89, inject(e90, 91, 92)), g93), 93)
         dy = _increment_product(a93, a93, e93, e93)
         a = slot.numerator_in
-        dx = _increment_gain(_increment_product(a, a, input75[j], input75[j]), g94)
+        dx = inject(_increment_gain(_increment_product(a, a, input75[j], input75[j]), g94), 94)
         _, remainder = _increment_product(slot.numerator, b, dx, dy)
         # The local numerator and factor use the same r75 at this root:
         # combine their signed coefficients before taking magnitude. Other
@@ -972,14 +1076,8 @@ def _q29_switch_l2(public, digits):
     # Conditional unsigned-lift bound, same ordered-digit derivation as
     # reciprocal._digit_noise. Q29's second digit has TWO limbs.
     base.prior.require(digits == (27, 2), "explicit Q29 HYBRID (27, 2) assumption required")
-    q = tuple(modulus for modulus, _ in public.q[:29])
-    p = prod(modulus for modulus, _ in public.p)
-    terms = (F(39 * base.N**2 * n * prod(limbs), p)
-             for n, limbs in zip(digits, (q[:27], q[27:]), strict=True))
-    unscaled = sum(terms) + 20 * base.N * (1 + base.S)
-    raw = unscaled / public.scale(29)**2
-    base.prior.require(raw <= unscaled / base.D**2, "pinned Q29 raw scale below D²")
-    return unscaled / (q[-1] * public.scale(28))
+    base.prior.require(public.scale(29) >= base.D, "pinned Q29 raw scale below D²")
+    return _switch_at(public, 29, public.q[28][0] * public.scale(28))
 
 
 def _weight_split(caps, modes, public, q29_switch):
@@ -1111,10 +1209,10 @@ def _sensitivity_inputs(replay, clear, budgets, public, *, drift, encoder, early
     return tuple(zip(clear, replay.heads, budgets, caps, strict=True))
 
 
-def _early_alignment_rows(replay, clear, budgets, public, q29_switch, modes, *, slotwise=False):
+def _early_alignment_rows(replay, clear, budgets, public, q29_switch, modes, *, slotwise=False, noise=None):
     heads = []
     for generated, head, budget in zip(clear, replay.heads, budgets, strict=True):
-        caps, early, slots = _early_alignment_window(generated, public, modes)
+        caps, early, slots = _early_alignment_window(generated, public, modes, noise=noise)
         heads.append(_sensitivity_head(generated, head, budget, caps, (500, 500, 500),
                                        public=public, q29_switch=q29_switch, early=early,
                                        slots=slots if slotwise else None))
@@ -1171,6 +1269,22 @@ def _sensitivity(replay, clear, budgets, *, public, q29_digits):
     rows = _early_alignment_rows(replay, clear, budgets, public, q29_switch, (500, 500), slotwise=True)
     print(f"  (500, 500), slotwise through SSA138: {list(map(base._ceil_units, rows))} "
           f"(ceil in 1e-12); {sum(row <= GATE for row in rows)}/6 within gate")
+
+
+def _remaining_noise(replay, clear, budgets, public, q29_switch):
+    print("Generated SSA69–101 remaining noise: conditional e54=5e-6, e68=1e-5, V=1e-5, "
+          "five existing centered C=500 caps, generic new drops except stated C73.")
+    print("Seven physical Q32 +4 switches; 12 uses after partial sums at SSA82. "
+          "Zero rotation cap is an omission control.")
+    for c73, rotation in ((500, F(0)), (500, F(1, 20_000)), (500, F(1, 10_000)), (500, F(3, 20_000)),
+                          (500, "generic"), ("generic", F(1, 20_000))):
+        noise = EarlyNoise(F(5, 10**6), F(1, 10**5), c73, rotation)
+        rows = _early_alignment_rows(replay, clear, budgets, public, q29_switch, (500, 500),
+                                     slotwise=True, noise=noise)
+        print(f"  C73={c73}, per-switch sup={rotation}: {list(map(base._ceil_units, rows))} "
+              f"(ceil in 1e-12); {sum(row <= GATE for row in rows)}/6 within gate")
+    print("Input radii, centered caps, rotation-noise caps, and shared execution assumptions "
+          "require independent live evidence. A generic bound above gate leaves that profile uncertified.")
 
 
 def _existing_generic_rows(replay, budgets):
@@ -1252,10 +1366,10 @@ def main():
     public = parameters.public_profile()
     pinned = tuple(_coupled_head(head, i, public=public)["joint"] for i, head in enumerate(clear))
     _sensitivity(replay, clear, pinned, public=public, q29_digits=(27, 2))
+    _remaining_noise(replay, clear, pinned, public, _q29_switch_l2(public, (27, 2)))
     print("Pinned residues are generated independently; suffix contracts retain the shared 2e-12 allowance. "
           "Execution scales, Q29 key layout and noise, centered wrap across raw, alignment and dropped "
-          "intermediates, linked residues, C caps, and other upstream encoding, rounding and switch noise "
-          "remain unqualified. Early alignment rounding is diagnostic only.")
+          "intermediates, linked residues, and input/rounding/switch noise caps remain unqualified.")
     print("Live refusal: " + "; ".join(base.MISSING_EXECUTION_EVIDENCE))
 
 

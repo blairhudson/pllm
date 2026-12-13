@@ -1,5 +1,6 @@
 from dataclasses import replace
 from fractions import Fraction as F
+from math import prod
 from itertools import product
 from math import prod
 
@@ -417,13 +418,20 @@ def test_pinned_drop_uses_checked_limb_output_scale_and_negative_remainder(site,
         window._rounding_orbit(fixture, [0], site, public._replace(q=public.q[::-1]))
 
 
-def test_sensitivity_charged_value_gate_at_adjacent_grid_points(joint_budgets):
+@pytest.fixture(scope="module")
+def pinned_budgets():
+    public = window.parameters.public_profile()
+    return tuple(window._coupled_head(head, i, public=public)["joint"]
+                 for i, head in enumerate(window._clear_heads()))
+
+
+def test_sensitivity_charged_value_gate_at_adjacent_grid_points(joint_budgets, pinned_budgets):
     base = window.base
     replay = base.generated_replay()
     public = window.parameters.public_profile()
     q29_switch = window._q29_switch_l2(public, (27, 2))
     clear = window._clear_heads()
-    pinned = tuple(window._coupled_head(head, i, public=public)["joint"] for i, head in enumerate(clear))
+    pinned = pinned_budgets
     inputs = window._sensitivity_inputs(replay, clear, pinned, public, drift=True, encoder=True)
     fixture = window._sensitivity_inputs(replay, clear, pinned, public, drift=False, encoder=False)
     early = window._sensitivity_inputs(replay, clear, pinned, public, drift=True, encoder=True, early_rounding=True)
@@ -519,3 +527,76 @@ def test_slotwise_suffix_routes_across_repeated_feature_boundaries():
     # A physical route crossing a replica boundary reads slot zero of the
     # next replica, not the last slot of the current one.
     assert tuple((slots - 4 + h) % slots for h in window.ROUTES) == routes[-4]
+
+
+def test_remaining_noise_exact_site_charges_and_physical_use_counts():
+    public = window.parameters.public_profile()
+    q = tuple(modulus for modulus, _ in public.q)
+    p = prod(modulus for modulus, _ in public.p)
+    n, s = 131072, 4096
+    relins = {69: 36, 74: 34, 75: 33, 86: 32, 89: 31, 90: 31, 93: 30, 94: 32}
+    drops = {74: 33, 86: 31, 89: 30, 90: 30, 93: 29}
+    exact = dict.fromkeys((84, 85, 87, 88, 91, 92), window.base.E)
+
+    def switch(towers):
+        return 20 * n * (1 + s) + F(39 * n**2 * (27 * prod(q[:27])
+                                                    + (towers - 27) * prod(q[27:towers])), p)
+
+    for site, towers in relins.items():
+        exact[site] = switch(towers) / (q[towers - 1] * public.scale(towers - 1))
+    for site, out in drops.items():
+        exact[site] += F(n * (1 + s), 2) / public.scale(out)
+    exact[73] = F(n // 2 + 500 * s) / public.scale(34)
+    noise = window.EarlyNoise(F(1, 200_000), F(1, 100_000), 500, "generic")
+    charges, rotation, uses = window._early_noise_charges(public, noise)
+    assert charges == {i: window._fixed(e)[1] for i, e in exact.items()}
+    assert 101 not in charges and 102 not in charges and 103 not in charges
+    assert rotation == window._fixed(switch(32) / public.scale(32))[1]
+    assert window.EARLY_ROUTES == ((76, 0, 4), (78, 0, 2), (79, 0, 2), (81, 0, 1),
+                                   (81, 1, 1), (81, 2, 1), (81, 3, 1))
+    assert uses == 12
+    shortened = dict(zip(range(76, 83), window.WINDOW, strict=True))
+    shortened[81] = (5, 80, 4)
+    assert window._early_rotation_uses(shortened.__getitem__) != window.EARLY_ROUTES
+
+
+def test_remaining_noise_zero_recovery_and_upstream_mixed_terms(monkeypatch):
+    clear = window._clear_heads()[0]
+    public = window.parameters.public_profile()
+    prior = window._early_alignment_window(clear, public, (500, 500))
+    zero = window.EarlyNoise(F(0), F(0), "zero", F(0))
+    monkeypatch.setattr(window, "_early_noise_charges", lambda *args: (dict.fromkeys((69, 73, 74, 75), 0), 0, 12))
+    assert window._early_alignment_window(clear, public, (500, 500), noise=zero) == prior
+
+    envelope, *_ = window._early_slots(clear, public)
+    r75 = window._early_alignment(public, 34, 33, 500)[0]
+    g75 = window._mag(window._fixed(public.product_drift(33)))
+    caps = window._early_input_increments
+    # The mixed product must exceed the sum of the two isolated increments
+    # above a matched alignment baseline at a slot with both paths present.
+    errors = dict.fromkeys((69, 73, 74), 0)
+    a = replace(zero, e54=F(1, 1000))
+    b = replace(zero, e68=F(1, 1000))
+    both = replace(a, e68=b.e68)
+    outputs = [caps(clear, public, envelope, noise, errors, r75, g75) for noise in (zero, a, b, both)]
+    assert any(sum(ab) + sum(z) > sum(x) + sum(y) for z, x, y, ab in zip(*outputs, strict=True))
+
+
+def test_remaining_noise_slotwise_sweep_crosses_row_gate(pinned_budgets):
+    replay = window.base.generated_replay()
+    clear = window._clear_heads()
+    public = window.parameters.public_profile()
+    switch = window._q29_switch_l2(public, (27, 2))
+
+    def sweep(rotation, c73=500):
+        noise = window.EarlyNoise(F(1, 200_000), F(1, 100_000), c73, rotation)
+        rows = window._early_alignment_rows(replay, clear, pinned_budgets, public, switch, (500, 500),
+                                            slotwise=True, noise=noise)
+        assert len(rows) == 6
+        return max(rows)
+
+    results = [sweep(F(r, 20_000)) for r in range(4)]
+    assert list(map(window.base._ceil_units, results[:3])) == [633799253, 766751985, 918146643]
+    assert results[0] < results[1] < results[2] < window.GATE < results[3]
+    assert sweep("generic") > window.GATE
+    assert sweep(F(1, 20_000), "generic") > window.GATE
