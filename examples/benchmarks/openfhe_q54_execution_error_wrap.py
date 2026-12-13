@@ -1,4 +1,4 @@
-"""Conditional no-wrap sweep for generated Q54 attention SSA69–138.
+"""Conditional no-wrap sweeps for generated Q54 attention.
 
 Assume the three input radii, the public FLEXIBLEAUTO scale/basis profile,
 HYBRID switch/key noise bounds, an all-root secret cap of 4096, and the
@@ -8,8 +8,12 @@ weights have modulus 1/N). The generated real clear intervals cover every
 packed lane, hence also the conjugates. Strictly below Q/2 gives a unique
 centered representative. This says nothing about individual ciphertext
 components, encrypted execution, or accuracy on residual rows.
+
+The prefix starts at repacked Q/K. Its loose radii and the separately assumed
+same-head SSA54 cut are distinct inputs to the suffix experiment.
 """
 
+from argparse import ArgumentParser
 from dataclasses import dataclass
 from fractions import Fraction as F
 from functools import cache
@@ -22,6 +26,7 @@ import numpy as np
 
 from examples.benchmarks import openfhe_q54_execution_error as base
 from examples.benchmarks import openfhe_q54_execution_error_parameters as parameters
+from examples.benchmarks import openfhe_q54_measurement as measurement
 
 
 U = base.upstream
@@ -32,6 +37,14 @@ ALIGNMENTS = ((75, 73, 34, 33), (89, 85, 32, 31), (103, 101, 30, 28),
 ROTATIONS = (76, 78, 79, 81, 104, 106, 107, 109, 127, 129, 130, 132)
 LONG_ROTATIONS = (81, 109, 132)
 ROUND = F(base.N * (1 + base.S), 2)
+PREFIX_INPUTS = ((0, 43), (1, 43))
+PREFIX_ALIGNMENTS = {
+    25: (16, 42, 41), 29: (26, 40, 39), 30: (25, 41, 40),
+    46: (29, 39, 38), 34: (27, 40, 39), 42: (32, 39, 38),
+    48: (47, 38, 37), 52: (51, 37, 36), 68: (64, 36, 35),
+}
+SCORE_CUTS = (54, 61, 63, 68)
+_PREFIX_SCORE_DROPS = ((18, 16), (23, 23))
 
 
 def _extent(box):
@@ -42,8 +55,27 @@ def _extent(box):
     return max(float(np.max(np.abs(v))) for v in box)
 
 
+@dataclass(frozen=True)
+class PrefixHead:
+    phase: base.Phase
+    index: int
+    program: bytes
+    order: tuple[int, ...]
+    levels: tuple[int, ...]
+    caps: tuple[F, ...]
+    score_digests: tuple[str, ...]
+
+
+def _digest(box):
+    return _wire_digest(np.asarray(box, dtype="<f8", order="C").tobytes())
+
+
+def _wire_digest(data):
+    return sha256(data).hexdigest()
+
+
 @cache
-def _clear_heads():
+def _clear_replay():
     """Capture immutable caps at the pinned directed replay's actual head exits."""
     replay = base.generated_replay()
     staged, binding, skip = U._generated_composition_operands()
@@ -64,18 +96,24 @@ def _clear_heads():
                 and (local["prefix"], local["rows"]) == (head.phase.prefix, head.phase.active_rows)
                 and sha256(program).hexdigest() == head.phase.program
                 and result[0] is local["values"][138], "generated wrap head binding differs")
-        U._check_delayed_value_order(program, local["execution_order"])
+        order = local["execution_order"]
+        U._check_delayed_value_order(program, order)
+        positions = dict(zip((0, 1, 2, *order), range(139), strict=True))
         require(base._value_switches(program, tuple(local["value_schedule"].values()))
                 == tuple(s for s in head.switches if s.stage == "Attention"),
                 "generated wrap value switches differ")
         require(base._reciprocal_ops(local, lambda ssa: F(_extent(local["values"][ssa]))) == head.reciprocal,
                 "generated wrap reciprocal schedule differs")
         values = local["values"]
-        require(tuple(sha256(np.asarray(values[i], dtype="<f8", order="C").tobytes()).hexdigest()
-                      for i in base.CUTS) == head.cut_digests, "generated wrap cut digests differ")
+        require(tuple(_digest(values[positions[i]]) for i in base.CUTS) == head.cut_digests,
+                "generated wrap cut digests differ")
+        levels = tuple(local["levels"][positions[i]] for i in range(139))
         sites = (2, 54, 68, *range(69, 139))
-        caps = tuple((i, _extent(values[i])) for i in sites)
-        heads.append((head.phase.prefix, head.index, program, tuple(local["levels"]), caps))
+        caps = tuple((i, _extent(values[positions[i]])) for i in sites)
+        prefix_caps = tuple(F(_extent(values[positions[i]])) for i in range(69))
+        prefix = PrefixHead(head.phase, head.index, program, order, levels, prefix_caps,
+                            tuple(_digest(values[positions[i]]) for i in SCORE_CUTS))
+        heads.append((prefix, (head.phase.prefix, head.index, program, levels, caps)))
 
     previous = sys.getprofile()
     sys.setprofile(capture)
@@ -84,9 +122,14 @@ def _clear_heads():
     finally:
         sys.setprofile(previous)
     require(report["status"] == "deterministic-slack" and report["sha256"] == base.prior.CLEAR_WIRE
-            and tuple((p, h) for p, h, *_ in heads) == tuple((p, h) for p in (4, 5, 6) for h in (0, 1)),
+             and tuple(suffix[:2] for _, suffix in heads) == tuple((p, h) for p in (4, 5, 6) for h in (0, 1)),
             "generated wrap head coverage differs")
     return tuple(heads)
+
+
+@cache
+def _clear_heads():
+    return tuple(suffix for _, suffix in _clear_replay())
 
 
 @dataclass(frozen=True)
@@ -255,6 +298,220 @@ def _run_head(head, radii, public):
     return tuple(trace)
 
 
+def _prefix_schedule(head, public, delayed_score):
+    from examples.benchmarks import openfhe_q54_execution_error_score as score
+
+    require(type(delayed_score) is bool, "expected exact delayed score mode")
+    parameters.check_profile(public)
+    program, order, levels = head.program, head.order, head.levels
+    phase = head.phase.prefix - 4
+    require(0 <= phase < len(U.TWO_DECODE_SHAPES)
+            and (head.phase.active_rows, head.phase.prefix) == U.TWO_DECODE_SHAPES[phase]
+            and _wire_digest(program) == head.phase.program and program == measurement._attention_program(phase),
+            "generated prefix program or phase binding differs")
+    U._check_delayed_value_order(program, order)
+    records = U._audit_packed_wire(program, "Q54 prefix wrap")
+    score._check_graph(records, levels, order)
+    nodes = {ssa: unpack_from("<HHH", records[ssa - 3]) for ssa in order}
+    raw, reduced, divided = measurement._score_schedule(nodes, order)
+    require(all(levels[i] == 42 for i in raw), "generated prefix eager score levels differ")
+    require(tuple(measurement.SCORE_DROPS_AFTER.items()) == _PREFIX_SCORE_DROPS
+            and divided == float(public.scale(42)), "generated prefix score drop timing or divided scale differs")
+    q = tuple(prime for prime, _ in public.q)
+    for towers, states in ((43, raw), (42, reduced)):
+        for ssa, state in states.items():
+            _check_score_state(state, ssa, towers, public, q)
+
+    # Compile check locations from the wire and the pinned allocation census,
+    # independently of the error propagation and live-state transitions.
+    physical = dict(measurement.SCORE_ROTATIONS)
+    physical.update({55: (4,), 57: (4,), 58: (4,), 60: (4,) * 4})
+    expected = [(i, "input", n) for i, n in PREFIX_INPUTS]
+    events = []
+    drops_after = dict(_PREFIX_SCORE_DROPS) if delayed_score else {}
+    for i in order[:order.index(68) + 1]:
+        op, left, rhs = nodes[i]
+        raw_score = delayed_score and i in raw
+        n = 43 if raw_score else levels[i] + (op in (1, 3))
+        if i in PREFIX_ALIGNMENTS:
+            _, source, target = PREFIX_ALIGNMENTS[i]
+            expected.extend((i, "alignment-scaled", j) for j in range(source, target, -1))
+            expected.append((i, "alignment-drop", target))
+        if op == 5:
+            require(physical.get(i) and sum(physical[i]) == rhs
+                    and U.ROTATION_CHAINS.get(rhs, (rhs,)) == physical[i], "generated prefix physical rotations differ")
+            for j in range(len(physical[i])):
+                events.append((i, "rotate", j, n))
+                expected.extend(((i, f"pre-rotate-{j}", n), (i, f"post-rotate-{j}", n)))
+        else:
+            events.append((i, "arithmetic", 0, n))
+            if op == 1:
+                expected.extend(((i, "pre-relin", n), (i, "post-relin", n)))
+            if op == 3:
+                expected.append((i, "plaintext-product", n))
+        if op in (1, 3) and not raw_score:
+            events.append((i, "drop", 0, n - 1))
+            expected.append((i, "pre-drop", n))
+            n -= 1
+        events.append((i, "after_last_use", 0, n))
+        expected.append((i, "output", n))
+        if i in drops_after:
+            owner = drops_after[i]
+            events.append((owner, "drop", 0, 42))
+            expected.extend(((owner, "pre-drop", 43), (owner, "score-drop", 42)))
+
+    observed = []
+    for boundary in measurement.attention_boundaries(phase, head.index, delayed_score=delayed_score):
+        i, action, j = boundary.site.ssa, boundary.site.action, boundary.site.substep
+        if action == "enter":
+            require(all(dict(boundary.owners).get(ssa) == n for ssa, n in PREFIX_INPUTS),
+                    "generated prefix census input levels differ")
+            continue
+        if i > 68:
+            break
+        owners = dict(boundary.owners)
+        n = owners.get(i)
+        if n is None and action == "rotate":
+            n = owners.get(nodes[i][1])
+        observed.append((i, action, j, n))
+        score_drop = delayed_score and action == "drop" and i in reduced
+        needs_state = delayed_score and (score_drop or i in raw and action in ("arithmetic", "rotate"))
+        require(boundary.score_state == ((reduced if score_drop else raw)[i] if needs_state else None)
+                and boundary.divided_scale == (divided if score_drop else None),
+                "generated prefix census score state or divided scale differs")
+    require(observed == events, "generated prefix census ordering, levels or drops differ")
+    require(len(expected) == (191 if delayed_score else 188), "generated prefix check count differs")
+    return records, nodes, physical, drops_after, expected
+
+
+def _check_score_state(state, ssa, towers, public, q):
+    degree = 2 if towers == 43 else 1
+    scale = public.big(towers) if degree == 2 else public.scale(towers)
+    require((state.ssa, state.level, state.degree, state.scale, state.basis, state.components, state.format)
+            == (ssa, parameters.TOP - towers, degree, float(scale), q[:towers], 2, "evaluation"),
+            "generated prefix score basis, degree, scale or format differs")
+
+
+def _prefix_coverage(expected, trace):
+    require([(c.ssa, c.state, c.towers) for c in trace] == expected,
+            "generated prefix trace ordering, levels or checks differ")
+
+
+def _run_prefix(head, radii, public, delayed_score):
+    records, nodes, physical, drops_after, expected = _prefix_schedule(head, public, delayed_score)
+    q, p = (tuple(pair[0] for pair in basis) for basis in (public.q, public.p))
+    moduli = {n: prod(q[:n]) for n in range(34, 44)}
+    scales = {n: public.scale(n) for n in moduli}
+    switch = {n: _switch_numerator(q[:n], p) for n in moduli}
+    clear = head.caps
+    trace = []
+    live = {}
+
+    def check(ssa, state, level, scale, c, e):
+        trace.append(_strict_check(head.phase.prefix, head.index, ssa, state, level, moduli[level], scale, c, e))
+
+    def drop(ssa, n, error):
+        # Use exact ring-value scale for the radius, not the rounded binary64
+        # metadata above. Charge the signed gain to the nominal reset once.
+        check(ssa, "pre-drop", n, scales[n]**2, clear[ssa], error)
+        return _after_drop(clear[ssa], error, public.product_drift(n), scales[n - 1])
+
+    for (ssa, n), radius in zip(PREFIX_INPUTS, radii, strict=True):
+        require(head.levels[ssa] == n, "generated prefix input level differs")
+        check(ssa, "input", n, scales[n], clear[ssa], radius)
+        live[ssa] = (n, 1, radius)
+    for i in head.order[:head.order.index(68) + 1]:
+        op, left, rhs = nodes[i]
+        n, degree, a = live[left]
+        if op in (0, 1):
+            right_n, right_degree, b = live[rhs]
+            if i in PREFIX_ALIGNMENTS:
+                operand, source, target = PREFIX_ALIGNMENTS[i]
+                require(operand == left and (n, right_n, degree, right_degree) == (source, target, 1, 1),
+                        "generated prefix alignment states differ")
+                a = _align(i, clear[left], a, source, target, public, check)
+                n = target
+            require((n, degree) == (right_n, right_degree), "generated prefix binary input states differ")
+            if op == 0:
+                error = _up(a + b)
+            else:
+                require(degree == 1, "generated prefix product requires nominal degree one")
+                degree = 2
+                scale = scales[n]**2
+                error = _up(base._product(clear[left], a, clear[rhs], b))
+                # Check the decrypted polynomial both with the three raw
+                # product components and after the two-component key switch.
+                check(i, "pre-relin", n, scale, clear[i], error)
+                error = _up(error + switch[n] / scale)
+                check(i, "post-relin", n, scale, clear[i], error)
+        elif op == 5:
+            scale = scales[n]**degree
+            error = a
+            for j, _ in enumerate(physical[i]):
+                check(i, f"pre-rotate-{j}", n, scale, clear[left], error)
+                error = _up(error + switch[n] / scale)
+                check(i, f"post-rotate-{j}", n, scale, clear[left], error)
+        elif op == 3:
+            require(degree == 1, "generated prefix plaintext product requires nominal degree one")
+            lanes = np.frombuffer(records[i - 3], "<f8", offset=6)
+            require(lanes.size and np.isfinite(lanes).all(), "generated prefix plaintext multiplier differs")
+            coefficient = F(float(np.max(np.abs(lanes))))
+            degree = 2
+            error = _up(base._product(clear[left], a, coefficient, base.E))
+            check(i, "plaintext-product", n, scales[n]**degree, clear[i], error)
+        else:
+            require(op in (2, 4, 6) and degree == 1, "generated prefix unary operation differs")
+            error = _up(a + (base.E if op in (2, 6) else 0))
+
+        raw_score = delayed_score and i <= 23
+        if op in (1, 3) and not raw_score:
+            error = drop(i, n, error)
+            n, degree = n - 1, 1
+        require((n, degree) == ((43, 2) if raw_score else (head.levels[i], 1)),
+                "generated prefix output level or scale degree differs")
+        check(i, "output", n, scales[n]**degree, clear[i], error)
+        live[i] = (n, degree, error)
+        if i in drops_after:
+            owner = drops_after[i]
+            drop_n, drop_degree, pending = live[owner]
+            require((drop_n, drop_degree) == (43, 2), "generated prefix delayed drop owner differs")
+            reduced = drop(owner, drop_n, pending)
+            check(owner, "score-drop", 42, scales[42], clear[owner], reduced)
+            live[owner] = (42, 1, reduced)
+    _prefix_coverage(expected, trace)
+    return tuple(trace), tuple(live[i][2] for i in (54, 68))
+
+
+def prefix_sweep(input_radius, *, delayed_score=False):
+    """Check SSA3–68 from a common conditional all-root Q/K input radius."""
+    radius = base._snapshot_radius(input_radius, "expected exact nonnegative conditional Q/K radius")
+    public = parameters.public_profile()
+    return tuple((head.phase.prefix, head.index, *_run_prefix(head, (radius, radius), public, delayed_score))
+                 for head, _ in _clear_replay())
+
+
+def _conditional_cut_radii(head, score_head, public):
+    from examples.benchmarks import openfhe_q54_execution_error_score as score
+
+    require((score_head.phase, score_head.index) == (head.phase, head.index)
+            and tuple(map(_wire_digest, score_head.score)) == head.score_digests,
+            "generated wrap score cut binding differs")
+    slots = score._slot_bounds(score_head, True, score._cubic_parameters(public, "generic"))
+    return score.E54, F(max(slot.e68 for slot in slots), score.Q), F(1, 100_000)
+
+
+def conditional_cut_sweep():
+    """Separate suffix bound assuming same-head all-root E54 <= 5e-6 and V <= 1e-5."""
+    from examples.benchmarks import openfhe_q54_execution_error_window as window
+
+    public = parameters.public_profile()
+    result = []
+    for (head, suffix), score_head in zip(_clear_replay(), window._clear_heads(), strict=True):
+        radii = _conditional_cut_radii(head, score_head, public)
+        result.append((*suffix[:2], radii, _run_head(suffix, radii, public)))
+    return tuple(result)
+
+
 def sweep(input_radius):
     """Check six generated heads at a common exact complex-sup input radius."""
     radius = base._snapshot_radius(input_radius, "expected exact nonnegative conditional input radius")
@@ -264,6 +521,38 @@ def sweep(input_radius):
 
 
 def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--prefix", action="store_true", help="compare eager Q42 and delayed Q43 through SSA68")
+    parser.add_argument("--conditional-cut", action="store_true", help="check suffix under separate same-head cuts")
+    args = parser.parse_args()
+    if args.prefix:
+        public = parameters.public_profile()
+        for delayed in (False, True):
+            label = "delayed Q43" if delayed else "eager Q42"
+            print(f"{label}: conditional Q/K <= 1e-3 at all roots; generic switches and rounding")
+            for result, (_, suffix) in zip(prefix_sweep(F(1, 1000), delayed_score=delayed),
+                                           _clear_replay(), strict=True):
+                prefix, head, trace, radii = result
+                check = min((c for c in trace if c.headroom is not None), key=lambda c: c.headroom)
+                print(f"  {prefix}/{head}: {len(trace)} checks, {check.headroom} bits at "
+                      f"SSA{check.ssa} {check.state} Q{check.towers}")
+                try:
+                    continuation = _run_head(suffix, (*radii, F(1, 100_000)), public)
+                except WrapRefusal as error:
+                    print(f"    loose continuation refused: {error}")
+                else:
+                    print(f"    loose continuation: {len(continuation)} checks")
+    if args.conditional_cut:
+        print("Separate conditional suffix: assume all-root SSA54 <= 5e-6 (including padding), "
+              "V <= 1e-5, centered Q36 B/A <= 1807, and pinned key/secret caps; "
+              "SSA68 comes from same-head routed score with generic cubic charges.")
+        for prefix, head, radii, trace in conditional_cut_sweep():
+            check = min((c for c in trace if c.headroom is not None), key=lambda c: c.headroom)
+            print(f"  {prefix}/{head}: SSA68 <= {base._ceil_units(radii[1])}e-12, "
+                  f"{len(trace)} checks, {check.headroom} bits at SSA{check.ssa} {check.state} Q{check.towers}")
+    if args.prefix or args.conditional_cut:
+        print("Conditional generated bounds only; no upstream cut certification or linked/native evidence.")
+        return
     for radius in (F(0), F(1, 1000), F(1, 100), F(1)):
         try:
             result = sweep(radius)

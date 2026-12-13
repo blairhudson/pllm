@@ -1,3 +1,4 @@
+from dataclasses import replace
 from fractions import Fraction as F
 from math import ceil, prod
 
@@ -172,3 +173,121 @@ def test_trace_refuses_missing_rotation_or_drop(public, ssa, state):
     incomplete = tuple(c for c in trace if (c.ssa, c.state) != (ssa, state))
     with pytest.raises(ValueError, match="trace is missing a state"):
         wrap._coverage(records, incomplete)
+
+
+@pytest.mark.parametrize(("delayed", "count", "minimum", "refusals"), [
+    (False, 188, (1369, 1369, 1397, 1397, 1398, 1398), (102, 102, 121, 121, 121, 121)),
+    (True, 191, (1397, 1397, 1401, 1401, 1401, 1401), (121, 121, None, None, None, None)),
+])
+def test_generated_prefix_coverage_and_loose_continuation(public, delayed, count, minimum, refusals):
+    results = wrap.prefix_sweep(F(1, 1000), delayed_score=delayed)
+    assert [(p, h) for p, h, _, _ in results] == [(p, h) for p in (4, 5, 6) for h in (0, 1)]
+    for (_, _, trace, radii), (_, suffix), bits, refusal in zip(
+            results, wrap._clear_replay(), minimum, refusals, strict=True):
+        assert len(trace) == count
+        assert min(c.headroom for c in trace if c.headroom is not None) == bits
+        assert all(c.ssa == 68 for c in trace if c.headroom == bits)
+        outputs = [c.ssa for c in trace if c.state == "output"]
+        assert outputs == [*range(3, 34), 46, 47, *range(34, 46), *range(48, 69)]
+        assert [c.ssa for c in trace if c.state == "alignment-drop"] == [25, 29, 30, 46, 34, 42, 48, 52, 68]
+        rotations = [c for c in trace if c.state.startswith("post-rotate")]
+        assert len(rotations) == 22
+        assert [c.towers for c in rotations] == [43 if delayed else 42] * 15 + [36] * 7
+        early = [(c.ssa, c.state, c.towers) for c in trace if c.ssa < 24]
+        assert ((3, "pre-drop", 43) in early) == (not delayed)
+        if delayed:
+            for trigger, owner in ((18, 16), (23, 23)):
+                after = early.index((trigger, "output", 43)) + 1
+                assert early[after:after + 2] == [(owner, "pre-drop", 43), (owner, "score-drop", 42)]
+        if refusal is None:
+            assert len(wrap._run_head(suffix, (*radii, F(1, 100_000)), public)) == 190
+        else:
+            with pytest.raises(wrap.WrapRefusal) as caught:
+                wrap._run_head(suffix, (*radii, F(1, 100_000)), public)
+            assert caught.value.check.ssa == refusal
+
+
+def test_prefix_uses_actual_physical_scale_and_refuses_post_switch(public, monkeypatch):
+    head = wrap._clear_replay()[0][0]
+    reference = wrap._strict_check
+    seen = []
+
+    def check(prefix, index, ssa, state, n, modulus, scale, clear, error):
+        if ssa == 4 and "rotate" in state:
+            seen.append((state, n, scale, error))
+        return reference(prefix, index, ssa, state, n, modulus, scale, clear, error)
+
+    monkeypatch.setattr(wrap, "_strict_check", check)
+    for delayed, n, degree in ((False, 42, 1), (True, 43, 2)):
+        seen.clear()
+        wrap._run_prefix(head, (0, 0), public, delayed)
+        scale = public.scale(n)**degree
+        p = tuple(prime for prime, _ in public.p)
+        q = tuple(prime for prime, _ in public.q[:n])
+        assert seen == [
+            ("pre-rotate-0", n, scale, seen[0][3]),
+            ("post-rotate-0", n, scale, wrap._up(seen[0][3] + wrap._switch_numerator(q, p) / scale)),
+        ]
+
+    numerator = wrap._switch_numerator
+    monkeypatch.setattr(wrap, "_switch_numerator", lambda q, p: prod(q) if len(q) == 42 else numerator(q, p))
+    with pytest.raises(wrap.WrapRefusal) as caught:
+        wrap._run_prefix(head, (0, 0), public, False)
+    assert caught.value.check == wrap.Check(4, "post-rotate-0", 42, None)
+    equality = F(prod(prime for prime, _ in public.q[:43]), 2 * public.scale(43)) - head.caps[0]
+    with pytest.raises(wrap.WrapRefusal) as caught:
+        wrap._run_prefix(head, (equality, 0), public, True)
+    assert caught.value.check == wrap.Check(0, "input", 43, None)
+
+
+def test_prefix_refuses_order_levels_scale_and_drop_mutations(public, monkeypatch):
+    head = wrap._clear_replay()[0][0]
+    with pytest.raises(ValueError, match="order"):
+        wrap._run_prefix(replace(head, order=tuple(range(3, 139))), (0, 0), public, False)
+    levels = list(head.levels)
+    levels[46] += 1
+    with pytest.raises(ValueError, match="census ordering, levels or drops"):
+        wrap._run_prefix(replace(head, levels=tuple(levels)), (0, 0), public, True)
+    levels = list(head.levels)
+    levels[16] = 43
+    with pytest.raises(ValueError, match="eager score levels"):
+        wrap._run_prefix(replace(head, levels=tuple(levels)), (0, 0), public, True)
+    with pytest.raises(ValueError, match="scale bits"):
+        wrap._run_prefix(head, (0, 0), public._replace(scale_bits=public.scale_bits[::-1]), True)
+
+    census = wrap.measurement.attention_boundaries
+
+    def mistimed(*args, **kwargs):
+        for boundary in census(*args, **kwargs):
+            if (boundary.site.ssa, boundary.site.action) != (16, "drop"):
+                yield boundary
+
+    monkeypatch.setattr(wrap.measurement, "attention_boundaries", mistimed)
+    with pytest.raises(ValueError, match="census ordering, levels or drops"):
+        wrap._run_prefix(head, (0, 0), public, True)
+
+
+def test_ordered_prefix_coverage_refuses_mutated_trace(public):
+    head = wrap._clear_replay()[0][0]
+    *_, expected = wrap._prefix_schedule(head, public, True)
+    trace, _ = wrap._run_prefix(head, (0, 0), public, True)
+    for bad in (trace[:-1], trace[:-1] + trace[-2:-1], trace[:2] + trace[2:4][::-1] + trace[4:]):
+        with pytest.raises(ValueError, match="trace ordering, levels or checks"):
+            wrap._prefix_coverage(expected, bad)
+
+
+def test_conditional_suffix_uses_exact_same_head_cuts_in_input_order(public):
+    heads = window._clear_heads()
+    head = wrap._clear_replay()[0][0]
+    with pytest.raises(ValueError, match="cut binding"):
+        wrap._conditional_cut_radii(head, heads[1], public)
+    with pytest.raises(ValueError, match="cut binding"):
+        wrap._conditional_cut_radii(head, replace(heads[0], score=tuple(reversed(heads[0].score))), public)
+
+    expected_bits = (697, 697, 794, 796, 803, 804)
+    for (p, h, (e54, e68, v), trace), bits in zip(wrap.conditional_cut_sweep(), expected_bits, strict=True):
+        assert (e54, v) == (F(5, 10**6), F(1, 10**5))
+        assert F(9818, 10**6) < e68 < F(9833, 10**6)
+        assert tuple((c.ssa, c.towers) for c in trace[:3]) == wrap.INPUTS
+        assert all(c.state == "input" for c in trace[:3])
+        assert min(c.headroom for c in trace if c.headroom is not None) == bits
