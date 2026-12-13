@@ -451,3 +451,71 @@ def test_sensitivity_charged_value_gate_at_adjacent_grid_points(joint_budgets):
     generic = for_modes(("generic", "generic", "zero"))
     assert all(bound > window.GATE for bound in window._sensitivity_rows(replay, generic, F(0)))
     assert window._value_headroom(replay, generic) is None
+
+    def early_rows(modes):
+        return window._early_alignment_rows(replay, clear, pinned, public, q29_switch, modes)
+
+    assert early_rows(("zero", "zero")) == rows
+    exact500 = max(early_rows(("zero", 500)))
+    c0 = max(early_rows((0, 0)))
+    high = early_rows((500, 500))
+    threshold = base.prior.floor_cap(lambda c: max(early_rows((c, 500))), 1, 500, target=window.GATE)
+    assert threshold is not None
+    at, after = (max(early_rows((c, 500))) for c in (threshold, threshold + 1))
+    assert max(rows) < exact500 < c0 < at <= window.GATE < after
+    assert [i for i, value in enumerate(high) if value > window.GATE] == [4, 5]
+    local = window._early_alignment_rows(replay, clear, pinned, public, q29_switch, (500, 500), slotwise=True)
+    assert all(value < window.GATE for value in local)
+    assert all(a < b for a, b in zip(local, high, strict=True))
+    for budget in pinned:
+        assert max(budget.slots) == budget.point
+        assert len(budget.slots) < base.N // 2
+
+
+def test_early_alignment_uses_degree_one_target_and_retains_c0():
+    public = window.parameters.public_profile()
+    for source, target, scalar in ((34, 33, 4398131410841), (32, 31, 4398128946798)):
+        assert public.scalar(source, target) == scalar
+        fixture = F(window.base.N, 2) / public.scale(target)
+        assert window._early_alignment(public, source, target, "zero")[0] == 0
+        assert window._early_alignment(public, source, target, 0)[0] == window._fixed(fixture)[1] > 0
+        assert window._early_alignment(public, source, target, 500)[0] == window._fixed(
+            fixture + 500 * 4096 / public.scale(target))[1]
+
+
+def test_early_alignment_signed_coefficients_and_mixed_product_residual():
+    def box(value):
+        return window._fixed(F(value))
+
+    # +2 from the direct numerator and -2 from the shared factor cancel.
+    assert window._alignment_coefficients(*map(box, (-3, 1, 1, 1, -2, 2, -3, 4))) == (0, 2 * Q, 48 * Q)
+    assert window._increment_product((2 * Q, 3 * Q), (5 * Q, 7 * Q),
+                                     (11 * Q, 13 * Q), (17 * Q, 19 * Q)) == (
+        (2 * 17 + 5 * 11) * Q,
+        (2 * 19 + 5 * 13 + 3 * 36 + 7 * 24 + 24 * 36) * Q,
+    )
+
+
+def test_slotwise_suffix_recovers_uniform_support_and_preserves_shifted_mixed_terms():
+    i, t, slope, higher = ((Q, Q), (2 * Q, 2 * Q), (-Q, -Q), ((Q, Q),))
+    gains = ((2 * Q, 2 * Q), (3 * Q, 3 * Q)) + ((0, 0),) * 6
+    assert window._suffix_slot_point(i, t, slope, higher, gains, (Q,) * 8, 0, 0) == (
+        window._suffix_point(i, t, slope, higher, gains, Q, 8 * Q)
+    )
+    left = window._suffix_slot_point(i, t, slope, higher, gains, (Q,) + (0,) * 7, 0, 0)
+    shifted = window._suffix_slot_point(i, t, slope, higher, gains, (0, Q) + (0,) * 6, 0, 0)
+    assert left == (0, 2 * Q, 4 * Q, 2 * Q)
+    assert shifted == (Q, 2 * Q, 6 * Q, 2 * Q)
+    shared = window._suffix_slot_point(i, t, slope, higher, gains, (0,) * 8, Q, Q)
+    assert shared == window._suffix_point(i, t, slope, higher, gains, Q, Q)
+
+
+def test_slotwise_suffix_routes_across_repeated_feature_boundaries():
+    suffix = window._clear_heads()[0].suffix
+    routes = tuple(indices for _, indices in window._iter_suffix_slots(suffix))
+    slots = len(routes)
+    assert routes[-4] == (slots - 4, 0, 4, 8, 12, 16, 20, 24)
+    assert routes[0] == window.ROUTES
+    # A physical route crossing a replica boundary reads slot zero of the
+    # next replica, not the last slot of the current one.
+    assert tuple((slots - 4 + h) % slots for h in window.ROUTES) == routes[-4]

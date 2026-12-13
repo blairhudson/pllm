@@ -503,6 +503,7 @@ class CoupledBudget:
     factor: int
     cross: int
     public: parameters.PublicProfile | None = None
+    slots: tuple[int, ...] = ()
 
 
 def _coupled_measure(head, components, public):
@@ -526,6 +527,7 @@ def _coupled_measure(head, components, public):
     roots = residual._slot_roots(base.N)
     arms = ("coupled75+94", "via69", "joint") if public is None else ("joint",)
     extrema = {arm: [0] * 7 for arm in arms}
+    slot_bounds = [0] * slots
     for orbit in (roots, tuple(base.N - 1 - r for r in roots)):
         e69, e75, e94 = (_rounding_orbit(components[site], orbit, site, public) for site in _COUPLED_DROPS)
         via69 = [tuple(_weighted_complex(part, lift69[j % slots]) for part in pair)
@@ -552,11 +554,15 @@ def _coupled_measure(head, components, public):
                 remainder = _remainders(a, b, _mag(k), slope, higher, radii[j], radii[j] + other, own94)
                 extrema[arm][4:] = [max(x, y) for x, y in zip(extrema[arm][4:], remainder, strict=True)]
                 bounds.append(linear + sum(remainder))
+            if public is not None:
+                for j, bound in enumerate(bounds):
+                    slot_bounds[j % slots] = max(slot_bounds[j % slots], bound)
             means = [_up(sum(bounds[(j + h) % len(orbit)] for h in ROUTES), len(ROUTES)) for j in range(len(orbit))]
             maxima = [max(bounds), max(means), max(v for j, v in enumerate(bounds) if not active[j % slots]),
                       max(v for j, v in enumerate(means) if not active[j % slots])]
             extrema[arm][:4] = [max(x, y) for x, y in zip(extrema[arm][:4], maxima, strict=True)]
-    return {arm: CoupledBudget(*values, public=public) for arm, values in extrema.items()}
+    folded = tuple(slot_bounds) if public is not None else ()
+    return {arm: CoupledBudget(*values, public=public, slots=folded) for arm, values in extrema.items()}
 
 
 @cache
@@ -626,6 +632,43 @@ def _suffix_point(clear_i, clear_t, slope, higher, route_gain, point, total):
             _positive_mul(delta_t, delta_i), delta_i)
 
 
+def _suffix_slot_point(clear_i, clear_t, slope, higher, route_gain, radii, norm_point, norm_total):
+    """Per-route sup plus a separate shared point/aggregate budget for L2 noise."""
+    terms = tuple(_mag(_add(_mul(clear_i, gain), _mul(clear_t, slope))) for gain in route_gain)
+
+    def support(weights):
+        local = _up(sum(w * r for w, r in zip(weights, radii, strict=True)), Q)
+        return local + _route_support(weights, norm_point, norm_total)
+
+    total = sum(radii) + norm_total
+    delta_t = support(tuple(map(_mag, route_gain)))
+    remainder = _polynomial_remainder(tuple(map(_mag, higher)), total)
+    delta_i = _positive_mul(_mag(slope), total) + remainder
+    return support(terms), _positive_mul(_mag(clear_t), remainder), _positive_mul(delta_t, delta_i), delta_i
+
+
+def _iter_suffix_slots(suffix):
+    x110, x125, x137, v = map(_clear_fixed, (suffix.x110, suffix.x125, suffix.x137, suffix.v))
+    scaled_v = tuple(_mul(_fixed(8 * suffix.c137), value) for value in v)
+    slots = len(v)
+    base.prior.require(all(len({h % modulus for h in ROUTES}) == 8 for modulus in (slots, base.N // 2))
+                       and (base.N // 2) % slots == 0, "suffix routing aliases differ")
+    for j, (x, i, t) in enumerate(zip(x110, x125, x137, strict=True)):
+        _, slope, *higher = _reciprocal_taylor(x, suffix.constants)
+        indices = tuple((j + h) % slots for h in ROUTES)
+        yield (i, t, slope, higher, tuple(scaled_v[h] for h in indices)), indices
+
+
+def _suffix_slot_radius(clear, radii, norm_point, norm_total):
+    base.prior.require(len(radii) == len(_clear_fixed(clear.suffix.v)), "slotwise W coverage differs")
+    worst = 0
+    for args, indices in _iter_suffix_slots(clear.suffix):
+        linear, nonlinear, cross, _ = _suffix_slot_point(
+            *args, tuple(radii[h] for h in indices), norm_point, norm_total)
+        worst = max(worst, linear + nonlinear + cross)
+    return F(worst, Q)
+
+
 def _suffix_radii(clear, audited, budget):
     return _suffix_radii_at(clear, audited, *_window_bounds(budget))
 
@@ -636,22 +679,13 @@ def _window_bounds(budget):
 
 def _suffix_radii_at(clear, audited, point, total):
     suffix = clear.suffix
-    x110, x125, x137, v = map(_clear_fixed, (suffix.x110, suffix.x125, suffix.x137, suffix.v))
-    # Earlier mean is the maximum average of eight point *magnitudes*, not
-    # |average of signed errors|. SSA110 sums the eight points (no /8).
-    scaled_v = tuple(_mul(_fixed(8 * suffix.c137), value) for value in v)
     # Both sign orbits and every replica use these clear coefficients. The
     # error budget already maximized over both full N/2 orbits with no mask.
     # Only clear features alias mod slots; the eight errors remain distinct
     # mod N/2, including across a replica boundary.
-    slots = len(v)
-    base.prior.require(all(len({h % modulus for h in ROUTES}) == 8 for modulus in (slots, base.N // 2))
-                       and (base.N // 2) % slots == 0, "suffix routing aliases differ")
     coupled = delta_i = 0
-    for j, (x, i, t) in enumerate(zip(x110, x125, x137, strict=True)):
-        _, slope, *higher = _reciprocal_taylor(x, suffix.constants)
-        terms = tuple(scaled_v[(j + h) % slots] for h in ROUTES)
-        linear, nonlinear, cross, reciprocal_radius = _suffix_point(i, t, slope, higher, terms, point, total)
+    for args, _ in _iter_suffix_slots(suffix):
+        linear, nonlinear, cross, reciprocal_radius = _suffix_point(*args, point, total)
         coupled = max(coupled, linear + nonlinear + cross)
         delta_i = max(delta_i, reciprocal_radius)
     # Generic independent sup propagation: lose value route concentration
@@ -732,7 +766,19 @@ def _polynomial_extent(coefficients, radius):
     return extent
 
 
-def _fixture_factor_caps(clear, public, *, drift, encoder, early_rounding):
+@dataclass(frozen=True)
+class FixtureEnvelope:
+    caps: tuple[F, F, F]
+    w: F
+    d75: F = F(0)
+    drop94: F = F(0)
+    e74: F = F(0)
+    e75: F = F(0)
+    e94: F = F(0)
+    factor_errors: tuple[F, ...] = ()
+
+
+def _fixture_envelope(clear, public, *, drift, encoder, early_rounding):
     public = _checked_public(public)
     c73, *constants, c101 = clear.coefficients
     base.prior.require(SECRET == base.S, "fixture secret differs")
@@ -750,7 +796,7 @@ def _fixture_factor_caps(clear, public, *, drift, encoder, early_rounding):
     k = abs(64 * c101)
     if not (drift or encoder or early_rounding):
         factor = F(max(_polynomial_extent(_factor_taylor(z, tuple(constants)), h) for z in x82), Q)
-        return (numerator, k * numerator, factor), F(0)
+        return FixtureEnvelope((numerator, k * numerator, factor), F(0))
 
     extents = (0,) * 10
     for z in x82:
@@ -787,14 +833,21 @@ def _fixture_factor_caps(clear, public, *, drift, encoder, early_rounding):
     a84, a85, a86, a87, a88, a89, a90, a92, a93, _ = (F(x, Q) for x in extents)
     e82 = 8 * e75
     e86 = product(31, a84, e82, a84, e82, a86)
-    e89 = product(30, a85, align(32, 31, a85, e82), a88, e86, a89)
+    e85_aligned = align(32, 31, a85, e82)
+    e89 = product(30, a85, e85_aligned, a88, e86, a89)
     e90 = product(30, a87, e86, a87, e86, a90)
     e93 = product(29, a89, e89, a92, e90, a93)
     # SSA102's Q29 -> Q28 drift is charged by _weight_split, not here.
     # Keep only the extra unit-reference square response in the overlay.
     ef = base._product(a93, e93, a93, e93)
     extra_w = k * base._product(numerator, en, factor, ef)
-    return (numerator + en, k * (numerator + en), factor + ef), extra_w
+    return FixtureEnvelope((numerator + en, k * (numerator + en), factor + ef), extra_w,
+                           d, drop94, e74, e75, en, (e82, e85_aligned, e86, e86, e86, e89, e90, e90, e93, ef))
+
+
+def _fixture_factor_caps(clear, public, *, drift, encoder, early_rounding):
+    result = _fixture_envelope(clear, public, drift=drift, encoder=encoder, early_rounding=early_rounding)
+    return result.caps, result.w
 
 
 def _remainder_split(mode, out_scale):
@@ -804,6 +857,115 @@ def _remainder_split(mode, out_scale):
     if mode == "generic":
         return 0, F(base.N * (1 + base.S), 2) / out_scale
     return reciprocal._centered_alignment_sup(mode) * base.D / out_scale, 0
+
+
+def _increment_product(x, y, dx, dy):
+    """Q50 linear radius and residual around an already perturbed reference."""
+    a, baseline_x = x
+    b, baseline_y = y
+    lx, rx = dx
+    ly, ry = dy
+    total_x, total_y = lx + rx, ly + ry
+    linear = _positive_mul(a, ly) + _positive_mul(b, lx)
+    residual = (_positive_mul(a, ry) + _positive_mul(b, rx)
+                + _positive_mul(baseline_x, total_y) + _positive_mul(baseline_y, total_x)
+                + _positive_mul(total_x, total_y))
+    return linear, residual
+
+
+def _increment_gain(increment, drift):
+    linear, residual = increment
+    return linear, residual + _positive_mul(drift, linear + residual)
+
+
+@dataclass(frozen=True)
+class EarlySlot:
+    x74: int
+    shared75: int
+    shifted75: int
+    direct89: int
+    numerator_in: tuple[int, int]
+    numerator: tuple[int, int]
+    factor: tuple[tuple[int, int], ...]
+
+
+def _alignment_coefficients(x74, a, x94, x102, slope, x88, x92, x93):
+    shifted = _mul(x94, slope)
+    direct = _mul(_add(a, a), x102)
+    direct89 = _mul(_mul(x94, _add(x93, x93)), _mul(x92, x88))
+    return _mag(_mul(_add(direct, shifted), x74)), _mag(shifted), _mag(direct89)
+
+
+@cache
+def _early_slots(clear, public):
+    envelope = _fixture_envelope(clear, public, drift=True, encoder=True, early_rounding=False)
+    _, *constants, c101 = clear.coefficients
+    d75, e75, drop94, e94 = (_fixed(x)[1] for x in (envelope.d75, envelope.e75, envelope.drop94, envelope.e94))
+    h = 8 * d75
+    errors = tuple(_fixed(error)[1] for error in envelope.factor_errors)
+    slots = []
+    for x74, a, z in zip(*map(_clear_fixed, (clear.x74, clear.x75, clear.x82)), strict=True):
+        polynomials = _factor_stages(z, tuple(constants))
+        x94 = _mul(a, a)
+        x102, slope, *_ = polynomials[-1]
+        x88, x92, x93 = (polynomials[i][0] for i in (4, 7, 8))
+        stages = tuple((_mag(poly[0]), _positive_mul(h, _polynomial_extent(poly[1:], h)) + overlay)
+                       for poly, overlay in zip(polynomials, errors, strict=True))
+        slots.append(EarlySlot(_mag(x74), *_alignment_coefficients(x74, a, x94, x102, slope, x88, x92, x93),
+                               (_mag(a), d75 + e75),
+                               (_mag(x94), _positive_mul(2 * _mag(a) + d75, d75) + drop94 + e94), stages))
+    return envelope, _mag(_fixed(64 * c101)), tuple(slots)
+
+
+def _early_alignment(public, source, target, mode):
+    scalar = public.scalar(source, target)
+    drift = _mag(_fixed(public.alignment_drift(source, target, scalar)))
+    remainder, norm = _remainder_split(mode, public.scale(target))
+    base.prior.require(not norm, "early alignment requires a centered sup cap or true zero")
+    return _fixed(F(remainder))[1], drift
+
+
+def _early_alignment_window(clear, public, modes):
+    public = _checked_public(public)
+    envelope, k, slots = _early_slots(clear, public)
+    mode75, mode89 = modes
+    r75, _ = _early_alignment(public, 34, 33, mode75)
+    r89, align89 = _early_alignment(public, 32, 31, mode89)
+    if r75 == r89 == 0:
+        return (envelope.caps, envelope.w), (0, 0), (0,) * len(slots)
+    g75, g86, g89, g90, g93, g94 = (_mag(_fixed(public.product_drift(q))) for q in (33, 32, 31, 31, 30, 32))
+    e74 = _fixed(envelope.e74)[1]
+    # r75 is injected after alignment but before multiplication by SSA74.
+    input75 = tuple(_increment_gain((_positive_mul(s.x74, r75), _positive_mul(e74, r75)), g75) for s in slots)
+    point = []
+    cap_x = cap_y = 0
+    size = len(slots)
+    for j, slot in enumerate(slots):
+        routed = tuple(input75[(j + offset) % size] for offset in ROUTES)
+        h = tuple(map(sum, zip(*routed, strict=True)))
+        a84, a85, _, a87, a88, a89, _, a92, a93, b = slot.factor
+        e86 = _increment_gain(_increment_product(a84, a84, h, h), g86)
+        la, ra = _increment_gain(h, align89)
+        e89 = _increment_gain(_increment_product(a85, a88, (la + r89, ra), e86), g89)
+        e90 = _increment_gain(_increment_product(a87, a87, e86, e86), g90)
+        e93 = _increment_gain(_increment_product(a89, a92, e89, e90), g93)
+        dy = _increment_product(a93, a93, e93, e93)
+        a = slot.numerator_in
+        dx = _increment_gain(_increment_product(a, a, input75[j], input75[j]), g94)
+        _, remainder = _increment_product(slot.numerator, b, dx, dy)
+        # The local numerator and factor use the same r75 at this root:
+        # combine their signed coefficients before taking magnitude. Other
+        # routes and the independent SSA89 remainder have only sup caps.
+        linear = (_positive_mul(slot.shared75, r75)
+                  + _positive_mul(slot.shifted75, h[0] - input75[j][0])
+                  + _positive_mul(slot.direct89, r89))
+        point.append(_positive_mul(k, linear + remainder))
+        cap_x = max(cap_x, sum(dx))
+        cap_y = max(cap_y, sum(dy))
+    total = max(sum(point[(j + offset) % size] for offset in ROUTES) for j in range(size))
+    x, left, right = envelope.caps
+    caps = (x + F(cap_x, Q), left + F(_positive_mul(k, cap_x), Q), right + F(cap_y, Q))
+    return (caps, envelope.w), (max(point), total), tuple(point)
 
 
 def _q29_switch_l2(public, digits):
@@ -848,12 +1010,12 @@ def _product_split(left, right, u, v):
     return sup, norm
 
 
-def _add_weight_split(budget, sup, norm):
+def _add_weight_split(budget, sup, norm, early=(0, 0)):
     point, total = _window_bounds(budget)
     local = sup + base._routed_l2((0,)) * norm
-    point += _up(local.numerator * Q, local.denominator)
+    point += early[0] + _up(local.numerator * Q, local.denominator)
     routed = len(ROUTES) * sup + base._routed_l2(ROUTES) * norm
-    total += _up(routed.numerator * Q, routed.denominator)
+    total += early[1] + _up(routed.numerator * Q, routed.denominator)
     return point, min(len(ROUTES) * point, total)
 
 
@@ -893,19 +1055,30 @@ class SensitivityHead:
         return self.coupled + base._context(self.head, (v_radius, w_radius, self.inverse_radius))
 
 
-def _sensitivity_head(clear, head, budget, fixture_caps, modes, *, public, q29_switch):
+def _sensitivity_head(clear, head, budget, fixture_caps, modes, *, public, q29_switch, early=(0, 0), slots=None):
     base.prior.require(budget.public is _checked_public(public), "mixed window sensitivity profile")
     factor_caps, overlay_w = fixture_caps
     sup, norm = _weight_split(factor_caps, modes, public, q29_switch)
-    point, total = _add_weight_split(budget, overlay_w + sup, norm + reciprocal._switch_l2())
+    sup += overlay_w
+    norm += reciprocal._switch_l2()
+    point, total = _add_weight_split(budget, sup, norm, early)
     reciprocal._centered(max(*factor_caps, head.reciprocal[110 - 104].clear + F(total, Q),
                              head.caps[1] + F(point, Q)))
-    _, coupled = _suffix_radii_at(clear, head, point, total)
+    _, global_coupled = _suffix_radii_at(clear, head, point, total)
+    coupled = global_coupled
+    if slots is not None:
+        # Each folded fixture slot covers every physical replica and both
+        # conjugate orbits. Do not identify the errors on distinct routes.
+        sup_q = _fixed(F(sup))[1]
+        radii = tuple(fixture + local + sup_q for fixture, local in zip(budget.slots, slots, strict=True))
+        norm_point = _fixed(base._routed_l2((0,)) * norm)[1]
+        norm_total = min(len(ROUTES) * norm_point, _fixed(base._routed_l2(ROUTES) * norm)[1])
+        coupled = _suffix_slot_radius(clear, radii, norm_point, norm_total)
     point, total = F(point, Q), F(total, Q)
     v, w, _, raw, z, t, y = head.caps
     nodes = _inflate_reciprocal(head, total)
     caps = (v, w + point, nodes[-1].clear, raw + v * point, z + v * total,
-            t + 8 * abs(clear.suffix.c137) * v * total, y + coupled)
+            t + 8 * abs(clear.suffix.c137) * v * total, y + global_coupled)
     perturbed = replace(head, caps=caps, reciprocal=nodes)
     switches = reciprocal._window_switches(head)
     window_noise = reciprocal._switch_l2() * sum(base._routed_l2(s.offsets) for s in switches)
@@ -936,6 +1109,16 @@ def _sensitivity_inputs(replay, clear, budgets, public, *, drift, encoder, early
     caps = (_fixture_factor_caps(head, public, drift=drift, encoder=encoder, early_rounding=early_rounding)
             for head in clear)
     return tuple(zip(clear, replay.heads, budgets, caps, strict=True))
+
+
+def _early_alignment_rows(replay, clear, budgets, public, q29_switch, modes, *, slotwise=False):
+    heads = []
+    for generated, head, budget in zip(clear, replay.heads, budgets, strict=True):
+        caps, early, slots = _early_alignment_window(generated, public, modes)
+        heads.append(_sensitivity_head(generated, head, budget, caps, (500, 500, 500),
+                                       public=public, q29_switch=q29_switch, early=early,
+                                       slots=slots if slotwise else None))
+    return _sensitivity_rows(replay, heads, F(1, 10**5))
 
 
 def _sensitivity(replay, clear, budgets, *, public, q29_digits):
@@ -975,6 +1158,19 @@ def _sensitivity(replay, clear, budgets, *, public, q29_digits):
         worst = max(_sensitivity_rows(replay, heads, F(1, 10**5)))
         print(f"  {label}, C=500 all, V=1/100000, worst ceil in 1e-12: {base._ceil_units(worst)}; "
               f"{'within gate' if worst <= GATE else 'uncertified'}")
+    print("Directed early alignment caps at SSA75/89, later C=500 all, V=1/100000 "
+          "(zero = no remainder, C=0 retains c0):")
+    def alignment_rows(modes):
+        return _early_alignment_rows(replay, clear, budgets, public, q29_switch, modes)
+
+    adjacent = base.prior.floor_cap(lambda c: max(alignment_rows((c, 500))), 1, 500, target=GATE)
+    for modes in (("zero", "zero"), ("zero", 500), (0, 0), (adjacent, 500), (adjacent + 1, 500), (500, 500)):
+        rows = alignment_rows(modes)
+        print(f"  {modes}: {list(map(base._ceil_units, rows))} (ceil in 1e-12); "
+              f"{sum(row <= GATE for row in rows)}/6 within gate")
+    rows = _early_alignment_rows(replay, clear, budgets, public, q29_switch, (500, 500), slotwise=True)
+    print(f"  (500, 500), slotwise through SSA138: {list(map(base._ceil_units, rows))} "
+          f"(ceil in 1e-12); {sum(row <= GATE for row in rows)}/6 within gate")
 
 
 def _existing_generic_rows(replay, budgets):
