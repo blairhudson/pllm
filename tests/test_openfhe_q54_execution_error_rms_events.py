@@ -174,6 +174,16 @@ def test_mutated_points_graph_and_result_cannot_change_later_replay():
     assert later.sensitivities[0].event.target_scale == rms.energy.parameters.public_profile().scale(53)
 
 
+def test_zeroed_prefix_six_input_cannot_lower_bound_with_original_events():
+    shape = (1, 6)
+    before = rms.replay(shape)
+    original = tuple(site.event for site in before.sensitivities)
+    rms._graphs()[2].leaves[6][:] = 0
+    after = rms.replay(shape, events=original)
+    assert after.row_bound == before.row_bound
+    assert ceil(after.row_bound[0] * 10**12) == 18747733199036
+
+
 def test_drop_scales_do_not_borrow_profile_fractions(monkeypatch):
     profile = rms.energy.parameters.PublicProfile
     original = profile.scale
