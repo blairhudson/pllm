@@ -737,3 +737,47 @@ This single fresh-key discriminator shows a passing draw with lower
 orthogonal error and split padding than both prior draws. It does not
 identify the cause of the mode-6 miss, establish repeatability or certify
 the live `0.001` key-switch error bound.
+
+#### Early-value repeat stopped on active RMS miss
+
+One of up to three additional selector-7 draws was attempted, with fresh
+roles and keys, a new mode-0700 scratch directory, and the same frozen
+source, probe, Python environment and full inputs as the first draw.
+The run used the same command and `--timeout 2700`. The first repeat
+missed; draws 2 and 3 did not start. Selector 7 totals **one pass in two
+attempts** (repeat series: zero passes in one attempt). Report:
+`target/q54-early-value-repeat.xX0cKpj9/draw-1.json`.
+
+**Resource and custody: pass.** Command and both roles exited zero with
+exact result EOF, process-group retirement and supervisor acceptance.
+Preparation took 1.361 s; measured work and assessment took 1,368.077 s.
+Peak sampled aggregate RSS was 5,390,811,136 B and minimum availability
+was 12,306,382,848 B under the same policy. Pressure stayed normal,
+both swap counters were flat and there were no cleanup errors. Scratch
+was empty and source, probe and input pins matched after retirement.
+
+**Numeric: miss.** All 24,576 terminal slots were finite and checked.
+Only the prefix-5 active RMS row missed. Both padding gates and the
+all-slot MLP gate passed at every prefix.
+
+| Prefix | Active RMS relative L2 (limit `1e-7`) | RMS padding max (limit `1e-7`) | MLP padding max (limit `1e-7`) | All-slot MLP max error (limit `5e-5`) |
+| --- | --- | ---: | ---: | ---: |
+| 4 | 4.16634e-8, 4.04978e-8, 3.44329e-8, 3.78180e-8 | 3.85536e-8 | 2.33824e-8 | 2.60487e-7 |
+| 5 | **1.08452e-7** | 4.02060e-8 | 2.44176e-8 | 2.65529e-7 |
+| 6 | 9.02461e-8 | 3.77159e-8 | 1.91131e-8 | 2.59937e-7 |
+
+The six decode diagnostics kept selector 7's first-draw levels, scales
+and log-error estimates (RMS 16, MLP 17). At the missed row, signed
+parallel error versus ideal was `+1.50e-9` while orthogonal relative L2
+was `1.08441e-7` (`1.07924e-7` against rounded clear replay).
+
+Both selectors passed their first draw and missed their first repeat.
+Selector 6's repeat missed active RMS and RMS padding at prefixes 5 and
+6; selector 7's repeat missed only active RMS at prefix 5. Selector 7
+had lower padding maxima than both selector-6 draws in every phase. Its
+all-slot MLP error was between the two selector-6 draws in every phase,
+and both selectors passed every MLP gate on both draws. These generated
+results show that lower padding and unchanged decode diagnostics across
+the selector-7 draws did not ensure active RMS repeatability. They do
+not establish causality, trained qualification or the live `0.001`
+key-switch error bound.
