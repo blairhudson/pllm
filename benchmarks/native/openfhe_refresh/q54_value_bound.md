@@ -869,4 +869,41 @@ Run the new exact selector on the existing full-arm pins:
 
 Expected output is `PASS check_generated_q54_delayed_value_parser`
 followed by LF and EOF. Source-only checks and 340 focused Python tests
-passed; this fixture definition has not been compiled or run.
+passed before native validation.
+
+The single supervised link and single parser check at clean, detached
+`369bac7158ac89c2899c03771a9861ce41e368d4` both exited 0. Link command
+(`src` is the frozen `benchmarks/native/openfhe_refresh` directory and
+`inc="$install/include/openfhe"`):
+
+```sh
+/usr/bin/timeout -k 10 600 /usr/bin/xcrun clang++ -arch arm64 -O3 -DNDEBUG \
+  -std=c++17 -DPLLM_OPENFHE_Q54_REPLY_TEST \
+  -isystem "$inc" -isystem "$inc/core" -isystem "$inc/pke" -isystem "$inc/binfhe" \
+  "$src/q54_parser_test.cpp" "$src/eval_key_ingress.cpp" \
+  "$install/lib/libOPENFHEpke_static.a" "$install/lib/libOPENFHEbinfhe_static.a" \
+  "$install/lib/libOPENFHEcore_static.a" -o "$run/q54-parser"
+```
+
+The pinned unreduced-noise native64 OpenFHE 1.6.1 link emitted no
+warnings. The arm64 executable depended dynamically only on macOS
+libc++ and libSystem; its SHA-256 was
+`9110a701fd658e840b3f782446967ba6afcefff4e0aa10bbf720fd5c99079593`.
+The selector above emitted exactly the expected line, LF, then EOF.
+The existing full provider plan (107,584,483 B) and client fixture
+(196,608 B) retained mode `0400` and their pinned hashes. Source and
+executable pins matched after execution, scratch was empty, both
+process groups retired, and both supervisor monitors joined without
+cleanup errors.
+
+| Local supervised operation | Peak sampled aggregate RSS (B) | Minimum sampled availability (B) |
+| --- | ---: | ---: |
+| C++17 link | 523,124,736 | 14,430,093,312 |
+| Delayed-value parser | 758,972,416 | 14,183,661,568 |
+
+Both passed the unchanged 9,219,061,234 B launch floor, 1 GiB ongoing
+floor, 8 GiB sampled RSS cap and 3 GiB scratch disk floor with 100 ms
+sampling. Build scratch started with 21,458,771,968 B free. Pressure
+remained normal; observed swap-use and Mach swapout growth were both zero.
+The real zero-polynomial drop verifies metadata and basis. Encrypted
+rotation, accuracy and physical fit remain unverified.
