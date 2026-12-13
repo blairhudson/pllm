@@ -101,246 +101,42 @@ Conditional admission (bytes unless noted):
   phase. Resident prior KV, retained R20, unspooled prior replies, changed
   key cadence or other unpriced overlap require a stop and re-quote.
 
-## Build only, after independent review and exclusive slot assignment
+## Build the probe or linked fixtures
 
-Set `REVIEWED_SOURCE` to an absolute path to the clean detached checkout,
-and `REVIEWED_COMMIT` and `REVIEWED_TREE` to the reviewed commit and tree.
-Set `PYTHON_BIN` to the reviewed existing absolute `/.venv/bin/python` entry
-point, keeping the symlink so Python selects that venv. Freeze the checkout,
-venv, serial OpenFHE source/install and Xcode inputs through build, review,
-test and shutdown. Use a fresh exclusive native slot on the pinned Darwin
-arm64 host, with no concurrent builds or native runs. Run preflight and build
-in the same shell; proceed only after comparing every pin. Set `fixture=q54-parser`
-for the new generated parser check or `fixture=q54-custody` for a separately
-authorized repetition of the custody check.
+Build the runnable Q54 probe with the [standard serial build](README.md#build-the-serial-probe).
+The no-key C++ fixtures are separate executables. To build one on Darwin arm64,
+run this from the same checkout with `OPENFHE_INSTALL` pointing to the serial
+OpenFHE 1.6.1 install:
 
 ```sh
-set -e -o pipefail
+set -e
 umask 077
-case "$fixture" in q54-parser|q54-custody) ;; *) exit 1 ;; esac
-case "$REVIEWED_SOURCE" in /*) ;; *) exit 1 ;; esac
-cd "$REVIEWED_SOURCE"
-branch="$(git branch --show-current)"
-test -z "$branch"
-test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
-test "$(git rev-parse 'HEAD^{tree}')" = "$REVIEWED_TREE"
-dirty="$(git status --porcelain --untracked-files=all)"
-test -z "$dirty"
-src="$REVIEWED_SOURCE/benchmarks/native/openfhe_refresh"
-ignored="$(git ls-files --others --ignored --exclude-standard -- python examples benchmarks/native/openfhe_refresh)"
-test -z "$ignored"
-case "$PYTHON_BIN" in /*/.venv/bin/python) ;; *) exit 1 ;; esac
-test -x "$PYTHON_BIN"
-work=/Users/blairhudson/workspace/pllm/target/openfhe-v1.6.1
-install="$work/install"
+fixture=q54-parser # or q54-custody
+case "$fixture" in
+  q54-parser) fixture_source=q54_parser_test.cpp; define=PLLM_OPENFHE_Q54_REPLY_TEST ;;
+  q54-custody) fixture_source=q54_custody_test.cpp; define=PLLM_OPENFHE_Q54_CUSTODY_TEST ;;
+  *) exit 1 ;;
+esac
+src="$PWD/benchmarks/native/openfhe_refresh"
+install="${OPENFHE_INSTALL:?set OPENFHE_INSTALL to the serial install}"
 inc="$install/include/openfhe"
-xcode=/Applications/Xcode.app/Contents/Developer
-tools="$xcode/Toolchains/XcodeDefault.xctoolchain/usr/bin"
-resource="$tools/../lib/clang/21"
-sdk="$xcode/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk"
-test "$(uname -m)" = arm64
-test "$(git -C "$work/source" rev-parse HEAD)" = b59e1f291965f14fbee5172cd83a20f5b856204f
-test "$(git -C "$work/source" rev-parse 'HEAD^{tree}')" = d377bab0e2062ff8eba59967b2e7e17a1d3441c1
-test "$(git -C "$work/source/third-party/cereal" rev-parse HEAD)" = 984e3f194862b17916536b5fade40cba6e47a6fe
-(cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
-cadbf7192ee7ea71b2f8b11794691f899e3acafafab6fe9603208f65057c6d1b  eval_key_ingress.cpp
-459855ac140887de9160f1f2139bd638afd857f62cc31fbf9928d9d6cf44d1a0  eval_key_ingress.h
-2e2be154acd1b0f685f111e4287f9df2300e6fb630210d896643c9a598848036  pipe_admission.h
-0370d633f0e80e08e4ca7f473bc2a445a3a39628c76f0b21928c87ae4aa41fbe  q54_custody_test.cpp
-PINS
-)
-if test "$fixture" = q54-parser; then
-  (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
-c9360a00ba7b18371d496dffd2d3045d36679ee7b88edcbae5ac04ba3581d933  provider_probe.cpp
-2900c3cfa8c07d340b4a8f16f5ea23c3e9b402ee20f471ab7cdccd15a1fbd8b9  q54_parser_test.cpp
-PINS
-  )
-fi
-/usr/bin/shasum -a 256 "$install/lib/OpenFHE/OpenFHEConfig.cmake" \
-  "$install/lib/libOPENFHEpke_static.a" "$install/lib/libOPENFHEbinfhe_static.a" \
-  "$install/lib/libOPENFHEcore_static.a" "$tools/c++" "$tools/ld" \
-  "$tools/../lib/libLTO.dylib" /usr/bin/timeout
-test -z "$(find "$install/include" -type l -print)"
-(cd "$install" && LC_ALL=C find include -type f -print0 | LC_ALL=C sort -z | xargs -0 /usr/bin/shasum -a 256 | /usr/bin/shasum -a 256)
-for dir in "$sdk" "$resource" "$tools/../include"; do
-  (cd "$dir" && LC_ALL=C find . -type f -print0 | LC_ALL=C sort -z | xargs -0 /usr/bin/shasum -a 256 | /usr/bin/shasum -a 256)
-done
-```
-
-Compare the OpenFHE config and archives with the
-[serial pins](README.md#generated-42-bit-post-rmsnorm-and-mlp-control-native-run-pending).
-Check the remaining pins below, in the printed order. Stop at any mismatch.
-
-| Input | SHA-256 |
-| --- | --- |
-| Xcode `c++` | `fc5e3cbba6ad54059295cad716aacb05ace8235f5f7a6031f1d8c15d24bd6d66` |
-| Xcode `ld` | `7f7041b1bb30e5e6a815a55edf374065d5c82e1ab93f84d5b6ed5656ded24bcf` |
-| Xcode `libLTO.dylib` | `153d65d2954c9b4275f8973f9bf056a9ac47f2cbe84ef99d9913b72e3ec7ed1f` |
-| `/usr/bin/timeout` | `9369876b0b70afdb01ebbe54a83c787d9be1575bd6df806ea61febaf3f801c8d` |
-| 348 installed OpenFHE header files | `3b460a1c1c33344f42ed6dbdae1caddfa63cf37b3756307777c01b3315c0aeb3` |
-| MacOSX27.2.sdk regular files | `b079f1c00239e044a3ad2ce5aad003c39843783eaea7435afba35d0ae1dd072b` |
-| Clang 21 resource regular files | `97f2dbafc1e03369d591a11d01533ee9c52e77f197d8a815d9d54f9807acd774` |
-| Xcode toolchain `usr/include` regular files | `ceac8bcf49998cd3c0f4b575d4987bc72c5af4afe3b92da7afacc928b4255490` |
-
-Use the same `supervise_ckks_control` and `ExecutionResourceScope` launch,
-communicate and retire sequence as the [OpenFHE identity build](README.md#generated-42-bit-ckks-identity-floors).
-The unchanged policy requires 9,219,061,234 B launch availability, 1 GiB
-ongoing headroom, normal pressure, 8 GiB sampled aggregate RSS and zero growth
-in both Mach swapouts and swap used. Measure free space on the actual output
-and compiler temporary volume (the same private directory); reuse the
-existing CKKS 3 GiB scratch floor as build admission, and recheck after
-inspection. The parser build compiles `q54_parser_test.cpp` and
-`eval_key_ingress.cpp` together with `-DPLLM_OPENFHE_Q54_REPLY_TEST`.
-The custody build uses `q54_custody_test.cpp` and
-`-DPLLM_OPENFHE_Q54_CUSTODY_TEST` for both translation units. Ordinary
-builds set neither define. All other serial compiler options and linked
-objects are unchanged: 600-second timeout plus
-10-second kill grace, with a 610-second supervised stage budget and the
-existing bounded retirement. Stdout and stderr stay visible. This invocation
-compiles, links and inspects the output; it never launches the fixture.
-
-```sh
-mkdir -p "$REVIEWED_SOURCE/target"
-test ! -L "$REVIEWED_SOURCE/target"
-run="$(mktemp -d "$REVIEWED_SOURCE/target/$fixture.XXXXXXXX")"
-mkdir -m 700 "$run/scratch"
+mkdir -p target
+run="$(mktemp -d "$PWD/target/$fixture.XXXXXXXX")"
+mkdir "$run/scratch"
 bin="$run/$fixture"
-/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run" \
-  PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 \
-  VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
-  "$PYTHON_BIN" -Bs - "$PYTHON_BIN" "$run" "$bin" "$src" "$inc" \
-  "$install" "$xcode" "$tools" "$sdk" "$resource" "$fixture" <<'PY'
-import json
-from pathlib import Path
-import shutil
-import subprocess
-import sys
-
-import numpy
-import psutil
-from psutil import _psutil_osx
-from examples.benchmarks import openfhe_ckks_continuation as ckks, openfhe_refresh_roles
-from pllm.runtime import benchmark_resources, host_swap
-
-python, run, binary, src, inc, install, xcode, tools, sdk, resource, fixture = sys.argv[1:]
-source, defines = {
-    "q54-custody": ("q54_custody_test.cpp", ["-DPLLM_OPENFHE_Q54_CUSTODY_TEST"]),
-    "q54-parser": ("q54_parser_test.cpp", ["-DPLLM_OPENFHE_Q54_REPLY_TEST"]),
-}[fixture]
-checkout = Path.cwd()
-venv = Path(python).parents[1]
-assert sys.executable == python and Path(sys.prefix).resolve() == venv.resolve()
-for module, root in (
-    (ckks, checkout / "examples/benchmarks"),
-    (openfhe_refresh_roles, checkout / "examples/benchmarks"),
-    (benchmark_resources, checkout / "python/pllm/runtime"),
-    (host_swap, checkout / "python/pllm/runtime"),
-    (numpy, venv), (psutil, venv), (_psutil_osx, venv),
-):
-    assert Path(module.__file__).resolve().is_relative_to(root.resolve()), module.__name__
-
-quote = {
-    "launch_available_bytes": ckks.CONTINUATION_LAUNCH_FLOOR,
-    "host_reserve_bytes": ckks.REFRESH_HOST_RESERVE,
-    "minimum_scratch_disk_bytes": ckks.TRAINED_LIVE_SCRATCH_FLOOR,
-}
-link_map = f"{run}/link.map"
-
-def build(resources):
-    def stage(seconds, argv):
-        deadline = resources.operation_deadline(seconds)
-        child = resources.launch(subprocess.Popen, argv, stdin=subprocess.DEVNULL,
-                                 isolated_group=True)
-        resources.communicate(child, timeout=resources.remaining(deadline))
-        resources.remaining(deadline)
-        resources.retire()
-        resources.remaining(deadline)
-
-    def disk_free():
-        free = shutil.disk_usage(run).free
-        if free < quote["minimum_scratch_disk_bytes"]:
-            raise RuntimeError(f"Q54 build scratch disk below floor: {free} B free")
-        return free
-
-    before = disk_free()
-    resources.observe(launch=True)
-    preflight = resources.diagnostics()
-    print(json.dumps({"q54_build_preflight": {
-        "disk_free_bytes": before,
-        "host": preflight["last_observation"],
-        "sampled_peak_aggregate_rss_bytes": preflight["sampled_peak_aggregate_rss_bytes"],
-    }}), file=sys.stderr, flush=True)
-    stage(610, [
-        "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
-        f"TMPDIR={run}", f"DEVELOPER_DIR={xcode}",
-        "/usr/bin/timeout", "-k", "10", "600", f"{tools}/c++",
-        "-arch", "arm64", "-isysroot", sdk, "-resource-dir", resource,
-        f"-fuse-ld={tools}/ld", "-mmacosx-version-min=27.2",
-        "-O3", "-DNDEBUG", "-std=gnu++17", *defines,
-        "-isystem", inc, "-isystem", f"{inc}/core", "-isystem", f"{inc}/pke",
-        "-isystem", f"{inc}/binfhe", f"{src}/{source}",
-        f"{src}/eval_key_ingress.cpp", f"{install}/lib/libOPENFHEpke_static.a",
-        f"{install}/lib/libOPENFHEbinfhe_static.a", f"{install}/lib/libOPENFHEcore_static.a",
-        f"-Wl,-map,{link_map}", "-o", binary,
-    ])
-    stage(10, ["/usr/bin/file", binary])
-    stage(10, ["/usr/bin/otool", "-L", binary])
-    stage(10, ["/usr/bin/sed", "-n", "/^# Object files:/,/^# Sections:/p", link_map])
-    stage(10, ["/usr/bin/shasum", "-a", "256", binary])
-    return {"binary_pending_review": binary, "disk_free_bytes_before": before,
-            "disk_free_bytes_after": disk_free()}
-
-print(ckks.supervise_ckks_control(build, quote, stage_report=ckks._encode_report), end="")
-PY
+timeout -k 10 600 xcrun clang++ -arch arm64 -O3 -DNDEBUG -std=c++17 \
+  "-D$define" -isystem "$inc" -isystem "$inc/core" -isystem "$inc/pke" \
+  -isystem "$inc/binfhe" "$src/$fixture_source" "$src/eval_key_ingress.cpp" \
+  "$install/lib/libOPENFHEpke_static.a" "$install/lib/libOPENFHEbinfhe_static.a" \
+  "$install/lib/libOPENFHEcore_static.a" -o "$bin"
 ```
 
-Require exit 0 and the terminal resource report. Use the isolated group option
-only for these trusted tools, whose descendants stay in the original group.
-The direct `env` → `timeout` command is the session leader; the supervisor is
-the sole reaper. A timeout or nonzero status permits group cancellation only
-while that leader is still waitable, before any reap attempt. Success and
-failure both require an acknowledged reap and `killpg(pgid, 0)` returning
-`ESRCH`, including for children reparented between RSS samples. No group signal
-is sent after a possible reap. The check does not cover tools that detach or
-change process groups.
-
-Keep the monitor active through the bounded cleanup and late inspections.
-Only acknowledged retirement, fresh observations, monitor join and custody
-handoff release the terminal report. An error or missing report leaves the
-artifact unaccepted; keep the slot and frozen inputs until custody is resolved.
-Do not retry or infer retirement from the timeout wrapper's exit.
-
-On failure after an isolated launch attempt, the supervisor makes one
-best-effort stderr write (`pllm.ckks_failure_custody.v1`, followed by a JSON
-object; at most 4 KiB). `state` reflects recorded `RELEASED` or `QUARANTINED`;
-interrupted cleanup or unavailable projection yields `UNKNOWN`.
-`cleanup_returned` distinguishes a return from an interruption. The evidence
-contains fixed started/ack/error bits for retire, monitor stop/join and release
-preparation, history flags, and the recorded controller PID. Monitor retirement
-requires both physical join and recorded exit; a join-call acknowledgement alone
-is insufficient.
-
-Launches are latest first, capped at five with explicit overflow and unknown
-flags. Check attribution by PGID and matching `(pid, birth time)`, acknowledged
-wait with recorded exit status, and acknowledged group absence (`ESRCH`).
-`group_kill.ack` records only a return, which can include a no-op; it is not
-proof of signal delivery. The line contains no command arguments, paths,
-payloads or exception text. It cannot release custody or publish a report.
-Missing evidence (including a failed write), overflow, or an unresolved
-retirement check requires independent disposition before reuse.
-
-The failed `PrATnMiW` snapshot and logs remain frozen and the slot remains
-held. The recorded `WNOWAIT` exit 1 has no surviving attributable PID/PGID
-and does not prove reap, `ESRCH` or monitor retirement. Require contemporaneous
-retirement evidence or explicit owner-authorized independent recovery and
-disposition; a future run, diagnostic or process scan cannot certify that
-past launch.
-
-Review the resulting Mach-O arm64 type, link map (OpenFHE objects only from
-the three exact static archives) and `otool -L` output (only `/usr/lib/` or
-`/System/Library/` dylibs; no OpenFHE or OpenMP). Bind the fresh executable
-digest during that review. A failed status, unresolved process or wrong
-identity blocks the test.
+Both translation units use the fixture's define. A normal probe build uses
+neither. Before linked fixture execution, record the commit, inspect the
+executable with `file` and `otool -L` (arm64 and only system dylibs), and
+bind its digest as `REVIEWED_BINARY_SHA256`. Use the checkout and its commit
+and tree for the run's `REVIEWED_SOURCE`, `REVIEWED_COMMIT`, and `REVIEWED_TREE`.
+Set `PYTHON_BIN` to the existing absolute venv interpreter path.
 
 ## Test separately after fresh executable binding and exclusive authorization
 
@@ -818,38 +614,18 @@ it writes exactly 24,576 finite little-endian binary64 values through one
 even complete stdout remains private until the parent accepts both exact
 zero exits, clean EOF, and supervisor handoff.
 
-For a **future separately authorized build-only stage**, use the same frozen
-Darwin arm64 source/toolchain/serial installation preflight above, with
-fresh private `run` storage. Check the ordinary bin inputs in addition to
-the fixture source pins. Run the ordinary adapter and Rust link commands in
-order, with exclusive supervision and no fixture defines:
+For the optional Rust role-shape check, build the test executable using the
+adapter and variables from the [standard serial build](README.md#build-the-serial-probe):
 
 ```sh
-(cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
-6a3dcc84a8d543275e8c7b866feb0ee3859cc24049f23f74cf33c29b5702e3eb  src/main.rs
-460f0fdf85c91082798dc2a0051c89fdbf7f689a3e2fb387d0f0e1cd10449542  build.rs
-b6ce16cb94b50a7e4a8e0529375d86e5703e2aeb63a4cc0f11827da65a4de8f2  CMakeLists.txt
-b5bc846fa0b041c91359191117df5417085a81d7186ec8cd1a0361ef34f91617  Cargo.toml
-6c7bd6e692ee41823807a59739a3bc21bd84c9cdd6b465347cafa22844ba221a  Cargo.lock
-PINS
-)
-unset PLLM_OPENFHE_OPENMP_LIBRARY CXXFLAGS RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
-uv tool run --offline --from cmake==3.31.10 cmake -S "$src" -B "$run/ingress" \
-  -DCMAKE_BUILD_TYPE=Release -DOpenFHE_DIR="$install/lib/OpenFHE" \
-  -DCMAKE_CXX_COMPILER="$tools/c++" -DCMAKE_OSX_SYSROOT="$sdk"
-uv tool run --offline --from cmake==3.31.10 cmake --build "$run/ingress" --parallel 1
-PLLM_OPENFHE_PROBE_LIBDIR="$run/ingress" PLLM_OPENFHE_LIBDIR="$install/lib" \
-  CARGO_TARGET_DIR="$run/cargo" cargo +1.85.1 build --offline --locked --release -j1 \
-  --manifest-path "$src/Cargo.toml"
-PLLM_OPENFHE_PROBE_LIBDIR="$run/ingress" PLLM_OPENFHE_LIBDIR="$install/lib" \
-  CARGO_TARGET_DIR="$run/cargo" cargo +1.85.1 test --offline --locked --release -j1 \
-  --manifest-path "$src/Cargo.toml" --bin pllm-openfhe-refresh-probe --no-run
+PLLM_OPENFHE_PROBE_LIBDIR="$run/adapter" PLLM_OPENFHE_LIBDIR="$install/lib" \
+  CARGO_TARGET_DIR="$run/cargo" rustup run 1.85.1 cargo test --offline --locked \
+  --release -j 1 --manifest-path "$src/Cargo.toml" --bin pllm-openfhe-refresh-probe --no-run
 ```
 
-Review the adapter, normal bin, Rust test artifact and fixture binary pins
-before any launch. Separately authorize the Rust test artifact with
+Bind the Rust test artifact before running it with
 `--exact generated_q54_role_tests::only_exact_role_shapes_are_accepted`
-and the existing supervised `fixture=q54-parser` selectors
+and use the supervised `fixture=q54-parser` selectors
 `check_q54_generated_parser` and `check_generated_q54_reply_retirement`.
 The reply selector adds descriptor mode/type and pair-alias refusals,
 borrowed descriptor retention, EPIPE flush refusal, and exact LE output
@@ -897,9 +673,8 @@ in addition to the existing plan charge: conservative disk becomes
 3,159,235,626 B within the unchanged 3 GiB free-space floor on the scratch
 device. These are estimates, not observed allocator residency or RSS.
 
-For a future build grant, use the frozen `fixture=q54-parser` build-only
-packet and the CMake / locked Cargo build-only packet above; review their
-artifacts separately. Under a separate no-key grant run
+Build the probe with the standard serial recipe and build a `q54-parser`
+fixture for the no-key controls. Bind each executable for its run. Run
 `check_q54_generated_parser` with both pinned inputs and
 `check_generated_q54_reply_retirement` with no inputs, using the existing
 isolated selector packet and exact PASS/LF/EOF checks. Run the exact Rust
@@ -999,11 +774,10 @@ causal attribution, trained coverage, or production readiness.
 
 #### Review and reproduce
 
-Use a reviewed checkout, the ordinary serial OpenFHE v1.6.1 adapter and
-standalone Cargo build in [README.md](README.md), ending at `cargo build`.
-Use fresh ignored adapter/Cargo output directories and run only the fresh
-selector below. The commands describe a future reviewed native run; this
-change was validated with checkpoint-free CPU/mock tests and C++ syntax.
+Use a reviewed checkout and the [standard serial build](README.md#build-the-serial-probe).
+Use the resulting probe for the fresh-tail selector below. The build and
+encrypted run are separate; bind the exact probe executable and run with
+the resource policy below.
 
 ```sh
 run="$(mktemp -d "$PWD/target/q54-fresh-tail.XXXXXXXX")"
