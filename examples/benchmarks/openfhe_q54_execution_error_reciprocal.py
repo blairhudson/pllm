@@ -470,9 +470,11 @@ _REMAINDER_OPERATIONS = ("plaintext product", "post-relinearization", "alignment
 _LATE_SITE_SCHEDULE = (101, 102, 103)
 _EARLY_ALIGNMENTS = ((73, 75, 34, 33), (85, 89, 32, 31))
 _FIVE_SITE_SCHEDULE = tuple(consumer for _, consumer, _, _ in _EARLY_ALIGNMENTS) + _LATE_SITE_SCHEDULE
+_SIX_SITE_SCHEDULE = (73,) + _FIVE_SITE_SCHEDULE
+_SSA73_PRODUCT = "SSA73 plaintext product"
 
 
-def _early_alignment_sites(head, profile, program):
+def _early_sites(head, profile, program, schedule):
     base.prior.require(sha256(program).hexdigest() == head.phase.program, "wrong early alignment program owner")
     records = U._audit_packed_wire(program, "early alignment remainder")
     events = {event.event: event for event in _allocation_events(program, True)}
@@ -488,6 +490,12 @@ def _early_alignment_sites(head, profile, program):
         # This digest identifies the generated source record within the
         # checked phase program, not a commitment to native limb words.
         cut = base.InputCut(head.phase, head.index, source, towers, sha256(source_record).hexdigest())
+        if source in schedule:
+            raw = events[source].allocated
+            base.prior.require(raw == towers + 1 and profile.public.q[towers][0] == 4398096580609,
+                               "wrong pinned SSA73 product basis")
+            yield _RemainderSite(cut, profile, level=parameters.TOP - raw, consumer=source, limb=towers,
+                                 degree=2, operation=_SSA73_PRODUCT, output_towers=towers)
         yield _RemainderSite(cut, profile, level=parameters.TOP - towers, consumer=consumer, limb=target,
                              operation=f"SSA{consumer} alignment", output_towers=target,
                              alignment_scalar=profile.public.scalar(towers, target))
@@ -504,6 +512,29 @@ def _early_coefficients(site, ordinal, concentrated):
         return [word * inverse % q for word in _centered_wave(q, size)]
     rng = Random(54 + 6 * site.consumer + ordinal)
     return [rng.randrange(q) for _ in range(size)]
+
+
+def _drop_coefficients(backing, divisor, retained):
+    return ([word % divisor for word in backing],
+            [(word + divisor // 2) // divisor % retained for word in backing])
+
+
+def _early_block_coefficients(sites, ordinal, concentrated):
+    if not sites or sites[0].consumer != 73:
+        return tuple(_early_coefficients(site, ordinal, concentrated) for site in sites)
+    product, alignment, other = sites
+    # Keep the existing pre-h SSA75 fixture Y. A separate centered q35
+    # remainder defines its synthetic backing X before the SSA73 drop.
+    y = _early_coefficients(alignment, ordinal, concentrated)
+    q35 = product.modulus
+    if ordinal == 0 and concentrated == product.operation:
+        remainder = _centered_wave(q35, product.profile.size)
+    else:
+        rng = Random(54 + 6 * product.consumer + ordinal)
+        remainder = [rng.randrange(q35) - q35 // 2 for _ in y]
+    backing = [q35 * retained + r for retained, r in zip(y, remainder, strict=True)]
+    dropped, retained = _drop_coefficients(backing, q35, alignment.modulus)
+    return dropped, retained, _early_coefficients(other, ordinal, concentrated)
 
 
 def _three_sites(left, right, profile):
@@ -558,7 +589,8 @@ def _three_coefficients(sites, ordinal, concentrated):
                  for word, r in zip(x, wave, strict=True)]
     # The retained opening is from the same generated backing X, rounded
     # after dropping q31; no fresh q29 draw for the alignment opening.
-    return ([word % q31 for word in x], y, [(word + q31 // 2) // q31 % q29 for word in x])
+    dropped, retained = _drop_coefficients(x, q31, q29)
+    return dropped, y, retained
 
 
 @dataclass(frozen=True)
@@ -600,7 +632,7 @@ class SyntheticRemainderCheck:
                            "invalid generated q29 ring size")
         base.prior.require(not three_site or pinned, "three-site sequence requires pinned public parameters")
         base.prior.require(site_schedule is None or (pinned and not three_site
-                           and site_schedule in (_LATE_SITE_SCHEDULE, _FIVE_SITE_SCHEDULE)),
+                           and site_schedule in (_LATE_SITE_SCHEDULE, _FIVE_SITE_SCHEDULE, _SIX_SITE_SCHEDULE)),
                            "invalid pinned remainder site schedule")
         self._schedule = _LATE_SITE_SCHEDULE if three_site else site_schedule
         profile = _pinned_remainder_profile(size) if pinned else _remainder_profile(size)
@@ -615,8 +647,8 @@ class SyntheticRemainderCheck:
             sites = []
             for head in self._replay.heads:
                 late = _three_sites(*head.input_cuts[1:], profile)
-                early = (tuple(_early_alignment_sites(head, profile, programs[head.phase]))
-                         if self._schedule == _FIVE_SITE_SCHEDULE else ())
+                early = (tuple(_early_sites(head, profile, programs[head.phase], self._schedule))
+                         if self._schedule != _LATE_SITE_SCHEDULE else ())
                 block = early + late
                 base.prior.require(tuple(site.consumer for site in block) == self._schedule and
                                    late[0].modulus == 4398120173569, "wrong pinned remainder site order or q31")
@@ -665,7 +697,7 @@ class SyntheticRemainderCheck:
         for ordinal, start in enumerate(range(0, len(self._sites), width)):
             sites = self._sites[start:start + width]
             early, late = sites[:-3], sites[-3:]
-            coefficients = (*(_early_coefficients(site, ordinal, self._concentrated) for site in early),
+            coefficients = (*_early_block_coefficients(early, ordinal, self._concentrated),
                             *_three_coefficients(late, ordinal, self._concentrated))
             for index, (site, values) in enumerate(zip(sites, coefficients, strict=True), start):
                 words = _odd_ntt(values, site.modulus, site.transform_root)
@@ -802,12 +834,14 @@ def main():
         print("Synthetic only: aggregate q29 root upper / worst exact-cut conditional row (ceil in 1e-12):",
               base._ceil_units(synth_cap), base._ceil_units(max(synth_rows)))
     start = perf_counter()
-    pinned = SyntheticRemainderCheck(sample, 500, pinned=True, site_schedule=_FIVE_SITE_SCHEDULE)
+    pinned = SyntheticRemainderCheck(sample, 500, pinned=True, site_schedule=_SIX_SITE_SCHEDULE)
     for cut in pinned.samples():
         pinned.observe(cut)
     local_bounds = pinned.finish()
-    print(f"Pinned five-site dense fixtures: {len(local_bounds)} local fits; {perf_counter() - start:.2f}s.")
-    print("Early words are independent generated fixtures; only the late retained owner is linked by construction. "
+    print(f"Pinned six-site dense fixtures: {len(local_bounds)} local fits; {perf_counter() - start:.2f}s.")
+    print("SSA73 contributes one local drop charge before SSA75, with product drift separate; "
+          "c73 encoding is outside this checker.")
+    print("SSA73/75 and SSA101/103 share retained coefficients by fixture construction. "
           "These checks do not establish window parity, a row bound, or live residue linkage.")
     for operation in dict.fromkeys(item.operation for item in local_bounds):
         bounds = [item for item in local_bounds if item.operation == operation]

@@ -179,26 +179,42 @@ def test_inverse_odd_ntt_matches_literal_evaluation_order():
     assert bound._odd_ntt(polynomial, prime, root) == words
 
 
-@pytest.mark.parametrize("early", (False, True))
-def test_full_degree_dense_linkage_and_local_budget(replay, monkeypatch, early):
+@pytest.mark.parametrize("schedule", (
+    (101, 102, 103),
+    (75, 89, 101, 102, 103),
+    (73, 75, 89, 101, 102, 103),
+))
+def test_full_degree_dense_linkage_and_local_budget(replay, monkeypatch, schedule):
     size = bound.base.N
-    schedule = (75, 89, 101, 102, 103) if early else (101, 102, 103)
     check = bound.SyntheticRemainderCheck(replay, 500, pinned=True, site_schedule=schedule)
     reference = bound._centered_remainder_bounds
     q31, q29, h = 4398120173569, 4398128037889, 4398126361939
+    q35 = 4398096580609
     early_params = {75: (4398136688641, 4398131410841), 89: (4398129872897, 4398128946798)}
     checked = []
     linked = ()
+    retained73 = []
 
     def inspect(limb, q, multiplier, extent):
-        nonlocal linked
+        nonlocal linked, retained73
         ordinal, index = divmod(len(checked), len(schedule))
         consumer = schedule[index]
         assert extent == size
-        if consumer in early_params:
+        if consumer == 73:
+            assert (q, multiplier) == (q35, 1)
+            q34 = early_params[75][0]
+            rng_y = Random(54 + 6 * 75 + ordinal)
+            rng_r = Random(54 + 6 * 73 + ordinal)
+            x = [q35 * rng_y.randrange(q34) + rng_r.randrange(q35) - q35 // 2 for _ in range(size)]
+            assert limb == [word % q35 for word in x]
+            centered = [word - q35 if word > q35 // 2 else word for word in limb]
+            retained73 = [(word - r) // q35 % q34 for word, r in zip(x, centered, strict=True)]
+        elif consumer in early_params:
             assert (q, multiplier) == early_params[consumer]
             rng = Random(54 + 6 * consumer + ordinal)
             assert limb == [rng.randrange(q) for _ in range(size)]
+            if consumer == 75 and 73 in schedule:
+                assert limb == retained73
         elif consumer == 101:
             rng = Random(54 + ordinal)
             x = [rng.randrange(q31 * q29) for _ in range(size)]
@@ -222,7 +238,10 @@ def test_full_degree_dense_linkage_and_local_budget(replay, monkeypatch, early):
         owners.append(sample.owner)
         assert sample.site.component == 1
         consumer = schedule[index % len(schedule)]
-        if consumer in early_params:
+        if consumer == 73:
+            assert (sample.site.cut.ssa, sample.site.cut.towers, sample.site.limb, sample.site.degree,
+                    sample.site.level, sample.site.consumer) == (73, 34, 34, 2, 19, 73)
+        elif consumer in early_params:
             source, towers, target = (73, 34, 33) if consumer == 75 else (85, 32, 31)
             assert (sample.site.cut.ssa, sample.site.cut.towers, sample.site.limb, sample.site.degree,
                     sample.site.level, sample.site.consumer) == (source, towers, target, 1, 54 - towers, consumer)
@@ -230,16 +249,21 @@ def test_full_degree_dense_linkage_and_local_budget(replay, monkeypatch, early):
     results = check.finish()
     assert len(results) == len(checked) == 6 * len(schedule)
     assert tuple(result.root_upper for result in results) == tuple(checked)
-    assert len({*owners}) == 6 * (len(schedule) - 1)
+    assert len({*owners}) == 6 * (len(schedule) - 1 - (73 in schedule))
     assert all(owners[i - 2] is owners[i] and owners[i - 1] is not owners[i]
                for i in range(len(schedule) - 1, len(results), len(schedule)))
+    if 73 in schedule:
+        assert all(owners[i] is owners[i + 1] and owners[i] is not owners[i + 2]
+                   for i in range(0, len(results), len(schedule)))
     assert tuple(ceil(item.root_upper * 100_000) for item in results[len(schedule) - 3:len(schedule)]) == (
         34749721, 36642435, 36716512)
     public = parameters.public_profile()
     for index, result in enumerate(results):
         ordinal, site = divmod(index, len(schedule))
         consumer = schedule[site]
-        if consumer in early_params:
+        if consumer == 73:
+            operation, output, drift = "SSA73 plaintext product", 34, public.product_drift(35)
+        elif consumer in early_params:
             source, output = (34, 33) if consumer == 75 else (32, 31)
             drift = public.alignment_drift(source, output, early_params[consumer][1])
             operation = f"SSA{consumer} alignment"
@@ -297,9 +321,11 @@ def test_three_site_binds_order_owner_and_metadata(replay, defect):
         check.observe(second)
 
 
-@pytest.mark.parametrize("operation", (*bound._REMAINDER_OPERATIONS, "SSA75 alignment", "SSA89 alignment"))
+@pytest.mark.parametrize("operation", (
+    *bound._REMAINDER_OPERATIONS, "SSA73 plaintext product", "SSA75 alignment", "SSA89 alignment",
+))
 def test_ordered_concentrated_remainder_refuses_each_site(replay, operation, monkeypatch):
-    schedule = (101, 102, 103) if operation in bound._REMAINDER_OPERATIONS else (75, 89, 101, 102, 103)
+    schedule = (101, 102, 103) if operation in bound._REMAINDER_OPERATIONS else (73, 75, 89, 101, 102, 103)
     check = bound.SyntheticRemainderCheck(replay, 500, pinned=True, site_schedule=schedule,
                                           concentrated=operation)
     reference = bound._centered_remainder_bounds
@@ -397,11 +423,46 @@ def test_early_sites_bind_generated_owner_and_burn_on_failure(replay, consumer, 
         check.samples()
 
 
-@pytest.mark.parametrize("operation", ("SSA75 alignment", "SSA89 alignment"))
+@pytest.mark.parametrize("defect", ("reversed", "replay", "foreign product words", "foreign retained words",
+                                    "product as retained", "wrong epoch"))
+def test_ssa73_retained_link_substitutions_burn_sequence(replay, defect):
+    def issued():
+        check = bound.SyntheticRemainderCheck(replay, 500, size=32, pinned=True,
+                                              site_schedule=(73, 75, 89, 101, 102, 103))
+        return check, tuple(check.samples())
+
+    check, samples = issued()
+    product, retained = samples[:2]
+    assert product.owner is retained.owner and product.epoch is retained.epoch
+    if defect == "reversed":
+        bad = retained
+    elif defect == "foreign product words":
+        bad = replace(product, words=samples[6].words)
+    else:
+        check.observe(product)
+        if defect == "replay":
+            bad = product
+        elif defect == "foreign retained words":
+            bad = replace(retained, words=samples[7].words)
+        elif defect == "product as retained":
+            q34 = retained.site.modulus
+            bad = replace(retained, words=tuple(word % q34 for word in product.words))
+        else:
+            _, foreign = issued()
+            bad = replace(retained, epoch=foreign[1].epoch)
+    with pytest.raises(ValueError, match="metadata differs|evaluation words differ"):
+        check.observe(bad)
+    with pytest.raises(ValueError, match="spent"):
+        check.observe(retained)
+    with pytest.raises(ValueError, match="spent"):
+        check.finish()
+
+
+@pytest.mark.parametrize("operation", ("SSA73 plaintext product", "SSA75 alignment", "SSA89 alignment"))
 def test_early_concentration_changes_only_the_target_fixture(replay, operation):
     def words(concentrated):
         check = bound.SyntheticRemainderCheck(replay, 500, size=32, pinned=True,
-                                              site_schedule=(75, 89, 101, 102, 103),
+                                              site_schedule=(73, 75, 89, 101, 102, 103),
                                               concentrated=concentrated)
         return {sample.site.operation: sample.words for sample in check.samples() if sample.site.cut.head == 0
                 and sample.site.cut.phase.prefix == 4}
