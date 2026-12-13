@@ -1,6 +1,7 @@
 """Exact toy HYBRID arithmetic in Z[X]/(X^4+1); no encryption."""
 
 from dataclasses import dataclass
+from hashlib import sha256
 from itertools import product
 from math import prod
 from random import Random
@@ -122,31 +123,43 @@ def generated_case(seed, operation, index=5):
 
 
 def _signed_permute(poly, index):
-    out = [0] * 4
+    size = len(poly)
+    out = [0] * size
     for j, coeff in enumerate(poly):
-        k = j * index % 8
-        out[k % 4] = coeff if k < 4 else -coeff
+        k = j * index % (2 * size)
+        out[k % size] = coeff if k < size else -coeff
     return tuple(out)
 
 
-_BIT_REVERSED_ODD = (1, 5, 3, 7)
+def _bit_reversed_odd(size):
+    order = (1,)
+    while len(order) < size:
+        order = tuple(2 * odd - 1 for odd in order) + tuple(2 * odd + 1 for odd in order)
+    return order
+
+
+def _root(size, modulus):
+    return next(x for x in range(2, modulus) if pow(x, size, modulus) == modulus - 1)
 
 
 def _eval(poly, modulus):
-    root = next(x for x in range(2, modulus) if pow(x, 4, modulus) == modulus - 1)
+    root = _root(len(poly), modulus)
     return tuple(sum(c * pow(root, j * odd, modulus) for j, c in enumerate(poly)) % modulus
-                 for odd in _BIT_REVERSED_ODD)
+                 for odd in _bit_reversed_odd(len(poly)))
 
 
 def _coeff(words, modulus):
-    root = next(x for x in range(2, modulus) if pow(x, 4, modulus) == modulus - 1)
-    return tuple(pow(4, -1, modulus) *
-                 sum(c * pow(root, -j * odd, modulus) for c, odd in zip(words, _BIT_REVERSED_ODD, strict=True))
-                 % modulus for j in range(4))
+    size = len(words)
+    root = _root(size, modulus)
+    order = _bit_reversed_odd(size)
+    return tuple(pow(size, -1, modulus) *
+                 sum(c * pow(root, -j * odd, modulus) for c, odd in zip(words, order, strict=True))
+                 % modulus for j in range(size))
 
 
 def _eval_permute(words, index):
-    return tuple(words[_BIT_REVERSED_ODD.index(index * odd % 8)] for odd in _BIT_REVERSED_ODD)
+    order = _bit_reversed_odd(len(words))
+    return tuple(words[order.index(index * odd % (2 * len(words)))] for odd in order)
 
 
 def _mod(poly, modulus):
@@ -192,20 +205,27 @@ def unsplit(case):
     return extended, down_pair if rotating else _merge_product(case, down_pair)
 
 
+def _validate_words(case):
+    expected_inputs = 3 if case.site.operation == "product" else 2
+
+    def canonical(poly, modulus):
+        return len(poly) == 4 and all(type(word) is int and 0 <= word < modulus for word in poly)
+
+    if (len(case.inputs) != expected_inputs or any(not canonical(poly, prod(ACTIVE_Q)) for poly in case.inputs)
+            or len(case.keys) != len(DIGITS) or any(len(key) != 2 for key in case.keys)
+            or any(len(component) != len(FULL_KEY) for key in case.keys for component in key)
+            or any(not canonical(tower, q) for key in case.keys for component in key
+                   for tower, q in zip(component, FULL_KEY, strict=True))):
+        raise ValueError("wrong input or full key RNS shape/word")
+
+
 class SplitSwitch:
     """Toy ownership: digits -> completed extended (B,A) -> Q result."""
 
     def __init__(self, case, expected_site):
         if case.site != expected_site:
             raise ValueError("switch basis, metadata, index or epoch differs")
-        expected_inputs = 3 if case.site.operation == "product" else 2
-        if (len(case.inputs) != expected_inputs or any(len(poly) != 4 for poly in case.inputs)
-                or len(case.keys) != len(DIGITS) or any(len(key) != 2 for key in case.keys)
-                or any(len(component) != len(FULL_KEY) for key in case.keys for component in key)
-                or any(len(tower) != 4 or any(not 0 <= word < q for word in tower)
-                       for key in case.keys for component in key
-                       for tower, q in zip(component, FULL_KEY, strict=True))):
-            raise ValueError("wrong input or full key RNS shape/word")
+        _validate_words(case)
         self._case = case
         self._rotating = case.site.operation == "rotation"
         self._digits = tuple(
@@ -217,6 +237,9 @@ class SplitSwitch:
     def stage_pair(self):
         if self._digits is None or self._extended is not None:
             raise ValueError("extended pair already staged or switch spent")
+        # Claim on entry. Failure drops the local digits and leaves the
+        # switch spent; only a complete (B,A) pair moves to retirement.
+        digits, self._digits = self._digits, None
         case = self._case
         pair = []
         for component in range(2):
@@ -224,7 +247,7 @@ class SplitSwitch:
             for active_column, (key_column, q) in enumerate(zip(case.site.key_columns, case.site.basis, strict=True)):
                 # Key P starts after full Q; digit P starts after active Q.
                 terms = []
-                for digit, key in zip(self._digits, case.keys, strict=True):
+                for digit, key in zip(digits, case.keys, strict=True):
                     key_words = _eval(key[component][key_column], q)
                     terms.append(tuple(x * y % q for x, y in zip(digit[active_column], key_words, strict=True)))
                 words = add(*terms)
@@ -235,6 +258,7 @@ class SplitSwitch:
                 towers.append(_mod(words, q))
             pair.append(tuple(towers))
         self._extended = tuple(pair)
+        self._digits = digits
 
     def retire_digits(self):
         if self._extended is None or self._digits is None:
@@ -291,9 +315,38 @@ def split_cases():
             for op, index in (("product", 0), ("rotation", 3), ("rotation", 5), ("rotation", 7)))
 
 
+def _check_noninvolutive_map():
+    # Independent literals for X modulo 17, degree eight, root 3, and
+    # X -> X^3. Here 3^-1 = 11 modulo 16, so inverse and forward differ.
+    x = (0, 1, 0, 0, 0, 0, 0, 0)
+    words = (3, 14, 5, 12, 10, 7, 11, 6)
+    indices = (4, 5, 7, 6, 1, 0, 2, 3)
+    expected = tuple(words[i] for i in indices)
+    check(_eval(x, 17) == words and _eval_permute(words, 3) == expected
+          and _coeff(expected, 17) == _mod(_signed_permute(x, 3), 17))
+
+
+def _pin_split_cases(cases):
+    # Freeze generated fixture fields independently of the three arithmetic
+    # paths. Hashes cover case order, canonical words and full ordered QP keys.
+    for case in cases:
+        _validate_words(case)
+    for field, pin in (
+        ("site", "6d6d65bfd4b655c8d7a9de30c6f6324018c6009843b6b56af294af308d353c19"),
+        ("inputs", "8923b1720cec63556758086ce127d8b5707e1765a828fcf985cdca9056fcb6d4"),
+        ("keys", "bc69ddcc33d1a9b8af0436752b32840de661aae9bb7619d7f7aaa2727c1e21ed"),
+    ):
+        words = tuple(getattr(case, field) for case in cases)
+        if sha256(repr(words).encode()).hexdigest() != pin:
+            raise ValueError(f"generated split fixture {field} pin differs")
+
+
 def compare_split_cases():
+    generated = tuple(split_cases())
+    _pin_split_cases(generated)
+    _check_noninvolutive_map()
     cases = words = 0
-    for case in split_cases():
+    for case in generated:
         split = SplitSwitch(case, case.site)
         split.stage_pair()
         split.retire_digits()

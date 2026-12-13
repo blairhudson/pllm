@@ -52,12 +52,19 @@ def test_wrong_down_order_and_product_accumulation_are_detected():
         c0, c1, c2 = product_case.inputs
         wrong_source = replace(product_case, inputs=(c0, c1, c1))
         assert c2 != c1 and split(wrong_source, product_case.site)[0] != raw_product
-        # Adding raw c0 before down instead of P*c0 only in B's Q limbs
-        # changes both the P residues and the unsigned down result.
-        bad_b = tuple(oracle._mod(oracle.add(tower, oracle._signed_permute(rotating.inputs[0], 3)), q)
-                      if q in oracle.P_BASIS else tower
-                      for tower, q in zip(ext[0], oracle.EXTENDED, strict=True))
-        assert oracle._down_towers(bad_b) != expected[0]
+        c0_rotated = oracle._signed_permute(rotating.inputs[0], 3)
+        missing_scale = tuple(
+            oracle._mod(oracle.add(tower, oracle.scale(1 - oracle.P, c0_rotated)), q)
+            if q in oracle.ACTIVE_Q else tower for tower, q in zip(ext[0], oracle.EXTENDED, strict=True)
+        )
+        polluted_p = tuple(
+            oracle._mod(oracle.add(tower, c0_rotated), q)
+            if q in oracle.P_BASIS else tower for tower, q in zip(ext[0], oracle.EXTENDED, strict=True)
+        )
+        assert missing_scale[-2:] == ext[0][-2:]
+        assert polluted_p[:3] == ext[0][:3]
+        assert oracle._down_towers(missing_scale) != expected[0]
+        assert oracle._down_towers(polluted_p) != expected[0]
 
 
 @pytest.mark.parametrize("field,wrong", [
@@ -135,3 +142,53 @@ def test_failure_after_only_b_does_not_allow_digit_retirement(monkeypatch):
         switch.retire_digits()
     with pytest.raises(ValueError, match="requires staged pair and retired digits"):
         switch.finish()
+    monkeypatch.setattr(oracle, "_eval_permute", original)
+    with pytest.raises(ValueError, match="spent"):
+        switch.stage_pair()
+
+
+def test_literal_noninvolutive_case_refuses_natural_eval_order(monkeypatch):
+    # Consistent natural order in forward/inverse/index operations would
+    # ordinarily preserve coefficient parity, but violates the pinned words.
+    monkeypatch.setattr(oracle, "_bit_reversed_odd", lambda n: tuple(range(1, 2 * n, 2)))
+    with pytest.raises(ArithmeticError, match="identity"):
+        oracle.compare_split_cases()
+
+
+def test_literal_noninvolutive_case_refuses_inverse_map(monkeypatch):
+    original = oracle._eval_permute
+    monkeypatch.setattr(oracle, "_eval_permute", lambda words, index:
+                        original(words, pow(index, -1, 2 * len(words))))
+    with pytest.raises(ArithmeticError, match="identity"):
+        oracle.compare_split_cases()
+
+
+@pytest.mark.parametrize("mutation,reason", [
+    ("metadata", "site pin"), ("input", "inputs pin"), ("noncanonical input", "RNS shape/word"),
+    ("digit order", "keys pin"), ("B/A", "keys pin"), ("noncanonical key", "RNS shape/word"),
+])
+def test_compare_pins_case_before_shared_paths(monkeypatch, mutation, reason):
+    case, *rest = oracle.split_cases()
+    if mutation == "metadata":
+        changed = replace(case, site=replace(case.site, epoch="another"))
+    elif mutation in ("input", "noncanonical input"):
+        first, *others = case.inputs
+        word = 0 if mutation == "input" else -1
+        changed = replace(case, inputs=((word, *first[1:]), *others))
+    elif mutation == "digit order":
+        changed = replace(case, keys=case.keys[::-1])
+    elif mutation == "B/A":
+        changed = replace(case, keys=tuple(key[::-1] for key in case.keys))
+    else:
+        (first_b, first_a), second_key = case.keys
+        first_tower = (oracle.FULL_KEY[0], *first_b[0][1:])
+        changed = replace(case, keys=(((first_tower, *first_b[1:]), first_a), second_key))
+
+    def never_enter(*args):
+        pytest.fail("entered arithmetic before fixture checks")
+
+    monkeypatch.setattr(oracle, "split_cases", lambda: iter((changed, *rest)))
+    for path in ("SplitSwitch", "unsplit", "integer_reference"):
+        monkeypatch.setattr(oracle, path, never_enter)
+    with pytest.raises(ValueError, match=reason):
+        oracle.compare_split_cases()
