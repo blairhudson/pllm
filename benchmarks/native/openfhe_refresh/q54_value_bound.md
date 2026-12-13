@@ -298,3 +298,25 @@ acceptance passed. Detached source, executable, link map, input digests,
 input modes/sizes and empty private scratch were verified after retirement.
 This qualifies the generated public-parameter fixture; live key-switch
 error remains unverified.
+
+### Public Q23P20 acquisition regression
+
+The single local build at clean detached `a1d4778466da0e432c84cda74c1b0c3ac23e4e17`
+used the documented GNU++17 fixture command, pinned static native64 OpenFHE
+1.6.1, and a 600-second timeout. It exited `0` without warnings. The fixture
+SHA-256 was `73f7320faa7abe3a058980b35a2bb304503be3f30d973da0a067d3985a8f334e`.
+The single supervised run with the existing pinned generated inputs exited
+`0` (supervisor also `0`) and emitted exactly `PASS check_q54_generated_parser`,
+LF, then EOF.
+
+The linked run checked the ordered Q23P20 basis and all 2,621,440 synthetic P
+words against the signed coefficient scatter for index 625 at prefill step
+124 (SSA126→127, Rotate +4, level 31). Basis order, sign, pre-permutation,
+mock site/epoch/plan, component and replay refusal checks passed.
+Build/run sampled aggregate peak RSS was 486,785,024 / 918,011,904 B;
+minimum available memory was 14,583,218,176 / 13,976,682,496 B.
+Pressure was normal, and both swap-used and swapout growth were zero.
+Owned process groups retired, the monitor joined, and the executable and
+input hashes matched after the run. The detached source remained clean and
+private execution scratch was empty. This qualifies the public fixture with
+mock binding; live operand identity and live key-switch error remain open.
