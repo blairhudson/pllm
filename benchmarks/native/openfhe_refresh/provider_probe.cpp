@@ -1056,10 +1056,18 @@ bool is_binary(PackedOp op) {
 
 constexpr uint32_t continuation_attention_live_tower_cap = 430;
 
+struct PackedAttentionAllocation {
+    uint32_t external_towers;
+    const std::vector<uint32_t>& pre_drop_extra;
+};
+
 uint32_t admit_packed_liveness(const PackedPlan& plan, const std::vector<uint32_t>& towers, std::size_t inputs,
                                uint32_t retained_ciphertexts, const PackedBlock& block, UnaryMode unary,
                                uint32_t unary_input, uint32_t held_towers, PackedReadLimits limits,
-                               std::initializer_list<uint16_t> held_inputs = {}) {
+                               std::initializer_list<uint16_t> held_inputs = {},
+                               const PackedAttentionAllocation* allocation = nullptr) {
+    require(!allocation || (block.evaluator_centered && unary == UnaryMode::None &&
+                allocation->pre_drop_extra.size() == plan.steps.size()), "wrong packed attention allocation layout");
     auto uses = plan.uses;
     require(std::all_of(uses.begin(), uses.end() - 1, [](uint32_t use) { return use > 0; }),
             "unused packed value");
@@ -1068,7 +1076,8 @@ uint32_t admit_packed_liveness(const PackedPlan& plan, const std::vector<uint32_
         ++uses[input];
     }
     uint32_t live = inputs + retained_ciphertexts;
-    auto live_towers = std::accumulate(towers.begin(), towers.begin() + inputs, 0U);
+    auto live_towers = std::accumulate(towers.begin(), towers.begin() + inputs,
+                                       allocation ? allocation->external_towers : 0U);
     auto peak_towers = live_towers;
     const auto retire = [&](uint32_t operand) {
         if (--uses[operand] == 0) {
@@ -1076,12 +1085,14 @@ uint32_t admit_packed_liveness(const PackedPlan& plan, const std::vector<uint32_
             --live;
         }
     };
-    for (const auto& step : plan.steps) {
+    for (std::size_t index = 0; index < plan.steps.size(); ++index) {
+        const auto& step = plan.steps[index];
         require(++live <= max_live_packed_values, "packed plan live ciphertext limit exceeded");
         live_towers += step.towers;
-        peak_towers = std::max(peak_towers, live_towers);
+        const auto allocated = live_towers + (allocation ? allocation->pre_drop_extra.at(index) : 0U);
+        peak_towers = std::max(peak_towers, allocated);
         require(!block.evaluator_centered ||
-                    live_towers <= (block.continuation ? continuation_attention_live_tower_cap
+                    allocated <= (block.continuation ? continuation_attention_live_tower_cap
                                                        : PackedBlock::wide_live_towers),
                  "packed plan live RNS tower limit exceeded");
         require(unary != UnaryMode::Dense || live_towers <= unary_dense_live_towers,
@@ -2587,6 +2598,77 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
     }
     return result;
 }
+
+#ifdef PLLM_OPENFHE_Q54_PARSER_TEST
+// Standalone-only order, applied to the exact decoded canonical provider
+// attention plans. Neither the wire nor live role configuration selects it.
+using Q54AttentionOrder = std::array<uint16_t, 136>;
+
+Q54AttentionOrder q54_reordered_attention_order() {
+    Q54AttentionOrder order{};
+    std::iota(order.begin(), order.end(), 3);
+    std::rotate(order.begin() + 31, order.begin() + 43, order.begin() + 45);
+    return order;
+}
+
+struct Q54ReorderedAttention {
+    PackedPlan plan;
+    std::vector<uint32_t> towers, pre_drop_extra;
+};
+
+Q54ReorderedAttention remap_q54_delayed_attention(const PackedPlan& canonical, const Q54AttentionOrder& order) {
+    check_generated_q54_value_suffix(canonical);
+    for (const auto ssa : {46, 47}) {
+        const auto& add = canonical.steps.at(ssa - 3);
+        require(add.op == PackedOp::Add && add.left == (ssa == 46 ? 29 : 46) &&
+                    add.rhs == (ssa == 46 ? 31 : 33) && add.coefficients.empty(),
+                "wrong Q54 reordered attention branch");
+    }
+    require(order.back() == 138, "wrong Q54 reordered attention terminal");
+    Q54ReorderedAttention result{{{}, std::vector<uint32_t>(139)},
+        {q54_block.score_towers(), q54_block.score_towers(), q54_block.value_towers()}, {}};
+    std::array<int, 139> remap;
+    remap.fill(-1);
+    std::iota(remap.begin(), remap.begin() + 3, 0);
+    for (const auto ssa : order) {
+        require(ssa >= 3 && ssa <= 138 && remap[ssa] == -1, "wrong Q54 reordered attention permutation");
+        auto step = canonical.steps[ssa - 3];
+        const auto move_operand = [&](uint16_t operand) {
+            require(operand < remap.size() && remap[operand] >= 0, "wrong Q54 reordered attention dependency");
+            ++result.plan.uses[remap[operand]];
+            return static_cast<uint16_t>(remap[operand]);
+        };
+        step.left = move_operand(step.left);
+        auto raw_towers = result.towers[step.left];
+        if (is_binary(step.op)) {
+            step.rhs = move_operand(step.rhs);
+            raw_towers = std::min(raw_towers, result.towers[step.rhs]);
+        }
+        const bool product = step.op == PackedOp::Multiply || step.op == PackedOp::MultiplySlots;
+        const auto after_drop = raw_towers - ((product && ssa != 126) || ssa == 133);
+        require(after_drop == (ssa >= 126 && ssa < 133 ? 24U : step.towers) && after_drop >= entry_towers,
+                "wrong Q54 reordered attention tower layout");
+        step.towers = after_drop;
+        remap[ssa] = static_cast<int>(result.towers.size());
+        result.towers.push_back(after_drop);
+        result.pre_drop_extra.push_back(raw_towers - after_drop);
+        result.plan.steps.push_back(std::move(step));
+    }
+    return result;
+}
+
+uint32_t admit_q54_reordered_attention(const Q54ReorderedAttention& attention, uint16_t head,
+                                        std::initializer_list<uint16_t> held, uint32_t sibling_towers) {
+    require(head < 2 && held.size() == 2 && *held.begin() == 1 && *(held.begin() + 1) == 2 &&
+                sibling_towers == (head == 0 ? q54_block.score_towers() : q54_block.residual_towers()),
+            "wrong Q54 reordered attention coowners");
+    // Held inputs are charged once via the incoming tower inventory, then
+    // kept past last SSA use. The sibling is a distinct external owner.
+    const PackedAttentionAllocation allocation{sibling_towers, attention.pre_drop_extra};
+    return admit_packed_liveness(attention.plan, attention.towers, 3, 2, q54_block, UnaryMode::None,
+                                 0, 0, {136}, held, &allocation);
+}
+#endif
 
 class GeneratedQ54ClientFixture {
 public:

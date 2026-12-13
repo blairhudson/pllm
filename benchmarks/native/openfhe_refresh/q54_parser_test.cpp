@@ -1154,6 +1154,9 @@ void check_generated_q54_fixture(GeneratedQ54ClientFixture fixture, const Crypto
 constexpr GeneratedEpoch q54_delayed_epoch{121, 120, 1, "pllm-openfhe-generated-q54-delayed-value-epoch-v1:",
                                             "generated Q54 delayed value"};
 constexpr char q54_delayed_selector = '\x08';
+constexpr GeneratedEpoch q54_reordered_epoch{121, 120, 1, "pllm-openfhe-generated-q54-reordered-value-epoch-v1:",
+                                              "generated Q54 reordered value"};
+constexpr char q54_reordered_selector = '\x09';
 constexpr uint64_t q54_delayed_prime = 4398239711233;
 constexpr double q54_delayed_a24 = 0x1.0002d99f18ca4p+42, q54_delayed_a23 = 0x1.0002d23e318afp+42;
 constexpr uint32_t q54_delayed_peak = 402;
@@ -1314,6 +1317,143 @@ std::string q54_delayed_admission(const PackedPlan& attention, const CryptoConte
         bytes += scale.str();
     }
     return bytes;
+}
+
+std::string q54_reordered_admission(const PackedPlan& attention, const CryptoContext<DCRTPoly>& context,
+                                    uint16_t phase, uint16_t head, const pllm::openfhe::RecordDigest& inputs,
+                                    const Q54AttentionOrder& order) {
+    require(order == q54_reordered_attention_order(), "wrong Q54 reordered attention execution order");
+    require(head < 2, "wrong Q54 reordered attention head");
+    // Reuse the pinned basis, state trace and prior scratch assumptions.
+    // This extension quotes logical allocations only.
+    auto bytes = q54_delayed_admission(attention, context, phase, inputs);
+    bytes.front() = q54_reordered_selector;
+    const auto remapped = remap_q54_delayed_attention(attention, order);
+    const auto sibling = head == 0 ? q54_block.score_towers() : q54_block.residual_towers();
+    const auto peak = admit_q54_reordered_attention(remapped, head, {1, 2}, sibling);
+    require(peak == (head == 0 ? 412U : 389U), "wrong Q54 reordered attention tower peak");
+    for (uint16_t word : {head, uint16_t{1}, uint16_t{2}, static_cast<uint16_t>(sibling),
+                          static_cast<uint16_t>(peak)}) {
+        append_u16_le(bytes, word);
+    }
+    for (const auto ssa : order) {
+        append_u16_le(bytes, ssa);
+    }
+    return bytes;
+}
+
+void check_q54_reordered_parser(const char* plan_path, const char* fixture_path,
+                                const CryptoContext<DCRTPoly>& context) {
+#if defined(WITH_REDUCED_NOISE)
+    require(false, "the Q54 reordered value fixture requires the unreduced-noise build profile");
+#endif
+    static_assert(NATIVEINT == 64 && std::numeric_limits<double>::is_iec559 &&
+                  std::numeric_limits<double>::digits == 53);
+    auto provider = open_fixture(plan_path);
+    const auto plan = read_generated_q54_plan(provider, context);
+    auto client = open_fixture(fixture_path);
+    auto fixture = read_generated_q54_client_fixture(client);
+    require(provider.eof() && !provider.bad() && client.eof() && !client.bad(),
+            "Q54 reordered value fixtures did not consume exact EOF");
+    const auto inputs = consume_generated_q54_fixture(std::move(fixture),
+        [](uint32_t, Q54RequestOperand, const std::vector<double>& slots) {
+            std::ostringstream record(std::ios::binary);
+            for (const auto slot : slots) {
+                write_f64(record, slot);
+            }
+            return generated_digest_bytes(record.str());
+        }, true);
+    auto wrong_provider = open_fixture(fixture_path);
+    expect_refusal(context, "generated Q54 provider plan pin differs", [&] {
+        read_generated_q54_plan(wrong_provider, context);
+    });
+    const auto order = q54_reordered_attention_order();
+    Q54AttentionOrder original{};
+    std::iota(original.begin(), original.end(), 3);
+    auto partial = original;
+    std::rotate(partial.begin() + 31, partial.begin() + 43, partial.begin() + 44);
+    const std::string challenge(32, 'c'), epoch(32, 'a');
+    for (uint16_t phase = 0; phase < two_decode_phases; ++phase) {
+        const auto& attention = plan.attention.at(phase);
+        const auto remapped = remap_q54_delayed_attention(attention, order);
+        require(remapped.plan.steps.at(31).left == 29 && remapped.plan.steps.at(31).rhs == 31 &&
+                    remapped.plan.steps.at(32).left == 34 && remapped.plan.steps.at(32).rhs == 33,
+                "wrong Q54 reordered attention operand order");
+        for (const auto& refused : {original, partial}) {
+            const auto wrong = remap_q54_delayed_attention(attention, refused);
+            expect_refusal(context, "packed plan live RNS tower limit exceeded", [&] {
+                admit_q54_reordered_attention(wrong, 0, {1, 2}, q54_block.score_towers());
+            });
+            expect_refusal(context, "wrong Q54 reordered attention execution order", [&] {
+                q54_reordered_admission(attention, context, phase, 1, inputs[phase], refused);
+            });
+        }
+        auto duplicate = order;
+        duplicate[32] = duplicate[31];
+        expect_refusal(context, "wrong Q54 reordered attention permutation", [&] {
+            remap_q54_delayed_attention(attention, duplicate);
+        });
+        auto dependency = order;
+        std::swap(dependency[31], dependency[32]);
+        expect_refusal(context, "wrong Q54 reordered attention dependency", [&] {
+            remap_q54_delayed_attention(attention, dependency);
+        });
+        auto layout = attention;
+        ++layout.steps.front().towers;
+        expect_refusal(context, "wrong Q54 reordered attention tower layout", [&] {
+            remap_q54_delayed_attention(layout, order);
+        });
+        for (const auto held : std::array<std::initializer_list<uint16_t>, 3>{{{1}, {1, 1}, {1, 2, 2}}}) {
+            expect_refusal(context, "wrong Q54 reordered attention coowners", [&] {
+                admit_q54_reordered_attention(remapped, 0, held, q54_block.score_towers());
+            });
+        }
+        expect_refusal(context, "wrong Q54 reordered attention coowners", [&] {
+            admit_q54_reordered_attention(remapped, 1, {1, 2}, q54_block.score_towers());
+        });
+        for (uint16_t head = 0; head < 2; ++head) {
+            const auto binding = q54_reordered_admission(attention, context, phase, head, inputs[phase], order);
+            const auto challenged = binding + challenge;
+            const auto offer = std::string(1, q54_reordered_epoch.admit) + challenged;
+            std::istringstream admission(offer);
+            require(q54_reordered_epoch.read_admission(admission, binding) == challenged &&
+                        admission.peek() == std::char_traits<char>::eof(), "wrong Q54 reordered value admission");
+            std::istringstream echo(challenged + epoch);
+            std::ostringstream ack;
+            const auto confirmed = q54_reordered_epoch.confirm_evaluator(challenged, echo, ack);
+            require(confirmed.tag == epoch && echo.peek() == std::char_traits<char>::eof() &&
+                        confirmed.session != q54_delayed_epoch.confirmation(challenged, epoch) &&
+                        ack.str() == offer + q54_reordered_epoch.bound + digest_hex(confirmed.session),
+                    "wrong Q54 reordered value epoch confirmation");
+            const auto reject_echo = [&](const std::string& stale) {
+                std::istringstream input(stale + challenge + epoch);
+                std::ostringstream rejected;
+                expect_refusal(context, "generated Q54 reordered value client binding mismatch", [&] {
+                    q54_reordered_epoch.confirm_evaluator(challenged, input, rejected);
+                });
+                require(rejected.str() == offer, "Q54 reordered value refused echo received confirmation");
+            };
+            reject_echo(q54_delayed_admission(attention, context, phase, inputs[phase]));
+            reject_echo(q54_reordered_admission(attention, context, phase, 1 - head, inputs[phase], order));
+            const uint16_t other = (phase + 1) % two_decode_phases;
+            reject_echo(q54_reordered_admission(plan.attention.at(other), context, other, head, inputs[other], order));
+            const auto peak_word = binding.size() - 2 * (order.size() + 1);
+            const auto last_state_byte = peak_word - 9;
+            for (const auto offset : {std::size_t{1}, std::size_t{65}, last_state_byte, peak_word, binding.size() - 1}) {
+                auto stale = binding;
+                stale.at(offset) ^= 1;
+                reject_echo(stale);
+            }
+            std::istringstream old_ack(std::string(1, q54_reordered_epoch.bound) +
+                                       digest_hex(q54_delayed_epoch.confirmation(challenged, epoch)));
+            std::ostringstream request;
+            expect_refusal(context, "generated Q54 reordered value evaluator did not confirm the key epoch binding", [&] {
+                q54_reordered_epoch.bind_client(request, old_ack, challenged, epoch);
+            });
+            require(request.str() == challenged + epoch, "Q54 reordered value wrote beyond the unconfirmed echo");
+        }
+    }
+    check_no_keys(context);
 }
 
 void check_q54_delayed_parser(const char* plan_path, const char* fixture_path,
@@ -1498,12 +1638,14 @@ int main(int argc, char** argv) {
     const std::string_view selector = argc > 1 ? argv[1] : "";
     const bool parser = argc == 4 && selector == "check_q54_generated_parser";
     const bool delayed = argc == 4 && selector == "check_generated_q54_delayed_value_parser";
+    const bool reordered = argc == 4 && selector == "check_generated_q54_reordered_value_parser";
     const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
     const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
     const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
-    if (!parser && !delayed && !prefix && !tail && !reply) {
+    if (!parser && !delayed && !reordered && !prefix && !tail && !reply) {
         std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_delayed_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
+                     "       q54-parser check_generated_q54_reordered_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_prefix_boundaries\n"
                      "       q54-parser check_generated_q54_tail_boundaries\n"
                      "       q54-parser check_generated_q54_reply_retirement\n";
@@ -1539,6 +1681,8 @@ int main(int argc, char** argv) {
                 check_generated_q54_epoch(context);
             } else if (delayed) {
                 check_q54_delayed_parser(argv[2], argv[3], context);
+            } else if (reordered) {
+                check_q54_reordered_parser(argv[2], argv[3], context);
             } else if (prefix) {
                 check_generated_q54_prefix_boundaries(context);
             } else if (tail) {
