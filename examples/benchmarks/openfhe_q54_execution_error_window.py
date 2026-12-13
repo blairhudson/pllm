@@ -124,6 +124,7 @@ class ClearHead:
     suffix: ClearSuffix | None = None
     x69: bytes = b""
     x73: bytes = b""
+    score: tuple[bytes, ...] = ()
 
 
 def _early_rotation_uses(op):
@@ -141,6 +142,8 @@ def _early_rotation_uses(op):
 
 @cache
 def _clear_heads():
+    from examples.benchmarks import openfhe_q54_execution_error_score as score
+
     replay = base.generated_replay()
     staged, binding, skip = U._generated_composition_operands()
     candidate = U._checked_generated_candidate(staged, binding, skip)
@@ -234,7 +237,7 @@ def _clear_heads():
             base.prior.require(all(np.array_equal(*np.split(endpoint, 2)) for endpoint in (lo, hi)),
                                "generated suffix feature replicas differ")
         captured.append(ClearHead(reference.phase, reference.index, x75, x102, x74, x82,
-                                  tuple(coefficients), suffix, x69, x73))
+                                  tuple(coefficients), suffix, x69, x73, score._capture(local)))
 
     previous = sys.getprofile()
     sys.setprofile(observe)
@@ -1019,7 +1022,22 @@ def _early_rotation_radii(public, noise, routed82, slots):
     return routed82
 
 
-def _early_input_increments(clear, public, envelope, noise, charges, r75, drift75):
+def _score_product_overlay(slot, a, b, eta_a, eta_b, gains):
+    k, alpha, alpha_error, beta = gains
+    du, dv = slot.squared54, slot.squared68
+
+    def difference(x, y):
+        return _mag(_add(x, (-y[1], -y[0])))
+
+    via_a = (_positive_mul(b, difference(alpha, k) + alpha_error)
+             + _positive_mul(eta_b, _mag(alpha) + alpha_error))
+    via_b = _positive_mul(a, difference(beta, (Q, Q))) + _positive_mul(eta_a, _mag(beta))
+    mixed = difference(_mul(alpha, beta), k) + _positive_mul(alpha_error, _mag(beta))
+    return (slot.coupled75 + _positive_mul(via_a, du) + _positive_mul(via_b, dv)
+            + _positive_mul(mixed, _positive_mul(du, dv)))
+
+
+def _early_input_increments(clear, public, envelope, noise, charges, r75, drift75, *, score_slots=None):
     """Additional SSA75 perturbations around the already perturbed fixture."""
     c73 = abs(clear.coefficients[0])
     scale_gain73 = (1 + public.product_drift(35)) * (1 + public.alignment_drift(34, 33, public.scalar(34, 33)))
@@ -1031,7 +1049,15 @@ def _early_input_increments(clear, public, envelope, noise, charges, r75, drift7
                 for e in (noise.e54, noise.e68))
     baseline73, baseline74 = (_fixed(x)[1] for x in (envelope.aligned73, envelope.e74))
     result = []
-    for x69, x73, x74 in zip(*map(_clear_fixed, (clear.x69, clear.x73, clear.x74)), strict=True):
+    clear_slots = tuple(zip(*map(_clear_fixed, (clear.x69, clear.x73, clear.x74)), strict=True))
+    base.prior.require(score_slots is None or (len(score_slots) == len(clear_slots) and e54 == e68 == 0),
+                       "score replacement requires all slots and zero independent cut charges")
+    if score_slots is not None:
+        c = clear.coefficients[0]
+        alpha = 8 * (1 + public.product_drift(36)) * scale_gain73
+        score_gains = (_fixed(8 * c), _fixed(alpha * c), _fixed(abs(alpha) * base.E)[1],
+                       _fixed(1 + public.product_drift(34)))
+    for j, (x69, x73, x74) in enumerate(clear_slots):
         squared54 = _positive_mul(2 * directed.ceil_sqrt(_mag(x69) * Q) + e54, e54)
         squared68 = _positive_mul(2 * directed.ceil_sqrt(_mag(x74) * Q) + e68, e68)
         da = _positive_mul(via69, _positive_mul(gain69, squared54) + charges[69])
@@ -1042,17 +1068,26 @@ def _early_input_increments(clear, public, envelope, noise, charges, r75, drift7
         # The product radius includes mixing with r75 and the fixture.
         increment = _increment_product((_mag(x73), baseline73), (_mag(x74), baseline74),
                                        (r75, da), (0, db))
+        if score_slots is not None:
+            # Overlay the coupled unit SSA75 increment. Relative to the
+            # unit A=k*z², B=y², the actual factors change by alpha*d(z²)
+            # and beta*d(y²), with additional baseline errors eta_a/eta_b.
+            # Bound just the leftover products after the signed unit increment.
+            extra = _score_product_overlay(score_slots[j], _mag(x73), _mag(x74),
+                                           baseline73 + r75 + da, baseline74 + db, score_gains)
+            increment = increment[0], increment[1] + extra
         result.append(_increment_gain(increment, drift75))
     return tuple(result)
 
 
-def _early_alignment_window(clear, public, modes, *, noise=None, routed82=None):
+def _early_alignment_window(clear, public, modes, *, noise=None, routed82=None, score_slots=None):
     public = _checked_public(public)
     envelope, k, slots = _early_slots(clear, public)
     mode75, mode89 = modes
     r75, _ = _early_alignment(public, 34, 33, mode75)
     r89, align89 = _early_alignment(public, 32, 31, mode89)
     rotation82 = _early_rotation_radii(public, noise, routed82, len(slots))
+    base.prior.require(score_slots is None or noise is not None, "score replacement requires downstream charges")
     if noise is None and r75 == r89 == 0:
         return (envelope.caps, envelope.w), (0, 0), (0,) * len(slots)
     charges = _early_noise_charges(public, noise)
@@ -1062,7 +1097,7 @@ def _early_alignment_window(clear, public, modes, *, noise=None, routed82=None):
     if noise is None:
         input75 = tuple(_increment_gain((_positive_mul(s.x74, r75), _positive_mul(e74, r75)), g75) for s in slots)
     else:
-        input75 = _early_input_increments(clear, public, envelope, noise, charges, r75, g75)
+        input75 = _early_input_increments(clear, public, envelope, noise, charges, r75, g75, score_slots=score_slots)
         # Once SSA75 has executed, both consumers see the same local error,
         # irrespective of its sources. Use its full radius with the signed
         # joint derivative; the stage baselines retain the fixture cross terms.
@@ -1248,7 +1283,7 @@ def _sensitivity_inputs(replay, clear, budgets, public, *, drift, encoder, early
 
 
 def _early_alignment_rows(replay, clear, budgets, public, q29_switch, modes, *, slotwise=False,
-                          noise=None, routed82=None):
+                          noise=None, routed82=None, score_switches=None):
     """Accept per-head routed radii in generated replay (prefix, head) order."""
     base.prior.require(routed82 is None or slotwise, "routed SSA82 radii require the slotwise suffix")
     use_routed = noise is not None and noise.rotation is None
@@ -1261,9 +1296,19 @@ def _early_alignment_rows(replay, clear, budgets, public, q29_switch, modes, *, 
         base.prior.require(len(replay.heads) == 6, "expected six replay heads for routed SSA82 radii")
     else:
         routed82 = (None,) * len(replay.heads)
+    if score_switches is not None:
+        from examples.benchmarks import openfhe_q54_execution_error_score as score
+
+        base.prior.require(type(score_switches) is bool and slotwise and noise is not None
+                           and noise.e54 == noise.e68 == 0,
+                           "score replacement requires a switch mode, slotwise suffix and no independent cut charges")
+        base.prior.require(clear is _clear_heads(), "score replacement requires the generated clear heads")
+        replay = base._trusted_replay(replay)
     heads = []
     for generated, head, budget, radii in zip(clear, replay.heads, budgets, routed82, strict=True):
-        caps, early, slots = _early_alignment_window(generated, public, modes, noise=noise, routed82=radii)
+        score_slots = None if score_switches is None else score._slot_bounds(generated, score_switches)
+        caps, early, slots = _early_alignment_window(generated, public, modes, noise=noise, routed82=radii,
+                                                    score_slots=score_slots)
         heads.append(_sensitivity_head(generated, head, budget, caps, (500, 500, 500),
                                        public=public, q29_switch=q29_switch, early=early,
                                        slots=slots if slotwise else None))
@@ -1333,6 +1378,32 @@ def _generated_routed_rows(replay, clear, budgets, public, q29_switch):
     base.prior.require(all(local <= global_ for local, global_ in zip(per_switch, worst_global, strict=True)),
                        "generated per-switch row bound exceeds worst-global control")
     return per_switch, worst_global
+
+
+def _score_sensitivity_rows(clear):
+    from examples.benchmarks import openfhe_q54_execution_error_score as score
+
+    replay = base.generated_replay()
+    public = parameters.public_profile()
+    budgets = tuple(_coupled_head(head, i, public=public)["joint"] for i, head in enumerate(clear))
+    # Use the same fixed-cap Q32 conditional arm in all comparisons.
+    cap = score.CENTERED_CAP * Q
+    point = routed._point_radii(cap, cap, routed._digit_cap(public), public.scale(32))
+    radii = tuple(routed._fold_radii((point,) * len(switches), switches, routed.PERIOD)
+                  for _, switches in routed._heads(replay))
+    q29_switch = _q29_switch_l2(public, (27, 2))
+    print(f"Conditional slotwise rows, Q32 C={score.CENTERED_CAP}, existing downstream caps and V=1e-5. "
+          "Replacement arms still omit SSA62–68 drops, encoding, drift and key noise.")
+    for label, e54, e68, mode in (
+        ("old independent cuts", score.E54, score.E68, None),
+        ("coupled score only", F(0), F(0), False),
+        ("coupled score + Q36 switches", F(0), F(0), True),
+    ):
+        noise = EarlyNoise(e54, e68, 500, None)
+        rows = _early_alignment_rows(replay, clear, budgets, public, q29_switch, (500, 500), slotwise=True,
+                                     noise=noise, routed82=radii, score_switches=mode)
+        print(f"  {label}: {list(map(base._ceil_units, rows))} (ceil in 1e-12); "
+              f"{sum(row <= GATE for row in rows)}/6 within gate")
 
 
 def _remaining_noise(replay, clear, budgets, public, q29_switch):

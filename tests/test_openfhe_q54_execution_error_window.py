@@ -712,6 +712,26 @@ def test_c73_is_charged_once_after_scalar_product_and_before_alignment():
     assert any(residual > 0 for _, residual in expected)
 
 
+def test_score_overlay_charges_gain_and_fixture_cross_terms():
+    a, b, k, alpha, beta = F(2), F(3), F(2), F(9, 4), F(7, 8)
+    eta_a, eta_b, du, dv = F(1, 16), -F(1, 8), F(1, 16), -F(1, 32)
+    unit = b * k * du + a * dv + k * du * dv
+    slot = SimpleNamespace(squared54=abs(int(du * Q)), squared68=abs(int(dv * Q)), coupled75=abs(int(unit * Q)))
+    encoder = F(1, 64)
+    gains = window._fixed(k), window._fixed(alpha), int(encoder * Q), window._fixed(beta)
+    bounds = window._score_product_overlay(slot, int(a * Q), int(b * Q),
+                                           abs(int(eta_a * Q)), abs(int(eta_b * Q)), gains)
+    for sign_a, sign_b, sign_u, sign_v, sign_alpha in product((-1, 1), repeat=5):
+        u, v = sign_u * du, sign_v * dv
+        aa, bb = a + sign_a * eta_a, b + sign_b * eta_b
+        unit = (a + k * u) * (b + v) - a * b
+        perturbed = (aa + (alpha + sign_alpha * encoder) * u) * (bb + beta * v) - aa * bb
+        assert abs(perturbed - unit) <= F(bounds - slot.coupled75, Q)
+    assert bounds > slot.coupled75
+    assert window._score_product_overlay(slot, int(a * Q), int(b * Q), 0, 0,
+                                         (gains[0], gains[0], 0, (Q, Q))) == slot.coupled75
+
+
 def test_remaining_noise_slotwise_sweep_crosses_row_gate(pinned_budgets):
     replay = window.base.generated_replay()
     clear = window._clear_heads()
