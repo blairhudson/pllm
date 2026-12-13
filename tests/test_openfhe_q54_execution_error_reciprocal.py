@@ -286,3 +286,65 @@ def test_centered_sensitivity_adjacent_thresholds_and_generic_refusal(replay):
     for invalid in (True, 500.0, -1, 65537):
         with pytest.raises(ValueError, match="centered component-one"):
             bound.centered_sensitivity_rows(replay, invalid)
+
+
+def test_caller_weight_fraction_mutation_cannot_turn_generic_rejection_into_fit():
+    caller = bound.base.generated_replay()
+    for head in caller.heads:
+        head.weight_inputs[1]._numerator = 0
+    with pytest.raises(ValueError, match="differs from trusted"):
+        bound.conditional_rows(caller)
+    fresh = bound.base.generated_replay()
+    assert bound.base._ceil_units(max(bound.conditional_rows(fresh))) == 2920551293
+
+
+def test_iterator_exhaustion_cannot_reduce_already_bound_fraction_claims(replay):
+    radius = F(1226905, 10**12)
+
+    def claims():
+        for cut in bound.base.source_cut_sites(replay):
+            yield cut, radius
+        radius._numerator = 0
+
+    expected = bound.centered_sensitivity_rows(replay, 500, radius)
+    actual = bound.centered_sensitivity_rows(replay, 500, input_radii=claims())
+    assert actual == expected and max(actual) > bound.U.UPSTREAM_L2
+    assert bound.base._ceil_units(max(actual)) == 1000000032
+
+
+@pytest.mark.parametrize("centered", (False, True))
+def test_explicit_claim_iterator_cannot_change_other_scalar_assumptions(replay, centered):
+    scalar = F(2149) if centered else bound.base._round_l2()
+
+    def claims():
+        for cut in bound.base.source_cut_sites(replay):
+            yield cut, 0
+        scalar._numerator = 0
+
+    if centered:
+        expected = bound.centered_sensitivity_rows(replay, scalar)
+        actual = bound.centered_sensitivity_rows(replay, scalar, input_radii=claims())
+    else:
+        expected = bound.conditional_rows(replay, alignment_l2=scalar)
+        actual = bound.conditional_rows(replay, alignment_l2=scalar, input_radii=claims())
+    assert actual == expected and max(actual) > bound.U.UPSTREAM_L2
+    actual[-2]._numerator = 0
+    assert expected[-2] > bound.U.UPSTREAM_L2
+
+
+@pytest.mark.parametrize("numerator,denominator", [
+    (1, 0), (1, -1), (-1, 1), (2, 4), (0, 2), (True, 1), (1, 1.0),
+])
+def test_q28_refuses_malformed_fraction_claims(replay, numerator, denominator):
+    radius = F(1, 2)
+    radius._numerator = numerator
+    radius._denominator = denominator
+    sites = bound.base.source_cut_sites(replay)
+    with pytest.raises(ValueError, match="exact nonnegative canonical"):
+        bound.conditional_rows(replay, input_radii=((cut, radius) for cut in sites))
+    with pytest.raises(ValueError, match="exact nonnegative input"):
+        bound.conditional_rows(replay, radius)
+    with pytest.raises(ValueError, match="SSA101 alignment"):
+        bound.conditional_rows(replay, alignment_l2=radius)
+    with pytest.raises(ValueError, match="centered component-one"):
+        bound.centered_sensitivity_rows(replay, radius)

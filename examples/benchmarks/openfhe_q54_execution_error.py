@@ -18,11 +18,11 @@ No caller digest, status bit, or measurement is accepted as evidence.
 """
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from fractions import Fraction as F
 from functools import cache
 from hashlib import sha256
-from math import prod
+from math import gcd, prod
 from pathlib import Path
 from struct import unpack_from
 import sys
@@ -327,17 +327,57 @@ def _regenerate_replay(source):
                   tuple(phase[3] for phase in candidate.phases))
 
 
+def _copy_replay(replay):
+    # Fraction.__deepcopy__ returns self, but Python allows its private
+    # numerator and denominator to be reassigned. Seed independent leaves.
+    memo = {}
+
+    def copy_rationals(value):
+        if type(value) is F:
+            memo[id(value)] = F(value.numerator, value.denominator)
+        elif isinstance(value, tuple):
+            for item in value:
+                copy_rationals(item)
+        elif is_dataclass(value):
+            for field in fields(value):
+                copy_rationals(getattr(value, field.name))
+
+    copy_rationals(replay)
+    return deepcopy(replay, memo)
+
+
 def generated_replay():
-    return deepcopy(_regenerate_replay(_PROVIDER.read_text()))
+    return _copy_replay(_regenerate_replay(_PROVIDER.read_text()))
+
+
+def _same_replay_value(candidate, trusted):
+    # Walk the closed replay schema before comparing leaves. In particular,
+    # never pass a cached value to caller-defined equality.
+    if type(candidate) is not type(trusted):
+        return False
+    if type(trusted) is F:
+        numerator = getattr(candidate, "numerator", None)
+        denominator = getattr(candidate, "denominator", None)
+        return (type(numerator) is int and numerator == trusted.numerator
+                and type(denominator) is int and denominator == trusted.denominator)
+    if isinstance(trusted, tuple):
+        return len(candidate) == len(trusted) and all(
+            _same_replay_value(a, b) for a, b in zip(candidate, trusted, strict=True)
+        )
+    if is_dataclass(trusted):
+        return all(_same_replay_value(getattr(candidate, field.name, None), getattr(trusted, field.name))
+                   for field in fields(trusted))
+    return candidate == trusted
 
 
 def _trusted_replay(replay):
     # Compare every field to independent source/wire regeneration. Use only
-    # the regenerated object for arithmetic, never the supplied containers.
+    # a detached copy of the regenerated object for arithmetic, never the
+    # supplied containers or the cached graph itself.
     generated = _regenerate_replay(_PROVIDER.read_text())
-    prior.require(type(replay) is Replay and replay == generated,
+    prior.require(_same_replay_value(replay, generated),
                   "generated replay differs from trusted source and wire")
-    return generated
+    return _copy_replay(generated)
 
 
 def _switch_noise(towers):
@@ -479,6 +519,18 @@ def source_cut_sites(replay):
     return tuple(dict.fromkeys(cut for head in replay.heads for cut in head.input_cuts))
 
 
+def _snapshot_radius(radius, message):
+    if type(radius) is int:
+        prior.require(radius >= 0, message)
+        return radius
+    prior.require(type(radius) is F, message)
+    numerator = getattr(radius, "numerator", None)
+    denominator = getattr(radius, "denominator", None)
+    prior.require(type(numerator) is int and type(denominator) is int
+                  and numerator >= 0 and denominator > 0 and gcd(numerator, denominator) == 1, message)
+    return F(numerator, denominator)
+
+
 def _bind_input_radii(replay, entries):
     """Bind conditional claims to a trusted replay before any propagation."""
     expected = {cut: cut for cut in source_cut_sites(replay)}
@@ -493,9 +545,7 @@ def _bind_input_radii(replay, entries):
                       and cut in expected, "mismatched generated input cut")
         canonical = expected[cut]
         prior.require(canonical not in radii, "duplicate generated input cut")
-        prior.require(type(radius) in (F, int) and radius >= 0,
-                      "input cut sup radii must be exact nonnegative rationals")
-        radii[canonical] = radius
+        radii[canonical] = _snapshot_radius(radius, "input cut sup radii must be exact nonnegative canonical rationals")
     prior.require(radii.keys() == expected.keys(), "missing generated input cut")
     return radii
 
@@ -506,9 +556,10 @@ def conditional_rows(replay, radii):
 
 
 def _conditional_rows(replay, radii):
-    prior.require(radii.keys() == cut_sites(replay).keys(), "missing or mismatched phase/head/cut radii")
-    prior.require(all(type(r) in (F, int) and r >= 0 for r in radii.values()),
-                  "cut radii must be exact nonnegative rationals")
+    expected = cut_sites(replay)
+    prior.require(radii.keys() == expected.keys(), "missing or mismatched phase/head/cut radii")
+    radii = {site: _snapshot_radius(radii[site], "cut radii must be exact nonnegative canonical rationals")
+             for site in expected}
     increments = []
     for left, right in zip(replay.heads[::2], replay.heads[1::2], strict=True):
         total = (prior.ROW_NORM * E + 39 * N / D)  # independently encrypted fourfold skip
@@ -523,8 +574,7 @@ def _conditional_rows(replay, radii):
 def reciprocal_rows(replay, switch_sup):
     """Isolate degree-one Q27 switch error; hold resident V and W exact."""
     replay = _trusted_replay(replay)
-    prior.require(type(switch_sup) in (F, int) and switch_sup >= 0,
-                  "conditional switch sup must be an exact nonnegative rational")
+    switch_sup = _snapshot_radius(switch_sup, "conditional switch sup must be an exact nonnegative canonical rational")
     radii = dict.fromkeys(cut_sites(replay), 0)
     radii.update({(head.phase, head.index, 125, head.cut_digests[-1]): _reciprocal_radius(head, 0, switch_sup)
                   for head in replay.heads})

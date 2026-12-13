@@ -137,6 +137,50 @@ def test_substituted_replay_refuses_before_arithmetic(replay):
         bound.conditional_rows(forged, dict.fromkeys(bound.cut_sites(forged), 0))
 
 
+def test_replay_fraction_leaves_and_row_results_are_detached(replay):
+    caller = bound.generated_replay()
+    reference = bound._trusted_replay(replay)
+    caller_leaves = (
+        caller.clear_rows[0], caller.heads[0].caps[0], caller.heads[0].reciprocal[0].clear,
+        caller.heads[0].weight_inputs[0], caller.projections[0].weight_l2,
+        caller.projections[0].encoded_l2, caller.projections[0].baby_gain, caller.projections[0].max_weight_sum,
+    )
+    for leaf in caller_leaves:
+        leaf._denominator = 0
+    assert bound.generated_replay() == reference
+    with pytest.raises(ValueError, match="differs from trusted"):
+        bound._trusted_replay(caller)
+    reference.clear_rows[0]._numerator = 0
+    radii = dict.fromkeys(bound.cut_sites(replay), 0)
+    rows = bound.conditional_rows(replay, radii)
+    rows[0]._numerator = 0
+    assert bound._ceil_units(bound.conditional_rows(replay, radii)[0]) == 173560616
+
+
+def test_replay_validation_does_not_invoke_caller_leaf_equality(replay):
+    class Forged:
+        def __eq__(self, other):
+            pytest.fail("caller-defined equality received trusted replay data")
+
+    forged = replace(replay, clear_rows=(Forged(), *replay.clear_rows[1:]))
+    with pytest.raises(ValueError, match="differs from trusted"):
+        bound._trusted_replay(forged)
+
+
+@pytest.mark.parametrize("numerator,denominator", [
+    (1, 0), (1, -1), (-1, 1), (2, 4), (0, 2), (True, 1), (1, 1.0),
+])
+def test_q24_and_q27_refuse_malformed_fraction_claims(replay, numerator, denominator):
+    radius = F(1, 2)
+    radius._numerator = numerator
+    radius._denominator = denominator
+    radii = dict.fromkeys(bound.cut_sites(replay), radius)
+    with pytest.raises(ValueError, match="exact nonnegative canonical"):
+        bound.conditional_rows(replay, radii)
+    with pytest.raises(ValueError, match="exact nonnegative canonical"):
+        bound.reciprocal_rows(replay, radius)
+
+
 def test_conservative_rounding_and_same_sign_window():
     assert bound._l2_upper((F(3), F(4))) == 5
     assert bound._l2_upper((bound.UNIT, bound.UNIT)) == 2 * bound.UNIT

@@ -219,7 +219,7 @@ def _rows(replay, input_radii, delayed, alignment_l2, alignment_sup=0):
 
 
 def _input_radii(replay, common, entries):
-    base.prior.require(type(common) in (F, int) and common >= 0, "expected exact nonnegative input radius")
+    common = base._snapshot_radius(common, "expected exact nonnegative input radius")
     if entries is None:
         return dict.fromkeys(base.source_cut_sites(replay), common)
     base.prior.require(common == 0, "cannot combine common and explicit input radii")
@@ -236,14 +236,21 @@ def conditional_rows(replay, input_radius=0, *, delayed=True, alignment_l2=None,
     base.prior.require(type(delayed) is bool, "expected explicit arm")
     if alignment_l2 is None:
         alignment_l2 = base._round_l2()
-    base.prior.require(type(alignment_l2) in (F, int) and 0 <= alignment_l2 <= base._round_l2(),
-                       "expected exact SSA101 alignment L2 within generic bound")
+    message = "expected exact SSA101 alignment L2 within generic bound"
+    alignment_l2 = base._snapshot_radius(alignment_l2, message)
+    base.prior.require(alignment_l2 <= base._round_l2(), message)
     return _rows(replay, _input_radii(replay, input_radius, input_radii), delayed, alignment_l2)
 
 
+def _checked_centered_cap(cap):
+    message = "expected exact centered component-one root cap in [0,N/2]"
+    cap = base._snapshot_radius(cap, message)
+    base.prior.require(cap <= F(base.N, 2), message)
+    return cap
+
+
 def _centered_alignment_sup(cap):
-    base.prior.require(type(cap) in (int, F) and 0 <= cap <= F(base.N, 2),
-                       "expected exact centered component-one root cap in [0,N/2]")
+    cap = _checked_centered_cap(cap)
     # c0's normalized centered remainder costs N/2 in sup. For c1 use
     # the hypothesized all-root cap C and the unchanged matching secret.
     return (F(base.N, 2) + base.S * cap) / base.D
@@ -252,10 +259,10 @@ def _centered_alignment_sup(cap):
 def centered_sensitivity_rows(replay, cap, input_radius=0, *, input_radii=None):
     """Assume C on all six heads and input radii as in conditional_rows."""
     generated = base._trusted_replay(replay)
+    alignment_sup = _centered_alignment_sup(cap)
     # Propagate once on retained W and eight times on the SSA110 window.
     # No sqrt(8) for a sup input; relinearization/rotation still use L2.
-    return _rows(generated, _input_radii(generated, input_radius, input_radii),
-                 True, 0, _centered_alignment_sup(cap))
+    return _rows(generated, _input_radii(generated, input_radius, input_radii), True, 0, alignment_sup)
 
 
 @lru_cache(maxsize=1)
@@ -314,7 +321,7 @@ def _synthetic_remainders(replay):
 
 def _check_synthetic_remainders(replay, samples, cap, *, size=base.N):
     generated = base._trusted_replay(replay)
-    _centered_alignment_sup(cap)
+    cap = _checked_centered_cap(cap)
     # Regenerate synthetic identities and coefficient words: no arbitrary
     # records, caller status, selective heads or adaptive sample selection.
     expected = _synthetic_remainders(generated)
