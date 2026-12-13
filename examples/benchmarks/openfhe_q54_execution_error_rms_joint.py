@@ -72,10 +72,10 @@ def _charges(intercept, fresh_bound, h_l1, w_l1, gain, secret_cap):
     # ||H||1 * C0; each c1 term uses Cauchy-Schwarz on the matched support.
     # Fresh and the raw intercept already include their downstream gains.
     drop_factor = gain * DERIVATIVE / UNIT
-    return Charges(intercept, fresh_bound, drop_factor * C0 * h_l1,
+    return Charges(F(*intercept.as_integer_ratio()), F(*fresh_bound.as_integer_ratio()), drop_factor * C0 * h_l1,
                    drop_factor * WEIGHTED_R1 * secret_cap,
                    gain * qkv.E * GAMMA_INPUT * w_l1,
-                   gain * qkv.WIDTH * qkv.E * POST_GAMMA, RESIDUAL)
+                   gain * qkv.WIDTH * qkv.E * POST_GAMMA, F(*RESIDUAL.as_integer_ratio()))
 
 
 def _l1_norms(weights, gamma):
@@ -101,11 +101,21 @@ class Phase:
     local_wrap_bits: int
 
 
-@cache
 def _inputs():
+    # Validate the live provider even when the numerical replay is warm.
+    drops.energy._check_provider()
+    qkv._check_source(qkv.base._PROVIDER.read_text())
     require((qkv.ROWS, qkv.WIDTH, U.HIDDEN, qkv.ORBIT, qkv.PERIOD) == (4, 1024, 896, 65536, 4096)
             and drops.UNIT == UNIT and qkv.E == FRESH_RADIUS == fresh.FRESH
             and qkv.V_GATE == repack.PILOT, "joint RMS/QKV contract differs")
+    gain, phases = _input_values()
+    return F(*gain), tuple(Phase(prefix, *(F(*ratio) for ratio in radii), headroom)
+                           for prefix, radii, headroom in phases)
+
+
+@cache
+def _input_values():
+    """Cache only integer limbs; replay and caller Fractions never alias."""
     _, raw = qkv.replay()
     fresh_bounds = fresh.compare(FRESH_RADIUS)
     staged, binding, skip = U._generated_composition_operands()
@@ -140,10 +150,10 @@ def _inputs():
         global_kv = qkv_phase.all_slots(POST_GAMMA)
         require(global_kv <= qkv.KV_GATE and physical_support(PILOT_SLOT, rows).size == U.HIDDEN,
                 "joint global KV gate or physical pilot support differs")
-        phases.append(Phase(prefix, qkv_phase.selected_floor, fresh_phase.fresh,
-                            h_l1, w_l1, pilot_h, pilot_w, global_kv, headroom))
+        radii = (qkv_phase.selected_floor, fresh_phase.fresh, h_l1, w_l1, pilot_h, pilot_w, global_kv)
+        phases.append((prefix, tuple(radius.as_integer_ratio() for radius in radii), headroom))
     _, gamma, output = qkv._profiles()
-    return gamma.gain * output.gain, tuple(phases)
+    return (gamma.gain * output.gain).as_integer_ratio(), tuple(phases)
 
 
 @dataclass(frozen=True)

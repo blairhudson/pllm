@@ -69,3 +69,47 @@ def test_joint_pilots_split_repack_and_gate_neighbors():
     assert below.passes and not above.passes
     assert below.selected_radius < joint.qkv.V_GATE < above.selected_radius
     assert max(above.resident) < joint.repack.GATE  # The source V gate is binding here.
+
+
+def test_returned_fraction_tampering_cannot_turn_failing_cap_into_pass():
+    baseline = joint.compare(12500)
+    limit = joint.secret_limit().as_integer_ratio()
+    radius = baseline.selected_radius.as_integer_ratio()
+    global_kv = baseline.global_kv.as_integer_ratio()
+    for phase in (*baseline.selected, *baseline.pilot):
+        phase.raw_qkv._numerator = 0
+        phase.fresh._numerator = 0
+        phase.residual._numerator = 0
+    baseline.global_kv._numerator = 0
+    assert baseline.selected_radius < joint.qkv.V_GATE
+
+    replay = joint.compare(12500)
+    assert not replay.passes
+    assert replay.selected_radius == F(*radius)
+    assert replay.global_kv == F(*global_kv)
+    assert all(phase.residual == F("0.006e-6") for phase in replay.selected)
+    assert joint.secret_limit() == F(*limit)
+
+
+@pytest.mark.parametrize(("before", "after", "error"), [
+    ("unary_dense_stride = 4", "unary_dense_stride = 8", "Q54 QKV unary dense geometry differs"),
+    ("case KeyStage::Norm: return {4, 32, 64, 256, 512, 2048};",
+     "case KeyStage::Norm: return {4, 32, 64, 256, 512};", "wrong provider Norm key inventory"),
+])
+def test_warm_comparison_and_limit_revalidate_provider(tmp_path, monkeypatch, before, after, error):
+    source = joint.qkv.base._PROVIDER.read_text()
+    provider = tmp_path / "provider_probe.cpp"
+    provider.write_text(source)
+    monkeypatch.setattr(joint.qkv.base, "_PROVIDER", provider)
+    baseline, limit = joint.compare(12500), joint.secret_limit()
+
+    assert source.count(before) == 1
+    provider.write_text(source.replace(before, after))
+    with pytest.raises(ValueError, match=error):
+        joint.compare(12500)
+    with pytest.raises(ValueError, match=error):
+        joint.secret_limit()
+
+    provider.write_text(source)
+    assert joint.compare(12500) == baseline
+    assert joint.secret_limit() == limit
