@@ -140,7 +140,8 @@ def test_no_false_pass_for_ambiguous_or_out_of_cap_remainder():
 
 def test_cached_directed_plan_cannot_turn_dense_rejection_into_fit():
     size = bound.base.N
-    q, h = bound._SYNTHETIC_Q29, bound._SYNTHETIC_H
+    profile = bound._remainder_profile(32)
+    q, h = profile.basis[28], profile.h
     word = (q // 2) * pow(h, -1, q) % q
     limb = [0] + [word] * (size - 1)
     plan = bound._directed_plan(size)
@@ -159,21 +160,126 @@ def test_cached_directed_plan_cannot_turn_dense_rejection_into_fit():
     assert 41721 < lo <= hi < 41722
 
 
-def test_six_head_synthetic_binding_refuses_substitutions(replay):
-    samples = bound._synthetic_remainders(replay)
-    assert len(bound._check_synthetic_remainders(replay, samples, 500, size=32)) == 6
+def test_inverse_odd_ntt_matches_literal_evaluation_order():
+    prime, root = 97, 8  # 8**8 == -1 mod 97.
+    polynomial = (3, -4, 5, -6, 7, -8, 9, -10)
+    odds = (1, 9, 5, 13, 3, 11, 7, 15)
+    words = tuple(sum(c * pow(root, i * odd, prime) for i, c in enumerate(polynomial)) % prime for odd in odds)
+    expected = [c % prime for c in polynomial]
+    assert bound._inverse_odd_ntt(words, prime, root) == expected
+    natural = tuple(words[odds.index(odd)] for odd in sorted(odds))
+    assert bound._inverse_odd_ntt(natural, prime, root) != expected
+    assert bound._inverse_odd_ntt(words, prime, pow(root, -1, prime)) != expected
+
+
+def test_full_degree_synthetic_remainders_match_every_independent_centered_word(replay, monkeypatch):
+    reference = bound._centered_remainder_bounds
+    seen = []
+
+    def check_words(limb, q, h, size):
+        ordinal = len(seen)
+        prefix, head = 4 + ordinal // 2, ordinal % 2
+        expected = {0: prefix * (q // 100) + head, size // 16: -(q // 50), 3 * size // 16: q // 70}
+        for i, word in enumerate(limb):
+            assert (h * word + q // 2) % q - q // 2 == expected.get(i, 0)
+        result = reference(limb, q, h, size)
+        seen.append(result[1])
+        return result
+
+    monkeypatch.setattr(bound, "_centered_remainder_bounds", check_words)
+    check = bound.SyntheticRemainderCheck(replay, 500)
+    for sample in check.samples():
+        check.observe(sample)
+    cap, rows = check.finish()
+    assert len(seen) == 6 and cap == max(seen)
+    assert F(8, 100) < cap < F(95, 1000)
+    assert rows == bound.centered_sensitivity_rows(replay, cap)
+    assert max(rows) < bound.U.UPSTREAM_L2
+    with pytest.raises(ValueError, match="spent"):
+        check.finish()
+
+
+def test_synthetic_remainders_reject_owner_epoch_order_metadata_and_word_mutations(replay, monkeypatch):
+    def fail(*args):
+        pytest.fail("arithmetic began before the cut was bound")
+
+    monkeypatch.setattr(bound, "_inverse_odd_ntt", fail)
+    for spec in ("owner", "epoch", "order", "level", "limb", "component", "consumer", "layout",
+                 "phase", "ssa", "basis", "root", "scale", "h", "noncanonical", "retagged words", "extent"):
+        check = bound.SyntheticRemainderCheck(replay, 500, size=32)
+        first, second, *_ = check.samples()
+        site = first.site
+        profile = site.profile
+        changed = {
+            "owner": replace(first, owner=second.owner),
+            "epoch": replace(first, epoch=object()),
+            "order": second,
+            "level": replace(first, site=replace(site, level=25)),
+            "limb": replace(first, site=replace(site, limb=29)),
+            "component": replace(first, site=replace(site, component=0)),
+            "consumer": replace(first, site=replace(site, consumer=104)),
+            "layout": replace(first, site=replace(site, layout="natural")),
+            "phase": replace(first, site=replace(site, cut=replace(site.cut, phase=replace(site.cut.phase, source="wrong")))),
+            "ssa": replace(first, site=replace(site, cut=replace(site.cut, ssa=102))),
+            "basis": replace(first, site=replace(site, profile=replace(profile, basis=profile.basis[::-1]))),
+            "root": replace(first, site=replace(site, profile=replace(profile, root=1))),
+            "scale": replace(first, site=replace(site, profile=replace(profile, a30=profile.a30 + 1))),
+            "h": replace(first, site=replace(site, profile=replace(profile, h=profile.h + 1))),
+            "noncanonical": replace(first, words=(profile.basis[28], *first.words[1:])),
+            "retagged words": replace(first, words=second.words),
+            "extent": replace(first, words=first.words[:-1]),
+        }[spec]
+        with pytest.raises(ValueError, match="differs|words differ"):
+            check.observe(changed)
+        with pytest.raises(ValueError, match="spent"):
+            check.observe(first)
+
+
+def test_synthetic_remainders_burn_on_replay_premature_finish_and_failure(replay, monkeypatch):
+    def fail(*args):
+        pytest.fail("rows used before all six cuts completed")
+
+    monkeypatch.setattr(bound, "_rows", fail)
+    check = bound.SyntheticRemainderCheck(replay, 500, size=32)
+    first, second, *_ = check.samples()
+    with pytest.raises(ValueError, match="already issued"):
+        check.samples()
+    check.observe(first)
+    with pytest.raises(ValueError, match="order"):
+        check.observe(first)
+    with pytest.raises(ValueError, match="spent"):
+        check.observe(second)
+    check = bound.SyntheticRemainderCheck(replay, 500, size=32)
+    first = next(check.samples())
+    with pytest.raises(ValueError, match="incomplete"):
+        check.finish()
+    with pytest.raises(ValueError, match="spent"):
+        check.observe(first)
+    check = bound.SyntheticRemainderCheck(replay, 0, size=32)
+    first = next(check.samples())
     with pytest.raises(ValueError, match="definite rejection"):
-        bound._check_synthetic_remainders(replay, samples, 0, size=32)
-    for changed in (samples[:-1], (*samples[:-1], samples[0]), samples[::-1]):
-        with pytest.raises(ValueError, match="binding differs"):
-            bound._check_synthetic_remainders(replay, changed, 500, size=32)
-    first = samples[0]
-    for field, value in (("ssa", 102), ("component", 0), ("source_towers", 29), ("target_towers", 27),
-                         ("q29", first.q29 - 2), ("h", first.h + 1), ("terms", ()),
-                         ("phase", replace(first.phase, source="wrong"))):
-        changed = (replace(first, **{field: value}), *samples[1:])
-        with pytest.raises(ValueError, match="binding differs"):
-            bound._check_synthetic_remainders(replay, changed, 500, size=32)
+        check.observe(first)
+    with pytest.raises(ValueError, match="spent"):
+        check.observe(first)
+    check = bound.SyntheticRemainderCheck(replay, F(8, 100), size=32)
+    samples = list(check.samples())
+    for sample in samples[:4]:
+        check.observe(sample)
+    with pytest.raises(ValueError, match="definite rejection"):
+        check.observe(samples[4])
+    with pytest.raises(ValueError, match="spent"):
+        check.finish()
+    check = bound.SyntheticRemainderCheck(replay, 500, size=32)
+    first = next(check.samples())
+
+    def interrupted(*args):
+        raise RuntimeError("injected inverse NTT failure")
+
+    monkeypatch.setattr(bound, "_inverse_odd_ntt", interrupted)
+    with pytest.raises(RuntimeError, match="injected"):
+        check.observe(first)
+    with pytest.raises(ValueError, match="spent"):
+        check.observe(first)
 
 
 def test_centered_sup_charged_once_on_w_and_eightfold_on_window(replay, monkeypatch):

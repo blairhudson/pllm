@@ -28,14 +28,16 @@ key selection, or publication decision feeds this experiment.
 """
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction as F
 from functools import lru_cache
 from math import prod
 from struct import unpack_from
+from time import perf_counter
 
 from examples.benchmarks import openfhe_q54_execution_error as base
 from examples.benchmarks import openfhe_q54_lift_bound as directed
+from examples.benchmarks.openfhe_q54_switch_oracle import _bit_reversed_odd
 
 
 U = base.upstream
@@ -44,8 +46,11 @@ _PRIME_LIMIT = 2**43
 _COEFF_SCALE_LIMIT = 2**86  # also covers a30*h before the Q30 alignment
 _Q27_PRODUCT_LIMIT = prod(U._Q24_MODULI) * _PRIME_LIMIT**3
 _DIGITS = (27, 1)
-# Public stand-ins for arithmetic tests only: neither is the actual q29/h.
-_SYNTHETIC_Q29, _SYNTHETIC_H = U._Q24_MODULI[-1], U._Q24_MODULI[-2]
+# Public test-only continuation of the known Q24 prefix, not the actual
+# FLEXIBLEAUTO q25..q30, roots, scales or scalar encoder result.
+_TEST_BASIS = (*U._Q24_MODULI, 4398044938241, 4398021869569, 4398021345281,
+               4398018723841, 4398010859521, 4398007713793)
+_TEST_ROOT = 1201710583264  # 7^((q29-1)/(2*N)) mod q29, order exactly 2*N
 
 
 @dataclass(frozen=True)
@@ -300,43 +305,172 @@ def _centered_remainder_bounds(limb, q29, h, size):
 
 
 @dataclass(frozen=True)
-class SyntheticRemainder:
-    phase: base.Phase
-    head: int
-    ssa: int
-    component: int
-    source_towers: int
-    target_towers: int
-    q29: int
+class _RemainderProfile:
+    size: int
+    basis: tuple[int, ...]
+    root: int
+    a30: int
+    a28: int
+    a27: int
+    real_big29: int
     h: int
-    # Specified nonzero coefficient words, all other coefficients zero.
-    terms: tuple[tuple[int, int], ...]
 
 
-def _synthetic_remainders(replay):
-    return tuple(SyntheticRemainder(head.phase, head.index, 101, 1, 30, 28, _SYNTHETIC_Q29, _SYNTHETIC_H,
-                                    ((head.phase.prefix, 23 + head.index), (17 + head.index, 901)))
-                 for head in replay.heads)
+def _remainder_profile(size):
+    base.prior.require(type(size) is int and 16 <= size <= base.N and size & (size - 1) == 0,
+                       "invalid generated q29 ring size")
+    q28, q29 = _TEST_BASIS[27:29]
+    root = pow(_TEST_ROOT, base.N // size, q29)
+    # Exercise nearest-positive integer rounding with a nonintegral
+    # RealBig29/a30. The chosen nominal scales give both gains exactly one.
+    return _RemainderProfile(size, _TEST_BASIS, root, q29, q28, q28, q29 * q28 + q29 // 4, q28)
 
 
-def _check_synthetic_remainders(replay, samples, cap, *, size=base.N):
-    generated = base._trusted_replay(replay)
-    cap = _checked_centered_cap(cap)
-    # Regenerate synthetic identities and coefficient words: no arbitrary
-    # records, caller status, selective heads or adaptive sample selection.
-    expected = _synthetic_remainders(generated)
-    base.prior.require(type(samples) is tuple and samples == expected, "synthetic remainder binding differs")
-    bounds = []
-    for sample in expected:
-        limb = [0] * size
-        for index, word in sample.terms:
-            base.prior.require(index < size, "synthetic coefficient extent differs")
-            limb[index] = word
-        lower, upper = _centered_remainder_bounds(limb, sample.q29, sample.h, size)
-        verdict = directed.classify(lower, upper, cap)
+def _check_remainder_profile(profile):
+    q28, q29 = profile.basis[27:29]
+    base.prior.require(len(profile.basis) == 30 and len(set(profile.basis)) == 30
+                       and all(q % (2 * profile.size) == 1 for q in profile.basis)
+                       and all(q < _PRIME_LIMIT for q in profile.basis[24:])
+                       and 0 < profile.root < q29 and pow(profile.root, profile.size, q29) == q29 - 1,
+                       "generated q29 ordered basis or primitive root differs")
+    # Pocklington with known factor 2**21 of q29-1 (> sqrt(q29)).
+    # 7**((q29-1)/2) == -1 makes the gcd witness valid for this odd q29.
+    factor = 2**21
+    base.prior.require((q29 - 1) % factor == 0 and factor**2 > q29
+                       and pow(7, (q29 - 1) // 2, q29) == q29 - 1,
+                       "generated q29 primality witness differs")
+    a30, a28, a27 = profile.a30, profile.a28, profile.a27
+    base.prior.require(all(base.D <= a <= 2**42 * F(10001, 10000) for a in (a30, a28, a27))
+                       and 0 < profile.h < _PRIME_LIMIT
+                       and profile.h == (2 * profile.real_big29 + a30) // (2 * a30)
+                       and abs(F(a30 * profile.h, q29 * a28) - 1) <= base.DRIFT
+                       and abs(F(a28**2, q28 * a27) - 1) <= base.DRIFT,
+                       "generated q29 scale or rounded alignment scalar differs")
+
+
+def _inverse_odd_ntt(words, q, root):
+    """Invert bit-reversed odd-root words using an exact radix-2 transform."""
+    size = len(words)
+    output = list(words)
+    inverse_root = pow(root, -1, q)
+    width = 1
+    while width < size:
+        step = pow(inverse_root, size // width, q)
+        twiddle = 1
+        for offset in range(width):
+            for left in range(offset, size, 2 * width):
+                right = left + width
+                a, b = output[left], output[right] * twiddle % q
+                output[left], output[right] = (a + b) % q, (a - b) % q
+            twiddle = twiddle * step % q
+        width *= 2
+    # Undo the negacyclic twist and divide by N, folded into one multiplier.
+    factor = pow(size, -1, q)
+    for index, word in enumerate(output):
+        output[index] = word * factor % q
+        factor = factor * inverse_root % q
+    return output
+
+
+@dataclass(frozen=True)
+class _RemainderSite:
+    cut: base.InputCut
+    profile: _RemainderProfile
+    level: int = 24
+    consumer: int = 103
+    component: int = 1
+    limb: int = 28
+    degree: int = 1
+    layout: str = "bit-reversed-odd-evaluation"
+
+
+@dataclass(frozen=True)
+class _RemainderSample:
+    site: _RemainderSite
+    epoch: object
+    owner: object
+    words: tuple[int, ...]
+
+
+def _fixture_terms(cut, profile):
+    q = profile.basis[28]
+    # Known centered post-h terms, spread across three monomials; the signs
+    # exercise unsigned-to-centered conversion. The constant distinguishes cuts.
+    return ((0, cut.phase.prefix * (q // 100) + cut.head),
+            (profile.size // 16, -(q // 50)),
+            (3 * profile.size // 16, q // 70))
+
+
+@lru_cache(maxsize=2)
+def _fixture_order(size):
+    return tuple(odd % 32 for odd in _bit_reversed_odd(size))
+
+
+def _fixture_words(site):
+    profile = site.profile
+    q, root = profile.basis[28], profile.root
+    undo_h = pow(profile.h, -1, q)
+    terms = tuple((index, coefficient * undo_h % q) for index, coefficient in _fixture_terms(site.cut, profile))
+    points = tuple(sum(c * pow(root, index * odd, q) for index, c in terms) % q for odd in range(32))
+    return tuple(points[odd] for odd in _fixture_order(profile.size))
+
+
+class SyntheticRemainderCheck:
+    """One-use synthetic six-head sequence; no native owner or epoch claims."""
+
+    def __init__(self, replay, maximum, *, size=base.N):
+        self._replay = base._trusted_replay(replay)
+        self._maximum = _checked_centered_cap(maximum)
+        profile = _remainder_profile(size)
+        _check_remainder_profile(profile)
+        cuts = tuple(head.input_cuts[1] for head in self._replay.heads)
+        base.prior.require(tuple((cut.phase.prefix, cut.head, cut.ssa, cut.towers) for cut in cuts)
+                           == tuple((p, h, 101, 30) for p in (4, 5, 6) for h in (0, 1)),
+                           "generated SSA101 coverage differs")
+        self._sites = tuple(_RemainderSite(cut, profile) for cut in cuts)
+        self._epoch = object()
+        self._owners = tuple(object() for _ in cuts)
+        self._issued = False
+        self._next = 0
+        self._upper = []
+
+    def samples(self):
+        base.prior.require(not self._issued and self._next == 0, "synthetic q29 samples already issued or spent")
+        self._issued = True
+        return (self._sample(i) for i in range(len(self._sites)))
+
+    def _sample(self, index):
+        site = self._sites[index]
+        cut = replace(site.cut, phase=replace(site.cut.phase))
+        public = replace(site, cut=cut, profile=replace(site.profile))
+        return _RemainderSample(public, self._epoch, self._owners[index], _fixture_words(site))
+
+    def observe(self, sample):
+        index, self._next = self._next, None
+        base.prior.require(index is not None and index < len(self._sites), "spent synthetic q29 sequence")
+        site = self._sites[index]
+        base.prior.require(type(sample) is _RemainderSample and sample.epoch is self._epoch
+                           and sample.owner is self._owners[index] and base._same_replay_value(sample.site, site),
+                           "synthetic q29 owner, epoch, order or metadata differs")
+        q = site.profile.basis[site.limb]
+        words = sample.words
+        base.prior.require(type(words) is tuple and len(words) == site.profile.size
+                           and all(type(word) is int and 0 <= word < q for word in words)
+                           and words == _fixture_words(site), "synthetic q29 evaluation words differ")
+        limb = _inverse_odd_ntt(words, q, site.profile.root)
+        lower, upper = _centered_remainder_bounds(limb, q, site.profile.h, site.profile.size)
+        verdict = directed.classify(lower, upper, self._maximum)
         base.prior.require(verdict == "fit", f"synthetic directed q29 cap: {verdict}")
-        bounds.append(upper)
-    return tuple(bounds)
+        self._upper.append(upper)
+        self._next = index + 1
+
+    def finish(self):
+        index, self._next = self._next, None
+        base.prior.require(index == len(self._sites), "incomplete or spent synthetic q29 sequence")
+        cap = max(self._upper)
+        alignment_sup = _centered_alignment_sup(cap)
+        rows = _rows(self._replay, _input_radii(self._replay, 0, None), True, 0, alignment_sup)
+        return cap, rows
 
 
 def main():
@@ -378,9 +512,14 @@ def main():
     cap = base.prior.floor_cap(lambda radius: max(_rows(replay, _input_radii(replay, radius, None), True, 0)), base.UNIT,
                                10**9, target=target)
     print("Common V/SSA101/SSA102 cap with exact SSA101 rounding (floor in 1e-12):", cap)
-    synth_upper = _check_synthetic_remainders(sample, _synthetic_remainders(replay), 500)
-    print("Synthetic only: max six-head directed q29 root upper (ceil in 1e-12):",
-          base._ceil_units(max(synth_upper)))
+    start = perf_counter()
+    synthetic = SyntheticRemainderCheck(sample, 500)
+    for cut in synthetic.samples():
+        synthetic.observe(cut)
+    synth_cap, synth_rows = synthetic.finish()
+    print(f"Synthetic q29: six ordered cuts fit; {6 * base.N} evaluation words; {perf_counter() - start:.2f}s.")
+    print("Synthetic only: aggregate q29 root upper / worst exact-cut conditional row (ceil in 1e-12):",
+          base._ceil_units(synth_cap), base._ceil_units(max(synth_rows)))
     for cap in (2148, 2149):
         rows = centered_sensitivity_rows(sample, cap)
         print(f"Centered remainder sensitivity, C={cap}, exact cuts (ceil in 1e-12):",
