@@ -1,25 +1,25 @@
 # Seed 643: conditional value reduction → Q21
 
 **Stop at the Q23 rotations.** Even granting exact weights, values and
-reciprocal at their respective inputs, the deterministic HYBRID error
-allowance below is too large for this transfer. This is failure of a
-sufficient bound, not evidence of actual error. The target 9/1000 is
-provisional (`fd972854`, pending independent review). No runtime error,
+reciprocal at their respective inputs, the generic HYBRID error allowance
+is too large for this transfer. This is failure of a sufficient bound.
+The 9/1000 target comes from the conditional
+[projection transfer](q54_projection_bound.md). No runtime error,
 authentication, trained-domain or admission conclusion follows.
 
 ## Cut and indexing
 
 Use `b32bf1cd7a683d51fbfc4a22a153a950d8c1f2d1`, generated 4/1/1,
-OpenFHE `b59e1f291965f14fbee5172cd83a20f5b856204f`, and the clear
-wire checked below. Compare mathematical decryption to the exact clear
-program enclosed by `_replay_candidate`. With N=131072, index odd roots
-by exponent ±5^j mod 2N, j=0..65535. Sparse clear slots repeat at
-j mod 4096 (stride 16 in coefficients); include both signs, all 16
-replicas and both 2048-slot halves. Positive rotation h reads j+h mod
-65536 on the same sign. Errors need not repeat. In each 32-slot feature
-plane lane 4d+r has token (d+r) mod 8. The eight-term window starting
-there can cross a feature or replica boundary. Never fold it back into
-the starting plane or discard inactive rows.
+OpenFHE `b59e1f291965f14fbee5172cd83a20f5b856204f`, and the pinned clear
+wire checked by the experiment. Compare mathematical decryption to the
+exact clear program enclosed by `_replay_candidate`. With N=131072,
+index odd roots by exponent ±5^j mod 2N, j=0..65535. Sparse clear slots
+repeat at j mod 4096 (stride 16 in coefficients); include both signs,
+all 16 replicas and both 2048-slot halves. Positive rotation h reads
+j+h mod 65536 on the same sign. Errors need not repeat. In each 32-slot
+feature plane lane 4d+r has token (d+r) mod 8. The eight-term window
+starting there can cross a feature or replica boundary. Never fold it
+back into the starting plane or discard inactive rows.
 
 `provider_probe.cpp::evaluate_packed_block`, `evaluate_packed_plan` and
 `ckks_diagonal_chain.py::mean_centered_attention_context` give the same
@@ -46,20 +46,20 @@ are separate input obligations, even though I depends on W.
 Assume honest modular operations, matching keys, no centered wrap,
 REAL native64 FLEXIBLEAUTO composite degree one, HYBRID 54Q/20P with
 27 towers per digit, noise scale one, no reduced noise. Require exact
-scale words within 2^42(1±0.0001), and relative drift ≤d below for
+scale words within 2^42(1±0.0001), and relative drift ≤d=2e-12 for
 both a_n²/(q_n a_(n-1)) at product rescales and
 a_n h/(q_(m+1) a_m) at alignments (q_n the last Qn prime).
-Require packed c error ≤e at every root. These are predicates, not
-estimates from bit sizes or metadata checks.
+Require packed c error ≤e=2^-29 at every root. These are predicates,
+not estimates from bit sizes or metadata checks.
 
 Use the same conditional secret cap S=4096, coefficient noise cap 39,
-centered rescale and unsigned ApproxModDown assumptions as `fd972854`.
-Require product Q24/P ≤2^-140. At Q24,23,22 only one active digit:
+centered rescale and unsigned ApproxModDown assumptions as the projection
+bound. Require product Q24/P ≤2^-140. At Q24,23,22 only one active digit:
 lift coefficients <24 Q24, evaluation-key noise convolution divided
 by P costs ≤24·39·N²·2^-140 in unscaled whole-root L2. Two P lifts
-below 20P per coefficient cost ≤20N(1+S) by Parseval. Hence K below
-per rotation, K/D per relinearization before drift, R per rescale
-in **whole-root L2**, also bounding sup. No independence needed.
+below 20P per coefficient cost ≤20N(1+S) by Parseval. Hence K per
+rotation, K/D per relinearization before drift, R per rescale, all in
+**whole-root L2**, also bounding sup. No independence needed.
 
 For the earlier cut take W,V,I exact to isolate local costs. W alignment
 error consists of pointwise drift d|W| and one L2 remainder R. Multiply
@@ -69,84 +69,97 @@ by Cauchy–Schwarz on distinct indices. Each first-stage switch error
 appears at four distinct indices, each second-stage at two and each
 last-stage at one: total multiplier ≤2+2√2+4 <8.83. This gives `z0`
 plus `8.83*k` for a candidate per-switch L2 cap k. At the later cut
-instead let Z and I have arbitrary complex sup radii z and i. `end`
-includes cross terms, both remaining branches' rescales, final switch
-and rescale. All constants upward except scale floor D.
+instead let Z and I have arbitrary complex sup radii z and i. The
+end transfer includes cross terms, both remaining branches' rescales,
+final switch and rescale.
 
 ## Checkpoint-free reproduction
 
-Run from repository root with `PYTHONPATH=python uv run --no-project
---with numpy --with msgpack python -B` and the following input. Profile
-the existing interval replay at return to avoid a second clear program.
+Run from the repository root:
 
-```python
-import sys
-from fractions import Fraction as F
-import numpy as np
-from examples.benchmarks import openfhe_fixed_upstream as u
-
-s,b,key = u._generated_composition_operands()
-candidate = u._checked_generated_candidate(s,b,key)
-u._split_generated_candidate(candidate)
-assert u._CLEAR_PLAN == 'b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0'
-seen = []
-def inspect(frame,event,arg):
-    if event != 'return' or frame.f_code is not u._program.__code__:
-        return
-    f = frame.f_locals
-    if f['prefix'] is None:
-        return
-    ids = (2,103,125,126,133,137,138)
-    assert [f['levels'][j] for j in ids] == [24,27,23,23,23,22,21]
-    assert np.all(np.frombuffer(f['records'][137-3],'<f8',offset=6) == 1.9388229855976111)
-    bounds = [F(float(np.max(np.abs(f['values'][j])))) for j in ids]
-    I,T = (F(147,1000),20) if f['prefix']==4 else (F(1506,1000),2)
-    assert all(x <= y for x,y in zip(bounds,[F(759,1000),2,I,2,2,T,1]))
-    seen.append((f['prefix'],bounds))
-sys.setprofile(inspect)
-try:
-    report,_ = u._replay_candidate(s,b,candidate.wire,candidate)
-finally:
-    sys.setprofile(None)
-assert report['status']=='deterministic-slack' and [p for p,_ in seen]==[4,4,5,5,6,6]
-N,S,D,d,e = 131072,4096,2**42*F(9999,10000),F(2,10**12),F(1,2**29)
-K = (20*N*(1+S)+F(24*39*N*N,2**140))/D
-R = N*(1+S)/(2*D)
-g = 1+d
-z0 = 8*(g*2*d+2*d)+F(2829,1000)*(g*(F(759,1000)*R+K/D)+R)
-def end(z,i):
-    def phase(I,T):
-        t = g*8*((2+e)*z+2*e)+T*d+R
-        a = g*i+I*d+R
-        return g*(I*t+T*a+t*a+K/D)+d+R
-    return max(phase(F(147,1000),20),phase(F(1506,1000),2))
-def floor_cap(cost):
-    low,high = 0,10**9
-    while high-low>1:
-        mid = (high+low)//2
-        if cost(F(mid,10**12)) <= F(9,1000):
-            low = mid
-        else:
-            high = mid
-    assert cost(F(low,10**12)) <= F(9,1000) < cost(F(high,10**12))
-    return low
-early = lambda k: end(z0+F(883,100)*k,0)
-print(floor_cap(lambda r:end(r,r)), floor_cap(lambda z:end(z,0)), floor_cap(early))
-print(K*10**12//1, early(K)*10**12//1)
+```sh
+PYTHONPATH=python uv run --no-project --with numpy --with msgpack \
+  python -B -m examples.benchmarks.openfhe_q54_error_bound
 ```
+
+The experiment observes the existing clear interval replay at return. It
+checks the serialized suffix against the audited source schedule, enumerates
+physical switch fanout separately from replay, and checks root rotation
+against multiplication of odd exponents for both signs and all replicas.
+The exact transfer uses rational bounds and keeps prefill and decode distinct.
 
 Results rounded down in units of 10^-12:
 
 * **334254204** common Q23 sup radius for Z and I; **362071654**
   for Z if I is exact before alignment. The next unit fails each
-  inequality. Keep prefill and decode separate: the largest T and
-  largest I occur in different phases.
+  inequality. The largest T and largest I occur in different phases.
 * **6596063** per physical rotation in whole-root L2 with exact
   W,V,I before alignment, retaining K for relinearizations. The
   available generic K is **2442246521**; substituting it gives an
   error allowance of **527248707602**, versus **9000000000**.
 
-Before tracing W back through scores, tighten the Q23 rotation/reduction
-bound or directly bound Z and I jointly. A smaller switch allowance must
-leave room for nonzero input errors as well. Exceeding these thresholds
-rejects only this inequality, not alternative transfers.
+## Bias-aware discriminator (modeled hypotheses)
+
+At each odd root let `r` be the absolute least residue of its exponent
+modulo `2N`. Additionally assume:
+
+* The actual matching secret satisfies `|s(root)| <= min(400*r, 1500)`
+  at every root, with the evaluation/permutation convention used by the
+  switches. This shape is a predicate on the key in use. A successful
+  `S=4096` check, or the sampler event in the projection derivation, does
+  not establish it.
+* For **both actual** unsigned P lifts of **every physical switch** in
+  this reduction, divide each coefficient by P, then subtract 10 from
+  every coefficient. The centered polynomial has root sup at most `C`
+  (first test `C=5000`). These are assertions about the lifts subtracted
+  by the actual `ApproxModDown`, after the audited automorphisms. No
+  samples, iid lift hypothesis, or independence across switches or
+  components is assumed; adaptive reuse of a key would not justify
+  such a model.
+
+For the bias term, `|sum_{k=0}^{N-1} root^k| = csc(pi*r/(2N))`. Its
+integer upper bound is `ceil(c*N/r)` with `c=637/1000` for `r<=1024`
+(use `sin(x)>=x-x^3/6` and `3.14159<pi<22/7`), and `c=1` elsewhere
+(use `sin(x)>=2*x/pi`). Multiply by `10*(1+min(400*r,1500))`.
+Switch errors propagate to offsets `0,4,...,24` with multiplicities
+`[3,2,2,1,2,1,1]`; after applying these rotations the maximum summed bias
+is `1008668620` at exponents `±1`. Sum the remaining 12 terms with
+`1501*C + 24*39*N^2/2^140` each and divide by `D`. Retain generic
+relinearization and rescale bounds with `S=1500`; eight distinct same-sign
+source roots contribute at most `sqrt(8)/sqrt(2)=2` times whole-root L2
+by conjugacy.
+
+With exact W, V, I, `C=5000` gives `Z < 0.000328541` and a Q21
+allowance `< 0.008017475`. At the same exact-input cut the last integer
+`C` satisfying `0.009` is **14955**; with a stricter `0.0085` cut it is
+**9889**, leaving `0.0005` at the output to investigate upstream error.
+This gap is not itself a W, V or I radius. The next integer fails each
+respective inequality.
+
+### Can a verified lift bound be obtained?
+
+The generic coefficient envelope alone cannot imply either ceiling: it
+allows all normalized coefficients equal to 19, for example. Subtracting
+10 leaves root magnitude `9*csc(pi/(2N))` at exponent 1. This example
+separates the inequalities without claiming those coefficients occur in
+an actual switch.
+
+A candidate lawful source is evaluator-local verification: recover each
+unsigned lift using the actual `ApproxSwitchCRTBasis` sum from the
+evaluator's ordered P residues (a centered CRT representative is not the
+lift), then bound the centered all-root sup with a directed transform.
+Direct checking needs up to 84 degree-131072 transforms for this cut
+(six head invocations × seven physical switches × two components).
+Compare a verified maximum against **9889** for the reserved cut; a
+verified lower bound above **14955** rules out the integer-cap model even
+with exact inputs. Measure transform cost before proposing this as
+practical. The evaluator need not receive the secret; its owner must
+establish the separate root-shaped norm predicate. Raw operands, lifts
+and secret coefficients need not cross roles. Any result used by another
+party still needs independent verification and binding to the actual
+operation and execution. This experiment establishes neither such a
+verified source nor its runtime cost.
+
+Actual encoder/scale checks, ordered basis and no-wrap checks, the
+secret and lift predicates, nonzero upstream radii and independent
+execution verification remain open. No protected proof is emitted.
