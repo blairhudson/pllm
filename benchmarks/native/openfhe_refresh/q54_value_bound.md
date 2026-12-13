@@ -992,8 +992,9 @@ limb with `ModReduceInternalInPlace(…, 1)`, check the Q23 basis and
 degree 1, exact pre-reset `A24²/q23`, and relative drift to `A23`
 before setting the nominal scale and rejoining SSA 134–138.
 
-The 412/389-tower quote already counts resident K/V once, the
-distinct sibling, and raw-result allocation before retirement.
+The 412/389-tower quote represents 824/778 MiB of two-component
+payload. It counts resident K/V once, the distinct sibling, and
+raw-result allocation before retirement.
 During the raw add, two distinct Q24 operands and a new Q24 result
 can coexist (144 MiB of coefficient payload); a reference alias is
 not a second payload. During chained rotations, the original input,
@@ -1001,11 +1002,33 @@ preceding intermediate, and next result may also coexist. At
 `N=131072` each native64 limb is 1 MiB: an extra Q24 pair is
 48 MiB and a Q24P20 digit, extended pair, and down pair are
 44/88/48 MiB. The prior 308 MiB rotation and 390 MiB product
-estimates against 416 MiB assume serial HYBRID scratch and no
-additional rotation clone, rival context, or key ingress. For the
-Q27/Q24 multiply, input alignment can copy both operands (102 MiB),
-and multiplication can produce three Q24 polynomials (72 MiB)
-before relinearization. These are source-based payload assumptions,
-not an allocator peak or a grant of host admission. Key/cache
-residency, phase retirement, and physical overlap must be checked
-before any encrypted run.
+estimates apply to the Q24 interval. The full attention estimate
+peaks at 410 MiB of scratch against 416 MiB at Q42 SSA 15/22;
+product scratch peaks at 397 MiB at SSA 3. For the Q27/Q24
+multiply, input alignment can copy both operands (102 MiB), and
+multiplication can produce three Q24 polynomials (72 MiB) before
+relinearization. The combined 7,907,067,180 B host estimate remains
+conditional on NTT caches and retirement of owners and temporaries.
+The 3,159,039,018 B disk estimate against 3,221,225,472 B excludes
+capture storage. These are source estimates, not measurements or
+admission to an encrypted run.
+
+A separately scoped allocator and owner census needs timestamps and
+allocation lifetimes inside OpenFHE's multiply and HYBRID rotate
+calls at SSA 3, 15, 22, 126 and each physical switch at 127/129/130/132.
+At the shared evaluator boundary, count live ciphertext identities
+with the resident K/V and sibling, immediately after raw SSA 133
+allocation, after its drop, and after last-use retirement. These
+observations must cover the allocator peaks inside the calls, which
+cannot be inferred from the evaluator's input and output alone.
+
+For separate stream parity, the exact seam is between the raw
+state check and `ModReduceInternalInPlace` at SSA 133, and again
+after the drop but before nominal scale reset. An independent
+centered-drop oracle should compare both components and every
+retained limb in coefficient order: subtract the centered residue
+of the removed limb and multiply by the inverse of its modulus in
+each retained limb. The measurement and parity protocols need their
+own resource and custody review; this slice adds no instrumentation,
+shadow ciphertext or capture path. Any live integration still owes
+the existing 15-stage key retirement and finish barrier.
