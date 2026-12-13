@@ -956,3 +956,18 @@ The supervisor charges the trailer and report workspace and checks scratch
 emptiness, role exits and retirement before publication. Only aggregate
 comparisons reach JSON. Default full and fresh-tail result frames are
 unchanged. Native diagnostic execution remains unqualified.
+
+#### First staged native diagnostic attempt
+
+At frozen source `d9c9cda74621529a71454ae3eb21686503948d1f`, the serial
+OpenFHE 1.6.1 adapter and locked, offline Cargo 1.85.1 Release probe and
+Rust test executable built successfully. The launch script stopped with
+exit 1 before running the Rust role-shape test: its executable glob
+matched both the Cargo probe and the test executable, failing the
+single-match assertion. Cargo had printed the exact test artifact
+`release/deps/pllm_openfhe_refresh_probe-8ea0e990a95942d7`.
+
+No native test or encrypted control ran. The post-stop process check
+found no matching native build or Q54 processes. The two parser checks,
+all six decode comparisons, resource acceptance and the 24,576-slot
+numeric verdict remain unmeasured for this diagnostic attempt.
