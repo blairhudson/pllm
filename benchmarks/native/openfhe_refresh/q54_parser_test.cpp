@@ -592,21 +592,68 @@ void check_generated_q54_reply_retirement(const CryptoContext<DCRTPoly>& context
     session.front() = 1;
     const auto transcript = q54_reply_transcript(context, session, epoch);
     require(transcript.bytes() == (72ULL << 20) + 48, "Q54 reply spool quote differs");
+    const auto fresh = q54_reply_transcript(context, session, epoch, true);
+    require(fresh.bytes() == transcript.bytes() && fresh.root() != transcript.root(),
+            "fresh-tail reply did not preserve geometry and split its transcript");
+    auto replay_session = session;
+    replay_session.back() ^= 1;
+    require(fresh.root() != q54_reply_transcript(context, replay_session, epoch, true).root(),
+            "fresh-tail reply accepted a different session");
+    const auto sealed_admission = q54_admission_binding();
+    auto fresh_admission = q54_admission_binding(true);
+    require(fresh_admission.front() == '\x02' && fresh_admission.size() + 12 == sealed_admission.size(),
+             "wrong fresh-tail admission selector or tower schedule");
+    const auto diagnostic_admission = q54_admission_binding(true, true);
+    require(diagnostic_admission.front() == '\x03' && diagnostic_admission.substr(1) == fresh_admission.substr(1),
+             "wrong diagnostic admission selector or schedule");
+    fresh_admission.append(32, 'c');
+    std::istringstream wrong_mode(std::string(1, q54_fresh_epoch.admit) + fresh_admission);
+    expect_refusal(context, "generated Q54 fresh tail evaluator binding mismatch",
+                   [&] { q54_fresh_epoch.read_admission(wrong_mode, diagnostic_admission); });
+    const auto balanced_admission = q54_admission_binding(true, true, true);
+    require(balanced_admission.front() == '\x04' && balanced_admission.substr(1) == diagnostic_admission.substr(1),
+            "wrong balanced MLP selector or schedule");
+    for (const auto& other : {fresh_admission, diagnostic_admission + std::string(32, 'c')}) {
+        std::istringstream wrong_balance(std::string(1, q54_fresh_epoch.admit) + other);
+        expect_refusal(context, "generated Q54 fresh tail evaluator binding mismatch",
+                       [&] { q54_fresh_epoch.read_admission(wrong_balance, balanced_admission); });
+    }
+    std::istringstream wrong_default(std::string(1, q54_fresh_epoch.admit) + balanced_admission + std::string(32, 'c'));
+    expect_refusal(context, "generated Q54 fresh tail evaluator binding mismatch",
+                   [&] { q54_fresh_epoch.read_admission(wrong_default, diagnostic_admission); });
+    const auto balanced_session = q54_fresh_epoch.confirmation(balanced_admission, epoch);
+    const auto diagnostic_session = q54_fresh_epoch.confirmation(diagnostic_admission, epoch);
+    require(q54_reply_transcript(context, balanced_session, epoch, true).root() !=
+                q54_reply_transcript(context, diagnostic_session, epoch, true).root(),
+            "balanced MLP did not bind private replies");
+    std::istringstream invalid_plan(std::string(q54_fresh_plan_bytes, '\0'));
+    expect_refusal(context, "generated Q54 provider plan pin differs",
+                   [&] { read_generated_q54_plan(invalid_plan, context, true, true); });
+    std::istringstream stale(std::string(1, q54_fresh_epoch.admit) + sealed_admission);
+    expect_refusal(context, "generated Q54 fresh tail evaluator binding mismatch",
+                   [&] { q54_fresh_epoch.read_admission(stale, q54_admission_binding(true)); });
+    require(q54_epoch.confirmation(fresh_admission, epoch) != q54_fresh_epoch.confirmation(fresh_admission, epoch),
+            "fresh-tail epoch lacks domain separation");
 
-    const auto skip_digest = [&](uint64_t word) {
+    const auto operand_digest = [&](Q54RequestOperand role, uint64_t word) {
         auto skip = synthetic_q54_operand(context, epoch, 20);
         skip->GetElements().front().GetAllElements().front()[0] = NativeInteger(word);
         std::stringstream wire(std::ios::in | std::ios::out | std::ios::binary);
-        const auto written = write_q54_request_operand(wire, context, epoch, 0, Q54RequestOperand::Skip, skip);
+        const auto written = write_q54_request_operand(wire, context, epoch, 0, role, skip);
         skip.reset();
         RecordDigest verified{};
-        auto decoded = read_q54_request_operand(wire, context, epoch, 0, Q54RequestOperand::Skip, &verified);
+        auto decoded = read_q54_request_operand(wire, context, epoch, 0, role, &verified);
         require_end_of_key_stream(wire);
         require(written == verified, "Q54 request transcript did not bind verified frame");
         return verified;
     };
-    const auto input = bind_q54_reply_inputs(session, skip_digest(0));
-    require(input != bind_q54_reply_inputs(session, skip_digest(1)), "changed Q54 ciphertext replayed input digest");
+    const auto skip = Q54RequestOperand::Skip;
+    const auto residual = Q54RequestOperand::FreshResidual;
+    const auto input = bind_q54_reply_inputs(session, operand_digest(skip, 0));
+    require(input != bind_q54_reply_inputs(session, operand_digest(skip, 1)), "changed Q54 ciphertext replayed input digest");
+    const auto fresh_input = operand_digest(residual, 0);
+    require(fresh_input != operand_digest(skip, 0) && fresh_input != operand_digest(residual, 1),
+            "fresh-tail ciphertext replayed the input digest");
 
     GeneratedQ54ReplyPair replies{synthetic_q54_operand(context, epoch, 10),
                                   synthetic_q54_operand(context, epoch, 2)};
@@ -752,8 +799,27 @@ void check_generated_q54_descriptor_boundaries(const CryptoContext<DCRTPoly>& co
         require_generated_q54_pipes(std::array{other[0]}, std::array{O_RDONLY});
     });
     expect_refusal(context, "wrong generated Q54 descriptor type or access mode", [&] {
-        require_generated_q54_plan_fd(other[0]);
+        require_generated_q54_plan_fd(other[0], false);
     });
+    // Sparse placeholder: this boundary checks only descriptor shape, not plan contents.
+    char name[] = "pllm-q54-plan.XXXXXX";
+    const OwnedProbeFd writer(mkstemp(name));
+    require(writer.get() >= 0, "could not create Q54 plan descriptor fixture");
+    const OwnedProbeFd reader(open(name, O_RDONLY));
+    require(unlink(name) == 0 && reader.get() >= 0, "could not open and unlink Q54 plan descriptor fixture");
+    for (const bool fresh_tail : {false, true}) {
+        const off_t length = fresh_tail ? 3640120 : 107584483;
+        require(ftruncate(writer.get(), length) == 0, "could not size Q54 plan descriptor fixture");
+        require_generated_q54_plan_fd(reader.get(), fresh_tail);
+        expect_refusal(context, "invalid generated Q54 provider plan length or offset", [&] {
+            require_generated_q54_plan_fd(reader.get(), !fresh_tail);
+        });
+        require(lseek(reader.get(), 1, SEEK_SET) == 1, "could not move Q54 plan descriptor offset");
+        expect_refusal(context, "invalid generated Q54 provider plan length or offset", [&] {
+            require_generated_q54_plan_fd(reader.get(), fresh_tail);
+        });
+        require(lseek(reader.get(), 0, SEEK_SET) == 0, "could not rewind Q54 plan descriptor fixture");
+    }
     other_read.close_checked("could not close Q54 descriptor fixture reader");
     GeneratedQ54Output broken(other_write.get());
     broken.stream().put('x');

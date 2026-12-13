@@ -40,6 +40,7 @@ from examples.benchmarks.openfhe_ckks_continuation import (
     TRAINED_LIVE_SCRATCH_FLOOR,
     _encode_report,
     key_spool_quote,
+    supervise_ckks_control,
 )
 from examples.benchmarks.openfhe_fixed_tail import (
     CONTINUATION_RMS_RECORDS,
@@ -62,6 +63,7 @@ from examples.benchmarks.openfhe_fixed_tail_source import (
     descriptor_operand_digest,
     enclose_fixed_tail,
 )
+from examples.benchmarks.openfhe_identity_floor_42 import error_components
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
 from examples.benchmarks.openfhe_post_mlp_42 import STRIDE, WIDTH, _pack
 from examples.benchmarks.openfhe_post_mlp_gain import MIXED_PHASES, _mixed_terminal_report, _records
@@ -71,6 +73,10 @@ from examples.benchmarks.openfhe_post_rms_single_distractor import _add, _mul, _
 from examples.benchmarks.openfhe_refresh_roles import (
     BLOCK_SCORE_TOWERS,
     BLOCK_VALUE_TOWERS,
+    _Q54_DIAGNOSTIC_BYTES,
+    _Q54_DIAGNOSTIC_RECORD,
+    _check_generated_q54_disk,
+    _generated_q54_scratch,
     _run_generated_q54_roles,
     refresh_memory_quote,
 )
@@ -118,6 +124,14 @@ _PROVIDER_PIN = (107_584_483, "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcb
                  "0b079e8b008ff3a3289c922c165916d94560c9c18ce4a927d5e26e9f288aac9e")
 _CLIENT_PIN = (196_608, "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745",
                "ca44d0ca9cafeda3534c892b443357d6c311cab241dd7d460958f3e89e56d53c")
+_FRESH_TAIL_MANIFEST = b"pllm/ckks-generated-q54-fresh-tail/v1\0"
+_CONTINUATION_TAIL = "376f8dc4d6da057686c08ddacabb302d0c89cd503c28cc7f804a14e4653c4fae"
+_FRESH_TAIL_PLAN_PIN = (3_640_120, "df75ae8fb535cffd775b2a9004effb709a8c305e7d2633f8ecedf58d3ee40fca",
+                        "2de60cd494acd9b6000cc385f27a12ff56d1a7443996d431c2678f383beb1816")
+_FRESH_TAIL_FIXTURE_PIN = (98_304, "9c05309947b9e8289f2f3e55da02ba37e261fc99adbccf704eb5225015846afe",
+                           "6a2cf370a25648b0971f369230a03cb3e5d2b79367aa6f4bbd7633473c0b8598")
+_FRESH_TAIL_EXTRA_WORKSPACE = 256 << 10
+_Q54_DIAGNOSTIC_REPORT_WORKSPACE = 8 << 10
 
 
 @dataclass(frozen=True)
@@ -564,7 +578,7 @@ def _composed_clear(staged, binding, skip, serialized, *, tail_profile=None):
     # Use the packed replay interval midpoint, which inherits its proved L2
     # bound. Keep the independent dense ideal boxes and centre for comparison.
     phases, intervals = zip(*boxes, strict=True)
-    residuals = tuple(np.clip(lower / 2 + upper / 2, lower, upper) for lower, upper in intervals)
+    residuals = _residual_midpoints(intervals)
     tail = _fixed_tail_clear(
         binding.tokens, phases, staged[4], staged[5], replay_residuals=residuals, continuation_plan=tail_plan,
     )
@@ -573,6 +587,10 @@ def _composed_clear(staged, binding, skip, serialized, *, tail_profile=None):
         tail["sha256"] = sha256(tail_plan.wire()).hexdigest()
         tail["ownership_model"] = candidate.tail_ownership
     return dict(report, status=tail["status"], tail=tail)
+
+
+def _residual_midpoints(intervals):
+    return tuple(np.clip(lower / 2 + upper / 2, lower, upper) for lower, upper in intervals)
 
 
 def _generated_composition_operands():
@@ -591,6 +609,49 @@ def _checked_generated_candidate(staged, binding, skip):
     if len(candidate.wire) != _CLEAR_BYTES or sha256(candidate.wire).hexdigest() != _CLEAR_PLAN:
         raise ValueError("generated Q54 clear plan pin differs")
     return candidate
+
+
+def _fresh_tail_material(staged, binding, candidate, *, balanced_mlp=False):
+    """Derive generated-only Q20 ingress from the pinned clear replay."""
+    tail = candidate.tail_plan.wire()
+    if sha256(tail).hexdigest() != _CONTINUATION_TAIL or not candidate.wire.endswith(tail):
+        raise ValueError("generated Q54 continuation tail pin differs")
+    plan = _require_generated_payload(
+        _FRESH_TAIL_MANIFEST + bytes.fromhex(_CLEAR_PLAN) + bytes.fromhex(_CONTINUATION_TAIL) + tail,
+        _FRESH_TAIL_PLAN_PIN, "fresh-tail provider plan",
+    )
+    # The pinned frame owns the wire now. Release its temporary 3.64 MB
+    # tail copy before the balanced replay allocates two 128 KiB tables.
+    del tail
+    replay, boxes = _replay_candidate(staged, binding, candidate.wire, candidate)
+    if replay["sha256"] != _CLEAR_PLAN or replay["status"] != "deterministic-slack":
+        raise ValueError("generated Q54 fresh-tail requires the pinned clear residual enclosure")
+    phases, intervals = zip(*boxes, strict=True)
+    residuals = _residual_midpoints(intervals)
+    for phase, residual in zip(phases, residuals, strict=True):
+        if (residual.shape != (SLOTS,) or not np.isfinite(residual).all()
+                or np.any(residual.reshape(WIDTH, STRIDE)[:, phase.rows:])):
+            raise ValueError("invalid generated Q54 fresh residual")
+    terminals = []
+    clear = _fixed_tail_clear(
+        binding.tokens, phases, staged[4], staged[5], replay_residuals=residuals,
+        continuation_plan=candidate.tail_plan, collect_terminal=terminals.append, balanced_mlp=balanced_mlp,
+    )
+    if clear["status"] != "fixed-token-pass" or clear["checked_terminal_slots"] != 24_576:
+        raise ValueError("generated Q54 fresh-tail clear qualification differs")
+    fixture = b"".join(residual.astype("<f8", copy=False).tobytes() for residual in residuals)
+    return (
+        plan,
+        _require_generated_payload(fixture, _FRESH_TAIL_FIXTURE_PIN, "fresh-tail client fixture"),
+        tuple(terminals),
+    )
+
+
+def generated_fresh_tail():
+    """Return separately pinned provider and client artifacts for the matched Q54 control."""
+    staged, binding, skip = _generated_composition_operands()
+    plan, fixture, _ = _fresh_tail_material(staged, binding, _checked_generated_candidate(staged, binding, skip))
+    return plan, fixture
 
 
 def _split_generated_candidate(candidate):
@@ -817,49 +878,189 @@ def _generated_q54_report(slots, reference):
     }
 
 
-def _read_generated_q54_fixture(path):
+def _fresh_tail_diagnostics(slots, ideal, clear):
+    """Aggregate terminal errors; caller has already checked all slots."""
+    diagnostics = []
+    for (prefix, rows), actual, ideal_phase, clear_phase in zip(
+        MIXED_PHASES, slots.reshape(3, 2, SLOTS), ideal, clear, strict=True,
+    ):
+        phase = {"prefix": prefix, "rows": rows}
+        for label, expected in (("against_ideal", ideal_phase), ("against_clear", clear_phase)):
+            phase[label] = {
+                kind: error_components(value, target, rows=rows, split_padding=True)
+                for kind, value, target in zip(("rms", "mlp"), actual, expected, strict=True)
+            }
+        diagnostics.append(phase)
+    return diagnostics
+
+
+def _q54_decode_comparison(trailer, terminal_errors):
+    """Validate ordered native metadata and pair it with existing clear padding RMS."""
+    if len(trailer) != _Q54_DIAGNOSTIC_BYTES:
+        raise ValueError("wrong generated Q54 decode diagnostic trailer size")
+    phases = []
+    for index, (scale, log_error, version, phase, terminal, level) in enumerate(
+        _Q54_DIAGNOSTIC_RECORD.iter_unpack(trailer),
+    ):
+        expected_phase, expected_terminal = divmod(index, 2)
+        if (version, phase, terminal, level) != (1, expected_phase, expected_terminal, Q - (10, 2)[expected_terminal]):
+            raise ValueError("wrong generated Q54 decode diagnostic version, order or level")
+        # Native ingress checks exact level scale; the supervisor checks the
+        # public schedule envelope without assuming the scale is exactly 2^42.
+        if not abs(scale / 2.0**SCALE_BITS - 1) < 1e-4 or not -1032 <= log_error <= 1065:
+            raise ValueError("invalid generated Q54 decode diagnostic scale or log error")
+        if terminal == 0:
+            errors = terminal_errors[phase]
+            phases.append({"prefix": errors["prefix"], "rows": errors["rows"]})
+        kind = ("rms", "mlp")[terminal]
+        padding = terminal_errors[phase]["against_clear"][kind]
+        complex_proxy = 2.0**(log_error - SCALE_BITS)
+        phases[-1][kind] = {
+            "level": level,
+            "actual_scale": scale,
+            "log_error": log_error,
+            "rounded_complex_slot_proxy": complex_proxy,
+            "estimated_injected_real_slot_rms": complex_proxy / np.sqrt(2),
+            "padding_inactive_neighbors_rms": padding["padding_inactive_neighbors"]["rms"],
+            "padding_columns_4_to_31_rms": padding["padding_columns_4_to_31"]["rms"],
+        }
+    return {"version": 1, "phases": phases}
+
+
+def _require_empty_q54_diagnostic_scratch(scratch_fd):
+    with os.scandir(scratch_fd) as entries:
+        if next(entries, None) is not None:
+            raise ValueError("generated Q54 diagnostic scratch is not empty")
+
+
+def _read_generated_q54_fixture(path, pin=_CLIENT_PIN):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb", buffering=0) as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size != _CLIENT_PIN[0]:
+        if not stat.S_ISREG(info.st_mode) or info.st_size != pin[0]:
             raise ValueError("generated Q54 client fixture size or type differs")
-        fixture = stream.read(_CLIENT_PIN[0] + 1)
-    return _require_generated_payload(fixture, _CLIENT_PIN, "client fixture")
+        fixture = stream.read(pin[0] + 1)
+    return _require_generated_payload(fixture, pin, "client fixture")
 
 
-def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *, timeout):
+def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *, timeout, fresh_tail=False,
+                                diagnostics=False, balanced_mlp=False):
     """Produce one accepted report; caller supplies the separately staged pinned artifacts."""
-    if sys.platform != "darwin" or timeout <= 0:
+    if sys.platform != "darwin" or type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
         raise ValueError("generated Q54 benchmark requires Darwin and a positive timeout")
+    if diagnostics and not fresh_tail:
+        raise ValueError("generated Q54 diagnostics require fresh tail")
+    if balanced_mlp and not diagnostics:
+        raise ValueError("generated Q54 balanced MLP requires diagnostics")
     started = monotonic()
-    fixture = _read_generated_q54_fixture(fixture_path)
-    staged, binding, skip = _generated_composition_operands()
-    # Price the existing checked candidate without splitting it into more
-    # buffers. Neither the candidate nor oracle-building operands enter the roles.
-    quote = _sealed_continuation_quote(_checked_generated_candidate(staged, binding, skip))
-    reference = _generated_q54_reference(staged, binding)
-    del staged, binding, skip
-    # Existing plan disk charge covers the supplied provider plan. Add the
-    # separately staged fixture even when it lives on a different device.
-    for key in ("disk_bytes", "conservative_disk_bytes"):
-        quote[key] += len(fixture)
-    if quote["conservative_disk_bytes"] > quote["minimum_scratch_disk_bytes"]:
-        raise ValueError("generated Q54 benchmark artifacts exceed the quoted disk floor")
     deadline = started + timeout
-    role_start = monotonic()
+    # Pinned memory components of the existing sealed 4/1/1 quote. No
+    # operands are needed for launch admission; reprice below before roles.
+    sealed_memory = refresh_memory_quote(5_624_561_664, 690_335_696)
+    sealed_memory["launch_available_bytes"] = CONTINUATION_LAUNCH_FLOOR
+    admitted_memory = sealed_memory
+    scratch_floor = TRAINED_LIVE_SCRATCH_FLOOR
+    fixture_pin = (_FRESH_TAIL_FIXTURE_PIN,) if fresh_tail else ()
+    role_mode = {"fresh_tail": True} if fresh_tail else {}
+    if diagnostics:
+        role_mode["diagnostics"] = True
+    if balanced_mlp:
+        role_mode["balanced_mlp"] = True
+    if fresh_tail:
+        # Retain the whole replay/role admission envelope. Charge another
+        # 256 KiB for the clear terminals and assessment scratch plus margin.
+        extra = _FRESH_TAIL_EXTRA_WORKSPACE
+        if diagnostics:
+            extra += 3 * _Q54_DIAGNOSTIC_BYTES + _Q54_DIAGNOSTIC_REPORT_WORKSPACE
+        admitted_memory = refresh_memory_quote(5_624_561_664, 690_335_696 + extra)
+        admitted_memory["launch_available_bytes"] = CONTINUATION_LAUNCH_FLOOR + extra * 5 // 4
 
-    def assess(slots):
-        report = _generated_q54_report(slots, reference)
+    def measure(resources):
+        work_deadline = resources.child_work_deadline(deadline)
+
+        def check_work():
+            resources.remaining(work_deadline)
+            resources.check(deadline=work_deadline)
+
+        with _generated_q54_scratch(scratch_path, resources) as scratch_fd:
+            _check_generated_q54_disk(scratch_fd, scratch_floor)
+            if diagnostics:
+                _require_empty_q54_diagnostic_scratch(scratch_fd)
+            check_work()
+            fixture = _read_generated_q54_fixture(fixture_path, *fixture_pin)
+            check_work()
+            staged, binding, skip = _generated_composition_operands()
+            check_work()
+            # Price the existing checked candidate without splitting it into
+            # more buffers. Prep is cooperative between CPU-bound calls.
+            candidate = _checked_generated_candidate(staged, binding, skip)
+            quote = _sealed_continuation_quote(candidate)
+            check_work()
+            if quote["memory"] != sealed_memory or quote["minimum_scratch_disk_bytes"] != scratch_floor:
+                raise ValueError("materialized generated Q54 quote differs from pre-preparation admission")
+            clear = ()
+            if fresh_tail:
+                _, replay_fixture, clear = _fresh_tail_material(staged, binding, candidate, balanced_mlp=balanced_mlp)
+                if replay_fixture != fixture:
+                    raise ValueError("generated Q54 fresh-tail replay fixture differs")
+                check_work()
+                quote["memory"] = admitted_memory
+                quote["common_bytes"]["client_slot_workspace"] += extra
+                key = quote["key_spool"]["coefficient_bytes_on_disk"] // 9
+                quote["fresh_tail_native_estimate"] = {
+                    "key_stage_counts": [6, 6, 6],
+                    "key_spool_coefficient_bytes": 6 * key,
+                    "key_spool_read_bytes": 6 * key,
+                    "q20_request_coefficient_bytes": 3 * 2 * RESIDUAL_TOWERS * (1 << 20),
+                    "residual_and_reply_spool_bytes": sum(quote["ciphertext_spools"][kind]
+                                                          for kind in ("residual", "replies")),
+                }
+                del replay_fixture
+            del candidate
+            # Charge the separately staged fixture even on a different device.
+            for key in ("disk_bytes", "conservative_disk_bytes"):
+                quote[key] += len(fixture)
+            if quote["conservative_disk_bytes"] > scratch_floor:
+                raise ValueError("generated Q54 benchmark artifacts exceed the quoted disk floor")
+            reference = _generated_q54_reference(staged, binding)
+            del staged, binding, skip
+            check_work()
+            _check_generated_q54_disk(scratch_fd, scratch_floor)
+            # One phase at a time: error/padding arrays, masks, norms and report.
+            assessment_bytes = sum(phase.nbytes for phase in (*reference, *clear)) + 3 * (2 * _SLOT_BYTES)
+            if diagnostics:
+                assessment_bytes += _Q54_DIAGNOSTIC_REPORT_WORKSPACE
+            role_start = monotonic()
+            result = _run_generated_q54_roles(
+                probe, fixture, plan_path, scratch_fd, quote=quote, resources=resources,
+                deadline=work_deadline, assessment_bytes=assessment_bytes, **role_mode,
+            )
+            slots, trailer = result if diagnostics else (result, None)
+            check_work()
+            report = _generated_q54_report(slots, reference)
+            if fresh_tail:
+                report.update(
+                    scope="standalone encrypted generated Q54 4/1/1 fresh tail",
+                    provider_plan_sha256=_FRESH_TAIL_PLAN_PIN[1],
+                    client_fixture_sha256=_FRESH_TAIL_FIXTURE_PIN[1],
+                    clear_candidate_sha256=_CLEAR_PLAN,
+                    continuation_tail_sha256=_CONTINUATION_TAIL,
+                    terminal_error_components=_fresh_tail_diagnostics(slots, reference, clear),
+                )
+            if diagnostics:
+                report["decode_noise_diagnostics"] = _q54_decode_comparison(
+                    trailer, report["terminal_error_components"],
+                )
+                if balanced_mlp:
+                    report["mlp_balance_exponents"] = {"up": 2, "folded_down": -2}
+                _require_empty_q54_diagnostic_scratch(scratch_fd)
+            _read_generated_q54_fixture(fixture_path, *fixture_pin)
+            _check_generated_q54_disk(scratch_fd, scratch_floor)
+        check_work()
         return dict(report, preparation_seconds=role_start - started,
                     elapsed_seconds=monotonic() - role_start, admission_estimate=quote)
 
-    # One phase at a time: error and padding arrays, plus a bounded allowance
-    # for finite masks, row norms, metrics and the small staged JSON report.
-    assessment_bytes = sum(phase.nbytes for phase in reference) + 3 * (2 * _SLOT_BYTES)
-    return _run_generated_q54_roles(
-        probe, fixture, plan_path, scratch_path, quote=quote, deadline=deadline,
-        assess=assess, stage_report=_encode_report, assessment_bytes=assessment_bytes,
-    )
+    return supervise_ckks_control(measure, admitted_memory, deadline=deadline, stage_report=_encode_report)
 
 
 def main():
@@ -867,22 +1068,36 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--continuation-pre64", action="store_true", help="opt into the bounded CPU-only tail wire")
     modes.add_argument("--generated-q54-probe", type=Path, help="run only the standalone generated 4/1/1 roles")
+    modes.add_argument("--generated-q54-fresh-tail-probe", type=Path, help="run the matched generated fresh-tail roles")
+    diagnostics = parser.add_mutually_exclusive_group()
+    diagnostics.add_argument("--generated-q54-fresh-tail-diagnostics", action="store_true",
+                             help="append aggregate REAL decode diagnostics to the generated fresh-tail report")
+    diagnostics.add_argument("--generated-q54-fresh-tail-balanced-mlp", action="store_true",
+                             help="run fresh-tail diagnostics with compensated up/down scaling")
     parser.add_argument("--provider-plan", type=Path)
     parser.add_argument("--client-fixture", type=Path)
     parser.add_argument("--scratch", type=Path)
     parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
+    if args.generated_q54_fresh_tail_diagnostics and args.generated_q54_fresh_tail_probe is None:
+        parser.error("--generated-q54-fresh-tail-diagnostics requires --generated-q54-fresh-tail-probe")
+    if args.generated_q54_fresh_tail_balanced_mlp and args.generated_q54_fresh_tail_probe is None:
+        parser.error("--generated-q54-fresh-tail-balanced-mlp requires --generated-q54-fresh-tail-probe")
     paths = (args.provider_plan, args.client_fixture, args.scratch)
-    if args.generated_q54_probe is not None:
+    probe = args.generated_q54_probe or args.generated_q54_fresh_tail_probe
+    if probe is not None:
         if any(path is None for path in paths):
-            parser.error("--generated-q54-probe requires --provider-plan, --client-fixture and --scratch")
+            parser.error("the generated Q54 probe requires --provider-plan, --client-fixture and --scratch")
         report = run_generated_q54_benchmark(
-            args.generated_q54_probe.resolve(), *paths, timeout=2700 if args.timeout is None else args.timeout,
+            probe.resolve(), *paths, timeout=2700 if args.timeout is None else args.timeout,
+            fresh_tail=args.generated_q54_fresh_tail_probe is not None,
+            diagnostics=args.generated_q54_fresh_tail_diagnostics or args.generated_q54_fresh_tail_balanced_mlp,
+            balanced_mlp=args.generated_q54_fresh_tail_balanced_mlp,
         )
         sys.stdout.write(report)
         return
     if any(path is not None for path in paths) or args.timeout is not None:
-        parser.error("role paths and timeout require --generated-q54-probe")
+        parser.error("role paths and timeout require a generated Q54 probe selector")
     print(json.dumps(generated_composition(
         tail_profile=TailProfile.CONTINUATION_PRE64 if args.continuation_pre64 else None,
     ), indent=2))

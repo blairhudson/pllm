@@ -101,246 +101,42 @@ Conditional admission (bytes unless noted):
   phase. Resident prior KV, retained R20, unspooled prior replies, changed
   key cadence or other unpriced overlap require a stop and re-quote.
 
-## Build only, after independent review and exclusive slot assignment
+## Build the probe or linked fixtures
 
-Set `REVIEWED_SOURCE` to an absolute path to the clean detached checkout,
-and `REVIEWED_COMMIT` and `REVIEWED_TREE` to the reviewed commit and tree.
-Set `PYTHON_BIN` to the reviewed existing absolute `/.venv/bin/python` entry
-point, keeping the symlink so Python selects that venv. Freeze the checkout,
-venv, serial OpenFHE source/install and Xcode inputs through build, review,
-test and shutdown. Use a fresh exclusive native slot on the pinned Darwin
-arm64 host, with no concurrent builds or native runs. Run preflight and build
-in the same shell; proceed only after comparing every pin. Set `fixture=q54-parser`
-for the new generated parser check or `fixture=q54-custody` for a separately
-authorized repetition of the custody check.
+Build the runnable Q54 probe with the [standard serial build](README.md#build-the-serial-probe).
+The no-key C++ fixtures are separate executables. To build one on Darwin arm64,
+run this from the same checkout with `OPENFHE_INSTALL` pointing to the serial
+OpenFHE 1.6.1 install:
 
 ```sh
-set -e -o pipefail
+set -e
 umask 077
-case "$fixture" in q54-parser|q54-custody) ;; *) exit 1 ;; esac
-case "$REVIEWED_SOURCE" in /*) ;; *) exit 1 ;; esac
-cd "$REVIEWED_SOURCE"
-branch="$(git branch --show-current)"
-test -z "$branch"
-test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
-test "$(git rev-parse 'HEAD^{tree}')" = "$REVIEWED_TREE"
-dirty="$(git status --porcelain --untracked-files=all)"
-test -z "$dirty"
-src="$REVIEWED_SOURCE/benchmarks/native/openfhe_refresh"
-ignored="$(git ls-files --others --ignored --exclude-standard -- python examples benchmarks/native/openfhe_refresh)"
-test -z "$ignored"
-case "$PYTHON_BIN" in /*/.venv/bin/python) ;; *) exit 1 ;; esac
-test -x "$PYTHON_BIN"
-work=/Users/blairhudson/workspace/pllm/target/openfhe-v1.6.1
-install="$work/install"
+fixture=q54-parser # or q54-custody
+case "$fixture" in
+  q54-parser) fixture_source=q54_parser_test.cpp; define=PLLM_OPENFHE_Q54_REPLY_TEST ;;
+  q54-custody) fixture_source=q54_custody_test.cpp; define=PLLM_OPENFHE_Q54_CUSTODY_TEST ;;
+  *) exit 1 ;;
+esac
+src="$PWD/benchmarks/native/openfhe_refresh"
+install="${OPENFHE_INSTALL:?set OPENFHE_INSTALL to the serial install}"
 inc="$install/include/openfhe"
-xcode=/Applications/Xcode.app/Contents/Developer
-tools="$xcode/Toolchains/XcodeDefault.xctoolchain/usr/bin"
-resource="$tools/../lib/clang/21"
-sdk="$xcode/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk"
-test "$(uname -m)" = arm64
-test "$(git -C "$work/source" rev-parse HEAD)" = b59e1f291965f14fbee5172cd83a20f5b856204f
-test "$(git -C "$work/source" rev-parse 'HEAD^{tree}')" = d377bab0e2062ff8eba59967b2e7e17a1d3441c1
-test "$(git -C "$work/source/third-party/cereal" rev-parse HEAD)" = 984e3f194862b17916536b5fade40cba6e47a6fe
-(cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
-cadbf7192ee7ea71b2f8b11794691f899e3acafafab6fe9603208f65057c6d1b  eval_key_ingress.cpp
-459855ac140887de9160f1f2139bd638afd857f62cc31fbf9928d9d6cf44d1a0  eval_key_ingress.h
-2e2be154acd1b0f685f111e4287f9df2300e6fb630210d896643c9a598848036  pipe_admission.h
-0370d633f0e80e08e4ca7f473bc2a445a3a39628c76f0b21928c87ae4aa41fbe  q54_custody_test.cpp
-PINS
-)
-if test "$fixture" = q54-parser; then
-  (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
-6b83e7556f9902feedd1ce00d00ff966a645c6ee920bc5cb6092fb626064e023  provider_probe.cpp
-f01393cd3286722eb3852f401e67edf9bf33c52ddd14a2cccb97247fa4e9d4ab  q54_parser_test.cpp
-PINS
-  )
-fi
-/usr/bin/shasum -a 256 "$install/lib/OpenFHE/OpenFHEConfig.cmake" \
-  "$install/lib/libOPENFHEpke_static.a" "$install/lib/libOPENFHEbinfhe_static.a" \
-  "$install/lib/libOPENFHEcore_static.a" "$tools/c++" "$tools/ld" \
-  "$tools/../lib/libLTO.dylib" /usr/bin/timeout
-test -z "$(find "$install/include" -type l -print)"
-(cd "$install" && LC_ALL=C find include -type f -print0 | LC_ALL=C sort -z | xargs -0 /usr/bin/shasum -a 256 | /usr/bin/shasum -a 256)
-for dir in "$sdk" "$resource" "$tools/../include"; do
-  (cd "$dir" && LC_ALL=C find . -type f -print0 | LC_ALL=C sort -z | xargs -0 /usr/bin/shasum -a 256 | /usr/bin/shasum -a 256)
-done
-```
-
-Compare the OpenFHE config and archives with the
-[serial pins](README.md#generated-42-bit-post-rmsnorm-and-mlp-control-native-run-pending).
-Check the remaining pins below, in the printed order. Stop at any mismatch.
-
-| Input | SHA-256 |
-| --- | --- |
-| Xcode `c++` | `fc5e3cbba6ad54059295cad716aacb05ace8235f5f7a6031f1d8c15d24bd6d66` |
-| Xcode `ld` | `7f7041b1bb30e5e6a815a55edf374065d5c82e1ab93f84d5b6ed5656ded24bcf` |
-| Xcode `libLTO.dylib` | `153d65d2954c9b4275f8973f9bf056a9ac47f2cbe84ef99d9913b72e3ec7ed1f` |
-| `/usr/bin/timeout` | `9369876b0b70afdb01ebbe54a83c787d9be1575bd6df806ea61febaf3f801c8d` |
-| 348 installed OpenFHE header files | `3b460a1c1c33344f42ed6dbdae1caddfa63cf37b3756307777c01b3315c0aeb3` |
-| MacOSX27.2.sdk regular files | `b079f1c00239e044a3ad2ce5aad003c39843783eaea7435afba35d0ae1dd072b` |
-| Clang 21 resource regular files | `97f2dbafc1e03369d591a11d01533ee9c52e77f197d8a815d9d54f9807acd774` |
-| Xcode toolchain `usr/include` regular files | `ceac8bcf49998cd3c0f4b575d4987bc72c5af4afe3b92da7afacc928b4255490` |
-
-Use the same `supervise_ckks_control` and `ExecutionResourceScope` launch,
-communicate and retire sequence as the [OpenFHE identity build](README.md#generated-42-bit-ckks-identity-floors).
-The unchanged policy requires 9,219,061,234 B launch availability, 1 GiB
-ongoing headroom, normal pressure, 8 GiB sampled aggregate RSS and zero growth
-in both Mach swapouts and swap used. Measure free space on the actual output
-and compiler temporary volume (the same private directory); reuse the
-existing CKKS 3 GiB scratch floor as build admission, and recheck after
-inspection. The parser build compiles `q54_parser_test.cpp` and
-`eval_key_ingress.cpp` together with `-DPLLM_OPENFHE_Q54_REPLY_TEST`.
-The custody build uses `q54_custody_test.cpp` and
-`-DPLLM_OPENFHE_Q54_CUSTODY_TEST` for both translation units. Ordinary
-builds set neither define. All other serial compiler options and linked
-objects are unchanged: 600-second timeout plus
-10-second kill grace, with a 610-second supervised stage budget and the
-existing bounded retirement. Stdout and stderr stay visible. This invocation
-compiles, links and inspects the output; it never launches the fixture.
-
-```sh
-mkdir -p "$REVIEWED_SOURCE/target"
-test ! -L "$REVIEWED_SOURCE/target"
-run="$(mktemp -d "$REVIEWED_SOURCE/target/$fixture.XXXXXXXX")"
-mkdir -m 700 "$run/scratch"
+mkdir -p target
+run="$(mktemp -d "$PWD/target/$fixture.XXXXXXXX")"
+mkdir "$run/scratch"
 bin="$run/$fixture"
-/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run" \
-  PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 \
-  VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
-  "$PYTHON_BIN" -Bs - "$PYTHON_BIN" "$run" "$bin" "$src" "$inc" \
-  "$install" "$xcode" "$tools" "$sdk" "$resource" "$fixture" <<'PY'
-import json
-from pathlib import Path
-import shutil
-import subprocess
-import sys
-
-import numpy
-import psutil
-from psutil import _psutil_osx
-from examples.benchmarks import openfhe_ckks_continuation as ckks, openfhe_refresh_roles
-from pllm.runtime import benchmark_resources, host_swap
-
-python, run, binary, src, inc, install, xcode, tools, sdk, resource, fixture = sys.argv[1:]
-source, defines = {
-    "q54-custody": ("q54_custody_test.cpp", ["-DPLLM_OPENFHE_Q54_CUSTODY_TEST"]),
-    "q54-parser": ("q54_parser_test.cpp", ["-DPLLM_OPENFHE_Q54_REPLY_TEST"]),
-}[fixture]
-checkout = Path.cwd()
-venv = Path(python).parents[1]
-assert sys.executable == python and Path(sys.prefix).resolve() == venv.resolve()
-for module, root in (
-    (ckks, checkout / "examples/benchmarks"),
-    (openfhe_refresh_roles, checkout / "examples/benchmarks"),
-    (benchmark_resources, checkout / "python/pllm/runtime"),
-    (host_swap, checkout / "python/pllm/runtime"),
-    (numpy, venv), (psutil, venv), (_psutil_osx, venv),
-):
-    assert Path(module.__file__).resolve().is_relative_to(root.resolve()), module.__name__
-
-quote = {
-    "launch_available_bytes": ckks.CONTINUATION_LAUNCH_FLOOR,
-    "host_reserve_bytes": ckks.REFRESH_HOST_RESERVE,
-    "minimum_scratch_disk_bytes": ckks.TRAINED_LIVE_SCRATCH_FLOOR,
-}
-link_map = f"{run}/link.map"
-
-def build(resources):
-    def stage(seconds, argv):
-        deadline = resources.operation_deadline(seconds)
-        child = resources.launch(subprocess.Popen, argv, stdin=subprocess.DEVNULL,
-                                 isolated_group=True)
-        resources.communicate(child, timeout=resources.remaining(deadline))
-        resources.remaining(deadline)
-        resources.retire()
-        resources.remaining(deadline)
-
-    def disk_free():
-        free = shutil.disk_usage(run).free
-        if free < quote["minimum_scratch_disk_bytes"]:
-            raise RuntimeError(f"Q54 build scratch disk below floor: {free} B free")
-        return free
-
-    before = disk_free()
-    resources.observe(launch=True)
-    preflight = resources.diagnostics()
-    print(json.dumps({"q54_build_preflight": {
-        "disk_free_bytes": before,
-        "host": preflight["last_observation"],
-        "sampled_peak_aggregate_rss_bytes": preflight["sampled_peak_aggregate_rss_bytes"],
-    }}), file=sys.stderr, flush=True)
-    stage(610, [
-        "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
-        f"TMPDIR={run}", f"DEVELOPER_DIR={xcode}",
-        "/usr/bin/timeout", "-k", "10", "600", f"{tools}/c++",
-        "-arch", "arm64", "-isysroot", sdk, "-resource-dir", resource,
-        f"-fuse-ld={tools}/ld", "-mmacosx-version-min=27.2",
-        "-O3", "-DNDEBUG", "-std=gnu++17", *defines,
-        "-isystem", inc, "-isystem", f"{inc}/core", "-isystem", f"{inc}/pke",
-        "-isystem", f"{inc}/binfhe", f"{src}/{source}",
-        f"{src}/eval_key_ingress.cpp", f"{install}/lib/libOPENFHEpke_static.a",
-        f"{install}/lib/libOPENFHEbinfhe_static.a", f"{install}/lib/libOPENFHEcore_static.a",
-        f"-Wl,-map,{link_map}", "-o", binary,
-    ])
-    stage(10, ["/usr/bin/file", binary])
-    stage(10, ["/usr/bin/otool", "-L", binary])
-    stage(10, ["/usr/bin/sed", "-n", "/^# Object files:/,/^# Sections:/p", link_map])
-    stage(10, ["/usr/bin/shasum", "-a", "256", binary])
-    return {"binary_pending_review": binary, "disk_free_bytes_before": before,
-            "disk_free_bytes_after": disk_free()}
-
-print(ckks.supervise_ckks_control(build, quote, stage_report=ckks._encode_report), end="")
-PY
+timeout -k 10 600 xcrun clang++ -arch arm64 -O3 -DNDEBUG -std=c++17 \
+  "-D$define" -isystem "$inc" -isystem "$inc/core" -isystem "$inc/pke" \
+  -isystem "$inc/binfhe" "$src/$fixture_source" "$src/eval_key_ingress.cpp" \
+  "$install/lib/libOPENFHEpke_static.a" "$install/lib/libOPENFHEbinfhe_static.a" \
+  "$install/lib/libOPENFHEcore_static.a" -o "$bin"
 ```
 
-Require exit 0 and the terminal resource report. Use the isolated group option
-only for these trusted tools, whose descendants stay in the original group.
-The direct `env` → `timeout` command is the session leader; the supervisor is
-the sole reaper. A timeout or nonzero status permits group cancellation only
-while that leader is still waitable, before any reap attempt. Success and
-failure both require an acknowledged reap and `killpg(pgid, 0)` returning
-`ESRCH`, including for children reparented between RSS samples. No group signal
-is sent after a possible reap. The check does not cover tools that detach or
-change process groups.
-
-Keep the monitor active through the bounded cleanup and late inspections.
-Only acknowledged retirement, fresh observations, monitor join and custody
-handoff release the terminal report. An error or missing report leaves the
-artifact unaccepted; keep the slot and frozen inputs until custody is resolved.
-Do not retry or infer retirement from the timeout wrapper's exit.
-
-On failure after an isolated launch attempt, the supervisor makes one
-best-effort stderr write (`pllm.ckks_failure_custody.v1`, followed by a JSON
-object; at most 4 KiB). `state` reflects recorded `RELEASED` or `QUARANTINED`;
-interrupted cleanup or unavailable projection yields `UNKNOWN`.
-`cleanup_returned` distinguishes a return from an interruption. The evidence
-contains fixed started/ack/error bits for retire, monitor stop/join and release
-preparation, history flags, and the recorded controller PID. Monitor retirement
-requires both physical join and recorded exit; a join-call acknowledgement alone
-is insufficient.
-
-Launches are latest first, capped at five with explicit overflow and unknown
-flags. Check attribution by PGID and matching `(pid, birth time)`, acknowledged
-wait with recorded exit status, and acknowledged group absence (`ESRCH`).
-`group_kill.ack` records only a return, which can include a no-op; it is not
-proof of signal delivery. The line contains no command arguments, paths,
-payloads or exception text. It cannot release custody or publish a report.
-Missing evidence (including a failed write), overflow, or an unresolved
-retirement check requires independent disposition before reuse.
-
-The failed `PrATnMiW` snapshot and logs remain frozen and the slot remains
-held. The recorded `WNOWAIT` exit 1 has no surviving attributable PID/PGID
-and does not prove reap, `ESRCH` or monitor retirement. Require contemporaneous
-retirement evidence or explicit owner-authorized independent recovery and
-disposition; a future run, diagnostic or process scan cannot certify that
-past launch.
-
-Review the resulting Mach-O arm64 type, link map (OpenFHE objects only from
-the three exact static archives) and `otool -L` output (only `/usr/lib/` or
-`/System/Library/` dylibs; no OpenFHE or OpenMP). Bind the fresh executable
-digest during that review. A failed status, unresolved process or wrong
-identity blocks the test.
+Both translation units use the fixture's define. A normal probe build uses
+neither. Before linked fixture execution, record the commit, inspect the
+executable with `file` and `otool -L` (arm64 and only system dylibs), and
+bind its digest as `REVIEWED_BINARY_SHA256`. Use the checkout and its commit
+and tree for the run's `REVIEWED_SOURCE`, `REVIEWED_COMMIT`, and `REVIEWED_TREE`.
+Set `PYTHON_BIN` to the existing absolute venv interpreter path.
 
 ## Test separately after fresh executable binding and exclusive authorization
 
@@ -818,45 +614,25 @@ it writes exactly 24,576 finite little-endian binary64 values through one
 even complete stdout remains private until the parent accepts both exact
 zero exits, clean EOF, and supervisor handoff.
 
-For a **future separately authorized build-only stage**, use the same frozen
-Darwin arm64 source/toolchain/serial installation preflight above, with
-fresh private `run` storage. Check the ordinary bin inputs in addition to
-the fixture source pins. Run the ordinary adapter and Rust link commands in
-order, with exclusive supervision and no fixture defines:
+For the optional Rust role-shape check, build the test executable using the
+adapter and variables from the [standard serial build](README.md#build-the-serial-probe):
 
 ```sh
-(cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
-6a3dcc84a8d543275e8c7b866feb0ee3859cc24049f23f74cf33c29b5702e3eb  src/main.rs
-460f0fdf85c91082798dc2a0051c89fdbf7f689a3e2fb387d0f0e1cd10449542  build.rs
-b6ce16cb94b50a7e4a8e0529375d86e5703e2aeb63a4cc0f11827da65a4de8f2  CMakeLists.txt
-b5bc846fa0b041c91359191117df5417085a81d7186ec8cd1a0361ef34f91617  Cargo.toml
-6c7bd6e692ee41823807a59739a3bc21bd84c9cdd6b465347cafa22844ba221a  Cargo.lock
-PINS
-)
-unset PLLM_OPENFHE_OPENMP_LIBRARY CXXFLAGS RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
-uv tool run --offline --from cmake==3.31.10 cmake -S "$src" -B "$run/ingress" \
-  -DCMAKE_BUILD_TYPE=Release -DOpenFHE_DIR="$install/lib/OpenFHE" \
-  -DCMAKE_CXX_COMPILER="$tools/c++" -DCMAKE_OSX_SYSROOT="$sdk"
-uv tool run --offline --from cmake==3.31.10 cmake --build "$run/ingress" --parallel 1
-PLLM_OPENFHE_PROBE_LIBDIR="$run/ingress" PLLM_OPENFHE_LIBDIR="$install/lib" \
-  CARGO_TARGET_DIR="$run/cargo" cargo +1.85.1 build --offline --locked --release -j1 \
-  --manifest-path "$src/Cargo.toml"
-PLLM_OPENFHE_PROBE_LIBDIR="$run/ingress" PLLM_OPENFHE_LIBDIR="$install/lib" \
-  CARGO_TARGET_DIR="$run/cargo" cargo +1.85.1 test --offline --locked --release -j1 \
-  --manifest-path "$src/Cargo.toml" --bin pllm-openfhe-refresh-probe --no-run
+PLLM_OPENFHE_PROBE_LIBDIR="$run/adapter" PLLM_OPENFHE_LIBDIR="$install/lib" \
+  CARGO_TARGET_DIR="$run/cargo" rustup run 1.85.1 cargo test --offline --locked \
+  --release -j 1 --manifest-path "$src/Cargo.toml" --bin pllm-openfhe-refresh-probe --no-run
 ```
 
-Review the adapter, normal bin, Rust test artifact and fixture binary pins
-before any launch. Separately authorize the Rust test artifact with
+Bind the Rust test artifact before running it with
 `--exact generated_q54_role_tests::only_exact_role_shapes_are_accepted`
-and the existing supervised `fixture=q54-parser` selectors
+and use the supervised `fixture=q54-parser` selectors
 `check_q54_generated_parser` and `check_generated_q54_reply_retirement`.
 The reply selector adds descriptor mode/type and pair-alias refusals,
 borrowed descriptor retention, EPIPE flush refusal, and exact LE output
 from staged synthetic slots. These tests require no keys and do not execute
 either encrypted role.
 
-### Generated 4/1/1 benchmark driver (source and CPU mocks only)
+### Generated 4/1/1 benchmark driver
 
 `examples.benchmarks.openfhe_fixed_upstream` has an explicit
 `--generated-q54-probe` mode. It requires the ordinary standalone probe
@@ -897,9 +673,8 @@ in addition to the existing plan charge: conservative disk becomes
 3,159,235,626 B within the unchanged 3 GiB free-space floor on the scratch
 device. These are estimates, not observed allocator residency or RSS.
 
-For a future build grant, use the frozen `fixture=q54-parser` build-only
-packet and the CMake / locked Cargo build-only packet above; review their
-artifacts separately. Under a separate no-key grant run
+Build the probe with the standard serial recipe and build a `q54-parser`
+fixture for the no-key controls. Bind each executable for its run. Run
 `check_q54_generated_parser` with both pinned inputs and
 `check_generated_q54_reply_retirement` with no inputs, using the existing
 isolated selector packet and exact PASS/LF/EOF checks. Run the exact Rust
@@ -914,3 +689,434 @@ fresh private scratch; this is a local benchmark:
   --provider-plan "$run/inputs/provider.plan" \
   --client-fixture "$run/inputs/client.fixture" --scratch "$PRIVATE_SCRATCH"
 ```
+
+#### First uninterrupted encrypted request
+
+One local generated seed-643 request ran with the probe and generated inputs
+from `b32bf1cd` and Python supervision from `dadd45ab`. The normal CLI above
+used `--timeout 2700` with one scope covering preparation and both roles.
+The launcher exited zero with empty stderr. Both roles exited zero, result
+EOF and process retirement were verified, the monitor joined, and post-run
+source, artifact and input checks held. The private scratch directory was
+empty after the run.
+
+All 24,576 slots were finite and checked. The accepted result was a numeric
+miss (`numeric_pass: false`):
+
+| Phase (prefix, rows) | Worst active RMS relative L2 (limit `1e-7`) | Max MLP absolute (limit `5e-5`) | RMS padding (limit `1e-7`) | MLP padding (limit `1e-7`) |
+| --- | ---: | ---: | ---: | ---: |
+| (4, 4) | 1.27226e-7 | 6.86223e-7 | 1.77659e-7 | 1.03514e-7 |
+| (5, 1) | 1.44767e-7 | 6.31150e-7 | 9.61008e-8 | 1.23975e-7 |
+| (6, 1) | 1.47965e-7 | 6.52850e-7 | 9.20486e-8 | 9.97556e-8 |
+
+Every active RMS row exceeded `1e-7`; full MLP passed in all three phases.
+Preparation took 0.379 s and work plus assessment took 1,298.0 s. Pre-final
+100 ms samples measured peak aggregate RSS of 5,850,202,112 B against the
+8 GiB cap, minimum available memory of 13,766,836,224 B, normal memory
+pressure and zero swap-used or Mach swapout growth. This is one sampled
+generated run, without trained inputs or fresh-key replication.
+
+### Matched generated Q54 fresh-tail control
+
+The fresh-tail selector runs the same sealed tail on three fresh symmetric
+Q20 encryptions (one each for prefill 4, decode 5, and decode 6). The clear
+inputs are the midpoint of each residual interval from the pinned `b61ff17a…`
+candidate replay. The provider parses the exact `376f8dc4…` continuation tail
+after a separate generated-only manifest and the two full provenance digests.
+The 3,640,120-byte plan and the separate 98,304-byte client fixture have
+independent SHA-256 and BLAKE2b-256 pins. This control exports no residual
+from a live encrypted prefix.
+
+The context remains Q54/P20, ring 131,072, 4,096 REAL slots, 60-bit first prime,
+42-bit nominal scale, FLEXIBLEAUTO, and two-digit HYBRID; ingress uses the
+same canonical Q20 basis, level 34 and scale degree 1. The 4/1/1 rows,
+packing, pre64 coefficients, gamma, MLP diagonals and masks, Q10 RMS, Q2 MLP,
+same-ciphertext skip seal/restore and terminal reply quarantine are shared.
+The evaluator takes one fresh residual directly into `GeneratedQ54TailInput`.
+It generates no KV state and evaluates no prefix. The separate selector,
+epoch and private-reply domains bind the three phase-ordered Q20 frame
+digests and forbid reuse of the original arm's operands or transcript.
+Both roles must retire with verified EOF before the supervisor publishes.
+
+Besides eliminating the upstream ciphertext history, this changes the
+clear input to a point inside the replay enclosure, independently samples
+the secret, evaluation keys and encryption noise, and changes the depth of
+ingress encryption and key/operand transport cadence. The same five MLP
+rotations (32, 64, 256, 512, 2048) plus relin stay resident across the three
+MLP stages, with no reloads. The full arm had nine spooled keys and 36
+imports; the control spools and imports six, retains the same tail
+inventory (193 RMS and 119 MLP live towers), and drops all KV spool and
+prefix arithmetic. The Q20 request transfers 120 MiB of coefficients
+instead of 444 MiB and uses the same 72 MiB + 48-byte reply-pair spool.
+These changes alter noise history and allocation/timing; the estimates
+give no bound on individual encrypted error sources or random draws.
+
+CPU replay bounds the input displacement from ideal by `2.857e-9` L2 per
+active row and the maximum enclosure width by `7.772e-14` per slot. The
+matched clear tail passes all 24,576 terminal slots against the unchanged
+independent oracle: RMS relative L2 at most `1.701e-8`, MLP absolute error at
+most `3.580e-8`, and exact zero padding. The encrypted arms use the same
+gates: `1e-7` active-row RMS relative L2, `1e-7` absolute padding, and
+`5e-5` all-slot MLP absolute error. The fresh-tail report additionally
+compares each terminal with ideal and clear replay: per active row, signed
+parallel and unsigned orthogonal error RMS divided by reference RMS; and
+RMS/max absolute error for inactive neighbors within columns 0–3 and for
+columns 4–31. No per-slot values are published.
+
+A pass would establish a passing fresh-ingress Q54 tail for this fixture
+and draw, supporting investigation of upstream history or its interaction
+with the tail. A complete miss would show that live encrypted upstream
+history is unnecessary to reproduce a terminal failure on the matched
+fixture; the error components can guide follow-up without identifying a
+single mechanism. A refusal or incomplete transaction provides no numeric
+verdict. Neither outcome establishes population-level reliability, exact
+causal attribution, trained coverage, or production readiness.
+
+#### Review and reproduce
+
+Use a reviewed checkout and the [standard serial build](README.md#build-the-serial-probe).
+Use the resulting probe for the fresh-tail selector below. The build and
+encrypted run are separate; bind the exact probe executable and run with
+the resource policy below.
+
+```sh
+run="$(mktemp -d "$PWD/target/q54-fresh-tail.XXXXXXXX")"
+mkdir -m 700 "$run/scratch"
+PYTHONPATH="$PWD/python:$PWD" "$PYTHON_BIN" -Bs - "$run" <<'PY'
+from pathlib import Path
+import sys
+from examples.benchmarks.openfhe_fixed_upstream import generated_fresh_tail
+
+root = Path(sys.argv[1])
+plan, fixture = generated_fresh_tail()
+(root / "provider.plan").write_bytes(plan)
+(root / "client.fixture").write_bytes(fixture)
+PY
+PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  "$PYTHON_BIN" -Bs -m examples.benchmarks.openfhe_fixed_upstream \
+  --generated-q54-fresh-tail-probe "$PROBE" \
+  --provider-plan "$run/provider.plan" --client-fixture "$run/client.fixture" \
+  --scratch "$run/scratch" --timeout 2700
+```
+
+`PROBE` is the freshly built `pllm-openfhe-refresh-probe`, and `PYTHON_BIN`
+is the existing absolute venv interpreter. This is a local, Darwin-only
+control with one evaluator thread. The command's 2,700 s scope includes
+CPU preparation, role execution and retirement and reserves 30 s for
+cleanup. It retains the full-arm resource envelope, with 256 KiB extra
+workspace plus 25% margin: 7,893,949,380 B estimated peak, 9,219,388,914 B
+launch availability, 1 GiB ongoing availability, 8 GiB sampled aggregate
+RSS, normal pressure, no swap growth, and a 3 GiB scratch floor. The
+fresh-tail key, residual/reply spool and artifact estimate is 1,983,449,968 B
+before small binding/metadata overhead; the retained conservative floor
+charges 3,159,137,322 B including the separate client fixture.
+
+#### First encrypted fresh-tail attempt
+
+One local generated 4/1/1 attempt used frozen source `35fa1632` and probe
+SHA-256 `39f8f399a7016035dcb48256959f5edbdfd30d3f57bb3338352e8b030d887c80`.
+The pinned inputs and executable matched before and after the run. The
+supervisor finished with exit status 1 and empty stdout: it observed a
+nonzero child exit during duplex transfer and raised `generated Q54 role
+exit failed`. The launcher discards role stderr and did not identify the
+failed role or its exit status. Scratch was empty and no probe process
+remained after supervisor exit; successful role retirement and result EOF
+were not established. Host swap used was unchanged at the two endpoint
+checks (2,003.81 MiB); no sampled RSS, continuous pressure or Mach swapout
+verdict was published.
+
+No 24,576-slot assessment, RMS/MLP/padding verdict or phase error
+components were published. The complete numeric miss in `ea425dec` remains
+the full-arm baseline; this refusal cannot distinguish upstream history
+from tail error. The failed run was retained without retry.
+
+Static follow-up on `35fa1632`: Python pins and rewinds the 3,640,120-byte
+fresh-tail plan, and Rust passes the fresh-tail selector into the C++
+evaluator. The evaluator's descriptor check nevertheless requires the
+107,584,483-byte full-arm plan before reading either plan or sending
+admission. This deterministically refuses the pinned fresh-tail input;
+the retained supervisor output cannot identify which child's nonzero exit
+it observed. The descriptor and payload checks now use the same
+selector-specific length. Read-only regular file, zero offset, payload pin,
+and EOF checks remain required.
+
+The supervisor now reports the role and signed status of an exactly reaped
+nonzero exit. That status identifies the observed exit; a peer can fail
+because its counterpart closed a pipe. Pipe and EOF failures do not imply a
+role exit. Role stderr remains discarded.
+
+#### First complete encrypted fresh-tail control
+
+One local generated 4/1/1 run used frozen source `93d0a268` and the serial
+probe SHA-256 `c34eb5fd4f614f37d90b9ab68fc9971cc6b42b4b5bd3039ecab36ebc19e8c365`.
+The no-key reply-retirement selector first passed the two plan descriptor
+lengths and refusal checks. The encrypted control exited zero with empty
+stderr. Both roles exited zero, result EOF and retirement were verified,
+and scratch was empty with no probe processes remaining. Source, probe and
+both input pins matched before and after.
+
+All 24,576 terminal slots were finite and checked (8,192 per phase). Every
+active RMS row and every all-slot MLP gate passed. MLP padding exceeded
+`1e-7` in all three phases, so the accepted report is a numeric miss
+(`numeric_pass: false`).
+
+| Phase (prefix, rows) | Active RMS relative L2, row order (limit `1e-7`) | Max MLP absolute, all slots (limit `5e-5`) | RMS padding max (limit `1e-7`) | MLP padding max (limit `1e-7`) |
+| --- | --- | ---: | ---: | ---: |
+| (4, 4) | 1.85702e-8, 1.86075e-8, 1.17622e-8, 9.50183e-9 | 1.61626e-7 | 1.03078e-8 | 1.55855e-7 |
+| (5, 1) | 1.04317e-8 | 1.65625e-7 | 8.99142e-9 | 1.45344e-7 |
+| (6, 1) | 1.22985e-8 | 1.46773e-7 | 8.29158e-9 | 1.46773e-7 |
+
+Against both ideal and clear replay, the MLP padding maximum occurred in
+columns 4–31 in every phase. Inactive neighbors also exceeded the gate in
+prefixes 5 and 6 (maxima `1.11402e-7` and `1.44347e-7`). Across active rows,
+the largest RMS orthogonal relative error fell from `1.78917e-8` against
+ideal to `7.15536e-9` against clear replay; MLP orthogonal relative error
+peaked at `3.45721e-6` against ideal and `3.32740e-6` against clear replay.
+
+The full arm in `ea425dec` missed RMS on every active row (phase maxima
+`1.27226e-7`, `1.44767e-7`, `1.47965e-7`), RMS padding at prefix 4, and MLP
+padding at prefixes 4 and 5. Both arms passed the all-slot MLP gate. Fresh
+ingress removed the observed RMS misses in this draw but reproduced a
+terminal failure through MLP padding without any live upstream ciphertext
+history. One draw per arm cannot attribute the RMS difference or padding
+failure to a single mechanism.
+
+Preparation took 0.827 s and work plus assessment 95.36 s (full arm:
+0.379 s and 1,298.0 s). Pre-final 100 ms samples measured 4,257,218,560 B
+peak aggregate RSS (full arm: 5,850,202,112 B), minimum available memory
+13,693,501,440 B, normal memory pressure, and zero growth in swap used or
+Mach swapouts (92,303,285 pages at both endpoints). The accepted aggregate
+report is retained under `target/q54-fresh-tail-93d0a268.DtXQzJHP/stdout.json`.
+
+#### Clear lane-support discriminator
+
+`test_generated_tail_lane_support` in `tests/test_openfhe_q54_fresh_tail.py`
+replays the pinned pre64 RMS records and serialized BSGS/SiLU suffix
+with clean inputs and signed dyadic poison in every inactive column.
+It covers four active rows at prefill and one at each decode. It also
+injects poison directly at the MLP input so the projection masks are
+tested independently of RMS. The independent dense oracle projects
+every input lane, including poison, then applies the schedule's output
+masks; the unmasked gate has nonzero output in the poisoned lanes.
+
+RMS rotations (`32`, `64`, `256`, `512`, `2048`, with logical `1024`
+implemented as two `512`s) and BSGS baby/giant rotations (`32`, `256`)
+can move poison between features within a column, never across columns.
+RMS pointwise operations may retain or create values within inactive
+columns internally; the affine and terminal gamma masks remove inactive
+support at their outputs. Active RMS values are bit-identical with and
+without poison at every record. Gate/up projection masks remove MLP
+input poison; SiLU is slotwise and maps zero to zero, the gated product
+is slotwise, and the down projection masks its output. The clear MLP
+delta has exact zero padding in both cases. The separately checked
+pre-add skip keeps its original support: the clean skip has zero
+padding, and the deliberately poisoned skip passes through the unmasked
+final add unchanged. No cross-column clear support leak was observed.
+This replay omits CKKS encoding, ciphertext arithmetic error and decode
+noise.
+
+#### Next generated-only decode discriminator
+
+On an authorized encrypted fresh-tail run, keep the existing single
+normal REAL decrypt per RMS/MLP reply and the same 24,576-slot gates.
+Capture the terminal ciphertext's actual `GetScalingFactor()` before
+`Decrypt`; after a successful call read `plaintext->GetLogError()` and
+use the same `GetRealPackedValue()` already used for assessment. Stage
+only aggregate values per phase and terminal: actual scale, log-error,
+and padding RMS separately for inactive neighbors and columns 4–31.
+Release these with the accepted report after the existing transcript,
+EOF, retirement and resource checks. No additional decrypt, execution-mode
+change, raw slot logging, or key logging.
+
+OpenFHE v1.6.1's `CryptoContextImpl::Decrypt` copies the actual scale,
+level, degree and slot count and calls `Decode` before returning the
+plaintext. The multi-tower Q10 and Q2 replies use the `Poly` decode path:
+FLEXIBLEAUTO rescales coefficient values by `2^p / actual_scale`
+before estimating the imaginary-component deviation, where `p` is the
+configured encoding plaintext modulus (42 here). Normal REAL decode
+floors that deviation, multiplies it by `sqrt(CKKS_M_FACTOR + 1)`, adds
+Gaussian noise, and stores `L = round(log2(stddev * sqrt(2 * slots)))`
+as `GetLogError()`. Compare the rounded complex slot proxy `2^(L - 42)`
+and its estimated injected real-only RMS `2^(L - 42) / sqrt(2)` with the
+measured padding RMS against the clear tail. `2^L` is already measured
+on the `2^42` scale, so dividing it by the actual scale would be incorrect.
+Agreement in magnitude would be consistent with REAL decode noise; excess padding
+would motivate checking pre-decode error. The rounded aggregate is
+neither a per-lane bound nor a separation of error sources.
+
+The dormant host opt-in `--generated-q54-fresh-tail-diagnostics` requires
+`--generated-q54-fresh-tail-probe`. Both roles use
+`--generated-q54-fresh-tail-diagnostics-v1`, which binds a distinct selector
+byte to the existing fresh-tail session. The private client result appends
+96 bytes after the existing 196,608 slot bytes: six little-endian
+`<diBBBB>` records carrying actual scale, signed integral `L`, version 1,
+zero-based phase, terminal (0 RMS, 1 MLP), and level (44 RMS/Q10, 52 MLP/Q2).
+Records must arrive in phase-major RMS/MLP order, followed by EOF.
+The supervisor charges the trailer and report workspace and checks scratch
+emptiness, role exits and retirement before publication. Only aggregate
+comparisons reach JSON. Default full and fresh-tail result frames are
+unchanged.
+
+#### First staged native diagnostic attempt
+
+At frozen source `d9c9cda74621529a71454ae3eb21686503948d1f`, the serial
+OpenFHE 1.6.1 adapter and locked, offline Cargo 1.85.1 Release probe and
+Rust test executable built successfully. The launch script stopped with
+exit 1 before running the Rust role-shape test: its executable glob
+matched both the Cargo probe and the test executable, failing the
+single-match assertion. Cargo had printed the exact test artifact
+`release/deps/pllm_openfhe_refresh_probe-8ea0e990a95942d7`.
+
+No native test or encrypted control ran. The post-stop process check
+found no matching native build or Q54 processes. The two parser checks,
+all six decode comparisons, resource acceptance and the 24,576-slot
+numeric verdict remain unmeasured for this diagnostic attempt.
+
+#### Completed native diagnostic draw
+
+The renewed local slot reused the Release probe from the same clean detached
+`d9c9cda74621529a71454ae3eb21686503948d1f` source (probe SHA-256
+`affb8dc21e278c41b746a439a52574315a5c4009db5cefa7df29197a64faa4aa`).
+A setup-only inode check initially stopped continuation: Cargo's two probe
+copies had distinct inodes and identical bytes. Continuation used the retained
+paths and SHA-256 hashes. The exact Rust role-shape filter passed one test.
+The supervised parser and reply retirement checks each returned their exact
+PASS and EOF, with sampled peak RSS of 813,449,216 B and 595,804,160 B,
+respectively, and zero swap growth.
+
+One generated fresh-tail run with `--generated-q54-fresh-tail-diagnostics`
+exited 0 after 102.13 s of measured execution. Both roles retired cleanly,
+result EOF was accepted, scratch was empty, and the probe and input hashes
+matched before and after. The unchanged 2,700 s deadline, 9,219,399,514 B
+launch floor, 1 GiB ongoing floor, 8 GiB sampled RSS cap, normal pressure,
+flat swap and 3 GiB scratch floor passed. Peak sampled RSS was 3,984,506,880 B;
+minimum sampled availability was 13,701,267,456 B. Swap use and Mach swapouts
+showed zero growth.
+
+Padding RMS below is measured against the clear tail. In all phases the RMS
+terminal was level 44 with actual scale `4398263727885.797` and `L=14`; the
+MLP terminal was level 52 with actual scale `4398312280927.176` and `L=18`.
+
+| Prefix | Terminal | Estimated REAL RMS | Inactive neighbors | Columns 4–31 |
+| --- | --- | ---: | ---: | ---: |
+| 4 | RMS | 2.634e-9 | — | 3.162e-9 |
+| 4 | MLP | 4.215e-8 | — | 5.221e-8 |
+| 5 | RMS | 2.634e-9 | 2.504e-9 | 2.449e-9 |
+| 5 | MLP | 4.215e-8 | 4.705e-8 | 5.004e-8 |
+| 6 | RMS | 2.634e-9 | 2.472e-9 | 2.435e-9 |
+| 6 | MLP | 4.215e-8 | 5.140e-8 | 4.967e-8 |
+
+Prefix 4 has no inactive neighbors. Observed RMS was 0.92–1.24× the
+estimated REAL RMS across populated groups, consistent with decode noise at
+this scale in this draw. This agreement does not attribute padding error to
+decode noise or separate it from pre-decode error.
+
+**Numeric verdict: fail.** All 24,576 terminal slots were checked. All six
+active RMS rows and all three all-slot MLP gates passed unchanged thresholds
+(`1e-7` relative L2 and `5e-5` max absolute error, respectively). RMS padding
+passed in every phase; MLP padding max absolute values were `2.087e-7`,
+`1.818e-7`, and `1.917e-7` against the unchanged `1e-7` limit.
+
+#### Balanced MLP diagnostic: generated CPU evidence
+
+`--generated-q54-fresh-tail-balanced-mlp` requires
+`--generated-q54-fresh-tail-probe` and is exclusive with the baseline
+diagnostics flag. Both roles use `--generated-q54-fresh-tail-balanced-mlp-v1`.
+Admission byte 4 enters the epoch confirmation and private reply transcript.
+The evaluator authenticates and parses the original 3,640,120 B provider
+plan through exact EOF, then applies checked, reversible `ldexp(+2)` to up
+and `ldexp(-2)` to the already-folded down table in place once. Gate/3 and
+SiLU/2 are unchanged. The 98,304 B fixture, keys, masks, operations, levels,
+resource caps and gates are unchanged. The client still performs six private
+REAL decrypts and uses the existing 196,608 B result plus 96 B trailer;
+the supervisor publishes aggregate diagnostics only after EOF, successful
+exits, retirement and cleanup.
+
+The 42-bit rounded CPU replay checked all 24,576 slots against the unchanged
+dense ideal. RMS was bit-for-bit unchanged; the largest MLP change from
+baseline was one `2^-42` quantum (`2.274e-13`) and the largest MLP ideal
+error was `3.580e-8`. Normal padding was exactly zero. Poisoned-input BSGS
+replay agreed with the independent dense projection and preserved active
+lanes; injected skip poison survived only the unmasked residual add.
+Maximum absolute gate, up and folded down coefficients after the transform
+were `0.010416667`, `0.125` and `0.015625`, within the existing magnitude-2
+envelope.
+
+The OpenFHE v1.6.1 native64 prime-generation schedule gives Q3 limb bit
+lengths **60, 43, 43**; the selector checks them on the native context
+before scaling the tables. The CPU estimate uses a 143-bit Q3 modulus floor
+(sum of limb lengths minus one per limb), scale below `2^43`, a full
+`2^17` inverse-embedding factor and one rounding bit. Minima over all
+three phases were 320.77 bits of signed coefficient margin at the Q10 up
+accumulation, 79.33 at the Q4 gated product, 38.63 at the Q3 down
+accumulation (including partial BSGS sums), and 43.98 at the Q2 skip add.
+These are ideal-coefficient headroom estimates, not ciphertext-noise bounds.
+
+If error already present in the gated product dominates after down
+projection and does not itself grow with the up gain, the quarter-sized
+down coefficients should lower the MLP `GetLogError` from `L=18` to `L≤16`.
+Down encoding error, downstream giant-rotation/key-switch error, final
+rescale error and skip error are not attenuated by this change. Neither
+the `L` prediction nor the encrypted padding gate has been tested for this
+selector. Horner is deferred.
+
+#### Balanced MLP native qualification stopped in parser setup
+
+Frozen `3a91c735864d2249ae0ffa752ae67836b3f489cb` built with serial
+Release CMake, the pinned static OpenFHE v1.6.1 install, and locked offline
+Cargo 1.85.1 Release `-j 1`. The exact Cargo-reported
+`pllm_openfhe_refresh_probe-96fb83a4801b0535` test executable ran
+`generated_q54_role_tests::only_exact_role_shapes_are_accepted`: 1 passed,
+0 failed. The linked arm64 `q54-parser` fixture also built successfully
+(SHA-256 `e1fb0c0ed78b4772e58f9113b79ce3009bcd6e5de82035d2aae6272c7725e47b`).
+
+Parser input preparation wrote both generated files with matching pinned
+digests, then exited 1: the command piping the documented Python snippet
+included its closing `PY` delimiter, which Python treated as an undefined
+name. The command stopped before making the inputs read-only or launching
+either parser selector. Scratch was empty and the native process scan was
+clear. The encrypted command did not run; numeric and resource verdicts
+are unavailable. The stopped attempt was not retried.
+
+#### Balanced MLP: completed generated native qualification
+
+Under a new local grant, the retained Release binaries from `3a91c735`
+were reused without rebuilding or repeating the Rust test. Both supervised
+no-key selectors exited zero with exact `PASS` lines, LF and EOF:
+`check_q54_generated_parser` with both pinned, read-only fixtures and
+`check_generated_q54_reply_retirement` with no inputs. Sampled RSS peaked
+at 805,240,832 B and 591,118,336 B respectively, with clean retirement.
+
+One local `--generated-q54-fresh-tail-balanced-mlp` draw exited zero in
+101.32 s measured execution. Both roles retired, result EOF was accepted,
+scratch was empty, and probe/input hashes matched before and after.
+**Resource verdict: pass.** Under the unchanged 2,700 s deadline,
+9,219,399,514 B launch floor, 1 GiB ongoing floor, 8 GiB sampled RSS cap,
+and 3 GiB scratch floor, peak sampled RSS was 4,213,555,200 B and minimum
+sampled availability was 13,221,658,624 B. Pressure stayed normal, with
+zero growth in both swap use and Mach swapouts.
+
+**Numeric verdict: pass.** All 24,576 slots were checked. Every active RMS
+row passed `1e-7` relative L2; both padding gates passed `1e-7` absolute;
+every all-slot MLP gate passed `5e-5` absolute.
+
+| Prefix | Max active RMS relative L2 | RMS padding max | MLP padding max | All-slot MLP max error |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 1.876e-8 | 1.009e-8 | 4.401e-8 | 1.408e-7 |
+| 5 | 1.135e-8 | 1.082e-8 | 4.103e-8 | 1.430e-7 |
+| 6 | 1.336e-8 | 1.095e-8 | 4.527e-8 | 1.391e-7 |
+
+At the same level (52) and actual MLP scale (`4398312280927.176`), all
+three MLP terminals reported `L=16` versus baseline `L=18`; estimated REAL
+slot RMS was `1.054e-8` versus `4.215e-8`. Observed MLP padding RMS against
+the clear replay:
+
+| Prefix | Inactive neighbors, balanced / baseline | Columns 4–31, balanced / baseline |
+| --- | ---: | ---: |
+| 4 | — | 1.107e-8 / 5.221e-8 |
+| 5 | 1.150e-8 / 4.705e-8 | 1.117e-8 / 5.004e-8 |
+| 6 | 1.174e-8 / 5.140e-8 | 1.126e-8 / 4.967e-8 |
+
+RMS terminals stayed at `L=14`. These are separate draws on the same
+generated fixture; the comparison does not establish causation or
+repeatability.

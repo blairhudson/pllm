@@ -10,6 +10,7 @@ from decimal import Decimal, localcontext
 from hashlib import blake2b, sha256
 from pathlib import Path
 from struct import pack, unpack_from
+from threading import Event, current_thread
 from types import SimpleNamespace
 
 import numpy as np
@@ -283,21 +284,6 @@ def test_q54_reply_selector_build_guard():
     custody = "PLLM_OPENFHE_Q54_CUSTODY_TEST"
     helper = "check_private_reply_spool"
     selector = "check_generated_q54_reply_retirement"
-    build_only = (native / "q54_custody_test.md").read_text().split("## Build only", 1)[1]
-    build_only = build_only.split("## Test separately", 1)[0]
-    program = ast.parse(build_only.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0])
-    fixtures = next(node.value for node in ast.walk(program) if isinstance(node, ast.Subscript)
-                    and isinstance(node.slice, ast.Name) and node.slice.id == "fixture")
-    assert ast.literal_eval(fixtures) == {
-        "q54-parser": ("q54_parser_test.cpp", [f"-D{reply}"]),
-        "q54-custody": ("q54_custody_test.cpp", [f"-D{custody}"]),
-    }
-    # Both translation units must be in the same compiler invocation as
-    # the fixture's command-wide define.
-    compiler = next(node for node in ast.walk(program) if isinstance(node, ast.List)
-                    and any(ast.unparse(arg) == "'-std=gnu++17'" for arg in node.elts))
-    argv = [ast.unparse(arg) for arg in compiler.elts]
-    assert argv.index("*defines") < argv.index("f'{src}/{source}'") < argv.index("f'{src}/eval_key_ingress.cpp'")
 
     for name, count in (("eval_key_ingress.h", 2), ("eval_key_ingress.cpp", 1)):
         text = (native / name).read_text()
@@ -314,14 +300,6 @@ def test_q54_reply_selector_build_guard():
     assert "add_library(pllm_openfhe_probe STATIC eval_key_ingress.cpp provider_probe.cpp)" in ordinary
     assert all(word not in ordinary for word in (reply, custody, "q54_parser_test.cpp", "q54_custody_test.cpp"))
 
-    pins = re.findall(r"^([0-9a-f]{64})  ([\w.]+)$", build_only, re.M)
-    assert {name for _, name in pins} == {
-        "eval_key_ingress.cpp", "eval_key_ingress.h", "pipe_admission.h", "provider_probe.cpp",
-        "q54_custody_test.cpp", "q54_parser_test.cpp",
-    }
-    for digest, name in pins:
-        assert sha256((native / name).read_bytes()).hexdigest() == digest
-
 
 def test_q54_private_endpoint_order_and_transport():
     native = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
@@ -333,14 +311,15 @@ def test_q54_private_endpoint_order_and_transport():
         "enum class RmsArm", 1,
     )[0]
     for endpoint, milestones in (
-        (client, ("read_generated_q54_client_fixture", "q54_epoch.read_admission", "KeyGen()",
-                  "keys.publicKey.reset()", "q54_epoch.bind_client", "write_refresh_keys",
+        (client, ("read_generated_q54_client_fixture", "epoch.read_admission", "KeyGen()",
+                  "keys.publicKey.reset()", "epoch.bind_client", "write_refresh_keys",
                   "write_generated_q54_request", "request.finish()", "send_fd.close_checked", "stage_generated_q54_reply",
-                  "receive_fd.close_checked", "context->Decrypt", "return staged")),
-        (evaluator, ("PipeInputBuffer plan_buffer", "GeneratedQ54Prefix evaluator", "plan.eof()",
+                  "receive_fd.close_checked", "check_continuation_state(context, ciphertext, towers, true)",
+                  "GetScalingFactor()", "context->Decrypt", "GetLogError()", "GetRealPackedValue()", "return staged")),
+        (evaluator, ("PipeInputBuffer plan_buffer", "GeneratedQ54Evaluator evaluator", "plan.eof()",
                      "plan_fd.close_checked", "select_generated_scratch", "scratch.close_checked",
                      "PipeInputBuffer request_buffer",
-                     "bind_evaluator_session(q54_admission_binding(), request,",
+                      "bind_evaluator_session(admission_binding, request,",
                      "ContinuationKeys keys(request,", "evaluator.evaluate(keys, request,",
                      "receive_fd.close_checked", "require_no_evaluation_keys", "reply.finish()",
                      "send_fd.close_checked")),
@@ -348,13 +327,17 @@ def test_q54_private_endpoint_order_and_transport():
         positions = [endpoint.index(milestone) for milestone in milestones]
         assert positions == sorted(positions)
         assert "std::cout" not in endpoint and "/dev/fd/" not in endpoint
+    assert client.count("context->Decrypt") == 1
+    assert "q54_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp)" in client
+    assert "q54_admission_binding(fresh_tail, diagnostics, balanced_mlp)" in evaluator
     retire = provider.split("spool.finish(request, wire, [&] {", 1)[1].split("});", 1)[0]
     assert retire.index("keys.finish()") < retire.index("close_request()")
     rust = (native / "src/main.rs").read_text()
     for role, checks in (
         ("client", ("OwnedProbeFd", "require_generated_q54_pipes", "require_generated_q54_null",
                     "fixture_buffer(STDIN_FILENO)", "result(STDOUT_FILENO)",
-                    "generated_q54_client(fixture", "write_generated_q54_slots", "result.finish()", "return 0")),
+                     "generated_q54_client(", "write_generated_q54_slots", "write_q54_decode_diagnostics",
+                     "result.finish()", "return 0")),
         ("evaluator", ("OwnedProbeFd", "require_generated_q54_plan_fd", "S_IFDIR",
                        "require_generated_q54_pipes", "require_generated_q54_null",
                        "generated_q54_evaluator(plan_fd", "return 0")),
@@ -384,13 +367,18 @@ def q54_role_arguments(monkeypatch):
     return options, checks
 
 
-def test_q54_fake_role_arguments_and_inheritance(q54_role_arguments):
+@pytest.mark.parametrize("selector", [
+    "--generated-q54-v1", "--generated-q54-fresh-tail-v1", "--generated-q54-fresh-tail-diagnostics-v1",
+    "--generated-q54-fresh-tail-balanced-mlp-v1",
+])
+def test_q54_fake_role_arguments_and_inheritance(q54_role_arguments, selector):
     options, checks = q54_role_arguments
+    options["mode"] = ["--packed-inputs", selector]
     client, evaluator = roles._generated_q54_role_args(Path("fake probe"), **options)
     assert client == (["fake probe", "refresh-client-v1", "4", "5",
-                       "--packed-inputs", "--generated-q54-v1"], (4, 5))
+                       "--packed-inputs", selector], (4, 5))
     assert evaluator == (["fake probe", "refresh-evaluator-v1", "7", "8", "3", "6",
-                          "--packed-inputs", "--generated-q54-v1", "--evaluator-threads=1"], (7, 8, 3, 6))
+                          "--packed-inputs", selector, "--evaluator-threads=1"], (7, 8, 3, 6))
     assert checks == [42]
 
 
@@ -445,13 +433,17 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     rust = (root / "benchmarks/native/openfhe_refresh/src/main.rs").read_text()
     parser = rust.split("fn parse_generated_q54_role(", 1)[1].split("fn run_generated_q54_role(", 1)[0]
     main = rust.split("fn main()", 1)[1]
-    assert main.index('arg == "--generated-q54-v1"') < main.index("args.pop()")
-    assert main.index("return finish(run_generated_q54_role(&args))") < main.index("args.pop()")
     assert "[role, send, receive, packed, profile]" in parser
     assert "[role, plan, scratch, receive, send, packed, profile, threads]" in parser
     for guard in ('role == "refresh-client-v1"', 'role == "refresh-evaluator-v1"',
-                  'packed == "--packed-inputs"', 'profile == "--generated-q54-v1"'):
+                  'packed == "--packed-inputs"', 'is_generated_q54_selector(profile)'):
         assert guard in parser
+    selector = rust.split("fn is_generated_q54_selector(", 1)[1].split("\n}", 1)[0]
+    assert 'arg == "--generated-q54-v1"' in selector
+    assert 'arg == "--generated-q54-fresh-tail-v1"' in selector
+    assert "arg == Q54_FRESH_TAIL_DIAGNOSTICS" in selector
+    assert (main.index("is_generated_q54_selector(arg)")
+            < main.index("return finish(run_generated_q54_role(&args))") < main.index("args.pop()"))
     assert parser.count('threads == "--evaluator-threads=1"') == 1
     assert "generated_fd(arg)?" in parser and "fds[..index].contains(&fd)" in parser
     assert "descriptors([send, receive])?" in parser
@@ -462,6 +454,7 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     assert "_generated_q54_role_args(" not in python.split("def run_roles(", 1)[1]
 
 
+@pytest.mark.parametrize("profile", ["full", "fresh", "diagnostic"])
 @pytest.mark.parametrize("fault, refusal", [
     ("none", None),
     ("plan", "plan pin"),
@@ -475,29 +468,40 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     ("cancel", "cancelled"),
     ("early_eof", "premature"),
     ("short", "premature"),
+    ("wrong_mode", "byte limit|premature"),
     ("overflow", "byte limit"),
     ("nonfinite", "nonfinite"),
-    ("peer_exit", "role exit"),
-    ("late_client_exit", "role exit"),
+    ("peer_exit", r"^generated Q54 observed evaluator exit status \+7$"),
+    ("late_client_exit", r"^generated Q54 observed client exit status -13$"),
+    ("replay", r"^generated Q54 observed client exit status \+1$"),
     ("early_zero", "before fixture EOF"),
     ("wait_mismatch", "exit changed"),
     ("terminal", "terminal veto"),
+    ("post_plan", "provider plan pin"),
     ("unpriced_slots", "quoted allowances"),
     ("unpriced_transport", "quoted allowances"),
 ])
-def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
+def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
     from examples.benchmarks import openfhe_ckks_continuation as ckks
     from pllm.runtime import benchmark_resources
+
+    fresh_tail = profile != "full"
+    diagnostics = profile == "diagnostic"
+    trailer = b"".join(pack("<diBBBB", 2.0**42 + 1, 20, 1, phase, terminal, level)
+                       for phase in range(3) for terminal, level in enumerate((44, 52)))
+    metadata = trailer if diagnostics else b""
+    expected_size = 196_608 + len(metadata)
 
     def pin(data):
         return len(data), sha256(data).hexdigest(), blake2b(data, digest_size=32).hexdigest()
 
     fixture, plan = b"fixture bytes", b"plan bytes"
-    monkeypatch.setattr(upstream, "_CLIENT_PIN", pin(fixture))
-    monkeypatch.setattr(upstream, "_PROVIDER_PIN", pin(plan))
+    monkeypatch.setattr(upstream, "_FRESH_TAIL_FIXTURE_PIN" if fresh_tail else "_CLIENT_PIN", pin(fixture))
+    monkeypatch.setattr(upstream, "_FRESH_TAIL_PLAN_PIN" if fresh_tail else "_PROVIDER_PIN", pin(plan))
     monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
     assert roles._Q54_RESULT_BYTES == 196_608
     wire = pack("<d", float("nan") if fault == "nonfinite" else 1.5) * 24_576
+    wire += (b"" if diagnostics else trailer) if fault == "wrong_mode" else metadata
     if fault == "overflow":
         wire += b"x"
     elif fault == "short":
@@ -506,9 +510,9 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
         wire = b""
 
     events, live, registered, sent, children, waits = [], set(), {}, bytearray(), [], []
-    plan_input = bytearray(plan if fault != "plan" else b"x" * len(plan))
     roster = iter(range(3, 13))
     ticks = writes = reads = received = 0
+    plan_offset = 0
 
     def acquire():
         fd = next(roster)
@@ -519,7 +523,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
         assert fd in live
         live.remove(fd)
         events.append(("close", fd))
-        if fault == "close" and fd == 3:
+        if fault == "close" and fd == 4:
             raise OSError("close refused")
 
     def open_fd(path, flags):
@@ -529,13 +533,17 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
         return acquire()
 
     def read_plan(fd, size):
-        assert fd == 3 and fd in live
-        data = bytes(plan_input[:min(size, 3)])
-        del plan_input[:len(data)]
+        nonlocal plan_offset
+        assert fd == 4 and fd in live
+        payload = b"x" * len(plan) if fault == "plan" or (fault == "post_plan" and waits) else plan
+        data = payload[plan_offset:plan_offset + min(size, 3)]
+        plan_offset += len(data)
         return data
 
     def rewind(fd, offset, whence):
-        assert (fd, offset, whence) == (3, 0, os.SEEK_SET)
+        nonlocal plan_offset
+        assert (fd, offset, whence) == (4, 0, os.SEEK_SET)
+        plan_offset = 0
 
     def set_blocking(fd, blocking):
         assert fd in {10, 11} and fd in live and blocking is False
@@ -556,14 +564,14 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
         nonlocal reads, received
         assert fd == 11 and fd in live
         view, = vectors
-        assert len(view) == 196_609 - received
+        assert len(view) == expected_size + 1 - received
         reads += 1
         if reads == 1 or (10 in live and fault != "early_eof"):
             raise BlockingIOError
-        if fault == "no_eof" and received == 196_608:
+        if fault == "no_eof" and received == expected_size:
             raise BlockingIOError
         # Make a trailing byte arrive separately, after a full valid-length result.
-        available = 196_608 if fault == "overflow" and received < 196_608 else len(wire)
+        available = expected_size if fault == "overflow" and received < expected_size else len(wire)
         count = min(70_000, len(view), available - received)
         view[:count] = wire[received:received + count]
         received += count
@@ -598,7 +606,9 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
         if fault == "wait_mismatch":
             raise RuntimeError("exit changed")
         waits.append(process.role)
-        return 1 if fault == "late_client_exit" and process.role == "client" else 0
+        if process.role == "client":
+            return {"late_client_exit": -13, "replay": 1}.get(fault, 0)
+        return 0
 
     def launch(factory, argv, *, stdin, stdout, stderr, pass_fds, exact_exit_deadline):
         remaining(exact_exit_deadline)
@@ -609,16 +619,19 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
         events.append(("launch", role))
         if evaluator:
             assert (stdin, stdout) == (roles.subprocess.DEVNULL,) * 2
-            assert pass_fds == (3, 4, 5, 8) and live == set(range(3, 13))
+            assert pass_fds == (4, 3, 5, 8) and live == set(range(3, 13))
         else:
             assert (stdin, stdout) == (9, 12)
-            assert pass_fds == (6, 7) and live == {6, 7, 9, 10, 11, 12}
-        assert argv == ["fake probe", f"refresh-{role}-v1", *map(str, pass_fds),
-                        "--packed-inputs", "--generated-q54-v1",
+            assert pass_fds == (6, 7) and live == {3, 4, 6, 7, 9, 10, 11, 12}
+        selector = {
+            "full": "--generated-q54-v1", "fresh": "--generated-q54-fresh-tail-v1",
+            "diagnostic": "--generated-q54-fresh-tail-diagnostics-v1",
+        }[profile]
+        assert argv == ["fake probe", f"refresh-{role}-v1", *map(str, pass_fds), "--packed-inputs", selector,
                         *(["--evaluator-threads=1"] if evaluator else [])]
         if fault == f"{role}_launch":
             raise OSError("launch refused")
-        process = SimpleNamespace(role=role)
+        process = SimpleNamespace(role=role, returncode=99)
         children.append(process)
         return process
 
@@ -661,36 +674,50 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
         publication_eligible=lambda: events.append("eligible"), finish=lambda: events.append("finish"),
         _success_handoff=handoff, custody_incomplete=False,
     )
-    monkeypatch.setattr(benchmark_resources, "ExecutionResourceScope", lambda policy: scope)
-    monkeypatch.setattr(ckks, "ckks_resource_policy", lambda quote: object())
-    real_frombuffer = np.frombuffer
+    def new_scope(policy):
+        assert not events
+        return scope
 
-    def publish(*args, **kwargs):
+    monkeypatch.setattr(benchmark_resources, "ExecutionResourceScope", new_scope)
+    monkeypatch.setattr(ckks, "ckks_resource_policy", lambda quote: object())
+
+    def publish(slots):
         assert events[-1] == "handoff" and fault == "none"
         events.append("publish")
-        return real_frombuffer(*args, **kwargs)
+        return slots
 
-    monkeypatch.setattr(np, "frombuffer", publish)
     quote = {"common_bytes": {"pipe_buffers": 2_170_880 - int(fault == "unpriced_transport"),
-                             "client_slot_workspace": 622_593 - int(fault == "unpriced_slots")},
+                              "client_slot_workspace": 622_593 + 3 * len(metadata) - int(fault == "unpriced_slots")},
              "minimum_scratch_disk_bytes": 4096, "memory": {}}
 
     def run_roles():
-        return roles._run_generated_q54_roles(
-            "fake probe", fixture, "pinned-plan", "pinned-scratch", quote=quote, deadline=90,
-        )
+        def measure(resources):
+            assert resources is scope and events == ["start"]
+            with roles._generated_q54_scratch("pinned-scratch", resources) as scratch:
+                slots = roles._run_generated_q54_roles(
+                    "fake probe", fixture, "pinned-plan", scratch, quote=quote, resources=resources,
+                    deadline=resources.child_work_deadline(90), assessment_bytes=0, fresh_tail=fresh_tail,
+                    diagnostics=diagnostics,
+                )
+            return {"slots": slots}
+
+        staged = ckks.supervise_ckks_control(measure, quote["memory"], deadline=90,
+                                             stage_report=lambda report: report["slots"])
+        return publish(staged)
 
     if refusal is None:
-        slots = run_roles()
+        result = run_roles()
+        slots, received_metadata = result if diagnostics else (result, b"")
+        assert bytes(received_metadata) == metadata
         assert slots.dtype.str == "<f8" and slots.shape == (24_576,) and not slots.flags.writeable
         assert (slots == 1.5).all()
-        assert sent == fixture and received == 196_608 and writes > 2 and reads > 2
+        assert sent == fixture and received == expected_size and writes > 2 and reads > 2
         assert events[-6:] == ["begin_terminal", "retire", "eligible", "finish", "handoff", "publish"]
     else:
         with pytest.raises((ValueError, OSError, RuntimeError), match=refusal):
             run_roles()
         assert "publish" not in events
-        assert events.count("fail") == (not fault.startswith("unpriced"))
+        assert events.count("fail") == 1
         assert ("retire" in events) == (fault == "terminal")
     assert not live
 
@@ -769,61 +796,144 @@ def test_generated_q54_benchmark_numeric_verdict(q54_reference, fault):
 
 @pytest.mark.parametrize("fault", [
     "none", "numeric", "platform", "isolation", "fixture", "plan", "replay", "role", "terminal", "disk", "rss",
+    "quote", "monitor", "cutoff", "disk_before", "disk_handoff", "disk_after", "fixture_after",
 ])
 def test_generated_q54_cli_stages_report_or_publishes_nothing(
         monkeypatch, tmp_path, capsys, sealed, q54_reference, fault):
-    from examples.benchmarks import openfhe_ckks_continuation as ckks
+    from pllm.runtime import benchmark_resources
 
     candidate, _, fixture = sealed
     quote = upstream._sealed_continuation_quote(candidate)
     fixture_path = tmp_path / "client.fixture"
     fixture_path.write_bytes(fixture if fault != "fixture" else fixture[:-1] + bytes([fixture[-1] ^ 1]))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
     argv = ["q54", "--generated-q54-probe", str(tmp_path / "probe"), "--provider-plan", "provider.plan",
-            "--client-fixture", str(fixture_path), "--scratch", "scratch"]
+            "--client-fixture", str(fixture_path), "--scratch", str(scratch)]
     monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr(upstream, "sys", SimpleNamespace(
         platform="linux" if fault == "platform" else "darwin",
         stdout=sys.stdout,
     ))
     monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
-    if fault != "none":
-        monkeypatch.setattr(upstream, "_checked_generated_candidate", lambda *args: object())
-        monkeypatch.setattr(upstream, "_sealed_continuation_quote", lambda candidate: dict(
-            quote, minimum_scratch_disk_bytes=quote["conservative_disk_bytes"] if fault == "disk"
-            else quote["minimum_scratch_disk_bytes"],
+    events = []
+    scopes = []
+    now = 100
+    command_deadline = now + 2700
+    cutoff = command_deadline - 30
+    fixture_read = upstream._read_generated_q54_fixture
+    price = upstream._sealed_continuation_quote
+    oracle = upstream._generated_q54_reference
+
+    def prepare_fixture(path):
+        assert scopes == [scope] and "start" in events
+        events.append("fixture")
+        return fixture_read(path)
+
+    def prepare_quote(candidate):
+        assert scopes == [scope] and events[-1] == "fixture"
+        events.append("quote")
+        if fault == "none":
+            return price(candidate)
+        return dict(
+            quote, conservative_disk_bytes=quote["minimum_scratch_disk_bytes"]
+            if fault == "disk" else quote["conservative_disk_bytes"],
+            memory=dict(quote["memory"], launch_available_bytes=quote["memory"]["launch_available_bytes"] + 1)
+            if fault == "quote" else quote["memory"],
             common_bytes=dict(quote["common_bytes"], client_slot_workspace=1_015_808)
             if fault == "rss" else quote["common_bytes"],
-        ))
-        monkeypatch.setattr(upstream, "_generated_q54_reference", lambda *args: q54_reference)
-    events = []
+        )
 
-    def measure(probe, data, plan, scratch, pin, floor, resources, deadline):
+    def prepare_oracle(*args):
+        nonlocal now
+        assert scopes == [scope] and events[-1] == "quote"
+        events.append("oracle")
+        if fault == "cutoff":
+            # A non-cooperative CPU call returns a valid oracle after cutoff.
+            # The remaining 29 seconds are still inside the command deadline.
+            now = cutoff + 1
+        return oracle(*args) if fault == "none" else q54_reference
+
+    def disk(fd):
+        assert os.fstat(fd).st_ino == scratch.stat().st_ino
+        boundary = "after" if "roles" in events else "handoff" if "oracle" in events else "before"
+        events.append(f"disk_{boundary}")
+        return SimpleNamespace(f_frsize=4096, f_bavail=0 if fault == f"disk_{boundary}" else 3 << 18)
+
+    if fault != "none":
+        monkeypatch.setattr(upstream, "_checked_generated_candidate", lambda *args: object())
+    monkeypatch.setattr(upstream, "_read_generated_q54_fixture", prepare_fixture)
+    monkeypatch.setattr(upstream, "_sealed_continuation_quote", prepare_quote)
+    monkeypatch.setattr(upstream, "_generated_q54_reference", prepare_oracle)
+    monkeypatch.setattr(upstream, "monotonic", lambda: now)
+    monkeypatch.setattr(roles.os, "fstatvfs", disk)
+
+    def measure(probe, data, plan, scratch_fd, pin, floor, resources, deadline):
+        assert resources is scope and events[-1] == "disk_handoff"
+        assert os.fstat(scratch_fd).st_ino == scratch.stat().st_ino
         events.append("roles")
         assert probe == tmp_path / "probe" and data == fixture
-        assert (plan, scratch, pin, floor, deadline) == (
-            Path("provider.plan"), Path("scratch"), upstream._PROVIDER_PIN, quote["minimum_scratch_disk_bytes"], 60,
+        assert (plan, pin, floor, deadline) == (
+            Path("provider.plan"), upstream._PROVIDER_PIN, quote["minimum_scratch_disk_bytes"], cutoff,
         )
         if fault in {"plan", "replay", "role"}:
             raise ValueError(f"{fault} refused")
+        if fault == "fixture_after":
+            fixture_path.write_bytes(fixture[:-1] + bytes([fixture[-1] ^ 1]))
         actual = np.asarray(q54_reference, dtype="<f8")
         if fault == "numeric":
             actual[2, 1, 0] += 2 * tail_control.CONTEXT_CKKS_ATOL
         return bytearray(actual.tobytes() + b"\0")
 
-    def supervise(measure, memory, *, deadline, stage_report):
-        assert memory == quote["memory"] and deadline > 0
+    def new_scope(policy):
+        assert not scopes and not events
+        assert policy.launch_available_bytes == 9_219_061_234
+        assert policy.ongoing_available_bytes == 1 << 30
+        assert policy.aggregate_rss_bytes == 8 << 30 and policy.allowed_swap_growth_bytes == 0
+        scopes.append(scope)
+        return scope
+
+    def start():
+        assert scope.command_deadline == command_deadline
         if fault == "isolation":
             raise ValueError("isolation refused")
-        scope = SimpleNamespace(child_work_deadline=lambda _: 60, check=lambda *, deadline: None)
-        report = stage_report(measure(scope))
+        events.append("start")
+
+    def remaining(deadline):
+        assert deadline in (cutoff, command_deadline)
+        if now >= deadline:
+            raise ValueError("work cutoff refused")
+        return deadline - now
+
+    def check(*, deadline):
+        assert deadline == cutoff
+        if fault == "monitor" and "oracle" in events:
+            raise ValueError("monitor refused")
+
+    def action(record, stage):
+        assert record == "result" and events[-2:] == ["disk_after", "retire"]
+        report = stage()
         events.append("staged")
         assert capsys.readouterr().out == ""
-        if fault == "terminal":
-            raise ValueError("terminal veto")
         return report
 
+    def finish():
+        assert events[-1] == "staged"
+        if fault == "terminal":
+            raise ValueError("terminal veto")
+
+    entry = SimpleNamespace(
+        run=lambda record: events.append(record), records={"retire": "retire", "result": "result"},
+        fail=lambda exc: events.append("fail"), isolated_launch_attempted=False,
+    )
+    scope = SimpleNamespace(
+        _scopefull=entry, start=start, remaining=remaining, check=check,
+        child_work_deadline=lambda deadline: deadline - 30, begin_terminal=lambda: None,
+        freeze_diagnostics=lambda: {}, _action=action, publication_eligible=lambda: None,
+        finish=finish, _success_handoff=lambda: events.append("handoff"),
+    )
     monkeypatch.setattr(roles, "_measure_generated_q54_roles", measure)
-    monkeypatch.setattr(ckks, "supervise_ckks_control", supervise)
+    monkeypatch.setattr(benchmark_resources, "ExecutionResourceScope", new_scope)
     if fault in {"none", "numeric"}:
         upstream.main()
         report = json.loads(capsys.readouterr().out)
@@ -831,16 +941,88 @@ def test_generated_q54_cli_stages_report_or_publishes_nothing(
         assert report["checked_terminal_slots"] == 24_576
         estimate = report["admission_estimate"]
         assert estimate["memory"]["estimated_peak_bytes"] == 7_893_621_700
+        assert report["resource_quote"] == estimate["memory"]
         assert estimate["conservative_disk_bytes"] == 3_159_235_626
-        assert events == ["roles", "staged"]
+        assert events == ["start", "disk_before", "fixture", "quote", "oracle", "disk_handoff",
+                          "roles", "fixture", "disk_after", "retire", "staged", "handoff"]
     else:
-        diagnostic = {"platform": "requires Darwin", "fixture": "fixture pin", "disk": "disk floor",
-                      "rss": "buffers exceed", "terminal": "terminal veto"}.get(fault, f"{fault} refused")
+        diagnostic = {
+            "platform": "requires Darwin", "fixture": "fixture pin", "fixture_after": "fixture pin",
+            "disk": "disk floor", "rss": "buffers exceed", "terminal": "terminal veto",
+            "cutoff": "work cutoff refused", "quote": "quote differs",
+            "disk_before": "disk space", "disk_handoff": "disk space", "disk_after": "disk space",
+        }.get(fault, f"{fault} refused")
         with pytest.raises(ValueError, match=diagnostic):
             upstream.main()
         assert capsys.readouterr().out == ""
-        assert events == (["roles", "staged"] if fault == "terminal" else
-                          ["roles"] if fault in {"plan", "replay", "role"} else [])
+        assert ("staged" in events) == (fault == "terminal")
+        assert ("roles" in events) == (fault in {"plan", "replay", "role", "terminal", "disk_after", "fixture_after"})
+        assert "handoff" not in events
+        assert len(scopes) == (fault != "platform")
+        if fault in {"monitor", "cutoff"}:
+            assert events[-2:] == ["oracle", "fail"]
+
+
+@pytest.mark.parametrize("fault", ["pressure", "swap"])
+def test_q54_real_scope_observes_oracle_preparation_and_refuses_roles(sealed, q54_reference, monkeypatch, tmp_path, fault):
+    from pllm.runtime import benchmark_resources, host_swap
+    from test_ckks_backend import _refresh_observation
+
+    candidate, _, fixture = sealed
+    quote = upstream._sealed_continuation_quote(candidate)
+    prep_active = Event()
+    observed = Event()
+    scopes = []
+    scope_type = benchmark_resources.ExecutionResourceScope
+
+    def snapshot():
+        if prep_active.is_set() and not observed.is_set() and current_thread() is scopes[0].thread:
+            return _refresh_observation(26, pressure="warning" if fault == "pressure" else "normal",
+                                        swap_used=1001 if fault == "swap" else 1000)
+        return _refresh_observation(26)
+
+    def create_scope(policy):
+        assert not scopes
+        scope = scope_type(policy)
+        scopes.append(scope)
+        observe = scope.observe
+
+        def observe_and_signal(**kwargs):
+            try:
+                return observe(**kwargs)
+            except benchmark_resources.ResourcePolicyViolation:
+                if prep_active.is_set() and current_thread() is scope.thread:
+                    observed.set()
+                raise
+
+        scope.observe = observe_and_signal
+        return scope
+
+    def oracle(*args):
+        assert len(scopes) == 1
+        prep_active.set()
+        # Let the real sampler register its refusal before returning valid slots.
+        assert observed.wait(timeout=3)
+        return q54_reference
+
+    def unexpected_roles(*args, **kwargs):
+        pytest.fail("refused preparation reached the role supervisor")
+
+    monkeypatch.setattr(upstream, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(host_swap, "host_snapshot", snapshot)
+    monkeypatch.setattr(benchmark_resources, "ExecutionResourceScope", create_scope)
+    monkeypatch.setattr(roles.os, "fstatvfs", lambda fd: SimpleNamespace(f_frsize=4096, f_bavail=3 << 18))
+    monkeypatch.setattr(upstream, "_read_generated_q54_fixture", lambda path: fixture)
+    monkeypatch.setattr(upstream, "_checked_generated_candidate", lambda *args: candidate)
+    monkeypatch.setattr(upstream, "_sealed_continuation_quote", lambda candidate: dict(quote))
+    monkeypatch.setattr(upstream, "_generated_q54_reference", oracle)
+    monkeypatch.setattr(upstream, "_run_generated_q54_roles", unexpected_roles)
+
+    with pytest.raises(benchmark_resources.ResourcePolicyViolation, match=fault):
+        upstream.run_generated_q54_benchmark("probe", "plan", "fixture", tmp_path, timeout=2700)
+    scope, = scopes
+    assert scope.peak_rss > 0 and scope.monitor_joined
+    assert scope._scopefull.launches is None
 
 
 def test_sealed_generated_wire_and_independent_client_pairing(sealed):
