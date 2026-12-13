@@ -189,6 +189,10 @@ def test_zeroed_prefix_six_input_cannot_lower_bound_with_original_events():
      "audited Q54 source region differs"),
     ("case KeyStage::Norm: return {4, 32, 64, 256, 512, 2048};",
      "case KeyStage::Norm: return {4, 32, 64, 256, 512};", "wrong provider Norm key inventory"),
+    ("case KeyStage::Norm: return {4, 32, 64, 256, 512, 2048};",
+     "case KeyStage::Norm: return {4, 32, 64, 256, 512};\n"
+     "            // case KeyStage::Norm: return {4, 32, 64, 256, 512, 2048};",
+     "wrong provider Norm key inventory"),
 ))
 def test_warm_replay_revalidates_provider_source(tmp_path, monkeypatch, original, replacement, reason):
     provider = tmp_path / "provider_probe.cpp"
