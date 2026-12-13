@@ -22,6 +22,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <unistd.h>
 #include <sys/resource.h>
@@ -1052,6 +1053,42 @@ bool is_binary(PackedOp op) {
     return op == PackedOp::Add || op == PackedOp::Multiply;
 }
 
+void admit_packed_liveness(const PackedPlan& plan, const std::vector<uint32_t>& towers, std::size_t inputs,
+                           uint32_t retained_ciphertexts, const PackedBlock& block, UnaryMode unary,
+                           uint32_t unary_input, uint32_t held_towers, PackedReadLimits limits) {
+    auto uses = plan.uses;
+    require(std::all_of(uses.begin(), uses.end() - 1, [](uint32_t use) { return use > 0; }),
+            "unused packed value");
+    uint32_t live = inputs + retained_ciphertexts;
+    auto live_towers = std::accumulate(towers.begin(), towers.begin() + inputs, 0U);
+    const auto retire = [&](uint32_t operand) {
+        if (--uses[operand] == 0) {
+            live_towers -= towers[operand];
+            --live;
+        }
+    };
+    for (const auto& step : plan.steps) {
+        require(++live <= max_live_packed_values, "packed plan live ciphertext limit exceeded");
+        live_towers += step.towers;
+        require(!block.evaluator_centered || live_towers <= (block.continuation ? 430 : PackedBlock::wide_live_towers),
+                 "packed plan live RNS tower limit exceeded");
+        require(unary != UnaryMode::Dense || live_towers <= unary_dense_live_towers,
+                 "unary dense plan live RNS tower limit exceeded");
+        require(unary != UnaryMode::ComposedAttention || live_towers <= composed_normalization_live_towers,
+                 "composed normalization live RNS tower limit exceeded");
+        require(unary != UnaryMode::Continuation ||
+                    live_towers <= (limits.unary_live_towers ? limits.unary_live_towers : (unary_input ? 195 : 671)),
+                  "continuation normalization live RNS tower limit exceeded");
+        require(unary != UnaryMode::PostMlp42 || (live_towers <= post_mlp_live_tower_cap &&
+                    live_towers + held_towers <= post_mlp_live_tower_cap + post_mlp_norm_towers + entry_towers),
+                "post-MLP phase live RNS tower limit exceeded");
+        retire(step.left);
+        if (is_binary(step.op)) {
+            retire(step.rhs);
+        }
+    }
+}
+
 PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& context,
                             const std::vector<uint32_t>& indices, uint32_t slots, uint32_t retained_ciphertexts,
                             const PackedBlock& block, UnaryMode unary,
@@ -1115,37 +1152,7 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
               : (block.heads || unary == UnaryMode::Dense ? PackedBlock::context_towers : entry_towers)));
     require(towers.back() == output_towers, block.heads ? "packed context differs from its scheduled tower count"
                                                        : "packed output did not reach the refresh entry");
-    auto uses = plan.uses;
-    require(std::all_of(uses.begin(), uses.end() - 1, [](uint32_t use) { return use > 0; }),
-            "unused packed value");
-    uint32_t live = inputs + retained_ciphertexts;
-    auto live_towers = std::accumulate(towers.begin(), towers.begin() + inputs, 0U);
-    const auto retire = [&](uint32_t operand) {
-        if (--uses[operand] == 0) {
-            live_towers -= towers[operand];
-            --live;
-        }
-    };
-    for (const auto& step : plan.steps) {
-        require(++live <= max_live_packed_values, "packed plan live ciphertext limit exceeded");
-        live_towers += step.towers;
-        require(!block.evaluator_centered || live_towers <= (block.continuation ? 430 : PackedBlock::wide_live_towers),
-                 "packed plan live RNS tower limit exceeded");
-        require(unary != UnaryMode::Dense || live_towers <= unary_dense_live_towers,
-                 "unary dense plan live RNS tower limit exceeded");
-        require(unary != UnaryMode::ComposedAttention || live_towers <= composed_normalization_live_towers,
-                 "composed normalization live RNS tower limit exceeded");
-        require(unary != UnaryMode::Continuation ||
-                    live_towers <= (limits.unary_live_towers ? limits.unary_live_towers : (unary_input ? 195 : 671)),
-                  "continuation normalization live RNS tower limit exceeded");
-        require(!post_mlp || (live_towers <= post_mlp_live_tower_cap &&
-                    live_towers + held_towers <= post_mlp_live_tower_cap + post_mlp_norm_towers + entry_towers),
-                "post-MLP phase live RNS tower limit exceeded");
-        retire(step.left);
-        if (is_binary(step.op)) {
-            retire(step.rhs);
-        }
-    }
+    admit_packed_liveness(plan, towers, inputs, retained_ciphertexts, block, unary, unary_input, held_towers, limits);
     return plan;
 }
 
@@ -2244,6 +2251,8 @@ constexpr GeneratedEpoch q54_parity_epoch{121, 120, 1, "pllm-openfhe-generated-q
                                          "generated Q54 rotation parity"};
 constexpr GeneratedEpoch q54_fourfold_epoch{121, 120, 1, "pllm-openfhe-generated-q54-fourfold-epoch-v1:",
                                            "generated Q54 fourfold"};
+constexpr GeneratedEpoch q54_early_value_epoch{121, 120, 1, "pllm-openfhe-generated-q54-early-value-epoch-v1:",
+                                               "generated Q54 early value"};
 constexpr std::size_t q54_fresh_plan_bytes = 3640120;
 constexpr std::size_t q54_fresh_fixture_bytes = 3 * refresh_slots * sizeof(double);
 constexpr pllm::openfhe::RecordDigest q54_fresh_plan_digest{
@@ -2284,7 +2293,8 @@ void append_u16_le(std::string& bytes, uint16_t word) {
 
 [[maybe_unused]] std::string q54_admission_binding(bool fresh_tail = false, bool diagnostics = false,
                                                  bool balanced_mlp = false, bool rotation_parity = false,
-                                                 bool fourfold = false) {
+                                                 bool fourfold = false, bool early_value = false) {
+    require(!early_value || fourfold, "generated Q54 early value requires fourfold");
     require(!fourfold || (diagnostics && !fresh_tail && !balanced_mlp && !rotation_parity),
             "generated Q54 fourfold requires full fixture and diagnostics alone");
     require(!diagnostics || fresh_tail || fourfold, "generated Q54 diagnostics require fresh tail");
@@ -2300,7 +2310,7 @@ void append_u16_le(std::string& bytes, uint16_t word) {
         selector = '\x05';
     }
     if (fourfold) {
-        selector = '\x06';
+        selector = early_value ? '\x07' : '\x06';
     }
     std::string bytes = std::string(1, selector) + digest_hex(q54_plan_digest(fresh_tail)) +
                         (fresh_tail ? q54_fresh_fixture_digest : q54_generated_fixture_digest);
@@ -2395,6 +2405,65 @@ void fourfold_generated_q54_rms(PackedPlan& plan) {
     }
 }
 
+void early_scale_generated_q54_value(PackedPlan& plan) {
+    using Op = PackedOp;
+    using Site = std::tuple<Op, uint16_t, uint16_t, uint32_t>;
+    constexpr std::array<Site, 13> original{{
+        {Op::Multiply, 103, 2, 23}, {Op::Rotate, 126, 4, 23}, {Op::Add, 126, 127, 23},
+        {Op::Rotate, 128, 4, 23}, {Op::Rotate, 129, 4, 23}, {Op::Add, 128, 130, 23},
+        {Op::Rotate, 131, 16, 23}, {Op::Add, 131, 132, 23}, {Op::Add, 133, 133, 23},
+        {Op::Add, 134, 134, 23}, {Op::Add, 135, 135, 23}, {Op::MultiplySlots, 136, 0, 22},
+        {Op::Multiply, 137, 125, 21},
+    }};
+    constexpr std::array<Site, 10> replacement{{
+        {Op::Add, 126, 126, 23}, {Op::Add, 127, 127, 23}, {Op::Add, 128, 128, 23},
+        {Op::Rotate, 129, 4, 23}, {Op::Add, 129, 130, 23}, {Op::Rotate, 131, 4, 23},
+        {Op::Rotate, 132, 4, 23}, {Op::Add, 131, 133, 23}, {Op::Rotate, 134, 16, 23},
+        {Op::Add, 134, 135, 23},
+    }};
+    require(plan.steps.size() == 123 + original.size(), "wrong generated Q54 value length");
+    for (std::size_t i = 0; i < original.size(); ++i) {
+        const auto& step = plan.steps[123 + i];
+        require(Site{step.op, step.left, step.rhs, step.towers} == original[i],
+                "wrong generated Q54 value suffix");
+        if (step.op == Op::MultiplySlots) {
+            require(step.coefficients.size() == refresh_slots &&
+                        std::all_of(step.coefficients.begin(), step.coefficients.end(),
+                                    [](double v) { return v == 1.9388229855976111; }),
+                    "wrong generated Q54 value scalar");
+        } else {
+            require(step.coefficients.empty(), "unexpected generated Q54 value coefficients");
+        }
+    }
+    const auto rebuild = [&](std::vector<uint32_t>& towers) {
+        towers = {q54_block.score_towers(), q54_block.score_towers(), q54_block.value_towers()};
+        std::vector<uint32_t> uses(towers.size() + plan.steps.size());
+        for (const auto& step : plan.steps) {
+            require(step.left < towers.size(), "wrong generated Q54 value left operand");
+            auto count = towers[step.left];
+            ++uses[step.left];
+            if (is_binary(step.op)) {
+                require(step.rhs < towers.size(), "wrong generated Q54 value right operand");
+                count = std::min(count, towers[step.rhs]);
+                ++uses[step.rhs];
+            }
+            count -= step.op == Op::Multiply || step.op == Op::MultiplySlots;
+            require(count == step.towers && count >= entry_towers, "wrong generated Q54 value tower path");
+            towers.push_back(count);
+        }
+        return uses;
+    };
+    std::vector<uint32_t> towers;
+    require(rebuild(towers) == plan.uses, "wrong generated Q54 original value uses");
+    for (std::size_t i = 0; i < replacement.size(); ++i) {
+        const auto& [op, left, rhs, count] = replacement[i];
+        plan.steps[124 + i] = {op, left, rhs, count, {}};
+    }
+    plan.uses = rebuild(towers);
+    // The replacement has the same logical rotation multiset as the admitted suffix.
+    admit_packed_liveness(plan, towers, 3, 2, q54_block, UnaryMode::None, 0, 0, {136});
+}
+
 GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoContext<DCRTPoly>& context) {
     constexpr char manifest[] = "pllm/ckks-fixed-continuation-pre64-sealed/v1";
     char header[sizeof(manifest)]{};
@@ -2443,7 +2512,8 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
 [[maybe_unused]] GeneratedQ54Plan read_generated_q54_plan(std::istream& wire,
                                                           const CryptoContext<DCRTPoly>& context,
                                                           bool fresh_tail = false, bool balanced_mlp = false,
-                                                          bool fourfold = false) {
+                                                          bool fourfold = false, bool early_value = false) {
+    require(!early_value || fourfold, "generated Q54 early value requires fourfold");
     require(!balanced_mlp || fresh_tail, "generated Q54 balanced MLP requires fresh tail");
     require(!fourfold || !fresh_tail, "generated Q54 fourfold requires full fixture");
     const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
@@ -2464,6 +2534,11 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
     std::istringstream plan(bytes, std::ios::binary);
     if (!fresh_tail) {
         auto result = decode_generated_q54_plan(plan, context);
+        if (early_value) {
+            for (auto& attention : result.attention) {
+                early_scale_generated_q54_value(attention);
+            }
+        }
         if (fourfold) {
             check_generated_q54_mlp_basis(context);
             scale_generated_q54_coefficients(result.output_projection, 2, 0x1p-12);
@@ -2724,9 +2799,10 @@ private:
 
 pllm::openfhe::ReplyTranscript q54_reply_transcript(
     const CryptoContext<DCRTPoly>& context, const pllm::openfhe::RecordDigest& session, const std::string& epoch,
-    bool fresh_tail = false, bool rotation_parity = false, bool fourfold = false) {
+    bool fresh_tail = false, bool rotation_parity = false, bool fourfold = false, bool early_value = false) {
     static_assert(two_decode_phases == pllm::openfhe::ReplyTranscript::phases);
-    const auto domain = fourfold ? "pllm/openfhe/q54-fourfold-private-reply/v1:"
+    const auto domain = early_value ? "pllm/openfhe/q54-early-value-private-reply/v1:"
+        : fourfold ? "pllm/openfhe/q54-fourfold-private-reply/v1:"
         : rotation_parity ? "pllm/openfhe/q54-rotation-parity-private-reply/v1:"
         : fresh_tail ? "pllm/openfhe/q54-fresh-tail-private-reply/v1:" : "pllm/openfhe/q54-private-reply/v1:";
     return {domain + digest_hex(q54_plan_digest(fresh_tail)) + digest_hex(session),
@@ -2748,9 +2824,11 @@ void retire_q54_reply_pair(pllm::openfhe::ReplySpool& spool, const CryptoContext
 class GeneratedQ54Evaluator {
 public:
     GeneratedQ54Evaluator(std::istream& plan, const CryptoContext<DCRTPoly>& context, bool fresh_tail,
-                          bool balanced_mlp, bool rotation_parity = false, bool fourfold = false)
-        : plan_(read_generated_q54_plan(plan, context, fresh_tail, balanced_mlp, fourfold)), context_(context),
-          fresh_tail_(fresh_tail), rotation_parity_(rotation_parity), fourfold_(fourfold) {
+                          bool balanced_mlp, bool rotation_parity = false, bool fourfold = false,
+                          bool early_value = false)
+        : plan_(read_generated_q54_plan(plan, context, fresh_tail, balanced_mlp, fourfold, early_value)),
+          context_(context), fresh_tail_(fresh_tail), rotation_parity_(rotation_parity), fourfold_(fourfold),
+          early_value_(early_value) {
         require(!rotation_parity_ || !fresh_tail_, "generated Q54 rotation parity requires full fixture");
         require(!fourfold_ || !rotation_parity_, "generated Q54 fourfold excludes rotation parity");
     }
@@ -2764,7 +2842,7 @@ public:
         spent_ = true;
         try {
             pllm::openfhe::ReplySpool spool(q54_reply_transcript(context_, session, keys.tag(), fresh_tail_,
-                                                                rotation_parity_, fourfold_));
+                                                                rotation_parity_, fourfold_, early_value_));
             for (uint32_t phase = 0; phase < two_decode_phases; ++phase) {
                 evaluate_phase(keys, request, spool, phase, session);
             }
@@ -2873,6 +2951,7 @@ private:
     const bool fresh_tail_;
     const bool rotation_parity_;
     const bool fourfold_;
+    const bool early_value_;
     GeneratedQ54Kv kv_;
     GeneratedQ54TailRetirement tail_retirement_;
     bool spent_ = false;
@@ -2997,15 +3076,15 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
 [[maybe_unused]] StagedQ54Result generated_q54_client(
     std::istream& client_fixture, OwnedProbeFd& send_fd, OwnedProbeFd& receive_fd, bool fresh_tail = false,
     Q54DecodeDiagnostics* diagnostics = nullptr, bool balanced_mlp = false, bool rotation_parity = false,
-    bool fourfold = false) {
+    bool fourfold = false, bool early_value = false) {
     const auto admission_binding = q54_admission_binding(
-        fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity, fourfold);
+        fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity, fourfold, early_value);
     auto fixture = read_generated_q54_client_fixture(client_fixture, fresh_tail);
     require(client_fixture.eof() && !client_fixture.bad(), "generated Q54 client fixture did not reach EOF");
     const auto context = prepare_identity_context("generated Q54 client", false);
     pllm::openfhe::PipeInputBuffer reply_buffer(receive_fd.get());
     std::istream reply(&reply_buffer);
-    const auto& epoch = fourfold ? q54_fourfold_epoch
+    const auto& epoch = early_value ? q54_early_value_epoch : fourfold ? q54_fourfold_epoch
         : rotation_parity ? q54_parity_epoch : fresh_tail ? q54_fresh_epoch : q54_epoch;
     const auto admission = epoch.read_admission(reply, admission_binding);
     auto keys = context->KeyGen();
@@ -3023,7 +3102,7 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
         send_fd.close_checked("could not close generated Q54 request writer");
     }
     auto staged = stage_generated_q54_reply(reply,
-        q54_reply_transcript(context, session, tag, fresh_tail, rotation_parity, fourfold), inputs,
+        q54_reply_transcript(context, session, tag, fresh_tail, rotation_parity, fourfold, early_value), inputs,
         [&] { receive_fd.close_checked("could not close generated Q54 reply descriptor"); },
         [&](std::istream& frame, uint32_t index) {
             const auto towers = index % 2 == 0 ? post_mlp_norm_towers : entry_towers;
@@ -3057,12 +3136,14 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
 
 [[maybe_unused]] void generated_q54_evaluator(
     OwnedProbeFd& plan_fd, OwnedProbeFd& scratch, OwnedProbeFd& receive_fd, OwnedProbeFd& send_fd, bool fresh_tail,
-    bool diagnostics = false, bool balanced_mlp = false, bool rotation_parity = false, bool fourfold = false) {
-    const auto admission_binding = q54_admission_binding(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold);
+    bool diagnostics = false, bool balanced_mlp = false, bool rotation_parity = false, bool fourfold = false,
+    bool early_value = false) {
+    const auto admission_binding = q54_admission_binding(
+        fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value);
     const auto context = prepare_identity_context("generated Q54 evaluator", true);
     pllm::openfhe::PipeInputBuffer plan_buffer(plan_fd.get());
     std::istream plan(&plan_buffer);
-    GeneratedQ54Evaluator evaluator(plan, context, fresh_tail, balanced_mlp, rotation_parity, fourfold);
+    GeneratedQ54Evaluator evaluator(plan, context, fresh_tail, balanced_mlp, rotation_parity, fourfold, early_value);
     require(plan.eof() && !plan.bad(), "generated Q54 provider plan did not reach EOF");
     plan_fd.close_checked("could not close generated Q54 provider plan descriptor");
     select_generated_scratch(scratch.get(), "insufficient temporary disk space for generated Q54 custody",
@@ -3073,7 +3154,7 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     pllm::openfhe::PipeInputBuffer request_buffer(receive_fd.get());
     std::istream request(&request_buffer);
     GeneratedQ54Output reply(send_fd.get());
-    const auto& epoch = fourfold ? q54_fourfold_epoch
+    const auto& epoch = early_value ? q54_early_value_epoch : fourfold ? q54_fourfold_epoch
         : rotation_parity ? q54_parity_epoch : fresh_tail ? q54_fresh_epoch : q54_epoch;
     const auto binding = epoch.bind_evaluator_session(admission_binding, request, reply.stream());
     {
@@ -3945,7 +4026,8 @@ void check_residual(const double* inputs, double* decoded) {
 // Private standalone-bin ABI. After numeric validation, adopt every owned
 // descriptor before any fallible work; stdio belongs to the process.
 extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive, bool fresh_tail, bool diagnostics,
-                                                       bool balanced_mlp, bool rotation_parity, bool fourfold) noexcept {
+                                                       bool balanced_mlp, bool rotation_parity, bool fourfold,
+                                                       bool early_value) noexcept {
     try {
         require_generated_q54_owned_fds(std::array{send, receive});
         OwnedProbeFd send_fd(send), receive_fd(receive);
@@ -3958,7 +4040,7 @@ extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive, bo
         Q54DecodeDiagnostics decode_diagnostics{};
         const auto staged = generated_q54_client(
             fixture, send_fd, receive_fd, fresh_tail, diagnostics ? &decode_diagnostics : nullptr, balanced_mlp,
-            rotation_parity, fourfold);
+            rotation_parity, fourfold, early_value);
         write_generated_q54_slots(result.stream(), staged);
         if (diagnostics) {
             write_q54_decode_diagnostics(result.stream(), decode_diagnostics);
@@ -3972,7 +4054,7 @@ extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive, bo
 
 extern "C" int pllm_openfhe_probe_generated_q54_evaluator(int plan, int scratch, int receive, int send,
                                                          bool fresh_tail, bool diagnostics, bool balanced_mlp,
-                                                         bool rotation_parity, bool fourfold) noexcept {
+                                                         bool rotation_parity, bool fourfold, bool early_value) noexcept {
     try {
         require_generated_q54_owned_fds(std::array{plan, scratch, receive, send});
         OwnedProbeFd plan_fd(plan), scratch_fd(scratch), receive_fd(receive), send_fd(send);
@@ -3983,7 +4065,7 @@ extern "C" int pllm_openfhe_probe_generated_q54_evaluator(int plan, int scratch,
             require_generated_q54_null(fd);
         }
         generated_q54_evaluator(plan_fd, scratch_fd, receive_fd, send_fd, fresh_tail, diagnostics, balanced_mlp,
-                                rotation_parity, fourfold);
+                                rotation_parity, fourfold, early_value);
         return 0;
     } catch (...) {
         return 1;

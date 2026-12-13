@@ -615,3 +615,56 @@ were flat. Both roles exited zero with exact result EOF. Retirement and
 cleanup passed, scratch was empty, no probe processes remained, and the
 source, probe and input pins held. The initial pass did not repeat;
 unchanged terminal `L` values do not identify the source of the RMS miss.
+
+#### Early value scaling: generated CPU/source candidate
+
+`--generated-q54-early-value-probe` selects role selector 7
+(`--generated-q54-early-value-v1`). It requires the original full plan and
+fixture pins and fourfold diagnostics, excludes rotation parity, and uses
+separate admission, epoch, and private reply bindings. Modes 1–6 retain
+their existing bindings and behavior.
+
+After authenticating the full plan, the evaluator checks the original
+SSA126–138 value suffix and use counts. It moves the three exact self-adds
+to SSA127–129 and uses the original 4/8/16 reduction at SSA130–136. The
+rewrite counts both edges of each self-add and reruns packed liveness
+admission. SSA126 and SSA137–138 stay intact, including packed `c`, the
+reciprocal operand, and the downstream O mask. There are still seven physical
+`+4` switches, no new keys or rescales, and the same Q23 → Q22 → Q21 path
+with the original scale, depth, fourfold RMS/tail transforms and oracle.
+
+For a fixed additive error at each of the seven switch outputs, the later
+doubles in mode 6 weight each routed copy by eight. The moved doubles in
+mode 7 weight those copies by one; the same switch groups still fan out to
+four, two and one distinct offsets respectively. The transfer of error
+already present in SSA126 is unchanged: eight times the same sum over
+offsets 0, 4, …, 28. Downstream injection sites and their operation-level
+weights are unchanged, including the private terminal decodes. Actual
+switch errors can change with the operand; this comparison supplies neither
+an eightfold bound on them nor an explanation of the observed RMS miss.
+
+Both heads at each prefix (4, 5 and 6) passed rounded clear replay, with
+all 24,576 terminal words bit-identical to mode 6 and exact zero padding.
+Outward interval magnitudes over both heads and all slots were:
+
+| Prefix | SSA127–136 | SSA137 | SSA138 |
+| --- | ---: | ---: | ---: |
+| 4 | <10 | <20 | <0.759 |
+| 5 or 6 | <1 | <2 | <0.362 |
+
+Signed tags spanning both packed halves checked full-slot cyclic wrap
+against independent explicit indexing; row-lane poison left the active O
+mask unchanged. These are clear-fixture checks, not CKKS no-wrap evidence.
+The attention liveness peak stays at 402 towers, or 445 with resident K/V
+held, before the existing extra co-owner charge. Reserve an additional
+2 MiB of payload workspace for replay and admission (492,482-byte program
+per phase and 192 KiB of retained baseline terminals), or 2.5 MiB with
+margin. Estimated peak is 7,907,067,180 B; the launch floor remains
+9,219,061,234 B and sampled RSS cap remains 8 GiB. Report scope identifies
+the rewrite; it reuses the six existing private decodes and publishes
+only aggregates through the existing retirement and publication gates.
+
+The default mathematical replay still covers the original suffix;
+its conditional integer `C1` ceilings remain 14,091 and 9,021. Mode 7
+has no native build or encrypted draw evidence, and no live error,
+causal, or trained qualification.

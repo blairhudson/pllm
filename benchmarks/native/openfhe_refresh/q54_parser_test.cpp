@@ -456,6 +456,53 @@ void check_q54_fourfold_boundaries(const GeneratedQ54Plan& plan, const CryptoCon
     }
 }
 
+void check_q54_early_value_boundaries(const GeneratedQ54Plan& plan, const CryptoContext<DCRTPoly>& context) {
+    const std::string tag(32, 'a');
+    const auto admission = q54_admission_binding(false, true, false, false, true, true);
+    const auto fourfold = q54_admission_binding(false, true, false, false, true);
+    const auto parity = q54_admission_binding(false, false, false, true);
+    require(admission.front() == '\x07' && admission.substr(1) == fourfold.substr(1),
+            "wrong Q54 early value admission");
+    for (const auto& stale : {fourfold, parity}) {
+        std::istringstream wire(std::string(1, q54_early_value_epoch.admit) + stale + std::string(32, 'c'));
+        expect_refusal(context, "generated Q54 early value evaluator binding mismatch",
+                       [&] { q54_early_value_epoch.read_admission(wire, admission); });
+    }
+    expect_refusal(context, "generated Q54 early value requires fourfold",
+                   [] { q54_admission_binding(false, true, false, false, false, true); });
+    expect_refusal(context, "generated Q54 fourfold requires full fixture and diagnostics alone",
+                   [] { q54_admission_binding(false, true, false, true, true, true); });
+    const auto session = q54_early_value_epoch.confirmation(admission, tag);
+    require(session != q54_fourfold_epoch.confirmation(admission, tag), "wrong Q54 early value epoch domain");
+    const auto reply = q54_reply_transcript(context, session, tag, false, false, true, true);
+    const auto old = q54_reply_transcript(context, session, tag, false, false, true);
+    require(reply.bytes() == old.bytes() && reply.root() != old.root(), "wrong Q54 early value reply domain");
+    for (const auto& original : plan.attention) {
+        auto attention = original;
+        early_scale_generated_q54_value(attention);
+        require(attention.uses[126] == 2 && attention.uses[127] == 2 && attention.uses[128] == 2 &&
+                    attention.steps[134].coefficients == original.steps[134].coefficients &&
+                    attention.steps[135].rhs == 125,
+                "wrong Q54 early value uses or terminal");
+        auto bad = original;
+        bad.steps[125].rhs = 126;
+        expect_refusal(context, "wrong generated Q54 value suffix",
+                       [&] { early_scale_generated_q54_value(bad); });
+        bad = original;
+        bad.steps[124].rhs = 16;
+        expect_refusal(context, "wrong generated Q54 value suffix",
+                       [&] { early_scale_generated_q54_value(bad); });
+        bad = original;
+        bad.steps[134].coefficients[0] = 1.0;
+        expect_refusal(context, "wrong generated Q54 value scalar",
+                       [&] { early_scale_generated_q54_value(bad); });
+        bad = original;
+        --bad.uses[133];
+        expect_refusal(context, "wrong generated Q54 original value uses",
+                       [&] { early_scale_generated_q54_value(bad); });
+    }
+}
+
 // Synthetic canonical RNS words exercise ownership and transport only.
 void check_generated_q54_prefix_boundaries(const CryptoContext<DCRTPoly>& context) {
     const std::string epoch(32, 'a');
@@ -1197,6 +1244,7 @@ int main(int argc, char** argv) {
                     check_q54_public_acquisition(plan, context);
                     check_q54_rotation_parity_boundaries(plan, context);
                     check_q54_fourfold_boundaries(plan, context);
+                    check_q54_early_value_boundaries(plan, context);
                     auto client = open_fixture(argv[3]);
                     auto verified = read_generated_q54_client_fixture(client);
                     require(client.eof() && !client.bad(), "Q54 client did not consume exact EOF");

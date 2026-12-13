@@ -314,6 +314,41 @@ def _extent(box):
     return float(np.min(box[0])), float(np.max(box[1]))
 
 
+VALUE_SUFFIX = (
+    (1, 103, 2), (5, 126, 4), (0, 126, 127), (5, 128, 4), (5, 129, 4),
+    (0, 128, 130), (5, 131, 16), (0, 131, 132),
+    (0, 133, 133), (0, 134, 134), (0, 135, 135), (3, 136, 0), (1, 137, 125),
+)
+_EARLY_VALUE_STEPS = (
+    (0, 126, 126), (0, 127, 127), (0, 128, 128), (5, 129, 4), (0, 129, 130),
+    (5, 131, 4), (5, 132, 4), (0, 131, 133), (5, 134, 16), (0, 134, 135),
+)
+
+
+def _early_value_records(records):
+    if (tuple(unpack_from("<HHH", record) for record in records[123:]) != VALUE_SUFFIX
+            or len(records[134]) != 6 + 8 * SLOTS
+            or not np.all(np.frombuffer(records[134], "<f8", offset=6) == 1.9388229855976111)):
+        raise ValueError("generated Q54 value suffix differs")
+    return (*records[:124], *(pack("<HHH", *step) for step in _EARLY_VALUE_STEPS), *records[134:])
+
+
+def _early_value_program(data):
+    inputs = (SCORE_TOWERS, SCORE_TOWERS, VALUE_TOWERS)
+    records = _early_value_records(_audit_packed_wire(data, "Q54 original value"))
+    rewritten = data[:2] + b"".join(records)
+    for retained_inputs, tower_cap in (((), _ATTENTION_LIVE_TOWERS),
+                                       ((1, 2), _ATTENTION_LIVE_TOWERS + SCORE_TOWERS + VALUE_TOWERS)):
+        admit = dict(operation_cap=_ATTENTION_OPERATIONS, tower_cap=tower_cap, retained_values=2,
+                     retained_inputs=retained_inputs)
+        original = _packed_admission(data, "Q54 original value", inputs, CONTEXT_TOWERS, **admit)
+        updated = _packed_admission(rewritten, "Q54 early value", inputs, CONTEXT_TOWERS, **admit)
+        for key in ("operations", "live_values", "live_towers", "plan_bytes", "logical_rotations"):
+            if updated[key] != original[key]:
+                raise ValueError(f"generated Q54 early value changed {key}")
+    return rewritten
+
+
 def _program(data, inputs, towers, terminal, *, rows, prefix=None):
     records, end = _records(data, 0, unpack_from("<H", data)[0])
     if end != len(data):
@@ -428,13 +463,16 @@ def discriminate(staged, binding, skip, serialized):
     return report
 
 
-def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False):
+def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False, early_value=False):
     wire, phases, output, embeddings, quotes = (
         candidate.wire, candidate.phases, candidate.output, candidate.embeddings, candidate.quotes,
     )
     if type(serialized) is not bytes or serialized != wire:
         raise ValueError("fixed upstream profile, position, append or operand binding differs")
-    report = {"sha256": sha256(wire).hexdigest(), "serialized_bytes": len(wire), "phases": quotes,
+    digest = sha256(wire).hexdigest()
+    if early_value and (not fourfold or digest != _CLEAR_PLAN):
+        raise ValueError("generated Q54 early value requires the pinned fourfold clear candidate")
+    report = {"sha256": digest, "serialized_bytes": len(wire), "phases": quotes,
               "input_towers": Q, "special_towers": P, "scale_bits": SCALE_BITS, "bootstrap": False,
               "tower_path": (Q, RMS_TOWERS, QKV_TOWERS, (SCORE_TOWERS, VALUE_TOWERS),
                              CONTEXT_TOWERS, RESIDUAL_TOWERS),
@@ -454,6 +492,8 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False)
         if resident_prefix != prefix - rows:
             raise ValueError("stale fixed upstream resident KV")
         source, norm, table, attention, residual = parts
+        if early_value:
+            attention = _early_value_program(attention)
         normalized, rms_coordinate, _ = _program(norm, (_point(source),), (Q,), RMS_TOWERS, rows=rows)
         if normalized is None:
             return dict(report, status="rms-coordinate-unresolved", phase=ordinal, coordinate=rms_coordinate), ()
@@ -503,13 +543,24 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False)
     return dict(report, status=status, rows=deficits), tuple(residual_boxes)
 
 
-def _generated_q54_fourfold_clear(staged, binding, candidate, fixture):
+def _generated_q54_fourfold_clear(staged, binding, candidate, fixture, *, early_value=False):
     # The supervisor checks the external provider pin before this replay.
     _require_generated_payload(fixture, _CLIENT_PIN, "client fixture")
-    replay, boxes = _replay_candidate(staged, binding, candidate.wire, candidate, fourfold=True)
+    replay, boxes = _replay_candidate(staged, binding, candidate.wire, candidate,
+                                     fourfold=True, early_value=early_value)
     if replay["sha256"] != _CLEAR_PLAN or replay["status"] != "deterministic-slack":
         raise ValueError("generated Q54 fourfold residual enclosure differs")
     return _q54_fourfold_terminals(candidate.tail_plan, _residual_midpoints(tuple(box for _, box in boxes)))
+
+
+def _generated_q54_early_value_clear(staged, binding, candidate, fixture):
+    original = _generated_q54_fourfold_clear(staged, binding, candidate, fixture)
+    rewritten = _generated_q54_fourfold_clear(staged, binding, candidate, fixture, early_value=True)
+    for (_, rows), before, after in zip(MIXED_PHASES, original, rewritten, strict=True):
+        if (not np.array_equal(before.view(np.uint64), after.view(np.uint64))
+                or np.any(after.reshape(2, tail_control.WIDTH, tail_control.STRIDE)[..., rows:])):
+            raise ValueError("generated Q54 early value changed clear terminals or padding")
+    return rewritten
 
 
 def _tail_ownership_model(tail_plan, upstream_phases):
@@ -969,14 +1020,18 @@ _Q54_ROTATION_PARITY_WORKSPACE = 256 << 20
 # Native transforms reuse the parsed tables and existing request slot vector.
 _Q54_FOURFOLD_CLEAR_WORKSPACE = 8 << 20
 _Q54_FOURFOLD_SLOT_WORKSPACE = (256 << 10) + 3 * _Q54_DIAGNOSTIC_BYTES + _Q54_DIAGNOSTIC_REPORT_WORKSPACE
+# Sequential replays retain the first 192 KiB of terminals, and the rewritten
+# admission briefly joins a <1 MiB attention program (two joined copies at peak).
+_Q54_EARLY_VALUE_WORKSPACE = 2 << 20
 
 
 def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *, timeout, fresh_tail=False,
-                                diagnostics=False, balanced_mlp=False, rotation_parity=False, fourfold=False):
+                                diagnostics=False, balanced_mlp=False, rotation_parity=False, fourfold=False,
+                                early_value=False):
     """Produce one accepted report; caller supplies the separately staged pinned artifacts."""
     if sys.platform != "darwin" or type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
         raise ValueError("generated Q54 benchmark requires Darwin and a positive timeout")
-    _check_q54_mode(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold)
+    _check_q54_mode(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value)
     started = monotonic()
     deadline = started + timeout
     # Pinned memory components of the existing sealed 4/1/1 quote. No
@@ -1002,12 +1057,15 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
     if fourfold:
         role_mode["fourfold"] = True
         extra = _Q54_FOURFOLD_CLEAR_WORKSPACE + _Q54_FOURFOLD_SLOT_WORKSPACE
+        if early_value:
+            role_mode["early_value"] = True
+            extra += _Q54_EARLY_VALUE_WORKSPACE
         admitted_memory = refresh_memory_quote(sealed_memory["rss_basis_bytes"],
                                                sealed_memory["payload_allowance_bytes"] + extra)
         admitted_memory["launch_available_bytes"] = max(
             CONTINUATION_LAUNCH_FLOOR, admitted_memory["launch_available_bytes"] + KEY_SPOOL_CACHE_ALLOWANCE,
         )
-    scratch_mode = ("fourfold" if fourfold else
+    scratch_mode = ("early value" if early_value else "fourfold" if fourfold else
                     "rotation parity" if rotation_parity else "diagnostic" if diagnostics else None)
     if fresh_tail:
         # Retain the whole replay/role admission envelope. Charge another
@@ -1051,9 +1109,12 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
                     _check_q54_plan_fd(plan_fd, _PROVIDER_PIN, resources, work_deadline)
                 finally:
                     os.close(plan_fd)
-                clear = _generated_q54_fourfold_clear(staged, binding, candidate, fixture)
+                replay_clear = _generated_q54_early_value_clear if early_value else _generated_q54_fourfold_clear
+                clear = replay_clear(staged, binding, candidate, fixture)
                 quote["memory"] = admitted_memory
                 quote["allowance_bytes"]["fourfold_clear_workspace"] = _Q54_FOURFOLD_CLEAR_WORKSPACE
+                if early_value:
+                    quote["allowance_bytes"]["early_value_workspace"] = _Q54_EARLY_VALUE_WORKSPACE
                 quote["common_bytes"]["client_slot_workspace"] += _Q54_FOURFOLD_SLOT_WORKSPACE
                 check_work()
             if fresh_tail:
@@ -1104,7 +1165,8 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
                 report["same_operand_rotation_parity"] = True
             if fourfold:
                 report.update(
-                    scope="standalone encrypted generated Q54 4/1/1 fourfold carry",
+                    scope=("standalone encrypted generated Q54 4/1/1 fourfold carry with early value scaling"
+                           if early_value else "standalone encrypted generated Q54 4/1/1 fourfold carry"),
                     terminal_error_components=_fresh_tail_diagnostics(slots, reference, clear),
                 )
             if fresh_tail:
@@ -1142,6 +1204,8 @@ def main():
                        help="require bitwise same-operand parity at the pinned full-fixture rotation")
     modes.add_argument("--generated-q54-fourfold-probe", type=Path,
                        help="carry fourfold O and skip through the pinned full-fixture roles")
+    modes.add_argument("--generated-q54-early-value-probe", type=Path,
+                       help="use early value scaling with the pinned full fourfold roles")
     modes.add_argument("--generated-q54-fresh-tail-probe", type=Path, help="run the matched generated fresh-tail roles")
     diagnostics = parser.add_mutually_exclusive_group()
     diagnostics.add_argument("--generated-q54-fresh-tail-diagnostics", action="store_true",
@@ -1158,9 +1222,10 @@ def main():
     if args.generated_q54_fresh_tail_balanced_mlp and args.generated_q54_fresh_tail_probe is None:
         parser.error("--generated-q54-fresh-tail-balanced-mlp requires --generated-q54-fresh-tail-probe")
     paths = (args.provider_plan, args.client_fixture, args.scratch)
-    fourfold = args.generated_q54_fourfold_probe is not None
+    early_value = args.generated_q54_early_value_probe is not None
+    fourfold = early_value or args.generated_q54_fourfold_probe is not None
     probe = (args.generated_q54_probe or args.generated_q54_fresh_tail_probe or args.generated_q54_rotation_parity_probe
-             or args.generated_q54_fourfold_probe)
+             or args.generated_q54_fourfold_probe or args.generated_q54_early_value_probe)
     if probe is not None:
         if any(path is None for path in paths):
             parser.error("the generated Q54 probe requires --provider-plan, --client-fixture and --scratch")
@@ -1171,6 +1236,7 @@ def main():
             balanced_mlp=args.generated_q54_fresh_tail_balanced_mlp,
             rotation_parity=args.generated_q54_rotation_parity_probe is not None,
             fourfold=fourfold,
+            early_value=early_value,
         )
         sys.stdout.write(report)
         return

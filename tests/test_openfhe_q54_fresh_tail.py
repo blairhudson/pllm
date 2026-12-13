@@ -291,13 +291,15 @@ def test_finite_extreme_padding_remains_a_complete_miss(material):
     )),
     *(("balanced-mlp", fault) for fault in ("none", "plan", "terminal", "cleanup")),
     *(("fourfold", fault) for fault in ("none", "numeric", "plan", "fixture", "terminal", "cleanup")),
+    *(("early-value", fault) for fault in ("none", "numeric", "plan", "fixture", "terminal", "cleanup")),
 ])
 def test_generated_diagnostic_cli_publication(request, monkeypatch, tmp_path, capsys, selector, fault):
     from pllm.runtime import benchmark_resources
 
     diagnostics = bool(selector)
     balanced_mlp = selector == "balanced-mlp"
-    fourfold = selector == "fourfold"
+    early_value = selector == "early-value"
+    fourfold = early_value or selector == "fourfold"
     plan, fixture, clear, *_ = request.getfixturevalue("fourfold_material" if fourfold else "material")
     plan_path = tmp_path / "provider.plan"
     plan_path.write_bytes(plan if fault != "plan" else b"x" + plan[1:])
@@ -306,7 +308,7 @@ def test_generated_diagnostic_cli_publication(request, monkeypatch, tmp_path, ca
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     monkeypatch.setattr(upstream.sys, "argv", [
-        "q54", f"--generated-q54-{'fourfold' if fourfold else 'fresh-tail'}-probe",
+        "q54", f"--generated-q54-{selector if fourfold else 'fresh-tail'}-probe",
         str(tmp_path / "probe"), "--provider-plan", str(plan_path),
         "--client-fixture", str(fixture_path), "--scratch", str(scratch),
         *([f"--generated-q54-fresh-tail-{selector}"] if selector and not fourfold else []),
@@ -322,6 +324,8 @@ def test_generated_diagnostic_cli_publication(request, monkeypatch, tmp_path, ca
             expected_mode["balanced_mlp"] = True
         if fourfold:
             expected_mode["fourfold"] = True
+        if early_value:
+            expected_mode["early_value"] = True
         assert mode == expected_mode
         roles._check_generated_q54_disk(scratch_fd, floor)
         with plan_path.open("rb") as stream:
@@ -365,8 +369,8 @@ def test_generated_diagnostic_cli_publication(request, monkeypatch, tmp_path, ca
             raise ValueError("terminal veto")
 
     def scope_for(policy):
-        assert policy.launch_available_bytes == (9_219_061_234 if fourfold else
-                                                 9_219_388_914 + (10_600 if diagnostics else 0))
+        expected_launch = (9_219_061_234 if fourfold else 9_219_388_914 + (10_600 if diagnostics else 0))
+        assert policy.launch_available_bytes == expected_launch
         assert policy.aggregate_rss_bytes == 8 << 30 and policy.allowed_swap_growth_bytes == 0
         return scope
 
@@ -391,7 +395,10 @@ def test_generated_diagnostic_cli_publication(request, monkeypatch, tmp_path, ca
         assert report["client_fixture_sha256"] == (upstream._CLIENT_PIN if fourfold else upstream._FRESH_TAIL_FIXTURE_PIN)[1]
         if fourfold:
             assert "same_operand_rotation_parity" not in report
-            assert report["admission_estimate"]["memory"]["estimated_peak_bytes"] == 7_904_445_740
+            assert report["admission_estimate"]["memory"]["estimated_peak_bytes"] == (
+                7_904_445_740 + (2_621_440 if early_value else 0)
+            )
+            assert ("early value scaling" in report["scope"]) == early_value
         else:
             assert report["admission_estimate"]["fresh_tail_native_estimate"]["key_stage_counts"] == [6, 6, 6]
         assert len(report["terminal_error_components"]) == 3
@@ -428,7 +435,7 @@ def test_generated_diagnostic_cli_publication(request, monkeypatch, tmp_path, ca
             "version": "version, order or level", "phase": "version, order or level",
             "terminal_order": "version, order or level", "level": "version, order or level",
             "nan_scale": "scale or log error", "inf_scale": "scale or log error", "log_error": "scale or log error",
-            "cleanup": f"{'fourfold' if fourfold else 'diagnostic'} scratch is not empty",
+            "cleanup": f"{'early value' if early_value else 'fourfold' if fourfold else 'diagnostic'} scratch is not empty",
         }
         with pytest.raises(ValueError, match=message[fault]):
             upstream.main()

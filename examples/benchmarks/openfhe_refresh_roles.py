@@ -44,6 +44,7 @@ _GENERATED_Q54_DIAGNOSTIC_MODE = ("--packed-inputs", "--generated-q54-fresh-tail
 _GENERATED_Q54_BALANCED_MLP_MODE = ("--packed-inputs", "--generated-q54-fresh-tail-balanced-mlp-v1")
 _GENERATED_Q54_ROTATION_PARITY_MODE = ("--packed-inputs", "--generated-q54-rotation-parity-v1")
 _GENERATED_Q54_FOURFOLD_MODE = ("--packed-inputs", "--generated-q54-fourfold-v1")
+_GENERATED_Q54_EARLY_VALUE_MODE = ("--packed-inputs", "--generated-q54-early-value-v1")
 _Q54_RESULT_BYTES = 24_576 * 8
 _Q54_DIAGNOSTIC_RECORD = Struct("<diBBBB")
 _Q54_DIAGNOSTIC_BYTES = 6 * _Q54_DIAGNOSTIC_RECORD.size
@@ -246,6 +247,7 @@ def _generated_q54_role_args(probe, *, mode, evaluator_threads, resources, deadl
     if not isinstance(mode, (list, tuple)) or tuple(mode) not in (
         _GENERATED_Q54_MODE, _GENERATED_Q54_FRESH_TAIL_MODE, _GENERATED_Q54_DIAGNOSTIC_MODE,
         _GENERATED_Q54_BALANCED_MLP_MODE, _GENERATED_Q54_ROTATION_PARITY_MODE, _GENERATED_Q54_FOURFOLD_MODE,
+        _GENERATED_Q54_EARLY_VALUE_MODE,
     ):
         raise ValueError("generated Q54 requires only --packed-inputs and an exact generated Q54 selector")
     if type(evaluator_threads) is not int or evaluator_threads != 1:
@@ -381,7 +383,7 @@ def _check_generated_q54_disk(scratch_fd, floor):
 
 def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin, scratch_floor, resources, deadline,
                                *, fresh_tail=False, diagnostics=False, balanced_mlp=False, rotation_parity=False,
-                               fourfold=False):
+                               fourfold=False, early_value=False):
     # Close child-facing pipe ends immediately after inheritance. Retain the
     # plan for the post-run pin check; the caller retains the scratch anchor.
     with ExitStack() as owner:
@@ -410,7 +412,9 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
             mode = _GENERATED_Q54_BALANCED_MLP_MODE if balanced_mlp else _GENERATED_Q54_DIAGNOSTIC_MODE
         if rotation_parity:
             mode = _GENERATED_Q54_ROTATION_PARITY_MODE
-        if fourfold:
+        if early_value:
+            mode = _GENERATED_Q54_EARLY_VALUE_MODE
+        elif fourfold:
             mode = _GENERATED_Q54_FOURFOLD_MODE
         (client_argv, client_fds), (eval_argv, eval_fds) = _generated_q54_role_args(
             probe, mode=mode,
@@ -437,7 +441,7 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
 
 def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, resources, deadline,
                              assessment_bytes, fresh_tail=False, diagnostics=False, balanced_mlp=False,
-                             rotation_parity=False, fourfold=False):
+                             rotation_parity=False, fourfold=False, early_value=False):
     """Return private slots to the caller that owns this scope and work deadline."""
     import numpy as np
 
@@ -449,7 +453,7 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
         raise ValueError("generated Q54 requires Darwin and a shared resource deadline")
     if type(fixture) is not bytes:
         raise ValueError("generated Q54 requires an immutable client fixture")
-    _check_q54_mode(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold)
+    _check_q54_mode(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value)
     fixture_pin, plan_pin = (_FRESH_TAIL_FIXTURE_PIN, _FRESH_TAIL_PLAN_PIN) if fresh_tail else (_CLIENT_PIN, _PROVIDER_PIN)
     _require_generated_payload(fixture, fixture_pin, "client fixture")
     # Four Darwin pipe queues at a conservative 512 KiB each (XNU's
@@ -474,6 +478,8 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
         mode["rotation_parity"] = True
     if fourfold:
         mode["fourfold"] = True
+    if early_value:
+        mode["early_value"] = True
     staged = _measure_generated_q54_roles(
         probe, fixture, plan_path, scratch_fd, plan_pin, quote["minimum_scratch_disk_bytes"],
         resources, deadline, **mode,
@@ -485,7 +491,9 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
     return (slots, frame[_Q54_RESULT_BYTES:result_bytes]) if diagnostics else slots
 
 
-def _check_q54_mode(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold):
+def _check_q54_mode(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value=False):
+    if early_value and not fourfold:
+        raise ValueError("generated Q54 early value requires fourfold")
     if fourfold and (not diagnostics or fresh_tail or balanced_mlp or rotation_parity):
         raise ValueError("generated Q54 fourfold requires full fixture and diagnostics alone")
     if diagnostics and not (fresh_tail or fourfold):

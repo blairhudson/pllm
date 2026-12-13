@@ -25,7 +25,7 @@ from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
 from examples.benchmarks.qwen_ckks_qkv import folded_projection, projection_table
 from examples.benchmarks.qwen_ckks_rms_norm import normalization_plan
-from pllm.runtime.ckks_diagonal_chain import _QUARTER_EXP, mean_centered_attention_context
+from pllm.runtime.ckks_diagonal_chain import _QUARTER_EXP, mean_centered_attention_context, output_projection_terms
 from pllm.runtime.ckks_normalization import _INVERSE_RMS
 from pllm.runtime.rotary_coefficients import default_rotary_coefficients
 from test_openfhe_fixed_tail_source import _decimal_residuals
@@ -329,8 +329,8 @@ def test_q54_private_endpoint_order_and_transport():
         assert positions == sorted(positions)
         assert "std::cout" not in endpoint and "/dev/fd/" not in endpoint
     assert client.count("context->Decrypt") == 1
-    assert "fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity, fourfold)" in client
-    assert "q54_admission_binding(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold)" in evaluator
+    assert "fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity, fourfold, early_value)" in client
+    assert "fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value)" in evaluator
     retire = provider.split("spool.finish(request, wire, [&] {", 1)[1].split("});", 1)[0]
     assert retire.index("keys.finish()") < retire.index("close_request()")
     rust = (native / "src/main.rs").read_text()
@@ -373,6 +373,7 @@ def q54_role_arguments(monkeypatch):
     "--generated-q54-fresh-tail-balanced-mlp-v1",
     "--generated-q54-rotation-parity-v1",
     "--generated-q54-fourfold-v1",
+    "--generated-q54-early-value-v1",
 ])
 def test_q54_fake_role_arguments_and_inheritance(q54_role_arguments, selector):
     options, checks = q54_role_arguments
@@ -393,6 +394,8 @@ def test_q54_fake_role_arguments_and_inheritance(q54_role_arguments, selector):
     ({"mode": ["--packed-inputs", "--generated-q54-v1", "--continuation-43"]}, "requires only"),
     ({"mode": ["--packed-inputs", "--generated-q54-v1", "--evaluator-threads=1"]}, "requires only"),
     ({"mode": ["--packed-inputs", "--generated-q54-v1", "--generated-q54-rotation-parity-v1"]}, "requires only"),
+    ({"mode": ["--packed-inputs", "--generated-q54-early-value-v1", "--generated-q54-rotation-parity-v1"]},
+     "requires only"),
     ({"evaluator_threads": 4}, "one evaluator thread"),
     ({"evaluator_threads": True}, "one evaluator thread"),
     ({"resources": None}, "shared resource deadline"),
@@ -447,6 +450,7 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     assert 'arg == "--generated-q54-fresh-tail-v1"' in selector
     assert "arg == Q54_FRESH_TAIL_DIAGNOSTICS" in selector
     assert "arg == Q54_ROTATION_PARITY" in selector
+    assert "arg == Q54_EARLY_VALUE" in selector
     assert (main.index("is_generated_q54_selector(arg)")
             < main.index("return finish(run_generated_q54_role(&args))") < main.index("args.pop()"))
     assert parser.count('threads == "--evaluator-threads=1"') == 1
@@ -459,7 +463,7 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     assert "_generated_q54_role_args(" not in python.split("def run_roles(", 1)[1]
 
 
-@pytest.mark.parametrize("profile", ["full", "fresh", "diagnostic", "parity", "fourfold"])
+@pytest.mark.parametrize("profile", ["full", "fresh", "diagnostic", "parity", "fourfold", "early-value"])
 @pytest.mark.parametrize("fault, refusal", [
     ("none", None),
     ("plan", "plan pin"),
@@ -491,7 +495,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
     from pllm.runtime import benchmark_resources
 
     fresh_tail = profile in {"fresh", "diagnostic"}
-    diagnostics = profile in {"diagnostic", "fourfold"}
+    diagnostics = profile in {"diagnostic", "fourfold", "early-value"}
     rotation_parity = profile == "parity"
     trailer = b"".join(pack("<diBBBB", 2.0**42 + 1, 20, 1, phase, terminal, level)
                        for phase in range(3) for terminal, level in enumerate((44, 52)))
@@ -634,6 +638,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
             "diagnostic": "--generated-q54-fresh-tail-diagnostics-v1",
             "parity": "--generated-q54-rotation-parity-v1",
             "fourfold": "--generated-q54-fourfold-v1",
+            "early-value": "--generated-q54-early-value-v1",
         }[profile]
         assert argv == ["fake probe", f"refresh-{role}-v1", *map(str, pass_fds), "--packed-inputs", selector,
                         *(["--evaluator-threads=1"] if evaluator else [])]
@@ -706,7 +711,8 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
                     "fake probe", fixture, "pinned-plan", scratch, quote=quote, resources=resources,
                     deadline=resources.child_work_deadline(90), assessment_bytes=0, fresh_tail=fresh_tail,
                     rotation_parity=rotation_parity,
-                    diagnostics=diagnostics, fourfold=profile == "fourfold",
+                    diagnostics=diagnostics, fourfold=profile in {"fourfold", "early-value"},
+                    early_value=profile == "early-value",
                 )
             return {"slots": slots}
 
@@ -729,6 +735,86 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
         assert events.count("fail") == 1
         assert ("retire" in events) == (fault == "terminal")
     assert not live
+
+
+def test_q54_early_value_signed_cross_plane_and_padding_poison(sealed):
+    candidate, _, _ = sealed
+    for (rows, _), (_, _, _, program, _) in zip(upstream.TWO_DECODE_SHAPES, candidate.phases, strict=True):
+        records = upstream._audit_packed_wire(program, "Q54 original value")
+        rewritten = upstream._early_value_records(records)
+        slots = np.arange(upstream.SLOTS)
+        # Distinct signed tags in both 2048-slot planes, including near their ends.
+        x = np.where(slots % 3 == 0, -slots - 1, slots + 1).astype(np.int64)
+        mask = np.asarray(output_projection_terms(rows, upstream.SLOTS, diagonals=(1, 0))[0][1], dtype=bool)
+        poison = np.where(slots % 4 >= rows, (1 << 21) * (2 * (slots % 2) - 1), 0)
+
+        def reduce(schedule, start):
+            nodes = {126: start}
+            for node, record in enumerate(schedule[124:134], start=127):
+                op, left, right = unpack_from("<HHH", record)
+                nodes[node] = nodes[left] + nodes[right] if op == 0 else np.roll(nodes[left], -right)
+            return nodes[136]
+
+        for operand in (x, x + poison):
+            expected = 8 * sum(operand[(slots + 4 * term) % upstream.SLOTS] for term in range(8))
+            np.testing.assert_array_equal(reduce(records, operand), expected)
+            np.testing.assert_array_equal(reduce(rewritten, operand), expected)
+            local_wrap = 8 * sum(operand[slots // 2048 * 2048 + (slots + 4 * term) % 2048] for term in range(8))
+            assert np.any(expected[2020:2048] != local_wrap[2020:2048])
+            assert np.any(expected[-28:] != local_wrap[-28:])
+        # The unchanged O mask discards both the poisoned row lanes and the
+        # other diagonals. Active diagonal-zero lanes remain exact.
+        clean, poisoned = reduce(rewritten, x), reduce(rewritten, x + poison)
+        np.testing.assert_array_equal(np.where(mask, poisoned, 0), np.where(mask, clean, 0))
+        if rows < 4:
+            assert np.any(poisoned[~mask] != clean[~mask])
+        for index, wrong in ((124, (5, 126, 16)), (125, (0, 126, 126))):
+            bad = records.copy()
+            bad[index] = pack("<HHH", *wrong)
+            with pytest.raises(ValueError, match="value suffix differs"):
+                upstream._early_value_records(bad)
+
+
+def test_q54_early_value_replays_two_heads_and_keeps_clear_headroom(sealed):
+    _, _, fixture = sealed
+    staged, binding, skip = upstream._generated_composition_operands()
+    candidate = upstream._checked_generated_candidate(staged, binding, skip)
+    phases = []
+    program = upstream._program
+
+    def check(frame, event, _):
+        if event == "return" and frame.f_code is program.__code__:
+            state = frame.f_locals
+            prefix = state["prefix"]
+            if prefix is None or unpack_from("<HHH", state["records"][124]) != (0, 126, 126):
+                return
+            phases.append((state["rows"], prefix))
+            values = state["values"]
+            scale_extent, scalar_extent, terminal_extent = (10, 20, 0.759) if prefix == 4 else (1, 2, 0.362)
+            for nodes, cap in ((range(127, 137), scale_extent), ((137,), scalar_extent), ((138,), terminal_extent)):
+                assert all(np.max(np.abs(values[node])) < cap for node in nodes)
+            assert state["levels"][126:139] == [23] * 11 + [22, 21]
+
+    old = sys.getprofile()
+    sys.setprofile(check)
+    try:
+        terminals = upstream._generated_q54_early_value_clear(staged, binding, candidate, fixture)
+    finally:
+        sys.setprofile(old)
+    assert phases == [(4, 4), (4, 4), (1, 5), (1, 5), (1, 6), (1, 6)]
+    assert sum(terminal.size for terminal in terminals) == 24_576
+
+
+@pytest.mark.parametrize("mode", [
+    (False, True, False, False, False),
+    (True, True, False, False, True),
+    (False, False, False, False, True),
+    (False, True, True, False, True),
+    (False, True, False, True, True),
+])
+def test_q54_early_value_requires_full_fourfold(mode):
+    with pytest.raises(ValueError, match="fourfold"):
+        roles._check_q54_mode(*mode, early_value=True)
 
 
 def test_q54_bound_source_assumptions_refuse_region_drift():
