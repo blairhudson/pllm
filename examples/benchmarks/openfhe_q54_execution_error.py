@@ -101,6 +101,7 @@ class Head:
     caps: tuple[F, ...]
     switches: tuple[Switch, ...]
     reciprocal: tuple["ReciprocalOp", ...]
+    weight_inputs: tuple[F, F]  # SSA101/Q30, SSA102/Q28 before alignment
 
 
 @dataclass(frozen=True)
@@ -128,6 +129,7 @@ class Replay:
     heads: tuple[Head, ...]
     projections: tuple[Projection, ...]
     clear_rows: tuple[F, ...]
+    programs: tuple[bytes, ...]
 
 
 def _ceil_units(value):
@@ -263,7 +265,9 @@ def _regenerate_replay(source):
                       and sha256(local["data"]).hexdigest() == phase.program
                       and result[0] is local["values"][138], "replay head binding differs")
         levels = tuple(local["levels"][ssa] for ssa in VALUE_NODES)
-        prior.require(levels == (24, 27, 23, 24, 23, 22, 21), "replay value levels differ")
+        prior.require(levels == (24, 27, 23, 24, 23, 22, 21) and local["levels"][101:103] == [30, 28]
+                      and unpack_from("<HHH", local["records"][100]) == (1, 101, 102),
+                      "replay value levels or SSA103 inputs differ")
         def cap(ssa):
             box = local["values"][ssa]
             prior.require(all(len(v) == prior.SLOTS and np.isfinite(v).all()
@@ -277,7 +281,8 @@ def _regenerate_replay(source):
             prior.require(heads[-1].phase == phase and heads[-1].cut_digests[0] == cut_digests[0],
                           "resident V replay inputs differ across heads")
         heads.append(Head(phase, index, cut_digests, tuple(map(cap, VALUE_NODES)),
-                          switches + projection_switches[index], _reciprocal_ops(local, cap)))
+                          switches + projection_switches[index], _reciprocal_ops(local, cap),
+                          (cap(101), cap(102))))
 
     previous = sys.getprofile()
     sys.setprofile(observe)
@@ -292,7 +297,8 @@ def _regenerate_replay(source):
                   and tuple(row["position"] for row in report["rows"]) == tuple(range(6))
                   and all(tuple(h["live_towers"] for h in phase["delayed_value_logical_attention"]) == (412, 389)
                           for phase in report["phases"]), "delayed replay coverage or owner quote differs")
-    return Replay(tuple(heads), projections, tuple(F(row["l2_upper"]) for row in report["rows"]))
+    return Replay(tuple(heads), projections, tuple(F(row["l2_upper"]) for row in report["rows"]),
+                  tuple(phase[3] for phase in candidate.phases))
 
 
 def generated_replay():
@@ -343,10 +349,17 @@ def _product(left, left_error, right, right_error):
     return left * right_error + right * left_error + left_error * right_error
 
 
-def _reciprocal_radius(head, w_radius, per_switch_sup):
-    """Transfer W and Q27 switch error to I, retaining arithmetic errors."""
-    values = {103: (27, head.caps[1], w_radius)}
-    for node in head.reciprocal:
+def _reciprocal_radius(head, w_radius, per_switch_sup, *, window_radius=None):
+    """Transfer W or an already-reduced SSA110 window to I."""
+    if window_radius is None:
+        values = {103: (27, head.caps[1], w_radius)}
+        operations = head.reciprocal
+    else:
+        window = head.reciprocal[110 - 104]
+        prior.require(window.ssa == 110 and window.towers == 27, "reciprocal window changed")
+        values = {110: (27, window.clear, window_radius)}
+        operations = head.reciprocal[111 - 104:]
+    for node in operations:
         level, clear, radius = values[node.left]
         if node.opcode in (0, 1):
             other, rhs, erhs = values[node.rhs]

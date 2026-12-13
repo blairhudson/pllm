@@ -1,0 +1,265 @@
+"""Conditional Q28 delayed-reciprocal experiment; no native selector or proof.
+
+Keep SSA103 relinearized at degree two through SSA110; reduce the completed
+window once to Q27, and reduce the retained SSA103 separately for SSA126.
+Both drops divide by q28 and reset to a27. SSA126–138 keep the Q24 delayed
+value route. Source and wire checked by openfhe_q54_execution_error.
+
+Additional predicates: q25..q30 < 2^43, ordered active Q28 digits Q[0:27]
+and Q[27:28] with the corresponding key limbs, same P, honest unreduced
+HYBRID, nominal scales in the original window, and drift <=2e-12 for
+a28^2/(q28*a27) and a30*h/(q29*a28). Here h is the actual rounded Q30→Q28
+alignment scalar, positive and <2^43. This is an envelope over those
+predicates; this experiment does not observe the extra primes, scales,
+alignment, or key material in any execution. Q28 relin retains two
+ciphertext components. Each window addition requires exactly equal
+ordered Q28 bases, degree two, and scale a28²; each rotation must preserve
+all three. Each branch resets independently to nominal a27 only after
+its centered drop. Remaining alignment/product predicates are inherited
+from the original Q24 delayed-value and Q27 reciprocal models.
+"""
+
+from collections import Counter
+from dataclasses import dataclass
+from fractions import Fraction as F
+from math import prod
+from struct import unpack_from
+
+from examples.benchmarks import openfhe_q54_execution_error as base
+
+
+U = base.upstream
+W_FORK = 139  # logical allocation event only; not a wire SSA
+_PRIME_LIMIT = 2**43
+_COEFF_SCALE_LIMIT = 2**86  # also covers a30*h before the Q30 alignment
+_Q27_PRODUCT_LIMIT = prod(U._Q24_MODULI) * _PRIME_LIMIT**3
+_DIGITS = (27, 1)
+
+
+@dataclass(frozen=True)
+class Allocation:
+    event: int
+    dependencies: tuple[int, ...]
+    allocated: int
+    resident: int
+    chain_overlap: int = 0
+
+
+@dataclass(frozen=True)
+class Liveness:
+    peak_towers: int
+    peak_values: int
+    window_towers: int
+    fork_towers: int
+    value_product_towers: int
+    peak_with_chain_overlap: int
+
+
+def _digit_noise(digits):
+    base.prior.require(digits == _DIGITS, "Q28 must use both ordered HYBRID digits (27, 1)")
+    # Each unsigned complement lift is a sum of n terms < Q_digit.
+    # Multiplication by the key cancels the P-scaled gadget term modulo
+    # Q28P20; P is removed once after accumulating both digit products.
+    # Parseval and the coefficient convolution bound cost N² per digit.
+    return tuple(F(n * 39 * base.N**2 * modulus, prod(base.P_BASIS))
+                 for n, modulus in zip(digits, (_Q27_PRODUCT_LIMIT, _PRIME_LIMIT), strict=True))
+
+
+def _switch_l2():
+    return (sum(_digit_noise(_DIGITS)) + 20 * base.N * (1 + base.S)) / base.D**2
+
+
+def _window_switches(head):
+    # Verify the actual audited reciprocal dependencies and physical order,
+    # then reuse the independently expanded, isomorphic Q24 value window.
+    value_rotations = head.switches[1:8]
+    expected = ((5, 103, 4), (0, 103, 104), (5, 105, 4), (5, 106, 4),
+                (0, 105, 107), (5, 108, 16), (0, 108, 109))
+    window = head.reciprocal[:7]
+    base.prior.require(tuple((op.opcode, op.left, op.rhs) for op in window) == expected
+                       and tuple(op.ssa for op in window) == tuple(range(104, 111)),
+                       "reciprocal Q28 window dependency differs")
+    physical = tuple(site for op in window for site in op.rotations)
+    base.prior.require(tuple((s.site, s.substep, s.rotation) for s in physical) ==
+                       tuple((s.site - 23, s.substep, s.rotation) for s in value_rotations),
+                       "reciprocal Q28 physical switch order differs")
+    return tuple(base.Switch(s.stage, s.site, s.substep, s.rotation, 28, 2, v.offsets)
+                 for s, v in zip(physical, value_rotations, strict=True))
+
+
+def _allocation_events(program, delayed):
+    order = U._DELAYED_VALUE_ORDER
+    U._check_delayed_value_order(program, order)
+    records = U._audit_packed_wire(program, "Q28 reciprocal allocation")
+    towers = {0: U.SCORE_TOWERS, 1: U.SCORE_TOWERS, 2: U.VALUE_TOWERS}
+    for ssa in order:
+        op, left, rhs = unpack_from("<HHH", records[ssa - 3])
+        deps = (left, rhs) if op in (0, 1) else (left,)
+        if delayed and ssa == 126:
+            base.prior.require(deps == (103, 2), "retained W fork consumer differs")
+            deps = (W_FORK, 2)
+        raw = min(towers[i] for i in deps)
+        drop = ((op in (1, 3) and ssa != 126 and not (delayed and ssa == 103))
+                or ssa == 133 or (delayed and ssa == 110))
+        resident = raw - drop
+        if delayed and 103 <= ssa <= 110:
+            base.prior.require((raw, resident) == (28, 27 if ssa == 110 else 28),
+                               "Q28 allocation scale-degree path differs")
+        towers[ssa] = resident
+        # During a chained Rotate, old intermediate and next result may
+        # coexist before assignment, in addition to the original SSA input.
+        overlap = raw if op == 5 and len(U.ROTATION_CHAINS.get(rhs, (rhs,))) > 1 else 0
+        yield Allocation(ssa, deps, raw, resident, overlap)
+        if delayed and ssa == 110:
+            # Count a separate full-width clone before division, with both
+            # the original SSA103 and reduced reciprocal window still held.
+            towers[W_FORK] = 27
+            yield Allocation(W_FORK, (103,), 28, 27)
+    base.prior.require(towers[138] == U.CONTEXT_TOWERS, "allocation terminal differs")
+
+
+def _quote(events, sibling):
+    uses = Counter(dep for event in events for dep in event.dependencies)
+    uses.update((1, 2))  # both resident KV owners survive their last SSA use
+    live = {0: U.SCORE_TOWERS, 1: U.SCORE_TOWERS, 2: U.VALUE_TOWERS}
+    peak_towers, peak_values = sum(live.values()) + sibling, len(live) + 2
+    peak_with_chain_overlap = peak_towers
+    allocated = {}
+    for event in events:
+        base.prior.require(all(dep in live for dep in event.dependencies), "retired allocation dependency")
+        allocated[event.event] = sum(live.values()) + sibling + event.allocated
+        peak_towers = max(peak_towers, allocated[event.event])
+        peak_with_chain_overlap = max(peak_with_chain_overlap, allocated[event.event] + event.chain_overlap)
+        peak_values = max(peak_values, len(live) + 3)
+        live[event.event] = event.resident
+        for dep in event.dependencies:
+            uses[dep] -= 1
+            if not uses[dep]:
+                del live[dep]
+    base.prior.require(set(live) == {1, 2, 138}, "allocation retirement differs")
+    return Liveness(peak_towers, peak_values, max(allocated[i] for i in range(103, 111)),
+                    allocated.get(W_FORK, 0), allocated[126], peak_with_chain_overlap)
+
+
+def _liveness(replay):
+    quotes = []
+    for program in replay.programs:
+        early, late = (tuple(_allocation_events(program, delayed)) for delayed in (False, True))
+        siblings = (U.SCORE_TOWERS, U.RESIDUAL_TOWERS)
+        unchanged = tuple(_quote(early, sibling) for sibling in siblings)
+        base.prior.require(tuple(q.peak_towers for q in unchanged) == (412, 389),
+                           "unchanged Q24 allocation reference differs")
+        changed = tuple(_quote(late, sibling) for sibling in siblings)
+        base.prior.require(all(q.peak_with_chain_overlap <= U._ATTENTION_LIVE_TOWERS
+                               and q.peak_values + 1 <= U._LIVE_VALUES for q in changed),
+                           "Q28 logical ciphertext allocation exceeds reference caps")
+        quotes.append((unchanged, changed))
+    return tuple(quotes)
+
+
+def _centered(extent):
+    # Use the verified prefix as a LOWER bound on Q28, Q27 and Q30.
+    # The inverse embedding bounds each coefficient by root sup.
+    q_floor = prod(U._Q24_MODULI)
+    base.prior.require(2 * _COEFF_SCALE_LIMIT * extent < q_floor, "Q28 centered-wrap budget exceeded")
+
+
+def _head_radii(head, input_radius, delayed, alignment_l2):
+    left, right = head.weight_inputs
+    # Q30 -> Q28: nominal scalar correction, discard Q30 limb, centered
+    # divide by q29. Keep its rounding term in L2 for the delayed window.
+    align_sup = (1 + base.DRIFT) * input_radius + base.DRIFT * left
+    rounding = alignment_l2
+    product_sup = base._product(left, align_sup, right, input_radius)
+    product_l2 = (right + input_radius) * rounding + _switch_l2()
+    w = head.caps[1]
+    _centered(max(left + align_sup + rounding, right + input_radius, w + product_sup + product_l2))
+    # Both arms charge SSA103 relinearization at Q28, then the W used at
+    # SSA126 gets an independent centered Q28 -> Q27 rescale in either arm.
+    w_radius = base._rescale(w, product_sup + product_l2)
+    if not delayed:
+        switch_sup = base._routed_l2((0,)) * base._switch_l2(27, 1)
+        return w_radius, base._reciprocal_radius(head, w_radius, switch_sup)
+
+    switches = _window_switches(head)
+    product_offsets = head.switches[0].offsets
+    window_radius = (len(product_offsets) * product_sup + base._routed_l2(product_offsets) * product_l2
+                     + sum(base._routed_l2(site.offsets) * _switch_l2() for site in switches))
+    # Partial windows cannot have more than eight W terms. Use the summed
+    # per-site bounds for all intermediate routes, including the four +4s.
+    _centered(8 * (w + product_sup + product_l2 + len(switches) * _switch_l2()))
+    clear_window = head.reciprocal[110 - 104].clear
+    window_radius = base._rescale(clear_window, window_radius)
+    _centered(max(w + w_radius, clear_window + window_radius))
+    return w_radius, base._reciprocal_radius(head, w_radius, 0, window_radius=window_radius)
+
+
+def _rows(replay, input_radius, delayed, alignment_l2):
+    radii = dict.fromkeys(base.cut_sites(replay), input_radius)  # V/Q24
+    for head in replay.heads:
+        w, i = _head_radii(head, input_radius, delayed, alignment_l2)
+        radii[head.phase, head.index, 103, head.cut_digests[1]] = w
+        radii[head.phase, head.index, 125, head.cut_digests[2]] = i
+    return base._conditional_rows(replay, radii)
+
+
+def conditional_rows(replay, input_radius=0, *, delayed=True, alignment_l2=None):
+    """Common all-root sup at V/Q24, SSA101/Q30 and SSA102/Q28.
+
+    An optional tighter SSA101 rounding radius is a what-if, never evidence.
+    """
+    replay = base._trusted_replay(replay)
+    base.prior.require(type(input_radius) in (F, int) and input_radius >= 0 and type(delayed) is bool,
+                       "expected exact nonnegative input radius and explicit arm")
+    if alignment_l2 is None:
+        alignment_l2 = base._round_l2()
+    base.prior.require(type(alignment_l2) in (F, int) and 0 <= alignment_l2 <= base._round_l2(),
+                       "expected exact SSA101 alignment L2 within generic bound")
+    return _rows(replay, input_radius, delayed, alignment_l2)
+
+
+def main():
+    sample = base.generated_replay()
+    replay = base._trusted_replay(sample)
+    print("Conditional CPU model, generated 4/1/1; live refusal.")
+    print("Q28 unscaled key-noise L2 by digit (ceil in 1e-12):",
+          list(map(base._ceil_units, _digit_noise(_DIGITS))))
+    print("Q28 degree-two / unchanged Q24 degree-two switch L2 (ceil in 1e-18):",
+          *(-(-bound // F(1, 10**18)) for bound in (_switch_l2(), base._switch_l2(24, 2))))
+    for prefix, (early, delayed) in zip((4, 5, 6), _liveness(replay), strict=True):
+        print(f"Prefix {prefix} liveness (unchanged then Q28; heads 0/1):", early, delayed)
+    print(f"Reference logical caps: {U._ATTENTION_LIVE_TOWERS} towers / {U._LIVE_VALUES} values; "
+          "ciphertext counts exclude internal HYBRID, alignment, and allocator scratch.")
+    rounding = base._round_l2()
+    arms = (
+        ("Original Q24 exact V/W/I", base._conditional_rows(replay, dict.fromkeys(base.cut_sites(replay), 0))),
+        ("Original Q27 switch discriminator", base.reciprocal_rows(sample, base._routed_l2((0,)) *
+                                                                  base._switch_l2(27, 1))),
+        ("Matched early Q27", _rows(replay, 0, False, rounding)),
+        ("Delayed Q28", _rows(replay, 0, True, rounding)),
+        ("Delayed Q28 with exact SSA101 alignment rounding", _rows(replay, 0, True, 0)),
+    )
+    for name, rows in arms:
+        print(f"{name} row bounds (ceil in 1e-12):", list(map(base._ceil_units, rows)))
+    target = U.UPSTREAM_L2
+    if max(arms[3][1]) > target:
+        print("Generic delayed Q28 misses target even with exact V/SSA101/SSA102.")
+
+    def alignment_cost(radius):
+        return max(_rows(replay, 0, True, radius))
+
+    if alignment_cost(0) <= target < alignment_cost(rounding):
+        cap = base.prior.floor_cap(alignment_cost, base.UNIT, base._ceil_units(rounding), target=target)
+        print("Isolated SSA101 alignment L2 ceiling (floor in 1e-12), generic (ceil):",
+              cap, base._ceil_units(rounding))
+    cap = base.prior.floor_cap(lambda radius: max(_rows(replay, radius, True, 0)), base.UNIT,
+                               10**9, target=target)
+    print("Common V/SSA101/SSA102 cap with exact SSA101 rounding (floor in 1e-12):", cap)
+    for reason in base.MISSING_EXECUTION_EVIDENCE:
+        print(f"- {reason}")
+    print("- Q28-specific digit layout, prime/scale/rounded alignment predicates, physical fork and scratch fit")
+    print("- all-root V/SSA101/SSA102 radii and a tighter execution-bound SSA101 alignment rounding radius")
+
+
+if __name__ == "__main__":
+    main()
