@@ -2,8 +2,9 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import copy, deepcopy
 from dataclasses import replace
 from fractions import Fraction as F
-from math import gcd, isqrt, prod
+from math import ceil, gcd, isqrt, prod
 from pickle import dumps
+from random import Random
 from threading import Event
 
 import pytest
@@ -175,6 +176,128 @@ def test_inverse_odd_ntt_matches_literal_evaluation_order():
     natural = tuple(words[odds.index(odd)] for odd in sorted(odds))
     assert bound._inverse_odd_ntt(natural, prime, root) != expected
     assert bound._inverse_odd_ntt(words, prime, pow(root, -1, prime)) != expected
+    assert bound._odd_ntt(polynomial, prime, root) == words
+
+
+def test_three_site_full_degree_dense_linkage_and_local_budget(replay, monkeypatch):
+    size = bound.base.N
+    check = bound.SyntheticRemainderCheck(replay, 500, pinned=True, three_site=True)
+    reference = bound._centered_remainder_bounds
+    q31, q29, h = 4398120173569, 4398128037889, 4398126361939
+    checked = []
+    linked = ()
+
+    def inspect(limb, q, multiplier, extent):
+        nonlocal linked
+        ordinal, site = divmod(len(checked), 3)
+        assert extent == size
+        if site == 0:
+            rng = Random(54 + ordinal)
+            x = [rng.randrange(q31 * q29) for _ in range(size)]
+            linked = ([word % q31 for word in x], [rng.randrange(q29) for _ in range(size)],
+                      [(word - ((word + q31 // 2) % q31 - q31 // 2)) // q31 % q29 for word in x])
+        assert (q, multiplier) == ((q31, 1), (q29, 1), (q29, h))[site]
+        assert limb == linked[site]
+        result = reference(limb, q, multiplier, extent)
+        checked.append(result[1])
+        return result
+
+    monkeypatch.setattr(bound, "_centered_remainder_bounds", inspect)
+
+    def no_rows(*args):
+        pytest.fail("local synthetic remainders do not qualify residual rows")
+
+    monkeypatch.setattr(bound, "_rows", no_rows)
+    owners = []
+    for sample in check.samples():
+        owners.append(sample.owner)
+        assert sample.site.component == 1
+        check.observe(sample)
+    results = check.finish()
+    assert len(results) == len(checked) == 18
+    assert tuple(result.root_upper for result in results) == tuple(checked)
+    assert len({*owners}) == 12
+    assert all(owners[i] is owners[i + 2] and owners[i] is not owners[i + 1]
+               for i in range(0, 18, 3))
+    assert tuple(ceil(item.root_upper * 100_000) for item in results[:3]) == (34749721, 36642435, 36716512)
+    public = parameters.public_profile()
+    for index, result in enumerate(results):
+        ordinal, site = divmod(index, 3)
+        assert (result.prefix, result.head, result.operation) == (4 + ordinal // 2, ordinal % 2,
+                                                                  bound._REMAINDER_OPERATIONS[site])
+        output = (30, 28, 28)[site]
+        assert result.rounding_sup == (F(size, 2) + 4096 * checked[index]) / public.scale(output)
+        assert result.gain_drift == (public.product_drift(31), public.product_drift(29),
+                                     public.alignment_drift(30, 28, h))[site]
+    results[0].root_upper._numerator = 0
+    assert check._site_caps[0] == checked[0] and check._site_caps[0] > 0
+    with pytest.raises(ValueError, match="spent"):
+        check.finish()
+
+
+@pytest.mark.parametrize("defect", ("swapped", "stale", "owner", "level", "root", "role", "words", "replay"))
+def test_three_site_binds_order_owner_and_metadata(replay, defect):
+    def issued():
+        check = bound.SyntheticRemainderCheck(replay, 500, size=32, pinned=True, three_site=True)
+        return check, iter(check.samples())
+
+    check, samples = issued()
+    first, second, retained = (next(samples) for _ in range(3))
+    assert [(s.site.cut.ssa, s.site.level, s.site.limb, s.site.degree) for s in (first, second, retained)] == [
+        (101, 23, 30, 2), (102, 25, 28, 2), (101, 24, 28, 1),
+    ]
+    check.observe(first)
+    if defect == "swapped":
+        bad = retained
+    elif defect == "stale":
+        _, other = issued()
+        next(other)
+        bad = next(other)
+    elif defect == "owner":
+        bad = replace(second, owner=first.owner)
+    elif defect == "level":
+        bad = replace(second, site=replace(second.site, level=24))
+    elif defect == "root":
+        profile = second.site.profile
+        public = profile.public
+        modulus, root = public.q[28]
+        changed = public._replace(q=(*public.q[:28], (modulus, pow(root, -1, modulus)), *public.q[29:]))
+        bad = replace(second, site=replace(second.site, profile=replace(profile, public=changed)))
+    elif defect == "role":
+        bad = replace(second, site=replace(second.site, operation="alignment"))
+    elif defect == "words":
+        bad = replace(second, words=retained.words)
+    else:
+        bad = first
+    with pytest.raises(ValueError, match="metadata differs|evaluation words differ"):
+        check.observe(bad)
+    with pytest.raises(ValueError, match="spent"):
+        check.observe(second)
+
+
+@pytest.mark.parametrize("operation", bound._REMAINDER_OPERATIONS)
+def test_three_site_concentrated_remainder_refuses_each_site(replay, operation, monkeypatch):
+    check = bound.SyntheticRemainderCheck(replay, 500, pinned=True, three_site=True,
+                                          concentrated=operation)
+    reference = bound._centered_remainder_bounds
+    observed = []
+
+    def capture(*args):
+        result = reference(*args)
+        observed.append(result)
+        return result
+
+    monkeypatch.setattr(bound, "_centered_remainder_bounds", capture)
+    for sample in check.samples():
+        if sample.site.operation == operation:
+            with pytest.raises(ValueError, match="definite rejection"):
+                check.observe(sample)
+            break
+        check.observe(sample)
+    lower, upper = observed[-1]
+    assert F(65535, 100) < lower <= upper < F(65537, 100)
+    with pytest.raises(ValueError, match="spent"):
+        check.finish()
 
 
 @pytest.mark.parametrize("pinned", [False, True])

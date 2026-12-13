@@ -31,7 +31,8 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from fractions import Fraction as F
 from functools import lru_cache
-from math import prod
+from math import cos, pi, prod
+from random import Random
 from struct import unpack_from
 from threading import Lock
 from time import perf_counter
@@ -289,8 +290,9 @@ def _centered_remainder_bounds(limb, q29, h, size):
                        "invalid q29 alignment metadata or limb extent")
     base.prior.require(all(type(word) is int and 0 <= word < q29 for word in limb),
                        "noncanonical q29 coefficient residue")
-    # Input is the coefficient-domain q29 limb of SSA101 component one
-    # before h. Removing q30 does not change this remaining residue.
+    # Input is a coefficient-domain component-one limb before its drop.
+    # For the alignment arm, removing q30 does not change the retained q29
+    # residue, and h must be applied before centering.
     scale = directed.S
     fixed = []
     for word in limb:
@@ -408,6 +410,25 @@ class _RemainderSite:
     limb: int = 28
     degree: int = 1
     layout: str = "bit-reversed-odd-evaluation"
+    operation: str = "alignment"
+    output_towers: int = 28
+
+    @property
+    def modulus(self):
+        if self.operation == "alignment":
+            return self.profile.basis[self.limb]
+        return self.profile.public.q[self.limb][0]
+
+    @property
+    def transform_root(self):
+        if self.operation == "alignment":
+            return self.profile.root
+        root = self.profile.public.q[self.limb][1]
+        return pow(root, base.N // self.profile.size, self.modulus)
+
+    @property
+    def multiplier(self):
+        return self.profile.h if self.operation == "alignment" else 1
 
 
 @dataclass(frozen=True)
@@ -441,12 +462,84 @@ def _fixture_words(site):
     return tuple(points[odd] for odd in _fixture_order(profile.size))
 
 
+_REMAINDER_OPERATIONS = ("plaintext product", "post-relinearization", "alignment")
+
+
+def _three_sites(left, right, profile):
+    return (
+        _RemainderSite(left, profile, level=23, consumer=101, limb=30, degree=2,
+                       operation=_REMAINDER_OPERATIONS[0], output_towers=30),
+        _RemainderSite(right, profile, level=25, consumer=102, limb=28, degree=2,
+                       operation=_REMAINDER_OPERATIONS[1]),
+        _RemainderSite(left, profile),
+    )
+
+
+def _odd_ntt(coefficients, q, root):
+    """Forward negacyclic transform; DIF outputs bit-reversed evaluation."""
+    result = []
+    twist = 1
+    for value in coefficients:
+        result.append(value * twist % q)
+        twist = twist * root % q
+    width = len(result) // 2
+    while width:
+        step = pow(root, len(result) // width, q)
+        twiddle = 1
+        for offset in range(width):
+            for left in range(offset, len(result), 2 * width):
+                right = left + width
+                a, b = result[left], result[right]
+                result[left], result[right] = (a + b) % q, (a - b) * twiddle % q
+            twiddle = twiddle * step % q
+        width //= 2
+    return tuple(result)
+
+
+def _three_coefficients(sites, ordinal, concentrated):
+    first, second, alignment = sites
+    size = first.profile.size
+    q31, q29, h = first.modulus, second.modulus, alignment.multiplier
+    rng = Random(54 + ordinal)
+    x = [rng.randrange(q31 * q29) for _ in range(size)]
+    y = [rng.randrange(q29) for _ in range(size)]
+    if concentrated is not None and ordinal == 0:
+        modulus = q31 if concentrated == first.operation else q29
+        wave = [round(modulus * cos(pi * i / size) / 100) for i in range(size)]
+        if concentrated == first.operation:
+            x = [((word + q31 // 2) // q31 * q31 + r) % (q31 * q29)
+                 for word, r in zip(x, wave, strict=True)]
+        elif concentrated == second.operation:
+            y = [word % q29 for word in wave]
+        else:
+            inverse = pow(h, -1, q29)
+            x = [(r * inverse % q29) * q31 + word % q31 - q31 * (word % q31 > q31 // 2)
+                 for word, r in zip(x, wave, strict=True)]
+    # The retained opening is from the same generated backing X, rounded
+    # after dropping q31; no fresh q29 draw for the alignment opening.
+    return ([word % q31 for word in x], y, [(word + q31 // 2) // q31 % q29 for word in x])
+
+
+@dataclass(frozen=True)
+class LocalRemainderBound:
+    prefix: int
+    head: int
+    operation: str
+    root_upper: F
+    rounding_sup: F
+    gain_drift: F
+
+
 class SyntheticRemainderCheck:
-    """One-use synthetic six-head sequence; no native owner or epoch claims."""
+    """One-use six-head sequence with generated owner and epoch identities.
+
+    The legacy arms return an aggregate cap and conditional rows. The pinned
+    three-site arm returns local bounds only, with no row or no-wrap claim.
+    """
 
     _OBSERVING = object()
 
-    def __init__(self, replay, maximum, *, size=base.N, pinned=False):
+    def __init__(self, replay, maximum, *, size=base.N, pinned=False, three_site=False, concentrated=None):
         if hasattr(self, "_lock"):
             raise TypeError("cannot reinitialize a synthetic q29 sequence")
         self._lock = Lock()
@@ -454,15 +547,33 @@ class SyntheticRemainderCheck:
         self._maximum = _checked_centered_cap(maximum)
         base.prior.require(type(size) is int and 16 <= size <= base.N and size & (size - 1) == 0,
                            "invalid generated q29 ring size")
+        base.prior.require(not three_site or pinned, "three-site sequence requires pinned public parameters")
+        base.prior.require(concentrated is None or (three_site and concentrated in _REMAINDER_OPERATIONS),
+                           "unknown concentrated remainder site")
         profile = _pinned_remainder_profile(size) if pinned else _remainder_profile(size)
         _check_remainder_profile(profile)
         cuts = tuple(head.input_cuts[1] for head in self._replay.heads)
         base.prior.require(tuple((cut.phase.prefix, cut.head, cut.ssa, cut.towers) for cut in cuts)
                            == tuple((p, h, 101, 30) for p in (4, 5, 6) for h in (0, 1)),
                            "generated SSA101 coverage differs")
-        self._sites = tuple(_RemainderSite(cut, profile) for cut in cuts)
+        self._three_site = three_site
+        self._concentrated = concentrated
+        if three_site:
+            self._sites = tuple(site for head in self._replay.heads
+                                for site in _three_sites(*head.input_cuts[1:], profile))
+            base.prior.require(self._sites[0].modulus == 4398120173569,
+                               "wrong pinned SSA101 q31 modulus")
+            for site in self._sites:
+                q, root = site.modulus, site.transform_root
+                base.prior.require(pow(root, size, q) == q - 1, "wrong pinned site primitive root")
+            self._site_caps = []
+            self._issued_words = {}
+        else:
+            self._sites = tuple(_RemainderSite(cut, profile) for cut in cuts)
         self._epoch = object()
-        self._owners = tuple(object() for _ in cuts)
+        owners = {}
+        self._owners = tuple(owners.setdefault((site.cut.phase.prefix, site.cut.head, site.cut.ssa), object())
+                             for site in self._sites)
         self._issued = False
         self._next = 0
         self._cap = F(0)
@@ -483,13 +594,26 @@ class SyntheticRemainderCheck:
         with self._lock:
             base.prior.require(not self._issued and self._next == 0, "synthetic q29 samples already issued or spent")
             self._issued = True
-        return (self._sample(i) for i in range(len(self._sites)))
+        if self._three_site:
+            return self._three_samples()
+        return (self._sample(i, _fixture_words(site)) for i, site in enumerate(self._sites))
 
-    def _sample(self, index):
+    def _three_samples(self):
+        for start in range(0, len(self._sites), 3):
+            sites = self._sites[start:start + 3]
+            coefficients = _three_coefficients(sites, start // 3, self._concentrated)
+            for index, (site, values) in enumerate(zip(sites, coefficients, strict=True), start):
+                words = _odd_ntt(values, site.modulus, site.transform_root)
+                with self._lock:
+                    base.prior.require(self._next is not None, "spent synthetic q29 sequence")
+                    self._issued_words[index] = words
+                yield self._sample(index, words)
+
+    def _sample(self, index, words):
         site = self._sites[index]
         cut = replace(site.cut, phase=replace(site.cut.phase))
         public = replace(site, cut=cut, profile=replace(site.profile))
-        return _RemainderSample(public, self._epoch, self._owners[index], _fixture_words(site))
+        return _RemainderSample(public, self._epoch, self._owners[index], words)
 
     def observe(self, sample):
         with self._lock:
@@ -507,6 +631,8 @@ class SyntheticRemainderCheck:
             # An overlapping observe or finish burns the in-flight sequence.
             base.prior.require(self._next is self._OBSERVING, "spent synthetic q29 sequence during observation")
             self._cap = max(self._cap, upper)
+            if self._three_site:
+                self._site_caps.append(upper)
             self._next = index + 1
 
     def _observe_bound(self, sample, index):
@@ -514,13 +640,18 @@ class SyntheticRemainderCheck:
         base.prior.require(type(sample) is _RemainderSample and sample.epoch is self._epoch
                            and sample.owner is self._owners[index] and base._same_replay_value(sample.site, site),
                            "synthetic q29 owner, epoch, order or metadata differs")
-        q = site.profile.basis[site.limb]
+        q = site.modulus
         words = sample.words
+        if self._three_site:
+            with self._lock:
+                expected = self._issued_words.pop(index, None)
+        else:
+            expected = _fixture_words(site)
         base.prior.require(type(words) is tuple and len(words) == site.profile.size
                            and all(type(word) is int and 0 <= word < q for word in words)
-                           and words == _fixture_words(site), "synthetic q29 evaluation words differ")
-        limb = _inverse_odd_ntt(words, q, site.profile.root)
-        lower, upper = _centered_remainder_bounds(limb, q, site.profile.h, site.profile.size)
+                            and words == expected, "synthetic q29 evaluation words differ")
+        limb = _inverse_odd_ntt(words, q, site.transform_root)
+        lower, upper = _centered_remainder_bounds(limb, q, site.multiplier, site.profile.size)
         verdict = directed.classify(lower, upper, self._maximum)
         base.prior.require(verdict == "fit", f"synthetic directed q29 cap: {verdict}")
         return _checked_centered_cap(upper)
@@ -530,9 +661,24 @@ class SyntheticRemainderCheck:
             index, self._next = self._next, None
             base.prior.require(index == len(self._sites), "incomplete or spent synthetic q29 sequence")
             cap = _checked_centered_cap(self._cap)
+        if self._three_site:
+            return tuple(self._local_bound(site, upper)
+                         for site, upper in zip(self._sites, self._site_caps, strict=True))
         alignment_sup = _centered_alignment_sup(cap)
         rows = _rows(self._replay, _input_radii(self._replay, 0, None), True, 0, alignment_sup)
         return cap, rows
+
+    @staticmethod
+    def _local_bound(site, upper):
+        public = site.profile.public
+        target = site.output_towers
+        drift = (public.alignment_drift(30, target, site.multiplier) if site.operation == "alignment"
+                 else public.product_drift(target + 1))
+        upper = _checked_centered_cap(upper)
+        # Term on the complex embedding of c0 + c1*s, conditional on |s|
+        # <= 4096. The signed gain residual is separate from rounding.
+        rounding = (F(site.profile.size, 2) + base.S * upper) / public.scale(target)
+        return LocalRemainderBound(site.cut.phase.prefix, site.cut.head, site.operation, upper, rounding, drift)
 
 
 def main():
@@ -590,6 +736,27 @@ def main():
         print(f"{arm}: six ordered cuts fit; {6 * base.N} evaluation words; {perf_counter() - start:.2f}s.")
         print("Synthetic only: aggregate q29 root upper / worst exact-cut conditional row (ceil in 1e-12):",
               base._ceil_units(synth_cap), base._ceil_units(max(synth_rows)))
+    start = perf_counter()
+    pinned = SyntheticRemainderCheck(sample, 500, pinned=True, three_site=True)
+    for cut in pinned.samples():
+        pinned.observe(cut)
+    local_bounds = pinned.finish()
+    print(f"Pinned three-site dense: {len(local_bounds)} local fits; {perf_counter() - start:.2f}s.")
+    for operation in _REMAINDER_OPERATIONS:
+        bounds = [item for item in local_bounds if item.operation == operation]
+        print(operation, "max root upper, max rounding sup (ceil in 1e-12), signed drift:",
+              base._ceil_units(max(item.root_upper for item in bounds)),
+              base._ceil_units(max(item.rounding_sup for item in bounds)), float(bounds[0].gain_drift))
+    concentrated = SyntheticRemainderCheck(sample, 500, pinned=True, three_site=True,
+                                           concentrated=_REMAINDER_OPERATIONS[0])
+    try:
+        concentrated.observe(next(concentrated.samples()))
+    except ValueError as error:
+        if str(error) != "synthetic directed q29 cap: definite rejection":
+            raise
+        print("Pinned three-site concentrated control: definite rejection at C=500.")
+    else:
+        raise AssertionError("concentrated synthetic remainder unexpectedly fit")
     for cap in (2148, 2149):
         rows = centered_sensitivity_rows(sample, cap)
         print(f"Centered remainder sensitivity, C={cap}, exact cuts (ceil in 1e-12):",
