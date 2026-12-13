@@ -1097,3 +1097,33 @@ resource policy and the sole provider fixture pin above:
 Require exactly `PASS check_generated_q54_public_centered_drop`, LF
 and EOF, with empty evaluation-key registries and confirmed retirement.
 This is a public arithmetic fixture with no rotations or live roles.
+
+The single supervised link and check both exited 0 at clean detached
+`c8ce644daed877e32012862264c5a769af310f66`. The link used the exact
+`/usr/bin/timeout -k 10 600 /usr/bin/xcrun clang++` command above,
+with the pinned serial unreduced native64 OpenFHE 1.6.1 installation
+(upstream `b59e1f291965f14fbee5172cd83a20f5b856204f`). It emitted no
+warnings. The arm64 binary linked dynamically only to libc++ and
+libSystem; its SHA-256 was
+`646fbcc808072fb8add53e0963aa3b04d62cba9a3a9386e2b0f6368130023d95`.
+
+The invocation above emitted exactly `PASS check_generated_q54_public_centered_drop`,
+LF, then EOF. This verifies all 6,029,312 ordered coefficient
+comparisons and the pre-reset metadata on the actual public drop.
+The evaluation-key registries and scratch were empty. Both process
+groups retired without monitor cleanup errors, and the frozen
+source, executable and the mode-`0400`, 107,584,483 B provider plan
+pins matched afterward. The provider SHA-256 was
+`836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd`.
+
+| Local supervised operation | Peak sampled aggregate RSS (B) | Minimum sampled availability (B) |
+| --- | ---: | ---: |
+| C++17 link | 533,692,416 | 13,432,176,640 |
+| Public centered-drop parser | 757,006,336 | 13,459,046,400 |
+
+Both passed the unchanged 9,219,061,234 B launch floor, 1 GiB ongoing
+floor, 8 GiB sampled RSS cap and 3 GiB disk floor, with 100 ms
+sampling. Link scratch started with 17,813,893,120 B free. Pressure
+remained normal; measured swap-use and Mach swapout growth were zero.
+Encrypted rotation, live key-switch error and physical overlap in the
+generated evaluator remain unverified.
