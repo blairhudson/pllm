@@ -122,7 +122,9 @@ def test_independent_checkpoint_counts_disagree_after_dropped_events():
     drop_id = next(event.allocation for event in rows
                    if event.site == measurement.Site(15, "rotate") and event.kind == "digit_copy")
     surviving = (event for event in rows if event.allocation != drop_id)
-    edited = (replace(event, sequence=i, allocation=event.allocation - (event.allocation > drop_id))
+    edited = (replace(event, sequence=i, allocation=event.allocation - (event.allocation > drop_id),
+                      pair=None if event.pair is None else
+                      tuple(tuple(j - (j > drop_id) for j in part) for part in event.pair))
               for i, event in enumerate(surviving, 1))
     with pytest.raises(ValueError, match="incomplete allocator"):
         measurement.reconstruct(0, 0, edited)
@@ -178,14 +180,14 @@ def test_rotation_needs_simultaneous_basis_switch_backing():
         assert rows[index - 1].kind == "basis_switch"
         rows[index - 1], rows[index] = rows[index], rows[index - 1]
     stream = (replace(e, sequence=i, tick=i) for i, e in enumerate(rows, 1))
-    with pytest.raises(ValueError, match="in-call coverage"):
+    with pytest.raises(ValueError, match="missing ordered component mod-down"):
         measurement.reconstruct(0, 0, stream)
 
 
 def test_rotation_map_tag_needs_full_uint32_backing():
     rows = list(measurement.generated_events(0, 0))
     _change_allocation(rows, "permutation", measurement.Site(15, "rotate"), bytes=1)
-    with pytest.raises(ValueError, match="in-call coverage"):
+    with pytest.raises(ValueError, match="transform requires a live permutation map"):
         measurement.reconstruct(0, 0, rows)
 
 
@@ -315,7 +317,19 @@ def test_physical_cap_applies_even_when_site_packed_and_scratch_fit(monkeypatch)
     assert site in {s for s, _, _ in exclusive.value.report.violations}
 
 
-@pytest.mark.parametrize("mode", [{}, {"return_census": True}, {"split": True}, {"split": True, "q28": True}])
+REPLAY_MODES = [{}, {"return_census": True}, {"split": True}, {"split": True, "q28": True}]
+
+
+def _renumber_events(rows):
+    renumber = {e.allocation: i for i, e in enumerate((e for e in rows if e.action == "allocate"), 1)}
+    return (
+        replace(e, sequence=i, tick=i, allocation=renumber.get(e.allocation, e.allocation),
+                pair=None if e.pair is None else tuple(tuple(renumber[j] for j in part) for part in e.pair))
+        for i, e in enumerate(rows, 1)
+    )
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
 def test_product_pair_cannot_appear_only_at_final_return(mode):
     site = measurement.Site(3, "arithmetic")
     rows = list(measurement.generated_events(0, 0, **mode))
@@ -323,14 +337,8 @@ def test_product_pair_cannot_appear_only_at_final_return(mode):
     rows = [e for e in rows if e not in late]
     index = next(i for i, e in enumerate(rows) if e.site == site and e.action == "product_return")
     rows[index:index] = late
-    renumber = {e.allocation: i for i, e in enumerate((e for e in rows if e.action == "allocate"), 1)}
-    events = (
-        replace(e, sequence=i, tick=i, allocation=renumber.get(e.allocation, e.allocation),
-                pair=None if e.pair is None else tuple(tuple(renumber[j] for j in part) for part in e.pair))
-        for i, e in enumerate(rows, 1)
-    )
     with pytest.raises(ValueError, match="before first digits"):
-        measurement.reconstruct(0, 0, events, **mode)
+        measurement.reconstruct(0, 0, _renumber_events(rows), **mode)
 
 
 @pytest.mark.parametrize("phase", range(3))
@@ -349,8 +357,9 @@ def test_strict_split_audits_all_physical_switches_and_budgets(phase, head, q28)
     assert result.logical_towers == result.physical_towers == (412, 389)[head]
     extension = dict(result.ext_returns)
     down = dict(result.first_down_sites)
+    second_down = dict(result.second_down_sites)
     physical_sites = [b for b in boundaries if "digits" in dict(b.footprint)]
-    assert [b.site for b in physical_sites] == list(extension) == list(down)
+    assert [b.site for b in physical_sites] == list(extension) == list(down) == list(second_down)
     assert sum(b.site.action == "rotate" for b in physical_sites) == 43
     assert sum(b.site.action == "arithmetic" for b in physical_sites) == 30
     carry = 0
@@ -363,6 +372,7 @@ def test_strict_split_audits_all_physical_switches_and_budgets(phase, head, q28)
         assert extension[b.site] == fixed + base + (d + 2) * e * measurement.LIMB_BYTES
         expected = ((3 if rotation else 2) * e + 2 * q + 1) * measurement.LIMB_BYTES
         assert down[b.site] == fixed + base + expected + (measurement.RING * 4 if rotation else 0)
+        assert second_down[b.site] == down[b.site] - (e - q) * measurement.LIMB_BYTES
         carry = b.rotation_carry
     if q28:
         census = {b.site: dict(b.owners) for b in boundaries}
@@ -376,6 +386,7 @@ def test_strict_split_audits_all_physical_switches_and_budgets(phase, head, q28)
     assert dict(next(b.footprint for b in physical_sites if b.site.ssa == 126))["basis_switch"] == 24 * measurement.LIMB_BYTES
 
 
+@pytest.mark.parametrize("q28", [False, True])
 @pytest.mark.parametrize(("defect", "message"), [
     ("retained digits", "c0 addition must follow digit destruction"),
     ("mod-down with digits", "before split digit destruction"),
@@ -386,9 +397,9 @@ def test_strict_split_audits_all_physical_switches_and_budgets(phase, head, q28)
     ("premature promotion", "unsupported storage promotion"),
     ("wrong result identity", "unique immutable"),
 ])
-def test_split_rejects_bad_lifetime_and_identity_witnesses(defect, message):
+def test_split_rejects_bad_lifetime_and_identity_witnesses(defect, message, q28):
     site = measurement.Site(3, "arithmetic") if defect == "mod-down with digits" else measurement.Site(15, "rotate", 1)
-    rows = list(measurement.generated_events(0, 0, split=True))
+    rows = list(measurement.generated_events(0, 0, split=True, q28=q28))
     ext = next(i for i, e in enumerate(rows) if e.site == site and e.action == "key_switch_ext_return")
     ret = next(i for i, e in enumerate(rows) if e.site == site and e.action in ("product_return", "rotation_return"))
     if defect == "retained digits":
@@ -415,7 +426,104 @@ def test_split_rejects_bad_lifetime_and_identity_witnesses(defect, message):
         rows[ret] = replace(rows[ret], pair=tuple(reversed(rows[ret].pair)))
     events = (replace(e, sequence=i, tick=i) for i, e in enumerate(rows, 1))
     with pytest.raises(ValueError, match=message):
-        measurement.reconstruct(0, 0, events, split=True)
+        measurement.reconstruct(0, 0, events, split=True, q28=q28)
+
+
+SECOND_ROTATION = measurement.Site(15, "rotate", 1)
+
+
+def _at_second_rotation(rows, kind):
+    return [e for e in rows if e.site == SECOND_ROTATION and e.kind == kind and e.action == "allocate"]
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
+@pytest.mark.parametrize("kind", ["transform", "part_p", "basis_switch", "down_expression"])
+def test_a_mod_down_requires_its_own_buffers(mode, kind):
+    rows = list(measurement.generated_events(0, 0, **mode))
+    _, omitted = _at_second_rotation(rows, kind)
+    rows = [e for e in rows if e.allocation != omitted.allocation]
+    checkpoint = next(i for i, e in enumerate(rows) if e.site == SECOND_ROTATION and e.action == "checkpoint")
+    rows[checkpoint] = replace(rows[checkpoint], counts=tuple(n - 1 for n in rows[checkpoint].counts))
+    with pytest.raises(ValueError, match="missing ordered component mod-down"):
+        measurement.reconstruct(0, 0, _renumber_events(rows), **mode)
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
+@pytest.mark.parametrize(("kind", "message"), [
+    ("permutation", "permutation map retired before both"),
+    ("transform", "transformed receiver retired before"),
+    ("extended", "extension retired before its component"),
+    ("mod_down", "mod-down result retired before both"),
+])
+def test_mod_down_rejects_early_retirement(mode, kind, message):
+    rows = list(measurement.generated_events(0, 0, **mode))
+    allocations = _at_second_rotation(rows, kind)
+    target = allocations[-1] if kind in ("transform", "extended") else allocations[0]
+    before_a = _at_second_rotation(rows, "transform")[-1]
+    index = next((i for i, e in enumerate(rows) if e.site == SECOND_ROTATION and
+                  e.allocation == target.allocation and e.action == "retire"), None)
+    retire = (rows.pop(index) if index is not None else
+              replace(target, action="retire", bytes=0, kind="", position=None))
+    insert = rows.index(before_a) + (kind in ("transform", "extended"))
+    rows.insert(insert, retire)
+    with pytest.raises(ValueError, match=message):
+        measurement.reconstruct(0, 0, _renumber_events(rows), **mode)
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
+def test_transform_cannot_start_before_map(mode):
+    rows = list(measurement.generated_events(0, 0, **mode))
+    auto_map, = _at_second_rotation(rows, "permutation")
+    b_transform = _at_second_rotation(rows, "transform")[0]
+    rows.remove(auto_map)
+    rows.insert(rows.index(b_transform) + 1, auto_map)
+    with pytest.raises(ValueError, match="transform requires a live permutation map"):
+        measurement.reconstruct(0, 0, _renumber_events(rows), **mode)
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
+def test_a_cannot_return_in_the_place_of_b(mode):
+    rows = list(measurement.generated_events(0, 0, **mode))
+    b, a = [i for i, e in enumerate(rows) if e.site == SECOND_ROTATION and e.action == "component_down_return"]
+    rows[b], rows[a] = rows[a], rows[b]
+    with pytest.raises(ValueError, match="missing ordered component mod-down"):
+        measurement.reconstruct(0, 0, _renumber_events(rows), **mode)
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
+def test_extension_cannot_be_allocated_before_digits(mode):
+    rows = list(measurement.generated_events(0, 0, **mode))
+    first = rows.index(_at_second_rotation(rows, "digit_copy")[0])
+    extended = _at_second_rotation(rows, "extended")
+    rows = [e for e in rows if e not in extended]
+    rows[first:first] = extended
+    with pytest.raises(ValueError, match="ordered B/A extension requires complete precomputed digits"):
+        measurement.reconstruct(0, 0, _renumber_events(rows), **mode)
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
+def test_second_expression_refusal_cannot_hide_behind_early_transform_retire(mode):
+    rows = list(measurement.generated_events(0, 0, **mode))
+    expression = _at_second_rotation(rows, "down_expression")[-1]
+    rows[rows.index(expression)] = replace(expression, bytes=90 * measurement.MIB)
+    with pytest.raises(measurement.CapExceeded) as failure:
+        measurement.reconstruct(0, 0, rows, **mode)
+    report = failure.value.report
+    fixed = sum(measurement.RESERVATIONS.values()) + sum(measurement.EVALUATOR_MINIMUM.values())
+    unsplit_digits = 124 if not mode.get("split") else 0
+    physical_carry = 84 if mode.get("return_census") else 0
+    local_peak = int((424.5 + unsplit_digits - physical_carry) * measurement.MIB) + fixed
+    assert dict(report.second_down_sites)[SECOND_ROTATION] == local_peak
+    if not mode.get("return_census"):
+        assert report.scratch_site == SECOND_ROTATION
+        assert report.scratch_bytes == local_peak
+    assert len(report.second_down_sites) == 73
+
+    transform = _at_second_rotation(rows, "transform")[-1]
+    index = next(i for i, e in enumerate(rows) if e.allocation == transform.allocation and e.action == "retire")
+    rows.insert(rows.index(transform) + 1, rows.pop(index))
+    with pytest.raises(ValueError, match="transformed receiver retired before"):
+        measurement.reconstruct(0, 0, _renumber_events(rows), **mode)
 
 
 def test_strict_split_scratch_cap_is_inclusive_and_independent_of_towers():
