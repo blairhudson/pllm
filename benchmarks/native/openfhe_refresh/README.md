@@ -4,8 +4,12 @@ Standalone Rust experiment with a private C++ adapter for OpenFHE v1.6.1.
 Run from the PLLM repository root. This build is outside the normal Cargo
 workspace and Python wheel.
 
+## Install serial OpenFHE once
+
 ```sh
+set -e
 work="$PWD/target/openfhe-v1.6.1"
+mkdir -p "$work"
 git clone --depth 1 --branch v1.6.1 --single-branch \
   https://github.com/openfheorg/openfhe-development.git "$work/source"
 test "$(git -C "$work/source" rev-parse HEAD)" = b59e1f291965f14fbee5172cd83a20f5b856204f
@@ -18,22 +22,53 @@ uv tool run --from cmake==3.31.10 cmake -S "$work/source" -B "$work/build" \
   -DWITH_NUMA_INTERLEAVE=OFF
 uv tool run --from cmake==3.31.10 cmake --build "$work/build" --parallel 1
 uv tool run --from cmake==3.31.10 cmake --install "$work/build"
+```
 
-uv tool run --from cmake==3.31.10 cmake -S benchmarks/native/openfhe_refresh \
-  -B "$work/ingress" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$work/install"
-uv tool run --from cmake==3.31.10 cmake --build "$work/ingress" --parallel 1
-PLLM_OPENFHE_PROBE_LIBDIR="$work/ingress" PLLM_OPENFHE_LIBDIR="$work/install/lib" \
-  CARGO_TARGET_DIR="$work/cargo" cargo +1.85.1 build --offline --locked --release -j1 \
-  --manifest-path benchmarks/native/openfhe_refresh/Cargo.toml
+## Build the serial probe
 
-"$work/cargo/release/pllm-openfhe-refresh-probe" ingress
-"$work/cargo/release/pllm-openfhe-refresh-probe" profile
-/usr/bin/time -l "$work/cargo/release/pllm-openfhe-refresh-probe" refresh-plan
-/usr/bin/time -l "$work/cargo/release/pllm-openfhe-refresh-probe" refresh-public-setup
-/usr/bin/time -l "$work/cargo/release/pllm-openfhe-refresh-probe" refresh-keygen-setup
-"$work/cargo/release/pllm-openfhe-refresh-probe" profile --precision
-"$work/cargo/release/pllm-openfhe-refresh-probe" refresh-plan --precision
-"$work/cargo/release/pllm-openfhe-refresh-probe" refresh-smoke --precision
+Reuse the OpenFHE install. For a reproducible experiment, build from a clean
+checkout at the intended commit and keep the sources unchanged during the
+build. Run one native build at a time with visible output. The offline
+commands assume CMake and Cargo dependencies are already cached.
+
+```sh
+set -e
+install="${OPENFHE_INSTALL:-$PWD/target/openfhe-v1.6.1/install}"
+src="$PWD/benchmarks/native/openfhe_refresh"
+mkdir -p target
+run="$(mktemp -d "$PWD/target/openfhe-probe.XXXXXXXX")"
+unset PLLM_OPENFHE_OPENMP_LIBRARY CXXFLAGS RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+
+uv tool run --offline --from cmake==3.31.10 cmake -S "$src" -B "$run/adapter" \
+  -DCMAKE_BUILD_TYPE=Release -DOpenFHE_DIR="$install/lib/OpenFHE"
+uv tool run --offline --from cmake==3.31.10 cmake --build "$run/adapter" --parallel 1
+PLLM_OPENFHE_PROBE_LIBDIR="$run/adapter" PLLM_OPENFHE_LIBDIR="$install/lib" \
+  CARGO_TARGET_DIR="$run/cargo" rustup run 1.85.1 cargo build --offline --locked \
+  --release -j 1 --manifest-path "$src/Cargo.toml"
+probe="$run/cargo/release/pllm-openfhe-refresh-probe"
+```
+
+Use the runner's normal build timeout (600 seconds per stage for local
+validation). A failed command stops the build; fix the error and rerun with
+a fresh output directory. For a benchmark, record the source commit,
+OpenFHE version/profile, and probe path; apply that experiment's identity,
+resource, and result checks when running it. Keep build outputs under
+`target/`. When done with the probe, clean its Cargo output with
+`cargo clean --target-dir "$run/cargo"`.
+
+## Run probe commands
+
+Run the checks relevant to your change using the binary built above:
+
+```sh
+"$probe" ingress
+"$probe" profile
+/usr/bin/time -l "$probe" refresh-plan
+/usr/bin/time -l "$probe" refresh-public-setup
+/usr/bin/time -l "$probe" refresh-keygen-setup
+"$probe" profile --precision
+"$probe" refresh-plan --precision
+"$probe" refresh-smoke --precision
 ```
 
 For a thread-count comparison, build a separate OpenFHE Release profile
