@@ -237,6 +237,23 @@ dual-DONE publication and confidential transport remain separate gates.
 
 ### Later confidential transport acceptance design
 
+The separate portable `admission::public_done` unit fixture is source-only.
+It uses `ExpectedRole` metadata to bind fixed public DONE bytes to the launch,
+role, context, and staged output. It consumes the attempt before I/O and
+returns the output pair only after exact DONE and EOF from both roles,
+acknowledged close, independently observed exact zero exits, and a final
+expiry/cancellation check. Ambiguous close leaves custody with the fixture
+owner and blocks publication. The tests model retirement; they do not drive
+the Darwin launcher. Public DONE digests are not authenticated peer messages.
+The generated-role-packet unit-test command above includes these definitions.
+
+`LiftCohort` binds authenticated centered-lift import and numeric context;
+it does not attest DONE or child retirement. The typed `role_coordination`
+registry cancels process-local leased native state; it cannot acknowledge
+external descriptor closure or child reaping. The fixture keeps their
+consume-before-I/O and retire-before-release ordering without importing those
+production owners.
+
 1. The trusted test parent acts as issuer and launcher. Spawn exactly two
    distinct role processes, Provider and Client, with separate recipient pins,
    keys and one-way key/sealed-packet descriptors. Pin a fresh shared issuance
