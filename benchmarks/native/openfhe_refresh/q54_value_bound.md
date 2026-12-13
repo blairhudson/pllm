@@ -573,3 +573,45 @@ fourfold full draw. These are separate generated draws. The full-fixture
 pass leaves `4.02e-9` of headroom at the worst RMS padding point; it does
 not establish repeatability, isolate a noise source, or certify live
 key-switch error.
+
+#### Fresh-key repeat stopped on numeric miss
+
+Exactly **one of up to three additional draws** was attempted. It reused
+the retained `58fbc07e` probe and original mode-0400 full inputs, with
+fresh roles and keys and separate private scratch. No rebuild or linked
+control rerun. The report is
+`target/q54-fourfold-repeat.XcVMYgh8/draw-1.json`.
+
+**Numeric: miss.** All 24,576 slots were checked. The active RMS row and
+RMS padding missed at prefixes 5 and 6. All MLP gates and MLP padding
+passed. The series stopped at this first miss; draws 2 and 3 did not start.
+
+| Phase (prefix, rows) | Max active RMS relative L2 (limit `1e-7`) | RMS padding max (limit `1e-7`) | MLP padding max (limit `1e-7`) | All-slot MLP max error (limit `5e-5`) |
+| --- | ---: | ---: | ---: | ---: |
+| (4, 4) | 6.59659e-8 | 6.11183e-8 | 5.14926e-8 | 3.18132e-7 |
+| (5, 1) | **1.82884e-7** | **1.21895e-7** | 4.27214e-8 | 3.42198e-7 |
+| (6, 1) | **1.80888e-7** | **1.09936e-7** | 4.80854e-8 | 3.22620e-7 |
+
+The six aggregate diagnostics passed validation. All RMS terminals kept
+level 44, `L=17` and estimated real-slot RMS `2.10734e-8`; all MLP terminals
+kept level 52, `L=18` and the divided real-slot estimate `1.05367e-8`.
+The actual scales matched the initial draw. Padding RMS against clear replay:
+
+| Prefix | Terminal | Inactive neighbors | Columns 4–31 |
+| --- | --- | ---: | ---: |
+| 4 | RMS | — | 1.58203e-8 |
+| 4 | MLP | — | 1.28358e-8 |
+| 5 | RMS | 2.68686e-8 | 2.89442e-8 |
+| 5 | MLP | 1.21609e-8 | 1.22853e-8 |
+| 6 | RMS | 2.95421e-8 | 2.74244e-8 |
+| 6 | MLP | 1.28050e-8 | 1.21413e-8 |
+
+**Resource and custody: pass.** Preparation took 0.917 s; measured work
+plus assessment took 1,310.362 s within the unchanged 2,700 s deadline.
+Peak sampled aggregate RSS was 5,719,506,944 B and minimum sampled
+availability was 13,027,770,368 B under the original launch, ongoing,
+RSS and scratch limits. Pressure stayed normal and both swap counters
+were flat. Both roles exited zero with exact result EOF. Retirement and
+cleanup passed, scratch was empty, no probe processes remained, and the
+source, probe and input pins held. The initial pass did not repeat;
+unchanged terminal `L` values do not identify the source of the RMS miss.
