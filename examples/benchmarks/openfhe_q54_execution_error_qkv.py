@@ -10,6 +10,7 @@ including errors in clear padding.
 Outputs are mathematical Q44 decryption in nominal A44 units, after bias.
 """
 
+import re
 from dataclasses import dataclass
 from fractions import Fraction as F
 from functools import cache
@@ -32,11 +33,23 @@ from examples.benchmarks.qwen_ckks_qkv import folded_projection
 
 U, require = base.upstream, base.prior.require
 N, ORBIT, PERIOD = base.N, directed.ORBIT, directed.PERIOD
-ROWS, WIDTH, BABIES = U.ROWS, U.TILE_WIDTH, 8
+ROWS, WIDTH, TILES, BABIES = U.ROWS, U.TILE_WIDTH, 2, 8
 GIANTS, GIANT_STEP = WIDTH // BABIES, ROWS * BABIES
 E, CAP = base.E, 500
 V_GATE, KV_GATE = F("8.4e-6"), F("0.73")
-_PROJECTION_HASH = "34319fb0551eece545df70ac7389cb063a3b68b601e61e0ca2147235995c09a2"
+# Pin the regions around the actual geometry declarations, including the
+# refresh_slots dependency and the expression deriving width from stride.
+_SOURCE_PINS = (
+    ("refresh geometry", "\nstatic_assert(sizeof(double) == sizeof(uint64_t));", "\nstruct RefreshProfile {",
+     "0ef1c7af75df83033db26edeef58828bcd7546f5804cde3846c6dbfbe267fb84"),
+    ("unary dense geometry", "\nstd::vector<double> read_block_diagonals(", "\nstd::vector<uint32_t> operator_indices(",
+     "cfaf047a46a00df8b721decce0a84505fcc048a6863fc1a2310a1069246470c0"),
+    ("key stages", "\n    static std::vector<int32_t> rotations(KeyStage stage) {", "\n    }",
+     "7e82fcfffff3ff213c640086907b29ee67805565adfbbee6ccd5ff5e1139ab33"),
+    ("unary dense execution", "\nstd::vector<Ciphertext<DCRTPoly>> evaluate_unary_dense(", "\n}",
+     "3c861a53236800b770f40c25a91bf45afed16e6498d84f4b7c74cd6688a66002"),
+)
+_NON_CODE = re.compile(r'/\*[\s\S]*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
 _sum, _mul, _bound, _roll = directed._sum, directed._mul, directed._bound, directed._roll
 
 
@@ -75,18 +88,26 @@ RAW = Arm((46, 2), 4, 8, (45, 2), 32, 127, 1)
 
 
 @cache
-def _check_source(source):
+def _check_source_pins(source):
+    # Preserve offsets so anchors must be live source while the digest still
+    # covers the exact original text, including whitespace and comments.
+    code = _NON_CODE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), source)
+    for label, start, end, digest in _SOURCE_PINS:
+        begin = code.find(start)
+        finish = code.find(end, begin + len(start))
+        require(code.count(start) == 1 and finish >= 0
+                and sha256(source[begin:finish + len(end)].encode()).hexdigest() == digest,
+                f"audited Q54 QKV {label} differs")
+    # Shared pins cover PackedBlock::baby_count, dense accumulation, and
+    # the generated evaluator's call from RMS into unary dense.
     base._check_source(source)
-    start = source.index("std::vector<Ciphertext<DCRTPoly>> evaluate_unary_dense(")
-    projection = source[start:source.index("\n}", start) + 2]
-    require(sha256(projection.encode()).hexdigest() == _PROJECTION_HASH
-            and "static constexpr uint32_t baby_count = 8;" in source
-            and "constexpr uint32_t unary_dense_stride = 4;" in source
-            and "case KeyStage::Norm: return {4, 32, 64, 256, 512, 2048};" in source
-            and "case KeyStage::Qkv: return {4, 32};" in source
-            and "auto normalized = evaluate_packed_plan(context, plan_.normalization[phase], std::move(input), true);"
-            in source and "auto qkv = evaluate_unary_dense(context, normalized, plan_.qkv[phase]);" in source,
-            "wrong stock Q54 RMS/QKV source schedule")
+
+
+def _check_source(source):
+    _check_source_pins(source)
+    require((U.SLOTS, ROWS, WIDTH, TILES, BABIES) == (4096, 4, 1024, 2, 8)
+            and (PERIOD, ROWS, WIDTH) == (U.SLOTS, U.ROWS, U.TILE_WIDTH),
+            "Python Q54 QKV geometry differs from audited provider")
 
 
 def _check_arm(arm):
@@ -177,8 +198,9 @@ def _normalized(source, norm, gamma, rows):
 def _read_table(table, rows):
     U._audit_qkv_wire(table, rows)
     words = np.frombuffer(table, "<f8")
-    return (words[:-2 * PERIOD].reshape(2, WIDTH, WIDTH, rows),
-            words[-2 * PERIOD:].reshape(2, PERIOD))
+    bias_words = TILES * PERIOD
+    return (words[:-bias_words].reshape(TILES, WIDTH, WIDTH, rows),
+            words[-bias_words:].reshape(TILES, PERIOD))
 
 
 def _dense(rows, prefix, box, table, projections, cosine, sine):
