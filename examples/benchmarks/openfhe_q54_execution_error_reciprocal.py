@@ -542,6 +542,12 @@ class SyntheticRemainderCheck:
     def __init__(self, replay, maximum, *, size=base.N, pinned=False, three_site=False, concentrated=None):
         if hasattr(self, "_lock"):
             raise TypeError("cannot reinitialize a synthetic q29 sequence")
+        if type(pinned) is not bool:
+            raise TypeError("pinned must be a bool")
+        if type(three_site) is not bool:
+            raise TypeError("three_site must be a bool")
+        if concentrated is not None and type(concentrated) is not str:
+            raise TypeError("concentrated must be a str or None")
         self._lock = Lock()
         self._replay = base._trusted_replay(replay)
         self._maximum = _checked_centered_cap(maximum)

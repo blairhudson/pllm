@@ -300,6 +300,63 @@ def test_three_site_concentrated_remainder_refuses_each_site(replay, operation, 
         check.finish()
 
 
+def test_three_site_mode_cannot_switch_to_legacy_words_during_observe(replay):
+    class SwitchOnce:
+        armed = False
+
+        def __bool__(self):
+            if self.armed:
+                self.armed = False
+                return False
+            return True
+
+    mode = SwitchOnce()
+    with pytest.raises(TypeError, match="three_site must be a bool"):
+        check = bound.SyntheticRemainderCheck(replay, 500, pinned=True, three_site=mode, size=32)
+        for sample in check.samples():
+            if sample.site.operation == "alignment":
+                sample = replace(sample, words=bound._fixture_words(sample.site))
+                mode.armed = True
+            check.observe(sample)
+        check.finish()
+
+
+def test_three_site_mode_cannot_switch_to_legacy_rows_at_finish(replay):
+    mode = [True]
+    with pytest.raises(TypeError, match="three_site must be a bool"):
+        check = bound.SyntheticRemainderCheck(replay, 500, pinned=True, three_site=mode, size=32)
+        for sample in check.samples():
+            check.observe(sample)
+        mode.clear()
+        check.finish()
+
+
+def test_remainder_checker_refuses_nonexact_modes_without_invoking_them(replay):
+    class HostileBool:
+        def __bool__(self):
+            pytest.fail("truth-tested a caller-owned mode")
+
+    class HostileStr(str):
+        def __eq__(self, other):
+            pytest.fail("compared a caller-owned mode")
+
+    for pinned in (HostileBool(), 1):
+        with pytest.raises(TypeError, match="pinned must be a bool"):
+            bound.SyntheticRemainderCheck(replay, 500, pinned=pinned, size=32)
+    with pytest.raises(TypeError, match="three_site must be a bool"):
+        bound.SyntheticRemainderCheck(replay, 500, pinned=True, three_site=HostileBool(), size=32)
+    for concentrated in (HostileStr("alignment"), HostileBool()):
+        with pytest.raises(TypeError, match="concentrated must be a str or None"):
+            bound.SyntheticRemainderCheck(replay, 500, pinned=True, three_site=True,
+                                          concentrated=concentrated, size=32)
+    with pytest.raises(ValueError, match="requires pinned"):
+        bound.SyntheticRemainderCheck(replay, 500, three_site=True, size=32)
+    for three_site, concentrated in ((True, "unknown"), (False, "alignment")):
+        with pytest.raises(ValueError, match="unknown concentrated"):
+            bound.SyntheticRemainderCheck(replay, 500, pinned=True, three_site=three_site,
+                                          concentrated=concentrated, size=32)
+
+
 @pytest.mark.parametrize("pinned", [False, True])
 def test_full_degree_synthetic_remainders_match_every_independent_centered_word(replay, monkeypatch, pinned):
     reference = bound._centered_remainder_bounds
