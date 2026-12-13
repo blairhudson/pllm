@@ -7,6 +7,8 @@ use crate::shared_coefficient_carry::{
     CoefficientCarryRole::{Client, Provider},
 };
 use std::cell::Cell;
+use std::io::{self, ErrorKind};
+use zeroize::Zeroize;
 
 const LIMIT: usize = 4 << 20;
 const NOW: u64 = 100;
@@ -215,4 +217,110 @@ fn receive_allocation_refusal_burns_slot_before_read_and_refunds() {
         slot.receive(&mut unread, &budget, || NOW),
         Err(Error::Consumed)
     ));
+}
+
+struct Chunks<'a> {
+    remaining: &'a [u8],
+    calls: usize,
+    fail: Option<(usize, ErrorKind)>,
+}
+
+impl Read for Chunks<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.calls += 1;
+        if let Some((at, kind)) = self.fail {
+            if self.calls == at {
+                return Err(kind.into());
+            }
+        }
+        let count = 32.min(out.len()).min(self.remaining.len());
+        out[..count].copy_from_slice(&self.remaining[..count]);
+        self.remaining = &self.remaining[count..];
+        Ok(count)
+    }
+}
+
+#[test]
+fn finite_chunks_require_eof_and_read_errors_are_terminal_without_retry() {
+    const PACKET: usize = 10_208;
+    const EOF_CALL: usize = PACKET / 32 + 2; // body chunks, tag, then EOF
+    let pin = expected(Provider, [8; 32]);
+    let budget = Budget::new(LIMIT).unwrap();
+    let mut frame = vec![0xa5; PACKET];
+    frame.extend_from_slice(&TAG);
+    for (fail, calls) in [
+        (None, EOF_CALL),
+        (Some((2, ErrorKind::Interrupted)), 2),
+        (Some((3, ErrorKind::BrokenPipe)), 3),
+        (Some((EOF_CALL, ErrorKind::WouldBlock)), EOF_CALL),
+    ] {
+        let mut reader = Chunks {
+            remaining: &frame,
+            calls: 0,
+            fail,
+        };
+        let mut slot = DeliverySlot::new(pin, &lane(), NOW).unwrap();
+        let result = slot.receive(&mut reader, &budget, || NOW);
+        if fail.is_none() {
+            let sealed = result.unwrap();
+            assert_eq!(sealed.ciphertext.as_bytes(), &frame[..PACKET]);
+            assert_eq!(*sealed.tag, TAG);
+        } else {
+            assert!(matches!(result, Err(Error::Context)));
+        }
+        assert_eq!(reader.calls, calls);
+        assert!(matches!(
+            slot.receive(&mut reader, &budget, || NOW),
+            Err(Error::Consumed)
+        ));
+        assert_eq!(reader.calls, calls);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+}
+
+#[test]
+fn expired_slot_refuses_before_read_or_allocation() {
+    let budget = Budget::new(LIMIT).unwrap();
+    let mut slot = DeliverySlot::new(expected(Provider, [8; 32]), &lane(), NOW).unwrap();
+    let mut unread = &[0xff][..];
+    assert!(matches!(
+        slot.receive(&mut unread, &budget, || DEADLINE),
+        Err(Error::Context)
+    ));
+    assert_eq!(unread, &[0xff]);
+    assert_eq!(budget.admitted_peak_bytes(), 0);
+    assert!(matches!(
+        slot.receive(&mut unread, &budget, || NOW),
+        Err(Error::Consumed)
+    ));
+}
+
+#[test]
+fn exact_allocation_boundary_keeps_erased_storage_charged_until_retired() {
+    const PACKET: usize = 10_208;
+    let total = PACKET + std::mem::size_of::<SealedDelivery<'_>>();
+    let pin = expected(Provider, [8; 32]);
+    let frame = vec![0xa5; PACKET + TAG_BYTES];
+    for limit in [total - 1, total] {
+        let budget = Budget::new(limit).unwrap();
+        let mut slot = DeliverySlot::new(pin, &lane(), NOW).unwrap();
+        let mut input = frame.as_slice();
+        let result = slot.receive(&mut input, &budget, || NOW);
+        if limit == total {
+            let mut sealed = result.unwrap();
+            assert_eq!(budget.used_bytes(), total);
+            assert!(input.is_empty());
+            // Exercise the actual zeroizers while both owners remain charged.
+            sealed.ciphertext.test_erase_before_refund();
+            sealed.tag.zeroize();
+            assert!(sealed.ciphertext.as_bytes().is_empty());
+            assert_eq!(*sealed.tag, [0; TAG_BYTES]);
+            assert_eq!(budget.used_bytes(), total);
+            drop(sealed);
+        } else {
+            assert!(matches!(result, Err(Error::Resource)));
+            assert_eq!(input.len(), frame.len());
+        }
+        assert_eq!(budget.used_bytes(), 0);
+    }
 }

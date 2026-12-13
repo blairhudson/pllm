@@ -71,7 +71,8 @@ impl DeliverySlot {
         let ciphertext = MaterialPacket::read_reserved(lease, |bytes| {
             read_exact(reader, bytes)?;
             read_exact(reader, &mut *tag)?;
-            match reader.read(&mut [0]) {
+            let mut trailing = Zeroizing::new([0]);
+            match reader.read(&mut *trailing) {
                 Ok(0) => Ok(()),
                 _ => Err(AllocationError::Context),
             }

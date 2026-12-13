@@ -4,6 +4,7 @@
 use super::{binding, material_wire, quote, CoefficientCarryRole, Context, Error, PublicSchedule};
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
 mod delivery;
 
 const LANES: u64 = 256; // Generated packed addresses (polynomial 0, coefficient 0..256).
