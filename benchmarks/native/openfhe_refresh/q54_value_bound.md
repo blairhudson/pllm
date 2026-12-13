@@ -209,7 +209,7 @@ Neither measures a directed transform or authenticates an OpenFHE key epoch.
 The second lift, active execution basis, secret shape and other execution obligations
 above still require independent evidence.
 
-### Public context regression (linked run pending)
+### Public context regression
 
 After pinned generated-plan parsing, `check_q54_generated_parser` compares
 the fixture's ordered Q/P primes and roots to a golden digest derived from
@@ -231,3 +231,15 @@ These checks cover the fixture's public parameters only. Active basis/key
 binding, all-root encoding error, centered no-wrap, secret and sampled noise
 caps, the actual second lift (`C1`), upstream radii and independent execution
 verification remain open.
+
+The one linked attempt at frozen `489866d8ceae9ae7665ca2c82359ce067531666b`
+built successfully with serial native64 OpenFHE (487,227,392 B sampled
+aggregate peak RSS, normal pressure, zero swap growth). Clang warned about
+C++20 structured-binding captures in the C++17 build. The parser emitted
+zero stdout bytes and died with `SIGSEGV` (wait status `-11`; supervisor
+exit `1`), so no complete public-parameter PASS or terminal resource report
+was accepted. The crash report locates `CiphertextImpl<DCRTPoly>::SetLevel`:
+its CKKS specialization reads the first element before the fixture has
+attached the public basis. Anchored reap, group absence and monitor join
+were acknowledged; scratch was empty and source, binary, map and generated
+input pins matched after retirement. No retry was made.
