@@ -206,8 +206,49 @@ PYTHONPATH=python OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREAD
 Local macOS wall time / peak RSS bytes: toy 0.02 s / 18,202,624;
 generated clear replay and modeled bounds 0.98 s / 662,814,720.
 Neither measures a directed transform or authenticates an OpenFHE key epoch.
-The second lift, active execution basis, secret shape and other execution obligations
-above still require independent evidence.
+
+### Standalone integer lift enclosure
+
+`openfhe_q54_lift_bound` streams canonical coefficient residues in pinned
+P-tower order. With `S=2^50`, each residue contributes
+`floor(S*((r*inverse(P/p) mod p)/p))`; subtract `10S` once after summing
+the 20 contributions. Each exact centered coefficient lies in `[-10,10)`
+and each starting error is less than 20 in Q50 units.
+
+Bit reversal groups the recursively split even and odd polynomials.
+At width `w`, the two halves have the same evaluations at the squares
+of the odd `4w`-th roots; evaluating the parent gives
+`A ± exp(iπ(2j+1)/(2w))*B` for `0 <= j < w`. Half-angle square roots
+with outward integer endpoints enclose twiddles in Q80; each component
+must lie in one Q50 floor cell. The complex product floors each
+component once after combining its terms.
+
+The exact partial `B` has magnitude at most `10w`. If its error is
+at most `E < S` in Q50 units, then `|Bapprox| <= 10w+1` in unscaled
+units. Twiddle quantization contributes at most `2(10w+1)` Q50 units,
+product flooring at most 2, and the two incoming errors at most `2E`
+because the exact twiddle has unit modulus. Thus `E` starts at 20 and
+updates to `2E+2(10w+1)+2`, ending at 25,427,964 after 17 stages.
+For the maximum approximate squared magnitude, use floor/ceiling
+integer square roots and subtract/add `E` (clamp the lower bound to
+zero). Upper bound `<= 14091S` fits; lower bound `> 14091S` is a
+definite rejection; overlap is an unresolved refusal. Degree-four
+checks use the exact switch oracle for CRT lift and root predicates,
+and check root signs/order, inclusive equality, the adjacent rejected
+Q50 unit, and overlap.
+
+```sh
+/usr/bin/time -l /usr/bin/timeout -k 10 600 python3 -B -m examples.benchmarks.openfhe_q54_lift_bound
+```
+
+One local macOS run processed 42 degree-131072 synthetic streams,
+`Random(643+j)` one at a time: **45.06 s wall, 67,584,000 B peak RSS**.
+Maximum root magnitude enclosed by
+`[1921408088306543982, 1921408088357399911] / 1125899906842624`
+(about 1706.55); 42 fit, zero definite rejections, zero unresolved
+refusals. These samples measure standalone CPU cost. Transfer costs,
+runtime resource overlap and the actual second lift still require
+separate evidence.
 
 ### Public context regression
 
