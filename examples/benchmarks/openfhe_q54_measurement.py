@@ -113,8 +113,13 @@ def _switch_footprint(q, *, rotate):
     Its RHS constructs Q output (ApproxSwitchCRTBasis:943) before move
     assignment destroys P backing. The caller's assignment to `result`
     (provider:1344–45) has yet to run, so its prior Q pair is still live.
-    Multiply has a Q third component instead of the map and QP transform
-    (base-leveledshe.cpp:205–212, keyswitch-hybrid.cpp:295–297,375–386).
+    Multiply has three Q convolution components instead of the map and QP
+    transform (base-leveledshe.cpp:205–213, keyswitch-hybrid.cpp:295–297,
+    375–386). cv[0:2] remain mutable through relinearization, so neither
+    component transfers early even if its backing ID stays unchanged.
+    At first-down fill, the product floor is 3Q + 4(Q+P) + 2Q
+    for these two-digit sites: 467 MiB at Q43 and 422 MiB at Q38,
+    before the expression limb, observer and other reservations.
     Q42 repeated rotations retain 458.515625 MiB at this earlier seam.
     In the next window the Q answer replaces P storage in the accounting:
     481.515625 MiB at Q42 (427.515625 MiB at Q36), including the parity
@@ -129,7 +134,7 @@ def _switch_footprint(q, *, rotate):
     if rotate:
         result.extend((("transform", extended), ("permutation", RING * 4)))
     else:
-        result.append(("product", q * LIMB_BYTES))
+        result.extend((("product", q * LIMB_BYTES), ("product_pair", 2 * q * LIMB_BYTES)))
     return result
 
 
@@ -234,7 +239,6 @@ class Peaks:
     first_down_sites: tuple[tuple[Site, int], ...]
     violations: tuple[tuple[Site, int, int], ...]  # site, physical payload bytes, scratch bytes
     site_peaks: tuple[tuple[Site, int, int, int], ...]  # site, logical towers, physical bytes, scratch bytes
-    unproved_products: tuple[Site, ...]
 
 
 class CapExceeded(ValueError):
@@ -252,7 +256,7 @@ SCRATCH_KINDS = frozenset({
 })
 
 
-def _pair_ids(event, live, positions, towers, kind, owner=None):
+def _pair_ids(event, live, positions, towers, kind):
     pair = event.pair
     if (event.allocation or event.bytes or event.kind or event.owner is not None or event.counts is not None
             or event.position is not None
@@ -260,7 +264,7 @@ def _pair_ids(event, live, positions, towers, kind, owner=None):
             or any(type(component) is not tuple or len(component) != towers for component in pair)):
         raise ValueError("malformed complete ciphertext return census")
     ids = (*pair[0], *pair[1])
-    if (any(type(i) is not int or live.get(i) != (LIMB_BYTES, kind, owner)
+    if (any(type(i) is not int or live.get(i) != (LIMB_BYTES, kind, None)
             or positions.get(i) != divmod(offset, towers) for offset, i in enumerate(ids))
             or len(set(ids)) != 2 * towers):
         raise ValueError("ciphertext return needs unique immutable component backing IDs")
@@ -281,11 +285,9 @@ def reconstruct(phase, head, events, *, return_census=False):
     The optional research candidate requires caller-side EvalRotate return
     hooks after all callee temporaries die, before assignment destroys the
     preceding return (provider:1344–45). Ordered backing IDs come from both
-    actual components, not a running count. The product-retained hook is a
-    separate conditional proof: census cv[0:2] before KeySwitchCore and match
-    them at keyed return (base-leveledshe.cpp:205–213). Unknown product
-    identity stays scratch. Model witnesses simulate those hooks; no native
-    producer, native proof, or approval to change the default accounting.
+    actual components, not a running count. Both modes charge the entire
+    mutable convolution to scratch until the checked keyed return. Model
+    witnesses simulate those hooks; there is no native allocation evidence.
     """
     events = iter(events)
     end = object()
@@ -301,7 +303,6 @@ def reconstruct(phase, head, events, *, return_census=False):
     first_down_sites = []
     violations = {}
     site_peaks = []
-    unproved_products = []
     carry_kind = "physical_rotation" if return_census else "rotation_result"
     physical_carry = 0
     for boundary in attention_boundaries(phase, head):
@@ -323,10 +324,10 @@ def reconstruct(phase, head, events, *, return_census=False):
         site_payload, site_scratch = payload, scratch
         rotation = boundary.site.action == "rotate"
         product = "product" in minima
-        special = return_census and (rotation or boundary.site.action in ("arithmetic", "raw"))
+        checked_return = product or (return_census and boundary.site.action in ("rotate", "arithmetic", "raw"))
         return_action = "rotation_return" if rotation else "product_return" if product else "operation_return"
-        returned = retained = None
-        started_switch = False
+        result_kind = "mod_down" if rotation else "product_pair" if product else "operation_pair"
+        returned = None
         for event in events:
             if (type(event) is not Event or type(event.sequence) is not int or event.sequence != sequence + 1
                     or type(event.tick) is not int or event.tick < tick or event.site != boundary.site):
@@ -357,52 +358,33 @@ def reconstruct(phase, head, events, *, return_census=False):
                 carry = physical_carry if return_census else scratch_kinds["rotation_result"]
                 if (carry != boundary.rotation_carry or carry_in.keys() & live.keys()
                         or scratch != sum(RESERVATIONS.values()) + persistent + scratch_kinds["rotation_result"]
-                        or special and returned is None):
+                         or checked_return and returned is None):
                     raise ValueError("temporary backing storage survived its scope")
                 site_peaks.append((boundary.site, logical_towers, site_payload, site_scratch))
                 previous_owners = expected
                 break
-            if special and event.action in (return_action, "product_retained"):
-                is_retained = event.action == "product_retained"
-                if returned is not None or is_retained and (not product or retained is not None or started_switch):
+            if checked_return and event.action == return_action:
+                if returned is not None:
                     raise ValueError("unexpected or early ciphertext return")
                 result_bytes = 2 * minima["basis_switch"] if rotation else expected[boundary.site.ssa]
                 towers = result_bytes // (2 * LIMB_BYTES)
                 owner = None if rotation and boundary.rotation_carry else boundary.site.ssa
-                if rotation:
-                    old_kind = "mod_down"
-                elif product:
-                    old_kind = "payload" if retained is not None else "product_pair"
+                ids = _pair_ids(event, live, positions, towers, result_kind)
+                remaining = scratch - sum(scratch_kinds[k] for k in (*RESERVATIONS, *EVALUATOR_MINIMUM))
+                if (not (saw_down and saw_footprint and saw_alignment) or remaining != result_bytes
+                        or not carry_in.keys() <= live.keys()):
+                    raise ValueError("early ciphertext return or omitted predecessor overlap")
+                returned = frozenset(ids)
+                scratch_kinds[result_kind] -= result_bytes
+                scratch -= result_bytes
+                payload += result_bytes
+                kind = "physical_rotation" if owner is None else "payload"
+                for identity in ids:
+                    live[identity] = (LIMB_BYTES, kind, owner)
+                if owner is None:
+                    physical_carry += result_bytes
                 else:
-                    old_kind = "operation_pair"
-                ids = _pair_ids(event, live, positions, towers, old_kind, owner if retained is not None else None)
-                if retained is not None and retained != event.pair:
-                    raise ValueError("retained product backing changed before keyed return")
-                if not is_retained:
-                    remaining = scratch - sum(scratch_kinds[k] for k in (*RESERVATIONS, *EVALUATOR_MINIMUM))
-                    if (not (saw_down and saw_footprint and saw_alignment)
-                            or remaining != (result_bytes if retained is None else 0)
-                            or not carry_in.keys() <= live.keys()):
-                        raise ValueError("early ciphertext return or omitted predecessor overlap")
-                    returned = frozenset(ids)
-                    if product and retained is None:
-                        unproved_products.append(boundary.site)
-                else:
-                    if (scratch_kinds["product"] != result_bytes // 2
-                            or scratch_kinds["product_pair"] != result_bytes or not saw_alignment):
-                        raise ValueError("retention needs the complete unkeyed product before key switch")
-                    retained = event.pair
-                if old_kind != "payload":
-                    scratch_kinds[old_kind] -= result_bytes
-                    scratch -= result_bytes
-                    payload += result_bytes
-                    kind = "physical_rotation" if owner is None else "payload"
-                    for identity in ids:
-                        live[identity] = (LIMB_BYTES, kind, owner)
-                    if owner is None:
-                        physical_carry += result_bytes
-                    else:
-                        owners[owner] += result_bytes
+                    owners[owner] += result_bytes
                 size, kind, owner, delta = 0, "other", None, 0
             elif type(event.allocation) is not int or event.counts is not None or event.pair is not None:
                 raise ValueError("wrong allocation event schema")
@@ -412,7 +394,7 @@ def reconstruct(phase, head, events, *, return_census=False):
                     raise ValueError("malformed or duplicate allocation")
                 allocation = event.allocation
                 if event.position is not None:
-                    if (not special or event.kind not in ("mod_down", "product_pair", "operation_pair")
+                    if (not checked_return or event.kind != result_kind
                             or type(event.position) is not tuple or len(event.position) != 2
                             or any(type(n) is not int for n in event.position)):
                         raise ValueError("malformed backing position")
@@ -421,7 +403,6 @@ def reconstruct(phase, head, events, *, return_census=False):
                 size, kind, owner = live[allocation]
                 delta = size
                 counts[0] += 1
-                started_switch |= kind == "digits"
             elif event.action == "retire":
                 if ((event.bytes, event.kind, event.owner, event.position) != (0, "", None, None)
                         or event.allocation not in live):
@@ -445,7 +426,7 @@ def reconstruct(phase, head, events, *, return_census=False):
                 # E.g. mod-down backing is moved into the new ciphertext.
                 # Reclassify, preserving the physical allocation and its ID.
                 size, kind, owner = live.get(event.allocation, (0, "", None))
-                if (special or event.allocation in carry_in or kind not in ("product", "mod_down", "rotation_result")
+                if (checked_return or event.allocation in carry_in or kind not in ("mod_down", "rotation_result")
                         or event.bytes != 0 or event.position is not None
                         or event.kind not in ("payload", "rotation_result")
                         or event.kind == "rotation_result" and
@@ -460,7 +441,7 @@ def reconstruct(phase, head, events, *, return_census=False):
             if kind == "payload":
                 if type(owner) is not int or size % LIMB_BYTES:
                     raise ValueError("wrong ciphertext backing allocation")
-                if delta > 0 and (owner not in births or special):
+                if delta > 0 and (owner not in births or checked_return):
                     raise ValueError("unrecognized ciphertext owner")
                 if delta > 0:
                     new_results.add(event.allocation)
@@ -512,14 +493,13 @@ def reconstruct(phase, head, events, *, return_census=False):
         raise ValueError("trailing allocation event")
     report = Peaks(logical_peak, tower_peak, scratch_peak, observer_peak, combined_peak, scratch_site,
                    tuple(rotation_switches), tuple(first_down_sites),
-                   tuple((site, *sizes) for site, sizes in violations.items()), tuple(site_peaks),
-                   tuple(unproved_products))
+                   tuple((site, *sizes) for site, sizes in violations.items()), tuple(site_peaks))
     if violations:
         raise CapExceeded(report)
     return report
 
 
-def generated_events(phase, head, *, return_census=False, retained_product=False):
+def generated_events(phase, head, *, return_census=False):
     """Source-derived retained-buffer model; no native trace or upper bound.
 
     Uses 4-byte uint32_t and assumes a 16-byte shared_ptr plus exact reserve
@@ -565,7 +545,7 @@ def generated_events(phase, head, *, return_census=False, retained_product=False
             if owner not in payload:
                 if site.action == "rotate":
                     continue
-                if return_census and site.action != "enter":
+                if is_product or (return_census and site.action != "enter"):
                     kind = "product_pair" if is_product else "operation_pair"
                     operation_pair = tuple(
                         tuple(allocate(LIMB_BYTES, kind, position=(component, limb)) for limb in range(towers))
@@ -584,8 +564,6 @@ def generated_events(phase, head, *, return_census=False, retained_product=False
         if clones is not None:
             # The unkeyed multiply returns before keyed EvalMult switches c2.
             retire(clones)
-        if is_product and operation_pair is not None and retained_product:
-            attest("product_retained", operation_pair)
         if "digits" in footprint:
             q_bytes = footprint["basis_switch"]
             p_bytes = footprint["part_p"]
@@ -675,27 +653,21 @@ def generated_events(phase, head, *, return_census=False, retained_product=False
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--return-census", action="store_true", help="replay research candidate")
-    parser.add_argument("--assume-retained-product", action="store_true",
-                        help="simulate matching native unkeyed/keyed product backing censuses")
+    parser.add_argument("--return-census", action="store_true", help="replay diagnostic physical return census")
     args = parser.parse_args()
-    if args.assume_retained_product and not args.return_census:
-        parser.error("--assume-retained-product requires --return-census")
     reports = []
     for phase in range(len(upstream.TWO_DECODE_SHAPES)):
         for head in range(2):
             status = "conditional within modeled caps"
             try:
-                events = generated_events(phase, head, return_census=args.return_census,
-                                          retained_product=args.assume_retained_product)
+                events = generated_events(phase, head, return_census=args.return_census)
                 peak = reconstruct(phase, head, events, return_census=args.return_census)
             except CapExceeded as error:
                 peak, status = error.report, str(error)
             reports.append({"phase": phase, "head": head, "status": status, **asdict(peak)})
     parity_words = check_public_drop(generated_chunks(), ring=32, chunk_words=7)
     print(json.dumps({"evidence": "CPU model of pinned source lifetimes; no native measurements",
-                      "mode": "return census candidate" if args.return_census else "strict scratch",
-                      "assumed_product_retention": args.assume_retained_product,
+                      "mode": "diagnostic return census" if args.return_census else "strict scratch",
                       "heads": reports, "parity_words": parity_words}, indent=2))
 
 

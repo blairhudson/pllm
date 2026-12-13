@@ -28,7 +28,7 @@ def test_generated_head_census_and_peak(phase, head, towers):
     assert {131, 132} <= dropped.keys() - last_use.keys()
     assert {1, 2, -1} <= last_use.keys()
 
-    with pytest.raises(measurement.CapExceeded, match=r"ssa=15.*substep=1") as refusal:
+    with pytest.raises(measurement.CapExceeded, match="ssa=3") as refusal:
         measurement.reconstruct(phase, head, measurement.generated_events(phase, head))
     peak = refusal.value.report
     assert peak.logical_towers == towers
@@ -39,7 +39,7 @@ def test_generated_head_census_and_peak(phase, head, towers):
         measurement.Site(ssa, "rotate", substep)
         for ssa, count in ((15, 2), (22, 4)) for substep in range(1, count)
     ]
-    assert violations[:4] == chained_q42
+    assert violations[1:5] == chained_q42
     switches = dict(peak.rotation_switches)
     first_down = dict(peak.first_down_sites)
     persistent = measurement.EVENT_ARENA_BYTES + sum(measurement.EVALUATOR_MINIMUM.values())
@@ -75,7 +75,7 @@ def test_peak_caps_include_temporaries_and_observer():
     original = next(event.bytes for event in events if event.site == site and event.kind == "alignment")
     # Force a later scratch violation, then check that first refusal stays put.
     _change_allocation(events, "alignment", site, bytes=original + measurement.SCRATCH_CAP)
-    with pytest.raises(measurement.CapExceeded, match="ssa=15") as refusal:
+    with pytest.raises(measurement.CapExceeded, match="ssa=3") as refusal:
         measurement.reconstruct(0, 0, events)
     assert site in [site for site, _, _ in refusal.value.report.violations]
 
@@ -120,7 +120,7 @@ def test_allocation_stream_refusals(change, message):
 def test_independent_checkpoint_counts_disagree_after_dropped_events():
     rows = list(measurement.generated_events(0, 0))
     drop_id = next(event.allocation for event in rows
-                   if event.site == measurement.Site(126, "arithmetic") and event.kind == "alignment")
+                   if event.site == measurement.Site(15, "rotate") and event.kind == "digit_copy")
     surviving = (event for event in rows if event.allocation != drop_id)
     edited = (replace(event, sequence=i, allocation=event.allocation - (event.allocation > drop_id))
               for i, event in enumerate(surviving, 1))
@@ -151,7 +151,7 @@ def test_chained_result_promotion_counts_physical_ids_once(premature):
         with pytest.raises(ValueError, match="retired before successor"):
             measurement.reconstruct(0, 0, stream)
     else:
-        with pytest.raises(measurement.CapExceeded, match="ssa=15") as modeled_blocker:
+        with pytest.raises(measurement.CapExceeded, match="ssa=3") as modeled_blocker:
             measurement.reconstruct(0, 0, stream)
         assert dict(modeled_blocker.value.report.rotation_switches)[final] > 0
 
@@ -189,8 +189,8 @@ def test_rotation_map_tag_needs_full_uint32_backing():
         measurement.reconstruct(0, 0, rows)
 
 
-def _candidate_rows(phase=0, head=0, *, retention=True):
-    return list(measurement.generated_events(phase, head, return_census=True, retained_product=retention))
+def _candidate_rows(phase=0, head=0):
+    return list(measurement.generated_events(phase, head, return_census=True))
 
 
 def _return_census(rows, phase=0, head=0):
@@ -200,18 +200,27 @@ def _return_census(rows, phase=0, head=0):
 
 @pytest.mark.parametrize("phase", range(3))
 @pytest.mark.parametrize("head", range(2))
-def test_return_census_prices_each_site_but_product_proof_is_conditional(phase, head):
+@pytest.mark.parametrize("return_census", [False, True])
+def test_both_modes_refuse_mutable_products_until_keyed_return(phase, head, return_census):
     with pytest.raises(measurement.CapExceeded, match="ssa=3") as refusal:
-        _return_census(_candidate_rows(phase, head, retention=False), phase, head)
-    unknown = refusal.value.report
-    product = measurement.Site(3, "arithmetic")
+        events = measurement.generated_events(phase, head, return_census=return_census)
+        measurement.reconstruct(phase, head, events, return_census=return_census)
+    modeled = refusal.value.report
     persistent = measurement.EVENT_ARENA_BYTES + sum(measurement.EVALUATOR_MINIMUM.values())
-    assert dict(unknown.first_down_sites)[product] - persistent == 468 * measurement.MIB + measurement.OBSERVER_BYTES
-    assert unknown.unproved_products[0] == product
+    for ssa, q in ((3, 43), (42, 38)):
+        site = measurement.Site(ssa, "arithmetic")
+        floor = (3 * q + 4 * (q + 20) + 2 * q) * measurement.MIB + measurement.OBSERVER_BYTES
+        assert floor > measurement.SCRATCH_CAP
+        assert dict(modeled.first_down_sites)[site] == floor + measurement.LIMB_BYTES + persistent
+        assert site in {s for s, _, _ in modeled.violations}
 
-    modeled = _return_census(_candidate_rows(phase, head), phase, head)
-    assert not modeled.unproved_products
-    assert not modeled.violations
+
+@pytest.mark.parametrize("phase", range(3))
+@pytest.mark.parametrize("head", range(2))
+def test_diagnostic_return_census_prices_each_rotation(phase, head):
+    with pytest.raises(measurement.CapExceeded, match="ssa=3") as refusal:
+        _return_census(_candidate_rows(phase, head), phase, head)
+    modeled = refusal.value.report
     assert modeled.logical_towers == modeled.physical_towers == (412 if head == 0 else 389)
     site_rows = {site: (logical, physical, scratch) for site, logical, physical, scratch in modeled.site_peaks}
     assert len(site_rows) == len(tuple(measurement.attention_boundaries(phase, head)))
@@ -224,7 +233,28 @@ def test_return_census_prices_each_site_but_product_proof_is_conditional(phase, 
             extra = q * (2 if 0 < i < steps - 1 else 1)
             assert physical == 2 * (logical + extra) * measurement.LIMB_BYTES
             assert scratch == dict(modeled.first_down_sites)[site]
+            if q == 42:
+                persistent = measurement.EVENT_ARENA_BYTES + sum(measurement.EVALUATOR_MINIMUM.values())
+                assert scratch - persistent == int(397.515625 * measurement.MIB)
     assert [s.executed_ssa for s in site_rows if 34 <= s.ssa <= 47 and s.action == "arithmetic"] == list(range(34, 48))
+
+
+@pytest.mark.parametrize("return_census", [False, True])
+@pytest.mark.parametrize(("action", "message"), [
+    ("product_return", "early ciphertext return"),
+    ("product_retained", "wrong allocation event schema"),
+])
+def test_stable_product_ids_cannot_transfer_before_relinearization(return_census, action, message):
+    rows = list(measurement.generated_events(0, 0, return_census=return_census))
+    for index, event in enumerate(rows):
+        if event.action == "product_return":
+            break
+    start = next(i for i, e in enumerate(rows) if e.site == event.site and e.kind == "digit_copy")
+    rows.pop(index)
+    rows.insert(start, replace(event, action=action))
+    events = (replace(e, sequence=i, tick=i) for i, e in enumerate(rows, 1))
+    with pytest.raises(ValueError, match=message):
+        measurement.reconstruct(0, 0, events, return_census=return_census)
 
 
 @pytest.mark.parametrize("defect", ["early_return", "missing_overlap", "duplicate", "out_of_order"])
@@ -255,15 +285,20 @@ def test_return_requires_actual_complete_pair_and_predecessor_overlap(defect):
 
 def test_candidate_checks_scratch_limit_without_borrowing_spare_physical_towers():
     rows = _candidate_rows()
-    measured = _return_census(rows)
-    difference = measurement.SCRATCH_CAP - measured.scratch_bytes
+    site = measurement.Site(22, "rotate", 1)
+    with pytest.raises(measurement.CapExceeded) as measured:
+        _return_census(rows)
+    difference = measurement.SCRATCH_CAP - dict(measured.value.report.first_down_sites)[site]
     entry = measurement.Site(0, "enter")
     uses = measurement.EVALUATOR_MINIMUM["uses_vector"]
     _change_allocation(rows, "uses_vector", entry, bytes=uses + difference)
-    assert _return_census(rows).scratch_bytes == measurement.SCRATCH_CAP
+    with pytest.raises(measurement.CapExceeded) as inclusive:
+        _return_census(rows)
+    assert site not in {s for s, _, _ in inclusive.value.report.violations}
     _change_allocation(rows, "uses_vector", entry, bytes=uses + difference + 4)
     with pytest.raises(measurement.CapExceeded) as refusal:
         _return_census(rows)
+    assert site in {s for s, _, _ in refusal.value.report.violations}
     assert refusal.value.report.physical_towers < measurement.TOWER_CAP
 
 
