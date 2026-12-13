@@ -37,6 +37,7 @@ from threading import Lock
 from time import perf_counter
 
 from examples.benchmarks import openfhe_q54_execution_error as base
+from examples.benchmarks import openfhe_q54_execution_error_parameters as parameters
 from examples.benchmarks import openfhe_q54_lift_bound as directed
 from examples.benchmarks.openfhe_q54_switch_oracle import _bit_reversed_odd
 
@@ -317,9 +318,28 @@ class _RemainderProfile:
     h: int
 
 
+@dataclass(frozen=True)
+class _PinnedRemainderProfile:
+    public: parameters.PublicProfile
+    size: int
+    h: int
+
+    @property
+    def basis(self):
+        return tuple(q for q, _ in self.public.q[:30])
+
+    @property
+    def root(self):
+        q, root = self.public.q[28]
+        return pow(root, base.N // self.size, q)
+
+
+def _pinned_remainder_profile(size):
+    public = parameters.public_profile()
+    return _PinnedRemainderProfile(public, size, public.scalar(30, 28))
+
+
 def _remainder_profile(size):
-    base.prior.require(type(size) is int and 16 <= size <= base.N and size & (size - 1) == 0,
-                       "invalid generated q29 ring size")
     q28, q29 = _TEST_BASIS[27:29]
     root = pow(_TEST_ROOT, base.N // size, q29)
     # Exercise nearest-positive integer rounding with a nonintegral
@@ -331,9 +351,14 @@ def _check_remainder_profile(profile):
     q28, q29 = profile.basis[27:29]
     base.prior.require(len(profile.basis) == 30 and len(set(profile.basis)) == 30
                        and all(q % (2 * profile.size) == 1 for q in profile.basis)
-                       and all(q < _PRIME_LIMIT for q in profile.basis[24:])
-                       and 0 < profile.root < q29 and pow(profile.root, profile.size, q29) == q29 - 1,
-                       "generated q29 ordered basis or primitive root differs")
+                        and all(q < _PRIME_LIMIT for q in profile.basis[24:])
+                        and 0 < profile.root < q29 and pow(profile.root, profile.size, q29) == q29 - 1,
+                        "generated q29 ordered basis or primitive root differs")
+    if type(profile) is _PinnedRemainderProfile:
+        parameters.check_profile(profile.public)
+        profile.public.alignment_drift(30, 28, profile.h)
+        profile.public.product_drift(28)
+        return
     # Pocklington with known factor 2**21 of q29-1 (> sqrt(q29)).
     # 7**((q29-1)/2) == -1 makes the gcd witness valid for this odd q29.
     factor = 2**21
@@ -376,7 +401,7 @@ def _inverse_odd_ntt(words, q, root):
 @dataclass(frozen=True)
 class _RemainderSite:
     cut: base.InputCut
-    profile: _RemainderProfile
+    profile: _RemainderProfile | _PinnedRemainderProfile
     level: int = 24
     consumer: int = 103
     component: int = 1
@@ -421,13 +446,15 @@ class SyntheticRemainderCheck:
 
     _OBSERVING = object()
 
-    def __init__(self, replay, maximum, *, size=base.N):
+    def __init__(self, replay, maximum, *, size=base.N, pinned=False):
         if hasattr(self, "_lock"):
             raise TypeError("cannot reinitialize a synthetic q29 sequence")
         self._lock = Lock()
         self._replay = base._trusted_replay(replay)
         self._maximum = _checked_centered_cap(maximum)
-        profile = _remainder_profile(size)
+        base.prior.require(type(size) is int and 16 <= size <= base.N and size & (size - 1) == 0,
+                           "invalid generated q29 ring size")
+        profile = _pinned_remainder_profile(size) if pinned else _remainder_profile(size)
         _check_remainder_profile(profile)
         cuts = tuple(head.input_cuts[1] for head in self._replay.heads)
         base.prior.require(tuple((cut.phase.prefix, cut.head, cut.ssa, cut.towers) for cut in cuts)
@@ -547,14 +574,22 @@ def main():
     cap = base.prior.floor_cap(lambda radius: max(_rows(replay, _input_radii(replay, radius, None), True, 0)), base.UNIT,
                                10**9, target=target)
     print("Common V/SSA101/SSA102 cap with exact SSA101 rounding (floor in 1e-12):", cap)
-    start = perf_counter()
-    synthetic = SyntheticRemainderCheck(sample, 500)
-    for cut in synthetic.samples():
-        synthetic.observe(cut)
-    synth_cap, synth_rows = synthetic.finish()
-    print(f"Synthetic q29: six ordered cuts fit; {6 * base.N} evaluation words; {perf_counter() - start:.2f}s.")
-    print("Synthetic only: aggregate q29 root upper / worst exact-cut conditional row (ceil in 1e-12):",
-          base._ceil_units(synth_cap), base._ceil_units(max(synth_rows)))
+    public = parameters.public_profile()
+    h = public.scalar(30, 28)
+    print("Pinned public q29, root, h:", *public.q[28], h)
+    print("Separate signed scale drift, SSA101 alignment / Q28 product:",
+          float(public.alignment_drift(30, 28, h)), float(public.product_drift(28)))
+    print("Remainder rows retain the generic scale envelope and separate 2e-12 drift charges.")
+    for pinned in (False, True):
+        start = perf_counter()
+        synthetic = SyntheticRemainderCheck(sample, 500, pinned=pinned)
+        for cut in synthetic.samples():
+            synthetic.observe(cut)
+        synth_cap, synth_rows = synthetic.finish()
+        arm = "Pinned public parameters / synthetic words" if pinned else "Synthetic q29"
+        print(f"{arm}: six ordered cuts fit; {6 * base.N} evaluation words; {perf_counter() - start:.2f}s.")
+        print("Synthetic only: aggregate q29 root upper / worst exact-cut conditional row (ceil in 1e-12):",
+              base._ceil_units(synth_cap), base._ceil_units(max(synth_rows)))
     for cap in (2148, 2149):
         rows = centered_sensitivity_rows(sample, cap)
         print(f"Centered remainder sensitivity, C={cap}, exact cuts (ceil in 1e-12):",

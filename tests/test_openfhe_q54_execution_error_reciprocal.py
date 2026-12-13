@@ -2,13 +2,14 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import copy, deepcopy
 from dataclasses import replace
 from fractions import Fraction as F
-from math import prod
+from math import gcd, isqrt, prod
 from pickle import dumps
 from threading import Event
 
 import pytest
 
 from examples.benchmarks import openfhe_q54_execution_error_reciprocal as bound
+from examples.benchmarks import openfhe_q54_execution_error_parameters as parameters
 
 
 @pytest.fixture(scope="module")
@@ -176,7 +177,8 @@ def test_inverse_odd_ntt_matches_literal_evaluation_order():
     assert bound._inverse_odd_ntt(words, prime, pow(root, -1, prime)) != expected
 
 
-def test_full_degree_synthetic_remainders_match_every_independent_centered_word(replay, monkeypatch):
+@pytest.mark.parametrize("pinned", [False, True])
+def test_full_degree_synthetic_remainders_match_every_independent_centered_word(replay, monkeypatch, pinned):
     reference = bound._centered_remainder_bounds
     seen = []
 
@@ -191,7 +193,7 @@ def test_full_degree_synthetic_remainders_match_every_independent_centered_word(
         return result
 
     monkeypatch.setattr(bound, "_centered_remainder_bounds", check_words)
-    check = bound.SyntheticRemainderCheck(replay, 500)
+    check = bound.SyntheticRemainderCheck(replay, 500, pinned=pinned)
     for sample in check.samples():
         check.observe(sample)
     cap, rows = check.finish()
@@ -201,6 +203,83 @@ def test_full_degree_synthetic_remainders_match_every_independent_centered_word(
     assert max(rows) < bound.U.UPSTREAM_L2
     with pytest.raises(ValueError, match="spent"):
         check.finish()
+
+
+def test_public_basis_scales_and_scalar_match_independent_arithmetic():
+    public = parameters.public_profile()
+    q29, root = public.q[28]
+    assert (q29, root) == (4398128037889, 30665003)
+    # Independent exhaustive trial division and root-orbit minimum.
+    assert all(q29 % divisor for divisor in range(3, isqrt(q29) + 1, 2))
+    assert min(pow(root, odd, q29) for odd in range(1, 2**18, 2)) == root
+    assert pow(root, 2**17, q29) == q29 - 1
+    assert gcd(pow(7, (q29 - 1) // 2, q29) - 1, q29) == 1
+    assert gcd(pow(7, (q29 - 1) // 13, q29) - 1, q29) == 1
+
+    scales = {54: float(public.q[-1][0])}
+    for n in range(54, 20, -1):
+        scales[n - 1] = scales[n] * scales[n] / public.q[n - 1][0]
+    assert scales[24].hex() == "0x1.0002d99f18ca4p+42"
+    assert scales[23].hex() == "0x1.0002d23e318afp+42"
+    assert all(public.scale(n) == value for n, value in scales.items())
+    assert min(scales.values()) == 4398052278410.547
+    assert max(scales.values()) == 4398245725835.669
+    for n, m, expected in ((30, 28, 4398126361939), (27, 24, 4398132405201), (23, 22, 4398235842758)):
+        multiplier = (scales[m + 1] * scales[m + 1]) / scales[n] / scales[n]
+        h = int(multiplier * scales[n] + 0.5)
+        assert public.scalar(n, m) == h == expected
+        assert public.alignment_drift(n, m, h) == F(scales[n]) * h / (public.q[m][0] * F(scales[m])) - 1
+    assert -F(452, 10**16) < public.alignment_drift(30, 28, public.scalar(30, 28)) < -F(451, 10**16)
+    products = [F(scales[n])**2 / (public.q[n - 1][0] * F(scales[n - 1])) - 1 for n in range(21, 55)]
+    assert products == [public.product_drift(n) for n in range(21, 55)]
+    assert F(1942, 10**19) < max(map(abs, products)) < F(1943, 10**19)
+    alignments = []
+    for n in range(21, 55):
+        for m in range(20, n):
+            a, b = scales[n], scales[m + 1]
+            h = int((b * b / a / a) * a + 0.5)
+            drift = F(a) * h / (public.q[m][0] * F(scales[m])) - 1
+            assert public.alignment_drift(n, m, h) == drift
+            alignments.append(abs(drift))
+    assert F(1137, 10**16) < max(alignments) < F(1138, 10**16)
+
+
+def test_gain_predicate_checks_both_signs_at_exact_cross_product_boundary():
+    rhs = 500_000_000_000
+    for direction in (-1, 1):
+        assert parameters._gain_drift(rhs + direction, rhs) == F(direction, rhs)
+        with pytest.raises(ValueError, match="gain drift exceeds"):
+            parameters._gain_drift(rhs + direction * (1 + F(1, rhs)), rhs)
+
+
+def test_public_pins_reject_wrong_order_root_bits_and_scalar_without_sharing_mutable_values(replay):
+    public = parameters.public_profile()
+    q29, root = public.q[28]
+    for changed, message in (
+        (public._replace(q=(public.q[1], public.q[0], *public.q[2:])), "ordered basis"),
+        (public._replace(p=public.p[::-1]), "ordered basis"),
+        (public._replace(q=(*public.q[:28], (q29, root + 1), *public.q[29:])), "root digest"),
+        (public._replace(scale_bits=(public.scale_bits[0] ^ 1, *public.scale_bits[1:])), "scale bits"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            parameters.check_profile(changed)
+    with pytest.raises(ValueError, match="wrong public alignment scalar"):
+        public.alignment_drift(30, 28, public.scalar(30, 28) + 1)
+    scale = public.scale(30)
+    scale._numerator = 0
+    drift = public.alignment_drift(30, 28, public.scalar(30, 28))
+    drift._numerator = 0
+    with pytest.raises(AttributeError):
+        public.q = ()
+    with pytest.raises(TypeError):
+        public.q[28][1] = 1
+    assert public.scale(30) > 2**41
+    assert public.alignment_drift(30, 28, public.scalar(30, 28)) < 0
+    check = bound.SyntheticRemainderCheck(replay, 500, size=32, pinned=True)
+    first = next(check.samples())
+    changed = replace(first, site=replace(first.site, profile=replace(first.site.profile, h=1)))
+    with pytest.raises(ValueError, match="metadata differs"):
+        check.observe(changed)
 
 
 def test_synthetic_remainders_reject_owner_epoch_order_metadata_and_word_mutations(replay, monkeypatch):
