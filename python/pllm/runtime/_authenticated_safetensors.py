@@ -296,8 +296,12 @@ class _Bf16RowRequest:
                 or source_io._checkpoint_identity(self._logical) != self._identity):
             raise ValueError("logical BF16 row shard identity changed")
 
-    def consume(self, binding, *, generation, grant, cancelled=None):
-        """Burn before source work; return immutable frames in bound span order."""
+    def consume(self, binding, *, generation, grant, cancelled=None, finish=None):
+        """Burn before I/O; optionally stage a trusted result after confirmed close.
+
+        Finish receives immutable frames in span order and must not publish
+        them or its result. Only this request releases the staged result.
+        """
         with self._lock:
             if self._state == "spent":
                 raise ValueError("BF16 row request already spent")
@@ -336,10 +340,18 @@ class _Bf16RowRequest:
                         raise ValueError("BF16 row span exceeds verified storage")
                     frames.append(owner.read_verified(offset + start, length, cancelled=checkpoint))
             self._check_logical()
+            result = tuple(frames)
+            if finish is not None:
+                checkpoint()
+                result = finish(result)
             _check_cancel(cancelled)
+            if finish is not None:
+                self._check_logical()
+            # Invalidation and acceptance are ordered by the same lock.
+            # The claim stays spent through processing and on every failure.
             with self._lock:
                 self._check_live(generation)
-                return tuple(frames)
+                return result
         finally:
             frames.clear()
 

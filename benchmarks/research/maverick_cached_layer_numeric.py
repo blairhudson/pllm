@@ -170,8 +170,13 @@ def _certify_generated_qkv(request, inputs):
     """Certify one generated decode input; return Q/K/V sums and rounded words."""
     if type(request) is not _Bf16RowRequest:
         raise TypeError("expected a generated BF16 row request")
-    pin = _generated_qkv_pin()
-    frames = request.consume(pin, generation=request.generation, grant=request.quote)
+    return request.consume(
+        _generated_qkv_pin(), generation=request.generation, grant=request.quote,
+        finish=lambda frames: _certify_qkv_frames(frames, inputs),
+    )
+
+
+def _certify_qkv_frames(frames, inputs):
     if inputs.shape != (1, TILE):
         raise ValueError("expected one generated decode input tile")
 

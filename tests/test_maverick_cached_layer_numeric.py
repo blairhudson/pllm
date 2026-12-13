@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from fractions import Fraction
 import hashlib
@@ -5,6 +6,7 @@ from io import BytesIO
 import json
 import os
 import struct
+from threading import Event
 
 import numpy as np
 import pytest
@@ -97,7 +99,7 @@ def generated_qkv(tmp_path):
 def test_generated_qkv_certifies_exact_words_after_retirement(tmp_path, monkeypatch, generated_qkv):
     claim, frames, _, _ = generated_qkv
     request = _generated_qkv_request(tmp_path, claim)
-    close, consume = _AuthenticatedSourceFile.close, type(request).consume
+    close, finish = _AuthenticatedSourceFile.close, numeric._certify_qkv_frames
     checked, closes = [], []
 
     def record_close(owner):
@@ -105,15 +107,14 @@ def test_generated_qkv_certifies_exact_words_after_retirement(tmp_path, monkeypa
         closes.append(closed)
         return closed
 
-    def check_frames(request, *args, **kwargs):
-        received = consume(request, *args, **kwargs)
+    def check_frames(received, inputs):
         assert closes == [True]
         assert received == frames
         checked.append(True)
-        return received
+        return finish(received, inputs)
 
     monkeypatch.setattr(_AuthenticatedSourceFile, "close", record_close)
-    monkeypatch.setattr(type(request), "consume", check_frames)
+    monkeypatch.setattr(numeric, "_certify_qkv_frames", check_frames)
     inputs = np.zeros((1, 64))
     q8_inputs = (129, -16, 257)
     inputs[0, :3] = [Fraction(code, 256) for code in q8_inputs]
@@ -212,3 +213,82 @@ def test_generated_qkv_checks_bytes_and_confirmed_retirement_before_numeric_publ
         _certify_generated_qkv(request, np.ones((1, 64)))
     with pytest.raises(ValueError, match="already spent"):
         _certify_generated_qkv(request, np.ones((1, 64)))
+
+
+@pytest.mark.parametrize("fault", ["replace_link", "replace_target", "retarget"])
+def test_generated_qkv_withholds_staged_results_on_terminal_identity_change(
+    tmp_path, monkeypatch, generated_qkv, fault,
+):
+    claim, _, logical, _ = generated_qkv
+    target, alternate = tmp_path / "blob", tmp_path / "alternate"
+    logical.rename(target)
+    alternate.write_bytes(target.read_bytes())
+    logical.symlink_to(target.name)
+    request = _generated_qkv_request(tmp_path, claim)
+    certify, round_words = numeric.certified_projection, numeric.q16_to_bf16_words
+    retired, rounded, published = [], [], []
+    close = _AuthenticatedSourceFile.close
+
+    def record_close(owner):
+        retired.append(close(owner))
+        return retired[-1]
+
+    def change_identity():
+        assert retired == [True]
+        if fault == "replace_target":
+            alternate.replace(target)
+        else:
+            replacement = tmp_path / "replacement"
+            replacement.symlink_to((target if fault == "replace_link" else alternate).name)
+            replacement.replace(logical)
+
+    def certify_then_retarget(*args, **kwargs):
+        result = certify(*args, **kwargs)
+        if fault == "retarget":
+            change_identity()
+        return result
+
+    def round_then_change(values):
+        result = round_words(values)
+        rounded.append(tuple(result))
+        if fault != "retarget":
+            change_identity()
+        return result
+
+    monkeypatch.setattr(_AuthenticatedSourceFile, "close", record_close)
+    monkeypatch.setattr(numeric, "certified_projection", certify_then_retarget)
+    monkeypatch.setattr(numeric, "q16_to_bf16_words", round_then_change)
+    with pytest.raises(ValueError, match="logical BF16 row shard identity changed"):
+        published.append(_certify_generated_qkv(request, np.ones((1, 64))))
+    assert retired == [True] and len(rounded) == 1 and not published
+    with pytest.raises(ValueError, match="already spent"):
+        _certify_generated_qkv(request, np.ones((1, 64)))
+
+
+def test_generated_qkv_late_invalidation_wins_over_publication(tmp_path, monkeypatch, generated_qkv):
+    claim, _, _, _ = generated_qkv
+    request = _generated_qkv_request(tmp_path, claim)
+    staged, resume = Event(), Event()
+    round_words = numeric.q16_to_bf16_words
+    inputs = np.ones((1, 64))
+
+    def pause_after_rounding(values):
+        result = round_words(values)
+        staged.set()
+        assert resume.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(numeric, "q16_to_bf16_words", pause_after_rounding)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(_certify_generated_qkv, request, inputs)
+        try:
+            assert staged.wait(timeout=5)
+            with pytest.raises(ValueError, match="already spent"):
+                _certify_generated_qkv(request, inputs)
+            request.invalidate()
+        finally:
+            resume.set()
+        with pytest.raises(ValueError, match="generation is stale"):
+            first.result(timeout=5)
+    with pytest.raises(ValueError, match="already spent"):
+        _certify_generated_qkv(request, inputs)
