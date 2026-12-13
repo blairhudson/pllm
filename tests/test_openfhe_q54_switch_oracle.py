@@ -147,6 +147,50 @@ def test_failure_after_only_b_does_not_allow_digit_retirement(monkeypatch):
         switch.stage_pair()
 
 
+@pytest.mark.parametrize("operation", ("product", "rotation"))
+@pytest.mark.parametrize("path,fail_at", (("_coeff", len(oracle.EXTENDED) + 1), ("_down_towers", 2)))
+def test_finish_failure_consumes_pair_before_work(monkeypatch, operation, path, fail_at):
+    case = oracle.generated_case(645, operation)
+    switch = oracle.SplitSwitch(case, case.site)
+    switch.stage_pair()
+    switch.retire_digits()
+    original = getattr(oracle, path)
+    calls = 0
+
+    def fail_in_a(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            with pytest.raises(ValueError, match="requires staged pair and retired digits"):
+                switch.finish()
+        if calls == fail_at:
+            raise ArithmeticError("injected A finish failure")
+        return original(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(oracle, path, fail_in_a)
+        with pytest.raises(ArithmeticError, match="injected A finish failure"):
+            switch.finish()
+    assert calls == fail_at
+    with pytest.raises(ValueError, match="requires staged pair and retired digits"):
+        switch.finish()
+    with pytest.raises(ValueError, match="spent"):
+        switch.stage_pair()
+    with pytest.raises(ValueError, match="requires both extended components"):
+        switch.retire_digits()
+
+
+def test_literal_degree_four_refuses_natural_order_only_at_degree_four(monkeypatch):
+    original = oracle._bit_reversed_odd
+
+    def natural_at_four(size):
+        return (1, 3, 5, 7) if size == 4 else original(size)
+
+    monkeypatch.setattr(oracle, "_bit_reversed_odd", natural_at_four)
+    with pytest.raises(ArithmeticError, match="identity"):
+        oracle.compare_split_cases()
+
+
 def test_literal_noninvolutive_case_refuses_natural_eval_order(monkeypatch):
     # Consistent natural order in forward/inverse/index operations would
     # ordinarily preserve coefficient parity, but violates the pinned words.
@@ -161,6 +205,26 @@ def test_literal_noninvolutive_case_refuses_inverse_map(monkeypatch):
                         original(words, pow(index, -1, 2 * len(words))))
     with pytest.raises(ArithmeticError, match="identity"):
         oracle.compare_split_cases()
+
+
+def test_noninvolutive_rotation_refuses_inverse_only_inside_staging(monkeypatch):
+    original_stage = oracle.SplitSwitch.stage_pair
+    original_permute = oracle._eval_permute
+    staged_sizes = []
+
+    def invert(words, index):
+        staged_sizes.append(len(words))
+        return original_permute(words, pow(index, -1, 2 * len(words)))
+
+    def inverse_stage(switch):
+        with monkeypatch.context() as patch:
+            patch.setattr(oracle, "_eval_permute", invert)
+            return original_stage(switch)
+
+    monkeypatch.setattr(oracle.SplitSwitch, "stage_pair", inverse_stage)
+    with pytest.raises(ArithmeticError, match="identity"):
+        oracle.compare_split_cases()
+    assert staged_sizes == [8] * (2 * len(oracle.EXTENDED))
 
 
 @pytest.mark.parametrize("mutation,reason", [
