@@ -1129,15 +1129,16 @@ impl BooleanCircuitClient {
     /// garbler keeps input pairs; the evaluator receives output commitments,
     /// never an encoding pair or the free-XOR delta.
     pub(crate) fn into_shared_parts(self) -> (SharedInputEncodings, SharedOutputDecoder) {
-        let commitments = self
-            .output_encodings
-            .iter()
-            .enumerate()
-            .map(|(i, encoding)| {
-                [false, true]
-                    .map(|bit| output_commitment(&self.circuit_id, i, &encoding.encode(bit).0))
-            })
-            .collect();
+        let commitments = zeroize::Zeroizing::new(
+            self.output_encodings
+                .iter()
+                .enumerate()
+                .map(|(i, encoding)| {
+                    [false, true]
+                        .map(|bit| output_commitment(&self.circuit_id, i, &encoding.encode(bit).0))
+                })
+                .collect(),
+        );
         (
             SharedInputEncodings {
                 circuit_id: self.circuit_id,
@@ -1208,7 +1209,8 @@ impl SharedInputEncodings {
 
 pub(crate) struct SharedOutputDecoder {
     circuit_id: [u8; 32],
-    commitments: Vec<[[u8; 32]; 2]>,
+    // A failed role restore may already own these evaluator records.
+    commitments: zeroize::Zeroizing<Vec<[[u8; 32]; 2]>>,
 }
 
 impl SharedOutputDecoder {
@@ -1220,7 +1222,7 @@ impl SharedOutputDecoder {
             .labels
             .iter()
             .enumerate()
-            .zip(self.commitments)
+            .zip(self.commitments.iter())
             .map(|((i, label), pair)| {
                 let hash = output_commitment(&self.circuit_id, i, &label.0);
                 let zero = bool::from(hash.ct_eq(&pair[0]));

@@ -1,10 +1,12 @@
-//! Local public schedule for generated shared circuits. No material or wire format.
+//! Local public schedule and ordered material records for generated shared circuits.
 
 use super::{
     BooleanCircuitBuilder, BooleanWire, MAX_REFERENCE_AND_GATES, MAX_REFERENCE_INPUTS,
     MAX_REFERENCE_OUTPUTS, MAX_REFERENCE_WIRES,
 };
 use sha2::{Digest, Sha256};
+
+pub(crate) mod material;
 
 /// Gate recipes used by both shared-circuit issuance and schedule recording.
 /// Preserve the order of the corresponding Boolean builder operations: wire
@@ -121,7 +123,7 @@ mod schedule {
     use super::*;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Step {
+    pub(super) enum Step {
         // All constant labels, including private mask slots, are opaque.
         Constant,
         Not(usize),
@@ -137,9 +139,9 @@ mod schedule {
     }
 
     pub(crate) struct PublicSchedule {
-        input_count: usize,
-        steps: Vec<Step>,
-        outputs: Vec<usize>,
+        pub(super) input_count: usize,
+        pub(super) steps: Vec<Step>,
+        pub(super) outputs: Vec<usize>,
     }
 
     impl ScheduleRecorder {
@@ -244,7 +246,6 @@ mod schedule {
     }
 
     impl PublicSchedule {
-        #[allow(dead_code)] // Used by the parity check and future typed import.
         pub(crate) fn digest(&self) -> [u8; 32] {
             fn wire(hash: &mut Sha256, index: usize) {
                 hash.update((index as u64).to_le_bytes());
@@ -286,12 +287,10 @@ mod schedule {
             hash.finalize().into()
         }
 
-        #[cfg(test)]
         pub(crate) fn matches_sender(&self, sender: &super::super::SharedInputEncodings) -> bool {
             self.input_count == sender.encodings.len()
         }
 
-        #[cfg(test)]
         pub(crate) fn matches_program(
             &self,
             program: &super::super::BooleanCircuitProgram,
@@ -310,14 +309,27 @@ mod schedule {
                             Real::Constant(_) => Step::Constant,
                             Real::Not { input } => Step::Not(*input),
                             Real::Xor { left, right } => Step::Xor(*left, *right),
-                            Real::And { left, right, gate } => {
+                            Real::And { left, right, gate }
+                                if gate.circuit_id == program.circuit_id =>
+                            {
                                 Step::And(*left, *right, gate.gate_index)
                             }
-                            Real::LogRow { .. } => return false,
+                            _ => return false,
                         };
                         step == expected
                     })
                 && self.digest() == program.public_schedule_digest()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn change_first_and_ordinal(&mut self) {
+            for step in &mut self.steps {
+                if let Step::And(_, _, ordinal) = step {
+                    *ordinal += 1;
+                    return;
+                }
+            }
+            panic!("generated schedule has no AND");
         }
     }
 

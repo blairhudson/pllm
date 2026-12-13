@@ -13,9 +13,9 @@ const T: u64 = 1_073_692_673;
 const LIMB_BITS: usize = 36;
 const RADIX: u64 = 1 << LIMB_BITS;
 // Sum widths include the carry bits, which are zero in each local input.
-const WIDTHS: [usize; 3] = [LIMB_BITS + 1, LIMB_BITS + 1, 31];
-const OUTPUT_BITS: usize = 64;
-const OUTPUTS: usize = 1;
+pub(crate) const WIDTHS: [usize; 3] = [LIMB_BITS + 1, LIMB_BITS + 1, 31];
+pub(crate) const OUTPUT_BITS: usize = 64;
+pub(crate) const OUTPUTS: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CoefficientCarryRole {
@@ -26,7 +26,7 @@ pub enum CoefficientCarryRole {
 impl CoefficientCarryRole {
     // Physical client (sharing role 0) evaluates. Physical provider (sharing
     // role 1) garbles and receives the output mask. Yao uses reversed IDs.
-    fn circuit_id(self) -> u8 {
+    pub(crate) fn circuit_id(self) -> u8 {
         match self {
             Self::Client => 1,
             Self::Provider => 0,
@@ -35,14 +35,14 @@ impl CoefficientCarryRole {
 }
 
 /// Opaque move-only, in-memory role handoff, with no serialization API.
-pub struct CoefficientCarryMaterial(RoleMaterial);
+pub struct CoefficientCarryMaterial(pub(crate) RoleMaterial);
 
 pub struct CoefficientCarryParty {
-    role: CoefficientCarryRole,
-    party: Party,
+    pub(crate) role: CoefficientCarryRole,
+    pub(crate) party: Party,
 }
 
-fn recipient(context: Context, role: CoefficientCarryRole) -> [u8; 32] {
+pub(crate) fn recipient(context: Context, role: CoefficientCarryRole) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"pllm.shared_coefficient_carry.recipient.v1\0");
     hash.update(context.plan);
@@ -124,7 +124,6 @@ impl CoefficientCarryParty {
 }
 
 /// Rebuild only the fixed one-coefficient program, without creating an issuance.
-#[allow(dead_code)] // Typed material import is a separate step.
 pub(crate) fn record_generated_coefficient_carry() -> Result<PublicSchedule, Error> {
     check_schedule_limits(&WIDTHS, OUTPUT_BITS, OUTPUTS, MAX_WIRES)?;
     let mut recorder = ScheduleRecorder::new(MAX_WIRES).map_err(|_| Error::Resource)?;
@@ -193,4 +192,4 @@ fn carry_topology<B: GateRecipe>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

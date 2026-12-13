@@ -2,7 +2,7 @@ use super::*;
 
 use CoefficientCarryRole::{Client, Provider};
 
-const CONTEXT: Context = Context {
+pub(crate) const CONTEXT: Context = Context {
     plan: [11; 32],
     session: [22; 32],
     operation: [33; 32],
@@ -20,7 +20,7 @@ fn parties() -> ([CoefficientCarryParty; 2], Resources) {
     )
 }
 
-fn local_words(phase: u128, role: CoefficientCarryRole) -> [u64; 3] {
+pub(crate) fn local_words(phase: u128, role: CoefficientCarryRole) -> [u64; 3] {
     assert!(phase < Q);
     let numerator = u128::from(T) * phase + if role == Provider { Q / 2 } else { 0 };
     let remainder = numerator % Q;
@@ -31,7 +31,7 @@ fn local_words(phase: u128, role: CoefficientCarryRole) -> [u64; 3] {
     ]
 }
 
-fn exact_oracle(provider: u128, client: u128) -> i64 {
+pub(crate) fn exact_oracle(provider: u128, client: u128) -> i64 {
     let t = u128::from(T);
     let phase = (provider + client) % Q;
     let nearest = ((2 * t * phase + Q) / (2 * Q)) % t;

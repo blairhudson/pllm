@@ -28,6 +28,13 @@ struct OwnershipStage<'s, 'd> {
 
 impl<'b> MaterialPacket<'b> {
     #[cfg(test)]
+    pub(crate) fn test_erase_before_refund(&mut self) {
+        use zeroize::Zeroize;
+
+        self.bytes.zeroize();
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_copy_with_spare(bytes: &[u8], spare: usize, budget: &'b Budget) -> Self {
         let capacity = bytes.len().checked_add(spare).unwrap();
         let lease = budget.reserve(capacity).unwrap();

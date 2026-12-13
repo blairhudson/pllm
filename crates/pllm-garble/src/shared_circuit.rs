@@ -13,6 +13,9 @@ use crate::shared_rescale_reference::{Context, Error};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+#[allow(dead_code)] // No authenticated transport or production caller.
+pub(crate) mod generated_role_packet;
+
 pub const HEADER: usize = 78;
 pub const MAX_WIRES: usize = 65_536;
 const MAGIC: &[u8; 8] = b"PLLMYC01";
@@ -190,19 +193,15 @@ pub(crate) fn issue_widths(
     let ciphertext = program.evaluator_ciphertext_bytes().map_err(domain)? as usize
         + program.lookup_material_bytes();
     let constants = program.constant_label_bytes();
-    let resources = Resources {
-        // A: both input encodings + random OT sender pads + output masks.
-        // B: one random OT pad/choice per private bit + hash output decoder.
-        key_bytes: [
-            2 * count * 32 + count * 32 + outputs * 8,
-            count * 17 + outputs * bits * 64 + ciphertext + constants,
-        ],
-        phase_bytes: [[HEADER, HEADER + count], [HEADER + 3 * count * 16, HEADER]],
-        ciphertext_bytes: ciphertext,
-        constant_bytes: constants,
-        public_metadata_bytes: program.public_metadata_bytes_estimate() + 2 * HEADER,
-        allocation_bytes: program.wire_count() * 384 + 1024 * (count + outputs * bits) + (1 << 20),
-    };
+    let resources = schedule_resources(
+        count,
+        outputs * bits,
+        outputs,
+        ciphertext,
+        constants,
+        program.public_metadata_bytes_estimate(),
+        program.wire_count(),
+    );
     let binding = schedule_binding(
         context,
         input_widths,
@@ -242,6 +241,30 @@ pub(crate) fn issue_widths(
         }),
     );
     Ok(([a, c], resources))
+}
+
+fn schedule_resources(
+    count: usize,
+    output_wires: usize,
+    outputs: usize,
+    ciphertext: usize,
+    constants: usize,
+    metadata: usize,
+    wires: usize,
+) -> Resources {
+    Resources {
+        // A: both input encodings + random OT sender pads + output masks.
+        // B: one random OT pad/choice per private bit + hash output decoder.
+        key_bytes: [
+            2 * count * 32 + count * 32 + outputs * 8,
+            count * 17 + output_wires * 64 + ciphertext + constants,
+        ],
+        phase_bytes: [[HEADER, HEADER + count], [HEADER + 3 * count * 16, HEADER]],
+        ciphertext_bytes: ciphertext,
+        constant_bytes: constants,
+        public_metadata_bytes: metadata + 2 * HEADER,
+        allocation_bytes: wires * 384 + 1024 * (count + output_wires) + (1 << 20),
+    }
 }
 
 pub(crate) fn check_schedule_limits(
