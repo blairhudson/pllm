@@ -94,30 +94,45 @@ def _bias_radius(size, root):
     return 10 * ceil(F(size, r))
 
 
-def _fold_radii(point, switches, period):
+def _fold_radii(points, switches, period):
     actual = tuple((s.site, s.substep, s.offsets) for s in switches)
     base.prior.require(actual == _PHYSICAL and all(s.towers == 32 and s.degree == 1 and s.rotation == 4
                                                   for s in switches), "wrong routed Q32 H schedule")
-    base.prior.require(len(point) == SLOTS and period == PERIOD and
-                       all(type(radius) is int and radius >= 0 for radius in point),
+    base.prior.require(len(points) == len(switches) and period == PERIOD and
+                       all(len(point) == SLOTS and all(type(radius) is int and radius >= 0 for radius in point)
+                           for point in points),
                        "wrong physical radius or replica coverage")
-    offsets = tuple(offset for site in switches for offset in site.offsets)
+    routes = tuple((point, offset) for point, site in zip(points, switches, strict=True) for offset in site.offsets)
     # Route on the full CKKS orbit first. Different rotations in the sum must
     # see the same physical destination before the replica maximum is taken.
     result = [0] * period
     for slot in range(SLOTS):
-        radius = sum(point[(slot + offset) % SLOTS] for offset in offsets)
+        radius = sum(point[(slot + offset) % SLOTS] for point, offset in routes)
         result[slot % period] = max(result[slot % period], radius)
     return tuple(result)
+
+
+@cache
+def _bias_radii():
+    return tuple(_bias_radius(N, root) for root in residual._slot_roots(N))
+
+
+def _point_radii(b, a, digit, scale):
+    # B and A are already directed upper bounds in Q50. Undo centering for
+    # both; the A component alone multiplies the secret. Round once upward
+    # for each physical switch and destination, before adding routed uses.
+    bias = _bias_radii()
+    centered_and_digit = b + base.S * a + Q50 * digit
+    points = {value: ceil((centered_and_digit + Q50 * (1 + base.S) * value) / scale)
+              for value in set(bias)}
+    return tuple(points[value] for value in bias)
 
 
 @cache
 def _fixed_point_radii():
     public = parameters.public_profile()
     _digit_cap(public)
-    scale = public.scale(32)
-    return tuple(ceil(Q50 * ((1 + base.S) * (CENTERED_CAP + _bias_radius(N, root)) + KEY_CAP) / scale)
-                 for root in residual._slot_roots(N))
+    return _point_radii(CENTERED_CAP * Q50, CENTERED_CAP * Q50, KEY_CAP, public.scale(32))
 
 
 def head_radii(replay):
@@ -128,7 +143,7 @@ def head_radii(replay):
     independent of this sensitivity calculation.
     """
     point = _fixed_point_radii()
-    return tuple(_fold_radii(point, switches, PERIOD) for _, switches in _heads(replay))
+    return tuple(_fold_radii((point,) * len(switches), switches, PERIOD) for _, switches in _heads(replay))
 
 
 def _automorphism(size, index):
@@ -177,7 +192,10 @@ class TailBound:
 
 def generated_tails(replay):
     """Stream post-automorphism P-tail evidence, one synthetic component at a time."""
-    heads = _heads(replay)
+    return _generated_tails(_heads(replay))
+
+
+def _generated_tails(heads):
     basis = lift.P_BASIS
     plan = lift.transform_plan(N, len(basis))
     mapping = _automorphism(N, _AUTOMORPHISM)
@@ -190,19 +208,79 @@ def generated_tails(replay):
                 stream += 1
 
 
+@dataclass(frozen=True)
+class GeneratedRadii:
+    """Synthetic-only SSA82 Q50 bounds ordered by (prefix, head), then slot."""
+
+    per_switch: tuple[tuple[int, ...], ...]
+    worst_global: tuple[tuple[int, ...], ...]
+    tails: tuple[TailBound, ...]
+    max_b_q50: int
+    max_a_q50: int
+
+
+def _checked_tails(heads, tails):
+    stream = iter(tails)
+    checked = []
+    for head, switches in heads:
+        for switch in switches:
+            for component in ("B", "A"):
+                bound = next(stream, None)
+                label = (head.phase.prefix, head.index, switch.site, switch.substep, component)
+                base.prior.require(type(bound) is TailBound and base._same_replay_value(
+                    (bound.prefix, bound.head, bound.site, bound.substep, bound.component), label),
+                    "missing or out-of-order Q32 tail coverage")
+                base.prior.require(type(bound.lower_q50) is int and type(bound.upper_q50) is int
+                                   and 0 <= bound.lower_q50 <= bound.upper_q50,
+                                   "invalid directed Q32 tail enclosure")
+                checked.append(bound)
+    end = object()
+    base.prior.require(next(stream, end) is end, "extra or duplicate Q32 tail coverage")
+    return tuple(checked)
+
+
+def _compose_generated(heads, tails, digit, scale):
+    checked = _checked_tails(heads, tails)
+    max_b = max(item.upper_q50 for item in checked[::2])
+    max_a = max(item.upper_q50 for item in checked[1::2])
+    global_point = _point_radii(max_b, max_a, digit, scale)
+    per_switch, worst_global = [], []
+    pairs = iter(zip(checked[::2], checked[1::2], strict=True))
+    for _, switches in heads:
+        points = tuple(_point_radii(b.upper_q50, a.upper_q50, digit, scale)
+                       for b, a in (next(pairs) for _ in switches))
+        per_switch.append(_fold_radii(points, switches, PERIOD))
+        worst_global.append(_fold_radii((global_point,) * len(switches), switches, PERIOD))
+    return GeneratedRadii(tuple(per_switch), tuple(worst_global), checked, max_b, max_a)
+
+
+def generated_head_radii(replay):
+    """Run the original unselected fixture streams once; publish after all 84 bounds.
+
+    Use the per-switch result for generated composition and the worst-global
+    result as a conservative control. Neither qualifies any live residue.
+    """
+    heads = _heads(replay)
+    public = parameters.public_profile()
+    return _compose_generated(heads, _generated_tails(heads), _digit_cap(public), public.scale(32))
+
+
 def main():
     replay = base.generated_replay()
     peak = max(map(max, head_radii(replay)))
     print(f"Conditional Q32 H peak at SSA82, fixed C={CENTERED_CAP} (ceil in 1e-12): "
           f"{ceil(F(10**12 * peak, Q50))}", flush=True)
     counts = dict.fromkeys(("fit", "definite rejection", "unresolved refusal"), 0)
-    maxima = dict.fromkeys(("B", "A"), 0)
-    for bound in generated_tails(replay):
+    generated = generated_head_radii(replay)
+    for bound in generated.tails:
         counts[bound.verdict] += 1
-        maxima[bound.component] = max(maxima[bound.component], bound.upper_q50)
         if bound.verdict != "fit":
             print(bound, bound.verdict, flush=True)
-    print(f"Generated centered P tails (42 switches, both components): {counts}; max Q50 {maxima}")
+    print(f"Generated centered P tails (42 switches, both components): {counts}; "
+          f"max Q50 B={generated.max_b_q50}, A={generated.max_a_q50}")
+    for label, radii in (("per-switch", generated.per_switch), ("worst-global B/A", generated.worst_global)):
+        print(f"Generated Q32 H {label} peaks at SSA82 by head (ceil in 1e-12): "
+              f"{[ceil(F(10**12 * max(head), Q50)) for head in radii]}")
     print("Fixed-cap sensitivity and independently generated tails do not establish live backing or row bounds.")
 
 
