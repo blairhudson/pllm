@@ -81,8 +81,8 @@ def test_peak_caps_include_temporaries_and_observer():
 
     peak = next(b for b in measurement.attention_boundaries(0, 0) if sum(dict(b.owners).values()) == 412)
     events = list(measurement.generated_events(0, 0))
-    original = next(event.bytes for event in events if event.site == peak.site and event.kind == "payload")
-    _change_allocation(events, "payload", peak.site, bytes=original + 38 * measurement.MIB)
+    original = next(event.bytes for event in events if event.site == peak.site and event.kind == "operation_pair")
+    _change_allocation(events, "operation_pair", peak.site, bytes=original + 38 * measurement.MIB)
     # An inflated lasting payload is a census mismatch, not merely a cap miss.
     with pytest.raises(ValueError, match="plaintext backing retired before complete result"):
         measurement.reconstruct(0, 0, events)
@@ -533,14 +533,16 @@ def _lifetime_patterns(phase, head, q28):
         owners = dict(boundary.owners)
         kinds = dict(boundary.footprint)
         pattern = (site.action,)
+        q = kinds.get("basis_switch", 0) // measurement.LIMB_BYTES
+        digits = (q + 26) // 27
         switch = {"digits", "extended", "part_p", "basis_switch"}
         expected_kinds = set()
         if site.action == "rotate":
-            pattern += (carry, bool(boundary.rotation_carry))
+            pattern += (carry, bool(boundary.rotation_carry), digits)
             expected_kinds = switch | {"transform", "permutation"}
         elif site.action == "arithmetic":
             if "product" in kinds:
-                pattern += ("product", "alignment" in kinds)
+                pattern += ("product", "alignment" in kinds, digits, boundary.drops_result)
                 expected_kinds = switch | {"product", "product_pair"} | ({"alignment"} & kinds.keys())
             elif "encoding" in kinds:
                 pattern += ("encoding", site.ssa in drops)
@@ -570,13 +572,15 @@ def test_immediate_retirement_audit_all_operation_lifetime_patterns(mode):
         ("enter",), ("handoff",), ("return",), ("raw",),
         ("drop", False), ("after_last_use", False), ("after_last_use", True),
         ("arithmetic", "plain result"), ("arithmetic", "aligned add", True),
-        ("arithmetic", "product", False), ("arithmetic", "product", True),
         ("arithmetic", "encoding", False), ("arithmetic", "encoding", True),
-        ("rotate", False, False), ("rotate", False, True), ("rotate", True, False), ("rotate", True, True),
+        ("arithmetic", "product", True, 1, False),
     }
+    for digits in (1, 2):
+        expected |= {("arithmetic", "product", aligned, digits, True) for aligned in (False, True)}
+        expected |= {("rotate", incoming, outgoing, digits) for incoming in (False, True) for outgoing in (False, True)}
     q28 = mode.get("q28", False)
     if q28:
-        expected |= {("fork",), ("drop", True)}
+        expected |= {("fork",), ("drop", True), ("arithmetic", "product", True, 2, False)}
     for phase in range(3):
         for head in range(2):
             assert _lifetime_patterns(phase, head, q28).keys() == expected
@@ -638,6 +642,49 @@ def test_drop_tails_cannot_retire_before_the_drop_expression(mode):
     rows.insert(rows.index(scratch), rows.pop(retire))
     with pytest.raises(ValueError, match="ciphertext backing retired before drop expression"):
         measurement.reconstruct(0, 0, _renumber_events(rows), **mode)
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
+@pytest.mark.parametrize("exchange", ["same component", "cross component", "reverse tails"])
+def test_drop_preserves_ordered_retained_backing(mode, exchange):
+    baseline = list(measurement.generated_events(0, 0, **mode))
+    sites = {3: 2, 114: 1}
+    if mode.get("q28"):
+        sites[measurement.W_FORK] = None  # Clone of the two-digit SSA103 return.
+        sites[110] = None  # Plaintext operation followed by the fork-path drop.
+    for ssa, digits in sites.items():
+        rows = baseline.copy()
+        returned = next(e for e in rows if e.site.ssa == ssa and e.action in ("product_return", "operation_return"))
+        b, a = returned.pair
+        if digits:
+            assert sum(e.kind == "digits" for e in rows if e.site == returned.site) == digits
+        b_tail = b[-1]
+        other = {"same component": b[0], "cross component": a[0], "reverse tails": a[-1]}[exchange]
+        indices = {e.allocation: i for i, e in enumerate(rows) if e.action == "retire" and e.allocation in (b_tail, other)}
+        i, j = indices[b_tail], indices[other]
+        assert rows[i].site == measurement.Site(ssa, "drop")
+        assert rows[j].site.action == ("drop" if exchange == "reverse tails" else "after_last_use")
+        rows[i] = replace(rows[i], allocation=other)
+        rows[j] = replace(rows[j], allocation=b_tail)
+        with pytest.raises(ValueError, match="returned last limbs in component order"):
+            measurement.reconstruct(0, 0, rows, **mode)
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
+def test_checked_drop_cannot_retire_another_owners_backing(mode):
+    rows = list(measurement.generated_events(0, 0, **mode))
+    # On the fork path the original SSA103 and the fork have identical
+    # starting bases, but the fork drops its own tail, not its source's.
+    foreign, dropping = (103, measurement.W_FORK) if mode.get("q28") else (25, 26)
+    pairs = {e.site.ssa: e.pair for e in rows if e.action in ("product_return", "operation_return")}
+    tail = pairs[dropping][0][-1]
+    other = pairs[foreign][0][0]
+    i = next(i for i, e in enumerate(rows) if e.action == "retire" and e.allocation == tail)
+    j = next(j for j, e in enumerate(rows) if e.action == "retire" and e.allocation == other)
+    assert rows[i].site == measurement.Site(dropping, "drop") and i < j
+    rows[i], rows[j] = replace(rows[i], allocation=other), replace(rows[j], allocation=tail)
+    with pytest.raises(ValueError, match="ordered ciphertext backing retired before last use"):
+        measurement.reconstruct(0, 0, rows, **mode)
 
 
 @pytest.mark.parametrize("mode", REPLAY_MODES)

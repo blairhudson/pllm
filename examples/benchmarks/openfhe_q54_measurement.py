@@ -95,10 +95,11 @@ class Boundary:
     owners: tuple[tuple[int, int], ...]  # ciphertext identity -> logical towers
     footprint: tuple[tuple[str, int], ...] = ()
     rotation_carry: int = 0
+    drops_result: bool = False
 
 
-def _boundary(site, owners, footprint=(), *, rotation_carry=0):
-    return Boundary(site, tuple(sorted(owners.items())), tuple(footprint), rotation_carry)
+def _boundary(site, owners, footprint=(), *, rotation_carry=0, drops_result=False):
+    return Boundary(site, tuple(sorted(owners.items())), tuple(footprint), rotation_carry, drops_result)
 
 
 def _switch_footprint(q, *, rotate):
@@ -184,6 +185,8 @@ def attention_boundaries(phase, head, *, q28=False):
             raise ValueError("Q28 reciprocal window basis mismatch")
         if ssa in schedule and raw_towers != len(schedule[ssa].before_reduce.q):
             raise ValueError("delayed raw basis disagrees with attention schedule")
+        drop = (op in (1, 3) and ssa != 126) or ssa == 133
+        drop = (drop and not (q28 and ssa == 103)) or (q28 and ssa == 110)
         if op == 5:
             chain = upstream.ROTATION_CHAINS.get(rhs, (rhs,))
             for index, _ in enumerate(chain):
@@ -209,9 +212,8 @@ def attention_boundaries(phase, head, *, q28=False):
                     scratch.append(("add_left_tail", 2 * (owners[left] - raw_towers) * LIMB_BYTES))
             elif op in (3, 6):
                 scratch = (("encoding", raw_towers * LIMB_BYTES),)
-            yield _boundary(Site(ssa, "raw" if ssa == 133 else "arithmetic"), owners, scratch)
-        drop = (op in (1, 3) and ssa != 126) or ssa == 133
-        if (drop and not (q28 and ssa == 103)) or (q28 and ssa == 110):
+            yield _boundary(Site(ssa, "raw" if ssa == 133 else "arithmetic"), owners, scratch, drops_result=drop)
+        if drop:
             owners[ssa] -= 1
             yield _boundary(Site(ssa, "drop"), owners, (("drop", LIMB_BYTES),))
         for dep in deps[ssa]:
@@ -339,6 +341,9 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
     live = {}
     positions = {}
     owners = Counter()
+    # Checked results keep their returned component order even after their
+    # backing is reclassified as resident payload.
+    owner_pairs = {}
     scratch_kinds = Counter()
     previous_owners = {}
     sequence = tick = allocation = scratch = payload = 0
@@ -383,6 +388,13 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
         aligned_add = not product and bool(alignment)
         encoding = minima.get("encoding", 0)
         dropping = "drop" in minima
+        drop_pair = owner_pairs.get(boundary.site.ssa) if dropping else None
+        if dropping and drop_pair is None:
+            raise ValueError("drop requires a checked ordered ciphertext return")
+        # ModReduceInternalInPlace visits both polys in order; each
+        # DropLastElementAndScale moves that poly's final limb before scaling.
+        drop_tails = tuple(part[-1] for part in drop_pair) if dropping else ()
+        next_tail = 0
         adjusted_bytes = 4 * minima["product"] if aligned_product else 0
         clone_tail_bytes = alignment - adjusted_bytes if aligned_product else 0
         adjusted = None
@@ -390,7 +402,7 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
         switch_buffers = {"part_p", "basis_switch"}
         if rotation:
             switch_buffers.add("transform")
-        checked_return = product or aligned_add or (
+        checked_return = product or aligned_add or boundary.drops_result or (
             (return_census or split) and boundary.site.action in ("rotate", "arithmetic", "raw", "fork")
         )
         return_action = "rotation_return" if rotation else "product_return" if product else "operation_return"
@@ -423,6 +435,12 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                     raise ValueError("incomplete allocator or in-call coverage")
                 if expected != owners:
                     raise ValueError("wrong physical SSA or resident owner census")
+                if dropping:
+                    if next_tail != len(drop_tails):
+                        raise ValueError("drop must retire both returned last-limb identities")
+                    owner_pairs[boundary.site.ssa] = tuple(part[:-1] for part in drop_pair)
+                for released in previous_owners.keys() - expected.keys():
+                    owner_pairs.pop(released, None)
                 if any(scratch_kinds[k] != size for k, size in RESERVATIONS.items()):
                     raise ValueError("wrong observer or event arena reservation")
                 persistent = 0
@@ -540,6 +558,7 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                 else:
                     payload += result_bytes
                     owners[owner] += result_bytes
+                    owner_pairs[owner] = event.pair
                 size, kind, owner, delta = 0, "other", None, 0
             elif type(event.allocation) is not int or event.counts is not None or event.pair is not None:
                 raise ValueError("wrong allocation event schema")
@@ -634,7 +653,7 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                                         (kind == "rotation_result" or kind == "payload" and identity in new_results))
                     if successor != carry_bytes:
                         raise ValueError("previous rotation result retired before successor allocation")
-                retired_kind = live[event.allocation][1]
+                _, retired_kind, retired_owner = live[event.allocation]
                 if aligned_product and retired_kind == "alignment_tail" and adjusted not in live:
                     raise ValueError("clone tail retired before complete alignment census")
                 if aligned_product and retired_kind == "alignment":
@@ -649,6 +668,13 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                         raise ValueError("plaintext backing retired before complete result")
                 if dropping and retired_kind == "payload" and (not saw_footprint or scratch_kinds["drop"]):
                     raise ValueError("ciphertext backing retired before drop expression completed")
+                if retired_kind == "payload" and retired_owner in owner_pairs:
+                    if dropping and retired_owner == boundary.site.ssa:
+                        if next_tail >= len(drop_tails) or event.allocation != drop_tails[next_tail]:
+                            raise ValueError("drop must retire the returned last limbs in component order")
+                        next_tail += 1
+                    elif boundary.site.action != "after_last_use" or retired_owner in expected:
+                        raise ValueError("ordered ciphertext backing retired before last use")
                 if split_site and retired_kind in ("digits", "extended") and ext_pair is None:
                     raise ValueError("digit or extension retired before extended return")
                 if digit_bytes:
@@ -814,7 +840,7 @@ def generated_events(phase, head, *, return_census=False, split=False, q28=False
             if owner not in payload:
                 if site.action == "rotate":
                     continue
-                if is_product or aligned_add or ((return_census or split) and site.action != "enter"):
+                if is_product or aligned_add or boundary.drops_result or ((return_census or split) and site.action != "enter"):
                     kind = "product_pair" if is_product else "operation_pair"
                     operation_pair = tuple(
                         tuple(allocate(LIMB_BYTES, kind, position=(component, limb)) for limb in range(towers))
