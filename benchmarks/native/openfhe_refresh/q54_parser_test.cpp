@@ -1253,7 +1253,36 @@ void check_q54_delayed_basis(const std::string& q, const std::string& p,
             "wrong Q54 delayed value ordered basis");
 }
 
-void check_q54_delayed_public_drop(const CryptoContext<DCRTPoly>& context, const std::vector<DelayedEvent>& trace) {
+using DropInteger = __int128;
+
+// Signed integers are chosen before RNS encoding. Include residues on both
+// sides of each nearest-division boundary, and multiples of retained primes
+// so that reduction of the reference quotient exercises wrap.
+auto q54_drop_coefficients(uint64_t first_prime, uint64_t last_retained_prime) {
+    constexpr DropInteger d = q54_delayed_prime;
+    constexpr DropInteger h = d / 2;
+    return std::array<DropInteger, 16>{
+        1, h, h + 1, d - 1, d, d + 1, -h, -h - 1, -d, -d - 1,
+        first_prime * d - 1, first_prime * d + h + 1,
+        -DropInteger{last_retained_prime} * d - h, -DropInteger{last_retained_prime} * d - h - 1,
+        (first_prime + last_retained_prime) * d - h - 1, -d + h,
+    };
+}
+
+uint64_t q54_drop_word(DropInteger value, uint64_t modulus) {
+    const auto reduced = value % modulus;
+    return static_cast<uint64_t>(reduced < 0 ? reduced + modulus : reduced);
+}
+
+DropInteger q54_round_drop(DropInteger value) {
+    constexpr DropInteger d = q54_delayed_prime;
+    const auto magnitude = value < 0 ? -value : value;
+    const auto quotient = (magnitude + d / 2) / d;
+    return value < 0 ? -quotient : quotient;
+}
+
+void check_q54_delayed_public_drop(const CryptoContext<DCRTPoly>& context, const std::vector<DelayedEvent>& trace,
+                                  bool nonzero = false) {
     auto fixture = synthetic_q54_operand(context, std::string(32, 'a'), 24);
     fixture->SetNoiseScaleDeg(2);
     fixture->SetScalingFactor(trace.front().scale);
@@ -1276,10 +1305,76 @@ void check_q54_delayed_public_drop(const CryptoContext<DCRTPoly>& context, const
         }
     };
     check(trace[10]);  // Raw SSA 133.
+    const auto q24 = ciphertext_basis(context, 24);
+    const auto coefficients = q54_drop_coefficients(q24->GetParams().front()->GetModulus().ConvertToInt(),
+                                                   q24->GetParams()[22]->GetModulus().ConvertToInt());
+    const auto input = [&](std::size_t component, std::size_t k) {
+        return component == 0 ? coefficients[k] : -coefficients[coefficients.size() - 1 - k] + 2 * q54_delayed_prime;
+    };
+    // Only sixteen coefficients per component carry data, but every
+    // coefficient of the full N=131072 ring is checked after the drop.
+    constexpr uint32_t spacing = composed_ring / 16;
+    if (nonzero) {
+        require(OpenFHEParallelControls.GetNumThreads() == 1, "wrong Q54 public drop thread limit");
+        for (std::size_t component = 0; component < fixture->GetElements().size(); ++component) {
+            for (auto& limb : fixture->GetElements()[component].GetAllElements()) {
+                // The existing operand constructor allocated zero vectors.
+                // In either format they represent zero, so no inverse NTT is needed.
+                limb.OverrideFormat(Format::COEFFICIENT);
+                const auto modulus = limb.GetModulus().ConvertToInt();
+                for (uint32_t k = 0; k < coefficients.size(); ++k) {
+                    limb[(k + 1) * spacing - 1] = NativeInteger(q54_drop_word(input(component, k), modulus));
+                }
+                limb.SetFormat(Format::EVALUATION);
+            }
+        }
+    }
     context->GetScheme()->ModReduceInternalInPlace(fixture, 1);
     check(trace[11]);  // Check drift before resetting nominal metadata.
+    if (nonzero) {
+        constexpr uint32_t slice_words = 512;
+        static_assert(composed_ring % slice_words == 0);
+        for (std::size_t component = 0; component < fixture->GetElements().size(); ++component) {
+            for (const auto& limb : fixture->GetElements()[component].GetAllElements()) {
+                // Keep only one 1 MiB coefficient-basis copy at a time.
+                auto actual = limb;
+                actual.SetFormat(Format::COEFFICIENT);
+                const auto modulus = limb.GetModulus().ConvertToInt();
+                for (uint32_t offset = 0; offset < composed_ring; offset += slice_words) {
+                    for (uint32_t i = offset; i < offset + slice_words; ++i) {
+                        const auto expected = (i + 1) % spacing == 0
+                            ? q54_drop_word(q54_round_drop(input(component, (i + 1) / spacing - 1)), modulus) : 0;
+                        const auto word = actual[i].ConvertToInt();
+                        require(word < modulus && word == expected, "wrong Q54 public drop coefficient");
+                    }
+                }
+            }
+        }
+    }
     fixture->SetScalingFactor(q54_delayed_a23);
     check(trace[12]);  // Q23 rejoin.
+}
+
+void check_q54_public_centered_drop(const char* plan_path, const CryptoContext<DCRTPoly>& context) {
+#if defined(WITH_REDUCED_NOISE)
+    require(false, "the Q54 public centered drop requires the unreduced-noise build profile");
+#endif
+    static_assert(NATIVEINT == 64 && std::numeric_limits<double>::is_iec559 &&
+                  std::numeric_limits<double>::digits == 53);
+    const auto trace = [&] {
+        auto provider = open_fixture(plan_path);
+        const auto plan = read_generated_q54_plan(provider, context);
+        require(provider.eof() && !provider.bad(), "Q54 public centered drop provider did not consume exact EOF");
+        return q54_delayed_trace(plan.attention.at(0), context);
+    }();
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    check_q54_delayed_basis(q54_basis_words(params->GetElementParams()->GetParams()),
+                            q54_basis_words(params->GetParamsP()->GetParams()),
+                            q54_basis_words(params->GetParamsQlHybrid(24)->GetParams()),
+                            q54_basis_words(params->GetParamsQlHybrid(23)->GetParams()));
+    check_q54_delayed_trace(trace);
+    check_q54_delayed_public_drop(context, trace, true);
+    check_no_keys(context);
 }
 
 std::string q54_delayed_admission(const PackedPlan& attention, const CryptoContext<DCRTPoly>& context,
@@ -1639,13 +1734,15 @@ int main(int argc, char** argv) {
     const bool parser = argc == 4 && selector == "check_q54_generated_parser";
     const bool delayed = argc == 4 && selector == "check_generated_q54_delayed_value_parser";
     const bool reordered = argc == 4 && selector == "check_generated_q54_reordered_value_parser";
+    const bool drop = argc == 3 && selector == "check_generated_q54_public_centered_drop";
     const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
     const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
     const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
-    if (!parser && !delayed && !reordered && !prefix && !tail && !reply) {
+    if (!parser && !delayed && !reordered && !drop && !prefix && !tail && !reply) {
         std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_delayed_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_reordered_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
+                     "       q54-parser check_generated_q54_public_centered_drop PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_prefix_boundaries\n"
                      "       q54-parser check_generated_q54_tail_boundaries\n"
                      "       q54-parser check_generated_q54_reply_retirement\n";
@@ -1683,6 +1780,8 @@ int main(int argc, char** argv) {
                 check_q54_delayed_parser(argv[2], argv[3], context);
             } else if (reordered) {
                 check_q54_reordered_parser(argv[2], argv[3], context);
+            } else if (drop) {
+                check_q54_public_centered_drop(argv[2], context);
             } else if (prefix) {
                 check_generated_q54_prefix_boundaries(context);
             } else if (tail) {

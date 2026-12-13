@@ -1048,3 +1048,52 @@ each retained limb. The measurement and parity protocols need their
 own resource and custody review; this slice adds no instrumentation,
 shadow ciphertext or capture path. Any live integration still owes
 the existing 15-stage key retirement and finish barrier.
+
+#### Standalone nonzero public centered-drop oracle
+
+`check_generated_q54_public_centered_drop` takes only the pinned
+generated full-arm provider plan. It verifies exact EOF and releases
+the decoded plan before allocating the operand. It uses phase 0's
+checked raw/drop/rejoin trace and the ordered Q24/Q23 prefix of the
+pinned public Q/P basis. Selectors `0x08` and `0x09` keep their existing
+controls.
+
+Two public synthetic components each have 16 spaced nonzero input
+coefficients, including signed half-neighbors and wraps at retained
+moduli. The fixture encodes them in the full ring and does one actual
+OpenFHE drop. Before nominal scale reset, it inverse-transforms one
+retained limb at a time and compares all 6,029,312 canonical words in
+component, limb and coefficient order, in 512-word slices. The
+reference rounds the original signed integers before RNS encoding;
+it does not use OpenFHE's inverse-modulus factors. A mismatch even on
+the last word prevents `PASS`. There is no external coefficient stream
+or capture.
+
+The source-based incremental coefficient-buffer charge is 49 MiB
+against the 64 MiB estimate: 48 MiB for the Q24 operand, plus at most
+one serial 1 MiB modulus-switch temporary (the removed limb is moved
+out, not copied). After the drop, the 46 MiB operand and single
+1 MiB comparison copy coexist. The in-place transforms reuse the
+context's precomputed NTT tables; the sparse literals use 256 B.
+This counts buffers, not measured aggregate RSS or allocator overhead.
+The existing launch floor and runtime caps still apply.
+
+CPU checks reran the sparse transform prototype (94,208 words and 20
+refusal controls) and compared the new full-ring coefficient model
+against centered-residue reduction across all 6,029,312 words. A
+mutation of the final word refused. This does not establish linked
+OpenFHE behavior.
+
+For a separately authorized native check, use the same pinned arm64
+C++17 two-TU link above with `PLLM_OPENFHE_Q54_REPLY_TEST` on both
+sources. Supervise the following invocation using the existing
+resource policy and the sole provider fixture pin above:
+
+```sh
+/usr/bin/timeout -k 10 600 "$run/q54-parser" check_generated_q54_public_centered_drop \
+  "$run/inputs/provider.plan"
+```
+
+Require exactly `PASS check_generated_q54_public_centered_drop`, LF
+and EOF, with empty evaluation-key registries and confirmed retirement.
+This is a public arithmetic fixture with no rotations or live roles.
