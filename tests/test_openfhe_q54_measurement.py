@@ -313,3 +313,119 @@ def test_physical_cap_applies_even_when_site_packed_and_scratch_fit(monkeypatch)
     with pytest.raises(measurement.CapExceeded) as exclusive:
         _return_census(rows)
     assert site in {s for s, _, _ in exclusive.value.report.violations}
+
+
+@pytest.mark.parametrize("mode", [{}, {"return_census": True}, {"split": True}, {"split": True, "q28": True}])
+def test_product_pair_cannot_appear_only_at_final_return(mode):
+    site = measurement.Site(3, "arithmetic")
+    rows = list(measurement.generated_events(0, 0, **mode))
+    late = [e for e in rows if e.site == site and e.kind == "product_pair"]
+    rows = [e for e in rows if e not in late]
+    index = next(i for i, e in enumerate(rows) if e.site == site and e.action == "product_return")
+    rows[index:index] = late
+    renumber = {e.allocation: i for i, e in enumerate((e for e in rows if e.action == "allocate"), 1)}
+    events = (
+        replace(e, sequence=i, tick=i, allocation=renumber.get(e.allocation, e.allocation),
+                pair=None if e.pair is None else tuple(tuple(renumber[j] for j in part) for part in e.pair))
+        for i, e in enumerate(rows, 1)
+    )
+    with pytest.raises(ValueError, match="before first digits"):
+        measurement.reconstruct(0, 0, events, **mode)
+
+
+@pytest.mark.parametrize("phase", range(3))
+@pytest.mark.parametrize("head", range(2))
+@pytest.mark.parametrize("q28", [False, True])
+def test_strict_split_audits_all_physical_switches_and_budgets(phase, head, q28):
+    boundaries = tuple(measurement.attention_boundaries(phase, head, q28=q28))
+    result = measurement.reconstruct(
+        phase, head, measurement.generated_events(phase, head, split=True, q28=q28), split=True, q28=q28,
+    )
+    entry = measurement.Site(3, "arithmetic")
+    fixed = sum(measurement.RESERVATIONS.values()) + sum(measurement.EVALUATOR_MINIMUM.values())
+    assert result.scratch_site == entry
+    assert result.scratch_bytes == 381 * measurement.MIB + fixed
+    assert not result.violations
+    assert result.logical_towers == result.physical_towers == (412, 389)[head]
+    extension = dict(result.ext_returns)
+    down = dict(result.first_down_sites)
+    physical_sites = [b for b in boundaries if "digits" in dict(b.footprint)]
+    assert [b.site for b in physical_sites] == list(extension) == list(down)
+    assert sum(b.site.action == "rotate" for b in physical_sites) == 43
+    assert sum(b.site.action == "arithmetic" for b in physical_sites) == 30
+    carry = 0
+    for b in physical_sites:
+        q = dict(b.footprint)["basis_switch"] // measurement.LIMB_BYTES
+        e = q + 20
+        d = (q + 26) // 27
+        rotation = b.site.action == "rotate"
+        base = carry + (0 if rotation else 3 * q * measurement.LIMB_BYTES)
+        assert extension[b.site] == fixed + base + (d + 2) * e * measurement.LIMB_BYTES
+        expected = ((3 if rotation else 2) * e + 2 * q + 1) * measurement.LIMB_BYTES
+        assert down[b.site] == fixed + base + expected + (measurement.RING * 4 if rotation else 0)
+        carry = b.rotation_carry
+    if q28:
+        census = {b.site: dict(b.owners) for b in boundaries}
+        assert all(dict(b.footprint)["basis_switch"] == 28 * measurement.LIMB_BYTES
+                   for b in physical_sites if 103 <= b.site.ssa <= 110)
+        fork = measurement.Site(measurement.W_FORK, "fork")
+        assert census[fork][103] == census[fork][measurement.W_FORK] == 28
+        assert census[fork][110] == 27
+        assert census[measurement.Site(measurement.W_FORK, "drop")][measurement.W_FORK] == 27
+        assert 103 not in census[measurement.Site(126, "arithmetic")]
+    assert dict(next(b.footprint for b in physical_sites if b.site.ssa == 126))["basis_switch"] == 24 * measurement.LIMB_BYTES
+
+
+@pytest.mark.parametrize(("defect", "message"), [
+    ("retained digits", "c0 addition must follow digit destruction"),
+    ("mod-down with digits", "before split digit destruction"),
+    ("early digit free", "before extended return"),
+    ("wrong B/A", "missing ordered B/A extension"),
+    ("missing down return", "before its component mod-down return"),
+    ("missing checked return", "retired before successor"),
+    ("premature promotion", "unsupported storage promotion"),
+    ("wrong result identity", "unique immutable"),
+])
+def test_split_rejects_bad_lifetime_and_identity_witnesses(defect, message):
+    site = measurement.Site(3, "arithmetic") if defect == "mod-down with digits" else measurement.Site(15, "rotate", 1)
+    rows = list(measurement.generated_events(0, 0, split=True))
+    ext = next(i for i, e in enumerate(rows) if e.site == site and e.action == "key_switch_ext_return")
+    ret = next(i for i, e in enumerate(rows) if e.site == site and e.action in ("product_return", "rotation_return"))
+    if defect == "retained digits":
+        c0 = next(i for i, e in enumerate(rows) if e.site == site and e.action == "add_c0")
+        retire = rows.pop(ext + 1)
+        rows.insert(c0, retire)
+    elif defect == "mod-down with digits":
+        first_down = next(i for i, e in enumerate(rows) if e.site == site and e.kind == "part_p")
+        retire = rows.pop(ext + 1)
+        rows.insert(first_down, retire)
+    elif defect == "early digit free":
+        rows.insert(ext, rows.pop(ext + 1))
+    elif defect == "wrong B/A":
+        rows[ext] = replace(rows[ext], pair=tuple(reversed(rows[ext].pair)))
+    elif defect == "missing down return":
+        index = next(i for i, e in enumerate(rows) if e.site == site and e.action == "component_down_return")
+        rows.pop(index)
+    elif defect == "missing checked return":
+        rows.pop(ret)
+    elif defect == "premature promotion":
+        rows.insert(ret, replace(rows[ret], action="promote", allocation=rows[ret].pair[0][0],
+                                 pair=None, kind="payload", owner=site.ssa))
+    else:
+        rows[ret] = replace(rows[ret], pair=tuple(reversed(rows[ret].pair)))
+    events = (replace(e, sequence=i, tick=i) for i, e in enumerate(rows, 1))
+    with pytest.raises(ValueError, match=message):
+        measurement.reconstruct(0, 0, events, split=True)
+
+
+def test_strict_split_scratch_cap_is_inclusive_and_independent_of_towers():
+    rows = list(measurement.generated_events(0, 0, split=True))
+    peak = measurement.reconstruct(0, 0, rows, split=True)
+    entry = measurement.Site(0, "enter")
+    adjusted = measurement.SCRATCH_CAP - peak.scratch_bytes + measurement.EVALUATOR_MINIMUM["uses_vector"]
+    _change_allocation(rows, "uses_vector", entry, bytes=adjusted)
+    assert measurement.reconstruct(0, 0, rows, split=True).scratch_bytes == measurement.SCRATCH_CAP
+    _change_allocation(rows, "uses_vector", entry, bytes=adjusted + 4)
+    with pytest.raises(measurement.CapExceeded, match="ssa=3") as failure:
+        measurement.reconstruct(0, 0, rows, split=True)
+    assert failure.value.report.physical_towers < measurement.TOWER_CAP

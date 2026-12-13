@@ -148,7 +148,10 @@ def _first_down_footprint(footprint):
     return down
 
 
-def attention_boundaries(phase, head):
+W_FORK = 139  # separate cloned weight; no packed-wire SSA
+
+
+def attention_boundaries(phase, head, *, q28=False):
     """Rebuild census from one pinned attention program, without a full plan."""
     if type(phase) is not int or not 0 <= phase < len(upstream.TWO_DECODE_SHAPES):
         raise ValueError("unsupported phase")
@@ -165,6 +168,11 @@ def attention_boundaries(phase, head):
     records = upstream._audit_packed_wire(program, "Q54 measurement")
     nodes = {ssa: unpack_from("<HHH", record) for ssa, record in enumerate(records, 3)}
     deps = {ssa: (left, rhs) if op in (0, 1) else (left,) for ssa, (op, left, rhs) in nodes.items()}
+    if q28:
+        if deps[126] != (103, 2) or nodes[103][0] != 1 or nodes[110][0] != 0:
+            raise ValueError("Q28 fork no longer matches the audited wire")
+        deps[126] = (W_FORK, 2)
+        deps[W_FORK] = (103,)
     remaining = Counter(dep for edges in deps.values() for dep in edges)
     owners = dict(enumerate(ENTRY))
     owners[SIBLING] = ENTRY[0] if head == 0 else upstream.RESIDUAL_TOWERS
@@ -172,6 +180,8 @@ def attention_boundaries(phase, head):
     for ssa in order:
         op, left, rhs = nodes[ssa]
         raw_towers = min(owners[dep] for dep in deps[ssa])
+        if q28 and 103 <= ssa <= 110 and raw_towers != 28:
+            raise ValueError("Q28 reciprocal window basis mismatch")
         if ssa in schedule and raw_towers != len(schedule[ssa].before_reduce.q):
             raise ValueError("delayed raw basis disagrees with attention schedule")
         if op == 5:
@@ -199,7 +209,8 @@ def attention_boundaries(phase, head):
             elif op in (3, 6):
                 scratch = (("encoding", raw_towers * LIMB_BYTES),)
             yield _boundary(Site(ssa, "raw" if ssa == 133 else "arithmetic"), owners, scratch)
-        if (op in (1, 3) and ssa != 126) or ssa == 133:
+        drop = (op in (1, 3) and ssa != 126) or ssa == 133
+        if (drop and not (q28 and ssa == 103)) or (q28 and ssa == 110):
             owners[ssa] -= 1
             yield _boundary(Site(ssa, "drop"), owners, (("drop", LIMB_BYTES),))
         for dep in deps[ssa]:
@@ -207,6 +218,16 @@ def attention_boundaries(phase, head):
             if not remaining[dep] and dep not in (1, 2):
                 del owners[dep]
         yield _boundary(Site(ssa, "after_last_use"), owners)
+        if q28 and ssa == 110:
+            owners[W_FORK] = owners[103]
+            yield _boundary(Site(W_FORK, "fork"), owners)
+            owners[W_FORK] -= 1
+            yield _boundary(Site(W_FORK, "drop"), owners, (("drop", LIMB_BYTES),))
+            remaining[103] -= 1
+            if remaining[103]:
+                raise ValueError("unexpected remaining use of Q28 reciprocal weight")
+            del owners[103]
+            yield _boundary(Site(W_FORK, "after_last_use"), owners)
     # Outgoing census: these owners transfer to the caller; no free implied.
     yield _boundary(Site(138, "handoff"), owners)
     yield _boundary(Site(138, "return"), owners)
@@ -239,6 +260,7 @@ class Peaks:
     first_down_sites: tuple[tuple[Site, int], ...]
     violations: tuple[tuple[Site, int, int], ...]  # site, physical payload bytes, scratch bytes
     site_peaks: tuple[tuple[Site, int, int, int], ...]  # site, logical towers, physical bytes, scratch bytes
+    ext_returns: tuple[tuple[Site, int], ...]
 
 
 class CapExceeded(ValueError):
@@ -271,7 +293,17 @@ def _pair_ids(event, live, positions, towers, kind):
     return ids
 
 
-def reconstruct(phase, head, events, *, return_census=False):
+def _product_backing(live, positions, towers):
+    pair = {positions.get(i): i for i, (size, kind, owner) in live.items()
+            if (size, kind, owner) == (LIMB_BYTES, "product_pair", None)}
+    third = tuple(i for i, v in live.items() if v == (towers * LIMB_BYTES, "product", None))
+    if (pair.keys() != {(c, j) for c in range(2) for j in range(towers)} or len(third) != 1
+            or sum(kind == "product_pair" for _, kind, _ in live.values()) != 2 * towers):
+        raise ValueError("complete ordered convolution backing required before first digits")
+    return tuple(tuple(pair[c, j] for j in range(towers)) for c in range(2)), third[0]
+
+
+def reconstruct(phase, head, events, *, return_census=False, split=False, q28=False):
     """Replay one head's contiguous, lossless trace; peak after every event.
 
     Payload allocations represent native64 backing limbs (groups permitted
@@ -288,7 +320,11 @@ def reconstruct(phase, head, events, *, return_census=False):
     actual components, not a running count. Both modes charge the entire
     mutable convolution to scratch until the checked keyed return. Model
     witnesses simulate those hooks; there is no native allocation evidence.
+    Split witnesses exercise the distinct public extension → consume digits
+    → mod-down path. Q28 models a local W clone, outside packed SSA storage.
     """
+    if split and return_census or q28 and not split:
+        raise ValueError("Q28 requires strict split HYBRID; physical return census is separate")
     events = iter(events)
     end = object()
     live = {}
@@ -303,9 +339,10 @@ def reconstruct(phase, head, events, *, return_census=False):
     first_down_sites = []
     violations = {}
     site_peaks = []
+    ext_returns = []
     carry_kind = "physical_rotation" if return_census else "rotation_result"
     physical_carry = 0
-    for boundary in attention_boundaries(phase, head):
+    for boundary in attention_boundaries(phase, head, q28=q28):
         expected = {owner: towers * 2 * LIMB_BYTES for owner, towers in boundary.owners}
         births = expected.keys() - previous_owners.keys()
         carry_in = {identity: size for identity, (size, kind, _) in live.items() if kind == carry_kind}
@@ -314,7 +351,11 @@ def reconstruct(phase, head, events, *, return_census=False):
         counts = [0, 0]
         minima = dict(boundary.footprint)
         alignment = minima.pop("alignment", 0)
-        down = _first_down_footprint(minima) if "digits" in minima else {}
+        split_site = split and "digits" in minima
+        digit_bytes = minima["digits"] if split_site else 0
+        if split_site:
+            del minima["digits"]
+        down = _first_down_footprint(minima) if "basis_switch" in minima else {}
         saw_alignment = not alignment
         saw_footprint = not minima
         saw_down = not down
@@ -324,10 +365,18 @@ def reconstruct(phase, head, events, *, return_census=False):
         site_payload, site_scratch = payload, scratch
         rotation = boundary.site.action == "rotate"
         product = "product" in minima
-        checked_return = product or (return_census and boundary.site.action in ("rotate", "arithmetic", "raw"))
+        checked_return = product or (
+            (return_census or split) and boundary.site.action in ("rotate", "arithmetic", "raw", "fork")
+        )
         return_action = "rotation_return" if rotation else "product_return" if product else "operation_return"
         result_kind = "mod_down" if rotation else "product_pair" if product else "operation_pair"
         returned = None
+        convolution = None
+        ext_pair = None
+        c0_added = False
+        digit_count = 0
+        down_pair = []
+        relinearized = False
         for event in events:
             if (type(event) is not Event or type(event.sequence) is not int or event.sequence != sequence + 1
                     or type(event.tick) is not int or event.tick < tick or event.site != boundary.site):
@@ -363,6 +412,47 @@ def reconstruct(phase, head, events, *, return_census=False):
                 site_peaks.append((boundary.site, logical_towers, site_payload, site_scratch))
                 previous_owners = expected
                 break
+            if split_site and event.action == "key_switch_ext_return":
+                extended = tuple(i for i, v in live.items()
+                                 if v == (minima["extended"] // 2, "extended", None))
+                if (ext_pair is not None or len(extended) != 2 or event.pair != tuple((i,) for i in extended)
+                        or scratch_kinds["extended"] != minima["extended"] or scratch_kinds["digits"] != digit_bytes
+                        or scratch_kinds["digit_copy"] or not carry_in.keys() <= live.keys() or not saw_alignment
+                        or product and (convolution is None or scratch_kinds["alignment"])
+                        or (event.allocation, event.bytes, event.kind, event.owner, event.counts, event.position)
+                        != (0, 0, "", None, None, None)):
+                    raise ValueError("missing ordered B/A extension or live digit backing")
+                ext_pair = extended
+                ext_returns.append((boundary.site, scratch))
+                continue
+            if split_site and rotation and event.action == "add_c0":
+                if (ext_pair is None or c0_added or scratch_kinds["digits"] or not set(ext_pair) <= live.keys()
+                        or event.allocation != ext_pair[0]
+                        or (event.bytes, event.kind, event.owner, event.counts, event.pair, event.position)
+                        != (0, "", None, None, None, None)):
+                    raise ValueError("c0 addition must follow digit destruction and target B")
+                c0_added = True
+                continue
+            if split_site and event.action == "component_down_return":
+                component = len(down_pair)
+                ids = tuple(i for i, (_, kind, _) in live.items() if kind == "mod_down"
+                            and all(i not in previous for previous in down_pair))
+                if (ext_pair is None or component >= 2 or event.allocation != ext_pair[component]
+                        or event.allocation not in live or not saw_down or not ids
+                        or sum(live[i][0] for i in ids) != minima["basis_switch"]
+                        or event.pair != (ids, ()) or scratch_kinds["basis_switch"] or scratch_kinds["down_expression"]
+                        or (event.bytes, event.kind, event.owner, event.counts, event.position) != (0, "", None, None, None)):
+                    raise ValueError("missing ordered component mod-down return")
+                down_pair.append(ids)
+                continue
+            if split_site and product and event.action == "relinearize":
+                if (relinearized or convolution is None or len(down_pair) != 2 or event.pair != tuple(down_pair)
+                        or any(i not in live for part in down_pair for i in part) or scratch_kinds["extended"]
+                        or (event.allocation, event.bytes, event.kind, event.owner, event.counts, event.position)
+                        != (0, 0, "", None, None, None)):
+                    raise ValueError("relinearization requires both ordered mod-down returns")
+                relinearized = True
+                continue
             if checked_return and event.action == return_action:
                 if returned is not None:
                     raise ValueError("unexpected or early ciphertext return")
@@ -370,20 +460,29 @@ def reconstruct(phase, head, events, *, return_census=False):
                 towers = result_bytes // (2 * LIMB_BYTES)
                 owner = None if rotation and boundary.rotation_carry else boundary.site.ssa
                 ids = _pair_ids(event, live, positions, towers, result_kind)
+                if product and convolution is not None and event.pair != convolution[0]:
+                    raise ValueError("convolution backing changed before keyed return")
                 remaining = scratch - sum(scratch_kinds[k] for k in (*RESERVATIONS, *EVALUATOR_MINIMUM))
-                if (not (saw_down and saw_footprint and saw_alignment) or remaining != result_bytes
+                if (not (saw_down and saw_footprint and saw_alignment) or remaining != result_bytes + (carry_bytes if split else 0)
                         or not carry_in.keys() <= live.keys()):
                     raise ValueError("early ciphertext return or omitted predecessor overlap")
+                if split_site and (len(down_pair) != 2 or (product and not relinearized)
+                                   or (rotation and tuple(down_pair) != event.pair)):
+                    raise ValueError("checked return must preserve ordered split result backing")
                 returned = frozenset(ids)
                 scratch_kinds[result_kind] -= result_bytes
                 scratch -= result_bytes
-                payload += result_bytes
-                kind = "physical_rotation" if owner is None else "payload"
+                kind = carry_kind if owner is None else "payload"
                 for identity in ids:
                     live[identity] = (LIMB_BYTES, kind, owner)
-                if owner is None:
+                if kind == "rotation_result":
+                    scratch += result_bytes
+                    scratch_kinds[kind] += result_bytes
+                elif kind == "physical_rotation":
+                    payload += result_bytes
                     physical_carry += result_bytes
                 else:
+                    payload += result_bytes
                     owners[owner] += result_bytes
                 size, kind, owner, delta = 0, "other", None, 0
             elif type(event.allocation) is not int or event.counts is not None or event.pair is not None:
@@ -393,6 +492,20 @@ def reconstruct(phase, head, events, *, return_census=False):
                         or event.bytes <= 0 or type(event.kind) is not str):
                     raise ValueError("malformed or duplicate allocation")
                 allocation = event.allocation
+                if product and event.kind == "digits" and convolution is None:
+                    convolution = _product_backing(live, positions, minima["basis_switch"] // LIMB_BYTES)
+                if split_site:
+                    if event.kind in ("digits", "extended", "digit_copy") and ext_pair is not None:
+                        raise ValueError("digit or extension allocated after extended return")
+                    if event.kind == "digits":
+                        q = minima["basis_switch"] // LIMB_BYTES
+                        copy = min(27, q - digit_count * 27) * LIMB_BYTES
+                        if copy <= 0 or scratch_kinds["digit_copy"] != copy or event.bytes != (q + upstream.P) * LIMB_BYTES:
+                            raise ValueError("missing ordered digit precompute overlap")
+                        digit_count += 1
+                    if event.kind in ("permutation", "transform", "part_p", "basis_switch", "mod_down", "down_expression"):
+                        if ext_pair is None or scratch_kinds["digits"] or rotation and not c0_added:
+                            raise ValueError("mod-down or permutation before split digit destruction")
                 if event.position is not None:
                     if (not checked_return or event.kind != result_kind
                             or type(event.position) is not tuple or len(event.position) != 2
@@ -410,7 +523,7 @@ def reconstruct(phase, head, events, *, return_census=False):
                 if event.allocation in carry_in:
                     # Physical IDs, counted once in the current classification.
                     # In particular rotate-result → payload must not add bytes.
-                    if return_census:
+                    if checked_return:
                         successor = sum(live[identity][0] for identity in returned or () if identity in live)
                     else:
                         successor = sum(size for identity, (size, kind, _) in live.items()
@@ -418,6 +531,18 @@ def reconstruct(phase, head, events, *, return_census=False):
                                         (kind == "rotation_result" or kind == "payload" and identity in new_results))
                     if successor != carry_bytes:
                         raise ValueError("previous rotation result retired before successor allocation")
+                retired_kind = live[event.allocation][1]
+                if split_site and retired_kind in ("digits", "extended") and ext_pair is None:
+                    raise ValueError("digit or extension retired before extended return")
+                if split_site and retired_kind == "extended" and event.allocation not in ext_pair[:len(down_pair)]:
+                    raise ValueError("extension retired before its component mod-down return")
+                if convolution is not None and retired_kind == "product_pair":
+                    raise ValueError("convolution backing retired before keyed return")
+                if convolution is not None and event.allocation == convolution[1]:
+                    if (not saw_down or scratch_kinds["digits"] or scratch_kinds["extended"]
+                            or scratch_kinds["mod_down"] != 2 * minima["basis_switch"]
+                            or split_site and not relinearized):
+                        raise ValueError("convolution third component retired before switch")
                 size, kind, owner = live.pop(event.allocation)
                 positions.pop(event.allocation, None)
                 delta = -size
@@ -455,7 +580,7 @@ def reconstruct(phase, head, events, *, return_census=False):
                 physical_carry += delta
                 payload += delta
             elif owner is None and (kind in SCRATCH_KINDS or kind in RESERVATIONS or kind in EVALUATOR_MINIMUM):
-                if return_census and kind == "rotation_result":
+                if (return_census or split) and kind == "rotation_result" and delta > 0:
                     raise ValueError("rotation backing needs an actual complete return")
                 if kind in RESERVATIONS:
                     if delta < 0 or boundary.site.action != "enter":
@@ -493,13 +618,14 @@ def reconstruct(phase, head, events, *, return_census=False):
         raise ValueError("trailing allocation event")
     report = Peaks(logical_peak, tower_peak, scratch_peak, observer_peak, combined_peak, scratch_site,
                    tuple(rotation_switches), tuple(first_down_sites),
-                   tuple((site, *sizes) for site, sizes in violations.items()), tuple(site_peaks))
+                   tuple((site, *sizes) for site, sizes in violations.items()), tuple(site_peaks),
+                   tuple(ext_returns))
     if violations:
         raise CapExceeded(report)
     return report
 
 
-def generated_events(phase, head, *, return_census=False):
+def generated_events(phase, head, *, return_census=False, split=False, q28=False):
     """Source-derived retained-buffer model; no native trace or upper bound.
 
     Uses 4-byte uint32_t and assumes a 16-byte shared_ptr plus exact reserve
@@ -511,7 +637,7 @@ def generated_events(phase, head, *, return_census=False):
     payload = {}
     rotation_result = ()
     evaluator_vectors = ()
-    for boundary in attention_boundaries(phase, head):
+    for boundary in attention_boundaries(phase, head, q28=q28):
         site = boundary.site
         records = []
 
@@ -545,7 +671,7 @@ def generated_events(phase, head, *, return_census=False):
             if owner not in payload:
                 if site.action == "rotate":
                     continue
-                if is_product or (return_census and site.action != "enter"):
+                if is_product or ((return_census or split) and site.action != "enter"):
                     kind = "product_pair" if is_product else "operation_pair"
                     operation_pair = tuple(
                         tuple(allocate(LIMB_BYTES, kind, position=(component, limb)) for limb in range(towers))
@@ -577,8 +703,15 @@ def generated_events(phase, head, *, return_census=False):
                 digits.append(allocate(qp_bytes, "digits"))
                 retire(copy)
             rotate = site.action == "rotate"
-            auto_map = allocate(footprint["permutation"], "permutation") if rotate else None
+            auto_map = allocate(footprint["permutation"], "permutation") if rotate and not split else None
             extended = [allocate(qp_bytes, "extended") for _ in range(2)]
+            if split:
+                attest("key_switch_ext_return", tuple((i,) for i in extended))
+                for identity in digits:
+                    retire(identity)
+                if rotate:
+                    records.append(("add_c0", extended[0]))
+                    auto_map = allocate(footprint["permutation"], "permutation")
             outputs = []
             components = []
             for component, identity in enumerate(extended):
@@ -588,28 +721,32 @@ def generated_events(phase, head, *, return_census=False):
                 retire(part_p)
                 # ApproxModDown's Q output is filled while the switched
                 # partP (now Q) and the transformed receiver remain live.
-                if return_census and rotate:
+                checked_rotation = (return_census or split) and rotate
+                if checked_rotation:
                     body = tuple(allocate(LIMB_BYTES, "mod_down", position=(component, limb))
                                  for limb in range(q_limbs - 1))
                 else:
                     body = (allocate(q_bytes - LIMB_BYTES, "mod_down"),)
                 expression = allocate(LIMB_BYTES, "down_expression")
-                position = (component, q_limbs - 1) if return_census and rotate else None
+                position = (component, q_limbs - 1) if checked_rotation else None
                 tail = allocate(LIMB_BYTES, "mod_down", position=position)
                 retire(expression)
                 components.append((*body, tail))
                 outputs.extend((tail, *body))
                 retire(basis)
+                if split:
+                    records.append(("component_down_return", identity, 0, "", None, None, ((*body, tail), ())))
                 retire(identity)
                 if transformed is not None:
                     retire(transformed)
-            for identity in digits:
-                retire(identity)
+            if not split:
+                for identity in digits:
+                    retire(identity)
             if rotate:
                 retire(auto_map)
                 kind = "rotation_result" if boundary.rotation_carry else "payload"
                 owner = None if boundary.rotation_carry else site.ssa
-                if return_census:
+                if return_census or split:
                     attest("rotation_return", tuple(components))
                 else:
                     for identity in outputs:
@@ -621,13 +758,14 @@ def generated_events(phase, head, *, return_census=False):
                     payload[owner] = (q_limbs, tuple(c[-1] for c in components),
                                       tuple(i for c in components for i in c[:-1]))
             else:
+                if split:
+                    attest("relinearize", tuple(components))
+                retire(product)
                 for identity in outputs:
                     retire(identity)
         elif footprint:
             for kind, size in footprint.items():
                 retire(allocate(size, kind))
-        if product is not None:
-            retire(product)
         if operation_pair is not None:
             attest("product_return" if is_product else "operation_return", operation_pair)
         for owner in tuple(payload):
@@ -654,20 +792,26 @@ def generated_events(phase, head, *, return_census=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--return-census", action="store_true", help="replay diagnostic physical return census")
+    parser.add_argument("--split", action="store_true", help="replay strict split HYBRID candidate")
+    parser.add_argument("--q28", action="store_true", help="include the Q28 reciprocal fork in the split candidate")
     args = parser.parse_args()
+    if args.split and args.return_census or args.q28 and not args.split:
+        parser.error("--q28 requires --split; --return-census is a separate diagnostic")
+    mode = dict(return_census=args.return_census, split=args.split, q28=args.q28)
     reports = []
     for phase in range(len(upstream.TWO_DECODE_SHAPES)):
         for head in range(2):
             status = "conditional within modeled caps"
             try:
-                events = generated_events(phase, head, return_census=args.return_census)
-                peak = reconstruct(phase, head, events, return_census=args.return_census)
+                peak = reconstruct(phase, head, generated_events(phase, head, **mode), **mode)
             except CapExceeded as error:
                 peak, status = error.report, str(error)
             reports.append({"phase": phase, "head": head, "status": status, **asdict(peak)})
     parity_words = check_public_drop(generated_chunks(), ring=32, chunk_words=7)
     print(json.dumps({"evidence": "CPU model of pinned source lifetimes; no native measurements",
-                      "mode": "diagnostic return census" if args.return_census else "strict scratch",
+                      "mode": "diagnostic return census" if args.return_census
+                      else "strict split HYBRID" if args.split else "strict scratch",
+                      "q28": args.q28,
                       "heads": reports, "parity_words": parity_words}, indent=2))
 
 
