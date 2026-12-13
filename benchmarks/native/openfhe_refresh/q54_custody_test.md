@@ -843,6 +843,47 @@ and EOF checks remain required.
 The supervisor now reports the role and signed status of an exactly reaped
 nonzero exit. That status identifies the observed exit; a peer can fail
 because its counterpart closed a pipe. Pipe and EOF failures do not imply a
-role exit. Role stderr remains discarded. A fresh authorized build and
-generated-only run are needed to validate linked execution, numeric
-results, and retirement at the corrected source.
+role exit. Role stderr remains discarded.
+
+#### First complete encrypted fresh-tail control
+
+One local generated 4/1/1 run used frozen source `93d0a268` and the serial
+probe SHA-256 `c34eb5fd4f614f37d90b9ab68fc9971cc6b42b4b5bd3039ecab36ebc19e8c365`.
+The no-key reply-retirement selector first passed the two plan descriptor
+lengths and refusal checks. The encrypted control exited zero with empty
+stderr. Both roles exited zero, result EOF and retirement were verified,
+and scratch was empty with no probe processes remaining. Source, probe and
+both input pins matched before and after.
+
+All 24,576 terminal slots were finite and checked (8,192 per phase). Every
+active RMS row and every all-slot MLP gate passed. MLP padding exceeded
+`1e-7` in all three phases, so the accepted report is a numeric miss
+(`numeric_pass: false`).
+
+| Phase (prefix, rows) | Active RMS relative L2, row order (limit `1e-7`) | Max MLP absolute, all slots (limit `5e-5`) | RMS padding max (limit `1e-7`) | MLP padding max (limit `1e-7`) |
+| --- | --- | ---: | ---: | ---: |
+| (4, 4) | 1.85702e-8, 1.86075e-8, 1.17622e-8, 9.50183e-9 | 1.61626e-7 | 1.03078e-8 | 1.55855e-7 |
+| (5, 1) | 1.04317e-8 | 1.65625e-7 | 8.99142e-9 | 1.45344e-7 |
+| (6, 1) | 1.22985e-8 | 1.46773e-7 | 8.29158e-9 | 1.46773e-7 |
+
+Against both ideal and clear replay, the MLP padding maximum occurred in
+columns 4–31 in every phase. Inactive neighbors also exceeded the gate in
+prefixes 5 and 6 (maxima `1.11402e-7` and `1.44347e-7`). Across active rows,
+the largest RMS orthogonal relative error fell from `1.78917e-8` against
+ideal to `7.15536e-9` against clear replay; MLP orthogonal relative error
+peaked at `3.45721e-6` against ideal and `3.32740e-6` against clear replay.
+
+The full arm in `ea425dec` missed RMS on every active row (phase maxima
+`1.27226e-7`, `1.44767e-7`, `1.47965e-7`), RMS padding at prefix 4, and MLP
+padding at prefixes 4 and 5. Both arms passed the all-slot MLP gate. Fresh
+ingress removed the observed RMS misses in this draw but reproduced a
+terminal failure through MLP padding without any live upstream ciphertext
+history. One draw per arm cannot attribute the RMS difference or padding
+failure to a single mechanism.
+
+Preparation took 0.827 s and work plus assessment 95.36 s (full arm:
+0.379 s and 1,298.0 s). Pre-final 100 ms samples measured 4,257,218,560 B
+peak aggregate RSS (full arm: 5,850,202,112 B), minimum available memory
+13,693,501,440 B, normal memory pressure, and zero growth in swap used or
+Mach swapouts (92,303,285 pages at both endpoints). The accepted aggregate
+report is retained under `target/q54-fresh-tail-93d0a268.DtXQzJHP/stdout.json`.
