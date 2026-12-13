@@ -1,0 +1,739 @@
+"""One-shot CPU observer for the fixed six-row Q54 continuation."""
+
+import argparse
+from base64 import urlsafe_b64encode
+import csv
+import errno
+from fractions import Fraction
+import hashlib
+import importlib
+from importlib.machinery import PathFinder
+import json
+import math
+import os
+from pathlib import Path
+import resource
+import selectors
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+
+COMMIT = "8f4416331df7cdd4111468b5df0209a018df8197"
+TREE = "5cf129708a10b0350b2f159a14992773da640ce7"
+PYTHON = "7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d"
+VENV_CFG = "7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545"
+OBSERVER = "3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f"
+NATIVE_PATH = "python/pllm/_native.abi3.so"
+MODULES = {
+    "examples.benchmarks.openfhe_ckks_continuation":
+        "827c7c0e042a5235a2c66f8e5842116057209acb288ba8cd10cc5e4fb70eaedf",
+    "examples.benchmarks.openfhe_fixed_tail_source":
+        "86d283444a388460af8d2ae821fe7ed15b2c605aafc9ede9ad5f23d8d402b5ee",
+    "examples.benchmarks.openfhe_fixed_upstream":
+        "7fa0f3f49a9879f4d876d81ce3e406e84c75c5bf8225e506efa81bdf74c34b52",
+    "examples.benchmarks.openfhe_packed_schedule":
+        "2b1c2654017de842dd0269c9bd20afb7cd3270d302c00debb22fcb2ae62859f4",
+    "examples.benchmarks.openfhe_refresh_roles":
+        "843729fb87be1bf192635339bf1b8cdffe92d424d1186a50f37c602dd7d0a60d",
+    "examples.benchmarks.qwen_ckks_rms_norm":
+        "14a7ecc03819909eaf6cae78d710a70d22ec70f153a56919538ef07819195cf1",
+    "pllm.runtime.benchmark_resources":
+        "a3c600b1ca2e3c2cf9b538b2279b08ef051bf60393532c592bc71debfb4393d1",
+    "pllm.runtime.ckks_softmax":
+        "7beeb4e19f070c65dbf93f286983a4e9c54cdd7d6057d3ca12b9a97bb2eae246",
+    "pllm.runtime.host_swap":
+        "9126fa048ebace61bf1816eae57a9da083c9dcf7e0b1fce74eb28d4ca38804ce",
+    "pllm.runtime.planned_client":
+        "797d62d488c61ae43c2dfce83c2bda4cbe0760513a4805b2989cea25a81a3609",
+    "pllm.runtime.source_io":
+        "8c5ad76055f222ec60b0f5aca5dc716842662e82f7ac19c3a5007f1e7a663395",
+    "pllm.runtime.checkpoint_shards":
+        "34bcdfd61c16c91f72eff1a353899f48d53f686ff1e386dcd5360b85a72643af",
+}
+WHEELS = {
+    "numpy": ("numpy-2.5.3", "f5d1c3d8ced7b22903e73cb73e71500a10d78ebeb16eb4dddd59c89ff4fbe69f"),
+    "ml_dtypes": ("ml_dtypes-0.6.0", "03ab8ce9ffdd07d8ba9b8e73cbbe1c16a807d8182c37f1ca7e281e927b907813"),
+    "psutil": ("psutil-7.2.2", "82a0585abe618fd6b841c095e45a9970cb4c8ace9aab3209d3602a8a1233ed49"),
+    "msgpack": ("msgpack-1.2.2", "588ad64803d19392d650e68050456a209ae74c5597d21171f6851bf3269da184"),
+    "yaml": ("pyyaml-6.0.3", "e02340d61d75037c5c8a36ff71327cc1f414f5d336cb24bcf365b9516e5fe4eb"),
+}
+ENV = {
+    "PATH": "/usr/bin:/bin", "HF_HUB_OFFLINE": "1", "UV_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+    "OPENBLAS_NUM_THREADS": "1", "VECLIB_MAXIMUM_THREADS": "1", "OMP_NUM_THREADS": "1",
+}
+FLAGS = ("-I", "-S", "-B", "-u", "-X", "pycache_prefix=/dev/null")
+WORKER_ENTRY = (
+    "import os, runpy, sys; os.chdir('/'); deadline = float(sys.argv.pop(1)); del sys.argv[0]; "
+    "runpy.run_path(sys.argv[0])['main'](worker_deadline=deadline)"
+)
+TOKENS = (9707, 11, 1495, 0, 198, 785)
+POSITIONS = tuple(range(6))
+PHASES = ((4, 4), (5, 1), (6, 1))
+PROFILE = (54, 45, 44, (43, 24), 21, 20)
+RADIUS = Fraction("0.001")
+COEFFICIENT_REFUSALS = {
+    f"fixed-tail Q54 {name} coefficient outside profile": f"{label}-coefficient-refusal"
+    for name, label in (("O", "o"), ("RMS", "rms"), ("QKV", "qkv"),
+                        ("QKV bias", "qkv-bias"), ("attention", "attention"))
+}
+DOMAIN_REFUSALS = frozenset(("input-energy-refusal", "rms-coordinate-unresolved",
+                             "centered-range-refusal", "denominator-unresolved"))
+COMPLETE = frozenset(("deterministic-deficit", "deterministic-slack", "deficit-unresolved"))
+BINDING = "binding-verified"
+MAX_FRAME = 4096
+GIB = 1 << 30
+TRAINED_RSS_BASIS = 632_799_232
+TRAINED_STAGING = 32 << 20
+
+
+def _sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256")
+
+
+def _pin(path, expected):
+    if _sha(path).hexdigest() != expected:
+        raise ValueError("runtime digest differs")
+
+
+def _runtime(interpreter):
+    environment = dict(os.environ)
+    # Darwin and CPython can synthesize these after env -i.
+    encoding = environment.pop("__CF_USER_TEXT_ENCODING", "0:0:0")
+    locale = environment.pop("LC_CTYPE", "C.UTF-8")
+    if (sys.platform != "darwin" or sys.version_info[:3] != (3, 13, 15)
+            or not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode
+            or sys.pycache_prefix != "/dev/null" or environment != ENV or locale != "C.UTF-8"
+            or len(encoding.split(":")) != 3 or any(c not in "0123456789abcdefABCDEFx:" for c in encoding)
+            or not interpreter.is_absolute() or Path(sys.executable) != interpreter):
+        raise ValueError("isolated interpreter required")
+    base = Path(sys.base_prefix)
+    library = base / "lib/python3.13"
+    archive = base / "lib/python313.zip"
+    if (interpreter.resolve(strict=True) != base / "bin/python3.13" or archive.exists() or archive.is_symlink()
+            or tuple(Path(path).resolve() for path in sys.path) != (archive, library, library / "lib-dynload")):
+        raise ValueError("unexpected standard library search path")
+    venv = interpreter.parent.parent
+    _pin(interpreter, PYTHON)
+    _pin(venv / "pyvenv.cfg", VENV_CFG)
+    site = venv / "lib/python3.13/site-packages"
+    if site.resolve(strict=True) != site:
+        raise ValueError("installed dependency path differs")
+    return site
+
+
+def _tracked_tree(root):
+    def git(*args):
+        return subprocess.check_output(
+            ["/usr/bin/git", "-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "-c", "core.filemode=true",
+             "--no-optional-locks", "-C", root, *args],
+        )
+
+    if (not root.is_absolute() or root.resolve(strict=True) != root
+            or os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n")) != str(root)
+            or git("rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines() != [COMMIT, TREE]
+            or git("rev-parse", "--abbrev-ref", "HEAD") != b"HEAD\n"
+            or git("status", "--porcelain", "--untracked-files=no")
+            or git("ls-files", "--others", "-z") != os.fsencode(NATIVE_PATH) + b"\0"):
+        raise ValueError("expected clean detached tree and sole observer link")
+    entries = git("ls-files", "-v", "-z").split(b"\0")[:-1]
+    if any(not entry.startswith(b"H ") for entry in entries):
+        raise ValueError("frozen tree has masked tracked entries")
+    return {root / os.fsdecode(entry[2:]) for entry in entries}
+
+
+def _wheel_paths(site, name, distribution, digest):
+    # Validate the installed wheel's standard RECORD and actual importable
+    # package tree. External scripts/metadata aren't on the import path.
+    record = site / f"{distribution}.dist-info/RECORD"
+    _pin(record, digest)
+    paths = set()
+    with record.open(newline="", encoding="utf-8") as stream:
+        for relative, expected, size in csv.reader(stream):
+            path = Path(relative)
+            if path.parts[0] != name:
+                continue
+            file = site / path
+            if (file.resolve(strict=True) != file or not file.is_file()
+                    or file.stat().st_size != int(size)
+                    or "sha256=" + urlsafe_b64encode(_sha(file).digest()).decode().rstrip("=") != expected):
+                raise ValueError("installed dependency differs from RECORD")
+            paths.add(file)
+
+    def refuse(error):
+        raise error
+
+    actual = set()
+    for folder, dirs, files in os.walk(site / name, onerror=refuse):
+        if "__pycache__" in dirs:
+            dirs.remove("__pycache__")  # -X pycache_prefix makes these unreachable
+        if any((Path(folder) / directory).is_symlink() for directory in dirs):
+            raise ValueError("installed dependency directory is a symlink")
+        actual.update(Path(folder) / file for file in files)
+    if not paths or actual != paths:
+        raise ValueError("installed dependency inventory differs")
+    return paths
+
+
+class _BoundImports:
+    """Use only frozen local code and pinned installed packages, without adding site."""
+
+    def __init__(self, root, site, paths):
+        self.root, self.site, self.paths = root, site, paths
+
+    def check(self, spec):
+        if spec is None:
+            raise ImportError("missing bound import")
+        if spec.origin is None:
+            if spec.name not in ("examples", "examples.benchmarks"):
+                raise ImportError("unexpected namespace import")
+            if list(spec.submodule_search_locations) != [str(self.root.joinpath(*spec.name.split(".")))]:
+                raise ImportError("bound namespace origin differs")
+        else:
+            path = Path(spec.origin)
+            if path not in self.paths or path.resolve(strict=True) != self.paths[path]:
+                raise ImportError("bound import origin differs")
+
+    def find_spec(self, fullname, path=None, target=None):
+        top = fullname.split(".")[0]
+        if top not in (*WHEELS, "pllm", "examples"):
+            return None
+        if path is None:
+            base = self.site if top in WHEELS else self.root / "python" if top == "pllm" else self.root
+            path = [str(base)]
+        spec = PathFinder.find_spec(fullname, path, target)
+        self.check(spec)
+        return spec
+
+    def check_loaded(self):
+        for name, module in tuple(sys.modules.items()):
+            if name.split(".")[0] in (*WHEELS, "pllm", "examples") and module is not None:
+                spec = module.__spec__
+                self.check(spec)
+                if getattr(module, "__file__", None) != spec.origin:
+                    raise ImportError("loaded file differs from bound spec")
+
+
+def _no_roles(event, args):
+    if (event in {"socket.__new__", "subprocess.Popen", "os.system", "os.fork", "os.forkpty",
+                  "os.exec", "os.posix_spawn"}
+            or event.startswith("os.spawn")):
+        raise RuntimeError("worker is local CPU-only")
+
+
+def bind(root, interpreter):
+    site = _runtime(interpreter)
+    paths = {path: path for path in _tracked_tree(root)}
+    native, installed = root / NATIVE_PATH, site / "pllm/_native.abi3.so"
+    if not native.is_symlink() or native.resolve(strict=True) != installed or installed.resolve() != installed:
+        raise ValueError("native observer link differs")
+    paths[native] = installed
+    pins = {installed: OBSERVER}
+    for name, digest in MODULES.items():
+        prefix = root / "python" if name.startswith("pllm.") else root
+        path = prefix.joinpath(*name.split(".")).with_suffix(".py")
+        if path not in paths:
+            raise ValueError("local module is not tracked")
+        pins[path] = digest
+    for path, digest in pins.items():
+        _pin(path, digest)
+    for name, (distribution, digest) in WHEELS.items():
+        paths.update((path, path) for path in _wheel_paths(site, name, distribution, digest))
+    imports = _BoundImports(root, site, paths)
+    if any(name.split(".")[0] in (*WHEELS, "pllm", "examples") for name in sys.modules):
+        raise ImportError("bound packages loaded before verification")
+    sys.meta_path.insert(0, imports)
+    sys.addaudithook(_no_roles)
+    modules = {name.rsplit(".", 1)[-1]: importlib.import_module(name)
+               for name in (*WHEELS, "pllm._native", *MODULES)}
+    imports.check_loaded()
+    _runtime(interpreter)
+    for path, digest in pins.items():
+        _pin(path, digest)
+    for name, (distribution, digest) in WHEELS.items():
+        _wheel_paths(site, name, distribution, digest)
+    return modules, imports.check_loaded
+
+
+def _require(condition):
+    if not condition:
+        raise ValueError("invalid six-row observer result")
+
+
+def _count(values, count):
+    _require(type(values) in (list, tuple) and len(values) == count)
+    return values
+
+
+def _number(value):
+    _require(type(value) in (int, float) and math.isfinite(value))
+    return value
+
+
+def _interval(values):
+    low, high = map(_number, _count(values, 2))
+    _require(low <= high)
+    return low, high
+
+
+def _inside(box, low, high):
+    return low <= box[0] <= box[1] <= high
+
+
+def _completed_status(rows):
+    if any(Fraction(lo) >= RADIUS for lo, _, _ in rows):
+        return "deterministic-deficit"
+    if all(slack > 0 for _, _, slack in rows):
+        return "deterministic-slack"
+    return "deficit-unresolved"
+
+
+def _published_slack(upper, slack):
+    # Upstream rounds its exact upper bound up and remaining slack down.
+    # The predecessor bounds that exact upper from below; use it only to
+    # reject implausible private input, never to certify published slack.
+    predecessor = max(0.0, math.nextafter(upper, -math.inf))
+    _require(Fraction(slack) <= RADIUS - Fraction(predecessor))
+    cap = RADIUS - Fraction(upper)
+    if Fraction(slack) <= cap:
+        return slack
+    rounded = float(cap)
+    return math.nextafter(rounded, -math.inf) if Fraction(rounded) > cap else rounded
+
+
+def _project(report):
+    status = report["status"]
+    if status in COEFFICIENT_REFUSALS.values():
+        return {"status": status}
+    _require(status in DOMAIN_REFUSALS | COMPLETE and report["tower_path"] == PROFILE
+             and report["bootstrap"] is False and (report["special_towers"], report["scale_bits"]) == (20, 42))
+    energy = [_interval(box) for box in _count(report["scaled_energy"], 6)]
+    _require(all(lo > 0 for lo, _ in energy))
+    phases = _count(report["phases"], 3)
+    for phase, shape in zip(phases, PHASES, strict=True):
+        _require((phase["prefix"], phase["rows"]) == shape)
+    if status == "input-energy-refusal":
+        positions = report["positions"]
+        _require(type(positions) is list and bool(positions)
+                 and all(type(p) is int and p in POSITIONS for p in positions)
+                 and positions == sorted(set(positions))
+                 and all(not _inside(energy[p], 0.5, 2) or energy[p][0] == 0.5 or energy[p][1] == 2
+                         for p in positions))
+        return {"status": status}
+    _require(all(_inside(box, 0.5, 2) for box in energy))
+    if status in DOMAIN_REFUSALS:
+        _require(type(report["phase"]) is int and report["phase"] in range(3))
+        if status == "rms-coordinate-unresolved":
+            _require(not _inside(_interval(report["coordinate"]), -1, 1))
+        else:
+            _require(type(report["head"]) is int and report["head"] in range(2))
+            if status == "centered-range-refusal":
+                _require(not _inside(_interval(report["scaled_centered"]), -9, 13))
+            else:
+                bounds = report["denominator_bounds"]
+                _require(type(bounds) is list and 1 <= len(bounds) <= 3)
+                low = [_interval(box)[0] for box in bounds]
+                _require(all(x > 0 for x in low[:-1]) and low[-1] <= 0)
+        return {"status": status}
+    public_phases = []
+    for phase in phases:
+        heads = [{"centered": head["centered_scores"], "denominators": head["denominators"]}
+                 for head in _count(phase["heads"], 2)]
+        public_phases.append({"rms_coordinate": phase["rms_coordinate"], "heads": heads})
+    rows = []
+    for position, row in enumerate(_count(report["rows"], 6)):
+        _require(type(row["position"]) is int and row["position"] == position)
+        lo, hi = _interval((row["l2_lower"], row["l2_upper"]))
+        _require(lo >= 0)
+        rows.append((lo, hi, _number(row["remaining_slack"])))
+    _require(status == _completed_status(rows))
+    rows = [(lo, hi, _published_slack(hi, slack)) for lo, hi, slack in rows]
+    projected = {"status": _completed_status(rows), "scaled_energy": energy, "phases": public_phases,
+                 "l2": [row[:2] for row in rows], "slack_lower": [row[2] for row in rows]}
+    _validate_public(projected)
+    return projected
+
+
+def _validate_public(result):
+    status = result["status"]
+    if status in DOMAIN_REFUSALS or status in COEFFICIENT_REFUSALS.values():
+        _require(set(result) == {"status"})
+        return
+    _require(status in COMPLETE and set(result) == {"status", "scaled_energy", "phases", "l2", "slack_lower"})
+    _require(all(_inside(_interval(box), 0.5, 2) for box in _count(result["scaled_energy"], 6)))
+    for phase in _count(result["phases"], 3):
+        _require(set(phase) == {"rms_coordinate", "heads"}
+                 and _inside(_interval(phase["rms_coordinate"]), -1, 1))
+        for head in _count(phase["heads"], 2):
+            _require(set(head) == {"centered", "denominators"} and _inside(_interval(head["centered"]), -9, 13)
+                     and all(_interval(box)[0] > 0 for box in _count(head["denominators"], 3)))
+    rows = []
+    for box, slack in zip(_count(result["l2"], 6), _count(result["slack_lower"], 6), strict=True):
+        lo, hi = _interval(box)
+        slack = _number(slack)
+        _require(lo >= 0 and Fraction(slack) <= RADIUS - Fraction(hi))
+        rows.append((lo, hi, slack))
+    _require(status == _completed_status(rows))
+
+
+def _encode(result):
+    frame = (json.dumps(result, allow_nan=False, separators=(",", ":")) + "\n").encode("ascii")
+    _require(len(frame) <= MAX_FRAME)
+    return frame
+
+
+class _CoefficientRefusal(Exception):
+    pass
+
+
+def _candidate_call(operation, *args):
+    try:
+        return operation(*args)
+    except ValueError as error:
+        if (type(error) is ValueError and len(error.args) == 1 and type(error.args[0]) is str
+                and error.args[0] in COEFFICIENT_REFUSALS):
+            raise _CoefficientRefusal(COEFFICIENT_REFUSALS[error.args[0]]) from error
+        raise
+
+
+def _observe(resources, deadline, issue, source, candidate):
+    resources.observe(launch=True)
+    resources.remaining(deadline)
+    issued = issue()
+    binding = source.FixedTailSource(TOKENS, POSITIONS, PHASES, source.descriptor_operand_digest(issued))
+    skip = issued[0][:, :128].copy(order="C")
+    staged = (*source._bind(issued, binding), 1e-6, 1e6)
+    del issued
+    resources.check()
+    try:
+        wire = _candidate_call(candidate.serialize_candidate, staged, binding, skip)
+        resources.remaining(deadline)
+        resources.check()
+        result = _candidate_call(candidate.discriminate, staged, binding, skip, wire)
+    except _CoefficientRefusal as error:
+        result = {"status": error.args[0]}
+    resources.check()
+    resources.remaining(deadline)
+    return result
+
+
+# Admission arithmetic shared by the isolated parent and measuring worker.
+# The worker checks it against the pinned continuation quote before use.
+def _trained_peak_estimate(peak):
+    subtotal = max(TRAINED_RSS_BASIS, peak) + TRAINED_STAGING
+    estimate = subtotal + (subtotal + 3) // 4
+    if estimate > 8 * GIB:
+        raise ValueError("refresh memory estimate exceeds the 8 GiB sampled RSS cap")
+    return estimate
+
+
+def _validate_generated_peak(peak):
+    _require(type(peak) is int and 0 < peak <= 8 * GIB)
+    _trained_peak_estimate(peak)
+
+
+def _quote(continuation, peak):
+    base = continuation.trained_continuation_quote(live=False)
+    estimate = _trained_peak_estimate(peak)
+    _require(base["rss_basis_bytes"] == TRAINED_RSS_BASIS
+             and base["payload_allowance_bytes"] == TRAINED_STAGING
+             and continuation.REFRESH_RSS_CAP == 8 * GIB)
+    quote = continuation.refresh_memory_quote(max(base["rss_basis_bytes"], peak), TRAINED_STAGING)
+    _require(quote["estimated_peak_bytes"] == estimate)
+    quote["checkpoint_cache_bytes"] = base["checkpoint_cache_bytes"]
+    quote["key_spool_cache_bytes"] = base["key_spool_cache_bytes"]
+    quote["minimum_scratch_disk_bytes"] = base["minimum_scratch_disk_bytes"]
+    quote["host_reserve_bytes"] = max(base["host_reserve_bytes"], 16 * GIB)
+    quote["launch_available_bytes"] = max(
+        base["launch_available_bytes"], 24 * GIB,
+        quote["host_reserve_bytes"] + quote["estimated_peak_bytes"] + quote["checkpoint_cache_bytes"],
+    )
+    return quote
+
+
+def _generated_operands(candidate, np, seed):
+    operands, _, _ = candidate.generated_control()
+    if seed == 643:
+        bits = np.random.default_rng(643).integers(0, 2, (6, candidate.HIDDEN))
+        embeddings = np.copysign((15 + bits) / 1024, operands[0]).astype(np.float32)
+        operands = (embeddings, *operands[1:])
+    return operands
+
+
+def _run_worker(args, deadline):
+    modules, check_loaded = bind(args.root, args.interpreter)
+    if args.binding_only:
+        host = modules["host_swap"]
+        host.validate_observation(host.host_snapshot())
+        check_loaded()
+        return _encode({"status": BINDING})
+    continuation = modules["openfhe_ckks_continuation"]
+    source = modules["openfhe_fixed_tail_source"]
+    candidate = modules["openfhe_fixed_upstream"]
+    checkpoint = args.checkpoint
+    quote = _quote(continuation, args.generated_peak_bytes or 0)
+
+    def measure(resources):
+        if checkpoint is not None:
+            return _observe(resources, deadline, lambda: continuation._trained_weights(checkpoint, resources),
+                            source, candidate)
+        early = _observe(resources, deadline, lambda: _generated_operands(candidate, modules["numpy"], 642),
+                         source, candidate)
+        _require(_project(early) == {"status": "input-energy-refusal"} and early["positions"] == list(POSITIONS))
+        complete = _observe(resources, deadline, lambda: _generated_operands(candidate, modules["numpy"], 643),
+                            source, candidate)
+        _require(complete["status"] == "deterministic-slack"
+                 and math.isclose(max(row["l2_upper"] for row in complete["rows"]),
+                                  9.140600058213551e-8, rel_tol=0, abs_tol=1e-14))
+        return complete
+
+    staged = continuation.supervise_ckks_control(
+        measure, quote, stage_report=lambda result: _encode(_project(result)), deadline=deadline,
+    )
+    check_loaded()
+    if args.generated:
+        # Private second field only on the generated route. Darwin ru_maxrss
+        # is bytes; it includes in-process startup and inter-sample peaks.
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        _validate_generated_peak(peak)
+        return _encode({"report": json.loads(staged), "generated_peak_bytes": peak})
+    return staged
+
+
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("observer deadline")
+    return remaining
+
+
+def _absent_group(pid):
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def _reap(pid, deadline, check_cancelled):
+    while True:
+        check_cancelled()
+        budget = min(0.1, _remaining(deadline))
+        waited, status = os.waitpid(pid, os.WNOHANG)
+        if waited == pid:
+            return status
+        time.sleep(budget)
+
+
+class _UnresolvedRetirement(RuntimeError):
+    pass
+
+
+def _kill_group(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _retry_retirement(operation, deadline):
+    while True:
+        _remaining(deadline)
+        try:
+            return operation()
+        except ChildProcessError:
+            # A missing waitable child cannot anchor another attempt.
+            raise
+        except OSError:
+            time.sleep(min(0.1, _remaining(deadline)))
+
+
+def _retire(pid, anchored):
+    try:
+        try:
+            if anchored:
+                deadline = time.monotonic() + 5
+                # Keep the unreaped leader as group identity through all signal
+                # attempts. Never signal again after attempting to reap it.
+                try:
+                    _retry_retirement(lambda: _kill_group(pid), deadline)
+                    _retry_retirement(lambda: _reap(pid, deadline, lambda: None), deadline)
+                except TimeoutError:
+                    # Collect an already exited leader if possible without
+                    # extending the exhausted cleanup budget.
+                    os.waitpid(pid, os.WNOHANG)
+                    raise
+        finally:
+            # Probing does not signal a potentially reused group ID.
+            deadline = time.monotonic() + 5
+            while not _retry_retirement(lambda: _absent_group(pid), deadline):
+                time.sleep(min(0.1, _remaining(deadline)))
+    except OSError as error:
+        raise _UnresolvedRetirement("worker retirement unresolved") from error
+
+
+def _spawn_actions(read_fd, write_fd):
+    _require(min(read_fd, write_fd) > 2)
+    actions = [
+        (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
+        (os.POSIX_SPAWN_DUP2, write_fd, 1),
+        (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0),
+        (os.POSIX_SPAWN_CLOSE, read_fd),
+        (os.POSIX_SPAWN_CLOSE, write_fd),
+    ]
+    # The isolated single-threaded launcher has no competing FD allocations.
+    # Preserve close_fds=True for any inherited descriptors from its caller.
+    for entry in os.listdir("/dev/fd"):
+        fd = int(entry)
+        if fd <= 2 or fd in (read_fd, write_fd):
+            continue
+        try:
+            inheritable = os.get_inheritable(fd)
+        except OSError as error:
+            if error.errno != errno.EBADF:  # Directory enumeration's own FD.
+                raise
+        else:
+            if inheritable:
+                actions.append((os.POSIX_SPAWN_CLOSE, fd))
+    return actions
+
+
+def _collect(command, deadline, check_cancelled):
+    def wait_budget():
+        check_cancelled()
+        return min(0.1, _remaining(deadline))
+
+    check_cancelled()
+    read_fd, write_fd = os.pipe()
+    pid = None
+    anchored = True
+    retired = False
+    try:
+        try:
+            actions = _spawn_actions(read_fd, write_fd)
+            check_cancelled()
+            # One spawn operation sets up the session and child descriptors.
+            # Adopt its PID before closing any parent descriptor or arming I/O.
+            pid = os.posix_spawn(command[0], command, ENV, setsid=True, file_actions=actions)
+        finally:
+            os.close(write_fd)
+        data = bytearray()
+        with selectors.DefaultSelector() as selector:
+            selector.register(read_fd, selectors.EVENT_READ)
+            while True:
+                if not selector.select(wait_budget()):
+                    continue
+                chunk = os.read(read_fd, MAX_FRAME + 1 - len(data))
+                if not chunk:
+                    break
+                data.extend(chunk)
+                _require(len(data) <= MAX_FRAME)
+        try:
+            status = _reap(pid, deadline, check_cancelled)
+        except ChildProcessError:
+            # No waitable child: fail closed and do not signal an unanchored PID.
+            anchored = False
+            raise
+        anchored = False
+        _require(_absent_group(pid))
+        retired = True
+        check_cancelled()
+        _require(status == 0)
+        _require(data.endswith(b"\n") and data.count(b"\n") == 1)
+        result = json.loads(data)
+        _require(_encode(result) == data)
+        _remaining(deadline)
+        return result
+    finally:
+        try:
+            if pid is not None and not retired:
+                _retire(pid, anchored)
+        finally:
+            os.close(read_fd)
+
+
+class _PrivateParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "six-row observer invocation refused\n")
+
+
+def main(*, worker_deadline=None):
+    parser = _PrivateParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--interpreter", type=Path, required=True)
+    parser.add_argument("--generated-peak-bytes", type=int)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--binding-only", action="store_true")
+    mode.add_argument("--generated", action="store_true")
+    mode.add_argument("--checkpoint", type=Path)
+    args = parser.parse_args()
+    if args.checkpoint is not None:
+        if (not args.checkpoint.is_absolute() or args.generated_peak_bytes is None
+                or not 0 < args.generated_peak_bytes <= 8 * GIB):
+            parser.error("trained run requires an absolute snapshot and approved generated peak")
+    elif args.generated_peak_bytes is not None:
+        parser.error("peak is only an input on the trained route")
+
+    try:
+        _runtime(args.interpreter)
+        if worker_deadline is not None:
+            # Worker stdout is a private pipe in an isolated session. Only
+            # the outer invocation owns release to its caller.
+            _require(os.getsid(0) == os.getpid() and stat.S_ISFIFO(os.fstat(1).st_mode)
+                     and math.isfinite(worker_deadline))
+            _remaining(worker_deadline)
+            frame = _run_worker(args, worker_deadline)
+            _remaining(worker_deadline)
+            sys.stdout.buffer.write(frame)
+            sys.stdout.buffer.flush()
+            return
+        launch = Path(__file__).resolve(strict=True)
+        _require(not launch.is_relative_to(args.root.resolve(strict=True)))
+        # Signals record intent without unwinding spawn before PID adoption or
+        # interrupting group kill/wait during retirement.
+        cancelled = False
+
+        def cancel(signum, frame):
+            nonlocal cancelled
+            cancelled = True
+
+        def check_cancelled():
+            if cancelled:
+                raise KeyboardInterrupt
+
+        signal.signal(signal.SIGTERM, cancel)
+        signal.signal(signal.SIGINT, cancel)
+        started = time.monotonic()
+        result = _collect([args.interpreter, *FLAGS, "-c", WORKER_ENTRY, str(started + 285),
+                           launch, *sys.argv[1:]], started + 290, check_cancelled)
+        peak = None
+        if args.generated:
+            _require(set(result) == {"report", "generated_peak_bytes"})
+            peak = result["generated_peak_bytes"]
+            _validate_generated_peak(peak)
+            result = result["report"]
+            _require(result["status"] == "deterministic-slack")
+        elif args.binding_only:
+            _require(result == {"status": BINDING})
+        if not args.binding_only:
+            _validate_public(result)
+        frame = _encode(result)
+        check_cancelled()
+        _remaining(started + 300)
+        if peak is not None:
+            print(f"generated worker peak RSS bytes: {peak}", file=sys.stderr, flush=True)
+            _remaining(started + 300)
+        check_cancelled()
+        sys.stdout.buffer.write(frame)
+        sys.stdout.buffer.flush()
+    except _UnresolvedRetirement:
+        parser.exit(1, "six-row observer aborted; worker retirement unresolved; no authorized result\n")
+    except BaseException:
+        parser.exit(1, "six-row observer aborted; no authorized result\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -138,9 +138,17 @@ class Debit:
         self.spent += offered
 
 
-def scan(raw, rows, width, debit, *, fault=None, underquote_at=None):
+def span_lanes(frame, left, right):
+    for index, (bits,) in enumerate(struct.iter_unpack("<I", frame[4 * left:4 * right]), left):
+        yield index, bits
+
+
+def scan(raw, rows, width, debit, *, fault=None, underquote_at=None,
+         quote_frame=frame_invoice, replay_frame=replay_invoice, lanes=span_lanes):
     """Private generated scan. Failure returns only diagnostics, never a receipt."""
-    assert len(raw) == rows * width * 4 and prove_geometry(rows, width, Counts())
+    if len(raw) != rows * width * 4 or not prove_geometry(rows, width, Counts()):
+        debit.retired = True
+        raise Refused("scanner geometry")
     full, slab = hashlib.sha256(), hashlib.sha256()
     output, digests = bytearray(), []
     low, high = MAX_WORD, -MAX_WORD
@@ -150,8 +158,8 @@ def scan(raw, rows, width, debit, *, fault=None, underquote_at=None):
     for start in range(0, rows * width, FRAME_WORDS):
         end = min(start + FRAME_WORDS, rows * width)
         seal_slab = end * 8 % SLAB_BYTES == 0 or end == rows * width
-        quote = frame_invoice(start, end, width, seal_slab=seal_slab)
-        required = replay_invoice(start, end, width, None, True, True, seal_slab)
+        quote = quote_frame(start, end, width, seal_slab=seal_slab)
+        required = replay_frame(start, end, width, None, True, True, seal_slab)
         try:
             debit.prepay(quote - (start == underquote_at), required)
         except Refused:
@@ -161,18 +169,18 @@ def scan(raw, rows, width, debit, *, fault=None, underquote_at=None):
             failure = fault
             break
         scratch = bytearray(FRAME_BYTES)
+        frame = bytes_view[4 * start:4 * end]
         for left, stop, closes in intersections(start, end, width):
-            lanes = bytes_view[4 * left:4 * stop]
-            for local, (bits,) in enumerate(struct.iter_unpack("<I", lanes)):
+            for index, bits in lanes(frame, left - start, stop - start):
                 try:
                     word = framed_q18(struct.pack("<I", bits))
                 except ValueError:
                     # F32 × 2^18 becomes nonfinite at raw exponent 110,
                     # even when the input itself is finite.
                     exponent = (bits >> 23) & 255
-                    failure = (left + local, "nonfinite" if exponent >= 127 + 110 else "range")
+                    failure = (start + index, "nonfinite" if exponent >= 127 + 110 else "range")
                     break
-                struct.pack_into("<q", scratch, (left - start + local) * 8, word)
+                struct.pack_into("<q", scratch, index * 8, word)
                 low, high = min(low, word), max(high, word)
                 l1 += abs(word)
                 l2 += word * word
@@ -201,7 +209,7 @@ def scan(raw, rows, width, debit, *, fault=None, underquote_at=None):
     return published, len(output) // 8, full.digest(), stats, failure
 
 
-def check_prefixes():
+def check_prefixes(quote_frame=frame_invoice, replay_frame=replay_invoice):
     checked = 0
     for width in (1, 3, 17, 131, FRAME_WORDS + 1):
         for start, end in ((0, 19), (FRAME_WORDS - 11, FRAME_WORDS + 19),
@@ -210,17 +218,17 @@ def check_prefixes():
             indices = range(start, end) if end - start < FRAME_WORDS else (
                 start, start + 1, end - 2, end - 1
             )
-            success = frame_invoice(start, end, width, seal_slab=True)
-            assert replay_invoice(start, end, width, None, True, True, True) == success
+            success = quote_frame(start, end, width, seal_slab=True)
+            assert replay_frame(start, end, width, None, True, True, True) == success
             for index in indices:
                 for reason in ("nonfinite", "range"):
                     fault = (index, reason)
-                    quote = frame_invoice(start, end, width, fault)
-                    assert replay_invoice(start, end, width, fault, False, True) == quote < success
+                    quote = quote_frame(start, end, width, fault)
+                    assert replay_frame(start, end, width, fault, False, True) == quote < success
                     checked += 1
             for entered in (False, True):
-                quote = frame_invoice(start, end, width, entered=entered, publish=False)
-                assert replay_invoice(start, end, width, None, False, entered) == quote < success
+                quote = quote_frame(start, end, width, entered=entered, publish=False)
+                assert replay_frame(start, end, width, None, False, entered) == quote < success
                 checked += 1
     return checked
 
@@ -299,7 +307,7 @@ def check_generated():
         return use
 
     with ExitStack() as stack:
-        raw_file, encoded_file = backing = write_fixtures(stack, [fixture])[0]
+        raw_file, encoded_file = backing = write_fixtures(stack.enter_context, [fixture])[0]
         owner = importer(backing)
         reads = []
         pread = os.pread

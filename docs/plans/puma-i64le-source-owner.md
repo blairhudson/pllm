@@ -643,6 +643,117 @@ independent physical full-plus-slab EOF; lookup and tied readout each
 reread and borrow the verified 131,072 + 6,216 bytes. A later foreign
 write remains possible; this check grants observed-byte custody only.
 
+### Bounded raw receipt batching
+
+**Decision: fewer attempts, still no fit.** Keep the `f3094461` scanner,
+writers, ordered raw SHA, independent encoded full-plus-slab EOF, and
+per-use encoded slab authentication. Change only the tensor-local raw
+receipt traversal: choose the cheapest of 16, 32, 64 and 128 KiB before
+I/O using the existing fixture expression `64B + 4096(N+1) + 4F` (bytes,
+attempts, and full scratch window respectively). On ties keep the smaller
+window. Never cross a tensor or pad the tail. The raw facade's shared
+`MAX_CHUNK_BYTES` is 1 MiB; its retrying read loop still needs the receipt's
+exact proposal and single-attempt guard. Batching changes retry and
+cancellation granularity only in the sense that the largest single
+authorized attempt is now 128 KiB. Cancellation is checked before and
+after authorization, around each attempted window and at the terminal
+boundary. A positive short result still refuses immediately and retains
+prior work; it cannot authorize a suffix attempt. Raw and encoded scratch
+do not overlap, so the largest modeled window remains 128 KiB. Python
+fixture allocation does not prove Rust scratch, sponsor, or whole-owner
+costs under the existing 64 MiB cap.
+
+```sh
+env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  VECLIB_MAXIMUM_THREADS=1 python3 -B examples/benchmarks/puma_i64le_batched_raw.py
+env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  VECLIB_MAXIMUM_THREADS=1 python3 -B -m unittest discover -s tests \
+  -p test_puma_i64le_batched_raw.py -v
+```
+
+Generated 1081×263 input crosses odd rows and leaves 23,100 raw bytes in the
+batched tail and 46,200 encoded bytes in the final slab. The experiment
+compares actual positional read bytes to independent canonical F32/Q18
+references, checks exact read geometry and independently tallies cumulative
+debits. Both arms read 7,960,484 bytes and reproduce the same private
+ring64 reductions across lookup and readout. Raw calls fall **70 → 35**;
+encoded calls remain **54**. The common fixture traversal debit falls
+**511,633,664 → 511,555,840**. The separate refusal tests cover signed-zero,
+equal-content backing alias, foreign root/directory/request/role/epoch,
+wrong receipt order/key/shape, replay, incomplete EOF, short credit/read,
+extent and late mutation, and cancellation after authorization or terminal
+observation. They exercise generated custody and observed bytes; no
+descriptor sealing, native contraction, or production handoff is shown.
+
+Pinned 4+2 geometry selects 16 KiB for 169 tensors, 64 KiB for 48, and
+128 KiB for 73. Raw attempts fall **120,717 → 17,548**.
+The fixture raw debit saves **379,654,144** with the extra scratch included.
+Applying the same event delta to `f3094461`'s *unqualified* slot sensitivity
+removes four slots per avoided raw attempt (read, two observations, hash
+update), charges the larger raw scratch at its existing payload and typed
+shell rates, and still leaves **56,241,352,407** work unfunded. Under the
+unchanged 64-unit/byte comparison, all authentication still visits
+**16,010,369,536 physical bytes** and charges **1,024,663,650,304** for bytes
+alone: **24,663,650,304** over the entire 1T cap, or **984,155,454,231** over
+the conditional allowance after the carried scanner partial, before
+physical-pass controls and other open costs. Batching cannot affect that
+byte floor.
+
+### Same-root traversal breakdown and checked lane cursor
+
+**Decision: preserve all passes; pinned 4+2 still does not fit.**
+`puma_i64le_checked_cursor.py` traces actual `pread`, `fstat`, streamed
+and one-shot SHA inputs/finalizations, and backing and owner retirement
+inside one generated traversal. For 1081×263, independent geometry
+counts agree with the trace:
+
+| Same root, batched raw | Attempts | Read bytes | SHA input bytes | SHA finalizations | Extent observations | Backings retired | Cumulative fixture debit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raw receipt SHA | 35 | 1,137,212 | 1,137,212 | 1 | 70 | 1 | 73,060,096 |
+| Physical encoded EOF, full + slab SHA | 18 | 2,274,424 | 4,548,848 | 19 | 2 | 0 | 219,225,344 |
+| Tied lookup, fresh slab SHA | 18 | 2,274,424 | 2,274,424 | 18 | 36 | 0 | 365,390,592 |
+| Tied readout, fresh slab SHA | 18 | 2,274,424 | 2,274,424 | 18 | 36 | 1 | 511,555,840 |
+
+The debit splits into 509,470,976 byte units, 364,544 attempt units,
+16,384 per-pass control units, and 1,703,936 scratch units. Hash and
+retirement counts describe work inside the existing combined allowances;
+they are not separate tariffs or a Rust cost bound. The single owner
+retires once, before result publication. The generated tests reject empty
+or duplicate manifest keys and require `tied` first. Close failure and
+cancellation first seen during close leave the owner retired, preserve
+its spent debit, and withhold the result. A mutation after lookup still
+reads and hashes the changed slab, refuses readout, and retires.
+
+The scanner arm replaces nested lane iterators with one checked index per
+row/frame intersection. It keeps authenticated byte order, exact finite
+and range gates, Q18 words, row statistics, scanner SHA and writes. The
+modeled typed-lane source charges raw and output bounds checks separately,
+including the terminal loop test and span entry. Its 560 independent
+scalar success/refusal prefix checks cover row/frame seams; generated
+tests additionally verify malformed geometry, bad lanes, cancellation,
+writer refusal and one-unit underquote. On 1081×263 it visits 284,303
+lanes over 1,150 intersections, matches the existing scanner and exact
+Q18 reference, and cuts modeled scanner units from 524,753,312 to
+517,425,949. The scanner diagnostic and the same-root traversal debit above
+are separate measurements.
+
+Applied only to the pinned eligible plain no-gamma/no-norm lane census,
+the model saves **10,539,174,880** scanner units. The batched unqualified
+slot sensitivity still lacks **45,702,177,527** units. The pinned reader
+still visits **16,010,369,536** physical bytes and hashes **19,962,631,680**
+input bytes. At 64 units/byte, reads alone exceed the entire work cap by
+**24,663,650,304**, or exceed the conditional room after the carried
+scanner partial and cursor savings by **973,616,279,351** before other
+costs. The native facade has validation, progress, proposal and
+descriptor-resolution control beyond the Python counts. Exact native
+read/hash/retirement pricing, backing immutability and whole-owner
+sponsorship remain open under the unchanged caps.
+
+```sh
+env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  VECLIB_MAXIMUM_THREADS=1 python3 -B examples/benchmarks/puma_i64le_checked_cursor.py
+```
+
 ## Shared boundaries and validation
 
 - `crates/pllm-core/src/streamed_matrix.rs` already has generic private

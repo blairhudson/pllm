@@ -36,7 +36,7 @@ def binding(operands):
     )
 
 
-def _decimal_residuals(operands):
+def _decimal_residuals(operands, *, trace=None):
     """Dense full causal oracle; no interval, packing, or QKV helpers."""
     def vector(values):
         return [Decimal.from_float(float(x)) for x in values]
@@ -65,8 +65,9 @@ def _decimal_residuals(operands):
         embeddings = [vector(row) for row in embeddings]
         gamma = vector(gamma)
         normalized = []
-        for row in embeddings:
-            denom = (dot(row, row) / 896 + Decimal.from_float(epsilon)).sqrt()
+        energies = [dot(row, row) / 896 + Decimal.from_float(epsilon) for row in embeddings]
+        for row, energy in zip(embeddings, energies, strict=True):
+            denom = energy.sqrt()
             normalized.append([x * scale / denom for x, scale in zip(row, gamma, strict=True)])
         q, k, v = (
             [[dot(row, matrix_row) + bias for matrix_row, bias in zip(
@@ -80,12 +81,16 @@ def _decimal_residuals(operands):
         output = [vector(row) for row in output]
         residuals = []
         for pos, row in enumerate(q):
-            joined = []
+            joined, per_head_scores = [], []
             for head in range(2):
                 query = rotate(row[64 * head:64 * (head + 1)], rotations[pos])
-                exponentials = [(dot(query, key) / 8).exp() for key in keys[:pos + 1]]
+                scores = [dot(query, key) / 8 for key in keys[:pos + 1]]
+                per_head_scores.append(scores)
+                exponentials = [score.exp() for score in scores]
                 total = sum(exponentials)
                 joined.extend(dot(exponentials, features) / total for features in zip(*v[:pos + 1], strict=True))
+            if trace is not None:
+                trace.append((energies[pos] * 4096, normalized[pos], per_head_scores))
             residuals.append([x + dot(joined, weight) for x, weight in
                               zip(embeddings[pos][:128], output, strict=True)])
         return residuals
