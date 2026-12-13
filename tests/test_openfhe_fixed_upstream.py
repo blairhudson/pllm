@@ -329,8 +329,8 @@ def test_q54_private_endpoint_order_and_transport():
         assert positions == sorted(positions)
         assert "std::cout" not in endpoint and "/dev/fd/" not in endpoint
     assert client.count("context->Decrypt") == 1
-    assert "q54_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity)" in client
-    assert "q54_admission_binding(fresh_tail, diagnostics, balanced_mlp, rotation_parity)" in evaluator
+    assert "fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity, fourfold)" in client
+    assert "q54_admission_binding(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold)" in evaluator
     retire = provider.split("spool.finish(request, wire, [&] {", 1)[1].split("});", 1)[0]
     assert retire.index("keys.finish()") < retire.index("close_request()")
     rust = (native / "src/main.rs").read_text()
@@ -372,6 +372,7 @@ def q54_role_arguments(monkeypatch):
     "--generated-q54-v1", "--generated-q54-fresh-tail-v1", "--generated-q54-fresh-tail-diagnostics-v1",
     "--generated-q54-fresh-tail-balanced-mlp-v1",
     "--generated-q54-rotation-parity-v1",
+    "--generated-q54-fourfold-v1",
 ])
 def test_q54_fake_role_arguments_and_inheritance(q54_role_arguments, selector):
     options, checks = q54_role_arguments
@@ -458,7 +459,7 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     assert "_generated_q54_role_args(" not in python.split("def run_roles(", 1)[1]
 
 
-@pytest.mark.parametrize("profile", ["full", "fresh", "diagnostic", "parity"])
+@pytest.mark.parametrize("profile", ["full", "fresh", "diagnostic", "parity", "fourfold"])
 @pytest.mark.parametrize("fault, refusal", [
     ("none", None),
     ("plan", "plan pin"),
@@ -490,7 +491,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
     from pllm.runtime import benchmark_resources
 
     fresh_tail = profile in {"fresh", "diagnostic"}
-    diagnostics = profile == "diagnostic"
+    diagnostics = profile in {"diagnostic", "fourfold"}
     rotation_parity = profile == "parity"
     trailer = b"".join(pack("<diBBBB", 2.0**42 + 1, 20, 1, phase, terminal, level)
                        for phase in range(3) for terminal, level in enumerate((44, 52)))
@@ -632,6 +633,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
             "full": "--generated-q54-v1", "fresh": "--generated-q54-fresh-tail-v1",
             "diagnostic": "--generated-q54-fresh-tail-diagnostics-v1",
             "parity": "--generated-q54-rotation-parity-v1",
+            "fourfold": "--generated-q54-fourfold-v1",
         }[profile]
         assert argv == ["fake probe", f"refresh-{role}-v1", *map(str, pass_fds), "--packed-inputs", selector,
                         *(["--evaluator-threads=1"] if evaluator else [])]
@@ -704,7 +706,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
                     "fake probe", fixture, "pinned-plan", scratch, quote=quote, resources=resources,
                     deadline=resources.child_work_deadline(90), assessment_bytes=0, fresh_tail=fresh_tail,
                     rotation_parity=rotation_parity,
-                    diagnostics=diagnostics,
+                    diagnostics=diagnostics, fourfold=profile == "fourfold",
                 )
             return {"slots": slots}
 

@@ -420,6 +420,42 @@ void check_q54_rotation_parity_boundaries(const GeneratedQ54Plan& plan, const Cr
                    [&] { require_q54_parity_metadata(expected, actual); });
 }
 
+void check_q54_fourfold_boundaries(const GeneratedQ54Plan& plan, const CryptoContext<DCRTPoly>& context) {
+    const std::string epoch(32, 'a');
+    const auto admission = q54_admission_binding(false, true, false, false, true);
+    const auto full = q54_admission_binding();
+    const auto parity = q54_admission_binding(false, false, false, true);
+    require(admission.front() == '\x06' && admission.substr(1) == full.substr(1),
+            "wrong Q54 fourfold admission");
+    for (const auto& other : {full, parity}) {
+        std::istringstream stale(std::string(1, q54_fourfold_epoch.admit) + other + std::string(32, 'c'));
+        expect_refusal(context, "generated Q54 fourfold evaluator binding mismatch",
+                       [&] { q54_fourfold_epoch.read_admission(stale, admission); });
+    }
+    expect_refusal(context, "generated Q54 fourfold requires full fixture and diagnostics alone",
+                   [] { q54_admission_binding(false, true, false, true, true); });
+    const auto session = q54_fourfold_epoch.confirmation(admission, epoch);
+    const auto transcript = q54_reply_transcript(context, session, epoch, false, false, true);
+    const auto ordinary = q54_reply_transcript(context, session, epoch);
+    require(transcript.bytes() == ordinary.bytes() && transcript.root() != ordinary.root() &&
+                transcript.root() != q54_reply_transcript(context, session, epoch, false, true).root(),
+            "wrong Q54 fourfold transcript separation");
+
+    for (const auto& original : plan.residual_normalization) {
+        auto rms = original;
+        fourfold_generated_q54_rms(rms);
+        require(rms.steps.size() == 121 && rms.uses.size() == 122 &&
+                    rms.steps[2].left == 2 && rms.steps[2].rhs == 2 && rms.steps[119].left == 2 &&
+                    rms.steps.back().coefficients == original.steps.back().coefficients &&
+                    std::all_of(rms.uses.begin(), rms.uses.end() - 1, [](uint32_t uses) { return uses > 0; }),
+                "wrong Q54 fourfold RMS remapping");
+        auto bad = original;
+        bad.steps[121].left = 3;
+        expect_refusal(context, "wrong generated Q54 fourfold RMS consumers",
+                       [&] { fourfold_generated_q54_rms(bad); });
+    }
+}
+
 // Synthetic canonical RNS words exercise ownership and transport only.
 void check_generated_q54_prefix_boundaries(const CryptoContext<DCRTPoly>& context) {
     const std::string epoch(32, 'a');
@@ -1160,6 +1196,7 @@ int main(int argc, char** argv) {
                     check_q54_bound_parameters(plan, context);
                     check_q54_public_acquisition(plan, context);
                     check_q54_rotation_parity_boundaries(plan, context);
+                    check_q54_fourfold_boundaries(plan, context);
                     auto client = open_fixture(argv[3]);
                     auto verified = read_generated_q54_client_fixture(client);
                     require(client.eof() && !client.bad(), "Q54 client did not consume exact EOF");

@@ -52,6 +52,8 @@ from examples.benchmarks.openfhe_fixed_tail import (
     _fixed_tail_clear,
     _packed_coefficients,
     _packed_rows,
+    _q54_fourfold,
+    _q54_fourfold_terminals,
 )
 from examples.benchmarks.openfhe_fixed_tail_source import (
     CHECKPOINT_TOKENS,
@@ -76,6 +78,8 @@ from examples.benchmarks.openfhe_refresh_roles import (
     _Q54_DIAGNOSTIC_BYTES,
     _Q54_DIAGNOSTIC_RECORD,
     _check_generated_q54_disk,
+    _check_q54_mode,
+    _check_q54_plan_fd,
     _generated_q54_scratch,
     _run_generated_q54_roles,
     refresh_memory_quote,
@@ -424,7 +428,7 @@ def discriminate(staged, binding, skip, serialized):
     return report
 
 
-def _replay_candidate(staged, binding, serialized, candidate):
+def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False):
     wire, phases, output, embeddings, quotes = (
         candidate.wire, candidate.phases, candidate.output, candidate.embeddings, candidate.quotes,
     )
@@ -442,6 +446,8 @@ def _replay_candidate(staged, binding, serialized, candidate):
         return dict(report, status="input-energy-refusal", positions=outside), ()
     ideal = enclose_fixed_tail(staged, binding)
     output = np.frombuffer(output, dtype="<f8").reshape(2, FEATURES, WIDTH)
+    if fourfold:
+        output = _q54_fourfold(output, 2**-12, "O")
     cache, resident_prefix, deficits = None, 0, []
     residual_boxes = []
     for ordinal, ((rows, prefix), parts) in enumerate(zip(TWO_DECODE_SHAPES, phases, strict=True)):
@@ -481,7 +487,12 @@ def _replay_candidate(staged, binding, serialized, candidate):
             projected = _dot(*(v.reshape(-1, STRIDE)[:FEATURES, :rows].T for v in context),
                              weights, np.zeros(WIDTH))
             totals = _plus(totals, projected)
-        candidate = _plus(tuple(_pack(v) for v in totals), _point(np.frombuffer(residual, dtype="<f8")))
+        skip = np.frombuffer(residual, dtype="<f8")
+        if fourfold:
+            skip = _q54_fourfold(skip, 1 / 16, "skip")
+        candidate = _plus(tuple(_pack(v) for v in totals), _point(skip))
+        if fourfold:
+            candidate = tuple(np.ldexp(value, -2) for value in candidate)
         deficits.extend(_row_deficits(candidate, ideal[ordinal], prefix, rows))
         residual_boxes.append((ideal[ordinal], candidate))
         quotes[ordinal]["rms_coordinate"] = rms_coordinate
@@ -490,6 +501,15 @@ def _replay_candidate(staged, binding, serialized, candidate):
     if any(Fraction(row["l2_lower"]) >= UPSTREAM_L2 for row in deficits):
         status = "deterministic-deficit"
     return dict(report, status=status, rows=deficits), tuple(residual_boxes)
+
+
+def _generated_q54_fourfold_clear(staged, binding, candidate, fixture):
+    # The supervisor checks the external provider pin before this replay.
+    _require_generated_payload(fixture, _CLIENT_PIN, "client fixture")
+    replay, boxes = _replay_candidate(staged, binding, candidate.wire, candidate, fourfold=True)
+    if replay["sha256"] != _CLEAR_PLAN or replay["status"] != "deterministic-slack":
+        raise ValueError("generated Q54 fourfold residual enclosure differs")
+    return _q54_fourfold_terminals(candidate.tail_plan, _residual_midpoints(tuple(box for _, box in boxes)))
 
 
 def _tail_ownership_model(tail_plan, upstream_phases):
@@ -894,7 +914,7 @@ def _fresh_tail_diagnostics(slots, ideal, clear):
     return diagnostics
 
 
-def _q54_decode_comparison(trailer, terminal_errors):
+def _q54_decode_comparison(trailer, terminal_errors, *, fourfold=False):
     """Validate ordered native metadata and pair it with existing clear padding RMS."""
     if len(trailer) != _Q54_DIAGNOSTIC_BYTES:
         raise ValueError("wrong generated Q54 decode diagnostic trailer size")
@@ -920,7 +940,7 @@ def _q54_decode_comparison(trailer, terminal_errors):
             "actual_scale": scale,
             "log_error": log_error,
             "rounded_complex_slot_proxy": complex_proxy,
-            "estimated_injected_real_slot_rms": complex_proxy / np.sqrt(2),
+            "estimated_injected_real_slot_rms": np.ldexp(complex_proxy / np.sqrt(2), -2 if fourfold and terminal else 0),
             "padding_inactive_neighbors_rms": padding["padding_inactive_neighbors"]["rms"],
             "padding_columns_4_to_31_rms": padding["padding_columns_4_to_31"]["rms"],
         }
@@ -944,19 +964,19 @@ def _read_generated_q54_fixture(path, pin=_CLIENT_PIN):
 
 
 _Q54_ROTATION_PARITY_WORKSPACE = 256 << 20
+# One clear phase at a time: up to 123 rounded 32 KiB SSA values, record
+# decoding/remapping, transformed O/up tables, padding and diagnostic scratch.
+# Native transforms reuse the parsed tables and existing request slot vector.
+_Q54_FOURFOLD_CLEAR_WORKSPACE = 8 << 20
+_Q54_FOURFOLD_SLOT_WORKSPACE = (256 << 10) + 3 * _Q54_DIAGNOSTIC_BYTES + _Q54_DIAGNOSTIC_REPORT_WORKSPACE
 
 
 def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *, timeout, fresh_tail=False,
-                                diagnostics=False, balanced_mlp=False, rotation_parity=False):
+                                diagnostics=False, balanced_mlp=False, rotation_parity=False, fourfold=False):
     """Produce one accepted report; caller supplies the separately staged pinned artifacts."""
     if sys.platform != "darwin" or type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
         raise ValueError("generated Q54 benchmark requires Darwin and a positive timeout")
-    if diagnostics and not fresh_tail:
-        raise ValueError("generated Q54 diagnostics require fresh tail")
-    if balanced_mlp and not diagnostics:
-        raise ValueError("generated Q54 balanced MLP requires diagnostics")
-    if rotation_parity and fresh_tail:
-        raise ValueError("generated Q54 rotation parity requires full fixture")
+    _check_q54_mode(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold)
     started = monotonic()
     deadline = started + timeout
     # Pinned memory components of the existing sealed 4/1/1 quote. No
@@ -979,7 +999,16 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
         admitted_memory["launch_available_bytes"] = max(
             CONTINUATION_LAUNCH_FLOOR, admitted_memory["launch_available_bytes"] + KEY_SPOOL_CACHE_ALLOWANCE,
         )
-    scratch_mode = "rotation parity" if rotation_parity else "diagnostic" if diagnostics else None
+    if fourfold:
+        role_mode["fourfold"] = True
+        extra = _Q54_FOURFOLD_CLEAR_WORKSPACE + _Q54_FOURFOLD_SLOT_WORKSPACE
+        admitted_memory = refresh_memory_quote(sealed_memory["rss_basis_bytes"],
+                                               sealed_memory["payload_allowance_bytes"] + extra)
+        admitted_memory["launch_available_bytes"] = max(
+            CONTINUATION_LAUNCH_FLOOR, admitted_memory["launch_available_bytes"] + KEY_SPOOL_CACHE_ALLOWANCE,
+        )
+    scratch_mode = ("fourfold" if fourfold else
+                    "rotation parity" if rotation_parity else "diagnostic" if diagnostics else None)
     if fresh_tail:
         # Retain the whole replay/role admission envelope. Charge another
         # 256 KiB for the clear terminals and assessment scratch plus margin.
@@ -1016,6 +1045,17 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
                 quote["memory"] = admitted_memory
                 quote["allowance_bytes"]["rotation_parity_workspace"] = _Q54_ROTATION_PARITY_WORKSPACE
             clear = ()
+            if fourfold:
+                plan_fd = os.open(plan_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    _check_q54_plan_fd(plan_fd, _PROVIDER_PIN, resources, work_deadline)
+                finally:
+                    os.close(plan_fd)
+                clear = _generated_q54_fourfold_clear(staged, binding, candidate, fixture)
+                quote["memory"] = admitted_memory
+                quote["allowance_bytes"]["fourfold_clear_workspace"] = _Q54_FOURFOLD_CLEAR_WORKSPACE
+                quote["common_bytes"]["client_slot_workspace"] += _Q54_FOURFOLD_SLOT_WORKSPACE
+                check_work()
             if fresh_tail:
                 _, replay_fixture, clear = _fresh_tail_material(staged, binding, candidate, balanced_mlp=balanced_mlp)
                 if replay_fixture != fixture:
@@ -1040,6 +1080,9 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
             if quote["conservative_disk_bytes"] > scratch_floor:
                 raise ValueError("generated Q54 benchmark artifacts exceed the quoted disk floor")
             reference = _generated_q54_reference(staged, binding)
+            if fourfold:
+                for (_, rows), actual, expected in zip(MIXED_PHASES, clear, reference, strict=True):
+                    _mixed_terminal_report(actual, expected, rows)
             del staged, binding, skip
             check_work()
             _check_generated_q54_disk(scratch_fd, scratch_floor)
@@ -1054,9 +1097,16 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
             )
             slots, trailer = result if diagnostics else (result, None)
             check_work()
+            if fourfold:
+                _require_empty_q54_scratch(scratch_fd, scratch_mode)
             report = _generated_q54_report(slots, reference)
             if rotation_parity:
                 report["same_operand_rotation_parity"] = True
+            if fourfold:
+                report.update(
+                    scope="standalone encrypted generated Q54 4/1/1 fourfold carry",
+                    terminal_error_components=_fresh_tail_diagnostics(slots, reference, clear),
+                )
             if fresh_tail:
                 report.update(
                     scope="standalone encrypted generated Q54 4/1/1 fresh tail",
@@ -1068,11 +1118,11 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
                 )
             if diagnostics:
                 report["decode_noise_diagnostics"] = _q54_decode_comparison(
-                    trailer, report["terminal_error_components"],
+                    trailer, report["terminal_error_components"], fourfold=fourfold,
                 )
                 if balanced_mlp:
                     report["mlp_balance_exponents"] = {"up": 2, "folded_down": -2}
-            if scratch_mode:
+            if scratch_mode and not fourfold:
                 _require_empty_q54_scratch(scratch_fd, scratch_mode)
             _read_generated_q54_fixture(fixture_path, *fixture_pin)
             _check_generated_q54_disk(scratch_fd, scratch_floor)
@@ -1090,6 +1140,8 @@ def main():
     modes.add_argument("--generated-q54-probe", type=Path, help="run only the standalone generated 4/1/1 roles")
     modes.add_argument("--generated-q54-rotation-parity-probe", type=Path,
                        help="require bitwise same-operand parity at the pinned full-fixture rotation")
+    modes.add_argument("--generated-q54-fourfold-probe", type=Path,
+                       help="carry fourfold O and skip through the pinned full-fixture roles")
     modes.add_argument("--generated-q54-fresh-tail-probe", type=Path, help="run the matched generated fresh-tail roles")
     diagnostics = parser.add_mutually_exclusive_group()
     diagnostics.add_argument("--generated-q54-fresh-tail-diagnostics", action="store_true",
@@ -1106,16 +1158,19 @@ def main():
     if args.generated_q54_fresh_tail_balanced_mlp and args.generated_q54_fresh_tail_probe is None:
         parser.error("--generated-q54-fresh-tail-balanced-mlp requires --generated-q54-fresh-tail-probe")
     paths = (args.provider_plan, args.client_fixture, args.scratch)
-    probe = args.generated_q54_probe or args.generated_q54_fresh_tail_probe or args.generated_q54_rotation_parity_probe
+    fourfold = args.generated_q54_fourfold_probe is not None
+    probe = (args.generated_q54_probe or args.generated_q54_fresh_tail_probe or args.generated_q54_rotation_parity_probe
+             or args.generated_q54_fourfold_probe)
     if probe is not None:
         if any(path is None for path in paths):
             parser.error("the generated Q54 probe requires --provider-plan, --client-fixture and --scratch")
         report = run_generated_q54_benchmark(
             probe.resolve(), *paths, timeout=2700 if args.timeout is None else args.timeout,
             fresh_tail=args.generated_q54_fresh_tail_probe is not None,
-            diagnostics=args.generated_q54_fresh_tail_diagnostics or args.generated_q54_fresh_tail_balanced_mlp,
+            diagnostics=fourfold or args.generated_q54_fresh_tail_diagnostics or args.generated_q54_fresh_tail_balanced_mlp,
             balanced_mlp=args.generated_q54_fresh_tail_balanced_mlp,
             rotation_parity=args.generated_q54_rotation_parity_probe is not None,
+            fourfold=fourfold,
         )
         sys.stdout.write(report)
         return

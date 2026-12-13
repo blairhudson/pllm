@@ -23,6 +23,17 @@ def material():
     return plan, fixture, clear, upstream._generated_q54_reference(staged, binding)
 
 
+@pytest.fixture(scope="module")
+def fourfold_material():
+    staged, binding, skip = upstream._generated_composition_operands()
+    candidate = upstream._checked_generated_candidate(staged, binding, skip)
+    _, boxes = upstream._replay_candidate(staged, binding, candidate.wire, candidate, fourfold=True)
+    residuals = upstream._residual_midpoints(tuple(box for _, box in boxes))
+    provider, fixture = upstream._split_generated_candidate(candidate)
+    clear = upstream._generated_q54_fourfold_clear(staged, binding, candidate, fixture)
+    return provider, fixture, clear, upstream._generated_q54_reference(staged, binding), residuals
+
+
 def test_pinned_clear_material(material):
     plan, fixture, clear, ideal = material
     start = len(upstream._FRESH_TAIL_MANIFEST)
@@ -46,21 +57,27 @@ def test_pinned_clear_material(material):
 
 
 @pytest.mark.parametrize("phase", range(len(upstream.MIXED_PHASES)))
-@pytest.mark.parametrize("balanced_mlp", [False, True])
-def test_generated_tail_lane_support(material, phase, balanced_mlp):
-    plan, fixture, clear, _ = material
+@pytest.mark.parametrize("mode", ["default", "balanced", "fourfold"])
+def test_generated_tail_lane_support(request, phase, mode):
+    fourfold = mode == "fourfold"
+    material = request.getfixturevalue("fourfold_material" if fourfold else "material")
+    plan, fixture, clear, *_ = material
     _, rows = upstream.MIXED_PHASES[phase]
     staged, _, _ = upstream._generated_composition_operands()
     gamma, weights = map(np.asarray, staged[4:6])
     tail_plan = tail._continuation_tail_plan(gamma, weights)
     assert plan.endswith(tail_plan.wire())
     width, stride = tail.control.WIDTH, tail.control.STRIDE
-    source = np.frombuffer(fixture, dtype="<f8").reshape(-1, width, stride)[phase]
+    source = (material[4][phase] if fourfold else np.frombuffer(fixture, dtype="<f8").reshape(3, -1)[phase])
+    source = source.reshape(width, stride)
     rms_records, _ = tail.packed._records(tail_plan.rms[phase][0], 0, tail.CONTINUATION_RMS_RECORDS)
     silu, offset = tail.packed._records(tail_plan.suffix, 0, tail.SILU_RECORDS)
     tables = np.frombuffer(tail_plan.suffix, dtype="<f8", offset=offset).reshape(weights.shape)
-    if balanced_mlp:
+    if mode == "balanced":
         tables = tail._balanced_mlp_tables(tables)
+    if fourfold:
+        tables = tail._q54_fourfold_mlp_tables(tables)
+        source = np.ldexp(source, 2)
     active = np.arange(stride) < rows
     # Distinct signed dyadic values in every inactive column, including wrap edges.
     poison = ((np.arange(width * stride).reshape(width, stride) % 127) - 63.5) / 4096
@@ -71,9 +88,13 @@ def test_generated_tail_lane_support(material, phase, balanced_mlp):
         features = (np.arange(width) + step // stride) % width
         np.testing.assert_array_equal(rotated.reshape(width, stride), value.reshape(width, stride)[features])
 
+    affine, _, _ = tail.packed._domain(np.ldexp(source.ravel(), -2) if fourfold else source.ravel(),
+                                       rms_records, tail.REDUCTION_GAIN, active_rows=rows)
+    if fourfold:
+        rms_records = tail._q54_fourfold_rms(rms_records)
+        affine -= 2
     rms = tuple(tail.packed.replay(SimpleNamespace(records=rms_records), slots.ravel())
                 for slots in (source, poisoned))
-    affine, _, _ = tail.packed._domain(source.ravel(), rms_records, tail.REDUCTION_GAIN, active_rows=rows)
     assert rms[1][affine - 2].reshape(width, stride)[:, ~active].any()
     assert not rms[1][affine].reshape(width, stride)[:, ~active].any()
     rms_rotations = set()
@@ -115,12 +136,13 @@ def test_generated_tail_lane_support(material, phase, balanced_mlp):
         # Independent dense order on every lane, with explicit output masks at
         # the same projections as the schedule. Never sanitize the input.
         raw_gate = (gate_weights @ mlp_input) * tail.control.GATE_RANGE
-        raw_up = weights[1] @ mlp_input
+        raw_up = (weights[1] @ mlp_input) * (4 if fourfold else 1)
         assert np.array_equal(np.any(raw_gate[:, ~active], axis=0), np.any(mlp_input[:, ~active], axis=0))
         gate_ref, up_ref = (value * active for value in (raw_gate, raw_up))
         delta_ref = (weights[2] @ (gate_ref / (1 + np.exp(-gate_ref)) * up_ref)) * active
         np.testing.assert_allclose(gate.reshape(width, stride), gate_ref, rtol=0, atol=1e-10)
-        np.testing.assert_allclose(delta.reshape(width, stride), delta_ref, rtol=0, atol=5e-8)
+        np.testing.assert_allclose(delta.reshape(width, stride), delta_ref, rtol=0,
+                                   atol=2e-7 if fourfold else 5e-8)
         assert not delta.reshape(width, stride)[:, ~active].any()
 
         arithmetic = tail.packed.RoundedArithmetic(42)
@@ -128,38 +150,55 @@ def test_generated_tail_lane_support(material, phase, balanced_mlp):
         np.testing.assert_array_equal(skip_before_add[:, ~active], skip[:, ~active])
         terminal, _ = tail.packed._packed_mlp_replay(skip.ravel(), mlp_input.ravel(), silu, tables, rows)
         np.testing.assert_array_equal(terminal.reshape(width, stride)[:, ~active], skip_before_add[:, ~active])
+        if fourfold:
+            terminal = np.ldexp(terminal, -2)
+            np.testing.assert_array_equal(terminal.reshape(width, stride)[:, ~active], skip[:, ~active] / 4)
         np.testing.assert_allclose(terminal.reshape(width, stride)[:, active],
                                    clear[phase][1].reshape(width, stride)[:, active],
-                                   rtol=0, atol=2**-42 if balanced_mlp else 0)
+                                   rtol=0, atol=2**-42 if mode == "balanced" else 0)
     np.testing.assert_array_equal(*deltas)
     assert rotations == {stride, stride * tail.packed.BABIES}
 
 
-def test_balanced_mlp_clear_headroom(material):
-    plan, fixture, baseline, ideal = material
+@pytest.mark.parametrize("fourfold", [False, True])
+def test_scaled_mlp_clear_headroom(request, fourfold):
     staged, binding, skip = upstream._generated_composition_operands()
     candidate = upstream._checked_generated_candidate(staged, binding, skip)
-    balanced_plan, balanced_fixture, clear = upstream._fresh_tail_material(
-        staged, binding, candidate, balanced_mlp=True,
-    )
-    assert (balanced_plan, balanced_fixture) == (plan, fixture)
+    if fourfold:
+        _, fixture, clear, ideal, residuals = request.getfixturevalue("fourfold_material")
+        output = tail._q54_fourfold(np.frombuffer(candidate.output, dtype="<f8"), 2**-12, "O")
+        skips = np.frombuffer(fixture, dtype="<f8").reshape(3, 2, -1)[:, 1]
+        assert np.abs(output).max() == 2**-12
+        assert np.abs(tail._q54_fourfold(skips, 1 / 16, "skip")).max() == 1 / 16
+    else:
+        plan, fixture, baseline, ideal = request.getfixturevalue("material")
+        balanced_plan, balanced_fixture, clear = upstream._fresh_tail_material(
+            staged, binding, candidate, balanced_mlp=True,
+        )
+        assert (balanced_plan, balanced_fixture) == (plan, fixture)
+        np.testing.assert_array_equal(np.asarray(clear)[:, 0], np.asarray(baseline)[:, 0])
+        assert np.abs(np.asarray(clear) - np.asarray(baseline)).max() <= 2**-42
+        residuals = np.frombuffer(fixture, dtype="<f8").reshape(3, -1)
     report = upstream._generated_q54_report(np.asarray(clear).ravel(), ideal)
     assert report["numeric_pass"] and report["checked_terminal_slots"] == 24_576
-    np.testing.assert_array_equal(np.asarray(clear)[:, 0], np.asarray(baseline)[:, 0])
-    assert np.abs(np.asarray(clear) - np.asarray(baseline)).max() <= 2**-42
+    assert max(max(phase["rms_relative_l2_per_row"]) for phase in report["phases"]) < 1.701e-8
+    assert max(phase["mlp_max_abs_error_all_slots"] for phase in report["phases"]) < 3.581e-8
     silu, offset = tail.packed._records(candidate.tail_plan.suffix, 0, tail.SILU_RECORDS)
     original = np.frombuffer(candidate.tail_plan.suffix, dtype="<f8", offset=offset).reshape(3, 128, 128)
-    tables = tail._balanced_mlp_tables(original)
+    tables = tail._q54_fourfold_mlp_tables(original) if fourfold else tail._balanced_mlp_tables(original)
     np.testing.assert_array_equal(tables[0], original[0])
     np.testing.assert_array_equal(np.ldexp(tables[1], -2), original[1])
-    np.testing.assert_array_equal(np.ldexp(tables[2], 2), original[2])
+    np.testing.assert_array_equal(np.ldexp(tables[2], 0 if fourfold else 2), original[2])
+    if fourfold:
+        assert np.abs(tables[1]).max() == 1 / 8
+        assert np.abs(tables[2]).max() == 1 / 16
     # OpenFHE 1.6.1 native64 base limb bit lengths, checked by the balanced native parser.
     q3_limb_bits = (60, 43, 43)
     half_quantum = 2**-43
     phases = []
     for index, (_, rows) in enumerate(upstream.MIXED_PHASES):
         rms, mlp = clear[index]
-        source = np.frombuffer(fixture, dtype="<f8").reshape(3, -1)[index]
+        source = np.ldexp(residuals[index], 2 if fourfold else 0)
         assert not np.any(clear[index].reshape(2, 128, 32)[..., rows:])
         observed = []
         delta, _ = tail.packed._packed_mlp_delta(
@@ -184,13 +223,12 @@ def test_balanced_mlp_clear_headroom(material):
             # FLEXIBLEAUTO scale recurrence puts each prime above 2^41.
             modulus_floor = sum(bits - 1 for bits in q3_limb_bits[:towers]) + 41 * max(0, towers - 3)
             margins.append(modulus_floor - 1 - (log2(bound) + degree * 43 + 17 + 1))
-        assert np.abs(mlp).max() <= checks[-1][2]
+        assert np.abs(mlp).max() * (4 if fourfold else 1) <= checks[-1][2]
         assert min(margins) > 0
         phases.append(margins)
-    print("balanced coefficient maxima", [float(np.abs(table).max()) for table in tables])
-    print("balanced max drift", np.abs(np.asarray(clear) - np.asarray(baseline)).max())
-    print("balanced max ideal MLP", max(phase["mlp_max_abs_error_all_slots"] for phase in report["phases"]))
-    print("balanced min margin by stage", np.min(phases, axis=0))
+    print("scaled MLP coefficient maxima", [float(np.abs(table).max()) for table in tables])
+    print("scaled MLP max ideal error", max(phase["mlp_max_abs_error_all_slots"] for phase in report["phases"]))
+    print("scaled MLP min margin by stage", np.min(phases, axis=0))
 
 
 @pytest.mark.parametrize("index,value", [(1, 1.0), (2, np.nextafter(0.0, 1.0)), (2, np.nan)])
@@ -252,13 +290,15 @@ def test_finite_extreme_padding_remains_a_complete_miss(material):
         "terminal", "cleanup",
     )),
     *(("balanced-mlp", fault) for fault in ("none", "plan", "terminal", "cleanup")),
+    *(("fourfold", fault) for fault in ("none", "numeric", "plan", "fixture", "terminal", "cleanup")),
 ])
-def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, selector, fault):
+def test_generated_diagnostic_cli_publication(request, monkeypatch, tmp_path, capsys, selector, fault):
     from pllm.runtime import benchmark_resources
 
     diagnostics = bool(selector)
     balanced_mlp = selector == "balanced-mlp"
-    plan, fixture, clear, _ = material
+    fourfold = selector == "fourfold"
+    plan, fixture, clear, *_ = request.getfixturevalue("fourfold_material" if fourfold else "material")
     plan_path = tmp_path / "provider.plan"
     plan_path.write_bytes(plan if fault != "plan" else b"x" + plan[1:])
     fixture_path = tmp_path / "client.fixture"
@@ -266,19 +306,22 @@ def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, sel
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     monkeypatch.setattr(upstream.sys, "argv", [
-        "q54", "--generated-q54-fresh-tail-probe", str(tmp_path / "probe"), "--provider-plan", str(plan_path),
+        "q54", f"--generated-q54-{'fourfold' if fourfold else 'fresh-tail'}-probe",
+        str(tmp_path / "probe"), "--provider-plan", str(plan_path),
         "--client-fixture", str(fixture_path), "--scratch", str(scratch),
-        *([f"--generated-q54-fresh-tail-{selector}"] if selector else []),
+        *([f"--generated-q54-fresh-tail-{selector}"] if selector and not fourfold else []),
     ])
     monkeypatch.setattr(upstream.sys, "platform", "darwin")
     monkeypatch.setattr(roles.os, "fstatvfs", lambda fd: SimpleNamespace(f_frsize=4096, f_bavail=3 << 18))
     events = []
 
-    def measure(probe, data, path, scratch_fd, pin, floor, resources, deadline, *, fresh_tail, **mode):
-        assert fresh_tail and data == fixture and path == plan_path and resources is scope
+    def measure(probe, data, path, scratch_fd, pin, floor, resources, deadline, *, fresh_tail=False, **mode):
+        assert fresh_tail != fourfold and data == fixture and path == plan_path and resources is scope
         expected_mode = {"diagnostics": True} if diagnostics else {}
         if balanced_mlp:
             expected_mode["balanced_mlp"] = True
+        if fourfold:
+            expected_mode["fourfold"] = True
         assert mode == expected_mode
         roles._check_generated_q54_disk(scratch_fd, floor)
         with plan_path.open("rb") as stream:
@@ -322,7 +365,8 @@ def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, sel
             raise ValueError("terminal veto")
 
     def scope_for(policy):
-        assert policy.launch_available_bytes == 9_219_388_914 + (10_600 if diagnostics else 0)
+        assert policy.launch_available_bytes == (9_219_061_234 if fourfold else
+                                                 9_219_388_914 + (10_600 if diagnostics else 0))
         assert policy.aggregate_rss_bytes == 8 << 30 and policy.allowed_swap_growth_bytes == 0
         return scope
 
@@ -343,9 +387,13 @@ def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, sel
         report = json.loads(capsys.readouterr().out)
         assert report["numeric_pass"] == (fault == "none")
         assert report["checked_terminal_slots"] == 24_576
-        assert report["provider_plan_sha256"] == upstream._FRESH_TAIL_PLAN_PIN[1]
-        assert report["client_fixture_sha256"] == upstream._FRESH_TAIL_FIXTURE_PIN[1]
-        assert report["admission_estimate"]["fresh_tail_native_estimate"]["key_stage_counts"] == [6, 6, 6]
+        assert report["provider_plan_sha256"] == (upstream._PROVIDER_PIN if fourfold else upstream._FRESH_TAIL_PLAN_PIN)[1]
+        assert report["client_fixture_sha256"] == (upstream._CLIENT_PIN if fourfold else upstream._FRESH_TAIL_FIXTURE_PIN)[1]
+        if fourfold:
+            assert "same_operand_rotation_parity" not in report
+            assert report["admission_estimate"]["memory"]["estimated_peak_bytes"] == 7_904_445_740
+        else:
+            assert report["admission_estimate"]["fresh_tail_native_estimate"]["key_stage_counts"] == [6, 6, 6]
         assert len(report["terminal_error_components"]) == 3
         if balanced_mlp:
             assert report["mlp_balance_exponents"] == {"up": 2, "folded_down": -2}
@@ -364,7 +412,7 @@ def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, sel
                     assert value == {
                         "level": (44, 52)[j], "actual_scale": 2.0**42 * (1 + (1 + 2 * i + j) * 1e-5),
                         "log_error": expected_log, "rounded_complex_slot_proxy": proxy,
-                        "estimated_injected_real_slot_rms": proxy / np.sqrt(2),
+                        "estimated_injected_real_slot_rms": proxy / np.sqrt(2) / (4 if fourfold and j else 1),
                         "padding_inactive_neighbors_rms": 0,
                         "padding_columns_4_to_31_rms": pytest.approx(
                             5e-8 / np.sqrt(128 * 28) if (i, j) == (1, 1) else 0,
@@ -380,7 +428,7 @@ def test_fresh_tail_cli_publication(material, monkeypatch, tmp_path, capsys, sel
             "version": "version, order or level", "phase": "version, order or level",
             "terminal_order": "version, order or level", "level": "version, order or level",
             "nan_scale": "scale or log error", "inf_scale": "scale or log error", "log_error": "scale or log error",
-            "cleanup": "diagnostic scratch is not empty",
+            "cleanup": f"{'fourfold' if fourfold else 'diagnostic'} scratch is not empty",
         }
         with pytest.raises(ValueError, match=message[fault]):
             upstream.main()

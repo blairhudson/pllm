@@ -2,7 +2,8 @@
 
 from dataclasses import dataclass
 from fractions import Fraction
-from struct import unpack_from
+from struct import pack, unpack_from
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -167,6 +168,53 @@ def _balanced_mlp_tables(tables):
         _coefficient_limit(result, 2, "balanced MLP")
         scaled.append(result)
     return tuple(scaled)
+
+
+def _q54_fourfold(values, limit, label):
+    with np.errstate(over="ignore", invalid="ignore"):
+        scaled = np.ldexp(values, 2)
+        if np.any(np.ldexp(scaled, -2) != values):
+            raise ValueError(f"inexact generated Q54 {label} scaling")
+    _coefficient_limit(scaled, limit, label)
+    return scaled
+
+
+def _q54_fourfold_rms(records):
+    # Drop the first two doublings and bind both consumers of the original
+    # 16× numerator (the square and final multiply) to the new 4× value.
+    headers = [unpack_from("<HHH", record) for record in records]
+    if (len(records) != CONTINUATION_RMS_RECORDS
+            or headers[:5] != [(0, 0, 0), (0, 1, 1), (0, 2, 2), (0, 3, 3), (1, 4, 4)]
+            or headers[-2] != (1, 4, len(records) - 2)
+            or headers[-1] != (3, len(records) - 1, 0)):
+        raise ValueError("generated Q54 fourfold RMS schedule differs")
+    result = []
+    for record, (op, left, right) in zip(records[2:], headers[2:], strict=True):
+        if left < 2 or (op in (0, 1) and right < 2):
+            raise ValueError("unexpected early Q54 RMS consumer")
+        result.append(pack("<HHH", op, left - 2, right - 2 if op in (0, 1) else right) + record[6:])
+    return result
+
+
+def _q54_fourfold_mlp_tables(tables):
+    gate, up, down = tables
+    _coefficient_limit(down, 1 / 16, "folded down")
+    return gate, _q54_fourfold(up, 1 / 8, "up"), down
+
+
+def _q54_fourfold_terminals(plan, residuals):
+    silu, offset = packed._records(plan.suffix, 0, SILU_RECORDS)
+    tables = _q54_fourfold_mlp_tables(
+        np.frombuffer(plan.suffix, dtype="<f8", offset=offset).reshape(3, control.WIDTH, control.WIDTH),
+    )
+    terminals = []
+    for (_, rows), residual, (wire, _) in zip(packed.MIXED_PHASES, residuals, plan.rms, strict=True):
+        records, _ = packed._records(wire, 0, CONTINUATION_RMS_RECORDS)
+        carried = np.ldexp(residual, 2)
+        rms = packed.replay(SimpleNamespace(records=_q54_fourfold_rms(records)), carried)[-1]
+        mlp, _ = packed._packed_mlp_replay(carried, rms, silu, tables, rows)
+        terminals.append(np.stack((rms, np.ldexp(mlp, -2))))
+    return tuple(terminals)
 
 
 def _fixed_tail_clear(tokens, phases, gamma, weights, *, replay_residuals=None, continuation_plan=None,

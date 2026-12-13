@@ -125,6 +125,7 @@ unsafe extern "C" {
         diagnostics: bool,
         balanced_mlp: bool,
         rotation_parity: bool,
+        fourfold: bool,
     ) -> i32;
     fn pllm_openfhe_probe_generated_q54_evaluator(
         plan: i32,
@@ -135,6 +136,7 @@ unsafe extern "C" {
         diagnostics: bool,
         balanced_mlp: bool,
         rotation_parity: bool,
+        fourfold: bool,
     ) -> i32;
 }
 
@@ -573,6 +575,7 @@ enum GeneratedQ54Role {
 const Q54_FRESH_TAIL_DIAGNOSTICS: &str = "--generated-q54-fresh-tail-diagnostics-v1";
 const Q54_FRESH_TAIL_BALANCED_MLP: &str = "--generated-q54-fresh-tail-balanced-mlp-v1";
 const Q54_ROTATION_PARITY: &str = "--generated-q54-rotation-parity-v1";
+const Q54_FOURFOLD: &str = "--generated-q54-fourfold-v1";
 
 fn is_generated_q54_selector(arg: &std::ffi::OsStr) -> bool {
     arg == "--generated-q54-v1"
@@ -580,6 +583,7 @@ fn is_generated_q54_selector(arg: &std::ffi::OsStr) -> bool {
         || arg == Q54_FRESH_TAIL_DIAGNOSTICS
         || arg == Q54_FRESH_TAIL_BALANCED_MLP
         || arg == Q54_ROTATION_PARITY
+        || arg == Q54_FOURFOLD
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -637,15 +641,17 @@ fn run_generated_q54_role(args: &[std::ffi::OsString]) -> Result<(), &'static st
             .iter()
             .any(|arg| arg == "--generated-q54-fresh-tail-v1");
     let rotation_parity = args.iter().any(|arg| arg == Q54_ROTATION_PARITY);
+    let fourfold = args.iter().any(|arg| arg == Q54_FOURFOLD);
     let status = match role {
         GeneratedQ54Role::Client { send, receive } => unsafe {
             pllm_openfhe_probe_generated_q54_client(
                 send,
                 receive,
                 fresh_tail,
-                diagnostics,
+                diagnostics || fourfold,
                 balanced_mlp,
                 rotation_parity,
+                fourfold,
             )
         },
         GeneratedQ54Role::Evaluator {
@@ -660,9 +666,10 @@ fn run_generated_q54_role(args: &[std::ffi::OsString]) -> Result<(), &'static st
                 receive,
                 send,
                 fresh_tail,
-                diagnostics,
+                diagnostics || fourfold,
                 balanced_mlp,
                 rotation_parity,
+                fourfold,
             )
         },
     };
@@ -762,6 +769,13 @@ mod generated_q54_role_tests {
         assert_eq!(parse(&parity_client), parse(&client));
         assert_eq!(parse(&parity_evaluator), parse(&evaluator));
         assert!(parse(&[&parity_client[..], &[Q54_FRESH_TAIL_BALANCED_MLP]].concat()).is_err());
+        let mut fourfold_client = client;
+        fourfold_client[4] = Q54_FOURFOLD;
+        let mut fourfold_evaluator = evaluator;
+        fourfold_evaluator[6] = Q54_FOURFOLD;
+        assert_eq!(parse(&fourfold_client), parse(&client));
+        assert_eq!(parse(&fourfold_evaluator), parse(&evaluator));
+        assert!(parse(&[&fourfold_client[..], &[Q54_ROTATION_PARITY]].concat()).is_err());
     }
 }
 

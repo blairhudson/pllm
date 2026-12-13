@@ -484,3 +484,34 @@ relative L2 was `2.391551271696057e-7` against `1e-7`; maximum MLP
 absolute error was `1.4298872847481187e-6` against `5e-5`. No second draw
 was made. The one-site ciphertext equality does not certify live
 key-switch error or the actual lift and secret bounds.
+
+### Full-fixture fourfold mitigation
+
+The generated-only `--generated-q54-fourfold-probe` uses admission
+selector 6 and a separate epoch and reply transcript. It authenticates
+the original full provider and client fixtures before applying exact
+fourfold scaling to O and the independently encoded skip. The residual
+RMS omits two initial doublings and remaps both the square and final
+numerator to the same operand; pre64, epsilon and gamma stay in place.
+The sealed residual skip carries the fourfold factor into the tail.
+The MLP uses fourfold up weights and the original folded down weights.
+Only the private MLP decode and its estimated real-slot noise proxy are
+divided by four. The six-decode schedule and semantic oracle are
+unchanged. This selector cannot be combined with rotation parity.
+
+Checkpoint-free rounded replay passed the original gates on all 24,576
+terminal slots: maximum active RMS relative L2 `1.700813e-8`, maximum MLP
+absolute error `3.579909e-8`, and zero clear padding. The O, skip, up and
+folded down coefficient maxima were `2^-12`, `2^-4`, `2^-3` and
+`2^-4`, respectively. Lane poison and skip controls passed across all
+three phases. Modeled peak increased from 7,893,621,700 to 7,904,445,740
+bytes, including the clear replay, slot and diagnostic allowances. The
+9,219,061,234-byte launch floor and 8 GiB sampled RSS cap are unchanged.
+Mocked role tests covered EOF, exit and retirement failures; publication
+tests covered scratch and terminal vetoes. Diagnostics reuse the private
+six terminal decodes and publish only existing error summaries.
+
+The default bound replay reproduced the pinned clear wire and conditional
+ceilings `14091/9021`; the 30-case exact switch oracle also passed. The
+fourfold selector has no native build, encrypted numeric verdict, or
+measured resource fit yet.
