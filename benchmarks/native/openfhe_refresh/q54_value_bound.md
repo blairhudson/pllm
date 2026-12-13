@@ -426,3 +426,25 @@ scratch:
 
 Native compilation, the linked no-key controls, encrypted parity, and
 resource fit of the new arm remain unverified.
+
+### Clear bound replay after the parity change
+
+The replay's mathematical source pins cover the updated packed-plan and
+packed-block evaluators, the delegated parity rotation and its local
+checks, and the Attention key-owner guard. Selector 1 supplies no parity
+claim: the loop still visits the same SSA steps in order, uses the same
+`EvalRotate` calls and physical fanout, and keeps the same CKKS state checks,
+rescale, packing, and projection. The public parameters and full-fixture
+pins are unchanged. Selector 5 additionally checks the same operand at
+one prefill site; on success it returns the ordinary `EvalRotate` result
+and discards the alternative. The numerical transfer therefore still
+counts only rotations feeding the ordinary value path.
+
+With all eight source regions matching, the documented replay reproduced
+the pinned clear wire, the same six row margins (minimum `11681750` in
+units of `10^-12`), and the same conditional ceilings: `14955/9889` for
+both lifts and `14091/9021` for `C1` with `C0=10N`, at the `0.009/0.0085`
+cuts, respectively. The toy switch oracle passed all 30 cases; the public
+integer lift benchmark reproduced 42 fits with no rejection or unresolved
+refusal. These checks leave the live assumptions and proof obligations
+unchanged.

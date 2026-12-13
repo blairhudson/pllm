@@ -20,6 +20,7 @@ from examples.benchmarks import openfhe_fixed_tail as tail
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_post_mlp_42 as tail_control
 from examples.benchmarks import openfhe_post_mlp_gain as tail_packed
+from examples.benchmarks import openfhe_q54_error_bound as q54_bound
 from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
 from examples.benchmarks.qwen_ckks_qkv import folded_projection, projection_table
@@ -726,6 +727,18 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
         assert events.count("fail") == 1
         assert ("retire" in events) == (fault == "terminal")
     assert not live
+
+
+def test_q54_bound_source_assumptions_refuse_region_drift():
+    provider = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh/provider_probe.cpp"
+    source = provider.read_text()
+    q54_bound.check_source(source)
+    for start, _, _ in q54_bound.SOURCE_PINS:
+        split = source.index(start) + len(start)
+        changed = source[:split] + " " + source[split:]
+        with pytest.raises(ValueError) as refused:
+            q54_bound.check_source(changed)
+        assert str(refused.value) == f"audited source region changed: {start}"
 
 
 def test_q54_epoch_wire_golden(sealed):

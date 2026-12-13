@@ -19,18 +19,23 @@ ROW_NORM = F(11314, 1000)  # upper bound on sqrt(128)
 TARGET, STEP = F(9, 1000), F(1, 10**12)
 CLEAR_WIRE = "b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0"
 
-# Audited source regions at b32bf1cd, not evidence of executed operations.
+# Mathematical source assumptions reviewed through 43fa58f9. These pins do
+# not attest to a build or execution.
 SOURCE_PINS = (
     ("constexpr uint32_t refresh_slots", ";", "84a95982d5bffc530339df149f08f4cc8ac8729af6475e5fe4251c5450b7ddc0"),
     ("struct PackedBlock {", "\n};", "ddb6c7725b4fd45677b5ef783f29de8e35a69cae5c9937235547e970d1c01f29"),
     ("Ciphertext<DCRTPoly> evaluate_packed_plan(", "\n}",
-     "01fd53722e27f4edbda6e27552c23dbe5b3a95824467d1bd980ebc9703046718"),
+     "d46706241ff0e08a2903991fb591630b98af2f01af2ed94dcb10545219fa41ad"),
+    ("constexpr uint32_t q54_parity_step", "\nstruct PackedReadLimits",
+     "22d1fa075e1790038647d4b97c6ba34fdc5a3ee47fd0e7cd81fa44695e698c6d"),
+    ("void require_prefill_attention_rotation(", "\n    }",
+     "a34c956b84f2b2e44fa7dbdb3e756040b9520c309de2b37c258a6b248bb1514d"),
     ("void accumulate_dense_projection(", "\n}",
      "07dbdc88052929af175a2ae3400453f07a924c98a7d2f272a9a50bfa6bbe6736"),
     ("Ciphertext<DCRTPoly> repack_attention_operand(", "\n}",
      "276e87df57d6abdcbcfbb379b275a46e4439163a8532bb6935816a929285e657"),
     ("void evaluate_packed_block(", "\n}",
-     "647199530f1eef4a110d1065a7ddb9831cfffead1a2b1b8b55b9024f4c60d15c"),
+     "cc9561448ec957190bcabe1d1fefb88e9e4beca8b9110450bb6d594b33865f06"),
 )
 VALUE_SUFFIX = (
     (1, 103, 2), (5, 126, 4), (0, 126, 127), (5, 128, 4), (5, 129, 4),
