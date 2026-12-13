@@ -347,12 +347,32 @@ def test_sensitivity_zero_recovery_and_route_fanout(joint_budgets):
     assert window._add_weight_split(budget, radius, F(0)) == (point + Q // 1024, total + 8 * Q // 1024)
     _, routed = window._add_weight_split(budget, F(0), radius)
     assert routed == total + 2 * Q // 1024
-    assert window._remainder_split("zero") == (0, 0)
-    assert window._remainder_split(0) == (F(base.N, 2) / base.D, 0)
-    assert window._remainder_split(500) == ((F(base.N, 2) + 500 * base.S) / base.D, 0)
-    assert window._remainder_split("generic") == (0, base._round_l2())
+    public = window.parameters.public_profile()
+    a30, a28 = map(public.scale, (30, 28))
+    for scale in (a30, a28):
+        assert window._remainder_split("zero", scale) == (0, 0)
+        assert window._remainder_split(0, scale) == (F(base.N, 2) / scale, 0)
+        assert window._remainder_split(500, scale) == ((F(base.N, 2) + 500 * base.S) / scale, 0)
+        assert window._remainder_split("generic", scale) == (0, base._round_l2() * base.D / scale)
+    assert window._remainder_split(500, a30) != window._remainder_split(500, a28)
+
+
+def test_q29_relinearization_uses_both_pinned_digits_and_post_drop_scale():
+    from math import prod
+
+    base = window.base
+    public = window.parameters.public_profile()
+    q = tuple(p for p, _ in public.q)
+    p_product = prod(p for p, _ in public.p)
+    noise = 20 * base.N * (1 + base.S)
+    first = F(39 * base.N**2 * 27 * prod(q[:27]), p_product)
+    second = F(39 * base.N**2 * 2 * q[27] * q[28], p_product)
+    assert F(6434, 10**5) < first < F(6435, 10**5)
+    assert F(15, 10**325) < second < F(16, 10**325)
+    assert q[28] == 4398128037889
+    assert window._q29_switch_l2(public, (27, 2)) == (noise + first + second) / (q[28] * public.scale(28))
     with pytest.raises(ValueError, match="explicit Q29 HYBRID"):
-        window._q29_switch_l2((27, 1))
+        window._q29_switch_l2(public, (27, 1))
 
 
 def test_weight_split_charges_signed_complex_mixed_terms():
@@ -380,12 +400,13 @@ def test_weight_split_charges_signed_complex_mixed_terms():
 def test_sensitivity_charged_value_gate_at_adjacent_grid_points(joint_budgets):
     base = window.base
     replay = base.generated_replay()
-    q29_switch = window._q29_switch_l2((27, 2))
+    public = window.parameters.public_profile()
+    q29_switch = window._q29_switch_l2(public, (27, 2))
     clear = window._clear_heads()
     inputs = tuple(zip(clear, replay.heads, joint_budgets, map(window._fixture_factor_caps, clear), strict=True))
 
     def for_modes(modes):
-        return tuple(window._sensitivity_head(*args, modes, q29_switch=q29_switch) for args in inputs)
+        return tuple(window._sensitivity_head(*args, modes, public=public, q29_switch=q29_switch) for args in inputs)
 
     heads = for_modes((500, 500, 500))
     rows = window._sensitivity_rows(replay, heads, F(1, 10**5))

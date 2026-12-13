@@ -28,10 +28,10 @@ certify the end-to-end 0.001 budget.
 """
 
 from dataclasses import dataclass, replace
-from math import prod
 from fractions import Fraction as F
 from functools import cache
 from hashlib import sha256
+from math import prod
 from struct import unpack_from
 import sys
 from time import perf_counter
@@ -39,6 +39,7 @@ from time import perf_counter
 import numpy as np
 
 from examples.benchmarks import openfhe_q54_execution_error as base
+from examples.benchmarks import openfhe_q54_execution_error_parameters as parameters
 from examples.benchmarks import openfhe_q54_execution_error_reciprocal as reciprocal
 from examples.benchmarks import openfhe_q54_execution_error_residual as residual
 from examples.benchmarks import openfhe_q54_lift_bound as directed
@@ -709,36 +710,43 @@ def _fixture_factor_caps(clear):
     return numerator, abs(64 * c101) * numerator, F(factor, Q)
 
 
-def _remainder_split(mode):
+def _remainder_split(mode, out_scale):
     """Return an all-root sup and a whole-root L2. C=0 retains c0."""
     if mode == "zero":
         return 0, 0
     if mode == "generic":
-        return 0, base._round_l2()
-    return reciprocal._centered_alignment_sup(mode), 0
+        return 0, F(base.N * (1 + base.S), 2) / out_scale
+    return reciprocal._centered_alignment_sup(mode) * base.D / out_scale, 0
 
 
-def _q29_switch_l2(digits):
+def _q29_switch_l2(public, digits):
     # Conditional unsigned-lift bound, same ordered-digit derivation as
     # reciprocal._digit_noise. Q29's second digit has TWO limbs.
     base.prior.require(digits == (27, 2), "explicit Q29 HYBRID (27, 2) assumption required")
-    q27 = reciprocal._Q27_PRODUCT_LIMIT
-    q2 = reciprocal._PRIME_LIMIT**2
-    gadget = F(39 * base.N**2 * (27 * q27 + 2 * q2), prod(base.P_BASIS))
-    return (gadget + 20 * base.N * (1 + base.S)) / base.D**2
+    q = tuple(modulus for modulus, _ in public.q[:29])
+    p = prod(modulus for modulus, _ in public.p)
+    terms = (F(39 * base.N**2 * n * prod(limbs), p)
+             for n, limbs in zip(digits, (q[:27], q[27:]), strict=True))
+    unscaled = sum(terms) + 20 * base.N * (1 + base.S)
+    raw = unscaled / public.scale(29)**2
+    base.prior.require(raw <= unscaled / base.D**2, "pinned Q29 raw scale below D²")
+    return unscaled / (q[-1] * public.scale(28))
 
 
-def _weight_split(caps, modes, q29_switch):
+def _weight_split(caps, modes, public, q29_switch):
     numerator, left, right = caps
-    u, v, alignment = map(_remainder_split, modes)
-    gain = 1 + base.DRIFT
+    u, v, alignment = (_remainder_split(mode, public.scale(out))
+                       for mode, out in zip(modes, (30, 28, 28), strict=True))
+    drift101 = public.product_drift(31)
+    drift102 = public.product_drift(29)
+    drift_align = public.alignment_drift(30, 28, public.scalar(30, 28))
     # SSA101 packed scalar encoding, rescale Q31 -> Q30, then centered
     # Q30 -> Q28 alignment. SSA102 Q29 -> Q28 square/relinearize/rescale.
-    u_sup = gain * (gain * 64 * numerator * base.E + base.DRIFT * left + u[0])
-    u_sup += base.DRIFT * left + alignment[0]
-    u_l2 = gain * u[1] + alignment[1]
-    v_sup = base.DRIFT * right + v[0]
-    v_l2 = gain * q29_switch + v[1]
+    u_sup = (1 + drift_align) * ((1 + drift101) * 64 * numerator * base.E + abs(drift101) * left + u[0])
+    u_sup += abs(drift_align) * left + alignment[0]
+    u_l2 = (1 + drift_align) * u[1] + alignment[1]
+    v_sup = abs(drift102) * right + v[0]
+    v_l2 = q29_switch + v[1]
     return _product_split(left, right, (u_sup, u_l2), (v_sup, v_l2))
 
 
@@ -798,8 +806,8 @@ class SensitivityHead:
         return self.coupled + base._context(self.head, (v_radius, w_radius, self.inverse_radius))
 
 
-def _sensitivity_head(clear, head, budget, factor_caps, modes, *, q29_switch):
-    sup, norm = _weight_split(factor_caps, modes, q29_switch)
+def _sensitivity_head(clear, head, budget, factor_caps, modes, *, public, q29_switch):
+    sup, norm = _weight_split(factor_caps, modes, public, q29_switch)
     point, total = _add_weight_split(budget, sup, norm + reciprocal._switch_l2())
     reciprocal._centered(max(*factor_caps, head.reciprocal[110 - 104].clear + F(total, Q),
                              head.caps[1] + F(point, Q)))
@@ -836,9 +844,11 @@ def _value_headroom(replay, heads):
 
 
 def _sensitivity(replay, clear, budgets, *, q29_digits):
-    q29_switch = _q29_switch_l2(q29_digits)
+    public = parameters.public_profile()
+    q29_switch = _q29_switch_l2(public, q29_digits)
     inputs = tuple(zip(clear, replay.heads, budgets, map(_fixture_factor_caps, clear), strict=True))
-    print("Local and suffix sensitivity, conditional Q29 HYBRID (27, 2), S=4096.")
+    print("Local and suffix sensitivity, pinned scales at SSA101/102 and alignment; conditional "
+          "Q29 HYBRID (27, 2), matching key layout and coefficient noise ≤39, S=4096.")
     print("Modes at SSA101 drop, SSA102 drop, q29 alignment; zero removes only the named remainder, "
           "C=0 retains c0. Rows are upper bounds (ceil in 1e-12).")
     profiles = [
@@ -848,7 +858,7 @@ def _sensitivity(replay, clear, budgets, *, q29_digits):
         ("generic", "generic", "zero"), ("generic", "generic", "generic"), (500, 500, 500),
     ]
     for modes in profiles:
-        heads = tuple(_sensitivity_head(*args, modes, q29_switch=q29_switch) for args in inputs)
+        heads = tuple(_sensitivity_head(*args, modes, public=public, q29_switch=q29_switch) for args in inputs)
         for v in (F(0), F(1, 10**5)):
             rows = _sensitivity_rows(replay, heads, v)
             print(f"  {modes}, V={v}: {list(map(base._ceil_units, rows))}; "
@@ -937,8 +947,9 @@ def main():
           "It does not establish shared scale predicates for the synthetic schedule or cover "
           "remaining suffix noise and interactions; additional radius is an allowance, not an error estimate.")
     _sensitivity(replay, clear, joint_budgets, q29_digits=(27, 2))
-    print("Sensitivity overlays conditional shared-model gains and noise on synthetic fixtures; "
-          "it does not verify actual scale, Q29 digits, residue correlations, the C caps, or omitted upstream noise.")
+    print("Sensitivity overlays pinned local parameters and shared suffix contracts on synthetic fixtures. "
+          "Execution scales, Q29 key layout and noise, centered wrap across raw, alignment and dropped "
+          "intermediates, residue correlations, C caps, and upstream noise remain unqualified.")
     print("Live refusal: " + "; ".join(base.MISSING_EXECUTION_EVIDENCE))
 
 
