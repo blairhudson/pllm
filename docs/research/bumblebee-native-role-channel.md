@@ -237,15 +237,21 @@ dual-DONE publication and confidential transport remain separate gates.
 
 ### Later confidential transport acceptance design
 
-The separate portable `admission::public_done` unit fixture is source-only.
-It uses `ExpectedRole` metadata to bind fixed public DONE bytes to the launch,
+The separate portable `admission::public_done` unit fixture uses `ExpectedRole`
+metadata to bind fixed public DONE bytes to the launch,
 role, context, and staged output. It consumes the attempt before I/O and
 returns the output pair only after exact DONE and EOF from both roles,
 acknowledged close, independently observed exact zero exits, and a final
 expiry/cancellation check. Ambiguous close leaves custody with the fixture
 owner and blocks publication. The tests model retirement; they do not drive
 the Darwin launcher. Public DONE digests are not authenticated peer messages.
-The generated-role-packet unit-test command above includes these definitions.
+One offline locked run on local arm64 macOS at clean
+`7d663b3cc20338b775bd17fdb6c42d70227ed40f` used the generated-role-packet
+unit-test command above with `/usr/bin/timeout -k 10 600` before `"$T/cargo"`.
+It exited 0: 25 passed (including all five `public_done` tests), 0 failed,
+1,236 filtered out, 0.85 s test time after a 46.24 s build. The post-exit native
+process check was empty. Swap used stayed at 2,003.81 MiB and `Swapouts` stayed
+at 92,303,285. This validates synthetic in-memory retirement only.
 
 `LiftCohort` binds authenticated centered-lift import and numeric context;
 it does not attest DONE or child retirement. The typed `role_coordination`
