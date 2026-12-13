@@ -1814,8 +1814,11 @@ static_assert(q54_rotation_floor(42, false, 0) == 287853276 && q54_rotation_floo
 constexpr auto q54_split_phase_births(unsigned q) {
     constexpr auto p = q54_ssa15_p;
     const auto qp = q + p;
-    // keyswitch-hybrid.cpp:342–364 copies Q into partitions and again into
-    // digits; complements move into the digits. Digit assembly: 2*QP+Q.
+    // keyswitch-hybrid.cpp:342–364 copies Q into partitions, allocates
+    // 2*QP-Q complement limbs, and copies all 2*QP limbs into the digits.
+    // GetElementAtIndex returns const TowerType& (dcrtpoly-interface.h:368),
+    // so std::move on a complement still selects the copying SetElementAtIndex
+    // (dcrtpoly.h:891; poly-impl.h:135 allocates the destination backing).
     // Extension: 2*QP; transforms: 2*QP. Two mod-downs each copy P,
     // build Q, and allocate two expression limbs for each answer limb.
 #if defined(HAVE_INT128) && (NATIVEINT == 64) && !defined(WITH_REDUCED_NOISE) && \
@@ -1827,11 +1830,12 @@ constexpr auto q54_split_phase_births(unsigned q) {
 #else
     // ApproxSwitchCRTBasis:969–981 adds one temporary coefficient vector
     // per input limb: Q across digit assembly and P in each mod-down.
-    constexpr unsigned switch_limb_per_input = 1;  // Total: 8*QP + 2*P + 6*Q.
+    constexpr unsigned switch_limb_per_input = 1;
 #endif
+    const auto digits = 4 * qp + switch_limb_per_input * q;
     const auto down = p + 3 * q + switch_limb_per_input * p;
     return std::array<std::size_t, static_cast<std::size_t>(alloc::Phase::count)>{
-        2 * qp + q + switch_limb_per_input * q, 2 * qp, 0, 0, qp, down, qp, down, 0, 0,
+        digits, 2 * qp, 0, 0, qp, down, qp, down, 0, 0,
     };
 }
 
@@ -1947,7 +1951,8 @@ void run_q54_ssa15_pair(const CryptoContext<DCRTPoly>& context, const CryptoPara
             "Q54 SSA15 source or carry backing did not survive the second result");
     const auto second_addresses = q54_drop_addresses(second);
     std::set<std::uintptr_t> distinct;
-    for (const auto* addresses : {&original_addresses, &first_addresses, &second_addresses}) {
+    const std::array<const DropAddresses*, 3> endpoints{&original_addresses, &first_addresses, &second_addresses};
+    for (const auto* addresses : endpoints) {
         for (const auto& component : *addresses) {
             for (const auto address : component)
                 require(address != 0 && distinct.insert(address).second, "aliased Q54 SSA15 endpoint backing");

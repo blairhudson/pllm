@@ -1250,13 +1250,13 @@ def test_generated_q54_ssa15_rotation_is_parser_only():
 
 
 @pytest.mark.parametrize(
-    "q, split, stock, clang_births, fallback_births",
+    "q, split, stock",
     [
-        (42, (287_853_276, 375_933_660), (417_876_700, 505_957_084), 706, 788),
-        (43, (293_096_156, 383_273_692), (425_216_732, 515_394_268), 719, 802),
+        (42, (287_853_276, 375_933_660), (417_876_700, 505_957_084)),
+        (43, (293_096_156, 383_273_692), (425_216_732, 515_394_268)),
     ],
 )
-def test_generated_q54_ssa15_allocation_floor_bytes(q, split, stock, clang_births, fallback_births):
+def test_generated_q54_ssa15_allocation_floor_bytes(q, split, stock):
     from examples.benchmarks import openfhe_q54_measurement as measure
 
     reservation = sum(measure.RESERVATIONS.values()) + sum(measure.EVALUATOR_MINIMUM.values())
@@ -1269,12 +1269,34 @@ def test_generated_q54_ssa15_allocation_floor_bytes(q, split, stock, clang_birth
     assert (stock_first, stock_first + carry) == stock
     assert split[1] <= measure.SCRATCH_CAP < stock[1]
 
-    qp, p = q + upstream.P, upstream.P
-    digit_assembly = 2 * qp + q  # Both output digits and transient partition copies.
-    switch_and_transform = 4 * qp
-    down = 2 * (p + q + 2 * q)
-    assert digit_assembly + switch_and_transform + down == clang_births
-    assert clang_births + q + 2 * p == fallback_births == 8 * qp + 40 + 6 * q
+
+@pytest.mark.parametrize(
+    "q, clang_phases, fallback_phases, totals",
+    [
+        (42, (248, 124, 0, 0, 62, 146, 62, 146, 0), (290, 124, 0, 0, 62, 166, 62, 166, 0), (788, 870)),
+        (43, (252, 126, 0, 0, 63, 149, 63, 149, 0), (295, 126, 0, 0, 63, 169, 63, 169, 0), (802, 885)),
+    ],
+)
+def test_generated_q54_ssa15_allocation_births_by_phase(q, clang_phases, fallback_phases, totals):
+    p = upstream.P
+    # Pinned HYBRID partitions: first 27 Q limbs, then the remaining Q limbs.
+    # Each copies its input, builds a complement, and copies both into the
+    # output digit. std::move on the const complement accessor still copies.
+    digit_births = 0
+    complement_copies = 0
+    for partition in (27, q - 27):
+        complement = q + p - partition
+        digit_births += partition + complement + partition + complement
+        complement_copies += complement
+    qp = q + p
+    for extra, expected, total in zip((0, 1), (clang_phases, fallback_phases), totals):
+        down = p + extra * p + q + 2 * q
+        phases = (digit_births + extra * q, 2 * qp, 0, 0, qp, down, qp, down, 0)
+        assert phases == expected and sum(phases) == total
+        # An inflated later phase cannot conceal missed complement copies.
+        missing_complement = (phases[0] - complement_copies, *phases[1:5],
+                              phases[5] + complement_copies, *phases[6:])
+        assert sum(missing_complement) == total and missing_complement != expected
 
 
 def test_generated_q54_ssa15_allocation_scope_and_coverage_contract():
@@ -1296,12 +1318,17 @@ def test_generated_q54_ssa15_allocation_scope_and_coverage_contract():
                   "std::nothrow_t", "std::__type_descriptor_t", "pthread_is_threaded_np()",
                   "unrecognized free during trial", "operator overload coverage differs"):
         assert token in observer
+    births = parser.split("constexpr auto q54_split_phase_births(", 1)[1].split("void run_q54_ssa15_pair(", 1)[0]
+    assert "digits = 4 * qp + switch_limb_per_input * q" in births
+    assert "split[i].phase_limb_births == phase_births" in births
 
     pair = parser.split("void run_q54_ssa15_pair(", 1)[1].split("void check_q54_ssa15_rotation(", 1)[0]
+    assert "std::array<const DropAddresses*, 3> endpoints" in pair
     for token in ("begin(alloc::Arm::split)", "run(original, 0)", "run(first, 1)", "seal(alloc::Arm::split)",
                   "begin(alloc::Arm::stock)", "q54_endpoint_ids(first, false)", "EvalAutomorphism(original",
                   "reference, first", "EvalAutomorphism(reference", "seal(alloc::Arm::stock)", "reference, second",
                   "reference.reset()", "require_retired(alloc::Arm::stock)", "second.reset()", "first.reset()",
+                  "DropAddresses{}.swap(first_addresses)",
                   "require_retired(alloc::Arm::split)", "check_q54_allocation_steps"):
         _, pair = pair.split(token, 1)
     plan = parser.split("void check_q54_ssa15_rotation(", 1)[1].split("void check_q54_odd_root_bound(", 1)[0]
