@@ -207,6 +207,140 @@ void check_q54_bound_parameters(const GeneratedQ54Plan& plan, const CryptoContex
     }
 }
 
+// Public stand-in for a single acquisition site; no switch core or live owner.
+void check_q54_public_acquisition(const GeneratedQ54Plan& plan, const CryptoContext<DCRTPoly>& context) {
+    constexpr uint32_t q_count = 23, p_count = 20, level = 31, step_index = 124, index = 625;
+    constexpr auto degree = composed_ring;
+    static_assert(degree == 131072 && q54_block.continuation && q54_block.heads == 2 && q54_block.groups == 1);
+    const auto& program = plan.attention.at(0);
+    const auto& step = program.steps.at(step_index);
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const auto& q = params->GetElementParams()->GetParams();
+    const auto p_basis = params->GetParamsP();
+    const auto& p = p_basis->GetParams();
+    require(q.size() == 54 && p.size() == p_count, "wrong Q54 acquisition basis shape");
+    require(step.op == PackedOp::Rotate && step.rhs == 4 && step.left >= 3 && step.coefficients.empty() &&
+                program.steps.at(step.left - 3).towers == step.towers,
+            "wrong Q54 acquisition rotation");
+
+    struct Site {
+        Q54Binding binding;
+        uint32_t head, step, input, output, substep, index, level, towers, component;
+    };
+    const Site observed{q54_binding(q54_generated_plan_digest, std::string(32, 'c'), 0, Q54Custody::Kind::Kv),
+                        0, step_index, step.left, step_index + 3, 0, context->FindAutomorphismIndex(step.rhs),
+                        static_cast<uint32_t>(q.size()) - step.towers, step.towers, 1};
+    const auto claim = [&](bool& spent, const Site& site) {
+        require(!std::exchange(spent, true), "spent Q54 acquisition claim");
+        constexpr std::string_view expected_plan = "0b079e8b008ff3a3289c922c165916d94560c9c18ce4a927d5e26e9f288aac9e";
+        require(digest_hex(site.binding.plan) == expected_plan &&
+                    site.binding.epoch == "cccccccccccccccccccccccccccccccc",
+                "wrong Q54 acquisition mock plan or epoch");
+        require(site.binding.phase == 0 && site.binding.group == 0 && site.head == 0 && site.step == 124 &&
+                    site.input == 126 && site.output == 127 && site.substep == 0 && site.index == index &&
+                    site.level == level && site.towers == q_count && site.component == 1,
+                "wrong Q54 acquisition site");
+    };
+    const auto reject_site = [&](const Site& changed, const char* diagnostic) {
+        bool spent = false;
+        expect_refusal(context, diagnostic, [&] { claim(spent, changed); });
+        expect_refusal(context, "spent Q54 acquisition claim", [&] { claim(spent, observed); });
+    };
+    for (const auto field : {&Site::head, &Site::step, &Site::input, &Site::output, &Site::substep,
+                             &Site::index, &Site::level, &Site::towers, &Site::component}) {
+        auto changed = observed;
+        ++(changed.*field);
+        reject_site(changed, "wrong Q54 acquisition site");
+    }
+    for (const auto field : {&Q54Binding::phase, &Q54Binding::group}) {
+        auto changed = observed;
+        ++(changed.binding.*field);
+        reject_site(changed, "wrong Q54 acquisition site");
+    }
+    auto changed = observed;
+    changed.binding.epoch[0] = 'd';
+    reject_site(changed, "wrong Q54 acquisition mock plan or epoch");
+    changed = observed;
+    changed.binding.plan[0] ^= 1;
+    reject_site(changed, "wrong Q54 acquisition mock plan or epoch");
+    bool spent = false;
+    claim(spent, observed);
+    const auto check_basis = [&](const DCRTPoly& poly, Format format) {
+        require(poly.GetFormat() == format && poly.GetRingDimension() == degree &&
+                    poly.GetNumOfElements() == q_count + p_count &&
+                    poly.GetParams()->GetParams().size() == q_count + p_count,
+                "wrong Q54 acquisition extended shape");
+        for (uint32_t t = 0; t < q_count + p_count; ++t) {
+            const auto& expected = t < q_count ? q.at(t) : p.at(t - q_count);
+            const auto& limb = poly.GetElementAtIndex(t);
+            require(*poly.GetParams()->GetParams().at(t) == *expected && *limb.GetParams() == *expected &&
+                        limb.GetFormat() == format && limb.GetLength() == degree,
+                    "wrong Q54 acquisition ordered modulus, root or limb shape");
+        }
+    };
+    const auto tag = [](uint32_t tower, uint32_t i, uint64_t prime) -> uint64_t {
+        if (i == 0)
+            return 0;
+        if (i == 1)
+            return prime - 1;
+        return 2 + uint64_t{tower} * degree + i;
+    };
+    const auto permuted = [&] {
+        const DCRTPoly active(params->GetParamsQlHybrid(q_count), Format::COEFFICIENT, false);
+        DCRTPoly public_poly(active.GetExtendedCRTBasis(p_basis), Format::COEFFICIENT, true);
+        check_basis(public_poly, Format::COEFFICIENT);
+        auto& limbs = public_poly.GetAllElements();
+        std::swap(limbs.at(q_count), limbs.at(q_count + 1));
+        expect_refusal(context, "wrong Q54 acquisition ordered modulus, root or limb shape",
+                       [&] { check_basis(public_poly, Format::COEFFICIENT); });
+        std::swap(limbs.at(q_count), limbs.at(q_count + 1));
+        for (uint32_t t = 0; t < p_count; ++t) {
+            const auto prime = p.at(t)->GetModulus().ConvertToInt();
+            require(tag(t, degree - 1, prime) < prime - 1, "noncanonical Q54 acquisition tags");
+            auto& limb = limbs.at(q_count + t);
+            for (uint32_t i = 0; i < degree; ++i)
+                limb[i] = NativeInteger(tag(t, i, prime));
+        }
+        public_poly.SetFormat(Format::EVALUATION, 1);
+        check_basis(public_poly, Format::EVALUATION);
+        std::vector<uint32_t> map(degree);
+        PrecomputeAutoMap(degree, observed.index, &map);
+        return public_poly.AutomorphismTransform(observed.index, map);
+    }();
+    check_basis(permuted, Format::EVALUATION);
+
+    // Native64 payload only: 43 MiB per extended polynomial, 86 MiB plus
+    // 512 KiB of map at permutation. Then 43 MiB plus one 1 MiB tower at a
+    // time, 20 MiB cumulative copied. 43 forward and 20 inverse NTTs.
+    // These counts exclude context, plan and library scratch; no RSS claim.
+    uint32_t compared = 0;
+    for (uint32_t t = 0; t < p_count; ++t) {
+        auto copy = permuted.GetElementAtIndex(q_count + t);
+        copy.SetFormat(Format::COEFFICIENT);
+        require(copy.GetFormat() == Format::COEFFICIENT && copy.GetLength() == degree &&
+                    *copy.GetParams() == *p.at(t),
+                "wrong Q54 acquisition coefficient limb");
+        const auto prime = p.at(t)->GetModulus().ConvertToInt();
+        // Independent coefficient-domain oracle; no OpenFHE permutation table.
+        const auto compare = [&](uint32_t exponent, bool signed_wrap) {
+            for (uint32_t i = 0; i < degree; ++i) {
+                const auto target = (exponent * i) % (2 * degree);
+                const auto word = tag(t, i, prime);
+                const auto expected = signed_wrap && target >= degree && word != 0 ? prime - word : word;
+                require(copy[target % degree].ConvertToInt() == expected, "wrong Q54 acquisition signed scatter");
+            }
+        };
+        if (t == 0) {
+            expect_refusal(context, "wrong Q54 acquisition signed scatter", [&] { compare(625, false); });
+            expect_refusal(context, "wrong Q54 acquisition signed scatter", [&] { compare(1, true); });
+        }
+        compare(625, true);
+        compared += degree;
+    }
+    require(compared == 2621440, "wrong Q54 acquisition comparison count");
+    expect_refusal(context, "spent Q54 acquisition claim", [&] { claim(spent, observed); });
+}
+
 void check_wrong_context(const char* plan_path) {
     {
         const auto wrong = refresh_context(continuation_profile, composed_ring, refresh_slots, HEStd_128_classic, 53);
@@ -905,6 +1039,7 @@ int main(int argc, char** argv) {
                     require(provider.eof() && !provider.bad(), "Q54 provider did not consume exact EOF");
                     check_generated_plan(plan, context);
                     check_q54_bound_parameters(plan, context);
+                    check_q54_public_acquisition(plan, context);
                     auto client = open_fixture(argv[3]);
                     auto verified = read_generated_q54_client_fixture(client);
                     require(client.eof() && !client.bad(), "Q54 client did not consume exact EOF");
