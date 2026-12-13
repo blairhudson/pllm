@@ -856,7 +856,7 @@ borrowed descriptor retention, EPIPE flush refusal, and exact LE output
 from staged synthetic slots. These tests require no keys and do not execute
 either encrypted role.
 
-### Generated 4/1/1 benchmark driver (source and CPU mocks only)
+### Generated 4/1/1 benchmark driver
 
 `examples.benchmarks.openfhe_fixed_upstream` has an explicit
 `--generated-q54-probe` mode. It requires the ordinary standalone probe
@@ -914,3 +914,29 @@ fresh private scratch; this is a local benchmark:
   --provider-plan "$run/inputs/provider.plan" \
   --client-fixture "$run/inputs/client.fixture" --scratch "$PRIVATE_SCRATCH"
 ```
+
+#### First uninterrupted encrypted request
+
+One local generated seed-643 request ran with the probe and generated inputs
+from `b32bf1cd` and Python supervision from `dadd45ab`. The normal CLI above
+used `--timeout 2700` with one scope covering preparation and both roles.
+The launcher exited zero with empty stderr. Both roles exited zero, result
+EOF and process retirement were verified, the monitor joined, and post-run
+source, artifact and input checks held. The private scratch directory was
+empty after the run.
+
+All 24,576 slots were finite and checked. The accepted result was a numeric
+miss (`numeric_pass: false`):
+
+| Phase (prefix, rows) | Worst active RMS relative L2 (limit `1e-7`) | Max MLP absolute (limit `5e-5`) | RMS padding (limit `1e-7`) | MLP padding (limit `1e-7`) |
+| --- | ---: | ---: | ---: | ---: |
+| (4, 4) | 1.27226e-7 | 6.86223e-7 | 1.77659e-7 | 1.03514e-7 |
+| (5, 1) | 1.44767e-7 | 6.31150e-7 | 9.61008e-8 | 1.23975e-7 |
+| (6, 1) | 1.47965e-7 | 6.52850e-7 | 9.20486e-8 | 9.97556e-8 |
+
+Every active RMS row exceeded `1e-7`; full MLP passed in all three phases.
+Preparation took 0.379 s and work plus assessment took 1,298.0 s. Pre-final
+100 ms samples measured peak aggregate RSS of 5,850,202,112 B against the
+8 GiB cap, minimum available memory of 13,766,836,224 B, normal memory
+pressure and zero swap-used or Mach swapout growth. This is one sampled
+generated run, without trained inputs or fresh-key replication.
