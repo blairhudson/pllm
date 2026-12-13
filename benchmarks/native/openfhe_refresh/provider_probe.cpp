@@ -617,8 +617,7 @@ private:
                 "wrong continuation Attention key stage");
     }
 
-    // Dormant precondition for a future private post-repack issuer. These
-    // witnesses originate at spool load, never from the registry at use.
+    // These witnesses originate at spool load, never from the registry at use.
     void require_loaded_attention_keys(const CryptoContext<DCRTPoly>& context, unsigned phase) const {
         require_attention_phase(context, phase);
         require(context->FindAutomorphismIndex(4) == q54_attention_index &&
@@ -2329,36 +2328,51 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
         qkv.clear();
         keys->enter(KeyStage::Attention);
     }
-    if constexpr (!std::is_same_v<AfterRepack, std::nullptr_t>) {
-        after_repack(plan, phase, keys, queries, cache);
-    }
+    auto witness = [&] {
+        if constexpr (std::is_same_v<AfterRepack, std::nullptr_t>) {
+            return nullptr;
+        } else {
+            return after_repack(plan, phase, keys, queries, cache);
+        }
+    }();
     std::vector<Ciphertext<DCRTPoly>> tiles(block.tiles());
     const auto head_coefficients = block.heads * PackedBlock::width * PackedBlock::width;
     const auto heads_per_group = block.heads / block.groups;
     for (uint32_t group = 0; group < block.groups; ++group) {
         auto& state = cache[group];
         {
-            const auto key = state.negative_anchor ? context->EvalAdd(state.key, state.negative_anchor) : state.key;
+            const auto centered_key = state.negative_anchor ? context->EvalAdd(state.key, state.negative_anchor) : nullptr;
+            const auto& key = state.negative_anchor ? centered_key : state.key;
             for (uint32_t head = group * heads_per_group; head < (group + 1) * heads_per_group; ++head) {
-                std::vector<Ciphertext<DCRTPoly>> inputs;
-                inputs.reserve(block.evaluator_centered ? 3 : 4);
-                inputs.push_back(keys ? std::move(queries[head])
-                                      : (composed ? repack_query(head) : read_input(block.score_towers())));
-                inputs.push_back(key);
-                inputs.push_back(state.value);
-                if (!block.evaluator_centered) {
-                    inputs.push_back(read_input(PackedBlock::shift_towers));
+                const auto evaluate_head = [&] {
+                    std::vector<Ciphertext<DCRTPoly>> inputs;
+                    inputs.reserve(block.evaluator_centered ? 3 : 4);
+                    inputs.push_back(keys ? std::move(queries[head])
+                                          : (composed ? repack_query(head) : read_input(block.score_towers())));
+                    inputs.push_back(key);
+                    inputs.push_back(state.value);
+                    if (!block.evaluator_centered) {
+                        inputs.push_back(read_input(PackedBlock::shift_towers));
+                    }
+                    std::optional<Q54ParityRun> rotation;
+                    if (parity && phase == 0 && group == 0 && head == 0) {
+                        rotation.emplace(Q54ParityRun{parity->claim, {&plan, keys, parity->session, parity->source},
+                                                      static_cast<uint32_t>(phase), group, head});
+                    }
+                    auto activation = evaluate_packed_plan(context, plan, std::move(inputs), block.continuation,
+                                                           nullptr, rotation ? &*rotation : nullptr);
+                    accumulate_dense_projection(context, activation, diagonals.data() + head * head_coefficients, rows,
+                                                 PackedBlock::width, PackedBlock::feature_stride, false, tiles);
+                };
+                if constexpr (std::is_same_v<AfterRepack, std::nullptr_t>) {
+                    evaluate_head();
+                } else {
+                    witness.run_head(group, head, queries.at(head), key, state, evaluate_head);
                 }
-                std::optional<Q54ParityRun> rotation;
-                if (parity && phase == 0 && group == 0 && head == 0) {
-                    rotation.emplace(Q54ParityRun{parity->claim, {&plan, keys, parity->session, parity->source},
-                                                  static_cast<uint32_t>(phase), group, head});
-                }
-                auto activation = evaluate_packed_plan(context, plan, std::move(inputs), block.continuation,
-                                                       nullptr, rotation ? &*rotation : nullptr);
-                accumulate_dense_projection(context, activation, diagonals.data() + head * head_coefficients, rows,
-                                             PackedBlock::width, PackedBlock::feature_stride, false, tiles);
             }
+        }
+        if constexpr (!std::is_same_v<AfterRepack, std::nullptr_t>) {
+            witness.finish(group, state);
         }
         if (sealed_kv) {
             sealed_kv->retire_after_heads(context, state, *kv_binding, final_phase);
@@ -3205,17 +3219,83 @@ private:
     }
 
     void check_repack_handoff(const PhaseLineage& lineage, const PackedPlan& attention, std::size_t phase,
-                              const ContinuationKeys* keys, const std::vector<Ciphertext<DCRTPoly>>& queries,
-                              const std::vector<ResidentKV>& cache) const {
+                              const ContinuationKeys* keys) const {
         require(!fresh_tail_ && phase == lineage.phase && phase < two_decode_phases &&
                     &attention == &lineage.attention && &attention == &plan_.attention.at(phase) &&
                     keys == &lineage.session.keys && keys->tag() == lineage.session.confirmed.tag,
                 "Q54 repack handoff lineage differs");
-        keys->require_attention_phase(context_, lineage.phase);
-        require(queries.size() == q54_block.heads && cache.size() == q54_block.groups &&
-                    queries[0] && queries[1] && cache[0].key && cache[0].value && !cache[0].negative_anchor,
-                "Q54 repack handoff is missing an owner");
+        keys->require_loaded_attention_keys(context_, lineage.phase);
     }
+
+    // Lexical to the packed block, and minted only from its actual repack
+    // outputs and the private verified Source lineage. No owning aliases.
+    class HeadPair {
+    public:
+        HeadPair(const GeneratedQ54Evaluator& evaluator, const PhaseLineage& lineage,
+                 const PackedPlan& attention, std::size_t phase, const ContinuationKeys* keys,
+                 const std::vector<Ciphertext<DCRTPoly>>& queries, const std::vector<ResidentKV>& cache)
+            : evaluator_(evaluator), lineage_(lineage), attention_(attention), phase_(phase), keys_(keys) {
+            check_lineage();
+            require(queries.size() == 2 && cache.size() == 1 && !cache[0].negative_anchor,
+                    "wrong Q54 repack owner layout");
+            const std::array<const Ciphertext<DCRTPoly>*, 4> owners{
+                &queries[0], &queries[1], &cache[0].key, &cache[0].value};
+            for (std::size_t i = 0; i < owners.size(); ++i) {
+                const auto& owner = *owners[i];
+                require(owner && owner.use_count() == 1 && owner->GetCryptoContext() == evaluator_.context_ &&
+                            owner->GetKeyTag() == lineage_.session.confirmed.tag,
+                        "wrong Q54 repack operand owner");
+                for (std::size_t j = 0; j < i; ++j) {
+                    require(owner.get() != owners[j]->get(), "aliased Q54 repack operand");
+                }
+                operands_[i].record(owner);
+            }
+        }
+
+        HeadPair(const HeadPair&) = delete;
+        HeadPair(HeadPair&&) = delete;
+        HeadPair& operator=(const HeadPair&) = delete;
+        HeadPair& operator=(HeadPair&&) = delete;
+
+        template <typename Evaluate>
+        void run_head(uint32_t group, uint32_t head, const Ciphertext<DCRTPoly>& query,
+                      const Ciphertext<DCRTPoly>& key, const ResidentKV& state, const Evaluate& evaluate) {
+            const auto next = std::exchange(next_, burned);
+            require(group == 0 && head < 2 && head == next, "wrong or spent Q54 head claim");
+            check_lineage();
+            check_resident(state);
+            require(&key == &state.key && operands_[head].matches(query, 1), "wrong Q54 head operand");
+            evaluate();
+            next_ = head + 1;
+        }
+
+        void finish(uint32_t group, const ResidentKV& state) {
+            const auto next = std::exchange(next_, burned);
+            require(group == 0 && next == 2, "incomplete or spent Q54 head pair");
+            check_lineage();
+            check_resident(state);
+        }
+
+    private:
+        void check_lineage() const {
+            evaluator_.check_repack_handoff(lineage_, attention_, phase_, keys_);
+        }
+
+        void check_resident(const ResidentKV& state) const {
+            require(!state.negative_anchor && operands_[2].matches(state.key, 1) &&
+                        operands_[3].matches(state.value, 1),
+                    "wrong Q54 resident K/V owners");
+        }
+
+        const GeneratedQ54Evaluator& evaluator_;
+        const PhaseLineage& lineage_;
+        const PackedPlan& attention_;
+        const std::size_t phase_;
+        const ContinuationKeys* const keys_;
+        std::array<WeakOwnerWitness<CiphertextImpl<DCRTPoly>>, 4> operands_;
+        static constexpr uint32_t burned = 3;
+        uint32_t next_ = 0;
+    };
 
     Ciphertext<DCRTPoly> evaluate_prefix(const Session& session, std::istream& request, uint32_t phase,
                                          pllm::openfhe::RecordDigest& request_digest) {
@@ -3257,7 +3337,7 @@ private:
         }
         const auto after_repack = [&](const PackedPlan& attention, std::size_t repack_phase,
                                       const ContinuationKeys* active_keys, const auto& queries, const auto& resident) {
-            check_repack_handoff(lineage, attention, repack_phase, active_keys, queries, resident);
+            return HeadPair(*this, lineage, attention, repack_phase, active_keys, queries, resident);
         };
         evaluate_packed_block(context, block, lineage.attention, plan_.output_projection, cache, phase,
                               final_phase, read_skip, &residual, std::move(qkv), &keys, &kv_, &binding,

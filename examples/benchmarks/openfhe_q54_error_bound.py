@@ -37,7 +37,7 @@ SOURCE_PINS = (
     ("Ciphertext<DCRTPoly> repack_attention_operand(", "\n}",
      "276e87df57d6abdcbcfbb379b275a46e4439163a8532bb6935816a929285e657"),
     ("void evaluate_packed_block(", "\n}",
-     "32f7efef9ac65dac011ba2d4cbee622a0bddc26c7517ddb67a2374a75482799b"),
+     "8a809f587bf9e9b0aeb3b9e5e106d4c3ee859fab9e19f69c7ab92aecf477a323"),
 )
 VALUE_SUFFIX = (
     (1, 103, 2), (5, 126, 4), (0, 126, 127), (5, 128, 4), (5, 129, 4),
