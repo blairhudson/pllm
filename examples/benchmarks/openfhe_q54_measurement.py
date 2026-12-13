@@ -314,7 +314,7 @@ def _ordered_operation_pair(live, positions, towers):
     return ids[:towers], ids[towers:]
 
 
-def reconstruct(phase, head, events, *, return_census=False, split=False, q28=False):
+def reconstruct(phase, head, events, *, return_census=False, split=False, q28=False, strict_drop=False):
     """Replay one head's contiguous, lossless trace; peak after every event.
 
     Payload allocations represent native64 backing limbs (groups permitted
@@ -333,6 +333,8 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
     witnesses simulate those hooks; there is no native allocation evidence.
     Split witnesses exercise the distinct public extension → consume digits
     → mod-down path. Q28 models a local W clone, outside packed SSA storage.
+    Strict drop witnesses model only the serial warm-table backing sequence;
+    attributing same-sized native allocations still needs independent evidence.
     """
     if split and return_census or q28 and not split:
         raise ValueError("Q28 requires strict split HYBRID; physical return census is separate")
@@ -395,6 +397,9 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
         # DropLastElementAndScale moves that poly's final limb before scaling.
         drop_tails = tuple(part[-1] for part in drop_pair) if dropping else ()
         next_tail = 0
+        serial_drop = dropping and strict_drop
+        pairs_per_component = len(drop_pair[0]) - 1 if serial_drop else 0
+        component_events = 2 * pairs_per_component + 1
         adjusted_bytes = 4 * minima["product"] if aligned_product else 0
         clone_tail_bytes = alignment - adjusted_bytes if aligned_product else 0
         adjusted = None
@@ -425,6 +430,21 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
             # site; the other half is for the bounded allocator-ID census.
             if sequence - first_sequence > EVENT_ARENA_BYTES // 128:
                 raise ValueError("event arena overflow")
+            if serial_drop:
+                # Each retained limb uses one adjacent temporary generation
+                # pair; only then does the current component's moved tail die.
+                component, step = divmod(sequence - first_sequence - 1, component_events)
+                if component == len(drop_tails):
+                    valid = step == 0 and event.action == "checkpoint"
+                elif step == component_events - 1:
+                    valid = event.action == "retire" and event.allocation == drop_tails[component]
+                elif step % 2:
+                    valid = event.action == "retire" and event.allocation == allocation
+                else:
+                    valid = (event.action == "allocate" and event.kind == "drop"
+                             and event.bytes == LIMB_BYTES and event.owner is None)
+                if not valid:
+                    raise ValueError("invalid strict serial drop event")
             if event.action == "checkpoint":
                 if ((event.allocation, event.bytes, event.kind, event.owner) != (0, 0, "", None)
                         or event.pair is not None or event.position is not None):
@@ -591,8 +611,10 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                     raise ValueError("left result backing allocated after right alignment clone")
                 if encoding and (event.kind == result_kind or event.kind == "payload") and scratch_kinds["encoding"] < encoding:
                     raise ValueError("plaintext backing must be live before the result is constructed")
-                if dropping and event.kind == "drop" and owners[boundary.site.ssa] != previous_owners[boundary.site.ssa]:
-                    raise ValueError("drop expression requires original ciphertext backing")
+                if dropping and event.kind == "drop":
+                    original_bytes = previous_owners[boundary.site.ssa] - next_tail * LIMB_BYTES
+                    if owners[boundary.site.ssa] != original_bytes:
+                        raise ValueError("drop expression requires original ciphertext backing")
                 if digit_bytes and event.kind == "digits":
                     if aligned_product and (convolution is None or adjusted in live):
                         raise ValueError("convolution must return and release adjusted clones before first digits")
@@ -784,7 +806,7 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
     return report
 
 
-def generated_events(phase, head, *, return_census=False, split=False, q28=False):
+def generated_events(phase, head, *, return_census=False, split=False, q28=False, strict_drop=False):
     """Source-derived retained-buffer model; no native trace or upper bound.
 
     Uses 4-byte uint32_t and assumes a 16-byte shared_ptr plus exact reserve
@@ -821,6 +843,9 @@ def generated_events(phase, head, *, return_census=False, split=False, q28=False
                 retire(identity)
 
         footprint = dict(boundary.footprint)
+        serial_drop = strict_drop and "drop" in footprint
+        if serial_drop:
+            del footprint["drop"]
         operation_pair = None
         is_product = "product" in footprint
         aligned_add = not is_product and "alignment" in footprint
@@ -953,6 +978,9 @@ def generated_events(phase, head, *, return_census=False, split=False, q28=False
                 del payload[owner]
             elif expected == towers - 1:
                 for identity in tails:
+                    if serial_drop:
+                        for _ in range(expected):
+                            retire(allocate(LIMB_BYTES, "drop"))
                     retire(identity)
                 payload[owner] = (expected, (), rest)
         for record in records:
@@ -970,10 +998,11 @@ def main():
     parser.add_argument("--return-census", action="store_true", help="replay diagnostic physical return census")
     parser.add_argument("--split", action="store_true", help="replay strict split HYBRID candidate")
     parser.add_argument("--q28", action="store_true", help="include the Q28 reciprocal fork in the split candidate")
+    parser.add_argument("--strict-drop", action="store_true", help="replay serial warm-table drop temporaries")
     args = parser.parse_args()
     if args.split and args.return_census or args.q28 and not args.split:
         parser.error("--q28 requires --split; --return-census is a separate diagnostic")
-    mode = dict(return_census=args.return_census, split=args.split, q28=args.q28)
+    mode = dict(return_census=args.return_census, split=args.split, q28=args.q28, strict_drop=args.strict_drop)
     reports = []
     for phase in range(len(upstream.TWO_DECODE_SHAPES)):
         for head in range(2):
@@ -988,6 +1017,7 @@ def main():
                       "mode": "diagnostic return census" if args.return_census
                       else "strict split HYBRID" if args.split else "strict scratch",
                       "q28": args.q28,
+                      "strict_drop": args.strict_drop,
                       "heads": reports, "parity_words": parity_words}, indent=2))
 
 

@@ -1,4 +1,5 @@
 from dataclasses import replace
+from itertools import groupby
 
 import pytest
 
@@ -642,6 +643,86 @@ def test_drop_tails_cannot_retire_before_the_drop_expression(mode):
     rows.insert(rows.index(scratch), rows.pop(retire))
     with pytest.raises(ValueError, match="ciphertext backing retired before drop expression"):
         measurement.reconstruct(0, 0, _renumber_events(rows), **mode)
+
+
+@pytest.mark.parametrize("q28", [False, True])
+@pytest.mark.parametrize("phase", range(3))
+@pytest.mark.parametrize("head", range(2))
+def test_strict_serial_drop_counts_arena_and_peaks(q28, phase, head):
+    mode = dict(split=True, q28=q28)
+    baseline = measurement.reconstruct(phase, head, measurement.generated_events(phase, head, **mode), **mode)
+    rows = list(measurement.generated_events(phase, head, **mode, strict_drop=True))
+    strict = measurement.reconstruct(phase, head, rows, **mode, strict_drop=True)
+    assert strict == baseline
+    drops = {b.site: dict(b.owners)[b.site.ssa] for b in measurement.attention_boundaries(phase, head, q28=q28)
+             if b.site.action == "drop"}
+    assert len(drops) == (45 if q28 else 44)
+    assert {3, 24, 133} <= {site.ssa for site in drops}  # keyed, plaintext, raw return
+    assert (measurement.Site(measurement.W_FORK, "drop") in drops) == q28
+    returns = {row.site.ssa: row.pair for row in rows if row.action in ("product_return", "operation_return")}
+    for site, group in groupby(rows, key=lambda row: row.site):
+        batch = list(group)
+        assert len(batch) * 128 <= measurement.EVENT_ARENA_BYTES
+        if site not in drops:
+            continue
+        q = drops[site]
+        assert len(batch) == 4 * q + 3  # Includes the checkpoint.
+        assert batch[-1].counts == (2 * q, 2 * q + 2)
+        for part, pair in enumerate(returns[site.ssa]):
+            start = part * (2 * q + 1)
+            for alloc, free in zip(batch[start:start + 2 * q:2], batch[start + 1:start + 2 * q:2], strict=True):
+                assert (alloc.action, alloc.kind, alloc.bytes) == ("allocate", "drop", measurement.LIMB_BYTES)
+                assert free.action == "retire" and free.allocation == alloc.allocation
+            tail = batch[start + 2 * q]
+            assert tail.action == "retire" and tail.allocation == pair[-1]
+    assert drops[measurement.Site(3, "drop")] == 42
+
+
+@pytest.mark.parametrize("q28", [False, True])
+@pytest.mark.parametrize("defect", [
+    "missing pair", "extra pair", "overlap", "reordered tails", "stale free", "reused generation",
+    "wrong size", "scratch owner", "foreign tail", "non-strict",
+])
+def test_strict_serial_drop_refuses_invalid_sequences(q28, defect):
+    mode = dict(split=True, q28=q28)
+    rows = list(measurement.generated_events(0, 0, **mode, strict_drop=defect != "non-strict"))
+    site = measurement.Site(measurement.W_FORK if q28 else (26 if defect == "foreign tail" else 3), "drop")
+    start = next(i for i, row in enumerate(rows) if row.site == site)
+    end = next(i for i in range(start, len(rows)) if rows[i].action == "checkpoint")
+    expected_error = "invalid strict serial drop event"
+    resequence = False
+    if defect in ("missing pair", "extra pair"):
+        count = rows[end].counts[0] // 2
+        offset = start + 2 * count - 2  # Last pair in B.
+        delta = -1 if defect == "missing pair" else 1
+        rows[end] = replace(rows[end], counts=tuple(n + delta for n in rows[end].counts))
+        if delta == -1:
+            del rows[offset:offset + 2]
+        else:
+            fresh = max(row.allocation for row in rows) + 1
+            rows[offset:offset] = [replace(row, allocation=fresh) for row in rows[offset:offset + 2]]
+        resequence = True
+    elif defect == "overlap":
+        rows[start + 1], rows[start + 2] = rows[start + 2], rows[start + 1]
+        resequence = True
+    elif defect == "reordered tails":
+        b, a = start + rows[end].counts[0], end - 1
+        rows[b], rows[a] = replace(rows[b], allocation=rows[a].allocation), replace(rows[a], allocation=rows[b].allocation)
+    elif defect == "stale free":
+        rows[start + 3] = replace(rows[start + 3], allocation=rows[start].allocation)
+    elif defect == "reused generation":
+        rows[start + 2] = replace(rows[start + 2], allocation=rows[start].allocation)
+        expected_error = "malformed or duplicate allocation"
+    elif defect == "wrong size":
+        rows[start] = replace(rows[start], bytes=2 * measurement.LIMB_BYTES)
+    elif defect == "scratch owner":
+        rows[start] = replace(rows[start], owner=site.ssa)
+    elif defect == "foreign tail":
+        other = next(row.pair[0][-1] for row in rows if row.site.ssa == (103 if q28 else 25)
+                     and row.action in ("product_return", "operation_return"))
+        rows[end - 1] = replace(rows[end - 1], allocation=other)
+    with pytest.raises(ValueError, match=expected_error):
+        measurement.reconstruct(0, 0, _renumber_events(rows) if resequence else rows, **mode, strict_drop=True)
 
 
 @pytest.mark.parametrize("mode", REPLAY_MODES)
