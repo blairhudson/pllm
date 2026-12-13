@@ -11,6 +11,7 @@ import pytest
 
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_generated_embeddings as generated
+from examples.benchmarks import openfhe_post_mlp_gain as tail_packed
 from pllm.runtime._authenticated_safetensors import _Bf16RowBinding, _Bf16RowSpan
 from pllm.runtime._authenticated_source_file import _AuthenticatedSourceFile, _SourceFileError
 from test_openfhe_fixed_tail_source import _decimal_residuals
@@ -279,3 +280,189 @@ def test_generated_embedding_failure_withholds_result_and_burns_request(
         _run(642, request, cancelled=cancelled.is_set)
     with pytest.raises(ValueError, match="already spent"):
         _run(642, request)
+
+
+def _output_fixture(directory):
+    staged, _, _ = upstream.generated_control()
+    words = [pack("<f", value) for value in staged[3].flat]
+    assert all(word[:2] == b"\0\0" for word in words)
+    payload = b"".join(word[2:] for word in words)
+    header = b'{"o_proj.weight":{"dtype":"BF16","shape":[128,128],"data_offsets":[0,32768]}}'.ljust(
+        88
+    )
+    raw = pack("<Q", 88) + header + payload
+    path = directory / "generated-q54-o.safetensors"
+    path.write_bytes(raw)
+    return path, raw, staged[3]
+
+
+def _replay_output(request, *, cancelled=None):
+    return generated._replay_generated_output(
+        request,
+        generation=request.generation,
+        grant=request.quote,
+        cancelled=cancelled,
+    )
+
+
+def test_authenticated_output_matches_fixed_schedule(tmp_path, monkeypatch):
+    _, raw, physical = _output_fixture(tmp_path)
+    pin = _Bf16RowBinding(
+        (643).to_bytes(20, "big").hex(),
+        sha256(b"generated-q54-output-v1/642/128x128").digest(),
+        bytes.fromhex("73fefd44556c4c606849ae346d0c31e39601beac8d8874cfe4fb105dc67819bf"),
+        "generated-q54-o.safetensors",
+        len(raw),
+        sha256(raw).digest(),
+        (("o_proj.weight", (128, 128), "BF16"),),
+        tuple(
+            _Bf16RowSpan(
+                "generated.q54.layer0.attention.o_proj",
+                "prefill+decode",
+                "output weight",
+                "o_proj.weight",
+                "BF16-LE-C",
+                (128, 128),
+                first,
+                32,
+            )
+            for first in (0, 32, 64, 96)
+        ),
+    )
+    request = generated._issue_generated_output_request(tmp_path, pin)
+    assert request.quote == type(request.quote)(2, 32865, 6, 12, 786432, 852160, 65848, 98528)
+
+    read, close = _AuthenticatedSourceFile.read_verified, _AuthenticatedSourceFile.close
+    pread, serialize = os.pread, upstream.serialize_candidate
+    replay_rms = tail_packed._replay_rms
+    ranges, retired, io = [], [], []
+    position = 0
+    dense = None
+
+    def record_pread(fd, count, offset):
+        io.append((count, offset))
+        return pread(fd, count, offset)
+
+    def check_read(owner, offset, length, **options):
+        frame = read(owner, offset, length, **options)
+        assert frame == raw[offset : offset + length]
+        ranges.append((offset, length))
+        return frame
+
+    def record_close(owner):
+        retired.append(close(owner))
+        return retired[-1]
+
+    def check_inputs(staged, binding, skip):
+        nonlocal dense
+        assert retired == [True]
+        assert ranges == [(0, 8), (8, 88), *((96 + i * 8192, 8192) for i in range(4))]
+        np.testing.assert_array_equal(staged[3], physical / 32)
+        # Asymmetric coordinates distinguish physical [output,input] from its transpose.
+        assert [pack("<f", physical[r, c])[2:].hex() for r, c in ((0, 1), (1, 0), (32, 0))] == [
+            "603a",
+            "c03a",
+            "f0ba",
+        ]
+        assert np.all(staged[3] * 262144 == np.rint(staged[3] * 262144))
+        dense = np.asarray(_dense_decimal(staged, skip), dtype=np.float64)
+        return serialize(staged, binding, skip)
+
+    def check_residual(source, records, gain, rows):
+        nonlocal position
+        actual = source.reshape(128, 32).T
+        np.testing.assert_allclose(
+            actual[:rows], dense[position : position + rows], rtol=0, atol=2e-15
+        )
+        assert not actual[rows:].any()
+        position += rows
+        return replay_rms(source, records, gain, rows)
+
+    monkeypatch.setattr(os, "pread", record_pread)
+    monkeypatch.setattr(_AuthenticatedSourceFile, "read_verified", check_read)
+    monkeypatch.setattr(_AuthenticatedSourceFile, "close", record_close)
+    monkeypatch.setattr(upstream, "serialize_candidate", check_inputs)
+    monkeypatch.setattr(tail_packed, "_replay_rms", check_residual)
+    report = _replay_output(request)
+    assert io == [(32864, 0), (1, 32864), *([(32864, 0)] * 6)]
+    assert position == 6
+    assert report["status"] == "fixed-token-pass"
+    assert report["upstream"]["status"] == "deterministic-slack"
+    assert max(row["l2_upper"] for row in report["upstream"]["rows"]) <= 2.857e-9
+    assert report["tail"]["checked_terminal_slots"] == 24576
+    with pytest.raises(ValueError, match="already spent"):
+        _replay_output(request)
+    assert len(io) == 8
+
+
+@pytest.mark.parametrize("fault", ["producer", "range", "layout", "order"])
+def test_generated_output_rejects_wrong_span_before_lookup(tmp_path, fault):
+    pin = generated._output_pin()
+    first, *others = pin.spans
+    spans = {
+        "producer": (replace(first, operation="generated.q54.layer0.mlp.down_proj"), *others),
+        "range": (replace(first, first_row=1), *others),
+        "layout": (replace(first, layout="BF16-LE-F"), *others),
+        "order": pin.spans[::-1],
+    }[fault]
+    # No shard exists: getting as far as lookup would raise FileNotFoundError.
+    with pytest.raises(ValueError, match="binding differs|span layout"):
+        generated._issue_generated_output_request(tmp_path, replace(pin, spans=spans))
+
+
+@pytest.mark.parametrize("fault", ["transpose", "mutate", "leaf", "late", "terminal_lookup"])
+def test_generated_output_withholds_result_and_burns_request(tmp_path, monkeypatch, fault):
+    path, raw, physical = _output_fixture(tmp_path)
+    if fault == "transpose":
+        path.write_bytes(raw[:96] + b"".join(pack("<f", x)[2:] for x in physical.T.flat))
+    elif fault == "mutate":
+        path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+
+    request = generated._issue_generated_output_request(tmp_path, generated._output_pin())
+    cancelled = Event()
+    staged_result = False
+    terminal_lookups = 0
+    lookup = generated.source_io._checkpoint_identity
+    pread = os.pread
+    reads = 0
+
+    def finish(*args):
+        nonlocal staged_result
+        assert fault in ("late", "terminal_lookup")
+        staged_result = True
+        if fault == "late":
+            cancelled.set()
+        return {"status": "private staged result"}
+
+    def terminal_lookup(candidate):
+        nonlocal terminal_lookups
+        identity = lookup(candidate)
+        if staged_result:
+            terminal_lookups += 1
+            cancelled.set()
+        return identity
+
+    def mutate_second_window(fd, count, offset):
+        nonlocal reads
+        data = pread(fd, count, offset)
+        reads += 1
+        # Seal and header are valid; present a changed leaf on the second window.
+        return data[:-1] + bytes([data[-1] ^ 1]) if reads == 6 else data
+
+    monkeypatch.setattr(upstream, "_composed_clear", finish)
+    monkeypatch.setattr(generated.source_io, "_checkpoint_identity", terminal_lookup)
+    if fault == "leaf":
+        monkeypatch.setattr(os, "pread", mutate_second_window)
+    match = {
+        "transpose": "whole SHA-256 mismatch",
+        "mutate": "whole SHA-256 mismatch",
+        "leaf": "leaf SHA-256 mismatch",
+        "late": "source operation cancelled",
+        "terminal_lookup": "source operation cancelled",
+    }[fault]
+    with pytest.raises(_SourceFileError, match=match):
+        _replay_output(request, cancelled=cancelled.is_set)
+    assert staged_result == (fault in ("late", "terminal_lookup"))
+    assert terminal_lookups == (fault == "terminal_lookup")
+    with pytest.raises(ValueError, match="already spent"):
+        _replay_output(request)

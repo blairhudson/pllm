@@ -1,4 +1,4 @@
-"""Generated-only compact BF16 input to the clear Q54 discriminator.
+"""Generated-only BF16 inputs to the clear Q54 discriminator.
 
 Deterministic slack does not satisfy the independent protected L2 proof.
 """
@@ -77,9 +77,13 @@ def _pins(seed):
 def _issue_generated_embedding_request(directory, seed, binding):
     """Admit only a generated pin; inspect metadata after validating the claim."""
     pin, _, _ = _pins(seed)
+    return _issue_generated_request(directory, binding, pin, _HEADER_BYTES)
+
+
+def _issue_generated_request(directory, binding, pin, header_bytes):
     claim, _, _ = _snapshot_row_bundle(binding)
     if claim != pin:
-        raise ValueError("generated Q54 embedding binding differs")
+        raise ValueError(f"generated Q54 {pin.spans[0].role} binding differs")
     logical = directory / pin.shard_name
     path = logical.resolve(strict=True)
     row = _SelectedFile(
@@ -94,7 +98,7 @@ def _issue_generated_embedding_request(directory, seed, binding):
         row,
         logical_path=str(logical),
         logical_identity=source_io._checkpoint_identity(logical),
-        header_limit=_HEADER_BYTES,
+        header_limit=header_bytes,
     )
 
 
@@ -116,6 +120,79 @@ def _discriminate_generated_embeddings(seed, request, *, generation, grant, canc
         if sha256(wire).hexdigest() != wire_sha:
             raise ValueError("generated Q54 upstream wire differs")
         return upstream.discriminate(staged, source, skip, wire)
+
+    return request.consume(
+        pin, generation=generation, grant=grant, cancelled=cancelled, finish=finish
+    )
+
+
+_OUTPUT_SHAPE = (128, 128)
+_OUTPUT_WINDOW = 32
+_OUTPUT_HEADER_BYTES = 88
+_OUTPUT_PRODUCER = "generated.q54.layer0.attention.o_proj"
+_OUTPUT_OPERANDS_SHA = "98777c568b7c4591dd096cb446e9146ece01736c301dabca8329977e03da3e41"
+_OUTPUT_WIRE_SHA = "29b5f198fdd41f71e6ebef651e95b5527ceb83b5e0fe69655323ab305ffa7d1b"
+
+
+def _output_pin():
+    # Physical O is [output, input]. The producer is shared by all 4+1+1 phases.
+    name = "o_proj.weight"
+    return _Bf16RowBinding(
+        f"{643:040x}",
+        sha256(b"generated-q54-output-v1/642/128x128").digest(),
+        sha256(
+            b"q54-generated-composition/643/layer0/o-proj/output-input/4+1+1/o-div-32/32-rows-per-frame/v1"
+        ).digest(),
+        "generated-q54-o.safetensors",
+        8 + _OUTPUT_HEADER_BYTES + 2 * 128 * 128,
+        bytes.fromhex("2cac954767ccdae206c9b1901d9272b387b7fd113b63d616a2b8e50ce1ad9046"),
+        ((name, _OUTPUT_SHAPE, "BF16"),),
+        tuple(
+            _Bf16RowSpan(
+                _OUTPUT_PRODUCER,
+                "prefill+decode",
+                "output weight",
+                name,
+                "BF16-LE-C",
+                _OUTPUT_SHAPE,
+                first,
+                _OUTPUT_WINDOW,
+            )
+            for first in range(0, _OUTPUT_SHAPE[0], _OUTPUT_WINDOW)
+        ),
+    )
+
+
+def _issue_generated_output_request(directory, binding):
+    return _issue_generated_request(directory, binding, _output_pin(), _OUTPUT_HEADER_BYTES)
+
+
+def _replay_generated_output(request, *, generation, grant, cancelled=None):
+    """Replay the existing generated fixed schedule with authenticated O/32."""
+    if type(request) is not _Bf16RowRequest:
+        raise TypeError("expected a generated BF16 row request")
+    pin = _output_pin()
+
+    def finish(frames):
+        output = np.empty(_OUTPUT_SHAPE, dtype=np.float32)
+        words = output.view(np.uint32)
+        for span, frame in zip(pin.spans, frames, strict=True):
+            target = words[span.first_row : span.first_row + span.row_count]
+            target[:] = np.frombuffer(frame, dtype="<u2").reshape(target.shape)
+        words <<= 16
+        output /= 32
+
+        generated, _, skip = upstream._generated_composition_operands()
+        _, source, _ = _pins(643)
+        binding = FixedTailSource(
+            source.tokens, source.positions, source.phases, _OUTPUT_OPERANDS_SHA
+        )
+        staged = (*generated[:3], output, *generated[4:])
+        del generated
+        wire = upstream.serialize_candidate(staged, binding, skip)
+        if sha256(wire).hexdigest() != _OUTPUT_WIRE_SHA:
+            raise ValueError("generated Q54 O/32 upstream wire differs")
+        return upstream._composed_clear(staged, binding, skip, wire)
 
     return request.consume(
         pin, generation=generation, grant=grant, cancelled=cancelled, finish=finish
