@@ -881,12 +881,51 @@ def test_q54_delayed_value_clear_matches_all_terminal_words(sealed):
         selector="delayed-product-rescale", route=upstream.TailProfile.CONTINUATION_PRE64,
     )
     assert [terminal.size for terminal in terminals] == [8192] * 3
-    assert [quote["output_towers"] for quote in quotes] == [21] * 3
-    assert [quote["live_towers"] for quote in quotes] == [402] * 3
-    assert [quote["live_tower_cap"] for quote in quotes] == [430] * 3
+    for heads in quotes:
+        assert [quote["output_towers"] for quote in heads] == [21, 21]
+        assert [quote["live_towers_after_drop"] for quote in heads] == [411, 388]
+        assert [quote["live_towers"] for quote in heads] == [412, 389]
+        assert [quote["live_tower_cap"] for quote in heads] == [430, 430]
 
 
-def test_q54_delayed_value_cannot_reuse_packed_block_ownership(sealed):
+def test_q54_delayed_value_order_recomputes_distinct_owner_peaks(sealed):
+    candidate, _, _ = sealed
+    original = tuple(range(3, 139))
+    first_only = (*range(3, 34), 46, *range(34, 46), *range(47, 139))
+    both = (*range(3, 34), 46, 47, *range(34, 46), *range(48, 139))
+    assert both == upstream._DELAYED_VALUE_ORDER
+    for _, _, _, program, _ in candidate.phases:
+        records = upstream._audit_packed_wire(program, "test")
+        nodes = {ssa: unpack_from("<HHH", record) for ssa, record in enumerate(records, 3)}
+        assert (nodes[46], nodes[47]) == ((0, 29, 31), (0, 46, 33))
+        for order, expected in ((original, (488, 465)), (first_only, (449, 426)), (both, (411, 388))):
+            towers = {0: 43, 1: 43, 2: 24}
+            last = {}
+            pre_drop = {}
+            for position, ssa in enumerate(order):
+                op, left, rhs = nodes[ssa]
+                deps = (left, rhs) if op in (0, 1) else (left,)
+                for dep in deps:
+                    last[dep] = position
+                pre_drop[ssa] = min(towers[dep] for dep in deps)
+                drop = (op in (1, 3) and ssa != 126) or ssa == 133
+                towers[ssa] = pre_drop[ssa] - drop
+            allocated = {0, 1, 2}
+            peak = raw_peak = 0
+            for position, ssa in enumerate(order):
+                # Borrowed K/V are already counted once. Keep them after
+                # last SSA use; add the distinct sibling only at the end.
+                live = sum(towers[dep] for dep in allocated)
+                peak = max(peak, live + towers[ssa])
+                raw_peak = max(raw_peak, live + pre_drop[ssa])
+                allocated.add(ssa)
+                allocated.difference_update(dep for dep in last if last[dep] == position and dep not in (1, 2))
+            assert tuple(peak + sibling for sibling in (43, 20)) == expected
+            if order == both:
+                assert (raw_peak + 43, raw_peak + 20) == (412, 389)
+
+
+def test_q54_delayed_value_refuses_original_packed_block_ownership(sealed):
     candidate, _, _ = sealed
     # The block retains resident K/V across both head calls. Head zero also
     # retains head one's query; head one retains the first output projection.
@@ -905,6 +944,40 @@ def test_q54_delayed_value_cannot_reuse_packed_block_ownership(sealed):
                     program, "Q54 delayed value with block owners", input_towers, upstream.CONTEXT_TOWERS,
                     tower_cap=remaining, **arguments,
                 )
+
+
+def test_q54_delayed_value_execution_refuses_order_dependency_coowner_and_pin_drift(sealed):
+    candidate, _, _ = sealed
+    program = candidate.phases[0][3]
+    records = upstream._audit_packed_wire(program, "test")
+    order = upstream._DELAYED_VALUE_ORDER
+    remap = {ssa: index for index, ssa in enumerate((0, 1, 2, *order))}
+    for ssa, remapped in upstream._ordered_packed_records(records, 3, order):
+        record = records[ssa - 3]
+        op, left, rhs = unpack_from("<HHH", record)
+        assert remapped == pack("<HHH", op, remap[left], remap[rhs] if op in (0, 1) else rhs) + record[6:]
+    swapped = (*order[:31], 47, 46, *order[33:])
+    with pytest.raises(ValueError, match="dependency is not available"):
+        upstream._ordered_packed_records(records, 3, swapped)
+    duplicate = (*order[:31], 46, 46, *order[33:])
+    with pytest.raises(ValueError, match="invalid packed execution permutation"):
+        upstream._ordered_packed_records(records, 3, duplicate)
+    with pytest.raises(ValueError, match="execution order differs"):
+        upstream._check_delayed_value_order(program, tuple(range(3, 139)))
+    with pytest.raises(ValueError, match="program pin differs"):
+        upstream._check_delayed_value_order(program[:-1] + bytes([program[-1] ^ 1]), order)
+
+    schedule = upstream._delayed_value_schedule(program)
+    arguments = dict(
+        operation_cap=144, tower_cap=430, retained_values=2, retained_inputs=(1, 2),
+        external_towers=43, execution_order=order, value_schedule={step.ssa: step for step in schedule},
+    )
+    for drift in ({"retained_inputs": (1,)}, {"retained_inputs": (1, 2, 2)},
+                  {"external_towers": 0}, {"retained_values": 1}):
+        with pytest.raises(ValueError, match="coowners differ"):
+            upstream._packed_admission(program, "test", (43, 43, 24), 21, **(arguments | drift))
+    with pytest.raises(ValueError, match="state or reduction order differs"):
+        upstream._packed_admission(program, "test", (43, 43, 24), 21, **(arguments | {"value_schedule": {}}))
 
 
 def test_q54_bound_source_assumptions_refuse_region_drift():

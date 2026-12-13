@@ -157,17 +157,46 @@ def _audit_packed_wire(program, label):
     return records
 
 
+def _ordered_packed_records(records, input_count, order):
+    original = range(input_count, input_count + len(records))
+    if order is None:
+        return zip(original, records, strict=True)
+    if len(order) != len(records) or set(order) != set(original) or order[-1] != original[-1]:
+        raise ValueError("invalid packed execution permutation")
+    remap = {i: i for i in range(input_count)}
+    ordered = []
+    for ssa in order:
+        record = records[ssa - input_count]
+        op, left, rhs = unpack_from("<HHH", record)
+        if left not in remap or (op in (0, 1) and rhs not in remap):
+            raise ValueError("packed execution dependency is not available")
+        ordered.append((ssa, pack("<HHH", op, remap[left], remap[rhs] if op in (0, 1) else rhs) + record[6:]))
+        remap[ssa] = len(remap)
+    return ordered
+
+
 def _packed_admission(
     program, label, inputs, terminal, *, operation_cap, tower_cap, retained_values=0, retained_inputs=(),
-    value_schedule=None,
+    value_schedule=None, execution_order=None, external_towers=0,
 ):
     """Quote serialized SSA with the parser's reservation and last-use rules."""
     records = _audit_packed_wire(program, label)
     if not 0 < len(records) <= operation_cap:
         raise ValueError(f"{label} packed operation limit exceeded")
+    if execution_order is not None:
+        _check_delayed_value_order(program, execution_order)
+        if value_schedule != {step.ssa: step for step in _delayed_value_schedule(program)}:
+            raise ValueError("generated Q54 delayed value state or reduction order differs")
+        if (inputs != (SCORE_TOWERS, SCORE_TOWERS, VALUE_TOWERS) or terminal != CONTEXT_TOWERS
+                or retained_inputs != (1, 2) or retained_values != 2
+                or external_towers not in (SCORE_TOWERS, RESIDUAL_TOWERS)
+                or tower_cap != _ATTENTION_LIVE_TOWERS):
+            raise ValueError("generated Q54 delayed value coowners differ")
+    elif external_towers:
+        raise ValueError("external towers require delayed value execution order")
     towers, operands, rotations, temporary = list(inputs), [], set(), []
-    for record in records:
-        step = None if value_schedule is None else value_schedule.get(len(towers))
+    for ssa, record in _ordered_packed_records(records, len(inputs), execution_order):
+        step = None if value_schedule is None else value_schedule.get(ssa)
         op, left, rhs = unpack_from("<HHH", record)
         deps = (left, rhs) if op in (0, 1) else (left,)
         if op > 6 or max(deps) >= len(towers) or (op not in (0, 1, 5) and rhs):
@@ -185,17 +214,22 @@ def _packed_admission(
             raise ValueError(f"{label} packed plan exhausts the entry basis")
         towers.append(level)
         operands.append(deps)
-        temporary.append(0 if step is None else len(step.before_reduce.q) - level)
+        if step is not None:
+            temporary.append(len(step.before_reduce.q) - level)
+        else:
+            # Charge the unreduced result before retiring either operand.
+            temporary.append(int(execution_order is not None and op in (1, 3)))
     uses = Counter(i for deps in operands for i in deps)
     if towers[-1] != terminal or any(not uses[i] for i in range(len(towers) - 1)):
         raise ValueError(f"{label} packed terminal or operand use differs")
     uses.update(retained_inputs)
 
-    live, live_towers = len(inputs) + retained_values, sum(inputs)
-    peak, peak_towers = live, live_towers
+    live, live_towers = len(inputs) + retained_values, sum(inputs) + external_towers
+    peak, peak_towers, peak_after_drop = live, live_towers, live_towers
     for level, deps, extra in zip(towers[len(inputs):], operands, temporary, strict=True):
         live += 1
         live_towers += level
+        peak_after_drop = max(peak_after_drop, live_towers)
         peak, peak_towers = max(peak, live), max(peak_towers, live_towers + extra)
         for i in deps:
             uses[i] -= 1
@@ -209,6 +243,7 @@ def _packed_admission(
         "live_values": peak, "live_value_cap": _LIVE_VALUES, "live_towers": peak_towers, "live_tower_cap": tower_cap,
         "input_towers": list(inputs), "output_towers": terminal,
         "plan_bytes": len(program), "logical_rotations": sorted(rotations),
+        **({"live_towers_after_drop": peak_after_drop} if execution_order is not None else {}),
     }
 
 
@@ -373,6 +408,12 @@ _Q24_MODULI = (
 )
 _Q24_SCALE = float.fromhex("0x1.0002d99f18ca4p+42")
 _Q23_SCALE = float.fromhex("0x1.0002d23e318afp+42")
+_DELAYED_VALUE_ORDER = (*range(3, 34), 46, 47, *range(34, 46), *range(48, 139))
+_DELAYED_VALUE_PROGRAMS = (
+    "8f58bb312c4f6850675863858c94e34d6251ea726af8f322346bc93224db9f9b",
+    "475cfb5c3f34b3b2de2f1c5140de41836454b9f3d1dedb4f537d6b3b3576cce9",
+    "417002ea0c7fa498e580834883493041cd542c25b99551067c5b399b3049783e",
+)
 
 
 @dataclass(frozen=True)
@@ -428,19 +469,29 @@ def _check_delayed_value_schedule(data, schedule):
     return {step.ssa: step for step in schedule}
 
 
-def _program(data, inputs, towers, terminal, *, rows, prefix=None, value_schedule=None):
+def _check_delayed_value_order(data, order):
+    if sha256(data).hexdigest() not in _DELAYED_VALUE_PROGRAMS:
+        raise ValueError("generated Q54 delayed value program pin differs")
+    if order != _DELAYED_VALUE_ORDER:
+        raise ValueError("generated Q54 delayed value execution order differs")
+
+
+def _program(data, inputs, towers, terminal, *, rows, prefix=None, value_schedule=None, execution_order=None):
     records, end = _records(data, 0, unpack_from("<H", data)[0])
     if end != len(data):
         raise ValueError("fixed upstream packed program length differs")
     if value_schedule is not None:
+        _check_delayed_value_order(data, execution_order)
         value_schedule = _check_delayed_value_schedule(data, value_schedule)
+    elif execution_order is not None:
+        raise ValueError("generated Q54 delayed value execution needs the state schedule")
     values, levels = list(inputs), list(towers)
     active = np.tile(_layout(rows, prefix)[1].ravel(), SLOTS // STRIDE) if prefix is not None else None
     centered, denominators = None, []
     rms_coordinate = None
     mean = None
-    for record in records:
-        step = None if value_schedule is None else value_schedule.get(len(values))
+    for ssa, record in _ordered_packed_records(records, len(inputs), execution_order):
+        step = None if value_schedule is None else value_schedule.get(ssa)
         op, left, rhs = unpack_from("<HHH", record)
         a = values[left]
         level = levels[left]
@@ -583,14 +634,20 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
         if early_value:
             attention = _early_value_program(attention)
         if delayed_value:
+            if sha256(attention).hexdigest() != _DELAYED_VALUE_PROGRAMS[ordinal]:
+                raise ValueError("generated Q54 delayed value phase program pin differs")
             schedule = _delayed_value_schedule(attention)
-            replay_state["value_schedule"] = schedule
-            # Logical SSA ownership only; widened physical rotation and
-            # key-switch scratch are outside this CPU quote.
-            quotes[ordinal]["delayed_value_logical_attention"] = _packed_admission(
-                attention, "Q54 delayed value", (SCORE_TOWERS, SCORE_TOWERS, VALUE_TOWERS), CONTEXT_TOWERS,
-                operation_cap=_ATTENTION_OPERATIONS, tower_cap=_ATTENTION_LIVE_TOWERS, retained_values=2,
-                value_schedule={step.ssa: step for step in schedule},
+            replay_state.update(value_schedule=schedule, execution_order=_DELAYED_VALUE_ORDER)
+            # Borrowed K/V remain live for both heads. Each head has one
+            # distinct caller-owned tile; physical scratch is separate.
+            quotes[ordinal]["delayed_value_logical_attention"] = tuple(
+                _packed_admission(
+                    attention, "Q54 delayed value", (SCORE_TOWERS, SCORE_TOWERS, VALUE_TOWERS), CONTEXT_TOWERS,
+                    operation_cap=_ATTENTION_OPERATIONS, tower_cap=_ATTENTION_LIVE_TOWERS, retained_values=2,
+                    retained_inputs=(1, 2), external_towers=external_towers,
+                    value_schedule={step.ssa: step for step in schedule}, execution_order=_DELAYED_VALUE_ORDER,
+                )
+                for external_towers in (SCORE_TOWERS, RESIDUAL_TOWERS)
             )
         normalized, rms_coordinate, _ = _program(norm, (_point(source),), (Q,), RMS_TOWERS, rows=rows)
         if normalized is None:
@@ -674,7 +731,10 @@ def _generated_q54_delayed_value_clear(staged, binding, skip, fixture, *, select
     candidate = _checked_generated_candidate(staged, binding, skip)
     _split_generated_candidate(candidate)
     original = _generated_q54_fourfold_clear(staged, binding, candidate, fixture)
+    checks = [(phase["rms_coordinate"], phase["heads"]) for phase in candidate.quotes]
     delayed = _generated_q54_fourfold_clear(staged, binding, candidate, fixture, delayed_value=True)
+    if checks != [(phase["rms_coordinate"], phase["heads"]) for phase in candidate.quotes]:
+        raise ValueError("generated Q54 delayed value interval checks differ")
     _check_q54_clear_terminals(original, delayed, "delayed value")
     return delayed, tuple(phase["delayed_value_logical_attention"] for phase in candidate.quotes)
 
