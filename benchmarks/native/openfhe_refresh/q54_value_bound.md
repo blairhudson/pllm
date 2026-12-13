@@ -448,3 +448,39 @@ cuts, respectively. The toy switch oracle passed all 30 cases; the public
 integer lift benchmark reproduced 42 fits with no rejection or unresolved
 refusal. These checks leave the live assumptions and proof obligations
 unchanged.
+
+### Local native parity qualification
+
+One staged qualification ran from clean detached
+`ade70be7244431552868ed74ac4602d52738ec7d` with pinned serial native64
+OpenFHE 1.6.1. Release CMake and locked offline Rust 1.85.1 Release `-j1`
+builds exited zero. The Cargo-reported test artifact
+`pllm_openfhe_refresh_probe-96fb83a4801b0535` passed the exact
+`generated_q54_role_tests::only_exact_role_shapes_are_accepted` test.
+The separately linked fixture passed `check_q54_generated_parser` with
+both pinned mode-0400 inputs and `check_generated_q54_reply_retirement`
+without inputs. Both emitted their exact `PASS <selector>` line, LF and
+EOF, and retired under the supervisor. Sampled peaks were 910,491,648 and
+599,736,320 bytes, respectively, with no swap growth.
+
+The single full-fixture `--generated-q54-rotation-parity-probe` draw
+published `same_operand_rotation_parity: true` in 1,350.88 s with the
+2,700 s deadline. Report acceptance required both exact zero role exits,
+EOF and retirement. The supervisor reported no failure or cleanup error;
+the post-run scan found no matching process, scratch was empty, and
+source, executable and input pins held.
+
+At the 9,370,016,708-byte launch floor, 1 GiB ongoing reserve, 8 GiB
+sampled RSS ceiling and 3 GiB scratch floor, observed pressure stayed
+normal and both swap growth counters were zero. Sampled aggregate RSS
+peaked at 5,684,740,096 bytes, leaving 2,905,194,496 bytes below the cap.
+Minimum sampled availability was 12,318,457,856 bytes, leaving
+11,244,716,032 bytes above the ongoing reserve. These are sampled
+measurements for this draw.
+
+The independent 24,576-slot verdict was `numeric_pass: false`. RMS and
+padding missed in all three phases; MLP passed in all three. Maximum RMS
+relative L2 was `2.391551271696057e-7` against `1e-7`; maximum MLP
+absolute error was `1.4298872847481187e-6` against `5e-5`. No second draw
+was made. The one-site ciphertext equality does not certify live
+key-switch error or the actual lift and secret bounds.
