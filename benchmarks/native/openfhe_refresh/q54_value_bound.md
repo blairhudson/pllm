@@ -810,10 +810,18 @@ The clear replay checked six rows and all 24,576 terminal words, with
 bitwise equality to the original fourfold replay and exact-zero
 padding. Negative controls reject wrong limb count/order, component
 count, degree, scale, physical switch order, early/missing/repeated
-reduction and wrong selector or route. The logical attention quote with
-retained K/V aliases is 445 towers in each phase. This quote covers SSA
-ownership, not Q24 physical rotation copy overlap, key-switch scratch,
-measured residency or memory admission.
+reduction and wrong selector or route. The logical attention quote is
+402 towers in each phase against the unchanged cap of 430, assuming
+ordinary SSA retirement. Holding K/V aliases instead takes 445 and is
+rejected; the independent co-ownership estimate of 488 also exceeds
+the cap.
+
+The independent source-based memory audit (`ctx_3096f36740c5`) quotes
+308/416 MiB rotation scratch, 390/416 MiB product scratch and
+7,907,067,180 B combined after margin. These are conditional estimates
+relying on existing retirement and context/cache charges. No measured
+residency or memory admission is established. The selector-7 prefix-5
+aggregate diagnostics do not localize the RMS error.
 
 The independent rerun of
 `/usr/bin/time -l python3 -IB target/q24-chain.LslaAc/chain.py`

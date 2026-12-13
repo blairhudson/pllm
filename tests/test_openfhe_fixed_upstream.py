@@ -854,6 +854,14 @@ def test_q54_delayed_value_contract_refuses_state_and_schedule_drift(sealed):
                 upstream._check_delayed_value_schedule(program, wrong)
         with pytest.raises(ValueError, match="value suffix differs"):
             upstream._delayed_value_schedule(upstream._early_value_program(program))
+        with pytest.raises(ValueError, match="445/430 towers"):
+            upstream._packed_admission(
+                program, "Q54 delayed value",
+                (upstream.SCORE_TOWERS, upstream.SCORE_TOWERS, upstream.VALUE_TOWERS), upstream.CONTEXT_TOWERS,
+                operation_cap=upstream._ATTENTION_OPERATIONS, tower_cap=upstream._ATTENTION_LIVE_TOWERS,
+                retained_values=2, retained_inputs=(1, 2),
+                value_schedule=upstream._check_delayed_value_schedule(program, schedule),
+            )
 
 
 @pytest.mark.parametrize(("selector", "route"), [
@@ -874,7 +882,8 @@ def test_q54_delayed_value_clear_matches_all_terminal_words(sealed):
     )
     assert [terminal.size for terminal in terminals] == [8192] * 3
     assert [quote["output_towers"] for quote in quotes] == [21] * 3
-    assert [quote["live_towers"] for quote in quotes] == [445] * 3
+    assert [quote["live_towers"] for quote in quotes] == [402] * 3
+    assert [quote["live_tower_cap"] for quote in quotes] == [430] * 3
 
 
 def test_q54_bound_source_assumptions_refuse_region_drift():

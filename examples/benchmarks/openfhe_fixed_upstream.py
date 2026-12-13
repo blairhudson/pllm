@@ -589,8 +589,7 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
             # key-switch scratch are outside this CPU quote.
             quotes[ordinal]["delayed_value_logical_attention"] = _packed_admission(
                 attention, "Q54 delayed value", (SCORE_TOWERS, SCORE_TOWERS, VALUE_TOWERS), CONTEXT_TOWERS,
-                operation_cap=_ATTENTION_OPERATIONS, tower_cap=_ATTENTION_LIVE_TOWERS + SCORE_TOWERS + VALUE_TOWERS,
-                retained_values=2, retained_inputs=(1, 2),
+                operation_cap=_ATTENTION_OPERATIONS, tower_cap=_ATTENTION_LIVE_TOWERS, retained_values=2,
                 value_schedule={step.ssa: step for step in schedule},
             )
         normalized, rms_coordinate, _ = _program(norm, (_point(source),), (Q,), RMS_TOWERS, rows=rows)
