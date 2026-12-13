@@ -4,6 +4,8 @@
 use super::{binding, material_wire, quote, CoefficientCarryRole, Context, Error, PublicSchedule};
 use sha2::{Digest, Sha256};
 
+mod delivery;
+
 const LANES: u64 = 256; // Generated packed addresses (polynomial 0, coefficient 0..256).
 const MAX_LIFETIME_NS: u64 = 60_000_000_000;
 const DOMAIN: &[u8] = b"pllm.bumblebee.native_role_packet.v1\0";
@@ -78,10 +80,7 @@ impl ExpectedRole {
             return Err(Error::Context);
         }
         let role = self.role.circuit_id();
-        let packet_bytes = quote(schedule)?.key_bytes[usize::from(role)]
-            .checked_add(material_wire::ENVELOPE_BYTES)
-            .ok_or(Error::Resource)?;
-        let packet_bytes = u32::try_from(packet_bytes).map_err(|_| Error::Resource)?;
+        let packet_bytes = self.packet_bytes(schedule)?;
         let mut aad = [0; AAD_BYTES];
         let mut tail = &mut aad[..];
         for field in [
@@ -100,6 +99,14 @@ impl ExpectedRole {
             tail = rest;
         }
         Ok(aad)
+    }
+
+    fn packet_bytes(&self, schedule: &PublicSchedule) -> Result<u32, Error> {
+        let role = usize::from(self.role.circuit_id());
+        let bytes = quote(schedule)?.key_bytes[role]
+            .checked_add(material_wire::ENVELOPE_BYTES)
+            .ok_or(Error::Resource)?;
+        u32::try_from(bytes).map_err(|_| Error::Resource)
     }
 }
 

@@ -108,6 +108,50 @@ controls establish otherwise. Review descriptor inheritance, restrict debugging
 and dumps, and explicitly accept residual kernel copies before implementation;
 memory locking alone would not remove them.
 
+## Staged receive and macOS custody review
+
+`admission/delivery.rs` stages a single fixed-size receive attempt against the
+independently built pin and generated schedule. The slot becomes terminal
+before allocation or I/O, so deadlines, truncation, trailing bytes and
+allocation failure cannot be retried or used to select another reservation.
+`MaterialPacket::read_reserved` receives the ciphertext directly into its
+bounded, zeroizing backing; a separate inline lease covers the tag and frame
+owner. Successful framing yields only a private `SealedDelivery`; there is
+no authenticated import or key/FD adapter. Local fixture tests compare the
+candidate with bytes already in trusted custody and restore the original
+owner. Their fixed tag marker is test data, not authentication.
+
+`Cargo.lock` has AES and zeroization but no `aead`, ChaCha20-Poly1305,
+AES-GCM, ring, rustls, or OpenSSL wrapper. `uv.lock` has Python
+`cryptography`, used by the sealed-state/tape paths; moving native material or
+keys through those paths would change custody. Apple SDK availability is not
+a reviewed binding or feature graph. The RustCrypto dependency and its
+zeroization feature graph still need approval; no dependency was added.
+
+The Python `LocalRoleStop` socketpair (`python/pllm/runtime/_local_role_stop.py`)
+provides a useful precedent for per-spawn allowlists, endpoint retirement and
+deadline-bound exact reads plus EOF. It is a control exchange, not private
+native key delivery. `shared_session.py` binds an already transport-authenticated
+identity and does not create one. Native
+`crates/pllm-core/src/fd_close_once.rs` provides explicit Darwin close custody,
+including an `Unknown` state on failed close; it neither creates nor confines
+inherited endpoints. The macOS SDK declares `POSIX_SPAWN_CLOEXEC_DEFAULT` and
+explicit spawn file actions; declaration alone does not qualify descriptor
+inheritance or isolation.
+
+Review a trusted native launcher with a close-on-exec-default spawn and an
+explicit FD allowlist for each child. Confirm atomic creation or serialization
+of all descriptor creation and spawn in that launcher, fixed child descriptor
+mapping, original-end closure, and child close-on-exec flags before any further
+exec. Validate actual FD type and direction as checks on the launch wiring.
+They do not identify the peer or prove custody. Qualify the allowlist and its
+unused-FD canary in both children, use separate restricted role identities
+with cross-role inspection denied, and verify core-dump restrictions, process
+ownership and retirement. An ordinary same-UID spawn is insufficient evidence.
+The approved confinement/launcher mechanism and acceptance of residual kernel
+key copies are still open. Do not adapt the receive slot to a raw FD until
+those assumptions are resolved.
+
 ## Validation
 
 At `1674b587`, the existing lock passed all ten
@@ -130,3 +174,50 @@ replay, expiry, extra descriptor inheritance, early EOF, blocked/partial I/O,
 allocation failure, and cancellation before the completion barrier. Assert that
 rejected deliveries cannot restore/activate material and that neither role
 publishes a share on terminal failure.
+
+### Next native slot: generated fixture only
+
+After native execution is authorized, run the current source-only regressions
+with Rust 1.85.1 and a disposable Cargo target directory:
+
+```sh
+RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build_dir" \
+  cargo +1.85.1 test --locked -j 1 -p pllm-garble --lib \
+  shared_circuit::generated_role_packet -- --test-threads=1
+```
+
+The following isolated test is the acceptance design for the later AEAD and
+launcher implementation; no executable two-process entry point is present yet.
+
+1. The trusted test parent acts as issuer and launcher. Spawn exactly two
+   distinct role processes, Provider and Client, with separate recipient pins,
+   keys and one-way key/sealed-packet descriptors. Pin a fresh shared issuance
+   and a host-monotonic deadline before delivery. Supply only the role's local
+   words and exact links; close each parent copy of a child endpoint. Exercise a
+   sentinel descriptor that must appear in neither child. Before real fixture
+   bytes, demonstrate that one role cannot use or inspect the other role's FD
+   or process. No checkpoint, serving path, or Python secret handling.
+2. For the success case, pass RFC 8439 §2.8.2 on the same AEAD backend, then send
+   10,224 Provider bytes and 28,673 Client bytes, each followed by EOF on its
+   own packet pipe. Import exactly once per role with no plaintext
+   candidate-byte copy; exchange the carry frames Provider `[78, 5118]`,
+   Client `[183, 78]` on the designated peer link. Use local phases Provider
+   `4722344527977009809792`, Client `1267804416154685797944`. Release a single
+   test-oracle observation only after authenticated DONE for both roles,
+   output custody and both child exits are confirmed; compare their ring-64
+   sum to `exact_oracle`. Keep keys, packets, shares and inputs off stdio and
+   out of diagnostics.
+3. Use a fresh launch and fresh keys per negative case. Substitute the other
+   recipient key and vary pinned issuer, recipient, role, issuance, request
+   and schedule one at a time. Flip one ciphertext byte and one tag byte in
+   separate runs. Test short/long key, short/trailing packet, withheld EOF
+   after full bytes, partial I/O expiry, allocation refusal, duplicate request
+   and replay. A same-launch replay must fail before reading/decoding again;
+   a prior-launch replay must fail under the new independent key and pins.
+   Confirm zero restored roles for rejected deliveries on the affected side.
+4. Cancel or corrupt the final Client-bound peer frame after Provider
+   completes locally. Require no joint result or share publication. On each
+   terminal path, erase userspace owners, close descriptors, and reap both
+   children before refund. A failed or ambiguous close retains custody and
+   blocks refund until independently resolved. Record only public outcome
+   counters and byte geometry; check no lingering owned processes.
