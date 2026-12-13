@@ -123,6 +123,43 @@ def test_generated_gates_exact_boundary_and_local_wrap():
                and p.wrap_bits >= 1816 for p in (*stock, *raw))
 
 
+def test_returned_phases_and_nested_boundaries_are_caller_owned():
+    original = qkv.replay()
+    stock, raw = qkv.replay()
+    assert (stock, raw) == original
+    for phase in (*stock, *raw):
+        for field in ("clear_extent", "selected_floor", "baby_only", "global_floor", "global_slope"):
+            getattr(phase, field)._numerator = 0
+        object.__setattr__(phase, "prefix", -1)
+        if phase.boundary is not None:
+            phase.boundary.slope._numerator = 0
+            phase.boundary.constant._numerator = 0
+            object.__setattr__(phase.boundary, "slot", -1)
+    assert (stock, raw) != original
+    assert qkv.replay() == original
+
+
+def test_warm_replay_rechecks_provider_and_schedule(tmp_path, monkeypatch):
+    source = qkv.base._PROVIDER.read_text()
+    provider = tmp_path / "provider_probe.cpp"
+    provider.write_text(source)
+    monkeypatch.setattr(qkv.base, "_PROVIDER", provider)
+    original = qkv.replay()
+
+    stride = "unary_dense_stride = 4"
+    assert source.count(stride) == 1
+    provider.write_text(source.replace(stride, "unary_dense_stride = 8"))
+    with pytest.raises(ValueError, match="Q54 QKV unary dense geometry differs"):
+        qkv.replay()
+
+    provider.write_text(source)
+    with monkeypatch.context() as changed:
+        changed.setattr(qkv.U, "QKV_TOWERS", 43)
+        with pytest.raises(ValueError, match="wrong generated QKV phase/state schedule"):
+            qkv.replay()
+    assert qkv.replay() == original
+
+
 def test_generated_gamma_mask_weights_and_projection_padding(monkeypatch):
     u = qkv.U
     staged, binding, skip = u._generated_composition_operands()

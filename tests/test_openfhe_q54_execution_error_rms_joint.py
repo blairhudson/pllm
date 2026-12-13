@@ -91,6 +91,20 @@ def test_returned_fraction_tampering_cannot_turn_failing_cap_into_pass():
     assert joint.secret_limit() == F(*limit)
 
 
+def test_qkv_tampering_cannot_poison_cold_joint_inputs():
+    joint._input_values.cache_clear()
+    _, raw = joint.qkv.replay()
+    for phase in raw:
+        phase.selected_floor._numerator = 0
+        phase.selected_floor._denominator = 1
+    assert all(phase.selected_floor == 0 for phase in raw)
+
+    replay = joint.compare(12500)
+    assert not replay.passes
+    assert ceil(replay.selected_radius * 10**12) == 8758669
+    assert floor(joint.secret_limit() * 10**6) == 10163078128
+
+
 @pytest.mark.parametrize(("before", "after", "error"), [
     ("unary_dense_stride = 4", "unary_dense_stride = 8", "Q54 QKV unary dense geometry differs"),
     ("case KeyStage::Norm: return {4, 32, 64, 256, 512, 2048};",

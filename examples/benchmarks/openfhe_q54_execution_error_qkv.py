@@ -391,9 +391,8 @@ def _phase(arm, prefix, box, diags, clear, pre_bias, slots_v):
                  _local_wrap(arm, box, clear, diags, wrap_radius))
 
 
-@cache
 def replay():
-    """Reproduce both arm envelopes serially without retaining physical traces."""
+    """Validate live pins and build fresh caller-owned envelopes for both arms."""
     _check_source(base._PROVIDER.read_text())
     require((U.Q, U.RMS_TOWERS, U.QKV_TOWERS, U.TWO_DECODE_SHAPES)
             == (54, 45, 44, ((4, 4), (1, 5), (1, 6))), "wrong generated QKV phase/state schedule")
