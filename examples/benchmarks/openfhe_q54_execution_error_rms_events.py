@@ -7,7 +7,7 @@ separately for later residual analysis. No finite-error, remainder, plaintext
 encoding, ingress, no-wrap or native qualification follows from this pilot.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from fractions import Fraction as F
 from functools import cache
 from hashlib import sha256
@@ -22,7 +22,7 @@ from examples.benchmarks import openfhe_q54_execution_error_energy as energy
 U, require = energy.U, energy.require
 CUT, OUTPUT = 33, 71
 UNIT = 4_398_000_000_000
-LIMIT = F("18.75")
+LIMIT = 18.75  # Exact binary64 dyadic; immutable.
 STAGE = "input_norm"
 PRODUCTS = (
     33, 34, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46, 47, 48,
@@ -67,6 +67,11 @@ class Drop:
         return self.stage, self.phase, self.ssa, self.edge, self.source_ssa
 
 
+def _copy_fraction(value):
+    # Rebuild from integer limbs; never borrow an object from the public profile.
+    return F(value.numerator, value.denominator)
+
+
 def _drop(public, phase, ssa, edge, operand, source, target):
     divisor = target + 1
     prime = public.q[divisor - 1][0]
@@ -88,7 +93,7 @@ def _drop(public, phase, ssa, edge, operand, source, target):
     require(edge != "output" or divided == scale, "wrong product metadata after division")
     # Alignment replaces divided metadata with the other operand's scale.
     return Drop(STAGE, phase, ssa, edge, operand, source, divisor, prime, target,
-                trim, scalar, physical, metadata, divided, scale, drift)
+                trim, scalar, *map(_copy_fraction, (physical, metadata, divided, scale, drift)))
 
 
 def _event_schedule(phase, records, public):
@@ -147,34 +152,46 @@ def _fanout(records):
 
 
 @cache
-def _graphs():
-    public = energy.parameters.public_profile()
+def _pinned_inputs():
+    # Cache only value data. Graphs, arrays and Fraction-bearing ledgers are
+    # rebuilt before each replay and are never shared across calls.
     candidate = U._checked_generated_candidate(*U._generated_composition_operands())
-    graphs = []
-    for (rows, prefix, records, points), (source, plan, *_) in zip(
-            energy._generated(), candidate.phases, strict=True):
-        phase = rows, prefix
-        index = U.TWO_DECODE_SHAPES.index(phase)
-        require(sha256(plan).hexdigest() == energy.PLAN_PINS[index]
-                and sha256(source.tobytes()).hexdigest() == energy.INPUT_PINS[index],
+    phases = []
+    for index, ((rows, prefix, records, points), (source, plan, *_)) in enumerate(zip(
+            energy._generated(), candidate.phases, strict=True)):
+        source_bytes, plan_bytes = source.tobytes(), bytes(plan)
+        require((rows, prefix) == U.TWO_DECODE_SHAPES[index]
+                and sha256(plan_bytes).hexdigest() == energy.PLAN_PINS[index]
+                and sha256(source_bytes).hexdigest() == energy.INPUT_PINS[index],
                 "wrong pinned RMS phase")
-        wire = U._audit_packed_wire(plan, "Q54 RMS events")
+        wire = tuple(map(bytes, U._audit_packed_wire(plan_bytes, "Q54 RMS events")))
         require(tuple(unpack_from("<HHH", r) for r in wire) == records, "RMS event wire differs")
-        cut = points[CUT].square_sum / 256
+        cut = points[CUT].square_sum
         # Root order comes from the energy replay, including conjugate mates.
         # With no rotation after the cut, the clear boxes/Jacobians repeat
         # exactly on all sixteen physical replicas; input impulses need not.
         require(np.array_equal(cut, np.tile(cut[:U.SLOTS], energy.ORBIT // U.SLOTS)),
                 "RMS energy cut replicas differ")
-        coeffs = {}
-        for ssa, raw in enumerate(wire[:OUTPUT], 1):
-            if CUT < ssa and records[ssa - 1][0] in (2, 3, 6):
-                coeff = np.frombuffer(raw, "<f8", offset=6)
-                require(coeff.size in (1, U.SLOTS) and np.isfinite(coeff).all(), "wrong RMS constant extent")
-                coeffs[ssa] = coeff
-        graphs.append(Graph(phase, records, coeffs, {6: source * 64, CUT: cut[:U.SLOTS]},
-                            _fanout(records), _event_schedule(phase, records, public)))
-    return tuple(graphs)
+        phases.append(((rows, prefix), wire, source_bytes, cut[:U.SLOTS].astype("<i8").tobytes()))
+    return tuple(phases)
+
+
+def _graph(pinned, public):
+    phase, wire, source, cut = pinned
+    records = tuple(unpack_from("<HHH", raw) for raw in wire)
+    coeffs = {}
+    for ssa, raw in enumerate(wire[CUT:OUTPUT], CUT + 1):
+        if records[ssa - 1][0] in (2, 3, 6):
+            coeff = np.frombuffer(raw, "<f8", offset=6)
+            require(coeff.size in (1, U.SLOTS) and np.isfinite(coeff).all(), "wrong RMS constant extent")
+            coeffs[ssa] = coeff
+    leaves = {6: np.frombuffer(source, "<f8") * 64, CUT: np.frombuffer(cut, "<i8") / 256}
+    return Graph(phase, records, coeffs, leaves, _fanout(records), _event_schedule(phase, records, public))
+
+
+def _graphs():
+    public = energy.parameters.public_profile()
+    return tuple(_graph(pinned, public) for pinned in _pinned_inputs())
 
 
 def _clear(graph):
@@ -224,13 +241,33 @@ class Phase:
     active_feature_padding: tuple[F, ...]
 
 
+def _same_field(value, expected):
+    """Compare only exact primitive types, without caller equality or coercion."""
+    if type(value) is not type(expected):
+        return False
+    if type(expected) is tuple:
+        return len(value) == len(expected) and all(_same_field(a, b) for a, b in zip(value, expected, strict=True))
+    if type(expected) is F:
+        return (_same_field(getattr(value, "numerator", None), expected.numerator)
+                and _same_field(getattr(value, "denominator", None), expected.denominator))
+    return type(expected) in (int, str, type(None)) and value == expected
+
+
+def _same_event(value, expected):
+    missing = object()
+    return type(value) is Drop and all(_same_field(getattr(value, field.name, missing), getattr(expected, field.name))
+                                       for field in fields(Drop))
+
+
 def replay(phase, *, events=None):
     """Verify an optional ordered ledger, then evaluate same-root sensitivities."""
-    graph = next((g for g in _graphs() if g.phase == phase), None)
-    require(graph is not None, "unknown RMS event phase")
+    pinned = next((case for case in _pinned_inputs() if _same_field(phase, case[0])), None)
+    require(pinned is not None, "unknown RMS event phase")
+    graph = _graph(pinned, energy.parameters.public_profile())
     if events is not None:
-        require(type(events) is tuple and all(type(event) is Drop for event in events)
-                and events == graph.events, "RMS ordered event ledger differs")
+        require(type(events) is tuple and len(events) == len(graph.events)
+                and all(_same_event(event, expected) for event, expected in zip(events, graph.events, strict=True)),
+                "RMS ordered event ledger differs")
     derivatives = _reverse(graph, _clear(graph))
     rows, _ = graph.phase
     sensitivities = []

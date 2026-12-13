@@ -142,3 +142,96 @@ def test_rejects_wrong_order_prime_scales_phase_and_operand(phases):
         rms.replay((4, 6), events=events)
     with pytest.raises(ValueError, match="ordered event ledger"):
         rms.replay((1, 5), events=events)
+
+
+def test_mutated_points_graph_and_result_cannot_change_later_replay():
+    _, _, _, points = rms.energy._generated()[0]
+    points[33].square_sum.setflags(write=True)
+    points[33].square_sum[:] = 0
+    points.clear()
+
+    shape = (4, 4)
+    graph = rms._graphs()[0]
+    first = rms.replay(shape)
+    expected = tuple((v.numerator, v.denominator) for v in first.row_bound)
+    graph.leaves[33][:] = 0
+    graph.leaves.clear()
+    graph.coefficients[34] = graph.coefficients[34].reshape(1024, 4)
+    graph.coefficients.clear()
+    graph.fanout.clear()
+    object.__setattr__(graph.events[0], "prime", 3)
+
+    first.sensitivities[0].derivative[0].setflags(write=True)
+    first.sensitivities[0].derivative[0][:] = 0
+    first.sensitivities[0].row_max[0]._numerator = 0
+    first.row_bound[0]._numerator = 0
+    first.sensitivities[0].event.target_scale._numerator = 1
+    with pytest.raises(ValueError, match="ordered event ledger"):
+        rms.replay(shape, events=tuple(site.event for site in first.sensitivities))
+    later = rms.replay(shape)
+    assert tuple((v.numerator, v.denominator) for v in later.row_bound) == expected
+    assert later.sensitivities[0].derivative[0].any()
+    assert later.sensitivities[0].event.target_scale == rms.energy.parameters.public_profile().scale(53)
+
+
+def test_drop_scales_do_not_borrow_profile_fractions(monkeypatch):
+    profile = rms.energy.parameters.PublicProfile
+    original = profile.scale
+    public = rms.energy.parameters.public_profile()
+    shared = {n: original(public, n) for n in range(45, 55)}
+    monkeypatch.setattr(profile, "scale", lambda self, n: shared[n])
+    first = rms.replay((4, 4))
+    scale = first.sensitivities[0].event.target_scale
+    assert scale == shared[53] and scale is not shared[53]
+    scale._denominator = 2
+    second = rms.replay((4, 4))
+    assert second.row_bound == first.row_bound
+    assert second.sensitivities[0].event.target_scale == original(public, 53)
+
+
+def test_ledger_rejects_true_aliases_and_forged_equality(phases):
+    def forged_eq(*args):
+        pytest.fail("caller equality invoked")
+
+    class ForgedDrop(rms.Drop):
+        __eq__ = forged_eq
+
+    class ForgedInt(int):
+        __eq__ = forged_eq
+
+    class ForgedFraction(F):
+        __eq__ = forged_eq
+
+    class ForgedTuple(tuple):
+        __eq__ = forged_eq
+
+    class ForgedStr(str):
+        __eq__ = forged_eq
+
+    shape = (1, 5)
+    events = tuple(site.event for site in phases[1].sensitivities)
+    real = events[0]
+    noncanonical = F(0)
+    noncanonical._denominator = 2
+    forged_limb = F(0)
+    forged_limb._numerator = ForgedInt(0)
+    cases = (
+        replace(real, phase=(True, 5)),
+        replace(real, phase=ForgedTuple(shape)),
+        replace(real, prime=ForgedInt(real.prime)),
+        replace(real, stage=ForgedStr(real.stage)),
+        replace(real, drift=False),
+        replace(real, drift=ForgedFraction(0)),
+        replace(real, drift=noncanonical),
+        replace(real, drift=forged_limb),
+        replace(real, trim=ForgedTuple(())),
+        ForgedDrop(**vars(real)),
+        object.__new__(rms.Drop),
+    )
+    for event in cases:
+        with pytest.raises(ValueError, match="ordered event ledger"):
+            rms.replay(shape, events=(event, *events[1:]))
+    with pytest.raises(ValueError, match="ordered event ledger"):
+        rms.replay(shape, events=ForgedTuple(events))
+    with pytest.raises(ValueError, match="unknown RMS event phase"):
+        rms.replay((True, 5), events=events)
