@@ -155,6 +155,51 @@ def test_bf16_slice_bundle_after_close_owns_exact_words(bf16_slice, monkeypatch)
     assert opens == [str(fixture.blob)] and retired == [True]
 
 
+def test_bf16_slice_cancelled_during_terminal_identity_lookup(bf16_slice, monkeypatch):
+    fixture = bf16_slice
+    staged, checking_identity, resume, cancelled = Event(), Event(), Event(), Event()
+    identity, pread = source_io._checkpoint_identity, os.pread
+    reads = []
+
+    def track_pread(fd, count, offset):
+        reads.append((count, offset))
+        return pread(fd, count, offset)
+
+    def pause_terminal_identity(path):
+        if path == fixture.logical and staged.is_set():
+            checking_identity.set()
+            assert resume.wait(timeout=5)
+        return identity(path)
+
+    monkeypatch.setattr(os, "pread", track_pread)
+    monkeypatch.setattr(source_io, "_checkpoint_identity", pause_terminal_identity)
+    expected_frames = _consume_bf16(fixture.issue(), fixture.binding)
+    default_reads = reads.copy()
+    reads.clear()
+    request = fixture.issue()
+
+    def finish(frames):
+        assert frames == expected_frames
+        staged.set()
+        return "staged result"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(
+            _consume_bf16, request, fixture.binding, finish=finish, cancelled=cancelled.is_set,
+        )
+        try:
+            assert checking_identity.wait(timeout=5)
+            assert not result.done()
+            cancelled.set()
+        finally:
+            resume.set()
+        with pytest.raises(source._SourceFileError, match="source operation cancelled"):
+            result.result(timeout=5)
+    with pytest.raises(ValueError, match="already spent"):
+        _consume_bf16(request, fixture.binding)
+    assert default_reads and reads == default_reads
+
+
 @pytest.mark.parametrize(("field", "value"), [
     ("revision", "b" * 40), ("config_sha256", bytes(32)), ("plan_sha256", bytes(32)),
     ("shard_name", "other.safetensors"), ("shard_size", 131135), ("shard_sha256", bytes(32)),

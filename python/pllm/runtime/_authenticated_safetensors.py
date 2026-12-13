@@ -346,7 +346,10 @@ class _Bf16RowRequest:
                 result = finish(result)
             _check_cancel(cancelled)
             if finish is not None:
+                # Refuse cancellation before terminal filesystem work, and
+                # sample again because the identity lookup can block.
                 self._check_logical()
+                _check_cancel(cancelled)
             # Invalidation and acceptance are ordered by the same lock.
             # The claim stays spent through processing and on every failure.
             with self._lock:
