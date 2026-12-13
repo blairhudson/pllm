@@ -17,6 +17,18 @@ class Refused(Exception):
     pass
 
 
+# Independent strong root: a transient sponsor and its guard can otherwise
+# become an unreachable cycle while a backing is still open.
+_BACKING_OWNERS = {}
+
+
+def confirm_backing_release(file):
+    """Reap custody for an externally closed backing without retrying close."""
+    owner = _BACKING_OWNERS.get(file)
+    if owner is not None:
+        owner.confirm_release(file)
+
+
 class BackingSponsor:
     """Keep fixture owners reachable until their backing release is confirmed."""
 
@@ -49,10 +61,15 @@ class BackingGuard:
         sponsor._owners.add(self)
 
     def own(self, file):
-        if self._burned or file in self._files:
+        if self._burned or file in _BACKING_OWNERS:
             raise Refused("backing custody")
         self._files[file] = False
+        _BACKING_OWNERS[file] = self
         return file
+
+    def _forget(self, file):
+        del self._files[file]
+        del _BACKING_OWNERS[file]
 
     @property
     def pending(self):
@@ -66,7 +83,7 @@ class BackingGuard:
         if file in self._closing:
             return
         if file.closed:
-            del self._files[file]
+            self._forget(file)
             return
         if self._files[file]:
             return  # No second close through consumed authority.
@@ -78,7 +95,7 @@ class BackingGuard:
             raise Refused("backing retirement") from error
         finally:
             if file.closed:
-                del self._files[file]
+                self._forget(file)
             self._closing.remove(file)
             self.confirm_release()
         if not file.closed:
@@ -111,13 +128,14 @@ class BackingGuard:
         if self._files:
             raise Refused("backing retirement")
 
-    def confirm_release(self):
+    def confirm_release(self, file=None):
         # A supervisor can reap confirmed closes without renewing close or
         # traversal authority. Never detach during a retirement callback.
         if self._burned and not self._retiring and not self._closing:
-            for file in tuple(self._files):
-                if file.closed:
-                    del self._files[file]
+            candidates = tuple(self._files) if file is None else (file,)
+            for candidate in candidates:
+                if candidate in self._files and candidate.closed:
+                    self._forget(candidate)
             if not self._files:
                 self._sponsor._owners.discard(self)
 

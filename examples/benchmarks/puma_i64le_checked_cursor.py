@@ -106,7 +106,10 @@ def trace_pass(source, files):
         events["read_attempts"] += 1
         events["requested_bytes"] += length
         data = pread(fd, length, offset)
-        events["read_bytes"] += len(data)
+        if type(data) is bytes:
+            events["read_bytes"] += len(data)
+        else:
+            events["invalid_read_buffers"] += 1
         return data
 
     def observe(fd):

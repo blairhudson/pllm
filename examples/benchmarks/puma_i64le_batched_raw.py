@@ -153,6 +153,8 @@ class Traversal:
         self._gate(phase, offset, length)
         self._pay(SLOT + 64 * length)
         data = os.pread(file.fileno(), length, offset)
+        if type(data) is not bytes:
+            raise Refused("invalid read buffer")
         if len(data) != length:
             raise Refused("short read")
         self._checkpoint()

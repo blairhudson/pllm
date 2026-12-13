@@ -1,10 +1,12 @@
 """Generated-only CPU regressions for PUMA raw receipt batching."""
 
+import gc
 import os
 import struct
 import sys
 import tempfile
 import unittest
+import weakref
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -21,7 +23,7 @@ with patch.object(sys, "path", [str(BENCHMARKS), *sys.path]):
     )
     from puma_i64le_row_span_quote import Debit, scan
     from puma_scanner_geometry import FRAME_WORDS
-    from puma_verified_frame_lender import BackingSponsor, Refused
+    from puma_verified_frame_lender import BackingSponsor, Refused, confirm_backing_release
 
 
 class BatchedRawTests(unittest.TestCase):
@@ -206,6 +208,99 @@ class BatchedRawTests(unittest.TestCase):
         close()
         sponsor.confirm_releases()
         self.assertFalse(sponsor.holds(source._backing))
+
+    def test_transient_sponsor_survives_gc_until_backing_release_is_confirmed(self):
+        def fail_raw_close():
+            with traversal([self.tied], batched=True, sponsor=BackingSponsor()) as (source, scope, files):
+                raw, encoded = files[0]
+                with patch.object(raw, "close", side_effect=OSError("before raw close")) as attempt:
+                    with self.assertRaisesRegex(Refused, "backing retirement"):
+                        source.adopt(scope, 0)
+                    attempt.assert_called_once_with()
+                self.assertTrue(encoded.closed)
+                owner = source._backing
+                return raw, tuple(map(weakref.ref, (owner, owner._sponsor, scope, source.debit)))
+
+        raw, refs = fail_raw_close()
+        self.addCleanup(confirm_backing_release, raw)
+        self.addCleanup(raw.close)
+        with patch.object(raw, "close", side_effect=AssertionError("unexpected close retry")) as attempt:
+            confirm_backing_release(raw)
+            gc.collect()
+            self.assertFalse(raw.closed)
+            attempt.assert_not_called()
+            owner_ref, sponsor_ref, scope_ref, debit_ref = refs
+            self.assertIsNotNone(owner_ref())
+            self.assertTrue(sponsor_ref().holds(owner_ref()))
+            self.assertIs(owner_ref().scope, scope_ref())
+            self.assertIs(owner_ref().debit, debit_ref())
+            self.assertTrue(debit_ref().retired)
+            self.assertEqual(debit_ref().spent, fixture_work(len(self.tied.reference.raw), RAW_FRAME))
+
+        raw.close()
+        confirm_backing_release(raw)
+        confirm_backing_release(raw)  # Confirmation is idempotent.
+        gc.collect()
+        self.assertTrue(all(ref() is None for ref in refs))
+
+    def test_invalid_readout_buffers_refuse_before_length_hash_or_authorized_use(self):
+        class BytesSubclass(bytes):
+            def __len__(self):
+                raise AssertionError("untrusted length hook")
+
+        class Malformed:
+            def __init__(self, _):
+                pass
+
+            def __len__(self):
+                raise AssertionError("untrusted length hook")
+
+        encoded_length = len(self.tied.reference.encoded)
+        for factory in (bytearray, BytesSubclass, Malformed):
+            for offset in (0, SLAB_BYTES):
+                with self.subTest(buffer=factory.__name__, offset=offset):
+                    invalid = None
+                    mutated = False
+                    read = os.pread
+
+                    def pread(fd, count, position):
+                        nonlocal invalid
+                        data = read(fd, count, position)
+                        if position == offset:
+                            invalid = factory(data)
+                            return invalid
+                        return data
+
+                    def authorize(phase, position, _):
+                        nonlocal mutated
+                        if phase == "readout" and position is None and type(invalid) is bytearray:
+                            invalid[0] ^= 1
+                            mutated = True
+
+                    with traversal([self.tied], batched=True, authorize=authorize) as (source, scope, files):
+                        source.adopt(scope, 0)
+                        source.finish(scope)
+                        self.assertIsNone(source.use(scope, "lookup"))
+                        before = source.debit.spent
+                        with patch.object(os, "pread", pread), trace_pass(source, files[0]) as events:
+                            with self.assertRaisesRegex(Refused, "invalid read buffer"):
+                                source.use(scope, "readout")
+                        self.assertIsNotNone(invalid)
+                        self.assertFalse(mutated)
+                        self.assertIsNone(source._lookup)
+                        complete = offset // SLAB_BYTES
+                        requested = min(offset + SLAB_BYTES, encoded_length)
+                        spent = 64 * requested + 4096 * (complete + 2) + 4 * SLAB_BYTES
+                        self.assertEqual(events, Counter(
+                            observations=2 * complete + 1, read_attempts=complete + 1,
+                            requested_bytes=requested, read_bytes=offset, invalid_read_buffers=1,
+                            sha_one_shot_bytes=offset, sha_one_shot_inputs=complete, sha_finalizations=complete,
+                            debits=complete + 2, charged_units=spent, close_attempts=1,
+                            backings_retired=1, logical_burns=1, owner_retirements=1,
+                        ))
+                        self.assertEqual(sum(fixture_breakdown(events, SLAB_BYTES).values()), spent)
+                        self.assert_retired(source, scope, files, before + spent)
+                        self.assertEqual(source.debit.spent + source.debit.remaining, CAP)
 
     def test_reentrant_raw_close_cannot_detach_sponsor_or_publish(self):
         sponsor = BackingSponsor()
