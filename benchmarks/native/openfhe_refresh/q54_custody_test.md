@@ -549,4 +549,8 @@ custody path with arithmetic stand-ins: exact original transfer and
 coefficient restoration, live-owner and pair-retirement gates, wrong
 phase/epoch/plan/cuts, failures during RMS/MLP/final add, destruction of
 pending results, and replay refusal. Linked execution of this selector
-remains pending; it does not qualify encrypted arithmetic or publication.
+at frozen `435c9c8719769d2987de820c26373b5e627059db` returned exact
+`PASS check_generated_q54_tail_boundaries` (Orca `msg_a8be140035cf`).
+Sampled peak aggregate RSS was 459,653,120 B, pressure was normal, both
+swap deltas were zero, and retirement was clean. This qualifies only
+synthetic no-key tail/custody cases at that source pin.
