@@ -24,6 +24,8 @@ use crate::shared_rescale_reference::Context;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+mod admission;
+
 const MAGIC: &[u8; 8] = b"PLLMBCR1";
 const KIND: u8 = 1;
 const INPUT_BITS: usize = WIDTHS[0] + WIDTHS[1] + WIDTHS[2];
