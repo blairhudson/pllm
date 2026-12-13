@@ -159,13 +159,15 @@ def _audit_packed_wire(program, label):
 
 def _packed_admission(
     program, label, inputs, terminal, *, operation_cap, tower_cap, retained_values=0, retained_inputs=(),
+    value_schedule=None,
 ):
     """Quote serialized SSA with the parser's reservation and last-use rules."""
     records = _audit_packed_wire(program, label)
     if not 0 < len(records) <= operation_cap:
         raise ValueError(f"{label} packed operation limit exceeded")
-    towers, operands, rotations = list(inputs), [], set()
+    towers, operands, rotations, temporary = list(inputs), [], set(), []
     for record in records:
+        step = None if value_schedule is None else value_schedule.get(len(towers))
         op, left, rhs = unpack_from("<HHH", record)
         deps = (left, rhs) if op in (0, 1) else (left,)
         if op > 6 or max(deps) >= len(towers) or (op not in (0, 1, 5) and rhs):
@@ -175,10 +177,15 @@ def _packed_admission(
                 raise ValueError(f"{label} packed rotation needs another key")
             rotations.add(rhs)
         level = min(towers[i] for i in deps) - (op in (1, 3))
+        if step is not None:
+            if step.ssa == 126 and tuple(towers[i] for i in deps) != (27, 24):
+                raise ValueError("generated Q54 delayed value product inputs differ")
+            level = len(step.output.q)
         if level < 2:
             raise ValueError(f"{label} packed plan exhausts the entry basis")
         towers.append(level)
         operands.append(deps)
+        temporary.append(0 if step is None else len(step.before_reduce.q) - level)
     uses = Counter(i for deps in operands for i in deps)
     if towers[-1] != terminal or any(not uses[i] for i in range(len(towers) - 1)):
         raise ValueError(f"{label} packed terminal or operand use differs")
@@ -186,10 +193,10 @@ def _packed_admission(
 
     live, live_towers = len(inputs) + retained_values, sum(inputs)
     peak, peak_towers = live, live_towers
-    for level, deps in zip(towers[len(inputs):], operands, strict=True):
+    for level, deps, extra in zip(towers[len(inputs):], operands, temporary, strict=True):
         live += 1
         live_towers += level
-        peak, peak_towers = max(peak, live), max(peak_towers, live_towers)
+        peak, peak_towers = max(peak, live), max(peak_towers, live_towers + extra)
         for i in deps:
             uses[i] -= 1
             if uses[i] == 0:
@@ -325,11 +332,15 @@ _EARLY_VALUE_STEPS = (
 )
 
 
-def _early_value_records(records):
+def _check_value_suffix(records):
     if (tuple(unpack_from("<HHH", record) for record in records[123:]) != VALUE_SUFFIX
             or len(records[134]) != 6 + 8 * SLOTS
             or not np.all(np.frombuffer(records[134], "<f8", offset=6) == 1.9388229855976111)):
         raise ValueError("generated Q54 value suffix differs")
+
+
+def _early_value_records(records):
+    _check_value_suffix(records)
     return (*records[:124], *(pack("<HHH", *step) for step in _EARLY_VALUE_STEPS), *records[134:])
 
 
@@ -349,16 +360,87 @@ def _early_value_program(data):
     return rewritten
 
 
-def _program(data, inputs, towers, terminal, *, rows, prefix=None):
+# Ordered modulus values from b59e1f29 SinglePrimeModuliGen (native64,
+# N=131072, FLEXIBLEAUTO, 54 Q, 60/42 bits). The public parser fixture
+# independently pins this ordered Q prefix as part of its Q+P basis.
+_Q24_MODULI = (
+    1152921504606584833, 4398313635841, 4398216380417, 4398299742209,
+    4398280081409, 4398294761473, 4398284800001, 4398287159297,
+    4398222671873, 4398272741377, 4398223196161, 4398268284929,
+    4398241284097, 4398254129153, 4398242856961, 4398265925633,
+    4398245216257, 4398261993473, 4398225031169, 4398250721281,
+    4398235779073, 4398249934849, 4398226341889, 4398239711233,
+)
+_Q24_SCALE = float.fromhex("0x1.0002d99f18ca4p+42")
+_Q23_SCALE = float.fromhex("0x1.0002d23e318afp+42")
+
+
+@dataclass(frozen=True)
+class _ValueState:
+    q: tuple[int, ...]
+    degree: int
+    scale: float
+    components: int = 2
+
+
+@dataclass(frozen=True)
+class _ValueStep:
+    ssa: int
+    rotations: tuple[int, ...]
+    before_reduce: _ValueState
+    reduce_after: bool
+    reduced_scale: float | None
+    output: _ValueState
+
+
+def _delayed_value_schedule(data):
+    records = _audit_packed_wire(data, "Q54 delayed value")
+    _check_value_suffix(records)
+    if ROTATION_CHAINS.get(16) != (4, 4, 4, 4):
+        raise ValueError("generated Q54 delayed value rotation chain differs")
+    # Only the relinearized product through the first window sum changes.
+    # The source alignment at 126 already targets the nominal Q24 scale.
+    states = {}
+    for ssa in range(126, 134):
+        op, left, rhs = unpack_from("<HHH", records[ssa - 3])
+        if op == 1:
+            state = _ValueState(_Q24_MODULI, 2, _Q24_SCALE * _Q24_SCALE)
+        else:
+            state = states[left].output
+            if op == 0 and state != states[rhs].output:
+                raise ValueError("generated Q54 delayed value add state differs")
+        rotations = ROTATION_CHAINS.get(rhs, (rhs,)) if op == 5 else ()
+        reduce_after = ssa == 133
+        output = state
+        reduced = None
+        if reduce_after:
+            reduced = state.scale / state.q[-1]
+            if abs(reduced / _Q23_SCALE - 1) >= 1e-12:
+                raise ValueError("generated Q54 delayed value rescale drift")
+            output = _ValueState(state.q[:-1], state.degree - 1, _Q23_SCALE)
+        states[ssa] = _ValueStep(ssa, rotations, state, reduce_after, reduced, output)
+    return tuple(states.values())
+
+
+def _check_delayed_value_schedule(data, schedule):
+    if schedule != _delayed_value_schedule(data):
+        raise ValueError("generated Q54 delayed value state or reduction order differs")
+    return {step.ssa: step for step in schedule}
+
+
+def _program(data, inputs, towers, terminal, *, rows, prefix=None, value_schedule=None):
     records, end = _records(data, 0, unpack_from("<H", data)[0])
     if end != len(data):
         raise ValueError("fixed upstream packed program length differs")
+    if value_schedule is not None:
+        value_schedule = _check_delayed_value_schedule(data, value_schedule)
     values, levels = list(inputs), list(towers)
     active = np.tile(_layout(rows, prefix)[1].ravel(), SLOTS // STRIDE) if prefix is not None else None
     centered, denominators = None, []
     rms_coordinate = None
     mean = None
     for record in records:
+        step = None if value_schedule is None else value_schedule.get(len(values))
         op, left, rhs = unpack_from("<HHH", record)
         a = values[left]
         level = levels[left]
@@ -390,11 +472,13 @@ def _program(data, inputs, towers, terminal, *, rows, prefix=None):
                     return None, centered, denominators
             result = -a[1], -a[0]
         elif op == 5:
-            result = tuple(np.roll(v, -rhs) for v in a)
+            result = a
+            for rotation in (rhs,) if step is None else step.rotations:
+                result = tuple(np.roll(v, -rotation) for v in result)
         else:
             raise ValueError("fixed upstream packed opcode differs")
         values.append(result)
-        levels.append(level)
+        levels.append(level if step is None else len(step.output.q))
     if (levels[-1] != terminal or (active is None and rms_coordinate is None)
             or (active is not None and (centered is None or len(denominators) != 3))):
         raise ValueError("fixed upstream packed levels or reciprocal stages differ")
@@ -463,7 +547,8 @@ def discriminate(staged, binding, skip, serialized):
     return report
 
 
-def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False, early_value=False):
+def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False, early_value=False,
+                      delayed_value=False):
     wire, phases, output, embeddings, quotes = (
         candidate.wire, candidate.phases, candidate.output, candidate.embeddings, candidate.quotes,
     )
@@ -472,6 +557,8 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
     digest = sha256(wire).hexdigest()
     if early_value and (not fourfold or digest != _CLEAR_PLAN):
         raise ValueError("generated Q54 early value requires the pinned fourfold clear candidate")
+    if delayed_value and (early_value or not fourfold or digest != _CLEAR_PLAN):
+        raise ValueError("generated Q54 delayed value requires the pinned fourfold clear candidate")
     report = {"sha256": digest, "serialized_bytes": len(wire), "phases": quotes,
               "input_towers": Q, "special_towers": P, "scale_bits": SCALE_BITS, "bootstrap": False,
               "tower_path": (Q, RMS_TOWERS, QKV_TOWERS, (SCORE_TOWERS, VALUE_TOWERS),
@@ -492,8 +579,20 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
         if resident_prefix != prefix - rows:
             raise ValueError("stale fixed upstream resident KV")
         source, norm, table, attention, residual = parts
+        replay_state = {}
         if early_value:
             attention = _early_value_program(attention)
+        if delayed_value:
+            schedule = _delayed_value_schedule(attention)
+            replay_state["value_schedule"] = schedule
+            # Logical SSA ownership only; widened physical rotation and
+            # key-switch scratch are outside this CPU quote.
+            quotes[ordinal]["delayed_value_logical_attention"] = _packed_admission(
+                attention, "Q54 delayed value", (SCORE_TOWERS, SCORE_TOWERS, VALUE_TOWERS), CONTEXT_TOWERS,
+                operation_cap=_ATTENTION_OPERATIONS, tower_cap=_ATTENTION_LIVE_TOWERS + SCORE_TOWERS + VALUE_TOWERS,
+                retained_values=2, retained_inputs=(1, 2),
+                value_schedule={step.ssa: step for step in schedule},
+            )
         normalized, rms_coordinate, _ = _program(norm, (_point(source),), (Q,), RMS_TOWERS, rows=rows)
         if normalized is None:
             return dict(report, status="rms-coordinate-unresolved", phase=ordinal, coordinate=rms_coordinate), ()
@@ -512,7 +611,7 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
             q = _repack(queries[head], rows, prefix, query=True, gain=1 / 16)
             context, centered, denominators = _program(
                 attention, (q, k, v), (SCORE_TOWERS, SCORE_TOWERS, VALUE_TOWERS), CONTEXT_TOWERS,
-                rows=rows, prefix=prefix,
+                rows=rows, prefix=prefix, **replay_state,
             )
             lower, upper = MEAN_CENTERED_SCORE_RANGE
             scaled_centered = tuple(16 * x for x in centered)
@@ -543,24 +642,42 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
     return dict(report, status=status, rows=deficits), tuple(residual_boxes)
 
 
-def _generated_q54_fourfold_clear(staged, binding, candidate, fixture, *, early_value=False):
+def _generated_q54_fourfold_clear(staged, binding, candidate, fixture, *, early_value=False, delayed_value=False):
     # The supervisor checks the external provider pin before this replay.
     _require_generated_payload(fixture, _CLIENT_PIN, "client fixture")
     replay, boxes = _replay_candidate(staged, binding, candidate.wire, candidate,
-                                     fourfold=True, early_value=early_value)
+                                     fourfold=True, early_value=early_value, delayed_value=delayed_value)
     if replay["sha256"] != _CLEAR_PLAN or replay["status"] != "deterministic-slack":
         raise ValueError("generated Q54 fourfold residual enclosure differs")
+    if delayed_value and tuple(row["position"] for row in replay["rows"]) != tuple(range(len(POSITIONS))):
+        raise ValueError("generated Q54 delayed value row coverage differs")
     return _q54_fourfold_terminals(candidate.tail_plan, _residual_midpoints(tuple(box for _, box in boxes)))
+
+
+def _check_q54_clear_terminals(original, rewritten, label):
+    for (_, rows), before, after in zip(MIXED_PHASES, original, rewritten, strict=True):
+        if (not np.array_equal(before.view(np.uint64), after.view(np.uint64))
+                or np.any(after.reshape(2, tail_control.WIDTH, tail_control.STRIDE)[..., rows:])):
+            raise ValueError(f"generated Q54 {label} changed clear terminals or padding")
 
 
 def _generated_q54_early_value_clear(staged, binding, candidate, fixture):
     original = _generated_q54_fourfold_clear(staged, binding, candidate, fixture)
     rewritten = _generated_q54_fourfold_clear(staged, binding, candidate, fixture, early_value=True)
-    for (_, rows), before, after in zip(MIXED_PHASES, original, rewritten, strict=True):
-        if (not np.array_equal(before.view(np.uint64), after.view(np.uint64))
-                or np.any(after.reshape(2, tail_control.WIDTH, tail_control.STRIDE)[..., rows:])):
-            raise ValueError("generated Q54 early value changed clear terminals or padding")
+    _check_q54_clear_terminals(original, rewritten, "early value")
     return rewritten
+
+
+def _generated_q54_delayed_value_clear(staged, binding, skip, fixture, *, selector, route):
+    """CPU-only contract: no wire selector, native admission or role dispatch."""
+    if selector != "delayed-product-rescale" or route is not TailProfile.CONTINUATION_PRE64:
+        raise ValueError("generated Q54 delayed value selector or route differs")
+    candidate = _checked_generated_candidate(staged, binding, skip)
+    _split_generated_candidate(candidate)
+    original = _generated_q54_fourfold_clear(staged, binding, candidate, fixture)
+    delayed = _generated_q54_fourfold_clear(staged, binding, candidate, fixture, delayed_value=True)
+    _check_q54_clear_terminals(original, delayed, "delayed value")
+    return delayed, tuple(phase["delayed_value_logical_attention"] for phase in candidate.quotes)
 
 
 def _tail_ownership_model(tail_plan, upstream_phases):

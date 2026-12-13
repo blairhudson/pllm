@@ -817,6 +817,66 @@ def test_q54_early_value_requires_full_fourfold(mode):
         roles._check_q54_mode(*mode, early_value=True)
 
 
+def test_q54_delayed_value_contract_refuses_state_and_schedule_drift(sealed):
+    candidate, _, _ = sealed
+    for _, _, _, program, _ in candidate.phases:
+        schedule = upstream._delayed_value_schedule(program)
+        assert [step.ssa for step in schedule if step.reduce_after] == [133]
+        assert [step.rotations for step in schedule] == [
+            (), (4,), (), (4,), (4,), (), (4, 4, 4, 4), (),
+        ]
+        product, last = schedule[0], schedule[-1]
+        state = product.output
+        assert all(step.before_reduce == state for step in schedule)
+        assert (len(state.q), state.degree, state.components, state.scale) == (
+            24, 2, 2, upstream._Q24_SCALE**2,
+        )
+        assert last.output.q == state.q[:-1]
+        assert (last.output.degree, last.output.components, last.output.scale) == (1, 2, upstream._Q23_SCALE)
+        assert last.reduced_scale == state.scale / 4398239711233
+        for wrong in (
+            replace(state, q=state.q[:-1]),
+            replace(state, q=state.q[::-1]),
+            replace(state, degree=1),
+            replace(state, scale=upstream._Q24_SCALE),
+            replace(state, components=3),
+        ):
+            with pytest.raises(ValueError, match="state or reduction order differs"):
+                upstream._check_delayed_value_schedule(program, (replace(product, output=wrong), *schedule[1:]))
+        for wrong in (
+            (replace(product, reduce_after=True), *schedule[1:]),
+            (*schedule[:-1], replace(last, reduce_after=False)),
+            (*schedule, last),
+            (schedule[1], schedule[0], *schedule[2:]),
+            (*schedule[:6], replace(schedule[6], rotations=(16,)), last),
+        ):
+            with pytest.raises(ValueError, match="state or reduction order differs"):
+                upstream._check_delayed_value_schedule(program, wrong)
+        with pytest.raises(ValueError, match="value suffix differs"):
+            upstream._delayed_value_schedule(upstream._early_value_program(program))
+
+
+@pytest.mark.parametrize(("selector", "route"), [
+    (6, upstream.TailProfile.CONTINUATION_PRE64),
+    (7, upstream.TailProfile.CONTINUATION_PRE64),
+    ("delayed-product-rescale", None),
+])
+def test_q54_delayed_replay_refuses_other_selectors_and_routes(selector, route):
+    with pytest.raises(ValueError, match="selector or route differs"):
+        upstream._generated_q54_delayed_value_clear(None, None, None, None, selector=selector, route=route)
+
+
+def test_q54_delayed_value_clear_matches_all_terminal_words(sealed):
+    _, _, fixture = sealed
+    terminals, quotes = upstream._generated_q54_delayed_value_clear(
+        *upstream._generated_composition_operands(), fixture,
+        selector="delayed-product-rescale", route=upstream.TailProfile.CONTINUATION_PRE64,
+    )
+    assert [terminal.size for terminal in terminals] == [8192] * 3
+    assert [quote["output_towers"] for quote in quotes] == [21] * 3
+    assert [quote["live_towers"] for quote in quotes] == [445] * 3
+
+
 def test_q54_bound_source_assumptions_refuse_region_drift():
     provider = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh/provider_probe.cpp"
     source = provider.read_text()

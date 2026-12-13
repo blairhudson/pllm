@@ -781,3 +781,49 @@ results show that lower padding and unchanged decode diagnostics across
 the selector-7 draws did not ensure active RMS repeatability. They do
 not establish causality, trained qualification or the live `0.001`
 key-switch error bound.
+
+### Delayed value-product rescale: generated CPU contract
+
+After the selector-7 stop, the CPU-only `delayed-product-rescale` replay
+uses the original pinned full fixture, provider plan, and fourfold
+scoring. It derives the contract from the original packed attention
+schedule. SSA 126 holds the relinearized two-component product at Q24,
+level 30, degree 2 and scale `a24²`. Three single +4 rotations and the
+four +4 substeps of logical +16 preserve that state, as do the matching
+adds at 128, 131 and 133. One reduction after 133 drops
+`4398239711233`, returns Q23/level 31/degree 1, and rejoins 134–138.
+The binary64 scale after the division equals nominal `a23`. Independent
+reconstruction of the pinned OpenFHE Q primes, least roots and existing
+P basis matched the parser's ordered Q+P digest `1a4047c1…f93d54`.
+
+Pinned OpenFHE `b59e1f29` source supports this ordering:
+`AdjustLevelsAndDepthToOneInPlace` aligns the multiplication inputs
+before `EvalMultCore` sets degree 2 and multiplies their scales; the
+evaluation-key overload merges the third element and leaves two.
+`EvalAutomorphismCore` transforms and HYBRID-downswitches both elements
+to the input Q basis and `CloneEmpty` preserves level, degree and scale.
+Equal-state `EvalAddInPlace` takes the direct addition path.
+`ModReduceInternalInPlace` calls `DropLastElementAndScale` on each
+component; its centered residue subtraction is a real rounding step.
+
+The clear replay checked six rows and all 24,576 terminal words, with
+bitwise equality to the original fourfold replay and exact-zero
+padding. Negative controls reject wrong limb count/order, component
+count, degree, scale, physical switch order, early/missing/repeated
+reduction and wrong selector or route. The logical attention quote with
+retained K/V aliases is 445 towers in each phase. This quote covers SSA
+ownership, not Q24 physical rotation copy overlap, key-switch scratch,
+measured residency or memory admission.
+
+The independent rerun of
+`/usr/bin/time -l python3 -IB target/q24-chain.LslaAc/chain.py`
+took 0.95 s and peaked at 24,707,072 B. All 30 exact identities passed.
+The synthetic two-component experiment found different rounded results
+for early and delayed reduction, even though both have the same ideal
+window. L1 error numerators over `D²` were 595,009,815 versus 11,621,528
+for the negative input and 600,690,619 versus 13,196,400 for the positive
+input. At `S=4096` the conditional late-reduction `E0` ceiling reproduced
+as `0.003979824459` versus early generic `0.070407617613`; those figures
+are not observed encrypted errors. The CPU selector has no native
+dispatch. Selectors 6/7 and the parser route are unchanged. Encrypted
+accuracy, live key-switch bounds and resource fit remain unqualified.
