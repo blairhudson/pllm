@@ -198,8 +198,7 @@ keeps an inheritable sentinel open through both spawns and omits it from
 both action lists. Each child must read its exact marker followed by EOF
 before the deadline; success requires both exact PIDs reaped with status 0.
 
-The core-limit and launch-refusal extension is source-only. The disposable
-test parent sets and reads back `RLIMIT_CORE` soft and hard limits at 0/0
+The disposable test parent sets and reads back `RLIMIT_CORE` soft and hard limits at 0/0
 before spawning. Each child checks both limits and its inherited real and
 effective UIDs before reading its marker. After both public children are
 reaped, the launch check must refuse with `IdentityCollision`; the canary
@@ -208,12 +207,19 @@ cover set/query failures, either nonzero limit, unknown identity, and absent
 confinement evidence. Marker writers are closed once; uncertain closure
 fails the canary without a retry.
 
-The earlier descriptor-only run at clean `1bbeccc4200f5d2598e52ee74d3ea66a35576296`
-on local arm64 macOS built in 28.63 s and exited 0. The canary printed
-`BumbleBee descriptor canary: both role censuses, markers, EOFs and exits verified`.
+At clean `c107de9418810fbe0b74b043056089623a459b91`, one local arm64 macOS run
+built in 29.16 s and exited 0. Both expected lines appeared after the two exact
+child reaps:
+
+```text
+BumbleBee descriptor canary: both role censuses, markers, EOFs and exits verified
+BumbleBee launch canary: core limits 0/0; IdentityCollision; confidential launch refused
+```
+
 The post-exit process check found no native processes, including the canary
 and its children. Swap used stayed at 2,003.81 MiB and `Swapouts` stayed at
-92,303,285. The same command selects the extended canary:
+92,303,285. The earlier descriptor-only run at `1bbeccc4` also exited 0.
+Exact command:
 
 ```sh
 T="$HOME/.rustup/toolchains/1.85.1-aarch64-apple-darwin/bin"
