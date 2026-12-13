@@ -179,25 +179,34 @@ def test_inverse_odd_ntt_matches_literal_evaluation_order():
     assert bound._odd_ntt(polynomial, prime, root) == words
 
 
-def test_three_site_full_degree_dense_linkage_and_local_budget(replay, monkeypatch):
+@pytest.mark.parametrize("early", (False, True))
+def test_full_degree_dense_linkage_and_local_budget(replay, monkeypatch, early):
     size = bound.base.N
-    check = bound.SyntheticRemainderCheck(replay, 500, pinned=True, three_site=True)
+    schedule = (75, 89, 101, 102, 103) if early else (101, 102, 103)
+    check = bound.SyntheticRemainderCheck(replay, 500, pinned=True, site_schedule=schedule)
     reference = bound._centered_remainder_bounds
     q31, q29, h = 4398120173569, 4398128037889, 4398126361939
+    early_params = {75: (4398136688641, 4398131410841), 89: (4398129872897, 4398128946798)}
     checked = []
     linked = ()
 
     def inspect(limb, q, multiplier, extent):
         nonlocal linked
-        ordinal, site = divmod(len(checked), 3)
+        ordinal, index = divmod(len(checked), len(schedule))
+        consumer = schedule[index]
         assert extent == size
-        if site == 0:
+        if consumer in early_params:
+            assert (q, multiplier) == early_params[consumer]
+            rng = Random(54 + 6 * consumer + ordinal)
+            assert limb == [rng.randrange(q) for _ in range(size)]
+        elif consumer == 101:
             rng = Random(54 + ordinal)
             x = [rng.randrange(q31 * q29) for _ in range(size)]
             linked = ([word % q31 for word in x], [rng.randrange(q29) for _ in range(size)],
-                      [(word - ((word + q31 // 2) % q31 - q31 // 2)) // q31 % q29 for word in x])
-        assert (q, multiplier) == ((q31, 1), (q29, 1), (q29, h))[site]
-        assert limb == linked[site]
+                       [(word - ((word + q31 // 2) % q31 - q31 // 2)) // q31 % q29 for word in x])
+        if consumer >= 101:
+            assert (q, multiplier) == ((q31, 1), (q29, 1), (q29, h))[consumer - 101]
+            assert limb == linked[consumer - 101]
         result = reference(limb, q, multiplier, extent)
         checked.append(result[1])
         return result
@@ -209,26 +218,39 @@ def test_three_site_full_degree_dense_linkage_and_local_budget(replay, monkeypat
 
     monkeypatch.setattr(bound, "_rows", no_rows)
     owners = []
-    for sample in check.samples():
+    for index, sample in enumerate(check.samples()):
         owners.append(sample.owner)
         assert sample.site.component == 1
+        consumer = schedule[index % len(schedule)]
+        if consumer in early_params:
+            source, towers, target = (73, 34, 33) if consumer == 75 else (85, 32, 31)
+            assert (sample.site.cut.ssa, sample.site.cut.towers, sample.site.limb, sample.site.degree,
+                    sample.site.level, sample.site.consumer) == (source, towers, target, 1, 54 - towers, consumer)
         check.observe(sample)
     results = check.finish()
-    assert len(results) == len(checked) == 18
+    assert len(results) == len(checked) == 6 * len(schedule)
     assert tuple(result.root_upper for result in results) == tuple(checked)
-    assert len({*owners}) == 12
-    assert all(owners[i] is owners[i + 2] and owners[i] is not owners[i + 1]
-               for i in range(0, 18, 3))
-    assert tuple(ceil(item.root_upper * 100_000) for item in results[:3]) == (34749721, 36642435, 36716512)
+    assert len({*owners}) == 6 * (len(schedule) - 1)
+    assert all(owners[i - 2] is owners[i] and owners[i - 1] is not owners[i]
+               for i in range(len(schedule) - 1, len(results), len(schedule)))
+    assert tuple(ceil(item.root_upper * 100_000) for item in results[len(schedule) - 3:len(schedule)]) == (
+        34749721, 36642435, 36716512)
     public = parameters.public_profile()
     for index, result in enumerate(results):
-        ordinal, site = divmod(index, 3)
-        assert (result.prefix, result.head, result.operation) == (4 + ordinal // 2, ordinal % 2,
-                                                                  bound._REMAINDER_OPERATIONS[site])
-        output = (30, 28, 28)[site]
+        ordinal, site = divmod(index, len(schedule))
+        consumer = schedule[site]
+        if consumer in early_params:
+            source, output = (34, 33) if consumer == 75 else (32, 31)
+            drift = public.alignment_drift(source, output, early_params[consumer][1])
+            operation = f"SSA{consumer} alignment"
+        else:
+            late = consumer - 101
+            operation = bound._REMAINDER_OPERATIONS[late]
+            output = (30, 28, 28)[late]
+            drift = (public.product_drift(31), public.product_drift(29), public.alignment_drift(30, 28, h))[late]
+        assert (result.prefix, result.head, result.operation) == (4 + ordinal // 2, ordinal % 2, operation)
         assert result.rounding_sup == (F(size, 2) + 4096 * checked[index]) / public.scale(output)
-        assert result.gain_drift == (public.product_drift(31), public.product_drift(29),
-                                     public.alignment_drift(30, 28, h))[site]
+        assert result.gain_drift == drift
     results[0].root_upper._numerator = 0
     assert check._site_caps[0] == checked[0] and check._site_caps[0] > 0
     with pytest.raises(ValueError, match="spent"):
@@ -275,9 +297,10 @@ def test_three_site_binds_order_owner_and_metadata(replay, defect):
         check.observe(second)
 
 
-@pytest.mark.parametrize("operation", bound._REMAINDER_OPERATIONS)
-def test_three_site_concentrated_remainder_refuses_each_site(replay, operation, monkeypatch):
-    check = bound.SyntheticRemainderCheck(replay, 500, pinned=True, three_site=True,
+@pytest.mark.parametrize("operation", (*bound._REMAINDER_OPERATIONS, "SSA75 alignment", "SSA89 alignment"))
+def test_ordered_concentrated_remainder_refuses_each_site(replay, operation, monkeypatch):
+    schedule = (101, 102, 103) if operation in bound._REMAINDER_OPERATIONS else (75, 89, 101, 102, 103)
+    check = bound.SyntheticRemainderCheck(replay, 500, pinned=True, site_schedule=schedule,
                                           concentrated=operation)
     reference = bound._centered_remainder_bounds
     observed = []
@@ -331,6 +354,62 @@ def test_three_site_mode_cannot_switch_to_legacy_rows_at_finish(replay):
         check.finish()
 
 
+@pytest.mark.parametrize("consumer", (75, 89))
+@pytest.mark.parametrize("defect", ("crossed head", "epoch", "source", "limb", "gain", "order", "replay", "words"))
+def test_early_sites_bind_generated_owner_and_burn_on_failure(replay, consumer, defect):
+    def issued():
+        check = bound.SyntheticRemainderCheck(replay, 500, size=32, pinned=True,
+                                              site_schedule=(75, 89, 101, 102, 103))
+        return check, tuple(check.samples())
+
+    check, samples = issued()
+    index = (75, 89).index(consumer)
+    for sample in samples[:index]:
+        check.observe(sample)
+    sample = samples[index]
+    site = sample.site
+    if defect == "crossed head":
+        bad = samples[index + 5]
+        assert bad.epoch is sample.epoch and bad.owner is not sample.owner
+    elif defect == "epoch":
+        _, other = issued()
+        bad = replace(sample, epoch=other[index].epoch)
+    elif defect == "source":
+        bad = replace(sample, site=replace(site, cut=replace(site.cut, ssa=site.cut.ssa + 1)))
+    elif defect == "limb":
+        bad = replace(sample, site=replace(site, limb=site.limb - 1))
+    elif defect == "gain":
+        bad = replace(sample, site=replace(site, alignment_scalar=site.multiplier + 1))
+    elif defect == "order":
+        bad = samples[index + 1]
+    elif defect == "replay":
+        check.observe(sample)
+        bad = sample
+    else:
+        bad = replace(sample, words=(*sample.words[1:], sample.words[0]))
+    with pytest.raises(ValueError, match="metadata differs|evaluation words differ"):
+        check.observe(bad)
+    with pytest.raises(ValueError, match="spent"):
+        check.observe(sample)
+    with pytest.raises(ValueError, match="spent"):
+        check.finish()
+    with pytest.raises(ValueError, match="spent"):
+        check.samples()
+
+
+@pytest.mark.parametrize("operation", ("SSA75 alignment", "SSA89 alignment"))
+def test_early_concentration_changes_only_the_target_fixture(replay, operation):
+    def words(concentrated):
+        check = bound.SyntheticRemainderCheck(replay, 500, size=32, pinned=True,
+                                              site_schedule=(75, 89, 101, 102, 103),
+                                              concentrated=concentrated)
+        return {sample.site.operation: sample.words for sample in check.samples() if sample.site.cut.head == 0
+                and sample.site.cut.phase.prefix == 4}
+
+    dense, concentrated = words(None), words(operation)
+    assert {site for site, opening in dense.items() if opening != concentrated[site]} == {operation}
+
+
 def test_remainder_checker_refuses_nonexact_modes_without_invoking_them(replay):
     class HostileBool:
         def __bool__(self):
@@ -339,6 +418,14 @@ def test_remainder_checker_refuses_nonexact_modes_without_invoking_them(replay):
     class HostileStr(str):
         def __eq__(self, other):
             pytest.fail("compared a caller-owned mode")
+
+    class HostileTuple(tuple):
+        def __iter__(self):
+            pytest.fail("iterated a caller-owned schedule")
+
+    class HostileInt(int):
+        def __eq__(self, other):
+            pytest.fail("compared a caller-owned site")
 
     for pinned in (HostileBool(), 1):
         with pytest.raises(TypeError, match="pinned must be a bool"):
@@ -351,6 +438,17 @@ def test_remainder_checker_refuses_nonexact_modes_without_invoking_them(replay):
                                           concentrated=concentrated, size=32)
     with pytest.raises(ValueError, match="requires pinned"):
         bound.SyntheticRemainderCheck(replay, 500, three_site=True, size=32)
+    for schedule in ([75, 89, 101, 102, 103], HostileTuple((101, 102, 103)), (HostileInt(101), 102, 103)):
+        with pytest.raises(TypeError, match="site_schedule"):
+            bound.SyntheticRemainderCheck(replay, 500, pinned=True, site_schedule=schedule, size=32)
+    for options in (
+        dict(pinned=True, site_schedule=(89, 75, 101, 102, 103)),
+        dict(pinned=True, site_schedule=(75, 75, 101, 102, 103)),
+        dict(site_schedule=(75, 89, 101, 102, 103)),
+        dict(pinned=True, three_site=True, site_schedule=(75, 89, 101, 102, 103)),
+    ):
+        with pytest.raises(ValueError, match="site schedule"):
+            bound.SyntheticRemainderCheck(replay, 500, size=32, **options)
     for three_site, concentrated in ((True, "unknown"), (False, "alignment")):
         with pytest.raises(ValueError, match="unknown concentrated"):
             bound.SyntheticRemainderCheck(replay, 500, pinned=True, three_site=three_site,
