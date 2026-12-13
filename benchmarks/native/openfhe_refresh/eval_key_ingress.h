@@ -76,7 +76,7 @@ public:
     void finish(std::istream& request, std::ostream& wire, const std::function<void()>& retire);
 
 private:
-#ifdef PLLM_OPENFHE_Q54_CUSTODY_TEST
+#ifdef PLLM_OPENFHE_Q54_REPLY_TEST
     friend void check_private_reply_spool(const std::array<ReplyTranscript::Basis, 2>& bases);
 #endif
     void replay(std::ostream* wire);
@@ -88,7 +88,7 @@ private:
     uint64_t written_ = 0;
 };
 
-#ifdef PLLM_OPENFHE_Q54_CUSTODY_TEST
+#ifdef PLLM_OPENFHE_Q54_REPLY_TEST
 void check_private_reply_spool(const std::array<ReplyTranscript::Basis, 2>& bases);
 #endif
 

@@ -1,5 +1,9 @@
 // Standalone translation unit: reuse the private readers without exporting
 // the probe ABI or adding a selector to any production target.
+#ifndef PLLM_OPENFHE_Q54_REPLY_TEST
+#error "Build the parser fixture and eval_key_ingress.cpp with -DPLLM_OPENFHE_Q54_REPLY_TEST"
+#endif
+
 #define PLLM_OPENFHE_Q54_PARSER_TEST
 #include "provider_probe.cpp"
 

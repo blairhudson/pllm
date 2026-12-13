@@ -1,3 +1,5 @@
+import ast
+import re
 from collections import Counter
 from dataclasses import replace
 from decimal import Decimal, localcontext
@@ -267,6 +269,52 @@ def test_continuation_exact_wire_and_version_binding():
 def sealed():
     candidate = upstream._checked_generated_candidate(*upstream._generated_composition_operands())
     return candidate, *upstream._split_generated_candidate(candidate)
+
+
+def test_q54_reply_selector_build_guard():
+    native = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
+    reply = "PLLM_OPENFHE_Q54_REPLY_TEST"
+    custody = "PLLM_OPENFHE_Q54_CUSTODY_TEST"
+    helper = "check_private_reply_spool"
+    selector = "check_generated_q54_reply_retirement"
+    build_only = (native / "q54_custody_test.md").read_text().split("## Build only", 1)[1]
+    build_only = build_only.split("## Test separately", 1)[0]
+    program = ast.parse(build_only.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0])
+    fixtures = next(node.value for node in ast.walk(program) if isinstance(node, ast.Subscript)
+                    and isinstance(node.slice, ast.Name) and node.slice.id == "fixture")
+    assert ast.literal_eval(fixtures) == {
+        "q54-parser": ("q54_parser_test.cpp", [f"-D{reply}"]),
+        "q54-custody": ("q54_custody_test.cpp", [f"-D{custody}"]),
+    }
+    # Both translation units must be in the same compiler invocation as
+    # the fixture's command-wide define.
+    compiler = next(node for node in ast.walk(program) if isinstance(node, ast.List)
+                    and any(ast.unparse(arg) == "'-std=gnu++17'" for arg in node.elts))
+    argv = [ast.unparse(arg) for arg in compiler.elts]
+    assert argv.index("*defines") < argv.index("f'{src}/{source}'") < argv.index("f'{src}/eval_key_ingress.cpp'")
+
+    for name, count in (("eval_key_ingress.h", 2), ("eval_key_ingress.cpp", 1)):
+        text = (native / name).read_text()
+        guarded = re.findall(rf"^#ifdef {reply}\n(.*?)^#endif$", text, re.M | re.S)
+        assert sum(block.count(f"void {helper}(") for block in guarded) == text.count(helper) == count
+        custody_blocks = re.findall(rf"^#ifdef {custody}\n(.*?)^#endif$", text, re.M | re.S)
+        assert any("void check_q54_ciphertext_custody(" in block for block in custody_blocks)
+    parser = (native / "q54_parser_test.cpp").read_text()
+    assert parser.index(f"#ifndef {reply}\n#error ") < parser.index('#include "provider_probe.cpp"')
+    assert f'selector == "{selector}"' in parser
+    assert f"{selector}(context);" in parser
+    assert f"{helper}({{" in parser
+    ordinary = (native / "CMakeLists.txt").read_text()
+    assert "add_library(pllm_openfhe_probe STATIC eval_key_ingress.cpp provider_probe.cpp)" in ordinary
+    assert all(word not in ordinary for word in (reply, custody, "q54_parser_test.cpp", "q54_custody_test.cpp"))
+
+    pins = re.findall(r"^([0-9a-f]{64})  ([\w.]+)$", build_only, re.M)
+    assert {name for _, name in pins} == {
+        "eval_key_ingress.cpp", "eval_key_ingress.h", "pipe_admission.h", "provider_probe.cpp",
+        "q54_custody_test.cpp", "q54_parser_test.cpp",
+    }
+    for digest, name in pins:
+        assert sha256((native / name).read_bytes()).hexdigest() == digest
 
 
 def test_sealed_generated_wire_and_independent_client_pairing(sealed):

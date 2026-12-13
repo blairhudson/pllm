@@ -140,8 +140,8 @@ test "$(git -C "$work/source" rev-parse HEAD)" = b59e1f291965f14fbee5172cd83a20f
 test "$(git -C "$work/source" rev-parse 'HEAD^{tree}')" = d377bab0e2062ff8eba59967b2e7e17a1d3441c1
 test "$(git -C "$work/source/third-party/cereal" rev-parse HEAD)" = 984e3f194862b17916536b5fade40cba6e47a6fe
 (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
-7353e74be06a9536f4f5c273a0c7530a2025b32f6346c0c43860007803a777bd  eval_key_ingress.cpp
-cc16f14a21f58a5f203385ed5c94cae85197baf27bab715812daf691f003f746  eval_key_ingress.h
+cadbf7192ee7ea71b2f8b11794691f899e3acafafab6fe9603208f65057c6d1b  eval_key_ingress.cpp
+b3554beb6964353e5472cb87d507900a27a847937478b5a07d1be6065f84a382  eval_key_ingress.h
 2e2be154acd1b0f685f111e4287f9df2300e6fb630210d896643c9a598848036  pipe_admission.h
 0370d633f0e80e08e4ca7f473bc2a445a3a39628c76f0b21928c87ae4aa41fbe  q54_custody_test.cpp
 PINS
@@ -149,7 +149,7 @@ PINS
 if test "$fixture" = q54-parser; then
   (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
 a9318b5cafab9c27e590d5658b53778e791f90d6af2cfd8a49c60e081500c198  provider_probe.cpp
-ae0fd903e3d41a371bc4ac7e4a2aade3bfc4f648731132df0fc36cd97166ca56  q54_parser_test.cpp
+b24b9188cf0846e875ebdee0850f636f4ecb13ca8907026d222ff99bcaeee83e  q54_parser_test.cpp
 PINS
   )
 fi
@@ -186,9 +186,12 @@ ongoing headroom, normal pressure, 8 GiB sampled aggregate RSS and zero growth
 in both Mach swapouts and swap used. Measure free space on the actual output
 and compiler temporary volume (the same private directory); reuse the
 existing CKKS 3 GiB scratch floor as build admission, and recheck after
-inspection. The parser build substitutes `q54_parser_test.cpp` for
-`q54_custody_test.cpp` and omits the custody instrumentation define. All
-other serial compiler options and linked objects are unchanged: 600-second timeout plus
+inspection. The parser build compiles `q54_parser_test.cpp` and
+`eval_key_ingress.cpp` together with `-DPLLM_OPENFHE_Q54_REPLY_TEST`.
+The custody build uses `q54_custody_test.cpp` and
+`-DPLLM_OPENFHE_Q54_CUSTODY_TEST` for both translation units. Ordinary
+builds set neither define. All other serial compiler options and linked
+objects are unchanged: 600-second timeout plus
 10-second kill grace, with a 610-second supervised stage budget and the
 existing bounded retirement. Stdout and stderr stay visible. This invocation
 compiles, links and inspects the output; it never launches the fixture.
@@ -219,7 +222,7 @@ from pllm.runtime import benchmark_resources, host_swap
 python, run, binary, src, inc, install, xcode, tools, sdk, resource, fixture = sys.argv[1:]
 source, defines = {
     "q54-custody": ("q54_custody_test.cpp", ["-DPLLM_OPENFHE_Q54_CUSTODY_TEST"]),
-    "q54-parser": ("q54_parser_test.cpp", []),
+    "q54-parser": ("q54_parser_test.cpp", ["-DPLLM_OPENFHE_Q54_REPLY_TEST"]),
 }[fixture]
 checkout = Path.cwd()
 venv = Path(python).parents[1]
@@ -576,12 +579,17 @@ original owners expire before the next Norm. The evaluator checks clean
 request EOF through `PipeInputBuffer`, all three phases, retired KV and
 residual custody, and key retirement before spool preverification.
 Replay rechecks the root, then flushes provisional transport bytes,
-closes the spool, and writes the terminal commit. The receiving role
-must pass the same transcript and use strict pipe EOF. Even a complete
-commit requires the role's provider-status acceptance before decode.
-Decoded results stay private until the entire receive succeeds. A late
-close or status fault releases no result or preview. The admission-bound
-session, terminal acceptance and role transport remain dormant seams.
+closes the spool, and writes the terminal commit. Replay bytes can reach
+the reader before a close failure; those bytes are provisional. Future
+role wiring must bind a fresh admission session to the transcript and
+to the terminal provider status for that same execution. It must also
+retire externally owned evaluation keys on abort, even if the evaluator
+never reaches its successful retirement callback. The receiving role
+must verify the matching transcript, terminal commit and strict pipe
+EOF, then accept the bound successful provider status before decoding.
+All six decoded outputs must remain private until the whole receive
+succeeds; a late failure releases no result or preview. These remain
+obligations for future role wiring.
 
 The private reply file is unlinked and unbuffered (`F_NOCACHE` on
 Darwin, cache-release hints after append/replay on Linux). Append has

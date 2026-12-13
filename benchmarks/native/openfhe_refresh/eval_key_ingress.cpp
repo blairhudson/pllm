@@ -1,5 +1,4 @@
 #include "eval_key_ingress.h"
-#include "pipe_admission.h"
 #include "utils/prng/blake2.h"
 
 #include <algorithm>
@@ -11,11 +10,16 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
-#include <sstream>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
+
+#ifdef PLLM_OPENFHE_Q54_REPLY_TEST
+#include "pipe_admission.h"
+
+#include <sstream>
+#endif
 
 namespace pllm::openfhe {
 namespace {
@@ -580,7 +584,7 @@ void ReplySpool::finish(std::istream& request, std::ostream& wire, const std::fu
     }
 }
 
-#ifdef PLLM_OPENFHE_Q54_CUSTODY_TEST
+#ifdef PLLM_OPENFHE_Q54_REPLY_TEST
 void check_private_reply_spool(const std::array<ReplyTranscript::Basis, 2>& bases) {
     const auto refuses = [](const auto& run, const char* expected) {
         try {
