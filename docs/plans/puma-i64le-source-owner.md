@@ -643,6 +643,71 @@ independent physical full-plus-slab EOF; lookup and tied readout each
 reread and borrow the verified 131,072 + 6,216 bytes. A later foreign
 write remains possible; this check grants observed-byte custody only.
 
+### Bounded raw receipt batching
+
+**Decision: fewer attempts, still no fit.** Keep the `f3094461` scanner,
+writers, ordered raw SHA, independent encoded full-plus-slab EOF, and
+per-use encoded slab authentication. Change only the tensor-local raw
+receipt traversal: choose the cheapest of 16, 32, 64 and 128 KiB before
+I/O using the existing fixture expression `64B + 4096(N+1) + 4F` (bytes,
+attempts, and full scratch window respectively). On ties keep the smaller
+window. Never cross a tensor or pad the tail. The raw facade's shared
+`MAX_CHUNK_BYTES` is 1 MiB; its retrying read loop still needs the receipt's
+exact proposal and single-attempt guard. Batching changes retry and
+cancellation granularity only in the sense that the largest single
+authorized attempt is now 128 KiB. Cancellation is checked before and
+after authorization, around each attempted window and at the terminal
+boundary. A positive short result still refuses immediately and retains
+prior work; it cannot authorize a suffix attempt. Raw and encoded scratch
+do not overlap, so the largest modeled window remains 128 KiB. Python
+fixture allocation does not prove Rust scratch, sponsor, or whole-owner
+costs under the existing 64 MiB cap.
+
+```sh
+env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  VECLIB_MAXIMUM_THREADS=1 python3 -B examples/benchmarks/puma_i64le_batched_raw.py
+env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  VECLIB_MAXIMUM_THREADS=1 python3 -B -m unittest discover -s tests \
+  -p test_puma_i64le_batched_raw.py -v
+```
+
+Generated 1081×263 input crosses odd rows and leaves 23,100 raw bytes in the
+batched tail and 46,200 encoded bytes in the final slab. The experiment
+compares actual positional read bytes to independent canonical F32/Q18
+references, checks exact read geometry and independently tallies cumulative
+debits. Both arms read 7,960,484 bytes and reproduce the same private
+ring64 reductions across lookup and readout. Raw calls fall **70 → 35**;
+encoded calls remain **54**. The common fixture traversal debit falls
+**511,633,664 → 511,555,840**. The separate refusal tests cover signed-zero,
+equal-content backing alias, foreign root/directory/request/role/epoch,
+wrong receipt order/key/shape, replay, incomplete EOF, short credit/read,
+extent and late mutation, and cancellation after authorization or terminal
+observation. They exercise generated custody and observed bytes; no
+descriptor sealing, native contraction, or production handoff is shown.
+
+Pinned 4+2 geometry selects 16 KiB for 169 tensors, 64 KiB for 48, and
+128 KiB for 73. Raw attempts fall **120,717 → 17,548**.
+The fixture raw debit saves **379,654,144** with the extra scratch included.
+Applying the same event delta to `f3094461`'s *unqualified* slot sensitivity
+removes four slots per avoided raw attempt (read, two observations, hash
+update), charges the larger raw scratch at its existing payload and typed
+shell rates, and still leaves **56,241,352,407** work unfunded. Under the
+unchanged 64-unit/byte comparison, all authentication still visits
+**16,010,369,536 physical bytes** and charges **1,024,663,650,304** for bytes
+alone: **24,663,650,304** over the entire 1T cap, or **984,155,454,231** over
+the conditional allowance after the carried scanner partial, before
+physical-pass controls and other open costs. Batching cannot affect that
+byte floor.
+
+Cheapest defensible follow-up for diagnosis: derive the exact same-root
+bounded read/hash/retirement quote from the existing facade and receipt
+guard, in parallel with a source census of a single checked lane cursor
+that replaces the nested scanner iterator driver. The byte floor rules out
+any scan-loop-only improvement at the carried tariff; the prior row-span
+sensitivity also rules out a read-only refinement at 8 all-in units/byte
+before open costs. Neither a new tariff nor a native change is qualified
+by this experiment.
+
 ## Shared boundaries and validation
 
 - `crates/pllm-core/src/streamed_matrix.rs` already has generic private
