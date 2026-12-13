@@ -1195,6 +1195,60 @@ def test_generated_q54_ssa3_public_drop_source(sealed):
     assert "cout" not in fixture + drop and "cerr" not in fixture + drop
 
 
+def test_generated_q54_ssa15_rotation_plan(sealed):
+    from examples.benchmarks.openfhe_q54_execution_error_parameters import public_profile
+
+    candidate, _, _ = sealed
+    assert upstream.ROTATION_CHAINS[1024] == (512, 512)
+    assert pow(5, 512, 2 * 131072) == 63489
+    assert pow(5, 1024, 2 * 131072) != 63489
+    for _, _, _, program, _ in candidate.phases:
+        records = upstream._audit_packed_wire(program, "generated SSA15 rotation")
+        assert [unpack_from("<HHH", r) for r in records[11:14]] == [(0, 12, 13), (5, 14, 1024), (0, 14, 15)]
+        towers = [upstream.SCORE_TOWERS, upstream.SCORE_TOWERS, upstream.VALUE_TOWERS]
+        uses = [0] * (len(records) + 3)
+        for record in records:
+            op, left, rhs = unpack_from("<HHH", record)
+            basis = towers[left]
+            uses[left] += 1
+            if op in (0, 1):
+                uses[rhs] += 1
+                basis = min(basis, towers[rhs])
+            towers.append(basis - (op in (1, 3)))
+        assert towers[14:17] == [42, 42, 42]
+        assert uses[14:16] == [2, 1]
+    profile = public_profile()
+    assert float(profile.scale(42)).hex() == "0x1.0000c91ed8b0dp+42"
+    assert float(profile.scale(43)).hex() == "0x1.0000c00f6c4f6p+42"
+    assert float(profile.big(43)) / profile.q[42][0] == float(profile.scale(42))
+
+
+def test_generated_q54_ssa15_rotation_is_parser_only():
+    root = Path(__file__).resolve().parents[1]
+    native = root / "benchmarks/native/openfhe_refresh"
+    parser = (native / "q54_parser_test.cpp").read_text()
+    selector = "check_generated_q54_ssa15_rotation"
+    assert f'argc == 3 && selector == "{selector}"' in parser
+    assert f"{selector} PROVIDER_PLAN" in parser
+    assert selector not in (native / "provider_probe.cpp").read_text()
+    assert selector not in Path(upstream.__file__).read_text()
+
+    split = parser.split("Ciphertext<DCRTPoly> split_q54_rotation(", 1)[1].split("void check_q54_ssa15_source(", 1)[0]
+    ordered = ("EvalFastRotationPrecompute(source)", "EvalFastKeySwitchCoreExt(digits, key, cv0.GetParams())",
+               "digits.reset()", "check_q54_ssa15_digits_retired(previous_digits);", "MultAccEqNoCheck",
+               "PrecomputeAutoMap", "AutomorphismTransform", ".ApproxModDown(", "CloneEmpty", "SetElements(std::move(ba))")
+    for token in ordered:
+        _, split = split.split(token, 1)
+    pair = parser.split("void run_q54_ssa15_pair(", 1)[1].split("void check_q54_ssa15_rotation(", 1)[0]
+    assert pair.index("run(first, 1)") < pair.index("context->EvalAutomorphism(original")
+    assert pair.index("reference, first") < pair.index("context->EvalAutomorphism(reference") < pair.index("reference, second")
+    fixture = parser.split("void check_q54_ssa15_rotation(", 1)[1].split("void check_q54_odd_root_bound(", 1)[0]
+    assert "provider.eof() && !provider.bad()" in fixture
+    assert fixture.count("check_no_keys(context)") == 2
+    assert fixture.index("Release the parsed plan") < fixture.index("q54_ssa15_public_keys(context")
+    assert "keys, tag, 42, 12, 1, a42)" in fixture and "keys, tag, 43, 11, 2, a43 * a43)" in fixture
+
+
 @pytest.fixture(scope="module")
 def q54_reference():
     staged, binding, _ = upstream._generated_composition_operands()

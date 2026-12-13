@@ -1500,6 +1500,343 @@ void check_q54_ssa3_public_drop(const char* plan_path, const CryptoContext<DCRTP
     check_no_keys(context);
 }
 
+constexpr uint32_t q54_ssa15_index = 63489;  // +512, twice for logical +1024.
+constexpr uint32_t q54_ssa15_q = 54, q54_ssa15_p = 20, q54_ssa15_digits = 2;
+using Q54PublicRotationKeys = std::map<uint32_t, EvalKey<DCRTPoly>>;
+using Q54RotationDigits = std::vector<DCRTPoly>;
+
+void check_q54_ssa15_step(const PackedStep& step) {
+    require(step.op == PackedOp::Rotate && step.left == 14 && step.rhs == 1024 &&
+                step.towers == 42 && step.coefficients.empty(),
+            "wrong generated Q54 SSA15 rotation step");
+}
+
+void check_q54_ssa15_basis(const DCRTPoly& poly, const CryptoParametersCKKSRNS& params,
+                          uint32_t towers, bool extended) {
+    const auto& q = params.GetElementParams()->GetParams();
+    const auto& p = params.GetParamsP()->GetParams();
+    const auto count = towers + (extended ? p.size() : 0);
+    const auto& basis = poly.GetParams();
+    require(basis && poly.GetFormat() == Format::EVALUATION && poly.GetNumOfElements() == count &&
+                basis->GetParams().size() == count && poly.GetRingDimension() == composed_ring &&
+                basis->GetCyclotomicOrder() == 2 * composed_ring,
+            "wrong Q54 SSA15 polynomial shape");
+    for (std::size_t t = 0; t < count; ++t) {
+        const auto& expected = t < towers ? q.at(t) : p.at(t - towers);
+        const auto& aggregate = basis->GetParams()[t];
+        const auto& limb = poly.GetElementAtIndex(t);
+        require(aggregate && *aggregate == *expected && limb.GetParams() && *limb.GetParams() == *expected &&
+                    limb.GetFormat() == Format::EVALUATION && !limb.IsEmpty() && limb.GetLength() == composed_ring &&
+                    limb.GetValues().GetModulus() == expected->GetModulus(),
+                "wrong Q54 SSA15 ordered limb basis");
+    }
+}
+
+// Nonzero evaluation words in disjoint ranges for each operand component,
+// key side, digit and limb. No secret key or ciphertext generation.
+uint64_t q54_ssa15_public_word(uint32_t stream, uint32_t tower, uint32_t index) {
+    return 1 + (uint64_t{stream} * (q54_ssa15_q + q54_ssa15_p) + tower) * composed_ring + index;
+}
+
+void fill_q54_ssa15_public_poly(DCRTPoly& poly, uint32_t stream) {
+    auto& limbs = poly.GetAllElements();
+    for (uint32_t t = 0; t < limbs.size(); ++t) {
+        auto& limb = limbs[t];
+        require(q54_ssa15_public_word(stream, t, composed_ring - 1) < limb.GetModulus().ConvertToInt(),
+                "noncanonical Q54 SSA15 public fixture");
+        for (uint32_t i = 0; i < composed_ring; ++i)
+            limb[i] = NativeInteger(q54_ssa15_public_word(stream, t, i));
+    }
+}
+
+Q54PublicRotationKeys q54_ssa15_public_keys(const CryptoContext<DCRTPoly>& context,
+                                           const CryptoParametersCKKSRNS& params, const std::string& tag) {
+    auto key = std::make_shared<EvalKeyRelinImpl<DCRTPoly>>(context);
+    key->SetKeyTag(tag);
+    const auto make = [&](uint32_t stream) {
+        std::vector<DCRTPoly> polys;
+        polys.reserve(q54_ssa15_digits);
+        for (uint32_t digit = 0; digit < q54_ssa15_digits; ++digit) {
+            polys.emplace_back(params.GetParamsQP(), Format::EVALUATION, true);
+            fill_q54_ssa15_public_poly(polys.back(), stream + digit);
+        }
+        return polys;
+    };
+    key->SetAVector(make(2));
+    key->SetBVector(make(4));
+    return {{q54_ssa15_index, std::move(key)}};
+}
+
+const EvalKey<DCRTPoly>& check_q54_ssa15_key(const CryptoContext<DCRTPoly>& context,
+                                            const CryptoParametersCKKSRNS& params,
+                                            const Q54PublicRotationKeys& keys, const std::string& tag, uint32_t index,
+                                            uint32_t towers, uint32_t p_offset) {
+    require(index == q54_ssa15_index && keys.size() == 1 && keys.count(index) == 1, "wrong Q54 SSA15 index");
+    const auto& key = keys.at(index);
+    require(key && key->GetCryptoContext().get() == context.get() && key->GetKeyTag() == tag,
+            "wrong Q54 SSA15 key context or tag");
+    for (const auto* polys : {&key->GetAVector(), &key->GetBVector()}) {
+        require(polys->size() == q54_ssa15_digits, "wrong Q54 SSA15 key digit shape");
+        for (const auto& poly : *polys) {
+            check_q54_ssa15_basis(poly, params, q54_ssa15_q, true);
+            // EvalFastKeySwitchCoreExt reads Q at its active index, but
+            // P at index + (54 - active Q), in both full-depth key vectors.
+            const auto& full = poly.GetParams()->GetParams();
+            const auto& p = params.GetParamsP()->GetParams();
+            for (uint32_t i = 0; i < p.size(); ++i) {
+                const auto mapped = towers + p_offset + i;
+                require(mapped < full.size() && *full[mapped] == *p[i], "wrong Q54 SSA15 key P mapping");
+            }
+        }
+    }
+    return key;
+}
+
+void check_q54_ssa15_digits_retired(const std::weak_ptr<Q54RotationDigits>& digits) {
+    require(digits.expired(), "Q54 SSA15 digits still live at rotation boundary");
+}
+
+void check_q54_ssa15_digit_owner(const std::shared_ptr<Q54RotationDigits>& digits,
+                                const std::weak_ptr<Q54RotationDigits>& previous) {
+    require(digits && digits.use_count() == 1, "wrong Q54 SSA15 digit owner");
+    require(digits.owner_before(previous) || previous.owner_before(digits), "Q54 SSA15 reused a previous digit owner");
+}
+
+// One physical HYBRID rotation. Match b59e1f29 base-leveledshe.cpp's
+// EvalAutomorphismCore, except for retiring the digits and deferring the map.
+Ciphertext<DCRTPoly> split_q54_rotation(const CryptoContext<DCRTPoly>& context,
+                                       ConstCiphertext<DCRTPoly>& source, const EvalKey<DCRTPoly>& key,
+                                       const CryptoParametersCKKSRNS& params, uint32_t index,
+                                       std::weak_ptr<Q54RotationDigits>& previous_digits) {
+    check_q54_ssa15_digits_retired(previous_digits);
+    const auto& cv0 = source->GetElements()[0];
+    const auto towers = cv0.GetNumOfElements();
+    auto digits = context->EvalFastRotationPrecompute(source);
+    check_q54_ssa15_digit_owner(digits, previous_digits);
+    require(digits->size() == q54_ssa15_digits, "wrong Q54 SSA15 digit count");
+    for (const auto& digit : *digits)
+        check_q54_ssa15_basis(digit, params, towers, true);
+    auto ba = context->GetScheme()->EvalFastKeySwitchCoreExt(digits, key, cv0.GetParams());
+    require(ba.size() == 2 && digits.use_count() == 1, "wrong Q54 SSA15 extended result or digit owner");
+    previous_digits = digits;
+    digits.reset();
+    check_q54_ssa15_digits_retired(previous_digits);
+
+    for (const auto& component : ba)
+        check_q54_ssa15_basis(component, params, towers, true);
+    for (uint32_t i = 0; i < towers; ++i)
+        ba[0].GetAllElements()[i].MultAccEqNoCheck(cv0.GetAllElements()[i], params.GetPModq()[i]);
+    std::vector<uint32_t> map(composed_ring);
+    PrecomputeAutoMap(composed_ring, index, &map);
+    for (auto& component : ba) {
+        component = component.AutomorphismTransform(index, map)
+                        .ApproxModDown(cv0.GetParams(), params.GetParamsP(), params.GetPInvModq(),
+                                       params.GetPInvModqPrecon(), params.GetPHatInvModp(), params.GetPHatInvModpPrecon(),
+                                       params.GetPHatModq(), params.GetModqBarrettMu(), params.GettInvModp(),
+                                       params.GettInvModpPrecon(), 0, params.GettModqPrecon());  // Noise scale is 1.
+    }
+    auto result = source->CloneEmpty();
+    result->SetElements(std::move(ba));
+    return result;
+}
+
+void check_q54_ssa15_source(const Ciphertext<DCRTPoly>& source, const Ciphertext<DCRTPoly>& original,
+                            const Ciphertext<DCRTPoly>& carry, uint32_t substep) {
+    require(substep < 2, "wrong Q54 SSA15 physical step");
+    require(original && original.use_count() == 1 &&
+                (substep == 0 ? !carry : carry && carry != original && carry.use_count() == 1),
+            "wrong Q54 SSA15 live carry");
+    require(source == (substep == 0 ? original : carry), "wrong Q54 SSA15 physical source");
+}
+
+void check_q54_ssa15_words(const CryptoParametersCKKSRNS& params, uint32_t towers,
+                          ConstCiphertext<DCRTPoly>& reference, ConstCiphertext<DCRTPoly>& candidate) {
+    require_q54_parity_metadata(reference, candidate);
+    std::size_t compared = 0;
+    for (uint32_t c = 0; c < 2; ++c) {
+        const auto& expected = reference->GetElements()[c];
+        const auto& actual = candidate->GetElements()[c];
+        check_q54_ssa15_basis(expected, params, towers, false);
+        check_q54_ssa15_basis(actual, params, towers, false);
+        for (uint32_t t = 0; t < towers; ++t) {
+            const auto& a = expected.GetElementAtIndex(t);
+            const auto& b = actual.GetElementAtIndex(t);
+            for (uint32_t i = 0; i < composed_ring; ++i) {
+                require(a[i] < a.GetModulus() && a[i] == b[i], "Q54 SSA15 rotation word mismatch");
+                ++compared;
+            }
+        }
+    }
+    require(compared == std::size_t{2} * towers * composed_ring, "incomplete Q54 SSA15 output comparison");
+}
+
+void run_q54_ssa15_pair(const CryptoContext<DCRTPoly>& context, const CryptoParametersCKKSRNS& params,
+                       const Q54PublicRotationKeys& keys, const std::string& tag, uint32_t towers,
+                       uint32_t level, uint32_t degree, double scale) {
+    const auto p_offset = q54_ssa15_q - towers;
+    const auto& key = check_q54_ssa15_key(context, params, keys, tag, q54_ssa15_index, towers, p_offset);
+    expect_refusal(context, "wrong Q54 SSA15 index", [&] {
+        check_q54_ssa15_key(context, params, keys, tag, context->FindAutomorphismIndex(1024), towers, p_offset);
+    });
+    expect_refusal(context, "wrong Q54 SSA15 key P mapping", [&] {
+        check_q54_ssa15_key(context, params, keys, tag, q54_ssa15_index, towers, p_offset - 1);
+    });
+
+    const auto original = synthetic_q54_operand(context, tag, towers);
+    original->SetNoiseScaleDeg(degree);
+    original->SetScalingFactor(scale);
+    for (uint32_t c = 0; c < 2; ++c)
+        fill_q54_ssa15_public_poly(original->GetElements()[c], c);
+    const auto check_state = [&](ConstCiphertext<DCRTPoly>& value) {
+        check_packed_ciphertext_state(context, value, towers, degree, scale, true);
+        require(value->GetCryptoContext().get() == context.get() && value->GetKeyTag() == tag &&
+                    value->GetLevel() == level && value->GetHopLevel() == 0 && value->GetScalingFactorInt() == 1 &&
+                    value->GetMetadataMap() && value->GetMetadataMap()->empty(),
+                "wrong Q54 SSA15 nominal metadata");
+    };
+    check_state(original);
+    const auto original_addresses = q54_drop_addresses(original);
+    std::weak_ptr<Q54RotationDigits> digits;
+    Ciphertext<DCRTPoly> first;
+    const auto run = [&](const Ciphertext<DCRTPoly>& source, uint32_t substep) {
+        check_q54_ssa15_source(source, original, first, substep);
+        return split_q54_rotation(context, source, key, params, q54_ssa15_index, digits);
+    };
+    expect_refusal(context, "wrong Q54 SSA15 live carry", [&] { run(original, 1); });
+    expect_refusal(context, "wrong Q54 SSA15 physical step", [&] { run(original, 2); });
+    first = run(original, 0);
+    check_state(first);
+    const auto first_addresses = q54_drop_addresses(first);
+    expect_refusal(context, "wrong Q54 SSA15 live carry", [&] { run(original, 0); });
+    expect_refusal(context, "wrong Q54 SSA15 physical source", [&] { run(original, 1); });
+    const auto second = run(first, 1);
+    check_state(original);
+    check_state(first);
+    check_state(second);
+    require(first.use_count() == 1 && second.use_count() == 1 && original.use_count() == 1 &&
+                q54_drop_addresses(original) == original_addresses && q54_drop_addresses(first) == first_addresses,
+            "Q54 SSA15 source or carry backing did not survive the second result");
+    const auto second_addresses = q54_drop_addresses(second);
+    std::set<std::uintptr_t> distinct;
+    for (const auto* addresses : {&original_addresses, &first_addresses, &second_addresses}) {
+        for (const auto& component : *addresses) {
+            for (const auto address : component)
+                require(address != 0 && distinct.insert(address).second, "aliased Q54 SSA15 endpoint backing");
+        }
+    }
+
+    // Stock path starts only after both candidate calls. Stream the stock
+    // chain through one owner; never keep a stock result in the candidate path.
+    ReadOnlyCiphertext<DCRTPoly> reference = context->EvalAutomorphism(original, q54_ssa15_index, keys);
+    check_state(reference);
+    check_q54_ssa15_words(params, towers, reference, first);
+    reference = context->EvalAutomorphism(reference, q54_ssa15_index, keys);
+    check_state(reference);
+    check_q54_ssa15_words(params, towers, reference, second);
+    for (uint32_t c = 0; c < 2; ++c) {
+        for (uint32_t t = 0; t < towers; ++t) {
+            const auto& limb = original->GetElements()[c].GetElementAtIndex(t);
+            for (uint32_t i = 0; i < composed_ring; ++i)
+                require(limb[i].ConvertToInt() == q54_ssa15_public_word(c, t, i), "Q54 SSA15 original words changed");
+        }
+    }
+
+    const auto compare = [&] { check_q54_ssa15_words(params, towers, reference, second); };
+    auto& elements = second->GetElements();
+    std::swap(elements[0], elements[1]);
+    expect_refusal(context, "Q54 SSA15 rotation word mismatch", compare);
+    std::swap(elements[0], elements[1]);
+    auto& limbs = elements.back().GetAllElements();
+    std::swap(limbs.front(), limbs.back());
+    expect_refusal(context, "wrong Q54 SSA15 ordered limb basis", compare);
+    std::swap(limbs.front(), limbs.back());
+    auto& word = limbs.back()[composed_ring - 1];
+    const auto saved = word;
+    word = NativeInteger(saved == 0 ? 1 : 0);
+    expect_refusal(context, "Q54 SSA15 rotation word mismatch", compare);
+    word = saved;
+    second->SetScalingFactor(std::nextafter(scale, std::numeric_limits<double>::infinity()));
+    expect_refusal(context, "wrong Q54 parity ciphertext metadata", compare);
+    second->SetScalingFactor(scale);
+    second->SetNoiseScaleDeg(degree == 1 ? 2 : 1);
+    expect_refusal(context, "wrong Q54 parity ciphertext metadata", compare);
+    second->SetNoiseScaleDeg(degree);
+    compare();
+}
+
+void check_q54_ssa15_rotation(const char* plan_path, const CryptoContext<DCRTPoly>& context) {
+#if defined(WITH_REDUCED_NOISE)
+    require(false, "the Q54 SSA15 fixture requires the unreduced-noise build profile");
+#endif
+    static_assert(NATIVEINT == 64 && composed_ring == 131072 && std::numeric_limits<double>::is_iec559 &&
+                  std::numeric_limits<double>::digits == 53);
+    check_no_keys(context);
+    {
+        auto provider = open_fixture(plan_path);
+        const auto plan = read_generated_q54_plan(provider, context);
+        require(provider.eof() && !provider.bad(), "Q54 SSA15 provider did not consume exact EOF");
+        check_generated_plan(plan, context);
+        check_q54_bound_parameters(plan, context);
+        for (const auto& attention : plan.attention) {
+            check_q54_ssa15_step(attention.steps.at(12));
+            const auto& source = attention.steps.at(11);
+            const auto& add = attention.steps.at(13);
+            require(source.op == PackedOp::Add && source.left == 12 && source.rhs == 13 && source.towers == 42 &&
+                        add.op == PackedOp::Add && add.left == 14 && add.rhs == 15 && add.towers == 42 &&
+                        attention.uses.at(14) == 2 && attention.uses.at(15) == 1,
+                    "wrong generated Q54 SSA15 surrounding schedule");
+        }
+        auto wrong = plan.attention.front().steps.at(12);
+        wrong.towers = 43;
+        expect_refusal(context, "wrong generated Q54 SSA15 rotation step", [&] { check_q54_ssa15_step(wrong); });
+    }  // Release the parsed plan before creating any synthetic polynomials.
+
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const auto& q = params->GetElementParams()->GetParams();
+    require(params->GetKeySwitchTechnique() == HYBRID && OpenFHEParallelControls.GetNumThreads() == 1 &&
+                context->FindAutomorphismIndex(512) == q54_ssa15_index,
+            "wrong Q54 SSA15 key-switch technique, thread limit or physical rotation");
+    const auto a42 = nominal_scale(context, 12), a43 = nominal_scale(context, 11);
+    require(a42 == 0x1.0000c91ed8b0dp+42 && a43 == 0x1.0000c00f6c4f6p+42 &&
+                a43 * a43 / q[42]->GetModulus().ConvertToInt() == a42,
+            "wrong Q54 SSA15 scale schedule");
+
+    const std::string tag(32, 'a');
+    const auto keys = q54_ssa15_public_keys(context, *params, tag);
+    const auto check_key = [&](const Q54PublicRotationKeys& map, const std::string& expected_tag) {
+        check_q54_ssa15_key(context, *params, map, expected_tag, q54_ssa15_index, 42, 12);
+    };
+    expect_refusal(context, "wrong Q54 SSA15 key context or tag", [&] { check_key(keys, std::string(32, 'b')); });
+    {
+        auto other = std::make_shared<CryptoContextImpl<DCRTPoly>>(*context);
+        auto wrong_key = std::make_shared<EvalKeyRelinImpl<DCRTPoly>>(other);
+        wrong_key->SetKeyTag(tag);
+        expect_refusal(context, "wrong Q54 SSA15 key context or tag",
+                       [&] { check_key({{q54_ssa15_index, wrong_key}}, tag); });
+        auto empty_key = std::make_shared<EvalKeyRelinImpl<DCRTPoly>>(context);
+        empty_key->SetKeyTag(tag);
+        expect_refusal(context, "wrong Q54 SSA15 key digit shape",
+                       [&] { check_key({{q54_ssa15_index, empty_key}}, tag); });
+    }
+    {
+        // Exercise the same owner guards without an extra full decomposition.
+        auto stale = std::make_shared<Q54RotationDigits>();
+        const std::weak_ptr<Q54RotationDigits> previous = stale;
+        expect_refusal(context, "Q54 SSA15 reused a previous digit owner",
+                       [&] { check_q54_ssa15_digit_owner(stale, previous); });
+        auto alias = stale;
+        expect_refusal(context, "wrong Q54 SSA15 digit owner", [&] { check_q54_ssa15_digit_owner(stale, {}); });
+        stale.reset();
+        expect_refusal(context, "Q54 SSA15 digits still live at rotation boundary",
+                       [&] { check_q54_ssa15_digits_retired(previous); });
+        alias.reset();
+        check_q54_ssa15_digits_retired(previous);
+    }
+    run_q54_ssa15_pair(context, *params, keys, tag, 42, 12, 1, a42);  // Unchanged plan.
+    run_q54_ssa15_pair(context, *params, keys, tag, 43, 11, 2, a43 * a43);  // Counterfactual delayed score.
+    check_no_keys(context);
+}
+
 void check_q54_odd_root_bound(const CryptoContext<DCRTPoly>& context) {
     namespace bound = pllm::openfhe::odd_root_bound;
     namespace arithmetic = bound::detail;
@@ -2014,16 +2351,19 @@ int main(int argc, char** argv) {
     const bool reordered = argc == 4 && selector == "check_generated_q54_reordered_value_parser";
     const bool drop = argc == 3 && selector == "check_generated_q54_public_centered_drop";
     const bool ssa3_drop = argc == 3 && selector == "check_generated_q54_ssa3_public_drop";
+    const bool ssa15_rotation = argc == 3 && selector == "check_generated_q54_ssa15_rotation";
     const bool odd_root = argc == 2 && selector == "check_generated_q54_odd_root_bound";
     const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
     const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
     const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
-    if (!parser && !delayed && !reordered && !drop && !ssa3_drop && !odd_root && !prefix && !tail && !reply) {
+    if (!parser && !delayed && !reordered && !drop && !ssa3_drop && !ssa15_rotation &&
+            !odd_root && !prefix && !tail && !reply) {
         std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_delayed_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_reordered_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_public_centered_drop PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_ssa3_public_drop PROVIDER_PLAN\n"
+                     "       q54-parser check_generated_q54_ssa15_rotation PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_odd_root_bound\n"
                      "       q54-parser check_generated_q54_prefix_boundaries\n"
                      "       q54-parser check_generated_q54_tail_boundaries\n"
@@ -2066,6 +2406,8 @@ int main(int argc, char** argv) {
                 check_q54_public_centered_drop(argv[2], context);
             } else if (ssa3_drop) {
                 check_q54_ssa3_public_drop(argv[2], context);
+            } else if (ssa15_rotation) {
+                check_q54_ssa15_rotation(argv[2], context);
             } else if (odd_root) {
                 check_q54_odd_root_bound(context);
             } else if (prefix) {
