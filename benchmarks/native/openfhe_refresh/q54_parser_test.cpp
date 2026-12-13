@@ -507,8 +507,27 @@ void check_generated_q54_descriptor_boundaries(const CryptoContext<DCRTPoly>& co
         require_generated_q54_pipes(std::array{other[0]}, std::array{O_RDONLY});
     });
     expect_refusal(context, "wrong generated Q54 descriptor type or access mode", [&] {
-        require_generated_q54_plan_fd(other[0]);
+        require_generated_q54_plan_fd(other[0], false);
     });
+    // Sparse placeholder: this boundary checks only descriptor shape, not plan contents.
+    char name[] = "pllm-q54-plan.XXXXXX";
+    const OwnedProbeFd writer(mkstemp(name));
+    require(writer.get() >= 0, "could not create Q54 plan descriptor fixture");
+    const OwnedProbeFd reader(open(name, O_RDONLY));
+    require(unlink(name) == 0 && reader.get() >= 0, "could not open and unlink Q54 plan descriptor fixture");
+    for (const bool fresh_tail : {false, true}) {
+        const off_t length = fresh_tail ? 3640120 : 107584483;
+        require(ftruncate(writer.get(), length) == 0, "could not size Q54 plan descriptor fixture");
+        require_generated_q54_plan_fd(reader.get(), fresh_tail);
+        expect_refusal(context, "invalid generated Q54 provider plan length or offset", [&] {
+            require_generated_q54_plan_fd(reader.get(), !fresh_tail);
+        });
+        require(lseek(reader.get(), 1, SEEK_SET) == 1, "could not move Q54 plan descriptor offset");
+        expect_refusal(context, "invalid generated Q54 provider plan length or offset", [&] {
+            require_generated_q54_plan_fd(reader.get(), fresh_tail);
+        });
+        require(lseek(reader.get(), 0, SEEK_SET) == 0, "could not rewind Q54 plan descriptor fixture");
+    }
     other_read.close_checked("could not close Q54 descriptor fixture reader");
     GeneratedQ54Output broken(other_write.get());
     broken.stream().put('x');

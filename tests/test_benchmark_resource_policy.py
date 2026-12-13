@@ -1924,7 +1924,7 @@ def test_q54_exact_exit_and_reserved_retirement(machine, monkeypatch, fault):
                                                write=lambda fd, view: len(view), readv=readv))
             monkeypatch.setattr(roles.select, "poll", lambda: NS(
                 register=registered.__setitem__, unregister=registered.pop, poll=poll))
-            roles._q54_duplex(b"x", 3, 4, lambda: None, lambda: None, [child], resources_scope, cutoff)
+            roles._q54_duplex(b"x", 3, 4, lambda: None, lambda: None, [("client", child)], resources_scope, cutoff)
             pytest.fail("stalled work returned a result")
         if resources_scope.acknowledge_child_exit(child, deadline=cutoff) != 0:
             raise RuntimeError("role exit failed")

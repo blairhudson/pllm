@@ -294,15 +294,16 @@ def _q54_duplex(fixture, source, sink, close_source, close_sink, children, resou
     with memoryview(fixture) as payload, memoryview(result) as output:
         while source is not None or sink is not None or pending:
             resources.check(deadline=deadline)
-            for process in pending[:]:
+            for role, process in pending[:]:
                 status = resources.acknowledge_child_exit(process, deadline=deadline)
                 if status is None:
                     continue
                 if status != 0:
-                    raise RuntimeError("generated Q54 role exit failed")
+                    # Report the observed exit only: a peer failure may have caused it.
+                    raise RuntimeError(f"generated Q54 observed {role} exit status {status:+d}")
                 if source is not None:
                     raise RuntimeError("generated Q54 role exited before fixture EOF")
-                pending.remove(process)
+                pending.remove((role, process))
             if source is None and sink is None and not pending:
                 break
             wait = min(resources.remaining(deadline), interval)
@@ -410,7 +411,7 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
         for close in (close_request_write, close_reply_read, close_fixture_read, close_result_write):
             close()
         staged = _q54_duplex(fixture, fixture_write, result_read, close_fixture_write, close_result_read,
-                             (evaluator, client), resources, deadline)
+                             (("evaluator", evaluator), ("client", client)), resources, deadline)
         _check_q54_plan_fd(plan, plan_pin, resources, deadline)
         return staged
 

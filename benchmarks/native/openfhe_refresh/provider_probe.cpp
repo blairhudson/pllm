@@ -2096,6 +2096,10 @@ const auto& q54_plan_digest(bool fresh_tail) {
     return fresh_tail ? q54_fresh_plan_digest : q54_generated_plan_digest;
 }
 
+constexpr std::size_t q54_plan_bytes(bool fresh_tail) {
+    return fresh_tail ? q54_fresh_plan_bytes : q54_generated_plan_bytes;
+}
+
 std::vector<uint32_t> q54_key_indices(const CryptoContext<DCRTPoly>& context, bool fresh_tail) {
     return operator_indices(context, refresh_slots, false, 0,
                             fresh_tail ? UnaryMode::PostMlp42 : UnaryMode::Continuation);
@@ -2219,7 +2223,7 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
             "wrong generated Q54 context");
     check_continuation_scales(context, profile.scale_modulus);
     require_no_evaluation_keys();
-    const auto bytes = read_generated_payload(wire, fresh_tail ? q54_fresh_plan_bytes : q54_generated_plan_bytes,
+    const auto bytes = read_generated_payload(wire, q54_plan_bytes(fresh_tail),
                                                digest_hex(q54_plan_digest(fresh_tail)).c_str(),
                                                "generated Q54 provider plan pin differs");
     std::istringstream plan(bytes, std::ios::binary);
@@ -2824,9 +2828,9 @@ void require_generated_q54_pipes(const std::array<int, N>& fds, const std::array
             "generated Q54 unused stream must be /dev/null");
 }
 
-[[maybe_unused]] void require_generated_q54_plan_fd(int fd) {
+[[maybe_unused]] void require_generated_q54_plan_fd(int fd, bool fresh_tail) {
     const auto info = generated_q54_fd_stat(fd, S_IFREG, O_RDONLY);
-    require(info.st_size == static_cast<off_t>(q54_generated_plan_bytes) && lseek(fd, 0, SEEK_CUR) == 0,
+    require(info.st_size == static_cast<off_t>(q54_plan_bytes(fresh_tail)) && lseek(fd, 0, SEEK_CUR) == 0,
             "invalid generated Q54 provider plan length or offset");
 }
 #endif
@@ -3631,7 +3635,7 @@ extern "C" int pllm_openfhe_probe_generated_q54_evaluator(int plan, int scratch,
     try {
         require_generated_q54_owned_fds(std::array{plan, scratch, receive, send});
         OwnedProbeFd plan_fd(plan), scratch_fd(scratch), receive_fd(receive), send_fd(send);
-        require_generated_q54_plan_fd(plan);
+        require_generated_q54_plan_fd(plan, fresh_tail);
         generated_q54_fd_stat(scratch, S_IFDIR, O_RDONLY);
         require_generated_q54_pipes(std::array{receive, send}, std::array{O_RDONLY, O_WRONLY});
         for (const auto fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {

@@ -481,9 +481,9 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     ("short", "premature"),
     ("overflow", "byte limit"),
     ("nonfinite", "nonfinite"),
-    ("peer_exit", "role exit"),
-    ("late_client_exit", "role exit"),
-    ("replay", "role exit"),
+    ("peer_exit", r"^generated Q54 observed evaluator exit status \+7$"),
+    ("late_client_exit", r"^generated Q54 observed client exit status -13$"),
+    ("replay", r"^generated Q54 observed client exit status \+1$"),
     ("early_zero", "before fixture EOF"),
     ("wait_mismatch", "exit changed"),
     ("terminal", "terminal veto"),
@@ -608,7 +608,9 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, fresh_tail):
         if fault == "wait_mismatch":
             raise RuntimeError("exit changed")
         waits.append(process.role)
-        return 1 if fault in {"late_client_exit", "replay"} and process.role == "client" else 0
+        if process.role == "client":
+            return {"late_client_exit": -13, "replay": 1}.get(fault, 0)
+        return 0
 
     def launch(factory, argv, *, stdin, stdout, stderr, pass_fds, exact_exit_deadline):
         remaining(exact_exit_deadline)
@@ -628,7 +630,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, fresh_tail):
                         *(["--evaluator-threads=1"] if evaluator else [])]
         if fault == f"{role}_launch":
             raise OSError("launch refused")
-        process = SimpleNamespace(role=role)
+        process = SimpleNamespace(role=role, returncode=99)
         children.append(process)
         return process
 

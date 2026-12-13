@@ -829,3 +829,20 @@ No 24,576-slot assessment, RMS/MLP/padding verdict or phase error
 components were published. The complete numeric miss in `ea425dec` remains
 the full-arm baseline; this refusal cannot distinguish upstream history
 from tail error. The failed run was retained without retry.
+
+Static follow-up on `35fa1632`: Python pins and rewinds the 3,640,120-byte
+fresh-tail plan, and Rust passes the fresh-tail selector into the C++
+evaluator. The evaluator's descriptor check nevertheless requires the
+107,584,483-byte full-arm plan before reading either plan or sending
+admission. This deterministically refuses the pinned fresh-tail input;
+the retained supervisor output cannot identify which child's nonzero exit
+it observed. The descriptor and payload checks now use the same
+selector-specific length. Read-only regular file, zero offset, payload pin,
+and EOF checks remain required.
+
+The supervisor now reports the role and signed status of an exactly reaped
+nonzero exit. That status identifies the observed exit; a peer can fail
+because its counterpart closed a pipe. Pipe and EOF failures do not imply a
+role exit. Role stderr remains discarded. A fresh authorized build and
+generated-only run are needed to validate linked execution, numeric
+results, and retirement at the corrected source.
