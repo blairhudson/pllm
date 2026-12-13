@@ -352,6 +352,37 @@ def test_integrated_refuses_mixed_projection_scale_profile(public, monkeypatch):
         wrap.integrated_sweep(delayed_score=True)
 
 
+@pytest.mark.parametrize("substitution", ["relabeled-projector", "swapped-clear-suffix", "non-v-cut",
+                                          "joint-budget", "routed-radii"])
+def test_integrated_refuses_substituted_downstream_before_arithmetic(monkeypatch, substitution):
+    replay, public, downstream = score._charged_suffix()
+    clear, projected, budget, radii = downstream[0]
+    sibling_clear, sibling_projected, *_ = downstream[1]
+    assert clear.suffix.v == sibling_clear.suffix.v
+    assert projected.cut_digests[0] == sibling_projected.cut_digests[0]
+    if substitution == "relabeled-projector":
+        projected = replace(sibling_projected, index=projected.index)
+    elif substitution == "swapped-clear-suffix":
+        clear = replace(clear, suffix=sibling_clear.suffix)
+    elif substitution == "non-v-cut":
+        projected = replace(projected, cut_digests=(*projected.cut_digests[:2], "0" * 64))
+    elif substitution == "joint-budget":
+        budget = downstream[1][2]
+        assert budget != downstream[0][2]
+    else:
+        radii = (0, *radii[1:])
+        assert radii != downstream[0][3]
+    bad = ((clear, projected, budget, radii), *downstream[1:])
+    monkeypatch.setattr(score, "_charged_suffix", lambda: (replay, public, bad))
+
+    def arithmetic(*args):
+        pytest.fail("substituted downstream reached prefix arithmetic")
+
+    monkeypatch.setattr(wrap, "_run_prefix", arithmetic)
+    with pytest.raises(ValueError, match="suffix binding|joint budget|routed radii"):
+        wrap.integrated_sweep(delayed_score=True)
+
+
 def test_integrated_refuses_an_eager_census_for_the_delayed_prefix(monkeypatch):
     boundaries = wrap.measurement.attention_boundaries
     monkeypatch.setattr(wrap.measurement, "attention_boundaries",

@@ -554,6 +554,26 @@ class IntegratedSweep:
     rows: tuple[IntegratedRow, ...]
 
 
+@cache
+def _projection_reference():
+    """Recompute provenance from the replay owners, independently of the charged projection."""
+    from examples.benchmarks import openfhe_q54_execution_error_routed as routed
+    from examples.benchmarks import openfhe_q54_execution_error_score as score
+    from examples.benchmarks import openfhe_q54_execution_error_window as window
+
+    replay = base.generated_replay()
+    public = parameters.public_profile()
+    cap = score.CENTERED_CAP * score.Q
+    point = routed._point_radii(cap, cap, routed._digit_cap(public), public.scale(32))
+    heads = []
+    for ordinal, (clear, (projected, switches)) in enumerate(
+            zip(window._clear_heads(), routed._heads(replay), strict=True)):
+        budget = window._coupled_head(clear, ordinal, public=public)["joint"]
+        radii = routed._fold_radii((point,) * len(switches), switches, routed.PERIOD)
+        heads.append((clear, projected, budget, radii))
+    return replay, tuple(heads)
+
+
 def _bind_integrated_head(head, suffix, source, clear, projected):
     _bind_score_head(head, clear)
     require((source.prefix, source.index, source.program, source.levels)
@@ -561,11 +581,16 @@ def _bind_integrated_head(head, suffix, source, clear, projected):
             and tuple(_wire_digest(data) if data else "" for data in source.endpoints) == head.prefix_digests,
             "generated wrap directed prefix binding differs")
     caps = dict(suffix[4])
+    _, reference = _projection_reference()
+    ordinal = 2 * (head.phase.prefix - 4) + head.index
+    require(head.index in (0, 1) and 0 <= ordinal < len(reference), "generated wrap suffix binding differs")
+    expected_clear, expected_projected, _, _ = reference[ordinal]
     require((projected.phase, projected.index) == (head.phase, head.index)
             and suffix[:4] == (head.phase.prefix, head.index, head.program, head.levels)
-            and _wire_digest(clear.suffix.v) == projected.cut_digests[0]
+            and base._same_replay_value(projected, expected_projected)
+            and base._same_replay_value(clear, expected_clear)
             and all(caps[i] == head.caps[i] for i in (2, 54, 68)),
-            "generated wrap suffix binding differs")
+             "generated wrap suffix binding differs")
 
 
 def integrated_sweep(*, delayed_score, centered_cap=500, query_radius=0, key_radius=0, value_radius=F(1, 10**5)):
@@ -575,6 +600,8 @@ def integrated_sweep(*, delayed_score, centered_cap=500, query_radius=0, key_rad
     and suffix cuts are built and consumed here without external handoffs.
     The prefix trace uses generic unsigned charges for intermediate wrap
     checks; the generated directed disks give tighter bounds on the cuts.
+    ``centered_cap`` varies only the directed prefix. The cubic, routed
+    Q36/Q32 and downstream rounding profiles stay fixed.
     WrapRefusal identifies an unsafe state; rows above the error gate are
     returned separately. These are conditional decrypted-polynomial bounds.
     """
@@ -590,10 +617,16 @@ def integrated_sweep(*, delayed_score, centered_cap=500, query_radius=0, key_rad
     replay, public, downstream = projection
     parameters.check_profile(public)
     require(public is parameters.public_profile(), "mixed integrated public profile")
-    heads, score_slots = [], []
-    for (head, suffix), source, (clear, projected, _, _) in zip(
-            _clear_replay(), prefix._clear_heads(), downstream, strict=True):
+    expected_replay, reference = _projection_reference()
+    require(base._same_replay_value(replay, expected_replay), "generated wrap projection replay differs")
+    cases = tuple(zip(_clear_replay(), prefix._clear_heads(), downstream, reference, strict=True))
+    for (head, suffix), source, (clear, projected, budget, radii), (_, _, expected_budget, expected_radii) in cases:
         _bind_integrated_head(head, suffix, source, clear, projected)
+        require(base._same_replay_value(budget, expected_budget), "generated wrap joint budget differs")
+        require(base._same_replay_value(radii, expected_radii), "generated wrap routed radii differ")
+
+    heads, score_slots = [], []
+    for (head, suffix), source, (clear, _, _, _), _ in cases:
         trace, loose = _run_prefix(head, (query, key), public, delayed_score)
         orbit = prefix._head_radius(source, cap, delayed_score, prefix._bound(query), prefix._bound(key))
         e54, slots = score._physical_prefix_slots(clear, source, orbit, public)
@@ -625,10 +658,11 @@ def _integrated_comparison():
             continue
         print(label, flush=True)
         for head in result.heads:
-            c = min((c for c in (*head.prefix_trace, *head.suffix_trace) if c.headroom is not None),
-                    key=lambda c: c.headroom)
+            checks = tuple(c for c in (*head.prefix_trace, *head.suffix_trace) if c.headroom is not None)
+            bits = min(c.headroom for c in checks)
+            sites = ", ".join(f"SSA{c.ssa} {c.state} Q{c.towers}" for c in checks if c.headroom == bits)
             print(f"  prefix {head.prefix}/head {head.head}: {len(head.prefix_trace)}+{len(head.suffix_trace)} checks, "
-                  f"{c.headroom} bits at SSA{c.ssa} {c.state} Q{c.towers}; "
+                  f"{bits} bits at {sites}; "
                   f"SSA54/68 cut ceil in 1e-12: {list(map(base._ceil_units, head.cuts[:2]))}", flush=True)
         for i, row in enumerate(result.rows):
             verdict = "within gate" if row.bound <= window.GATE else "exceeds gate"
