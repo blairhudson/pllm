@@ -1,7 +1,8 @@
-from dataclasses import replace
+from dataclasses import astuple, replace
 from decimal import Decimal, localcontext
 from fractions import Fraction
 from hashlib import sha256
+import json
 import os
 from struct import pack
 from threading import Event
@@ -813,3 +814,271 @@ def test_combined_failure_burns_both_operands(tmp_path, monkeypatch, fault, matc
     assert terminal_lookups == int(fault == "terminal_lookup")
     with pytest.raises(ValueError, match="already spent"):
         _replay_combined(642, request)
+
+
+_ATTENTION_DEBIT = (504576, 2018304, 12288, 12288, 5376, 1376256, 576, 2688, 42, 2688, 98304)
+
+
+def _replay_attention(request, **overrides):
+    options = dict(generation=request.generation, grant=request.quote, numeric_grant=_ATTENTION_DEBIT)
+    return generated._replay_generated_attention(request, **(options | overrides))
+
+
+@pytest.fixture(scope="module")
+def attention_oracle():
+    # Assemble expected operands without the authenticated fixture writer,
+    # reader, phase cache or interval arithmetic.
+    control, _, _ = upstream.generated_control()
+    magnitudes = np.random.default_rng(643).integers(15, 17, (6, 896))
+    embeddings = np.where(control[0] < 0, -magnitudes, magnitudes) / 1024
+    trace = []
+    rows = _decimal_residuals((embeddings, *control[1:3], control[3] / 32, *control[4:]), trace=trace)
+    return rows, trace
+
+
+def test_authenticated_attention_all_residuals_ranges_and_source_cost(tmp_path, monkeypatch, attention_oracle):
+    path = generated._write_generated_attention(tmp_path)
+    raw = path.read_bytes()
+    pin = generated._attention_pin()
+    request = generated._issue_generated_attention_request(tmp_path, pin)
+    assert len(pin.spans) == 16
+    assert pin.plan_sha256.hex() == "ba9f8d321b96277a747539970db321b9922fca59ff1aafe6c1a2993ab65c248a"
+    assert pin.config_sha256.hex() == "48ab49b7e5fc71a7bce3ba5318ff9cd608a332de8551dcaf07864ffdbbbfd6fb"
+    assert astuple(request.quote) == (
+        9, 505609, 18, 36, 2359296, 3370512, 132352, 635904,
+    )
+    assert sha256(raw).hexdigest() == "c7871ee720d0e25ac5473a1c514ac7eedcfc3e59d3e693b346999e83b6ea079c"
+    meta = json.loads(raw[8:1032])
+    ranges = [(0, 8), (8, 1024)]
+    for name, row_bytes, counts in (
+        ("embedding", 1792, (4, 1, 1)),
+        ("input_layernorm.weight", 2, (896,)),
+        ("q_proj.weight", 1792, (32,) * 4), ("q_proj.bias", 2, (128,)),
+        ("k_proj.weight", 1792, (32,) * 2), ("k_proj.bias", 2, (64,)),
+        ("v_proj.weight", 1792, (32,) * 2), ("v_proj.bias", 2, (64,)),
+        ("o_proj.weight", 256, (128,)),
+    ):
+        start, end = (1032 + offset for offset in meta[name]["data_offsets"])
+        for count in counts:
+            length = count * row_bytes
+            ranges.append((start, length))
+            start += length
+        assert start == end
+
+    reads, retired, io, hashes = [], [], [], []
+    read, close, pread = _AuthenticatedSourceFile.read_verified, _AuthenticatedSourceFile.close, os.pread
+    bounds = generated._attention_bounds
+
+    def verified(owner, offset, length, **options):
+        frame = read(owner, offset, length, **options)
+        assert frame == raw[offset:offset + length]
+        reads.append((offset, length))
+        return frame
+
+    def retire(owner):
+        retired.append(close(owner))
+        return retired[-1]
+
+    def record_pread(fd, length, offset):
+        io.append((offset, length))
+        return pread(fd, length, offset)
+
+    def record_hash(data=None):
+        if data is not None:
+            hashes.append(len(data))
+            return sha256(data)
+        digest = sha256()
+
+        def update(data):
+            hashes.append(len(data))
+            digest.update(data)
+
+        return SimpleNamespace(update=update, digest=digest.digest)
+
+    def closed_before_math(operands, **options):
+        assert retired == [True]
+        assert reads == ranges
+        assert sum(array.nbytes for array in operands) == 2018304
+        return bounds(operands, **options)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("replay used a generated fallback or packed plan")
+
+    monkeypatch.setattr(_AuthenticatedSourceFile, "read_verified", verified)
+    monkeypatch.setattr(_AuthenticatedSourceFile, "close", retire)
+    monkeypatch.setattr(os, "pread", record_pread)
+    monkeypatch.setattr(source_file, "hashlib", SimpleNamespace(sha256=record_hash))
+    monkeypatch.setattr(generated, "_attention_bounds", closed_before_math)
+    monkeypatch.setattr(upstream, "generated_control", forbidden)
+    monkeypatch.setattr(upstream, "serialize_candidate", forbidden)
+    report = _replay_attention(request)
+
+    leaves = [(offset, min(65536, len(raw) - offset)) for offset in range(0, len(raw), 65536)]
+    verified_leaves = [leaves[i] for offset, length in ranges
+                       for i in range(offset // 65536, (offset + length - 1) // 65536 + 1)]
+    assert io == [*leaves, (len(raw), 1), *verified_leaves]
+    assert sum(hashes) == 2 * len(raw) + sum(length for _, length in verified_leaves)
+    assert (len(io), sum(length for _, length in io), sum(hashes)) == (34, 2087969, 2593576)
+    assert report["source"]["verified_operand_bytes"] == 504576
+    assert tuple(report["work"].values()) == _ATTENTION_DEBIT
+    assert report["phases"] == [
+        {"prefix": 4, "appended": 4, "reused": 0},
+        {"prefix": 5, "appended": 1, "reused": 4},
+        {"prefix": 6, "appended": 1, "reused": 5},
+    ]
+    assert report["status"] == "clear-attention-replay"
+
+    def contains(box, values):
+        assert Decimal(float(box[0])) <= min(values) <= max(values) <= Decimal(float(box[1]))
+
+    residuals, trace = attention_oracle
+    with localcontext() as ctx:
+        ctx.prec = 80
+        for pos, (row, residual, (energy, norm, scores)) in enumerate(
+            zip(report["rows"], residuals, trace, strict=True)
+        ):
+            assert (row["position"], row["visible"]) == (pos, pos + 1)
+            contains(row["scaled_energy"], [energy])
+            contains(row["normalized"], norm)
+            contains(row["scores"], [x for head in scores for x in head])
+            centered = [x - sum(head) / len(head) for head in scores for x in head]
+            contains(row["centered_scores"], centered)
+            for head, shift, box in zip(scores, row["softmax_shift"], row["shifted_denominator"], strict=True):
+                contains(box, [sum((x - Decimal(float(shift))).exp() for x in head)])
+            for lo, hi, exact in zip(row["lower"], row["upper"], residual, strict=True):
+                contains((lo, hi), [exact])
+                assert hi - lo < 1e-10
+    with pytest.raises(ValueError, match="already spent"):
+        _replay_attention(request)
+
+
+@pytest.mark.parametrize(
+    "fault", ["embedding", "gamma", "qw0", "qw1", "qb", "kw", "kb", "vw", "vb", "o", "rope", "kv", "skip"],
+)
+def test_generated_attention_is_sensitive_to_operands_and_cache(tmp_path, monkeypatch, attention_oracle, fault):
+    generated._write_generated_attention(tmp_path)
+    request = generated._issue_generated_attention_request(tmp_path, generated._attention_pin())
+    bounds, rope, score = generated._attention_bounds, generated._rope_intervals, generated._scores
+
+    def changed_bounds(operands, **options):
+        roles = ("embedding", "gamma", "qw1", "qb", "kw", "kb", "vw", "vb", "o")
+        if fault == "qw0":
+            operands[2][0, -1] += 1 / 16
+        elif fault in roles:
+            operand = operands[roles.index(fault)]
+            # Include the RMS-relevant embedding tail and asymmetrical O.
+            # K bias needs a fast rotary lane; a nearly constant score shift
+            # cancels in causal softmax.
+            operand.flat[0 if fault == "kb" else -1] += 1 / 16
+        return bounds(operands, **options)
+
+    if fault == "rope":
+        def reset_decode_positions(*args, **options):
+            angles = rope(*args, **options)
+            angles[:, :, 4:] = angles[:, :, :1]
+            return angles
+
+        monkeypatch.setattr(generated, "_rope_intervals", reset_decode_positions)
+    elif fault == "kv":
+        def replace_decode_cache(query, keys):
+            if len(keys[0]) > 4:
+                keys = tuple(np.broadcast_to(side[-1:], side.shape) for side in keys)
+            return score(query, keys)
+
+        monkeypatch.setattr(generated, "_scores", replace_decode_cache)
+    elif fault == "skip":
+        monkeypatch.setattr(generated, "_add", lambda attended, skip: attended)
+    monkeypatch.setattr(generated, "_attention_bounds", changed_bounds)
+    report = _replay_attention(request)
+    errors = np.max(np.abs(
+        np.array([row["lower"] for row in report["rows"]]) - np.array(attention_oracle[0], dtype=np.float64)
+    ), axis=1)
+    assert max(errors) > 1e-9
+    if fault in ("rope", "kv"):
+        assert max(errors[:4]) < 1e-10 < min(errors[4:])
+    if fault == "embedding":
+        assert max(errors[:5]) < 1e-10 < errors[5]
+
+
+@pytest.mark.parametrize("fault", ["order", "range", "layout", "plan", "config"])
+def test_generated_attention_refuses_bad_binding_before_lookup(tmp_path, fault):
+    pin = generated._attention_pin()
+    spans = pin.spans
+    change = {
+        "order": dict(spans=spans[::-1]),
+        "range": dict(spans=(*spans[:4], replace(spans[4], first_row=1), *spans[5:])),
+        "layout": dict(spans=(replace(spans[0], layout="BF16-LE-F"), *spans[1:])),
+        "plan": dict(plan_sha256=b"p" * 32),
+        "config": dict(config_sha256=b"c" * 32),
+    }
+    with pytest.raises(ValueError, match="binding differs|span layout"):
+        generated._issue_generated_attention_request(tmp_path, replace(pin, **change[fault]))
+
+
+@pytest.mark.parametrize("fault,error,message", [
+    ("bytes", _SourceFileError, "whole SHA-256 mismatch"),
+    ("frame", ValueError, "V0 bias BF16 digest differs"),
+    ("close", RuntimeError, "unconfirmed Safetensors descriptor retirement"),
+    ("cancel", _SourceFileError, "source operation cancelled"),
+    ("late_cancel", _SourceFileError, "source operation cancelled"),
+    ("late_invalidate", ValueError, "generation is stale"),
+    ("unfunded", ValueError, "unfunded"),
+])
+def test_generated_attention_failure_burns_request_without_publication(tmp_path, monkeypatch, fault, error, message):
+    path = generated._write_generated_attention(tmp_path)
+    if fault == "bytes":
+        raw = path.read_bytes()
+        path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    request = generated._issue_generated_attention_request(tmp_path, generated._attention_pin())
+    cancel = Event()
+    late = fault.startswith("late_")
+    staged = []
+    bounds, read, close = generated._attention_bounds, _AuthenticatedSourceFile.read_verified, _AuthenticatedSourceFile.close
+    ranges = 0
+
+    def changed_read(owner, offset, length, **options):
+        nonlocal ranges
+        data = read(owner, offset, length, **options)
+        ranges += 1
+        if fault == "frame" and ranges == 17:
+            return bytes([data[0] ^ 1]) + data[1:]
+        if fault == "cancel" and ranges == 5:
+            cancel.set()
+        return data
+
+    def unconfirmed(owner):
+        assert close(owner)
+        return False
+
+    def stage(operands, **options):
+        assert late
+        result = bounds(operands, **options)
+        staged.append(len(result["rows"]))
+        if fault == "late_invalidate":
+            request.invalidate()
+        return result
+
+    def terminal_lookup(candidate):
+        if staged and fault == "late_cancel":
+            cancel.set()
+        return identity(candidate)
+
+    identity = generated.source_io._checkpoint_identity
+    monkeypatch.setattr(generated.source_io, "_checkpoint_identity", terminal_lookup)
+    monkeypatch.setattr(generated, "_attention_bounds", stage)
+    monkeypatch.setattr(_AuthenticatedSourceFile, "read_verified", changed_read)
+    if fault == "close":
+        monkeypatch.setattr(_AuthenticatedSourceFile, "close", unconfirmed)
+    if not late:
+        def forbid_widening(*args):
+            pytest.fail("unauthenticated frames reached widening")
+
+        monkeypatch.setattr(generated, "_widen_rows", forbid_widening)
+    debit = (0, *_ATTENTION_DEBIT[1:]) if fault == "unfunded" else _ATTENTION_DEBIT
+    with pytest.raises(error, match=message):
+        _replay_attention(request, cancelled=cancel.is_set, numeric_grant=debit)
+    assert staged == ([6] if late else [])
+    if fault == "unfunded":
+        assert ranges == 0
+    with pytest.raises(ValueError, match="already spent"):
+        _replay_attention(request)
