@@ -620,9 +620,14 @@ private:
         const auto relin = mult.find(tag());
         const auto rotations = automorphism.find(tag());
         require(mult.size() == 1 && relin != mult.end() && relin->second.size() == 1 &&
-                    automorphism.size() == 1 && rotations != automorphism.end() &&
-                    rotations->second == rotations_,
+                    automorphism.size() == 1 && rotations != automorphism.end(),
                 "wrong continuation Attention key registry");
+        // OpenFHE retains one map owner in its registry; this class retains
+        // the other. Borrow the registry entry without incrementing its count.
+        const auto& registered = rotations->second;
+        require(registered.get() == rotations_.get() && !registered.owner_before(rotations_) &&
+                    !rotations_.owner_before(registered) && registered.use_count() == 2,
+                "wrong continuation Attention rotation map owner");
         const auto rotation = rotations_->find(q54_attention_index);
         const auto& relin_key = relin->second.front();
         require(rotation != rotations_->end() && loaded_relin_.matches(relin_key, 1) &&

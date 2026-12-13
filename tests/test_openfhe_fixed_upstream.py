@@ -1038,8 +1038,16 @@ def test_q54_attention_key_witness_stays_private_and_spool_bound():
     check = keys.split("void require_loaded_attention_keys(", 1)[1].split("\n    }", 1)[0]
     for guard in ("attention_phase_ == phase", "phase * stages", "context->FindAutomorphismIndex(4)",
                   "loaded_relin_.matches(relin_key, 1)", "loaded_attention_rotation_.matches(rotation->second, 1)",
-                  "rotations->second == rotations_", "rotation->second->GetKeyTag() == tag()"):
+                  "rotation->second->GetKeyTag() == tag()"):
         assert guard in check
+    # Address equality alone admits a foreign control block; matching
+    # control blocks alone still admits extra strong owners.
+    for guard in ("const auto& automorphism = Context::GetAllEvalAutomorphismKeys()",
+                  "const auto& registered = rotations->second", "registered.get() == rotations_.get()",
+                  "!registered.owner_before(rotations_)", "!rotations_.owner_before(registered)",
+                  "registered.use_count() == 2"):
+        assert guard in check
+    assert "GetEvalAutomorphismKeyMapPtr(" not in check
     enter = keys.split("void enter(", 1)[1].split("\n    }", 1)[0]
     assert enter.index("attention_phase_.reset()") < enter.index("require(")
     assert enter.index("replace(desired)") < enter.index("attention_phase_ = next_ / stages")
@@ -1062,6 +1070,10 @@ def test_q54_bound_source_assumptions_refuse_region_drift():
         with pytest.raises(ValueError) as refused:
             q54_bound.check_source(changed)
         assert str(refused.value) == f"audited source region changed: {start}"
+    changed = source.replace("q54_attention_index = 625;", "q54_attention_index = 626;", 1)
+    assert changed != source
+    with pytest.raises(ValueError, match="audited source region changed: constexpr uint32_t q54_attention_index"):
+        q54_bound.check_source(changed)
 
 
 def test_q54_epoch_wire_golden(sealed):

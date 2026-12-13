@@ -24,6 +24,8 @@ CLEAR_WIRE = "b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0"
 SOURCE_PINS = (
     ("constexpr uint32_t refresh_slots", ";", "84a95982d5bffc530339df149f08f4cc8ac8729af6475e5fe4251c5450b7ddc0"),
     ("struct PackedBlock {", "\n};", "ddb6c7725b4fd45677b5ef783f29de8e35a69cae5c9937235547e970d1c01f29"),
+    ("constexpr uint32_t q54_attention_index", ";",
+     "951f4949fb92d583c41d2a4a808c162d763e3bea36bac58c2e8ba8877b9e175d"),
     ("Ciphertext<DCRTPoly> evaluate_packed_plan(", "\n}",
      "786ff78153fc5447b711e04760608290a13ba6917c37a670c5f3305bab3a3db0"),
     ("constexpr uint32_t q54_parity_step", "\nstruct PackedReadLimits",
