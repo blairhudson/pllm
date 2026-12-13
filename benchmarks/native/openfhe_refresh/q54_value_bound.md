@@ -1193,3 +1193,37 @@ reported no resource failures or cleanup errors. Ordinary aggregate
 output: `target/q54-headpair.XHo5iWtm/selector1-report.json`.
 No second draw ran. This control does not qualify numeric accuracy,
 linked refusal behavior, delayed arithmetic, or trained execution.
+
+### Linked no-key SSA3 public drop
+
+At clean, frozen `0a0e6a9cfc8b3438f049f55d17a44311d20229bb`, the
+single arm64 link above used serial unreduced native64 static OpenFHE
+1.6.1 (`b59e1f291965f14fbee5172cd83a20f5b856204f`). The binary used
+only libc++ and libSystem dynamically; SHA-256:
+`e64e35df06e152f48089d89d66dec6904a7e9f6aae6ee71ad26e039f34c9fcfe`.
+The single invocation was:
+
+```sh
+/usr/bin/timeout -k 10 600 "$run/q54-parser" check_generated_q54_ssa3_public_drop "$PWD/target/q54-parity.tbyPbP9N/inputs/provider.plan"
+```
+
+Both exited zero with empty stderr. The fixture emitted exactly
+`PASS check_generated_q54_ssa3_public_drop` + LF + EOF. It checked
+84 ordered retained buffer addresses at the drop endpoints, all
+11,010,048 coefficient words, pre-reset metadata and refusal controls.
+Evaluation-key registries were empty. The mode-`0400`, 107,584,483 B
+plan retained SHA-256
+`836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd`.
+
+| Local supervised operation | Elapsed (s) | Peak sampled aggregate RSS (B) | Minimum sampled availability (B) | Free scratch disk at entry (B) |
+| --- | ---: | ---: | ---: | ---: |
+| Link | 5.53 | 608,747,520 | 13,316,833,280 | 20,996,050,944 |
+| SSA3 public drop | 2.06 | 855,392,256 | 13,283,803,136 | 20,915,298,304 |
+
+Both passed the 9,219,061,234 B launch floor, 1 GiB ongoing floor,
+8 GiB sampled RSS cap and 3 GiB disk floor at 100 ms sampling. Pressure
+stayed normal and swap-use and Mach swapout growth were zero. Both
+groups retired and both monitors joined cleanly; scratch was empty
+and source, install, plan and binary pins held. Endpoint address
+matches do not establish continuous buffer lifetime or whole native
+allocation fit.
