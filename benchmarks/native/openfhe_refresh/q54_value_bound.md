@@ -969,3 +969,43 @@ scratch started with 18,334,257,152 B free; pressure stayed normal and
 swap use and Mach swapouts did not grow. These are parser measurements
 and logical tower counts. Encrypted arithmetic and its physical
 overlap remain unverified.
+
+#### Dormant reordered arithmetic
+
+`Q54DelayedAttentionFixture` is a definition in the standalone test
+build. It starts from the exact generated full-arm plan pin, applies
+the admitted order, and checks the phase/head peak and public scale
+parameters. The one-use evaluator entry requires the caller's two
+distinct resident K/V handles, a sole query owner and a distinct sole
+sibling owner, matching context, ordered basis and key tag, and a
+one-thread limit. The caller must supply the actual repacked operands
+and stage keys. There is no fixture selector or role dispatch for this
+entry; the linked `0x09` parser still checks admission without keys.
+
+At SSA 126 the shared evaluator uses ordinary relinearizing
+`EvalMult` on Q27/Q24 inputs. Q24 stays at degree 2 and scale
+`A24²` through seven `EvalRotate(+4)` calls and three `EvalAdd`
+calls. It checks both add operands, each physical rotation result,
+and the final two-component raw result. Raw SSA 133 is allocated
+before either add input retires. Only then does it drop the last
+limb with `ModReduceInternalInPlace(…, 1)`, check the Q23 basis and
+degree 1, exact pre-reset `A24²/q23`, and relative drift to `A23`
+before setting the nominal scale and rejoining SSA 134–138.
+
+The 412/389-tower quote already counts resident K/V once, the
+distinct sibling, and raw-result allocation before retirement.
+During the raw add, two distinct Q24 operands and a new Q24 result
+can coexist (144 MiB of coefficient payload); a reference alias is
+not a second payload. During chained rotations, the original input,
+preceding intermediate, and next result may also coexist. At
+`N=131072` each native64 limb is 1 MiB: an extra Q24 pair is
+48 MiB and a Q24P20 digit, extended pair, and down pair are
+44/88/48 MiB. The prior 308 MiB rotation and 390 MiB product
+estimates against 416 MiB assume serial HYBRID scratch and no
+additional rotation clone, rival context, or key ingress. For the
+Q27/Q24 multiply, input alignment can copy both operands (102 MiB),
+and multiplication can produce three Q24 polynomials (72 MiB)
+before relinearization. These are source-based payload assumptions,
+not an allocator peak or a grant of host admission. Key/cache
+residency, phase retirement, and physical overlap must be checked
+before any encrypted run.

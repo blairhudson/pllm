@@ -774,15 +774,14 @@ void set_continuation_threads(const char* role, int requested) {
     require(team <= limit && limit <= requested, "continuation OpenMP team exceeds the memory quote");
 }
 
-void check_continuation_state(const CryptoContext<DCRTPoly>& context, ConstCiphertext<DCRTPoly> ciphertext,
-                              uint32_t towers, bool exact) {
+void check_packed_ciphertext_state(const CryptoContext<DCRTPoly>& context, ConstCiphertext<DCRTPoly> ciphertext,
+                                   uint32_t towers, uint32_t degree, double scale, bool exact) {
     const auto& basis = context->GetCryptoParameters()->GetElementParams()->GetParams();
     require(towers >= entry_towers && towers <= basis.size(), "invalid continuation tower count");
     const auto level = basis.size() - towers;
-    const auto scale = nominal_scale(context, level);
     require(ciphertext && ciphertext->GetCryptoContext() == context &&
                 ciphertext->GetEncodingType() == CKKS_PACKED_ENCODING && ciphertext->GetSlots() == refresh_slots &&
-                ciphertext->GetLevel() == level && ciphertext->GetNoiseScaleDeg() == 1 &&
+                ciphertext->GetLevel() == level && ciphertext->GetNoiseScaleDeg() == degree &&
                 ciphertext->GetElements().size() == 2 &&
                 (exact ? ciphertext->GetScalingFactor() == scale
                        : std::abs(ciphertext->GetScalingFactor() / scale - 1) < 1e-12),
@@ -796,6 +795,13 @@ void check_continuation_state(const CryptoContext<DCRTPoly>& context, ConstCiphe
                     "continuation polynomial limb differs from its scheduled modulus or root");
         }
     }
+}
+
+void check_continuation_state(const CryptoContext<DCRTPoly>& context, ConstCiphertext<DCRTPoly> ciphertext,
+                              uint32_t towers, bool exact) {
+    const auto basis_size = context->GetCryptoParameters()->GetElementParams()->GetParams().size();
+    require(towers >= entry_towers && towers <= basis_size, "invalid continuation tower count");
+    check_packed_ciphertext_state(context, ciphertext, towers, 1, nominal_scale(context, basis_size - towers), exact);
 }
 
 void write_refresh_ciphertext(std::ostream& wire, const CryptoContext<DCRTPoly>& context,
@@ -1183,14 +1189,37 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
 Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context, const PackedPlan& plan,
                                           std::vector<Ciphertext<DCRTPoly>> values, bool continuation = false,
                                           const RmsStage* generated_stage = nullptr,
-                                          const Q54ParityRun* parity = nullptr) {
+                                          const Q54ParityRun* parity = nullptr, bool delayed_q54 = false) {
     const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto basis_size = crypto->GetElementParams()->GetParams().size();
+    require(!delayed_q54 || (continuation && !generated_stage && !parity && basis_size == 54 &&
+                            values.size() == 3 && values.front() && plan.steps.size() == 136),
+            "wrong Q54 delayed evaluator layout");
+    const auto product_scale = delayed_q54 ? nominal_scale(context, 30) * nominal_scale(context, 30) : 0.0;
+    const auto key_tag = delayed_q54 ? values.front()->GetKeyTag() : std::string{};
+    const auto check_raw = [&](ConstCiphertext<DCRTPoly> value) {
+        check_packed_ciphertext_state(context, value, 24, 2, product_scale, true);
+        require(value->GetKeyTag() == key_tag, "wrong Q54 delayed evaluator raw key tag");
+    };
     auto uses = plan.uses;
     values.reserve(uses.size());
     for (uint32_t step_index = 0; step_index < plan.steps.size(); ++step_index) {
         const auto& step = plan.steps[step_index];
         const auto& left = values[step.left];
+        // The admitted reorder leaves the suffix's SSA indices unchanged.
+        const auto ssa = values.size();
+        const bool raw = delayed_q54 && ssa >= 126 && ssa <= 133;
+        if (raw) {
+            if (ssa == 126) {
+                check_continuation_state(context, left, 27, true);
+                check_continuation_state(context, values[step.rhs], 24, true);
+            } else {
+                check_raw(left);
+                if (is_binary(step.op)) {
+                    check_raw(values[step.rhs]);  // EvalAdd does not verify scale.
+                }
+            }
+        }
         const bool parity_site = parity && step_index == q54_parity_step;
         require(!parity_site || step.op == PackedOp::Rotate, "wrong Q54 parity operation");
         Ciphertext<DCRTPoly> result;
@@ -1209,8 +1238,14 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                     ? parity->claim.rotate(context, parity->lineage, parity->phase, parity->group, parity->head,
                                            step_index, values.size(), count, left)
                     : context->EvalRotate(left, step.rhs / count);
+                if (raw) {
+                    check_raw(result);
+                }
                 for (int i = 1; i < count; ++i) {
                     result = context->EvalRotate(result, step.rhs / count);
+                    if (raw) {
+                        check_raw(result);
+                    }
                 }
                 break;
             }
@@ -1220,18 +1255,31 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                 break;
             }
         }
-        if (step.op == PackedOp::Multiply || step.op == PackedOp::MultiplySlots) {
+        if (raw) {
+            require(result.use_count() == 1, "wrong Q54 delayed evaluator result owner");
+            check_raw(result);
+        }
+        const bool drop_delayed = raw && ssa == 133;
+        if (drop_delayed || (!raw && (step.op == PackedOp::Multiply || step.op == PackedOp::MultiplySlots))) {
             context->GetScheme()->ModReduceInternalInPlace(result, 1);
         }
-        const auto level = basis_size - step.towers;
-        const auto scale = crypto->GetScalingFactorReal(level);
-        if (continuation) {
-            check_continuation_state(context, result, step.towers, false);
+        if (!raw || drop_delayed) {
+            const auto level = basis_size - step.towers;
+            const auto scale = crypto->GetScalingFactorReal(level);
+            if (continuation) {
+                check_continuation_state(context, result, step.towers, false);
+            }
+            require(ciphertext_towers(result) == step.towers && result->GetLevel() == level &&
+                        result->GetNoiseScaleDeg() == 1 && std::abs(result->GetScalingFactor() / scale - 1) < 1e-12,
+                    "packed operation differs from its scheduled CKKS state");
+            if (drop_delayed) {
+                const auto prime = crypto->GetModReduceFactor(23);
+                require(prime == 4398239711233.0 && result->GetScalingFactor() == product_scale / prime,
+                        "wrong Q54 delayed evaluator pre-reset scale");
+            }
+            result->SetScalingFactor(scale);
         }
-        require(ciphertext_towers(result) == step.towers && result->GetLevel() == level &&
-                    result->GetNoiseScaleDeg() == 1 && std::abs(result->GetScalingFactor() / scale - 1) < 1e-12,
-                "packed operation differs from its scheduled CKKS state");
-        result->SetScalingFactor(scale);
+        // Result allocation (including raw SSA 133) precedes last-use retirement.
         if (--uses[step.left] == 0) {
             values[step.left].reset();
         }
@@ -2668,6 +2716,64 @@ uint32_t admit_q54_reordered_attention(const Q54ReorderedAttention& attention, u
     return admit_packed_liveness(attention.plan, attention.towers, 3, 2, q54_block, UnaryMode::None,
                                  0, 0, {136}, held, &allocation);
 }
+
+// Definition only. Prepare before any keys exist; a separately authorized
+// fixture may later supply the real repacked operands and active stage keys.
+class Q54DelayedAttentionFixture {
+public:
+    static Q54DelayedAttentionFixture prepare(std::istream& wire, const CryptoContext<DCRTPoly>& context,
+                                               uint16_t phase, uint16_t head) {
+#if defined(WITH_REDUCED_NOISE)
+        require(false, "the Q54 delayed evaluator requires the unreduced-noise build profile");
+#endif
+        require(phase < two_decode_phases && head < 2, "wrong Q54 delayed evaluator site");
+        auto canonical = read_generated_q54_plan(wire, context);
+        require(wire.eof() && !wire.bad(), "Q54 delayed evaluator provider did not consume exact EOF");
+        auto attention = remap_q54_delayed_attention(canonical.attention.at(phase), q54_reordered_attention_order());
+        const auto sibling = head == 0 ? q54_block.score_towers() : q54_block.residual_towers();
+        require(admit_q54_reordered_attention(attention, head, {1, 2}, sibling) == (head == 0 ? 412U : 389U),
+                "wrong Q54 delayed evaluator tower peak");
+        require(nominal_scale(context, 30) == 0x1.0002d99f18ca4p+42 &&
+                    nominal_scale(context, 31) == 0x1.0002d23e318afp+42 &&
+                    std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters())
+                            ->GetModReduceFactor(23) == 4398239711233.0 &&
+                    context->FindAutomorphismIndex(4) == 625,
+                "wrong Q54 delayed evaluator public parameters");
+        return Q54DelayedAttentionFixture(context, std::move(attention.plan), sibling);
+    }
+
+    Q54DelayedAttentionFixture(const Q54DelayedAttentionFixture&) = delete;
+
+    Ciphertext<DCRTPoly> evaluate(std::vector<Ciphertext<DCRTPoly>> inputs,
+                                  const std::array<Ciphertext<DCRTPoly>, 2>& resident_kv,
+                                  const Ciphertext<DCRTPoly>& sibling) && {
+        auto plan = std::exchange(plan_, {});
+        require(!plan.steps.empty(), "spent Q54 delayed evaluator fixture");
+        require(OpenFHEParallelControls.GetNumThreads() == 1, "wrong Q54 delayed evaluator thread budget");
+        require(inputs.size() == 3 && inputs[0] && inputs[1] && inputs[2] && sibling &&
+                    inputs[1] == resident_kv[0] && inputs[2] == resident_kv[1] &&
+                    inputs[0].use_count() == 1 && inputs[1].use_count() == 2 && inputs[2].use_count() == 2 &&
+                    sibling.use_count() == 1 && inputs[0] != inputs[1] && inputs[0] != inputs[2] &&
+                    inputs[1] != inputs[2] && sibling != inputs[0] && sibling != inputs[1] && sibling != inputs[2],
+                "wrong Q54 delayed evaluator ciphertext owners");
+        check_continuation_state(context_, inputs[0], q54_block.score_towers(), true);
+        check_continuation_state(context_, inputs[1], q54_block.score_towers(), true);
+        check_continuation_state(context_, inputs[2], q54_block.value_towers(), true);
+        check_continuation_state(context_, sibling, sibling_towers_, true);
+        require(inputs[0]->GetKeyTag() == inputs[1]->GetKeyTag() &&
+                    inputs[0]->GetKeyTag() == inputs[2]->GetKeyTag() && inputs[0]->GetKeyTag() == sibling->GetKeyTag(),
+                "wrong Q54 delayed evaluator operand key tags");
+        return evaluate_packed_plan(context_, plan, std::move(inputs), true, nullptr, nullptr, true);
+    }
+
+private:
+    Q54DelayedAttentionFixture(const CryptoContext<DCRTPoly>& context, PackedPlan plan, uint32_t sibling_towers)
+        : context_(context), plan_(std::move(plan)), sibling_towers_(sibling_towers) {}
+
+    CryptoContext<DCRTPoly> context_;
+    PackedPlan plan_;
+    uint32_t sibling_towers_;
+};
 #endif
 
 class GeneratedQ54ClientFixture {

@@ -980,6 +980,33 @@ def test_q54_delayed_value_execution_refuses_order_dependency_coowner_and_pin_dr
         upstream._packed_admission(program, "test", (43, 43, 24), 21, **(arguments | {"value_schedule": {}}))
 
 
+def test_q54_delayed_native_arithmetic_seam_stays_fixture_only():
+    native = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
+    source = (native / "provider_probe.cpp").read_text()
+    assert source.count("evaluate_packed_plan(context_, plan, std::move(inputs), true, nullptr, nullptr, true)") == 1
+    assert "Q54DelayedAttentionFixture" not in (native / "q54_parser_test.cpp").read_text()
+    fixture = source.split("class Q54DelayedAttentionFixture {", 1)[1].split("\n#endif\n\nclass", 1)[0]
+    assert fixture.index("read_generated_q54_plan(wire, context)") < fixture.index("remap_q54_delayed_attention(")
+    assert fixture.index("admit_q54_reordered_attention(") < fixture.index("evaluate_packed_plan(")
+    for guard in ("inputs[1] == resident_kv[0]", "inputs[2] == resident_kv[1]",
+                  "inputs[0].use_count() == 1", "inputs[1].use_count() == 2",
+                  "inputs[2].use_count() == 2", "sibling.use_count() == 1"):
+        assert guard in fixture
+
+    evaluator = source.split("Ciphertext<DCRTPoly> evaluate_packed_plan(", 1)[1].split("\n}", 1)[0]
+    assert "delayed_q54 && ssa >= 126 && ssa <= 133" in evaluator
+    assert "const bool drop_delayed = raw && ssa == 133;" in evaluator
+    assert evaluator.count("ModReduceInternalInPlace(result, 1)") == 1
+    assert evaluator.index("check_raw(values[step.rhs])") < evaluator.index("context->EvalAdd(left")
+    assert evaluator.index("check_raw(result)", evaluator.index("for (int i = 1; i < count; ++i)")) < evaluator.index(
+        "const bool drop_delayed")
+    assert (evaluator.index("result.use_count() == 1")
+            < evaluator.index("ModReduceInternalInPlace(result, 1)")
+            < evaluator.index("result->GetScalingFactor() == product_scale / prime")
+            < evaluator.index("result->SetScalingFactor(scale)")
+            < evaluator.index("--uses[step.left]"))
+
+
 def test_q54_bound_source_assumptions_refuse_region_drift():
     provider = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh/provider_probe.cpp"
     source = provider.read_text()

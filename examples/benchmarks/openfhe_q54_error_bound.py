@@ -25,7 +25,7 @@ SOURCE_PINS = (
     ("constexpr uint32_t refresh_slots", ";", "84a95982d5bffc530339df149f08f4cc8ac8729af6475e5fe4251c5450b7ddc0"),
     ("struct PackedBlock {", "\n};", "ddb6c7725b4fd45677b5ef783f29de8e35a69cae5c9937235547e970d1c01f29"),
     ("Ciphertext<DCRTPoly> evaluate_packed_plan(", "\n}",
-     "d46706241ff0e08a2903991fb591630b98af2f01af2ed94dcb10545219fa41ad"),
+     "a3c417f80ba781884747e309a3b416283f730b8b1bf99a18806d004bcaa984b4"),
     ("constexpr uint32_t q54_parity_step", "\nstruct PackedReadLimits",
      "22d1fa075e1790038647d4b97c6ba34fdc5a3ee47fd0e7cd81fa44695e698c6d"),
     ("void require_prefill_attention_rotation(", "\n    }",
