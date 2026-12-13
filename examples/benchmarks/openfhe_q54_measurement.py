@@ -612,7 +612,9 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                 if encoding and (event.kind == result_kind or event.kind == "payload") and scratch_kinds["encoding"] < encoding:
                     raise ValueError("plaintext backing must be live before the result is constructed")
                 if dropping and event.kind == "drop":
-                    original_bytes = previous_owners[boundary.site.ssa] - next_tail * LIMB_BYTES
+                    original_bytes = previous_owners[boundary.site.ssa]
+                    if serial_drop:
+                        original_bytes -= next_tail * LIMB_BYTES
                     if owners[boundary.site.ssa] != original_bytes:
                         raise ValueError("drop expression requires original ciphertext backing")
                 if digit_bytes and event.kind == "digits":

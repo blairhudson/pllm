@@ -679,6 +679,24 @@ def test_strict_serial_drop_counts_arena_and_peaks(q28, phase, head):
 
 
 @pytest.mark.parametrize("q28", [False, True])
+def test_default_drop_requires_original_backing_during_every_scratch_pair(q28):
+    mode = dict(split=True, q28=q28)
+    baseline = measurement.reconstruct(0, 0, measurement.generated_events(0, 0, **mode), **mode)
+    rows = list(measurement.generated_events(0, 0, **mode, strict_drop=True))
+    assert measurement.reconstruct(0, 0, rows, **mode, strict_drop=True) == baseline
+
+    site = measurement.Site(3, "drop")
+    start = next(i for i, row in enumerate(rows) if row.site == site)
+    returned = next(row.pair for row in rows if row.site.ssa == 3 and row.action == "product_return")
+    assert (rows[start + 84].action, rows[start + 84].allocation) == ("retire", returned[0][-1])
+    assert (rows[start + 169].action, rows[start + 169].allocation) == ("retire", returned[1][-1])
+    assert rows[start + 85].kind == "drop"
+    rows.insert(start + 85, rows.pop(start + 169))
+    with pytest.raises(ValueError, match="drop expression requires original ciphertext backing"):
+        measurement.reconstruct(0, 0, _renumber_events(rows), **mode)
+
+
+@pytest.mark.parametrize("q28", [False, True])
 @pytest.mark.parametrize("defect", [
     "missing pair", "extra pair", "overlap", "reordered tails", "stale free", "reused generation",
     "wrong size", "scratch owner", "foreign tail", "non-strict",
