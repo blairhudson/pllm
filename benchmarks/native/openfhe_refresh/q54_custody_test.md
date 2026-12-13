@@ -310,6 +310,32 @@ handoff release the terminal report. An error or missing report leaves the
 artifact unaccepted; keep the slot and frozen inputs until custody is resolved.
 Do not retry or infer retirement from the timeout wrapper's exit.
 
+On failure after an isolated launch attempt, the supervisor makes one
+best-effort stderr write (`pllm.ckks_failure_custody.v1`, followed by a JSON
+object; at most 4 KiB). `state` reflects recorded `RELEASED` or `QUARANTINED`;
+interrupted cleanup or unavailable projection yields `UNKNOWN`.
+`cleanup_returned` distinguishes a return from an interruption. The evidence
+contains fixed started/ack/error bits for retire, monitor stop/join and release
+preparation, history flags, and the recorded controller PID. Monitor retirement
+requires both physical join and recorded exit; a join-call acknowledgement alone
+is insufficient.
+
+Launches are latest first, capped at five with explicit overflow and unknown
+flags. Check attribution by PGID and matching `(pid, birth time)`, acknowledged
+wait with recorded exit status, and acknowledged group absence (`ESRCH`).
+`group_kill.ack` records only a return, which can include a no-op; it is not
+proof of signal delivery. The line contains no command arguments, paths,
+payloads or exception text. It cannot release custody or publish a report.
+Missing evidence (including a failed write), overflow, or an unresolved
+retirement check requires independent disposition before reuse.
+
+The failed `PrATnMiW` snapshot and logs remain frozen and the slot remains
+held. The recorded `WNOWAIT` exit 1 has no surviving attributable PID/PGID
+and does not prove reap, `ESRCH` or monitor retirement. Require contemporaneous
+retirement evidence or explicit owner-authorized independent recovery and
+disposition; a future run, diagnostic or process scan cannot certify that
+past launch.
+
 Review the resulting Mach-O arm64 type, link map (OpenFHE objects only from
 the three exact static archives) and `otool -L` output (only `/usr/lib/` or
 `/System/Library/` dylibs; no OpenFHE or OpenMP). Bind the fresh executable

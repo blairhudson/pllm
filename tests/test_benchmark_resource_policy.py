@@ -1,6 +1,7 @@
 """Resource policy regressions using mock host observations and harmless children."""
 from copy import deepcopy
 import ctypes
+import json
 import math
 import os
 import signal
@@ -88,12 +89,12 @@ def isolated_scope(monkeypatch):
     return domain
 
 
-def _supervise_group(measure):
+def _supervise_group(measure, **kwargs):
     from examples.benchmarks.openfhe_ckks_continuation import supervise_ckks_control
 
     return supervise_ckks_control(measure, {
         "launch_available_bytes": 8 * GiB, "host_reserve_bytes": GiB,
-    })
+    }, **kwargs)
 
 
 def test_isolated_group_normal_retirement_and_next_launch(isolated_scope, monkeypatch):
@@ -1772,7 +1773,7 @@ def test_ordinary_retirement_resets_episode_not_terminal(machine):
     assert m.scope.operation_deadline(30) == terminal
 
 
-def test_ckks_command_deadline_caps_retirement_and_vetoes_late_report(machine, monkeypatch):
+def test_ckks_command_deadline_caps_retirement_and_vetoes_late_report(machine, monkeypatch, capsys):
     from examples.benchmarks.openfhe_ckks_continuation import supervise_ckks_control
 
     m = machine
@@ -1800,6 +1801,146 @@ def test_ckks_command_deadline_caps_retirement_and_vetoes_late_report(machine, m
     assert m.scope.terminal_deadline == 285
     assert m.scope._scopefull.launches.records["wait"].action_ack
     assert not m.scope.finished
+    assert "pllm.ckks_failure_custody.v1" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("fault, state", [
+    ("nonzero", "RELEASED"), ("lost_anchor", "QUARANTINED"), ("lost_reap", "QUARANTINED"),
+    ("group_permission", "QUARANTINED"), ("missing_birth", "QUARANTINED"),
+    ("missing_exit", "RELEASED"), ("live_after_join", "QUARANTINED"),
+    ("interrupted", "UNKNOWN"), ("overflow", "RELEASED"),
+    ("projection", "UNKNOWN"), ("sink", None),
+])
+def test_ckks_isolated_failure_custody_projection(machine, monkeypatch, capsys, fault, state):
+    m = machine
+    entry = m.scope._scopefull
+    original = subprocess.CalledProcessError(7, ["private-argv"], output="private-payload")
+    monkeypatch.setattr(resources, "ExecutionResourceScope", lambda policy: m.scope)
+    actions = []
+    fail = resources._ControlledEntry.fail
+    project = resources._ControlledEntry._failure_custody
+    failed, projected = [], []
+
+    def fail_once(owner, exc):
+        assert exc is original
+        failed.append(exc)
+        return fail(owner, exc)
+
+    def projection(owner, *, cleanup_returned):
+        assert failed == [original]
+        before = m.events[:], actions[:], owner.state
+        evidence = project(owner, cleanup_returned=cleanup_returned)
+        assert evidence == project(owner, cleanup_returned=cleanup_returned)
+        assert (m.events, actions, owner.state) == before
+        projected.append(evidence)
+        if fault == "projection":
+            raise KeyboardInterrupt("private projection failure")
+        return evidence
+
+    monkeypatch.setattr(resources._ControlledEntry, "fail", fail_once)
+    monkeypatch.setattr(resources._ControlledEntry, "_failure_custody", projection)
+    writes = []
+    if fault == "sink":
+        from examples.benchmarks import openfhe_ckks_continuation as ckks
+
+        def broken_write(line):
+            writes.append(line)
+            raise OSError("private sink error")
+
+        monkeypatch.setattr(ckks, "sys", NS(stderr=NS(write=broken_write)))
+
+    def record_action(pid, name, error=None, value=None):
+        actions.append((pid, name))
+        if error is not None:
+            raise error
+        return value
+
+    def launch(pid, *, last):
+        owner = resources._LaunchEpisode(m.scope, None, None, ("private-path",), {}, None, None, True)
+        owner.process = NS(pid=pid)
+        owner.group_pid, owner.initialized = pid, True
+        owner.birth = None if last and fault == "missing_birth" else (pid, float(pid))
+        owner.pipe_states = ["ABSENT"] * 3
+        errors = {"group_kill": ChildProcessError("private lost anchor"),
+                  "wait": OSError("private lost reap"),
+                  "group_absent": PermissionError("private group permission")}
+        refused = set()
+        if last:
+            refused = {"lost_anchor": {"group_kill", "wait", "group_absent"},
+                       "lost_reap": {"wait", "group_absent"},
+                       "group_permission": {"group_absent"}}.get(fault, set())
+        for name in ("create", "pipes", "group_kill", "wait", "group_absent"):
+            owner.records[name].bind(record_action, pid, name, errors.get(name) if name in refused else None,
+                                     (7 if last else 0) if name == "wait" else None)
+        entry.run(owner.records["create"])
+        if not last:
+            for name in ("wait", "group_absent"):
+                entry.run(owner.records[name])
+        if last and fault == "interrupted":
+            def interrupted_cleanup():
+                raise KeyboardInterrupt("private interruption")
+            owner.cleanup = interrupted_cleanup
+
+    def measure(scope):
+        if fault == "live_after_join":
+            scope.thread.join = lambda timeout: None
+        elif fault == "missing_exit":
+            scope.thread.join = lambda timeout: setattr(scope.thread, "alive", False)
+        count = 6 if fault == "overflow" else 2
+        for index in range(count):
+            launch(201 + index, last=index == count - 1)
+        raise original
+
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        _supervise_group(measure, stage_report=lambda report: pytest.fail("failure staged a report"))
+    assert raised.value is original and failed == [original] and len(projected) == 1
+    assert raised.value.__context__ is None
+    assert len(actions) == len(set(actions))
+    assert not entry.records["result"].started and not entry.records["finish"].started
+    assert not m.reports and not m.commits
+    captured = capsys.readouterr()
+    assert not captured.out
+    if fault == "sink":
+        assert len(writes) == 1 and not captured.err
+        return
+    assert "private" not in captured.err and len(captured.err) <= 4096
+    line, = captured.err.splitlines()
+    assert line.startswith("pllm.ckks_failure_custody.v1 ")
+    report = json.loads(line.split(" ", 1)[1])
+    assert report["state"] == state
+    assert report["cleanup_returned"] is (fault != "interrupted")
+    evidence = report["evidence"]
+    if fault == "projection":
+        assert evidence is None and entry.state == "RELEASED"
+        return
+    assert evidence["controller_pid"] == 100
+    assert evidence["launch_overflow"] is (fault == "overflow")
+    assert evidence["unknown"] is (fault != "nonzero")
+    launches = evidence["launches"]
+    assert [launch["pgid"] for launch in launches] == (
+        [206, 205, 204, 203, 202] if fault == "overflow" else [202, 201])
+    latest = launches[0]
+    assert latest["birth"] == (None if fault == "missing_birth" else [latest["pgid"], float(latest["pgid"])])
+    wait_failed = fault in {"lost_anchor", "lost_reap", "interrupted"}
+    assert latest["wait_status"] == (None if wait_failed else 7)
+    assert latest["wait"]["ack"] is not wait_failed
+    assert latest["group_absent"]["ack"] is (not wait_failed and fault != "group_permission")
+    assert latest["wait"]["error"] is (fault in {"lost_anchor", "lost_reap"})
+    assert latest["group_absent"]["error"] is (fault in {"lost_anchor", "lost_reap", "group_permission"})
+    assert evidence["monitor"] == {"start_attempted": True, "joined": fault != "live_after_join",
+                                   "exited": fault not in {"live_after_join", "missing_exit"}}
+    if fault in {"live_after_join", "missing_exit"}:
+        assert evidence["cleanup"]["monitor_join"] == {"started": True, "ack": True, "error": True}
+    if fault == "nonzero":
+        assert evidence["history_complete"] and not evidence["incomplete"]
+        assert all(phase == {"started": True, "ack": True, "error": False}
+                   for phase in evidence["cleanup"].values())
+    if fault == "interrupted":
+        assert evidence["cleanup"]["releaseprep"] == {"started": False, "ack": False, "error": False}
+        assert m.registry_domain["_CONTROLLED_ENTRY"] is entry
+    if state != "UNKNOWN":
+        assert entry.state == state
+        assert (m.registry_domain["_CONTROLLED_ENTRY"] is None) is (state == "RELEASED")
 
 
 def test_retirement_wait_and_drain_consume_same_episode(machine):

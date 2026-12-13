@@ -108,7 +108,8 @@ class _ControlledEntry:
                  "outcome_type", "writers", "directories", "launches", "members",
                  "initialized", "failed", "output", "delivering_original",
                  "admission_refusal", "custody_error", "init_policy", "init_snapshot",
-                 "init_clock", "init_process_factory", "setup_action", "render_required", "prompt_stream")
+                 "init_clock", "init_process_factory", "setup_action", "render_required", "prompt_stream",
+                 "isolated_launch_attempted")
 
     def __init__(self):
         # Inert storage, errors and emergency phase callbacks exist BEFORE claim.
@@ -133,6 +134,7 @@ class _ControlledEntry:
         self.setup_action = None
         self.render_required = False
         self.prompt_stream = None
+        self.isolated_launch_attempted = False
         self.writers = self.directories = self.launches = self.members = None
         self.terminal_failure = RuntimeError("resource-controlled benchmark incomplete")
         self.admission_refusal = RuntimeError("controlled benchmark custody unavailable")
@@ -396,6 +398,61 @@ class _ControlledEntry:
         if self.records["releaseprep"].action_ack and not self.incomplete:
             _release_controlled_entry(self, "RELEASED")
 
+    def _failure_custody(self, *, cleanup_returned):
+        """Bounded projection of recorded evidence only; no locks or actions."""
+        def phase(record):
+            return {"started": record.started, "ack": record.action_ack, "error": any(
+                error is not None for error in (record.raw_error, record.capture_error,
+                                               record.bookkeeping_error, record.enforcement_error))}
+
+        def pid_field(pid):
+            return pid if type(pid) is int and 0 < pid < 1 << 31 else None
+
+        scope = self.scope
+        controller = scope.controller if scope is not None else None
+        controller_pid = pid_field(controller[0]) if controller is not None else None
+        started = getattr(scope, "monitor_start_attempted", False)
+        joined = getattr(scope, "monitor_joined", False)
+        exited = getattr(scope, "monitor_exited", False)
+        state = self.state if cleanup_returned and self.state in ("RELEASED", "QUARANTINED") else "UNKNOWN"
+        unknown = (state == "UNKNOWN" or controller_pid is None or self.incomplete
+                   or not self.historycomplete or getattr(scope, "discovery_unknown", False)
+                   or (started and not (joined and exited)))
+        launches = []
+        owner = self.launches
+        # The Q54 build has at most five stages. Spend a fixed traversal budget
+        # even if this is called with another or mixed command sequence.
+        for _ in range(5):
+            if owner is None:
+                break
+            if owner.isolated_group:
+                pgid = pid_field(owner.group_pid)
+                birth = owner.birth
+                if not (pgid is not None and owner.initialized and type(birth) is tuple
+                        and len(birth) == 2 and type(birth[0]) is int and birth[0] == pgid
+                        and type(birth[1]) in (int, float) and 0 < birth[1] < 1 << 63):
+                    birth = None
+                wait = owner.records["wait"]
+                status = wait.raw_value
+                if not (wait.action_ack and type(status) is int and -255 <= status <= 255):
+                    status = None
+                absent = owner.records["group_absent"]
+                unknown = unknown or birth is None or status is None or not absent.action_ack
+                launches.append({"pgid": pgid, "birth": birth, "wait_status": status,
+                                 "wait": phase(wait), "group_absent": phase(absent),
+                                 "group_kill": phase(owner.records["group_kill"])})
+            else:
+                unknown = True
+            owner = owner.previous
+        return state, {
+            "history_complete": self.historycomplete, "incomplete": self.incomplete,
+            "controller_pid": controller_pid, "unknown": unknown or owner is not None or not launches,
+            "launch_overflow": owner is not None, "launches": launches,
+            "cleanup": {name: phase(self.records[name])
+                        for name in ("retire", "monitor_stop", "monitor_join", "releaseprep")},
+            "monitor": {"start_attempted": started, "joined": joined, "exited": exited},
+        }
+
 
 def _claim_controlled_entry(entry):
     global _CONTROLLED_ENTRY
@@ -567,6 +624,7 @@ class _LaunchEpisode:
             for name, action in (("group_kill", self._kill_group), ("group_absent", self._group_absent)):
                 self.records[name] = _ScopeRecord("process_" + name)
                 self.records[name].bind(action)
+            self.entry.isolated_launch_attempted = True
         self.entry.launches = self  # BEFORE factory/OS work.
 
     def _create(self):

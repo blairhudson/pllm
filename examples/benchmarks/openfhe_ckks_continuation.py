@@ -610,7 +610,27 @@ def supervise_ckks_control(measure, quote, *, stage_report=None, deadline=None):
         resources.finish()
         resources._success_handoff()
     except BaseException as exc:
-        entry.fail(exc)
+        cleanup_returned = False
+        try:
+            entry.fail(exc)
+            cleanup_returned = True
+        except BaseException:
+            pass  # Preserve the original error even if cleanup is interrupted.
+        if entry.isolated_launch_attempted:
+            prefix = "pllm.ckks_failure_custody.v1 "
+            try:
+                state, evidence = entry._failure_custody(cleanup_returned=cleanup_returned)
+                line = prefix + json.dumps({"state": state, "cleanup_returned": cleanup_returned,
+                                            "evidence": evidence}, separators=(",", ":"), allow_nan=False) + "\n"
+                if len(line) > 4096:
+                    raise ValueError("custody diagnostic exceeds its bound")
+            except BaseException:
+                line = prefix + '{"state":"UNKNOWN","cleanup_returned":' + (
+                    "true" if cleanup_returned else "false") + ',"evidence":null}\n'
+            try:
+                sys.stderr.write(line)
+            except BaseException:
+                pass  # Never retry a failed or partial write.
         raise
     if deadline is not None:
         resources.remaining(deadline)
