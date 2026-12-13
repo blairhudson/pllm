@@ -1,0 +1,369 @@
+"""Generated Q54 attention allocation experiment; CPU fixtures only.
+
+Native hook map for ba85b759 and serial native64 OpenFHE b59e1f29:
+
+* provider_probe.cpp: bracket each evaluate_packed_plan call from
+  evaluate_packed_block, after HeadPair::run_head verifies its inputs. Census
+  the actual K/V control blocks (borrowed SSA 1/2, never charged twice), the
+  other Q43 query or completed Q20 projection, and the SSA result owners.
+  Record the actual buffer births, raw SSA 133, post-drop/pre-scale-reset
+  SSA 133, and the state after last-use resets. A reset is not a physical
+  free when another strong owner or moved buffer survives.
+* EvalMult: instrument LeveledSHERNS::EvalMult (both alignment clones and
+  AdjustForMultInPlace), LeveledSHEBase::EvalMultCore (convolution and its
+  three output polynomials), and keyed EvalMult/KeySwitchCore (the third
+  component and switch outputs may coexist). Cover SSA 3 and 126, plus
+  all other evaluator operations, including plaintext encoding.
+* EvalRotate -> EvalAtIndex -> EvalAutomorphism -> EvalAutomorphismCore:
+  instrument every physical switch, including SSA 15/22 and each +4 at
+  127/129/130/132. In keyswitch-hybrid.cpp instrument
+  EvalKeySwitchPrecomputeCore (part copies/extension), EvalFastKeySwitchCoreExt
+  (extended accumulators), and the ApproxModDown and AutomorphismTransform
+  calls in the core. Include the automorphism map and preserve the preceding
+  rotation result through successor allocation if they overlap.
+* ModReduceInternalInPlace -> DropLastElementAndScale: count the moved-out
+  last limb until its storage actually dies, and the serial scratch limb.
+  Check raw and dropped SSA 133 at the seams in openfhe_q54_measurement_parity.
+
+Semantic hooks tag the allocations; they cannot see in-expression peaks
+alone. A native producer needs a lossless allocator census (including backing
+capacity, implicit STL/NativeVector copies, realloc overlap, NTT and other
+ancillary allocations) and independent per-scope counts for completeness.
+Tag NativeVectorT::m_data backing at the allocator, not NativeVectorT shell
+creation/destruction; verify both ciphertext components' ordered limb
+backings at each census. Instrument PolyImpl::SwitchFormat/NTT work and
+scalar/vector heap allocations as well. Preallocate the bounded observation
+arena; a census overflow or uncategorized allocation must invalidate the run.
+Emit monotonic sequence/time, storage IDs with no address leakage, and no
+coefficient data in allocation events. Preexisting context/keys/caches still
+need separate baseline and aggregate RSS accounting. This replay refuses
+persistent new scratch at boundaries; any new cache residency needs its own
+explicit lifetime and budget before such a trace can qualify. Never infer
+physical budget from logical SSA counts or sampled RSS alone.
+
+Hard blocker: HeadPair secures live ownership at ba85b759, but its caller
+still passes the ordinary plan to evaluate_packed_plan. The delayed fixture
+has no reachable caller. This module supplies no native producer, confirms
+no inter-head projection/KV seal overlap, and cannot authorize native or
+live publication (which still requires 15-stage key retirement and finish).
+"""
+
+import json
+from collections import Counter
+from dataclasses import asdict, dataclass
+from struct import unpack_from
+
+from examples.benchmarks import openfhe_fixed_upstream as upstream
+from examples.benchmarks.openfhe_q54_measurement_parity import (
+    OBSERVER_BYTES,
+    RING,
+    check_public_drop,
+    generated_chunks,
+)
+
+MIB = 1 << 20
+LIMB_BYTES = RING * 8
+TOWER_CAP = upstream._ATTENTION_LIVE_TOWERS
+SCRATCH_CAP = 416 * MIB
+SIBLING = -1
+ENTRY = (upstream.SCORE_TOWERS, upstream.SCORE_TOWERS, upstream.VALUE_TOWERS)
+
+
+@dataclass(frozen=True)
+class Site:
+    ssa: int
+    action: str
+    substep: int = 0
+
+
+@dataclass(frozen=True)
+class Boundary:
+    site: Site
+    owners: tuple[tuple[int, int], ...]  # ciphertext identity -> logical towers
+    required_scratch: frozenset[str] = frozenset()
+    rotation_carry: int = 0
+
+
+def _boundary(site, owners, *scratch, rotation_carry=0):
+    return Boundary(site, tuple(sorted(owners.items())), frozenset(scratch), rotation_carry)
+
+
+def attention_boundaries(phase, head):
+    """Rebuild census from one pinned attention program, without a full plan."""
+    if type(phase) is not int or not 0 <= phase < len(upstream.TWO_DECODE_SHAPES):
+        raise ValueError("unsupported phase")
+    if type(head) is not int or head not in (0, 1):
+        raise ValueError("unsupported head")
+    plan = upstream.PackedSchedule(upstream.SLOTS, ENTRY[0], value_towers=ENTRY[2])
+    terminal = upstream.mean_centered_attention_context(
+        plan, 0, 1, 2, ordinal=phase, shapes=upstream.TWO_DECODE_SHAPES,
+    )
+    program = plan.encode(terminal, output_towers=upstream.CONTEXT_TOWERS, early_reductions=True)
+    order = upstream._DELAYED_VALUE_ORDER
+    upstream._check_delayed_value_order(program, order)
+    schedule = {step.ssa: step for step in upstream._delayed_value_schedule(program)}
+    records = upstream._audit_packed_wire(program, "Q54 measurement")
+    nodes = {ssa: unpack_from("<HHH", record) for ssa, record in enumerate(records, 3)}
+    deps = {ssa: (left, rhs) if op in (0, 1) else (left,) for ssa, (op, left, rhs) in nodes.items()}
+    remaining = Counter(dep for edges in deps.values() for dep in edges)
+    owners = dict(enumerate(ENTRY))
+    owners[SIBLING] = ENTRY[0] if head == 0 else upstream.RESIDUAL_TOWERS
+    yield _boundary(Site(0, "enter"), owners)
+    for ssa in order:
+        op, _, rhs = nodes[ssa]
+        raw_towers = min(owners[dep] for dep in deps[ssa])
+        if ssa in schedule and raw_towers != len(schedule[ssa].before_reduce.q):
+            raise ValueError("delayed raw basis disagrees with attention schedule")
+        if op == 5:
+            chain = upstream.ROTATION_CHAINS.get(rhs, (rhs,))
+            for index, _ in enumerate(chain):
+                last = index == len(chain) - 1
+                if last:
+                    owners[ssa] = raw_towers
+                yield _boundary(
+                    Site(ssa, "rotate", index), owners, "digits", "extended", "mod_down", "permutation",
+                    rotation_carry=0 if last else raw_towers * 2 * LIMB_BYTES,
+                )
+        else:
+            owners[ssa] = raw_towers
+            scratch = ()
+            if op == 1:
+                scratch = ("product", "digits", "extended", "mod_down")
+                if len({owners[dep] for dep in deps[ssa]}) > 1:
+                    scratch += ("alignment",)
+            elif op in (3, 6):
+                scratch = ("encoding",)
+            yield _boundary(Site(ssa, "raw" if ssa == 133 else "arithmetic"), owners, *scratch)
+        if (op in (1, 3) and ssa != 126) or ssa == 133:
+            owners[ssa] -= 1
+            yield _boundary(Site(ssa, "drop"), owners, "drop")
+        for dep in deps[ssa]:
+            remaining[dep] -= 1
+            if not remaining[dep] and dep not in (1, 2):
+                del owners[dep]
+        yield _boundary(Site(ssa, "after_last_use"), owners)
+    # Outgoing census: these owners transfer to the caller; no free implied.
+    yield _boundary(Site(138, "handoff"), owners)
+
+
+@dataclass(frozen=True)
+class Event:
+    sequence: int
+    tick: int
+    site: Site
+    action: str
+    allocation: int = 0
+    bytes: int = 0
+    kind: str = ""
+    owner: int | None = None
+    counts: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class Peaks:
+    logical_towers: int
+    scratch_bytes: int
+    observer_bytes: int
+    simultaneous_bytes: int  # coefficient payload + scratch, without baseline
+    scratch_site: Site
+
+
+SCRATCH_KINDS = frozenset({
+    "alignment", "product", "digits", "extended", "mod_down", "permutation",
+    "rotation_result", "encoding", "drop", "other",
+})
+
+
+def reconstruct(phase, head, events):
+    """Replay one head's contiguous, lossless trace; peak after every event.
+
+    Payload allocations represent native64 backing limbs (groups permitted
+    only if their lifetimes match). Retained physical storage after a move
+    keeps its allocation ID. Checkpoints carry allocation/free counts from
+    the producer's independent census, not counts inferred by this consumer.
+    This detects gaps and mismatches, not fabricated producer attestations.
+    """
+    events = iter(events)
+    end = object()
+    live = {}
+    owners = Counter()
+    previous_owners = {}
+    sequence = tick = allocation = scratch = observer = payload = 0
+    tower_peak = scratch_peak = observer_peak = combined_peak = 0
+    scratch_site = Site(0, "enter")
+    for boundary in attention_boundaries(phase, head):
+        expected = {owner: towers * 2 * LIMB_BYTES for owner, towers in boundary.owners}
+        births = expected.keys() - previous_owners.keys()
+        carry_in = {identity: size for identity, (size, kind, _) in live.items() if kind == "rotation_result"}
+        carry_bytes = sum(carry_in.values())
+        new_rotation_bytes = 0
+        counts = [0, 0]
+        touched = set()
+        for event in events:
+            if (type(event) is not Event or type(event.sequence) is not int or event.sequence != sequence + 1
+                    or type(event.tick) is not int or event.tick < tick or event.site != boundary.site):
+                raise ValueError("missing, malformed or out-of-order allocation event")
+            sequence, tick = event.sequence, event.tick
+            if event.action == "checkpoint":
+                if (event.allocation, event.bytes, event.kind, event.owner) != (0, 0, "", None):
+                    raise ValueError("malformed allocation checkpoint")
+                if (type(event.counts) is not tuple or any(type(n) is not int for n in event.counts)
+                        or event.counts != tuple(counts) or not boundary.required_scratch <= touched):
+                    raise ValueError("incomplete allocator or in-call coverage")
+                if expected != owners:
+                    raise ValueError("wrong physical SSA or resident owner census")
+                if observer != OBSERVER_BYTES:
+                    raise ValueError("wrong observer reservation")
+                carry = sum(size for size, kind, _ in live.values() if kind == "rotation_result")
+                if carry != boundary.rotation_carry or carry_in.keys() & live.keys() or scratch != observer + carry:
+                    raise ValueError("temporary backing storage survived its scope")
+                previous_owners = expected
+                break
+            if type(event.allocation) is not int or event.counts is not None:
+                raise ValueError("wrong allocation event schema")
+            if event.action == "allocate":
+                if (event.allocation != allocation + 1 or type(event.bytes) is not int
+                        or event.bytes <= 0 or type(event.kind) is not str):
+                    raise ValueError("malformed or duplicate allocation")
+                allocation = event.allocation
+                live[allocation] = (event.bytes, event.kind, event.owner)
+                size, kind, owner = live[allocation]
+                delta = size
+                counts[0] += 1
+                touched.add(kind)
+            elif event.action == "retire":
+                if (event.bytes, event.kind, event.owner) != (0, "", None) or event.allocation not in live:
+                    raise ValueError("retiring unknown or retired storage")
+                if event.allocation in carry_in and new_rotation_bytes != carry_bytes:
+                    raise ValueError("previous rotation result retired before successor allocation")
+                size, kind, owner = live.pop(event.allocation)
+                delta = -size
+                counts[1] += 1
+            elif event.action == "promote":
+                # E.g. mod-down backing is moved into the new ciphertext.
+                # Reclassify, preserving the physical allocation and its ID.
+                size, kind, owner = live.get(event.allocation, (0, "", None))
+                if (event.allocation in carry_in or kind not in ("product", "mod_down", "rotation_result")
+                        or event.bytes != 0
+                        or event.kind != "payload"):
+                    raise ValueError("unsupported storage promotion")
+                scratch -= size
+                kind, owner, delta = "payload", event.owner, size
+                live[event.allocation] = (size, kind, owner)
+            else:
+                raise ValueError("unsupported allocation event")
+            if kind == "payload":
+                if type(owner) is not int or size % LIMB_BYTES:
+                    raise ValueError("wrong ciphertext backing allocation")
+                if delta > 0 and owner not in births:
+                    raise ValueError("unrecognized ciphertext owner")
+                if delta < 0 and owner in (1, 2, SIBLING):
+                    raise ValueError("resident owner retired before handoff")
+                owners[owner] += delta
+                if not owners[owner]:
+                    del owners[owner]
+                payload += delta
+            elif owner is None and (kind in SCRATCH_KINDS or kind == "observer"):
+                if kind == "observer":
+                    if delta < 0 or boundary.site.action != "enter":
+                        raise ValueError("observer reservation must stay live across the head")
+                    observer += delta
+                scratch += delta
+            else:
+                raise ValueError("unsupported allocation coverage")
+            if carry_in and event.allocation not in carry_in and kind in ("rotation_result", "payload"):
+                new_rotation_bytes += delta
+            if payload > TOWER_CAP * 2 * LIMB_BYTES or scratch > SCRATCH_CAP:
+                raise ValueError("physical tower or scratch overlap exceeds cap")
+            tower_peak = max(tower_peak, (payload + 2 * LIMB_BYTES - 1) // (2 * LIMB_BYTES))
+            observer_peak = max(observer_peak, observer)
+            combined_peak = max(combined_peak, payload + scratch)
+            if scratch > scratch_peak:
+                scratch_peak, scratch_site = scratch, boundary.site
+        else:
+            raise ValueError("missing allocation checkpoint")
+    if next(events, end) is not end:
+        raise ValueError("trailing allocation event")
+    return Peaks(tower_peak, scratch_peak, observer_peak, combined_peak, scratch_site)
+
+
+def generated_events(phase, head):
+    """Synthetic lifetimes, deliberately overlapping in-call allocations.
+
+    Scratch sizes below are illustrative inputs to replay, not estimates of
+    physical OpenFHE residency. Only the SSA census uses the pinned plan.
+    """
+    sequence = allocation = 0
+    payload = {}
+    rotation_result = None
+    for boundary in attention_boundaries(phase, head):
+        site = boundary.site
+        records = []
+
+        def allocate(size, kind, owner=None):
+            nonlocal allocation
+            allocation += 1
+            records.append(("allocate", allocation, size, kind, owner))
+            return allocation
+
+        def retire(identity):
+            records.append(("retire", identity))
+
+        if site.action == "enter":
+            allocate(OBSERVER_BYTES, "observer")
+        for owner, towers in boundary.owners:
+            if owner not in payload:
+                # Separate tail backing so drop retires storage rather than
+                # destroying/recreating the retained limbs.
+                tails = tuple(allocate(LIMB_BYTES, "payload", owner) for _ in range(2))
+                rest = allocate(2 * (towers - 1) * LIMB_BYTES, "payload", owner)
+                payload[owner] = (towers, tails, rest)
+
+        weights = {"alignment": 102, "product": 72, "digits": 44, "extended": 88,
+                   "mod_down": 48, "permutation": 0, "encoding": 1, "drop": 1}
+        temporaries = [
+            allocate((weights[kind] * MIB) if kind != "permutation" else RING * 4, kind)
+            for kind in sorted(boundary.required_scratch)
+        ]
+        if site.action == "rotate":
+            previous = rotation_result
+            rotation_result = (allocate(boundary.rotation_carry, "rotation_result")
+                               if boundary.rotation_carry else None)
+            if previous is not None:
+                retire(previous)
+        for identity in reversed(temporaries):
+            retire(identity)
+        for owner in tuple(payload):
+            expected = dict(boundary.owners).get(owner)
+            towers, tails, rest = payload[owner]
+            if expected is None:
+                for identity in tails:
+                    retire(identity)
+                retire(rest)
+                del payload[owner]
+            elif expected == towers - 1:
+                for identity in tails:
+                    retire(identity)
+                payload[owner] = (expected, (), rest)
+        for record in records:
+            sequence += 1
+            yield Event(sequence, sequence, site, *record)
+        sequence += 1
+        yield Event(sequence, sequence, site, "checkpoint", counts=(
+            sum(record[0] == "allocate" for record in records),
+            sum(record[0] == "retire" for record in records),
+        ))
+
+
+def main():
+    reports = [
+        {"phase": phase, "head": head, **asdict(reconstruct(phase, head, generated_events(phase, head)))}
+        for phase in range(len(upstream.TWO_DECODE_SHAPES)) for head in range(2)
+    ]
+    parity_words = check_public_drop(generated_chunks(), ring=32, chunk_words=7)
+    print(json.dumps({"evidence": "synthetic CPU only", "heads": reports, "parity_words": parity_words},
+                     indent=2))
+
+
+if __name__ == "__main__":
+    main()
