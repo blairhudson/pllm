@@ -347,33 +347,41 @@ def _packed_mlp_replay(source, rms, silu, tables, active_rows):
     return arithmetic.add(arithmetic.encode(source), arithmetic.encode(delta)), gate * control.GATE_RANGE
 
 
-def _mixed_terminal_report(actual, expected, active_rows):
+def _mixed_terminal_report(actual, expected, active_rows, *, encrypted=False):
     if actual.shape != (2, control.SLOTS) or expected.shape != actual.shape:
         raise ValueError("invalid mixed generated terminal shape")
     if not np.isfinite(actual).all() or not np.isfinite(expected).all():
         raise ValueError("nonfinite mixed generated terminal")
     actual, expected = (value.reshape(2, control.WIDTH, control.STRIDE) for value in (actual, expected))
-    if np.any(actual[..., active_rows:]) or np.any(expected[..., active_rows:]):
+    if (not encrypted and np.any(actual[..., active_rows:])) or np.any(expected[..., active_rows:]):
         raise ValueError("nonzero mixed generated terminal padding")
-    error = np.abs(actual - expected)
-    reference_norm = np.linalg.norm(expected[0, :, :active_rows], axis=0)
-    relative = np.linalg.norm(error[0, :, :active_rows], axis=0) / reference_norm
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        error = np.subtract(actual, expected)
+        np.abs(error, out=error)
+        reference_norm = np.linalg.norm(expected[0, :, :active_rows], axis=0)
+        relative = np.linalg.norm(error[0, :, :active_rows], axis=0) / reference_norm
     padding = error[..., active_rows:].max(axis=(1, 2))
     mlp_error = float(error[1].max())
-    if not np.isfinite(relative).all() or np.any(relative > control.RELATIVE_TARGET) or np.any(
-        padding > control.RELATIVE_TARGET
-    ):
+    rms_pass = bool(np.isfinite(relative).all() and np.all(relative <= control.RELATIVE_TARGET))
+    padding_pass = bool(np.all(padding <= control.RELATIVE_TARGET))
+    mlp_pass = mlp_error <= control.CONTEXT_CKKS_ATOL
+    if not encrypted and not (rms_pass and padding_pass):
         raise ValueError("mixed generated RMS exceeds output bounds")
-    if mlp_error > control.CONTEXT_CKKS_ATOL:
+    if not encrypted and not mlp_pass:
         raise ValueError("mixed generated MLP exceeds output bound")
-    return {
+    active = error[..., :active_rows].max(axis=(1, 2))
+    result = {
         "checked_terminal_slots": actual.size,
-        "rms_relative_l2_per_row": relative.tolist(),
-        "max_abs_error_active_by_terminal": error[..., :active_rows].max(axis=(1, 2)).tolist(),
+        "rms_relative_l2_per_row": [float(x) if np.isfinite(x) else None for x in relative],
+        "max_abs_error_active_by_terminal": [float(x) if np.isfinite(x) else None for x in active],
         "max_abs_error_inactive_by_terminal": padding.tolist(),
         "max_abs_inactive_by_terminal": np.abs(actual[..., active_rows:]).max(axis=(1, 2)).tolist(),
-        "mlp_max_abs_error_all_slots": mlp_error,
+        "mlp_max_abs_error_all_slots": mlp_error if np.isfinite(mlp_error) else None,
     }
+    if encrypted:
+        result.update(rms_pass=rms_pass, padding_pass=padding_pass, mlp_pass=mlp_pass,
+                      numeric_pass=rms_pass and padding_pass and mlp_pass)
+    return result
 
 
 def _check_mixed_energy(energies, bounds, oracle):

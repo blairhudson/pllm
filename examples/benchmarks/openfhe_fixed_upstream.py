@@ -1,9 +1,8 @@
-"""CPU discriminator for the fixed Q54 upstream candidate.
+"""CPU discriminator and standalone generated Q54 continuation benchmark.
 
 The packed programs and dense tables use the existing wire serializers.
-The manifest is experiment-local: the native continuation owner still
-hard-binds Q53/43-bit, QKV43, score/value42/23 and terminal19. Its Q54
-profile inspector does not provide a Q54 continuation ingress/evaluator.
+The clear manifest is experiment-local. The separate sealed manifest can
+only run through the generated standalone probe roles.
 
 Replay treats serialized binary64 plaintexts and FP32-folded RoPE as
 exact slot values. It excludes CKKS encoding, RNS/scale alignment and
@@ -18,12 +17,17 @@ L2 check; an independent dense ideal residual supplies its reference.
 
 import argparse
 import json
+import os
 from collections import Counter
 from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
 from hashlib import blake2b, sha256
+from pathlib import Path
+import stat
 from struct import pack, unpack_from
+import sys
+from time import monotonic
 
 import numpy as np
 
@@ -34,6 +38,7 @@ from examples.benchmarks.openfhe_ckks_continuation import (
     ROTATION_CHAINS,
     ROTATION_KEYS,
     TRAINED_LIVE_SCRATCH_FLOOR,
+    _encode_report,
     key_spool_quote,
 )
 from examples.benchmarks.openfhe_fixed_tail import (
@@ -59,11 +64,16 @@ from examples.benchmarks.openfhe_fixed_tail_source import (
 )
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
 from examples.benchmarks.openfhe_post_mlp_42 import STRIDE, WIDTH, _pack
-from examples.benchmarks.openfhe_post_mlp_gain import _records
+from examples.benchmarks.openfhe_post_mlp_gain import MIXED_PHASES, _mixed_terminal_report, _records
 from examples.benchmarks.openfhe_post_rms_batch import _dot, _down, _up
 from examples.benchmarks.openfhe_post_rms_certificate import _outward_float, _sqrt_bounds
 from examples.benchmarks.openfhe_post_rms_single_distractor import _add, _mul, _sub
-from examples.benchmarks.openfhe_refresh_roles import BLOCK_SCORE_TOWERS, BLOCK_VALUE_TOWERS, refresh_memory_quote
+from examples.benchmarks.openfhe_refresh_roles import (
+    BLOCK_SCORE_TOWERS,
+    BLOCK_VALUE_TOWERS,
+    _run_generated_q54_roles,
+    refresh_memory_quote,
+)
 from examples.benchmarks.qwen_ckks_backend_residual import SLOTS, TWO_DECODE_SHAPES
 from examples.benchmarks.qwen_ckks_qkv import TILE_WIDTH, projection_table
 from examples.benchmarks.qwen_ckks_rms_norm import HIDDEN, INPUT_GAIN, normalization_plan, pack_rows
@@ -775,10 +785,108 @@ def generated_composition(*, tail_profile=None):
     return _composed_clear(staged, binding, skip, serialized, tail_profile=tail_profile)
 
 
-if __name__ == "__main__":
+def _generated_q54_reference(staged, binding):
+    phases = enclose_fixed_tail(staged, binding)
+    if tuple((phase.prefix, phase.rows) for phase in phases) != MIXED_PHASES:
+        raise ValueError("generated Q54 reference phase order differs")
+    gamma, weights = (np.asarray(value, dtype=np.float64) for value in staged[4:6])
+    return tuple(tail_control._oracle(_packed_rows(phase.residual, phase.rows), gamma, weights,
+                                      active_rows=phase.rows)[0] for phase in phases)
+
+
+def _generated_q54_report(slots, reference):
+    if slots.shape != (24_576,) or slots.dtype.str != "<f8" or not np.isfinite(slots).all():
+        raise ValueError("invalid generated Q54 result slots")
+    phases = [
+        {"prefix": prefix, "rows": rows,
+         **_mixed_terminal_report(actual, expected, rows, encrypted=True)}
+        for (prefix, rows), actual, expected in zip(
+            MIXED_PHASES, slots.reshape(3, 2, SLOTS), reference, strict=True,
+        )
+    ]
+    return {
+        "scope": "standalone encrypted generated Q54 4/1/1 continuation",
+        "provider_plan_sha256": _PROVIDER_PIN[1],
+        "client_fixture_sha256": _CLIENT_PIN[1],
+        "operand_sha256": _GENERATED_OPERAND,
+        "rms_target": tail_control.RELATIVE_TARGET,
+        "mlp_target": tail_control.CONTEXT_CKKS_ATOL,
+        "checked_terminal_slots": sum(phase["checked_terminal_slots"] for phase in phases),
+        "numeric_pass": all(phase["numeric_pass"] for phase in phases),
+        "phases": phases,
+    }
+
+
+def _read_generated_q54_fixture(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb", buffering=0) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size != _CLIENT_PIN[0]:
+            raise ValueError("generated Q54 client fixture size or type differs")
+        fixture = stream.read(_CLIENT_PIN[0] + 1)
+    return _require_generated_payload(fixture, _CLIENT_PIN, "client fixture")
+
+
+def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *, timeout):
+    """Produce one accepted report; caller supplies the separately staged pinned artifacts."""
+    if sys.platform != "darwin" or timeout <= 0:
+        raise ValueError("generated Q54 benchmark requires Darwin and a positive timeout")
+    started = monotonic()
+    fixture = _read_generated_q54_fixture(fixture_path)
+    staged, binding, skip = _generated_composition_operands()
+    # Price the existing checked candidate without splitting it into more
+    # buffers. Neither the candidate nor oracle-building operands enter the roles.
+    quote = _sealed_continuation_quote(_checked_generated_candidate(staged, binding, skip))
+    reference = _generated_q54_reference(staged, binding)
+    del staged, binding, skip
+    # Existing plan disk charge covers the supplied provider plan. Add the
+    # separately staged fixture even when it lives on a different device.
+    for key in ("disk_bytes", "conservative_disk_bytes"):
+        quote[key] += len(fixture)
+    if quote["conservative_disk_bytes"] > quote["minimum_scratch_disk_bytes"]:
+        raise ValueError("generated Q54 benchmark artifacts exceed the quoted disk floor")
+    deadline = started + timeout
+    role_start = monotonic()
+
+    def assess(slots):
+        report = _generated_q54_report(slots, reference)
+        return dict(report, preparation_seconds=role_start - started,
+                    elapsed_seconds=monotonic() - role_start, admission_estimate=quote)
+
+    # One phase at a time: error and padding arrays, plus a bounded allowance
+    # for finite masks, row norms, metrics and the small staged JSON report.
+    assessment_bytes = sum(phase.nbytes for phase in reference) + 3 * (2 * _SLOT_BYTES)
+    return _run_generated_q54_roles(
+        probe, fixture, plan_path, scratch_path, quote=quote, deadline=deadline,
+        assess=assess, stage_report=_encode_report, assessment_bytes=assessment_bytes,
+    )
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--continuation-pre64", action="store_true", help="opt into the bounded CPU-only tail wire")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--continuation-pre64", action="store_true", help="opt into the bounded CPU-only tail wire")
+    modes.add_argument("--generated-q54-probe", type=Path, help="run only the standalone generated 4/1/1 roles")
+    parser.add_argument("--provider-plan", type=Path)
+    parser.add_argument("--client-fixture", type=Path)
+    parser.add_argument("--scratch", type=Path)
+    parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
+    paths = (args.provider_plan, args.client_fixture, args.scratch)
+    if args.generated_q54_probe is not None:
+        if any(path is None for path in paths):
+            parser.error("--generated-q54-probe requires --provider-plan, --client-fixture and --scratch")
+        report = run_generated_q54_benchmark(
+            args.generated_q54_probe.resolve(), *paths, timeout=2700 if args.timeout is None else args.timeout,
+        )
+        sys.stdout.write(report)
+        return
+    if any(path is not None for path in paths) or args.timeout is not None:
+        parser.error("role paths and timeout require --generated-q54-probe")
     print(json.dumps(generated_composition(
         tail_profile=TailProfile.CONTINUATION_PRE64 if args.continuation_pre64 else None,
     ), indent=2))
+
+
+if __name__ == "__main__":
+    main()

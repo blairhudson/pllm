@@ -152,7 +152,7 @@ PINS
 if test "$fixture" = q54-parser; then
   (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
 6b83e7556f9902feedd1ce00d00ff966a645c6ee920bc5cb6092fb626064e023  provider_probe.cpp
-f72633c8ce2246ab4001dd0d1955b3a1ceee7e12bafd96ac75ed5eb51d2dd810  q54_parser_test.cpp
+f01393cd3286722eb3852f401e67edf9bf33c52ddd14a2cccb97247fa4e9d4ab  q54_parser_test.cpp
 PINS
   )
 fi
@@ -824,3 +824,62 @@ The reply selector adds descriptor mode/type and pair-alias refusals,
 borrowed descriptor retention, EPIPE flush refusal, and exact LE output
 from staged synthetic slots. These tests require no keys and do not execute
 either encrypted role.
+
+### Generated 4/1/1 benchmark driver (source and CPU mocks only)
+
+`examples.benchmarks.openfhe_fixed_upstream` has an explicit
+`--generated-q54-probe` mode. It requires the ordinary standalone probe
+artifact, the two separately pinned files from the generated input packet,
+and an existing private scratch directory. The parent pins the immutable
+client fixture and hashes the evaluator's plan descriptor before inheritance.
+There is no checkpoint argument. After both roles reach exact zero exit and
+strict EOF, the supervisor still owns the result and staged JSON until its
+terminal handoff. Isolation refusal, role/transcript failure and terminal veto
+emit no report. A finite numerical miss emits a completed measurement with
+`numeric_pass: false`, as in the composed-gain benchmark.
+
+The independent dense reference uses the same bound seed-643 operands and
+the existing exact-softmax CPU residual enclosure centres, followed by dense
+RMS and SiLU/MLP. It never reads decoded slots or packed weights to construct
+the reference. Compare exactly 24,576 finite little-endian doubles in phase
+order `(prefix, active rows) = (4,4), (5,1), (6,1)`, RMS then MLP for each
+phase. Check every active RMS row against the existing `1e-7` relative L2
+target, inactive lanes against zero with the existing `1e-7` allowance,
+and MLP against `5e-5` absolute error over all slots. Clear replay still
+requires exactly zero padding. The no-key reply selector now also reuses a
+complete old reply against a different session binding and requires commit
+refusal before close acceptance, decode, or any staged slot publication.
+
+CPU preparation prices the checked clear candidate without making a
+sanitized plan copy. The three serialized QKV tables total about 96 MiB;
+the largest individual projection matrix, diagonal array, or serialized
+table is about 64 MiB. Serial projection construction and joining the
+103 MiB clear wire fit within the existing four-plan-copy allowance.
+The candidate and its tables expire before the dense reference is built;
+operand snapshots, float64 weights and residual boxes expire before launch.
+Only the 196,608 B reference and at most 196,608 B of comparison/report
+workspace are added to the existing 622,593 B slot budget, for a
+conservative 1,015,809 B within 1 MiB. There is no new full result copy in
+the benchmark path. IPC stays at 2,170,880 B within 3 MiB; modeled aggregate
+peak stays 7,893,621,700 B. Charge the staged client fixture once on disk
+in addition to the existing plan charge: conservative disk becomes
+3,159,235,626 B within the unchanged 3 GiB free-space floor on the scratch
+device. These are estimates, not observed allocator residency or RSS.
+
+For a future build grant, use the frozen `fixture=q54-parser` build-only
+packet and the CMake / locked Cargo build-only packet above; review their
+artifacts separately. Under a separate no-key grant run
+`check_q54_generated_parser` with both pinned inputs and
+`check_generated_q54_reply_retirement` with no inputs, using the existing
+isolated selector packet and exact PASS/LF/EOF checks. Run the exact Rust
+role-shape test from its reviewed `--no-run` artifact. None exercises
+encrypted parity. A later, separate encrypted grant would use the following
+entry with frozen artifacts, the same offline/single-thread environment, and
+fresh private scratch; this is a local benchmark:
+
+```sh
+"$PYTHON_BIN" -Bs -m examples.benchmarks.openfhe_fixed_upstream \
+  --generated-q54-probe "$REVIEWED_PROBE" \
+  --provider-plan "$run/inputs/provider.plan" \
+  --client-fixture "$run/inputs/client.fixture" --scratch "$PRIVATE_SCRATCH"
+```

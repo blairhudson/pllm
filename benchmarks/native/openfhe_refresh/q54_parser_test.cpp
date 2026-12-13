@@ -378,14 +378,18 @@ void check_generated_q54_endpoint_boundaries(const CryptoContext<DCRTPoly>& cont
     }
     writer.write_commit(wire);
     const auto committed = std::move(wire).str();
-    for (const auto fault : {"", "trailing", "close", "nonfinite", "short slots"}) {
+    for (const auto fault : {"", "replay", "trailing", "close", "nonfinite", "short slots"}) {
         const std::string failure(fault);
         std::istringstream reply(failure == "trailing" ? committed + 'x' : committed);
         unsigned decoded = 0;
         bool closed = false;
         StagedQ54Result result;
         const auto stage = [&] {
-            result = stage_generated_q54_reply(reply, transcript, inputs, [&] {
+            const auto expected = failure == "replay"
+                ? ReplyTranscript("fresh no-key endpoint session", std::string(32, 'a'),
+                                  {ciphertext_basis(context, 2), ciphertext_basis(context, 1)})
+                : transcript;
+            result = stage_generated_q54_reply(reply, expected, inputs, [&] {
                 require(reply.eof() && !reply.bad(), "Q54 endpoint closed before verified EOF");
                 require(failure != "close", "injected Q54 reply close fault");
                 closed = true;
@@ -405,7 +409,8 @@ void check_generated_q54_endpoint_boundaries(const CryptoContext<DCRTPoly>& cont
             require(result.size() == 24576 && result.front() == 0 && result.back() == 5,
                     "wrong Q54 staged endpoint output");
         } else {
-            const auto diagnostic = failure == "trailing" ? "evaluation key record did not end at the expected length"
+            const auto diagnostic = failure == "replay" ? "private reply commit mismatch"
+                : failure == "trailing" ? "evaluation key record did not end at the expected length"
                 : failure == "close" ? "injected Q54 reply close fault"
                 : failure == "nonfinite" ? "nonfinite generated Q54 reply slot" : "wrong generated Q54 reply slot count";
             expect_refusal(context, diagnostic, stage);

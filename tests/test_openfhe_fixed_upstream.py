@@ -1,7 +1,9 @@
 import ast
+import json
 import os
 import re
 import select
+import sys
 from collections import Counter
 from dataclasses import replace
 from decimal import Decimal, localcontext
@@ -721,6 +723,124 @@ def test_q54_epoch_wire_golden(sealed):
     legacy_hex = blake2b(b"pllm-openfhe-composed-gain-epoch-v1:" + legacy, digest_size=32).hexdigest()
     legacy_ack = parser.split('const std::string legacy_ack = ', 1)[1].split(";", 1)[0]
     assert ast.literal_eval(legacy_ack) == chr(122) + legacy_hex
+
+
+@pytest.fixture(scope="module")
+def q54_reference():
+    staged, binding, _ = upstream._generated_composition_operands()
+    return upstream._generated_q54_reference(staged, binding)
+
+
+@pytest.mark.parametrize("fault", ["none", "phase", "rms", "mlp", "padding", "short", "nan", "endian", "extreme"])
+def test_generated_q54_benchmark_numeric_verdict(q54_reference, fault):
+    actual = np.asarray(q54_reference, dtype="<f8").copy().reshape(3, 2, upstream.WIDTH, upstream.STRIDE)
+    if fault == "phase":
+        actual[[1, 2]] = actual[[2, 1]]
+    elif fault == "rms":
+        actual[0, 0] *= 1 + 2 * tail_control.RELATIVE_TARGET
+    elif fault == "mlp":
+        actual[1, 1, 0, 0] += 2 * tail_control.CONTEXT_CKKS_ATOL
+    elif fault == "padding":
+        actual[2, 0, 0, 1] = 2 * tail_control.RELATIVE_TARGET
+    elif fault == "nan":
+        actual[2, 1, -1, -1] = np.nan
+    elif fault == "extreme":
+        actual[0, 0, 0, 0] = np.finfo(float).max
+    elif fault == "none":
+        actual[2, 0, 0, 1] = tail_control.RELATIVE_TARGET / 2
+    slots = actual.ravel()
+    if fault == "endian":
+        slots = slots.astype(">f8")
+    if fault == "short":
+        slots = slots[:-1]
+    if fault in {"short", "nan", "endian"}:
+        with pytest.raises(ValueError, match="invalid generated Q54 result"):
+            upstream._generated_q54_report(slots, q54_reference)
+        return
+    report = upstream._generated_q54_report(slots, q54_reference)
+    assert report["checked_terminal_slots"] == 24_576
+    assert [(p["prefix"], p["rows"]) for p in report["phases"]] == [(4, 4), (5, 1), (6, 1)]
+    assert report["numeric_pass"] == (fault == "none")
+    if fault in {"rms", "mlp", "padding"}:
+        phase = ("rms", "mlp", "padding").index(fault)
+        assert not report["phases"][phase][f"{fault}_pass"]
+    json.dumps(report, allow_nan=False)
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "numeric", "platform", "isolation", "fixture", "plan", "replay", "role", "terminal", "disk", "rss",
+])
+def test_generated_q54_cli_stages_report_or_publishes_nothing(
+        monkeypatch, tmp_path, capsys, sealed, q54_reference, fault):
+    from examples.benchmarks import openfhe_ckks_continuation as ckks
+
+    candidate, _, fixture = sealed
+    quote = upstream._sealed_continuation_quote(candidate)
+    fixture_path = tmp_path / "client.fixture"
+    fixture_path.write_bytes(fixture if fault != "fixture" else fixture[:-1] + bytes([fixture[-1] ^ 1]))
+    argv = ["q54", "--generated-q54-probe", str(tmp_path / "probe"), "--provider-plan", "provider.plan",
+            "--client-fixture", str(fixture_path), "--scratch", "scratch"]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(upstream, "sys", SimpleNamespace(
+        platform="linux" if fault == "platform" else "darwin",
+        stdout=sys.stdout,
+    ))
+    monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
+    if fault != "none":
+        monkeypatch.setattr(upstream, "_checked_generated_candidate", lambda *args: object())
+        monkeypatch.setattr(upstream, "_sealed_continuation_quote", lambda candidate: dict(
+            quote, minimum_scratch_disk_bytes=quote["conservative_disk_bytes"] if fault == "disk"
+            else quote["minimum_scratch_disk_bytes"],
+            common_bytes=dict(quote["common_bytes"], client_slot_workspace=1_015_808)
+            if fault == "rss" else quote["common_bytes"],
+        ))
+        monkeypatch.setattr(upstream, "_generated_q54_reference", lambda *args: q54_reference)
+    events = []
+
+    def measure(probe, data, plan, scratch, pin, floor, resources, deadline):
+        events.append("roles")
+        assert probe == tmp_path / "probe" and data == fixture
+        assert (plan, scratch, pin, floor, deadline) == (
+            Path("provider.plan"), Path("scratch"), upstream._PROVIDER_PIN, quote["minimum_scratch_disk_bytes"], 60,
+        )
+        if fault in {"plan", "replay", "role"}:
+            raise ValueError(f"{fault} refused")
+        actual = np.asarray(q54_reference, dtype="<f8")
+        if fault == "numeric":
+            actual[2, 1, 0] += 2 * tail_control.CONTEXT_CKKS_ATOL
+        return bytearray(actual.tobytes() + b"\0")
+
+    def supervise(measure, memory, *, deadline, stage_report):
+        assert memory == quote["memory"] and deadline > 0
+        if fault == "isolation":
+            raise ValueError("isolation refused")
+        scope = SimpleNamespace(child_work_deadline=lambda _: 60, check=lambda *, deadline: None)
+        report = stage_report(measure(scope))
+        events.append("staged")
+        assert capsys.readouterr().out == ""
+        if fault == "terminal":
+            raise ValueError("terminal veto")
+        return report
+
+    monkeypatch.setattr(roles, "_measure_generated_q54_roles", measure)
+    monkeypatch.setattr(ckks, "supervise_ckks_control", supervise)
+    if fault in {"none", "numeric"}:
+        upstream.main()
+        report = json.loads(capsys.readouterr().out)
+        assert report["numeric_pass"] == (fault == "none")
+        assert report["checked_terminal_slots"] == 24_576
+        estimate = report["admission_estimate"]
+        assert estimate["memory"]["estimated_peak_bytes"] == 7_893_621_700
+        assert estimate["conservative_disk_bytes"] == 3_159_235_626
+        assert events == ["roles", "staged"]
+    else:
+        diagnostic = {"platform": "requires Darwin", "fixture": "fixture pin", "disk": "disk floor",
+                      "rss": "buffers exceed", "terminal": "terminal veto"}.get(fault, f"{fault} refused")
+        with pytest.raises(ValueError, match=diagnostic):
+            upstream.main()
+        assert capsys.readouterr().out == ""
+        assert events == (["roles", "staged"] if fault == "terminal" else
+                          ["roles"] if fault in {"plan", "replay", "role"} else [])
 
 
 def test_sealed_generated_wire_and_independent_client_pairing(sealed):

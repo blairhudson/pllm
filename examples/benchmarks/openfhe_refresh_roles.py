@@ -396,8 +396,9 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_path, plan_p
                            (evaluator, client), resources, deadline)
 
 
-def _run_generated_q54_roles(probe, fixture, plan_path, scratch_path, *, quote, deadline):
-    """Dormant lifecycle; return read-only slots only after supervisor handoff."""
+def _run_generated_q54_roles(probe, fixture, plan_path, scratch_path, *, quote, deadline,
+                             assess=None, stage_report=None, assessment_bytes=0):
+    """Keep slots or the assessed benchmark report private through supervisor handoff."""
     import numpy as np
 
     from examples.benchmarks.openfhe_ckks_continuation import supervise_ckks_control
@@ -417,7 +418,7 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_path, *, quote, 
     common = quote["common_bytes"]
     transport = 4 * (512 << 10) + _Q54_IO_CHUNK + (8 << 10)
     slots = 3 * _Q54_RESULT_BYTES + 1 + (32 << 10)
-    if transport > common["pipe_buffers"] or slots > common["client_slot_workspace"]:
+    if transport > common["pipe_buffers"] or slots + assessment_bytes > common["client_slot_workspace"]:
         raise ValueError("generated Q54 role buffers exceed the quoted allowances")
 
     def measure(resources):
@@ -426,8 +427,15 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_path, *, quote, 
             probe, fixture, plan_path, scratch_path, _PROVIDER_PIN, quote["minimum_scratch_disk_bytes"],
             resources, work_deadline,
         )
-        return {"private_slots": staged}
+        if assess is None:
+            return {"private_slots": staged}
+        resources.check(deadline=work_deadline)
+        report = assess(np.frombuffer(memoryview(staged).toreadonly()[:_Q54_RESULT_BYTES], dtype="<f8"))
+        resources.check(deadline=work_deadline)
+        return report
 
+    if assess is not None:
+        return supervise_ckks_control(measure, quote["memory"], deadline=deadline, stage_report=stage_report)
     staged = supervise_ckks_control(measure, quote["memory"], deadline=deadline,
                                     stage_report=lambda report: report["private_slots"])
     return np.frombuffer(bytes(memoryview(staged)[:_Q54_RESULT_BYTES]), dtype="<f8")
