@@ -24,7 +24,7 @@ from pllm.runtime.rms_norm_source_reference import (
     NormProjectionPin, NormSourceError, NormSourcePin, ProjectionInputBounds,
     admit_rms_norm_source,
 )
-from pllm.runtime.safetensors_store import SafeTensorStore
+from pllm.runtime.safetensors_store import SafeTensorStore, TensorStoreError
 from pllm.sources import _tiny_model_config
 
 
@@ -328,8 +328,8 @@ def test_candidate_pin_derivation_matches_independent_fixture_bytes(tmp_path):
             _bf16_code(word)
 
 
-@pytest.mark.parametrize("fault", [None, "phase", "producer", "cross_role"])
-def test_generated_projection_source_checks_authenticated_o_and_down_rows(tmp_path, monkeypatch, fault):
+@pytest.fixture
+def generated_projection(tmp_path, monkeypatch):
     # Same-shaped matrices make a cross-role swap distinguishable only by binding/content.
     config, source, handoff, pin = _projection_fixture(tmp_path, same_shape=True)
     shape = (896, 896)
@@ -346,9 +346,6 @@ def test_generated_projection_source_checks_authenticated_o_and_down_rows(tmp_pa
         SHARD, 3213384, bytes.fromhex("9c8393f3312185ba519f6ebd40c2ed194a07cd2b585f31f34787126870ddc50d"),
         inventory, (o, down),
     )
-    if fault == "cross_role":
-        binding = replace(binding, spans=(replace(o, name=down.name), replace(down, name=o.name)))
-
     # Generated semantic input for admission; no native lowering in this test.
     def phase_plan(batch_tokens):
         output = [1, batch_tokens, WIDTH]
@@ -374,10 +371,42 @@ def test_generated_projection_source_checks_authenticated_o_and_down_rows(tmp_pa
             return {"prefill": phase_plan(2), "decode": phase_plan(1)}
 
     monkeypatch.setattr(rms_norm_source_reference, "lower_model", lambda *_a, **_kw: GeneratedPlan())
+    options = dict(digest=binding.shard_sha256, size=binding.shard_size, tensor_count=3,
+                   header_limit=320, shapes={name: dims for name, dims, _ in inventory},
+                   generated_row_binding=binding)
+    return config, source, handoff, pin, options
+
+
+@pytest.mark.parametrize("fault", [None, "phase", "producer", "cross_role", "foreign_reference"])
+def test_generated_projection_source_checks_authenticated_o_and_down_rows(
+    tmp_path, monkeypatch, generated_projection, fault,
+):
+    config, source, handoff, pin, options = generated_projection
+    binding = options["generated_row_binding"]
+    o, down = binding.spans
+    if fault == "cross_role":
+        binding = replace(binding, spans=(replace(o, name=down.name), replace(down, name=o.name)))
+        options["generated_row_binding"] = binding
     if fault in ("phase", "producer"):
         override = {"phase": "prefill"} if fault == "phase" else {"o": down.operation}
         phases = (pin.phases[0], replace(pin.phases[1], **override))
         pin = _sign_projection(handoff, replace(pin, phases=phases))
+    if fault == "foreign_reference":
+        with _open_projection_source(tmp_path, **options) as store:
+            foreign = store.admit_generated_projection(
+                config, source, handoff=handoff, projections=pin,
+            )
+        # Change a coefficient outside the selected rows, preserving shape and the
+        # four probed words. Re-pin only the shard, leaving the full matrix pins intact.
+        shard = tmp_path / SHARD
+        raw = bytearray(shard.read_bytes())
+        header_size = options["header_limit"]
+        header = json.loads(raw[8:8 + header_size])
+        offset = 8 + header_size + header[o.name]["data_offsets"][0] + 2 * 896
+        struct.pack_into("<H", raw, offset, 0x3A00)
+        shard.write_bytes(raw)
+        digest = hashlib.sha256(raw).digest()
+        options.update(digest=digest, generated_row_binding=replace(binding, shard_sha256=digest))
 
     opens, retired, published = [], [], []
     open_fd, close, consume = os.open, _AuthenticatedSourceFile.close, _Bf16RowRequest.consume
@@ -400,31 +429,75 @@ def test_generated_projection_source_checks_authenticated_o_and_down_rows(tmp_pa
     monkeypatch.setattr(os, "open", track_open)
     monkeypatch.setattr(_AuthenticatedSourceFile, "close", track_close)
     monkeypatch.setattr(_Bf16RowRequest, "consume", track_bundle)
-    with _open_projection_source(
-        tmp_path, digest=binding.shard_sha256, size=binding.shard_size, tensor_count=3,
-        header_limit=320, shapes={name: dims for name, dims, _ in inventory},
-        generated_row_binding=binding,
-    ) as store:
+    with _open_projection_source(tmp_path, **options) as store:
+        def admit():
+            return store.admit_generated_projection(
+                config, source, handoff=handoff, projections=pin,
+            )
+
         if fault in ("phase", "producer"):
             with pytest.raises(NormSourceError, match="projection producer differs from its decode pin"):
-                admit_rms_norm_source(config, store, source, handoff=handoff, projections=pin)
+                admit()
             assert not opens and not retired and not published
-            return
-        reference = admit_rms_norm_source(config, store, source, handoff=handoff, projections=pin)
-        assert reference.projections.o_rows[0] == (-1, 2)
-        assert reference.projections.down_rows[1] == (-1, 3)
-        for matrix, tiled in ((pin.o, False), (pin.down, True)):
-            assert _matrix_pin(store, matrix.weight, shape, tiled=tiled) == matrix
-        if fault == "cross_role":
+        elif fault == "cross_role":
             with pytest.raises(ValueError, match="binding differs"):
-                store.check_generated_rows(reference)
+                admit()
+            assert len(opens) == 1 and retired == [True] and not published
+        elif fault == "foreign_reference":
+            assert not hasattr(store, "check_generated_rows")
+            with pytest.raises(TypeError):
+                store.admit_generated_projection(foreign)
+            assert not opens and not published
+            with pytest.raises(NormSourceError, match="projection.*bytes differ"):
+                admit()
             assert len(opens) == 1 and retired == [True] and not published
         else:
-            store.check_generated_rows(reference)
+            reference = admit()
+            assert reference.projections.o_rows[0] == (-1, 2)
+            assert reference.projections.down_rows[1] == (-1, 3)
             assert len(opens) == 2 and len(published) == 1
             row_o, row_down = published[0]
             assert row_o[:2] == b"\x00\x3a" and row_o[512:514] == b"\x80\xb9"
             assert row_down[:2] == b"\x00\xb9" and row_down[512:514] == b"\x40\x3a"
+        with pytest.raises(TensorStoreError, match="store is closed"):
+            store.read_float_vector_bytes(WEIGHT, width=WIDTH, dtype="BF16")
+
+
+@pytest.mark.parametrize("state", ["unused", "opened", "body_error", "header_error"])
+def test_generated_projection_store_cannot_open_or_read_after_retirement(
+    tmp_path, monkeypatch, generated_projection, state,
+):
+    _, _, _, _, options = generated_projection
+    if state == "header_error":
+        options["tensor_count"] += 1
+
+    def read(store):
+        return store.read_float_vector_bytes(WEIGHT, width=WIDTH, dtype="BF16")
+
+    if state == "body_error":
+        with pytest.raises(RuntimeError, match="fixture body failure"):
+            with _open_projection_source(tmp_path, **options) as escaped:
+                assert len(read(escaped)) == 2 * WIDTH
+                raise RuntimeError("fixture body failure")
+    else:
+        with _open_projection_source(tmp_path, **options) as escaped:
+            if state == "opened":
+                assert len(read(escaped)) == 2 * WIDTH
+            elif state == "header_error":
+                with pytest.raises(ValueError, match="tensor cardinality differs"):
+                    read(escaped)
+                with pytest.raises(TensorStoreError, match="store is closed"):
+                    read(escaped)
+
+    def unexpected_io(*_args, **_kwargs):
+        pytest.fail("retired store attempted source I/O")
+
+    monkeypatch.setattr(os, "open", unexpected_io)
+    monkeypatch.setattr(_AuthenticatedSourceFile, "read_verified", unexpected_io)
+    with pytest.raises(TensorStoreError, match="store is closed"):
+        read(escaped)
+    with pytest.raises(TensorStoreError, match="store is closed"):
+        escaped.read_float_matrix_row_bytes(WEIGHT, shape=(WIDTH,), dtype="BF16", row=0)
 
 
 def test_projection_certificate_refuses_intermediate_overrun_even_when_sum_fits(tmp_path):
