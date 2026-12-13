@@ -9,6 +9,15 @@
 #include "odd_root_bound.h"
 #include "scheme/ckksrns/ckksrns-leveledshe.h"
 
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+#include "q54_parser_allocations.h"
+#ifdef WITH_OPENMP
+#error "Q54 parser allocation fixture requires the serial OpenFHE profile"
+#endif
+#include <cstdio>
+#include <iterator>
+#endif
+
 #include <cstdint>
 #include <fcntl.h>
 #include <memory>
@@ -1597,46 +1606,161 @@ void check_q54_ssa15_digits_retired(const std::weak_ptr<Q54RotationDigits>& digi
 }
 
 void check_q54_ssa15_digit_owner(const std::shared_ptr<Q54RotationDigits>& digits,
-                                const std::weak_ptr<Q54RotationDigits>& previous) {
+                                 const std::weak_ptr<Q54RotationDigits>& previous) {
     require(digits && digits.use_count() == 1, "wrong Q54 SSA15 digit owner");
     require(digits.owner_before(previous) || previous.owner_before(digits), "Q54 SSA15 reused a previous digit owner");
 }
+
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+namespace alloc = q54_allocations;
+using LimbIds = std::array<uint64_t, q54_ssa15_q + q54_ssa15_p>;
+
+LimbIds q54_limb_ids(const DCRTPoly& poly, bool measured = true, uint64_t after = 0) {
+    static_assert(composed_ring * sizeof(NativeInteger) == alloc::mib);
+    LimbIds ids{};
+    require(poly.GetNumOfElements() <= ids.size(), "Q54 allocation limb witness overflow");
+    for (uint32_t i = 0; i < poly.GetNumOfElements(); ++i) {
+        const auto& limb = poly.GetElementAtIndex(i);
+        require(limb.GetLength() == composed_ring, "Q54 allocation witness limb length");
+        ids[i] = alloc::limb_id(std::addressof(limb.GetValues()[0]), measured);
+        require(ids[i] > after, "Q54 allocation generation out of order");
+    }
+    return ids;
+}
+
+std::array<LimbIds, 2> q54_endpoint_ids(ConstCiphertext<DCRTPoly>& value, bool measured = true, uint64_t after = 0) {
+    require(value->GetElements().size() == 2, "Q54 allocation witness endpoint shape");
+    return {q54_limb_ids(value->GetElements()[0], measured, after),
+            q54_limb_ids(value->GetElements()[1], measured, after)};
+}
+
+template <typename... Parts>
+void check_q54_live_limbs(const Parts&... parts) {
+    // Exact cover of the active arm's coefficient allocations. Zeros are
+    // unused witness slots; duplicate nonzero generations cannot cover a limb.
+    std::array<uint64_t, 6 * (q54_ssa15_q + q54_ssa15_p)> ids{};
+    std::size_t size = 0;
+    const auto append = [&](const LimbIds& part) {
+        for (const auto id : part) {
+            if (id) {
+                require(size < ids.size(), "Q54 allocation live witness overflow");
+                ids[size++] = id;
+            }
+        }
+    };
+    (append(parts), ...);
+    std::sort(ids.begin(), ids.begin() + size);
+    require(alloc::covers_live_limbs(ids.data(), size),
+            "Q54 allocation live limb witness has missing, aliased or unexpected backing");
+}
+#endif
 
 // One physical HYBRID rotation. Match b59e1f29 base-leveledshe.cpp's
 // EvalAutomorphismCore, except for retiring the digits and deferring the map.
 Ciphertext<DCRTPoly> split_q54_rotation(const CryptoContext<DCRTPoly>& context,
                                        ConstCiphertext<DCRTPoly>& source, const EvalKey<DCRTPoly>& key,
                                        const CryptoParametersCKKSRNS& params, uint32_t index,
-                                       std::weak_ptr<Q54RotationDigits>& previous_digits) {
+                                       std::weak_ptr<Q54RotationDigits>& previous_digits,
+                                       [[maybe_unused]] bool carries) {
     check_q54_ssa15_digits_retired(previous_digits);
     const auto& cv0 = source->GetElements()[0];
     const auto towers = cv0.GetNumOfElements();
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    const auto source_ids = q54_endpoint_ids(source, carries);
+    const auto carry = carries ? source_ids : std::array<LimbIds, 2>{};
+    check_q54_live_limbs(carry[0], carry[1]);
+    const auto digit_start = alloc::event();
+#endif
     auto digits = context->EvalFastRotationPrecompute(source);
     check_q54_ssa15_digit_owner(digits, previous_digits);
     require(digits->size() == q54_ssa15_digits, "wrong Q54 SSA15 digit count");
     for (const auto& digit : *digits)
         check_q54_ssa15_basis(digit, params, towers, true);
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    const auto d0 = q54_limb_ids(digits->at(0), true, digit_start);
+    const auto d1 = q54_limb_ids(digits->at(1), true, digit_start);
+    check_q54_live_limbs(carry[0], carry[1], d0, d1);
+    alloc::phase(alloc::Phase::extended);
+    const auto extended_start = alloc::event();
+#endif
     auto ba = context->GetScheme()->EvalFastKeySwitchCoreExt(digits, key, cv0.GetParams());
     require(ba.size() == 2 && digits.use_count() == 1, "wrong Q54 SSA15 extended result or digit owner");
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    std::array<LimbIds, 2> accum{q54_limb_ids(ba[0], true, extended_start),
+                                q54_limb_ids(ba[1], true, extended_start)};
+    require(d0 == q54_limb_ids(digits->at(0)) && d1 == q54_limb_ids(digits->at(1)),
+            "Q54 allocation digits changed during extension");
+    check_q54_live_limbs(carry[0], carry[1], d0, d1, accum[0], accum[1]);
+    alloc::phase(alloc::Phase::reset);
+#endif
     previous_digits = digits;
     digits.reset();
     check_q54_ssa15_digits_retired(previous_digits);
 
     for (const auto& component : ba)
         check_q54_ssa15_basis(component, params, towers, true);
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    check_q54_live_limbs(carry[0], carry[1], accum[0], accum[1]);
+    alloc::phase(alloc::Phase::add);
+#endif
     for (uint32_t i = 0; i < towers; ++i)
         ba[0].GetAllElements()[i].MultAccEqNoCheck(cv0.GetAllElements()[i], params.GetPModq()[i]);
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    require(accum[0] == q54_limb_ids(ba[0]) && accum[1] == q54_limb_ids(ba[1]) &&
+                source_ids == q54_endpoint_ids(source, carries),
+            "Q54 allocation backing changed during in-place C0 addition");
+    check_q54_live_limbs(carry[0], carry[1], accum[0], accum[1]);
+    const auto map_start = alloc::event();
+#endif
     std::vector<uint32_t> map(composed_ring);
     PrecomputeAutoMap(composed_ring, index, &map);
-    for (auto& component : ba) {
-        component = component.AutomorphismTransform(index, map)
-                        .ApproxModDown(cv0.GetParams(), params.GetParamsP(), params.GetPInvModq(),
-                                       params.GetPInvModqPrecon(), params.GetPHatInvModp(), params.GetPHatInvModpPrecon(),
-                                       params.GetPHatModq(), params.GetModqBarrettMu(), params.GettInvModp(),
-                                       params.GettInvModpPrecon(), 0, params.GettModqPrecon());  // Noise scale is 1.
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    const auto map_id = alloc::allocation_id(map.data(), composed_ring * sizeof(uint32_t), true);
+    require(map_id > map_start, "Q54 allocation map was born before C0 addition");
+#endif
+    for (std::size_t c = 0; c < ba.size(); ++c) {
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+        alloc::phase(c == 0 ? alloc::Phase::transform0 : alloc::Phase::transform1);
+        const auto transform_start = alloc::event();
+        {
+#endif
+            auto transformed = ba[c].AutomorphismTransform(index, map);
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+            const auto transformed_ids = q54_limb_ids(transformed, true, transform_start);
+            check_q54_live_limbs(carry[0], carry[1], accum[0], accum[1], transformed_ids);
+            alloc::phase(c == 0 ? alloc::Phase::down0 : alloc::Phase::down1);
+            const auto down_start = alloc::event();
+#endif
+            auto down = transformed.ApproxModDown(
+                cv0.GetParams(), params.GetParamsP(), params.GetPInvModq(), params.GetPInvModqPrecon(),
+                params.GetPHatInvModp(), params.GetPHatInvModpPrecon(), params.GetPHatModq(), params.GetModqBarrettMu(),
+                params.GettInvModp(), params.GettInvModpPrecon(), 0, params.GettModqPrecon());  // Noise scale is 1.
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+            const auto down_ids = q54_limb_ids(down, true, down_start);
+            require(transformed_ids == q54_limb_ids(transformed) &&
+                        accum[0] == q54_limb_ids(ba[0]) && accum[1] == q54_limb_ids(ba[1]) &&
+                        source_ids == q54_endpoint_ids(source, carries),
+                    "Q54 allocation backing changed before mod-down assignment");
+            check_q54_live_limbs(carry[0], carry[1], accum[0], accum[1], transformed_ids, down_ids);
+            accum[c] = down_ids;
+#endif
+            ba[c] = std::move(down);
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+        }
+        require(accum[c] == q54_limb_ids(ba[c]), "Q54 allocation mod-down move replaced backing");
+        check_q54_live_limbs(carry[0], carry[1], accum[0], accum[1]);
+#endif
     }
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    alloc::phase(alloc::Phase::output);
+#endif
     auto result = source->CloneEmpty();
     result->SetElements(std::move(ba));
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    require(accum == q54_endpoint_ids(result) && source_ids == q54_endpoint_ids(source, carries) &&
+                map_id == alloc::allocation_id(map.data(), composed_ring * sizeof(uint32_t), true),
+            "Q54 allocation backing changed at output move");
+#endif
     return result;
 }
 
@@ -1670,6 +1794,85 @@ void check_q54_ssa15_words(const CryptoParametersCKKSRNS& params, uint32_t tower
     require(compared == std::size_t{2} * towers * composed_ring, "incomplete Q54 SSA15 output comparison");
 }
 
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+constexpr std::size_t q54_rotation_map_bytes = composed_ring * sizeof(uint32_t);
+
+constexpr std::size_t q54_rotation_floor(unsigned q, bool stock, unsigned step) {
+    const auto qp = q + q54_ssa15_p;
+    // b59e1f29 base-leveledshe.cpp:426 and dcrtpoly-impl.h:1040–1054:
+    // two extended accumulators, one transform, switched Q, and Q-1
+    // answers plus Minus and Times temporaries. Stock also retains two
+    // digits, and the second physical step retains the first Q pair.
+    const auto limbs = (stock ? 5 : 3) * qp + (2 + 2 * step) * q + 1;
+    return limbs * alloc::mib + q54_rotation_map_bytes + alloc::fixed_bytes;
+}
+
+static_assert(q54_rotation_floor(42, false, 0) == 287853276 && q54_rotation_floor(42, false, 1) == 375933660 &&
+              q54_rotation_floor(43, false, 0) == 293096156 && q54_rotation_floor(43, false, 1) == 383273692 &&
+              q54_rotation_floor(42, true, 1) == 505957084 && q54_rotation_floor(43, true, 1) == 515394268);
+
+constexpr auto q54_split_phase_births(unsigned q) {
+    constexpr auto p = q54_ssa15_p;
+    const auto qp = q + p;
+    // keyswitch-hybrid.cpp:342–364 copies Q into partitions and again into
+    // digits; complements move into the digits. Digit assembly: 2*QP+Q.
+    // Extension: 2*QP; transforms: 2*QP. Two mod-downs each copy P,
+    // build Q, and allocate two expression limbs for each answer limb.
+#if defined(HAVE_INT128) && (NATIVEINT == 64) && !defined(WITH_REDUCED_NOISE) && \
+    (defined(WITH_OPENMP) || (defined(__clang__) && !defined(WITH_NATIVEOPT)))
+    // ApproxSwitchCRTBasis:943–967 uses a small vector of uint128 sums,
+    // not a whole coefficient vector per source limb, on the pinned Clang
+    // serial installation (WITH_NATIVEOPT=OFF).
+    constexpr unsigned switch_limb_per_input = 0;
+#else
+    // ApproxSwitchCRTBasis:969–981 adds one temporary coefficient vector
+    // per input limb: Q across digit assembly and P in each mod-down.
+    constexpr unsigned switch_limb_per_input = 1;  // Total: 8*QP + 2*P + 6*Q.
+#endif
+    const auto down = p + 3 * q + switch_limb_per_input * p;
+    return std::array<std::size_t, static_cast<std::size_t>(alloc::Phase::count)>{
+        2 * qp + q + switch_limb_per_input * q, 2 * qp, 0, 0, qp, down, qp, down, 0, 0,
+    };
+}
+
+void check_q54_allocation_steps(unsigned q, const std::array<alloc::Step, 2>& split,
+                                const std::array<alloc::Step, 2>& stock,
+                                std::size_t split_peak, std::size_t stock_peak) {
+    const auto phase_births = q54_split_phase_births(q);
+    const auto limb_births = std::accumulate(phase_births.begin(), phase_births.end(), std::size_t{0});
+    for (unsigned i = 0; i < 2; ++i) {
+        require(split[i].phase_limb_births == phase_births && split[i].limb_births == limb_births &&
+                    stock[i].limb_births == limb_births,
+                "Q54 allocation coefficient birth count differs from pinned OpenFHE");
+        require(split[i].phase_peaks[static_cast<std::size_t>(alloc::Phase::down0)] >=
+                        q54_rotation_floor(q, false, i) &&
+                    stock[i].peak >= q54_rotation_floor(q, true, i),
+                "Q54 allocation phase peak misses the coefficient and reservation floor");
+        require(split[i].peak <= alloc::scratch_cap, "Q54 split rotation exceeds 416 MiB scratch");
+    }
+    require(split_peak <= alloc::scratch_cap && stock[1].peak > alloc::scratch_cap,
+            "Q54 allocation arm capacity verdict differs");
+    std::printf("Q54 SSA15 allocation q=%u observer_bytes=%zu arena_bytes=%zu evaluator_bytes=%zu fixed_bytes=%zu "
+                "split_peak=%zu stock_peak=%zu cap=%zu\n",
+                q, alloc::observer_bytes, alloc::arena_bytes, alloc::evaluator_bytes, alloc::fixed_bytes,
+                split_peak, stock_peak, alloc::scratch_cap);
+    for (unsigned i = 0; i < 2; ++i) {
+        std::printf("Q54 SSA15 allocation q=%u step=%u split_births=%zu stock_births=%zu "
+                    "split_limb_births=%zu stock_limb_births=%zu split_floor=%zu stock_floor=%zu "
+                    "split_peak=%zu stock_peak=%zu split_phase_peaks=",
+                    q, i + 1, split[i].births, stock[i].births, split[i].limb_births, stock[i].limb_births,
+                    q54_rotation_floor(q, false, i), q54_rotation_floor(q, true, i), split[i].peak, stock[i].peak);
+        constexpr const char* names[] = {"digits", "extended", "reset", "add", "transform0",
+                                         "down0", "transform1", "down1", "output"};
+        static_assert(std::size(names) == static_cast<std::size_t>(alloc::Phase::stock));
+        for (std::size_t phase = 0; phase < std::size(names); ++phase) {
+            std::printf("%s%s:%zu", phase ? "," : "", names[phase], split[i].phase_peaks[phase]);
+        }
+        std::printf(" stock_over_cap=%u\n", static_cast<unsigned>(stock[i].peak > alloc::scratch_cap));
+    }
+}
+#endif
+
 void run_q54_ssa15_pair(const CryptoContext<DCRTPoly>& context, const CryptoParametersCKKSRNS& params,
                        const Q54PublicRotationKeys& keys, const std::string& tag, uint32_t towers,
                        uint32_t level, uint32_t degree, double scale) {
@@ -1700,16 +1903,42 @@ void run_q54_ssa15_pair(const CryptoContext<DCRTPoly>& context, const CryptoPara
     Ciphertext<DCRTPoly> first;
     const auto run = [&](const Ciphertext<DCRTPoly>& source, uint32_t substep) {
         check_q54_ssa15_source(source, original, first, substep);
-        return split_q54_rotation(context, source, key, params, q54_ssa15_index, digits);
+        return split_q54_rotation(context, source, key, params, q54_ssa15_index, digits, substep == 1);
     };
     expect_refusal(context, "wrong Q54 SSA15 live carry", [&] { run(original, 1); });
     expect_refusal(context, "wrong Q54 SSA15 physical step", [&] { run(original, 2); });
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    std::array<alloc::Step, 2> split_steps{}, stock_steps{};
+    alloc::begin(alloc::Arm::split);
+    const auto original_ids = q54_endpoint_ids(original, false);
+    const auto first_start = alloc::event();
+    alloc::start_step(alloc::Phase::digits);
+#endif
     first = run(original, 0);
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    split_steps[0] = alloc::end_step();
+    const auto first_ids = q54_endpoint_ids(first, true, first_start);
+    check_q54_live_limbs(first_ids[0], first_ids[1]);
+#endif
     check_state(first);
-    const auto first_addresses = q54_drop_addresses(first);
+    auto first_addresses = q54_drop_addresses(first);
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    const auto second_start = alloc::event();
+    alloc::start_step(alloc::Phase::digits);
+#endif
+    auto second = run(first, 1);
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    split_steps[1] = alloc::end_step();
+    const auto second_ids = q54_endpoint_ids(second, true, second_start);
+    require(first_ids == q54_endpoint_ids(first) && original_ids == q54_endpoint_ids(original, false),
+            "Q54 split second step did not preserve original and carry generations");
+    check_q54_live_limbs(first_ids[0], first_ids[1], second_ids[0], second_ids[1]);
+    const auto split_peak = alloc::seal(alloc::Arm::split);
+    digits.reset();  // Last expired weak reference may still own its control block.
+    require(split_peak <= alloc::scratch_cap, "Q54 split rotation exceeds 416 MiB scratch");
+#endif
     expect_refusal(context, "wrong Q54 SSA15 live carry", [&] { run(original, 0); });
     expect_refusal(context, "wrong Q54 SSA15 physical source", [&] { run(original, 1); });
-    const auto second = run(first, 1);
     check_state(original);
     check_state(first);
     check_state(second);
@@ -1727,10 +1956,40 @@ void run_q54_ssa15_pair(const CryptoContext<DCRTPoly>& context, const CryptoPara
 
     // Stock path starts only after both candidate calls. Stream the stock
     // chain through one owner; never keep a stock result in the candidate path.
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    alloc::begin(alloc::Arm::stock);
+    require(original_ids == q54_endpoint_ids(original, false) && first_ids == q54_endpoint_ids(first, false) &&
+                second_ids == q54_endpoint_ids(second, false),
+            "Q54 stock baseline is missing an existing endpoint");
+    const auto stock_first_start = alloc::event();
+    alloc::start_step(alloc::Phase::stock);
+#endif
     ReadOnlyCiphertext<DCRTPoly> reference = context->EvalAutomorphism(original, q54_ssa15_index, keys);
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    stock_steps[0] = alloc::end_step();
+    const auto stock_first_ids = q54_endpoint_ids(reference, true, stock_first_start);
+    check_q54_live_limbs(stock_first_ids[0], stock_first_ids[1]);
+#endif
     check_state(reference);
     check_q54_ssa15_words(params, towers, reference, first);
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    const auto stock_second_start = alloc::event();
+    alloc::start_step(alloc::Phase::stock);
+    auto next = context->EvalAutomorphism(reference, q54_ssa15_index, keys);
+    const auto stock_second_ids = q54_endpoint_ids(next, true, stock_second_start);
+    require(stock_first_ids == q54_endpoint_ids(reference), "Q54 stock lost its first rotation backing too early");
+    check_q54_live_limbs(stock_first_ids[0], stock_first_ids[1], stock_second_ids[0], stock_second_ids[1]);
+    reference = std::move(next);
+    stock_steps[1] = alloc::end_step();
+    require(stock_second_ids == q54_endpoint_ids(reference), "Q54 stock output move replaced backing");
+    check_q54_live_limbs(stock_second_ids[0], stock_second_ids[1]);
+    require(original_ids == q54_endpoint_ids(original, false) && first_ids == q54_endpoint_ids(first, false) &&
+                second_ids == q54_endpoint_ids(second, false),
+            "Q54 stock changed a baseline endpoint generation");
+    const auto stock_peak = alloc::seal(alloc::Arm::stock);
+#else
     reference = context->EvalAutomorphism(reference, q54_ssa15_index, keys);
+#endif
     check_state(reference);
     check_q54_ssa15_words(params, towers, reference, second);
     for (uint32_t c = 0; c < 2; ++c) {
@@ -1762,6 +2021,15 @@ void run_q54_ssa15_pair(const CryptoContext<DCRTPoly>& context, const CryptoPara
     expect_refusal(context, "wrong Q54 parity ciphertext metadata", compare);
     second->SetNoiseScaleDeg(degree);
     compare();
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    reference.reset();
+    alloc::require_retired(alloc::Arm::stock);
+    second.reset();
+    first.reset();
+    DropAddresses{}.swap(first_addresses);
+    alloc::require_retired(alloc::Arm::split);
+    check_q54_allocation_steps(towers, split_steps, stock_steps, split_peak, stock_peak);
+#endif
 }
 
 void check_q54_ssa15_rotation(const char* plan_path, const CryptoContext<DCRTPoly>& context) {
@@ -1791,6 +2059,14 @@ void check_q54_ssa15_rotation(const char* plan_path, const CryptoContext<DCRTPol
         expect_refusal(context, "wrong generated Q54 SSA15 rotation step", [&] { check_q54_ssa15_step(wrong); });
     }  // Release the parsed plan before creating any synthetic polynomials.
 
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    std::printf("Q54 SSA15 allocation binding attention_programs=3 ssa=15 left=14 rhs=1024 nominal_q=42 "
+                "physical_shift=512 physical_steps=2 index=%u exact_eof=1\n", q54_ssa15_index);
+    // The context and its initialized tables predate both arms. Track from
+    // here, before creating the local key and source, with no parsed plan live.
+    // Any free of older, unregistered backing during an arm is a refusal.
+    alloc::enable();
+#endif
     const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto& q = params->GetElementParams()->GetParams();
     require(params->GetKeySwitchTechnique() == HYBRID && OpenFHEParallelControls.GetNumThreads() == 1 &&
@@ -1835,6 +2111,9 @@ void check_q54_ssa15_rotation(const char* plan_path, const CryptoContext<DCRTPol
     run_q54_ssa15_pair(context, *params, keys, tag, 42, 12, 1, a42);  // Unchanged plan.
     run_q54_ssa15_pair(context, *params, keys, tag, 43, 11, 2, a43 * a43);  // Counterfactual delayed score.
     check_no_keys(context);
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    alloc::disable();
+#endif
 }
 
 void check_q54_odd_root_bound(const CryptoContext<DCRTPoly>& context) {
@@ -2352,11 +2631,20 @@ int main(int argc, char** argv) {
     const bool drop = argc == 3 && selector == "check_generated_q54_public_centered_drop";
     const bool ssa3_drop = argc == 3 && selector == "check_generated_q54_ssa3_public_drop";
     const bool ssa15_rotation = argc == 3 && selector == "check_generated_q54_ssa15_rotation";
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+    const bool ssa15_allocations = argc == 3 && selector == "check_generated_q54_ssa15_allocations";
+    if (!ssa15_allocations) {
+        std::cerr << "usage: q54-parser-allocations check_generated_q54_ssa15_allocations PROVIDER_PLAN\n";
+        return 2;
+    }
+#else
+    constexpr bool ssa15_allocations = false;
+#endif
     const bool odd_root = argc == 2 && selector == "check_generated_q54_odd_root_bound";
     const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
     const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
     const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
-    if (!parser && !delayed && !reordered && !drop && !ssa3_drop && !ssa15_rotation &&
+    if (!parser && !delayed && !reordered && !drop && !ssa3_drop && !ssa15_rotation && !ssa15_allocations &&
             !odd_root && !prefix && !tail && !reply) {
         std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_delayed_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
@@ -2406,7 +2694,7 @@ int main(int argc, char** argv) {
                 check_q54_public_centered_drop(argv[2], context);
             } else if (ssa3_drop) {
                 check_q54_ssa3_public_drop(argv[2], context);
-            } else if (ssa15_rotation) {
+            } else if (ssa15_rotation || ssa15_allocations) {
                 check_q54_ssa15_rotation(argv[2], context);
             } else if (odd_root) {
                 check_q54_odd_root_bound(context);

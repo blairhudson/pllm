@@ -1249,6 +1249,65 @@ def test_generated_q54_ssa15_rotation_is_parser_only():
     assert "keys, tag, 42, 12, 1, a42)" in fixture and "keys, tag, 43, 11, 2, a43 * a43)" in fixture
 
 
+@pytest.mark.parametrize(
+    "q, split, stock, clang_births, fallback_births",
+    [
+        (42, (287_853_276, 375_933_660), (417_876_700, 505_957_084), 706, 788),
+        (43, (293_096_156, 383_273_692), (425_216_732, 515_394_268), 719, 802),
+    ],
+)
+def test_generated_q54_ssa15_allocation_floor_bytes(q, split, stock, clang_births, fallback_births):
+    from examples.benchmarks import openfhe_q54_measurement as measure
+
+    reservation = sum(measure.RESERVATIONS.values()) + sum(measure.EVALUATOR_MINIMUM.values())
+    assert reservation == 3_164_892
+    stock_terms = measure._first_down_footprint(dict(measure._switch_footprint(q, rotate=True)))
+    stock_first = sum(stock_terms.values()) + reservation
+    split_first = stock_first - stock_terms["digits"]
+    carry = 2 * q * measure.LIMB_BYTES
+    assert (split_first, split_first + carry) == split
+    assert (stock_first, stock_first + carry) == stock
+    assert split[1] <= measure.SCRATCH_CAP < stock[1]
+
+    qp, p = q + upstream.P, upstream.P
+    digit_assembly = 2 * qp + q  # Both output digits and transient partition copies.
+    switch_and_transform = 4 * qp
+    down = 2 * (p + q + 2 * q)
+    assert digit_assembly + switch_and_transform + down == clang_births
+    assert clang_births + q + 2 * p == fallback_births == 8 * qp + 40 + 6 * q
+
+
+def test_generated_q54_ssa15_allocation_scope_and_coverage_contract():
+    native = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
+    parser = (native / "q54_parser_test.cpp").read_text()
+    observer = (native / "q54_parser_allocations.cpp").read_text()
+    header = (native / "q54_parser_allocations.h").read_text()
+    selector = "check_generated_q54_ssa15_allocations"
+    assert f'argc == 3 && selector == "{selector}"' in parser
+    assert f"{selector} PROVIDER_PLAN" in parser
+    assert selector not in (native / "provider_probe.cpp").read_text()
+    assert selector not in Path(upstream.__file__).read_text()
+    assert '#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS\n#include "q54_parser_allocations.h"' in parser
+    assert "sizeof(registry) <= arena_bytes" in observer
+    assert "observer_bytes = 2 * mib + 16 * 1024" in header
+    assert "evaluator_bytes = 139 * (4 + 16)" in header
+    assert "Q54_REPLACE_NEW_DELETE()" in observer and "Q54_REPLACE_NEW_DELETE([])" in observer
+    for token in ("malloc_size(base)", "::posix_memalign", "std::free", "std::align_val_t",
+                  "std::nothrow_t", "std::__type_descriptor_t", "pthread_is_threaded_np()",
+                  "unrecognized free during trial", "operator overload coverage differs"):
+        assert token in observer
+
+    pair = parser.split("void run_q54_ssa15_pair(", 1)[1].split("void check_q54_ssa15_rotation(", 1)[0]
+    for token in ("begin(alloc::Arm::split)", "run(original, 0)", "run(first, 1)", "seal(alloc::Arm::split)",
+                  "begin(alloc::Arm::stock)", "q54_endpoint_ids(first, false)", "EvalAutomorphism(original",
+                  "reference, first", "EvalAutomorphism(reference", "seal(alloc::Arm::stock)", "reference, second",
+                  "reference.reset()", "require_retired(alloc::Arm::stock)", "second.reset()", "first.reset()",
+                  "require_retired(alloc::Arm::split)", "check_q54_allocation_steps"):
+        _, pair = pair.split(token, 1)
+    plan = parser.split("void check_q54_ssa15_rotation(", 1)[1].split("void check_q54_odd_root_bound(", 1)[0]
+    assert plan.index("provider.eof() && !provider.bad()") < plan.index("Release the parsed plan") < plan.index("alloc::enable()")
+
+
 @pytest.fixture(scope="module")
 def q54_reference():
     staged, binding, _ = upstream._generated_composition_operands()
