@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iomanip>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -1053,14 +1054,22 @@ bool is_binary(PackedOp op) {
     return op == PackedOp::Add || op == PackedOp::Multiply;
 }
 
-void admit_packed_liveness(const PackedPlan& plan, const std::vector<uint32_t>& towers, std::size_t inputs,
-                           uint32_t retained_ciphertexts, const PackedBlock& block, UnaryMode unary,
-                           uint32_t unary_input, uint32_t held_towers, PackedReadLimits limits) {
+constexpr uint32_t continuation_attention_live_tower_cap = 430;
+
+uint32_t admit_packed_liveness(const PackedPlan& plan, const std::vector<uint32_t>& towers, std::size_t inputs,
+                               uint32_t retained_ciphertexts, const PackedBlock& block, UnaryMode unary,
+                               uint32_t unary_input, uint32_t held_towers, PackedReadLimits limits,
+                               std::initializer_list<uint16_t> held_inputs = {}) {
     auto uses = plan.uses;
     require(std::all_of(uses.begin(), uses.end() - 1, [](uint32_t use) { return use > 0; }),
             "unused packed value");
+    for (const auto input : held_inputs) {
+        require(input < inputs, "invalid retained packed input");
+        ++uses[input];
+    }
     uint32_t live = inputs + retained_ciphertexts;
     auto live_towers = std::accumulate(towers.begin(), towers.begin() + inputs, 0U);
+    auto peak_towers = live_towers;
     const auto retire = [&](uint32_t operand) {
         if (--uses[operand] == 0) {
             live_towers -= towers[operand];
@@ -1070,7 +1079,10 @@ void admit_packed_liveness(const PackedPlan& plan, const std::vector<uint32_t>& 
     for (const auto& step : plan.steps) {
         require(++live <= max_live_packed_values, "packed plan live ciphertext limit exceeded");
         live_towers += step.towers;
-        require(!block.evaluator_centered || live_towers <= (block.continuation ? 430 : PackedBlock::wide_live_towers),
+        peak_towers = std::max(peak_towers, live_towers);
+        require(!block.evaluator_centered ||
+                    live_towers <= (block.continuation ? continuation_attention_live_tower_cap
+                                                       : PackedBlock::wide_live_towers),
                  "packed plan live RNS tower limit exceeded");
         require(unary != UnaryMode::Dense || live_towers <= unary_dense_live_towers,
                  "unary dense plan live RNS tower limit exceeded");
@@ -1087,6 +1099,7 @@ void admit_packed_liveness(const PackedPlan& plan, const std::vector<uint32_t>& 
             retire(step.rhs);
         }
     }
+    return peak_towers;
 }
 
 PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& context,
@@ -2405,7 +2418,7 @@ void fourfold_generated_q54_rms(PackedPlan& plan) {
     }
 }
 
-void early_scale_generated_q54_value(PackedPlan& plan) {
+void check_generated_q54_value_suffix(const PackedPlan& plan) {
     using Op = PackedOp;
     using Site = std::tuple<Op, uint16_t, uint16_t, uint32_t>;
     constexpr std::array<Site, 13> original{{
@@ -2414,12 +2427,6 @@ void early_scale_generated_q54_value(PackedPlan& plan) {
         {Op::Rotate, 131, 16, 23}, {Op::Add, 131, 132, 23}, {Op::Add, 133, 133, 23},
         {Op::Add, 134, 134, 23}, {Op::Add, 135, 135, 23}, {Op::MultiplySlots, 136, 0, 22},
         {Op::Multiply, 137, 125, 21},
-    }};
-    constexpr std::array<Site, 10> replacement{{
-        {Op::Add, 126, 126, 23}, {Op::Add, 127, 127, 23}, {Op::Add, 128, 128, 23},
-        {Op::Rotate, 129, 4, 23}, {Op::Add, 129, 130, 23}, {Op::Rotate, 131, 4, 23},
-        {Op::Rotate, 132, 4, 23}, {Op::Add, 131, 133, 23}, {Op::Rotate, 134, 16, 23},
-        {Op::Add, 134, 135, 23},
     }};
     require(plan.steps.size() == 123 + original.size(), "wrong generated Q54 value length");
     for (std::size_t i = 0; i < original.size(); ++i) {
@@ -2435,6 +2442,18 @@ void early_scale_generated_q54_value(PackedPlan& plan) {
             require(step.coefficients.empty(), "unexpected generated Q54 value coefficients");
         }
     }
+}
+
+void early_scale_generated_q54_value(PackedPlan& plan) {
+    using Op = PackedOp;
+    using Site = std::tuple<Op, uint16_t, uint16_t, uint32_t>;
+    constexpr std::array<Site, 10> replacement{{
+        {Op::Add, 126, 126, 23}, {Op::Add, 127, 127, 23}, {Op::Add, 128, 128, 23},
+        {Op::Rotate, 129, 4, 23}, {Op::Add, 129, 130, 23}, {Op::Rotate, 131, 4, 23},
+        {Op::Rotate, 132, 4, 23}, {Op::Add, 131, 133, 23}, {Op::Rotate, 134, 16, 23},
+        {Op::Add, 134, 135, 23},
+    }};
+    check_generated_q54_value_suffix(plan);
     const auto rebuild = [&](std::vector<uint32_t>& towers) {
         towers = {q54_block.score_towers(), q54_block.score_towers(), q54_block.value_towers()};
         std::vector<uint32_t> uses(towers.size() + plan.steps.size());

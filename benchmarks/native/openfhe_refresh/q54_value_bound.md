@@ -835,3 +835,38 @@ as `0.003979824459` versus early generic `0.070407617613`; those figures
 are not observed encrypted errors. The CPU selector has no native
 dispatch. Selectors 6/7 and the parser route are unchanged. Encrypted
 accuracy, live key-switch bounds and resource fit remain unqualified.
+
+#### Standalone delayed-value parser admission
+
+The new standalone fixture admits a parser-only `0x08` binding under a
+separate epoch domain. It reuses the exact generated full plan and
+client fixture pins, the 4/1/1 shape, shared operand order and fourfold
+skip scaling. Each phase binds its operand pair digest, ordered basis,
+physical event/state trace, and unchanged logical and conditional
+resource limits. No encrypted role or private-reply output accepts
+this selector. Each binding must pass before confirmation; wrong
+mode/domain, phase, input, basis, scale/degree, event order, reduction
+count and held K/V controls refuse before key or result handling.
+
+The fixture checks the seven physical rotation records and three add
+records through raw SSA 133, then checks one real public zero-polynomial
+drop against the modeled Q23 basis, level, degree and pre-reset scale.
+The rotation records do not execute an encrypted automorphism or key
+switch. The shared liveness check charges raw SSA 133 at Q24 through its
+last use as a conservative approximation; source-only reconstruction
+still finds 402 towers normally and 445 with K/V held in each phase.
+
+For separately authorized native validation, link the existing
+standalone `q54-parser` from `q54_parser_test.cpp` and
+`eval_key_ingress.cpp` with `-DPLLM_OPENFHE_Q54_REPLY_TEST`, C++17 and
+the pinned unreduced-noise native64 OpenFHE 1.6.1 static libraries.
+Run the new exact selector on the existing full-arm pins:
+
+```sh
+/usr/bin/timeout -k 10 600 "$run/q54-parser" check_generated_q54_delayed_value_parser \
+  "$run/inputs/provider.plan" "$run/inputs/client.fixture"
+```
+
+Expected output is `PASS check_generated_q54_delayed_value_parser`
+followed by LF and EOF. Source-only checks and 340 focused Python tests
+passed; this fixture definition has not been compiled or run.

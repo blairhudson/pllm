@@ -75,6 +75,23 @@ void check_generated_plan(const GeneratedQ54Plan& plan, const CryptoContext<DCRT
     require(indices == expected, "wrong Q54 rotation admission");
 }
 
+constexpr char q54_ordered_basis_digest[] = "1a4047c15edeac4aeb101f53fe0267bad62481e80d63b3fddfbdea3694f93d54";
+
+void append_q54_le_word(std::string& bytes, uint64_t word) {
+    for (unsigned byte = 0; byte < 8; ++byte) {
+        bytes.push_back(static_cast<char>(word >> (8 * byte)));
+    }
+}
+
+std::string q54_basis_words(const std::vector<std::shared_ptr<ILNativeParams>>& limbs) {
+    std::string words;
+    for (const auto& limb : limbs) {
+        append_q54_le_word(words, limb->GetModulus().ConvertToInt());
+        append_q54_le_word(words, limb->GetRootOfUnity().ConvertToInt());
+    }
+    return words;
+}
+
 // Public parameter predicates for the conditional Q54 value/projection bounds.
 void check_q54_bound_parameters(const GeneratedQ54Plan& plan, const CryptoContext<DCRTPoly>& context) {
 #if defined(WITH_REDUCED_NOISE)
@@ -93,22 +110,12 @@ void check_q54_bound_parameters(const GeneratedQ54Plan& plan, const CryptoContex
     const auto p = params->GetParamsP();
     const auto& q = params->GetElementParams()->GetParams();
     require(q.size() == 54 && p && p->GetParams().size() == 20, "wrong Q54 bound basis shape");
-    const auto basis_words = [](const auto& limbs) {
-        std::string words;
-        for (const auto& limb : limbs) {
-            for (const auto word : {limb->GetModulus().ConvertToInt(), limb->GetRootOfUnity().ConvertToInt()}) {
-                for (unsigned byte = 0; byte < 8; ++byte) {
-                    words.push_back(static_cast<char>(word >> (8 * byte)));
-                }
-            }
-        }
-        return words;
-    };
+    const auto basis_words = q54_basis_words;
     const auto q_words = basis_words(q);
     const auto ordered = q_words + basis_words(p->GetParams());
     const auto check_order = [](const std::string& words) {
         // b59e1f29: Q then P, (prime, least primitive root) as two LE u64s per limb.
-        require(generated_digest(words) == "1a4047c15edeac4aeb101f53fe0267bad62481e80d63b3fddfbdea3694f93d54",
+        require(generated_digest(words) == q54_ordered_basis_digest,
                 "Q54 bound ordered basis differs");
     };
     check_order(ordered);
@@ -1143,6 +1150,282 @@ void check_generated_q54_fixture(GeneratedQ54ClientFixture fixture, const Crypto
                    [&] { consume_generated_q54_fixture(std::move(fixture), consume); });
 }
 
+// Standalone parser admission only. No role selector, key ingress or result writer.
+constexpr GeneratedEpoch q54_delayed_epoch{121, 120, 1, "pllm-openfhe-generated-q54-delayed-value-epoch-v1:",
+                                            "generated Q54 delayed value"};
+constexpr char q54_delayed_selector = '\x08';
+constexpr uint64_t q54_delayed_prime = 4398239711233;
+constexpr double q54_delayed_a24 = 0x1.0002d99f18ca4p+42, q54_delayed_a23 = 0x1.0002d23e318afp+42;
+constexpr uint32_t q54_delayed_peak = 402;
+constexpr uint64_t q54_delayed_estimate = 7907067180, q54_delayed_cap = 8ULL << 30;
+constexpr uint16_t q54_delayed_rotation_scratch = 308, q54_delayed_product_scratch = 390, q54_delayed_scratch_cap = 416;
+static_assert(q54_delayed_estimate < q54_delayed_cap && q54_delayed_rotation_scratch <= q54_delayed_scratch_cap &&
+              q54_delayed_product_scratch <= q54_delayed_scratch_cap);
+
+enum class DelayedAction : uint16_t { Product, Rotate, Add, Drop, Rejoin };
+
+struct DelayedEvent {
+    DelayedAction action;
+    uint16_t ssa, substep, index, towers, level, components, degree;
+    double scale;
+};
+
+std::vector<DelayedEvent> q54_delayed_trace(const PackedPlan& attention, const CryptoContext<DCRTPoly>& context) {
+    check_generated_q54_value_suffix(attention);
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const auto a24 = nominal_scale(context, 30), a23 = nominal_scale(context, 31);
+    require(a24 == q54_delayed_a24 && a23 == q54_delayed_a23 &&
+                params->GetModReduceFactor(23) == static_cast<double>(q54_delayed_prime),
+            "wrong Q54 delayed value context scale or prime");
+    const auto product = a24 * a24;
+    const auto reduced = product / params->GetModReduceFactor(23);
+    std::vector<DelayedEvent> trace;
+    for (uint16_t ssa = 126; ssa <= 133; ++ssa) {
+        const auto& step = attention.steps[ssa - 3];
+        const auto action = step.op == PackedOp::Multiply ? DelayedAction::Product
+            : step.op == PackedOp::Rotate ? DelayedAction::Rotate : DelayedAction::Add;
+        const uint16_t count = step.op == PackedOp::Rotate ? step.rhs / 4 : 1;
+        const auto index = step.op == PackedOp::Rotate ? context->FindAutomorphismIndex(step.rhs / count) : 0;
+        require(index == 0 || index == q54_parity_index, "wrong Q54 delayed value automorphism");
+        for (uint16_t substep = 0; substep < count; ++substep) {
+            trace.push_back({action, ssa, substep, static_cast<uint16_t>(index), 24, 30, 2, 2, product});
+        }
+    }
+    trace.push_back({DelayedAction::Drop, 133, 0, 0, 23, 31, 2, 1, reduced});
+    trace.push_back({DelayedAction::Rejoin, 134, 0, 0, 23, 31, 2, 1, a23});
+    return trace;
+}
+
+void check_q54_delayed_trace(const std::vector<DelayedEvent>& trace) {
+    using Action = DelayedAction;
+    using Site = std::tuple<Action, uint16_t, uint16_t>;
+    constexpr std::array<Site, 13> sites{{
+        {Action::Product, 126, 0}, {Action::Rotate, 127, 0}, {Action::Add, 128, 0},
+        {Action::Rotate, 129, 0}, {Action::Rotate, 130, 0}, {Action::Add, 131, 0},
+        {Action::Rotate, 132, 0}, {Action::Rotate, 132, 1}, {Action::Rotate, 132, 2},
+        {Action::Rotate, 132, 3}, {Action::Add, 133, 0}, {Action::Drop, 133, 0}, {Action::Rejoin, 134, 0},
+    }};
+    require(trace.size() == sites.size(), "wrong Q54 delayed value event count");
+    for (std::size_t i = 0; i < sites.size(); ++i) {
+        const auto& event = trace[i];
+        require(Site{event.action, event.ssa, event.substep} == sites[i],
+                "wrong Q54 delayed value event order");
+        const bool q23 = i >= sites.size() - 2;
+        require(event.index == (event.action == Action::Rotate ? 625 : 0) &&
+                    event.towers == (q23 ? 23 : 24) && event.level == (q23 ? 31 : 30) &&
+                    event.components == 2 && event.degree == (q23 ? 1 : 2),
+                "wrong Q54 delayed value state");
+        if (event.action == Action::Drop) {
+            require(event.scale == q54_delayed_a24 * q54_delayed_a24 / q54_delayed_prime &&
+                        std::abs(event.scale / q54_delayed_a23 - 1) < 1e-12,
+                    "wrong Q54 delayed value rescale drift");
+        } else {
+            require(event.scale == (q23 ? q54_delayed_a23 : q54_delayed_a24 * q54_delayed_a24),
+                    "wrong Q54 delayed value scale");
+        }
+    }
+}
+
+void admit_q54_delayed_liveness(const PackedPlan& attention, std::initializer_list<uint16_t> held_inputs = {}) {
+    // Conservatively charge raw SSA 133 at Q24 until its last use, even though
+    // the post-add drop returns it to Q23. The physical scratch quote is separate.
+    auto logical = attention;
+    std::vector<uint32_t> towers{q54_block.score_towers(), q54_block.score_towers(), q54_block.value_towers()};
+    for (std::size_t i = 0; i < logical.steps.size(); ++i) {
+        auto& step = logical.steps[i];
+        if (i >= 123 && i <= 130) {
+            step.towers = 24;
+        }
+        towers.push_back(step.towers);
+    }
+    require(admit_packed_liveness(logical, towers, 3, 2, q54_block, UnaryMode::None, 0, 0, {136}, held_inputs)
+                == q54_delayed_peak,
+            "wrong Q54 delayed value peak");
+}
+
+void check_q54_delayed_basis(const std::string& q, const std::string& p,
+                             const std::string& q24, const std::string& q23) {
+    require(generated_digest(q + p) == q54_ordered_basis_digest &&
+                q24 == q.substr(0, 24 * 16) && q23 == q.substr(0, 23 * 16),
+            "wrong Q54 delayed value ordered basis");
+}
+
+void check_q54_delayed_public_drop(const CryptoContext<DCRTPoly>& context, const std::vector<DelayedEvent>& trace) {
+    auto fixture = synthetic_q54_operand(context, std::string(32, 'a'), 24);
+    fixture->SetNoiseScaleDeg(2);
+    fixture->SetScalingFactor(trace.front().scale);
+    const auto check = [&](const DelayedEvent& event) {
+        require(fixture->GetLevel() == event.level && fixture->GetNoiseScaleDeg() == event.degree &&
+                    fixture->GetScalingFactor() == event.scale && fixture->GetElements().size() == event.components,
+                "wrong Q54 delayed value public drop metadata");
+        const auto basis = ciphertext_basis(context, event.towers);
+        for (const auto& component : fixture->GetElements()) {
+            require(component.GetRingDimension() == composed_ring && component.GetNumOfElements() == event.towers &&
+                        component.GetFormat() == Format::EVALUATION &&
+                        q54_basis_words(component.GetParams()->GetParams()) == q54_basis_words(basis->GetParams()),
+                    "wrong Q54 delayed value public drop basis");
+            for (uint16_t tower = 0; tower < event.towers; ++tower) {
+                const auto& limb = component.GetElementAtIndex(tower);
+                require(limb.GetLength() == composed_ring && limb.GetFormat() == Format::EVALUATION &&
+                            *limb.GetParams() == *basis->GetParams()[tower],
+                        "wrong Q54 delayed value public drop limb");
+            }
+        }
+    };
+    check(trace[10]);  // Raw SSA 133.
+    context->GetScheme()->ModReduceInternalInPlace(fixture, 1);
+    check(trace[11]);  // Check drift before resetting nominal metadata.
+    fixture->SetScalingFactor(q54_delayed_a23);
+    check(trace[12]);  // Q23 rejoin.
+}
+
+std::string q54_delayed_admission(const PackedPlan& attention, const CryptoContext<DCRTPoly>& context,
+                                  uint16_t phase, const pllm::openfhe::RecordDigest& inputs) {
+    require(phase < two_decode_phases, "wrong Q54 delayed value phase");
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const auto q = q54_basis_words(params->GetElementParams()->GetParams());
+    const auto p = q54_basis_words(params->GetParamsP()->GetParams());
+    check_q54_delayed_basis(q, p, q54_basis_words(params->GetParamsQlHybrid(24)->GetParams()),
+                            q54_basis_words(params->GetParamsQlHybrid(23)->GetParams()));
+    const auto trace = q54_delayed_trace(attention, context);
+    check_q54_delayed_trace(trace);
+    admit_q54_delayed_liveness(attention);
+    auto bytes = q54_admission_binding(false, true, false, false, true);
+    bytes.front() = q54_delayed_selector;
+    // The common binding carries exact full plan/fixture pins and the 4/1/1
+    // operand schedule. Bind the selected phase's actual fourfold pair too.
+    append_u16_le(bytes, phase);
+    bytes += digest_hex(inputs);
+    bytes += q54_ordered_basis_digest;
+    append_q54_le_word(bytes, q54_delayed_prime);
+    append_q54_le_word(bytes, q54_delayed_estimate);
+    append_q54_le_word(bytes, q54_delayed_cap);
+    for (uint16_t word : {q54_delayed_rotation_scratch, q54_delayed_product_scratch, q54_delayed_scratch_cap,
+                          uint16_t{q54_delayed_peak}, uint16_t{continuation_attention_live_tower_cap}}) {
+        append_u16_le(bytes, word);
+    }
+    for (const auto& event : trace) {
+        for (uint16_t word : {static_cast<uint16_t>(event.action), event.ssa, event.substep, event.index,
+                              event.towers, event.level, event.components, event.degree}) {
+            append_u16_le(bytes, word);
+        }
+        std::ostringstream scale(std::ios::binary);
+        write_f64(scale, event.scale);
+        bytes += scale.str();
+    }
+    return bytes;
+}
+
+void check_q54_delayed_parser(const char* plan_path, const char* fixture_path,
+                              const CryptoContext<DCRTPoly>& context) {
+#if defined(WITH_REDUCED_NOISE)
+    require(false, "the Q54 delayed value fixture requires the unreduced-noise build profile");
+#endif
+    static_assert(NATIVEINT == 64 && std::numeric_limits<double>::is_iec559 &&
+                  std::numeric_limits<double>::digits == 53);
+    auto provider = open_fixture(plan_path);
+    const auto plan = read_generated_q54_plan(provider, context);
+    auto client = open_fixture(fixture_path);
+    auto fixture = read_generated_q54_client_fixture(client);
+    require(provider.eof() && !provider.bad() && client.eof() && !client.bad(),
+            "Q54 delayed value fixtures did not consume exact EOF");
+    const auto inputs = consume_generated_q54_fixture(std::move(fixture),
+        [](uint32_t, Q54RequestOperand, const std::vector<double>& slots) {
+            std::ostringstream record(std::ios::binary);
+            for (double slot : slots) {
+                require(std::isfinite(slot), "nonfinite Q54 delayed value input");
+                write_f64(record, slot);
+            }
+            return generated_digest_bytes(record.str());
+        }, true);
+    const auto& attention = plan.attention.at(0);
+    const auto trace = q54_delayed_trace(attention, context);
+    check_q54_delayed_trace(trace);
+    const auto reject_trace = [&](auto change, const char* diagnostic) {
+        auto wrong = trace;
+        change(wrong);
+        expect_refusal(context, diagnostic, [&] { check_q54_delayed_trace(wrong); });
+    };
+    reject_trace([](auto& t) { std::swap(t[10], t[11]); }, "wrong Q54 delayed value event order");
+    reject_trace([](auto& t) { t.erase(t.begin() + 11); }, "wrong Q54 delayed value event count");
+    reject_trace([](auto& t) { t.push_back(t[11]); }, "wrong Q54 delayed value event count");
+    reject_trace([](auto& t) { std::swap(t[6], t[7]); }, "wrong Q54 delayed value event order");
+    for (auto field : {&DelayedEvent::towers, &DelayedEvent::level, &DelayedEvent::components,
+                       &DelayedEvent::degree, &DelayedEvent::index}) {
+        reject_trace([&](auto& t) { ++(t[10].*field); }, "wrong Q54 delayed value state");
+    }
+    reject_trace([](auto& t) { t[4].scale = q54_delayed_a24; }, "wrong Q54 delayed value scale");
+    reject_trace([](auto& t) { t[11].scale *= 1 + 1e-10; }, "wrong Q54 delayed value rescale drift");
+    auto wrong_schedule = attention;
+    --wrong_schedule.steps[129].rhs;
+    expect_refusal(context, "wrong generated Q54 value suffix", [&] { q54_delayed_trace(wrong_schedule, context); });
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const auto q = q54_basis_words(params->GetElementParams()->GetParams());
+    const auto p = q54_basis_words(params->GetParamsP()->GetParams());
+    auto q24 = q.substr(0, 24 * 16);
+    std::rotate(q24.begin(), q24.begin() + 16, q24.begin() + 32);
+    expect_refusal(context, "wrong Q54 delayed value ordered basis", [&] {
+        check_q54_delayed_basis(q, p, q24, q.substr(0, 23 * 16));
+    });
+    expect_refusal(context, "wrong Q54 delayed value phase", [&] {
+        q54_delayed_admission(attention, context, two_decode_phases, inputs[0]);
+    });
+
+    const std::string challenge(32, 'c'), epoch(32, 'a');
+    const auto common = q54_admission_binding(false, true, false, false, true);
+    for (uint16_t phase = 0; phase < two_decode_phases; ++phase) {
+        const auto binding = q54_delayed_admission(plan.attention.at(phase), context, phase, inputs[phase]);
+        expect_refusal(context, "packed plan live RNS tower limit exceeded", [&] {
+            admit_q54_delayed_liveness(plan.attention.at(phase), {1, 2});
+        });
+        const auto challenged = binding + challenge;
+        std::istringstream received(std::string(1, q54_delayed_epoch.admit) + challenged);
+        require(q54_delayed_epoch.read_admission(received, binding) == challenged &&
+                    received.peek() == std::char_traits<char>::eof(),
+                "wrong Q54 delayed value admission frame");
+        const auto session = q54_delayed_epoch.confirmation(challenged, epoch);
+        require(session != q54_fourfold_epoch.confirmation(challenged, epoch) &&
+                    session != q54_early_value_epoch.confirmation(challenged, epoch),
+                "wrong Q54 delayed value epoch domain");
+        std::istringstream echo(challenged + epoch);
+        std::ostringstream ack;
+        const auto confirmed = q54_delayed_epoch.confirm_evaluator(challenged, echo, ack);
+        const auto offer = std::string(1, q54_delayed_epoch.admit) + challenged;
+        require(confirmed.tag == epoch && confirmed.session == session && echo.peek() == std::char_traits<char>::eof() &&
+                    ack.str() == offer + q54_delayed_epoch.bound + digest_hex(session),
+                "wrong Q54 delayed value epoch confirmation");
+        const auto reject_echo = [&](const std::string& wrong) {
+            std::istringstream stale(wrong + challenge + epoch);
+            std::ostringstream refused;
+            expect_refusal(context, "generated Q54 delayed value client binding mismatch", [&] {
+                q54_delayed_epoch.confirm_evaluator(challenged, stale, refused);
+            });
+            require(refused.str() == offer, "Q54 delayed value refused echo received confirmation");
+        };
+        reject_echo(common);
+        reject_echo(q54_admission_binding(false, true, false, false, true, true));
+        const uint16_t other = (phase + 1) % two_decode_phases;
+        reject_echo(q54_delayed_admission(plan.attention.at(other), context, other, inputs[other]));
+        // Provider pin, fixture pin, common schedule, phase input, basis,
+        // budget and state: changing any region invalidates the exact echo.
+        for (const auto offset : {std::size_t{1}, std::size_t{65}, std::size_t{129}, common.size() + 2,
+                                   common.size() + 66, common.size() + 138, binding.size() - 1}) {
+            auto wrong = binding;
+            wrong.at(offset) ^= 1;
+            reject_echo(wrong);
+        }
+        std::istringstream old_ack(std::string(1, q54_delayed_epoch.bound) +
+                                   digest_hex(q54_fourfold_epoch.confirmation(challenged, epoch)));
+        std::ostringstream request;
+        expect_refusal(context, "generated Q54 delayed value evaluator did not confirm the key epoch binding", [&] {
+            q54_delayed_epoch.bind_client(request, old_ack, challenged, epoch);
+        });
+        require(request.str() == challenged + epoch, "Q54 delayed value wrote beyond the unconfirmed echo");
+    }
+    check_q54_delayed_public_drop(context, trace);
+    check_no_keys(context);
+}
+
 void check_refusals(const char* plan_path, const char* client_path, const CryptoContext<DCRTPoly>& context) {
     constexpr auto plan_pin = "generated Q54 provider plan pin differs";
     constexpr auto client_pin = "generated Q54 client fixture pin differs";
@@ -1214,11 +1497,13 @@ void check_refusals(const char* plan_path, const char* client_path, const Crypto
 int main(int argc, char** argv) {
     const std::string_view selector = argc > 1 ? argv[1] : "";
     const bool parser = argc == 4 && selector == "check_q54_generated_parser";
+    const bool delayed = argc == 4 && selector == "check_generated_q54_delayed_value_parser";
     const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
     const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
     const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
-    if (!parser && !prefix && !tail && !reply) {
+    if (!parser && !delayed && !prefix && !tail && !reply) {
         std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
+                     "       q54-parser check_generated_q54_delayed_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_prefix_boundaries\n"
                      "       q54-parser check_generated_q54_tail_boundaries\n"
                      "       q54-parser check_generated_q54_reply_retirement\n";
@@ -1252,6 +1537,8 @@ int main(int argc, char** argv) {
                 }
                 check_refusals(argv[2], argv[3], context);
                 check_generated_q54_epoch(context);
+            } else if (delayed) {
+                check_q54_delayed_parser(argv[2], argv[3], context);
             } else if (prefix) {
                 check_generated_q54_prefix_boundaries(context);
             } else if (tail) {
