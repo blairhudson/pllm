@@ -1,3 +1,4 @@
+from dataclasses import replace
 from fractions import Fraction as F
 from math import ceil, prod
 
@@ -41,6 +42,30 @@ def test_all_generated_phases_have_exact_energy_and_separate_bounds(phases):
         assert old.fresh == new.fresh == 1024 * (64 * energy.FRESH)**2
         assert 0 < new.rotation < old.rotation < phase.ordinary.active.rotation
         assert ceil(new.total * 10**15) == 480576911
+
+
+def test_generated_replay_isolated_from_replaced_points_and_mutated_arrays(phases):
+    first, second, _ = energy._generated()
+    points = first[3]
+    cut = points[energy.CUT]
+    points[energy.CUT] = replace(cut, uses=0, bias_sum=np.zeros_like(cut.bias_sum))
+
+    bias = second[3][energy.CUT].bias_sum
+    bias.setflags(write=True)
+    bias.fill(0)
+
+    replay = energy.compare()
+    for actual, original in zip(replay, phases, strict=True):
+        assert actual.ordinary == original.ordinary
+        assert actual.delayed == original.delayed
+
+
+def test_physical_orbit_isolated_from_mutated_array():
+    exponents = energy._orbit()
+    original = exponents.copy()
+    exponents.setflags(write=True)
+    exponents.fill(0)
+    np.testing.assert_array_equal(energy._orbit(), original)
 
 
 def test_lifetimes_and_true_scale_at_energy_cut_and_rejoin(phases):

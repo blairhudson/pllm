@@ -15,7 +15,6 @@ as relinearization. The two Q54 drops (one per arm) need their own c1 caps.
 import argparse
 from dataclasses import dataclass
 from fractions import Fraction as F
-from functools import cache
 from hashlib import sha256
 from math import ceil, prod
 from struct import unpack_from
@@ -153,7 +152,6 @@ def _ledger(records, states, last):
     return Ledger(owners, energy, post, pre)
 
 
-@cache
 def _orbit():
     exponents = 2 * np.asarray(repeat._roots(), dtype=np.int64) + 1
     exponents.setflags(write=False)
@@ -339,8 +337,8 @@ def _bounds(prefix, records, points, rows, public, drops, fresh, cap, rem):
                   None if rows == ROWS else charge(terminal, ~active, raw=False)[1], tuple(trace))
 
 
-@cache
 def _generated():
+    """Derive fresh point maps and arrays for each replay."""
     source_text = base._PROVIDER.read_text()
     base._check_source(source_text)
     keys = ", ".join(map(str, KEYS))
