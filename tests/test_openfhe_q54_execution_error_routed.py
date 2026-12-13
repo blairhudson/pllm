@@ -156,7 +156,7 @@ def _tail_bounds(heads, b, a):
 
 
 @pytest.mark.parametrize("defect", ("missing", "reordered", "mixed head", "wrong substep", "swapped components",
-                                    "duplicate", "extra", "inverted interval", "wrong type"))
+                                    "duplicate", "extra", "inverted interval", "wrong type", "deleted field"))
 def test_generated_radii_refuse_before_composing(replay, monkeypatch, defect):
     heads = routed._heads(replay)
     tails = list(_tail_bounds(heads, routed.Q50, 2 * routed.Q50))
@@ -176,6 +176,8 @@ def test_generated_radii_refuse_before_composing(replay, monkeypatch, defect):
         tails.append(tails[-1])
     elif defect == "inverted interval":
         tails[-1] = replace(tails[-1], lower_q50=tails[-1].upper_q50 + 1)
+    elif defect == "deleted field":
+        del tails[-1].__dict__["upper_q50"]
     else:
         tails[-1] = replace(tails[-1], upper_q50=True)
 
@@ -187,6 +189,41 @@ def test_generated_radii_refuse_before_composing(replay, monkeypatch, defect):
     monkeypatch.setattr(routed, "_point_radii", unpublished)
     with pytest.raises(ValueError, match="coverage|enclosure"):
         routed.generated_head_radii(replay)
+
+
+@pytest.mark.parametrize("mutation", ("recycle", "at EOF"))
+def test_ordered_tail_snapshots_survive_producer_mutation(replay, monkeypatch, mutation):
+    heads = routed._heads(replay)
+    max_b, max_a = 1600 * routed.Q50, 1601 * routed.Q50
+    reference = tuple(replace(bound, upper_q50=0) if bound.substep == 3 else bound
+                      for bound in _tail_bounds(heads, max_b, max_a))
+    monkeypatch.setattr(routed, "_generated_tails", lambda _: iter(reference))
+    fresh = routed.generated_head_radii(replay)
+    assert (fresh.max_b_q50, fresh.max_a_q50) == (max_b, max_a)
+    assert all(max(local) < max(global_bound)
+               for local, global_bound in zip(fresh.per_switch, fresh.worst_global, strict=True))
+
+    originals = tuple(replace(bound) for bound in reference)
+
+    def mutating_stream(_):
+        if mutation == "recycle":
+            reused = replace(originals[0])
+            for bound in originals:
+                reused.__dict__.update(bound.__dict__)
+                yield reused
+        else:
+            yield from originals
+            for bound in originals:
+                bound.__dict__.update(upper_q50=0, component="A")
+
+    monkeypatch.setattr(routed, "_generated_tails", mutating_stream)
+    detached = routed.generated_head_radii(replay)
+    assert detached.tails == reference
+    assert len({id(bound) for bound in detached.tails}) == 84
+    assert all(snapshot is not original for snapshot, original in zip(detached.tails, originals, strict=True))
+    assert (detached.max_b_q50, detached.max_a_q50) == (max_b, max_a)
+    assert detached.per_switch == fresh.per_switch
+    assert detached.worst_global == fresh.worst_global
 
 
 def test_zero_centered_tails_keep_both_unsigned_biases_and_digit():

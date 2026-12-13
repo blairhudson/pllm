@@ -227,13 +227,19 @@ def _checked_tails(heads, tails):
             for component in ("B", "A"):
                 bound = next(stream, None)
                 label = (head.phase.prefix, head.index, switch.site, switch.substep, component)
-                base.prior.require(type(bound) is TailBound and base._same_replay_value(
-                    (bound.prefix, bound.head, bound.site, bound.substep, bound.component), label),
-                    "missing or out-of-order Q32 tail coverage")
-                base.prior.require(type(bound.lower_q50) is int and type(bound.upper_q50) is int
-                                   and 0 <= bound.lower_q50 <= bound.upper_q50,
+                base.prior.require(type(bound) is TailBound, "missing or out-of-order Q32 tail coverage")
+                # A producer can recycle a frozen dataclass through its
+                # __dict__, even when next() only checks for EOF.
+                detached = TailBound(getattr(bound, "prefix", None), getattr(bound, "head", None),
+                                     getattr(bound, "site", None), getattr(bound, "substep", None),
+                                     getattr(bound, "component", None), getattr(bound, "lower_q50", None),
+                                     getattr(bound, "upper_q50", None))
+                identity = (detached.prefix, detached.head, detached.site, detached.substep, detached.component)
+                base.prior.require(base._same_replay_value(identity, label), "out-of-order Q32 tail coverage")
+                base.prior.require(type(detached.lower_q50) is int and type(detached.upper_q50) is int
+                                   and 0 <= detached.lower_q50 <= detached.upper_q50,
                                    "invalid directed Q32 tail enclosure")
-                checked.append(bound)
+                checked.append(detached)
     end = object()
     base.prior.require(next(stream, end) is end, "extra or duplicate Q32 tail coverage")
     return tuple(checked)
