@@ -151,8 +151,8 @@ PINS
 )
 if test "$fixture" = q54-parser; then
   (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
-6b83e7556f9902feedd1ce00d00ff966a645c6ee920bc5cb6092fb626064e023  provider_probe.cpp
-f01393cd3286722eb3852f401e67edf9bf33c52ddd14a2cccb97247fa4e9d4ab  q54_parser_test.cpp
+c9360a00ba7b18371d496dffd2d3045d36679ee7b88edcbae5ac04ba3581d933  provider_probe.cpp
+2900c3cfa8c07d340b4a8f16f5ea23c3e9b402ee20f471ab7cdccd15a1fbd8b9  q54_parser_test.cpp
 PINS
   )
 fi
@@ -940,3 +940,100 @@ Preparation took 0.379 s and work plus assessment took 1,298.0 s. Pre-final
 8 GiB cap, minimum available memory of 13,766,836,224 B, normal memory
 pressure and zero swap-used or Mach swapout growth. This is one sampled
 generated run, without trained inputs or fresh-key replication.
+
+### Matched generated Q54 fresh-tail control
+
+The fresh-tail selector runs the same sealed tail on three fresh symmetric
+Q20 encryptions (one each for prefill 4, decode 5, and decode 6). The clear
+inputs are the midpoint of each residual interval from the pinned `b61ff17a…`
+candidate replay. The provider parses the exact `376f8dc4…` continuation tail
+after a separate generated-only manifest and the two full provenance digests.
+The 3,640,120-byte plan and the separate 98,304-byte client fixture have
+independent SHA-256 and BLAKE2b-256 pins. This control exports no residual
+from a live encrypted prefix.
+
+The context remains Q54/P20, ring 131,072, 4,096 REAL slots, 60-bit first prime,
+42-bit nominal scale, FLEXIBLEAUTO, and two-digit HYBRID; ingress uses the
+same canonical Q20 basis, level 34 and scale degree 1. The 4/1/1 rows,
+packing, pre64 coefficients, gamma, MLP diagonals and masks, Q10 RMS, Q2 MLP,
+same-ciphertext skip seal/restore and terminal reply quarantine are shared.
+The evaluator takes one fresh residual directly into `GeneratedQ54TailInput`.
+It generates no KV state and evaluates no prefix. The separate selector,
+epoch and private-reply domains bind the three phase-ordered Q20 frame
+digests and forbid reuse of the original arm's operands or transcript.
+Both roles must retire with verified EOF before the supervisor publishes.
+
+Besides eliminating the upstream ciphertext history, this changes the
+clear input to a point inside the replay enclosure, independently samples
+the secret, evaluation keys and encryption noise, and changes the depth of
+ingress encryption and key/operand transport cadence. The same five MLP
+rotations (32, 64, 256, 512, 2048) plus relin stay resident across the three
+MLP stages, with no reloads. The full arm had nine spooled keys and 36
+imports; the control spools and imports six, retains the same tail
+inventory (193 RMS and 119 MLP live towers), and drops all KV spool and
+prefix arithmetic. The Q20 request transfers 120 MiB of coefficients
+instead of 444 MiB and uses the same 72 MiB + 48-byte reply-pair spool.
+These changes alter noise history and allocation/timing; the estimates
+give no bound on individual encrypted error sources or random draws.
+
+CPU replay bounds the input displacement from ideal by `2.857e-9` L2 per
+active row and the maximum enclosure width by `7.772e-14` per slot. The
+matched clear tail passes all 24,576 terminal slots against the unchanged
+independent oracle: RMS relative L2 at most `1.701e-8`, MLP absolute error at
+most `3.580e-8`, and exact zero padding. The encrypted arms use the same
+gates: `1e-7` active-row RMS relative L2, `1e-7` absolute padding, and
+`5e-5` all-slot MLP absolute error. The fresh-tail report additionally
+compares each terminal with ideal and clear replay: per active row, signed
+parallel and unsigned orthogonal error RMS divided by reference RMS; and
+RMS/max absolute error for inactive neighbors within columns 0–3 and for
+columns 4–31. No per-slot values are published.
+
+A pass would establish a passing fresh-ingress Q54 tail for this fixture
+and draw, supporting investigation of upstream history or its interaction
+with the tail. A complete miss would show that live encrypted upstream
+history is unnecessary to reproduce a terminal failure on the matched
+fixture; the error components can guide follow-up without identifying a
+single mechanism. A refusal or incomplete transaction provides no numeric
+verdict. Neither outcome establishes population-level reliability, exact
+causal attribution, trained coverage, or production readiness.
+
+#### Review and reproduce
+
+Use a reviewed checkout, the ordinary serial OpenFHE v1.6.1 adapter and
+standalone Cargo build in [README.md](README.md), ending at `cargo build`.
+Use fresh ignored adapter/Cargo output directories and run only the fresh
+selector below. The commands describe a future reviewed native run; this
+change was validated with checkpoint-free CPU/mock tests and C++ syntax.
+
+```sh
+run="$(mktemp -d "$PWD/target/q54-fresh-tail.XXXXXXXX")"
+mkdir -m 700 "$run/scratch"
+PYTHONPATH="$PWD/python:$PWD" "$PYTHON_BIN" -Bs - "$run" <<'PY'
+from pathlib import Path
+import sys
+from examples.benchmarks.openfhe_fixed_upstream import generated_fresh_tail
+
+root = Path(sys.argv[1])
+plan, fixture = generated_fresh_tail()
+(root / "provider.plan").write_bytes(plan)
+(root / "client.fixture").write_bytes(fixture)
+PY
+PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  "$PYTHON_BIN" -Bs -m examples.benchmarks.openfhe_fixed_upstream \
+  --generated-q54-fresh-tail-probe "$PROBE" \
+  --provider-plan "$run/provider.plan" --client-fixture "$run/client.fixture" \
+  --scratch "$run/scratch" --timeout 2700
+```
+
+`PROBE` is the freshly built `pllm-openfhe-refresh-probe`, and `PYTHON_BIN`
+is the existing absolute venv interpreter. This is a local, Darwin-only
+control with one evaluator thread. The command's 2,700 s scope includes
+CPU preparation, role execution and retirement and reserves 30 s for
+cleanup. It retains the full-arm resource envelope, with 256 KiB extra
+workspace plus 25% margin: 7,893,949,380 B estimated peak, 9,219,388,914 B
+launch availability, 1 GiB ongoing availability, 8 GiB sampled aggregate
+RSS, normal pressure, no swap growth, and a 3 GiB scratch floor. The
+fresh-tail key, residual/reply spool and artifact estimate is 1,983,449,968 B
+before small binding/metadata overhead; the retained conservative floor
+charges 3,159,137,322 B including the separate client fixture. No native
+allocation or duration for this control has been measured.

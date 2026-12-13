@@ -334,14 +334,14 @@ def test_q54_private_endpoint_order_and_transport():
         "enum class RmsArm", 1,
     )[0]
     for endpoint, milestones in (
-        (client, ("read_generated_q54_client_fixture", "q54_epoch.read_admission", "KeyGen()",
-                  "keys.publicKey.reset()", "q54_epoch.bind_client", "write_refresh_keys",
+        (client, ("read_generated_q54_client_fixture", "epoch.read_admission", "KeyGen()",
+                  "keys.publicKey.reset()", "epoch.bind_client", "write_refresh_keys",
                   "write_generated_q54_request", "request.finish()", "send_fd.close_checked", "stage_generated_q54_reply",
                   "receive_fd.close_checked", "context->Decrypt", "return staged")),
-        (evaluator, ("PipeInputBuffer plan_buffer", "GeneratedQ54Prefix evaluator", "plan.eof()",
+        (evaluator, ("PipeInputBuffer plan_buffer", "GeneratedQ54Evaluator evaluator", "plan.eof()",
                      "plan_fd.close_checked", "select_generated_scratch", "scratch.close_checked",
                      "PipeInputBuffer request_buffer",
-                     "bind_evaluator_session(q54_admission_binding(), request,",
+                     "bind_evaluator_session(q54_admission_binding(fresh_tail), request,",
                      "ContinuationKeys keys(request,", "evaluator.evaluate(keys, request,",
                      "receive_fd.close_checked", "require_no_evaluation_keys", "reply.finish()",
                      "send_fd.close_checked")),
@@ -451,8 +451,10 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     assert "[role, send, receive, packed, profile]" in parser
     assert "[role, plan, scratch, receive, send, packed, profile, threads]" in parser
     for guard in ('role == "refresh-client-v1"', 'role == "refresh-evaluator-v1"',
-                  'packed == "--packed-inputs"', 'profile == "--generated-q54-v1"'):
+                  'packed == "--packed-inputs"', 'is_generated_q54_selector(profile)'):
         assert guard in parser
+    fresh = main.index('arg == "--generated-q54-fresh-tail-v1"')
+    assert fresh < main.index("return finish(run_generated_q54_role(&args))") < main.index("args.pop()")
     assert parser.count('threads == "--evaluator-threads=1"') == 1
     assert "generated_fd(arg)?" in parser and "fds[..index].contains(&fd)" in parser
     assert "descriptors([send, receive])?" in parser
@@ -463,6 +465,7 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     assert "_generated_q54_role_args(" not in python.split("def run_roles(", 1)[1]
 
 
+@pytest.mark.parametrize("fresh_tail", [False, True])
 @pytest.mark.parametrize("fault, refusal", [
     ("none", None),
     ("plan", "plan pin"),
@@ -480,6 +483,7 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     ("nonfinite", "nonfinite"),
     ("peer_exit", "role exit"),
     ("late_client_exit", "role exit"),
+    ("replay", "role exit"),
     ("early_zero", "before fixture EOF"),
     ("wait_mismatch", "exit changed"),
     ("terminal", "terminal veto"),
@@ -487,7 +491,7 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     ("unpriced_slots", "quoted allowances"),
     ("unpriced_transport", "quoted allowances"),
 ])
-def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
+def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, fresh_tail):
     from examples.benchmarks import openfhe_ckks_continuation as ckks
     from pllm.runtime import benchmark_resources
 
@@ -495,8 +499,8 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
         return len(data), sha256(data).hexdigest(), blake2b(data, digest_size=32).hexdigest()
 
     fixture, plan = b"fixture bytes", b"plan bytes"
-    monkeypatch.setattr(upstream, "_CLIENT_PIN", pin(fixture))
-    monkeypatch.setattr(upstream, "_PROVIDER_PIN", pin(plan))
+    monkeypatch.setattr(upstream, "_FRESH_TAIL_FIXTURE_PIN" if fresh_tail else "_CLIENT_PIN", pin(fixture))
+    monkeypatch.setattr(upstream, "_FRESH_TAIL_PLAN_PIN" if fresh_tail else "_PROVIDER_PIN", pin(plan))
     monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
     assert roles._Q54_RESULT_BYTES == 196_608
     wire = pack("<d", float("nan") if fault == "nonfinite" else 1.5) * 24_576
@@ -604,7 +608,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
         if fault == "wait_mismatch":
             raise RuntimeError("exit changed")
         waits.append(process.role)
-        return 1 if fault == "late_client_exit" and process.role == "client" else 0
+        return 1 if fault in {"late_client_exit", "replay"} and process.role == "client" else 0
 
     def launch(factory, argv, *, stdin, stdout, stderr, pass_fds, exact_exit_deadline):
         remaining(exact_exit_deadline)
@@ -620,7 +624,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
             assert (stdin, stdout) == (9, 12)
             assert pass_fds == (6, 7) and live == {3, 4, 6, 7, 9, 10, 11, 12}
         assert argv == ["fake probe", f"refresh-{role}-v1", *map(str, pass_fds),
-                        "--packed-inputs", "--generated-q54-v1",
+                         "--packed-inputs", "--generated-q54-fresh-tail-v1" if fresh_tail else "--generated-q54-v1",
                         *(["--evaluator-threads=1"] if evaluator else [])]
         if fault == f"{role}_launch":
             raise OSError("launch refused")
@@ -689,7 +693,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
             with roles._generated_q54_scratch("pinned-scratch", resources) as scratch:
                 slots = roles._run_generated_q54_roles(
                     "fake probe", fixture, "pinned-plan", scratch, quote=quote, resources=resources,
-                    deadline=resources.child_work_deadline(90), assessment_bytes=0,
+                    deadline=resources.child_work_deadline(90), assessment_bytes=0, fresh_tail=fresh_tail,
                 )
             return {"slots": slots}
 

@@ -325,21 +325,43 @@ void check_generated_q54_reply_retirement(const CryptoContext<DCRTPoly>& context
     session.front() = 1;
     const auto transcript = q54_reply_transcript(context, session, epoch);
     require(transcript.bytes() == (72ULL << 20) + 48, "Q54 reply spool quote differs");
+    const auto fresh = q54_reply_transcript(context, session, epoch, true);
+    require(fresh.bytes() == transcript.bytes() && fresh.root() != transcript.root(),
+            "fresh-tail reply did not preserve geometry and split its transcript");
+    auto replay_session = session;
+    replay_session.back() ^= 1;
+    require(fresh.root() != q54_reply_transcript(context, replay_session, epoch, true).root(),
+            "fresh-tail reply accepted a different session");
+    const auto sealed_admission = q54_admission_binding();
+    auto fresh_admission = q54_admission_binding(true);
+    require(fresh_admission.front() == '\x02' && fresh_admission.size() + 12 == sealed_admission.size(),
+            "wrong fresh-tail admission selector or tower schedule");
+    fresh_admission.append(32, 'c');
+    std::istringstream stale(std::string(1, q54_fresh_epoch.admit) + sealed_admission);
+    expect_refusal(context, "generated Q54 fresh tail evaluator binding mismatch",
+                   [&] { q54_fresh_epoch.read_admission(stale, q54_admission_binding(true)); });
+    require(q54_epoch.confirmation(fresh_admission, epoch) != q54_fresh_epoch.confirmation(fresh_admission, epoch),
+            "fresh-tail epoch lacks domain separation");
 
-    const auto skip_digest = [&](uint64_t word) {
+    const auto operand_digest = [&](Q54RequestOperand role, uint64_t word) {
         auto skip = synthetic_q54_operand(context, epoch, 20);
         skip->GetElements().front().GetAllElements().front()[0] = NativeInteger(word);
         std::stringstream wire(std::ios::in | std::ios::out | std::ios::binary);
-        const auto written = write_q54_request_operand(wire, context, epoch, 0, Q54RequestOperand::Skip, skip);
+        const auto written = write_q54_request_operand(wire, context, epoch, 0, role, skip);
         skip.reset();
         RecordDigest verified{};
-        auto decoded = read_q54_request_operand(wire, context, epoch, 0, Q54RequestOperand::Skip, &verified);
+        auto decoded = read_q54_request_operand(wire, context, epoch, 0, role, &verified);
         require_end_of_key_stream(wire);
         require(written == verified, "Q54 request transcript did not bind verified frame");
         return verified;
     };
-    const auto input = bind_q54_reply_inputs(session, skip_digest(0));
-    require(input != bind_q54_reply_inputs(session, skip_digest(1)), "changed Q54 ciphertext replayed input digest");
+    const auto skip = Q54RequestOperand::Skip;
+    const auto residual = Q54RequestOperand::FreshResidual;
+    const auto input = bind_q54_reply_inputs(session, operand_digest(skip, 0));
+    require(input != bind_q54_reply_inputs(session, operand_digest(skip, 1)), "changed Q54 ciphertext replayed input digest");
+    const auto fresh_input = operand_digest(residual, 0);
+    require(fresh_input != operand_digest(skip, 0) && fresh_input != operand_digest(residual, 1),
+            "fresh-tail ciphertext replayed the input digest");
 
     GeneratedQ54ReplyPair replies{synthetic_q54_operand(context, epoch, 10),
                                   synthetic_q54_operand(context, epoch, 2)};

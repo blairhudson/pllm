@@ -57,7 +57,7 @@ def error_components(actual, reference, *, rows=ROWS, split_padding=False):
         return {
             "signed_parallel_per_row": finite_rows(parallel),
             "orthogonal_relative_l2_per_row": finite_rows(orthogonal),
-            "padding_inactive_active_columns": padding_stats(difference[:, rows:ROWS]),
+            "padding_inactive_neighbors": padding_stats(difference[:, rows:ROWS]),
             "padding_columns_4_to_31": padding_stats(difference[:, ROWS:]),
         }
 

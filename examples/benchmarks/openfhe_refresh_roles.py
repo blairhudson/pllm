@@ -39,6 +39,7 @@ COMPOSED_RSS_BASIS = (11 * 216 + 1536) << 20
 COMPOSED_NORMALIZATION_LIVE_TOWERS = 540
 COMPOSED_GAIN_ARMS = ("baseline", "pre", "post", "pre64")
 _GENERATED_Q54_MODE = ("--packed-inputs", "--generated-q54-v1")
+_GENERATED_Q54_FRESH_TAIL_MODE = ("--packed-inputs", "--generated-q54-fresh-tail-v1")
 _Q54_RESULT_BYTES = 24_576 * 8
 _Q54_IO_CHUNK = 64 << 10
 
@@ -236,8 +237,8 @@ def _refresh_role_command(probe, role, descriptors, mode):
 def _generated_q54_role_args(probe, *, mode, evaluator_threads, resources, deadline,
                              request_read, request_write, reply_read, reply_write, plan_fd, scratch_fd):
     """Plan argv/pass_fds only, leaving descriptor custody with the caller."""
-    if not isinstance(mode, (list, tuple)) or tuple(mode) != _GENERATED_Q54_MODE:
-        raise ValueError("generated Q54 requires only --packed-inputs --generated-q54-v1")
+    if not isinstance(mode, (list, tuple)) or tuple(mode) not in (_GENERATED_Q54_MODE, _GENERATED_Q54_FRESH_TAIL_MODE):
+        raise ValueError("generated Q54 requires only --packed-inputs and an exact generated Q54 selector")
     if type(evaluator_threads) is not int or evaluator_threads != 1:
         raise ValueError("generated Q54 requires one evaluator thread")
     if (sys.platform != "darwin" or resources is None or type(deadline) not in (int, float)
@@ -252,9 +253,9 @@ def _generated_q54_role_args(probe, *, mode, evaluator_threads, resources, deadl
         raise ValueError("generated Q54 requires distinct inherited descriptors >=3")
 
     resources.remaining(deadline)
-    client = _refresh_role_command(probe, "refresh-client-v1", client_fds, _GENERATED_Q54_MODE)
+    client = _refresh_role_command(probe, "refresh-client-v1", client_fds, mode)
     evaluator = _refresh_role_command(probe, "refresh-evaluator-v1", evaluator_fds,
-                                      (*_GENERATED_Q54_MODE, "--evaluator-threads=1"))
+                                      (*mode, "--evaluator-threads=1"))
     return (client, client_fds), (evaluator, evaluator_fds)
 
 
@@ -367,7 +368,8 @@ def _check_generated_q54_disk(scratch_fd, floor):
         raise ValueError("insufficient temporary disk space for generated Q54 custody")
 
 
-def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin, scratch_floor, resources, deadline):
+def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin, scratch_floor, resources, deadline,
+                               *, fresh_tail=False):
     # Close child-facing pipe ends immediately after inheritance. Retain the
     # plan for the post-run pin check; the caller retains the scratch anchor.
     with ExitStack() as owner:
@@ -392,7 +394,8 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
         if min(fixture_read, fixture_write, result_read, result_write) < 3:
             raise ValueError("generated Q54 fixture and result pipes require descriptors >=3")
         (client_argv, client_fds), (eval_argv, eval_fds) = _generated_q54_role_args(
-            probe, mode=_GENERATED_Q54_MODE, evaluator_threads=1, resources=resources, deadline=deadline,
+            probe, mode=_GENERATED_Q54_FRESH_TAIL_MODE if fresh_tail else _GENERATED_Q54_MODE,
+            evaluator_threads=1, resources=resources, deadline=deadline,
             request_read=request_read, request_write=request_write, reply_read=reply_read, reply_write=reply_write,
             plan_fd=plan, scratch_fd=scratch_fd,
         )
@@ -413,17 +416,20 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
 
 
 def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, resources, deadline,
-                             assessment_bytes):
+                             assessment_bytes, fresh_tail=False):
     """Return private slots to the caller that owns this scope and work deadline."""
     import numpy as np
 
-    from examples.benchmarks.openfhe_fixed_upstream import _CLIENT_PIN, _PROVIDER_PIN, _require_generated_payload
+    from examples.benchmarks.openfhe_fixed_upstream import (
+        _CLIENT_PIN, _FRESH_TAIL_FIXTURE_PIN, _FRESH_TAIL_PLAN_PIN, _PROVIDER_PIN, _require_generated_payload,
+    )
 
     if sys.platform != "darwin" or type(deadline) not in (int, float) or not 0 < deadline < float("inf"):
         raise ValueError("generated Q54 requires Darwin and a shared resource deadline")
     if type(fixture) is not bytes:
         raise ValueError("generated Q54 requires an immutable client fixture")
-    _require_generated_payload(fixture, _CLIENT_PIN, "client fixture")
+    fixture_pin, plan_pin = (_FRESH_TAIL_FIXTURE_PIN, _FRESH_TAIL_PLAN_PIN) if fresh_tail else (_CLIENT_PIN, _PROVIDER_PIN)
+    _require_generated_payload(fixture, fixture_pin, "client fixture")
     # Four Darwin pipe queues at a conservative 512 KiB each (XNU's
     # BIG_PIPE_SIZE is 64 KiB), plus 64 KiB for native stream/codec buffers
     # and 8 KiB for the bounded client stdout stream.
@@ -437,8 +443,8 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
         raise ValueError("generated Q54 role buffers exceed the quoted allowances")
 
     staged = _measure_generated_q54_roles(
-        probe, fixture, plan_path, scratch_fd, _PROVIDER_PIN, quote["minimum_scratch_disk_bytes"],
-        resources, deadline,
+        probe, fixture, plan_path, scratch_fd, plan_pin, quote["minimum_scratch_disk_bytes"],
+        resources, deadline, **({"fresh_tail": True} if fresh_tail else {}),
     )
     return np.frombuffer(memoryview(staged).toreadonly()[:_Q54_RESULT_BYTES], dtype="<f8")
 

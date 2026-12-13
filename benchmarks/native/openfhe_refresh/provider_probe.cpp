@@ -2081,8 +2081,25 @@ constexpr pllm::openfhe::RecordDigest q54_generated_plan_digest{
 constexpr char q54_generated_fixture_digest[] = "ca44d0ca9cafeda3534c892b443357d6c311cab241dd7d460958f3e89e56d53c";
 
 [[maybe_unused]] constexpr GeneratedEpoch q54_epoch{121, 120, 1, "pllm-openfhe-generated-q54-epoch-v1:", "generated Q54"};
+constexpr GeneratedEpoch q54_fresh_epoch{119, 118, 1, "pllm-openfhe-generated-q54-fresh-tail-epoch-v1:", "generated Q54 fresh tail"};
+constexpr std::size_t q54_fresh_plan_bytes = 3640120;
+constexpr std::size_t q54_fresh_fixture_bytes = 3 * refresh_slots * sizeof(double);
+constexpr pllm::openfhe::RecordDigest q54_fresh_plan_digest{
+    0x2d, 0xe6, 0x0c, 0xd4, 0x94, 0xac, 0xd9, 0xb6, 0x00, 0x0c, 0xc3, 0x85, 0xf2, 0x7a, 0x12, 0xff,
+    0x56, 0xd1, 0xa7, 0x44, 0x39, 0x96, 0xd4, 0x31, 0xc2, 0x67, 0x8f, 0x38, 0x3b, 0xeb, 0x18, 0x16,
+};
+constexpr char q54_fresh_fixture_digest[] = "6a2cf370a25648b0971f369230a03cb3e5d2b79367aa6f4bbd7633473c0b8598";
 constexpr PackedBlock q54_block{2, 1, true, true, true};
 constexpr uint16_t q54_source_towers = 54, q54_norm_towers = 45, q54_qkv_towers = 44, q54_skip_towers = 20;
+
+const auto& q54_plan_digest(bool fresh_tail) {
+    return fresh_tail ? q54_fresh_plan_digest : q54_generated_plan_digest;
+}
+
+std::vector<uint32_t> q54_key_indices(const CryptoContext<DCRTPoly>& context, bool fresh_tail) {
+    return operator_indices(context, refresh_slots, false, 0,
+                            fresh_tail ? UnaryMode::PostMlp42 : UnaryMode::Continuation);
+}
 
 struct Q54PhaseShape {
     uint16_t rows, prefix, append;
@@ -2099,11 +2116,11 @@ void append_u16_le(std::string& bytes, uint16_t word) {
     bytes.push_back(static_cast<char>(word >> 8));
 }
 
-[[maybe_unused]] std::string q54_admission_binding() {
-    // Selector 1 fixes the remaining CKKS choices: REAL, FLEXIBLEAUTO,
-    // HYBRID, uniform ternary secret and the continuation packed schedule.
-    std::string bytes = std::string(1, '\x01') + digest_hex(q54_generated_plan_digest) +
-                        q54_generated_fixture_digest;
+[[maybe_unused]] std::string q54_admission_binding(bool fresh_tail = false) {
+    // Both selectors fix the remaining CKKS choices. Selector 2 admits
+    // only fresh Q20 operands and the MLP-only key cadence.
+    std::string bytes = std::string(1, fresh_tail ? '\x02' : '\x01') + digest_hex(q54_plan_digest(fresh_tail)) +
+                        (fresh_tail ? q54_fresh_fixture_digest : q54_generated_fixture_digest);
     const auto append = [&](uint16_t word) { append_u16_le(bytes, word); };
     const auto& profile = continuation_extra_tower_profile;
     static_assert(composed_ring == (1U << 17));
@@ -2120,9 +2137,13 @@ void append_u16_le(std::string& bytes, uint16_t word) {
             append(position);
         }
     }
-    for (const auto towers : {uint32_t{q54_source_towers}, uint32_t{q54_norm_towers}, uint32_t{q54_qkv_towers},
-                              q54_block.score_towers(), q54_block.value_towers(), q54_block.residual_towers() + 1,
-                              q54_block.residual_towers(), post_mlp_norm_towers, entry_towers}) {
+    if (!fresh_tail) {
+        for (const auto towers : {uint32_t{q54_source_towers}, uint32_t{q54_norm_towers}, uint32_t{q54_qkv_towers},
+                                  q54_block.score_towers(), q54_block.value_towers(), q54_block.residual_towers() + 1}) {
+            append(towers);
+        }
+    }
+    for (const auto towers : {q54_block.residual_towers(), post_mlp_norm_towers, entry_towers}) {
         append(towers);
     }
     return bytes;
@@ -2184,7 +2205,8 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
 }
 
 [[maybe_unused]] GeneratedQ54Plan read_generated_q54_plan(std::istream& wire,
-                                                         const CryptoContext<DCRTPoly>& context) {
+                                                          const CryptoContext<DCRTPoly>& context,
+                                                          bool fresh_tail = false) {
     const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto& profile = continuation_extra_tower_profile;
     const auto& basis = params->GetElementParams()->GetParams();
@@ -2197,42 +2219,68 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
             "wrong generated Q54 context");
     check_continuation_scales(context, profile.scale_modulus);
     require_no_evaluation_keys();
-    const auto bytes = read_generated_payload(wire, q54_generated_plan_bytes, digest_hex(q54_generated_plan_digest).c_str(),
+    const auto bytes = read_generated_payload(wire, fresh_tail ? q54_fresh_plan_bytes : q54_generated_plan_bytes,
+                                               digest_hex(q54_plan_digest(fresh_tail)).c_str(),
                                                "generated Q54 provider plan pin differs");
     std::istringstream plan(bytes, std::ios::binary);
-    return decode_generated_q54_plan(plan, context);
+    if (!fresh_tail) {
+        return decode_generated_q54_plan(plan, context);
+    }
+    constexpr char manifest[] = "pllm/ckks-generated-q54-fresh-tail/v1";
+    char header[sizeof(manifest)]{};
+    require(static_cast<bool>(plan.read(header, sizeof(header))) && std::memcmp(header, manifest, sizeof(header)) == 0,
+             "wrong generated Q54 fresh-tail manifest");
+    // The exact full-plan digest above already pins both SHA-256 provenance
+    // words and the byte-identical continuation tail which follows them.
+    plan.ignore(64);
+    GeneratedQ54Plan result;
+    read_leveled_tail(plan, context, q54_key_indices(context, true), two_decode_phases, UnaryMode::Continuation,
+                      result.residual_normalization, result.silu, result.mlp, 114, true);
+    pllm::openfhe::require_end_of_key_stream(plan);
+    return result;
 }
 
 class GeneratedQ54ClientFixture {
 public:
     GeneratedQ54ClientFixture(const GeneratedQ54ClientFixture&) = delete;
     GeneratedQ54ClientFixture(GeneratedQ54ClientFixture&& other) noexcept
-        : bytes_(std::exchange(other.bytes_, {})) {}
+        : bytes_(std::exchange(other.bytes_, {})), fresh_tail_(other.fresh_tail_) {}
+
+    bool fresh_tail() const { return fresh_tail_; }
 
     std::string take() && {
-        require(bytes_.size() == q54_generated_fixture_bytes, "generated Q54 client fixture already spent");
+        require(bytes_.size() == (fresh_tail_ ? q54_fresh_fixture_bytes : q54_generated_fixture_bytes),
+                "generated Q54 client fixture already spent");
         return std::exchange(bytes_, {});
     }
 
 private:
-    friend GeneratedQ54ClientFixture read_generated_q54_client_fixture(std::istream& wire);
-    explicit GeneratedQ54ClientFixture(std::string bytes) : bytes_(std::move(bytes)) {}
+    friend GeneratedQ54ClientFixture read_generated_q54_client_fixture(std::istream& wire, bool fresh_tail);
+    GeneratedQ54ClientFixture(std::string bytes, bool fresh_tail)
+        : bytes_(std::move(bytes)), fresh_tail_(fresh_tail) {}
     std::string bytes_;
+    bool fresh_tail_;
 };
 
-[[maybe_unused]] GeneratedQ54ClientFixture read_generated_q54_client_fixture(std::istream& wire) {
+[[maybe_unused]] GeneratedQ54ClientFixture read_generated_q54_client_fixture(std::istream& wire, bool fresh_tail = false) {
     return GeneratedQ54ClientFixture(read_generated_payload(
-        wire, q54_generated_fixture_bytes, q54_generated_fixture_digest, "generated Q54 client fixture pin differs"));
+        wire, fresh_tail ? q54_fresh_fixture_bytes : q54_generated_fixture_bytes,
+        fresh_tail ? q54_fresh_fixture_digest : q54_generated_fixture_digest, "generated Q54 client fixture pin differs"),
+        fresh_tail);
 }
 
-enum class Q54RequestOperand : uint32_t { Source, Skip };
+enum class Q54RequestOperand : uint32_t { Source, Skip, FreshResidual };
 
 uint32_t q54_request_frame(uint32_t phase, Q54RequestOperand operand) {
     require(phase < two_decode_phases, "invalid Q54 request phase");
+    if (operand == Q54RequestOperand::FreshResidual) {
+        return 0x51353440U + phase;
+    }
     return 0x51353400U + 2 * phase + static_cast<uint32_t>(operand);
 }
 
 uint32_t q54_request_towers(Q54RequestOperand operand) {
+    static_assert(q54_skip_towers == post_mlp_input_towers);
     return operand == Q54RequestOperand::Source ? q54_source_towers : q54_skip_towers;
 }
 
@@ -2276,6 +2324,7 @@ pllm::openfhe::ReplyTranscript::Inputs consume_generated_q54_fixture(
     GeneratedQ54ClientFixture verified, const WriteOperand& write_operand) {
     // C++17 istringstream copies its string. Borrow the sole verified
     // allocation and read one operand into slot workspace at a time.
+    const bool fresh_tail = verified.fresh_tail();
     auto bytes = std::move(verified).take();
     class FixtureBuffer : public std::streambuf {
     public:
@@ -2294,9 +2343,13 @@ pllm::openfhe::ReplyTranscript::Inputs consume_generated_q54_fixture(
             }
             return write_operand(phase, operand, slots);
         };
-        const auto source = next(Q54RequestOperand::Source);
-        const auto skip = next(Q54RequestOperand::Skip);
-        inputs[phase] = pllm::openfhe::bind_q54_reply_inputs(source, skip);
+        if (fresh_tail) {
+            inputs[phase] = next(Q54RequestOperand::FreshResidual);
+        } else {
+            const auto source = next(Q54RequestOperand::Source);
+            const auto skip = next(Q54RequestOperand::Skip);
+            inputs[phase] = pllm::openfhe::bind_q54_reply_inputs(source, skip);
+        }
     }
     pllm::openfhe::require_end_of_key_stream(fixture);
     return inputs;
@@ -2411,9 +2464,11 @@ private:
 };
 
 pllm::openfhe::ReplyTranscript q54_reply_transcript(
-    const CryptoContext<DCRTPoly>& context, const pllm::openfhe::RecordDigest& session, const std::string& epoch) {
+    const CryptoContext<DCRTPoly>& context, const pllm::openfhe::RecordDigest& session, const std::string& epoch,
+    bool fresh_tail = false) {
     static_assert(two_decode_phases == pllm::openfhe::ReplyTranscript::phases);
-    return {"pllm/openfhe/q54-private-reply/v1:" + digest_hex(q54_generated_plan_digest) + digest_hex(session),
+    const auto domain = fresh_tail ? "pllm/openfhe/q54-fresh-tail-private-reply/v1:" : "pllm/openfhe/q54-private-reply/v1:";
+    return {domain + digest_hex(q54_plan_digest(fresh_tail)) + digest_hex(session),
             epoch, {ciphertext_basis(context, post_mlp_norm_towers), ciphertext_basis(context, entry_towers)}};
 }
 
@@ -2429,10 +2484,10 @@ void retire_q54_reply_pair(pllm::openfhe::ReplySpool& spool, const CryptoContext
     });
 }
 
-class GeneratedQ54Prefix {
+class GeneratedQ54Evaluator {
 public:
-    GeneratedQ54Prefix(std::istream& plan, const CryptoContext<DCRTPoly>& context)
-        : plan_(read_generated_q54_plan(plan, context)), context_(context) {}
+    GeneratedQ54Evaluator(std::istream& plan, const CryptoContext<DCRTPoly>& context, bool fresh_tail)
+        : plan_(read_generated_q54_plan(plan, context, fresh_tail)), context_(context), fresh_tail_(fresh_tail) {}
 
     // Dormant role seam: caller must supply an admission-bound session,
     // the matching key owner and a bounded private reply transport.
@@ -2442,7 +2497,7 @@ public:
         require(!spent_, "Q54 evaluator already spent");
         spent_ = true;
         try {
-            pllm::openfhe::ReplySpool spool(q54_reply_transcript(context_, session, keys.tag()));
+            pllm::openfhe::ReplySpool spool(q54_reply_transcript(context_, session, keys.tag(), fresh_tail_));
             for (uint32_t phase = 0; phase < two_decode_phases; ++phase) {
                 evaluate_phase(keys, request, spool, phase);
             }
@@ -2461,9 +2516,18 @@ public:
 
 private:
     void evaluate_phase(ContinuationKeys& keys, std::istream& request, pllm::openfhe::ReplySpool& spool, uint32_t phase) {
+        tail_retirement_.require_retired();
+        pllm::openfhe::RecordDigest input{};
+        auto residual = fresh_tail_
+            ? read_q54_request_operand(request, context_, keys.tag(), phase, Q54RequestOperand::FreshResidual, &input)
+            : evaluate_prefix(keys, request, phase, input);
+        evaluate_tail(keys, spool, phase, input, std::move(residual));
+    }
+
+    Ciphertext<DCRTPoly> evaluate_prefix(ContinuationKeys& keys, std::istream& request, uint32_t phase,
+                                         pllm::openfhe::RecordDigest& request_digest) {
         const auto& context = context_;
         require(kv_.empty() == (phase == 0), "Q54 prefix ownership differs");
-        tail_retirement_.require_retired();
         const auto& epoch = keys.tag();
         pllm::openfhe::RecordDigest source{}, skip{};
         const auto binding = q54_binding(q54_generated_plan_digest, epoch, phase, Q54Custody::Kind::Kv);
@@ -2491,7 +2555,15 @@ private:
                               final_phase, read_skip, &residual, std::move(qkv), &keys, &kv_, &binding);
         require(kv_.empty() == final_phase && !cache[0].key && !cache[0].value,
                 "Q54 KV retirement differs");
-        const auto tail_binding = q54_binding(q54_generated_plan_digest, epoch, phase, Q54Custody::Kind::Residual);
+        request_digest = pllm::openfhe::bind_q54_reply_inputs(source, skip);
+        return residual;
+    }
+
+    void evaluate_tail(ContinuationKeys& keys, pllm::openfhe::ReplySpool& spool, uint32_t phase,
+                       const pllm::openfhe::RecordDigest& input, Ciphertext<DCRTPoly> residual) {
+        const auto& context = context_;
+        const auto& epoch = keys.tag();
+        const auto tail_binding = q54_binding(q54_plan_digest(fresh_tail_), epoch, phase, Q54Custody::Kind::Residual);
         GeneratedQ54TailInput tail(context, tail_binding, std::move(residual));
         tail_retirement_.track(tail);
         keys.enter(KeyStage::Mlp);
@@ -2509,13 +2581,13 @@ private:
             });
         tail_retirement_.require_retired();
         tail_retirement_.track_replies(replies);
-        retire_q54_reply_pair(spool, context, epoch, phase,
-                              pllm::openfhe::bind_q54_reply_inputs(source, skip), std::move(replies));
+        retire_q54_reply_pair(spool, context, epoch, phase, input, std::move(replies));
         tail_retirement_.require_retired();
     }
 
     GeneratedQ54Plan plan_;
     CryptoContext<DCRTPoly> context_;
+    const bool fresh_tail_;
     GeneratedQ54Kv kv_;
     GeneratedQ54TailRetirement tail_retirement_;
     bool spent_ = false;
@@ -2631,13 +2703,14 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
 
 // The private role boundary owns these descriptors before endpoint work.
 [[maybe_unused]] StagedQ54Result generated_q54_client(
-    std::istream& client_fixture, OwnedProbeFd& send_fd, OwnedProbeFd& receive_fd) {
-    auto fixture = read_generated_q54_client_fixture(client_fixture);
+    std::istream& client_fixture, OwnedProbeFd& send_fd, OwnedProbeFd& receive_fd, bool fresh_tail = false) {
+    auto fixture = read_generated_q54_client_fixture(client_fixture, fresh_tail);
     require(client_fixture.eof() && !client_fixture.bad(), "generated Q54 client fixture did not reach EOF");
     const auto context = prepare_identity_context("generated Q54 client", false);
     pllm::openfhe::PipeInputBuffer reply_buffer(receive_fd.get());
     std::istream reply(&reply_buffer);
-    const auto admission = q54_epoch.read_admission(reply, q54_admission_binding());
+    const auto& epoch = fresh_tail ? q54_fresh_epoch : q54_epoch;
+    const auto admission = epoch.read_admission(reply, q54_admission_binding(fresh_tail));
     auto keys = context->KeyGen();
     require(keys.good(), "generated Q54 key generation failed");
     keys.publicKey.reset();
@@ -2646,14 +2719,13 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     pllm::openfhe::ReplyTranscript::Inputs inputs;
     {
         GeneratedQ54Output request(send_fd.get());
-        session = q54_epoch.bind_client(request.stream(), reply, admission, tag);
-        write_refresh_keys(request.stream(), keys.secretKey,
-                           operator_indices(context, refresh_slots, false, 0, UnaryMode::Continuation), true);
+        session = epoch.bind_client(request.stream(), reply, admission, tag);
+        write_refresh_keys(request.stream(), keys.secretKey, q54_key_indices(context, fresh_tail), true);
         inputs = write_generated_q54_request(request.stream(), std::move(fixture), keys.secretKey);
         request.finish();
         send_fd.close_checked("could not close generated Q54 request writer");
     }
-    auto staged = stage_generated_q54_reply(reply, q54_reply_transcript(context, session, tag), inputs,
+    auto staged = stage_generated_q54_reply(reply, q54_reply_transcript(context, session, tag, fresh_tail), inputs,
         [&] { receive_fd.close_checked("could not close generated Q54 reply descriptor"); },
         [&](std::istream& frame, uint32_t index) {
             const auto towers = index % 2 == 0 ? post_mlp_norm_towers : entry_towers;
@@ -2667,24 +2739,25 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
 }
 
 [[maybe_unused]] void generated_q54_evaluator(
-    OwnedProbeFd& plan_fd, OwnedProbeFd& scratch, OwnedProbeFd& receive_fd, OwnedProbeFd& send_fd) {
+    OwnedProbeFd& plan_fd, OwnedProbeFd& scratch, OwnedProbeFd& receive_fd, OwnedProbeFd& send_fd, bool fresh_tail) {
     const auto context = prepare_identity_context("generated Q54 evaluator", true);
     pllm::openfhe::PipeInputBuffer plan_buffer(plan_fd.get());
     std::istream plan(&plan_buffer);
-    GeneratedQ54Prefix evaluator(plan, context);
+    GeneratedQ54Evaluator evaluator(plan, context, fresh_tail);
     require(plan.eof() && !plan.bad(), "generated Q54 provider plan did not reach EOF");
     plan_fd.close_checked("could not close generated Q54 provider plan descriptor");
     select_generated_scratch(scratch.get(), "insufficient temporary disk space for generated Q54 custody",
                              "could not select pinned generated Q54 scratch directory", false);
     // Dedicated evaluator process: cwd now pins the same directory.
     scratch.close_checked("could not close generated Q54 scratch descriptor");
-    const auto indices = operator_indices(context, refresh_slots, false, 0, UnaryMode::Continuation);
+    const auto indices = q54_key_indices(context, fresh_tail);
     pllm::openfhe::PipeInputBuffer request_buffer(receive_fd.get());
     std::istream request(&request_buffer);
     GeneratedQ54Output reply(send_fd.get());
-    const auto binding = q54_epoch.bind_evaluator_session(q54_admission_binding(), request, reply.stream());
+    const auto& epoch = fresh_tail ? q54_fresh_epoch : q54_epoch;
+    const auto binding = epoch.bind_evaluator_session(q54_admission_binding(fresh_tail), request, reply.stream());
     {
-        ContinuationKeys keys(request, context, indices, 0, binding.tag);
+        ContinuationKeys keys(request, context, indices, fresh_tail ? two_decode_phases : 0, binding.tag);
         evaluator.evaluate(keys, request, reply.stream(), binding.session,
             [&] { receive_fd.close_checked("could not close generated Q54 request descriptor"); });
     }
@@ -3534,7 +3607,7 @@ void check_residual(const double* inputs, double* decoded) {
 #ifdef __APPLE__
 // Private standalone-bin ABI. After numeric validation, adopt every owned
 // descriptor before any fallible work; stdio belongs to the process.
-extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive) noexcept {
+extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive, bool fresh_tail) noexcept {
     try {
         require_generated_q54_owned_fds(std::array{send, receive});
         OwnedProbeFd send_fd(send), receive_fd(receive);
@@ -3544,7 +3617,7 @@ extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive) no
         pllm::openfhe::PipeInputBuffer fixture_buffer(STDIN_FILENO);
         std::istream fixture(&fixture_buffer);
         GeneratedQ54Output result(STDOUT_FILENO);
-        const auto staged = generated_q54_client(fixture, send_fd, receive_fd);
+        const auto staged = generated_q54_client(fixture, send_fd, receive_fd, fresh_tail);
         write_generated_q54_slots(result.stream(), staged);
         result.finish();
         return 0;
@@ -3553,7 +3626,8 @@ extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive) no
     }
 }
 
-extern "C" int pllm_openfhe_probe_generated_q54_evaluator(int plan, int scratch, int receive, int send) noexcept {
+extern "C" int pllm_openfhe_probe_generated_q54_evaluator(int plan, int scratch, int receive, int send,
+                                                         bool fresh_tail) noexcept {
     try {
         require_generated_q54_owned_fds(std::array{plan, scratch, receive, send});
         OwnedProbeFd plan_fd(plan), scratch_fd(scratch), receive_fd(receive), send_fd(send);
@@ -3563,7 +3637,7 @@ extern "C" int pllm_openfhe_probe_generated_q54_evaluator(int plan, int scratch,
         for (const auto fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
             require_generated_q54_null(fd);
         }
-        generated_q54_evaluator(plan_fd, scratch_fd, receive_fd, send_fd);
+        generated_q54_evaluator(plan_fd, scratch_fd, receive_fd, send_fd, fresh_tail);
         return 0;
     } catch (...) {
         return 1;
