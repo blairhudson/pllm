@@ -1,0 +1,127 @@
+from dataclasses import replace
+from fractions import Fraction as F
+
+import pytest
+
+from examples.benchmarks import openfhe_q54_execution_error as bound
+
+
+@pytest.fixture(scope="module")
+def replay():
+    return bound.generated_replay()
+
+
+def test_generated_heads_bind_phase_input_and_physical_switch_uses(replay):
+    assert [(h.phase.prefix, h.phase.active_rows, h.index) for h in replay.heads] == [
+        (4, 4, 0), (4, 4, 1), (5, 1, 0), (5, 1, 1), (6, 1, 0), (6, 1, 1),
+    ]
+    assert all(len({getattr(h.phase, field) for h in replay.heads}) == 3
+               for field in ("program", "source", "skip"))
+    # Independent hand expansion of the 4/8/16 window. Offsets are
+    # full-embedding displacements, including across packed boundaries.
+    expected_value = [
+        (126, 0, 0, (0, 4, 8, 12, 16, 20, 24, 28)),
+        (127, 0, 625, (0, 8, 16, 24)),
+        (129, 0, 625, (4, 20)),
+        (130, 0, 625, (0, 16)),
+        (132, 0, 625, (12,)),
+        (132, 1, 625, (8,)),
+        (132, 2, 625, (4,)),
+        (132, 3, 625, (0,)),
+    ]
+    for h in replay.heads:
+        assert [(s.site, s.substep, s.key_index, tuple(sorted(s.offsets))) for s in h.switches[:8]] == expected_value
+        assert {(s.towers, s.degree) for s in h.switches[:8]} == {(24, 2)}
+        assert (h.switches[8].site, h.switches[8].towers, h.switches[8].degree) == (138, 22, 2)
+        assert [(s.rotation, s.towers, s.degree) for s in h.switches[9:]] == [(32, 21, 1)] * 7 + [(256, 21, 2)] * 7
+        assert [(s.site, s.substep, s.towers, s.degree, s.key_index)
+                for op in h.reciprocal for s in op.rotations] == [
+            (ssa, substep, 27, 1, 625)
+            for ssa, substep in ((104, 0), (106, 0), (107, 0), (109, 0), (109, 1), (109, 2), (109, 3))
+        ]
+    for j in (2046, 4094, bound.N // 2 - 2):
+        for sign in (+1, -1):
+            for delta in (4, 8, 16, 28):
+                period = bound.N // 2
+                rotated = sign * pow(5, (j + delta) % period, 2 * bound.N) % (2 * bound.N)
+                assert rotated == sign * pow(5, j, 2 * bound.N) * pow(5, delta, 2 * bound.N) % (2 * bound.N)
+                if (j + delta) % period >= 4096:
+                    assert rotated != sign * pow(5, (j + delta) % 4096, 2 * bound.N) % (2 * bound.N)
+    assert len(bound.cut_sites(replay)) == 15  # V reused across heads, never across phases.
+
+
+def test_missing_wrong_phase_and_empirical_float_radii_refuse(replay):
+    valid = dict.fromkeys(bound.cut_sites(replay), 0)
+    phase, head, ssa, digest = next(iter(valid))
+    site = (phase, head, ssa, digest)
+    missing = valid.copy()
+    del missing[site]
+    with pytest.raises(ValueError, match="missing or mismatched"):
+        bound.conditional_rows(replay, missing)
+    with pytest.raises(ValueError, match="missing or mismatched"):
+        bound.conditional_rows(replay, {**missing, (replace(phase, source="0" * 64), head, ssa, digest): 0})
+    with pytest.raises(ValueError, match="missing or mismatched"):
+        bound.conditional_rows(replay, {**missing, (replace(phase, prefix=5), head, ssa, digest): 0})
+    with pytest.raises(ValueError, match="missing or mismatched"):
+        bound.conditional_rows(replay, {**missing, (phase, head, ssa, "0" * 64): 0})
+    for invalid in (0.0, float("nan"), "verified", False, F(-1, 1000)):
+        with pytest.raises(ValueError, match="exact nonnegative"):
+            bound.conditional_rows(replay, {**valid, site: invalid})
+    with pytest.raises(ValueError, match="centered-wrap"):
+        bound.conditional_rows(replay, {**valid, site: 2**1100})
+
+
+def test_wrong_delayed_state_refuses_before_numerical_accounting(monkeypatch):
+    schedule = bound.upstream._delayed_value_schedule
+
+    def wrong(program):
+        steps = schedule(program)
+        return (*steps[:-1], replace(steps[-1], reduce_after=False))
+
+    # Mutate the consumer-side schedule, leaving the shared verifier intact.
+    check = bound._value_switches
+    monkeypatch.setattr(bound, "_value_switches", lambda program, _: check(program, wrong(program)))
+    with pytest.raises(ValueError, match="state or reduction order"):
+        bound.generated_replay()
+
+
+def test_changed_key_ownership_source_refuses():
+    source = bound._PROVIDER.read_text()
+    changed = source.replace("registered.use_count() == 2", "registered.use_count() == 1")
+    assert changed != source
+    with pytest.raises(ValueError, match="audited Q54 source region differs: void require_loaded_attention_keys"):
+        bound._check_source(changed)
+
+
+def test_conservative_rounding_and_same_sign_window():
+    assert bound._l2_upper((F(3), F(4))) == 5
+    assert bound._l2_upper((bound.UNIT, bound.UNIT)) == 2 * bound.UNIT
+    assert bound._routed_l2(tuple(range(0, 32, 4))) == 2
+    with pytest.raises(ValueError, match="alias"):
+        bound._routed_l2((0, bound.N // 2))
+    assert bound._switch_l2(24, 2) == bound._switch_l2(24, 1) / bound.D
+
+
+def test_six_row_budget_and_adjacent_thresholds(replay):
+    sites = bound.cut_sites(replay)
+    baseline = bound.conditional_rows(replay, dict.fromkeys(sites, 0))
+    assert list(map(bound._ceil_units, baseline)) == [
+        173560616, 173561338, 173559665, 173558977, 280820206, 279824618,
+    ]
+    for active, last_passing in (((2,), 589094689), ((103,), 106904768),
+                                 ((125,), 907540877), (bound.CUTS, 95011479)):
+        def cost(units):
+            radii = {site: units * bound.UNIT if site[2] in active else 0 for site in sites}
+            return max(bound.conditional_rows(replay, radii))
+
+        assert cost(last_passing) <= bound.upstream.UPSTREAM_L2 < cost(last_passing + 1)
+
+
+def test_degree_one_reciprocal_discriminator(replay):
+    last_passing = 37000842
+    passing = max(bound.reciprocal_rows(replay, last_passing * bound.UNIT))
+    missing = max(bound.reciprocal_rows(replay, (last_passing + 1) * bound.UNIT))
+    generic = bound._routed_l2((0,)) * bound._switch_l2(27, 1)
+    assert passing <= bound.upstream.UPSTREAM_L2 < missing
+    assert generic > 46 * last_passing * bound.UNIT
+    assert bound._ceil_units(max(bound.reciprocal_rows(replay, generic))) == 33625215289
