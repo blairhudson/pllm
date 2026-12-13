@@ -538,6 +538,37 @@ Only leveled operations for public rotation-index lookup are enabled;
 PKE is disabled and evaluation-key registries must stay empty. No
 encrypted source, skip, KV or tail stage executes in this check.
 
+### Frozen b32bf1cd generated-only results
+
+At `b32bf1cd7a683d51fbfc4a22a153a950d8c1f2d1` (tree
+`5e4b141b57494654cacd48400670d751234cdbcc`), Orca `msg_75d200771aac`
+recorded both checks passing serially under the isolated supervisor above.
+With `run=target/q54-parser-build.DU3v8pwr/source/target/q54-parser.kh2JGJo5`
+resolved to an absolute path from the custody worktree, the supervised commands
+used `/dev/null` stdin and `cwd=$run/scratch`:
+
+```sh
+/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run/scratch" \
+  /usr/bin/timeout -k 10 600 "$run/q54-parser" check_q54_generated_parser \
+  "$run/inputs/provider.plan" "$run/inputs/client.fixture"
+/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run/scratch" \
+  /usr/bin/timeout -k 10 600 "$run/q54-parser" check_generated_q54_reply_retirement
+```
+
+| Selector | Sampled aggregate RSS peak (B) | Minimum available (B) |
+| --- | ---: | ---: |
+| `check_q54_generated_parser` | 813,809,664 | 16,013,590,528 |
+| `check_generated_q54_reply_retirement` | 595,623,936 | 16,201,809,920 |
+
+Both exited zero with exactly `PASS <selector>` + LF + EOF, normal pressure,
+and zero growth in both swap used and Mach swapouts. Both had acknowledged
+reap, process-group `ESRCH`, monitor join, and terminal acceptance. Scratch
+was clean; frozen source, binary and map pins held, and parser input modes,
+sizes and digests matched before and after. Private `<selector>.stdout` and
+`<selector>.report.json` remain in `run`. This qualifies the two no-key
+selectors (including stale-session reply refusal) at this pin; standalone
+Rust role-shape and encrypted parity remain pending.
+
 ### Dormant generated evaluator
 
 The frozen `a0844a3bef008aeec6f05e525f384487cb962167`
