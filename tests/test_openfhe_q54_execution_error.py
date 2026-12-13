@@ -82,7 +82,7 @@ def test_wrong_delayed_state_refuses_before_numerical_accounting(monkeypatch):
     check = bound._value_switches
     monkeypatch.setattr(bound, "_value_switches", lambda program, _: check(program, wrong(program)))
     with pytest.raises(ValueError, match="state or reduction order"):
-        bound.generated_replay()
+        bound._regenerate_replay.__wrapped__(bound._PROVIDER.read_text())
 
 
 def test_changed_key_ownership_source_refuses():
@@ -91,6 +91,31 @@ def test_changed_key_ownership_source_refuses():
     assert changed != source
     with pytest.raises(ValueError, match="audited Q54 source region differs: void require_loaded_attention_keys"):
         bound._check_source(changed)
+
+
+@pytest.mark.parametrize("before,after,region", [
+    ("|| ssa == 133);", "|| ssa == 132);", "remap_q54_delayed_attention"),
+    ("order.begin() + 43", "order.begin() + 42", "q54_reordered_attention_order"),
+    ("held.size() == 2", "held.size() == 1", "admit_q54_reordered_attention"),
+])
+def test_changed_native_delayed_contract_refuses_even_after_cache(replay, monkeypatch, before, after, region):
+    source = bound._PROVIDER.read_text()
+    changed = source.replace(before, after)
+    assert changed != source
+    monkeypatch.setattr(bound.Path, "read_text", lambda path: changed)
+    with pytest.raises(ValueError, match=f"audited Q54 source region differs: .*{region}"):
+        bound.reciprocal_rows(replay, 0)
+
+
+def test_substituted_replay_refuses_before_arithmetic(replay):
+    head = replay.heads[0]
+    stripped = replace(head, reciprocal=tuple(replace(op, rotations=()) for op in head.reciprocal))
+    forged = replace(replay, heads=(stripped, *replay.heads[1:]))
+    with pytest.raises(ValueError, match="differs from trusted"):
+        bound.reciprocal_rows(forged, 1)
+    forged = replace(replay, clear_rows=(F(0),) * 6)
+    with pytest.raises(ValueError, match="differs from trusted"):
+        bound.conditional_rows(forged, dict.fromkeys(bound.cut_sites(forged), 0))
 
 
 def test_conservative_rounding_and_same_sign_window():

@@ -17,8 +17,10 @@ within the existing scale window, product/alignment drift <=2e-12
 No caller digest, status bit, or measurement is accepted as evidence.
 """
 
+from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction as F
+from functools import cache
 from hashlib import sha256
 from math import prod
 from pathlib import Path
@@ -45,6 +47,16 @@ _OWNERSHIP_PINS = (
      "feeecacecb08556c63033c5756b389cf616c27a4635e1d5d5f9003815e721fa3"),
     ("write_generated_q54_request(", "\n}",
      "af1ac6d1b170827326c0231f6644f540d4340cca06792e19b3882a9a682d8ab3"),
+    ("Q54AttentionOrder q54_reordered_attention_order()", "\n}",
+     "d9dca520a3fc268b7c71b39b7d11a9cc79d6eb2d4ea866b102edfd44f5a9c055"),
+    ("Q54ReorderedAttention remap_q54_delayed_attention(", "\n}",
+     "4089e2a3bbaec614cdcbaef653946ad0f29062bddad3939bdb3d3bcc1fb9428f"),
+    ("uint32_t admit_q54_reordered_attention(", "\n}",
+     "0b12e0668fa89bfe181410d8239b727953fa668158bb593173929b7fc99d9f5e"),
+    ("class Q54DelayedAttentionFixture {", "\n};",
+     "2f6da8394d2d13e9462a722afc74b9797c058e3175181617516c341848f9a849"),
+    ("uint32_t admit_packed_liveness(", "\n}",
+     "363a64e26db2da1776291e238aea35c7c643b4c7cc9049b08b7b161244e22544"),
 )
 MISSING_EXECUTION_EVIDENCE = (
     "independent execution binding and completion for all six reordered heads, including "
@@ -218,8 +230,9 @@ def _projection(diagonals):
     return projection, switches
 
 
-def generated_replay():
-    _check_source(_PROVIDER.read_text())
+@cache
+def _regenerate_replay(source):
+    _check_source(source)
     staged, binding, skip = upstream._generated_composition_operands()
     candidate = upstream._checked_generated_candidate(staged, binding, skip)
     upstream._split_generated_candidate(candidate)  # verify both exact full-arm wire pins
@@ -280,6 +293,19 @@ def generated_replay():
                   and all(tuple(h["live_towers"] for h in phase["delayed_value_logical_attention"]) == (412, 389)
                           for phase in report["phases"]), "delayed replay coverage or owner quote differs")
     return Replay(tuple(heads), projections, tuple(F(row["l2_upper"]) for row in report["rows"]))
+
+
+def generated_replay():
+    return deepcopy(_regenerate_replay(_PROVIDER.read_text()))
+
+
+def _trusted_replay(replay):
+    # Compare every field to independent source/wire regeneration. Use only
+    # the regenerated object for arithmetic, never the supplied containers.
+    generated = _regenerate_replay(_PROVIDER.read_text())
+    prior.require(type(replay) is Replay and replay == generated,
+                  "generated replay differs from trusted source and wire")
+    return generated
 
 
 def _switch_noise(towers):
@@ -411,6 +437,10 @@ def cut_sites(replay):
 
 def conditional_rows(replay, radii):
     """Evaluate a generated what-if; no caller-provided radii are verified."""
+    return _conditional_rows(_trusted_replay(replay), radii)
+
+
+def _conditional_rows(replay, radii):
     prior.require(radii.keys() == cut_sites(replay).keys(), "missing or mismatched phase/head/cut radii")
     prior.require(all(type(r) in (F, int) and r >= 0 for r in radii.values()),
                   "cut radii must be exact nonnegative rationals")
@@ -427,12 +457,13 @@ def conditional_rows(replay, radii):
 
 def reciprocal_rows(replay, switch_sup):
     """Isolate degree-one Q27 switch error; hold resident V and W exact."""
+    replay = _trusted_replay(replay)
     prior.require(type(switch_sup) in (F, int) and switch_sup >= 0,
                   "conditional switch sup must be an exact nonnegative rational")
     radii = dict.fromkeys(cut_sites(replay), 0)
     radii.update({(head.phase, head.index, 125, head.cut_digests[-1]): _reciprocal_radius(head, 0, switch_sup)
                   for head in replay.heads})
-    return conditional_rows(replay, radii)
+    return _conditional_rows(replay, radii)
 
 
 def main():
