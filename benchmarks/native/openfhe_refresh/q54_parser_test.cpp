@@ -367,6 +367,59 @@ auto synthetic_q54_operand(const CryptoContext<DCRTPoly>& context, const std::st
     return value;
 }
 
+void check_q54_rotation_parity_boundaries(const GeneratedQ54Plan& plan, const CryptoContext<DCRTPoly>& context) {
+    const std::string epoch(32, 'a');
+    const auto full = q54_admission_binding();
+    const auto parity = q54_admission_binding(false, false, false, true);
+    require(parity.front() == '\x05' && parity.substr(1) == full.substr(1), "wrong Q54 parity admission");
+    expect_refusal(context, "generated Q54 rotation parity requires full fixture",
+                   [] { q54_admission_binding(true, false, false, true); });
+    std::istringstream old_admission(std::string(1, q54_epoch.admit) + full + std::string(32, 'c'));
+    expect_refusal(context, "generated Q54 rotation parity evaluator binding mismatch",
+                   [&] { q54_parity_epoch.read_admission(old_admission, parity); });
+    const auto admission = parity + std::string(32, 'c');
+    const auto session = q54_parity_epoch.confirmation(admission, epoch);
+    const auto ordinary_reply = q54_reply_transcript(context, session, epoch);
+    const auto parity_reply = q54_reply_transcript(context, session, epoch, false, true);
+    require(q54_epoch.confirmation(admission, epoch) != session &&
+                ordinary_reply.root() != parity_reply.root() && ordinary_reply.bytes() == parity_reply.bytes(),
+            "wrong Q54 parity transcript separation");
+
+    // Mock lineage only. A live claim must additionally validate the registry and same operand.
+    const Q54ParityLineage lineage{&plan.attention.at(0), nullptr, session, generated_digest_bytes("public mock frame")};
+    const auto enter = [](auto& claim, const auto& binding, uint32_t head = 0) {
+        claim.enter(binding, 0, 0, head, 124, 127, 1);
+    };
+    Q54ParityClaim wrong_frame(lineage);
+    auto changed = lineage;
+    changed.source.front() ^= 1;
+    expect_refusal(context, "wrong Q54 parity frame or owner", [&] { enter(wrong_frame, changed); });
+    expect_refusal(context, "spent Q54 parity claim", [&] { enter(wrong_frame, lineage); });
+    Q54ParityClaim wrong_head(lineage);
+    expect_refusal(context, "wrong Q54 parity invocation", [&] { enter(wrong_head, lineage, 1); });
+    Q54ParityClaim claim(lineage);
+    enter(claim, lineage);
+    expect_refusal(context, "spent Q54 parity claim", [&] { enter(claim, lineage); });
+    expect_refusal(context, "missing Q54 rotation parity", [&] { claim.require_passed(); });
+
+    auto expected = synthetic_q54_operand(context, epoch, 23);
+    auto actual = expected->Clone();
+    require_q54_parity_metadata(expected, actual);
+    require_q54_parity_words(context, expected, actual);
+    auto& last = actual->GetElements().back().GetAllElements().back();
+    last[composed_ring - 1] = NativeInteger(1);
+    expect_refusal(context, "Q54 rotation parity word mismatch",
+                   [&] { require_q54_parity_words(context, expected, actual); });
+    auto& first = actual->GetElements().front().GetAllElements().front();
+    first[0] = first.GetModulus();
+    expected->GetElements().front().GetAllElements().front()[0] = first.GetModulus();
+    expect_refusal(context, "Q54 rotation parity word mismatch",
+                   [&] { require_q54_parity_words(context, expected, actual); });
+    actual->SetScalingFactor(std::nextafter(expected->GetScalingFactor(), std::numeric_limits<double>::infinity()));
+    expect_refusal(context, "wrong Q54 parity ciphertext metadata",
+                   [&] { require_q54_parity_metadata(expected, actual); });
+}
+
 // Synthetic canonical RNS words exercise ownership and transport only.
 void check_generated_q54_prefix_boundaries(const CryptoContext<DCRTPoly>& context) {
     const std::string epoch(32, 'a');
@@ -1106,6 +1159,7 @@ int main(int argc, char** argv) {
                     check_generated_plan(plan, context);
                     check_q54_bound_parameters(plan, context);
                     check_q54_public_acquisition(plan, context);
+                    check_q54_rotation_parity_boundaries(plan, context);
                     auto client = open_fixture(argv[3]);
                     auto verified = read_generated_q54_client_fixture(client);
                     require(client.eof() && !client.bad(), "Q54 client did not consume exact EOF");

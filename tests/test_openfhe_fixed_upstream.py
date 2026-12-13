@@ -328,8 +328,8 @@ def test_q54_private_endpoint_order_and_transport():
         assert positions == sorted(positions)
         assert "std::cout" not in endpoint and "/dev/fd/" not in endpoint
     assert client.count("context->Decrypt") == 1
-    assert "q54_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp)" in client
-    assert "q54_admission_binding(fresh_tail, diagnostics, balanced_mlp)" in evaluator
+    assert "q54_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity)" in client
+    assert "q54_admission_binding(fresh_tail, diagnostics, balanced_mlp, rotation_parity)" in evaluator
     retire = provider.split("spool.finish(request, wire, [&] {", 1)[1].split("});", 1)[0]
     assert retire.index("keys.finish()") < retire.index("close_request()")
     rust = (native / "src/main.rs").read_text()
@@ -370,6 +370,7 @@ def q54_role_arguments(monkeypatch):
 @pytest.mark.parametrize("selector", [
     "--generated-q54-v1", "--generated-q54-fresh-tail-v1", "--generated-q54-fresh-tail-diagnostics-v1",
     "--generated-q54-fresh-tail-balanced-mlp-v1",
+    "--generated-q54-rotation-parity-v1",
 ])
 def test_q54_fake_role_arguments_and_inheritance(q54_role_arguments, selector):
     options, checks = q54_role_arguments
@@ -389,6 +390,7 @@ def test_q54_fake_role_arguments_and_inheritance(q54_role_arguments, selector):
     ({"mode": ["--packed-inputs", "--generated-q54-v1", "--packed-inputs"]}, "requires only"),
     ({"mode": ["--packed-inputs", "--generated-q54-v1", "--continuation-43"]}, "requires only"),
     ({"mode": ["--packed-inputs", "--generated-q54-v1", "--evaluator-threads=1"]}, "requires only"),
+    ({"mode": ["--packed-inputs", "--generated-q54-v1", "--generated-q54-rotation-parity-v1"]}, "requires only"),
     ({"evaluator_threads": 4}, "one evaluator thread"),
     ({"evaluator_threads": True}, "one evaluator thread"),
     ({"resources": None}, "shared resource deadline"),
@@ -442,6 +444,7 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     assert 'arg == "--generated-q54-v1"' in selector
     assert 'arg == "--generated-q54-fresh-tail-v1"' in selector
     assert "arg == Q54_FRESH_TAIL_DIAGNOSTICS" in selector
+    assert "arg == Q54_ROTATION_PARITY" in selector
     assert (main.index("is_generated_q54_selector(arg)")
             < main.index("return finish(run_generated_q54_role(&args))") < main.index("args.pop()"))
     assert parser.count('threads == "--evaluator-threads=1"') == 1
@@ -454,7 +457,7 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     assert "_generated_q54_role_args(" not in python.split("def run_roles(", 1)[1]
 
 
-@pytest.mark.parametrize("profile", ["full", "fresh", "diagnostic"])
+@pytest.mark.parametrize("profile", ["full", "fresh", "diagnostic", "parity"])
 @pytest.mark.parametrize("fault, refusal", [
     ("none", None),
     ("plan", "plan pin"),
@@ -485,8 +488,9 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
     from examples.benchmarks import openfhe_ckks_continuation as ckks
     from pllm.runtime import benchmark_resources
 
-    fresh_tail = profile != "full"
+    fresh_tail = profile in {"fresh", "diagnostic"}
     diagnostics = profile == "diagnostic"
+    rotation_parity = profile == "parity"
     trailer = b"".join(pack("<diBBBB", 2.0**42 + 1, 20, 1, phase, terminal, level)
                        for phase in range(3) for terminal, level in enumerate((44, 52)))
     metadata = trailer if diagnostics else b""
@@ -626,6 +630,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
         selector = {
             "full": "--generated-q54-v1", "fresh": "--generated-q54-fresh-tail-v1",
             "diagnostic": "--generated-q54-fresh-tail-diagnostics-v1",
+            "parity": "--generated-q54-rotation-parity-v1",
         }[profile]
         assert argv == ["fake probe", f"refresh-{role}-v1", *map(str, pass_fds), "--packed-inputs", selector,
                         *(["--evaluator-threads=1"] if evaluator else [])]
@@ -697,6 +702,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
                 slots = roles._run_generated_q54_roles(
                     "fake probe", fixture, "pinned-plan", scratch, quote=quote, resources=resources,
                     deadline=resources.child_work_deadline(90), assessment_bytes=0, fresh_tail=fresh_tail,
+                    rotation_parity=rotation_parity,
                     diagnostics=diagnostics,
                 )
             return {"slots": slots}
@@ -794,12 +800,15 @@ def test_generated_q54_benchmark_numeric_verdict(q54_reference, fault):
     json.dumps(report, allow_nan=False)
 
 
-@pytest.mark.parametrize("fault", [
-    "none", "numeric", "platform", "isolation", "fixture", "plan", "replay", "role", "terminal", "disk", "rss",
-    "quote", "monitor", "cutoff", "disk_before", "disk_handoff", "disk_after", "fixture_after",
+@pytest.mark.parametrize("fault, rotation_parity", [
+    *((fault, False) for fault in (
+        "none", "numeric", "platform", "isolation", "fixture", "plan", "replay", "role", "terminal", "disk", "rss",
+        "quote", "monitor", "cutoff", "disk_before", "disk_handoff", "disk_after", "fixture_after",
+    )),
+    *((fault, True) for fault in ("none", "role", "terminal", "cleanup")),
 ])
 def test_generated_q54_cli_stages_report_or_publishes_nothing(
-        monkeypatch, tmp_path, capsys, sealed, q54_reference, fault):
+        monkeypatch, tmp_path, capsys, sealed, q54_reference, fault, rotation_parity):
     from pllm.runtime import benchmark_resources
 
     candidate, _, fixture = sealed
@@ -808,7 +817,8 @@ def test_generated_q54_cli_stages_report_or_publishes_nothing(
     fixture_path.write_bytes(fixture if fault != "fixture" else fixture[:-1] + bytes([fixture[-1] ^ 1]))
     scratch = tmp_path / "scratch"
     scratch.mkdir()
-    argv = ["q54", "--generated-q54-probe", str(tmp_path / "probe"), "--provider-plan", "provider.plan",
+    selector = "--generated-q54-rotation-parity-probe" if rotation_parity else "--generated-q54-probe"
+    argv = ["q54", selector, str(tmp_path / "probe"), "--provider-plan", "provider.plan",
             "--client-fixture", str(fixture_path), "--scratch", str(scratch)]
     monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr(upstream, "sys", SimpleNamespace(
@@ -868,7 +878,8 @@ def test_generated_q54_cli_stages_report_or_publishes_nothing(
     monkeypatch.setattr(upstream, "monotonic", lambda: now)
     monkeypatch.setattr(roles.os, "fstatvfs", disk)
 
-    def measure(probe, data, plan, scratch_fd, pin, floor, resources, deadline):
+    def measure(probe, data, plan, scratch_fd, pin, floor, resources, deadline, **mode):
+        assert mode == ({"rotation_parity": True} if rotation_parity else {})
         assert resources is scope and events[-1] == "disk_handoff"
         assert os.fstat(scratch_fd).st_ino == scratch.stat().st_ino
         events.append("roles")
@@ -880,6 +891,8 @@ def test_generated_q54_cli_stages_report_or_publishes_nothing(
             raise ValueError(f"{fault} refused")
         if fault == "fixture_after":
             fixture_path.write_bytes(fixture[:-1] + bytes([fixture[-1] ^ 1]))
+        if fault == "cleanup":
+            (scratch / "residue").touch()
         actual = np.asarray(q54_reference, dtype="<f8")
         if fault == "numeric":
             actual[2, 1, 0] += 2 * tail_control.CONTEXT_CKKS_ATOL
@@ -887,7 +900,7 @@ def test_generated_q54_cli_stages_report_or_publishes_nothing(
 
     def new_scope(policy):
         assert not scopes and not events
-        assert policy.launch_available_bytes == 9_219_061_234
+        assert policy.launch_available_bytes == (9_370_016_708 if rotation_parity else 9_219_061_234)
         assert policy.ongoing_available_bytes == 1 << 30
         assert policy.aggregate_rss_bytes == 8 << 30 and policy.allowed_swap_growth_bytes == 0
         scopes.append(scope)
@@ -940,7 +953,12 @@ def test_generated_q54_cli_stages_report_or_publishes_nothing(
         assert report["numeric_pass"] == (fault == "none")
         assert report["checked_terminal_slots"] == 24_576
         estimate = report["admission_estimate"]
-        assert estimate["memory"]["estimated_peak_bytes"] == 7_893_621_700
+        assert estimate["memory"]["estimated_peak_bytes"] == (8_229_166_020 if rotation_parity else 7_893_621_700)
+        if rotation_parity:
+            assert report["same_operand_rotation_parity"] is True
+            assert estimate["allowance_bytes"]["rotation_parity_workspace"] == 256 << 20
+        else:
+            assert "same_operand_rotation_parity" not in report
         assert report["resource_quote"] == estimate["memory"]
         assert estimate["conservative_disk_bytes"] == 3_159_235_626
         assert events == ["start", "disk_before", "fixture", "quote", "oracle", "disk_handoff",
@@ -951,12 +969,13 @@ def test_generated_q54_cli_stages_report_or_publishes_nothing(
             "disk": "disk floor", "rss": "buffers exceed", "terminal": "terminal veto",
             "cutoff": "work cutoff refused", "quote": "quote differs",
             "disk_before": "disk space", "disk_handoff": "disk space", "disk_after": "disk space",
+            "cleanup": "rotation parity scratch is not empty",
         }.get(fault, f"{fault} refused")
         with pytest.raises(ValueError, match=diagnostic):
             upstream.main()
         assert capsys.readouterr().out == ""
         assert ("staged" in events) == (fault == "terminal")
-        assert ("roles" in events) == (fault in {"plan", "replay", "role", "terminal", "disk_after", "fixture_after"})
+        assert ("roles" in events) == (fault in {"plan", "replay", "role", "terminal", "disk_after", "fixture_after", "cleanup"})
         assert "handoff" not in events
         assert len(scopes) == (fault != "platform")
         if fault in {"monitor", "cutoff"}:

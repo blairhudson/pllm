@@ -42,6 +42,7 @@ _GENERATED_Q54_MODE = ("--packed-inputs", "--generated-q54-v1")
 _GENERATED_Q54_FRESH_TAIL_MODE = ("--packed-inputs", "--generated-q54-fresh-tail-v1")
 _GENERATED_Q54_DIAGNOSTIC_MODE = ("--packed-inputs", "--generated-q54-fresh-tail-diagnostics-v1")
 _GENERATED_Q54_BALANCED_MLP_MODE = ("--packed-inputs", "--generated-q54-fresh-tail-balanced-mlp-v1")
+_GENERATED_Q54_ROTATION_PARITY_MODE = ("--packed-inputs", "--generated-q54-rotation-parity-v1")
 _Q54_RESULT_BYTES = 24_576 * 8
 _Q54_DIAGNOSTIC_RECORD = Struct("<diBBBB")
 _Q54_DIAGNOSTIC_BYTES = 6 * _Q54_DIAGNOSTIC_RECORD.size
@@ -243,7 +244,7 @@ def _generated_q54_role_args(probe, *, mode, evaluator_threads, resources, deadl
     """Plan argv/pass_fds only, leaving descriptor custody with the caller."""
     if not isinstance(mode, (list, tuple)) or tuple(mode) not in (
         _GENERATED_Q54_MODE, _GENERATED_Q54_FRESH_TAIL_MODE, _GENERATED_Q54_DIAGNOSTIC_MODE,
-        _GENERATED_Q54_BALANCED_MLP_MODE,
+        _GENERATED_Q54_BALANCED_MLP_MODE, _GENERATED_Q54_ROTATION_PARITY_MODE,
     ):
         raise ValueError("generated Q54 requires only --packed-inputs and an exact generated Q54 selector")
     if type(evaluator_threads) is not int or evaluator_threads != 1:
@@ -378,7 +379,7 @@ def _check_generated_q54_disk(scratch_fd, floor):
 
 
 def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin, scratch_floor, resources, deadline,
-                               *, fresh_tail=False, diagnostics=False, balanced_mlp=False):
+                               *, fresh_tail=False, diagnostics=False, balanced_mlp=False, rotation_parity=False):
     # Close child-facing pipe ends immediately after inheritance. Retain the
     # plan for the post-run pin check; the caller retains the scratch anchor.
     with ExitStack() as owner:
@@ -405,6 +406,8 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
         mode = _GENERATED_Q54_FRESH_TAIL_MODE if fresh_tail else _GENERATED_Q54_MODE
         if diagnostics:
             mode = _GENERATED_Q54_BALANCED_MLP_MODE if balanced_mlp else _GENERATED_Q54_DIAGNOSTIC_MODE
+        if rotation_parity:
+            mode = _GENERATED_Q54_ROTATION_PARITY_MODE
         (client_argv, client_fds), (eval_argv, eval_fds) = _generated_q54_role_args(
             probe, mode=mode,
             evaluator_threads=1, resources=resources, deadline=deadline,
@@ -429,7 +432,8 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
 
 
 def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, resources, deadline,
-                             assessment_bytes, fresh_tail=False, diagnostics=False, balanced_mlp=False):
+                             assessment_bytes, fresh_tail=False, diagnostics=False, balanced_mlp=False,
+                             rotation_parity=False):
     """Return private slots to the caller that owns this scope and work deadline."""
     import numpy as np
 
@@ -445,6 +449,8 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
         raise ValueError("generated Q54 diagnostics require fresh tail")
     if balanced_mlp and not diagnostics:
         raise ValueError("generated Q54 balanced MLP requires diagnostics")
+    if rotation_parity and fresh_tail:
+        raise ValueError("generated Q54 rotation parity requires full fixture")
     fixture_pin, plan_pin = (_FRESH_TAIL_FIXTURE_PIN, _FRESH_TAIL_PLAN_PIN) if fresh_tail else (_CLIENT_PIN, _PROVIDER_PIN)
     _require_generated_payload(fixture, fixture_pin, "client fixture")
     # Four Darwin pipe queues at a conservative 512 KiB each (XNU's
@@ -465,6 +471,8 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
         mode["diagnostics"] = True
     if balanced_mlp:
         mode["balanced_mlp"] = True
+    if rotation_parity:
+        mode["rotation_parity"] = True
     staged = _measure_generated_q54_roles(
         probe, fixture, plan_path, scratch_fd, plan_pin, quote["minimum_scratch_disk_bytes"],
         resources, deadline, **mode,

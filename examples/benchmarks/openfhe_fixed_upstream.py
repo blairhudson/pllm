@@ -927,10 +927,10 @@ def _q54_decode_comparison(trailer, terminal_errors):
     return {"version": 1, "phases": phases}
 
 
-def _require_empty_q54_diagnostic_scratch(scratch_fd):
+def _require_empty_q54_scratch(scratch_fd, mode):
     with os.scandir(scratch_fd) as entries:
         if next(entries, None) is not None:
-            raise ValueError("generated Q54 diagnostic scratch is not empty")
+            raise ValueError(f"generated Q54 {mode} scratch is not empty")
 
 
 def _read_generated_q54_fixture(path, pin=_CLIENT_PIN):
@@ -943,8 +943,11 @@ def _read_generated_q54_fixture(path, pin=_CLIENT_PIN):
     return _require_generated_payload(fixture, pin, "client fixture")
 
 
+_Q54_ROTATION_PARITY_WORKSPACE = 256 << 20
+
+
 def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *, timeout, fresh_tail=False,
-                                diagnostics=False, balanced_mlp=False):
+                                diagnostics=False, balanced_mlp=False, rotation_parity=False):
     """Produce one accepted report; caller supplies the separately staged pinned artifacts."""
     if sys.platform != "darwin" or type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
         raise ValueError("generated Q54 benchmark requires Darwin and a positive timeout")
@@ -952,6 +955,8 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
         raise ValueError("generated Q54 diagnostics require fresh tail")
     if balanced_mlp and not diagnostics:
         raise ValueError("generated Q54 balanced MLP requires diagnostics")
+    if rotation_parity and fresh_tail:
+        raise ValueError("generated Q54 rotation parity requires full fixture")
     started = monotonic()
     deadline = started + timeout
     # Pinned memory components of the existing sealed 4/1/1 quote. No
@@ -966,6 +971,15 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
         role_mode["diagnostics"] = True
     if balanced_mlp:
         role_mode["balanced_mlp"] = True
+    if rotation_parity:
+        role_mode["rotation_parity"] = True
+        admitted_memory = refresh_memory_quote(
+            sealed_memory["rss_basis_bytes"], sealed_memory["payload_allowance_bytes"] + _Q54_ROTATION_PARITY_WORKSPACE,
+        )
+        admitted_memory["launch_available_bytes"] = max(
+            CONTINUATION_LAUNCH_FLOOR, admitted_memory["launch_available_bytes"] + KEY_SPOOL_CACHE_ALLOWANCE,
+        )
+    scratch_mode = "rotation parity" if rotation_parity else "diagnostic" if diagnostics else None
     if fresh_tail:
         # Retain the whole replay/role admission envelope. Charge another
         # 256 KiB for the clear terminals and assessment scratch plus margin.
@@ -984,8 +998,8 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
 
         with _generated_q54_scratch(scratch_path, resources) as scratch_fd:
             _check_generated_q54_disk(scratch_fd, scratch_floor)
-            if diagnostics:
-                _require_empty_q54_diagnostic_scratch(scratch_fd)
+            if scratch_mode:
+                _require_empty_q54_scratch(scratch_fd, scratch_mode)
             check_work()
             fixture = _read_generated_q54_fixture(fixture_path, *fixture_pin)
             check_work()
@@ -998,6 +1012,9 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
             check_work()
             if quote["memory"] != sealed_memory or quote["minimum_scratch_disk_bytes"] != scratch_floor:
                 raise ValueError("materialized generated Q54 quote differs from pre-preparation admission")
+            if rotation_parity:
+                quote["memory"] = admitted_memory
+                quote["allowance_bytes"]["rotation_parity_workspace"] = _Q54_ROTATION_PARITY_WORKSPACE
             clear = ()
             if fresh_tail:
                 _, replay_fixture, clear = _fresh_tail_material(staged, binding, candidate, balanced_mlp=balanced_mlp)
@@ -1038,6 +1055,8 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
             slots, trailer = result if diagnostics else (result, None)
             check_work()
             report = _generated_q54_report(slots, reference)
+            if rotation_parity:
+                report["same_operand_rotation_parity"] = True
             if fresh_tail:
                 report.update(
                     scope="standalone encrypted generated Q54 4/1/1 fresh tail",
@@ -1053,7 +1072,8 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
                 )
                 if balanced_mlp:
                     report["mlp_balance_exponents"] = {"up": 2, "folded_down": -2}
-                _require_empty_q54_diagnostic_scratch(scratch_fd)
+            if scratch_mode:
+                _require_empty_q54_scratch(scratch_fd, scratch_mode)
             _read_generated_q54_fixture(fixture_path, *fixture_pin)
             _check_generated_q54_disk(scratch_fd, scratch_floor)
         check_work()
@@ -1068,6 +1088,8 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--continuation-pre64", action="store_true", help="opt into the bounded CPU-only tail wire")
     modes.add_argument("--generated-q54-probe", type=Path, help="run only the standalone generated 4/1/1 roles")
+    modes.add_argument("--generated-q54-rotation-parity-probe", type=Path,
+                       help="require bitwise same-operand parity at the pinned full-fixture rotation")
     modes.add_argument("--generated-q54-fresh-tail-probe", type=Path, help="run the matched generated fresh-tail roles")
     diagnostics = parser.add_mutually_exclusive_group()
     diagnostics.add_argument("--generated-q54-fresh-tail-diagnostics", action="store_true",
@@ -1084,7 +1106,7 @@ def main():
     if args.generated_q54_fresh_tail_balanced_mlp and args.generated_q54_fresh_tail_probe is None:
         parser.error("--generated-q54-fresh-tail-balanced-mlp requires --generated-q54-fresh-tail-probe")
     paths = (args.provider_plan, args.client_fixture, args.scratch)
-    probe = args.generated_q54_probe or args.generated_q54_fresh_tail_probe
+    probe = args.generated_q54_probe or args.generated_q54_fresh_tail_probe or args.generated_q54_rotation_parity_probe
     if probe is not None:
         if any(path is None for path in paths):
             parser.error("the generated Q54 probe requires --provider-plan, --client-fixture and --scratch")
@@ -1093,6 +1115,7 @@ def main():
             fresh_tail=args.generated_q54_fresh_tail_probe is not None,
             diagnostics=args.generated_q54_fresh_tail_diagnostics or args.generated_q54_fresh_tail_balanced_mlp,
             balanced_mlp=args.generated_q54_fresh_tail_balanced_mlp,
+            rotation_parity=args.generated_q54_rotation_parity_probe is not None,
         )
         sys.stdout.write(report)
         return

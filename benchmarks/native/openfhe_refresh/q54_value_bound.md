@@ -386,3 +386,43 @@ fresh-tail peak was 4,213,555,200 B (`33756974`) and omits the attention
 site. Neither measures parity overlap, allocator residency, missed sample
 peaks or added runtime. Thirteen checkpoint-free generated wire and pin
 checks passed; no encrypted parity run took place.
+
+### Same-operand parity: generated selector definition
+
+Merge `af0b367e` retains both histories through `33756974`. The merged
+parser retains the full parameter and acquisition checks and the modern
+reply/descriptor checks. Before changes to the selectors, all 230
+checkpoint-free fixed-upstream and fresh-tail tests passed.
+
+The opt-in `--generated-q54-rotation-parity-probe` uses the full-fixture
+pins and request geometry, admission byte `0x05`, and distinct epoch and
+reply domains. The claim is created after verifying the prefill source
+frame, consumed before validation at the pinned invocation, and checked
+before any tail reply can be staged. The ordinary result continues
+through the existing plan after the parity comparison. The retained
+terminal report can mark `same_operand_rotation_parity` only after both
+exact role exits, EOF, scratch cleanup, and supervised publication.
+It keeps the separate full-request numeric verdict.
+
+The no-key parser defines controls for old-mode refusal, frame/head
+drift, burn and replay, missing completion, last-word mismatch, matched
+noncanonical words and scale-bit drift. All 260 checkpoint-free
+fixed-upstream and fresh-tail tests passed. Python fakes exercise the new
+launch charge, full-fixture role shape, and suppression on role failure,
+late terminal veto and scratch cleanup failure. The exact toy switch
+oracle still passes its 30 cases. The overlap and launch figures above
+remain modeled.
+
+For a separately authorized ordinary native run, use the same pinned
+full-role inputs with freshly reviewed artifacts and empty private
+scratch:
+
+```sh
+"$PYTHON_BIN" -Bs -m examples.benchmarks.openfhe_fixed_upstream \
+  --generated-q54-rotation-parity-probe "$REVIEWED_PROBE" \
+  --provider-plan "$run/inputs/provider.plan" \
+  --client-fixture "$run/inputs/client.fixture" --scratch "$PRIVATE_SCRATCH"
+```
+
+Native compilation, the linked no-key controls, encrypted parity, and
+resource fit of the new arm remain unverified.

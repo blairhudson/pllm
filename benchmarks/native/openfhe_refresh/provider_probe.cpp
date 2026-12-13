@@ -18,6 +18,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -527,6 +528,16 @@ public:
 
     const std::string& tag() const { return spool_.epoch(); }
 
+    void require_prefill_attention_rotation(const CryptoContext<DCRTPoly>& context, uint32_t index) const {
+        require(!post_mlp_phases_ && next_ == static_cast<unsigned>(KeyStage::Attention) + 1 &&
+                    context == context_ && installed_.count(index) &&
+                    Context::GetEvalAutomorphismKeyMapPtr(tag()) == rotations_,
+                "wrong Q54 parity Attention key owner");
+        const auto& key = rotations_->at(index);
+        require(key && key->GetCryptoContext() == context && key->GetKeyTag() == tag(),
+                "wrong Q54 parity rotation key");
+    }
+
     void enter(KeyStage stage) {
         constexpr auto stages = static_cast<unsigned>(KeyStage::Count);
         require(post_mlp_phases_ ? next_ < post_mlp_phases_ && stage == KeyStage::Mlp
@@ -890,6 +901,139 @@ struct PackedPlan {
     std::vector<uint32_t> uses;
 };
 
+constexpr uint32_t q54_parity_step = 124, q54_parity_towers = 23, q54_parity_level = 31;
+constexpr uint32_t q54_parity_rotation = 4, q54_parity_index = 625, q54_parity_p_towers = 20;
+
+void require_q54_parity_basis(const CryptoContext<DCRTPoly>& context, const DCRTPoly& poly, bool extended) {
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const auto& q = params->GetElementParams()->GetParams();
+    const auto& p = params->GetParamsP()->GetParams();
+    const auto count = q54_parity_towers + (extended ? q54_parity_p_towers : 0);
+    require(static_cast<bool>(poly.GetParams()), "missing Q54 parity polynomial basis");
+    const auto& basis = poly.GetParams()->GetParams();
+    require(q.size() == 54 && p.size() == q54_parity_p_towers && poly.GetFormat() == Format::EVALUATION &&
+                poly.GetRingDimension() == composed_ring && poly.GetNumOfElements() == count && basis.size() == count,
+            "wrong Q54 parity polynomial shape");
+    for (uint32_t tower = 0; tower < count; ++tower) {
+        const auto& expected = tower < q54_parity_towers ? q[tower] : p[tower - q54_parity_towers];
+        const auto& limb = poly.GetElementAtIndex(tower);
+        require(basis[tower] && limb.GetParams() && *basis[tower] == *expected && *limb.GetParams() == *expected &&
+                    limb.GetFormat() == Format::EVALUATION && limb.GetLength() == composed_ring,
+                "wrong Q54 parity ordered basis");
+    }
+}
+
+void require_q54_parity_metadata(ConstCiphertext<DCRTPoly> expected, ConstCiphertext<DCRTPoly> actual) {
+    require(static_cast<bool>(actual), "missing Q54 parity ciphertext");
+    const double expected_scale = expected->GetScalingFactor(), actual_scale = actual->GetScalingFactor();
+    const auto metadata = actual->GetMetadataMap();
+    require(actual->GetCryptoContext() == expected->GetCryptoContext() &&
+                actual->GetKeyTag() == expected->GetKeyTag() && actual->GetEncodingType() == expected->GetEncodingType() &&
+                actual->GetSlots() == expected->GetSlots() && actual->GetLevel() == expected->GetLevel() &&
+                actual->GetHopLevel() == expected->GetHopLevel() &&
+                actual->GetNoiseScaleDeg() == expected->GetNoiseScaleDeg() &&
+                std::memcmp(&actual_scale, &expected_scale, sizeof(double)) == 0 &&
+                actual->GetScalingFactorInt() == expected->GetScalingFactorInt() &&
+                metadata && metadata->empty() && actual->GetElements().size() == 2,
+            "wrong Q54 parity ciphertext metadata");
+}
+
+void require_q54_parity_words(const CryptoContext<DCRTPoly>& context, ConstCiphertext<DCRTPoly> ordinary,
+                             ConstCiphertext<DCRTPoly> down) {
+    for (uint32_t component = 0; component < 2; ++component) {
+        const auto& expected = ordinary->GetElements()[component];
+        const auto& actual = down->GetElements()[component];
+        require_q54_parity_basis(context, expected, false);
+        require_q54_parity_basis(context, actual, false);
+        for (uint32_t tower = 0; tower < q54_parity_towers; ++tower) {
+            const auto& a = expected.GetElementAtIndex(tower);
+            const auto& b = actual.GetElementAtIndex(tower);
+            for (uint32_t i = 0; i < composed_ring; ++i) {
+                require(a[i] < a.GetModulus() && b[i] < b.GetModulus() && a[i] == b[i],
+                        "Q54 rotation parity word mismatch");
+            }
+        }
+    }
+}
+
+struct Q54ParityLineage {
+    const PackedPlan* plan;
+    const ContinuationKeys* keys;
+    pllm::openfhe::RecordDigest session, source;
+};
+
+class Q54ParityClaim {
+public:
+    explicit Q54ParityClaim(Q54ParityLineage expected) : expected_(std::move(expected)) {}
+    Q54ParityClaim(const Q54ParityClaim&) = delete;
+    Q54ParityClaim& operator=(const Q54ParityClaim&) = delete;
+
+    void enter(const Q54ParityLineage& actual, uint32_t phase, uint32_t group, uint32_t head,
+               uint32_t step_index, uint32_t output, uint32_t count) {
+        require(!std::exchange(spent_, true), "spent Q54 parity claim");
+        require(actual.plan && actual.plan == expected_.plan && actual.keys == expected_.keys &&
+                    actual.session == expected_.session && actual.source == expected_.source,
+                "wrong Q54 parity frame or owner");
+        require(phase == 0 && group == 0 && head == 0 && step_index == q54_parity_step &&
+                    output == 127 && count == 1,
+                "wrong Q54 parity invocation");
+        const auto& step = actual.plan->steps.at(step_index);
+        require(step.op == PackedOp::Rotate && step.left == 126 && step.rhs == q54_parity_rotation &&
+                    step.towers == q54_parity_towers && step.coefficients.empty(),
+                "wrong Q54 parity rotation step");
+    }
+
+    Ciphertext<DCRTPoly> rotate(const CryptoContext<DCRTPoly>& context, const Q54ParityLineage& actual,
+                               uint32_t phase, uint32_t group, uint32_t head, uint32_t step_index,
+                               uint32_t output, uint32_t count, ConstCiphertext<DCRTPoly> left) {
+        enter(actual, phase, group, head, step_index, output, count);
+        require(context->FindAutomorphismIndex(q54_parity_rotation) == q54_parity_index &&
+                    left && left->GetLevel() == q54_parity_level && left->GetKeyTag() == actual.keys->tag(),
+                "wrong Q54 parity operand");
+        actual.keys->require_prefill_attention_rotation(context, q54_parity_index);
+        check_continuation_state(context, left, q54_parity_towers, true);
+        require_q54_parity_metadata(left, left);
+        for (const auto& poly : left->GetElements()) {
+            require_q54_parity_basis(context, poly, false);
+        }
+        auto ordinary = context->EvalRotate(left, q54_parity_rotation);
+        auto digits = context->EvalFastRotationPrecompute(left);
+        require(digits && digits->size() == 1, "wrong Q54 parity digit count");
+        require_q54_parity_basis(context, digits->front(), true);
+        auto extended = context->EvalFastRotationExt(left, q54_parity_rotation, digits, true);
+        digits.reset();
+        require_q54_parity_metadata(left, extended);
+        for (const auto& poly : extended->GetElements()) {
+            require_q54_parity_basis(context, poly, true);
+        }
+        auto down = context->KeySwitchDown(extended);
+        extended.reset();
+        require_q54_parity_metadata(left, ordinary);
+        require_q54_parity_metadata(left, down);
+        require_q54_parity_words(context, ordinary, down);
+        passed_ = true;
+        return ordinary;
+    }
+
+    void require_passed() const { require(passed_, "missing Q54 rotation parity"); }
+
+private:
+    const Q54ParityLineage expected_;
+    bool spent_ = false, passed_ = false;
+};
+
+struct Q54ParityRun {
+    Q54ParityClaim& claim;
+    Q54ParityLineage lineage;
+    uint32_t phase, group, head;
+};
+
+struct Q54ParityRequest {
+    Q54ParityClaim& claim;
+    const pllm::openfhe::RecordDigest& session;
+    const pllm::openfhe::RecordDigest& source;
+};
+
 struct PackedReadLimits {
     uint16_t exact_operations = 0;
     uint32_t unary_live_towers = 0;
@@ -1007,13 +1151,17 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
 
 Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context, const PackedPlan& plan,
                                           std::vector<Ciphertext<DCRTPoly>> values, bool continuation = false,
-                                          const RmsStage* generated_stage = nullptr) {
+                                          const RmsStage* generated_stage = nullptr,
+                                          const Q54ParityRun* parity = nullptr) {
     const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto basis_size = crypto->GetElementParams()->GetParams().size();
     auto uses = plan.uses;
     values.reserve(uses.size());
-    for (const auto& step : plan.steps) {
+    for (uint32_t step_index = 0; step_index < plan.steps.size(); ++step_index) {
+        const auto& step = plan.steps[step_index];
         const auto& left = values[step.left];
+        const bool parity_site = parity && step_index == q54_parity_step;
+        require(!parity_site || step.op == PackedOp::Rotate, "wrong Q54 parity operation");
         Ciphertext<DCRTPoly> result;
         switch (step.op) {
             case PackedOp::Add: result = context->EvalAdd(left, values[step.rhs]); break;
@@ -1026,7 +1174,10 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
             case PackedOp::Rotate: {
                 const auto count = continuation && step.rhs == 16 ? 4
                     : (continuation && step.rhs == 1024 ? 2 : 1);
-                result = context->EvalRotate(left, step.rhs / count);
+                result = parity_site
+                    ? parity->claim.rotate(context, parity->lineage, parity->phase, parity->group, parity->head,
+                                           step_index, values.size(), count, left)
+                    : context->EvalRotate(left, step.rhs / count);
                 for (int i = 1; i < count; ++i) {
                     result = context->EvalRotate(result, step.rhs / count);
                 }
@@ -1952,7 +2103,8 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
                            std::vector<ResidentKV>& cache, std::size_t phase, bool final_phase,
                            const ReadInput& read_input, Ciphertext<DCRTPoly>* results,
                            std::vector<Ciphertext<DCRTPoly>> qkv = {}, ContinuationKeys* keys = nullptr,
-                           GeneratedQ54Kv* sealed_kv = nullptr, const Q54Binding* kv_binding = nullptr) {
+                           GeneratedQ54Kv* sealed_kv = nullptr, const Q54Binding* kv_binding = nullptr,
+                           const Q54ParityRequest* parity = nullptr) {
     const bool composed = !qkv.empty();
     require(!sealed_kv || (kv_binding && keys && qkv.size() == 2 && block.heads == 2 && block.groups == 1 &&
                            block.evaluator_centered && block.continuation && block.extra_tower && cache.size() == 1),
@@ -2014,7 +2166,13 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
                 if (!block.evaluator_centered) {
                     inputs.push_back(read_input(PackedBlock::shift_towers));
                 }
-                auto activation = evaluate_packed_plan(context, plan, std::move(inputs), block.continuation);
+                std::optional<Q54ParityRun> rotation;
+                if (parity && phase == 0 && group == 0 && head == 0) {
+                    rotation.emplace(Q54ParityRun{parity->claim, {&plan, keys, parity->session, parity->source},
+                                                  static_cast<uint32_t>(phase), group, head});
+                }
+                auto activation = evaluate_packed_plan(context, plan, std::move(inputs), block.continuation,
+                                                       nullptr, rotation ? &*rotation : nullptr);
                 accumulate_dense_projection(context, activation, diagonals.data() + head * head_coefficients, rows,
                                              PackedBlock::width, PackedBlock::feature_stride, false, tiles);
             }
@@ -2082,6 +2240,8 @@ constexpr char q54_generated_fixture_digest[] = "ca44d0ca9cafeda3534c892b443357d
 
 [[maybe_unused]] constexpr GeneratedEpoch q54_epoch{121, 120, 1, "pllm-openfhe-generated-q54-epoch-v1:", "generated Q54"};
 constexpr GeneratedEpoch q54_fresh_epoch{119, 118, 1, "pllm-openfhe-generated-q54-fresh-tail-epoch-v1:", "generated Q54 fresh tail"};
+constexpr GeneratedEpoch q54_parity_epoch{121, 120, 1, "pllm-openfhe-generated-q54-rotation-parity-epoch-v1:",
+                                         "generated Q54 rotation parity"};
 constexpr std::size_t q54_fresh_plan_bytes = 3640120;
 constexpr std::size_t q54_fresh_fixture_bytes = 3 * refresh_slots * sizeof(double);
 constexpr pllm::openfhe::RecordDigest q54_fresh_plan_digest{
@@ -2121,14 +2281,18 @@ void append_u16_le(std::string& bytes, uint16_t word) {
 }
 
 [[maybe_unused]] std::string q54_admission_binding(bool fresh_tail = false, bool diagnostics = false,
-                                                 bool balanced_mlp = false) {
+                                                 bool balanced_mlp = false, bool rotation_parity = false) {
     require(!diagnostics || fresh_tail, "generated Q54 diagnostics require fresh tail");
     require(!balanced_mlp || diagnostics, "generated Q54 balanced MLP requires diagnostics");
+    require(!rotation_parity || !fresh_tail, "generated Q54 rotation parity requires full fixture");
     // All fresh modes admit the same Q20 operands and key cadence.
     // The selector enters the epoch confirmation and private reply transcript.
     char selector = fresh_tail ? '\x02' : '\x01';
     if (diagnostics) {
         selector = balanced_mlp ? '\x04' : '\x03';
+    }
+    if (rotation_parity) {
+        selector = '\x05';
     }
     std::string bytes = std::string(1, selector) + digest_hex(q54_plan_digest(fresh_tail)) +
                         (fresh_tail ? q54_fresh_fixture_digest : q54_generated_fixture_digest);
@@ -2499,9 +2663,10 @@ private:
 
 pllm::openfhe::ReplyTranscript q54_reply_transcript(
     const CryptoContext<DCRTPoly>& context, const pllm::openfhe::RecordDigest& session, const std::string& epoch,
-    bool fresh_tail = false) {
+    bool fresh_tail = false, bool rotation_parity = false) {
     static_assert(two_decode_phases == pllm::openfhe::ReplyTranscript::phases);
-    const auto domain = fresh_tail ? "pllm/openfhe/q54-fresh-tail-private-reply/v1:" : "pllm/openfhe/q54-private-reply/v1:";
+    const auto domain = rotation_parity ? "pllm/openfhe/q54-rotation-parity-private-reply/v1:"
+        : fresh_tail ? "pllm/openfhe/q54-fresh-tail-private-reply/v1:" : "pllm/openfhe/q54-private-reply/v1:";
     return {domain + digest_hex(q54_plan_digest(fresh_tail)) + digest_hex(session),
             epoch, {ciphertext_basis(context, post_mlp_norm_towers), ciphertext_basis(context, entry_towers)}};
 }
@@ -2521,9 +2686,11 @@ void retire_q54_reply_pair(pllm::openfhe::ReplySpool& spool, const CryptoContext
 class GeneratedQ54Evaluator {
 public:
     GeneratedQ54Evaluator(std::istream& plan, const CryptoContext<DCRTPoly>& context, bool fresh_tail,
-                          bool balanced_mlp)
+                          bool balanced_mlp, bool rotation_parity = false)
         : plan_(read_generated_q54_plan(plan, context, fresh_tail, balanced_mlp)), context_(context),
-          fresh_tail_(fresh_tail) {}
+          fresh_tail_(fresh_tail), rotation_parity_(rotation_parity) {
+        require(!rotation_parity_ || !fresh_tail_, "generated Q54 rotation parity requires full fixture");
+    }
 
     // Dormant role seam: caller must supply an admission-bound session,
     // the matching key owner and a bounded private reply transport.
@@ -2533,9 +2700,10 @@ public:
         require(!spent_, "Q54 evaluator already spent");
         spent_ = true;
         try {
-            pllm::openfhe::ReplySpool spool(q54_reply_transcript(context_, session, keys.tag(), fresh_tail_));
+            pllm::openfhe::ReplySpool spool(q54_reply_transcript(context_, session, keys.tag(), fresh_tail_,
+                                                                rotation_parity_));
             for (uint32_t phase = 0; phase < two_decode_phases; ++phase) {
-                evaluate_phase(keys, request, spool, phase);
+                evaluate_phase(keys, request, spool, phase, session);
             }
             spool.finish(request, wire, [&] {
                 require(kv_.empty(), "Q54 final KV custody is live");
@@ -2551,16 +2719,18 @@ public:
     }
 
 private:
-    void evaluate_phase(ContinuationKeys& keys, std::istream& request, pllm::openfhe::ReplySpool& spool, uint32_t phase) {
+    void evaluate_phase(ContinuationKeys& keys, std::istream& request, pllm::openfhe::ReplySpool& spool, uint32_t phase,
+                        const pllm::openfhe::RecordDigest& session) {
         tail_retirement_.require_retired();
         pllm::openfhe::RecordDigest input{};
         auto residual = fresh_tail_
             ? read_q54_request_operand(request, context_, keys.tag(), phase, Q54RequestOperand::FreshResidual, &input)
-            : evaluate_prefix(keys, request, phase, input);
+            : evaluate_prefix(keys, request, phase, session, input);
         evaluate_tail(keys, spool, phase, input, std::move(residual));
     }
 
     Ciphertext<DCRTPoly> evaluate_prefix(ContinuationKeys& keys, std::istream& request, uint32_t phase,
+                                         const pllm::openfhe::RecordDigest& session,
                                          pllm::openfhe::RecordDigest& request_digest) {
         const auto& context = context_;
         require(kv_.empty() == (phase == 0), "Q54 prefix ownership differs");
@@ -2570,6 +2740,11 @@ private:
         keys.enter(KeyStage::Norm);
         std::vector<Ciphertext<DCRTPoly>> input;
         input.push_back(read_q54_request_operand(request, context, epoch, phase, Q54RequestOperand::Source, &source));
+        // Only a pinned full plan and its verified source frame can mint this claim.
+        std::optional<Q54ParityClaim> parity;
+        if (rotation_parity_ && phase == 0) {
+            parity.emplace(Q54ParityLineage{&plan_.attention[0], &keys, session, source});
+        }
         auto normalized = evaluate_packed_plan(context, plan_.normalization[phase], std::move(input), true);
         keys.enter(KeyStage::Qkv);
         auto qkv = evaluate_unary_dense(context, normalized, plan_.qkv[phase]);
@@ -2587,8 +2762,17 @@ private:
             return read_q54_request_operand(request, context, epoch, phase, Q54RequestOperand::Skip, &skip);
         };
         Ciphertext<DCRTPoly> residual;
-        evaluate_packed_block(context, block, plan_.attention[phase], plan_.output_projection, cache, phase,
-                              final_phase, read_skip, &residual, std::move(qkv), &keys, &kv_, &binding);
+        const auto& attention = plan_.attention[phase];
+        std::optional<Q54ParityRequest> rotation;
+        if (parity) {
+            rotation.emplace(Q54ParityRequest{*parity, session, source});
+        }
+        evaluate_packed_block(context, block, attention, plan_.output_projection, cache, phase,
+                              final_phase, read_skip, &residual, std::move(qkv), &keys, &kv_, &binding,
+                              rotation ? &*rotation : nullptr);
+        if (parity) {
+            parity->require_passed();
+        }
         require(kv_.empty() == final_phase && !cache[0].key && !cache[0].value,
                 "Q54 KV retirement differs");
         request_digest = pllm::openfhe::bind_q54_reply_inputs(source, skip);
@@ -2624,6 +2808,7 @@ private:
     GeneratedQ54Plan plan_;
     CryptoContext<DCRTPoly> context_;
     const bool fresh_tail_;
+    const bool rotation_parity_;
     GeneratedQ54Kv kv_;
     GeneratedQ54TailRetirement tail_retirement_;
     bool spent_ = false;
@@ -2747,14 +2932,14 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
 // The private role boundary owns these descriptors before endpoint work.
 [[maybe_unused]] StagedQ54Result generated_q54_client(
     std::istream& client_fixture, OwnedProbeFd& send_fd, OwnedProbeFd& receive_fd, bool fresh_tail = false,
-    Q54DecodeDiagnostics* diagnostics = nullptr, bool balanced_mlp = false) {
-    const auto admission_binding = q54_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp);
+    Q54DecodeDiagnostics* diagnostics = nullptr, bool balanced_mlp = false, bool rotation_parity = false) {
+    const auto admission_binding = q54_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity);
     auto fixture = read_generated_q54_client_fixture(client_fixture, fresh_tail);
     require(client_fixture.eof() && !client_fixture.bad(), "generated Q54 client fixture did not reach EOF");
     const auto context = prepare_identity_context("generated Q54 client", false);
     pllm::openfhe::PipeInputBuffer reply_buffer(receive_fd.get());
     std::istream reply(&reply_buffer);
-    const auto& epoch = fresh_tail ? q54_fresh_epoch : q54_epoch;
+    const auto& epoch = rotation_parity ? q54_parity_epoch : fresh_tail ? q54_fresh_epoch : q54_epoch;
     const auto admission = epoch.read_admission(reply, admission_binding);
     auto keys = context->KeyGen();
     require(keys.good(), "generated Q54 key generation failed");
@@ -2770,7 +2955,7 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
         request.finish();
         send_fd.close_checked("could not close generated Q54 request writer");
     }
-    auto staged = stage_generated_q54_reply(reply, q54_reply_transcript(context, session, tag, fresh_tail), inputs,
+    auto staged = stage_generated_q54_reply(reply, q54_reply_transcript(context, session, tag, fresh_tail, rotation_parity), inputs,
         [&] { receive_fd.close_checked("could not close generated Q54 reply descriptor"); },
         [&](std::istream& frame, uint32_t index) {
             const auto towers = index % 2 == 0 ? post_mlp_norm_towers : entry_towers;
@@ -2798,12 +2983,12 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
 
 [[maybe_unused]] void generated_q54_evaluator(
     OwnedProbeFd& plan_fd, OwnedProbeFd& scratch, OwnedProbeFd& receive_fd, OwnedProbeFd& send_fd, bool fresh_tail,
-    bool diagnostics = false, bool balanced_mlp = false) {
-    const auto admission_binding = q54_admission_binding(fresh_tail, diagnostics, balanced_mlp);
+    bool diagnostics = false, bool balanced_mlp = false, bool rotation_parity = false) {
+    const auto admission_binding = q54_admission_binding(fresh_tail, diagnostics, balanced_mlp, rotation_parity);
     const auto context = prepare_identity_context("generated Q54 evaluator", true);
     pllm::openfhe::PipeInputBuffer plan_buffer(plan_fd.get());
     std::istream plan(&plan_buffer);
-    GeneratedQ54Evaluator evaluator(plan, context, fresh_tail, balanced_mlp);
+    GeneratedQ54Evaluator evaluator(plan, context, fresh_tail, balanced_mlp, rotation_parity);
     require(plan.eof() && !plan.bad(), "generated Q54 provider plan did not reach EOF");
     plan_fd.close_checked("could not close generated Q54 provider plan descriptor");
     select_generated_scratch(scratch.get(), "insufficient temporary disk space for generated Q54 custody",
@@ -2814,7 +2999,7 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     pllm::openfhe::PipeInputBuffer request_buffer(receive_fd.get());
     std::istream request(&request_buffer);
     GeneratedQ54Output reply(send_fd.get());
-    const auto& epoch = fresh_tail ? q54_fresh_epoch : q54_epoch;
+    const auto& epoch = rotation_parity ? q54_parity_epoch : fresh_tail ? q54_fresh_epoch : q54_epoch;
     const auto binding = epoch.bind_evaluator_session(admission_binding, request, reply.stream());
     {
         ContinuationKeys keys(request, context, indices, fresh_tail ? two_decode_phases : 0, binding.tag);
@@ -3685,7 +3870,7 @@ void check_residual(const double* inputs, double* decoded) {
 // Private standalone-bin ABI. After numeric validation, adopt every owned
 // descriptor before any fallible work; stdio belongs to the process.
 extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive, bool fresh_tail, bool diagnostics,
-                                                       bool balanced_mlp) noexcept {
+                                                       bool balanced_mlp, bool rotation_parity) noexcept {
     try {
         require_generated_q54_owned_fds(std::array{send, receive});
         OwnedProbeFd send_fd(send), receive_fd(receive);
@@ -3697,7 +3882,8 @@ extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive, bo
         GeneratedQ54Output result(STDOUT_FILENO);
         Q54DecodeDiagnostics decode_diagnostics{};
         const auto staged = generated_q54_client(
-            fixture, send_fd, receive_fd, fresh_tail, diagnostics ? &decode_diagnostics : nullptr, balanced_mlp);
+            fixture, send_fd, receive_fd, fresh_tail, diagnostics ? &decode_diagnostics : nullptr, balanced_mlp,
+            rotation_parity);
         write_generated_q54_slots(result.stream(), staged);
         if (diagnostics) {
             write_q54_decode_diagnostics(result.stream(), decode_diagnostics);
@@ -3710,7 +3896,8 @@ extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive, bo
 }
 
 extern "C" int pllm_openfhe_probe_generated_q54_evaluator(int plan, int scratch, int receive, int send,
-                                                         bool fresh_tail, bool diagnostics, bool balanced_mlp) noexcept {
+                                                         bool fresh_tail, bool diagnostics, bool balanced_mlp,
+                                                         bool rotation_parity) noexcept {
     try {
         require_generated_q54_owned_fds(std::array{plan, scratch, receive, send});
         OwnedProbeFd plan_fd(plan), scratch_fd(scratch), receive_fd(receive), send_fd(send);
@@ -3720,7 +3907,8 @@ extern "C" int pllm_openfhe_probe_generated_q54_evaluator(int plan, int scratch,
         for (const auto fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
             require_generated_q54_null(fd);
         }
-        generated_q54_evaluator(plan_fd, scratch_fd, receive_fd, send_fd, fresh_tail, diagnostics, balanced_mlp);
+        generated_q54_evaluator(plan_fd, scratch_fd, receive_fd, send_fd, fresh_tail, diagnostics, balanced_mlp,
+                                rotation_parity);
         return 0;
     } catch (...) {
         return 1;
