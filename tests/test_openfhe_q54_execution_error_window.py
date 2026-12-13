@@ -689,16 +689,26 @@ def test_c73_is_charged_once_after_scalar_product_and_before_alignment():
     public = window.parameters.public_profile()
     clear = window._clear_heads()[0]
     envelope, _, slots = window._early_slots(clear, public)
+    # The pinned Q35 drift is too small to distinguish the two orderings
+    # after Q50 rounding. Exaggerate only that earlier product's drift.
+    exaggerated = F(1, 4)
+    profile = SimpleNamespace(
+        scalar=public.scalar,
+        alignment_drift=public.alignment_drift,
+        product_drift=lambda towers: exaggerated if towers == 35 else public.product_drift(towers),
+    )
     noise = window.EarlyNoise(F(0), F(0), 500, F(0))
     charges = window._early_noise_charges(public, noise)
     q50 = window.Q
     alignment = 1 + public.alignment_drift(34, 33, public.scalar(34, 33))
     after_alignment = ceil(F(ceil(alignment * q50) * charges[73], q50))
+    with_extra_product_gain = ceil(F(ceil(alignment * (1 + exaggerated) * q50) * charges[73], q50))
+    assert with_extra_product_gain > after_alignment
     baseline74 = ceil(envelope.e74 * q50)
     expected = tuple((0, ceil(F(slot.x74 * after_alignment, q50))
                          + ceil(F(baseline74 * after_alignment, q50))) for slot in slots)
     isolated = {69: 0, 73: charges[73], 74: 0}
-    assert window._early_input_increments(clear, public, envelope, noise, isolated, 0, 0) == expected
+    assert window._early_input_increments(clear, profile, envelope, noise, isolated, 0, 0) == expected
     assert any(residual > 0 for _, residual in expected)
 
 
