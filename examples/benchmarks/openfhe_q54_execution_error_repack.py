@@ -269,7 +269,8 @@ def _repack(rows, prefix, count, check, *, baby_step=1):
 
 
 @cache
-def _generated_magnitudes(source):
+def _generated_magnitude_ratios(source):
+    """Cache only integer limbs so replay diagnostics never alias cached values."""
     _check_source(source)
     staged, binding, skip = U._generated_composition_operands()
     candidate = U._checked_generated_candidate(staged, binding, skip)
@@ -290,7 +291,7 @@ def _generated_magnitudes(source):
         cache_box = _union(cache_box, routed)
         caps = _extent(kv), _extent(routed), _extent(cache_box)
         require(caps[0] <= KV_CAP and max(caps[1:]) <= V_CAP, "generated KV/V magnitude exceeds pilot")
-        result.append(caps)
+        result.append(tuple(cap.as_integer_ratio() for cap in caps))
     return tuple(result)
 
 
@@ -317,8 +318,8 @@ def replay(radius=PILOT, *, global_radius=None, compensate=True):
     cache_tags = np.zeros(ORBIT, dtype=np.int64)
     masks = switches = 0
     phases = []
-    magnitudes = _generated_magnitudes(base._PROVIDER.read_text())
-    for ordinal, ((rows, prefix), caps) in enumerate(zip(SHAPES, magnitudes, strict=True)):
+    magnitude_ratios = _generated_magnitude_ratios(base._PROVIDER.read_text())
+    for ordinal, ((rows, prefix), ratios) in enumerate(zip(SHAPES, magnitude_ratios, strict=True)):
         trace = []
 
         def strict(state, towers, scale, clear, error):
@@ -368,7 +369,8 @@ def replay(radius=PILOT, *, global_radius=None, compensate=True):
         strict("resident cache / SSA2", 24, scale_out, V_CAP, resident.total)
         live_slots = int(np.count_nonzero(cache_tags))
         require(live_slots == ORBIT * prefix // (STRIDE // ROWS), "wrong resident prefix coverage")
-        phases.append(Phase(prefix, caps, n_masks, rotations, pinned_rotations, adds + (ordinal != 0),
+        magnitudes = tuple(F(*ratio) for ratio in ratios)
+        phases.append(Phase(prefix, magnitudes, n_masks, rotations, pinned_rotations, adds + (ordinal != 0),
                             int(np.count_nonzero(_selected_source(rows))), live_slots,
                             resident, tuple(trace)))
     return profile, tuple(phases)

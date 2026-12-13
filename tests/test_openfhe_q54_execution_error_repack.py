@@ -75,6 +75,19 @@ def test_tagged_repeat_wraps_across_physical_replicas():
         repack._repack(4, 4, 0, lambda *_: None, baby_step=-1)
 
 
+def test_replay_magnitude_diagnostics_are_isolated(monkeypatch):
+    _, phases = repack.replay()
+    expected = tuple(tuple(x.as_integer_ratio() for x in p.magnitudes) for p in phases)
+    assert ceil(phases[0].magnitudes[0] * 10**9) == 2081442410
+    for phase in phases:
+        for magnitude in phase.magnitudes:
+            monkeypatch.setattr(magnitude, "_numerator", 0)
+
+    _, replayed = repack.replay()
+    assert tuple(tuple(x.as_integer_ratio() for x in p.magnitudes) for p in replayed) == expected
+    assert tuple(p.charges for p in replayed) == tuple(p.charges for p in phases)
+
+
 def test_larger_source_radius_and_stale_gain_fail_gate():
     _, phases = repack.replay(F("8.5e-6"))
     assert phases[1].charges.total < repack.GATE < phases[2].charges.total
