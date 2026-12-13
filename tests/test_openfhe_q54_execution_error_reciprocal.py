@@ -186,15 +186,88 @@ def test_centered_sup_charged_once_on_w_and_eightfold_on_window(replay, monkeypa
         return reference(clear, radius, *args)
 
     monkeypatch.setattr(bound.base, "_rescale", capture)
-    bound._head_radii(head, 0, True, 0)
+    bound._head_radii(head, 0, 0, True, 0)
     before = charges[:2]
     charges.clear()
     sup = bound._centered_alignment_sup(500)
     assert sup == (65536 + 4096 * 500) / bound.base.D
-    bound._head_radii(head, 0, True, 0, sup)
+    bound._head_radii(head, 0, 0, True, 0, sup)
     expected = sup * head.weight_inputs[1]
     assert charges[0] - before[0] == expected
     assert charges[1] - before[1] == 8 * expected
+
+
+def test_explicit_bound_inputs_refuse_invalid_coverage_before_propagation(replay, monkeypatch):
+    entries = tuple((cut, 0) for cut in bound.base.source_cut_sites(replay))
+    (v, _), (left, _), (right, _), *rest = entries
+
+    def fail(*args):
+        pytest.fail("propagation started before validating all input cuts")
+
+    monkeypatch.setattr(bound, "_head_radii", fail)
+    for candidate, reason in (
+        (entries[:-1], "missing"),
+        ((*entries, entries[-1]), "duplicate"),
+        (((replace(v, head=0), 0), *entries[1:]), "mismatched"),
+        ((entries[0], (replace(left, digest=right.digest), 0), *entries[2:]), "mismatched"),
+        ((entries[0], (replace(left, head=1), 0), *entries[2:]), "mismatched"),
+        ((entries[0], (replace(left, towers=28), 0), *entries[2:]), "mismatched"),
+        ((entries[0], (replace(left, phase=replace(left.phase, source="0" * 64)), 0), *entries[2:]), "mismatched"),
+    ):
+        with pytest.raises(ValueError, match=f"{reason} generated input cut"):
+            bound.conditional_rows(replay, input_radii=candidate)
+    for radius in (False, 0.0, "verified", F(-1, 1000)):
+        with pytest.raises(ValueError, match="exact nonnegative"):
+            bound.centered_sensitivity_rows(replay, 500, input_radii=(*entries[:-1], (entries[-1][0], radius)))
+    forged_head = replace(replay.heads[0], input_cuts=(v, right, left))
+    forged = replace(replay, heads=(forged_head, *replay.heads[1:]))
+    with pytest.raises(ValueError, match="differs from trusted"):
+        bound.conditional_rows(forged, input_radii=((v, 0), (right, 0), (left, 0), *rest))
+
+
+def test_explicit_input_radii_are_snapshotted_and_v_is_reused(monkeypatch):
+    replay = bound.base.generated_replay()
+    sites = bound.base.source_cut_sites(replay)
+    entries = [(cut, F(1, 10**7) if cut is sites[0] else 0) for cut in sites]
+    rows = bound.conditional_rows(replay, input_radii=entries)
+    ref = bound.base._context
+    consumed_v = []
+
+    def capture(head, radii):
+        consumed_v.append(radii[0])
+        if len(consumed_v) == 1:
+            entries.clear()
+            object.__setattr__(sites[0], "digest", "mutated caller cut")
+        return ref(head, radii)
+
+    monkeypatch.setattr(bound.base, "_context", capture)
+    assert bound.conditional_rows(replay, input_radii=entries) == rows
+    assert consumed_v == [F(1, 10**7)] * 2 + [0] * 4
+    with pytest.raises(ValueError, match="differs from trusted"):
+        bound.conditional_rows(replay, input_radii=entries)
+
+
+def test_independent_left_and_right_input_costs(replay, monkeypatch):
+    head = replay.heads[-1]
+    left, right = head.weight_inputs
+    radius = F(1, 10**7)
+    before, _ = bound._head_radii(head, 0, 0, True, 0)
+    from_left, _ = bound._head_radii(head, radius, 0, True, 0)
+    from_right, _ = bound._head_radii(head, 0, radius, True, 0)
+    gain = 1 + bound.base.DRIFT
+    assert from_left - before == gain**2 * right * radius
+    assert from_right - before == gain**2 * left * radius
+    sites = bound.base.source_cut_sites(replay)
+    costs = [bound.centered_sensitivity_rows(
+        replay, 500, input_radii=((cut, radius if cut == target else 0) for cut in sites),
+    ) for target in head.input_cuts[1:]]
+    baseline = bound.centered_sensitivity_rows(replay, 500)
+    assert costs[0][:5] == costs[1][:5] == baseline[:5]
+    assert costs[0][-1] != costs[1][-1]
+    assert all(rows[-1] > baseline[-1] for rows in costs)
+    assert bound.centered_sensitivity_rows(replay, 500, radius) == bound.centered_sensitivity_rows(
+        replay, 500, input_radii=((cut, radius) for cut in reversed(sites)),
+    )
 
 
 def test_centered_sensitivity_adjacent_thresholds_and_generic_refusal(replay):

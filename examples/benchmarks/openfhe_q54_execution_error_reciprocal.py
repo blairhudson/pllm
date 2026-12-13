@@ -176,16 +176,16 @@ def _centered(extent):
     base.prior.require(2 * _COEFF_SCALE_LIMIT * extent < q_floor, "Q28 centered-wrap budget exceeded")
 
 
-def _head_radii(head, input_radius, delayed, alignment_l2, alignment_sup=0):
+def _head_radii(head, left_radius, right_radius, delayed, alignment_l2, alignment_sup=0):
     left, right = head.weight_inputs
     # Q30 -> Q28: nominal scalar correction, discard Q30 limb, centered
     # divide by q29. Only the generic rounding model supplies routed L2.
-    align_sup = (1 + base.DRIFT) * input_radius + base.DRIFT * left + alignment_sup
+    align_sup = (1 + base.DRIFT) * left_radius + base.DRIFT * left + alignment_sup
     rounding = alignment_l2
-    product_sup = base._product(left, align_sup, right, input_radius)
-    product_l2 = (right + input_radius) * rounding + _switch_l2()
+    product_sup = base._product(left, align_sup, right, right_radius)
+    product_l2 = (right + right_radius) * rounding + _switch_l2()
     w = head.caps[1]
-    _centered(max(left + align_sup + rounding, right + input_radius, w + product_sup + product_l2))
+    _centered(max(left + align_sup + rounding, right + right_radius, w + product_sup + product_l2))
     # Both arms charge SSA103 relinearization at Q28, then the W used at
     # SSA126 gets an independent centered Q28 -> Q27 rescale in either arm.
     w_radius = base._rescale(w, product_sup + product_l2)
@@ -206,28 +206,39 @@ def _head_radii(head, input_radius, delayed, alignment_l2, alignment_sup=0):
     return w_radius, base._reciprocal_radius(head, w_radius, 0, window_radius=window_radius)
 
 
-def _rows(replay, input_radius, delayed, alignment_l2, alignment_sup=0):
-    radii = dict.fromkeys(base.cut_sites(replay), input_radius)  # V/Q24
+def _rows(replay, input_radii, delayed, alignment_l2, alignment_sup=0):
+    radii = {}
     for head in replay.heads:
-        w, i = _head_radii(head, input_radius, delayed, alignment_l2, alignment_sup)
+        v_cut, left_cut, right_cut = head.input_cuts
+        radii[head.phase, None, 2, v_cut.digest] = input_radii[v_cut]
+        w, i = _head_radii(head, input_radii[left_cut], input_radii[right_cut],
+                           delayed, alignment_l2, alignment_sup)
         radii[head.phase, head.index, 103, head.cut_digests[1]] = w
         radii[head.phase, head.index, 125, head.cut_digests[2]] = i
     return base._conditional_rows(replay, radii)
 
 
-def conditional_rows(replay, input_radius=0, *, delayed=True, alignment_l2=None):
-    """Common all-root sup at V/Q24, SSA101/Q30 and SSA102/Q28.
+def _input_radii(replay, common, entries):
+    base.prior.require(type(common) in (F, int) and common >= 0, "expected exact nonnegative input radius")
+    if entries is None:
+        return dict.fromkeys(base.source_cut_sites(replay), common)
+    base.prior.require(common == 0, "cannot combine common and explicit input radii")
+    return base._bind_input_radii(replay, entries)
 
+
+def conditional_rows(replay, input_radius=0, *, delayed=True, alignment_l2=None, input_radii=None):
+    """Assume exact complex sup radii at V/Q24, SSA101/Q30 and SSA102/Q28.
+
+    Supply a common radius or all 15 (InputCut, radius) pairs from the replay.
     An optional tighter SSA101 rounding radius is a what-if, never evidence.
     """
     replay = base._trusted_replay(replay)
-    base.prior.require(type(input_radius) in (F, int) and input_radius >= 0 and type(delayed) is bool,
-                       "expected exact nonnegative input radius and explicit arm")
+    base.prior.require(type(delayed) is bool, "expected explicit arm")
     if alignment_l2 is None:
         alignment_l2 = base._round_l2()
     base.prior.require(type(alignment_l2) in (F, int) and 0 <= alignment_l2 <= base._round_l2(),
                        "expected exact SSA101 alignment L2 within generic bound")
-    return _rows(replay, input_radius, delayed, alignment_l2)
+    return _rows(replay, _input_radii(replay, input_radius, input_radii), delayed, alignment_l2)
 
 
 def _centered_alignment_sup(cap):
@@ -238,14 +249,13 @@ def _centered_alignment_sup(cap):
     return (F(base.N, 2) + base.S * cap) / base.D
 
 
-def centered_sensitivity_rows(replay, cap, input_radius=0):
-    """Assume C holds on all six heads; this API never establishes that fact."""
+def centered_sensitivity_rows(replay, cap, input_radius=0, *, input_radii=None):
+    """Assume C on all six heads and input radii as in conditional_rows."""
     generated = base._trusted_replay(replay)
-    base.prior.require(type(input_radius) in (int, F) and input_radius >= 0,
-                       "expected exact nonnegative input radius")
     # Propagate once on retained W and eight times on the SSA110 window.
     # No sqrt(8) for a sup input; relinearization/rotation still use L2.
-    return _rows(generated, input_radius, True, 0, _centered_alignment_sup(cap))
+    return _rows(generated, _input_radii(generated, input_radius, input_radii),
+                 True, 0, _centered_alignment_sup(cap))
 
 
 @lru_cache(maxsize=1)
@@ -326,6 +336,7 @@ def main():
     sample = base.generated_replay()
     replay = base._trusted_replay(sample)
     print("Conditional CPU model, generated 4/1/1; live refusal.")
+    print("Generated source cuts (shared resident V + per-head SSA101/102):", len(base.source_cut_sites(replay)))
     print("Q28 unscaled key-noise L2 by digit (ceil in 1e-12):",
           list(map(base._ceil_units, _digit_noise(_DIGITS))))
     print("Q28 degree-two / unchanged Q24 degree-two switch L2 (ceil in 1e-18):",
@@ -335,13 +346,14 @@ def main():
     print(f"Reference logical caps: {U._ATTENTION_LIVE_TOWERS} towers / {U._LIVE_VALUES} values; "
           "ciphertext counts exclude internal HYBRID, alignment, and allocator scratch.")
     rounding = base._round_l2()
+    exact_inputs = _input_radii(replay, 0, None)
     arms = (
         ("Original Q24 exact V/W/I", base._conditional_rows(replay, dict.fromkeys(base.cut_sites(replay), 0))),
         ("Original Q27 switch discriminator", base.reciprocal_rows(sample, base._routed_l2((0,)) *
                                                                   base._switch_l2(27, 1))),
-        ("Matched early Q27", _rows(replay, 0, False, rounding)),
-        ("Delayed Q28", _rows(replay, 0, True, rounding)),
-        ("Delayed Q28 with exact SSA101 alignment rounding", _rows(replay, 0, True, 0)),
+        ("Matched early Q27", _rows(replay, exact_inputs, False, rounding)),
+        ("Delayed Q28", _rows(replay, exact_inputs, True, rounding)),
+        ("Delayed Q28 with exact SSA101 alignment rounding", _rows(replay, exact_inputs, True, 0)),
     )
     for name, rows in arms:
         print(f"{name} row bounds (ceil in 1e-12):", list(map(base._ceil_units, rows)))
@@ -350,13 +362,13 @@ def main():
         print("Generic delayed Q28 misses target even with exact V/SSA101/SSA102.")
 
     def alignment_cost(radius):
-        return max(_rows(replay, 0, True, radius))
+        return max(_rows(replay, exact_inputs, True, radius))
 
     if alignment_cost(0) <= target < alignment_cost(rounding):
         cap = base.prior.floor_cap(alignment_cost, base.UNIT, base._ceil_units(rounding), target=target)
         print("Isolated SSA101 alignment L2 ceiling (floor in 1e-12), generic (ceil):",
               cap, base._ceil_units(rounding))
-    cap = base.prior.floor_cap(lambda radius: max(_rows(replay, radius, True, 0)), base.UNIT,
+    cap = base.prior.floor_cap(lambda radius: max(_rows(replay, _input_radii(replay, radius, None), True, 0)), base.UNIT,
                                10**9, target=target)
     print("Common V/SSA101/SSA102 cap with exact SSA101 rounding (floor in 1e-12):", cap)
     synth_upper = _check_synthetic_remainders(sample, _synthetic_remainders(replay), 500)

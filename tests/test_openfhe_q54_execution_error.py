@@ -50,6 +50,25 @@ def test_generated_heads_bind_phase_input_and_physical_switch_uses(replay):
     assert len(bound.cut_sites(replay)) == 15  # V reused across heads, never across phases.
 
 
+def test_regenerated_source_cuts_bind_identity_level_and_owner(replay):
+    sites = bound.source_cut_sites(replay)
+    assert len(sites) == 15
+    v_sites = tuple(cut for cut in sites if cut.ssa == 2)
+    assert [(cut.phase.prefix, cut.head, cut.towers) for cut in v_sites] == [(4, None, 24), (5, None, 24), (6, None, 24)]
+    assert len({cut.digest for cut in v_sites}) == 3
+    assert all(left.input_cuts[0] is right.input_cuts[0]
+               for left, right in zip(replay.heads[::2], replay.heads[1::2], strict=True))
+    trusted = bound._regenerate_replay.__wrapped__(bound._PROVIDER.read_text())
+    assert bound.source_cut_sites(trusted) == sites
+    for head in replay.heads:
+        v, left, right = head.input_cuts
+        assert v.digest == head.cut_digests[0]
+        assert [(cut.phase, cut.head, cut.ssa, cut.towers) for cut in (left, right)] == [
+            (head.phase, head.index, 101, 30), (head.phase, head.index, 102, 28),
+        ]
+        assert left.digest != right.digest
+
+
 def test_missing_wrong_phase_and_empirical_float_radii_refuse(replay):
     valid = dict.fromkeys(bound.cut_sites(replay), 0)
     phase, head, ssa, digest = next(iter(valid))

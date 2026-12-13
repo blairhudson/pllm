@@ -77,6 +77,15 @@ class Phase:
 
 
 @dataclass(frozen=True)
+class InputCut:
+    phase: Phase
+    head: int | None  # None is the shared resident V owner.
+    ssa: int
+    towers: int
+    digest: str
+
+
+@dataclass(frozen=True)
 class Switch:
     # A use of a key, not a distinct key. Head identifies the use within a
     # single phase. Offsets describe downstream uses of the injected error.
@@ -102,6 +111,7 @@ class Head:
     switches: tuple[Switch, ...]
     reciprocal: tuple["ReciprocalOp", ...]
     weight_inputs: tuple[F, F]  # SSA101/Q30, SSA102/Q28 before alignment
+    input_cuts: tuple[InputCut, InputCut, InputCut]  # V, SSA101, SSA102
 
 
 @dataclass(frozen=True)
@@ -251,8 +261,10 @@ def _regenerate_replay(source):
                       "attention phase program differs")
         phases[prefix] = phase, _value_switches(program, upstream._delayed_value_schedule(program))
     heads = []
+    resident_v = None
 
     def observe(frame, event, result):
+        nonlocal resident_v
         if event != "return" or frame.f_code is not upstream._program.__code__:
             return
         local = frame.f_locals
@@ -261,8 +273,11 @@ def _regenerate_replay(source):
             return
         phase, switches = phases[prefix]
         index = len(heads) % 2
+        caller = frame.f_back
         prior.require(local["rows"] == phase.active_rows and local["execution_order"] == upstream._DELAYED_VALUE_ORDER
                       and sha256(local["data"]).hexdigest() == phase.program
+                      and caller is not None and caller.f_code is upstream._replay_candidate.__code__
+                      and caller.f_locals["head"] == index and caller.f_locals["resident_prefix"] == prefix
                       and result[0] is local["values"][138], "replay head binding differs")
         levels = tuple(local["levels"][ssa] for ssa in VALUE_NODES)
         prior.require(levels == (24, 27, 23, 24, 23, 22, 21) and local["levels"][101:103] == [30, 28]
@@ -275,14 +290,25 @@ def _regenerate_replay(source):
                           "replay all-slot extent or packed replicas differ")
             return max(F(float(np.max(np.abs(v)))) for v in box)
 
-        cut_digests = tuple(sha256(np.asarray(local["values"][ssa], dtype="<f8").tobytes()).hexdigest()
-                            for ssa in CUTS)
+        def digest(ssa):
+            # Hash both directed clear endpoints, in canonical C-order binary64.
+            return sha256(np.asarray(local["values"][ssa], dtype="<f8", order="C").tobytes()).hexdigest()
+
+        caps = tuple(map(cap, VALUE_NODES))
+        weight_inputs = (cap(101), cap(102))
+        cut_digests = tuple(map(digest, CUTS))
+        v = local["inputs"][2]
+        prior.require(v is local["values"][2] and v is caller.f_locals["v"], "resident V replay owner differs")
         if index:
-            prior.require(heads[-1].phase == phase and heads[-1].cut_digests[0] == cut_digests[0],
+            prior.require(v is resident_v and heads[-1].phase == phase
+                          and heads[-1].cut_digests[0] == cut_digests[0],
                           "resident V replay inputs differ across heads")
-        heads.append(Head(phase, index, cut_digests, tuple(map(cap, VALUE_NODES)),
-                          switches + projection_switches[index], _reciprocal_ops(local, cap),
-                          (cap(101), cap(102))))
+        resident_v = v
+        v_cut = heads[-1].input_cuts[0] if index else InputCut(phase, None, 2, levels[0], cut_digests[0])
+        input_cuts = (v_cut, *(InputCut(phase, index, ssa, local["levels"][ssa], digest(ssa))
+                               for ssa in (101, 102)))
+        heads.append(Head(phase, index, cut_digests, caps, switches + projection_switches[index],
+                          _reciprocal_ops(local, cap), weight_inputs, input_cuts))
 
     previous = sys.getprofile()
     sys.setprofile(observe)
@@ -446,6 +472,32 @@ def cut_sites(replay):
     # includes its entire ancestry (including W).
     return dict.fromkeys((h.phase, None if ssa == 2 else h.index, ssa, digest)
                          for h in replay.heads for ssa, digest in zip(CUTS, h.cut_digests, strict=True))
+
+
+def source_cut_sites(replay):
+    """Generated input cut identities: three resident V and twelve SSA101/102."""
+    return tuple(dict.fromkeys(cut for head in replay.heads for cut in head.input_cuts))
+
+
+def _bind_input_radii(replay, entries):
+    """Bind conditional claims to a trusted replay before any propagation."""
+    expected = {cut: cut for cut in source_cut_sites(replay)}
+    radii = {}
+    for cut, radius in entries:
+        prior.require(type(cut) is InputCut and type(cut.phase) is Phase
+                      and type(cut.phase.prefix) is int and type(cut.phase.active_rows) is int
+                      and (cut.head is None or type(cut.head) is int)
+                      and type(cut.ssa) is int and type(cut.towers) is int
+                      and all(type(value) is str for value in
+                              (cut.phase.program, cut.phase.source, cut.phase.skip, cut.digest))
+                      and cut in expected, "mismatched generated input cut")
+        canonical = expected[cut]
+        prior.require(canonical not in radii, "duplicate generated input cut")
+        prior.require(type(radius) in (F, int) and radius >= 0,
+                      "input cut sup radii must be exact nonnegative rationals")
+        radii[canonical] = radius
+    prior.require(radii.keys() == expected.keys(), "missing generated input cut")
+    return radii
 
 
 def conditional_rows(replay, radii):
