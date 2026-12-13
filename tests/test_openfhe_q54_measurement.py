@@ -12,6 +12,9 @@ def test_generated_head_census_and_peak(phase, head, towers):
     entry = dict(boundaries[0].owners)
     assert entry == {-1: (43 if head == 0 else 20), 0: 43, 1: 43, 2: 24}
     assert dict(boundaries[-1].owners) == {k: entry[k] for k in (-1, 1, 2)} | {138: 21}
+    reorder = [b.site for b in boundaries if 34 <= b.site.ssa <= 47 and b.site.action == "after_last_use"]
+    assert [site.ssa for site in reorder] == [46, 47, *range(34, 46)]
+    assert [site.executed_ssa for site in reorder] == list(range(34, 48))
     assert [(b.site.ssa, b.site.substep) for b in boundaries
             if 126 <= b.site.ssa <= 133 and b.site.action == "rotate"] == [
         (127, 0), (129, 0), (130, 0), (132, 0), (132, 1), (132, 2), (132, 3),
@@ -25,14 +28,23 @@ def test_generated_head_census_and_peak(phase, head, towers):
     assert {131, 132} <= dropped.keys() - last_use.keys()
     assert {1, 2, -1} <= last_use.keys()
 
-    peak = measurement.reconstruct(phase, head, measurement.generated_events(phase, head))
+    with pytest.raises(measurement.CapExceeded, match=r"ssa=15.*substep=1") as refusal:
+        measurement.reconstruct(phase, head, measurement.generated_events(phase, head))
+    peak = refusal.value.report
     assert peak.logical_towers == towers
-    # Scratch is gone at the operation checkpoint. Its peak requires replay
-    # of internal allocations, including simultaneous alignment and HYBRID.
-    assert peak.scratch_bytes == (102 + 72 + 44 + 88 + 48) * measurement.MIB + measurement.OBSERVER_BYTES
     assert peak.observer_bytes == 2 * measurement.MIB + (16 << 10)
-    assert max(2 * towers * measurement.MIB, peak.scratch_bytes) < peak.simultaneous_bytes
-    assert peak.simultaneous_bytes < 2 * towers * measurement.MIB + peak.scratch_bytes
+    assert peak.scratch_bytes > measurement.SCRATCH_CAP
+    violations = [site for site, _, _ in peak.violations]
+    chained_q42 = [
+        measurement.Site(ssa, "rotate", substep)
+        for ssa, count in ((15, 2), (22, 4)) for substep in range(1, count)
+    ]
+    assert violations[:4] == chained_q42
+    switches = dict(peak.rotation_switches)
+    persistent = measurement.EVENT_ARENA_BYTES + sum(measurement.EVALUATOR_MINIMUM.values())
+    for site in chained_q42:
+        assert switches[site] - persistent == int(458.515625 * measurement.MIB)
+    assert switches[measurement.Site(132, "rotate", 3)] < measurement.SCRATCH_CAP
 
 
 def _change_allocation(events, allocation_kind, site, **changes):
@@ -49,8 +61,8 @@ def _change_allocation(events, allocation_kind, site, **changes):
 ))
 def test_each_sensitive_in_call_site_requires_allocator_coverage(site):
     events = list(measurement.generated_events(0, 0))
-    _change_allocation(events, "digits", site, kind="other")
-    with pytest.raises(ValueError, match="in-call coverage"):
+    _change_allocation(events, "digits", site, bytes=1)
+    with pytest.raises(ValueError, match="whole coefficient limbs"):
         measurement.reconstruct(0, 0, events)
 
 
@@ -58,23 +70,27 @@ def test_peak_caps_include_temporaries_and_observer():
     events = list(measurement.generated_events(0, 0))
     site = measurement.Site(126, "arithmetic")
     original = next(event.bytes for event in events if event.site == site and event.kind == "alignment")
-    # This would fit without the reserved observer and fails only in-call.
-    _change_allocation(events, "alignment", site, bytes=original + 61 * measurement.MIB)
-    with pytest.raises(ValueError, match="overlap exceeds cap"):
+    # Force a later scratch violation, then check that first refusal stays put.
+    _change_allocation(events, "alignment", site, bytes=original + measurement.SCRATCH_CAP)
+    with pytest.raises(measurement.CapExceeded, match="ssa=15") as refusal:
         measurement.reconstruct(0, 0, events)
+    assert site in [site for site, _, _ in refusal.value.report.violations]
 
     peak = next(b for b in measurement.attention_boundaries(0, 0) if sum(dict(b.owners).values()) == 412)
     events = list(measurement.generated_events(0, 0))
     original = next(event.bytes for event in events if event.site == peak.site and event.kind == "payload")
     _change_allocation(events, "payload", peak.site, bytes=original + 38 * measurement.MIB)
-    with pytest.raises(ValueError, match="overlap exceeds cap"):
+    # An inflated lasting payload is a census mismatch, not merely a cap miss.
+    with pytest.raises(ValueError, match="physical SSA"):
         measurement.reconstruct(0, 0, events)
 
 
 def test_rotation_carry_and_resident_storage_cannot_disappear():
     events = list(measurement.generated_events(0, 1))
-    _change_allocation(events, "rotation_result", measurement.Site(132, "rotate"), bytes=measurement.MIB)
-    with pytest.raises(ValueError, match="storage survived its scope"):
+    index = next(i for i, e in enumerate(events) if e.site == measurement.Site(132, "rotate")
+                 and e.action == "promote" and e.kind == "rotation_result")
+    events[index] = replace(events[index], kind="payload", owner=132)
+    with pytest.raises(ValueError, match="unrecognized ciphertext owner"):
         measurement.reconstruct(0, 1, events)
 
     events = list(measurement.generated_events(0, 1))
@@ -109,25 +125,62 @@ def test_independent_checkpoint_counts_disagree_after_dropped_events():
         measurement.reconstruct(0, 0, edited)
 
 
-def test_hybrid_result_backing_can_move_into_ssa_without_free_or_double_count():
+@pytest.mark.parametrize("premature", [False, True])
+def test_chained_result_promotion_counts_physical_ids_once(premature):
+    prior = measurement.Site(132, "rotate", 2)
+    final = measurement.Site(132, "rotate", 3)
     rows = list(measurement.generated_events(0, 0))
-    site = measurement.Site(127, "rotate")
-    index = next(i for i, event in enumerate(rows) if event.site == site and event.kind == "payload")
-    birth = rows[index]
-    rows[index] = replace(birth, kind="mod_down", owner=None)
-    rows.insert(index + 1, measurement.Event(0, birth.tick, site, "promote", birth.allocation,
-                                             kind="payload", owner=birth.owner))
-    peak = measurement.reconstruct(0, 0, (replace(event, sequence=i) for i, event in enumerate(rows, 1)))
-    assert peak == measurement.reconstruct(0, 0, measurement.generated_events(0, 0))
+    prior_ids = {e.allocation for e in rows if e.site == prior and e.action == "promote"}
+    retirement = next(i for i, e in enumerate(rows) if e.action == "retire" and e.allocation in prior_ids)
+    retire = rows.pop(retirement)
+    promotions = [e for e in rows if e.site == final and e.action == "promote"]
+    assert len(promotions) == 4  # two Q24 components, split tail and body
+    index = rows.index(promotions[0])
+    for promotion in promotions:
+        rows.insert(index, replace(promotion, kind="rotation_result", owner=None))
+        index += 1
+        rows.remove(promotion)
+        rows.insert(index, promotion)
+        index += 1
+    rows.insert(index - (4 if premature else 0), retire)
+    stream = (replace(event, sequence=i, tick=i) for i, event in enumerate(rows, 1))
+    if premature:
+        with pytest.raises(ValueError, match="retired before successor"):
+            measurement.reconstruct(0, 0, stream)
+    else:
+        with pytest.raises(measurement.CapExceeded, match="ssa=15") as modeled_blocker:
+            measurement.reconstruct(0, 0, stream)
+        assert dict(modeled_blocker.value.report.rotation_switches)[final] > 0
 
 
-def test_chained_rotation_cannot_retire_predecessor_before_successor():
+def test_evaluator_and_event_backing_are_budgeted_and_require_capacity():
+    entry = measurement.Site(0, "enter")
+    for kind, size, message in (
+        ("uses_vector", 555, "evaluator vector backing"),
+        ("values_vector", 2223, "evaluator vector backing"),
+        ("event_arena", measurement.EVENT_ARENA_BYTES - 1, "event arena reservation"),
+    ):
+        rows = list(measurement.generated_events(0, 0))
+        _change_allocation(rows, kind, entry, bytes=size)
+        with pytest.raises(ValueError, match=message):
+            measurement.reconstruct(0, 0, rows)
+
+
+def test_rotation_needs_simultaneous_basis_switch_backing():
+    site = measurement.Site(15, "rotate", 1)
     rows = list(measurement.generated_events(0, 0))
-    first = measurement.Site(132, "rotate", 0)
-    second = measurement.Site(132, "rotate", 1)
-    preceding = next(event.allocation for event in rows if event.site == first and event.kind == "rotation_result")
-    successor = next(i for i, event in enumerate(rows) if event.site == second and event.kind == "rotation_result")
-    retirement = next(i for i, event in enumerate(rows) if event.action == "retire" and event.allocation == preceding)
-    rows.insert(successor, rows.pop(retirement))
-    with pytest.raises(ValueError, match="retired before successor"):
-        measurement.reconstruct(0, 0, (replace(event, sequence=i, tick=i) for i, event in enumerate(rows, 1)))
+    part_p = [e.allocation for e in rows if e.site == site and e.kind == "part_p"]
+    for identity in part_p:
+        index = next(i for i, e in enumerate(rows) if e.action == "retire" and e.allocation == identity)
+        assert rows[index - 1].kind == "basis_switch"
+        rows[index - 1], rows[index] = rows[index], rows[index - 1]
+    stream = (replace(e, sequence=i, tick=i) for i, e in enumerate(rows, 1))
+    with pytest.raises(ValueError, match="in-call coverage"):
+        measurement.reconstruct(0, 0, stream)
+
+
+def test_rotation_map_tag_needs_full_uint32_backing():
+    rows = list(measurement.generated_events(0, 0))
+    _change_allocation(rows, "permutation", measurement.Site(15, "rotate"), bytes=1)
+    with pytest.raises(ValueError, match="in-call coverage"):
+        measurement.reconstruct(0, 0, rows)
