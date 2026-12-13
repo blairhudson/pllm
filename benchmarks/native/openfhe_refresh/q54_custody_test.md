@@ -152,7 +152,7 @@ PINS
 if test "$fixture" = q54-parser; then
   (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
 486da42a9b4b6c19c8b6b6bbd7514b6faed315390df6f830f05edfde55838593  provider_probe.cpp
-eb6fa850a4fadc93aba1b71ca1bafa30255c15555c3ada1b36b5c54c44272c1f  q54_parser_test.cpp
+4b700ee1f3d39d54e5efadc4a828a7b5881585f59fcd5fe62371b7f95aa2a116  q54_parser_test.cpp
 PINS
   )
 fi

@@ -367,9 +367,9 @@ void check_generated_q54_endpoint_boundaries(const CryptoContext<DCRTPoly>& cont
     auto writer = transcript;
     std::ostringstream wire;
     for (uint32_t index = 0; index < ReplyTranscript::count; ++index) {
-        writer.write(wire, index, inputs[index / 2], [&](std::ostream& frame) {
+        writer.write(wire, index, inputs[index / 2], [&](std::ostream& frame, uint32_t frame_index) {
             const std::array<char, 4096> bytes{};
-            for (auto left = writer.frame_bytes(index); left;) {
+            for (auto left = writer.frame_bytes(frame_index); left;) {
                 const auto size = std::min<uint64_t>(left, bytes.size());
                 frame.write(bytes.data(), size);
                 left -= size;
