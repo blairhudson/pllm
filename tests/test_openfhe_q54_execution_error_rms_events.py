@@ -1,0 +1,144 @@
+from dataclasses import replace
+from fractions import Fraction as F
+from math import ceil
+
+import pytest
+
+from examples.benchmarks import openfhe_q54_execution_error_rms_events as rms
+
+
+@pytest.fixture(scope="module")
+def phases():
+    return tuple(map(rms.replay, rms.U.TWO_DECODE_SHAPES))
+
+
+def test_directed_pilot_bounds_and_padding(phases):
+    expected = [
+        (18741440464064, 18746510159302, 18742855717657, 18746713828894),
+        (18745899558851, 1894391479438, 1894391479438, 1894391479438),
+        (18747733199036, 1894391479438, 1894391479438, 1894391479438),
+    ]
+    for phase, bounds in zip(phases, expected, strict=True):
+        rows, _ = phase.shape
+        assert tuple(ceil(v * 10**12) for v in phase.row_bound) == bounds
+        assert F("18.74") < max(phase.row_bound[:rows]) <= F("18.75")
+        assert all(2 < v < F("2.031") for v in phase.active_feature_padding)
+        assert all(F("1.89") < v < F("1.90") for v in phase.row_bound[rows:])
+        assert sum(site.derivative[0].min() < 0 for site in phase.sensitivities) > 0
+
+
+def _forward(graph, slot, event, impulse=F(0)):
+    """Exact rational forward-mode oracle from an independent injection."""
+    cut_error = int(event.ssa == 33)
+    value = {ssa: F(data[slot]) for ssa, data in graph.leaves.items()}
+    value[33] += cut_error * impulse
+    tangent = {6: F(0), 33: F(cut_error)}
+
+    def operand(ssa, edge, source):
+        injected = int((event.ssa, event.edge) == (ssa, edge))
+        return value[source] + injected * impulse, tangent[source] + injected
+
+    for ssa in range(34, 72):
+        op, lhs, rhs = graph.records[ssa - 1]
+        a, da = operand(ssa, "left", lhs)
+        if op in (0, 1):
+            b, db = operand(ssa, "right", rhs)
+        else:
+            c = graph.coefficients[ssa]
+            b, db = F(c[0 if len(c) == 1 else slot]), F(0)
+        if op in (1, 3):
+            y, dy = a * b, da * b + a * db
+        else:
+            y, dy = a + b, da + db
+        injected = int((event.ssa, event.edge) == (ssa, "output"))
+        value[ssa], tangent[ssa] = y + injected * impulse, dy + injected
+    return value[71], tangent[71]
+
+
+def test_reverse_intervals_contain_exact_forward_derivatives_and_clear(phases):
+    for graph, phase in zip(rms._graphs(), phases, strict=True):
+        clear = rms._clear(graph)[71]
+        last_feature = (rms.U.HIDDEN - 1) * rms.U.ROWS
+        for slot in (0, 1, 3, last_feature, last_feature + 4, 4095):
+            for site in phase.sensitivities:
+                value, tangent = _forward(graph, slot, site.event)
+                lo, hi = site.derivative
+                assert F(clear[0][slot]) <= value <= F(clear[1][slot])
+                assert F(lo[slot]) <= tangent <= F(hi[slot])
+                assert abs(tangent) <= site.row_max[slot % rms.U.ROWS]
+
+
+def test_terminal_aligned_operand_impulse_differs_from_output_impulse(phases):
+    for graph, phase in zip(rms._graphs(), phases, strict=True):
+        operand, output = (site.event for site in phase.sensitivities[-2:])
+        for slot in (0, 1, 4095):
+            gain = _forward(graph, slot, operand)[1]
+            assert gain != 1 and gain > 0
+            for event, expected in ((operand, gain), (output, F(1))):
+                baseline, _ = _forward(graph, slot, event)
+                for epsilon in (F(1, 2**24), F(-1, 2**24)):
+                    shifted, _ = _forward(graph, slot, event, epsilon)
+                    assert shifted - baseline == epsilon * expected
+
+
+def test_event_identity_basis_metadata_and_fanout(phases):
+    public = rms.energy.parameters.public_profile()
+    q = tuple(p for p, _ in public.q)
+    expected_pairs = (
+        (39, 36), (40, 35), (44, 37), (52, 42), (60, 39), (62, 61), (66, 65), (71, 6),
+    )
+    for graph, phase in zip(rms._graphs(), phases, strict=True):
+        events = tuple(s.event for s in phase.sensitivities)
+        assert len(set(e.identity for e in events)) == len(events) == 34
+        assert sum(e.edge == "output" for e in events) == 26
+        assert [(e.ssa, e.source_ssa) for e in events if e.edge == "left"] == list(expected_pairs)
+        assert {e.stage for e in events} == {"input_norm"}
+        assert {e.phase for e in events} == {phase.shape}
+        assert graph.fanout[35] == ((36, "left"), (37, "left"), (37, "right"), (40, "left"))
+        assert graph.fanout[6] == ((71, "left"),)
+        assert not graph.fanout[71]
+        assert all(record[0] != 5 for record in graph.records[33:71])
+        for e in events:
+            assert e.divisor_towers == e.target + 1
+            assert e.prime == q[e.target]
+            assert e.trim == tuple(reversed(q[e.divisor_towers:e.source]))
+            a = public.scale(e.source)
+            assert e.metadata == F(float(a**2))
+            assert e.divided_metadata == F(float(e.metadata / e.prime))
+            assert e.target_scale == public.scale(e.target)
+            assert e.physical == a * (a if e.scalar is None else e.scalar)
+            assert e.drift == e.physical / (e.prime * e.target_scale) - 1
+        assert events[0].ssa == 33 and events[0].drift == 0
+        a, p = events[-2:]
+        assert (a.source, a.divisor_towers, a.target) == (54, 48, 47)
+        assert a.prime == q[47] and len(a.trim) == 6
+        assert a.divided_metadata != a.target_scale
+        assert (p.source, p.divisor_towers, p.target) == (47, 47, 46)
+        assert p.prime == q[46] and p.divided_metadata == p.target_scale
+        assert rms.replay(phase.shape, events=events).row_bound == phase.row_bound
+
+
+def test_rejects_wrong_order_prime_scales_phase_and_operand(phases):
+    shape = phases[0].shape
+    events = tuple(site.event for site in phases[0].sensitivities)
+    alignment, product = events[-2:]
+    for bad in (
+        events[1:], (*events, events[-1]), (events[1], events[0], *events[2:]),
+        (*events[:-2], product, alignment), (*events[:-2], product, product),
+        (*events[:-2], alignment, alignment),
+    ):
+        with pytest.raises(ValueError, match="ordered event ledger"):
+            rms.replay(shape, events=bad)
+    for altered in (
+        replace(alignment, prime=product.prime), replace(alignment, physical=alignment.metadata),
+        replace(alignment, metadata=alignment.physical), replace(alignment, target_scale=product.target_scale),
+        replace(alignment, phase=(1, 5)), replace(alignment, stage="post_attention_norm"),
+        replace(alignment, source_ssa=70), replace(alignment, edge="right"),
+        replace(alignment, trim=()), replace(alignment, scalar=None),
+    ):
+        with pytest.raises(ValueError, match="ordered event ledger"):
+            rms.replay(shape, events=(*events[:-2], altered, product))
+    with pytest.raises(ValueError, match="unknown RMS event phase"):
+        rms.replay((4, 6), events=events)
+    with pytest.raises(ValueError, match="ordered event ledger"):
+        rms.replay((1, 5), events=events)
