@@ -1,0 +1,426 @@
+"""Generated CPU-only input-RMS energy cut: ordinary Q53 vs delayed Q54.
+
+Run: PYTHONPATH=python python -B -m examples.benchmarks.openfhe_q54_execution_error_energy
+
+The remaining RMS wire is pinned and the two schedules rejoin at SSA34.
+Error and centered wrap are evaluated through SSA33, including padding.
+This is conditional arithmetic, not native scratch admission or RMS accuracy.
+
+Fresh error is a complex disk at each physical root for the same pinned
+generated plaintext, including zero padding and conjugates. Rotation caps
+apply to both centered P lifts at every call, under the same matching secret
+as relinearization. The two Q54 drops (one per arm) need their own c1 caps.
+"""
+
+import argparse
+from dataclasses import dataclass
+from fractions import Fraction as F
+from functools import cache
+from hashlib import sha256
+from math import ceil, prod
+from struct import unpack_from
+
+import numpy as np
+
+from benchmarks.research.rosetta_public_encoder import binary64
+from examples.benchmarks import openfhe_q54_execution_error as base
+from examples.benchmarks import openfhe_q54_execution_error_parameters as parameters
+from examples.benchmarks import openfhe_q54_execution_error_reciprocal as reciprocal
+from examples.benchmarks import openfhe_q54_execution_error_repeat as repeat
+from examples.benchmarks import openfhe_q54_execution_error_routed as routed
+from examples.benchmarks import openfhe_q54_execution_error_wrap as wrap
+
+
+U, require = base.upstream, base.prior.require
+N, ORBIT, PERIOD = repeat.N, repeat.ORBIT, U.SLOTS
+ROWS, WIDTH = U.ROWS, PERIOD // U.ROWS
+SQUARE, CUT, REJOIN = 7, 33, 34
+FRESH, CAP = F(1, 2**29), 500
+KEYS = {4: 625, 32: 61313, 64: 139009, 256: 162817,
+        512: 63489, 2048: 253953}
+INPUT_PINS = (
+    "c1de21565d6b5dd632c6d8cf7a76afddc57fd98d0230351a23fc246ba8f0883a",
+    "386aac34de0a90cb068757eda998d03b6d53c1693900c47eb2ca51e574e67d16",
+    "f7fd9ef4b35fc029ce4de1b402f5de3dc90e037b829b459361d63132126bfc45",
+)
+PLAN_PINS = (
+    "3d72b1c9bded061d6d5ad2cc9c00048e14d295c7e4874abc3fee09dfc1816f42",
+    "48f2ab852f9591f5c43900e513112044d5c503400df025641ddbe4332bdca9d3",
+    "48f2ab852f9591f5c43900e513112044d5c503400df025641ddbe4332bdca9d3",
+)
+
+
+@dataclass(frozen=True)
+class Level:
+    towers: int
+    degree: int
+    physical: F  # Exact energy scale; suffix products are declared scale only.
+    nominal: F
+
+
+@dataclass(frozen=True)
+class Owner:
+    ssa: int  # Birth is allocation at this SSA (0 is fresh input).
+    last: int  # Retire after allocation/drop here; 73 hands off the terminal.
+    before: Level
+    after: Level
+
+
+@dataclass(frozen=True)
+class Ledger:
+    owners: tuple[Owner, ...]
+    energy_peak: int
+    post_peak: int
+    pre_peak: int
+
+
+def _dependencies(record):
+    op, left, rhs = record
+    return (left, rhs) if op in (0, 1) else (left,)
+
+
+def _last_uses(records):
+    last = [-1] * len(records) + [len(records) + 1]
+    for ssa, record in enumerate(records, 1):
+        for index in _dependencies(record):
+            require(0 <= index < ssa, "invalid RMS dependency")
+            last[index] = ssa
+    require(min(last) >= 0, "unused RMS owner")
+    return tuple(last)
+
+
+def _drop_gain(public, n):
+    return 1 + public.product_drift(n)
+
+
+def _states(records, public, drops):
+    require(drops in ((SQUARE,), (CUT,)), "wrong energy drop site or multiplicity")
+    scale = public.scale(54)
+    raw = Level(54, 2, scale**2, public.big(54))
+    prime = public.q[53][0]
+    # Native divides the binary64 metadata, while the decrypted polynomial
+    # divides its true A54² scale by the exact prime before canonical reset.
+    require(raw.nominal == binary64(raw.physical) != raw.physical
+            and binary64(raw.nominal / prime) == public.scale(53), "wrong energy metadata scale")
+    entry = Level(54, 1, scale, scale)
+    states = [(entry, entry)]
+    for ssa, record in enumerate(records, 1):
+        op = record[0]
+        operands = tuple(states[index][1] for index in _dependencies(record))
+        left = operands[0]
+        n = min(state.towers for state in operands)
+        scale = public.scale(n)
+        if ssa == SQUARE:
+            require(op == 1 and operands == (entry, entry), "wrong raw square inputs")
+            before = raw
+        elif SQUARE < ssa <= CUT:
+            require(op in (0, 5) and all(state == left for state in operands),
+                    "energy route mixes level, degree or scale")
+            before = left
+        elif op in (1, 3):
+            require(all(state.degree == 1 for state in operands), "RMS multiply needs canonical inputs")
+            before = Level(n, 2, scale**2, public.big(n))
+        else:
+            before = Level(n, 1, scale, scale)
+        reduction = ssa in drops or (ssa > CUT and op in (1, 3))
+        if reduction:
+            scale = public.scale(n - 1)
+            after = Level(n - 1, 1, scale, scale)
+        else:
+            after = before
+        states.append((before, after))
+    require(states[CUT][1].towers == 53 and states[REJOIN][1].towers == 52
+            and states[-1][1].towers == U.RMS_TOWERS, "wrong RMS rejoin or terminal")
+    return tuple(states)
+
+
+def _ledger(records, states, last):
+    require(last == _last_uses(records), "stale RMS owner lifetimes")
+    owners = tuple(Owner(ssa, end, *state) for ssa, (end, state) in enumerate(zip(last, states, strict=True)))
+    live = {0}
+    energy = post = pre = 54
+    for owner in owners[1:]:
+        ssa = owner.ssa
+        require(set(_dependencies(records[ssa - 1])) <= live, "RMS operand retired before use")
+        held = sum(owners[index].after.towers for index in live)
+        post = max(post, held + owner.after.towers)
+        pre = max(pre, held + owner.before.towers)
+        if ssa <= CUT:
+            energy = max(energy, held + owner.after.towers)
+        live.add(ssa)
+        live = {index for index in live if owners[index].last > ssa}
+    require(live == {72}, "unexpected terminal RMS owners")
+    return Ledger(owners, energy, post, pre)
+
+
+@cache
+def _orbit():
+    exponents = 2 * np.asarray(repeat._roots(), dtype=np.int64) + 1
+    exponents.setflags(write=False)
+    return exponents
+
+
+def _check_keys(keys, exponents):
+    require(exponents.shape == (ORBIT,) and np.array_equal(exponents, _orbit()),
+            "wrong RMS physical slot orbit")
+    require(ORBIT == 65536 and PERIOD == 4096 and ORBIT // PERIOD == 16
+            and (4, 32, 64, 256, 512, 2048) == tuple(keys)
+            and set(keys) <= set(U.ROTATION_KEYS), "wrong RMS rotation keys")
+    for step, index in keys.items():
+        require(index == pow(5, step, 2 * N)
+                and np.array_equal(np.roll(exponents, -step), exponents * index % (2 * N)),
+                "wrong RMS key index or rotation sign")
+
+
+def _route(records):
+    # Track exact shifts of SSA7 separately from each physical key injection.
+    # Independent feature-axis doubling oracle checks the ordered reads.
+    require(records[:6] == tuple((0, i, i) for i in range(6))
+            and records[6] == (1, 6, 6) and records[CUT] == (3, CUT, 0),
+            "wrong RMS energy endpoints")
+    routes = {SQUARE: {SQUARE: (0,)}}
+    steps = []
+    current = SQUARE
+    for ssa in range(SQUARE + 1, CUT + 1):
+        op, left, rhs = records[ssa - 1]
+        require(left in routes, "wrong RMS energy route")
+        if op == 5 and rhs in KEYS:
+            require(left == ssa - 1, "wrong RMS rotation chain")
+            terms = {site: tuple(k + rhs for k in offsets) for site, offsets in routes[left].items()}
+            terms[ssa] = (0,)
+            steps.append((ssa, rhs))
+        else:
+            require(op == 0 and left == current and rhs == ssa - 1 and rhs in routes,
+                    "wrong RMS energy add route")
+            terms = routes[left].copy()
+            for site, offsets in routes[rhs].items():
+                terms[site] = terms.get(site, ()) + offsets
+            expected = tuple(range(0, 2 * len(routes[left][SQUARE]) * ROWS, ROWS))
+            require(terms[SQUARE] == expected, "wrong RMS feature reduction offsets")
+            current = ssa
+        routes[ssa] = terms
+    terminal = routes[CUT]
+    require(terminal[SQUARE] == tuple(range(0, PERIOD, ROWS))
+            and len(steps) == 16 and sum(len(terminal[i]) for i, _ in steps) == 1681,
+            "wrong RMS rotation count or routed use count")
+    return routes, tuple(steps)
+
+
+@dataclass(frozen=True)
+class Point:
+    square_sum: np.ndarray  # Exact dyadic clear energy, units 1/256.
+    abs_sum: np.ndarray  # Scaled input absolute values, units 1/16.
+    count: int  # Distinct source terms, including source padding.
+    bias_sum: np.ndarray  # Physical unsigned P bias for rotation injections.
+    uses: int
+
+
+def _points(records, source, routes, bias):
+    x = np.tile(source, ORBIT // PERIOD)
+    signed = (x * 1024).astype(np.int64)
+    require(np.array_equal(signed / 1024, x), "generated RMS input differs from exact dyadic grid")
+    base_box = U._times(U._point(x * 64), U._point(x * 64))
+    points = {SQUARE: Point(signed**2, abs(signed), 1, np.zeros_like(signed), 0)}
+    boxes = {SQUARE: base_box}
+    for ssa in range(SQUARE + 1, CUT + 1):
+        op, left, rhs = records[ssa - 1]
+        a = points[left]
+        if op == 5:
+            point = Point(np.roll(a.square_sum, -rhs), np.roll(a.abs_sum, -rhs), a.count,
+                          np.roll(a.bias_sum, -rhs) + bias, a.uses + 1)
+            box = tuple(np.roll(v, -rhs) for v in boxes[left])
+        else:
+            b = points[rhs]
+            point = Point(a.square_sum + b.square_sum, a.abs_sum + b.abs_sum, a.count + b.count,
+                          a.bias_sum + b.bias_sum, a.uses + b.uses)
+            box = U._plus(boxes[left], boxes[rhs])
+        require(np.all(box[0] <= point.square_sum / 256) and np.all(point.square_sum / 256 <= box[1])
+                and point.count == len(routes[ssa][SQUARE])
+                and point.uses == sum(len(offsets) for site, offsets in routes[ssa].items() if site != SQUARE),
+                "RMS exact clear or routed error differs")
+        points[ssa], boxes[ssa] = point, box
+    point = points[CUT]
+    # Independent direct sums across the feature axis and every replica,
+    # plus an independent fold of each key injection on the full orbit.
+    exact = (signed[:PERIOD].reshape(WIDTH, ROWS)**2).sum(axis=0)
+    by_offset = sum(np.roll(bias, -shift) for site, offsets in routes[CUT].items()
+                    if site != SQUARE for shift in offsets)
+    require(np.array_equal(point.square_sum, np.tile(exact, ORBIT // ROWS))
+            and np.array_equal(point.bias_sum, by_offset), "wrong RMS energy or switch replica fold")
+    return points
+
+
+@dataclass(frozen=True)
+class Charges:
+    fresh: F
+    relin: F
+    rotation: F
+    remainder: F
+    drift: F
+
+    @property
+    def total(self):
+        return self.fresh + self.relin + self.rotation + self.remainder + self.drift
+
+
+@dataclass(frozen=True)
+class Result:
+    ledger: Ledger
+    active: Charges
+    padding: Charges | None
+    trace: tuple[wrap.Check, ...]
+
+
+@dataclass(frozen=True)
+class Phase:
+    prefix: int
+    rows: int
+    energy: tuple[F, ...]
+    ordinary: Result
+    delayed: Result
+
+
+def _bounds(prefix, records, points, rows, public, drops, fresh, cap, rem):
+    states = _states(records, public, drops)
+    ledger = _ledger(records, states, _last_uses(records))
+    q, p = (tuple(m for m, _ in basis) for basis in (public.q, public.p))
+    moduli = {n: prod(q[:n]) for n in (53, 54)}
+    nums = {n: wrap._switch_numerator(q[:n], p) for n in moduli}
+    # Keep both digits' generic key-error cost. For rotations only, replace
+    # the generic unsigned P tail by the per-destination centered cap plus
+    # the shared directed unsigned bias. A alone multiplies the secret.
+    digits = {n: nums[n] - 20 * N * (1 + base.S) for n in moduli}
+    remainder = reciprocal._centered_alignment_sup(rem) * base.D
+    relin = nums[54]  # Generic unsigned P lift for s² -> s; no centered relin premise.
+    out = public.scale(53)
+    gain = _drop_gain(public, 54)
+    trace = []
+    delayed = drops == (CUT,)
+
+    def check(ssa, label, towers, scale, clear, error):
+        trace.append(wrap._strict_check(prefix, None, ssa, label, towers, moduli[towers], scale, clear, error))
+
+    a54 = public.scale(54)
+    for ssa in range(7):
+        factor = 2**ssa
+        check(ssa, "fresh input" if ssa == 0 else "exact double", 54, a54, F(factor, 64), factor * fresh)
+
+    def charge(point, select, *, raw):
+        clear = F(int(np.max(point.square_sum[select])), 256)
+        abs_sum = F(int(np.max(point.abs_sum[select])), 16)
+        k, m = point.count, point.uses
+        e = 64 * fresh
+        # Distinct source terms: 2|x|e on active inputs; e² even on padding.
+        input_debt = 2 * abs_sum * e + k * e**2
+        n = 54 if delayed else 53
+        switch = m * (digits[n] + (1 + base.S) * cap) + (1 + base.S) * int(np.max(point.bias_sum[select]))
+        if raw:
+            return clear, Charges(input_debt, k * relin / a54**2,
+                                  switch / a54**2, F(0), F(0))
+        return clear, Charges(gain * input_debt, k * relin / (q[53] * out),
+                              switch / (q[53] * out if delayed else out),
+                              remainder * (1 if delayed else k) / out, abs(gain - 1) * clear)
+
+    for ssa, point in points.items():
+        before, after = states[ssa]
+        clear, debt = charge(point, slice(None), raw=before.degree == 2)
+        if ssa == SQUARE:
+            check(ssa, "square before relinearization", 54, before.physical, clear, debt.fresh)
+        check(ssa, "after relinearization" if ssa == SQUARE else "after energy operation",
+              before.towers, before.physical, clear, debt.total)
+        if ssa in drops:
+            check(ssa, "predivision with centered remainder", 54, before.physical,
+                  clear, debt.total + remainder / before.physical)
+            clear, debt = charge(point, slice(None), raw=False)
+            check(ssa, "after drop and canonical reset", after.towers, after.physical, clear, debt.total)
+    active = np.arange(ORBIT) % ROWS < rows
+    terminal = points[CUT]
+    return Result(ledger, charge(terminal, active, raw=False)[1],
+                  None if rows == ROWS else charge(terminal, ~active, raw=False)[1], tuple(trace))
+
+
+@cache
+def _generated():
+    source_text = base._PROVIDER.read_text()
+    base._check_source(source_text)
+    keys = ", ".join(map(str, KEYS))
+    require(f"case KeyStage::Norm: return {{{keys}}};" in source_text, "wrong provider Norm key inventory")
+    _check_keys(KEYS, _orbit())
+    bias = np.asarray(routed._bias_radii(), dtype=np.int64)
+    staged, binding, skip = U._generated_composition_operands()
+    candidate = U._checked_generated_candidate(staged, binding, skip)
+    cases = []
+    for i, ((rows, prefix), (source, plan, *_)) in enumerate(zip(U.TWO_DECODE_SHAPES, candidate.phases, strict=True)):
+        require(sha256(source.tobytes()).hexdigest() == INPUT_PINS[i]
+                and sha256(plan).hexdigest() == PLAN_PINS[i], "wrong generated RMS source or plan pin")
+        records = tuple(unpack_from("<HHH", r) for r in U._audit_packed_wire(plan, "Q54 RMS energy"))
+        require(len(records) == 72 and candidate.quotes[i]["input_norm"]["live_towers"] == 634
+                and not source.reshape(WIDTH, ROWS)[U.HIDDEN:].any()
+                and not source.reshape(WIDTH, ROWS)[:, rows:].any()
+                and np.max(np.abs(source)) <= 1 / 64, "wrong generated RMS plan, source or padding")
+        result, _, _ = U._program(plan, (U._point(source),), (54,), U.RMS_TOWERS, rows=rows)
+        require(result is not None, "pinned RMS clear domain refused")
+        routes, _ = _route(records)
+        points = _points(records, source, routes, bias)
+        for point in points.values():
+            for data in (point.square_sum, point.abs_sum, point.bias_sum):
+                data.setflags(write=False)
+        cases.append((rows, prefix, records, points))
+    return tuple(cases)
+
+
+def compare(*, fresh_radius=FRESH, switch_cap=CAP, remainder_cap=CAP):
+    """Replay pinned phases under independent fresh-input, switch and drop caps."""
+    fresh, cap, rem = (F(base._snapshot_radius(value, f"expected exact nonnegative {name}"))
+                       for value, name in ((fresh_radius, "fresh radius"), (switch_cap, "switch cap"),
+                                           (remainder_cap, "remainder cap")))
+    public = parameters.public_profile()
+    q, p = (tuple(m for m, _ in basis) for basis in (public.q, public.p))
+    require(tuple(len(q[i:min(i + 27, n)]) for n in (54, 53) for i in (0, 27)) == (27, 27, 27, 26)
+            and len(p) == 20, "wrong Q54/Q53 HYBRID digit or P basis")
+    result = []
+    for rows, prefix, records, points in _generated():
+        ordinary, delayed = (_bounds(prefix, records, points, rows, public, drops, fresh, cap, rem)
+                             for drops in ((SQUARE,), (CUT,)))
+        require(ordinary.ledger.owners[REJOIN:] == delayed.ledger.owners[REJOIN:],
+                "RMS suffix owners differ after rejoin")
+        result.append(Phase(prefix, rows, tuple(F(int(a), 256) for a in points[CUT].square_sum[:ROWS]),
+                            ordinary, delayed))
+    return tuple(result)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fresh-radius", type=F, default=FRESH)
+    parser.add_argument("--switch-cap", type=F, default=CAP)
+    parser.add_argument("--remainder-cap", type=F, default=CAP)
+    args = parser.parse_args()
+    print(f"Conditional: fresh A54 radius {args.fresh_radius}; secret <= {base.S}; key coeffs <=39; "
+          f"rotation centered B/A <= {args.switch_cap}; drop c1 <= {args.remainder_cap}, c0 <= N/2.")
+    print("65536 physical slots plus conjugates, 16 replicas; 16 rotation calls / 1681 routed uses.")
+    print(f"Norm key indices by positive rotation: {KEYS}")
+    print("Q54 digits 27+27, Q53 digits 27+26, common P20; relin uses generic unsigned P bound.")
+    public = parameters.public_profile()
+    q54 = public.q[53][0]
+    print(f"A54={public.scale(54)}, raw physical={public.scale(54)**2}, metadata={public.big(54)}; "
+          f"divide by {q54}, binary64 metadata resets to A53={public.scale(53)}, "
+          f"physical gain={_drop_gain(public, 54)}.")
+    for phase in compare(**vars(args)):
+        print(f"prefix {phase.prefix}, clear energy {phase.energy}:")
+        for name, result in (("ordinary", phase.ordinary), ("delayed", phase.delayed)):
+            owners = result.ledger
+            bits = min(c.headroom for c in result.trace if c.headroom is not None)
+            print(f"  {name}: towers energy {owners.energy_peak}, full post/pre {owners.post_peak}/{owners.pre_peak}; "
+                  f"{len(result.trace)} centered checks, min {bits} bits")
+            for region, charge in (("active", result.active), ("padding", result.padding)):
+                if charge is not None:
+                    units = tuple(ceil(v * 10**15) for v in
+                                  (charge.rotation, charge.fresh, charge.relin, charge.remainder, charge.drift,
+                                   charge.total))
+                    print(f"    {region} <= {units}e-15 (rotation, fresh, relin, remainder, drift, total)")
+    print("Logical two-component owner towers only; actual encrypted ingress, keys, drop remainders, "
+          "native scratch and downstream RMS accuracy remain to qualify.")
+
+
+if __name__ == "__main__":
+    main()
