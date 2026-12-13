@@ -1,3 +1,4 @@
+from dataclasses import replace
 from fractions import Fraction as F
 from math import ceil, floor
 
@@ -103,6 +104,64 @@ def test_qkv_tampering_cannot_poison_cold_joint_inputs():
     assert not replay.passes
     assert ceil(replay.selected_radius * 10**12) == 8758669
     assert floor(joint.secret_limit() * 10**6) == 10163078128
+
+
+@pytest.fixture(scope="module")
+def finite_phases():
+    return joint.finite.replay()
+
+
+@pytest.mark.parametrize(("entry", "indices"), [
+    (lambda: joint.compare(12500), (1, 0, 2)),
+    (joint.secret_limit, (0, 2)),
+])
+def test_cold_joint_entry_points_require_exact_finite_phases(monkeypatch, finite_phases, entry, indices):
+    monkeypatch.setattr(joint.finite, "replay", lambda: tuple(finite_phases[i] for i in indices))
+    joint._input_values.cache_clear()
+    with pytest.raises(ValueError, match="finite RMS phase coverage"):
+        entry()
+    assert joint._input_values.cache_info().currsize == 0
+
+
+@pytest.fixture(scope="module")
+def check_prefix_six(finite_phases):
+    staged = joint.U._generated_composition_operands()
+    weights = staged[0][2][2][0]
+    mass = max(h for h, _ in joint._l1_norms(weights, staged[0][1]))
+    plan = joint.U._checked_generated_candidate(*staged).phases[-1][1]
+    shape = joint.SHAPES[-1]
+    event_phase = joint.drops.replay(shape)
+    public = joint.drops.energy.parameters.public_profile()
+
+    def check(phase):
+        joint._check_finite_phase(phase, shape, event_phase, plan, mass, public)
+
+    check(finite_phases[-1])
+    return check
+
+
+@pytest.mark.parametrize(("modify", "error"), [
+    (lambda p: replace(p, feature_padding=None), "region coverage"),
+    (lambda p: replace(p, inactive_rows=None), "region coverage"),
+    (lambda p: replace(p, active=replace(p.active, gamma_input=F("1.041"))), "region pilot"),
+    (lambda p: replace(p, feature_padding=replace(p.feature_padding, gamma_t=F("12.01e-6"))), "region pilot"),
+    (lambda p: replace(p, inactive_rows=replace(p.inactive_rows, t71=F("9.261e-6"))), "region pilot"),
+    (lambda p: replace(p, gamma_raw_babies=F("12.01e-6")), "baby disk"),
+    (lambda p: replace(p, projected_b71=F("6.01e-9")), "projected residual"),
+    (lambda p: replace(p, trace=p.trace[:-1]), "centered wrap coverage"),
+    (lambda p: replace(p, trace=(*p.trace[:-1], p.trace[0])), "centered wrap coverage"),
+    (lambda p: replace(p, trace=(*p.trace[:-1], replace(p.trace[-1], headroom=None))), "centered wrap coverage"),
+    (lambda p: replace(p, trace=(*p.trace[:-1], replace(p.trace[-1], towers=46))), "centered wrap coverage"),
+])
+def test_rejects_bad_finite_pilots_and_centered_coverage(check_prefix_six, finite_phases, modify, error):
+    with pytest.raises(ValueError, match=error):
+        check_prefix_six(modify(finite_phases[-1]))
+
+
+def test_joint_rejects_mismatched_all_root_remainder_contract(monkeypatch):
+    monkeypatch.setattr(joint.finite, "REMAINDER", joint.finite.REMAINDER - 1)
+    with pytest.raises(ValueError, match="joint RMS/QKV contract"):
+        joint.secret_limit()
 
 
 @pytest.mark.parametrize(("before", "after", "error"), [

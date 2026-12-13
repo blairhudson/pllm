@@ -9,25 +9,24 @@ H is its signed clear V row times gamma. Assume the secret has L2 at most
 the compared cap on that same support. No independence is needed.
 Real polynomials make conjugate roots carry the same magnitude bounds.
 
-The residual reserve must bound the projected discrepancy left after the
-fresh-only and first-order drop terms, including interactions, nonlinearities,
-other upstream execution errors and schedule-baseline drift. Independently
-assume the decoded pre-gamma operand has sup at most 1.04 in nominal A46
-units, and an all-root disk of 12e-6 around the pinned clear gamma product
-after division by the physical scale A46**2. This disk is needed for encoder
-cross terms, all-slot KV and local wrap; the selected bound does not prove it.
+The linked finite RMS replay checks the projected residual, pre-gamma
+extent, all-root raw gamma and baby disk, and upstream centered wrap for
+the pinned clear inputs under its all-root fresh, encoding, secret, centered
+remainder and switch caps. The joint budget retains the full pilot allowances.
 """
 
 from dataclasses import dataclass
 from fractions import Fraction as F
 from functools import cache
 from math import ceil, floor
+from struct import unpack_from
 
 import numpy as np
 
 from examples.benchmarks import openfhe_q54_execution_error_qkv as qkv
 from examples.benchmarks import openfhe_q54_execution_error_repack as repack
 from examples.benchmarks import openfhe_q54_execution_error_rms_events as drops
+from examples.benchmarks import openfhe_q54_execution_error_rms_residual as finite
 from examples.benchmarks import openfhe_q54_execution_error_rms_route as fresh
 
 
@@ -37,6 +36,7 @@ FRESH_RADIUS, C0, WEIGHTED_R1 = F(1, 2**29), 500, 36
 GAMMA_INPUT, POST_GAMMA, RESIDUAL = F("1.04"), F("12e-6"), F("0.006e-6")
 PILOT_SLOT = 42084
 CAPS = (12500, 10000)
+SHAPES = ((4, 4), (1, 5), (1, 6))
 
 
 def physical_support(destination, rows):
@@ -106,16 +106,72 @@ def _inputs():
     drops.energy._check_provider()
     qkv._check_source(qkv.base._PROVIDER.read_text())
     require((qkv.ROWS, qkv.WIDTH, U.HIDDEN, qkv.ORBIT, qkv.PERIOD) == (4, 1024, 896, 65536, 4096)
-            and drops.UNIT == UNIT and qkv.E == FRESH_RADIUS == fresh.FRESH
+            and U.TWO_DECODE_SHAPES == SHAPES
+            and (finite.ROWS, finite.ORBIT, finite.PERIOD) == (qkv.ROWS, qkv.ORBIT, qkv.PERIOD)
+            and (finite.CUT, finite.OUTPUT) == (drops.CUT, drops.OUTPUT) == (33, 71)
+            and drops.UNIT == UNIT and qkv.E == FRESH_RADIUS == fresh.FRESH == finite.FRESH == finite.GAMMA_ENCODING
+            and finite.C0 == qkv.N // 2 and finite.SECRET == qkv.base.S == 4096
+            and finite.CAP == qkv.CAP == C0 and finite.REMAINDER == finite.C0 + finite.SECRET * finite.CAP
+            and finite.GAMMA_PILOT == POST_GAMMA and finite.V_RESERVE == RESIDUAL
             and qkv.V_GATE == repack.PILOT, "joint RMS/QKV contract differs")
     gain, phases = _input_values()
     return F(*gain), tuple(Phase(prefix, *(F(*ratio) for ratio in radii), headroom)
                            for prefix, radii, headroom in phases)
 
 
+def _check_finite_phase(phase, shape, event_phase, plan, mass, public):
+    rows, _ = shape
+    require(phase.shape == shape and type(phase.active) is type(phase.feature_padding) is finite.Region
+            and (type(phase.inactive_rows) is finite.Region if rows < qkv.ROWS else phase.inactive_rows is None),
+            "joint finite RMS phase or region coverage differs")
+    require(0 <= phase.gamma_raw_babies <= POST_GAMMA
+            and 0 <= phase.gamma_reset_babies <= POST_GAMMA,
+            "joint finite RMS baby disk exceeded")
+    for region in (phase.active, phase.feature_padding, phase.inactive_rows):
+        if region is not None:
+            require(0 <= region.gamma_input <= GAMMA_INPUT and 0 <= region.t71 <= finite.PRE_GAMMA_PILOT
+                    and 0 <= region.gamma_encoding <= qkv.E * GAMMA_INPUT
+                    and region.gamma_encoding <= region.gamma_t <= phase.gamma_raw_babies,
+                    "joint finite RMS region pilot exceeded")
+    require(phase.weight_gamma_mass == mass and 0 <= phase.projected_b71 <= RESIDUAL,
+            "joint finite RMS projected residual or weight mass differs")
+
+    # Match every centered check to the pinned wire and ordered drop ledger.
+    expected = {(ssa, "fresh/doubles", 54) for ssa in range(7)}
+    expected.add((drops.energy.SQUARE, "square before relinearization", 54))
+    expected.update((ssa, "raw energy", 54) for ssa in range(drops.energy.SQUARE, drops.CUT + 1))
+    records = tuple(unpack_from("<HHH", r) for r in U._audit_packed_wire(plan, "Q54 joint RMS"))
+    states = drops.energy._states(records, public, (drops.CUT,))
+    for ssa in range(drops.CUT + 1, drops.OUTPUT + 1):
+        op, _, _ = records[ssa - 1]
+        before, after = states[ssa]
+        if op == 1:
+            expected.add((ssa, "product before relinearization", before.towers))
+        elif op in (0, 2, 6):
+            expected.add((ssa, "addition", after.towers))
+    for site in event_phase.sensitivities:
+        event = site.event
+        expected.add((event.ssa, f"{event.edge} predivision", event.divisor_towers))
+        expected.add((event.ssa, f"{event.edge} reset", event.target))
+        expected.update((event.ssa, f"{event.edge} alignment trim", tower)
+                        for tower in range(event.source, event.divisor_towers, -1))
+    expected.add((72, "raw gamma product", 46))
+    for i in range(qkv.BABIES):
+        if i:
+            expected.add((72, f"raw baby {i}", 46))
+        expected.update(((72, f"baby {i} predivision", 46), (72, f"baby {i} reset", 45)))
+    trace = phase.trace
+    require(len(trace) == len(expected) == 158
+            and {(c.ssa, c.state, c.towers) for c in trace} == expected
+            and all(type(c.headroom) is int and c.headroom >= 0 for c in trace),
+            "joint finite RMS centered wrap coverage differs")
+
+
 @cache
 def _input_values():
     """Cache only integer limbs; replay and caller Fractions never alias."""
+    finite_bounds = finite.replay()
+    require(tuple(p.shape for p in finite_bounds) == SHAPES, "joint finite RMS phase coverage differs")
     _, raw = qkv.replay()
     fresh_bounds = fresh.compare(FRESH_RADIUS)
     staged, binding, skip = U._generated_composition_operands()
@@ -128,9 +184,13 @@ def _input_values():
     candidate = U._checked_generated_candidate(staged, binding, skip)
     generated = candidate.phases
     del candidate
+    public = drops.energy.parameters.public_profile()
+    _, gamma, output = qkv._profiles()
+    require((gamma.gain, output.gain) == tuple(1 + public.product_drift(t) for t in (46, 45)),
+            "joint finite RMS scale gains differ")
     phases = []
-    for shape, wires, qkv_phase, fresh_phase in zip(U.TWO_DECODE_SHAPES, generated, raw,
-                                                   fresh_bounds, strict=True):
+    for shape, wires, qkv_phase, fresh_phase, finite_phase in zip(SHAPES, generated, raw, fresh_bounds,
+                                                                 finite_bounds, strict=True):
         rows, prefix = shape
         require(qkv_phase.prefix == fresh_phase.prefix == prefix
                 and fresh_phase.active_roots == 2 * qkv_phase.selected_count,
@@ -141,6 +201,7 @@ def _input_values():
                 == SITES and max(event_phase.row_bound[:rows]) <= DERIVATIVE,
                 "joint RMS drop inventory or sensitivity differs")
         source, plan, table, *_ = wires
+        _check_finite_phase(finite_phase, shape, event_phase, plan, h_l1, public)
         box = qkv._normalized(source, plan, staged[1], rows)
         diagonals, _ = qkv._read_table(table, rows)
         # The shared routine needs only the sup of the pinned post-bias clear
@@ -152,7 +213,6 @@ def _input_values():
                 "joint global KV gate or physical pilot support differs")
         radii = (qkv_phase.selected_floor, fresh_phase.fresh, h_l1, w_l1, pilot_h, pilot_w, global_kv)
         phases.append((prefix, tuple(radius.as_integer_ratio() for radius in radii), headroom))
-    _, gamma, output = qkv._profiles()
     return (gamma.gain * output.gain).as_integer_ratio(), tuple(phases)
 
 
@@ -203,8 +263,11 @@ def main():
     _, phases = _inputs()
     print(f"Generated 4/1/1 joint CPU bound: {SITES} sites, UNIT={UNIT}, derivative <= {DERIVATIVE}, "
           f"c0 <= {C0}, ||H*r1||2 <= {WEIGHTED_R1}, fresh <= {FRESH_RADIUS}.")
-    print(f"Conditional pre-gamma sup <= {GAMMA_INPUT}; post-gamma disk <= {POST_GAMMA}; "
-          f"projected residual <= {RESIDUAL}. Matched supports contain 896 forward stride-4 roots.")
+    print(f"Finite RMS verifies pre-gamma sup <= {GAMMA_INPUT}; all-root raw gamma and baby disk "
+          f"<= {POST_GAMMA}; projected residual <= {RESIDUAL}; 158 centered-wrap checks per phase.")
+    print("Matched supports contain 896 forward stride-4 roots. Pilot allowances are charged once.")
+    print(f"Finite RMS also assumes all-root secret sup <= {finite.SECRET}, centered component-one "
+          f"remainder and rotation caps <= {finite.CAP}, and HYBRID key error <= 39.")
     for cap in CAPS:
         comparison = compare(cap)
         print(f"matched secret L2 <= {cap}: {'PASS' if comparison.passes else 'NOT CERTIFIED'}")
@@ -215,8 +278,8 @@ def main():
                   f"global KV <= {ceil(phase.global_kv * 10**12)}e-12; "
                   f"local centered wrap headroom >= {phase.local_wrap_bits} bits.")
     print(f"Matched secret L2 boundary (floor in 1e-6): {floor(secret_limit() * 10**6)}.")
-    print("Conditional only: caps, unprojected RMS error and upstream no-wrap, native binding, "
-          "and downstream admission remain unverified.")
+    print("Conditional on the stated all-root and matched caps, plaintext encoders and switch model; "
+          "actual key/remainder bounds, native binding and downstream admission remain unverified.")
 
 
 if __name__ == "__main__":
