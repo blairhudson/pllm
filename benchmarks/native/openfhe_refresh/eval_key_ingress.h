@@ -62,8 +62,9 @@ private:
 };
 
 RecordDigest bind_q54_reply_inputs(const RecordDigest& source, const RecordDigest& skip);
-// accept must establish successful provider retirement/status for this
-// transport. The caller keeps decoded results private until return.
+// accept runs after commit and EOF, before any decode. An in-process caller
+// may check provider status here; split roles can only stage privately here
+// and must check both role exits and terminal status before publication.
 void receive_private_reply(std::istream& wire, ReplyTranscript transcript, const ReplyTranscript::Inputs& inputs,
                            const std::function<void()>& accept, const ReplyTranscript::Codec& decode);
 

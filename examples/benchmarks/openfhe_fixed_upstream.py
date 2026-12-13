@@ -726,7 +726,11 @@ def _sealed_continuation_quote(candidate):
         # while the client generates the next, before installing any stage.
         "key_ingress": 2 * key + 512 * mib,
         "evaluation": sum(evaluation_owners.values()),
-        "client_reply_decode": 75_497_520 + 20 * mib,
+        # The Q54 secret stays live through all six decodes. At Q10
+        # DecryptCore holds the short secret, its power, the accumulator,
+        # and one working ciphertext polynomial. Leave separate room for
+        # CRT big integers, CKKS FFT scratch and native allocator overhead.
+        "client_reply_decode": 75_497_520 + (54 + 20 + 40 + 128) * mib + 4 * _CLIENT_PIN[0],
     }
     # Native admission holds both the exact read buffer and stream's copy
     # while decoding. Also charge a full parent/writer copy concurrently.

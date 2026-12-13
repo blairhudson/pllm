@@ -7,6 +7,7 @@
 #define PLLM_OPENFHE_Q54_PARSER_TEST
 #include "provider_probe.cpp"
 
+#include <fcntl.h>
 #include <string_view>
 #include <type_traits>
 
@@ -358,6 +359,81 @@ void check_generated_q54_reply_retirement(const CryptoContext<DCRTPoly>& context
     check_private_reply_spool({ciphertext_basis(context, 2), ciphertext_basis(context, 1)});
 }
 
+void check_generated_q54_endpoint_boundaries(const CryptoContext<DCRTPoly>& context) {
+    using namespace pllm::openfhe;
+    const ReplyTranscript transcript("no-key endpoint fixture", std::string(32, 'a'),
+                                     {ciphertext_basis(context, 2), ciphertext_basis(context, 1)});
+    const ReplyTranscript::Inputs inputs{};
+    auto writer = transcript;
+    std::ostringstream wire;
+    for (uint32_t index = 0; index < ReplyTranscript::count; ++index) {
+        writer.write(wire, index, inputs[index / 2], [&](std::ostream& frame) {
+            const std::array<char, 4096> bytes{};
+            for (auto left = writer.frame_bytes(index); left;) {
+                const auto size = std::min<uint64_t>(left, bytes.size());
+                frame.write(bytes.data(), size);
+                left -= size;
+            }
+        });
+    }
+    writer.write_commit(wire);
+    const auto committed = std::move(wire).str();
+    for (const auto fault : {"", "trailing", "close", "nonfinite", "short slots"}) {
+        const std::string failure(fault);
+        std::istringstream reply(failure == "trailing" ? committed + 'x' : committed);
+        unsigned decoded = 0;
+        bool closed = false;
+        StagedQ54Result result;
+        const auto stage = [&] {
+            result = stage_generated_q54_reply(reply, transcript, inputs, [&] {
+                require(reply.eof() && !reply.bad(), "Q54 endpoint closed before verified EOF");
+                require(failure != "close", "injected Q54 reply close fault");
+                closed = true;
+            }, [&](std::istream& frame, uint32_t index) {
+                require(closed && index == decoded++, "Q54 endpoint decoded before close or out of order");
+                frame.ignore(transcript.frame_bytes(index));
+                const bool last = index + 1 == ReplyTranscript::count;
+                std::vector<double> slots(refresh_slots - (last && failure == "short slots"), index);
+                if (last && failure == "nonfinite") {
+                    slots.back() = std::numeric_limits<double>::infinity();
+                }
+                return slots;
+            });
+        };
+        if (failure.empty()) {
+            stage();
+            require(result.size() == 24576 && result.front() == 0 && result.back() == 5,
+                    "wrong Q54 staged endpoint output");
+        } else {
+            const auto diagnostic = failure == "trailing" ? "evaluation key record did not end at the expected length"
+                : failure == "close" ? "injected Q54 reply close fault"
+                : failure == "nonfinite" ? "nonfinite generated Q54 reply slot" : "wrong generated Q54 reply slot count";
+            expect_refusal(context, diagnostic, stage);
+            require(result.empty() && decoded == (closed ? ReplyTranscript::count : 0),
+                    "Q54 endpoint refusal leaked staged slots");
+        }
+    }
+    int fds[2];
+    require(pipe(fds) == 0, "could not open no-key Q54 endpoint pipe");
+    OwnedProbeFd input(fds[0]), output(fds[1]);
+    GeneratedQ54Output send(output);
+    send.stream().put('x');
+    send.finish();
+    PipeInputBuffer buffer(input.get());
+    std::istream request(&buffer);
+    require(request.get() == 'x', "Q54 endpoint close did not flush");
+    require_end_of_key_stream(request);
+    input.close_checked("could not close no-key Q54 endpoint pipe");
+
+    require(pipe(fds) == 0, "could not open no-key Q54 abort pipe");
+    std::istringstream short_fixture;
+    expect_refusal(context, "generated Q54 client fixture pin differs",
+                   [&] { generated_q54_client(short_fixture, fds[1], fds[0]); });
+    require(fcntl(fds[0], F_GETFD) == -1 && errno == EBADF &&
+                fcntl(fds[1], F_GETFD) == -1 && errno == EBADF,
+            "generated Q54 fixture refusal left transport descriptors open");
+}
+
 // A preloaded, closed writer makes every malformed/truncated case bounded.
 class AdmissionPipe {
 public:
@@ -492,13 +568,16 @@ void check_generated_q54_epoch(const CryptoContext<DCRTPoly>& context) {
     // Exercise the actual prebound spool. A changed epoch stops at byte
     // 40; a wrong identity stops at byte 8. Neither reaches coefficients.
     const auto refuse_header = [&](const std::string& bytes, const char* error, const std::string& remaining) {
-        AdmissionPipe keys(bytes);
-        pllm::openfhe::PipeInputBuffer buffer(keys.fd);
-        std::istream key_stream(&buffer);
+        AdmissionPipe pipe(admission + tag + bytes);
+        pllm::openfhe::PipeInputBuffer buffer(pipe.fd);
+        std::istream request(&buffer);
+        std::ostringstream response;
+        const auto bound = q54_epoch.confirm_evaluator(admission, request, response);
+        require(bound.tag == tag && response.str() == admit + ack, "Q54 stream handshake differs before key header");
         expect_refusal(context, error, [&] {
-            pllm::openfhe::KeySpool spool(key_stream, context, {217217}, tag);
+            pllm::openfhe::KeySpool spool(request, context, {217217}, bound.tag);
         });
-        keys.expect_remaining(remaining);
+        pipe.expect_remaining(remaining);
     };
     auto wrong_id = key_id;
     wrong_id[0] ^= 1;
@@ -644,6 +723,7 @@ int main(int argc, char** argv) {
                 check_generated_q54_tail_boundaries(context);
             } else {
                 check_generated_q54_reply_retirement(context);
+                check_generated_q54_endpoint_boundaries(context);
             }
             check_no_keys(context);
         }

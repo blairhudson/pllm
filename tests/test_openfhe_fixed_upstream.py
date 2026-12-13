@@ -317,6 +317,35 @@ def test_q54_reply_selector_build_guard():
         assert sha256((native / name).read_bytes()).hexdigest() == digest
 
 
+def test_q54_dormant_endpoint_order_and_transport():
+    native = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
+    provider = (native / "provider_probe.cpp").read_text()
+    client = provider.split("[[maybe_unused]] StagedQ54Result generated_q54_client(", 1)[1].split(
+        "[[maybe_unused]] void generated_q54_evaluator(", 1,
+    )[0]
+    evaluator = provider.split("[[maybe_unused]] void generated_q54_evaluator(", 1)[1].split(
+        "enum class RmsArm", 1,
+    )[0]
+    for endpoint, milestones in (
+        (client, ("read_generated_q54_client_fixture", "q54_epoch.read_admission", "KeyGen()",
+                  "keys.publicKey.reset()", "q54_epoch.bind_client", "write_refresh_keys",
+                  "write_generated_q54_request", "request.finish()", "stage_generated_q54_reply",
+                  "receive_fd.close_checked", "context->Decrypt", "return staged")),
+        (evaluator, ("GeneratedQ54Prefix evaluator", "select_generated_scratch", "PipeInputBuffer",
+                     "bind_evaluator_session(q54_admission_binding(), request,",
+                     "ContinuationKeys keys(request,", "evaluator.evaluate(keys, request,",
+                     "require_no_evaluation_keys", "receive_fd.close_checked", "reply.finish()")),
+    ):
+        positions = [endpoint.index(milestone) for milestone in milestones]
+        assert positions == sorted(positions)
+        assert endpoint.count("PipeInputBuffer") == 1
+        assert "std::cout" not in endpoint
+    rust = (native / "src/main.rs").read_text()
+    for endpoint in ("generated_q54_client(", "generated_q54_evaluator("):
+        assert provider.count(endpoint) == 1
+        assert endpoint not in rust
+
+
 def test_q54_epoch_wire_golden(sealed):
     _, plan, client = sealed
     native = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
@@ -490,6 +519,7 @@ def test_sealed_generated_quote_cadence_and_refusals(sealed, monkeypatch):
     }
     assert quote["concurrent_stage_bytes"]["evaluation"] == 4_815_060_992
     assert quote["concurrent_stage_bytes"]["key_ingress"] == (2 * 296 + 512) * mib
+    assert quote["concurrent_stage_bytes"]["client_reply_decode"] == 75_497_520 + 242 * mib + 4 * 196_608
     assert quote["plan_copy_bytes"] == dict.fromkeys(
         ("parent_payload", "native_read_buffer", "native_stream", "decoded_tables"), 107_682_786,
     )

@@ -1375,24 +1375,34 @@ struct GeneratedEpoch {
                 (std::string("invalid ") + label + " key epoch").c_str());
     }
 
-    bool read_binding(int fd, std::string& received, const std::string& expected) const {
+    static bool read_exact(int fd, char* bytes, std::size_t size) {
+        return pllm::openfhe::read_pipe_exact(fd, bytes, size);
+    }
+
+    static bool read_exact(std::istream& input, char* bytes, std::size_t size) {
+        return static_cast<bool>(input.read(bytes, size));
+    }
+
+    template <typename Input>
+    bool read_binding(Input&& input, std::string& received, const std::string& expected) const {
         // Check selector first: different RMS arms can carry different binding lengths.
-        return pllm::openfhe::read_pipe_exact(fd, received.data(), selector_bytes) &&
+        return read_exact(input, received.data(), selector_bytes) &&
                received.compare(0, selector_bytes, expected, 0, selector_bytes) == 0 &&
-               pllm::openfhe::read_pipe_exact(fd, received.data() + selector_bytes, received.size() - selector_bytes) &&
+               read_exact(input, received.data() + selector_bytes, received.size() - selector_bytes) &&
                received.compare(0, expected.size(), expected) == 0;
     }
 
-    std::string read_admission(int fd, const std::string& expected) const {
+    template <typename Input>
+    std::string read_admission(Input&& input, const std::string& expected) const {
         std::string received(expected.size() + challenge_bytes, '\0');
         char marker = 0;
-        require(pllm::openfhe::read_pipe_exact(fd, &marker, 1) && marker == admit &&
-                    read_binding(fd, received, expected),
+        require(read_exact(input, &marker, 1) && marker == admit && read_binding(input, received, expected),
                 error(" evaluator binding mismatch").c_str());
         return received;
     }
 
-    pllm::openfhe::RecordDigest bind_client(std::ostream& request, int receive,
+    template <typename Input>
+    pllm::openfhe::RecordDigest bind_client(std::ostream& request, Input&& input,
                                           const std::string& admission, const std::string& tag) const {
         check_tag(tag);
         require(static_cast<bool>(request.write(admission.data(), admission.size()).write(tag.data(), tag.size()).flush()),
@@ -1401,20 +1411,20 @@ struct GeneratedEpoch {
         const auto session = confirmation(admission, tag);
         const auto expected = digest_hex(session);
         char marker = 0;
-        require(pllm::openfhe::read_pipe_exact(receive, &marker, 1) && marker == bound &&
-                    pllm::openfhe::read_pipe_exact(receive, actual.data(), actual.size()) &&
+        require(read_exact(input, &marker, 1) && marker == bound && read_exact(input, actual.data(), actual.size()) &&
                     std::equal(actual.begin(), actual.end(), expected.begin()),
                 error(" evaluator did not confirm the key epoch binding").c_str());
         return session;
     }
 
-    Binding confirm_evaluator(const std::string& admission, int receive, std::ostream& reply) const {
+    template <typename Input>
+    Binding confirm_evaluator(const std::string& admission, Input&& input, std::ostream& reply) const {
         require(static_cast<bool>(reply.put(admit).write(admission.data(), admission.size()).flush()),
                 error(" could not send admission").c_str());
         std::string echo(admission.size(), '\0');
-        require(read_binding(receive, echo, admission), error(" client binding mismatch").c_str());
+        require(read_binding(input, echo, admission), error(" client binding mismatch").c_str());
         std::string tag(epoch_bytes, '\0');
-        require(pllm::openfhe::read_pipe_exact(receive, tag.data(), tag.size()),
+        require(read_exact(input, tag.data(), tag.size()),
                 (std::string("invalid ") + label + " key epoch").c_str());
         check_tag(tag);
         const auto session = confirmation(admission, tag);
@@ -1423,7 +1433,8 @@ struct GeneratedEpoch {
         return {std::move(tag), session};
     }
 
-    Binding bind_evaluator_session(std::string admission, int receive, std::ostream& reply) const {
+    template <typename Input>
+    Binding bind_evaluator_session(std::string admission, Input&& input, std::ostream& reply) const {
         const auto offset = admission.size();
         admission.resize(offset + challenge_bytes);
         {
@@ -1431,7 +1442,7 @@ struct GeneratedEpoch {
             require(static_cast<bool>(random.read(admission.data() + offset, challenge_bytes)),
                     error(" challenge unavailable").c_str());
         }
-        return confirm_evaluator(admission, receive, reply);
+        return confirm_evaluator(admission, input, reply);
     }
 
     std::string bind_evaluator(std::string admission) const {
@@ -1481,13 +1492,15 @@ std::string read_generated_plan(int plan_fd, std::size_t size, const char* diges
     return read_generated_payload(plan, size, digest, error);
 }
 
-void select_generated_scratch(int scratch_fd, const char* disk_error, const char* directory_error) {
+void select_generated_scratch(int scratch_fd, const char* disk_error, const char* directory_error,
+                              bool close_descriptor = true) {
     // Recheck the pinned device, then use the directory even if its original pathname changes.
     constexpr uint64_t scratch_floor = uint64_t{3} << 30;
     struct statvfs scratch{};
     require(fstatvfs(scratch_fd, &scratch) == 0 && scratch.f_frsize > 0 &&
                 scratch.f_bavail >= (scratch_floor - 1) / scratch.f_frsize + 1, disk_error);
-    require(fchdir(scratch_fd) == 0 && close(scratch_fd) == 0 && setenv("TMPDIR", ".", 1) == 0, directory_error);
+    require(fchdir(scratch_fd) == 0 && (!close_descriptor || close(scratch_fd) == 0) &&
+                setenv("TMPDIR", ".", 1) == 0, directory_error);
 }
 
 void identity_client(const double* inputs, double* decoded, int send, int receive) {
@@ -2420,13 +2433,11 @@ public:
     // Dormant role seam: caller must supply an admission-bound session,
     // the matching key owner and a bounded private reply transport.
     // The receiving role must stage decoded outputs until all six succeed.
-    void evaluate(ContinuationKeys& keys, int request_fd, std::ostream& wire,
+    void evaluate(ContinuationKeys& keys, std::istream& request, std::ostream& wire,
                   const pllm::openfhe::RecordDigest& session) {
         require(!spent_, "Q54 evaluator already spent");
         spent_ = true;
         try {
-            pllm::openfhe::PipeInputBuffer buffer(request_fd);
-            std::istream request(&buffer);
             pllm::openfhe::ReplySpool spool(q54_reply_transcript(context_, session, keys.tag()));
             for (uint32_t phase = 0; phase < two_decode_phases; ++phase) {
                 evaluate_phase(keys, request, spool, phase);
@@ -2435,6 +2446,7 @@ public:
                 require(kv_.empty(), "Q54 final KV custody is live");
                 tail_retirement_.require_retired();
                 keys.finish();
+                plan_ = {};
             });
         } catch (...) {
             kv_.abort();
@@ -2503,6 +2515,127 @@ private:
     GeneratedQ54TailRetirement tail_retirement_;
     bool spent_ = false;
 };
+
+class OwnedProbeFd {
+public:
+    explicit OwnedProbeFd(int fd) : fd_(fd) {}
+    OwnedProbeFd(const OwnedProbeFd&) = delete;
+    ~OwnedProbeFd() {
+        if (fd_ >= 0) {
+            close(fd_);
+        }
+    }
+
+    int get() const { return fd_; }
+    void close_checked(const char* error) {
+        require(close(std::exchange(fd_, -1)) == 0, error);
+    }
+
+private:
+    int fd_;
+};
+
+class GeneratedQ54Output {
+public:
+    explicit GeneratedQ54Output(OwnedProbeFd& fd) {
+        wire_.rdbuf()->pubsetbuf(buffer_.data(), buffer_.size());
+        wire_.open("/dev/fd/" + std::to_string(fd.get()), std::ios::binary);
+        require(wire_.is_open(), "could not open generated Q54 output pipe");
+        fd.close_checked("could not close original generated Q54 output descriptor");
+    }
+
+    std::ostream& stream() { return wire_; }
+    void finish() {
+        wire_.close();
+        require(!wire_.fail(), "could not close generated Q54 output pipe");
+    }
+
+private:
+    std::array<char, 8192> buffer_;
+    std::ofstream wire_;
+};
+
+// This internal value stays private until the later supervisor accepts both
+// role exits and the terminal report. There is no output stream for slots here.
+using StagedQ54Result = std::vector<double>;
+
+template <typename Decode>
+StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::ReplyTranscript transcript,
+                                        const pllm::openfhe::ReplyTranscript::Inputs& inputs,
+                                        const std::function<void()>& close_reply, const Decode& decode) {
+    constexpr auto count = pllm::openfhe::ReplyTranscript::count;
+    StagedQ54Result staged(count * refresh_slots);
+    pllm::openfhe::receive_private_reply(reply, std::move(transcript), inputs, close_reply,
+        [&](std::istream& frame, uint32_t index) {
+            const auto slots = decode(frame, index);
+            require(slots.size() == refresh_slots, "wrong generated Q54 reply slot count");
+            require(std::all_of(slots.begin(), slots.end(), [](double slot) { return std::isfinite(slot); }),
+                    "nonfinite generated Q54 reply slot");
+            std::copy(slots.begin(), slots.end(), staged.begin() + index * refresh_slots);
+        });
+    return staged;
+}
+
+// Endpoints consume distinct transport descriptors on a valid call and
+// borrow the fixture/plan streams. The caller runs each role in its own process.
+[[maybe_unused]] StagedQ54Result generated_q54_client(std::istream& client_fixture, int send, int receive) {
+    require(send >= 0 && receive >= 0 && send != receive, "invalid generated Q54 client descriptors");
+    OwnedProbeFd send_fd(send), receive_fd(receive);
+    auto fixture = read_generated_q54_client_fixture(client_fixture);
+    const auto context = prepare_identity_context("generated Q54 client", false);
+    pllm::openfhe::PipeInputBuffer reply_buffer(receive_fd.get());
+    std::istream reply(&reply_buffer);
+    const auto admission = q54_epoch.read_admission(reply, q54_admission_binding());
+    auto keys = context->KeyGen();
+    require(keys.good(), "generated Q54 key generation failed");
+    keys.publicKey.reset();
+    const auto& tag = keys.secretKey->GetKeyTag();
+    pllm::openfhe::RecordDigest session;
+    pllm::openfhe::ReplyTranscript::Inputs inputs;
+    {
+        GeneratedQ54Output request(send_fd);
+        session = q54_epoch.bind_client(request.stream(), reply, admission, tag);
+        write_refresh_keys(request.stream(), keys.secretKey,
+                           operator_indices(context, refresh_slots, false, 0, UnaryMode::Continuation), true);
+        inputs = write_generated_q54_request(request.stream(), std::move(fixture), keys.secretKey);
+        request.finish();
+    }
+    auto staged = stage_generated_q54_reply(reply, q54_reply_transcript(context, session, tag), inputs,
+        [&] { receive_fd.close_checked("could not close generated Q54 reply descriptor"); },
+        [&](std::istream& frame, uint32_t index) {
+            const auto towers = index % 2 == 0 ? post_mlp_norm_towers : entry_towers;
+            const auto ciphertext = read_refresh_ciphertext(frame, context, tag, towers, refresh_slots, true);
+            Plaintext plaintext;
+            require(context->Decrypt(keys.secretKey, ciphertext, &plaintext).isValid, "generated Q54 decryption failed");
+            return plaintext->GetRealPackedValue();
+        });
+    require_no_evaluation_keys();
+    return staged;
+}
+
+[[maybe_unused]] void generated_q54_evaluator(std::istream& plan, int scratch_fd, int receive, int send) {
+    require(receive >= 0 && send >= 0 && scratch_fd >= 0 &&
+                receive != send && receive != scratch_fd && send != scratch_fd,
+            "invalid generated Q54 evaluator descriptors");
+    OwnedProbeFd scratch(scratch_fd), receive_fd(receive), send_fd(send);
+    const auto context = prepare_identity_context("generated Q54 evaluator", true);
+    GeneratedQ54Prefix evaluator(plan, context);
+    select_generated_scratch(scratch.get(), "insufficient temporary disk space for generated Q54 custody",
+                             "could not select pinned generated Q54 scratch directory", false);
+    scratch.close_checked("could not close generated Q54 scratch descriptor");
+    const auto indices = operator_indices(context, refresh_slots, false, 0, UnaryMode::Continuation);
+    pllm::openfhe::PipeInputBuffer request_buffer(receive_fd.get());
+    std::istream request(&request_buffer);
+    GeneratedQ54Output reply(send_fd);
+    const auto binding = q54_epoch.bind_evaluator_session(q54_admission_binding(), request, reply.stream());
+    {
+        ContinuationKeys keys(request, context, indices, 0, binding.tag);
+        evaluator.evaluate(keys, request, reply.stream(), binding.session);
+    }
+    require_no_evaluation_keys();
+    receive_fd.close_checked("could not close generated Q54 request descriptor");
+    reply.finish();
+}
 
 enum class RmsArm : uint8_t {
     Eval = 0, Identity = 1, Rotate = 2, Double = 3, Forward = 4, Reverse = 5,

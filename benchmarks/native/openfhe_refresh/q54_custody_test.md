@@ -87,8 +87,11 @@ Conditional admission (bytes unless noted):
   client fixture copies, 16,384 binding bytes and the full `246 MiB + 72`
   KV/residual/reply cache: 6,314,897,360 bytes before the 25% margin,
   7,893,621,700 bytes after it, 696,312,892 bytes below the cap.
-  Client replay/decode allowance is
-  75,497,520 raw bytes plus 20 MiB after evaluation-key retirement.
+  Client replay/decode now charges 75,497,520 raw bytes, 54 MiB for the
+  secret, 20 MiB for one decoded Q10 ciphertext, 40 MiB for the four
+  Q10 `DecryptCore` polynomials, 128 MiB for CRT interpolation, FFT and
+  allocator scratch, and four 196,608-byte slot sets. This nonpeak
+  stage is 330,039,344 B after evaluation-key retirement.
 - Key, sanitized plan and ciphertext scratch total 3,158,940,715 bytes;
   reserving the larger clear size gives 3,159,039,018, under the 3 GiB floor.
   Launch remains 9,219,061,234 bytes available, 1 GiB ongoing reserve,
@@ -141,15 +144,15 @@ test "$(git -C "$work/source" rev-parse 'HEAD^{tree}')" = d377bab0e2062ff8eba599
 test "$(git -C "$work/source/third-party/cereal" rev-parse HEAD)" = 984e3f194862b17916536b5fade40cba6e47a6fe
 (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
 cadbf7192ee7ea71b2f8b11794691f899e3acafafab6fe9603208f65057c6d1b  eval_key_ingress.cpp
-b3554beb6964353e5472cb87d507900a27a847937478b5a07d1be6065f84a382  eval_key_ingress.h
+459855ac140887de9160f1f2139bd638afd857f62cc31fbf9928d9d6cf44d1a0  eval_key_ingress.h
 2e2be154acd1b0f685f111e4287f9df2300e6fb630210d896643c9a598848036  pipe_admission.h
 0370d633f0e80e08e4ca7f473bc2a445a3a39628c76f0b21928c87ae4aa41fbe  q54_custody_test.cpp
 PINS
 )
 if test "$fixture" = q54-parser; then
   (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
-513209610732202b22e8a55accea738aa90c5355daa5a1625086f763ed0b8702  provider_probe.cpp
-24c13c3da6879ee48d4d30b7e572097d0ae84a20b9f2f1f8a2fb105397ea3417  q54_parser_test.cpp
+486da42a9b4b6c19c8b6b6bbd7514b6faed315390df6f830f05edfde55838593  provider_probe.cpp
+eb6fa850a4fadc93aba1b71ca1bafa30255c15555c3ada1b36b5c54c44272c1f  q54_parser_test.cpp
 PINS
   )
 fi
@@ -618,24 +621,21 @@ request EOF through `PipeInputBuffer`, all three phases, retired KV and
 residual custody, and key retirement before spool preverification.
 Replay rechecks the root, then flushes provisional transport bytes,
 closes the spool, and writes the terminal commit. Replay bytes can reach
-the reader before a close failure; those bytes are provisional. Future
-role wiring must bind a fresh admission session to the transcript and
-to the terminal provider status for that same execution. It must also
-retire externally owned evaluation keys on abort, even if the evaluator
-never reaches its successful retirement callback. The receiving role
-must verify the matching transcript, terminal commit and strict pipe
-EOF, then accept the bound successful provider status before decoding.
-All six decoded outputs must remain private until the whole receive
-succeeds; a late failure releases no result or preview. These remain
-obligations for future role wiring.
+the reader before a close failure; those bytes are provisional. The
+internal endpoints now bind the fresh admission session to the transcript.
+The evaluator's scoped key owner also retires keys on abort. The client
+verifies all frames, the terminal commit and strict pipe EOF before
+decoding into a private staged vector. A late close or decode fault
+returns no staged result. Future role integration must keep that vector
+private until both exits and the bound terminal supervisor report pass.
 
 The private reply file is unlinked and unbuffered (`F_NOCACHE` on
 Darwin, cache-release hints after append/replay on Linux). Append has
 24 MiB of live replies and one 4 KiB codec block; preverify and replay
 reuse one 4 KiB block after keys and ciphertext owners retire. Transcript
 and stream metadata use the existing 16 KiB binding allowance. The
-receiver's future staging charge remains 72 MiB + 48 B plus one Q10
-ciphertext decode (20 MiB); no provider-side full-frame staging is added.
+receiver holds 72 MiB + 48 B of raw frames plus one native decode as
+priced above; there is no provider-side full-frame staging.
 The maximum same-time live ciphertext files are 198 MiB + 40 B
 (phase 1 tail: prior reply pair, next KV pair, and sealed residual).
 Keep the conservative full-file disk/cache sum of 246 MiB + 72 B and
@@ -658,3 +658,41 @@ terminal resource report was accepted. Source, executable and link-map
 pins, empty private scratch and the 3 GiB disk floor were verified
 before and after the run. This qualifies only the synthetic no-key
 reply boundaries at that source pin.
+
+## Dormant generated endpoint slice
+
+The endpoints assume distinct role processes. Each reuses the existing
+extra-tower Q54 context (scale 42, one thread), inside the shared
+768 MiB allowance for the two contexts and driver. Client verifies the
+fixture before `KeyGen`, discards the public key before key streaming
+and only writes keys after the fresh 121/120 confirmation. Evaluator
+prechecks the pinned plan and scratch before issuing the challenge.
+The same exact-read request stream spans the handshake, nine staged
+keys, all three source/skip pairs and EOF. Each request pair is sent
+from one encrypted operand at a time; the request is 444 MiB + 246 B
+after key ingress. The owned key records stream directly through the
+hash/4 KiB coefficient codec; 1,104 MiB covers ingress. If the final
+key object still exists when the evaluator starts Norm, that 296 MiB
+object fits the 432 MiB + 108 MiB client evaluation charge, and the
+client cannot encrypt the next frame until the key writer returns.
+
+The endpoint output stream has one 8 KiB buffer per role; `PipeInputBuffer`
+has one-byte lookahead and no full-record copy. Kernel pipe queues and
+native stream/codec buffers fit the existing 3 MiB transport allowance.
+The verified 196,608-byte fixture moves without another heap copy, and
+the one reused 32 KiB operand vector fits the 1 MiB slot allowance.
+The existing three full fixture copies and four plan copies stay charged.
+Evaluator retires parsed tables before replay after strict request EOF
+and key finish. Current endpoints create no fixture/result files. Later
+role wiring must drop candidate/tables before role launch and keep one
+pinned plan `TemporaryFile`; any new full fixture or result file costs
+another 196,608 B. Modeled peak and conservative scratch remain
+7,893,621,700 B and 3,159,039,018 B; native allocator residency and actual
+encrypted-phase behavior still require separate observation.
+
+The existing no-key parser selector now tests handshake-to-key-header
+handoff on one stream. The existing no-key reply selector now also tests
+pipe closure, abort on an unpinned fixture, clean EOF before decode,
+close refusal, and last-output slot-count/nonfinite failures with no
+staged result. Neither selector generates keys or exercises encrypted
+endpoint execution.
