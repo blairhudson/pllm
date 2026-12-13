@@ -671,12 +671,15 @@ def _sealed_continuation_quote(candidate):
         "tail_rms": 193, "tail_mlp": 119,
     } or tail_towers != {"dense": 119, "silu": 76, "skip_add": 56, "internal_pair": 12}:
         raise ValueError("generated Q54 ciphertext cadence has unpriced overlap")
+    reply_pair_bytes = 16 + 2 * mib * tail_towers["internal_pair"]
     ciphertext_spools = {
         "kv": tail["kv_spool"]["pair_frame_bytes"],
         "residual": tail["residual_spool"]["frame_bytes"],
-        # Publication is dormant; reserve the prior quote's three reply pairs.
-        "reserved_replies": len(phases) * (16 + 2 * mib * tail_towers["internal_pair"]),
+        "replies": len(phases) * reply_pair_bytes,
     }
+    # Phase 1 tail: next KV pair and residual are sealed, one prior reply
+    # remains on disk. Residual closes before appending; phase 2 discards KV.
+    ciphertext_spool_live_peak = ciphertext_spools["kv"] + ciphertext_spools["residual"] + reply_pair_bytes
     spool_bytes = sum(ciphertext_spools.values())
     disk = keys["coefficient_bytes_on_disk"] + _PROVIDER_PIN[0] + spool_bytes
     conservative_disk = keys["coefficient_bytes_on_disk"] + _CLEAR_BYTES + spool_bytes
@@ -693,7 +696,13 @@ def _sealed_continuation_quote(candidate):
     tail_coefficients = {stage: 2 * mib * towers for stage, towers in tail_towers.items()}
     tail_coefficients["dense"] += tail_control.RMS_TOWERS * mib
     tail_coefficients["silu"] += 9 * mib
-    stage_coefficients["tail_mlp"] = max(tail_coefficients.values())
+    # Append uses the existing coefficient writer's 4 KiB stack block;
+    # replay/preverify reuse one 4 KiB block after all native keys retire.
+    reply_buffers = {"append_codec": 4096, "replay_codec": 4096, "spool_stdio": 0}
+    stage_coefficients["tail_mlp"] = max(
+        *tail_coefficients.values(), tail_coefficients["internal_pair"] + reply_buffers["append_codec"],
+        reply_buffers["replay_codec"],
+    )
     # OpenFHE PKERNS::Encrypt takes a by-value DCRT plaintext while the
     # client's original remains live. At a*s + ns*e, a, e, both products
     # and the sum coexist with both plaintexts and the secret.
@@ -727,7 +736,7 @@ def _sealed_continuation_quote(candidate):
         "decoded_plan_metadata": mib,
         "client_fixture_copies": 3 * _CLIENT_PIN[0],
         "binding_metadata": 16_384,
-        "ciphertext_spool_cache": spool_bytes,
+        "ciphertext_spool_cache": spool_bytes,  # Conservative full-file cache, even after cache-release hints.
     }
     memory = refresh_memory_quote(sum(common.values()) + max(concurrent.values()), sum(allowances.values()))
     memory["launch_available_bytes"] = max(
@@ -739,6 +748,7 @@ def _sealed_continuation_quote(candidate):
         "tail_towers": tail_towers, "tail_coefficient_bytes": tail_coefficients,
         "kv_spool_prefixes": [(prefix, prefix + 1) for _, prefix in TWO_DECODE_SHAPES[:-1]],
         "key_spool": keys, "ciphertext_spool_bytes": spool_bytes, "ciphertext_spools": ciphertext_spools,
+        "ciphertext_spool_live_peak": ciphertext_spool_live_peak, "reply_buffers": reply_buffers,
         "disk_bytes": disk, "conservative_disk_bytes": conservative_disk,
         "minimum_scratch_disk_bytes": TRAINED_LIVE_SCRATCH_FLOOR,
         "common_bytes": common, "concurrent_stage_bytes": concurrent, "allowance_bytes": allowances,

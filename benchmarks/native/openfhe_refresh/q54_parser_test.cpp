@@ -196,22 +196,12 @@ void check_generated_q54_prefix_boundaries(const CryptoContext<DCRTPoly>& contex
         require(!skip && alias.use_count() == 1, "Q54 rejected tail retained a ciphertext");
     }
     const auto final_binding = q54_binding(q54_generated_plan_digest, epoch, 2, Q54Custody::Kind::Residual);
-    {
-        std::istringstream trailing("x");
-        auto rejected = make(20);
-        std::weak_ptr<CiphertextImpl<DCRTPoly>> original = rejected;
-        expect_refusal(context, "evaluation key record did not end at the expected length", [&] {
-            seal_q54_tail_input(trailing, context, final_binding, std::move(rejected));
-        });
-        require(original.expired(), "Q54 final EOF refusal retained a residual");
-    }
     GeneratedQ54TailRetirement retirement;
     Ciphertext<DCRTPoly> into_rms;
     {
         auto residual = make(20);
         std::weak_ptr<CiphertextImpl<DCRTPoly>> original = residual;
-        std::istringstream request;
-        auto tail = seal_q54_tail_input(request, context, final_binding, std::move(residual));
+        GeneratedQ54TailInput tail(context, final_binding, std::move(residual));
         retirement.track(tail);
         expect_refusal(context, "Q54 previous tail token is live", [&] { retirement.require_retired(); });
         into_rms = tail.take_original_for_tail();
@@ -322,6 +312,47 @@ void check_generated_q54_tail_boundaries(const CryptoContext<DCRTPoly>& context)
     run(wrong, Fault::None, "Q54 custody binding differs");
 }
 
+void check_generated_q54_reply_retirement(const CryptoContext<DCRTPoly>& context) {
+    using namespace pllm::openfhe;
+    const std::string epoch(32, 'a');
+    RecordDigest session{};
+    session.front() = 1;
+    const auto transcript = q54_reply_transcript(context, session, epoch);
+    require(transcript.bytes() == (72ULL << 20) + 48, "Q54 reply spool quote differs");
+
+    const auto skip_digest = [&](uint64_t word) {
+        auto skip = synthetic_q54_operand(context, epoch, 20);
+        skip->GetElements().front().GetAllElements().front()[0] = NativeInteger(word);
+        std::stringstream wire(std::ios::in | std::ios::out | std::ios::binary);
+        const auto written = write_q54_request_operand(wire, context, epoch, 0, Q54RequestOperand::Skip, skip);
+        skip.reset();
+        RecordDigest verified{};
+        auto decoded = read_q54_request_operand(wire, context, epoch, 0, Q54RequestOperand::Skip, &verified);
+        require_end_of_key_stream(wire);
+        require(written == verified, "Q54 request transcript did not bind verified frame");
+        return verified;
+    };
+    const auto input = bind_q54_reply_inputs(session, skip_digest(0));
+    require(input != bind_q54_reply_inputs(session, skip_digest(1)), "changed Q54 ciphertext replayed input digest");
+
+    GeneratedQ54ReplyPair replies{synthetic_q54_operand(context, epoch, 10),
+                                  synthetic_q54_operand(context, epoch, 2)};
+    GeneratedQ54TailRetirement retirement;
+    retirement.track_replies(replies);
+    ReplySpool spool(transcript);
+    retire_q54_reply_pair(spool, context, epoch, 0, input, std::move(replies));
+    retirement.require_retired();
+
+    GeneratedQ54ReplyPair swapped{synthetic_q54_operand(context, epoch, 2),
+                                   synthetic_q54_operand(context, epoch, 10)};
+    retirement.track_replies(swapped);
+    expect_refusal(context, "continuation ciphertext differs from its scheduled CKKS state", [&] {
+        retire_q54_reply_pair(spool, context, epoch, 1, input, std::move(swapped));
+    });
+    retirement.require_retired();
+    check_private_reply_spool({ciphertext_basis(context, 2), ciphertext_basis(context, 1)});
+}
+
 void check_refusals(const char* plan_path, const char* client_path, const CryptoContext<DCRTPoly>& context) {
     constexpr auto plan_pin = "generated Q54 provider plan pin differs";
     constexpr auto client_pin = "generated Q54 client fixture pin differs";
@@ -395,10 +426,12 @@ int main(int argc, char** argv) {
     const bool parser = argc == 4 && selector == "check_q54_generated_parser";
     const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
     const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
-    if (!parser && !prefix && !tail) {
+    const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
+    if (!parser && !prefix && !tail && !reply) {
         std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_prefix_boundaries\n"
-                     "       q54-parser check_generated_q54_tail_boundaries\n";
+                     "       q54-parser check_generated_q54_tail_boundaries\n"
+                     "       q54-parser check_generated_q54_reply_retirement\n";
         return 2;
     }
     try {
@@ -424,8 +457,10 @@ int main(int argc, char** argv) {
                 check_refusals(argv[2], argv[3], context);
             } else if (prefix) {
                 check_generated_q54_prefix_boundaries(context);
-            } else {
+            } else if (tail) {
                 check_generated_q54_tail_boundaries(context);
+            } else {
+                check_generated_q54_reply_retirement(context);
             }
             check_no_keys(context);
         }

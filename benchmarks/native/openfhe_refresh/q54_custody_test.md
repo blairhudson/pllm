@@ -140,16 +140,16 @@ test "$(git -C "$work/source" rev-parse HEAD)" = b59e1f291965f14fbee5172cd83a20f
 test "$(git -C "$work/source" rev-parse 'HEAD^{tree}')" = d377bab0e2062ff8eba59967b2e7e17a1d3441c1
 test "$(git -C "$work/source/third-party/cereal" rev-parse HEAD)" = 984e3f194862b17916536b5fade40cba6e47a6fe
 (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
-dc0cd0cfeac8b6c33fe1b9c428abdfc6b2280d936b45f69152bab318d35d4c28  eval_key_ingress.cpp
-f88e3c724e87f1fbe07e115904989a43e54a259f091a6c51955b4d31dd1a2c67  eval_key_ingress.h
+7353e74be06a9536f4f5c273a0c7530a2025b32f6346c0c43860007803a777bd  eval_key_ingress.cpp
+cc16f14a21f58a5f203385ed5c94cae85197baf27bab715812daf691f003f746  eval_key_ingress.h
+2e2be154acd1b0f685f111e4287f9df2300e6fb630210d896643c9a598848036  pipe_admission.h
 0370d633f0e80e08e4ca7f473bc2a445a3a39628c76f0b21928c87ae4aa41fbe  q54_custody_test.cpp
 PINS
 )
 if test "$fixture" = q54-parser; then
   (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
-db04ca8dc1a2f48d20b90ef801413459ff4b3f0941fa1764dc01dd8211bdedba  provider_probe.cpp
-2e2be154acd1b0f685f111e4287f9df2300e6fb630210d896643c9a598848036  pipe_admission.h
-683d154f0898e02b3625c295a19917e7fd7619d34c999554a9933951d3766653  q54_parser_test.cpp
+a9318b5cafab9c27e590d5658b53778e791f90d6af2cfd8a49c60e081500c198  provider_probe.cpp
+ae0fd903e3d41a371bc4ac7e4a2aade3bfc4f648731132df0fc36cd97166ca56  q54_parser_test.cpp
 PINS
   )
 fi
@@ -387,7 +387,7 @@ PY
 chmod 400 "$run/inputs/provider.plan" "$run/inputs/client.fixture"
 ```
 
-The prefix and tail boundary checks create synthetic RNS operands in
+The prefix, tail and reply retirement checks create synthetic RNS operands in
 the fixture and take no positional inputs. Set only the separately
 granted selector:
 
@@ -397,6 +397,10 @@ selector=check_generated_q54_prefix_boundaries
 
 ```sh
 selector=check_generated_q54_tail_boundaries
+```
+
+```sh
+selector=check_generated_q54_reply_retirement
 ```
 
 Run only the selected check under the same isolated-group observer.
@@ -428,7 +432,8 @@ if selector == "check_q54_generated_parser":
         (run / "inputs/provider.plan", "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd"),
         (run / "inputs/client.fixture", "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745"),
     )
-elif selector in ("check_generated_q54_prefix_boundaries", "check_generated_q54_tail_boundaries"):
+elif selector in ("check_generated_q54_prefix_boundaries", "check_generated_q54_tail_boundaries",
+                   "check_generated_q54_reply_retirement"):
     inputs = ()
 else:
     raise ValueError("unknown Q54 fixture selector")
@@ -502,9 +507,8 @@ skip in each of the three phases. The request stream carries a role/phase
 byte and binds each ciphertext's role, phase, epoch and basis with a
 32-byte digest.
 The evaluator reads source into the input RMS and reads skip only after
-attention, KV retirement and output projection. The final phase checks
-request EOF before handing the computed Q20 residual to the internal
-tail boundary.
+attention, KV retirement and output projection. The provider now checks
+request EOF at the reply barrier after all three pairs are private.
 
 The evaluator restores Q43/Q24 immediately before append, after
 dropping the K/V projection tile. Both heads borrow the resident
@@ -534,8 +538,7 @@ ciphertext/encoded plaintext allowances are 386/20 MiB for RMS,
 and 24/0 MiB for the completed pair. Shared arithmetic and codec
 scratch remain in the existing allowances. The peak ciphertext
 spool/cache charge is a 134 MiB + 16 B KV pair, 40 MiB + 8 B residual,
-and the previously reserved 72 MiB + 48 B for three reply pairs.
-No reply spool is written by this slice. No resource measurements were
+and 72 MiB + 48 B for three reply pairs. No resource measurements were
 taken for the encrypted evaluator.
 
 `check_generated_q54_prefix_boundaries` in `q54_parser_test.cpp`
@@ -554,3 +557,46 @@ at frozen `435c9c8719769d2987de820c26373b5e627059db` returned exact
 Sampled peak aggregate RSS was 459,653,120 B, pressure was normal, both
 swap deltas were zero, and retirement was clean. This qualifies only
 synthetic no-key tail/custody cases at that source pin.
+
+### Dormant provider reply retirement
+
+The evaluator reuses the Q53 4/1/1 ordered transcript and terminal commit
+from `415a9e41`, and the no-decode-until-commit-and-clean-EOF rule from
+`8a0b5611`. Q54 adds a domain-separated transcript request binding over
+the pinned provider-plan digest and the role-supplied session binding;
+the existing transcript includes the key epoch. Each phase binds the
+verified Q54 source and Q20 skip digests in that order. A verified frame
+determines its exact role/phase header, canonical coefficient and scale
+bytes, and digest trailer. No ciphertext is re-encoded to derive the
+request transcript.
+
+Each Q10/Q2 pair advances the spool only after both writes and the
+position/cache checks succeed. Failure burns the private file. Both
+original owners expire before the next Norm. The evaluator checks clean
+request EOF through `PipeInputBuffer`, all three phases, retired KV and
+residual custody, and key retirement before spool preverification.
+Replay rechecks the root, then flushes provisional transport bytes,
+closes the spool, and writes the terminal commit. The receiving role
+must pass the same transcript and use strict pipe EOF. Even a complete
+commit requires the role's provider-status acceptance before decode.
+Decoded results stay private until the entire receive succeeds. A late
+close or status fault releases no result or preview. The admission-bound
+session, terminal acceptance and role transport remain dormant seams.
+
+The private reply file is unlinked and unbuffered (`F_NOCACHE` on
+Darwin, cache-release hints after append/replay on Linux). Append has
+24 MiB of live replies and one 4 KiB codec block; preverify and replay
+reuse one 4 KiB block after keys and ciphertext owners retire. Transcript
+and stream metadata use the existing 16 KiB binding allowance. The
+receiver's future staging charge remains 72 MiB + 48 B plus one Q10
+ciphertext decode (20 MiB); no provider-side full-frame staging is added.
+The maximum same-time live ciphertext files are 198 MiB + 40 B
+(phase 1 tail: prior reply pair, next KV pair, and sealed residual).
+Keep the conservative full-file disk/cache sum of 246 MiB + 72 B and
+the 7,893,621,700 B RSS / 3,159,039,018 B scratch estimates.
+
+The separate `check_generated_q54_reply_retirement` fixture covers
+actual frame digest and pair ownership, changed ciphertext with the same
+coordinates, swapped replies, plan/session and epoch mismatch, wrong
+phase, early EOF, request/read faults, spool write/corruption faults and
+late retirement/close refusal. It has no native result at this pin.

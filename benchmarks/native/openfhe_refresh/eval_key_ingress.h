@@ -33,6 +33,65 @@ void write_eval_key(std::ostream& record, const lbcrypto::EvalKey<lbcrypto::DCRT
 
 using RecordDigest = std::array<unsigned char, 32>;
 
+// Reviewed 4/1/1 private-reply framing. Each phase contributes one
+// authenticated input digest and two fixed-size output records.
+class ReplyTranscript {
+public:
+    static constexpr uint32_t phases = 3;
+    static constexpr uint32_t count = 2 * phases;
+    using Basis = std::shared_ptr<lbcrypto::DCRTPoly::Params>;
+    using Codec = std::function<void(std::istream&, uint32_t)>;
+    using Encoder = std::function<void(std::ostream&, uint32_t)>;
+    using Inputs = std::array<RecordDigest, phases>;
+
+    ReplyTranscript(std::string request, std::string epoch, std::array<Basis, 2> bases);
+    uint64_t frame_bytes(uint32_t index) const;
+    uint64_t bytes() const;
+    void write(std::ostream& wire, uint32_t index, const RecordDigest& input, const Encoder& encode);
+    void read(std::istream& wire, uint32_t index, const RecordDigest& input, const Codec& consume);
+    void write_commit(std::ostream& wire) const;
+    void read_commit(std::istream& wire) const;
+    const RecordDigest& root() const { return root_; }
+
+private:
+    void advance(uint32_t index, const RecordDigest& input, const RecordDigest& output);
+    std::string epoch_;
+    std::array<Basis, 2> bases_;
+    RecordDigest root_;
+    uint32_t next_ = 0;
+};
+
+RecordDigest bind_q54_reply_inputs(const RecordDigest& source, const RecordDigest& skip);
+// accept must establish successful provider retirement/status for this
+// transport. The caller keeps decoded results private until return.
+void receive_private_reply(std::istream& wire, ReplyTranscript transcript, const ReplyTranscript::Inputs& inputs,
+                           const std::function<void()>& accept, const ReplyTranscript::Codec& decode);
+
+class ReplySpool {
+public:
+    explicit ReplySpool(ReplyTranscript transcript);
+    void append_pair(uint32_t phase, const RecordDigest& input, const ReplyTranscript::Encoder& encode);
+    // The callback must close remaining custody and retire keys. Replayed
+    // transport bytes are provisional until terminal commit and clean EOF.
+    void finish(std::istream& request, std::ostream& wire, const std::function<void()>& retire);
+
+private:
+#ifdef PLLM_OPENFHE_Q54_CUSTODY_TEST
+    friend void check_private_reply_spool(const std::array<ReplyTranscript::Basis, 2>& bases);
+#endif
+    void replay(std::ostream* wire);
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file_{nullptr, &std::fclose};
+    ReplyTranscript initial_;
+    ReplyTranscript appended_;
+    ReplyTranscript::Inputs inputs_{};
+    uint32_t phases_ = 0;
+    uint64_t written_ = 0;
+};
+
+#ifdef PLLM_OPENFHE_Q54_CUSTODY_TEST
+void check_private_reply_spool(const std::array<ReplyTranscript::Basis, 2>& bases);
+#endif
+
 // Local inherited-pipe format. Zero identifies relin; other ids are automorphism
 // indices. The digest binds the byte record to its identity and run geometry;
 // the inherited pipe, not the digest, authenticates the client.

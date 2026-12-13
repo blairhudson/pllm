@@ -394,8 +394,10 @@ def test_sealed_generated_quote_cadence_and_refusals(sealed, monkeypatch):
     assert quote["key_spool"]["read_bytes"] == 36 * (296 << 20)
     assert quote["ciphertext_spool_bytes"] == (246 << 20) + 72
     assert quote["ciphertext_spools"] == {
-        "kv": 134 * mib + 16, "residual": 40 * mib + 8, "reserved_replies": 72 * mib + 48,
+        "kv": 134 * mib + 16, "residual": 40 * mib + 8, "replies": 72 * mib + 48,
     }
+    assert quote["ciphertext_spool_live_peak"] == 198 * mib + 40
+    assert quote["reply_buffers"] == {"append_codec": 4096, "replay_codec": 4096, "spool_stdio": 0}
     assert quote["allowance_bytes"]["ciphertext_spool_cache"] == sum(quote["ciphertext_spools"].values())
     assert quote["disk_bytes"] == 3_158_940_715
     assert quote["conservative_disk_bytes"] == 3_159_039_018 < quote["minimum_scratch_disk_bytes"] == 3 << 30
