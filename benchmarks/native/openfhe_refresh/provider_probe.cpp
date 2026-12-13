@@ -24,6 +24,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <unistd.h>
 #include <sys/resource.h>
@@ -776,22 +777,32 @@ void set_continuation_threads(const char* role, int requested) {
 
 void check_packed_ciphertext_state(const CryptoContext<DCRTPoly>& context, ConstCiphertext<DCRTPoly> ciphertext,
                                    uint32_t towers, uint32_t degree, double scale, bool exact) {
+    require(context && context->GetCryptoParameters() && context->GetCryptoParameters()->GetElementParams(),
+            "missing continuation context basis");
     const auto& basis = context->GetCryptoParameters()->GetElementParams()->GetParams();
     require(towers >= entry_towers && towers <= basis.size(), "invalid continuation tower count");
     const auto level = basis.size() - towers;
     require(ciphertext && ciphertext->GetCryptoContext() == context &&
                 ciphertext->GetEncodingType() == CKKS_PACKED_ENCODING && ciphertext->GetSlots() == refresh_slots &&
                 ciphertext->GetLevel() == level && ciphertext->GetNoiseScaleDeg() == degree &&
-                ciphertext->GetElements().size() == 2 &&
+                ciphertext->GetElements().size() == 2 && std::isfinite(scale) && scale > 0 &&
                 (exact ? ciphertext->GetScalingFactor() == scale
                        : std::abs(ciphertext->GetScalingFactor() / scale - 1) < 1e-12),
             "continuation ciphertext differs from its scheduled CKKS state");
     for (const auto& poly : ciphertext->GetElements()) {
-        require(poly.GetFormat() == Format::EVALUATION && poly.GetNumOfElements() == towers &&
-                    poly.GetRingDimension() == context->GetRingDimension(),
+        const auto& params = poly.GetParams();
+        require(params && poly.GetFormat() == Format::EVALUATION && poly.GetNumOfElements() == towers &&
+                    params->GetParams().size() == towers && poly.GetRingDimension() == context->GetRingDimension() &&
+                    params->GetCyclotomicOrder() == context->GetElementParams()->GetCyclotomicOrder(),
                 "continuation polynomial differs from its scheduled basis");
         for (uint32_t limb = 0; limb < towers; ++limb) {
-            require(*poly.GetElementAtIndex(limb).GetParams() == *basis[limb],
+            const auto& expected = basis[limb];
+            const auto& aggregate = params->GetParams()[limb];
+            const auto& element = poly.GetElementAtIndex(limb);
+            require(expected && aggregate && element.GetParams() && *aggregate == *expected &&
+                        *element.GetParams() == *expected && !element.IsEmpty() &&
+                        element.GetFormat() == Format::EVALUATION && element.GetLength() == context->GetRingDimension() &&
+                        element.GetValues().GetModulus() == expected->GetModulus(),
                     "continuation polynomial limb differs from its scheduled modulus or root");
         }
     }
@@ -799,6 +810,8 @@ void check_packed_ciphertext_state(const CryptoContext<DCRTPoly>& context, Const
 
 void check_continuation_state(const CryptoContext<DCRTPoly>& context, ConstCiphertext<DCRTPoly> ciphertext,
                               uint32_t towers, bool exact) {
+    require(context && context->GetCryptoParameters() && context->GetCryptoParameters()->GetElementParams(),
+            "missing continuation context basis");
     const auto basis_size = context->GetCryptoParameters()->GetElementParams()->GetParams().size();
     require(towers >= entry_towers && towers <= basis_size, "invalid continuation tower count");
     check_packed_ciphertext_state(context, ciphertext, towers, 1, nominal_scale(context, basis_size - towers), exact);
@@ -1186,10 +1199,13 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
     return plan;
 }
 
+class Q54DelayedAttentionFixture;
+
 Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context, const PackedPlan& plan,
                                           std::vector<Ciphertext<DCRTPoly>> values, bool continuation = false,
                                           const RmsStage* generated_stage = nullptr,
-                                          const Q54ParityRun* parity = nullptr, bool delayed_q54 = false) {
+                                          const Q54ParityRun* parity = nullptr,
+                                          const Q54DelayedAttentionFixture* delayed_q54 = nullptr) {
     const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto basis_size = crypto->GetElementParams()->GetParams().size();
     require(!delayed_q54 || (continuation && !generated_stage && !parity && basis_size == 54 &&
@@ -2717,10 +2733,16 @@ uint32_t admit_q54_reordered_attention(const Q54ReorderedAttention& attention, u
                                  0, 0, {136}, held, &allocation);
 }
 
-// Definition only. Prepare before any keys exist; a separately authorized
-// fixture may later supply the real repacked operands and active stage keys.
+// Definition only; no issuer or executable entry point. Public admission
+// and caller-supplied handles cannot attest to the active repack/key owners.
 class Q54DelayedAttentionFixture {
 public:
+    Q54DelayedAttentionFixture(const Q54DelayedAttentionFixture&) = delete;
+    Q54DelayedAttentionFixture(Q54DelayedAttentionFixture&&) = delete;
+    Q54DelayedAttentionFixture& operator=(const Q54DelayedAttentionFixture&) = delete;
+    Q54DelayedAttentionFixture& operator=(Q54DelayedAttentionFixture&&) = delete;
+
+private:
     static Q54DelayedAttentionFixture prepare(std::istream& wire, const CryptoContext<DCRTPoly>& context,
                                                uint16_t phase, uint16_t head) {
 #if defined(WITH_REDUCED_NOISE)
@@ -2742,8 +2764,6 @@ public:
         return Q54DelayedAttentionFixture(context, std::move(attention.plan), sibling);
     }
 
-    Q54DelayedAttentionFixture(const Q54DelayedAttentionFixture&) = delete;
-
     Ciphertext<DCRTPoly> evaluate(std::vector<Ciphertext<DCRTPoly>> inputs,
                                   const std::array<Ciphertext<DCRTPoly>, 2>& resident_kv,
                                   const Ciphertext<DCRTPoly>& sibling) && {
@@ -2763,10 +2783,9 @@ public:
         require(inputs[0]->GetKeyTag() == inputs[1]->GetKeyTag() &&
                     inputs[0]->GetKeyTag() == inputs[2]->GetKeyTag() && inputs[0]->GetKeyTag() == sibling->GetKeyTag(),
                 "wrong Q54 delayed evaluator operand key tags");
-        return evaluate_packed_plan(context_, plan, std::move(inputs), true, nullptr, nullptr, true);
+        return evaluate_packed_plan(context_, plan, std::move(inputs), true, nullptr, nullptr, this);
     }
 
-private:
     Q54DelayedAttentionFixture(const CryptoContext<DCRTPoly>& context, PackedPlan plan, uint32_t sibling_towers)
         : context_(context), plan_(std::move(plan)), sibling_towers_(sibling_towers) {}
 
@@ -2774,6 +2793,10 @@ private:
     PackedPlan plan_;
     uint32_t sibling_towers_;
 };
+static_assert(!std::is_copy_constructible_v<Q54DelayedAttentionFixture> &&
+              !std::is_move_constructible_v<Q54DelayedAttentionFixture> &&
+              !std::is_copy_assignable_v<Q54DelayedAttentionFixture> &&
+              !std::is_move_assignable_v<Q54DelayedAttentionFixture>);
 #endif
 
 class GeneratedQ54ClientFixture {

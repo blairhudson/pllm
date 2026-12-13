@@ -983,11 +983,18 @@ def test_q54_delayed_value_execution_refuses_order_dependency_coowner_and_pin_dr
 def test_q54_delayed_native_arithmetic_seam_stays_fixture_only():
     native = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
     source = (native / "provider_probe.cpp").read_text()
-    assert source.count("evaluate_packed_plan(context_, plan, std::move(inputs), true, nullptr, nullptr, true)") == 1
+    assert source.count("evaluate_packed_plan(context_, plan, std::move(inputs), true, nullptr, nullptr, this)") == 1
+    assert "const Q54DelayedAttentionFixture* delayed_q54 = nullptr" in source
     assert "Q54DelayedAttentionFixture" not in (native / "q54_parser_test.cpp").read_text()
     fixture = source.split("class Q54DelayedAttentionFixture {", 1)[1].split("\n#endif\n\nclass", 1)[0]
+    public, private = fixture.split("private:", 1)
+    assert "friend" not in fixture
+    assert "prepare(" not in public and "evaluate(" not in public
+    for trait in ("copy_constructible", "move_constructible", "copy_assignable", "move_assignable"):
+        assert f"!std::is_{trait}_v<Q54DelayedAttentionFixture>" in private
     assert fixture.index("read_generated_q54_plan(wire, context)") < fixture.index("remap_q54_delayed_attention(")
     assert fixture.index("admit_q54_reordered_attention(") < fixture.index("evaluate_packed_plan(")
+    assert fixture.index("std::exchange(plan_, {})") < fixture.index("require(!plan.steps.empty()")
     for guard in ("inputs[1] == resident_kv[0]", "inputs[2] == resident_kv[1]",
                   "inputs[0].use_count() == 1", "inputs[1].use_count() == 2",
                   "inputs[2].use_count() == 2", "sibling.use_count() == 1"):
@@ -1005,6 +1012,13 @@ def test_q54_delayed_native_arithmetic_seam_stays_fixture_only():
             < evaluator.index("result->GetScalingFactor() == product_scale / prime")
             < evaluator.index("result->SetScalingFactor(scale)")
             < evaluator.index("--uses[step.left]"))
+
+    state = source.split("void check_packed_ciphertext_state(", 1)[1].split("\n}", 1)[0]
+    assert state.index("params &&") < state.index("params->GetParams().size() == towers")
+    assert state.index("params->GetParams().size() == towers") < state.index("params->GetParams()[limb]")
+    assert state.index("expected && aggregate && element.GetParams()") < state.index("*aggregate == *expected")
+    assert state.index("!element.IsEmpty()") < state.index("element.GetLength()")
+    assert "element.GetValues().GetModulus() == expected->GetModulus()" in state
 
 
 def test_q54_bound_source_assumptions_refuse_region_drift():

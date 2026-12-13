@@ -975,12 +975,28 @@ overlap remain unverified.
 `Q54DelayedAttentionFixture` is a definition in the standalone test
 build. It starts from the exact generated full-arm plan pin, applies
 the admitted order, and checks the phase/head peak and public scale
-parameters. The one-use evaluator entry requires the caller's two
-distinct resident K/V handles, a sole query owner and a distinct sole
-sibling owner, matching context, ordered basis and key tag, and a
-one-thread limit. The caller must supply the actual repacked operands
-and stage keys. There is no fixture selector or role dispatch for this
-entry; the linked `0x09` parser still checks admission without keys.
+parameters. The fixture cannot be constructed, prepared, or invoked
+from outside the class, and it cannot be copied, moved or assigned.
+The shared evaluator takes an optional pointer to that inaccessible
+fixture; no selector passes one. The private method spends its plan
+before validation. Its local ownership and state checks do not prove
+repack provenance or the installed key epoch. The linked `0x09`
+parser still checks admission without keys.
+
+Replacing this private seam requires an issuer inside
+`evaluate_packed_block`, between the real repack and the actual
+head evaluation, with access to the active `ContinuationKeys` owner
+and the generated session/source/plan binding. It must issue for one
+phase/head only and bind the exact Q, resident K/V and sibling
+control blocks without retaining owning aliases, prove the live
+owners from those sites, and verify the installed Attention
+relinearization and +4/index-625 key identities and epoch.
+Entry must consume that claim before validation; substitution,
+swaps, stale keys, overlapping claims, replay and abort must refuse.
+The same path must keep both head lifetimes, K/V retirement and
+the 15-stage finish barrier intact. This issuer is absent: the
+current generated block has no delayed-plan retirement path and
+keeps additional aliases such as its group-local K handle.
 
 At SSA 126 the shared evaluator uses ordinary relinearizing
 `EvalMult` on Q27/Q24 inputs. Q24 stays at degree 2 and scale
