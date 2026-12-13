@@ -151,8 +151,14 @@ def _fanout(records):
     return {ssa: tuple(edges) for ssa, edges in uses.items()}
 
 
-@cache
 def _pinned_inputs():
+    # Provider source is live evidence, even when generated input bytes are warm.
+    energy._check_provider()
+    return _cached_inputs()
+
+
+@cache
+def _cached_inputs():
     # Cache only value data. Graphs, arrays and Fraction-bearing ledgers are
     # rebuilt before each replay and are never shared across calls.
     candidate = U._checked_generated_candidate(*U._generated_composition_operands())

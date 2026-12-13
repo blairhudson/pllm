@@ -337,12 +337,16 @@ def _bounds(prefix, records, points, rows, public, drops, fresh, cap, rem):
                   None if rows == ROWS else charge(terminal, ~active, raw=False)[1], tuple(trace))
 
 
-def _generated():
-    """Derive fresh point maps and arrays for each replay."""
+def _check_provider():
     source_text = base._PROVIDER.read_text()
     base._check_source(source_text)
     keys = ", ".join(map(str, KEYS))
     require(f"case KeyStage::Norm: return {{{keys}}};" in source_text, "wrong provider Norm key inventory")
+
+
+def _generated():
+    """Derive fresh point maps and arrays for each replay."""
+    _check_provider()
     _check_keys(KEYS, _orbit())
     bias = np.asarray(routed._bias_radii(), dtype=np.int64)
     staged, binding, skip = U._generated_composition_operands()

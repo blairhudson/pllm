@@ -184,6 +184,31 @@ def test_zeroed_prefix_six_input_cannot_lower_bound_with_original_events():
     assert ceil(after.row_bound[0] * 10**12) == 18747733199036
 
 
+@pytest.mark.parametrize(("original", "replacement", "reason"), (
+    ("Ciphertext<DCRTPoly> evaluate_packed_plan(", "Ciphertext<DCRTPoly> renamed_packed_plan(",
+     "audited Q54 source region differs"),
+    ("case KeyStage::Norm: return {4, 32, 64, 256, 512, 2048};",
+     "case KeyStage::Norm: return {4, 32, 64, 256, 512};", "wrong provider Norm key inventory"),
+))
+def test_warm_replay_revalidates_provider_source(tmp_path, monkeypatch, original, replacement, reason):
+    provider = tmp_path / "provider_probe.cpp"
+    source = rms.energy.base._PROVIDER.read_text()
+    provider.write_text(source)
+    monkeypatch.setattr(rms.energy.base, "_PROVIDER", provider)
+
+    shape = (1, 6)
+    before = rms.replay(shape)
+    events = tuple(site.event for site in before.sensitivities)
+    changed = source.replace(original, replacement, 1)
+    assert changed != source
+    provider.write_text(changed)
+    with pytest.raises(ValueError, match=reason):
+        rms.replay(shape, events=events)
+
+    provider.write_text(source)
+    assert rms.replay(shape, events=events).row_bound == before.row_bound
+
+
 def test_drop_scales_do_not_borrow_profile_fractions(monkeypatch):
     profile = rms.energy.parameters.PublicProfile
     original = profile.scale
