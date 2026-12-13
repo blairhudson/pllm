@@ -320,3 +320,69 @@ Owned process groups retired, the monitor joined, and the executable and
 input hashes matched after the run. The detached source remained clean and
 private execution scratch was empty. This qualifies the public fixture with
 mock binding; live operand identity and live key-switch error remain open.
+
+### Same-operand parity: stop at generated admission integration
+
+At `44e4e5e0`, the generated launcher prepares the fixture, candidate and
+reference before `_run_generated_q54_roles` starts resource supervision.
+It only routes `--generated-q54-v1`. The shared prepare/roles/assessment
+scope introduced by `dadd45ab`, and the current full/fresh-tail selector
+and admission domains at `3a91c735`, are on the other branch. Adding a
+launchable parity arm here would either use the older supervision boundary
+or require bringing over those shared contracts. Stop before adding a
+selector, ABI change or live evaluator hook.
+
+Source review of pinned OpenFHE `b59e1f29` found no operation-order
+disagreement: `EvalRotate`'s HYBRID core and the extended path both add
+`P*c0` on Q, apply the same automorphism, then run `ApproxModDown`.
+`CloneEmpty` preserves context, tag, slots, encoding, level, hop count,
+noise degree, both scales and metadata. The eventual check must use the
+actual const left at prefill phase/group/head 0/0/0, step 124, SSA126→127,
+substep 0, Rotate +4/index 625, Q23/level 31, before scale canonicalization.
+It must stage ordinary `EvalRotate`, create fresh single-digit Q23P20
+precomputation from that left, call `EvalFastRotationExt` with
+`addFirst=true`, retire digits, validate the extended pair, `KeySwitchDown`,
+then retire the extended owner. Check ordered basis, shape and metadata,
+including scale bits and empty metadata map, and compare all 6,029,312
+canonical Q words across both components. Continue with the ordinary
+output only after parity. Shared OpenFHE primitives limit what such a
+comparison can establish; it cannot independently certify live `C1`.
+
+Integration points on the modern base:
+
+- `examples/benchmarks/openfhe_fixed_upstream.py` and
+  `examples/benchmarks/openfhe_refresh_roles.py`: admit and charge one
+  explicit full-fixture-only mode before preparation, preserve the default,
+  and keep parity mutually exclusive with fresh-tail modes. Preserve
+  existing admission bytes `0x01` (full), `0x02` (fresh tail), `0x03`
+  (fresh diagnostics) and `0x04` (balanced fresh diagnostics). Keep both
+  exact exits and private publication under the shared supervisor.
+- `benchmarks/native/openfhe_refresh/src/main.rs` and `provider_probe.cpp`:
+  route the mode to both roles and give it its own admission/session and
+  reply domain with the same full plan and fixture pins. Thread one
+  spent-on-entry claim from `GeneratedQ54Prefix` through
+  `evaluate_packed_block` to `evaluate_packed_plan`, tied to the verified
+  source frame digest, exact context and Attention key owner/tag. Missing,
+  replayed, mismatched or late-failed claims must refuse before reply
+  publication. Export no intermediate values.
+- `tests/test_openfhe_fixed_upstream.py`, the Rust role-shape tests in
+  `src/main.rs`, and `q54_parser_test.cpp`: cover quote/selector isolation,
+  default transcript stability, wrong-frame/site and replay refusal,
+  mismatch and late-fault publication refusal. Preserve the public
+  Q23P20 acquisition fixture from this branch during integration.
+
+The overlap estimate keeps the ordinary Q23 pair in its existing charge.
+The additional budget is 256 MiB before margin: 43 MiB digit, 86 MiB
+extended pair, 43 MiB zero-padded addend and 23 MiB product can overlap
+in the extended call; permutation and later down-switch need separate
+scratch accounting within the increment. Charging it against full
+evaluation overlap increases the estimate from 7,893,621,700 B to
+8,229,166,020 B, leaving 360,768,572 B below the 8 GiB sampled cap.
+The modeled launch floor is 9,370,016,708 B with the existing reserve and
+64 MiB spool-cache allowance. Keep the 1 GiB ongoing floor, zero swap
+growth, 3 GiB scratch floor and 2,700-second deadline. The full-arm
+historical peak was 5,850,202,112 B (`ea425dec`); the balanced
+fresh-tail peak was 4,213,555,200 B (`33756974`) and omits the attention
+site. Neither measures parity overlap, allocator residency, missed sample
+peaks or added runtime. Thirteen checkpoint-free generated wire and pin
+checks passed; no encrypted parity run took place.
