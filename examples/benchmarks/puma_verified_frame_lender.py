@@ -216,7 +216,8 @@ def write_fixtures(stack, references):
     for reference in references:
         pair = tuple(stack.enter_context(tempfile.TemporaryFile(buffering=0)) for _ in range(2))
         for file, data in zip(pair, (reference.raw, reference.encoded), strict=True):
-            assert file.write(data) == len(data)
+            if file.write(data) != len(data):
+                raise Refused("short fixture write")
         files.append(pair)
     return files
 

@@ -1,9 +1,11 @@
 """Generated-only CPU regressions for PUMA raw receipt batching."""
 
 import os
+import struct
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -11,8 +13,14 @@ from unittest.mock import patch
 BENCHMARKS = Path(__file__).resolve().parents[1] / "examples" / "benchmarks"
 with patch.object(sys, "path", [str(BENCHMARKS), *sys.path]):
     from puma_i64le_batched_raw import (
-        CAP, RAW_FRAME, SLAB_BYTES, compare, fixture_work, generated_source, pinned_ledger, raw_window, traversal,
+        CAP, RAW_FRAME, SLAB_BYTES, Tensor, compare, fixture_work, generated_source, pinned_ledger, raw_window, traversal,
     )
+    from puma_i64le_checked_cursor import (
+        check_prefixes, checked_scan, cursor_lanes, cursor_quote, cursor_replay,
+        generated, pinned, trace_pass,
+    )
+    from puma_i64le_row_span_quote import Debit, scan
+    from puma_scanner_geometry import FRAME_WORDS
     from puma_verified_frame_lender import Refused
 
 
@@ -259,3 +267,85 @@ class BatchedRawTests(unittest.TestCase):
             with patch.object(source, "_identity", identity), self.assertRaisesRegex(Refused, "cancelled"):
                 source.use(scope, "readout")
             self.assert_retired(source, scope, files, before + fixture_work(length, SLAB_BYTES))
+
+
+class CheckedCursorTests(unittest.TestCase):
+    def test_prefix_replay_and_same_root_costs(self):
+        self.assertEqual(check_prefixes(cursor_quote, cursor_replay), 560)
+        result = generated()
+        self.assertLess(result["cursor_work"], result["row_span_work"])
+        phases = result["same_root_fixture"]
+        self.assertEqual([p["events"]["read_attempts"] for p in phases.values()], [5, 2, 2, 2])
+        self.assertEqual([p["events"]["sha_finalizations"] for p in phases.values()], [1, 3, 2, 2])
+        self.assertEqual(phases["readout"]["events"]["owner_retirements"], 1)
+        self.assertEqual(sum(p["events"]["read_bytes"] for p in phases.values()), 7 * 4 * 131 * 131)
+        ledger = pinned()
+        self.assertEqual(ledger["cursor_work_saved"], 10_539_174_880)
+        self.assertEqual(ledger["batched_unqualified_slot_deficit_after_cursor"], 45_702_177_527)
+        self.assertEqual(ledger["fixed_read_byte_floor_over_full_cap"], 24_663_650_304)
+
+    def test_cursor_geometry_is_checked_without_visiting_a_lane(self):
+        for raw, left, right in ((b"x", 0, 1), (bytes(4), -1, 1), (bytes(4), 0, 2),
+                                 (bytes(4), 0, 0), (bytes(4 * (FRAME_WORDS + 1)), 0, 1)):
+            events = Counter()
+            with self.subTest(length=len(raw), left=left, right=right), self.assertRaisesRegex(Refused, "cursor span"):
+                next(cursor_lanes(raw, left, right, events))
+            self.assertFalse(events)
+        debit = Debit(CAP)
+        with self.assertRaisesRegex(Refused, "scanner geometry"):
+            checked_scan(bytes(4), 0, 1, debit)
+        self.assertTrue(debit.retired)
+        self.assertEqual(debit.spent, 0)
+
+    def test_bad_lane_cancel_write_and_one_short_do_not_issue(self):
+        rows, columns = 131, 131
+        tensor = generated_source(rows, columns)
+        raw = tensor.reference.raw
+        start = (rows * columns // FRAME_WORDS) * FRAME_WORDS
+        for bits, reason in ((0x7FC00000, "nonfinite"), (0x7F7FFFFF, "nonfinite"), (0x4A800001, "range")):
+            data = raw[:-4] + struct.pack("<I", bits)
+            debit, events = Debit(CAP), Counter()
+            with self.subTest(bits=bits):
+                result = checked_scan(data, rows, columns, debit, events=events)
+                self.assertEqual(result, scan(data, rows, columns, Debit(CAP)))
+                self.assertIsNone(result[0])
+                self.assertEqual(result[-1], (rows * columns - 1, reason))
+                self.assertEqual(events["lane_reads"], rows * columns)
+                self.assertEqual(events["successful_advances"], rows * columns - 1)
+                self.assertEqual(events["terminal_tests"], events["span_entries"] - 1)
+                self.assertTrue(debit.retired)
+        for reason in ("cancel", "write", "scanner quote"):
+            debit, events = Debit(CAP), Counter()
+            options = {"underquote_at": start} if reason == "scanner quote" else {"fault": (start, reason)}
+            with self.subTest(reason=reason):
+                result = checked_scan(raw, rows, columns, debit, events=events, **options)
+                self.assertEqual(result, scan(raw, rows, columns, Debit(CAP), **options))
+                self.assertIsNone(result[0])
+                self.assertEqual(result[-1], (start, reason))
+                self.assertEqual(events["lane_reads"], rows * columns if reason == "write" else start)
+                self.assertEqual(debit.remaining + debit.spent, CAP)
+                self.assertTrue(debit.retired)
+
+    def test_same_root_trace_shows_readout_rehash_and_failure_retirement(self):
+        rows, columns = 131, 131
+        reference = generated_source(rows, columns).reference
+        receipt, *_ = checked_scan(reference.raw, rows, columns, Debit(CAP))
+        with traversal([Tensor("tied", (rows, columns), *receipt)], batched=True) as (source, scope, files):
+            source.adopt(scope, 0)
+            source.finish(scope)
+            self.assertIsNone(source.use(scope, "lookup"))
+            length = len(reference.encoded)
+            before = source.debit.spent
+            self.assertEqual(os.pwrite(files[0][1].fileno(), b"\x01", length - 1), 1)
+            with trace_pass(source, files[0]) as events:
+                with self.assertRaisesRegex(Refused, "slab digest"):
+                    source.use(scope, "readout")
+            self.assertEqual(events, Counter(
+                read_attempts=2, requested_bytes=length, read_bytes=length, observations=3,
+                sha_one_shot_bytes=length, sha_one_shot_inputs=2, sha_finalizations=2,
+                owner_retirements=1, backings_retired=1,
+            ))
+            self.assertEqual(source.debit.spent, before + fixture_work(length, SLAB_BYTES))
+            self.assertTrue(source.debit.retired)
+            with self.assertRaisesRegex(Refused, "retired traversal"):
+                source.use(scope, "readout")

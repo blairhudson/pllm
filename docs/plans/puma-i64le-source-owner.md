@@ -699,14 +699,60 @@ the conditional allowance after the carried scanner partial, before
 physical-pass controls and other open costs. Batching cannot affect that
 byte floor.
 
-Cheapest defensible follow-up for diagnosis: derive the exact same-root
-bounded read/hash/retirement quote from the existing facade and receipt
-guard, in parallel with a source census of a single checked lane cursor
-that replaces the nested scanner iterator driver. The byte floor rules out
-any scan-loop-only improvement at the carried tariff; the prior row-span
-sensitivity also rules out a read-only refinement at 8 all-in units/byte
-before open costs. Neither a new tariff nor a native change is qualified
-by this experiment.
+### Same-root traversal breakdown and checked lane cursor
+
+**Decision: preserve all passes; pinned 4+2 still does not fit.**
+`puma_i64le_checked_cursor.py` traces actual `pread`, `fstat`, streamed
+and one-shot SHA inputs/finalizations, and backing and owner retirement
+inside one generated traversal. For 1081×263, independent geometry
+counts agree with the trace:
+
+| Same root, batched raw | Attempts | Read bytes | SHA input bytes | SHA finalizations | Extent observations | Backings retired | Cumulative fixture debit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raw receipt SHA | 35 | 1,137,212 | 1,137,212 | 1 | 70 | 1 | 73,060,096 |
+| Physical encoded EOF, full + slab SHA | 18 | 2,274,424 | 4,548,848 | 19 | 2 | 0 | 219,225,344 |
+| Tied lookup, fresh slab SHA | 18 | 2,274,424 | 2,274,424 | 18 | 36 | 0 | 365,390,592 |
+| Tied readout, fresh slab SHA | 18 | 2,274,424 | 2,274,424 | 18 | 36 | 1 | 511,555,840 |
+
+The debit splits into 509,470,976 byte units, 364,544 attempt units,
+16,384 per-pass control units, and 1,703,936 scratch units. Hash and
+retirement counts describe work inside the existing combined allowances;
+they are not separate tariffs or a Rust cost bound. The single owner
+retires once, before result publication. The generated tests reject empty
+or duplicate manifest keys and require `tied` first. Close failure and
+cancellation first seen during close leave the owner retired, preserve
+its spent debit, and withhold the result. A mutation after lookup still
+reads and hashes the changed slab, refuses readout, and retires.
+
+The scanner arm replaces nested lane iterators with one checked index per
+row/frame intersection. It keeps authenticated byte order, exact finite
+and range gates, Q18 words, row statistics, scanner SHA and writes. The
+modeled typed-lane source charges raw and output bounds checks separately,
+including the terminal loop test and span entry. Its 560 independent
+scalar success/refusal prefix checks cover row/frame seams; generated
+tests additionally verify malformed geometry, bad lanes, cancellation,
+writer refusal and one-unit underquote. On 1081×263 it visits 284,303
+lanes over 1,150 intersections, matches the existing scanner and exact
+Q18 reference, and cuts modeled scanner units from 524,753,312 to
+517,425,949. The scanner diagnostic and the same-root traversal debit above
+are separate measurements.
+
+Applied only to the pinned eligible plain no-gamma/no-norm lane census,
+the model saves **10,539,174,880** scanner units. The batched unqualified
+slot sensitivity still lacks **45,702,177,527** units. The pinned reader
+still visits **16,010,369,536** physical bytes and hashes **19,962,631,680**
+input bytes. At 64 units/byte, reads alone exceed the entire work cap by
+**24,663,650,304**, or exceed the conditional room after the carried
+scanner partial and cursor savings by **973,616,279,351** before other
+costs. The native facade has validation, progress, proposal and
+descriptor-resolution control beyond the Python counts. Exact native
+read/hash/retirement pricing, backing immutability and whole-owner
+sponsorship remain open under the unchanged caps.
+
+```sh
+env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  VECLIB_MAXIMUM_THREADS=1 python3 -B examples/benchmarks/puma_i64le_checked_cursor.py
+```
 
 ## Shared boundaries and validation
 
