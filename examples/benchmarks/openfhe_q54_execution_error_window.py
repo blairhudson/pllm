@@ -994,6 +994,11 @@ def _early_noise_charges(public, noise):
     return {i: _fixed(e)[1] for i, e in charges.items()}
 
 
+def _valid_routed_row(row, slots):
+    return (type(row) is tuple and len(row) == slots
+            and all(type(radius) is int and radius >= 0 for radius in row))
+
+
 def _early_rotation_radii(public, noise, routed82, slots):
     """Q50 SSA82 radii after routing, folded by max over every physical replica.
 
@@ -1009,8 +1014,7 @@ def _early_rotation_radii(public, noise, routed82, slots):
                       else base._snapshot_radius(noise.rotation, "expected exact nonnegative physical-switch cap"))
         uses = sum(n for _, _, n in EARLY_ROUTES)
         return (_fixed(per_switch)[1] * uses,) * slots
-    base.prior.require(type(routed82) is tuple and len(routed82) == slots
-                       and all(type(x) is int and x >= 0 for x in routed82),
+    base.prior.require(_valid_routed_row(routed82, slots),
                        "missing or invalid all-replica routed SSA82 radii")
     return routed82
 
@@ -1247,11 +1251,19 @@ def _early_alignment_rows(replay, clear, budgets, public, q29_switch, modes, *, 
                           noise=None, routed82=None):
     """Accept per-head routed radii in generated replay (prefix, head) order."""
     base.prior.require(routed82 is None or slotwise, "routed SSA82 radii require the slotwise suffix")
-    if routed82 is None:
+    use_routed = noise is not None and noise.rotation is None
+    base.prior.require((routed82 is not None) == use_routed,
+                       "routed SSA82 radii must match the rotation mode")
+    if use_routed:
+        base.prior.require(type(routed82) is tuple and len(routed82) == 6
+                           and all(_valid_routed_row(row, routed.PERIOD) for row in routed82),
+                           "expected six exact routed SSA82 rows of 4096 nonnegative Q50 integers")
+        base.prior.require(len(replay.heads) == 6, "expected six replay heads for routed SSA82 radii")
+    else:
         routed82 = (None,) * len(replay.heads)
     heads = []
-    for generated, head, budget, routed in zip(clear, replay.heads, budgets, routed82, strict=True):
-        caps, early, slots = _early_alignment_window(generated, public, modes, noise=noise, routed82=routed)
+    for generated, head, budget, radii in zip(clear, replay.heads, budgets, routed82, strict=True):
+        caps, early, slots = _early_alignment_window(generated, public, modes, noise=noise, routed82=radii)
         heads.append(_sensitivity_head(generated, head, budget, caps, (500, 500, 500),
                                        public=public, q29_switch=q29_switch, early=early,
                                        slots=slots if slotwise else None))
@@ -1310,6 +1322,19 @@ def _sensitivity(replay, clear, budgets, *, public, q29_digits):
           f"(ceil in 1e-12); {sum(row <= GATE for row in rows)}/6 within gate")
 
 
+def _generated_routed_rows(replay, clear, budgets, public, q29_switch):
+    generated = routed.generated_head_radii(replay)
+    noise = EarlyNoise(F(5, 10**6), F(1, 10**5), 500, None)
+    per_switch, worst_global = (
+        _early_alignment_rows(replay, clear, budgets, public, q29_switch, (500, 500),
+                              slotwise=True, noise=noise, routed82=radii)
+        for radii in (generated.per_switch, generated.worst_global)
+    )
+    base.prior.require(all(local <= global_ for local, global_ in zip(per_switch, worst_global, strict=True)),
+                       "generated per-switch row bound exceeds worst-global control")
+    return per_switch, worst_global
+
+
 def _remaining_noise(replay, clear, budgets, public, q29_switch):
     print("Generated SSA69–101 remaining noise: conditional e54=5e-6, e68=1e-5, V=1e-5, "
           "five existing centered C=500 caps, generic new drops except stated C73.")
@@ -1336,6 +1361,10 @@ def _remaining_noise(replay, clear, budgets, public, q29_switch):
         print(f"  C73=500, routed common B/A cap={cap}, sensitivity only: "
               f"{list(map(base._ceil_units, rows))} (ceil in 1e-12); {sum(row <= GATE for row in rows)}/6 within gate")
     print("The earlier unselected stream had 34/84 misses at the 1600 cap.")
+    generated_rows = _generated_routed_rows(replay, clear, budgets, public, q29_switch)
+    for label, rows in zip(("per-switch", "worst-global B/A"), generated_rows, strict=True):
+        print(f"  C73=500, generated routed Q32 {label}: {list(map(base._ceil_units, rows))} "
+              f"(ceil in 1e-12); {sum(row <= GATE for row in rows)}/6 within gate")
     print("Input radii, centered caps, rotation-noise caps, and shared execution assumptions "
           "require independent live evidence. A generic bound above gate leaves that profile uncertified.")
 

@@ -1,8 +1,9 @@
 from dataclasses import replace
 from fractions import Fraction as F
-from math import ceil, prod
+from inspect import GEN_CREATED, getgeneratorstate
 from itertools import product
-from math import prod
+from math import ceil, prod
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -363,8 +364,6 @@ def test_sensitivity_zero_recovery_and_route_fanout(joint_budgets):
 
 
 def test_q29_relinearization_uses_both_pinned_digits_and_post_drop_scale():
-    from math import prod
-
     base = window.base
     public = window.parameters.public_profile()
     q = tuple(p for p, _ in public.q)
@@ -611,6 +610,79 @@ def test_routed_ssa82_charge_keeps_slot_identity_and_rejects_double_charge():
         run(uniform, single)
     with pytest.raises(ValueError, match="require the slotwise suffix"):
         window._early_alignment_rows(None, (), (), public, 0, modes, noise=routed, routed82=(single,))
+
+
+def test_routed_row_entry_rejects_malformed_coverage_before_callbacks(monkeypatch):
+    uniform = window.EarlyNoise(F(0), F(0), 500, F(0))
+    noise = replace(uniform, rotation=None)
+    row = (0,) * 4096
+    valid = (row,) * 6
+    replay = SimpleNamespace(heads=(None,) * 6)
+
+    def mutate_while_iterating():
+        object.__setattr__(noise, "rotation", F(0))
+        yield from (None,) * 6
+        object.__setattr__(noise, "rotation", None)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("propagation started before routed SSA82 validation")
+
+    monkeypatch.setattr(window, "_early_alignment_window", unexpected)
+    monkeypatch.setattr(window, "_sensitivity_rows", unexpected)
+
+    def run(mode, radii):
+        return window._early_alignment_rows(replay, valid, valid, None, 0, (500, 500),
+                                            slotwise=True, noise=mode, routed82=radii)
+
+    for malformed in (list(valid), valid[:-1], valid + (row,), valid[:-1] + (list(row),),
+                      valid[:-1] + (row[:-1],), valid[:-1] + (row[:-1] + (True,),),
+                      valid[:-1] + (row[:-1] + (-1,),)):
+        with pytest.raises(ValueError, match="six exact routed SSA82 rows"):
+            run(noise, malformed)
+    callback = mutate_while_iterating()
+    with pytest.raises(ValueError, match="six exact routed SSA82 rows"):
+        run(noise, callback)
+    assert getgeneratorstate(callback) == GEN_CREATED
+    assert noise.rotation is None
+    for mode, radii in ((uniform, (None,) * 6), (None, valid), (noise, None)):
+        with pytest.raises(ValueError, match="must match the rotation mode"):
+            run(mode, radii)
+    for heads in (valid[:-1], valid + (None,)):
+        replay.heads = heads
+        with pytest.raises(ValueError, match="six replay heads"):
+            run(noise, valid)
+
+
+def test_generated_routed_rows_share_one_stream_and_require_rowwise_dominance(monkeypatch):
+    replay = object()
+    per_switch = ((1,) * 4096,) * 6
+    worst_global = ((2,) * 4096,) * 6
+    calls = []
+    local = (F(1, 10_000),) * 6
+    control = (F(1, 5_000),) * 6
+
+    def generate(arg):
+        assert arg is replay
+        calls.append("stream")
+        return SimpleNamespace(per_switch=per_switch, worst_global=worst_global)
+
+    def propagate(arg, clear, budgets, public, switch, modes, *, slotwise, noise, routed82):
+        assert arg is replay and slotwise and modes == (500, 500)
+        assert (noise.e54, noise.e68, noise.c73, noise.rotation) == (F(1, 200_000), F(1, 100_000), 500, None)
+        if routed82 is per_switch:
+            calls.append("per-switch")
+            return local
+        assert routed82 is worst_global
+        calls.append("worst-global")
+        return control
+
+    monkeypatch.setattr(window.routed, "generated_head_radii", generate)
+    monkeypatch.setattr(window, "_early_alignment_rows", propagate)
+    assert window._generated_routed_rows(replay, (), (), None, 0) == (local, control)
+    assert calls == ["stream", "per-switch", "worst-global"]
+    control = control[:-1] + (F(0),)
+    with pytest.raises(ValueError, match="per-switch row bound exceeds worst-global control"):
+        window._generated_routed_rows(replay, (), (), None, 0)
 
 
 def test_c73_is_charged_once_after_scalar_product_and_before_alignment():
