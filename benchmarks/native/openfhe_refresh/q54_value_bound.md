@@ -206,5 +206,28 @@ PYTHONPATH=python OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREAD
 Local macOS wall time / peak RSS bytes: toy 0.02 s / 18,202,624;
 generated clear replay and modeled bounds 0.98 s / 662,814,720.
 Neither measures a directed transform or authenticates an OpenFHE key epoch.
-The second lift, actual basis, secret shape and other execution obligations
+The second lift, active execution basis, secret shape and other execution obligations
 above still require independent evidence.
+
+### Public context regression (linked run pending)
+
+After pinned generated-plan parsing, `check_q54_generated_parser` compares
+the fixture's ordered Q/P primes and roots to a golden digest derived from
+`b59e1f29`'s prime generation and least primitive roots. It checks the
+extended, partitioned and active HYBRID bases, public CKKS/noise settings,
+cut and clear multiplier literals, exact modulus-product inequalities, and
+exact binary64 scale-window and drift inequalities. For the two alignments
+it reads rounded `h` from OpenFHE's scalar encoder using an unallocated
+metadata-only operand. Swapped limbs and one-unit rounding drift must fail.
+
+Run a freshly linked fixture with the existing pinned generated inputs:
+
+```sh
+/usr/bin/timeout -k 10 600 "$run/q54-parser" check_q54_generated_parser \
+  "$run/inputs/provider.plan" "$run/inputs/client.fixture"
+```
+
+These checks cover the fixture's public parameters only. Active basis/key
+binding, all-root encoding error, centered no-wrap, secret and sampled noise
+caps, the actual second lift (`C1`), upstream radii and independent execution
+verification remain open.

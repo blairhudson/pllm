@@ -6,9 +6,11 @@
 
 #define PLLM_OPENFHE_Q54_PARSER_TEST
 #include "provider_probe.cpp"
+#include "scheme/ckksrns/ckksrns-leveledshe.h"
 
 #include <fcntl.h>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 
 namespace {
@@ -72,6 +74,132 @@ void check_generated_plan(const GeneratedQ54Plan& plan, const CryptoContext<DCRT
     // Independent oracle: 5**rotation mod 262144, in admission order.
     const std::vector<uint32_t> expected{217217, 5, 625, 61313, 139009, 162817, 63489, 253953};
     require(indices == expected, "wrong Q54 rotation admission");
+}
+
+// Public parameter predicates for the conditional Q54 value/projection bounds.
+void check_q54_bound_parameters(const GeneratedQ54Plan& plan, const CryptoContext<DCRTPoly>& context) {
+#if defined(WITH_REDUCED_NOISE)
+    require(false, "the Q54 bound fixture requires the unreduced-noise build profile");
+#endif
+    static_assert(NATIVEINT == 64 && std::numeric_limits<double>::is_iec559 &&
+                  std::numeric_limits<double>::digits == 53);
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    require(params->GetNumPartQ() == 2 && params->GetNumberOfQPartitions() == 2 &&
+                params->GetNumPerPartQ() == 27 && params->GetCompositeDegree() == 1 &&
+                params->GetRegisterWordSize() == 64 && params->GetPlaintextModulus() == 42 &&
+                params->GetNoiseScale() == 1 && params->GetDistributionParameter() == 3.19f &&
+                params->GetDiscreteGaussianGenerator().GetStd() == static_cast<double>(3.19f) &&
+                params->GetExecutionMode() == EXEC_EVALUATION && params->GetDecryptionNoiseMode() == FIXED_NOISE_DECRYPT,
+            "wrong Q54 bound configuration");
+    const auto p = params->GetParamsP();
+    const auto& q = params->GetElementParams()->GetParams();
+    require(q.size() == 54 && p && p->GetParams().size() == 20, "wrong Q54 bound basis shape");
+    const auto basis_words = [](const auto& limbs) {
+        std::string words;
+        for (const auto& limb : limbs) {
+            for (const auto word : {limb->GetModulus().ConvertToInt(), limb->GetRootOfUnity().ConvertToInt()}) {
+                for (unsigned byte = 0; byte < 8; ++byte) {
+                    words.push_back(static_cast<char>(word >> (8 * byte)));
+                }
+            }
+        }
+        return words;
+    };
+    const auto q_words = basis_words(q);
+    const auto ordered = q_words + basis_words(p->GetParams());
+    const auto check_order = [](const std::string& words) {
+        // b59e1f29: Q then P, (prime, least primitive root) as two LE u64s per limb.
+        require(generated_digest(words) == "1a4047c15edeac4aeb101f53fe0267bad62481e80d63b3fddfbdea3694f93d54",
+                "Q54 bound ordered basis differs");
+    };
+    check_order(ordered);
+    auto swapped = ordered;
+    std::rotate(swapped.begin(), swapped.begin() + 16, swapped.begin() + 32);
+    expect_refusal(context, "Q54 bound ordered basis differs", [&] { check_order(swapped); });
+    require(basis_words(params->GetParamsQP()->GetParams()) == ordered, "Q54 bound extended basis differs");
+    for (uint32_t digit = 0; digit < 2; ++digit) {
+        require(basis_words(params->GetParamsPartQ(digit)->GetParams()) == q_words.substr(digit * 27 * 16, 27 * 16),
+                "Q54 bound digit order differs");
+    }
+
+    // Check the cuts from the parsed program, which numbers SSA values after three inputs.
+    for (const auto& attention : plan.attention) {
+        const auto step = [&](uint32_t node) -> const PackedStep& { return attention.steps.at(node - 3); };
+        const auto& c = step(137);
+        require(step(103).towers == 27 && q54_block.value_towers() == 24 &&
+                    step(125).towers == 23 && step(126).towers == 23 && step(133).towers == 23 &&
+                    c.op == PackedOp::MultiplySlots && c.towers == 22 && c.coefficients.size() == 4096 &&
+                    std::all_of(c.coefficients.begin(), c.coefficients.end(),
+                                [](double value) { return value == 1.9388229855976111; }) &&
+                    step(138).towers == 21 && q54_block.residual_towers() == 20,
+                "Q54 bound generated cuts or clear multiplier differ");
+    }
+
+    for (const auto n : {24U, 23U, 22U, 21U, 20U}) {
+        require(basis_words(params->GetParamsQlHybrid(n)->GetParams()) == q_words.substr(0, n * 16),
+                "Q54 bound active HYBRID basis differs");
+    }
+    // Existing OpenFHE exact products; checked limb pins bound the operands
+    // (including after shifts) to less than 1400 bits.
+    const auto q_product = [&](uint32_t n) { return params->GetParamsQlHybrid(n)->GetModulus(); };
+    const auto& p_product = p->GetModulus();
+    const auto projection_floor = BigInteger(1).LShift(90);
+    require(q_product(24).LShift(140) <= p_product && q_product(21).LShift(290) <= p_product &&
+                q_product(21) > projection_floor && q_product(20) > projection_floor,
+            "Q54 bound public modulus products differ");
+
+    // In this band every binary64 scale is an integer multiple of 2^-11.
+    // Cross-multiplication stays below 2^110; divide the RHS to avoid overflow.
+    using Wide = unsigned __int128;
+    constexpr uint64_t unit = 1U << 11, center = uint64_t{1} << 53;
+    const auto scale = [&](uint32_t n) {
+        const auto a = nominal_scale(context, 54 - n);
+        require(a >= 0x1p41 && a < 0x1p43, "Q54 bound scale is outside binary64 band");
+        const auto words = static_cast<uint64_t>(a * unit);
+        require(Wide{9999} * center <= Wide{10000} * words && Wide{10000} * words <= Wide{10001} * center,
+                "Q54 bound scale window differs");
+        return words;
+    };
+    const auto drop = [&](uint32_t n) {
+        const auto prime = q[n - 1]->GetModulus().ConvertToInt();
+        require(params->GetModReduceFactor(n - 1) == static_cast<double>(prime), "Q54 bound rescale prime differs");
+        return prime;
+    };
+    const auto drift_fits = [](Wide lhs, Wide rhs) {
+        const auto difference = lhs > rhs ? lhs - rhs : rhs - lhs;
+        return difference <= rhs / 500000000000ULL;  // 2e-12, exactly.
+    };
+    for (const auto n : {24U, 23U, 22U, 21U}) {
+        const auto a = scale(n);
+        require(drift_fits(Wide{a} * a, Wide{drop(n)} * scale(n - 1) * unit), "Q54 bound product drift");
+    }
+    const auto check_alignment = [&](uint32_t n, uint32_t m, uint64_t h, uint64_t expected) {
+        require(h == expected && drift_fits(Wide{scale(n)} * h, Wide{drop(m + 1)} * scale(m)),
+                "Q54 bound rounded alignment differs");
+    };
+    const LeveledSHECKKSRNS leveled;
+    for (const auto& [n, m, expected] : {std::tuple{27U, 24U, 4398132405201ULL},
+                                        std::tuple{23U, 22U, 4398235842758ULL}}) {
+        // Same operand as the degree-one FLEXIBLEAUTO alignment branches.
+        // The scalar encoder reads level and basis only; no coefficients are allocated.
+        const auto a = nominal_scale(context, 54 - n);
+        const auto scalar = params->GetScalingFactorRealBig(54 - (m + 1)) / a / a;
+        require(scalar * a > 0x1p41 && scalar * a < 0x1p43, "Q54 bound alignment outside integer band");
+        auto metadata = std::make_shared<CiphertextImpl<DCRTPoly>>(context);
+        metadata->SetLevel(54 - n);
+        std::vector<DCRTPoly> limbs;
+        limbs.emplace_back(ciphertext_basis(context, n), Format::EVALUATION, false);
+        metadata->SetElements(std::move(limbs));
+        ConstCiphertext<DCRTPoly> operand = metadata;
+        const auto factors = leveled.GetElementForEvalMult(operand, scalar);
+        // Positive h < 2^43 < q_1, so the first residue is h itself.
+        const auto h = factors.at(0).ConvertToInt();
+        check_alignment(n, m, h, expected);
+        if (n == 27) {
+            expect_refusal(context, "Q54 bound rounded alignment differs",
+                           [&] { check_alignment(n, m, h + 1, expected); });
+        }
+    }
 }
 
 void check_wrong_context(const char* plan_path) {
@@ -771,6 +899,7 @@ int main(int argc, char** argv) {
                     auto plan = read_generated_q54_plan(provider, context);
                     require(provider.eof() && !provider.bad(), "Q54 provider did not consume exact EOF");
                     check_generated_plan(plan, context);
+                    check_q54_bound_parameters(plan, context);
                     auto client = open_fixture(argv[3]);
                     auto verified = read_generated_q54_client_fixture(client);
                     require(client.eof() && !client.bad(), "Q54 client did not consume exact EOF");
