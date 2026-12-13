@@ -282,7 +282,7 @@ def _charged_suffix():
     return replay, public, tuple(downstream)
 
 
-def _project_charged(suffix, score_slots):
+def _project_charged(suffix, score_slots, *, v_radius=F(1, 10**5)):
     replay, public, downstream = suffix
     q29_switch = window._q29_switch_l2(public, (27, 2))
     noise = window.EarlyNoise(F(0), F(0), 500, None)
@@ -292,7 +292,7 @@ def _project_charged(suffix, score_slots):
             generated, public, (500, 500), noise=noise, routed82=radii, score_slots=slots75)
         heads.append(window._sensitivity_head(generated, head, budget, caps, (500, 500, 500),
                                               public=public, q29_switch=q29_switch, early=early, slots=slots))
-    return window._sensitivity_rows(replay, heads, F(1, 10**5))
+    return window._sensitivity_rows(replay, heads, v_radius)
 
 
 def _charged_rows(clear):
@@ -373,25 +373,28 @@ class PrefixProjection:
     ssa75_max: F
 
 
+def _physical_prefix_slots(clear, expected, row, public):
+    values = _bound_prefix_radii(clear, expected, row)
+    slots = _couple_physical(clear, values, _physical_switch_radii(), _cubic_parameters(public, "generic"))
+    return F(max(values), Q), slots
+
+
 def project_prefix_radii(heads):
     """Compose six conditional SSA54 physical disks in pinned phase/head order.
 
     Keep generic cubic charges, Q36/Q32 switch C1807, downstream C500 and
     V=1e-5. Radius bytes use the positive powers-of-five orbit starting at
     exponent one, with conjugate-magnitude symmetry. External radii and their
-    ordering are assumptions. The downstream centered checks reject bounds
-    they cannot support; E54 is only a diagnostic.
+    ordering are assumptions. Use wrap.integrated_sweep to generate and bind
+    the disks internally. E54 is only a diagnostic.
     """
     clear = window._clear_heads()
     base.prior.require(type(heads) is tuple and len(heads) == len(clear), "expected six ordered SSA54 radius heads")
     public = window.parameters.public_profile()
-    values = tuple(_bound_prefix_radii(c, expected, row)
-                   for c, expected, row in zip(clear, prefix._clear_heads(), heads, strict=True))
-    charges = _cubic_parameters(public, "generic")
-    switches = _physical_switch_radii()
-    slots = tuple(_couple_physical(c, radii, switches, charges) for c, radii in zip(clear, values, strict=True))
+    e54, slots = zip(*(_physical_prefix_slots(c, expected, row, public)
+                      for c, expected, row in zip(clear, prefix._clear_heads(), heads, strict=True)), strict=True)
     rows = _project_charged(_charged_suffix(), slots)
-    return PrefixProjection(rows, F(max(map(max, values)), Q),
+    return PrefixProjection(rows, max(e54),
                             F(max(ceil(F(h.padding_max) * Q) for h in heads), Q),
                             *(F(max(getattr(s, field) for head in slots for s in head), Q)
                               for field in ("e68", "cubic_charge", "coupled75")))

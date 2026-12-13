@@ -4,7 +4,9 @@ from math import ceil, prod
 
 import pytest
 
+from examples.benchmarks import openfhe_q54_execution_error_prefix as prefix
 from examples.benchmarks import openfhe_q54_execution_error_routed as routed
+from examples.benchmarks import openfhe_q54_execution_error_score as score
 from examples.benchmarks import openfhe_q54_execution_error_window as window
 from examples.benchmarks import openfhe_q54_execution_error_wrap as wrap
 
@@ -291,3 +293,107 @@ def test_conditional_suffix_uses_exact_same_head_cuts_in_input_order(public):
         assert tuple((c.ssa, c.towers) for c in trace[:3]) == wrap.INPUTS
         assert all(c.state == "input" for c in trace[:3])
         assert min(c.headroom for c in trace if c.headroom is not None) == bits
+
+
+def test_integrated_inputs_cannot_supply_external_orbits_or_cuts():
+    source = prefix._clear_heads()
+    _, delayed = prefix.compare(centered_cap=500)
+    wrong_head = delayed[1]
+    relabeled = replace(wrong_head, head=0)
+    assert relabeled.radii54 != delayed[0].radii54
+    mutated = replace(delayed[0], radii54=delayed[0].radii54[8:] + delayed[0].radii54[:8])
+    for injected in ((wrong_head, delayed[0], *delayed[2:]), (relabeled, *delayed[1:]), (mutated, *delayed[1:])):
+        with pytest.raises(TypeError, match="orbits"):
+            wrap.integrated_sweep(delayed_score=True, orbits=injected)
+        with pytest.raises(ValueError, match="incoming Q"):
+            wrap.integrated_sweep(delayed_score=True, query_radius=injected)
+    with pytest.raises(TypeError, match="cuts"):
+        wrap.integrated_sweep(delayed_score=True, cuts=(score.E54, score.E68, F(1, 10**5)))
+
+    head, suffix = wrap._clear_replay()[0]
+    _, _, downstream = score._charged_suffix()
+    clear, projected, *_ = downstream[0]
+    wrap._bind_integrated_head(head, suffix, source[0], clear, projected)
+    changed = replace(source[0], endpoints=(source[0].endpoints[0][::-1], *source[0].endpoints[1:]))
+    for bad in (source[1], replace(source[1], index=0), changed, replace(source[0], program=source[2].program)):
+        with pytest.raises(ValueError, match="directed prefix binding"):
+            wrap._bind_integrated_head(head, suffix, bad, clear, projected)
+    for cut in range(len(clear.score)):
+        changed = (*clear.score[:cut], clear.score[cut][::-1], *clear.score[cut + 1:])
+        with pytest.raises(ValueError, match="score cut binding"):
+            wrap._bind_integrated_head(head, suffix, source[0], replace(clear, score=changed), projected)
+    with pytest.raises(ValueError, match="suffix binding"):
+        wrap._bind_integrated_head(head, wrap._clear_replay()[1][1], source[0], clear, projected)
+
+
+def test_integrated_rejects_invalid_budgets_and_does_not_skip_centered_checks(public):
+    for args, message in (
+        ({"delayed_score": 1}, "mode"),
+        ({"query_radius": 0.0}, "incoming Q"),
+        ({"key_radius": -1}, "incoming K"),
+        ({"value_radius": False}, "incoming V"),
+        ({"centered_cap": None}, "centered root cap"),
+        ({"centered_cap": wrap.base.N // 2 + 1}, "centered root cap"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            wrap.integrated_sweep(**({"delayed_score": True} | args))
+    for key, towers, site in (("query_radius", 43, 0), ("value_radius", 24, 2)):
+        impossible = F(prod(prime for prime, _ in public.q[:towers]), 2 * public.scale(towers))
+        with pytest.raises(wrap.WrapRefusal) as caught:
+            wrap.integrated_sweep(delayed_score=True, **{key: impossible})
+        assert caught.value.check == wrap.Check(site, "input", towers, None)
+
+
+def test_integrated_refuses_mixed_projection_scale_profile(public, monkeypatch):
+    replay, _, downstream = score._charged_suffix()
+    bad = public._replace(scale_bits=public.scale_bits[::-1])
+    monkeypatch.setattr(score, "_charged_suffix", lambda: (replay, bad, downstream))
+    with pytest.raises(ValueError, match="scale bits"):
+        wrap.integrated_sweep(delayed_score=True)
+
+
+def test_integrated_refuses_an_eager_census_for_the_delayed_prefix(monkeypatch):
+    boundaries = wrap.measurement.attention_boundaries
+    monkeypatch.setattr(wrap.measurement, "attention_boundaries",
+                        lambda phase, head, *, delayed_score: boundaries(phase, head, delayed_score=False))
+    with pytest.raises(ValueError, match="census score state"):
+        wrap.integrated_sweep(delayed_score=True)
+
+
+def test_integrated_uses_one_score_slot_array_per_head_and_reports_indexed_rows(monkeypatch):
+    original_slots = score._physical_prefix_slots
+    original_project = score._project_charged
+    seen = []
+
+    def capture(clear, source, orbit, public):
+        e54, slots = original_slots(clear, source, orbit, public)
+        seen.append((e54, slots))
+        return e54, slots
+
+    def project(suffix, slots, *, v_radius):
+        assert all(s is generated for s, (_, generated) in zip(slots, seen, strict=True))
+        return original_project(suffix, slots, v_radius=v_radius)
+
+    monkeypatch.setattr(score, "_physical_prefix_slots", capture)
+    monkeypatch.setattr(score, "_project_charged", project)
+    profiles = (
+        (True, F(0), (522647244, 522647966, 522646293, 522645605, 980494588, 949265829)),
+        (True, F(1, 4_000_000), (523961955, 523962677, 523961004, 523960316, 981676412, 950558316)),
+        (False, F(0), (802988691, 802989414, 802987740, 802987053, 1835478785, 1716163502)),
+    )
+    for delayed, radius, bounds in profiles:
+        seen.clear()
+        result = wrap.integrated_sweep(delayed_score=delayed, query_radius=radius, key_radius=radius)
+        assert (result.delayed_score, result.centered_cap, result.query_radius, result.key_radius, result.value_radius
+                ) == (delayed, 500, radius, radius, F(1, 10**5))
+        assert [(h.prefix, h.head) for h in result.heads] == [(p, h) for p in (4, 5, 6) for h in (0, 1)]
+        assert [(r.prefix, r.row) for r in result.rows] == [(4, 0), (4, 1), (4, 2), (4, 3), (5, 0), (6, 0)]
+        assert tuple(wrap.base._ceil_units(r.bound) for r in result.rows) == bounds
+        for head, (e54, slots) in zip(result.heads, seen, strict=True):
+            assert head.cuts == (e54, F(max(s.e68 for s in slots), score.Q), result.value_radius)
+            assert len(head.prefix_trace) == (191 if delayed else 188)
+            assert len(head.suffix_trace) == 190
+            assert tuple((c.ssa, c.towers) for c in head.suffix_trace[:3]) == wrap.INPUTS
+        if delayed:
+            assert min(c.headroom for h in result.heads for c in (*h.prefix_trace, *h.suffix_trace)
+                       if c.headroom is not None) == 696

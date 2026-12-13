@@ -6,11 +6,12 @@ encoder/rounding bounds. For the decrypted ring polynomial, inverse odd-root
 embedding bounds each coefficient by the all-root complex sup (the inverse
 weights have modulus 1/N). The generated real clear intervals cover every
 packed lane, hence also the conjugates. Strictly below Q/2 gives a unique
-centered representative. This says nothing about individual ciphertext
-components, encrypted execution, or accuracy on residual rows.
+centered representative. This no-wrap check does not bound individual
+ciphertext components or establish encrypted execution.
 
-The prefix starts at repacked Q/K. Its loose radii and the separately assumed
-same-head SSA54 cut are distinct inputs to the suffix experiment.
+The prefix starts at repacked Q/K. The integrated comparison generates the
+physical SSA54 disks and couples them through score and suffix arithmetic.
+The loose and independently assumed cut arms remain available for comparison.
 """
 
 from argparse import ArgumentParser
@@ -64,6 +65,7 @@ class PrefixHead:
     levels: tuple[int, ...]
     caps: tuple[F, ...]
     score_digests: tuple[str, ...]
+    prefix_digests: tuple[str, ...]
 
 
 def _digest(box):
@@ -112,7 +114,8 @@ def _clear_replay():
         caps = tuple((i, _extent(values[positions[i]])) for i in sites)
         prefix_caps = tuple(F(_extent(values[positions[i]])) for i in range(69))
         prefix = PrefixHead(head.phase, head.index, program, order, levels, prefix_caps,
-                            tuple(_digest(values[positions[i]]) for i in SCORE_CUTS))
+                            tuple(_digest(values[positions[i]]) for i in SCORE_CUTS),
+                            tuple(_digest(values[positions[i]]) if i != 2 else "" for i in range(55)))
         heads.append((prefix, (head.phase.prefix, head.index, program, levels, caps)))
 
     previous = sys.getprofile()
@@ -490,12 +493,16 @@ def prefix_sweep(input_radius, *, delayed_score=False):
                  for head, _ in _clear_replay())
 
 
+def _bind_score_head(head, score_head):
+    require((score_head.phase, score_head.index) == (head.phase, head.index)
+             and tuple(map(_wire_digest, score_head.score)) == head.score_digests,
+             "generated wrap score cut binding differs")
+
+
 def _conditional_cut_radii(head, score_head, public):
     from examples.benchmarks import openfhe_q54_execution_error_score as score
 
-    require((score_head.phase, score_head.index) == (head.phase, head.index)
-            and tuple(map(_wire_digest, score_head.score)) == head.score_digests,
-            "generated wrap score cut binding differs")
+    _bind_score_head(head, score_head)
     slots = score._slot_bounds(score_head, True, score._cubic_parameters(public, "generic"))
     return score.E54, F(max(slot.e68 for slot in slots), score.Q), F(1, 100_000)
 
@@ -520,11 +527,130 @@ def sweep(input_radius):
     return tuple((*item[:2], _run_head(item, (radius,) * 3, public)) for item in _clear_heads())
 
 
+@dataclass(frozen=True)
+class IntegratedHead:
+    prefix: int
+    head: int
+    cuts: tuple[F, F, F]  # SSA54, SSA68, resident V (SSA2).
+    prefix_trace: tuple[Check, ...]
+    suffix_trace: tuple[Check, ...]
+
+
+@dataclass(frozen=True)
+class IntegratedRow:
+    prefix: int
+    row: int  # Within this phase, zero-based. Both heads contribute.
+    bound: F
+
+
+@dataclass(frozen=True)
+class IntegratedSweep:
+    delayed_score: bool
+    centered_cap: F
+    query_radius: F
+    key_radius: F
+    value_radius: F
+    heads: tuple[IntegratedHead, ...]
+    rows: tuple[IntegratedRow, ...]
+
+
+def _bind_integrated_head(head, suffix, source, clear, projected):
+    _bind_score_head(head, clear)
+    require((source.prefix, source.index, source.program, source.levels)
+            == (head.phase.prefix, head.index, head.program, head.levels[:55])
+            and tuple(_wire_digest(data) if data else "" for data in source.endpoints) == head.prefix_digests,
+            "generated wrap directed prefix binding differs")
+    caps = dict(suffix[4])
+    require((projected.phase, projected.index) == (head.phase, head.index)
+            and suffix[:4] == (head.phase.prefix, head.index, head.program, head.levels)
+            and _wire_digest(clear.suffix.v) == projected.cut_digests[0]
+            and all(caps[i] == head.caps[i] for i in (2, 54, 68)),
+            "generated wrap suffix binding differs")
+
+
+def integrated_sweep(*, delayed_score, centered_cap=500, query_radius=0, key_radius=0, value_radius=F(1, 10**5)):
+    """Compare generated row error and strict centered checks under shared assumptions.
+
+    Only exact nonnegative input bounds enter. Orbit bytes, score slots,
+    and suffix cuts are built and consumed here without external handoffs.
+    The prefix trace uses generic unsigned charges for intermediate wrap
+    checks; the generated directed disks give tighter bounds on the cuts.
+    WrapRefusal identifies an unsafe state; rows above the error gate are
+    returned separately. These are conditional decrypted-polynomial bounds.
+    """
+    from examples.benchmarks import openfhe_q54_execution_error_prefix as prefix
+    from examples.benchmarks import openfhe_q54_execution_error_score as score
+
+    require(type(delayed_score) is bool, "expected exact delayed score mode")
+    cap = F(base._snapshot_radius(centered_cap, "invalid centered root cap"))
+    require(cap <= base.N // 2, "invalid centered root cap")
+    query, key, value = (F(base._snapshot_radius(r, f"invalid incoming {name} radius"))
+                         for name, r in zip(("Q", "K", "V"), (query_radius, key_radius, value_radius), strict=True))
+    projection = score._charged_suffix()
+    replay, public, downstream = projection
+    parameters.check_profile(public)
+    require(public is parameters.public_profile(), "mixed integrated public profile")
+    heads, score_slots = [], []
+    for (head, suffix), source, (clear, projected, _, _) in zip(
+            _clear_replay(), prefix._clear_heads(), downstream, strict=True):
+        _bind_integrated_head(head, suffix, source, clear, projected)
+        trace, loose = _run_prefix(head, (query, key), public, delayed_score)
+        orbit = prefix._head_radius(source, cap, delayed_score, prefix._bound(query), prefix._bound(key))
+        e54, slots = score._physical_prefix_slots(clear, source, orbit, public)
+        e68 = F(max(slot.e68 for slot in slots), score.Q)
+        require(e54 <= loose[0] and e68 <= loose[1], "directed cuts exceed their checked prefix envelope")
+        cuts = e54, e68, value
+        continuation = _run_head(suffix, cuts, public)
+        heads.append(IntegratedHead(head.phase.prefix, head.index, cuts, trace, continuation))
+        score_slots.append(slots)
+    bounds = score._project_charged(projection, tuple(score_slots), v_radius=value)
+    labels = ((h.phase.prefix, row) for h in replay.heads[::2] for row in range(h.phase.active_rows))
+    rows = tuple(IntegratedRow(p, row, bound) for (p, row), bound in zip(labels, bounds, strict=True))
+    return IntegratedSweep(delayed_score, cap, query, key, value, tuple(heads), rows)
+
+
+def _integrated_comparison():
+    from examples.benchmarks import openfhe_q54_execution_error_prefix as prefix
+    from examples.benchmarks import openfhe_q54_execution_error_window as window
+
+    print("Generated C500 prefix, Q36/Q32 centered B/A <= 1807, generic cubic, downstream C500, V=1e-5. "
+          "Rows combine both heads; indices are zero-based within phase.", flush=True)
+    for delayed, radius in ((True, F(0)), (True, F(1, 4_000_000)), (False, F(0)),
+                            (True, F(410, 10**8)), (True, F(412, 10**8))):
+        label = f"{'delayed Q43' if delayed else 'eager Q42'}, Q=K={radius}"
+        try:
+            result = integrated_sweep(delayed_score=delayed, query_radius=radius, key_radius=radius)
+        except (WrapRefusal, prefix.wrap.WrapRefusal) as exc:
+            print(f"{label}: strict centered bound refused: {exc}", flush=True)
+            continue
+        print(label, flush=True)
+        for head in result.heads:
+            c = min((c for c in (*head.prefix_trace, *head.suffix_trace) if c.headroom is not None),
+                    key=lambda c: c.headroom)
+            print(f"  prefix {head.prefix}/head {head.head}: {len(head.prefix_trace)}+{len(head.suffix_trace)} checks, "
+                  f"{c.headroom} bits at SSA{c.ssa} {c.state} Q{c.towers}; "
+                  f"SSA54/68 cut ceil in 1e-12: {list(map(base._ceil_units, head.cuts[:2]))}", flush=True)
+        for i, row in enumerate(result.rows):
+            verdict = "within gate" if row.bound <= window.GATE else "exceeds gate"
+            print(f"  row {i} (prefix {row.prefix}/row {row.row}): "
+                  f"{base._ceil_units(row.bound)}e-12, {verdict}", flush=True)
+        worst = max(result.rows, key=lambda row: row.bound)
+        print(f"  worst: prefix {worst.prefix}/row {worst.row}, {base._ceil_units(worst.bound)}e-12", flush=True)
+    print("Conditional bounds:", "; ".join(prefix.OMITTED[:2]), flush=True)
+    print("No checks before packed-input entry; no linked/native execution, allocation fit, Decode or activation.",
+          flush=True)
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", action="store_true", help="compare eager Q42 and delayed Q43 through SSA68")
     parser.add_argument("--conditional-cut", action="store_true", help="check suffix under separate same-head cuts")
+    parser.add_argument("--integrated", action="store_true", help="generate and couple indexed row and no-wrap bounds")
     args = parser.parse_args()
+    if args.integrated:
+        _integrated_comparison()
+        if not (args.prefix or args.conditional_cut):
+            return
     if args.prefix:
         public = parameters.public_profile()
         for delayed in (False, True):
