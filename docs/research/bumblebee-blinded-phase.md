@@ -557,6 +557,39 @@ Before a trained run, the private return must compose with the ordered radix joi
 and exact floor25, and trained inputs must pass a reviewed range and
 rounding-margin admission.
 
+### One-lane packet codec ownership handoff
+
+The generated schedule regression pins the public binding in both role
+headers across fresh issuances. Gate counts alone would miss reordered wires
+or gates. The test is defined in Rust and awaits linked execution:
+
+```sh
+RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build_dir" \
+  cargo +1.85.1 test --locked -p pllm-garble --lib -j 1 \
+  shared_coefficient_carry -- --test-threads=1
+```
+
+The shared material envelope can check exact packet length, role, binding
+and issuance, and erase its bytes before refunding the allocation lease.
+It cannot reconstruct a Boolean program. The owner of
+`crates/pllm-garble/src/boolean.rs` must expose a narrow crate-private seam
+for the shared-circuit codec:
+
+- Export and restore the provider's ordered `SharedInputEncodings`.
+- Export and restore the client's `SharedOutputDecoder` commitments and
+  evaluator-only `BooleanCircuitProgram` payload. Use a public schedule
+  to supply wire indices and gate indices locally, with no caller-supplied
+  topology, free-XOR delta or input-label pairs in the client packet.
+
+The current public schedule digest is a check, not a schedule constructor.
+Replaying the existing builder at a recipient would create fresh garbler
+and evaluator material with an unrelated circuit ID. Keep packet ownership,
+authenticated recipient/issuance admission and expiry outside the Boolean
+representation; envelope checksums only detect corruption. The signed
+Python fixture's expiry and burn ledger apply to its in-process gate,
+and its local `monotonic_ns` deadline is not a portable wire timestamp.
+This handoff adds no codec or cross-process result.
+
 [cmake]: https://github.com/OpenMined/TenSEAL/blob/v0.3.17/cmake/seal.cmake
 [bazel]: https://github.com/OpenMined/TenSEAL/blob/v0.3.17/tenseal/deps.bzl
 [rns]: https://github.com/microsoft/SEAL/blob/v4.3.3/native/src/seal/util/rns.cpp

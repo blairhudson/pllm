@@ -121,6 +121,28 @@ fn exact_resources_for_one_coefficient() {
 }
 
 #[test]
+fn generated_public_schedule_binding_is_pinned() {
+    // Calculated from the ordered public wire addresses and gate indices for
+    // this fixture's Context. No labels, mask bits, or nonce enter the hash.
+    const BINDING: [u8; 32] = [
+        0xad, 0x31, 0x80, 0x96, 0x21, 0x2a, 0xd3, 0xcb, 0x59, 0x0c, 0x8e, 0xf5, 0xc3, 0xb3, 0x3e,
+        0x9c, 0x09, 0xa3, 0x67, 0x4c, 0xfa, 0xf7, 0xc8, 0xf2, 0xa4, 0x8c, 0xdc, 0x37, 0x3d, 0xde,
+        0xa1, 0xd5,
+    ];
+    let ([mut client, mut provider], _) = parties();
+    let ([mut fresh_client, _], _) = parties();
+    let client_open = client.start(&[0; 3]).unwrap();
+    let provider_open = provider.start(&[0; 3]).unwrap();
+    let fresh_open = fresh_client.start(&[0; 3]).unwrap();
+    for open in [&client_open, &provider_open, &fresh_open] {
+        assert_eq!(&open[8..40], &BINDING);
+    }
+    assert_eq!(client_open[40..72], provider_open[40..72]);
+    assert_ne!(client_open[40..72], fresh_open[40..72]);
+    assert_eq!([client_open[73], provider_open[73]], [1, 0]);
+}
+
+#[test]
 fn centered_thresholds_wrap_and_signed_extrema() {
     let t = u128::from(T);
     let h = t / 2;
