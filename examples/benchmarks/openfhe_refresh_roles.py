@@ -266,7 +266,7 @@ def _check_q54_plan_fd(fd, pin, resources, deadline):
     blake, sha = blake2b(digest_size=32), sha256()
     left = size
     while left:
-        resources.check()
+        resources.check(deadline=deadline)
         resources.remaining(deadline)
         chunk = os.read(fd, min(left, _Q54_IO_CHUNK))
         if not chunk:
@@ -281,34 +281,30 @@ def _check_q54_plan_fd(fd, pin, resources, deadline):
 
 
 def _q54_duplex(fixture, source, sink, close_source, close_sink, children, resources, deadline):
-    from pllm.runtime.benchmark_resources import _TRUSTED_POPEN_POLL
-
     poll = select.poll()
     for fd, event in ((source, select.POLLOUT), (sink, select.POLLIN)):
         os.set_blocking(fd, False)
         poll.register(fd, event)
-    pending = [(process, resources._pipe_owner(process)) for process in children]
+    pending = list(children)
     sent = received = 0
     result = bytearray(_Q54_RESULT_BYTES + 1)
     interval = resources.policy.interval_seconds
     with memoryview(fixture) as payload, memoryview(result) as output:
         while source is not None or sink is not None or pending:
-            resources.check()
-            for process, owner in pending[:]:
-                resources.remaining(deadline)
-                observed = _TRUSTED_POPEN_POLL(process)
-                if observed is None:
+            resources.check(deadline=deadline)
+            for process in pending[:]:
+                status = resources.acknowledge_child_exit(process, deadline=deadline)
+                if status is None:
                     continue
-                waited = resources._scopefull.run(owner.records["wait"])
-                if type(waited) is not int or waited != 0 or observed != waited:
-                    raise RuntimeError("generated Q54 role exit failed or changed")
+                if status != 0:
+                    raise RuntimeError("generated Q54 role exit failed")
                 if source is not None:
                     raise RuntimeError("generated Q54 role exited before fixture EOF")
-                pending.remove((process, owner))
+                pending.remove(process)
             if source is None and sink is None and not pending:
                 break
             wait = min(resources.remaining(deadline), interval)
-            for fd, events in poll.poll(math.ceil(wait * 1000)):
+            for fd, events in poll.poll(int(wait * 1000)):
                 resources.remaining(deadline)
                 if events & select.POLLNVAL:
                     raise OSError("invalid generated Q54 transport descriptor")
@@ -338,7 +334,7 @@ def _q54_duplex(fixture, source, sink, close_source, close_sink, children, resou
                         poll.unregister(fd)
                         close_sink()
                         sink = None
-        resources.check()
+        resources.check(deadline=deadline)
         resources.remaining(deadline)
         if not all(math.isfinite(value) for value, in iter_unpack("<d", output[:received])):
             raise ValueError("nonfinite generated Q54 result")
@@ -367,7 +363,7 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_path, plan_p
             lease.callback(close_owned, fd)
             return fd, lease.close
 
-        resources.check()
+        resources.check(deadline=deadline)
         resources.remaining(deadline)
         open_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         plan, close_plan = bind(os.open(plan_path, open_flags))
@@ -388,12 +384,12 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_path, plan_p
             plan_fd=plan, scratch_fd=scratch,
         )
         evaluator = resources.launch(subprocess.Popen, eval_argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, pass_fds=eval_fds)
+                                     stderr=subprocess.DEVNULL, pass_fds=eval_fds, exact_exit_deadline=deadline)
         for close in (close_plan, close_scratch, close_request_read, close_reply_write):
             close()
         resources.remaining(deadline)
         client = resources.launch(subprocess.Popen, client_argv, stdin=fixture_read, stdout=result_write,
-                                  stderr=subprocess.DEVNULL, pass_fds=client_fds)
+                                  stderr=subprocess.DEVNULL, pass_fds=client_fds, exact_exit_deadline=deadline)
         for close in (close_request_write, close_reply_read, close_fixture_read, close_result_write):
             close()
         return _q54_duplex(fixture, fixture_write, result_read, close_fixture_write, close_result_read,
@@ -423,9 +419,10 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_path, *, quote, 
         raise ValueError("generated Q54 role buffers exceed the quoted allowances")
 
     def measure(resources):
+        work_deadline = resources.child_work_deadline(deadline)
         staged = _measure_generated_q54_roles(
             probe, fixture, plan_path, scratch_path, _PROVIDER_PIN, quote["minimum_scratch_disk_bytes"],
-            resources, deadline,
+            resources, work_deadline,
         )
         return {"private_slots": staged}
 

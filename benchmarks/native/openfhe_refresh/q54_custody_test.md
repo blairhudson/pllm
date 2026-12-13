@@ -735,10 +735,23 @@ overlap that buffer; with the native 32,768-byte operand vector this accounts
 for 425,985 B of the existing 1 MiB slot workspace. The three fixture copies
 and four plan copies stay charged. Peak and scratch estimates stay unchanged.
 
-The supervisor acknowledges matching zero exits for both roles and handles
-retirement before the client exposes any slots. Mock validation covers this
-lifecycle; actual role dispatch, kernel/native residency and encrypted
-execution remain unqualified.
+Q54 reserves the scope's existing 30 seconds inside the supervisor's absolute
+deadline. Plan verification, launch, duplex I/O through EOF, and exit
+acknowledgement use the earlier work cutoff; retirement and monitor stop/join
+keep the original deadline. A window with no work time refuses before launch.
+These are cooperative deadlines; they do not preempt a blocking OS call.
+
+SIGCHLD must stay at `SIG_DFL`, and the resource scope must be the sole reaper.
+The direct-child mode reuses the scope's wait lock and non-reaping `waitid`
+probe, checks the adopted birth identity, and records a matching `waitpid`
+result on the existing launch wait record. The direct child's RSS member
+defers reaping to that launch owner. A cached `Popen.returncode`, lost status
+(`ECHILD`), or mismatched PID/status cannot acknowledge an exit. Cleanup
+retains its own deadline and can still reap an unacknowledged direct child
+when custody permits. Both roles must acknowledge exit zero and the
+supervisor must accept terminal handoff before any slots are exposed. Mock
+validation covers this lifecycle; actual role dispatch, kernel/native
+residency and encrypted execution remain unqualified.
 
 The existing no-key parser selector now tests handshake-to-key-header
 handoff on one stream. The existing no-key reply selector now also tests

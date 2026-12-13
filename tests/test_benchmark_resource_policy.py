@@ -1804,6 +1804,145 @@ def test_ckks_command_deadline_caps_retirement_and_vetoes_late_report(machine, m
     assert "pllm.ckks_failure_custody.v1" not in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("fault", [
+    "ok", "stall", "role_status_wait", "launch_cutoff", "short_window", "sigchld",
+    "cached_zero", "lost_status", "lost_reap", "missing_birth", "wrong_pid",
+    "bad_status", "wrong_reap", "changed_exit", "nonzero", "terminal_veto",
+])
+def test_q54_exact_exit_and_reserved_retirement(machine, monkeypatch, fault):
+    from examples.benchmarks import openfhe_refresh_roles as roles
+    from examples.benchmarks.openfhe_ckks_continuation import supervise_ckks_control
+
+    m = machine
+    m.now = 60 if fault == "short_window" else 59
+    scope = m.scope
+    entry = scope._scopefull
+    monkeypatch.setattr(resources, "ExecutionResourceScope", lambda policy: scope)
+    monkeypatch.setattr(resources.signal, "getsignal", lambda sig: (
+        signal.SIG_IGN if fault == "sigchld" else signal.SIG_DFL))
+    native, published = [], []
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("direct child must never use a second/Popen reaper")
+
+    monkeypatch.setattr(resources, "_TRUSTED_POPEN_WAIT", forbidden)
+    monkeypatch.setattr(resources, "_TRUSTED_POPEN_POLL", forbidden)
+
+    def signal_child(process, sig):
+        native.append(("signal", sig))
+        process.row().zombie = True
+
+    # Mock TERM/KILL leaves a waitable zombie; only native waitpid reaps it.
+    monkeypatch.setattr(scope.process_factory, "send_signal", signal_child)
+
+    def waitid(kind, pid, options):
+        assert kind == 1 and options == 14 and pid == 200
+        assert m.now < 60
+        native.append(("observe", pid))
+        if fault == "lost_status":
+            raise ChildProcessError("ECHILD")
+        if fault in {"stall", "role_status_wait"}:
+            return None
+        return NS(si_pid=pid + (fault == "wrong_pid"), si_code=1,
+                  si_status=None if fault == "bad_status" else 7 if fault == "nonzero" else 0)
+
+    def waitpid(pid, options):
+        assert options == 2 and pid == 200
+        native.append(("reap", m.now))
+        if fault == "lost_reap":
+            entry.launches.process.returncode = 0  # Even a cached zero is not evidence.
+            raise ChildProcessError("ECHILD")
+        if fault == "lost_status":
+            raise ChildProcessError("ECHILD")
+        if fault == "wrong_reap":
+            return 0, 0
+        m.processes[pid].exists = False
+        return pid, (7 if fault == "nonzero" else 8 if fault == "changed_exit" else 0)
+
+    for name, value in dict(waitid=waitid, waitpid=waitpid, WNOWAIT=8, WEXITED=4, WNOHANG=2,
+                            P_PID=1, CLD_EXITED=1, CLD_KILLED=2, CLD_DUMPED=3,
+                            waitstatus_to_exitcode=lambda status: status).items():
+        setattr(resources.os, name, value)
+
+    def launch_setup(child):
+        child.stdin = child.stdout = child.stderr = None
+        child._waitpid_lock = resources.threading.Lock()
+        child.poll = child.wait = forbidden
+
+    m.hooks["popen_registered"] = launch_setup
+
+    def measure(resources_scope):
+        cutoff = resources_scope.child_work_deadline(90)
+        assert cutoff == 60 and resources_scope.command_deadline == 90
+        if fault == "launch_cutoff":
+            m.hooks[100] = lambda: setattr(m, "now", cutoff)
+        child = resources_scope.launch(m.Popen, ["mock"], exact_exit_deadline=cutoff)
+        owner = entry.launches
+        assert entry.members.launch_owner is owner
+        if fault == "missing_birth":
+            owner.birth = None
+        if fault == "cached_zero":
+            child.returncode = 0
+
+        if fault in {"stall", "role_status_wait"}:
+            registered = {}
+            result_read = False
+
+            def readv(fd, bufs):
+                nonlocal result_read
+                if result_read:
+                    return 0
+                result_read = True
+                return roles._Q54_RESULT_BYTES  # Pre-zeroed finite payload.
+
+            def poll(timeout):
+                assert 0 <= timeout <= (cutoff - m.now) * 1000
+                if fault == "stall" or not registered:
+                    m.now = cutoff
+                    return []
+                return list(registered.items())
+
+            monkeypatch.setattr(roles, "os", NS(set_blocking=lambda fd, value: None,
+                                               write=lambda fd, view: len(view), readv=readv))
+            monkeypatch.setattr(roles.select, "poll", lambda: NS(
+                register=registered.__setitem__, unregister=registered.pop, poll=poll))
+            roles._q54_duplex(b"x", 3, 4, lambda: None, lambda: None, [child], resources_scope, cutoff)
+            pytest.fail("stalled work returned a result")
+        if resources_scope.acknowledge_child_exit(child, deadline=cutoff) != 0:
+            raise RuntimeError("role exit failed")
+        assert owner.records["wait"].action_ack
+        return {"private_slots": b"private"}
+
+    def run():
+        staged = supervise_ckks_control(measure, {"launch_available_bytes": 8 << 30,
+            "host_reserve_bytes": 1 << 30}, stage_report=lambda report: report["private_slots"], deadline=90)
+        published.append(staged)
+
+    if fault == "terminal_veto":
+        m.hooks["join"] = lambda: setattr(m, "now", 90)
+    if fault == "ok":
+        run()
+        assert published == [b"private"]
+    else:
+        with pytest.raises((RuntimeError, ChildProcessError)):
+            run()
+        assert published == []
+
+    if fault in {"short_window", "sigchld", "launch_cutoff"}:
+        assert entry.launches is None
+    if fault in {"stall", "role_status_wait"}:
+        assert native[-3:] == [("signal", signal.SIGTERM), ("signal", signal.SIGKILL), ("reap", 60)]
+        assert ("monitor-join", 30) in m.events
+        assert scope.monitor_exited and entry.launches.records["wait"].action_ack
+    if fault in {"lost_status", "lost_reap", "wrong_reap", "changed_exit"}:
+        assert native.count(("reap", 59)) == 1
+        assert not entry.launches.records["wait"].action_ack
+        assert entry.state == "QUARANTINED"
+    if fault in {"cached_zero", "missing_birth"}:
+        assert not any(action in {"observe", "reap"} for action, _ in native)
+    assert not any(event[0] == "wait" for event in m.events if isinstance(event, tuple))
+
+
 @pytest.mark.parametrize("fault, state", [
     ("nonzero", "RELEASED"), ("lost_anchor", "QUARANTINED"), ("lost_reap", "QUARANTINED"),
     ("group_permission", "QUARANTINED"), ("missing_birth", "QUARANTINED"),

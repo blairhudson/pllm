@@ -589,7 +589,7 @@ class _LaunchEpisode:
     """One admitted process acquisition, with non-replayed required cleanup."""
 
     def __init__(self, scope, factory, initializer, args, kwargs, result_limit, stderr_limit,
-                 isolated_group):
+                 isolated_group, exact_exit_deadline=None):
         self.scope = scope
         self.entry = scope._scopefull
         self.previous = self.entry.launches
@@ -597,6 +597,7 @@ class _LaunchEpisode:
         self.result_limit = result_limit
         self.stderr_limit = stderr_limit
         self.isolated_group = isolated_group
+        self.exact_exit_deadline = exact_exit_deadline
         self.group_pid = None
         self.result_started = False
         self.initialized = False
@@ -673,7 +674,10 @@ class _LaunchEpisode:
         scope.roots[id(process)] = (process, None)
         self.birth = scope._identity(process.pid)
         scope.roots[id(process)] = (process, self.birth)
-        scope._remember(self.birth)
+        if self.exact_exit_deadline is None:
+            scope._remember(self.birth)
+        else:
+            scope._remember(self.birth, direct_owner=self)
         return process
 
     def _discover(self, record):
@@ -689,6 +693,8 @@ class _LaunchEpisode:
             raise ResourcePolicyViolation("process acquisition uncertain")
         if self.isolated_group:
             return self._wait_group(deadline)
+        if self.exact_exit_deadline is not None:
+            return self._wait_child(self._exact_child_pid(), deadline)
         return _TRUSTED_POPEN_WAIT(self.process,
             timeout=self.scope.remaining(self.scope.operation_deadline(30.0)))
 
@@ -700,24 +706,31 @@ class _LaunchEpisode:
             raise ResourcePolicyViolation("isolated group leader acquisition uncertain")
         return self.group_pid
 
+    def _exact_child_pid(self):
+        self.scope._require_exact_child_exit()
+        if not self.initialized or self.birth is None or self.process.pid != self.birth[0]:
+            raise ResourcePolicyViolation("exact child birth identity unavailable")
+        self.scope._fresh(self.birth)
+        return self.birth[0]
+
     @contextmanager
-    def _group_wait_lock(self, deadline):
+    def _child_wait_lock(self, deadline):
         # The caller never polls or waits this handle directly. Serialize with
         # Popen's own wait/poll as well; no other child reaper is allowed.
         lock = self.process._waitpid_lock
         if not lock.acquire(timeout=self.scope.remaining(deadline)):
-            raise ResourcePolicyViolation("isolated group leader wait lock uncertain")
+            raise ResourcePolicyViolation("owned child wait lock uncertain")
         try:
             if self.process.returncode is not None:
-                raise ResourcePolicyViolation("isolated group leader already reaped")
+                raise ResourcePolicyViolation("owned child already reaped")
             yield
         finally:
             lock.release()
 
-    def _group_status(self, pid):
+    def _child_status(self, pid):
         status = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
         if status is not None and status.si_pid != pid:
-            raise ResourcePolicyViolation("isolated group leader wait identity uncertain")
+            raise ResourcePolicyViolation("owned child wait identity uncertain")
         return status
 
     def _kill_group(self):
@@ -727,10 +740,10 @@ class _LaunchEpisode:
             return
         pid = self._group_leader()
         deadline = self.scope.operation_deadline(_POLICY_CLEANUP_SECONDS)
-        with self._group_wait_lock(deadline):
+        with self._child_wait_lock(deadline):
             while True:
                 self.scope.remaining(deadline)
-                self._group_status(pid)  # ECHILD refuses; WNOWAIT keeps the PID anchored.
+                self._child_status(pid)  # ECHILD refuses; WNOWAIT keeps the PID anchored.
                 self.scope.remaining(deadline)
                 try:
                     os.killpg(pid, signal.SIGKILL)
@@ -744,20 +757,30 @@ class _LaunchEpisode:
                     time.sleep(min(self.scope.policy.interval_seconds, self.scope.remaining(deadline)))
 
     def _wait_group(self, deadline=None):
-        pid = self._group_leader()
+        return self._wait_child(self._group_leader(), deadline)
+
+    def _wait_child(self, pid, deadline):
         bound = self.scope.operation_deadline(_POLICY_CLEANUP_SECONDS)
         if deadline is not None:
             bound = min(bound, deadline)
-        with self._group_wait_lock(bound):
+        with self._child_wait_lock(bound):
             while True:
-                self.scope.remaining(bound)
-                waited, status = os.waitpid(pid, os.WNOHANG)
-                if waited == pid:
-                    self.process.returncode = os.waitstatus_to_exitcode(status)
-                    return self.process.returncode
-                if waited != 0:
-                    raise ResourcePolicyViolation("isolated group leader reap uncertain")
+                status = self._reap_child(pid, bound)
+                if status is not None:
+                    return status
                 time.sleep(min(self.scope.policy.interval_seconds, self.scope.remaining(bound)))
+
+    def _reap_child(self, pid, deadline, *, expected=None):
+        self.scope.remaining(deadline)
+        waited, status = os.waitpid(pid, os.WNOHANG)
+        if waited == pid:
+            self.process.returncode = os.waitstatus_to_exitcode(status)
+            if expected is not None and self.process.returncode != expected:
+                raise ResourcePolicyViolation("owned child exit changed at reap")
+            return self.process.returncode
+        if waited != 0 or expected is not None:
+            raise ResourcePolicyViolation("owned child reap status unavailable")
+        return None
 
     def _group_absent(self, deadline=None):
         if not self.records["wait"].action_ack:
@@ -780,6 +803,8 @@ class _LaunchEpisode:
             time.sleep(min(self.scope.policy.interval_seconds, self.scope.remaining(bound)))
 
     def _drain(self):
+        if self.exact_exit_deadline is not None:
+            return  # Caller owns stdio; communicate could independently reap.
         if self.result_limit is not None:
             # No pending input. Close owned result pipes without reading,
             # including after partial capture or launch.
@@ -826,10 +851,10 @@ class _LaunchEpisode:
 
 
 class _MemberEpisode:
-    def __init__(self, scope, identity):
+    def __init__(self, scope, identity, *, direct_owner=None):
         self.scope, self.identity = scope, identity
         self.entry = scope._scopefull
-        self.group_owner = scope.active_group
+        self.launch_owner = scope.active_group if direct_owner is None else direct_owner
         self.previous = self.entry.members
         self.process = None
         self.absent = False
@@ -867,14 +892,14 @@ class _MemberEpisode:
         return process.wait(timeout=self.scope.remaining(self.scope.operation_deadline(30.0)))
 
     def cleanup(self):
-        if self.group_owner is not None:
-            return  # Group owner alone can signal or reap the leader.
+        if self.launch_owner is not None:
+            return  # The launch owner alone can signal or reap this member.
         for name in ("term", "kill", "wait"):
             self.entry.attempt(self.records[name])
 
     def physical_complete(self):
-        if self.group_owner is not None:
-            return self.group_owner.physical_complete()
+        if self.launch_owner is not None:
+            return self.launch_owner.physical_complete()
         return self.absent or self.records["wait"].action_ack
 
 
@@ -1188,24 +1213,28 @@ class ExecutionResourceScope:
             record.bookkeeping_error = exc
             record.raw_only = self.custody_incomplete = self._scopefull.incomplete = True
 
-    def _health(self):
+    def _health(self, deadline=None):
         record = self._new_record("monitor_health")
         record.bind(self._monitor_health)
+        if deadline is not None:
+            record.kwargs["deadline"] = deadline
         try:
             self._scopefull.run(record)
         except BaseException as exc:
             self._fail_safely(exc, record)
             raise
 
-    def _monitor_health(self):
+    def _monitor_health(self, deadline=None):
         if self.local_error is not None:
             raise self.local_error
-        with self._state():
+        with self._state(deadline):
             started, exited, expected = self.monitor_started, self.monitor_exited, self.stop_intent
         if started and not expected and (exited or self.thread is None or not self.thread.is_alive()):
             raise ResourcePolicyViolation("resource monitor exited unexpectedly")
 
-    def check(self):
+    def check(self, *, deadline=None):
+        if deadline is not None:
+            deadline = min(deadline, self.operation_deadline())
         if self.custody_incomplete or self._scopefull.incomplete:
             raise self.terminal_failure
         if self.local_error is not None:
@@ -1218,8 +1247,8 @@ class ExecutionResourceScope:
                         or record.capture_error is not None):
                     raise ResourcePolicyViolation("owned pipe close unresolved") from None
             owner = owner.previous
-        self._health()
-        with self._state():
+        self._health(deadline)
+        with self._state(deadline):
             failed = self.first_failure is not None or bool(self.cleanup_errors)
             failure = None if self.first_failure is None else dict(self.first_failure)
             errors = list(self.cleanup_errors)
@@ -1239,25 +1268,26 @@ class ExecutionResourceScope:
             raise ResourcePolicyViolation("owned process PID reused")
         return process
 
-    def _budget(self, started):
+    def _budget(self, started, deadline=None):
         now = self.clock()
         if now - started > _POLICY_OBSERVATION_SECONDS:
             raise ResourcePolicyViolation("resource observation/traversal stale")
-        self.remaining(started + _POLICY_OBSERVATION_SECONDS)
+        limit = started + _POLICY_OBSERVATION_SECONDS
+        self.remaining(limit if deadline is None else min(limit, deadline))
 
-    def _remember(self, identity):
+    def _remember(self, identity, *, direct_owner=None):
         if identity == self.controller or any(pid == identity[0] and born != identity[1]
                 for pid, born in self.members):
             raise ResourcePolicyViolation("owned process identity uncertain/reused")
         if identity not in self.members:
             if len(self.members) + 1 >= _POLICY_MAX_IDENTITIES:
                 raise ResourcePolicyViolation("owned process registry overflow")
-            owner = _MemberEpisode(self, identity)
+            owner = _MemberEpisode(self, identity, direct_owner=direct_owner)
             self._scopefull.run(owner.records["acquire"])
             if owner.process is not None:
                 self.members[identity] = owner.process
 
-    def _process_sample(self, started, *, enforce=True, failure_record=None):
+    def _process_sample(self, started, *, enforce=True, failure_record=None, deadline=None):
         # Breadth-first single-generation calls let us bound traversal between
         # OS reads. A blocking OS query itself is not an OS-hard deadline.
         self.discovery_in_progress = True
@@ -1271,7 +1301,7 @@ class ExecutionResourceScope:
             raise ResourcePolicyViolation("invalid controller RSS")
         total += rss
         while queue:
-            self._budget(started)
+            self._budget(started, deadline)
             identity = queue.pop(0)
             if identity in visited:
                 continue
@@ -1280,11 +1310,11 @@ class ExecutionResourceScope:
                 process = self._fresh(identity)
                 children = process.children(recursive=False)
                 self._fresh(identity)
-                self._budget(started)
+                self._budget(started, deadline)
                 if len(children) > _POLICY_MAX_IDENTITIES:
                     raise ResourcePolicyViolation("owned traversal overflow")
                 for child in children:
-                    self._budget(started)
+                    self._budget(started, deadline)
                     try:
                         child_id = self._identity(child.pid)
                         # Re-read parent linkage around registration. Never
@@ -1318,14 +1348,14 @@ class ExecutionResourceScope:
                 raise error
         return total
 
-    def _publish_observation(self, *, valid, request):
+    def _publish_observation(self, *, valid, request, deadline=None):
         # Build copies outside the short state lock, while ownership is held.
         summary = {"last_observation": None if self.latest is None else dict(self.latest),
             "sampled_peak_aggregate_rss_bytes": self.peak_rss,
             "minimum_available_bytes": self.readings.minimum_available,
             "maximum_swap_used_growth_bytes": self.readings.maximum_used_growth,
             "maximum_swapout_growth_bytes": self.readings.maximum_swapout_growth}
-        with self._state():
+        with self._state(deadline):
             # Public diagnostics are explicitly pre-final-observation extrema,
             # never relabeled as shutdown extrema. Final samples still enforce
             # limits and acknowledge freshness, but cannot rewrite this window.
@@ -1337,17 +1367,22 @@ class ExecutionResourceScope:
         if valid and request:
             self.ack_event.set()
 
-    def observe(self, *, launch=False, _record=None, _publication=None, _check=None):
+    def observe(self, *, launch=False, _record=None, _publication=None, _check=None, _deadline=None):
         self._claim_entry()
         record = self._new_record("observation") if _record is None else _record
         publication = self._new_record("observation_publication") if _publication is None else _publication
         check = self._new_record("observation_check") if _check is None else _check
         publication.bind(self._publish_observation, valid=False, request=0)
         check.bind(self.check)
+        if _deadline is not None:
+            publication.kwargs["deadline"] = _deadline
+            check.kwargs["deadline"] = _deadline
         record.started = True
         floor_refusal = floor_format_prepared = False
         try:
             deadline = self.operation_deadline()
+            if _deadline is not None:
+                deadline = min(deadline, _deadline)
             with self._owned(deadline):
                 with self._state(deadline):
                     request = self.final_request
@@ -1393,8 +1428,8 @@ class ExecutionResourceScope:
                                     formatting.bookkeeping_error = fault
                                     self._scopefull.incomplete = True
                         raise
-                    self._budget(started)
-                    self._process_sample(started, failure_record=record)
+                    self._budget(started, _deadline)
+                    self._process_sample(started, failure_record=record, deadline=_deadline)
                     self.last_observed = self.clock()
                     self.remaining(deadline)
                     valid = True
@@ -1519,16 +1554,43 @@ class ExecutionResourceScope:
                 raise
             raise ResourcePolicyViolation("resource monitor startup failed") from exc
 
+    @staticmethod
+    def _require_exact_child_exit():
+        if (not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT")
+                or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL):
+            raise ResourcePolicyViolation("exact child exit requires waitid, default SIGCHLD and a sole reaper")
+
+    def child_work_deadline(self, command_deadline):
+        """Reserve one existing cleanup budget inside the supervisor deadline."""
+        self._require_exact_child_exit()
+        cutoff = command_deadline - _POLICY_CLEANUP_SECONDS
+        if self.command_deadline is not None:
+            cutoff = min(cutoff, self.command_deadline - _POLICY_CLEANUP_SECONDS)
+        self.remaining(cutoff)
+        return cutoff
+
     def launch(self, factory, *args, result_limit=None, stderr_limit=None,
-               isolated_group=False, **kwargs):
+               isolated_group=False, exact_exit_deadline=None, **kwargs):
         """Launch an owned process; stderr_limit opts into a second bounded pipe.
 
         isolated_group is for trusted non-detaching POSIX tools with no pipes.
         The scope must be the only child reaper; use communicate/retire, never
         operate directly on the returned handle. Groups run alone in the scope.
+        exact_exit_deadline is for direct children with caller-owned/no pipes;
+        use acknowledge_child_exit/retire, without another child reaper.
         """
         self._claim_entry()
-        self.check()
+        if exact_exit_deadline is not None:
+            self.check(deadline=exact_exit_deadline)
+            if (factory is not _TRUSTED_POPEN or len(args) != 1 or kwargs.get("shell")
+                    or kwargs.get("preexec_fn") is not None or kwargs.get("process_group", -1) != -1
+                    or isolated_group or result_limit is not None
+                    or any(kwargs.get(name) == subprocess.PIPE for name in ("stdin", "stdout", "stderr"))):
+                raise ValueError("exact child exit requires direct Popen with caller-owned or absent pipes")
+            self._require_exact_child_exit()
+            self.remaining(exact_exit_deadline)
+        else:
+            self.check()
         if stderr_limit is not None and (result_limit is None or type(stderr_limit) is not int
                                         or not 1 <= stderr_limit <= _MAX_OWNED_RESULT_BYTES):
             raise ValueError("bounded stderr requires a bounded stdout result and valid byte limit")
@@ -1542,12 +1604,21 @@ class ExecutionResourceScope:
             kwargs.update(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL if stderr_limit is None else subprocess.PIPE,
                           bufsize=0)
-        with self._state():
+        state_deadline = None
+        if exact_exit_deadline is not None:
+            state_deadline = min(exact_exit_deadline, self.operation_deadline())
+        with self._state(state_deadline):
             active = self.state == "ACTIVE"
         if not active:
             raise ResourcePolicyViolation("launch after terminal entry")
-        self.observe(launch=True)
+        if exact_exit_deadline is None:
+            self.observe(launch=True)
+        else:
+            self.observe(launch=True, _deadline=exact_exit_deadline)
         deadline = self.operation_deadline()
+        if exact_exit_deadline is not None:
+            deadline = min(deadline, exact_exit_deadline)
+            self.remaining(deadline)
         kwargs["start_new_session"] = True
         if factory is _TRUSTED_POPEN and factory.__init__ is _TRUSTED_POPEN_INIT:
             initializer = _TRUSTED_POPEN_INIT
@@ -1563,7 +1634,7 @@ class ExecutionResourceScope:
                 or not hasattr(os, "waitid") or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL):
             raise ValueError("isolated group requires direct POSIX Popen with inherited or DEVNULL stdio")
         owner = _LaunchEpisode(self, factory, initializer, args, kwargs, result_limit, stderr_limit,
-                               isolated_group)
+                               isolated_group, exact_exit_deadline)
         try:
             with self._owned(deadline):
                 if self.active_group is not None or (isolated_group and (self.roots or self.members)):
@@ -1572,6 +1643,9 @@ class ExecutionResourceScope:
                     raise ResourcePolicyViolation("owned registry capacity before launch")
                 if isolated_group:
                     self.active_group = owner
+                if exact_exit_deadline is not None:
+                    self._require_exact_child_exit()
+                    self.remaining(deadline)
                 process = self._scopefull.run(owner.records["create"])
                 self._scopefull.run(owner.records["pipes"])
                 self._scopefull.run(owner.records["adapters"])
@@ -1579,7 +1653,11 @@ class ExecutionResourceScope:
                 # NOT a zero-allocation guarantee. Withhold stdin until return.
                 self._scopefull.run(owner.records["adopt"])
                 self.remaining(deadline)
-            self.observe()
+            if exact_exit_deadline is not None:
+                self.observe(_deadline=exact_exit_deadline)
+                self.remaining(exact_exit_deadline)
+            else:
+                self.observe()
             return process
         except BaseException as exc:
             self._scopefull.root(exc, "process_launch")
@@ -1601,6 +1679,8 @@ class ExecutionResourceScope:
 
     def communicate(self, process, body=None, *, timeout):
         owner = self._pipe_owner(process)
+        if owner.exact_exit_deadline is not None:
+            raise ResourcePolicyViolation("exact child exit forbids Popen communicate")
         if owner.isolated_group:
             if body is not None:
                 raise ValueError("isolated group does not accept piped input")
@@ -1650,8 +1730,8 @@ class ExecutionResourceScope:
         pid = owner._group_leader()
         while True:
             self.check()
-            with owner._group_wait_lock(deadline):
-                status = owner._group_status(pid)
+            with owner._child_wait_lock(deadline):
+                status = owner._child_status(pid)
             self.remaining(deadline)
             if status is not None:
                 break
@@ -1670,6 +1750,37 @@ class ExecutionResourceScope:
         self.observe()
         self.remaining(deadline)
         return None, None
+
+    def acknowledge_child_exit(self, process, *, deadline):
+        """Probe one owned child in a checked work loop; record a matched reap."""
+        owner = self._pipe_owner(process)
+        wait = owner.records["wait"]
+        if owner.exact_exit_deadline is None or wait.started or not owner.records["adopt"].action_ack:
+            raise ResourcePolicyViolation("exact exit requires a fresh adopted child")
+        deadline = min(deadline, owner.exact_exit_deadline)
+        self.remaining(deadline)
+        with owner._child_wait_lock(deadline):
+            pid = owner._exact_child_pid()
+            self.remaining(deadline)
+            status = owner._child_status(pid)
+            if status is None:
+                self.remaining(deadline)
+                return None
+            code, value = status.si_code, status.si_status
+            if type(value) is not int or value < 0:
+                raise ResourcePolicyViolation("owned child exit status unavailable")
+            if code == os.CLD_EXITED and value <= 255:
+                expected = value
+            elif code in (os.CLD_KILLED, os.CLD_DUMPED) and 0 < value < signal.NSIG:
+                expected = -value
+            else:
+                raise ResourcePolicyViolation("owned child exit status unavailable")
+            self._require_exact_child_exit()
+            self.remaining(deadline)
+            wait.bind(owner._reap_child, pid, deadline, expected=expected)
+            result = self._scopefull.run(wait)
+        self.remaining(deadline)
+        return result
 
     def collect_bounded_result(self, process, *, timeout, allowed_exit_codes=(0,)):
         """Collect once, retire owned processes, and return private staged bytes.

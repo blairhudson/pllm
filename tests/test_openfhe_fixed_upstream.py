@@ -458,7 +458,7 @@ def test_q54_rust_argument_validation_is_strict_and_unwired():
     ("nonfinite", "nonfinite"),
     ("peer_exit", "role exit"),
     ("early_zero", "before fixture EOF"),
-    ("wait_mismatch", "role exit"),
+    ("wait_mismatch", "exit changed"),
     ("terminal", "terminal veto"),
     ("unpriced", "quoted allowances"),
 ])
@@ -565,14 +565,20 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
         poll=lambda: SimpleNamespace(register=registered.__setitem__, unregister=registered.pop, poll=poll_events),
     ))
 
-    def poll_process(process):
+    def acknowledge(process, *, deadline):
+        remaining(deadline)
         if process.role == "evaluator" and fault in {"peer_exit", "early_zero"}:
+            waits.append(process.role)
             return 7 if fault == "peer_exit" else 0
-        return 0 if 10 not in live and 11 not in live else None
+        if 10 in live or 11 in live:
+            return None
+        if fault == "wait_mismatch":
+            raise RuntimeError("exit changed")
+        waits.append(process.role)
+        return 0
 
-    monkeypatch.setattr(benchmark_resources, "_TRUSTED_POPEN_POLL", poll_process)
-
-    def launch(factory, argv, *, stdin, stdout, stderr, pass_fds):
+    def launch(factory, argv, *, stdin, stdout, stderr, pass_fds, exact_exit_deadline):
+        remaining(exact_exit_deadline)
         assert factory is roles.subprocess.Popen
         assert stderr == roles.subprocess.DEVNULL
         evaluator = not children
@@ -594,12 +600,13 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
         return process
 
     def remaining(deadline):
-        assert deadline == 90
-        if ticks >= 15:
+        assert deadline in (60, 90)
+        if deadline == 60 and ticks >= 15:
             raise TimeoutError("deadline")
         return 0.1
 
-    def check():
+    def check(*, deadline):
+        assert deadline == 60
         if fault == "cancel" and ticks:
             raise RuntimeError("cancelled")
 
@@ -608,8 +615,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
             assert waits == ["evaluator", "client"] and not live
             events.append("retire")
             return
-        waits.append(record)
-        return 7 if fault in {"peer_exit", "wait_mismatch"} else 0
+        raise AssertionError(record)
 
     def fail(exc):
         assert not live
@@ -626,7 +632,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal):
 
     scope = SimpleNamespace(
         _scopefull=entry, policy=SimpleNamespace(interval_seconds=0.1), launch=launch, remaining=remaining,
-        check=check, _pipe_owner=lambda process: SimpleNamespace(records={"wait": process.role}),
+        check=check, acknowledge_child_exit=acknowledge, child_work_deadline=lambda deadline: deadline - 30,
         start=lambda: events.append("start"), begin_terminal=lambda: events.append("begin_terminal"),
         freeze_diagnostics=lambda: {}, _action=lambda record, action: action(),
         publication_eligible=lambda: events.append("eligible"), finish=lambda: events.append("finish"),
