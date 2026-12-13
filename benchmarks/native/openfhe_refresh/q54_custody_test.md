@@ -1059,3 +1059,21 @@ Down encoding error, downstream giant-rotation/key-switch error, final
 rescale error and skip error are not attenuated by this change. Neither
 the `L` prediction nor the encrypted padding gate has been tested for this
 selector. Horner is deferred.
+
+#### Balanced MLP native qualification stopped in parser setup
+
+Frozen `3a91c735864d2249ae0ffa752ae67836b3f489cb` built with serial
+Release CMake, the pinned static OpenFHE v1.6.1 install, and locked offline
+Cargo 1.85.1 Release `-j 1`. The exact Cargo-reported
+`pllm_openfhe_refresh_probe-96fb83a4801b0535` test executable ran
+`generated_q54_role_tests::only_exact_role_shapes_are_accepted`: 1 passed,
+0 failed. The linked arm64 `q54-parser` fixture also built successfully
+(SHA-256 `e1fb0c0ed78b4772e58f9113b79ce3009bcd6e5de82035d2aae6272c7725e47b`).
+
+Parser input preparation wrote both generated files with matching pinned
+digests, then exited 1: the command piping the documented Python snippet
+included its closing `PY` delimiter, which Python treated as an undefined
+name. The command stopped before making the inputs read-only or launching
+either parser selector. Scratch was empty and the native process scan was
+clear. The encrypted command did not run; numeric and resource verdicts
+are unavailable. The stopped attempt was not retried.
