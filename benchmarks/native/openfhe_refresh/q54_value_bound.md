@@ -1150,3 +1150,46 @@ sampling. Link scratch started with 17,813,893,120 B free. Pressure
 remained normal; measured swap-use and Mach swapout growth were zero.
 Encrypted rotation, live key-switch error and physical overlap in the
 generated evaluator remain unverified.
+
+### Generated selector-1 head ownership positive control
+
+Clean detached `ba85b759b1bc2c55d2cfe8047dbeb8e843a976bf` passed the
+standard serial Release CMake 3.31.10 build with the pinned static,
+native64 OpenFHE 1.6.1 install at upstream
+`b59e1f291965f14fbee5172cd83a20f5b856204f` and the serial locked offline
+Rust/Cargo 1.85.1 Release build. Each build stage used a 600 s timeout.
+Probe SHA-256:
+`e2e56906e0633a527173475e2f81ea7dfb97fbcca945b271cd52bd0276391374`.
+The exact mode-`0400` provider plan and client fixture SHA-256 pins were
+`836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd`
+and `98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745`.
+
+One local `--generated-q54-probe` request used those inputs, private
+scratch, the existing resource supervisor, and `--timeout 2700`.
+The launcher exited zero with empty stderr. Both roles exited zero,
+the committed reply and strict EOF were accepted, and process groups
+and monitor retired cleanly. Scratch was empty and detached source,
+executable, and input pins matched after the run. The client accepted
+all six committed terminal outputs and the independent audit checked
+all 24,576 slots. Since publication requires the head-pair checks before
+each phase's K/V retirement, this establishes the native ownership
+happy path for both heads at all three phases, through the 15-stage finish.
+
+**Numeric verdict: miss (`numeric_pass: false`).** All six active RMS
+rows exceeded `1e-7`; RMS padding missed at prefix 4 only. All MLP
+and MLP padding checks passed.
+
+| Prefix | Worst active RMS relative L2 | RMS padding max | MLP padding max | All-slot MLP max error |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 1.38608e-7 | 1.70382e-7 | 9.15984e-8 | 3.27450e-7 |
+| 5 | 1.33475e-7 | 9.77530e-8 | 7.91028e-8 | 2.86602e-7 |
+| 6 | 1.29570e-7 | 8.31821e-8 | 8.00002e-8 | 2.39499e-7 |
+
+Preparation took 0.409 s; work and assessment took 1,471.261 s.
+Peak sampled aggregate RSS was 5,513,969,664 B against the 8 GiB cap;
+minimum sampled availability was 10,432,659,456 B. Pressure ended
+normal, both swap growth counters were zero, and the supervisor
+reported no resource failures or cleanup errors. Ordinary aggregate
+output: `target/q54-headpair.XHo5iWtm/selector1-report.json`.
+No second draw ran. This control does not qualify numeric accuracy,
+linked refusal behavior, delayed arithmetic, or trained execution.
