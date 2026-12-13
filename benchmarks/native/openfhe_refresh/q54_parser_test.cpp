@@ -6,6 +6,7 @@
 
 #define PLLM_OPENFHE_Q54_PARSER_TEST
 #include "provider_probe.cpp"
+#include "odd_root_bound.h"
 #include "scheme/ckksrns/ckksrns-leveledshe.h"
 
 #include <cstdint>
@@ -1499,6 +1500,161 @@ void check_q54_ssa3_public_drop(const char* plan_path, const CryptoContext<DCRTP
     check_no_keys(context);
 }
 
+void check_q54_odd_root_bound(const CryptoContext<DCRTPoly>& context) {
+    namespace bound = pllm::openfhe::odd_root_bound;
+    namespace arithmetic = bound::detail;
+    using bound::Layout;
+    using bound::Limb;
+    using bound::Verdict;
+    static_assert(NATIVEINT == 64 && composed_ring == bound::max_degree);
+    static bound::Arena arena;
+    constexpr Limb toy{8, 97, 8, Layout::BitReversedOddEvaluation};
+    // Evaluation of +X at exponents 1,9,5,13,3,11,7,15, independently pinned.
+    constexpr std::array<uint64_t, 8> x{8, 89, 79, 18, 27, 70, 12, 85};
+    constexpr std::array<bound::Bounds, 4> toy_bounds{{
+        {725450970865ULL, 725450970940ULL}, {26841685923400ULL, 26841685923475ULL},
+        {725450970867ULL, 725450970942ULL}, {26841685923402ULL, 26841685923477ULL},
+    }};
+    for (const bool negative : {false, true}) {
+        auto words = x;
+        if (negative) {
+            for (auto& word : words)
+                word = toy.modulus - word;
+        }
+        std::array<int64_t, 8> real, imag{};
+        std::copy(words.begin(), words.end(), real.begin());
+        arithmetic::inverse_odd_ntt(real.data(), toy);
+        const std::array<int64_t, 8> monomial{0, negative ? 96 : 1, 0, 0, 0, 0, 0, 0};
+        require(real == monomial, "wrong odd-root inverse word order");
+        for (const uint64_t h : {1, 37}) {
+            for (std::size_t i = 0; i < toy.degree; ++i)
+                real[i] = arithmetic::center_scale(monomial[i], toy.modulus, h);
+            imag.fill(0);
+            const auto error = arithmetic::positive_odd_transform(real.data(), imag.data(), toy.degree);
+            for (std::size_t j = 0; j < toy.degree; ++j) {
+                require((real[j] > 0) == ((j < 2 || j >= 6) != negative) &&
+                            (imag[j] > 0) == ((j < 4) != negative),
+                        "wrong odd-root transform sign or order");
+            }
+            const auto result = arena.check_centered(toy, toy, h, [&](std::size_t i) { return words[i]; });
+            const auto expected = toy_bounds[2 * negative + (h == 37)];
+            require(error == 37 && result.lower * toy.modulus <= h * bound::scale &&
+                        h * bound::scale <= result.upper * toy.modulus &&
+                        result.lower == expected.lower && result.upper == expected.upper &&
+                        result.verdict() == Verdict::Fit && arena.cleared(),
+                    "wrong Q54 toy enclosure or arena cleanup");
+        }
+    }
+    // A permutation can still be canonical. Detect it by the known answer,
+    // while validating the declared order as metadata at the checker boundary.
+    std::array<int64_t, 8> permuted;
+    std::copy(x.begin(), x.end(), permuted.begin());
+    std::swap(permuted[1], permuted[2]);
+    arithmetic::inverse_odd_ntt(permuted.data(), toy);
+    require(permuted != std::array<int64_t, 8>{0, 1, 0, 0, 0, 0, 0, 0},
+            "odd-root word permutation matched the known answer");
+
+    const auto read = [&](std::size_t i) { return x[i]; };
+    for (const auto wrong : {Limb{4, 97, 8, toy.layout}, Limb{8, 113, 8, toy.layout},
+                             Limb{8, 97, 27, toy.layout}, Limb{8, 97, 8, Layout::Other}}) {
+        expect_refusal(context, "wrong odd-root limb shape, modulus, root or layout", [&] {
+            arena.check_centered(wrong, toy, 1, read);
+        });
+    }
+    expect_refusal(context, "wrong odd-root limb shape, modulus, root or layout", [&] {
+        const Limb nonprimitive{8, 97, 1, toy.layout};
+        arena.check_centered(nonprimitive, nonprimitive, 1, read);
+    });
+    expect_refusal(context, "odd-root multiplier must be positive", [&] {
+        arena.check_centered(toy, toy, 0, read);
+    });
+    expect_refusal(context, "noncanonical odd-root residue", [&] {
+        arena.check_centered(toy, toy, 1, [&](std::size_t i) { return i == 7 ? toy.modulus : x[i]; });
+    });
+    require(arena.cleared(), "noncanonical odd-root residue left arena data");
+    expect_refusal(context, "odd-root arena already in use", [&] {
+        arena.check_centered(toy, toy, 1, [&](std::size_t i) {
+            if (i == 7)
+                arena.check_centered(toy, toy, 1, read);
+            return x[i];
+        });
+    });
+    require(arena.cleared(), "reentrant odd-root refusal left arena data");
+
+    using arithmetic::UWide;
+    constexpr auto cap = bound::cutoff;
+    constexpr int64_t error = 656573;
+    const auto at = [&](int64_t coordinate, uint64_t radius) {
+        return arithmetic::enclose(arithmetic::square_norm(coordinate, 0), radius).verdict();
+    };
+    require(at(cap, 0) == Verdict::Fit && at(cap + 1, 0) == Verdict::DefiniteRejection &&
+                at(cap - error, error) == Verdict::Fit && at(cap - error + 1, error) == Verdict::AmbiguousRefusal &&
+                at(-cap, error) == Verdict::AmbiguousRefusal && at(cap + error, error) == Verdict::AmbiguousRefusal &&
+                at(cap + error + 1, error) == Verdict::DefiniteRejection &&
+                arithmetic::enclose(UWide{cap} * cap + 1, 0).upper == cap + 1,
+            "wrong Q54 odd-root cutoff interval");
+    const auto edge = arithmetic::coordinate_limit;
+    const auto square = arithmetic::square_norm(-edge, edge);
+    const auto outward = arithmetic::enclose(square, 0);
+    require(UWide{outward.lower} * outward.lower <= square && square < UWide{outward.upper} * outward.upper,
+            "wrong Q54 odd-root extreme coordinate interval");
+    expect_refusal(context, "odd-root coordinate exceeds bound", [&] {
+        arithmetic::multiply({arithmetic::twiddle_scale, 0}, {edge + 1, 0});
+    });
+    require(arithmetic::center_scale(48, toy.modulus, 1) == 48 * bound::scale / 97 &&
+                arithmetic::center_scale(49, toy.modulus, 1) == -1 - 48 * bound::scale / 97 &&
+                arithmetic::center_scale(96, toy.modulus, 1) == -1 - bound::scale / 97 &&
+                arithmetic::center_scale(48, toy.modulus, 37) == 30 * bound::scale / 97,
+            "wrong Q54 directed centered floor");
+
+    constexpr Limb pinned{composed_ring, 4398128037889, 30665003, Layout::BitReversedOddEvaluation};
+    constexpr uint64_t h = 4398126361939, magnitude = pinned.modulus / 2;
+    constexpr bound::Bounds dense_bounds{18014092480022018ULL, 18014092481335165ULL};
+    constexpr bound::Bounds concentrated_bounds{2935890503350928880ULL, 2935890503352242027ULL};
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const auto& q = params->GetElementParams()->GetParams();
+    const auto p = params->GetParamsP();
+    require(q.size() == 54 && p && generated_digest(q54_basis_words(q) + q54_basis_words(p->GetParams())) ==
+                                      q54_ordered_basis_digest,
+            "wrong Q54 odd-root ordered context basis");
+    // Public one-limb stand-in for c1: normal OpenFHE coefficient-to-evaluation
+    // conversion feeds the borrowed word accessor. No evaluator or key.
+    NativePoly limb(q.at(28), Format::COEFFICIENT, true);
+    const auto check = [&](uint64_t multiplier) {
+        limb.SetFormat(Format::EVALUATION);
+        const Limb observed{limb.GetLength(), limb.GetModulus().ConvertToInt(),
+                            limb.GetParams()->GetRootOfUnity().ConvertToInt(),
+                            limb.GetFormat() == Format::EVALUATION ? toy.layout : Layout::Other};
+        const auto result = arena.check_centered(observed, pinned, multiplier,
+            [&](std::size_t i) { return limb[i].ConvertToInt(); });
+        require(arena.cleared(), "Q54 odd-root full-degree arena not wiped");
+        return result;
+    };
+    const auto h_inverse = arithmetic::power_mod(h, pinned.modulus - 2, pinned.modulus);
+    require(arithmetic::mul_mod(h, h_inverse, pinned.modulus) == 1, "wrong Q54 fixture alignment inverse");
+    for (const uint64_t multiplier : {uint64_t{1}, h}) {
+        limb.SetFormat(Format::COEFFICIENT);
+        const auto base = arithmetic::mul_mod(magnitude, multiplier == 1 ? 1 : h_inverse, pinned.modulus);
+        for (std::size_t i = 0; i < pinned.degree; ++i) {
+            // Rudin–Shapiro sign: parity of the number of adjacent 11 pairs.
+            bool negative = false;
+            for (auto pairs = i & (i >> 1); pairs; pairs &= pairs - 1)
+                negative = !negative;
+            limb[i] = NativeInteger(negative ? pinned.modulus - base : base);
+        }
+        const auto result = check(multiplier);
+        require(result.verdict() == Verdict::Fit && result.lower == dense_bounds.lower &&
+                    result.upper == dense_bounds.upper, "wrong dense Q54 odd-root fixture bounds");
+    }
+    limb.SetFormat(Format::COEFFICIENT);
+    for (std::size_t i = 0; i < pinned.degree; ++i)
+        limb[i] = NativeInteger(magnitude);
+    const auto result = check(1);
+    require(result.verdict() == Verdict::DefiniteRejection && result.lower == concentrated_bounds.lower &&
+                result.upper == concentrated_bounds.upper, "wrong concentrated Q54 odd-root fixture bounds");
+    check_no_keys(context);
+}
+
 std::string q54_delayed_admission(const PackedPlan& attention, const CryptoContext<DCRTPoly>& context,
                                   uint16_t phase, const pllm::openfhe::RecordDigest& inputs) {
     require(phase < two_decode_phases, "wrong Q54 delayed value phase");
@@ -1858,15 +2014,17 @@ int main(int argc, char** argv) {
     const bool reordered = argc == 4 && selector == "check_generated_q54_reordered_value_parser";
     const bool drop = argc == 3 && selector == "check_generated_q54_public_centered_drop";
     const bool ssa3_drop = argc == 3 && selector == "check_generated_q54_ssa3_public_drop";
+    const bool odd_root = argc == 2 && selector == "check_generated_q54_odd_root_bound";
     const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
     const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
     const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
-    if (!parser && !delayed && !reordered && !drop && !ssa3_drop && !prefix && !tail && !reply) {
+    if (!parser && !delayed && !reordered && !drop && !ssa3_drop && !odd_root && !prefix && !tail && !reply) {
         std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_delayed_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_reordered_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_public_centered_drop PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_ssa3_public_drop PROVIDER_PLAN\n"
+                     "       q54-parser check_generated_q54_odd_root_bound\n"
                      "       q54-parser check_generated_q54_prefix_boundaries\n"
                      "       q54-parser check_generated_q54_tail_boundaries\n"
                      "       q54-parser check_generated_q54_reply_retirement\n";
@@ -1908,6 +2066,8 @@ int main(int argc, char** argv) {
                 check_q54_public_centered_drop(argv[2], context);
             } else if (ssa3_drop) {
                 check_q54_ssa3_public_drop(argv[2], context);
+            } else if (odd_root) {
+                check_q54_odd_root_bound(context);
             } else if (prefix) {
                 check_generated_q54_prefix_boundaries(context);
             } else if (tail) {
