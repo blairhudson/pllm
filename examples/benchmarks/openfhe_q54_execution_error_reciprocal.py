@@ -33,6 +33,7 @@ from fractions import Fraction as F
 from functools import lru_cache
 from math import prod
 from struct import unpack_from
+from threading import Lock
 from time import perf_counter
 
 from examples.benchmarks import openfhe_q54_execution_error as base
@@ -418,7 +419,12 @@ def _fixture_words(site):
 class SyntheticRemainderCheck:
     """One-use synthetic six-head sequence; no native owner or epoch claims."""
 
+    _OBSERVING = object()
+
     def __init__(self, replay, maximum, *, size=base.N):
+        if hasattr(self, "_lock"):
+            raise TypeError("cannot reinitialize a synthetic q29 sequence")
+        self._lock = Lock()
         self._replay = base._trusted_replay(replay)
         self._maximum = _checked_centered_cap(maximum)
         profile = _remainder_profile(size)
@@ -432,11 +438,24 @@ class SyntheticRemainderCheck:
         self._owners = tuple(object() for _ in cuts)
         self._issued = False
         self._next = 0
-        self._upper = []
+        self._cap = F(0)
+
+    def __copy__(self):
+        raise TypeError("cannot copy a synthetic q29 sequence")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("cannot deepcopy a synthetic q29 sequence")
+
+    def __reduce__(self):
+        raise TypeError("cannot pickle a synthetic q29 sequence")
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("cannot pickle a synthetic q29 sequence")
 
     def samples(self):
-        base.prior.require(not self._issued and self._next == 0, "synthetic q29 samples already issued or spent")
-        self._issued = True
+        with self._lock:
+            base.prior.require(not self._issued and self._next == 0, "synthetic q29 samples already issued or spent")
+            self._issued = True
         return (self._sample(i) for i in range(len(self._sites)))
 
     def _sample(self, index):
@@ -446,8 +465,24 @@ class SyntheticRemainderCheck:
         return _RemainderSample(public, self._epoch, self._owners[index], _fixture_words(site))
 
     def observe(self, sample):
-        index, self._next = self._next, None
-        base.prior.require(index is not None and index < len(self._sites), "spent synthetic q29 sequence")
+        with self._lock:
+            index, self._next = self._next, None
+            base.prior.require(self._issued and type(index) is int and index < len(self._sites),
+                               "spent or unissued synthetic q29 sequence")
+            self._next = self._OBSERVING
+        try:
+            upper = self._observe_bound(sample, index)
+        except BaseException:
+            with self._lock:
+                self._next = None
+            raise
+        with self._lock:
+            # An overlapping observe or finish burns the in-flight sequence.
+            base.prior.require(self._next is self._OBSERVING, "spent synthetic q29 sequence during observation")
+            self._cap = max(self._cap, upper)
+            self._next = index + 1
+
+    def _observe_bound(self, sample, index):
         site = self._sites[index]
         base.prior.require(type(sample) is _RemainderSample and sample.epoch is self._epoch
                            and sample.owner is self._owners[index] and base._same_replay_value(sample.site, site),
@@ -461,13 +496,13 @@ class SyntheticRemainderCheck:
         lower, upper = _centered_remainder_bounds(limb, q, site.profile.h, site.profile.size)
         verdict = directed.classify(lower, upper, self._maximum)
         base.prior.require(verdict == "fit", f"synthetic directed q29 cap: {verdict}")
-        self._upper.append(upper)
-        self._next = index + 1
+        return _checked_centered_cap(upper)
 
     def finish(self):
-        index, self._next = self._next, None
-        base.prior.require(index == len(self._sites), "incomplete or spent synthetic q29 sequence")
-        cap = max(self._upper)
+        with self._lock:
+            index, self._next = self._next, None
+            base.prior.require(index == len(self._sites), "incomplete or spent synthetic q29 sequence")
+            cap = _checked_centered_cap(self._cap)
         alignment_sup = _centered_alignment_sup(cap)
         rows = _rows(self._replay, _input_radii(self._replay, 0, None), True, 0, alignment_sup)
         return cap, rows

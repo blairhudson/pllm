@@ -1,6 +1,10 @@
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy, deepcopy
 from dataclasses import replace
 from fractions import Fraction as F
 from math import prod
+from pickle import dumps
+from threading import Event
 
 import pytest
 
@@ -280,6 +284,134 @@ def test_synthetic_remainders_burn_on_replay_premature_finish_and_failure(replay
         check.observe(first)
     with pytest.raises(ValueError, match="spent"):
         check.observe(first)
+
+
+@pytest.mark.parametrize("duplicate", [copy, deepcopy, dumps])
+def test_synthetic_remainders_refuse_duplication_throughout_lifecycle(replay, duplicate):
+    check = bound.SyntheticRemainderCheck(replay, 500, size=32)
+    with pytest.raises(TypeError, match="synthetic q29 sequence"):
+        duplicate(check)
+    first = next(check.samples())
+    with pytest.raises(TypeError, match="synthetic q29 sequence"):
+        duplicate(check)
+    with pytest.raises(TypeError, match="reinitialize"):
+        check.__init__(replay, 500, size=32)
+    with pytest.raises(ValueError, match="owner"):
+        check.observe(replace(first, owner=object()))
+    with pytest.raises(TypeError, match="reinitialize"):
+        check.__init__(replay, 500, size=32)
+    with pytest.raises(ValueError, match="spent"):
+        check.observe(first)
+    with pytest.raises(TypeError, match="synthetic q29 sequence"):
+        duplicate(check)
+
+
+def test_finished_q29_cap_detached_and_cannot_be_republished(replay):
+    def ready():
+        check = bound.SyntheticRemainderCheck(replay, 500, size=32)
+        for sample in check.samples():
+            check.observe(sample)
+        return check
+
+    check, independent = ready(), ready()
+    with pytest.raises(TypeError, match="cannot copy"):
+        copy(check)
+    cap, rows = check.finish()
+    original = F(cap.numerator, cap.denominator)
+    assert original > F(8, 100)
+    cap._numerator, cap._denominator = 0, 1
+    assert check._cap == original
+    later, later_rows = independent.finish()
+    assert later == original and later is not cap and rows == later_rows
+    with pytest.raises(ValueError, match="spent"):
+        check.finish()
+    with pytest.raises(TypeError, match="reinitialize"):
+        check.__init__(replay, 500, size=32)
+
+
+@pytest.mark.parametrize("competing", ("observe", "finish"))
+@pytest.mark.parametrize("threaded", (False, True))
+def test_overlapping_q29_observation_burns_without_resurrection(replay, monkeypatch, competing, threaded):
+    check = bound.SyntheticRemainderCheck(replay, 500, size=32)
+    first, second, *_ = check.samples()
+    reference = bound._inverse_odd_ntt
+    entered, release = Event(), Event()
+
+    def compete():
+        with pytest.raises(ValueError, match="spent"):
+            if competing == "finish":
+                check.finish()
+            else:
+                check.observe(first)
+
+    def interrupt(*args):
+        if threaded:
+            entered.set()
+            assert release.wait(5)
+        else:
+            compete()
+        return reference(*args)
+
+    monkeypatch.setattr(bound, "_inverse_odd_ntt", interrupt)
+    if threaded:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            running = pool.submit(check.observe, first)
+            try:
+                assert entered.wait(5)
+                pool.submit(compete).result(timeout=5)
+            finally:
+                release.set()
+            with pytest.raises(ValueError, match="spent"):
+                running.result(timeout=5)
+    else:
+        with pytest.raises(ValueError, match="spent"):
+            check.observe(first)
+    with pytest.raises(ValueError, match="spent"):
+        check.observe(second)
+    with pytest.raises(ValueError, match="spent"):
+        check.finish()
+
+
+@pytest.mark.parametrize("threaded", (False, True))
+def test_competing_q29_finish_cannot_republish_rows(replay, monkeypatch, threaded):
+    check = bound.SyntheticRemainderCheck(replay, 500, size=32)
+    samples = tuple(check.samples())
+    for sample in samples:
+        check.observe(sample)
+    reference = bound._rows
+    entered, release = Event(), Event()
+    published = []
+
+    def compete():
+        with pytest.raises(ValueError, match="spent"):
+            check.finish()
+        with pytest.raises(ValueError, match="spent"):
+            check.observe(samples[-1])
+
+    def propagate(*args):
+        if threaded:
+            entered.set()
+            assert release.wait(5)
+        else:
+            compete()
+        rows = reference(*args)
+        published.append(rows)
+        return rows
+
+    monkeypatch.setattr(bound, "_rows", propagate)
+    if threaded:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            running = pool.submit(check.finish)
+            try:
+                assert entered.wait(5)
+                pool.submit(compete).result(timeout=5)
+            finally:
+                release.set()
+            cap, rows = running.result(timeout=5)
+    else:
+        cap, rows = check.finish()
+    assert cap > 0 and published == [rows]
+    compete()
 
 
 def test_centered_sup_charged_once_on_w_and_eightfold_on_window(replay, monkeypatch):
