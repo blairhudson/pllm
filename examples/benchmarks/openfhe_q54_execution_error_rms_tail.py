@@ -47,26 +47,15 @@ TARGET_BITS = 40
 CAPS = (10000, 10131, 10132, 10163, 10164, 12500)
 OPENFHE = "b59e1f291965f14fbee5172cd83a20f5b856204f"
 _NATIVE = Path(__file__).resolve().parents[2] / "benchmarks/native/openfhe_refresh"
-_SOURCE_PINS = (
-    ("constexpr uint32_t refresh_slots =", ";", "84a95982d5bffc530339df149f08f4cc8ac8729af6475e5fe4251c5450b7ddc0"),
-    ("CryptoContext<DCRTPoly> refresh_context(", "\n}", "e7fe4019b772a7de96937ca239db0bd476fae24286359c1dbd2bb5dfc6c88b66"),
-    ("constexpr uint32_t composed_ring =", ";", "2533899424a7d1594cc0ecfd3cdb4936a619d3f86cc711c3550617c3a10f29b9"),
-    ("constexpr RefreshProfile continuation_extra_tower_profile", "\n}",
-     "0400dc7aeea3cdc4d3db94a60519798f8e46f7a72dcafe6af41d4715072eeb30"),
-    ("[[maybe_unused]] GeneratedQ54Plan read_generated_q54_plan(", "\n    check_continuation_scales(context, profile.scale_modulus);",
-     "1bca14bb4163572008672fd5b6cce5b8346d013e1a377510bff293ca92f2152c"),
-)
+# Whole-provider bytes reviewed in afd78176. A macro or comment outside a
+# matched fragment can change which ring or distribution is compiled.
+_PROVIDER_SHA256 = "659d65f0a00739ad5ce8200c2d82ab16de07b6a8caa234de1752ef43e12af772"
 
 
 def check_source(provider, readme):
     """Pin public Q54 ring, batch size, and configured secret distribution."""
-    public.require(type(provider) is str and type(readme) is str, "expected public Q54 source text")
-    for start, end, digest in _SOURCE_PINS:
-        begin = provider.find(start)
-        finish = provider.find(end, begin + len(start))
-        public.require(provider.count(start) == 1 and finish >= 0
-                       and sha256(provider[begin:finish + len(end)].encode()).hexdigest() == digest,
-                       f"Q54 tail source pin differs: {start}")
+    public.require(type(provider) is bytes and type(readme) is str, "expected Q54 provider bytes and README text")
+    public.require(sha256(provider).hexdigest() == _PROVIDER_SHA256, "Q54 tail source pin differs: provider SHA256")
     prefix = 'test "$(git -C "$work/source" rev-parse HEAD)" = '
     public.require([line for line in readme.splitlines() if line.startswith(prefix)] == [prefix + OPENFHE],
                    "Q54 tail upstream source pin differs")
@@ -227,7 +216,7 @@ class Replay:
 def replay(caps=CAPS):
     """Replay exact arithmetic gates and the directed tail on matched supports."""
     caps = tuple(map(_exact, caps))
-    check_source((_NATIVE / "provider_probe.cpp").read_text(), (_NATIVE / "README.md").read_text())
+    check_source((_NATIVE / "provider_probe.cpp").read_bytes(), (_NATIVE / "README.md").read_text())
     supports = audit_supports()
     joint_limit = joint.secret_limit()
     probes = tuple(Probe(cap, joint.compare(cap), chernoff_bits(cap)[0]) for cap in caps)

@@ -12,6 +12,49 @@ def _decimal(value):
     return Decimal(value.numerator) / Decimal(value.denominator)
 
 
+def test_provider_pin_rejects_false_matches_cold_and_warm(tmp_path, monkeypatch):
+    provider_path = tmp_path / "provider_probe.cpp"
+    provider = (tail._NATIVE / provider_path.name).read_bytes()
+    (tmp_path / "README.md").write_bytes((tail._NATIVE / "README.md").read_bytes())
+    monkeypatch.setattr(tail, "_NATIVE", tmp_path)
+    start = b"CryptoContext<DCRTPoly> refresh_context("
+    begin = provider.index(start)
+    end = provider.index(b"\n}", begin) + 2
+    original_context = provider[begin:end]
+    changed_context = original_context.replace(b"refresh_context(", b"refresh_context (").replace(
+        b"SetSecretKeyDist(UNIFORM_TERNARY)", b"SetSecretKeyDist(SPARSE_TERNARY)",
+    )
+    ring = b"constexpr uint32_t composed_ring = 131072;"
+    variants = (
+        provider.replace(start, b"#define UNIFORM_TERNARY SPARSE_TERNARY\n" + start, 1),
+        provider.replace(ring, b"// " + ring + b"\nconstexpr auto composed_ring = 65536U;", 1),
+        provider[:begin] + b"/*\n" + original_context + b"\n*/\n" + changed_context + provider[end:],
+        provider.replace(b"\n", b"\r\n"),
+    )
+
+    def reject_before_replay():
+        def unexpected(*args, **kwargs):
+            pytest.fail("changed provider reached numerical replay")
+
+        with monkeypatch.context() as guard:
+            guard.setattr(tail, "audit_supports", unexpected)
+            guard.setattr(tail.joint, "secret_limit", unexpected)
+            for variant in variants:
+                assert variant != provider
+                provider_path.write_bytes(variant)
+                with pytest.raises(ValueError, match="tail source pin differs"):
+                    tail.replay()
+
+    reject_before_replay()
+    provider_path.write_bytes(provider)
+    warm = tail.replay()
+    reject_before_replay()
+    provider_path.write_bytes(provider)
+    restored = tail.replay()
+    assert restored == warm
+    assert restored.integer_overlap == (10132, 10163)
+
+
 def test_exact_joint_limit_and_integer_neighbors():
     report = tail.replay()
     assert report.supports == tail.SupportAudit((4096, 1024, 1024), 4096, 16, 896)
@@ -92,19 +135,19 @@ def test_rejects_malformed_logs_and_support_destinations():
 
 
 def test_provider_and_upstream_source_pins():
-    provider = (tail._NATIVE / "provider_probe.cpp").read_text()
+    provider = (tail._NATIVE / "provider_probe.cpp").read_bytes()
     readme = (tail._NATIVE / "README.md").read_text()
     tail.check_source(provider, readme)
     for original, changed in (
-        ("composed_ring = 131072", "composed_ring = 65536"),
-        ("refresh_slots = 4096", "refresh_slots = 2048"),
-        ("params.SetSecretKeyDist(UNIFORM_TERNARY)", "params.SetSecretKeyDist(SPARSE_TERNARY)"),
-        ("params->GetSecretKeyDist() == UNIFORM_TERNARY", "params->GetSecretKeyDist() == SPARSE_TERNARY"),
+        (b"composed_ring = 131072", b"composed_ring = 65536"),
+        (b"refresh_slots = 4096", b"refresh_slots = 2048"),
+        (b"params.SetSecretKeyDist(UNIFORM_TERNARY)", b"params.SetSecretKeyDist(SPARSE_TERNARY)"),
+        (b"params->GetSecretKeyDist() == UNIFORM_TERNARY", b"params->GetSecretKeyDist() == SPARSE_TERNARY"),
     ):
         assert original in provider
         with pytest.raises(ValueError, match="tail source pin differs"):
             tail.check_source(provider.replace(original, changed), readme)
     with pytest.raises(ValueError, match="upstream source pin differs"):
         tail.check_source(provider, readme.replace(tail.OPENFHE, "0" * 40))
-    with pytest.raises(ValueError, match="expected public Q54 source text"):
-        tail.check_source(provider.encode(), readme)
+    with pytest.raises(ValueError, match="expected Q54 provider bytes"):
+        tail.check_source(provider.decode(), readme)
