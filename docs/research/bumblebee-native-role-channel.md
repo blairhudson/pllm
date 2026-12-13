@@ -161,25 +161,29 @@ RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build_dir" \
 
 The command exited zero, swap usage and swapouts stayed flat, and the
 build and test processes retired. These tests exercise local metadata and
-role packets. The newer in-memory fixture defines an RFC 8439 §2.8.2 known-answer
+role packets. The newer in-memory fixture adds an RFC 8439 §2.8.2 known-answer
 test, substitution and exact-length cases, and a dual-completion carry oracle.
-These definitions await a native validation slot.
 Qualify the isolated generated launch with wrong endpoint/role/issuance/context,
 replay, expiry, extra descriptor inheritance, early EOF, blocked/partial I/O,
 allocation failure, and cancellation before the completion barrier. Assert that
 rejected deliveries cannot restore/activate material and that neither role
 publishes a share on terminal failure.
 
-### Next native slot: generated fixture only
+### Linked native result: generated fixture only
 
-After native execution is authorized, run the current source-only regressions
-with Rust 1.85.1 and a disposable Cargo target directory:
+At clean `fa65f05808ac8be128bf245716e8f6fc5c0ae089`, one offline locked run on
+local arm64 macOS passed all **20** tests (0 failed, 1,236 filtered out; 0.82 s
+test time after a 47.05 s build). Cargo exited 0 and the post-exit native
+process check was empty. Host swap used was 2,003.81 MiB at both endpoints;
+`Swapouts` stayed at 92,303,285. The command used the direct Rust 1.85.1
+toolchain and a disposable target directory:
 
 ```sh
+T="$HOME/.rustup/toolchains/1.85.1-aarch64-apple-darwin/bin"
 mkdir -p target
 build_dir=$(mktemp -d "$PWD/target/bumblebee-role.XXXXXX")
-RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build_dir" \
-  cargo +1.85.1 test --locked -j 1 -p pllm-garble --lib \
+PATH="$T:$PATH" RUSTC="$T/rustc" RUST_MIN_STACK=8388608 CARGO_TARGET_DIR="$build_dir" \
+  "$T/cargo" test --offline --locked -j 1 -p pllm-garble --lib \
   shared_circuit::generated_role_packet -- --test-threads=1
 ```
 
