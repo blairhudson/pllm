@@ -929,3 +929,43 @@ overlap quote that charges any spill, replay or re-import. The existing
 entry point without such a schedule would either always refuse the
 generated block or accept it with uncharged owners. The CPU regression
 checks refusal for both existing head ownership configurations.
+
+#### Linked reordered two-head admission
+
+At frozen `4669a374d84e99bffc20d231588789200db6951d`, the standalone
+`0x09` parser accepted the delayed order `3–33, 46, 47, 34–45, 48–138`
+in all six phase/head cases. The logical peak charges borrowed K/V,
+the other head's Q43 query or the prior Q20 projection, and the
+pre-drop result: 412 and 389 towers against 430. The original and
+partial orders, bad dependencies, duplicated SSA, layout and coowner
+drift, and stale admission echoes refused. The existing `0x08` gate
+and live selectors were unchanged.
+
+The single supervised arm64 C++17 link used the two-TU command above
+with `PLLM_OPENFHE_Q54_REPLY_TEST` and pinned unreduced native64
+OpenFHE 1.6.1. It exited 0 without warnings. The binary depended
+dynamically only on libc++ and libSystem; its SHA-256 was
+`a1ef1f35bd7c2fa99832a8579ef89a21fa902711cc36911353e7302f940fced3`.
+The single supervised invocation was:
+
+```sh
+/usr/bin/timeout -k 10 600 "$run/q54-parser" check_generated_q54_reordered_value_parser \
+  "$run/inputs/provider.plan" "$run/inputs/client.fixture"
+```
+
+The parser exited 0 with exactly `PASS check_generated_q54_reordered_value_parser`,
+LF and EOF. Evaluation-key registries stayed empty. Both process groups
+retired, both supervisors finished without cleanup errors, scratch was
+empty, and the source, executable and mode-`0400` full-arm input pins
+matched after execution.
+
+| Local supervised operation | Peak sampled aggregate RSS (B) | Minimum sampled availability (B) |
+| --- | ---: | ---: |
+| C++17 link | 532,103,168 | 13,451,198,464 |
+| Reordered-value parser | 700,923,904 | 13,406,044,160 |
+
+The same launch, availability, RSS and disk floors applied. Build
+scratch started with 18,334,257,152 B free; pressure stayed normal and
+swap use and Mach swapouts did not grow. These are parser measurements
+and logical tower counts. Encrypted arithmetic and its physical
+overlap remain unverified.
