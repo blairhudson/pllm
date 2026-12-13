@@ -1,8 +1,10 @@
 from fractions import Fraction as F
-from math import prod
+from math import ceil, prod
 
 import pytest
 
+from examples.benchmarks import openfhe_q54_execution_error_routed as routed
+from examples.benchmarks import openfhe_q54_execution_error_window as window
 from examples.benchmarks import openfhe_q54_execution_error_wrap as wrap
 
 
@@ -30,6 +32,68 @@ def test_generated_conditional_sweep_matches_pilot(radius, bits):
             assert [c.state for c in trace if c.ssa == ssa] == [
                 f"{side}-rotate-{j}" for j in range(4) for side in ("pre", "post")
             ] + ["output"]
+
+
+def test_pinned_generated_wrap_dominates_known_ssa69_to_138_charges(public):
+    # Conditional inputs, not bounds on the producers of SSA54, SSA68 or SSA2.
+    # This regression covers physical attention states through SSA138, not
+    # arbitrary supplied radii, live execution, earlier stages or projection.
+    inputs = {54: F("0.000005"), 68: F("0.00001"), 2: F("0.00001")}
+    sweep_radius = F("0.001")
+    assert tuple(inputs) == tuple(ssa for ssa, _ in wrap.INPUTS)
+    assert max(inputs.values()) <= F("0.00001") < sweep_radius
+    assert public is routed.parameters.public_profile() is window.parameters.public_profile()
+    result = wrap.sweep(sweep_radius)
+    assert [(prefix, head) for prefix, head, _ in result] == [(p, h) for p in (4, 5, 6) for h in (0, 1)]
+    assert min(c.headroom for _, _, trace in result for c in trace if c.headroom is not None) == 692
+
+    # Same pinned scale for each local drop comparison. The coupled fixture
+    # checks per-component all-root triangle caps 1 (sparse) and 8193 (cluster).
+    fixture_sites = {69: 35, 75: 32, 94: 31}
+    centered_products = {73: 34, 101: 30, 102: 28}
+    centered_alignments = {75: 33, 89: 31, 103: 28}
+    for _, _, trace in result:
+        assert tuple((c.ssa, c.towers) for c in trace if c.state == "input" and c.headroom is not None) == wrap.INPUTS
+        assert {c.ssa for c in trace if c.state == "output"} == set(range(69, 139))
+        assert {(c.ssa, c.towers) for c in trace if c.state == "pre-drop"} >= {
+            (ssa, towers + 1) for ssa, towers in (fixture_sites | centered_products).items()
+        }
+        assert {(c.ssa, c.towers) for c in trace if c.state == "alignment-drop"} >= centered_alignments.items()
+    assert set(window._COUPLED_DROPS) == set(fixture_sites)
+    for ssa, towers in fixture_sites.items():
+        _, scale, _ = window._drop_parameters(ssa, public)
+        assert scale == public.scale(towers)
+        assert F((1 + 8193) * (1 + wrap.base.S)) / scale < wrap.ROUND / scale
+    for towers in (*centered_products.values(), *centered_alignments.values()):
+        scale = public.scale(towers)
+        centered_sup, centered_l2 = window._remainder_split(500, scale)
+        generic_sup, generic_l2 = window._remainder_split("generic", scale)
+        assert centered_l2 == generic_sup == 0
+        assert 0 < centered_sup < generic_l2 == wrap.ROUND / scale
+
+    # Exact upper maxima from the original unselected B/A stream; no replay
+    # of its dense P transforms. Use the same conservative ceiling for both.
+    b_q50, a_q50 = 2034002634697513673, 2029614155154087657
+    cap = max(ceil(F(b_q50, routed.Q50)), ceil(F(a_q50, routed.Q50)))
+    assert cap == 1807
+    scale = public.scale(32)
+    digit = routed._digit_cap(public)
+    point = routed._point_radii(cap * routed.Q50, cap * routed.Q50, digit, scale)
+    bias = max(routed._bias_radii())
+    assert max(point) == ceil(routed.Q50 * ((cap + bias) * (1 + wrap.base.S) + digit) / scale)
+    per_switch = F(max(point), routed.Q50)
+    generic = window._switch_at(public, 32, scale)
+    assert per_switch < generic
+    assert tuple(ceil(radius * 10**12) for radius in (per_switch, generic)) == (779447700, 2441956526)
+
+    replay = wrap.base.generated_replay()
+    for _, switches in routed._heads(replay):
+        uses = sum(len(s.offsets) for s in switches)
+        assert uses == 12
+        folded = routed._fold_radii((point,) * len(switches), switches, routed.PERIOD)
+        observed_h, generic_h = F(max(folded), routed.Q50), uses * generic
+        assert observed_h < generic_h
+        assert tuple(ceil(radius * 10**12) for radius in (observed_h, generic_h)) == (2356128849, 29303478302)
 
 
 def test_large_radius_refuses_first_unsafe_state():
