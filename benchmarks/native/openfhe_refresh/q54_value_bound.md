@@ -1227,3 +1227,36 @@ groups retired and both monitors joined cleanly; scratch was empty
 and source, install, plan and binary pins held. Endpoint address
 matches do not establish continuous buffer lifetime or whole native
 allocation fit.
+
+### Linked no-key directed odd-root checker
+
+At frozen `35129280fc8a8a1190349b63092c8c477065a244`, the single
+arm64 link above used serial unreduced native64 static OpenFHE 1.6.1
+(`b59e1f291965f14fbee5172cd83a20f5b856204f`). The executable linked
+dynamically only to libc++ and libSystem; SHA-256:
+`2bfcc4aa7c2837c5410cfe9cd9eb7b2f88fdfeb79b37825f44f808a33a0d477d`.
+
+```sh
+/usr/bin/timeout -k 10 600 "$run/q54-parser" check_generated_q54_odd_root_bound
+```
+
+Both commands exited zero with empty stderr. The sole parser invocation
+took no fixture arguments and emitted exactly
+`PASS check_generated_q54_odd_root_bound` followed by LF and EOF.
+The no-key check exercised known-answer enclosures, cutoff and refusal
+controls, and full-degree public-limb cases through OpenFHE's
+coefficient-to-evaluation conversion.
+
+| Local supervised operation | Elapsed (s) | Peak sampled aggregate RSS (B) | Minimum sampled availability (B) | Free scratch disk at entry (B) |
+| --- | ---: | ---: | ---: | ---: |
+| Link | 5.174 | 551,288,832 | 13,431,635,968 | 20,842,381,312 |
+| Directed odd-root checker | 1.477 | 387,825,664 | 13,695,320,064 | 20,835,397,632 |
+
+Both passed the 9,219,061,234 B launch floor, 1 GiB ongoing floor,
+8 GiB sampled RSS cap and 3 GiB disk floor at 100 ms sampling. Pressure
+stayed normal; swap use and Mach swapouts did not grow. Both process
+groups retired and both monitors joined cleanly. Scratch stayed empty
+at the preflight and postflight checks, and the frozen source, install
+and executable pins held. Reports: `target/q54-odd-root.7wOQDeQt/`.
+Aggregate RSS sampling did not isolate checker-specific scratch or
+establish its allocation peak. Live evaluator linkage remains unverified.
