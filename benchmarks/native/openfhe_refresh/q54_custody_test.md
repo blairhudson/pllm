@@ -1077,3 +1077,46 @@ name. The command stopped before making the inputs read-only or launching
 either parser selector. Scratch was empty and the native process scan was
 clear. The encrypted command did not run; numeric and resource verdicts
 are unavailable. The stopped attempt was not retried.
+
+#### Balanced MLP: completed generated native qualification
+
+Under a new local grant, the retained Release binaries from `3a91c735`
+were reused without rebuilding or repeating the Rust test. Both supervised
+no-key selectors exited zero with exact `PASS` lines, LF and EOF:
+`check_q54_generated_parser` with both pinned, read-only fixtures and
+`check_generated_q54_reply_retirement` with no inputs. Sampled RSS peaked
+at 805,240,832 B and 591,118,336 B respectively, with clean retirement.
+
+One local `--generated-q54-fresh-tail-balanced-mlp` draw exited zero in
+101.32 s measured execution. Both roles retired, result EOF was accepted,
+scratch was empty, and probe/input hashes matched before and after.
+**Resource verdict: pass.** Under the unchanged 2,700 s deadline,
+9,219,399,514 B launch floor, 1 GiB ongoing floor, 8 GiB sampled RSS cap,
+and 3 GiB scratch floor, peak sampled RSS was 4,213,555,200 B and minimum
+sampled availability was 13,221,658,624 B. Pressure stayed normal, with
+zero growth in both swap use and Mach swapouts.
+
+**Numeric verdict: pass.** All 24,576 slots were checked. Every active RMS
+row passed `1e-7` relative L2; both padding gates passed `1e-7` absolute;
+every all-slot MLP gate passed `5e-5` absolute.
+
+| Prefix | Max active RMS relative L2 | RMS padding max | MLP padding max | All-slot MLP max error |
+| --- | ---: | ---: | ---: | ---: |
+| 4 | 1.876e-8 | 1.009e-8 | 4.401e-8 | 1.408e-7 |
+| 5 | 1.135e-8 | 1.082e-8 | 4.103e-8 | 1.430e-7 |
+| 6 | 1.336e-8 | 1.095e-8 | 4.527e-8 | 1.391e-7 |
+
+At the same level (52) and actual MLP scale (`4398312280927.176`), all
+three MLP terminals reported `L=16` versus baseline `L=18`; estimated REAL
+slot RMS was `1.054e-8` versus `4.215e-8`. Observed MLP padding RMS against
+the clear replay:
+
+| Prefix | Inactive neighbors, balanced / baseline | Columns 4–31, balanced / baseline |
+| --- | ---: | ---: |
+| 4 | — | 1.107e-8 / 5.221e-8 |
+| 5 | 1.150e-8 / 4.705e-8 | 1.117e-8 / 5.004e-8 |
+| 6 | 1.174e-8 / 5.140e-8 | 1.126e-8 / 4.967e-8 |
+
+RMS terminals stayed at `L=14`. These are separate draws on the same
+generated fixture; the comparison does not establish causation or
+repeatability.
