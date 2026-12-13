@@ -809,5 +809,23 @@ launch availability, 1 GiB ongoing availability, 8 GiB sampled aggregate
 RSS, normal pressure, no swap growth, and a 3 GiB scratch floor. The
 fresh-tail key, residual/reply spool and artifact estimate is 1,983,449,968 B
 before small binding/metadata overhead; the retained conservative floor
-charges 3,159,137,322 B including the separate client fixture. No native
-allocation or duration for this control has been measured.
+charges 3,159,137,322 B including the separate client fixture.
+
+#### First encrypted fresh-tail attempt
+
+One local generated 4/1/1 attempt used frozen source `35fa1632` and probe
+SHA-256 `39f8f399a7016035dcb48256959f5edbdfd30d3f57bb3338352e8b030d887c80`.
+The pinned inputs and executable matched before and after the run. The
+supervisor finished with exit status 1 and empty stdout: it observed a
+nonzero child exit during duplex transfer and raised `generated Q54 role
+exit failed`. The launcher discards role stderr and did not identify the
+failed role or its exit status. Scratch was empty and no probe process
+remained after supervisor exit; successful role retirement and result EOF
+were not established. Host swap used was unchanged at the two endpoint
+checks (2,003.81 MiB); no sampled RSS, continuous pressure or Mach swapout
+verdict was published.
+
+No 24,576-slot assessment, RMS/MLP/padding verdict or phase error
+components were published. The complete numeric miss in `ea425dec` remains
+the full-arm baseline; this refusal cannot distinguish upstream history
+from tail error. The failed run was retained without retry.
