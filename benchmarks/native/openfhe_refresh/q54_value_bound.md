@@ -1295,3 +1295,48 @@ empty, and source, install, plan and binary pins held. Reports:
 `target/q54-ssa15.6NjQkmUm/`. Sampled aggregate RSS includes the stock
 oracle; internal allocation lifetimes and fit within 416 MiB of rotation
 scratch remain unmeasured.
+
+### Linked no-key SSA15 allocation check
+
+One supervised parser invocation reused the original arm64 link; no
+relink. At frozen `ffe72fa673f9211196a50c64d4254e530675642e`, native and
+supervisor inputs matched `35aeb0edb7a459a9dd32466932fa0403a7590b0e`.
+The link used serial unreduced native64 static OpenFHE 1.6.1
+(`b59e1f291965f14fbee5172cd83a20f5b856204f`) with only libc++ and
+libSystem dynamic dependencies. All 40 allocator replacement symbols
+were strong external text symbols, including typed variants, with no
+undefined or imported C++ allocator variants. Executable SHA-256:
+`dfa5a99cb8393336470e053ca1c32312a0ce62aaae16994a3c08f98c048efd4a`.
+
+`check_generated_q54_ssa15_allocations` exited zero with empty stderr
+and the expected binding, Q42/Q43 step records, and final `PASS` line.
+It consumed the mode-`0400`, 107,584,483 B public synthetic provider plan
+to exact EOF and bound SSA15 to two `+512` rotations at index `63489`.
+Plan SHA-256: `836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd`.
+Stock-oracle parity covered 44,564,480 words across both steps and
+levels, plus metadata. Ownership, alias/refusal, allocator coverage,
+retirement and empty key-registry checks passed.
+
+| Q limbs | Step | Split peak (B) | Stock peak (B) | Limb births per arm |
+| ---: | ---: | ---: | ---: | ---: |
+| 42 | 1 | 287,884,316 | 417,918,924 | 788 |
+| 42 | 2 | 375,977,116 | 506,010,652 | 788 |
+| 43 (counterfactual) | 1 | 293,127,516 | 425,259,372 | 802 |
+| 43 (counterfactual) | 2 | 383,317,644 | 515,448,428 | 802 |
+
+Split peaked at `down0` in all four steps; split `down0` and stock
+passed their respective floors. Per-arm peaks equaled step 2 peaks.
+Both split arms fit the 436,207,616 B cap; stock exceeded it on step 2
+only. These are observed live C++ allocation bytes plus 3,164,892 B of
+fixed reservations; direct C allocations, mmap and dynamic-library
+private storage are excluded. This check does not qualify the full
+schedule or live evaluator.
+
+Local elapsed time was 6.073 s; 100 ms sampled aggregate RSS peaked at
+1,796,620,288 B, including the stock oracle, and minimum sampled
+availability was 13,336,657,920 B. Scratch disk had 20,663,238,656 B
+free before and 20,645,453,824 B after. Launch (9,219,061,234 B),
+ongoing (1 GiB), RSS (8 GiB) and disk (3 GiB) limits passed with normal
+pressure and zero swap-use or Mach swapout growth. The group retired,
+the monitor joined, scratch stayed empty and source/install/input pins
+held. Evidence: `target/q54-ssa15-allocation-parser.F2NSH9Z2/`.
