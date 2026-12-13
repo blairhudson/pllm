@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from decimal import Decimal, localcontext
+from errno import EBADF
 from fractions import Fraction
 import hashlib
 from itertools import product
@@ -534,6 +535,62 @@ def test_generated_projection_refuses_foreign_thread_before_paused_first_open(
         with pytest.raises(TensorStoreError, match="owner thread"):
             future.result(timeout=5)
     assert not opens
+
+
+@pytest.mark.parametrize("stage", ["eager_open", "lazy_open", "read", "close"])
+def test_projection_context_refuses_reentrant_exit_and_retires_descriptor(
+    tmp_path, monkeypatch, generated_projection, stage,
+):
+    _, _, _, _, options = generated_projection
+    if stage == "eager_open":
+        options.pop("generated_row_binding")
+    expected = SafeTensorStore(tmp_path).read_float_vector_bytes(WEIGHT, width=WIDTH, dtype="BF16")
+    scope = _open_projection_source(tmp_path, **options)
+    fd_open, pread, close = os.open, os.pread, os.close
+    descriptors, refused = [], []
+    reading_gamma = False
+
+    def attempt_exit():
+        # Model an audit callback at the descriptor boundary without installing
+        # a process-wide hook.
+        with pytest.raises(TensorStoreError, match="operation already in progress"):
+            scope.__exit__(None, None, None)
+        refused.append(stage)
+
+    def on_open(path, *args, **kwargs):
+        if stage in ("eager_open", "lazy_open"):
+            attempt_exit()
+        fd = fd_open(path, *args, **kwargs)
+        descriptors.append(fd)
+        return fd
+
+    def on_read(fd, length, offset):
+        if stage == "read" and reading_gamma and not refused:
+            attempt_exit()
+        return pread(fd, length, offset)
+
+    def on_close(fd):
+        if stage == "close" and fd in descriptors:
+            attempt_exit()
+        return close(fd)
+
+    monkeypatch.setattr(os, "open", on_open)
+    monkeypatch.setattr(os, "pread", on_read)
+    monkeypatch.setattr(os, "close", on_close)
+    with scope as store:
+        if stage == "read":
+            # Open and parse first; the callback then fires during a tensor read.
+            assert store.read_float_vector_bytes(WEIGHT, width=WIDTH, dtype="BF16") == expected
+        reading_gamma = True
+        assert store.read_float_vector_bytes(WEIGHT, width=WIDTH, dtype="BF16") == expected
+        assert len(descriptors) == 1
+        os.fstat(descriptors[0])
+    assert refused == [stage]
+    with pytest.raises(OSError) as retired:
+        os.fstat(descriptors[0])
+    assert retired.value.errno == EBADF
+    with pytest.raises(TensorStoreError, match="store is closed"):
+        store.read_float_vector_bytes(WEIGHT, width=WIDTH, dtype="BF16")
 
 
 @pytest.mark.parametrize("state", ["unused", "opened", "body_error", "header_error"])

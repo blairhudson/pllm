@@ -59,23 +59,32 @@ PIN_TENSORS = {SOURCE.weight: (WIDTH,), O_KEY: (WIDTH, WIDTH), DOWN_KEY: (WIDTH,
 
 
 class _ProjectionSourceContext:
-    """Keep context transitions and descriptor I/O on the same thread."""
+    """Keep context transitions and descriptor I/O on one thread, without reentry."""
 
     def __init__(self, snapshot, **options):
         self._owner = current_thread()
-        self._scope = _projection_source_scope(snapshot, self._check_owner, **options)
+        self._busy = False
+        self._scope = _projection_source_scope(snapshot, self._operation, **options)
 
-    def _check_owner(self):
+    @contextmanager
+    def _operation(self):
         if current_thread() is not self._owner:
             raise TensorStoreError("projection source must be used on its owner thread")
+        if self._busy:
+            raise TensorStoreError("projection source operation already in progress")
+        self._busy = True
+        try:
+            yield
+        finally:
+            self._busy = False
 
     def __enter__(self):
-        self._check_owner()
-        return self._scope.__enter__()
+        with self._operation():
+            return self._scope.__enter__()
 
     def __exit__(self, *error):
-        self._check_owner()
-        return self._scope.__exit__(*error)
+        with self._operation():
+            return self._scope.__exit__(*error)
 
 
 def _open_projection_source(snapshot, **options):
@@ -83,7 +92,7 @@ def _open_projection_source(snapshot, **options):
 
 
 @contextmanager
-def _projection_source_scope(snapshot, check_owner, *, digest, size, tensor_count, header_limit, shapes,
+def _projection_source_scope(snapshot, operation, *, digest, size, tensor_count, header_limit, shapes,
                              row_shapes=None, generated_row_binding=None):
     """Resolve the exact local lock name once; never consult a shard index."""
     locked_name = snapshot / SHARD
@@ -114,7 +123,6 @@ def _projection_source_scope(snapshot, check_owner, *, digest, size, tensor_coun
                 stack.__exit__(type(error), error, error.__traceback__)
 
         def check_store():
-            check_owner()
             if closed:
                 raise TensorStoreError("projection source store is closed")
 
@@ -151,33 +159,38 @@ def _projection_source_scope(snapshot, check_owner, *, digest, size, tensor_coun
 
         class Store:
             def read_float_tensor_bytes(self, key, *, shape, dtype):
-                owner, specs = open_store()
-                spec = specs.get(key)
-                if (shapes.get(key) != shape or dtype != "BF16"
-                        or spec is None or spec[1:3] != (shape, dtype)):
-                    raise TensorStoreError("float tensor metadata differs from its pin")
-                _, _, _, offset, extent = spec
-                return b"".join(owner.read_verified(offset + start, min(_LEAF_BYTES, extent - start))
-                                for start in range(0, extent, _LEAF_BYTES))
+                with operation():
+                    owner, specs = open_store()
+                    spec = specs.get(key)
+                    if (shapes.get(key) != shape or dtype != "BF16"
+                            or spec is None or spec[1:3] != (shape, dtype)):
+                        raise TensorStoreError("float tensor metadata differs from its pin")
+                    _, _, _, offset, extent = spec
+                    return b"".join(
+                        owner.read_verified(offset + start, min(_LEAF_BYTES, extent - start))
+                        for start in range(0, extent, _LEAF_BYTES)
+                    )
 
             def read_float_vector_bytes(self, key, *, width, dtype):
                 return self.read_float_tensor_bytes(key, shape=(width,), dtype=dtype)
 
             def read_float_matrix_row_bytes(self, key, *, shape, dtype, row):
-                owner, specs = open_store()
-                spec = specs.get(key)
-                if (row != 0 or row_shapes.get(key) != shape or dtype != "BF16"
-                        or spec is None or spec[1:3] != (shape, dtype)):
-                    raise TensorStoreError("matrix row metadata differs from its pin")
-                return owner.read_verified(spec[3], 2 * shape[1])
+                with operation():
+                    owner, specs = open_store()
+                    spec = specs.get(key)
+                    if (row != 0 or row_shapes.get(key) != shape or dtype != "BF16"
+                            or spec is None or spec[1:3] != (shape, dtype)):
+                        raise TensorStoreError("matrix row metadata differs from its pin")
+                    return owner.read_verified(spec[3], 2 * shape[1])
 
             def _verify_generated_rows(self, binding):
-                check_store()
-                if request is None:
-                    raise ValueError("expected the generated projection fixture")
-                retire_store()
-                frames = request.consume(binding, generation=request.generation, grant=request.quote)
-                _check_generated_projection_words(frames)
+                with operation():
+                    check_store()
+                    if request is None:
+                        raise ValueError("expected the generated projection fixture")
+                    retire_store()
+                    frames = request.consume(binding, generation=request.generation, grant=request.quote)
+                    _check_generated_projection_words(frames)
 
         try:
             yield Store()
