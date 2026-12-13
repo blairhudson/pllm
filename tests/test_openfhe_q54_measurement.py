@@ -187,3 +187,94 @@ def test_rotation_map_tag_needs_full_uint32_backing():
     _change_allocation(rows, "permutation", measurement.Site(15, "rotate"), bytes=1)
     with pytest.raises(ValueError, match="in-call coverage"):
         measurement.reconstruct(0, 0, rows)
+
+
+def _candidate_rows(phase=0, head=0, *, retention=True):
+    return list(measurement.generated_events(phase, head, return_census=True, retained_product=retention))
+
+
+def _return_census(rows, phase=0, head=0):
+    events = (replace(e, sequence=i, tick=i) for i, e in enumerate(rows, 1))
+    return measurement.reconstruct(phase, head, events, return_census=True)
+
+
+@pytest.mark.parametrize("phase", range(3))
+@pytest.mark.parametrize("head", range(2))
+def test_return_census_prices_each_site_but_product_proof_is_conditional(phase, head):
+    with pytest.raises(measurement.CapExceeded, match="ssa=3") as refusal:
+        _return_census(_candidate_rows(phase, head, retention=False), phase, head)
+    unknown = refusal.value.report
+    product = measurement.Site(3, "arithmetic")
+    persistent = measurement.EVENT_ARENA_BYTES + sum(measurement.EVALUATOR_MINIMUM.values())
+    assert dict(unknown.first_down_sites)[product] - persistent == 468 * measurement.MIB + measurement.OBSERVER_BYTES
+    assert unknown.unproved_products[0] == product
+
+    modeled = _return_census(_candidate_rows(phase, head), phase, head)
+    assert not modeled.unproved_products
+    assert not modeled.violations
+    assert modeled.logical_towers == modeled.physical_towers == (412 if head == 0 else 389)
+    site_rows = {site: (logical, physical, scratch) for site, logical, physical, scratch in modeled.site_peaks}
+    assert len(site_rows) == len(tuple(measurement.attention_boundaries(phase, head)))
+    for ssa, q, steps in ((15, 42, 2), (22, 42, 4), (60, 36, 4)):
+        for i in range(steps):
+            site = measurement.Site(ssa, "rotate", i)
+            logical, physical, scratch = site_rows[site]
+            # Interior returns are outside packed SSA. On the final return
+            # logical includes the successor but physical still has both.
+            extra = q * (2 if 0 < i < steps - 1 else 1)
+            assert physical == 2 * (logical + extra) * measurement.LIMB_BYTES
+            assert scratch == dict(modeled.first_down_sites)[site]
+    assert [s.executed_ssa for s in site_rows if 34 <= s.ssa <= 47 and s.action == "arithmetic"] == list(range(34, 48))
+
+
+@pytest.mark.parametrize("defect", ["early_return", "missing_overlap", "duplicate", "out_of_order"])
+def test_return_requires_actual_complete_pair_and_predecessor_overlap(defect):
+    rows = _candidate_rows()
+    previous = measurement.Site(15, "rotate", 0)
+    final = measurement.Site(15, "rotate", 1)
+    returns = {e.site: i for i, e in enumerate(rows) if e.action == "rotation_return"}
+    index = returns[final]
+    pair = rows[index].pair
+    if defect == "early_return":
+        rows.insert(index - 1, rows.pop(index))
+        message = "early ciphertext return"
+    elif defect == "missing_overlap":
+        old = rows[returns[previous]].pair[0][0]
+        retire = next(i for i, e in enumerate(rows) if e.action == "retire" and e.allocation == old)
+        rows.insert(index, rows.pop(retire))
+        message = "retired before successor"
+    elif defect == "duplicate":
+        rows[index] = replace(rows[index], pair=(pair[0], pair[0]))
+        message = "unique immutable"
+    else:
+        rows[index] = replace(rows[index], pair=(tuple(reversed(pair[0])), pair[1]))
+        message = "unique immutable"
+    with pytest.raises(ValueError, match=message):
+        _return_census(rows)
+
+
+def test_candidate_checks_scratch_limit_without_borrowing_spare_physical_towers():
+    rows = _candidate_rows()
+    measured = _return_census(rows)
+    difference = measurement.SCRATCH_CAP - measured.scratch_bytes
+    entry = measurement.Site(0, "enter")
+    uses = measurement.EVALUATOR_MINIMUM["uses_vector"]
+    _change_allocation(rows, "uses_vector", entry, bytes=uses + difference)
+    assert _return_census(rows).scratch_bytes == measurement.SCRATCH_CAP
+    _change_allocation(rows, "uses_vector", entry, bytes=uses + difference + 4)
+    with pytest.raises(measurement.CapExceeded) as refusal:
+        _return_census(rows)
+    assert refusal.value.report.physical_towers < measurement.TOWER_CAP
+
+
+def test_physical_cap_applies_even_when_site_packed_and_scratch_fit(monkeypatch):
+    rows = _candidate_rows()
+    site = measurement.Site(22, "rotate", 1)
+    monkeypatch.setattr(measurement, "TOWER_CAP", 278)
+    with pytest.raises(measurement.CapExceeded) as inclusive:
+        _return_census(rows)
+    assert site not in {s for s, _, _ in inclusive.value.report.violations}
+    monkeypatch.setattr(measurement, "TOWER_CAP", 277)
+    with pytest.raises(measurement.CapExceeded) as exclusive:
+        _return_census(rows)
+    assert site in {s for s, _, _ in exclusive.value.report.violations}
