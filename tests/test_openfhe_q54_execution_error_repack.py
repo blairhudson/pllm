@@ -36,6 +36,7 @@ def test_physical_and_metadata_scales(pilot):
 
 def test_generated_conditional_budget_and_wrap(pilot):
     profile, phases = pilot
+    assert repack.replay(repack.PILOT, global_radius=repack.PILOT) == pilot
     assert [phase.live_slots for phase in phases] == [32768, 40960, 49152]
     assert [phase.rotations for phase in phases] == [(12, 8, 2, 1), (6, 6, 2, 1), (6, 5, 2, 1)]
     assert [phase.pinned_rotations for phase in phases] == [(13, 1), (11, 1), (10, 1)]
@@ -81,3 +82,89 @@ def test_larger_source_radius_and_stale_gain_fail_gate():
     assert stale[-1].charges.total > repack.GATE
     with pytest.raises(ValueError, match="exact nonnegative"):
         repack.replay(8.4e-6)
+
+
+def test_split_disk_exact_global_limit_and_neighbors(pilot):
+    profile, common = pilot
+    lo, hi = F("0.734256328865"), F("0.734256328866")
+    limit = repack.global_radius_limit()
+    assert lo < limit < hi
+    slope = 30 * repack.MASK_ERROR * profile.normalized
+    assert (limit - repack.PILOT) * slope == repack.GATE - common[-1].charges.total
+    for global_kv in (lo, limit, hi):
+        _, split = repack.replay(global_radius=global_kv)
+        for old, new in zip(common, split, strict=True):
+            a, b = old.charges, new.charges
+            assert (a.live, a.drift, a.switches, a.drops) == (b.live, b.drift, b.switches, b.drops)
+            assert new.trace[-1].headroom >= 983
+        assert split[1].charges.total < repack.GATE
+        assert split[-1].charges.total - repack.GATE == (global_kv - limit) * slope
+    assert repack.global_radius_limit(F("8.5e-6")) is None
+
+
+def test_all_physical_masks_use_only_selected_post_bias_v_slots(pilot):
+    _, phases = pilot
+    assert [phase.selected_slots for phase in phases] == [4096, 1024, 1024]
+    for count, ((rows, prefix), phase) in enumerate(zip(repack.SHAPES, phases, strict=True)):
+        masks = []
+
+        def capture(state, term):
+            if state == "mask plaintext":
+                masks.append(term.tags != 0)
+
+        repack._repack(rows, prefix, count, capture)
+        assert len(masks) == phase.masks
+        visits = sum(masks).reshape(16, 2, 64, 32)
+        expected = np.zeros_like(visits)
+        expected[:, 0, :, 4:4 + rows] = 4
+        assert np.array_equal(visits, expected)
+
+
+def test_split_disk_wrap_uses_global_kv_before_restriction_and_in_products(pilot):
+    profile, phases = pilot
+    q24, q25, *_, q44 = profile.moduli
+    for modulus, towers, state in ((q44, 44, "source input"), (q25, 25, "exact level restriction")):
+        # At exact half-modulus, uniqueness already fails; small selected
+        # radius must not conceal the much larger all-slot global debt.
+        boundary = modulus / (2 * profile.source_scale) - repack.KV_CAP
+        with pytest.raises(repack.wrap.WrapRefusal) as refused:
+            repack.replay(global_radius=boundary)
+        assert (refused.value.check.towers, refused.value.check.state) == (towers, state)
+
+    boundary = q25 / (2 * profile.product_scale)
+    global_kv = ((boundary - profile.correction * (repack.V_CAP + repack.PILOT))
+                 / repack.MASK_ERROR - repack.KV_CAP)
+    assert 2 * profile.source_scale * (repack.KV_CAP + global_kv) < q25
+    with pytest.raises(repack.wrap.WrapRefusal) as refused:
+        repack.replay(global_radius=global_kv)
+    assert (refused.value.check.towers, refused.value.check.state) == (25, "plaintext product")
+
+    boundary = q24 / (2 * profile.transition.output_scale)
+    slope = 30 * repack.MASK_ERROR * profile.normalized
+    global_kv = repack.PILOT + (boundary - repack.V_CAP - phases[-1].charges.total) / slope
+    with pytest.raises(repack.wrap.WrapRefusal) as refused:
+        repack.replay(global_radius=global_kv)
+    assert refused.value.prefix == 6
+    assert (refused.value.check.towers, refused.value.check.state) == (24, "resident cache / SSA2")
+
+
+def test_split_disk_refuses_hostile_values_and_caller_routes():
+    class HostileFraction(F):
+        def __ge__(self, other):
+            pytest.fail("caller comparison invoked")
+
+    class HostileInt(int):
+        def __int__(self):
+            pytest.fail("caller conversion invoked")
+
+    forged = F(1, 2)
+    object.__setattr__(forged, "_denominator", 0)
+    for invalid in (True, 0.75, F(-1, 2), HostileFraction(3, 4), HostileInt(1), forged):
+        with pytest.raises(ValueError, match="exact nonnegative global"):
+            repack.replay(global_radius=invalid)
+        with pytest.raises(ValueError, match="exact nonnegative selected"):
+            repack.replay(invalid, global_radius=1)
+    with pytest.raises(ValueError, match="global KV radius must cover selected"):
+        repack.replay(global_radius=repack.PILOT / 2)
+    with pytest.raises(TypeError, match="routes"):
+        repack.replay(global_radius=1, routes=())
