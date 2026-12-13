@@ -138,6 +138,27 @@ def test_no_false_pass_for_ambiguous_or_out_of_cap_remainder():
         bound.directed.floor_cell((bound.directed.INTERVAL - 1, bound.directed.INTERVAL))
 
 
+def test_cached_directed_plan_cannot_turn_dense_rejection_into_fit():
+    size = bound.base.N
+    q, h = bound._SYNTHETIC_Q29, bound._SYNTHETIC_H
+    word = (q // 2) * pow(h, -1, q) % q
+    limb = [0] + [word] * (size - 1)
+    plan = bound._directed_plan(size)
+    order, stages, _ = plan
+    with pytest.raises(TypeError):
+        order[:] = [0] * size
+    with pytest.raises(TypeError):
+        stages[:] = []
+    with pytest.raises(TypeError):
+        stages[-1][0] = (0, 0)
+    with pytest.raises(TypeError):
+        stages[-1][0][0] = 0
+    lo, hi = bound._centered_remainder_bounds(limb, q, h, size)
+    assert bound._directed_plan(size) is plan
+    assert bound.directed.classify(lo, hi, 500) == "definite rejection"
+    assert 41721 < lo <= hi < 41722
+
+
 def test_six_head_synthetic_binding_refuses_substitutions(replay):
     samples = bound._synthetic_remainders(replay)
     assert len(bound._check_synthetic_remainders(replay, samples, 500, size=32)) == 6

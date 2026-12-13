@@ -68,6 +68,7 @@ def floor_cell(interval):
 
 
 def transform_plan(size, tower_count):
+    """Build an immutable odd-root transform plan safe to share or cache."""
     require(size >= 2 and size & (size - 1) == 0, "degree must be a power of two")
     order = [0]
     stages = []
@@ -86,7 +87,7 @@ def transform_plan(size, tower_count):
         if width < size:
             first_half = [half_angle(real) for real, _ in intervals]
             intervals = first_half + [((-hi, -lo), imag) for (lo, hi), imag in reversed(first_half)]
-    return order, stages, error
+    return tuple(order), tuple(stages), error
 
 
 def transform(words, order, stages):
