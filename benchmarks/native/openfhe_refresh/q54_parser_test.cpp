@@ -10,7 +10,6 @@
 
 #include <fcntl.h>
 #include <string_view>
-#include <tuple>
 #include <type_traits>
 
 namespace {
@@ -177,27 +176,33 @@ void check_q54_bound_parameters(const GeneratedQ54Plan& plan, const CryptoContex
         require(h == expected && drift_fits(Wide{scale(n)} * h, Wide{drop(m + 1)} * scale(m)),
                 "Q54 bound rounded alignment differs");
     };
+    struct Alignment {
+        uint32_t source_towers, target_towers;
+        uint64_t rounded;
+    };
     const LeveledSHECKKSRNS leveled;
-    for (const auto& [n, m, expected] : {std::tuple{27U, 24U, 4398132405201ULL},
-                                        std::tuple{23U, 22U, 4398235842758ULL}}) {
+    for (const auto& alignment : {Alignment{27, 24, 4398132405201ULL}, Alignment{23, 22, 4398235842758ULL}}) {
+        const auto n = alignment.source_towers;
+        const auto m = alignment.target_towers;
         // Same operand as the degree-one FLEXIBLEAUTO alignment branches.
         // The scalar encoder reads level and basis only; no coefficients are allocated.
         const auto a = nominal_scale(context, 54 - n);
         const auto scalar = params->GetScalingFactorRealBig(54 - (m + 1)) / a / a;
         require(scalar * a > 0x1p41 && scalar * a < 0x1p43, "Q54 bound alignment outside integer band");
         auto metadata = std::make_shared<CiphertextImpl<DCRTPoly>>(context);
-        metadata->SetLevel(54 - n);
         std::vector<DCRTPoly> limbs;
         limbs.emplace_back(ciphertext_basis(context, n), Format::EVALUATION, false);
         metadata->SetElements(std::move(limbs));
+        // CKKS SetLevel validates depth against the first element's tower count.
+        metadata->SetLevel(54 - n);
         ConstCiphertext<DCRTPoly> operand = metadata;
         const auto factors = leveled.GetElementForEvalMult(operand, scalar);
         // Positive h < 2^43 < q_1, so the first residue is h itself.
         const auto h = factors.at(0).ConvertToInt();
-        check_alignment(n, m, h, expected);
+        check_alignment(n, m, h, alignment.rounded);
         if (n == 27) {
             expect_refusal(context, "Q54 bound rounded alignment differs",
-                           [&] { check_alignment(n, m, h + 1, expected); });
+                           [&] { check_alignment(n, m, h + 1, alignment.rounded); });
         }
     }
 }
