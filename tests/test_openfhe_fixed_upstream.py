@@ -886,6 +886,27 @@ def test_q54_delayed_value_clear_matches_all_terminal_words(sealed):
     assert [quote["live_tower_cap"] for quote in quotes] == [430] * 3
 
 
+def test_q54_delayed_value_cannot_reuse_packed_block_ownership(sealed):
+    candidate, _, _ = sealed
+    # The block retains resident K/V across both head calls. Head zero also
+    # retains head one's query; head one retains the first output projection.
+    for _, _, _, program, _ in candidate.phases:
+        input_towers = (upstream.SCORE_TOWERS, upstream.SCORE_TOWERS, upstream.VALUE_TOWERS)
+        schedule = upstream._delayed_value_schedule(program)
+        arguments = dict(operation_cap=upstream._ATTENTION_OPERATIONS, retained_values=2,
+                         retained_inputs=(1, 2),
+                         value_schedule=upstream._check_delayed_value_schedule(program, schedule))
+        # Reserve the external towers when testing the same shared admission limit.
+        for sibling_towers, combined_peak in ((upstream.SCORE_TOWERS, 488), (upstream.RESIDUAL_TOWERS, 465)):
+            remaining = upstream._ATTENTION_LIVE_TOWERS - sibling_towers
+            assert combined_peak == 445 + sibling_towers > upstream._ATTENTION_LIVE_TOWERS
+            with pytest.raises(ValueError, match=rf"445/{remaining} towers"):
+                upstream._packed_admission(
+                    program, "Q54 delayed value with block owners", input_towers, upstream.CONTEXT_TOWERS,
+                    tower_cap=remaining, **arguments,
+                )
+
+
 def test_q54_bound_source_assumptions_refuse_region_drift():
     provider = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh/provider_probe.cpp"
     source = provider.read_text()

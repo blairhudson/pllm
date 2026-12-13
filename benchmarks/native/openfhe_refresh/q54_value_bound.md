@@ -907,3 +907,25 @@ sampling. Build scratch started with 21,458,771,968 B free. Pressure
 remained normal; observed swap-use and Mach swapout growth were both zero.
 The real zero-polynomial drop verifies metadata and basis. Encrypted
 rotation, accuracy and physical fit remain unverified.
+
+#### Packed evaluator integration blocker
+
+`evaluate_packed_plan` retires SSA references at their last use.
+`evaluate_packed_block` must keep the resident K/V pair across both
+head calls, and `GeneratedQ54Kv::retire_after_heads` seals or releases
+it only after both calls finish. Moving the SSA references does not
+release the block's references to the underlying ciphertexts. The
+first call also holds the other Q43 query; the second holds the
+Q20 output projection. Charging these existing owners to the delayed
+schedule gives 445 towers with K/V alone, and 488 and 465 across the
+two head calls, against 430. The 402-tower parser/CPU quote assumes
+the SSA ledger can retire K/V at last use and cannot admit this block.
+
+The packed evaluation hooks retain the existing rescale behavior.
+Reusing them for delayed Q24 needs an independently reviewed
+ownership schedule for the two heads and resident K/V, and a physical
+overlap quote that charges any spill, replay or re-import. The existing
+308/390 MiB scratch estimates give no credit for that work. A dormant
+entry point without such a schedule would either always refuse the
+generated block or accept it with uncharged owners. The CPU regression
+checks refusal for both existing head ownership configurations.
