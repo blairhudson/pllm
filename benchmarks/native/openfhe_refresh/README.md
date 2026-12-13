@@ -103,12 +103,10 @@ attention limit applies to the packed-plan parser's inventory only.
 
 ### Generated 42-bit post-RMSNorm and MLP control (native run pending)
 
-Review the frozen commit and tree below the dispatch before taking the native
-slot. Use a clean detached checkout at that SHA, a fresh serial adapter build,
-and a disposable standalone Cargo directory. Bind `OPENFHE_INSTALL` to the
-serial `target/openfhe-v1.6.1/install` and `PYTHON_BIN` to the existing
-`.venv/bin/python`, both absolute paths from the main checkout. Keep the
-isolated source first and exclude ignored binaries in its import roots.
+Use the [standard serial build](#build-the-serial-probe) at the intended
+commit. Set `PYTHON_BIN` to the absolute path to the existing
+`.venv/bin/python`. Keep the experiment checkout first on the Python import
+path and exclude ignored binaries in its import roots.
 
 Pre-build pins observed on Darwin arm64 (SHA-256):
 
@@ -136,30 +134,10 @@ hash yet. Record those after the authorized build, confirm only expected
 system dylibs with `otool -L`, and bind the exact executable digest before
 launch; an older linked probe cannot substitute.
 
-```sh
-set -e
-unset PLLM_OPENFHE_OPENMP_LIBRARY CXXFLAGS RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
-unset PLLM_OPENFHE_TEST_SUBSTITUTE_POST_MLP_REPLAY
-test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
-test "$(git rev-parse HEAD^{tree})" = "$REVIEWED_TREE"
-test -z "$(git status --porcelain)"
-test -z "$(git ls-files --others --ignored --exclude-standard -- python examples benchmarks/native/openfhe_refresh)"
-mkdir -p "$PWD/target"
-run="$(mktemp -d "$PWD/target/post-mlp-42.XXXXXXXX")"
-uv tool run --offline --from cmake==3.31.10 cmake -S benchmarks/native/openfhe_refresh \
-  -B "$run/ingress" -DCMAKE_BUILD_TYPE=Release -DOpenFHE_DIR="$OPENFHE_INSTALL/lib/OpenFHE"
-uv tool run --offline --from cmake==3.31.10 cmake --build "$run/ingress" --parallel 1
-PLLM_OPENFHE_PROBE_LIBDIR="$run/ingress" PLLM_OPENFHE_LIBDIR="$OPENFHE_INSTALL/lib" \
-  CARGO_TARGET_DIR="$run/cargo" cargo +1.85.1 build --offline --locked --release -j1 \
-  --manifest-path benchmarks/native/openfhe_refresh/Cargo.toml
-probe="$run/cargo/release/pllm-openfhe-refresh-probe"
-shasum -a 256 "$run/ingress/libpllm_openfhe_probe.a" "$probe" >&2
-otool -L "$probe" >&2
-```
-
 After artifact binding, run:
 
 ```sh
+unset PLLM_OPENFHE_TEST_SUBSTITUTE_POST_MLP_REPLAY
 test "$(shasum -a 256 "$probe" | cut -d ' ' -f 1)" = "$REVIEWED_PROBE_SHA256"
 TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 \
   VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
@@ -228,145 +206,32 @@ remain uncertified.
 
 ### Generated 42-bit CKKS identity floors
 
-After independent review and serial-slot assignment, use the reviewed SHA in a
-clean detached checkout (`REVIEWED_SOURCE`). Use the pinned serial OpenFHE
-install above (`OPENFHE_INSTALL`). Set `PYTHON_BIN` to the existing venv
-entry point as an absolute path ending in `/.venv/bin/python`; keep the symlink
-path so Python selects the venv.
+Use the [standard serial build](#build-the-serial-probe) at the intended
+commit. Set `PYTHON_BIN` to the absolute `.venv/bin/python` entry point.
+On Darwin, compile and run the header-only pipe watchdog to check nominal
+handoff and a post-ACK stall. It does not need OpenFHE or Cargo.
 
 ```sh
 set -e
-cd "$REVIEWED_SOURCE"
-test -z "$(git branch --show-current)"
-test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
-test "$(git rev-parse HEAD^{tree})" = "$REVIEWED_TREE"
-test -z "$(git status --porcelain)"
-test -z "$(git ls-files --others --ignored --exclude-standard -- python examples benchmarks/native/openfhe_refresh)"
-case "$PYTHON_BIN" in /*/.venv/bin/python) ;; *) exit 1 ;; esac
-case "$OPENFHE_INSTALL" in /*) ;; *) exit 1 ;; esac
-test -x "$PYTHON_BIN"
-unset PLLM_OPENFHE_OPENMP_LIBRARY CXX CXXFLAGS RUSTFLAGS CARGO_ENCODED_RUSTFLAGS PYTHONHOME PYTHONOPTIMIZE
-unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES
-mkdir -p "$PWD/target"
-run="$(mktemp -d "$PWD/target/identity-floor-42.XXXXXXXX")"
-export TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
-export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1
-"$PYTHON_BIN" - "$PYTHON_BIN" "$run" "$OPENFHE_INSTALL" <<'PY'
-import hashlib
-import os
-from pathlib import Path
-import subprocess
-import sys
-
-import numpy
-import psutil
-from psutil import _psutil_osx
-from examples.benchmarks import (
-    openfhe_ckks_continuation, openfhe_identity_floor_42, openfhe_post_mlp_42, openfhe_refresh_roles,
-)
-from pllm.runtime import benchmark_resources, host_swap
-
-checkout = Path.cwd()
-venv = Path(sys.argv[1]).parents[1]
-assert Path(sys.executable) == Path(sys.argv[1])
-assert Path(sys.prefix).resolve() == venv.resolve()
-for module, root in (
-    (openfhe_ckks_continuation, checkout / "examples/benchmarks"),
-    (openfhe_identity_floor_42, checkout / "examples/benchmarks"),
-    (openfhe_post_mlp_42, checkout / "examples/benchmarks"),
-    (openfhe_refresh_roles, checkout / "examples/benchmarks"),
-    (benchmark_resources, checkout / "python/pllm/runtime"),
-    (host_swap, checkout / "python/pllm/runtime"),
-    (numpy, venv),
-    (psutil, venv),
-    (_psutil_osx, venv),
-):
-    origin = Path(module.__file__).resolve()
-    assert origin.is_relative_to(root.resolve()), (module.__name__, origin)
-
-identity = openfhe_identity_floor_42
-run, install = map(Path, sys.argv[2:])
-source = checkout / "benchmarks/native/openfhe_refresh"
-watchdog = run / "pipe-admission-test"
-adapter = run / "ingress"
-cargo = run / "cargo"
-probe = cargo / "release/pllm-openfhe-refresh-probe"
-archive = adapter / "libpllm_openfhe_probe.a"
-cmake = ["uv", "tool", "run", "--offline", "--from", "cmake==3.31.10", "cmake"]
-gamma, operands = identity.fixture()
-quote = identity.resource_quote(sum(phase.nbytes for phase in operands))
-
-def campaign(resources):
-    def stage(name, seconds, argv, *, env=None, capture=False):
-        print(f"CKKS identity stage: {name}", file=sys.stderr, flush=True)
-        deadline = resources.operation_deadline(seconds)
-        # launch checks the phase's fresh headroom, pressure, and swap readings.
-        child = resources.launch(
-            subprocess.Popen, list(map(str, argv)), env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE if capture else sys.stderr,
-        )
-        output, _ = resources.communicate(child, timeout=resources.remaining(deadline))
-        if child.returncode:
-            raise subprocess.CalledProcessError(child.returncode, argv)
-        resources.retire()
-        return output
-
-    # Header-only: neither OpenFHE nor Cargo needed to compile this watchdog.
-    stage("watchdog compile", 30, [
-        "/usr/bin/clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
-        source / "pipe_admission_test.cpp", "-o", watchdog,
-    ])
-    stage("watchdog nominal and post-ACK stall", 10, [watchdog])
-    stage("CMake configure", 60, [
-        *cmake, "-S", source, "-B", adapter, "-DCMAKE_BUILD_TYPE=Release",
-        "-DCMAKE_CXX_COMPILER=/usr/bin/clang++", f"-DOpenFHE_DIR={install / 'lib/OpenFHE'}",
-    ])
-    stage("CMake adapter build", 600, [
-        *cmake, "--build", adapter, "--parallel", "1", "--target", "pllm_openfhe_probe",
-    ])
-    stage("Cargo link", 600, [
-        "cargo", "+1.85.1", "build", "--offline", "--locked", "--release", "-j1",
-        "--manifest-path", source / "Cargo.toml",
-    ], env={**os.environ, "PLLM_OPENFHE_PROBE_LIBDIR": str(adapter),
-            "PLLM_OPENFHE_LIBDIR": str(install / "lib"), "CARGO_TARGET_DIR": str(cargo)})
-
-    linkage = stage("linked dylibs", 10, ["/usr/bin/otool", "-L", probe], capture=True).decode()
-    print(linkage, file=sys.stderr, end="")
-    dylibs = [line.split()[0] for line in linkage.splitlines()[1:] if line.strip()]
-    if not dylibs or any(not lib.startswith(("/usr/lib/", "/System/Library/"))
-                         or "openfhe" in lib.lower() or "libomp" in lib.lower() for lib in dylibs):
-        raise RuntimeError("unexpected identity probe linkage")
-    stage("fresh artifact hashes", 10, ["/usr/bin/shasum", "-a", "256", archive, probe])
-    with probe.open("rb") as binary:
-        digest = hashlib.file_digest(binary, "sha256").hexdigest()
-
-    print("CKKS identity stage: linked generated run", file=sys.stderr, flush=True)
-    resources.observe(launch=True)
-    report = identity.measure_identity(probe, resources, gamma, operands)
-    with probe.open("rb") as binary:
-        if hashlib.file_digest(binary, "sha256").hexdigest() != digest:
-            raise RuntimeError("identity probe changed during run")
-    report["probe_sha256"] = digest
-    return report
-
-print(openfhe_ckks_continuation.supervise_ckks_control(
-    campaign, quote, stage_report=openfhe_ckks_continuation._encode_report,
-), end="")
-PY
+timeout 30 xcrun clang++ -std=c++17 -Wall -Wextra -Werror \
+  "$src/pipe_admission_test.cpp" -o "$run/pipe-admission-test"
+timeout 10 "$run/pipe-admission-test"
 ```
 
-The watchdog compiles independently with the standard Darwin C++ compiler.
-It must pass before CMake configuration or the Rust link. Use one shared
-`ExecutionResourceScope` from watchdog compile through final monitor join.
-Each tool launch requires fresh normal-pressure and launch-headroom admission
-under the unchanged identity floor (9,219,061,234 bytes); the same 1 GiB
-ongoing reserve, 8 GiB sampled aggregate cap and zero-swap baseline cover
-all stages, including retirement. The observer samples registered tools and
-their observed descendants; it cannot prove every short-lived fork was seen.
-The linked generated stage additionally keeps its 285-second workload budget.
-Failed admission, tool status, deadline, or unresolved process retirement
-blocks later stages and report publication. No output from this invocation
-replaces the retained `044f1d80` composed diagnostic.
+For the encrypted diagnostic, check `otool -L "$probe"` for system
+dylibs only and record its SHA-256. Keep that executable fixed for the run.
+
+```sh
+TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 \
+  VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
+  "$PYTHON_BIN" -Bs -m examples.benchmarks.openfhe_identity_floor_42 \
+  --openfhe-probe "$probe"
+```
+
+The benchmark supervises both roles through retirement with its existing
+285-second workload budget, 9,219,061,234-byte launch floor, 1 GiB ongoing
+reserve, 8 GiB sampled aggregate cap, normal pressure, and zero swap growth.
+The retained `044f1d80` composed diagnostic is a separate result.
 
 Each of two replicates runs both generated fixture phases in separate local
 client/evaluator process pairs with fresh keys. The evaluator echoes exact

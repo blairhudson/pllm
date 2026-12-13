@@ -48,6 +48,11 @@ and remove the file when done. Rebuild older wheels from Git history and the
 committed locks rather than keeping local copies. See [RELEASING.md](RELEASING.md)
 for publication.
 
+For the standalone OpenFHE experiment, use its
+[serial CMake and Cargo build](benchmarks/native/openfhe_refresh/README.md#build-the-serial-probe).
+Run benchmark admission, resource monitoring, and artifact checks at
+benchmark execution.
+
 ## Experiments and results
 
 Keep reusable experiment `.py` files in `examples/`, ordinary benchmark
