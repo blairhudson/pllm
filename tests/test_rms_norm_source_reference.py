@@ -7,6 +7,7 @@ import hashlib
 from itertools import product
 import json
 import math
+import os
 import struct
 
 import numpy as np
@@ -16,8 +17,8 @@ from safetensors.numpy import save_file
 from benchmarks.research.sigma_gate_up_envelope import coefficient_row
 from benchmarks.research.sigma_source_rmsnorm import SHARD, _bf16_code, _matrix_pin, _open_projection_source
 from pllm.runtime import checkpoint_shards, rms_norm_source_reference, source_io
+from pllm.runtime._authenticated_safetensors import _Bf16RowBinding, _Bf16RowRequest, _Bf16RowSpan
 from pllm.runtime._authenticated_source_file import _AuthenticatedSourceFile
-from pllm.runtime.delegated_source import _MetadataTensorStore
 from pllm.runtime.rms_norm_source_reference import (
     NormEpsilonError, NormGateUpPin, NormHandoffPin, NormMatrixPin, NormProducerPin, NormProjectionPhase,
     NormProjectionPin, NormSourceError, NormSourcePin, ProjectionInputBounds,
@@ -250,28 +251,31 @@ def _sign_projection(handoff, pin):
     ).hexdigest())
 
 
-def _projection_fixture(tmp_path, *, o_values=(2 / Q, -1 / Q)):
-    config, gamma = _fixture(tmp_path, intermediate_size=257)
+def _projection_fixture(tmp_path, *, o_values=(2 / Q, -1 / Q), same_shape=False):
+    inputs = WIDTH if same_shape else 257
+    o_column = 256 if same_shape else 1
+    config, gamma = _fixture(tmp_path, intermediate_size=inputs)
     source = _pin(config, gamma)
     handoff = _handoff(source)
-    handoff = replace(handoff, producer=_producer(handoff, down_shape=(WIDTH, 257)))
+    handoff = replace(handoff, producer=_producer(handoff, down_shape=(WIDTH, inputs)))
     o_key = "model.layers.0.self_attn.o_proj.weight"
     down_key = handoff.producer.down_weight
     o = np.zeros((WIDTH, WIDTH), dtype="bfloat16")
-    o[0, :2] = o_values
-    down = np.zeros((WIDTH, 257), dtype="bfloat16")
-    down[1, 0], down[1, -1] = -1 / (2 * Q), 3 / Q
+    o[0, [0, o_column]] = o_values
+    down = np.zeros((WIDTH, inputs), dtype="bfloat16")
+    down[1, 0], down[1, 256] = -1 / (2 * Q), 3 / Q
     down[2, :16] = 4
     save_file({WEIGHT: np.frombuffer(gamma, dtype="bfloat16"), o_key: o, down_key: down},
               tmp_path / "model.safetensors")
 
-    o_codes = struct.pack("<2h", *(math.floor(v * Q) for v in o_values))
-    o_codes += bytes(o.size * 2 - len(o_codes))
-    # Native down order traverses the complete first tile, then the final column.
+    o_codes = bytearray(o.size * 2)
+    for column, value in zip((0, o_column), o_values, strict=True):
+        struct.pack_into("<h", o_codes, 2 * column, math.floor(value * Q))
+    # Native down order traverses the complete first tile, then row 1 of tile 2.
     down_codes = bytearray(down.size * 2)
     struct.pack_into("<h", down_codes, 256 * 2, -1)
     struct.pack_into("<16h", down_codes, 2 * 256 * 2, *([4 * Q] * 16))
-    struct.pack_into("<h", down_codes, (WIDTH * 256 + 1) * 2, 3)
+    struct.pack_into("<h", down_codes, (WIDTH * 256 + min(256, inputs - 256)) * 2, 3)
     o_pin = NormMatrixPin(o_key, o.shape, "BF16", hashlib.sha256(o.tobytes()).hexdigest(),
                           hashlib.sha256(o_codes).hexdigest(), "output-input")
     down_pin = NormMatrixPin(down_key, down.shape, "BF16", hashlib.sha256(down.tobytes()).hexdigest(),
@@ -322,6 +326,105 @@ def test_candidate_pin_derivation_matches_independent_fixture_bytes(tmp_path):
     for word in (0x4100, 0x7F80, 0x7FC1):
         with pytest.raises(ValueError):
             _bf16_code(word)
+
+
+@pytest.mark.parametrize("fault", [None, "phase", "producer", "cross_role"])
+def test_generated_projection_source_checks_authenticated_o_and_down_rows(tmp_path, monkeypatch, fault):
+    # Same-shaped matrices make a cross-role swap distinguishable only by binding/content.
+    config, source, handoff, pin = _projection_fixture(tmp_path, same_shape=True)
+    shape = (896, 896)
+    o_name, down_name = "model.layers.0.self_attn.o_proj.weight", "model.layers.0.mlp.down_proj.weight"
+    inventory = ((WEIGHT, (896,), "BF16"), (o_name, shape, "BF16"), (down_name, shape, "BF16"))
+    o = _Bf16RowSpan("layer.0.o_proj", "decode", "weight", o_name, "BF16-LE-C", shape, 0, 1)
+    down = _Bf16RowSpan("layer.0.down_proj", "decode", "weight", down_name,
+                        "BF16-LE-C", shape, 1, 1)
+    # Frozen config, projection certificate, and shard pins; never derived from
+    # the shard under test. The shard SHA also matches a literal LE reconstruction.
+    binding = _Bf16RowBinding(
+        "a" * 40, bytes.fromhex("2efdc26b94ce1cc334ce50edec81de16b6a39a5501ba698979df74821c933d2d"),
+        bytes.fromhex("3c9fe39e10f54b5878bacffae61fa3bc9b391fd8ef7ee7fabe158e37dd3b113a"),
+        SHARD, 3213384, bytes.fromhex("9c8393f3312185ba519f6ebd40c2ed194a07cd2b585f31f34787126870ddc50d"),
+        inventory, (o, down),
+    )
+    if fault == "cross_role":
+        binding = replace(binding, spans=(replace(o, name=down.name), replace(down, name=o.name)))
+
+    # Generated semantic input for admission; no native lowering in this test.
+    def phase_plan(batch_tokens):
+        output = [1, batch_tokens, WIDTH]
+
+        def op(name, operator, *inputs, **attrs):
+            return dict(id=name, operator=operator, inputs=list(inputs), attributes=attrs,
+                        output_shape=output)
+
+        return {"operations": [
+            op("token_lookup", "embedding"),
+            op("layer.0.attention_hidden", "attention"),
+            op("layer.0.o_proj", "linear", "layer.0.attention_hidden", weight=pin.o.weight),
+            op("layer.0.attention_residual", "residual_add", "token_lookup", "layer.0.o_proj"),
+            op("layer.0.gated_multiply", "multiply"),
+            op("layer.0.down_proj", "linear", "layer.0.gated_multiply", weight=pin.down.weight),
+            op("layer.0.mlp_residual", "residual_add", "layer.0.attention_residual", "layer.0.down_proj"),
+            op(SITE, "rms_norm", "layer.0.mlp_residual", weight=WEIGHT,
+               weight_offset=0, epsilon="1.000000e-6"),
+        ]}
+
+    class GeneratedPlan:
+        def to_dict(self):
+            return {"prefill": phase_plan(2), "decode": phase_plan(1)}
+
+    monkeypatch.setattr(rms_norm_source_reference, "lower_model", lambda *_a, **_kw: GeneratedPlan())
+    if fault in ("phase", "producer"):
+        override = {"phase": "prefill"} if fault == "phase" else {"o": down.operation}
+        phases = (pin.phases[0], replace(pin.phases[1], **override))
+        pin = _sign_projection(handoff, replace(pin, phases=phases))
+
+    opens, retired, published = [], [], []
+    open_fd, close, consume = os.open, _AuthenticatedSourceFile.close, _Bf16RowRequest.consume
+
+    def track_open(path, *args, **kwargs):
+        opens.append(path)
+        return open_fd(path, *args, **kwargs)
+
+    def track_close(owner):
+        retired.append(close(owner))
+        return retired[-1]
+
+    def track_bundle(request, *args, **kwargs):
+        assert retired == [True]  # Full reader retired before row bundle.
+        frames = consume(request, *args, **kwargs)
+        assert retired == [True, True]
+        published.append(frames)
+        return frames
+
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(_AuthenticatedSourceFile, "close", track_close)
+    monkeypatch.setattr(_Bf16RowRequest, "consume", track_bundle)
+    with _open_projection_source(
+        tmp_path, digest=binding.shard_sha256, size=binding.shard_size, tensor_count=3,
+        header_limit=320, shapes={name: dims for name, dims, _ in inventory},
+        generated_row_binding=binding,
+    ) as store:
+        if fault in ("phase", "producer"):
+            with pytest.raises(NormSourceError, match="projection producer differs from its decode pin"):
+                admit_rms_norm_source(config, store, source, handoff=handoff, projections=pin)
+            assert not opens and not retired and not published
+            return
+        reference = admit_rms_norm_source(config, store, source, handoff=handoff, projections=pin)
+        assert reference.projections.o_rows[0] == (-1, 2)
+        assert reference.projections.down_rows[1] == (-1, 3)
+        for matrix, tiled in ((pin.o, False), (pin.down, True)):
+            assert _matrix_pin(store, matrix.weight, shape, tiled=tiled) == matrix
+        if fault == "cross_role":
+            with pytest.raises(ValueError, match="binding differs"):
+                store.check_generated_rows(reference)
+            assert len(opens) == 1 and retired == [True] and not published
+        else:
+            store.check_generated_rows(reference)
+            assert len(opens) == 2 and len(published) == 1
+            row_o, row_down = published[0]
+            assert row_o[:2] == b"\x00\x3a" and row_o[512:514] == b"\x80\xb9"
+            assert row_down[:2] == b"\x00\xb9" and row_down[512:514] == b"\x40\x3a"
 
 
 def test_projection_certificate_refuses_intermediate_overrun_even_when_sum_fits(tmp_path):
@@ -513,6 +616,8 @@ def test_admitted_store_preserves_raw_bytes_and_read_custody(tmp_path):
     store = checkpoint_shards._AdmittedTensorStore(tmp_path, {filename: identity}, specs)
     expected = admit_rms_norm_source(config, SafeTensorStore(tmp_path), pin)
     assert admit_rms_norm_source(config, store, pin) == expected
+    from pllm.runtime.delegated_source import _MetadataTensorStore
+
     with pytest.raises(NormSourceError, match="cannot import") as metadata_only:
         admit_rms_norm_source(config, _MetadataTensorStore(specs), pin)
     assert "metadata-only" in str(metadata_only.value.__cause__)

@@ -9,7 +9,7 @@ from hashlib import sha256
 from math import floor, isqrt, prod
 from pathlib import Path
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 import json
 import struct
@@ -18,7 +18,7 @@ from benchmarks.research import decoder_numeric_reference as decoder
 from benchmarks.research.maverick_numeric_encoding_oracle import decode_bf16, round_bf16_bits
 from pllm.runtime import source_io
 from pllm.runtime._authenticated_safetensors import (
-    _import_bound, _open_authenticated_shard, _parse_header,
+    _Bf16RowRequest, _Bf16RowSpan, _import_bound, _open_authenticated_shard, _parse_header,
 )
 from pllm.runtime._authenticated_source_file import _LEAF_BYTES, _SelectedFile
 from pllm.runtime.rms_norm_source_reference import (
@@ -59,7 +59,7 @@ PIN_TENSORS = {SOURCE.weight: (WIDTH,), O_KEY: (WIDTH, WIDTH), DOWN_KEY: (WIDTH,
 
 @contextmanager
 def _open_projection_source(snapshot, *, digest, size, tensor_count, header_limit, shapes,
-                            row_shapes=None):
+                            row_shapes=None, generated_row_binding=None):
     """Resolve the exact local lock name once; never consult a shard index."""
     locked_name = snapshot / SHARD
     path = locked_name.resolve(strict=True)
@@ -75,16 +75,37 @@ def _open_projection_source(snapshot, *, digest, size, tensor_count, header_limi
     calls += len(row_shapes)  # One independently admitted row per matrix.
     quote = replace(quote, range_calls=quote.range_calls + calls,
                     range_leaf_bytes=quote.range_leaf_bytes + 2 * calls * _LEAF_BYTES)
-    with _open_authenticated_shard(SHARD, row, quote, file_limit=size,
-                                   cancelled=None) as (owner, read):
-        specs = _parse_header(
-            SHARD, size, read,
-            lambda raw, label, _: source_io._checkpoint_json(raw, label),
-            lambda *_: True, tensor_count, header_limit,
-        )
+    with ExitStack() as stack:
+        opened = None
+
+        def open_store():
+            nonlocal opened
+            if opened is None:
+                owner, read = stack.enter_context(_open_authenticated_shard(
+                    SHARD, row, quote, file_limit=size, cancelled=None,
+                ))
+                specs = _parse_header(
+                    SHARD, size, read,
+                    lambda raw, label, _: source_io._checkpoint_json(raw, label),
+                    lambda *_: True, tensor_count, header_limit,
+                )
+                opened = owner, specs
+            return opened
+
+        request = None
+        if generated_row_binding is None:
+            open_store()
+        else:
+            # Keep the full reader lazy so semantic refusal never opens the shard.
+            request = _Bf16RowRequest(
+                generated_row_binding, row, logical_path=str(locked_name),
+                logical_identity=source_io._checkpoint_identity(locked_name),
+                header_limit=header_limit,
+            )
 
         class Store:
             def read_float_tensor_bytes(self, key, *, shape, dtype):
+                owner, specs = open_store()
                 spec = specs.get(key)
                 if (shapes.get(key) != shape or dtype != "BF16"
                         or spec is None or spec[1:3] != (shape, dtype)):
@@ -97,13 +118,46 @@ def _open_projection_source(snapshot, *, digest, size, tensor_count, header_limi
                 return self.read_float_tensor_bytes(key, shape=(width,), dtype=dtype)
 
             def read_float_matrix_row_bytes(self, key, *, shape, dtype, row):
+                owner, specs = open_store()
                 spec = specs.get(key)
                 if (row != 0 or row_shapes.get(key) != shape or dtype != "BF16"
                         or spec is None or spec[1:3] != (shape, dtype)):
                     raise TensorStoreError("matrix row metadata differs from its pin")
                 return owner.read_verified(spec[3], 2 * shape[1])
 
-        yield Store()
+            def check_generated_rows(self, reference):
+                """Finish the generated probe after full source and matrix admission."""
+                if (request is None or reference.pin.source != "fixture/generated-qwen2-norm"
+                        or reference.projections is None):
+                    raise ValueError("expected the generated projection fixture")
+                # The full gamma and projection certificate must already be admitted.
+                pin = reference.projections.pin
+                phase = next(item for item in pin.phases if item.phase == "decode")
+                binding = replace(
+                    generated_row_binding, revision=reference.pin.revision,
+                    config_sha256=bytes.fromhex(reference.pin.config_sha256),
+                    plan_sha256=bytes.fromhex(pin.commitment),
+                    spans=(
+                        _Bf16RowSpan(phase.o, phase.phase, "weight", pin.o.weight,
+                                     "BF16-LE-C", pin.o.shape, 0, 1),
+                        _Bf16RowSpan(phase.down, phase.phase, "weight", pin.down.weight,
+                                     "BF16-LE-C", pin.down.shape, 1, 1),
+                    ),
+                )
+                stack.close()
+                frames = request.consume(binding, generation=request.generation, grant=request.quote)
+                words = tuple(tuple(struct.unpack_from("<H", frame, 2 * col)[0]
+                                    for col in (0, 256)) for frame in frames)
+                if words != ((0x3A00, 0xB980), (0xB900, 0x3A40)):
+                    raise ValueError("generated projection BF16 words differ from their pins")
+                if tuple(tuple(map(_bf16_code, row)) for row in words) != ((2, -1), (-1, 3)):
+                    raise ValueError("generated projection floor-Q12 codes differ from their pins")
+
+        try:
+            yield Store()
+        finally:
+            if request is not None:
+                request.invalidate()
     if locked_name.resolve(strict=True) != path:
         raise ValueError("locked shard path changed before derivation completed")
 
