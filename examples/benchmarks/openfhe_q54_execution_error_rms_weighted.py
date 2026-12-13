@@ -85,10 +85,11 @@ def _centered_roots(residues, prime, slots):
 
 def _weighted_squared(words, supports, weights, *, upper):
     # Conversion followed by one ULP outward encloses each exact Q50 word.
-    # For each nonnegative row there are two multiplies and at most 895 adds
-    # on any summation path. All nonzero intermediates are normal binary64:
-    # the minimum nonzero exact squared product is 2^-134. With u=2^-53,
-    # (1±u)^897 is enclosed by 1±2^-42, also after taking reciprocals.
+    # For each nonnegative row, the first product's rounding contributes
+    # twice when squared, plus one rounding for the square and at most 895
+    # for additions on any summation path. All nonzero intermediates are
+    # normal binary64: the minimum nonzero exact squared product is 2^-134.
+    # With u=2^-53, (1±u)^898 is enclosed by 1±2^-42, even after reciprocation.
     # Apply that guard and round the final product outward as well.
     direction = np.inf if upper else -np.inf
     magnitudes = np.asarray(words, dtype=np.float64) / lift.S
