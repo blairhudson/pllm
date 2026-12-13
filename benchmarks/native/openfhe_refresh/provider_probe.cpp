@@ -514,6 +514,9 @@ enum class KeyStage : unsigned { Norm, Qkv, Repack, Attention, Mlp, Count };
 
 constexpr uint32_t q54_attention_index = 625;
 
+class GeneratedQ54Evaluator;
+class OwnedProbeFd;
+
 // Keep only the address and weak owner identity. Checking either alone
 // would admit an alias or a replacement at the same address.
 template <typename T>
@@ -605,14 +608,20 @@ public:
 private:
     const unsigned post_mlp_phases_;
     friend void check_stage_key_faults(const CryptoContext<DCRTPoly>&, const PrivateKey<DCRTPoly>&);
+    friend class GeneratedQ54Evaluator;
+
+    void require_attention_phase(const CryptoContext<DCRTPoly>& context, unsigned phase) const {
+        constexpr auto stages = static_cast<unsigned>(KeyStage::Count);
+        require(attention_phase_ == phase && phase < two_decode_phases &&
+                    next_ == phase * stages + static_cast<unsigned>(KeyStage::Attention) + 1 && context == context_,
+                "wrong continuation Attention key stage");
+    }
 
     // Dormant precondition for a future private post-repack issuer. These
     // witnesses originate at spool load, never from the registry at use.
     void require_loaded_attention_keys(const CryptoContext<DCRTPoly>& context, unsigned phase) const {
-        constexpr auto stages = static_cast<unsigned>(KeyStage::Count);
-        require(attention_phase_ == phase && phase < two_decode_phases &&
-                    next_ == phase * stages + static_cast<unsigned>(KeyStage::Attention) + 1 &&
-                    context == context_ && context->FindAutomorphismIndex(4) == q54_attention_index &&
+        require_attention_phase(context, phase);
+        require(context->FindAutomorphismIndex(4) == q54_attention_index &&
                     installed_.count(0) && installed_.count(q54_attention_index),
                 "wrong continuation Attention key stage");
         const auto& mult = Context::GetAllEvalMultKeys();
@@ -2268,14 +2277,14 @@ private:
     std::unique_ptr<Q54Custody> slot_;
 };
 
-template <typename ReadInput>
+template <typename ReadInput, typename AfterRepack = std::nullptr_t>
 void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedBlock& block,
                            const PackedPlan& plan, const std::vector<double>& diagonals,
                            std::vector<ResidentKV>& cache, std::size_t phase, bool final_phase,
                            const ReadInput& read_input, Ciphertext<DCRTPoly>* results,
                            std::vector<Ciphertext<DCRTPoly>> qkv = {}, ContinuationKeys* keys = nullptr,
                            GeneratedQ54Kv* sealed_kv = nullptr, const Q54Binding* kv_binding = nullptr,
-                           const Q54ParityRequest* parity = nullptr) {
+                           const Q54ParityRequest* parity = nullptr, const AfterRepack& after_repack = nullptr) {
     const bool composed = !qkv.empty();
     require(!sealed_kv || (kv_binding && keys && qkv.size() == 2 && block.heads == 2 && block.groups == 1 &&
                            block.evaluator_centered && block.continuation && block.extra_tower && cache.size() == 1),
@@ -2319,6 +2328,9 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
         }
         qkv.clear();
         keys->enter(KeyStage::Attention);
+    }
+    if constexpr (!std::is_same_v<AfterRepack, std::nullptr_t>) {
+        after_repack(plan, phase, keys, queries, cache);
     }
     std::vector<Ciphertext<DCRTPoly>> tiles(block.tiles());
     const auto head_coefficients = block.heads * PackedBlock::width * PackedBlock::width;
@@ -3139,18 +3151,34 @@ public:
         require(!fourfold_ || !rotation_parity_, "generated Q54 fourfold excludes rotation parity");
     }
 
-    // Dormant role seam: caller must supply an admission-bound session,
-    // the matching key owner and a bounded private reply transport.
+private:
+    friend void generated_q54_evaluator(OwnedProbeFd&, OwnedProbeFd&, OwnedProbeFd&, OwnedProbeFd&,
+                                        bool, bool, bool, bool, bool, bool);
+
+    struct Session {
+        ContinuationKeys& keys;
+        const GeneratedEpoch::Binding& confirmed;
+    };
+
+    struct PhaseLineage {
+        const Session& session;
+        const PackedPlan& attention;
+        uint32_t phase;
+        pllm::openfhe::RecordDigest source;
+    };
+
     // The receiving role must stage decoded outputs until all six succeed.
     void evaluate(ContinuationKeys& keys, std::istream& request, std::ostream& wire,
-                  const pllm::openfhe::RecordDigest& session, const std::function<void()>& close_request) {
+                  const GeneratedEpoch::Binding& confirmed, const std::function<void()>& close_request) {
         require(!spent_, "Q54 evaluator already spent");
         spent_ = true;
+        require(keys.tag() == confirmed.tag, "Q54 evaluator session key epoch differs");
+        const Session session{keys, confirmed};
         try {
-            pllm::openfhe::ReplySpool spool(q54_reply_transcript(context_, session, keys.tag(), fresh_tail_,
-                                                                rotation_parity_, fourfold_, early_value_));
+            pllm::openfhe::ReplySpool spool(q54_reply_transcript(context_, session.confirmed.session,
+                session.confirmed.tag, fresh_tail_, rotation_parity_, fourfold_, early_value_));
             for (uint32_t phase = 0; phase < two_decode_phases; ++phase) {
-                evaluate_phase(keys, request, spool, phase, session);
+                evaluate_phase(session, request, spool, phase);
             }
             spool.finish(request, wire, [&] {
                 require(kv_.empty(), "Q54 final KV custody is live");
@@ -3165,32 +3193,46 @@ public:
         }
     }
 
-private:
-    void evaluate_phase(ContinuationKeys& keys, std::istream& request, pllm::openfhe::ReplySpool& spool, uint32_t phase,
-                        const pllm::openfhe::RecordDigest& session) {
+    void evaluate_phase(const Session& session, std::istream& request, pllm::openfhe::ReplySpool& spool,
+                        uint32_t phase) {
         tail_retirement_.require_retired();
         pllm::openfhe::RecordDigest input{};
         auto residual = fresh_tail_
-            ? read_q54_request_operand(request, context_, keys.tag(), phase, Q54RequestOperand::FreshResidual, &input)
-            : evaluate_prefix(keys, request, phase, session, input);
-        evaluate_tail(keys, spool, phase, input, std::move(residual));
+            ? read_q54_request_operand(request, context_, session.confirmed.tag, phase, Q54RequestOperand::FreshResidual,
+                                        &input)
+            : evaluate_prefix(session, request, phase, input);
+        evaluate_tail(session.keys, spool, phase, input, std::move(residual));
     }
 
-    Ciphertext<DCRTPoly> evaluate_prefix(ContinuationKeys& keys, std::istream& request, uint32_t phase,
-                                         const pllm::openfhe::RecordDigest& session,
+    void check_repack_handoff(const PhaseLineage& lineage, const PackedPlan& attention, std::size_t phase,
+                              const ContinuationKeys* keys, const std::vector<Ciphertext<DCRTPoly>>& queries,
+                              const std::vector<ResidentKV>& cache) const {
+        require(!fresh_tail_ && phase == lineage.phase && phase < two_decode_phases &&
+                    &attention == &lineage.attention && &attention == &plan_.attention.at(phase) &&
+                    keys == &lineage.session.keys && keys->tag() == lineage.session.confirmed.tag,
+                "Q54 repack handoff lineage differs");
+        keys->require_attention_phase(context_, lineage.phase);
+        require(queries.size() == q54_block.heads && cache.size() == q54_block.groups &&
+                    queries[0] && queries[1] && cache[0].key && cache[0].value && !cache[0].negative_anchor,
+                "Q54 repack handoff is missing an owner");
+    }
+
+    Ciphertext<DCRTPoly> evaluate_prefix(const Session& session, std::istream& request, uint32_t phase,
                                          pllm::openfhe::RecordDigest& request_digest) {
+        auto& keys = session.keys;
         const auto& context = context_;
         require(kv_.empty() == (phase == 0), "Q54 prefix ownership differs");
-        const auto& epoch = keys.tag();
+        const auto& epoch = session.confirmed.tag;
         pllm::openfhe::RecordDigest source{}, skip{};
         const auto binding = q54_binding(q54_generated_plan_digest, epoch, phase, Q54Custody::Kind::Kv);
         keys.enter(KeyStage::Norm);
         std::vector<Ciphertext<DCRTPoly>> input;
         input.push_back(read_q54_request_operand(request, context, epoch, phase, Q54RequestOperand::Source, &source));
+        const PhaseLineage lineage{session, plan_.attention.at(phase), phase, source};
         // Only a pinned full plan and its verified source frame can mint this claim.
         std::optional<Q54ParityClaim> parity;
         if (rotation_parity_ && phase == 0) {
-            parity.emplace(Q54ParityLineage{&plan_.attention[0], &keys, session, source});
+            parity.emplace(Q54ParityLineage{&lineage.attention, &keys, session.confirmed.session, lineage.source});
         }
         auto normalized = evaluate_packed_plan(context, plan_.normalization[phase], std::move(input), true);
         keys.enter(KeyStage::Qkv);
@@ -3209,20 +3251,23 @@ private:
             return read_q54_request_operand(request, context, epoch, phase, Q54RequestOperand::Skip, &skip);
         };
         Ciphertext<DCRTPoly> residual;
-        const auto& attention = plan_.attention[phase];
         std::optional<Q54ParityRequest> rotation;
         if (parity) {
-            rotation.emplace(Q54ParityRequest{*parity, session, source});
+            rotation.emplace(Q54ParityRequest{*parity, session.confirmed.session, lineage.source});
         }
-        evaluate_packed_block(context, block, attention, plan_.output_projection, cache, phase,
+        const auto after_repack = [&](const PackedPlan& attention, std::size_t repack_phase,
+                                      const ContinuationKeys* active_keys, const auto& queries, const auto& resident) {
+            check_repack_handoff(lineage, attention, repack_phase, active_keys, queries, resident);
+        };
+        evaluate_packed_block(context, block, lineage.attention, plan_.output_projection, cache, phase,
                               final_phase, read_skip, &residual, std::move(qkv), &keys, &kv_, &binding,
-                              rotation ? &*rotation : nullptr);
+                              rotation ? &*rotation : nullptr, after_repack);
         if (parity) {
             parity->require_passed();
         }
         require(kv_.empty() == final_phase && !cache[0].key && !cache[0].value,
                 "Q54 KV retirement differs");
-        request_digest = pllm::openfhe::bind_q54_reply_inputs(source, skip);
+        request_digest = pllm::openfhe::bind_q54_reply_inputs(lineage.source, skip);
         return residual;
     }
 
@@ -3465,7 +3510,7 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     const auto binding = epoch.bind_evaluator_session(admission_binding, request, reply.stream());
     {
         ContinuationKeys keys(request, context, indices, fresh_tail ? two_decode_phases : 0, binding.tag);
-        evaluator.evaluate(keys, request, reply.stream(), binding.session,
+        evaluator.evaluate(keys, request, reply.stream(), binding,
             [&] { receive_fd.close_checked("could not close generated Q54 request descriptor"); });
     }
     require_no_evaluation_keys();

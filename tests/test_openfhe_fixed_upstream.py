@@ -1035,8 +1035,11 @@ def test_q54_attention_key_witness_stays_private_and_spool_bound():
     keys = source.split("class ContinuationKeys {", 1)[1].split("\n};", 1)[0]
     assert source.count("require_loaded_attention_keys(") == 1
     assert keys.index("private:") < keys.index("void require_loaded_attention_keys(")
+    phase = keys.split("void require_attention_phase(", 1)[1].split("\n    }", 1)[0]
+    for guard in ("attention_phase_ == phase", "phase * stages", "context == context_"):
+        assert guard in phase
     check = keys.split("void require_loaded_attention_keys(", 1)[1].split("\n    }", 1)[0]
-    for guard in ("attention_phase_ == phase", "phase * stages", "context->FindAutomorphismIndex(4)",
+    for guard in ("require_attention_phase(context, phase)", "context->FindAutomorphismIndex(4)",
                   "loaded_relin_.matches(relin_key, 1)", "loaded_attention_rotation_.matches(rotation->second, 1)",
                   "rotation->second->GetKeyTag() == tag()"):
         assert guard in check
@@ -1058,6 +1061,37 @@ def test_q54_attention_key_witness_stays_private_and_spool_bound():
     assert replace.index("spool_.load(id)") < replace.index("loaded_attention_rotation_.record(key)")
     ingress = (native / "eval_key_ingress.cpp").read_text().split("KeySpool::Key KeySpool::load(", 1)[1]
     assert ingress.index("hash.finish() == record.digest") < ingress.index("return key;")
+
+
+def test_q54_repack_handoff_uses_verified_lexical_lineage():
+    provider = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh/provider_probe.cpp"
+    source = provider.read_text()
+    role = source.split("[[maybe_unused]] void generated_q54_evaluator(", 1)[1].split("\n}", 1)[0]
+    assert (role.index("epoch.bind_evaluator_session(")
+            < role.index("ContinuationKeys keys(request, context, indices, fresh_tail ? two_decode_phases : 0, binding.tag)")
+            < role.index("evaluator.evaluate(keys, request, reply.stream(), binding,"))
+    evaluator = source.split("class GeneratedQ54Evaluator {", 1)[1].split("\n};", 1)[0]
+    assert evaluator.index("private:") < evaluator.index("void evaluate(")
+    assert "keys.tag() == confirmed.tag" in evaluator
+    assert "const Session session{keys, confirmed}" in evaluator
+    assert "session.confirmed.session," in evaluator
+    assert "std::shared_ptr" not in evaluator
+    prefix = evaluator.split("Ciphertext<DCRTPoly> evaluate_prefix(", 1)[1].split("\n    }", 1)[0]
+    assert (prefix.index("Q54RequestOperand::Source, &source")
+            < prefix.index("const PhaseLineage lineage{session, plan_.attention.at(phase), phase, source}")
+            < prefix.index("check_repack_handoff(lineage, attention, repack_phase, active_keys, queries, resident)")
+            < prefix.index("bind_q54_reply_inputs(lineage.source, skip)"))
+    handoff = evaluator.split("void check_repack_handoff(", 1)[1].split("\n    }", 1)[0]
+    for guard in ("!fresh_tail_", "phase == lineage.phase", "&attention == &plan_.attention.at(phase)",
+                  "keys == &lineage.session.keys", "keys->tag() == lineage.session.confirmed.tag",
+                  "keys->require_attention_phase(context_, lineage.phase)",
+                  "queries[0] && queries[1] && cache[0].key && cache[0].value"):
+        assert guard in handoff
+    packed = source.split("void evaluate_packed_block(", 1)[1].split("\n}", 1)[0]
+    assert (packed.index("qkv.clear()") < packed.index("keys->enter(KeyStage::Attention)")
+            < packed.index("after_repack(plan, phase, keys, queries, cache)")
+            < packed.index("const auto key = state.negative_anchor"))
+    assert "remap_q54_delayed_attention" not in evaluator
 
 
 def test_q54_bound_source_assumptions_refuse_region_drift():
