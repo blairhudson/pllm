@@ -770,7 +770,9 @@ class _LaunchEpisode:
                     return status
                 time.sleep(min(self.scope.policy.interval_seconds, self.scope.remaining(bound)))
 
-    def _reap_child(self, pid, deadline, *, expected=None):
+    def _reap_child(self, pid, deadline=None, *, expected=None):
+        if deadline is None:
+            deadline = self.scope.operation_deadline(_POLICY_CLEANUP_SECONDS)
         self.scope.remaining(deadline)
         waited, status = os.waitpid(pid, os.WNOHANG)
         if waited == pid:
@@ -1777,7 +1779,9 @@ class ExecutionResourceScope:
                 raise ResourcePolicyViolation("owned child exit status unavailable")
             self._require_exact_child_exit()
             self.remaining(deadline)
-            wait.bind(owner._reap_child, pid, deadline, expected=expected)
+            # Once claimed, this wait cannot be replayed. Use the cleanup
+            # budget for the reap, even if the work cutoff passes on entry.
+            wait.bind(owner._reap_child, pid, expected=expected)
             result = self._scopefull.run(wait)
         self.remaining(deadline)
         return result

@@ -737,9 +737,11 @@ and four plan copies stay charged. Peak and scratch estimates stay unchanged.
 
 Q54 reserves the scope's existing 30 seconds inside the supervisor's absolute
 deadline. Plan verification, launch, duplex I/O through EOF, and exit
-acknowledgement use the earlier work cutoff; retirement and monitor stop/join
-keep the original deadline. A window with no work time refuses before launch.
-These are cooperative deadlines; they do not preempt a blocking OS call.
+observation use the earlier work cutoff. Once the one-use wait is claimed,
+the reap uses the bounded cleanup deadline, as do retirement and monitor
+stop/join; the work cutoff is checked again after acknowledgement. A window
+with no work time refuses before launch. These are cooperative deadlines;
+they do not preempt a blocking OS call.
 
 SIGCHLD must stay at `SIG_DFL`, and the resource scope must be the sole reaper.
 The direct-child mode reuses the scope's wait lock and non-reaping `waitid`

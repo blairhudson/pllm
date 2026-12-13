@@ -1808,6 +1808,7 @@ def test_ckks_command_deadline_caps_retirement_and_vetoes_late_report(machine, m
     "ok", "stall", "role_status_wait", "launch_cutoff", "short_window", "sigchld",
     "cached_zero", "lost_status", "lost_reap", "missing_birth", "wrong_pid",
     "bad_status", "wrong_reap", "changed_exit", "nonzero", "terminal_veto",
+    "status_cutoff", "reap_cutoff", "reap_cutoff_echild",
 ])
 def test_q54_exact_exit_and_reserved_retirement(machine, monkeypatch, fault):
     from examples.benchmarks import openfhe_refresh_roles as roles
@@ -1843,13 +1844,15 @@ def test_q54_exact_exit_and_reserved_retirement(machine, monkeypatch, fault):
             raise ChildProcessError("ECHILD")
         if fault in {"stall", "role_status_wait"}:
             return None
+        if fault == "status_cutoff":
+            m.now = 60
         return NS(si_pid=pid + (fault == "wrong_pid"), si_code=1,
                   si_status=None if fault == "bad_status" else 7 if fault == "nonzero" else 0)
 
     def waitpid(pid, options):
         assert options == 2 and pid == 200
         native.append(("reap", m.now))
-        if fault == "lost_reap":
+        if fault in {"lost_reap", "reap_cutoff_echild"}:
             entry.launches.process.returncode = 0  # Even a cached zero is not evidence.
             raise ChildProcessError("ECHILD")
         if fault == "lost_status":
@@ -1871,6 +1874,19 @@ def test_q54_exact_exit_and_reserved_retirement(machine, monkeypatch, fault):
 
     m.hooks["popen_registered"] = launch_setup
 
+    if fault in {"reap_cutoff", "reap_cutoff_echild"}:
+        reap_child = resources._LaunchEpisode._reap_child
+
+        def cross_cutoff(owner, pid, *args, **kwargs):
+            record = owner.records["wait"]
+            assert m.now == 59 and record.started and not record.action_ack
+            assert m.processes[pid].zombie and m.processes[pid].exists
+            m.now = 60
+            assert scope.remaining(scope.command_deadline) == 30
+            return reap_child(owner, pid, *args, **kwargs)
+
+        monkeypatch.setattr(resources._LaunchEpisode, "_reap_child", cross_cutoff)
+
     def measure(resources_scope):
         cutoff = resources_scope.child_work_deadline(90)
         assert cutoff == 60 and resources_scope.command_deadline == 90
@@ -1883,6 +1899,8 @@ def test_q54_exact_exit_and_reserved_retirement(machine, monkeypatch, fault):
             owner.birth = None
         if fault == "cached_zero":
             child.returncode = 0
+        if fault in {"reap_cutoff", "reap_cutoff_echild", "status_cutoff"}:
+            m.processes[child.pid].zombie = True
 
         if fault in {"stall", "role_status_wait"}:
             registered = {}
@@ -1923,6 +1941,14 @@ def test_q54_exact_exit_and_reserved_retirement(machine, monkeypatch, fault):
     if fault == "ok":
         run()
         assert published == [b"private"]
+    elif fault == "reap_cutoff_echild":
+        with pytest.raises(ChildProcessError, match="ECHILD"):
+            run()
+        assert published == []
+    elif fault in {"status_cutoff", "reap_cutoff"}:
+        with pytest.raises(resources.ResourcePolicyViolation, match="shared terminal deadline expired"):
+            run()
+        assert published == []
     else:
         with pytest.raises((RuntimeError, ChildProcessError)):
             run()
@@ -1938,6 +1964,22 @@ def test_q54_exact_exit_and_reserved_retirement(machine, monkeypatch, fault):
         assert native.count(("reap", 59)) == 1
         assert not entry.launches.records["wait"].action_ack
         assert entry.state == "QUARANTINED"
+    if fault in {"status_cutoff", "reap_cutoff", "reap_cutoff_echild"}:
+        signals = [("signal", signal.SIGTERM), ("signal", signal.SIGKILL)]
+        expected = [("observe", 200)]
+        if fault == "status_cutoff":
+            expected += signals  # No wait record claimed; ordinary cleanup reaps.
+        expected += [("reap", 60)]
+        if fault == "reap_cutoff_echild":
+            expected += signals  # No second reap after the ambiguous syscall.
+        assert native == expected
+        assert ("monitor-join", 30) in m.events and scope.monitor_exited
+        assert entry.records["monitor_stop"].action_ack and entry.records["monitor_join"].action_ack
+        reaped = fault != "reap_cutoff_echild"
+        assert entry.launches.records["wait"].action_ack == reaped
+        assert entry.records["retire"].action_ack == reaped
+        assert m.processes[200].exists != reaped
+        assert entry.state == ("RELEASED" if reaped else "QUARANTINED")
     if fault in {"cached_zero", "missing_birth"}:
         assert not any(action in {"observe", "reap"} for action, _ in native)
     assert not any(event[0] == "wait" for event in m.events if isinstance(event, tuple))
