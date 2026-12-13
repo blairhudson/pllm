@@ -548,13 +548,13 @@ def test_remaining_noise_exact_site_charges_and_physical_use_counts():
         exact[site] += F(n * (1 + s), 2) / public.scale(out)
     exact[73] = F(n // 2 + 500 * s) / public.scale(34)
     noise = window.EarlyNoise(F(1, 200_000), F(1, 100_000), 500, "generic")
-    charges, rotation, uses = window._early_noise_charges(public, noise)
+    charges = window._early_noise_charges(public, noise)
     assert charges == {i: window._fixed(e)[1] for i, e in exact.items()}
     assert 101 not in charges and 102 not in charges and 103 not in charges
-    assert rotation == window._fixed(switch(32) / public.scale(32))[1]
+    rotation = window._fixed(switch(32) / public.scale(32))[1]
+    assert window._early_rotation_radii(public, noise, None, 2) == (12 * rotation,) * 2
     assert window.EARLY_ROUTES == ((76, 0, 4), (78, 0, 2), (79, 0, 2), (81, 0, 1),
                                    (81, 1, 1), (81, 2, 1), (81, 3, 1))
-    assert uses == 12
     shortened = dict(zip(range(76, 83), window.WINDOW, strict=True))
     shortened[81] = (5, 80, 4)
     assert window._early_rotation_uses(shortened.__getitem__) != window.EARLY_ROUTES
@@ -565,7 +565,7 @@ def test_remaining_noise_zero_recovery_and_upstream_mixed_terms(monkeypatch):
     public = window.parameters.public_profile()
     prior = window._early_alignment_window(clear, public, (500, 500))
     zero = window.EarlyNoise(F(0), F(0), "zero", F(0))
-    monkeypatch.setattr(window, "_early_noise_charges", lambda *args: (dict.fromkeys((69, 73, 74, 75), 0), 0, 12))
+    monkeypatch.setattr(window, "_early_noise_charges", lambda *args: dict.fromkeys((69, 73, 74, 75), 0))
     assert window._early_alignment_window(clear, public, (500, 500), noise=zero) == prior
 
     envelope, *_ = window._early_slots(clear, public)
@@ -582,20 +582,53 @@ def test_remaining_noise_zero_recovery_and_upstream_mixed_terms(monkeypatch):
     assert any(sum(ab) + sum(z) > sum(x) + sum(y) for z, x, y, ab in zip(*outputs, strict=True))
 
 
+def test_routed_ssa82_charge_keeps_slot_identity_and_rejects_double_charge():
+    public = window.parameters.public_profile()
+    clear = window._clear_heads()[0]
+    uniform = window.EarlyNoise(F(1, 200_000), F(1, 100_000), 500, F(1, 20_000))
+    routed = replace(uniform, rotation=None)
+    omitted = replace(uniform, rotation=F(0))
+    modes = (500, 500)
+
+    def run(noise, radii=None):
+        return window._early_alignment_window(clear, public, modes, noise=noise, routed82=radii)
+
+    _, _, before = run(omitted)
+    size = len(before)
+    all_equal = window._early_rotation_radii(public, uniform, None, size)
+    assert run(routed, all_equal) == run(uniform)
+    assert run(routed, (0,) * size) == run(omitted)
+    # A bound folded from a single physical replica, even at a padding
+    # slot, enters the factor path here without broadcasting onto other slots.
+    single = (0,) * (size - 1) + (all_equal[-1],)
+    _, _, after = run(routed, single)
+    assert after[:-1] == before[:-1]
+    assert after[-1] > before[-1]
+    for malformed in (None, single[:-1], single[:-1] + (-1,), single[:-1] + (True,)):
+        with pytest.raises(ValueError, match="invalid all-replica routed SSA82 radii"):
+            run(routed, malformed)
+    with pytest.raises(ValueError, match="cannot combine routed and uniform"):
+        run(uniform, single)
+    with pytest.raises(ValueError, match="require the slotwise suffix"):
+        window._early_alignment_rows(None, (), (), public, 0, modes, noise=routed, routed82=(single,))
+
+
 def test_remaining_noise_slotwise_sweep_crosses_row_gate(pinned_budgets):
     replay = window.base.generated_replay()
     clear = window._clear_heads()
     public = window.parameters.public_profile()
     switch = window._q29_switch_l2(public, (27, 2))
 
-    def sweep(rotation, c73=500):
+    def sweep(rotation, c73=500, routed82=None):
         noise = window.EarlyNoise(F(1, 200_000), F(1, 100_000), c73, rotation)
         rows = window._early_alignment_rows(replay, clear, pinned_budgets, public, switch, (500, 500),
-                                            slotwise=True, noise=noise)
+                                            slotwise=True, noise=noise, routed82=routed82)
         assert len(rows) == 6
         return max(rows)
 
-    results = [sweep(F(r, 20_000)) for r in range(4)]
+    uniform = window.EarlyNoise(F(1, 200_000), F(1, 100_000), 500, F(1, 20_000))
+    same_routed = tuple(window._early_rotation_radii(public, uniform, None, len(b.slots)) for b in pinned_budgets)
+    results = [sweep(F(0)), sweep(None, routed82=same_routed), sweep(F(1, 10_000)), sweep(F(3, 20_000))]
     assert list(map(window.base._ceil_units, results[:3])) == [633799253, 766751985, 918146643]
     assert results[0] < results[1] < results[2] < window.GATE < results[3]
     assert sweep("generic") > window.GATE

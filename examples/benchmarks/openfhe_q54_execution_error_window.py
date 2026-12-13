@@ -972,13 +972,13 @@ class EarlyNoise:
     e54: F
     e68: F
     c73: int | str
-    rotation: F | str  # "generic" or independent conditional sup per physical switch
+    rotation: F | str | None  # generic, uniform diagnostic, or externally routed
 
 
 def _early_noise_charges(public, noise):
     """Named injections in output-scale units; omit only in the matched zero control."""
     if noise is None:
-        return {}, 0, 0
+        return {}
     charges = {i: _switch_at(public, n, public.q[n - 1][0] * public.scale(n - 1)) for i, n in EARLY_RELIN}
     for i, n in EARLY_DROP:
         sup, norm = _remainder_split(noise.c73 if i == 73 else "generic", public.scale(n))
@@ -986,9 +986,28 @@ def _early_noise_charges(public, noise):
         charges[i] = charges.get(i, 0) + sup + norm
     for i in EARLY_ADD:
         charges[i] = base.E
-    rotation = (_switch_at(public, 32, public.scale(32)) if noise.rotation == "generic"
-                else base._snapshot_radius(noise.rotation, "expected exact nonnegative physical-switch cap"))
-    return {i: _fixed(e)[1] for i, e in charges.items()}, _fixed(rotation)[1], sum(n for _, _, n in EARLY_ROUTES)
+    return {i: _fixed(e)[1] for i, e in charges.items()}
+
+
+def _early_rotation_radii(public, noise, routed82, slots):
+    """Q50 SSA82 radii after routing, folded by max over every physical replica.
+
+    The supplying arm must route at full orbit extent before folding by
+    j % slots, and cover both signs (or prove conjugate-magnitude symmetry).
+    These are conditional radii, not evidence of that calculation.
+    """
+    if noise is None or noise.rotation is not None:
+        base.prior.require(routed82 is None, "cannot combine routed and uniform SSA82 charges")
+        if noise is None:
+            return (0,) * slots
+        per_switch = (_switch_at(public, 32, public.scale(32)) if noise.rotation == "generic"
+                      else base._snapshot_radius(noise.rotation, "expected exact nonnegative physical-switch cap"))
+        uses = sum(n for _, _, n in EARLY_ROUTES)
+        return (_fixed(per_switch)[1] * uses,) * slots
+    base.prior.require(type(routed82) is tuple and len(routed82) == slots
+                       and all(type(x) is int and x >= 0 for x in routed82),
+                       "missing or invalid all-replica routed SSA82 radii")
+    return routed82
 
 
 def _early_input_increments(clear, public, envelope, noise, charges, r75, drift75):
@@ -1016,18 +1035,19 @@ def _early_input_increments(clear, public, envelope, noise, charges, r75, drift7
     return tuple(result)
 
 
-def _early_alignment_window(clear, public, modes, *, noise=None):
+def _early_alignment_window(clear, public, modes, *, noise=None, routed82=None):
     public = _checked_public(public)
     envelope, k, slots = _early_slots(clear, public)
     mode75, mode89 = modes
     r75, _ = _early_alignment(public, 34, 33, mode75)
     r89, align89 = _early_alignment(public, 32, 31, mode89)
+    rotation82 = _early_rotation_radii(public, noise, routed82, len(slots))
     if noise is None and r75 == r89 == 0:
         return (envelope.caps, envelope.w), (0, 0), (0,) * len(slots)
+    charges = _early_noise_charges(public, noise)
     g75, g86, g89, g90, g93, g94 = (_mag(_fixed(public.product_drift(q))) for q in (33, 32, 31, 31, 30, 32))
     e74 = _fixed(envelope.e74)[1]
     # r75 is injected after alignment but before multiplication by SSA74.
-    charges, rotation, uses = _early_noise_charges(public, noise)
     if noise is None:
         input75 = tuple(_increment_gain((_positive_mul(s.x74, r75), _positive_mul(e74, r75)), g75) for s in slots)
     else:
@@ -1044,7 +1064,7 @@ def _early_alignment_window(clear, public, modes, *, noise=None):
     for j, slot in enumerate(slots):
         routed = tuple(input75[(j + offset) % size] for offset in ROUTES)
         h = tuple(map(sum, zip(*routed, strict=True)))
-        h = h[0], h[1] + uses * rotation
+        h = h[0], h[1] + rotation82[j]
         a84, a85, _, a87, a88, a89, _, a92, a93, b = slot.factor
         e84 = inject(h, 84)
         e86 = inject(_increment_gain(_increment_product(a84, a84, e84, e84), g86), 86)
@@ -1209,10 +1229,15 @@ def _sensitivity_inputs(replay, clear, budgets, public, *, drift, encoder, early
     return tuple(zip(clear, replay.heads, budgets, caps, strict=True))
 
 
-def _early_alignment_rows(replay, clear, budgets, public, q29_switch, modes, *, slotwise=False, noise=None):
+def _early_alignment_rows(replay, clear, budgets, public, q29_switch, modes, *, slotwise=False,
+                          noise=None, routed82=None):
+    """Accept per-head routed radii in generated replay (prefix, head) order."""
+    base.prior.require(routed82 is None or slotwise, "routed SSA82 radii require the slotwise suffix")
+    if routed82 is None:
+        routed82 = (None,) * len(replay.heads)
     heads = []
-    for generated, head, budget in zip(clear, replay.heads, budgets, strict=True):
-        caps, early, slots = _early_alignment_window(generated, public, modes, noise=noise)
+    for generated, head, budget, routed in zip(clear, replay.heads, budgets, routed82, strict=True):
+        caps, early, slots = _early_alignment_window(generated, public, modes, noise=noise, routed82=routed)
         heads.append(_sensitivity_head(generated, head, budget, caps, (500, 500, 500),
                                        public=public, q29_switch=q29_switch, early=early,
                                        slots=slots if slotwise else None))
@@ -1275,7 +1300,8 @@ def _remaining_noise(replay, clear, budgets, public, q29_switch):
     print("Generated SSA69–101 remaining noise: conditional e54=5e-6, e68=1e-5, V=1e-5, "
           "five existing centered C=500 caps, generic new drops except stated C73.")
     print("Seven physical Q32 +4 switches; 12 uses after partial sums at SSA82. "
-          "Zero rotation cap is an omission control.")
+          "Uniform caps are sensitivity only: the unsigned P-lift bias is root dependent. "
+          "Zero is an omission control.")
     for c73, rotation in ((500, F(0)), (500, F(1, 20_000)), (500, F(1, 10_000)), (500, F(3, 20_000)),
                           (500, "generic"), ("generic", F(1, 20_000))):
         noise = EarlyNoise(F(5, 10**6), F(1, 10**5), c73, rotation)
