@@ -17,11 +17,11 @@ with patch.object(sys, "path", [str(BENCHMARKS), *sys.path]):
     )
     from puma_i64le_checked_cursor import (
         check_prefixes, checked_scan, cursor_lanes, cursor_quote, cursor_replay,
-        generated, pinned, trace_pass,
+        expected_pass, fixture_breakdown, generated, pinned, trace_pass,
     )
     from puma_i64le_row_span_quote import Debit, scan
     from puma_scanner_geometry import FRAME_WORDS
-    from puma_verified_frame_lender import Refused
+    from puma_verified_frame_lender import BackingSponsor, Refused
 
 
 class BatchedRawTests(unittest.TestCase):
@@ -114,35 +114,121 @@ class BatchedRawTests(unittest.TestCase):
             self.assertIsNotNone(source.use(scope, "readout"))
             self.assert_retired(source, scope, files, source.debit.spent)
 
-    def test_backing_retirement_failure_or_cancellation_blocks_publication(self):
+    def test_backing_retirement_and_exact_readout_prefix(self):
         length = len(self.tied.reference.encoded)
-        for failure in ("cancelled", "backing retirement"):
-            with self.subTest(failure=failure):
-                observed_files = []
-
-                def cancelled():
-                    return failure == "cancelled" and bool(observed_files) and all(
-                        file.closed for file in observed_files
-                    )
-
-                with traversal([self.tied], batched=True, cancel=cancelled) as (source, scope, files):
-                    observed_files.extend(files[0])
+        for case in ("before", "after", "no confirmation", "cancelled", "success"):
+            with self.subTest(case=case):
+                sponsor = BackingSponsor()
+                cancelled = False
+                unconfirmed = case in ("before", "no confirmation")
+                with traversal([self.tied, self.tail], batched=True, sponsor=sponsor,
+                               cancel=lambda: cancelled) as (source, scope, files):
                     source.adopt(scope, 0)
+                    source.adopt(scope, 1)
                     source.finish(scope)
                     self.assertIsNone(source.use(scope, "lookup"))
                     before = source.debit.spent
-                    close = source._stack.close
+                    first, second = files[0][1], files[1][1]
+                    close = first.close
+                    owner = source._backing
 
                     def retire():
-                        close()
-                        if failure == "backing retirement":
-                            raise OSError("injected retirement failure")
+                        nonlocal cancelled
+                        self.assertTrue(source.debit.retired)
+                        self.assertEqual(sponsor.owners, (owner,))
+                        if case == "before":
+                            raise OSError("before close")
+                        if case != "no confirmation":
+                            close()
+                        sponsor.confirm_releases()
+                        self.assertTrue(sponsor.holds(owner))
+                        if case == "after":
+                            raise OSError("after close")
+                        cancelled = case == "cancelled"
 
-                    with patch.object(source._stack, "close", side_effect=retire) as close_once:
-                        with self.assertRaisesRegex(Refused, failure):
-                            source.use(scope, "readout")
-                        self.assert_retired(source, scope, files, before + fixture_work(length, SLAB_BYTES))
+                    with patch.object(first, "close", side_effect=retire) as close_once:
+                        with trace_pass(source, (*files[0], *files[1])) as events:
+                            if case == "success":
+                                lookup, readout = source.use(scope, "readout")
+                                self.assertEqual(lookup, readout)
+                            else:
+                                reason = "cancelled" if case == "cancelled" else "backing retirement"
+                                with self.assertRaisesRegex(Refused, reason):
+                                    source.use(scope, "readout")
+                            with self.assertRaisesRegex(Refused, "retired traversal"):
+                                source.use(scope, "readout")
+                        source.close()
                         close_once.assert_called_once_with()
+                    self.assertTrue(second.closed)  # a failed first close cannot strand a later backing
+                    self.assertEqual(first.closed, not unconfirmed)
+                    expected = expected_pass("readout", length, SLAB_BYTES)
+                    expected["close_attempts"] = 2
+                    expected["backings_retired"] = 1 if unconfirmed else 2
+                    expected["owner_retirements"] = 0 if unconfirmed else 1
+                    self.assertEqual(events, expected)
+                    units = sum(fixture_breakdown(events, SLAB_BYTES).values())
+                    self.assertEqual(units, fixture_work(length, SLAB_BYTES))
+                    self.assertEqual(source.debit.spent, before + units)
+                    self.assertEqual(source.debit.spent + source.debit.remaining, CAP)
+
+                if unconfirmed:
+                    del owner, source  # The supervisor, not the traversal, keeps the owner alive.
+                    sponsor.confirm_releases()
+                    self.assertEqual(len(sponsor.owners), 1)
+                    retained, = sponsor.owners
+                    self.assertIs(retained.scope, scope)
+                    self.assertTrue(retained.debit.retired)
+                    self.assertEqual(retained.debit.spent, before + units)
+                    self.assertEqual(retained.pending, 1)
+                    close()  # External test cleanup; guard does not retry.
+                    sponsor.confirm_releases()
+                self.assertEqual(sponsor.owners, ())
+
+    def test_raw_close_failure_consumes_receipt_and_preserves_backing_sponsor(self):
+        length = len(self.tied.reference.raw)
+        sponsor = BackingSponsor()
+        with traversal([self.tied], batched=True, sponsor=sponsor) as (source, scope, files):
+            raw, encoded = files[0]
+            close = raw.close
+            with patch.object(raw, "close", side_effect=OSError("before raw close")) as close_once:
+                with trace_pass(source, files[0]) as events, self.assertRaisesRegex(Refused, "backing retirement"):
+                    source.adopt(scope, 0)
+                with self.assertRaisesRegex(Refused, "retired traversal"):
+                    source.adopt(scope, 0)
+                close_once.assert_called_once_with()
+            expected = expected_pass("raw", length, RAW_FRAME)
+            expected.update(close_attempts=1, logical_burns=1)
+            self.assertEqual(events, expected)
+            self.assertEqual(source.debit.spent, sum(fixture_breakdown(events, RAW_FRAME).values()))
+        self.assertFalse(raw.closed)
+        self.assertTrue(encoded.closed)
+        self.assertTrue(sponsor.holds(source._backing))
+        close()
+        sponsor.confirm_releases()
+        self.assertFalse(sponsor.holds(source._backing))
+
+    def test_reentrant_raw_close_cannot_detach_sponsor_or_publish(self):
+        sponsor = BackingSponsor()
+        with traversal([self.tied], batched=True, sponsor=sponsor) as (source, scope, files):
+            raw, _ = files[0]
+            close = raw.close
+
+            def reenter():
+                close()
+                # The file says closed, but the consuming callback has not
+                # returned. Even reentrant retirement cannot detach custody yet.
+                with self.assertRaisesRegex(Refused, "backing retirement"):
+                    source.close()
+                sponsor.confirm_releases()
+                self.assertTrue(sponsor.holds(source._backing))
+
+            with patch.object(raw, "close", side_effect=reenter) as attempt:
+                with self.assertRaisesRegex(Refused, "retired traversal"):
+                    source.adopt(scope, 0)
+                attempt.assert_called_once_with()
+            self.assertFalse(sponsor.holds(source._backing))
+            self.assertFalse(source._adopted)
+            self.assert_retired(source, scope, files, fixture_work(len(self.tied.reference.raw), RAW_FRAME))
 
     def test_signed_zero_change_refuses_after_full_raw_debit(self):
         reference = self.batched.reference
@@ -172,14 +258,36 @@ class BatchedRawTests(unittest.TestCase):
                     attempts.append(offset)
                     return read(fd, count - (offset == last), offset)
 
-                with patch.object(os, "pread", attempt), self.assertRaisesRegex(
-                    Refused, "short read" if short_read else "scanner quote"
-                ):
-                    source.adopt(scope, 0)
+                with patch.object(os, "pread", attempt), trace_pass(source, files[0]) as events:
+                    with self.assertRaisesRegex(Refused, "short read" if short_read else "scanner quote"):
+                        source.adopt(scope, 0)
                 self.assertEqual(attempts, list(range(0, last, window)) + ([last] if short_read else []))
                 spent = charge if short_read else charge - (4096 + 64 * (length - last))
+                complete = last // window
+                self.assertEqual(events, Counter(
+                    observations=2 * complete + 1,
+                    read_attempts=complete + short_read,
+                    requested_bytes=length if short_read else last,
+                    read_bytes=length - 1 if short_read else last,
+                    sha_stream_bytes=last, sha_updates=complete,
+                    debits=1 + complete + short_read, charged_units=spent,
+                    close_attempts=2, backings_retired=2, logical_burns=1, owner_retirements=1,
+                ))
+                self.assertEqual(sum(fixture_breakdown(events, window).values()), spent)
                 self.assert_retired(source, scope, files, spent)
                 self.assertEqual(source.debit.remaining + source.debit.spent, credit)
+
+    def test_setup_refusal_burns_root_without_read_hash_or_debit(self):
+        credit = 4096 + 4 * RAW_FRAME - 1
+        with traversal([self.tied], batched=True, credit=credit) as (source, scope, files):
+            with trace_pass(source, files[0]) as events, self.assertRaisesRegex(Refused, "scanner quote"):
+                source.adopt(scope, 0)
+            self.assertEqual(events, Counter(
+                close_attempts=2, backings_retired=2, logical_burns=1, owner_retirements=1,
+            ))
+            self.assertEqual(sum(fixture_breakdown(events, RAW_FRAME).values()), 0)
+            self.assertEqual(source.debit.remaining, credit)
+            self.assert_retired(source, scope, files, 0)
 
     def test_eof_validates_census_extent_and_both_digests(self):
         for case in ("census", "shorter", "trailing", "slab", "full"):
@@ -343,7 +451,8 @@ class CheckedCursorTests(unittest.TestCase):
             self.assertEqual(events, Counter(
                 read_attempts=2, requested_bytes=length, read_bytes=length, observations=3,
                 sha_one_shot_bytes=length, sha_one_shot_inputs=2, sha_finalizations=2,
-                owner_retirements=1, backings_retired=1,
+                owner_retirements=1, backings_retired=1, close_attempts=1, logical_burns=1,
+                debits=3, charged_units=fixture_work(length, SLAB_BYTES),
             ))
             self.assertEqual(source.debit.spent, before + fixture_work(length, SLAB_BYTES))
             self.assertTrue(source.debit.retired)

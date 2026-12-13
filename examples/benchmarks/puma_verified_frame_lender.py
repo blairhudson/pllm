@@ -17,6 +17,111 @@ class Refused(Exception):
     pass
 
 
+class BackingSponsor:
+    """Keep fixture owners reachable until their backing release is confirmed."""
+
+    def __init__(self):
+        self._owners = set()
+
+    def confirm_releases(self):
+        for owner in tuple(self._owners):
+            owner.confirm_release()
+
+    def holds(self, owner):
+        return owner in self._owners
+
+    @property
+    def owners(self):
+        return tuple(self._owners)
+
+
+class BackingGuard:
+    """Consuming file custody. Closing authority is spent before the callback."""
+
+    def __init__(self, sponsor, scope, debit):
+        self._sponsor = sponsor
+        self.scope = scope
+        self.debit = debit
+        self._files = {}  # file -> close attempted
+        self._burned = False
+        self._retiring = False
+        self._closing = set()
+        sponsor._owners.add(self)
+
+    def own(self, file):
+        if self._burned or file in self._files:
+            raise Refused("backing custody")
+        self._files[file] = False
+        return file
+
+    @property
+    def pending(self):
+        return len(self._files)
+
+    @property
+    def sponsored(self):
+        return self._sponsor.holds(self)
+
+    def _release(self, file):
+        if file in self._closing:
+            return
+        if file.closed:
+            del self._files[file]
+            return
+        if self._files[file]:
+            return  # No second close through consumed authority.
+        self._files[file] = True
+        self._closing.add(file)
+        try:
+            file.close()
+        except OSError as error:
+            raise Refused("backing retirement") from error
+        finally:
+            if file.closed:
+                del self._files[file]
+            self._closing.remove(file)
+            self.confirm_release()
+        if not file.closed:
+            raise Refused("backing retirement")
+
+    def release_one(self, file):
+        if self._burned or file not in self._files or self._files[file]:
+            raise Refused("backing custody")
+        self._release(file)
+
+    def retire(self):
+        if self._burned:
+            return
+        self._burned = True
+        self.debit.retired = True
+        self._retiring = True
+        failure = None
+        try:
+            for file in tuple(self._files):
+                try:
+                    self._release(file)
+                except BaseException as error:
+                    if failure is None:
+                        failure = error
+        finally:
+            self._retiring = False
+            self.confirm_release()
+        if failure is not None:
+            raise failure
+        if self._files:
+            raise Refused("backing retirement")
+
+    def confirm_release(self):
+        # A supervisor can reap confirmed closes without renewing close or
+        # traversal authority. Never detach during a retirement callback.
+        if self._burned and not self._retiring and not self._closing:
+            for file in tuple(self._files):
+                if file.closed:
+                    del self._files[file]
+            if not self._files:
+                self._sponsor._owners.discard(self)
+
+
 def sha(data):
     return hashlib.sha256(data).digest()
 
@@ -211,10 +316,10 @@ def rejects(operation, reason):
         raise AssertionError(f"expected refusal: {reason}")
 
 
-def write_fixtures(stack, references):
+def write_fixtures(own, references):
     files = []
     for reference in references:
-        pair = tuple(stack.enter_context(tempfile.TemporaryFile(buffering=0)) for _ in range(2))
+        pair = tuple(own(tempfile.TemporaryFile(buffering=0)) for _ in range(2))
         for file, data in zip(pair, (reference.raw, reference.encoded), strict=True):
             if file.write(data) != len(data):
                 raise Refused("short fixture write")
@@ -226,7 +331,7 @@ def run(case):
     references = (fixture(66 * 66), fixture(7))
     root = object()
     with ExitStack() as stack:
-        files = write_fixtures(stack, references)
+        files = write_fixtures(stack.enter_context, references)
         receipts = [Receipt(root, i, *pair, references[i]) for i, pair in enumerate(files)]
         importer = Import(root, files)
         if case == "incomplete":
@@ -360,7 +465,7 @@ def slab_discriminator(window):
 
     with ExitStack() as stack:
         root = object()
-        files = write_fixtures(stack, references)
+        files = write_fixtures(stack.enter_context, references)
         importer = Import(root, files, window)
         for i, (pair, reference) in enumerate(zip(files, references, strict=True)):
             receipt = Receipt(root, i, *pair, reference, window)
@@ -485,7 +590,7 @@ def slab_discriminator(window):
 def slab_refusal(window, references, fault):
     root = object()
     with ExitStack() as stack:
-        files = write_fixtures(stack, references)
+        files = write_fixtures(stack.enter_context, references)
         importer = Import(root, files, window)
         receipts = [Receipt(root, i, *pair, references[i], window) for i, pair in enumerate(files)]
         importer.accept(receipts[0])

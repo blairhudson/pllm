@@ -6,19 +6,22 @@ import os
 import stat
 import struct
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from unittest.mock import patch
 
 from puma_i64le_row_span_quote import Debit, ledger as row_span_ledger, scan
 from puma_scanner_geometry import FRAME_BYTES, SLAB_BYTES, qwen_4_plus_2_plain_matrices
-from puma_verified_frame_lender import Fixture, Receipt, Refused, fixture, sha, write_fixtures
+from puma_verified_frame_lender import (
+    BackingGuard, BackingSponsor, Fixture, Receipt, Refused, fixture, sha, write_fixtures,
+)
 
 RAW_FRAME = FRAME_BYTES // 2
 SLOT = 4096
 CAP = 10**12
 RING = 1 << 64
 RAW_WINDOWS = (RAW_FRAME, 2 * RAW_FRAME, 4 * RAW_FRAME, SLAB_BYTES)
+FIXTURE_SPONSOR = BackingSponsor()
 
 
 def fixture_work(length, window):
@@ -55,20 +58,18 @@ class Tensor:
 class Traversal:
     """Single-use generated receipt, EOF and tied-use owner.
 
-    The file stack models backing retirement before sponsor release. Python
+    The consuming guard models backing retirement before sponsor release. Python
     immutable read results model lexical loans, not native allocation or wipe.
     """
 
-    def __init__(self, stack, scope, files, tensors, *, batched, credit=CAP,
+    def __init__(self, backing, files, tensors, *, batched,
                  cancel=lambda: False, authorize=lambda *_: None):
-        if not 0 <= credit <= CAP:
-            raise Refused("credit cap")
         keys = [tensor.key for tensor in tensors]
         if (not keys or keys[0] != "tied" or any(not isinstance(key, str) or not key for key in keys)
                 or len(set(keys)) != len(keys)):
             raise Refused("manifest keys")
-        self._stack = stack
-        self._scope = scope
+        self._backing = backing
+        self._scope = backing.scope
         self._files = files
         self._manifest = []
         self._receipts = []
@@ -78,12 +79,12 @@ class Traversal:
             length = 4 * rows * columns
             reference = tensor.reference
             assert length == len(reference.raw) and 2 * length == len(reference.encoded)
-            binding = (scope, tensor.key, tensor.shape)
+            binding = (self._scope, tensor.key, tensor.shape)
             self._manifest.append((binding, length, sha(reference.raw), sha(reference.encoded)))
             self._receipts.append(Receipt(binding, i, *pair, reference, SLAB_BYTES,
                                           scanner=tensor.commitments))
             self._identities.append((self._identity(pair[0], length), self._identity(pair[1], 2 * length)))
-        self.debit = Debit(credit)
+        self.debit = backing.debit
         self._batched = batched
         self._cancel = cancel
         self._authorize = authorize
@@ -95,15 +96,11 @@ class Traversal:
     def close(self):
         if self._edge is not None:
             self._edge = None
+            self._files = ()
             self._adopted.clear()
             self._receipts.clear()
             self._lookup = None
-            try:
-                self._stack.close()
-            except OSError as error:
-                raise Refused("backing retirement") from error
-            finally:
-                self.debit.retired = True
+            self._backing.retire()
 
     @contextmanager
     def _step(self, scope, edge):
@@ -183,7 +180,8 @@ class Traversal:
                 self._observe("raw", raw, length, identity)
             if digest.digest() != raw_sha:
                 raise Refused("raw digest")
-            raw.close()
+            self._backing.release_one(raw)
+            self._checkpoint()
             self._adopted.append((encoded, *receipt.encoded))
 
     def _encoded(self, ordinal, phase):
@@ -251,16 +249,22 @@ def generated_source(rows, columns, key="tied"):
 
 
 @contextmanager
-def traversal(tensors, **options):
-    with ExitStack() as stack:
+def traversal(tensors, *, credit=CAP, sponsor=FIXTURE_SPONSOR, **options):
+    if not 0 <= credit <= CAP:
+        raise Refused("credit cap")
+    scope = Scope(object(), object(), object(), 1, 4)
+    backing = BackingGuard(sponsor, scope, Debit(credit))
+    try:
         references = tuple(tensor.reference for tensor in tensors)
-        files = write_fixtures(stack, references)
-        scope = Scope(object(), object(), object(), 1, 4)
-        source = Traversal(stack, scope, files, tensors, **options)
-        try:
-            yield source, scope, files
-        finally:
-            source.close()
+        files = write_fixtures(backing.own, references)
+        source = Traversal(backing, files, tensors, **options)
+    except BaseException:
+        backing.retire()
+        raise
+    try:
+        yield source, scope, files
+    finally:
+        source.close()
 
 
 def compare(result):

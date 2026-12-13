@@ -307,7 +307,7 @@ def check_generated():
         return use
 
     with ExitStack() as stack:
-        raw_file, encoded_file = backing = write_fixtures(stack, [fixture])[0]
+        raw_file, encoded_file = backing = write_fixtures(stack.enter_context, [fixture])[0]
         owner = importer(backing)
         reads = []
         pread = os.pread

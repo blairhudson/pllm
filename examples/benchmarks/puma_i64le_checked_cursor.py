@@ -131,15 +131,28 @@ def trace_pass(source, files):
 
     def tracked_close(file, close):
         was_open = not file.closed
-        result = close()
-        if was_open and file.closed:
-            events["backings_retired"] += 1
-        return result
+        events["close_attempts"] += 1
+        try:
+            return close()
+        finally:
+            if was_open and file.closed:
+                events["backings_retired"] += 1
 
     def retire(close):
-        result = close()
-        events["owner_retirements"] += 1
-        return result
+        was_sponsored = source._backing.sponsored
+        events["logical_burns"] += 1
+        try:
+            return close()
+        finally:
+            if was_sponsored and not source._backing.sponsored:
+                events["owner_retirements"] += 1
+
+    def prepay(offered, required):
+        charge(offered, required)
+        events["debits"] += 1
+        events["charged_units"] += offered
+
+    charge = source.debit.prepay
 
     with ExitStack() as stack:
         stack.enter_context(patch.object(os, "pread", read))
@@ -147,20 +160,25 @@ def trace_pass(source, files):
         stack.enter_context(patch.object(hashlib, "sha256", Hash))
         for file in files:
             stack.enter_context(patch.object(file, "close", side_effect=lambda f=file, c=file.close: tracked_close(f, c)))
-        close = source._stack.close
-        stack.enter_context(patch.object(source._stack, "close", side_effect=lambda: retire(close)))
+        close = source._backing.retire
+        stack.enter_context(patch.object(source._backing, "retire", side_effect=lambda: retire(close)))
+        stack.enter_context(patch.object(source.debit, "prepay", prepay))
         yield events
 
 
 def fixture_breakdown(events, scratch):
     # SHA and retirement are observed inside the existing combined tariff;
     # they never receive another debit or a fitted rate here.
-    return {
+    entered = bool(events["debits"])
+    work = {
         "fixed_byte_allowance": 64 * events["requested_bytes"],
         "attempt_control_allowance": SLOT * events["read_attempts"],
-        "pass_setup_and_terminal_allowance": SLOT,
-        "scratch_allowance": 4 * scratch,
+        "pass_setup_and_terminal_allowance": SLOT * entered,
+        "scratch_allowance": 4 * scratch * entered,
     }
+    assert events["debits"] == events["read_attempts"] + entered
+    assert sum(work.values()) == events["charged_units"]
+    return work
 
 
 def expected_pass(phase, length, window):
@@ -168,15 +186,16 @@ def expected_pass(phase, length, window):
     full, tail = divmod(length, window)
     count = full + bool(tail)
     common = Counter(read_attempts=count, requested_bytes=length, read_bytes=length)
+    common.update(debits=count + 1, charged_units=64 * length + SLOT * (count + 1) + 4 * window)
     if phase == "raw":
         return common + Counter(observations=2 * count, sha_stream_bytes=length,
-                                sha_updates=count, sha_finalizations=1, backings_retired=1)
+                                sha_updates=count, sha_finalizations=1, close_attempts=1, backings_retired=1)
     common.update(sha_one_shot_bytes=length, sha_one_shot_inputs=count, sha_finalizations=count)
     if phase == "eof":
         return common + Counter(observations=2, sha_stream_bytes=length, sha_updates=count, sha_finalizations=1)
     common["observations"] = 2 * count
     if phase == "readout":
-        common.update(backings_retired=1, owner_retirements=1)
+        common.update(close_attempts=1, backings_retired=1, logical_burns=1, owner_retirements=1)
     return common
 
 
