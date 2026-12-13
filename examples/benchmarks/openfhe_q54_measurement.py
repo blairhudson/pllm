@@ -114,8 +114,10 @@ def _switch_footprint(q, *, rotate):
     (provider:1344–45) has yet to run, so its prior Q pair is still live.
     Multiply has a Q third component instead of the map and QP transform
     (base-leveledshe.cpp:205–212, keyswitch-hybrid.cpp:295–297,375–386).
-    Q42 repeated rotations therefore retain 458.515625 MiB including the
-    parity observer, before event storage, evaluator vectors or overhead.
+    Q42 repeated rotations retain 458.515625 MiB at this earlier seam.
+    In the next window the Q answer replaces P storage in the accounting:
+    481.515625 MiB at Q42 (427.515625 MiB at Q36), including the parity
+    observer and excluding event storage, evaluator vectors and overhead.
     These are source-derived retained buffers, not measured capacities/RSS.
     """
     extended = (q + upstream.P) * LIMB_BYTES
@@ -128,6 +130,16 @@ def _switch_footprint(q, *, rotate):
     else:
         result.append(("product", q * LIMB_BYTES))
     return result
+
+
+def _first_down_footprint(footprint):
+    # dcrtpoly-impl.h:1040–1054 and poly-impl.h:263–267,288–292.
+    # After P→Q assignment, the full switched Q remains live while filling
+    # ans. Last iteration: q-1 committed, plus distinct Minus/Times buffers.
+    down = {k: size for k, size in footprint.items() if k not in ("part_p", "alignment")}
+    down["mod_down"] = down["basis_switch"]
+    down["down_expression"] = LIMB_BYTES
+    return down
 
 
 def attention_boundaries(phase, head):
@@ -211,6 +223,7 @@ class Peaks:
     simultaneous_bytes: int  # coefficient payload + scratch, without baseline
     scratch_site: Site
     rotation_switches: tuple[tuple[Site, int], ...]
+    first_down_sites: tuple[tuple[Site, int], ...]
     violations: tuple[tuple[Site, int, int], ...]  # site, physical payload bytes, scratch bytes
 
 
@@ -225,7 +238,7 @@ class CapExceeded(ValueError):
 SCRATCH_KINDS = frozenset({
     "alignment", "product", "digits", "extended", "mod_down", "permutation",
     "rotation_result", "encoding", "drop", "part_p", "basis_switch", "transform",
-    "digit_copy", "other",
+    "digit_copy", "down_expression", "other",
 })
 
 
@@ -250,6 +263,7 @@ def reconstruct(phase, head, events):
     tower_peak = scratch_peak = observer_peak = combined_peak = 0
     scratch_site = Site(0, "enter")
     rotation_switches = []
+    first_down_sites = []
     violations = {}
     for boundary in attention_boundaries(phase, head):
         expected = {owner: towers * 2 * LIMB_BYTES for owner, towers in boundary.owners}
@@ -260,8 +274,10 @@ def reconstruct(phase, head, events):
         counts = [0, 0]
         minima = dict(boundary.footprint)
         alignment = minima.pop("alignment", 0)
+        down = _first_down_footprint(minima) if "digits" in minima else {}
         saw_alignment = not alignment
         saw_footprint = not minima
+        saw_down = not down
         first_sequence = sequence
         for event in events:
             if (type(event) is not Event or type(event.sequence) is not int or event.sequence != sequence + 1
@@ -276,7 +292,7 @@ def reconstruct(phase, head, events):
                 if (event.allocation, event.bytes, event.kind, event.owner) != (0, 0, "", None):
                     raise ValueError("malformed allocation checkpoint")
                 if (type(event.counts) is not tuple or any(type(n) is not int for n in event.counts)
-                        or event.counts != tuple(counts) or not saw_footprint or not saw_alignment):
+                        or event.counts != tuple(counts) or not (saw_footprint and saw_alignment and saw_down)):
                     raise ValueError("incomplete allocator or in-call coverage")
                 if expected != owners:
                     raise ValueError("wrong physical SSA or resident owner census")
@@ -367,6 +383,11 @@ def reconstruct(phase, head, events):
                 saw_footprint = True
                 if boundary.site.action == "rotate":
                     rotation_switches.append((boundary.site, scratch))
+            if (not saw_down and saw_footprint and scratch_kinds["part_p"] == 0
+                    and all(scratch_kinds[k] >= size for k, size in down.items())
+                    and carry_in.keys() <= live.keys()):
+                saw_down = True
+                first_down_sites.append((boundary.site, scratch))
             if payload > TOWER_CAP * 2 * LIMB_BYTES or scratch > SCRATCH_CAP:
                 violations.setdefault(boundary.site, (payload, scratch))
             tower_peak = max(tower_peak, (payload + 2 * LIMB_BYTES - 1) // (2 * LIMB_BYTES))
@@ -379,7 +400,8 @@ def reconstruct(phase, head, events):
     if next(events, end) is not end:
         raise ValueError("trailing allocation event")
     report = Peaks(tower_peak, scratch_peak, observer_peak, combined_peak, scratch_site,
-                   tuple(rotation_switches), tuple((site, *sizes) for site, sizes in violations.items()))
+                   tuple(rotation_switches), tuple(first_down_sites),
+                   tuple((site, *sizes) for site, sizes in violations.items()))
     if violations:
         raise CapExceeded(report)
     return report
@@ -459,8 +481,11 @@ def generated_events(phase, head):
                 retire(part_p)
                 # ApproxModDown's Q output is filled while the switched
                 # partP (now Q) and the transformed receiver remain live.
-                outputs.extend((allocate(LIMB_BYTES, "mod_down"),
-                                allocate(q_bytes - LIMB_BYTES, "mod_down")))
+                body = allocate(q_bytes - LIMB_BYTES, "mod_down")
+                expression = allocate(LIMB_BYTES, "down_expression")
+                tail = allocate(LIMB_BYTES, "mod_down")
+                retire(expression)
+                outputs.extend((tail, body))
                 retire(basis)
                 retire(identity)
                 if transformed is not None:

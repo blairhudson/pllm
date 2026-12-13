@@ -41,9 +41,12 @@ def test_generated_head_census_and_peak(phase, head, towers):
     ]
     assert violations[:4] == chained_q42
     switches = dict(peak.rotation_switches)
+    first_down = dict(peak.first_down_sites)
     persistent = measurement.EVENT_ARENA_BYTES + sum(measurement.EVALUATOR_MINIMUM.values())
     for site in chained_q42:
         assert switches[site] - persistent == int(458.515625 * measurement.MIB)
+        assert first_down[site] - persistent == int(481.515625 * measurement.MIB)
+    assert first_down[measurement.Site(60, "rotate", 1)] - persistent == int(427.515625 * measurement.MIB)
     assert switches[measurement.Site(132, "rotate", 3)] < measurement.SCRATCH_CAP
 
 
