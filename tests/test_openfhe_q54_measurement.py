@@ -119,15 +119,14 @@ def test_allocation_stream_refusals(change, message):
 
 def test_independent_checkpoint_counts_disagree_after_dropped_events():
     rows = list(measurement.generated_events(0, 0))
-    drop_id = next(event.allocation for event in rows
-                   if event.site == measurement.Site(15, "rotate") and event.kind == "digit_copy")
-    surviving = (event for event in rows if event.allocation != drop_id)
-    edited = (replace(event, sequence=i, allocation=event.allocation - (event.allocation > drop_id),
-                      pair=None if event.pair is None else
-                      tuple(tuple(j - (j > drop_id) for j in part) for part in event.pair))
-              for i, event in enumerate(surviving, 1))
+    site = measurement.Site(15, "rotate")
+    index = next(i for i, event in enumerate(rows) if event.site == site and event.action == "checkpoint")
+    checkpoint = rows[index]
+    # Replay a lossless baseline with an independent census that counted one
+    # extra allocator pair, as if optional scratch had been omitted in transit.
+    rows[index] = replace(checkpoint, counts=tuple(n + 1 for n in checkpoint.counts))
     with pytest.raises(ValueError, match="incomplete allocator"):
-        measurement.reconstruct(0, 0, edited)
+        measurement.reconstruct(0, 0, rows)
 
 
 @pytest.mark.parametrize("premature", [False, True])
@@ -430,10 +429,75 @@ def test_split_rejects_bad_lifetime_and_identity_witnesses(defect, message, q28)
 
 
 SECOND_ROTATION = measurement.Site(15, "rotate", 1)
+ALIGNED_PRODUCT = measurement.Site(30, "arithmetic")
 
 
 def _at_second_rotation(rows, kind):
     return [e for e in rows if e.site == SECOND_ROTATION and e.kind == kind and e.action == "allocate"]
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
+def test_product_alignment_requires_original_and_adjusted_clone_census(mode):
+    for kind in ("alignment", "alignment_tail"):
+        rows = list(measurement.generated_events(0, 0, **mode))
+        original = next(e.bytes for e in rows if e.site == ALIGNED_PRODUCT and e.kind == kind)
+        _change_allocation(rows, kind, ALIGNED_PRODUCT, bytes=original - measurement.LIMB_BYTES
+                           if original > measurement.LIMB_BYTES else 1)
+        with pytest.raises(ValueError, match="complete input clone census|whole coefficient limbs"):
+            measurement.reconstruct(0, 0, rows, **mode)
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
+def test_both_adjusted_clones_survive_through_all_three_convolution_components(mode):
+    rows = list(measurement.generated_events(0, 0, **mode))
+    _change_allocation(rows, "alignment", ALIGNED_PRODUCT, bytes=300 * measurement.MIB)
+    with pytest.raises(measurement.CapExceeded) as failure:
+        measurement.reconstruct(0, 0, rows, **mode)
+    report = failure.value.report
+    peak = next(scratch for site, _, _, scratch in report.site_peaks if site == ALIGNED_PRODUCT)
+    fixed = sum(measurement.RESERVATIONS.values()) + sum(measurement.EVALUATOR_MINIMUM.values())
+    assert peak == (420 if mode.get("split") else 441) * measurement.MIB + fixed
+    assert ALIGNED_PRODUCT in {site for site, _, _ in report.violations}
+    if mode.get("split"):
+        assert report.scratch_site == ALIGNED_PRODUCT
+
+    clones = next(e for e in rows if e.site == ALIGNED_PRODUCT and e.kind == "alignment")
+    retirement = next(i for i, e in enumerate(rows) if e.allocation == clones.allocation and e.action == "retire")
+    for insertion, error in [
+        (rows.index(clones) + 1, "retired before complete alignment census"),
+        (next(i for i, e in enumerate(rows) if e.site == ALIGNED_PRODUCT and e.kind == "product"),
+         "complete ordered convolution backing"),
+    ]:
+        early = rows.copy()
+        early.insert(insertion, early.pop(retirement))
+        with pytest.raises(ValueError, match=error):
+            measurement.reconstruct(0, 0, _renumber_events(early), **mode)
+
+
+@pytest.mark.parametrize("mode", REPLAY_MODES)
+def test_immediate_retirement_audit_for_product_and_rotation_temporaries(mode):
+    rows = list(measurement.generated_events(0, 0, **mode))
+    sites = {ALIGNED_PRODUCT, SECOND_ROTATION}
+    allocations = {event.allocation: i for i, event in enumerate(rows)
+                   if event.site in sites and event.action == "allocate"}
+    audited = set()
+    for i, retirement in enumerate(rows):
+        if retirement.site not in sites or retirement.action != "retire" or retirement.allocation not in allocations:
+            continue
+        start = allocations[retirement.allocation]
+        if i == start + 1:
+            continue  # Already retired at its earliest possible event.
+        allocation = rows[start]
+        assert allocation.site == retirement.site
+        audited.add(allocation.kind)
+        early = rows.copy()
+        early.insert(start + 1, early.pop(i))
+        with pytest.raises(ValueError) as failure:
+            measurement.reconstruct(0, 0, _renumber_events(early), **mode)
+        assert not isinstance(failure.value, measurement.CapExceeded), allocation
+        assert "allocation event" not in str(failure.value), allocation
+    assert audited == {"alignment", "alignment_tail", "product", "digit_copy", "digits", "extended",
+                       "permutation", "transform", "part_p", "basis_switch", "mod_down", "down_expression"}
 
 
 @pytest.mark.parametrize("mode", REPLAY_MODES)
