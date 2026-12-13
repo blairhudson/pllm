@@ -17,7 +17,14 @@ B=P(x82)=x102 and K=64*c101. With D the local SSA75 error, H its routed
 sum and E the SSA94 error, the perturbed point is
 K*((A+D)**2+E)*P(x82+H). SSA69 adds 8*c73*x74 times its local error to D
 before either path. All three nonlinear terms are charged before averaging
-eight point bounds. This does not certify the end-to-end 0.001 budget.
+eight point bounds.
+
+The ideal suffix sends the same eight W errors to SSA110 and to the
+V-weighted SSA133. It bounds SSA138 with a shared linear coefficient per
+route, the higher terms of the degree-15 reciprocal, and the product cross
+term. Compare independent and coupled propagation under the same omissions,
+and show the existing generic model separately. These diagnostics do not
+certify the end-to-end 0.001 budget.
 """
 
 from dataclasses import dataclass
@@ -61,6 +68,12 @@ for towers in range(36, 27, -1):
 WINDOW = (
     (5, 75, 4), (0, 75, 76), (5, 77, 4), (5, 78, 4), (0, 77, 79), (5, 80, 16), (0, 80, 81),
 )
+RECIPROCAL = (
+    (4, 110, 0), (2, 111, 0), (2, 112, 0), (1, 112, 112), (2, 114, 0), (2, 115, 0),
+    (1, 113, 116), (1, 115, 115), (2, 118, 0), (2, 119, 0), (1, 117, 120),
+    (1, 119, 119), (2, 122, 0), (2, 123, 0), (1, 121, 124),
+)
+VALUE_WINDOW = tuple((code, left + 51, rhs if code == 5 else rhs + 51) for code, left, rhs in WINDOW)
 
 OMITTED = (
     "SSA75 via SSA76–93 into SSA102 (and all cross terms with perturbed SSA102)",
@@ -71,8 +84,19 @@ OMITTED = (
 COUPLED_OMITTED = (
     "all other rounding, encoding, input, and key-switch errors (including both route windows)",
     "real nominal scale drift and imperfect alignment; this synthetic profile has exact unit gains",
-    "native residue correlations, downstream reciprocal/value/projection/skip, and residual-row composition",
+    "native residue correlations; suffix experiment assumes V exact and omits skip error",
+    "synthetic a27 is below the shared scale floor D; actual scales and normalization gains remain unverified",
 )
+
+
+@dataclass(frozen=True)
+class ClearSuffix:
+    x110: bytes
+    x125: bytes
+    x137: bytes
+    v: bytes
+    constants: tuple[F, ...]
+    c137: F
 
 
 @dataclass(frozen=True)
@@ -84,6 +108,7 @@ class ClearHead:
     x74: bytes = b""
     x82: bytes = b""
     coefficients: tuple[F, ...] = ()
+    suffix: ClearSuffix | None = None
 
 
 @cache
@@ -143,11 +168,37 @@ def _clear_heads():
                                and np.all(lanes == lanes[0]), "window scalar differs by lane")
             coefficients.append(F(float(lanes[0])))
 
-        x74, x75, x82, x102 = (np.asarray(local["values"][i], dtype="<f8", order="C").tobytes()
-                               for i in (74, 75, 82, 102))
+        def endpoints(ssa):
+            return np.asarray(local["values"][ssa], dtype="<f8", order="C").tobytes()
+
+        x74, x75, x82, x102 = map(endpoints, (74, 75, 82, 102))
         base.prior.require(sha256(x102).hexdigest() == reference.input_cuts[2].digest,
                            "generated SSA102 clear endpoint digest differs")
-        captured.append(ClearHead(reference.phase, reference.index, x75, x102, x74, x82, tuple(coefficients)))
+        suffix_graph = (*RECIPROCAL, (1, 103, 2), *VALUE_WINDOW,
+                        *((0, i - 1, i - 1) for i in range(134, 137)), (3, 136, 0), (1, 137, 125))
+        suffix_levels = (27, 27, 27, 26, 26, 26, 25, 25, 25, 25, 24, 24, 24, 24, 23,
+                         24, 24, 24, 24, 24, 24, 24, 23, 23, 23, 23, 22, 21)
+        base.prior.require(tuple(map(op, range(111, 139))) == suffix_graph
+                           and tuple(levels[111:139]) == suffix_levels, "generated suffix graph or levels differ")
+        schedule = local["value_schedule"]
+        steps = tuple(schedule[i].rotations for i in range(127, 134))
+        product = next(site for site in reference.switches if site.stage == "Attention" and site.site == 126)
+        base.prior.require(steps == ((4,), (), (4,), (4,), (), (4, 4, 4, 4), ())
+                           and product.offsets == offsets[110] == ROUTES,
+                           "value and reciprocal routes differ")
+        constants = tuple(F(unpack_from("<d", records[i - 3], 6)[0])
+                          for i in range(111, 126) if op(i)[0] == 2)
+        coefficient = np.frombuffer(records[137 - 3], "<f8", offset=6)
+        base.prior.require(coefficient.size == U.SLOTS and np.all(coefficient == 1.9388229855976111),
+                           "generated value coefficient differs")
+        suffix = ClearSuffix(*map(endpoints, (110, 125, 137, 2)), constants, F(float(coefficient[0])))
+        base.prior.require(tuple(sha256(data).hexdigest() for data in (suffix.v, suffix.x125)) ==
+                           (reference.cut_digests[0], reference.cut_digests[2]), "generated suffix cut differs")
+        for data in (suffix.x110, suffix.x125, suffix.x137, suffix.v):
+            lo, hi = residual._endpoints(data, U.SLOTS)
+            base.prior.require(all(np.array_equal(*np.split(endpoint, 2)) for endpoint in (lo, hi)),
+                               "generated suffix feature replicas differ")
+        captured.append(ClearHead(reference.phase, reference.index, x75, x102, x74, x82, tuple(coefficients), suffix))
 
     previous = sys.getprofile()
     sys.setprofile(observe)
@@ -360,12 +411,16 @@ def _positive_mul(a, b):
     return _up(a * b, Q)
 
 
-def _remainders(a, b, k, derivative, higher, same, total, own94):
-    """Q50 upper bounds: pure numerator, pure factor, then their cross term."""
+def _polynomial_remainder(higher, radius):
     polynomial = 0
     for coefficient in reversed(higher):
-        polynomial = coefficient + _positive_mul(polynomial, total)
-    factor = _positive_mul(polynomial, _positive_mul(total, total))
+        polynomial = coefficient + _positive_mul(polynomial, radius)
+    return _positive_mul(polynomial, _positive_mul(radius, radius))
+
+
+def _remainders(a, b, k, derivative, higher, same, total, own94):
+    """Q50 upper bounds: pure numerator, pure factor, then their cross term."""
+    factor = _polynomial_remainder(higher, total)
     square = _positive_mul(same, same)
     numerator_change = _positive_mul(2 * a, same) + square + own94
     factor_change = _positive_mul(derivative, total) + factor
@@ -488,6 +543,100 @@ def _coupled_head(head, ordinal):
     return _coupled_measure(head, components)
 
 
+@cache
+def _reciprocal_taylor(clear110, constants):
+    values = {110: (clear110, (Q, Q))}
+    scalars = iter(map(_fixed, constants))
+    for ssa, (op, left, right) in enumerate(RECIPROCAL, 111):
+        a = values[left]
+        if op == 1:
+            result = _poly_mul(a, values[right])
+        elif op == 2:
+            result = (_add(a[0], next(scalars)), *a[1:])
+        else:  # Verified graph has only one negation, SSA111.
+            result = tuple((-hi, -lo) for lo, hi in a)
+        values[ssa] = result
+    result = values[125]
+    base.prior.require(len(result) == 16 and result[-1][0] == -Q == result[-1][1],
+                       "generated reciprocal degree differs")
+    return result
+
+
+def _route_support(weights, point, total):
+    """Support bound for |e_j| <= point and sum |e_j| <= total (Q50)."""
+    charge = 0
+    for weight in sorted(weights, reverse=True):
+        amount = min(total, point)
+        charge += weight * amount
+        total -= amount
+    return _up(charge, Q)
+
+
+def _suffix_point(clear_i, clear_t, slope, higher, route_gain, point, total):
+    """Shared linear coefficient, pure reciprocal remainder, product cross term."""
+    terms = tuple(_mag(_add(_mul(clear_i, gain), _mul(clear_t, slope))) for gain in route_gain)
+    delta_t = _route_support(map(_mag, route_gain), point, total)
+    remainder = _polynomial_remainder(tuple(map(_mag, higher)), total)
+    delta_i = _positive_mul(_mag(slope), total) + remainder
+    return (_route_support(terms, point, total), _positive_mul(_mag(clear_t), remainder),
+            _positive_mul(delta_t, delta_i), delta_i)
+
+
+def _suffix_radii(clear, audited, budget):
+    suffix = clear.suffix
+    x110, x125, x137, v = map(_clear_fixed, (suffix.x110, suffix.x125, suffix.x137, suffix.v))
+    # Earlier mean is the maximum average of eight point *magnitudes*, not
+    # |average of signed errors|. SSA110 sums the eight points (no /8).
+    point = budget.point
+    total = min(len(ROUTES) * point, len(ROUTES) * budget.mean)
+    scaled_v = tuple(_mul(_fixed(8 * suffix.c137), value) for value in v)
+    # Both sign orbits and every replica use these clear coefficients. The
+    # error budget already maximized over both full N/2 orbits with no mask.
+    # Only clear features alias mod slots; the eight errors remain distinct
+    # mod N/2, including across a replica boundary.
+    slots = len(v)
+    base.prior.require(all(len({h % modulus for h in ROUTES}) == 8 for modulus in (slots, base.N // 2))
+                       and (base.N // 2) % slots == 0, "suffix routing aliases differ")
+    coupled = delta_i = 0
+    for j, (x, i, t) in enumerate(zip(x110, x125, x137, strict=True)):
+        _, slope, *higher = _reciprocal_taylor(x, suffix.constants)
+        terms = tuple(scaled_v[(j + h) % slots] for h in ROUTES)
+        linear, nonlinear, cross, reciprocal_radius = _suffix_point(i, t, slope, higher, terms, point, total)
+        coupled = max(coupled, linear + nonlinear + cross)
+        delta_i = max(delta_i, reciprocal_radius)
+    # Generic independent sup propagation: lose value route concentration
+    # and the shared signed coefficients, keep the same SSA110 radius.
+    cap_v, _, cap_i, _, _, cap_t, _ = audited.caps
+    delta_t_generic = 8 * abs(suffix.c137) * len(ROUTES) * cap_v * F(point, Q)
+    generic = base._product(cap_t, delta_t_generic, cap_i, F(delta_i, Q))
+    return generic, F(coupled, Q)
+
+
+def _suffix_rows(replay, head_bounds):
+    """Same two-head BSGS norm and fourfold row normalization as base."""
+    increments = []
+    for left, right, bounds in zip(replay.heads[::2], replay.heads[1::2],
+                                   zip(head_bounds[::2], head_bounds[1::2], strict=True), strict=True):
+        base.prior.require(left.phase == right.phase and (left.index, right.index) == (0, 1),
+                           "generated suffix head pair differs")
+        extras = tuple(sum(projection.weight_l2 * bound for projection, bound in
+                           zip(replay.projections, arm, strict=True)) / 4 for arm in zip(*bounds, strict=True))
+        increments.extend((extras,) * left.phase.active_rows)
+    return tuple(tuple(clear + extra for extra in extras)
+                 for clear, extras in zip(replay.clear_rows, increments, strict=True))
+
+
+def _existing_generic_rows(replay, budgets):
+    """Existing conservative model with exact V and the same W inputs."""
+    radii = dict.fromkeys(base.cut_sites(replay), 0)
+    for head, budget in zip(replay.heads, budgets, strict=True):
+        point, total = F(budget.point, Q), F(8 * budget.mean, Q)
+        radii[head.phase, head.index, 103, head.cut_digests[1]] = point
+        radii[head.phase, head.index, 125, head.cut_digests[2]] = base._reciprocal_radius(
+            head, point, 0, window_radius=total)
+    return base.conditional_rows(replay, radii)
+
+
 def main():
     start = perf_counter()
     clear = _clear_heads()
@@ -512,14 +661,29 @@ def main():
     print("Omitted: " + "; ".join(OMITTED))
     print(f"Synthetic unit-gain arms, S={SECRET}: local point SSA103 and eight-route mean SSA110/8; gate {GATE}.")
     print("An upper bound above the gate is uncertified, not a proven failure; the full budget remains uncertified.")
-    for ordinal, head in enumerate(clear):
-        for arm, budget in _coupled_head(head, ordinal).items():
+    replay = base.generated_replay()
+    suffix_bounds = []
+    joint_budgets = []
+    for ordinal, (head, audited) in enumerate(zip(clear, replay.heads, strict=True)):
+        metrics = _coupled_head(head, ordinal)
+        for arm, budget in metrics.items():
             bounds = [F(getattr(budget, field), Q) for field in CoupledBudget.__dataclass_fields__]
             status = ["within gate" if value <= GATE else "uncertified" for value in bounds[:2]]
             print(f"  prefix={head.phase.prefix} head={head.index} {arm}: "
                   f"point/mean {status}; point/mean, inactive point/mean, numerator/factor/cross "
                   f"(ceil in 1e-12): {[_up(v.numerator * 10**12, v.denominator) for v in bounds]}")
+        joint_budgets.append(metrics["joint"])
+        suffix_bounds.append(_suffix_radii(head, audited, metrics["joint"]))
+    print("Conditional rows, exact V: existing generic (includes modeled downstream charges), "
+          "matched ideal generic, and matched ideal coupled (both omit those charges).")
+    for row, (existing, matched) in enumerate(zip(_existing_generic_rows(replay, joint_budgets),
+                                                  _suffix_rows(replay, suffix_bounds), strict=True)):
+        bounds = (existing, *matched)
+        print(f"  row={row}: {[base._ceil_units(bound) for bound in bounds]} (ceil in 1e-12); "
+              f"{['within gate' if bound <= GATE else 'uncertified' for bound in bounds]}")
     print("Unit-gain omissions: " + "; ".join(COUPLED_OMITTED))
+    print(f"Scale floor mismatch: synthetic a27={int(SCALES[27])} (floor), shared D={base.D}.")
+    print("Live refusal: " + "; ".join(base.MISSING_EXECUTION_EVIDENCE))
 
 
 if __name__ == "__main__":

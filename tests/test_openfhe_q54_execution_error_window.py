@@ -1,4 +1,6 @@
 from fractions import Fraction as F
+from itertools import product
+from math import prod
 
 import numpy as np
 import pytest
@@ -211,3 +213,95 @@ def test_coupled_bounds_keep_shifted_perturbations_on_inactive_roots(monkeypatch
     change = abs(64 * c101 * a**2 * (factor(b - 1 / window.SCALES[32]) - factor(b)))
     assert 0 < change <= F(budget.inactive_point, Q)
     assert F(budget.point, Q) >= F(budget.mean, Q) > 0
+
+
+@pytest.mark.parametrize("point,total", [(3, 0), (3, 2), (3, 5), (3, 12), (0, 12), (3, 20)])
+def test_greedy_route_support_matches_exhaustive_allocation(point, total):
+    weights = (2, 7, 0, 7)
+    maximum = max(sum(w * e for w, e in zip(weights, errors, strict=True))
+                  for errors in product(range(point + 1), repeat=len(weights)) if sum(errors) <= total)
+    assert window._route_support((w * Q for w in weights), point * Q, total * Q) == maximum * Q
+
+
+def test_suffix_joint_bound_encloses_exact_degree_15_perturbations():
+    suffix = window._clear_heads()[0].suffix
+    c112, c113, c115, c116, c119, c120, c123, c124 = suffix.constants
+
+    def reciprocal(x):
+        a = c112 - x
+        b = a**2 + c115
+        c = b**2 + c119
+        d = c**2 + c123
+        return (a + c113) * (b + c116) * (c + c120) * (d + c124)
+
+    z = F(3, 4)
+    value = F(1, 32)
+    gains = tuple(F(j - 3, 16) for j in range(8))
+    point = Q // 2048
+    total = Q // 512
+    clear_i = reciprocal(z)
+    constant, slope, *higher = window._reciprocal_taylor(window._fixed(z), suffix.constants)
+    assert F(constant[0], Q) <= clear_i <= F(constant[1], Q)
+    assert len(higher) == 14
+    linear, pure, cross, delta_i = (F(x, Q) for x in window._suffix_point(
+        window._fixed(clear_i), window._fixed(value), slope, higher, tuple(map(window._fixed, gains)), point, total))
+
+    # Independent exact derivative via the product rule on the factored polynomial.
+    a = c112 - z
+    b = a**2 + c115
+    c = b**2 + c119
+    d = c**2 + c123
+    factors = a + c113, b + c116, c + c120, d + c124
+    derivatives = -1, -2 * a, -4 * a * b, -8 * a * b * c
+    derivative = sum(t * prod(f for j, f in enumerate(factors) if j != i)
+                     for i, t in enumerate(derivatives))
+    assert F(slope[0], Q) <= derivative <= F(slope[1], Q)
+    for signs in ((1, 1, 1, 1), (1, -1, 1, 1), (-1, -1, -1, -1)):
+        errors = tuple(F(sign * point, Q) for sign in signs) + (0,) * 4
+        perturbation = sum(errors)
+        delta_t = sum(g * e for g, e in zip(gains, errors, strict=True))
+        i_change = reciprocal(z + perturbation) - clear_i
+        shared = sum((g * clear_i + value * derivative) * e for g, e in zip(gains, errors, strict=True))
+        assert abs(shared) <= linear
+        assert abs(value * (i_change - derivative * perturbation)) <= pure
+        assert abs(delta_t * i_change) <= cross
+        assert abs(i_change) <= delta_i
+        assert abs((value + delta_t) * reciprocal(z + perturbation) - value * clear_i) <= linear + pure + cross
+
+
+def test_suffix_signed_weights_cancel_before_greedy_allocation():
+    factors = (Q, Q)
+    result = window._suffix_point(factors, factors, (-Q, -Q), (), (factors,) * 8, Q // 16, Q // 8)
+    linear, remainder, cross, delta_i = result
+    assert linear == remainder == 0
+    assert cross == Q // 64 and delta_i == Q // 8
+
+
+def test_suffix_projection_and_fourfold_row_normalization():
+    replay = window.base.generated_replay()
+    radii = tuple((F(n, 1000), F(n, 2000)) for n in range(1, 7))
+    rows = window._suffix_rows(replay, radii)
+    additions = [tuple(bound - clear for bound in pair) for pair, clear in zip(rows, replay.clear_rows, strict=True)]
+    phases = ((0, 4), (4, 5), (5, 6))
+    for phase, (start, end) in enumerate(phases):
+        left, right = (p.weight_l2 for p in replay.projections)
+        expected = (left * radii[2 * phase][0] + right * radii[2 * phase + 1][0]) / 4
+        assert additions[start:end] == [(expected, expected / 2)] * (end - start)
+    assert window.SCALES[27] < window.base.D
+
+
+def test_suffix_rows_discriminate_generic_and_coupled_joint_bounds():
+    replay = window.base.generated_replay()
+    # Rounded-up joint S=4096 diagnostics; avoid repeating the N=131072
+    # transforms in the suffix regression.
+    point_mean = ((213336601, 76138063), (200261265, 63791123), (161177827, 77453577),
+                  (151954277, 73194664), (159105737, 87154586), (155184877, 88164399))
+    budgets = tuple(window.CoupledBudget(window._up(p * Q, 10**12), window._up(m * Q, 10**12), 0, 0, 0, 0, 0)
+                    for p, m in point_mean)
+    radii = tuple(window._suffix_radii(clear, audited, budget) for clear, audited, budget in
+                  zip(window._clear_heads(), replay.heads, budgets, strict=True))
+    existing = window._existing_generic_rows(replay, budgets)
+    rows = window._suffix_rows(replay, radii)
+    assert tuple(bound <= window.GATE for bound in existing) == (True,) * 4 + (False,) * 2
+    assert tuple(generic <= window.GATE for generic, _ in rows) == (True,) * 4 + (False,) * 2
+    assert max(coupled for _, coupled in rows) < F(44, 100000)
