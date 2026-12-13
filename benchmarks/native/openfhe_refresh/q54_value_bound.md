@@ -512,6 +512,64 @@ tests covered scratch and terminal vetoes. Diagnostics reuse the private
 six terminal decodes and publish only existing error summaries.
 
 The default bound replay reproduced the pinned clear wire and conditional
-ceilings `14091/9021`; the 30-case exact switch oracle also passed. The
-fourfold selector has no native build, encrypted numeric verdict, or
-measured resource fit yet.
+ceilings `14091/9021`; the 30-case exact switch oracle also passed.
+
+#### Single local encrypted full-fixture draw
+
+At clean detached `58fbc07e56e0668eab43b395e9cf44e2e77774a2`, serial Release
+CMake 3.31.10 against pinned OpenFHE 1.6.1 and locked offline Release Cargo
+`-j1` with Rust/Cargo 1.85.1 passed. The Cargo-reported test executable passed
+`generated_q54_role_tests::only_exact_role_shapes_are_accepted --exact`.
+The separately linked parser and reply-retirement controls both exited zero
+with exact `PASS <selector>\n` then EOF and clean retirement; only the parser
+took the two original mode-0400 full inputs. The full run used
+`--generated-q54-fourfold-probe` with those same pins and `--timeout 2700`.
+The probe SHA-256 was
+`dee663befa63125839004905123ab9b704c13641f0efdca906199af6ce3a3b23`.
+
+**Resource and custody: pass.** Preparation took 0.946 s and measured work
+plus assessment took 1,297.937 s. Under the unchanged 9,219,061,234 B launch
+floor, 1 GiB ongoing floor, 8 GiB sampled RSS cap and 3 GiB scratch floor,
+peak sampled aggregate RSS was 5,925,928,960 B and minimum sampled
+availability was 12,911,788,032 B. Pressure stayed normal and both swap
+counters were flat. Both roles exited zero with exact result EOF, clean
+retirement and no cleanup errors. Scratch was empty, no probe processes
+remained, and source, parser, probe and both input pins matched after the
+run. The aggregate report is `target/q54-fourfold.OgSGsRS8/fourfold-report.json`.
+
+**Numeric: pass.** All 24,576 terminal slots were finite and checked
+(8,192 per phase). All six active RMS rows, both padding gates in each
+phase, and all three all-slot MLP gates passed.
+
+| Phase (prefix, rows) | Active RMS relative L2 (limit `1e-7`) | RMS padding max (limit `1e-7`) | MLP padding max (limit `1e-7`) | All-slot MLP max error (limit `5e-5`) |
+| --- | --- | ---: | ---: | ---: |
+| (4, 4) | 4.05458e-8, 4.09780e-8, 3.93069e-8, 4.69929e-8 | 8.93133e-8 | 5.14792e-8 | 5.48656e-8 |
+| (5, 1) | 4.22007e-8 | 9.33315e-8 | 3.96659e-8 | 4.65994e-8 |
+| (6, 1) | 3.78399e-8 | 9.59775e-8 | 4.30245e-8 | 5.04509e-8 |
+
+All three RMS terminals were level 44 at scale `4398263727885.797`, with
+log error 17 and estimated real-slot RMS `2.10734e-8`. All three MLP
+terminals were level 52 at scale `4398312280927.176`, with log error 18
+and estimated real-slot RMS `1.05367e-8` after the divide by four. The six
+aggregate diagnostics measured padding RMS against clear replay:
+
+| Prefix | Terminal | Inactive neighbors | Columns 4–31 |
+| --- | --- | ---: | ---: |
+| 4 | RMS | — | 2.51506e-8 |
+| 4 | MLP | — | 1.37743e-8 |
+| 5 | RMS | 2.55243e-8 | 2.47060e-8 |
+| 5 | MLP | 1.10332e-8 | 1.11374e-8 |
+| 6 | RMS | 2.73245e-8 | 2.62941e-8 |
+| 6 | MLP | 1.12278e-8 | 1.12389e-8 |
+
+The earlier unmitigated full-fixture parity draw missed RMS and padding in
+all phases, with worst RMS relative L2 `2.39155e-7`. The
+[unmitigated fresh tail](q54_custody_test.md#first-complete-encrypted-fresh-tail-control)
+passed active RMS but missed MLP padding in all phases; its diagnostic draw
+estimated real-slot RMS of `2.634e-9` for RMS and `4.215e-8` for MLP.
+The [balanced fresh tail](q54_custody_test.md#balanced-mlp-completed-generated-native-qualification)
+passed all gates and had the same effective MLP real-slot RMS proxy as the
+fourfold full draw. These are separate generated draws. The full-fixture
+pass leaves `4.02e-9` of headroom at the worst RMS padding point; it does
+not establish repeatability, isolate a noise source, or certify live
+key-switch error.
