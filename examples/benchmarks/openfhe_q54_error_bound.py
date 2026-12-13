@@ -27,7 +27,7 @@ SOURCE_PINS = (
     ("Ciphertext<DCRTPoly> evaluate_packed_plan(", "\n}",
      "786ff78153fc5447b711e04760608290a13ba6917c37a670c5f3305bab3a3db0"),
     ("constexpr uint32_t q54_parity_step", "\nstruct PackedReadLimits",
-     "22d1fa075e1790038647d4b97c6ba34fdc5a3ee47fd0e7cd81fa44695e698c6d"),
+     "f6ce835b34d0c7a9558780520d514f950bf8448fd08e6f2c48b3fdc3ccd293b3"),
     ("void require_prefill_attention_rotation(", "\n    }",
      "a34c956b84f2b2e44fa7dbdb3e756040b9520c309de2b37c258a6b248bb1514d"),
     ("void accumulate_dense_projection(", "\n}",

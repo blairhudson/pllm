@@ -512,6 +512,33 @@ void report_key_transition_memory(const char* point) {
 
 enum class KeyStage : unsigned { Norm, Qkv, Repack, Attention, Mlp, Count };
 
+constexpr uint32_t q54_attention_index = 625;
+
+// Keep only the address and weak owner identity. Checking either alone
+// would admit an alias or a replacement at the same address.
+template <typename T>
+class WeakOwnerWitness {
+public:
+    void record(const std::shared_ptr<T>& owner) {
+        address_ = owner.get();
+        owner_ = owner;
+    }
+
+    bool matches(const std::shared_ptr<T>& owner, long expected_owners) const {
+        return owner && owner.get() == address_ && owner.use_count() == expected_owners &&
+               !owner_.owner_before(owner) && !owner.owner_before(owner_);
+    }
+
+    void clear() noexcept {
+        address_ = nullptr;
+        owner_.reset();
+    }
+
+private:
+    const T* address_ = nullptr;
+    std::weak_ptr<T> owner_;
+};
+
 class ContinuationKeys {
 public:
     ContinuationKeys(std::istream& request, const CryptoContext<DCRTPoly>& context,
@@ -542,6 +569,7 @@ public:
     }
 
     void enter(KeyStage stage) {
+        attention_phase_.reset();
         constexpr auto stages = static_cast<unsigned>(KeyStage::Count);
         require(post_mlp_phases_ ? next_ < post_mlp_phases_ && stage == KeyStage::Mlp
                           : next_ < stages * two_decode_phases && next_ % stages == static_cast<unsigned>(stage),
@@ -557,10 +585,14 @@ public:
         std::cerr << "CKKS continuation: phase=" << (post_mlp_phases_ ? next_ : next_ / stages)
                   << " key_stage=" << static_cast<unsigned>(stage) << '\n';
         replace(desired);
+        if (!post_mlp_phases_ && stage == KeyStage::Attention) {
+            attention_phase_ = next_ / stages;
+        }
         ++next_;
     }
 
     void finish() {
+        attention_phase_.reset();
         require(next_ == (post_mlp_phases_ ? post_mlp_phases_ : static_cast<unsigned>(KeyStage::Count) * two_decode_phases),
                 "unfinished continuation key stages");
         retire_except({});
@@ -574,6 +606,32 @@ private:
     const unsigned post_mlp_phases_;
     friend void check_stage_key_faults(const CryptoContext<DCRTPoly>&, const PrivateKey<DCRTPoly>&);
 
+    // Dormant precondition for a future private post-repack issuer. These
+    // witnesses originate at spool load, never from the registry at use.
+    void require_loaded_attention_keys(const CryptoContext<DCRTPoly>& context, unsigned phase) const {
+        constexpr auto stages = static_cast<unsigned>(KeyStage::Count);
+        require(attention_phase_ == phase && phase < two_decode_phases &&
+                    next_ == phase * stages + static_cast<unsigned>(KeyStage::Attention) + 1 &&
+                    context == context_ && context->FindAutomorphismIndex(4) == q54_attention_index &&
+                    installed_.count(0) && installed_.count(q54_attention_index),
+                "wrong continuation Attention key stage");
+        const auto& mult = Context::GetAllEvalMultKeys();
+        const auto& automorphism = Context::GetAllEvalAutomorphismKeys();
+        const auto relin = mult.find(tag());
+        const auto rotations = automorphism.find(tag());
+        require(mult.size() == 1 && relin != mult.end() && relin->second.size() == 1 &&
+                    automorphism.size() == 1 && rotations != automorphism.end() &&
+                    rotations->second == rotations_,
+                "wrong continuation Attention key registry");
+        const auto rotation = rotations_->find(q54_attention_index);
+        const auto& relin_key = relin->second.front();
+        require(rotation != rotations_->end() && loaded_relin_.matches(relin_key, 1) &&
+                    loaded_attention_rotation_.matches(rotation->second, 1) &&
+                    relin_key->GetCryptoContext() == context && relin_key->GetKeyTag() == tag() &&
+                    rotation->second->GetCryptoContext() == context && rotation->second->GetKeyTag() == tag(),
+                "wrong continuation Attention key identity");
+    }
+
     void replace(const std::set<uint32_t>& desired) {
         report_key_transition_memory("evaluator before stage key retirement");
         const auto started = std::chrono::steady_clock::now();
@@ -586,6 +644,11 @@ private:
                 continue;
             }
             auto key = spool_.load(id);
+            if (id == 0) {
+                loaded_relin_.record(key);
+            } else if (id == q54_attention_index) {
+                loaded_attention_rotation_.record(key);
+            }
             if (id == 0) {
                 Context::InsertEvalMultKey({std::move(key)}, tag());
             } else if (rotations_->empty()) {
@@ -657,6 +720,11 @@ private:
                 }
             }
             require(retired.expired(), "continuation evaluation key owner survived retirement");
+            if (id == 0) {
+                loaded_relin_.clear();
+            } else if (id == q54_attention_index) {
+                loaded_attention_rotation_.clear();
+            }
             it = installed_.erase(it);
         }
     }
@@ -665,7 +733,10 @@ private:
     const std::chrono::steady_clock::time_point opened_ = std::chrono::steady_clock::now();
     pllm::openfhe::KeySpool spool_;
     std::shared_ptr<AutomorphismKeys> rotations_ = std::make_shared<AutomorphismKeys>();
+    WeakOwnerWitness<EvalKey<DCRTPoly>::element_type> loaded_relin_;
+    WeakOwnerWitness<EvalKey<DCRTPoly>::element_type> loaded_attention_rotation_;
     std::set<uint32_t> installed_;
+    std::optional<unsigned> attention_phase_;
     unsigned next_ = 0;
 };
 
@@ -923,7 +994,7 @@ struct PackedPlan {
 };
 
 constexpr uint32_t q54_parity_step = 124, q54_parity_towers = 23, q54_parity_level = 31;
-constexpr uint32_t q54_parity_rotation = 4, q54_parity_index = 625, q54_parity_p_towers = 20;
+constexpr uint32_t q54_parity_rotation = 4, q54_parity_index = q54_attention_index, q54_parity_p_towers = 20;
 
 void require_q54_parity_basis(const CryptoContext<DCRTPoly>& context, const DCRTPoly& poly, bool extended) {
     const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());

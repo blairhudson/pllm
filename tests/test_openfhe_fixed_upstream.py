@@ -1021,6 +1021,37 @@ def test_q54_delayed_native_arithmetic_seam_stays_fixture_only():
     assert "element.GetValues().GetModulus() == expected->GetModulus()" in state
 
 
+def test_q54_attention_key_witness_stays_private_and_spool_bound():
+    native = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
+    source = (native / "provider_probe.cpp").read_text()
+    witness = source.split("class WeakOwnerWitness {", 1)[1].split("\n};", 1)[0]
+    # Same address with a different control block, a different address in
+    # the same block, and an additional strong owner are distinct failures.
+    assert "owner.get() == address_" in witness
+    assert "owner.use_count() == expected_owners" in witness
+    assert "!owner_.owner_before(owner) && !owner.owner_before(owner_)" in witness
+    assert "std::weak_ptr<T> owner_" in witness and ".lock()" not in witness
+
+    keys = source.split("class ContinuationKeys {", 1)[1].split("\n};", 1)[0]
+    assert source.count("require_loaded_attention_keys(") == 1
+    assert keys.index("private:") < keys.index("void require_loaded_attention_keys(")
+    check = keys.split("void require_loaded_attention_keys(", 1)[1].split("\n    }", 1)[0]
+    for guard in ("attention_phase_ == phase", "phase * stages", "context->FindAutomorphismIndex(4)",
+                  "loaded_relin_.matches(relin_key, 1)", "loaded_attention_rotation_.matches(rotation->second, 1)",
+                  "rotations->second == rotations_", "rotation->second->GetKeyTag() == tag()"):
+        assert guard in check
+    enter = keys.split("void enter(", 1)[1].split("\n    }", 1)[0]
+    assert enter.index("attention_phase_.reset()") < enter.index("require(")
+    assert enter.index("replace(desired)") < enter.index("attention_phase_ = next_ / stages")
+    finish = keys.split("void finish()", 1)[1].split("\n    }", 1)[0]
+    assert finish.index("attention_phase_.reset()") < finish.index("require(") < finish.index("spool_.close()")
+    replace = keys.split("void replace(", 1)[1].split("\n    }", 1)[0]
+    assert replace.index("spool_.load(id)") < replace.index("loaded_relin_.record(key)")
+    assert replace.index("spool_.load(id)") < replace.index("loaded_attention_rotation_.record(key)")
+    ingress = (native / "eval_key_ingress.cpp").read_text().split("KeySpool::Key KeySpool::load(", 1)[1]
+    assert ingress.index("hash.finish() == record.digest") < ingress.index("return key;")
+
+
 def test_q54_bound_source_assumptions_refuse_region_drift():
     provider = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh/provider_probe.cpp"
     source = provider.read_text()

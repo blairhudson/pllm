@@ -998,6 +998,29 @@ the 15-stage finish barrier intact. This issuer is absent: the
 current generated block has no delayed-plan retirement path and
 keeps additional aliases such as its group-local K handle.
 
+`ContinuationKeys` now carries weak address/control-block witnesses for
+relinearization and +4 (index 625), recorded only after the spool verifies
+the epoch and record digest for that key ID and before registry insertion. The
+private precondition checks the current phase, registry owner, both
+spool-loaded keys and their sole strong owners. Stage entry invalidates
+the previous witness phase before any check or replacement can throw,
+and marks the new Attention phase only after replacement succeeds.
+Retirement clears the recorded identities after the keys expire. This
+precondition has no caller and adds no edge to a generated selector.
+
+The remaining issuance site is after `evaluate_packed_block` clears
+QKV and enters Attention. Today it has no verified delayed-plan
+binding or full-frame session/source authority; those live in
+`evaluate_prefix`. Its group-local K alias also survives across both
+heads, and projection completion is not represented in a one-use head
+scope. A separately reviewed delayed-only lifecycle must pass the
+authenticated bindings into that site, borrow `ResidentKV` directly,
+bind head 0 to the sibling query and head 1 to the actual completed
+projection, and poison the scope on partial evaluation or projection
+failure. Issuing from caller-supplied handles here would bypass those
+checks. The existing K/V seal/release and 15-stage finish still own
+retirement and publication.
+
 At SSA 126 the shared evaluator uses ordinary relinearizing
 `EvalMult` on Q27/Q24 inputs. Q24 stays at degree 2 and scale
 `A24²` through seven `EvalRotate(+4)` calls and three `EvalAdd`
