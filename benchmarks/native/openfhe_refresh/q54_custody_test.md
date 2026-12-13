@@ -148,8 +148,8 @@ PINS
 )
 if test "$fixture" = q54-parser; then
   (cd "$src" && /usr/bin/shasum -a 256 -c <<'PINS'
-a9318b5cafab9c27e590d5658b53778e791f90d6af2cfd8a49c60e081500c198  provider_probe.cpp
-b24b9188cf0846e875ebdee0850f636f4ecb13ca8907026d222ff99bcaeee83e  q54_parser_test.cpp
+513209610732202b22e8a55accea738aa90c5355daa5a1625086f763ed0b8702  provider_probe.cpp
+24c13c3da6879ee48d4d30b7e572097d0ae84a20b9f2f1f8a2fb105397ea3417  q54_parser_test.cpp
 PINS
   )
 fi
@@ -490,6 +490,11 @@ PY
 
 The check tests both pins and exact EOF, the real Q54 context and Q53
 refusal, phase and append refusal, parsed tower cuts and rotation sets.
+At the refreshed source pins the same selector also tests the golden Q54
+admission and Q53 confirmation bytes, fixture consumption, exact pipe
+boundaries and handshake refusals. A prebound spool rejects a changed
+epoch after 40 header bytes, leaving the payload unread. These additions
+await linked fixture validation.
 Only leveled operations for public rotation-index lookup are enabled;
 PKE is disabled and evaluation-key registries must stay empty. No
 encrypted source, skip, KV or tail stage executes in this check.
@@ -505,10 +510,33 @@ retirement, monitor join, and postflight scratch and hash checks passed.
 This evidence covers only the synthetic no-key boundary cases at that
 source pin.
 
+The dormant Q54 v1 admission uses markers 121 and 120. Selector 1
+precedes the two lowercase hex BLAKE2b-256 pins (plan then client fixture),
+the CKKS profile words (ring exponent, slots, first and scale modulus
+bits, HYBRID digits, QP limbs, security bits), the three ordinal/rows/
+prefix/append/position records, and the ordered tower cuts. Control words
+are little-endian u16. The evaluator appends a fresh 32-byte challenge;
+the client echoes the binding and challenge with its 32-byte lowercase
+key tag. The ACK remains 64 lowercase hex characters after its marker;
+both roles use the underlying domain-separated 32-byte digest as the
+reply session. Key records may follow only after the client verifies the
+ACK. The existing Q53 wire and confirmation domains are unchanged.
+
+The client verifies the 196,608-byte fixture against its own pin and EOF
+before admission. Consumption moves a single verified native buffer and
+borrows it for decoding; the slot vector is 32,768 B and reused, and the
+three request input commitments total 96 B. Both roles' handshake records
+fit the existing 16 KiB binding allowance, and the three-copy fixture,
+1 MiB slot, 3 MiB pipe and four-copy plan allowances stay unchanged. This
+slice adds no fixture or result files to the modeled role path; peak RSS
+and conservative scratch estimates remain 7,893,621,700 B and
+3,159,039,018 B.
+
 The client encrypts one fixture operand at a time: Q54 source then Q20
 skip in each of the three phases. The request stream carries a role/phase
 byte and binds each ciphertext's role, phase, epoch and basis with a
-32-byte digest.
+32-byte digest. The client binds the two digests actually written in each
+phase into the corresponding reply-transcript input commitment.
 The evaluator reads source into the input RMS and reads skip only after
 attention, KV retirement and output projection. The provider now checks
 request EOF at the reply barrier after all three pairs are private.

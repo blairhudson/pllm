@@ -317,6 +317,36 @@ def test_q54_reply_selector_build_guard():
         assert sha256((native / name).read_bytes()).hexdigest() == digest
 
 
+def test_q54_epoch_wire_golden(sealed):
+    _, plan, client = sealed
+    native = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
+    parser = (native / "q54_parser_test.cpp").read_text()
+    golden = parser.split("constexpr char golden[] =", 1)[1].split(";", 1)[0]
+    encoded = ast.literal_eval(f"({golden})").encode("latin-1")
+    pins = b"".join(blake2b(payload, digest_size=32).hexdigest().encode() for payload in (plan, client))
+    fields = [17, 4096, 60, 42, 2, 74, 128]
+    for ordinal, (rows, prefix) in enumerate(upstream.TWO_DECODE_SHAPES):
+        append = prefix - rows
+        fields.extend((ordinal, rows, prefix, append, *range(append, prefix)))
+    fields.extend((54, 45, 44, 43, 24, 21, 20, 10, 2))
+    assert encoded == b"\x01" + pins + pack(f"<{len(fields)}H", *fields)
+    assert len(encoded) == 197
+    session = blake2b(b"pllm-openfhe-generated-q54-epoch-v1:" + encoded + bytes(range(32)) + b"a" * 32,
+                      digest_size=32).digest()
+    ack = parser.split('const std::string ack = ', 1)[1].split(";", 1)[0]
+    assert ast.literal_eval(ack).encode("latin-1") == bytes([120]) + session.hex().encode()
+    provider = (native / "provider_probe.cpp").read_text()
+    assert 'q54_epoch{121, 120, 1, "pllm-openfhe-generated-q54-epoch-v1:"' in provider
+
+    # Q53 retains the exact existing domain and hex confirmation.
+    fixture_pin = re.search(r'rms_fixture_digest\[\] = "([0-9a-f]{64})"', provider)[1]
+    plan_pin = re.search(r'\{3, 2656042, "([0-9a-f]{64})"', provider)[1]
+    legacy = b"\x03" + (fixture_pin + plan_pin).encode() + bytes(range(32)) + b"a" * 32
+    legacy_hex = blake2b(b"pllm-openfhe-composed-gain-epoch-v1:" + legacy, digest_size=32).hexdigest()
+    legacy_ack = parser.split('const std::string legacy_ack = ', 1)[1].split(";", 1)[0]
+    assert ast.literal_eval(legacy_ack) == chr(122) + legacy_hex
+
+
 def test_sealed_generated_wire_and_independent_client_pairing(sealed):
     candidate, plan, client = sealed
     assert (len(plan), sha256(plan).hexdigest()) == (

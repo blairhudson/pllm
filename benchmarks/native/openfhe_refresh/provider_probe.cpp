@@ -1325,11 +1325,15 @@ std::string digest_hex(const pllm::openfhe::RecordDigest& digest) {
     return hex;
 }
 
-std::string generated_digest(const std::string& bytes) {
+pllm::openfhe::RecordDigest generated_digest_bytes(const std::string& bytes) {
     pllm::openfhe::RecordDigest digest;
     require(blake2b(digest.data(), digest.size(), bytes.data(), bytes.size(), nullptr, 0) == 0,
             "could not hash generated identity fixture");
-    return digest_hex(digest);
+    return digest;
+}
+
+std::string generated_digest(const std::string& bytes) {
+    return digest_hex(generated_digest_bytes(bytes));
 }
 
 std::string generated_digest(const double* inputs, std::size_t words) {
@@ -1355,10 +1359,15 @@ struct GeneratedEpoch {
     static constexpr std::size_t challenge_bytes = 32;
     static constexpr std::size_t epoch_bytes = 32;
 
+    struct Binding {
+        std::string tag;
+        pllm::openfhe::RecordDigest session;
+    };
+
     std::string error(const char* detail) const { return std::string(label) + detail; }
 
-    std::string confirmation(const std::string& admission, const std::string& tag) const {
-        return generated_digest(domain + admission + tag);
+    pllm::openfhe::RecordDigest confirmation(const std::string& admission, const std::string& tag) const {
+        return generated_digest_bytes(domain + admission + tag);
     }
 
     void check_tag(const std::string& tag) const {
@@ -1383,20 +1392,38 @@ struct GeneratedEpoch {
         return received;
     }
 
-    void bind_client(std::ostream& request, int receive, const std::string& admission, const std::string& tag) const {
+    pllm::openfhe::RecordDigest bind_client(std::ostream& request, int receive,
+                                          const std::string& admission, const std::string& tag) const {
         check_tag(tag);
         require(static_cast<bool>(request.write(admission.data(), admission.size()).write(tag.data(), tag.size()).flush()),
                 error(" could not bind admission to key epoch").c_str());
         std::array<char, 64> actual;
-        const auto expected = confirmation(admission, tag);
+        const auto session = confirmation(admission, tag);
+        const auto expected = digest_hex(session);
         char marker = 0;
         require(pllm::openfhe::read_pipe_exact(receive, &marker, 1) && marker == bound &&
                     pllm::openfhe::read_pipe_exact(receive, actual.data(), actual.size()) &&
                     std::equal(actual.begin(), actual.end(), expected.begin()),
                 error(" evaluator did not confirm the key epoch binding").c_str());
+        return session;
     }
 
-    std::string bind_evaluator(std::string admission) const {
+    Binding confirm_evaluator(const std::string& admission, int receive, std::ostream& reply) const {
+        require(static_cast<bool>(reply.put(admit).write(admission.data(), admission.size()).flush()),
+                error(" could not send admission").c_str());
+        std::string echo(admission.size(), '\0');
+        require(read_binding(receive, echo, admission), error(" client binding mismatch").c_str());
+        std::string tag(epoch_bytes, '\0');
+        require(pllm::openfhe::read_pipe_exact(receive, tag.data(), tag.size()),
+                (std::string("invalid ") + label + " key epoch").c_str());
+        check_tag(tag);
+        const auto session = confirmation(admission, tag);
+        require(static_cast<bool>((reply.put(bound) << digest_hex(session)).flush()),
+                error(" could not confirm key epoch binding").c_str());
+        return {std::move(tag), session};
+    }
+
+    Binding bind_evaluator_session(std::string admission, int receive, std::ostream& reply) const {
         const auto offset = admission.size();
         admission.resize(offset + challenge_bytes);
         {
@@ -1404,17 +1431,11 @@ struct GeneratedEpoch {
             require(static_cast<bool>(random.read(admission.data() + offset, challenge_bytes)),
                     error(" challenge unavailable").c_str());
         }
-        require(static_cast<bool>(std::cout.put(admit).write(admission.data(), admission.size()).flush()),
-                error(" could not send admission").c_str());
-        std::string echo(admission.size(), '\0');
-        require(read_binding(STDIN_FILENO, echo, admission), error(" client binding mismatch").c_str());
-        std::string tag(epoch_bytes, '\0');
-        require(pllm::openfhe::read_pipe_exact(STDIN_FILENO, tag.data(), tag.size()),
-                (std::string("invalid ") + label + " key epoch").c_str());
-        check_tag(tag);
-        require(static_cast<bool>((std::cout.put(bound) << confirmation(admission, tag)).flush()),
-                error(" could not confirm key epoch binding").c_str());
-        return tag;
+        return confirm_evaluator(admission, receive, reply);
+    }
+
+    std::string bind_evaluator(std::string admission) const {
+        return bind_evaluator_session(std::move(admission), STDIN_FILENO, std::cout).tag;
     }
 };
 
@@ -2042,6 +2063,54 @@ constexpr pllm::openfhe::RecordDigest q54_generated_plan_digest{
 };
 constexpr char q54_generated_fixture_digest[] = "ca44d0ca9cafeda3534c892b443357d6c311cab241dd7d460958f3e89e56d53c";
 
+[[maybe_unused]] constexpr GeneratedEpoch q54_epoch{121, 120, 1, "pllm-openfhe-generated-q54-epoch-v1:", "generated Q54"};
+constexpr PackedBlock q54_block{2, 1, true, true, true};
+constexpr uint16_t q54_source_towers = 54, q54_norm_towers = 45, q54_qkv_towers = 44, q54_skip_towers = 20;
+
+struct Q54PhaseShape {
+    uint16_t rows, prefix, append;
+};
+
+constexpr Q54PhaseShape q54_phase_shape(uint16_t ordinal) {
+    const uint16_t rows = ordinal == 0 ? PackedBlock::max_rows : 1;
+    const uint16_t prefix = PackedBlock::max_rows + ordinal;
+    return {rows, prefix, static_cast<uint16_t>(prefix - rows)};
+}
+
+void append_u16_le(std::string& bytes, uint16_t word) {
+    bytes.push_back(static_cast<char>(word & 0xff));
+    bytes.push_back(static_cast<char>(word >> 8));
+}
+
+[[maybe_unused]] std::string q54_admission_binding() {
+    // Selector 1 fixes the remaining CKKS choices: REAL, FLEXIBLEAUTO,
+    // HYBRID, uniform ternary secret and the continuation packed schedule.
+    std::string bytes = std::string(1, '\x01') + digest_hex(q54_generated_plan_digest) +
+                        q54_generated_fixture_digest;
+    const auto append = [&](uint16_t word) { append_u16_le(bytes, word); };
+    const auto& profile = continuation_extra_tower_profile;
+    static_assert(composed_ring == (1U << 17));
+    for (const auto word : {17U, refresh_slots, profile.first_modulus, profile.scale_modulus,
+                            profile.digits, static_cast<uint32_t>(profile.qp_limbs), 128U}) {
+        append(word);
+    }
+    for (uint16_t ordinal = 0; ordinal < two_decode_phases; ++ordinal) {
+        const auto [rows, prefix, start] = q54_phase_shape(ordinal);
+        for (const auto word : {ordinal, rows, prefix, start}) {
+            append(word);
+        }
+        for (uint16_t position = start; position < prefix; ++position) {
+            append(position);
+        }
+    }
+    for (const auto towers : {uint32_t{q54_source_towers}, uint32_t{q54_norm_towers}, uint32_t{q54_qkv_towers},
+                              q54_block.score_towers(), q54_block.value_towers(), q54_block.residual_towers() + 1,
+                              q54_block.residual_towers(), post_mlp_norm_towers, entry_towers}) {
+        append(towers);
+    }
+    return bytes;
+}
+
 struct GeneratedQ54Plan {
     std::vector<PackedPlan> normalization;
     std::vector<DenseProjectionPlan> qkv;
@@ -2057,7 +2126,8 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
     char header[sizeof(manifest)]{};
     require(static_cast<bool>(plan.read(header, sizeof(header))) && std::memcmp(header, manifest, sizeof(header)) == 0,
             "wrong generated Q54 manifest");
-    for (const auto value : {54, 20, 42, 0}) {
+    for (const auto value : {uint32_t{q54_source_towers}, uint32_t{q54_skip_towers},
+                             continuation_extra_tower_profile.scale_modulus, 0U}) {
         require(read_u16(plan) == value, "wrong generated Q54 profile");
     }
     char operand[32]{};
@@ -2066,27 +2136,26 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
         "\xce\x01\x73\x6c\x30\x1d\xab\xca\x83\x29\x97\x7e\x03\xda\x3e\x41";
     require(static_cast<bool>(plan.read(operand, sizeof(operand))) && std::memcmp(operand, binding, sizeof(operand)) == 0,
             "wrong generated Q54 operand binding");
-    constexpr PackedBlock block{2, 1, true, true, true};
+    constexpr auto block = q54_block;
     // The unary programs share continuation rotation aliases but use unary
     // operation and tower budgets, without attention's reserved owners.
     constexpr PackedBlock unary_block{0, 0, false, true, true};
     constexpr auto mode = UnaryMode::Continuation;
     const auto indices = operator_indices(context, refresh_slots, false, 0, mode);
     GeneratedQ54Plan result;
-    for (uint16_t phase = 0; phase < 3; ++phase) {
-        const uint16_t rows = phase == 0 ? 4 : 1;
-        const uint16_t prefix = 4 + phase, append = prefix - rows;
+    for (uint16_t phase = 0; phase < two_decode_phases; ++phase) {
+        const auto [rows, prefix, append] = q54_phase_shape(phase);
         require(read_u16(plan) == phase && read_u16(plan) == rows && read_u16(plan) == prefix &&
                 read_u16(plan) == append, "wrong generated Q54 phase or append");
         for (uint16_t position = append; position < prefix; ++position) {
             require(read_u16(plan) == position, "wrong generated Q54 position");
         }
-        for (const auto towers : {45U, 44U, block.score_towers(), block.value_towers(),
-                                  block.residual_towers() + 1, block.residual_towers()}) {
+        for (const auto towers : {uint32_t{q54_norm_towers}, uint32_t{q54_qkv_towers}, block.score_towers(),
+                                  block.value_towers(), block.residual_towers() + 1, block.residual_towers()}) {
             require(read_u16(plan) == towers, "wrong generated Q54 tower cut");
         }
         result.normalization.push_back(read_packed_plan(plan, context, indices, refresh_slots, 0, unary_block, mode,
-                                                        54, 45, 0, 114, {72, 671}));
+                                                        q54_source_towers, q54_norm_towers, 0, 114, {72, 671}));
         result.qkv.push_back(read_unary_dense(plan, rows));
         result.attention.push_back(read_packed_plan(plan, context, indices, refresh_slots, 2, block, UnaryMode::None,
                                                     0, block.residual_towers() + 1, 0, 114, {136}));
@@ -2102,7 +2171,7 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
     const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto& profile = continuation_extra_tower_profile;
     const auto& basis = params->GetElementParams()->GetParams();
-    require(basis.size() == 54 && basis.front()->GetModulus().GetMSB() == profile.first_modulus &&
+    require(basis.size() == q54_source_towers && basis.front()->GetModulus().GetMSB() == profile.first_modulus &&
             params->GetParamsQP()->GetParams().size() == profile.qp_limbs && params->GetNumPartQ() == profile.digits &&
             params->GetScalingTechnique() == profile.scaling && context->GetRingDimension() == composed_ring &&
             params->GetBatchSize() == refresh_slots && params->GetKeySwitchTechnique() == HYBRID &&
@@ -2117,9 +2186,26 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
     return decode_generated_q54_plan(plan, context);
 }
 
-[[maybe_unused]] std::string read_generated_q54_client_fixture(std::istream& wire) {
-    return read_generated_payload(wire, q54_generated_fixture_bytes, q54_generated_fixture_digest,
-                                  "generated Q54 client fixture pin differs");
+class GeneratedQ54ClientFixture {
+public:
+    GeneratedQ54ClientFixture(const GeneratedQ54ClientFixture&) = delete;
+    GeneratedQ54ClientFixture(GeneratedQ54ClientFixture&& other) noexcept
+        : bytes_(std::exchange(other.bytes_, {})) {}
+
+    std::string take() && {
+        require(bytes_.size() == q54_generated_fixture_bytes, "generated Q54 client fixture already spent");
+        return std::exchange(bytes_, {});
+    }
+
+private:
+    friend GeneratedQ54ClientFixture read_generated_q54_client_fixture(std::istream& wire);
+    explicit GeneratedQ54ClientFixture(std::string bytes) : bytes_(std::move(bytes)) {}
+    std::string bytes_;
+};
+
+[[maybe_unused]] GeneratedQ54ClientFixture read_generated_q54_client_fixture(std::istream& wire) {
+    return GeneratedQ54ClientFixture(read_generated_payload(
+        wire, q54_generated_fixture_bytes, q54_generated_fixture_digest, "generated Q54 client fixture pin differs"));
 }
 
 enum class Q54RequestOperand : uint32_t { Source, Skip };
@@ -2130,7 +2216,7 @@ uint32_t q54_request_frame(uint32_t phase, Q54RequestOperand operand) {
 }
 
 uint32_t q54_request_towers(Q54RequestOperand operand) {
-    return operand == Q54RequestOperand::Source ? 54 : 20;
+    return operand == Q54RequestOperand::Source ? q54_source_towers : q54_skip_towers;
 }
 
 pllm::openfhe::RecordDigest write_q54_request_operand(std::ostream& request, const CryptoContext<DCRTPoly>& context,
@@ -2168,29 +2254,53 @@ Ciphertext<DCRTPoly> read_q54_request_operand(std::istream& request, const Crypt
     return value;
 }
 
-// Only the client owns the fixture stream and its supplied secret. Process
-// the pinned (source, skip) bytes in order without keeping both encryptions.
-[[maybe_unused]] void write_generated_q54_request(std::ostream& request, std::istream& client_fixture,
-                                                  const PrivateKey<DCRTPoly>& secret) {
-    require(secret != nullptr, "missing Q54 client secret");
-    const auto context = secret->GetCryptoContext();
-    require(context->GetRingDimension() == composed_ring &&
-                context->GetCryptoParameters()->GetElementParams()->GetParams().size() == 54,
-            "wrong generated Q54 client context");
-    const auto& epoch = secret->GetKeyTag();
-    std::istringstream fixture(read_generated_q54_client_fixture(client_fixture), std::ios::binary);
-    for (uint32_t phase = 0; phase < two_decode_phases; ++phase) {
-        for (const auto operand : {Q54RequestOperand::Source, Q54RequestOperand::Skip}) {
-            std::vector<double> slots(refresh_slots);
+template <typename WriteOperand>
+pllm::openfhe::ReplyTranscript::Inputs consume_generated_q54_fixture(
+    GeneratedQ54ClientFixture verified, const WriteOperand& write_operand) {
+    // C++17 istringstream copies its string. Borrow the sole verified
+    // allocation and read one operand into slot workspace at a time.
+    auto bytes = std::move(verified).take();
+    class FixtureBuffer : public std::streambuf {
+    public:
+        explicit FixtureBuffer(std::string& bytes) {
+            setg(bytes.data(), bytes.data(), bytes.data() + bytes.size());
+        }
+    } buffer(bytes);
+    std::istream fixture(&buffer);
+    std::vector<double> slots(refresh_slots);
+    pllm::openfhe::ReplyTranscript::Inputs inputs{};
+    static_assert(two_decode_phases == pllm::openfhe::ReplyTranscript::phases);
+    for (uint32_t phase = 0; phase < inputs.size(); ++phase) {
+        const auto next = [&](Q54RequestOperand operand) {
             for (auto& slot : slots) {
                 slot = read_f64(fixture, "short Q54 client operand");
             }
-            const auto plain = context->MakeCKKSPackedPlaintext(
-                slots, 1, 54 - q54_request_towers(operand), nullptr, refresh_slots);
-            write_q54_request_operand(request, context, epoch, phase, operand, context->Encrypt(secret, plain));
-        }
+            return write_operand(phase, operand, slots);
+        };
+        const auto source = next(Q54RequestOperand::Source);
+        const auto skip = next(Q54RequestOperand::Skip);
+        inputs[phase] = pllm::openfhe::bind_q54_reply_inputs(source, skip);
     }
     pllm::openfhe::require_end_of_key_stream(fixture);
+    return inputs;
+}
+
+// Only the client owns the pre-admission fixture and its supplied secret.
+// The caller writes key records and operands only after the verified ACK.
+[[maybe_unused]] pllm::openfhe::ReplyTranscript::Inputs write_generated_q54_request(
+    std::ostream& request, GeneratedQ54ClientFixture fixture, const PrivateKey<DCRTPoly>& secret) {
+    require(secret != nullptr, "missing Q54 client secret");
+    const auto context = secret->GetCryptoContext();
+    require(context->GetRingDimension() == composed_ring &&
+                context->GetCryptoParameters()->GetElementParams()->GetParams().size() == q54_source_towers,
+            "wrong generated Q54 client context");
+    const auto& epoch = secret->GetKeyTag();
+    return consume_generated_q54_fixture(std::move(fixture),
+        [&](uint32_t phase, Q54RequestOperand operand, const std::vector<double>& slots) {
+            const auto plain = context->MakeCKKSPackedPlaintext(
+                slots, 1, q54_source_towers - q54_request_towers(operand), nullptr, refresh_slots);
+            return write_q54_request_operand(request, context, epoch, phase, operand, context->Encrypt(secret, plain));
+        });
 }
 
 // Same norm/final order as the existing post-MLP reply pair.
@@ -2400,8 +2510,7 @@ enum class RmsArm : uint8_t {
 };
 
 void append_rms_word(std::string& bytes, uint16_t word) {
-    bytes.push_back(static_cast<char>(word & 0xff));
-    bytes.push_back(static_cast<char>(word >> 8));
+    append_u16_le(bytes, word);
 }
 
 struct GeneratedRms {

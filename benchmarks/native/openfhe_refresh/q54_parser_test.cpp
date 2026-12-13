@@ -8,6 +8,7 @@
 #include "provider_probe.cpp"
 
 #include <string_view>
+#include <type_traits>
 
 namespace {
 
@@ -357,6 +358,182 @@ void check_generated_q54_reply_retirement(const CryptoContext<DCRTPoly>& context
     check_private_reply_spool({ciphertext_basis(context, 2), ciphertext_basis(context, 1)});
 }
 
+// A preloaded, closed writer makes every malformed/truncated case bounded.
+class AdmissionPipe {
+public:
+    explicit AdmissionPipe(const std::string& bytes) {
+        require(bytes.size() <= 512, "oversized Q54 fake pipe");
+        int fds[2];
+        require(pipe(fds) == 0, "cannot create Q54 fake pipe");
+        const auto wrote = write(fds[1], bytes.data(), bytes.size());
+        close(fds[1]);
+        if (wrote != static_cast<ssize_t>(bytes.size())) {
+            close(fds[0]);
+            throw std::runtime_error("cannot fill Q54 fake pipe");
+        }
+        fd = fds[0];
+    }
+    AdmissionPipe(const AdmissionPipe&) = delete;
+    ~AdmissionPipe() { close(fd); }
+
+    void expect_remaining(const std::string& expected) const {
+        std::string bytes(expected.size(), '\0');
+        char extra;
+        require(pllm::openfhe::read_pipe_exact(fd, bytes.data(), bytes.size()) && bytes == expected &&
+                    pllm::openfhe::read_pipe_some(fd, &extra, 1) == 0, "Q54 fake pipe boundary differs");
+    }
+
+    int fd;
+};
+
+void check_generated_q54_epoch(const CryptoContext<DCRTPoly>& context) {
+    constexpr char golden[] =
+        "\x01"
+        "0b079e8b008ff3a3289c922c165916d94560c9c18ce4a927d5e26e9f288aac9e"
+        "ca44d0ca9cafeda3534c892b443357d6c311cab241dd7d460958f3e89e56d53c"
+        "\x11\x00\x00\x10\x3c\x00\x2a\x00\x02\x00\x4a\x00\x80\x00"
+        "\x00\x00\x04\x00\x04\x00\x00\x00\x00\x00\x01\x00\x02\x00\x03\x00"
+        "\x01\x00\x01\x00\x05\x00\x04\x00\x04\x00"
+        "\x02\x00\x01\x00\x06\x00\x05\x00\x05\x00"
+        "\x36\x00\x2d\x00\x2c\x00\x2b\x00\x18\x00\x15\x00\x14\x00\x0a\x00\x02\x00";
+    const auto binding = q54_admission_binding();
+    require(binding == std::string(golden, sizeof(golden) - 1), "Q54 admission golden bytes differ");
+    std::string challenge;
+    for (std::size_t i = 0; i < GeneratedEpoch::challenge_bytes; ++i) {
+        challenge.push_back(static_cast<char>(i));
+    }
+    const std::string tag(32, 'a'), other_tag(32, 'b');
+    const auto admission = binding + challenge;
+    const std::string admit = char(121) + admission;
+    const std::string ack = "\x78" "e5f484c887ecc731053bd9e2c54e790022739f88fd4d81811b615033ae377898";
+    const std::string payload = "untouched key payload";
+    const std::string key_id("\x81\x50\x03\0\0\0\0\0", 8);
+    const auto header = key_id + tag;
+    require(header.size() == 40, "Q54 first header length differs");
+    {
+        AdmissionPipe request(admission + tag + header + payload);
+        std::ostringstream reply;
+        const auto evaluator = q54_epoch.confirm_evaluator(admission, request.fd, reply);
+        require(evaluator.tag == tag && reply.str() == admit + ack, "Q54 evaluator golden handshake differs");
+        request.expect_remaining(header + payload);
+        AdmissionPipe response(reply.str() + "next");
+        std::ostringstream echo;
+        const auto received = q54_epoch.read_admission(response.fd, binding);
+        const auto session = q54_epoch.bind_client(echo, response.fd, received, tag);
+        require(echo.str() == admission + tag && session == evaluator.session &&
+                    digest_hex(session) == ack.substr(1), "Q54 client golden handshake differs");
+        response.expect_remaining("next");
+    }
+    {
+        // Independently pinned Q53 composed-gain reply uses the same codec.
+        const auto legacy_admission = composed_gain(3).binding() + challenge;
+        const std::string legacy_ack = "\x7a" "bfb5c2676475aaa4323c70e5717d2264405402472e89a3b26d12c6c60da76234";
+        AdmissionPipe request(legacy_admission + tag);
+        std::ostringstream reply;
+        composed_gain_epoch.confirm_evaluator(legacy_admission, request.fd, reply);
+        require(reply.str() == char(123) + legacy_admission + legacy_ack, "Q53 ACK bytes changed");
+    }
+    for (std::size_t i = 0; i < binding.size(); ++i) {
+        auto changed = admit;
+        changed[1 + i] ^= 0x01;
+        AdmissionPipe reply(changed);
+        expect_refusal(context, "generated Q54 evaluator binding mismatch",
+                       [&] { q54_epoch.read_admission(reply.fd, binding); });
+        reply.expect_remaining(i == 0 ? changed.substr(2) : "");
+    }
+    for (const auto& changed : {char(123) + admission, admit.substr(0, admit.size() - 1)}) {
+        AdmissionPipe reply(changed);
+        expect_refusal(context, "generated Q54 evaluator binding mismatch",
+                       [&] { q54_epoch.read_admission(reply.fd, binding); });
+    }
+    for (const auto index : {std::size_t{0}, std::size_t{1}, admission.size() - 1}) {
+        auto changed = admission;
+        changed[index] ^= 1;
+        AdmissionPipe request(changed + tag + header + payload);
+        std::ostringstream reply;
+        expect_refusal(context, "generated Q54 client binding mismatch",
+                       [&] { q54_epoch.confirm_evaluator(admission, request.fd, reply); });
+        require(reply.str() == admit, "Q54 evaluator acknowledged invalid echo");
+        request.expect_remaining(index == 0 ? changed.substr(1) + tag + header + payload : tag + header + payload);
+    }
+    for (const auto& bad_tag : {std::string(32, 'A'), tag.substr(1)}) {
+        AdmissionPipe request(admission + bad_tag);
+        std::ostringstream reply;
+        expect_refusal(context, "invalid generated Q54 key epoch",
+                       [&] { q54_epoch.confirm_evaluator(admission, request.fd, reply); });
+        require(reply.str() == admit, "Q54 evaluator acknowledged invalid tag");
+    }
+    auto bad_ack = ack, bad_challenge = admission;
+    bad_ack.back() ^= 1;
+    bad_challenge.back() ^= 1;
+    const auto refuse_ack = [&](const std::string& frame, const std::string& sent, const std::string& epoch) {
+        AdmissionPipe reply(frame);
+        std::ostringstream request;
+        expect_refusal(context, "generated Q54 evaluator did not confirm the key epoch binding", [&] {
+            q54_epoch.bind_client(request, reply.fd, sent, epoch);
+            request << header << payload;  // Prospective key writer, reached only after ACK.
+        });
+        require(request.str() == sent + epoch, "Q54 client wrote keys before the verified ACK");
+    };
+    refuse_ack(bad_ack, admission, tag);
+    refuse_ack(ack.substr(0, ack.size() - 1), admission, tag);
+    refuse_ack(char(122) + ack.substr(1), admission, tag);
+    refuse_ack(ack, bad_challenge, tag);
+    refuse_ack(ack, admission, other_tag);
+    {
+        AdmissionPipe reply(ack);
+        std::ostringstream request;
+        expect_refusal(context, "invalid generated Q54 key epoch",
+                       [&] { q54_epoch.bind_client(request, reply.fd, admission, std::string(32, 'A')); });
+        require(request.str().empty(), "Q54 client echoed an invalid tag");
+        reply.expect_remaining(ack);
+    }
+
+    // Exercise the actual prebound spool. A changed epoch stops at byte
+    // 40; a wrong identity stops at byte 8. Neither reaches coefficients.
+    const auto refuse_header = [&](const std::string& bytes, const char* error, const std::string& remaining) {
+        AdmissionPipe keys(bytes);
+        pllm::openfhe::PipeInputBuffer buffer(keys.fd);
+        std::istream key_stream(&buffer);
+        expect_refusal(context, error, [&] {
+            pllm::openfhe::KeySpool spool(key_stream, context, {217217}, tag);
+        });
+        keys.expect_remaining(remaining);
+    };
+    auto wrong_id = key_id;
+    wrong_id[0] ^= 1;
+    const auto identity_error = "wrong, duplicate or truncated evaluation key identity";
+    refuse_header(wrong_id + tag + payload, identity_error, tag + payload);
+    refuse_header(header.substr(0, 39), identity_error, "");
+    refuse_header(key_id + other_tag + payload, "evaluation key epoch changed", payload);
+}
+
+void check_generated_q54_fixture(GeneratedQ54ClientFixture fixture, const CryptoContext<DCRTPoly>& context) {
+    static_assert(!std::is_copy_constructible_v<GeneratedQ54ClientFixture>);
+    static_assert(std::is_move_constructible_v<GeneratedQ54ClientFixture>);
+    uint32_t next = 0;
+    std::array<pllm::openfhe::RecordDigest, 6> written{};
+    const auto consume = [&](uint32_t phase, Q54RequestOperand role, const std::vector<double>& slots) {
+        require(next == 2 * phase + static_cast<uint32_t>(role) && slots.size() == refresh_slots,
+                "wrong verified Q54 fixture order");
+        std::ostringstream record(std::ios::binary);
+        for (const auto slot : slots) {
+            require(std::isfinite(slot), "non-finite verified Q54 fixture value");
+            write_f64(record, slot);
+        }
+        written[next] = generated_digest_bytes(record.str());
+        return written[next++];
+    };
+    const auto inputs = consume_generated_q54_fixture(std::move(fixture), consume);
+    require(next == written.size(), "wrong verified Q54 fixture count");
+    for (uint32_t phase = 0; phase < inputs.size(); ++phase) {
+        require(inputs[phase] == pllm::openfhe::bind_q54_reply_inputs(written[2 * phase], written[2 * phase + 1]),
+                "wrong verified Q54 fixture input digest order");
+    }
+    expect_refusal(context, "generated Q54 client fixture already spent",
+                   [&] { consume_generated_q54_fixture(std::move(fixture), consume); });
+}
+
 void check_refusals(const char* plan_path, const char* client_path, const CryptoContext<DCRTPoly>& context) {
     constexpr auto plan_pin = "generated Q54 provider plan pin differs";
     constexpr auto client_pin = "generated Q54 client fixture pin differs";
@@ -407,7 +584,7 @@ void check_refusals(const char* plan_path, const char* client_path, const Crypto
     reject_plan();
     reject_header("wrong generated Q54 phase or append");
     auto fixture = open_fixture(client_path);
-    auto client = read_generated_q54_client_fixture(fixture);
+    auto client = read_generated_payload(fixture, q54_generated_fixture_bytes, q54_generated_fixture_digest, client_pin);
     auto reject_fixture = [&] {
         std::istringstream wire(client, std::ios::binary);
         expect_refusal(context, client_pin, [&] { read_generated_q54_client_fixture(wire); });
@@ -455,10 +632,12 @@ int main(int argc, char** argv) {
                     require(provider.eof() && !provider.bad(), "Q54 provider did not consume exact EOF");
                     check_generated_plan(plan, context);
                     auto client = open_fixture(argv[3]);
-                    require(read_generated_q54_client_fixture(client).size() == 196608 &&
-                                client.eof() && !client.bad(), "Q54 client did not consume exact EOF");
+                    auto verified = read_generated_q54_client_fixture(client);
+                    require(client.eof() && !client.bad(), "Q54 client did not consume exact EOF");
+                    check_generated_q54_fixture(std::move(verified), context);
                 }
                 check_refusals(argv[2], argv[3], context);
+                check_generated_q54_epoch(context);
             } else if (prefix) {
                 check_generated_q54_prefix_boundaries(context);
             } else if (tail) {
