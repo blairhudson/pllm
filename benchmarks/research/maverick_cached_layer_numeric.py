@@ -22,6 +22,9 @@ from benchmarks.research.maverick_cached_layer_admission import (
     REVISION,
     TILE,
 )
+from pllm.runtime import source_io
+from pllm.runtime._authenticated_safetensors import _Bf16RowBinding, _Bf16RowRequest, _Bf16RowSpan
+from pllm.runtime._authenticated_source_file import _SelectedFile
 
 
 FIELD = 2_013_265_921
@@ -126,6 +129,66 @@ def certified_projection(weights, inputs, bias=None):
         "whole_dot_absolute_bound_max": int(full_bound.max()),
         "whole_dot_uncertified_rows": int(np.count_nonzero(full_bound > CENTERED)),
     }
+
+
+def _generated_qkv_pin():
+    # Frozen generated fixture and decode plan. Storage is [output, input],
+    # and each rank-one bias span uses the same output coordinate as its weight.
+    spans = tuple(
+        _Bf16RowSpan(
+            f"layer.0.{projection}_proj", "decode", role,
+            f"model.layers.0.self_attn.{projection}_proj.{role}", "BF16-LE-C", shape, row, 1,
+        )
+        for projection, row in (("q", 3), ("k", 17), ("v", 61))
+        for role, shape in (("weight", (64, 64)), ("bias", (64,)))
+    )
+    return _Bf16RowBinding(
+        "c" * 40,
+        bytes.fromhex("7a70b4b9fac8b7c6924c78821135c231c90e71d68c7d2051f1e0f0b371b19308"),
+        bytes.fromhex("c32cb88177ef1846335688abbc3a2a7af0e2665636a9548caf9c2de4e8f0bd2f"),
+        "generated-maverick-qkv.safetensors", 25992,
+        bytes.fromhex("9632e41b0c8003852f4f616d3df350688cc9b0b4422599f5e303af5c1f922796"),
+        tuple((span.name, span.shape, "BF16") for span in spans), spans,
+    )
+
+
+def _generated_qkv_request(directory, binding):
+    """Issue one request for the generated fixture; the supplied binding is a claim."""
+    pin = _generated_qkv_pin()
+    logical = directory / pin.shard_name
+    path = logical.resolve(strict=True)
+    row = _SelectedFile(
+        str(path), path.name, pin.shard_size, source_io._stat_identity(path.lstat()), pin.shard_sha256,
+    )
+    return _Bf16RowRequest(
+        binding, row, logical_path=str(logical),
+        logical_identity=source_io._checkpoint_identity(logical), header_limit=1024,
+    )
+
+
+def _certify_generated_qkv(request, inputs):
+    """Certify one generated decode input; return Q/K/V sums and rounded words."""
+    if type(request) is not _Bf16RowRequest:
+        raise TypeError("expected a generated BF16 row request")
+    pin = _generated_qkv_pin()
+    frames = request.consume(pin, generation=request.generation, grant=request.quote)
+    if inputs.shape != (1, TILE):
+        raise ValueError("expected one generated decode input tile")
+
+    def decode(frame):
+        words = np.frombuffer(frame, dtype="<u2").astype(np.uint32)
+        return (words << 16).view(np.float32)
+
+    # Fill inactive output lanes with zero to preserve the existing 64x64
+    # certificate. The three selected output lanes contract independently.
+    weights = np.zeros((TILE, TILE), dtype=np.float32)
+    bias = np.zeros(TILE, dtype=np.float32)
+    for lane, (weight_frame, bias_frame) in enumerate(zip(frames[::2], frames[1::2], strict=True)):
+        weights[lane] = decode(weight_frame)
+        bias[lane] = decode(bias_frame)[0]
+    sums, _ = certified_projection(q8(weights), q8(inputs), bias)
+    selected = sums[0, :3]
+    return tuple(map(int, selected)), tuple(map(int, q16_to_bf16_words(selected)))
 
 
 def read_bytes(stream, size):
