@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from fractions import Fraction as F
 from functools import cache
 from hashlib import sha256
-from math import ceil, prod
+from math import ceil, floor, prod
 
 import numpy as np
 
@@ -432,8 +432,13 @@ def main():
     if limit is None:
         print("No global radius >= selected passes this uniform bound.")
     else:
-        floor = int(limit * 10**12)
-        print(f"Uniform global KV limit in 1e-12 units: {floor} within bound; {floor + 1} exceeds bound.")
+        max_units = floor(limit * 10**12)
+        min_units = ceil(args.source_radius * 10**12)
+        if max_units < min_units:
+            print("No admissible 1e-12 grid point for the uniform global KV radius.")
+        else:
+            print(f"Uniform global KV limit in 1e-12 units: {max_units} within bound; "
+                  f"{max_units + 1} exceeds bound.")
     print("Obligations: bind both disks to the same post-bias Q44 KV owner and clear reference "
           "(selected includes all replicas/conjugates; global includes padding), "
           "encoded masks (including zeros/replicas), actual Q25 "

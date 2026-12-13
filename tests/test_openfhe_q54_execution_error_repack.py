@@ -1,3 +1,4 @@
+import sys
 from fractions import Fraction as F
 from math import ceil, prod
 
@@ -100,6 +101,23 @@ def test_split_disk_exact_global_limit_and_neighbors(pilot):
         assert split[1].charges.total < repack.GATE
         assert split[-1].charges.total - repack.GATE == (global_kv - limit) * slope
     assert repack.global_radius_limit(F("8.5e-6")) is None
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ([], "Uniform global KV limit in 1e-12 units: 734256328865 within bound; "
+             "734256328866 exceeds bound."),
+        (["--source-radius", "8.44102900753389e-6"],
+         "No admissible 1e-12 grid point for the uniform global KV radius."),
+        (["--source-radius", "8.5e-6"], "No global radius >= selected passes this uniform bound."),
+    ],
+)
+def test_cli_uniform_global_radius_grid(args, expected, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["repack", *args])
+    repack.main()
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-2] == expected
 
 
 def test_all_physical_masks_use_only_selected_post_bias_v_slots(pilot):
