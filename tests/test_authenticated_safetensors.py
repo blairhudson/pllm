@@ -1,11 +1,15 @@
+import copy
 import hashlib
 import io
 import json
 import os
+import pickle
 import shutil
+import struct
 import sys
 import time
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +22,9 @@ from pllm.deployment import resources as ledger
 from pllm.runtime import benchmark_memory, checkpoint_shards, source_io
 from pllm.runtime import _authenticated_source_file as source
 from pllm.runtime._authenticated_safetensors import (
+    _Bf16RowBinding,
+    _Bf16RowRequest,
+    _Bf16RowSpan,
     _append_sealed_shard,
     _attest_shard_header,
     _header_attestation_bound,
@@ -29,6 +36,308 @@ from test_benchmark_resource_policy import _install_registry_domain, observation
 
 
 LEAF = source._LEAF_BYTES
+
+
+@pytest.fixture
+def bf16_slice(tmp_path):
+    root = tmp_path.resolve()
+    logical = root / "generated.safetensors"
+    blob = root / "blob"
+    header = (
+        b'{"left":{"dtype":"BF16","shape":[3,8],"data_offsets":[0,48]},'
+        b'"right":{"dtype":"BF16","shape":[3,8],"data_offsets":[48,96]},'
+        b'"bias":{"dtype":"BF16","shape":[3],"data_offsets":[96,102]}}'
+    ).ljust(2 * LEAF - 48)
+    raw = struct.pack("<Q", len(header)) + header + struct.pack(
+        "<51H", *range(0x3F01, 0x3F19), *range(0x4001, 0x4019), 0x8000, 0x3F80, 0xBF81,
+    )
+    # Frozen independently of the file and its parser/reader.
+    binding = _Bf16RowBinding(
+        "a" * 40, hashlib.sha256(b'{"fixture":"generated"}').digest(),
+        hashlib.sha256(b"generated projection plan v1").digest(), "generated.safetensors",
+        131134, bytes.fromhex("b26305cde2ca7f87698d7c14cdc263ed8e24d2c2e0e412b1d6bffcbd88eab486"),
+        (("left", (3, 8), "BF16"), ("right", (3, 8), "BF16"), ("bias", (3,), "BF16")),
+        (
+            _Bf16RowSpan("projection.left", "decode", "weight", "left", "BF16-LE-C", (3, 8), 2, 1),
+            _Bf16RowSpan("projection.right", "decode", "weight", "right", "BF16-LE-C", (3, 8), 2, 1),
+            _Bf16RowSpan("projection.left", "decode", "bias", "bias", "BF16-LE-C", (3,), 2, 1),
+        ),
+    )
+    assert len(raw) == binding.shard_size and hashlib.sha256(raw).digest() == binding.shard_sha256
+    blob.write_bytes(raw)
+    logical.symlink_to(blob.name)
+    identity = source_io._checkpoint_identity(logical)
+    row = source._SelectedFile(str(blob), blob.name, len(raw), identity[6:], binding.shard_sha256)
+
+    def issue(expected=binding, selected=row):
+        return _Bf16RowRequest(expected, selected, logical_path=str(logical),
+                               logical_identity=identity, header_limit=2 * LEAF)
+
+    return SimpleNamespace(issue=issue, binding=binding, row=row, blob=blob,
+                           logical=logical, raw=raw, data_start=8 + len(header))
+
+
+def _consume_bf16(request, binding, **overrides):
+    options = dict(generation=request.generation, grant=request.quote)
+    options.update(overrides)
+    return request.consume(binding, **options)
+
+
+def test_bf16_slice_bundle_after_close_owns_exact_words(bf16_slice, monkeypatch):
+    fixture = bf16_slice
+    request = fixture.issue()
+    metadata = _import_bound(fixture.row.size, 3, 2 * LEAF, metadata_only=True)
+    quote = request.quote
+    assert quote.range_calls == metadata.range_calls + 3
+    assert quote.range_pread_calls == metadata.range_pread_calls + 6
+    assert quote.range_leaf_bytes == metadata.range_leaf_bytes + 6 * LEAF
+    assert quote.hash_input_bytes == metadata.hash_input_bytes + 6 * LEAF
+    assert quote.append_payload_peak_bytes == 32 * 3 + 2 * LEAF + 34
+
+    read, close = source._AuthenticatedSourceFile.read_verified, source._AuthenticatedSourceFile.close
+    open_fd, pread, open_path = os.open, os.pread, Path.open
+    ranges, retired, opens, reads = [], [], [], []
+
+    def track_open(path, *args, **kwargs):
+        opens.append(path)
+        return open_fd(path, *args, **kwargs)
+
+    def track_pread(fd, count, offset):
+        assert not retired
+        reads.append((fd, count, offset))
+        return pread(fd, count, offset)
+
+    def refuse_path_read(path, mode="r", *args, **kwargs):
+        assert path not in (fixture.logical, fixture.blob) or mode == "wb"
+        return open_path(path, mode, *args, **kwargs)
+
+    def track_read(owner, offset, count, **kwargs):
+        ranges.append((offset, count))
+        return read(owner, offset, count, **kwargs)
+
+    def track_close(owner):
+        retired.append(close(owner))
+        return retired[-1]
+
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "pread", track_pread)
+    monkeypatch.setattr(Path, "open", refuse_path_read)
+    monkeypatch.setattr(source._AuthenticatedSourceFile, "read_verified", track_read)
+    monkeypatch.setattr(source._AuthenticatedSourceFile, "close", track_close)
+    bundle = _consume_bf16(request, fixture.binding)
+    assert retired == [True] and opens == [str(fixture.blob)]
+    seal, later = reads[:quote.seal_pread_calls], reads[quote.seal_pread_calls:]
+    assert len({fd for fd, _, _ in reads}) == 1
+    assert sum(count for _, count, _ in seal) == quote.seal_requested_bytes
+    assert len(later) <= quote.range_pread_calls
+    assert sum(count for _, count, _ in later) <= quote.range_leaf_bytes
+    assert [offset for _, _, offset in later] == [
+        0, 0, LEAF, LEAF, LEAF, 2 * LEAF, 2 * LEAF, 2 * LEAF,
+    ]
+    assert ranges == [
+        (0, 8), (8, LEAF), (8 + LEAF, LEAF - 48),
+        (2 * LEAF - 8, 16), (2 * LEAF + 40, 16), (2 * LEAF + 60, 2),
+    ]
+    assert ranges[3][0] // LEAF != (sum(ranges[3]) - 1) // LEAF
+
+    fixture.blob.write_bytes(bytes(len(fixture.raw)))
+    replacement = fixture.blob.with_suffix(".other")
+    replacement.write_bytes(b"replacement")
+    replacement.replace(fixture.blob)
+    assert type(bundle) is tuple and all(type(frame) is bytes for frame in bundle)
+    assert tuple(tuple(word for word, in struct.iter_unpack("<H", frame)) for frame in bundle) == (
+        tuple(range(0x3F11, 0x3F19)), tuple(range(0x4011, 0x4019)), (0xBF81,),
+    )
+    with pytest.raises(ValueError, match="already spent"):
+        _consume_bf16(request, fixture.binding)
+    assert opens == [str(fixture.blob)] and retired == [True]
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("revision", "b" * 40), ("config_sha256", bytes(32)), ("plan_sha256", bytes(32)),
+    ("shard_name", "other.safetensors"), ("shard_size", 131135), ("shard_sha256", bytes(32)),
+    ("inventory", (("left", (3, 8), "BF16"),)),
+    ("operation", "projection.other"), ("phase", "prefill"), ("role", "bias"), ("name", "right"),
+    ("layout", "BF16-BE-C"), ("layout", "BF16-LE-F"), ("shape", (8, 3)),
+    ("first_row", 1), ("first_row", -1), ("first_row", 1 << 128), ("first_row", 2.0),
+    ("row_count", True), ("row_count", 0), ("row_count", 2), ("row_count", 1 << 128),
+])
+def test_bf16_slice_refuses_wrong_binding_and_burns(bf16_slice, monkeypatch, field, value):
+    request = bf16_slice.issue()
+    binding = bf16_slice.binding
+    if field in _Bf16RowSpan.__dataclass_fields__:
+        binding = replace(binding, spans=(replace(binding.spans[0], **{field: value}), *binding.spans[1:]))
+    else:
+        binding = replace(binding, **{field: value})
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("opened source for wrong binding")
+
+    monkeypatch.setattr(os, "open", unexpected_open)
+    with pytest.raises(ValueError, match="binding|inventory|span"):
+        _consume_bf16(request, binding)
+    with pytest.raises(ValueError, match="already spent"):
+        _consume_bf16(request, bf16_slice.binding)
+
+
+def test_bf16_slice_checks_selected_row_full_inventory_and_frame_limit(bf16_slice):
+    fixture = bf16_slice
+    with pytest.raises(ValueError, match="selected file"):
+        fixture.issue(selected=replace(fixture.row, sha256=bytes(32)))
+    with pytest.raises(ValueError, match="selected file"):
+        fixture.issue(replace(fixture.binding, shard_size=fixture.row.size + 1))
+
+    # The unused on-disk tensor must be verified even if no span selects it.
+    pin = replace(fixture.binding, spans=fixture.binding.spans[:1],
+                  inventory=fixture.binding.inventory[:2] + (("bias", (3,), "F16"),))
+    request = fixture.issue(pin)
+    with pytest.raises(ValueError, match="dtype differs"):
+        _consume_bf16(request, pin)
+    with pytest.raises(ValueError, match="already spent"):
+        _consume_bf16(request, pin)
+
+    dims = (1, LEAF // 2 + 1)
+    span = replace(pin.spans[0], shape=dims, first_row=0)
+    too_wide = replace(pin, spans=(span,), inventory=(("left", dims, "BF16"),))
+    with pytest.raises(ValueError, match="exceeds one frame"):
+        fixture.issue(too_wide)
+
+
+def test_bf16_slice_refuses_unadmitted_intermediate_symlink(bf16_slice, monkeypatch):
+    fixture = bf16_slice
+    intermediate = fixture.blob.with_suffix(".alias")
+    intermediate.symlink_to(fixture.blob)
+    fixture.logical.unlink()
+    fixture.logical.symlink_to(intermediate)
+    request = _Bf16RowRequest(
+        fixture.binding, fixture.row, logical_path=str(fixture.logical),
+        logical_identity=source_io._checkpoint_identity(fixture.logical), header_limit=2 * LEAF,
+    )
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("opened source through an unsupported logical link chain")
+
+    monkeypatch.setattr(os, "open", unexpected_open)
+    with pytest.raises(ValueError, match="link unsupported"):
+        _consume_bf16(request, fixture.binding)
+
+
+@pytest.mark.parametrize("fault", ["grant", "generation", "stale", "cancel"])
+def test_bf16_slice_refuses_before_open(bf16_slice, monkeypatch, fault):
+    request = bf16_slice.issue()
+    options = {}
+    if fault == "grant":
+        options["grant"] = replace(request.quote,
+                                   append_payload_peak_bytes=request.quote.append_payload_peak_bytes - 1)
+    elif fault == "generation":
+        options["generation"] = bf16_slice.issue().generation
+    elif fault == "stale":
+        request.invalidate()
+    else:
+        options["cancelled"] = lambda: True
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("opened source for unfunded, stale, or cancelled request")
+
+    monkeypatch.setattr(os, "open", unexpected_open)
+    with pytest.raises((ValueError, source._SourceFileError), match="unfunded|generation|cancel"):
+        _consume_bf16(request, bf16_slice.binding, **options)
+    with pytest.raises(ValueError, match="already spent"):
+        _consume_bf16(request, bf16_slice.binding)
+
+
+def test_bf16_slice_rejects_copy_and_concurrent_consume(bf16_slice, monkeypatch):
+    request = bf16_slice.issue()
+    for clone in (copy.copy, copy.deepcopy, pickle.dumps):
+        with pytest.raises(TypeError, match="cannot be copied or serialized"):
+            clone(request)
+    read = source._AuthenticatedSourceFile.read_verified
+    binding = bf16_slice.binding
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        def race(owner, offset, size, **kwargs):
+            if offset == 0:
+                future = executor.submit(_consume_bf16, request, binding)
+                with pytest.raises(ValueError, match="already spent"):
+                    future.result(timeout=5)
+            return read(owner, offset, size, **kwargs)
+
+        monkeypatch.setattr(source._AuthenticatedSourceFile, "read_verified", race)
+        assert len(_consume_bf16(request, binding)) == 3
+
+
+@pytest.mark.parametrize(("fault", "message", "frame_count"), [
+    ("mutation", "leaf SHA-256 mismatch", 2),
+    ("replacement", "identity changed", 3),
+    ("retarget", "logical BF16 row shard identity changed", 3),
+    ("relink", "logical BF16 row shard identity changed", 3),
+    ("second_frame", "source leaf short", 2),
+    ("close_false", "unconfirmed Safetensors descriptor retirement", 3),
+    ("close_error", "injected close failure", 3),
+    ("late_stale", "generation is stale", 3),
+    ("late_cancel", "source operation cancelled", 3),
+])
+def test_bf16_slice_withholds_entire_bundle_on_fault(
+        bf16_slice, monkeypatch, fault, message, frame_count):
+    fixture = bf16_slice
+    request = fixture.issue()
+    read, close = source._AuthenticatedSourceFile.read_verified, source._AuthenticatedSourceFile.close
+    pread, close_fd = os.pread, os.close
+    identity = source_io._checkpoint_identity
+    frames, closes, published = [], [], []
+    cancelled = False
+
+    def change_during_read(owner, offset, size, **kwargs):
+        if offset >= fixture.data_start:
+            frames.append(offset)
+        if len(frames) == 2:
+            if fault == "mutation":
+                with fixture.blob.open("r+b") as handle:
+                    handle.seek(offset)
+                    handle.write(b"\x00")
+            elif fault in {"replacement", "retarget", "relink"}:
+                other = fixture.blob.with_suffix(".other")
+                other.write_bytes(fixture.raw)
+                if fault == "replacement":
+                    other.replace(fixture.blob)
+                else:
+                    fixture.logical.unlink()
+                    fixture.logical.symlink_to(other if fault == "retarget" else fixture.blob)
+        return read(owner, offset, size, **kwargs)
+
+    def read_leaf(fd, count, offset):
+        return b"" if fault == "second_frame" and len(frames) == 2 else pread(fd, count, offset)
+
+    def retire_fd(fd):
+        close_fd(fd)
+        if fault == "close_error":
+            raise OSError("injected close failure")
+
+    def retire(owner):
+        closes.append(owner)
+        assert close(owner) is True
+        return fault != "close_false"
+
+    def observe_logical(path):
+        nonlocal cancelled
+        observed = identity(path)
+        if closes and fault == "late_stale":
+            request.invalidate()
+        if closes and fault == "late_cancel":
+            cancelled = True
+        return observed
+
+    monkeypatch.setattr(source._AuthenticatedSourceFile, "read_verified", change_during_read)
+    monkeypatch.setattr(source._AuthenticatedSourceFile, "close", retire)
+    monkeypatch.setattr(os, "pread", read_leaf)
+    monkeypatch.setattr(os, "close", retire_fd)
+    monkeypatch.setattr(source_io, "_checkpoint_identity", observe_logical)
+    with pytest.raises((ValueError, RuntimeError, OSError), match=message):
+        published.append(_consume_bf16(request, fixture.binding, cancelled=lambda: cancelled))
+    assert not published and len(frames) == frame_count and len(closes) == 1
+    with pytest.raises(ValueError, match="already spent"):
+        _consume_bf16(request, fixture.binding)
+    assert len(closes) == 1
 
 
 def test_maximum_header_does_not_overlap_prefix():

@@ -2,8 +2,12 @@
 
 import hashlib
 import os
+import stat
+import threading
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
+from math import prod
+from pathlib import Path
 
 from . import checkpoint_shards, source_io
 from ._authenticated_source_file import (
@@ -13,6 +17,7 @@ from ._authenticated_source_file import (
     _ReadAllowance,
     _check_cancel,
     _requirements,
+    _validate_row,
 )
 
 
@@ -118,6 +123,199 @@ def _verified_shard(shard_name, row, inventory, quote, *, file_limit, header_lim
             raise ValueError("source tensor dtype differs from admitted inventory")
         _check_cancel(cancelled)
         yield owner, specs
+
+
+@dataclass(frozen=True, slots=True)
+class _Bf16RowSpan:
+    operation: str
+    phase: str
+    role: str
+    name: str
+    layout: str
+    shape: tuple[int, ...]
+    first_row: int
+    row_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Bf16RowBinding:
+    revision: str
+    config_sha256: bytes
+    plan_sha256: bytes
+    shard_name: str
+    shard_size: int
+    shard_sha256: bytes
+    inventory: tuple[tuple[str, tuple[int, ...], str], ...]
+    spans: tuple[_Bf16RowSpan, ...]
+
+
+def _row_bundle_geometry(binding):
+    def label(value):
+        return type(value) is str and 0 < len(value) <= 1024 and "\0" not in value
+
+    def shape(value):
+        return (type(value) is tuple and 1 <= len(value) <= 2
+                and all(type(dim) is int and 0 < dim <= binding.shard_size for dim in value))
+
+    if (type(binding) is not _Bf16RowBinding
+            or type(binding.revision) is not str or len(binding.revision) != 40
+            or any(c not in "0123456789abcdef" for c in binding.revision)
+            or any(type(pin) is not bytes or len(pin) != 32 for pin in
+                   (binding.config_sha256, binding.plan_sha256, binding.shard_sha256))
+            or not label(binding.shard_name) or not binding.shard_name.endswith(".safetensors")
+            or any(c in binding.shard_name for c in "/\\")
+            or type(binding.shard_size) is not int
+            or not 8 < binding.shard_size <= source_io._DECODER_SOURCE_BYTES
+            or type(binding.inventory) is not tuple or not 1 <= len(binding.inventory) <= 1024
+            or type(binding.spans) is not tuple or not 1 <= len(binding.spans) <= 16):
+        raise ValueError("invalid BF16 row bundle binding")
+    inventory = {}
+    for entry in binding.inventory:
+        if type(entry) is not tuple or len(entry) != 3:
+            raise ValueError("invalid row bundle tensor inventory")
+        name, dims, dtype = entry
+        if (not label(name) or name in inventory or not shape(dims)
+                or type(dtype) is not str or dtype not in checkpoint_shards.FLOAT_DTYPES
+                or prod(dims) * checkpoint_shards.FLOAT_DTYPES[dtype].itemsize > binding.shard_size):
+            raise ValueError("invalid row bundle tensor inventory")
+        inventory[name] = (dims, dtype)
+
+    ranges = []
+    for span in binding.spans:
+        if (type(span) is not _Bf16RowSpan
+                or not all(label(part) for part in (span.operation, span.phase, span.role, span.name))
+                or type(span.layout) is not str or span.layout != "BF16-LE-C"
+                or not shape(span.shape) or inventory.get(span.name) != (span.shape, "BF16")):
+            raise ValueError("invalid BF16 row span layout or tensor")
+        first, count = span.first_row, span.row_count
+        if (type(first) is not int or type(count) is not int
+                or not 0 <= first < span.shape[0] or not 0 < count <= span.shape[0] - first):
+            raise ValueError("invalid BF16 row span range")
+        # Rank-1 vectors have one BF16 word per row.
+        row_bytes = 2 * prod(span.shape[1:])
+        length = count * row_bytes
+        if length > _LEAF_BYTES:
+            raise ValueError("BF16 row span exceeds one frame")
+        ranges.append((span.name, first * row_bytes, length))
+    return inventory, tuple(ranges)
+
+
+class _Bf16RowRequest:
+    """Dormant generated-fixture request; no resolver, compiler, or numeric authority.
+
+    Trusted caller supplies independently frozen revision/config/plan and shard
+    pins, an already admitted logical entry and resolved row under trusted
+    ancestors, and holds a funded owner slot through confirmed retirement.
+    Filesystem checks are observations; verified descriptor bytes are the
+    integrity authority. The request generation is in-process and revocable.
+    """
+
+    __slots__ = ("_binding", "_row", "_logical", "_identity", "_header_limit", "_quote",
+                 "_generation", "_lock", "_live", "_spent")
+
+    def __init__(self, binding, row, *, logical_path, logical_identity, header_limit):
+        inventory, ranges = _row_bundle_geometry(binding)
+        _validate_row(row)
+        if (row.size != binding.shard_size or row.sha256 != binding.shard_sha256
+                or type(logical_path) is not str or not 0 < len(logical_path) <= 4096
+                or "\0" in logical_path or type(logical_identity) is not tuple
+                or len(logical_identity) != 12 or any(type(i) is not int for i in logical_identity)
+                or logical_identity[6:] != row.identity):
+            raise ValueError("selected file differs from admitted row bundle shard")
+        logical = Path(logical_path)
+        if (not logical.is_absolute() or str(logical) != logical_path or ".." in logical.parts
+                or logical.name != binding.shard_name):
+            raise ValueError("expected exact absolute logical row bundle shard path")
+        base = _import_bound(row.size, len(inventory), header_limit, metadata_only=True)
+        calls = len(ranges)
+        leaf_bytes = 2 * calls * _LEAF_BYTES
+        self._quote = replace(
+            base, range_calls=base.range_calls + calls,
+            range_pread_calls=base.range_pread_calls + 2 * calls,
+            range_leaf_bytes=base.range_leaf_bytes + leaf_bytes,
+            hash_input_bytes=base.hash_input_bytes + leaf_bytes,
+            append_payload_peak_bytes=(_requirements(row.size, _LEAF_BYTES).read_payload_bytes
+                                       + sum(length for _, _, length in ranges)),
+        )
+        self._binding, self._row = binding, row
+        self._logical, self._identity, self._header_limit = logical, logical_identity, header_limit
+        self._generation, self._lock = object(), threading.Lock()
+        self._live, self._spent = True, False
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("BF16 row request cannot be copied or serialized")
+
+    @property
+    def quote(self):
+        return self._quote
+
+    @property
+    def generation(self):
+        return self._generation
+
+    def invalidate(self):
+        with self._lock:
+            self._live = False
+
+    def _check_live(self, generation):
+        if generation is not self._generation or not self._live:
+            raise ValueError("BF16 row request generation is stale or differs")
+
+    def _check_logical(self):
+        if stat.S_ISLNK(self._identity[2]):
+            target = os.readlink(self._logical)
+            # Allow a direct link to the admitted path or its sibling basename.
+            # A chain would need additional admitted entry identities.
+            if target != self._row.path and (
+                    target != self._row.basename
+                    or str(self._logical.with_name(self._row.basename)) != self._row.path):
+                raise ValueError("logical BF16 row shard identity changed or link unsupported")
+        if (self._logical.parent.resolve(strict=True) != self._logical.parent
+                or str(self._logical.resolve(strict=True)) != self._row.path
+                or source_io._checkpoint_identity(self._logical) != self._identity):
+            raise ValueError("logical BF16 row shard identity changed")
+
+    def consume(self, binding, *, generation, grant, cancelled=None):
+        """Burn before source work; return immutable frames in bound span order."""
+        with self._lock:
+            if self._spent:
+                raise ValueError("BF16 row request already spent")
+            self._spent = True
+            self._check_live(generation)
+        inventory, ranges = _row_bundle_geometry(binding)
+        if binding != self._binding:
+            raise ValueError("BF16 row request binding differs")
+        if type(grant) is not _ImportBound or any(
+                type(getattr(grant, field.name)) is not int
+                or getattr(grant, field.name) < getattr(self._quote, field.name)
+                for field in fields(_ImportBound)):
+            raise ValueError("BF16 row request is unfunded")
+
+        def checkpoint():
+            _check_cancel(cancelled)
+            with self._lock:
+                self._check_live(generation)
+            return False
+
+        checkpoint()
+        self._check_logical()
+        frames = []
+        try:
+            with _verified_shard(binding.shard_name, self._row, inventory, self._quote,
+                                 file_limit=binding.shard_size, header_limit=self._header_limit,
+                                 cancelled=checkpoint) as (owner, specs):
+                for name, start, length in ranges:
+                    _, _, _, offset, extent = specs[name]
+                    if start + length > extent or offset + start + length > binding.shard_size:
+                        raise ValueError("BF16 row span exceeds verified storage")
+                    frames.append(owner.read_verified(offset + start, length, cancelled=checkpoint))
+            self._check_logical()
+            _check_cancel(cancelled)
+            with self._lock:
+                self._check_live(generation)
+                return tuple(frames)
+        finally:
+            frames.clear()
 
 
 def _header_attestation_bound(size, tensor_count, header_size):
