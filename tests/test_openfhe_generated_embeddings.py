@@ -5,6 +5,7 @@ from hashlib import sha256
 import os
 from struct import pack
 from threading import Event
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -12,6 +13,7 @@ import pytest
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_generated_embeddings as generated
 from examples.benchmarks import openfhe_post_mlp_gain as tail_packed
+from pllm.runtime import _authenticated_source_file as source_file
 from pllm.runtime._authenticated_safetensors import _Bf16RowBinding, _Bf16RowSpan
 from pllm.runtime._authenticated_source_file import _AuthenticatedSourceFile, _SourceFileError
 from test_openfhe_fixed_tail_source import _decimal_residuals
@@ -466,3 +468,348 @@ def test_generated_output_withholds_result_and_burns_request(tmp_path, monkeypat
     assert terminal_lookups == (fault == "terminal_lookup")
     with pytest.raises(ValueError, match="already spent"):
         _replay_output(request)
+
+
+def _combined_fixture(directory, seed):
+    embedding_path, embedding, staged = _fixture(directory, seed)
+    _, output_raw, physical = _output_fixture(directory)
+    header = (
+        b'{"embedding":{"dtype":"BF16","shape":[6,896],"data_offsets":[0,10752]},'
+        b'"o_proj.weight":{"dtype":"BF16","shape":[128,128],"data_offsets":[10752,43520]}}'
+    ).ljust(176)
+    raw = pack("<Q", len(header)) + header + embedding_path.read_bytes()[88:] + output_raw[96:]
+    path = directory / f"generated-q54-combined-{seed}.safetensors"
+    path.write_bytes(raw)
+    output_spans = tuple(
+        _Bf16RowSpan(
+            "generated.q54.layer0.attention.o_proj",
+            "prefill+decode",
+            "output weight",
+            "o_proj.weight",
+            "BF16-LE-C",
+            (128, 128),
+            start,
+            32,
+        )
+        for start in (0, 32, 64, 96)
+    )
+    template = _Bf16RowBinding(
+        seed.to_bytes(20, "big").hex(),
+        sha256(
+            embedding.config_sha256 + sha256(b"generated-q54-output-v1/642/128x128").digest()
+        ).digest(),
+        bytes.fromhex("527a1d029419031a6dec3020dbd3293d79166a2a8cdeaea6f55909cfc058cc90"),
+        path.name,
+        len(raw),
+        sha256(raw).digest(),
+        (("embedding", (6, 896), "BF16"), ("o_proj.weight", (128, 128), "BF16")),
+        embedding.spans + output_spans,
+    )
+    return path, template, (*staged[:3], physical / 32, *staged[4:]), embedding
+
+
+def _replay_combined(seed, request, **overrides):
+    options = dict(
+        generation=request.generation,
+        grant=request.quote,
+        numeric_grant=(1_209_344, 208_085_516, 24_576),
+    )
+    options.update(overrides)
+    return generated._replay_generated_combined(request, seed, **options)
+
+
+@pytest.mark.parametrize("seed", [642, 643])
+def test_combined_generated_replay_and_source_cost(tmp_path, monkeypatch, seed):
+    path, pin, expected, embedding = _combined_fixture(tmp_path, seed)
+    request = generated._issue_generated_combined_request(tmp_path, seed, pin)
+    raw = path.read_bytes()
+    pread, close, verify = (
+        os.pread,
+        _AuthenticatedSourceFile.close,
+        _AuthenticatedSourceFile.read_verified,
+    )
+    serialize, replay_rms = upstream.serialize_candidate, tail_packed._replay_rms
+    io, ranges, retired, hashes = [], [], [], []
+    dense, position = None, 0
+
+    def read(fd, count, offset):
+        io.append((count, offset))
+        return pread(fd, count, offset)
+
+    def record_hash(initial=None):
+        if initial is not None:
+            hashes.append(len(initial))
+            return sha256(initial)
+        digest = sha256()
+
+        def update(data):
+            hashes.append(len(data))
+            digest.update(data)
+
+        return SimpleNamespace(update=update, digest=digest.digest)
+
+    def verified(owner, offset, length, **options):
+        data = verify(owner, offset, length, **options)
+        if not retired:
+            assert data == raw[offset : offset + length]
+        ranges.append((offset, length))
+        return data
+
+    def retire(owner):
+        retired.append(close(owner))
+        return retired[-1]
+
+    def check_operands(staged, binding, skip):
+        nonlocal dense
+        assert retired == [True]
+        assert ranges == [
+            (0, 8),
+            (8, 176),
+            *((184 + 1792 * row, 1792) for row in range(6)),
+            *((10936 + 8192 * i, 8192) for i in range(4)),
+        ]
+        for index in (0, 3):
+            np.testing.assert_array_equal(
+                staged[index].view(np.uint32), expected[index].view(np.uint32)
+            )
+        assert binding.sha256 == upstream.descriptor_operand_digest(expected)
+        assert not np.shares_memory(skip, staged[0])
+        if seed == 643:
+            dense = np.asarray(_dense_decimal(expected, skip), dtype=np.float64)
+
+        def fp32_bytes(value):
+            if type(value) is tuple:
+                return sum(map(fp32_bytes, value))
+            return value.nbytes if isinstance(value, np.ndarray) else 0
+
+        assert fp32_bytes(staged) + skip.nbytes == 1_209_344
+        wire = serialize(staged, binding, skip)
+        assert len(wire) == 104_042_758
+        return wire
+
+    def check_residual(source, records, gain, rows):
+        nonlocal position
+        actual = source.reshape(128, 32).T
+        np.testing.assert_allclose(
+            actual[:rows], dense[position : position + rows], rtol=0, atol=2e-15
+        )
+        assert not actual[rows:].any()
+        position += rows
+        return replay_rms(source, records, gain, rows)
+
+    monkeypatch.setattr(os, "pread", read)
+    monkeypatch.setattr(source_file, "hashlib", SimpleNamespace(sha256=record_hash))
+    monkeypatch.setattr(_AuthenticatedSourceFile, "close", retire)
+    monkeypatch.setattr(_AuthenticatedSourceFile, "read_verified", verified)
+    monkeypatch.setattr(upstream, "serialize_candidate", check_operands)
+    monkeypatch.setattr(tail_packed, "_replay_rms", check_residual)
+
+    report = _replay_combined(seed, request)
+    assert io == [(43704, 0), (1, 43704), *([(43704, 0)] * 12)]
+    assert hashes == [43704] * 14  # leaf + whole at seal, then one leaf per verified range
+    assert request.quote == type(request.quote)(2, 43705, 12, 24, 1572864, 1660272, 87616, 130960)
+    assert sum(length for _, length in ranges[2:]) == 43520
+    with pytest.raises(ValueError, match="already spent"):
+        _replay_combined(seed, request)
+    assert len(io) == 14
+    if seed == 642:
+        assert report["status"] == "input-energy-refusal"
+        assert report["upstream"]["positions"] == list(range(6))
+        assert position == 0 and "tail" not in report
+        return
+
+    assert position == 6
+    assert report["status"] == "fixed-token-pass"
+    assert max(row["l2_upper"] for row in report["upstream"]["rows"]) <= 2.857e-9
+    assert report["tail"]["checked_terminal_slots"] == 24576
+
+    # Same seed-643 embeddings and same physical O, original individual headers;
+    # consume bytes only for the reader comparison (no standalone numeric replay).
+    io.clear()
+    hashes.clear()
+    separate_bytes = 0
+    separate_bounds = []
+    output = generated._output_pin()
+    for claim, standalone in (
+        (embedding, generated._issue_generated_embedding_request(tmp_path, seed, embedding)),
+        (output, generated._issue_generated_output_request(tmp_path, output)),
+    ):
+        frames = standalone.consume(claim, generation=standalone.generation, grant=standalone.quote)
+        separate_bytes += sum(map(len, frames))
+        separate_bounds.append(standalone.quote)
+        del frames
+    assert retired == [True] * 3
+    assert (len(io), sum(count for count, _ in io), sum(hashes), separate_bytes) == (
+        18,
+        327610,
+        371312,
+        43520,
+    )
+    assert [
+        (q.bridge_payload_peak_bytes, q.append_payload_peak_bytes) for q in separate_bounds
+    ] == [
+        (21792, 32464),
+        (65848, 98528),
+    ]
+
+    # Identical combined shard bytes; isolate the extra seal and header reads.
+    io.clear()
+    hashes.clear()
+    for spans, expected_peak in ((pin.spans[:6], 98192), (pin.spans[6:], 120208)):
+        split = replace(pin, spans=spans)
+        standalone = generated._issue_generated_request(tmp_path, split, split, 176)
+        assert standalone.quote.append_payload_peak_bytes == expected_peak
+        standalone.consume(split, generation=standalone.generation, grant=standalone.quote)
+    assert retired == [True] * 5
+    assert (len(io), sum(count for count, _ in io), sum(hashes)) == (18, 699266, 786672)
+
+
+@pytest.mark.parametrize("fault", ["embedding producer", "output producer", "schedule", "order"])
+def test_combined_rejects_wrong_claim_before_lookup(tmp_path, fault):
+    pin, _ = generated._combined_pin(643)
+    if fault == "schedule":
+        pin = replace(pin, plan_sha256=bytes(32))
+    elif fault == "order":
+        pin = replace(pin, spans=pin.spans[::-1])
+    else:
+        index = 0 if fault == "embedding producer" else 6
+        spans = list(pin.spans)
+        spans[index] = replace(spans[index], operation="different.producer")
+        pin = replace(pin, spans=tuple(spans))
+    with pytest.raises(ValueError, match="binding differs"):
+        generated._issue_generated_combined_request(tmp_path, 643, pin)
+
+
+@pytest.mark.parametrize("fault", ["seed", "reader", "fp32", "wire", "replay", "generation"])
+def test_combined_refuses_unfunded_or_unbound_request_before_open(tmp_path, monkeypatch, fault):
+    _, pin, _, _ = _combined_fixture(tmp_path, 643)
+    request = generated._issue_generated_combined_request(tmp_path, 643, pin)
+    options = {}
+    if fault == "generation":
+        request.invalidate()
+    elif fault == "reader":
+        options["grant"] = replace(request.quote, range_calls=request.quote.range_calls - 1)
+    elif fault != "seed":
+        debit = [1_209_344, 208_085_516, 24_576]
+        debit[("fp32", "wire", "replay").index(fault)] -= 1
+        options["numeric_grant"] = tuple(debit)
+    monkeypatch.setattr(os, "open", lambda *a, **k: pytest.fail("invalid request opened source"))
+    with pytest.raises(ValueError, match="unfunded|binding differs|generation is stale"):
+        _replay_combined(642 if fault == "seed" else 643, request, **options)
+    with pytest.raises(ValueError, match="already spent"):
+        _replay_combined(643, request)
+
+
+@pytest.mark.parametrize(
+    "fault, match",
+    [
+        ("embedding", "leaf SHA-256 mismatch"),
+        ("output", "leaf SHA-256 mismatch"),
+        ("embedding_frame", "embedding BF16 digest differs"),
+        ("output_frame", "output BF16 digest differs"),
+        ("close", "unconfirmed Safetensors descriptor retirement"),
+        ("widen", "staging failed"),
+        ("cancel_between", "source operation cancelled"),
+        ("cancel_after_wire", "source operation cancelled"),
+        ("terminal_lookup", "source operation cancelled"),
+        ("retarget", "logical BF16 row shard identity changed"),
+    ],
+)
+def test_combined_failure_burns_both_operands(tmp_path, monkeypatch, fault, match):
+    logical, pin, _, _ = _combined_fixture(tmp_path, 642)
+    blob = tmp_path / "blob"
+    logical.rename(blob)
+    logical.symlink_to(blob.name)
+    alternate = tmp_path / "alternate"
+    alternate.write_bytes(blob.read_bytes())
+    request = generated._issue_generated_combined_request(tmp_path, 642, pin)
+    cancelled = Event()
+    close, pread = _AuthenticatedSourceFile.close, os.pread
+    verified = _AuthenticatedSourceFile.read_verified
+    widen, lookup = generated._widen_rows, generated.source_io._checkpoint_identity
+    serialize = upstream.serialize_candidate
+    reads, terminal_lookups, widened = 0, 0, []
+    staged = False
+
+    def read(fd, count, offset):
+        nonlocal reads
+        reads += 1
+        data = pread(fd, count, offset)
+        # Change one word after seal, on the first authenticated read of that tensor.
+        if (fault, reads) in (("embedding", 5), ("output", 11)):
+            index = 184 if fault == "embedding" else 10936
+            return data[:index] + bytes([data[index] ^ 1]) + data[index + 1 :]
+        return data
+
+    def unconfirmed(owner):
+        assert close(owner)
+        return False
+
+    def drift_frame(owner, offset, count, **kwargs):
+        data = verified(owner, offset, count, **kwargs)
+        if (fault, offset) in (("embedding_frame", 184), ("output_frame", 10936)):
+            return bytes([data[0] ^ 1]) + data[1:]
+        return data
+
+    def track_widen(frames, spans, shape):
+        widened.append(shape)
+        if fault == "widen" and len(widened) == 2:
+            raise ValueError("staging failed")
+        values = widen(frames, spans, shape)
+        if fault == "cancel_between" and len(widened) == 1:
+            cancelled.set()
+        return values
+
+    def track_wire(*args):
+        assert fault in ("cancel_after_wire", "terminal_lookup", "retarget")
+        wire = serialize(*args)
+        if fault == "cancel_after_wire":
+            cancelled.set()
+        return wire
+
+    def stage(*args):
+        nonlocal staged
+        assert fault in ("terminal_lookup", "retarget")
+        staged = True
+        if fault == "retarget":
+            replacement = tmp_path / "replacement"
+            replacement.symlink_to(alternate.name)
+            replacement.replace(logical)
+        return {"private": True}
+
+    def terminal_lookup(path):
+        nonlocal terminal_lookups
+        identity = lookup(path)
+        if staged:
+            terminal_lookups += 1
+            if fault == "terminal_lookup":
+                cancelled.set()
+        return identity
+
+    monkeypatch.setattr(os, "pread", read)
+    monkeypatch.setattr(_AuthenticatedSourceFile, "read_verified", drift_frame)
+    if fault == "close":
+        monkeypatch.setattr(_AuthenticatedSourceFile, "close", unconfirmed)
+    monkeypatch.setattr(generated, "_widen_rows", track_widen)
+    monkeypatch.setattr(upstream, "serialize_candidate", track_wire)
+    monkeypatch.setattr(upstream, "_composed_clear", stage)
+    monkeypatch.setattr(generated.source_io, "_checkpoint_identity", terminal_lookup)
+    error = {
+        "widen": ValueError,
+        "retarget": ValueError,
+        "embedding_frame": ValueError,
+        "output_frame": ValueError,
+        "close": RuntimeError,
+    }.get(fault, _SourceFileError)
+    with pytest.raises(error, match=match):
+        _replay_combined(642, request, cancelled=cancelled.is_set)
+    if fault in ("embedding", "output", "embedding_frame", "output_frame", "close"):
+        assert not widened
+    elif fault == "cancel_between":
+        assert widened == [(6, 896)]
+    else:
+        assert widened == [(6, 896), (128, 128)]
+    assert staged == (fault in ("retarget", "terminal_lookup"))
+    assert terminal_lookups == int(fault == "terminal_lookup")
+    with pytest.raises(ValueError, match="already spent"):
+        _replay_combined(642, request)

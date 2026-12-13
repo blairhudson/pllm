@@ -17,7 +17,7 @@ from pllm.runtime._authenticated_safetensors import (
     _Bf16RowSpan,
     _snapshot_row_bundle,
 )
-from pllm.runtime._authenticated_source_file import _SelectedFile
+from pllm.runtime._authenticated_source_file import _SelectedFile, _check_cancel
 
 
 # Compact index, token, absolute position, phase ordinal, phase kind.
@@ -109,8 +109,7 @@ def _discriminate_generated_embeddings(seed, request, *, generation, grant, canc
     pin, source, wire_sha = _pins(seed)
 
     def finish(frames):
-        words = np.frombuffer(b"".join(frames), dtype="<u2").astype(np.uint32)
-        embeddings = (words << 16).view(np.float32).reshape(_SHAPE)
+        embeddings = _widen_rows(frames, pin.spans, _SHAPE)
         control, _, skip = upstream.generated_control()
         if seed == 643:
             bits = np.random.default_rng(643).integers(0, 2, _SHAPE)
@@ -167,6 +166,16 @@ def _issue_generated_output_request(directory, binding):
     return _issue_generated_request(directory, binding, _output_pin(), _OUTPUT_HEADER_BYTES)
 
 
+def _widen_rows(frames, spans, shape):
+    values = np.empty(shape, dtype=np.float32)
+    words = values.view(np.uint32)
+    for span, frame in zip(spans, frames, strict=True):
+        target = words[span.first_row : span.first_row + span.row_count]
+        target[:] = np.frombuffer(frame, dtype="<u2").reshape(target.shape)
+    words <<= 16
+    return values
+
+
 def _replay_generated_output(request, *, generation, grant, cancelled=None):
     """Replay the existing generated fixed schedule with authenticated O/32."""
     if type(request) is not _Bf16RowRequest:
@@ -174,12 +183,7 @@ def _replay_generated_output(request, *, generation, grant, cancelled=None):
     pin = _output_pin()
 
     def finish(frames):
-        output = np.empty(_OUTPUT_SHAPE, dtype=np.float32)
-        words = output.view(np.uint32)
-        for span, frame in zip(pin.spans, frames, strict=True):
-            target = words[span.first_row : span.first_row + span.row_count]
-            target[:] = np.frombuffer(frame, dtype="<u2").reshape(target.shape)
-        words <<= 16
+        output = _widen_rows(frames, pin.spans, _OUTPUT_SHAPE)
         output /= 32
 
         generated, _, skip = upstream._generated_composition_operands()
@@ -196,4 +200,107 @@ def _replay_generated_output(request, *, generation, grant, cancelled=None):
 
     return request.consume(
         pin, generation=generation, grant=grant, cancelled=cancelled, finish=finish
+    )
+
+
+_COMBINED_HEADER_BYTES = 176
+_COMBINED_PINS = {
+    642: (
+        "fc4b531dac2921a96c4d8c82c4a173bc889a92ede0cbdac2e3e77d08a283ab3c",
+        "7031613b8dde6e0cdf81bfaf0f9d01f5e8ab7013e5ec1d90cbf60f32a994827d",
+        "aa2a130e3036510cf3a0e60426a200766af6da7ce2878ff9e770049f323db8df",
+        "8a72bbb468ef36513fed2eb7511f64f3ac9ae312cb48598556ab3d7bac36dbd7",
+    ),
+    643: (
+        "096b5c7459526ffdbf9f26ff547eba7cf30daaa7aeaaee3c3108d308b67a3932",
+        "938dd8ec2efcd40aea3102de00771642341abe84d0fa3660cc04abbcb1ed5589",
+        _OUTPUT_OPERANDS_SHA,
+        _OUTPUT_WIRE_SHA,
+    ),
+}
+_O_BF16_SHA = "a03e099a6ac9663473c987b3d8f9e8d1e1aa5bec5c1cf4a7b7fbea22f0d9ef29"
+_COMBINED_WIRE_BYTES = 104_042_758
+# Debit resident FP32 operands + skip, both candidate wires, and terminal replay
+# slots separately from the reader. This is not a process-memory peak: upstream
+# pack/replay temporaries are separate and use the existing schedule limits.
+_COMBINED_NUMERIC_DEBIT = (1_209_344, 2 * _COMBINED_WIRE_BYTES, 24_576)
+
+
+def _combined_pin(seed):
+    embedding, source, _ = _pins(seed)
+    output = _output_pin()
+    shard, _, operands, _ = _COMBINED_PINS[seed]
+    plan = b"generated-q54-combined/embedding-then-o/legacy-v1\0"
+    pin = _Bf16RowBinding(
+        embedding.revision,
+        sha256(embedding.config_sha256 + output.config_sha256).digest(),
+        sha256(plan + embedding.plan_sha256 + output.plan_sha256).digest(),
+        f"generated-q54-combined-{seed}.safetensors",
+        8 + _COMBINED_HEADER_BYTES + 6 * _ROW_BYTES + 2 * 128 * 128,
+        bytes.fromhex(shard),
+        embedding.inventory + output.inventory,
+        embedding.spans + output.spans,
+    )
+    return pin, FixedTailSource(source.tokens, source.positions, source.phases, operands)
+
+
+def _issue_generated_combined_request(directory, seed, binding):
+    pin, _ = _combined_pin(seed)
+    return _issue_generated_request(directory, binding, pin, _COMBINED_HEADER_BYTES)
+
+
+def _check_frame_digest(frames, expected, label):
+    digest = sha256()
+    for frame in frames:
+        digest.update(frame)
+    if digest.hexdigest() != expected:
+        raise ValueError(f"generated Q54 {label} BF16 digest differs")
+
+
+def _replay_generated_combined(request, seed, *, generation, grant, numeric_grant, cancelled=None):
+    """Release one composed report for (FP32 bytes, wire bytes, terminal slots)."""
+    if type(request) is not _Bf16RowRequest:
+        raise TypeError("expected a generated BF16 row request")
+    pin, source = _combined_pin(seed)
+    _, embedding_sha, _, wire_sha = _COMBINED_PINS[seed]
+    funded = (
+        type(numeric_grant) is tuple
+        and len(numeric_grant) == len(_COMBINED_NUMERIC_DEBIT)
+        and all(
+            type(available) is int and available >= required
+            for available, required in zip(numeric_grant, _COMBINED_NUMERIC_DEBIT, strict=True)
+        )
+    )
+
+    def finish(frames):
+        count = _SHAPE[0]
+        _check_frame_digest(frames[:count], embedding_sha, "embedding")
+        _check_cancel(cancelled)
+        _check_frame_digest(frames[count:], _O_BF16_SHA, "output")
+        _check_cancel(cancelled)
+        control, _, control_skip = upstream.generated_control()
+        gamma, projections = control[1:3]
+        tail = control[4:]
+        del control, control_skip
+        embeddings = _widen_rows(frames[:count], pin.spans[:count], _SHAPE)
+        _check_cancel(cancelled)
+        output = _widen_rows(frames[count:], pin.spans[count:], _OUTPUT_SHAPE)
+        output /= 32
+        staged = (embeddings, gamma, projections, output, *tail)
+        skip = embeddings[:, : upstream.WIDTH].copy()
+        _check_cancel(cancelled)
+        wire = upstream.serialize_candidate(staged, source, skip)
+        _check_cancel(cancelled)
+        if len(wire) != _COMBINED_WIRE_BYTES or sha256(wire).hexdigest() != wire_sha:
+            raise ValueError("generated Q54 combined upstream wire differs")
+        _check_cancel(cancelled)
+        return upstream._composed_clear(staged, source, skip, wire)
+
+    # An insufficient numeric grant also burns the single request before I/O.
+    return request.consume(
+        pin,
+        generation=generation,
+        grant=grant if funded else None,
+        cancelled=cancelled,
+        finish=finish,
     )
