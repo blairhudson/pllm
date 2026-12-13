@@ -6,6 +6,7 @@ from decimal import Decimal, localcontext
 from hashlib import blake2b, sha256
 from pathlib import Path
 from struct import pack, unpack_from
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -14,6 +15,7 @@ from examples.benchmarks import openfhe_fixed_tail as tail
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_post_mlp_42 as tail_control
 from examples.benchmarks import openfhe_post_mlp_gain as tail_packed
+from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
 from examples.benchmarks.qwen_ckks_qkv import folded_projection, projection_table
 from examples.benchmarks.qwen_ckks_rms_norm import normalization_plan
@@ -344,6 +346,96 @@ def test_q54_dormant_endpoint_order_and_transport():
     for endpoint in ("generated_q54_client(", "generated_q54_evaluator("):
         assert provider.count(endpoint) == 1
         assert endpoint not in rust
+
+
+@pytest.fixture
+def q54_role_arguments(monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Q54 argument validation touched a process or descriptor")
+
+    monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(roles, "os", SimpleNamespace(pipe=unexpected, close=unexpected))
+    monkeypatch.setattr(roles, "subprocess", SimpleNamespace(Popen=unexpected))
+    checks = []
+    options = dict(mode=["--packed-inputs", "--generated-q54-v1"], evaluator_threads=1,
+                   resources=SimpleNamespace(remaining=checks.append, launch=unexpected), deadline=42,
+                   request_read=3, request_write=4, reply_read=5, reply_write=6, plan_fd=7, scratch_fd=8)
+    return options, checks
+
+
+def test_q54_fake_role_arguments_and_inheritance(q54_role_arguments):
+    options, checks = q54_role_arguments
+    client, evaluator = roles._generated_q54_role_args(Path("fake probe"), **options)
+    assert client == (["fake probe", "refresh-client-v1", "4", "5",
+                       "--packed-inputs", "--generated-q54-v1"], (4, 5))
+    assert evaluator == (["fake probe", "refresh-evaluator-v1", "7", "8", "3", "6",
+                          "--packed-inputs", "--generated-q54-v1", "--evaluator-threads=1"], (7, 8, 3, 6))
+    assert checks == [42]
+
+
+@pytest.mark.parametrize("change, error", [
+    ({"mode": ["--packed-inputs"]}, "requires only"),
+    ({"mode": ["--generated-q54-v1"]}, "requires only"),
+    ({"mode": ["--generated-q54-v1", "--packed-inputs"]}, "requires only"),
+    ({"mode": ["--packed-inputs", "--generated-q54-v1", "--packed-inputs"]}, "requires only"),
+    ({"mode": ["--packed-inputs", "--generated-q54-v1", "--continuation-43"]}, "requires only"),
+    ({"mode": ["--packed-inputs", "--generated-q54-v1", "--evaluator-threads=1"]}, "requires only"),
+    ({"evaluator_threads": 4}, "one evaluator thread"),
+    ({"evaluator_threads": True}, "one evaluator thread"),
+    ({"resources": None}, "shared resource deadline"),
+    ({"deadline": None}, "shared resource deadline"),
+    ({"deadline": float("nan")}, "shared resource deadline"),
+    ({"deadline": float("inf")}, "shared resource deadline"),
+    ({"request_write": 5}, "distinct inherited descriptors"),
+    ({"plan_fd": 8}, "distinct inherited descriptors"),
+    ({"scratch_fd": 4}, "distinct inherited descriptors"),
+    ({"request_read": 2}, "distinct inherited descriptors"),
+    ({"reply_write": 1 << 31}, "distinct inherited descriptors"),
+    ({"reply_read": "5"}, "distinct inherited descriptors"),
+])
+def test_q54_fake_roles_refuse_invalid_arguments(q54_role_arguments, change, error):
+    options, checks = q54_role_arguments
+    with pytest.raises(ValueError, match=error):
+        roles._generated_q54_role_args("fake probe", **(options | change))
+    assert not checks
+
+
+def test_q54_fake_roles_require_darwin_and_propagate_expired_scope(q54_role_arguments, monkeypatch):
+    options, checks = q54_role_arguments
+    monkeypatch.setattr(roles.sys, "platform", "linux")
+    with pytest.raises(ValueError, match="requires Darwin"):
+        roles._generated_q54_role_args("fake probe", **options)
+    assert not checks
+    monkeypatch.setattr(roles.sys, "platform", "darwin")
+    expired = TimeoutError("shared deadline expired")
+
+    def remaining(deadline):
+        checks.append(deadline)
+        raise expired
+
+    options["resources"].remaining = remaining
+    with pytest.raises(TimeoutError) as refused:
+        roles._generated_q54_role_args("fake probe", **options)
+    assert refused.value is expired and checks == [42]
+
+
+def test_q54_rust_argument_validation_is_strict_and_unwired():
+    root = Path(__file__).resolve().parents[1]
+    rust = (root / "benchmarks/native/openfhe_refresh/src/main.rs").read_text()
+    parser = rust.split("fn parse_generated_q54_role(", 1)[1].split("fn run_composed_gain(", 1)[0]
+    assert rust.count("parse_generated_q54_role(") == 1
+    assert "[role, send, receive, packed, profile]" in parser
+    assert "[role, plan, scratch, receive, send, packed, profile, threads]" in parser
+    for guard in ('role == "refresh-client-v1"', 'role == "refresh-evaluator-v1"',
+                  'packed == "--packed-inputs"', 'profile == "--generated-q54-v1"'):
+        assert guard in parser
+    assert parser.count('threads == "--evaluator-threads=1"') == 1
+    assert "generated_fd(arg)?" in parser and "fds[..index].contains(&fd)" in parser
+    assert "descriptors([send, receive])?" in parser
+    assert "descriptors([plan, scratch, receive, send])?" in parser
+    assert 'filter(|&value| value >= 3)' in rust.split("fn generated_fd(", 1)[1].split("enum GeneratedQ54Role", 1)[0]
+    python = (root / "examples/benchmarks/openfhe_refresh_roles.py").read_text()
+    assert python.count("_generated_q54_role_args(") == 1
 
 
 def test_q54_epoch_wire_golden(sealed):

@@ -33,6 +33,7 @@ BLOCK_WIDE_WORKING_ALLOWANCE = 64 << 20
 COMPOSED_RSS_BASIS = (11 * 216 + 1536) << 20
 COMPOSED_NORMALIZATION_LIVE_TOWERS = 540
 COMPOSED_GAIN_ARMS = ("baseline", "pre", "post", "pre64")
+_GENERATED_Q54_MODE = ("--packed-inputs", "--generated-q54-v1")
 
 
 def packed_refresh_memory_quote(fixture_bytes, plan_bytes, *, retained_bytes=0):
@@ -221,6 +222,35 @@ def _collect(client, evaluator, fixture, deadline, monitor):
     return output
 
 
+def _refresh_role_command(probe, role, descriptors, mode):
+    return [str(probe), role, *map(str, descriptors), *mode]
+
+
+def _generated_q54_role_args(probe, *, mode, evaluator_threads, resources, deadline,
+                             request_read, request_write, reply_read, reply_write, plan_fd, scratch_fd):
+    """Plan argv/pass_fds only, leaving descriptor custody with the caller."""
+    if not isinstance(mode, (list, tuple)) or tuple(mode) != _GENERATED_Q54_MODE:
+        raise ValueError("generated Q54 requires only --packed-inputs --generated-q54-v1")
+    if type(evaluator_threads) is not int or evaluator_threads != 1:
+        raise ValueError("generated Q54 requires one evaluator thread")
+    if (sys.platform != "darwin" or resources is None or type(deadline) not in (int, float)
+            or not 0 < deadline < float("inf")):
+        raise ValueError("generated Q54 requires Darwin and a shared resource deadline")
+
+    client_fds = (request_write, reply_read)
+    evaluator_fds = (plan_fd, scratch_fd, request_read, reply_write)
+    inherited = client_fds + evaluator_fds
+    if (any(type(fd) is not int or not 3 <= fd < 1 << 31 for fd in inherited)
+            or len(set(inherited)) != len(inherited)):
+        raise ValueError("generated Q54 requires distinct inherited descriptors >=3")
+
+    resources.remaining(deadline)
+    client = _refresh_role_command(probe, "refresh-client-v1", client_fds, _GENERATED_Q54_MODE)
+    evaluator = _refresh_role_command(probe, "refresh-evaluator-v1", evaluator_fds,
+                                      (*_GENERATED_Q54_MODE, "--evaluator-threads=1"))
+    return (client, client_fds), (evaluator, evaluator_fds)
+
+
 def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed_plan=None, resident_kv=False,
               two_decodes=False, attention_block=None, evaluator_centered=False, unary=False, unary_dense=False, timeout=90,
               composed_attention=False, continuation_quote=None, continuation_evaluator_threads=4,
@@ -323,7 +353,7 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         # The 131072 ring charges 2 MiB per ciphertext tower. Normalization's
         # admitted live-tower cap exceeds the projection/repack working sets.
         retained_bytes = (COMPOSED_NORMALIZATION_LIVE_TOWERS + cache_towers + 3 * heads) << 21
-    evaluator_cmd = [str(probe), "refresh-evaluator-v1", *mode]
+    evaluator_cmd = _refresh_role_command(probe, "refresh-evaluator-v1", (), mode)
     swapouts = None
     monitor = None
     linux_limit = not reduced and sys.platform != "darwin"
@@ -360,7 +390,7 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         reply_read, reply_write = os.pipe()
         pipes.callback(os.close, reply_read)
         pipes.callback(os.close, reply_write)
-        client_cmd = [str(probe), "refresh-client-v1", str(request_write), str(reply_read), *mode]
+        client_cmd = _refresh_role_command(probe, "refresh-client-v1", (request_write, reply_read), mode)
         if linux_limit:
             client_cmd = _limited_command(client_cmd, 1)
         evaluator_fds = ()

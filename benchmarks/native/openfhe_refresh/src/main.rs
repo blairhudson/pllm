@@ -533,6 +533,63 @@ fn generated_fd(arg: &std::ffi::OsString) -> Result<i32, &'static str> {
         .ok_or("invalid generated role descriptor")
 }
 
+#[allow(dead_code)] // Validation only; neither role dispatches this profile yet.
+enum GeneratedQ54Role {
+    Client {
+        send: i32,
+        receive: i32,
+    },
+    Evaluator {
+        plan: i32,
+        scratch: i32,
+        receive: i32,
+        send: i32,
+    },
+}
+
+#[allow(dead_code)]
+fn parse_generated_q54_role(args: &[std::ffi::OsString]) -> Result<GeneratedQ54Role, &'static str> {
+    fn descriptors<const N: usize>(
+        args: [&std::ffi::OsString; N],
+    ) -> Result<[i32; N], &'static str> {
+        let mut fds = [0; N];
+        for (index, arg) in args.into_iter().enumerate() {
+            let fd = generated_fd(arg)?;
+            if fds[..index].contains(&fd) {
+                return Err("duplicate generated Q54 role descriptor");
+            }
+            fds[index] = fd;
+        }
+        Ok(fds)
+    }
+
+    match args {
+        [role, send, receive, packed, profile]
+            if role == "refresh-client-v1"
+                && packed == "--packed-inputs"
+                && profile == "--generated-q54-v1" =>
+        {
+            let [send, receive] = descriptors([send, receive])?;
+            Ok(GeneratedQ54Role::Client { send, receive })
+        }
+        [role, plan, scratch, receive, send, packed, profile, threads]
+            if role == "refresh-evaluator-v1"
+                && packed == "--packed-inputs"
+                && profile == "--generated-q54-v1"
+                && threads == "--evaluator-threads=1" =>
+        {
+            let [plan, scratch, receive, send] = descriptors([plan, scratch, receive, send])?;
+            Ok(GeneratedQ54Role::Evaluator {
+                plan,
+                scratch,
+                receive,
+                send,
+            })
+        }
+        _ => Err("generated Q54 requires isolated packed roles and one evaluator thread"),
+    }
+}
+
 fn run_composed_gain(
     args: &[std::ffi::OsString],
     selector: &str,
