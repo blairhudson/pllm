@@ -1,9 +1,11 @@
 from dataclasses import replace
 from fractions import Fraction as F
+from hashlib import sha256
 from itertools import product
 from math import prod
 from struct import pack
 
+import numpy as np
 import pytest
 
 from examples.benchmarks import openfhe_q54_execution_error_score as score
@@ -193,3 +195,112 @@ def test_generated_cubic_charges_reach_all_six_suffix_rows():
     assert tuple(map(score.base._ceil_units, generic[3])) == (
         512046451, 512047174, 512045500, 512044813, 970026192, 937829966,
     )
+
+
+def _physical_row(expected, radii):
+    prefix = score.prefix
+    active = np.tile(np.frombuffer(expected.active, np.bool_), prefix.ORBIT // prefix.PERIOD)
+    return prefix.HeadRadius(expected.prefix, expected.index, sha256(expected.program).hexdigest(),
+                             radii.tobytes(), float(radii[active].max()), float(radii[~active].max()), 0)
+
+
+def test_physical_prefix_binding_snapshot_and_refusals(monkeypatch):
+    prefix = score.prefix
+    expected = prefix._clear_heads()[0]
+    clear = window._clear_heads()[0]
+    radii = np.zeros(prefix.ORBIT, dtype="<f8")
+    padding = np.flatnonzero(~np.frombuffer(expected.active, np.bool_))[0]
+    radii[padding] = np.nextafter(2.0 / Q, np.inf)
+    row = _physical_row(expected, radii)
+    units = score._bound_prefix_radii(clear, expected, row)
+    assert units[padding] == sum(units) == 3
+    radii.fill(1)
+    assert row.slots()[padding] < 3 / Q and units[padding] == 3
+    with pytest.raises(ValueError):
+        row.slots()[padding] = 0
+
+    for row_change, match in (
+        ({"head": True}, "phase/head"),
+        ({"head": 1}, "phase/head"),
+        ({"prefix": 5}, "phase/head"),
+        ({"packed_sha256": "0" * 64}, "packed digest"),
+        ({"radii54": row.radii54[::-1]}, "radius"),
+        ({"radii54": row.radii54[:8]}, "full physical"),
+        ({"radii54": bytearray(row.radii54)}, "immutable"),
+        ({"padding_max": 0.0}, "summary"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            score._bound_prefix_radii(clear, expected, replace(row, **row_change))
+    for rejected in (np.nan, np.inf, -1.0):
+        radii[padding] = rejected
+        with pytest.raises(ValueError, match="invalid physical SSA54 radius"):
+            score._bound_prefix_radii(clear, expected, _physical_row(expected, radii))
+    with pytest.raises(ValueError, match="SSA54 prefix clear cut or level"):
+        score._bound_prefix_radii(clear, replace(expected, levels=expected.levels[:-1] + (35,)), row)
+    monkeypatch.setattr(score.U, "_DELAYED_VALUE_ORDER", score.U._DELAYED_VALUE_ORDER[::-1])
+    with pytest.raises(ValueError, match="score execution order"):
+        score._bound_prefix_radii(clear, expected, row)
+
+
+def test_physical_coupling_routes_positive_padding_spikes_before_replica_maxima():
+    prefix = score.prefix
+    clear = window._clear_heads()[0]
+    expected = prefix._clear_heads()[0]
+    active = np.frombuffer(expected.active, np.bool_)
+    period, orbit = prefix.PERIOD, prefix.ORBIT
+    j = next(j for j in range(period) if active[j] and not active[(j + 4) % period])
+    target = j + (orbit - period)
+    padding = (target + 4) % orbit
+    own, incoming, bias = Q // 7, Q // 17, Q // 31
+    radii, switches = [0] * orbit, [0] * orbit
+    radii[j], radii[padding], switches[target] = own, incoming, bias
+    charges = score._cubic_parameters(window.parameters.public_profile(), "generic")
+    slots = score._couple_physical(clear, tuple(radii), tuple(switches), charges)
+    z, x, y = (window._clear_fixed(clear.score[i])[j] for i in (0, 2, 3))
+    k = score._fixed(8 * clear.coefficients[0])
+
+    def bound(a, b):
+        return score._slot(z, x, y, k, a, b, 0, (0, 0), charges)
+
+    for field in ("e68", "squared54", "squared68", "coupled75", "cubic_charge"):
+        assert getattr(slots[j], field) == max(getattr(bound(own, 0), field),
+                                               getattr(bound(0, incoming + bias), field))
+    assert slots[j].cubic_charge < bound(own, incoming + bias).cubic_charge
+    assert slots[padding % period].squared54 > 0
+    assert slots[(padding + 4) % period].squared54 == 0
+
+
+def test_uniform_physical_radius_matches_existing_charged_score():
+    clear = window._clear_heads()[0]
+    charges = score._cubic_parameters(window.parameters.public_profile(), "generic")
+    own = score._fixed(score.E54)[1]
+    slots = score._couple_physical(clear, (own,) * score.prefix.ORBIT, score._physical_switch_radii(), charges)
+    old = score._slot_bounds(clear, True, charges)
+    assert tuple(replace(s, independent75=0) for s in slots) == tuple(
+        replace(s, independent75=0) for s in old)
+
+
+def test_c500_generated_prefix_projects_six_rows_and_refuses_impossible_bounds():
+    prefix = score.prefix
+    eager, delayed = prefix.compare(centered_cap=500)
+    _, incoming = prefix.compare(centered_cap=500, query_radius=F(1, 4_000_000), key_radius=F(1, 4_000_000))
+    expected_rows = (
+        (522647244, 522647966, 522646293, 522645605, 980494588, 949265829),
+        (523961955, 523962677, 523961004, 523960316, 981676412, 950558316),
+        (802988691, 802989414, 802987740, 802987053, 1835478785, 1716163502),
+    )
+    for heads, n_pass, expected in zip((delayed, incoming, eager), (6, 6, 4), expected_rows, strict=True):
+        report = score.project_prefix_radii(heads)
+        assert score.E54 < report.e54_max
+        assert 0 < report.e54_padding < report.e54_max
+        assert 0 < report.cubic_max < report.e68_max < report.ssa75_max
+        assert sum(row <= window.GATE for row in report.rows) == n_pass
+        assert tuple(map(score.base._ceil_units, report.rows)) == expected
+
+    with pytest.raises(ValueError, match="phase/head"):
+        score.project_prefix_radii(delayed[::-1])
+    # Finite, immutable full orbit, but too large for the checked suffix.
+    radii = np.full(prefix.ORBIT, 1e60, dtype="<f8")
+    impossible = _physical_row(prefix._clear_heads()[0], radii)
+    with pytest.raises(ValueError, match="centered-wrap budget exceeded"):
+        score.project_prefix_radii((impossible, *delayed[1:]))
