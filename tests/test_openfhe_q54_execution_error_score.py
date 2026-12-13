@@ -124,3 +124,72 @@ def test_generated_all_slots_discriminate_assumed_cut_and_route_bias():
         window._early_alignment_rows(replace(r, programs=()), heads, (), None, 0, (500, 500),
                                      slotwise=True, noise=window.EarlyNoise(F(0), F(0), 500, F(0)),
                                      score_switches=False)
+
+
+def test_pinned_cubic_charges_and_refusals(monkeypatch):
+    public = window.parameters.public_profile()
+    charges = score._cubic_parameters(public, 500)
+    q = [prime for prime, _ in public.q]
+    p = prod(prime for prime, _ in public.p)
+    a36, a35, a34 = (public.scale(n) for n in (36, 35, 34))
+    assert score._ADD_WORDS == (4398116429269, 4398116429269, -1506863023333, 2891250972357)
+    assert charges.add_one == score._fixed(abs(F(4398116429269) / a36 - 1))[1] > 0
+    assert charges.add_pair == score._fixed(abs(F(1384387949024) / a35 - score._C))[1] > 0
+    assert charges.align_drift == score._fixed(4398116429269 * a36 / (q[35] * a35) - 1)
+    assert charges.square_drift == score._fixed(a36**2 / (q[35] * a35) - 1)
+    assert charges.product_drift == score._fixed(a35**2 / (q[34] * a34) - 1)
+    rounding_numerator = 131072 // 2 + 4096 * 500
+    assert charges.align_round == score._fixed(rounding_numerator / a35)[1]
+    for towers, scale, bound in ((36, a35, charges.square_noise), (35, a34, charges.product_noise)):
+        gadget = F(39 * 131072**2 * (27 * prod(q[:27]) + (towers - 27) * prod(q[27:towers])), p)
+        expected = (20 * 131072 * 4097 + gadget) / (q[towers - 1] * scale) + rounding_numerator / scale
+        assert bound == score._fixed(expected)[1]
+
+    for mode in (False, 500.0, F(500), "zero"):
+        with pytest.raises(ValueError, match="generic or centered C500"):
+            score._cubic_parameters(public, mode)
+    with pytest.raises(ValueError, match="unchecked pinned"):
+        score._cubic_parameters(public._replace(q=public.q[::-1]), 500)
+    with pytest.raises(ValueError, match="routed Q36 switch arm"):
+        score._slot_bounds(window._clear_heads()[0], False, charges)
+    monkeypatch.setattr(score, "_ADD_WORDS", (4398116429269, 4398116429269, 1506863023333, 2891250972357))
+    with pytest.raises(ValueError, match="encoder words or signed gains"):
+        score._cubic_parameters(public, 500)
+
+
+def test_cubic_perturbations_preserve_shared_source_cancellation():
+    # Deliberately magnify every charge and use x=0 for exact opposite
+    # first-order responses at SSA75. Exercise both signs of each injection.
+    d, f, g, u, v, align, square, last = (F(1, 2**i) for i in (20, 21, 20, 22, 19, 22, 21, 20))
+    charges = score.CubicCharges(
+        int(d * Q), int(f * Q), score._fixed(g), score._fixed(-u), score._fixed(v),
+        int(align * Q), int(square * Q), int(last * Q),
+    )
+    own, shifted = F(1, 128), F(1, 2**18)
+    c = score._C
+    bounds = score._slot(*map(score._fixed, (1, 0, c, 1)), int(own * Q), int(shifted * Q),
+                         0, (0, 0), charges)
+    assert 0 < bounds.cubic_charge and bounds.coupled75 < bounds.separate75 / 20
+    for s, t, err, ea, eb, ec, ef in product((-1, 1), repeat=7):
+        x = -s * own - t * shifted
+        a = (1 + g) * (x + 1 + 2 * err * d) + ea * align
+        b = (1 - u) * (x + err * d)**2 + square * eb + c + f * ef
+        cubic = (1 + v) * a * b + last * ec
+        assert abs(cubic - (x + 1) * (x**2 + c)) <= F(bounds.cubic_charge, Q)
+        assert abs(cubic - c) <= F(bounds.e68, Q)
+        assert abs(cubic**2 - c**2) <= F(bounds.squared68, Q)
+        assert abs((1 + s * own)**2 * cubic**2 - c**2) <= F(bounds.coupled75, Q)
+
+
+def test_generated_cubic_charges_reach_all_six_suffix_rows():
+    generic, centered = score._charged_rows(window._clear_heads())
+    assert (generic[0], centered[0]) == ("generic", 500)
+    assert 0 < F(centered[1], Q) < F(3361, 10**9) < F(generic[1], Q)
+    assert 10353581013 < score.base._ceil_units(F(centered[2], Q)) < score.base._ceil_units(F(generic[2], Q))
+    assert all(c < g < window.GATE for c, g in zip(centered[3], generic[3], strict=True))
+    assert tuple(map(score.base._ceil_units, centered[3])) == (
+        500094705, 500095427, 500093754, 500093066, 960666235, 928425784,
+    )
+    assert tuple(map(score.base._ceil_units, generic[3])) == (
+        512046451, 512047174, 512045500, 512044813, 970026192, 937829966,
+    )

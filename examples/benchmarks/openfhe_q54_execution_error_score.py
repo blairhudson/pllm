@@ -1,7 +1,7 @@
 """Conditional Q36 score-cut sensitivity on the generated delayed-value graph.
 
-The local comparison uses ideal products/adds from SSA54 through SSA75.
-Only the switch injections use the pinned Q36 scale. No execution is sampled.
+The baseline uses ideal score products/adds; --cubic-charges adds the pinned
+SSA62–68 arithmetic charges. No encrypted execution is sampled.
 """
 
 from argparse import ArgumentParser
@@ -13,6 +13,7 @@ from struct import pack, unpack_from
 
 import numpy as np
 
+from benchmarks.research.rosetta_public_encoder import mul_word
 from examples.benchmarks import openfhe_q54_execution_error_window as window
 
 
@@ -27,6 +28,8 @@ _DIGITS = (27, 9)
 _AUTOMORPHISM = 625
 _CONSTANTS = (1.0, 1.0, -0.34261572683415065, 0.6573842731658494)
 _C = F(_CONSTANTS[2]) + F(_CONSTANTS[3])
+_ADD_WORDS = (4398116429269, 4398116429269, -1506863023333, 2891250972357)
+_ALIGN_WORD = 4398116429269
 _GRAPH = (
     (5, 54, 4), (0, 54, 55), (5, 56, 4), (5, 57, 4), (0, 56, 58), (5, 59, 16), (0, 59, 60),
     (4, 61, 0), (2, 62, 0), (2, 63, 0), (1, 63, 63), (2, 65, 0), (2, 66, 0), (1, 64, 67),
@@ -84,12 +87,13 @@ def _capture(local):
     return captured
 
 
-def _digit_bound(public):
+def _digit_bound(public, towers=TOWERS):
     window._checked_public(public)
-    q = tuple(modulus for modulus, _ in public.q[:TOWERS])
+    base.prior.require(type(towers) is int and towers in (35, 36), "expected Q35 or Q36 HYBRID basis")
+    q = tuple(modulus for modulus, _ in public.q[:towers])
     p = tuple(modulus for modulus, _ in public.p)
     digits = q[:27], q[27:]
-    base.prior.require(tuple(map(len, digits)) == _DIGITS and p == routed.lift.P_BASIS
+    base.prior.require(tuple(map(len, digits)) == (27, towers - 27) and p == routed.lift.P_BASIS
                        and base.S == 4096, "score HYBRID digits, P basis or secret cap differ")
     return F(KEY_COEFFICIENT_CAP * base.N**2 * sum(len(digit) * prod(digit) for digit in digits), prod(p))
 
@@ -129,16 +133,80 @@ class ScoreSlot:
     separate75: int  # Same SSA68 propagation, with no shared-source cancellation.
     independent75: int  # Old SSA68 cut assumption, independent of SSA54.
     witness68: int
+    cubic_charge: int = 0
 
 
-def _slot(z, x, y, k, own, shifted, independent, witness):
+@dataclass(frozen=True)
+class CubicCharges:
+    add_one: int
+    add_pair: int
+    align_drift: tuple[int, int]
+    square_drift: tuple[int, int]
+    product_drift: tuple[int, int]
+    align_round: int
+    square_noise: int
+    product_noise: int
+
+
+def _cubic_parameters(public, mode):
+    window._checked_public(public)
+    base.prior.require((type(mode) is str and mode == "generic") or (type(mode) is int and mode == 500),
+                       "expected generic or centered C500 cubic drops")
+    a36, a35, a34 = (public.scale(n) for n in (36, 35, 34))
+    # NATIVEINT=64 FLEXIBLEAUTO degree-one AddScalar: the CryptoContext
+    # dispatches negative additions as subtraction of the positive lift.
+    words = tuple((1 if c > 0 else -1) * mul_word(abs(F(c)), scale)
+                  for c, scale in zip(_CONSTANTS, (a36, a36, a35, a35), strict=True))
+    align_word = public.scalar(36, 35)
+    g = public.alignment_drift(36, 35, align_word)
+    u, v = (public.product_drift(n) for n in (36, 35))
+    base.prior.require(words == _ADD_WORDS and align_word == _ALIGN_WORD and g > 0 > u and v > 0,
+                       "score encoder words or signed gains differ")
+
+    def round_radius(scale):
+        sup, norm = window._remainder_split(mode, scale)
+        return sup + base._routed_l2((0,)) * norm
+
+    def relin_radius(towers, scale):
+        # One degree-two relin before each drop; divide at the dropped prime
+        # times the canonical output scale, not the pre-drop scale squared.
+        return (20 * base.N * (1 + base.S) + _digit_bound(public, towers)) / (public.q[towers - 1][0] * scale)
+
+    return CubicCharges(
+        _fixed(abs(words[0] / a36 - 1))[1], _fixed(abs(sum(words[2:]) / a35 - _C))[1],
+        _fixed(g), _fixed(u), _fixed(v), _fixed(round_radius(a35))[1],
+        _fixed(relin_radius(36, a35) + round_radius(a35))[1],
+        _fixed(relin_radius(35, a34) + round_radius(a34))[1],
+    )
+
+
+def _cubic_radius(x_cap, charges):
+    # X bounds the perturbed coordinate x-v. A and B bound the *ideal*
+    # factors at that coordinate. The scalar adds execute before alignment
+    # of A, and the two opposite-sign adds to B execute after the first drop.
+    x_squared = _positive_mul(x_cap, x_cap)
+    a_cap, b_cap = x_cap + Q, x_squared + _fixed(abs(_C))[1]
+    d = charges.add_one
+    a = (_positive_mul(Q + charges.align_drift[1], 2 * d)
+         + _positive_mul(_mag(charges.align_drift), a_cap) + charges.align_round)
+    b = (_positive_mul(Q + charges.square_drift[1], _positive_mul(2 * x_cap + d, d))
+         + _positive_mul(_mag(charges.square_drift), x_squared) + charges.square_noise + charges.add_pair)
+    mixed = _positive_mul(a, b_cap) + _positive_mul(b, a_cap) + _positive_mul(a, b)
+    return (_positive_mul(Q + charges.product_drift[1], mixed)
+            + _positive_mul(_mag(charges.product_drift), _positive_mul(a_cap, b_cap)) + charges.product_noise)
+
+
+def _slot(z, x, y, k, own, shifted, independent, witness, charges=None):
     """Propagate complex disks: u = e54[j], v = u + other routes + switches."""
     t = own + shifted
     xx = _mul(x, x)
     derivative = _add(_add(_mul((3 * Q, 3 * Q), xx), _add(x, x)), _fixed(_C))
     p1 = -derivative[1], -derivative[0]
     p2 = _add(_mul((3 * Q, 3 * Q), x), (Q, Q))
-    rp = window._polynomial_remainder((_mag(p2), Q), t)
+    h = 0 if charges is None else _cubic_radius(_mag(x) + t, charges)
+    # H is an independent additive error at SSA68. It belongs in both the
+    # squared perturbation and the remainder of y², never in the signed p1.
+    rp = window._polynomial_remainder((_mag(p2), Q), t) + h
     delta68 = _positive_mul(_mag(p1), t) + rp
 
     aa, bb = _mul(z, z), _mul(y, y)
@@ -159,19 +227,21 @@ def _slot(z, x, y, k, own, shifted, independent, witness):
     # hence e61 = 8*e54 with switches off. Distance of signed change from zero.
     w2 = _mul(witness, witness)
     lo, hi = _add(_mul(p1, witness), _mul(w2, _add(p2, (-witness[1], -witness[0]))))
-    return ScoreSlot(delta68, da, db, min(coupled, separate), separate, old, max(lo, -hi, 0))
+    return ScoreSlot(delta68, da, db, min(coupled, separate), separate, old, max(lo, -hi, 0), h)
 
 
 @lru_cache(maxsize=12, typed=True)
-def _slot_bounds(clear, switches):
+def _slot_bounds(clear, switches, charges=None):
     base.prior.require(type(switches) is bool, "expected exact score switch mode")
+    base.prior.require(charges is None or (type(charges) is CubicCharges and switches),
+                       "cubic charges require the routed Q36 switch arm")
     source, _, coordinate, cubic = map(window._clear_fixed, clear.score)
     size = len(source)
     routes = _switch_radii() if switches else (0,) * size
     own, independent = (_fixed(radius)[1] for radius in (E54, E68))
     witness = (0, 0) if switches else _fixed(8 * E54)
     k = _fixed(8 * clear.coefficients[0])
-    return tuple(_slot(z, x, y, k, own, 7 * own + bias, independent, witness)
+    return tuple(_slot(z, x, y, k, own, 7 * own + bias, independent, witness, charges)
                  for z, x, y, bias in zip(source, coordinate, cubic, routes, strict=True))
 
 
@@ -183,9 +253,51 @@ def _summary(clear, slots):
                            if enabled == bucket) for field in fields) for bucket in (True, False))
 
 
+def _charged_rows(clear):
+    replay = base._trusted_replay(base.generated_replay())
+    public = window.parameters.public_profile()
+    base.prior.require(clear is window._clear_heads(), "cubic charges require the generated clear heads")
+    q29_switch = window._q29_switch_l2(public, (27, 2))
+    cap = CENTERED_CAP * Q
+    point = routed._point_radii(cap, cap, routed._digit_cap(public), public.scale(32))
+    noise = window.EarlyNoise(F(0), F(0), 500, None)
+    downstream = []
+    for i, (generated, (head, switches)) in enumerate(zip(clear, routed._heads(replay), strict=True)):
+        budget = window._coupled_head(generated, i, public=public)["joint"]
+        radii = routed._fold_radii((point,) * len(switches), switches, routed.PERIOD)
+        downstream.append((generated, head, budget, radii))
+    for mode in ("generic", 500):
+        charges = _cubic_parameters(public, mode)
+        heads, h_max, score_max = [], 0, 0
+        for generated, head, budget, radii in downstream:
+            score_slots = _slot_bounds(generated, True, charges)
+            h_max = max(h_max, max(slot.cubic_charge for slot in score_slots))
+            score_max = max(score_max, max(slot.coupled75 for slot in score_slots))
+            caps, early, slots = window._early_alignment_window(
+                generated, public, (500, 500), noise=noise, routed82=radii, score_slots=score_slots)
+            heads.append(window._sensitivity_head(generated, head, budget, caps, (500, 500, 500),
+                                                  public=public, q29_switch=q29_switch, early=early, slots=slots))
+        rows = window._sensitivity_rows(replay, heads, F(1, 10**5))
+        yield mode, h_max, score_max, rows
+
+
+def _charged_comparison(clear):
+    print("Charged comparison keeps routed Q36/Q32 C1807 caps, the downstream C500 profile and V=1e-5. "
+          "Generic uses a whole-root norm converted to a per-slot bound; "
+          "C500 assumes normalized centered c1 remainder <= 500 at every root of each new drop.")
+    for mode, h_max, score_max, rows in _charged_rows(clear):
+        print(f"  SSA65/align64/SSA68={mode}: H/SSA75 maxima "
+              f"{[base._ceil_units(F(n, Q)) for n in (h_max, score_max)]}; "
+              f"rows {list(map(base._ceil_units, rows))} (ceil in 1e-12); "
+              f"{sum(row <= window.GATE for row in rows)}/6 within gate")
+    print("Charged arms still assume the upstream SSA54 and resident V radii, matching physical scales, "
+          "and key/secret and centered caps. No linked execution, cap certification or centered no-wrap evidence.")
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--rows", action="store_true", help="also compose the existing slotwise suffix")
+    parser.add_argument("--cubic-charges", action="store_true", help="compare generic and centered SSA62–68 charges")
     args = parser.parse_args()
     clear = window._clear_heads()
     print(f"Conditional e54={E54}; old independent e68={E68}; "
@@ -202,12 +314,14 @@ def main():
             report = [[value * 10**12 // Q if i == 1 else base._ceil_units(F(value, Q))
                        for i, value in enumerate(bucket)] for bucket in bounds]
             print(f"  Q36 switches={switches}, prefix={head.phase.prefix} head={head.index}: {report}")
-    print("Local omissions: upstream SSA54 error production; SSA65/68/69/73/74/75 drops, "
+    print("Baseline local omissions: upstream SSA54 error production; SSA65/68/69/73/74/75 drops, "
           "scalar/plaintext encoding, gains and alignment drift, relin/key noise except the "
           "conditional Q36 switch term. First unaccounted drop: SSA65 (Q36 -> Q35). "
           "Centered tails and key/secret caps are assumptions; no linked execution or no-wrap evidence.")
     if args.rows:
         window._score_sensitivity_rows(clear)
+    if args.cubic_charges:
+        _charged_comparison(clear)
 
 
 if __name__ == "__main__":
