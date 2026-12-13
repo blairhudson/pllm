@@ -496,7 +496,7 @@ def test_early_alignment_signed_coefficients_and_mixed_product_residual():
         return window._fixed(F(value))
 
     # +2 from the direct numerator and -2 from the shared factor cancel.
-    assert window._alignment_coefficients(*map(box, (-3, 1, 1, 1, -2, 2, -3, 4))) == (0, 2 * Q, 48 * Q)
+    assert window._alignment_coefficients(*map(box, (-3, 1, 1, 1, -2, 2, -3, 4))) == (0, 2 * Q, 48 * Q, 0)
     assert window._increment_product((2 * Q, 3 * Q), (5 * Q, 7 * Q),
                                      (11 * Q, 13 * Q), (17 * Q, 19 * Q)) == (
         (2 * 17 + 5 * 11) * Q,
@@ -545,7 +545,7 @@ def test_remaining_noise_exact_site_charges_and_physical_use_counts():
     for site, towers in relins.items():
         exact[site] = switch(towers) / (q[towers - 1] * public.scale(towers - 1))
     for site, out in drops.items():
-        exact[site] += F(n * (1 + s), 2) / public.scale(out)
+        exact[site] += window.base._routed_l2((0,)) * F(n * (1 + s), 2) / public.scale(out)
     exact[73] = F(n // 2 + 500 * s) / public.scale(34)
     noise = window.EarlyNoise(F(1, 200_000), F(1, 100_000), 500, "generic")
     charges = window._early_noise_charges(public, noise)
@@ -563,10 +563,10 @@ def test_remaining_noise_exact_site_charges_and_physical_use_counts():
 def test_remaining_noise_zero_recovery_and_upstream_mixed_terms(monkeypatch):
     clear = window._clear_heads()[0]
     public = window.parameters.public_profile()
-    prior = window._early_alignment_window(clear, public, (500, 500))
+    prior = window._early_alignment_window(clear, public, ("zero", "zero"))
     zero = window.EarlyNoise(F(0), F(0), "zero", F(0))
     monkeypatch.setattr(window, "_early_noise_charges", lambda *args: dict.fromkeys((69, 73, 74, 75), 0))
-    assert window._early_alignment_window(clear, public, (500, 500), noise=zero) == prior
+    assert window._early_alignment_window(clear, public, ("zero", "zero"), noise=zero) == prior
 
     envelope, *_ = window._early_slots(clear, public)
     r75 = window._early_alignment(public, 34, 33, 500)[0]
@@ -629,7 +629,7 @@ def test_remaining_noise_slotwise_sweep_crosses_row_gate(pinned_budgets):
     uniform = window.EarlyNoise(F(1, 200_000), F(1, 100_000), 500, F(1, 20_000))
     same_routed = tuple(window._early_rotation_radii(public, uniform, None, len(b.slots)) for b in pinned_budgets)
     results = [sweep(F(0)), sweep(None, routed82=same_routed), sweep(F(1, 10_000)), sweep(F(3, 20_000))]
-    assert list(map(window.base._ceil_units, results[:3])) == [633799253, 766751985, 918146643]
+    assert list(map(window.base._ceil_units, results[:3])) == [621741385, 754428066, 905464777]
     assert results[0] < results[1] < results[2] < window.GATE < results[3]
     assert sweep("generic") > window.GATE
     assert sweep(F(1, 20_000), "generic") > window.GATE

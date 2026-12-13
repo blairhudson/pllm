@@ -924,13 +924,15 @@ class EarlySlot:
     numerator_in: tuple[int, int]
     numerator: tuple[int, int]
     factor: tuple[tuple[int, int], ...]
+    shared: int
 
 
 def _alignment_coefficients(x74, a, x94, x102, slope, x88, x92, x93):
     shifted = _mul(x94, slope)
     direct = _mul(_add(a, a), x102)
     direct89 = _mul(_mul(x94, _add(x93, x93)), _mul(x92, x88))
-    return _mag(_mul(_add(direct, shifted), x74)), _mag(shifted), _mag(direct89)
+    common = _add(direct, shifted)
+    return _mag(_mul(common, x74)), _mag(shifted), _mag(direct89), _mag(common)
 
 
 @cache
@@ -948,9 +950,10 @@ def _early_slots(clear, public):
         x88, x92, x93 = (polynomials[i][0] for i in (4, 7, 8))
         stages = tuple((_mag(poly[0]), _positive_mul(h, _polynomial_extent(poly[1:], h)) + overlay)
                        for poly, overlay in zip(polynomials, errors, strict=True))
-        slots.append(EarlySlot(_mag(x74), *_alignment_coefficients(x74, a, x94, x102, slope, x88, x92, x93),
+        shared75, shifted75, direct89, shared = _alignment_coefficients(x74, a, x94, x102, slope, x88, x92, x93)
+        slots.append(EarlySlot(_mag(x74), shared75, shifted75, direct89,
                                 (_mag(a), d75 + e75),
-                                (_mag(x94), _positive_mul(2 * _mag(a) + d75, d75) + drop94 + e94), stages))
+                                (_mag(x94), _positive_mul(2 * _mag(a) + d75, d75) + drop94 + e94), stages, shared))
     return envelope, _mag(_fixed(64 * c101)), tuple(slots)
 
 
@@ -982,8 +985,9 @@ def _early_noise_charges(public, noise):
     charges = {i: _switch_at(public, n, public.q[n - 1][0] * public.scale(n - 1)) for i, n in EARLY_RELIN}
     for i, n in EARLY_DROP:
         sup, norm = _remainder_split(noise.c73 if i == 73 else "generic", public.scale(n))
-        # The full generic whole-root bound is a valid pointwise bound.
-        charges[i] = charges.get(i, 0) + sup + norm
+        # Each real coefficient polynomial has conjugate pairs of equal
+        # magnitude. These are whole-root L2 bounds (not one-orbit L2).
+        charges[i] = charges.get(i, 0) + sup + base._routed_l2((0,)) * norm
     for i in EARLY_ADD:
         charges[i] = base.E
     return {i: _fixed(e)[1] for i, e in charges.items()}
@@ -1027,8 +1031,7 @@ def _early_input_increments(clear, public, envelope, noise, charges, r75, drift7
         da = _positive_mul(via69, _positive_mul(gain69, squared54) + charges[69])
         da += _positive_mul(via73, charges[73])
         db = _positive_mul(gain74, squared68) + charges[74]
-        # Only the original alignment remainder uses the signed shared
-        # coefficient. New paths include mixing with r75 and the fixture.
+        # The product radius includes mixing with r75 and the fixture.
         increment = _increment_product((_mag(x73), baseline73), (_mag(x74), baseline74),
                                        (r75, da), (0, db))
         result.append(_increment_gain(increment, drift75))
@@ -1052,7 +1055,10 @@ def _early_alignment_window(clear, public, modes, *, noise=None, routed82=None):
         input75 = tuple(_increment_gain((_positive_mul(s.x74, r75), _positive_mul(e74, r75)), g75) for s in slots)
     else:
         input75 = _early_input_increments(clear, public, envelope, noise, charges, r75, g75)
-        input75 = tuple((linear, residual + charges[75]) for linear, residual in input75)
+        # Once SSA75 has executed, both consumers see the same local error,
+        # irrespective of its sources. Use its full radius with the signed
+        # joint derivative; the stage baselines retain the fixture cross terms.
+        input75 = tuple((linear + residual + charges[75], 0) for linear, residual in input75)
 
     def inject(increment, *sites):
         linear, residual = increment
@@ -1064,7 +1070,9 @@ def _early_alignment_window(clear, public, modes, *, noise=None, routed82=None):
     for j, slot in enumerate(slots):
         routed = tuple(input75[(j + offset) % size] for offset in ROUTES)
         h = tuple(map(sum, zip(*routed, strict=True)))
-        h = h[0], h[1] + rotation82[j]
+        # Already routed to this SSA82 destination. Its linear response is
+        # factor-only, like shifted SSA75, with no extra multiplicities.
+        h = h[0] + rotation82[j], h[1]
         a84, a85, _, a87, a88, a89, _, a92, a93, b = slot.factor
         e84 = inject(h, 84)
         e86 = inject(_increment_gain(_increment_product(a84, a84, e84, e84), g86), 86)
@@ -1080,7 +1088,9 @@ def _early_alignment_window(clear, public, modes, *, noise=None, routed82=None):
         # The local numerator and factor use the same r75 at this root:
         # combine their signed coefficients before taking magnitude. Other
         # routes and the independent SSA89 remainder have only sup caps.
-        linear = (_positive_mul(slot.shared75, r75)
+        same = (_positive_mul(slot.shared75, r75) if noise is None
+                else _positive_mul(slot.shared, input75[j][0]))
+        linear = (same
                   + _positive_mul(slot.shifted75, h[0] - input75[j][0])
                   + _positive_mul(slot.direct89, r89))
         point.append(_positive_mul(k, linear + remainder))
