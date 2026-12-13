@@ -12,7 +12,6 @@ No periodicity, independence or distribution is assumed for e.
 import argparse
 from dataclasses import dataclass
 from fractions import Fraction as F
-from functools import cache
 from itertools import zip_longest
 from math import ceil, comb
 from struct import unpack_from
@@ -22,6 +21,7 @@ import numpy as np
 from examples.benchmarks import openfhe_q54_execution_error as base
 from examples.benchmarks import openfhe_q54_execution_error_parameters as parameters
 from examples.benchmarks import openfhe_q54_execution_error_prefix as directed
+from examples.benchmarks import openfhe_q54_execution_error_qkv as qkv
 from examples.benchmarks import openfhe_q54_execution_error_repack as repack
 from examples.benchmarks import openfhe_q54_execution_error_residual as residual
 
@@ -187,9 +187,10 @@ def _projection_weights(table, rows, weights, bias, gamma):
     return selected
 
 
-@cache
 def _fixtures():
-    base._check_source(base._PROVIDER.read_text())
+    # Audit the current provider and regenerate the working state each time.
+    # Read-only array flags and frozen records cannot protect a shared cache.
+    qkv._check_source(base._PROVIDER.read_text())
     staged, binding, skip = U._generated_composition_operands()
     candidate = U._checked_generated_candidate(staged, binding, skip)
     public = parameters.public_profile()

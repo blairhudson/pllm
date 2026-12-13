@@ -170,6 +170,40 @@ def test_pilot_units_and_fresh_only_gate():
         rms.compare(float(rms.FRESH))
 
 
+def test_warm_replay_isolated_from_fixture_mutations():
+    radius = F("2e-8")
+    baseline = rms.compare(radius)
+    assert baseline[0].remaining_v_headroom < 0
+    first, second, third = rms._fixtures()
+
+    first.weights.setflags(write=True)
+    first.weights.fill(0)  # Previously turned the failing first phase into a pass.
+    second.source.setflags(write=True)
+    second.source.fill(0)
+    for coefficient in third.series[0]:
+        coefficient._numerator = 0
+    object.__setattr__(third, "prefix", 99)
+
+    assert rms.compare(radius) == baseline
+
+
+def test_warm_replay_refuses_changed_provider_stride(tmp_path, monkeypatch):
+    source = rms.base._PROVIDER.read_text()
+    provider = tmp_path / "provider_probe.cpp"
+    provider.write_text(source)
+    monkeypatch.setattr(rms.base, "_PROVIDER", provider)
+    baseline = rms.compare()
+
+    changed = source.replace("unary_dense_stride = 4", "unary_dense_stride = 8")
+    assert changed != source
+    rms.base._check_source(changed)  # The shared base pins alone miss this drift.
+    provider.write_text(changed)
+    with pytest.raises(ValueError, match="audited Q54 QKV unary dense geometry differs"):
+        rms.compare()
+    provider.write_text(source)
+    assert rms.compare() == baseline
+
+
 def test_energy_sign_and_padding_refusals(public_fixture):
     graph = [unpack_from("<HHH", record) for record in public_fixture[-2]]
     graph[7] = (5, 7, 4092)
