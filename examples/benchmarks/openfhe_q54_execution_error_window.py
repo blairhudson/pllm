@@ -45,6 +45,7 @@ from examples.benchmarks import openfhe_q54_execution_error as base
 from examples.benchmarks import openfhe_q54_execution_error_parameters as parameters
 from examples.benchmarks import openfhe_q54_execution_error_reciprocal as reciprocal
 from examples.benchmarks import openfhe_q54_execution_error_residual as residual
+from examples.benchmarks import openfhe_q54_execution_error_routed as routed
 from examples.benchmarks import openfhe_q54_execution_error_wrap as wrap
 from examples.benchmarks import openfhe_q54_lift_bound as directed
 
@@ -1020,7 +1021,8 @@ def _early_input_increments(clear, public, envelope, noise, charges, r75, drift7
     scale_gain73 = (1 + public.product_drift(35)) * (1 + public.alignment_drift(34, 33, public.scalar(34, 33)))
     align_gain = 1 + public.alignment_drift(34, 33, public.scalar(34, 33))
     gain69, gain74 = (_fixed(1 + public.product_drift(n))[1] for n in (36, 34))
-    via69, via73 = map(lambda x: _fixed(x)[1], (8 * (c73 + base.E) * scale_gain73, align_gain))
+    via69 = _fixed(8 * (c73 + base.E) * scale_gain73)[1]
+    via73 = _fixed(align_gain)[1]
     e54, e68 = (_fixed(base._snapshot_radius(e, "expected exact nonnegative upstream radius"))[1]
                 for e in (noise.e54, noise.e68))
     baseline73, baseline74 = (_fixed(x)[1] for x in (envelope.aligned73, envelope.e74))
@@ -1029,6 +1031,8 @@ def _early_input_increments(clear, public, envelope, noise, charges, r75, drift7
         squared54 = _positive_mul(2 * directed.ceil_sqrt(_mag(x69) * Q) + e54, e54)
         squared68 = _positive_mul(2 * directed.ceil_sqrt(_mag(x74) * Q) + e68, e68)
         da = _positive_mul(via69, _positive_mul(gain69, squared54) + charges[69])
+        # SSA73's drop is after its encoded scalar product. Only the
+        # subsequent alignment gain applies to this new rounding error.
         da += _positive_mul(via73, charges[73])
         db = _positive_mul(gain74, squared68) + charges[74]
         # The product radius includes mixing with r75 and the fixture.
@@ -1319,6 +1323,19 @@ def _remaining_noise(replay, clear, budgets, public, q29_switch):
                                      slotwise=True, noise=noise)
         print(f"  C73={c73}, per-switch sup={rotation}: {list(map(base._ceil_units, rows))} "
               f"(ceil in 1e-12); {sum(row <= GATE for row in rows)}/6 within gate")
+    # Round the reported upper endpoint of the earlier unselected stream
+    # upward to a common integer cap for both centered P tails.
+    upper_cap = _up(2034002634697513673, Q)
+    point = routed._point_radii(upper_cap * Q, upper_cap * Q, routed._digit_cap(public), public.scale(32))
+    conservative = tuple(routed._fold_radii((point,) * len(switches), switches, routed.PERIOD)
+                         for _, switches in routed._heads(replay))
+    for cap, radii in ((routed.CENTERED_CAP, routed.head_radii(replay)), (upper_cap, conservative)):
+        noise = EarlyNoise(F(5, 10**6), F(1, 10**5), 500, None)
+        rows = _early_alignment_rows(replay, clear, budgets, public, q29_switch, (500, 500),
+                                     slotwise=True, noise=noise, routed82=radii)
+        print(f"  C73=500, routed common B/A cap={cap}, sensitivity only: "
+              f"{list(map(base._ceil_units, rows))} (ceil in 1e-12); {sum(row <= GATE for row in rows)}/6 within gate")
+    print("The earlier unselected stream had 34/84 misses at the 1600 cap.")
     print("Input radii, centered caps, rotation-noise caps, and shared execution assumptions "
           "require independent live evidence. A generic bound above gate leaves that profile uncertified.")
 

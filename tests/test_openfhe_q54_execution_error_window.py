@@ -1,6 +1,6 @@
 from dataclasses import replace
 from fractions import Fraction as F
-from math import prod
+from math import ceil, prod
 from itertools import product
 from math import prod
 
@@ -611,6 +611,23 @@ def test_routed_ssa82_charge_keeps_slot_identity_and_rejects_double_charge():
         run(uniform, single)
     with pytest.raises(ValueError, match="require the slotwise suffix"):
         window._early_alignment_rows(None, (), (), public, 0, modes, noise=routed, routed82=(single,))
+
+
+def test_c73_is_charged_once_after_scalar_product_and_before_alignment():
+    public = window.parameters.public_profile()
+    clear = window._clear_heads()[0]
+    envelope, _, slots = window._early_slots(clear, public)
+    noise = window.EarlyNoise(F(0), F(0), 500, F(0))
+    charges = window._early_noise_charges(public, noise)
+    q50 = window.Q
+    alignment = 1 + public.alignment_drift(34, 33, public.scalar(34, 33))
+    after_alignment = ceil(F(ceil(alignment * q50) * charges[73], q50))
+    baseline74 = ceil(envelope.e74 * q50)
+    expected = tuple((0, ceil(F(slot.x74 * after_alignment, q50))
+                         + ceil(F(baseline74 * after_alignment, q50))) for slot in slots)
+    isolated = {69: 0, 73: charges[73], 74: 0}
+    assert window._early_input_increments(clear, public, envelope, noise, isolated, 0, 0) == expected
+    assert any(residual > 0 for _, residual in expected)
 
 
 def test_remaining_noise_slotwise_sweep_crosses_row_gate(pinned_budgets):
