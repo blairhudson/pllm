@@ -259,15 +259,27 @@ def terminal_metrics(actual, expected):
     }
 
 
-def verify(output, expected):
-    metrics = terminal_metrics(np.frombuffer(output, dtype="<f8").reshape(expected.shape), expected)
+def verify(output, expected, *, fixture_payload=None):
+    actual = np.frombuffer(output, dtype="<f8").reshape(expected.shape)
+    metrics = terminal_metrics(actual, expected)
     relative = metrics["rms_relative_l2_per_row"]
     padding = metrics["rms_padding_abs_error_per_phase"]
     mlp = metrics["mlp_max_abs_error_per_phase"]
-    if np.any(np.asarray(relative) > RELATIVE_TARGET) or max(padding) > RELATIVE_TARGET:
-        raise ValueError(f"encrypted RMS exceeds output bounds: relative={relative}, padding={padding}")
-    if max(mlp) > CONTEXT_CKKS_ATOL:
-        raise ValueError(f"encrypted MLP exceeds output bound: {mlp}")
+    rms_failed = np.any(np.asarray(relative) > RELATIVE_TARGET) or max(padding) > RELATIVE_TARGET
+    if rms_failed or max(mlp) > CONTEXT_CKKS_ATOL:
+        stage = "RMS" if rms_failed else "MLP"
+        detail = f"relative={relative}, padding_max={padding}, mlp_max={mlp}"
+        if fixture_payload is not None:
+            from examples.benchmarks.openfhe_post_mlp_clear_replay import replay, row_components
+
+            clear = replay(*fixture_payload)
+            rms_actual = actual[:, 0].reshape(clear.shape)
+            parallel, orthogonal = row_components(rms_actual, clear)
+            difference = rms_actual - expected[:, 0].reshape(clear.shape)
+            padding_rms = np.sqrt(np.mean(difference[:, :, ROWS:]**2, axis=(1, 2)))
+            detail += (f", generated_clear_signed_parallel={parallel.tolist()}, "
+                       f"generated_clear_orthogonal_l2={orthogonal.tolist()}, padding_rms={padding_rms.tolist()}")
+        raise ValueError(f"encrypted {stage} exceeds output bounds: {detail}")
     return metrics
 
 
@@ -290,7 +302,7 @@ def live(probe):
             "fixture_sha256": hashlib.sha256(data).hexdigest(),
             "rms_target": RELATIVE_TARGET, "mlp_target": CONTEXT_CKKS_ATOL,
             "elapsed_seconds": perf_counter() - start,
-            **verify(output, expected),
+            **verify(output, expected, fixture_payload=(data, plan)),
         }
 
     return supervise_ckks_control(measure, quote, stage_report=_encode_report)

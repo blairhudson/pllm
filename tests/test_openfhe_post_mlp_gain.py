@@ -740,7 +740,7 @@ def test_composed_native_refuses_wrong_plan_before_admission(composed_native_pro
             file.seek(0)
             command = [composed_native_probe, "refresh-evaluator-v1", str(file.fileno())]
             if fault == "legacy-geometry":
-                command += ["--packed-inputs", "--post-mlp-42", "--evaluator-threads=1"]
+                command += ["--packed-inputs", "--post-mlp-42-bound-v2", "--evaluator-threads=1"]
                 message = b"post-MLP packed operation count differs"
             else:
                 command += [str(scratch), "--packed-inputs", "--post-mlp-gain-42=pre", "--evaluator-threads=1"]

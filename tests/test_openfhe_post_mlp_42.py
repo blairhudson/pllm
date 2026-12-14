@@ -1,5 +1,7 @@
 from fractions import Fraction
+from ast import literal_eval
 import os
+import re
 from subprocess import run
 import sys
 from types import SimpleNamespace
@@ -83,11 +85,26 @@ def test_post_mlp_refuses_false_admission_at_row_preflight():
 
 
 @pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_POST_MLP_PROBE"), reason="requires the frozen post-MLP probe")
+def test_post_mlp_native_consumes_both_phases_under_three_key_bound():
+    proc = run(
+        [sys.executable, "-m", "examples.benchmarks.openfhe_post_mlp_42",
+         "--openfhe-probe", os.environ["PLLM_OPENFHE_POST_MLP_PROBE"]],
+        capture_output=True, timeout=300, check=False,
+    )
+    assert proc.returncode == 0 and proc.stdout, proc.stderr
+    assert re.findall(rb"phase=(\d+) cumulative_key_calls=(\d+)", proc.stderr) == [(b"0", b"100"), (b"1", b"200")]
+    transitions = re.findall(rb"installed_keys=(\d+) imports_bytes=(\d+) reload_bytes=(\d+)", proc.stderr)
+    assert len(transitions) == 11 and max(int(count) for count, _, _ in transitions) == 3
+    assert all(int(loaded) > 0 for _, loaded, _ in transitions)
+    assert sum(int(reloaded) > 0 for _, _, reloaded in transitions) == 5
+
+
+@pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_POST_MLP_PROBE"), reason="requires the frozen post-MLP probe")
 def test_post_mlp_native_client_refuses_false_admission_before_role_io():
     rows = control._pack(_upper_endpoint_fixture()).astype("<f8").tobytes()
     proc = run(
         [os.environ["PLLM_OPENFHE_POST_MLP_PROBE"], "refresh-client-v1",
-         "2147483646", "2147483647", "--packed-inputs", "--post-mlp-42"],
+         "2147483646", "2147483647", "--packed-inputs", "--post-mlp-42-bound-v2"],
         input=rows * 2, capture_output=True, timeout=10, check=False,
     )
     assert proc.returncode != 0 and not proc.stdout
@@ -121,6 +138,40 @@ def test_post_mlp_checks_each_terminal_bound(phase, output, slot, error, message
     actual[phase, output, slot] += error
     with pytest.raises(ValueError, match=message):
         control.verify(actual.tobytes(), expected)
+
+
+def test_generated_clear_replay_and_bounded_failure_components(capsys):
+    from examples.benchmarks.openfhe_post_mlp_clear_replay import comparison, replay
+
+    report = comparison()
+    assert np.max(report["active_relative_l2"]) < 1.88e-8
+    assert np.max(report["active_orthogonal_l2"]) < 1e-15
+    assert report["padding_max_abs"] == [0, 0]
+    data, plan, expected, _ = control.fixture()
+    clear = replay(data, plan)
+    actual = expected.copy()
+    rms = actual[:, 0].reshape(clear.shape)
+    rms[:] = clear
+    rms[0, :, 0] *= 1.00001
+    # Two-coordinate perpendicular perturbation.
+    x, y = clear[1, :2, 1]
+    rms[1, :2, 1] += 0.01 * np.array([y, -x])
+    rms[1, 0, control.ROWS] = 0.25
+    actual[:, 1, 0] += [0.125, 0.25]
+    with pytest.raises(ValueError, match="encrypted RMS") as rejected:
+        control.verify(actual.astype("<f8").tobytes(), expected, fixture_payload=(data, plan))
+    fields = dict(item.split("=", 1) for item in re.split(r", (?=[a-z_0-9]+=)", str(rejected.value).split(": ")[1]))
+    metrics = {key: np.array(literal_eval(value)) for key, value in fields.items()}
+    parallel = metrics["generated_clear_signed_parallel"]
+    orthogonal = metrics["generated_clear_orthogonal_l2"]
+    assert parallel.shape == orthogonal.shape == (2, 4)
+    assert parallel[0, 0] == pytest.approx(1e-5)
+    assert abs(parallel[1, 1]) < 1e-15 and orthogonal[0, 0] < 1e-15
+    assert orthogonal[1, 1] > 1e-4
+    np.testing.assert_allclose(metrics["padding_rms"], [0, 0.25 / np.sqrt(128 * 28)])
+    np.testing.assert_allclose(metrics["padding_max"], [0, 0.25])
+    np.testing.assert_allclose(metrics["mlp_max"], [0.125, 0.25])
+    assert not capsys.readouterr().out
 
 
 @pytest.mark.parametrize("fault", [None, "role", "oracle", "retire"])

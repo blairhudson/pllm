@@ -31,13 +31,13 @@ NORM_KEYS = frozenset({0, *energy.KEYS})  # 0 identifies relinearization.
 QKV_KEYS = frozenset({4, 32})
 _SOURCE = (
     ("    void enter(KeyStage stage)", "    void finish()",
-     "c751ba7f00c52d4cba8a0409eccb80d4c93fe4a504cc9375986cd117b074f09d"),
+     "fb415403ded080dcd338a5ead6016f45e02a06e32c18d52e3d570dddb9dc4b17"),
     ("    void replace(const std::set<uint32_t>& desired)", "    static std::vector<int32_t> rotations",
-     "9c187edb1c623917081b3f640f70728723e4f47908c3c3f449bf1d64fa4013c6"),
+     "c2190f76962ac7666502ff24e8e788c7b6a44a6497a499db8e5f2c04e749772f"),
     ("    static std::vector<int32_t> rotations(KeyStage stage)", "    CryptoContext<DCRTPoly> context_;",
      "79bb5921e0b557dff19e51eb14848838e6eb446b53ebaf62864476e3880891ee"),
-    ("Ciphertext<DCRTPoly> evaluate_packed_plan(", "bool admitted_rotation(",
-     "4b5b0de83043c1d64bfd2db01beecfa557ca38b7ce273e42ae90b5bb6b06114c"),
+    ("unsigned physical_rotation_count(", "bool admitted_rotation(",
+     "90e3d14de54c20e9c51cc22bf7f4d7078d9c8fd19a98f1ba53f05c8c8c145f25"),
     ("        keys.enter(KeyStage::Norm);\n        std::vector",
      "        for (const auto& tile : qkv) {",
      "ccbccbc25a43c2fd175dcd4834c56beb8ee6e32f6202c35ca22b8ffaf61f696b"),

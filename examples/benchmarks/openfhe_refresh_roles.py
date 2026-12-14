@@ -592,7 +592,7 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
                     post_mlp_42 or composed_gain_42 not in COMPOSED_GAIN_ARMS
                     or type(rms_scratch_fd) is not int or rms_scratch_fd < 3))):
             raise ValueError("post-MLP 42 requires its own Darwin resource-supervised packed plan")
-        mode.append("--post-mlp-42" if post_mlp_42 else f"--post-mlp-gain-42={composed_gain_42}")
+        mode.append("--post-mlp-42-bound-v2" if post_mlp_42 else f"--post-mlp-gain-42={composed_gain_42}")
     elif continuation_quote is not None:
         if (sys.platform != "darwin" or attention_block != (2, 1) or not composed_attention
                 or packed_plan is None or reduced):

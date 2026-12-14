@@ -1,5 +1,6 @@
 #include "eval_key_ingress.h"
 #include "pipe_admission.h"
+#include "key_call_cursor.h"
 #include "scheme/ckksrns/ckksrns-fhe.h"
 #include "utils/prng/blake2.h"
 
@@ -564,8 +565,10 @@ class ContinuationKeys {
 public:
     ContinuationKeys(std::istream& request, const CryptoContext<DCRTPoly>& context,
                      const std::vector<uint32_t>& indices, unsigned post_mlp_phases = 0,
-                     const std::string& expected_epoch = {})
-        : post_mlp_phases_(post_mlp_phases), context_(context), spool_(request, context, indices, expected_epoch) {
+                     const std::string& expected_epoch = {},
+                     std::optional<pllm::openfhe::KeyCallCursor> calls = {})
+        : post_mlp_phases_(post_mlp_phases), calls_(std::move(calls)), context_(context),
+          spool_(request, context, indices, checked_epoch(calls_.has_value(), expected_epoch)) {
         require_no_evaluation_keys();
         std::cerr << "CKKS continuation: eval_key_spool_written_bytes=" << spool_.written_bytes()
                   << " spool_seconds="
@@ -589,9 +592,24 @@ public:
                 "wrong Q54 parity rotation key");
     }
 
+
+    void consume(uint16_t phase, uint16_t op, uint16_t record, uint16_t substep, uint32_t rotation) {
+        require(calls_.has_value(), "physical call requires bound profile");
+        try {
+            calls_->consume({phase, op, record, substep, rotation ? context_->FindAutomorphismIndex(rotation) : 0u},
+                           [this](const auto& desired) { replace(desired); });
+        } catch (...) {
+            abort_bound_keys();
+            throw;
+        }
+    }
+
+    std::size_t consumed() const { return calls_->consumed(); }
+
     void enter(KeyStage stage) {
         attention_phase_.reset();
         constexpr auto stages = static_cast<unsigned>(KeyStage::Count);
+        require(!calls_, "bound profile requires physical key calls");
         require(post_mlp_phases_ ? next_ < post_mlp_phases_ && stage == KeyStage::Mlp
                           : next_ < stages * two_decode_phases && next_ % stages == static_cast<unsigned>(stage),
                 "continuation evaluation key stage out of order");
@@ -614,8 +632,13 @@ public:
 
     void finish() {
         attention_phase_.reset();
-        require(next_ == (post_mlp_phases_ ? post_mlp_phases_ : static_cast<unsigned>(KeyStage::Count) * two_decode_phases),
-                "unfinished continuation key stages");
+        require(!replacement_failed_, "failed key replacement cannot publish");
+        if (calls_) {
+            calls_->finish();
+        } else {
+            require(next_ == (post_mlp_phases_ ? post_mlp_phases_ : static_cast<unsigned>(KeyStage::Count) * two_decode_phases),
+                    "unfinished continuation key stages");
+        }
         retire_except({});
         require_no_evaluation_keys();
         spool_.close();
@@ -624,7 +647,15 @@ public:
     }
 
 private:
+    static const std::string& checked_epoch(bool bound, const std::string& epoch) {
+        require(!bound || (epoch.size() == 32 && epoch.find_first_not_of("0123456789abcdef") == std::string::npos),
+                "missing or invalid request key epoch");
+        return epoch;
+    }
+
     const unsigned post_mlp_phases_;
+    std::optional<pllm::openfhe::KeyCallCursor> calls_;
+    bool replacement_failed_ = false;
     friend void check_stage_key_faults(const CryptoContext<DCRTPoly>&, const PrivateKey<DCRTPoly>&);
     friend class GeneratedQ54Evaluator;
 
@@ -663,7 +694,31 @@ private:
                 "wrong continuation Attention key identity");
     }
 
+    void abort_bound_keys() {
+        if (replacement_failed_) {
+            return;
+        }
+        replacement_failed_ = true;
+        Context::ClearEvalMultKeys(tag());
+        Context::ClearEvalAutomorphismKeys(tag());
+        rotations_->clear();
+        installed_.clear();
+        spool_.close();
+    }
+
     void replace(const std::set<uint32_t>& desired) {
+        require(!replacement_failed_, "failed key replacement cannot resume");
+        try {
+            replace_registry(desired);
+        } catch (...) {
+            if (calls_) {
+                abort_bound_keys();
+            }
+            throw;
+        }
+    }
+
+    void replace_registry(const std::set<uint32_t>& desired) {
         report_key_transition_memory("evaluator before stage key retirement");
         const auto started = std::chrono::steady_clock::now();
         retire_except(desired);
@@ -771,7 +826,45 @@ private:
     unsigned next_ = 0;
 };
 
+void check_call_cursor_faults() {
+    using pllm::openfhe::KeyCall;
+    using pllm::openfhe::KeyCallCursor;
+    const std::array<KeyCall, 4> calls{{{0, 1, 0, 0, 3}, {0, 1, 1, 0, 3},
+                                        {0, 2, 0, 0, 2}, {1, 1, 0, 0, 3}}};
+    const auto noop = [](const std::set<uint32_t>&) {};
+    const auto refused = [](auto action, const char* reason) {
+        try {
+            action();
+        } catch (const std::runtime_error& error) {
+            require(error.what() == std::string(reason), "wrong key cursor refusal");
+            return;
+        }
+        throw std::logic_error("key cursor failed open");
+    };
+    KeyCallCursor admitted;
+    for (auto call : calls) {
+        admitted.append(call);
+    }
+    auto reordered = admitted;
+    refused([&] { reordered.consume(calls[1], noop); }, "unexpected physical key call");
+    refused([&] { reordered.finish(); }, "unfinished physical key calls");
+    auto missing = admitted;
+    missing.consume(calls[0], noop);
+    refused([&] { missing.finish(); }, "unfinished physical key calls");
+    auto failed = admitted;
+    refused([&] { failed.consume(calls[0], [](const auto&) { throw std::runtime_error("replacement failed"); }); },
+            "replacement failed");
+    refused([&] { failed.consume(calls[0], noop); }, "unexpected physical key call");
+    for (auto call : calls) {
+        admitted.consume(call, noop);
+    }
+    auto extra = admitted;
+    refused([&] { extra.consume(calls.back(), noop); }, "unexpected physical key call");
+    admitted.finish();
+}
+
 void check_stage_key_faults(const CryptoContext<DCRTPoly>& context, const PrivateKey<DCRTPoly>& secret) {
+    check_call_cursor_faults();
     using pllm::openfhe::KeySpool;
     const auto id = context->FindAutomorphismIndex(1);
     const auto wrong = context->FindAutomorphismIndex(2);
@@ -807,6 +900,65 @@ void check_stage_key_faults(const CryptoContext<DCRTPoly>& context, const Privat
     changed = good;
     changed[rotation.size() + 8] = tag.front() == '0' ? '1' : '0';
     refuse(changed, "evaluation key epoch changed");
+
+    {
+        std::istringstream input(good, std::ios::binary);
+        auto current = tag;
+        current.front() = current.front() == '1' ? '0' : '1';
+        try {
+            ContinuationKeys owner(input, context, {id}, 0, current, pllm::openfhe::KeyCallCursor{});
+            throw std::logic_error("whole prior stream accepted");
+        } catch (const std::runtime_error& error) {
+            require(error.what() == std::string("evaluation key epoch changed"), "wrong prior stream refusal");
+        }
+        require_no_evaluation_keys();
+    }
+
+    {
+        std::istringstream input(good, std::ios::binary);
+        pllm::openfhe::KeyCallCursor calls;
+        calls.append({0, 0, 0, 0, 0});
+        calls.append({1, 0, 0, 0, 0});
+        ContinuationKeys owner(input, context, {id}, 0, tag, std::move(calls));
+        owner.consume(0, 0, 0, 0, 0);
+        auto retired = std::weak_ptr<EvalKey<DCRTPoly>::element_type>(Context::GetEvalMultKeyVector(tag).at(0));
+        try {
+            owner.consume(0, 0, 0, 0, 0);  // Expected phase one.
+            throw std::logic_error("reordered bound call accepted");
+        } catch (const std::runtime_error& error) {
+            require(error.what() == std::string("unexpected physical key call") && retired.expired(),
+                    "reordered call did not retire installed key");
+        }
+        require_no_evaluation_keys();
+    }
+
+    for (bool retain_old_owner : {false, true}) {
+        std::istringstream input(good, std::ios::binary);
+        ContinuationKeys owner(input, context, {id}, 0, tag, pllm::openfhe::KeyCallCursor{});
+        owner.replace({id});
+        auto held = Context::GetEvalAutomorphismKeyMap(tag).at(id);
+        if (!retain_old_owner) {
+            held.reset();
+        }
+        const auto reads = owner.spool_.read_bytes();
+        try {
+            owner.replace({0, wrong});
+            throw std::logic_error("invalid bound replacement accepted");
+        } catch (const std::out_of_range&) {
+            require(!retain_old_owner && owner.spool_.read_bytes() > reads, "partial replacement not reached");
+        } catch (const std::runtime_error& error) {
+            require(retain_old_owner && owner.spool_.read_bytes() == reads &&
+                    error.what() == std::string("continuation evaluation key owner survived retirement"),
+                    "old owner did not stop load");
+        }
+        require_no_evaluation_keys();
+        try {
+            owner.finish();
+            throw std::logic_error("failed bound replacement published");
+        } catch (const std::runtime_error& error) {
+            require(error.what() == std::string("failed key replacement cannot publish"), "wrong publication refusal");
+        }
+    }
 
     std::weak_ptr<EvalKey<DCRTPoly>::element_type> old_rotation, pending_relin;
     {
@@ -958,7 +1110,11 @@ constexpr uint32_t max_live_packed_values = 24;
 constexpr uint32_t unary_dense_live_towers = 184;
 constexpr uint32_t composed_normalization_live_towers = 540;
 
-enum class UnaryMode : uint8_t { None, Refresh, Dense, ComposedAttention, Continuation, PostMlp42, IdentityFloor42 = 7 };
+enum class UnaryMode : uint8_t { None, Refresh, Dense, ComposedAttention, Continuation, PostMlp42 = 6, IdentityFloor42 = 7 };
+
+bool supported_unary(UnaryMode mode) {
+    return mode <= UnaryMode::Continuation || mode == UnaryMode::PostMlp42;
+}
 constexpr uint32_t post_mlp_input_towers = 20;
 constexpr uint32_t post_mlp_norm_towers = 10;
 constexpr uint32_t post_mlp_live_tower_cap = 195;
@@ -1301,13 +1457,32 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
     return plan;
 }
 
+unsigned physical_rotation_count(unsigned rotation, bool continuation) {
+    return continuation && rotation == 16 ? 4 : (continuation && rotation == 1024 ? 2 : 1);
+}
+
+enum Operator : uint16_t { Norm, Gate, Up, Silu, Product, Down };
+
+struct OperatorKeys {
+    ContinuationKeys* owner = nullptr;
+    uint16_t phase = 0;
+    Operator op = Norm;
+
+    void before(uint16_t record, uint16_t substep, uint32_t rotation) const {
+        if (owner) {
+            owner->consume(phase, op, record, substep, rotation);
+        }
+    }
+};
+
 class Q54DelayedAttentionFixture;
 
 Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context, const PackedPlan& plan,
                                           std::vector<Ciphertext<DCRTPoly>> values, bool continuation = false,
                                           const RmsStage* generated_stage = nullptr,
                                           const Q54ParityRun* parity = nullptr,
-                                          const Q54DelayedAttentionFixture* delayed_q54 = nullptr) {
+                                          const Q54DelayedAttentionFixture* delayed_q54 = nullptr,
+                                          OperatorKeys keys = {}) {
     const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto basis_size = crypto->GetElementParams()->GetParams().size();
     require(!delayed_q54 || (continuation && !generated_stage && !parity && basis_size == 54 &&
@@ -1343,15 +1518,18 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
         Ciphertext<DCRTPoly> result;
         switch (step.op) {
             case PackedOp::Add: result = context->EvalAdd(left, values[step.rhs]); break;
-            case PackedOp::Multiply: result = context->EvalMult(left, values[step.rhs]); break;
+            case PackedOp::Multiply:
+                keys.before(step_index, 0, 0);
+                result = context->EvalMult(left, values[step.rhs]);
+                break;
             case PackedOp::AddScalar: result = context->EvalAdd(left, step.coefficients.front()); break;
             case PackedOp::MultiplySlots:
                 result = context->EvalMult(left, context->MakeCKKSPackedPlaintext(step.coefficients, 1, left->GetLevel()));
                 break;
             case PackedOp::Negate: result = context->EvalNegate(left); break;
             case PackedOp::Rotate: {
-                const auto count = continuation && step.rhs == 16 ? 4
-                    : (continuation && step.rhs == 1024 ? 2 : 1);
+                const auto count = physical_rotation_count(step.rhs, continuation);
+                keys.before(step_index, 0, step.rhs / count);
                 result = parity_site
                     ? parity->claim.rotate(context, parity->lineage, parity->phase, parity->group, parity->head,
                                            step_index, values.size(), count, left)
@@ -1359,7 +1537,8 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                 if (raw) {
                     check_raw(result);
                 }
-                for (int i = 1; i < count; ++i) {
+                for (unsigned i = 1; i < count; ++i) {
+                    keys.before(step_index, i, step.rhs / count);
                     result = context->EvalRotate(result, step.rhs / count);
                     if (raw) {
                         check_raw(result);
@@ -1496,13 +1675,15 @@ DenseProjectionPlan read_unary_dense(std::istream& wire, uint32_t rows) {
 void accumulate_dense_projection(const CryptoContext<DCRTPoly>& context, ConstCiphertext<DCRTPoly> input,
                                   const double* diagonals, uint32_t rows, uint32_t width, uint32_t stride,
                                   bool row_dependent,
-                                  std::vector<Ciphertext<DCRTPoly>>& tiles) {
+                                  std::vector<Ciphertext<DCRTPoly>>& tiles, OperatorKeys keys = {}) {
     constexpr auto baby_count = PackedBlock::baby_count;
     const auto tile_width = refresh_slots / stride;
     const auto coefficient_rows = row_dependent ? rows : 1;
     std::array<Ciphertext<DCRTPoly>, baby_count - 1> rotated;
+    keys.before(1, 0, stride);
     rotated[0] = context->EvalRotate(input, stride);
     for (uint32_t baby = 1; baby < rotated.size(); ++baby) {
+        keys.before(baby + 1, 0, stride);
         rotated[baby] = context->EvalRotate(rotated[baby - 1], stride);
     }
     std::vector<double> slots(refresh_slots);
@@ -1511,6 +1692,7 @@ void accumulate_dense_projection(const CryptoContext<DCRTPoly>& context, ConstCi
         Ciphertext<DCRTPoly> sum;
         for (uint32_t giant = width / baby_count; giant-- > 0;) {
             if (sum) {
+                keys.before(giant, 1, stride * baby_count);
                 sum = context->EvalRotate(sum, stride * baby_count);
             }
             for (uint32_t baby = 0; baby < baby_count; ++baby) {
@@ -1617,7 +1799,7 @@ uint32_t packed_output_towers(bool reduced, const PackedBlock& block, UnaryMode 
 
 char packed_admission(std::size_t phases, bool resident_kv, const PackedBlock& block, UnaryMode unary) {
     if (unary == UnaryMode::PostMlp42) {
-        return 102;
+        return 127;  // v2: evaluator challenge follows plan admission
     }
     if (unary == UnaryMode::Continuation) {
         return 101;
@@ -1994,10 +2176,12 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     }
     const auto level = context->GetCryptoParameters()->GetElementParams()->GetParams().size() - entry_towers;
     const auto indices = operator_indices(context, slots, reduced, projection_rotation, unary);
+    std::array<char, 32> challenge{};
     if (packed_inputs && !gain) {
         std::array<char, 0> payload;
-        require(pllm::openfhe::read_pipe_admission(
-                    receive, packed_admission(phases, resident_kv, block, unary), payload),
+        const auto marker = packed_admission(phases, resident_kv, block, unary);
+        require(post_mlp ? pllm::openfhe::read_pipe_admission(receive, marker, challenge)
+                         : pllm::openfhe::read_pipe_admission(receive, marker, payload),
                 "evaluator did not admit the packed plan");
     }
     auto keys = context->KeyGen();
@@ -2013,6 +2197,11 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     pllm::openfhe::RecordDigest session{};
     if (gain) {
         session = gain->epoch().bind_client(request, receive, admission, keys.secretKey->GetKeyTag());
+    } else if (post_mlp) {
+        const auto& tag = keys.secretKey->GetKeyTag();
+        require(tag.size() == 32, "invalid client epoch length");
+        require(static_cast<bool>(request.write(challenge.data(), challenge.size()).write(tag.data(), tag.size())),
+                "could not write local request binding");
     }
     write_refresh_keys(request, keys.secretKey, indices, leveled);
     if (leveled) {
@@ -2279,23 +2468,76 @@ Ciphertext<DCRTPoly> canonical_continuation(const CryptoContext<DCRTPoly>& conte
 
 using MlpDiagonals = std::array<std::vector<double>, 3>;
 
+pllm::openfhe::KeyCallCursor post_mlp_key_calls(const CryptoContext<DCRTPoly>& context,
+        const std::vector<PackedPlan>& norms, const PackedPlan& silu, const MlpDiagonals& weights) {
+    constexpr uint16_t stride = PackedBlock::feature_stride, babies = PackedBlock::baby_count;
+    constexpr uint16_t width = refresh_slots / stride;
+    pllm::openfhe::KeyCallCursor cursor;
+    require(norms.size() == residual_phases, "unexpected key schedule phases");
+    for (uint16_t phase = 0; phase < norms.size(); ++phase) {
+        const auto append = [&](Operator op, uint16_t record, uint16_t substep, uint32_t rotation) {
+            cursor.append({phase, op, record, substep, rotation ? context->FindAutomorphismIndex(rotation) : 0u});
+        };
+        const auto packed = [&](Operator op, const PackedPlan& plan) {
+            for (uint16_t record = 0; record < plan.steps.size(); ++record) {
+                const auto& step = plan.steps[record];
+                if (step.op == PackedOp::Multiply) {
+                    append(op, record, 0, 0);
+                } else if (step.op == PackedOp::Rotate) {
+                    const unsigned repeats = physical_rotation_count(step.rhs, true);
+                    for (uint16_t substep = 0; substep < repeats; ++substep) {
+                        append(op, record, substep, step.rhs / repeats);
+                    }
+                }
+            }
+        };
+        const auto dense = [&](Operator op, const std::vector<double>& diagonals) {
+            require(diagonals.size() == width * width, "unexpected key schedule projection");
+            for (uint16_t baby = 1; baby < babies; ++baby) {
+                append(op, baby, 0, stride);
+            }
+            bool has_sum = false;
+            for (uint16_t giant = width / babies; giant-- > 0;) {
+                if (has_sum) {
+                    append(op, giant, 1, babies * stride);
+                }
+                auto first = diagonals.begin() + giant * babies * width;
+                has_sum = has_sum || std::any_of(first, first + babies * width, [](double x) { return x != 0; });
+            }
+        };
+        packed(Norm, norms[phase]);
+        dense(Gate, weights[0]);
+        dense(Up, weights[1]);
+        packed(Silu, silu);
+        append(Product, 0, 0, 0);
+        dense(Down, weights[2]);
+    }
+    return cursor;
+}
+
 Ciphertext<DCRTPoly> evaluate_mlp_delta(const CryptoContext<DCRTPoly>& context, Ciphertext<DCRTPoly> normalized,
-                                       const PackedPlan& silu, const MlpDiagonals& weights, uint32_t rows) {
+                                       const PackedPlan& silu, const MlpDiagonals& weights, uint32_t rows,
+                                       ContinuationKeys* keys = nullptr, uint16_t phase = 0) {
     constexpr auto stride = PackedBlock::feature_stride;
     constexpr auto width = refresh_slots / stride;
     std::vector<Ciphertext<DCRTPoly>> tiles(1);
-    accumulate_dense_projection(context, normalized, weights[0].data(), rows, width, stride, false, tiles);
+    accumulate_dense_projection(context, normalized, weights[0].data(), rows, width, stride, false, tiles,
+                                {keys, phase, Gate});
     auto gate = canonical_continuation(context, std::move(tiles[0]), 9);
-    accumulate_dense_projection(context, normalized, weights[1].data(), rows, width, stride, false, tiles);
+    accumulate_dense_projection(context, normalized, weights[1].data(), rows, width, stride, false, tiles,
+                                {keys, phase, Up});
     auto up = canonical_continuation(context, std::move(tiles[0]), 9);
     normalized.reset();
-    auto activation = evaluate_packed_plan(context, silu, {std::move(gate)}, true);
+    auto activation = evaluate_packed_plan(context, silu, {std::move(gate)}, true,
+                                           nullptr, nullptr, nullptr, {keys, phase, Silu});
+    OperatorKeys{keys, phase, Product}.before(0, 0, 0);
     auto gated = context->EvalMult(activation, up);
     activation.reset();
     up.reset();
     context->GetScheme()->ModReduceInternalInPlace(gated, 1);
     gated = canonical_continuation(context, std::move(gated), 3);
-    accumulate_dense_projection(context, gated, weights[2].data(), rows, width, stride, false, tiles);
+    accumulate_dense_projection(context, gated, weights[2].data(), rows, width, stride, false, tiles,
+                                {keys, phase, Down});
     return canonical_continuation(context, std::move(tiles[0]), entry_towers);
 }
 
@@ -4171,6 +4413,8 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     std::vector<PackedPlan> post_normalization;
     PackedPlan silu;
     MlpDiagonals mlp;
+    std::optional<pllm::openfhe::KeyCallCursor> key_calls;
+    std::array<char, 32> challenge{};
     std::string epoch;
     std::unique_ptr<pllm::openfhe::ReplySpool> reply_spool;
     if (gain) {
@@ -4229,7 +4473,16 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
         if (leveled) {
             report_continuation_peak("evaluator plan staged");
         }
-        require(static_cast<bool>(std::cout.put(packed_admission(phases, resident_kv, block, unary)).flush()),
+        if (post_mlp) {
+            key_calls = post_mlp_key_calls(context, post_normalization, silu, mlp);
+            std::ifstream random("/dev/urandom", std::ios::binary);
+            require(static_cast<bool>(random.read(challenge.data(), challenge.size())), "request challenge unavailable");
+        }
+        std::cout.put(packed_admission(phases, resident_kv, block, unary));
+        if (post_mlp) {
+            std::cout.write(challenge.data(), challenge.size());
+        }
+        require(static_cast<bool>(std::cout.flush()),
                 "could not admit the packed plan");
     }
     if (unary != UnaryMode::Dense && !composed && !post_mlp) {
@@ -4246,7 +4499,17 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     std::istream& request = gain ? generated_request : legacy_request;
     std::unique_ptr<ContinuationKeys> stage_keys;
     if (leveled) {
-        stage_keys = std::make_unique<ContinuationKeys>(request, context, indices, post_mlp ? phases : 0, epoch);
+        if (key_calls) {
+            // The launcher's inherited, single-writer pipe authenticates the client.
+            // The challenge distinguishes this live admission from an old transcript.
+            decltype(challenge) received{};
+            epoch.resize(32);
+            require(static_cast<bool>(request.read(received.data(), received.size())) && received == challenge &&
+                    static_cast<bool>(request.read(epoch.data(), epoch.size())),
+                    "invalid local request binding");
+        }
+        stage_keys = std::make_unique<ContinuationKeys>(request, context, indices, gain ? phases : 0, epoch,
+                                                       std::move(key_calls));
     } else {
         auto keys = read_refresh_keys(request, context, indices, refresh_pipe_tag);
         Context::InsertEvalAutomorphismKey(std::move(keys.rotations), refresh_pipe_tag);
@@ -4271,7 +4534,7 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     for (std::size_t phase = 0; phase < phases; ++phase) {
         if (post_mlp) {
             const auto started = Clock::now();
-            stage_keys->enter(KeyStage::Mlp);
+            const auto call_phase = static_cast<uint16_t>(phase);
             const auto offset = phase * outputs_per_phase;
             const auto basis = ciphertext_basis(context, post_mlp_input_towers);
             const auto read_residual = [&](Ciphertext<DCRTPoly>& value) {
@@ -4286,14 +4549,24 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
             std::vector<Ciphertext<DCRTPoly>> norm_inputs;
             norm_inputs.push_back(std::move(residual));
             require(norm_inputs.front().use_count() == 1, "post-MLP RMS input has a second evaluator owner");
-            auto norm = evaluate_packed_plan(context, post_normalization[phase], std::move(norm_inputs), true);
-            auto delta = evaluate_mlp_delta(context, norm, silu, mlp, gain ? gain->rows(phase) : PackedBlock::max_rows);
+            auto* physical_keys = gain ? nullptr : stage_keys.get();
+            if (gain) {
+                stage_keys->enter(KeyStage::Mlp);
+            }
+            auto norm = evaluate_packed_plan(context, post_normalization[phase], std::move(norm_inputs), true,
+                                             nullptr, nullptr, nullptr, {physical_keys, call_phase, Norm});
+            auto delta = evaluate_mlp_delta(context, norm, silu, mlp, gain ? gain->rows(phase) : PackedBlock::max_rows,
+                                            physical_keys, call_phase);
             Ciphertext<DCRTPoly> skip;
             require(read_residual(skip) == rms_digest, "post-MLP replay ciphertext differs from its phase RMS input");
             auto terminal = canonical_continuation(context, context->EvalAdd(delta, skip), entry_towers);
             check_continuation_state(context, norm, post_mlp_norm_towers, true);
             check_continuation_state(context, terminal, entry_towers, true);
             post_normalization[phase] = {};
+            if (physical_keys) {
+                std::cerr << "CKKS continuation: phase=" << phase << " cumulative_key_calls="
+                          << physical_keys->consumed() << '\n';
+            }
             report_continuation_peak("post-MLP terminal tiles ready");
             if (reply_spool) {
                 delta.reset();
@@ -4762,7 +5035,7 @@ extern "C" int pllm_openfhe_refresh_client(
     const PackedBlock block{heads, groups, evaluator_centered, unary == UnaryMode::Continuation};
     const bool composed = composed_attention(unary);
     const bool post_mlp = unary == UnaryMode::PostMlp42;
-    if (unary > UnaryMode::PostMlp42 || (post_mlp && phases != residual_phases) ||
+    if (!supported_unary(unary) || (post_mlp && phases != residual_phases) ||
         (block.continuation && (heads != 2 || groups != 1)) ||
         (composed && (!packed_inputs || !heads || !evaluator_centered)) ||
         (!composed && unary != UnaryMode::None &&
@@ -4851,7 +5124,7 @@ extern "C" int pllm_openfhe_refresh_evaluator(
         require(heads ? (block.valid() && resident_kv && !reduced && !projection_rotation && phases == two_decode_phases)
                       : groups == 0 && !evaluator_centered, "invalid packed attention block");
         const bool composed = composed_attention(unary);
-        require(unary <= UnaryMode::PostMlp42 && (!post_mlp || phases == residual_phases) &&
+        require(supported_unary(unary) && (!post_mlp || phases == residual_phases) &&
                     (!block.continuation || (heads == 2 && groups == 1)) &&
                     (unary == UnaryMode::None ||
                      (composed ? (plan_fd >= 0 && heads && evaluator_centered)

@@ -529,3 +529,274 @@ PYTHONPATH=python .venv/bin/python -m examples.benchmarks.qwen_ckks_backend_resi
 
 Use `--backend seal` to run without OpenFHE. `--require-refresh` currently
 refuses either shallow profile before session setup.
+## Three-key schedule and epoch ingress under review (no native qualification)
+
+The `--post-mlp-42-bound-v2` spelling, FFI mode 6 and admission byte 127 separate
+the local bound-epoch protocol from the frozen v1 packet above. The other
+modes retain their formats. Both v2 roles must be the trusted locally launched
+probe. After validating the packed plan, the evaluator sends a fresh 32-byte
+OS challenge on its reply pipe. The client receives it before generating its
+secret and writes the echo and the 32-byte secret-key tag before the key
+stream. The two anonymous pipes and the launcher's exclusive handoff of their
+endpoints establish the local role boundary. An echo or unkeyed record digest
+does not authenticate a sender on an untrusted transport. This contract does
+not cover hostile local processes or remote roles.
+
+`KeyCallCursor` records bounded `(phase, operator, record, substep, key ID)`
+tuples from admitted packed steps, physical rotations and actual nonzero
+projection groups. Its consume operation takes the existing registry
+replacement as a callback; it evicts the farthest next use at capacity three
+and poisons the cursor on failure. Bound-v2 moves the admitted cursor into
+`ContinuationKeys`. Both phases consume it before each physical keyed call.
+Cursor exhaustion, registry retirement and spool closure precede the first
+terminal write. Other profiles retain their existing key policies. Generated
+controls pin 100 calls per phase, 11 installs and 5 reloads in total. A native
+test checks these counts on the existing supervised positive; native execution
+and a measured 42-bit authenticated read/hash/decode/install remain pending.
+
+Run `python -m pytest -q tests/test_openfhe_key_call_contract.py` for
+generated controls. Native fault controls are defined
+in `check_stage_key_faults` for a separately authorized build. No change to
+workload arguments, resource limits, deadlines or publication gates is
+authorized by this source packet. Historical frozen commands above refer to
+their own commits.
+
+### Serial native handoff: bound-v2 (queued, checkpoint-free)
+
+Execution checkout: `044f1d8099dff18f49dd5ea6f5707c954d190f6a`,
+tree `f1d12c7f03b3695b9323c8abe0494bca04e210b1`, execution README blob
+`fc0a3b544949461362bca37fab89b60a0a450260`. Use the pre-build pins and
+serial adapter/Cargo block above from that clean detached checkout, setting
+`REVIEWED_COMMIT` and `REVIEWED_TREE` to these values. Use the pinned main
+venv and serial install. Check module origins and input hashes, including
+the generated plan and fixture, before native execution. Do not use cached
+Python bytecode from another tree; use a fresh `PYTHONPYCACHEPREFIX` under
+the disposable target. Hash the resulting archive and executable and inspect
+`otool -L` before binding `REVIEWED_PROBE_SHA256`.
+
+Wait for explicit exclusive handoff from FuseFSS. Before each build or run,
+confirm ownership, no competing native work, at least 3 GiB scratch and
+9,219,061,234 B available, normal pressure and stable swap. Stop on failed
+checks or unclear ownership. Run these stages serially in the same shell as
+the documented build (`set -e`); recheck binary identity before each run.
+
+```sh
+export TMPDIR="$run" PYTHONPATH="$PWD/python:$PWD" PYTHONNOUSERSITE=1
+export PYTHONPYCACHEPREFIX="$run/pycache" PYTHONDONTWRITEBYTECODE=1
+export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1
+test "$(shasum -a 256 "$probe" | cut -d ' ' -f 1)" = "$REVIEWED_PROBE_SHA256"
+/usr/bin/timeout 300 "$PYTHON_BIN" - "$probe" <<'PY'
+import hashlib
+import subprocess
+import sys
+from examples.benchmarks import openfhe_post_mlp_42 as control
+
+data, plan, _, schedule = control.fixture()
+assert hashlib.sha256(data).hexdigest() == "5ec6dd9bd87ae48eb12b79437d0fa5814f30957e78be5de7fd7f6d9a0da5705f"
+assert hashlib.sha256(plan).hexdigest() == "b3ef1df2044a05d10a8cd7fba8abbbcb38026d20ccb1e2eaab94aa394e67edbb"
+quote = control.resource_quote(data, plan, schedule)
+assert quote["launch_available_bytes"] == 9219061234
+
+def ingress(scope):
+    deadline = scope.operation_deadline(control.TIMEOUT)
+    child = scope.launch(subprocess.Popen, [sys.argv[1], "ingress"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    out, _ = scope.communicate(child, timeout=scope.remaining(deadline))
+    if child.returncode or not out.startswith(b"ingress: 8 slots matched,"):
+        raise RuntimeError(f"linked ingress controls failed: exit {child.returncode}")
+    return {"ingress": out.decode().strip()}
+
+print(control.supervise_ckks_control(ingress, quote, stage_report=control._encode_report), end="")
+PY
+```
+
+Require exit zero and the supervised ingress report. The linked probe checks
+the cursor faults, mixed/whole stale epochs, held owner before read, partial
+replacement after read, empty registry and publication refusal, as well as
+its eight-slot oracle. Its small keys cannot measure 42-bit performance.
+After retirement and another live preflight, run exactly one positive:
+
+```sh
+test "$(shasum -a 256 "$probe" | cut -d ' ' -f 1)" = "$REVIEWED_PROBE_SHA256"
+/usr/bin/timeout 300 "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_mlp_42 \
+  --openfhe-probe "$probe" >"$run/positive.json" 2>"$run/positive.log"
+```
+
+Check this run's output (do not rerun it through pytest). Require exit zero,
+matching plan/fixture hashes and all 16,384 finite terminal slots checked:
+two phases, four RMS rows per phase with relative L2 ≤ `1e-7`, RMS padding
+absolute error ≤ `1e-7`, and full MLP-plus-skip absolute error ≤ `5e-5`.
+Keep actual error arrays and resource summary. Require the stderr call totals
+`(0,100),(1,200)`, 11 transitions reading 310,378,496 bytes each, peak three
+installed keys, five reloads, and evaluator key retirement. Confirm both
+roles waited successfully and no owned child survives before scratch cleanup
+or slot release. Preserve stdout/stderr on failure; stop at first failure,
+without retry. Neither stage changes the 285 s operation budget, 8 GiB
+sampled controller-plus-owned-process RSS, 1 GiB ongoing reserve, normal
+pressure or zero swap growth. The 300 s outer timeout is a watchdog.
+
+`ContinuationKeys::replace_registry` times from just before retirement through
+`KeySpool::load` (seek, bounded read, decode, digest verification), registry
+insertion and validation. `transition_seconds` includes retirement and its
+memory diagnostic. Imports/reloads count logical record bytes. Evaluator
+RSS high-water and Darwin point RSS bracket retirement/import; the 100 ms
+supervisor samples independently and reports whole-run aggregate extrema.
+There are no transition-aligned aggregate peaks, separate read/hash/decode
+timings, physical I/O counts, or instantaneous peak guarantees. Spool-write
+time is not import time. A failed transition may have no completion marker.
+
+### Generated 42-bit RMS precision discriminator
+
+`python -m examples.benchmarks.openfhe_post_mlp_clear_replay` replays the two
+114-record RMS plans from the hash-pinned `044f1d80` fixture in binary64.
+Across all eight active rows, relative L2 error against the same-input ideal
+oracle was `3.665e-9` to `1.875e-8`; the component orthogonal to the ideal
+row was below `8e-17`. Both phase padding maxima were exactly zero.
+Clear plan arithmetic does not reproduce the encrypted failure or identify
+its stage. The native positive remains failed; no trained claim follows.
+
+For this generated input only, a finite terminal precision rejection includes
+signed parallel and orthogonal relative RMS-row errors versus clear replay,
+padding RMS and maximum absolute error, and the all-slot MLP maximum absolute
+error for each phase. These exception metrics use existing decoded outputs.
+They require no extra encrypted operation or decryption and do not change
+admission, deadlines, thresholds, or the final stdout publication barrier.
+
+### Staged single generated terminal diagnostic (no execution grant)
+
+Use two clean detached checkouts: build the native workload at the exact
+`044f1d80` commit/tree in **Serial native handoff**; run Python from
+`45c211d3a08de9501bcc7ee55c5231684d77e471`, tree
+`529f9ee1edd25e541239176cfb4af851ae88fe7e`. Do not run the old positive
+command. The original disposable adapter and probe were removed. Under a
+new explicit quiet-window handoff, use the standard serial CMake/Cargo
+block above with the same frozen inputs and verify the nine pre-build pins.
+Do not set the expected digest from the new build. Historical linked identities:
+
+| Artifact | Required SHA-256 |
+| --- | --- |
+| `libpllm_openfhe_probe.a` | `305a86e34439ecc500693f4268ff4dfd54bcc825d92eb1c69ebe70dc9388a720` |
+| `pllm-openfhe-refresh-probe` | `6196975c1c0e7217bb0cd74880c537a6d71731cd4e838ea219a24b9aac7f2000` |
+
+Record separately whether each SHA reproduced. Require `otool -L` to list
+only `/usr/lib/libc++.1.dylib` (2200.32.0) and `/usr/lib/libSystem.B.dylib`
+(1359.40.3), as previously linked. A byte-identical probe with its bound
+dependencies can reuse the prior supervised `ingress`: eight-slot and
+conjugation oracles, malformed records, cursor faults, stale epochs,
+held-owner and partial-load failures, registry/spool retirement and
+publication refusal. Historical report:
+`target/openfhe-v1.6.1/044f1d80-bce600/ingress.stdout`, SHA-256
+`621ca2156a5a3bb3c64ceedfc54ca61f55c34b6c9da6bc39df92ab9c818e3156`.
+If any identity differs, stop and report the actual hashes. A newly bound
+probe needs independent review and the full supervised ingress block before
+any terminal diagnostic; matching source is not linked qualification.
+
+Fresh checks are mandatory even on an exact match. Coordinate quiet ownership
+through retirement, including process-spawning tests; inventory before each
+build stage and launch, refusing unknown or inaccessible plausible contenders.
+Check the current swap baseline, normal pressure, ≥3 GiB scratch and
+≥9,219,061,234 B launch headroom. Preserve the 100 ms supervisor, 8 GiB
+aggregate RSS, 1 GiB ongoing available reserve, zero swap-used/swapout growth,
+285 s operation budget and 300 s external watchdog. Never reuse historical
+process IDs, headroom, samples or retirement as live evidence.
+
+At each ownership/resource check, run this **single** inventory from this
+runbook checkout (`$HANDOFF` absolute), with the serial handoff environment
+and current workload working directory. Supply both integer counters from
+the **start of this quiet window**, unchanged across stages:
+
+```sh
+"$PYTHON_BIN" -B "$HANDOFF/benchmarks/native/openfhe_refresh/slot_inventory.py" \
+  "$baseline_swapout_pages" "$baseline_swap_used_bytes" || exit 1
+```
+
+This replaces the retained `slot-inspect-9f4.py` and the additional inline
+argv filter. It accepts `[-zsh]` and `[-/bin/zsh, -l]` only with the local
+UID, resolved `/bin/zsh`, a controlling tty shared with the observed root
+`/usr/bin/login` parent and its Orca login wrapper. A separate Terminal.app
+case accepts only `[-zsh]`: the login must resolve to `/usr/bin/login`
+with the local owner's real UID and effective UID 0. Compare `ps uid=` with
+the effective UID; recheck both credentials on the reverse identity read.
+The shell, Terminal and optional leaf must have both UIDs equal to the owner.
+The login's parent must
+resolve to `/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal`,
+have no tty and have parent PID 1. Recheck all three identities, including
+birth times and parent links, against the inventory; ambiguous or inaccessible
+required identity refuses. Run from outside the target Terminal ancestry.
+In the full inventory the shell must be the login's sole direct child, and
+the shell must have no children except an optional sole `/usr/bin/caffeinate`
+leaf with exact argv `["caffeinate", "-d"]`, the shell's UID and tty, and
+stable identity and parent link. The leaf cannot have children. `caffeinate(8)`
+documents `-d` as a display-sleep assertion; no utility operand is accepted.
+These checks apply even to otherwise exempt processes. The ordinary-user
+preflight at `9e356f21` failed to read the root login's argv before resource
+admission. This census does not require or attest those argument boundaries.
+The retained inspection identified this Terminal.app chain after the subsequent
+refusal; no historical shell, login or Terminal PID grants admission. The
+retained Orca wrapper, loopback HTTP server and watcher are already covered;
+the observed BumbleBee pytest launcher remains a contender. Independently examine
+descendants; an unfamiliar descendant, a contender or unavailable identity
+refuses. The stopped preflight retained `[-zsh]` but did not bind that PID's
+parent, executable or tty; its historical identity remains unknown.
+
+Before disposing of any future build with a SHA mismatch, retain ordinary
+`shasum -a 256` for the adapter, probe and CMake object files, `ar -tv` for
+archive member order/sizes/metadata, CMake `link.txt` and `otool -L` for the
+probe. Archive metadata or indexing can change archive bytes without a source
+change; the digest alone does not identify the cause. Either mismatch stops
+this packet even if the other SHA matches. No rebinding, rebuild or ingress
+in that attempt: independent review and a freshly dispatched full linked
+ingress on the new artifact are prerequisites to considering a diagnostic.
+
+After build and before diagnostic, change working directory to the clean
+Python checkout; keep `$probe`, `$run`, `$PYTHON_BIN` absolute. Repeat the
+serial handoff environment exports with this checkout's `$PWD`, a fresh empty
+pycache prefix and replay fault injection unset. Repeat the interpreter,
+resource-module and installed psutil origin/pin checks above. Check the
+reviewed diagnostic modules and input quote without launching a role:
+
+```sh
+test "$(git rev-parse HEAD)" = 45c211d3a08de9501bcc7ee55c5231684d77e471
+test "$(git rev-parse HEAD^{tree})" = 529f9ee1edd25e541239176cfb4af851ae88fe7e
+test -z "$(git status --porcelain)"
+test -z "$(git ls-files --others --ignored --exclude-standard -- python examples)"
+"$PYTHON_BIN" - <<'PY'
+from pathlib import Path
+from hashlib import sha256
+from examples.benchmarks import openfhe_post_mlp_42 as c, openfhe_post_mlp_clear_replay as r, openfhe_packed_schedule as p
+for module in (c, r, p):
+    assert Path(module.__file__).resolve() == Path.cwd() / (module.__name__.replace(".", "/") + ".py")
+data, plan, _, schedule = c.fixture()
+assert sha256(data).hexdigest() == "5ec6dd9bd87ae48eb12b79437d0fa5814f30957e78be5de7fd7f6d9a0da5705f"
+assert sha256(plan).hexdigest() == "b3ef1df2044a05d10a8cd7fba8abbbcb38026d20ccb1e2eaab94aa394e67edbb"
+assert c.resource_quote(data, plan, schedule)["launch_available_bytes"] == 9219061234
+assert (c.RELATIVE_TARGET, c.CONTEXT_CKKS_ATOL, c.TIMEOUT) == (1e-7, 5e-5, 285)
+PY
+```
+
+After fresh admission and ownership checks, run once. `$MAIN` is the main
+checkout; create a **new** output directory (existing path refuses). Keep
+stdout and stderr separate, outside disposable build scratch:
+
+```sh
+test "$(shasum -a 256 "$run/ingress/libpllm_openfhe_probe.a" | cut -d ' ' -f 1)" = 305a86e34439ecc500693f4268ff4dfd54bcc825d92eb1c69ebe70dc9388a720
+test "$(shasum -a 256 "$probe" | cut -d ' ' -f 1)" = 6196975c1c0e7217bb0cd74880c537a6d71731cd4e838ea219a24b9aac7f2000
+logs="$MAIN/target/openfhe-v1.6.1/45c211d3-terminal-diagnostic"
+mkdir "$logs"
+rc=0
+/usr/bin/timeout 300 "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_mlp_42 \
+  --openfhe-probe "$probe" >"$logs/terminal.stdout" 2>"$logs/terminal.stderr" || rc=$?
+```
+
+Expected observation: exit 1, zero bytes stdout, final `ValueError: encrypted
+RMS exceeds output bounds:` in stderr with finite `relative`,
+`generated_clear_signed_parallel`, `generated_clear_orthogonal_l2` (each
+2×4), `padding_rms`, `padding_max`, `mlp_max` (each length 2). Inspect
+both MLP all-slot maxima against `5e-5`; original active relative L2 and
+absolute padding limits both remain `1e-7`. These are the two existing RMS
+and MLP-plus-skip terminal outputs per phase only. Confirm both phases,
+cumulative 100/200 calls, 11 imports, five reloads, ≤3 installed keys and
+evaluator key retirement. On every exit verify both roles waited, no owned
+controller/child/build process survives, and scratch cleanup before release.
+Report any other outcome as observed (including unexpected exit zero);
+no retry, positive qualification, intermediate decryption or trained access.

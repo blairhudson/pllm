@@ -9,6 +9,22 @@ import numpy as np
 from pllm.runtime.ckks_reference import sum_rotated
 
 
+def packed_records(plan, offset, count, slots):
+    """Yield opcode, operands, coefficient view and next offset from a public plan."""
+    if unpack_from("<H", plan, offset) != (count,):
+        raise ValueError("packed record count differs")
+    offset += 2
+    lengths = (0, 0, 1, slots, 0, 0, slots)
+    for _ in range(count):
+        op, left, rhs = unpack_from("<HHH", plan, offset)
+        if op >= len(lengths):
+            raise ValueError("unknown packed opcode")
+        offset += 6
+        coefficients = np.frombuffer(plan, dtype="<f8", offset=offset, count=lengths[op])
+        offset += coefficients.nbytes
+        yield op, left, rhs, coefficients, offset
+
+
 class PackedSchedule:
     def __init__(self, slots, input_towers, *, score_shift=False, value_towers=None, unary=False):
         self.encoder = SimpleNamespace(slot_count=lambda: slots)

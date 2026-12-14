@@ -19,21 +19,23 @@ ROW_NORM = F(11314, 1000)  # upper bound on sqrt(128)
 TARGET, STEP = F(9, 1000), F(1, 10**12)
 CLEAR_WIRE = "b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0"
 
-# Mathematical source assumptions reviewed through 43fa58f9. These pins do
-# not attest to a build or execution.
+# Include the shared rotation decomposition and default-inactive post-MLP
+# key cursor. These pins do not attest to a build or execution.
 SOURCE_PINS = (
     ("constexpr uint32_t refresh_slots", ";", "84a95982d5bffc530339df149f08f4cc8ac8729af6475e5fe4251c5450b7ddc0"),
     ("struct PackedBlock {", "\n};", "ddb6c7725b4fd45677b5ef783f29de8e35a69cae5c9937235547e970d1c01f29"),
     ("constexpr uint32_t q54_attention_index", ";",
      "951f4949fb92d583c41d2a4a808c162d763e3bea36bac58c2e8ba8877b9e175d"),
+    ("unsigned physical_rotation_count(", "\n};",
+     "706964b48f9c1741b974cbd4122f64b1245d0eed93c90afca0a9cd1a42f4a5b7"),
     ("Ciphertext<DCRTPoly> evaluate_packed_plan(", "\n}",
-     "786ff78153fc5447b711e04760608290a13ba6917c37a670c5f3305bab3a3db0"),
+     "f349a8e89dd8833b31cfb0f5905c339fd9bf80d85faf1623118f0c51bb5f8b39"),
     ("constexpr uint32_t q54_parity_step", "\nstruct PackedReadLimits",
      "f6ce835b34d0c7a9558780520d514f950bf8448fd08e6f2c48b3fdc3ccd293b3"),
     ("void require_prefill_attention_rotation(", "\n    }",
      "a34c956b84f2b2e44fa7dbdb3e756040b9520c309de2b37c258a6b248bb1514d"),
     ("void accumulate_dense_projection(", "\n}",
-     "07dbdc88052929af175a2ae3400453f07a924c98a7d2f272a9a50bfa6bbe6736"),
+     "b4a445a00aa1a4340fa78fe5f68d689c33b1f277c5bf3d88ece32c407cf92e7b"),
     ("Ciphertext<DCRTPoly> repack_attention_operand(", "\n}",
      "276e87df57d6abdcbcfbb379b275a46e4439163a8532bb6935816a929285e657"),
     ("void evaluate_packed_block(", "\n}",

@@ -1005,8 +1005,8 @@ def test_q54_delayed_native_arithmetic_seam_stays_fixture_only():
     assert "const bool drop_delayed = raw && ssa == 133;" in evaluator
     assert evaluator.count("ModReduceInternalInPlace(result, 1)") == 1
     assert evaluator.index("check_raw(values[step.rhs])") < evaluator.index("context->EvalAdd(left")
-    assert evaluator.index("check_raw(result)", evaluator.index("for (int i = 1; i < count; ++i)")) < evaluator.index(
-        "const bool drop_delayed")
+    repeat = evaluator.split("for (unsigned i = 1; i < count; ++i) {", 1)[1].split("const bool drop_delayed", 1)[0]
+    assert repeat.index("context->EvalRotate(result, step.rhs / count)") < repeat.index("check_raw(result)")
     assert (evaluator.index("result.use_count() == 1")
             < evaluator.index("ModReduceInternalInPlace(result, 1)")
             < evaluator.index("result->GetScalingFactor() == product_scale / prime")
@@ -1057,8 +1057,10 @@ def test_q54_attention_key_witness_stays_private_and_spool_bound():
     finish = keys.split("void finish()", 1)[1].split("\n    }", 1)[0]
     assert finish.index("attention_phase_.reset()") < finish.index("require(") < finish.index("spool_.close()")
     replace = keys.split("void replace(", 1)[1].split("\n    }", 1)[0]
-    assert replace.index("spool_.load(id)") < replace.index("loaded_relin_.record(key)")
-    assert replace.index("spool_.load(id)") < replace.index("loaded_attention_rotation_.record(key)")
+    assert "replace_registry(desired);" in replace
+    registry = keys.split("void replace_registry(", 1)[1].split("\n    }", 1)[0]
+    assert registry.index("spool_.load(id)") < registry.index("loaded_relin_.record(key)")
+    assert registry.index("spool_.load(id)") < registry.index("loaded_attention_rotation_.record(key)")
     ingress = (native / "eval_key_ingress.cpp").read_text().split("KeySpool::Key KeySpool::load(", 1)[1]
     assert ingress.index("hash.finish() == record.digest") < ingress.index("return key;")
 
