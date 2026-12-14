@@ -1486,3 +1486,67 @@ retired after `19590`, leaving 1,170 live.
 These are inferred partitions of interposed allocation traces for three
 no-key synthetic stock calls. They do not establish full-schedule fit,
 live evaluator or encrypted inference parity, or `C=500` on actual lifts.
+
+### Generated Mode 8 local encrypted comparison
+
+One local, unshaped encrypted draw passed at `b3699a94`. The generated
+seed-643 request uses four prefill rows and two single-row decodes. For
+each prefix the evaluator returns the residual, RMS and MLP ciphertexts.
+The client compares all six active residual rows against the independent
+clear enclosure and checks 8,192 terminal slots per prefix. This measures
+one generated request; it does not bound fresh-key variability, trained
+inputs or WAN performance.
+
+| Prefix | Positions | Largest residual L2 upper | Largest RMS relative L2 | MLP max absolute | Largest absolute padding (both terminals) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 4 | 0–3 | 7.741e-9 | 3.737e-8 | 2.059e-7 | 4.113e-8 |
+| 5 | 4 | 9.373e-9 | 4.576e-8 | 1.828e-7 | 3.298e-8 |
+| 6 | 5 | 8.465e-9 | 4.488e-8 | 2.045e-7 | 4.058e-8 |
+| Required | all | < 0.001 | ≤ 1e-7 | ≤ 5e-5 | ≤ 1e-7 |
+
+Maxima rounded up. `comparison_pass`, `residual_below_0_001` and each
+phase's `numeric_pass` were true. Preparation took 1.082 s and role launch
+through assessment took 1,350.200 s. The 100 ms monitor recorded peak
+aggregate RSS of 5,452,349,440 B (8 GiB cap), minimum available memory of
+11,711,889,408 B (1 GiB reserve) and zero growth in swap use and swapouts.
+Both roles exited zero, scratch and stderr were empty, and retirement and
+monitor join succeeded. The original `comparison.json` in
+`target/openfhe-probe.vHaOCslA/` has a stale “live admission disabled”
+label in `admission_estimate.scope`; `resource_policy` records the actual
+supervised run. The 8,056,038,370 B admission estimate is not measured RSS.
+
+#### Reproduce on Darwin arm64
+
+Use the [serial probe build](README.md#build-the-serial-probe) with the
+unreduced native64 OpenFHE 1.6.1 install. Add
+`-DPLLM_OPENFHE_Q54_DELAYED_ATTENTION=ON` to CMake configuration and
+`--features generated-q54-delayed-attention` to `cargo build`. Run from
+the repository root with a fresh private `$run`, absolute `$probe` and
+the [pinned generated provider plan](q54_custody_test.md#dormant-generated-continuation-plan).
+To create just that plan, use the first Python command below; the supervisor
+generates the client fixture in memory. Launch requires at least
+9,381,477,904 B free plus inactive and 3 GiB free on the scratch device.
+
+```sh
+umask 077
+mkdir "$run/scratch" "$run/tmp"
+plan="$run/provider.plan"
+PYTHONPATH="$PWD/python:$PWD" .venv/bin/python -Bs -c '
+import sys
+from examples.benchmarks.openfhe_fixed_upstream import generated_sealed_continuation
+with open(sys.argv[1], "xb") as f:
+    f.write(generated_sealed_continuation()[0])
+' "$plan"
+chmod 400 "$plan"
+/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run/tmp" \
+  PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 "$PWD/.venv/bin/python" -Bs -c '
+from pathlib import Path
+import sys
+from examples.benchmarks.openfhe_fixed_upstream import _run_generated_q54_delayed_comparison
+print(_run_generated_q54_delayed_comparison(*map(Path, sys.argv[1:]), timeout=2700), end="")
+' "$probe" "$plan" "$run/scratch" >"$run/comparison.json" 2>"$run/comparison.stderr"
+```
+
+Require clean supervision and `comparison_pass: true` in the staged JSON.
+Finite numerical misses can still return a zero process status.

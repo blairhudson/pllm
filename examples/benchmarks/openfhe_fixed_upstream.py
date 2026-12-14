@@ -1179,7 +1179,7 @@ def _delayed_live_memory_prequote():
 
 
 def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENTS, assessment_bytes=0):
-    """Model selector 8 disk, reply staging and comparison; no live admission."""
+    """Price disk, reply staging and comparison for the private generated Mode 8 run."""
     if phase_events != _Q54_DELAYED_SPOOL_EVENTS:
         raise ValueError("generated Q54 delayed spool cadence has unpriced overlap or retirement drift")
     if type(assessment_bytes) is not int or assessment_bytes < 0:
@@ -1270,7 +1270,7 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
         CONTINUATION_LAUNCH_FLOOR + extra, memory["launch_available_bytes"] + KEY_SPOOL_CACHE_ALLOWANCE,
     )
     return {
-        "scope": "conditional generated selector 8 model; live admission disabled",
+        "scope": "private generated selector 8 benchmark; supervised admission estimate",
         "key_spool": sealed["key_spool"],
         "reply_frame_count": len(phase_events) * len(reply_frames),
         "reply_frame_bytes": reply_frames,

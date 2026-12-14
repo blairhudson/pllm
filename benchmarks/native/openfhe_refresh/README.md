@@ -81,7 +81,13 @@ and `OMP_NUM_THREADS=4`, `OMP_DYNAMIC=FALSE`, and `OMP_WAIT_POLICY=PASSIVE`.
 The evaluator prints its OpenFHE thread limit to stderr. The checkpoint,
 oracle, and resource policy are independent of this setting.
 
-### Q54 evaluator-local custody seam (source only)
+### Generated Q54 delayed attention (private Mode 8)
+
+The [local six-row encrypted comparison](q54_value_bound.md#generated-mode-8-local-encrypted-comparison)
+passed on `b3699a94`. It needs both build opt-ins and the supervised Python
+entry point. The default probe does not enable this experiment.
+
+### Q54 evaluator-local custody seam
 
 `Q54CiphertextCustody` reuses the evaluation-key spool's unlinked scratch
 opener, digest machinery, and canonical RNS codec. It takes the fixed Q54
@@ -93,13 +99,10 @@ source and target prefixes, role, basis, exact scale, and length. A take
 burns the slot, verifies every record and file EOF, then rehashes during
 decode; a pair stays private until both records validate and the file closes.
 
-This seam has no route. The
-[generated linked custody check](q54_custody_test.md) still needs an exclusive
-run against the pinned serial OpenFHE install. Route integration must prove
-actual last-use retirement and restore ordering, request/key/reply barriers,
-encrypted parity, and peak allocation across keys, live ciphertexts, decoder
-quarantine, and scratch. The 430-tower
-attention limit applies to the packed-plan parser's inventory only.
+See the [generated custody checks](q54_custody_test.md) for the original
+schedule. Mode 8 keeps raw K44 instead of K43 and includes the residual in
+each reply. The 430-tower attention limit applies to the packed-plan
+parser's inventory only.
 
 ### Generated 4/1/1 private reply control (native validation pending)
 
