@@ -205,7 +205,7 @@ def test_six_row_cpu_quote_keeps_shared_reserve_cache_and_measured_peak_margin()
 def _generated_args():
     return SimpleNamespace(root=None, interpreter=None, checkpoint=None, generated=True, binding_only=False,
                            generated_peak_bytes=None, fourfold_fit=False, delayed_clear=False, refined_attention=False,
-                           refined_input_rms=False, rms_rescale=None)
+                           refined_input_rms=False, rms_rescale=None, rms_envelope=False)
 
 
 def _mock_generated_binding(monkeypatch, *, check_loaded=lambda: None):
@@ -234,6 +234,25 @@ def _delayed_pass():
             "mlp_all_slot_abs_error_max": 1e-5}
 
 
+_RMS_ENVELOPE = {
+    "conditional_pre_gamma_e15": 1,
+    "conditional_raw_gamma_e15": 315,
+    "conditional_reset_gamma_e15": 2**63 - 1,
+}
+
+
+def _invalid_envelope_reports():
+    base = _delayed_pass()
+    valid = base | _RMS_ENVELOPE
+    yield pytest.param(False, valid, id="opted-out")
+    for name in _RMS_ENVELOPE:
+        yield pytest.param(True, {key: value for key, value in valid.items() if key != name}, id=f"missing-{name}")
+    for value in (True, 1.0, "1", 0, -1, 2**63, None):
+        yield pytest.param(True, valid | {"conditional_pre_gamma_e15": value}, id=f"invalid-{value!r}")
+    yield pytest.param(True, valid | {"private": 1}, id="extra-field")
+    yield pytest.param(True, {"status": "delayed-clear:rms-output-refusal"} | _RMS_ENVELOPE, id="refusal-extra")
+
+
 @pytest.fixture
 def fake_delayed_worker(monkeypatch):
     _mock_generated_binding(monkeypatch)
@@ -248,19 +267,23 @@ def fake_delayed_worker(monkeypatch):
     return args, compare, resources
 
 
-@pytest.mark.parametrize(("factor", "unchanged_metric"), [
-    (None, None),
-    (4, None),
-    (4, "residual_l2_upper_max"),
-    (4, "rms_row_relative_l2_max"),
+@pytest.mark.parametrize(("factor", "envelope", "unchanged_metric"), [
+    (None, False, None),
+    (4, False, None),
+    (4, True, None),
+    (4, True, "residual_l2_upper_max"),
+    (4, True, "rms_row_relative_l2_max"),
 ])
-def test_generated_rms_rescale_controls(monkeypatch, fake_delayed_worker, factor, unchanged_metric):
+def test_generated_rms_rescale_controls(monkeypatch, fake_delayed_worker, factor, envelope, unchanged_metric):
     args, compare, resources = fake_delayed_worker
     args.rms_rescale = factor
+    args.rms_envelope = envelope
     issue = Mock(side_effect=lambda *args: (np.zeros((6, 128), dtype=np.float32),))
     monkeypatch.setattr(observer, "_generated_operands", issue)
     attention = _delayed_pass()
     combined = attention | {"residual_l2_upper_max": 1e-10, "rms_row_relative_l2_max": 1e-8}
+    if envelope:
+        combined.update(_RMS_ENVELOPE)
     if unchanged_metric is not None:
         combined[unchanged_metric] = attention[unchanged_metric]
     compare.side_effect = [ValueError("mixed generated RMS exceeds output bounds"), attention, combined]
@@ -276,35 +299,69 @@ def test_generated_rms_rescale_controls(monkeypatch, fake_delayed_worker, factor
     assert issue.call_args_list == [call(candidate, np, 643)] * 3
     work = {"check_work": resources.check}
     rescale = {} if factor is None else {"rms_rescale": 4}
+    combined_options = {"refined": True, "refined_rms": True} | rescale
+    if envelope:
+        combined_options["rms_envelope"] = True
     assert [invocation.kwargs for invocation in compare.call_args_list] == [
-        work, work | {"refined": True}, work | {"refined": True, "refined_rms": True} | rescale,
+        work, work | {"refined": True}, work | combined_options,
     ]
     continuation._trained_weights.assert_not_called()
     continuation.run_roles.assert_not_called()
 
 
-@pytest.mark.parametrize("factor", [None, 4])
-def test_trained_rms_rescale_issues_once(monkeypatch, fake_delayed_worker, factor):
+@pytest.mark.parametrize(("factor", "envelope"), [(None, False), (4, False), (4, True)])
+def test_trained_rms_rescale_issues_once(monkeypatch, fake_delayed_worker, factor, envelope):
     args, compare, resources = fake_delayed_worker
     args.generated = False
     args.checkpoint = Path("/private")
     args.generated_peak_bytes = 123
     args.rms_rescale = factor
+    args.rms_envelope = envelope
     issued = (np.zeros((6, 128), dtype=np.float32),)
     issue = Mock(return_value=issued)
     monkeypatch.setattr(continuation, "_trained_weights", issue)
     generate = Mock(side_effect=AssertionError("no generated operands on the trained route"))
     monkeypatch.setattr(observer, "_generated_operands", generate)
-    compare.return_value = _delayed_pass()
+    compare.return_value = _delayed_pass() | (_RMS_ENVELOPE if envelope else {})
 
     assert json.loads(observer._run_worker(args, time.monotonic() + 5)) == compare.return_value
     issue.assert_called_once_with(args.checkpoint, resources)
     compare.assert_called_once()
     assert compare.call_args.args[0] is issued
     rescale = {} if factor is None else {"rms_rescale": 4}
-    assert compare.call_args.kwargs == {"check_work": resources.check, "refined": True, "refined_rms": True} | rescale
+    options = {"check_work": resources.check, "refined": True, "refined_rms": True} | rescale
+    if envelope:
+        options["rms_envelope"] = True
+    assert compare.call_args.kwargs == options
     generate.assert_not_called()
     continuation.run_roles.assert_not_called()
+
+
+@pytest.mark.parametrize(("envelope", "report"), list(_invalid_envelope_reports()))
+@pytest.mark.parametrize("stage", ["comparison", "publication"])
+def test_worker_rejects_invalid_rms_envelope(monkeypatch, fake_delayed_worker, envelope, report, stage):
+    args, compare, resources = fake_delayed_worker
+    args.generated = False
+    args.checkpoint = Path("/private")
+    args.generated_peak_bytes = 123
+    args.rms_rescale = 4
+    args.rms_envelope = envelope
+    issue = Mock(return_value=(np.zeros((6, 128), dtype=np.float32),))
+    monkeypatch.setattr(continuation, "_trained_weights", issue)
+    if stage == "publication":
+        def replace_staged_report(measure, quote, *, stage_report, deadline):
+            measure(resources)
+            return stage_report(report)
+
+        monkeypatch.setattr(continuation, "supervise_ckks_control", replace_staged_report)
+        compare.return_value = _delayed_pass() | (_RMS_ENVELOPE if envelope else {})
+    else:
+        compare.return_value = report
+
+    with pytest.raises(ValueError, match="invalid six-row observer result"):
+        observer._run_worker(args, time.monotonic() + 5)
+    issue.assert_called_once()
+    compare.assert_called_once()
 
 
 @pytest.mark.parametrize("refined, refined_rms, factor", [
@@ -610,14 +667,34 @@ def test_parent_refuses_invalid_rms_rescale(tmp_path, monkeypatch, capsysbinary,
     collect.assert_not_called()
 
 
+@pytest.mark.parametrize("flags", [
+    ("--generated", "--rms-envelope"),
+    ("--generated", *_COMBINED_FLAGS, "--rms-envelope"),
+    ("--generated", *_COMBINED_FLAGS, "--rms-rescale", "2", "--rms-envelope"),
+    ("--generated", *_COMBINED_FLAGS[:2], "--rms-rescale", "4", "--rms-envelope"),
+    ("--binding-only", *_COMBINED_FLAGS, "--rms-rescale", "4", "--rms-envelope"),
+])
+def test_parent_requires_combined_explicit_k4_for_rms_envelope(tmp_path, monkeypatch, capsysbinary, flags):
+    collect = Mock()
+    monkeypatch.setattr(observer, "_collect", collect)
+    with pytest.raises(SystemExit) as error:
+        _invoke_parent(monkeypatch, tmp_path, *flags)
+    assert error.value.code == 2
+    assert capsysbinary.readouterr() == (b"", b"six-row observer invocation refused\n")
+    collect.assert_not_called()
+
+
 @pytest.mark.parametrize("generated", [False, True])
-def test_parent_forwards_explicit_rms_rescale(tmp_path, monkeypatch, capsysbinary, generated):
-    report = _delayed_pass()
+@pytest.mark.parametrize("envelope", [False, True])
+def test_parent_forwards_explicit_rms_rescale(tmp_path, monkeypatch, capsysbinary, generated, envelope):
+    report = _delayed_pass() | (_RMS_ENVELOPE if envelope else {})
     frame = {"report": report, "generated_peak_bytes": 123} if generated else report
     collect = Mock(return_value=frame)
     monkeypatch.setattr(observer, "_collect", collect)
     mode = ("--generated",) if generated else ("--checkpoint", "/private", "--generated-peak-bytes", "123")
     flags = (*mode, *_COMBINED_FLAGS, "--rms-rescale", "4")
+    if envelope:
+        flags += ("--rms-envelope",)
 
     _invoke_parent(monkeypatch, tmp_path, *flags)
 
@@ -625,6 +702,22 @@ def test_parent_forwards_explicit_rms_rescale(tmp_path, monkeypatch, capsysbinar
     assert collect.call_args.args[0][-len(flags):] == list(flags)
     stderr = b"generated worker peak RSS bytes: 123\n" if generated else b""
     assert capsysbinary.readouterr() == (observer._encode(report), stderr)
+
+
+@pytest.mark.parametrize(("envelope", "report"), list(_invalid_envelope_reports()))
+@pytest.mark.parametrize("generated", [False, True])
+def test_parent_rechecks_rms_envelope(tmp_path, monkeypatch, capsysbinary, envelope, report, generated):
+    frame = {"report": report, "generated_peak_bytes": 123} if generated else report
+    monkeypatch.setattr(observer, "_collect", Mock(return_value=frame))
+    mode = ("--generated",) if generated else ("--checkpoint", "/private", "--generated-peak-bytes", "123")
+    flags = (*mode, *_COMBINED_FLAGS, "--rms-rescale", "4")
+    if envelope:
+        flags += ("--rms-envelope",)
+
+    with pytest.raises(SystemExit) as error:
+        _invoke_parent(monkeypatch, tmp_path, *flags)
+    assert error.value.code == 1
+    assert capsysbinary.readouterr() == (b"", b"six-row observer aborted; no authorized result\n")
 
 
 @pytest.mark.parametrize("change", [
@@ -646,11 +739,12 @@ def test_parent_rechecks_delayed_coverage_and_bounds(tmp_path, monkeypatch, caps
     assert capsysbinary.readouterr() == (b"", b"six-row observer aborted; no authorized result\n")
 
 
-@pytest.mark.parametrize(("generated", "refined_rms", "extra"), [
-    (False, True, False), (False, False, False), (False, True, True), (True, True, False),
+@pytest.mark.parametrize(("generated", "refined_rms", "extra", "envelope"), [
+    (False, True, False, False), (False, False, False, False), (False, True, True, False),
+    (True, True, False, False), (False, True, False, True), (True, True, False, True),
 ])
 def test_parent_semantic_refusal_never_qualifies_generated_peak(
-    tmp_path, monkeypatch, capsysbinary, generated, refined_rms, extra,
+    tmp_path, monkeypatch, capsysbinary, generated, refined_rms, extra, envelope,
 ):
     report = {"status": "delayed-clear:coefficient-headroom-refusal"}
     if extra:
@@ -660,6 +754,8 @@ def test_parent_semantic_refusal_never_qualifies_generated_peak(
     flags = ["--delayed-clear", "--refined-attention"]
     if refined_rms:
         flags.append("--refined-input-rms")
+    if envelope:
+        flags += ["--rms-rescale", "4", "--rms-envelope"]
     flags += ["--generated"] if generated else ["--checkpoint", "/private", "--generated-peak-bytes", "123"]
     if not generated and refined_rms and not extra:
         _invoke_parent(monkeypatch, tmp_path, *flags)
