@@ -1376,6 +1376,45 @@ _Q54_FOURFOLD_SLOT_WORKSPACE = (256 << 10) + 3 * _Q54_DIAGNOSTIC_BYTES + _Q54_DI
 _Q54_EARLY_VALUE_WORKSPACE = 2 << 20
 
 
+def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, timeout):
+    """Stage a private generated comparison through the gated Mode 8 roles."""
+    from examples.benchmarks.openfhe_six_row_comparison import _generated_delayed_comparison
+
+    if sys.platform != "darwin" or type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
+        raise ValueError("generated Q54 benchmark requires Darwin and a positive timeout")
+    started = monotonic()
+    deadline = started + timeout
+    # Preparation preflights its own memory before generation. The role scope
+    # starts only once that preparation has bound the complete delayed quote.
+    comparison = _generated_delayed_comparison()
+    quote = comparison._delayed_role_quote()
+    scratch_floor = quote["minimum_scratch_disk_bytes"]
+
+    def measure(resources):
+        work_deadline = resources.child_work_deadline(deadline)
+        with _generated_q54_scratch(scratch_path, resources) as scratch_fd:
+            _require_empty_q54_scratch(scratch_fd, "delayed attention")
+            role_start = monotonic()
+            result = _run_generated_q54_roles(
+                probe, comparison.fixture, plan_path, scratch_fd, quote=quote, resources=resources,
+                deadline=work_deadline, assessment_bytes=0, diagnostics=True, fourfold=True,
+                delayed_attention=True, _comparison=comparison,
+            )
+            # The handoff requires exact EOF and both zero exits. Also verify
+            # scratch custody before consuming the private result.
+            _require_empty_q54_scratch(scratch_fd, "delayed attention")
+            _check_generated_q54_disk(scratch_fd, scratch_floor)
+        resources.remaining(work_deadline)
+        resources.check(deadline=work_deadline)
+        report = comparison._assess_delayed_result(result)
+        resources.remaining(work_deadline)
+        resources.check(deadline=work_deadline)
+        return dict(report, preparation_seconds=role_start - started,
+                    elapsed_seconds=monotonic() - role_start, admission_estimate=quote)
+
+    return supervise_ckks_control(measure, quote["memory"], deadline=deadline, stage_report=_encode_report)
+
+
 def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *, timeout, fresh_tail=False,
                                 diagnostics=False, balanced_mlp=False, rotation_parity=False, fourfold=False,
                                 early_value=False):

@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy, deepcopy
 from pickle import dumps
@@ -13,6 +14,7 @@ from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks import openfhe_six_row_comparison as comparison
 from pllm.runtime import host_swap
+from pllm.runtime.benchmark_resources import ExecutionResourceScope
 
 
 def _host_sample(available):
@@ -25,7 +27,7 @@ def _host_sample(available):
         headroom_metric="available_estimate_bytes", page_bytes=page,
         free_count_including_speculative=pages, inactive_count=0, speculative_count=0,
         free_bytes=pages * page, available_estimate_bytes=pages * page, physical_total_bytes=64 << 30,
-        swap_used_bytes=0, swapout_pages=0, swapout_bytes=0, pressure="normal",
+        swap_used_bytes=0, swapout_pages=0, swapout_bytes=0, pageout_bytes_diagnostic=0, pressure="normal",
     )
 
 
@@ -132,6 +134,16 @@ def test_delayed_preparation_refuses_short_headroom_before_generating_operands(m
     monkeypatch.setattr(upstream, "_generated_composition_operands", lambda: pytest.fail("generated operands"))
     with pytest.raises(RuntimeError, match="available floor violated"):
         comparison._generated_delayed_comparison()
+
+
+def test_supervised_delayed_preflights_before_generation(tmp_path, monkeypatch):
+    required = upstream._delayed_preparation_quote()["memory"]["launch_available_bytes"]
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _host_sample(required - 1))
+    monkeypatch.setattr(upstream, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(upstream, "_generated_composition_operands", lambda: pytest.fail("generated operands"))
+    monkeypatch.setattr(upstream, "supervise_ckks_control", lambda *args, **kwargs: pytest.fail("role supervision"))
+    with pytest.raises(RuntimeError, match="available floor violated"):
+        upstream._run_generated_q54_delayed_comparison("probe", "plan", tmp_path, timeout=60)
 
 
 def test_delayed_preparation_refuses_quote_drift_before_replay(monkeypatch):
@@ -314,6 +326,128 @@ def comparison_frame():
         + [pack("<diBBBB", 2.0**42, 20, 1, index, terminal, level)
            for index in range(3) for terminal, level in enumerate((44, 52))]
     )
+
+
+@pytest.mark.parametrize(("fault", "message"), [
+    (None, None),
+    ("short_disk", "insufficient temporary disk"),
+    ("short_launch", "available floor violated"),
+    ("spent_work_budget", "deadline expired"),
+    ("role_exit", "observed evaluator exit status"),
+    ("dirty_scratch", "scratch is not empty"),
+    ("publication", "failed publication"),
+])
+def test_supervised_delayed_uses_owned_admission_and_stages_privately(
+    comparison_frame, tmp_path, monkeypatch, capsys, fault, message,
+):
+    events = []
+    observed = []
+    scopes = []
+    prepared = []
+    clock = upstream.monotonic
+    # Price simulated expensive preparation against the same role deadline.
+    work_start = clock() - (45 if fault == "spent_work_budget" else 0)
+    clock_reads = iter((work_start,))
+    prepare = comparison._generated_delayed_comparison
+    observe = ExecutionResourceScope.observe
+    assess = comparison.SixRowComparison._assess_delayed_result
+    encode = upstream._encode_report
+
+    def prepare_request():
+        request = prepare()
+        prepared.append(request)
+        events.append("prepared")
+        return request
+
+    def sample(resources, *, launch=False, _deadline=None, **kwargs):
+        if launch:
+            assert events[0] == "prepared"
+            observed.append((resources.policy, _deadline))
+            if not scopes:
+                scopes.append(resources)
+            if _deadline is not None and fault == "short_launch":
+                required = resources.policy.launch_available_bytes
+                resources.snapshot = lambda: _host_sample(required - 1)
+        return observe(resources, launch=launch, _deadline=_deadline, **kwargs)
+
+    def check_disk(fd, floor):
+        assert floor == prepared[0]._delayed_role_quote()["minimum_scratch_disk_bytes"]
+        events.append("disk")
+        if fault == "short_disk":
+            raise ValueError("insufficient temporary disk")
+
+    def measure(probe, fixture, path, scratch_fd, pin, floor, resources, deadline, **mode):
+        request, = prepared
+        assert probe == "probe" and path == "plan" and fixture is request.fixture
+        assert pin == upstream._PROVIDER_PIN and floor == upstream.TRAINED_LIVE_SCRATCH_FLOOR
+        assert mode == dict(diagnostics=True, fourfold=True, delayed_attention=True)
+        assert resources.command_deadline == work_start + 60
+        assert deadline == resources.child_work_deadline(resources.command_deadline)
+        assert scratch_fd >= 3
+        events.append("roles")
+        if fault == "role_exit":
+            raise RuntimeError("generated Q54 observed evaluator exit status +3")
+        if fault == "dirty_scratch":
+            (tmp_path / "unretired-spool").touch()
+        events.append("retired")
+        return comparison_frame + b"\0"
+
+    def assess_result(request, result):
+        assert events == ["prepared", "disk", "roles", "retired", "disk"]
+        events.append("assessed")
+        return assess(request, result)
+
+    def stage_report(report):
+        events.append("staged")
+        return encode(report)
+
+    monkeypatch.setattr(upstream, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(upstream, "monotonic", lambda: next(clock_reads, clock()))
+    monkeypatch.setattr(comparison, "_generated_delayed_comparison", prepare_request)
+    monkeypatch.setattr(ExecutionResourceScope, "observe", sample)
+    monkeypatch.setattr(ExecutionResourceScope, "launch", lambda *args, **kwargs: pytest.fail("native launch"))
+    monkeypatch.setattr(roles, "_measure_generated_q54_roles", measure)
+    monkeypatch.setattr(roles, "_check_generated_q54_disk", check_disk)
+    monkeypatch.setattr(upstream, "_check_generated_q54_disk", check_disk)
+    monkeypatch.setattr(comparison.SixRowComparison, "_assess_delayed_result", assess_result)
+    monkeypatch.setattr(upstream, "_encode_report", stage_report)
+    if fault == "publication":
+        def refuse_publication(resources):
+            assert events[-1] == "staged"
+            raise RuntimeError("failed publication")
+
+        monkeypatch.setattr(ExecutionResourceScope, "publication_eligible", refuse_publication)
+
+    def run():
+        return upstream._run_generated_q54_delayed_comparison("probe", "plan", tmp_path, timeout=60)
+
+    if fault is None:
+        report = json.loads(run())
+        assert report["comparison_pass"] is True
+        assert [row["position"] for row in report["decoded_residuals"]] == list(range(6))
+        assert report["resource_quote"] == prepared[0]._delayed_role_quote()["memory"]
+        assert report["admission_estimate"] == json.loads(json.dumps(prepared[0]._delayed_role_quote()))
+        assert events[-2:] == ["assessed", "staged"]
+        assert prepared[0]._pending is None
+    else:
+        with pytest.raises((RuntimeError, ValueError), match=message):
+            run()
+        if fault != "publication":
+            assert "assessed" not in events and "staged" not in events
+        if fault in ("short_disk", "short_launch", "role_exit"):
+            assert prepared[0]._pending is None
+    scope, = scopes
+    assert scope.thread is not None and not scope.thread.is_alive()
+    policy = ckks.ckks_resource_policy(prepared[0]._delayed_role_quote()["memory"])
+    assert scope.command_deadline == work_start + 60
+    assert observed[0] == (policy, None)
+    if fault == "spent_work_budget":
+        assert observed == [(policy, None)] and events == ["prepared"]
+    else:
+        _, (role_policy, role_deadline) = observed
+        assert role_policy == policy and role_deadline < scope.command_deadline
+    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize(("fault", "message"), [
