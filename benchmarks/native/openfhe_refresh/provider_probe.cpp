@@ -1,12 +1,14 @@
 #include "eval_key_ingress.h"
 #include "pipe_admission.h"
 #include "key_call_cursor.h"
+#include "q54_projection.h"
 #include "q54_rms_rounding.h"
 #include "scheme/ckksrns/ckksrns-fhe.h"
 #include "utils/prng/blake2.h"
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -583,6 +585,28 @@ public:
     }
 
     const std::string& tag() const { return spool_.epoch(); }
+
+    template <std::size_t Count>
+    void require_projection_keys(const CryptoContext<DCRTPoly>& context, uint32_t phase, KeyStage stage,
+                                 const std::array<int32_t, Count>& expected) const {
+        constexpr auto stages = static_cast<unsigned>(KeyStage::Count);
+        require(!post_mlp_phases_ && !calls_ && !replacement_failed_ && context == context_ &&
+                    phase < two_decode_phases && (stage == KeyStage::Qkv || stage == KeyStage::Repack) &&
+                    next_ == phase * stages + static_cast<unsigned>(stage) + 1,
+                "wrong Q54 projection key stage");
+        const auto& registry = Context::GetAllEvalAutomorphismKeys();
+        const auto registered = registry.find(tag());
+        require(Context::GetAllEvalMultKeys().empty() && registry.size() == 1 && registered != registry.end() &&
+                    registered->second == rotations_ && rotations_->size() == Count && installed_.size() == Count,
+                "wrong Q54 projection rotation registry");
+        for (const auto rotation : expected) {
+            const auto index = context->FindAutomorphismIndex(rotation);
+            const auto key = rotations_->find(index);
+            require(installed_.count(index) && key != rotations_->end() && key->second &&
+                        key->second->GetCryptoContext() == context && key->second->GetKeyTag() == tag(),
+                    "wrong Q54 projection rotation key");
+        }
+    }
 
     void require_prefill_attention_rotation(const CryptoContext<DCRTPoly>& context, uint32_t index) const {
         require(!post_mlp_phases_ && next_ == static_cast<unsigned>(KeyStage::Attention) + 1 &&
@@ -2946,6 +2970,284 @@ constexpr Q54PhaseShape q54_phase_shape(uint16_t ordinal) {
     return {rows, prefix, static_cast<uint16_t>(prefix - rows)};
 }
 
+// Dormant seam for the pinned full-plan phases (rows, prefix) = (4,4),
+// (1,5), (1,6). The caller must supply that phase's parsed dense table and
+// move the actual SSA72 owner here before the legacy RMS drop. The existing
+// evaluator only publishes the already-dropped Q45 result.
+//
+// Local payload bounds, excluding caller state and OpenFHE scratch: dense
+// peaks at 494 ciphertext towers (8*45 + 44 + 2*45), plus one Q45 plaintext.
+// Streaming repack needs at most 220 ciphertext towers (2*44 + 3*44),
+// one plaintext, and at most 36 clear masks; V's restricted clone and
+// work terms are smaller. Deferred resident K adds one tower relative to
+// canonical Q43, and scoring needs its Q43 copy. A future caller must
+// account for these alongside its resident/custody and key lifetimes.
+namespace q54_project = pllm::openfhe::q54_projection;
+
+class Q54ModeledProjection {
+public:
+    Q54ModeledProjection(const CryptoContext<DCRTPoly>& context, const ContinuationKeys& keys, uint32_t phase)
+        : context_(context), keys_(keys), phase_(phase),
+          crypto_(context ? std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters())
+                          : nullptr) {
+#if defined(WITH_REDUCED_NOISE)
+        require(false, "modeled Q54 projection requires unreduced noise");
+#endif
+        static_assert(refresh_slots == q54_project::slots && unary_dense_width == q54_project::width &&
+                      unary_dense_tiles == q54_project::tiles && unary_dense_stride == q54_project::rows_per_lane &&
+                      PackedBlock::baby_count == q54_project::babies && PackedBlock::width == q54_project::features &&
+                      PackedBlock::feature_stride == q54_project::stride && PackedBlock::max_rows == q54_project::rows_per_lane);
+        require(NATIVEINT == 64 && std::numeric_limits<double>::is_iec559 && std::numeric_limits<double>::digits == 53 &&
+                    phase < two_decode_phases && crypto_ && crypto_->GetElementParams() && crypto_->GetParamsP() &&
+                    context_->GetRingDimension() == composed_ring && crypto_->GetBatchSize() == refresh_slots &&
+                    crypto_->GetScalingTechnique() == FLEXIBLEAUTO && crypto_->GetCompositeDegree() == 1 &&
+                    crypto_->GetKeySwitchTechnique() == HYBRID && crypto_->GetNumPartQ() == 2 &&
+                    crypto_->GetNumberOfQPartitions() == 2 && crypto_->GetNumPerPartQ() == 27 &&
+                    crypto_->GetRegisterWordSize() == 64 && crypto_->GetPlaintextModulus() == 42 &&
+                    crypto_->GetNoiseScale() == 1 && crypto_->GetDistributionParameter() == 3.19f &&
+                    crypto_->GetDiscreteGaussianGenerator().GetStd() == static_cast<double>(3.19f) &&
+                    crypto_->GetExecutionMode() == EXEC_EVALUATION &&
+                    crypto_->GetDecryptionNoiseMode() == FIXED_NOISE_DECRYPT &&
+                    crypto_->GetCKKSDataType() == REAL && crypto_->GetSecretKeyDist() == UNIFORM_TERNARY &&
+                    crypto_->GetStdLevel() == HEStd_128_classic && std::fegetround() == FE_TONEAREST,
+                "wrong modeled Q54 projection context");
+        const auto& q = crypto_->GetElementParams()->GetParams();
+        const auto& p = crypto_->GetParamsP()->GetParams();
+        require(q.size() == q54_source_towers && p.size() == 20, "wrong modeled Q54 projection basis extent");
+        const auto basis_words = [](const auto& limbs) {
+            std::string bytes;
+            for (const auto& limb : limbs) {
+                require(bool(limb), "missing modeled Q54 projection basis limb");
+                for (const uint64_t word : {uint64_t(limb->GetModulus().ConvertToInt()),
+                                            uint64_t(limb->GetRootOfUnity().ConvertToInt())}) {
+                    for (unsigned bit = 0; bit < 64; bit += 8) {
+                        bytes.push_back(static_cast<char>((word >> bit) & 0xff));
+                    }
+                }
+            }
+            return bytes;
+        };
+        const auto q_words = basis_words(q);
+        const auto basis = q_words + basis_words(p);
+        require(generated_digest(basis) == "1a4047c15edeac4aeb101f53fe0267bad62481e80d63b3fddfbdea3694f93d54" &&
+                    basis_words(crypto_->GetParamsQP()->GetParams()) == basis,
+                "wrong modeled Q54 projection ordered basis");
+        for (uint32_t digit = 0; digit < 2; ++digit) {
+            require(basis_words(crypto_->GetParamsPartQ(digit)->GetParams()) == q_words.substr(digit * 27 * 16, 27 * 16),
+                    "wrong modeled Q54 projection HYBRID digit");
+        }
+        for (const auto towers : {q54_project::gamma_towers, q54_project::dense_towers, q54_project::projected_towers,
+                                  q54_project::value_mask_towers}) {
+            require(basis_words(crypto_->GetParamsQlHybrid(towers)->GetParams()) == q_words.substr(0, towers * 16),
+                    "wrong modeled Q54 projection active HYBRID basis");
+        }
+        double expected = q.back()->GetModulus().ConvertToInt();
+        for (uint32_t towers = q54_source_towers; towers >= 24; --towers) {
+            const double prime = q[towers - 1]->GetModulus().ConvertToInt();
+            require(scale(towers) == expected && big(towers) == expected * expected &&
+                        crypto_->GetModReduceFactor(towers - 1) == prime,
+                    "wrong modeled Q54 projection nominal scale");
+            expected = big(towers) / prime;
+        }
+    }
+
+    using Tiles = std::array<Ciphertext<DCRTPoly>, q54_project::tiles>;
+
+    Tiles project(Ciphertext<DCRTPoly> gamma, const DenseProjectionPlan& plan) const {
+        using namespace q54_project;
+        keys_.require_projection_keys(context_, phase_, KeyStage::Qkv, dense_rotations);
+        check(gamma, gamma_towers, 2, big(gamma_towers));
+        const auto rows = q54_phase_shape(phase_).rows;
+        require(plan.rows == rows && plan.diagonals.size() == tiles * width * width * rows &&
+                    plan.biases.size() == tiles * slots,
+                "wrong modeled Q54 dense plan extent");
+        for (uint32_t tile = 0; tile < tiles; ++tile) {
+            const auto end = plan.diagonals.begin() + (tile + 1) * width * width * rows;
+            require(std::any_of(end - babies * width * rows, end, [](double x) { return x != 0; }),
+                    "wrong modeled Q54 dense giant rotation count");
+        }
+
+        std::array<Ciphertext<DCRTPoly>, babies> inputs;
+        for (uint32_t baby = 0; baby < babies; ++baby) {
+            Ciphertext<DCRTPoly> next;
+            if (baby + 1 < babies) {
+                next = rotate(gamma, dense_rotations[0], gamma_towers, 2, big(gamma_towers));
+            }
+            // Only advance the rotation chain with the still-raw result.
+            inputs[baby] = drop(std::move(gamma), gamma_towers);
+            gamma = std::move(next);
+        }
+
+        Tiles outputs;
+        std::vector<double> coefficients(slots);
+        for (uint32_t tile = 0; tile < tiles; ++tile) {
+            const auto* diagonals = plan.diagonals.data() + tile * width * width * rows;
+            Ciphertext<DCRTPoly> sum;
+            for (uint32_t giant = width / babies; giant-- > 0;) {
+                if (sum) {
+                    sum = rotate(sum, dense_rotations[1], dense_towers, 2, big(dense_towers));
+                }
+                for (uint32_t baby = 0; baby < babies; ++baby) {
+                    const auto* diagonal = diagonals + (giant * babies + baby) * width * rows;
+                    if (std::none_of(diagonal, diagonal + width * rows, [](double x) { return x != 0; })) {
+                        continue;
+                    }
+                    for (uint32_t feature = 0; feature < width; ++feature) {
+                        std::copy_n(diagonal + feature * rows, rows, coefficients.begin() + feature * rows_per_lane);
+                    }
+                    add(sum, multiply(inputs[baby], coefficients, dense_towers, scale(dense_towers)), dense_towers);
+                }
+            }
+            outputs[tile] = drop(std::move(sum), dense_towers);
+        }
+        inputs = {};
+        for (uint32_t tile = 0; tile < tiles; ++tile) {
+            const auto bias = plan.biases.begin() + tile * slots;
+            auto plain = context_->MakeCKKSPackedPlaintext(std::vector<double>(bias, bias + slots), 1,
+                                                          level(projected_towers), nullptr, slots);
+            context_->EvalAddInPlace(outputs[tile], plain);
+            check(outputs[tile], projected_towers, 1, scale(projected_towers));
+        }
+        return outputs;
+    }
+
+    // The output is the repeated raw append. Drop once for each Q and V
+    // append. K may instead stay raw through addition of same-scale appends;
+    // its score operand is a separately owned copy passed to drop_repack.
+    Ciphertext<DCRTPoly> repack(const Tiles& tiles, q54_project::Lane lane) const {
+        using namespace q54_project;
+        keys_.require_projection_keys(context_, phase_, KeyStage::Repack, repack_rotations);
+        const auto route = routes.at(static_cast<std::size_t>(lane));
+        const auto shape = q54_phase_shape(phase_);
+        const auto& source = tiles.at(route.tile);
+        check(source, projected_towers, 1, scale(projected_towers));
+        Ciphertext<DCRTPoly> trimmed;
+        if (route.towers != projected_towers) {
+            trimmed = context_->GetScheme()->LevelReduceInternal(source, projected_towers - route.towers);
+            check(trimmed, route.towers, 1, scale(projected_towers));
+        }
+        const auto& input = trimmed ? trimmed : source;
+        const auto correction = scale(route.towers) / scale(projected_towers);
+        require(std::abs(correction - 1) < 1e-4, "wrong modeled Q54 repack scale correction");
+        const auto gain = route.gain * correction;
+        std::array<std::vector<double>, stride + rows_per_lane> masks;
+        for (uint32_t destination = 0; destination < stride; ++destination) {
+            const auto routed = q54_project::move(route, destination, shape.rows, shape.prefix);
+            if (!routed.active) {
+                continue;
+            }
+            auto& mask = masks[routed.offset];
+            if (mask.empty()) {
+                mask.resize(slots);
+            }
+            for (uint32_t feature = 0; feature < features; ++feature) {
+                mask[feature * stride + routed.source] = gain;
+            }
+        }
+
+        const auto towers = route.towers;
+        const auto product = big(towers);
+        Ciphertext<DCRTPoly> sum;
+        for (uint32_t giant = masks.size() / rows_per_lane; giant-- > 0;) {
+            if (sum) {
+                sum = rotate(sum, repack_rotations[2], towers, 2, product);
+            }
+            for (uint32_t baby = 0; baby < rows_per_lane; ++baby) {
+                const auto& mask = masks[giant * rows_per_lane + baby];
+                if (mask.empty()) {
+                    continue;
+                }
+                auto term = multiply(input, mask, towers, scale(projected_towers));
+                for (uint32_t turn = 0; turn < baby; ++turn) {
+                    term = rotate(term, repack_rotations[1], towers, 2, product);
+                }
+                add(sum, std::move(term), towers);
+            }
+        }
+        sum = rotate(sum, repack_rotations[0], towers, 2, product);
+        if (route.lane_offset) {
+            sum = rotate(sum, repack_rotations[2], towers, 2, product);
+        }
+        add(sum, rotate(sum, repack_rotations[3], towers, 2, product), towers);
+        return sum;
+    }
+
+    Ciphertext<DCRTPoly> drop_repack(Ciphertext<DCRTPoly> repeated, q54_project::Lane lane) const {
+        return drop(std::move(repeated), q54_project::routes.at(static_cast<std::size_t>(lane)).towers);
+    }
+
+    void append_raw_key(Ciphertext<DCRTPoly>& resident, Ciphertext<DCRTPoly> append) const {
+        keys_.require_projection_keys(context_, phase_, KeyStage::Repack, q54_project::repack_rotations);
+        require(static_cast<bool>(resident) == (phase_ != 0), "wrong modeled Q54 raw K append");
+        add(resident, std::move(append), q54_project::projected_towers);
+    }
+
+    Ciphertext<DCRTPoly> key_for_score(const Ciphertext<DCRTPoly>& resident) const {
+        const auto towers = q54_project::projected_towers;
+        check(resident, towers, 2, big(towers));
+        return drop(resident->Clone(), towers);
+    }
+
+private:
+    static uint32_t level(uint32_t towers) { return q54_source_towers - towers; }
+    double scale(uint32_t towers) const { return crypto_->GetScalingFactorReal(level(towers)); }
+    double big(uint32_t towers) const { return crypto_->GetScalingFactorRealBig(level(towers)); }
+
+    void check(const Ciphertext<DCRTPoly>& value, uint32_t towers, uint32_t degree, double metadata) const {
+        require(value && value.use_count() == 1 && value->GetKeyTag() == keys_.tag(),
+                "wrong modeled Q54 projection owner or key epoch");
+        check_packed_ciphertext_state(context_, value, towers, degree, metadata, true);
+    }
+
+    Ciphertext<DCRTPoly> drop(Ciphertext<DCRTPoly> value, uint32_t towers) const {
+        check(value, towers, 2, big(towers));
+        context_->GetScheme()->ModReduceInternalInPlace(value, 1);
+        check(value, towers - 1, 1, scale(towers - 1));
+        return value;
+    }
+
+    Ciphertext<DCRTPoly> rotate(const Ciphertext<DCRTPoly>& input, int32_t rotation,
+                               uint32_t towers, uint32_t degree, double metadata) const {
+        check(input, towers, degree, metadata);
+        auto result = context_->EvalRotate(input, rotation);
+        check(result, towers, degree, metadata);
+        return result;
+    }
+
+    Ciphertext<DCRTPoly> multiply(const Ciphertext<DCRTPoly>& input, const std::vector<double>& coefficients,
+                                 uint32_t towers, double input_scale) const {
+        check(input, towers, 1, input_scale);
+        const auto plain = context_->MakeCKKSPackedPlaintext(coefficients, 1, level(towers), nullptr, refresh_slots);
+        require(plain->GetLevel() == level(towers) && plain->GetNoiseScaleDeg() == 1 &&
+                    plain->GetScalingFactor() == scale(towers) &&
+                    plain->GetElement<DCRTPoly>().GetNumOfElements() == towers &&
+                    plain->GetElement<DCRTPoly>().GetFormat() == Format::EVALUATION,
+                "wrong modeled Q54 multiply plaintext");
+        // FLEXIBLEAUTO records the nominal big scale. For V the physical
+        // product is A44*A25: level restriction does not change physical
+        // scale, and only the mask's coefficients compensate A25/A44.
+        auto term = context_->EvalMult(input, plain);
+        check(term, towers, 2, big(towers));
+        return term;
+    }
+
+    void add(Ciphertext<DCRTPoly>& sum, Ciphertext<DCRTPoly> term, uint32_t towers) const {
+        check(term, towers, 2, big(towers));
+        if (!sum) {
+            sum = std::move(term);
+            return;
+        }
+        check(sum, towers, 2, big(towers));
+        context_->EvalAddInPlace(sum, term);
+        check(sum, towers, 2, big(towers));
+    }
+
+    const CryptoContext<DCRTPoly>& context_;
+    const ContinuationKeys& keys_;
+    const uint32_t phase_;
+    const std::shared_ptr<CryptoParametersCKKSRNS> crypto_;
+};
+
 void append_u16_le(std::string& bytes, uint16_t word) {
     bytes.push_back(static_cast<char>(word & 0xff));
     bytes.push_back(static_cast<char>(word >> 8));
@@ -5036,6 +5338,15 @@ extern "C" int pllm_openfhe_probe_generated_q54_evaluator(int plan, int scratch,
     } catch (...) {
         return 1;
     }
+}
+
+// Reserved standalone ABI. Refuse before adopting descriptors or doing IO.
+extern "C" int pllm_openfhe_probe_generated_q54_delayed_attention_client(int, int) noexcept {
+    return 1;
+}
+
+extern "C" int pllm_openfhe_probe_generated_q54_delayed_attention_evaluator(int, int, int, int) noexcept {
+    return 1;
 }
 #endif
 
