@@ -1340,3 +1340,45 @@ ongoing (1 GiB), RSS (8 GiB) and disk (3 GiB) limits passed with normal
 pressure and zero swap-use or Mach swapout growth. The group retired,
 the monitor joined, scratch stayed empty and source/install/input pins
 held. Evidence: `target/q54-ssa15-allocation-parser.F2NSH9Z2/`.
+
+### Linked no-key RMS alignment parity
+
+At frozen `a75e4a106044f38217afea9b28b3dfedb403b5d2`, native sources
+matched reviewed `5910620ee3bc5af31dce644ef3f8f5a04a45bf27`. The single
+supervised link above used serial unreduced native64 static OpenFHE
+1.6.1 (`b59e1f291965f14fbee5172cd83a20f5b856204f`) and emitted no
+warnings. The arm64 executable used only libc++ and libSystem
+dynamically; SHA-256:
+`7c54c7c9cfd84af2e19a2f3a6a7cbce1e02f66aa5205f111f2e0e62d18d07709`.
+
+```sh
+/usr/bin/timeout -k 10 600 "$run/q54-parser" check_generated_q54_rms_alignment "$PWD/target/q54-parity.tbyPbP9N/inputs/provider.plan"
+```
+
+Both commands exited zero with empty stderr. The sole parser invocation
+emitted exactly `PASS check_generated_q54_rms_alignment` followed by LF
+and EOF. It consumed the mode-`0400`, 107,584,483 B provider plan to exact
+EOF; plan SHA-256:
+`836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd`.
+
+The fixture bound eight alignment edges (SSA 39, 40, 44, 52, 60, 62,
+66 and 71) in all three Norm phases. For each edge it checked all
+131,072 coefficients of both synthetic components through stock
+OpenFHE's first retained prime (`q0`), including centered remainder
+recovery and agreement with the borrowed divisor limb. SSA 71 repeated
+with six discarded limbs zeroed instead of poisoned. Key registries
+stayed empty. This qualifies the `q0` coefficient check; parity across
+all retained limbs, native memory fit and encrypted accuracy remain
+unverified.
+
+| Local supervised operation | Elapsed (s) | Peak sampled aggregate RSS (B) | Minimum sampled availability (B) | Free scratch disk at entry (B) |
+| --- | ---: | ---: | ---: | ---: |
+| Link | 9.242 | 565,739,520 | 13,441,236,992 | 20,372,340,736 |
+| RMS alignment parser | 4.500 | 1,338,310,656 | 12,954,009,600 | 20,364,447,744 |
+
+Both passed the 9,219,061,234 B launch floor, 1 GiB ongoing floor,
+8 GiB sampled RSS cap and 3 GiB disk floor at 100 ms sampling. Pressure
+stayed normal; swap-use and Mach swapout growth were zero. Both process
+groups retired, both monitors joined without cleanup errors, scratch
+was empty, and source, install, plan and binary pins held. Reports:
+`target/q54-rms-alignment.1ieznfYK/`.
