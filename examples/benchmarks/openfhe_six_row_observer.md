@@ -226,6 +226,22 @@ energy domain and 54 → 45 tower path. Input RMSNorm uses 101 of 128
 operations and peaks at 505 of 671 logical live towers. The post-attention
 RMSNorm check still includes upstream error.
 
+On 2026-12-14, launcher `d7baf938` with frozen root `6d0f2ed4` passed
+binding and the same-input generated controls. One supervised run with
+both refinements on the trained Qwen layer-0 slice returned
+`delayed-clear-pass` (exit zero, empty stderr, worker retired). Both runs
+checked six residual rows and 24,576 terminal slots. Maxima rounded up:
+
+| Clear input | Residual L2 upper | RMS row relative L2 | MLP all-slot absolute error |
+| --- | ---: | ---: | ---: |
+| Generated seed 643 | 2.20e-10 | 1.70e-8 | 3.40e-8 |
+| Trained layer 0 | 8.14e-8 | 3.57e-8 | 2.32e-8 |
+| Limit | < 0.001 | ≤ 1e-7 | ≤ 5e-5 |
+
+The combined profile clears the trained RMS check that refined attention
+alone failed. The four native Mode 8 coefficient refusals still apply;
+this replay measures clear arithmetic only.
+
 ## Six-row comparison fixture on main
 
 `openfhe_six_row_comparison.py` takes one already-issued descriptor tuple,
