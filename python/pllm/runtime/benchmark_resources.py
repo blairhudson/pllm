@@ -437,7 +437,7 @@ class _ControlledEntry:
                    or not self.historycomplete or getattr(scope, "discovery_unknown", False)
                    or (started and not (joined and exited)))
         cleanup = {name: phase(self.records[name])
-                   for name in ("retire", "monitor_stop", "monitor_join", "releaseprep")}
+                   for name in ("retire", "monitor_stop", "monitor_join", "monitor_exit", "releaseprep")}
         launches = []
         owner = self.launches
         # The Q54 build has at most five stages and Mode 8 has two children.
@@ -468,6 +468,7 @@ class _ControlledEntry:
                                   and all(acknowledged(phase(owner.records[name]))
                                           for name in ("stdin", "stdout", "stderr")))
                 # Report the recorded scope state separately from evidence sufficiency.
+                # A physical join can succeed after a failed monitor exit record.
                 unknown = (unknown or state != "RELEASED" or not started or not acknowledged(wait)
                            or getattr(scope, "discovery_in_progress", False)
                            or getattr(scope, "custody_incomplete", False)

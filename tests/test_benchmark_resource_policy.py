@@ -721,7 +721,8 @@ def machine(monkeypatch, request):
             hook = state.hooks.get("join")
             if hook: hook()
             self.alive = False
-            state.scope.monitor_exited = True
+            entry = state.scope._scopefull
+            entry.attempt(entry.records["monitor_exit"])
         def is_alive(self): return self.alive
 
     class Event:
@@ -1985,7 +1986,9 @@ def test_q54_exact_exit_and_reserved_retirement(machine, monkeypatch, fault):
     assert not any(event[0] == "wait" for event in m.events if isinstance(event, tuple))
 
 
-@pytest.mark.parametrize("fault", ["nonzero", "missing_birth", "lost_reap", "missing_monitor_exit", "overflow"])
+@pytest.mark.parametrize("fault", [
+    "nonzero", "missing_birth", "lost_reap", "missing_monitor_exit", "failed_monitor_exit", "overflow",
+])
 def test_ckks_exact_child_failure_custody_projection(machine, monkeypatch, capsys, fault):
     m = machine
     scope = m.scope
@@ -2067,6 +2070,8 @@ def test_ckks_exact_child_failure_custody_projection(machine, monkeypatch, capsy
             except resources.ResourcePolicyViolation as error:
                 launch_errors.append(error)
                 raise
+        if fault == "failed_monitor_exit":
+            entry.attempt(entry.records["monitor_exit"])
         raise original
 
     with pytest.raises(RuntimeError) as raised:
@@ -2095,6 +2100,14 @@ def test_ckks_exact_child_failure_custody_projection(machine, monkeypatch, capsy
     assert evidence["cleanup"]["retire"]["ack"] is not unresolved
     assert [launch["pid"] for launch in evidence["launches"]] == expected_pids
     ack = {"started": True, "ack": True, "error": False}
+    assert evidence["monitor"] == {"start_attempted": True, "joined": True,
+                                   "exited": fault != "missing_monitor_exit"}
+    assert evidence["cleanup"]["monitor_exit"] == {
+        "missing_monitor_exit": {"started": False, "ack": False, "error": False},
+        "failed_monitor_exit": {"started": True, "ack": False, "error": True},
+    }.get(fault, ack)
+    if fault == "failed_monitor_exit":
+        assert evidence["cleanup"]["monitor_join"] == ack
     for launch in evidence["launches"]:
         pid = launch["pid"]
         missing_birth = pid == 201 and fault == "missing_birth"
@@ -2113,7 +2126,7 @@ def test_ckks_exact_child_failure_custody_projection(machine, monkeypatch, capsy
 @pytest.mark.parametrize("fault, state", [
     ("nonzero", "RELEASED"), ("lost_anchor", "QUARANTINED"), ("lost_reap", "QUARANTINED"),
     ("group_permission", "QUARANTINED"), ("missing_birth", "QUARANTINED"),
-    ("missing_exit", "RELEASED"), ("live_after_join", "QUARANTINED"),
+    ("missing_exit", "RELEASED"), ("failed_monitor_exit", "RELEASED"), ("live_after_join", "QUARANTINED"),
     ("interrupted", "UNKNOWN"), ("overflow", "RELEASED"),
     ("projection", "UNKNOWN"), ("sink", None),
 ])
@@ -2195,6 +2208,8 @@ def test_ckks_isolated_failure_custody_projection(machine, monkeypatch, capsys, 
         count = 6 if fault == "overflow" else 2
         for index in range(count):
             launch(201 + index, last=index == count - 1)
+        if fault == "failed_monitor_exit":
+            entry.attempt(entry.records["monitor_exit"])
         raise original
 
     with pytest.raises(subprocess.CalledProcessError) as raised:
@@ -2221,7 +2236,7 @@ def test_ckks_isolated_failure_custody_projection(machine, monkeypatch, capsys, 
         return
     assert evidence["controller_pid"] == 100
     assert evidence["launch_overflow"] is (fault == "overflow")
-    assert evidence["unknown"] is (fault != "nonzero")
+    assert evidence["unknown"] is (fault not in {"nonzero", "failed_monitor_exit"})
     launches = evidence["launches"]
     assert [launch["pgid"] for launch in launches] == (
         [206, 205, 204, 203, 202] if fault == "overflow" else [202, 201])
@@ -2237,6 +2252,8 @@ def test_ckks_isolated_failure_custody_projection(machine, monkeypatch, capsys, 
                                    "exited": fault not in {"live_after_join", "missing_exit"}}
     if fault in {"live_after_join", "missing_exit"}:
         assert evidence["cleanup"]["monitor_join"] == {"started": True, "ack": True, "error": True}
+    if fault == "failed_monitor_exit":
+        assert evidence["cleanup"]["monitor_exit"] == {"started": True, "ack": False, "error": True}
     if fault == "nonzero":
         assert evidence["history_complete"] and not evidence["incomplete"]
         assert all(phase == {"started": True, "ack": True, "error": False}
