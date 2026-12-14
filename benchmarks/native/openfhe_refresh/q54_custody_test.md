@@ -225,13 +225,30 @@ PY
 chmod 400 "$run/inputs/provider.plan" "$run/inputs/client.fixture"
 ```
 
-For the public rounding check, set `selector=check_generated_q54_rms_rounding`
-instead. It reads only the pinned provider plan. Each of the 102 input RMS
+For the original eight alignment sites, set `selector=check_generated_q54_rms_alignment`.
+For the public rounding check, set `selector=check_generated_q54_rms_rounding`.
+Both read only the pinned provider plan. In the rounding check each of the 102 input RMS
 sites uses a synthetic two-component operand with constant coefficients on
 opposite sides of the centered rounding boundary. The evaluator's in-place
 stock drop must preserve retained backing and agree with the observer's Q0
 quotients. A changed second-component word must fail. This checks linkage
 and scale metadata, not the distribution of live encrypted errors.
+
+For the refined schedules, generate the two plans in a **fresh** pytest
+directory (pytest clears its base directory):
+
+```sh
+test ! -e "$run/refined"
+OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
+  "$PYTHON_BIN" -m pytest -q tests/test_openfhe_q54_refined_parser.py --basetemp "$run/refined"
+```
+
+The two refined parser selectors validate all three phases. The corresponding
+`rms_alignment` selectors also require the same ordered alignment schedule in
+each phase before replaying its 23 sites once against stock OpenFHE. They
+compare the explicit clone path in operand order, including SSA45's right
+operand, using synthetic RNS values without keys. This does not measure
+encrypted error or the live evaluator's peak memory.
 
 The prefix, tail and reply retirement checks create synthetic RNS operands in
 the fixture and take no positional inputs. Set only the separately
@@ -273,13 +290,18 @@ from examples.benchmarks import openfhe_ckks_continuation as ckks
 run, binary = map(Path, sys.argv[1:3])
 scratch = run / "scratch"
 selector = sys.argv[4]
-if selector in ("check_q54_generated_parser", "check_generated_q54_rms_rounding"):
+if selector in ("check_q54_generated_parser", "check_generated_q54_rms_rounding",
+                "check_generated_q54_rms_alignment"):
     inputs = (
         (run / "inputs/provider.plan", "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd"),
         (run / "inputs/client.fixture", "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745"),
     )
-    if selector == "check_generated_q54_rms_rounding":
+    if selector != "check_q54_generated_parser":
         inputs = inputs[:1]
+elif selector in ("check_generated_q54_refined_parser", "check_generated_q54_refined_k1_rms_alignment"):
+    inputs = ((run / "refined/refined.plan", "defe6d23385dcea82a950f83b6ec422387a8deb6f239caeff9f84a1e2a5adf69"),)
+elif selector in ("check_generated_q54_refined_k4_parser", "check_generated_q54_refined_k4_rms_alignment"):
+    inputs = ((run / "refined/refined_k4.plan", "845d2755b0de13c06073515a7dd25978a6ef4f283687a9fd949be0ed73ca4bec"),)
 elif selector in ("check_generated_q54_prefix_boundaries", "check_generated_q54_tail_boundaries",
                    "check_generated_q54_reply_retirement"):
     inputs = ()
