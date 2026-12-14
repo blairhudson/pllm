@@ -7,6 +7,9 @@ These are conditional backing counts, not native allocation, RSS, numerical,
 or admission evidence. Initial key ingress, unrelated caller state, and
 allocator/NTT/encoder internals are out of scope.
 
+The opt-in raw V prefix proposal retains Q25/2 alongside raw K44/2.
+Attention gets independently rounded clones of the accumulated prefixes.
+
 Strict charges simultaneous arithmetic plus HYBRID against 416 MiB.
 Split gives HYBRID the existing 296 MiB key-import slot, which is only
 available because stage replacement and arithmetic never overlap. Both
@@ -14,6 +17,7 @@ charge imports against that slot and exclude the installed key registry,
 which has its own reservation.
 """
 
+import argparse
 from dataclasses import dataclass
 from itertools import zip_longest
 
@@ -26,6 +30,7 @@ LIMB = measurement.LIMB_BYTES
 SLOT_BYTES = U.SLOTS * 8
 CODEC_BYTES = 4096  # Existing custody polynomial writer/reader or preverify block.
 KV_FRAME_BYTES = 2 * (44 + 24) * LIMB + 16  # Two records; each has one u64 scale.
+RAW_KV_FRAME_BYTES = 2 * (44 + 25) * LIMB + 16
 HYBRID_CAP = rms.KEY_COEFFICIENT_BYTES
 TOWER_CAP = measurement.TOWER_CAP
 SCRATCH_CAP = measurement.SCRATCH_CAP
@@ -180,6 +185,11 @@ class _Phase:
         self.site(name, state)
         return self.trace.add("other", CODEC_BYTES)
 
+    def clone(self, owned, name):
+        self.site(name, (owned.towers, owned.degree))
+        self.trace.use(owned.ids)
+        return self.publish(self.pair(owned.towers, owned.degree))
+
     def replace_keys(self, name, before, after, owners):
         t = self.trace
         self.site(f"{name}_retire", tuple(sorted(before - after, key=_key_index)))
@@ -194,7 +204,7 @@ class _Phase:
         self.site(f"{name}_ready", tuple(sorted(after, key=_key_index)))
         t.mode("keys_ready")
 
-    def run(self, rows, prefix, final):
+    def run(self, rows, prefix, final, *, raw_prefix=False):
         t = self.trace
         self.site("projection_exit", (44, 1))
         q_tile, kv_tile = (self.publish(self.pair(44, 1)) for _ in range(2))
@@ -208,19 +218,22 @@ class _Phase:
         key_append = self.route(kv_tile, "k", rows, prefix)
         value_append = self.route(kv_tile, "v", rows, prefix)
         t.retire(*kv_tile.ids)
-        value_append = self.drop(value_append, "v_drop")
+        if not raw_prefix:
+            value_append = self.drop(value_append, "v_drop")
 
         key = value = None
         if self.phase:
+            key_state = (key_append.towers, key_append.degree)
+            value_state = (value_append.towers, value_append.degree)
             self.site("restore_once", (prefix - 1, prefix))
             t.mode("restore")
-            for q, degree in ((44, 2), (24, 1)):
-                t.retire(self.custody("restore_preverify", (q, degree)))
-            codec = self.custody("restore_key_decode", (44, 2))
-            key = self.pair(44, 2)
+            for state in (key_state, value_state):
+                t.retire(self.custody("restore_preverify", state))
+            codec = self.custody("restore_key_decode", key_state)
+            key = self.pair(*key_state)
             t.retire(codec)
-            codec = self.custody("restore_value_decode", (24, 1))
-            value = self.pair(24, 1)
+            codec = self.custody("restore_value_decode", value_state)
+            value = self.pair(*value_state)
             t.retire(codec)
             self.site("restore_close")
             t.mode("close_spool")
@@ -230,16 +243,17 @@ class _Phase:
             self.publish(key)
             self.publish(value)
         key = self.add(key, key_append, "key_append_raw")
-        value = self.add(value, value_append, "value_append")
+        value = self.add(value, value_append, "value_append_raw" if raw_prefix else "value_append")
 
-        self.site("score_clone", (44, 2))
-        t.use(key.ids)
-        score = self.publish(self.pair(44, 2))
-        score = self.drop(score, "score_drop")
+        score = self.drop(self.clone(key, "score_clone"), "score_drop")
+        attention_value = value
+        if raw_prefix:
+            attention_value = self.drop(self.clone(value, "value_clone"), "value_prefix_drop")
         self.site("odd_root_exit")
         t.retire(self.rounding)
         if not final:
-            for name, member in (("seal_raw_key", key), ("seal_value", value)):
+            value_seal = "seal_raw_value" if raw_prefix else "seal_value"
+            for name, member in (("seal_raw_key", key), (value_seal, value)):
                 codec = self.custody(name, (member.towers, member.degree))
                 t.use(member.ids)
                 t.retire(codec)
@@ -247,7 +261,10 @@ class _Phase:
             t.mode("seal")
         self.site("retire_raw_key", (44, 2))
         t.retire(*key.ids)
-        owners = q0.ids + q1.ids + score.ids + value.ids
+        if raw_prefix:
+            self.site("retire_raw_value", (25, 2))
+            t.retire(*value.ids)
+        owners = q0.ids + q1.ids + score.ids + attention_value.ids
         self.replace_keys("attention_keys", REPACK_KEYS, ATTENTION_KEYS, owners)
         self.site("attention_entry", (43, 43, 43, 24))
         t.use(owners)
@@ -256,7 +273,7 @@ class _Phase:
         t.retire(*owners)
 
 
-def generated_events():
+def generated_events(*, raw_prefix=False):
     trace = rms._Trace()
     public = measurement.public_profile()
     profile = repack._profile(public)
@@ -265,7 +282,9 @@ def generated_events():
     if ODD_ROOT_BYTES != measurement.OBSERVER_BYTES:
         raise ValueError("odd-root arena does not match the observer reservation")
     for phase, (rows, prefix) in enumerate(U.TWO_DECODE_SHAPES):
-        _Phase(trace, phase, public).run(rows, prefix, phase == len(U.TWO_DECODE_SHAPES) - 1)
+        _Phase(trace, phase, public).run(
+            rows, prefix, phase == len(U.TWO_DECODE_SHAPES) - 1, raw_prefix=raw_prefix,
+        )
     return tuple(trace.events)
 
 
@@ -292,11 +311,12 @@ class Result:
                 and max(self.peaks.hybrid, self.peaks.key_import) <= HYBRID_CAP)
 
 
-def replay(events=None):
-    expected = generated_events()
+def replay(events=None, *, raw_prefix=False):
+    expected = generated_events(raw_prefix=raw_prefix)
     if events is not None:
-        for want, got in zip_longest(expected, events):
-            if got is not None:
+        missing = object()
+        for want, got in zip_longest(expected, events, fillvalue=missing):
+            if got is not missing:
                 rms._check_event_types(got)
             if got != want:
                 raise ValueError("repack owner, operation, or custody order differs")
@@ -307,6 +327,7 @@ def replay(events=None):
     totals = dict.fromkeys(("live", "arithmetic", "hybrid", "key_import"), 0)
     pending_ct = 0
     spool = None
+    frame_bytes = RAW_KV_FRAME_BYTES if raw_prefix else KV_FRAME_BYTES
     results = []
     for event in expected:
         site = event.site
@@ -356,14 +377,20 @@ def replay(events=None):
         if usage.strict_scratch > result["strict_peak"]:
             result.update(strict_peak=usage.strict_scratch, strict_site=site)
         result["peaks"] = rms._maxima(result["peaks"], usage)
-        result["spool_peak"] = max(result["spool_peak"], KV_FRAME_BYTES if spool is not None else 0)
+        result["spool_peak"] = max(result["spool_peak"], frame_bytes if spool is not None else 0)
     assert not live and spool is None and not any(totals.values()) and not pending_ct
     return tuple(Result(U.TWO_DECODE_SHAPES[result.pop("phase")], **result) for result in results)
 
 
 def main():
-    print("Conditional CPU backing replay; no native measurements or admission.")
-    for result in replay():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--raw-prefix", action="store_true", help="Replay the CPU-only raw K/V prefix proposal.")
+    args = parser.parse_args()
+    if args.raw_prefix:
+        print("Conditional CPU backing replay of the raw V prefix proposal; no native measurements or admission.")
+    else:
+        print("Conditional CPU backing replay; no native measurements or admission.")
+    for result in replay(raw_prefix=args.raw_prefix):
         print(f"{result.shape}: {result.tower_peak}/{TOWER_CAP} towers at {result.tower_site.stage}; "
               f"strict {result.strict_peak / LIMB:.3f}/{SCRATCH_CAP / LIMB:g} MiB "
               f"at {result.strict_site.stage}, fits={result.strict_fits}; "

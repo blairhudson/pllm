@@ -11,8 +11,14 @@ def events():
     return model.generated_events()
 
 
-def test_repack_checks_actual_caps_with_rotation_carry(events):
-    reports = model.replay(events)
+@pytest.fixture(scope="module")
+def raw_events():
+    return model.generated_events(raw_prefix=True)
+
+
+@pytest.mark.parametrize("raw_prefix", [False, True])
+def test_repack_checks_actual_caps_with_rotation_carry(events, raw_events, raw_prefix):
+    reports = model.replay(raw_events if raw_prefix else events, raw_prefix=raw_prefix)
     assert [report.shape for report in reports] == [(4, 4), (1, 5), (1, 6)]
     assert model.TOWER_CAP == 430
     assert model.SCRATCH_CAP == 416 * model.LIMB
@@ -26,7 +32,7 @@ def test_repack_checks_actual_caps_with_rotation_carry(events):
         assert report.peaks.key_import == 296 * model.LIMB
         assert not report.strict_fits
         assert report.split_fits
-        assert report.spool_peak == 136 * model.LIMB + 16
+        assert report.spool_peak == (138 if raw_prefix else 136) * model.LIMB + 16
 
 
 @pytest.mark.parametrize("phase,key_giants", [(0, 8), (1, 6), (2, 5)])
@@ -172,3 +178,131 @@ def test_repack_rejects_changed_lifetimes(events, stage, action, mutation):
         altered[i] = replace(events[i], site=replace(events[i].site, prime=events[i].site.prime + 1))
     with pytest.raises(ValueError, match="repack owner, operation, or custody order differs"):
         model.replay(altered)
+
+
+def test_raw_prefix_custody_is_one_use(raw_events):
+    assert [(row.action, row.site.ssa, row.site.state) for row in raw_events
+            if row.action in {"restore", "seal"}] == [
+        ("seal", 0, (4, 5)), ("restore", 1, (4, 5)), ("seal", 1, (5, 6)), ("restore", 2, (5, 6)),
+    ]
+    for phase in (1, 2):
+        rows = [row for row in raw_events if row.site.ssa == phase]
+        decoded = [row for row in rows if row.action == "allocate"
+                   and row.site.stage in {"restore_key_decode", "restore_value_decode"} and row.kind != "other"]
+        close, = (row for row in rows if row.action == "close_spool")
+        restored = [row for row in rows if row.site.stage == "restore_publish"]
+        decoded_ids = [row.backing for row in decoded]
+        assert [row.backing for row in restored] == decoded_ids
+        assert all(row.action == "publish" and rows.index(row) > rows.index(close) for row in restored)
+        assert [row for row in rows[:rows.index(close)] if row.backing in decoded_ids] == decoded
+        assert [row.site.state for row in rows if row.site.stage == "restore_preverify"
+                and row.action == "allocate"] == [(44, 2), (25, 2)]
+        assert [(row.site.state, row.size // model.LIMB) for row in decoded] == [
+            ((44, 2), 86), ((44, 2), 1), ((44, 2), 1),
+            ((25, 2), 48), ((25, 2), 1), ((25, 2), 1),
+        ]
+
+
+@pytest.mark.parametrize("phase", [0, 1, 2])
+def test_raw_prefix_appends_clones_and_retires_independent_owners(raw_events, phase):
+    rows = [row for row in raw_events if row.site.ssa == phase]
+
+    def ids(stage, action):
+        return {row.backing for row in rows if row.site.stage == stage and row.action == action}
+
+    attention = ids("attention_entry", "use")
+    owners = [attention & ids(stage, "publish") for stage in (
+        "repack_q0_left_return", "repack_q1_lane_return", "score_clone", "value_clone",
+    )]
+    assert set.union(*owners) == attention
+    assert sum(map(len, owners)) == len(attention)
+    live = {}
+    peaks = Counter()
+    for row in rows:
+        if row.action == "allocate":
+            live[row.backing] = row.kind, row.size
+        elif row.action == "publish":
+            live[row.backing] = "payload", live[row.backing][1]
+        elif row.action == "retire":
+            del live[row.backing]
+        ct_bytes = sum(size for kind, size in live.values() if kind in {"payload", "operation_pair", "pre_drop"})
+        stage = row.site.stage
+        peaks[stage] = max(peaks[stage], ct_bytes)
+        if stage == "attention_entry":
+            assert live.keys() == attention
+            assert {kind for kind, _ in live.values()} == {"payload"}
+            assert [sum(live[backing][1] for backing in owner) for owner in owners] == [
+                2 * towers * model.LIMB for towers in (43, 43, 43, 24)
+            ]
+
+    assert peaks["restore_value_decode"] == (224 if phase else 0) * 2 * model.LIMB
+    assert peaks["score_clone"] == 199 * 2 * model.LIMB
+    assert peaks["value_clone"] == 223 * 2 * model.LIMB
+    assert not live
+
+    assert [row.site.stage for row in rows if row.kind == "drop"] == [
+        "q0_drop", "q0_drop", "q1_drop", "q1_drop",
+        "score_drop", "score_drop", "value_prefix_drop", "value_prefix_drop",
+    ]
+    for member, level, clone, drop, lane in (
+        ("key", 44, "score_clone", "score_drop", "k"),
+        ("value", 25, "value_clone", "value_prefix_drop", "v"),
+    ):
+        append = f"{member}_append_raw"
+        originals = ids(clone, "use")
+        assert len(originals) == (3 if phase else 4)
+        assert ids(f"retire_raw_{member}", "retire") == originals
+        assert ids(f"seal_raw_{member}", "use") == (originals if phase < 2 else set())
+        delta = ids(f"repack_{lane}_{'left' if lane == 'k' else 'lane'}_return", "publish")
+        assert len(delta) == 4
+        assert ids(append, "use") == delta | originals
+        assert ids(append, "retire") == (delta if phase else set())
+        expected_originals = {row.backing for row in rows if row.site.stage == f"restore_{member}_decode"
+                              and row.action == "allocate" and row.kind != "other"}
+        assert originals == (expected_originals if phase else delta)
+        assert all(row.site.state == (level, 2) for row in rows if row.site.stage == append)
+
+        clone_ids = ids(clone, "publish")
+        tails = ids(drop, "use")
+        assert len(clone_ids) == 3 and len(tails) == 2 and tails < clone_ids
+        centered = [row for row in rows if row.site.stage == f"{drop}_centered_check"]
+        assert [row.site.prime for row in centered] == [model.measurement.public_profile().q[level - 1][0]] * 2
+        arena, = ids("odd_root_enter", "allocate")
+        assert centered[0].backing == arena
+        assert centered[-1].backing == max(tails)  # c1 tail is allocated last.
+        assert set(row.backing for row in centered).isdisjoint(originals)
+        assert attention & clone_ids == clone_ids - tails
+        assert attention.isdisjoint(originals)
+    assert max(i for i, row in enumerate(rows) if row.site.stage == "retire_raw_value") < next(
+        i for i, row in enumerate(rows) if row.site.stage == "attention_keys_retire"
+    )
+
+
+@pytest.mark.parametrize(("stage", "action"), [
+    ("restore_once", "restore"),
+    ("restore_close", "close_spool"),
+    ("value_append_raw", "retire"),
+    ("value_prefix_drop_centered_check", "use"),
+    ("seal_raw_value", "use"),
+    ("retire_raw_value", "retire"),
+])
+def test_raw_prefix_rejects_tampered_trace(raw_events, stage, action):
+    index = next(i for i, row in enumerate(raw_events) if row.site.stage == stage and row.action == action)
+    if action == "restore":
+        altered = raw_events[:index] + (raw_events[index],) + raw_events[index:]
+    else:
+        altered = raw_events[:index] + raw_events[index + 1:]
+    with pytest.raises(ValueError, match="repack owner, operation, or custody order differs"):
+        model.replay(altered, raw_prefix=True)
+
+
+def test_raw_prefix_rejects_rounded_feedback_and_wrong_mode(events, raw_events):
+    target = next(i for i, row in enumerate(raw_events)
+                  if row.site.stage == "seal_raw_value" and row.action == "use")
+    rounded = next(row.backing for row in raw_events if row.site.stage == "value_clone" and row.action == "publish")
+    altered = raw_events[:target] + (replace(raw_events[target], backing=rounded),) + raw_events[target + 1:]
+    for trace in (altered, events):
+        with pytest.raises(ValueError, match="repack owner, operation, or custody order differs"):
+            model.replay(trace, raw_prefix=True)
+    with pytest.raises(ValueError, match="invalid RMS event type"):
+        model.replay(raw_events + (None,), raw_prefix=True)
