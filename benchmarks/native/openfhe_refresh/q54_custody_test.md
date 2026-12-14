@@ -366,6 +366,26 @@ Only leveled operations for public rotation-index lookup are enabled;
 PKE is disabled and evaluation-key registries must stay empty. No
 encrypted source, skip, KV or tail stage executes in this check.
 
+### Refined generated parser and alignment results
+
+At `118f0ca8`, both refined plans passed all three parser phases and
+matched stock OpenFHE at all 23 alignment sites per profile, including
+the right operand at SSA45. The original eight-site control also passed.
+The five key-free selectors ran serially under the supervisor above.
+
+| Selector | Sampled aggregate RSS peak (B) | Minimum available (B) |
+| --- | ---: | ---: |
+| `check_generated_q54_refined_parser` | 366,804,992 | 13,720,977,408 |
+| `check_generated_q54_refined_k4_parser` | 391,004,160 | 13,807,386,624 |
+| `check_generated_q54_rms_alignment` | 1,295,777,792 | 13,568,458,752 |
+| `check_generated_q54_refined_k1_rms_alignment` | 1,035,321,344 | 13,500,186,624 |
+| `check_generated_q54_refined_k4_rms_alignment` | 1,056,768,000 | 13,358,137,344 |
+
+Each returned the exact `PASS` line and exited zero. Swap used and
+swapouts showed no growth. All children retired and scratch was empty.
+These synthetic operands test alignment arithmetic, not trained encrypted
+accuracy or live evaluator memory.
+
 ### Frozen b32bf1cd generated-only results
 
 At `b32bf1cd7a683d51fbfc4a22a153a950d8c1f2d1` (tree
