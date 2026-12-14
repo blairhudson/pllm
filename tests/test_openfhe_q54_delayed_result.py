@@ -1,10 +1,13 @@
+import errno
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import copy, deepcopy
 from dataclasses import replace
 from pickle import dumps
 from struct import pack, pack_into, unpack_from
-from threading import Barrier
+from threading import Barrier, Event, current_thread
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,7 +17,7 @@ from examples.benchmarks import openfhe_ckks_continuation as ckks
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks import openfhe_six_row_comparison as comparison
-from pllm.runtime import host_swap
+from pllm.runtime import benchmark_resources, host_swap
 from pllm.runtime.benchmark_resources import ExecutionResourceScope
 
 
@@ -136,6 +139,11 @@ def test_delayed_quote_prices_spool_lifetimes_and_reply_staging(sealed_candidate
     subtotal = memory["rss_basis_bytes"] + memory["payload_allowance_bytes"]
     assert memory["estimated_peak_bytes"] == subtotal + (subtotal + 3) // 4 == 8_056_038_370
     assert memory["launch_available_bytes"] == 9_381_477_904
+    assert memory == upstream._delayed_live_memory_prequote()
+    policy = ckks.ckks_resource_policy(memory)
+    assert policy.ongoing_available_bytes == 1 << 30
+    assert policy.aggregate_rss_bytes == 8 << 30
+    assert policy.allowed_swap_growth_bytes == 0
 
 
 def test_delayed_preparation_refuses_short_headroom_before_generating_operands(monkeypatch):
@@ -147,11 +155,11 @@ def test_delayed_preparation_refuses_short_headroom_before_generating_operands(m
 
 
 def test_supervised_delayed_preflights_before_generation(tmp_path, monkeypatch):
-    required = upstream._delayed_preparation_quote()["memory"]["launch_available_bytes"]
+    required = upstream._delayed_live_memory_prequote()["launch_available_bytes"]
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: _host_sample(required - 1))
     monkeypatch.setattr(upstream, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(upstream, "_generated_composition_operands", lambda: pytest.fail("generated operands"))
-    monkeypatch.setattr(upstream, "supervise_ckks_control", lambda *args, **kwargs: pytest.fail("role supervision"))
+    monkeypatch.setattr(roles, "DarwinRefreshMemory", lambda **kwargs: pytest.fail("standalone memory path"))
     with pytest.raises(RuntimeError, match="available floor violated"):
         upstream._run_generated_q54_delayed_comparison("probe", "plan", tmp_path, timeout=60)
 
@@ -160,11 +168,100 @@ def test_delayed_preparation_refuses_quote_drift_before_replay(monkeypatch):
     tampered = upstream._delayed_preparation_quote()
     tampered["memory"]["payload_allowance_bytes"] -= 1
     monkeypatch.setattr(upstream, "_generated_composition_operands", lambda: (None, None, None))
-    monkeypatch.setattr(upstream, "_checked_generated_candidate", lambda *args: None)
+    monkeypatch.setattr(upstream, "_checked_generated_candidate", lambda *args, **kwargs: None)
     monkeypatch.setattr(upstream, "_delayed_attention_quote", lambda candidate: {"preparation": tampered})
     monkeypatch.setattr(comparison.SixRowComparison, "_prepare", lambda *args, **kwargs: pytest.fail("replay"))
     with pytest.raises(ValueError, match="preparation quote differs"):
         comparison._generated_delayed_comparison()
+
+
+@pytest.mark.parametrize("fault", ["live_quote", "preparation_coverage", "work_cutoff", "monitor"])
+def test_supervised_delayed_stops_during_preparation(sealed_candidate, tmp_path, monkeypatch, capsys, fault):
+    scopes = []
+    events = []
+    enclosure_active = Event()
+    monitor_veto = Event()
+    admission = upstream._delayed_attention_quote(sealed_candidate)
+    now = 100.0
+    observe = ExecutionResourceScope.observe
+
+    def snapshot():
+        row = _host_sample(16 << 30)
+        if enclosure_active.is_set():
+            row.update(swapout_pages=1, swapout_bytes=row["page_bytes"])
+        return row
+
+    def create_scope(policy):
+        scope = ExecutionResourceScope(policy, snapshot=snapshot, clock=lambda: now)
+        scopes.append(scope)
+        return scope
+
+    def sample(resources, **kwargs):
+        try:
+            return observe(resources, **kwargs)
+        except RuntimeError:
+            if enclosure_active.is_set() and current_thread() is resources.thread:
+                monitor_veto.set()
+            raise
+
+    def generate():
+        scope, = scopes
+        assert scope.thread.is_alive()
+        events.append("generated")
+        return None, None, None
+
+    def enclose(*args):
+        nonlocal now
+        scope, = scopes
+        events.append("enclosure")
+        if fault == "work_cutoff":
+            now = scope.child_work_deadline(scope.command_deadline) + 0.1
+            assert now < scope.command_deadline
+        elif fault == "monitor":
+            enclosure_active.set()
+            assert monitor_veto.wait(timeout=3)
+        else:
+            pytest.fail("drift reached replay preparation")
+
+    if fault == "live_quote":
+        admission["memory"]["launch_available_bytes"] += 1
+    elif fault == "preparation_coverage":
+        preparation = upstream._delayed_preparation_quote()
+        preparation["memory"]["estimated_peak_bytes"] = upstream._delayed_live_memory_prequote()[
+            "estimated_peak_bytes"
+        ] + 1
+        monkeypatch.setattr(upstream, "_delayed_preparation_quote", lambda: preparation)
+    if fault == "work_cutoff":
+        # Put work near the cutoff without spending the cleanup reserve.
+        now = 129.9
+
+    monkeypatch.setattr(upstream, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(upstream, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(benchmark_resources, "ExecutionResourceScope", create_scope)
+    monkeypatch.setattr(ExecutionResourceScope, "observe", sample)
+    monkeypatch.setattr(roles, "DarwinRefreshMemory", lambda **kwargs: pytest.fail("standalone memory path"))
+    monkeypatch.setattr(upstream, "_generated_composition_operands", generate)
+    monkeypatch.setattr(upstream, "_checked_generated_candidate", lambda *args, **kwargs: sealed_candidate)
+    monkeypatch.setattr(upstream, "_delayed_attention_quote", lambda candidate: admission)
+    monkeypatch.setattr(comparison.source, "enclose_fixed_tail", enclose)
+    monkeypatch.setattr(upstream, "_replay_candidate", lambda *args, **kwargs: pytest.fail("replay"))
+    monkeypatch.setattr(upstream, "_run_generated_q54_roles", lambda *args, **kwargs: pytest.fail("roles"))
+    monkeypatch.setattr(upstream, "_encode_report", lambda report: pytest.fail("report staging"))
+    errors = {
+        "live_quote": (ValueError, "differs from pre-preparation admission", ["generated"]),
+        "preparation_coverage": (ValueError, "does not cover preparation", []),
+        "work_cutoff": (benchmark_resources.ResourcePolicyViolation, "deadline expired",
+                        ["generated", "enclosure"]),
+        "monitor": (benchmark_resources.ResourcePolicyViolation, "swap", ["generated", "enclosure"]),
+    }
+    error, message, expected = errors[fault]
+    with pytest.raises(error, match=message):
+        upstream._run_generated_q54_delayed_comparison("probe", "plan", tmp_path, timeout=60)
+    assert events == expected
+    scope, = scopes
+    assert scope.monitor_joined and not scope.thread.is_alive()
+    assert scope._scopefull.launches is None
+    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize(("phase", "early_event", "late_event"), [
@@ -357,7 +454,6 @@ def comparison_frame():
     (None, None),
     ("short_disk", "insufficient temporary disk"),
     ("short_launch", "available floor violated"),
-    ("spent_work_budget", "deadline expired"),
     ("role_exit", "observed evaluator exit status"),
     ("dirty_scratch", "scratch is not empty"),
     ("publication", "failed publication"),
@@ -369,30 +465,39 @@ def test_supervised_delayed_uses_owned_admission_and_stages_privately(
     observed = []
     scopes = []
     prepared = []
-    clock = upstream.monotonic
-    # Price simulated expensive preparation against the same role deadline.
-    work_start = clock() - (45 if fault == "spent_work_budget" else 0)
-    clock_reads = iter((work_start,))
+    scratch_descriptors = []
+    work_start = upstream.monotonic()
+    generate = upstream._generated_composition_operands
     prepare = comparison._generated_delayed_comparison
     observe = ExecutionResourceScope.observe
     assess = comparison.SixRowComparison._assess_delayed_result
     encode = upstream._encode_report
 
-    def prepare_request():
-        request = prepare()
+    def generate_request():
+        scope, = scopes
+        assert scope.thread.is_alive()
+        assert not events
+        events.append("generated")
+        return generate()
+
+    def prepare_request(**kwargs):
+        request = prepare(**kwargs)
         prepared.append(request)
         events.append("prepared")
         return request
 
     def sample(resources, *, launch=False, _deadline=None, **kwargs):
         if launch:
-            assert events[0] == "prepared"
             observed.append((resources.policy, _deadline))
             if not scopes:
+                assert not events
                 scopes.append(resources)
-            if _deadline is not None and fault == "short_launch":
-                required = resources.policy.launch_available_bytes
-                resources.snapshot = lambda: _host_sample(required - 1)
+            else:
+                assert events == ["generated", "prepared"]
+                assert resources is scopes[0]
+                if fault == "short_launch":
+                    required = resources.policy.launch_available_bytes
+                    resources.snapshot = lambda: _host_sample(required - 1)
         return observe(resources, launch=launch, _deadline=_deadline, **kwargs)
 
     def check_disk(fd, floor):
@@ -406,6 +511,7 @@ def test_supervised_delayed_uses_owned_admission_and_stages_privately(
         assert probe == "probe" and path == "plan" and fixture is request.fixture
         assert pin == upstream._PROVIDER_PIN and floor == upstream.TRAINED_LIVE_SCRATCH_FLOOR
         assert mode == dict(diagnostics=True, fourfold=True, delayed_attention=True)
+        assert resources is scopes[0] and resources.thread.is_alive()
         assert resources.command_deadline == work_start + 60
         assert deadline == resources.child_work_deadline(resources.command_deadline)
         assert scratch_fd >= 3
@@ -418,18 +524,21 @@ def test_supervised_delayed_uses_owned_admission_and_stages_privately(
         return comparison_frame + b"\0"
 
     def assess_result(request, result):
-        assert events == ["prepared", "disk", "roles", "retired", "disk"]
+        assert events == ["generated", "prepared", "disk", "roles", "retired", "disk"]
         events.append("assessed")
         return assess(request, result)
 
     def stage_report(report):
+        assert scopes[0].thread.is_alive()
         events.append("staged")
         return encode(report)
 
     monkeypatch.setattr(upstream, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
-    monkeypatch.setattr(upstream, "monotonic", lambda: next(clock_reads, clock()))
+    monkeypatch.setattr(upstream, "monotonic", lambda: work_start)
+    monkeypatch.setattr(upstream, "_generated_composition_operands", generate_request)
     monkeypatch.setattr(comparison, "_generated_delayed_comparison", prepare_request)
+    monkeypatch.setattr(roles, "DarwinRefreshMemory", lambda **kwargs: pytest.fail("standalone memory path"))
     monkeypatch.setattr(ExecutionResourceScope, "observe", sample)
     monkeypatch.setattr(ExecutionResourceScope, "launch", lambda *args, **kwargs: pytest.fail("native launch"))
     monkeypatch.setattr(roles, "_measure_generated_q54_roles", measure)
@@ -437,6 +546,16 @@ def test_supervised_delayed_uses_owned_admission_and_stages_privately(
     monkeypatch.setattr(upstream, "_check_generated_q54_disk", check_disk)
     monkeypatch.setattr(comparison.SixRowComparison, "_assess_delayed_result", assess_result)
     monkeypatch.setattr(upstream, "_encode_report", stage_report)
+
+    open_scratch = upstream._generated_q54_scratch
+
+    @contextmanager
+    def track_scratch(path, resources):
+        with open_scratch(path, resources) as fd:
+            scratch_descriptors.append(fd)
+            yield fd
+
+    monkeypatch.setattr(upstream, "_generated_q54_scratch", track_scratch)
     if fault == "publication":
         def refuse_publication(resources):
             assert events[-1] == "staged"
@@ -462,16 +581,19 @@ def test_supervised_delayed_uses_owned_admission_and_stages_privately(
             assert "assessed" not in events and "staged" not in events
         if fault in ("short_disk", "short_launch", "role_exit"):
             assert prepared[0]._pending is None
+        if fault == "short_launch":
+            assert events == ["generated", "prepared"]
     scope, = scopes
-    assert scope.thread is not None and not scope.thread.is_alive()
+    assert scope.monitor_joined and not scope.thread.is_alive()
+    fd, = scratch_descriptors
+    with pytest.raises(OSError) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF
     policy = ckks.ckks_resource_policy(prepared[0]._delayed_role_quote()["memory"])
     assert scope.command_deadline == work_start + 60
     assert observed[0] == (policy, None)
-    if fault == "spent_work_budget":
-        assert observed == [(policy, None)] and events == ["prepared"]
-    else:
-        _, (role_policy, role_deadline) = observed
-        assert role_policy == policy and role_deadline < scope.command_deadline
+    _, (role_policy, role_deadline) = observed
+    assert role_policy == policy and role_deadline < scope.command_deadline
     assert capsys.readouterr().out == ""
 
 

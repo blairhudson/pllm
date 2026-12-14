@@ -31,9 +31,16 @@ class SixRowComparison:
         candidate = upstream._candidate(staged, binding, skip, tail_profile=upstream.TailProfile.CONTINUATION_PRE64)
         self._prepare(staged, binding, candidate)
 
-    def _prepare(self, staged, binding, candidate, *, admission=None, memory=None):
-        ideal = source.enclose_fixed_tail(staged, binding) if admission is not None else None
-        replay, boxes = upstream._replay_candidate(staged, binding, candidate.wire, candidate, ideal=ideal)
+    def _prepare(self, staged, binding, candidate, *, admission=None, check_work=None):
+        ideal = None
+        if admission is not None:
+            check_work()
+            ideal = source.enclose_fixed_tail(staged, binding)
+            check_work()
+        replay, boxes = upstream._replay_candidate(staged, binding, candidate.wire, candidate, ideal=ideal,
+                                                  check_work=check_work)
+        if check_work is not None:
+            check_work()
         clear = observer._project(replay)
         if clear["status"] != "deterministic-slack":
             raise ValueError(f"Q54 clear observer: {clear['status']}")
@@ -52,21 +59,26 @@ class SixRowComparison:
         self._source_sha256 = binding.sha256
         self._candidate_sha256 = candidate_sha256
         gamma, weights = (np.asarray(value, dtype=np.float64) for value in staged[4:6])
-        reference = tuple(upstream.tail_control._oracle(
-            upstream._packed_rows(phase.residual, phase.rows), gamma, weights, active_rows=phase.rows,
-        )[0] for phase in phases)
+        reference = []
+        for phase in phases:
+            if check_work is not None:
+                check_work()
+            terminals, _ = upstream.tail_control._oracle(
+                upstream._packed_rows(phase.residual, phase.rows), gamma, weights, active_rows=phase.rows,
+            )
+            reference.append(terminals)
         del gamma, weights
         delayed_clear = None
         if admission is not None:
-            memory.observe()
+            check_work()
             delayed_clear = upstream._checked_delayed_value_terminals(
-                staged, binding, candidate, self._fixture, ideal=ideal,
+                staged, binding, candidate, self._fixture, ideal=ideal, check_work=check_work,
             )
             for phase, actual, expected in zip(phases, delayed_clear, reference, strict=True):
                 upstream._terminal_metrics(actual, expected, phase.rows)
                 actual.setflags(write=False)
         self._lock = Lock()
-        self._pending = clear, phases, reference
+        self._pending = clear, phases, tuple(reference)
         self._delayed_clear = delayed_clear
         self._launch_identity = None
         self._launch_quote = admission
@@ -198,21 +210,31 @@ def generated_comparison():
     return comparison
 
 
-def _generated_delayed_comparison():
+def _generated_delayed_comparison(*, admitted_memory=None, check_work=None):
     """Prepare a private Mode 8 draw from one pinned generated snapshot."""
     preparation = upstream._delayed_preparation_quote()
-    memory = roles.DarwinRefreshMemory(quote=preparation["memory"])
-    memory.observe(launch=True)
+    if admitted_memory is None:
+        memory = roles.DarwinRefreshMemory(quote=preparation["memory"])
+        memory.observe(launch=True)
+        check_work = memory.observe
+    elif any(admitted_memory[key] < preparation["memory"][key] for key in (
+        "launch_available_bytes", "host_reserve_bytes", "estimated_peak_bytes",
+    )):
+        raise ValueError("generated Q54 delayed live memory does not cover preparation")
+
+    check_work()
     staged, binding, skip = upstream._generated_composition_operands()
-    memory.observe()
-    candidate = upstream._checked_generated_candidate(staged, binding, skip)
+    check_work()
+    candidate = upstream._checked_generated_candidate(staged, binding, skip, check_work=check_work)
     del skip
+    check_work()
     admission = upstream._delayed_attention_quote(candidate)
     if admission["preparation"] != preparation:
         raise ValueError("generated Q54 delayed preparation quote differs from admission")
-    memory.observe()
+    if admitted_memory is not None and admission["memory"] != admitted_memory:
+        raise ValueError("generated Q54 delayed live memory differs from pre-preparation admission")
     comparison = object.__new__(SixRowComparison)
-    comparison._prepare(staged, binding, candidate, admission=admission, memory=memory)
+    comparison._prepare(staged, binding, candidate, admission=admission, check_work=check_work)
     del staged, candidate
-    memory.observe()
+    check_work()
     return comparison

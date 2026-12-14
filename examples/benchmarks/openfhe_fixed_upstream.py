@@ -282,7 +282,7 @@ def generated_control():
     return operands, binding, operands[0][:, :WIDTH].copy()
 
 
-def _candidate(staged, binding, skip, *, tail_profile=None):
+def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None):
     if tail_profile is not None and tail_profile is not TailProfile.CONTINUATION_PRE64:
         raise ValueError("unknown fixed upstream tail profile")
     embeddings, gamma, projections, output, post_gamma, mlp_weights = _bind(staged, binding)
@@ -299,6 +299,8 @@ def _candidate(staged, binding, skip, *, tail_profile=None):
     parts = [manifest, pack("<4H", Q, P, SCALE_BITS, 0), bytes.fromhex(binding.sha256)]
     phases, quotes = [], []
     for ordinal, (rows, prefix) in enumerate(TWO_DECODE_SHAPES):
+        if check_work is not None:
+            check_work()
         start = prefix - rows
         active = slice(start, prefix)
         norm = normalization_plan(gamma, EPSILON, rows, input_towers=Q, rotation_keys=ROTATION_KEYS,
@@ -328,6 +330,8 @@ def _candidate(staged, binding, skip, *, tail_profile=None):
     parts.append(output_table)
     tail_plan = tail_ownership = None
     if tail_profile is not None:
+        if check_work is not None:
+            check_work()
         tail_plan = _continuation_tail_plan(post_gamma, mlp_weights)
         tail_ownership = _tail_ownership_model(tail_plan, quotes)
         parts.append(tail_plan.wire())
@@ -604,7 +608,7 @@ def discriminate(staged, binding, skip, serialized):
 
 
 def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False, early_value=False,
-                      delayed_value=False, ideal=None):
+                      delayed_value=False, ideal=None, check_work=None):
     wire, phases, output, embeddings, quotes = (
         candidate.wire, candidate.phases, candidate.output, candidate.embeddings, candidate.quotes,
     )
@@ -633,6 +637,8 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
     cache, resident_prefix, deficits = None, 0, []
     residual_boxes = []
     for ordinal, ((rows, prefix), parts) in enumerate(zip(TWO_DECODE_SHAPES, phases, strict=True)):
+        if check_work is not None:
+            check_work()
         if resident_prefix != prefix - rows:
             raise ValueError("stale fixed upstream resident KV")
         source, norm, table, attention, residual = parts
@@ -705,15 +711,18 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
 
 
 def _generated_q54_fourfold_clear(staged, binding, candidate, fixture, *, early_value=False,
-                                 delayed_value=False, ideal=None):
+                                 delayed_value=False, ideal=None, check_work=None):
     # The supervisor checks the external provider pin before this replay.
     _require_generated_payload(fixture, _CLIENT_PIN, "client fixture")
     replay, boxes = _replay_candidate(staged, binding, candidate.wire, candidate,
-                                     fourfold=True, early_value=early_value, delayed_value=delayed_value, ideal=ideal)
+                                     fourfold=True, early_value=early_value, delayed_value=delayed_value,
+                                     ideal=ideal, check_work=check_work)
     if replay["sha256"] != _CLEAR_PLAN or replay["status"] != "deterministic-slack":
         raise ValueError("generated Q54 fourfold residual enclosure differs")
     if delayed_value and tuple(row["position"] for row in replay["rows"]) != tuple(range(len(POSITIONS))):
         raise ValueError("generated Q54 delayed value row coverage differs")
+    if check_work is not None:
+        check_work()
     return _q54_fourfold_terminals(candidate.tail_plan, _residual_midpoints(tuple(box for _, box in boxes)))
 
 
@@ -741,10 +750,16 @@ def _generated_q54_delayed_value_clear(staged, binding, skip, fixture, *, select
     return delayed, tuple(phase["delayed_value_logical_attention"] for phase in candidate.quotes)
 
 
-def _checked_delayed_value_terminals(staged, binding, candidate, fixture, *, ideal=None):
-    original = _generated_q54_fourfold_clear(staged, binding, candidate, fixture, ideal=ideal)
+def _checked_delayed_value_terminals(staged, binding, candidate, fixture, *, ideal=None, check_work=None):
+    original = _generated_q54_fourfold_clear(staged, binding, candidate, fixture, ideal=ideal,
+                                            check_work=check_work)
+    if check_work is not None:
+        check_work()
     checks = [(phase["rms_coordinate"], phase["heads"]) for phase in candidate.quotes]
-    delayed = _generated_q54_fourfold_clear(staged, binding, candidate, fixture, delayed_value=True, ideal=ideal)
+    delayed = _generated_q54_fourfold_clear(staged, binding, candidate, fixture, delayed_value=True,
+                                           ideal=ideal, check_work=check_work)
+    if check_work is not None:
+        check_work()
     if checks != [(phase["rms_coordinate"], phase["heads"]) for phase in candidate.quotes]:
         raise ValueError("generated Q54 delayed value interval checks differ")
     _check_q54_clear_terminals(original, delayed, "delayed value")
@@ -863,10 +878,14 @@ def _generated_composition_operands():
     return staged, binding, embeddings[:, :WIDTH].copy()
 
 
-def _checked_generated_candidate(staged, binding, skip):
+def _checked_generated_candidate(staged, binding, skip, *, check_work=None):
     if binding.sha256 != _GENERATED_OPERAND or descriptor_operand_digest(staged) != _GENERATED_OPERAND:
         raise ValueError("generated Q54 operand digest differs")
-    candidate = _candidate(staged, binding, skip, tail_profile=TailProfile.CONTINUATION_PRE64)
+    if check_work is not None:
+        check_work()
+    candidate = _candidate(staged, binding, skip, tail_profile=TailProfile.CONTINUATION_PRE64, check_work=check_work)
+    if check_work is not None:
+        check_work()
     if len(candidate.wire) != _CLEAR_BYTES or sha256(candidate.wire).hexdigest() != _CLEAR_PLAN:
         raise ValueError("generated Q54 clear plan pin differs")
     return candidate
@@ -1152,6 +1171,13 @@ def _delayed_preparation_quote():
             "memory": refresh_memory_quote(GENERATED_PLAN_RSS_BYTES, peak)}
 
 
+def _delayed_live_memory_prequote():
+    """Reviewed generated Mode 8 budget, bound to the computed quote before replay."""
+    memory = refresh_memory_quote(5_624_561_664, 820_269_032)
+    memory["launch_available_bytes"] = 9_381_477_904
+    return memory
+
+
 def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENTS, assessment_bytes=0):
     """Model selector 8 disk, reply staging and comparison; no live admission."""
     if phase_events != _Q54_DELAYED_SPOOL_EVENTS:
@@ -1398,14 +1424,18 @@ def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, tim
         raise ValueError("generated Q54 benchmark requires Darwin and a positive timeout")
     started = monotonic()
     deadline = started + timeout
-    # Preparation preflights its own memory before generation. The role scope
-    # starts only once that preparation has bound the complete delayed quote.
-    comparison = _generated_delayed_comparison()
-    quote = comparison._delayed_role_quote()
-    scratch_floor = quote["minimum_scratch_disk_bytes"]
+    memory = _delayed_live_memory_prequote()
 
     def measure(resources):
         work_deadline = resources.child_work_deadline(deadline)
+
+        def check_work():
+            resources.remaining(work_deadline)
+            resources.check(deadline=work_deadline)
+
+        comparison = _generated_delayed_comparison(admitted_memory=memory, check_work=check_work)
+        quote = comparison._delayed_role_quote()
+        scratch_floor = quote["minimum_scratch_disk_bytes"]
         with _generated_q54_scratch(scratch_path, resources) as scratch_fd:
             _require_empty_q54_scratch(scratch_fd, "delayed attention")
             role_start = monotonic()
@@ -1418,15 +1448,13 @@ def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, tim
             # scratch custody before consuming the private result.
             _require_empty_q54_scratch(scratch_fd, "delayed attention")
             _check_generated_q54_disk(scratch_fd, scratch_floor)
-        resources.remaining(work_deadline)
-        resources.check(deadline=work_deadline)
+        check_work()
         report = comparison._assess_delayed_result(result)
-        resources.remaining(work_deadline)
-        resources.check(deadline=work_deadline)
+        check_work()
         return dict(report, preparation_seconds=role_start - started,
                     elapsed_seconds=monotonic() - role_start, admission_estimate=quote)
 
-    return supervise_ckks_control(measure, quote["memory"], deadline=deadline, stage_report=_encode_report)
+    return supervise_ckks_control(measure, memory, deadline=deadline, stage_report=_encode_report)
 
 
 def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *, timeout, fresh_tail=False,
