@@ -153,6 +153,15 @@ fields in table order, comma-separated. No coefficient magnitudes or row
 locations are released. A fit checks these four limits only; it does not
 evaluate delayed arithmetic, encrypted accuracy or native memory admission.
 
+On 2026-12-14, launcher `281cc703` with the frozen `70261dc4` root passed
+binding and both generated controls. One supervised run on the same trained
+Qwen layer-0 slice returned `fourfold-refusal:o,skip,up,folded-down`. The
+launcher exited zero with empty stderr after worker retirement. Each of the
+four serialized tables exceeded its respective limit. The current native
+Mode 8 profile therefore rejects this input before encrypted evaluation.
+The baseline residual result above still holds; this check measures no
+error from delayed arithmetic.
+
 ## Six-row comparison fixture on main
 
 `openfhe_six_row_comparison.py` takes one already-issued descriptor tuple,
