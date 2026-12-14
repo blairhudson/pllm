@@ -210,9 +210,9 @@ def generated_comparison():
     return comparison
 
 
-def _generated_delayed_comparison(*, admitted_memory=None, check_work=None):
+def _generated_delayed_comparison(*, admitted_memory=None, check_work=None, wan=False):
     """Prepare a private Mode 8 draw from one pinned generated snapshot."""
-    preparation = upstream._delayed_preparation_quote()
+    preparation = upstream._delayed_preparation_quote(wan=wan)
     if admitted_memory is None:
         memory = roles.DarwinRefreshMemory(quote=preparation["memory"])
         memory.observe(launch=True)
@@ -228,7 +228,7 @@ def _generated_delayed_comparison(*, admitted_memory=None, check_work=None):
     candidate = upstream._checked_generated_candidate(staged, binding, skip, check_work=check_work)
     del skip
     check_work()
-    admission = upstream._delayed_attention_quote(candidate)
+    admission = upstream._delayed_attention_quote(candidate, wan=wan)
     if admission["preparation"] != preparation:
         raise ValueError("generated Q54 delayed preparation quote differs from admission")
     if admitted_memory is not None and admission["memory"] != admitted_memory:

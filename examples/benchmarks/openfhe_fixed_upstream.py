@@ -92,6 +92,7 @@ from examples.benchmarks.openfhe_refresh_roles import (
 from examples.benchmarks.qwen_ckks_backend_residual import SLOTS, TWO_DECODE_SHAPES
 from examples.benchmarks.qwen_ckks_qkv import TILE_WIDTH, projection_table
 from examples.benchmarks.qwen_ckks_rms_norm import HIDDEN, INPUT_GAIN, normalization_plan, pack_rows
+from pllm.deployment.wan import BENCHMARK_WAN
 from pllm.runtime.ckks_diagonal_chain import (
     FEATURES,
     MEAN_CENTERED_SCORE_RANGE,
@@ -1124,6 +1125,10 @@ _Q54_DELAYED_SPOOL_EVENTS = (
     ("restore_close_raw_kv", "seal_raw_kv", *_Q54_DELAYED_TAIL_SPOOL_EVENTS),
     ("restore_close_raw_kv", "discard_final_kv", *_Q54_DELAYED_TAIL_SPOOL_EVENTS),
 )
+# Two additional 512 KiB pipe queues, plus room for both bounded relay
+# buffers and pacer metadata. Reserve the full increment before preparation.
+_Q54_WAN_PIPE_EXTRA_BYTES = 2 << 20
+_Q54_WAN_ROLES = ("client", "evaluator")
 
 
 def _delayed_comparison_buffers():
@@ -1139,7 +1144,7 @@ def _delayed_comparison_buffers():
     }
 
 
-def _delayed_preparation_quote():
+def _delayed_preparation_quote(*, wan=False):
     """Price the generated CPU preparation before constructing any operand."""
     mib = 1 << 20
     # Projection serialization holds matrices, diagonals, temporary encoded
@@ -1167,18 +1172,20 @@ def _delayed_preparation_quote():
     # input/weight temporaries and the digest's largest contiguous byte copy.
     staging = 16 * mib
     peak = staging + max(sum(buffers.values()) for buffers in stages.values())
+    rss_basis = GENERATED_PLAN_RSS_BYTES + (_Q54_WAN_PIPE_EXTRA_BYTES if wan else 0)
     return {"operand_staging_bytes": staging, "stage_bytes": stages,
-            "memory": refresh_memory_quote(GENERATED_PLAN_RSS_BYTES, peak)}
+            "memory": refresh_memory_quote(rss_basis, peak)}
 
 
-def _delayed_live_memory_prequote():
+def _delayed_live_memory_prequote(*, wan=False):
     """Reviewed generated Mode 8 budget, bound to the computed quote before replay."""
-    memory = refresh_memory_quote(5_624_561_664, 820_269_032)
-    memory["launch_available_bytes"] = 9_381_477_904
+    transport_extra = _Q54_WAN_PIPE_EXTRA_BYTES if wan else 0
+    memory = refresh_memory_quote(5_624_561_664 + transport_extra, 820_269_032)
+    memory["launch_available_bytes"] = 9_381_477_904 + transport_extra * 5 // 4
     return memory
 
 
-def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENTS, assessment_bytes=0):
+def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENTS, assessment_bytes=0, wan=False):
     """Price disk, reply staging and comparison for the private generated Mode 8 run."""
     if phase_events != _Q54_DELAYED_SPOOL_EVENTS:
         raise ValueError("generated Q54 delayed spool cadence has unpriced overlap or retirement drift")
@@ -1261,8 +1268,10 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
     # The fixture is already charged by the sealed quote. The comparison's
     # terminals, residual boxes and assessment work overlap role staging.
     concurrent = dict(sealed["concurrent_stage_bytes"], client_reply_decode=sum(decode.values()) + 4 * _CLIENT_PIN[0])
-    memory = refresh_memory_quote(sum(sealed["common_bytes"].values()) + max(concurrent.values()),
-                                  sum(allowances.values()))
+    common = dict(sealed["common_bytes"])
+    if wan:
+        common["pipe_buffers"] += _Q54_WAN_PIPE_EXTRA_BYTES
+    memory = refresh_memory_quote(sum(common.values()) + max(concurrent.values()), sum(allowances.values()))
     # Keep the existing floor and add the margin on the incremental
     # allowances, even where the calculated peak fits inside that floor.
     extra = memory["estimated_peak_bytes"] - sealed["memory"]["estimated_peak_bytes"]
@@ -1289,8 +1298,8 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
         "client_slot_workspace_bytes": sealed["common_bytes"]["client_slot_workspace"],
         "client_comparison_bytes": comparison,
         "client_reply_decode_bytes": decode,
-        "common_bytes": sealed["common_bytes"],
-        "preparation": _delayed_preparation_quote(),
+        "common_bytes": common,
+        "preparation": _delayed_preparation_quote(wan=wan),
         "memory": memory,
     }
 
@@ -1416,15 +1425,50 @@ _Q54_FOURFOLD_SLOT_WORKSPACE = (256 << 10) + 3 * _Q54_DIAGNOSTIC_BYTES + _Q54_DI
 _Q54_EARLY_VALUE_WORKSPACE = 2 << 20
 
 
-def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, timeout):
+def _q54_pipe_wan_report(sample):
+    from pllm.metrics.wan import _check_native_sample
+
+    assignments = {role: role for role in _Q54_WAN_ROLES}
+    _check_native_sample(sample, BENCHMARK_WAN, assignments)
+    links = sample["directed_stream_bytes"]
+    if set(links) != {"client->evaluator", "evaluator->client"} or any(size <= 0 for size in links.values()):
+        raise ValueError("generated Q54 pipe WAN requires positive counts on exactly both directed links")
+    parties = sample["parties"]
+    return {
+        "schema": "pllm.openfhe_q54_pipe_wan.v1",
+        "backend": "native-shared-pipe-pacer",
+        "enforced": True,
+        "conditions": BENCHMARK_WAN.to_spec(),
+        "conditions_digest": BENCHMARK_WAN.digest,
+        "role_parties": assignments,
+        "scope": "rate-admitted encrypted request (including evaluation keys) and encrypted reply over local pipes",
+        "excluded": ["local client fixture", "local provider plan", "local decoded result"],
+        "latency_emulated": False,
+        "elapsed_seconds": sample["elapsed_seconds"],
+        "burst_bytes": sample["burst_bytes"],
+        "parties": parties,
+        "directed_stream_bytes": links,
+        "total_stream_bytes": sample["total_stream_bytes"],
+        "client_stream_bytes": sample["client_stream_bytes"],
+        "conservation": {
+            "verified": True,
+            "upload_bytes": sum(party["upload"]["admitted_bytes"] for party in parties.values()),
+            "download_bytes": sum(party["download"]["admitted_bytes"] for party in parties.values()),
+        },
+    }
+
+
+def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, timeout, wan=False):
     """Stage a private generated comparison through the gated Mode 8 roles."""
     from examples.benchmarks.openfhe_six_row_comparison import _generated_delayed_comparison
 
+    if type(wan) is not bool:
+        raise ValueError("generated Q54 WAN selection requires a boolean")
     if sys.platform != "darwin" or type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
         raise ValueError("generated Q54 benchmark requires Darwin and a positive timeout")
     started = monotonic()
     deadline = started + timeout
-    memory = _delayed_live_memory_prequote()
+    memory = _delayed_live_memory_prequote(wan=wan)
 
     def measure(resources):
         work_deadline = resources.child_work_deadline(deadline)
@@ -1433,23 +1477,31 @@ def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, tim
             resources.remaining(work_deadline)
             resources.check(deadline=work_deadline)
 
-        comparison = _generated_delayed_comparison(admitted_memory=memory, check_work=check_work)
+        comparison = _generated_delayed_comparison(admitted_memory=memory, check_work=check_work, wan=wan)
         quote = comparison._delayed_role_quote()
         scratch_floor = quote["minimum_scratch_disk_bytes"]
         with _generated_q54_scratch(scratch_path, resources) as scratch_fd:
             _require_empty_q54_scratch(scratch_fd, "delayed attention")
             role_start = monotonic()
+            transport = {}
+            if wan:
+                from pllm.runtime.native_wan import SharedPacer
+
+                transport["wan_pacer"] = SharedPacer(BENCHMARK_WAN, _Q54_WAN_ROLES)
             result = _run_generated_q54_roles(
                 probe, comparison.fixture, plan_path, scratch_fd, quote=quote, resources=resources,
                 deadline=work_deadline, assessment_bytes=0, diagnostics=True, fourfold=True,
-                delayed_attention=True, _comparison=comparison,
+                delayed_attention=True, _comparison=comparison, **transport,
             )
+            sample = transport["wan_pacer"].snapshot() if wan else None
             # The handoff requires exact EOF and both zero exits. Also verify
             # scratch custody before consuming the private result.
             _require_empty_q54_scratch(scratch_fd, "delayed attention")
             _check_generated_q54_disk(scratch_fd, scratch_floor)
         check_work()
         report = comparison._assess_delayed_result(result)
+        if wan:
+            report["wan_emulation"] = _q54_pipe_wan_report(sample)
         check_work()
         return dict(report, preparation_seconds=role_start - started,
                     elapsed_seconds=monotonic() - role_start, admission_estimate=quote)

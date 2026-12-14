@@ -1,3 +1,4 @@
+import asyncio
 import errno
 import json
 import os
@@ -17,8 +18,10 @@ from examples.benchmarks import openfhe_ckks_continuation as ckks
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks import openfhe_six_row_comparison as comparison
+from pllm.deployment.wan import BENCHMARK_WAN
 from pllm.runtime import benchmark_resources, host_swap
 from pllm.runtime.benchmark_resources import ExecutionResourceScope
+from pllm.runtime.native_wan import SharedPacer
 
 
 def _host_sample(available):
@@ -145,6 +148,22 @@ def test_delayed_quote_prices_spool_lifetimes_and_reply_staging(sealed_candidate
     assert policy.aggregate_rss_bytes == 8 << 30
     assert policy.allowed_swap_growth_bytes == 0
 
+    wan = upstream._delayed_attention_quote(sealed_candidate, wan=True)
+    assert wan["common_bytes"] == dict(quote["common_bytes"], pipe_buffers=5 * mib)
+    assert wan["preparation"] == upstream._delayed_preparation_quote(wan=True)
+    assert wan["memory"] == upstream._delayed_live_memory_prequote(wan=True)
+    assert wan["memory"]["launch_available_bytes"] == 9_384_099_344
+    assert wan["memory"]["estimated_peak_bytes"] == 8_058_659_810
+    margin_inclusive = 5 * mib // 2
+    assert wan["preparation"]["memory"] == dict(
+        prep["memory"],
+        rss_basis_bytes=prep["memory"]["rss_basis_bytes"] + 2 * mib,
+        launch_available_bytes=prep["memory"]["launch_available_bytes"] + margin_inclusive,
+        estimated_peak_bytes=prep["memory"]["estimated_peak_bytes"] + margin_inclusive,
+    )
+    assert dict(wan, common_bytes=quote["common_bytes"], preparation=prep, memory=memory) == quote
+    assert ckks.ckks_resource_policy(wan["memory"]) == replace(policy, launch_available_bytes=9_384_099_344)
+
 
 def test_delayed_preparation_refuses_short_headroom_before_generating_operands(monkeypatch):
     required = upstream._delayed_preparation_quote()["memory"]["launch_available_bytes"]
@@ -154,14 +173,23 @@ def test_delayed_preparation_refuses_short_headroom_before_generating_operands(m
         comparison._generated_delayed_comparison()
 
 
-def test_supervised_delayed_preflights_before_generation(tmp_path, monkeypatch):
-    required = upstream._delayed_live_memory_prequote()["launch_available_bytes"]
+@pytest.mark.parametrize("wan", [False, True])
+def test_supervised_delayed_preflights_before_generation(tmp_path, monkeypatch, wan):
+    required = upstream._delayed_live_memory_prequote(wan=wan)["launch_available_bytes"]
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: _host_sample(required - 1))
     monkeypatch.setattr(upstream, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(upstream, "_generated_composition_operands", lambda: pytest.fail("generated operands"))
     monkeypatch.setattr(roles, "DarwinRefreshMemory", lambda **kwargs: pytest.fail("standalone memory path"))
     with pytest.raises(RuntimeError, match="available floor violated"):
-        upstream._run_generated_q54_delayed_comparison("probe", "plan", tmp_path, timeout=60)
+        upstream._run_generated_q54_delayed_comparison("probe", "plan", tmp_path, timeout=60, wan=wan)
+
+
+@pytest.mark.parametrize("wan", [None, 1, "true"])
+def test_delayed_wan_rejects_non_boolean_selection(tmp_path, monkeypatch, wan):
+    monkeypatch.setattr(upstream, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(upstream, "supervise_ckks_control", lambda *args, **kwargs: pytest.fail("admission"))
+    with pytest.raises(ValueError, match="WAN selection requires a boolean"):
+        upstream._run_generated_q54_delayed_comparison("probe", "plan", tmp_path, timeout=60, wan=wan)
 
 
 def test_delayed_preparation_refuses_quote_drift_before_replay(monkeypatch):
@@ -169,7 +197,7 @@ def test_delayed_preparation_refuses_quote_drift_before_replay(monkeypatch):
     tampered["memory"]["payload_allowance_bytes"] -= 1
     monkeypatch.setattr(upstream, "_generated_composition_operands", lambda: (None, None, None))
     monkeypatch.setattr(upstream, "_checked_generated_candidate", lambda *args, **kwargs: None)
-    monkeypatch.setattr(upstream, "_delayed_attention_quote", lambda candidate: {"preparation": tampered})
+    monkeypatch.setattr(upstream, "_delayed_attention_quote", lambda candidate, *, wan: {"preparation": tampered})
     monkeypatch.setattr(comparison.SixRowComparison, "_prepare", lambda *args, **kwargs: pytest.fail("replay"))
     with pytest.raises(ValueError, match="preparation quote differs"):
         comparison._generated_delayed_comparison()
@@ -230,7 +258,7 @@ def test_supervised_delayed_stops_during_preparation(sealed_candidate, tmp_path,
         preparation["memory"]["estimated_peak_bytes"] = upstream._delayed_live_memory_prequote()[
             "estimated_peak_bytes"
         ] + 1
-        monkeypatch.setattr(upstream, "_delayed_preparation_quote", lambda: preparation)
+        monkeypatch.setattr(upstream, "_delayed_preparation_quote", lambda *, wan: preparation)
     if fault == "work_cutoff":
         # Put work near the cutoff without spending the cleanup reserve.
         now = 129.9
@@ -242,7 +270,7 @@ def test_supervised_delayed_stops_during_preparation(sealed_candidate, tmp_path,
     monkeypatch.setattr(roles, "DarwinRefreshMemory", lambda **kwargs: pytest.fail("standalone memory path"))
     monkeypatch.setattr(upstream, "_generated_composition_operands", generate)
     monkeypatch.setattr(upstream, "_checked_generated_candidate", lambda *args, **kwargs: sealed_candidate)
-    monkeypatch.setattr(upstream, "_delayed_attention_quote", lambda candidate: admission)
+    monkeypatch.setattr(upstream, "_delayed_attention_quote", lambda candidate, *, wan: admission)
     monkeypatch.setattr(comparison.source, "enclose_fixed_tail", enclose)
     monkeypatch.setattr(upstream, "_replay_candidate", lambda *args, **kwargs: pytest.fail("replay"))
     monkeypatch.setattr(upstream, "_run_generated_q54_roles", lambda *args, **kwargs: pytest.fail("roles"))
@@ -321,6 +349,7 @@ def test_delayed_quote_refuses_underquoted_disk_and_client_staging(sealed_candid
     ("underquoted_references", "quoted allowances"),
     ("underquoted_preparation", "quoted allowances"),
     ("underquoted_launch", "quoted allowances"),
+    ("underquoted_wan_pipes", "quoted allowances"),
     ("underquoted_disk", "quoted allowances"),
     ("short_disk", "insufficient temporary disk"),
     ("short_launch", "available floor violated"),
@@ -329,7 +358,8 @@ def test_delayed_quote_refuses_underquoted_disk_and_client_staging(sealed_candid
     ("unowned_fixture", "requires the owned fixture"),
 ])
 def test_delayed_role_handoff_requires_exact_finite_frame_and_eof(monkeypatch, fault, message):
-    request = comparison._generated_delayed_comparison()
+    wan = fault == "underquoted_wan_pipes"
+    request = comparison._generated_delayed_comparison(wan=wan)
     wire = (pack("<d", 1.5) * 24_576
             + pack("<d", -0.25) * 12_288
             + b"t" * 96)
@@ -408,6 +438,8 @@ def test_delayed_role_handoff_requires_exact_finite_frame_and_eof(monkeypatch, f
         quote["preparation"]["memory"]["payload_allowance_bytes"] -= 1
     elif fault == "underquoted_launch":
         quote["memory"]["launch_available_bytes"] -= 1
+    elif fault == "underquoted_wan_pipes":
+        quote["common_bytes"]["pipe_buffers"] -= 1
     elif fault == "underquoted_disk":
         quote["minimum_scratch_disk_bytes"] = quote["conservative_disk_bytes"]
     elif fault == "inflated_slot_floor":
@@ -418,7 +450,7 @@ def test_delayed_role_handoff_requires_exact_finite_frame_and_eof(monkeypatch, f
         return roles._run_generated_q54_roles(
             "probe", fixture, "plan", 5, quote=quote, resources=resources,
             deadline=50, assessment_bytes=0, diagnostics=True, fourfold=True, delayed_attention=True,
-            _comparison=request,
+            _comparison=request, **({"wan_pacer": SharedPacer(BENCHMARK_WAN, ("client", "evaluator"))} if wan else {}),
         )
 
     if message:
@@ -450,16 +482,21 @@ def comparison_frame():
     )
 
 
-@pytest.mark.parametrize(("fault", "message"), [
-    (None, None),
-    ("short_disk", "insufficient temporary disk"),
-    ("short_launch", "available floor violated"),
-    ("role_exit", "observed evaluator exit status"),
-    ("dirty_scratch", "scratch is not empty"),
-    ("publication", "failed publication"),
+@pytest.mark.parametrize(("wan", "fault", "message"), [
+    (False, None, None),
+    (False, "short_disk", "insufficient temporary disk"),
+    (False, "short_launch", "available floor violated"),
+    (False, "role_exit", "observed evaluator exit status"),
+    (False, "dirty_scratch", "scratch is not empty"),
+    (False, "publication", "failed publication"),
+    (True, None, None),
+    (True, "missing_reply", "positive counts on exactly both directed links"),
+    (True, "extra_link", "positive counts on exactly both directed links"),
+    (True, "nonconserving", "link conservation failed"),
+    (True, "publication", "failed publication"),
 ])
 def test_supervised_delayed_uses_owned_admission_and_stages_privately(
-    comparison_frame, tmp_path, monkeypatch, capsys, fault, message,
+    comparison_frame, tmp_path, monkeypatch, capsys, wan, fault, message,
 ):
     events = []
     observed = []
@@ -510,6 +547,23 @@ def test_supervised_delayed_uses_owned_admission_and_stages_privately(
         request, = prepared
         assert probe == "probe" and path == "plan" and fixture is request.fixture
         assert pin == upstream._PROVIDER_PIN and floor == upstream.TRAINED_LIVE_SCRATCH_FLOOR
+        if wan:
+            pacer = mode.pop("wan_pacer")
+            assert type(pacer) is SharedPacer and pacer.conditions is BENCHMARK_WAN
+            assert pacer.links == {}
+
+            async def pace():
+                # Synthetic ledger bytes; this test does not model native wire geometry.
+                await pacer.reserve("client", "evaluator", 71)
+                if fault != "missing_reply":
+                    await pacer.reserve("evaluator", "client", 53)
+                if fault == "extra_link":
+                    await pacer.reserve("client", "client", 1)
+
+            asyncio.run(pace())
+            if fault == "nonconserving":
+                snapshot = pacer.snapshot
+                monkeypatch.setattr(pacer, "snapshot", lambda: dict(snapshot(), total_stream_bytes=1))
         assert mode == dict(diagnostics=True, fourfold=True, delayed_attention=True)
         assert resources is scopes[0] and resources.thread.is_alive()
         assert resources.command_deadline == work_start + 60
@@ -564,7 +618,7 @@ def test_supervised_delayed_uses_owned_admission_and_stages_privately(
         monkeypatch.setattr(ExecutionResourceScope, "publication_eligible", refuse_publication)
 
     def run():
-        return upstream._run_generated_q54_delayed_comparison("probe", "plan", tmp_path, timeout=60)
+        return upstream._run_generated_q54_delayed_comparison("probe", "plan", tmp_path, timeout=60, wan=wan)
 
     if fault is None:
         report = json.loads(run())
@@ -572,12 +626,34 @@ def test_supervised_delayed_uses_owned_admission_and_stages_privately(
         assert [row["position"] for row in report["decoded_residuals"]] == list(range(6))
         assert report["resource_quote"] == prepared[0]._delayed_role_quote()["memory"]
         assert report["admission_estimate"] == json.loads(json.dumps(prepared[0]._delayed_role_quote()))
+        if wan:
+            network = report["wan_emulation"]
+            assert network["schema"] == "pllm.openfhe_q54_pipe_wan.v1"
+            assert network["backend"] == "native-shared-pipe-pacer" and network["enforced"] is True
+            assert network["conditions"] == BENCHMARK_WAN.to_spec()
+            assert network["conditions_digest"] == BENCHMARK_WAN.digest
+            assert network["scope"] == (
+                "rate-admitted encrypted request (including evaluation keys) and encrypted reply over local pipes"
+            )
+            assert network["excluded"] == ["local client fixture", "local provider plan", "local decoded result"]
+            assert network["latency_emulated"] is False and network["elapsed_seconds"] > 0
+            assert network["directed_stream_bytes"] == {"client->evaluator": 71, "evaluator->client": 53}
+            assert network["total_stream_bytes"] == network["client_stream_bytes"] == 124
+            assert network["conservation"] == {"verified": True, "upload_bytes": 124, "download_bytes": 124}
+            for party in network["parties"].values():
+                assert party["upload"]["bytes_per_second"] == 5_000_000
+                assert party["download"]["bytes_per_second"] == 12_500_000
+            assert not {"max_connections", "read_chunk_bytes", "link_conditions"} & network.keys()
+        else:
+            assert "wan_emulation" not in report
         assert events[-2:] == ["assessed", "staged"]
         assert prepared[0]._pending is None
     else:
         with pytest.raises((RuntimeError, ValueError), match=message):
             run()
-        if fault != "publication":
+        if fault in ("missing_reply", "extra_link", "nonconserving"):
+            assert "assessed" in events and "staged" not in events
+        elif fault != "publication":
             assert "assessed" not in events and "staged" not in events
         if fault in ("short_disk", "short_launch", "role_exit"):
             assert prepared[0]._pending is None
@@ -590,6 +666,7 @@ def test_supervised_delayed_uses_owned_admission_and_stages_privately(
         os.fstat(fd)
     assert closed.value.errno == errno.EBADF
     policy = ckks.ckks_resource_policy(prepared[0]._delayed_role_quote()["memory"])
+    assert policy == ckks.ckks_resource_policy(upstream._delayed_live_memory_prequote(wan=wan))
     assert scope.command_deadline == work_start + 60
     assert observed[0] == (policy, None)
     _, (role_policy, role_deadline) = observed
