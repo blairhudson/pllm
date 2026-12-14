@@ -38,13 +38,13 @@ _SOURCE = (
     ("    void enter(KeyStage stage)", "    void finish()",
      "fb415403ded080dcd338a5ead6016f45e02a06e32c18d52e3d570dddb9dc4b17"),
     ("    void replace(const std::set<uint32_t>& desired)", "    static std::vector<int32_t> rotations",
-     "c2190f76962ac7666502ff24e8e788c7b6a44a6497a499db8e5f2c04e749772f"),
+     "d276ef898a1b48f286d4c0c6b4c0c0fa9087deff8571a2fdcb095b7b64471049"),
     ("    static std::vector<int32_t> rotations(KeyStage stage)", "    CryptoContext<DCRTPoly> context_;",
-     "79bb5921e0b557dff19e51eb14848838e6eb446b53ebaf62864476e3880891ee"),
-    # The shared evaluator splits modeled attention products only. Aligned
+     "a708f04cd47170b847e89122cc207ba54320dfd491b46f5a793688b270f80063"),
+    # The shared evaluator splits modeled attention products and rotations. Aligned
     # input RMS products still release the clone before stock relinearization.
     ("unsigned physical_rotation_count(", "bool admitted_rotation(",
-     "b06ea7fb68cd131793dfea985fff1050dab95bfb9c7eeacbba8810d547a7166a"),
+     "ae3aeb5049d93549bae7f541f9bd1e542ef516f29f9a5ded88e1f1b331a0e3f4"),
     ("    ModeledAttentionOperands evaluate_modeled_projection(",
      "        for (const auto& tile : qkv) {",
      "befb8a230d9582d6458674109f26a9156b16a5cc94a958abf23958b3fabe62b2"),

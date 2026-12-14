@@ -518,8 +518,10 @@ void report_key_transition_memory(const char* point) {
 enum class KeyStage : unsigned { Norm, Qkv, Repack, Attention, Mlp, Count };
 
 constexpr uint32_t q54_attention_index = 625;
+constexpr std::array<int32_t, 5> q54_attention_shifts{4, 32, 64, 256, 512};
 
 class GeneratedQ54Evaluator;
+class Q54ModeledAttention;
 class OwnedProbeFd {
 public:
     explicit OwnedProbeFd(int fd) noexcept : fd_(fd) {}
@@ -565,6 +567,17 @@ private:
     std::weak_ptr<T> owner_;
 };
 
+using AttentionRotationWitnesses = std::map<uint32_t, WeakOwnerWitness<EvalKey<DCRTPoly>::element_type>>;
+
+void require_spooled_attention_rotation(const AutomorphismKeys& registered, const AttentionRotationWitnesses& loaded,
+                                        const CryptoContext<DCRTPoly>& context, const std::string& tag, uint32_t index) {
+    const auto rotation = registered.find(index);
+    const auto witness = loaded.find(index);
+    require(rotation != registered.end() && witness != loaded.end() && witness->second.matches(rotation->second, 1) &&
+                rotation->second->GetCryptoContext() == context && rotation->second->GetKeyTag() == tag,
+            "wrong continuation Attention key identity");
+}
+
 class ContinuationKeys {
 public:
     ContinuationKeys(std::istream& request, const CryptoContext<DCRTPoly>& context,
@@ -585,6 +598,14 @@ public:
     }
 
     const std::string& tag() const { return spool_.epoch(); }
+
+    const EvalKey<DCRTPoly>& borrow_attention_rotation(const CryptoContext<DCRTPoly>& context,
+                                                       unsigned phase, int32_t shift) const {
+        require(std::find(q54_attention_shifts.begin(), q54_attention_shifts.end(), shift) !=
+                    q54_attention_shifts.end(), "wrong Q54 modeled attention physical shift");
+        require_loaded_attention_keys(context, phase);
+        return rotations_->at(context->FindAutomorphismIndex(shift));
+    }
 
     template <std::size_t Count>
     void require_projection_keys(const CryptoContext<DCRTPoly>& context, uint32_t phase, KeyStage stage,
@@ -684,6 +705,7 @@ private:
     bool replacement_failed_ = false;
     friend void check_stage_key_faults(const CryptoContext<DCRTPoly>&, const PrivateKey<DCRTPoly>&);
     friend class GeneratedQ54Evaluator;
+    friend class Q54ModeledAttention;
 
     void require_attention_phase(const CryptoContext<DCRTPoly>& context, unsigned phase) const {
         constexpr auto stages = static_cast<unsigned>(KeyStage::Count);
@@ -711,13 +733,19 @@ private:
         require(registered.get() == rotations_.get() && !registered.owner_before(rotations_) &&
                     !rotations_.owner_before(registered) && registered.use_count() == 2,
                 "wrong continuation Attention rotation map owner");
-        const auto rotation = rotations_->find(q54_attention_index);
         const auto& relin_key = relin->second.front();
-        require(rotation != rotations_->end() && loaded_relin_.matches(relin_key, 1) &&
-                    loaded_attention_rotation_.matches(rotation->second, 1) &&
-                    relin_key->GetCryptoContext() == context && relin_key->GetKeyTag() == tag() &&
-                    rotation->second->GetCryptoContext() == context && rotation->second->GetKeyTag() == tag(),
+        require(loaded_relin_.matches(relin_key, 1) && relin_key->GetCryptoContext() == context &&
+                    relin_key->GetKeyTag() == tag(),
                 "wrong continuation Attention key identity");
+        require(registered->size() == q54_attention_shifts.size() &&
+                    installed_.size() == q54_attention_shifts.size() + 1 &&
+                    loaded_attention_rotations_.size() == q54_attention_shifts.size(),
+                "wrong continuation Attention rotation key set");
+        for (const auto shift : q54_attention_shifts) {
+            const auto index = context->FindAutomorphismIndex(shift);
+            require(installed_.count(index), "wrong continuation Attention rotation key set");
+            require_spooled_attention_rotation(*registered, loaded_attention_rotations_, context, tag(), index);
+        }
     }
 
     void abort_bound_keys() {
@@ -728,6 +756,8 @@ private:
         Context::ClearEvalMultKeys(tag());
         Context::ClearEvalAutomorphismKeys(tag());
         rotations_->clear();
+        loaded_attention_rotations_.clear();
+        loaded_relin_.clear();
         installed_.clear();
         spool_.close();
     }
@@ -758,8 +788,10 @@ private:
             auto key = spool_.load(id);
             if (id == 0) {
                 loaded_relin_.record(key);
-            } else if (id == q54_attention_index) {
-                loaded_attention_rotation_.record(key);
+            } else if (std::any_of(q54_attention_shifts.begin(), q54_attention_shifts.end(), [&](int32_t shift) {
+                           return id == context_->FindAutomorphismIndex(shift);
+                       })) {
+                loaded_attention_rotations_[id].record(key);
             }
             if (id == 0) {
                 Context::InsertEvalMultKey({std::move(key)}, tag());
@@ -834,8 +866,8 @@ private:
             require(retired.expired(), "continuation evaluation key owner survived retirement");
             if (id == 0) {
                 loaded_relin_.clear();
-            } else if (id == q54_attention_index) {
-                loaded_attention_rotation_.clear();
+            } else {
+                loaded_attention_rotations_.erase(id);
             }
             it = installed_.erase(it);
         }
@@ -846,7 +878,7 @@ private:
     pllm::openfhe::KeySpool spool_;
     std::shared_ptr<AutomorphismKeys> rotations_ = std::make_shared<AutomorphismKeys>();
     WeakOwnerWitness<EvalKey<DCRTPoly>::element_type> loaded_relin_;
-    WeakOwnerWitness<EvalKey<DCRTPoly>::element_type> loaded_attention_rotation_;
+    AttentionRotationWitnesses loaded_attention_rotations_;
     std::set<uint32_t> installed_;
     std::optional<unsigned> attention_phase_;
     unsigned next_ = 0;
@@ -1637,31 +1669,100 @@ Ciphertext<DCRTPoly> eval_q54_attention_raw_product(const CryptoContext<DCRTPoly
     return raw;
 }
 
-void split_q54_product_relinearize(Ciphertext<DCRTPoly>& raw, const EvalKey<DCRTPoly>& key) {
-    require(raw && raw.use_count() == 1 && raw->GetElements().size() == 3,
-            "wrong Q54 product raw owner or component count");
-    require(key && key->GetCryptoContext() == raw->GetCryptoContext() && !raw->GetKeyTag().empty() &&
-                key->GetKeyTag() == raw->GetKeyTag(),
-            "wrong Q54 product key context or tag");
-    const auto crypto = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(key->GetCryptoParameters());
-    require(crypto && crypto->GetKeySwitchTechnique() == HYBRID && crypto->GetNoiseScale() == 1 &&
-                crypto->GetNumPartQ() == 2 && crypto->GetNumPerPartQ() == 27 &&
-                crypto->GetElementParams() && crypto->GetParamsP(),
-            "wrong Q54 product key-switch profile");
-    auto& cv = raw->GetElements();
-    const auto& active = cv[2].GetParams();
-    const auto& q = crypto->GetElementParams()->GetParams();
-    const auto& p = crypto->GetParamsP()->GetParams();
-    require(active && q.size() == 54 && p.size() == 20, "wrong Q54 product basis profile");
-    const auto towers = active->GetParams().size();
-    check_packed_ciphertext_state(raw->GetCryptoContext(), raw, towers, 2, raw->GetScalingFactor(), true, 3);
-    const auto check_extended = [&](const DCRTPoly& poly, std::size_t active_q) {
-        const auto count = active_q + p.size();
+struct Q54SwitchObserver {
+    void digits(const std::shared_ptr<std::vector<DCRTPoly>>&) const {}
+    void extended(const std::vector<DCRTPoly>&, const std::vector<DCRTPoly>&) const {}
+    void retired(const std::vector<DCRTPoly>&) const {}
+    void added(const std::vector<DCRTPoly>&) const {}
+    void mapped(const std::vector<uint32_t>&) const {}
+    void transforming(std::size_t) const {}
+    void transformed(const std::vector<DCRTPoly>&, const DCRTPoly&, std::size_t) const {}
+    void lowered(const std::vector<DCRTPoly>&, const DCRTPoly&, const DCRTPoly&, std::size_t) const {}
+    void moved(const std::vector<DCRTPoly>&, std::size_t) const {}
+    void packaging() const {}
+    void output(const Ciphertext<DCRTPoly>&, const std::vector<uint32_t>&) const {}
+};
+
+class Q54HybridSwitch {
+public:
+    Q54HybridSwitch(ConstCiphertext<DCRTPoly>& source, const EvalKey<DCRTPoly>& key, std::size_t component)
+        : active_(source->GetElements().at(component).GetParams()),
+          crypto_(std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(source->GetCryptoParameters())) {
+        require(key && key->GetCryptoContext() == source->GetCryptoContext() && !source->GetKeyTag().empty() &&
+                    key->GetKeyTag() == source->GetKeyTag(),
+                "wrong Q54 HYBRID key context or tag");
+        require(crypto_ && crypto_->GetKeySwitchTechnique() == HYBRID && crypto_->GetNoiseScale() == 1 &&
+                    crypto_->GetNumPartQ() == 2 && crypto_->GetNumPerPartQ() == 27 &&
+                    crypto_->GetElementParams() && crypto_->GetParamsP(),
+                "wrong Q54 HYBRID key-switch profile");
+        require(active_ && active_->GetParams().size() > 0 && active_->GetParams().size() <= 54 &&
+                    crypto_->GetElementParams()->GetParams().size() == 54 &&
+                    crypto_->GetParamsP()->GetParams().size() == 20,
+                "wrong Q54 HYBRID basis profile");
+        check_packed_ciphertext_state(source->GetCryptoContext(), source, towers(), source->GetNoiseScaleDeg(),
+                                     source->GetScalingFactor(), true, component + 1);
+        // OpenFHE uses i + (54 - towers()) for P, also when Q needs just
+        // one digit. Both key sides still contain two full Q54P20 digits.
+        for (const auto* side : {&key->GetBVector(), &key->GetAVector()}) {
+            require(side->size() == 2, "wrong Q54 HYBRID key digit count");
+            for (const auto& poly : *side) {
+                check_basis(poly, 54, true);
+            }
+        }
+    }
+
+    uint32_t towers() const { return active_->GetParams().size(); }
+
+    template <typename Observer>
+    std::vector<DCRTPoly> extend(ConstCiphertext<DCRTPoly>& source, std::size_t component,
+                                 const EvalKey<DCRTPoly>& key, Observer& observer) const {
+        const auto& scheme = source->GetCryptoContext()->GetScheme();
+        auto digits = scheme->EvalKeySwitchPrecomputeCore(source->GetElements()[component], crypto_);
+        require(digits && digits.use_count() == 1 && digits->size() == (towers() + 26) / 27,
+                "wrong Q54 HYBRID digit owner or count");
+        for (const auto& digit : *digits) {
+            check_basis(digit, towers(), true);
+        }
+        observer.digits(digits);
+        const std::weak_ptr<std::vector<DCRTPoly>> digit_owner = digits;
+        auto ba = scheme->EvalFastKeySwitchCoreExt(digits, key, active_);
+        require(ba.size() == 2 && digits.use_count() == 1, "wrong Q54 HYBRID extension or digit owner");
+        observer.extended(*digits, ba);
+        digits.reset();
+        require(digit_owner.expired(), "wrong Q54 HYBRID digit retirement");
+        for (const auto& poly : ba) {
+            check_basis(poly, towers(), true);
+        }
+        observer.retired(ba);
+        return ba;
+    }
+
+    void add_c0(DCRTPoly& b, const DCRTPoly& c0) const {
+        for (uint32_t i = 0; i < towers(); ++i) {
+            b.GetAllElements()[i].MultAccEqNoCheck(c0.GetAllElements()[i], crypto_->GetPModq()[i]);
+        }
+    }
+
+    DCRTPoly down(const DCRTPoly& extended) const {
+        auto result = extended.ApproxModDown(
+            active_, crypto_->GetParamsP(), crypto_->GetPInvModq(), crypto_->GetPInvModqPrecon(),
+            crypto_->GetPHatInvModp(), crypto_->GetPHatInvModpPrecon(), crypto_->GetPHatModq(),
+            crypto_->GetModqBarrettMu(), crypto_->GettInvModp(), crypto_->GettInvModpPrecon(), 0,
+            crypto_->GettModqPrecon());
+        check_basis(result, towers(), false);
+        return result;
+    }
+
+private:
+    void check_basis(const DCRTPoly& poly, std::size_t active_q, bool extended) const {
+        const auto& q = crypto_->GetElementParams()->GetParams();
+        const auto& p = crypto_->GetParamsP()->GetParams();
+        const auto count = active_q + (extended ? p.size() : 0);
         const auto& basis = poly.GetParams();
         require(basis && poly.GetFormat() == Format::EVALUATION && poly.GetNumOfElements() == count &&
                     basis->GetParams().size() == count && poly.GetRingDimension() == composed_ring &&
                     basis->GetCyclotomicOrder() == 2 * composed_ring,
-                "wrong Q54 product extended polynomial shape");
+                "wrong Q54 HYBRID polynomial shape");
         for (std::size_t i = 0; i < count; ++i) {
             const auto& expected = i < active_q ? q[i] : p[i - active_q];
             const auto& aggregate = basis->GetParams()[i];
@@ -1670,41 +1771,59 @@ void split_q54_product_relinearize(Ciphertext<DCRTPoly>& raw, const EvalKey<DCRT
                         *limb.GetParams() == *expected && limb.GetFormat() == Format::EVALUATION &&
                         !limb.IsEmpty() && limb.GetLength() == composed_ring &&
                         limb.GetValues().GetModulus() == expected->GetModulus(),
-                    "wrong Q54 product extended ordered basis");
-        }
-    };
-    // The full key orders all 54 Q limbs before P. OpenFHE reads active P
-    // index i at i + (54 - towers), including when only one digit is used.
-    for (const auto* side : {&key->GetBVector(), &key->GetAVector()}) {
-        require(side->size() == 2, "wrong Q54 product key digit count");
-        for (const auto& poly : *side) {
-            check_extended(poly, q.size());
+                    "wrong Q54 HYBRID ordered basis");
         }
     }
-    const auto& scheme = raw->GetCryptoContext()->GetScheme();
-    auto digits = scheme->EvalKeySwitchPrecomputeCore(cv[2], key->GetCryptoParameters());
-    require(digits && digits.use_count() == 1 && digits->size() == (towers + 26) / 27,
-            "wrong Q54 product digit owner or count");
-    for (const auto& digit : *digits) {
-        check_extended(digit, towers);
-    }
-    const std::weak_ptr<std::vector<DCRTPoly>> digit_owner = digits;
-    auto ba = scheme->EvalFastKeySwitchCoreExt(digits, key, active);
-    digits.reset();
-    require(digit_owner.expired() && ba.size() == 2, "wrong Q54 product extension or digit retirement");
-    // Stock HYBRID downs B then A. Replace each accumulator in place; both
-    // downs survive the in-place adds and c2 retirement below.
+
+    const std::shared_ptr<DCRTPoly::Params> active_;
+    const std::shared_ptr<CryptoParametersCKKSRNS> crypto_;
+};
+
+void split_q54_product_relinearize(Ciphertext<DCRTPoly>& raw, const EvalKey<DCRTPoly>& key) {
+    require(raw && raw.use_count() == 1 && raw->GetElements().size() == 3 && raw->GetNoiseScaleDeg() == 2,
+            "wrong Q54 product raw owner or component count");
+    auto& cv = raw->GetElements();
+    const Q54HybridSwitch split(raw, key, 2);
+    Q54SwitchObserver observer;
+    auto ba = split.extend(raw, 2, key, observer);
     for (auto& component : ba) {
-        check_extended(component, towers);
-        component = component.ApproxModDown(
-            active, crypto->GetParamsP(), crypto->GetPInvModq(), crypto->GetPInvModqPrecon(),
-            crypto->GetPHatInvModp(), crypto->GetPHatInvModpPrecon(), crypto->GetPHatModq(),
-            crypto->GetModqBarrettMu(), crypto->GettInvModp(), crypto->GettInvModpPrecon(), 0,
-            crypto->GettModqPrecon());
+        component = split.down(component);
     }
     cv[0] += ba[0];
     cv[1] += ba[1];
     cv.resize(2);
+}
+
+// One stock HYBRID automorphism in split lifetimes: fresh C1 digits,
+// retired after Ext, then P*C0 and the B/A transforms and downs.
+template <typename Observer = Q54SwitchObserver>
+Ciphertext<DCRTPoly> split_q54_rotation(ConstCiphertext<DCRTPoly>& source, const EvalKey<DCRTPoly>& key,
+                                       uint32_t index, Observer&& observer = {}) {
+    require(source && source->GetElements().size() == 2 && (index & 1) && index < 2 * composed_ring,
+            "wrong Q54 HYBRID rotation input or automorphism");
+    const Q54HybridSwitch split(source, key, 1);
+    auto ba = split.extend(source, 1, key, observer);
+    split.add_c0(ba[0], source->GetElements()[0]);
+    observer.added(ba);
+    std::vector<uint32_t> map(composed_ring);
+    PrecomputeAutoMap(composed_ring, index, &map);
+    observer.mapped(map);
+    for (std::size_t c = 0; c < ba.size(); ++c) {
+        observer.transforming(c);
+        {
+            auto transformed = ba[c].AutomorphismTransform(index, map);
+            observer.transformed(ba, transformed, c);
+            auto down = split.down(transformed);
+            observer.lowered(ba, transformed, down, c);
+            ba[c] = std::move(down);
+        }
+        observer.moved(ba, c);
+    }
+    observer.packaging();
+    auto result = source->CloneEmpty();
+    result->SetElements(std::move(ba));
+    observer.output(result, map);
+    return result;
 }
 
 PackedPostDrop q54_attention_post_drop(uint16_t ssa) {
@@ -1717,6 +1836,11 @@ PackedPostDrop q54_attention_post_drop(uint16_t ssa) {
     }
 }
 
+struct Q54AttentionKeyBinding {
+    const ContinuationKeys& owner;
+    unsigned phase;
+};
+
 Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context, const PackedPlan& plan,
                                           std::vector<Ciphertext<DCRTPoly>> values, bool continuation = false,
                                           const RmsStage* generated_stage = nullptr,
@@ -1725,15 +1849,17 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                                           OperatorKeys keys = {},
                                           const Q54DelayedRms* delayed_rms = nullptr,
                                           const std::vector<Q54ModeledAttentionRecord>* modeled_attention = nullptr,
-                                          const std::vector<PackedPostDrop>* attention_post_drops = nullptr) {
+                                          const std::vector<PackedPostDrop>* attention_post_drops = nullptr,
+                                          std::optional<Q54AttentionKeyBinding> modeled_keys = std::nullopt) {
     const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto basis_size = crypto->GetElementParams()->GetParams().size();
     require(!delayed_q54 || (continuation && !generated_stage && !parity && basis_size == 54 &&
                             values.size() == 3 && values.front() && plan.steps.size() == 136),
             "wrong Q54 delayed evaluator layout");
-    require(bool(modeled_attention) == bool(attention_post_drops) &&
+    require(bool(modeled_attention) == bool(attention_post_drops) && bool(modeled_attention) == bool(modeled_keys) &&
                 (!modeled_attention || (!delayed_q54 && !delayed_rms && continuation && !generated_stage && !parity &&
                     !keys.owner && basis_size == 54 && values.size() == 3 && values.front() && plan.steps.size() == 136 &&
+                    modeled_keys->owner.tag() == values.front()->GetKeyTag() &&
                     modeled_attention->size() == plan.steps.size() &&
                     attention_post_drops->size() == plan.steps.size() &&
                     plan.uses.size() == plan.steps.size() + values.size())),
@@ -1909,6 +2035,19 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
             case PackedOp::Negate: result = context->EvalNegate(left); break;
             case PackedOp::Rotate: {
                 const auto count = physical_rotation_count(step.rhs, continuation);
+                if (modeled) {
+                    const auto shift = step.rhs / count;
+                    const auto& key = modeled_keys->owner.borrow_attention_rotation(context, modeled_keys->phase, shift);
+                    const auto index = context->FindAutomorphismIndex(shift);
+                    result = split_q54_rotation(left, key, index);
+                    check_attention_owner(result, modeled->raw);
+                    for (unsigned i = 1; i < count; ++i) {
+                        auto next = split_q54_rotation(result, key, index);
+                        check_attention_owner(next, modeled->raw);
+                        result = std::move(next);
+                    }
+                    break;
+                }
                 keys.before(step_index, 0, step.rhs / count);
                 result = parity_site
                     ? parity->claim.rotate(context, parity->lineage, parity->phase, parity->group, parity->head,
@@ -1920,9 +2059,6 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                 if (rms_raw) {
                     check_rms_owner(result, 54, 2);
                 }
-                if (modeled) {
-                    check_attention_owner(result, modeled->raw);
-                }
                 for (unsigned i = 1; i < count; ++i) {
                     keys.before(step_index, i, step.rhs / count);
                     result = context->EvalRotate(result, step.rhs / count);
@@ -1931,9 +2067,6 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                     }
                     if (rms_raw) {
                         check_rms_owner(result, 54, 2);
-                    }
-                    if (modeled) {
-                        check_attention_owner(result, modeled->raw);
                     }
                 }
                 break;
@@ -4128,10 +4261,13 @@ private:
                 "wrong Q54 modeled attention tower peak");
     }
 
-    Ciphertext<DCRTPoly> evaluate(Ciphertext<DCRTPoly> query, const ResidentKV& resident) const {
+    Ciphertext<DCRTPoly> evaluate(Ciphertext<DCRTPoly> query, const ResidentKV& resident,
+                                 const ContinuationKeys& keys, unsigned phase) const {
+        keys.require_loaded_attention_keys(context_, phase);
         std::vector<Ciphertext<DCRTPoly>> inputs{std::move(query), resident.key, resident.value};
         return evaluate_packed_plan(context_, attention_.plan, std::move(inputs), true, nullptr, nullptr, nullptr,
-                                    {}, nullptr, &attention_.modeled, &attention_.post_drops);
+                                    {}, nullptr, &attention_.modeled, &attention_.post_drops,
+                                    Q54AttentionKeyBinding{keys, phase});
     }
 
     const CryptoContext<DCRTPoly>& context_;

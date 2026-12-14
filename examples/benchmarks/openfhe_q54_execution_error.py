@@ -41,8 +41,12 @@ VALUE_NODES = (*CUTS, 126, 133, 137, 138)
 _PROVIDER = Path(__file__).resolve().parents[2] / "benchmarks/native/openfhe_refresh/provider_probe.cpp"
 # These regions are audited source only. They do not attest a build or key epoch.
 _OWNERSHIP_PINS = (
+    ("void require_spooled_attention_rotation(", "\n}",
+     "364ff66d0bdcd74328c6d480cfcac29a180813cf2e5263562ce96db1235a5916"),
+    ("const EvalKey<DCRTPoly>& borrow_attention_rotation(", "\n    }",
+     "2bf5ed107222a66a2fb7eaa7527ce3f91e71ac14aa5f0152bc0d4e4c4f16ea03"),
     ("void require_loaded_attention_keys(", "\n    }",
-     "0cf1eb2d9434c79fdb1ba9835f17cca97a36e925c3f6c29a3632fda187c754db"),
+     "7b31302c8df24804a85d1d1495838eab53a1ba49d1c0feeab51007fd4af71b8d"),
     ("class GeneratedQ54Evaluator {", "\n};",
      "862713dd6c70eb3aa7b23f6087804a8237fa8de4c2cb8fc3befc895090149f63"),
     ("\nclass Q54ModeledProjection {", "\n};",
@@ -56,7 +60,7 @@ _OWNERSHIP_PINS = (
     ("struct PackedPostDrop {", "\nuint32_t admit_packed_liveness(",
      "6f6add6482b9747e73e8fd5637984403798f16d1bddb632fcbf9e2d0de0ebda5"),
     ("struct Q54AttentionState {", "\nCiphertext<DCRTPoly> evaluate_packed_plan(",
-     "adabc76a628adf5d5489eefdf3372631c831a65f5c7c99b00013d1f8261b1319"),
+     "e318cb2b9fc646adcd1ceeaffcbe13da8d42cd139bd86ad461298d1e3af7d12e"),
     ("void check_q54_modeled_attention_scales(", "\n}};\n\nQ54ReorderedAttention",
      "dba716cacacf1330407779c5e098f5a71e407ff0998799988e0a469684569019"),
     ("Q54ReorderedAttention remap_q54_delayed_attention(", "\n}",
@@ -66,7 +70,7 @@ _OWNERSHIP_PINS = (
     ("class Q54DelayedValueAttention {", "\n};",
      "291c16ed8017ae82eaed2e545465dea738acb9adc8fe544ebc1c21ccebc1d627"),
     ("class Q54ModeledAttention {", "\n};",
-     "ecf9c290cef525b5a7c66318abdd5e5fea9ae9427c573a2dc08cb776776276de"),
+     "15e3bcd43699de70c19a54c29984c7b7e48d40c1bacd001c5c755612d780bf82"),
     ("uint32_t admit_packed_liveness(", "\n}",
      "d8de07b41a0adde59043e7887d26506443894d18c40f64e1c0c6d1986cc8e25f"),
 )

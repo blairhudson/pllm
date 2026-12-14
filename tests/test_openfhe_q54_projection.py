@@ -66,23 +66,53 @@ def test_q54_modeled_attention_split_product_is_dormant_and_checks_ownership():
 
 def test_q54_split_product_uses_active_c2_basis_and_retires_digits_before_down():
     split = PROVIDER.split("void split_q54_product_relinearize(", 1)[1].split("\n}", 1)[0]
+    shared = PROVIDER.split("class Q54HybridSwitch {", 1)[1].split("\n};", 1)[0]
     steps = (
         "raw.use_count() == 1",
-        "active = cv[2].GetParams()",
-        "EvalKeySwitchPrecomputeCore(cv[2], key->GetCryptoParameters())",
-        "digits->size() == (towers + 26) / 27",
-        "EvalFastKeySwitchCoreExt(digits, key, active)",
-        "digits.reset()",
-        "digit_owner.expired()",
-        "component = component.ApproxModDown(",
+        "Q54HybridSwitch split(raw, key, 2)",
+        "split.extend(raw, 2, key, observer)",
+        "component = split.down(component)",
         "cv[0] += ba[0];",
         "cv[1] += ba[1];",
         "cv.resize(2);",
     )
     assert [split.index(step) for step in steps] == sorted(split.index(step) for step in steps)
-    assert "crypto->GettInvModpPrecon(), 0," in split
-    assert "SetFormat(" not in split
+    steps = (
+        "source->GetElements().at(component).GetParams()",
+        "EvalKeySwitchPrecomputeCore(source->GetElements()[component], crypto_)",
+        "digits->size() == (towers() + 26) / 27",
+        "EvalFastKeySwitchCoreExt(digits, key, active_)",
+        "digits.reset()",
+        "digit_owner.expired()",
+    )
+    assert [shared.index(step) for step in steps] == sorted(shared.index(step) for step in steps)
+    assert "crypto_->GettInvModpPrecon(), 0," in shared
+    assert "SetFormat(" not in split + shared
     assert "Automorphism" not in split
+
+
+def test_q54_modeled_attention_rotation_borrows_spooled_keys_and_leaves_legacy_path():
+    binding = PROVIDER.split("const EvalKey<DCRTPoly>& borrow_attention_rotation(", 1)[1].split("\n    }", 1)[0]
+    assert "q54_attention_shifts" in binding
+    assert binding.index("require_loaded_attention_keys(context, phase)") < binding.index(
+        "rotations_->at(context->FindAutomorphismIndex(shift))"
+    )
+    identity = PROVIDER.split("void require_spooled_attention_rotation(", 1)[1].split("\n}", 1)[0]
+    for token in ("registered.find(index)", "loaded.find(index)", "matches(rotation->second, 1)",
+                  "rotation->second->GetCryptoContext() == context", "rotation->second->GetKeyTag() == tag"):
+        assert token in identity
+    loader = PROVIDER.split("void replace_registry(", 1)[1].split("\n    }", 1)[0]
+    assert loader.index("if (installed_.count(id))") < loader.index("auto key = spool_.load(id)") < loader.index(
+        "loaded_attention_rotations_[id].record(key)"
+    )
+    evaluator = PROVIDER.split("Ciphertext<DCRTPoly> evaluate_packed_plan(", 1)[1].split("\n}", 1)[0]
+    case = evaluator.split("case PackedOp::Rotate: {", 1)[1].split("case PackedOp::AddSlots:", 1)[0]
+    modeled, legacy = case.split("keys.before(step_index, 0, step.rhs / count);", 1)
+    for token in ("if (modeled)", "borrow_attention_rotation", "split_q54_rotation(left, key, index)",
+                  "split_q54_rotation(result, key, index)", "check_attention_owner(next, modeled->raw)",
+                  "result = std::move(next)", "break;"):
+        _, modeled = modeled.split(token, 1)
+    assert "parity->claim.rotate" in legacy and legacy.count("context->EvalRotate") == 2
 
 
 def test_q54_modeled_attention_native_scale_pins_match_public_profile():
@@ -108,9 +138,27 @@ def test_q54_modeled_attention_rotation_order_and_fork_match_joint_census(phase)
             assert len(set(chain)) == 1
             rotations.append((ssa, len(chain), chain[0]))
     assert pins == rotations
+    assert len(pins) == 27 and sum(count for _, count, _ in pins) == 43
+    shifts = _rotations(PROVIDER, "q54_attention_shifts")
+    assert set(shifts) == {shift for _, _, shift in pins}
+    assert f"case KeyStage::Attention: return {{{', '.join(map(str, shifts))}}};" in PROVIDER
 
+    parser = (NATIVE / "q54_parser_test.cpp").read_text()
+    fixture = parser.split("q54_modeled_rotation_cases{{", 1)[1].split("}};", 1)[0]
+    cases = [tuple(map(int, match)) for match in re.findall(r"\{(\d+), (\d+), (\d+), (\d+), (\d+)\}", fixture)]
+    assert {q for _, _, _, q, _ in cases} == {43, 36, 32, 28, 24}
+    assert {count for _, _, count, _, _ in cases} == {1, 2, 4}
+    assert {shift for _, shift, _, _, _ in cases} == {shift for _, _, shift in pins}
     for head, peak in enumerate((412, 389)):
-        boundaries = measurement.attention_boundaries(phase, head, q28=True, delayed_score=True, joint=True)
+        boundaries = tuple(measurement.attention_boundaries(phase, head, q28=True, delayed_score=True, joint=True))
+        physical = {b.site: b for b in boundaries if b.site.action == "rotate"}
+        for ssa, shift, count, q, degree in cases:
+            assert (ssa, count, shift) in pins
+            assert degree == (2 if ssa <= 23 or q in (28, 24) else 1)
+            for substep in range(count):
+                boundary = physical[measurement.Site(ssa, "rotate", substep)]
+                assert dict(boundary.footprint)["basis_switch"] == q * measurement.LIMB_BYTES
+                assert boundary.rotation_carry == (2 * q * measurement.LIMB_BYTES if substep + 1 < count else 0)
         owners = {boundary.site: dict(boundary.owners) for boundary in boundaries}
         assert max(map(sum, (entry.values() for entry in owners.values()))) == peak
         assert owners[measurement.Site(18, "after_last_use")][16] == 43

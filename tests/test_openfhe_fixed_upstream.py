@@ -519,6 +519,17 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
 
     request = comparison._generated_delayed_comparison() if delayed_attention else None
     fixture = request.fixture if delayed_attention else b"fixture bytes"
+    if delayed_attention:
+        quote = request._delayed_role_quote()
+        if fault == "unpriced_slots":
+            quote["common_bytes"]["client_slot_workspace"] -= 1
+        elif fault == "unpriced_transport":
+            quote["common_bytes"]["pipe_buffers"] -= 1
+    else:
+        quote = {"common_bytes": {"pipe_buffers": 2_170_880 - int(fault == "unpriced_transport"),
+                                   "client_slot_workspace": 3 * expected_size + 1 + (32 << 10)
+                                   - int(fault == "unpriced_slots")},
+                 "minimum_scratch_disk_bytes": 4096, "memory": {}}
     plan = b"plan bytes"
     monkeypatch.setattr(upstream, "_FRESH_TAIL_FIXTURE_PIN" if fresh_tail else "_CLIENT_PIN", pin(fixture))
     monkeypatch.setattr(upstream, "_FRESH_TAIL_PLAN_PIN" if fresh_tail else "_PROVIDER_PIN", pin(plan))
@@ -608,7 +619,10 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
         O_RDONLY=os.O_RDONLY, O_NOFOLLOW=os.O_NOFOLLOW, O_DIRECTORY=os.O_DIRECTORY,
         O_NONBLOCK=os.O_NONBLOCK, SEEK_SET=os.SEEK_SET, pipe=lambda: (acquire(), acquire()),
         open=open_fd, close=close, fstat=lambda fd: SimpleNamespace(st_mode=0o100600, st_size=len(plan)),
-        fstatvfs=lambda fd: SimpleNamespace(f_frsize=4096, f_bavail=int(fault != "scratch")),
+        fstatvfs=lambda fd: SimpleNamespace(
+            f_frsize=4096,
+            f_bavail=(quote["minimum_scratch_disk_bytes"] + 4095) // 4096 if fault != "scratch" else 0,
+        ),
         read=read_plan, lseek=rewind, set_blocking=set_blocking, write=pipe_write, readv=pipe_read,
     ))
 
@@ -707,25 +721,27 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
     )
     def new_scope(policy):
         assert not events
+        if delayed_attention:
+            scope.policy = policy
         return scope
 
+    launch_checks = []
+
+    def observe(*, launch, _deadline):
+        assert launch is True and _deadline == 60
+        assert not children
+        launch_checks.append(_deadline)
+
     monkeypatch.setattr(benchmark_resources, "ExecutionResourceScope", new_scope)
-    monkeypatch.setattr(ckks, "ckks_resource_policy", lambda quote: object())
+    if delayed_attention:
+        scope.observe = observe
+    else:
+        monkeypatch.setattr(ckks, "ckks_resource_policy", lambda quote: object())
 
     def publish(result):
         assert events[-1] == "handoff" and fault == "none"
         events.append("publish")
         return result
-
-    quote = {"common_bytes": {"pipe_buffers": 2_170_880 - int(fault == "unpriced_transport"),
-                               "client_slot_workspace": 3 * expected_size + 1 + (32 << 10)
-                               - int(fault == "unpriced_slots")},
-             "minimum_scratch_disk_bytes": 4096, "memory": {}}
-    if delayed_attention:
-        buffers = upstream._delayed_comparison_buffers()
-        quote.update(client_reply_staging_bytes=roles._q54_reply_staging(expected_size, 0),
-                     client_comparison_bytes=buffers,
-                     allowance_bytes={"delayed_comparison_workspace": sum(buffers.values())})
 
     def run_roles():
         def measure(resources):
@@ -771,6 +787,8 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
         assert "publish" not in events
         assert events.count("fail") == 1
         assert ("retire" in events) == (fault == "terminal")
+    if delayed_attention:
+        assert launch_checks == ([] if fault in {"unpriced_slots", "unpriced_transport"} else [60])
     assert not live
 
 
@@ -1313,26 +1331,31 @@ def test_generated_q54_ssa15_rotation_is_parser_only():
     root = Path(__file__).resolve().parents[1]
     native = root / "benchmarks/native/openfhe_refresh"
     parser = (native / "q54_parser_test.cpp").read_text()
-    selector = "check_generated_q54_ssa15_rotation"
-    assert f'argc == 3 && selector == "{selector}"' in parser
-    assert f"{selector} PROVIDER_PLAN" in parser
-    assert selector not in (native / "provider_probe.cpp").read_text()
-    assert selector not in Path(upstream.__file__).read_text()
+    provider = (native / "provider_probe.cpp").read_text()
+    for selector in ("check_generated_q54_ssa15_rotation", "check_generated_q54_modeled_rotations"):
+        assert f'argc == 3 && selector == "{selector}"' in parser
+        assert f"{selector} PROVIDER_PLAN" in parser
+        assert selector not in provider
+        assert selector not in Path(upstream.__file__).read_text()
 
-    split = parser.split("Ciphertext<DCRTPoly> split_q54_rotation(", 1)[1].split("void check_q54_ssa15_source(", 1)[0]
-    ordered = ("EvalFastRotationPrecompute(source)", "EvalFastKeySwitchCoreExt(digits, key, cv0.GetParams())",
-               "digits.reset()", "check_q54_ssa15_digits_retired(previous_digits);", "MultAccEqNoCheck",
-               "PrecomputeAutoMap", "AutomorphismTransform", ".ApproxModDown(", "CloneEmpty", "SetElements(std::move(ba))")
+    split = provider.split("Ciphertext<DCRTPoly> split_q54_rotation(", 1)[1].split("\n}", 1)[0]
+    ordered = ("Q54HybridSwitch split(source, key, 1)", "split.extend(source, 1, key, observer)",
+               "split.add_c0", "PrecomputeAutoMap", "AutomorphismTransform", "split.down(transformed)",
+               "ba[c] = std::move(down)", "CloneEmpty", "SetElements(std::move(ba))")
     for token in ordered:
         _, split = split.split(token, 1)
-    pair = parser.split("void run_q54_ssa15_pair(", 1)[1].split("void check_q54_ssa15_rotation(", 1)[0]
-    assert pair.index("run(first, 1)") < pair.index("context->EvalAutomorphism(original")
-    assert pair.index("reference, first") < pair.index("context->EvalAutomorphism(reference") < pair.index("reference, second")
-    fixture = parser.split("void check_q54_ssa15_rotation(", 1)[1].split("void check_q54_odd_root_bound(", 1)[0]
+    pair = parser.split("void run_q54_rotation_pair(", 1)[1].split("void check_q54_ssa15_rotation(", 1)[0]
+    for token in ("auto next = run(i, i ? candidate : original)",
+                  "context->EvalAutomorphism(i ? reference : original, index, keys)",
+                  "check_q54_ssa15_words(params, towers, stock, next)", "Q54 SSA15 original words changed",
+                  "candidate = std::move(next)", "candidate_predecessor.expired() && stock_predecessor.expired()"):
+        _, pair = pair.split(token, 1)
+    fixture = parser.split("void check_q54_ssa15_rotation(", 1)[1].split("struct Q54RotationFixtureCase", 1)[0]
     assert "provider.eof() && !provider.bad()" in fixture
     assert fixture.count("check_no_keys(context)") == 2
     assert fixture.index("Release the parsed plan") < fixture.index("q54_ssa15_public_keys(context")
-    assert "keys, tag, 42, 12, 1, a42)" in fixture and "keys, tag, 43, 11, 2, a43 * a43)" in fixture
+    assert "keys, tag, 512, 2, 42, 1, a42, true)" in fixture
+    assert "keys, tag, 512, 2, 43, 2, a43 * a43, true)" in fixture
 
 
 @pytest.mark.parametrize(
@@ -1361,6 +1384,7 @@ def test_generated_q54_ssa15_allocation_floor_bytes(q, split, stock):
     [
         (42, (248, 124, 0, 0, 62, 146, 62, 146, 0), (290, 124, 0, 0, 62, 166, 62, 166, 0), (788, 870)),
         (43, (252, 126, 0, 0, 63, 149, 63, 149, 0), (295, 126, 0, 0, 63, 169, 63, 169, 0), (802, 885)),
+        (24, (88, 88, 0, 0, 44, 92, 44, 92, 0), (112, 88, 0, 0, 44, 112, 44, 112, 0), (448, 512)),
     ],
 )
 def test_generated_q54_ssa15_allocation_births_by_phase(q, clang_phases, fallback_phases, totals):
@@ -1370,7 +1394,9 @@ def test_generated_q54_ssa15_allocation_births_by_phase(q, clang_phases, fallbac
     # output digit. std::move on the const complement accessor still copies.
     digit_births = 0
     complement_copies = 0
-    for partition in (27, q - 27):
+    for partition in (min(q, 27), max(q - 27, 0)):
+        if not partition:
+            continue
         complement = q + p - partition
         digit_births += partition + complement + partition + complement
         complement_copies += complement
@@ -1390,11 +1416,11 @@ def test_generated_q54_ssa15_allocation_scope_and_coverage_contract():
     parser = (native / "q54_parser_test.cpp").read_text()
     observer = (native / "q54_parser_allocations.cpp").read_text()
     header = (native / "q54_parser_allocations.h").read_text()
-    selector = "check_generated_q54_ssa15_allocations"
-    assert f'argc == 3 && selector == "{selector}"' in parser
-    assert f"{selector} PROVIDER_PLAN" in parser
-    assert selector not in (native / "provider_probe.cpp").read_text()
-    assert selector not in Path(upstream.__file__).read_text()
+    for selector in ("check_generated_q54_ssa15_allocations", "check_generated_q54_modeled_rotation_allocations"):
+        assert f'argc == 3 && selector == "{selector}"' in parser
+        assert f"{selector} PROVIDER_PLAN" in parser
+        assert selector not in (native / "provider_probe.cpp").read_text()
+        assert selector not in Path(upstream.__file__).read_text()
     assert '#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS\n#include "q54_parser_allocations.h"' in parser
     assert "sizeof(registry) <= arena_bytes" in observer
     assert "observer_bytes = 2 * mib + 16 * 1024" in header
@@ -1404,19 +1430,14 @@ def test_generated_q54_ssa15_allocation_scope_and_coverage_contract():
                   "std::nothrow_t", "std::__type_descriptor_t", "pthread_is_threaded_np()",
                   "unrecognized free during trial", "operator overload coverage differs"):
         assert token in observer
-    births = parser.split("constexpr auto q54_split_phase_births(", 1)[1].split("void run_q54_ssa15_pair(", 1)[0]
-    assert "digits = 4 * qp + switch_limb_per_input * q" in births
+    births = parser.split("constexpr auto q54_split_phase_births(", 1)[1].split("void run_q54_rotation_pair(", 1)[0]
+    assert "digits = 2 * ((q + 26) / 27) * qp + switch_limb_per_input * q" in births
     assert "split[i].phase_limb_births == phase_births" in births
-
-    pair = parser.split("void run_q54_ssa15_pair(", 1)[1].split("void check_q54_ssa15_rotation(", 1)[0]
-    assert "std::array<const DropAddresses*, 3> endpoints" in pair
-    for token in ("begin(alloc::Arm::split)", "run(original, 0)", "run(first, 1)", "seal(alloc::Arm::split)",
-                  "begin(alloc::Arm::stock)", "q54_endpoint_ids(first, false)", "EvalAutomorphism(original",
-                  "reference, first", "EvalAutomorphism(reference", "seal(alloc::Arm::stock)", "reference, second",
-                  "reference.reset()", "require_retired(alloc::Arm::stock)", "second.reset()", "first.reset()",
-                  "DropAddresses{}.swap(first_addresses)",
-                  "require_retired(alloc::Arm::split)", "check_q54_allocation_steps"):
-        _, pair = pair.split(token, 1)
+    for token in ("alloc::begin(arm)", "q54_endpoint_ids(original, false)", "q54_endpoint_ids(next, true, start)",
+                  "check_q54_live_limbs(carry_ids[0], carry_ids[1], next_ids[0], next_ids[1])",
+                  "carry = std::move(next)", "predecessor.expired()", "check_q54_live_limbs(carry_ids[0], carry_ids[1])",
+                  "alloc::seal(arm)", "digits.reset()", "carry.reset()", "alloc::require_retired(arm)"):
+        _, births = births.split(token, 1)
     plan = parser.split("void check_q54_ssa15_rotation(", 1)[1].split("void check_q54_odd_root_bound(", 1)[0]
     assert plan.index("provider.eof() && !provider.bad()") < plan.index("Release the parsed plan") < plan.index("alloc::enable()")
 
