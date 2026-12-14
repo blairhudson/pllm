@@ -23,6 +23,7 @@ import numpy as np
 
 from examples.benchmarks import openfhe_q54_execution_error_rms_joint as joint
 from examples.benchmarks import openfhe_q54_execution_error_rms_tail as tail
+from examples.benchmarks import openfhe_q54_execution_error_score as score
 
 
 QKV, U, require = joint.qkv, joint.U, joint.require
@@ -34,6 +35,7 @@ CAP = 500
 SECRET_CAP = 10163
 QUERY_GATE, KEY_GATE = F("2.5e-6"), F("5.5e-6")
 COMMON_GATE = F("4.10e-6")
+MATCHED_TARGET_BITS = 40
 LANES = ("Q0", "Q1", "K", "V")
 
 
@@ -161,6 +163,37 @@ class Replay:
                 checks.extend(check.headroom for check in operand.wrap)
             checks.extend(check.headroom for check in phase.key.wrap)
         return min(checks)
+
+
+@dataclass(frozen=True)
+class Integrated:
+    qk: Replay
+    selected_v_radius: F
+    resident_v_radii: tuple[F, ...]
+    sweep: WRAP.IntegratedSweep
+    min_wrap_bits: int
+
+    @property
+    def selected_v_passes(self):
+        return self.selected_v_radius <= QKV.V_GATE
+
+    @property
+    def upstream_passes(self):
+        return (self.qk.eager_passes and self.selected_v_passes
+                and max(self.resident_v_radii) <= REPACK.GATE)
+
+    @property
+    def worst_row(self):
+        return max(self.sweep.rows, key=lambda row: row.bound)
+
+    @property
+    def rows_pass(self):
+        return self.worst_row.bound <= score.window.GATE
+
+    @property
+    def passes(self):
+        return (self.upstream_passes and self.rows_pass and self.min_wrap_bits >= 0
+                and self.qk.supports.failure_bits_lower >= MATCHED_TARGET_BITS)
 
 
 def _phase_wires(index, shape, wires):
@@ -529,8 +562,77 @@ def replay(secret_cap=SECRET_CAP):
     return Replay(cap, tuple(phases), _support_audit(supports, cap))
 
 
+def _check_integrated_fixture():
+    # The Q/K and V producers check the full generated candidate, and the
+    # sweep binds its captured per-head inputs/programs/cuts to that owner.
+    require(U is WRAP.U is joint.U is REPACK.U
+            and U._CLEAR_PLAN == WRAP.base.prior.CLEAR_WIRE
+            and U.TWO_DECODE_SHAPES == joint.SHAPES == REPACK.SHAPES
+            and (CAP, E) == (joint.C0, joint.FRESH_RADIUS)
+            and WRAP.PREFIX_INPUTS == ((0, U.SCORE_TOWERS), (1, U.SCORE_TOWERS))
+            and WRAP.INPUTS[-1] == (2, 24) and QKV.V_GATE == REPACK.PILOT,
+            "Q/K/V generated fixture or ingress assumptions differ")
+
+
+def _integrated_headroom(sweep):
+    expected_heads = tuple((prefix, head) for _, prefix in joint.SHAPES for head in (0, 1))
+    expected_rows = tuple((prefix, row) for rows, prefix in joint.SHAPES for row in range(rows))
+    require(tuple((head.prefix, head.head) for head in sweep.heads) == expected_heads
+            and tuple((row.prefix, row.row) for row in sweep.rows) == expected_rows
+            and all(type(row.bound) is F and row.bound >= 0 for row in sweep.rows),
+            "Q/K/V integrated head or row coverage differs")
+    checks = []
+    for head in sweep.heads:
+        require(len(head.prefix_trace) == 191 and len(head.suffix_trace) == 190
+                and tuple((check.ssa, check.towers) for check in head.suffix_trace[:3]) == WRAP.INPUTS
+                and head.cuts[2] == sweep.value_radius,
+                "Q/K/V integrated cut or wrap coverage differs")
+        checks.extend(check.headroom for check in (*head.prefix_trace, *head.suffix_trace)
+                      if check.headroom is not None)
+    require(checks and all(type(bits) is int and bits >= 0 for bits in checks),
+            "Q/K/V integrated centered wrap failed")
+    return min(checks)
+
+
+def integrated(secret_cap=SECRET_CAP):
+    """Compose fresh Q/K and joint V bounds at one matched-secret cap.
+
+    The conditional verdict includes upstream gates, all six final rows,
+    strict centered wrap, and the matched term only. The generic sweep's
+    prefix C500, cubic, routed C1807 and downstream profiles are inherited.
+    """
+    cap = tail._exact(secret_cap)
+    _check_integrated_fixture()
+    qk = replay(cap)
+    value = joint.compare(cap)
+    require(qk.secret_cap == value.secret_cap == cap
+            and tuple((phase.rows, phase.prefix) for phase in qk.phases) == joint.SHAPES
+            and len(value.selected) == len(value.resident) == len(joint.SHAPES),
+            "Q/K/V phase or matched cap differs")
+    selected = value.selected_radius
+    # Recover the V wrap trace from its owner: compare() returns the resident
+    # values but not the strict source, mask, drop and append checks.
+    _, v_phases = REPACK.replay(selected, global_radius=value.global_kv)
+    require(tuple(phase.prefix for phase in v_phases) == tuple(prefix for _, prefix in joint.SHAPES)
+            and tuple(phase.charges.total for phase in v_phases) == value.resident
+            and all(phase.trace and (phase.trace[-1].state, phase.trace[-1].towers)
+                    == ("resident cache / SSA2", WRAP.INPUTS[-1][1]) for phase in v_phases),
+            "Q/K/V resident V replay differs")
+    v_checks = [check.headroom for phase in v_phases for check in phase.trace]
+    require(all(type(bits) is int and bits >= 0 for bits in v_checks), "Q/K/V resident V centered wrap failed")
+    query, key, resident = qk.query_radius, qk.eager_key_radius, max(value.resident)
+    sweep = WRAP.integrated_sweep(delayed_score=True, centered_cap=CAP,
+                                  query_radius=query, key_radius=key, value_radius=resident)
+    require(sweep.delayed_score is True and (sweep.centered_cap, sweep.query_radius, sweep.key_radius,
+                                            sweep.value_radius) == (CAP, query, key, resident),
+            "Q/K/V integrated sweep consumed different ingress")
+    headroom = min(qk.min_wrap_bits, min(v_checks), _integrated_headroom(sweep))
+    return Integrated(qk, selected, value.resident, sweep, headroom)
+
+
 def main():
-    result = replay()
+    composition = integrated()
+    result = composition.qk
     print("Generated Q54 Q/K CPU replay; conditional remainder, encoding and key-switch bounds.")
     print(f"Caps: Q {QUERY_GATE}, K {KEY_GATE}; qualify eager resident Q43 with separate ingress radii.")
     for phase in result.phases:
@@ -546,6 +648,14 @@ def main():
     support = result.supports
     print(f"IID ternary matched-secret term: {support.distinct_union} supports of {support.roots_per_support}; "
           f"union failure exponent >= {int(1000 * support.failure_bits_lower) / 1000} bits per distinct secret.")
+    sweep = composition.sweep
+    radii = (sweep.query_radius, sweep.key_radius, sweep.value_radius, composition.selected_v_radius)
+    print(f"Q/eager K/resident V/selected V {tuple(ceil(v * 10**12) for v in radii)} × 1e-12.")
+    for row in sweep.rows:
+        print(f"prefix {row.prefix} row {row.row}: bound <= {ceil(row.bound * 10**12)} × 1e-12.")
+    worst = composition.worst_row
+    print(f"Integrated {'PASS' if composition.passes else 'NOT CERTIFIED'} under stated hypotheses; "
+          f"worst prefix {worst.prefix} row {worst.row}, minimum wrap {composition.min_wrap_bits} bits.")
 
 
 if __name__ == "__main__":

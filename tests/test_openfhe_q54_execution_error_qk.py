@@ -1,3 +1,4 @@
+from dataclasses import replace
 from fractions import Fraction as F
 from math import ceil
 
@@ -203,3 +204,56 @@ def test_wrong_half_repeat_and_wrapped_support_are_refused(monkeypatch):
 def test_centered_wrap_rejects_exact_boundary():
     with pytest.raises(qk.WRAP.WrapRefusal, match=r"prefix 6 head 1.*Q44"):
         qk._check([], 6, 1, "raw product", 44, 32, F(8), F(1), F(1))
+
+
+@pytest.fixture(scope="module")
+def integrated_report():
+    return qk.integrated()
+
+
+def test_integrated_default_uses_actual_radii_and_checks_every_row(integrated_report):
+    result = integrated_report
+    sweep = result.sweep
+    assert result.qk.secret_cap == 10163
+    assert (sweep.delayed_score, sweep.centered_cap) == (True, 500)
+    assert (sweep.query_radius, sweep.key_radius, sweep.value_radius) == (
+        result.qk.query_radius, result.qk.eager_key_radius, max(result.resident_v_radii),
+    )
+    assert tuple(ceil(radius * 10**12) for radius in (
+        sweep.query_radius, sweep.key_radius, sweep.value_radius, result.selected_v_radius,
+    )) == (2170308, 4801459, 9958970, 8399989)
+    assert tuple((row.prefix, row.row, ceil(row.bound * 10**12)) for row in sweep.rows) == (
+        (4, 0, 538321892), (4, 1, 538322614), (4, 2, 538320941), (4, 3, 538320253),
+        (5, 0, 994930773), (6, 0, 965164943),
+    )
+    assert result.worst_row == sweep.rows[4]
+    assert result.min_wrap_bits == 695
+    assert result.passes and result.rows_pass and result.upstream_passes
+    assert F("41.523") <= result.qk.supports.failure_bits_lower < F("41.524")
+
+
+def test_integrated_10164_refuses_selected_v_even_though_final_rows_pass():
+    result = qk.integrated(F(10164))
+    assert result.qk.secret_cap == 10164 and result.qk.eager_passes
+    assert ceil(result.selected_v_radius * 10**12) == 8400142
+    assert qk.QKV.V_GATE < result.selected_v_radius
+    assert result.sweep.value_radius == max(result.resident_v_radii) <= qk.REPACK.GATE
+    assert result.rows_pass and ceil(result.worst_row.bound * 10**12) == 994931411
+    assert result.min_wrap_bits == 695
+    assert not result.selected_v_passes and not result.upstream_passes and not result.passes
+
+
+def test_integrated_refuses_incomplete_rows_and_wrap_traces(integrated_report):
+    sweep = integrated_report.sweep
+    with pytest.raises(ValueError, match="head or row coverage differs"):
+        qk._integrated_headroom(replace(sweep, rows=sweep.rows[:-1]))
+    head = sweep.heads[0]
+    incomplete = replace(head, prefix_trace=head.prefix_trace[:-1])
+    with pytest.raises(ValueError, match="cut or wrap coverage differs"):
+        qk._integrated_headroom(replace(sweep, heads=(incomplete, *sweep.heads[1:])))
+
+
+def test_integrated_refuses_mixed_fixture_before_replay(monkeypatch):
+    monkeypatch.setattr(qk.WRAP, "PREFIX_INPUTS", ((0, 43), (1, 44)))
+    with pytest.raises(ValueError, match="fixture or ingress assumptions differ"):
+        qk.integrated()
