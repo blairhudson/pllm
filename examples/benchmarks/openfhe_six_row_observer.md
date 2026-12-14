@@ -9,10 +9,10 @@ error, authenticated execution, or protected residual proof is inferred.
 ## Generated qualification command
 
 Run only on the approved Darwin host with a fresh, detached source root at
-commit `4e94be0ee9cdcafe89acb42cb928ab0f15500381`, tree
-`157aed530a56b20800bd92c9c47db1f989aa00b8`. Use its ordinary Git files in place.
+commit `fba01712c97723d161a0be946ae09ad31058d946`, tree
+`5e56556209be1c5be773e6a52155f6e5f1ae8d53`. Use its ordinary Git files in place.
 The v2 early-reduction upstream serializer has SHA-256
-`3f432e9186419a24ba44b472326e319335985a7a5f35d6d5cea5355da020d2ff`.
+`8403be3c7bc345d7837920765c0fd61a94a5874c16ab3a4db18590117a5201fd`.
 Baseline RMS and attention peak live-tower counts are 634 and 402 in each phase.
 The sole extra entry, including ignored entries, must be the
 `python/pllm/_native.abi3.so` symlink to the exact installed extension beneath
@@ -23,11 +23,11 @@ are the before/after binding pins. The loaded extension is used for identity
 binding; the observer does not invoke native HE, providers, keys or spools.
 
 Set `ROOT` and `LAUNCHER` to their approved absolute paths. For the installed
-launcher from `75d3fbc9`, the generated command (once authorized) is:
+launcher from `0e2ba0e2`, the generated command (once authorized) is:
 
 ```sh
 PYTHON_BIN=/Users/blairhudson/workspace/pllm/.venv/bin/python
-LAUNCHER_SHA256=1a851e0496e27a005c4ee2db4ecc34ee53286278bdb431d63057a987945ef1ad
+LAUNCHER_SHA256=662d3e684deac92e77f747700873d6951505edb8e15a415b4e4c2b223fab55dc
 if printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >/dev/null 2>&1; then
   /usr/bin/env -i PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
@@ -250,6 +250,42 @@ and use them to screen the delayed ×4 coefficients. This result covers
 the 101-operation input RMSNorm in clear arithmetic. The four generated
 Mode 8 limits still reject the trained tables. Encrypted execution requires
 separate error bounds and native admission.
+
+### K4 input RMSNorm and conditional error bounds
+
+After `--binding-only`, append `--delayed-clear --refined-attention
+--refined-input-rms --rms-rescale 4 --rms-envelope` to both commands.
+Use the measured peak from this exact generated invocation for trained
+admission. K4 divides the direct input by four and multiplies the inverse
+root by four, preserving the energy path and gamma. The finite-error
+calculation uses the same packed program, embeddings and gamma as the
+clear replay. It checks 224 wrap bounds per phase across three phases.
+
+Launcher `0e2ba0e2` with frozen root `fba01712` passed binding, the
+same-input generated controls and one supervised trained Qwen layer-0
+replay. Both K4 runs returned `delayed-clear-pass` for six residual rows
+and 24,576 terminal slots. The trained worker retired before publication;
+the launcher exited zero with empty stderr.
+
+| Input | Clear residual L2 upper | Clear RMS row relative L2 | Clear MLP all-slot absolute error |
+| --- | ---: | ---: | ---: |
+| Generated seed 643 | 2.20e-10 | 1.70e-8 | 3.40e-8 |
+| Trained layer 0 | 8.14e-8 | 3.57e-8 | 2.32e-8 |
+
+Clear maxima above round up. The following conditional error bounds are
+the reported integers in units of `1e-15` per slot, rounded upward.
+
+| Input | Pre-gamma (SSA101) | Raw gamma | After baby resets |
+| --- | ---: | ---: | ---: |
+| Generated seed 643 | 6117423768 | 6884018483 | 7364576777 |
+| Trained layer 0 | 18267370575 | 10872486918 | 11353045213 |
+
+The trained pre-gamma bound (`1.827e-5` rounded up) exceeds the legacy
+`9.26e-6` pilot. The trained raw gamma bound stays below its `1.2e-5`
+pilot. These comparisons are diagnostic: the clear pass does not depend
+on either pilot. The bounds assume the physical error caps in
+`openfhe_q54_execution_error_rms_residual.py`; they neither establish
+encrypted accuracy nor bound the downstream value projection.
 
 ## Six-row comparison fixture on main
 
