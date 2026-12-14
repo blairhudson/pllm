@@ -50,7 +50,6 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        std::cerr << "Q54 custody: generated N131072 Q54 QP74, no keys or checkpoint\n";
         require_empty_key_registries();
         {
             const auto context = make_context();
