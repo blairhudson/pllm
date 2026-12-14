@@ -9,11 +9,11 @@ error, authenticated execution, or protected residual proof is inferred.
 ## Generated qualification command
 
 Run only on the approved Darwin host with a fresh, detached source root at
-commit `a79e793efa7e727539f82c15b31d38c69ba92084`, tree
-`a7748add25bf04a4816c5514abe3ddd74444ec85`. Use its ordinary Git files in place.
+commit `7f4efd4f1f6d9872bb025cae4e285d0ebd80d0cc`, tree
+`b5ea8e424f3157f8856da95567e19cb57ad3c9f2`. Use its ordinary Git files in place.
 The v2 early-reduction upstream serializer has SHA-256
-`00ea58287cad3ea80d1b75a339634e246f3b1e3a3674e55ab1f5029e2e88bf5a`.
-Its RMS and attention peak live-tower counts are 634 and 402 in each phase.
+`ce0092f4b7cc3b831cdc07dbb5d53c78f3732de9ad6638905b215a1911569315`.
+Baseline RMS and attention peak live-tower counts are 634 and 402 in each phase.
 The sole extra entry, including ignored entries, must be the
 `python/pllm/_native.abi3.so` symlink to the exact installed extension beneath
 the approved interpreter’s venv. Keep the launcher outside the frozen root.
@@ -27,7 +27,7 @@ observer pinned above, the generated command (once authorized) is:
 
 ```sh
 PYTHON_BIN=/Users/blairhudson/workspace/pllm/.venv/bin/python
-LAUNCHER_SHA256=575c1245be877dc64e5ee02b2164654fb43f9a7b5dfa2d224d5aaca36418724a
+LAUNCHER_SHA256=e46707cb4f0362838f7240f5ccbf5bd371b886afba06e48ed36ae4444c68898b
 if printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >/dev/null 2>&1; then
   /usr/bin/env -i PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
@@ -180,6 +180,25 @@ refusal releases only its status. A replay mismatch aborts publication,
 including a delayed-only domain refusal or loss of residual slack.
 This CPU diagnostic can test inputs outside the generated coefficient
 limits. Those limits still apply to native Mode 8.
+
+On 2026-12-14, launcher `431efb63` with root `a79e793e` returned
+`delayed-clear:rms-output-refusal` on the trained layer-0 slice. The
+status identifies the failed output check, not the source of the error.
+
+### Refined attention control
+
+Use `--delayed-clear --refined-attention` for both generated qualification
+and its separately authorized trained run. Start with `--binding-only` as
+above. The generated control must reproduce the original RMS refusal on
+seed 643, then pass on the **same input** with refined attention. Use only
+this invocation's generated peak for trained admission.
+
+The refined clear profile evaluates a degree-14 approximation to `exp(4x)`
+as seven quadratic factors and takes a fifth step in the final reciprocal.
+It folds the last pair of public offsets in each reciprocal. The delayed
+schedule uses 143 of 144 operations and peaks at 313 of 430 logical live
+towers, including retained inputs and caller tiles. These counts do not
+measure native allocation or encrypted error.
 
 ## Six-row comparison fixture on main
 

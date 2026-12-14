@@ -204,7 +204,7 @@ def test_six_row_cpu_quote_keeps_shared_reserve_cache_and_measured_peak_margin()
 
 def _generated_args():
     return SimpleNamespace(root=None, interpreter=None, checkpoint=None, generated=True, binding_only=False,
-                           generated_peak_bytes=None, fourfold_fit=False, delayed_clear=False)
+                           generated_peak_bytes=None, fourfold_fit=False, delayed_clear=False, refined_attention=False)
 
 
 def _mock_generated_binding(monkeypatch):
@@ -227,11 +227,13 @@ def _generated_reports():
     return early, complete
 
 
-def test_delayed_controls_and_single_checkpoint_issue(monkeypatch):
+@pytest.mark.parametrize("refined", [False, True])
+def test_delayed_controls_and_single_checkpoint_issue(monkeypatch, refined):
     _mock_generated_binding(monkeypatch)
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(3))
     args = _generated_args()
     args.delayed_clear = True
+    args.refined_attention = refined
     frame = json.loads(observer._run_worker(args, time.monotonic() + 60))
     assert frame["generated_peak_bytes"] == 123
     assert frame["report"]["status"] == "delayed-clear-pass"
@@ -245,7 +247,11 @@ def test_delayed_controls_and_single_checkpoint_issue(monkeypatch):
     args.checkpoint = Path("/private")
     args.generated_peak_bytes = frame["generated_peak_bytes"]
     result = json.loads(observer._run_worker(args, time.monotonic() + 60))
-    assert result == {"status": "delayed-clear:rms-output-refusal"}
+    if refined:
+        assert result == frame["report"]
+        assert 3.8e-8 < result["rms_row_relative_l2_max"] < 4e-8
+    else:
+        assert result == {"status": "delayed-clear:rms-output-refusal"}
     issue.assert_called_once()
     continuation.run_roles.assert_not_called()
 

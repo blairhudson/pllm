@@ -5,6 +5,7 @@ from base64 import urlsafe_b64encode
 import csv
 import errno
 from fractions import Fraction
+from functools import partial
 import hashlib
 import importlib
 from importlib.machinery import PathFinder
@@ -22,8 +23,8 @@ import sys
 import time
 
 
-COMMIT = "a79e793efa7e727539f82c15b31d38c69ba92084"
-TREE = "a7748add25bf04a4816c5514abe3ddd74444ec85"
+COMMIT = "7f4efd4f1f6d9872bb025cae4e285d0ebd80d0cc"
+TREE = "b5ea8e424f3157f8856da95567e19cb57ad3c9f2"
 PYTHON = "7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d"
 VENV_CFG = "7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545"
 OBSERVER = "3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f"
@@ -36,11 +37,11 @@ MODULES = {
     "examples.benchmarks.openfhe_fixed_tail":
         "deb40ce38a12237a4776b529b23446d7ec145ed3d59d379bedb65322020d0188",
     "examples.benchmarks.openfhe_fixed_upstream":
-        "00ea58287cad3ea80d1b75a339634e246f3b1e3a3674e55ab1f5029e2e88bf5a",
+        "ce0092f4b7cc3b831cdc07dbb5d53c78f3732de9ad6638905b215a1911569315",
     "examples.benchmarks.openfhe_six_row_comparison":
-        "bed35237521317e7b44da5e4d8561ead024124bb6ae96a50b5f9e82bdc2f7aaf",
+        "2f0b73473d62879f378d7883217cf018cb6c140930685cc9fbedfcb00c0e4fd7",
     "examples.benchmarks.openfhe_six_row_observer":
-        "262a91b838745705c872f2a376752b20ed3c10d463aae0c2db5f09b73ef4de59",
+        "575c1245be877dc64e5ee02b2164654fb43f9a7b5dfa2d224d5aaca36418724a",
     "examples.benchmarks.openfhe_post_mlp_gain":
         "1ea8ae473419df3acba8aafece046ccef4baf0f82502b4351c489ce2d7341c64",
     "examples.benchmarks.openfhe_packed_schedule":
@@ -51,8 +52,10 @@ MODULES = {
         "14a7ecc03819909eaf6cae78d710a70d22ec70f153a56919538ef07819195cf1",
     "pllm.runtime.benchmark_resources":
         "836840c05e9a80297aa584f00357f7a856730ac4229284780f6431959b5d4b9d",
+    "pllm.runtime.ckks_diagonal_chain":
+        "6695dffa967c4c58b0bd2e0f71731c61c67a961178ccfcf54b34febac7adabb1",
     "pllm.runtime.ckks_softmax":
-        "7beeb4e19f070c65dbf93f286983a4e9c54cdd7d6057d3ca12b9a97bb2eae246",
+        "1676c9f68e0d0d065074dfb79fbbb023452d9787efc806b893b5bb6d6db69f91",
     "pllm.runtime.host_swap":
         "9126fa048ebace61bf1816eae57a9da083c9dcf7e0b1fce74eb28d4ca38804ce",
     "pllm.runtime.planned_client":
@@ -574,9 +577,15 @@ def _run_worker(args, deadline):
                 _require(negative == {"status": "delayed-clear:rms-output-refusal" if args.delayed_clear
                                       else "fourfold-refusal:o"})
 
+            if args.refined_attention:
+                delayed = partial(delayed, refined=True)
+
             def issue():
                 if checkpoint is not None:
                     return continuation._trained_weights(checkpoint, resources)
+                if args.refined_attention:
+                    # Repeat the negative control's input with only attention changed.
+                    return _generated_operands(candidate, modules["numpy"], 643)
                 return candidate._generated_composition_operands()[0]
 
             result = _observe(resources, deadline, issue, source, candidate,
@@ -783,11 +792,14 @@ def main(*, worker_deadline=None):
     check = parser.add_mutually_exclusive_group()
     check.add_argument("--fourfold-fit", action="store_true")
     check.add_argument("--delayed-clear", action="store_true")
+    parser.add_argument("--refined-attention", action="store_true")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--binding-only", action="store_true")
     mode.add_argument("--generated", action="store_true")
     mode.add_argument("--checkpoint", type=Path)
     args = parser.parse_args()
+    if args.refined_attention and not args.delayed_clear:
+        parser.error("refined attention requires delayed clear replay")
     if args.binding_only and (args.fourfold_fit or args.delayed_clear):
         parser.error("comparison requires operands")
     if args.checkpoint is not None:
