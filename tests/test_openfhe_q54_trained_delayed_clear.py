@@ -1,5 +1,8 @@
+import re
+from collections import Counter
 from dataclasses import replace
 from fractions import Fraction
+from pathlib import Path
 from struct import pack
 
 import numpy as np
@@ -21,15 +24,55 @@ def combined_candidate():
 def test_combined_schedule_checks_all_phases(combined_candidate):
     candidate, gamma = combined_candidate
     visits = []
-    comparison._check_refined_packed_schedule(candidate, gamma, check_work=lambda: visits.append(None))
+    schedules = comparison._check_refined_packed_schedule(candidate, gamma, check_work=lambda: visits.append(None))
     assert len(visits) == 3
+    assert len(schedules) == 3
+    for schedule in schedules:
+        assert Counter(drop.edge for drop in schedule.drops) == {"output": 32, "left": 22, "right": 1}
+        assert (schedule.gamma_ssa, schedule.gamma_towers, schedule.gamma_degree, schedule.eager_gamma_towers) == (
+            101, 46, 2, 45,
+        )
+        assert schedule.drops[0] == comparison._RmsDrop(33, "output", 33, (31, 32), 54, 54, 53)
+        assert [drop for drop in schedule.drops if drop.edge == "right"] == [
+            comparison._RmsDrop(45, "right", 36, (44, 36), 52, 51, 50),
+        ]
+        assert schedule.drops[-2:] == (
+            comparison._RmsDrop(100, "left", 6, (6, 99), 54, 48, 47),
+            comparison._RmsDrop(100, "output", 100, (6, 99), 47, 47, 46),
+        )
     assert comparison.compare_delayed_clear(
         *upstream._generated_composition_operands(), refined=True, refined_rms=True,
     )["status"] == "delayed-clear-pass"
 
 
+def test_legacy_rms_schedule_matches_native_rounding_sites():
+    candidate = upstream._candidate(*upstream._generated_composition_operands(),
+                                    tail_profile=upstream.TailProfile.CONTINUATION_PRE64)
+    path = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh/q54_rms_rounding.h"
+    table = re.search(r"std::array<Site, (\d+)> sites\{\{(.*?)\}\};", path.read_text(), re.S)
+    assert table is not None
+    rows = re.findall(r"\{\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\s*\}", table[2])
+    native = [
+        (ssa, left, right, "left" if scalar else "output", left if scalar else ssa,
+         src, dst + 1, dst)
+        for ssa, left, right, src, dst, scalar in (map(int, row) for row in rows)
+    ]
+    assert len(native) == int(table[1])
+    for _, norm, _, _, _ in candidate.phases:
+        nodes, _, levels, uses = comparison._packed_cuts(norm, (upstream.Q,), comparison._RMS_STAGE_KEYS)
+        schedule = comparison._input_rms_schedule(nodes, levels, uses)
+        assert [
+            (drop.ssa, *drop.operands, drop.edge, drop.owner_ssa,
+             drop.source_towers, drop.drop_input_towers, drop.target_towers)
+            for drop in schedule.drops
+        ] == native
+
+
 @pytest.mark.parametrize(("phase", "program_index", "ssa", "header", "refusal"), [
     (0, 1, 7, (1, 5, 6), "RMS square operands"),
+    (0, 1, 43, (0, 35, 40), "RMS drop schedule differs across phases"),
+    (1, 1, 43, (1, 35, 38), "RMS drop schedule differs across phases"),
+    (2, 1, 45, (0, 36, 44), "RMS drop schedule differs across phases"),
     (1, 1, 100, (1, 99, 6), "RMS energy or gamma cut"),
     (2, 1, 101, None, "RMS gamma payload"),
     (0, 3, 15, (5, 14, 512), "score rotation"),

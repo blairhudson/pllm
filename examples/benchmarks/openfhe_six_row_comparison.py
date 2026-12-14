@@ -8,6 +8,7 @@ clear comparison uses the same operands without a role handoff.
 from collections import defaultdict
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import dataclass
 from fractions import Fraction
 from hashlib import sha256
 from math import prod
@@ -22,6 +23,9 @@ from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks import openfhe_six_row_observer as observer
 from examples.benchmarks.openfhe_packed_schedule import packed_records
+
+
+_RMS_STAGE_KEYS = (4, 32, 64, 256, 512, 2048)  # Native KeyStage::Norm.
 
 
 def _owned_staged(staged, binding):
@@ -251,47 +255,108 @@ def _check_reduction(nodes, start, rotations, label):
     return ssa
 
 
+@dataclass(frozen=True)
+class _RmsDrop:
+    ssa: int
+    edge: str
+    owner_ssa: int
+    operands: tuple[int, int]
+    source_towers: int
+    drop_input_towers: int
+    target_towers: int
+
+
+@dataclass(frozen=True)
+class _RmsSchedule:
+    drops: tuple[_RmsDrop, ...]
+    gamma_ssa: int
+    gamma_towers: int
+    gamma_degree: int
+    eager_gamma_towers: int
+
+
+def _input_rms_schedule(nodes, levels, uses):
+    """Derive logical drops in execution order, with no coefficient or scale data."""
+    scaled = upstream.INPUT_GAIN.bit_length() - 1
+    square = scaled + 1
+    if (any(nodes.get(i) != (0, i - 1, i - 1) for i in range(1, square))
+            or nodes.get(square) != (1, scaled, scaled)):
+        raise ValueError("refined Q54 RMS square operands differ")
+    energy = _check_reduction(
+        nodes, square, ((4,), (4, 4), (4,) * 4, (32,), (64,), (64, 64),
+                        (256,), (512,), (512, 512), (2048,)), "RMS energy",
+    )
+    terminal = len(levels) - 1
+    product = terminal - 1
+    op, src, inverse = nodes[product]
+    if (nodes.get(energy + 1) != (3, energy, 0)
+            or uses[scaled] != [square, square, product]
+            or any(user > energy for ssa in range(square, energy) for user in uses[ssa])
+            or uses[energy] != [energy + 1]
+            or (op, src) != (1, scaled) or inverse <= energy + 1
+            or nodes[terminal] != (3, product, 0)
+            or (levels[inverse], levels[product], levels[terminal]) != (47, 46, upstream.RMS_TOWERS)):
+        raise ValueError("refined Q54 RMS energy or gamma cut differs")
+
+    owners = [(upstream.Q, 1)]
+    drops = []
+    for ssa, (op, left, right) in nodes.items():
+        operands = (left, right)
+        towers, degree = owners[left]
+        if op in (0, 1):
+            right_towers, right_degree = owners[right]
+            if degree != right_degree or (degree != 1 and towers != right_towers):
+                raise ValueError("refined Q54 RMS alignment needs compatible owners")
+            if towers != right_towers:
+                edge, owner = ("left", left) if towers > right_towers else ("right", right)
+                target = min(towers, right_towers)
+                # Align a clone of the higher owner: lift, trim to Q(target+1),
+                # then drop one tower. Other consumers keep the source owner.
+                drops.append(_RmsDrop(ssa, edge, owner, operands, max(towers, right_towers), target + 1, target))
+                towers = target
+        if op in (1, 3):
+            if degree != 1:
+                raise ValueError("refined Q54 RMS product needs nominal owners")
+            degree = 2
+        raw_energy = square <= ssa <= energy
+        if raw_energy and (towers, degree) != (upstream.Q, 2):
+            raise ValueError("refined Q54 RMS raw energy state differs")
+        if ssa == energy or (not raw_energy and ssa != terminal and op in (1, 3)):
+            drops.append(_RmsDrop(ssa, "output", ssa, operands, towers, towers, towers - 1))
+            towers, degree = towers - 1, 1
+        expected = (levels[ssa] + 1, 2) if square <= ssa < energy or ssa == terminal else (levels[ssa], 1)
+        if (towers, degree) != expected:
+            raise ValueError("refined Q54 RMS delayed state differs")
+        owners.append((towers, degree))
+    # Dense projection receives the degree-two gamma owner; its drop belongs
+    # to the projection schedule, outside this RMS schedule.
+    return _RmsSchedule(tuple(drops), terminal, towers, degree, levels[terminal])
+
+
 def _check_refined_packed_schedule(candidate, gamma, *, check_work=None):
     """Check delayed-owner cut geometry for combined PRE64 clear replay.
 
-    Eager levels name each owner before the proposed delayed rewrite. This
-    checks cut operands and rotation/consumer constraints, not CKKS scales,
+    Derives RMS drops and the gamma handoff for each public phase. This
+    checks logical owners and rotation/consumer constraints, not CKKS scales,
     native allocation peaks or compatibility with the pinned Mode 8 binary.
     """
     if not candidate.wire.startswith(upstream._REFINED_RMS_CLEAR):
         raise ValueError("refined Q54 schedule requires combined PRE64")
-    norm_keys = (4, 32, 64, 256, 512, 2048)  # Native KeyStage::Norm.
-    attention_keys = norm_keys[:-1]  # Native KeyStage::Attention.
+    attention_keys = _RMS_STAGE_KEYS[:-1]  # Native KeyStage::Attention.
     diagonal = ((4,), (4, 4), (16,))
     if upstream.ROTATION_CHAINS.get(16) != (4,) * 4 or upstream.ROTATION_CHAINS.get(1024) != (512,) * 2:
         raise ValueError("refined Q54 physical rotation chains differ")
+    rms_schedules = []
     for (rows, _), (_, norm, _, attention, _) in zip(upstream.TWO_DECODE_SHAPES, candidate.phases, strict=True):
         if check_work is not None:
             check_work()
-        nodes, coefficients, levels, uses = _packed_cuts(norm, (upstream.Q,), norm_keys)
-        scaled = upstream.INPUT_GAIN.bit_length() - 1
-        square = scaled + 1
-        if (any(nodes.get(i) != (0, i - 1, i - 1) for i in range(1, square))
-                or nodes.get(square) != (1, scaled, scaled)):
-            raise ValueError("refined Q54 RMS square operands differ")
-        # The original energy and gamma edges survive the polynomial change.
-        energy = _check_reduction(
-            nodes, square, ((4,), (4, 4), (4,) * 4, (32,), (64,), (64, 64),
-                            (256,), (512,), (512, 512), (2048,)), "RMS energy",
-        )
-        terminal = len(levels) - 1
-        product = terminal - 1
-        op, src, inverse = nodes[product]
-        if (nodes.get(energy + 1) != (3, energy, 0)
-                or uses[scaled] != [square, square, product]
-                or any(user > energy for ssa in range(square, energy) for user in uses[ssa])
-                or uses[energy] != [energy + 1]
-                or (op, src) != (1, scaled) or inverse <= energy + 1
-                or nodes[terminal] != (3, product, 0)
-                or (levels[inverse], levels[product], levels[terminal]) != (47, 46, upstream.RMS_TOWERS)):
-            raise ValueError("refined Q54 RMS energy or gamma cut differs")
+        nodes, coefficients, levels, uses = _packed_cuts(norm, (upstream.Q,), _RMS_STAGE_KEYS)
+        rms = _input_rms_schedule(nodes, levels, uses)
+        if rms_schedules and rms != rms_schedules[0]:
+            raise ValueError("refined Q54 RMS drop schedule differs across phases")
+        rms_schedules.append(rms)
         packed_gamma = upstream.pack_rows(np.broadcast_to(gamma, (rows, upstream.HIDDEN)))
-        if not np.array_equal(coefficients[terminal], packed_gamma):
+        if not np.array_equal(coefficients[rms.gamma_ssa], packed_gamma):
             raise ValueError("refined Q54 RMS gamma payload differs")
 
         inputs = (upstream.SCORE_TOWERS, upstream.SCORE_TOWERS, upstream.VALUE_TOWERS)
@@ -340,6 +405,7 @@ def _check_refined_packed_schedule(candidate, gamma, *, check_work=None):
                 or (levels[value_sum], levels[scalar], levels[inverse], levels[terminal])
                 != (23, 22, 22, upstream.CONTEXT_TOWERS)):
             raise ValueError("refined Q54 value scalar or terminal cut differs")
+    return tuple(rms_schedules)
 
 
 def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=False, refined_rms=False):
