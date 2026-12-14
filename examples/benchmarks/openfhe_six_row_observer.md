@@ -106,3 +106,69 @@ binary64 L2 upper endpoint. A nonpositive bound gives no positive-slack
 certificate and does not by itself establish a deterministic deficit.
 An upward-rounded L2 endpoint can reduce published slack below zero.
 Keep raw diagnostics, paths, bindings and operands private.
+
+## Six-row comparison fixture on main
+
+`openfhe_six_row_comparison.py` takes one already-issued descriptor tuple,
+its fixed source binding and the independent skip. It does not open a
+checkpoint. `generated_comparison()` uses the existing full benchmark's
+operand, clear-plan and client fixture pins. These operands differ from the
+observer launcher's seed-643 control: the benchmark also divides O by 32.
+The fixture preserves source/skip packing in phase order `(4,4), (5,1), (6,1)`
+as `(prefix, rows)`, with absolute positions 0–5.
+
+The CPU checks exercise generated fixture packing, generated clear replay,
+and synthetic client reply frames. Run with:
+
+```sh
+OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
+  .venv/bin/python -B -m pytest -q -p no:cacheprovider tests/test_openfhe_six_row_comparison.py
+```
+
+`assess` consumes its comparison state on the first attempt. It expects the
+24,576 finite little-endian binary64 slots in client order (post-attention
+RMS and MLP+skip per phase, after any client gain reversal) and applies the
+existing terminal RMS, padding and MLP limits. If a future client supplies
+three decoded Q20 residual tiles in semantic units, the comparison applies
+the existing outward residual enclosure and requires each of the six upper
+bounds to be **strictly below** the exact `1/1000` radius. A terminal-only
+result cannot pass the full comparison. The clear observer's L2 intervals
+and slack concern baseline serialized plaintext arithmetic; they are
+separate from the measured-vs-ideal intervals for decoded residuals. The
+clear-plan digest identifies that baseline, while the supervisor must bind
+the actual arm's arithmetic and session. A frame's numeric assessment does
+not establish its origin or authorize publication.
+
+### Remaining integration and release gates
+
+- Bind the delayed RMS route and the comparator to the same frozen source,
+  phase and arithmetic identities, with one request per arm and fresh
+  session/key material. The generated native ingress currently pins the
+  generated-only provider plan and fixture; it cannot admit other bytes.
+  A separately reviewed trained entry must bind the verified local slice
+  digest, exact provider plan and client fixture under its admission epoch
+  before key generation. Reuse `_trained_weights` under the owning scope:
+  one pinned config/shard, full SHA-256 verification, bounded BF16 slices,
+  identity checks through descriptor closure. Do not substitute generated
+  bytes or clear midpoints for native residuals.
+- The current native client decodes exactly six terminal records, two per
+  phase, and emits no residuals. If the strict residual comparison is the
+  release criterion, it needs reviewed private Q20 decoding and exact
+  reply framing with phase, tower, scale and semantic-unit checks. Price
+  any added ciphertext owner, scratch/spool, transport and assessment
+  workspace; never publish raw slots. Reuse plan pin checks, bounded pipe
+  EOF, zero exit from both roles, group/FD/scratch retirement and final
+  resource publication and finish barriers before releasing a report.
+- Reprice the trained run, including one evaluator thread, actual route
+  overlap, comparison buffers, 32 MiB staging, 25% margin, the 988,114,208 B
+  checkpoint/cache charge and key-spool cache. The existing 3 GiB scratch
+  floor is a minimum; the generated live quote uses a 1 GiB ongoing floor
+  and does not qualify trained admission. Keep at least 24 GiB launch and
+  16 GiB ongoing availability, 8 GiB sampled aggregate RSS, normal pressure
+  and zero swap growth at 100 ms on Darwin. Keep one absolute deadline for
+  work, with bounded retirement and publication. Verify actual capacity and
+  successful custody on the exact generated route before proposing trained
+  execution.
+- CPU checks do not spend or satisfy either execution gate. Trained access
+  stays held until the exact generated route passes supervised qualification
+  and the parent separately releases one scoped trained invocation.
