@@ -1120,3 +1120,48 @@ the clear replay:
 RMS terminals stayed at `L=14`. These are separate draws on the same
 generated fixture; the comparison does not establish causation or
 repeatability.
+
+#### Balanced MLP: three additional generated draws
+
+Three of three additional serial draws were attempted and passed, for four
+passing balanced draws on this fixture including the qualification above.
+The same frozen `3a91c735` Release probe and pinned 4/1/1 inputs were used
+with a fresh private workspace each time. Each invocation launched new
+client and evaluator processes on new pipes. The client calls
+`context->KeyGen()` after admission, generates evaluation keys from the new
+secret, and binds the request and private reply to that session. Freshness
+was verified from this execution path without collecting keys, key tags,
+or session identifiers.
+
+Each draw checked all 24,576 slots and passed the same active RMS, two
+padding, and all-slot MLP gates. Both roles and the supervisor exited zero,
+result EOF was accepted, and retirement and empty scratch were verified
+before the next draw. Probe and input hashes matched before and after.
+All resource gates above passed, including normal pressure and zero
+growth in both swap use and Mach swapouts.
+
+| Additional draw | Active RMS relative L2 range | All-slot MLP max error range by phase | Execution (s) | Peak sampled RSS (B) | Min. sampled available (B) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 8.251e-9–1.829e-8 | 1.892e-7–2.070e-7 | 103.82 | 4,225,040,384 | 13,130,301,440 |
+| 2 | 8.044e-9–1.919e-8 | 1.455e-7–1.555e-7 | 105.65 | 4,000,825,344 | 12,284,755,968 |
+| 3 | 9.726e-9–1.875e-8 | 1.734e-7–1.892e-7 | 101.10 | 3,835,740,160 | 13,691,764,736 |
+
+All nine MLP terminals met `L≤16` (`L=14–15`, versus baseline `L=18`
+and estimated REAL RMS `4.215e-8`). Observed MLP padding RMS is against
+the clear tail. Prefix 4 has no inactive neighbors.
+
+| Draw | Prefix | MLP L | Est. MLP REAL RMS | Observed MLP neighbors RMS | Observed MLP cols. 4–31 RMS | RMS padding max | MLP padding max |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4 | 15 | 5.268e-9 | — | 5.256e-9 | 1.340e-8 | 2.164e-8 |
+| 1 | 5 | 14 | 2.634e-9 | 2.891e-9 | 2.834e-9 | 7.616e-9 | 1.182e-8 |
+| 1 | 6 | 14 | 2.634e-9 | 2.926e-9 | 2.858e-9 | 8.353e-9 | 1.086e-8 |
+| 2 | 4 | 15 | 5.268e-9 | — | 4.985e-9 | 1.082e-8 | 2.050e-8 |
+| 2 | 5 | 14 | 2.634e-9 | 3.563e-9 | 3.489e-9 | 8.489e-9 | 1.282e-8 |
+| 2 | 6 | 14 | 2.634e-9 | 3.585e-9 | 3.669e-9 | 7.095e-9 | 1.515e-8 |
+| 3 | 4 | 14 | 2.634e-9 | — | 3.597e-9 | 1.158e-8 | 1.511e-8 |
+| 3 | 5 | 14 | 2.634e-9 | 3.286e-9 | 3.399e-9 | 1.017e-8 | 1.266e-8 |
+| 3 | 6 | 14 | 2.634e-9 | 3.403e-9 | 3.496e-9 | 6.859e-9 | 1.252e-8 |
+
+These draws establish repeated passes on this generated fixture under
+the stated limits. They do not attribute error to a mechanism or
+establish reliability beyond this sample.
