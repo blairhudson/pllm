@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from examples.benchmarks import openfhe_q54_execution_error_qk as qk
+from examples.benchmarks import openfhe_q54_execution_error_prefix as prefix
 
 
 @pytest.fixture(scope="module")
@@ -201,7 +202,15 @@ def test_centered_wrap_rejects_exact_boundary():
 
 @pytest.fixture(scope="module")
 def integrated_report():
-    return qk.integrated()
+    results = []
+    for _ in range(2):
+        charges = prefix._charges(F(500), True)
+        charges.rotation.fill(0)
+        charges.rounds.update(dict.fromkeys(charges.rounds, 0))
+        charges.relin.update(dict.fromkeys(charges.relin, 0))
+        results.append(qk.integrated())
+    assert results[0] == results[1]
+    return results[0]
 
 
 def test_integrated_default_uses_actual_radii_and_checks_every_row(integrated_report):

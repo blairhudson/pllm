@@ -2,12 +2,14 @@ from collections import Counter
 from dataclasses import replace
 from fractions import Fraction as F
 from functools import cache
+from math import ceil
 from struct import unpack_from
 
 import numpy as np
 import pytest
 
 from examples.benchmarks import openfhe_q54_execution_error_prefix as prefix
+from examples.benchmarks import openfhe_q54_execution_error_window as window
 
 
 @pytest.fixture(scope="module")
@@ -20,6 +22,37 @@ def sweep():
 
 def _worst(rows):
     return max(max(row.active_max, row.padding_max) for row in rows)
+
+
+def test_delayed_sweep_retains_row_gate_after_cold_and_warm_charge_mutation():
+    radius = F("5e-6")
+    worst = []
+    for _ in range(2):
+        charges = prefix._charges(F(500), True)
+        assert charges.rotation.min() > 0
+        charges.rotation.fill(0)
+        for table in (charges.rounds, charges.relin):
+            assert min(table.values()) > 0
+            table.update(dict.fromkeys(table, 0))
+        sweep = prefix.wrap.integrated_sweep(delayed_score=True, centered_cap=500,
+                                             query_radius=radius, key_radius=radius)
+        bound = max(row.bound for row in sweep.rows)
+        assert window.GATE < bound
+        assert ceil(bound * 10**12) == 1004210134
+        worst.append(bound)
+    assert worst[0] == worst[1]
+
+
+@pytest.mark.parametrize(("cap", "delayed"), [(None, False), (F(500), True)])
+def test_charge_profiles_own_scale_fractions_and_moduli(cap, delayed, monkeypatch):
+    baseline = prefix._charges(cap, delayed)
+    altered = prefix._charges(cap, delayed)
+    monkeypatch.setattr(altered.scales[43], "_numerator", 0)
+    altered.scales.clear()
+    altered.moduli[43] = 1
+    result = prefix._charges(cap, delayed)
+    assert result.scales == baseline.scales and result.scales[43] == prefix.parameters.public_profile().scale(43)
+    assert result.moduli == baseline.moduli and result.moduli[43] > 1
 
 
 def test_pinned_comparison(sweep):

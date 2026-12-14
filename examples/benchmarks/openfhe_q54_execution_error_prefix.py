@@ -182,8 +182,9 @@ class Charges:
     rotation: np.ndarray
 
 
-@cache
 def _charges(cap, delayed):
+    # Rebuild mutable charge data for each consumer. Public basis/scale
+    # words and routed bias radii are immutable; no arrays or Fractions are shared.
     public = parameters.public_profile()
     q, p = (tuple(pair[0] for pair in basis) for basis in (public.q, public.p))
     scales = {n: public.scale(n) for n in range(36, 44)}
