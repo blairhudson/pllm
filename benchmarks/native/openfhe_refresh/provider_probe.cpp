@@ -41,6 +41,13 @@
 #include <sys/proc_info.h>
 #endif
 
+#ifdef PLLM_OPENFHE_Q54_DELAYED_ATTENTION
+#if !defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || defined(WITH_OPENMP) || \
+    defined(_OPENMP) || defined(PARALLEL) || defined(WITH_REDUCED_NOISE)
+#error "Private generated Q54 Mode 8 requires macOS and serial, unreduced-noise OpenFHE"
+#endif
+#endif
+
 namespace {
 
 using namespace lbcrypto;
@@ -6168,11 +6175,21 @@ void check_residual(const double* inputs, double* decoded) {
 
 #ifndef PLLM_OPENFHE_Q54_PARSER_TEST
 #ifdef __APPLE__
+namespace {
+
+struct GeneratedQ54RoleOptions {
+    bool fresh_tail;
+    bool diagnostics;
+    bool balanced_mlp;
+    bool rotation_parity;
+    bool fourfold;
+    bool early_value;
+    bool delayed_attention;
+};
+
 // Private standalone-bin ABI. After numeric validation, adopt every owned
 // descriptor before any fallible work; stdio belongs to the process.
-extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive, bool fresh_tail, bool diagnostics,
-                                                       bool balanced_mlp, bool rotation_parity, bool fourfold,
-                                                       bool early_value) noexcept {
+int run_generated_q54_client(int send, int receive, const GeneratedQ54RoleOptions& options) noexcept {
     try {
         require_generated_q54_owned_fds(std::array{send, receive});
         OwnedProbeFd send_fd(send), receive_fd(receive);
@@ -6184,11 +6201,16 @@ extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive, bo
         GeneratedQ54Output result(STDOUT_FILENO);
         Q54DecodeDiagnostics decode_diagnostics{};
         const auto staged = generated_q54_client(
-            fixture, send_fd, receive_fd, fresh_tail, diagnostics ? &decode_diagnostics : nullptr, balanced_mlp,
-            rotation_parity, fourfold, early_value);
-        write_generated_q54_slots(result.stream(), staged);
-        if (diagnostics) {
-            write_q54_decode_diagnostics(result.stream(), decode_diagnostics);
+            fixture, send_fd, receive_fd, options.fresh_tail, options.diagnostics ? &decode_diagnostics : nullptr,
+            options.balanced_mlp, options.rotation_parity, options.fourfold, options.early_value,
+            options.delayed_attention);
+        if (options.delayed_attention) {
+            write_generated_q54_delayed_result(result.stream(), staged, decode_diagnostics);
+        } else {
+            write_generated_q54_slots(result.stream(), staged);
+            if (options.diagnostics) {
+                write_q54_decode_diagnostics(result.stream(), decode_diagnostics);
+            }
         }
         result.finish();
         return 0;
@@ -6197,27 +6219,61 @@ extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive, bo
     }
 }
 
-extern "C" int pllm_openfhe_probe_generated_q54_evaluator(int plan, int scratch, int receive, int send,
-                                                         bool fresh_tail, bool diagnostics, bool balanced_mlp,
-                                                         bool rotation_parity, bool fourfold, bool early_value) noexcept {
+int run_generated_q54_evaluator(int plan, int scratch, int receive, int send,
+                                const GeneratedQ54RoleOptions& options) noexcept {
     try {
         require_generated_q54_owned_fds(std::array{plan, scratch, receive, send});
         OwnedProbeFd plan_fd(plan), scratch_fd(scratch), receive_fd(receive), send_fd(send);
-        require_generated_q54_plan_fd(plan, fresh_tail);
+        require_generated_q54_plan_fd(plan, options.fresh_tail);
         generated_q54_fd_stat(scratch, S_IFDIR, O_RDONLY);
         require_generated_q54_pipes(std::array{receive, send}, std::array{O_RDONLY, O_WRONLY});
         for (const auto fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
             require_generated_q54_null(fd);
         }
-        generated_q54_evaluator(plan_fd, scratch_fd, receive_fd, send_fd, fresh_tail, diagnostics, balanced_mlp,
-                                rotation_parity, fourfold, early_value);
+        generated_q54_evaluator(plan_fd, scratch_fd, receive_fd, send_fd, options.fresh_tail, options.diagnostics,
+                                options.balanced_mlp, options.rotation_parity, options.fourfold, options.early_value,
+                                options.delayed_attention);
         return 0;
     } catch (...) {
         return 1;
     }
 }
 
-// Reserved standalone ABI. Refuse before adopting descriptors or doing IO.
+}  // namespace
+
+extern "C" int pllm_openfhe_probe_generated_q54_client(int send, int receive, bool fresh_tail, bool diagnostics,
+                                                       bool balanced_mlp, bool rotation_parity, bool fourfold,
+                                                       bool early_value) noexcept {
+    return run_generated_q54_client(send, receive,
+        {fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, false});
+}
+
+extern "C" int pllm_openfhe_probe_generated_q54_evaluator(int plan, int scratch, int receive, int send,
+                                                         bool fresh_tail, bool diagnostics, bool balanced_mlp,
+                                                         bool rotation_parity, bool fourfold, bool early_value) noexcept {
+    return run_generated_q54_evaluator(plan, scratch, receive, send,
+        {fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, false});
+}
+
+#ifdef PLLM_OPENFHE_Q54_DELAYED_ATTENTION
+namespace {
+
+constexpr GeneratedQ54RoleOptions q54_delayed_attention_role{
+    /*fresh_tail=*/false, /*diagnostics=*/true, /*balanced_mlp=*/false, /*rotation_parity=*/false,
+    /*fourfold=*/true, /*early_value=*/false, /*delayed_attention=*/true};
+
+}  // namespace
+
+extern "C" int pllm_openfhe_probe_generated_q54_delayed_attention_client(int send, int receive) noexcept {
+    return run_generated_q54_client(send, receive, q54_delayed_attention_role);
+}
+
+extern "C" int pllm_openfhe_probe_generated_q54_delayed_attention_evaluator(
+    int plan, int scratch, int receive, int send) noexcept {
+    return run_generated_q54_evaluator(plan, scratch, receive, send, q54_delayed_attention_role);
+}
+#else
+// Reserved standalone ABI. Refuse before adopting descriptors or doing I/O.
 extern "C" int pllm_openfhe_probe_generated_q54_delayed_attention_client(int, int) noexcept {
     return 1;
 }
@@ -6225,6 +6281,7 @@ extern "C" int pllm_openfhe_probe_generated_q54_delayed_attention_client(int, in
 extern "C" int pllm_openfhe_probe_generated_q54_delayed_attention_evaluator(int, int, int, int) noexcept {
     return 1;
 }
+#endif
 #endif
 
 // Rust supplies eight input and eight output slots, in separate buffers.

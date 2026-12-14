@@ -21,6 +21,10 @@ PROVIDER = (NATIVE / "provider_probe.cpp").read_text()
 PARSER = (NATIVE / "q54_parser_test.cpp").read_text()
 HELPER = PROVIDER.split("class Q54ModeledProjection {", 1)[1].split("\n};", 1)[0]
 EVALUATOR = PROVIDER.split("class GeneratedQ54Evaluator {", 1)[1].split("\n};", 1)[0]
+MODE_8 = "PLLM_OPENFHE_Q54_DELAYED_ATTENTION"
+ROLE_ABI = PROVIDER.split("#ifndef PLLM_OPENFHE_Q54_PARSER_TEST\n#ifdef __APPLE__", 1)[1]
+LEGACY_ROLES, DELAYED_ROLES = ROLE_ABI.split(f"#ifdef {MODE_8}\n", 1)
+ENABLED_ROLES, REFUSING_ROLES = DELAYED_ROLES.split("#else\n", 1)
 
 
 def _rotations(text, name):
@@ -33,8 +37,83 @@ def test_delayed_attention_abi_refuses_without_touching_descriptors(role, argume
     assert re.search(
         rf'extern "C" int pllm_openfhe_probe_generated_q54_delayed_attention_{role}'
         rf'\({signature}\) noexcept \{{\s*return 1;\s*\}}',
-        PROVIDER,
+        REFUSING_ROLES.split("#endif", 1)[0],
     )
+
+
+def test_delayed_attention_probe_opt_in_is_target_private_and_serial_macos_only():
+    cmake = (NATIVE / "CMakeLists.txt").read_text()
+    assert re.search(rf'^option\({MODE_8} "[^"]+" OFF\)$', cmake, re.M)
+    definition = f"target_compile_definitions(pllm_openfhe_probe PRIVATE {MODE_8})"
+    assert cmake.count(definition) == 1
+    guarded = cmake.split(f"if({MODE_8})\n", 1)[1].split("\nendif()", 1)[0]
+    assert 'if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR OpenFHE_OPENMP OR OpenFHE_REDUCEDNOISE)' in guarded
+    assert guarded.index("message(FATAL_ERROR") < guarded.index(definition)
+    profile = PROVIDER.split(f"#ifdef {MODE_8}\n", 1)[1].split("#endif", 1)[0]
+    for macro in ("__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__", "WITH_OPENMP",
+                  "_OPENMP", "PARALLEL", "WITH_REDUCED_NOISE"):
+        assert f"defined({macro})" in profile
+    assert "#error " in profile
+
+
+@pytest.mark.parametrize(("role", "descriptors"), [
+    ("client", "send, receive"), ("evaluator", "plan, scratch, receive, send"),
+])
+def test_private_delayed_attention_only_enters_through_fixed_abi(role, descriptors):
+    config = ENABLED_ROLES.split("constexpr GeneratedQ54RoleOptions q54_delayed_attention_role{", 1)[1]
+    flags = re.findall(r"/\*(\w+)=\*/(true|false)", config.split("};", 1)[0])
+    assert flags == [
+        ("fresh_tail", "false"), ("diagnostics", "true"), ("balanced_mlp", "false"),
+        ("rotation_parity", "false"), ("fourfold", "true"), ("early_value", "false"),
+        ("delayed_attention", "true"),
+    ]
+    fields = LEGACY_ROLES.split("struct GeneratedQ54RoleOptions {", 1)[1].split("};", 1)[0]
+    assert re.findall(r"bool (\w+);", fields) == [field for field, _ in flags]
+    entry = ENABLED_ROLES.split(f'extern "C" int pllm_openfhe_probe_generated_q54_delayed_attention_{role}(', 1)[1]
+    args = ", ".join(f"int {fd}" for fd in descriptors.split(", "))
+    assert re.fullmatch(
+        rf"\s*{args}\) noexcept \{{\s*"
+        rf"return run_generated_q54_{role}\({descriptors}, q54_delayed_attention_role\);\s*",
+        entry.split("\n}", 1)[0],
+    )
+    legacy = LEGACY_ROLES.split(f'extern "C" int pllm_openfhe_probe_generated_q54_{role}(', 1)[1]
+    assert re.search(
+        rf"return run_generated_q54_{role}\({descriptors},\s*"
+        r"\{fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, false\}\);",
+        legacy.split("\n}", 1)[0],
+    )
+
+
+def test_private_delayed_attention_uses_shared_fd_checks_and_publishes_only_after_staging():
+    for role, milestones in (
+        ("client", (
+            "require_generated_q54_owned_fds(std::array{send, receive})", "OwnedProbeFd send_fd",
+            "require_generated_q54_pipes(std::array{send, receive, STDIN_FILENO, STDOUT_FILENO}",
+            "require_generated_q54_null(STDERR_FILENO)", "fixture_buffer(STDIN_FILENO)",
+            "GeneratedQ54Output result(STDOUT_FILENO)", "const auto staged = generated_q54_client(",
+            "options.diagnostics ? &decode_diagnostics : nullptr", "options.delayed_attention);",
+            "if (options.delayed_attention)",
+            "write_generated_q54_delayed_result(result.stream(), staged, decode_diagnostics);",
+            "} else {", "write_generated_q54_slots(result.stream(), staged);", "if (options.diagnostics)",
+            "write_q54_decode_diagnostics(result.stream(), decode_diagnostics);", "result.finish()",
+        )),
+        ("evaluator", (
+            "require_generated_q54_owned_fds(std::array{plan, scratch, receive, send})", "OwnedProbeFd plan_fd",
+            "require_generated_q54_plan_fd(plan, options.fresh_tail)",
+            "generated_q54_fd_stat(scratch, S_IFDIR, O_RDONLY)",
+            "require_generated_q54_pipes(std::array{receive, send}", "{STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}",
+            "require_generated_q54_null(fd)", "generated_q54_evaluator(plan_fd, scratch_fd, receive_fd, send_fd,",
+            "options.delayed_attention);",
+        )),
+    ):
+        body = LEGACY_ROLES.split(f"int run_generated_q54_{role}(", 1)[1].split("\n}", 1)[0]
+        if role == "client":
+            assert "result.stream()" not in body.split("options.delayed_attention);", 1)[0]
+        for step in ("noexcept", "try {", *milestones, "return 0;", "catch (...)", "return 1;"):
+            _, body = body.split(step, 1)
+    plan_fd = PROVIDER.split("void require_generated_q54_plan_fd(", 1)[1].split("\n}", 1)[0]
+    assert "generated_q54_fd_stat(fd, S_IFREG, O_RDONLY)" in plan_fd
+    assert "q54_plan_bytes(fresh_tail)" in plan_fd and "lseek(fd, 0, SEEK_CUR) == 0" in plan_fd
 
 
 def test_q54_modeled_attention_split_product_checks_ownership():
@@ -433,8 +512,11 @@ def test_private_delayed_attention_stages_terminal_then_residual_slots_and_termi
     assert "require_end_of_key_stream(wire);" in commit
     writer = PROVIDER.split("void write_generated_q54_delayed_result(", 1)[1].split("\n}", 1)[0]
     assert "== 295008" in writer
-    assert "entry.level == q54_delayed_reply_levels[1 + index % 2]" in writer
-    assert writer.index("write_generated_q54_slots(wire, staged, true)") < writer.index("write_q54_decode_diagnostics")
+    assert writer.index("entry.level == q54_delayed_reply_levels[1 + index % 2]") < writer.index(
+        "write_generated_q54_slots(wire, staged, true)"
+    ) < writer.index("write_q54_decode_diagnostics")
+    slots = PROVIDER.split("void write_generated_q54_slots(", 1)[1].split("\n}", 1)[0]
+    assert slots.index("staged.size() == slots") < slots.index("std::isfinite(slot)") < slots.index("write_f64")
 
 
 def test_q54_rounding_checks_projection_and_repack_drops():

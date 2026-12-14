@@ -6,8 +6,16 @@ if(NOT OpenFHE_STATIC OR NOT OpenFHE_NATIVE_SIZE EQUAL 64)
     message(FATAL_ERROR "Use a static, 64-bit OpenFHE profile")
 endif()
 
+option(PLLM_OPENFHE_Q54_DELAYED_ATTENTION "Enable the private generated Q54 Mode 8 probe" OFF)
+
 add_library(pllm_openfhe_probe STATIC eval_key_ingress.cpp provider_probe.cpp)
 target_compile_features(pllm_openfhe_probe PRIVATE cxx_std_17)
+if(PLLM_OPENFHE_Q54_DELAYED_ATTENTION)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR OpenFHE_OPENMP OR OpenFHE_REDUCEDNOISE)
+        message(FATAL_ERROR "Private generated Q54 Mode 8 requires macOS and serial, unreduced-noise OpenFHE")
+    endif()
+    target_compile_definitions(pllm_openfhe_probe PRIVATE PLLM_OPENFHE_Q54_DELAYED_ATTENTION)
+endif()
 add_executable(pllm_openfhe_pipe_admission_test EXCLUDE_FROM_ALL pipe_admission_test.cpp)
 target_compile_features(pllm_openfhe_pipe_admission_test PRIVATE cxx_std_17)
 target_include_directories(pllm_openfhe_probe SYSTEM PRIVATE
