@@ -3,6 +3,7 @@
 Run with PYTHONPATH=python and one BLAS thread:
     python -B -m examples.benchmarks.openfhe_q54_execution_error_rms_residual
     python -B -m examples.benchmarks.openfhe_q54_execution_error_rms_residual --refined
+    python -B -m examples.benchmarks.openfhe_q54_execution_error_rms_residual --refined --rms-rescale 4
 
 All quantities are complex-disk radii in normalized slot units. The reference
 is the pinned exact clear wire, with unit physical gains. T encloses the
@@ -15,7 +16,7 @@ linear response and the finite, gain-bearing fresh-only route.
 """
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from fractions import Fraction as F
 from math import ceil, prod
 
@@ -97,7 +98,9 @@ class Replay:
         self.switch = {n: wrap._switch_numerator(self.q[:n], p) for n in self.moduli}
         self.events = {(e.ssa, e.edge): e for e in graph.events}
         self.drop_radius = {key: F(REMAINDER) / e.target_scale for key, e in self.events.items()}
-        self.y = graph.leaves[6]
+        # Energy still squares SSA6. Recover its full x64 value from the
+        # exact power-of-two direct leaf (SSA4 at K4), before correlation.
+        self.y = graph.leaves[graph.direct_ssa] * graph.rms_rescale
         self.other_y = terminal.abs_sum[:PERIOD] / 16 - abs(self.y)
         self.dy = 64 * FRESH
         self.trace = []
@@ -186,9 +189,12 @@ class Replay:
                             _mul(_upper(F(1 + SECRET) / a54**2), point.bias_sum))
             b = _add(quadratic, switches)
             self.check(ssa, "raw energy", 54, a54**2, clear, _add(fresh, b))
-        y = Disk(U._point(graph.leaves[6]), {_DY: U._point(1.)}, np.zeros(ORBIT))
+        direct = graph.direct_ssa
+        # _DY names the full SSA6 fresh impulse, also present in the energy
+        # tangent. Only its direct path has the 1/K factor.
+        y = Disk(U._point(graph.leaves[direct]), {_DY: U._point(1. / graph.rms_rescale)}, np.zeros(ORBIT))
         cut = Disk(U._point(graph.leaves[CUT]), {_DE: U._point(1.)}, b)
-        return {6: y, CUT: self.apply_drop(cut, self.events[CUT, "output"])}
+        return {direct: y, CUT: self.apply_drop(cut, self.events[CUT, "output"])}
 
     def step(self, graph, ssa, states, values):
         op, left, rhs = graph.records[ssa - 1]
@@ -299,11 +305,22 @@ class RefinedRegion:
 
 
 @dataclass(frozen=True)
+class RescaledRegion:
+    fresh_linear: F
+    drop_linear: F
+    b101: F
+    t101: F
+    gamma_input: F
+    gamma_encoding: F
+    gamma_t: F
+
+
+@dataclass(frozen=True)
 class RefinedPhase:
     shape: tuple[int, int]
-    active: RefinedRegion
-    feature_padding: RefinedRegion
-    inactive_rows: RefinedRegion | None
+    active: RefinedRegion | RescaledRegion
+    feature_padding: RefinedRegion | RescaledRegion
+    inactive_rows: RefinedRegion | RescaledRegion | None
     gamma_raw_babies: F
     gamma_reset_babies: F
     trace: tuple[wrap.Check, ...]
@@ -379,24 +396,30 @@ def replay():
     return tuple(phases)
 
 
-def refined_replay():
-    """Return generated refined finite envelopes under the stated hypotheses."""
+def refined_replay(*, rms_rescale=1):
+    """Return generated refined finite envelopes for K1 or explicit K4."""
+    variant = events._refined_variant(rms_rescale)
     qkv._check_source(energy.base._PROVIDER.read_text())
     qkv._check_arm(qkv.RAW)
-    candidate, weights = events._generated_refined()
-    graphs = events._refined_graphs(candidate, weights)
+    candidate, weights = events._generated_refined(**variant)
+    graphs = events._refined_graphs(candidate, weights, **variant)
     public = energy.parameters.public_profile()
+    direct, output = events._refined_cut(rms_rescale)
+    region_type = RefinedRegion if rms_rescale == 1 else RescaledRegion
     phases = []
     for graph, (rows, prefix, records, points), (_, norm, *_) in zip(
             graphs, energy._generated(), candidate.phases, strict=True):
         # Only the delayed energy prefix is shared. All later states, drops
         # and coefficients belong to the pinned refined wire.
         require(graph.phase == (rows, prefix) and graph.records[:CUT] == records[:CUT]
-                and np.array_equal(graph.leaves[CUT], points[CUT].square_sum[:PERIOD] / 256),
+                and np.array_equal(_lift(graph.leaves[CUT]), points[CUT].square_sum / 256),
                 "refined finite RMS energy binding differs")
+        require((graph.rms_rescale, graph.direct_ssa, graph.output) == (rms_rescale, direct, output)
+                and graph.records[output - 1][:2] == (1, direct),
+                "refined finite RMS direct or pre-gamma cut differs")
         wire = U._audit_packed_wire(norm, "Q54 refined finite RMS")
         gamma = _packed_gamma(wire, rows, weights)
-        replay, _, _, regions, raw, reset = _finite(graph, points, gamma, public, RefinedRegion)
+        replay, _, _, regions, raw, reset = _finite(graph, points, gamma, public, region_type)
         phases.append(RefinedPhase(graph.phase, *regions, raw, reset, tuple(replay.trace)))
     return tuple(phases)
 
@@ -405,24 +428,25 @@ def _units(value):
     return ceil(value * 10**15)
 
 
-def _refined_main():
-    print("Generated refined Q54 input RMS, CPU-only; centered wrap of decrypted polynomials.")
+def _refined_main(*, rms_rescale=1):
+    direct, output = events._refined_cut(rms_rescale)
+    print(f"Generated refined Q54 input RMS K{rms_rescale}, CPU-only; centered wrap of decrypted polynomials.")
     print(f"Hypotheses: all-root complex disks, pre-x64 fresh <= {FRESH}, gamma encoding <= {GAMMA_ENCODING}; "
           f"c1 <= {CAP}, c0 <= {C0}, secret <= {SECRET}, HYBRID key coefficients <=39, "
           f"centered rotation B/A <= {CAP}.")
     print("Hypotheses: RMS plaintext encoding <=8/A at SSA34–35 and <=2/A thereafter at operand scale.")
-    print("65536 physical slots and conjugate mates, 16 clear replicas, no shared errors assumed.")
-    print("Upper bounds in 1e-15 slot units: nominal A46 at SSA100, physical A46^2 at raw gamma SSA101, "
+    print("65536 physical slots and conjugate mates, 16 clear replicas; no independence or periodicity of errors assumed.")
+    print(f"Energy uses full x64 at SSA6; only direct leaf SSA{direct} and its fresh impulse use 1/{rms_rescale}.")
+    print(f"Upper bounds rounded up in 1e-15 slot units: nominal A46 at SSA{output}, "
+          f"physical A46^2 at raw gamma SSA{output + 1}, "
           "and nominal A45 after each of eight baby drops.")
-    for phase in refined_replay():
+    for phase in refined_replay(rms_rescale=rms_rescale):
         _, prefix = phase.shape
         for label, region in (("active", phase.active), ("feature padding", phase.feature_padding),
                               ("inactive rows", phase.inactive_rows)):
             if region is not None:
-                values = (region.fresh_linear, region.drop_linear, region.b100, region.t100,
-                          region.gamma_input, region.gamma_encoding, region.gamma_t)
-                print(f"prefix {prefix} {label}: {tuple(map(_units, values))} "
-                      "(fresh-linear, 55-drop linear, b100, T100, |gamma input|, gamma-encoding, raw gamma T)")
+                print(f"prefix {prefix} {label}: {tuple(map(_units, astuple(region)))} "
+                      f"(fresh-linear, 55-drop linear, b{output}, T{output}, |gamma input|, gamma-encoding, raw gamma T)")
         print(f"  raw/reset baby T <= {_units(phase.gamma_raw_babies)}/{_units(phase.gamma_reset_babies)}; "
               f"{len(phase.trace)} wrap checks, min {min(c.headroom for c in phase.trace)} bits.")
     print("Conditional finite envelope only; no refined V rebase, native qualification or pilot adoption.")
@@ -463,4 +487,10 @@ def main():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--refined", action="store_true", help="replay the generated refined RMS wire")
-    (_refined_main if parser.parse_args().refined else main)()
+    parser.add_argument("--rms-rescale", type=int, choices=(1, 4), default=1,
+                        help="generated refined RMS rescale (K4 implies --refined)")
+    args = parser.parse_args()
+    if args.refined or args.rms_rescale != 1:
+        _refined_main(rms_rescale=args.rms_rescale)
+    else:
+        main()

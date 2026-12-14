@@ -7,7 +7,8 @@ separately for later residual analysis. No finite-error, remainder, plaintext
 encoding, ingress, no-wrap or native qualification follows from this pilot.
 
 The separate generated refined replay extends those first-order clear
-sensitivities through SSA100, without inheriting the legacy pilot limit.
+sensitivities through SSA100 (K1) or SSA101 (K4), without inheriting the
+legacy pilot limit.
 """
 
 from dataclasses import dataclass, fields
@@ -27,6 +28,7 @@ from examples.benchmarks import openfhe_six_row_comparison as comparison
 U, require = energy.U, energy.require
 CUT, OUTPUT = 33, 71
 _REFINED_OUTPUT = 100
+_RESCALED_OUTPUT = 101
 # Generated SSA34–100 records, including packed coefficient words and padding.
 _REFINED_SUFFIX_PINS = (
     "1bb1db46f1bd735fbd8a27d1dbb119b7c1e0aa3edd2a48c4d78e7333dd5bdf74",
@@ -130,9 +132,15 @@ def _check_drop_transition(event, source, target, public):
             "wrong RMS reset or signed physical drift")
 
 
-def _event_schedule(phase, records, public, *, refined=False):
-    output = _REFINED_OUTPUT if refined else OUTPUT
-    require(len(records) == output + 1 and records[output - 1][:2] == (1, 6)
+def _refined_cut(rms_rescale):
+    require(type(rms_rescale) is int and rms_rescale in (1, 4), "unknown refined RMS rescale")
+    return (6, _REFINED_OUTPUT) if rms_rescale == 1 else (4, _RESCALED_OUTPUT)
+
+
+def _event_schedule(phase, records, public, *, refined=False, rms_rescale=1):
+    require(refined or rms_rescale == 1, "RMS rescale requires the generated refined wire")
+    direct, output = _refined_cut(rms_rescale) if refined else (6, OUTPUT)
+    require(len(records) == output + 1 and records[output - 1][:2] == (1, direct)
             and records[output] == (3, output, 0)
             and (refined or records[OUTPUT - 1] == (1, 6, 70)), "wrong pre-gamma RMS boundary")
     # The eager gamma drop computed by _states is a counterfactual in the
@@ -190,14 +198,15 @@ class RefinedPhase:
     eager_gamma: energy.Level  # Counterfactual packed-wire state.
 
 
-def _refined_preflight(candidate, gamma):
-    schedules = comparison._check_refined_packed_schedule(candidate, gamma)
+def _refined_preflight(candidate, gamma, *, rms_rescale=1):
+    variant = _refined_variant(rms_rescale)
+    schedules = comparison._check_refined_packed_schedule(candidate, gamma, **variant)
     public = energy.parameters.public_profile()
     phases = []
     for phase, (_, plan, *_), schedule in zip(U.TWO_DECODE_SHAPES, candidate.phases, schedules, strict=True):
         count, = unpack_from("<H", plan)
         records = tuple((op, left, right) for op, left, right, _, _ in packed_records(plan, 0, count, U.SLOTS))
-        events, handoff, eager = _event_schedule(phase, records, public, refined=True)
+        events, handoff, eager = _event_schedule(phase, records, public, refined=True, rms_rescale=rms_rescale)
         require(len(events) == len(schedule.drops) == 55, "wrong refined RMS event count")
         for event, cut in zip(events, schedule.drops, strict=True):
             require(
@@ -214,16 +223,24 @@ def _refined_preflight(candidate, gamma):
     return tuple(phases)
 
 
-def refined_preflight():
+def refined_preflight(*, rms_rescale=1):
     """Audit generated refined RMS event geometry only; no sensitivity or error bound."""
-    return _refined_preflight(*_generated_refined())
+    variant = _refined_variant(rms_rescale)
+    return _refined_preflight(*_generated_refined(**variant), **variant)
 
 
-def _generated_refined():
+def _generated_refined(*, rms_rescale=1):
+    variant = _refined_variant(rms_rescale)
     staged, binding, skip = U._generated_composition_operands()
     candidate = U._candidate(staged, binding, skip, tail_profile=U.TailProfile.CONTINUATION_PRE64,
-                             refined=True, refined_rms=True)
+                              refined=True, refined_rms=True, **variant)
     return candidate, staged[1]
+
+
+def _refined_variant(rms_rescale):
+    # Preserve the legacy generated-only entry point and require an explicit K4.
+    _refined_cut(rms_rescale)
+    return {} if rms_rescale == 1 else {"rms_rescale": rms_rescale}
 
 
 @dataclass(frozen=True)
@@ -234,14 +251,19 @@ class Graph:
     leaves: dict
     fanout: dict
     events: tuple[Drop, ...]
+    rms_rescale: int = 1
 
     @property
     def output(self):
         return len(self.records) - 1  # The final record is gamma, outside the replay.
 
+    @property
+    def direct_ssa(self):
+        return _refined_cut(self.rms_rescale)[0]
 
-def _fanout(records, output):
-    uses = {ssa: [] for ssa in (6, *range(CUT, output + 1))}
+
+def _fanout(records, output, direct):
+    uses = {ssa: [] for ssa in (direct, *range(CUT, output + 1))}
     for ssa in range(CUT + 1, output + 1):
         for edge, source in zip(("left", "right"), energy._dependencies(records[ssa - 1])):
             require(source in uses and source < ssa, "RMS window dependency escaped cut")
@@ -281,20 +303,22 @@ def _cached_inputs():
     return tuple(phases)
 
 
-def _graph(pinned, public, *, events=None):
+def _graph(pinned, public, *, events=None, rms_rescale=1):
     phase, wire, source, cut = pinned
     records = tuple(unpack_from("<HHH", raw) for raw in wire)
     output = len(records) - 1
+    direct, _ = _refined_cut(rms_rescale)
     coeffs = {}
     for ssa, raw in enumerate(wire[CUT:output], CUT + 1):
         if records[ssa - 1][0] in (2, 3, 6):
             coeff = np.frombuffer(raw, "<f8", offset=6)
             require(coeff.size in (1, U.SLOTS) and np.isfinite(coeff).all(), "wrong RMS constant extent")
             coeffs[ssa] = coeff
-    leaves = {6: np.frombuffer(source, "<f8") * 64, CUT: np.frombuffer(cut, "<i8") / 256}
+    leaves = {direct: np.frombuffer(source, "<f8") * (64 // rms_rescale),
+              CUT: np.frombuffer(cut, "<i8") / 256}
     if events is None:
         events = _event_schedule(phase, records, public)
-    return Graph(phase, records, coeffs, leaves, _fanout(records, output), events)
+    return Graph(phase, records, coeffs, leaves, _fanout(records, output, direct), events, rms_rescale)
 
 
 def _graphs():
@@ -302,8 +326,8 @@ def _graphs():
     return tuple(_graph(pinned, public) for pinned in _pinned_inputs())
 
 
-def _refined_graphs(candidate, gamma):
-    phases = _refined_preflight(candidate, gamma)
+def _refined_graphs(candidate, gamma, *, rms_rescale=1):
+    phases = _refined_preflight(candidate, gamma, rms_rescale=rms_rescale)
     public = energy.parameters.public_profile()
     graphs = []
     # The pinned legacy replay supplies only the clear square-sum leaf.
@@ -314,9 +338,11 @@ def _refined_graphs(candidate, gamma):
         source_bytes = source.tobytes()
         require(audit.shape == shape and source_bytes == legacy_source, "refined RMS energy source differs")
         require(wire[:CUT] == legacy_wire[:CUT], "refined RMS energy prefix differs")
-        digest = sha256(b"".join(wire[CUT:_REFINED_OUTPUT])).hexdigest()
-        require(digest == pin, "refined RMS sensitivity suffix differs")
-        graphs.append(_graph((shape, wire, source_bytes, cut), public, events=audit.events))
+        if rms_rescale == 1:
+            digest = sha256(b"".join(wire[CUT:_REFINED_OUTPUT])).hexdigest()
+            require(digest == pin, "refined RMS sensitivity suffix differs")
+        # K4's independent payload pin is checked in _refined_preflight.
+        graphs.append(_graph((shape, wire, source_bytes, cut), public, events=audit.events, rms_rescale=rms_rescale))
     return tuple(graphs)
 
 
@@ -404,13 +430,14 @@ def replay(phase, *, events=None):
     return result
 
 
-def refined_replay():
+def refined_replay(*, rms_rescale=1):
     """Return generated refined same-root sensitivities and UNIT-weighted diagnostics.
 
     No limit is enforced here: the legacy pilot limit is only a comparison
     reference. These diagnostics exclude physical drift and finite errors.
     """
-    return tuple(map(_sensitivities, _refined_graphs(*_generated_refined())))
+    variant = _refined_variant(rms_rescale)
+    return tuple(map(_sensitivities, _refined_graphs(*_generated_refined(**variant), **variant)))
 
 
 def _sensitivities(graph):

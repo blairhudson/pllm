@@ -29,6 +29,13 @@ from examples.benchmarks.openfhe_packed_schedule import packed_records
 _RMS_STAGE_KEYS = (4, 32, 64, 256, 512, 2048)  # Native KeyStage::Norm.
 # All 4/1/1 phases have the same public schedule, independent of gamma.
 _REFINED_RMS_DROP_PIN = "68e949e8a9b0db48ef1ee586bd4c89180cde9b8f1c4b621336a1399a7bca7a73"
+_RESCALED_RMS_DROP_PIN = "919a2df19f40689dfca66976dfb3f73dd80dbab954fa629362b00873e1b8acb7"
+# Generated K4 program bytes through the gamma record header, bound to phase.
+_RESCALED_RMS_PROGRAM_PINS = (
+    "1d264dbf9ff3aae12140c0cfd845881551c9f2bb7008c93d8261c45cefb9cce9",
+    "d74b6b66419499c6bf86ade8f4f933a900b7b70f51436964bb5029e54a42d430",
+    "04dca6c1ba233761c2b5d21f96702c9ba9e185134c7f5e932ff37b0fecc9384e",
+)
 
 
 def _owned_staged(staged, binding):
@@ -280,7 +287,7 @@ class _RmsSchedule:
     eager_gamma_towers: int
 
 
-def _input_rms_schedule(nodes, levels, uses, public):
+def _input_rms_schedule(nodes, levels, uses, public, *, rms_rescale=1):
     """Derive logical drops and nominal scale-gain drift, without ciphertext rounding."""
     scaled = upstream.INPUT_GAIN.bit_length() - 1
     square = scaled + 1
@@ -294,11 +301,19 @@ def _input_rms_schedule(nodes, levels, uses, public):
     terminal = len(levels) - 1
     product = terminal - 1
     op, src, inverse = nodes[product]
+    linear = scaled
+    scaled_uses = [square, square, product]
+    if rms_rescale == 4:
+        linear = 4
+        scaled_uses = [7, 7]
+        if ((scaled, square, energy, product, terminal) != (6, 7, 33, 101, 102)
+                or uses[linear] != [5, 5, 101] or nodes.get(45) != (0, 44, 36)):
+            raise ValueError("rescaled Q54 RMS owner cut differs")
     if (nodes.get(energy + 1) != (3, energy, 0)
-            or uses[scaled] != [square, square, product]
+            or uses[scaled] != scaled_uses
             or any(user > energy for ssa in range(square, energy) for user in uses[ssa])
             or uses[energy] != [energy + 1]
-            or (op, src) != (1, scaled) or inverse <= energy + 1
+            or (op, src) != (1, linear) or inverse <= energy + 1
             or nodes[terminal] != (3, product, 0)
             or (levels[inverse], levels[product], levels[terminal]) != (47, 46, upstream.RMS_TOWERS)):
         raise ValueError("refined Q54 RMS energy or gamma cut differs")
@@ -337,6 +352,14 @@ def _input_rms_schedule(nodes, levels, uses, public):
         if (towers, degree) != expected:
             raise ValueError("refined Q54 RMS delayed state differs")
         owners.append((towers, degree))
+    if rms_rescale == 4:
+        cuts = tuple((d.ssa, d.edge, d.owner_ssa, d.source_towers, d.drop_input_towers, d.target_towers)
+                     for d in drops if d.ssa in (33, 45, 101))
+        if (len(drops) != 55 or owners[linear] != (54, 1) or owners[scaled] != (54, 1)
+                or owners[product] != (46, 1) or owners[terminal] != (46, 2)
+                or cuts != ((33, "output", 33, 54, 54, 53), (45, "right", 36, 52, 51, 50),
+                            (101, "left", 4, 54, 48, 47), (101, "output", 101, 47, 47, 46))):
+            raise ValueError("rescaled Q54 RMS drop or gamma cut differs")
     # Dense projection receives the degree-two gamma owner; its drop belongs
     # to the projection schedule, outside this RMS schedule.
     return _RmsSchedule(tuple(drops), terminal, towers, degree, levels[terminal])
@@ -355,32 +378,60 @@ def _rms_drop_digest(schedule, public):
     return digest.hexdigest()
 
 
-def _check_refined_packed_schedule(candidate, gamma, *, check_work=None):
+def _check_refined_packed_schedule(candidate, gamma, *, check_work=None, rms_rescale=1):
     """Check delayed-owner cut geometry for combined PRE64 clear replay.
 
+    K4 uses its own manifest and generated phase pins.
     Checks RMS drops, public nominal scale drift, logical owners and
     rotation/consumer constraints. This does not bound native rounding,
     key-switch error or allocation peaks, or qualify the pinned Mode 8 binary.
     """
-    if not candidate.wire.startswith(upstream._REFINED_RMS_CLEAR):
+    if type(rms_rescale) is not int or rms_rescale not in (1, 4):
+        raise ValueError("unsupported Q54 RMS rescale")
+    rescaled = rms_rescale == 4
+    manifest = upstream._RESCALED_RMS_CLEAR if rescaled else upstream._REFINED_RMS_CLEAR
+    if (rescaled and type(candidate.wire) is not bytes) or not candidate.wire.startswith(manifest):
         raise ValueError("refined Q54 schedule requires combined PRE64")
+    if rescaled:
+        wire = memoryview(candidate.wire)
+        parameters = pack("<4H", upstream.Q, upstream.P, upstream.SCALE_BITS, 0)
+        if wire[len(manifest):len(manifest) + len(parameters)] != parameters:
+            raise ValueError("rescaled Q54 phase binding differs")
+        cursor = len(manifest) + len(parameters) + sha256().digest_size
     attention_keys = _RMS_STAGE_KEYS[:-1]  # Native KeyStage::Attention.
     diagonal = ((4,), (4, 4), (16,))
     if upstream.ROTATION_CHAINS.get(16) != (4,) * 4 or upstream.ROTATION_CHAINS.get(1024) != (512,) * 2:
         raise ValueError("refined Q54 physical rotation chains differ")
     public = public_profile()
     rms_schedules = []
-    for (rows, _), (_, norm, _, attention, _) in zip(upstream.TWO_DECODE_SHAPES, candidate.phases, strict=True):
+    for ordinal, ((rows, prefix), (_, norm, table, attention, skip)) in enumerate(
+        zip(upstream.TWO_DECODE_SHAPES, candidate.phases, strict=True)
+    ):
         if check_work is not None:
             check_work()
         nodes, coefficients, levels, uses = _packed_cuts(norm, (upstream.Q,), _RMS_STAGE_KEYS)
-        rms = _input_rms_schedule(nodes, levels, uses, public)
+        rms = _input_rms_schedule(nodes, levels, uses, public, rms_rescale=rms_rescale)
         if rms_schedules and rms != rms_schedules[0]:
             raise ValueError("refined Q54 RMS drop schedule differs across phases")
         rms_schedules.append(rms)
         packed_gamma = upstream.pack_rows(np.broadcast_to(gamma, (rows, upstream.HIDDEN)))
-        if not np.array_equal(coefficients[rms.gamma_ssa], packed_gamma):
+        gamma_payload = coefficients[rms.gamma_ssa]
+        if rescaled:
+            gamma_payload, packed_gamma = (values.view("<u8") for values in (gamma_payload, packed_gamma))
+        if not np.array_equal(gamma_payload, packed_gamma):
             raise ValueError("refined Q54 RMS gamma payload differs")
+        if rescaled:
+            digest = sha256(b"pllm/q54-rescaled-input-rms-program/v1\0")
+            digest.update(pack("<3H", ordinal, rows, prefix))
+            digest.update(memoryview(norm)[:-gamma_payload.nbytes])
+            if digest.hexdigest() != _RESCALED_RMS_PROGRAM_PINS[ordinal]:
+                raise ValueError("rescaled Q54 RMS program payload binding differs")
+            for part in (upstream._phase_metadata(ordinal, rows, prefix), norm, table, attention, skip):
+                if type(part) is not bytes or wire[cursor:cursor + len(part)] != part:
+                    raise ValueError("rescaled Q54 phase binding differs")
+                cursor += len(part)
+            if sha256(attention).hexdigest() != upstream._REFINED_PROGRAMS[ordinal]:
+                raise ValueError("rescaled Q54 attention phase binding differs")
 
         inputs = (upstream.SCORE_TOWERS, upstream.SCORE_TOWERS, upstream.VALUE_TOWERS)
         nodes, coefficients, levels, uses = _packed_cuts(attention, inputs, attention_keys)
@@ -428,7 +479,8 @@ def _check_refined_packed_schedule(candidate, gamma, *, check_work=None):
                 or (levels[value_sum], levels[scalar], levels[inverse], levels[terminal])
                 != (23, 22, 22, upstream.CONTEXT_TOWERS)):
             raise ValueError("refined Q54 value scalar or terminal cut differs")
-    if _rms_drop_digest(rms_schedules[0], public) != _REFINED_RMS_DROP_PIN:
+    drop_pin = _RESCALED_RMS_DROP_PIN if rescaled else _REFINED_RMS_DROP_PIN
+    if _rms_drop_digest(rms_schedules[0], public) != drop_pin:
         raise ValueError("refined Q54 RMS public drop binding differs")
     return tuple(rms_schedules)
 

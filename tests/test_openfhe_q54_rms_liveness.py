@@ -16,6 +16,12 @@ def refined():
                         refined=True, refined_rms=True)
 
 
+@pytest.fixture(scope="module")
+def refined_k4():
+    return U._candidate(*U._generated_composition_operands(), tail_profile=U.TailProfile.CONTINUATION_PRE64,
+                        refined=True, refined_rms=True, rms_rescale=4)
+
+
 def _check_liveness(ledger, *, peak_ssa, pre_gamma, scale_ssa):
     public = energy.parameters.public_profile()
     assert (ledger.energy_peak, ledger.post_peak, ledger.pre_peak, ledger.clone_peak) == (216, 505, 505, 556)
@@ -68,6 +74,49 @@ def test_refined_delayed_liveness_all_phases(refined):
         assert len(ledger.steps) - 1 == packed["operations"] == 101 < packed["operation_cap"]
         assert packed["live_values"] == ledger.value_peak < ledger.clone_value_peak < packed["live_value_cap"]
         assert packed["live_towers"] == ledger.post_peak < ledger.clone_peak < packed["live_tower_cap"]
+
+
+def test_k4_generated_delayed_liveness_all_phases(refined_k4):
+    shapes = [(quote["rows"], quote["prefix"]) for quote in refined_k4.quotes]
+    assert tuple(shapes) == U.TWO_DECODE_SHAPES
+    for (_, plan, *_), quote in zip(refined_k4.phases, refined_k4.quotes, strict=True):
+        ledger = energy.audit_delayed_rms_liveness(plan, rms_rescale=4)
+        _check_liveness(ledger, peak_ssa=69, pre_gamma=101, scale_ssa=4)
+        packed = quote["input_norm"]
+        assert len(ledger.steps) - 1 == packed["operations"] == 102 < packed["operation_cap"]
+        assert packed["live_values"] == ledger.value_peak < ledger.clone_value_peak < packed["live_value_cap"]
+        assert packed["live_towers"] == ledger.post_peak < ledger.clone_peak < packed["live_tower_cap"]
+
+
+def test_rejects_k1_plan_with_k4_label(refined):
+    with pytest.raises(ValueError, match="wrong refined RMS operation count"):
+        energy.audit_delayed_rms_liveness(refined.phases[0][1], rms_rescale=4)
+
+
+def test_rejects_k4_generated_plan_with_k1_label(refined_k4):
+    with pytest.raises(ValueError, match="wrong refined RMS operation count"):
+        energy.audit_delayed_rms_liveness(refined_k4.phases[0][1], rms_rescale=1)
+
+
+@pytest.mark.parametrize("factor", (0, 2, 8, True, 4.0))
+def test_rejects_unsupported_rescale_factor(refined, factor):
+    with pytest.raises(ValueError, match="unsupported RMS liveness rescale"):
+        energy.audit_delayed_rms_liveness(refined.phases[0][1], rms_rescale=factor)
+
+
+@pytest.mark.parametrize(("cap_name", "cap", "charge"), (
+    ("_RMS_LIVE_TOWERS", 555, "556/555 towers"),
+    ("_LIVE_VALUES", 10, "11/10 values"),
+))
+def test_clone_overlap_can_exceed_cap_when_eager_fits(refined, monkeypatch, cap_name, cap, charge):
+    plan = refined.phases[0][1]
+    monkeypatch.setattr(U, cap_name, cap)
+    quote = U._packed_admission(plan, "eager RMS", (U.Q,), U.RMS_TOWERS,
+                               operation_cap=U._RMS_OPERATIONS, tower_cap=U._RMS_LIVE_TOWERS)
+    assert quote["live_towers"] == 505 <= quote["live_tower_cap"]
+    assert quote["live_values"] == 10 <= quote["live_value_cap"]
+    with pytest.raises(ValueError, match=f"refined RMS clone liveness .*{charge}"):
+        energy.audit_delayed_rms_liveness(plan)
 
 
 def _mutate(plan, ssa, operands):
