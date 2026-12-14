@@ -200,6 +200,16 @@ schedule uses 143 of 144 operations and peaks at 313 of 430 logical live
 towers, including retained inputs and caller tiles. These counts do not
 measure native allocation or encrypted error.
 
+On 2026-12-14, launcher `1e5b0174` with frozen root `7f4efd4f` reproduced
+the seed-643 refusal and then passed the refined comparison on all six
+rows and 24,576 terminal slots. Rounded up, the maxima were `6.39e-9`
+residual L2 upper, `3.90e-8` RMS row relative L2 and `3.42e-8` MLP
+absolute error. One supervised refined run on the trained layer-0 slice
+still returned `delayed-clear:rms-output-refusal` after worker retirement
+(exit zero, empty stderr). The refusal gives neither the error magnitude
+nor a separate MLP verdict. It compares the packed RMS output with the
+dense reference on the ideal residual, so it includes upstream error.
+
 ## Six-row comparison fixture on main
 
 `openfhe_six_row_comparison.py` takes one already-issued descriptor tuple,
