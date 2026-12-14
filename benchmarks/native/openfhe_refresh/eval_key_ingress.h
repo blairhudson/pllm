@@ -84,6 +84,8 @@ public:
     // The residual route encodes the existing Q20 owner synchronously before
     // it moves into the tail. Its pair must follow with the same input digest.
     void append_residual(uint32_t phase, const RecordDigest& input, const ReplyTranscript::Encoder& encode);
+    // The pair encoder receives local slots 0 (RMS) and 1 (MLP) on both
+    // routes. Transcript framing and decoding still use absolute indices.
     void append_pair(uint32_t phase, const RecordDigest& input, const ReplyTranscript::Encoder& encode);
     // The callback must close remaining custody and retire keys. Replayed
     // transport bytes are provisional until terminal commit and clean EOF.

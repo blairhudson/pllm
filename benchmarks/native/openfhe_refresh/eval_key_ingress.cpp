@@ -594,7 +594,10 @@ void ReplySpool::append_pair(uint32_t phase, const RecordDigest& input, const Re
         const auto width = appended_.records_per_phase();
         check(phase == phases_ && phase < ReplyTranscript::phases && residual_pending_ == (width == 3),
               "wrong private reply spool append position");
-        append(width * phase + (width - 2), 2, input, encode);
+        const auto first = width * phase + (width - 2);
+        append(first, 2, input, [&](std::ostream& frame, uint32_t index) {
+            encode(frame, index - first);
+        });
         inputs_[phase] = input;
         ++phases_;
         residual_pending_ = false;
@@ -699,7 +702,10 @@ void check_private_reply_spool(const std::array<ReplyTranscript::Basis, 2>& base
     const auto encode = [&](std::ostream& frame, uint32_t index) { encode_frame(initial, frame, index); };
     const auto fill = [&](ReplySpool& spool) {
         for (uint32_t phase = 0; phase < inputs.size(); ++phase) {
-            spool.append_pair(phase, inputs[phase], encode);
+            spool.append_pair(phase, inputs[phase], [&](std::ostream& frame, uint32_t slot) {
+                check(slot < 2, "private reply pair slot out of range");
+                encode(frame, 2 * phase + slot);
+            });
         }
     };
     const auto retire = [] {};
@@ -889,7 +895,10 @@ void check_private_reply_spool(const std::array<ReplyTranscript::Basis, 2>& base
             const auto before = spool.written_bytes();
             spool.append_residual(phase, inputs[phase], encode_triple);
             check(spool.written_bytes() == before + triple.frame_bytes(0), "private residual did not retire alone");
-            spool.append_pair(phase, inputs[phase], encode_triple);
+            spool.append_pair(phase, inputs[phase], [&](std::ostream& frame, uint32_t slot) {
+                check(slot < 2, "private residual reply pair slot out of range");
+                encode_triple(frame, 3 * phase + 1 + slot);
+            });
         }
     };
     const auto committed_triple = [&] {
@@ -996,9 +1005,9 @@ void check_private_reply_spool(const std::array<ReplyTranscript::Basis, 2>& base
                 } else if (kind == "input") {
                     spool.append_pair(0, inputs[1], inaccessible);
                 } else if (kind == "short-pair") {
-                    spool.append_pair(0, inputs[0], [&](std::ostream& frame, uint32_t index) {
-                        if (index == 1) {
-                            encode_triple(frame, index);
+                    spool.append_pair(0, inputs[0], [&](std::ostream& frame, uint32_t slot) {
+                        if (slot == 0) {
+                            encode_triple(frame, 1);
                         }
                     });
                 } else {
