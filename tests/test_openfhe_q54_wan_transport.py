@@ -47,12 +47,15 @@ class _Peer:
             self.close(channel)
         self.inputs[channel].extend(data)
 
-    def send(self, channel, data):
+    def send(self, channel, data, *, limit=None):
         if channel not in self.fds:
             return
         sent = self.sent[channel]
+        end = len(data) if limit is None else limit
+        if sent == end:
+            return
         try:
-            sent += os.write(self.fds[channel], data[sent:sent + 8192])
+            sent += os.write(self.fds[channel], data[sent:min(end, sent + 8192)])
         except BlockingIOError:
             return
         self.sent[channel] = sent
@@ -68,6 +71,8 @@ class _PipeRun:
     request = bytes(range(256)) * 512
     reply = bytes(reversed(range(256))) * 448
     result = bytes(roles._q54_result_layout(_MODE)[1])
+    offer_bytes = READ_CHUNK_BYTES * 3 + 17
+    reply_before_ack_bytes = READ_CHUNK_BYTES * 4 + 31
 
     def __init__(self, monkeypatch, fault):
         self.fault = fault
@@ -77,8 +82,12 @@ class _PipeRun:
         self.peers = {}
         self.acknowledged = []
         self.parent_fds = []
+        self.child_pipe_fds = set()
+        self.nonblocking_fds = set()
         self.wan_sinks = {}
         self.wan_origins = set()
+        self.hangups = set()
+        self.read_after_hangup = set()
         self.forwarded = {}
         self.read_retries = set()
         self.write_retries = set()
@@ -100,6 +109,7 @@ class _PipeRun:
         parent_os.pipe = self.pipe
         parent_os.write = self.write
         parent_os.read = self.read
+        parent_os.set_blocking = self.set_blocking
 
         class Poll:
             def __init__(poll):
@@ -110,6 +120,7 @@ class _PipeRun:
             def poll(poll, timeout_ms):
                 assert timeout_ms > 0
                 ready = poll.impl.poll(0)
+                self.hangups.update(fd for fd, events in ready if events & select.POLLHUP)
                 if not ready:
                     self.waits.append(timeout_ms)
                     self.now += timeout_ms / 1000
@@ -134,13 +145,21 @@ class _PipeRun:
         self.parent_fds.extend((read, write))
         return read, write
 
+    def set_blocking(self, fd, blocking):
+        if not blocking:
+            self.nonblocking_fds.add(fd)
+        os.set_blocking(fd, blocking)
+
     def read(self, fd, size):
         if fd in self.wan_origins:
             assert size == READ_CHUNK_BYTES
             if fd not in self.read_retries:
                 self.read_retries.add(fd)
                 raise BlockingIOError()
-        return os.read(fd, size)
+        data = os.read(fd, size)
+        if data and fd in self.hangups:
+            self.read_after_hangup.add(fd)
+        return data
 
     def write(self, fd, data):
         if fd not in self.wan_sinks:
@@ -159,6 +178,9 @@ class _PipeRun:
 
     def launch(self, popen, argv, *, stdin, stdout, stderr, pass_fds, exact_exit_deadline):
         self.remaining(exact_exit_deadline)
+        pipe_fds = set(pass_fds).union((stdin, stdout)).intersection(self.parent_fds)
+        assert all(os.get_blocking(fd) for fd in pipe_fds)
+        self.child_pipe_fds.update(pipe_fds)
         fd_floor = max(self.parent_fds) + 1
         if argv[1] == "refresh-evaluator-v1":
             _, _, request, reply = pass_fds
@@ -196,9 +218,15 @@ class _PipeRun:
         client.receive("fixture")
         client.receive("reply")
         evaluator.receive("request")
-        if "fixture" not in client.fds:
-            client.send("request", self.request)
-            evaluator.send("reply", self.reply)
+        # The client can send an offer while it reads its local fixture.
+        # It must see the reply prefix before sending the request tail and
+        # ACK. The evaluator sends its final reply only after request EOF.
+        if client.inputs["fixture"]:
+            reply_ready = len(client.inputs["reply"]) >= self.reply_before_ack_bytes
+            client.send("request", self.request, limit=None if reply_ready else self.offer_bytes)
+        if len(evaluator.inputs["request"]) >= self.offer_bytes:
+            request_eof = "request" not in evaluator.fds
+            evaluator.send("reply", self.reply, limit=None if request_eof else self.reply_before_ack_bytes)
         if "reply" not in client.fds or (self.fault == "hold_reply" and client.inputs["reply"] == self.reply):
             client.close("reply")
             client.send("result", self.result)
@@ -223,6 +251,7 @@ class _PipeRun:
                 )
             finally:
                 assert not self.custody_incomplete
+                assert self.nonblocking_fds.isdisjoint(self.child_pipe_fds)
                 for fd in self.parent_fds:
                     with pytest.raises(OSError):
                         os.fstat(fd)
@@ -242,6 +271,7 @@ def test_q54_relay_paces_both_directions_once_and_drains_to_eof(tmp_path, monkey
     assert evaluator.inputs["request"] == run.request
     assert set(run.acknowledged) == {client, evaluator}
     assert run.read_retries == run.wan_origins
+    assert run.read_after_hangup == run.wan_origins
     assert run.write_retries == set(run.wan_sinks)
     assert run.waits
     sample = run.pacer.snapshot()
