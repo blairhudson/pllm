@@ -67,6 +67,32 @@ def test_rms_product_transfer_preserves_generation_and_counts(phases):
             rms._replay(*phase, supplied=changed)
 
 
+def test_ssa56_centered_site_matches_generated_drop_ordinal_and_constants(phases):
+    fixture = (NATIVE / "q54_parser_rms_allocations.inc").read_text()
+    ordinal = int(re.search(r"q54_rms_ssa56_ordinal = (\d+);", fixture)[1])
+    degree, prime, root = map(int, re.search(r"q54_rms_ssa56_divisor\{\s*(\d+), (\d+)ULL, (\d+),", fixture).groups())
+    assert ordinal == 25 and degree == 131072
+    public = rms.energy.parameters.public_profile()
+    assert (prime, root) == public.q[48]
+    assert pow(root, degree, prime) == prime - 1
+    a49 = float.fromhex(re.search(r"q54_rms_a49 = (.*);", fixture)[1])
+    a48 = float.fromhex(re.search(r"q54_rms_a48 = (.*);", fixture)[1])
+    for phase, records, ledger, drops, _ in phases:
+        drop = drops[ordinal]
+        assert drop.identity == ("input_norm", phase, 56, "output", 56)
+        assert [i for i, event in enumerate(drops) if event.ssa == 56] == [ordinal]
+        assert records[55] == (1, 44, 46)
+        before, after = ledger.owners[56].before, ledger.owners[56].after
+        assert (before.towers, before.degree, 54 - before.towers) == (49, 2, 5)
+        assert (after.towers, after.degree, 54 - after.towers) == (48, 1, 6)
+        assert (drop.source, drop.divisor_towers, drop.prime, drop.target, drop.scalar, drop.trim) == (
+            49, 49, prime, 48, None, (),
+        )
+        assert a49 == float(public.scale(49))
+        assert a49 * a49 == float(before.nominal) == float(drop.metadata)
+        assert a48 == float(after.nominal) == float(drop.divided_metadata) == a49 * a49 / prime
+
+
 def test_native_rms_selector_observes_stock_calls_and_reports_aggregate_only():
     parser = (NATIVE / "q54_parser_test.cpp").read_text()
     provider = (NATIVE / "provider_probe.cpp").read_text()
@@ -83,6 +109,9 @@ def test_native_rms_selector_observes_stock_calls_and_reports_aggregate_only():
     ordered = (
         "read_generated_q54_plan(provider, context)", "provider.eof() && !provider.bad()",
         "alloc::enable()", "multiply(7, 6, 6, 54", "retire(7)", "multiply(56, 44, 46, 49",
+        "alloc::start_step(alloc::Phase::stock)", "before_observer = alloc::event()",
+        "fit = q54_check_rms_ssa56_centered(", "after_observer = alloc::event()",
+        'require(fit && before_observer == after_observer, "Q54 RMS centered pair refused")',
         "ModReduceInternalInPlace(product, 1)", "check_q54_rms_serial_drop(start, finish, step, tails)",
         "cover(product, expected)", "values[56] = std::move(product)", "retire(44)",
         "alloc::require_retired(alloc::Arm::rms)", "alloc::disable()",
@@ -90,3 +119,21 @@ def test_native_rms_selector_observes_stock_calls_and_reports_aggregate_only():
     at = 0
     for token in ordered:
         at = fixture.index(token, at) + len(token)
+
+
+def test_rms_centered_borrow_shares_arena_and_reuses_precharged_budget():
+    parser = (NATIVE / "q54_parser_test.cpp").read_text()
+    fixture = (NATIVE / "q54_parser_rms_allocations.inc").read_text()
+    allocation = (NATIVE / "q54_parser_allocations.h").read_text()
+    assert parser.count("static odd_root::Arena arena") == 1
+    assert "auto& arena = q54_centered_arena()" in parser and "auto& arena = q54_centered_arena()" in fixture
+    assert "rms_fixed_bytes = observer_bytes + arena_bytes + 73 * (4 + 16)" in allocation
+    assert "odd_root::payload_bytes + odd_root::overhead_budget == alloc::observer_bytes" in fixture
+    pair = parser.split("bool q54_check_centered_pair(", 1)[1].split("void check_q54_odd_root_bound(", 1)[0]
+    assert pair.index("c0 = scan(0)") < pair.index("c1 = scan(1)") < pair.index("return c0 && c1")
+    assert "const NativePoly& tail = poly.GetElementAtIndex(48)" in fixture
+    assert "const auto& words = tail.GetValues()" in fixture
+    assert "q54_rms_ssa56_multiplier = 1" in fixture
+    assert "tails == RmsTails{product_ids[0][48], product_ids[1][48]}" in fixture
+    assert "alloc::limb_id(std::addressof(limb.GetValues()[0]), true) != product_ids[component][i]" in fixture
+    assert "arena.cleared()" in fixture

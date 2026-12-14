@@ -2122,6 +2122,32 @@ void check_q54_ssa15_rotation(const char* plan_path, const CryptoContext<DCRTPol
 #endif
 }
 
+namespace odd_root = pllm::openfhe::odd_root_bound;
+
+odd_root::Arena& q54_centered_arena() {
+    static odd_root::Arena arena;
+    return arena;
+}
+
+bool q54_centered_fit(odd_root::Bounds bounds) {
+    return bounds.verdict() == odd_root::Verdict::Fit &&
+           bounds.upper <= static_cast<uint64_t>(odd_root::cutoff);
+}
+
+template <class Check>
+bool q54_check_centered_pair(const Check& check) {
+    const auto scan = [&](unsigned component) {
+        try {
+            return check(component);
+        } catch (...) {
+            return false;
+        }
+    };
+    const bool c0 = scan(0);
+    const bool c1 = scan(1);
+    return c0 && c1;
+}
+
 void check_q54_odd_root_bound(const CryptoContext<DCRTPoly>& context) {
     namespace bound = pllm::openfhe::odd_root_bound;
     namespace arithmetic = bound::detail;
@@ -2129,7 +2155,7 @@ void check_q54_odd_root_bound(const CryptoContext<DCRTPoly>& context) {
     using bound::Limb;
     using bound::Verdict;
     static_assert(NATIVEINT == 64 && composed_ring == bound::max_degree);
-    static bound::Arena arena;
+    auto& arena = q54_centered_arena();
     constexpr Limb toy{8, 97, 8, Layout::BitReversedOddEvaluation};
     // Evaluation of +X at exponents 1,9,5,13,3,11,7,15, independently pinned.
     constexpr std::array<uint64_t, 8> x{8, 89, 79, 18, 27, 70, 12, 85};
@@ -2202,6 +2228,28 @@ void check_q54_odd_root_bound(const CryptoContext<DCRTPoly>& context) {
         });
     });
     require(arena.cleared(), "reentrant odd-root refusal left arena data");
+
+    for (const bound::Bounds refusal : {bound::Bounds{bound::cutoff, bound::cutoff + 1},
+                                        bound::Bounds{bound::cutoff + 1, bound::cutoff + 1}}) {
+        for (const auto rejected : {0u, 1u, 2u}) {
+            unsigned visits = 0;
+            const bool fit = q54_check_centered_pair([&](unsigned component) {
+                require(component == visits++, "wrong centered pair scan order");
+                return q54_centered_fit(component == rejected ? refusal : bound::Bounds{0, bound::cutoff});
+            });
+            require(visits == 2 && fit == (rejected == 2), "wrong centered pair verdict control");
+        }
+    }
+    for (const auto invalid : {0u, 1u}) {
+        unsigned visits = 0;
+        const bool fit = q54_check_centered_pair([&](unsigned component) {
+            ++visits;
+            return q54_centered_fit(arena.check_centered(toy, toy, 1, [&](std::size_t i) {
+                return component == invalid && i == 7 ? toy.modulus : x[i];
+            }));
+        });
+        require(!fit && visits == 2 && arena.cleared(), "wrong centered pair noncanonical control");
+    }
 
     using arithmetic::UWide;
     constexpr auto cap = bound::cutoff;

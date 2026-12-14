@@ -12,6 +12,15 @@ constexpr std::size_t q54_rms_key_limbs = 4 * (54 + 20);
 constexpr std::size_t q54_rms_held_limbs = 1172;
 constexpr std::size_t q54_rms_live_cap = 1268;
 constexpr std::size_t q54_rms_shared_cap = 296 * alloc::mib;
+constexpr std::size_t q54_rms_ssa56_ordinal = 25;
+constexpr odd_root::Limb q54_rms_ssa56_divisor{
+    131072, 4398021869569ULL, 22785833, odd_root::Layout::BitReversedOddEvaluation};
+constexpr uint64_t q54_rms_ssa56_multiplier = 1;
+constexpr double q54_rms_a49 = 0x1.0000160022a30p+42;
+constexpr double q54_rms_a48 = 0x1.00008a0079963p+42;
+static_assert(composed_ring == q54_rms_ssa56_divisor.degree &&
+              odd_root::scale == (int64_t{1} << 46) && odd_root::cutoff == 500 * odd_root::scale &&
+              odd_root::payload_bytes + odd_root::overhead_budget == alloc::observer_bytes);
 
 struct Q54RmsSample {
     alloc::Step step;
@@ -30,6 +39,7 @@ void check_q54_rms_product_schedule(const PackedPlan& norm) {
     // Replay delayed tower counts (drop at 33 rather than 7) and last uses.
     // The exact wire reader binds all phases, including eager annotations.
     std::array<uint16_t, 73> towers{54}, last{};
+    std::size_t drop_ordinal = 0;
     for (uint16_t ssa = 1; ssa < towers.size(); ++ssa) {
         const auto& step = norm.steps[ssa - 1];
         require(step.left < ssa, "wrong Q54 RMS product source");
@@ -37,12 +47,19 @@ void check_q54_rms_product_schedule(const PackedPlan& norm) {
         last[step.left] = ssa;
         if (step.op == PackedOp::Multiply || step.op == PackedOp::Add) {
             require(step.rhs < ssa, "wrong Q54 RMS product source");
+            if (ssa > 33)
+                drop_ordinal += q != towers[step.rhs];  // Alignment division precedes any output division.
             q = std::min(q, towers[step.rhs]);
             last[step.rhs] = ssa;
         }
         const bool drop = ssa == 33 || (ssa > 33 &&
             (step.op == PackedOp::Multiply || step.op == PackedOp::MultiplySlots));
         require(q > drop, "wrong Q54 RMS product tower count");
+        if (ssa == 56)
+            require(drop && drop_ordinal == q54_rms_ssa56_ordinal && q == 49 &&
+                        towers[step.left] == 49 && towers[step.rhs] == 49,
+                    "wrong Q54 input_norm product drop site");
+        drop_ordinal += drop;
         towers[ssa] = q - drop;
     }
     require(towers[7] == 54 && towers[56] == 48, "wrong Q54 RMS product output basis");
@@ -107,6 +124,70 @@ const alloc::LimbLifetime& q54_rms_lifetime(uint64_t id) {
                                       [](const auto& limb, auto birth) { return limb.birth < birth; });
     require(row != journal.end && row->birth == id, "missing Q54 RMS limb generation");
     return *row;
+}
+
+using RmsTails = std::array<uint64_t, 2>;
+
+bool q54_rms_ssa56_tails_match(const RmsEndpoint& product_ids, const RmsTails& tails) {
+    return tails[0] && tails[1] && tails[0] != tails[1] &&
+           tails == RmsTails{product_ids[0][48], product_ids[1][48]} &&
+           !q54_rms_lifetime(tails[0]).death && !q54_rms_lifetime(tails[1]).death;
+}
+
+bool q54_rms_ssa56_metadata(const CiphertextImpl<DCRTPoly>& product,
+                           const CryptoContext<DCRTPoly>& context, std::string_view tag) {
+    return product.GetCryptoContext() == context && std::string_view(product.GetKeyTag()) == tag &&
+           product.GetLevel() == 5 && product.GetNoiseScaleDeg() == 2 &&
+           product.GetScalingFactor() == q54_rms_a49 * q54_rms_a49 &&
+           product.GetSlots() == refresh_slots && product.GetEncodingType() == CKKS_PACKED_ENCODING &&
+           product.GetElements().size() == 2;
+}
+
+bool q54_check_rms_ssa56_centered(const Ciphertext<DCRTPoly>& product,
+                                 const CryptoContext<DCRTPoly>& context, std::string_view tag,
+                                 const CryptoParametersCKKSRNS& params, const RmsEndpoint& product_ids,
+                                 const RmsTails& tails) {
+    if (!product || product.use_count() != 1 || !q54_rms_ssa56_metadata(*product, context, tag) ||
+        !q54_rms_ssa56_tails_match(product_ids, tails))
+        return false;
+
+    auto& arena = q54_centered_arena();
+    const auto& ordered_q = params.GetElementParams()->GetParams();
+    const auto& elements = std::as_const(*product).GetElements();
+    const bool fit = q54_check_centered_pair([&](unsigned component) {
+        const auto& poly = elements[component];
+        if (poly.GetRingDimension() != q54_rms_ssa56_divisor.degree || poly.GetNumOfElements() != 49 ||
+            poly.GetFormat() != Format::EVALUATION || poly.GetParams()->GetParams().size() != 49)
+            return false;
+        for (uint32_t i = 0; i < 49; ++i) {
+            const auto& expected = *ordered_q[i];
+            const NativePoly& limb = poly.GetElementAtIndex(i);
+            if (limb.IsEmpty() || limb.GetLength() != q54_rms_ssa56_divisor.degree ||
+                limb.GetFormat() != Format::EVALUATION ||
+                *poly.GetParams()->GetParams()[i] != expected || *limb.GetParams() != expected ||
+                limb.GetValues().GetModulus() != expected.GetModulus() ||
+                alloc::limb_id(std::addressof(limb.GetValues()[0]), true) != product_ids[component][i])
+                return false;
+        }
+        const NativePoly& tail = poly.GetElementAtIndex(48);
+        const auto& words = tail.GetValues();
+        const odd_root::Limb observed{words.GetLength(), tail.GetModulus().ConvertToInt(),
+                                      tail.GetParams()->GetRootOfUnity().ConvertToInt(),
+                                      odd_root::Layout::BitReversedOddEvaluation};
+        // Refuse malformed words without constructing an exception inside the measured window.
+        for (std::size_t i = 0; i < observed.degree; ++i) {
+            if (words[i].ConvertToInt() >= observed.modulus)
+                return false;
+        }
+        return q54_centered_fit(arena.check_centered(observed, q54_rms_ssa56_divisor, q54_rms_ssa56_multiplier,
+                                                   [&](std::size_t i) { return words[i].ConvertToInt(); }));
+    });
+    try {
+        const bool wiped = arena.cleared();
+        return fit && wiped;
+    } catch (...) {
+        return false;
+    }
 }
 
 void check_q54_rms_product_lifetimes(uint64_t start, uint64_t finish, const alloc::Step& step,
@@ -175,14 +256,15 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
     }
     const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto& divisor = params->GetElementParams()->GetParams().at(48);
-    require(params->GetCompositeDegree() == 1 && divisor->GetModulus().ConvertToInt() == 4398021869569ULL &&
-                divisor->GetRootOfUnity().ConvertToInt() == 22785833 &&
-                params->GetModReduceFactor(48) == 4398021869569.0,
+    require(params->GetCompositeDegree() == 1 && divisor->GetRingDimension() == q54_rms_ssa56_divisor.degree &&
+                divisor->GetModulus().ConvertToInt() == q54_rms_ssa56_divisor.modulus &&
+                divisor->GetRootOfUnity().ConvertToInt() == q54_rms_ssa56_divisor.root &&
+                params->GetModReduceFactor(48) == static_cast<double>(q54_rms_ssa56_divisor.modulus),
             "wrong Q54 RMS SSA56 drop divisor");
     const auto a54 = nominal_scale(context, 0), a49 = nominal_scale(context, 5);
     const auto a48 = nominal_scale(context, 6);
-    require(a54 == 0x1.0000170000400p+42 && a49 == 0x1.0000160022a30p+42 &&
-                a48 == 0x1.00008a0079963p+42 && a49 * a49 / 4398021869569.0 == a48,
+    require(a54 == 0x1.0000170000400p+42 && a49 == q54_rms_a49 && a48 == q54_rms_a48 &&
+                a49 * a49 / static_cast<double>(q54_rms_ssa56_divisor.modulus) == a48,
             "wrong Q54 RMS allocation scale schedule");
     const std::string tag(32, 'a');
     RmsValues values{};
@@ -232,12 +314,12 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
         check_q54_drop_state(product, {DelayedAction::Product, ssa, 0, 0, q,
                                       static_cast<uint16_t>(54 - q), 2, 2, scale * scale});
         check_no_keys(context);
-        return std::make_pair(std::move(product), Q54RmsSample{step, resident});
+        return std::make_tuple(std::move(product), Q54RmsSample{step, resident}, ids);
     };
     admit(6, 54);
-    auto [square, square_sample] = multiply(7, 6, 6, 54, a54, 108);
+    auto [square, square_sample, square_ids] = multiply(7, 6, 6, 54, a54, 108);
     values[7] = std::move(square);
-    generations[7] = q54_endpoint_ids(values[7]);
+    generations[7] = square_ids;
     cover();
     retire(7);  // This two-site fixture skips the intervening energy/suffix graph.
 
@@ -247,18 +329,37 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
     }
     check_q54_ssa15_key(context, *params, keys, tag, q54_ssa15_index, 49, 5);
     const auto resident = alloc::live_limb_bytes();
-    auto [product, product_sample] = multiply(56, 44, 46, 49, a49, q54_rms_held_limbs);
-    auto expected = q54_endpoint_ids(product);
-    const std::array<uint64_t, 2> tails{expected[0][48], expected[1][48]};
+    auto [product, product_sample, product_ids] = multiply(56, 44, 46, 49, a49, q54_rms_held_limbs);
+    auto expected = product_ids;
+    const RmsTails tails{expected[0][48], expected[1][48]};
     expected[0][48] = expected[1][48] = 0;
+    require(!q54_rms_ssa56_tails_match(product_ids, {tails[1], tails[0]}) &&
+                !q54_rms_ssa56_tails_match(product_ids, {tails[0], tails[0]}) &&
+                !q54_rms_ssa56_tails_match(product_ids, {product_ids[0][47], tails[1]}) &&
+                !q54_rms_ssa56_tails_match(product_ids, {0, tails[1]}) &&
+                !q54_rms_ssa56_metadata(*product, {}, tag) &&
+                !q54_rms_ssa56_metadata(*product, context, ""),
+            "Q54 RMS centered pair refusal control failed");
+    {
+        const auto alias = product;
+        require(!q54_check_rms_ssa56_centered(alias, context, tag, *params, product_ids, tails),
+                "Q54 RMS centered pair refusal control failed");
+    }
 
     const auto start = alloc::event();
     alloc::start_step(alloc::Phase::stock);
+    const auto before_observer = alloc::event();
+    // Scope all const borrows to the gate; stock rescale gets the original product.
+    const bool fit = q54_check_rms_ssa56_centered(product, context, tag, *params, product_ids, tails);
+    const auto after_observer = alloc::event();
+    require(fit && before_observer == after_observer, "Q54 RMS centered pair refused");
     context->GetScheme()->ModReduceInternalInPlace(product, 1);
     const auto step = alloc::end_step();
     const auto finish = alloc::event();
     check_q54_rms_serial_drop(start, finish, step, tails);
     check_q54_drop_state(product, {DelayedAction::Drop, 56, 0, 0, 48, 6, 2, 1, a48});
+    require(!q54_rms_ssa56_tails_match(product_ids, tails) && !q54_rms_ssa56_metadata(*product, context, tag),
+            "Q54 RMS centered pair refusal control failed");
     cover(product, expected);
     expect_refusal(context, "partial or aliased Q54 RMS live witness", [&] { cover(); });
 
