@@ -2452,53 +2452,212 @@ void check_q54_modeled_rotations(const char* plan_path, const CryptoContext<DCRT
 }
 
 #ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
-struct Q54ProductAllocationSite {
+enum class Q54AllocationOp { DelayedProduct, ImmediateProduct, AlignedAdd };
+
+struct Q54AllocationSite {
+    Q54AllocationOp op;
     uint16_t ssa, left, right;
     uint32_t left_q, right_q;
+
+    auto shape() const {
+        return std::make_tuple(op, left_q, right_q, left == right);
+    }
 };
 
-constexpr std::array<Q54ProductAllocationSite, 3> q54_product_allocation_sites{{
-    {3, 0, 1, 43, 43},
-    {103, 101, 102, 30, 28},
-    {126, 103, 2, 27, 24},
+// Complete ciphertext multiply and unequal-basis add census, in execution
+// order. Edges are canonical SSA IDs, not the reordered evaluator's slots.
+constexpr auto delayed_product = Q54AllocationOp::DelayedProduct;
+constexpr auto immediate_product = Q54AllocationOp::ImmediateProduct;
+constexpr auto aligned_add = Q54AllocationOp::AlignedAdd;
+constexpr std::array<Q54AllocationSite, 35> q54_allocation_sites{{
+    {delayed_product, 3, 0, 1, 43, 43},
+    {aligned_add, 25, 16, 24, 42, 41},
+    {immediate_product, 27, 25, 25, 41, 41},
+    {aligned_add, 29, 26, 28, 40, 39},
+    {immediate_product, 30, 25, 27, 41, 40},
+    {immediate_product, 32, 27, 27, 40, 40},
+    {aligned_add, 46, 29, 31, 39, 38},
+    {immediate_product, 34, 27, 30, 40, 39},
+    {immediate_product, 36, 30, 30, 39, 39},
+    {immediate_product, 38, 30, 32, 39, 39},
+    {immediate_product, 40, 32, 32, 39, 39},
+    {immediate_product, 42, 32, 34, 39, 38},
+    {immediate_product, 44, 34, 34, 38, 38},
+    {aligned_add, 48, 47, 35, 38, 37},
+    {aligned_add, 52, 51, 43, 37, 36},
+    {immediate_product, 65, 63, 63, 36, 36},
+    {immediate_product, 68, 64, 67, 36, 35},
+    {immediate_product, 69, 54, 54, 36, 36},
+    {immediate_product, 74, 68, 68, 34, 34},
+    {immediate_product, 75, 73, 74, 34, 33},
+    {immediate_product, 86, 84, 84, 32, 32},
+    {immediate_product, 89, 85, 88, 32, 31},
+    {immediate_product, 90, 87, 87, 31, 31},
+    {immediate_product, 93, 89, 92, 30, 30},
+    {immediate_product, 94, 75, 75, 32, 32},
+    {immediate_product, 102, 93, 93, 29, 29},
+    {delayed_product, 103, 101, 102, 30, 28},
+    {immediate_product, 114, 112, 112, 27, 27},
+    {immediate_product, 117, 113, 116, 27, 26},
+    {immediate_product, 118, 115, 115, 26, 26},
+    {immediate_product, 121, 117, 120, 25, 25},
+    {immediate_product, 122, 119, 119, 25, 25},
+    {immediate_product, 125, 121, 124, 24, 24},
+    {delayed_product, 126, 103, 2, 27, 24},
+    {immediate_product, 138, 137, 125, 22, 23},
 }};
+
+enum class Q54AllocationDrop { Retained, Output, Fork };
 
 struct Q54DropAllocationSite {
     uint16_t trigger, operand;
+    uint16_t trigger_left, trigger_right;
     uint32_t q;
-    bool fork;
+    Q54AllocationDrop edge;
 };
 
 constexpr std::array<Q54DropAllocationSite, 5> q54_drop_allocation_sites{{
-    {18, 16, 43, false}, {23, 23, 43, false}, {110, 110, 28, false},
-    {110, 103, 28, true}, {133, 133, 24, false},
+    {18, 16, 16, 17, 43, Q54AllocationDrop::Retained},
+    {23, 23, 21, 22, 43, Q54AllocationDrop::Retained},
+    {110, 110, 108, 109, 28, Q54AllocationDrop::Output},
+    {110, 103, 108, 109, 28, Q54AllocationDrop::Fork},
+    {133, 133, 131, 132, 24, Q54AllocationDrop::Output},
 }};
 
-void check_q54_product_allocation_schedule(const Q54ReorderedAttention& attention) {
-    std::size_t products = 0;
-    for (std::size_t i = 0; i < attention.plan.steps.size(); ++i) {
+void check_q54_product_allocation_schedule(const PackedPlan& canonical, const Q54ReorderedAttention& attention) {
+    const auto order = q54_reordered_attention_order();
+    constexpr auto inputs = 3;
+    constexpr auto slots = Q54AttentionOrder{}.size() + inputs;
+    require(canonical.steps.size() == order.size() && canonical.uses.size() == slots &&
+                attention.plan.steps.size() == order.size() && attention.plan.uses.size() == slots &&
+                attention.modeled.size() == order.size() && attention.post_drops.size() == order.size() &&
+                attention.towers.size() == slots && attention.pre_drop_extra.size() == order.size(),
+            "wrong Q54 allocation schedule size");
+
+    std::array<uint16_t, slots> slot_to_ssa{};
+    std::iota(slot_to_ssa.begin(), slot_to_ssa.begin() + inputs, 0);
+    std::array<Q54AttentionState, slots> states{{{43, 1}, {43, 1}, {24, 1}}};
+    auto uses = canonical.uses;
+    for (std::size_t i = 0; i < inputs; ++i) {
+        require(attention.towers[i] == states[i].towers && attention.plan.uses[i] == uses[i],
+                "wrong Q54 allocation input slot");
+    }
+    auto next_site = q54_allocation_sites.begin();
+    auto next_drop = q54_drop_allocation_sites.begin();
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        const auto slot = i + inputs;
         const auto& step = attention.plan.steps[i];
-        const auto& record = attention.modeled.at(i);
-        if (step.op != PackedOp::Multiply || (record.ssa != 3 && record.left.towers == record.right.towers)) {
-            continue;
+        const auto& record = attention.modeled[i];
+        const auto ssa = record.ssa;
+        require(ssa == order[i], "wrong Q54 allocation SSA order");
+        slot_to_ssa[slot] = ssa;
+        const auto& node = canonical.steps[ssa - inputs];
+        const bool binary = is_binary(node.op);
+        require(step.op == node.op && step.left < slot && slot_to_ssa[step.left] == node.left &&
+                    (binary ? step.rhs < slot && slot_to_ssa[step.rhs] == node.rhs : step.rhs == node.rhs) &&
+                    attention.plan.uses[slot] == uses[ssa],
+                "wrong Q54 allocation canonical edge");
+        const auto left = states[node.left];
+        const auto right = binary ? states[node.rhs] : Q54AttentionState{};
+        const auto q = binary ? std::min(left.towers, right.towers) : left.towers;
+        const bool multiply = node.op == PackedOp::Multiply;
+        const bool product = multiply || node.op == PackedOp::MultiplySlots;
+        // Delay is bound by SSA; unequal bases describe alignment only.
+        const bool delayed = ssa == 3 || ssa == 103 || ssa == 126;
+        if (multiply || (node.op == PackedOp::Add && left.towers != right.towers)) {
+            const auto op = !multiply ? aligned_add : (delayed ? delayed_product : immediate_product);
+            require(next_site != q54_allocation_sites.end() && next_site->ssa == ssa && next_site->op == op &&
+                        next_site->left == node.left && next_site->right == node.rhs &&
+                        left == Q54AttentionState{next_site->left_q, 1} &&
+                        right == Q54AttentionState{next_site->right_q, 1},
+                    "wrong Q54 allocation ciphertext site");
+            ++next_site;
         }
-        const auto& [ssa, left, right, left_q, right_q] = q54_product_allocation_sites.at(products++);
-        const Q54AttentionState raw{std::min(left_q, right_q), 2};
-        require(record.ssa == ssa && step.left == left && step.rhs == right &&
-                    record.left == Q54AttentionState{left_q, 1} && record.right == Q54AttentionState{right_q, 1} &&
-                    record.raw == raw && record.output == raw && attention.post_drops.at(i).operand == 0,
-                "wrong Q54 allocation product site");
+        const Q54AttentionState raw{q, left.degree + product};
+        const auto consume = [&](uint16_t operand) {
+            require(uses[operand] > 0, "wrong Q54 allocation operand use");
+            --uses[operand];
+        };
+        consume(node.left);
+        if (binary) {
+            consume(node.rhs);
+        }
+        bool drop = product && !delayed;
+        PackedPostDrop expected_post;
+        states[ssa] = raw;
+        while (next_drop != q54_drop_allocation_sites.end() && next_drop->trigger == ssa) {
+            const auto& site = *next_drop++;
+            require(node.op == PackedOp::Add && node.left == site.trigger_left && node.rhs == site.trigger_right &&
+                        states[site.operand] == Q54AttentionState{site.q, 2},
+                    "wrong Q54 allocation scheduled drop edge");
+            if (site.edge == Q54AllocationDrop::Output) {
+                drop = true;
+            } else {
+                const auto physical = attention.post_drops[i].operand;
+                const bool fork = site.edge == Q54AllocationDrop::Fork;
+                require(physical >= inputs && physical <= slot && slot_to_ssa[physical] == site.operand &&
+                            attention.post_drops[i].clone == fork && uses[site.operand] == 1,
+                        "wrong Q54 allocation scheduled drop edge");
+                expected_post = {physical, fork};
+                states[site.operand] = {site.q - 1, 1};
+            }
+        }
+        const auto& post = attention.post_drops[i];
+        require(post.operand == expected_post.operand && post.clone == expected_post.clone,
+                "extra Q54 allocation scheduled drop edge");
+        const Q54AttentionState output{q - drop, raw.degree - drop};
+        require(record.left == left && record.right == right && record.raw == raw && record.output == output &&
+                    step.towers == output.towers && attention.towers[slot] == output.towers &&
+                    attention.pre_drop_extra[i] == static_cast<unsigned>(drop),
+                "wrong Q54 allocation modeled state");
+        if (drop) {
+            states[ssa] = output;
+        }
     }
-    require(products == q54_product_allocation_sites.size(), "missing Q54 allocation product site");
-    for (const auto& [trigger, operand, q, fork] : q54_drop_allocation_sites) {
-        const auto& record = attention.modeled.at(operand - 3);
-        const auto& post = attention.post_drops.at(trigger - 3);
-        require(record.ssa == operand && record.raw == Q54AttentionState{q, 2} &&
-                    (post.operand == operand
-                         ? post.clone == fork && record.output == record.raw
-                         : trigger == operand && !fork && record.output == Q54AttentionState{q - 1, 1}),
-                "wrong Q54 allocation drop site");
-    }
+    require(next_site == q54_allocation_sites.end() && next_drop == q54_drop_allocation_sites.end(),
+            "missing Q54 allocation ciphertext site or scheduled drop");
+    require(std::all_of(uses.begin(), uses.end(), [](uint32_t count) { return count == 0; }),
+            "extra Q54 allocation operand use");
+}
+
+void check_q54_allocation_schedule_refusals(const CryptoContext<DCRTPoly>& context, const PackedPlan& canonical,
+                                            const Q54ReorderedAttention& modeled) {
+    const auto refuse = [&](const char* diagnostic, const auto& mutate) {
+        auto wrong = modeled;
+        mutate(wrong);
+        expect_refusal(context, diagnostic, [&] { check_q54_product_allocation_schedule(canonical, wrong); });
+    };
+    refuse("wrong Q54 allocation canonical edge", [](auto& wrong) { wrong.plan.steps[3 - 3].rhs = 0; });
+    // At SSA48, physical slot 35 is canonical SSA47, not canonical SSA35.
+    refuse("wrong Q54 allocation canonical edge", [](auto& wrong) { wrong.plan.steps[48 - 3].rhs = 35; });
+    refuse("wrong Q54 allocation SSA order", [](auto& wrong) { wrong.modeled[68 - 3].ssa = 103; });
+    refuse("wrong Q54 allocation modeled state", [](auto& wrong) {
+        auto& product = wrong.modeled[68 - 3];
+        product.output = product.raw;
+    });
+    refuse("wrong Q54 allocation modeled state", [](auto& wrong) {
+        wrong.modeled[110 - 3].output = wrong.modeled[110 - 3].raw;
+    });
+    refuse("wrong Q54 allocation scheduled drop edge", [](auto& wrong) { wrong.post_drops[18 - 3] = {}; });
+    refuse("wrong Q54 allocation scheduled drop edge", [](auto& wrong) { wrong.post_drops[110 - 3].clone = false; });
+    refuse("extra Q54 allocation scheduled drop edge", [](auto& wrong) {
+        wrong.post_drops[111 - 3] = wrong.post_drops[110 - 3];
+    });
+
+    // The independent census must also reject coordinated canonical/remapped
+    // edits that preserve tower minima and agree about the affected edges.
+    const auto refuse_census = [&](uint16_t ssa, const auto& mutate) {
+        auto original = canonical;
+        auto wrong = modeled;
+        // All of these controls are outside the reordered block.
+        mutate(original.steps[ssa - 3]);
+        mutate(wrong.plan.steps[ssa - 3]);
+        expect_refusal(context, "wrong Q54 allocation ciphertext site",
+                       [&] { check_q54_product_allocation_schedule(original, wrong); });
+    };
+    refuse_census(68, [](auto& step) { step.op = PackedOp::Add; });
+    refuse_census(69, [](auto& step) { step.rhs = 63; });
+    refuse_census(138, [](auto& step) { std::swap(step.left, step.rhs); });
 }
 
 Ciphertext<DCRTPoly> q54_allocation_operand(const CryptoContext<DCRTPoly>& context, const std::string& tag,
@@ -2510,13 +2669,24 @@ Ciphertext<DCRTPoly> q54_allocation_operand(const CryptoContext<DCRTPoly>& conte
     return value;
 }
 
+void drop_q54_allocation_owner(const CryptoContext<DCRTPoly>& context, const CryptoParametersCKKSRNS& params,
+                               const std::string& tag, Ciphertext<DCRTPoly>& value, uint32_t q) {
+    check_q54_attention_owner(context, params, tag, value, {q, 2});
+    context->GetScheme()->ModReduceInternalInPlace(value, 1);
+    const auto divided = params.GetScalingFactorRealBig(54 - q) / params.GetModReduceFactor(q - 1);
+    check_q54_attention_owner(context, params, tag, value, {q - 1, 1}, 1, 2, divided);
+    check_q54_attention_owner(context, params, tag, value, {q - 1, 1});
+}
+
 void check_q54_product_allocation(const CryptoContext<DCRTPoly>& context, const CryptoParametersCKKSRNS& params,
                                   const std::string& tag, const EvalKey<DCRTPoly>& key,
-                                  const Q54ProductAllocationSite& site) {
-    const auto& [ssa, lhs, rhs, left_q, right_q] = site;
+                                  const Q54AllocationSite& site) {
+    const auto& [op, ssa, lhs, rhs, left_q, right_q] = site;
+    const bool drop_output = op == immediate_product;
     const auto q = std::min(left_q, right_q);
     const auto left = q54_allocation_operand(context, tag, lhs, left_q);
-    const auto right = q54_allocation_operand(context, tag, rhs, right_q);
+    const auto distinct = lhs == rhs ? Ciphertext<DCRTPoly>{} : q54_allocation_operand(context, tag, rhs, right_q);
+    const auto& right = distinct ? distinct : left;
     check_q54_attention_owner(context, params, tag, left, {left_q, 1});
     check_q54_attention_owner(context, params, tag, right, {right_q, 1});
     alloc::begin(alloc::Arm::split);
@@ -2532,14 +2702,17 @@ void check_q54_product_allocation(const CryptoContext<DCRTPoly>& context, const 
         check_q54_live_limbs(ids[0], ids[1]);
     }
     const auto alignment = alloc::end_step();
+    require(alignment.limb_births >= (left_q != right_q ? 2 * std::max(left_q, right_q) : 0),
+            "Q54 product allocation misses alignment backing");
 
     alloc::start_step(alloc::Phase::output);
     const auto start = alloc::event();
     auto raw = eval_q54_attention_raw_product(context, aligned && !align_right ? aligned : left,
                                                align_right ? aligned : right, aligned);
     check_q54_attention_owner(context, params, tag, raw, {q, 2}, 1, 3);
-    const auto c0 = q54_limb_ids(raw->GetElements()[0], true, start);
-    const auto c1 = q54_limb_ids(raw->GetElements()[1], true, start);
+    const auto* owner = raw.get();
+    auto c0 = q54_limb_ids(raw->GetElements()[0], true, start);
+    auto c1 = q54_limb_ids(raw->GetElements()[1], true, start);
     const auto c2 = q54_limb_ids(raw->GetElements()[2], true, start);
     check_q54_live_limbs(c0, c1, c2);
     const auto convolution = alloc::end_step();
@@ -2548,6 +2721,10 @@ void check_q54_product_allocation(const CryptoContext<DCRTPoly>& context, const 
     // digit precompute, Ext, retirement, both downs and in-place accumulation.
     alloc::start_step(alloc::Phase::digits);
     split_q54_product_relinearize(raw, key);
+    check_q54_attention_owner(context, params, tag, raw, {q, 2});
+    require(raw.get() == owner && q54_endpoint_ids(raw) == std::array<LimbIds, 2>{c0, c1},
+            "Q54 product switch replaced the retained backing");
+    check_q54_live_limbs(c0, c1);
     const auto switching = alloc::end_step();
     const auto phases = q54_split_phase_births(q);
     const auto min_switch_births = phases[static_cast<std::size_t>(alloc::Phase::digits)] +
@@ -2557,36 +2734,53 @@ void check_q54_product_allocation(const CryptoContext<DCRTPoly>& context, const 
     const auto partitions = (q + 26) / 27;
     const auto ext_limbs = 3 * q + (partitions + 2) * (q + q54_ssa15_p);
 
+    // Live evaluator drops the result before retiring operands or publishing.
+    alloc::Step drop;
+    if (drop_output) {
+        alloc::start_step(alloc::Phase::output);
+        drop_q54_allocation_owner(context, params, tag, raw, q);
+        c0[q - 1] = c1[q - 1] = 0;
+        require(raw.get() == owner && q54_endpoint_ids(raw) == std::array<LimbIds, 2>{c0, c1},
+                "Q54 product drop replaced the retained backing");
+        check_q54_live_limbs(c0, c1);
+        drop = alloc::end_step();
+        require(drop.limb_births >= 2 * (q - 1), "Q54 product allocation misses the output drop temporary");
+    }
+
     alloc::start_step(alloc::Phase::output);
     auto published = std::move(raw);
-    check_q54_attention_owner(context, params, tag, published, {q, 2});
-    require(q54_endpoint_ids(published) == std::array<LimbIds, 2>{c0, c1} &&
+    check_q54_attention_owner(context, params, tag, published, {q - drop_output, 2u - drop_output});
+    require(published.get() == owner && q54_endpoint_ids(published) == std::array<LimbIds, 2>{c0, c1} &&
                 q54_endpoint_ids(left, false) == left_ids && q54_endpoint_ids(right, false) == right_ids,
             "Q54 product allocation changed retained backing");
     check_q54_live_limbs(c0, c1);
     const auto publication = alloc::end_step();
     const auto peak = alloc::seal(alloc::Arm::split);
-    const std::weak_ptr<CiphertextImpl<DCRTPoly>> owner = published;
+    const std::weak_ptr<CiphertextImpl<DCRTPoly>> publication_owner = published;
     published.reset();
-    require(owner.expired(), "Q54 product publication survived retirement");
+    require(publication_owner.expired(), "Q54 product publication survived retirement");
     alloc::require_retired(alloc::Arm::split);
     require(switching.limb_births >= min_switch_births &&
                 switching.peak >= alloc::fixed_bytes + ext_limbs * alloc::mib,
             "Q54 product allocation misses HYBRID extension or down coverage");
-    require(peak == std::max({alignment.peak, convolution.peak, switching.peak, publication.peak}),
+    require(peak == std::max({alignment.peak, convolution.peak, switching.peak, drop.peak, publication.peak}),
             "Q54 product allocation peak escaped measured windows");
     require(alloc::joint_attention_scratch_fits(peak), "Q54 product and retained RMS audit exceed 416 MiB scratch");
-    std::printf("Q54 product allocation ssa=%u left_q=%u right_q=%u alignment=%zu raw=%zu switch=%zu publication=%zu "
-                "switch_limb_births=%zu observer_bytes=%zu arena_bytes=%zu evaluator_bytes=%zu "
-                "rms_audit_bytes=%zu joint_peak=%zu cap=%zu\n",
-                ssa, left_q, right_q, alignment.peak, convolution.peak, switching.peak, publication.peak,
-                switching.limb_births, alloc::observer_bytes, alloc::arena_bytes, alloc::evaluator_bytes,
-                alloc::persistent_rms_audit_bytes, peak + alloc::persistent_rms_audit_bytes, alloc::scratch_cap);
+    std::printf("Q54 product allocation ssa=%u left=%u right=%u left_q=%u right_q=%u drop_output=%u "
+                 "alignment=%zu raw=%zu switch=%zu drop=%zu publication=%zu "
+                 "switch_limb_births=%zu drop_limb_births=%zu observer_bytes=%zu arena_bytes=%zu evaluator_bytes=%zu "
+                 "rms_audit_bytes=%zu joint_peak=%zu cap=%zu\n",
+                 ssa, lhs, rhs, left_q, right_q, static_cast<unsigned>(drop_output),
+                 alignment.peak, convolution.peak, switching.peak, drop.peak, publication.peak,
+                 switching.limb_births, drop.limb_births, alloc::observer_bytes, alloc::arena_bytes, alloc::evaluator_bytes,
+                 alloc::persistent_rms_audit_bytes, peak + alloc::persistent_rms_audit_bytes, alloc::scratch_cap);
 }
 
 void check_q54_drop_allocation(const CryptoContext<DCRTPoly>& context, const CryptoParametersCKKSRNS& params,
                                const std::string& tag, const Q54DropAllocationSite& site) {
-    const auto& [trigger, operand, q, fork] = site;
+    const auto trigger = site.trigger, operand = site.operand;
+    const auto q = site.q;
+    const bool fork = site.edge == Q54AllocationDrop::Fork;
     auto value = q54_allocation_operand(context, tag, operand, q);
     value->SetNoiseScaleDeg(2);
     value->SetScalingFactor(params.GetScalingFactorRealBig(54 - q));
@@ -2595,9 +2789,10 @@ void check_q54_drop_allocation(const CryptoContext<DCRTPoly>& context, const Cry
     const std::weak_ptr<CiphertextImpl<DCRTPoly>> original = value;
     const auto original_ids = q54_endpoint_ids(value, false);
     alloc::start_step(alloc::Phase::output);
-    auto next = fork ? value->Clone() : std::move(value);
+    auto clone_owner = fork ? value->Clone() : Ciphertext<DCRTPoly>{};
+    auto& next = fork ? clone_owner : value;
+    const auto* predecessor = next.get();
     auto retained = q54_endpoint_ids(next, fork);
-    check_q54_attention_owner(context, params, tag, next, {q, 2});
     if (fork) {
         require(q54_endpoint_ids(value, false) == original_ids, "Q54 fork changed original backing");
         check_q54_live_limbs(retained[0], retained[1]);
@@ -2605,13 +2800,14 @@ void check_q54_drop_allocation(const CryptoContext<DCRTPoly>& context, const Cry
     const auto clone = alloc::end_step();
 
     alloc::start_step(alloc::Phase::output);
-    context->GetScheme()->ModReduceInternalInPlace(next, 1);
-    const auto divided = params.GetScalingFactorRealBig(54 - q) / params.GetModReduceFactor(q - 1);
-    check_q54_attention_owner(context, params, tag, next, {q - 1, 1}, 1, 2, divided);
-    check_q54_attention_owner(context, params, tag, next, {q - 1, 1});
+    drop_q54_allocation_owner(context, params, tag, next, q);
     retained[0][q - 1] = retained[1][q - 1] = 0;
-    value = std::move(next);
-    require(q54_endpoint_ids(value, fork) == retained && original.expired() == fork,
+    if (fork) {
+        check_q54_attention_owner(context, params, tag, value, {q, 2});
+        require(q54_endpoint_ids(value, false) == original_ids, "Q54 fork mutated the predecessor");
+        value = std::move(clone_owner);
+    }
+    require(value.get() == predecessor && q54_endpoint_ids(value, fork) == retained && original.expired() == fork,
             "Q54 drop allocation changed backing or retained the fork predecessor");
     if (fork) {
         check_q54_live_limbs(retained[0], retained[1]);
@@ -2620,7 +2816,9 @@ void check_q54_drop_allocation(const CryptoContext<DCRTPoly>& context, const Cry
     }
     const auto drop = alloc::end_step();
     const auto peak = alloc::seal(alloc::Arm::split);
+    const std::weak_ptr<CiphertextImpl<DCRTPoly>> publication_owner = value;
     value.reset();
+    require(publication_owner.expired(), "Q54 scheduled drop publication survived retirement");
     alloc::require_retired(alloc::Arm::split);
     // Each component rewrites Q-1 retained limbs using a fresh coefficient
     // temporary, after moving the last limb out of the polynomial.
@@ -2628,10 +2826,56 @@ void check_q54_drop_allocation(const CryptoContext<DCRTPoly>& context, const Cry
                 drop.limb_births >= 2 * (q - 1),
             "Q54 allocation misses the scheduled clone or drop temporary");
     require(alloc::joint_attention_scratch_fits(peak), "Q54 drop and retained RMS audit exceed 416 MiB scratch");
-    std::printf("Q54 scheduled drop allocation trigger=%u operand=%u q=%u fork=%u clone_peak=%zu drop_peak=%zu "
+    std::printf("Q54 scheduled drop allocation trigger=%u operand=%u q=%u fork=%u output=%u clone_peak=%zu drop_peak=%zu "
                 "rms_audit_bytes=%zu joint_peak=%zu cap=%zu\n",
-                trigger, operand, q, static_cast<unsigned>(fork), clone.peak, drop.peak, alloc::persistent_rms_audit_bytes,
-                peak + alloc::persistent_rms_audit_bytes, alloc::scratch_cap);
+                 trigger, operand, q, static_cast<unsigned>(fork),
+                 static_cast<unsigned>(site.edge == Q54AllocationDrop::Output),
+                 clone.peak, drop.peak, alloc::persistent_rms_audit_bytes,
+                 peak + alloc::persistent_rms_audit_bytes, alloc::scratch_cap);
+}
+
+void check_q54_aligned_add_allocation(const CryptoContext<DCRTPoly>& context, const CryptoParametersCKKSRNS& params,
+                                      const std::string& tag, const Q54AllocationSite& site) {
+    // All five generated aligned adds have the higher basis on the left.
+    require(site.left_q > site.right_q, "wrong Q54 allocation aligned add direction");
+    const auto left = q54_allocation_operand(context, tag, site.left, site.left_q);
+    const auto right = q54_allocation_operand(context, tag, site.right, site.right_q);
+    check_q54_attention_owner(context, params, tag, left, {site.left_q, 1});
+    check_q54_attention_owner(context, params, tag, right, {site.right_q, 1});
+    const auto q = site.right_q;
+    alloc::begin(alloc::Arm::split);
+    const auto left_ids = q54_endpoint_ids(left, false);
+    const auto right_ids = q54_endpoint_ids(right, false);
+    alloc::start_step(alloc::Phase::output);
+    auto aligned = align_q54_attention_operand(context, params, tag, left, site.left_q, q);
+    const auto aligned_ids = q54_endpoint_ids(aligned);
+    const auto* alignment_owner = aligned.get();
+    check_q54_live_limbs(aligned_ids[0], aligned_ids[1]);
+    const auto alignment = alloc::end_step();
+
+    alloc::start_step(alloc::Phase::output);
+    context->EvalAddInPlace(aligned, right);
+    auto published = std::move(aligned);
+    check_q54_attention_owner(context, params, tag, published, {q, 1});
+    require(published.get() == alignment_owner && q54_endpoint_ids(published) == aligned_ids &&
+                q54_endpoint_ids(left, false) == left_ids && q54_endpoint_ids(right, false) == right_ids,
+            "Q54 aligned add changed retained backing");
+    check_q54_live_limbs(aligned_ids[0], aligned_ids[1]);
+    const auto add = alloc::end_step();
+    const auto peak = alloc::seal(alloc::Arm::split);
+    const std::weak_ptr<CiphertextImpl<DCRTPoly>> publication_owner = published;
+    published.reset();
+    require(publication_owner.expired(), "Q54 aligned add publication survived retirement");
+    alloc::require_retired(alloc::Arm::split);
+    require(peak == std::max(alignment.peak, add.peak) && alignment.limb_births >= 2 * site.left_q,
+            "Q54 aligned add allocation misses alignment or add coverage");
+    require(alloc::joint_attention_scratch_fits(peak), "Q54 aligned add and retained RMS audit exceed 416 MiB scratch");
+    std::printf("Q54 aligned add allocation ssa=%u left=%u right=%u left_q=%u right_q=%u "
+                "alignment=%zu add=%zu alignment_limb_births=%zu add_limb_births=%zu "
+                "rms_audit_bytes=%zu joint_peak=%zu cap=%zu\n",
+                 site.ssa, site.left, site.right, site.left_q, site.right_q,
+                 alignment.peak, add.peak, alignment.limb_births, add.limb_births, alloc::persistent_rms_audit_bytes,
+                 peak + alloc::persistent_rms_audit_bytes, alloc::scratch_cap);
 }
 
 void check_q54_modeled_product_allocations(const char* plan_path, const CryptoContext<DCRTPoly>& context) {
@@ -2644,23 +2888,40 @@ void check_q54_modeled_product_allocations(const char* plan_path, const CryptoCo
         check_generated_plan(plan, context);
         check_q54_bound_parameters(plan, context);
         for (const auto& attention : plan.attention) {
-            check_q54_product_allocation_schedule(
-                remap_q54_delayed_attention(attention, q54_reordered_attention_order(), true));
+            const auto modeled = remap_q54_delayed_attention(attention, q54_reordered_attention_order(), true);
+            check_q54_product_allocation_schedule(attention, modeled);
+            check_q54_allocation_schedule_refusals(context, attention, modeled);
         }
     }  // Retire parsed plans before enabling allocation tracking.
     const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const std::string tag(32, 'a');
     alloc::enable();
-    {
-        // Public deterministic polynomials; no generated secret, stock result, or registry.
-        const auto key = q54_public_hybrid_key(context, *params, tag);
-        for (const auto& site : q54_product_allocation_sites) {
+    // Public deterministic polynomials; no generated secret, stock result, or registry.
+    auto key = q54_public_hybrid_key(context, *params, tag);
+    for (const auto& site : q54_allocation_sites) {
+        if (site.op == delayed_product) {
             check_q54_product_allocation(context, *params, tag, key, site);
         }
     }
     for (const auto& site : q54_drop_allocation_sites) {
         check_q54_drop_allocation(context, *params, tag, site);
     }
+    // Exact census above covers every site. Measure the first occurrence of
+    // each remaining allocation shape, retaining operand order and aliasing.
+    for (auto site = q54_allocation_sites.begin(); site != q54_allocation_sites.end(); ++site) {
+        if (site->op == delayed_product ||
+            std::any_of(q54_allocation_sites.begin(), site, [&](const auto& earlier) {
+                return earlier.shape() == site->shape();
+            })) {
+            continue;
+        }
+        if (site->op == immediate_product) {
+            check_q54_product_allocation(context, *params, tag, key, *site);
+        } else {
+            check_q54_aligned_add_allocation(context, *params, tag, *site);
+        }
+    }
+    key.reset();
     alloc::disable();
     check_no_keys(context);
 }
