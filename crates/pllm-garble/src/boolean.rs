@@ -1721,6 +1721,7 @@ mod tests {
         struct Admission {
             context: Context,
             capsule_digest: [u8; 32],
+            successor_inputs: usize,
         }
 
         fn issue(
@@ -1748,6 +1749,7 @@ mod tests {
             let admission = Admission {
                 context,
                 capsule_digest: capsule_digest(&digest, &capsule),
+                successor_inputs: successor.input_encodings.len(),
             };
             (Some(admission), capsule)
         }
@@ -1766,7 +1768,7 @@ mod tests {
                 || predecessor.circuit_id != context.predecessor
                 || successor.issuance_id() != context.successor
                 || predecessor.labels.len() != 1
-                || successor.input_count != 1
+                || successor.input_count != issued.successor_inputs
                 || context.output_position != 0
                 || context.input_position != 0
             {
@@ -1807,12 +1809,19 @@ mod tests {
         }
 
         fn fixture(x: bool, y: bool) -> Fixture {
+            fixture_with_successor(x, y, successor()).0
+        }
+
+        fn fixture_with_successor(
+            x: bool,
+            y: bool,
+            (next_client, successor): (BooleanCircuitClient, BooleanCircuitProgram),
+        ) -> (Fixture, SharedInputEncodings) {
             let mut builder = BooleanCircuitBuilder::new().unwrap();
             let left = builder.input().unwrap();
             let right = builder.input().unwrap();
             let and = builder.and(left, right).unwrap();
             let (client, predecessor) = builder.finish(&[and]).unwrap();
-            let (next_client, successor) = successor();
             let mut cohort = [0; 32];
             getrandom::fill(&mut cohort).unwrap();
             let context = Context {
@@ -1844,19 +1853,30 @@ mod tests {
             };
             drop(client);
             let (next_inputs, final_decoder) = next_client.into_shared_parts();
-            drop(next_inputs);
             let output = predecessor.evaluate(inputs).unwrap();
-            Fixture {
-                context,
-                admission,
-                capsule,
-                output,
-                successor,
-                final_decoder,
-            }
+            (
+                Fixture {
+                    context,
+                    admission,
+                    capsule,
+                    output,
+                    successor,
+                    final_decoder,
+                },
+                next_inputs,
+            )
         }
 
-        fn run(mut fixture: Fixture) -> Result<Vec<bool>, &'static str> {
+        fn link_once(
+            mut fixture: Fixture,
+        ) -> Result<
+            (
+                BooleanCircuitInputs,
+                BooleanCircuitProgram,
+                SharedOutputDecoder,
+            ),
+            &'static str,
+        > {
             // Keep only a duplicate of the same active output for the replay
             // assertion; the fixture never supplies an alternate encoding.
             let replay = BooleanCircuitOutputs {
@@ -1881,8 +1901,12 @@ mod tests {
                 .err(),
                 Some("edge retired"),
             );
-            let final_output = fixture.successor.evaluate(linked?).unwrap();
-            Ok(fixture.final_decoder.decode(final_output).unwrap())
+            Ok((linked?, fixture.successor, fixture.final_decoder))
+        }
+
+        fn run(fixture: Fixture) -> Result<Vec<bool>, &'static str> {
+            let (linked, successor, decoder) = link_once(fixture)?;
+            Ok(decoder.decode(successor.evaluate(linked).unwrap()).unwrap())
         }
 
         #[test]
@@ -1892,6 +1916,54 @@ mod tests {
                     assert_eq!(run(fixture(x, y)), Ok(vec![!(x && y)]));
                 }
             }
+        }
+
+        #[test]
+        fn carried_bit_xor_owner_pad_has_ambiguous_terminal_bits() {
+            let mut terminal_bits = [[false; 2]; 2];
+            let mut public_schedule = None;
+            // Enumerate independent bit/pad choices, with fresh garblings and
+            // one-use admission per case. This tests the fixture's role
+            // inputs and output ambiguity, not garbled-circuit privacy.
+            for (bit, row) in [false, true].into_iter().zip(&mut terminal_bits) {
+                for (pad, terminal_bit) in [false, true].into_iter().zip(row) {
+                    let mut builder = BooleanCircuitBuilder::new().unwrap();
+                    let carry_wire = builder.input().unwrap();
+                    let pad_wire = builder.input().unwrap();
+                    let masked_wire = builder.xor(carry_wire, pad_wire).unwrap();
+                    let next = builder.finish(&[masked_wire]).unwrap();
+                    let (fixture, owner_inputs) = fixture_with_successor(bit, true, next);
+                    let (mut linked, evaluator, decoder) = link_once(fixture).unwrap();
+                    assert_eq!(linked.circuit_id, owner_inputs.id());
+
+                    // Use the same role-local active-label encoder as the
+                    // shared-circuit sender. Audit in the harness before
+                    // dropping the owner's pairs and passing the frame.
+                    let carry = BooleanLabel(owner_inputs.encode(0, bit).unwrap());
+                    let active_pad = BooleanLabel(owner_inputs.encode(1, pad).unwrap());
+                    linked.labels.push(active_pad.clone());
+                    assert!(linked.labels == [carry, active_pad]);
+                    for (index, inactive_bit) in [(0, !bit), (1, !pad)] {
+                        let inactive =
+                            BooleanLabel(owner_inputs.encode(index, inactive_bit).unwrap());
+                        assert!(!linked.labels.contains(&inactive));
+                    }
+                    drop(owner_inputs);
+
+                    let digest = evaluator.public_schedule_digest();
+                    assert_eq!(digest, *public_schedule.get_or_insert(digest));
+                    let outputs = evaluator.evaluate(linked).unwrap();
+                    // Terminal receives one active output and the existing
+                    // output commitments; no input label or pad is handed off.
+                    assert_eq!(outputs.labels.len(), 1);
+                    assert_eq!(decoder.commitments.len(), 1);
+                    let decoded = decoder.decode(outputs).unwrap();
+                    assert_eq!(decoded, [bit ^ pad]);
+                    *terminal_bit = decoded[0];
+                }
+            }
+            assert_eq!(terminal_bits[0][0], terminal_bits[1][1]);
+            assert_eq!(terminal_bits[0][1], terminal_bits[1][0]);
         }
 
         #[test]
