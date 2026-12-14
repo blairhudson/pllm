@@ -304,6 +304,25 @@ already exceeds the `8.4e-6` V pilot, tightening the RMS error alone cannot
 certify that pilot with this calculation. A pilot miss does not change
 the clear replay status or demonstrate a measured encrypted failure.
 
+Launcher `04a28b40` with frozen root `86377032` passed binding and both
+supervised K4 replays with `--qkv-envelope`. Each returned
+`delayed-clear-pass` for six rows and 24,576 terminal slots, reproducing
+the clear and RMS bounds above. The trained invocation exited zero with
+empty stderr after worker retirement. The five maxima below are integers
+in units of `1e-15`.
+
+| Input | V with zero incoming error | V with RMS error | Global KV error | Clear V extent | Clear KV extent |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Generated seed 643 | 5832650863 | 51791699659 | 101716971178 | 758471128127670 | 2081442103762326 |
+| Trained layer 0 | 5094942237 | 9194944652 | 110506747584 | 304634720141883 | 130393770696242882 |
+
+For trained inputs, the zero-incoming-error bound is below the V pilot
+but the bound with RMS error is 9.46% above it. The maxima need not occur
+at the same slot. The generated repack calculation assumes a clear KV
+extent of at most `2.1`; the trained upper bound is `130.394` rounded up.
+Mask errors can leak K into V even at nominally zero mask entries, so
+the trained repack calculation needs the full KV extent.
+
 ## Six-row comparison fixture on main
 
 `openfhe_six_row_comparison.py` takes one already-issued descriptor tuple,
