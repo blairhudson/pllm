@@ -499,6 +499,7 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
 ])
 def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
     from examples.benchmarks import openfhe_ckks_continuation as ckks
+    from examples.benchmarks import openfhe_six_row_comparison as comparison
     from pllm.runtime import benchmark_resources
 
     fresh_tail = profile in {"fresh", "diagnostic"}
@@ -516,7 +517,9 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
     def pin(data):
         return len(data), sha256(data).hexdigest(), blake2b(data, digest_size=32).hexdigest()
 
-    fixture, plan = b"fixture bytes", b"plan bytes"
+    request = comparison._generated_delayed_comparison() if delayed_attention else None
+    fixture = request.fixture if delayed_attention else b"fixture bytes"
+    plan = b"plan bytes"
     monkeypatch.setattr(upstream, "_FRESH_TAIL_FIXTURE_PIN" if fresh_tail else "_CLIENT_PIN", pin(fixture))
     monkeypatch.setattr(upstream, "_FRESH_TAIL_PLAN_PIN" if fresh_tail else "_PROVIDER_PIN", pin(plan))
     monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
@@ -580,7 +583,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
             raise BrokenPipeError("broken fixture pipe")
         if writes == 1:
             raise BlockingIOError
-        count = min(3, len(view))
+        count = min(roles._Q54_IO_CHUNK if delayed_attention else 3, len(view))
         sent.extend(view[:count])
         return count
 
@@ -718,6 +721,11 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
                                "client_slot_workspace": 3 * expected_size + 1 + (32 << 10)
                                - int(fault == "unpriced_slots")},
              "minimum_scratch_disk_bytes": 4096, "memory": {}}
+    if delayed_attention:
+        buffers = upstream._delayed_comparison_buffers()
+        quote.update(client_reply_staging_bytes=roles._q54_reply_staging(expected_size, 0),
+                     client_comparison_bytes=buffers,
+                     allowance_bytes={"delayed_comparison_workspace": sum(buffers.values())})
 
     def run_roles():
         def measure(resources):
@@ -728,17 +736,17 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
                     deadline=resources.child_work_deadline(90), assessment_bytes=0, fresh_tail=fresh_tail,
                     rotation_parity=rotation_parity,
                     diagnostics=diagnostics, fourfold=fourfold, early_value=early_value,
-                    delayed_attention=delayed_attention,
+                    delayed_attention=delayed_attention, _comparison=request,
                 )
                 if delayed_attention:
                     assert type(result) is roles._Q54DelayedResult
-                    frame = result._take_frame()
+                    frame = result._take_frame(request._launch_identity)
                     assert len(frame) == 295_008
                     assert frame[:196_608] == terminals
                     assert frame[196_608:294_912] == residuals
                     assert frame[294_912:] == trailer
                     with pytest.raises(ValueError, match="delayed result already consumed"):
-                        result._take_frame()
+                        result._take_frame(request._launch_identity)
                     result = True
             return {"result": result}
 

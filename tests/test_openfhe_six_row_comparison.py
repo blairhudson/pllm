@@ -52,8 +52,9 @@ def test_generated_clear_replay_exercises_both_comparison_criteria():
     assert report["comparison_pass"] is True  # CPU arithmetic, not encrypted execution.
 
 
-def test_delayed_result_assesses_semantic_units_and_returns_only_metrics():
-    request = comparison.generated_comparison()
+@pytest.mark.parametrize("scaled_wrong", [None, "residual", "mlp"])
+def test_delayed_result_assesses_semantic_units_and_returns_only_metrics(scaled_wrong):
+    request = comparison._generated_delayed_comparison()
     staged, binding, skip = upstream._generated_composition_operands()
     candidate = upstream._checked_generated_candidate(staged, binding, skip)
     _, boxes = upstream._replay_candidate(
@@ -61,21 +62,42 @@ def test_delayed_result_assesses_semantic_units_and_returns_only_metrics():
     )
     residuals = upstream._residual_midpoints(tuple(box for _, box in boxes))
     terminals = upstream._q54_fourfold_terminals(candidate.tail_plan, residuals)
-    # Encrypted residual padding carries decode noise; active row L2 is unchanged.
+    for owned, actual in zip(request._delayed_clear, terminals, strict=True):
+        np.testing.assert_array_equal(owned, actual)
+
+    # The client already supplies semantic units for Q20 and MLP; RMS is unchanged.
+    if scaled_wrong == "residual":
+        residuals[2][:] *= 4
+    elif scaled_wrong == "mlp":
+        terminals[2][1] *= 4
     residuals[2][-1] = 1e-7
+    terminals[2][1, -1] = 1e-7
     diagnostics = b"".join(
         pack("<diBBBB", 2.0**42, 20 + phase, 1, phase, terminal, level)
         for phase in range(3) for terminal, level in enumerate((44, 52))
     )
-    result = roles._Q54DelayedResult(b"".join(value.tobytes() for value in (*terminals, *residuals)) + diagnostics)
-    report = request._assess_delayed_result(result, clear_terminals=terminals)
-    assert report["comparison_pass"] is True
-    assert [row["position"] for row in report["decoded_residuals"]] == list(observer.POSITIONS)
-    assert report["decode_noise_diagnostics"]["phases"][2]["mlp"]["log_error"] == 22
-    with pytest.raises(ValueError, match="already consumed"):
+    with request._delayed_launch(request.fixture) as identity:
+        result = roles._Q54DelayedResult(
+            identity, b"".join(value.tobytes() for value in (*terminals, *residuals)) + diagnostics,
+        )
+    # Substituting the decoded output for clear would zero the padding diagnostics.
+    with pytest.raises(TypeError, match="unexpected keyword argument 'clear_terminals'"):
         request._assess_delayed_result(result, clear_terminals=terminals)
+    report = request._assess_delayed_result(result)
+    assert report["comparison_pass"] is (scaled_wrong is None)
+    assert report["residual_below_0_001"] is (scaled_wrong != "residual")
+    assert report["terminal_numeric_pass"] is (scaled_wrong != "mlp")
+    assert all(phase["rms_pass"] for phase in report["decoded_terminals"])
+    assert [row["position"] for row in report["decoded_residuals"]] == list(observer.POSITIONS)
+    noise = report["decode_noise_diagnostics"]["phases"][2]
+    assert noise["mlp"]["log_error"] == 22
+    assert noise["mlp"]["padding_columns_4_to_31_rms"] == pytest.approx(1e-7 / np.sqrt(128 * 28))
+    assert noise["rms"]["padding_columns_4_to_31_rms"] == 0
+    assert noise["mlp"]["estimated_injected_real_slot_rms"] == noise["rms"]["estimated_injected_real_slot_rms"] / 4
     with pytest.raises(ValueError, match="already consumed"):
-        result._take_frame()
+        request._assess_delayed_result(result)
+    with pytest.raises(ValueError, match="already consumed"):
+        result._take_frame(identity)
 
 
 def test_swapped_terminals_fail_and_malformed_reply_consumes_comparison():

@@ -1,7 +1,7 @@
 """Local two-role driver for OpenFHE refresh conformance."""
 
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from hashlib import blake2b, sha256
 import json
 import math
@@ -52,6 +52,7 @@ _Q54_RESIDUAL_BYTES = 3 * 4_096 * 8
 _Q54_DIAGNOSTIC_RECORD = Struct("<diBBBB")
 _Q54_DIAGNOSTIC_BYTES = 6 * _Q54_DIAGNOSTIC_RECORD.size
 _Q54_IO_CHUNK = 64 << 10
+_Q54_CLIENT_SLOT_WORKSPACE = 1 << 20
 
 
 def _q54_result_layout(mode):
@@ -67,18 +68,36 @@ def _q54_result_layout(mode):
     raise ValueError("generated Q54 requires only --packed-inputs and an exact generated Q54 selector")
 
 
+def _q54_reply_staging(result_bytes, assessment_bytes):
+    return {
+        "native_result": result_bytes,
+        "parent_receive_with_overflow_byte": result_bytes + 1,
+        "immutable_handoff": result_bytes,
+        "native_slot_vector": 32 << 10,
+        "assessment": assessment_bytes,
+    }
+
+
 class _Q54DelayedResult:
     """Private immutable stdout frame, available to one assessment attempt."""
 
-    def __init__(self, frame):
-        self._lock = Lock()
-        self._frame = frame
+    __slots__ = ("_lock", "_pending")
 
-    def _take_frame(self):
+    def __init__(self, identity, frame):
+        self._lock = Lock()
+        self._pending = identity, frame
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("generated Q54 delayed result cannot be copied or serialized")
+
+    def _take_frame(self, identity):
         with self._lock:
-            frame, self._frame = self._frame, None
-        if frame is None:
+            pending, self._pending = self._pending, None
+        if pending is None:
             raise ValueError("generated Q54 delayed result already consumed")
+        issued, frame = pending
+        if identity is None or identity is not issued:
+            raise ValueError("generated Q54 delayed result belongs to a different launch")
         return frame
 
 
@@ -462,59 +481,73 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
 
 def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, resources, deadline,
                              assessment_bytes, fresh_tail=False, diagnostics=False, balanced_mlp=False,
-                             rotation_parity=False, fourfold=False, early_value=False, delayed_attention=False):
+                             rotation_parity=False, fourfold=False, early_value=False, delayed_attention=False,
+                             _comparison=None):
     """Return private legacy slots or a one-shot delayed result to the scope owner."""
     import numpy as np
 
     from examples.benchmarks.openfhe_fixed_upstream import (
-        _CLIENT_PIN, _FRESH_TAIL_FIXTURE_PIN, _FRESH_TAIL_PLAN_PIN, _PROVIDER_PIN, _require_generated_payload,
+        _CLIENT_PIN, _FRESH_TAIL_FIXTURE_PIN, _FRESH_TAIL_PLAN_PIN, _PROVIDER_PIN,
+        _delayed_comparison_buffers, _require_generated_payload,
     )
 
-    if sys.platform != "darwin" or type(deadline) not in (int, float) or not 0 < deadline < float("inf"):
-        raise ValueError("generated Q54 requires Darwin and a shared resource deadline")
-    if type(fixture) is not bytes:
-        raise ValueError("generated Q54 requires an immutable client fixture")
     selector = _q54_selector(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold,
                              early_value, delayed_attention)
-    fixture_pin, plan_pin = (_FRESH_TAIL_FIXTURE_PIN, _FRESH_TAIL_PLAN_PIN) if fresh_tail else (_CLIENT_PIN, _PROVIDER_PIN)
-    _require_generated_payload(fixture, fixture_pin, "client fixture")
-    # Four Darwin pipe queues at a conservative 512 KiB each (XNU's
-    # BIG_PIPE_SIZE is 64 KiB), plus 64 KiB for native stream/codec buffers
-    # and 8 KiB for the bounded client stdout stream.
-    # Plan hashing uses one 64 KiB chunk in the existing parent plan charge.
-    # Slots include native staging, the parent's private overflow byte,
-    # the immutable handoff copy and one native 32 KiB operand/slot vector.
-    common = quote["common_bytes"]
-    transport = 4 * (512 << 10) + _Q54_IO_CHUNK + (8 << 10)
-    diagnostic_offset, result_bytes = _q54_result_layout(selector)
-    slots = 3 * result_bytes + 1 + (32 << 10)
-    if transport > common["pipe_buffers"] or slots + assessment_bytes > common["client_slot_workspace"]:
-        raise ValueError("generated Q54 role buffers exceed the quoted allowances")
-
-    mode = {"fresh_tail": True} if fresh_tail else {}
-    if diagnostics:
-        mode["diagnostics"] = True
-    if balanced_mlp:
-        mode["balanced_mlp"] = True
-    if rotation_parity:
-        mode["rotation_parity"] = True
-    if fourfold:
-        mode["fourfold"] = True
-    if early_value:
-        mode["early_value"] = True
+    launch = nullcontext()
     if delayed_attention:
-        mode["delayed_attention"] = True
-    staged = _measure_generated_q54_roles(
-        probe, fixture, plan_path, scratch_fd, plan_pin, quote["minimum_scratch_disk_bytes"],
-        resources, deadline, **mode,
-    )
-    if len(staged) != result_bytes + 1:
-        raise ValueError("invalid staged generated Q54 result size")
-    frame = memoryview(staged).toreadonly()
-    if selector == _GENERATED_Q54_DELAYED_ATTENTION_MODE:
-        return _Q54DelayedResult(bytes(frame[:result_bytes]))
-    slots = np.frombuffer(frame[:_Q54_RESULT_BYTES], dtype="<f8")
-    return (slots, frame[diagnostic_offset:result_bytes]) if diagnostics else slots
+        from examples.benchmarks.openfhe_six_row_comparison import SixRowComparison
+
+        if type(_comparison) is not SixRowComparison:
+            raise ValueError("generated Q54 delayed attention requires a private comparison")
+        launch = _comparison._delayed_launch(fixture)
+    elif _comparison is not None:
+        raise ValueError("generated Q54 private comparison requires delayed attention")
+
+    with launch as identity:
+        if sys.platform != "darwin" or type(deadline) not in (int, float) or not 0 < deadline < float("inf"):
+            raise ValueError("generated Q54 requires Darwin and a shared resource deadline")
+        if type(fixture) is not bytes:
+            raise ValueError("generated Q54 requires an immutable client fixture")
+        fixture_pin, plan_pin = ((_FRESH_TAIL_FIXTURE_PIN, _FRESH_TAIL_PLAN_PIN) if fresh_tail else
+                                 (_CLIENT_PIN, _PROVIDER_PIN))
+        _require_generated_payload(fixture, fixture_pin, "client fixture")
+        # Four Darwin pipe queues at a conservative 512 KiB each, plus
+        # 64 KiB native stream/codec buffers and 8 KiB client stdout stream.
+        # Slots cover native staging, parent receive plus overflow byte,
+        # immutable handoff and one native 32 KiB slot vector.
+        common = quote["common_bytes"]
+        transport = 4 * (512 << 10) + _Q54_IO_CHUNK + (8 << 10)
+        diagnostic_offset, result_bytes = _q54_result_layout(selector)
+        staging = _q54_reply_staging(result_bytes, assessment_bytes)
+        if (type(assessment_bytes) is not int or assessment_bytes < 0
+                or transport > common["pipe_buffers"]
+                or sum(staging.values()) > common["client_slot_workspace"]):
+            raise ValueError("generated Q54 role buffers exceed the quoted allowances")
+        if delayed_attention:
+            buffers = _delayed_comparison_buffers()
+            if (type(common["client_slot_workspace"]) is not int or type(common["pipe_buffers"]) is not int
+                    or common["client_slot_workspace"] > _Q54_CLIENT_SLOT_WORKSPACE
+                    or quote.get("client_reply_staging_bytes") != staging
+                    or quote.get("client_comparison_bytes") != buffers
+                    or quote.get("allowance_bytes", {}).get("delayed_comparison_workspace") != sum(buffers.values())):
+                raise ValueError("generated Q54 delayed comparison exceeds the quoted allowances")
+
+        mode = {key: True for key, enabled in (
+            ("fresh_tail", fresh_tail), ("diagnostics", diagnostics), ("balanced_mlp", balanced_mlp),
+            ("rotation_parity", rotation_parity), ("fourfold", fourfold), ("early_value", early_value),
+            ("delayed_attention", delayed_attention),
+        ) if enabled}
+        staged = _measure_generated_q54_roles(
+            probe, fixture, plan_path, scratch_fd, plan_pin, quote["minimum_scratch_disk_bytes"],
+            resources, deadline, **mode,
+        )
+        if len(staged) != result_bytes + 1:
+            raise ValueError("invalid staged generated Q54 result size")
+        frame = memoryview(staged).toreadonly()
+        if delayed_attention:
+            return _Q54DelayedResult(identity, bytes(frame[:result_bytes]))
+        slots = np.frombuffer(frame[:_Q54_RESULT_BYTES], dtype="<f8")
+        return (slots, frame[diagnostic_offset:result_bytes]) if diagnostics else slots
 
 
 def _q54_selector(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, delayed_attention):

@@ -1,9 +1,10 @@
 """CPU fixture and private assessment for one fixed Q54 4/1/1 request.
 
-No checkpoint reader or role launcher. A future caller must own verified
-source issuance, native request/reply custody and final report publication.
+The role driver owns transport. The delayed comparison only binds its private
+Python handoff; launch identity does not authenticate native arithmetic.
 """
 
+from contextlib import contextmanager
 from fractions import Fraction
 from hashlib import sha256
 from math import prod
@@ -20,10 +21,14 @@ from examples.benchmarks import openfhe_six_row_observer as observer
 class SixRowComparison:
     """Own the fixture and private references until one assessment attempt."""
 
-    def __init__(self, staged, binding, skip):
+    __slots__ = ("_fixture", "_source_sha256", "_candidate_sha256", "_lock", "_pending",
+                 "_delayed_clear", "_launch_identity")
+
+    def __init__(self, staged, binding, skip, *, _delayed=False):
         # Use one owned snapshot for every arm, including the ideal tail.
         staged = (*source._bind(staged, binding), source.EPSILON, source.THETA)
-        candidate = upstream._candidate(staged, binding, skip, tail_profile=upstream.TailProfile.CONTINUATION_PRE64)
+        candidate = (upstream._checked_generated_candidate(staged, binding, skip) if _delayed else
+                     upstream._candidate(staged, binding, skip, tail_profile=upstream.TailProfile.CONTINUATION_PRE64))
         replay, boxes = upstream._replay_candidate(staged, binding, candidate.wire, candidate)
         clear = observer._project(replay)
         if clear["status"] != "deterministic-slack":
@@ -44,8 +49,19 @@ class SixRowComparison:
         reference = tuple(upstream.tail_control._oracle(
             upstream._packed_rows(phase.residual, phase.rows), gamma, weights, active_rows=phase.rows,
         )[0] for phase in phases)
+        delayed_clear = None
+        if _delayed:
+            delayed_clear = upstream._checked_delayed_value_terminals(staged, binding, candidate, self._fixture)
+            for phase, actual, expected in zip(phases, delayed_clear, reference, strict=True):
+                upstream._terminal_metrics(actual, expected, phase.rows)
+                actual.setflags(write=False)
         self._lock = Lock()
         self._pending = clear, phases, reference
+        self._delayed_clear = delayed_clear
+        self._launch_identity = None
+
+    def __reduce_ex__(self, protocol):
+        raise TypeError("Q54 comparison cannot be copied or serialized")
 
     @property
     def fixture(self):
@@ -59,22 +75,48 @@ class SixRowComparison:
     def _take_pending(self):
         with self._lock:
             pending, self._pending = self._pending, None
+            clear, self._delayed_clear = self._delayed_clear, None
+            identity, self._launch_identity = self._launch_identity, None
         if pending is None:
             raise ValueError("Q54 comparison already consumed")
-        return pending
+        return pending, clear, identity
+
+    @contextmanager
+    def _delayed_launch(self, fixture):
+        with self._lock:
+            if self._pending is None or self._launch_identity is not None:
+                raise ValueError("Q54 comparison already launched or consumed")
+            if self._delayed_clear is None:
+                raise ValueError("Q54 comparison has no checked delayed reference")
+            identity = self._launch_identity = object()
+        try:
+            if fixture is not self._fixture:
+                raise ValueError("generated Q54 delayed launch requires the owned fixture")
+            yield identity
+            with self._lock:
+                if self._launch_identity is not identity:
+                    raise ValueError("Q54 comparison consumed before delayed handoff")
+        except BaseException:
+            with self._lock:
+                if self._launch_identity is identity:
+                    self._pending = self._delayed_clear = self._launch_identity = None
+            raise
 
     def assess(self, terminal_slots, *, residual_slots=None):
         """Assess phase-major RMS/MLP terminal pairs and optional semantic-unit Q20 residuals."""
-        return _assess(self._take_pending(), terminal_slots, residual_slots)
+        pending, delayed_clear, _ = self._take_pending()
+        if delayed_clear is not None:
+            raise ValueError("Q54 delayed comparison requires the private role result")
+        return _assess(pending, terminal_slots, residual_slots)
 
-    def _assess_delayed_result(self, result, *, clear_terminals):
+    def _assess_delayed_result(self, result):
         """Consume the generated mode 8 handoff and return aggregate assessment only."""
-        pending = self._take_pending()
+        pending, clear, identity = self._take_pending()
         if type(result) is not roles._Q54DelayedResult:
             raise ValueError("Q54 comparison requires a delayed attention result")
-        frame = result._take_frame()
-        if self.binding != (upstream._GENERATED_OPERAND, upstream._CLEAR_PLAN, upstream._CLIENT_PIN[1]):
-            raise ValueError("generated Q54 comparison binding differs")
+        frame = result._take_frame(identity)
+        if clear is None:
+            raise ValueError("Q54 comparison has no checked delayed reference")
         diagnostic_offset, size = roles._q54_result_layout(roles._GENERATED_Q54_DELAYED_ATTENTION_MODE)
         if type(frame) is not bytes or len(frame) != size:
             raise ValueError("invalid generated Q54 delayed result size")
@@ -82,13 +124,9 @@ class SixRowComparison:
         terminals = np.frombuffer(view[:roles._Q54_RESULT_BYTES], dtype="<f8")
         residuals = np.frombuffer(view[roles._Q54_RESULT_BYTES:diagnostic_offset], dtype="<f8")
         report = _assess(pending, terminals, residuals, encrypted_residual=True)
-        if (type(clear_terminals) is not tuple or len(clear_terminals) != len(observer.PHASES)
-                or any(type(phase) is not np.ndarray or phase.shape != (2, upstream.SLOTS)
-                       or phase.dtype.str != "<f8" or not np.isfinite(phase).all()
-                       for phase in clear_terminals)):
-            raise ValueError("invalid generated Q54 delayed clear terminals")
         _, _, reference = pending
-        terminal_errors = upstream._fresh_tail_diagnostics(terminals, reference, clear_terminals)
+        terminal_errors = upstream._fresh_tail_diagnostics(terminals, reference, clear)
+        report["terminal_error_components"] = terminal_errors
         report["decode_noise_diagnostics"] = upstream._q54_decode_comparison(
             view[diagnostic_offset:], terminal_errors, fourfold=True,
         )
@@ -144,3 +182,8 @@ def generated_comparison():
         raise ValueError("generated Q54 comparison source or candidate pin differs")
     upstream._require_generated_payload(comparison.fixture, upstream._CLIENT_PIN, "client fixture")
     return comparison
+
+
+def _generated_delayed_comparison():
+    """Prepare a private Mode 8 draw from one pinned generated snapshot."""
+    return SixRowComparison(*upstream._generated_composition_operands(), _delayed=True)

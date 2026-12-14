@@ -76,12 +76,14 @@ from examples.benchmarks.openfhe_refresh_roles import (
     BLOCK_SCORE_TOWERS,
     BLOCK_VALUE_TOWERS,
     _GENERATED_Q54_DELAYED_ATTENTION_MODE,
+    _Q54_CLIENT_SLOT_WORKSPACE,
     _Q54_DIAGNOSTIC_BYTES,
     _Q54_DIAGNOSTIC_RECORD,
     _check_generated_q54_disk,
     _check_q54_mode,
     _check_q54_plan_fd,
     _generated_q54_scratch,
+    _q54_reply_staging,
     _q54_result_layout,
     _run_generated_q54_roles,
     refresh_memory_quote,
@@ -732,13 +734,18 @@ def _generated_q54_delayed_value_clear(staged, binding, skip, fixture, *, select
         raise ValueError("generated Q54 delayed value selector or route differs")
     candidate = _checked_generated_candidate(staged, binding, skip)
     _split_generated_candidate(candidate)
+    delayed = _checked_delayed_value_terminals(staged, binding, candidate, fixture)
+    return delayed, tuple(phase["delayed_value_logical_attention"] for phase in candidate.quotes)
+
+
+def _checked_delayed_value_terminals(staged, binding, candidate, fixture):
     original = _generated_q54_fourfold_clear(staged, binding, candidate, fixture)
     checks = [(phase["rms_coordinate"], phase["heads"]) for phase in candidate.quotes]
     delayed = _generated_q54_fourfold_clear(staged, binding, candidate, fixture, delayed_value=True)
     if checks != [(phase["rms_coordinate"], phase["heads"]) for phase in candidate.quotes]:
         raise ValueError("generated Q54 delayed value interval checks differ")
     _check_q54_clear_terminals(original, delayed, "delayed value")
-    return delayed, tuple(phase["delayed_value_logical_attention"] for phase in candidate.quotes)
+    return delayed
 
 
 def _q54_ciphertext_frame_bytes(towers):
@@ -1009,7 +1016,8 @@ def _sealed_continuation_quote(candidate):
     conservative_disk = keys["coefficient_bytes_on_disk"] + _CLEAR_BYTES + spool_bytes
     if conservative_disk > TRAINED_LIVE_SCRATCH_FLOOR:
         raise ValueError("generated Q54 scratch estimate exceeds the 3 GiB floor")
-    common = {"contexts_and_driver": 768 * mib, "pipe_buffers": 3 * mib, "client_slot_workspace": mib}
+    common = {"contexts_and_driver": 768 * mib, "pipe_buffers": 3 * mib,
+              "client_slot_workspace": _Q54_CLIENT_SLOT_WORKSPACE}
     stage_coefficients = {stage: 2 * mib * towers for stage, towers in stage_towers.items()}
     stage_coefficients["qkv_dense"] += RMS_TOWERS * mib
     stage_coefficients["repack"] += QKV_TOWERS * mib + (32 + 4) * _SLOT_BYTES
@@ -1096,8 +1104,21 @@ _Q54_DELAYED_SPOOL_EVENTS = (
 )
 
 
+def _delayed_comparison_buffers():
+    phases = len(MIXED_PHASES)
+    return {
+        "ideal_terminals": phases * 2 * _SLOT_BYTES,
+        "delayed_clear_terminals": phases * 2 * _SLOT_BYTES,
+        "residual_center_and_enclosure": phases * 3 * _SLOT_BYTES,
+        # One phase at a time: finite masks, terminal errors/norms and
+        # residual padding/interval scratch. Reply array views borrow the frame.
+        "phase_assessment_workspace": 256 << 10,
+        "aggregate_diagnostics_workspace": _Q54_DIAGNOSTIC_REPORT_WORKSPACE,
+    }
+
+
 def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENTS, assessment_bytes=0):
-    """Model selector 8 disk and reply staging; quote grants no live admission."""
+    """Model selector 8 disk, reply staging and comparison; no live admission."""
     if phase_events != _Q54_DELAYED_SPOOL_EVENTS:
         raise ValueError("generated Q54 delayed spool cadence has unpriced overlap or retirement drift")
     if type(assessment_bytes) is not int or assessment_bytes < 0:
@@ -1145,15 +1166,10 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
         raise ValueError("generated Q54 delayed scratch estimate exceeds the 3 GiB floor")
 
     numeric_bytes, result_bytes = _q54_result_layout(_GENERATED_Q54_DELAYED_ATTENTION_MODE)
-    staging = {
-        "native_result": result_bytes,
-        "parent_receive_with_overflow_byte": result_bytes + 1,
-        "immutable_handoff": result_bytes,
-        "native_slot_vector": _SLOT_BYTES,
-        "assessment": assessment_bytes,
-    }
+    staging = _q54_reply_staging(result_bytes, assessment_bytes)
     if sum(staging.values()) > sealed["common_bytes"]["client_slot_workspace"]:
         raise ValueError("generated Q54 delayed role buffers exceed the quoted allowances")
+    comparison = _delayed_comparison_buffers()
     mib = 1 << 20
     # All nine raw frames survive commit and EOF, then decode one at a time.
     # Charge one Q20, DecryptCore's four working polynomials, the full secret,
@@ -1174,7 +1190,8 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
         "ciphertext_spool_phases": live_by_phase,
         "ciphertext_spool_live_peak": live_peak,
         "reply_buffers": sealed["reply_buffers"],
-        "allowance_bytes": {"ciphertext_spool_cache": cache_bytes},
+        "allowance_bytes": {"ciphertext_spool_cache": cache_bytes,
+                            "delayed_comparison_workspace": sum(comparison.values())},
         "disk_artifact_bytes": artifacts,
         "disk_bytes": disk,
         "conservative_disk_bytes": conservative_disk,
@@ -1183,7 +1200,9 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
         "client_result_bytes": result_bytes,
         "client_reply_staging_bytes": staging,
         "client_slot_workspace_bytes": sealed["common_bytes"]["client_slot_workspace"],
+        "client_comparison_bytes": comparison,
         "client_reply_decode_bytes": decode,
+        "common_bytes": sealed["common_bytes"],
     }
 
 
