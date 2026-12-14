@@ -5,9 +5,23 @@ import pytest
 from examples.benchmarks import openfhe_q54_measurement_tail as model
 
 
+# Coefficient work, packed-use/shared_ptr ledger (121 records plus input),
+# persistent rounding audit and the event arena coexist at first fill.
+FIRST_FILL_ARITHMETIC = (161 * model.LIMB + 122 * (4 + 16)
+                         + model.rms.RMS_AUDIT_BYTES + model.measurement.EVENT_ARENA_BYTES)
+
+
 @pytest.fixture(scope="module")
 def events():
     return model.generated_events()
+
+
+@pytest.fixture(scope="module")
+def reservations():
+    *_, candidate = model._inputs()
+    quote = model.U._sealed_continuation_quote(candidate)
+    return (model.U._delayed_attention_quote(candidate), model.rms._limits(quote),
+            quote["evaluation_owners"]["installed_keys"])
 
 
 def test_three_phase_backing_and_disk_census(events):
@@ -18,6 +32,7 @@ def test_three_phase_backing_and_disk_census(events):
         293601336, 201326664, 3194788891, 11173625856,
     )
     for phase in report.phases:
+        assert not phase.violations
         assert [head.physical_towers for head in phase.heads] == [412, 389]
         assert not any(head.violations for head in phase.heads)
         assert {name: peak.bytes // model.LIMB for name, peak in phase.coefficient_peaks.items()} == {
@@ -28,10 +43,102 @@ def test_three_phase_backing_and_disk_census(events):
         assert phase.installed_keys.bytes == 7 * model.rms.KEY_COEFFICIENT_BYTES
         assert phase.key_import.bytes == model.rms.KEY_COEFFICIENT_BYTES
         assert phase.hybrid.bytes == 82 * model.LIMB
+        assert phase.arithmetic.bytes == FIRST_FILL_ARITHMETIC
+        assert phase.payload.bytes == 682 * model.LIMB
         assert phase.represented.site.stage == "head0_enter"
         assert phase.represented.bytes == (
             phase.heads[0].simultaneous_bytes + 6 * model.rms.KEY_COEFFICIENT_BYTES
         )
+
+
+def test_separate_arithmetic_and_hybrid_caps_at_same_event(events, reservations):
+    disk, limits, installed = reservations
+    index = next(i for i, event in enumerate(events)
+                 if event.site.ssa == 0 and event.site.stage == "tail_rms_multiply_first_fill"
+                 and event.kind == "mod_down" and event.size == model.LIMB)
+    at = events[index].site
+    # At this checkpoint both digits and basis work coexist (60 MiB).
+    scratch = model.rms.Event(at, "allocate", len(events) + 1, "other", limits.arithmetic - FIRST_FILL_ARITHMETIC)
+    hybrid = model.rms.Event(at, "allocate", len(events) + 2, "digits", limits.shared - 60 * model.LIMB)
+    retire = tuple(model.rms.Event(at, "retire", event.backing) for event in (hybrid, scratch))
+
+    def collect(arithmetic, switch):
+        return model._collect(events[:index + 1] + (arithmetic, switch) + retire + events[index + 1:],
+                              disk, limits, installed)
+
+    phase = collect(scratch, hybrid).phases[0]
+    assert phase.arithmetic == model.Peak(limits.arithmetic, at)
+    assert phase.hybrid == model.Peak(limits.shared, at)
+    assert phase.strict == model.Peak(limits.arithmetic + limits.shared, at)
+    with pytest.raises(model.CapExceeded) as failure:
+        collect(replace(scratch, size=scratch.size + 1), replace(hybrid, size=hybrid.size + 1))
+    assert failure.value.report.phases[0].violations == (
+        model.Violation("arithmetic", model.Peak(limits.arithmetic + 1, at), limits.arithmetic),
+        model.Violation("hybrid", model.Peak(limits.shared + 1, at), limits.shared),
+    )
+
+
+def test_transient_coefficients_do_not_consume_payload_reservation(events, reservations):
+    disk, limits, installed = reservations
+    index = max(i for i, event in enumerate(events)
+                if event.site.ssa == 0 and event.site.stage == "output0_sum" and event.action == "publish")
+    at = events[index].site
+    scratch = model.rms.Event(at, "allocate", len(events) + 1, "operation_pair", model.LIMB)
+    retire = model.rms.Event(at, "retire", scratch.backing)
+    report = model._collect(events[:index + 1] + (scratch, retire) + events[index + 1:],
+                            disk, replace(limits, live=682 * model.LIMB), installed)
+    assert report.phases[0].coefficient_peaks["output0"].bytes == 683 * model.LIMB
+    assert report.phases[0].payload.bytes == 682 * model.LIMB
+
+
+@pytest.mark.parametrize(("category", "field", "peak_mib"), [
+    ("payload", "live", 682),
+    ("installed_keys", None, 7 * 296),
+    ("key_import", "shared", 296),
+])
+def test_reservations_accept_exact_peak_and_refuse_one_byte_over(events, reservations, category, field, peak_mib):
+    disk, limits, installed = reservations
+    peak_bytes = peak_mib * model.LIMB
+
+    def collect(cap):
+        return model._collect(events, disk, replace(limits, **{field: cap}) if field else limits,
+                              installed if field else cap)
+
+    exact = collect(peak_bytes)
+    with pytest.raises(model.CapExceeded, match=category) as failure:
+        collect(peak_bytes - 1)
+    for accepted, rejected in zip(exact.phases, failure.value.report.phases, strict=True):
+        peak = getattr(accepted, category)
+        assert peak.bytes == peak_bytes
+        assert rejected.violations == (model.Violation(category, peak, peak_bytes - 1),)
+
+
+@pytest.mark.parametrize("kind", ["other", "digits"])
+def test_key_import_rejects_operation_scratch_overlap(events, reservations, kind):
+    index = next(i for i, event in enumerate(events) if event.kind == "key_import")
+    overlap = model.rms.Event(events[index].site, "allocate", len(events) + 1, kind, 1)
+    with pytest.raises(ValueError, match="norm_keys_import.*key import overlaps operation scratch"):
+        model._collect(events[:index + 1] + (overlap,) + events[index + 1:], *reservations)
+
+
+def test_joint_head_violation_fails_tail_replay_with_head_diagnostics(events, reservations, monkeypatch):
+    reconstruct = model.measurement.reconstruct
+
+    def violated(phase, head, *args, **kwargs):
+        report = reconstruct(phase, head, *args, **kwargs)
+        if (phase, head) == (0, 0):
+            raise model.measurement.CapExceeded(replace(
+                report, violations=((report.scratch_site, 0, model.measurement.SCRATCH_CAP + 1),),
+            ))
+        return report
+
+    monkeypatch.setattr(model.measurement, "reconstruct", violated)
+    with pytest.raises(model.CapExceeded, match=r"\(4, 4\) joint head 0") as failure:
+        model._collect(events, *reservations)
+    report = failure.value.report
+    assert report.phases[0].heads[0].violations
+    assert len(report.phases[-1].heads) == 2
+    assert all(not phase.violations for phase in report.phases)
 
 
 def test_residual_is_borrowed_then_consumed_and_replies_retire_in_writer(events):

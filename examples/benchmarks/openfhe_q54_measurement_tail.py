@@ -11,7 +11,8 @@ Counts cover explicit coefficient arrays, slot/codec buffers, modeled stock
 HYBRID scratch, key transitions, and the persistent RMS audit. The stock switch,
 alignment and drop decompositions are conditional backing estimates. Encoder,
 FFT/NTT, allocator, parser/library metadata, initial key ingress, client/OS
-memory and native RSS are outside the census. No native fit is inferred.
+memory and native RSS are outside the census. The replay checks separate
+reservations from the pinned generated quote. No native fit is inferred.
 """
 
 from collections import Counter
@@ -53,7 +54,7 @@ def _inputs():
     output = plan_tail._q54_fourfold(output, 2**-12, "O").any(axis=2)
     tables = np.frombuffer(plan.suffix, "<f8", offset=end).reshape(3, width, width)
     mlp = np.array([table.any(axis=1) for table in plan_tail._q54_fourfold_mlp_tables(tables)])
-    return norms, _Program(tuple(records), 4), output, mlp, U._delayed_attention_quote(candidate)
+    return norms, _Program(tuple(records), 4), output, mlp, candidate
 
 
 class _Phase(repack._Phase):
@@ -340,19 +341,27 @@ class Peak:
 
 
 @dataclass(frozen=True)
+class Violation:
+    category: str
+    peak: Peak
+    limit: int
+
+
+@dataclass(frozen=True)
 class Phase:
     shape: tuple[int, int]
     heads: tuple[measurement.Peaks, measurement.Peaks]
-    # Explicit arithmetic, excluding the separate joint-head replay. These
-    # views overlap: the same result can appear in both coefficients and scratch.
+    # Coefficient diagnostics span transient scratch and published payload.
     coefficient_peaks: dict[str, Peak]
     arithmetic: Peak
     hybrid: Peak
     strict: Peak
     key_import: Peak
     installed_keys: Peak
+    payload: Peak
     represented: Peak  # Same-site explicit backing, with keys and joint heads.
     ciphertext_disk_peak: int
+    violations: tuple[Violation, ...]
 
 
 @dataclass(frozen=True)
@@ -362,6 +371,21 @@ class Result:
     final_reply_bytes: int
     disk_bytes: int
     key_read_bytes: int
+
+
+class CapExceeded(ValueError):
+    def __init__(self, report):
+        self.report = report
+        reasons = []
+        for phase in report.phases:
+            for violation in phase.violations:
+                peak = violation.peak
+                reasons.append(f"{phase.shape} {peak.site.stage} step {peak.site.step}: "
+                               f"{violation.category} {peak.bytes} > {violation.limit} bytes")
+            for index, head in enumerate(phase.heads):
+                if head.violations:
+                    reasons.append(f"{phase.shape} joint head {index}: {measurement.CapExceeded(head)}")
+        super().__init__("conditional Q54 tail replay exceeds reservations: " + "; ".join(reasons))
 
 
 _CIPHERTEXT = frozenset({
@@ -386,7 +410,14 @@ def _head(phase, head):
         return failure.report
 
 
-def _collect(events, disk):
+def _collect(events, disk, limits, installed_cap):
+    caps = {
+        "arithmetic": limits.arithmetic,
+        "hybrid": limits.shared,
+        "key_import": limits.shared,
+        "installed_keys": installed_cap,
+        "payload": limits.live,
+    }
     live = {}
     totals = Counter()
     installed = set()
@@ -396,6 +427,7 @@ def _collect(events, disk):
     heads = [[] for _ in U.TWO_DECODE_SHAPES]
     stages = [dict() for _ in U.TWO_DECODE_SHAPES]
     peaks = [dict() for _ in U.TWO_DECODE_SHAPES]
+    violations = [dict() for _ in U.TWO_DECODE_SHAPES]
     audit_finished = False
     committed = False
     coefficient_bytes = 0
@@ -461,21 +493,26 @@ def _collect(events, disk):
             audit_finished = True
         if totals["rms_audit"] != (0 if audit_finished else rms.RMS_AUDIT_BYTES):
             raise ValueError("wrong session RMS audit lifetime")
-        arithmetic = (totals["rms_audit"] + measurement.EVENT_ARENA_BYTES
-                      + sum(totals[kind] for kind in rms.ARITHMETIC))
+        persistent = totals["rms_audit"] + measurement.EVENT_ARENA_BYTES
+        arithmetic = persistent + sum(totals[kind] for kind in rms.ARITHMETIC)
         hybrid = sum(totals[kind] for kind in rms.HYBRID)
         key_import = totals["key_import"]
         installed_bytes = len(installed) * rms.KEY_COEFFICIENT_BYTES
-        if key_import and (hybrid or arithmetic != rms.RMS_AUDIT_BYTES + measurement.EVENT_ARENA_BYTES):
-            raise ValueError("key import overlaps operation scratch")
+        if key_import and (hybrid or arithmetic != persistent):
+            raise ValueError(f"{site}: key import overlaps operation scratch")
+        # Only published backings occupy the payload reservation. Unpublished
+        # results, alignment clones and down temporaries stay in scratch.
+        payload = totals["payload"]
         for measure, size in (
             ("arithmetic", arithmetic), ("hybrid", hybrid), ("strict", arithmetic + hybrid),
-            ("key_import", key_import), ("installed_keys", installed_bytes),
-            ("represented", installed_bytes + max(totals["payload"] + arithmetic + hybrid + key_import, head_peak)),
+            ("key_import", key_import), ("installed_keys", installed_bytes), ("payload", payload),
+            ("represented", installed_bytes + max(payload + arithmetic + hybrid + key_import, head_peak)),
         ):
             previous = peaks[phase].get(measure)
             if previous is None or size > previous.bytes:
-                peaks[phase][measure] = Peak(size, site)
+                peak = peaks[phase][measure] = Peak(size, site)
+                if measure in caps and size > caps[measure]:
+                    violations[phase][measure] = Violation(measure, peak, caps[measure])
         stage = _stage(site)
         previous = stages[phase].get(stage)
         if previous is None or coefficient_bytes > previous.bytes:
@@ -485,16 +522,22 @@ def _collect(events, disk):
             or tuple(map(tuple, disk_order)) != U._Q54_DELAYED_SPOOL_EVENTS
             or imports != disk["key_spool"]["read_bytes"]):
         raise ValueError("incomplete tail replay or disk/key cadence differs")
-    return Result(tuple(
+    report = Result(tuple(
         Phase(shape, tuple(heads[phase]), stages[phase], **peaks[phase],
+              violations=tuple(violations[phase].values()),
               ciphertext_disk_peak=max(disk["ciphertext_spool_phases"][phase]["live_bytes"].values()))
         for phase, shape in enumerate(U.TWO_DECODE_SHAPES)
     ), disk["ciphertext_spool_live_peak"], replies, disk["disk_bytes"], imports)
+    if any(phase.violations or any(head.violations for head in phase.heads) for phase in report.phases):
+        raise CapExceeded(report)
+    return report
 
 
 def replay(events=None):
     """Validate optional mutated events against the pinned CPU schedule."""
-    *inputs, disk = _inputs()
+    *inputs, candidate = _inputs()
+    quote = U._sealed_continuation_quote(candidate)
+    disk = U._delayed_attention_quote(candidate)
     expected = _events(*inputs)
     if events is not None:
         for want, got in zip_longest(expected, events):
@@ -502,11 +545,16 @@ def replay(events=None):
                 rms._check_event_types(got)
             if want is None or got != want:
                 raise ValueError("tail owner, operation, key, or custody order differs")
-    return _collect(expected, disk)
+    return _collect(expected, disk, rms._limits(quote), quote["evaluation_owners"]["installed_keys"])
 
 
 def main():
-    result = replay()
+    failure = None
+    try:
+        result = replay()
+    except CapExceeded as error:
+        failure = error
+        result = error.report
     print("Conditional Q54 CPU backing census; no native allocation or fit evidence.")
     print("Input RMS/QKV/repack arithmetic excluded; joint score and Q28 are hypothetical.")
     for phase in result.phases:
@@ -514,14 +562,20 @@ def main():
                            for name, peak in phase.coefficient_peaks.items())
         heads = [(head.physical_towers, len(head.violations)) for head in phase.heads]
         print(f"{phase.shape}: head (physical towers, cap violations) {heads}; "
-              f"explicit coefficient pairs ({stages}); scratch {phase.strict.bytes / LIMB:.3f} MiB strict, "
-              f"{phase.arithmetic.bytes / LIMB:.3f} MiB arithmetic, {phase.hybrid.bytes / LIMB:g} MiB HYBRID; "
-              f"{phase.key_import.bytes / LIMB:g} MiB exclusive key import; "
-              f"{phase.represented.bytes / LIMB:.3f} MiB represented at {phase.represented.site.stage}; "
+               f"explicit coefficient pairs ({stages}); scratch {phase.strict.bytes / LIMB:.3f} MiB combined, "
+               f"{phase.arithmetic.bytes / LIMB:.3f} MiB arithmetic at {phase.arithmetic.site.stage}, "
+               f"{phase.hybrid.bytes / LIMB:g} MiB HYBRID at {phase.hybrid.site.stage}; "
+               f"{phase.key_import.bytes / LIMB:g} MiB exclusive key import; "
+               f"{phase.installed_keys.bytes / LIMB:g} MiB installed keys; "
+               f"{phase.payload.bytes / LIMB:g} MiB published payload at {phase.payload.site.stage}; "
+               f"{phase.represented.bytes / LIMB:.3f} MiB represented at {phase.represented.site.stage}; "
               f"{phase.ciphertext_disk_peak} ciphertext spool bytes")
     print(f"Peak ciphertext spool {result.ciphertext_disk_peak} bytes; "
           f"nine replies {result.final_reply_bytes} bytes; "
           f"disk with artifacts {result.disk_bytes} bytes; key reads {result.key_read_bytes} bytes")
+    if failure is not None:
+        raise SystemExit(str(failure))
+    print("Conditional replay fits its separate reservations.")
 
 
 if __name__ == "__main__":
