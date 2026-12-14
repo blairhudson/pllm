@@ -2708,10 +2708,51 @@ void check_q54_reordered_parser(const char* plan_path, const char* fixture_path,
     for (uint16_t phase = 0; phase < two_decode_phases; ++phase) {
         const auto& attention = plan.attention.at(phase);
         const auto remapped = remap_q54_delayed_attention(attention, order);
+        check_q54_modeled_attention_scales(context);
+        const auto modeled = remap_q54_delayed_attention(attention, order, true);
+        for (const auto& [ssa, raw, output] : std::array<std::tuple<uint16_t, uint32_t, uint32_t>, 6>{{
+                 {3, 43, 43}, {23, 43, 43}, {103, 28, 28}, {110, 28, 27}, {126, 24, 24}, {133, 24, 23},
+             }}) {
+            const auto& record = modeled.modeled.at(ssa - 3);
+            require(record.ssa == ssa && record.raw == Q54AttentionState{raw, 2} &&
+                        record.output == Q54AttentionState{output, raw == output ? 2u : 1u},
+                    "wrong Q54 modeled attention parser state");
+        }
+        require(admit_q54_reordered_attention(modeled, 0, {1, 2}, q54_block.score_towers()) == 412 &&
+                    admit_q54_reordered_attention(modeled, 1, {1, 2}, q54_block.residual_towers()) == 389,
+                "wrong Q54 modeled attention parser peak");
+        auto missing_fork = modeled;
+        missing_fork.post_drops.at(110 - 3).clone = false;
+        expect_refusal(context, "wrong Q54 modeled attention admission drop schedule", [&] {
+            admit_q54_reordered_attention(missing_fork, 0, {1, 2}, q54_block.score_towers());
+        });
+        auto extra_use = modeled;
+        ++extra_use.plan.uses.at(103);
+        expect_refusal(context, "wrong packed attention post-drop owner", [&] {
+            admit_q54_reordered_attention(extra_use, 0, {1, 2}, q54_block.score_towers());
+        });
+        auto wrong_rotation = attention;
+        wrong_rotation.steps.at(55 - 3).rhs = 16;
+        expect_refusal(context, "wrong Q54 modeled attention physical rotation", [&] {
+            remap_q54_delayed_attention(wrong_rotation, order, true);
+        });
+        auto wrong_weight = attention;
+        wrong_weight.steps.at(105 - 3).rhs = 103;
+        expect_refusal(context, "wrong Q54 modeled weight graph", [&] {
+            remap_q54_delayed_attention(wrong_weight, order, true);
+        });
+        auto wrong_alignment = attention;
+        wrong_alignment.steps.at(29 - 3).left = 24;
+        expect_refusal(context, "wrong Q54 modeled attention alignment", [&] {
+            remap_q54_delayed_attention(wrong_alignment, order, true);
+        });
         require(remapped.plan.steps.at(31).left == 29 && remapped.plan.steps.at(31).rhs == 31 &&
                     remapped.plan.steps.at(32).left == 34 && remapped.plan.steps.at(32).rhs == 33,
                 "wrong Q54 reordered attention operand order");
         for (const auto& refused : {original, partial}) {
+            expect_refusal(context, "wrong Q54 modeled attention execution order", [&] {
+                remap_q54_delayed_attention(attention, refused, true);
+            });
             const auto wrong = remap_q54_delayed_attention(attention, refused);
             expect_refusal(context, "packed plan live RNS tower limit exceeded", [&] {
                 admit_q54_reordered_attention(wrong, 0, {1, 2}, q54_block.score_towers());

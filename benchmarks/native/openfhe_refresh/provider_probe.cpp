@@ -1056,7 +1056,8 @@ void set_continuation_threads(const char* role, int requested) {
 }
 
 void check_packed_ciphertext_state(const CryptoContext<DCRTPoly>& context, ConstCiphertext<DCRTPoly> ciphertext,
-                                   uint32_t towers, uint32_t degree, double scale, bool exact) {
+                                   uint32_t towers, uint32_t degree, double scale, bool exact,
+                                   uint32_t components = 2) {
     require(context && context->GetCryptoParameters() && context->GetCryptoParameters()->GetElementParams(),
             "missing continuation context basis");
     const auto& basis = context->GetCryptoParameters()->GetElementParams()->GetParams();
@@ -1065,7 +1066,7 @@ void check_packed_ciphertext_state(const CryptoContext<DCRTPoly>& context, Const
     require(ciphertext && ciphertext->GetCryptoContext() == context &&
                 ciphertext->GetEncodingType() == CKKS_PACKED_ENCODING && ciphertext->GetSlots() == refresh_slots &&
                 ciphertext->GetLevel() == level && ciphertext->GetNoiseScaleDeg() == degree &&
-                ciphertext->GetElements().size() == 2 && std::isfinite(scale) && scale > 0 &&
+                ciphertext->GetElements().size() == components && std::isfinite(scale) && scale > 0 &&
                 (exact ? ciphertext->GetScalingFactor() == scale
                        : std::abs(ciphertext->GetScalingFactor() / scale - 1) < 1e-12),
             "continuation ciphertext differs from its scheduled CKKS state");
@@ -1359,9 +1360,18 @@ bool is_binary(PackedOp op) {
 
 constexpr uint32_t continuation_attention_live_tower_cap = 430;
 
+struct PackedPostDrop {
+    uint16_t operand = 0;
+    bool clone = false;
+};
+
 struct PackedAttentionAllocation {
     uint32_t external_towers;
+    // Degree-two results are charged at their pre-drop basis. Alignment,
+    // rotation carry and HYBRID key switching are scratch, outside this
+    // persistent-owner quote.
     const std::vector<uint32_t>& pre_drop_extra;
+    const std::vector<PackedPostDrop>* post_drops = nullptr;
 };
 
 uint32_t admit_packed_liveness(const PackedPlan& plan, const std::vector<uint32_t>& towers, std::size_t inputs,
@@ -1370,7 +1380,9 @@ uint32_t admit_packed_liveness(const PackedPlan& plan, const std::vector<uint32_
                                std::initializer_list<uint16_t> held_inputs = {},
                                const PackedAttentionAllocation* allocation = nullptr) {
     require(!allocation || (block.evaluator_centered && unary == UnaryMode::None &&
-                allocation->pre_drop_extra.size() == plan.steps.size()), "wrong packed attention allocation layout");
+                 allocation->pre_drop_extra.size() == plan.steps.size() &&
+                 (!allocation->post_drops || allocation->post_drops->size() == plan.steps.size())),
+            "wrong packed attention allocation layout");
     auto uses = plan.uses;
     require(std::all_of(uses.begin(), uses.end() - 1, [](uint32_t use) { return use > 0; }),
             "unused packed value");
@@ -1382,9 +1394,17 @@ uint32_t admit_packed_liveness(const PackedPlan& plan, const std::vector<uint32_
     auto live_towers = std::accumulate(towers.begin(), towers.begin() + inputs,
                                        allocation ? allocation->external_towers : 0U);
     auto peak_towers = live_towers;
+    auto resident_towers = towers;
+    const auto observe = [&](uint32_t allocated) {
+        peak_towers = std::max(peak_towers, allocated);
+        require(!block.evaluator_centered ||
+                    allocated <= (block.continuation ? continuation_attention_live_tower_cap
+                                                       : PackedBlock::wide_live_towers),
+                "packed plan live RNS tower limit exceeded");
+    };
     const auto retire = [&](uint32_t operand) {
         if (--uses[operand] == 0) {
-            live_towers -= towers[operand];
+            live_towers -= resident_towers[operand];
             --live;
         }
     };
@@ -1393,11 +1413,7 @@ uint32_t admit_packed_liveness(const PackedPlan& plan, const std::vector<uint32_
         require(++live <= max_live_packed_values, "packed plan live ciphertext limit exceeded");
         live_towers += step.towers;
         const auto allocated = live_towers + (allocation ? allocation->pre_drop_extra.at(index) : 0U);
-        peak_towers = std::max(peak_towers, allocated);
-        require(!block.evaluator_centered ||
-                    allocated <= (block.continuation ? continuation_attention_live_tower_cap
-                                                       : PackedBlock::wide_live_towers),
-                 "packed plan live RNS tower limit exceeded");
+        observe(allocated);
         require(unary != UnaryMode::Dense || live_towers <= unary_dense_live_towers,
                  "unary dense plan live RNS tower limit exceeded");
         require(unary != UnaryMode::ComposedAttention || live_towers <= composed_normalization_live_towers,
@@ -1411,6 +1427,20 @@ uint32_t admit_packed_liveness(const PackedPlan& plan, const std::vector<uint32_
         retire(step.left);
         if (is_binary(step.op)) {
             retire(step.rhs);
+        }
+        if (allocation && allocation->post_drops) {
+            const auto [operand, clone] = allocation->post_drops->at(index);
+            if (operand) {
+                require(operand >= inputs && operand <= inputs + index && uses[operand] == 1 &&
+                            resident_towers[operand] > entry_towers,
+                        "wrong packed attention post-drop owner");
+                if (clone) {
+                    require(live < max_live_packed_values, "packed attention fork live ciphertext limit exceeded");
+                    observe(live_towers + resident_towers[operand]);
+                }
+                --resident_towers[operand];
+                --live_towers;
+            }
         }
     }
     return peak_towers;
@@ -1549,18 +1579,50 @@ struct Q54DelayedRms {
     }
 };
 
+struct Q54AttentionState {
+    uint32_t towers = 0, degree = 1;
+
+    bool operator==(const Q54AttentionState& other) const {
+        return towers == other.towers && degree == other.degree;
+    }
+};
+
+struct Q54ModeledAttentionRecord {
+    uint16_t ssa;
+    Q54AttentionState left, right, raw, output;
+};
+
+PackedPostDrop q54_attention_post_drop(uint16_t ssa) {
+    // The reordered block (34–47) does not move any of these storage slots.
+    switch (ssa) {
+        case 18: return {16, false};
+        case 23: return {23, false};
+        case 110: return {103, true};
+        default: return {};
+    }
+}
+
 Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context, const PackedPlan& plan,
                                           std::vector<Ciphertext<DCRTPoly>> values, bool continuation = false,
                                           const RmsStage* generated_stage = nullptr,
                                           const Q54ParityRun* parity = nullptr,
                                           const Q54DelayedValueAttention* delayed_q54 = nullptr,
                                           OperatorKeys keys = {},
-                                          const Q54DelayedRms* delayed_rms = nullptr) {
+                                          const Q54DelayedRms* delayed_rms = nullptr,
+                                          const std::vector<Q54ModeledAttentionRecord>* modeled_attention = nullptr,
+                                          const std::vector<PackedPostDrop>* attention_post_drops = nullptr) {
     const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto basis_size = crypto->GetElementParams()->GetParams().size();
     require(!delayed_q54 || (continuation && !generated_stage && !parity && basis_size == 54 &&
                             values.size() == 3 && values.front() && plan.steps.size() == 136),
             "wrong Q54 delayed evaluator layout");
+    require(bool(modeled_attention) == bool(attention_post_drops) &&
+                (!modeled_attention || (!delayed_q54 && !delayed_rms && continuation && !generated_stage && !parity &&
+                    !keys.owner && basis_size == 54 && values.size() == 3 && values.front() && plan.steps.size() == 136 &&
+                    modeled_attention->size() == plan.steps.size() &&
+                    attention_post_drops->size() == plan.steps.size() &&
+                    plan.uses.size() == plan.steps.size() + values.size())),
+            "wrong Q54 modeled attention evaluator layout");
     require(!delayed_rms || (continuation && !generated_stage && !parity && !delayed_q54 && !keys.owner &&
                             basis_size == 54 && delayed_rms->phase < two_decode_phases &&
                             values.size() == 1 && values.front() && plan.steps.size() == Q54DelayedRms::terminal &&
@@ -1568,7 +1630,8 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                             crypto->GetScalingTechnique() == FLEXIBLEAUTO),
             "wrong Q54 delayed input RMS layout");
     const auto product_scale = delayed_q54 ? nominal_scale(context, 30) * nominal_scale(context, 30) : 0.0;
-    const auto key_tag = (delayed_q54 || delayed_rms) ? values.front()->GetKeyTag() : std::string{};
+    const auto key_tag = (delayed_q54 || delayed_rms || modeled_attention) ? values.front()->GetKeyTag() : std::string{};
+    require(!modeled_attention || !key_tag.empty(), "missing Q54 modeled attention key tag");
     const auto check_raw = [&](ConstCiphertext<DCRTPoly> value) {
         check_packed_ciphertext_state(context, value, 24, 2, product_scale, true);
         require(value->GetKeyTag() == key_tag, "wrong Q54 delayed evaluator raw key tag");
@@ -1576,6 +1639,22 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
     auto uses = plan.uses;
     values.reserve(uses.size());
     const auto big = [&](uint32_t towers) { return crypto->GetScalingFactorRealBig(basis_size - towers); };
+    const auto check_attention_owner = [&](const Ciphertext<DCRTPoly>& value, Q54AttentionState state,
+                                           long owners = 1, uint32_t components = 2, double metadata = 0.0) {
+        require(value && value.use_count() == owners && value->GetKeyTag() == key_tag,
+                "wrong Q54 modeled attention owner or key tag");
+        const auto scale = state.degree == 2 ? big(state.towers) : nominal_scale(context, 54 - state.towers);
+        check_packed_ciphertext_state(context, value, state.towers, state.degree, metadata ? metadata : scale,
+                                     true, components);
+    };
+    const auto drop_attention = [&](Ciphertext<DCRTPoly>& value, Q54AttentionState raw, Q54AttentionState output) {
+        check_attention_owner(value, raw);
+        require(raw.degree == 2 && output.degree == 1 && raw.towers == output.towers + 1,
+                "wrong Q54 modeled attention drop transition");
+        context->GetScheme()->ModReduceInternalInPlace(value, 1);
+        check_attention_owner(value, output, 1, 2, big(raw.towers) / crypto->GetModReduceFactor(output.towers));
+        check_attention_owner(value, output);
+    };
     const auto check_rms_owner = [&](const Ciphertext<DCRTPoly>& value, uint32_t towers, uint32_t degree) {
         require(value && value.use_count() == 1 && value->GetKeyTag() == key_tag, "wrong Q54 input RMS SSA owner");
         check_packed_ciphertext_state(context, value, towers, degree,
@@ -1588,7 +1667,39 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
         // The admitted reorder leaves the suffix's SSA indices unchanged.
         const auto ssa = values.size();
         Ciphertext<DCRTPoly> aligned;
+        bool align_right = false;
         const bool rms_product = step.op == PackedOp::Multiply || step.op == PackedOp::MultiplySlots;
+        const auto* modeled = modeled_attention ? &modeled_attention->at(step_index) : nullptr;
+        if (modeled) {
+            const auto check_operand = [&](uint16_t operand, Q54AttentionState state, uint32_t count) {
+                require(operand < ssa && uses[operand] >= count, "wrong Q54 modeled attention operand use");
+                check_attention_owner(values[operand], state, operand == 1 || operand == 2 ? 2 : 1);
+            };
+            check_operand(step.left, modeled->left, 1);
+            if (is_binary(step.op)) {
+                check_operand(step.rhs, modeled->right, step.left == step.rhs ? 2 : 1);
+                require(step.left == step.rhs || values[step.left].get() != values[step.rhs].get(),
+                        "aliased Q54 modeled attention operands");
+                if (modeled->left.towers != modeled->right.towers) {
+                    // Use the stock FLEXIBLEAUTO lift/trim/drop. For a product,
+                    // release the alignment owner before the key switch.
+                    align_right = modeled->left.towers < modeled->right.towers;
+                    const auto [target, source] = std::minmax(modeled->left.towers, modeled->right.towers);
+                    aligned = values[align_right ? step.rhs : step.left]->Clone();
+                    const auto scale = aligned->GetScalingFactor();
+                    context->EvalMultInPlace(aligned, big(target + 1) / scale / scale);
+                    check_attention_owner(aligned, {source, 2});
+                    if (source > target + 1) {
+                        context->GetScheme()->LevelReduceInternalInPlace(aligned, source - target - 1);
+                    }
+                    check_attention_owner(aligned, {target + 1, 2}, 1, 2, big(source));
+                    context->GetScheme()->ModReduceInternalInPlace(aligned, 1);
+                    check_attention_owner(aligned, {target, 1}, 1, 2, big(source) / crypto->GetModReduceFactor(target));
+                    aligned->SetScalingFactor(nominal_scale(context, 54 - target));
+                    check_attention_owner(aligned, {target, 1});
+                }
+            }
+        }
         const bool rms_raw = delayed_rms && ssa >= Q54DelayedRms::square && ssa <= Q54DelayedRms::cut;
         if (delayed_rms) {
             require(step.left < ssa && uses[step.left] > 0 &&
@@ -1642,8 +1753,8 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                         "wrong Q54 input RMS gamma operation");
             }
         }
-        const auto& left = aligned ? aligned : values[step.left];
-        const bool raw = delayed_q54 && ssa >= 126 && ssa <= 133;
+        const auto& left = aligned && !align_right ? aligned : values[step.left];
+        const bool raw = delayed_q54 && ssa >= 126 && ssa <= 133 && !modeled;
         if (raw) {
             if (ssa == 126) {
                 check_continuation_state(context, left, 27, true);
@@ -1660,18 +1771,24 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
         Ciphertext<DCRTPoly> result;
         switch (step.op) {
             case PackedOp::Add:
-                if (aligned) {
+                if (aligned && !align_right) {
                     context->EvalAddInPlace(aligned, values[step.rhs]);
                     result = std::move(aligned);
                 } else {
-                    result = context->EvalAdd(left, values[step.rhs]);
+                    result = context->EvalAdd(left, align_right ? aligned : values[step.rhs]);
+                    if (modeled) {
+                        aligned.reset();
+                    }
                 }
                 break;
             case PackedOp::Multiply:
                 keys.before(step_index, 0, 0);
-                if (aligned) {
-                    result = context->EvalMultNoRelin(aligned, values[step.rhs]);
+                if (aligned || modeled) {
+                    result = context->EvalMultNoRelin(left, align_right ? aligned : values[step.rhs]);
                     aligned.reset();
+                    if (modeled) {
+                        check_attention_owner(result, modeled->raw, 1, 3);
+                    }
                     context->RelinearizeInPlace(result);
                 } else {
                     result = context->EvalMult(left, values[step.rhs]);
@@ -1695,6 +1812,9 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                 if (rms_raw) {
                     check_rms_owner(result, 54, 2);
                 }
+                if (modeled) {
+                    check_attention_owner(result, modeled->raw);
+                }
                 for (unsigned i = 1; i < count; ++i) {
                     keys.before(step_index, i, step.rhs / count);
                     result = context->EvalRotate(result, step.rhs / count);
@@ -1703,6 +1823,9 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                     }
                     if (rms_raw) {
                         check_rms_owner(result, 54, 2);
+                    }
+                    if (modeled) {
+                        check_attention_owner(result, modeled->raw);
                     }
                 }
                 break;
@@ -1718,7 +1841,13 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
             check_raw(result);
         }
         const bool drop_delayed = raw && ssa == 133;
-        if (delayed_rms) {
+        if (modeled) {
+            if (!(modeled->raw == modeled->output)) {
+                drop_attention(result, modeled->raw, modeled->output);
+            } else {
+                check_attention_owner(result, modeled->output);
+            }
+        } else if (delayed_rms) {
             const auto towers = Q54DelayedRms::towers(plan, ssa);
             // Projection owns the terminal drop, including baby zero.
             if (ssa != Q54DelayedRms::terminal && (ssa == Q54DelayedRms::cut || (!rms_raw && rms_product))) {
@@ -1732,7 +1861,7 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
         } else if (drop_delayed || (!raw && rms_product)) {
             context->GetScheme()->ModReduceInternalInPlace(result, 1);
         }
-        if (!delayed_rms && (!raw || drop_delayed)) {
+        if (!modeled && !delayed_rms && (!raw || drop_delayed)) {
             const auto level = basis_size - step.towers;
             const auto scale = crypto->GetScalingFactorReal(level);
             if (continuation) {
@@ -1760,8 +1889,37 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
             return result;
         }
         values.push_back(std::move(result));
+        if (modeled) {
+            const auto [operand, clone] = attention_post_drops->at(step_index);
+            if (operand) {
+                const uint32_t towers = clone ? 28 : 43;
+                auto& owner = values.at(operand);
+                require(uses[operand] == 1, "wrong Q54 modeled attention retained use");
+                check_attention_owner(owner, {towers, 2});
+                if (clone) {
+                    auto fork = owner->Clone();
+                    check_attention_owner(fork, {towers, 2});
+                    for (std::size_t c = 0; c < 2; ++c) {
+                        for (uint32_t i = 0; i < towers; ++i) {
+                            require(&fork->GetElements()[c].GetElementAtIndex(i).GetValues()[0] !=
+                                        &owner->GetElements()[c].GetElementAtIndex(i).GetValues()[0],
+                                    "Q54 modeled attention weight fork shares backing");
+                        }
+                    }
+                    drop_attention(fork, {towers, 2}, {towers - 1, 1});
+                    owner = std::move(fork);
+                } else {
+                    drop_attention(owner, {towers, 2}, {towers - 1, 1});
+                }
+            }
+        }
     }
     require(!generated_stage, "generated RMS terminal record was not reached");
+    if (modeled_attention) {
+        require(std::all_of(uses.begin(), uses.end(), [](uint32_t count) { return count == 0; }) &&
+                    std::none_of(values.begin(), values.end() - 1, [](const auto& value) { return bool(value); }),
+                "unfinished Q54 modeled attention owner");
+    }
     if (delayed_rms) {
         require(next_alignment == q54_delayed_rms_alignments.end() && next_output == q54_delayed_rms_outputs.end() &&
                     std::none_of(values.begin(), values.end() - 1, [](const auto& value) { return bool(value); }) &&
@@ -3594,10 +3752,80 @@ Q54AttentionOrder q54_reordered_attention_order() {
 struct Q54ReorderedAttention {
     PackedPlan plan;
     std::vector<uint32_t> towers, pre_drop_extra;
+    std::vector<Q54ModeledAttentionRecord> modeled;
+    std::vector<PackedPostDrop> post_drops;
 };
 
-Q54ReorderedAttention remap_q54_delayed_attention(const PackedPlan& canonical, const Q54AttentionOrder& order) {
+void check_q54_modeled_attention_scales(const CryptoContext<DCRTPoly>& context) {
+    const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const auto& q = crypto->GetElementParams()->GetParams();
+    require(q.size() == 54 && crypto->GetCompositeDegree() == 1 &&
+                crypto->GetScalingTechnique() == FLEXIBLEAUTO && std::fegetround() == FE_TONEAREST,
+            "wrong Q54 modeled attention scale profile");
+    double expected = q.back()->GetModulus().ConvertToInt();
+    for (uint32_t n = 54; n > q54_block.residual_towers(); --n) {
+        const double prime = q[n - 1]->GetModulus().ConvertToInt();
+        require(nominal_scale(context, 54 - n) == expected &&
+                    crypto->GetScalingFactorRealBig(54 - n) == expected * expected &&
+                    crypto->GetModReduceFactor(n - 1) == prime,
+                "wrong Q54 modeled attention nominal scale");
+        expected = expected * expected / prime;
+    }
+    for (const auto& [n, prime, scale] : std::array<std::tuple<uint32_t, double, double>, 3>{{
+             {43, 4398094483457.0, 0x1.0000c00f6c4f6p+42},
+             {28, 4398141669377.0, 0x1.00014e79c4494p+42},
+             {24, 4398239711233.0, 0x1.0002d99f18ca4p+42},
+         }}) {
+        require(crypto->GetModReduceFactor(n - 1) == prime && nominal_scale(context, 54 - n) == scale,
+                "wrong Q54 modeled attention delayed prime or scale");
+    }
+}
+
+using Q54AttentionNode = std::tuple<PackedOp, uint16_t, uint16_t>;
+constexpr std::array<Q54AttentionNode, 23> q54_score_graph{{
+    {PackedOp::Multiply, 0, 1}, {PackedOp::Rotate, 3, 32}, {PackedOp::Add, 3, 4},
+    {PackedOp::Rotate, 5, 64}, {PackedOp::Add, 5, 6}, {PackedOp::Rotate, 7, 64},
+    {PackedOp::Rotate, 8, 64}, {PackedOp::Add, 7, 9}, {PackedOp::Rotate, 10, 256},
+    {PackedOp::Add, 10, 11}, {PackedOp::Rotate, 12, 512}, {PackedOp::Add, 12, 13},
+    {PackedOp::Rotate, 14, 1024}, {PackedOp::Add, 14, 15}, {PackedOp::Rotate, 16, 4},
+    {PackedOp::Add, 16, 17}, {PackedOp::Rotate, 18, 4}, {PackedOp::Rotate, 19, 4},
+    {PackedOp::Add, 18, 20}, {PackedOp::Rotate, 21, 16}, {PackedOp::Add, 21, 22},
+    {PackedOp::MultiplySlots, 23, 0}, {PackedOp::Add, 16, 24},
+}};
+constexpr std::array<Q54AttentionNode, 8> q54_weight_graph{{
+    {PackedOp::Multiply, 101, 102}, {PackedOp::Rotate, 103, 4}, {PackedOp::Add, 103, 104},
+    {PackedOp::Rotate, 105, 4}, {PackedOp::Rotate, 106, 4}, {PackedOp::Add, 105, 107},
+    {PackedOp::Rotate, 108, 16}, {PackedOp::Add, 108, 109},
+}};
+using Q54AttentionAlignment = std::tuple<uint16_t, uint16_t, uint32_t, uint32_t>;
+constexpr std::array<Q54AttentionAlignment, 15> q54_attention_alignments{{
+    {25, 16, 42, 41}, {29, 26, 40, 39}, {30, 25, 41, 40}, {46, 29, 39, 38}, {34, 27, 40, 39},
+    {42, 32, 39, 38}, {48, 47, 38, 37}, {52, 51, 37, 36}, {68, 64, 36, 35}, {75, 73, 34, 33},
+    {89, 85, 32, 31}, {103, 101, 30, 28}, {117, 113, 27, 26}, {126, 103, 27, 24}, {138, 125, 23, 22},
+}};
+// Canonical SSA, physical substeps, displacement per substep.
+using Q54AttentionRotation = std::tuple<uint16_t, unsigned, unsigned>;
+constexpr std::array<Q54AttentionRotation, 27> q54_attention_rotations{{
+    {4, 1, 32}, {6, 1, 64}, {8, 1, 64}, {9, 1, 64}, {11, 1, 256}, {13, 1, 512}, {15, 2, 512},
+    {17, 1, 4}, {19, 1, 4}, {20, 1, 4}, {22, 4, 4}, {55, 1, 4}, {57, 1, 4}, {58, 1, 4}, {60, 4, 4},
+    {76, 1, 4}, {78, 1, 4}, {79, 1, 4}, {81, 4, 4}, {104, 1, 4}, {106, 1, 4}, {107, 1, 4},
+    {109, 4, 4}, {127, 1, 4}, {129, 1, 4}, {130, 1, 4}, {132, 4, 4},
+}};
+
+Q54ReorderedAttention remap_q54_delayed_attention(const PackedPlan& canonical, const Q54AttentionOrder& order,
+                                                   bool modeled = false) {
     check_generated_q54_value_suffix(canonical);
+    if (modeled) {
+        require(order == q54_reordered_attention_order(), "wrong Q54 modeled attention execution order");
+        const auto graph_matches = [&](const auto& graph, uint16_t start) {
+            return std::equal(graph.begin(), graph.end(), canonical.steps.begin() + start - 3,
+                [](const auto& node, const auto& step) {
+                    return node == Q54AttentionNode{step.op, step.left, step.rhs};
+                });
+        };
+        require(graph_matches(q54_score_graph, 3), "wrong Q54 modeled score graph");
+        require(graph_matches(q54_weight_graph, 103), "wrong Q54 modeled weight graph");
+    }
     for (const auto ssa : {46, 47}) {
         const auto& add = canonical.steps.at(ssa - 3);
         require(add.op == PackedOp::Add && add.left == (ssa == 46 ? 29 : 46) &&
@@ -3606,7 +3834,10 @@ Q54ReorderedAttention remap_q54_delayed_attention(const PackedPlan& canonical, c
     }
     require(order.back() == 138, "wrong Q54 reordered attention terminal");
     Q54ReorderedAttention result{{{}, std::vector<uint32_t>(139)},
-        {q54_block.score_towers(), q54_block.score_towers(), q54_block.value_towers()}, {}};
+        {q54_block.score_towers(), q54_block.score_towers(), q54_block.value_towers()}, {}, {}, {}};
+    std::vector<Q54AttentionState> states{{43, 1}, {43, 1}, {24, 1}};
+    auto next_alignment = q54_attention_alignments.begin();
+    auto next_rotation = q54_attention_rotations.begin();
     std::array<int, 139> remap;
     remap.fill(-1);
     std::iota(remap.begin(), remap.begin() + 3, 0);
@@ -3625,14 +3856,72 @@ Q54ReorderedAttention remap_q54_delayed_attention(const PackedPlan& canonical, c
             raw_towers = std::min(raw_towers, result.towers[step.rhs]);
         }
         const bool product = step.op == PackedOp::Multiply || step.op == PackedOp::MultiplySlots;
-        const auto after_drop = raw_towers - ((product && ssa != 126) || ssa == 133);
-        require(after_drop == (ssa >= 126 && ssa < 133 ? 24U : step.towers) && after_drop >= entry_towers,
-                "wrong Q54 reordered attention tower layout");
+        bool drop = (product && ssa != 126) || ssa == 133;
+        uint32_t raw_run = ssa >= 126 && ssa <= 133 ? 24 : 0;
+        if (modeled) {
+            if (ssa <= 23) {
+                raw_run = 43;
+                drop = false;
+            } else if (ssa >= 103 && ssa <= 110) {
+                raw_run = 28;
+                drop = ssa == 110;
+            }
+            const auto left = states.at(step.left);
+            const auto right = is_binary(step.op) ? states.at(step.rhs) : Q54AttentionState{};
+            raw_towers = is_binary(step.op) ? std::min(left.towers, right.towers) : left.towers;
+            if (is_binary(step.op)) {
+                require(left.degree == right.degree, "wrong Q54 modeled attention operand degree");
+                if (left.towers != right.towers) {
+                    const auto& node = canonical.steps[ssa - 3];
+                    const auto source = left.towers > right.towers ? node.left : node.rhs;
+                    require(left.degree == 1 && next_alignment != q54_attention_alignments.end() &&
+                                *next_alignment == Q54AttentionAlignment{ssa, source,
+                                    std::max(left.towers, right.towers), raw_towers},
+                            "wrong Q54 modeled attention alignment");
+                    ++next_alignment;
+                }
+            }
+            if (step.op == PackedOp::Rotate) {
+                const auto count = physical_rotation_count(step.rhs, true);
+                require(next_rotation != q54_attention_rotations.end() &&
+                            *next_rotation == Q54AttentionRotation{ssa, count, step.rhs / count} &&
+                            step.rhs % count == 0, "wrong Q54 modeled attention physical rotation");
+                ++next_rotation;
+            }
+            require(!product || left.degree == 1, "wrong Q54 modeled attention product degree");
+            const Q54AttentionState raw{raw_towers, left.degree + product};
+            require((raw_run ? raw == Q54AttentionState{raw_run, 2} : raw.degree == 1u + product) &&
+                        (raw.degree == 1 || product || step.op == PackedOp::Add || step.op == PackedOp::Rotate),
+                    "wrong Q54 modeled attention raw state");
+            const Q54AttentionState output{raw_towers - drop, raw.degree - drop};
+            result.modeled.push_back({ssa, left, right, raw, output});
+            states.push_back(output);
+            // SSA103's slot is recycled only after its window uses finish.
+            // The fork is a separate allocation with the remaining SSA126 use.
+            const auto post = q54_attention_post_drop(ssa);
+            result.post_drops.push_back(post);
+            if (post.operand) {
+                require(post.operand == ssa ? states.size() - 1 == post.operand : remap[post.operand] == post.operand,
+                        "wrong Q54 modeled attention post-drop slot");
+                auto& state = states.at(post.operand);
+                require(state == Q54AttentionState{post.clone ? 28u : 43u, 2},
+                        "wrong Q54 modeled attention post-drop input");
+                state = {state.towers - 1, 1};
+            }
+            require(!raw_run || step.towers == raw_run - 1, "wrong Q54 modeled attention eager tower layout");
+        }
+        const auto after_drop = raw_towers - drop;
+        require(after_drop == (raw_run && !drop ? raw_run : step.towers) && after_drop >= entry_towers,
+                 "wrong Q54 reordered attention tower layout");
         step.towers = after_drop;
         remap[ssa] = static_cast<int>(result.towers.size());
         result.towers.push_back(after_drop);
         result.pre_drop_extra.push_back(raw_towers - after_drop);
         result.plan.steps.push_back(std::move(step));
+    }
+    if (modeled) {
+        require(next_alignment == q54_attention_alignments.end() && next_rotation == q54_attention_rotations.end(),
+                "incomplete Q54 modeled attention alignment or rotation schedule");
     }
     return result;
 }
@@ -3644,7 +3933,20 @@ uint32_t admit_q54_reordered_attention(const Q54ReorderedAttention& attention, u
             "wrong Q54 reordered attention coowners");
     // Held inputs are charged once via the incoming tower inventory, then
     // kept past last SSA use. The sibling is a distinct external owner.
-    const PackedAttentionAllocation allocation{sibling_towers, attention.pre_drop_extra};
+    require(attention.modeled.empty() == attention.post_drops.empty(), "wrong Q54 modeled attention admission layout");
+    if (!attention.modeled.empty()) {
+        const auto order = q54_reordered_attention_order();
+        require(attention.modeled.size() == order.size() && attention.post_drops.size() == order.size(),
+                "wrong Q54 modeled attention admission layout");
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            const auto post = q54_attention_post_drop(order[i]);
+            require(attention.modeled[i].ssa == order[i] && attention.post_drops[i].operand == post.operand &&
+                        attention.post_drops[i].clone == post.clone,
+                    "wrong Q54 modeled attention admission drop schedule");
+        }
+    }
+    const PackedAttentionAllocation allocation{sibling_towers, attention.pre_drop_extra,
+                                               attention.modeled.empty() ? nullptr : &attention.post_drops};
     return admit_packed_liveness(attention.plan, attention.towers, 3, 2, q54_block, UnaryMode::None,
                                  0, 0, {136}, held, &allocation);
 }
@@ -3695,6 +3997,37 @@ private:
 
     const CryptoContext<DCRTPoly>& context_;
     PackedPlan plan_;
+};
+
+// The generated entry remains on its existing delayed-value schedule until
+// split HYBRID arithmetic and admission are integrated.
+class Q54ModeledAttention {
+private:
+    friend class GeneratedQ54Evaluator;
+    Q54ModeledAttention(const Q54ModeledAttention&) = delete;
+    Q54ModeledAttention& operator=(const Q54ModeledAttention&) = delete;
+
+    Q54ModeledAttention(const CryptoContext<DCRTPoly>& context, const PackedPlan& canonical)
+        : context_(context), attention_(remap_q54_delayed_attention(canonical, q54_reordered_attention_order(), true)) {
+#if defined(WITH_REDUCED_NOISE)
+        require(false, "the Q54 modeled evaluator requires the unreduced-noise build profile");
+#endif
+        check_q54_modeled_attention_scales(context);
+        require(OpenFHEParallelControls.GetNumThreads() == 1 && context->FindAutomorphismIndex(4) == 625,
+                "wrong Q54 modeled attention thread budget or automorphism");
+        require(admit_q54_reordered_attention(attention_, 0, {1, 2}, q54_block.score_towers()) == 412 &&
+                    admit_q54_reordered_attention(attention_, 1, {1, 2}, q54_block.residual_towers()) == 389,
+                "wrong Q54 modeled attention tower peak");
+    }
+
+    Ciphertext<DCRTPoly> evaluate(Ciphertext<DCRTPoly> query, const ResidentKV& resident) const {
+        std::vector<Ciphertext<DCRTPoly>> inputs{std::move(query), resident.key, resident.value};
+        return evaluate_packed_plan(context_, attention_.plan, std::move(inputs), true, nullptr, nullptr, nullptr,
+                                    {}, nullptr, &attention_.modeled, &attention_.post_drops);
+    }
+
+    const CryptoContext<DCRTPoly>& context_;
+    Q54ReorderedAttention attention_;
 };
 
 class GeneratedQ54ClientFixture {
@@ -3941,8 +4274,7 @@ void retire_q54_reply_pair(pllm::openfhe::ReplySpool& spool, const CryptoContext
                            const std::string& epoch, uint32_t phase, const pllm::openfhe::RecordDigest& input,
                            GeneratedQ54ReplyPair replies) {
     constexpr std::array<uint32_t, 2> towers{post_mlp_norm_towers, entry_towers};
-    spool.append_pair(phase, input, [&](std::ostream& frame, uint32_t index) {
-        const auto kind = index % towers.size();
+    spool.append_pair(phase, input, [&](std::ostream& frame, uint32_t kind) {
         check_q54_tail_operand(context, replies[kind], epoch, towers[kind]);
         write_refresh_ciphertext(frame, context, replies[kind], towers[kind], refresh_slots, true);
         replies[kind].reset();

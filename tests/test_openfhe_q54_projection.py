@@ -2,13 +2,16 @@
 
 import re
 from pathlib import Path
+from struct import unpack_from
 
 import numpy as np
 import pytest
 
 from examples.benchmarks import openfhe_q54_execution_error_qk as qk
+from examples.benchmarks import openfhe_q54_execution_error_parameters as parameters
 from examples.benchmarks import openfhe_q54_execution_error_qkv as qkv
 from examples.benchmarks import openfhe_q54_execution_error_repack as repack
+from examples.benchmarks import openfhe_q54_measurement as measurement
 
 
 NATIVE = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
@@ -30,6 +33,63 @@ def test_delayed_attention_abi_refuses_without_touching_descriptors(role, argume
         rf'\({signature}\) noexcept \{{\s*return 1;\s*\}}',
         PROVIDER,
     )
+
+
+def test_q54_modeled_attention_stock_seam_is_dormant_and_checks_before_arithmetic():
+    helper = PROVIDER.split("class Q54ModeledAttention {", 1)[1].split("\n};", 1)[0]
+    assert helper.lstrip().startswith("private:\n    friend class GeneratedQ54Evaluator;")
+    assert "Q54ModeledAttention" not in EVALUATOR
+    assert "check_q54_modeled_attention_scales(context)" in helper
+    assert "attention_.modeled, &attention_.post_drops" in helper
+    evaluator = PROVIDER.split("Ciphertext<DCRTPoly> evaluate_packed_plan(", 1)[1].split("\n}", 1)[0]
+    product = evaluator.split("result = context->EvalMultNoRelin(", 1)[1]
+    assert product.index("aligned.reset()") < product.index("check_attention_owner(result, modeled->raw, 1, 3)")
+    assert product.index("check_attention_owner(result, modeled->raw, 1, 3)") < product.index(
+        "context->RelinearizeInPlace(result)"
+    )
+    assert evaluator.index("uses[operand] == 1") < evaluator.index("auto fork = owner->Clone()")
+    assert evaluator.index("drop_attention(fork,") < evaluator.index("owner = std::move(fork)")
+    assert "unfinished Q54 modeled attention owner" in evaluator
+
+
+def test_q54_modeled_attention_native_scale_pins_match_public_profile():
+    scale_check = PROVIDER.split("void check_q54_modeled_attention_scales(", 1)[1].split("\n}", 1)[0]
+    public = parameters.public_profile()
+    pins = re.findall(r"\{(\d+), (\d+)\.0, (0x[0-9a-f.]+p\+42)\}", scale_check)
+    assert [(int(n), int(prime), float.fromhex(scale)) for n, prime, scale in pins] == [
+        (n, public.q[n - 1][0], float(public.scale(n))) for n in (43, 28, 24)
+    ]
+
+
+@pytest.mark.parametrize("phase", range(3))
+def test_q54_modeled_attention_rotation_order_and_fork_match_joint_census(phase):
+    native_rotations = PROVIDER.split("q54_attention_rotations{{", 1)[1].split("}};", 1)[0]
+    pins = [tuple(map(int, match)) for match in re.findall(r"\{(\d+), (\d+), (\d+)\}", native_rotations)]
+    upstream = measurement.upstream
+    wire = upstream._audit_packed_wire(measurement._attention_program(phase), "test")
+    rotations = []
+    for ssa in upstream._DELAYED_VALUE_ORDER:
+        op, _, rhs = unpack_from("<HHH", wire[ssa - 3])
+        if op == 5:
+            chain = upstream.ROTATION_CHAINS.get(rhs, (rhs,))
+            assert len(set(chain)) == 1
+            rotations.append((ssa, len(chain), chain[0]))
+    assert pins == rotations
+
+    for head, peak in enumerate((412, 389)):
+        boundaries = measurement.attention_boundaries(phase, head, q28=True, delayed_score=True, joint=True)
+        owners = {boundary.site: dict(boundary.owners) for boundary in boundaries}
+        assert max(map(sum, (entry.values() for entry in owners.values()))) == peak
+        assert owners[measurement.Site(18, "after_last_use")][16] == 43
+        assert owners[measurement.Site(16, "drop")][16] == 42
+        assert owners[measurement.Site(23, "after_last_use")][23] == 43
+        assert owners[measurement.Site(23, "drop")][23] == 42
+        fork = measurement.W_FORK
+        assert owners[measurement.Site(110, "drop")][110] == 27
+        assert owners[measurement.Site(fork, "fork")][103] == owners[measurement.Site(fork, "fork")][fork] == 28
+        assert owners[measurement.Site(fork, "drop")][fork] == 27
+        assert 103 not in owners[measurement.Site(fork, "after_last_use")]
+        assert fork not in owners[measurement.Site(126, "after_last_use")]
 
 
 def test_q54_projection_raw_schedule_uses_existing_stage_keys():
