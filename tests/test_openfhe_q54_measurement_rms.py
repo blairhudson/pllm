@@ -195,6 +195,11 @@ def test_native_source_drift_refused():
     assert changed != source
     with pytest.raises(ValueError, match="key transition source differs"):
         rms._check_source(changed, rms._SOURCE)
+    changed = source.replace("        normalized.reset();\n        for (const auto& tile : qkv) {",
+                             "        for (const auto& tile : qkv) {")
+    assert changed != source
+    with pytest.raises(ValueError, match="key transition source differs"):
+        rms._check_source(changed, rms._SOURCE)
     ingress = provider.with_name("eval_key_ingress.cpp").read_text()
     changed = ingress.replace("auto b = read_polynomials(record, shape.basis, shape.digits);",
                               "auto b = a;", 1)
@@ -226,7 +231,11 @@ def test_raw_bridge_all_phases_keep_dense_quote_and_scratch_buckets(bridges):
         assert sites[rms.Site(72, "qkv_keys", state=(46, 2))].live == 92 * MIB
         assert sites[rms.Site(72, "qkv_baby_publish", 7, (46, 2))].live == 736 * MIB
         assert sites[rms.Site(72, "qkv_dense_enter", state=(45, 1))].live == 720 * MIB
-        assert sites[rms.Site(72, "qkv_return", state=(44, 1))] == rms.Bytes(
+        for tile in range(2):
+            assert sites[rms.Site(72, "qkv_return", tile, (44, 1))] == rms.Bytes(
+                266 * MIB, dense_coefficients=266 * MIB,
+            )
+        assert sites[rms.Site(72, "qkv_caller_reset", state=(45, 1))] == rms.Bytes(
             176 * MIB, dense_coefficients=176 * MIB,
         )
     phase, bridge = bridges[0]
@@ -265,15 +274,18 @@ def test_raw_bridge_rotation_drop_and_owner_cadence(bridges):
     baby_sets = [raw] + [backs("publish", "qkv_baby_publish", step) for step in range(1, 8)]
     dropped = backs("retire", "qkv_baby_drop")
     held = backs("retire", "qkv_dense_last_use")
+    aliased = backs("retire", "qkv_caller_reset")
     assert [len(owner) for owner in baby_sets] == [3] + [4] * 7
     assert len(set.union(*baby_sets)) == 31
-    assert [len(owner & held) for owner in baby_sets] == [1] + [2] * 7
+    assert aliased == raw - dropped and len(aliased) == 1
+    assert [len(owner & held) for owner in baby_sets] == [0] + [2] * 7
     assert all(len(owner & dropped) == 2 for owner in baby_sets)
     assert [backs("use", "qkv_baby_input", step) for step in range(1, 8)] == baby_sets[:-1]
     for tile, active in enumerate(bridge.tables):
         for diagonal, used in enumerate(active):
-            owner = baby_sets[diagonal % 8] & held if used else set()
-            assert backs("use", "qkv_term", tile * 1024 + diagonal) == owner
+            owner = baby_sets[diagonal % 8] - dropped if used else set()
+            operands = backs("use", "qkv_term", tile * 1024 + diagonal)
+            assert operands & (held | aliased) == owner
 
 
 @pytest.mark.parametrize("stage, action, change", [
@@ -291,7 +303,7 @@ def test_raw_bridge_rejects_misbound_site(bridges, stage, action, change):
         rms._replay(*phase, supplied=events, bridge=bridge)
 
 
-def test_raw_bridge_rejects_early_drop_and_extra_caller_alias(bridges):
+def test_raw_bridge_rejects_early_drop_and_bad_caller_reset(bridges):
     phase, bridge = bridges[0]
     events = list(rms._events(*phase[1:4], bridge=bridge))
     last_baby = next(i for i, e in enumerate(events) if e.site.stage == "qkv_baby_publish" and e.site.step == 7)
@@ -303,8 +315,53 @@ def test_raw_bridge_rejects_early_drop_and_extra_caller_alias(bridges):
         rms._replay(*phase, supplied=early, bridge=bridge)
 
     source_body = next(e.backing for e in events if e.action == "publish" and e.site.stage == "raw_publish")
+    reset = next(i for i, e in enumerate(events) if e.action == "retire" and e.backing == source_body)
+    early_reset = list(events)
+    before_bias = next(i for i, e in enumerate(events) if e.site.stage == "qkv_bias")
+    early_reset.insert(before_bias, early_reset.pop(reset))
+    with pytest.raises(ValueError, match="backing lifetime/order"):
+        rms._replay(*phase, supplied=early_reset, bridge=bridge)
     kept = [e for e in events if not (e.action == "retire" and e.backing == source_body)]
     with pytest.raises(ValueError, match="backing lifetime/order"):
         rms._replay(*phase, supplied=kept, bridge=bridge)
     with pytest.raises(ValueError, match="wrong QKV output ownership"):
         rms._census(kept)
+
+
+def test_raw_bridge_binds_accumulator_bias_and_return_order(bridges):
+    phase, bridge = bridges[0]
+    events = list(rms._events(*phase[1:4], bridge=bridge))
+    for stage in ("qkv_accumulate", "qkv_bias", "qkv_return"):
+        first, second, *_ = [i for i, e in enumerate(events) if e.action == "use" and e.site.stage == stage]
+        assert events[first].backing != events[second].backing
+        swapped = list(events)
+        swapped[first] = replace(events[first], backing=events[second].backing)
+        swapped[second] = replace(events[second], backing=events[first].backing)
+        with pytest.raises(ValueError, match="backing lifetime/order"):
+            rms._replay(*phase, supplied=swapped, bridge=bridge)
+
+    for tile in range(2):
+        bias = next(e for e in events if e.site.stage == "qkv_bias" and e.site.step == tile and e.action == "publish")
+        returned = next(e for e in events if e.site.stage == "qkv_return" and e.site.step == tile)
+        assert returned.backing == bias.backing
+
+
+def test_raw_bridge_rejects_float_backing_ids(bridges):
+    phase, bridge = bridges[0]
+    events = list(rms._events(*phase[1:4], bridge=bridge))
+    i = next(i for i, e in enumerate(events) if e.action == "use" and e.site.stage == "qkv_return")
+    events[i] = replace(events[i], backing=float(events[i].backing))
+    with pytest.raises(ValueError, match="backing lifetime/order"):
+        rms._replay(*phase, supplied=events, bridge=bridge)
+    with pytest.raises(ValueError, match="invalid RMS backing ID"):
+        rms._census(events)
+
+
+@pytest.mark.parametrize("tile, diagonal, bit", [(0, 17, False), (1, 1023, False), (1, 41, 1)])
+def test_raw_bridge_rejects_substituted_diagonal_coverage(bridges, tile, diagonal, bit):
+    phase, bridge = bridges[0]
+    tables = [list(row) for row in bridge.tables]
+    tables[tile][diagonal] = bit
+    substituted = replace(bridge, tables=tuple(tuple(row) for row in tables))
+    with pytest.raises(ValueError, match="generated diagonal coverage"):
+        rms._replay(*phase, bridge=substituted)

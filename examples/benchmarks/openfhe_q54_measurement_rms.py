@@ -39,8 +39,8 @@ _SOURCE = (
     ("Ciphertext<DCRTPoly> evaluate_packed_plan(", "bool admitted_rotation(",
      "4b5b0de83043c1d64bfd2db01beecfa557ca38b7ce273e42ae90b5bb6b06114c"),
     ("        keys.enter(KeyStage::Norm);\n        std::vector",
-     "        auto qkv = evaluate_unary_dense(context, normalized, plan_.qkv[phase]);",
-     "7ca2085f3df6b89110a1fdeacd02867edbc088f8444282b9ec09cd64940ef80b"),
+     "        for (const auto& tile : qkv) {",
+     "ccbccbc25a43c2fd175dcd4834c56beb8ee6e32f6202c35ca22b8ffaf61f696b"),
 )
 _KEY_SOURCE = (
     ("std::vector<DCRTPoly> read_polynomials(", "void write_polynomials(",
@@ -224,6 +224,16 @@ class Bridge:
     dense_cap: int
 
 
+def _check_bridge_tables(tables):
+    # All 1024 diagonals in both tiles are populated in each sealed 4/1/1
+    # phase. Check the generated wires and replay inputs against this same
+    # coverage contract; matching caller events cannot bless a sparse mask.
+    if (type(tables) is not tuple or len(tables) != qkv.TILES
+            or any(type(row) is not tuple or len(row) != qkv.WIDTH
+                   or any(bit is not True for bit in row) for row in tables)):
+        raise ValueError("QKV bridge tables differ from generated diagonal coverage")
+
+
 def _bridge(phase, table, dense_cap):
     _, gamma, dense = qkv._profiles()
     rows, _ = phase
@@ -232,12 +242,13 @@ def _bridge(phase, table, dense_cap):
         raise ValueError("existing Q54 dense coefficient reservation differs")
     diagonals = np.frombuffer(table, "<f8", count=qkv.TILES * qkv.WIDTH**2 * rows)
     active = diagonals.reshape(qkv.TILES, qkv.WIDTH, qkv.WIDTH * rows).any(axis=2)
-    if not active[:, -qkv.BABIES:].any(axis=1).all():
-        raise ValueError("generated Q54 QKV leading giant is empty")
-    return Bridge(tuple(tuple(map(bool, row)) for row in active), gamma.prime, dense.prime, dense_cap)
+    tables = tuple(tuple(map(bool, row)) for row in active)
+    _check_bridge_tables(tables)
+    return Bridge(tables, gamma.prime, dense.prime, dense_cap)
 
 
 def _bridge_events(trace, ssa, raw, bridge):
+    _check_bridge_tables(bridge.tables)
     arm = qkv.RAW
     qkv._check_arm(arm)
     if arm.baby_state != (46, 2) or arm.baby_step not in QKV_KEYS or arm.giant_step not in QKV_KEYS:
@@ -247,8 +258,8 @@ def _bridge_events(trace, ssa, raw, bridge):
         raise ValueError("wrong QKV drop prime")
     trace.site = Site(ssa, "qkv_enter", state=arm.baby_state)
     fixed = tuple(trace.add(kind, size) for kind, size in measurement.RESERVATIONS.items())
-    # Move the only Norm output owner into baby zero. All eight raw owners
-    # coexist before any drop, so no raw source aliases a new Q45 owner.
+    # Baby zero aliases caller-owned normalized and drops in place. Count
+    # the backing once, through the caller's reset after the dense return.
     babies = [raw]
     for baby in range(1, qkv.BABIES):
         trace.site = Site(ssa, "qkv_baby_input", baby, arm.baby_state, arm.baby_step)
@@ -289,9 +300,12 @@ def _bridge_events(trace, ssa, raw, bridge):
                 trace.site = Site(ssa, "qkv_term", tile * qkv.WIDTH + diagonal, arm.giant_state)
                 trace.use(babies[baby])
                 encoding = trace.add("encoding", q * LIMB)
+                trace.use((encoding,))
                 body, tails = _pair(trace, "operation_pair", q, drop=True)
                 term = body + tails
                 if accum:
+                    trace.site = Site(ssa, "qkv_accumulate", tile * qkv.WIDTH + diagonal, arm.giant_state)
+                    trace.use(accum + term)
                     body, tails = _pair(trace, "operation_pair", q, drop=True)
                     trace.retire(*accum, *term)
                 accum = body + tails
@@ -304,7 +318,7 @@ def _bridge_events(trace, ssa, raw, bridge):
             trace.retire(trace.add("drop", LIMB), tail)
         tiles.append(accum[:-2])
     trace.site = Site(ssa, "qkv_dense_last_use")
-    for baby in babies:
+    for baby in babies[1:]:
         trace.retire(*baby)
     trace.retire(slots)
     for tile, old in enumerate(tiles):
@@ -312,12 +326,19 @@ def _bridge_events(trace, ssa, raw, bridge):
         bias_slots = trace.add("qkv_slots", U.SLOTS * 8)
         encoding = trace.add("encoding", (q - 1) * LIMB)
         trace.retire(bias_slots)
+        trace.use(old + (encoding,))
         body, _ = _pair(trace, "operation_pair", q - 1, drop=False)
         trace.retire(*old)
         trace.publish(body)
         trace.retire(encoding)
+        tiles[tile] = body
     trace.site = Site(ssa, "qkv_exit")
     trace.retire(*fixed)
+    for tile, body in enumerate(tiles):
+        trace.site = Site(ssa, "qkv_return", tile, (44, 1))
+        trace.use(body)
+    trace.site = Site(ssa, "qkv_caller_reset", state=(45, 1))
+    trace.retire(*babies[0])
 
 
 def _events(records, ledger, ordered_drops, *, bridge=None):
@@ -392,7 +413,6 @@ def _events(records, ledger, ordered_drops, *, bridge=None):
         trace.site = Site(len(records), "qkv_keys", state=qkv.RAW.baby_state)
         trace.mode("handoff")
         _bridge_events(trace, terminal, live.pop(terminal), bridge)
-        trace.site = Site(terminal, "qkv_return", state=(44, 1))
     trace.mode("finish")
     return tuple(trace.events)
 
@@ -456,6 +476,8 @@ def _census(events):
     dense_kinds = {"mod_down", "operation_pair", "pre_drop", "encoding"}
     seen = set()
     for event in events:
+        if type(event.backing) is not int:
+            raise ValueError("invalid RMS backing ID")
         if event.action == "allocate":
             if (event.backing in seen or event.size <= 0 or event.backing <= 0
                     or mode in (None, "finish")):
@@ -487,8 +509,11 @@ def _census(events):
                 raise ValueError("invalid raw QKV handoff")
             handoff = True
         elif event.action == "use":
-            if not handoff or live.get(event.backing, ("", 0))[0] != "payload":
-                raise ValueError("QKV use lacks an owned ciphertext backing")
+            kind, _ = live.get(event.backing, ("", 0))
+            if not handoff or not (kind == "payload"
+                                   or (kind == "encoding" and event.site.stage in {"qkv_term", "qkv_bias"})
+                                   or (kind in {"operation_pair", "pre_drop"} and event.site.stage == "qkv_accumulate")):
+                raise ValueError("QKV use lacks an owned operand backing")
         else:
             if (sequence >= len(transitions) or event.action != transitions[sequence]
                     or any(totals[k] for k in ("hybrid", "key_import", "arithmetic"))):
@@ -514,7 +539,7 @@ def _replay(phase, records, ledger, ordered_drops, limits, supplied=None, *, bri
     expected = _events(records, ledger, ordered_drops, bridge=bridge)
     if supplied is not None:
         for want, got in zip_longest(expected, supplied):
-            if type(got) is not Event or want != got:
+            if type(got) is not Event or type(got.backing) is not int or want != got:
                 raise ValueError("RMS backing lifetime/order or transition differs from generated plan")
     peaks, strict, site_peaks = _census(expected)
     shared_fit = max(peaks.hybrid, peaks.key_import) <= limits.shared
