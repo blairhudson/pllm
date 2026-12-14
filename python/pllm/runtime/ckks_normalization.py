@@ -27,13 +27,15 @@ _INVERSE_RMS = (
 )
 
 
-def packed_rms_norm(a, source, weight, *, active_rows, row_stride, epsilon, input_gain, rotation_keys):
+def packed_rms_norm(a, source, weight, *, active_rows, row_stride, epsilon, input_gain, rotation_keys,
+                    inverse_root=None):
     """Normalize encrypted rows; inactive rows and padded features stay zero.
 
     The caller admits a numeric profile with scaled active row energies in
     ``SCALED_ENERGY_RANGE``. This circuit performs no private range check.
     Input features beyond ``weight`` must be zero. ``input_gain`` is a public
-    power of two and cancels in RMSNorm.
+    power of two and cancels in RMSNorm. An optional ``inverse_root(a, t)``
+    evaluates the inverse root of midpoint + radius*t on the same domain.
     """
     slots = a.encoder.slot_count()
     weight = np.asarray(weight, dtype=np.float64)
@@ -68,7 +70,7 @@ def packed_rms_norm(a, source, weight, *, active_rows, row_stride, epsilon, inpu
     active = np.tile(np.arange(row_stride) < active_rows, slots // row_stride)
     t = a.multiply_plain(energy, (active / (radius * weight.size)).tolist())
     t = a.add_plain(t, (active * ((epsilon * input_gain**2 - midpoint) / radius)).tolist())
-    inverse = polynomial(a, t, _INVERSE_RMS)
+    inverse = polynomial(a, t, _INVERSE_RMS) if inverse_root is None else inverse_root(a, t)
     normalized = a.multiply(scaled, inverse)
     gamma = np.zeros((slots // row_stride, row_stride))
     gamma[:weight.size, :active_rows] = weight[:, None]

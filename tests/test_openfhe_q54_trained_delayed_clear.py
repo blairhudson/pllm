@@ -76,10 +76,16 @@ def test_trained_delayed_clear_still_requires_the_exact_phase_program(monkeypatc
         comparison.compare_delayed_clear(*upstream._generated_composition_operands(), refined=refined)
 
 
-def test_refined_attention_checks_ranges_and_charges_delayed_coowners():
+@pytest.mark.parametrize("refined_rms", [False, True])
+def test_refined_attention_checks_ranges_and_charges_delayed_coowners(refined_rms):
     staged, binding, skip = upstream._generated_composition_operands()
     candidate = upstream._candidate(staged, binding, skip, tail_profile=upstream.TailProfile.CONTINUATION_PRE64,
-                                    refined=True)
+                                    refined=True, refined_rms=refined_rms)
+    if refined_rms:
+        assert candidate.wire.startswith(upstream._REFINED_RMS_CLEAR)
+        for phase in candidate.quotes:
+            rms = phase["input_norm"]
+            assert (rms["operations"], rms["live_towers"], rms["output_towers"]) == (101, 505, 45)
     with pytest.raises(ValueError, match="trained-style clear replay"):
         upstream._fourfold_clear(staged, binding, candidate, delayed_value=True)
     replay, _ = upstream._replay_candidate(staged, binding, candidate.wire, candidate, fourfold=True,
@@ -105,6 +111,30 @@ def test_refined_attention_checks_ranges_and_charges_delayed_coowners():
         rows=rows, prefix=prefix,
     )
     assert result is None and centered[1] * 16 > 13 and not denominators
+
+
+def test_refined_input_rms_retains_original_domain_and_mask():
+    gamma = np.linspace(-1, 1, upstream.HIDDEN)
+    plan = upstream.normalization_plan(
+        gamma, upstream.EPSILON, 3, input_towers=upstream.Q, rotation_keys=upstream.ROTATION_KEYS,
+        early_reductions=True, inverse_root=upstream._refined_input_inverse,
+    )
+
+    def evaluate(energies):
+        scale = np.sqrt(np.array(energies) / upstream.INPUT_GAIN**2 - upstream.EPSILON)
+        rows = np.broadcast_to(scale[:, None], (3, upstream.HIDDEN))
+        result, coordinate, _ = upstream._program(
+            plan, (upstream._point(upstream.pack_rows(rows)),), (upstream.Q,), upstream.RMS_TOWERS, rows=3,
+        )
+        return rows, result, coordinate
+
+    rows, result, _ = evaluate([0.500001, 1.25, 1.999999])
+    expected = upstream.pack_rows(rows * gamma / np.sqrt(rows**2 + upstream.EPSILON))
+    for endpoint in result:
+        np.testing.assert_allclose(endpoint, expected, rtol=1e-11, atol=0)
+    for energy in (0.499999, 2.000001):
+        _, result, coordinate = evaluate([1.25, 1.25, energy])
+        assert result is None and max(map(abs, coordinate)) > 1
 
 
 @pytest.mark.parametrize(("fault", "refusal"), [

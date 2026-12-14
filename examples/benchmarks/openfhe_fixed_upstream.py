@@ -73,6 +73,7 @@ from examples.benchmarks.openfhe_post_mlp_42 import STRIDE, WIDTH, _pack
 from examples.benchmarks.openfhe_post_mlp_gain import MIXED_PHASES, _records, _terminal_metrics
 from examples.benchmarks.openfhe_post_rms_batch import _dot, _down, _up
 from examples.benchmarks.openfhe_post_rms_certificate import _outward_float, _sqrt_bounds
+from examples.benchmarks.openfhe_post_rms_replacement_control import blocked_chebyshev, chebyshev_seed
 from examples.benchmarks.openfhe_post_rms_single_distractor import _add, _mul, _sub
 from examples.benchmarks.openfhe_refresh_roles import (
     BLOCK_SCORE_TOWERS,
@@ -127,6 +128,7 @@ class TailProfile(Enum):
 
 
 _REFINED_CLEAR = b"pllm/ckks-fixed-continuation-pre64-refined-clear/v1\0"
+_REFINED_RMS_CLEAR = b"pllm/ckks-fixed-continuation-pre64-refined-rms-clear/v1\0"
 _SEALED_MANIFEST = b"pllm/ckks-fixed-continuation-pre64-sealed/v1\0"
 _GENERATED_OPERAND = "98777c568b7c4591dd096cb446e9146ece01736c301dabca8329977e03da3e41"
 _CLEAR_PLAN = "b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0"
@@ -285,7 +287,16 @@ def generated_control():
     return operands, binding, operands[0][:, :WIDTH].copy()
 
 
-def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None, refined=False):
+def _refined_input_inverse(a, t):
+    # Degree 24 on the original input-energy domain. The blocked form
+    # preserves the 54 -> 45 tower path without a Newton step.
+    coefficients, _ = chebyshev_seed(SCALED_ENERGY_RANGE, tail_target=1e-12)
+    return blocked_chebyshev(a, t, coefficients)
+
+
+def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None, refined=False, refined_rms=False):
+    if refined_rms and not refined:
+        raise ValueError("refined input RMS requires refined attention")
     if tail_profile is not None and tail_profile is not TailProfile.CONTINUATION_PRE64:
         raise ValueError("unknown fixed upstream tail profile")
     embeddings, gamma, projections, output, post_gamma, mlp_weights = _bind(staged, binding)
@@ -302,7 +313,7 @@ def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None, ref
     if refined:
         if tail_profile is not TailProfile.CONTINUATION_PRE64:
             raise ValueError("refined attention requires PRE64 clear replay")
-        manifest = _REFINED_CLEAR
+        manifest = _REFINED_RMS_CLEAR if refined_rms else _REFINED_CLEAR
     parts = [manifest, pack("<4H", Q, P, SCALE_BITS, 0), bytes.fromhex(binding.sha256)]
     phases, quotes = [], []
     for ordinal, (rows, prefix) in enumerate(TWO_DECODE_SHAPES):
@@ -311,7 +322,7 @@ def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None, ref
         start = prefix - rows
         active = slice(start, prefix)
         norm = normalization_plan(gamma, EPSILON, rows, input_towers=Q, rotation_keys=ROTATION_KEYS,
-                                  early_reductions=True)
+                                  early_reductions=True, inverse_root=_refined_input_inverse if refined_rms else None)
         rms_quote = _packed_admission(norm, "Q54 RMS", (Q,), RMS_TOWERS,
                                       operation_cap=_RMS_OPERATIONS, tower_cap=_RMS_LIVE_TOWERS)
         # Widen FP32 RoPE before folding, as qkv_plan does. The resulting
@@ -638,9 +649,10 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
     if type(serialized) is not bytes or serialized != candidate.wire:
         raise ValueError("fixed upstream profile, position, append or operand binding differs")
     digest = sha256(candidate.wire).hexdigest()
-    refined = serialized.startswith(_REFINED_CLEAR)
+    manifest = next((tag for tag in (_REFINED_CLEAR, _REFINED_RMS_CLEAR) if serialized.startswith(tag)), None)
+    refined = manifest is not None
     if not generated_limits:
-        manifest = _REFINED_CLEAR if refined else TailProfile.CONTINUATION_PRE64.value
+        manifest = manifest or TailProfile.CONTINUATION_PRE64.value
         header = manifest + pack("<4H", Q, P, SCALE_BITS, 0) + bytes.fromhex(binding.sha256)
         if (not fourfold or early_value or candidate.tail_plan is None or not serialized.startswith(header)
                 or not serialized.endswith(candidate.tail_plan.wire())):
