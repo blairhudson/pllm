@@ -54,7 +54,7 @@ against the margin-adjusted trained quote before release. With these pins,
 
 ## Trained authorization and release
 
-Training-data access remains held pending actual generated qualification and
+Each trained checkpoint invocation requires generated qualification and
 a separate parent grant. The parent owns exclusivity and spends a fresh grant
 on one exact invocation, binding the verified launcher, frozen root,
 interpreter, approved measured peak and absolute local snapshot. In that
@@ -111,6 +111,25 @@ binary64 L2 upper endpoint. A nonpositive bound gives no positive-slack
 certificate and does not by itself establish a deterministic deficit.
 An upward-rounded L2 endpoint can reduce published slack below zero.
 Keep raw diagnostics, paths, bindings and operands private.
+
+### Trained layer-0 CPU result
+
+On 2026-12-14, launcher `a95d8343` with the frozen `70261dc4` root passed
+the binding and generated controls above. One supervised local invocation
+then returned `deterministic-slack` for the pinned Qwen2.5-0.5B-Instruct
+layer-0 slice (two query heads, one KV head, 128 residual coordinates).
+The launcher exited zero with empty stderr after worker retirement.
+
+| Prefix | Positions | Largest residual L2 upper | Smallest slack lower |
+| --- | --- | ---: | ---: |
+| 4 | 0–3 | 2.861e-7 | 0.0009997139 |
+| 5 | 4 | 3.240e-7 | 0.0009996760 |
+| 6 | 5 | 1.484e-7 | 0.0009998516 |
+
+Upper bounds round up and slack bounds round down. All six rows met the
+strict `0.001` radius for the serialized clear baseline. This measures the
+attention residual before post-attention RMS and MLP. The delayed Mode 8
+arithmetic and encrypted trained comparison still require separate checks.
 
 ## Six-row comparison fixture on main
 
@@ -173,6 +192,6 @@ not establish its origin or authorize publication.
   work, with bounded retirement and publication. Verify actual capacity and
   successful custody on the exact generated route before proposing trained
   execution.
-- CPU checks do not spend or satisfy either execution gate. Trained access
+- CPU checks do not spend or satisfy either encrypted execution gate. Trained HE access
   stays held until the exact generated route passes supervised qualification
   and the parent separately releases one scoped trained invocation.
