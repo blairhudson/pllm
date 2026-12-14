@@ -21,7 +21,7 @@ from examples.benchmarks import openfhe_fixed_tail_source as source
 from examples.benchmarks import openfhe_fixed_upstream as candidate
 from examples.benchmarks import openfhe_six_row_comparison as comparison
 from examples.benchmarks import openfhe_six_row_observer as observer
-from pllm.runtime import host_swap
+from pllm.runtime import benchmark_resources, host_swap
 from pllm.runtime.benchmark_resources import ExecutionResourceScope
 from test_ckks_backend import _refresh_observation
 
@@ -208,11 +208,11 @@ def _generated_args():
                            refined_input_rms=False)
 
 
-def _mock_generated_binding(monkeypatch):
+def _mock_generated_binding(monkeypatch, *, check_loaded=lambda: None):
     modules = {"numpy": np, "openfhe_ckks_continuation": continuation,
                "openfhe_fixed_tail_source": source, "openfhe_fixed_upstream": candidate,
-               "openfhe_six_row_comparison": comparison}
-    monkeypatch.setattr(observer, "bind", lambda root, interpreter: (modules, lambda: None))
+               "openfhe_six_row_comparison": comparison, "benchmark_resources": benchmark_resources}
+    monkeypatch.setattr(observer, "bind", lambda root, interpreter: (modules, check_loaded))
     monkeypatch.setattr(continuation, "_trained_weights", Mock(side_effect=AssertionError("no checkpoint I/O")))
     monkeypatch.setattr(continuation, "run_roles", Mock(side_effect=AssertionError("no native HE")))
     monkeypatch.setattr(observer.resource, "getrusage", lambda who: SimpleNamespace(ru_maxrss=123))
@@ -273,8 +273,30 @@ def test_refined_input_rms_requires_attention_improvement(monkeypatch):
         return compare(*args, **kwargs)
 
     monkeypatch.setattr(comparison, "compare_delayed_clear", ignore_refinement)
-    with pytest.raises(ValueError, match="invalid six-row observer result"):
+    with pytest.raises(ValueError, match="invalid six-row observer result") as failure:
         observer._run_worker(args, time.monotonic() + 60)
+    assert observer.GENERATED_ABORTS[observer._generated_abort_code(failure.value)] == "combined-control"
+
+
+@pytest.mark.parametrize(("reports", "category"), [
+    ([{"status": observer.DELAYED_PASS}], "negative-control"),
+    ([{"status": "delayed-clear:rms-output-refusal"}, ValueError("/private/mismatch")], "attention-control"),
+    ([{"status": "delayed-clear:rms-output-refusal"}, {"status": observer.DELAYED_PASS},
+      ValueError("/private/mismatch")], "combined-control"),
+])
+def test_generated_diagnoses_failed_control_without_reissue(monkeypatch, reports, category):
+    _mock_generated_binding(monkeypatch)
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(3))
+    args = _generated_args()
+    args.delayed_clear = args.refined_attention = args.refined_input_rms = True
+    observe = Mock(side_effect=reports)
+    monkeypatch.setattr(observer, "_observe", observe)
+    with pytest.raises(ValueError) as failure:
+        observer._run_worker(args, time.monotonic() + 5)
+    assert observer.GENERATED_ABORTS[observer._generated_abort_code(failure.value)] == category
+    assert observe.call_count == len(reports)
+    continuation._trained_weights.assert_not_called()
+    continuation.run_roles.assert_not_called()
 
 
 def test_delayed_parity_failure_is_not_a_public_numeric_refusal():
@@ -437,14 +459,30 @@ def test_mocked_generated_peak_must_fit_trained_quote(monkeypatch, over_limit):
     assert 0 < peak < 8 * observer.GIB
     monkeypatch.setattr(observer.resource, "getrusage", lambda who: SimpleNamespace(ru_maxrss=peak))
     if over_limit:
-        with pytest.raises(ValueError, match="refresh memory estimate exceeds the 8 GiB sampled RSS cap"):
+        with pytest.raises(ValueError) as failure:
             observer._run_worker(_generated_args(), time.monotonic() + 5)
+        assert observer.GENERATED_ABORTS[observer._generated_abort_code(failure.value)] == "final-peak"
+        assert failure.value.__cause__.args == ("refresh memory estimate exceeds the 8 GiB sampled RSS cap",)
     else:
         frame = json.loads(observer._run_worker(_generated_args(), time.monotonic() + 5))
         assert frame["generated_peak_bytes"] == peak
         assert observer._quote(continuation, peak)["estimated_peak_bytes"] == 8 * observer.GIB
     continuation._trained_weights.assert_not_called()
     continuation.run_roles.assert_not_called()
+
+
+def test_generated_diagnoses_final_loaded_check_before_peak(monkeypatch):
+    loaded = Mock(side_effect=ImportError("/private/origin"))
+    _mock_generated_binding(monkeypatch, check_loaded=loaded)
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(3))
+    monkeypatch.setattr(observer, "_observe", Mock(side_effect=_generated_reports()))
+    peak = Mock()
+    monkeypatch.setattr(observer.resource, "getrusage", peak)
+    with pytest.raises(ValueError) as failure:
+        observer._run_worker(_generated_args(), time.monotonic() + 5)
+    assert observer.GENERATED_ABORTS[observer._generated_abort_code(failure.value)] == "final-loaded"
+    loaded.assert_called_once()
+    peak.assert_not_called()
 
 
 def _invoke_parent(monkeypatch, root, *mode):
@@ -565,8 +603,11 @@ def test_generated_worker_faults_never_return_staged_frame(monkeypatch, fault):
     monkeypatch.setattr(ExecutionResourceScope, "start", capture)
     monkeypatch.setattr(host_swap, "host_snapshot", snapshot)
     error = {"cancel": KeyboardInterrupt, "timeout": TimeoutError, "retire": OSError}.get(fault, RuntimeError)
-    with pytest.raises(error):
+    with pytest.raises(error) as failure:
         observer._run_worker(_generated_args(), time.monotonic() + 10)
+    if fault in ("launch", "swap", "memory", "pressure"):
+        category = "resource-headroom" if fault == "launch" else "resource-supervisor"
+        assert observer.GENERATED_ABORTS[observer._generated_abort_code(failure.value)] == category
     if fault == "launch":
         candidate.discriminate.assert_not_called()
     else:
@@ -591,10 +632,94 @@ def test_parent_releases_only_one_bounded_frame_after_process_exit(program, erro
             observer._collect(command, time.monotonic() + (0.2 if error is TimeoutError else 5), check)
 
 
-def test_parent_refuses_unretired_group(monkeypatch):
+@pytest.mark.parametrize(("failure", "expired", "code"), [
+    (ImportError("/private/import"), False, 73),
+    (ImportError("/private/import"), True, 1),
+    (RuntimeError("/private/operation"), False, 75),
+    (SystemExit(73), False, 1),
+    (TimeoutError("/private/deadline"), False, 1),
+    (KeyboardInterrupt(), False, 1),
+])
+@pytest.mark.parametrize("generated", [False, True])
+def test_worker_only_encodes_generated_failures(monkeypatch, capsys, failure, expired, code, generated):
+    monkeypatch.setattr(observer, "_runtime", Mock())
+    monkeypatch.setattr(observer.os, "getsid", lambda _: os.getpid())
+    monkeypatch.setattr(observer.stat, "S_ISFIFO", lambda _: True)
+    monkeypatch.setattr(observer, "_run_worker", Mock(side_effect=failure))
+    if expired:
+        monkeypatch.setattr(observer, "_remaining", Mock(side_effect=[1, TimeoutError("/private/deadline")]))
+    mode = "--generated" if generated else "--binding-only"
+    monkeypatch.setattr(sys, "argv", ["observer", "--root", "/", "--interpreter", sys.executable, mode])
+    with pytest.raises(SystemExit) as exit:
+        observer.main(worker_deadline=time.monotonic() + 5)
+    assert exit.value.code == (code if generated else 1)
+    assert capsys.readouterr() == ("", "six-row observer aborted; no authorized result\n")
+    observer._run_worker.assert_called_once()
+
+
+@pytest.mark.parametrize(("mode", "program", "category"), [
+    *(("--generated", f"raise SystemExit({code})", category) for code, category in observer.GENERATED_ABORTS.items()),
+    ("--binding-only", "raise SystemExit(73)", None),
+    ("--checkpoint", "raise SystemExit(73)", None),
+    ("--generated", "raise SystemExit(82)", None),
+    ("--generated", "print('/private/partial', end=''); raise SystemExit(73)", None),
+    ("--generated", 'print("{}"); raise SystemExit(73)', None),
+    ("--generated", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)", None),
+])
+def test_parent_emits_only_retired_empty_generated_exit_category(
+    tmp_path, monkeypatch, capsys, mode, program, category,
+):
+    spawn = os.posix_spawn
+    absent = Mock(wraps=observer._absent_group)
+    monkeypatch.setattr(observer, "_absent_group", absent)
+    monkeypatch.setattr(os, "posix_spawn", lambda executable, command, env, **kwargs: spawn(
+        executable, [executable, "-I", "-S", "-B", "-c",
+                     "import sys; print('/private/stderr', file=sys.stderr); " + program], env, **kwargs,
+    ))
+    flags = [mode, "/private/checkpoint", "--generated-peak-bytes", "123"] if mode == "--checkpoint" else [mode]
+    with pytest.raises(SystemExit) as exit:
+        _invoke_parent(monkeypatch, tmp_path, *flags)
+    assert exit.value.code == 1
+    detail = f"generated worker failure: {category}; " if category else ""
+    assert capsys.readouterr() == ("", f"six-row observer aborted; {detail}no authorized result\n")
+    absent.assert_called_once()
+
+
+@pytest.mark.parametrize("fault", ["cancel", "deadline"])
+def test_generated_exit_diagnosis_requires_current_acceptance(tmp_path, monkeypatch, capsys, fault):
+    spawn = os.posix_spawn
+    absent = observer._absent_group
+    remaining = observer._remaining
+    retired = False
+
+    def probe(pid):
+        nonlocal retired
+        retired = absent(pid)
+        if retired and fault == "cancel":
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+        return retired
+
+    def deadline(end):
+        if retired and fault == "deadline":
+            raise TimeoutError("/private/clock")
+        return remaining(end)
+
+    monkeypatch.setattr(observer, "_absent_group", probe)
+    monkeypatch.setattr(observer, "_remaining", deadline)
+    monkeypatch.setattr(os, "posix_spawn", lambda executable, command, env, **kwargs: spawn(
+        executable, [executable, "-I", "-S", "-B", "-c", "raise SystemExit(73)"], env, **kwargs,
+    ))
+    with pytest.raises(SystemExit) as exit:
+        _invoke_parent(monkeypatch, tmp_path, "--generated")
+    assert retired and exit.value.code == 1
+    assert capsys.readouterr() == ("", "six-row observer aborted; no authorized result\n")
+
+
+@pytest.mark.parametrize("program", ['print(\'{"status":"binding-verified"}\')', "raise SystemExit(73)"])
+def test_parent_refuses_unretired_group(monkeypatch, program):
     absent = Mock(side_effect=[False, True])
     monkeypatch.setattr(observer, "_absent_group", absent)
-    command = [sys.executable, "-I", "-S", "-B", "-c", 'print(\'{"status":"binding-verified"}\')']
+    command = [sys.executable, "-I", "-S", "-B", "-c", program]
     with pytest.raises(ValueError):
         observer._collect(command, time.monotonic() + 5, lambda: None)
     assert absent.call_count == 2

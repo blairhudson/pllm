@@ -3,6 +3,7 @@
 import argparse
 from base64 import urlsafe_b64encode
 import csv
+from enum import IntEnum
 import errno
 from fractions import Fraction
 from functools import partial
@@ -149,6 +150,23 @@ FOURFOLD_STATUSES = {FOURFOLD_PASS} | {
     for fields in combinations(FOURFOLD_FIELDS, count)
 }
 MAX_FRAME = 4096
+class _GeneratedAbort(IntEnum):
+    # Reserved normal worker exits. A diagnostic never shares the report pipe.
+    RESOURCE_SWAP = 70
+    RESOURCE_HEADROOM = 71
+    RESOURCE_OTHER = 72
+    IMPORT = 73
+    CONTROL_MISMATCH = 74
+    OTHER = 75
+    NEGATIVE_CONTROL = 76
+    ATTENTION_CONTROL = 77
+    COMBINED_CONTROL = 78
+    RESOURCE_SUPERVISOR = 79
+    FINAL_LOADED = 80
+    FINAL_PEAK = 81
+
+
+GENERATED_ABORTS = {code: code.name.lower().replace("_", "-") for code in _GeneratedAbort}
 GIB = 1 << 30
 TRAINED_RSS_BASIS = 632_799_232
 TRAINED_STAGING = 32 << 20
@@ -626,6 +644,47 @@ def _generated_operands(candidate, np, seed):
     return operands
 
 
+class _PhaseFailure(ValueError):
+    def __init__(self, code):
+        super().__init__("invalid six-row observer result")
+        self.code = code
+
+
+class _StickyResourceFailure(RuntimeError):
+    pass
+
+
+def _generated_abort_code(error):
+    policy = sys.modules.get("pllm.runtime.benchmark_resources")
+    memory = sys.modules.get("pllm.runtime.benchmark_memory")
+    memory_error = getattr(memory, "BenchmarkMemoryError", None)
+    if type(error) is getattr(policy, "ResourcePolicyViolation", None):
+        cause = error.__cause__
+        if (error.args == ("resource operation/shared terminal deadline expired",)
+                or isinstance(cause, (TimeoutError, InterruptedError))):
+            return 1
+        if type(cause) is not memory_error:
+            return _GeneratedAbort.RESOURCE_OTHER
+        error = cause
+    if type(error) is memory_error:
+        if error.args == ("resource policy swap growth violated",):
+            return _GeneratedAbort.RESOURCE_SWAP
+        if error.args == ("resource policy available floor violated",):
+            return _GeneratedAbort.RESOURCE_HEADROOM
+        return _GeneratedAbort.RESOURCE_OTHER
+    if isinstance(error, (TimeoutError, InterruptedError)):
+        return 1
+    if isinstance(error, ImportError):
+        return _GeneratedAbort.IMPORT
+    if isinstance(error, _PhaseFailure):
+        return error.code
+    if isinstance(error, _StickyResourceFailure):
+        return _GeneratedAbort.RESOURCE_SUPERVISOR
+    if isinstance(error, MemoryError):
+        return _GeneratedAbort.RESOURCE_OTHER
+    return _GeneratedAbort.OTHER
+
+
 def _run_worker(args, deadline):
     modules, check_loaded = bind(args.root, args.interpreter)
     if args.binding_only:
@@ -638,11 +697,15 @@ def _run_worker(args, deadline):
     candidate = modules["openfhe_fixed_upstream"]
     checkpoint = args.checkpoint
     quote = _quote(continuation, args.generated_peak_bytes or 0)
+    scope = None
+    phase = _GeneratedAbort.CONTROL_MISMATCH
 
-    def measure(resources):
+    def replay(resources):
+        nonlocal phase
         if args.delayed_clear or args.fourfold_fit:
             delayed = modules["openfhe_six_row_comparison"].compare_delayed_clear if args.delayed_clear else None
             if checkpoint is None:
+                phase = _GeneratedAbort.NEGATIVE_CONTROL
                 negative = _observe(resources, deadline, lambda: _generated_operands(candidate, modules["numpy"], 643),
                                     source, candidate, fourfold_fit=args.fourfold_fit, delayed=delayed)
                 _require(negative == {"status": "delayed-clear:rms-output-refusal" if args.delayed_clear
@@ -662,9 +725,12 @@ def _run_worker(args, deadline):
             attention_only = None
             if args.refined_input_rms:
                 if checkpoint is None:
+                    phase = _GeneratedAbort.ATTENTION_CONTROL
                     attention_only = _observe(resources, deadline, issue, source, candidate, delayed=delayed)
                     _require(attention_only["status"] == DELAYED_PASS)
                 delayed = partial(delayed, refined_rms=True)
+            phase = (_GeneratedAbort.COMBINED_CONTROL if args.refined_input_rms else
+                     _GeneratedAbort.ATTENTION_CONTROL if args.refined_attention else _GeneratedAbort.CONTROL_MISMATCH)
             result = _observe(resources, deadline, issue, source, candidate,
                                fourfold_fit=args.fourfold_fit, delayed=delayed, semantic=args.refined_input_rms)
             if checkpoint is None:
@@ -676,15 +742,27 @@ def _run_worker(args, deadline):
         if checkpoint is not None:
             return _observe(resources, deadline, lambda: continuation._trained_weights(checkpoint, resources),
                             source, candidate)
+        phase = _GeneratedAbort.NEGATIVE_CONTROL
         early = _observe(resources, deadline, lambda: _generated_operands(candidate, modules["numpy"], 642),
-                         source, candidate)
+                          source, candidate)
         _require(_project(early) == {"status": "input-energy-refusal"} and early["positions"] == list(POSITIONS))
+        phase = _GeneratedAbort.CONTROL_MISMATCH
         complete = _observe(resources, deadline, lambda: _generated_operands(candidate, modules["numpy"], 643),
                             source, candidate)
         _require(complete["status"] == "deterministic-slack"
                  and math.isclose(max(row["l2_upper"] for row in complete["rows"]),
                                   9.140600058213551e-8, rel_tol=0, abs_tol=1e-14))
         return complete
+
+    def measure(resources):
+        nonlocal scope
+        scope = resources
+        try:
+            return replay(resources)
+        except (ValueError, ArithmeticError) as error:
+            if args.generated:
+                raise _PhaseFailure(phase) from error
+            raise
 
     def project(result):
         if args.delayed_clear:
@@ -695,16 +773,34 @@ def _run_worker(args, deadline):
             return _fit_report({"status": result["status"]})
         return _project(result)
 
-    staged = continuation.supervise_ckks_control(
-        measure, quote, stage_report=lambda result: _encode(project(result)), deadline=deadline,
-    )
-    check_loaded()
+    try:
+        staged = continuation.supervise_ckks_control(
+            measure, quote, stage_report=lambda result: _encode(project(result)), deadline=deadline,
+        )
+    except Exception as error:
+        if args.generated and scope is not None:
+            policy = modules["benchmark_resources"]
+            if (type(error) is policy.ResourcePolicyViolation and error.__cause__ is None
+                    and scope.first_failure is not None and error is not scope.local_error
+                    and _generated_abort_code(error) != 1):
+                # A sticky supervisor failure can summarize multiple events.
+                # Do not infer a subtype from its formatted diagnostics.
+                raise _StickyResourceFailure from error
+        raise
     if args.generated:
-        # Private second field only on the generated route. Darwin ru_maxrss
-        # is bytes; it includes in-process startup and inter-sample peaks.
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        _validate_generated_peak(peak)
+        phase = _GeneratedAbort.FINAL_LOADED
+        try:
+            check_loaded()
+            phase = _GeneratedAbort.FINAL_PEAK
+            # Darwin ru_maxrss is bytes, including startup and inter-sample peaks.
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            _validate_generated_peak(peak)
+        except Exception as error:
+            if _generated_abort_code(error) != 1:
+                raise _PhaseFailure(phase) from error
+            raise
         return _encode({"report": json.loads(staged), "generated_peak_bytes": peak})
+    check_loaded()
     return staged
 
 
@@ -734,6 +830,10 @@ def _reap(pid, deadline, check_cancelled):
 
 
 class _UnresolvedRetirement(RuntimeError):
+    pass
+
+
+class _WorkerAbort(RuntimeError):
     pass
 
 
@@ -846,6 +946,11 @@ def _collect(command, deadline, check_cancelled):
         _require(_absent_group(pid))
         retired = True
         check_cancelled()
+        if not data and os.WIFEXITED(status):
+            code = os.WEXITSTATUS(status)
+            if code in GENERATED_ABORTS:
+                _remaining(deadline)
+                raise _WorkerAbort(code)
         _require(status == 0)
         _require(data.endswith(b"\n") and data.count(b"\n") == 1)
         result = json.loads(data)
@@ -893,6 +998,8 @@ def main(*, worker_deadline=None):
     elif args.generated_peak_bytes is not None:
         parser.error("peak is only an input on the trained route")
 
+    abort_code = 1
+    abort_message = "six-row observer aborted; no authorized result\n"
     try:
         _runtime(args.interpreter)
         if worker_deadline is not None:
@@ -901,7 +1008,13 @@ def main(*, worker_deadline=None):
             _require(os.getsid(0) == os.getpid() and stat.S_ISFIFO(os.fstat(1).st_mode)
                      and math.isfinite(worker_deadline))
             _remaining(worker_deadline)
-            frame = _run_worker(args, worker_deadline)
+            try:
+                frame = _run_worker(args, worker_deadline)
+            except Exception as error:
+                if args.generated:
+                    _remaining(worker_deadline)
+                    abort_code = _generated_abort_code(error)
+                raise
             _remaining(worker_deadline)
             sys.stdout.buffer.write(frame)
             sys.stdout.buffer.flush()
@@ -923,8 +1036,16 @@ def main(*, worker_deadline=None):
         signal.signal(signal.SIGTERM, cancel)
         signal.signal(signal.SIGINT, cancel)
         started = time.monotonic()
-        result = _collect([args.interpreter, *FLAGS, "-c", WORKER_ENTRY, str(started + 285),
-                           launch, *sys.argv[1:]], started + 290, check_cancelled)
+        try:
+            result = _collect([args.interpreter, *FLAGS, "-c", WORKER_ENTRY, str(started + 285),
+                               launch, *sys.argv[1:]], started + 290, check_cancelled)
+        except _WorkerAbort as error:
+            check_cancelled()
+            _remaining(started + 290)
+            if args.generated:
+                category = GENERATED_ABORTS[error.args[0]]
+                abort_message = f"six-row observer aborted; generated worker failure: {category}; no authorized result\n"
+            raise
         peak = None
         if args.generated:
             _require(set(result) == {"report", "generated_peak_bytes"})
@@ -953,7 +1074,7 @@ def main(*, worker_deadline=None):
     except _UnresolvedRetirement:
         parser.exit(1, "six-row observer aborted; worker retirement unresolved; no authorized result\n")
     except BaseException:
-        parser.exit(1, "six-row observer aborted; no authorized result\n")
+        parser.exit(abort_code, abort_message)
 
 
 if __name__ == "__main__":
