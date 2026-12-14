@@ -9,10 +9,10 @@ error, authenticated execution, or protected residual proof is inferred.
 ## Generated qualification command
 
 Run only on the approved Darwin host with a fresh, detached source root at
-commit `6d0f2ed4c794dff624b56206a3ef74e4b77fdbb3`, tree
-`79c95e3ebb83eb7991abcd40b5ebe22d258caa47`. Use its ordinary Git files in place.
+commit `4e94be0ee9cdcafe89acb42cb928ab0f15500381`, tree
+`157aed530a56b20800bd92c9c47db1f989aa00b8`. Use its ordinary Git files in place.
 The v2 early-reduction upstream serializer has SHA-256
-`2c6a7d5318a7bb9e5450b3451a115e8bba069eefb500acef46a1bafa6d5d7770`.
+`3f432e9186419a24ba44b472326e319335985a7a5f35d6d5cea5355da020d2ff`.
 Baseline RMS and attention peak live-tower counts are 634 and 402 in each phase.
 The sole extra entry, including ignored entries, must be the
 `python/pllm/_native.abi3.so` symlink to the exact installed extension beneath
@@ -23,11 +23,11 @@ are the before/after binding pins. The loaded extension is used for identity
 binding; the observer does not invoke native HE, providers, keys or spools.
 
 Set `ROOT` and `LAUNCHER` to their approved absolute paths. For the installed
-observer pinned above, the generated command (once authorized) is:
+launcher from `75d3fbc9`, the generated command (once authorized) is:
 
 ```sh
 PYTHON_BIN=/Users/blairhudson/workspace/pllm/.venv/bin/python
-LAUNCHER_SHA256=a6ca210b4786475b6dba3113b5e6a5896e2dbf21d7a95c622e1f03753cdd14a9
+LAUNCHER_SHA256=1a851e0496e27a005c4ee2db4ecc34ee53286278bdb431d63057a987945ef1ad
 if printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >/dev/null 2>&1; then
   /usr/bin/env -i PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
@@ -238,9 +238,18 @@ checked six residual rows and 24,576 terminal slots. Maxima rounded up:
 | Trained layer 0 | 8.14e-8 | 3.57e-8 | 2.32e-8 |
 | Limit | < 0.001 | ≤ 1e-7 | ≤ 5e-5 |
 
-The combined profile clears the trained RMS check that refined attention
-alone failed. The four native Mode 8 coefficient refusals still apply;
-this replay measures clear arithmetic only.
+On 2026-12-14, launcher `75d3fbc9` with frozen root `4e94be0e` passed
+binding, the same-input generated controls and one supervised trained
+layer-0 replay with the additional semantic and coefficient checks. Both
+combined runs returned `delayed-clear-pass` with the counts and rounded
+maxima above. The trained run exited zero with empty stderr after worker
+retirement.
+
+The new checks derive activation bounds from the replay, including padding,
+and use them to screen the delayed ×4 coefficients. This result covers
+the 101-operation input RMSNorm in clear arithmetic. The four generated
+Mode 8 limits still reject the trained tables. Encrypted execution requires
+separate error bounds and native admission.
 
 ## Six-row comparison fixture on main
 
