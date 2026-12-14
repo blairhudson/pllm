@@ -1550,3 +1550,44 @@ print(_run_generated_q54_delayed_comparison(*map(Path, sys.argv[1:]), timeout=27
 
 Require clean supervision and `comparison_pass: true` in the staged JSON.
 Finite numerical misses can still return a zero process status.
+
+### Generated Mode 8 simulated WAN
+
+One encrypted draw at `a9b474ab` passed with the same generated 4/1/1
+request and native probe as the local run. The pipe relay enforced shared
+100 Mbps download and 40 Mbps upload per party with a 16 KiB burst and
+no added latency. It counted each encrypted stream once, excluding the
+local client fixture, provider plan and decoded result.
+
+| Direction | Measured bytes |
+| --- | ---: |
+| Client → evaluator, including evaluation keys | 3,258,975,419 |
+| Evaluator → client, including all nine reply frames | 201,327,070 |
+| Total | 3,460,302,489 |
+
+The upload and download ledgers each matched the total. From the fixed
+wire layout, nine evaluation-key records of 296 MiB + 72 B each account
+for 80.7% of all bytes. Preparation took 1.065 s. Role launch through
+assessment took 2,184.826 s, including 2,184.772 s with the pacer active.
+That interval includes computation; the local and paced draws do not
+isolate transfer time.
+
+| Prefix | Positions | Largest residual L2 upper | Largest RMS relative L2 | MLP max absolute | Largest absolute padding (both terminals) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 4 | 0–3 | 7.366e-9 | 3.643e-8 | 7.058e-8 | 4.802e-8 |
+| 5 | 4 | 7.693e-9 | 3.149e-8 | 6.956e-8 | 4.012e-8 |
+| 6 | 5 | 7.727e-9 | 3.463e-8 | 7.009e-8 | 3.614e-8 |
+
+Maxima rounded up. All six residuals and all three terminal phases passed
+the local numerical gates. The 100 ms monitor recorded 6,242,172,928 B
+peak aggregate RSS (8 GiB cap), 11,530,338,304 B minimum available memory
+(1 GiB reserve), and zero growth in swap use and swapouts. Both roles
+exited zero, retirement and monitor join succeeded, and scratch and stderr
+were empty. The report is `target/q54-wan.5XF8gkoh/comparison.json`.
+
+To reproduce, use the [Darwin instructions](#reproduce-on-darwin-arm64)
+with a fresh run directory and `timeout=2700, wan=True` in the comparison
+call. The 5 MiB pipe allowance raises the launch requirement to
+9,384,099,344 B free plus inactive. In addition to the numerical and
+resource checks, require `wan_emulation.enforced`, verified conservation
+and the exact directional totals above.

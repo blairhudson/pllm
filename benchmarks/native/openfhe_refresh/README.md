@@ -83,8 +83,10 @@ oracle, and resource policy are independent of this setting.
 
 ### Generated Q54 delayed attention (private Mode 8)
 
-The [local six-row encrypted comparison](q54_value_bound.md#generated-mode-8-local-encrypted-comparison)
-passed on `b3699a94`. It needs both build opt-ins and the supervised Python
+The generated six-row encrypted comparison passed
+[locally](q54_value_bound.md#generated-mode-8-local-encrypted-comparison)
+on `b3699a94` and [under simulated WAN limits](q54_value_bound.md#generated-mode-8-simulated-wan)
+on `a9b474ab`. Both require the two build opt-ins and supervised Python
 entry point. The default probe does not enable this experiment.
 
 ### Q54 evaluator-local custody seam
