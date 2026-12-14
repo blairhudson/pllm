@@ -739,6 +739,9 @@ def _fourfold_clear(staged, binding, candidate, *, early_value=False, delayed_va
         residuals = _residual_midpoints(tuple(box for _, box in boxes))
     else:
         if replay["status"] != "deterministic-slack":
+            # The delayed arm runs only after ordinary replay established slack.
+            if delayed_value:
+                raise ValueError("Q54 delayed value replay status differs")
             raise ValueError(f"Q54 trained clear replay: {replay['status']}")
         if (tuple(row["position"] for row in replay["rows"]) != POSITIONS
                 or not all(Fraction(row["l2_upper"]) < UPSTREAM_L2 for row in replay["rows"])):

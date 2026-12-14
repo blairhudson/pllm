@@ -258,6 +258,21 @@ def test_delayed_parity_failure_is_not_a_public_numeric_refusal():
     assert caught.value is error
 
 
+@pytest.mark.parametrize("status", ["deterministic-deficit", "deficit-unresolved", "centered-range-refusal"])
+def test_delayed_only_refusal_aborts_after_ordinary_slack(monkeypatch, status):
+    replay = candidate._replay_candidate
+
+    def refuse_delayed(*args, **kwargs):
+        if kwargs["delayed_value"]:
+            return {"status": status}, ()
+        return replay(*args, **kwargs)
+
+    monkeypatch.setattr(candidate, "_replay_candidate", refuse_delayed)
+    with pytest.raises(ValueError, match="delayed value replay status differs"):
+        observer._observe(Mock(), 30, lambda: candidate._generated_composition_operands()[0],
+                          source, candidate, delayed=comparison.compare_delayed_clear)
+
+
 def test_fourfold_fit_controls_and_single_checkpoint_issue(monkeypatch):
     _mock_generated_binding(monkeypatch)
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(3))
