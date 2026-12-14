@@ -1,4 +1,4 @@
-"""Conditional CPU-only source-side V repack for generated Q54 seed 643.
+"""Conditional CPU-only source-side V repack for the Q54 4/1/1 schedule.
 
 Run: PYTHONPATH=python python -B -m examples.benchmarks.openfhe_q54_execution_error_repack
 
@@ -8,8 +8,10 @@ encode masks, inspect actual key noise or drop remainders, or execute OpenFHE.
 Wrap checks concern the decrypted polynomial, using inverse odd-root
 embedding as in the shared wrap replay; RNS scratch stays modular.
 
-For QKV integration, both disks must compare the same generated post-bias
-KV tile to the pinned clear endpoints in physical A44 units. The selected
+The default replay checks generated seed 643. Explicit uniform clear
+extents instead evaluate caller-supplied bounds without generating a sample.
+For QKV integration, both disks must compare the same post-bias KV tile
+to the same clear reference in physical A44 units. The selected
 disk covers lane 1, half 0, active rows for all 64 features in every physical
 replica and their conjugates. The global disk covers the entire KV tile,
 including K, inactive rows, unused channels, the other half and any
@@ -271,7 +273,6 @@ def _repack(rows, prefix, count, check, *, baby_step=1):
 @cache
 def _generated_magnitude_ratios(source):
     """Cache only integer limbs so replay diagnostics never alias cached values."""
-    _check_source(source)
     staged, binding, skip = U._generated_composition_operands()
     candidate = U._checked_generated_candidate(staged, binding, skip)
     cache_box = np.zeros((2, ORBIT))
@@ -301,11 +302,32 @@ def replay(radius=PILOT, *, global_radius=None, compensate=True):
     Omitting global_radius uses the original common radius. The replay
     generates all masks and routes internally; only exact radii enter.
     """
+    return _replay(radius, radius if global_radius is None else global_radius, V_CAP, KV_CAP,
+                   compensate=compensate, generated=True)
+
+
+def conditional_uniform_envelope(radius, *, global_radius, clear_v_extent, clear_kv_extent,
+                                 compensate=True):
+    """Bound 4/1/1 SSA2 given unverified post-bias Q44 bounds uniform over all phases.
+
+    The selected V extent and radius cover all selected roots; the KV
+    extent and radius cover all roots, including padding. Both include
+    physical replicas and conjugates. This does not inspect clear data or
+    establish that the assumptions hold for any particular input.
+    """
+    return _replay(radius, global_radius, clear_v_extent, clear_kv_extent,
+                   compensate=compensate, generated=False)
+
+
+def _replay(radius, global_radius, clear_v_extent, clear_kv_extent, *, compensate, generated):
     selected = F(base._snapshot_radius(radius, "expected exact nonnegative selected source radius"))
-    global_kv = selected if global_radius is None else F(base._snapshot_radius(
+    global_kv = F(base._snapshot_radius(
         global_radius, "expected exact nonnegative global KV radius"
     ))
+    v_extent = F(base._snapshot_radius(clear_v_extent, "expected exact nonnegative clear V extent"))
+    kv_extent = F(base._snapshot_radius(clear_kv_extent, "expected exact nonnegative clear KV extent"))
     require(global_kv >= selected, "global KV radius must cover selected V radius")
+    require(kv_extent >= v_extent, "clear KV extent must cover clear V extent")
     require(type(compensate) is bool, "invalid scale compensation control")
     profile = _profile(parameters.public_profile())
     # Compare with a stale scale assumption (input treated as nominal A25).
@@ -314,11 +336,17 @@ def replay(radius=PILOT, *, global_radius=None, compensate=True):
     switch = profile.switch_numerator
     scale_out = profile.transition.output_scale
     drop = profile.transition.rounding
-    mask_noise = MASK_ERROR * (KV_CAP + global_kv)
+    mask_noise = MASK_ERROR * (kv_extent + global_kv)
     cache_tags = np.zeros(ORBIT, dtype=np.int64)
     masks = switches = 0
     phases = []
-    magnitude_ratios = _generated_magnitude_ratios(base._PROVIDER.read_text())
+    source = base._PROVIDER.read_text()
+    _check_source(source)
+    if generated:
+        magnitude_ratios = _generated_magnitude_ratios(source)
+    else:
+        ratios = (kv_extent.as_integer_ratio(), v_extent.as_integer_ratio(), v_extent.as_integer_ratio())
+        magnitude_ratios = (ratios,) * len(SHAPES)
     for ordinal, ((rows, prefix), ratios) in enumerate(zip(SHAPES, magnitude_ratios, strict=True)):
         trace = []
 
@@ -326,9 +354,9 @@ def replay(radius=PILOT, *, global_radius=None, compensate=True):
             trace.append(wrap._strict_check(prefix, None, 2, state, towers,
                                             profile.moduli[towers - 24], scale, clear, error))
 
-        strict("source input", 44, profile.source_scale, KV_CAP, global_kv)
+        strict("source input", 44, profile.source_scale, kv_extent, global_kv)
         for towers in range(43, 24, -1):
-            strict("exact level restriction", towers, profile.source_scale, KV_CAP, global_kv)
+            strict("exact level restriction", towers, profile.source_scale, kv_extent, global_kv)
 
         def product_error(term):
             # Leakage includes errors on zero mask slots and may overlap
@@ -341,7 +369,7 @@ def replay(radius=PILOT, *, global_radius=None, compensate=True):
                 strict(state, 25, profile.mask_scale, correction, MASK_ERROR)
             else:
                 # At most one ideal masked source per slot at EVERY state.
-                strict(state, 25, profile.product_scale, correction * V_CAP, product_error(term))
+                strict(state, 25, profile.product_scale, correction * v_extent, product_error(term))
 
         term, n_masks, rotations, adds = _repack(rows, prefix, ordinal, check)
         # The pinned path uses the same nonempty offsets and giant loop, but
@@ -350,23 +378,23 @@ def replay(radius=PILOT, *, global_radius=None, compensate=True):
         pinned_rotations = (2 + (ROWS - 1) + rotations[1], 1)
         check("single pre-drop", term)
         strict("pre-division with centered remainder", 25, profile.product_scale,
-               correction * V_CAP, product_error(term) + drop / profile.normalized)
+               correction * v_extent, product_error(term) + drop / profile.normalized)
         masks += term.masks
         switches += term.switches
 
         def charges(n_masks, n_switches, n_drops):
             # Live source error and signed gain drift travel on disjoint
             # supports through repeat and all cache appends; each costs once.
-            return Charges(gain * selected, abs(gain - 1) * V_CAP,
+            return Charges(gain * selected, abs(gain - 1) * v_extent,
                            n_masks * mask_noise * profile.normalized,
                            n_switches * switch / (profile.transition.dropped_prime * scale_out),
                            n_drops * drop)
 
         append = charges(term.masks, term.switches, 1)
-        strict("single drop / canonical metadata", 24, scale_out, V_CAP, append.total)
+        strict("single drop / canonical metadata", 24, scale_out, v_extent, append.total)
         cache_tags = _union(cache_tags, term.tags)
         resident = charges(masks, switches, ordinal + 1)
-        strict("resident cache / SSA2", 24, scale_out, V_CAP, resident.total)
+        strict("resident cache / SSA2", 24, scale_out, v_extent, resident.total)
         live_slots = int(np.count_nonzero(cache_tags))
         require(live_slots == ORBIT * prefix // (STRIDE // ROWS), "wrong resident prefix coverage")
         magnitudes = tuple(F(*ratio) for ratio in ratios)
@@ -400,21 +428,35 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-radius", type=F, default=PILOT, help="selected post-bias V radius")
     parser.add_argument("--global-radius", type=F, help="all-root KV radius; defaults to source radius")
+    parser.add_argument("--clear-v-extent", type=F, help="uniform clear V extent (requires clear KV extent)")
+    parser.add_argument("--clear-kv-extent", type=F, help="uniform clear KV extent (requires clear V extent)")
     args = parser.parse_args()
-    profile, phases = replay(args.source_radius, global_radius=args.global_radius)
+    if (args.clear_v_extent is None) != (args.clear_kv_extent is None):
+        parser.error("--clear-v-extent and --clear-kv-extent must be supplied together")
+    global_kv = args.source_radius if args.global_radius is None else args.global_radius
+    generated = args.clear_v_extent is None
+    if generated:
+        profile, phases = replay(args.source_radius, global_radius=global_kv)
+        v_extent, kv_extent = V_CAP, KV_CAP
+        label = "Generated 4/1/1 V only"
+    else:
+        v_extent, kv_extent = args.clear_v_extent, args.clear_kv_extent
+        profile, phases = conditional_uniform_envelope(
+            args.source_radius, global_radius=global_kv, clear_v_extent=v_extent, clear_kv_extent=kv_extent
+        )
+        label = "Conditional uniform 4/1/1 V only (caller-supplied bounds)"
     a24 = profile.transition.output_scale
-    print(f"Generated 4/1/1 V only: {ORBIT} physical slots and conjugates, {ORBIT // PERIOD} replicas")
+    print(f"{label}: {ORBIT} physical slots and conjugates, {ORBIT // PERIOD} replicas")
     print(f"Q44/1 A44={profile.source_scale} -> Q25/1 retaining A44 -> Q25/2 "
           f"nominal metadata={profile.transition.big_scale} -> Q24/1 A24={a24}; two components")
     print(f"A25={profile.mask_scale}, q25={profile.transition.dropped_prime}, "
           f"gain correction={profile.correction}, k-1={profile.gain - 1}")
     print(f"Rotation keys: {dict(zip(ROTATIONS, KEY_INDICES, strict=True))}")
-    global_kv = args.source_radius if args.global_radius is None else args.global_radius
     print(f"Assume selected V radius={args.source_radius}, global KV radius={global_kv}, "
-          f"clear KV<={KV_CAP}, clear V<={V_CAP}, mask error<={MASK_ERROR}, "
+          f"clear KV<={kv_extent}, clear V<={v_extent}, mask error<={MASK_ERROR}, "
           f"secret<={base.S}, digit noise coefficients<=39, independent C{DROP_CAP} drops.")
     for phase in phases:
-        worst = min(check.headroom for check in phase.trace)
+        worst = min(check.headroom for check in phase.trace if check.headroom is not None)
         verdict = "PASS" if phase.charges.total <= GATE else "NOT CERTIFIED"
         print(f"prefix {phase.prefix}: clear KV/V append/V cache "
               f"<={tuple(ceil(cap * 10**9) for cap in phase.magnitudes)}e-9; "
@@ -430,17 +472,18 @@ def main():
           f"{transported_switches} transported switch terms, {len(phases)} drop terms.")
     print(f"Per Q25 switch <= {ceil(switch * 10**22)}e-22 after division")
     print(f"Per drop <= {ceil(profile.transition.rounding * 10**13)}e-13")
-    limit = global_radius_limit(args.source_radius)
-    if limit is None:
-        print("No global radius >= selected passes this uniform bound.")
-    else:
-        max_units = floor(limit * 10**12)
-        min_units = ceil(args.source_radius * 10**12)
-        if max_units < min_units:
-            print("No admissible 1e-12 grid point for the uniform global KV radius.")
+    if generated:
+        limit = global_radius_limit(args.source_radius)
+        if limit is None:
+            print("No global radius >= selected passes this uniform bound.")
         else:
-            print(f"Uniform global KV limit in 1e-12 units: {max_units} within bound; "
-                  f"{max_units + 1} exceeds bound.")
+            max_units = floor(limit * 10**12)
+            min_units = ceil(args.source_radius * 10**12)
+            if max_units < min_units:
+                print("No admissible 1e-12 grid point for the uniform global KV radius.")
+            else:
+                print(f"Uniform global KV limit in 1e-12 units: {max_units} within bound; "
+                      f"{max_units + 1} exceeds bound.")
     print("Obligations: bind both disks to the same post-bias Q44 KV owner and clear reference "
           "(selected includes all replicas/conjugates; global includes padding), "
           "encoded masks (including zeros/replicas), actual Q25 "

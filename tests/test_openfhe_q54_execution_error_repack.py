@@ -64,6 +64,56 @@ def test_generated_conditional_budget_and_wrap(pilot):
         assert min(c.headroom for c in p.trace) == 983
 
 
+def test_uniform_envelope_matches_generated_caps_without_using_generated_data(pilot, monkeypatch):
+    def refuse(*_):
+        pytest.fail("explicit extents must not inspect generated samples")
+
+    monkeypatch.setattr(repack, "_generated_magnitude_ratios", refuse)
+    profile, phases = repack.conditional_uniform_envelope(
+        repack.PILOT, global_radius=repack.PILOT, clear_v_extent=repack.V_CAP, clear_kv_extent=repack.KV_CAP
+    )
+    assert profile == pilot[0]
+    for explicit, generated in zip(phases, pilot[1], strict=True):
+        assert explicit.charges == generated.charges
+        assert explicit.trace == generated.trace
+
+
+@pytest.mark.parametrize(
+    ("selected_units", "total_units", "passes"),
+    [
+        (5094942237, (8975745165, 11399293219, 13822841271), (True, False, False)),
+        (9194944652, (13075747580, 15499295634, 17922843686), (False, False, False)),
+    ],
+    ids=("zero-incoming", "rms-included"),
+)
+def test_uniform_envelope_with_trained_k4_observer_bounds(selected_units, total_units, passes):
+    # openfhe_six_row_observer.md at 03632b4e: same full KV bound and
+    # extents for both cases, even when the selected V floor omits RMS error.
+    unit = F(1, 10**15)
+    selected, global_kv = selected_units * unit, 110506747584 * unit
+    clear_v, clear_kv = 304634720141883 * unit, 130393770696242882 * unit
+    profile, phases = repack.conditional_uniform_envelope(
+        selected, global_radius=global_kv, clear_v_extent=clear_v, clear_kv_extent=clear_kv
+    )
+    scale = profile.transition.output_scale
+    denominator = profile.transition.dropped_prime * scale
+    for count, (phase, masks, switches, checks) in enumerate(zip(
+        phases, (14, 22, 30), (45, 74, 101), (91, 66, 64), strict=True
+    ), 1):
+        assert phase.magnitudes == (clear_kv, clear_v, clear_v)
+        assert phase.charges == repack.Charges(
+            live=profile.gain * selected,
+            drift=abs(profile.gain - 1) * clear_v,
+            leakage=masks * repack.MASK_ERROR * (clear_kv + global_kv) * profile.normalized,
+            switches=switches * profile.switch_numerator / denominator,
+            drops=count * F(65536 + 4096 * 500, scale),
+        )
+        assert len(phase.trace) == checks
+        assert min(check.headroom for check in phase.trace) == 984
+    assert tuple(ceil(p.charges.total / unit) for p in phases) == total_units
+    assert tuple(p.charges.total <= repack.GATE for p in phases) == passes
+
+
 def test_tagged_repeat_wraps_across_physical_replicas():
     term, *_ = repack._repack(4, 4, 0, lambda *_: None)
     assert tuple(term.tags[[0, repack.HALF, repack.ORBIT - repack.HALF]]) == (
@@ -133,6 +183,29 @@ def test_cli_uniform_global_radius_grid(args, expected, monkeypatch, capsys):
     assert lines[-2] == expected
 
 
+@pytest.mark.parametrize("kv_extent", ["0", "1/3"])
+def test_cli_explicit_extents_accept_exact_zero_and_fraction(kv_extent, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", [
+        "repack", "--source-radius", "0", "--global-radius", "0",
+        "--clear-v-extent", "0", "--clear-kv-extent", kv_extent,
+    ])
+    repack.main()
+    output = capsys.readouterr().out
+    assert output.startswith("Conditional uniform 4/1/1 V only (caller-supplied bounds)")
+    assert f"selected V radius=0, global KV radius=0, clear KV<={kv_extent}, clear V<=0" in output
+    assert output.count(": PASS") == 3
+    assert "Generated" not in output
+
+
+@pytest.mark.parametrize("flag", ["--clear-v-extent", "--clear-kv-extent"])
+def test_cli_requires_paired_explicit_extents(flag, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["repack", flag, "0"])
+    with pytest.raises(SystemExit) as refused:
+        repack.main()
+    assert refused.value.code == 2
+    assert "--clear-v-extent and --clear-kv-extent must be supplied together" in capsys.readouterr().err
+
+
 def test_all_physical_masks_use_only_selected_post_bias_v_slots(pilot):
     _, phases = pilot
     assert [phase.selected_slots for phase in phases] == [4096, 1024, 1024]
@@ -151,30 +224,40 @@ def test_all_physical_masks_use_only_selected_post_bias_v_slots(pilot):
         assert np.array_equal(visits, expected)
 
 
-def test_split_disk_wrap_uses_global_kv_before_restriction_and_in_products(pilot):
-    profile, phases = pilot
+@pytest.mark.parametrize("explicit", [False, True])
+def test_split_disk_wrap_uses_global_kv_before_restriction_and_in_products(explicit):
+    clear_v, clear_kv = (F(1, 3), F(131)) if explicit else (repack.V_CAP, repack.KV_CAP)
+
+    def run(global_radius):
+        if explicit:
+            return repack.conditional_uniform_envelope(
+                repack.PILOT, global_radius=global_radius, clear_v_extent=clear_v, clear_kv_extent=clear_kv
+            )
+        return repack.replay(global_radius=global_radius)
+
+    profile, phases = run(repack.PILOT)
     q24, q25, *_, q44 = profile.moduli
     for modulus, towers, state in ((q44, 44, "source input"), (q25, 25, "exact level restriction")):
         # At exact half-modulus, uniqueness already fails; small selected
         # radius must not conceal the much larger all-slot global debt.
-        boundary = modulus / (2 * profile.source_scale) - repack.KV_CAP
+        boundary = modulus / (2 * profile.source_scale) - clear_kv
         with pytest.raises(repack.wrap.WrapRefusal) as refused:
-            repack.replay(global_radius=boundary)
+            run(boundary)
         assert (refused.value.check.towers, refused.value.check.state) == (towers, state)
 
     boundary = q25 / (2 * profile.product_scale)
-    global_kv = ((boundary - profile.correction * (repack.V_CAP + repack.PILOT))
-                 / repack.MASK_ERROR - repack.KV_CAP)
-    assert 2 * profile.source_scale * (repack.KV_CAP + global_kv) < q25
+    global_kv = ((boundary - profile.correction * (clear_v + repack.PILOT))
+                 / repack.MASK_ERROR - clear_kv)
+    assert 2 * profile.source_scale * (clear_kv + global_kv) < q25
     with pytest.raises(repack.wrap.WrapRefusal) as refused:
-        repack.replay(global_radius=global_kv)
+        run(global_kv)
     assert (refused.value.check.towers, refused.value.check.state) == (25, "plaintext product")
 
     boundary = q24 / (2 * profile.transition.output_scale)
     slope = 30 * repack.MASK_ERROR * profile.normalized
-    global_kv = repack.PILOT + (boundary - repack.V_CAP - phases[-1].charges.total) / slope
+    global_kv = repack.PILOT + (boundary - clear_v - phases[-1].charges.total) / slope
     with pytest.raises(repack.wrap.WrapRefusal) as refused:
-        repack.replay(global_radius=global_kv)
+        run(global_kv)
     assert refused.value.prefix == 6
     assert (refused.value.check.towers, refused.value.check.state) == (24, "resident cache / SSA2")
 
@@ -195,7 +278,20 @@ def test_split_disk_refuses_hostile_values_and_caller_routes():
             repack.replay(global_radius=invalid)
         with pytest.raises(ValueError, match="exact nonnegative selected"):
             repack.replay(invalid, global_radius=1)
+        with pytest.raises(ValueError, match="exact nonnegative clear V extent"):
+            repack.conditional_uniform_envelope(0, global_radius=0, clear_v_extent=invalid, clear_kv_extent=1)
+        with pytest.raises(ValueError, match="exact nonnegative clear KV extent"):
+            repack.conditional_uniform_envelope(0, global_radius=0, clear_v_extent=0, clear_kv_extent=invalid)
     with pytest.raises(ValueError, match="global KV radius must cover selected"):
         repack.replay(global_radius=repack.PILOT / 2)
     with pytest.raises(TypeError, match="routes"):
         repack.replay(global_radius=1, routes=())
+
+
+def test_uniform_envelope_requires_nested_bounds():
+    with pytest.raises(ValueError, match="global KV radius must cover selected"):
+        repack.conditional_uniform_envelope(1, global_radius=0, clear_v_extent=0, clear_kv_extent=0)
+    with pytest.raises(ValueError, match="clear KV extent must cover clear V extent"):
+        repack.conditional_uniform_envelope(0, global_radius=0, clear_v_extent=1, clear_kv_extent=0)
+    with pytest.raises(ValueError, match="exact nonnegative global"):
+        repack.conditional_uniform_envelope(0, global_radius=None, clear_v_extent=0, clear_kv_extent=0)
