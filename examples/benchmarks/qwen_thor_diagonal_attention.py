@@ -531,8 +531,10 @@ def _generated_resource_scope(base, policy):
                 self.phase = phase
             self.observe()
 
-        def _process_sample(self, started, *, enforce=True, failure_record=None):
-            aggregate = super()._process_sample(started, enforce=enforce, failure_record=failure_record)
+        def _process_sample(self, started, *, enforce=True, failure_record=None, deadline=None):
+            aggregate = super()._process_sample(
+                started, enforce=enforce, failure_record=failure_record, deadline=deadline,
+            )
             row = self.phase_rss.setdefault(self.phase, {"samples": 0, "sampled_peak_aggregate_rss_bytes": 0})
             row["samples"] += 1
             row["sampled_peak_aggregate_rss_bytes"] = max(row["sampled_peak_aggregate_rss_bytes"], aggregate)
