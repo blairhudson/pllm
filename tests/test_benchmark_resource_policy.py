@@ -653,7 +653,7 @@ def test_reader_successive_acknowledged_reads_use_distinct_owners(host_reader_do
 
 
 @pytest.fixture
-def machine(monkeypatch):
+def machine(monkeypatch, request):
     """All process handles, clocks, threads, swap and OS identity are fake."""
     state = NS(now=0.0, row=observation(), events=[], processes={}, next_pid=200,
                denial=None, snapshot_error=None, hooks={}, stdout=b"{}", queued_writers=[])
@@ -792,7 +792,7 @@ def machine(monkeypatch):
     state.production_registry = (resources._CONTROLLED_ENTRY, resources._CONTROLLED_ENTRY_LOCK)
     state.registry_domain = _install_registry_domain(monkeypatch)
     scope = resources.ExecutionResourceScope(policy(), snapshot=snapshot,
-        clock=lambda: state.now, process_factory=Handle)
+        clock=lambda: state.now, process_factory=Handle, **getattr(request, "param", {}))
     state.scope, state.add, state.Popen = scope, add, FakePopen
     state.reports, state.commits = [], []
 
@@ -2590,16 +2590,19 @@ def test_snapshot_label_does_not_claim_final_observation_extrema(machine, final_
     assert "serialized extrema precede final observations, not shutdown" in before["limitations"]
 
 
-def test_registry_capacity_blocks_owned_controller_launch_before_factory(machine):
+@pytest.mark.parametrize(("machine", "capacity"), [({}, 256), ({"high_churn": True}, 1024)], indirect=["machine"])
+def test_registry_capacity_blocks_owned_controller_launch_before_factory(machine, capacity):
     m = machine
     m.scope.start()
     child = m.scope.launch(m.Popen, ["worker"])
     existing = m.scope._scopefull.launches
     assert existing.process is child and existing.initialized
     assert existing.records["create"].action_ack
-    for pid in range(1000, 1254): m.add(pid, parent=child.pid)
+    # Keep each individual child list below the independent traversal limit.
+    for index in range(capacity - 2):
+        m.add(1000 + index, parent=child.pid if index < 254 else 1000 + index // 254)
     m.scope.observe()
-    assert len(m.scope.members) + 1 == 256
+    assert len(m.scope.members) + 1 == capacity
     calls, next_pid = [], m.next_pid
     def initializer(child):
         calls.append(child)

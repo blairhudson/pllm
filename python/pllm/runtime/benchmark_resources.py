@@ -25,6 +25,7 @@ _TRUSTED_CLIENT_POPEN_INIT = _TRUSTED_CLIENT_POPEN.__init__
 
 
 _POLICY_MAX_IDENTITIES = 256
+_POLICY_HIGH_CHURN_MAX_IDENTITIES = 1024
 _POLICY_OBSERVATION_SECONDS = 0.5
 _POLICY_CLEANUP_SECONDS = 30.0
 _MAX_OWNED_RESULT_BYTES = 64 << 10
@@ -107,7 +108,7 @@ class _ControlledEntry:
                  "terminal_failure", "correction_refusal", "deadline", "original",
                  "outcome_type", "writers", "directories", "launches", "members",
                  "initialized", "failed", "output", "delivering_original",
-                 "admission_refusal", "custody_error", "init_policy", "init_snapshot",
+                 "admission_refusal", "custody_error", "init_policy", "init_snapshot", "init_high_churn",
                  "init_clock", "init_process_factory", "setup_action", "render_required", "prompt_stream",
                  "isolated_launch_attempted")
 
@@ -131,6 +132,7 @@ class _ControlledEntry:
         self.delivering_original = False
         self.deadline = self.original = self.outcome_type = self.output = None
         self.init_policy = self.init_snapshot = self.init_clock = self.init_process_factory = None
+        self.init_high_churn = False
         self.setup_action = None
         self.render_required = False
         self.prompt_stream = None
@@ -169,6 +171,7 @@ class _ControlledEntry:
 
     def _initialize_scope(self):
         return self.scope._initialize(self.init_policy, snapshot=self.init_snapshot,
+            high_churn=self.init_high_churn,
             clock=self.init_clock, process_factory=self.init_process_factory)
 
     def _setup_scope(self):
@@ -964,12 +967,13 @@ class ExecutionResourceScope:
             entry.fail(exc)
             raise
 
-    def __init__(self, policy, *, snapshot=None, clock=None, process_factory=None):
+    def __init__(self, policy, *, snapshot=None, clock=None, process_factory=None, high_churn=False):
         entry = self._scopefull
         record = entry.records["init"]
         try:
             entry.init_policy, entry.init_snapshot = policy, snapshot
             entry.init_clock, entry.init_process_factory = clock, process_factory
+            entry.init_high_churn = high_churn
             entry.run(record)
             entry.initialized = True
         except BaseException as exc:
@@ -977,7 +981,7 @@ class ExecutionResourceScope:
             entry.fail(exc)
             raise
 
-    def _initialize(self, policy, *, snapshot=None, clock=None, process_factory=None):
+    def _initialize(self, policy, *, snapshot=None, clock=None, process_factory=None, high_churn=False):
         from .benchmark_memory import ResourcePolicyReadings
         from .host_swap import host_snapshot
         from .planned_client import _WorkerOutcome
@@ -987,6 +991,9 @@ class ExecutionResourceScope:
         if self.client_constructor is not _TRUSTED_POPEN and self.client_constructor is not _TRUSTED_CLIENT_POPEN:
             raise RuntimeError("unsupported controlled client constructor")
         self.policy = policy
+        if type(high_churn) is not bool:
+            raise TypeError("high_churn must be boolean")
+        self.max_identities = _POLICY_HIGH_CHURN_MAX_IDENTITIES if high_churn else _POLICY_MAX_IDENTITIES
         self.snapshot = snapshot or host_snapshot
         self.clock = clock or time.monotonic
         self.process_factory = process_factory or psutil.Process
@@ -1282,7 +1289,7 @@ class ExecutionResourceScope:
                 for pid, born in self.members):
             raise ResourcePolicyViolation("owned process identity uncertain/reused")
         if identity not in self.members:
-            if len(self.members) + 1 >= _POLICY_MAX_IDENTITIES:
+            if len(self.members) + 1 >= self.max_identities:
                 raise ResourcePolicyViolation("owned process registry overflow")
             owner = _MemberEpisode(self, identity, direct_owner=direct_owner)
             self._scopefull.run(owner.records["acquire"])
@@ -1641,7 +1648,7 @@ class ExecutionResourceScope:
             with self._owned(deadline):
                 if self.active_group is not None or (isolated_group and (self.roots or self.members)):
                     raise ResourcePolicyViolation("isolated group requires exclusive process ownership")
-                if len(self.members) + 1 >= _POLICY_MAX_IDENTITIES:
+                if len(self.members) + 1 >= self.max_identities:
                     raise ResourcePolicyViolation("owned registry capacity before launch")
                 if isolated_group:
                     self.active_group = owner
