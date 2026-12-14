@@ -3836,6 +3836,7 @@ int main(int argc, char** argv) {
     const bool delayed = argc == 4 && selector == "check_generated_q54_delayed_value_parser";
     const bool reordered = argc == 4 && selector == "check_generated_q54_reordered_value_parser";
     const bool refined = argc == 3 && selector == "check_generated_q54_refined_parser";
+    const bool refined_k4 = argc == 3 && selector == "check_generated_q54_refined_k4_parser";
     const bool drop = argc == 3 && selector == "check_generated_q54_public_centered_drop";
     const bool ssa3_drop = argc == 3 && selector == "check_generated_q54_ssa3_public_drop";
     const bool ssa15_rotation = argc == 3 && selector == "check_generated_q54_ssa15_rotation";
@@ -3868,7 +3869,8 @@ int main(int argc, char** argv) {
     const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
     const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
     const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
-    if (!parser && !delayed && !reordered && !refined && !drop && !ssa3_drop && !ssa15_rotation && !ssa15_allocations &&
+    if (!parser && !delayed && !reordered && !refined && !refined_k4 && !drop && !ssa3_drop && !ssa15_rotation &&
+            !ssa15_allocations &&
             !modeled_rotations && !modeled_allocations && !product_allocations && !split_product && !odd_root &&
             !rms_alignment && !rms_rounding && !rms_allocations && !tail_allocations &&
             !prefix && !tail && !reply) {
@@ -3876,6 +3878,7 @@ int main(int argc, char** argv) {
                      "       q54-parser check_generated_q54_delayed_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_reordered_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_refined_parser REFINED_PLAN\n"
+                     "       q54-parser check_generated_q54_refined_k4_parser REFINED_K4_PLAN\n"
                      "       q54-parser check_generated_q54_public_centered_drop PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_ssa3_public_drop PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_ssa15_rotation PROVIDER_PLAN\n"
@@ -3921,8 +3924,8 @@ int main(int argc, char** argv) {
                 check_q54_delayed_parser(argv[2], argv[3], context);
             } else if (reordered) {
                 check_q54_reordered_parser(argv[2], argv[3], context);
-            } else if (refined) {
-                check_q54_refined_parser(argv[2], context);
+            } else if (refined || refined_k4) {
+                check_q54_refined_parser(argv[2], context, refined_k4);
             } else if (drop) {
                 check_q54_public_centered_drop(argv[2], context);
             } else if (ssa3_drop) {

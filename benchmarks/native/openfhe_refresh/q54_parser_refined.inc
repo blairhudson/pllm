@@ -2,28 +2,62 @@
 // nothing here runs packed arithmetic or admits a live evaluator.
 constexpr char q54_refined_manifest[] = "pllm/q54-refined-parser/v1";
 constexpr uint32_t q54_refined_rms_bytes = 721584, q54_refined_attention_bytes = 164972;
-constexpr std::array<std::array<const char*, 2>, 3> q54_refined_pins{{
-    {"f46602c93bdf96b05ea7980391d01da2dc42498e83fe5945f1262f716553e08f",
-     "196ada714d459d094aecf0dea36a44ed62a1d36b0c0f9add89eec34922928525"},
-    {"d6c9b99e87b1bfbfc0dadf00a1355764a505df1d265bc40c0d11a37f4fc50837",
-     "80e2c3421ed4219b9205ecfd8de8f9943aed737fb44cd8e9b98af5ce333bcc38"},
-    {"d6c9b99e87b1bfbfc0dadf00a1355764a505df1d265bc40c0d11a37f4fc50837",
-     "b58a3b1301c3209eb3a2798d256657077471337a4b0bc6b539e10cd2f0c34f9b"},
+constexpr std::array<const char*, 3> q54_refined_k1_rms_pins{{
+    "f46602c93bdf96b05ea7980391d01da2dc42498e83fe5945f1262f716553e08f",
+    "d6c9b99e87b1bfbfc0dadf00a1355764a505df1d265bc40c0d11a37f4fc50837",
+    "d6c9b99e87b1bfbfc0dadf00a1355764a505df1d265bc40c0d11a37f4fc50837",
+}};
+// K4 changes only input RMS; both profiles have the same attention programs.
+constexpr std::array<const char*, 3> q54_refined_attention_pins{{
+    "196ada714d459d094aecf0dea36a44ed62a1d36b0c0f9add89eec34922928525",
+    "80e2c3421ed4219b9205ecfd8de8f9943aed737fb44cd8e9b98af5ce333bcc38",
+    "b58a3b1301c3209eb3a2798d256657077471337a4b0bc6b539e10cd2f0c34f9b",
 }};
 constexpr char q54_refined_rms_drop_pin[] = "7129fe3da0ee22453e28cfce8c950dc5ebc29f360c338e20d0cef05c0cf56043";
 constexpr char q54_refined_attention_graph_pin[] =
     "d2694092a8fc73a10009ede8866bda947c1bc04d7516e5b082917e3d049195ae";
+constexpr char q54_refined_k4_manifest[] = "pllm/q54-refined-parser-k4/v1";
+constexpr std::array<const char*, 3> q54_refined_k4_rms_pins{{
+    "3fa5704f1b60342ca7bc062608d2ce03eed3ad55b5079a8bed317df451695be3",
+    "f18766b3e987193c43c3f06b9b0e198a4a45f7a45f7cf43f027446f81f8541bb",
+    "f18766b3e987193c43c3f06b9b0e198a4a45f7a45f7cf43f027446f81f8541bb",
+}};
+constexpr char q54_refined_k4_rms_drop_pin[] = "dee5622c1ad443d2c338fcd8498cc8e29bf557e4879ac9ef214b74b131658806";
+
+struct Q54RefinedProfile {
+    std::string_view manifest;
+    uint32_t rms_bytes;
+    uint16_t rms_operations, rms_product_source;
+    const std::array<const char*, 3>& rms_pins;
+    const char* rms_drop_pin;
+};
+
+constexpr Q54RefinedProfile q54_refined_k1{
+    {q54_refined_manifest, sizeof(q54_refined_manifest)}, q54_refined_rms_bytes, 101, 6,
+    q54_refined_k1_rms_pins, q54_refined_rms_drop_pin,
+};
+constexpr Q54RefinedProfile q54_refined_k4{
+    {q54_refined_k4_manifest, sizeof(q54_refined_k4_manifest)}, 721598, 102, 4,
+    q54_refined_k4_rms_pins, q54_refined_k4_rms_drop_pin,
+};
 
 void append_refined_u16(std::string& bytes, uint16_t word) {
     bytes.push_back(static_cast<char>(word & 0xff));
     bytes.push_back(static_cast<char>(word >> 8));
 }
 
-void check_q54_refined_rms(const PackedPlan& plan, const CryptoContext<DCRTPoly>& context) {
+void check_q54_refined_rms(const PackedPlan& plan, const CryptoContext<DCRTPoly>& context,
+                           const Q54RefinedProfile& profile) {
     using Op = PackedOp;
     const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto& align = plan.steps.at(45 - 1);
     require(align.op == Op::Add && align.left == 44 && align.rhs == 36, "wrong refined Q54 RMS SSA45 operands");
+    const auto gamma_ssa = profile.rms_operations;
+    const auto product_ssa = gamma_ssa - 1;
+    const auto& final_product = plan.steps.at(product_ssa - 1);
+    require(final_product.op == Op::Multiply && final_product.left == profile.rms_product_source &&
+                final_product.rhs == product_ssa - 1,
+            "wrong refined Q54 RMS final product operands");
     std::vector<Q54AttentionState> owners{{54, 1}};
     std::array<unsigned, 3> drops{};  // Output, left clone, right clone.
     std::string events;
@@ -60,7 +94,12 @@ void check_q54_refined_rms(const PackedPlan& plan, const CryptoContext<DCRTPoly>
                 state.towers = target;
                 if (ssa == 45) {
                     require(right && owner == 36 && source == 52 && target == 50 && word == 4398048608319ULL,
-                            "wrong refined Q54 RMS SSA45 right clone");
+                             "wrong refined Q54 RMS SSA45 right clone");
+                }
+                if (ssa == product_ssa) {
+                    require(!right && owner == profile.rms_product_source && source == 54 && target == 47 &&
+                                word == 4398112834714ULL,
+                            "wrong refined Q54 RMS final product clone");
                 }
             }
         }
@@ -71,22 +110,24 @@ void check_q54_refined_rms(const PackedPlan& plan, const CryptoContext<DCRTPoly>
         }
         const bool energy = 7 <= ssa && ssa <= 33;
         require(!energy || state == Q54AttentionState{54, 2}, "wrong refined Q54 RMS energy run");
-        if (ssa == 33 || (product && !energy && ssa != 101)) {
+        if (ssa == 33 || (product && !energy && ssa != gamma_ssa)) {
             record_drop(ssa, 0, ssa, step, state.towers, state.towers, state.towers - 1, 0);
             --state.towers;
             --state.degree;
         }
-        const bool raw = (energy && ssa != 33) || ssa == 101;
+        const bool raw = (energy && ssa != 33) || ssa == gamma_ssa;
         require(state == (raw ? Q54AttentionState{step.towers + 1, 2} : Q54AttentionState{step.towers, 1}),
                 "wrong refined Q54 RMS output state");
         owners.push_back(state);
     }
     const auto& gamma = plan.steps.back();
     require(owners[36] == Q54AttentionState{52, 1} && owners[45] == Q54AttentionState{50, 1} &&
-                gamma.op == Op::MultiplySlots && gamma.left == 100 && gamma.towers == 45 &&
-                owners[101] == Q54AttentionState{46, 2},
-            "wrong refined Q54 RMS source or gamma cut");
-    require(drops == std::array<unsigned, 3>{32, 22, 1} && generated_digest(events) == q54_refined_rms_drop_pin,
+                owners[profile.rms_product_source] == Q54AttentionState{54, 1} &&
+                owners[product_ssa] == Q54AttentionState{46, 1} &&
+                gamma.op == Op::MultiplySlots && gamma.left == product_ssa && gamma.towers == 45 &&
+                owners[gamma_ssa] == Q54AttentionState{46, 2},
+             "wrong refined Q54 RMS source or gamma cut");
+    require(drops == std::array<unsigned, 3>{32, 22, 1} && generated_digest(events) == profile.rms_drop_pin,
             "wrong refined Q54 RMS ordered drop census");
 }
 
@@ -175,7 +216,8 @@ void check_q54_refined_attention(const PackedPlan& plan) {
             "wrong refined Q54 attention final cuts");
 }
 
-PackedPlan read_q54_refined_program(const std::string& bytes, const CryptoContext<DCRTPoly>& context, bool rms) {
+PackedPlan read_q54_refined_program(const std::string& bytes, const CryptoContext<DCRTPoly>& context,
+                                    const Q54RefinedProfile& profile, bool rms) {
     std::vector<uint32_t> indices;
     for (const uint16_t rotation : {4, 32, 64, 256, 512, 2048}) {
         if (rms || rotation != 2048) {
@@ -186,24 +228,25 @@ PackedPlan read_q54_refined_program(const std::string& bytes, const CryptoContex
     std::istringstream wire(bytes, std::ios::binary);
     auto plan = rms
         ? read_packed_plan(wire, context, indices, refresh_slots, 0, unary_block, UnaryMode::Continuation,
-                           54, 45, 0, 114, {101, 671})
+                           54, 45, 0, 114, {profile.rms_operations, 671})
         : read_packed_plan(wire, context, indices, refresh_slots, 2, q54_block, UnaryMode::None,
                            0, 21, 0, 114, {143});
     pllm::openfhe::require_end_of_key_stream(wire);
     if (rms) {
-        check_q54_refined_rms(plan, context);
+        check_q54_refined_rms(plan, context, profile);
     } else {
         check_q54_refined_attention(plan);
     }
     return plan;
 }
 
-void decode_q54_refined_fixture(std::istream& wire, const CryptoContext<DCRTPoly>& context) {
-    char manifest[sizeof(q54_refined_manifest)]{};
-    require(static_cast<bool>(wire.read(manifest, sizeof(manifest))) &&
-                std::memcmp(manifest, q54_refined_manifest, sizeof(manifest)) == 0,
+void decode_q54_refined_fixture(std::istream& wire, const CryptoContext<DCRTPoly>& context,
+                                const Q54RefinedProfile& profile) {
+    std::string manifest(profile.manifest.size(), '\0');
+    require(static_cast<bool>(wire.read(manifest.data(), manifest.size())) &&
+                std::string_view(manifest) == profile.manifest,
             "wrong refined Q54 manifest");
-    for (uint16_t phase = 0; phase < q54_refined_pins.size(); ++phase) {
+    for (uint16_t phase = 0; phase < q54_refined_attention_pins.size(); ++phase) {
         const auto [rows, prefix, append] = q54_phase_shape(phase);
         require(read_u16(wire) == phase && read_u16(wire) == rows && read_u16(wire) == prefix &&
                     read_u16(wire) == append,
@@ -212,32 +255,41 @@ void decode_q54_refined_fixture(std::istream& wire, const CryptoContext<DCRTPoly
             const uint32_t low = read_u16(wire);
             return low | (uint32_t{read_u16(wire)} << 16);
         };
-        require(read_size() == q54_refined_rms_bytes && read_size() == q54_refined_attention_bytes,
+        require(read_size() == profile.rms_bytes && read_size() == q54_refined_attention_bytes,
                 "wrong refined Q54 program sizes");
         for (const bool rms : {true, false}) {
-            std::string bytes(rms ? q54_refined_rms_bytes : q54_refined_attention_bytes, '\0');
+            std::string bytes(rms ? profile.rms_bytes : q54_refined_attention_bytes, '\0');
             require(static_cast<bool>(wire.read(bytes.data(), bytes.size())), "short refined Q54 program");
-            read_q54_refined_program(bytes, context, rms);
-            require(generated_digest(bytes) == q54_refined_pins[phase][rms ? 0 : 1],
+            read_q54_refined_program(bytes, context, profile, rms);
+            const auto pin = rms ? profile.rms_pins[phase] : q54_refined_attention_pins[phase];
+            require(generated_digest(bytes) == pin,
                     "wrong refined Q54 phase program digest");
         }
     }
     pllm::openfhe::require_end_of_key_stream(wire);
 }
 
-void check_q54_refined_parser(const char* path, const CryptoContext<DCRTPoly>& context) {
-    constexpr auto header = sizeof(q54_refined_manifest);
+void check_q54_refined_parser(const char* path, const CryptoContext<DCRTPoly>& context, bool rescaled) {
+    const auto& profile = rescaled ? q54_refined_k4 : q54_refined_k1;
+    const auto& other = rescaled ? q54_refined_k1 : q54_refined_k4;
+    const auto header = profile.manifest.size();
     constexpr auto phase_header = 4 * sizeof(uint16_t) + 2 * sizeof(uint32_t);
-    constexpr auto phase_bytes = phase_header + q54_refined_rms_bytes + q54_refined_attention_bytes;
+    const auto phase_bytes = phase_header + profile.rms_bytes + q54_refined_attention_bytes;
     auto fixture = open_fixture(path);
     std::string bytes(header + 3 * phase_bytes, '\0');
     require(static_cast<bool>(fixture.read(bytes.data(), bytes.size())), "short refined Q54 fixture");
     pllm::openfhe::require_end_of_key_stream(fixture);
     const auto decode = [&](const std::string& input) {
         std::istringstream wire(input, std::ios::binary);
-        decode_q54_refined_fixture(wire, context);
+        decode_q54_refined_fixture(wire, context, profile);
     };
     decode(bytes);
+    std::istringstream wrong_profile(bytes, std::ios::binary);
+    expect_refusal(context, "wrong refined Q54 manifest",
+                   [&] { decode_q54_refined_fixture(wrong_profile, context, other); });
+    std::istringstream relabeled(std::string(other.manifest) + bytes.substr(header), std::ios::binary);
+    expect_refusal(context, "wrong refined Q54 program sizes",
+                   [&] { decode_q54_refined_fixture(relabeled, context, other); });
     auto changed = bytes;
     changed[header + 2] ^= 1;
     expect_refusal(context, "wrong refined Q54 phase shape", [&] { decode(changed); });
@@ -254,14 +306,18 @@ void check_q54_refined_parser(const char* path, const CryptoContext<DCRTPoly>& c
     std::swap_ranges(changed.begin() + header + 2 * phase_bytes - q54_refined_attention_bytes,
                      changed.begin() + header + 2 * phase_bytes, changed.end() - q54_refined_attention_bytes);
     expect_refusal(context, "wrong refined Q54 phase program digest", [&] { decode(changed); });
+    changed = bytes;
+    // Flip a low bit of the last gamma coefficient in phase 1; shape and cuts still pass.
+    changed[header + phase_bytes + phase_header + profile.rms_bytes - 8] ^= 1;
+    expect_refusal(context, "wrong refined Q54 phase program digest", [&] { decode(changed); });
     expect_refusal(context, "short refined Q54 program", [&] { decode(bytes.substr(0, bytes.size() - 1)); });
     constexpr auto eof_error = "evaluation key record did not end at the expected length";
     expect_refusal(context, eof_error, [&] { decode(bytes + '\0'); });
 
     const auto check_operands = [&](bool rms, uint16_t ssa, std::string_view diagnostic) {
-        const auto start = header + phase_header + (rms ? 0 : q54_refined_rms_bytes);
-        auto program = bytes.substr(start, rms ? q54_refined_rms_bytes : q54_refined_attention_bytes);
-        const auto parse = [&] { return read_q54_refined_program(program, context, rms); };
+        const auto start = header + phase_header + (rms ? 0 : profile.rms_bytes);
+        auto program = bytes.substr(start, rms ? profile.rms_bytes : q54_refined_attention_bytes);
+        const auto parse = [&] { return read_q54_refined_program(program, context, profile, rms); };
         const auto plan = parse();
         std::size_t offset = 2;  // Count, then three LE u16 fields and any f64 payload per step.
         for (uint16_t node = rms ? 1 : 3; node < ssa; ++node) {
@@ -274,10 +330,17 @@ void check_q54_refined_parser(const char* path, const CryptoContext<DCRTPoly>& c
         program[offset + 5] = 0;
         expect_refusal(context, "invalid packed right operand", parse);
     };
+    // The two raw energy operands have the same state. Swapping them
+    // still changes the ordered SSA33 output-drop event.
+    check_operands(true, 33, "wrong refined Q54 RMS ordered drop census");
     check_operands(true, 45, "wrong refined Q54 RMS SSA45 operands");
+    check_operands(true, profile.rms_operations - 1, "wrong refined Q54 RMS final product operands");
     check_operands(false, 129, "wrong refined Q54 W*V operands");
-    auto attention = bytes.substr(header + phase_header + q54_refined_rms_bytes, q54_refined_attention_bytes);
-    expect_refusal(context, eof_error, [&] { read_q54_refined_program(attention + '\0', context, false); });
+    const auto rms = bytes.substr(header + phase_header, profile.rms_bytes);
+    expect_refusal(context, "generated packed operation count differs",
+                   [&] { read_q54_refined_program(rms, context, other, true); });
+    auto attention = bytes.substr(header + phase_header + profile.rms_bytes, q54_refined_attention_bytes);
+    expect_refusal(context, eof_error, [&] { read_q54_refined_program(attention + '\0', context, profile, false); });
     attention.pop_back();
-    expect_refusal(context, "short packed plan", [&] { read_q54_refined_program(attention, context, false); });
+    expect_refusal(context, "short packed plan", [&] { read_q54_refined_program(attention, context, profile, false); });
 }
