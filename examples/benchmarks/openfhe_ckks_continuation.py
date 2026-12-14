@@ -616,7 +616,7 @@ def supervise_ckks_control(measure, quote, *, stage_report=None, deadline=None):
             cleanup_returned = True
         except BaseException:
             pass  # Preserve the original error even if cleanup is interrupted.
-        if entry.isolated_launch_attempted:
+        if entry.isolated_launch_attempted or getattr(entry, "exact_launch_attempted", False):
             prefix = "pllm.ckks_failure_custody.v1 "
             try:
                 state, evidence = entry._failure_custody(cleanup_returned=cleanup_returned)

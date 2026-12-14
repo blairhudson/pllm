@@ -1985,6 +1985,131 @@ def test_q54_exact_exit_and_reserved_retirement(machine, monkeypatch, fault):
     assert not any(event[0] == "wait" for event in m.events if isinstance(event, tuple))
 
 
+@pytest.mark.parametrize("fault", ["nonzero", "missing_birth", "lost_reap", "missing_monitor_exit", "overflow"])
+def test_ckks_exact_child_failure_custody_projection(machine, monkeypatch, capsys, fault):
+    m = machine
+    scope = m.scope
+    entry = scope._scopefull
+    original = RuntimeError("generated Q54 observed evaluator exit status +7")
+    launch_errors = []
+    reaps = []
+    monkeypatch.setattr(resources, "ExecutionResourceScope", lambda policy: scope)
+    monkeypatch.setattr(resources.signal, "getsignal", lambda sig: signal.SIG_DFL)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("exact child custody must not use group actions or a Popen reaper")
+
+    monkeypatch.setattr(resources, "_TRUSTED_POPEN_WAIT", forbidden)
+    monkeypatch.setattr(resources, "_TRUSTED_POPEN_POLL", forbidden)
+
+    def install_child(child):
+        child.stdin = child.stdout = child.stderr = None
+        child._waitpid_lock = resources.threading.Lock()
+        child.poll = child.wait = forbidden
+
+    def signal_child(process, sig):
+        m.events.append(("signal", process.pid, sig))
+        process.row().zombie = True
+
+    def waitid(kind, pid, options):
+        assert (kind, pid, options) == (1, 200, 14)
+        m.events.append(("waitid", pid))
+        return NS(si_pid=pid, si_code=1, si_status=7)
+
+    def waitpid(pid, options):
+        assert options == 2 and pid not in reaps
+        reaps.append(pid)
+        if pid == 201 and fault == "lost_reap":
+            entry.launches.process.returncode = 0  # Cached status cannot prove retirement.
+            raise ChildProcessError("private reap error")
+        m.processes[pid].exists = False
+        return pid, 7 if pid == 200 else -signal.SIGTERM
+
+    m.hooks["popen_registered"] = install_child
+    monkeypatch.setattr(scope.process_factory, "send_signal", signal_child)
+    for name, value in dict(waitid=waitid, waitpid=waitpid, killpg=forbidden,
+                            WNOWAIT=8, WEXITED=4, WNOHANG=2, P_PID=1, CLD_EXITED=1,
+                            waitstatus_to_exitcode=lambda status: status).items():
+        setattr(resources.os, name, value)
+
+    if fault == "missing_birth":
+        identity = scope._identity
+
+        def missing_identity(pid):
+            if pid == 201:
+                raise OSError("private birth lookup error")
+            return identity(pid)
+
+        monkeypatch.setattr(scope, "_identity", missing_identity)
+
+    project = resources._ControlledEntry._failure_custody
+
+    def projection(owner, *, cleanup_returned):
+        before = m.events[:], reaps[:], owner.state
+        with monkeypatch.context() as patch:
+            patch.setattr(scope, "process_factory", forbidden)
+            result = project(owner, cleanup_returned=cleanup_returned)
+            assert result == project(owner, cleanup_returned=cleanup_returned)
+        assert (m.events, reaps, owner.state) == before
+        return result
+
+    monkeypatch.setattr(resources._ControlledEntry, "_failure_custody", projection)
+
+    def measure(scope):
+        if fault == "missing_monitor_exit":
+            scope.thread.join = lambda timeout: setattr(scope.thread, "alive", False)
+        cutoff = scope.child_work_deadline(90)
+        evaluator = scope.launch(m.Popen, ["private-evaluator"], exact_exit_deadline=cutoff)
+        assert scope.acknowledge_child_exit(evaluator, deadline=cutoff) == 7
+        for _ in range(5 if fault == "overflow" else 1):
+            try:
+                scope.launch(m.Popen, ["private-client"], exact_exit_deadline=cutoff)
+            except resources.ResourcePolicyViolation as error:
+                launch_errors.append(error)
+                raise
+        raise original
+
+    with pytest.raises(RuntimeError) as raised:
+        _supervise_group(measure, deadline=90, stage_report=lambda report: pytest.fail("staged failure"))
+    assert raised.value is (launch_errors[0] if fault == "missing_birth" else original)
+    assert not entry.records["result"].started and not entry.records["finish"].started
+    expected_pids = list(range(205, 200, -1)) if fault == "overflow" else [201, 200]
+    peers = [pid for pid in expected_pids if pid != 200 and fault != "missing_birth"]
+    assert reaps == [200, *peers]
+    signals = [event[1:] for event in m.events if isinstance(event, tuple) and event[0] == "signal"]
+    assert signals == [(pid, sig) for pid in peers for sig in (signal.SIGTERM, signal.SIGKILL)]
+    assert m.processes[999].exists and ("children", 999) not in m.events
+    captured = capsys.readouterr()
+    assert not captured.out and "private" not in captured.err and len(captured.err) <= 4096
+    line, = captured.err.splitlines()
+    prefix, payload = line.split(" ", 1)
+    assert prefix == "pllm.ckks_failure_custody.v1"
+    report = json.loads(payload)
+    unresolved = fault in {"missing_birth", "lost_reap"}
+    assert report["state"] == ("QUARANTINED" if unresolved else "RELEASED")
+    assert report["cleanup_returned"]
+    assert (m.registry_domain["_CONTROLLED_ENTRY"] is entry) is unresolved
+    evidence = report["evidence"]
+    assert evidence["unknown"] is (fault != "nonzero")
+    assert evidence["launch_overflow"] is (fault == "overflow")
+    assert evidence["cleanup"]["retire"]["ack"] is not unresolved
+    assert [launch["pid"] for launch in evidence["launches"]] == expected_pids
+    ack = {"started": True, "ack": True, "error": False}
+    for launch in evidence["launches"]:
+        pid = launch["pid"]
+        missing_birth = pid == 201 and fault == "missing_birth"
+        assert not launch.keys() & {"pgid", "group_absent", "group_kill"}
+        assert launch["birth"] == (None if missing_birth else [pid, float(pid)])
+        assert launch["adopt"] == ({"started": True, "ack": False, "error": True} if missing_birth else ack)
+        wait_failed = pid == 201 and unresolved
+        assert launch["wait_status"] == (None if wait_failed else 7 if pid == 200 else -signal.SIGTERM)
+        assert launch["wait"] == ({"started": True, "ack": False, "error": True} if wait_failed else ack)
+        assert launch["stdio_complete"]
+        assert launch["cleanup"]["discovery_before"] == launch["cleanup"]["drain"] == ack
+        assert launch["cleanup"]["term"] == launch["cleanup"]["kill"] == (
+            {"started": True, "ack": False, "error": True} if missing_birth else ack)
+
+
 @pytest.mark.parametrize("fault, state", [
     ("nonzero", "RELEASED"), ("lost_anchor", "QUARANTINED"), ("lost_reap", "QUARANTINED"),
     ("group_permission", "QUARANTINED"), ("missing_birth", "QUARANTINED"),
