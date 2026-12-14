@@ -488,18 +488,60 @@ def _check_refined_packed_schedule(candidate, gamma, *, check_work=None, rms_res
     return tuple(rms_schedules)
 
 
-def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=False, refined_rms=False, rms_rescale=1):
+def _conditional_rms_envelope(candidate, gamma, *, check_work):
+    if check_work is not None:
+        check_work()
+    from examples.benchmarks import openfhe_q54_execution_error_rms_residual as rms
+    if check_work is not None:
+        check_work()
+
+    phases = rms._bound_k4_replay(candidate, gamma, check_work=check_work)
+    if check_work is not None:
+        check_work()
+    if tuple(phase.shape for phase in phases) != upstream.TWO_DECODE_SHAPES:
+        raise ValueError("Q54 conditional RMS envelope phase order differs")
+    regions = []
+    for phase in phases:
+        coverage = (phase.active, phase.feature_padding)
+        if phase.shape[0] < upstream.ROWS:
+            coverage += (phase.inactive_rows,)
+        elif phase.inactive_rows is not None:
+            raise ValueError("Q54 conditional RMS envelope region coverage differs")
+        if not all(isinstance(region, rms.RescaledRegion) for region in coverage):
+            raise ValueError("Q54 conditional RMS envelope region coverage differs")
+        regions.extend(coverage)
+        if (len(phase.trace) != 224
+                or any(type(check.headroom) is not int or check.headroom <= 0 for check in phase.trace)):
+            raise ValueError("Q54 conditional RMS envelope wrap coverage or headroom differs")
+    envelope = {
+        "conditional_pre_gamma_e15": rms._units(max(region.t101 for region in regions)),
+        "conditional_raw_gamma_e15": rms._units(max(phase.gamma_raw_babies for phase in phases)),
+        "conditional_reset_gamma_e15": rms._units(max(phase.gamma_reset_babies for phase in phases)),
+    }
+    if any(type(value) is not int or not 0 < value <= 2**63 - 1 for value in envelope.values()):
+        raise ValueError("Q54 conditional RMS envelope outside positive signed 64-bit units")
+    return envelope
+
+
+def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=False, refined_rms=False, rms_rescale=1,
+                          rms_envelope=False):
     """Check trained-style PRE64 delayed replay against ordinary replay and dense ideals.
 
     Accept the same descriptor operands, fixed source binding and independent
     skip as SixRowComparison. Return aggregate CPU metrics or raise ValueError
     on refusal. K4 requires both refined flags and uses a descriptor-only clear
-    manifest. The optional work check may stop replay; no role is launched.
+    manifest. Only this profile accepts the optional conditional RMS bounds,
+    reported in upward-rounded 1e-15 slot units. The optional work check may
+    stop replay; no role is launched.
     """
     upstream._validate_rms_rescale(rms_rescale)
     descriptor_k4 = rms_rescale == 4
     if descriptor_k4 and not (refined and refined_rms):
         raise ValueError("Q54 RMS rescale requires combined refined PRE64")
+    if type(rms_envelope) is not bool:
+        raise ValueError("Q54 RMS envelope requires a boolean")
+    if rms_envelope and not descriptor_k4:
+        raise ValueError("Q54 RMS envelope requires combined refined descriptor K4")
     if check_work is not None:
         check_work()
     staged = _owned_staged(staged, binding)
@@ -520,6 +562,7 @@ def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=Fal
         staged, binding, candidate, generated_limits=False, ideal=ideal, check_work=check_work,
         descriptor_k4=descriptor_k4,
     )
+    envelope = _conditional_rms_envelope(candidate, staged[1], check_work=check_work) if rms_envelope else {}
     del candidate
     gamma, weights = (np.asarray(value, dtype=np.float64) for value in staged[4:6])
     metrics = []
@@ -541,6 +584,7 @@ def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=Fal
         "checked_terminal_slots": sum(phase["checked_terminal_slots"] for phase in metrics),
         "rms_row_relative_l2_max": max(row for phase in metrics for row in phase["rms_relative_l2_per_row"]),
         "mlp_all_slot_abs_error_max": max(phase["mlp_max_abs_error_all_slots"] for phase in metrics),
+        **envelope,
     }
 
 
