@@ -90,7 +90,7 @@ def _check_source(source):
     end = source.index("\n};", begin) + 3
     require(sha256(source[begin:end].encode()).hexdigest()
             == "00202fd8136949095749d37d5fed3f01c0d483b8fb3a2d1f3652ea9a58c67132"
-            and "check_continuation_state(context, tile, 44, true);" in source
+            and "check_continuation_state(context_, tile, 44, true);" in source
             and U.QKV_TOWERS == 44, "wrong source or resident append state")
     exponents = 2 * np.asarray(repeat._roots(), dtype=np.int64) + 1
     for rotation, index in zip(ROTATIONS, KEY_INDICES, strict=True):

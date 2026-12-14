@@ -29,7 +29,7 @@ SOURCE_PINS = (
     ("unsigned physical_rotation_count(", "\n};",
      "706964b48f9c1741b974cbd4122f64b1245d0eed93c90afca0a9cd1a42f4a5b7"),
     ("Ciphertext<DCRTPoly> evaluate_packed_plan(", "\n}",
-     "5ac696fcd4412f0c1cb295b055159dfcc267b074732a6e775c3b46d6112e79c4"),
+     "beb68fa7fa65e9e3f7d12f6b48082c583ae7d556a827dfc7a17e2d19a39182de"),
     ("struct Q54DelayedRms {", "\n};",
      "5f7c349a2b7390d2508dcf58ad87ac87b1e42261e3ac14637ede2bcb241ddd5d"),
     ("constexpr uint32_t q54_parity_step", "\nstruct PackedReadLimits",
@@ -40,8 +40,12 @@ SOURCE_PINS = (
      "b4a445a00aa1a4340fa78fe5f68d689c33b1f277c5bf3d88ece32c407cf92e7b"),
     ("Ciphertext<DCRTPoly> repack_attention_operand(", "\n}",
      "276e87df57d6abdcbcfbb379b275a46e4439163a8532bb6935816a929285e657"),
+    ("void accumulate_attention_output(", "\n}",
+     "3f25a6bbbc3e3eee5646d6abe843825f88ad7c1b9c8d864daf48cc1736e6f515"),
+    ("Ciphertext<DCRTPoly> add_attention_residual(", "\n}",
+     "eafc3f1d4ba165c7a54c56c5095cf9656b9741c33326de752b43eb6f8a8889b4"),
     ("void evaluate_packed_block(", "\n}",
-     "8a809f587bf9e9b0aeb3b9e5e106d4c3ee859fab9e19f69c7ab92aecf477a323"),
+     "de1a6ea606954e08d8ed30c5d73d67cf7c0f57fb9c8e9d3188bf2f1c9016ebdc"),
 )
 VALUE_SUFFIX = (
     (1, 103, 2), (5, 126, 4), (0, 126, 127), (5, 128, 4), (5, 129, 4),

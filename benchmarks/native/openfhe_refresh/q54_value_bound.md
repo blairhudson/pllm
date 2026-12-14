@@ -972,31 +972,14 @@ overlap remain unverified.
 
 #### Dormant reordered arithmetic
 
-`Q54DelayedAttentionFixture` is a definition in the standalone test
-build. It starts from the exact generated full-arm plan pin, applies
-the admitted order, and checks the phase/head peak and public scale
-parameters. The fixture cannot be constructed, prepared, or invoked
-from outside the class, and it cannot be copied, moved or assigned.
-The shared evaluator takes an optional pointer to that inaccessible
-fixture; no selector passes one. The private method spends its plan
-before validation. Its local ownership and state checks do not prove
-repack provenance or the installed key epoch. The linked `0x09`
-parser still checks admission without keys.
-
-Replacing this private seam requires an issuer inside
-`evaluate_packed_block`, between the real repack and the actual
-head evaluation, with access to the active `ContinuationKeys` owner
-and the generated session/source/plan binding. It must issue for one
-phase/head only and bind the exact Q, resident K/V and sibling
-control blocks without retaining owning aliases, prove the live
-owners from those sites, and verify the installed Attention
-relinearization and +4/index-625 key identities and epoch.
-Entry must consume that claim before validation; substitution,
-swaps, stale keys, overlapping claims, replay and abort must refuse.
-The same path must keep both head lifetimes, K/V retirement and
-the 15-stage finish barrier intact. This issuer is absent: the
-current generated block has no delayed-plan retirement path and
-keeps additional aliases such as its group-local K handle.
+`GeneratedQ54Evaluator` constructs `Q54DelayedValueAttention` privately
+from the generated phase's canonical attention plan. It checks the public
+parameters and admits both heads before either runs. The `0x09` parser
+still checks value-only admission without keys. The modeled path reaches
+the checked residual in source only: both mode 8 ABI entry points refuse
+before I/O, and the evaluator refuses before the tail or reply. The
+value-only schedule does not implement the modeled score and reciprocal
+windows.
 
 `ContinuationKeys` now carries weak address/control-block witnesses for
 relinearization and +4 (index 625), recorded only after the spool verifies
@@ -1006,20 +989,18 @@ spool-loaded keys and their sole strong owners. Stage entry invalidates
 the previous witness phase before any check or replacement can throw,
 and marks the new Attention phase only after replacement succeeds.
 Retirement clears the recorded identities after the keys expire. This
-precondition has no caller and adds no edge to a generated selector.
+precondition runs at the repack handoff, before each head and at finish.
 
-The remaining issuance site is after `evaluate_packed_block` clears
-QKV and enters Attention. Today it has no verified delayed-plan
-binding or full-frame session/source authority; those live in
-`evaluate_prefix`. Its group-local K alias also survives across both
-heads, and projection completion is not represented in a one-use head
-scope. A separately reviewed delayed-only lifecycle must pass the
-authenticated bindings into that site, borrow `ResidentKV` directly,
-bind head 0 to the sibling query and head 1 to the actual completed
-projection, and poison the scope on partial evaluation or projection
-failure. Issuing from caller-supplied handles here would bypass those
-checks. The existing K/V seal/release and 15-stage finish still own
-retirement and publication.
+`evaluate_prefix` binds the verified Source and session to the phase.
+After repack and Attention key entry, `HeadPair` records weak witnesses
+for both queries and resident score K/V. Each head burns its claim
+before checking ownership and advances only after projection succeeds.
+Head 0 checks the sibling query; head 1 checks the projection produced
+by head 0. After both heads finish, the modeled path retires live K/V
+before reading Skip. Only sealed raw K44/V24 can cross phases. The
+returned residual is checked at Q20 and bound to the Source and Skip
+digests. This source path does not establish live ciphertext accuracy
+or completion of the 15-stage key retirement barrier.
 
 At SSA 126 the shared evaluator uses ordinary relinearizing
 `EvalMult` on Q27/Q24 inputs. Q24 stays at degree 2 and scale

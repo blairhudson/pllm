@@ -116,6 +116,10 @@ def test_changed_key_ownership_source_refuses():
     ("|| ssa == 133);", "|| ssa == 132);", "remap_q54_delayed_attention"),
     ("order.begin() + 43", "order.begin() + 42", "q54_reordered_attention_order"),
     ("held.size() == 2", "held.size() == 1", "admit_q54_reordered_attention"),
+    ("head * head_coefficients", "0 * head_coefficients", "accumulate_attention_output"),
+    ("projection->SetScalingFactor(scale);", "projection->SetScalingFactor(1);", "add_attention_residual"),
+    ("inputs[1].use_count() == 2", "inputs[1].use_count() == 3", "Q54DelayedValueAttention"),
+    ("projection_.matches(projection, 1)", "projection_.matches(projection, 2)", "GeneratedQ54Evaluator"),
 ])
 def test_changed_native_delayed_contract_refuses_even_after_cache(replay, monkeypatch, before, after, region):
     source = bound._PROVIDER.read_text()

@@ -1501,7 +1501,7 @@ struct OperatorKeys {
     }
 };
 
-class Q54DelayedAttentionFixture;
+class Q54DelayedValueAttention;
 
 using Q54RmsDropEdge = pllm::openfhe::q54_rms_rounding::Edge;
 using Q54RmsAudit = pllm::openfhe::q54_rms_rounding::Audit;
@@ -1553,7 +1553,7 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                                           std::vector<Ciphertext<DCRTPoly>> values, bool continuation = false,
                                           const RmsStage* generated_stage = nullptr,
                                           const Q54ParityRun* parity = nullptr,
-                                          const Q54DelayedAttentionFixture* delayed_q54 = nullptr,
+                                          const Q54DelayedValueAttention* delayed_q54 = nullptr,
                                           OperatorKeys keys = {},
                                           const Q54DelayedRms* delayed_rms = nullptr) {
     const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
@@ -2767,6 +2767,29 @@ private:
     std::unique_ptr<Q54Custody> slot_;
 };
 
+void accumulate_attention_output(const CryptoContext<DCRTPoly>& context, ConstCiphertext<DCRTPoly> activation,
+                                 const PackedBlock& block, const std::vector<double>& diagonals,
+                                 uint32_t rows, uint32_t head, std::vector<Ciphertext<DCRTPoly>>& tiles) {
+    const auto head_coefficients = block.heads * PackedBlock::width * PackedBlock::width;
+    accumulate_dense_projection(context, std::move(activation), diagonals.data() + head * head_coefficients, rows,
+                                PackedBlock::width, PackedBlock::feature_stride, false, tiles);
+}
+
+Ciphertext<DCRTPoly> add_attention_residual(const CryptoContext<DCRTPoly>& context, const PackedBlock& block,
+                                            Ciphertext<DCRTPoly> projection, ConstCiphertext<DCRTPoly> skip) {
+    require(projection && skip, "missing attention projection or skip");
+    // Products share one level. Canonicalize the rescaled accumulation
+    // before adding the independently encrypted skip.
+    const auto scale = skip->GetScalingFactor();
+    require(std::abs(projection->GetScalingFactor() / scale - 1) < 1e-12,
+            "dense projection differs from nominal residual scale");
+    projection->SetScalingFactor(scale);
+    auto residual = context->EvalAdd(projection, skip);
+    return block.continuation
+        ? canonical_continuation(context, std::move(residual), block.residual_towers())
+        : std::move(residual);
+}
+
 template <typename ReadInput, typename AfterRepack = std::nullptr_t>
 void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedBlock& block,
                            const PackedPlan& plan, const std::vector<double>& diagonals,
@@ -2827,7 +2850,6 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
         }
     }();
     std::vector<Ciphertext<DCRTPoly>> tiles(block.tiles());
-    const auto head_coefficients = block.heads * PackedBlock::width * PackedBlock::width;
     const auto heads_per_group = block.heads / block.groups;
     for (uint32_t group = 0; group < block.groups; ++group) {
         auto& state = cache[group];
@@ -2852,8 +2874,7 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
                     }
                     auto activation = evaluate_packed_plan(context, plan, std::move(inputs), block.continuation,
                                                            nullptr, rotation ? &*rotation : nullptr);
-                    accumulate_dense_projection(context, activation, diagonals.data() + head * head_coefficients, rows,
-                                                 PackedBlock::width, PackedBlock::feature_stride, false, tiles);
+                    accumulate_attention_output(context, std::move(activation), block, diagonals, rows, head, tiles);
                 };
                 if constexpr (std::is_same_v<AfterRepack, std::nullptr_t>) {
                     evaluate_head();
@@ -2873,23 +2894,13 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
     }
     qkv.clear();
     for (uint32_t tile = 0; tile < block.tiles(); ++tile) {
-        const auto residual = read_input(block.residual_towers());
-        // Plaintext products share one level. Canonicalize the rescaled
-        // accumulation before adding the independently encrypted residual.
-        const auto scale = residual->GetScalingFactor();
-        require(std::abs(tiles[tile]->GetScalingFactor() / scale - 1) < 1e-12,
-                "dense projection differs from nominal residual scale");
-        tiles[tile]->SetScalingFactor(scale);
-        auto signed_output = context->EvalAdd(tiles[tile], residual);
-        if (block.continuation) {
-            signed_output = canonical_continuation(context, std::move(signed_output), block.residual_towers());
-        }
+        auto skip = read_input(block.residual_towers());
+        auto signed_output = add_attention_residual(context, block, std::move(tiles[tile]), std::move(skip));
         if (!composed) {
             signed_output = refresh_ciphertext(context, signed_output, true);
             results[block.tiles() + tile] = square_rescaled(context, signed_output);
         }
         results[tile] = std::move(signed_output);
-        tiles[tile].reset();
     }
 }
 
@@ -3569,9 +3580,8 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
     return result;
 }
 
-#ifdef PLLM_OPENFHE_Q54_PARSER_TEST
-// Standalone-only order, applied to the exact decoded canonical provider
-// attention plans. Neither the wire nor live role configuration selects it.
+// Fixed order for the decoded canonical provider attention plans.
+// Neither the wire nor live role configuration selects it.
 using Q54AttentionOrder = std::array<uint16_t, 136>;
 
 Q54AttentionOrder q54_reordered_attention_order() {
@@ -3639,71 +3649,53 @@ uint32_t admit_q54_reordered_attention(const Q54ReorderedAttention& attention, u
                                  0, 0, {136}, held, &allocation);
 }
 
-// Definition only; no issuer or executable entry point. Public admission
-// and caller-supplied handles cannot attest to the active repack/key owners.
-class Q54DelayedAttentionFixture {
-public:
-    Q54DelayedAttentionFixture(const Q54DelayedAttentionFixture&) = delete;
-    Q54DelayedAttentionFixture(Q54DelayedAttentionFixture&&) = delete;
-    Q54DelayedAttentionFixture& operator=(const Q54DelayedAttentionFixture&) = delete;
-    Q54DelayedAttentionFixture& operator=(Q54DelayedAttentionFixture&&) = delete;
-
+// Only the generated evaluator can invoke this arithmetic, inside a live
+// HeadPair claim. Admission accounts for both resident owners and the sibling.
+class Q54DelayedValueAttention {
 private:
-    static Q54DelayedAttentionFixture prepare(std::istream& wire, const CryptoContext<DCRTPoly>& context,
-                                               uint16_t phase, uint16_t head) {
+    friend class GeneratedQ54Evaluator;
+    Q54DelayedValueAttention(const Q54DelayedValueAttention&) = delete;
+    Q54DelayedValueAttention(Q54DelayedValueAttention&&) = delete;
+    Q54DelayedValueAttention& operator=(const Q54DelayedValueAttention&) = delete;
+    Q54DelayedValueAttention& operator=(Q54DelayedValueAttention&&) = delete;
+
+    Q54DelayedValueAttention(const CryptoContext<DCRTPoly>& context, const PackedPlan& canonical)
+        : context_(context) {
 #if defined(WITH_REDUCED_NOISE)
         require(false, "the Q54 delayed evaluator requires the unreduced-noise build profile");
 #endif
-        require(phase < two_decode_phases && head < 2, "wrong Q54 delayed evaluator site");
-        auto canonical = read_generated_q54_plan(wire, context);
-        require(wire.eof() && !wire.bad(), "Q54 delayed evaluator provider did not consume exact EOF");
-        auto attention = remap_q54_delayed_attention(canonical.attention.at(phase), q54_reordered_attention_order());
-        const auto sibling = head == 0 ? q54_block.score_towers() : q54_block.residual_towers();
-        require(admit_q54_reordered_attention(attention, head, {1, 2}, sibling) == (head == 0 ? 412U : 389U),
-                "wrong Q54 delayed evaluator tower peak");
+        require(OpenFHEParallelControls.GetNumThreads() == 1, "wrong Q54 delayed evaluator thread budget");
         require(nominal_scale(context, 30) == 0x1.0002d99f18ca4p+42 &&
                     nominal_scale(context, 31) == 0x1.0002d23e318afp+42 &&
                     std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters())
                             ->GetModReduceFactor(23) == 4398239711233.0 &&
                     context->FindAutomorphismIndex(4) == 625,
                 "wrong Q54 delayed evaluator public parameters");
-        return Q54DelayedAttentionFixture(context, std::move(attention.plan), sibling);
+        auto attention = remap_q54_delayed_attention(canonical, q54_reordered_attention_order());
+        require(admit_q54_reordered_attention(attention, 0, {1, 2}, q54_block.score_towers()) == 412 &&
+                    admit_q54_reordered_attention(attention, 1, {1, 2}, q54_block.residual_towers()) == 389,
+                "wrong Q54 delayed evaluator tower peak");
+        plan_ = std::move(attention.plan);
     }
 
-    Ciphertext<DCRTPoly> evaluate(std::vector<Ciphertext<DCRTPoly>> inputs,
-                                  const std::array<Ciphertext<DCRTPoly>, 2>& resident_kv,
-                                  const Ciphertext<DCRTPoly>& sibling) && {
-        auto plan = std::exchange(plan_, {});
-        require(!plan.steps.empty(), "spent Q54 delayed evaluator fixture");
-        require(OpenFHEParallelControls.GetNumThreads() == 1, "wrong Q54 delayed evaluator thread budget");
-        require(inputs.size() == 3 && inputs[0] && inputs[1] && inputs[2] && sibling &&
-                    inputs[1] == resident_kv[0] && inputs[2] == resident_kv[1] &&
-                    inputs[0].use_count() == 1 && inputs[1].use_count() == 2 && inputs[2].use_count() == 2 &&
-                    sibling.use_count() == 1 && inputs[0] != inputs[1] && inputs[0] != inputs[2] &&
-                    inputs[1] != inputs[2] && sibling != inputs[0] && sibling != inputs[1] && sibling != inputs[2],
+    Ciphertext<DCRTPoly> evaluate(Ciphertext<DCRTPoly> query, const ResidentKV& resident) const {
+        check_continuation_state(context_, query, q54_block.score_towers(), true);
+        check_continuation_state(context_, resident.key, q54_block.score_towers(), true);
+        check_continuation_state(context_, resident.value, q54_block.value_towers(), true);
+        // Only the two temporary SSA references co-own the resident pair.
+        std::vector<Ciphertext<DCRTPoly>> inputs;
+        inputs.reserve(3);
+        inputs.push_back(std::move(query));
+        inputs.push_back(resident.key);
+        inputs.push_back(resident.value);
+        require(inputs[0].use_count() == 1 && inputs[1].use_count() == 2 && inputs[2].use_count() == 2,
                 "wrong Q54 delayed evaluator ciphertext owners");
-        check_continuation_state(context_, inputs[0], q54_block.score_towers(), true);
-        check_continuation_state(context_, inputs[1], q54_block.score_towers(), true);
-        check_continuation_state(context_, inputs[2], q54_block.value_towers(), true);
-        check_continuation_state(context_, sibling, sibling_towers_, true);
-        require(inputs[0]->GetKeyTag() == inputs[1]->GetKeyTag() &&
-                    inputs[0]->GetKeyTag() == inputs[2]->GetKeyTag() && inputs[0]->GetKeyTag() == sibling->GetKeyTag(),
-                "wrong Q54 delayed evaluator operand key tags");
-        return evaluate_packed_plan(context_, plan, std::move(inputs), true, nullptr, nullptr, this);
+        return evaluate_packed_plan(context_, plan_, std::move(inputs), true, nullptr, nullptr, this);
     }
 
-    Q54DelayedAttentionFixture(const CryptoContext<DCRTPoly>& context, PackedPlan plan, uint32_t sibling_towers)
-        : context_(context), plan_(std::move(plan)), sibling_towers_(sibling_towers) {}
-
-    CryptoContext<DCRTPoly> context_;
+    const CryptoContext<DCRTPoly>& context_;
     PackedPlan plan_;
-    uint32_t sibling_towers_;
 };
-static_assert(!std::is_copy_constructible_v<Q54DelayedAttentionFixture> &&
-              !std::is_move_constructible_v<Q54DelayedAttentionFixture> &&
-              !std::is_copy_assignable_v<Q54DelayedAttentionFixture> &&
-              !std::is_move_assignable_v<Q54DelayedAttentionFixture>);
-#endif
 
 class GeneratedQ54ClientFixture {
 public:
@@ -4030,6 +4022,9 @@ private:
             ? read_q54_request_operand(request, context_, session.confirmed.tag, phase, Q54RequestOperand::FreshResidual,
                                         &input)
             : evaluate_prefix(session, request, phase, input);
+        // This private handoff models delayed value only. The delayed score
+        // and reciprocal schedules are not implemented by this evaluator.
+        require(!delayed_input_rms_, "Q54 modeled attention is not qualified for tail or reply");
         evaluate_tail(session.keys, spool, phase, input, std::move(residual));
     }
 
@@ -4042,29 +4037,44 @@ private:
         keys->require_loaded_attention_keys(context_, lineage.phase);
     }
 
-    // Lexical to the packed block, and minted only from its actual repack
-    // outputs and the private verified Source lineage. No owning aliases.
+    // Minted only from actual repack outputs and the verified Source lineage.
+    // No owning aliases; the claim stays lexical to both heads.
     class HeadPair {
     public:
         HeadPair(const GeneratedQ54Evaluator& evaluator, const PhaseLineage& lineage,
                  const PackedPlan& attention, std::size_t phase, const ContinuationKeys* keys,
-                 const std::vector<Ciphertext<DCRTPoly>>& queries, const std::vector<ResidentKV>& cache)
+                 const Ciphertext<DCRTPoly>& query0, const Ciphertext<DCRTPoly>& query1, const ResidentKV& state)
             : evaluator_(evaluator), lineage_(lineage), attention_(attention), phase_(phase), keys_(keys) {
             check_lineage();
-            require(queries.size() == 2 && cache.size() == 1 && !cache[0].negative_anchor,
-                    "wrong Q54 repack owner layout");
-            const std::array<const Ciphertext<DCRTPoly>*, 4> owners{
-                &queries[0], &queries[1], &cache[0].key, &cache[0].value};
+            require(!state.negative_anchor, "wrong Q54 repack owner layout");
+            const std::array<const Ciphertext<DCRTPoly>*, 4> owners{&query0, &query1, &state.key, &state.value};
             for (std::size_t i = 0; i < owners.size(); ++i) {
                 const auto& owner = *owners[i];
-                require(owner && owner.use_count() == 1 && owner->GetCryptoContext() == evaluator_.context_ &&
-                            owner->GetKeyTag() == lineage_.session.confirmed.tag,
-                        "wrong Q54 repack operand owner");
+                check_owner(owner, i == 3 ? q54_block.value_towers() : q54_block.score_towers(), true);
                 for (std::size_t j = 0; j < i; ++j) {
                     require(owner.get() != owners[j]->get(), "aliased Q54 repack operand");
                 }
                 operands_[i].record(owner);
             }
+        }
+
+        template <typename Evaluate>
+        void run_modeled_head(uint32_t head, const Ciphertext<DCRTPoly>& query,
+                              const Ciphertext<DCRTPoly>& other_query, const ResidentKV& state,
+                              const Ciphertext<DCRTPoly>& projection, const Evaluate& evaluate) {
+            run_head(0, head, query, state.key, state, [&] {
+                if (head == 0) {
+                    require(!projection && operands_[1].matches(other_query, 1), "wrong Q54 sibling query");
+                    check_owner(other_query, q54_block.score_towers(), true);
+                } else {
+                    require(!other_query && projection_.matches(projection, 1), "wrong Q54 sibling projection");
+                    check_owner(projection, q54_block.residual_towers(), false);
+                }
+                evaluate();
+                require(!query, "Q54 evaluated query still live");
+                check_owner(projection, q54_block.residual_towers(), false);
+                projection_.record(projection);
+            });
         }
 
         HeadPair(const HeadPair&) = delete;
@@ -4092,6 +4102,13 @@ private:
         }
 
     private:
+        void check_owner(const Ciphertext<DCRTPoly>& owner, uint32_t towers, bool exact) const {
+            require(owner && owner.use_count() == 1 && owner->GetCryptoContext() == evaluator_.context_ &&
+                        owner->GetKeyTag() == lineage_.session.confirmed.tag,
+                    "wrong Q54 attention operand owner");
+            check_continuation_state(evaluator_.context_, owner, towers, exact);
+        }
+
         void check_lineage() const {
             evaluator_.check_repack_handoff(lineage_, attention_, phase_, keys_);
         }
@@ -4108,13 +4125,14 @@ private:
         const std::size_t phase_;
         const ContinuationKeys* const keys_;
         std::array<WeakOwnerWitness<CiphertextImpl<DCRTPoly>>, 4> operands_;
+        WeakOwnerWitness<CiphertextImpl<DCRTPoly>> projection_;
         static constexpr uint32_t burned = 3;
         uint32_t next_ = 0;
     };
 
     struct ModeledAttentionOperands {
         std::array<Ciphertext<DCRTPoly>, 2> queries;
-        Ciphertext<DCRTPoly> score_key, value;
+        ResidentKV resident;
     };
 
     ModeledAttentionOperands evaluate_modeled_projection(
@@ -4161,6 +4179,7 @@ private:
         std::array<Ciphertext<DCRTPoly>, 2> resident;
         if (phase != 0) {
             auto slot = std::move(raw_kv_);
+            require(slot != nullptr, "missing or spent Q54 raw KV pair");
             resident = slot->take_raw_kv(q54_binding(q54_generated_plan_digest, epoch, phase - 1, kind));
         }
         auto& [raw_key, value] = resident;
@@ -4176,18 +4195,34 @@ private:
             raw_kv_ = std::move(slot);
         }
         raw_key.reset();
-        const std::array<const Ciphertext<DCRTPoly>*, 4> owners{&query0, &query1, &score_key, &value};
-        for (std::size_t i = 0; i < owners.size(); ++i) {
-            const auto& owner = *owners[i];
-            require(owner && owner.use_count() == 1 && owner->GetKeyTag() == epoch,
-                    "wrong Q54 modeled attention operand owner");
-            check_continuation_state(context_, owner, i == 3 ? q54_project::value_mask_towers - 1
-                                                            : q54_project::projected_towers - 1, true);
-            for (std::size_t j = 0; j < i; ++j) {
-                require(owner.get() != owners[j]->get(), "aliased Q54 modeled attention operand");
-            }
+        return {{std::move(query0), std::move(query1)}, {std::move(score_key), std::move(value), {}}};
+    }
+
+    template <typename ReadSkip>
+    Ciphertext<DCRTPoly> evaluate_modeled_attention(const PhaseLineage& lineage, ModeledAttentionOperands operands,
+                                                   const ReadSkip& read_skip) {
+        auto& queries = operands.queries;
+        auto& resident = operands.resident;
+        HeadPair witness(*this, lineage, lineage.attention, lineage.phase, &lineage.session.keys,
+                         queries[0], queries[1], resident);
+        const Q54DelayedValueAttention attention(context_, lineage.attention);
+        const auto rows = q54_phase_shape(lineage.phase).rows;
+        std::vector<Ciphertext<DCRTPoly>> tiles(1);
+        for (uint32_t head = 0; head < queries.size(); ++head) {
+            witness.run_modeled_head(head, queries[head], queries[1 - head], resident, tiles.front(), [&] {
+                auto activation = attention.evaluate(std::move(queries[head]), resident);
+                accumulate_attention_output(context_, std::move(activation), q54_block, plan_.output_projection,
+                                            rows, head, tiles);
+            });
         }
-        return {{std::move(query0), std::move(query1)}, std::move(score_key), std::move(value)};
+        witness.finish(0, resident);
+        // Only the sealed raw pair may cross phases. The live score K
+        // and resident V have no use beyond the second head.
+        resident = {};
+        require(kv_.empty() && static_cast<bool>(raw_kv_) == (lineage.phase + 1 < two_decode_phases),
+                "Q54 modeled KV retirement differs");
+        auto skip = read_skip(q54_block.residual_towers());
+        return add_attention_residual(context_, q54_block, std::move(tiles.front()), std::move(skip));
     }
 
     Ciphertext<DCRTPoly> evaluate_prefix(const Session& session, std::istream& request, uint32_t phase,
@@ -4199,37 +4234,52 @@ private:
                     static_cast<bool>(raw_kv_) == (delayed_input_rms_ && phase != 0),
                 "Q54 prefix ownership differs");
         const auto& epoch = session.confirmed.tag;
-        pllm::openfhe::RecordDigest source{}, skip{};
-        const auto binding = q54_binding(q54_generated_plan_digest, epoch, phase, Q54Custody::Kind::Kv);
+        pllm::openfhe::RecordDigest source{};
+        std::optional<pllm::openfhe::RecordDigest> skip;
         keys.enter(KeyStage::Norm);
         std::vector<Ciphertext<DCRTPoly>> input;
         input.push_back(read_q54_request_operand(request, context, epoch, phase, Q54RequestOperand::Source, &source));
         const PhaseLineage lineage{session, plan_.attention.at(phase), phase, source};
+        const auto read_skip = [&](uint32_t towers) {
+            require(towers == q54_skip_towers && !skip, "wrong or repeated Q54 skip request");
+            return read_q54_request_operand(request, context, epoch, phase, Q54RequestOperand::Skip, &skip.emplace());
+        };
+        Ciphertext<DCRTPoly> residual;
         if (session.rms_audit) {
-            (void)evaluate_modeled_projection(lineage, std::move(input));
-            throw std::runtime_error("modeled Q54 attention operands have no downstream evaluator");
+            auto operands = evaluate_modeled_projection(lineage, std::move(input));
+            residual = evaluate_modeled_attention(lineage, std::move(operands), read_skip);
+        } else {
+            residual = evaluate_packed_prefix(lineage, std::move(input), read_skip);
         }
+        require(skip.has_value(), "missing verified Q54 skip");
+        check_q54_tail_operand(context, residual, epoch, q54_skip_towers);
+        request_digest = pllm::openfhe::bind_q54_reply_inputs(lineage.source, *skip);
+        return residual;
+    }
+
+    template <typename ReadSkip>
+    Ciphertext<DCRTPoly> evaluate_packed_prefix(const PhaseLineage& lineage, std::vector<Ciphertext<DCRTPoly>> input,
+                                                const ReadSkip& read_skip) {
+        const auto& session = lineage.session;
+        const auto phase = lineage.phase;
+        auto& keys = session.keys;
         // Only a pinned full plan and its verified source frame can mint this claim.
         std::optional<Q54ParityClaim> parity;
         if (rotation_parity_ && phase == 0) {
             parity.emplace(Q54ParityLineage{&lineage.attention, &keys, session.confirmed.session, lineage.source});
         }
-        auto normalized = evaluate_packed_plan(context, plan_.normalization[phase], std::move(input), true);
+        auto normalized = evaluate_packed_plan(context_, plan_.normalization[phase], std::move(input), true);
         keys.enter(KeyStage::Qkv);
-        auto qkv = evaluate_unary_dense(context, normalized, plan_.qkv[phase]);
+        auto qkv = evaluate_unary_dense(context_, normalized, plan_.qkv[phase]);
         normalized.reset();
         for (const auto& tile : qkv) {
-            check_continuation_state(context, tile, 44, true);
+            check_continuation_state(context_, tile, 44, true);
         }
         keys.enter(KeyStage::Repack);
 
-        constexpr PackedBlock block{2, 1, true, true, true};
-        std::vector<ResidentKV> cache(block.groups);
+        const auto binding = q54_binding(q54_generated_plan_digest, session.confirmed.tag, phase, Q54Custody::Kind::Kv);
+        std::vector<ResidentKV> cache(q54_block.groups);
         const bool final_phase = phase + 1 == two_decode_phases;
-        const auto read_skip = [&](uint32_t towers) {
-            require(towers == 20, "Q54 packed block requested a non-skip input");
-            return read_q54_request_operand(request, context, epoch, phase, Q54RequestOperand::Skip, &skip);
-        };
         Ciphertext<DCRTPoly> residual;
         std::optional<Q54ParityRequest> rotation;
         if (parity) {
@@ -4237,9 +4287,10 @@ private:
         }
         const auto after_repack = [&](const PackedPlan& attention, std::size_t repack_phase,
                                       const ContinuationKeys* active_keys, const auto& queries, const auto& resident) {
-            return HeadPair(*this, lineage, attention, repack_phase, active_keys, queries, resident);
+            require(queries.size() == 2 && resident.size() == 1, "wrong Q54 packed repack layout");
+            return HeadPair(*this, lineage, attention, repack_phase, active_keys, queries[0], queries[1], resident[0]);
         };
-        evaluate_packed_block(context, block, lineage.attention, plan_.output_projection, cache, phase,
+        evaluate_packed_block(context_, q54_block, lineage.attention, plan_.output_projection, cache, phase,
                               final_phase, read_skip, &residual, std::move(qkv), &keys, &kv_, &binding,
                               rotation ? &*rotation : nullptr, after_repack);
         if (parity) {
@@ -4247,7 +4298,6 @@ private:
         }
         require(kv_.empty() == final_phase && !cache[0].key && !cache[0].value,
                 "Q54 KV retirement differs");
-        request_digest = pllm::openfhe::bind_q54_reply_inputs(lineage.source, skip);
         return residual;
     }
 

@@ -1035,25 +1035,25 @@ def test_q54_delayed_value_execution_refuses_order_dependency_coowner_and_pin_dr
         upstream._packed_admission(program, "test", (43, 43, 24), 21, **(arguments | {"value_schedule": {}}))
 
 
-def test_q54_delayed_native_arithmetic_seam_stays_fixture_only():
+def test_q54_delayed_native_arithmetic_seam_stays_private_and_pinned():
     native = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
     source = (native / "provider_probe.cpp").read_text()
-    assert source.count("evaluate_packed_plan(context_, plan, std::move(inputs), true, nullptr, nullptr, this)") == 1
-    assert "const Q54DelayedAttentionFixture* delayed_q54 = nullptr" in source
-    assert "Q54DelayedAttentionFixture" not in (native / "q54_parser_test.cpp").read_text()
-    fixture = source.split("class Q54DelayedAttentionFixture {", 1)[1].split("\n#endif\n\nclass", 1)[0]
-    public, private = fixture.split("private:", 1)
-    assert "friend" not in fixture
-    assert "prepare(" not in public and "evaluate(" not in public
-    for trait in ("copy_constructible", "move_constructible", "copy_assignable", "move_assignable"):
-        assert f"!std::is_{trait}_v<Q54DelayedAttentionFixture>" in private
-    assert fixture.index("read_generated_q54_plan(wire, context)") < fixture.index("remap_q54_delayed_attention(")
-    assert fixture.index("admit_q54_reordered_attention(") < fixture.index("evaluate_packed_plan(")
-    assert fixture.index("std::exchange(plan_, {})") < fixture.index("require(!plan.steps.empty()")
-    for guard in ("inputs[1] == resident_kv[0]", "inputs[2] == resident_kv[1]",
-                  "inputs[0].use_count() == 1", "inputs[1].use_count() == 2",
-                  "inputs[2].use_count() == 2", "sibling.use_count() == 1"):
-        assert guard in fixture
+    assert source.count("evaluate_packed_plan(context_, plan_, std::move(inputs), true, nullptr, nullptr, this)") == 1
+    assert "const Q54DelayedValueAttention* delayed_q54 = nullptr" in source
+    assert "Q54DelayedValueAttention" not in (native / "q54_parser_test.cpp").read_text()
+    delayed = source.split("class Q54DelayedValueAttention {", 1)[1].split("\n};", 1)[0]
+    assert delayed.lstrip().startswith("private:\n    friend class GeneratedQ54Evaluator;")
+    assert "public:" not in delayed
+    assert delayed.count(" = delete;") == 4
+    assert (delayed.index("OpenFHEParallelControls.GetNumThreads() == 1")
+            < delayed.index("remap_q54_delayed_attention(canonical, q54_reordered_attention_order())")
+            < delayed.index("admit_q54_reordered_attention(attention, 0, {1, 2}, q54_block.score_towers()) == 412")
+            < delayed.index("admit_q54_reordered_attention(attention, 1, {1, 2}, q54_block.residual_towers()) == 389")
+            < delayed.index("plan_ = std::move(attention.plan)")
+            < delayed.index("evaluate_packed_plan("))
+    for guard in ("inputs.push_back(std::move(query))", "inputs.push_back(resident.key)", "inputs.push_back(resident.value)",
+                  "inputs[0].use_count() == 1", "inputs[1].use_count() == 2", "inputs[2].use_count() == 2"):
+        assert guard in delayed
 
     evaluator = source.split("Ciphertext<DCRTPoly> evaluate_packed_plan(", 1)[1].split("\n}", 1)[0]
     assert "delayed_q54 && ssa >= 126 && ssa <= 133" in evaluator
@@ -1138,15 +1138,17 @@ def test_q54_repack_handoff_uses_verified_lexical_lineage():
     assert "session.confirmed.session," in evaluator
     assert "std::shared_ptr" not in evaluator
     prefix = evaluator.split("Ciphertext<DCRTPoly> evaluate_prefix(", 1)[1].split("\n    }", 1)[0]
-    assert (prefix.index("const PhaseLineage lineage{session, plan_.attention.at(phase), phase, source}")
-            < prefix.index("evaluate_modeled_projection(lineage, std::move(input))")
-            < prefix.index("throw std::runtime_error(")
-            < prefix.index("evaluate_packed_plan(context, plan_.normalization[phase]")
-            < prefix.index("keys.enter(KeyStage::Qkv)"))
     assert (prefix.index("Q54RequestOperand::Source, &source")
             < prefix.index("const PhaseLineage lineage{session, plan_.attention.at(phase), phase, source}")
-            < prefix.index("return HeadPair(*this, lineage, attention, repack_phase, active_keys, queries, resident)")
-            < prefix.index("bind_q54_reply_inputs(lineage.source, skip)"))
+            < prefix.index("evaluate_modeled_projection(lineage, std::move(input))")
+            < prefix.index("evaluate_modeled_attention(lineage, std::move(operands), read_skip)")
+            < prefix.index("evaluate_packed_prefix(lineage, std::move(input), read_skip)")
+            < prefix.index("bind_q54_reply_inputs(lineage.source, *skip)"))
+    packed_prefix = evaluator.split("Ciphertext<DCRTPoly> evaluate_packed_prefix(", 1)[1].split("\n    }", 1)[0]
+    assert (packed_prefix.index("evaluate_packed_plan(context_, plan_.normalization[phase]")
+            < packed_prefix.index("keys.enter(KeyStage::Qkv)")
+            < packed_prefix.index("return HeadPair(*this, lineage, attention, repack_phase, active_keys,")
+            < packed_prefix.index("evaluate_packed_block("))
     handoff = evaluator.split("void check_repack_handoff(", 1)[1].split("\n    }", 1)[0]
     for guard in ("!fresh_tail_", "phase == lineage.phase", "&attention == &plan_.attention.at(phase)",
                   "keys == &lineage.session.keys", "keys->tag() == lineage.session.confirmed.tag",
@@ -1166,25 +1168,34 @@ def test_q54_head_pair_source_guards_burn_and_finish_before_kv_retirement():
     for deleted in ("HeadPair(const HeadPair&)", "HeadPair(HeadPair&&)",
                     "operator=(const HeadPair&)", "operator=(HeadPair&&)"):
         assert f"{deleted} = delete;" in pair
-    for guard in ("&queries[0], &queries[1], &cache[0].key, &cache[0].value",
+    for guard in ("&query0, &query1, &state.key, &state.value",
                   "owner.use_count() == 1", "owner.get() != owners[j]->get()",
                   "operands_[i].record(owner)", "operands_[2].matches(state.key, 1)",
-                  "operands_[3].matches(state.value, 1)"):
+                  "operands_[3].matches(state.value, 1)",
+                  "i == 3 ? q54_block.value_towers() : q54_block.score_towers(), true"):
         assert guard in pair
     run = pair.split("void run_head(", 1)[1].split("\n        }", 1)[0]
     assert (run.index("std::exchange(next_, burned)") < run.index("group == 0 && head < 2 && head == next")
             < run.index("check_lineage()") < run.index("check_resident(state)")
             < run.index("&key == &state.key && operands_[head].matches(query, 1)")
             < run.index("evaluate()") < run.index("next_ = head + 1"))
+    modeled = pair.split("void run_modeled_head(", 1)[1].split("\n        }", 1)[0]
+    assert (modeled.index("run_head(0, head, query, state.key, state, [&]")
+            < modeled.index("!projection && operands_[1].matches(other_query, 1)")
+            < modeled.index("!other_query && projection_.matches(projection, 1)")
+            < modeled.index("evaluate()") < modeled.index('require(!query, "Q54 evaluated query still live")')
+            < modeled.index("projection_.record(projection)"))
+    assert "WeakOwnerWitness<CiphertextImpl<DCRTPoly>> projection_;" in pair
     finish = pair.split("void finish(", 1)[1].split("\n        }", 1)[0]
     assert (finish.index("std::exchange(next_, burned)") < finish.index("group == 0 && next == 2")
             < finish.index("check_lineage()") < finish.index("check_resident(state)"))
     packed = source.split("void evaluate_packed_block(", 1)[1].split("\n}", 1)[0]
     assert (packed.index("const auto& key = state.negative_anchor ? centered_key : state.key")
-            < packed.index("accumulate_dense_projection(context, activation")
+            < packed.index("accumulate_attention_output(context, std::move(activation)")
             < packed.index("witness.run_head(group, head, queries.at(head), key, state, evaluate_head)")
             < packed.index("witness.finish(group, state)")
-            < packed.index("sealed_kv->retire_after_heads("))
+            < packed.index("sealed_kv->retire_after_heads(")
+            < packed.index("add_attention_residual(context, block,"))
     evaluator = source.split("class GeneratedQ54Evaluator {", 1)[1].split("\n};", 1)[0]
     assert (evaluator.index("evaluate_phase(session, request, spool, phase)")
             < evaluator.index("spool.finish(request, wire")

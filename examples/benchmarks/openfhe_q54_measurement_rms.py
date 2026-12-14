@@ -42,10 +42,10 @@ _SOURCE = (
     ("    static std::vector<int32_t> rotations(KeyStage stage)", "    CryptoContext<DCRTPoly> context_;",
      "79bb5921e0b557dff19e51eb14848838e6eb446b53ebaf62864476e3880891ee"),
     ("unsigned physical_rotation_count(", "bool admitted_rotation(",
-     "6b8d1032fcb86baf8739b66dfaea02830f947eb13393cbe0124843a8680256ba"),
+     "58b52f1b9680c18e7d4faf4e632fa963979545d7e9e06c043daac3567f7343ef"),
     ("    ModeledAttentionOperands evaluate_modeled_projection(",
      "        for (const auto& tile : qkv) {",
-     "fa7769600fd34b0a919b1172d799137807cf776acd2614cb746cd923e23589c8"),
+     "befb8a230d9582d6458674109f26a9156b16a5cc94a958abf23958b3fabe62b2"),
     ("\nclass Q54ModeledProjection {", "\n};",
      "92a53f033a1263894f1cd818e6a216370253b74b061a8eefb1f1424db7697859"),
 )

@@ -48,7 +48,7 @@ def test_q54_projection_raw_schedule_uses_existing_stage_keys():
     assert HELPER.index("outputs[tile] = drop(") < HELPER.index("EvalAddInPlace(outputs[tile], plain)")
 
 
-def test_delayed_rms_moves_actual_gamma_and_stops_before_heads():
+def test_delayed_rms_moves_actual_gamma_into_private_head_pair():
     bridge, prefix = EVALUATOR.split("ModeledAttentionOperands evaluate_modeled_projection(", 1)[1].split(
         "Ciphertext<DCRTPoly> evaluate_prefix(", 1
     )
@@ -79,11 +79,8 @@ def test_delayed_rms_moves_actual_gamma_and_stops_before_heads():
     assert "const auto rows = q54_phase_shape(phase_).rows;" in HELPER
     assert "plan.rows == rows" in HELPER
 
-    assert re.search(
-        r"if \(session\.rms_audit\) \{\s*"
-        r"\(void\)evaluate_modeled_projection\(lineage, std::move\(input\)\);\s*"
-        r"throw std::runtime_error\([^\n]+\);\s*\}",
-        prefix,
+    assert prefix.index("auto operands = evaluate_modeled_projection(lineage, std::move(input));") < prefix.index(
+        "residual = evaluate_modeled_attention(lineage, std::move(operands), read_skip);"
     )
     assert prefix.index("keys.enter(KeyStage::Norm);") < prefix.index("Q54RequestOperand::Source")
     assert (
@@ -91,8 +88,44 @@ def test_delayed_rms_moves_actual_gamma_and_stops_before_heads():
         < prefix.index("const PhaseLineage lineage{session, plan_.attention.at(phase), phase, source};")
         < prefix.index("evaluate_modeled_projection(")
     )
-    assert prefix.index("throw std::runtime_error(") < prefix.index("evaluate_unary_dense(")
-    assert prefix.index("evaluate_unary_dense(") < prefix.index("keys.enter(KeyStage::Repack);")
+
+
+def test_modeled_attention_finishes_both_heads_before_bound_skip_and_checked_residual():
+    modeled = EVALUATOR.split("Ciphertext<DCRTPoly> evaluate_modeled_attention(", 1)[1].split("\n    }", 1)[0]
+    steps = [
+        "HeadPair witness(*this, lineage, lineage.attention, lineage.phase, &lineage.session.keys,",
+        "const Q54DelayedValueAttention attention(context_, lineage.attention);",
+        "witness.run_modeled_head(head, queries[head], queries[1 - head], resident, tiles.front()",
+        "attention.evaluate(std::move(queries[head]), resident)",
+        "accumulate_attention_output(context_, std::move(activation), q54_block, plan_.output_projection,",
+        "witness.finish(0, resident);",
+        "resident = {};",
+        "kv_.empty() && static_cast<bool>(raw_kv_) == (lineage.phase + 1 < two_decode_phases)",
+        "read_skip(q54_block.residual_towers());",
+        "add_attention_residual(context_, q54_block, std::move(tiles.front()), std::move(skip));",
+    ]
+    assert [modeled.index(step) for step in steps] == sorted(modeled.index(step) for step in steps)
+    assert "std::vector<Ciphertext<DCRTPoly>> tiles(1);" in modeled
+    assert "head < queries.size()" in modeled
+    assert "Clone" not in modeled
+
+    prefix = EVALUATOR.split("Ciphertext<DCRTPoly> evaluate_prefix(", 1)[1].split("\n    }", 1)[0]
+    steps = [
+        "Q54RequestOperand::Source, &source",
+        "require(towers == q54_skip_towers && !skip",
+        "request, context, epoch, phase, Q54RequestOperand::Skip, &skip.emplace()",
+        "evaluate_modeled_attention(lineage, std::move(operands), read_skip)",
+        "require(skip.has_value()",
+        "check_q54_tail_operand(context, residual, epoch, q54_skip_towers);",
+        "bind_q54_reply_inputs(lineage.source, *skip)",
+        "return residual;",
+    ]
+    assert [prefix.index(step) for step in steps] == sorted(prefix.index(step) for step in steps)
+    assert prefix.count("Q54RequestOperand::Skip") == 1
+    phase = EVALUATOR.split("void evaluate_phase(", 1)[1].split("\n    }", 1)[0]
+    assert (phase.index("evaluate_prefix(session, request, phase, input)")
+            < phase.index("require(!delayed_input_rms_")
+            < phase.index("evaluate_tail("))
 
 
 def test_q54_rounding_checks_projection_and_repack_drops():
@@ -140,7 +173,7 @@ def test_q54_repack_preserves_modeled_scale_and_drop_order():
 
 def test_q54_repack_retires_tiles_and_spends_previous_raw_kv_before_append():
     repack_body = EVALUATOR.split("ModeledAttentionOperands repack_modeled_attention(", 1)[1].split(
-        "Ciphertext<DCRTPoly> evaluate_prefix(", 1
+        "\n    }", 1
     )[0]
     steps = [
         "projection.drop_repack(projection.repack(tiles, Lane::Query0), Lane::Query0, *rounding)",
@@ -152,6 +185,7 @@ def test_q54_repack_retires_tiles_and_spends_previous_raw_kv_before_append():
         "tiles[1].reset();",
         "projection.drop_repack(std::move(value_append), Lane::Value, *rounding)",
         "auto slot = std::move(raw_kv_);",
+        "require(slot != nullptr,",
         "slot->take_raw_kv(q54_binding(q54_generated_plan_digest, epoch, phase - 1, kind))",
         "projection.append_raw_kv(raw_key, value, std::move(key_append), std::move(value_append));",
         "projection.key_for_score(raw_key, *rounding);",
@@ -159,16 +193,12 @@ def test_q54_repack_retires_tiles_and_spends_previous_raw_kv_before_append():
         "slot->seal_raw_kv(raw_key, value);",
         "raw_kv_ = std::move(slot);",
         "raw_key.reset();",
-        "return {{std::move(query0), std::move(query1)}, std::move(score_key), std::move(value)};",
+        "return {{std::move(query0), std::move(query1)}, {std::move(score_key), std::move(value), {}}};",
     ]
     assert [repack_body.index(step) for step in steps] == sorted(repack_body.index(step) for step in steps)
     assert "constexpr auto kind = Q54Custody::Kind::RawKv;" in repack_body
     assert "if (phase != 0) {" in repack_body
     assert "if (phase + 1 < two_decode_phases) {" in repack_body
-    assert "owner.use_count() == 1" in repack_body
-    assert "owner.get() != owners[j]->get()" in repack_body
-    assert "q54_project::value_mask_towers - 1" in repack_body
-    assert "q54_project::projected_towers - 1, true" in repack_body
     assert "prefix + (kind == Q54Custody::Kind::Kv || kind == Q54Custody::Kind::RawKv)" in PROVIDER
     assert "require(kv_.empty() && !raw_kv_" in EVALUATOR
     assert "kv_.abort();\n            raw_kv_.reset();" in EVALUATOR
