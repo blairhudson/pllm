@@ -14,6 +14,7 @@ from struct import Struct, iter_unpack
 import subprocess
 import sys
 from tempfile import TemporaryFile
+from threading import Lock
 import time
 
 
@@ -47,9 +48,38 @@ _GENERATED_Q54_FOURFOLD_MODE = ("--packed-inputs", "--generated-q54-fourfold-v1"
 _GENERATED_Q54_EARLY_VALUE_MODE = ("--packed-inputs", "--generated-q54-early-value-v1")
 _GENERATED_Q54_DELAYED_ATTENTION_MODE = ("--packed-inputs", "--generated-q54-delayed-attention-v1")
 _Q54_RESULT_BYTES = 24_576 * 8
+_Q54_RESIDUAL_BYTES = 3 * 4_096 * 8
 _Q54_DIAGNOSTIC_RECORD = Struct("<diBBBB")
 _Q54_DIAGNOSTIC_BYTES = 6 * _Q54_DIAGNOSTIC_RECORD.size
 _Q54_IO_CHUNK = 64 << 10
+
+
+def _q54_result_layout(mode):
+    """Return the diagnostic offset and the exact client stdout length."""
+    if mode == _GENERATED_Q54_DELAYED_ATTENTION_MODE:
+        diagnostic_offset = _Q54_RESULT_BYTES + _Q54_RESIDUAL_BYTES
+        return diagnostic_offset, diagnostic_offset + _Q54_DIAGNOSTIC_BYTES
+    if mode in (_GENERATED_Q54_DIAGNOSTIC_MODE, _GENERATED_Q54_BALANCED_MLP_MODE,
+                _GENERATED_Q54_FOURFOLD_MODE, _GENERATED_Q54_EARLY_VALUE_MODE):
+        return _Q54_RESULT_BYTES, _Q54_RESULT_BYTES + _Q54_DIAGNOSTIC_BYTES
+    if mode in (_GENERATED_Q54_MODE, _GENERATED_Q54_FRESH_TAIL_MODE, _GENERATED_Q54_ROTATION_PARITY_MODE):
+        return _Q54_RESULT_BYTES, _Q54_RESULT_BYTES
+    raise ValueError("generated Q54 requires only --packed-inputs and an exact generated Q54 selector")
+
+
+class _Q54DelayedResult:
+    """Private immutable stdout frame, available to one assessment attempt."""
+
+    def __init__(self, frame):
+        self._lock = Lock()
+        self._frame = frame
+
+    def _take_frame(self):
+        with self._lock:
+            frame, self._frame = self._frame, None
+        if frame is None:
+            raise ValueError("generated Q54 delayed result already consumed")
+        return frame
 
 
 def packed_refresh_memory_quote(fixture_bytes, plan_bytes, *, retained_bytes=0):
@@ -245,12 +275,9 @@ def _refresh_role_command(probe, role, descriptors, mode):
 def _generated_q54_role_args(probe, *, mode, evaluator_threads, resources, deadline,
                              request_read, request_write, reply_read, reply_write, plan_fd, scratch_fd):
     """Plan argv/pass_fds only, leaving descriptor custody with the caller."""
-    if not isinstance(mode, (list, tuple)) or tuple(mode) not in (
-        _GENERATED_Q54_MODE, _GENERATED_Q54_FRESH_TAIL_MODE, _GENERATED_Q54_DIAGNOSTIC_MODE,
-        _GENERATED_Q54_BALANCED_MLP_MODE, _GENERATED_Q54_ROTATION_PARITY_MODE, _GENERATED_Q54_FOURFOLD_MODE,
-        _GENERATED_Q54_EARLY_VALUE_MODE, _GENERATED_Q54_DELAYED_ATTENTION_MODE,
-    ):
+    if not isinstance(mode, (list, tuple)):
         raise ValueError("generated Q54 requires only --packed-inputs and an exact generated Q54 selector")
+    _q54_result_layout(tuple(mode))
     if type(evaluator_threads) is not int or evaluator_threads != 1:
         raise ValueError("generated Q54 requires one evaluator thread")
     if (sys.platform != "darwin" or resources is None or type(deadline) not in (int, float)
@@ -294,14 +321,15 @@ def _check_q54_plan_fd(fd, pin, resources, deadline):
     os.lseek(fd, 0, os.SEEK_SET)
 
 
-def _q54_duplex(fixture, source, sink, close_source, close_sink, children, resources, deadline, *, diagnostics=False):
+def _q54_duplex(fixture, source, sink, close_source, close_sink, children, resources, deadline,
+                *, mode=_GENERATED_Q54_MODE):
+    diagnostic_offset, result_bytes = _q54_result_layout(mode)
     poll = select.poll()
     for fd, event in ((source, select.POLLOUT), (sink, select.POLLIN)):
         os.set_blocking(fd, False)
         poll.register(fd, event)
     pending = list(children)
     sent = received = 0
-    result_bytes = _Q54_RESULT_BYTES + (_Q54_DIAGNOSTIC_BYTES if diagnostics else 0)
     result = bytearray(result_bytes + 1)
     interval = resources.policy.interval_seconds
     with memoryview(fixture) as payload, memoryview(result) as output:
@@ -352,7 +380,7 @@ def _q54_duplex(fixture, source, sink, close_source, close_sink, children, resou
                         sink = None
         resources.check(deadline=deadline)
         resources.remaining(deadline)
-        if not all(math.isfinite(value) for value, in iter_unpack("<d", output[:_Q54_RESULT_BYTES])):
+        if not all(math.isfinite(value) for value, in iter_unpack("<d", output[:diagnostic_offset])):
             raise ValueError("nonfinite generated Q54 result")
     resources.remaining(deadline)
     return result
@@ -383,8 +411,10 @@ def _check_generated_q54_disk(scratch_fd, floor):
 
 
 def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin, scratch_floor, resources, deadline,
-                               *, fresh_tail=False, diagnostics=False, balanced_mlp=False, rotation_parity=False,
-                               fourfold=False, early_value=False, delayed_attention=False):
+                                *, fresh_tail=False, diagnostics=False, balanced_mlp=False, rotation_parity=False,
+                                fourfold=False, early_value=False, delayed_attention=False):
+    mode = _q54_selector(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold,
+                         early_value, delayed_attention)
     # Close child-facing pipe ends immediately after inheritance. Retain the
     # plan for the post-run pin check; the caller retains the scratch anchor.
     with ExitStack() as owner:
@@ -408,17 +438,6 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
         (result_read, close_result_read), (result_write, close_result_write) = pipe()
         if min(fixture_read, fixture_write, result_read, result_write) < 3:
             raise ValueError("generated Q54 fixture and result pipes require descriptors >=3")
-        mode = _GENERATED_Q54_FRESH_TAIL_MODE if fresh_tail else _GENERATED_Q54_MODE
-        if diagnostics:
-            mode = _GENERATED_Q54_BALANCED_MLP_MODE if balanced_mlp else _GENERATED_Q54_DIAGNOSTIC_MODE
-        if rotation_parity:
-            mode = _GENERATED_Q54_ROTATION_PARITY_MODE
-        if delayed_attention:
-            mode = _GENERATED_Q54_DELAYED_ATTENTION_MODE
-        elif early_value:
-            mode = _GENERATED_Q54_EARLY_VALUE_MODE
-        elif fourfold:
-            mode = _GENERATED_Q54_FOURFOLD_MODE
         (client_argv, client_fds), (eval_argv, eval_fds) = _generated_q54_role_args(
             probe, mode=mode,
             evaluator_threads=1, resources=resources, deadline=deadline,
@@ -436,8 +455,7 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
         for close in (close_request_write, close_reply_read, close_fixture_read, close_result_write):
             close()
         staged = _q54_duplex(fixture, fixture_write, result_read, close_fixture_write, close_result_read,
-                             (("evaluator", evaluator), ("client", client)), resources, deadline,
-                             diagnostics=diagnostics)
+                              (("evaluator", evaluator), ("client", client)), resources, deadline, mode=mode)
         _check_q54_plan_fd(plan, plan_pin, resources, deadline)
         return staged
 
@@ -445,7 +463,7 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
 def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, resources, deadline,
                              assessment_bytes, fresh_tail=False, diagnostics=False, balanced_mlp=False,
                              rotation_parity=False, fourfold=False, early_value=False, delayed_attention=False):
-    """Return private slots to the caller that owns this scope and work deadline."""
+    """Return private legacy slots or a one-shot delayed result to the scope owner."""
     import numpy as np
 
     from examples.benchmarks.openfhe_fixed_upstream import (
@@ -456,7 +474,8 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
         raise ValueError("generated Q54 requires Darwin and a shared resource deadline")
     if type(fixture) is not bytes:
         raise ValueError("generated Q54 requires an immutable client fixture")
-    _check_q54_mode(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, delayed_attention)
+    selector = _q54_selector(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold,
+                             early_value, delayed_attention)
     fixture_pin, plan_pin = (_FRESH_TAIL_FIXTURE_PIN, _FRESH_TAIL_PLAN_PIN) if fresh_tail else (_CLIENT_PIN, _PROVIDER_PIN)
     _require_generated_payload(fixture, fixture_pin, "client fixture")
     # Four Darwin pipe queues at a conservative 512 KiB each (XNU's
@@ -467,7 +486,7 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
     # the immutable handoff copy and one native 32 KiB operand/slot vector.
     common = quote["common_bytes"]
     transport = 4 * (512 << 10) + _Q54_IO_CHUNK + (8 << 10)
-    result_bytes = _Q54_RESULT_BYTES + (_Q54_DIAGNOSTIC_BYTES if diagnostics else 0)
+    diagnostic_offset, result_bytes = _q54_result_layout(selector)
     slots = 3 * result_bytes + 1 + (32 << 10)
     if transport > common["pipe_buffers"] or slots + assessment_bytes > common["client_slot_workspace"]:
         raise ValueError("generated Q54 role buffers exceed the quoted allowances")
@@ -492,8 +511,25 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
     if len(staged) != result_bytes + 1:
         raise ValueError("invalid staged generated Q54 result size")
     frame = memoryview(staged).toreadonly()
+    if selector == _GENERATED_Q54_DELAYED_ATTENTION_MODE:
+        return _Q54DelayedResult(bytes(frame[:result_bytes]))
     slots = np.frombuffer(frame[:_Q54_RESULT_BYTES], dtype="<f8")
-    return (slots, frame[_Q54_RESULT_BYTES:result_bytes]) if diagnostics else slots
+    return (slots, frame[diagnostic_offset:result_bytes]) if diagnostics else slots
+
+
+def _q54_selector(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, delayed_attention):
+    _check_q54_mode(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, delayed_attention)
+    if delayed_attention:
+        return _GENERATED_Q54_DELAYED_ATTENTION_MODE
+    if early_value:
+        return _GENERATED_Q54_EARLY_VALUE_MODE
+    if fourfold:
+        return _GENERATED_Q54_FOURFOLD_MODE
+    if rotation_parity:
+        return _GENERATED_Q54_ROTATION_PARITY_MODE
+    if diagnostics:
+        return _GENERATED_Q54_BALANCED_MLP_MODE if balanced_mlp else _GENERATED_Q54_DIAGNOSTIC_MODE
+    return _GENERATED_Q54_FRESH_TAIL_MODE if fresh_tail else _GENERATED_Q54_MODE
 
 
 def _check_q54_mode(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value=False,

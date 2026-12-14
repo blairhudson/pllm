@@ -1,10 +1,12 @@
 from dataclasses import replace
+from struct import pack
 
 import numpy as np
 import pytest
 
 from examples.benchmarks import openfhe_fixed_tail as tail
 from examples.benchmarks import openfhe_fixed_upstream as upstream
+from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks import openfhe_six_row_comparison as comparison
 from examples.benchmarks import openfhe_six_row_observer as observer
 
@@ -19,8 +21,7 @@ def test_generated_comparison_uses_pinned_full_fixture_and_one_complete_assessme
         np.testing.assert_array_equal(packed, upstream.pack_rows(staged[0][active]))
         np.testing.assert_array_equal(packed_skip, upstream._pack(skip[active]))
 
-    # CPU stand-ins only: native Q54 currently sends the terminal pairs, not
-    # the Q20 residuals. Drive the terminal-only path first.
+    # CPU stand-ins for the legacy terminal-only path.
     _, phases, reference = request._pending
     terminals = np.concatenate([phase.ravel() for phase in reference])
     report = request.assess(terminals)
@@ -49,6 +50,32 @@ def test_generated_clear_replay_exercises_both_comparison_criteria():
     assert report["terminal_numeric_pass"] is True
     assert report["residual_below_0_001"] is True
     assert report["comparison_pass"] is True  # CPU arithmetic, not encrypted execution.
+
+
+def test_delayed_result_assesses_semantic_units_and_returns_only_metrics():
+    request = comparison.generated_comparison()
+    staged, binding, skip = upstream._generated_composition_operands()
+    candidate = upstream._checked_generated_candidate(staged, binding, skip)
+    _, boxes = upstream._replay_candidate(
+        staged, binding, candidate.wire, candidate, fourfold=True, delayed_value=True,
+    )
+    residuals = upstream._residual_midpoints(tuple(box for _, box in boxes))
+    terminals = upstream._q54_fourfold_terminals(candidate.tail_plan, residuals)
+    # Encrypted residual padding carries decode noise; active row L2 is unchanged.
+    residuals[2][-1] = 1e-7
+    diagnostics = b"".join(
+        pack("<diBBBB", 2.0**42, 20 + phase, 1, phase, terminal, level)
+        for phase in range(3) for terminal, level in enumerate((44, 52))
+    )
+    result = roles._Q54DelayedResult(b"".join(value.tobytes() for value in (*terminals, *residuals)) + diagnostics)
+    report = request._assess_delayed_result(result, clear_terminals=terminals)
+    assert report["comparison_pass"] is True
+    assert [row["position"] for row in report["decoded_residuals"]] == list(observer.POSITIONS)
+    assert report["decode_noise_diagnostics"]["phases"][2]["mlp"]["log_error"] == 22
+    with pytest.raises(ValueError, match="already consumed"):
+        request._assess_delayed_result(result, clear_terminals=terminals)
+    with pytest.raises(ValueError, match="already consumed"):
+        result._take_frame()
 
 
 def test_swapped_terminals_fail_and_malformed_reply_consumes_comparison():

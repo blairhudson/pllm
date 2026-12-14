@@ -13,6 +13,7 @@ import numpy as np
 
 from examples.benchmarks import openfhe_fixed_tail_source as source
 from examples.benchmarks import openfhe_fixed_upstream as upstream
+from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks import openfhe_six_row_observer as observer
 
 
@@ -55,34 +56,65 @@ class SixRowComparison:
         """Private identities for the supervisor; not proof of reply origin."""
         return self._source_sha256, self._candidate_sha256, sha256(self._fixture).hexdigest()
 
-    def assess(self, terminal_slots, *, residual_slots=None):
-        """Assess already-decoded private slots in native reply order.
-
-        Terminal order is post-attention RMS then MLP+skip, phase-major.
-        Optional Q20 residuals must already be in unscaled semantic units;
-        current generated native replies do not include them.
-        """
+    def _take_pending(self):
         with self._lock:
             pending, self._pending = self._pending, None
         if pending is None:
             raise ValueError("Q54 comparison already consumed")
-        clear, phases, reference = pending
-        terminals = _decoded(terminal_slots, (len(phases), 2, upstream.SLOTS))
-        terminal = [
-            {"prefix": phase.prefix, "rows": phase.rows,
-             **upstream._terminal_metrics(actual, expected, phase.rows, encrypted=True)}
-            for phase, actual, expected in zip(phases, terminals, reference, strict=True)
-        ]
-        terminal_pass = all(phase["numeric_pass"] for phase in terminal)
-        residual, residual_pass = (None, None) if residual_slots is None else _residual_metrics(residual_slots, phases)
-        return {
-            "clear_observer": clear,
-            "decoded_terminals": terminal,
-            "terminal_numeric_pass": terminal_pass,
-            "decoded_residuals": residual,
-            "residual_below_0_001": residual_pass,
-            "comparison_pass": terminal_pass and residual_pass is True,
-        }
+        return pending
+
+    def assess(self, terminal_slots, *, residual_slots=None):
+        """Assess phase-major RMS/MLP terminal pairs and optional semantic-unit Q20 residuals."""
+        return _assess(self._take_pending(), terminal_slots, residual_slots)
+
+    def _assess_delayed_result(self, result, *, clear_terminals):
+        """Consume the generated mode 8 handoff and return aggregate assessment only."""
+        pending = self._take_pending()
+        if type(result) is not roles._Q54DelayedResult:
+            raise ValueError("Q54 comparison requires a delayed attention result")
+        frame = result._take_frame()
+        if self.binding != (upstream._GENERATED_OPERAND, upstream._CLEAR_PLAN, upstream._CLIENT_PIN[1]):
+            raise ValueError("generated Q54 comparison binding differs")
+        diagnostic_offset, size = roles._q54_result_layout(roles._GENERATED_Q54_DELAYED_ATTENTION_MODE)
+        if type(frame) is not bytes or len(frame) != size:
+            raise ValueError("invalid generated Q54 delayed result size")
+        view = memoryview(frame)
+        terminals = np.frombuffer(view[:roles._Q54_RESULT_BYTES], dtype="<f8")
+        residuals = np.frombuffer(view[roles._Q54_RESULT_BYTES:diagnostic_offset], dtype="<f8")
+        report = _assess(pending, terminals, residuals, encrypted_residual=True)
+        if (type(clear_terminals) is not tuple or len(clear_terminals) != len(observer.PHASES)
+                or any(type(phase) is not np.ndarray or phase.shape != (2, upstream.SLOTS)
+                       or phase.dtype.str != "<f8" or not np.isfinite(phase).all()
+                       for phase in clear_terminals)):
+            raise ValueError("invalid generated Q54 delayed clear terminals")
+        _, _, reference = pending
+        terminal_errors = upstream._fresh_tail_diagnostics(terminals, reference, clear_terminals)
+        report["decode_noise_diagnostics"] = upstream._q54_decode_comparison(
+            view[diagnostic_offset:], terminal_errors, fourfold=True,
+        )
+        return report
+
+
+def _assess(pending, terminal_slots, residual_slots, *, encrypted_residual=False):
+    clear, phases, reference = pending
+    terminals = _decoded(terminal_slots, (len(phases), 2, upstream.SLOTS))
+    terminal = [
+        {"prefix": phase.prefix, "rows": phase.rows,
+         **upstream._terminal_metrics(actual, expected, phase.rows, encrypted=True)}
+        for phase, actual, expected in zip(phases, terminals, reference, strict=True)
+    ]
+    terminal_pass = all(phase["numeric_pass"] for phase in terminal)
+    residual, residual_pass = (None, None) if residual_slots is None else _residual_metrics(
+        residual_slots, phases, encrypted=encrypted_residual,
+    )
+    return {
+        "clear_observer": clear,
+        "decoded_terminals": terminal,
+        "terminal_numeric_pass": terminal_pass,
+        "decoded_residuals": residual,
+        "residual_below_0_001": residual_pass,
+        "comparison_pass": terminal_pass and residual_pass is True,
+    }
 
 
 def _decoded(slots, shape):
@@ -92,9 +124,14 @@ def _decoded(slots, shape):
     return slots.reshape(shape)
 
 
-def _residual_metrics(slots, phases):
+def _residual_metrics(slots, phases, *, encrypted=False):
     rows = []
     for phase, actual in zip(phases, _decoded(slots, (len(phases), upstream.SLOTS)), strict=True):
+        if encrypted:
+            # CKKS padding can carry decode noise. The bound covers active
+            # slots; the clear oracle's packed-row contract requires zero padding.
+            actual = actual.copy()
+            actual.reshape(upstream.WIDTH, upstream.STRIDE)[:, phase.rows:] = 0
         for row in upstream._row_deficits((actual, actual), phase, phase.prefix, phase.rows):
             rows.append({name: row[name] for name in ("position", "l2_lower", "l2_upper")})
     return rows, all(Fraction(row["l2_upper"]) < observer.RADIUS for row in rows)

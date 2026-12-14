@@ -510,7 +510,8 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
     trailer = b"".join(pack("<diBBBB", 2.0**42 + 1, 20, 1, phase, terminal, level)
                        for phase in range(3) for terminal, level in enumerate((44, 52)))
     metadata = trailer if diagnostics else b""
-    expected_size = 196_608 + len(metadata)
+    residuals = b"".join(pack("<d", value) * 4096 for value in (2.5, 3.5, 4.5)) if delayed_attention else b""
+    expected_size = 196_608 + len(residuals) + len(metadata)
 
     def pin(data):
         return len(data), sha256(data).hexdigest(), blake2b(data, digest_size=32).hexdigest()
@@ -520,8 +521,11 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
     monkeypatch.setattr(upstream, "_FRESH_TAIL_PLAN_PIN" if fresh_tail else "_PROVIDER_PIN", pin(plan))
     monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
     assert roles._Q54_RESULT_BYTES == 196_608
-    wire = pack("<d", float("nan") if fault == "nonfinite" else 1.5) * 24_576
-    wire += (b"" if diagnostics else trailer) if fault == "wrong_mode" else metadata
+    terminals = pack("<d", float("nan") if fault == "nonfinite" else 1.5) * 24_576
+    wire = terminals + residuals + metadata
+    if fault == "wrong_mode":
+        # Mode 8 can receive a complete legacy diagnostic frame from a wrong client.
+        wire = terminals + (trailer if delayed_attention or not diagnostics else b"")
     if fault == "overflow":
         wire += b"x"
     elif fault == "short":
@@ -705,38 +709,52 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
     monkeypatch.setattr(benchmark_resources, "ExecutionResourceScope", new_scope)
     monkeypatch.setattr(ckks, "ckks_resource_policy", lambda quote: object())
 
-    def publish(slots):
+    def publish(result):
         assert events[-1] == "handoff" and fault == "none"
         events.append("publish")
-        return slots
+        return result
 
     quote = {"common_bytes": {"pipe_buffers": 2_170_880 - int(fault == "unpriced_transport"),
-                              "client_slot_workspace": 622_593 + 3 * len(metadata) - int(fault == "unpriced_slots")},
+                               "client_slot_workspace": 3 * expected_size + 1 + (32 << 10)
+                               - int(fault == "unpriced_slots")},
              "minimum_scratch_disk_bytes": 4096, "memory": {}}
 
     def run_roles():
         def measure(resources):
             assert resources is scope and events == ["start"]
             with roles._generated_q54_scratch("pinned-scratch", resources) as scratch:
-                slots = roles._run_generated_q54_roles(
+                result = roles._run_generated_q54_roles(
                     "fake probe", fixture, "pinned-plan", scratch, quote=quote, resources=resources,
                     deadline=resources.child_work_deadline(90), assessment_bytes=0, fresh_tail=fresh_tail,
                     rotation_parity=rotation_parity,
                     diagnostics=diagnostics, fourfold=fourfold, early_value=early_value,
                     delayed_attention=delayed_attention,
                 )
-            return {"slots": slots}
+                if delayed_attention:
+                    assert type(result) is roles._Q54DelayedResult
+                    frame = result._take_frame()
+                    assert len(frame) == 295_008
+                    assert frame[:196_608] == terminals
+                    assert frame[196_608:294_912] == residuals
+                    assert frame[294_912:] == trailer
+                    with pytest.raises(ValueError, match="delayed result already consumed"):
+                        result._take_frame()
+                    result = True
+            return {"result": result}
 
         staged = ckks.supervise_ckks_control(measure, quote["memory"], deadline=90,
-                                             stage_report=lambda report: report["slots"])
+                                             stage_report=lambda report: report["result"])
         return publish(staged)
 
     if refusal is None:
         result = run_roles()
-        slots, received_metadata = result if diagnostics else (result, b"")
-        assert bytes(received_metadata) == metadata
-        assert slots.dtype.str == "<f8" and slots.shape == (24_576,) and not slots.flags.writeable
-        assert (slots == 1.5).all()
+        if delayed_attention:
+            assert result is True
+        else:
+            slots, received_metadata = result if diagnostics else (result, b"")
+            assert bytes(received_metadata) == metadata
+            assert slots.dtype.str == "<f8" and slots.shape == (24_576,) and not slots.flags.writeable
+            assert (slots == 1.5).all()
         assert sent == fixture and received == expected_size and writes > 2 and reads > 2
         assert events[-6:] == ["begin_terminal", "retire", "eligible", "finish", "handoff", "publish"]
     else:
