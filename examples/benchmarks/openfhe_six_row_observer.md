@@ -9,10 +9,10 @@ error, authenticated execution, or protected residual proof is inferred.
 ## Generated qualification command
 
 Run only on the approved Darwin host with a fresh, detached source root at
-commit `8f4416331df7cdd4111468b5df0209a018df8197`, tree
-`5cf129708a10b0350b2f159a14992773da640ce7`. Use its ordinary Git files in place.
+commit `70261dc4e9e35361eb2098985282a9a21694120f`, tree
+`1a56777327a8a5c624372e9e00a85b1d5a64e780`. Use its ordinary Git files in place.
 The v2 early-reduction upstream serializer has SHA-256
-`7fa0f3f49a9879f4d876d81ce3e406e84c75c5bf8225e506efa81bdf74c34b52`.
+`843e97c5ffebbff2b0a6012a00a520ce187432c454a1b20e61615849954a14d4`.
 Its RMS and attention peak live-tower counts are 634 and 402 in each phase.
 The sole extra entry, including ignored entries, must be the
 `python/pllm/_native.abi3.so` symlink to the exact installed extension beneath
@@ -27,7 +27,7 @@ observer pinned above, the generated command (once authorized) is:
 
 ```sh
 PYTHON_BIN=/Users/blairhudson/workspace/pllm/.venv/bin/python
-LAUNCHER_SHA256=93895bb99136f0b0b791087fd8f2795c75220d4af4e86f1fe47043cfdfec628d
+LAUNCHER_SHA256=2ce58d9f162db9688b8dcbce234e5fb444175a66c3a1a8ded6ac95d55bf7e161
 if printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >/dev/null 2>&1; then
   /usr/bin/env -i PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
@@ -67,12 +67,17 @@ invocation spends the grant. The launcher keeps no durable grant store.
 The reused checkpoint reader enforces its pinned revision, config and shard
 hashes, owned bounded slices and descriptor closure. The measuring worker
 rechecks launch availability before issuance, binds the single descriptor
-tuple to independent copies and freezes the exact candidate wire. The quote
-uses the greater of the previous RSS basis and the approved generated peak,
-adds 32 MiB staging and 25% margin, and separately charges the full shard
-cache. Floors are at least 24 GiB launch and 16 GiB ongoing, with 8 GiB
-sampled aggregate RSS, normal pressure, zero swap growth, and 100 ms Darwin
-observation. The worker uses a 285-second cooperative deadline. The launcher
+tuple to independent copies and freezes the exact candidate wire. For this
+six-row CPU geometry only, use the larger of the shared 632,799,232-byte
+plan RSS basis and the approved generated peak. Add 32 MiB for bounded
+reads, metadata and BF16 conversion, then 25% margin. At the base estimate
+launch requires 832,942,080 bytes for the worker, 988,114,208 bytes for
+the full shard and config cache, and 1 GiB host reserve (2,894,798,112
+bytes total). The reserve stays available for the small launcher and host
+activity throughout: one worker owns the plan, with no concurrent provider,
+key generation or scratch spool. Recheck availability before issuing inputs.
+Keep the 8 GiB sampled aggregate RSS cap, normal pressure, zero swap growth
+and 100 ms Darwin observations. The worker uses a 285-second cooperative deadline. The launcher
 stops collecting at 290 seconds, leaving time to retire the worker before
 the external timeout.
 
@@ -151,15 +156,14 @@ not establish its origin or authorize publication.
   one pinned config/shard, full SHA-256 verification, bounded BF16 slices,
   identity checks through descriptor closure. Do not substitute generated
   bytes or clear midpoints for native residuals.
-- The current native client decodes exactly six terminal records, two per
-  phase, and emits no residuals. If the strict residual comparison is the
-  release criterion, it needs reviewed private Q20 decoding and exact
-  reply framing with phase, tower, scale and semantic-unit checks. Price
+- Generated Mode 8 now decodes six terminal records and three private
+  Q20 residuals. A trained route must preserve the nine-frame reply's
+  phase, tower, scale and semantic-unit checks. Price
   any added ciphertext owner, scratch/spool, transport and assessment
   workspace; never publish raw slots. Reuse plan pin checks, bounded pipe
   EOF, zero exit from both roles, group/FD/scratch retirement and final
   resource publication and finish barriers before releasing a report.
-- Reprice the trained run, including one evaluator thread, actual route
+- Reprice the encrypted trained run, including one evaluator thread, actual route
   overlap, comparison buffers, 32 MiB staging, 25% margin, the 988,114,208 B
   checkpoint/cache charge and key-spool cache. The existing 3 GiB scratch
   floor is a minimum; the generated live quote uses a 1 GiB ongoing floor

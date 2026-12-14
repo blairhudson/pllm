@@ -182,17 +182,20 @@ def test_source_mutation_after_issuance_fails_before_candidate(monkeypatch):
     serialize.assert_not_called()
 
 
-def test_trained_quote_keeps_margin_cache_and_standing_floors():
+def test_six_row_cpu_quote_keeps_shared_reserve_cache_and_measured_peak_margin():
+    base = continuation.trained_continuation_quote(live=False)
+    assert observer._quote(continuation, 0) == observer._quote(continuation, 123) == base
     peak = 6 * observer.GIB
     quote = observer._quote(continuation, peak)
     assert quote["rss_basis_bytes"] == peak
     assert quote["estimated_peak_bytes"] == (peak + (32 << 20)) * 5 // 4
     assert quote["checkpoint_cache_bytes"] == continuation.CHECKPOINT_BYTES + continuation.CHECKPOINT_CONFIG_LIMIT
-    assert quote["host_reserve_bytes"] == 16 * observer.GIB
+    assert quote["host_reserve_bytes"] == observer.GIB
     assert quote["launch_available_bytes"] == (quote["host_reserve_bytes"] + quote["estimated_peak_bytes"]
                                               + quote["checkpoint_cache_bytes"])
-    assert observer._quote(continuation, 0)["launch_available_bytes"] == 24 * observer.GIB
     policy = continuation.ckks_resource_policy(quote)
+    assert policy.launch_available_bytes == quote["launch_available_bytes"]
+    assert policy.ongoing_available_bytes == observer.GIB
     assert (policy.aggregate_rss_bytes, policy.allowed_swap_growth_bytes, policy.interval_seconds) == (
         8 * observer.GIB, 0, 0.1,
     )
@@ -226,7 +229,7 @@ def test_generated_v2_cpu_replay_under_mocked_host_and_peak(monkeypatch):
     if candidate._MANIFEST != b"pllm/ckks-fixed-upstream-clear/v2\0":
         pytest.skip("run against the pinned detached v2 source root")
     _mock_generated_binding(monkeypatch)
-    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(26))
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(3))
     discriminate = candidate.discriminate
     reports = []
 
@@ -313,7 +316,7 @@ def test_generated_worker_faults_never_return_staged_frame(monkeypatch, fault):
 
     def snapshot():
         late = active.final_request >= 2
-        return _refresh_observation(23 if fault == "launch" else 15 if late and fault == "memory" else 26,
+        return _refresh_observation(2 if fault == "launch" else 0 if late and fault == "memory" else 3,
                                     pressure="warning" if late and fault == "pressure" else "normal",
                                     swapout_pages=101 if late and fault == "swap" else 100)
 

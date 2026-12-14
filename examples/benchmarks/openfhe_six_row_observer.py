@@ -21,27 +21,27 @@ import sys
 import time
 
 
-COMMIT = "8f4416331df7cdd4111468b5df0209a018df8197"
-TREE = "5cf129708a10b0350b2f159a14992773da640ce7"
+COMMIT = "70261dc4e9e35361eb2098985282a9a21694120f"
+TREE = "1a56777327a8a5c624372e9e00a85b1d5a64e780"
 PYTHON = "7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d"
 VENV_CFG = "7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545"
 OBSERVER = "3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f"
 NATIVE_PATH = "python/pllm/_native.abi3.so"
 MODULES = {
     "examples.benchmarks.openfhe_ckks_continuation":
-        "827c7c0e042a5235a2c66f8e5842116057209acb288ba8cd10cc5e4fb70eaedf",
+        "37a3a87ac1ef92e47aee24c264c87af4eccf844fec153dfe4f5c63c5865604c6",
     "examples.benchmarks.openfhe_fixed_tail_source":
         "86d283444a388460af8d2ae821fe7ed15b2c605aafc9ede9ad5f23d8d402b5ee",
     "examples.benchmarks.openfhe_fixed_upstream":
-        "7fa0f3f49a9879f4d876d81ce3e406e84c75c5bf8225e506efa81bdf74c34b52",
+        "843e97c5ffebbff2b0a6012a00a520ce187432c454a1b20e61615849954a14d4",
     "examples.benchmarks.openfhe_packed_schedule":
-        "2b1c2654017de842dd0269c9bd20afb7cd3270d302c00debb22fcb2ae62859f4",
+        "fc7109565800be0ebca0646a2b89a79a1456e087e471a9b073881a348c6bb8e6",
     "examples.benchmarks.openfhe_refresh_roles":
-        "843729fb87be1bf192635339bf1b8cdffe92d424d1186a50f37c602dd7d0a60d",
+        "f9d65743eb910b9d492031fedf311bdd48e1b271a0d4172f19d0e846e651f302",
     "examples.benchmarks.qwen_ckks_rms_norm":
         "14a7ecc03819909eaf6cae78d710a70d22ec70f153a56919538ef07819195cf1",
     "pllm.runtime.benchmark_resources":
-        "a3c600b1ca2e3c2cf9b538b2279b08ef051bf60393532c592bc71debfb4393d1",
+        "836840c05e9a80297aa584f00357f7a856730ac4229284780f6431959b5d4b9d",
     "pllm.runtime.ckks_softmax":
         "7beeb4e19f070c65dbf93f286983a4e9c54cdd7d6057d3ca12b9a97bb2eae246",
     "pllm.runtime.host_swap":
@@ -436,21 +436,21 @@ def _validate_generated_peak(peak):
 
 
 def _quote(continuation, peak):
-    base = continuation.trained_continuation_quote(live=False)
+    # This observer runs the six-row plan in one process. Keep the shared
+    # CPU quote's full shard cache and host reserve; only raise its RSS basis.
+    quote = continuation.trained_continuation_quote(live=False)
     estimate = _trained_peak_estimate(peak)
-    _require(base["rss_basis_bytes"] == TRAINED_RSS_BASIS
-             and base["payload_allowance_bytes"] == TRAINED_STAGING
+    _require(quote["rss_basis_bytes"] == TRAINED_RSS_BASIS
+             and quote["payload_allowance_bytes"] == TRAINED_STAGING
+             and quote["host_reserve_bytes"] >= GIB
+             and quote["checkpoint_cache_bytes"] == continuation.CHECKPOINT_BYTES + continuation.CHECKPOINT_CONFIG_LIMIT
              and continuation.REFRESH_RSS_CAP == 8 * GIB)
-    quote = continuation.refresh_memory_quote(max(base["rss_basis_bytes"], peak), TRAINED_STAGING)
-    _require(quote["estimated_peak_bytes"] == estimate)
-    quote["checkpoint_cache_bytes"] = base["checkpoint_cache_bytes"]
-    quote["key_spool_cache_bytes"] = base["key_spool_cache_bytes"]
-    quote["minimum_scratch_disk_bytes"] = base["minimum_scratch_disk_bytes"]
-    quote["host_reserve_bytes"] = max(base["host_reserve_bytes"], 16 * GIB)
-    quote["launch_available_bytes"] = max(
-        base["launch_available_bytes"], 24 * GIB,
-        quote["host_reserve_bytes"] + quote["estimated_peak_bytes"] + quote["checkpoint_cache_bytes"],
-    )
+    measured = continuation.refresh_memory_quote(max(TRAINED_RSS_BASIS, peak), TRAINED_STAGING)
+    _require(measured["estimated_peak_bytes"] == estimate)
+    quote["rss_basis_bytes"] = measured["rss_basis_bytes"]
+    quote["estimated_peak_bytes"] = estimate
+    quote["launch_available_bytes"] = max(quote["launch_available_bytes"],
+                                          quote["host_reserve_bytes"] + estimate + quote["checkpoint_cache_bytes"])
     return quote
 
 
