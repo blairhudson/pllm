@@ -344,9 +344,97 @@ def test_modeled_attention_finishes_both_heads_before_bound_skip_and_checked_res
     assert [prefix.index(step) for step in steps] == sorted(prefix.index(step) for step in steps)
     assert prefix.count("Q54RequestOperand::Skip") == 1
     phase = EVALUATOR.split("void evaluate_phase(", 1)[1].split("\n    }", 1)[0]
-    assert (phase.index("evaluate_prefix(session, request, phase, input)")
-            < phase.index('require(!delayed_input_rms_, "Q54 modeled attention is not qualified for tail or reply")')
-            < phase.index("evaluate_tail("))
+    assert phase.index("evaluate_prefix(session, request, phase, input)") < phase.index(
+        "evaluate_tail(session.keys, spool, phase, input, std::move(residual))"
+    )
+
+
+def test_private_delayed_attention_binds_full_fourfold_admission_and_reply():
+    admission = PROVIDER.split("std::string q54_private_delayed_admission_binding(", 1)[1].split("\n}", 1)[0]
+    assert "fourfold && diagnostics && !(fresh_tail || balanced_mlp || rotation_parity || early_value)" in admission
+    assert "q54_admission_binding(false, true, false, false, true)" in admission
+    assert r"bytes.front() = '\x08';" in admission
+    assert 'bytes.insert(1, "pllm/openfhe/q54-private-delayed-attention-admission/v1:")' in admission
+    assert '127, 126, 1, "pllm-openfhe-generated-q54-private-delayed-attention-epoch-v1:"' in PROVIDER
+    assert "delayed_attention ? q54_private_delayed_epoch" in PROVIDER
+    transcript = PROVIDER.split("ReplyTranscript q54_reply_transcript(", 1)[1].split("\n}", 1)[0]
+    delayed = transcript.split("if (delayed_attention)", 1)[1].split("const auto domain", 1)[0]
+    assert "ReplyTranscript::with_residual(" in delayed
+    assert "pllm/openfhe/q54-private-delayed-attention-reply/v1:" in delayed
+    assert "digest_hex(q54_generated_plan_digest) + digest_hex(session)" in delayed
+    assert "plan_(read_generated_q54_plan(plan, context, fresh_tail, balanced_mlp, fourfold, early_value))" in EVALUATOR
+    assert re.findall(r"plan_\s*=", EVALUATOR) == ["plan_ ="]
+
+
+def test_private_delayed_attention_borrows_residual_before_consuming_tail_and_retiring_pair():
+    tail = PROVIDER.split("class GeneratedQ54TailInput {", 1)[1].split("\n};", 1)[0]
+    for step in (
+        "sealed_->seal_residual(original_);",
+        "auto token = std::move(*this);",
+        "check_q54_tail_operand(context, original, expected.epoch, post_mlp_input_towers);",
+        "borrow_residual(std::as_const(*original));",
+        "normalized = normalize(std::move(original));",
+        "require(before_rms.expired()",
+        "slot->take_residual(expected)",
+        "slot.reset();",
+    ):
+        _, tail = tail.split(step, 1)
+    evaluate_tail = EVALUATOR.split("void evaluate_tail(", 1)[1].split("\n    }", 1)[0]
+    for step in (
+        "GeneratedQ54TailInput tail(context, tail_binding, std::move(residual));",
+        "std::move(tail).evaluate",
+        "[&](const CiphertextImpl<DCRTPoly>& original)",
+        "spool.append_residual(phase, input",
+        "write_refresh_ciphertext_payload(frame, context, original, post_mlp_input_towers)",
+        "tail_retirement_.require_retired();",
+        "retire_q54_reply_pair(spool, context, epoch, phase, input, std::move(replies));",
+        "tail_retirement_.require_retired();",
+    ):
+        _, evaluate_tail = evaluate_tail.split(step, 1)
+    evaluate = EVALUATOR.split("void evaluate(ContinuationKeys&", 1)[1].split("void evaluate_phase(", 1)[0]
+    for step in (
+        "keys.tag() == confirmed.tag",
+        "q54_reply_transcript(context_, confirmed.session, confirmed.tag,",
+        "early_value_, delayed_input_rms_",
+        "rms_audit->finish();",
+        "spool.finish(request, wire",
+        "kv_.empty() && !raw_kv_",
+        "tail_retirement_.require_retired();",
+        "keys.finish();",
+        "plan_ = {};",
+        "close_request();",
+    ):
+        _, evaluate = evaluate.split(step, 1)
+
+
+def test_private_delayed_attention_stages_terminal_then_residual_slots_and_terminal_diagnostics():
+    provider = PROVIDER.split("struct Q54ReplyFrame {", 1)[1]
+    layout, provider = provider.split("StagedQ54Result stage_generated_q54_reply(", 1)
+    assert "kind == 0 ? ReplyTranscript::count + phase : 2 * phase + kind - 1" in layout
+    assert "{q54_delayed_reply_towers[kind], output, kind != 1}" in layout
+    stage, provider = provider.split("StagedQ54Result generated_q54_client(", 1)
+    assert "slots.size() == refresh_slots" in stage and "std::isfinite(slot)" in stage
+    assert "std::copy(slots.begin(), slots.end(), staged.begin() + output * refresh_slots)" in stage
+    client = provider.split("void generated_q54_evaluator(", 1)[0]
+    for step in (
+        "q54_private_delayed_admission_binding",
+        "epoch.read_admission", "epoch.bind_client", "write_generated_q54_request",
+        "send_fd.close_checked", "stage_generated_q54_reply",
+        "receive_fd.close_checked", "check_continuation_state(context, ciphertext, towers, true)",
+        "ciphertext->GetLevel() == q54_delayed_reply_levels[index % 3]", "context->Decrypt",
+        "layout.output < decoded_diagnostics.size()", "decoded_diagnostics[layout.output]",
+        "fourfold && layout.divide_by_four", "std::ldexp(slot, -2)", "*diagnostics = decoded_diagnostics",
+    ):
+        _, client = client.split(step, 1)
+    ingress = (NATIVE / "eval_key_ingress.cpp").read_text()
+    receive = ingress.split("void receive_private_reply(", 1)[1].split("\n}", 1)[0]
+    assert receive.index("transcript.read_commit(wire)") < receive.index("accept();") < receive.index("decode(frame, index)")
+    commit = ingress.split("void ReplyTranscript::read_commit(", 1)[1].split("\n}", 1)[0]
+    assert "require_end_of_key_stream(wire);" in commit
+    writer = PROVIDER.split("void write_generated_q54_delayed_result(", 1)[1].split("\n}", 1)[0]
+    assert "== 295008" in writer
+    assert "entry.level == q54_delayed_reply_levels[1 + index % 2]" in writer
+    assert writer.index("write_generated_q54_slots(wire, staged, true)") < writer.index("write_q54_decode_diagnostics")
 
 
 def test_q54_rounding_checks_projection_and_repack_drops():

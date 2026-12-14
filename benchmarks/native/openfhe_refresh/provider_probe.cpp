@@ -1130,6 +1130,12 @@ void check_continuation_state(const CryptoContext<DCRTPoly>& context, ConstCiphe
     check_packed_ciphertext_state(context, ciphertext, towers, 1, nominal_scale(context, basis_size - towers), exact);
 }
 
+void write_refresh_ciphertext_payload(std::ostream& wire, const CryptoContext<DCRTPoly>& context,
+                                      const CiphertextImpl<DCRTPoly>& ciphertext, uint32_t towers) {
+    write_f64(wire, ciphertext.GetScalingFactor());
+    pllm::openfhe::write_polynomials(wire, ciphertext.GetElements(), ciphertext_basis(context, towers), 2);
+}
+
 void write_refresh_ciphertext(std::ostream& wire, const CryptoContext<DCRTPoly>& context,
                               ConstCiphertext<DCRTPoly> ciphertext, uint32_t towers, uint32_t slots,
                               bool continuation = false) {
@@ -1141,8 +1147,7 @@ void write_refresh_ciphertext(std::ostream& wire, const CryptoContext<DCRTPoly>&
                 ciphertext->GetNoiseScaleDeg() == 1 && scale >= 0x1p54 && scale <= 0x1p60,
                 "unexpected refresh ciphertext state");
     }
-    write_f64(wire, scale);
-    pllm::openfhe::write_polynomials(wire, ciphertext->GetElements(), ciphertext_basis(context, towers), 2);
+    write_refresh_ciphertext_payload(wire, context, *ciphertext, towers);
 }
 
 Ciphertext<DCRTPoly> read_refresh_ciphertext(std::istream& wire, const CryptoContext<DCRTPoly>& context,
@@ -3345,6 +3350,15 @@ constexpr GeneratedEpoch q54_fourfold_epoch{121, 120, 1, "pllm-openfhe-generated
                                            "generated Q54 fourfold"};
 constexpr GeneratedEpoch q54_early_value_epoch{121, 120, 1, "pllm-openfhe-generated-q54-early-value-epoch-v1:",
                                                "generated Q54 early value"};
+constexpr GeneratedEpoch q54_private_delayed_epoch{
+    127, 126, 1, "pllm-openfhe-generated-q54-private-delayed-attention-epoch-v1:", "generated Q54 private delayed attention"};
+
+const GeneratedEpoch& generated_q54_epoch(bool fresh_tail, bool rotation_parity, bool fourfold, bool early_value,
+                                          bool delayed_attention) {
+    return delayed_attention ? q54_private_delayed_epoch : early_value ? q54_early_value_epoch
+        : fourfold ? q54_fourfold_epoch : rotation_parity ? q54_parity_epoch : fresh_tail ? q54_fresh_epoch : q54_epoch;
+}
+
 constexpr std::size_t q54_fresh_plan_bytes = 3640120;
 constexpr std::size_t q54_fresh_fixture_bytes = 3 * refresh_slots * sizeof(double);
 constexpr pllm::openfhe::RecordDigest q54_fresh_plan_digest{
@@ -3743,6 +3757,18 @@ void append_u16_le(std::string& bytes, uint16_t word) {
     for (const auto towers : {q54_block.residual_towers(), post_mlp_norm_towers, entry_towers}) {
         append(towers);
     }
+    return bytes;
+}
+
+std::string q54_private_delayed_admission_binding(bool fresh_tail, bool diagnostics, bool balanced_mlp,
+                                                 bool rotation_parity, bool fourfold, bool early_value) {
+    require(fourfold && diagnostics && !(fresh_tail || balanced_mlp || rotation_parity || early_value),
+            "generated Q54 private delayed attention requires full fourfold with diagnostics alone");
+    auto bytes = q54_admission_binding(false, true, false, false, true);
+    bytes.front() = '\x08';
+    // The parser-only 08 uses the legacy epoch markers and appends a local
+    // trace after the common binding. Private roles bind a different offer.
+    bytes.insert(1, "pllm/openfhe/q54-private-delayed-attention-admission/v1:");
     return bytes;
 }
 
@@ -4464,9 +4490,10 @@ public:
         return std::move(original_);
     }
 
-    template <typename Normalize, typename Delta, typename AddSkip>
+    template <typename Normalize, typename Delta, typename AddSkip, typename BorrowResidual = std::nullptr_t>
     GeneratedQ54ReplyPair evaluate(const CryptoContext<DCRTPoly>& context, const Q54Binding& expected,
-                                  const Normalize& normalize, const Delta& delta, const AddSkip& add_skip) && {
+                                  const Normalize& normalize, const Delta& delta, const AddSkip& add_skip,
+                                  const BorrowResidual& borrow_residual = nullptr) && {
         Ciphertext<DCRTPoly> normalized;
         std::shared_ptr<Q54Custody> slot;
         {
@@ -4478,6 +4505,10 @@ public:
                     "Q54 tail phase or epoch differs");
             check_q54_tail_operand(context, original, expected.epoch, post_mlp_input_towers);
             const std::weak_ptr<CiphertextImpl<DCRTPoly>> before_rms = original;
+            if constexpr (!std::is_same_v<BorrowResidual, std::nullptr_t>) {
+                borrow_residual(std::as_const(*original));
+                check_q54_tail_operand(context, original, expected.epoch, post_mlp_input_towers);
+            }
             normalized = normalize(std::move(original));
             require(before_rms.expired(), "Q54 tail RMS kept the original alive");
             slot = std::move(token.sealed_);
@@ -4526,10 +4557,28 @@ private:
     std::array<std::weak_ptr<CiphertextImpl<DCRTPoly>>, 2> replies_;
 };
 
+constexpr std::array<uint32_t, 3> q54_delayed_reply_towers{post_mlp_input_towers, post_mlp_norm_towers, entry_towers};
+constexpr std::array<uint8_t, 3> q54_delayed_reply_levels{34, 44, 52};
+static_assert(q54_source_towers - q54_delayed_reply_towers[0] == q54_delayed_reply_levels[0] &&
+              q54_source_towers - q54_delayed_reply_towers[1] == q54_delayed_reply_levels[1] &&
+              q54_source_towers - q54_delayed_reply_towers[2] == q54_delayed_reply_levels[2]);
+
 pllm::openfhe::ReplyTranscript q54_reply_transcript(
     const CryptoContext<DCRTPoly>& context, const pllm::openfhe::RecordDigest& session, const std::string& epoch,
-    bool fresh_tail = false, bool rotation_parity = false, bool fourfold = false, bool early_value = false) {
+    bool fresh_tail = false, bool rotation_parity = false, bool fourfold = false, bool early_value = false,
+    bool delayed_attention = false) {
     static_assert(two_decode_phases == pllm::openfhe::ReplyTranscript::phases);
+    if (delayed_attention) {
+        require(fourfold && !(fresh_tail || rotation_parity || early_value) &&
+                    context->GetCryptoParameters()->GetElementParams()->GetParams().size() == q54_source_towers,
+                "wrong Q54 private delayed reply profile");
+        return pllm::openfhe::ReplyTranscript::with_residual(
+            "pllm/openfhe/q54-private-delayed-attention-reply/v1:" +
+                digest_hex(q54_generated_plan_digest) + digest_hex(session),
+            epoch, {ciphertext_basis(context, q54_delayed_reply_towers[0]),
+                    ciphertext_basis(context, q54_delayed_reply_towers[1]),
+                    ciphertext_basis(context, q54_delayed_reply_towers[2])});
+    }
     const auto domain = early_value ? "pllm/openfhe/q54-early-value-private-reply/v1:"
         : fourfold ? "pllm/openfhe/q54-fourfold-private-reply/v1:"
         : rotation_parity ? "pllm/openfhe/q54-rotation-parity-private-reply/v1:"
@@ -4580,25 +4629,27 @@ private:
         pllm::openfhe::RecordDigest source;
     };
 
-    // The receiving role must stage decoded outputs until all six succeed.
+    // The receiving role stages every decoded output before publication.
     void evaluate(ContinuationKeys& keys, std::istream& request, std::ostream& wire,
                   const GeneratedEpoch::Binding& confirmed, const std::function<void()>& close_request) {
         require(!spent_, "Q54 evaluator already spent");
         spent_ = true;
         require(keys.tag() == confirmed.tag, "Q54 evaluator session key epoch differs");
-        std::optional<Q54RmsAudit> rms_audit;
-        if (delayed_input_rms_) {
-            rms_audit.emplace(context_, confirmed.tag);
-        }
-        const Session session{keys, confirmed, rms_audit ? &*rms_audit : nullptr};
         try {
-            pllm::openfhe::ReplySpool spool(q54_reply_transcript(context_, session.confirmed.session,
-                session.confirmed.tag, fresh_tail_, rotation_parity_, fourfold_, early_value_));
-            for (uint32_t phase = 0; phase < two_decode_phases; ++phase) {
-                evaluate_phase(session, request, spool, phase);
-            }
-            if (rms_audit) {
-                rms_audit->finish();
+            pllm::openfhe::ReplySpool spool(q54_reply_transcript(context_, confirmed.session, confirmed.tag,
+                fresh_tail_, rotation_parity_, fourfold_, early_value_, delayed_input_rms_));
+            {
+                std::optional<Q54RmsAudit> rms_audit;
+                if (delayed_input_rms_) {
+                    rms_audit.emplace(context_, confirmed.tag);
+                }
+                const Session session{keys, confirmed, rms_audit ? &*rms_audit : nullptr};
+                for (uint32_t phase = 0; phase < two_decode_phases; ++phase) {
+                    evaluate_phase(session, request, spool, phase);
+                }
+                if (rms_audit) {
+                    rms_audit->finish();
+                }
             }
             spool.finish(request, wire, [&] {
                 require(kv_.empty() && !raw_kv_, "Q54 final KV custody is live");
@@ -4622,8 +4673,6 @@ private:
             ? read_q54_request_operand(request, context_, session.confirmed.tag, phase, Q54RequestOperand::FreshResidual,
                                         &input)
             : evaluate_prefix(session, request, phase, input);
-        // The modeled prefix has no qualified tail or reply path.
-        require(!delayed_input_rms_, "Q54 modeled attention is not qualified for tail or reply");
         evaluate_tail(session.keys, spool, phase, input, std::move(residual));
     }
 
@@ -4921,6 +4970,14 @@ private:
             },
             [&](Ciphertext<DCRTPoly> delta, Ciphertext<DCRTPoly> skip) {
                 return canonical_continuation(context, context->EvalAdd(delta, skip), entry_towers);
+            },
+            [&](const CiphertextImpl<DCRTPoly>& original) {
+                if (delayed_input_rms_) {
+                    spool.append_residual(phase, input, [&](std::ostream& frame, uint32_t index) {
+                        require(index == q54_delayed_reply_towers.size() * phase, "wrong Q54 delayed residual index");
+                        write_refresh_ciphertext_payload(frame, context, original, post_mlp_input_towers);
+                    });
+                }
             });
         tail_retirement_.require_retired();
         tail_retirement_.track_replies(replies);
@@ -4928,6 +4985,7 @@ private:
         tail_retirement_.require_retired();
     }
 
+    // Loaded from the full wire pin once; the only write thereafter retires it.
     GeneratedQ54Plan plan_;
     CryptoContext<DCRTPoly> context_;
     const bool fresh_tail_;
@@ -5019,19 +5077,42 @@ struct Q54DecodeDiagnostic {
 };
 using Q54DecodeDiagnostics = std::array<Q54DecodeDiagnostic, pllm::openfhe::ReplyTranscript::count>;
 
+struct Q54ReplyFrame {
+    uint32_t towers;
+    uint32_t output;
+    bool divide_by_four;
+};
+
+Q54ReplyFrame q54_reply_frame(uint32_t index, bool delayed_attention) {
+    using pllm::openfhe::ReplyTranscript;
+    if (!delayed_attention) {
+        require(index < ReplyTranscript::count, "wrong generated Q54 reply index");
+        const bool mlp = index % 2 == 1;
+        return {mlp ? entry_towers : post_mlp_norm_towers, index, mlp};
+    }
+    require(index < ReplyTranscript::residual_count, "wrong generated Q54 delayed reply index");
+    const auto phase = index / 3;
+    const auto kind = index % 3;
+    const auto output = kind == 0 ? ReplyTranscript::count + phase : 2 * phase + kind - 1;
+    return {q54_delayed_reply_towers[kind], output, kind != 1};
+}
+
 template <typename Decode>
 StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::ReplyTranscript transcript,
                                         const pllm::openfhe::ReplyTranscript::Inputs& inputs,
-                                        const std::function<void()>& close_reply, const Decode& decode) {
-    constexpr auto count = pllm::openfhe::ReplyTranscript::count;
-    StagedQ54Result staged(count * refresh_slots);
+                                        const std::function<void()>& close_reply, const Decode& decode,
+                                        bool delayed_attention = false) {
+    require(transcript.records_per_phase() == (delayed_attention ? 3 : 2),
+            "wrong generated Q54 staged reply transcript width");
+    StagedQ54Result staged(transcript.frame_count() * refresh_slots);
     pllm::openfhe::receive_private_reply(reply, std::move(transcript), inputs, close_reply,
         [&](std::istream& frame, uint32_t index) {
             const auto slots = decode(frame, index);
             require(slots.size() == refresh_slots, "wrong generated Q54 reply slot count");
             require(std::all_of(slots.begin(), slots.end(), [](double slot) { return std::isfinite(slot); }),
                     "nonfinite generated Q54 reply slot");
-            std::copy(slots.begin(), slots.end(), staged.begin() + index * refresh_slots);
+            const auto output = q54_reply_frame(index, delayed_attention).output;
+            std::copy(slots.begin(), slots.end(), staged.begin() + output * refresh_slots);
         });
     return staged;
 }
@@ -5040,16 +5121,20 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
 [[maybe_unused]] StagedQ54Result generated_q54_client(
     std::istream& client_fixture, OwnedProbeFd& send_fd, OwnedProbeFd& receive_fd, bool fresh_tail = false,
     Q54DecodeDiagnostics* diagnostics = nullptr, bool balanced_mlp = false, bool rotation_parity = false,
-    bool fourfold = false, bool early_value = false) {
-    const auto admission_binding = q54_admission_binding(
-        fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity, fourfold, early_value);
+    bool fourfold = false, bool early_value = false, bool delayed_attention = false) {
+    const auto admission_binding = delayed_attention
+        ? q54_private_delayed_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity,
+                                               fourfold, early_value)
+        : q54_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity, fourfold, early_value);
     auto fixture = read_generated_q54_client_fixture(client_fixture, fresh_tail);
     require(client_fixture.eof() && !client_fixture.bad(), "generated Q54 client fixture did not reach EOF");
     const auto context = prepare_identity_context("generated Q54 client", false);
+    if (delayed_attention) {
+        check_q54_modeled_attention_profile(context);
+    }
     pllm::openfhe::PipeInputBuffer reply_buffer(receive_fd.get());
     std::istream reply(&reply_buffer);
-    const auto& epoch = early_value ? q54_early_value_epoch : fourfold ? q54_fourfold_epoch
-        : rotation_parity ? q54_parity_epoch : fresh_tail ? q54_fresh_epoch : q54_epoch;
+    const auto& epoch = generated_q54_epoch(fresh_tail, rotation_parity, fourfold, early_value, delayed_attention);
     const auto admission = epoch.read_admission(reply, admission_binding);
     auto keys = context->KeyGen();
     require(keys.good(), "generated Q54 key generation failed");
@@ -5065,36 +5150,46 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
         request.finish();
         send_fd.close_checked("could not close generated Q54 request writer");
     }
+    Q54DecodeDiagnostics decoded_diagnostics{};
     auto staged = stage_generated_q54_reply(reply,
-        q54_reply_transcript(context, session, tag, fresh_tail, rotation_parity, fourfold, early_value), inputs,
+        q54_reply_transcript(context, session, tag, fresh_tail, rotation_parity, fourfold, early_value,
+                             delayed_attention), inputs,
         [&] { receive_fd.close_checked("could not close generated Q54 reply descriptor"); },
         [&](std::istream& frame, uint32_t index) {
-            const auto towers = index % 2 == 0 ? post_mlp_norm_towers : entry_towers;
+            const auto layout = q54_reply_frame(index, delayed_attention);
+            const auto towers = layout.towers;
             const auto ciphertext = read_refresh_ciphertext(frame, context, tag, towers, refresh_slots, true);
             double actual_scale = 0;
-            if (diagnostics) {
+            if (diagnostics || delayed_attention) {
                 check_continuation_state(context, ciphertext, towers, true);
                 actual_scale = ciphertext->GetScalingFactor();
             }
+            if (delayed_attention) {
+                require(ciphertext->GetLevel() == q54_delayed_reply_levels[index % 3],
+                        "wrong generated Q54 delayed reply level");
+            }
             Plaintext plaintext;
             require(context->Decrypt(keys.secretKey, ciphertext, &plaintext).isValid, "generated Q54 decryption failed");
-            if (diagnostics) {
+            if (diagnostics && layout.output < decoded_diagnostics.size()) {
                 const auto log_error = plaintext->GetLogError();
                 // Keep both slot-scale proxies finite and positive after normalization by 2^42.
                 require(log_error >= -1032 && log_error <= 1065 && std::trunc(log_error) == log_error,
                         "invalid generated Q54 decode log error");
-                (*diagnostics)[index] = {actual_scale, static_cast<int32_t>(log_error),
-                                         static_cast<uint8_t>(ciphertext->GetLevel())};
+                decoded_diagnostics[layout.output] = {actual_scale, static_cast<int32_t>(log_error),
+                                                      static_cast<uint8_t>(ciphertext->GetLevel())};
             }
             auto slots = plaintext->GetRealPackedValue();
-            if (fourfold && index % 2 == 1) {
+            if (fourfold && layout.divide_by_four) {
                 for (auto& slot : slots) {
                     slot = std::ldexp(slot, -2);
                 }
             }
             return slots;
-        });
+        }, delayed_attention);
     require_no_evaluation_keys();
+    if (diagnostics) {
+        *diagnostics = decoded_diagnostics;
+    }
     return staged;
 }
 
@@ -5102,9 +5197,14 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     OwnedProbeFd& plan_fd, OwnedProbeFd& scratch, OwnedProbeFd& receive_fd, OwnedProbeFd& send_fd, bool fresh_tail,
     bool diagnostics = false, bool balanced_mlp = false, bool rotation_parity = false, bool fourfold = false,
     bool early_value = false, bool delayed_input_rms = false) {
-    const auto admission_binding = q54_admission_binding(
-        fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value);
+    const auto admission_binding = delayed_input_rms
+        ? q54_private_delayed_admission_binding(fresh_tail, diagnostics, balanced_mlp, rotation_parity,
+                                               fourfold, early_value)
+        : q54_admission_binding(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value);
     const auto context = prepare_identity_context("generated Q54 evaluator", true);
+    if (delayed_input_rms) {
+        check_q54_modeled_attention_profile(context);
+    }
     pllm::openfhe::PipeInputBuffer plan_buffer(plan_fd.get());
     std::istream plan(&plan_buffer);
     GeneratedQ54Evaluator evaluator(plan, context, fresh_tail, balanced_mlp, rotation_parity, fourfold, early_value,
@@ -5119,8 +5219,7 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     pllm::openfhe::PipeInputBuffer request_buffer(receive_fd.get());
     std::istream request(&request_buffer);
     GeneratedQ54Output reply(send_fd.get());
-    const auto& epoch = early_value ? q54_early_value_epoch : fourfold ? q54_fourfold_epoch
-        : rotation_parity ? q54_parity_epoch : fresh_tail ? q54_fresh_epoch : q54_epoch;
+    const auto& epoch = generated_q54_epoch(fresh_tail, rotation_parity, fourfold, early_value, delayed_input_rms);
     const auto binding = epoch.bind_evaluator_session(admission_binding, request, reply.stream());
     {
         ContinuationKeys keys(request, context, indices, fresh_tail ? two_decode_phases : 0, binding.tag);
@@ -5132,10 +5231,12 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     send_fd.close_checked("could not close generated Q54 reply writer");
 }
 
-[[maybe_unused]] void write_generated_q54_slots(std::ostream& wire, const StagedQ54Result& staged) {
+[[maybe_unused]] void write_generated_q54_slots(std::ostream& wire, const StagedQ54Result& staged,
+                                                bool delayed_attention = false) {
     static_assert(std::numeric_limits<double>::is_iec559);
-    constexpr auto slots = pllm::openfhe::ReplyTranscript::count * refresh_slots;
-    static_assert(slots == 24576);
+    using pllm::openfhe::ReplyTranscript;
+    static_assert(ReplyTranscript::count * refresh_slots == 24576);
+    const auto slots = (delayed_attention ? ReplyTranscript::residual_count : ReplyTranscript::count) * refresh_slots;
     require(staged.size() == slots &&
                 std::all_of(staged.begin(), staged.end(), [](double slot) { return std::isfinite(slot); }),
             "invalid staged generated Q54 slots");
@@ -5160,6 +5261,22 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
         wire.put(static_cast<char>(entry.level));
     }
     require(static_cast<bool>(wire), "could not write generated Q54 decode diagnostics");
+}
+
+[[maybe_unused]] void write_generated_q54_delayed_result(std::ostream& wire, const StagedQ54Result& staged,
+                                                       const Q54DecodeDiagnostics& diagnostics) {
+    using pllm::openfhe::ReplyTranscript;
+    static_assert(ReplyTranscript::residual_count * refresh_slots * sizeof(double) + ReplyTranscript::count * 16
+                  == 295008);
+    for (std::size_t index = 0; index < diagnostics.size(); ++index) {
+        const auto& entry = diagnostics[index];
+        require(entry.level == q54_delayed_reply_levels[1 + index % 2] &&
+                    std::abs(entry.actual_scale / 0x1p42 - 1) < 1e-4 &&
+                    entry.log_error >= -1032 && entry.log_error <= 1065,
+                "invalid staged generated Q54 delayed diagnostic");
+    }
+    write_generated_q54_slots(wire, staged, true);
+    write_q54_decode_diagnostics(wire, diagnostics);
 }
 
 #ifdef __APPLE__
