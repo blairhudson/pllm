@@ -5,11 +5,13 @@ handoff; launch identity does not authenticate native arithmetic. The trained
 clear comparison uses the same operands without a role handoff.
 """
 
+from collections import defaultdict
 from contextlib import contextmanager
 from copy import deepcopy
 from fractions import Fraction
 from hashlib import sha256
 from math import prod
+from struct import unpack_from
 from threading import Lock
 
 import numpy as np
@@ -19,6 +21,7 @@ from examples.benchmarks import openfhe_fixed_tail_source as source
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks import openfhe_six_row_observer as observer
+from examples.benchmarks.openfhe_packed_schedule import packed_records
 
 
 def _owned_staged(staged, binding):
@@ -211,6 +214,134 @@ def _residual_metrics(slots, phases, *, encrypted=False):
     return rows, all(Fraction(row["l2_upper"]) < observer.RADIUS for row in rows)
 
 
+def _packed_cuts(program, inputs, stage_keys):
+    """Read shared wire records and recover eager levels and consumer edges at the cuts."""
+    count, = unpack_from("<H", program)
+    nodes, coefficients, levels, consumers = {}, {}, list(inputs), defaultdict(list)
+    for ssa, (op, left, rhs, plain, end) in enumerate(
+        packed_records(program, 0, count, upstream.SLOTS), len(inputs),
+    ):
+        deps = (left, rhs) if op in (0, 1) else (left,)
+        if max(deps) >= ssa:
+            raise ValueError("refined Q54 packed dependency differs")
+        if op == 5 and any(step not in stage_keys for step in upstream.ROTATION_CHAINS.get(rhs, (rhs,))):
+            raise ValueError("refined Q54 packed rotation outside stage keys")
+        for dep in deps:
+            consumers[dep].append(ssa)
+        nodes[ssa] = op, left, rhs
+        coefficients[ssa] = plain
+        levels.append(min(levels[dep] for dep in deps) - (op in (1, 3)))
+    if not count or end != len(program):
+        raise ValueError("refined Q54 packed extent differs")
+    return nodes, coefficients, levels, consumers
+
+
+def _check_reduction(nodes, start, rotations, label):
+    """Check consecutive rotate/add doublings and return the reduction's last SSA."""
+    ssa = start
+    for chain in rotations:
+        unrotated = ssa
+        for shift in chain:
+            if nodes.get(ssa + 1) != (5, ssa, shift):
+                raise ValueError(f"refined Q54 {label} rotation differs")
+            ssa += 1
+        if nodes.get(ssa + 1) != (0, unrotated, ssa):
+            raise ValueError(f"refined Q54 {label} reduction operands differ")
+        ssa += 1
+    return ssa
+
+
+def _check_refined_packed_schedule(candidate, gamma, *, check_work=None):
+    """Check delayed-owner cut geometry for combined PRE64 clear replay.
+
+    Eager levels name each owner before the proposed delayed rewrite. This
+    checks cut operands and rotation/consumer constraints, not CKKS scales,
+    native allocation peaks or compatibility with the pinned Mode 8 binary.
+    """
+    if not candidate.wire.startswith(upstream._REFINED_RMS_CLEAR):
+        raise ValueError("refined Q54 schedule requires combined PRE64")
+    norm_keys = (4, 32, 64, 256, 512, 2048)  # Native KeyStage::Norm.
+    attention_keys = norm_keys[:-1]  # Native KeyStage::Attention.
+    diagonal = ((4,), (4, 4), (16,))
+    if upstream.ROTATION_CHAINS.get(16) != (4,) * 4 or upstream.ROTATION_CHAINS.get(1024) != (512,) * 2:
+        raise ValueError("refined Q54 physical rotation chains differ")
+    for (rows, _), (_, norm, _, attention, _) in zip(upstream.TWO_DECODE_SHAPES, candidate.phases, strict=True):
+        if check_work is not None:
+            check_work()
+        nodes, coefficients, levels, uses = _packed_cuts(norm, (upstream.Q,), norm_keys)
+        scaled = upstream.INPUT_GAIN.bit_length() - 1
+        square = scaled + 1
+        if (any(nodes.get(i) != (0, i - 1, i - 1) for i in range(1, square))
+                or nodes.get(square) != (1, scaled, scaled)):
+            raise ValueError("refined Q54 RMS square operands differ")
+        # The original energy and gamma edges survive the polynomial change.
+        energy = _check_reduction(
+            nodes, square, ((4,), (4, 4), (4,) * 4, (32,), (64,), (64, 64),
+                            (256,), (512,), (512, 512), (2048,)), "RMS energy",
+        )
+        terminal = len(levels) - 1
+        product = terminal - 1
+        op, src, inverse = nodes[product]
+        if (nodes.get(energy + 1) != (3, energy, 0)
+                or uses[scaled] != [square, square, product]
+                or any(user > energy for ssa in range(square, energy) for user in uses[ssa])
+                or uses[energy] != [energy + 1]
+                or (op, src) != (1, scaled) or inverse <= energy + 1
+                or nodes[terminal] != (3, product, 0)
+                or (levels[inverse], levels[product], levels[terminal]) != (47, 46, upstream.RMS_TOWERS)):
+            raise ValueError("refined Q54 RMS energy or gamma cut differs")
+        packed_gamma = upstream.pack_rows(np.broadcast_to(gamma, (rows, upstream.HIDDEN)))
+        if not np.array_equal(coefficients[terminal], packed_gamma):
+            raise ValueError("refined Q54 RMS gamma payload differs")
+
+        inputs = (upstream.SCORE_TOWERS, upstream.SCORE_TOWERS, upstream.VALUE_TOWERS)
+        nodes, coefficients, levels, uses = _packed_cuts(attention, inputs, attention_keys)
+        score_product = len(inputs)
+        if nodes[score_product] != (1, 0, 1):
+            raise ValueError("refined Q54 score product operands differ")
+        score = _check_reduction(nodes, score_product, ((32,), (64,), (64, 64), (256,), (512,), (1024,)), "score")
+        mean = _check_reduction(nodes, score, diagonal, "mean")
+        if (nodes.get(mean + 1) != (3, mean, 0) or nodes.get(mean + 2) != (0, score, mean + 1)
+                or uses[score] != [score + 1, score + 2, mean + 2] or uses[mean] != [mean + 1]
+                or any(user > mean for ssa in range(score_product, mean) if ssa != score for user in uses[ssa])):
+            raise ValueError("refined Q54 score cut differs")
+
+        # Follow the two uses of W: the reciprocal window and the later W*V.
+        if len(uses[2]) != 1:
+            raise ValueError("refined Q54 resident V must have one product consumer")
+        value = uses[2][0]
+        op, weight, rhs = nodes[value]
+        if (op, rhs) != (1, 2) or weight not in nodes:
+            raise ValueError("refined Q54 W*V operands differ")
+        op, left, rhs = nodes[weight]
+        if op != 1 or (levels[left], levels[rhs], levels[weight], levels[value]) != (30, 28, 27, 23):
+            raise ValueError("refined Q54 weight fork levels differ")
+        weight_sum = _check_reduction(nodes, weight, diagonal, "weight")
+        value_sum = _check_reduction(nodes, value, diagonal, "value")
+        if (uses[weight] != [weight + 1, weight + 2, value] or uses[weight_sum] != [weight_sum + 1]
+                or nodes.get(weight_sum + 1) != (4, weight_sum, 0) or weight_sum >= value
+                or any(user > cut for start, cut in ((weight, weight_sum), (value, value_sum))
+                       for ssa in range(start + 1, cut) for user in uses[ssa])
+                or uses[value] != [value + 1, value + 2]):
+            raise ValueError("refined Q54 delayed window owner escapes its cut")
+        # Once dropped to Q23, the value sum's seven doublings precede the
+        # bounded uniform coefficient multiply. Keep them outside the raw run.
+        lifted = value_sum
+        for ssa in range(value_sum + 1, value_sum + 8):
+            if nodes.get(ssa) != (0, lifted, lifted) or uses[lifted] != [ssa, ssa]:
+                raise ValueError("refined Q54 value lift operands differ")
+            lifted = ssa
+        scalar, terminal = lifted + 1, len(levels) - 1
+        op, projected, inverse = nodes[terminal]
+        plain = coefficients.get(scalar)
+        if (nodes.get(scalar) != (3, lifted, 0) or not (0 < plain[0] <= 2 and np.all(plain == plain[0]))
+                or uses[scalar] != [terminal] or inverse != value - 1
+                or (op, projected) != (1, scalar)
+                or (levels[value_sum], levels[scalar], levels[inverse], levels[terminal])
+                != (23, 22, 22, upstream.CONTEXT_TOWERS)):
+            raise ValueError("refined Q54 value scalar or terminal cut differs")
+
+
 def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=False, refined_rms=False):
     """Check trained-style PRE64 delayed replay against ordinary replay and dense ideals.
 
@@ -223,6 +354,8 @@ def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=Fal
     staged = _owned_staged(staged, binding)
     candidate = upstream._candidate(staged, binding, skip, tail_profile=upstream.TailProfile.CONTINUATION_PRE64,
                                     check_work=check_work, refined=refined, refined_rms=refined_rms)
+    if refined_rms:
+        _check_refined_packed_schedule(candidate, staged[1], check_work=check_work)
     if check_work is not None:
         check_work()
     ideal = source.enclose_fixed_tail(staged, binding)

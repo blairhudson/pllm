@@ -1,5 +1,6 @@
 from dataclasses import replace
 from fractions import Fraction
+from struct import pack
 
 import numpy as np
 import pytest
@@ -7,6 +8,60 @@ import pytest
 from examples.benchmarks import openfhe_fixed_tail as tail
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_six_row_comparison as comparison
+
+
+@pytest.fixture(scope="module")
+def combined_candidate():
+    staged, binding, skip = upstream._generated_composition_operands()
+    candidate = upstream._candidate(staged, binding, skip, tail_profile=upstream.TailProfile.CONTINUATION_PRE64,
+                                    refined=True, refined_rms=True)
+    return candidate, staged[1]
+
+
+def test_combined_schedule_checks_all_phases(combined_candidate):
+    candidate, gamma = combined_candidate
+    visits = []
+    comparison._check_refined_packed_schedule(candidate, gamma, check_work=lambda: visits.append(None))
+    assert len(visits) == 3
+    assert comparison.compare_delayed_clear(
+        *upstream._generated_composition_operands(), refined=True, refined_rms=True,
+    )["status"] == "delayed-clear-pass"
+
+
+@pytest.mark.parametrize(("phase", "program_index", "ssa", "header", "refusal"), [
+    (0, 1, 7, (1, 5, 6), "RMS square operands"),
+    (1, 1, 100, (1, 99, 6), "RMS energy or gamma cut"),
+    (2, 1, 101, None, "RMS gamma payload"),
+    (0, 3, 15, (5, 14, 512), "score rotation"),
+    (1, 3, 103, (1, 102, 101), "weight fork levels"),
+    (2, 3, 129, (1, 2, 103), "W\\*V operands"),
+    (2, 3, 135, (5, 134, 32), "value rotation"),
+    (0, 3, 135, (5, 134, 2048), "rotation outside stage keys"),
+    (1, 3, 137, (0, 136, 135), "window owner escapes"),
+    (2, 3, 144, None, "value scalar or terminal cut"),
+])
+def test_combined_schedule_rejects_native_cut_drift(combined_candidate, phase, program_index, ssa, header, refusal):
+    candidate, gamma = combined_candidate
+    parts = list(candidate.phases[phase])
+    data = parts[program_index]
+    records = upstream._audit_packed_wire(data, "test")
+    inputs = ((upstream.Q,) if program_index == 1
+              else (upstream.SCORE_TOWERS, upstream.SCORE_TOWERS, upstream.VALUE_TOWERS))
+    index = ssa - len(inputs)
+    record = records[index]
+    records[index] = (pack("<HHH", *header) + record[6:] if header is not None
+                      else record[:-8] + pack("<d", 1.0))
+    parts[program_index] = mutated = data[:2] + b"".join(records)
+    # Generic eager admission accepts the change: exercise the structural
+    # check directly, before a phase digest can hide its diagnostic.
+    quote = candidate.quotes[phase]["input_norm" if program_index == 1 else "attention"]
+    upstream._packed_admission(mutated, "test", inputs, quote["output_towers"],
+                               operation_cap=quote["operation_cap"], tower_cap=quote["live_tower_cap"],
+                               retained_values=0 if program_index == 1 else 2)
+    phases = list(candidate.phases)
+    phases[phase] = tuple(parts)
+    with pytest.raises(ValueError, match=refusal):
+        comparison._check_refined_packed_schedule(replace(candidate, phases=phases), gamma)
 
 
 def _bind(staged, binding):
