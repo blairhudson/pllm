@@ -151,8 +151,7 @@ struct Peaks {
     std::size_t hybrid = 0;
     std::size_t total = 0;
 
-    // Limited by the verified row counts (at most 970 births and 98 entering
-    // arithmetic limbs), so limb counters cannot overflow.
+    // Limited by the verified row counts and pinned entry inventory.
     void observe(std::size_t a, std::size_t h) noexcept {
         arithmetic = std::max(arithmetic, a);
         hybrid = std::max(hybrid, h);
@@ -168,7 +167,8 @@ inline bool add(std::size_t a, std::size_t b, std::size_t& result) noexcept {
 }
 
 inline std::optional<Bounds> make_bounds(const Step& step, const Peaks& peaks,
-                                         std::size_t residents, std::size_t minimum_scratch) noexcept {
+                                         std::size_t residents, std::size_t minimum_scratch,
+                                         std::size_t persistent = 0) noexcept {
     // Limb counts are bounded by the pinned inventory and exact birth counts.
     const auto resident_bytes = residents * mib;
     const auto a_bytes = peaks.arithmetic * mib;
@@ -181,7 +181,8 @@ inline std::optional<Bounds> make_bounds(const Step& step, const Peaks& peaks,
         step.peak - minimum_charge < metadata)
         return std::nullopt;
     Bounds bounds{step.peak - resident_bytes, a_bytes, h_bytes, 0, 0};
-    if (!add(a_bytes + fixed, metadata, bounds.arithmetic_upper_bytes) ||
+    if (!add(bounds.observed_aggregate_scratch_bytes, persistent, bounds.observed_aggregate_scratch_bytes) ||
+        !add(a_bytes + fixed + persistent, metadata, bounds.arithmetic_upper_bytes) ||
         !add(h_bytes, metadata, bounds.hybrid_upper_bytes))
         return std::nullopt;
     return bounds;
@@ -275,13 +276,14 @@ inline std::optional<Bounds> replay_evalmult(const LimbJournal& journal, const W
     return detail::make_bounds(step, peaks, resident, 0);
 }
 
-// `before` is the actual raw SSA56 endpoint accepted by replay_evalmult;
-// `after` is the actual post-drop endpoint (unused slots zero). Caller still
-// proves exact covers and checks no import ran in this isolated stock window.
-inline std::optional<Bounds> replay_drop(const LimbJournal& journal, const Window& window,
-                                         const Step& step, const Endpoint& before, const Endpoint& after) noexcept {
-    constexpr std::size_t q = 49;
-    constexpr auto resident = 1172 + 4 * (54 + 20);
+// The caller proves the before/after covers and disjoint resident inventory.
+inline std::optional<Bounds> replay_serial_drop(const LimbJournal& journal, const Window& window,
+                                                const Step& step, const Endpoint& before, const Endpoint& after,
+                                                std::size_t q, std::size_t resident,
+                                                std::size_t persistent = 0) noexcept {
+    if (q < 2 || q > 54 || resident > 1268 + shared_cap / mib ||
+        persistent > q54_allocations::persistent_rms_audit_bytes)
+        return std::nullopt;
     const auto scratch = detail::inspect(journal, window, step, 2 * (q - 1), resident + 2 * q, 2);
     if (!scratch)
         return std::nullopt;
@@ -318,7 +320,93 @@ inline std::optional<Bounds> replay_drop(const LimbJournal& journal, const Windo
         return std::nullopt;
     detail::Peaks peaks;
     peaks.observe(2 * q + 1, 0);  // First temporary, both original tails still live.
-    return detail::make_bounds(step, peaks, resident, 2 * (q - 1));
+    return detail::make_bounds(step, peaks, resident, 2 * (q - 1), persistent);
+}
+
+inline std::optional<Bounds> replay_drop(const LimbJournal& journal, const Window& window,
+                                         const Step& step, const Endpoint& before, const Endpoint& after) noexcept {
+    return replay_serial_drop(journal, window, step, before, after, 49, 1172 + 4 * (54 + 20));
+}
+
+// EvalRotate -> EvalAutomorphismCore with fresh digits. The original
+// operand is never overwritten; an unpublished input is charged throughout
+// the switch, including when both components of its successor are live.
+inline std::optional<Bounds> replay_evalrotate(const LimbJournal& journal, const Window& window,
+                                               const Step& step, const Endpoint& output,
+                                               std::size_t q, std::size_t live_limbs,
+                                               bool scratch_input) noexcept {
+    constexpr std::size_t p = 20;
+    constexpr std::size_t key_limbs = 4 * (54 + p);
+    if ((q != 54 && q != 46 && q != 45 && q != 44 && q != 25) ||
+        window.import_finished >= window.start || live_limbs > 1268 ||
+        (scratch_input ? q != 44 && q != 25 : live_limbs < 2 * q))
+        return std::nullopt;
+    const auto resident = key_limbs + live_limbs;
+    const auto entering = scratch_input ? 2 * q : 0;
+    const auto extended = q + p;
+    const auto digit_count = (q + 26) / 27;
+    const auto births = 2 * digit_count * extended + 4 * extended + 2 * (p + 3 * q);
+    const auto scratch = detail::inspect(journal, window, step, births, resident + entering, 0);
+    if (!scratch)
+        return std::nullopt;
+
+    detail::Cursor cursor{scratch->begin, window.finish};
+    Event ready = window.start;
+    std::array<detail::Rows, 2> digits{};
+    for (std::size_t digit = 0; digit < digit_count; ++digit) {
+        const auto part = std::min<std::size_t>(27, q - 27 * digit);
+        const auto partition = cursor.take(part, ready);
+        const auto complement = cursor.take(extended - part, ready);
+        digits[digit] = cursor.take(extended, ready);
+        ready = cursor.retire(complement, (cursor.next - 1)->birth);
+        ready = cursor.retire(partition, ready);
+    }
+    const detail::Rows digit_work{scratch->begin, cursor.next};
+    const std::array<detail::Rows, 2> extended_pair{
+        cursor.take(extended, ready), cursor.take(extended, ready)};
+    std::array<detail::Rows, 2> basis_work{};
+    for (std::size_t component = 0; component < output.size(); ++component) {
+        const auto transform = cursor.take(extended, ready);
+        const auto part_p = cursor.take(p, ready);
+        const auto basis = cursor.take(q, ready);
+        basis_work[component] = {part_p.begin, basis.end};
+        ready = cursor.retire(part_p, (cursor.next - 1)->birth);
+        for (std::size_t tower = 0; tower < q; ++tower) {
+            const auto minus = cursor.take(1, ready);
+            const auto times = cursor.take(1, ready);
+            ready = cursor.retire(minus, times.begin->birth);
+            if (output[component][tower] != times.begin->birth)
+                return std::nullopt;
+            cursor.survives(times);
+        }
+        for (std::size_t tower = q; tower < output[component].size(); ++tower) {
+            if (output[component][tower])
+                return std::nullopt;
+        }
+        ready = cursor.retire(basis, ready);
+        ready = cursor.retire(extended_pair[component], ready);
+        ready = cursor.retire(transform, ready);
+    }
+    for (std::size_t digit = 0; digit < digit_count; ++digit)
+        cursor.retire(digits[digit], ready);
+    if (!cursor.valid || cursor.next != scratch->end)
+        return std::nullopt;
+
+    detail::Peaks peaks;
+    for (auto* event = scratch->begin; event != scratch->end; ++event) {
+        std::size_t a = entering, h = 0;
+        for (auto* row = scratch->begin; row <= event; ++row) {
+            if (detail::live(*row, event->birth)) {
+                const bool hybrid = digit_work.contains(row) || basis_work[0].contains(row) ||
+                                    basis_work[1].contains(row);
+                a += !hybrid;
+                h += hybrid;
+            }
+        }
+        peaks.observe(a, h);
+    }
+    return detail::make_bounds(step, peaks, resident, entering,
+                               q == 54 ? 0 : q54_allocations::persistent_rms_audit_bytes);
 }
 
 }  // namespace q54_rms_partition

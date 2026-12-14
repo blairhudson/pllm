@@ -244,13 +244,13 @@ enum class RmsCapControl { None, Arithmetic, Hybrid };
 template <class Replay>
 Q54RmsSample check_q54_rms_partition(const rms_partition::Window& window, const alloc::Step& step,
                                     const RmsEndpoint& endpoint, std::size_t resident, RmsCapControl cap_control,
-                                    const Replay& replay) {
+                                    const Replay& replay, std::size_t persistent = 0) {
     const auto journal = alloc::rms_lifetimes();
     require(window.import_finished < window.start, "Q54 RMS key import overlaps stock window");
     const auto bounds = replay(journal, window, step, endpoint);
     require(bounds.has_value(), "Q54 RMS partition replay refused");
     require(step.peak >= alloc::rms_fixed_bytes && step.peak - alloc::rms_fixed_bytes >= resident &&
-                bounds->observed_aggregate_scratch_bytes == step.peak - resident &&
+                 bounds->observed_aggregate_scratch_bytes == step.peak - resident + persistent &&
                 bounds->observed_aggregate_scratch_bytes <= rms_partition::arithmetic_cap + rms_partition::shared_cap,
             "Q54 RMS partition aggregate charge disagrees or exceeds reservation");
     require(bounds->fits(), "Q54 RMS partition exceeds reservation");
@@ -288,7 +288,7 @@ Q54RmsSample check_q54_rms_partition(const rms_partition::Window& window, const 
     inflated.rms_nonlimb_peak_bytes += extra_metadata;
     const auto over_cap = replay(journal, window, inflated, endpoint);
     require(over_cap && !over_cap->fits() &&
-                over_cap->observed_aggregate_scratch_bytes == inflated.peak - resident &&
+                 over_cap->observed_aggregate_scratch_bytes == inflated.peak - resident + persistent &&
                 over_cap->arithmetic_limb_peak_bytes == bounds->arithmetic_limb_peak_bytes &&
                 over_cap->hybrid_limb_peak_bytes == bounds->hybrid_limb_peak_bytes &&
                 (over_cap->arithmetic_upper_bytes > rms_partition::arithmetic_cap) == arithmetic &&
@@ -296,6 +296,8 @@ Q54RmsSample check_q54_rms_partition(const rms_partition::Window& window, const 
             "Q54 RMS partition did not isolate the selected cap");
     return {step, resident, *bounds};
 }
+
+#include "q54_parser_upstream_allocations.inc"
 
 void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPoly>& context) {
 #if defined(WITH_REDUCED_NOISE)
@@ -306,6 +308,7 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
     require(std::fegetround() == FE_TONEAREST && OpenFHEParallelControls.GetNumThreads() == 1,
             "wrong Q54 RMS allocation floating point or thread profile");
     check_no_keys(context);
+    Q54UpstreamInputs upstream;
     {
         auto provider = open_fixture(plan_path);
         const auto plan = read_generated_q54_plan(provider, context);
@@ -314,6 +317,7 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
         check_q54_bound_parameters(plan, context);
         for (const auto& norm : plan.normalization)
             check_q54_rms_product_schedule(norm);
+        check_q54_upstream_schedule(plan, upstream);
     }
     const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto& divisor = params->GetElementParams()->GetParams().at(48);
@@ -466,15 +470,6 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
             retire(owner.ssa);
     }
     retire(56);
-    keys.clear();
-    const auto journal = alloc::rms_lifetimes();
-    for (auto* row = journal.begin; row != journal.end; ++row)
-        require(row->death > row->birth, "unretired Q54 RMS limb generation");
-    alloc::seal(alloc::Arm::rms);
-    alloc::require_retired(alloc::Arm::rms);
-    alloc::disable();
-    check_no_keys(context);
-
     const auto report = [](unsigned ssa, const char* operation, const Q54RmsSample& sample) {
         const auto& step = sample.step;
         const auto resident = sample.resident_limb_bytes;
@@ -503,5 +498,15 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
                 "published_live_limbs=1268 post_ssa44_live_limbs=1170\n",
                 static_cast<unsigned long long>(tails[0]), static_cast<unsigned long long>(tail0_death),
                 static_cast<unsigned long long>(tails[1]), static_cast<unsigned long long>(tail1_death),
-                static_cast<unsigned long long>(publish), static_cast<unsigned long long>(ssa44_end));
+                 static_cast<unsigned long long>(publish), static_cast<unsigned long long>(ssa44_end));
+    require(std::fflush(stdout) == 0, "Q54 RMS allocation rows flush failed");
+    check_q54_upstream_allocations(context, *params, tag, key, import_finished, upstream);
+    keys.clear();
+    const auto journal = alloc::rms_lifetimes();
+    for (auto* row = journal.begin; row != journal.end; ++row)
+        require(row->death > row->birth, "unretired Q54 RMS limb generation");
+    alloc::seal(alloc::Arm::rms);
+    alloc::require_retired(alloc::Arm::rms);
+    alloc::disable();
+    check_no_keys(context);
 }
