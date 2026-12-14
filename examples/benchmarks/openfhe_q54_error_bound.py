@@ -29,7 +29,7 @@ SOURCE_PINS = (
     ("unsigned physical_rotation_count(", "\n};",
      "706964b48f9c1741b974cbd4122f64b1245d0eed93c90afca0a9cd1a42f4a5b7"),
     ("Ciphertext<DCRTPoly> evaluate_packed_plan(", "\n}",
-     "c4b8c0457c5d64aa17938e1dd2077b9d54afee1eb0171c4d4dab903587bd3611"),
+     "1e722a291bb11a03db5dfced3a4f3b84ffa74ff33005521df9056421e432a79b"),
     ("struct Q54DelayedRms {", "\n};",
      "5f7c349a2b7390d2508dcf58ad87ac87b1e42261e3ac14637ede2bcb241ddd5d"),
     ("constexpr uint32_t q54_parity_step", "\nstruct PackedReadLimits",

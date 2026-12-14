@@ -1592,6 +1592,121 @@ struct Q54ModeledAttentionRecord {
     Q54AttentionState left, right, raw, output;
 };
 
+void check_q54_attention_owner(const CryptoContext<DCRTPoly>& context, const CryptoParametersCKKSRNS& crypto,
+                               const std::string& tag, const Ciphertext<DCRTPoly>& value, Q54AttentionState state,
+                               long owners = 1, uint32_t components = 2, double metadata = 0.0) {
+    require(value && value.use_count() == owners && value->GetKeyTag() == tag,
+            "wrong Q54 modeled attention owner or key tag");
+    const auto scale = state.degree == 2 ? crypto.GetScalingFactorRealBig(54 - state.towers)
+                                         : nominal_scale(context, 54 - state.towers);
+    check_packed_ciphertext_state(context, value, state.towers, state.degree, metadata ? metadata : scale,
+                                 true, components);
+}
+
+Ciphertext<DCRTPoly> align_q54_attention_operand(const CryptoContext<DCRTPoly>& context,
+                                                const CryptoParametersCKKSRNS& crypto, const std::string& tag,
+                                                const Ciphertext<DCRTPoly>& higher, uint32_t source, uint32_t target) {
+    require(source > target, "wrong Q54 modeled attention alignment direction");
+    auto aligned = higher->Clone();
+    const auto scale = aligned->GetScalingFactor();
+    const auto big_source = crypto.GetScalingFactorRealBig(54 - source);
+    context->EvalMultInPlace(aligned, crypto.GetScalingFactorRealBig(53 - target) / scale / scale);
+    check_q54_attention_owner(context, crypto, tag, aligned, {source, 2});
+    if (source > target + 1) {
+        context->GetScheme()->LevelReduceInternalInPlace(aligned, source - target - 1);
+    }
+    check_q54_attention_owner(context, crypto, tag, aligned, {target + 1, 2}, 1, 2, big_source);
+    context->GetScheme()->ModReduceInternalInPlace(aligned, 1);
+    check_q54_attention_owner(context, crypto, tag, aligned, {target, 1}, 1, 2,
+                              big_source / crypto.GetModReduceFactor(target));
+    aligned->SetScalingFactor(nominal_scale(context, 54 - target));
+    check_q54_attention_owner(context, crypto, tag, aligned, {target, 1});
+    return aligned;
+}
+
+Ciphertext<DCRTPoly> eval_q54_attention_raw_product(const CryptoContext<DCRTPoly>& context,
+                                                    const Ciphertext<DCRTPoly>& left, const Ciphertext<DCRTPoly>& right,
+                                                    Ciphertext<DCRTPoly>& aligned) {
+    // Use immutable convolution for both distinct slots and same-slot squares.
+    require(!aligned || (aligned.use_count() == 1 && (aligned == left || aligned == right)),
+            "wrong Q54 product alignment owner");
+    const std::weak_ptr<CiphertextImpl<DCRTPoly>> alignment_owner = aligned;
+    auto raw = context->EvalMultNoRelin(left, right);
+    aligned.reset();
+    require(alignment_owner.expired(), "Q54 product alignment owner survived convolution");
+    return raw;
+}
+
+void split_q54_product_relinearize(Ciphertext<DCRTPoly>& raw, const EvalKey<DCRTPoly>& key) {
+    require(raw && raw.use_count() == 1 && raw->GetElements().size() == 3,
+            "wrong Q54 product raw owner or component count");
+    require(key && key->GetCryptoContext() == raw->GetCryptoContext() && !raw->GetKeyTag().empty() &&
+                key->GetKeyTag() == raw->GetKeyTag(),
+            "wrong Q54 product key context or tag");
+    const auto crypto = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(key->GetCryptoParameters());
+    require(crypto && crypto->GetKeySwitchTechnique() == HYBRID && crypto->GetNoiseScale() == 1 &&
+                crypto->GetNumPartQ() == 2 && crypto->GetNumPerPartQ() == 27 &&
+                crypto->GetElementParams() && crypto->GetParamsP(),
+            "wrong Q54 product key-switch profile");
+    auto& cv = raw->GetElements();
+    const auto& active = cv[2].GetParams();
+    const auto& q = crypto->GetElementParams()->GetParams();
+    const auto& p = crypto->GetParamsP()->GetParams();
+    require(active && q.size() == 54 && p.size() == 20, "wrong Q54 product basis profile");
+    const auto towers = active->GetParams().size();
+    check_packed_ciphertext_state(raw->GetCryptoContext(), raw, towers, 2, raw->GetScalingFactor(), true, 3);
+    const auto check_extended = [&](const DCRTPoly& poly, std::size_t active_q) {
+        const auto count = active_q + p.size();
+        const auto& basis = poly.GetParams();
+        require(basis && poly.GetFormat() == Format::EVALUATION && poly.GetNumOfElements() == count &&
+                    basis->GetParams().size() == count && poly.GetRingDimension() == composed_ring &&
+                    basis->GetCyclotomicOrder() == 2 * composed_ring,
+                "wrong Q54 product extended polynomial shape");
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& expected = i < active_q ? q[i] : p[i - active_q];
+            const auto& aggregate = basis->GetParams()[i];
+            const auto& limb = poly.GetElementAtIndex(i);
+            require(expected && aggregate && limb.GetParams() && *aggregate == *expected &&
+                        *limb.GetParams() == *expected && limb.GetFormat() == Format::EVALUATION &&
+                        !limb.IsEmpty() && limb.GetLength() == composed_ring &&
+                        limb.GetValues().GetModulus() == expected->GetModulus(),
+                    "wrong Q54 product extended ordered basis");
+        }
+    };
+    // The full key orders all 54 Q limbs before P. OpenFHE reads active P
+    // index i at i + (54 - towers), including when only one digit is used.
+    for (const auto* side : {&key->GetBVector(), &key->GetAVector()}) {
+        require(side->size() == 2, "wrong Q54 product key digit count");
+        for (const auto& poly : *side) {
+            check_extended(poly, q.size());
+        }
+    }
+    const auto& scheme = raw->GetCryptoContext()->GetScheme();
+    auto digits = scheme->EvalKeySwitchPrecomputeCore(cv[2], key->GetCryptoParameters());
+    require(digits && digits.use_count() == 1 && digits->size() == (towers + 26) / 27,
+            "wrong Q54 product digit owner or count");
+    for (const auto& digit : *digits) {
+        check_extended(digit, towers);
+    }
+    const std::weak_ptr<std::vector<DCRTPoly>> digit_owner = digits;
+    auto ba = scheme->EvalFastKeySwitchCoreExt(digits, key, active);
+    digits.reset();
+    require(digit_owner.expired() && ba.size() == 2, "wrong Q54 product extension or digit retirement");
+    // Stock HYBRID downs B then A. Replace each accumulator in place; both
+    // downs survive the in-place adds and c2 retirement below.
+    for (auto& component : ba) {
+        check_extended(component, towers);
+        component = component.ApproxModDown(
+            active, crypto->GetParamsP(), crypto->GetPInvModq(), crypto->GetPInvModqPrecon(),
+            crypto->GetPHatInvModp(), crypto->GetPHatInvModpPrecon(), crypto->GetPHatModq(),
+            crypto->GetModqBarrettMu(), crypto->GettInvModp(), crypto->GettInvModpPrecon(), 0,
+            crypto->GettModqPrecon());
+    }
+    cv[0] += ba[0];
+    cv[1] += ba[1];
+    cv.resize(2);
+}
+
 PackedPostDrop q54_attention_post_drop(uint16_t ssa) {
     // The reordered block (34–47) does not move any of these storage slots.
     switch (ssa) {
@@ -1641,11 +1756,7 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
     const auto big = [&](uint32_t towers) { return crypto->GetScalingFactorRealBig(basis_size - towers); };
     const auto check_attention_owner = [&](const Ciphertext<DCRTPoly>& value, Q54AttentionState state,
                                            long owners = 1, uint32_t components = 2, double metadata = 0.0) {
-        require(value && value.use_count() == owners && value->GetKeyTag() == key_tag,
-                "wrong Q54 modeled attention owner or key tag");
-        const auto scale = state.degree == 2 ? big(state.towers) : nominal_scale(context, 54 - state.towers);
-        check_packed_ciphertext_state(context, value, state.towers, state.degree, metadata ? metadata : scale,
-                                     true, components);
+        check_q54_attention_owner(context, *crypto, key_tag, value, state, owners, components, metadata);
     };
     const auto drop_attention = [&](Ciphertext<DCRTPoly>& value, Q54AttentionState raw, Q54AttentionState output) {
         check_attention_owner(value, raw);
@@ -1685,18 +1796,8 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                     // release the alignment owner before the key switch.
                     align_right = modeled->left.towers < modeled->right.towers;
                     const auto [target, source] = std::minmax(modeled->left.towers, modeled->right.towers);
-                    aligned = values[align_right ? step.rhs : step.left]->Clone();
-                    const auto scale = aligned->GetScalingFactor();
-                    context->EvalMultInPlace(aligned, big(target + 1) / scale / scale);
-                    check_attention_owner(aligned, {source, 2});
-                    if (source > target + 1) {
-                        context->GetScheme()->LevelReduceInternalInPlace(aligned, source - target - 1);
-                    }
-                    check_attention_owner(aligned, {target + 1, 2}, 1, 2, big(source));
-                    context->GetScheme()->ModReduceInternalInPlace(aligned, 1);
-                    check_attention_owner(aligned, {target, 1}, 1, 2, big(source) / crypto->GetModReduceFactor(target));
-                    aligned->SetScalingFactor(nominal_scale(context, 54 - target));
-                    check_attention_owner(aligned, {target, 1});
+                    aligned = align_q54_attention_operand(context, *crypto, key_tag,
+                                                          values[align_right ? step.rhs : step.left], source, target);
                 }
             }
         }
@@ -1783,12 +1884,19 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                 break;
             case PackedOp::Multiply:
                 keys.before(step_index, 0, 0);
-                if (aligned || modeled) {
+                if (modeled) {
+                    const auto& registered = Context::GetEvalMultKeyVector(key_tag);
+                    require(Context::GetAllEvalMultKeys().size() == 1 && registered.size() == 1 &&
+                                registered.front() && registered.front()->GetCryptoContext() == context &&
+                                registered.front()->GetKeyTag() == key_tag,
+                            "wrong Q54 modeled attention relin registry");
+                    result = eval_q54_attention_raw_product(context, left, align_right ? aligned : values[step.rhs],
+                                                            aligned);
+                    check_attention_owner(result, modeled->raw, 1, 3);
+                    split_q54_product_relinearize(result, registered.front());
+                } else if (aligned) {
                     result = context->EvalMultNoRelin(left, align_right ? aligned : values[step.rhs]);
                     aligned.reset();
-                    if (modeled) {
-                        check_attention_owner(result, modeled->raw, 1, 3);
-                    }
                     context->RelinearizeInPlace(result);
                 } else {
                     result = context->EvalMult(left, values[step.rhs]);
@@ -3999,8 +4107,8 @@ private:
     PackedPlan plan_;
 };
 
-// The generated entry remains on its existing delayed-value schedule until
-// split HYBRID arithmetic and admission are integrated.
+// The generated entry remains on its existing delayed-value schedule pending
+// split HYBRID qualification and admission.
 class Q54ModeledAttention {
 private:
     friend class GeneratedQ54Evaluator;

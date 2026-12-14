@@ -35,21 +35,54 @@ def test_delayed_attention_abi_refuses_without_touching_descriptors(role, argume
     )
 
 
-def test_q54_modeled_attention_stock_seam_is_dormant_and_checks_before_arithmetic():
+def test_q54_modeled_attention_split_product_is_dormant_and_checks_ownership():
     helper = PROVIDER.split("class Q54ModeledAttention {", 1)[1].split("\n};", 1)[0]
     assert helper.lstrip().startswith("private:\n    friend class GeneratedQ54Evaluator;")
     assert "Q54ModeledAttention" not in EVALUATOR
     assert "check_q54_modeled_attention_scales(context)" in helper
     assert "attention_.modeled, &attention_.post_drops" in helper
     evaluator = PROVIDER.split("Ciphertext<DCRTPoly> evaluate_packed_plan(", 1)[1].split("\n}", 1)[0]
-    product = evaluator.split("result = context->EvalMultNoRelin(", 1)[1]
-    assert product.index("aligned.reset()") < product.index("check_attention_owner(result, modeled->raw, 1, 3)")
-    assert product.index("check_attention_owner(result, modeled->raw, 1, 3)") < product.index(
-        "context->RelinearizeInPlace(result)"
+    product, legacy = evaluator.split("case PackedOp::Multiply:", 1)[1].split("} else if (aligned) {", 1)
+    steps = (
+        "keys.before(step_index, 0, 0);",
+        "Context::GetEvalMultKeyVector(key_tag)",
+        "registered.size() == 1",
+        "eval_q54_attention_raw_product(context, left, align_right ? aligned : values[step.rhs]",
+        "check_attention_owner(result, modeled->raw, 1, 3)",
+        "split_q54_product_relinearize(result, registered.front())",
     )
+    assert [product.index(step) for step in steps] == sorted(product.index(step) for step in steps)
+    assert "RelinearizeInPlace" not in product
+    assert "context->RelinearizeInPlace(result)" in legacy.split("case PackedOp::MultiplySlots:", 1)[0]
+    raw = PROVIDER.split("Ciphertext<DCRTPoly> eval_q54_attention_raw_product(", 1)[1].split("\n}", 1)[0]
+    assert raw.index("EvalMultNoRelin(left, right)") < raw.index("aligned.reset()") < raw.index(
+        "alignment_owner.expired()"
+    )
+    assert "left" not in raw.split("aligned.reset()", 1)[1]
     assert evaluator.index("uses[operand] == 1") < evaluator.index("auto fork = owner->Clone()")
     assert evaluator.index("drop_attention(fork,") < evaluator.index("owner = std::move(fork)")
     assert "unfinished Q54 modeled attention owner" in evaluator
+
+
+def test_q54_split_product_uses_active_c2_basis_and_retires_digits_before_down():
+    split = PROVIDER.split("void split_q54_product_relinearize(", 1)[1].split("\n}", 1)[0]
+    steps = (
+        "raw.use_count() == 1",
+        "active = cv[2].GetParams()",
+        "EvalKeySwitchPrecomputeCore(cv[2], key->GetCryptoParameters())",
+        "digits->size() == (towers + 26) / 27",
+        "EvalFastKeySwitchCoreExt(digits, key, active)",
+        "digits.reset()",
+        "digit_owner.expired()",
+        "component = component.ApproxModDown(",
+        "cv[0] += ba[0];",
+        "cv[1] += ba[1];",
+        "cv.resize(2);",
+    )
+    assert [split.index(step) for step in steps] == sorted(split.index(step) for step in steps)
+    assert "crypto->GettInvModpPrecon(), 0," in split
+    assert "SetFormat(" not in split
+    assert "Automorphism" not in split
 
 
 def test_q54_modeled_attention_native_scale_pins_match_public_profile():

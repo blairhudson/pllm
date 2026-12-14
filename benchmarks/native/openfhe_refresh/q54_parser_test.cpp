@@ -1560,8 +1560,8 @@ void fill_q54_ssa15_public_poly(DCRTPoly& poly, uint32_t stream) {
     }
 }
 
-Q54PublicRotationKeys q54_ssa15_public_keys(const CryptoContext<DCRTPoly>& context,
-                                           const CryptoParametersCKKSRNS& params, const std::string& tag) {
+EvalKey<DCRTPoly> q54_public_hybrid_key(const CryptoContext<DCRTPoly>& context,
+                                       const CryptoParametersCKKSRNS& params, const std::string& tag) {
     auto key = std::make_shared<EvalKeyRelinImpl<DCRTPoly>>(context);
     key->SetKeyTag(tag);
     const auto make = [&](uint32_t stream) {
@@ -1575,7 +1575,12 @@ Q54PublicRotationKeys q54_ssa15_public_keys(const CryptoContext<DCRTPoly>& conte
     };
     key->SetAVector(make(2));
     key->SetBVector(make(4));
-    return {{q54_ssa15_index, std::move(key)}};
+    return key;
+}
+
+Q54PublicRotationKeys q54_ssa15_public_keys(const CryptoContext<DCRTPoly>& context,
+                                           const CryptoParametersCKKSRNS& params, const std::string& tag) {
+    return {{q54_ssa15_index, q54_public_hybrid_key(context, params, tag)}};
 }
 
 const EvalKey<DCRTPoly>& check_q54_ssa15_key(const CryptoContext<DCRTPoly>& context,
@@ -1776,7 +1781,8 @@ void check_q54_ssa15_source(const Ciphertext<DCRTPoly>& source, const Ciphertext
 }
 
 void check_q54_ssa15_words(const CryptoParametersCKKSRNS& params, uint32_t towers,
-                          ConstCiphertext<DCRTPoly>& reference, ConstCiphertext<DCRTPoly>& candidate) {
+                          ConstCiphertext<DCRTPoly>& reference, ConstCiphertext<DCRTPoly>& candidate,
+                          const char* mismatch = "Q54 SSA15 rotation word mismatch") {
     require_q54_parity_metadata(reference, candidate);
     std::size_t compared = 0;
     for (uint32_t c = 0; c < 2; ++c) {
@@ -1788,12 +1794,166 @@ void check_q54_ssa15_words(const CryptoParametersCKKSRNS& params, uint32_t tower
             const auto& a = expected.GetElementAtIndex(t);
             const auto& b = actual.GetElementAtIndex(t);
             for (uint32_t i = 0; i < composed_ring; ++i) {
-                require(a[i] < a.GetModulus() && a[i] == b[i], "Q54 SSA15 rotation word mismatch");
+                require(a[i] < a.GetModulus() && a[i] == b[i], mismatch);
                 ++compared;
             }
         }
     }
     require(compared == std::size_t{2} * towers * composed_ring, "incomplete Q54 SSA15 output comparison");
+}
+
+void check_q54_split_product(const char* plan_path, const CryptoContext<DCRTPoly>& context) {
+#if defined(WITH_REDUCED_NOISE) || defined(WITH_OPENMP)
+    require(false, "the Q54 split product fixture requires the unreduced-noise serial build profile");
+#endif
+    static_assert(NATIVEINT == 64 && composed_ring == 131072 && std::numeric_limits<double>::is_iec559 &&
+                  std::numeric_limits<double>::digits == 53);
+    require(std::fegetround() == FE_TONEAREST && OpenFHEParallelControls.GetNumThreads() == 1,
+            "wrong Q54 split product floating point or thread profile");
+    check_no_keys(context);
+    {
+        auto provider = open_fixture(plan_path);
+        const auto plan = read_generated_q54_plan(provider, context);
+        require(provider.eof() && !provider.bad(), "Q54 split product provider did not consume exact EOF");
+        check_generated_plan(plan, context);
+        check_q54_bound_parameters(plan, context);
+        check_q54_modeled_attention_scales(context);
+        const auto check_edge = [](const PackedStep& step, uint16_t left, uint16_t right) {
+            require(step.op == PackedOp::Multiply && step.left == left && step.rhs == right && step.coefficients.empty(),
+                    "wrong Q54 split product fixture edge");
+        };
+        for (const auto& norm : plan.normalization) {
+            check_edge(norm.steps.at(7 - 1), 6, 6);
+            check_edge(norm.steps.at(56 - 1), 44, 46);
+            require(Q54DelayedRms::towers(norm, 7) == 54 && Q54DelayedRms::towers(norm, 33) == 53 &&
+                        Q54DelayedRms::towers(norm, 44) == 49 && Q54DelayedRms::towers(norm, 46) == 49 &&
+                        Q54DelayedRms::towers(norm, 56) == 48,
+                    "wrong Q54 split product RMS schedule");
+        }
+        for (const auto& attention : plan.attention) {
+            const auto modeled = remap_q54_delayed_attention(attention, q54_reordered_attention_order(), true);
+            check_edge(modeled.plan.steps.at(103 - 3), 101, 102);
+            check_edge(modeled.plan.steps.at(126 - 3), 103, 2);
+            const auto& weight = modeled.modeled.at(103 - 3);
+            const auto& weight_end = modeled.modeled.at(110 - 3);
+            const auto& fork = modeled.post_drops.at(110 - 3);
+            const auto& value = modeled.modeled.at(126 - 3);
+            require(weight.ssa == 103 && weight.left == Q54AttentionState{30, 1} &&
+                        weight.right == Q54AttentionState{28, 1} && weight.raw == Q54AttentionState{28, 2} &&
+                        weight_end.output == Q54AttentionState{27, 1} && fork.operand == 103 && fork.clone &&
+                        value.ssa == 126 && value.left == Q54AttentionState{27, 1} &&
+                        value.right == Q54AttentionState{24, 1} && value.raw == Q54AttentionState{24, 2} &&
+                        modeled.modeled.at(133 - 3).output == Q54AttentionState{23, 1},
+                    "wrong Q54 split product modeled attention schedule");
+        }
+    }  // Retire the parsed plan before making synthetic operands or key material.
+
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const std::string tag(32, 'a');
+    const auto key = q54_public_hybrid_key(context, *params, tag);
+    // Stock explicit-key EvalMult receives the original operands in their
+    // original order. Delayed sites compare the isolated product and its
+    // scheduled divisor, without replaying the intervening graph.
+    struct ProductSite {
+        uint16_t left, right, left_q, right_q;
+    };
+    for (const auto& [lhs, rhs, left_q, right_q] : std::array<ProductSite, 5>{{
+             {6, 6, 54, 54},       // RMS SSA7 same owner; divisor at SSA33.
+             {44, 46, 49, 49},    // RMS SSA56 distinct owners.
+             {101, 102, 30, 28},  // Attention SSA103 high-left; divisor at SSA110.
+             {101, 102, 27, 28},  // Counterfactual high-right; one digit at Q27.
+             {103, 2, 27, 24},    // Attention SSA126; divisor at SSA133.
+         }}) {
+        const auto make = [&](uint16_t ssa, uint16_t towers) {
+            auto value = synthetic_q54_operand(context, tag, towers);
+            for (uint32_t c = 0; c < 2; ++c)
+                fill_q54_ssa15_public_poly(value->GetElements()[c], 6 + 2 * ssa + c);
+            return value;
+        };
+        const auto left = make(lhs, left_q);
+        const auto distinct = lhs == rhs ? Ciphertext<DCRTPoly>{} : make(rhs, right_q);
+        const auto& right = distinct ? distinct : left;
+        const auto left_meta = left->CloneEmpty();
+        const auto right_meta = right->CloneEmpty();
+        const auto left_addresses = q54_drop_addresses(left);
+        const auto right_addresses = q54_drop_addresses(right);
+        const auto q = std::min(left_q, right_q);
+        const auto expected_scale = params->GetScalingFactorRealBig(54 - q);
+
+        auto reference = context->GetScheme()->EvalMult(left, right, key);
+        const bool align_right = left_q < right_q;
+        Ciphertext<DCRTPoly> aligned;
+        if (left_q != right_q) {
+            aligned = align_q54_attention_operand(context, *params, tag, align_right ? right : left,
+                                                  std::max(left_q, right_q), q);
+            require(aligned != left && aligned != right, "Q54 split product alignment reused an input");
+            const auto alias = aligned;
+            expect_refusal(context, "wrong Q54 product alignment owner", [&] {
+                eval_q54_attention_raw_product(context, align_right ? left : aligned,
+                                               align_right ? aligned : right, aligned);
+            });
+        }
+        const std::weak_ptr<CiphertextImpl<DCRTPoly>> alignment_owner = aligned;
+        auto split = eval_q54_attention_raw_product(context, aligned && !align_right ? aligned : left,
+                                                    align_right ? aligned : right, aligned);
+        require(!aligned && alignment_owner.expired(), "Q54 split product retained its alignment clone");
+        check_q54_attention_owner(context, *params, tag, split, {q, 2}, 1, 3);
+        auto retained = q54_drop_addresses(split);
+        retained.resize(2);
+        const auto* product = split.get();
+        if (lhs == rhs) {
+            const auto alias = split;
+            expect_refusal(context, "wrong Q54 product raw owner or component count",
+                           [&] { split_q54_product_relinearize(split, key); });
+        }
+        split_q54_product_relinearize(split, key);
+        require(split.get() == product && q54_drop_addresses(split) == retained,
+                "Q54 split product replaced its retained backing");
+        const auto compare = [&](uint32_t towers) {
+            check_q54_ssa15_words(*params, towers, reference, split, "Q54 split product word mismatch");
+        };
+        check_q54_attention_owner(context, *params, tag, reference, {q, 2});
+        check_q54_attention_owner(context, *params, tag, split, {q, 2});
+        compare(q);
+        if (lhs == rhs) {
+            auto& word = split->GetElements()[1].GetAllElements().back()[composed_ring - 1];
+            const auto saved = word;
+            word = saved == 0 ? NativeInteger(1) : NativeInteger(0);
+            expect_refusal(context, "Q54 split product word mismatch", [&] { compare(q); });
+            word = saved;
+        }
+        context->GetScheme()->ModReduceInternalInPlace(reference, 1);
+        context->GetScheme()->ModReduceInternalInPlace(split, 1);
+        const auto dropped = static_cast<uint16_t>(q - 1);
+        const auto reduced_scale = expected_scale / params->GetModReduceFactor(dropped);
+        check_q54_attention_owner(context, *params, tag, reference, {dropped, 1}, 1, 2, reduced_scale);
+        check_q54_attention_owner(context, *params, tag, split, {dropped, 1}, 1, 2, reduced_scale);
+        compare(dropped);
+        for (auto& component : retained)
+            component.pop_back();
+        require(q54_drop_addresses(split) == retained, "Q54 split product drop replaced retained backing");
+
+        const auto check_input = [&](const Ciphertext<DCRTPoly>& input, ConstCiphertext<DCRTPoly>& metadata,
+                                     const DropAddresses& addresses, uint16_t ssa, uint16_t towers) {
+            require_q54_parity_metadata(metadata, input);
+            require(input.use_count() == 1 && q54_drop_addresses(input) == addresses,
+                    "Q54 split product changed input ownership or backing");
+            for (uint32_t c = 0; c < 2; ++c) {
+                const auto& poly = input->GetElements()[c];
+                check_q54_ssa15_basis(poly, *params, towers, false);
+                for (uint32_t t = 0; t < towers; ++t) {
+                    const auto& limb = poly.GetElementAtIndex(t);
+                    for (uint32_t i = 0; i < composed_ring; ++i)
+                        require(limb[i].ConvertToInt() == q54_ssa15_public_word(6 + 2 * ssa + c, t, i),
+                                "Q54 split product changed input word");
+                }
+            }
+        };
+        check_input(left, left_meta, left_addresses, lhs, left_q);
+        if (distinct)
+            check_input(right, right_meta, right_addresses, rhs, right_q);
+        check_no_keys(context);
+    }
 }
 
 #ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
@@ -3015,6 +3175,7 @@ int main(int argc, char** argv) {
     const bool drop = argc == 3 && selector == "check_generated_q54_public_centered_drop";
     const bool ssa3_drop = argc == 3 && selector == "check_generated_q54_ssa3_public_drop";
     const bool ssa15_rotation = argc == 3 && selector == "check_generated_q54_ssa15_rotation";
+    const bool split_product = argc == 3 && selector == "check_generated_q54_split_product";
 #ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
     const bool ssa15_allocations = argc == 3 && selector == "check_generated_q54_ssa15_allocations";
     const bool rms_allocations = argc == 3 && selector == "check_generated_q54_rms_allocations";
@@ -3034,13 +3195,15 @@ int main(int argc, char** argv) {
     const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
     const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
     if (!parser && !delayed && !reordered && !drop && !ssa3_drop && !ssa15_rotation && !ssa15_allocations &&
-            !odd_root && !rms_alignment && !rms_rounding && !rms_allocations && !prefix && !tail && !reply) {
+            !split_product && !odd_root && !rms_alignment && !rms_rounding && !rms_allocations &&
+            !prefix && !tail && !reply) {
         std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_delayed_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_reordered_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_public_centered_drop PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_ssa3_public_drop PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_ssa15_rotation PROVIDER_PLAN\n"
+                     "       q54-parser check_generated_q54_split_product PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_odd_root_bound\n"
                      "       q54-parser check_generated_q54_rms_alignment PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_rms_rounding PROVIDER_PLAN\n"
@@ -3087,6 +3250,8 @@ int main(int argc, char** argv) {
                 check_q54_ssa3_public_drop(argv[2], context);
             } else if (ssa15_rotation || ssa15_allocations) {
                 check_q54_ssa15_rotation(argv[2], context);
+            } else if (split_product) {
+                check_q54_split_product(argv[2], context);
 #ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
             } else if (rms_allocations) {
                 check_q54_rms_allocations(argv[2], context);

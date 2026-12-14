@@ -56,7 +56,7 @@ _OWNERSHIP_PINS = (
     ("struct PackedPostDrop {", "\nuint32_t admit_packed_liveness(",
      "6f6add6482b9747e73e8fd5637984403798f16d1bddb632fcbf9e2d0de0ebda5"),
     ("struct Q54AttentionState {", "\nCiphertext<DCRTPoly> evaluate_packed_plan(",
-     "b674879ce1db8cfc714350872901f07fba655c47694e579470f61a0ac62ea3b0"),
+     "adabc76a628adf5d5489eefdf3372631c831a65f5c7c99b00013d1f8261b1319"),
     ("void check_q54_modeled_attention_scales(", "\n}};\n\nQ54ReorderedAttention",
      "dba716cacacf1330407779c5e098f5a71e407ff0998799988e0a469684569019"),
     ("Q54ReorderedAttention remap_q54_delayed_attention(", "\n}",
