@@ -183,3 +183,15 @@ def test_rms_centered_borrow_shares_arena_and_reuses_precharged_budget():
     assert "tails == RmsTails{product_ids[0][48], product_ids[1][48]}" in fixture
     assert "alloc::limb_id(std::addressof(limb.GetValues()[0]), true) != product_ids[component][i]" in fixture
     assert "arena.cleared()" in fixture
+
+
+def test_upstream_qkv_baby_publishes_successor_before_moving_predecessor_to_drop():
+    fixture = (NATIVE / "q54_parser_upstream_allocations.inc").read_text()
+    baby = fixture.split('run.rotate("qkv_baby_rotate", 46, 4, run.owner(7), next, false);', 1)[1]
+    baby = baby.split("\n    }", 1)[0]
+    # Publication covers resident slots only. The Q46 predecessor must still
+    # be in slot 7, then enter the drop as scratch while slot 6 stays resident.
+    assert baby.index("run.publish(next, 6);") < baby.index("auto raw = std::move(run.owner(7));")
+    assert baby.index("auto raw = std::move(run.owner(7));") < baby.index(
+        'run.drop("qkv_baby_drop", 46, raw, true);'
+    ) < baby.index("run.publish(raw, 7);")

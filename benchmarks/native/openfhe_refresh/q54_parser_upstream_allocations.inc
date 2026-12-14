@@ -577,8 +577,9 @@ void check_q54_upstream_allocations(const CryptoContext<DCRTPoly>& context, cons
         run.owner(7) = run.operand(46, 2);
         Ciphertext<DCRTPoly> next;
         run.rotate("qkv_baby_rotate", 46, 4, run.owner(7), next, false);
-        auto raw = std::move(run.owner(7));
+        // Publication covers both resident owners before the predecessor becomes drop scratch.
         run.publish(next, 6);
+        auto raw = std::move(run.owner(7));
         run.drop("qkv_baby_drop", 46, raw, true);
         run.publish(raw, 7);
     }
