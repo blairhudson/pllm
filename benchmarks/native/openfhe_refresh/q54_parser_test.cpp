@@ -2318,6 +2318,42 @@ constexpr std::array<Q54RotationFixtureCase, 15> q54_modeled_rotation_cases{{
     {127, 4, 1, 24, 2}, {132, 4, 4, 24, 2},
 }};
 
+template <std::size_t N>
+void check_q54_modeled_rotation_coverage(const PackedPlan& plan,
+                                         const std::vector<Q54ModeledAttentionRecord>& records,
+                                         const std::array<Q54RotationFixtureCase, N>& cases) {
+    using Shape = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>;  // shift, count, Q, degree
+    std::map<uint16_t, Shape> rotations;
+    unsigned physical_steps = 0;
+    require(records.size() == plan.steps.size(), "wrong Q54 modeled rotation census layout");
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        const auto& step = plan.steps[i];
+        if (step.op != PackedOp::Rotate) {
+            continue;
+        }
+        const auto& record = records[i];
+        const auto count = physical_rotation_count(step.rhs, true);
+        require(step.rhs % count == 0 && record.left == record.raw && record.output == record.raw &&
+                    step.towers == record.raw.towers, "wrong Q54 modeled rotation census state");
+        require(rotations.emplace(record.ssa, Shape{step.rhs / count, count, record.raw.towers, record.raw.degree}).second,
+                "duplicate Q54 modeled rotation site");
+        physical_steps += count;
+    }
+    require(rotations.size() == 27 && physical_steps == 43, "wrong Q54 modeled rotation census size");
+
+    std::set<Shape> tested;
+    for (const auto& [ssa, shift, count, q, degree] : cases) {
+        const Shape shape{shift, count, q, degree};
+        const auto rotation = rotations.find(ssa);
+        require(rotation != rotations.end() && rotation->second == shape && tested.insert(shape).second,
+                "wrong Q54 modeled rotation fixture edge");
+    }
+    for (const auto& rotation : rotations) {
+        require(tested.count(rotation.second), "missing Q54 modeled rotation fixture shape");
+    }
+    require(tested.size() == 15, "wrong Q54 modeled rotation fixture shape count");
+}
+
 void check_q54_attention_key_swaps(const CryptoContext<DCRTPoly>& context, const std::string& tag) {
     AutomorphismKeys registry;
     AttentionRotationWitnesses loaded;
@@ -2350,33 +2386,30 @@ void check_q54_attention_key_swaps(const CryptoContext<DCRTPoly>& context, const
 }
 
 void check_q54_modeled_rotations(const char* plan_path, const CryptoContext<DCRTPoly>& context) {
-#if defined(WITH_REDUCED_NOISE) || defined(WITH_OPENMP)
-    require(false, "the Q54 modeled rotation fixture requires the unreduced-noise serial build profile");
-#endif
-    static_assert(NATIVEINT == 64 && composed_ring == 131072 && std::numeric_limits<double>::is_iec559 &&
-                  std::numeric_limits<double>::digits == 53);
+    check_q54_modeled_attention_profile(context);
     check_no_keys(context);
-    require(std::fegetround() == FE_TONEAREST && OpenFHEParallelControls.GetNumThreads() == 1,
-            "wrong Q54 modeled rotation floating point or thread profile");
     {
         auto provider = open_fixture(plan_path);
         const auto plan = read_generated_q54_plan(provider, context);
         require(provider.eof() && !provider.bad(), "Q54 modeled rotation provider did not consume exact EOF");
         check_generated_plan(plan, context);
         check_q54_bound_parameters(plan, context);
-        check_q54_modeled_attention_scales(context);
         for (const auto& attention : plan.attention) {
             const auto modeled = remap_q54_delayed_attention(attention, q54_reordered_attention_order(), true);
-            for (const auto& [ssa, shift, count, q, degree] : q54_modeled_rotation_cases) {
-                const auto& step = attention.steps.at(ssa - 3);
-                const auto record = std::find_if(modeled.modeled.begin(), modeled.modeled.end(),
-                                                 [ssa = ssa](const auto& row) { return row.ssa == ssa; });
-                const Q54AttentionState state{q, degree};
-                require(step.op == PackedOp::Rotate && step.rhs == shift * count &&
-                            physical_rotation_count(step.rhs, true) == count && record != modeled.modeled.end() &&
-                            record->left == state && record->raw == state && record->output == state,
-                        "wrong Q54 modeled rotation fixture edge");
-            }
+            check_q54_modeled_rotation_coverage(modeled.plan, modeled.modeled, q54_modeled_rotation_cases);
+
+            std::array<Q54RotationFixtureCase, q54_modeled_rotation_cases.size() - 1> missing_shape{};
+            std::copy_n(q54_modeled_rotation_cases.begin(), missing_shape.size(), missing_shape.begin());
+            expect_refusal(context, "missing Q54 modeled rotation fixture shape", [&] {
+                check_q54_modeled_rotation_coverage(modeled.plan, modeled.modeled, missing_shape);
+            });
+            auto duplicate_site = modeled.modeled;
+            // SSA8 and SSA6 both use one shift-64 step at degree-two Q43.
+            // Duplicating SSA6 preserves counts and the aggregate shape set.
+            duplicate_site.at(8 - 3).ssa = duplicate_site.at(6 - 3).ssa;
+            expect_refusal(context, "duplicate Q54 modeled rotation site", [&] {
+                check_q54_modeled_rotation_coverage(modeled.plan, duplicate_site, q54_modeled_rotation_cases);
+            });
         }
     }  // Release the parsed plan before creating synthetic fixture operands.
     const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());

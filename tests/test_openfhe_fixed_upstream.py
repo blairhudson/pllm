@@ -1086,9 +1086,18 @@ def test_q54_delayed_native_arithmetic_seam_stays_private_and_pinned():
     assert "const bool drop_delayed = raw && ssa == 133;" in evaluator
     assert evaluator.count("ModReduceInternalInPlace(result, 1)") == 1
     assert evaluator.index("check_raw(values[step.rhs])") < evaluator.index("context->EvalAdd(left")
-    repeat = evaluator.split("for (unsigned i = 1; i < count; ++i) {", 1)[1].split("const bool drop_delayed", 1)[0]
-    assert repeat.index("context->EvalRotate(result, step.rhs / count)") < repeat.index("check_raw(result)")
-    assert (evaluator.index("result.use_count() == 1")
+    rotate = evaluator.split("case PackedOp::Rotate: {", 1)[1].split("case PackedOp::AddSlots:", 1)[0]
+    split, legacy = rotate.split("keys.before(step_index, 0, step.rhs / count)", 1)
+    loop = "for (unsigned i = 1; i < count; ++i) {"
+    repeat = split.split(loop, 1)[1]
+    assert (repeat.index("split_q54_rotation(result, key, index)")
+            < repeat.index("check_attention_owner(next, modeled->raw)")
+            < repeat.index("result = std::move(next)"))
+    repeat = legacy.split(loop, 1)[1]
+    assert (repeat.index("keys.before(step_index, i, step.rhs / count)")
+            < repeat.index("context->EvalRotate(result, step.rhs / count)")
+            < repeat.index("check_raw(result)"))
+    assert (evaluator.index('result.use_count() == 1, "wrong Q54 delayed evaluator result owner"')
             < evaluator.index("ModReduceInternalInPlace(result, 1)")
             < evaluator.index("result->GetScalingFactor() == product_scale / prime")
             < evaluator.index("result->SetScalingFactor(scale)")
@@ -1114,15 +1123,16 @@ def test_q54_attention_key_witness_stays_private_and_spool_bound():
     assert "std::weak_ptr<T> owner_" in witness and ".lock()" not in witness
 
     keys = source.split("class ContinuationKeys {", 1)[1].split("\n};", 1)[0]
-    assert source.count("require_loaded_attention_keys(") == 2
+    assert source.count("require_loaded_attention_keys(") == 4
     assert keys.index("private:") < keys.index("void require_loaded_attention_keys(")
     phase = keys.split("void require_attention_phase(", 1)[1].split("\n    }", 1)[0]
     for guard in ("attention_phase_ == phase", "phase * stages", "context == context_"):
         assert guard in phase
     check = keys.split("void require_loaded_attention_keys(", 1)[1].split("\n    }", 1)[0]
     for guard in ("require_attention_phase(context, phase)", "context->FindAutomorphismIndex(4)",
-                  "loaded_relin_.matches(relin_key, 1)", "loaded_attention_rotation_.matches(rotation->second, 1)",
-                  "rotation->second->GetKeyTag() == tag()"):
+                  "loaded_relin_.matches(relin_key, 1)", "relin_key->GetKeyTag() == tag()",
+                  "loaded_attention_rotations_.size() == q54_attention_shifts.size()",
+                  "require_spooled_attention_rotation(*registered, loaded_attention_rotations_, context, tag(), index)"):
         assert guard in check
     # Address equality alone admits a foreign control block; matching
     # control blocks alone still admits extra strong owners.
@@ -1141,7 +1151,7 @@ def test_q54_attention_key_witness_stays_private_and_spool_bound():
     assert "replace_registry(desired);" in replace
     registry = keys.split("void replace_registry(", 1)[1].split("\n    }", 1)[0]
     assert registry.index("spool_.load(id)") < registry.index("loaded_relin_.record(key)")
-    assert registry.index("spool_.load(id)") < registry.index("loaded_attention_rotation_.record(key)")
+    assert registry.index("spool_.load(id)") < registry.index("loaded_attention_rotations_[id].record(key)")
     ingress = (native / "eval_key_ingress.cpp").read_text().split("KeySpool::Key KeySpool::load(", 1)[1]
     assert ingress.index("hash.finish() == record.digest") < ingress.index("return key;")
 
@@ -1165,8 +1175,9 @@ def test_q54_repack_handoff_uses_verified_lexical_lineage():
     assert "std::shared_ptr" not in evaluator
     prefix = evaluator.split("Ciphertext<DCRTPoly> evaluate_prefix(", 1)[1].split("\n    }", 1)[0]
     assert (prefix.index("Q54RequestOperand::Source, &source")
-            < prefix.index("const PhaseLineage lineage{session, plan_.attention.at(phase), phase, source}")
-            < prefix.index("evaluate_modeled_projection(lineage, std::move(input))")
+             < prefix.index("const PhaseLineage lineage{session, plan_.attention.at(phase), phase, source}")
+             < prefix.index("if (session.rms_audit)")
+             < prefix.index("evaluate_modeled_projection(lineage, std::move(input))")
             < prefix.index("evaluate_modeled_attention(lineage, std::move(operands), read_skip)")
             < prefix.index("evaluate_packed_prefix(lineage, std::move(input), read_skip)")
             < prefix.index("bind_q54_reply_inputs(lineage.source, *skip)"))

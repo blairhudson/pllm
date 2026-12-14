@@ -1,6 +1,7 @@
 """CPU source and public-profile checks for the generated Q54 projection."""
 
 import re
+from dataclasses import replace
 from pathlib import Path
 from struct import unpack_from
 
@@ -17,6 +18,7 @@ from examples.benchmarks import openfhe_q54_measurement as measurement
 NATIVE = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
 HEADER = (NATIVE / "q54_projection.h").read_text()
 PROVIDER = (NATIVE / "provider_probe.cpp").read_text()
+PARSER = (NATIVE / "q54_parser_test.cpp").read_text()
 HELPER = PROVIDER.split("class Q54ModeledProjection {", 1)[1].split("\n};", 1)[0]
 EVALUATOR = PROVIDER.split("class GeneratedQ54Evaluator {", 1)[1].split("\n};", 1)[0]
 
@@ -35,12 +37,28 @@ def test_delayed_attention_abi_refuses_without_touching_descriptors(role, argume
     )
 
 
-def test_q54_modeled_attention_split_product_is_dormant_and_checks_ownership():
+def test_q54_modeled_attention_split_product_checks_ownership():
     helper = PROVIDER.split("class Q54ModeledAttention {", 1)[1].split("\n};", 1)[0]
     assert helper.lstrip().startswith("private:\n    friend class GeneratedQ54Evaluator;")
-    assert "Q54ModeledAttention" not in EVALUATOR
-    assert "check_q54_modeled_attention_scales(context)" in helper
-    assert "attention_.modeled, &attention_.post_drops" in helper
+    assert EVALUATOR.count("Q54ModeledAttention") == 1
+    steps = (
+        "keys.require_loaded_attention_keys(context_, phase)",
+        "check_q54_attention_owner(context_, *crypto, tag, query, score)",
+        "check_q54_attention_owner(context_, *crypto, tag, resident.key, score)",
+        "check_q54_attention_owner(context_, *crypto, tag, resident.value, value)",
+        "!resident.negative_anchor && query != resident.key && query != resident.value",
+        "resident.key != resident.value",
+        "inputs.push_back(std::move(query))",
+        "inputs.push_back(resident.key)",
+        "inputs.push_back(resident.value)",
+        "evaluate_packed_plan(",
+        "attention_.modeled, &attention_.post_drops",
+        "Q54AttentionKeyBinding{keys, phase}",
+        "check_q54_attention_owner(context_, *crypto, tag, activation, {q54_block.residual_towers() + 1, 1})",
+        "resident.key.use_count() == 1 && resident.value.use_count() == 1",
+    )
+    for step in steps:
+        _, helper = helper.split(step, 1)
     evaluator = PROVIDER.split("Ciphertext<DCRTPoly> evaluate_packed_plan(", 1)[1].split("\n}", 1)[0]
     product, legacy = evaluator.split("case PackedOp::Multiply:", 1)[1].split("} else if (aligned) {", 1)
     steps = (
@@ -124,10 +142,83 @@ def test_q54_modeled_attention_native_scale_pins_match_public_profile():
     ]
 
 
-@pytest.mark.parametrize("phase", range(3))
-def test_q54_modeled_attention_rotation_order_and_fork_match_joint_census(phase):
+def test_q54_modeled_rotation_fixture_and_private_evaluator_share_serial_profile():
+    profile = PROVIDER.split("void check_q54_modeled_attention_profile(", 1)[1].split("\n}", 1)[0]
+    assert re.search(
+        r"#if defined\(WITH_REDUCED_NOISE\) \|\| defined\(WITH_OPENMP\)\s+require\(false,", profile
+    )
+    assert "OpenFHEParallelControls.GetNumThreads() == 1" in profile
+    assert "check_q54_modeled_attention_scales(context)" in profile
+    evaluator = PROVIDER.split("class Q54ModeledAttention {", 1)[1].split("\n};", 1)[0]
+    assert evaluator.index("check_q54_modeled_attention_profile(context)") < evaluator.index(
+        "remap_q54_delayed_attention("
+    )
+    fixture = PARSER.split("void check_q54_modeled_rotations(", 1)[1].split("\n}", 1)[0]
+    assert fixture.index("check_q54_modeled_attention_profile(context)") < fixture.index("open_fixture(plan_path)")
+    assert fixture.index("for (const auto& attention : plan.attention)") < fixture.index(
+        "check_q54_modeled_rotation_coverage(modeled.plan, modeled.modeled, q54_modeled_rotation_cases)"
+    ) < fixture.index("run_q54_rotation_pair(")
+
+
+def _native_rotation_tables():
     native_rotations = PROVIDER.split("q54_attention_rotations{{", 1)[1].split("}};", 1)[0]
     pins = [tuple(map(int, match)) for match in re.findall(r"\{(\d+), (\d+), (\d+)\}", native_rotations)]
+    fixture = PARSER.split("q54_modeled_rotation_cases{{", 1)[1].split("}};", 1)[0]
+    cases = [tuple(map(int, match)) for match in re.findall(r"\{(\d+), (\d+), (\d+), (\d+), (\d+)\}", fixture)]
+    return pins, cases
+
+
+def _check_rotation_shapes(pins, cases, boundaries):
+    physical = {}
+    for boundary in boundaries:
+        if boundary.site.action == "rotate":
+            assert boundary.site not in physical, "duplicate physical rotation site"
+            physical[boundary.site] = boundary
+    assert len(physical) == 43
+
+    shapes = {}
+    for ssa, count, shift in pins:
+        for substep in range(count):
+            boundary = physical.pop(measurement.Site(ssa, "rotate", substep))
+            q, remainder = divmod(dict(boundary.footprint)["basis_switch"], measurement.LIMB_BYTES)
+            assert remainder == 0 and q > 0
+            assert boundary.rotation_carry == (2 * q * measurement.LIMB_BYTES if substep + 1 < count else 0)
+            if boundary.score_state is not None:
+                assert len(boundary.score_state.basis) == q
+                degree = boundary.score_state.degree
+            else:
+                # The reciprocal and value windows defer their own product drops.
+                degree = 2 if 103 <= ssa <= 110 or 126 <= ssa <= 133 else 1
+            shape = (shift, count, q, degree)
+            assert shapes.setdefault(ssa, shape) == shape
+    assert len(shapes) == 27 and not physical
+    tested = {tuple(shape) for _, *shape in cases}
+    for ssa, *shape in cases:
+        assert shapes[ssa] == tuple(shape), "fixture representative state differs"
+    assert set(shapes.values()) <= tested, "missing modeled rotation fixture shape"
+    assert len(tested) == len(cases) == 15
+
+
+@pytest.mark.parametrize(("fault", "diagnostic"), [
+    ("missing_shape", "missing modeled rotation fixture shape"),
+    ("duplicate_single", "duplicate physical rotation site"),
+])
+def test_q54_modeled_rotation_coverage_refuses_shape_and_site_drift(fault, diagnostic):
+    pins, cases = _native_rotation_tables()
+    boundaries = list(measurement.attention_boundaries(0, 0, q28=True, delayed_score=True, joint=True))
+    if fault == "missing_shape":
+        cases.pop()
+    else:
+        # Same shape, unchanged count of physical steps.
+        index = next(i for i, b in enumerate(boundaries) if b.site == measurement.Site(8, "rotate"))
+        boundaries[index] = replace(boundaries[index], site=measurement.Site(6, "rotate"))
+    with pytest.raises(AssertionError, match=diagnostic):
+        _check_rotation_shapes(pins, cases, boundaries)
+
+
+@pytest.mark.parametrize("phase", range(3))
+def test_q54_modeled_attention_rotation_order_and_fork_match_joint_census(phase):
+    pins, cases = _native_rotation_tables()
     upstream = measurement.upstream
     wire = upstream._audit_packed_wire(measurement._attention_program(phase), "test")
     rotations = []
@@ -143,22 +234,9 @@ def test_q54_modeled_attention_rotation_order_and_fork_match_joint_census(phase)
     assert set(shifts) == {shift for _, _, shift in pins}
     assert f"case KeyStage::Attention: return {{{', '.join(map(str, shifts))}}};" in PROVIDER
 
-    parser = (NATIVE / "q54_parser_test.cpp").read_text()
-    fixture = parser.split("q54_modeled_rotation_cases{{", 1)[1].split("}};", 1)[0]
-    cases = [tuple(map(int, match)) for match in re.findall(r"\{(\d+), (\d+), (\d+), (\d+), (\d+)\}", fixture)]
-    assert {q for _, _, _, q, _ in cases} == {43, 36, 32, 28, 24}
-    assert {count for _, _, count, _, _ in cases} == {1, 2, 4}
-    assert {shift for _, shift, _, _, _ in cases} == {shift for _, _, shift in pins}
     for head, peak in enumerate((412, 389)):
         boundaries = tuple(measurement.attention_boundaries(phase, head, q28=True, delayed_score=True, joint=True))
-        physical = {b.site: b for b in boundaries if b.site.action == "rotate"}
-        for ssa, shift, count, q, degree in cases:
-            assert (ssa, count, shift) in pins
-            assert degree == (2 if ssa <= 23 or q in (28, 24) else 1)
-            for substep in range(count):
-                boundary = physical[measurement.Site(ssa, "rotate", substep)]
-                assert dict(boundary.footprint)["basis_switch"] == q * measurement.LIMB_BYTES
-                assert boundary.rotation_carry == (2 * q * measurement.LIMB_BYTES if substep + 1 < count else 0)
+        _check_rotation_shapes(pins, cases, boundaries)
         owners = {boundary.site: dict(boundary.owners) for boundary in boundaries}
         assert max(map(sum, (entry.values() for entry in owners.values()))) == peak
         assert owners[measurement.Site(18, "after_last_use")][16] == 43
@@ -234,10 +312,12 @@ def test_delayed_rms_moves_actual_gamma_into_private_head_pair():
 def test_modeled_attention_finishes_both_heads_before_bound_skip_and_checked_residual():
     modeled = EVALUATOR.split("Ciphertext<DCRTPoly> evaluate_modeled_attention(", 1)[1].split("\n    }", 1)[0]
     steps = [
+        "require(delayed_input_rms_ && lineage.session.rms_audit",
+        "const auto& keys = lineage.session.keys;",
         "HeadPair witness(*this, lineage, lineage.attention, lineage.phase, &lineage.session.keys,",
-        "const Q54DelayedValueAttention attention(context_, lineage.attention);",
+        "const Q54ModeledAttention attention(context_, lineage.attention);",
         "witness.run_modeled_head(head, queries[head], queries[1 - head], resident, tiles.front()",
-        "attention.evaluate(std::move(queries[head]), resident)",
+        "attention.evaluate(std::move(queries[head]), resident, keys, lineage.phase)",
         "accumulate_attention_output(context_, std::move(activation), q54_block, plan_.output_projection,",
         "witness.finish(0, resident);",
         "resident = {};",
@@ -265,7 +345,7 @@ def test_modeled_attention_finishes_both_heads_before_bound_skip_and_checked_res
     assert prefix.count("Q54RequestOperand::Skip") == 1
     phase = EVALUATOR.split("void evaluate_phase(", 1)[1].split("\n    }", 1)[0]
     assert (phase.index("evaluate_prefix(session, request, phase, input)")
-            < phase.index("require(!delayed_input_rms_")
+            < phase.index('require(!delayed_input_rms_, "Q54 modeled attention is not qualified for tail or reply")')
             < phase.index("evaluate_tail("))
 
 

@@ -4022,6 +4022,18 @@ void check_q54_modeled_attention_scales(const CryptoContext<DCRTPoly>& context) 
     }
 }
 
+void check_q54_modeled_attention_profile(const CryptoContext<DCRTPoly>& context) {
+#if defined(WITH_REDUCED_NOISE) || defined(WITH_OPENMP)
+    require(false, "Q54 modeled attention requires the unreduced-noise serial build profile");
+#endif
+    static_assert(NATIVEINT == 64 && composed_ring == 131072 && std::numeric_limits<double>::is_iec559 &&
+                  std::numeric_limits<double>::digits == 53);
+    require(OpenFHEParallelControls.GetNumThreads() == 1 &&
+                context->FindAutomorphismIndex(4) == q54_attention_index,
+            "wrong Q54 modeled attention thread budget or automorphism");
+    check_q54_modeled_attention_scales(context);
+}
+
 using Q54AttentionNode = std::tuple<PackedOp, uint16_t, uint16_t>;
 constexpr std::array<Q54AttentionNode, 23> q54_score_graph{{
     {PackedOp::Multiply, 0, 1}, {PackedOp::Rotate, 3, 32}, {PackedOp::Add, 3, 4},
@@ -4240,8 +4252,7 @@ private:
     PackedPlan plan_;
 };
 
-// The generated entry remains on its existing delayed-value schedule pending
-// split HYBRID qualification and admission.
+// Private to the generated delayed prefix, behind the live HeadPair claim.
 class Q54ModeledAttention {
 private:
     friend class GeneratedQ54Evaluator;
@@ -4249,25 +4260,38 @@ private:
     Q54ModeledAttention& operator=(const Q54ModeledAttention&) = delete;
 
     Q54ModeledAttention(const CryptoContext<DCRTPoly>& context, const PackedPlan& canonical)
-        : context_(context), attention_(remap_q54_delayed_attention(canonical, q54_reordered_attention_order(), true)) {
-#if defined(WITH_REDUCED_NOISE)
-        require(false, "the Q54 modeled evaluator requires the unreduced-noise build profile");
-#endif
-        check_q54_modeled_attention_scales(context);
-        require(OpenFHEParallelControls.GetNumThreads() == 1 && context->FindAutomorphismIndex(4) == 625,
-                "wrong Q54 modeled attention thread budget or automorphism");
+        : context_(context) {
+        check_q54_modeled_attention_profile(context);
+        attention_ = remap_q54_delayed_attention(canonical, q54_reordered_attention_order(), true);
         require(admit_q54_reordered_attention(attention_, 0, {1, 2}, q54_block.score_towers()) == 412 &&
                     admit_q54_reordered_attention(attention_, 1, {1, 2}, q54_block.residual_towers()) == 389,
                 "wrong Q54 modeled attention tower peak");
     }
 
     Ciphertext<DCRTPoly> evaluate(Ciphertext<DCRTPoly> query, const ResidentKV& resident,
-                                 const ContinuationKeys& keys, unsigned phase) const {
+                                  const ContinuationKeys& keys, unsigned phase) const {
         keys.require_loaded_attention_keys(context_, phase);
-        std::vector<Ciphertext<DCRTPoly>> inputs{std::move(query), resident.key, resident.value};
-        return evaluate_packed_plan(context_, attention_.plan, std::move(inputs), true, nullptr, nullptr, nullptr,
-                                    {}, nullptr, &attention_.modeled, &attention_.post_drops,
-                                    Q54AttentionKeyBinding{keys, phase});
+        const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context_->GetCryptoParameters());
+        const auto& tag = keys.tag();
+        const Q54AttentionState score{q54_block.score_towers(), 1};
+        const Q54AttentionState value{q54_block.value_towers(), 1};
+        check_q54_attention_owner(context_, *crypto, tag, query, score);
+        check_q54_attention_owner(context_, *crypto, tag, resident.key, score);
+        check_q54_attention_owner(context_, *crypto, tag, resident.value, value);
+        require(!resident.negative_anchor && query != resident.key && query != resident.value &&
+                    resident.key != resident.value, "aliased Q54 modeled attention inputs");
+        std::vector<Ciphertext<DCRTPoly>> inputs;
+        inputs.reserve(3);
+        inputs.push_back(std::move(query));
+        inputs.push_back(resident.key);
+        inputs.push_back(resident.value);
+        auto activation = evaluate_packed_plan(context_, attention_.plan, std::move(inputs), true, nullptr, nullptr,
+                                               nullptr, {}, nullptr, &attention_.modeled, &attention_.post_drops,
+                                               Q54AttentionKeyBinding{keys, phase});
+        check_q54_attention_owner(context_, *crypto, tag, activation, {q54_block.residual_towers() + 1, 1});
+        require(resident.key.use_count() == 1 && resident.value.use_count() == 1,
+                "Q54 modeled attention SSA references to resident K/V survived");
+        return activation;
     }
 
     const CryptoContext<DCRTPoly>& context_;
@@ -4598,8 +4622,7 @@ private:
             ? read_q54_request_operand(request, context_, session.confirmed.tag, phase, Q54RequestOperand::FreshResidual,
                                         &input)
             : evaluate_prefix(session, request, phase, input);
-        // This private handoff models delayed value only. The delayed score
-        // and reciprocal schedules are not implemented by this evaluator.
+        // The modeled prefix has no qualified tail or reply path.
         require(!delayed_input_rms_, "Q54 modeled attention is not qualified for tail or reply");
         evaluate_tail(session.keys, spool, phase, input, std::move(residual));
     }
@@ -4777,16 +4800,18 @@ private:
     template <typename ReadSkip>
     Ciphertext<DCRTPoly> evaluate_modeled_attention(const PhaseLineage& lineage, ModeledAttentionOperands operands,
                                                    const ReadSkip& read_skip) {
+        require(delayed_input_rms_ && lineage.session.rms_audit, "wrong Q54 modeled attention route");
         auto& queries = operands.queries;
         auto& resident = operands.resident;
+        const auto& keys = lineage.session.keys;
         HeadPair witness(*this, lineage, lineage.attention, lineage.phase, &lineage.session.keys,
                          queries[0], queries[1], resident);
-        const Q54DelayedValueAttention attention(context_, lineage.attention);
+        const Q54ModeledAttention attention(context_, lineage.attention);
         const auto rows = q54_phase_shape(lineage.phase).rows;
         std::vector<Ciphertext<DCRTPoly>> tiles(1);
         for (uint32_t head = 0; head < queries.size(); ++head) {
             witness.run_modeled_head(head, queries[head], queries[1 - head], resident, tiles.front(), [&] {
-                auto activation = attention.evaluate(std::move(queries[head]), resident);
+                auto activation = attention.evaluate(std::move(queries[head]), resident, keys, lineage.phase);
                 accumulate_attention_output(context_, std::move(activation), q54_block, plan_.output_projection,
                                             rows, head, tiles);
             });
