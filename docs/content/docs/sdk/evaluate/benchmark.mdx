@@ -11,22 +11,31 @@ validation, then delegates to `BenchmarkTarget.response(...)` and the shared
 it is not full source admission. Source, host, protocol and resource admission
 still apply in the runner. No paper, method, runtime or backend selector is added.
 
+From the repository root, check the request limits before running a benchmark.
+The example defines `run_response` but does not start a worker or load weights.
+
 ```python
 from pllm import benchmark
 from pllm.metrics import Sampling, Scenario
 from examples.papers.gkm import bounded_response
 
-experiment = bounded_response()  # 1 request, at most 32 input / 2 output tokens
-run = benchmark(
-    experiment,
-    scenario=Scenario.cold(max_output_tokens=2),
-    inputs={"prompt": "Hello"},
-    sampling=Sampling(processes=1),
-    output="target/gkm-response.json",
-)
+experiment = bounded_response()
+assert experiment.budget.requests == 1
+assert experiment.budget.max_input_tokens == 32
+assert experiment.budget.max_new_tokens == 2
+
+def run_response(output):
+    return benchmark(
+        experiment,
+        scenario=Scenario.cold(max_output_tokens=2),
+        inputs={"prompt": "Hello"},
+        sampling=Sampling(processes=1),
+        output=output,
+    )
 ```
 
-This is an invocation example, not a measured or guaranteed-admitted GKM run.
+To run it, call `run_response` with a new output path, such as
+`run_response("target/gkm-response.json")`.
 The default 512 MiB resource allowance may reject this checkpoint; the facade
 never increases it automatically. `Sampling()` defaults to **three fresh
 processes**, one repetition, zero warmups, a 300-second worker timeout and one

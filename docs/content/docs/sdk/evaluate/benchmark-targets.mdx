@@ -146,8 +146,7 @@ and relay processes retain their original, narrower memory scope.
 
 ### Guarded client-memory comparisons
 
-For an existing `BenchmarkRun` containing matched `control` and `candidate`
-cases, explicitly qualify the existing client high-water metric:
+Qualify the client high-water metric before comparing runs:
 
 ```python
 from pllm.metrics import MetricSpec
@@ -155,8 +154,12 @@ from pllm.metrics import MetricSpec
 selection = MetricSpec(
     "client.peak_rss", qualification="root_only_report_endpoint",
 )
-comparison = run.compare("control", "candidate", selection)
+assert selection.id == "client.peak_rss"
+assert selection.qualification == "root_only_report_endpoint"
 ```
+
+For a `BenchmarkRun` named `run` with matched `control` and `candidate` cases,
+call `run.compare("control", "candidate", selection)`.
 
 This requires a fresh, birth-bound, root-only client owner, completed response
 and full-state audit, matching source/body/cohort/trajectory, and the original

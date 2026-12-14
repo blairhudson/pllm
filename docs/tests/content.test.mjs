@@ -382,6 +382,11 @@ test('network deployment and continuation guides execute public SDK examples', (
 
 test('component option guides execute supported examples and cite bounded research', () => {
   const options = [
+    ...[
+      'pllm/field-float-linear/v1', 'pllm/polynomial-softmax-reference/v1',
+      'pllm/torus-lwe-identity-key-switch/v1', 'pllm/validated-matrix-code-publication/v1',
+      'pllm/two-level-coded-batch-verification/v1', 'pllm/original-dot-window/v1',
+    ].map((identity) => ['/sdk/components/', identity, null]),
     ['/sdk/components/protocols/masked-linear/', 'pllm/masked-linear', '/research/papers/slalom/'],
     ['/sdk/components/protocols/guarded-linear/', 'pllm/guarded-linear/v1', null],
     ['/sdk/components/protocols/blinded-linear/', 'pllm/blinded-linear/v1', null],
@@ -463,16 +468,25 @@ test('component option guides execute supported examples and cite bounded resear
     }
   }
   const inventory = spawnSync('uv', ['run', '--no-sync', 'python', '-c',
-    'import json; from pllm.components import list_component_classes; print(json.dumps(sorted(cls.describe().component for cls in list_component_classes())))'], {
+    'import json; from pllm.components import list_components; print(json.dumps({c.component: c.lifecycle_phase for c in list_components()}))'], {
     cwd: path.join(siteRoot, '..'), encoding: 'utf8',
+    env: { ...process.env, PYTHONPATH: path.join(siteRoot, '..', 'python') },
   });
   assert.equal(inventory.status, 0, inventory.stderr);
   const metricIds = [
     'pllm/accuracy', 'pllm/communication', 'pllm/cost', 'pllm/cpu-time/v1', 'pllm/energy',
     'pllm/latency', 'pllm/memory', 'pllm/perplexity', 'pllm/reference-agreement/v1', 'pllm/throughput',
   ];
-  assert.deepEqual([...options.map(([, identity]) => identity), ...metricIds].sort(),
-    JSON.parse(inventory.stdout), 'every built-in component must have an option guide or a metric option');
+  const registered = JSON.parse(inventory.stdout);
+  const catalog = byRoute.get('/sdk/reference/components/').content;
+  const rows = [...catalog.matchAll(/^\| `([^`]+)` \/ `[^`]+` \| ([^|]+) \|/gm)];
+  assert.deepEqual(Object.fromEntries(rows.map(([, id, phase]) => [id, phase])), registered,
+    'catalog must match the SDK lifecycle of every built-in');
+  assert.ok(byRoute.get('/sdk/components/').content.includes('](/sdk/reference/components/)'));
+  const guided = options.map(([, identity]) => identity);
+  const declarations = rows.filter(([, id, phase]) => phase === 'compile' && !guided.includes(id));
+  assert.deepEqual([...guided, ...metricIds, ...declarations.map(([, id]) => id)].sort(),
+    Object.keys(registered).sort(), 'each option needs a guide, a metric page, or a compile declaration in the catalog');
 });
 
 test('all metric option guides execute declarations without invented measurements', () => {
@@ -1082,13 +1096,20 @@ test('serving and consumer guides preserve tested integration boundaries', () =>
   for (const route of ['/learn/integrations/openai-python/', '/learn/integrations/openai-agents/']) {
     const content = byRoute.get(route).content;
     const examples = [...content.matchAll(/```python\n([^]*?)```/g)].map((match) => match[1]);
-    assert.equal(examples.length, 1, route);
-    const parsed = spawnSync(
-      'python3',
-      ['-c', 'import ast, sys; ast.parse(sys.stdin.read())'],
-      { encoding: 'utf8', input: examples[0] },
-    );
-    assert.equal(parsed.status, 0, `${route}: ${parsed.stderr}`);
+    const pythonSdk = route === '/learn/integrations/openai-python/';
+    assert.equal(examples.length, pythonSdk ? 2 : 1, route);
+    for (const [index, example] of examples.entries()) {
+      const parsed = spawnSync(
+        'python3',
+        ['-c', 'import ast, sys; ast.parse(sys.stdin.read())'],
+        { encoding: 'utf8', input: example },
+      );
+      assert.equal(parsed.status, 0, `${route} example ${index + 1}: ${parsed.stderr}`);
+    }
+    if (pythonSdk) {
+      assert.match(examples[1], /stream=True/);
+      assert.match(examples[1], /response\.output_text\.delta/);
+    }
     assert.match(content, /passes? (?:a )?repository (?:integration )?tests?/);
   }
 });
@@ -1174,7 +1195,8 @@ test('framework benchmark and offload paper separate current findings from archi
   assert.match(paper, /Ten adaptations against the prepared baseline/);
   assert.doesNotMatch(paper, /Tied Vocabulary Offload|coupled vocabulary boundary/i);
   assert.match(method, /^title: "Tied Vocabulary Offload for Private LLM Inference"/m);
-  assert.match(method, /Only one session per arm reached request 14/);
+  assert.match(method, /Request 14 was the first completed request\s+after which cumulative serial TVO traffic exceeded local placement/);
+  assert.match(method, /Only one session per placement reached the crossing/);
   const whitepaper = fs.readFileSync(path.join(root, 'paper/whitepaper.md'), 'utf8');
   const citation = fs.readFileSync(path.join(root, 'CITATION.cff'), 'utf8');
   const evidence = (name) => JSON.parse(fs.readFileSync(path.join(siteRoot, 'evidence', name), 'utf8'));

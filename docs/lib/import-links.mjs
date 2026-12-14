@@ -2,6 +2,7 @@
 
 const STDLIB = new Set(['asyncio', 'dataclasses', 'importlib', 'json', 'math', 'os', 'pathlib', 'platform', 'struct', 'tempfile', 'time', '__future__']);
 const EXTERNAL = {
+  'examples.papers.gkm': 'https://github.com/blairhudson/pllm/blob/main/examples/papers/gkm.py',
   openai: 'https://github.com/openai/openai-python',
   numpy: 'https://numpy.org/doc/stable/',
   agents: 'https://openai.github.io/openai-agents-python/',

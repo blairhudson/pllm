@@ -50,6 +50,25 @@ uv run pllm --format json components show pllm/kv-cache-eviction
 
 Concrete component classes live in capability families such as `pllm.protocols`, `pllm.preparation`, `pllm.correlation`, `pllm.quantization`, `pllm.kernels`, `pllm.metrics`, `pllm.nonlinear`, `pllm.schedulers`, `pllm.state`, `pllm.passes`, `pllm.roles`, and `pllm.verification`; model-source specializations live in `pllm.sources` outside component slots. `pllm.components` contains the generic `ComponentRef`/`ComponentDescriptor` machinery and the class-derived registry. `get(identity)` returns the registered class; `get_component(identity)` returns that class's descriptor. Python users construct a concrete class and apply it to a compatible `ModelPlan` or profile slot. Compatibility alone does not prove compiler coverage, runtime support, performance, privacy, or generation quality.
 
+## Inspect a declaration
+
+The [component catalog](/sdk/reference/components/) also lists `compile`
+declarations. These describe the pieces of a plan: sources and numeric domains,
+operators and protocols, roles, preparation and correlation, scheduling, state,
+and verification. Check the declared parameters before connecting pieces. For
+example, an encrypted KV transaction needs a ciphertext birth and a schedule;
+the schedule in turn identifies a numeric contract and a key graph.
+
+Three benchmark components expose narrower operations: `pllm/field-float-linear/v1`
+and `pllm/polynomial-softmax-reference/v1` evaluate public numeric inputs, while
+`pllm/torus-lwe-identity-key-switch/v1` measures a key switch. None supplies a
+whole-model runtime.
+
+For verification, distinguish the offline `pllm/validated-matrix-code-publication/v1`
+from the online checks `pllm/two-level-coded-batch-verification/v1` and
+`pllm/original-dot-window/v1`. Registration does not establish that a particular
+request supplied the required evidence.
+
 ## Python SDK example
 
 ```python
@@ -61,6 +80,12 @@ descriptor = get_component("pllm/kv-cache-eviction")
 assert component_class is KvCacheEviction
 assert component_class.describe() is descriptor
 assert descriptor.lifecycle_phase == "model-lowering"
+
+state = get_component("pllm/encrypted-kv-transaction/v1")
+schedule = get_component("pllm/he-level-error-schedule/v1")
+assert state.lifecycle_phase == schedule.lifecycle_phase == "compile"
+assert set(state.parameter_schema["properties"]) == {"birth", "schedule"}
+assert set(schedule.parameter_schema["properties"]) == {"numeric", "key_graph"}
 ```
 
 API: [Python SDK objects and signatures](/sdk/reference/python/pllm/#objects-and-signatures)

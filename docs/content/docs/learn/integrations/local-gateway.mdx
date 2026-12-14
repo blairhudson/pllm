@@ -19,6 +19,22 @@ loopback, and keeps the gateway in the foreground. Stop the gateway to stop its
 children. This mode validates transport and development behavior only. Because
 both provider roles run under one operator, it does not establish non-collusion.
 
+## Prepare inventory
+
+Before each SDK example, run this in a second terminal while the gateway is
+idle. Use the model and local API key configured on your gateway.
+
+```bash
+curl --fail-with-body http://127.0.0.1:8080/v1/preprocess \
+  -H 'Authorization: Bearer local' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen/Qwen2.5-0.5B-Instruct","count":128}'
+```
+
+For the prepared public model, wait for `"status": "ready"`. The row count
+must cover the tokenized prompt, including formatting, and the output budget.
+Requests fail if inventory runs short. Refill only between requests.
+
 ## Connect separate roles
 
 Create `client.toml` for the trusted gateway:

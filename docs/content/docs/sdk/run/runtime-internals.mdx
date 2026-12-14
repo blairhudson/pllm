@@ -81,8 +81,10 @@ pipeline = MaskedLinearCpu(Model.tiny(model_id="docs-tiny"))
 with build_roles(pipeline, correlation_mode="local-test") as local:
     with local.client(bundle_cache_mode="off") as client:
         assert isinstance(client, OpenAI)
+        prompt = "Keep this prompt private."
+        client.prepare_response(prompt, 2)
         stream = client.responses.create(
-            input="Keep this prompt private.",
+            input=prompt,
             max_output_tokens=2,
             stream=True,
         )

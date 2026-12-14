@@ -31,19 +31,23 @@ print(experiment.configuration_digest())
 print(experiment.to_spec())
 ```
 
-The checked-in [`examples/first_request.py`](https://github.com/blairhudson/pllm/blob/main/examples/first_request.py)
-executes this same resolution path in the test suite, and the
-[SDK configuration model](/sdk/configuration/) keeps the declaration
-inspectable without loading weights. You can inspect or export an equivalent
-checked-in JSON or YAML file:
+From the repository root, run
+[`examples/first_request.py`](https://github.com/blairhudson/pllm/blob/main/examples/first_request.py)
+to print the configuration
+digest and experiment declaration without loading weights or sending a request.
+The test suite checks that `build_experiment()` in
+[`examples/composition.py`](https://github.com/blairhudson/pllm/blob/main/examples/composition.py)
+and [`examples/pllm.yaml`](https://github.com/blairhudson/pllm/blob/main/examples/pllm.yaml)
+describe the same experiment.
 
 ```bash
+python examples/first_request.py
 pllm config show examples/pllm.yaml --format json
 pllm config export examples/pllm.yaml --output experiment.resolved.json
 ```
 
-Python configuration targets execute local code. In noninteractive use, you must
-explicitly allow them with `--trust-python`.
+The [SDK configuration model](/sdk/configuration/) also accepts Python targets.
+They execute local code, so noninteractive CLI use requires `--trust-python`.
 
 ## Lower and compose
 
