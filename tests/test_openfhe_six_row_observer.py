@@ -204,7 +204,8 @@ def test_six_row_cpu_quote_keeps_shared_reserve_cache_and_measured_peak_margin()
 
 def _generated_args():
     return SimpleNamespace(root=None, interpreter=None, checkpoint=None, generated=True, binding_only=False,
-                           generated_peak_bytes=None, fourfold_fit=False, delayed_clear=False, refined_attention=False)
+                           generated_peak_bytes=None, fourfold_fit=False, delayed_clear=False, refined_attention=False,
+                           refined_input_rms=False)
 
 
 def _mock_generated_binding(monkeypatch):
@@ -227,13 +228,14 @@ def _generated_reports():
     return early, complete
 
 
-@pytest.mark.parametrize("refined", [False, True])
-def test_delayed_controls_and_single_checkpoint_issue(monkeypatch, refined):
+@pytest.mark.parametrize("refined, refined_rms", [(False, False), (True, False), (True, True)])
+def test_delayed_controls_and_single_checkpoint_issue(monkeypatch, refined, refined_rms):
     _mock_generated_binding(monkeypatch)
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(3))
     args = _generated_args()
     args.delayed_clear = True
     args.refined_attention = refined
+    args.refined_input_rms = refined_rms
     frame = json.loads(observer._run_worker(args, time.monotonic() + 60))
     assert frame["generated_peak_bytes"] == 123
     assert frame["report"]["status"] == "delayed-clear-pass"
@@ -249,11 +251,30 @@ def test_delayed_controls_and_single_checkpoint_issue(monkeypatch, refined):
     result = json.loads(observer._run_worker(args, time.monotonic() + 60))
     if refined:
         assert result == frame["report"]
-        assert 3.8e-8 < result["rms_row_relative_l2_max"] < 4e-8
+        if refined_rms:
+            assert 1.6e-8 < result["rms_row_relative_l2_max"] < 1.8e-8
+            assert result["residual_l2_upper_max"] < 2.2e-10
+        else:
+            assert 3.8e-8 < result["rms_row_relative_l2_max"] < 4e-8
     else:
         assert result == {"status": "delayed-clear:rms-output-refusal"}
     issue.assert_called_once()
     continuation.run_roles.assert_not_called()
+
+
+def test_refined_input_rms_requires_attention_improvement(monkeypatch):
+    _mock_generated_binding(monkeypatch)
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(3))
+    args = _generated_args()
+    args.delayed_clear = args.refined_attention = args.refined_input_rms = True
+    compare = comparison.compare_delayed_clear
+
+    def ignore_refinement(*args, refined_rms=False, **kwargs):
+        return compare(*args, **kwargs)
+
+    monkeypatch.setattr(comparison, "compare_delayed_clear", ignore_refinement)
+    with pytest.raises(ValueError, match="invalid six-row observer result"):
+        observer._run_worker(args, time.monotonic() + 60)
 
 
 def test_delayed_parity_failure_is_not_a_public_numeric_refusal():
@@ -396,6 +417,13 @@ def _invoke_parent(monkeypatch, root, *mode):
     finally:
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
+
+
+def test_parent_rejects_input_refinement_without_attention(tmp_path, monkeypatch, capsysbinary):
+    with pytest.raises(SystemExit) as error:
+        _invoke_parent(monkeypatch, tmp_path, "--generated", "--delayed-clear", "--refined-input-rms")
+    assert error.value.code == 2
+    assert capsysbinary.readouterr() == (b"", b"six-row observer invocation refused\n")
 
 
 @pytest.mark.parametrize("change", [

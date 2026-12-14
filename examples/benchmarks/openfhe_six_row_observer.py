@@ -23,8 +23,8 @@ import sys
 import time
 
 
-COMMIT = "7f4efd4f1f6d9872bb025cae4e285d0ebd80d0cc"
-TREE = "b5ea8e424f3157f8856da95567e19cb57ad3c9f2"
+COMMIT = "6d0f2ed4c794dff624b56206a3ef74e4b77fdbb3"
+TREE = "79c95e3ebb83eb7991abcd40b5ebe22d258caa47"
 PYTHON = "7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d"
 VENV_CFG = "7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545"
 OBSERVER = "3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f"
@@ -37,11 +37,15 @@ MODULES = {
     "examples.benchmarks.openfhe_fixed_tail":
         "deb40ce38a12237a4776b529b23446d7ec145ed3d59d379bedb65322020d0188",
     "examples.benchmarks.openfhe_fixed_upstream":
-        "ce0092f4b7cc3b831cdc07dbb5d53c78f3732de9ad6638905b215a1911569315",
+        "2c6a7d5318a7bb9e5450b3451a115e8bba069eefb500acef46a1bafa6d5d7770",
     "examples.benchmarks.openfhe_six_row_comparison":
-        "2f0b73473d62879f378d7883217cf018cb6c140930685cc9fbedfcb00c0e4fd7",
+        "cdffb08001b96eb11812617e70287e244f09288ee74cd51242a8122a0aa8f404",
     "examples.benchmarks.openfhe_six_row_observer":
-        "575c1245be877dc64e5ee02b2164654fb43f9a7b5dfa2d224d5aaca36418724a",
+        "e46707cb4f0362838f7240f5ccbf5bd371b886afba06e48ed36ae4444c68898b",
+    "examples.benchmarks.openfhe_post_rms_domain_control":
+        "489691152dd3e66af34c2948b560443f5481a1e94638cf9099b872287909bcde",
+    "examples.benchmarks.openfhe_post_rms_replacement_control":
+        "830f832e2b63ce8cec3a9b3e61a83eb372ddb099f1345792f0675eed38f29c38",
     "examples.benchmarks.openfhe_post_mlp_gain":
         "1ea8ae473419df3acba8aafece046ccef4baf0f82502b4351c489ce2d7341c64",
     "examples.benchmarks.openfhe_packed_schedule":
@@ -49,11 +53,13 @@ MODULES = {
     "examples.benchmarks.openfhe_refresh_roles":
         "f9d65743eb910b9d492031fedf311bdd48e1b271a0d4172f19d0e846e651f302",
     "examples.benchmarks.qwen_ckks_rms_norm":
-        "14a7ecc03819909eaf6cae78d710a70d22ec70f153a56919538ef07819195cf1",
+        "fb3bb46079ad8b03da12cea8d799ba59cced6d38f8e24891b2d6841e7f4660a5",
     "pllm.runtime.benchmark_resources":
         "836840c05e9a80297aa584f00357f7a856730ac4229284780f6431959b5d4b9d",
     "pllm.runtime.ckks_diagonal_chain":
         "6695dffa967c4c58b0bd2e0f71731c61c67a961178ccfcf54b34febac7adabb1",
+    "pllm.runtime.ckks_normalization":
+        "df5aba51b5f479445cb98c1bb4296bee93460b6bb886e5de2c16a73fa2f2fb82",
     "pllm.runtime.ckks_softmax":
         "1676c9f68e0d0d065074dfb79fbbb023452d9787efc806b893b5bb6d6db69f91",
     "pllm.runtime.host_swap":
@@ -584,14 +590,23 @@ def _run_worker(args, deadline):
                 if checkpoint is not None:
                     return continuation._trained_weights(checkpoint, resources)
                 if args.refined_attention:
-                    # Repeat the negative control's input with only attention changed.
+                    # Reuse the negative control's seed for each refinement.
                     return _generated_operands(candidate, modules["numpy"], 643)
                 return candidate._generated_composition_operands()[0]
 
+            attention_only = None
+            if args.refined_input_rms:
+                if checkpoint is None:
+                    attention_only = _observe(resources, deadline, issue, source, candidate, delayed=delayed)
+                    _require(attention_only["status"] == DELAYED_PASS)
+                delayed = partial(delayed, refined_rms=True)
             result = _observe(resources, deadline, issue, source, candidate,
                               fourfold_fit=args.fourfold_fit, delayed=delayed)
             if checkpoint is None:
                 _require(result["status"] == (DELAYED_PASS if args.delayed_clear else FOURFOLD_PASS))
+                if attention_only is not None:
+                    for metric in ("residual_l2_upper_max", "rms_row_relative_l2_max"):
+                        _require(result[metric] < attention_only[metric])
             return result
         if checkpoint is not None:
             return _observe(resources, deadline, lambda: continuation._trained_weights(checkpoint, resources),
@@ -793,6 +808,7 @@ def main(*, worker_deadline=None):
     check.add_argument("--fourfold-fit", action="store_true")
     check.add_argument("--delayed-clear", action="store_true")
     parser.add_argument("--refined-attention", action="store_true")
+    parser.add_argument("--refined-input-rms", action="store_true")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--binding-only", action="store_true")
     mode.add_argument("--generated", action="store_true")
@@ -800,6 +816,8 @@ def main(*, worker_deadline=None):
     args = parser.parse_args()
     if args.refined_attention and not args.delayed_clear:
         parser.error("refined attention requires delayed clear replay")
+    if args.refined_input_rms and not args.refined_attention:
+        parser.error("refined input RMS requires refined attention")
     if args.binding_only and (args.fourfold_fit or args.delayed_clear):
         parser.error("comparison requires operands")
     if args.checkpoint is not None:

@@ -9,10 +9,10 @@ error, authenticated execution, or protected residual proof is inferred.
 ## Generated qualification command
 
 Run only on the approved Darwin host with a fresh, detached source root at
-commit `7f4efd4f1f6d9872bb025cae4e285d0ebd80d0cc`, tree
-`b5ea8e424f3157f8856da95567e19cb57ad3c9f2`. Use its ordinary Git files in place.
+commit `6d0f2ed4c794dff624b56206a3ef74e4b77fdbb3`, tree
+`79c95e3ebb83eb7991abcd40b5ebe22d258caa47`. Use its ordinary Git files in place.
 The v2 early-reduction upstream serializer has SHA-256
-`ce0092f4b7cc3b831cdc07dbb5d53c78f3732de9ad6638905b215a1911569315`.
+`2c6a7d5318a7bb9e5450b3451a115e8bba069eefb500acef46a1bafa6d5d7770`.
 Baseline RMS and attention peak live-tower counts are 634 and 402 in each phase.
 The sole extra entry, including ignored entries, must be the
 `python/pllm/_native.abi3.so` symlink to the exact installed extension beneath
@@ -27,7 +27,7 @@ observer pinned above, the generated command (once authorized) is:
 
 ```sh
 PYTHON_BIN=/Users/blairhudson/workspace/pllm/.venv/bin/python
-LAUNCHER_SHA256=e46707cb4f0362838f7240f5ccbf5bd371b886afba06e48ed36ae4444c68898b
+LAUNCHER_SHA256=a6ca210b4786475b6dba3113b5e6a5896e2dbf21d7a95c622e1f03753cdd14a9
 if printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >/dev/null 2>&1; then
   /usr/bin/env -i PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
@@ -209,6 +209,22 @@ still returned `delayed-clear:rms-output-refusal` after worker retirement
 (exit zero, empty stderr). The refusal gives neither the error magnitude
 nor a separate MLP verdict. It compares the packed RMS output with the
 dense reference on the ideal residual, so it includes upstream error.
+
+### Refined input RMSNorm control
+
+Use `--delayed-clear --refined-attention --refined-input-rms` on both
+routes after `--binding-only`. The generated run repeats the seed-643
+baseline refusal and attention-only pass. On that same input, refining
+input RMSNorm must then reduce both the maximum residual L2 upper bound
+and the maximum RMS row relative L2 while meeting all output limits.
+Use this run's own generated peak for trained admission. The trained
+invocation issues the checkpoint once and evaluates only the combined
+profile against the original limits.
+
+The degree-24 blocked Chebyshev inverse root uses the original input
+energy domain and 54 → 45 tower path. Input RMSNorm uses 101 of 128
+operations and peaks at 505 of 671 logical live towers. The post-attention
+RMSNorm check still includes upstream error.
 
 ## Six-row comparison fixture on main
 
