@@ -13,7 +13,10 @@ from hashlib import sha256
 from itertools import zip_longest
 from struct import unpack_from
 
+import numpy as np
+
 from examples.benchmarks import openfhe_q54_execution_error_energy as energy
+from examples.benchmarks import openfhe_q54_execution_error_qkv as qkv
 from examples.benchmarks import openfhe_q54_execution_error_rms_events as drops
 from examples.benchmarks import openfhe_q54_measurement as measurement
 
@@ -22,7 +25,7 @@ LIMB = measurement.LIMB_BYTES
 MIB = measurement.MIB
 HYBRID = frozenset({"digits", "digit_copy", "digit_complement", "part_p", "basis_switch"})
 ARITHMETIC = ((measurement.SCRATCH_KINDS - HYBRID) | measurement.RESERVATIONS.keys()
-              | measurement.EVALUATOR_MINIMUM.keys() | {"pre_drop"})
+               | measurement.EVALUATOR_MINIMUM.keys() | {"pre_drop", "qkv_slots"})
 KEY_COEFFICIENT_BYTES = 4 * (U.Q + U.P) * LIMB
 NORM_KEYS = frozenset({0, *energy.KEYS})  # 0 identifies relinearization.
 QKV_KEYS = frozenset({4, 32})
@@ -85,6 +88,9 @@ class Site:
     ssa: int
     stage: str
     step: int = 0
+    state: tuple[int, int] = ()
+    rotation: int = 0
+    prime: int = 0
 
 
 @dataclass(frozen=True)
@@ -114,41 +120,47 @@ class _Trace:
     def publish(self, identities):
         self.events.extend(Event(self.site, "publish", identity) for identity in identities)
 
+    def use(self, identities):
+        self.events.extend(Event(self.site, "use", identity) for identity in identities)
+
     def mode(self, action):
         self.events.append(Event(self.site, action))
 
 
-def _stock_switch(trace, q, ssa, *, rotate=False, step=0):
+def _stock_switch(trace, q, ssa, *, rotate=False, step=0, prefix="", state=(), rotation=0):
+    def site(stage):
+        trace.site = Site(ssa, prefix + stage, step, state, rotation)
+
     minima = dict(measurement._switch_footprint(q, rotate=rotate))
     down = measurement._first_down_footprint(minima)
     qp = (q + U.P) * LIMB
     digits = []
     for start in range(0, q, measurement.Q_PER_PARTITION):
-        trace.site = Site(ssa, "digit_assembly", step)
+        site("digit_assembly")
         part = min(q - start, measurement.Q_PER_PARTITION) * LIMB
         partition = trace.add("digit_copy", part)
         complement = trace.add("digit_complement", qp - part)
         digits.append(trace.add("digits", qp))
         trace.retire(complement, partition)
 
-    trace.site = Site(ssa, "extended", step)
+    site("extended")
     permutation = (trace.add("permutation", minima["permutation"]),) if rotate else ()
     extended = tuple(trace.add("extended", qp) for _ in range(2))
     outputs = []
-    for prefix, component in zip(("first", "second"), extended, strict=True):
-        trace.site = Site(ssa, f"{prefix}_basis", step)
+    for direction, component in zip(("first", "second"), extended, strict=True):
+        site(f"{direction}_basis")
         transform = (trace.add("transform", minima["transform"]),) if rotate else ()
         part_p = trace.add("part_p", minima["part_p"])
         basis = trace.add("basis_switch", minima["basis_switch"])
         trace.retire(part_p)
-        trace.site = Site(ssa, f"{prefix}_fill", step)
+        site(f"{direction}_fill")
         outputs.append(trace.add("mod_down", down["mod_down"] - LIMB))
         expression = trace.add("down_expression", down["down_expression"])
         outputs.append(trace.add("mod_down", LIMB))
         trace.retire(expression, basis, component, *transform)
         # Stock returns B before A: B's Q output survives A's complete down
         # and both digits survive both downs (no early split digit release).
-    trace.site = Site(ssa, "switch_return", step)
+    site("switch_return")
     trace.retire(*digits, *permutation)
     return tuple(outputs)
 
@@ -204,7 +216,111 @@ def _arithmetic(trace, owner, record, inputs, alignment, *, drop):
     return pair, tails
 
 
-def _events(records, ledger, ordered_drops):
+@dataclass(frozen=True)
+class Bridge:
+    tables: tuple[tuple[bool, ...], ...]
+    gamma_prime: int
+    dense_prime: int
+    dense_cap: int
+
+
+def _bridge(phase, table, dense_cap):
+    _, gamma, dense = qkv._profiles()
+    rows, _ = phase
+    U._audit_qkv_wire(table, rows)
+    if dense_cap != (2 * (11 * U.RMS_TOWERS + U.QKV_TOWERS) + U.RMS_TOWERS) * LIMB:
+        raise ValueError("existing Q54 dense coefficient reservation differs")
+    diagonals = np.frombuffer(table, "<f8", count=qkv.TILES * qkv.WIDTH**2 * rows)
+    active = diagonals.reshape(qkv.TILES, qkv.WIDTH, qkv.WIDTH * rows).any(axis=2)
+    if not active[:, -qkv.BABIES:].any(axis=1).all():
+        raise ValueError("generated Q54 QKV leading giant is empty")
+    return Bridge(tuple(tuple(map(bool, row)) for row in active), gamma.prime, dense.prime, dense_cap)
+
+
+def _bridge_events(trace, ssa, raw, bridge):
+    arm = qkv.RAW
+    qkv._check_arm(arm)
+    if arm.baby_state != (46, 2) or arm.baby_step not in QKV_KEYS or arm.giant_step not in QKV_KEYS:
+        raise ValueError("wrong raw QKV bridge state or installed key")
+    _, gamma, dense = qkv._profiles()
+    if (bridge.gamma_prime, bridge.dense_prime) != (gamma.prime, dense.prime):
+        raise ValueError("wrong QKV drop prime")
+    trace.site = Site(ssa, "qkv_enter", state=arm.baby_state)
+    fixed = tuple(trace.add(kind, size) for kind, size in measurement.RESERVATIONS.items())
+    # Move the only Norm output owner into baby zero. All eight raw owners
+    # coexist before any drop, so no raw source aliases a new Q45 owner.
+    babies = [raw]
+    for baby in range(1, qkv.BABIES):
+        trace.site = Site(ssa, "qkv_baby_input", baby, arm.baby_state, arm.baby_step)
+        trace.use(babies[-1])
+        output = _stock_switch(trace, arm.baby_state[0], ssa, rotate=True, step=baby,
+                               prefix="qkv_baby_", state=arm.baby_state, rotation=arm.baby_step)
+        # _stock_switch returns body/tail per component; group tails last.
+        ordered = (*output[::2], *output[1::2])
+        trace.site = Site(ssa, "qkv_baby_publish", baby, arm.baby_state)
+        trace.publish(ordered)
+        babies.append(ordered)
+    for baby, owner in enumerate(babies):
+        for component, tail in enumerate(owner[-2:]):
+            trace.site = Site(ssa, "qkv_baby_drop", 2 * baby + component, arm.baby_state, prime=bridge.gamma_prime)
+            trace.retire(trace.add("drop", LIMB), tail)
+        babies[baby] = owner[:-2]
+    trace.site = Site(ssa, "qkv_dense_enter", state=(45, 1))
+    slots = trace.add("qkv_slots", U.SLOTS * 8)
+    q, _ = arm.giant_state
+    tiles = []
+    for tile, active in enumerate(bridge.tables):
+        accum = ()
+        for giant in reversed(range(qkv.GIANTS)):
+            index = tile * qkv.GIANTS + giant
+            if accum:
+                trace.site = Site(ssa, "qkv_giant_input", index, arm.giant_state, arm.giant_step)
+                trace.use(accum)
+                output = _stock_switch(trace, q, ssa, rotate=True, step=index,
+                                       prefix="qkv_giant_", state=arm.giant_state, rotation=arm.giant_step)
+                trace.site = Site(ssa, "qkv_giant_replace", index, arm.giant_state)
+                trace.retire(*accum)
+                accum = (*output[::2], *output[1::2])
+                trace.publish(accum)
+            for baby in range(qkv.BABIES):
+                diagonal = giant * qkv.BABIES + baby
+                if not active[diagonal]:
+                    continue
+                trace.site = Site(ssa, "qkv_term", tile * qkv.WIDTH + diagonal, arm.giant_state)
+                trace.use(babies[baby])
+                encoding = trace.add("encoding", q * LIMB)
+                body, tails = _pair(trace, "operation_pair", q, drop=True)
+                term = body + tails
+                if accum:
+                    body, tails = _pair(trace, "operation_pair", q, drop=True)
+                    trace.retire(*accum, *term)
+                accum = body + tails
+                trace.publish(accum)
+                trace.retire(encoding)
+        if not accum:
+            raise ValueError("missing generated QKV accumulation")
+        for component, tail in enumerate(accum[-2:]):
+            trace.site = Site(ssa, "qkv_tile_drop", 2 * tile + component, arm.giant_state, prime=bridge.dense_prime)
+            trace.retire(trace.add("drop", LIMB), tail)
+        tiles.append(accum[:-2])
+    trace.site = Site(ssa, "qkv_dense_last_use")
+    for baby in babies:
+        trace.retire(*baby)
+    trace.retire(slots)
+    for tile, old in enumerate(tiles):
+        trace.site = Site(ssa, "qkv_bias", tile, (q - 1, 1))
+        bias_slots = trace.add("qkv_slots", U.SLOTS * 8)
+        encoding = trace.add("encoding", (q - 1) * LIMB)
+        trace.retire(bias_slots)
+        body, _ = _pair(trace, "operation_pair", q - 1, drop=False)
+        trace.retire(*old)
+        trace.publish(body)
+        trace.retire(encoding)
+    trace.site = Site(ssa, "qkv_exit")
+    trace.retire(*fixed)
+
+
+def _events(records, ledger, ordered_drops, *, bridge=None):
     trace = _Trace()
     # Charge the quote's maximal single streamed import at Norm entry.
     # Installed keys have their own reservation. This is a reservation
@@ -248,10 +364,17 @@ def _events(records, ledger, ordered_drops):
         else:
             alignment = tuple(e for e in ordered_drops if e.ssa == ssa and e.edge != "output")
             pair, tails = _arithmetic(trace, owner, record, inputs, alignment, drop=drop)
-        for component, tail in enumerate(tails):
-            trace.site = Site(ssa, "drop", component)
-            trace.retire(trace.add("drop", LIMB), tail)
+        if bridge is not None and ssa == terminal:
+            if (owner.before.towers, owner.before.degree, owner.after.towers, owner.after.degree) != (46, 2, 45, 1):
+                raise ValueError("wrong RMS raw bridge boundary")
+            pair += tails
+        else:
+            for component, tail in enumerate(tails):
+                trace.site = Site(ssa, "drop", component)
+                trace.retire(trace.add("drop", LIMB), tail)
         trace.site = Site(ssa, "publish")
+        if bridge is not None and ssa == terminal:
+            trace.site = Site(ssa, "raw_publish", state=qkv.RAW.baby_state)
         trace.publish(pair)
         live[ssa] = pair
         trace.site = Site(ssa, "last_use")
@@ -265,6 +388,11 @@ def _events(records, ledger, ordered_drops):
     trace.site = Site(len(records), "qkv_keys")
     # The normalized pair stays live. QKV's rotations are already installed,
     # so replace() only retires the five Norm-only keys at this handoff.
+    if bridge is not None:
+        trace.site = Site(len(records), "qkv_keys", state=qkv.RAW.baby_state)
+        trace.mode("handoff")
+        _bridge_events(trace, terminal, live.pop(terminal), bridge)
+        trace.site = Site(terminal, "qkv_return", state=(44, 1))
     trace.mode("finish")
     return tuple(trace.events)
 
@@ -275,6 +403,7 @@ class Bytes:
     arithmetic: int = 0
     hybrid: int = 0
     key_import: int = 0
+    dense_coefficients: int = 0
 
     @property
     def strict_scratch(self):
@@ -309,7 +438,8 @@ def _bucket(kind):
 
 def _maxima(left, right):
     return Bytes(max(left.live, right.live), max(left.arithmetic, right.arithmetic),
-                 max(left.hybrid, right.hybrid), max(left.key_import, right.key_import))
+                 max(left.hybrid, right.hybrid), max(left.key_import, right.key_import),
+                 max(left.dense_coefficients, right.dense_coefficients))
 
 
 def _census(events):
@@ -321,6 +451,9 @@ def _census(events):
     mode = None
     sequence = 0
     transitions = ("import", "evaluate", "finish")
+    handoff = False
+    dense_work = 0
+    dense_kinds = {"mod_down", "operation_pair", "pre_drop", "encoding"}
     seen = set()
     for event in events:
         if event.action == "allocate":
@@ -333,69 +466,96 @@ def _census(events):
             seen.add(event.backing)
             live[event.backing] = (event.kind, event.size)
             totals[bucket] += event.size
+            if event.kind in dense_kinds:
+                dense_work += event.size
         elif event.action in ("retire", "publish"):
             if event.backing not in live:
                 raise ValueError("unknown or retired RMS backing")
             kind, size = live.pop(event.backing)
             totals[_bucket(kind)] -= size
+            if kind in dense_kinds:
+                dense_work -= size
             if event.action == "publish":
-                if mode != "evaluate" or kind not in {"product_pair", "operation_pair", "mod_down"}:
+                allowed_tail = kind == "pre_drop" and (handoff or event.site.stage == "raw_publish")
+                if mode != "evaluate" or (kind not in {"product_pair", "operation_pair", "mod_down"}
+                                           and not allowed_tail):
                     raise ValueError("unsupported RMS backing transfer")
                 live[event.backing] = ("payload", size)
                 totals["live"] += size
+        elif event.action == "handoff":
+            if handoff or mode != "evaluate" or any(totals[k] for k in ("hybrid", "key_import", "arithmetic")):
+                raise ValueError("invalid raw QKV handoff")
+            handoff = True
+        elif event.action == "use":
+            if not handoff or live.get(event.backing, ("", 0))[0] != "payload":
+                raise ValueError("QKV use lacks an owned ciphertext backing")
         else:
             if (sequence >= len(transitions) or event.action != transitions[sequence]
                     or any(totals[k] for k in ("hybrid", "key_import", "arithmetic"))):
                 raise ValueError("invalid RMS transition or overlapping key import and evaluation scratch")
             mode = event.action
             sequence += 1
-        usage = Bytes(**totals)
+        # Compare the dense quote against coefficients across ownership
+        # buckets (including an encoding and ciphertext results in scratch).
+        # The shared switch work and byte-sized slot buffer are charged to
+        # their own scratch reservations, not this coefficient subtotal.
+        usage = Bytes(**totals, dense_coefficients=totals["live"] + dense_work if handoff else 0)
         peaks = _maxima(peaks, usage)
         strict = max(strict, usage.strict_scratch)
         sites[event.site] = _maxima(sites.get(event.site, Bytes()), usage)
     if mode != "finish" or not live or any(kind != "payload" for kind, _ in live.values()):
         raise ValueError("incomplete RMS scratch replay")
+    if handoff and sorted(size for _, size in live.values()) != [2 * U.QKV_TOWERS * LIMB] * qkv.TILES:
+        raise ValueError("wrong QKV output ownership")
     return peaks, strict, tuple(sites.items())
 
 
-def _replay(phase, records, ledger, ordered_drops, limits, supplied=None):
-    expected = _events(records, ledger, ordered_drops)
+def _replay(phase, records, ledger, ordered_drops, limits, supplied=None, *, bridge=None):
+    expected = _events(records, ledger, ordered_drops, bridge=bridge)
     if supplied is not None:
         for want, got in zip_longest(expected, supplied):
             if type(got) is not Event or want != got:
                 raise ValueError("RMS backing lifetime/order or transition differs from generated plan")
     peaks, strict, site_peaks = _census(expected)
     shared_fit = max(peaks.hybrid, peaks.key_import) <= limits.shared
+    live_fit = peaks.live <= limits.live and (bridge is None or peaks.dense_coefficients <= bridge.dense_cap)
     return Result(phase, tuple((owner.ssa, owner.before.towers)
                                for owner, record in zip(ledger.owners[1:], records, strict=True) if record[0] == 1),
-                  peaks.live <= limits.live and peaks.key_import <= limits.shared and strict <= limits.arithmetic,
-                  peaks.live <= limits.live and shared_fit and peaks.arithmetic <= limits.arithmetic,
+                   live_fit and peaks.key_import <= limits.shared and strict <= limits.arithmetic,
+                   live_fit and shared_fit and peaks.arithmetic <= limits.arithmetic,
                    peaks, strict, site_peaks, tuple(sorted(NORM_KEYS & QKV_KEYS)),
                    tuple(sorted(NORM_KEYS - QKV_KEYS)), tuple(sorted(QKV_KEYS - NORM_KEYS)))
 
 
-def _inputs():
+def _inputs(*, bridge=False):
     energy._check_provider()
     provider = energy.base._PROVIDER
     _check_source(provider.read_text(), _SOURCE)
     _check_source(provider.with_name("eval_key_ingress.cpp").read_text(), _KEY_SOURCE)
     candidate = U._checked_generated_candidate(*U._generated_composition_operands())
-    limits = _limits(U._sealed_continuation_quote(candidate))
+    quote = U._sealed_continuation_quote(candidate)
+    limits = _limits(quote)
+    if bridge:
+        qkv._check_source(provider.read_text())
     public = energy.parameters.public_profile()
     phases = []
-    for i, (phase, (source, plan, *_)) in enumerate(zip(U.TWO_DECODE_SHAPES, candidate.phases, strict=True)):
+    for i, (phase, (source, plan, table, *_)) in enumerate(zip(U.TWO_DECODE_SHAPES, candidate.phases, strict=True)):
         if (sha256(plan).hexdigest() != energy.PLAN_PINS[i]
                 or sha256(source.tobytes()).hexdigest() != energy.INPUT_PINS[i]):
             raise ValueError("generated RMS phase or packed wire differs")
         records = tuple(unpack_from("<HHH", record) for record in U._audit_packed_wire(plan, "RMS scratch"))
         states = energy._states(records, public, (energy.CUT,))
         ledger = energy._ledger(records, states, energy._last_uses(records))
-        phases.append((phase, records, ledger, drops._event_schedule(phase, records, public), limits))
+        schedule = (phase, records, ledger, drops._event_schedule(phase, records, public), limits)
+        phases.append((schedule, _bridge(phase, table, quote["stage_coefficient_bytes"]["qkv_dense"]))
+                      if bridge else schedule)
     return tuple(phases)
 
 
-def compare():
+def compare(*, bridge=False):
     """Check all generated phases against unchanged quote reservations."""
+    if bridge:
+        return tuple(_replay(*phase, bridge=dense) for phase, dense in _inputs(bridge=True))
     return tuple(_replay(*phase) for phase in _inputs())
 
 
@@ -414,6 +574,13 @@ def main():
                f"{sites[Site(56, 'first_fill')].live / MIB:g}/{sites[Site(56, 'publish')].live / MIB:g} MiB")
         print(f"  Norm → QKV keys: retained rotations {result.qkv_retained_keys}, "
               f"retired {len(result.qkv_retired_keys)}, imported {len(result.qkv_imported_keys)}")
+    for result in compare(bridge=True):
+        dense = [usage for site, usage in result.site_peaks if site.stage.startswith("qkv_")]
+        print(f"{result.phase} raw QKV bridge: strict fit={result.strict_fits}, split fit={result.split_fits}; "
+              f"QKV live={max(b.live for b in dense) / MIB:g}, "
+              f"coefficient quote={result.peaks.dense_coefficients / MIB:g}, "
+              f"arithmetic={max(b.arithmetic for b in dense) / MIB:.6f}, "
+              f"HYBRID={max(b.hybrid for b in dense) / MIB:g} MiB")
     print("Conditional CPU retained-backing model; native schedule, accounting and fit unverified.")
 
 

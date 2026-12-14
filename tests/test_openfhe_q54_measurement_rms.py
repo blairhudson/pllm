@@ -1,3 +1,4 @@
+from collections import defaultdict
 from dataclasses import replace
 
 import pytest
@@ -200,3 +201,110 @@ def test_native_source_drift_refused():
     assert changed != ingress
     with pytest.raises(ValueError, match="key transition source differs"):
         rms._check_source(changed, rms._KEY_SOURCE)
+
+
+@pytest.fixture(scope="module")
+def bridges():
+    return rms._inputs(bridge=True)
+
+
+def test_raw_bridge_all_phases_keep_dense_quote_and_scratch_buckets(bridges):
+    assert [phase[0] for phase, _ in bridges] == [(4, 4), (1, 5), (1, 6)]
+    for phase, bridge in bridges:
+        result = rms._replay(*phase, bridge=bridge)
+        assert result.relinearizations == PRODUCTS
+        assert not result.strict_fits and result.split_fits
+        assert result.strict_peak == 567 * MIB + FIXED
+        assert result.peaks == rms.Bytes(1268 * MIB, 365 * MIB + FIXED, 222 * MIB, 296 * MIB, 1123 * MIB)
+        assert (result.qkv_retained_keys, result.qkv_imported_keys) == ((4, 32), ())
+        sites = dict(result.site_peaks)
+        qkv = [usage for site, usage in sites.items() if site.stage.startswith("qkv_")]
+        assert max(usage.live for usage in qkv) == 898 * MIB
+        assert max(usage.hybrid for usage in qkv) == 198 * MIB
+        assert max(usage.arithmetic for usage in qkv) == 248 * MIB + 528 * 1024
+        assert all(not usage.key_import for usage in qkv)
+        assert sites[rms.Site(72, "qkv_keys", state=(46, 2))].live == 92 * MIB
+        assert sites[rms.Site(72, "qkv_baby_publish", 7, (46, 2))].live == 736 * MIB
+        assert sites[rms.Site(72, "qkv_dense_enter", state=(45, 1))].live == 720 * MIB
+        assert sites[rms.Site(72, "qkv_return", state=(44, 1))] == rms.Bytes(
+            176 * MIB, dense_coefficients=176 * MIB,
+        )
+    phase, bridge = bridges[0]
+    assert not rms._replay(*phase, bridge=replace(bridge, dense_cap=bridge.dense_cap - 1)).split_fits
+
+
+def test_raw_bridge_rotation_drop_and_owner_cadence(bridges):
+    phase, bridge = bridges[0]
+    events = rms._events(*phase[1:4], bridge=bridge)
+    sites = list(dict.fromkeys(event.site for event in events))
+    assert [site for site in sites if site.stage == "qkv_baby_input"] == [
+        rms.Site(72, "qkv_baby_input", step, (46, 2), 4) for step in range(1, 8)
+    ]
+    assert [site for site in sites if site.stage == "qkv_giant_input"] == [
+        rms.Site(72, "qkv_giant_input", tile * 128 + step, (45, 2), 32)
+        for tile in range(2) for step in reversed(range(127))
+    ]
+    for stage, count, state, prime in (
+        ("qkv_baby_drop", 16, (46, 2), bridge.gamma_prime),
+        ("qkv_tile_drop", 4, (45, 2), bridge.dense_prime),
+    ):
+        assert [site for site in sites if site.stage == stage] == [
+            rms.Site(72, stage, step, state, prime=prime) for step in range(count)
+        ]
+    assert not any(site == rms.Site(72, "drop") for site in sites)
+
+    backings = defaultdict(set)
+    for event in events:
+        backings[event.action, event.site.stage, event.site.step].add(event.backing)
+        backings[event.action, event.site.stage, None].add(event.backing)
+
+    def backs(action, stage, step=None):
+        return backings[action, stage, step]
+
+    raw = backs("publish", "raw_publish")
+    baby_sets = [raw] + [backs("publish", "qkv_baby_publish", step) for step in range(1, 8)]
+    dropped = backs("retire", "qkv_baby_drop")
+    held = backs("retire", "qkv_dense_last_use")
+    assert [len(owner) for owner in baby_sets] == [3] + [4] * 7
+    assert len(set.union(*baby_sets)) == 31
+    assert [len(owner & held) for owner in baby_sets] == [1] + [2] * 7
+    assert all(len(owner & dropped) == 2 for owner in baby_sets)
+    assert [backs("use", "qkv_baby_input", step) for step in range(1, 8)] == baby_sets[:-1]
+    for tile, active in enumerate(bridge.tables):
+        for diagonal, used in enumerate(active):
+            owner = baby_sets[diagonal % 8] & held if used else set()
+            assert backs("use", "qkv_term", tile * 1024 + diagonal) == owner
+
+
+@pytest.mark.parametrize("stage, action, change", [
+    ("qkv_baby_input", "use", {"rotation": -4}),
+    ("qkv_baby_drop", "retire", {"prime": 1}),
+    ("qkv_giant_input", "use", {"state": (45, 1)}),
+    ("qkv_tile_drop", "retire", {"step": 3}),
+])
+def test_raw_bridge_rejects_misbound_site(bridges, stage, action, change):
+    phase, bridge = bridges[0]
+    events = list(rms._events(*phase[1:4], bridge=bridge))
+    i = next(i for i, e in enumerate(events) if e.action == action and e.site.stage == stage)
+    events[i] = replace(events[i], site=replace(events[i].site, **change))
+    with pytest.raises(ValueError, match="backing lifetime/order"):
+        rms._replay(*phase, supplied=events, bridge=bridge)
+
+
+def test_raw_bridge_rejects_early_drop_and_extra_caller_alias(bridges):
+    phase, bridge = bridges[0]
+    events = list(rms._events(*phase[1:4], bridge=bridge))
+    last_baby = next(i for i, e in enumerate(events) if e.site.stage == "qkv_baby_publish" and e.site.step == 7)
+    first_drop = next(i for i, e in enumerate(events) if e.site.stage == "qkv_baby_drop")
+    early = list(events)
+    early[last_baby:last_baby] = early[first_drop:first_drop + 3]
+    del early[first_drop + 3:first_drop + 6]
+    with pytest.raises(ValueError, match="backing lifetime/order"):
+        rms._replay(*phase, supplied=early, bridge=bridge)
+
+    source_body = next(e.backing for e in events if e.action == "publish" and e.site.stage == "raw_publish")
+    kept = [e for e in events if not (e.action == "retire" and e.backing == source_body)]
+    with pytest.raises(ValueError, match="backing lifetime/order"):
+        rms._replay(*phase, supplied=kept, bridge=bridge)
+    with pytest.raises(ValueError, match="wrong QKV output ownership"):
+        rms._census(kept)
