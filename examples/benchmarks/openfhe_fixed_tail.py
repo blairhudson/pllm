@@ -285,7 +285,7 @@ def _fixed_tail_clear(tokens, phases, gamma, weights, *, replay_residuals=None, 
         )
         mlp, _ = packed._packed_mlp_replay(source, values[-1], silu, tables, active_rows)
         terminal = np.stack((values[-1], mlp))
-        metrics = packed._mixed_terminal_report(terminal, expected, active_rows)
+        metrics = packed._terminal_metrics(terminal, expected, active_rows)
         if collect_terminal is not None:
             collect_terminal(terminal)
         report.update(metrics, rms_schedule=quote)

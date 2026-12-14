@@ -68,7 +68,7 @@ from examples.benchmarks.openfhe_fixed_tail_source import (
 from examples.benchmarks.openfhe_identity_floor_42 import error_components
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
 from examples.benchmarks.openfhe_post_mlp_42 import STRIDE, WIDTH, _pack
-from examples.benchmarks.openfhe_post_mlp_gain import MIXED_PHASES, _mixed_terminal_report, _records
+from examples.benchmarks.openfhe_post_mlp_gain import MIXED_PHASES, _records, _terminal_metrics
 from examples.benchmarks.openfhe_post_rms_batch import _dot, _down, _up
 from examples.benchmarks.openfhe_post_rms_certificate import _outward_float, _sqrt_bounds
 from examples.benchmarks.openfhe_post_rms_single_distractor import _add, _mul, _sub
@@ -1107,7 +1107,7 @@ def _generated_q54_report(slots, reference):
         raise ValueError("invalid generated Q54 result slots")
     phases = [
         {"prefix": prefix, "rows": rows,
-         **_mixed_terminal_report(actual, expected, rows, encrypted=True)}
+         **_terminal_metrics(actual, expected, rows, encrypted=True)}
         for (prefix, rows), actual, expected in zip(
             MIXED_PHASES, slots.reshape(3, 2, SLOTS), reference, strict=True,
         )
@@ -1319,7 +1319,7 @@ def run_generated_q54_benchmark(probe, plan_path, fixture_path, scratch_path, *,
             reference = _generated_q54_reference(staged, binding)
             if fourfold:
                 for (_, rows), actual, expected in zip(MIXED_PHASES, clear, reference, strict=True):
-                    _mixed_terminal_report(actual, expected, rows)
+                    _terminal_metrics(actual, expected, rows)
             del staged, binding, skip
             check_work()
             _check_generated_q54_disk(scratch_fd, scratch_floor)

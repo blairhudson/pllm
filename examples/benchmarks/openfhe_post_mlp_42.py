@@ -162,12 +162,13 @@ def fixture():
     }
 
 
-def resource_quote(data, plan, schedule, *, plan_copies=2):
+def resource_quote(data, plan, schedule, *, plan_copies=2, private_reply=False):
     mib = 1 << 20
     key_bytes = 4 * (54 + 20) * mib
-    # One held RMS+MLP pair overlaps phase 2; keep full allowance for both
-    # role contexts, streaming one key, HYBRID and native arithmetic scratch.
-    retained = RMS_TOWERS + TERMINAL_TOWERS
+    # Keep full allowance for both role contexts, streaming one key, HYBRID
+    # and native arithmetic scratch. Only the spooled arm retires prior pairs.
+    pair_towers = RMS_TOWERS + TERMINAL_TOWERS
+    retained = 0 if private_reply else pair_towers
     rms_live = max(q["live_towers"] for q in schedule["rms"])
     # Dense: eight baby operands, up to three accumulators/terms, and a held
     # gate. SiLU also retains RMS and up. The skip is read at terminal add.
@@ -188,6 +189,39 @@ def resource_quote(data, plan, schedule, *, plan_copies=2):
                        2 * (live + ENTRY_TOWERS) * mib + replay_binding),
         "reply_after_keys_retire": (416 + 320) * mib + 4 * retained * mib,
     }
+    scratch_payload = (len(ROTATIONS) + 1) * key_bytes + len(plan)
+    private = {}
+    if private_reply:
+        phase_towers = [max(q["live_towers"], dense_live, silu_live, skip_live) for q in schedule["rms"]]
+        if phase_towers != [193, 193, 193]:
+            raise ValueError("generated private reply phase quote drift")
+        pair_bytes = 2 * pair_towers * mib + 16
+        spool_bytes = len(phase_towers) * pair_bytes
+        prior_spool = spool_bytes - pair_bytes
+        # Price the whole spool as potential cache despite Darwin F_NOCACHE;
+        # charge the peak append, including the last write's cache and pair.
+        # One MiB covers both pipes, stdio/codec blocks, and bounded metadata.
+        buffers = mib
+        client_ciphertext = 2 * RMS_TOWERS * mib
+        phases["key_spooling"] += buffers
+        phases["key_import"] += prior_spool + buffers
+        phases["evaluation"] += spool_bytes + buffers
+        phases["reply_after_keys_retire"] += spool_bytes + spool_bytes + client_ciphertext + buffers
+        scratch_payload += spool_bytes
+        private = {
+            "evaluation_live_towers_per_phase": phase_towers,
+            "prior_reply_ciphertext_towers": 0,
+            "serialized_pair_towers": pair_towers,
+            "serialized_pair_bytes": pair_bytes,
+            "prior_reply_spool_bytes": prior_spool,
+            "final_reply_spool_bytes": spool_bytes,
+            "client_raw_reply_allowance_bytes": spool_bytes,
+            "client_decoded_ciphertext_allowance_bytes": client_ciphertext,
+            "private_reply_buffers_allowance_bytes": buffers,
+            "key_spool_records": len(ROTATIONS) + 1,
+            "key_spool_bytes": (len(ROTATIONS) + 1) * key_bytes,
+            "scratch_payload_bytes": scratch_payload,
+        }
     quote = refresh_memory_quote(common + max(phases.values()), 3 * len(data) + plan_copies * len(plan) + 2 * mib)
     quote["launch_available_bytes"] = max(
         CONTINUATION_LAUNCH_FLOOR, quote["launch_available_bytes"] + KEY_SPOOL_CACHE_ALLOWANCE,
@@ -201,9 +235,11 @@ def resource_quote(data, plan, schedule, *, plan_copies=2):
             max(q["live_towers"] for q in schedule["rms_with_original_retained_skip"]) + retained,
         "client_replay_ciphertext_allowance_bytes": 2 * ENTRY_TOWERS * mib,
         "replay_binding_allowance_bytes": replay_binding,
-        "additional_request_wire_bytes": 2 * (8 + 2 * ENTRY_TOWERS * mib),
-        "minimum_scratch_disk_bytes": max(TRAINED_LIVE_SCRATCH_FLOOR, (len(ROTATIONS) + 1) * key_bytes + len(plan)),
+        "additional_request_wire_bytes": (len(schedule["rms"]) if private_reply else 2) *
+                                         (8 + 2 * ENTRY_TOWERS * mib),
+        "minimum_scratch_disk_bytes": max(TRAINED_LIVE_SCRATCH_FLOOR, scratch_payload),
         "rotation_keys": ROTATIONS, "relinearization_keys": 1,
+        **private,
     }
 
 

@@ -71,6 +71,7 @@ void receive_private_reply(std::istream& wire, ReplyTranscript transcript, const
 class ReplySpool {
 public:
     explicit ReplySpool(ReplyTranscript transcript);
+    uint64_t written_bytes() const { return written_; }
     void append_pair(uint32_t phase, const RecordDigest& input, const ReplyTranscript::Encoder& encode);
     // The callback must close remaining custody and retire keys. Replayed
     // transport bytes are provisional until terminal commit and clean EOF.

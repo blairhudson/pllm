@@ -2068,7 +2068,7 @@ def test_generated_composition_replays_packed_residuals_against_dense_oracles(co
     ideal = np.asarray(_decimal_residuals(staged), dtype=np.float64)
     replayed = np.asarray(_dense_decimal(staged, skip), dtype=np.float64)
     replay_rms = tail_packed._replay_rms
-    terminal_report = tail_packed._mixed_terminal_report
+    terminal_report = tail_packed._terminal_metrics
     offset = 0
 
     def check_source(source, records, gain, rows):
@@ -2094,7 +2094,7 @@ def test_generated_composition_replays_packed_residuals_against_dense_oracles(co
         return terminal_report(actual, expected, rows)
 
     monkeypatch.setattr(tail_packed, "_replay_rms", check_source)
-    monkeypatch.setattr(tail_packed, "_mixed_terminal_report", check_terminals)
+    monkeypatch.setattr(tail_packed, "_terminal_metrics", check_terminals)
     report = upstream.generated_composition(tail_profile=tail_profile)
     assert offset == 6
     assert report["status"] == "fixed-token-pass"
@@ -2141,7 +2141,7 @@ def test_unscaled_output_projection_fails_composed_rms(in_domain, monkeypatch):
     staged, binding, skip = in_domain
     wire = upstream.serialize_candidate(staged, binding, skip)
     assert upstream.discriminate(staged, binding, skip, wire)["status"] == "deterministic-slack"
-    terminal_report = tail_packed._mixed_terminal_report
+    terminal_report = tail_packed._terminal_metrics
     observed = []
 
     def check(actual, expected, rows):
@@ -2149,7 +2149,7 @@ def test_unscaled_output_projection_fails_composed_rms(in_domain, monkeypatch):
         observed.extend(np.linalg.norm(rms - oracle, axis=0) / np.linalg.norm(oracle, axis=0))
         return terminal_report(actual, expected, rows)
 
-    monkeypatch.setattr(tail_packed, "_mixed_terminal_report", check)
+    monkeypatch.setattr(tail_packed, "_terminal_metrics", check)
     with pytest.raises(ValueError, match="mixed generated RMS exceeds output bounds"):
         upstream._composed_clear(staged, binding, skip, wire)
     assert 5e-7 < max(observed) < 5.3e-7

@@ -37,7 +37,7 @@ BLOCK_WIDE_WORKING_ALLOWANCE = 64 << 20
 # contexts, client key streaming, native operation scratch and the driver.
 COMPOSED_RSS_BASIS = (11 * 216 + 1536) << 20
 COMPOSED_NORMALIZATION_LIVE_TOWERS = 540
-COMPOSED_GAIN_ARMS = ("baseline", "pre", "post", "pre64")
+COMPOSED_GAIN_ARMS = ("baseline", "pre", "post", "pre64", "mixed-pre", "mixed-pre64")
 _GENERATED_Q54_MODE = ("--packed-inputs", "--generated-q54-v1")
 _GENERATED_Q54_FRESH_TAIL_MODE = ("--packed-inputs", "--generated-q54-fresh-tail-v1")
 _GENERATED_Q54_DIAGNOSTIC_MODE = ("--packed-inputs", "--generated-q54-fresh-tail-diagnostics-v1")
