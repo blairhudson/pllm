@@ -1,7 +1,7 @@
 """Generated delayed Q54 input RMS: conditional stock HYBRID ownership model.
 
 No OpenFHE operation runs here. The native evaluator defaults to eager drops.
-This models its opt-in delayed schedule, excluding the rounding observer.
+This models its opt-in delayed schedule with a session-long rounding audit.
 As in openfhe_q54_measurement, these are source-derived retained backings,
 not allocator capacities, native peaks, or an upper bound on RSS. NTT and
 encoder internals, vector overcapacity, metadata and allocator overhead need
@@ -23,6 +23,10 @@ from examples.benchmarks import openfhe_q54_measurement as measurement
 U = measurement.upstream
 LIMB = measurement.LIMB_BYTES
 MIB = measurement.MIB
+# Audit owns two degree-sized int64 arrays even between phases. Reserve the
+# same 16 KiB bookkeeping allowance as the parity observer, without assuming
+# their workspaces alias. The allowance is a budget, not a measured peak.
+RMS_AUDIT_BYTES = measurement.OBSERVER_BYTES
 HYBRID = frozenset({"digits", "digit_copy", "digit_complement", "part_p", "basis_switch"})
 ARITHMETIC = ((measurement.SCRATCH_KINDS - HYBRID) | measurement.RESERVATIONS.keys()
                | measurement.EVALUATOR_MINIMUM.keys() | {"pre_drop", "qkv_slots"})
@@ -536,7 +540,12 @@ def _census(events):
         # buckets (including an encoding and ciphertext results in scratch).
         # The shared switch work and byte-sized slot buffer are charged to
         # their own scratch reservations, not this coefficient subtotal.
-        usage = Bytes(**totals, dense_coefficients=totals["live"] + dense_work if handoff else 0)
+        # The session already owns Audit before Norm key import and still
+        # owns it after the QKV return. Only stage-local scratch must drain
+        # on transitions. Charge the audit once in every simultaneous sum.
+        usage = Bytes(totals["live"], totals["arithmetic"] + RMS_AUDIT_BYTES,
+                      totals["hybrid"], totals["key_import"],
+                      totals["live"] + dense_work if handoff else 0)
         peaks = _maxima(peaks, usage)
         strict = max(strict, usage.strict_scratch)
         sites[event.site] = _maxima(sites.get(event.site, Bytes()), usage)
@@ -599,6 +608,7 @@ def compare(*, bridge=False):
 
 
 def main():
+    print(f"Session RMS audit: {RMS_AUDIT_BYTES} B included in arithmetic at every site.")
     for result in compare():
         print(f"{result.phase}: {len(result.relinearizations)} relinearizations; "
               f"strict={result.strict_peak / MIB:.6f} MiB fit={result.strict_fits}; "

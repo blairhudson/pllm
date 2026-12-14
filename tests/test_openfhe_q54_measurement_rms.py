@@ -6,7 +6,8 @@ import pytest
 from examples.benchmarks import openfhe_q54_measurement_rms as rms
 
 MIB = rms.MIB
-FIXED = sum(rms.measurement.RESERVATIONS.values()) + 73 * (4 + 16)
+AUDIT = 2 * 131072 * 8 + 16 * 1024
+FIXED = sum(rms.measurement.RESERVATIONS.values()) + 73 * (4 + 16) + AUDIT
 PRODUCTS = (
     (7, 54), (37, 52), (40, 51), (42, 51), (44, 50), (46, 50), (48, 50),
     (50, 50), (52, 49), (54, 49), (56, 49), (58, 49), (71, 47),
@@ -36,8 +37,8 @@ def test_all_phases_fail_strict_and_fit_disjoint_existing_reservations(phases):
         assert all(rms.Site(ssa, stage) in sites for ssa, _ in PRODUCTS for stage in (
             "digit_assembly", "first_basis", "first_fill", "second_basis", "second_fill", "relinearize",
         ))
-        assert sites[rms.Site(0, "norm_keys")] == rms.Bytes(0, 0, 0, 296 * MIB)
-        assert sites[rms.Site(72, "qkv_keys")] == rms.Bytes(90 * MIB)
+        assert sites[rms.Site(0, "norm_keys")] == rms.Bytes(0, AUDIT, 0, 296 * MIB)
+        assert sites[rms.Site(72, "qkv_keys")] == rms.Bytes(90 * MIB, AUDIT)
         assert result.qkv_retained_keys == (4, 32)
         assert result.qkv_retired_keys == (0, 64, 256, 512, 2048)
         assert result.qkv_imported_keys == ()
@@ -226,17 +227,17 @@ def test_raw_bridge_all_phases_keep_dense_quote_and_scratch_buckets(bridges):
         qkv = [usage for site, usage in sites.items() if site.stage.startswith("qkv_")]
         assert max(usage.live for usage in qkv) == 898 * MIB
         assert max(usage.hybrid for usage in qkv) == 198 * MIB
-        assert max(usage.arithmetic for usage in qkv) == 248 * MIB + 528 * 1024
+        assert max(usage.arithmetic for usage in qkv) == 248 * MIB + 528 * 1024 + AUDIT
         assert all(not usage.key_import for usage in qkv)
         assert sites[rms.Site(72, "qkv_keys", state=(46, 2))].live == 92 * MIB
         assert sites[rms.Site(72, "qkv_baby_publish", 7, (46, 2))].live == 736 * MIB
         assert sites[rms.Site(72, "qkv_dense_enter", state=(45, 1))].live == 720 * MIB
         for tile in range(2):
             assert sites[rms.Site(72, "qkv_return", tile, (44, 1))] == rms.Bytes(
-                266 * MIB, dense_coefficients=266 * MIB,
+                266 * MIB, AUDIT, dense_coefficients=266 * MIB,
             )
         assert sites[rms.Site(72, "qkv_caller_reset", state=(45, 1))] == rms.Bytes(
-            176 * MIB, dense_coefficients=176 * MIB,
+            176 * MIB, AUDIT, dense_coefficients=176 * MIB,
         )
     phase, bridge = bridges[0]
     assert not rms._replay(*phase, bridge=replace(bridge, dense_cap=bridge.dense_cap - 1)).split_fits
