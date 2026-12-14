@@ -28,10 +28,12 @@ import stat
 from struct import pack, unpack_from
 import sys
 from time import monotonic
+from types import SimpleNamespace
 
 import numpy as np
 
 from examples.benchmarks import openfhe_post_mlp_42 as tail_control
+from examples.benchmarks import openfhe_post_mlp_gain as tail_packed
 from examples.benchmarks.openfhe_ckks_continuation import (
     CONTINUATION_LAUNCH_FLOOR,
     GENERATED_PLAN_RSS_BYTES,
@@ -45,6 +47,7 @@ from examples.benchmarks.openfhe_ckks_continuation import (
 )
 from examples.benchmarks.openfhe_fixed_tail import (
     CONTINUATION_RMS_RECORDS,
+    REDUCTION_GAIN,
     SILU_RECORDS,
     UPSTREAM_L2,
     _ContinuationTailPlan,
@@ -55,6 +58,7 @@ from examples.benchmarks.openfhe_fixed_tail import (
     _packed_rows,
     _q54_exact_ldexp,
     _q54_fourfold,
+    _q54_fourfold_rms,
     _q54_fourfold_terminals,
 )
 from examples.benchmarks.openfhe_fixed_tail_source import (
@@ -104,6 +108,7 @@ from pllm.runtime.ckks_diagonal_chain import (
     dense_projection_diagonals,
     mean_centered_attention_context,
 )
+from pllm.runtime.ckks_mlp import _dense_tiles
 from pllm.runtime.ckks_normalization import SCALED_ENERGY_RANGE
 from pllm.runtime.rotary_coefficients import default_rotary_coefficients
 
@@ -294,6 +299,13 @@ def _refined_input_inverse(a, t):
     return blocked_chebyshev(a, t, coefficients)
 
 
+def _phase_metadata(ordinal, rows, prefix):
+    start = prefix - rows
+    fields = (ordinal, rows, prefix, start, *POSITIONS[start:prefix], RMS_TOWERS, QKV_TOWERS,
+              SCORE_TOWERS, VALUE_TOWERS, CONTEXT_TOWERS, RESIDUAL_TOWERS)
+    return pack(f"<{len(fields)}H", *fields)
+
+
 def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None, refined=False, refined_rms=False):
     if refined_rms and not refined:
         raise ValueError("refined input RMS requires refined attention")
@@ -341,9 +353,7 @@ def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None, ref
         )
         residual = _pack(skip[active]).astype("<f8", copy=False).tobytes()
         phases.append((pack_rows(embeddings[active]), norm, table, program, residual))
-        metadata = (ordinal, rows, prefix, start, *POSITIONS[active], RMS_TOWERS, QKV_TOWERS,
-                    SCORE_TOWERS, VALUE_TOWERS, CONTEXT_TOWERS, RESIDUAL_TOWERS)
-        parts.extend((pack(f"<{len(metadata)}H", *metadata), norm, table, program, residual))
+        parts.extend((_phase_metadata(ordinal, rows, prefix), norm, table, program, residual))
         quotes.append({"prefix": prefix, "rows": rows, "rms_bytes": len(norm), "qkv_bytes": len(table),
                         "input_norm": rms_quote, "attention": attention_quote, "skip_bytes": len(residual)})
     parts.append(output_table)
@@ -378,6 +388,26 @@ def _plus(a, b):
 
 def _times(a, b):
     return tuple(np.where(_zero(a) | _zero(b), 0, v) for v in _mul(a, b))
+
+
+def _roll_box(box, step):
+    return tuple(np.roll(v, -step) for v in box)
+
+
+def _interval_step(values, op, left, rhs, record, *, rotations=None):
+    a = values[left]
+    if op in (0, 1):
+        return (_plus if op == 0 else _times)(a, values[rhs])
+    if op in (2, 3, 6):
+        coefficient = _point(np.frombuffer(record, dtype="<f8", offset=6))
+        return (_times if op == 3 else _plus)(a, coefficient)
+    if op == 4:
+        return -a[1], -a[0]
+    if op == 5:
+        for rotation in (rhs,) if rotations is None else rotations:
+            a = _roll_box(a, rotation)
+        return a
+    raise ValueError("fixed upstream packed opcode differs")
 
 
 def _extent(box):
@@ -540,9 +570,9 @@ def _program(data, inputs, towers, terminal, *, rows, prefix=None, value_schedul
         op, left, rhs = unpack_from("<HHH", record)
         a = values[left]
         level = levels[left]
+        result = _interval_step(values, op, left, rhs, record, rotations=None if step is None else step.rotations)
         if op in (0, 1):
             level = min(level, levels[rhs]) - (op == 1)
-            result = (_plus if op == 0 else _times)(a, values[rhs])
             if active is not None and centered is None and op == 0 and rhs == mean:
                 centered = _extent(tuple(v[active] for v in result))
                 if not np.all(_zero(result)[~active]):
@@ -551,8 +581,6 @@ def _program(data, inputs, towers, terminal, *, rows, prefix=None, value_schedul
                 if not lower <= 16 * centered[0] <= 16 * centered[1] <= upper:
                     return None, centered, denominators
         elif op in (2, 3, 6):
-            coefficient = np.frombuffer(record, dtype="<f8", offset=6)
-            result = (_times if op == 3 else _plus)(a, _point(coefficient))
             level -= op == 3
             if active is not None and op == 3 and mean is None:
                 mean = len(values)
@@ -566,13 +594,6 @@ def _program(data, inputs, towers, terminal, *, rows, prefix=None, value_schedul
                 lo, hi = denominators[-1]
                 if not 0 < lo <= hi < np.inf:
                     return None, centered, denominators
-            result = -a[1], -a[0]
-        elif op == 5:
-            result = a
-            for rotation in (rhs,) if step is None else step.rotations:
-                result = tuple(np.roll(v, -rotation) for v in result)
-        else:
-            raise ValueError("fixed upstream packed opcode differs")
         values.append(result)
         levels.append(level if step is None else len(step.output.q))
     if (levels[-1] != terminal or (active is None and rms_coordinate is None)
@@ -644,13 +665,15 @@ def discriminate(staged, binding, skip, serialized):
 
 
 def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False, early_value=False,
-                      delayed_value=False, generated_limits=True, ideal=None, check_work=None):
+                      delayed_value=False, generated_limits=True, ideal=None, check_work=None, context_cuts=None):
     # The execution-error observers bind _program to this frame and its live K/V.
     if type(serialized) is not bytes or serialized != candidate.wire:
         raise ValueError("fixed upstream profile, position, append or operand binding differs")
     digest = sha256(candidate.wire).hexdigest()
     manifest = next((tag for tag in (_REFINED_CLEAR, _REFINED_RMS_CLEAR) if serialized.startswith(tag)), None)
     refined = manifest is not None
+    if context_cuts is not None and (manifest != _REFINED_RMS_CLEAR or not delayed_value or generated_limits):
+        raise ValueError("Q54 semantic cuts require combined refined delayed replay")
     if not generated_limits:
         manifest = manifest or TailProfile.CONTINUATION_PRE64.value
         header = manifest + pack("<4H", Q, P, SCALE_BITS, 0) + bytes.fromhex(binding.sha256)
@@ -738,6 +761,10 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
             if context is None:
                 return dict(report, status="denominator-unresolved", phase=ordinal, head=head,
                             denominator_bounds=denominators), ()
+            if context_cuts is not None:
+                # The O projection only consumes part of this tile. The full
+                # Q21 ciphertext includes other token diagonals and padding.
+                context_cuts.append((rows, prefix, head, _semantic_cut_cap(context, "context")))
             checks.append({"centered_scores": scaled_centered, "denominators": denominators})
             weights = _dense_weights(output[head], np.arange(WIDTH), FEATURES, FEATURES, WIDTH)
             projected = _dot(*(v.reshape(-1, STRIDE)[:FEATURES, :rows].T for v in context),
@@ -769,10 +796,12 @@ def _generated_q54_fourfold_clear(staged, binding, candidate, fixture, *, early_
 
 
 def _fourfold_clear(staged, binding, candidate, *, early_value=False, delayed_value=False,
-                    generated_limits=True, ideal=None, check_work=None):
+                     generated_limits=True, ideal=None, check_work=None, context_cuts=None):
+    cut_options = {} if context_cuts is None else {"context_cuts": context_cuts}
     replay, boxes = _replay_candidate(staged, binding, candidate.wire, candidate, fourfold=True,
                                       early_value=early_value, delayed_value=delayed_value,
-                                      generated_limits=generated_limits, ideal=ideal, check_work=check_work)
+                                      generated_limits=generated_limits, ideal=ideal, check_work=check_work,
+                                      **cut_options)
     if generated_limits:
         if replay["sha256"] != _CLEAR_PLAN or replay["status"] != "deterministic-slack":
             raise ValueError("generated Q54 fourfold residual enclosure differs")
@@ -830,14 +859,133 @@ def _checked_delayed_value_terminals(staged, binding, candidate, fixture, *, ide
     return _compare_delayed_value_clear(staged, binding, candidate, ideal=ideal, check_work=check_work)[1]
 
 
+def _bind_refined_semantic_wire(staged, binding, candidate, check_work):
+    """Bind the replay inputs and every serialized component without copying the wire."""
+    if type(candidate.wire) is not bytes or candidate.tail_plan is None:
+        raise ValueError("invalid combined Q54 semantic wire")
+    wire = memoryview(candidate.wire)
+    cursor = 0
+
+    def consume(part):
+        nonlocal cursor
+        if type(part) is not bytes or wire[cursor:cursor + len(part)] != part:
+            raise ValueError("combined Q54 semantic wire parts differ")
+        cursor += len(part)
+
+    consume(_REFINED_RMS_CLEAR + pack("<4H", Q, P, SCALE_BITS, 0) + bytes.fromhex(binding.sha256))
+    embeddings = staged[0]  # The caller owns the descriptor snapshot used to create the candidate.
+    if not np.array_equal(candidate.embeddings, embeddings):
+        raise ValueError("combined Q54 semantic embeddings differ")
+    for ordinal, ((rows, prefix), (source, norm, table, attention, skip)) in enumerate(
+        zip(TWO_DECODE_SHAPES, candidate.phases, strict=True)
+    ):
+        if check_work is not None:
+            check_work()
+        active = embeddings[prefix - rows:prefix]
+        expected_skip = _pack(active[:, :WIDTH]).astype("<f8", copy=False).tobytes()
+        if not np.array_equal(source, pack_rows(active)) or skip != expected_skip:
+            raise ValueError("combined Q54 semantic source or skip differs")
+        for part in (_phase_metadata(ordinal, rows, prefix), norm, table, attention, skip):
+            consume(part)
+    consume(candidate.output)
+    for rms, _ in candidate.tail_plan.rms:
+        consume(rms)
+    consume(candidate.tail_plan.suffix)
+    if cursor != len(wire):
+        raise ValueError("combined Q54 semantic wire extent differs")
+
+
+def _check_semantic_box(box, label, *, rows=None):
+    lo, hi = box
+    if (any(value.shape != (SLOTS,) or not np.isfinite(value).all() for value in box)
+            or np.any(lo > hi)):
+        raise ValueError(f"invalid Q54 {label} semantic box")
+    if rows is not None and any(np.any(value.reshape(WIDTH, STRIDE)[:, rows:]) for value in box):
+        raise ValueError(f"nonzero Q54 {label} semantic padding")
+
+
+def _semantic_cut_cap(box, label, *, rows=None):
+    _check_semantic_box(box, label, rows=rows)
+    lo, hi = _extent(box)
+    return max(-lo, hi)
+
+
+def _semantic_tail_program(records, source, rows, *, affine_index=None):
+    values = [source]
+    for index, record in enumerate(records):
+        op, left, rhs = unpack_from("<HHH", record)
+        result = _interval_step(values, op, left, rhs, record)
+        _check_semantic_box(result, "tail operation")
+        if index == affine_index:
+            _check_semantic_box(result, "post-attention RMS coordinate", rows=rows)
+            lo, hi = _extent(result)
+            if op != 6 or not -1 <= lo <= hi <= 1:
+                raise ValueError("Q54 post-attention RMS coordinate outside fixed domain")
+        values.append(result)
+    return values[-1]
+
+
+def _check_refined_semantic_cuts(candidate, context_cuts, delayed_boxes, *, check_work=None):
+    """Screen the local semantic envelope; neither chain ideals nor certify encrypted slots."""
+    from examples.benchmarks.openfhe_q54_coefficient_bounds import _check_delayed_fourfold_coefficients
+
+    expected = tuple((rows, prefix, head) for rows, prefix in TWO_DECODE_SHAPES for head in range(2))
+    if tuple(cut[:3] for cut in context_cuts) != expected:
+        raise ValueError("combined Q54 semantic context cut order or coverage differs")
+    plan = candidate.tail_plan
+    silu, offset = _records(plan.suffix, 0, SILU_RECORDS)
+    tables = np.frombuffer(plan.suffix, dtype="<f8", offset=offset).reshape(3, WIDTH, WIDTH)
+    gate, up, _ = tables  # Down is already folded; the checker consumes the original suffix.
+    tiles = gate, _q54_exact_ldexp(up, 2, "up")
+    dense = SimpleNamespace(
+        encoder=SimpleNamespace(slot_count=lambda: SLOTS),
+        rotate=_roll_box,
+        multiply_plain=lambda box, coefficients: _times(box, _point(np.asarray(coefficients))),
+        add=_plus,
+    )
+    # The pre64 shift follows the affine multiply; the ×4 program
+    # removes the first two doublings and retains the affine coefficients.
+    affine = tail_packed.AFFINE_RECORD + tail_packed._gain_steps(REDUCTION_GAIN) - 2
+    normalized_caps, gated_caps = [], []
+    for (rows, prefix), (phase, box), (wire, _) in zip(TWO_DECODE_SHAPES, delayed_boxes, plan.rms, strict=True):
+        if check_work is not None:
+            check_work()
+        if (phase.rows, phase.prefix) != (rows, prefix):
+            raise ValueError("combined Q54 semantic residual cut order differs")
+        _check_semantic_box(box, "residual", rows=rows)
+        carried = tuple(_q54_exact_ldexp(endpoint, 2, "Q20 residual") for endpoint in box)
+        rms, end = _records(wire, 0, CONTINUATION_RMS_RECORDS)
+        if end != len(wire):
+            raise ValueError("combined Q54 semantic RMS extent differs")
+        normalized = _semantic_tail_program(_q54_fourfold_rms(rms), carried, rows, affine_index=affine)
+        normalized_caps.append(_semantic_cut_cap(normalized, "normalized", rows=rows))
+        gate_box, up_box = _dense_tiles(dense, normalized, tiles, rows, STRIDE, tail_packed.BABIES)
+        if _semantic_cut_cap(gate_box, "gate", rows=rows) > 1:
+            raise ValueError("Q54 gate outside the fixed SiLU interval")
+        _check_semantic_box(up_box, "up", rows=rows)
+        activated = _semantic_tail_program(silu, gate_box, rows)
+        gated_caps.append(_semantic_cut_cap(_times(activated, up_box), "gated", rows=rows))
+
+    _check_delayed_fourfold_coefficients(
+        candidate.output, tuple(phase[-1] for phase in candidate.phases), plan.suffix,
+        context_caps=tuple((a[-1], b[-1]) for a, b in zip(context_cuts[::2], context_cuts[1::2], strict=True)),
+        normalized_caps=tuple(normalized_caps), gated_caps=tuple(gated_caps), check_work=check_work,
+    )
+
+
 def _compare_delayed_value_clear(staged, binding, candidate, *, generated_limits=True, ideal=None, check_work=None):
+    combined = not generated_limits and candidate.wire.startswith(_REFINED_RMS_CLEAR)
+    if combined:
+        _bind_refined_semantic_wire(staged, binding, candidate, check_work)
     options = dict(generated_limits=generated_limits, ideal=ideal, check_work=check_work)
     ordinary, ordinary_boxes, ordinary_terminals = _fourfold_clear(staged, binding, candidate, **options)
     if check_work is not None:
         check_work()
     checks = [(phase["rms_coordinate"], phase["heads"]) for phase in ordinary["phases"]]
+    context_cuts = []
+    delayed_options = dict(options, context_cuts=context_cuts) if combined else options
     delayed, delayed_boxes, delayed_terminals = _fourfold_clear(staged, binding, candidate, delayed_value=True,
-                                                                **options)
+                                                                **delayed_options)
     if check_work is not None:
         check_work()
     if (ordinary["scaled_energy"] != delayed["scaled_energy"]
@@ -847,6 +995,8 @@ def _compare_delayed_value_clear(staged, binding, candidate, *, generated_limits
         if not all(np.array_equal(a.view(np.uint64), b.view(np.uint64)) for a, b in zip(before, after, strict=True)):
             raise ValueError("Q54 delayed value changed semantic residual boxes")
     _check_q54_clear_terminals(ordinary_terminals, delayed_terminals, "delayed value")
+    if combined:
+        _check_refined_semantic_cuts(candidate, context_cuts, delayed_boxes, check_work=check_work)
     return delayed, delayed_terminals
 
 
