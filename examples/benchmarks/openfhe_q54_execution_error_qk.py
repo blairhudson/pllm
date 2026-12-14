@@ -571,12 +571,16 @@ def _integrated_headroom(sweep):
             and tuple((row.prefix, row.row) for row in sweep.rows) == expected_rows
             and all(type(row.bound) is F and row.bound >= 0 for row in sweep.rows),
             "Q/K/V integrated head or row coverage differs")
+    require(sweep.delayed_score is True, "Q/K/V integrated requires delayed score")
+    public = WRAP.parameters.public_profile()
     checks = []
-    for head in sweep.heads:
-        require(len(head.prefix_trace) == 191 and len(head.suffix_trace) == 190
-                and tuple((check.ssa, check.towers) for check in head.suffix_trace[:3]) == WRAP.INPUTS
-                and head.cuts[2] == sweep.value_radius,
-                "Q/K/V integrated cut or wrap coverage differs")
+    for head, (source, suffix) in zip(sweep.heads, WRAP._clear_replay(), strict=True):
+        require(len(head.cuts) == len(WRAP.INPUTS) and head.cuts[2] == sweep.value_radius
+                and all(type(radius) is F and radius >= 0 for radius in head.cuts),
+                "Q/K/V integrated cut coverage differs")
+        *_, expected = WRAP._prefix_schedule(source, public, True)
+        WRAP._prefix_coverage(expected, head.prefix_trace)
+        WRAP._coverage(WRAP._suffix_schedule(suffix, q28=True, delayed_score=True), head.suffix_trace)
         checks.extend(check.headroom for check in (*head.prefix_trace, *head.suffix_trace)
                       if check.headroom is not None)
     require(checks and all(type(bits) is int and bits >= 0 for bits in checks),
@@ -641,6 +645,9 @@ def main():
     sweep = composition.sweep
     radii = (sweep.query_radius, sweep.key_radius, sweep.value_radius, composition.selected_v_radius)
     print(f"Q/eager K/resident V/selected V {tuple(ceil(v * 10**12) for v in radii)} × 1e-12.")
+    prefix_checks = sum(len(head.prefix_trace) for head in sweep.heads)
+    suffix_checks = sum(len(head.suffix_trace) for head in sweep.heads)
+    print(f"Attention wrap checks: {prefix_checks} prefix, {suffix_checks} Q28 delayed reciprocal suffix.")
     for row in sweep.rows:
         print(f"prefix {row.prefix} row {row.row}: bound <= {ceil(row.bound * 10**12)} × 1e-12.")
     worst = composition.worst_row

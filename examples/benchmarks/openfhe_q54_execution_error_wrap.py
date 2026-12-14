@@ -10,11 +10,13 @@ centered representative. This no-wrap check does not bound individual
 ciphertext components or establish encrypted execution.
 
 The prefix starts at repacked Q/K. The integrated comparison generates the
-physical SSA54 disks and couples them through score and suffix arithmetic.
-The loose and independently assumed cut arms remain available for comparison.
+physical SSA54 disks and couples them through score and the Q28 delayed
+reciprocal suffix. The loose and independently assumed cuts use the eager
+reciprocal suffix for comparison.
 """
 
 from argparse import ArgumentParser
+from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction as F
 from functools import cache
@@ -27,6 +29,7 @@ import numpy as np
 
 from examples.benchmarks import openfhe_q54_execution_error as base
 from examples.benchmarks import openfhe_q54_execution_error_parameters as parameters
+from examples.benchmarks import openfhe_q54_execution_error_reciprocal as reciprocal
 from examples.benchmarks import openfhe_q54_measurement as measurement
 
 
@@ -37,6 +40,7 @@ ALIGNMENTS = ((75, 73, 34, 33), (89, 85, 32, 31), (103, 101, 30, 28),
               (117, 113, 27, 26), (126, 103, 27, 24), (138, 125, 23, 22))
 ROTATIONS = (76, 78, 79, 81, 104, 106, 107, 109, 127, 129, 130, 132)
 LONG_ROTATIONS = (81, 109, 132)
+W_FORK = reciprocal.W_FORK
 ROUND = F(base.N * (1 + base.S), 2)
 PREFIX_INPUTS = ((0, 43), (1, 43))
 PREFIX_ALIGNMENTS = {
@@ -191,34 +195,99 @@ def _align(ssa, clear, error, source, target, public, check):
     return error
 
 
-def _coverage(records, trace):
-    """Require coverage independently of the propagation branches."""
-    expected = {(i, "input") for i, _ in INPUTS}
-    for i, record in enumerate(records[66:136], 69):
-        op = unpack_from("<H", record)[0]
-        expected.add((i, "output"))
-        if op == 5:
-            for j in range(4 if i in LONG_ROTATIONS else 1):
-                expected.update(((i, f"pre-rotate-{j}"), (i, f"post-rotate-{j}")))
-        if op == 1:
-            expected.update(((i, "pre-relin"), (i, "post-relin")))
-        if op == 3:
-            expected.add((i, "plaintext-product"))
-        if (op in (1, 3) and i != 126) or i == 133:
-            expected.add((i, "pre-drop"))
-    observed = {(c.ssa, c.state) for c in trace}
-    alignment_levels = {(i, n) for i, _, source, target in ALIGNMENTS for n in range(target + 1, source + 1)}
-    require({(c.ssa, c.towers) for c in trace if c.state == "alignment-scaled"} == alignment_levels
-            and {(c.ssa, c.towers) for c in trace if c.state == "alignment-drop"}
-            == {(i, target) for i, _, _, target in ALIGNMENTS}
-            and observed - {(i, state) for i, *_ in ALIGNMENTS for state in ("alignment-scaled", "alignment-drop")}
-            == expected
-            and len(trace) == len(expected) + len(alignment_levels) + len(ALIGNMENTS),
-            "generated wrap trace is missing a state or checks one twice")
+def _suffix_schedule(head, *, q28, delayed_score):
+    """Bind the ordered wrap sites and surviving owners to the allocation census."""
+    prefix, index, program, levels, _ = head
+    phase = prefix - 4
+    require(type(q28) is bool and W_FORK == measurement.W_FORK
+            and program == measurement._attention_program(phase), "generated wrap suffix program or mode differs")
+    records = U._audit_packed_wire(program, "Q54 suffix coverage")
+    allocations = tuple(event for event in reciprocal._allocation_events(program, q28) if event.event >= 69)
+    order = tuple(range(69, 139))
+    if q28:
+        order = (*range(69, 111), W_FORK, *range(111, 139))
+    require(tuple(event.event for event in allocations) == order, "generated wrap suffix allocation order differs")
+    remaining = Counter(dep for event in allocations for dep in event.dependencies)
+    live = dict(INPUTS)
+    tracked = live.keys() | set(order)
+    expected = [(i, "input", n) for i, n in INPUTS]
+    census = []
+
+    def boundary(i, action, j=0, switch_level=None):
+        switch_bytes = None if switch_level is None else switch_level * measurement.LIMB_BYTES
+        census.append((measurement.Site(i, action, j), live.copy(), switch_bytes))
+
+    alignments = {i: (operand, source, target) for i, operand, source, target in ALIGNMENTS}
+    for event in allocations:
+        i, deps, n, out = event.event, event.dependencies, event.allocated, event.resident
+        require(all(dep in live for dep in deps) and n == min(live[dep] for dep in deps),
+                "generated wrap suffix allocation operands differ")
+        if i == W_FORK:
+            require(deps == (103,) and (n, out, remaining[103], live[110]) == (28, 27, 1, 27),
+                    "generated wrap reciprocal fork differs")
+            live[i] = n
+            boundary(i, "fork")
+            expected.append((i, "fork", n))
+        else:
+            require(levels[i] == (27 if q28 and 103 <= i <= 109 else out),
+                    "generated wrap clear reference levels differ")
+            op = unpack_from("<H", records[i - 3])[0]
+            if i in alignments:
+                operand, source, target = alignments[i]
+                if q28 and i == 126:
+                    operand = W_FORK
+                require(operand in deps and live[operand] == source and target == n,
+                        "generated wrap suffix alignment operands differ")
+                expected.extend((i, "alignment-scaled", j) for j in range(source, target, -1))
+                expected.append((i, "alignment-drop", target))
+            if op == 5:
+                count = 4 if i in LONG_ROTATIONS else 1
+                for j in range(count):
+                    if j == count - 1:
+                        live[i] = n
+                    boundary(i, "rotate", j, n)
+                    expected.extend(((i, f"pre-rotate-{j}", n), (i, f"post-rotate-{j}", n)))
+            else:
+                live[i] = n
+                boundary(i, "raw" if i == 133 else "arithmetic", switch_level=n if op == 1 else None)
+                if op == 1:
+                    expected.extend(((i, "pre-relin", n), (i, "post-relin", n)))
+                if op == 3:
+                    expected.append((i, "plaintext-product", n))
+        if n != out:
+            expected.append((i, "pre-drop", n))
+            live[i] = out
+            boundary(i, "drop")
+        for dep in deps:
+            remaining[dep] -= 1
+            if not remaining[dep] and dep != 2:
+                del live[dep]
+        boundary(i, "after_last_use")
+        expected.append((i, "output", out))
+
+    boundary(138, "handoff")
+    boundary(138, "return")
+    observed = []
+    for step in measurement.attention_boundaries(phase, index, q28=q28, delayed_score=delayed_score):
+        if step.site.ssa < 69:
+            continue
+        owners = {i: n for i, n in step.owners if i in tracked}
+        observed.append((step.site, owners, dict(step.footprint).get("basis_switch")))
+    require(live == {2: 24, 138: 21} and observed == census,
+            "generated wrap suffix census ordering, levels or last uses differ")
+    require(len(expected) == (193 if q28 else 190), "generated wrap suffix check count differs")
+    return expected
 
 
-def _run_head(head, radii, public):
+def _coverage(expected, trace):
+    require([(c.ssa, c.state, c.towers) for c in trace] == expected,
+            "generated wrap suffix trace ordering, levels or checks differ")
+
+
+def _run_head(head, radii, public, *, q28=False, delayed_score=False):
     prefix, index, program, levels, caps = head
+    parameters.check_profile(public)
+    expected = _suffix_schedule(head, q28=q28, delayed_score=delayed_score)
     records = U._audit_packed_wire(program, "Q54 conditional wrap")
     delayed = U._check_delayed_value_schedule(program, U._delayed_value_schedule(program))
     q, p = (tuple(pair[0] for pair in basis) for basis in (public.q, public.p))
@@ -227,6 +296,16 @@ def _run_head(head, radii, public):
     switch = {n: _switch_numerator(q[:n], p) for n in moduli}
     clear = {i: F(value) for i, value in caps}
     trace = []
+    raw = set(range(126, 134))
+    if q28:
+        # Clear replay is eager. Its extents still describe the same real
+        # arithmetic; execution selects the ordered Q28 prefix and a28².
+        require(parameters.binary64(public.big(28) / q[27]) == scales[27],
+                "generated wrap Q28 divided scale differs")
+        raw.update(range(103, 111))
+        levels = levels[:103] + (28,) * 7 + levels[110:] + (27,)
+        clear[W_FORK] = clear[103]
+    raw_output = raw - {110, 133}
 
     def check(ssa, state, level, scale, c, e):
         trace.append(_strict_check(prefix, index, ssa, state, level, moduli[level], scale, c, e))
@@ -236,18 +315,24 @@ def _run_head(head, radii, public):
     for (i, n), radius in zip(INPUTS, radii, strict=True):
         errors[i] = radius
         check(i, "input", n, scales[n], clear[i], radius)
-    alignments = {i: (operand, source, target) for i, operand, source, target in ALIGNMENTS}
+    alignments = {i: (W_FORK if q28 and i == 126 else operand, source, target)
+                  for i, operand, source, target in ALIGNMENTS}
     require(tuple(i for i in range(69, 139) if unpack_from("<H", records[i - 3])[0] == 5) == ROTATIONS,
             "generated wrap rotation sites differ")
     for i in range(69, 139):
         op, left, rhs = unpack_from("<HHH", records[i - 3])
+        if q28 and i == 126:
+            require((op, left, rhs) == (1, 103, 2) and 103 not in errors,
+                    "generated wrap retained W consumer differs")
+            left = W_FORK
         level = levels[i]
         a = errors[left]
         if op == 5:
             steps = U.ROTATION_CHAINS.get(rhs, (rhs,)) if i not in delayed else delayed[i].rotations
             require(steps == (4,) * (4 if i in LONG_ROTATIONS else 1) and sum(steps) == rhs
                     and level == levels[left], "generated wrap physical rotation differs")
-            scale = scales[level] ** (2 if i in delayed else 1)
+            require((i in raw) == (left in raw_output), "generated wrap rotation scale degree differs")
+            scale = scales[level] ** (2 if i in raw else 1)
             for j, _ in enumerate(steps):
                 check(i, f"pre-rotate-{j}", level, scale, clear[left], a)
                 a = _up(a + switch[level] / scale)
@@ -257,7 +342,9 @@ def _run_head(head, radii, public):
             continue
         if op in (1, 3):
             n = levels[left] if op == 3 else min(levels[left], levels[rhs])
-            require(level == n - (i != 126), "generated wrap product drop differs")
+            require(level == n - (i not in raw) and left not in raw_output
+                    and (op == 3 or rhs not in raw_output),
+                    "generated wrap product scale or drop differs")
             scale = scales[n] ** 2
             if op == 1:
                 b = errors[rhs]
@@ -284,11 +371,14 @@ def _run_head(head, radii, public):
                 check(i, "plaintext-product", n, scale, clear[i], e)
         elif op == 0:
             n = levels[left]
-            require(level == n - (i == 133) and levels[rhs] == n, "generated wrap sum/drop levels differ")
-            scale = scales[n] ** (2 if i in delayed else 1)
+            require(level == n - (i == 133 or q28 and i == 110) and levels[rhs] == n
+                    and (left in raw_output) == (rhs in raw_output) == (i in raw),
+                    "generated wrap sum/drop levels or degrees differ")
+            scale = scales[n] ** (2 if i in raw else 1)
             e = _up(a + errors[rhs])
         else:
-            require(op in (2, 4) and level == levels[left], "generated wrap unary operation differs")
+            require(op in (2, 4) and level == levels[left] and left not in raw_output,
+                    "generated wrap unary operation differs")
             n, scale = level, scales[level]
             e = _up(a + (base.E if op == 2 else 0))
         if n != level:
@@ -297,7 +387,16 @@ def _run_head(head, radii, public):
             e = _after_drop(clear[i], e, public.product_drift(n), scale)
         check(i, "output", level, scale, clear[i], e)
         errors[i] = e
-    _coverage(records, trace)
+        if q28 and i == 110:
+            # Retained W is copied only after the window drop. No window
+            # addition/rotation noise is charged to this independent branch.
+            w = errors.pop(103)
+            check(W_FORK, "fork", 28, scales[28]**2, clear[W_FORK], w)
+            check(W_FORK, "pre-drop", 28, scales[28]**2, clear[W_FORK], w)
+            w = _after_drop(clear[W_FORK], w, public.product_drift(28), scales[27])
+            check(W_FORK, "output", 27, scales[27], clear[W_FORK], w)
+            errors[W_FORK] = w
+    _coverage(expected, trace)
     return tuple(trace)
 
 
@@ -598,8 +697,9 @@ def integrated_sweep(*, delayed_score, centered_cap=500, query_radius=0, key_rad
 
     Only exact nonnegative input bounds enter. Orbit bytes, score slots,
     and suffix cuts are built and consumed here without external handoffs.
-    The prefix trace uses generic unsigned charges for intermediate wrap
-    checks; the generated directed disks give tighter bounds on the cuts.
+    The wrap trace uses generic unsigned charges and checks the Q28 delayed
+    reciprocal in both score arms. The directed disks provide tighter cut
+    bounds, and the charged row projection already uses delayed reciprocal.
     ``centered_cap`` varies only the directed prefix. The cubic, routed
     Q36/Q32 and downstream rounding profiles stay fixed.
     WrapRefusal identifies an unsafe state; rows above the error gate are
@@ -633,7 +733,7 @@ def integrated_sweep(*, delayed_score, centered_cap=500, query_radius=0, key_rad
         e68 = F(max(slot.e68 for slot in slots), score.Q)
         require(e54 <= loose[0] and e68 <= loose[1], "directed cuts exceed their checked prefix envelope")
         cuts = e54, e68, value
-        continuation = _run_head(suffix, cuts, public)
+        continuation = _run_head(suffix, cuts, public, q28=True, delayed_score=delayed_score)
         heads.append(IntegratedHead(head.phase.prefix, head.index, cuts, trace, continuation))
         score_slots.append(slots)
     bounds = score._project_charged(projection, tuple(score_slots), v_radius=value)
@@ -646,7 +746,8 @@ def _integrated_comparison():
     from examples.benchmarks import openfhe_q54_execution_error_prefix as prefix
     from examples.benchmarks import openfhe_q54_execution_error_window as window
 
-    print("Generated C500 prefix, Q36/Q32 centered B/A <= 1807, generic cubic, downstream C500, V=1e-5. "
+    print("Generated C500 prefix, Q36/Q32 centered B/A <= 1807, generic cubic, downstream C500, "
+          "Q28 delayed reciprocal, V=1e-5. "
           "Rows combine both heads; indices are zero-based within phase.", flush=True)
     for delayed, radius in ((True, F(0)), (True, F(1, 4_000_000)), (False, F(0)),
                             (True, F(410, 10**8)), (True, F(412, 10**8))):
@@ -703,7 +804,7 @@ def main():
                 else:
                     print(f"    loose continuation: {len(continuation)} checks")
     if args.conditional_cut:
-        print("Separate conditional suffix: assume all-root SSA54 <= 5e-6 (including padding), "
+        print("Separate eager-reciprocal suffix: assume all-root SSA54 <= 5e-6 (including padding), "
               "V <= 1e-5, centered Q36 B/A <= 1807, and pinned key/secret caps; "
               "SSA68 comes from same-head routed score with generic cubic charges.")
         for prefix, head, radii, trace in conditional_cut_sweep():

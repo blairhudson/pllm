@@ -171,10 +171,102 @@ def test_alignment_that_fits_source_can_fail_at_target_plus_one(public):
 def test_trace_refuses_missing_rotation_or_drop(public, ssa, state):
     head = wrap._clear_heads()[0]
     trace = wrap._run_head(head, (0, 0, 0), public)
-    records = wrap.U._audit_packed_wire(head[2], "test wrap trace")
+    expected = wrap._suffix_schedule(head, q28=False, delayed_score=False)
     incomplete = tuple(c for c in trace if (c.ssa, c.state) != (ssa, state))
-    with pytest.raises(ValueError, match="trace is missing a state"):
-        wrap._coverage(records, incomplete)
+    with pytest.raises(ValueError, match="suffix trace ordering, levels or checks"):
+        wrap._coverage(expected, incomplete)
+
+
+def test_delayed_reciprocal_uses_raw_q28_then_independent_drops(public, monkeypatch):
+    head = wrap._clear_heads()[0]
+    original = wrap._strict_check
+    seen = {}
+
+    def capture(prefix, index, ssa, state, n, modulus, scale, clear, error):
+        seen[(ssa, state, n)] = (modulus, scale, clear, error)
+        return original(prefix, index, ssa, state, n, modulus, scale, clear, error)
+
+    monkeypatch.setattr(wrap, "_strict_check", capture)
+    trace = wrap._run_head(head, (0, 0, 0), public, q28=True, delayed_score=True)
+    fork = wrap.W_FORK
+    q = tuple(prime for prime, _ in public.q[:28])
+    p = tuple(prime for prime, _ in public.p)
+    raw = public.scale(28)**2
+    nominal = public.scale(27)
+    assert len(trace) == 193
+    assert [(c.ssa, c.state, c.towers) for c in trace if c.ssa in (110, fork)] == [
+        (110, "pre-drop", 28), (110, "output", 27),
+        (fork, "fork", 28), (fork, "pre-drop", 28), (fork, "output", 27),
+    ]
+    assert [(c.ssa, c.towers) for c in trace if c.ssa == 126 and c.state.startswith("alignment-")] == [
+        (126, 27), (126, 26), (126, 25), (126, 24),
+    ]
+    assert (103, "pre-drop", 28) not in seen
+    assert seen[(103, "output", 28)] == seen[(fork, "fork", 28)] == seen[(fork, "pre-drop", 28)]
+    assert seen[(103, "pre-relin", 28)][:2] == (prod(q), raw)
+    for ssa, count in ((104, 1), (106, 1), (107, 1), (109, 4)):
+        for j in range(count):
+            pre = seen[(ssa, f"pre-rotate-{j}", 28)]
+            post = seen[(ssa, f"post-rotate-{j}", 28)]
+            assert pre[:3] == post[:3]
+            assert pre[:2] == (prod(q), raw)
+            assert post[3] == wrap._up(pre[3] + wrap._switch_numerator(q, p) / raw)
+            if j:
+                assert pre == seen[(ssa, f"post-rotate-{j - 1}", 28)]
+    for ssa in (110, fork):
+        _, _, clear, error = seen[(ssa, "pre-drop", 28)]
+        assert seen[(ssa, "output", 27)] == (
+            prod(q[:-1]), nominal, clear, wrap._after_drop(clear, error, public.product_drift(28), nominal),
+        )
+    _, _, clear, error = seen[(fork, "output", 27)]
+    assert seen[(126, "alignment-drop", 24)][2:] == (
+        clear, wrap._after_drop(clear, error, public.alignment_drift(27, 24, public.scalar(27, 24)), public.scale(24)),
+    )
+
+
+@pytest.mark.parametrize("defect", ["raw-level", "window-drop", "fork-drop", "fork-retire", "consumer-retire"])
+def test_delayed_reciprocal_refuses_mutated_census(public, monkeypatch, defect):
+    head = wrap._clear_heads()[0]
+    original = wrap.measurement.attention_boundaries
+    fork = wrap.W_FORK
+
+    def census(*args, **kwargs):
+        for boundary in original(*args, **kwargs):
+            site = boundary.site
+            if (site.ssa, site.action) == {"window-drop": (110, "drop"), "fork-drop": (fork, "drop")}.get(defect):
+                continue
+            owners = dict(boundary.owners)
+            if defect == "raw-level" and site.ssa == 106:
+                owners[105] = 27
+            if defect == "fork-retire" and site.ssa == fork and site.action == "after_last_use":
+                owners[103] = 28
+            if defect == "consumer-retire" and site.ssa == 126 and site.action == "after_last_use":
+                owners[fork] = 27
+            yield replace(boundary, owners=tuple(owners.items()))
+
+    monkeypatch.setattr(wrap.measurement, "attention_boundaries", census)
+    with pytest.raises(ValueError, match="suffix census ordering, levels or last uses"):
+        wrap._run_head(head, (0, 0, 0), public, q28=True)
+
+
+def test_delayed_reciprocal_refuses_unsafe_fork_drop(public, monkeypatch):
+    head = wrap._clear_heads()[0]
+    original = wrap._after_drop
+    modulus = prod(prime for prime, _ in public.q[:27])
+    seen = 0
+
+    def charge(clear, error, drift, scale):
+        nonlocal seen
+        if scale == public.scale(27) and drift == public.product_drift(28):
+            seen += 1
+            if seen == 2:
+                return F(modulus, 2 * scale) - clear
+        return original(clear, error, drift, scale)
+
+    monkeypatch.setattr(wrap, "_after_drop", charge)
+    with pytest.raises(wrap.WrapRefusal) as caught:
+        wrap._run_head(head, (0, 0, 0), public, q28=True)
+    assert caught.value.check == wrap.Check(wrap.W_FORK, "output", 27, None)
 
 
 @pytest.mark.parametrize(("delayed", "count", "minimum", "refusals"), [
@@ -386,7 +478,7 @@ def test_integrated_refuses_substituted_downstream_before_arithmetic(monkeypatch
 def test_integrated_refuses_an_eager_census_for_the_delayed_prefix(monkeypatch):
     boundaries = wrap.measurement.attention_boundaries
     monkeypatch.setattr(wrap.measurement, "attention_boundaries",
-                        lambda phase, head, *, delayed_score: boundaries(phase, head, delayed_score=False))
+                        lambda phase, head, **kwargs: boundaries(phase, head, **(kwargs | {"delayed_score": False})))
     with pytest.raises(ValueError, match="census score state"):
         wrap.integrated_sweep(delayed_score=True)
 
@@ -423,7 +515,7 @@ def test_integrated_uses_one_score_slot_array_per_head_and_reports_indexed_rows(
         for head, (e54, slots) in zip(result.heads, seen, strict=True):
             assert head.cuts == (e54, F(max(s.e68 for s in slots), score.Q), result.value_radius)
             assert len(head.prefix_trace) == (191 if delayed else 188)
-            assert len(head.suffix_trace) == 190
+            assert len(head.suffix_trace) == 193
             assert tuple((c.ssa, c.towers) for c in head.suffix_trace[:3]) == wrap.INPUTS
         if delayed:
             assert min(c.headroom for h in result.heads for c in (*h.prefix_trace, *h.suffix_trace)

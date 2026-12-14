@@ -250,9 +250,17 @@ def test_integrated_refuses_incomplete_rows_and_wrap_traces(integrated_report):
     with pytest.raises(ValueError, match="head or row coverage differs"):
         qk._integrated_headroom(replace(sweep, rows=sweep.rows[:-1]))
     head = sweep.heads[0]
-    incomplete = replace(head, prefix_trace=head.prefix_trace[:-1])
-    with pytest.raises(ValueError, match="cut or wrap coverage differs"):
-        qk._integrated_headroom(replace(sweep, heads=(incomplete, *sweep.heads[1:])))
+    suffix = head.suffix_trace
+    fork_at = next(i for i, c in enumerate(suffix) if c.ssa == qk.WRAP.W_FORK)
+    for bad in (
+        replace(head, prefix_trace=head.prefix_trace[:-1]),
+        replace(head, prefix_trace=head.prefix_trace[:2] + head.prefix_trace[2:4][::-1] + head.prefix_trace[4:]),
+        replace(head, suffix_trace=suffix[:fork_at] + suffix[fork_at + 1:]),
+        replace(head, suffix_trace=suffix[:fork_at] + (replace(suffix[fork_at], towers=27),) + suffix[fork_at + 1:]),
+        replace(head, suffix_trace=suffix[:fork_at] + suffix[fork_at:fork_at + 2][::-1] + suffix[fork_at + 2:]),
+    ):
+        with pytest.raises(ValueError, match="trace ordering, levels or checks"):
+            qk._integrated_headroom(replace(sweep, heads=(bad, *sweep.heads[1:])))
 
 
 def test_integrated_refuses_mixed_fixture_before_replay(monkeypatch):
