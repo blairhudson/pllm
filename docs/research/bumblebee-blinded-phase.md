@@ -557,6 +557,36 @@ Before a trained run, the private return must compose with the ordered radix joi
 and exact floor25, and trained inputs must pass a reviewed range and
 rounding-margin admission.
 
+### One-lane packet codec
+
+The generated schedule pins the public binding in both role headers across
+fresh issuances. The codec reconstructs ordered wire and gate indices locally,
+without generating labels or using the schedule digest as a constructor. The
+provider packet holds ordered input encodings, OT sender pads and the mask.
+The client packet holds evaluator material, output commitments, and OT choices
+and selected pads. It contains no topology, free-XOR delta or input-label pairs.
+
+The local round trip uses immutable, move-only issuer custody to bind exact
+bytes to the expected recipient, role, context and issuance. Packet length and
+public schedule are checked on restore. Allocation leases survive failed
+restore until the owned secret bytes are erased. A checksum alone does not
+authenticate delivery or grant one-use admission.
+
+Linked validation at `bf4bc95a` passed all 18 generated Rust checks: 6 role
+packet, 9 carry, 2 schedule and 1 erase-before-refund. Each selector ran
+separately with `RUST_MIN_STACK=8388608`, disposable `CARGO_TARGET_DIR`, and
+`cargo +1.85.1 test --locked -p pllm-garble --lib -j 1 <selector> --
+--test-threads=1`. The selectors, respectively, were
+`shared_circuit::generated_role_packet::tests::`,
+`shared_coefficient_carry::tests::`, `boolean::shared_codec::schedule::tests::`,
+and `material_wire::tests::secret_storage_erases_before_lease_refund`. Every
+invocation exited zero, swapouts stayed flat, and the test jobs retired.
+
+Cross-process delivery still needs confidential authenticated exact bytes
+bound to the recipient, operation and issuance, one claim per role after
+authentication, and terminal burn. The signed Python fixture's expiry applies
+to its in-process gate; its local monotonic deadline is not a wire timestamp.
+
 [cmake]: https://github.com/OpenMined/TenSEAL/blob/v0.3.17/cmake/seal.cmake
 [bazel]: https://github.com/OpenMined/TenSEAL/blob/v0.3.17/tenseal/deps.bzl
 [rns]: https://github.com/microsoft/SEAL/blob/v4.3.3/native/src/seal/util/rns.cpp

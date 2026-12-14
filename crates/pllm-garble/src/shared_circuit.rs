@@ -4,6 +4,7 @@
 //! The evaluator receives one label per input via fresh random-OT correlations
 //! and decodes only f(x)-r. Output hash commitments do not expose free-XOR delta.
 //! This local trusted dealer is not distributed OT setup or authenticated transport.
+use crate::boolean::shared_codec::GateRecipe;
 use crate::boolean::{
     BooleanCircuitBuilder as Builder, BooleanCircuitProgram, BooleanWire, SharedInputEncodings,
     SharedOutputDecoder,
@@ -11,6 +12,9 @@ use crate::boolean::{
 use crate::shared_rescale_reference::{Context, Error};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
+
+#[allow(dead_code)] // No authenticated transport or production caller.
+pub(crate) mod generated_role_packet;
 
 pub const HEADER: usize = 78;
 pub const MAX_WIRES: usize = 65_536;
@@ -161,46 +165,14 @@ pub(crate) fn issue_widths(
     context: Context,
     build: impl FnOnce(&mut Builder, &[Vec<BooleanWire>]) -> Result<Vec<Vec<BooleanWire>>, String>,
 ) -> Result<([Party; 2], Resources), Error> {
-    let words = input_widths.len();
-    if !(2..=64).contains(&bits)
-        || !(1..=8).contains(&words)
-        || !(1..=8).contains(&outputs)
-        || input_widths.iter().any(|width| !(2..=64).contains(width))
-    {
-        return Err(Error::Resource);
-    }
-    if wire_limit > MAX_WIRES {
-        return Err(Error::Resource);
-    }
+    check_schedule_limits(input_widths, bits, outputs, wire_limit)?;
     let mut b = Builder::with_wire_limit(wire_limit).map_err(domain)?;
-    let a = input_widths
-        .iter()
-        .map(|&width| b.input_word(width))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(domain)?;
-    let c = input_widths
-        .iter()
-        .map(|&width| b.input_word(width))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(domain)?;
-    let x = a
-        .iter()
-        .zip(&c)
-        .map(|(a, c)| b.add_unsigned(a, c).map(|v| v.0))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(domain)?;
-    let result = build(&mut b, &x).map_err(domain)?;
-    if result.len() != outputs || result.iter().any(|v| v.len() != bits) {
-        return Err(Error::Domain);
-    }
     let mut masks = Zeroizing::new(Vec::with_capacity(outputs));
-    let mut wires = Vec::with_capacity(outputs * bits);
-    for value in &result {
+    let wires = build_schedule(&mut b, input_widths, bits, outputs, build, |b, bits| {
         let r = random_word()? & mask(bits);
         masks.push(r);
-        let hidden = b.constant_word(u128::from(r), bits).map_err(domain)?;
-        wires.extend(b.subtract_unsigned(value, &hidden).map_err(domain)?.0);
-    }
+        b.constant_word(u128::from(r), bits).map_err(domain)
+    })?;
     let (client, program) = b.finish(&wires).map_err(domain)?;
     let nonce = program.issuance_id();
     let (inputs, decoder) = client.into_shared_parts();
@@ -221,38 +193,26 @@ pub(crate) fn issue_widths(
     let ciphertext = program.evaluator_ciphertext_bytes().map_err(domain)? as usize
         + program.lookup_material_bytes();
     let constants = program.constant_label_bytes();
-    let resources = Resources {
-        // A: both input encodings + random OT sender pads + output masks.
-        // B: one random OT pad/choice per private bit + hash output decoder.
-        key_bytes: [
-            2 * count * 32 + count * 32 + outputs * 8,
-            count * 17 + outputs * bits * 64 + ciphertext + constants,
-        ],
-        phase_bytes: [[HEADER, HEADER + count], [HEADER + 3 * count * 16, HEADER]],
-        ciphertext_bytes: ciphertext,
-        constant_bytes: constants,
-        public_metadata_bytes: program.public_metadata_bytes_estimate() + 2 * HEADER,
-        allocation_bytes: program.wire_count() * 384 + 1024 * (count + outputs * bits) + (1 << 20),
-    };
-    let mut hash = Sha256::new();
-    hash.update(b"pllm.shared_circuit.v1\0");
-    hash.update(context.plan);
-    hash.update(context.session);
-    hash.update(context.operation);
-    hash.update(context.first_tensor_index.to_le_bytes());
-    hash.update([bits as u8, words as u8, outputs as u8]);
-    if input_widths.iter().any(|&width| width != bits) {
-        hash.update(b"pllm.shared_circuit.input_widths.v1\0");
-        for &width in input_widths {
-            hash.update([width as u8]);
-        }
-    }
-    hash.update(program.public_schedule_digest());
-    let binding = hash.finalize().into();
+    let resources = schedule_resources(
+        count,
+        outputs * bits,
+        outputs,
+        ciphertext,
+        constants,
+        program.public_metadata_bytes_estimate(),
+        program.wire_count(),
+    );
+    let binding = schedule_binding(
+        context,
+        input_widths,
+        bits,
+        outputs,
+        program.public_schedule_digest(),
+    );
     let make = |id, material| Party {
         id,
         bits,
-        words,
+        words: input_widths.len(),
         input_widths: input_widths.to_vec(),
         outputs,
         binding,
@@ -283,7 +243,120 @@ pub(crate) fn issue_widths(
     Ok(([a, c], resources))
 }
 
+fn schedule_resources(
+    count: usize,
+    output_wires: usize,
+    outputs: usize,
+    ciphertext: usize,
+    constants: usize,
+    metadata: usize,
+    wires: usize,
+) -> Resources {
+    Resources {
+        // A: both input encodings + random OT sender pads + output masks.
+        // B: one random OT pad/choice per private bit + hash output decoder.
+        key_bytes: [
+            2 * count * 32 + count * 32 + outputs * 8,
+            count * 17 + output_wires * 64 + ciphertext + constants,
+        ],
+        phase_bytes: [[HEADER, HEADER + count], [HEADER + 3 * count * 16, HEADER]],
+        ciphertext_bytes: ciphertext,
+        constant_bytes: constants,
+        public_metadata_bytes: metadata + 2 * HEADER,
+        allocation_bytes: wires * 384 + 1024 * (count + output_wires) + (1 << 20),
+    }
+}
+
+pub(crate) fn check_schedule_limits(
+    input_widths: &[usize],
+    bits: usize,
+    outputs: usize,
+    wire_limit: usize,
+) -> Result<(), Error> {
+    if !(2..=64).contains(&bits)
+        || !(1..=8).contains(&input_widths.len())
+        || !(1..=8).contains(&outputs)
+        || input_widths.iter().any(|width| !(2..=64).contains(width))
+        || wire_limit > MAX_WIRES
+    {
+        return Err(Error::Resource);
+    }
+    Ok(())
+}
+
+/// Declare both roles' inputs first, then reconstruct, compute and mask.
+/// The mask callback supplies constant wires, never clear mask values.
+pub(crate) fn build_schedule<B: GateRecipe>(
+    b: &mut B,
+    input_widths: &[usize],
+    bits: usize,
+    outputs: usize,
+    build: impl FnOnce(&mut B, &[Vec<B::Wire>]) -> Result<Vec<Vec<B::Wire>>, String>,
+    mut mask_word: impl FnMut(&mut B, usize) -> Result<Vec<B::Wire>, Error>,
+) -> Result<Vec<B::Wire>, Error> {
+    let mut inputs = || {
+        input_widths
+            .iter()
+            .map(|&width| (0..width).map(|_| b.input()).collect())
+            .collect::<Result<Vec<Vec<_>>, _>>()
+    };
+    let a = inputs().map_err(domain)?;
+    let c = inputs().map_err(domain)?;
+    let x = a
+        .iter()
+        .zip(&c)
+        .map(|(a, c)| b.add_unsigned(a, c))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(domain)?;
+    let result = build(b, &x).map_err(domain)?;
+    if result.len() != outputs || result.iter().any(|v| v.len() != bits) {
+        return Err(Error::Domain);
+    }
+    let mut wires = Vec::with_capacity(outputs * bits);
+    for value in &result {
+        let hidden = mask_word(b, bits)?;
+        wires.extend(b.subtract_unsigned(value, &hidden).map_err(domain)?);
+    }
+    Ok(wires)
+}
+
+pub(crate) fn schedule_binding(
+    context: Context,
+    input_widths: &[usize],
+    bits: usize,
+    outputs: usize,
+    public_digest: [u8; 32],
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"pllm.shared_circuit.v1\0");
+    hash.update(context.plan);
+    hash.update(context.session);
+    hash.update(context.operation);
+    hash.update(context.first_tensor_index.to_le_bytes());
+    hash.update([bits as u8, input_widths.len() as u8, outputs as u8]);
+    if input_widths.iter().any(|&width| width != bits) {
+        hash.update(b"pllm.shared_circuit.input_widths.v1\0");
+        for &width in input_widths {
+            hash.update([width as u8]);
+        }
+    }
+    hash.update(public_digest);
+    hash.finalize().into()
+}
+
 impl Party {
+    #[cfg(test)]
+    pub(crate) fn matches_schedule(
+        &self,
+        schedule: &crate::boolean::shared_codec::PublicSchedule,
+    ) -> bool {
+        match &self.material {
+            Some(Material::Sender(a)) => schedule.matches_sender(&a.inputs),
+            Some(Material::Receiver(b)) => schedule.matches_program(&b.program),
+            None => false,
+        }
+    }
+
     pub(crate) fn into_role_material(self, recipient: [u8; 32]) -> Result<RoleMaterial, Error> {
         if self.phase != 0 || self.material.is_none() {
             return Err(Error::Consumed);

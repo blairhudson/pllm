@@ -2,7 +2,7 @@ use super::*;
 
 use CoefficientCarryRole::{Client, Provider};
 
-const CONTEXT: Context = Context {
+pub(crate) const CONTEXT: Context = Context {
     plan: [11; 32],
     session: [22; 32],
     operation: [33; 32],
@@ -20,7 +20,7 @@ fn parties() -> ([CoefficientCarryParty; 2], Resources) {
     )
 }
 
-fn local_words(phase: u128, role: CoefficientCarryRole) -> [u64; 3] {
+pub(crate) fn local_words(phase: u128, role: CoefficientCarryRole) -> [u64; 3] {
     assert!(phase < Q);
     let numerator = u128::from(T) * phase + if role == Provider { Q / 2 } else { 0 };
     let remainder = numerator % Q;
@@ -31,7 +31,7 @@ fn local_words(phase: u128, role: CoefficientCarryRole) -> [u64; 3] {
     ]
 }
 
-fn exact_oracle(provider: u128, client: u128) -> i64 {
+pub(crate) fn exact_oracle(provider: u128, client: u128) -> i64 {
     let t = u128::from(T);
     let phase = (provider + client) % Q;
     let nearest = ((2 * t * phase + Q) / (2 * Q)) % t;
@@ -118,6 +118,48 @@ fn exact_resources_for_one_coefficient() {
             allocation_bytes: 1_974_272,
         }
     );
+}
+
+#[test]
+fn generated_public_schedule_binding_is_pinned() {
+    // Calculated from the ordered public wire addresses and gate indices for
+    // this fixture's Context. No labels, mask bits, or nonce enter the hash.
+    const BINDING: [u8; 32] = [
+        0xad, 0x31, 0x80, 0x96, 0x21, 0x2a, 0xd3, 0xcb, 0x59, 0x0c, 0x8e, 0xf5, 0xc3, 0xb3, 0x3e,
+        0x9c, 0x09, 0xa3, 0x67, 0x4c, 0xfa, 0xf7, 0xc8, 0xf2, 0xa4, 0x8c, 0xdc, 0x37, 0x3d, 0xde,
+        0xa1, 0xd5,
+    ];
+    // Independently reproduced from the gate recipe behind the pinned binding.
+    const PUBLIC_DIGEST: [u8; 32] = [
+        0x3d, 0xe5, 0x3b, 0x31, 0x94, 0x5e, 0xbf, 0x16, 0x48, 0x37, 0xe8, 0x9e, 0xd3, 0xab, 0x2c,
+        0xd2, 0x32, 0x61, 0xe8, 0xe2, 0xe6, 0x6e, 0xee, 0x59, 0x8c, 0xcd, 0x27, 0x73, 0x04, 0xf1,
+        0xc9, 0x72,
+    ];
+    let schedule = record_generated_coefficient_carry().unwrap();
+    assert_eq!(schedule.digest(), PUBLIC_DIGEST);
+    let binding = crate::shared_circuit::schedule_binding(
+        CONTEXT,
+        &WIDTHS,
+        OUTPUT_BITS,
+        OUTPUTS,
+        schedule.digest(),
+    );
+    assert_eq!(binding, BINDING);
+
+    let mut issuances = Vec::new();
+    for _ in 0..2 {
+        let ([mut client, mut provider], _) = parties();
+        assert!(client.party.matches_schedule(&schedule));
+        assert!(provider.party.matches_schedule(&schedule));
+        let client_open = client.start(&[0; 3]).unwrap();
+        let provider_open = provider.start(&[0; 3]).unwrap();
+        assert_eq!(&client_open[8..40], &BINDING);
+        assert_eq!(&provider_open[8..40], &BINDING);
+        assert_eq!(client_open[40..72], provider_open[40..72]);
+        assert_eq!([client_open[73], provider_open[73]], [1, 0]);
+        issuances.push(client_open);
+    }
+    assert_ne!(issuances[0][40..72], issuances[1][40..72]);
 }
 
 #[test]
