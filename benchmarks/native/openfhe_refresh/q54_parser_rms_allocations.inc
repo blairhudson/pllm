@@ -239,9 +239,12 @@ void check_q54_rms_serial_drop(uint64_t start, uint64_t finish, const alloc::Ste
             "incomplete Q54 RMS drop limb census");
 }
 
+enum class RmsCapControl { None, Arithmetic, Hybrid };
+
 template <class Replay>
 Q54RmsSample check_q54_rms_partition(const rms_partition::Window& window, const alloc::Step& step,
-                                    const RmsEndpoint& endpoint, std::size_t resident, const Replay& replay) {
+                                    const RmsEndpoint& endpoint, std::size_t resident, RmsCapControl cap_control,
+                                    const Replay& replay) {
     const auto journal = alloc::rms_lifetimes();
     require(window.import_finished < window.start, "Q54 RMS key import overlaps stock window");
     const auto bounds = replay(journal, window, step, endpoint);
@@ -266,9 +269,17 @@ Q54RmsSample check_q54_rms_partition(const rms_partition::Window& window, const 
                 !replay(journal, overlapping, step, endpoint),
             "Q54 RMS partition replay refusal control failed");
 
-    // An extra constant metadata expense raises both observed peaks by the same amount.
-    // It is well formed and fits neither per-side reservation.
-    constexpr auto extra_metadata = rms_partition::arithmetic_cap + rms_partition::shared_cap;
+    if (cap_control == RmsCapControl::None)
+        return {step, resident, *bounds};
+
+    // Raise both observed peaks equally to breach only the selected cap by one byte.
+    const bool arithmetic = cap_control == RmsCapControl::Arithmetic;
+    const auto arithmetic_headroom = rms_partition::arithmetic_cap - bounds->arithmetic_upper_bytes;
+    const auto hybrid_headroom = rms_partition::shared_cap - bounds->hybrid_upper_bytes;
+    const auto target_headroom = arithmetic ? arithmetic_headroom : hybrid_headroom;
+    const auto other_headroom = arithmetic ? hybrid_headroom : arithmetic_headroom;
+    require(target_headroom < other_headroom, "Q54 RMS partition metadata control cannot isolate cap");
+    const auto extra_metadata = target_headroom + 1;
     require(step.peak <= std::numeric_limits<std::size_t>::max() - extra_metadata &&
                 step.rms_nonlimb_peak_bytes <= std::numeric_limits<std::size_t>::max() - extra_metadata,
             "Q54 RMS partition metadata control would overflow");
@@ -279,8 +290,10 @@ Q54RmsSample check_q54_rms_partition(const rms_partition::Window& window, const 
     require(over_cap && !over_cap->fits() &&
                 over_cap->observed_aggregate_scratch_bytes == inflated.peak - resident &&
                 over_cap->arithmetic_limb_peak_bytes == bounds->arithmetic_limb_peak_bytes &&
-                over_cap->hybrid_limb_peak_bytes == bounds->hybrid_limb_peak_bytes,
-            "Q54 RMS partition did not distinguish valid over-cap evidence");
+                over_cap->hybrid_limb_peak_bytes == bounds->hybrid_limb_peak_bytes &&
+                (over_cap->arithmetic_upper_bytes > rms_partition::arithmetic_cap) == arithmetic &&
+                (over_cap->hybrid_upper_bytes > rms_partition::shared_cap) == !arithmetic,
+            "Q54 RMS partition did not isolate the selected cap");
     return {step, resident, *bounds};
 }
 
@@ -363,7 +376,8 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
         check_q54_drop_state(product, {DelayedAction::Product, ssa, 0, 0, q,
                                       static_cast<uint16_t>(54 - q), 2, 2, scale * scale});
         check_no_keys(context);
-        const auto sample = check_q54_rms_partition({import_finished, start, finish}, step, ids, resident,
+        const auto cap_control = ssa == 7 ? RmsCapControl::Arithmetic : RmsCapControl::None;
+        const auto sample = check_q54_rms_partition({import_finished, start, finish}, step, ids, resident, cap_control,
             [q](const auto& journal, const auto& window, const auto& measurement, const auto& output) {
                 return rms_partition::replay_evalmult(journal, window, measurement, output, q);
             });
@@ -419,7 +433,7 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
     require(reduced_ids == expected, "wrong Q54 RMS retained product generations");
     cover(product, reduced_ids);
     const auto drop_sample = check_q54_rms_partition({import_finished, start, finish}, step, reduced_ids,
-        product_sample.resident_limb_bytes,
+        product_sample.resident_limb_bytes, RmsCapControl::Hybrid,
         [&](const auto& journal, const auto& window, const auto& measurement, const auto& output) {
             return rms_partition::replay_drop(journal, window, measurement, product_ids, output);
         });

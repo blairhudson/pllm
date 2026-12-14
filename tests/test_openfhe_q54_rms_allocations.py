@@ -120,6 +120,7 @@ def test_native_rms_selector_observes_stock_calls_and_reports_partition_separate
         "ModReduceInternalInPlace(product, 1)", "step = alloc::end_step()", "finish = alloc::event()",
         "check_q54_rms_serial_drop(start, finish, step, tails)", "reduced_ids = q54_endpoint_ids(product)",
         "cover(product, reduced_ids)", "check_q54_rms_partition({import_finished, start, finish}, step, reduced_ids,",
+        "product_sample.resident_limb_bytes, RmsCapControl::Hybrid,",
         "replay_drop(journal, window, measurement, product_ids, output)",
         "values[56] = std::move(product)", "retire(44)",
         "alloc::require_retired(alloc::Arm::rms)", "alloc::disable()",
@@ -135,7 +136,8 @@ def test_partition_replay_binds_real_multiply_evidence_and_negative_controls():
     ordered = (
         "cover()", "start = alloc::rms_mark()", "alloc::start_step(alloc::Phase::stock)", "->EvalMult(",
         "step = alloc::end_step()", "finish = alloc::event()", "ids = q54_endpoint_ids(product, true, start)",
-        "cover(product, ids)", "check_q54_rms_partition({import_finished, start, finish}, step, ids, resident",
+        "cover(product, ids)", "ssa == 7 ? RmsCapControl::Arithmetic : RmsCapControl::None",
+        "check_q54_rms_partition({import_finished, start, finish}, step, ids, resident, cap_control",
         "replay_evalmult(journal, window, measurement, output, q)", "std::make_tuple(std::move(product), sample, ids)",
     )
     at = 0
@@ -152,9 +154,15 @@ def test_partition_replay_binds_real_multiply_evidence_and_negative_controls():
         "std::swap(reordered[0][0], reordered[0][1])",
         "--wrong_births.limb_births",
         "overlapping{window.start + 1, window.start, window.finish}",
+        "arithmetic_cap - bounds->arithmetic_upper_bytes",
+        "shared_cap - bounds->hybrid_upper_bytes",
+        "target_headroom < other_headroom",
+        "extra_metadata = target_headroom + 1",
         "inflated.peak += extra_metadata",
         "inflated.rms_nonlimb_peak_bytes += extra_metadata",
         "over_cap && !over_cap->fits()",
+        "(over_cap->arithmetic_upper_bytes > rms_partition::arithmetic_cap) == arithmetic",
+        "(over_cap->hybrid_upper_bytes > rms_partition::shared_cap) == !arithmetic",
     ):
         assert statement in validation
 
