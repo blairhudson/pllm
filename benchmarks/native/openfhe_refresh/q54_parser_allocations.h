@@ -12,6 +12,15 @@ inline constexpr std::size_t arena_bytes = mib;
 inline constexpr std::size_t evaluator_bytes = 139 * (4 + 16);
 inline constexpr std::size_t fixed_bytes = observer_bytes + arena_bytes + evaluator_bytes;
 inline constexpr std::size_t scratch_cap = 416 * mib;
+inline constexpr std::size_t persistent_rms_audit_bytes = observer_bytes;
+
+constexpr bool joint_attention_scratch_fits(std::size_t attention_bytes) {
+    return attention_bytes <= scratch_cap - persistent_rms_audit_bytes;
+}
+
+static_assert(persistent_rms_audit_bytes == 2113536);
+static_assert(joint_attention_scratch_fits(scratch_cap - persistent_rms_audit_bytes));
+static_assert(!joint_attention_scratch_fits(scratch_cap - persistent_rms_audit_bytes + 1));
 
 enum class Arm { split, stock, probe, rms };
 enum class Phase { digits, extended, reset, add, transform0, down0, transform1, down1, output, stock, count };
