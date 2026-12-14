@@ -52,25 +52,31 @@ class SharedPacer:
                     "tokens": 0.0, "time": self.started, "bytes": 0,
                 }
 
-    async def reserve(self, source, destination, size):
+    def try_reserve(self, source, destination, size):
+        """On a single loop, charge both parties or return a wait without debiting."""
         if type(size) is not int or not 0 < size <= CHUNK_BYTES:
             raise ValueError("native pacing requires a bounded chunk")
         a, b = self.assignments[source], self.assignments[destination]
         buckets = [] if a == b else [self.buckets[a, "upload"], self.buckets[b, "download"]]
+        now = time.monotonic()
+        wait = 0.0
+        for bucket in buckets:
+            bucket["tokens"] = min(CHUNK_BYTES, bucket["tokens"] + (now - bucket["time"]) * bucket["rate"])
+            bucket["time"] = now
+            wait = max(wait, (size - bucket["tokens"]) / bucket["rate"])
+        if wait > 0:
+            return wait
+        for bucket in buckets:
+            bucket["tokens"] -= size
+            bucket["bytes"] += size
+        key = source + "->" + destination
+        self.links[key] = self.links.get(key, 0) + size
+        return 0
+
+    async def reserve(self, source, destination, size):
         while True:
-            now = time.monotonic()
-            wait = 0.0
-            # All reservations run on one event loop, with no yield during commit.
-            for bucket in buckets:
-                bucket["tokens"] = min(CHUNK_BYTES, bucket["tokens"] + (now - bucket["time"]) * bucket["rate"])
-                bucket["time"] = now
-                wait = max(wait, (size - bucket["tokens"]) / bucket["rate"])
-            if wait <= 0:
-                for bucket in buckets:
-                    bucket["tokens"] -= size
-                    bucket["bytes"] += size
-                key = source + "->" + destination
-                self.links[key] = self.links.get(key, 0) + size
+            wait = self.try_reserve(source, destination, size)
+            if not wait:
                 return
             await asyncio.sleep(wait)
 

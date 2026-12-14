@@ -340,19 +340,87 @@ def _check_q54_plan_fd(fd, pin, resources, deadline):
     os.lseek(fd, 0, os.SEEK_SET)
 
 
+class _Q54PipeRelay:
+    """One opaque, bounded chunk between two leased pipe ends."""
+
+    def __init__(self, source, sink, roles):
+        from pllm.runtime.native_wan import READ_CHUNK_BYTES
+
+        self.source, self.close_source = source
+        self.sink, self.close_sink = sink
+        self.roles = roles
+        self.chunk_limit = READ_CHUNK_BYTES
+        self.chunk = b""
+        self.sent = 0
+        self.retry_at = None
+        self.finished = False
+
+    def start(self, poll):
+        for fd in (self.source, self.sink):
+            os.set_blocking(fd, False)
+        poll.register(self.source, select.POLLIN)
+
+    def admit(self, poll, pacer):
+        if self.retry_at is None:
+            return math.inf
+        remaining = self.retry_at - time.monotonic()
+        if remaining > 0:
+            return remaining
+        wait = pacer.try_reserve(*self.roles, len(self.chunk))
+        if wait:
+            self.retry_at = time.monotonic() + wait
+            return wait
+        self.retry_at = None
+        poll.register(self.sink, select.POLLOUT)
+        return math.inf
+
+    def ready(self, poll, fd, events):
+        if events & select.POLLERR or (fd == self.sink and events & select.POLLHUP):
+            raise OSError("generated Q54 WAN relay pipe failed")
+        if fd == self.source:
+            try:
+                self.chunk = os.read(fd, self.chunk_limit)
+            except BlockingIOError:
+                return
+            poll.unregister(fd)
+            if self.chunk:
+                # Stop polling this pipe until the chunk is admitted and drained.
+                self.retry_at = time.monotonic()
+            else:
+                self.close_source()
+                self.close_sink()
+                self.finished = True
+            return
+        try:
+            count = os.write(fd, memoryview(self.chunk)[self.sent:])
+        except BlockingIOError:
+            return
+        if count <= 0:
+            raise OSError("generated Q54 WAN relay write made no progress")
+        self.sent += count
+        if self.sent == len(self.chunk):
+            self.chunk = b""
+            self.sent = 0
+            poll.unregister(fd)
+            poll.register(self.source, select.POLLIN)
+
+
 def _q54_duplex(fixture, source, sink, close_source, close_sink, children, resources, deadline,
-                *, mode=_GENERATED_Q54_MODE):
+                *, mode=_GENERATED_Q54_MODE, wan_pacer=None, relays=()):
     diagnostic_offset, result_bytes = _q54_result_layout(mode)
     poll = select.poll()
     for fd, event in ((source, select.POLLOUT), (sink, select.POLLIN)):
         os.set_blocking(fd, False)
         poll.register(fd, event)
+    relay_fds = {fd: relay for relay in relays for fd in (relay.source, relay.sink)}
+    for relay in relays:
+        relay.start(poll)
     pending = list(children)
     sent = received = 0
     result = bytearray(result_bytes + 1)
     interval = resources.policy.interval_seconds
     with memoryview(fixture) as payload, memoryview(result) as output:
-        while source is not None or sink is not None or pending:
+        while source is not None or sink is not None or pending or any(not relay.finished for relay in relays):
             resources.check(deadline=deadline)
             for role, process in pending[:]:
                 status = resources.acknowledge_child_exit(process, deadline=deadline)
@@ -364,10 +432,15 @@ def _q54_duplex(fixture, source, sink, close_source, close_sink, children, resou
                 if source is not None:
                     raise RuntimeError("generated Q54 role exited before fixture EOF")
                 pending.remove((role, process))
-            if source is None and sink is None and not pending:
+            if source is None and sink is None and not pending and all(relay.finished for relay in relays):
                 break
             wait = min(resources.remaining(deadline), interval)
-            for fd, events in poll.poll(int(wait * 1000)):
+            for relay in relays:
+                wait = min(wait, relay.admit(poll, wan_pacer))
+            # A rounded-down sub-millisecond rate wait would repeatedly poll
+            # without blocking. Recheck the work deadline before acting on events.
+            timeout_ms = math.ceil(wait * 1000) if relays else int(wait * 1000)
+            for fd, events in poll.poll(timeout_ms):
                 resources.remaining(deadline)
                 if events & select.POLLNVAL:
                     raise OSError("invalid generated Q54 transport descriptor")
@@ -397,6 +470,8 @@ def _q54_duplex(fixture, source, sink, close_source, close_sink, children, resou
                         poll.unregister(fd)
                         close_sink()
                         sink = None
+                elif fd in relay_fds:
+                    relay_fds[fd].ready(poll, fd, events)
         resources.check(deadline=deadline)
         resources.remaining(deadline)
         if not all(math.isfinite(value) for value, in iter_unpack("<d", output[:diagnostic_offset])):
@@ -449,9 +524,11 @@ def _check_generated_q54_disk(scratch_fd, floor):
 
 def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin, scratch_floor, resources, deadline,
                                 *, fresh_tail=False, diagnostics=False, balanced_mlp=False, rotation_parity=False,
-                                fourfold=False, early_value=False, delayed_attention=False):
+                                fourfold=False, early_value=False, delayed_attention=False, wan_pacer=None):
     mode = _q54_selector(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold,
                          early_value, delayed_attention)
+    if wan_pacer is not None:
+        _validate_q54_wan_pacer(wan_pacer, mode)
     # Close child-facing pipe ends immediately after inheritance. Retain the
     # plan for the post-run pin check; the caller retains the scratch anchor.
     with ExitStack() as owner:
@@ -469,6 +546,17 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
         _check_q54_plan_fd(plan, plan_pin, resources, deadline)
         (request_read, close_request_read), (request_write, close_request_write) = pipe()
         (reply_read, close_reply_read), (reply_write, close_reply_write) = pipe()
+        relay_options = {}
+        if wan_pacer is not None:
+            request_sink = request_write, close_request_write
+            reply_sink = reply_write, close_reply_write
+            request_source, (request_write, close_request_write) = pipe()
+            reply_source, (reply_write, close_reply_write) = pipe()
+            relays = (_Q54PipeRelay(request_source, request_sink, ("client", "evaluator")),
+                      _Q54PipeRelay(reply_source, reply_sink, ("evaluator", "client")))
+            if any(min(relay.source, relay.sink) < 3 for relay in relays):
+                raise ValueError("generated Q54 WAN relay pipes require descriptors >=3")
+            relay_options = {"wan_pacer": wan_pacer, "relays": relays}
         (fixture_read, close_fixture_read), (fixture_write, close_fixture_write) = pipe()
         (result_read, close_result_read), (result_write, close_result_write) = pipe()
         if min(fixture_read, fixture_write, result_read, result_write) < 3:
@@ -490,15 +578,32 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
         for close in (close_request_write, close_reply_read, close_fixture_read, close_result_write):
             close()
         staged = _q54_duplex(fixture, fixture_write, result_read, close_fixture_write, close_result_read,
-                              (("evaluator", evaluator), ("client", client)), resources, deadline, mode=mode)
+                              (("evaluator", evaluator), ("client", client)), resources, deadline,
+                              mode=mode, **relay_options)
         _check_q54_plan_fd(plan, plan_pin, resources, deadline)
         return staged
+
+
+def _validate_q54_wan_pacer(pacer, mode):
+    from pllm.deployment.wan import BENCHMARK_WAN
+    from pllm.runtime.native_wan import SharedPacer
+
+    if mode != _GENERATED_Q54_DELAYED_ATTENTION_MODE:
+        raise ValueError("generated Q54 WAN requires delayed attention")
+    roles = {"client": "client", "evaluator": "evaluator"}
+    rates = {(party, direction): getattr(BENCHMARK_WAN, direction + "_mbps") * 1e6 / 8
+             for party in roles for direction in ("upload", "download")}
+    if (type(pacer) is not SharedPacer or pacer.conditions != BENCHMARK_WAN or pacer.assignments != roles
+            or {key: bucket["rate"] for key, bucket in pacer.buckets.items()} != rates):
+        raise ValueError("generated Q54 WAN requires the benchmark client/evaluator profile")
+    if pacer.links or any(bucket["bytes"] for bucket in pacer.buckets.values()):
+        raise ValueError("generated Q54 WAN requires an empty pacing ledger")
 
 
 def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, resources, deadline,
                              assessment_bytes, fresh_tail=False, diagnostics=False, balanced_mlp=False,
                              rotation_parity=False, fourfold=False, early_value=False, delayed_attention=False,
-                             _comparison=None):
+                             _comparison=None, wan_pacer=None):
     """Return private legacy slots or a one-shot delayed result to the scope owner."""
     import numpy as np
 
@@ -509,6 +614,8 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
 
     selector = _q54_selector(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold,
                              early_value, delayed_attention)
+    if wan_pacer is not None:
+        _validate_q54_wan_pacer(wan_pacer, selector)
     launch = nullcontext()
     if delayed_attention:
         from examples.benchmarks.openfhe_six_row_comparison import SixRowComparison
@@ -544,6 +651,10 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
         # immutable handoff and one native 32 KiB slot vector.
         common = quote["common_bytes"]
         transport = 4 * (512 << 10) + _Q54_IO_CHUNK + (8 << 10)
+        if wan_pacer is not None:
+            from pllm.runtime.native_wan import READ_CHUNK_BYTES
+
+            transport += 2 * ((512 << 10) + READ_CHUNK_BYTES)
         diagnostic_offset, result_bytes = _q54_result_layout(selector)
         staging = _q54_reply_staging(result_bytes, assessment_bytes)
         if (type(assessment_bytes) is not int or assessment_bytes < 0
@@ -555,6 +666,8 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
             ("rotation_parity", rotation_parity), ("fourfold", fourfold), ("early_value", early_value),
             ("delayed_attention", delayed_attention),
         ) if enabled}
+        if wan_pacer is not None:
+            mode["wan_pacer"] = wan_pacer
         staged = _measure_generated_q54_roles(
             probe, fixture, plan_path, scratch_fd, plan_pin, quote["minimum_scratch_disk_bytes"],
             resources, deadline, **mode,

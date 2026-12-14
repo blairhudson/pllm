@@ -12,6 +12,28 @@ from pllm.metrics.wan import _check_native_sample
 from pllm.runtime.native_wan import CHUNK_BYTES, READ_CHUNK_BYTES, NativePartyNetwork, SharedPacer
 
 
+def test_try_reserve_debits_both_endpoints_only_when_both_are_ready(monkeypatch):
+    from pllm.runtime import native_wan
+
+    now = [0.0]
+    monkeypatch.setattr(native_wan, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    pacer = SharedPacer(WanConditions(download_mbps=8, upload_mbps=1), ("client", "a", "b"))
+    assert pacer.try_reserve("client", "a", 8000) == pytest.approx(0.064)
+    now[0] = 0.032
+    assert pacer.try_reserve("client", "a", 8000) == pytest.approx(0.032)
+    assert pacer.snapshot()["total_stream_bytes"] == 0
+    assert all(bucket["bytes"] == 0 for bucket in pacer.buckets.values())
+    assert pacer.buckets["a", "download"]["tokens"] >= 8000
+    now[0] = 0.064
+    assert pacer.try_reserve("client", "a", 8000) == 0
+    assert pacer.try_reserve("client", "b", 8000) == pytest.approx(0.064)
+    assert pacer.try_reserve("a", "client", 8000) == 0
+    sample = pacer.snapshot()
+    assert sample["directed_stream_bytes"] == {"client->a": 8000, "a->client": 8000}
+    assert sample["parties"]["b"]["download"]["admitted_bytes"] == 0
+    _check_native_sample(sample, pacer.conditions, pacer.assignments)
+
+
 @pytest.mark.parametrize("direction", ("upload", "download"))
 def test_concurrent_peers_share_caps_and_directions_remain_independent(direction):
     conditions = WanConditions(download_mbps=1 if direction == "download" else 8,
