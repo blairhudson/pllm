@@ -1,0 +1,412 @@
+"""Generated delayed Q54 input RMS: conditional stock HYBRID ownership model.
+
+No OpenFHE operation runs here. The packed evaluator still drops eagerly;
+the delayed state/lifetime and drop schedule come from the CPU experiments.
+As in openfhe_q54_measurement, these are source-derived retained backings,
+not allocator capacities, native peaks, or an upper bound on RSS. NTT and
+encoder internals, vector overcapacity, metadata and allocator overhead need
+native coverage before this split can qualify.
+"""
+
+from dataclasses import dataclass
+from hashlib import sha256
+from itertools import zip_longest
+from struct import unpack_from
+
+from examples.benchmarks import openfhe_q54_execution_error_energy as energy
+from examples.benchmarks import openfhe_q54_execution_error_rms_events as drops
+from examples.benchmarks import openfhe_q54_measurement as measurement
+
+U = measurement.upstream
+LIMB = measurement.LIMB_BYTES
+MIB = measurement.MIB
+HYBRID = frozenset({"digits", "digit_copy", "digit_complement", "part_p", "basis_switch"})
+ARITHMETIC = ((measurement.SCRATCH_KINDS - HYBRID) | measurement.RESERVATIONS.keys()
+              | measurement.EVALUATOR_MINIMUM.keys() | {"pre_drop"})
+KEY_COEFFICIENT_BYTES = 4 * (U.Q + U.P) * LIMB
+_SOURCE = (
+    ("    void enter(KeyStage stage)", "    void finish()",
+     "c751ba7f00c52d4cba8a0409eccb80d4c93fe4a504cc9375986cd117b074f09d"),
+    ("    void replace(const std::set<uint32_t>& desired)", "    static std::vector<int32_t> rotations",
+     "9c187edb1c623917081b3f640f70728723e4f47908c3c3f449bf1d64fa4013c6"),
+    ("Ciphertext<DCRTPoly> evaluate_packed_plan(", "bool admitted_rotation(",
+     "4b5b0de83043c1d64bfd2db01beecfa557ca38b7ce273e42ae90b5bb6b06114c"),
+    ("        keys.enter(KeyStage::Norm);\n        std::vector",
+     "        auto qkv = evaluate_unary_dense(context, normalized, plan_.qkv[phase]);",
+     "7ca2085f3df6b89110a1fdeacd02867edbc088f8444282b9ec09cd64940ef80b"),
+)
+_KEY_SOURCE = (
+    ("std::vector<DCRTPoly> read_polynomials(", "void write_polynomials(",
+     "8b14066f2f300c78b85bf53e811cc65959b31cfa68ff0f412f4708d2b44cf6b1"),
+    ("lbcrypto::EvalKey<DCRTPoly> read_eval_key_record(", "void require_end_of_key_stream(",
+     "b7a12228052967c316f7ddf93ce23f01110a33d319fdc92ea6635d605737a11b"),
+    ("KeySpool::Key KeySpool::load(", "void KeySpool::close()",
+     "2cf47622ee148032a9a0839a22c0c9d6f3919c98e6ad430b146d214c1fa85a7c"),
+)
+
+
+def _check_source(source, pins):
+    for start, end, digest in pins:
+        begin = source.find(start)
+        finish = source.find(end, begin + len(start))
+        if (source.count(start) != 1 or finish < 0
+                or source.rfind("/*", 0, begin) > source.rfind("*/", 0, begin)
+                or sha256(source[begin:finish].encode()).hexdigest() != digest):
+            raise ValueError("provider RMS evaluation or key transition source differs")
+
+
+@dataclass(frozen=True)
+class Limits:
+    shared: int
+    arithmetic: int
+    live: int
+
+
+def _limits(quote):
+    owners = quote["evaluation_owners"]
+    limits = Limits(owners["key_import_or_hybrid_scratch"], owners["evaluator_arithmetic_scratch"],
+                    owners["evaluator_live_coefficients"])
+    if (LIMB != MIB or limits != Limits(296 * MIB, measurement.SCRATCH_CAP, 1268 * MIB)
+            or limits.arithmetic != 416 * MIB
+            or limits.shared != KEY_COEFFICIENT_BYTES
+            or owners["installed_keys"] != 7 * limits.shared
+            or quote["stage_coefficient_bytes"]["input_rms"] != limits.live
+            or quote["key_spool"]["stage_key_counts"] != [[7, 2, 4, 6, 6]] * len(U.TWO_DECODE_SHAPES)):
+        raise ValueError("existing Q54 reservations differ")
+    return limits
+
+
+@dataclass(frozen=True)
+class Site:
+    ssa: int
+    stage: str
+    step: int = 0
+
+
+@dataclass(frozen=True)
+class Event:
+    site: Site
+    action: str
+    backing: int = 0
+    kind: str = ""
+    size: int = 0
+
+
+class _Trace:
+    """Backing IDs persist across moves; an ID can group same-lifetime limbs."""
+
+    def __init__(self):
+        self.events = []
+        self.site = Site(0, "norm_keys")
+
+    def add(self, kind, size):
+        identity = len(self.events) + 1
+        self.events.append(Event(self.site, "allocate", identity, kind, size))
+        return identity
+
+    def retire(self, *identities):
+        self.events.extend(Event(self.site, "retire", identity) for identity in identities)
+
+    def publish(self, identities):
+        self.events.extend(Event(self.site, "publish", identity) for identity in identities)
+
+    def mode(self, action):
+        self.events.append(Event(self.site, action))
+
+
+def _stock_switch(trace, q, ssa, *, rotate=False, step=0):
+    minima = dict(measurement._switch_footprint(q, rotate=rotate))
+    down = measurement._first_down_footprint(minima)
+    qp = (q + U.P) * LIMB
+    digits = []
+    for start in range(0, q, measurement.Q_PER_PARTITION):
+        trace.site = Site(ssa, "digit_assembly", step)
+        part = min(q - start, measurement.Q_PER_PARTITION) * LIMB
+        partition = trace.add("digit_copy", part)
+        complement = trace.add("digit_complement", qp - part)
+        digits.append(trace.add("digits", qp))
+        trace.retire(complement, partition)
+
+    trace.site = Site(ssa, "extended", step)
+    permutation = (trace.add("permutation", minima["permutation"]),) if rotate else ()
+    extended = tuple(trace.add("extended", qp) for _ in range(2))
+    outputs = []
+    for prefix, component in zip(("first", "second"), extended, strict=True):
+        trace.site = Site(ssa, f"{prefix}_basis", step)
+        transform = (trace.add("transform", minima["transform"]),) if rotate else ()
+        part_p = trace.add("part_p", minima["part_p"])
+        basis = trace.add("basis_switch", minima["basis_switch"])
+        trace.retire(part_p)
+        trace.site = Site(ssa, f"{prefix}_fill", step)
+        outputs.append(trace.add("mod_down", down["mod_down"] - LIMB))
+        expression = trace.add("down_expression", down["down_expression"])
+        outputs.append(trace.add("mod_down", LIMB))
+        trace.retire(expression, basis, component, *transform)
+        # Stock returns B before A: B's Q output survives A's complete down
+        # and both digits survive both downs (no early split digit release).
+    trace.site = Site(ssa, "switch_return", step)
+    trace.retire(*digits, *permutation)
+    return tuple(outputs)
+
+
+def _pair(trace, kind, q, *, drop):
+    if not drop:
+        return (trace.add(kind, 2 * q * LIMB),), ()
+    # Last limbs stay on scratch when the retained pair is published. Each
+    # distinct tail survives its component's serial drop expression.
+    body = trace.add(kind, 2 * (q - 1) * LIMB)
+    return (body,), tuple(trace.add("pre_drop", LIMB) for _ in range(2))
+
+
+def _arithmetic(trace, owner, record, inputs, alignment, *, drop):
+    ssa = owner.ssa
+    op = record[0]
+    q = owner.before.towers
+    trace.site = Site(ssa, "operation")
+    aligned = []
+    pair = tails = ()
+    if alignment:
+        excess_backing = ()
+        if op == 1:
+            aligned.append(trace.add("alignment", 4 * q * LIMB))
+            excess_backing = (trace.add("alignment_tail", 2 * (sum(inputs) - 2 * q) * LIMB),)
+        elif op == 0:
+            # EvalAdd clones the left result before cloning/adjusting right.
+            pair, tails = _pair(trace, "operation_pair", q, drop=drop)
+            excess = 2 * (inputs[0] - q) * LIMB
+            if excess:
+                excess_backing = (trace.add("add_left_tail", excess),)
+            aligned.append(trace.add("alignment", 2 * inputs[1] * LIMB))
+        else:
+            raise ValueError("unexpected RMS operand alignment")
+        for edge in alignment:
+            trace.site = Site(ssa, f"align_{edge.edge}")
+            trace.retire(trace.add("drop", LIMB))
+        trace.retire(*excess_backing)
+    trace.site = Site(ssa, "convolution" if op == 1 else "operation")
+    encoding = (trace.add("encoding", q * LIMB),) if op in (3, 6) else ()
+    if not pair:
+        pair, tails = _pair(trace, "product_pair" if op == 1 else "operation_pair", q, drop=drop)
+    if op == 1:
+        third = trace.add("product", q * LIMB)
+        # FLEXIBLEAUTO alignment clones belong to the unkeyed multiply, not
+        # to KeySwitchCore. Original SSA operands still belong to the caller.
+        trace.retire(*aligned)
+        switched = _stock_switch(trace, q, ssa)
+        trace.site = Site(ssa, "relinearize")
+        trace.retire(third, *switched)
+    else:
+        trace.retire(*aligned, *encoding)
+    return pair, tails
+
+
+def _events(records, ledger, ordered_drops):
+    trace = _Trace()
+    # Price the maximal single streamed key at both boundaries. Installed
+    # keys have their own reservation; replace() imports sequentially and
+    # completes before entering any evaluator operation.
+    trace.mode("import")
+    trace.retire(trace.add("key_import", KEY_COEFFICIENT_BYTES))
+    trace.site = Site(0, "enter")
+    trace.mode("evaluate")
+    # Same uint32_t and shared_ptr assumptions as the attention experiment,
+    # with the RMS evaluator's reserve extent rather than attention's.
+    count = len(ledger.owners)
+    vectors = {"uses_vector": count * 4, "values_vector": count * 16}
+    fixed = tuple(trace.add(kind, size) for kind, size in (measurement.RESERVATIONS | vectors).items())
+    live = {0: (trace.add("payload", 2 * ledger.owners[0].after.towers * LIMB),)}
+    output_drops = {event.ssa for event in ordered_drops if event.edge == "output"}
+    # Sensitivity ends after the gamma product. The terminal bias/mask
+    # multiply and its drop still execute and need backing coverage.
+    terminal = drops.OUTPUT + 1
+    if len(records) != terminal or records[-1] != (3, drops.OUTPUT, 0):
+        raise ValueError("unexpected RMS terminal drop")
+    output_drops.add(terminal)
+    for owner, record in zip(ledger.owners[1:], records, strict=True):
+        ssa = owner.ssa
+        op, _, rhs = record
+        deps = energy._dependencies(record)
+        inputs = tuple(ledger.owners[i].after.towers for i in deps)
+        drop = ssa in output_drops
+        if owner.after.towers != owner.before.towers - int(drop) or not set(deps) <= live.keys():
+            raise ValueError("RMS drop or backing lifetime differs")
+        if op == 5:
+            if drop:
+                raise ValueError("unexpected drop of a rotation result")
+            pair, tails = (), ()
+            for step, rotation in enumerate(U.ROTATION_CHAINS.get(rhs, (rhs,))):
+                if rotation not in energy.KEYS:
+                    raise ValueError("RMS switch requires an uninstalled rotation")
+                successor = _stock_switch(trace, owner.before.towers, ssa, rotate=True, step=step)
+                # Assignment to the caller's result follows switch return.
+                trace.retire(*pair)
+                pair = successor
+        else:
+            alignment = tuple(e for e in ordered_drops if e.ssa == ssa and e.edge != "output")
+            pair, tails = _arithmetic(trace, owner, record, inputs, alignment, drop=drop)
+        trace.site = Site(ssa, "publish")
+        trace.publish(pair)
+        live[ssa] = pair
+        for component, tail in enumerate(tails):
+            trace.site = Site(ssa, "drop", component)
+            trace.retire(trace.add("drop", LIMB), tail)
+        trace.site = Site(ssa, "last_use")
+        for dep in dict.fromkeys(deps):
+            if ledger.owners[dep].last == ssa:
+                trace.retire(*live.pop(dep))
+    if live.keys() != {len(records)}:
+        raise ValueError("unexpected RMS terminal owners")
+    trace.site = Site(len(records), "handoff")
+    trace.retire(*fixed)
+    trace.site = Site(len(records), "qkv_keys")
+    trace.mode("import")
+    trace.retire(trace.add("key_import", KEY_COEFFICIENT_BYTES))
+    # The normalized pair belongs to QKV at this boundary, including import.
+    trace.mode("finish")
+    return tuple(trace.events)
+
+
+@dataclass(frozen=True)
+class Bytes:
+    live: int = 0
+    arithmetic: int = 0
+    hybrid: int = 0
+    key_import: int = 0
+
+    @property
+    def strict_scratch(self):
+        return self.arithmetic + self.hybrid
+
+
+@dataclass(frozen=True)
+class Result:
+    phase: tuple[int, int]
+    relinearizations: tuple[tuple[int, int], ...]
+    strict_fits: bool
+    split_fits: bool
+    peaks: Bytes
+    strict_peak: int
+    site_peaks: tuple[tuple[Site, Bytes], ...]  # independent per-bucket maxima
+
+
+def _bucket(kind):
+    if kind == "payload":
+        return "live"
+    if kind in HYBRID:
+        return "hybrid"
+    if kind in ARITHMETIC:
+        return "arithmetic"
+    if kind == "key_import":
+        return "key_import"
+    raise ValueError("unclassified RMS backing")
+
+
+def _maxima(left, right):
+    return Bytes(max(left.live, right.live), max(left.arithmetic, right.arithmetic),
+                 max(left.hybrid, right.hybrid), max(left.key_import, right.key_import))
+
+
+def _census(events):
+    live = {}
+    totals = dict.fromkeys(("live", "arithmetic", "hybrid", "key_import"), 0)
+    sites = {}
+    peaks = Bytes()
+    strict = 0
+    mode = None
+    sequence = 0
+    transitions = ("import", "evaluate", "import", "finish")
+    seen = set()
+    for event in events:
+        if event.action == "allocate":
+            if (event.backing in seen or event.size <= 0 or event.backing <= 0
+                    or mode in (None, "finish")):
+                raise ValueError("invalid RMS backing birth")
+            bucket = _bucket(event.kind)
+            if (bucket == "key_import") != (mode == "import"):
+                raise ValueError("key import and evaluation scratch must be exclusive")
+            seen.add(event.backing)
+            live[event.backing] = (event.kind, event.size)
+            totals[bucket] += event.size
+        elif event.action in ("retire", "publish"):
+            if event.backing not in live:
+                raise ValueError("unknown or retired RMS backing")
+            kind, size = live.pop(event.backing)
+            totals[_bucket(kind)] -= size
+            if event.action == "publish":
+                if mode != "evaluate" or kind not in {"product_pair", "operation_pair", "mod_down"}:
+                    raise ValueError("unsupported RMS backing transfer")
+                live[event.backing] = ("payload", size)
+                totals["live"] += size
+        else:
+            if (sequence >= len(transitions) or event.action != transitions[sequence]
+                    or any(totals[k] for k in ("hybrid", "key_import", "arithmetic"))):
+                raise ValueError("invalid RMS transition or overlapping key import and evaluation scratch")
+            mode = event.action
+            sequence += 1
+        usage = Bytes(**totals)
+        peaks = _maxima(peaks, usage)
+        strict = max(strict, usage.strict_scratch)
+        sites[event.site] = _maxima(sites.get(event.site, Bytes()), usage)
+    if mode != "finish" or not live or any(kind != "payload" for kind, _ in live.values()):
+        raise ValueError("incomplete RMS scratch replay")
+    return peaks, strict, tuple(sites.items())
+
+
+def _replay(phase, records, ledger, ordered_drops, limits, supplied=None):
+    expected = _events(records, ledger, ordered_drops)
+    if supplied is not None:
+        for want, got in zip_longest(expected, supplied):
+            if type(got) is not Event or want != got:
+                raise ValueError("RMS backing lifetime/order or transition differs from generated plan")
+    peaks, strict, site_peaks = _census(expected)
+    shared_fit = max(peaks.hybrid, peaks.key_import) <= limits.shared
+    return Result(phase, tuple((owner.ssa, owner.before.towers)
+                               for owner, record in zip(ledger.owners[1:], records, strict=True) if record[0] == 1),
+                  peaks.live <= limits.live and peaks.key_import <= limits.shared and strict <= limits.arithmetic,
+                  peaks.live <= limits.live and shared_fit and peaks.arithmetic <= limits.arithmetic,
+                  peaks, strict, site_peaks)
+
+
+def _inputs():
+    energy._check_provider()
+    provider = energy.base._PROVIDER
+    _check_source(provider.read_text(), _SOURCE)
+    _check_source(provider.with_name("eval_key_ingress.cpp").read_text(), _KEY_SOURCE)
+    candidate = U._checked_generated_candidate(*U._generated_composition_operands())
+    limits = _limits(U._sealed_continuation_quote(candidate))
+    public = energy.parameters.public_profile()
+    phases = []
+    for i, (phase, (source, plan, *_)) in enumerate(zip(U.TWO_DECODE_SHAPES, candidate.phases, strict=True)):
+        if (sha256(plan).hexdigest() != energy.PLAN_PINS[i]
+                or sha256(source.tobytes()).hexdigest() != energy.INPUT_PINS[i]):
+            raise ValueError("generated RMS phase or packed wire differs")
+        records = tuple(unpack_from("<HHH", record) for record in U._audit_packed_wire(plan, "RMS scratch"))
+        states = energy._states(records, public, (energy.CUT,))
+        ledger = energy._ledger(records, states, energy._last_uses(records))
+        phases.append((phase, records, ledger, drops._event_schedule(phase, records, public), limits))
+    return tuple(phases)
+
+
+def compare():
+    """Check all generated phases against unchanged quote reservations."""
+    return tuple(_replay(*phase) for phase in _inputs())
+
+
+def main():
+    for result in compare():
+        print(f"{result.phase}: {len(result.relinearizations)} relinearizations; "
+              f"strict={result.strict_peak / MIB:.6f} MiB fit={result.strict_fits}; "
+              f"split fit={result.split_fits} (live={result.peaks.live / MIB:g}, "
+              f"arithmetic={result.peaks.arithmetic / MIB:.6f}, "
+              f"HYBRID={result.peaks.hybrid / MIB:g}, import={result.peaks.key_import / MIB:g} MiB)")
+        sites = dict(result.site_peaks)
+        print(f"  SSA 7 first/second fill arithmetic: "
+              f"{sites[Site(7, 'first_fill')].arithmetic / MIB:.6f}/"
+              f"{sites[Site(7, 'second_fill')].arithmetic / MIB:.6f} MiB; "
+              f"SSA 56 held/published live coefficients: "
+              f"{sites[Site(56, 'first_fill')].live / MIB:g}/{sites[Site(56, 'publish')].live / MIB:g} MiB")
+    print("Conditional CPU retained-backing model; native schedule, accounting and fit unverified.")
+
+
+if __name__ == "__main__":
+    main()
