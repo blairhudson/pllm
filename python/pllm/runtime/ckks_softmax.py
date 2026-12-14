@@ -47,7 +47,7 @@ def reciprocal(a, u, iterations):
     return result
 
 
-def bounded_reciprocal(a, u, iterations, lower, upper):
+def bounded_reciprocal(a, u, iterations, lower, upper, *, fuse_last=False):
     """Return a scaled Chebyshev reciprocal, public scale, and relative error bound.
 
     The encrypted u is already scaled to [2*lower/(lower+upper),
@@ -59,11 +59,19 @@ def bounded_reciprocal(a, u, iterations, lower, upper):
     amplitude = (upper - lower) / (upper + lower)
     at_zero = 1.0
     result = a.add_plain(residual, at_zero)
-    for _ in range(1, iterations):
+    for step in range(1, iterations):
         amplitude = amplitude**2 / 2
         at_zero = at_zero**2 - amplitude
-        residual = a.add_plain(a.multiply(residual, residual), -amplitude)
-        result = a.multiply(result, a.add_plain(residual, at_zero))
+        square = a.multiply(residual, residual)
+        if fuse_last and step == iterations - 1:
+            # No subsequent step consumes the last residual. Fold its two
+            # public offsets before encoding, saving one packed operation.
+            term = a.add_plain(square, at_zero - amplitude)
+        else:
+            residual = a.add_plain(square, -amplitude)
+            term = a.add_plain(residual, at_zero)
+        result = a.multiply(result, term)
+        del square, term
     amplitude = amplitude**2 / 2
     factor = at_zero**2 - amplitude
     return result, factor, amplitude / factor

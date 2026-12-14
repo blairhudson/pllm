@@ -263,29 +263,42 @@ def test_evaluator_centered_block_plan_uses_only_public_shapes_and_weights():
         block_fixture(qkv, inputs, weights, evaluator_centered=True)
 
 
-def test_mean_centered_softmax_range_and_reciprocal_bounds():
+@pytest.mark.parametrize("refined", [False, True])
+def test_mean_centered_softmax_range_and_reciprocal_bounds(refined):
     import numpy as np
     from numpy.polynomial import Polynomial
 
-    from pllm.runtime.ckks_diagonal_chain import MEAN_CENTERED_SCORE_RANGE, _QUARTER_EXP
+    from pllm.runtime.ckks_diagonal_chain import (
+        MEAN_CENTERED_SCORE_RANGE, _QUARTER_EXP, _QUARTER_FACTORS, _QUARTER_LEADING, _quarter_product,
+    )
     from pllm.runtime.ckks_softmax import bounded_reciprocal
 
     low, high = MEAN_CENTERED_SCORE_RANGE
     poly = Polynomial(_QUARTER_EXP)
+    if refined:
+        poly = Polynomial([_QUARTER_LEADING])
+        for shift, offset in _QUARTER_FACTORS:
+            poly *= Polynomial([shift, 1])**2 + offset
     # Extrema of the relative error solve P' - 4P = 0.
     roots = (poly.deriv() - 4 * poly).roots()
     points = roots.real[(np.abs(roots.imag) < 1e-12) & (roots.real >= low / 16) & (roots.real <= high / 16)]
     points = np.r_[low / 16, points, high / 16]
-    assert np.max(np.abs(poly(points) * np.exp(-4 * points) - 1)) <= 2.5e-5
-
     clear = SimpleNamespace(add_plain=np.add, multiply=np.multiply, negate=np.negative)
+    values = poly(points)
+    if refined:
+        assert len(points) == 16
+        factored = _QUARTER_LEADING * _quarter_product(clear, points, _QUARTER_FACTORS)
+        np.testing.assert_allclose(factored, values, rtol=1e-13)
+        values = factored
+    assert np.max(np.abs(values * np.exp(-4 * points) - 1)) <= (2.7e-9 if refined else 2.5e-5)
+
     low, high = 0.999975, 10.613 * 1.000025
-    for steps in (2, 3, 4):
+    for steps in (2, 3, 5 if refined else 4):
         u = 2 * np.linspace(low, high, 1024) / (high + low)
-        inverse, factor, error = bounded_reciprocal(clear, u, steps, low, high)
+        inverse, factor, error = bounded_reciprocal(clear, u, steps, low, high, fuse_last=refined)
         assert np.max(np.abs(u * inverse / factor - 1)) <= error + 1e-13
         low, high = (1 - error)**2 / 6, (1 + error)**2
-    assert error < 3e-6
+    assert error < (4.5e-12 if refined else 3e-6)
 
 
 def test_mean_centered_softmax_keeps_inactive_scores_out_of_polynomial_powers(monkeypatch):

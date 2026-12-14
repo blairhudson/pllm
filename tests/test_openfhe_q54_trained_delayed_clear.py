@@ -67,11 +67,44 @@ def test_trained_delayed_clear_keeps_hard_refusals(fault, refusal):
         comparison.compare_delayed_clear(*_bind(tuple(staged), binding))
 
 
-def test_trained_delayed_clear_still_requires_the_exact_phase_program(monkeypatch):
-    pins = upstream._DELAYED_VALUE_PROGRAMS
-    monkeypatch.setattr(upstream, "_DELAYED_VALUE_PROGRAMS", (pins[1], pins[0], pins[2]))
+@pytest.mark.parametrize("refined", [False, True])
+def test_trained_delayed_clear_still_requires_the_exact_phase_program(monkeypatch, refined):
+    name = "_REFINED_PROGRAMS" if refined else "_DELAYED_VALUE_PROGRAMS"
+    pins = getattr(upstream, name)
+    monkeypatch.setattr(upstream, name, (pins[1], pins[0], pins[2]))
     with pytest.raises(ValueError, match="phase program pin differs"):
-        comparison.compare_delayed_clear(*upstream._generated_composition_operands())
+        comparison.compare_delayed_clear(*upstream._generated_composition_operands(), refined=refined)
+
+
+def test_refined_attention_checks_ranges_and_charges_delayed_coowners():
+    staged, binding, skip = upstream._generated_composition_operands()
+    candidate = upstream._candidate(staged, binding, skip, tail_profile=upstream.TailProfile.CONTINUATION_PRE64,
+                                    refined=True)
+    with pytest.raises(ValueError, match="trained-style clear replay"):
+        upstream._fourfold_clear(staged, binding, candidate, delayed_value=True)
+    replay, _ = upstream._replay_candidate(staged, binding, candidate.wire, candidate, fourfold=True,
+                                           delayed_value=True, generated_limits=False)
+    assert replay["status"] == "deterministic-slack"
+    for phase in replay["phases"]:
+        for head in phase["heads"]:
+            assert len(head["denominators"]) == 3
+            assert all(0 < lo <= hi for lo, hi in head["denominators"])
+        quotes = phase["delayed_value_logical_attention"]
+        assert len(quotes) == 2
+        assert all(q["operations"] == 143 and q["operation_cap"] == 144 for q in quotes)
+        assert max(q["live_towers"] for q in quotes) == 313
+    # An out-of-domain centered score must refuse before the first reciprocal.
+    rows, prefix = upstream.TWO_DECODE_SHAPES[0]
+    mask = np.tile(upstream._layout(rows, prefix)[1].ravel(), upstream.SLOTS // upstream.STRIDE)
+    q = np.zeros(upstream.SLOTS)
+    q[np.flatnonzero(mask)[-1]] = 100
+    one = upstream._point(np.ones(upstream.SLOTS))
+    result, centered, denominators = upstream._program(
+        candidate.phases[0][3], (upstream._point(q), one, one),
+        (upstream.SCORE_TOWERS, upstream.SCORE_TOWERS, upstream.VALUE_TOWERS), upstream.CONTEXT_TOWERS,
+        rows=rows, prefix=prefix,
+    )
+    assert result is None and centered[1] * 16 > 13 and not denominators
 
 
 @pytest.mark.parametrize(("fault", "refusal"), [

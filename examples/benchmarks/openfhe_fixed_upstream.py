@@ -126,6 +126,7 @@ class TailProfile(Enum):
     CONTINUATION_PRE64 = b"pllm/ckks-fixed-continuation-pre64-clear/v1\0"
 
 
+_REFINED_CLEAR = b"pllm/ckks-fixed-continuation-pre64-refined-clear/v1\0"
 _SEALED_MANIFEST = b"pllm/ckks-fixed-continuation-pre64-sealed/v1\0"
 _GENERATED_OPERAND = "98777c568b7c4591dd096cb446e9146ece01736c301dabca8329977e03da3e41"
 _CLEAR_PLAN = "b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0"
@@ -214,7 +215,7 @@ def _packed_admission(
             rotations.add(rhs)
         level = min(towers[i] for i in deps) - (op in (1, 3))
         if step is not None:
-            if step.ssa == 126 and tuple(towers[i] for i in deps) != (27, 24):
+            if op == 1 and tuple(towers[i] for i in deps) != (27, 24):
                 raise ValueError("generated Q54 delayed value product inputs differ")
             level = len(step.output.q)
         if level < 2:
@@ -284,7 +285,7 @@ def generated_control():
     return operands, binding, operands[0][:, :WIDTH].copy()
 
 
-def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None):
+def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None, refined=False):
     if tail_profile is not None and tail_profile is not TailProfile.CONTINUATION_PRE64:
         raise ValueError("unknown fixed upstream tail profile")
     embeddings, gamma, projections, output, post_gamma, mlp_weights = _bind(staged, binding)
@@ -298,6 +299,10 @@ def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None):
     output_table = dense_projection_diagonals(output).astype("<f8").tobytes()
     _coefficient_limit(np.frombuffer(output_table, dtype="<f8"), _WIRE_COEFFICIENT_LIMIT, "Q54 O")
     manifest = _MANIFEST if tail_profile is None else tail_profile.value
+    if refined:
+        if tail_profile is not TailProfile.CONTINUATION_PRE64:
+            raise ValueError("refined attention requires PRE64 clear replay")
+        manifest = _REFINED_CLEAR
     parts = [manifest, pack("<4H", Q, P, SCALE_BITS, 0), bytes.fromhex(binding.sha256)]
     phases, quotes = [], []
     for ordinal, (rows, prefix) in enumerate(TWO_DECODE_SHAPES):
@@ -314,7 +319,8 @@ def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None):
         table = projection_table(projections, cosine[active], sine[active], attention_layout=True)
         _audit_qkv_wire(table, rows)
         attention = PackedSchedule(SLOTS, SCORE_TOWERS, value_towers=VALUE_TOWERS)
-        context = mean_centered_attention_context(attention, 0, 1, 2, ordinal=ordinal, shapes=TWO_DECODE_SHAPES)
+        context = mean_centered_attention_context(attention, 0, 1, 2, ordinal=ordinal, shapes=TWO_DECODE_SHAPES,
+                                                  refined=refined)
         program = attention.encode(context, output_towers=CONTEXT_TOWERS, early_reductions=True)
         # The parser reserves outer value slots but does not charge their
         # towers, or caller-held K/V aliases, to this plan's tower limit.
@@ -425,6 +431,14 @@ _DELAYED_VALUE_PROGRAMS = (
     "475cfb5c3f34b3b2de2f1c5140de41836454b9f3d1dedb4f537d6b3b3576cce9",
     "417002ea0c7fa498e580834883493041cd542c25b99551067c5b399b3049783e",
 )
+# CPU-only refined attention uses the serialized order. Its seven quadratic
+# factors need no peak-shaving permutation. The value window moves by 3 SSAs.
+_REFINED_ORDER = tuple(range(3, 146))
+_REFINED_PROGRAMS = (
+    "8173c021cd8e30a1216f9baddb27d660264633af5d59c8df5779402215be2720",
+    "1ae0e2cda2b0ed49bf9a86f4edd228a150f69dbee1ec99d290b640b5d6e5ebee",
+    "d7384e9caa3d8f25f56abd184f25297221c385ed7ad9a9b28826613e5b45b8d8",
+)
 
 
 @dataclass(frozen=True)
@@ -447,13 +461,17 @@ class _ValueStep:
 
 def _delayed_value_schedule(data):
     records = _audit_packed_wire(data, "Q54 delayed value")
-    _check_value_suffix(records)
+    if sha256(data).hexdigest() in _REFINED_PROGRAMS:
+        start = 129
+    else:
+        _check_value_suffix(records)
+        start = 126
     if ROTATION_CHAINS.get(16) != (4, 4, 4, 4):
         raise ValueError("generated Q54 delayed value rotation chain differs")
     # Only the relinearized product through the first window sum changes.
-    # The source alignment at 126 already targets the nominal Q24 scale.
+    # The source alignment at the product already targets the nominal Q24 scale.
     states = {}
-    for ssa in range(126, 134):
+    for ssa in range(start, start + 8):
         op, left, rhs = unpack_from("<HHH", records[ssa - 3])
         if op == 1:
             state = _ValueState(_Q24_MODULI, 2, _Q24_SCALE * _Q24_SCALE)
@@ -462,7 +480,7 @@ def _delayed_value_schedule(data):
             if op == 0 and state != states[rhs].output:
                 raise ValueError("generated Q54 delayed value add state differs")
         rotations = ROTATION_CHAINS.get(rhs, (rhs,)) if op == 5 else ()
-        reduce_after = ssa == 133
+        reduce_after = ssa == start + 7
         output = state
         reduced = None
         if reduce_after:
@@ -481,9 +499,14 @@ def _check_delayed_value_schedule(data, schedule):
 
 
 def _check_delayed_value_order(data, order):
-    if sha256(data).hexdigest() not in _DELAYED_VALUE_PROGRAMS:
+    digest = sha256(data).hexdigest()
+    if digest in _REFINED_PROGRAMS:
+        expected = _REFINED_ORDER
+    elif digest in _DELAYED_VALUE_PROGRAMS:
+        expected = _DELAYED_VALUE_ORDER
+    else:
         raise ValueError("generated Q54 delayed value program pin differs")
-    if order != _DELAYED_VALUE_ORDER:
+    if order != expected:
         raise ValueError("generated Q54 delayed value execution order differs")
 
 
@@ -615,11 +638,15 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
     if type(serialized) is not bytes or serialized != candidate.wire:
         raise ValueError("fixed upstream profile, position, append or operand binding differs")
     digest = sha256(candidate.wire).hexdigest()
+    refined = serialized.startswith(_REFINED_CLEAR)
     if not generated_limits:
-        header = TailProfile.CONTINUATION_PRE64.value + pack("<4H", Q, P, SCALE_BITS, 0) + bytes.fromhex(binding.sha256)
+        manifest = _REFINED_CLEAR if refined else TailProfile.CONTINUATION_PRE64.value
+        header = manifest + pack("<4H", Q, P, SCALE_BITS, 0) + bytes.fromhex(binding.sha256)
         if (not fourfold or early_value or candidate.tail_plan is None or not serialized.startswith(header)
                 or not serialized.endswith(candidate.tail_plan.wire())):
             raise ValueError("Q54 trained clear replay requires the bound PRE64 candidate")
+    elif refined:
+        raise ValueError("refined attention requires trained-style clear replay")
     elif early_value and (not fourfold or digest != _CLEAR_PLAN):
         raise ValueError("generated Q54 early value requires the pinned fourfold clear candidate")
     elif delayed_value and (early_value or not fourfold or digest != _CLEAR_PLAN):
@@ -652,11 +679,14 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
         replay_state = {}
         if early_value:
             attention = _early_value_program(attention)
-        if delayed_value:
-            if sha256(attention).hexdigest() != _DELAYED_VALUE_PROGRAMS[ordinal]:
+        if delayed_value or refined:
+            pins = _REFINED_PROGRAMS if refined else _DELAYED_VALUE_PROGRAMS
+            if sha256(attention).hexdigest() != pins[ordinal]:
                 raise ValueError("generated Q54 delayed value phase program pin differs")
+        if delayed_value:
+            order = _REFINED_ORDER if refined else _DELAYED_VALUE_ORDER
             schedule = _delayed_value_schedule(attention)
-            replay_state.update(value_schedule=schedule, execution_order=_DELAYED_VALUE_ORDER)
+            replay_state.update(value_schedule=schedule, execution_order=order)
             # Borrowed K/V remain live for both heads. Each head has one
             # distinct caller-owned tile; physical scratch is separate.
             quotes[ordinal]["delayed_value_logical_attention"] = tuple(
@@ -664,7 +694,7 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
                     attention, "Q54 delayed value", (SCORE_TOWERS, SCORE_TOWERS, VALUE_TOWERS), CONTEXT_TOWERS,
                     operation_cap=_ATTENTION_OPERATIONS, tower_cap=_ATTENTION_LIVE_TOWERS, retained_values=2,
                     retained_inputs=(1, 2), external_towers=external_towers,
-                    value_schedule={step.ssa: step for step in schedule}, execution_order=_DELAYED_VALUE_ORDER,
+                    value_schedule={step.ssa: step for step in schedule}, execution_order=order,
                 )
                 for external_towers in (SCORE_TOWERS, RESIDUAL_TOWERS)
             )

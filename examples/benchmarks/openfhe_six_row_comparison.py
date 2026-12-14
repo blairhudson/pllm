@@ -211,7 +211,7 @@ def _residual_metrics(slots, phases, *, encrypted=False):
     return rows, all(Fraction(row["l2_upper"]) < observer.RADIUS for row in rows)
 
 
-def compare_delayed_clear(staged, binding, skip, *, check_work=None):
+def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=False):
     """Check trained-style PRE64 delayed replay against ordinary replay and dense ideals.
 
     Accept the same descriptor operands, fixed source binding and independent
@@ -222,7 +222,7 @@ def compare_delayed_clear(staged, binding, skip, *, check_work=None):
         check_work()
     staged = _owned_staged(staged, binding)
     candidate = upstream._candidate(staged, binding, skip, tail_profile=upstream.TailProfile.CONTINUATION_PRE64,
-                                    check_work=check_work)
+                                    check_work=check_work, refined=refined)
     if check_work is not None:
         check_work()
     ideal = source.enclose_fixed_tail(staged, binding)

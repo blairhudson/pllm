@@ -49,6 +49,20 @@ _QUARTER_EXP = (
     5.750302103568089, 3.2771627067124807, 1.4166558832970073,
     0.739854088286195, 0.557185226603454,
 )
+# Degree-14 Chebyshev interpolant of exp(4*x) on [-9/16, 13/16].
+# Each conjugate pair gives (x - Re(root))² + Im(root)². The balanced
+# product needs four ciphertext levels; the final plaintext folds in
+# the leading coefficient, causal mask and reciprocal input scaling.
+_QUARTER_LEADING = 0.005711083168854472
+_QUARTER_FACTORS = (
+    (1.1234393316132718, 0.030505517282242423),
+    (1.0147266296366733, 0.27303869227857963),
+    (0.7943501525779809, 0.7473703104541132),
+    (0.4535737401024671, 1.4192453821332884),
+    (-0.029244794629554274, 2.2040263741472175),
+    (-0.7076155112355433, 2.9145211398863182),
+    (-1.7448856913277229, 3.1205599987994113),
+)
 _ROW = np.arange(ROWS)
 _DIAGONAL = np.arange(POSITIONS)
 _KEY = (_DIAGONAL[:, None] + _ROW) % POSITIONS
@@ -211,8 +225,10 @@ def _bounded_scale(a, value, coefficient):
     return a.multiply_plain(double_to(a, value, 1 << exponent), _repeat(a, coefficient / 2**exponent))
 
 
-def _normalized_square(a, weights, iterations, lower, upper):
-    inverse, factor, error = bounded_reciprocal(a, _diagonal_sum(a, weights), iterations, lower, upper)
+def _normalized_square(a, weights, iterations, lower, upper, *, fuse_last=False):
+    inverse, factor, error = bounded_reciprocal(
+        a, _diagonal_sum(a, weights), iterations, lower, upper, fuse_last=fuse_last,
+    )
     # With at most six entries, sum(p²) is between sum(p)²/6 and sum(p)².
     low, high = (1 - error)**2 / 6, (1 + error)**2
     # Scale the squared numerator in parallel with the reciprocal.
@@ -220,7 +236,21 @@ def _normalized_square(a, weights, iterations, lower, upper):
     return a.multiply(square, a.multiply(inverse, inverse)), low, high
 
 
-def mean_centered_attention_context(a, query, key, value, *, ordinal, shapes):
+def _quarter_product(a, x, factors):
+    if len(factors) == 1:
+        shift, offset = factors[0]
+        shifted = a.add_plain(x, shift)
+        square = a.multiply(shifted, shifted)
+        if offset > 2:
+            # Keep each encoded coefficient within the packed wire limit.
+            offset /= 2
+            square = a.add_plain(square, offset)
+        return a.add_plain(square, offset)
+    mid = len(factors) // 2
+    return a.multiply(_quarter_product(a, x, factors[:mid]), _quarter_product(a, x, factors[mid:]))
+
+
+def mean_centered_attention_context(a, query, key, value, *, ordinal, shapes, refined=False):
     """Packed causal attention using only encrypted Q/K/V and public shapes.
 
     Q carries the causal mask and 1/(16*sqrt(head_width)). This profile
@@ -245,11 +275,18 @@ def mean_centered_attention_context(a, query, key, value, *, ordinal, shapes):
     # bounds it above by 10.613. Include the polynomial error in both.
     lower, upper = 0.999975, 10.613 * 1.000025
     scale = 2 / (lower + upper)
-    coefficients = [_repeat(a, np.where(mask, c * scale / active, 0)) for c in _QUARTER_EXP]
-    quarter = polynomial(a, centered, coefficients)
-    half, lower, upper = _normalized_square(a, quarter, 2, lower, upper)
-    weights, lower, upper = _normalized_square(a, half, 3, lower, upper)
-    inverse, factor, _ = bounded_reciprocal(a, _diagonal_sum(a, weights), 4, lower, upper)
+    if refined:
+        product = _quarter_product(a, centered, _QUARTER_FACTORS)
+        quarter = a.multiply_plain(product, _repeat(a, np.where(mask, scale / active * _QUARTER_LEADING, 0)))
+        del product
+    else:
+        coefficients = [_repeat(a, np.where(mask, c * scale / active, 0)) for c in _QUARTER_EXP]
+        quarter = polynomial(a, centered, coefficients)
+    half, lower, upper = _normalized_square(a, quarter, 2, lower, upper, fuse_last=refined)
+    weights, lower, upper = _normalized_square(a, half, 3, lower, upper, fuse_last=refined)
+    inverse, factor, _ = bounded_reciprocal(
+        a, _diagonal_sum(a, weights), 5 if refined else 4, lower, upper, fuse_last=refined,
+    )
     weighted = _diagonal_sum(a, a.multiply(weights, value))
     return a.multiply(_bounded_scale(a, weighted, 1 / factor), inverse)
 
