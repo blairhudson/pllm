@@ -22,8 +22,8 @@ import sys
 import time
 
 
-COMMIT = "481923e0384330108044d121f5b66724b00f78ca"
-TREE = "5b8af6e5d5229406909a2f13a3d576067ad3c35d"
+COMMIT = "a79e793efa7e727539f82c15b31d38c69ba92084"
+TREE = "a7748add25bf04a4816c5514abe3ddd74444ec85"
 PYTHON = "7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d"
 VENV_CFG = "7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545"
 OBSERVER = "3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f"
@@ -36,11 +36,11 @@ MODULES = {
     "examples.benchmarks.openfhe_fixed_tail":
         "deb40ce38a12237a4776b529b23446d7ec145ed3d59d379bedb65322020d0188",
     "examples.benchmarks.openfhe_fixed_upstream":
-        "c135d13da28fc226a257dd83de52a055162850d50ab6317126e54a6cddec7a63",
+        "00ea58287cad3ea80d1b75a339634e246f3b1e3a3674e55ab1f5029e2e88bf5a",
     "examples.benchmarks.openfhe_six_row_comparison":
         "bed35237521317e7b44da5e4d8561ead024124bb6ae96a50b5f9e82bdc2f7aaf",
     "examples.benchmarks.openfhe_six_row_observer":
-        "4933b14ead658451eb816ff3173cec9f0da87ca48c8ba97afd897055a238d310",
+        "262a91b838745705c872f2a376752b20ed3c10d463aae0c2db5f09b73ef4de59",
     "examples.benchmarks.openfhe_post_mlp_gain":
         "1ea8ae473419df3acba8aafece046ccef4baf0f82502b4351c489ce2d7341c64",
     "examples.benchmarks.openfhe_packed_schedule":

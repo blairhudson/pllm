@@ -9,10 +9,10 @@ error, authenticated execution, or protected residual proof is inferred.
 ## Generated qualification command
 
 Run only on the approved Darwin host with a fresh, detached source root at
-commit `481923e0384330108044d121f5b66724b00f78ca`, tree
-`5b8af6e5d5229406909a2f13a3d576067ad3c35d`. Use its ordinary Git files in place.
+commit `a79e793efa7e727539f82c15b31d38c69ba92084`, tree
+`a7748add25bf04a4816c5514abe3ddd74444ec85`. Use its ordinary Git files in place.
 The v2 early-reduction upstream serializer has SHA-256
-`c135d13da28fc226a257dd83de52a055162850d50ab6317126e54a6cddec7a63`.
+`00ea58287cad3ea80d1b75a339634e246f3b1e3a3674e55ab1f5029e2e88bf5a`.
 Its RMS and attention peak live-tower counts are 634 and 402 in each phase.
 The sole extra entry, including ignored entries, must be the
 `python/pllm/_native.abi3.so` symlink to the exact installed extension beneath
@@ -27,7 +27,7 @@ observer pinned above, the generated command (once authorized) is:
 
 ```sh
 PYTHON_BIN=/Users/blairhudson/workspace/pllm/.venv/bin/python
-LAUNCHER_SHA256=262a91b838745705c872f2a376752b20ed3c10d463aae0c2db5f09b73ef4de59
+LAUNCHER_SHA256=575c1245be877dc64e5ee02b2164654fb43f9a7b5dfa2d224d5aaca36418724a
 if printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >/dev/null 2>&1; then
   /usr/bin/env -i PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
@@ -176,7 +176,8 @@ delayed RMS and MLP+skip outputs against independent dense references.
 A pass reports row and terminal slot counts (6 and 24,576) and maxima
 for residual L2 upper bounds, RMS row relative L2 (≤ `1e-7`) and MLP
 absolute error across all slots (≤ `5e-5`). A recognized numerical
-refusal releases only its status. A replay mismatch aborts publication.
+refusal releases only its status. A replay mismatch aborts publication,
+including a delayed-only domain refusal or loss of residual slack.
 This CPU diagnostic can test inputs outside the generated coefficient
 limits. Those limits still apply to native Mode 8.
 
