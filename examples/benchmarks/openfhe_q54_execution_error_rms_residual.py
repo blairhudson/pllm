@@ -1,17 +1,20 @@
-"""Directed finite error for the pinned delayed input RMS and raw gamma babies.
+"""Directed finite error for the pinned delayed and generated refined input RMS.
 
 Run with PYTHONPATH=python and one BLAS thread:
     python -B -m examples.benchmarks.openfhe_q54_execution_error_rms_residual
+    python -B -m examples.benchmarks.openfhe_q54_execution_error_rms_residual --refined
 
 All quantities are complex-disk radii in normalized slot units. The reference
 is the pinned exact clear wire, with unit physical gains. T encloses the
 whole error; b encloses the difference after subtracting the signed fresh
-linear response and the signed clear response to each of 34 drop remainders.
+linear response and the signed clear response to each drop remainder
+(34 delayed, 55 refined).
 No independence, periodicity of errors, or real-only perturbations assumed.
-For the V projection, also bound the difference between that fresh linear
-response and the finite, gain-bearing fresh-only route.
+Only the delayed V projection also bounds the difference between that fresh
+linear response and the finite, gain-bearing fresh-only route.
 """
 
+import argparse
 from dataclasses import dataclass
 from fractions import Fraction as F
 from math import ceil, prod
@@ -45,8 +48,12 @@ def _mag(box):
     return np.maximum(abs(box[0]), abs(box[1]))
 
 
+def _negate(box):
+    return -box[1], -box[0]
+
+
 def _difference(a, b):
-    return U._plus(a, (-b[1], -b[0]))
+    return U._plus(a, _negate(b))
 
 
 @dataclass(frozen=True)
@@ -83,6 +90,7 @@ def _with_debt(disk, debt):
 class Replay:
     def __init__(self, graph, public, terminal):
         self.prefix = graph.phase[1]
+        self.gamma_ssa = graph.output + 1
         self.public = public
         self.q, p = (tuple(m for m, _ in basis) for basis in (public.q, public.p))
         self.moduli = {n: prod(self.q[:n]) for n in range(45, 55)}
@@ -93,6 +101,7 @@ class Replay:
         self.other_y = terminal.abs_sum[:PERIOD] / 16 - abs(self.y)
         self.dy = 64 * FRESH
         self.trace = []
+        self.applied = []
 
     def linear_parts(self, disk):
         direct = disk.linear.get(_DY, U._point(0.))
@@ -145,6 +154,7 @@ class Replay:
 
     def apply_drop(self, disk, event):
         key = event.ssa, event.edge
+        self.applied.append(key)
         clear, error = _mag(disk.clear), self.total(disk)
         # Scalar multiplication for operand alignment precedes any prime trim.
         for n in range(event.source, event.divisor_towers, -1):
@@ -186,12 +196,20 @@ class Replay:
         if (ssa, "left") in self.events:
             x = self.apply_drop(x, self.events[ssa, "left"])
         before, after = states[ssa]
+        if op == 4:
+            # Exact negation acts on both endpoints and every signed slope;
+            # disk radii are unsigned and require no new debt.
+            out = Disk(_negate(x.clear), {key: _negate(slope) for key, slope in x.linear.items()}, x.b)
+            self.check(ssa, "negation", after.towers, after.physical, _mag(out.clear), self.total(out))
+            return out
         if op in (0, 1):
             y = values[rhs]
             if (ssa, "right") in self.events:
                 y = self.apply_drop(y, self.events[ssa, "right"])
         else:
             require(op in (2, 3, 6), "unexpected packed RMS operation")
+            # Hypothesized encoding radius at operand scale, even for products
+            # whose predivision ciphertext already has degree two.
             radius = F(8 if ssa in (34, 35) else 2) / self.public.scale(before.towers)
             y = Disk(U._point(graph.coefficients[ssa]), {}, np.asarray(_upper(radius)))
         if op in (1, 3):
@@ -205,13 +223,22 @@ class Replay:
         self.check(ssa, "addition", after.towers, after.physical, _mag(out.clear), self.total(out))
         return out
 
+    def run(self, graph, points, states):
+        values = self.start(graph, points)
+        for ssa in range(CUT + 1, graph.output + 1):
+            values[ssa] = self.step(graph, ssa, states, values)
+        require(tuple(self.applied) == tuple((e.ssa, e.edge) for e in graph.events),
+                "finite RMS ordered drops differ")
+        return values[graph.output]
+
     def gamma(self, disk, total, gamma):
         # Q46/degree 2 is the ingress used by the raw-baby QKV comparison.
+        ssa = self.gamma_ssa
         raw = self.public.scale(46)**2
         clear = _lift(_mag(U._times(disk.clear, U._point(gamma))))
         encoding = _mul(_upper(GAMMA_ENCODING), _add(_lift(_mag(disk.clear)), total))
         error = _add(_mul(_lift(abs(gamma)), total), encoding)
-        self.check(72, "raw gamma product", 46, raw, clear, error)
+        self.check(ssa, "raw gamma product", 46, raw, clear, error)
         digits = self.switch[46] - 20 * energy.N * (1 + SECRET)
         switch = _add(_upper((digits + (1 + SECRET) * CAP) / raw),
                       _mul(_upper(F(1 + SECRET) / raw), np.asarray(energy.routed._bias_radii())))
@@ -223,11 +250,11 @@ class Replay:
             if i:
                 clear = np.roll(clear, -ROWS)
                 baby = _add(np.roll(baby, -ROWS), switch)
-                self.check(72, f"raw baby {i}", 46, raw, clear, baby)
+                self.check(ssa, f"raw baby {i}", 46, raw, clear, baby)
             raw_max = max(raw_max, _maximum(baby))
-            self.check(72, f"baby {i} predivision", 46, raw, clear, _add(baby, _upper(radius / (1 + gain))))
+            self.check(ssa, f"baby {i} predivision", 46, raw, clear, _add(baby, _upper(radius / (1 + gain))))
             reset = directed._drift(clear, baby, gain, _upper(radius))
-            self.check(72, f"baby {i} reset", 45, self.public.scale(45), clear, reset)
+            self.check(ssa, f"baby {i} reset", 45, self.public.scale(45), clear, reset)
             reset_max = max(reset_max, _maximum(reset))
         return error, encoding, raw_max, reset_max
 
@@ -260,15 +287,41 @@ class Phase:
     trace: tuple[wrap.Check, ...]
 
 
-def _phase(graph, points, wire, gamma, mass, public):
-    replay = Replay(graph, public, points[CUT])
+@dataclass(frozen=True)
+class RefinedRegion:
+    fresh_linear: F
+    drop_linear: F
+    b100: F
+    t100: F
+    gamma_input: F
+    gamma_encoding: F
+    gamma_t: F
+
+
+@dataclass(frozen=True)
+class RefinedPhase:
+    shape: tuple[int, int]
+    active: RefinedRegion
+    feature_padding: RefinedRegion
+    inactive_rows: RefinedRegion | None
+    gamma_raw_babies: F
+    gamma_reset_babies: F
+    trace: tuple[wrap.Check, ...]
+
+
+def _finite(graph, points, gamma, public, region_type):
     states = energy._states(graph.records, public, (CUT,))
-    values = replay.start(graph, points)
-    for ssa in range(CUT + 1, OUTPUT + 1):
-        values[ssa] = replay.step(graph, ssa, states, values)
-    end = values[OUTPUT]
+    # The final record's postdrop state is counterfactual: projection takes the
+    # raw product, and each rotated baby is reset independently.
+    scale = public.scale(46)
+    require(graph.records[-1] == (3, graph.output, 0)
+            and states[graph.output][1] == energy.Level(46, 1, scale, scale)
+            and states[-1][0] == energy.Level(46, 2, scale**2, public.big(46)),
+            "wrong finite RMS raw gamma handoff")
+    replay = Replay(graph, public, points[CUT])
+    end = replay.run(graph, points, states)
     fresh, drops = replay.linear_parts(end)
-    total = replay.total(end)
+    total = _add(_add(fresh, drops), end.b)
     gamma_t, gamma_encoding, raw, reset = replay.gamma(end, total, gamma)
     roots = np.arange(ORBIT) % PERIOD
     rows = graph.phase[0]
@@ -277,17 +330,32 @@ def _phase(graph, points, wire, gamma, mass, public):
     extent = _add(_lift(_mag(end.clear)), total)
 
     def region(mask):
-        return Region(*(_maximum(v[mask]) for v in (fresh, drops, end.b, total, extent, gamma_encoding, gamma_t)))
+        return region_type(*(_maximum(v[mask])
+                             for v in (fresh, drops, end.b, total, extent, gamma_encoding, gamma_t)))
 
-    active = region(row_active & feature_active)
+    active_mask = row_active & feature_active
+    active = region(active_mask)
     padding = region(row_active & ~feature_active)
     inactive = None if rows == ROWS else region(~row_active)
+    return replay, end, active_mask, (active, padding, inactive), raw, reset
+
+
+def _phase(graph, points, wire, gamma, mass, public):
+    replay, end, active_mask, regions, raw, reset = _finite(graph, points, gamma, public, Region)
     # The raw-baby gamma and final dense drops multiply this clear weight
     # projection once each. Other V budget terms are outside this projection.
     gain = (1 + public.product_drift(46)) * (1 + public.product_drift(45))
     rebased = _add(end.b, replay.fresh_reference_gap(end, graph, wire, gain))
-    projected = _maximum(rebased[row_active & feature_active]) * mass * gain
-    return Phase(graph.phase, active, padding, inactive, raw, reset, mass, projected, tuple(replay.trace))
+    projected = _maximum(rebased[active_mask]) * mass * gain
+    return Phase(graph.phase, *regions, raw, reset, mass, projected, tuple(replay.trace))
+
+
+def _packed_gamma(wire, rows, weights):
+    gamma = np.frombuffer(wire[-1], "<f8", offset=6)
+    expected = np.zeros((route.WIDTH, ROWS))
+    expected[:U.HIDDEN, :rows] = weights[:, None]
+    require(np.array_equal(gamma, expected.ravel()), "wrong RMS gamma or padding")
+    return gamma
 
 
 def replay():
@@ -304,14 +372,60 @@ def replay():
         require(graph.phase == (rows, prefix) and graph.records == records, "RMS phase binding differs")
         wire = U._audit_packed_wire(norm, "Q54 finite RMS")
         route._check_orbit(route._energy_route(records))
-        gamma = np.frombuffer(wire[-1], "<f8", offset=6)
-        expected = np.zeros((route.WIDTH, ROWS))
-        expected[:U.HIDDEN, :rows] = staged[1][:, None]
-        require(np.array_equal(gamma, expected.ravel()), "wrong RMS gamma or padding")
+        gamma = _packed_gamma(wire, rows, staged[1])
         projected = route._projection_weights(table, rows, weights, bias, gamma.reshape(-1, ROWS))
         mass = F(int(np.abs(projected).sum(axis=2).max()), route.WEIGHT_UNITS)
         phases.append(_phase(graph, points, wire, gamma, mass, public))
     return tuple(phases)
+
+
+def refined_replay():
+    """Return generated refined finite envelopes under the stated hypotheses."""
+    qkv._check_source(energy.base._PROVIDER.read_text())
+    qkv._check_arm(qkv.RAW)
+    candidate, weights = events._generated_refined()
+    graphs = events._refined_graphs(candidate, weights)
+    public = energy.parameters.public_profile()
+    phases = []
+    for graph, (rows, prefix, records, points), (_, norm, *_) in zip(
+            graphs, energy._generated(), candidate.phases, strict=True):
+        # Only the delayed energy prefix is shared. All later states, drops
+        # and coefficients belong to the pinned refined wire.
+        require(graph.phase == (rows, prefix) and graph.records[:CUT] == records[:CUT]
+                and np.array_equal(graph.leaves[CUT], points[CUT].square_sum[:PERIOD] / 256),
+                "refined finite RMS energy binding differs")
+        wire = U._audit_packed_wire(norm, "Q54 refined finite RMS")
+        gamma = _packed_gamma(wire, rows, weights)
+        replay, _, _, regions, raw, reset = _finite(graph, points, gamma, public, RefinedRegion)
+        phases.append(RefinedPhase(graph.phase, *regions, raw, reset, tuple(replay.trace)))
+    return tuple(phases)
+
+
+def _units(value):
+    return ceil(value * 10**15)
+
+
+def _refined_main():
+    print("Generated refined Q54 input RMS, CPU-only; centered wrap of decrypted polynomials.")
+    print(f"Hypotheses: all-root complex disks, pre-x64 fresh <= {FRESH}, gamma encoding <= {GAMMA_ENCODING}; "
+          f"c1 <= {CAP}, c0 <= {C0}, secret <= {SECRET}, HYBRID key coefficients <=39, "
+          f"centered rotation B/A <= {CAP}.")
+    print("Hypotheses: RMS plaintext encoding <=8/A at SSA34–35 and <=2/A thereafter at operand scale.")
+    print("65536 physical slots and conjugate mates, 16 clear replicas, no shared errors assumed.")
+    print("Upper bounds in 1e-15 slot units: nominal A46 at SSA100, physical A46^2 at raw gamma SSA101, "
+          "and nominal A45 after each of eight baby drops.")
+    for phase in refined_replay():
+        _, prefix = phase.shape
+        for label, region in (("active", phase.active), ("feature padding", phase.feature_padding),
+                              ("inactive rows", phase.inactive_rows)):
+            if region is not None:
+                values = (region.fresh_linear, region.drop_linear, region.b100, region.t100,
+                          region.gamma_input, region.gamma_encoding, region.gamma_t)
+                print(f"prefix {prefix} {label}: {tuple(map(_units, values))} "
+                      "(fresh-linear, 55-drop linear, b100, T100, |gamma input|, gamma-encoding, raw gamma T)")
+        print(f"  raw/reset baby T <= {_units(phase.gamma_raw_babies)}/{_units(phase.gamma_reset_babies)}; "
+              f"{len(phase.trace)} wrap checks, min {min(c.headroom for c in phase.trace)} bits.")
+    print("Conditional finite envelope only; no refined V rebase, native qualification or pilot adoption.")
 
 
 def main():
@@ -323,9 +437,6 @@ def main():
     print("Radii rounded upward in exact 1e-15 slot units: nominal A46 at SSA71, physical A46^2 at raw gamma, "
           "and nominal A45 after each baby drop.")
 
-    def units(value):
-        return ceil(value * 10**15)
-
     for phase in replay():
         _, prefix = phase.shape
         for label, region in (("active", phase.active), ("feature padding", phase.feature_padding),
@@ -333,14 +444,14 @@ def main():
             if region is not None:
                 values = (region.fresh_linear, region.drop_linear, region.b71, region.t71,
                           region.gamma_encoding, region.gamma_t)
-                print(f"prefix {prefix} {label}: {tuple(map(units, values))} "
+                print(f"prefix {prefix} {label}: {tuple(map(_units, values))} "
                       "(fresh-linear, 34-drop linear, b71, T71, gamma-encoding, raw gamma T)")
         all_regions = (phase.active, phase.feature_padding, phase.inactive_rows)
         t71 = max(r.t71 for r in all_regions if r is not None)
         gamma_input = max(r.gamma_input for r in all_regions if r is not None)
-        print(f"  |gamma input| <= {units(gamma_input)}; "
-              f"raw/reset baby T <= {units(phase.gamma_raw_babies)}/{units(phase.gamma_reset_babies)}; "
-              f"rebased projected b71 <= {units(phase.projected_b71)} (mass {phase.weight_gamma_mass}); "
+        print(f"  |gamma input| <= {_units(gamma_input)}; "
+              f"raw/reset baby T <= {_units(phase.gamma_raw_babies)}/{_units(phase.gamma_reset_babies)}; "
+              f"rebased projected b71 <= {_units(phase.projected_b71)} (mass {phase.weight_gamma_mass}); "
               f"{len(phase.trace)} wrap checks, min {min(c.headroom for c in phase.trace)} bits.")
         print(f"  pilots: T71 <= {PRE_GAMMA_PILOT}: {t71 <= PRE_GAMMA_PILOT}; "
               f"raw gamma T <= {GAMMA_PILOT}: {phase.gamma_raw_babies <= GAMMA_PILOT}; "
@@ -350,4 +461,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--refined", action="store_true", help="replay the generated refined RMS wire")
+    (_refined_main if parser.parse_args().refined else main)()
