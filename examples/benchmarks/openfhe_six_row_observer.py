@@ -24,8 +24,8 @@ import sys
 import time
 
 
-COMMIT = "fba01712c97723d161a0be946ae09ad31058d946"
-TREE = "5e56556209be1c5be773e6a52155f6e5f1ae8d53"
+COMMIT = "86377032941dd73221f74dd2037b392a2adf50d2"
+TREE = "ad4ca2a800a3116de98167dc5e4dffb5d5dd9b1c"
 PYTHON = "7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d"
 VENV_CFG = "7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545"
 OBSERVER = "3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f"
@@ -46,9 +46,9 @@ MODULES = {
     "examples.benchmarks.openfhe_fixed_upstream":
         "8403be3c7bc345d7837920765c0fd61a94a5874c16ab3a4db18590117a5201fd",
     "examples.benchmarks.openfhe_six_row_comparison":
-        "d7d75034f57e9322789a52440043a3697bb722bc4b9b3cc2f36f1b2a8e032505",
+        "75dfc24f911f85e1e037f67c15f38184eb293c32a9e5b6e2a6070925357ccd9f",
     "examples.benchmarks.openfhe_six_row_observer":
-        "db3421800f2380ff1c166a4a4c65f674e2eb93a7d0b55db4a4a8756dd353412f",
+        "8c401f1c020069fa98c1091796bdd2b30e9ea63c571f5ff84a64a888de7239e1",
     "examples.benchmarks.openfhe_q54_coefficient_bounds":
         "a43e50278b4337085f1ce8f16f222fa154aca270cb9d5aa46fb265fbda5400e5",
     "examples.benchmarks.openfhe_q54_execution_error":
@@ -60,7 +60,7 @@ MODULES = {
     "examples.benchmarks.openfhe_q54_execution_error_prefix":
         "df096596e72ae8807a36ff01f03780e07b4d1b418e8c3c3c500243f510210c54",
     "examples.benchmarks.openfhe_q54_execution_error_qkv":
-        "c226d815f712b28ad66136a77da19cb95ba419a9f391440ed383468dcd6e38a3",
+        "6ddb72a52eccbd30bd5390c17bf4b7acd93572b52ee3c2505eb40b062be2e959",
     "examples.benchmarks.openfhe_q54_execution_error_reciprocal":
         "7f756e7b53b69e9440da0ea3135544ac24cf744b0ffd24170e15a9b6258bad42",
     "examples.benchmarks.openfhe_q54_execution_error_repack":
@@ -72,7 +72,7 @@ MODULES = {
     "examples.benchmarks.openfhe_q54_execution_error_rms_events":
         "bef22426c83770eeff7f75e794fc96cf2a16fb84430c95feb453325619bc9b6f",
     "examples.benchmarks.openfhe_q54_execution_error_rms_residual":
-        "3cf565843fe073fd04fe56355b06411ecf2275ace2f1216db44639d03b831cfe",
+        "e81c439cf8f31292dd5482b1c7b6bdcd66b82f8c48dab1ea7226aa231ab4fb2e",
     "examples.benchmarks.openfhe_q54_execution_error_rms_route":
         "859e0f61d86601b1aa252520d356136163a3f821260b379be7adfb1ad46b22ec",
     "examples.benchmarks.openfhe_q54_execution_error_routed":

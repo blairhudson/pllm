@@ -9,8 +9,8 @@ error, authenticated execution, or protected residual proof is inferred.
 ## Generated qualification command
 
 Run only on the approved Darwin host with a fresh, detached source root at
-commit `fba01712c97723d161a0be946ae09ad31058d946`, tree
-`5e56556209be1c5be773e6a52155f6e5f1ae8d53`. Use its ordinary Git files in place.
+commit `86377032941dd73221f74dd2037b392a2adf50d2`, tree
+`ad4ca2a800a3116de98167dc5e4dffb5d5dd9b1c`. Use its ordinary Git files in place.
 The v2 early-reduction upstream serializer has SHA-256
 `8403be3c7bc345d7837920765c0fd61a94a5874c16ab3a4db18590117a5201fd`.
 Baseline RMS and attention peak live-tower counts are 634 and 402 in each phase.
@@ -22,12 +22,12 @@ exit. `MODULES`, `WHEELS`, `PYTHON`, `VENV_CFG` and `OBSERVER` in the launcher
 are the before/after binding pins. The loaded extension is used for identity
 binding; the observer does not invoke native HE, providers, keys or spools.
 
-Set `ROOT` and `LAUNCHER` to their approved absolute paths. For the installed
-launcher from `0e2ba0e2`, the generated command (once authorized) is:
+Set `ROOT` and `LAUNCHER` to their approved absolute paths. For the external
+launcher pinned below, the generated command (once authorized) is:
 
 ```sh
 PYTHON_BIN=/Users/blairhudson/workspace/pllm/.venv/bin/python
-LAUNCHER_SHA256=662d3e684deac92e77f747700873d6951505edb8e15a415b4e4c2b223fab55dc
+LAUNCHER_SHA256=50aa949ecee3f72f018aebefaa582ebb56b6cbbdfd5eb506e135982295320a22
 if printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >/dev/null 2>&1; then
   /usr/bin/env -i PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
@@ -286,6 +286,23 @@ pilot. These comparisons are diagnostic: the clear pass does not depend
 on either pilot. The bounds assume the physical error caps in
 `openfhe_q54_execution_error_rms_residual.py`; they neither establish
 encrypted accuracy nor bound the downstream value projection.
+
+### K4 value projection diagnostic
+
+Append `--qkv-envelope` to the K4 commands above. Use a fresh generated
+peak with this flag for trained admission. The diagnostic projects the
+raw gamma error at each root through the bound phase table. It assumes
+baby rotations at Q46/2 followed by eight drops. The current provider
+rotates after the Q45 reset. Both tiles must have every diagonal present.
+
+The five additional maxima use the same upward-rounded `1e-15` units:
+`conditional_v_floor_e15` sets incoming gamma error to zero,
+`conditional_v_error_e15` includes it, and `conditional_kv_error_e15`
+covers all KV roots. `clear_v_extent_e15` and `clear_kv_extent_e15`
+bound the corresponding clear magnitudes. If the zero-input-error bound
+already exceeds the `8.4e-6` V pilot, tightening the RMS error alone cannot
+certify that pilot with this calculation. A pilot miss does not change
+the clear replay status or demonstrate a measured encrypted failure.
 
 ## Six-row comparison fixture on main
 
