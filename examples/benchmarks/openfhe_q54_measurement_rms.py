@@ -41,8 +41,10 @@ _SOURCE = (
      "c2190f76962ac7666502ff24e8e788c7b6a44a6497a499db8e5f2c04e749772f"),
     ("    static std::vector<int32_t> rotations(KeyStage stage)", "    CryptoContext<DCRTPoly> context_;",
      "79bb5921e0b557dff19e51eb14848838e6eb446b53ebaf62864476e3880891ee"),
+    # The shared evaluator splits modeled attention products only. Aligned
+    # input RMS products still release the clone before stock relinearization.
     ("unsigned physical_rotation_count(", "bool admitted_rotation(",
-     "58b52f1b9680c18e7d4faf4e632fa963979545d7e9e06c043daac3567f7343ef"),
+     "b06ea7fb68cd131793dfea985fff1050dab95bfb9c7eeacbba8810d547a7166a"),
     ("    ModeledAttentionOperands evaluate_modeled_projection(",
      "        for (const auto& tile : qkv) {",
      "befb8a230d9582d6458674109f26a9156b16a5cc94a958abf23958b3fabe62b2"),

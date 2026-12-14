@@ -202,6 +202,8 @@ def test_native_source_drift_refused():
     with pytest.raises(ValueError, match="key transition source differs"):
         rms._check_source(changed, rms._SOURCE)
     for old, new in (
+        ("aligned.reset();\n                    context->RelinearizeInPlace(result);",
+         "context->RelinearizeInPlace(result);\n                    aligned.reset();"),
         ("projection.project(std::move(gamma), dense)", "projection.project(gamma, dense)"),
         ("inputs = {};", "/* retain inputs */"),
         ("context_->EvalAddInPlace(outputs[tile], plain);", "outputs[tile] = context_->EvalAdd(outputs[tile], plain);"),
