@@ -9,6 +9,7 @@ import importlib.util
 import socket
 import threading
 import time
+import httpx
 import pytest
 import uvicorn
 from pllm.runtime.sidecar import create_sidecar_app
@@ -43,7 +44,15 @@ def sdk_endpoint(gateway):
                 raise RuntimeError("Local SDK gateway failed to start")
             time.sleep(0.01)
         assert server.started
-        yield f"http://127.0.0.1:{port}/v1"
+        endpoint = f"http://127.0.0.1:{port}/v1"
+        prepared = httpx.post(
+            f"{endpoint}/preprocess",
+            headers={"Authorization": "Bearer sdk-local-key"},
+            json={"model": "pllm-bigram-demo", "count": 64},
+        )
+        prepared.raise_for_status()
+        assert prepared.json()["available"] >= 64
+        yield endpoint
     finally:
         server.should_exit = True
         thread.join(10)
@@ -89,6 +98,8 @@ def test_installed_openai_pllm_transport(gateway):
         gateway_api_key=gateway.api_key,
         correlation_mode="local-test",
     ) as client:
+        prepared = client.pllm_preprocess("pllm-bigram-demo", count=32)
+        assert prepared["available"] >= 32
         result = client.responses.create(
             model="pllm-bigram-demo",
             input="synthetic API fixture",
