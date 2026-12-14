@@ -2494,6 +2494,10 @@ void check_q54_rms_alignment(const char* plan_path, const CryptoContext<DCRTPoly
     check_q54_rms_alignment_edge(context, q54_rms_alignments.back(), false);
 }
 
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+#include "q54_parser_rms_allocations.inc"
+#endif
+
 std::string q54_delayed_admission(const PackedPlan& attention, const CryptoContext<DCRTPoly>& context,
                                   uint16_t phase, const pllm::openfhe::RecordDigest& inputs) {
     require(phase < two_decode_phases, "wrong Q54 delayed value phase");
@@ -2856,12 +2860,15 @@ int main(int argc, char** argv) {
     const bool ssa15_rotation = argc == 3 && selector == "check_generated_q54_ssa15_rotation";
 #ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
     const bool ssa15_allocations = argc == 3 && selector == "check_generated_q54_ssa15_allocations";
-    if (!ssa15_allocations) {
-        std::cerr << "usage: q54-parser-allocations check_generated_q54_ssa15_allocations PROVIDER_PLAN\n";
+    const bool rms_allocations = argc == 3 && selector == "check_generated_q54_rms_allocations";
+    if (!ssa15_allocations && !rms_allocations) {
+        std::cerr << "usage: q54-parser-allocations check_generated_q54_ssa15_allocations PROVIDER_PLAN\n"
+                     "       q54-parser-allocations check_generated_q54_rms_allocations PROVIDER_PLAN\n";
         return 2;
     }
 #else
     constexpr bool ssa15_allocations = false;
+    constexpr bool rms_allocations = false;
 #endif
     const bool odd_root = argc == 2 && selector == "check_generated_q54_odd_root_bound";
     const bool rms_alignment = argc == 3 && selector == "check_generated_q54_rms_alignment";
@@ -2869,7 +2876,7 @@ int main(int argc, char** argv) {
     const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
     const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
     if (!parser && !delayed && !reordered && !drop && !ssa3_drop && !ssa15_rotation && !ssa15_allocations &&
-            !odd_root && !rms_alignment && !prefix && !tail && !reply) {
+            !odd_root && !rms_alignment && !rms_allocations && !prefix && !tail && !reply) {
         std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_delayed_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_reordered_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
@@ -2921,6 +2928,10 @@ int main(int argc, char** argv) {
                 check_q54_ssa3_public_drop(argv[2], context);
             } else if (ssa15_rotation || ssa15_allocations) {
                 check_q54_ssa15_rotation(argv[2], context);
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+            } else if (rms_allocations) {
+                check_q54_rms_allocations(argv[2], context);
+#endif
             } else if (odd_root) {
                 check_q54_odd_root_bound(context);
             } else if (rms_alignment) {

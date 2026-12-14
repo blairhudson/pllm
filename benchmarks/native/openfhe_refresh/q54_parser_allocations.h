@@ -13,7 +13,7 @@ inline constexpr std::size_t evaluator_bytes = 139 * (4 + 16);
 inline constexpr std::size_t fixed_bytes = observer_bytes + arena_bytes + evaluator_bytes;
 inline constexpr std::size_t scratch_cap = 416 * mib;
 
-enum class Arm { split, stock, probe };
+enum class Arm { split, stock, probe, rms };
 enum class Phase { digits, extended, reset, add, transform0, down0, transform1, down1, output, stock, count };
 
 struct Step {
@@ -23,6 +23,18 @@ struct Step {
     std::array<std::size_t, static_cast<std::size_t>(Phase::count)> phase_peaks{};
     std::array<std::size_t, static_cast<std::size_t>(Phase::count)> phase_limb_births{};
 };
+
+struct LimbLifetime {
+    std::uint64_t birth = 0;
+    std::uint64_t death = 0;  // Zero while live.
+};
+
+struct LimbJournal {
+    const LimbLifetime* begin;
+    const LimbLifetime* end;
+};
+
+inline constexpr std::size_t rms_fixed_bytes = observer_bytes + arena_bytes + 73 * (4 + 16);
 
 void enable();
 void disable();
@@ -41,6 +53,10 @@ inline std::uint64_t limb_id(const void* base, bool measured) {
     return allocation_id(base, mib, measured);
 }
 std::size_t live_limbs();
+std::size_t live_limb_bytes();
 bool covers_live_limbs(const std::uint64_t* sorted_ids, std::size_t count);
+// RMS-only journal of exact 1 MiB requests, including freed generations.
+LimbJournal rms_lifetimes();
+std::uint64_t rms_mark();
 
 }  // namespace q54_allocations

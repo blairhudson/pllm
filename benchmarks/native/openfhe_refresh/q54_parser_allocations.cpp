@@ -18,7 +18,7 @@ namespace {
 
 using namespace q54_allocations;
 constexpr std::size_t slots = 16384;
-constexpr std::size_t no_arm = 3;
+constexpr std::size_t no_arm = static_cast<std::size_t>(Arm::rms) + 1;
 
 struct Entry {
     const void* base = nullptr;
@@ -33,10 +33,14 @@ struct Ledger {
     std::size_t bytes = 0;
     std::size_t limbs = 0;
     std::size_t peak = 0;
+    std::size_t limb_bytes = 0;
 };
 
 Entry registry[slots];
+LimbLifetime rms_journal[slots];
+std::size_t rms_count = 0;
 static_assert(sizeof(registry) <= arena_bytes);
+static_assert(sizeof(rms_journal) <= arena_bytes - sizeof(registry));
 Ledger ledgers[no_arm];
 std::atomic<bool> enabled{false};
 static_assert(decltype(enabled)::is_always_lock_free);
@@ -109,8 +113,9 @@ std::uint64_t tick() {
 
 void observe_peak() {
     const auto bytes = ledgers[active].bytes;
-    check(bytes <= std::numeric_limits<std::size_t>::max() - fixed_bytes, "charged peak overflow");
-    const auto charged = bytes + fixed_bytes;
+    const auto fixed = active == arm_index(Arm::rms) ? rms_fixed_bytes : fixed_bytes;
+    check(bytes <= std::numeric_limits<std::size_t>::max() - fixed, "charged peak overflow");
+    const auto charged = bytes + fixed;
     auto& peak = ledgers[active].peak;
     if (charged > peak)
         peak = charged;
@@ -138,6 +143,13 @@ void record_birth(const void* base, std::size_t requested) {
     check(bytes <= std::numeric_limits<std::size_t>::max() - ledger.bytes, "live byte counter overflow");
     ledger.bytes += bytes;
     ledger.limbs += limb;
+    if (limb) {
+        ledger.limb_bytes += bytes;  // Subtotal of the checked byte sum.
+        if (active == arm_index(Arm::rms)) {
+            check(rms_count < slots, "RMS limb journal overflow");
+            rms_journal[rms_count++] = {entry.birth, 0};
+        }
+    }
     if (step_open) {
         check(step.births != std::numeric_limits<std::size_t>::max(), "allocation counter overflow");
         ++step.births;
@@ -158,13 +170,25 @@ void record_free(const void* base) {
         return;
     }
     const auto freed = remove(i);
-    tick();
+    const auto death = tick();
     if (freed.arm != no_arm) {
         auto& ledger = ledgers[freed.arm];
         const bool limb = freed.requested == mib;
         check(ledger.open && ledger.bytes >= freed.bytes && ledger.limbs >= limb, "invalid free accounting");
         ledger.bytes -= freed.bytes;
         ledger.limbs -= limb;
+        if (limb) {
+            check(ledger.limb_bytes >= freed.bytes, "invalid limb free accounting");
+            ledger.limb_bytes -= freed.bytes;
+            if (freed.arm == arm_index(Arm::rms)) {
+                auto* end = rms_journal + rms_count;
+                auto* lifetime = std::lower_bound(rms_journal, end, freed.birth,
+                    [](const auto& row, auto birth) { return row.birth < birth; });
+                check(lifetime != end && lifetime->birth == freed.birth && lifetime->death == 0,
+                      "missing or stale RMS limb generation at free");
+                lifetime->death = death;
+            }
+        }
     }
 }
 
@@ -345,7 +369,9 @@ void disable() {
 void begin(Arm arm) {
     const auto i = arm_index(arm);
     check(owner && active == no_arm && !ledgers[i].open);
-    ledgers[i] = {true, 0, 0, fixed_bytes};
+    if (arm == Arm::rms)
+        check(rms_count == 0, "RMS limb journal already used");
+    ledgers[i] = {true, 0, 0, arm == Arm::rms ? rms_fixed_bytes : fixed_bytes, 0};
     active = i;
 }
 
@@ -384,7 +410,8 @@ std::size_t seal(Arm arm) {
 void require_retired(Arm arm) {
     auto& ledger = ledgers[arm_index(arm)];
     check(owner && active != arm_index(arm) && ledger.open);
-    check(ledger.bytes == 0 && ledger.limbs == 0, "unexplained allocations survived owner retirement");
+    check(ledger.bytes == 0 && ledger.limbs == 0 && ledger.limb_bytes == 0,
+          "unexplained allocations survived owner retirement");
     ledger = {};
 }
 
@@ -405,6 +432,21 @@ std::uint64_t allocation_id(const void* base, std::size_t requested, bool measur
 std::size_t live_limbs() {
     check(owner && active != no_arm);
     return ledgers[active].limbs;
+}
+
+std::size_t live_limb_bytes() {
+    check(owner && active != no_arm);
+    return ledgers[active].limb_bytes;
+}
+
+LimbJournal rms_lifetimes() {
+    check(owner && ledgers[arm_index(Arm::rms)].open);
+    return {rms_journal, rms_journal + rms_count};
+}
+
+std::uint64_t rms_mark() {
+    check(owner && active == arm_index(Arm::rms) && !step_open);
+    return tick();
 }
 
 bool covers_live_limbs(const std::uint64_t* sorted_ids, std::size_t count) {
