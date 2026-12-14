@@ -53,7 +53,8 @@ def test_generated_clear_replay_exercises_both_comparison_criteria():
 
 
 @pytest.mark.parametrize("scaled_wrong", [None, "residual", "mlp"])
-def test_delayed_result_assesses_semantic_units_and_returns_only_metrics(scaled_wrong):
+def test_delayed_result_assesses_semantic_units_and_returns_only_metrics(scaled_wrong, monkeypatch):
+    monkeypatch.setattr(roles.DarwinRefreshMemory, "observe", lambda self, **kwargs: None)
     request = comparison._generated_delayed_comparison()
     staged, binding, skip = upstream._generated_composition_operands()
     candidate = upstream._checked_generated_candidate(staged, binding, skip)

@@ -488,7 +488,7 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
 
     from examples.benchmarks.openfhe_fixed_upstream import (
         _CLIENT_PIN, _FRESH_TAIL_FIXTURE_PIN, _FRESH_TAIL_PLAN_PIN, _PROVIDER_PIN,
-        _delayed_comparison_buffers, _require_generated_payload,
+        _require_generated_payload,
     )
 
     selector = _q54_selector(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold,
@@ -511,6 +511,17 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
         fixture_pin, plan_pin = ((_FRESH_TAIL_FIXTURE_PIN, _FRESH_TAIL_PLAN_PIN) if fresh_tail else
                                  (_CLIENT_PIN, _PROVIDER_PIN))
         _require_generated_payload(fixture, fixture_pin, "client fixture")
+        if delayed_attention:
+            from examples.benchmarks.openfhe_ckks_continuation import ckks_resource_policy
+
+            admitted = _comparison._delayed_role_quote()
+            if type(quote) is not dict or quote != admitted or type(assessment_bytes) is not int or assessment_bytes != 0:
+                raise ValueError("generated Q54 delayed comparison differs from the quoted allowances")
+            quote = admitted
+            if resources.policy != ckks_resource_policy(quote["memory"]):
+                raise ValueError("generated Q54 delayed role memory differs from the admitted resource policy")
+            resources.observe(launch=True, _deadline=deadline)
+            _check_generated_q54_disk(scratch_fd, quote["minimum_scratch_disk_bytes"])
         # Four Darwin pipe queues at a conservative 512 KiB each, plus
         # 64 KiB native stream/codec buffers and 8 KiB client stdout stream.
         # Slots cover native staging, parent receive plus overflow byte,
@@ -523,15 +534,6 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
                 or transport > common["pipe_buffers"]
                 or sum(staging.values()) > common["client_slot_workspace"]):
             raise ValueError("generated Q54 role buffers exceed the quoted allowances")
-        if delayed_attention:
-            buffers = _delayed_comparison_buffers()
-            if (type(common["client_slot_workspace"]) is not int or type(common["pipe_buffers"]) is not int
-                    or common["client_slot_workspace"] > _Q54_CLIENT_SLOT_WORKSPACE
-                    or quote.get("client_reply_staging_bytes") != staging
-                    or quote.get("client_comparison_bytes") != buffers
-                    or quote.get("allowance_bytes", {}).get("delayed_comparison_workspace") != sum(buffers.values())):
-                raise ValueError("generated Q54 delayed comparison exceeds the quoted allowances")
-
         mode = {key: True for key, enabled in (
             ("fresh_tail", fresh_tail), ("diagnostics", diagnostics), ("balanced_mlp", balanced_mlp),
             ("rotation_parity", rotation_parity), ("fourfold", fourfold), ("early_value", early_value),

@@ -8,9 +8,32 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from examples.benchmarks import openfhe_ckks_continuation as ckks
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks import openfhe_six_row_comparison as comparison
+from pllm.runtime import host_swap
+
+
+def _host_sample(available):
+    page = 4096
+    pages = available // page
+    return dict(
+        schema="pllm.host_swap_observation.v1", abi=host_swap.ABI,
+        counter_source=host_swap.COUNTER_SOURCE, page_size_source=host_swap.PAGE_SOURCE,
+        available_estimate_source=host_swap.AVAILABLE_SOURCE, free_source=host_swap.FREE_SOURCE,
+        headroom_metric="available_estimate_bytes", page_bytes=page,
+        free_count_including_speculative=pages, inactive_count=0, speculative_count=0,
+        free_bytes=pages * page, available_estimate_bytes=pages * page, physical_total_bytes=64 << 30,
+        swap_used_bytes=0, swapout_pages=0, swapout_bytes=0, pressure="normal",
+    )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def generated_headroom():
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(host_swap, "host_snapshot", lambda: _host_sample(16 << 30))
+        yield
 
 
 @pytest.mark.parametrize(("selector", "numeric_bytes", "trailer_bytes"), [
@@ -87,6 +110,39 @@ def test_delayed_quote_prices_spool_lifetimes_and_reply_staging(sealed_candidate
     assert extra == sum(quote["client_comparison_bytes"].values()) == 958_464
     assert extra + sum(quote["client_reply_staging_bytes"].values()) > mib
     assert sum(quote["client_reply_decode_bytes"].values()) == 494 * mib + 72
+    prep = quote["preparation"]
+    assert prep == upstream._delayed_preparation_quote()
+    stages = prep["stage_bytes"]
+    assert stages["candidate_join"] == {"wire_parts": upstream._CLEAR_BYTES, "full_wire": upstream._CLEAR_BYTES}
+    assert stages["reference_replay"]["temporary_references"] > 0
+    assert prep["memory"]["payload_allowance_bytes"] == (
+        prep["operand_staging_bytes"] + max(sum(stage.values()) for stage in stages.values())
+    )
+    assert prep["memory"]["payload_allowance_bytes"] > 2 * upstream._CLEAR_BYTES
+    baseline = upstream._sealed_continuation_quote(sealed_candidate)["memory"]
+    assert quote["memory"]["payload_allowance_bytes"] - baseline["payload_allowance_bytes"] == (
+        122 * mib + 24 + extra
+    )
+    assert quote["memory"]["launch_available_bytes"] > baseline["launch_available_bytes"]
+
+
+def test_delayed_preparation_refuses_short_headroom_before_generating_operands(monkeypatch):
+    required = upstream._delayed_preparation_quote()["memory"]["launch_available_bytes"]
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _host_sample(required - 1))
+    monkeypatch.setattr(upstream, "_generated_composition_operands", lambda: pytest.fail("generated operands"))
+    with pytest.raises(RuntimeError, match="available floor violated"):
+        comparison._generated_delayed_comparison()
+
+
+def test_delayed_preparation_refuses_quote_drift_before_replay(monkeypatch):
+    tampered = upstream._delayed_preparation_quote()
+    tampered["memory"]["payload_allowance_bytes"] -= 1
+    monkeypatch.setattr(upstream, "_generated_composition_operands", lambda: (None, None, None))
+    monkeypatch.setattr(upstream, "_checked_generated_candidate", lambda *args: None)
+    monkeypatch.setattr(upstream, "_delayed_attention_quote", lambda candidate: {"preparation": tampered})
+    monkeypatch.setattr(comparison.SixRowComparison, "_prepare", lambda *args, **kwargs: pytest.fail("replay"))
+    with pytest.raises(ValueError, match="preparation quote differs"):
+        comparison._generated_delayed_comparison()
 
 
 @pytest.mark.parametrize(("phase", "early_event", "late_event"), [
@@ -131,10 +187,16 @@ def test_delayed_quote_refuses_underquoted_disk_and_client_staging(sealed_candid
     ("underquoted_handoff", "quoted allowances"),
     ("underquoted_comparison", "quoted allowances"),
     ("underquoted_references", "quoted allowances"),
+    ("underquoted_preparation", "quoted allowances"),
+    ("underquoted_launch", "quoted allowances"),
+    ("underquoted_disk", "quoted allowances"),
+    ("short_disk", "insufficient temporary disk"),
+    ("short_launch", "available floor violated"),
+    ("unpriced_policy", "admitted resource policy"),
     ("inflated_slot_floor", "quoted allowances"),
     ("unowned_fixture", "requires the owned fixture"),
 ])
-def test_delayed_role_handoff_requires_exact_finite_frame_and_eof(sealed_candidate, monkeypatch, fault, message):
+def test_delayed_role_handoff_requires_exact_finite_frame_and_eof(monkeypatch, fault, message):
     request = comparison._generated_delayed_comparison()
     wire = (pack("<d", 1.5) * 24_576
             + pack("<d", -0.25) * 12_288
@@ -170,16 +232,27 @@ def test_delayed_role_handoff_requires_exact_finite_frame_and_eof(sealed_candida
     monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(roles, "os", SimpleNamespace(
         set_blocking=lambda *args: None, write=lambda fd, data: len(data), readv=readv,
+        fstatvfs=lambda fd: SimpleNamespace(
+            f_frsize=1, f_bavail=upstream.TRAINED_LIVE_SCRATCH_FLOOR - int(fault == "short_disk"),
+        ),
     ))
     monkeypatch.setattr(roles.select, "poll", lambda: SimpleNamespace(
         register=registered.__setitem__, unregister=registered.pop, poll=lambda timeout: list(registered.items()),
     ))
-    resources = SimpleNamespace(policy=SimpleNamespace(interval_seconds=0.05),
+    quote = request._delayed_role_quote()
+    policy = ckks.ckks_resource_policy(quote["memory"])
+    monitor = roles.DarwinRefreshMemory(quote=quote["memory"])
+    if fault == "short_launch":
+        available = quote["memory"]["launch_available_bytes"] - 1
+        monkeypatch.setattr(host_swap, "host_snapshot", lambda: _host_sample(available))
+    resources = SimpleNamespace(policy=object() if fault == "unpriced_policy" else policy,
                                 remaining=lambda deadline: 1, check=lambda **kwargs: None,
+                                observe=lambda *, launch, _deadline: monitor.observe(launch=launch),
                                 acknowledge_child_exit=acknowledge)
 
     def measure(probe, data, path, scratch_fd, pin, floor, resources, deadline, **mode):
         assert mode == dict(diagnostics=True, fourfold=True, delayed_attention=True)
+        assert floor == upstream.TRAINED_LIVE_SCRATCH_FLOOR
         launched.append(True)
         return roles._q54_duplex(
             data, 3, 4, lambda: closed.append("fixture"), lambda: closed.append("result"),
@@ -189,7 +262,6 @@ def test_delayed_role_handoff_requires_exact_finite_frame_and_eof(sealed_candida
         )
 
     monkeypatch.setattr(roles, "_measure_generated_q54_roles", measure)
-    quote = upstream._delayed_attention_quote(sealed_candidate)
     if fault == "underquoted_staging":
         quote["common_bytes"]["client_slot_workspace"] = 917_792
     elif fault == "underquoted_handoff":
@@ -198,6 +270,12 @@ def test_delayed_role_handoff_requires_exact_finite_frame_and_eof(sealed_candida
         quote["allowance_bytes"]["delayed_comparison_workspace"] -= 1
     elif fault == "underquoted_references":
         quote["client_comparison_bytes"]["delayed_clear_terminals"] = 0
+    elif fault == "underquoted_preparation":
+        quote["preparation"]["memory"]["payload_allowance_bytes"] -= 1
+    elif fault == "underquoted_launch":
+        quote["memory"]["launch_available_bytes"] -= 1
+    elif fault == "underquoted_disk":
+        quote["minimum_scratch_disk_bytes"] = quote["conservative_disk_bytes"]
     elif fault == "inflated_slot_floor":
         quote["common_bytes"]["client_slot_workspace"] += 1
     fixture = memoryview(request.fixture).tobytes() if fault == "unowned_fixture" else request.fixture
@@ -212,7 +290,9 @@ def test_delayed_role_handoff_requires_exact_finite_frame_and_eof(sealed_candida
     if message:
         with pytest.raises((ValueError, TimeoutError, RuntimeError), match=message):
             run()
-        if fault.startswith("underquoted") or fault in ("inflated_slot_floor", "unowned_fixture"):
+        if fault.startswith("underquoted") or fault in (
+            "inflated_slot_floor", "unowned_fixture", "short_disk", "short_launch", "unpriced_policy",
+        ):
             assert not launched and not closed and not received
         assert request._pending is request._delayed_clear is None
     else:
@@ -275,14 +355,16 @@ def test_invalid_delayed_reply_burns_the_attempt(comparison_frame, fault, messag
 
 
 @pytest.fixture
-def launch_reply(sealed_candidate, comparison_frame, monkeypatch):
+def launch_reply(comparison_frame, monkeypatch):
     monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(roles, "_measure_generated_q54_roles", lambda *args, **kwargs: comparison_frame + b"\0")
-    quote = upstream._delayed_attention_quote(sealed_candidate)
+    monkeypatch.setattr(roles, "_check_generated_q54_disk", lambda fd, floor: None)
 
     def launch(request):
+        quote = request._delayed_role_quote()
+        resources = SimpleNamespace(policy=ckks.ckks_resource_policy(quote["memory"]), observe=lambda **kwargs: None)
         return roles._run_generated_q54_roles(
-            "probe", request.fixture, "plan", 5, quote=quote, resources=None, deadline=50,
+            "probe", request.fixture, "plan", 5, quote=quote, resources=resources, deadline=50,
             assessment_bytes=0, diagnostics=True, fourfold=True, delayed_attention=True, _comparison=request,
         )
 

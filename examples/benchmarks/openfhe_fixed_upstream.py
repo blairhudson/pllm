@@ -34,6 +34,7 @@ import numpy as np
 from examples.benchmarks import openfhe_post_mlp_42 as tail_control
 from examples.benchmarks.openfhe_ckks_continuation import (
     CONTINUATION_LAUNCH_FLOOR,
+    GENERATED_PLAN_RSS_BYTES,
     KEY_SPOOL_CACHE_ALLOWANCE,
     ROTATION_CHAINS,
     ROTATION_KEYS,
@@ -603,7 +604,7 @@ def discriminate(staged, binding, skip, serialized):
 
 
 def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False, early_value=False,
-                      delayed_value=False):
+                      delayed_value=False, ideal=None):
     wire, phases, output, embeddings, quotes = (
         candidate.wire, candidate.phases, candidate.output, candidate.embeddings, candidate.quotes,
     )
@@ -624,7 +625,8 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
     outside = [pos for pos, v in enumerate(energies) if not SCALED_ENERGY_RANGE[0] <= v <= SCALED_ENERGY_RANGE[1]]
     if outside:
         return dict(report, status="input-energy-refusal", positions=outside), ()
-    ideal = enclose_fixed_tail(staged, binding)
+    if ideal is None:
+        ideal = enclose_fixed_tail(staged, binding)
     output = np.frombuffer(output, dtype="<f8").reshape(2, FEATURES, WIDTH)
     if fourfold:
         output = _q54_fourfold(output, 2**-12, "O")
@@ -702,11 +704,12 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
     return dict(report, status=status, rows=deficits), tuple(residual_boxes)
 
 
-def _generated_q54_fourfold_clear(staged, binding, candidate, fixture, *, early_value=False, delayed_value=False):
+def _generated_q54_fourfold_clear(staged, binding, candidate, fixture, *, early_value=False,
+                                 delayed_value=False, ideal=None):
     # The supervisor checks the external provider pin before this replay.
     _require_generated_payload(fixture, _CLIENT_PIN, "client fixture")
     replay, boxes = _replay_candidate(staged, binding, candidate.wire, candidate,
-                                     fourfold=True, early_value=early_value, delayed_value=delayed_value)
+                                     fourfold=True, early_value=early_value, delayed_value=delayed_value, ideal=ideal)
     if replay["sha256"] != _CLEAR_PLAN or replay["status"] != "deterministic-slack":
         raise ValueError("generated Q54 fourfold residual enclosure differs")
     if delayed_value and tuple(row["position"] for row in replay["rows"]) != tuple(range(len(POSITIONS))):
@@ -738,10 +741,10 @@ def _generated_q54_delayed_value_clear(staged, binding, skip, fixture, *, select
     return delayed, tuple(phase["delayed_value_logical_attention"] for phase in candidate.quotes)
 
 
-def _checked_delayed_value_terminals(staged, binding, candidate, fixture):
-    original = _generated_q54_fourfold_clear(staged, binding, candidate, fixture)
+def _checked_delayed_value_terminals(staged, binding, candidate, fixture, *, ideal=None):
+    original = _generated_q54_fourfold_clear(staged, binding, candidate, fixture, ideal=ideal)
     checks = [(phase["rms_coordinate"], phase["heads"]) for phase in candidate.quotes]
-    delayed = _generated_q54_fourfold_clear(staged, binding, candidate, fixture, delayed_value=True)
+    delayed = _generated_q54_fourfold_clear(staged, binding, candidate, fixture, delayed_value=True, ideal=ideal)
     if checks != [(phase["rms_coordinate"], phase["heads"]) for phase in candidate.quotes]:
         raise ValueError("generated Q54 delayed value interval checks differ")
     _check_q54_clear_terminals(original, delayed, "delayed value")
@@ -1117,6 +1120,38 @@ def _delayed_comparison_buffers():
     }
 
 
+def _delayed_preparation_quote():
+    """Price the generated CPU preparation before constructing any operand."""
+    mib = 1 << 20
+    # Projection serialization holds matrices, diagonals, temporary encoded
+    # bytes and the joined table. Allow another table for RoPE/audit temporaries.
+    largest_table = max(rows for rows, _ in TWO_DECODE_SHAPES) * 2 * TILE_WIDTH**2 * 8
+    # Charge accumulated wire parts in all phases, including the tail join.
+    # During replay those parts still coexist with the full immutable wire.
+    retained = _delayed_comparison_buffers()
+    stages = {
+        "candidate_encoding": {"wire_parts": _CLEAR_BYTES, "projection_temporaries": 5 * largest_table},
+        "candidate_join": {"wire_parts": _CLEAR_BYTES, "full_wire": _CLEAR_BYTES},
+        "reference_replay": {
+            "wire_parts": _CLEAR_BYTES, "full_wire": _CLEAR_BYTES,
+            # Interval endpoints across an entire program, record copies,
+            # remapped dense arrays, exact arithmetic and parity scratch.
+            "packed_replay_workspace": 32 * mib,
+            "ideal_enclosure_workspace": 16 * mib,
+            "comparison_buffers": sum(retained.values()),
+            # Other replay's midpoint/box arrays and original fourfold terminals.
+            "temporary_references": retained["residual_center_and_enclosure"] + 2 * retained["ideal_terminals"],
+            "fixture_and_source_slots": 2 * _CLIENT_PIN[0],
+        },
+    }
+    # Generated FP32 operands, snapshots for binding and hashing, random
+    # input/weight temporaries and the digest's largest contiguous byte copy.
+    staging = 16 * mib
+    peak = staging + max(sum(buffers.values()) for buffers in stages.values())
+    return {"operand_staging_bytes": staging, "stage_bytes": stages,
+            "memory": refresh_memory_quote(GENERATED_PLAN_RSS_BYTES, peak)}
+
+
 def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENTS, assessment_bytes=0):
     """Model selector 8 disk, reply staging and comparison; no live admission."""
     if phase_events != _Q54_DELAYED_SPOOL_EVENTS:
@@ -1181,6 +1216,19 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
         "decrypt_core": 4 * RESIDUAL_TOWERS * mib,
         "crt_fft_and_allocator": 128 * mib,
     }
+    allowances = dict(sealed["allowance_bytes"], ciphertext_spool_cache=cache_bytes,
+                      delayed_comparison_workspace=sum(comparison.values()))
+    # The fixture is already charged by the sealed quote. The comparison's
+    # terminals, residual boxes and assessment work overlap role staging.
+    concurrent = dict(sealed["concurrent_stage_bytes"], client_reply_decode=sum(decode.values()) + 4 * _CLIENT_PIN[0])
+    memory = refresh_memory_quote(sum(sealed["common_bytes"].values()) + max(concurrent.values()),
+                                  sum(allowances.values()))
+    # Keep the existing floor and add the margin on the incremental
+    # allowances, even where the calculated peak fits inside that floor.
+    extra = memory["estimated_peak_bytes"] - sealed["memory"]["estimated_peak_bytes"]
+    memory["launch_available_bytes"] = max(
+        CONTINUATION_LAUNCH_FLOOR + extra, memory["launch_available_bytes"] + KEY_SPOOL_CACHE_ALLOWANCE,
+    )
     return {
         "scope": "conditional generated selector 8 model; live admission disabled",
         "key_spool": sealed["key_spool"],
@@ -1190,8 +1238,7 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
         "ciphertext_spool_phases": live_by_phase,
         "ciphertext_spool_live_peak": live_peak,
         "reply_buffers": sealed["reply_buffers"],
-        "allowance_bytes": {"ciphertext_spool_cache": cache_bytes,
-                            "delayed_comparison_workspace": sum(comparison.values())},
+        "allowance_bytes": allowances,
         "disk_artifact_bytes": artifacts,
         "disk_bytes": disk,
         "conservative_disk_bytes": conservative_disk,
@@ -1203,6 +1250,8 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
         "client_comparison_bytes": comparison,
         "client_reply_decode_bytes": decode,
         "common_bytes": sealed["common_bytes"],
+        "preparation": _delayed_preparation_quote(),
+        "memory": memory,
     }
 
 

@@ -5,6 +5,7 @@ Python handoff; launch identity does not authenticate native arithmetic.
 """
 
 from contextlib import contextmanager
+from copy import deepcopy
 from fractions import Fraction
 from hashlib import sha256
 from math import prod
@@ -22,36 +23,45 @@ class SixRowComparison:
     """Own the fixture and private references until one assessment attempt."""
 
     __slots__ = ("_fixture", "_source_sha256", "_candidate_sha256", "_lock", "_pending",
-                 "_delayed_clear", "_launch_identity")
+                 "_delayed_clear", "_launch_identity", "_launch_quote")
 
-    def __init__(self, staged, binding, skip, *, _delayed=False):
+    def __init__(self, staged, binding, skip):
         # Use one owned snapshot for every arm, including the ideal tail.
         staged = (*source._bind(staged, binding), source.EPSILON, source.THETA)
-        candidate = (upstream._checked_generated_candidate(staged, binding, skip) if _delayed else
-                     upstream._candidate(staged, binding, skip, tail_profile=upstream.TailProfile.CONTINUATION_PRE64))
-        replay, boxes = upstream._replay_candidate(staged, binding, candidate.wire, candidate)
+        candidate = upstream._candidate(staged, binding, skip, tail_profile=upstream.TailProfile.CONTINUATION_PRE64)
+        self._prepare(staged, binding, candidate)
+
+    def _prepare(self, staged, binding, candidate, *, admission=None, memory=None):
+        ideal = source.enclose_fixed_tail(staged, binding) if admission is not None else None
+        replay, boxes = upstream._replay_candidate(staged, binding, candidate.wire, candidate, ideal=ideal)
         clear = observer._project(replay)
         if clear["status"] != "deterministic-slack":
             raise ValueError(f"Q54 clear observer: {clear['status']}")
         phases = tuple(phase for phase, _ in boxes)
         if tuple((phase.prefix, phase.rows) for phase in phases) != observer.PHASES:
             raise ValueError("Q54 comparison phase order differs")
+        candidate_sha256 = replay["sha256"]
+        del replay, boxes
 
         # Identical client ingress to the existing full-arm split: source,
         # then independent skip, for each phase; no weights in this fixture.
         self._fixture = b"".join(
             part for packed, _, _, _, skip_wire in candidate.phases
-            for part in (np.asarray(packed, dtype="<f8").tobytes(), skip_wire)
+            for part in (memoryview(np.asarray(packed, dtype="<f8")), skip_wire)
         )
         self._source_sha256 = binding.sha256
-        self._candidate_sha256 = replay["sha256"]
+        self._candidate_sha256 = candidate_sha256
         gamma, weights = (np.asarray(value, dtype=np.float64) for value in staged[4:6])
         reference = tuple(upstream.tail_control._oracle(
             upstream._packed_rows(phase.residual, phase.rows), gamma, weights, active_rows=phase.rows,
         )[0] for phase in phases)
+        del gamma, weights
         delayed_clear = None
-        if _delayed:
-            delayed_clear = upstream._checked_delayed_value_terminals(staged, binding, candidate, self._fixture)
+        if admission is not None:
+            memory.observe()
+            delayed_clear = upstream._checked_delayed_value_terminals(
+                staged, binding, candidate, self._fixture, ideal=ideal,
+            )
             for phase, actual, expected in zip(phases, delayed_clear, reference, strict=True):
                 upstream._terminal_metrics(actual, expected, phase.rows)
                 actual.setflags(write=False)
@@ -59,6 +69,7 @@ class SixRowComparison:
         self._pending = clear, phases, reference
         self._delayed_clear = delayed_clear
         self._launch_identity = None
+        self._launch_quote = admission
 
     def __reduce_ex__(self, protocol):
         raise TypeError("Q54 comparison cannot be copied or serialized")
@@ -71,6 +82,9 @@ class SixRowComparison:
     def binding(self):
         """Private identities for the supervisor; not proof of reply origin."""
         return self._source_sha256, self._candidate_sha256, sha256(self._fixture).hexdigest()
+
+    def _delayed_role_quote(self):
+        return deepcopy(self._launch_quote)
 
     def _take_pending(self):
         with self._lock:
@@ -186,4 +200,19 @@ def generated_comparison():
 
 def _generated_delayed_comparison():
     """Prepare a private Mode 8 draw from one pinned generated snapshot."""
-    return SixRowComparison(*upstream._generated_composition_operands(), _delayed=True)
+    preparation = upstream._delayed_preparation_quote()
+    memory = roles.DarwinRefreshMemory(quote=preparation["memory"])
+    memory.observe(launch=True)
+    staged, binding, skip = upstream._generated_composition_operands()
+    memory.observe()
+    candidate = upstream._checked_generated_candidate(staged, binding, skip)
+    del skip
+    admission = upstream._delayed_attention_quote(candidate)
+    if admission["preparation"] != preparation:
+        raise ValueError("generated Q54 delayed preparation quote differs from admission")
+    memory.observe()
+    comparison = object.__new__(SixRowComparison)
+    comparison._prepare(staged, binding, candidate, admission=admission, memory=memory)
+    del staged, candidate
+    memory.observe()
+    return comparison
