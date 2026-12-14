@@ -53,6 +53,11 @@ live publication (which still requires 15-stage key retirement and finish).
 --delayed-score compares allocation models on the same packed bytes. It
 retains the keyed Q43 score through the rotation/add prefix, then reduces
 two distinct owners in place. It does not measure noise or native fit.
+
+--joint-attention models the delayed RMS/repack handoff from a6501399
+followed by delayed score, Q28 reciprocal, and delayed value attention.
+That native revision stops at the handoff. Its session RMS audit backing
+is distinct from the proposed trace reservations and survives both heads.
 """
 
 import argparse
@@ -77,6 +82,10 @@ LIMB_BYTES = RING * 8
 EVENT_ARENA_BYTES = MIB
 EVALUATOR_MINIMUM = {"uses_vector": 139 * 4, "values_vector": 139 * 16}
 RESERVATIONS = {"observer": OBSERVER_BYTES, "event_arena": EVENT_ARENA_BYTES}
+# Same two ring-sized int64 arrays and 16 KiB allowance used by
+# measurement_rms.RMS_AUDIT_BYTES and the repack replay. The separate repack
+# odd-root arena is freed before Attention key replacement.
+RMS_AUDIT_BYTES = OBSERVER_BYTES
 TOWER_CAP = upstream._ATTENTION_LIVE_TOWERS
 SCRATCH_CAP = 416 * MIB
 SIBLING = -1
@@ -238,13 +247,18 @@ def _score_schedule(nodes, order):
     return raw, drops, divided
 
 
-def attention_boundaries(phase, head, *, q28=False, delayed_score=False):
+def attention_boundaries(phase, head, *, q28=False, delayed_score=False, joint=False):
     """Rebuild census from one pinned attention program, without a full plan."""
+    if joint and not (delayed_score and q28):
+        raise ValueError("joint attention boundaries require delayed score and Q28")
     program = _attention_program(phase)
     if type(head) is not int or head not in (0, 1):
         raise ValueError("unsupported head")
     order = upstream._DELAYED_VALUE_ORDER
     upstream._check_delayed_value_order(program, order)
+    if joint and (sha256(program).hexdigest() != upstream._DELAYED_VALUE_PROGRAMS[phase]
+                  or ENTRY != (43, 43, 24) or upstream.RESIDUAL_TOWERS != 20):
+        raise ValueError("joint attention phase program or repack owner basis differs")
     schedule = {step.ssa: step for step in upstream._delayed_value_schedule(program)}
     records = upstream._audit_packed_wire(program, "Q54 measurement")
     nodes = {ssa: unpack_from("<HHH", record) for ssa, record in enumerate(records, 3)}
@@ -413,8 +427,16 @@ def _ordered_operation_pair(live, positions, towers):
     return ids[:towers], ids[towers:]
 
 
+def _head_reservations(joint, *, split, q28, strict_drop, delayed_score, return_census):
+    if not joint:
+        return RESERVATIONS
+    if not (split and q28 and strict_drop and delayed_score) or return_census:
+        raise ValueError("joint attention requires delayed score, Q28, split HYBRID and strict drops")
+    return RESERVATIONS | {"rms_audit": RMS_AUDIT_BYTES}
+
+
 def reconstruct(phase, head, events, *, return_census=False, split=False, q28=False, strict_drop=False,
-                delayed_score=False):
+                delayed_score=False, joint=False):
     """Replay one head's contiguous, lossless trace; peak after every event.
 
     Payload allocations represent native64 backing limbs (groups permitted
@@ -440,6 +462,8 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
         raise ValueError("Q28 requires strict split HYBRID; physical return census is separate")
     if delayed_score and not strict_drop:
         raise ValueError("delayed score requires strict last-limb replay")
+    reservations = _head_reservations(joint, split=split, q28=q28, strict_drop=strict_drop,
+                                      delayed_score=delayed_score, return_census=return_census)
     events = iter(events)
     end = object()
     live = {}
@@ -461,7 +485,7 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
     ext_returns = []
     carry_kind = "physical_rotation" if return_census else "rotation_result"
     physical_carry = 0
-    for boundary in attention_boundaries(phase, head, q28=q28, delayed_score=delayed_score):
+    for boundary in attention_boundaries(phase, head, q28=q28, delayed_score=delayed_score, joint=joint):
         expected = {owner: towers * 2 * LIMB_BYTES for owner, towers in boundary.owners}
         births = expected.keys() - previous_owners.keys()
         carry_in = {identity: size for identity, (size, kind, _) in live.items() if kind == carry_kind}
@@ -566,7 +590,9 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                     owner_pairs[boundary.site.ssa] = tuple(part[:-1] for part in drop_pair)
                 for released in previous_owners.keys() - expected.keys():
                     owner_pairs.pop(released, None)
-                if any(scratch_kinds[k] != size for k, size in RESERVATIONS.items()):
+                if joint and scratch_kinds["rms_audit"] != RMS_AUDIT_BYTES:
+                    raise ValueError("missing retained session RMS audit backing")
+                if any(scratch_kinds[k] != size for k, size in reservations.items()):
                     raise ValueError("wrong observer or event arena reservation")
                 persistent = 0
                 for kind, minimum in EVALUATOR_MINIMUM.items():
@@ -577,7 +603,7 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                     persistent += actual
                 carry = physical_carry if return_census else scratch_kinds["rotation_result"]
                 if (carry != boundary.rotation_carry or carry_in.keys() & live.keys()
-                        or scratch != sum(RESERVATIONS.values()) + persistent + scratch_kinds["rotation_result"]
+                        or scratch != sum(reservations.values()) + persistent + scratch_kinds["rotation_result"]
                          or checked_return and returned is None):
                     raise ValueError("temporary backing storage survived its scope")
                 site_peaks.append((boundary.site, logical_towers, site_payload, site_scratch))
@@ -662,7 +688,7 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
                     raise ValueError("convolution backing changed before keyed return")
                 if aligned_add and event.pair != left_pair:
                     raise ValueError("add result backing changed after adjustment")
-                remaining = scratch - sum(scratch_kinds[k] for k in (*RESERVATIONS, *EVALUATOR_MINIMUM))
+                remaining = scratch - sum(scratch_kinds[k] for k in (*reservations, *EVALUATOR_MINIMUM))
                 if (not (saw_down and saw_footprint and saw_alignment) or remaining != result_bytes + (carry_bytes if split else 0)
                         or not carry_in.keys() <= live.keys()):
                     raise ValueError("early ciphertext return or omitted predecessor overlap")
@@ -855,9 +881,14 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
             elif kind == "physical_rotation" and owner is None and delta < 0 and event.action == "retire":
                 physical_carry += delta
                 payload += delta
-            elif owner is None and (kind in SCRATCH_KINDS or kind in RESERVATIONS or kind in EVALUATOR_MINIMUM):
+            elif owner is None and (kind in SCRATCH_KINDS or kind in reservations or kind in EVALUATOR_MINIMUM):
                 if (return_census or split) and kind == "rotation_result" and delta > 0:
                     raise ValueError("rotation backing needs an actual complete return")
+                if kind == "rms_audit":
+                    # Import the session coowner into this head's census once.
+                    # Returning the head does not destroy the session audit.
+                    if delta != RMS_AUDIT_BYTES or boundary.site.action != "enter" or scratch_kinds[kind]:
+                        raise ValueError("session RMS audit backing must be exact and retained through head return")
                 if kind in RESERVATIONS:
                     if delta < 0 or boundary.site.action != "enter":
                         raise ValueError("observer and event arena must stay live across the head")
@@ -916,7 +947,7 @@ def reconstruct(phase, head, events, *, return_census=False, split=False, q28=Fa
 
 
 def generated_events(phase, head, *, return_census=False, split=False, q28=False, strict_drop=False,
-                     delayed_score=False):
+                     delayed_score=False, joint=False):
     """Source-derived retained-buffer model; no native trace or upper bound.
 
     Uses 4-byte uint32_t and assumes a 16-byte shared_ptr plus exact reserve
@@ -926,11 +957,13 @@ def generated_events(phase, head, *, return_census=False, split=False, q28=False
     """
     if delayed_score and not strict_drop:
         raise ValueError("delayed score requires strict last-limb replay")
+    reservations = _head_reservations(joint, split=split, q28=q28, strict_drop=strict_drop,
+                                      delayed_score=delayed_score, return_census=return_census)
     sequence = allocation = 0
     payload = {}
     rotation_result = ()
     evaluator_vectors = ()
-    for boundary in attention_boundaries(phase, head, q28=q28, delayed_score=delayed_score):
+    for boundary in attention_boundaries(phase, head, q28=q28, delayed_score=delayed_score, joint=joint):
         site = boundary.site
         records = []
 
@@ -947,7 +980,7 @@ def generated_events(phase, head, *, return_census=False, split=False, q28=False
             records.append((action, 0, 0, "", None, None, pair))
 
         if site.action == "enter":
-            for kind, size in RESERVATIONS.items():
+            for kind, size in reservations.items():
                 allocate(size, kind)
             evaluator_vectors = tuple(allocate(size, kind) for kind, size in EVALUATOR_MINIMUM.items())
         if site.action == "return":
@@ -1117,14 +1150,23 @@ def main():
     parser.add_argument("--strict-drop", action="store_true", help="replay serial warm-table drop temporaries")
     parser.add_argument("--delayed-score", action="store_true",
                         help="compare eager Q42 and delayed Q43 scores using strict last-limb replay")
+    parser.add_argument("--joint-attention", action="store_true",
+                        help="model delayed RMS/repack into delayed score, Q28 and delayed value attention")
     args = parser.parse_args()
+    if args.joint_attention:
+        if args.return_census:
+            parser.error("--joint-attention requires split HYBRID; --return-census is a separate diagnostic")
+        args.split = args.q28 = True
     if args.split and args.return_census or args.q28 and not args.split:
         parser.error("--q28 requires --split; --return-census is a separate diagnostic")
     mode = dict(return_census=args.return_census, split=args.split, q28=args.q28,
-                strict_drop=args.strict_drop or args.delayed_score)
+                strict_drop=args.strict_drop or args.delayed_score or args.joint_attention)
+    if args.joint_attention:
+        mode["joint"] = True
     reports = []
+    score_arms = (True,) if args.joint_attention else (False, True) if args.delayed_score else (False,)
     for phase in range(len(upstream.TWO_DECODE_SHAPES)):
-        for delayed in (False, True) if args.delayed_score else (False,):
+        for delayed in score_arms:
             arm = dict(mode, delayed_score=delayed)
             for head in range(2):
                 status = "conditional within modeled caps"
@@ -1133,7 +1175,7 @@ def main():
                 except CapExceeded as error:
                     peak, status = error.report, str(error)
                 report = {"phase": phase, "head": head, "status": status, **asdict(peak)}
-                if args.delayed_score:
+                if args.delayed_score or args.joint_attention:
                     prefix = [row for row in peak.site_peaks if row[0].ssa <= 25]
                     report.update(score="delayed Q43" if delayed else "eager Q42",
                                   packed_sha256=sha256(_attention_program(phase)).hexdigest(),
@@ -1141,10 +1183,13 @@ def main():
                                   score_prefix_scratch_bytes=max(row[3] for row in prefix),
                                   score_rotation_scratch_bytes=max(row[3] for row in prefix
                                                                    if row[0].action == "rotate"))
+                if args.joint_attention:
+                    report["retained_session_rms_audit_bytes"] = RMS_AUDIT_BYTES
                 reports.append(report)
     parity_words = check_public_drop(generated_chunks(), ring=32, chunk_words=7)
     print(json.dumps({"evidence": "CPU model of pinned source lifetimes; no native measurements",
-                      "mode": "diagnostic return census" if args.return_census
+                      "mode": "modeled joint attention" if args.joint_attention
+                      else "diagnostic return census" if args.return_census
                       else "strict split HYBRID" if args.split else "strict scratch",
                       "q28": args.q28,
                       "strict_drop": mode["strict_drop"],

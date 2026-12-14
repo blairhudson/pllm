@@ -448,6 +448,95 @@ def _renumber_events(rows):
     )
 
 
+JOINT_ATTENTION = dict(split=True, q28=True, strict_drop=True, delayed_score=True, joint=True)
+
+
+@pytest.mark.parametrize("phase", range(3))
+@pytest.mark.parametrize("head", range(2))
+def test_joint_attention_charges_session_audit_at_every_site(phase, head):
+    from examples.benchmarks import openfhe_q54_measurement_rms as rms
+
+    rows = list(measurement.generated_events(phase, head, **JOINT_ATTENTION))
+    peak = measurement.reconstruct(phase, head, rows, **JOINT_ATTENTION)
+    historical = JOINT_ATTENTION | {"joint": False}
+    prior = measurement.reconstruct(phase, head, measurement.generated_events(phase, head, **historical),
+                                    **historical)
+    audit = next(e for e in rows if e.kind == "rms_audit")
+    assert audit.site == measurement.Site(0, "enter")
+    assert audit.bytes == rms.RMS_AUDIT_BYTES == 2_113_536
+    assert [e for e in rows if e.allocation == audit.allocation] == [audit]
+    assert peak.observer_bytes == prior.observer_bytes == measurement.OBSERVER_BYTES
+    assert peak.scratch_bytes == 404_785_884 < measurement.SCRATCH_CAP
+    assert peak.scratch_site == measurement.Site(3, "arithmetic")
+    assert peak.logical_towers == peak.physical_towers == (412, 389)[head]
+    assert peak.simultaneous_bytes == (1_150_323_420, 1_102_088_924)[head]
+    assert peak.site_peaks == tuple((s, t, p, b + audit.bytes) for s, t, p, b in prior.site_peaks)
+    for name in ("ext_returns", "first_down_sites", "second_down_sites", "rotation_switches"):
+        assert getattr(peak, name) == tuple((s, b + audit.bytes) for s, b in getattr(prior, name))
+    for ssa in (16, 23, 110, measurement.W_FORK, 133):
+        drop = measurement.Site(ssa, "drop")
+        assert any(e.site == drop and e.kind == "drop" for e in rows)
+
+
+@pytest.mark.parametrize("flag", ["split", "q28", "strict_drop", "delayed_score", "return_census"])
+def test_joint_attention_refuses_incomplete_schedule(flag):
+    mode = JOINT_ATTENTION | {flag: flag == "return_census"}
+    with pytest.raises(ValueError):
+        list(measurement.generated_events(0, 0, **mode))
+    with pytest.raises(ValueError):
+        measurement.reconstruct(0, 0, (), **mode)
+
+
+def test_joint_attention_requires_exact_phase_program(monkeypatch):
+    other_phase = measurement._attention_program(1)
+    monkeypatch.setattr(measurement, "_attention_program", lambda phase: other_phase)
+    with pytest.raises(ValueError, match="joint attention phase program"):
+        list(measurement.generated_events(0, 0, **JOINT_ATTENTION))
+    with pytest.raises(ValueError, match="joint attention phase program"):
+        measurement.reconstruct(0, 0, (), **JOINT_ATTENTION)
+
+
+@pytest.mark.parametrize("site", [
+    measurement.Site(15, "rotate", 1),
+    measurement.Site(measurement.W_FORK, "fork"),
+    measurement.Site(133, "raw"),
+    measurement.Site(138, "return"),
+])
+def test_joint_attention_refuses_retiring_session_audit_inside_head(site):
+    rows = list(measurement.generated_events(0, 0, **JOINT_ATTENTION))
+    audit = next(e for e in rows if e.kind == "rms_audit")
+    index = next(i for i, e in enumerate(rows) if e.site == site and e.action == "checkpoint")
+    checkpoint = rows[index]
+    rows[index] = replace(checkpoint, counts=(checkpoint.counts[0], checkpoint.counts[1] + 1))
+    rows.insert(index, measurement.Event(0, 0, site, "retire", audit.allocation))
+    with pytest.raises(ValueError, match="exact and retained through head return"):
+        measurement.reconstruct(0, 0, _renumber_events(rows), **JOINT_ATTENTION)
+
+
+def test_joint_attention_refuses_missing_or_undersized_session_audit():
+    historical = JOINT_ATTENTION | {"joint": False}
+    with pytest.raises(ValueError, match="missing retained session RMS audit"):
+        measurement.reconstruct(0, 0, measurement.generated_events(0, 0, **historical), **JOINT_ATTENTION)
+    rows = list(measurement.generated_events(0, 0, **JOINT_ATTENTION))
+    _change_allocation(rows, "rms_audit", measurement.Site(0, "enter"), bytes=measurement.RMS_AUDIT_BYTES - 1)
+    with pytest.raises(ValueError, match="exact and retained through head return"):
+        measurement.reconstruct(0, 0, rows, **JOINT_ATTENTION)
+
+
+def test_joint_attention_scratch_cap_includes_session_audit():
+    rows = list(measurement.generated_events(0, 0, **JOINT_ATTENTION))
+    entry = measurement.Site(0, "enter")
+    minimum = measurement.EVALUATOR_MINIMUM["uses_vector"]
+    budgeted = minimum + measurement.SCRATCH_CAP - 404_785_884
+    _change_allocation(rows, "uses_vector", entry, bytes=budgeted)
+    assert measurement.reconstruct(0, 0, rows, **JOINT_ATTENTION).scratch_bytes == measurement.SCRATCH_CAP
+    _change_allocation(rows, "uses_vector", entry, bytes=budgeted + 1)
+    with pytest.raises(measurement.CapExceeded, match="ssa=3") as failure:
+        measurement.reconstruct(0, 0, rows, **JOINT_ATTENTION)
+    assert failure.value.report.scratch_bytes == measurement.SCRATCH_CAP + 1
+    assert failure.value.report.physical_towers == 412 < measurement.TOWER_CAP
+
+
 @pytest.mark.parametrize("mode", REPLAY_MODES)
 @pytest.mark.parametrize(("defect", "message"), [
     ("missing", "ordered digit precompute overlap"),
