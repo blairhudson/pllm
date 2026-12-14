@@ -480,6 +480,10 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     ("evaluator_launch", "launch refused"),
     ("client_launch", "launch refused"),
     ("close", "close refused"),
+    ("pipe_close", "close refused"),
+    ("scratch_close", "close refused"),
+    ("role_pipe_plan_close", "broken fixture pipe"),
+    ("role_scratch_close", "broken fixture pipe"),
     ("epipe", "broken fixture pipe"),
     ("stall", "deadline"),
     ("no_eof", "deadline"),
@@ -553,6 +557,21 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
     roster = iter(range(3, 13))
     ticks = writes = reads = received = 0
     plan_offset = 0
+    role_error = BrokenPipeError("broken fixture pipe")
+    close_errors = {
+        fd: OSError(f"close refused for fd {fd}")
+        for fd in {
+            "close": (4,),
+            "pipe_close": (5,),
+            "scratch_close": (3,),
+            "role_pipe_plan_close": (11, 4),
+            "role_scratch_close": (3,),
+        }.get(fault, ())
+    }
+    if fault in {"epipe", "role_pipe_plan_close", "role_scratch_close"}:
+        expected_error = role_error
+    else:
+        expected_error = next(iter(close_errors.values()), None)
 
     def acquire():
         fd = next(roster)
@@ -560,11 +579,11 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
         return fd
 
     def close(fd):
+        events.append(("close", fd))
         assert fd in live
         live.remove(fd)
-        events.append(("close", fd))
-        if fault == "close" and fd == 4:
-            raise OSError("close refused")
+        if fd in close_errors:
+            raise close_errors[fd]
 
     def open_fd(path, flags):
         assert path in ("pinned-plan", "pinned-scratch")
@@ -592,8 +611,8 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
         nonlocal writes
         assert fd == 10 and fd in live and len(view) <= roles._Q54_IO_CHUNK
         writes += 1
-        if fault == "epipe":
-            raise BrokenPipeError("broken fixture pipe")
+        if expected_error is role_error:
+            raise role_error
         if writes == 1:
             raise BlockingIOError
         count = min(roles._Q54_IO_CHUNK if delayed_attention else 3, len(view))
@@ -702,7 +721,9 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
 
     def fail(exc):
         assert not live
-        assert scope.custody_incomplete == entry.incomplete == (fault == "close")
+        assert scope.custody_incomplete == entry.incomplete == bool(close_errors)
+        if expected_error is not None:
+            assert exc is expected_error
         events.append("fail")
 
     entry = SimpleNamespace(run=run_record, records={"retire": "retire", "result": "result"},
@@ -784,8 +805,17 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
         assert sent == fixture and received == expected_size and writes > 2 and reads > 2
         assert events[-6:] == ["begin_terminal", "retire", "eligible", "finish", "handoff", "publish"]
     else:
-        with pytest.raises((ValueError, OSError, RuntimeError), match=refusal):
-            run_roles()
+        with pytest.raises((ValueError, OSError, RuntimeError), match=refusal) as caught:
+            # An ambient handled exception is not a failed descriptor scope.
+            try:
+                raise LookupError("ambient exception")
+            except LookupError:
+                run_roles()
+        if expected_error is not None:
+            assert caught.value is expected_error
+        if close_errors:
+            assert all(events.count(("close", fd)) == 1 for fd in range(3, 13))
+            assert "begin_terminal" not in events
         assert "publish" not in events
         assert events.count("fail") == 1
         assert ("retire" in events) == (fault == "terminal")

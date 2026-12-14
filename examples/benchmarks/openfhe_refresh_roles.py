@@ -405,22 +405,40 @@ def _q54_duplex(fixture, source, sink, close_source, close_sink, children, resou
     return result
 
 
-def _close_q54_fd(fd, resources):
+@contextmanager
+def _q54_fd_lease(fd, resources):
+    """Close once, preserving a failure already leaving the descriptor scope."""
+    closed = False
+
+    def close():
+        nonlocal closed
+        if closed:
+            return
+        # Disarm before closing: the numeric fd may be reused even if close raises.
+        closed = True
+        try:
+            os.close(fd)
+        except BaseException:
+            resources.custody_incomplete = resources._scopefull.incomplete = True
+            raise
+
     try:
-        os.close(fd)
+        yield close
     except BaseException:
-        # No second close: the numeric fd may already be reusable.
-        resources.custody_incomplete = resources._scopefull.incomplete = True
+        try:
+            close()
+        except BaseException:
+            pass  # Custody is marked incomplete; keep the original exception.
         raise
+    else:
+        close()
 
 
 @contextmanager
 def _generated_q54_scratch(path, resources):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_DIRECTORY)
-    try:
+    with _q54_fd_lease(fd, resources):
         yield fd
-    finally:
-        _close_q54_fd(fd, resources)
 
 
 def _check_generated_q54_disk(scratch_fd, floor):
@@ -442,9 +460,7 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
             return bind(read), bind(write)
 
         def bind(fd):
-            lease = owner.enter_context(ExitStack())
-            lease.callback(_close_q54_fd, fd, resources)
-            return fd, lease.close
+            return fd, owner.enter_context(_q54_fd_lease(fd, resources))
 
         resources.check(deadline=deadline)
         resources.remaining(deadline)
