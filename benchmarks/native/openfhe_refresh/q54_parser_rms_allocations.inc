@@ -1,4 +1,6 @@
 // Included only by the standalone allocation parser, inside its private namespace.
+namespace rms_partition = q54_rms_partition;
+
 struct Q54RmsLiveOwner {
     uint16_t ssa, towers, last;
 };
@@ -11,7 +13,6 @@ constexpr std::array<Q54RmsLiveOwner, 12> q54_rms_live_at56{{
 constexpr std::size_t q54_rms_key_limbs = 4 * (54 + 20);
 constexpr std::size_t q54_rms_held_limbs = 1172;
 constexpr std::size_t q54_rms_live_cap = 1268;
-constexpr std::size_t q54_rms_shared_cap = 296 * alloc::mib;
 constexpr std::size_t q54_rms_ssa56_ordinal = 25;
 constexpr odd_root::Limb q54_rms_ssa56_divisor{
     131072, 4398021869569ULL, 22785833, odd_root::Layout::BitReversedOddEvaluation};
@@ -25,6 +26,7 @@ static_assert(composed_ring == q54_rms_ssa56_divisor.degree &&
 struct Q54RmsSample {
     alloc::Step step;
     std::size_t resident_limb_bytes;
+    rms_partition::Bounds partition;
 };
 
 void check_q54_rms_product_schedule(const PackedPlan& norm) {
@@ -79,6 +81,7 @@ void check_q54_rms_product_schedule(const PackedPlan& norm) {
 }
 
 using RmsEndpoint = std::array<LimbIds, 2>;
+static_assert(std::is_same_v<RmsEndpoint, rms_partition::Endpoint>);
 using RmsValues = std::array<Ciphertext<DCRTPoly>, 57>;
 using RmsGenerations = std::array<RmsEndpoint, std::tuple_size_v<RmsValues>>;
 using RmsKeyGenerations = std::array<LimbIds, 4>;
@@ -236,6 +239,51 @@ void check_q54_rms_serial_drop(uint64_t start, uint64_t finish, const alloc::Ste
             "incomplete Q54 RMS drop limb census");
 }
 
+template <class Replay>
+Q54RmsSample check_q54_rms_partition(const rms_partition::Window& window, const alloc::Step& step,
+                                    const RmsEndpoint& endpoint, std::size_t resident, const Replay& replay) {
+    const auto journal = alloc::rms_lifetimes();
+    require(window.import_finished < window.start, "Q54 RMS key import overlaps stock window");
+    const auto bounds = replay(journal, window, step, endpoint);
+    require(bounds.has_value(), "Q54 RMS partition replay refused");
+    require(step.peak >= alloc::rms_fixed_bytes && step.peak - alloc::rms_fixed_bytes >= resident &&
+                bounds->observed_aggregate_scratch_bytes == step.peak - resident &&
+                bounds->observed_aggregate_scratch_bytes <= rms_partition::arithmetic_cap + rms_partition::shared_cap,
+            "Q54 RMS partition aggregate charge disagrees or exceeds reservation");
+    require(bounds->fits(), "Q54 RMS partition exceeds reservation");
+
+    // Perturb copies of real evidence; never change the observer journal, stock operands or caps.
+    auto duplicate = endpoint;
+    duplicate[1][0] = duplicate[0][0];
+    auto reordered = endpoint;
+    std::swap(reordered[0][0], reordered[0][1]);
+    auto wrong_births = step;
+    --wrong_births.limb_births;
+    const rms_partition::Window overlapping{window.start + 1, window.start, window.finish};
+    require(!replay(journal, window, step, duplicate) &&
+                !replay(journal, window, step, reordered) &&
+                !replay(journal, window, wrong_births, endpoint) &&
+                !replay(journal, overlapping, step, endpoint),
+            "Q54 RMS partition replay refusal control failed");
+
+    // An extra constant metadata expense raises both observed peaks by the same amount.
+    // It is well formed and fits neither per-side reservation.
+    constexpr auto extra_metadata = rms_partition::arithmetic_cap + rms_partition::shared_cap;
+    require(step.peak <= std::numeric_limits<std::size_t>::max() - extra_metadata &&
+                step.rms_nonlimb_peak_bytes <= std::numeric_limits<std::size_t>::max() - extra_metadata,
+            "Q54 RMS partition metadata control would overflow");
+    auto inflated = step;
+    inflated.peak += extra_metadata;
+    inflated.rms_nonlimb_peak_bytes += extra_metadata;
+    const auto over_cap = replay(journal, window, inflated, endpoint);
+    require(over_cap && !over_cap->fits() &&
+                over_cap->observed_aggregate_scratch_bytes == inflated.peak - resident &&
+                over_cap->arithmetic_limb_peak_bytes == bounds->arithmetic_limb_peak_bytes &&
+                over_cap->hybrid_limb_peak_bytes == bounds->hybrid_limb_peak_bytes,
+            "Q54 RMS partition did not distinguish valid over-cap evidence");
+    return {step, resident, *bounds};
+}
+
 void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPoly>& context) {
 #if defined(WITH_REDUCED_NOISE)
     require(false, "the Q54 RMS allocation fixture requires the unreduced-noise build profile");
@@ -274,6 +322,7 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
     auto keys = q54_ssa15_public_keys(context, *params, tag);
     const auto& key = check_q54_ssa15_key(context, *params, keys, tag, q54_ssa15_index, 54, 0);
     const auto key_ids = q54_rms_key_ids(key);
+    const auto import_finished = alloc::rms_mark();
     const auto admit = [&](uint16_t ssa, uint16_t towers) {
         require(!values[ssa], "duplicate Q54 RMS live owner");
         values[ssa] = synthetic_q54_operand(context, tag, towers);
@@ -303,18 +352,22 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
         require(alloc::live_limbs() == q54_rms_key_limbs + held, "wrong Q54 RMS resident limb charge");
         const auto resident = alloc::live_limb_bytes();  // Actual malloc_size of live and key limbs only.
         check_no_keys(context);
-        const auto start = alloc::event();
+        const auto start = alloc::rms_mark();
         alloc::start_step(alloc::Phase::stock);
         auto product = context->GetScheme()->EvalMult(values[lhs], values[rhs], key);
         const auto step = alloc::end_step();
-        const auto finish = alloc::event();
+        const auto finish = alloc::event();  // end_step advances past the last allocation event.
         const auto ids = q54_endpoint_ids(product, true, start);
         check_q54_rms_product_lifetimes(start, finish, step, ids, q);
         cover(product, ids);
         check_q54_drop_state(product, {DelayedAction::Product, ssa, 0, 0, q,
                                       static_cast<uint16_t>(54 - q), 2, 2, scale * scale});
         check_no_keys(context);
-        return std::make_tuple(std::move(product), Q54RmsSample{step, resident}, ids);
+        const auto sample = check_q54_rms_partition({import_finished, start, finish}, step, ids, resident,
+            [q](const auto& journal, const auto& window, const auto& measurement, const auto& output) {
+                return rms_partition::replay_evalmult(journal, window, measurement, output, q);
+            });
+        return std::make_tuple(std::move(product), sample, ids);
     };
     admit(6, 54);
     auto [square, square_sample, square_ids] = multiply(7, 6, 6, 54, a54, 108);
@@ -328,7 +381,6 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
             admit(owner.ssa, owner.towers);
     }
     check_q54_ssa15_key(context, *params, keys, tag, q54_ssa15_index, 49, 5);
-    const auto resident = alloc::live_limb_bytes();
     auto [product, product_sample, product_ids] = multiply(56, 44, 46, 49, a49, q54_rms_held_limbs);
     auto expected = product_ids;
     const RmsTails tails{expected[0][48], expected[1][48]};
@@ -346,7 +398,10 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
                 "Q54 RMS centered pair refusal control failed");
     }
 
-    const auto start = alloc::event();
+    cover(product, product_ids);
+    require(alloc::live_limb_bytes() == product_sample.resident_limb_bytes + 98 * alloc::mib,
+            "wrong Q54 RMS raw product coefficient charge");
+    const auto start = alloc::rms_mark();
     alloc::start_step(alloc::Phase::stock);
     const auto before_observer = alloc::event();
     // Scope all const borrows to the gate; stock rescale gets the original product.
@@ -360,14 +415,21 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
     check_q54_drop_state(product, {DelayedAction::Drop, 56, 0, 0, 48, 6, 2, 1, a48});
     require(!q54_rms_ssa56_tails_match(product_ids, tails) && !q54_rms_ssa56_metadata(*product, context, tag),
             "Q54 RMS centered pair refusal control failed");
-    cover(product, expected);
+    const auto reduced_ids = q54_endpoint_ids(product);
+    require(reduced_ids == expected, "wrong Q54 RMS retained product generations");
+    cover(product, reduced_ids);
+    const auto drop_sample = check_q54_rms_partition({import_finished, start, finish}, step, reduced_ids,
+        product_sample.resident_limb_bytes,
+        [&](const auto& journal, const auto& window, const auto& measurement, const auto& output) {
+            return rms_partition::replay_drop(journal, window, measurement, product_ids, output);
+        });
     expect_refusal(context, "partial or aliased Q54 RMS live witness", [&] { cover(); });
 
     // No coefficient is copied or reallocated at publication. SSA44 is
     // still live at the 1268-limb checkpoint and dies only after that move.
     const auto before_publish = alloc::event();
     values[56] = std::move(product);
-    generations[56] = expected;
+    generations[56] = reduced_ids;
     cover();
     require(alloc::event() == before_publish && alloc::live_limbs() == q54_rms_key_limbs + q54_rms_live_cap,
             "wrong Q54 RMS SSA56 publication");
@@ -402,21 +464,26 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
     const auto report = [](unsigned ssa, const char* operation, const Q54RmsSample& sample) {
         const auto& step = sample.step;
         const auto resident = sample.resident_limb_bytes;
-        require(step.peak >= alloc::rms_fixed_bytes && step.peak - alloc::rms_fixed_bytes >= resident,
-                "invalid Q54 RMS aggregate allocation charge");
         const auto scratch = step.peak - resident;
         // Peak over interposed C++ allocations, not process RSS. Resident
         // coefficients are constant in each window; all metadata is charged.
         std::printf("Q54 RMS SSA%u %s operator_allocation_peak_bytes=%zu resident_limb_bytes=%zu "
                     "aggregate_scratch_charge_bytes=%zu "
-                    "aggregate_416_fit=%d aggregate_712_fit=%d limb_births=%zu partition=unmeasured\n",
+                    "aggregate_416_fit=%d aggregate_712_fit=%d limb_births=%zu\n",
                     ssa, operation, step.peak - alloc::rms_fixed_bytes, resident, scratch,
-                    scratch <= alloc::scratch_cap,
-                    scratch <= alloc::scratch_cap + q54_rms_shared_cap, step.limb_births);
+                    scratch <= rms_partition::arithmetic_cap,
+                    scratch <= rms_partition::arithmetic_cap + rms_partition::shared_cap, step.limb_births);
+        // The metadata-inclusive upper bounds each charge the same measured metadata maximum.
+        // They are independent worst cases, so their sum is not a joint peak.
+        const auto& bounds = sample.partition;
+        std::printf("Q54 RMS SSA%u %s partition=inferred arithmetic_limb_peak_bytes=%zu hybrid_limb_peak_bytes=%zu "
+                    "measured_nonlimb_peak_bytes=%zu arithmetic_upper_bytes=%zu hybrid_upper_bytes=%zu\n",
+                    ssa, operation, bounds.arithmetic_limb_peak_bytes, bounds.hybrid_limb_peak_bytes,
+                    step.rms_nonlimb_peak_bytes, bounds.arithmetic_upper_bytes, bounds.hybrid_upper_bytes);
     };
     report(7, "stock_evalmult", square_sample);
     report(56, "stock_evalmult", product_sample);
-    report(56, "stock_drop", {step, resident});
+    report(56, "stock_drop", drop_sample);
     std::printf("Q54 RMS SSA56 tail0_birth=%llu tail0_death=%llu tail1_birth=%llu tail1_death=%llu "
                 "publish_event=%llu ssa44_retire_after=%llu held_limbs=1172 transferred_limbs=96 "
                 "published_live_limbs=1268 post_ssa44_live_limbs=1170\n",

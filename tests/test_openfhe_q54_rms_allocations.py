@@ -93,7 +93,7 @@ def test_ssa56_centered_site_matches_generated_drop_ordinal_and_constants(phases
         assert a48 == float(after.nominal) == float(drop.divided_metadata) == a49 * a49 / prime
 
 
-def test_native_rms_selector_observes_stock_calls_and_reports_aggregate_only():
+def test_native_rms_selector_observes_stock_calls_and_reports_partition_separately():
     parser = (NATIVE / "q54_parser_test.cpp").read_text()
     provider = (NATIVE / "provider_probe.cpp").read_text()
     fixture = (NATIVE / "q54_parser_rms_allocations.inc").read_text()
@@ -104,21 +104,59 @@ def test_native_rms_selector_observes_stock_calls_and_reports_aggregate_only():
     assert fixture.count("q54_ssa15_public_keys(") == 1
     assert fixture.count("->EvalMult(") == 1
     assert fixture.count("->ModReduceInternalInPlace(") == 1
-    assert "partition=unmeasured" in fixture and "split_fit" not in fixture
+    measured_report, inferred_report = fixture.split('"Q54 RMS SSA%u %s partition=inferred', 1)
+    assert "aggregate_scratch_charge_bytes=%zu" in measured_report
+    assert "arithmetic_limb_peak_bytes=%zu hybrid_limb_peak_bytes=%zu" in inferred_report
+    assert "measured_nonlimb_peak_bytes=%zu arithmetic_upper_bytes=%zu hybrid_upper_bytes=%zu" in inferred_report
+    assert "arithmetic_upper_bytes +" not in fixture and "hybrid_upper_bytes +" not in fixture
     assert "rms_count < slots" in observer
     ordered = (
         "read_generated_q54_plan(provider, context)", "provider.eof() && !provider.bad()",
-        "alloc::enable()", "multiply(7, 6, 6, 54", "retire(7)", "multiply(56, 44, 46, 49",
+        "alloc::enable()", "import_finished = alloc::rms_mark()", "multiply(7, 6, 6, 54", "retire(7)",
+        "multiply(56, 44, 46, 49", "cover(product, product_ids)", "start = alloc::rms_mark()",
         "alloc::start_step(alloc::Phase::stock)", "before_observer = alloc::event()",
         "fit = q54_check_rms_ssa56_centered(", "after_observer = alloc::event()",
         'require(fit && before_observer == after_observer, "Q54 RMS centered pair refused")',
-        "ModReduceInternalInPlace(product, 1)", "check_q54_rms_serial_drop(start, finish, step, tails)",
-        "cover(product, expected)", "values[56] = std::move(product)", "retire(44)",
+        "ModReduceInternalInPlace(product, 1)", "step = alloc::end_step()", "finish = alloc::event()",
+        "check_q54_rms_serial_drop(start, finish, step, tails)", "reduced_ids = q54_endpoint_ids(product)",
+        "cover(product, reduced_ids)", "check_q54_rms_partition({import_finished, start, finish}, step, reduced_ids,",
+        "replay_drop(journal, window, measurement, product_ids, output)",
+        "values[56] = std::move(product)", "retire(44)",
         "alloc::require_retired(alloc::Arm::rms)", "alloc::disable()",
     )
     at = 0
     for token in ordered:
         at = fixture.index(token, at) + len(token)
+
+
+def test_partition_replay_binds_real_multiply_evidence_and_negative_controls():
+    fixture = (NATIVE / "q54_parser_rms_allocations.inc").read_text()
+    multiply = fixture.split("const auto multiply =", 1)[1].split("admit(6, 54)", 1)[0]
+    ordered = (
+        "cover()", "start = alloc::rms_mark()", "alloc::start_step(alloc::Phase::stock)", "->EvalMult(",
+        "step = alloc::end_step()", "finish = alloc::event()", "ids = q54_endpoint_ids(product, true, start)",
+        "cover(product, ids)", "check_q54_rms_partition({import_finished, start, finish}, step, ids, resident",
+        "replay_evalmult(journal, window, measurement, output, q)", "std::make_tuple(std::move(product), sample, ids)",
+    )
+    at = 0
+    for token in ordered:
+        at = multiply.index(token, at) + len(token)
+    validation = fixture.split("Q54RmsSample check_q54_rms_partition(", 1)[1].split("void check_q54_rms_allocations(", 1)[0]
+    for statement in (
+        "journal = alloc::rms_lifetimes()",
+        "window.import_finished < window.start",
+        "bounds.has_value()",
+        "bounds->observed_aggregate_scratch_bytes == step.peak - resident",
+        "bounds->fits()",
+        "duplicate[1][0] = duplicate[0][0]",
+        "std::swap(reordered[0][0], reordered[0][1])",
+        "--wrong_births.limb_births",
+        "overlapping{window.start + 1, window.start, window.finish}",
+        "inflated.peak += extra_metadata",
+        "inflated.rms_nonlimb_peak_bytes += extra_metadata",
+        "over_cap && !over_cap->fits()",
+    ):
+        assert statement in validation
 
 
 def test_rms_centered_borrow_shares_arena_and_reuses_precharged_budget():

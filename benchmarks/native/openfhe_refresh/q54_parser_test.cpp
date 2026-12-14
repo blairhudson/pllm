@@ -11,6 +11,7 @@
 
 #ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
 #include "q54_parser_allocations.h"
+#include "q54_rms_partition.h"
 #ifdef WITH_OPENMP
 #error "Q54 parser allocation fixture requires the serial OpenFHE profile"
 #endif
