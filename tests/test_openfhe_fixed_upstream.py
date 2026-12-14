@@ -344,7 +344,9 @@ def test_q54_private_endpoint_order_and_transport():
                        "generated_q54_evaluator(plan_fd", "return 0")),
     ):
         symbol = f"pllm_openfhe_probe_generated_q54_{role}"
-        boundary = provider.split(f'extern "C" int {symbol}(', 1)[1].split("\n}\n", 1)[0]
+        entry = provider.split(f'extern "C" int {symbol}(', 1)[1].split("\n}\n", 1)[0]
+        assert f"noexcept {{\n    return run_generated_q54_{role}(" in entry
+        boundary = provider.split(f"int run_generated_q54_{role}(", 1)[1].split("\n}\n", 1)[0]
         milestones = ("noexcept", "try {", "require_generated_q54_owned_fds", *checks,
                       "catch (...)", "return 1")
         positions = [boundary.index(milestone) for milestone in milestones]
