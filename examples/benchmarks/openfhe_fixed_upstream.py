@@ -75,12 +75,14 @@ from examples.benchmarks.openfhe_post_rms_single_distractor import _add, _mul, _
 from examples.benchmarks.openfhe_refresh_roles import (
     BLOCK_SCORE_TOWERS,
     BLOCK_VALUE_TOWERS,
+    _GENERATED_Q54_DELAYED_ATTENTION_MODE,
     _Q54_DIAGNOSTIC_BYTES,
     _Q54_DIAGNOSTIC_RECORD,
     _check_generated_q54_disk,
     _check_q54_mode,
     _check_q54_plan_fd,
     _generated_q54_scratch,
+    _q54_result_layout,
     _run_generated_q54_roles,
     refresh_memory_quote,
 )
@@ -739,15 +741,16 @@ def _generated_q54_delayed_value_clear(staged, binding, skip, fixture, *, select
     return delayed, tuple(phase["delayed_value_logical_attention"] for phase in candidate.quotes)
 
 
+def _q54_ciphertext_frame_bytes(towers):
+    # Canonical scale word and two uint64 coefficient arrays for ring N.
+    return 8 + (16 * 131_072) * towers
+
+
 def _tail_ownership_model(tail_plan, upstream_phases):
     # These are static ciphertext inventories, excluding allocator, key and
     # CKKS scratch. No ciphertext spool or native ownership is exercised.
     kv_towers = SCORE_TOWERS + VALUE_TOWERS
     prior_reply_towers = tail_control.RMS_TOWERS + tail_control.TERMINAL_TOWERS
-
-    def frame_bytes(towers):
-        # Canonical scale word and two uint64 coefficient arrays for ring N.
-        return 8 + (16 * 131_072) * towers
 
     silu_end = _records(tail_plan.suffix, 0, SILU_RECORDS)[1]
     silu_wire = tail_plan.suffix[:silu_end]
@@ -785,12 +788,13 @@ def _tail_ownership_model(tail_plan, upstream_phases):
     return {
         "status": "conditional packed-plan fit only; evaluator isolation unqualified",
         "residual_spool": {
-            "owner": "evaluator-local", "towers": RESIDUAL_TOWERS, "frame_bytes": frame_bytes(RESIDUAL_TOWERS),
+            "owner": "evaluator-local", "towers": RESIDUAL_TOWERS,
+            "frame_bytes": _q54_ciphertext_frame_bytes(RESIDUAL_TOWERS),
             "write": "before sole-owner tail RMS", "reload": "same ciphertext, only at terminal skip",
         },
         "kv_spool": {
             "owner": "evaluator-local", "tower_pair": [SCORE_TOWERS, VALUE_TOWERS],
-            "pair_frame_bytes": frame_bytes(SCORE_TOWERS) + frame_bytes(VALUE_TOWERS),
+            "pair_frame_bytes": _q54_ciphertext_frame_bytes(SCORE_TOWERS) + _q54_ciphertext_frame_bytes(VALUE_TOWERS),
             "write": "after attention at prefixes 4 and 5",
             "reload": "after next input RMS, before append; retire after final attention",
         },
@@ -989,7 +993,9 @@ def _sealed_continuation_quote(candidate):
         "tail_rms": 193, "tail_mlp": 119,
     } or tail_towers != {"dense": 119, "silu": 76, "skip_add": 56, "internal_pair": 12}:
         raise ValueError("generated Q54 ciphertext cadence has unpriced overlap")
-    reply_pair_bytes = 16 + 2 * mib * tail_towers["internal_pair"]
+    reply_pair_bytes = _q54_ciphertext_frame_bytes(tail_control.RMS_TOWERS) + _q54_ciphertext_frame_bytes(
+        tail_control.TERMINAL_TOWERS,
+    )
     ciphertext_spools = {
         "kv": tail["kv_spool"]["pair_frame_bytes"],
         "residual": tail["residual_spool"]["frame_bytes"],
@@ -1077,6 +1083,107 @@ def _sealed_continuation_quote(candidate):
         "client_encrypt_bytes": client_encrypt_bytes, "evaluation_owners": evaluation_owners,
         "plan_copy_bytes": plan_copies,
         "memory": memory,
+    }
+
+
+_Q54_DELAYED_TAIL_SPOOL_EVENTS = (
+    "seal_residual", "append_borrowed_residual", "tail_close_residual", "append_terminal_pair",
+)
+_Q54_DELAYED_SPOOL_EVENTS = (
+    ("seal_raw_kv", *_Q54_DELAYED_TAIL_SPOOL_EVENTS),
+    ("restore_close_raw_kv", "seal_raw_kv", *_Q54_DELAYED_TAIL_SPOOL_EVENTS),
+    ("restore_close_raw_kv", "discard_final_kv", *_Q54_DELAYED_TAIL_SPOOL_EVENTS),
+)
+
+
+def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENTS, assessment_bytes=0):
+    """Model selector 8 disk and reply staging; quote grants no live admission."""
+    if phase_events != _Q54_DELAYED_SPOOL_EVENTS:
+        raise ValueError("generated Q54 delayed spool cadence has unpriced overlap or retirement drift")
+    if type(assessment_bytes) is not int or assessment_bytes < 0:
+        raise ValueError("generated Q54 delayed assessment bytes must be nonnegative")
+
+    sealed = _sealed_continuation_quote(candidate)
+    frame_bytes = _q54_ciphertext_frame_bytes
+    raw_kv = frame_bytes(QKV_TOWERS) + frame_bytes(VALUE_TOWERS)  # Raw K44, not score K43.
+    reply_frames = tuple(map(frame_bytes, (RESIDUAL_TOWERS, tail_control.RMS_TOWERS, tail_control.TERMINAL_TOWERS)))
+    residual, rms, terminal = reply_frames
+    # Custody closes the old KV file before the next seal. A borrowed Q20
+    # reply adds bytes to ReplySpool without consuming the sealed skip copy.
+    # The tail closes that copy before appending Q10 and Q2.
+    deltas = {
+        "restore_close_raw_kv": -raw_kv,
+        "seal_raw_kv": raw_kv,
+        "discard_final_kv": 0,
+        "seal_residual": residual,
+        "append_borrowed_residual": residual,
+        "tail_close_residual": -residual,
+        "append_terminal_pair": rms + terminal,
+    }
+    live = 0
+    live_by_phase = []
+    for (_, prefix), events in zip(TWO_DECODE_SHAPES, phase_events, strict=True):
+        checkpoints = {"phase_entry": live}
+        for event in events:
+            live += deltas[event]
+            checkpoints[event] = live
+        live_by_phase.append({"prefix": prefix, "live_bytes": checkpoints})
+    live_peak = max(max(row["live_bytes"].values()) for row in live_by_phase)
+    replies = len(phase_events) * sum(reply_frames)
+    spools = {"raw_kv": raw_kv, "residual": residual, "replies": replies}
+    # Disk depends on the enforced close-before-reuse cadence. Retain the
+    # full-file cache allowance across categories regardless of that cadence.
+    cache_bytes = sum(spools.values())
+    artifacts = {
+        "keys": sealed["key_spool"]["coefficient_bytes_on_disk"],
+        "provider_plan": _PROVIDER_PIN[0],
+        "client_fixture": _CLIENT_PIN[0],
+    }
+    disk = sum(artifacts.values()) + live_peak
+    conservative_disk = disk - artifacts["provider_plan"] + _CLEAR_BYTES
+    if conservative_disk > TRAINED_LIVE_SCRATCH_FLOOR:
+        raise ValueError("generated Q54 delayed scratch estimate exceeds the 3 GiB floor")
+
+    numeric_bytes, result_bytes = _q54_result_layout(_GENERATED_Q54_DELAYED_ATTENTION_MODE)
+    staging = {
+        "native_result": result_bytes,
+        "parent_receive_with_overflow_byte": result_bytes + 1,
+        "immutable_handoff": result_bytes,
+        "native_slot_vector": _SLOT_BYTES,
+        "assessment": assessment_bytes,
+    }
+    if sum(staging.values()) > sealed["common_bytes"]["client_slot_workspace"]:
+        raise ValueError("generated Q54 delayed role buffers exceed the quoted allowances")
+    mib = 1 << 20
+    # All nine raw frames survive commit and EOF, then decode one at a time.
+    # Charge one Q20, DecryptCore's four working polynomials, the full secret,
+    # and the shared CRT/FFT allowance.
+    decode = {
+        "raw_frames": replies,
+        "secret": Q * mib,
+        "decoded_ciphertext": residual - 8,
+        "decrypt_core": 4 * RESIDUAL_TOWERS * mib,
+        "crt_fft_and_allocator": 128 * mib,
+    }
+    return {
+        "scope": "conditional generated selector 8 model; live admission disabled",
+        "key_spool": sealed["key_spool"],
+        "reply_frame_count": len(phase_events) * len(reply_frames),
+        "reply_frame_bytes": reply_frames,
+        "ciphertext_spools": spools,
+        "ciphertext_spool_phases": live_by_phase,
+        "ciphertext_spool_live_peak": live_peak,
+        "reply_buffers": sealed["reply_buffers"],
+        "allowance_bytes": {"ciphertext_spool_cache": cache_bytes},
+        "disk_artifact_bytes": artifacts,
+        "disk_bytes": disk,
+        "conservative_disk_bytes": conservative_disk,
+        "minimum_scratch_disk_bytes": TRAINED_LIVE_SCRATCH_FLOOR,
+        "client_numeric_bytes": numeric_bytes,
+        "client_result_bytes": result_bytes,
+        "client_reply_staging_bytes": staging,
+        "client_slot_workspace_bytes": sealed["common_bytes"]["client_slot_workspace"],
+        "client_reply_decode_bytes": decode,
     }
 
 
