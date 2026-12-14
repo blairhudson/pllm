@@ -4,8 +4,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from examples.benchmarks import openfhe_fixed_tail as tail
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_q54_coefficient_bounds as coefficient_bounds
+from pllm.runtime.ckks_mlp import _SILU_EVEN
 
 
 @pytest.fixture(scope="module")
@@ -163,6 +165,90 @@ def test_silu_padding_is_allowed_and_masked_by_up(cuts, monkeypatch):
     upstream._check_refined_semantic_cuts(*cuts)
     assert calls[0] == calls[1]
     assert max(calls[1]["gated_caps"]) > 0
+
+
+@pytest.mark.parametrize("radius", [0.0, 2**-27], ids=["point-box", "signed-endpoints"])
+def test_sparse_semantic_caps_match_direct_slot_arithmetic(monkeypatch, radius):
+    width, stride = upstream.WIDTH, upstream.STRIDE
+    features = np.arange(width)
+    gamma = 0.5 + (features % 7) / 8
+    gamma[[2, 114]] *= -1
+    gate, up, down = weights = np.zeros((3, width, width))
+    # 124 -> 3 wraps across feature zero: +7. The same output also
+    # consumes +23 (giant +16, baby +7), and opposite-signed terms cancel.
+    gate[124, [3, 19, 125]] = [0.5, -0.375, -0.25]
+    gate[7, [125, 2, 17]] = [0.375, 0.25, 0.125]
+    up[124, [125, 2, 33]] = [-0.5, 0.25, 0.125]
+    up[7, [3, 114]] = [0.375, -0.375]
+    down[6, 7] = -0.25  # Present on wire; the gated cut precedes this projection.
+    candidate = SimpleNamespace(tail_plan=tail._continuation_tail_plan(gamma, weights), output=b"unused", phases=[])
+    profile = tail.control.TRAINED_POST_RMS
+    energy_lo, energy_hi = tail.control.REPEATED_CONTROL
+    inverse_coefficients, _ = tail.control.chebyshev_seed((energy_lo, energy_hi))
+
+    def padded(values):
+        return np.pad(values.T, ((0, 0), (0, stride - len(values)))).ravel()
+
+    def reference(residual):
+        # Evaluate the specified RMS and SiLU polynomials directly, and the
+        # original matrices by logical feature index; no packed SSA or BSGS.
+        energy = (np.mean(residual**2, axis=1) + profile.epsilon) * profile.gain**2
+        affine = (2 * energy - energy_hi - energy_lo) / (energy_hi - energy_lo)
+        inverse = np.polynomial.chebyshev.chebval(affine, inverse_coefficients)
+        normalized = residual * (profile.gain * inverse[:, None]) * gamma
+        scaled_gate = normalized @ gate.T / 3
+        scaled_up = 4 * (normalized @ up.T)
+        activation = 0.75 * scaled_gate + np.polynomial.polynomial.polyval(scaled_gate**2, _SILU_EVEN)
+        return padded(normalized), padded(activation * scaled_up)
+
+    contexts, boxes = [], []
+    expected = {"normalized": [], "gated": []}
+    for rows, prefix in upstream.TWO_DECODE_SHAPES:
+        row_index = np.arange(rows)[:, None]
+        sign = np.where((features + row_index + prefix) % 2, -1, 1)
+        magnitudes = (10 + (7 * features + 3 * row_index + prefix) % 11) / 1024
+        center = sign * magnitudes
+        center[-1, 44] = 0  # The nonpoint case also crosses zero in an active slot.
+        lo, hi = center - radius, center + 2 * radius
+        skip = padded(center).astype("<f8").tobytes()
+        candidate.phases.append((skip,))
+        contexts.extend((rows, prefix, head, 0.125) for head in range(2))
+        boxes.append((SimpleNamespace(rows=rows, prefix=prefix), (padded(lo), padded(hi))))
+        for label, first, second in zip(expected, reference(lo), reference(hi), strict=True):
+            expected[label].append((np.minimum(first, second), np.maximum(first, second)))
+
+    observed = {"normalized": [], "gated": []}
+    cut_cap = upstream._semantic_cut_cap
+    passed_to_checker = []
+
+    def observe(box, label, *, rows=None):
+        if label in observed:
+            observed[label].append(box)
+        return cut_cap(box, label, rows=rows)
+
+    monkeypatch.setattr(upstream, "_semantic_cut_cap", observe)
+    monkeypatch.setattr(
+        coefficient_bounds, "_check_delayed_fourfold_coefficients",
+        lambda *args, **options: passed_to_checker.append(options),
+    )
+    upstream._check_refined_semantic_cuts(candidate, contexts, boxes)
+
+    checker, = passed_to_checker
+    # The nonpoint replay deliberately loses correlations through the
+    # polynomial, so compare tightness separately from endpoint containment.
+    roundoff = 4e-13
+    tightness = 8e-6 if radius else roundoff
+    for label, phase_boxes in observed.items():
+        for index, ((rows, _), (lower, upper), (expected_lo, expected_hi), cap) in enumerate(zip(
+            upstream.TWO_DECODE_SHAPES, phase_boxes, expected[label], checker[f"{label}_caps"], strict=True,
+        )):
+            assert np.all(lower <= expected_lo + roundoff), (label, index)
+            assert np.all(upper >= expected_hi - roundoff), (label, index)
+            np.testing.assert_allclose(lower, expected_lo, atol=tightness, rtol=0)
+            np.testing.assert_allclose(upper, expected_hi, atol=tightness, rtol=0)
+            assert not np.any(np.stack((lower, upper)).reshape(2, width, stride)[..., rows:])
+            expected_cap = np.max(np.maximum(np.abs(expected_lo), np.abs(expected_hi)))
+            assert expected_cap - roundoff <= cap <= expected_cap + tightness
 
 
 def test_generated_combined_checks_full_context_and_original_wires(combined, monkeypatch):
