@@ -801,6 +801,110 @@ def test_pinned_observer_mutation_refuses_before_import(tmp_path, monkeypatch):
     imported.assert_not_called()
 
 
+@pytest.mark.parametrize("name", [
+    "benchmarks", "benchmarks.research", "benchmarks.research.rosetta_public_encoder", "benchmarks.other",
+])
+def test_preloaded_encoder_tree_refused_before_import(tmp_path, monkeypatch, name):
+    site = tmp_path / "site"
+    installed = site / "pllm/_native.abi3.so"
+    installed.parent.mkdir(parents=True)
+    installed.touch()
+    native = tmp_path / observer.NATIVE_PATH
+    native.parent.mkdir(parents=True)
+    native.symlink_to(installed)
+    monkeypatch.setattr(observer, "_runtime", lambda interpreter: site)
+    monkeypatch.setattr(observer, "_tracked_tree", lambda root: set())
+    monkeypatch.setattr(observer, "_pin", Mock())
+    monkeypatch.setattr(observer, "MODULES", {})
+    monkeypatch.setattr(observer, "WHEELS", {})
+    monkeypatch.setattr(observer, "sys", SimpleNamespace(modules={name: None}))
+    imported = Mock(side_effect=AssertionError("no load after preloaded module refusal"))
+    monkeypatch.setattr(observer.importlib, "import_module", imported)
+    with pytest.raises(ImportError, match="loaded before verification"):
+        observer.bind(tmp_path, Path(sys.executable))
+    imported.assert_not_called()
+
+
+def test_encoder_chain_in_real_isolated_python(tmp_path):
+    observer_path = Path(observer.__file__).resolve()
+    repo = observer_path.parents[2]
+    chain = (
+        "benchmarks/__init__.py", "benchmarks/research/__init__.py",
+        "benchmarks/research/rosetta_public_encoder.py",
+    )
+    for relative in chain:
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((repo / relative).read_bytes())
+    unrelated = "benchmarks/research/other.py"
+    (tmp_path / unrelated).write_text("raise AssertionError('unexpected code executed')\n")
+    script = """
+import importlib
+from pathlib import Path
+import runpy
+import sys
+
+assert sys.flags.isolated and sys.flags.no_site
+root = Path(sys.argv[2])
+search = sys.path.copy()
+finder_type = runpy.run_path(sys.argv[1])['_BoundImports']
+tracked = {root / path: root / path for path in sys.argv[3:]}
+finder = finder_type(root, root / 'site', tracked)
+finder.check_preloaded()
+sys.meta_path.insert(0, finder)
+from benchmarks.research.rosetta_public_encoder import binary64, half_away, mul_word, seek
+assert binary64(1) == mul_word(1, 1) == half_away(1) == 1
+assert sys.path == search
+finder.check_loaded()
+assert set(name for name in sys.modules if name.split('.')[0] == 'benchmarks') == {
+    'benchmarks', 'benchmarks.research', 'benchmarks.research.rosetta_public_encoder',
+}
+try:
+    importlib.import_module('benchmarks.research.other')
+except ImportError as error:
+    assert 'unexpected benchmarks import' in str(error)
+else:
+    raise AssertionError('unrelated tracked module loaded')
+"""
+    subprocess.run(
+        [sys.executable, *observer.FLAGS, "-c", script, str(observer_path), str(tmp_path), *chain, unrelated],
+        cwd="/", check=True, timeout=15,
+    )
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("untracked", "bound import origin differs"),
+    ("foreign-origin", "bound encoder origin differs"),
+    ("wrong-file", "loaded file differs"),
+    ("unexpected-module", "unexpected benchmarks import"),
+])
+def test_encoder_origin_refusals(tmp_path, monkeypatch, fault, reason):
+    name = "benchmarks.research.rosetta_public_encoder"
+    parent = tmp_path / "benchmarks/research"
+    parent.mkdir(parents=True)
+    expected = parent / "rosetta_public_encoder.py"
+    expected.touch()
+    alternate = parent / "other.py"
+    alternate.touch()
+    finder = observer._BoundImports(tmp_path, tmp_path / "site", {alternate: alternate})
+    with pytest.raises(ImportError, match=reason):
+        if fault == "untracked":
+            finder.find_spec(name, [str(parent)])
+        else:
+            finder.paths[expected] = expected
+            spec = finder.find_spec(name, [str(parent)])
+            loaded_file = spec.origin
+            if fault == "foreign-origin":
+                spec.origin = loaded_file = str(alternate)
+            elif fault == "wrong-file":
+                loaded_file = str(alternate)
+            elif fault == "unexpected-module":
+                name = "benchmarks.research.other"
+            module = SimpleNamespace(__spec__=spec, __file__=loaded_file)
+            monkeypatch.setattr(observer, "sys", SimpleNamespace(modules={name: module}))
+            finder.check_loaded()
+
+
 @pytest.mark.parametrize("extra", [b"ignored.pyc\0", b".venv/bin/python\0"])
 def test_frozen_tree_rejects_ignored_extras(tmp_path, monkeypatch, extra):
     def git(command):

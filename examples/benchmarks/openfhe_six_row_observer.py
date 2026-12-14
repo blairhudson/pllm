@@ -212,15 +212,30 @@ def _wheel_paths(site, name, distribution, digest):
     return paths
 
 
+_ENCODER_IMPORTS = {
+    "benchmarks": "benchmarks/__init__.py",
+    "benchmarks.research": "benchmarks/research/__init__.py",
+    "benchmarks.research.rosetta_public_encoder": "benchmarks/research/rosetta_public_encoder.py",
+}
+
+
 class _BoundImports:
     """Use only frozen local code and pinned installed packages, without adding site."""
 
     def __init__(self, root, site, paths):
         self.root, self.site, self.paths = root, site, paths
 
-    def check(self, spec):
+    @staticmethod
+    def _bound(name):
+        return name.partition(".")[0] in (*WHEELS, "pllm", "examples", "benchmarks")
+
+    def check(self, name, spec):
         if spec is None:
             raise ImportError("missing bound import")
+        if name.partition(".")[0] == "benchmarks":
+            expected = self.root / _ENCODER_IMPORTS[name]
+            if spec.name != name or spec.origin != str(expected):
+                raise ImportError("bound encoder origin differs")
         if spec.origin is None:
             if spec.name not in ("examples", "examples.benchmarks"):
                 raise ImportError("unexpected namespace import")
@@ -232,21 +247,34 @@ class _BoundImports:
                 raise ImportError("bound import origin differs")
 
     def find_spec(self, fullname, path=None, target=None):
-        top = fullname.split(".")[0]
-        if top not in (*WHEELS, "pllm", "examples"):
+        if not self._bound(fullname):
             return None
+        top = fullname.partition(".")[0]
+        self._check_encoder_name(fullname)
         if path is None:
             base = self.site if top in WHEELS else self.root / "python" if top == "pllm" else self.root
             path = [str(base)]
         spec = PathFinder.find_spec(fullname, path, target)
-        self.check(spec)
+        self.check(fullname, spec)
         return spec
+
+    @staticmethod
+    def _check_encoder_name(name):
+        if name.partition(".")[0] == "benchmarks" and name not in _ENCODER_IMPORTS:
+            raise ImportError("unexpected benchmarks import")
+
+    def check_preloaded(self):
+        if any(self._bound(name) for name in sys.modules):
+            raise ImportError("bound packages loaded before verification")
 
     def check_loaded(self):
         for name, module in tuple(sys.modules.items()):
-            if name.split(".")[0] in (*WHEELS, "pllm", "examples") and module is not None:
-                spec = module.__spec__
-                self.check(spec)
+            if self._bound(name):
+                self._check_encoder_name(name)
+                if module is None:
+                    continue
+                spec = getattr(module, "__spec__", None)
+                self.check(name, spec)
                 if getattr(module, "__file__", None) != spec.origin:
                     raise ImportError("loaded file differs from bound spec")
 
@@ -277,8 +305,7 @@ def bind(root, interpreter):
     for name, (distribution, digest) in WHEELS.items():
         paths.update((path, path) for path in _wheel_paths(site, name, distribution, digest))
     imports = _BoundImports(root, site, paths)
-    if any(name.split(".")[0] in (*WHEELS, "pllm", "examples") for name in sys.modules):
-        raise ImportError("bound packages loaded before verification")
+    imports.check_preloaded()
     sys.meta_path.insert(0, imports)
     sys.addaudithook(_no_roles)
     modules = {name.rsplit(".", 1)[-1]: importlib.import_module(name)
