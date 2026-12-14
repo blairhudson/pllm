@@ -29,7 +29,7 @@ SOURCE_PINS = (
     ("unsigned physical_rotation_count(", "\n};",
      "706964b48f9c1741b974cbd4122f64b1245d0eed93c90afca0a9cd1a42f4a5b7"),
     ("Ciphertext<DCRTPoly> evaluate_packed_plan(", "\n}",
-     "f349a8e89dd8833b31cfb0f5905c339fd9bf80d85faf1623118f0c51bb5f8b39"),
+     "6f6a6c771738d3e4a80b1a692bd7863ee6b4c856ebe11ea05813636f7de35c89"),
     ("constexpr uint32_t q54_parity_step", "\nstruct PackedReadLimits",
      "f6ce835b34d0c7a9558780520d514f950bf8448fd08e6f2c48b3fdc3ccd293b3"),
     ("void require_prefill_attention_rotation(", "\n    }",

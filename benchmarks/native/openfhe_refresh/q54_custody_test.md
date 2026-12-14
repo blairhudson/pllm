@@ -203,7 +203,7 @@ test "$bin" = "$run/q54-parser"
 test "$(/usr/bin/shasum -a 256 "$bin" | cut -d ' ' -f 1)" = "$REVIEWED_BINARY_SHA256"
 ```
 
-For the parser selector only, prepare the two generated inputs in the
+For the parser and RMS rounding selectors, prepare the generated inputs in the
 private build directory using the frozen Python writer.
 
 ```sh
@@ -224,6 +224,14 @@ for name, payload in (("provider.plan", provider), ("client.fixture", client)):
 PY
 chmod 400 "$run/inputs/provider.plan" "$run/inputs/client.fixture"
 ```
+
+For the public rounding check, set `selector=check_generated_q54_rms_rounding`
+instead. It reads only the pinned provider plan. Each of the 102 input RMS
+sites uses a synthetic two-component operand with constant coefficients on
+opposite sides of the centered rounding boundary. The evaluator's in-place
+stock drop must preserve retained backing and agree with the observer's Q0
+quotients. A changed second-component word must fail. This checks linkage
+and scale metadata, not the distribution of live encrypted errors.
 
 The prefix, tail and reply retirement checks create synthetic RNS operands in
 the fixture and take no positional inputs. Set only the separately
@@ -265,11 +273,13 @@ from examples.benchmarks import openfhe_ckks_continuation as ckks
 run, binary = map(Path, sys.argv[1:3])
 scratch = run / "scratch"
 selector = sys.argv[4]
-if selector == "check_q54_generated_parser":
+if selector in ("check_q54_generated_parser", "check_generated_q54_rms_rounding"):
     inputs = (
         (run / "inputs/provider.plan", "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd"),
         (run / "inputs/client.fixture", "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745"),
     )
+    if selector == "check_generated_q54_rms_rounding":
+        inputs = inputs[:1]
 elif selector in ("check_generated_q54_prefix_boundaries", "check_generated_q54_tail_boundaries",
                    "check_generated_q54_reply_retirement"):
     inputs = ()

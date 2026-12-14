@@ -44,7 +44,7 @@ _OWNERSHIP_PINS = (
     ("void require_loaded_attention_keys(", "\n    }",
      "0cf1eb2d9434c79fdb1ba9835f17cca97a36e925c3f6c29a3632fda187c754db"),
     ("class GeneratedQ54Evaluator {", "\n};",
-     "feeecacecb08556c63033c5756b389cf616c27a4635e1d5d5f9003815e721fa3"),
+     "b427273f1b43fe74d7efadf740be19dc9ef22d8153f5a0032926650ff0f637f1"),
     ("write_generated_q54_request(", "\n}",
      "af1ac6d1b170827326c0231f6644f540d4340cca06792e19b3882a9a682d8ab3"),
     ("Q54AttentionOrder q54_reordered_attention_order()", "\n}",

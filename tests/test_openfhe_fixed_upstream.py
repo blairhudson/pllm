@@ -1075,10 +1075,18 @@ def test_q54_repack_handoff_uses_verified_lexical_lineage():
     evaluator = source.split("class GeneratedQ54Evaluator {", 1)[1].split("\n};", 1)[0]
     assert evaluator.index("private:") < evaluator.index("void evaluate(")
     assert "keys.tag() == confirmed.tag" in evaluator
-    assert "const Session session{keys, confirmed}" in evaluator
+    assert (evaluator.index("rms_audit.emplace(context_, confirmed.tag)")
+            < evaluator.index("const Session session{keys, confirmed, rms_audit ? &*rms_audit : nullptr}")
+            < evaluator.index("evaluate_phase(session, request, spool, phase)")
+            < evaluator.index("rms_audit->finish()")
+            < evaluator.index("spool.finish(request, wire"))
     assert "session.confirmed.session," in evaluator
     assert "std::shared_ptr" not in evaluator
     prefix = evaluator.split("Ciphertext<DCRTPoly> evaluate_prefix(", 1)[1].split("\n    }", 1)[0]
+    assert (prefix.index("session.rms_audit->begin_phase(phase,")
+            < prefix.index("evaluate_packed_plan(context, plan_.normalization[phase]")
+            < prefix.index("session.rms_audit->finish_phase()")
+            < prefix.index("keys.enter(KeyStage::Qkv)"))
     assert (prefix.index("Q54RequestOperand::Source, &source")
             < prefix.index("const PhaseLineage lineage{session, plan_.attention.at(phase), phase, source}")
             < prefix.index("return HeadPair(*this, lineage, attention, repack_phase, active_keys, queries, resident)")

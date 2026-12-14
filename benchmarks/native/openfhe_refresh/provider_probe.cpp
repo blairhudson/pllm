@@ -1,6 +1,7 @@
 #include "eval_key_ingress.h"
 #include "pipe_admission.h"
 #include "key_call_cursor.h"
+#include "q54_rms_rounding.h"
 #include "scheme/ckksrns/ckksrns-fhe.h"
 #include "utils/prng/blake2.h"
 
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <initializer_list>
 #include <iostream>
@@ -1477,30 +1479,147 @@ struct OperatorKeys {
 
 class Q54DelayedAttentionFixture;
 
+using Q54RmsDropEdge = pllm::openfhe::q54_rms_rounding::Edge;
+using Q54RmsAudit = pllm::openfhe::q54_rms_rounding::Audit;
+
+struct Q54RmsAlignmentSite {
+    uint16_t ssa, source_ssa, source_towers, target_towers;
+};
+
+constexpr std::array<Q54RmsAlignmentSite, 8> q54_delayed_rms_alignments{{
+    {39, 36, 51, 50}, {40, 35, 52, 51}, {44, 37, 51, 50}, {52, 42, 50, 49},
+    {60, 39, 50, 49}, {62, 61, 49, 48}, {66, 65, 48, 47}, {71, 6, 54, 47},
+}};
+constexpr std::array<uint16_t, 26> q54_delayed_rms_outputs{{
+    33, 34, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46, 47, 48,
+    49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 71,
+}};
+
+struct Q54DelayedRms {
+    uint32_t phase;
+    Q54RmsAudit& audit;
+
+    static constexpr uint32_t square = 7, cut = 33, terminal = 72;
+
+    static uint32_t towers(const PackedPlan& plan, uint32_t ssa) {
+        return ssa == 0 ? 54 : plan.steps.at(ssa - 1).towers + (ssa >= square && ssa < cut);
+    }
+
+    static uint32_t degree(uint32_t ssa) { return ssa >= square && ssa < cut ? 2 : 1; }
+
+    void drop(const CryptoContext<DCRTPoly>& context, const CryptoParametersCKKSRNS& crypto,
+              Ciphertext<DCRTPoly>& value, uint32_t ssa, Q54RmsDropEdge edge, uint32_t source_ssa,
+              uint32_t target, double scale, const std::string& tag) const {
+        require(value && value.use_count() == 1 && value->GetKeyTag() == tag,
+                "wrong Q54 input RMS drop owner");
+        check_packed_ciphertext_state(context, value, target + 1, 2, scale, true);
+        // The 34 modeled events end at SSA71. SSA72 is the separate Q45
+        // handoff to the eager projection and still gets owner/state checks.
+        if (ssa != terminal) {
+            audit.observe(phase, ssa, edge, source_ssa, true, *value);
+        }
+        context->GetScheme()->ModReduceInternalInPlace(value, 1);
+        const auto divided = scale / crypto.GetModReduceFactor(target);
+        require(value.use_count() == 1 && value->GetKeyTag() == tag, "wrong Q54 input RMS divided owner");
+        check_packed_ciphertext_state(context, value, target, 1, divided, true);
+        if (ssa != terminal) {
+            audit.observe(phase, ssa, edge, source_ssa, false, *value);
+        }
+        const auto nominal = nominal_scale(context, 54 - target);
+        require(edge != Q54RmsDropEdge::Output || divided == nominal, "wrong Q54 input RMS product scale");
+        value->SetScalingFactor(nominal);
+    }
+};
+
 Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context, const PackedPlan& plan,
                                           std::vector<Ciphertext<DCRTPoly>> values, bool continuation = false,
                                           const RmsStage* generated_stage = nullptr,
                                           const Q54ParityRun* parity = nullptr,
                                           const Q54DelayedAttentionFixture* delayed_q54 = nullptr,
-                                          OperatorKeys keys = {}) {
+                                          OperatorKeys keys = {},
+                                          const Q54DelayedRms* delayed_rms = nullptr) {
     const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto basis_size = crypto->GetElementParams()->GetParams().size();
     require(!delayed_q54 || (continuation && !generated_stage && !parity && basis_size == 54 &&
                             values.size() == 3 && values.front() && plan.steps.size() == 136),
             "wrong Q54 delayed evaluator layout");
+    require(!delayed_rms || (continuation && !generated_stage && !parity && !delayed_q54 && !keys.owner &&
+                            basis_size == 54 && delayed_rms->phase < two_decode_phases &&
+                            values.size() == 1 && values.front() && plan.steps.size() == Q54DelayedRms::terminal &&
+                            plan.uses.size() == plan.steps.size() + 1 && crypto->GetCompositeDegree() == 1 &&
+                            crypto->GetScalingTechnique() == FLEXIBLEAUTO),
+            "wrong Q54 delayed input RMS layout");
     const auto product_scale = delayed_q54 ? nominal_scale(context, 30) * nominal_scale(context, 30) : 0.0;
-    const auto key_tag = delayed_q54 ? values.front()->GetKeyTag() : std::string{};
+    const auto key_tag = (delayed_q54 || delayed_rms) ? values.front()->GetKeyTag() : std::string{};
     const auto check_raw = [&](ConstCiphertext<DCRTPoly> value) {
         check_packed_ciphertext_state(context, value, 24, 2, product_scale, true);
         require(value->GetKeyTag() == key_tag, "wrong Q54 delayed evaluator raw key tag");
     };
     auto uses = plan.uses;
     values.reserve(uses.size());
+    const auto big = [&](uint32_t towers) { return crypto->GetScalingFactorRealBig(basis_size - towers); };
+    const auto check_rms_owner = [&](const Ciphertext<DCRTPoly>& value, uint32_t towers, uint32_t degree) {
+        require(value && value.use_count() == 1 && value->GetKeyTag() == key_tag, "wrong Q54 input RMS SSA owner");
+        check_packed_ciphertext_state(context, value, towers, degree,
+                                     degree == 2 ? big(towers) : nominal_scale(context, 54 - towers), true);
+    };
+    auto next_alignment = q54_delayed_rms_alignments.begin();
+    auto next_output = q54_delayed_rms_outputs.begin();
     for (uint32_t step_index = 0; step_index < plan.steps.size(); ++step_index) {
         const auto& step = plan.steps[step_index];
-        const auto& left = values[step.left];
         // The admitted reorder leaves the suffix's SSA indices unchanged.
         const auto ssa = values.size();
+        Ciphertext<DCRTPoly> aligned;
+        const bool rms_product = step.op == PackedOp::Multiply || step.op == PackedOp::MultiplySlots;
+        const bool rms_raw = delayed_rms && ssa >= Q54DelayedRms::square && ssa <= Q54DelayedRms::cut;
+        if (delayed_rms) {
+            require(step.left < ssa && uses[step.left] > 0 &&
+                        (!is_binary(step.op) ||
+                         (step.rhs < ssa && uses[step.rhs] >= (step.left == step.rhs ? 2u : 1u))),
+                    "wrong Q54 input RMS operand use");
+            const auto left_towers = Q54DelayedRms::towers(plan, step.left);
+            const auto left_degree = Q54DelayedRms::degree(step.left);
+            check_rms_owner(values[step.left], left_towers, left_degree);
+            if (is_binary(step.op)) {
+                const auto right_towers = Q54DelayedRms::towers(plan, step.rhs);
+                const auto right_degree = Q54DelayedRms::degree(step.rhs);
+                if (step.rhs != step.left) {
+                    check_rms_owner(values[step.rhs], right_towers, right_degree);
+                    require(values[step.left].get() != values[step.rhs].get(), "aliased Q54 input RMS operands");
+                }
+                require(left_degree == right_degree && left_towers >= right_towers,
+                        "unexpected Q54 input RMS alignment direction");
+                if (left_towers != right_towers) {
+                    require(left_degree == 1 && next_alignment != q54_delayed_rms_alignments.end() &&
+                                next_alignment->ssa == ssa && next_alignment->source_ssa == step.left &&
+                                next_alignment->source_towers == left_towers &&
+                                next_alignment->target_towers == right_towers,
+                            "wrong Q54 input RMS alignment site");
+                    ++next_alignment;
+                    // Same FLEXIBLEAUTO scalar lift, trim and drop as stock degree-one
+                    // alignment, with a borrow at the real drop before metadata reset.
+                    aligned = values[step.left]->Clone();
+                    const auto scale = aligned->GetScalingFactor();
+                    context->EvalMultInPlace(aligned, big(right_towers + 1) / scale / scale);
+                    check_rms_owner(aligned, left_towers, 2);
+                    if (left_towers > right_towers + 1) {
+                        context->GetScheme()->LevelReduceInternalInPlace(aligned, left_towers - right_towers - 1);
+                    }
+                    delayed_rms->drop(context, *crypto, aligned, ssa, Q54RmsDropEdge::Left, step.left,
+                                      right_towers, big(left_towers), key_tag);
+                }
+            }
+            if (rms_raw) {
+                require(ssa == Q54DelayedRms::square
+                            ? step.op == PackedOp::Multiply && step.left == 6 && step.rhs == 6
+                            : left_degree == 2 && left_towers == 54 &&
+                              (step.op == PackedOp::Add || step.op == PackedOp::Rotate),
+                        "wrong Q54 input RMS raw energy operation");
+            } else {
+                require(left_degree == 1, "raw Q54 input RMS operand escaped energy reduction");
+            }
+        }
+        const auto& left = aligned ? aligned : values[step.left];
         const bool raw = delayed_q54 && ssa >= 126 && ssa <= 133;
         if (raw) {
             if (ssa == 126) {
@@ -1517,10 +1636,23 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
         require(!parity_site || step.op == PackedOp::Rotate, "wrong Q54 parity operation");
         Ciphertext<DCRTPoly> result;
         switch (step.op) {
-            case PackedOp::Add: result = context->EvalAdd(left, values[step.rhs]); break;
+            case PackedOp::Add:
+                if (aligned) {
+                    context->EvalAddInPlace(aligned, values[step.rhs]);
+                    result = std::move(aligned);
+                } else {
+                    result = context->EvalAdd(left, values[step.rhs]);
+                }
+                break;
             case PackedOp::Multiply:
                 keys.before(step_index, 0, 0);
-                result = context->EvalMult(left, values[step.rhs]);
+                if (aligned) {
+                    result = context->EvalMultNoRelin(aligned, values[step.rhs]);
+                    aligned.reset();
+                    context->RelinearizeInPlace(result);
+                } else {
+                    result = context->EvalMult(left, values[step.rhs]);
+                }
                 break;
             case PackedOp::AddScalar: result = context->EvalAdd(left, step.coefficients.front()); break;
             case PackedOp::MultiplySlots:
@@ -1537,11 +1669,17 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                 if (raw) {
                     check_raw(result);
                 }
+                if (rms_raw) {
+                    check_rms_owner(result, 54, 2);
+                }
                 for (unsigned i = 1; i < count; ++i) {
                     keys.before(step_index, i, step.rhs / count);
                     result = context->EvalRotate(result, step.rhs / count);
                     if (raw) {
                         check_raw(result);
+                    }
+                    if (rms_raw) {
+                        check_rms_owner(result, 54, 2);
                     }
                 }
                 break;
@@ -1557,10 +1695,22 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
             check_raw(result);
         }
         const bool drop_delayed = raw && ssa == 133;
-        if (drop_delayed || (!raw && (step.op == PackedOp::Multiply || step.op == PackedOp::MultiplySlots))) {
+        if (delayed_rms) {
+            const auto towers = Q54DelayedRms::towers(plan, ssa);
+            if (ssa == Q54DelayedRms::cut || (!rms_raw && rms_product)) {
+                if (ssa != Q54DelayedRms::terminal) {
+                    require(next_output != q54_delayed_rms_outputs.end() && *next_output == ssa,
+                            "wrong Q54 input RMS output drop site");
+                    ++next_output;
+                }
+                delayed_rms->drop(context, *crypto, result, ssa, Q54RmsDropEdge::Output, ssa,
+                                  towers, big(towers + 1), key_tag);
+            }
+            check_rms_owner(result, towers, Q54DelayedRms::degree(ssa));
+        } else if (drop_delayed || (!raw && rms_product)) {
             context->GetScheme()->ModReduceInternalInPlace(result, 1);
         }
-        if (!raw || drop_delayed) {
+        if (!delayed_rms && (!raw || drop_delayed)) {
             const auto level = basis_size - step.towers;
             const auto scale = crypto->GetScalingFactorReal(level);
             if (continuation) {
@@ -1590,6 +1740,12 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
         values.push_back(std::move(result));
     }
     require(!generated_stage, "generated RMS terminal record was not reached");
+    if (delayed_rms) {
+        require(next_alignment == q54_delayed_rms_alignments.end() && next_output == q54_delayed_rms_outputs.end() &&
+                    std::none_of(values.begin(), values.end() - 1, [](const auto& value) { return bool(value); }) &&
+                    values.back() && plan.steps.back().towers == 45,
+                "unfinished Q54 input RMS schedule or owner");
+    }
     return std::move(values.back());
 }
 
@@ -3471,21 +3627,24 @@ class GeneratedQ54Evaluator {
 public:
     GeneratedQ54Evaluator(std::istream& plan, const CryptoContext<DCRTPoly>& context, bool fresh_tail,
                           bool balanced_mlp, bool rotation_parity = false, bool fourfold = false,
-                          bool early_value = false)
+                          bool early_value = false, bool delayed_input_rms = false)
         : plan_(read_generated_q54_plan(plan, context, fresh_tail, balanced_mlp, fourfold, early_value)),
           context_(context), fresh_tail_(fresh_tail), rotation_parity_(rotation_parity), fourfold_(fourfold),
-          early_value_(early_value) {
+          early_value_(early_value), delayed_input_rms_(delayed_input_rms) {
         require(!rotation_parity_ || !fresh_tail_, "generated Q54 rotation parity requires full fixture");
         require(!fourfold_ || !rotation_parity_, "generated Q54 fourfold excludes rotation parity");
+        require(!delayed_input_rms_ || (fourfold_ && !fresh_tail_ && !rotation_parity_ && !early_value_ && !balanced_mlp),
+                "delayed input RMS requires the pinned full fourfold candidate");
     }
 
 private:
     friend void generated_q54_evaluator(OwnedProbeFd&, OwnedProbeFd&, OwnedProbeFd&, OwnedProbeFd&,
-                                        bool, bool, bool, bool, bool, bool);
+                                        bool, bool, bool, bool, bool, bool, bool);
 
     struct Session {
         ContinuationKeys& keys;
         const GeneratedEpoch::Binding& confirmed;
+        Q54RmsAudit* rms_audit;
     };
 
     struct PhaseLineage {
@@ -3501,12 +3660,19 @@ private:
         require(!spent_, "Q54 evaluator already spent");
         spent_ = true;
         require(keys.tag() == confirmed.tag, "Q54 evaluator session key epoch differs");
-        const Session session{keys, confirmed};
+        std::optional<Q54RmsAudit> rms_audit;
+        if (delayed_input_rms_) {
+            rms_audit.emplace(context_, confirmed.tag);
+        }
+        const Session session{keys, confirmed, rms_audit ? &*rms_audit : nullptr};
         try {
             pllm::openfhe::ReplySpool spool(q54_reply_transcript(context_, session.confirmed.session,
                 session.confirmed.tag, fresh_tail_, rotation_parity_, fourfold_, early_value_));
             for (uint32_t phase = 0; phase < two_decode_phases; ++phase) {
                 evaluate_phase(session, request, spool, phase);
+            }
+            if (rms_audit) {
+                rms_audit->finish();
             }
             spool.finish(request, wire, [&] {
                 require(kv_.empty(), "Q54 final KV custody is live");
@@ -3628,7 +3794,17 @@ private:
         if (rotation_parity_ && phase == 0) {
             parity.emplace(Q54ParityLineage{&lineage.attention, &keys, session.confirmed.session, lineage.source});
         }
-        auto normalized = evaluate_packed_plan(context, plan_.normalization[phase], std::move(input), true);
+        std::optional<Q54DelayedRms> delayed_rms;
+        if (session.rms_audit) {
+            session.rms_audit->begin_phase(phase, plan_.normalization.at(phase).steps.at(71).coefficients,
+                                           plan_.qkv.at(phase).diagonals);
+            delayed_rms.emplace(Q54DelayedRms{phase, *session.rms_audit});
+        }
+        auto normalized = evaluate_packed_plan(context, plan_.normalization[phase], std::move(input), true,
+                                               nullptr, nullptr, nullptr, {}, delayed_rms ? &*delayed_rms : nullptr);
+        if (session.rms_audit) {
+            session.rms_audit->finish_phase();
+        }
         keys.enter(KeyStage::Qkv);
         auto qkv = evaluate_unary_dense(context, normalized, plan_.qkv[phase]);
         normalized.reset();
@@ -3697,6 +3873,7 @@ private:
     const bool rotation_parity_;
     const bool fourfold_;
     const bool early_value_;
+    const bool delayed_input_rms_;
     GeneratedQ54Kv kv_;
     GeneratedQ54TailRetirement tail_retirement_;
     bool spent_ = false;
@@ -3862,13 +4039,14 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
 [[maybe_unused]] void generated_q54_evaluator(
     OwnedProbeFd& plan_fd, OwnedProbeFd& scratch, OwnedProbeFd& receive_fd, OwnedProbeFd& send_fd, bool fresh_tail,
     bool diagnostics = false, bool balanced_mlp = false, bool rotation_parity = false, bool fourfold = false,
-    bool early_value = false) {
+    bool early_value = false, bool delayed_input_rms = false) {
     const auto admission_binding = q54_admission_binding(
         fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value);
     const auto context = prepare_identity_context("generated Q54 evaluator", true);
     pllm::openfhe::PipeInputBuffer plan_buffer(plan_fd.get());
     std::istream plan(&plan_buffer);
-    GeneratedQ54Evaluator evaluator(plan, context, fresh_tail, balanced_mlp, rotation_parity, fourfold, early_value);
+    GeneratedQ54Evaluator evaluator(plan, context, fresh_tail, balanced_mlp, rotation_parity, fourfold, early_value,
+                                     delayed_input_rms);
     require(plan.eof() && !plan.bad(), "generated Q54 provider plan did not reach EOF");
     plan_fd.close_checked("could not close generated Q54 provider plan descriptor");
     select_generated_scratch(scratch.get(), "insufficient temporary disk space for generated Q54 custody",

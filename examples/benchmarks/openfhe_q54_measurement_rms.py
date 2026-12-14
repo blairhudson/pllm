@@ -1,7 +1,7 @@
 """Generated delayed Q54 input RMS: conditional stock HYBRID ownership model.
 
-No OpenFHE operation runs here. The packed evaluator still drops eagerly;
-the delayed state/lifetime and drop schedule come from the CPU experiments.
+No OpenFHE operation runs here. The native evaluator defaults to eager drops.
+This models its opt-in delayed schedule, excluding the rounding observer.
 As in openfhe_q54_measurement, these are source-derived retained backings,
 not allocator capacities, native peaks, or an upper bound on RSS. NTT and
 encoder internals, vector overcapacity, metadata and allocator overhead need
@@ -37,10 +37,10 @@ _SOURCE = (
     ("    static std::vector<int32_t> rotations(KeyStage stage)", "    CryptoContext<DCRTPoly> context_;",
      "79bb5921e0b557dff19e51eb14848838e6eb446b53ebaf62864476e3880891ee"),
     ("unsigned physical_rotation_count(", "bool admitted_rotation(",
-     "90e3d14de54c20e9c51cc22bf7f4d7078d9c8fd19a98f1ba53f05c8c8c145f25"),
+     "ec0693ebcd0457ecca63b281d32d9583f5d0181f97180c8ee667e549336fd5cd"),
     ("        keys.enter(KeyStage::Norm);\n        std::vector",
      "        for (const auto& tile : qkv) {",
-     "ccbccbc25a43c2fd175dcd4834c56beb8ee6e32f6202c35ca22b8ffaf61f696b"),
+     "9539cd835c6049504fdf9ef32353e15fd6af2649a0cf706017b4610803a39851"),
 )
 _KEY_SOURCE = (
     ("std::vector<DCRTPoly> read_polynomials(", "void write_polynomials(",

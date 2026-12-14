@@ -2543,6 +2543,73 @@ void check_q54_rms_alignment(const char* plan_path, const CryptoContext<DCRTPoly
     check_q54_rms_alignment_edge(context, q54_rms_alignments.back(), false);
 }
 
+// Public constant polynomials exercise the same in-place ModReduce and
+// pre/post observer as the evaluator, without creating keys or a client.
+void check_q54_rms_rounding(const char* plan_path, const CryptoContext<DCRTPoly>& context) {
+    namespace rounding = pllm::openfhe::q54_rms_rounding;
+    require(OpenFHEParallelControls.GetNumThreads() == 1, "wrong Q54 RMS rounding thread profile");
+    auto provider = open_fixture(plan_path);
+    const auto plan = read_generated_q54_plan(provider, context, false, false, true);
+    require(provider.eof() && !provider.bad(), "Q54 RMS rounding provider did not consume exact EOF");
+    check_q54_bound_parameters(plan, context);
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const std::string tag(32, 'a');
+    const auto begin = [&](Q54RmsAudit& audit, unsigned phase) {
+        audit.begin_phase(phase, plan.normalization.at(phase).steps.at(71).coefficients,
+                          plan.qkv.at(phase).diagonals);
+    };
+    const auto operand = [&](unsigned source, unsigned target, unsigned serial) {
+        auto value = synthetic_q54_operand(context, tag, target + 1);
+        value->SetNoiseScaleDeg(2);
+        value->SetScalingFactor(params->GetScalingFactorRealBig(54 - source));
+        for (unsigned c = 0; c < 2; ++c) {
+            auto& limbs = value->GetElements()[c].GetAllElements();
+            const auto q = limbs[target].GetModulus().ConvertToInt();
+            // Opposite sides of the centered rounding boundary. A constant
+            // has the same evaluation word at every odd root.
+            const auto remainder = q / 2 + c;
+            for (unsigned i = 0; i <= target; ++i) {
+                const auto word = i == target ? remainder : 17 + 2 * serial + c;
+                for (unsigned j = 0; j < composed_ring; ++j)
+                    limbs[i][j] = NativeInteger(word);
+            }
+        }
+        return value;
+    };
+    {
+        Q54RmsAudit corrupt(context, tag);
+        begin(corrupt, 0);
+        auto value = operand(54, 53, 0);
+        corrupt.observe(0, 33, Q54RmsDropEdge::Output, 33, true, *value);
+        context->GetScheme()->ModReduceInternalInPlace(value, 1);
+        auto& word = value->GetElements()[1].GetAllElements()[0][0];
+        word = word == NativeInteger(0) ? NativeInteger(1) : NativeInteger(0);
+        expect_refusal(context, "wrong Q54 RMS rounding retained component quotient", [&] {
+            corrupt.observe(0, 33, Q54RmsDropEdge::Output, 33, false, *value);
+        });
+        expect_refusal(context, "incomplete Q54 RMS rounding phase", [&] { corrupt.finish_phase(); });
+    }
+    Q54RmsAudit audit(context, tag);
+    unsigned serial = 0;
+    for (unsigned phase = 0; phase < two_decode_phases; ++phase) {
+        begin(audit, phase);
+        const Q54DelayedRms schedule{phase, audit};
+        const auto& norm = plan.normalization.at(phase);
+        for (const auto& site : rounding::detail::sites) {
+            const auto& step = norm.steps.at(site.ssa - 1);
+            require(step.left == site.left && (!is_binary(step.op) || step.rhs == site.right),
+                    "wrong Q54 rounding fixture wire edge");
+            auto value = operand(site.source, site.target, serial++);
+            schedule.drop(context, *params, value, site.ssa,
+                          site.scalar ? Q54RmsDropEdge::Left : Q54RmsDropEdge::Output,
+                          site.scalar ? site.left : site.ssa, site.target, value->GetScalingFactor(), tag);
+        }
+        audit.finish_phase();
+    }
+    require(serial == 102, "wrong Q54 RMS rounding event count");
+    audit.finish();
+}
+
 #ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
 #include "q54_parser_rms_allocations.inc"
 #endif
@@ -2921,11 +2988,12 @@ int main(int argc, char** argv) {
 #endif
     const bool odd_root = argc == 2 && selector == "check_generated_q54_odd_root_bound";
     const bool rms_alignment = argc == 3 && selector == "check_generated_q54_rms_alignment";
+    const bool rms_rounding = argc == 3 && selector == "check_generated_q54_rms_rounding";
     const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
     const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
     const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
     if (!parser && !delayed && !reordered && !drop && !ssa3_drop && !ssa15_rotation && !ssa15_allocations &&
-            !odd_root && !rms_alignment && !rms_allocations && !prefix && !tail && !reply) {
+            !odd_root && !rms_alignment && !rms_rounding && !rms_allocations && !prefix && !tail && !reply) {
         std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_delayed_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_reordered_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
@@ -2934,6 +3002,7 @@ int main(int argc, char** argv) {
                      "       q54-parser check_generated_q54_ssa15_rotation PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_odd_root_bound\n"
                      "       q54-parser check_generated_q54_rms_alignment PROVIDER_PLAN\n"
+                     "       q54-parser check_generated_q54_rms_rounding PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_prefix_boundaries\n"
                      "       q54-parser check_generated_q54_tail_boundaries\n"
                      "       q54-parser check_generated_q54_reply_retirement\n";
@@ -2985,6 +3054,8 @@ int main(int argc, char** argv) {
                 check_q54_odd_root_bound(context);
             } else if (rms_alignment) {
                 check_q54_rms_alignment(argv[2], context);
+            } else if (rms_rounding) {
+                check_q54_rms_rounding(argv[2], context);
             } else if (prefix) {
                 check_generated_q54_prefix_boundaries(context);
             } else if (tail) {
