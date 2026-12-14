@@ -10,6 +10,7 @@ import pytest
 
 from examples.benchmarks import openfhe_fixed_tail as tail
 from examples.benchmarks import openfhe_fixed_upstream as upstream
+from examples.benchmarks import openfhe_q54_execution_error_parameters as parameters
 from examples.benchmarks import openfhe_six_row_comparison as comparison
 
 
@@ -27,19 +28,27 @@ def test_combined_schedule_checks_all_phases(combined_candidate):
     schedules = comparison._check_refined_packed_schedule(candidate, gamma, check_work=lambda: visits.append(None))
     assert len(visits) == 3
     assert len(schedules) == 3
+    public = parameters.public_profile()
     for schedule in schedules:
         assert Counter(drop.edge for drop in schedule.drops) == {"output": 32, "left": 22, "right": 1}
         assert (schedule.gamma_ssa, schedule.gamma_towers, schedule.gamma_degree, schedule.eager_gamma_towers) == (
             101, 46, 2, 45,
         )
-        assert schedule.drops[0] == comparison._RmsDrop(33, "output", 33, (31, 32), 54, 54, 53)
-        assert [drop for drop in schedule.drops if drop.edge == "right"] == [
-            comparison._RmsDrop(45, "right", 36, (44, 36), 52, 51, 50),
-        ]
-        assert schedule.drops[-2:] == (
-            comparison._RmsDrop(100, "left", 6, (6, 99), 54, 48, 47),
-            comparison._RmsDrop(100, "output", 100, (6, 99), 47, 47, 46),
+        assert schedule.drops[0] == comparison._RmsDrop(
+            33, "output", 33, (31, 32), 54, 54, 53, 0, public.product_drift(54),
         )
+        right, = (drop for drop in schedule.drops if drop.edge == "right")
+        word = public.scalar(52, 50)
+        assert right == comparison._RmsDrop(
+            45, "right", 36, (44, 36), 52, 51, 50, word, public.alignment_drift(52, 50, word),
+        )
+        word = public.scalar(54, 47)
+        assert schedule.drops[-2:] == (
+            comparison._RmsDrop(100, "left", 6, (6, 99), 54, 48, 47, word, public.alignment_drift(54, 47, word)),
+            comparison._RmsDrop(100, "output", 100, (6, 99), 47, 47, 46, 0, public.product_drift(47)),
+        )
+        assert all(abs(drop.nominal_drift) <= Fraction(1, parameters.DRIFT_DENOMINATOR)
+                   for drop in schedule.drops)
     assert comparison.compare_delayed_clear(
         *upstream._generated_composition_operands(), refined=True, refined_rms=True,
     )["status"] == "delayed-clear-pass"
@@ -54,18 +63,39 @@ def test_legacy_rms_schedule_matches_native_rounding_sites():
     rows = re.findall(r"\{\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\s*\}", table[2])
     native = [
         (ssa, left, right, "left" if scalar else "output", left if scalar else ssa,
-         src, dst + 1, dst)
+         src, dst + 1, dst, scalar)
         for ssa, left, right, src, dst, scalar in (map(int, row) for row in rows)
     ]
     assert len(native) == int(table[1])
+    public = parameters.public_profile()
     for _, norm, _, _, _ in candidate.phases:
         nodes, _, levels, uses = comparison._packed_cuts(norm, (upstream.Q,), comparison._RMS_STAGE_KEYS)
-        schedule = comparison._input_rms_schedule(nodes, levels, uses)
+        schedule = comparison._input_rms_schedule(nodes, levels, uses, public)
         assert [
             (drop.ssa, *drop.operands, drop.edge, drop.owner_ssa,
-             drop.source_towers, drop.drop_input_towers, drop.target_towers)
+             drop.source_towers, drop.drop_input_towers, drop.target_towers, drop.scalar_word)
             for drop in schedule.drops
         ] == native
+
+
+def _mutate_packed_phase(candidate, phase, program_index, ssa, header):
+    parts = list(candidate.phases[phase])
+    data = parts[program_index]
+    records = upstream._audit_packed_wire(data, "test")
+    inputs = ((upstream.Q,) if program_index == 1
+              else (upstream.SCORE_TOWERS, upstream.SCORE_TOWERS, upstream.VALUE_TOWERS))
+    index = ssa - len(inputs)
+    record = records[index]
+    records[index] = (pack("<HHH", *header) + record[6:] if header is not None
+                      else record[:-8] + pack("<d", 1.0))
+    parts[program_index] = mutated = data[:2] + b"".join(records)
+    # Generic eager admission accepts the change: exercise the structural
+    # check directly, before a phase digest can hide its diagnostic.
+    quote = candidate.quotes[phase]["input_norm" if program_index == 1 else "attention"]
+    upstream._packed_admission(mutated, "test", inputs, quote["output_towers"],
+                               operation_cap=quote["operation_cap"], tower_cap=quote["live_tower_cap"],
+                               retained_values=0 if program_index == 1 else 2)
+    return tuple(parts)
 
 
 @pytest.mark.parametrize(("phase", "program_index", "ssa", "header", "refusal"), [
@@ -85,26 +115,49 @@ def test_legacy_rms_schedule_matches_native_rounding_sites():
 ])
 def test_combined_schedule_rejects_native_cut_drift(combined_candidate, phase, program_index, ssa, header, refusal):
     candidate, gamma = combined_candidate
-    parts = list(candidate.phases[phase])
-    data = parts[program_index]
-    records = upstream._audit_packed_wire(data, "test")
-    inputs = ((upstream.Q,) if program_index == 1
-              else (upstream.SCORE_TOWERS, upstream.SCORE_TOWERS, upstream.VALUE_TOWERS))
-    index = ssa - len(inputs)
-    record = records[index]
-    records[index] = (pack("<HHH", *header) + record[6:] if header is not None
-                      else record[:-8] + pack("<d", 1.0))
-    parts[program_index] = mutated = data[:2] + b"".join(records)
-    # Generic eager admission accepts the change: exercise the structural
-    # check directly, before a phase digest can hide its diagnostic.
-    quote = candidate.quotes[phase]["input_norm" if program_index == 1 else "attention"]
-    upstream._packed_admission(mutated, "test", inputs, quote["output_towers"],
-                               operation_cap=quote["operation_cap"], tower_cap=quote["live_tower_cap"],
-                               retained_values=0 if program_index == 1 else 2)
     phases = list(candidate.phases)
-    phases[phase] = tuple(parts)
+    phases[phase] = _mutate_packed_phase(candidate, phase, program_index, ssa, header)
     with pytest.raises(ValueError, match=refusal):
         comparison._check_refined_packed_schedule(replace(candidate, phases=phases), gamma)
+
+
+def test_combined_schedule_rejects_uniform_high_right_swap(combined_candidate):
+    candidate, gamma = combined_candidate
+    phases = tuple(_mutate_packed_phase(candidate, phase, 1, 45, (0, 36, 44))
+                   for phase in range(len(candidate.phases)))
+    with pytest.raises(ValueError, match="RMS public drop binding differs"):
+        comparison._check_refined_packed_schedule(replace(candidate, phases=phases), gamma)
+
+
+def test_combined_schedule_rejects_in_band_wrong_alignment_word(combined_candidate, monkeypatch):
+    candidate, gamma = combined_candidate
+    public = parameters.public_profile()
+    scalar = parameters.PublicProfile.scalar
+
+    def wrong_scalar(self, source, target):
+        return scalar(self, source, target) + ((source, target) == (52, 50))
+
+    monkeypatch.setattr(parameters.PublicProfile, "scalar", wrong_scalar)
+    # A one-word error can pass the tolerance and agree across all phases.
+    assert abs(public.alignment_drift(52, 50, public.scalar(52, 50))) <= Fraction(1, parameters.DRIFT_DENOMINATOR)
+    with pytest.raises(ValueError, match="RMS public drop binding differs"):
+        comparison._check_refined_packed_schedule(candidate, gamma)
+
+
+@pytest.mark.parametrize(("bit", "refusal"), [
+    (0, "RMS public drop binding differs"),
+    (52, "public scale gain drift exceeds"),
+])
+def test_combined_schedule_rejects_wrong_nominal_scale(combined_candidate, monkeypatch, bit, refusal):
+    candidate, gamma = combined_candidate
+    public = parameters.public_profile()
+    words = list(public.scale_bits)
+    words[parameters.TOP - 53] ^= 1 << bit
+    faulty = public._replace(scale_bits=tuple(words))
+    # Inject after reconstruction to exercise the per-drop checks and binding.
+    monkeypatch.setattr(comparison, "public_profile", lambda: faulty)
+    with pytest.raises(ValueError, match=refusal):
+        comparison._check_refined_packed_schedule(candidate, gamma)
 
 
 def _bind(staged, binding):

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from hashlib import sha256
 from math import prod
-from struct import unpack_from
+from struct import pack, unpack_from
 from threading import Lock
 
 import numpy as np
@@ -20,12 +20,15 @@ import numpy as np
 from examples.benchmarks import openfhe_fixed_tail as tail
 from examples.benchmarks import openfhe_fixed_tail_source as source
 from examples.benchmarks import openfhe_fixed_upstream as upstream
+from examples.benchmarks.openfhe_q54_execution_error_parameters import public_profile
 from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks import openfhe_six_row_observer as observer
 from examples.benchmarks.openfhe_packed_schedule import packed_records
 
 
 _RMS_STAGE_KEYS = (4, 32, 64, 256, 512, 2048)  # Native KeyStage::Norm.
+# All 4/1/1 phases have the same public schedule, independent of gamma.
+_REFINED_RMS_DROP_PIN = "68e949e8a9b0db48ef1ee586bd4c89180cde9b8f1c4b621336a1399a7bca7a73"
 
 
 def _owned_staged(staged, binding):
@@ -264,6 +267,8 @@ class _RmsDrop:
     source_towers: int
     drop_input_towers: int
     target_towers: int
+    scalar_word: int
+    nominal_drift: Fraction
 
 
 @dataclass(frozen=True)
@@ -275,8 +280,8 @@ class _RmsSchedule:
     eager_gamma_towers: int
 
 
-def _input_rms_schedule(nodes, levels, uses):
-    """Derive logical drops in execution order, with no coefficient or scale data."""
+def _input_rms_schedule(nodes, levels, uses, public):
+    """Derive logical drops and nominal scale-gain drift, without ciphertext rounding."""
     scaled = upstream.INPUT_GAIN.bit_length() - 1
     square = scaled + 1
     if (any(nodes.get(i) != (0, i - 1, i - 1) for i in range(1, square))
@@ -309,10 +314,13 @@ def _input_rms_schedule(nodes, levels, uses):
                 raise ValueError("refined Q54 RMS alignment needs compatible owners")
             if towers != right_towers:
                 edge, owner = ("left", left) if towers > right_towers else ("right", right)
+                source = max(towers, right_towers)
                 target = min(towers, right_towers)
                 # Align a clone of the higher owner: lift, trim to Q(target+1),
                 # then drop one tower. Other consumers keep the source owner.
-                drops.append(_RmsDrop(ssa, edge, owner, operands, max(towers, right_towers), target + 1, target))
+                scalar = public.scalar(source, target)
+                drift = public.alignment_drift(source, target, scalar)
+                drops.append(_RmsDrop(ssa, edge, owner, operands, source, target + 1, target, scalar, drift))
                 towers = target
         if op in (1, 3):
             if degree != 1:
@@ -322,7 +330,8 @@ def _input_rms_schedule(nodes, levels, uses):
         if raw_energy and (towers, degree) != (upstream.Q, 2):
             raise ValueError("refined Q54 RMS raw energy state differs")
         if ssa == energy or (not raw_energy and ssa != terminal and op in (1, 3)):
-            drops.append(_RmsDrop(ssa, "output", ssa, operands, towers, towers, towers - 1))
+            drift = public.product_drift(towers)
+            drops.append(_RmsDrop(ssa, "output", ssa, operands, towers, towers, towers - 1, 0, drift))
             towers, degree = towers - 1, 1
         expected = (levels[ssa] + 1, 2) if square <= ssa < energy or ssa == terminal else (levels[ssa], 1)
         if (towers, degree) != expected:
@@ -333,12 +342,25 @@ def _input_rms_schedule(nodes, levels, uses):
     return _RmsSchedule(tuple(drops), terminal, towers, degree, levels[terminal])
 
 
+def _rms_drop_digest(schedule, public):
+    """Bind ordered public drop geometry, alignment words and nominal scale words."""
+    digest = sha256(b"pllm/q54-refined-input-rms-drops/v1\0")
+    digest.update(pack(f"<{len(public.scale_bits)}Q", *public.scale_bits))
+    digest.update(pack("<5H", len(schedule.drops), schedule.gamma_ssa, schedule.gamma_towers,
+                       schedule.gamma_degree, schedule.eager_gamma_towers))
+    edges = {"output": 0, "left": 1, "right": 2}
+    for drop in schedule.drops:
+        digest.update(pack("<8HQ", drop.ssa, edges[drop.edge], drop.owner_ssa, *drop.operands,
+                           drop.source_towers, drop.drop_input_towers, drop.target_towers, drop.scalar_word))
+    return digest.hexdigest()
+
+
 def _check_refined_packed_schedule(candidate, gamma, *, check_work=None):
     """Check delayed-owner cut geometry for combined PRE64 clear replay.
 
-    Derives RMS drops and the gamma handoff for each public phase. This
-    checks logical owners and rotation/consumer constraints, not CKKS scales,
-    native allocation peaks or compatibility with the pinned Mode 8 binary.
+    Checks RMS drops, public nominal scale drift, logical owners and
+    rotation/consumer constraints. This does not bound native rounding,
+    key-switch error or allocation peaks, or qualify the pinned Mode 8 binary.
     """
     if not candidate.wire.startswith(upstream._REFINED_RMS_CLEAR):
         raise ValueError("refined Q54 schedule requires combined PRE64")
@@ -346,12 +368,13 @@ def _check_refined_packed_schedule(candidate, gamma, *, check_work=None):
     diagonal = ((4,), (4, 4), (16,))
     if upstream.ROTATION_CHAINS.get(16) != (4,) * 4 or upstream.ROTATION_CHAINS.get(1024) != (512,) * 2:
         raise ValueError("refined Q54 physical rotation chains differ")
+    public = public_profile()
     rms_schedules = []
     for (rows, _), (_, norm, _, attention, _) in zip(upstream.TWO_DECODE_SHAPES, candidate.phases, strict=True):
         if check_work is not None:
             check_work()
         nodes, coefficients, levels, uses = _packed_cuts(norm, (upstream.Q,), _RMS_STAGE_KEYS)
-        rms = _input_rms_schedule(nodes, levels, uses)
+        rms = _input_rms_schedule(nodes, levels, uses, public)
         if rms_schedules and rms != rms_schedules[0]:
             raise ValueError("refined Q54 RMS drop schedule differs across phases")
         rms_schedules.append(rms)
@@ -405,6 +428,8 @@ def _check_refined_packed_schedule(candidate, gamma, *, check_work=None):
                 or (levels[value_sum], levels[scalar], levels[inverse], levels[terminal])
                 != (23, 22, 22, upstream.CONTEXT_TOWERS)):
             raise ValueError("refined Q54 value scalar or terminal cut differs")
+    if _rms_drop_digest(rms_schedules[0], public) != _REFINED_RMS_DROP_PIN:
+        raise ValueError("refined Q54 RMS public drop binding differs")
     return tuple(rms_schedules)
 
 
