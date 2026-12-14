@@ -1382,3 +1382,67 @@ stayed normal; swap-use and Mach swapout growth were zero. Both process
 groups retired, both monitors joined without cleanup errors, scratch
 was empty, and source, install, plan and binary pins held. Reports:
 `target/q54-rms-alignment.1ieznfYK/`.
+
+### Linked no-key RMS product allocation check
+
+One arm64 link and one parser run at clean, frozen
+`501763b2d47dc811b119dc90322389610daa9159`. The native tree
+`2518114503421d55e05002e5c8ecb456991f1360` matched reviewed `fa373dfd`.
+The SSA15 allocation link argv changed only its final output path
+(`link.json` SHA-256
+`2fd545b335e43f2e0fdc35b20999e9605ac9b8db3369dc166a816f5a449c345a`).
+Xcode selection was `/Applications/Xcode.app/Contents/Developer` with
+no overrides. The default toolchain's `usr/bin/clang++` was a literal
+`clang` symlink to the same-directory 124,520,368 B executable; both
+paths hashed to
+`fc5e3cbba6ad54059295cad716aacb05ace8235f5f7a6031f1d8c15d24bd6d66`.
+Both identities held across both commands.
+
+The link used serial unreduced native64 static OpenFHE 1.6.1
+(`b59e1f291965f14fbee5172cd83a20f5b856204f`; 355-file install manifest
+SHA-256 `6a232cbce62cb947198c2b7ee1440e14f27302577bc7b46f8b2bdeb90eda6f9b`).
+It emitted no warnings. The arm64 binary imported only libc++ and
+libSystem and retained SHA-256
+`140ebdde8dacd596572e91dd9bb1c7dae3ab95186a2afb9ffe3ca5bb0d53333f`.
+
+```sh
+/usr/bin/timeout -k 10 600 "$run/q54-parser-allocations" check_generated_q54_rms_allocations "$PWD/target/q54-parity.tbyPbP9N/inputs/provider.plan"
+```
+
+Both commands exited zero with empty stderr. The parser consumed the
+mode-`0400`, 107,584,483 B public synthetic plan to exact EOF and bound
+the two product sites in all three Norm phases. Plan SHA-256:
+`836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd`.
+Output was three `partition=unmeasured` rows, the SSA56 lifetime row,
+then `PASS check_generated_q54_rms_allocations` + LF + EOF.
+
+| Site | Operator allocation peak (B) | Resident limbs (B) | Aggregate scratch charge (B) | 416 / 712 MiB flags | Limb births |
+| --- | ---: | ---: | ---: | :---: | ---: |
+| SSA7 stock EvalMult | 1,018,267,296 | 423,624,704 | 597,806,164 | 0 / 1 | 970 |
+| SSA56 stock EvalMult | 2,086,876,160 | 1,539,309,568 | 550,730,164 | 0 / 1 | 895 |
+| SSA56 stock drop | 1,643,283,504 | 1,539,309,568 | 107,137,508 | 1 / 1 | 96 |
+
+SSA56 component tail births/deaths were `13743/18923` and
+`13842/19130`. From 1,172 held limbs, publication at event `19585`
+transferred 96 limbs with no allocation, reaching 1,268 live limbs
+before SSA44 retired after `19586`, leaving 1,170 live limbs. Generation
+coverage, retirements, refusal controls and empty key registries passed.
+
+| Local supervised operation | Elapsed (s) | Peak sampled aggregate RSS (B) | Minimum sampled availability (B) | Free scratch disk before / after (B) |
+| --- | ---: | ---: | ---: | ---: |
+| Link | 5.838 | 586,711,040 | 14,580,760,576 | 20,387,069,952 / 20,381,675,520 |
+| RMS allocation parser | 3.283 | 2,797,010,944 | 13,593,264,128 | 20,381,655,040 / 20,381,503,488 |
+
+Separate supervisor scopes passed the 9,219,061,234 B launch floor,
+1 GiB ongoing floor, 8 GiB sampled RSS cap and 3 GiB disk floor at
+100 ms sampling. Pressure stayed normal; swap-use and Mach swapout
+growth were zero. Both process groups retired and both monitors joined
+without cleanup errors. Scratch was empty at each boundary and all
+pins held. Reports: `target/q54-rms-allocations.nhvk3p9n/`.
+
+Scratch charges are observed interposed C++ allocation peaks plus fixed
+reservations, less resident limb bytes. Direct C allocations, mmap and
+dynamic-library private storage are outside this accounting; sampled
+RSS can miss inter-sample peaks. Fit flags describe aggregate observations
+only. Partition fit, full-schedule allocation fit, live evaluator
+execution and encrypted accuracy remain unverified.
