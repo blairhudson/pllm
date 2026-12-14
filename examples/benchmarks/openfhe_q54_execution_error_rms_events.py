@@ -5,6 +5,8 @@ inserts a normalized additive error at its output or on one operand edge.
 The reference sets all gains to one; signed physical scale drift is recorded
 separately for later residual analysis. No finite-error, remainder, plaintext
 encoding, ingress, no-wrap or native qualification follows from this pilot.
+
+The separate generated refined preflight checks only event/state agreement.
 """
 
 from dataclasses import dataclass, fields
@@ -17,10 +19,13 @@ from struct import unpack_from
 import numpy as np
 
 from examples.benchmarks import openfhe_q54_execution_error_energy as energy
+from examples.benchmarks.openfhe_packed_schedule import packed_records
+from examples.benchmarks import openfhe_six_row_comparison as comparison
 
 
 U, require = energy.U, energy.require
 CUT, OUTPUT = 33, 71
+_REFINED_OUTPUT = 100
 UNIT = 4_398_000_000_000
 LIMIT = 18.75  # Exact binary64 dyadic; immutable.
 STAGE = "input_norm"
@@ -96,39 +101,118 @@ def _drop(public, phase, ssa, edge, operand, source, target):
                 trim, scalar, *map(_copy_fraction, (physical, metadata, divided, scale, drift)))
 
 
-def _event_schedule(phase, records, public):
+def _check_drop_transition(event, source, target, public):
+    """Reconcile the event with independent packed-state replay before and after it."""
+    output = event.edge == "output"
+    require(source.degree == (2 if output else 1) and target.degree == 1
+            and (event.source, event.divisor_towers, event.target) == (source.towers, target.towers + 1, target.towers),
+            "wrong RMS drop degree or basis")
+    require(event.scalar is None if output else type(event.scalar) is int and event.scalar > 0,
+            "wrong RMS drop scalar")
+    trimmed = public.q[event.divisor_towers:source.towers]
+    require(event.trim == tuple(prime for prime, _ in reversed(trimmed))
+            and event.prime == public.q[target.towers][0], "wrong RMS drop trim or prime")
+    physical = source.physical if output else source.physical * event.scalar
+    metadata = source.nominal if output else public.big(source.towers)
+    require((event.physical, event.metadata) == (physical, metadata), "wrong RMS predivision physical or metadata scale")
+    require(event.divided_metadata == energy.binary64(metadata / event.prime)
+            and (not output or event.divided_metadata == target.nominal),
+            "wrong RMS divided metadata")
+    require(event.target_scale == target.nominal == target.physical
+            and event.drift == physical / (event.prime * target.physical) - 1,
+            "wrong RMS reset or signed physical drift")
+
+
+def _event_schedule(phase, records, public, *, refined=False):
+    output = _REFINED_OUTPUT if refined else OUTPUT
+    require(len(records) == output + 1 and records[output - 1][:2] == (1, 6)
+            and records[output] == (3, output, 0)
+            and (refined or records[OUTPUT - 1] == (1, 6, 70)), "wrong pre-gamma RMS boundary")
+    # The eager gamma drop computed by _states is a counterfactual in the
+    # refined plan; all states up through pre-gamma have the intended drops.
     states = energy._states(records, public, (CUT,))
-    require(records[70] == (1, 6, 70) and records[71] == (3, OUTPUT, 0),
-            "wrong pre-gamma RMS boundary")
     before, after = states[CUT]
     initial = _drop(public, phase, CUT, "output", CUT, before.towers, after.towers)
+    _check_drop_transition(initial, before, after, public)
     require((before.degree, before.physical, before.nominal) == (2, initial.physical, initial.metadata)
             and after == energy.Level(53, 1, initial.target_scale, initial.target_scale),
             "wrong delayed RMS energy drop state")
     drops = [initial]
-    for ssa in range(CUT + 1, OUTPUT + 1):
-        op, left, rhs = records[ssa - 1]
-        require(op in (0, 1, 2, 3, 6), "nonlocal op in RMS sensitivity interval")
-        inputs = tuple(states[i][1] for i in energy._dependencies(records[ssa - 1]))
-        target = min(state.towers for state in inputs)
+    for ssa in range(CUT + 1, output + 1):
+        record = records[ssa - 1]
+        op = record[0]
+        require(op in (0, 1, 2, 3, 6) or (refined and op == 4), "nonlocal op in RMS event interval")
+        deps = energy._dependencies(record)
+        inputs = tuple(states[i][1] for i in deps)
+        target = min(inputs, key=lambda state: state.towers)
         require(all(state.degree == 1 and state.physical == state.nominal == public.scale(state.towers)
                     for state in inputs), "noncanonical RMS operands")
-        for edge, index, state in zip(("left", "right"), (left, rhs), inputs):
-            if state.towers > target:
-                drops.append(_drop(public, phase, ssa, edge, index, state.towers, target))
+        for edge, index, state in zip(("left", "right"), deps, inputs):
+            if state.towers > target.towers:
+                event = _drop(public, phase, ssa, edge, index, state.towers, target.towers)
+                _check_drop_transition(event, state, target, public)
+                drops.append(event)
+        before, after = states[ssa]
         if op in (1, 3):
-            before, after = states[ssa]
-            event = _drop(public, phase, ssa, "output", ssa, target, target - 1)
-            require((before.towers, before.degree, before.physical, before.nominal)
-                    == (event.divisor_towers, 2, event.physical, event.metadata)
-                    and after == energy.Level(target - 1, 1, event.target_scale, event.target_scale),
-                    "wrong product level, degree or scale")
+            require(before.towers == target.towers, "wrong product input basis")
+            event = _drop(public, phase, ssa, "output", ssa, before.towers, after.towers)
+            _check_drop_transition(event, before, after, public)
             drops.append(event)
+        else:
+            require(before == after == target, "wrong RMS nonproduct metadata")
+    if refined:
+        gamma, eager = states[-1]
+        scale = public.scale(46)
+        require(states[output][1] == energy.Level(46, 1, scale, scale)
+                and gamma == energy.Level(46, 2, scale**2, public.big(46))
+                and eager == energy.Level(45, 1, public.scale(45), public.scale(45)),
+                "wrong refined RMS gamma handoff")
+        return tuple(drops), gamma, eager
     require(tuple(e.ssa for e in drops if e.edge == "output") == PRODUCTS
             and tuple((e.ssa, e.edge, e.source_ssa, e.source, e.target)
                       for e in drops if e.edge != "output") == ALIGNMENTS,
             "RMS drop inventory differs")
     return tuple(drops)
+
+
+@dataclass(frozen=True)
+class RefinedPhase:
+    shape: tuple[int, int]
+    events: tuple[Drop, ...]
+    gamma: energy.Level  # Undropped owner passed to projection.
+    eager_gamma: energy.Level  # Counterfactual packed-wire state.
+
+
+def _refined_preflight(candidate, gamma):
+    schedules = comparison._check_refined_packed_schedule(candidate, gamma)
+    public = energy.parameters.public_profile()
+    phases = []
+    for phase, (_, plan, *_), schedule in zip(U.TWO_DECODE_SHAPES, candidate.phases, schedules, strict=True):
+        count, = unpack_from("<H", plan)
+        records = tuple((op, left, right) for op, left, right, _, _ in packed_records(plan, 0, count, U.SLOTS))
+        events, handoff, eager = _event_schedule(phase, records, public, refined=True)
+        require(len(events) == len(schedule.drops) == 55, "wrong refined RMS event count")
+        for event, cut in zip(events, schedule.drops, strict=True):
+            require(
+                (event.stage, event.phase, event.ssa, event.edge, event.source_ssa, records[event.ssa - 1][1:],
+                 event.source, event.divisor_towers, event.target, event.scalar or 0, event.drift)
+                == (STAGE, phase, cut.ssa, cut.edge, cut.owner_ssa, cut.operands, cut.source_towers,
+                    cut.drop_input_towers, cut.target_towers, cut.scalar_word, cut.nominal_drift),
+                "refined RMS ordered events differ from packed cuts",
+            )
+        require((count, handoff.towers, handoff.degree, eager.towers)
+                == (schedule.gamma_ssa, schedule.gamma_towers, schedule.gamma_degree, schedule.eager_gamma_towers),
+                "refined RMS gamma handoff differs from packed cuts")
+        phases.append(RefinedPhase(phase, events, handoff, eager))
+    return tuple(phases)
+
+
+def refined_preflight():
+    """Audit generated refined RMS event geometry only; no sensitivity or error bound."""
+    staged, binding, skip = U._generated_composition_operands()
+    candidate = U._candidate(staged, binding, skip, tail_profile=U.TailProfile.CONTINUATION_PRE64,
+                             refined=True, refined_rms=True)
+    return _refined_preflight(candidate, staged[1])
 
 
 @dataclass(frozen=True)
