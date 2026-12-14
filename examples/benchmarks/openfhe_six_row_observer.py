@@ -8,6 +8,7 @@ from fractions import Fraction
 import hashlib
 import importlib
 from importlib.machinery import PathFinder
+from itertools import combinations
 import json
 import math
 import os
@@ -32,6 +33,8 @@ MODULES = {
         "37a3a87ac1ef92e47aee24c264c87af4eccf844fec153dfe4f5c63c5865604c6",
     "examples.benchmarks.openfhe_fixed_tail_source":
         "86d283444a388460af8d2ae821fe7ed15b2c605aafc9ede9ad5f23d8d402b5ee",
+    "examples.benchmarks.openfhe_fixed_tail":
+        "8ee00436bbdbadd0299a8b019609cb5f72c1b230c664b5766e4d001765c165e5",
     "examples.benchmarks.openfhe_fixed_upstream":
         "843e97c5ffebbff2b0a6012a00a520ce187432c454a1b20e61615849954a14d4",
     "examples.benchmarks.openfhe_packed_schedule":
@@ -83,6 +86,13 @@ DOMAIN_REFUSALS = frozenset(("input-energy-refusal", "rms-coordinate-unresolved"
                              "centered-range-refusal", "denominator-unresolved"))
 COMPLETE = frozenset(("deterministic-deficit", "deterministic-slack", "deficit-unresolved"))
 BINDING = "binding-verified"
+FOURFOLD_FIELDS = ("o", "skip", "up", "folded-down")
+FOURFOLD_PASS = "fourfold-coefficients-fit"
+FOURFOLD_STATUSES = {FOURFOLD_PASS} | {
+    "fourfold-refusal:" + ",".join(fields)
+    for count in range(1, len(FOURFOLD_FIELDS) + 1)
+    for fields in combinations(FOURFOLD_FIELDS, count)
+}
 MAX_FRAME = 4096
 GIB = 1 << 30
 TRAINED_RSS_BASIS = 632_799_232
@@ -399,7 +409,37 @@ def _candidate_call(operation, *args):
         raise
 
 
-def _observe(resources, deadline, issue, source, candidate):
+def _fourfold_fit(candidate, plan):
+    """Check the four post-serialization limits applied by the Mode 8 evaluator."""
+    np = candidate.np
+    suffix = plan.tail_plan.suffix
+    _, offset = candidate._records(suffix, 0, candidate.SILU_RECORDS)
+    shape = (candidate.WIDTH, candidate.WIDTH)
+    _, up, down = np.frombuffer(suffix, dtype="<f8", offset=offset).reshape(3, *shape)
+    output = np.frombuffer(plan.output, dtype="<f8").reshape(shape)
+    skips = [np.frombuffer(phase[4], dtype="<f8").reshape(candidate.SLOTS) for phase in _count(plan.phases, 3)]
+    failed = []
+    for label, arrays, cap in (("o", [output], 2**-12), ("skip", skips, 1 / 16),
+                               ("up", [up], 1 / 8), ("folded-down", [down], 1 / 16)):
+        check = candidate._coefficient_limit if label == "folded-down" else candidate._q54_fourfold
+        for values in arrays:
+            _require(np.isfinite(values).all())
+            try:
+                check(values, cap, label)
+            except ValueError as error:
+                if error.args != (f"fixed-tail {label} coefficient outside profile",):
+                    raise
+                if label not in failed:
+                    failed.append(label)
+    return "fourfold-refusal:" + ",".join(failed) if failed else FOURFOLD_PASS
+
+
+def _fit_report(result):
+    _require(set(result) == {"status"} and result["status"] in FOURFOLD_STATUSES)
+    return result
+
+
+def _observe(resources, deadline, issue, source, candidate, *, fourfold_fit=False):
     resources.observe(launch=True)
     resources.remaining(deadline)
     issued = issue()
@@ -408,6 +448,13 @@ def _observe(resources, deadline, issue, source, candidate):
     staged = (*source._bind(issued, binding), 1e-6, 1e6)
     del issued
     resources.check()
+    if fourfold_fit:
+        plan = candidate._candidate(staged, binding, skip, tail_profile=candidate.TailProfile.CONTINUATION_PRE64,
+                                    check_work=resources.check)
+        result = _fourfold_fit(candidate, plan)
+        resources.check()
+        resources.remaining(deadline)
+        return {"status": result}
     try:
         wire = _candidate_call(candidate.serialize_candidate, staged, binding, skip)
         resources.remaining(deadline)
@@ -477,6 +524,21 @@ def _run_worker(args, deadline):
     quote = _quote(continuation, args.generated_peak_bytes or 0)
 
     def measure(resources):
+        if args.fourfold_fit:
+            if checkpoint is None:
+                negative = _observe(resources, deadline, lambda: _generated_operands(candidate, modules["numpy"], 643),
+                                    source, candidate, fourfold_fit=True)
+                _require(negative == {"status": "fourfold-refusal:o"})
+
+            def issue():
+                if checkpoint is not None:
+                    return continuation._trained_weights(checkpoint, resources)
+                return candidate._generated_composition_operands()[0]
+
+            result = _observe(resources, deadline, issue, source, candidate, fourfold_fit=True)
+            if checkpoint is None:
+                _require(result == {"status": FOURFOLD_PASS})
+            return result
         if checkpoint is not None:
             return _observe(resources, deadline, lambda: continuation._trained_weights(checkpoint, resources),
                             source, candidate)
@@ -490,8 +552,13 @@ def _run_worker(args, deadline):
                                   9.140600058213551e-8, rel_tol=0, abs_tol=1e-14))
         return complete
 
+    def project(result):
+        if args.fourfold_fit:
+            return _fit_report({"status": result["status"]})
+        return _project(result)
+
     staged = continuation.supervise_ckks_control(
-        measure, quote, stage_report=lambda result: _encode(_project(result)), deadline=deadline,
+        measure, quote, stage_report=lambda result: _encode(project(result)), deadline=deadline,
     )
     check_loaded()
     if args.generated:
@@ -665,11 +732,14 @@ def main(*, worker_deadline=None):
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--interpreter", type=Path, required=True)
     parser.add_argument("--generated-peak-bytes", type=int)
+    parser.add_argument("--fourfold-fit", action="store_true")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--binding-only", action="store_true")
     mode.add_argument("--generated", action="store_true")
     mode.add_argument("--checkpoint", type=Path)
     args = parser.parse_args()
+    if args.binding_only and args.fourfold_fit:
+        parser.error("fourfold fit requires operands")
     if args.checkpoint is not None:
         if (not args.checkpoint.is_absolute() or args.generated_peak_bytes is None
                 or not 0 < args.generated_peak_bytes <= 8 * GIB):
@@ -715,10 +785,12 @@ def main(*, worker_deadline=None):
             peak = result["generated_peak_bytes"]
             _validate_generated_peak(peak)
             result = result["report"]
-            _require(result["status"] == "deterministic-slack")
+            _require(result["status"] == (FOURFOLD_PASS if args.fourfold_fit else "deterministic-slack"))
         elif args.binding_only:
             _require(result == {"status": BINDING})
-        if not args.binding_only:
+        if args.fourfold_fit:
+            _fit_report(result)
+        elif not args.binding_only:
             _validate_public(result)
         frame = _encode(result)
         check_cancelled()

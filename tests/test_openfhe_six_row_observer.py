@@ -203,7 +203,7 @@ def test_six_row_cpu_quote_keeps_shared_reserve_cache_and_measured_peak_margin()
 
 def _generated_args():
     return SimpleNamespace(root=None, interpreter=None, checkpoint=None, generated=True, binding_only=False,
-                           generated_peak_bytes=None)
+                           generated_peak_bytes=None, fourfold_fit=False)
 
 
 def _mock_generated_binding(monkeypatch):
@@ -223,6 +223,65 @@ def _generated_reports():
     early = {**_result(), "status": "input-energy-refusal", "positions": list(range(6)),
              "scaled_energy": [(0.3, 0.4)] * 6}
     return early, complete
+
+
+def test_fourfold_fit_controls_and_single_checkpoint_issue(monkeypatch):
+    _mock_generated_binding(monkeypatch)
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(3))
+    args = _generated_args()
+    args.fourfold_fit = True
+    frame = json.loads(observer._run_worker(args, time.monotonic() + 30))
+    assert frame == {"report": {"status": "fourfold-coefficients-fit"}, "generated_peak_bytes": 123}
+    continuation._trained_weights.assert_not_called()
+
+    # Negative output plus one negative outlier in the last decode and
+    # each MLP table. The serializer folds a factor of two into down.
+    operands = observer._generated_operands(candidate, np, 643)
+    operands[0][-1, 127] = np.nextafter(np.float32(-1 / 64), np.float32(-1))
+    for table in operands[5][1:]:
+        table[-1, -1] = np.nextafter(np.float32(-1 / 32), np.float32(-1))
+    issue = Mock(return_value=operands)
+    monkeypatch.setattr(continuation, "_trained_weights", issue)
+    args.generated = False
+    args.checkpoint = Path("/private")
+    args.generated_peak_bytes = frame["generated_peak_bytes"]
+    frame = json.loads(observer._run_worker(args, time.monotonic() + 30))
+    assert frame == {"status": "fourfold-refusal:o,skip,up,folded-down"}
+    issue.assert_called_once()
+    continuation.run_roles.assert_not_called()
+
+
+def test_fourfold_fit_inclusive_limits_and_independent_table_refusals():
+    staged, _, _ = candidate._generated_composition_operands()
+    staged[0][-1, 127] = -1 / 64
+    staged[3][-1, -1] = -2**-14
+    for table in staged[5][1:]:
+        table[-1, -1] = -1 / 32
+
+    def fit():
+        binding = source.FixedTailSource(observer.TOKENS, observer.POSITIONS, observer.PHASES,
+                                         source.descriptor_operand_digest(staged))
+        plan = candidate._candidate(staged, binding, staged[0][:, :128].copy(),
+                                    tail_profile=candidate.TailProfile.CONTINUATION_PRE64)
+        return observer._fourfold_fit(candidate, plan)
+
+    assert fit() == "fourfold-coefficients-fit"
+    for name, table in zip(("o", "skip", "up", "folded-down"), (staged[3], staged[0], *staged[5][1:]), strict=True):
+        before = table[-1, 127]
+        table[-1, 127] = np.nextafter(before, np.float32(-1))
+        assert fit() == f"fourfold-refusal:{name}"
+        table[-1, 127] = before
+
+
+@pytest.mark.parametrize("report", [
+    {"status": "fourfold-refusal:skip,o"}, {"status": "fourfold-refusal:up,up"},
+    {"status": "fourfold-refusal:o", "private": 1}, {"status": "deterministic-slack"},
+])
+def test_fourfold_fit_rejects_malformed_or_cross_mode_release(report):
+    with pytest.raises(ValueError):
+        observer._fit_report(report)
+    with pytest.raises(ValueError):
+        observer._validate_public({"status": "fourfold-coefficients-fit"})
 
 
 def test_generated_v2_cpu_replay_under_mocked_host_and_peak(monkeypatch):

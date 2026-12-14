@@ -27,7 +27,7 @@ observer pinned above, the generated command (once authorized) is:
 
 ```sh
 PYTHON_BIN=/Users/blairhudson/workspace/pllm/.venv/bin/python
-LAUNCHER_SHA256=2ce58d9f162db9688b8dcbce234e5fb444175a66c3a1a8ded6ac95d55bf7e161
+LAUNCHER_SHA256=4933b14ead658451eb816ff3173cec9f0da87ca48c8ba97afd897055a238d310
 if printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >/dev/null 2>&1; then
   /usr/bin/env -i PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
@@ -130,6 +130,28 @@ Upper bounds round up and slack bounds round down. All six rows met the
 strict `0.001` radius for the serialized clear baseline. This measures the
 attention residual before post-attention RMS and MLP. The delayed Mode 8
 arithmetic and encrypted trained comparison still require separate checks.
+
+### Mode 8 coefficient fit
+
+Append `--fourfold-fit` to the generated and trained commands for a separate
+CPU diagnostic. Run the binding control without the flag. Qualify this
+route with its own generated peak before issuing the trained request.
+It serializes the continuation tail and checks the same binary64 tables
+as the generated Mode 8 evaluator, including the last decode skip.
+
+| Field | Maximum absolute value checked |
+| --- | ---: |
+| `o` | 4 × output projection ≤ 2⁻¹² |
+| `skip` | 4 × packed skip ≤ 1/16 |
+| `up` | 4 × up projection ≤ 1/8 |
+| `folded-down` | serialized down projection (already doubled) ≤ 1/16 |
+
+Seed 643 must refuse only `o`; the generated composition with its smaller
+output projection must pass. The only public field is `status`:
+`fourfold-coefficients-fit` or `fourfold-refusal:` followed by the failed
+fields in table order, comma-separated. No coefficient magnitudes or row
+locations are released. A fit checks these four limits only; it does not
+evaluate delayed arithmetic, encrypted accuracy or native memory admission.
 
 ## Six-row comparison fixture on main
 
