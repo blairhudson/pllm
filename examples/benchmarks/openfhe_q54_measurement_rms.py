@@ -24,11 +24,15 @@ HYBRID = frozenset({"digits", "digit_copy", "digit_complement", "part_p", "basis
 ARITHMETIC = ((measurement.SCRATCH_KINDS - HYBRID) | measurement.RESERVATIONS.keys()
               | measurement.EVALUATOR_MINIMUM.keys() | {"pre_drop"})
 KEY_COEFFICIENT_BYTES = 4 * (U.Q + U.P) * LIMB
+NORM_KEYS = frozenset({0, *energy.KEYS})  # 0 identifies relinearization.
+QKV_KEYS = frozenset({4, 32})
 _SOURCE = (
     ("    void enter(KeyStage stage)", "    void finish()",
      "c751ba7f00c52d4cba8a0409eccb80d4c93fe4a504cc9375986cd117b074f09d"),
     ("    void replace(const std::set<uint32_t>& desired)", "    static std::vector<int32_t> rotations",
      "9c187edb1c623917081b3f640f70728723e4f47908c3c3f449bf1d64fa4013c6"),
+    ("    static std::vector<int32_t> rotations(KeyStage stage)", "    CryptoContext<DCRTPoly> context_;",
+     "79bb5921e0b557dff19e51eb14848838e6eb446b53ebaf62864476e3880891ee"),
     ("Ciphertext<DCRTPoly> evaluate_packed_plan(", "bool admitted_rotation(",
      "4b5b0de83043c1d64bfd2db01beecfa557ca38b7ce273e42ae90b5bb6b06114c"),
     ("        keys.enter(KeyStage::Norm);\n        std::vector",
@@ -152,8 +156,8 @@ def _stock_switch(trace, q, ssa, *, rotate=False, step=0):
 def _pair(trace, kind, q, *, drop):
     if not drop:
         return (trace.add(kind, 2 * q * LIMB),), ()
-    # Last limbs stay on scratch when the retained pair is published. Each
-    # distinct tail survives its component's serial drop expression.
+    # Both components start in scratch. A distinct tail survives each
+    # component's serial drop expression; the body moves only after both.
     body = trace.add(kind, 2 * (q - 1) * LIMB)
     return (body,), tuple(trace.add("pre_drop", LIMB) for _ in range(2))
 
@@ -202,9 +206,9 @@ def _arithmetic(trace, owner, record, inputs, alignment, *, drop):
 
 def _events(records, ledger, ordered_drops):
     trace = _Trace()
-    # Price the maximal single streamed key at both boundaries. Installed
-    # keys have their own reservation; replace() imports sequentially and
-    # completes before entering any evaluator operation.
+    # Charge the quote's maximal single streamed import at Norm entry.
+    # Installed keys have their own reservation. This is a reservation
+    # witness, not a census of key loads across phases.
     trace.mode("import")
     trace.retire(trace.add("key_import", KEY_COEFFICIENT_BYTES))
     trace.site = Site(0, "enter")
@@ -244,12 +248,12 @@ def _events(records, ledger, ordered_drops):
         else:
             alignment = tuple(e for e in ordered_drops if e.ssa == ssa and e.edge != "output")
             pair, tails = _arithmetic(trace, owner, record, inputs, alignment, drop=drop)
-        trace.site = Site(ssa, "publish")
-        trace.publish(pair)
-        live[ssa] = pair
         for component, tail in enumerate(tails):
             trace.site = Site(ssa, "drop", component)
             trace.retire(trace.add("drop", LIMB), tail)
+        trace.site = Site(ssa, "publish")
+        trace.publish(pair)
+        live[ssa] = pair
         trace.site = Site(ssa, "last_use")
         for dep in dict.fromkeys(deps):
             if ledger.owners[dep].last == ssa:
@@ -259,9 +263,8 @@ def _events(records, ledger, ordered_drops):
     trace.site = Site(len(records), "handoff")
     trace.retire(*fixed)
     trace.site = Site(len(records), "qkv_keys")
-    trace.mode("import")
-    trace.retire(trace.add("key_import", KEY_COEFFICIENT_BYTES))
-    # The normalized pair belongs to QKV at this boundary, including import.
+    # The normalized pair stays live. QKV's rotations are already installed,
+    # so replace() only retires the five Norm-only keys at this handoff.
     trace.mode("finish")
     return tuple(trace.events)
 
@@ -287,6 +290,9 @@ class Result:
     peaks: Bytes
     strict_peak: int
     site_peaks: tuple[tuple[Site, Bytes], ...]  # independent per-bucket maxima
+    qkv_retained_keys: tuple[int, ...]
+    qkv_retired_keys: tuple[int, ...]
+    qkv_imported_keys: tuple[int, ...]
 
 
 def _bucket(kind):
@@ -314,7 +320,7 @@ def _census(events):
     strict = 0
     mode = None
     sequence = 0
-    transitions = ("import", "evaluate", "import", "finish")
+    transitions = ("import", "evaluate", "finish")
     seen = set()
     for event in events:
         if event.action == "allocate":
@@ -364,7 +370,8 @@ def _replay(phase, records, ledger, ordered_drops, limits, supplied=None):
                                for owner, record in zip(ledger.owners[1:], records, strict=True) if record[0] == 1),
                   peaks.live <= limits.live and peaks.key_import <= limits.shared and strict <= limits.arithmetic,
                   peaks.live <= limits.live and shared_fit and peaks.arithmetic <= limits.arithmetic,
-                  peaks, strict, site_peaks)
+                   peaks, strict, site_peaks, tuple(sorted(NORM_KEYS & QKV_KEYS)),
+                   tuple(sorted(NORM_KEYS - QKV_KEYS)), tuple(sorted(QKV_KEYS - NORM_KEYS)))
 
 
 def _inputs():
@@ -398,13 +405,15 @@ def main():
               f"strict={result.strict_peak / MIB:.6f} MiB fit={result.strict_fits}; "
               f"split fit={result.split_fits} (live={result.peaks.live / MIB:g}, "
               f"arithmetic={result.peaks.arithmetic / MIB:.6f}, "
-              f"HYBRID={result.peaks.hybrid / MIB:g}, import={result.peaks.key_import / MIB:g} MiB)")
+              f"HYBRID={result.peaks.hybrid / MIB:g}, import reservation={result.peaks.key_import / MIB:g} MiB)")
         sites = dict(result.site_peaks)
         print(f"  SSA 7 first/second fill arithmetic: "
               f"{sites[Site(7, 'first_fill')].arithmetic / MIB:.6f}/"
               f"{sites[Site(7, 'second_fill')].arithmetic / MIB:.6f} MiB; "
               f"SSA 56 held/published live coefficients: "
-              f"{sites[Site(56, 'first_fill')].live / MIB:g}/{sites[Site(56, 'publish')].live / MIB:g} MiB")
+               f"{sites[Site(56, 'first_fill')].live / MIB:g}/{sites[Site(56, 'publish')].live / MIB:g} MiB")
+        print(f"  Norm → QKV keys: retained rotations {result.qkv_retained_keys}, "
+              f"retired {len(result.qkv_retired_keys)}, imported {len(result.qkv_imported_keys)}")
     print("Conditional CPU retained-backing model; native schedule, accounting and fit unverified.")
 
 
