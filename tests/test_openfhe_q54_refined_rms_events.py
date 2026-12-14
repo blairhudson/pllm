@@ -1,8 +1,10 @@
 from collections import Counter
 from dataclasses import replace
 from fractions import Fraction as F
+from math import ceil
 from struct import pack
 
+import numpy as np
 import pytest
 
 from examples.benchmarks import openfhe_q54_execution_error_rms_events as rms
@@ -83,3 +85,103 @@ def test_refined_preflight_rejects_reordered_packed_cuts(generated, monkeypatch)
     monkeypatch.setattr(rms.comparison, "_check_refined_packed_schedule", reordered)
     with pytest.raises(ValueError, match="ordered events differ"):
         rms._refined_preflight(*generated)
+
+
+@pytest.fixture(scope="module")
+def refined_graphs(generated):
+    return rms._refined_graphs(*generated)
+
+
+@pytest.fixture(scope="module")
+def refined_sensitivities():
+    return rms.refined_replay()
+
+
+def test_refined_signed_sensitivity_diagnostics(refined_sensitivities):
+    expected = (
+        ((28391774155690, 28358652140327, 28389377435254, 28355903305613),
+         (2027383282789, 2029220351314, 2027896670188, 2029294039174)),
+        ((28366239039118, 1894391479438, 1894391479438, 1894391479438), (2028999382654,)),
+        ((28340508028639, 1894391479438, 1894391479438, 1894391479438), (2029662716023,)),
+    )
+    for phase, (rows, padding) in zip(refined_sensitivities, expected, strict=True):
+        assert tuple(ceil(x * 10**12) for x in phase.row_bound) == rows
+        assert tuple(ceil(x * 10**12) for x in phase.active_feature_padding) == padding
+        assert all(x > rms.LIMIT for x in phase.row_bound[:phase.shape[0]])
+        assert min(site.derivative[0].min() for site in phase.sensitivities) < 0
+        assert max(site.derivative[1].max() for site in phase.sensitivities) > 0
+
+
+def _forward_exact(graph, event, slot):
+    """Exact scalar forward-mode injection, independent of the interval reverse sweep."""
+    x = {ssa: F(lanes[slot]) for ssa, lanes in graph.leaves.items()}
+    dx = {6: F(0), 33: F(event.ssa == 33)}
+    for ssa in range(34, 101):
+        op, left, right = graph.records[ssa - 1]
+        a = x[left]
+        da = dx[left] + ((ssa, "left") == (event.ssa, event.edge))
+        if op == 4:
+            x[ssa], dx[ssa] = -a, -da
+        else:
+            if op in (0, 1):
+                b = x[right]
+                db = dx[right] + ((ssa, "right") == (event.ssa, event.edge))
+            else:
+                coeffs = graph.coefficients[ssa]
+                b, db = F(coeffs[0 if len(coeffs) == 1 else slot]), F(0)
+            if op in (1, 3):
+                x[ssa], dx[ssa] = a * b, da * b + a * db
+            else:
+                x[ssa], dx[ssa] = a + b, da + db
+        dx[ssa] += (ssa, "output") == (event.ssa, event.edge)
+    return x[100], dx[100]
+
+
+def test_refined_intervals_contain_exact_forward_injections(refined_graphs, refined_sensitivities):
+    for graph, phase in zip(refined_graphs, refined_sensitivities, strict=True):
+        assert any(op == 4 for op, _, _ in graph.records)
+        lo, hi = rms._clear(graph)[100]
+        rows, _ = graph.phase
+        for slot in (0, 3, (rms.U.HIDDEN - 1) * rms.U.ROWS, rms.U.HIDDEN * rms.U.ROWS, rms.U.SLOTS - 1):
+            for site in phase.sensitivities:
+                value, tangent = _forward_exact(graph, site.event, slot)
+                dlo, dhi = site.derivative
+                assert F(lo[slot]) <= value <= F(hi[slot])
+                assert F(dlo[slot]) <= tangent <= F(dhi[slot])
+                row = slot % rms.U.ROWS
+                assert abs(tangent) <= site.row_max[row]
+                if slot // rms.U.ROWS >= rms.U.HIDDEN and row < rows:
+                    assert abs(tangent) <= site.active_feature_padding_max[row]
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("source", "energy source differs"),
+    ("prefix", "energy prefix differs"),
+    ("coefficient", "sensitivity suffix differs"),
+    ("edge", "public drop binding differs"),
+])
+def test_refined_replay_refuses_unbound_input(generated, monkeypatch, change, reason):
+    candidate, gamma = generated
+    phases = []
+    for source, plan, *suffix in candidate.phases:
+        records = rms.U._audit_packed_wire(plan, "refined RMS test")
+        if change == "source":
+            source = source.copy()
+            source[0] = np.nextafter(source[0], np.inf)
+        elif change == "coefficient":
+            assert records[33][:6] == pack("<HHH", 3, 33, 0)
+            records[33] = records[33][:-1] + bytes([records[33][-1] ^ 1])
+        elif change == "edge":
+            records[44] = pack("<HHH", 0, 36, 44)
+        phases.append((source, plan[:2] + b"".join(records), *suffix))
+    if change == "prefix":
+        # Simulate a mismatched cached cut provider; the refined structural
+        # audit already rejects changes to the candidate's energy geometry.
+        pinned = rms._pinned_inputs()
+        phase, wire, source, cut = pinned[0]
+        monkeypatch.setattr(rms, "_pinned_inputs", lambda: (
+            (phase, (pack("<HHH", 0, 0, 1), *wire[1:]), source, cut), *pinned[1:],
+        ))
+    monkeypatch.setattr(rms, "_generated_refined", lambda: (replace(candidate, phases=tuple(phases)), gamma))
+    with pytest.raises(ValueError, match=reason):
+        rms.refined_replay()

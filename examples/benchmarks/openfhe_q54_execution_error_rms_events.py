@@ -6,7 +6,8 @@ The reference sets all gains to one; signed physical scale drift is recorded
 separately for later residual analysis. No finite-error, remainder, plaintext
 encoding, ingress, no-wrap or native qualification follows from this pilot.
 
-The separate generated refined preflight checks only event/state agreement.
+The separate generated refined replay extends those first-order clear
+sensitivities through SSA100, without inheriting the legacy pilot limit.
 """
 
 from dataclasses import dataclass, fields
@@ -26,6 +27,12 @@ from examples.benchmarks import openfhe_six_row_comparison as comparison
 U, require = energy.U, energy.require
 CUT, OUTPUT = 33, 71
 _REFINED_OUTPUT = 100
+# Generated SSA34–100 records, including packed coefficient words and padding.
+_REFINED_SUFFIX_PINS = (
+    "1bb1db46f1bd735fbd8a27d1dbb119b7c1e0aa3edd2a48c4d78e7333dd5bdf74",
+    "6b8a8bd098d297e92ce05ea0681e424faef01fc4ca254d735a86d1e40f078b00",
+    "6b8a8bd098d297e92ce05ea0681e424faef01fc4ca254d735a86d1e40f078b00",
+)
 UNIT = 4_398_000_000_000
 LIMIT = 18.75  # Exact binary64 dyadic; immutable.
 STAGE = "input_norm"
@@ -209,10 +216,14 @@ def _refined_preflight(candidate, gamma):
 
 def refined_preflight():
     """Audit generated refined RMS event geometry only; no sensitivity or error bound."""
+    return _refined_preflight(*_generated_refined())
+
+
+def _generated_refined():
     staged, binding, skip = U._generated_composition_operands()
     candidate = U._candidate(staged, binding, skip, tail_profile=U.TailProfile.CONTINUATION_PRE64,
                              refined=True, refined_rms=True)
-    return _refined_preflight(candidate, staged[1])
+    return candidate, staged[1]
 
 
 @dataclass(frozen=True)
@@ -224,14 +235,18 @@ class Graph:
     fanout: dict
     events: tuple[Drop, ...]
 
+    @property
+    def output(self):
+        return len(self.records) - 1  # The final record is gamma, outside the replay.
 
-def _fanout(records):
-    uses = {ssa: [] for ssa in (6, *range(CUT, OUTPUT + 1))}
-    for ssa in range(CUT + 1, OUTPUT + 1):
+
+def _fanout(records, output):
+    uses = {ssa: [] for ssa in (6, *range(CUT, output + 1))}
+    for ssa in range(CUT + 1, output + 1):
         for edge, source in zip(("left", "right"), energy._dependencies(records[ssa - 1])):
             require(source in uses and source < ssa, "RMS window dependency escaped cut")
             uses[source].append((ssa, edge))
-    require(all(uses[ssa] for ssa in uses if ssa != OUTPUT), "dead branch in RMS window")
+    require(all(uses[ssa] for ssa in uses if ssa != output), "dead branch in RMS window")
     return {ssa: tuple(edges) for ssa, edges in uses.items()}
 
 
@@ -266,17 +281,20 @@ def _cached_inputs():
     return tuple(phases)
 
 
-def _graph(pinned, public):
+def _graph(pinned, public, *, events=None):
     phase, wire, source, cut = pinned
     records = tuple(unpack_from("<HHH", raw) for raw in wire)
+    output = len(records) - 1
     coeffs = {}
-    for ssa, raw in enumerate(wire[CUT:OUTPUT], CUT + 1):
+    for ssa, raw in enumerate(wire[CUT:output], CUT + 1):
         if records[ssa - 1][0] in (2, 3, 6):
             coeff = np.frombuffer(raw, "<f8", offset=6)
             require(coeff.size in (1, U.SLOTS) and np.isfinite(coeff).all(), "wrong RMS constant extent")
             coeffs[ssa] = coeff
     leaves = {6: np.frombuffer(source, "<f8") * 64, CUT: np.frombuffer(cut, "<i8") / 256}
-    return Graph(phase, records, coeffs, leaves, _fanout(records), _event_schedule(phase, records, public))
+    if events is None:
+        events = _event_schedule(phase, records, public)
+    return Graph(phase, records, coeffs, leaves, _fanout(records, output), events)
 
 
 def _graphs():
@@ -284,11 +302,32 @@ def _graphs():
     return tuple(_graph(pinned, public) for pinned in _pinned_inputs())
 
 
+def _refined_graphs(candidate, gamma):
+    phases = _refined_preflight(candidate, gamma)
+    public = energy.parameters.public_profile()
+    graphs = []
+    # The pinned legacy replay supplies only the clear square-sum leaf.
+    # Refined events and coefficients come from the refined wire.
+    for audit, (source, plan, *_), (shape, legacy_wire, legacy_source, cut), pin in zip(
+            phases, candidate.phases, _pinned_inputs(), _REFINED_SUFFIX_PINS, strict=True):
+        wire = tuple(U._audit_packed_wire(plan, "Q54 refined RMS sensitivity"))
+        source_bytes = source.tobytes()
+        require(audit.shape == shape and source_bytes == legacy_source, "refined RMS energy source differs")
+        require(wire[:CUT] == legacy_wire[:CUT], "refined RMS energy prefix differs")
+        digest = sha256(b"".join(wire[CUT:_REFINED_OUTPUT])).hexdigest()
+        require(digest == pin, "refined RMS sensitivity suffix differs")
+        graphs.append(_graph((shape, wire, source_bytes, cut), public, events=audit.events))
+    return tuple(graphs)
+
+
 def _clear(graph):
     values = {ssa: U._point(value) for ssa, value in graph.leaves.items()}
-    for ssa in range(CUT + 1, OUTPUT + 1):
+    for ssa in range(CUT + 1, graph.output + 1):
         op, left, rhs = graph.records[ssa - 1]
         a = values[left]
+        if op == 4:
+            values[ssa] = -a[1], -a[0]
+            continue
         b = values[rhs] if op in (0, 1) else U._point(graph.coefficients[ssa])
         values[ssa] = (U._times if op in (1, 3) else U._plus)(a, b)
     return values
@@ -297,9 +336,9 @@ def _clear(graph):
 def _reverse(graph, values):
     """Signed outward intervals; node adjoints accumulate every fanout edge."""
     one = U._point(np.ones(U.SLOTS))
-    adjoints = {OUTPUT: one}
+    adjoints = {graph.output: one}
     edges = {}
-    for ssa in range(OUTPUT, CUT, -1):
+    for ssa in range(graph.output, CUT, -1):
         op, left, rhs = graph.records[ssa - 1]
         for edge, source in zip(("left", "right"), energy._dependencies(graph.records[ssa - 1])):
             local = one
@@ -307,6 +346,8 @@ def _reverse(graph, values):
                 local = values[rhs if edge == "left" else left]
             elif op == 3:
                 local = U._point(graph.coefficients[ssa])
+            elif op == 4:
+                local = -one[1], -one[0]
             gain = U._times(adjoints[ssa], local)
             edges[ssa, edge] = gain
             adjoints[source] = U._plus(adjoints[source], gain) if source in adjoints else gain
@@ -358,6 +399,21 @@ def replay(phase, *, events=None):
         require(type(events) is tuple and len(events) == len(graph.events)
                 and all(_same_event(event, expected) for event, expected in zip(events, graph.events, strict=True)),
                 "RMS ordered event ledger differs")
+    result = _sensitivities(graph)
+    require(max(result.row_bound[:graph.phase[0]]) <= LIMIT, "RMS active derivative pilot exceeds 18.75")
+    return result
+
+
+def refined_replay():
+    """Return generated refined same-root sensitivities and UNIT-weighted diagnostics.
+
+    No limit is enforced here: the legacy pilot limit is only a comparison
+    reference. These diagnostics exclude physical drift and finite errors.
+    """
+    return tuple(map(_sensitivities, _refined_graphs(*_generated_refined())))
+
+
+def _sensitivities(graph):
     derivatives = _reverse(graph, _clear(graph))
     rows, _ = graph.phase
     sensitivities = []
@@ -374,7 +430,6 @@ def replay(phase, *, events=None):
         return sum(getattr(site, region)[row] * UNIT / site.event.target_scale for site in sensitivities)
 
     bounds = tuple(bound(row, "row_max") for row in range(U.ROWS))
-    require(max(bounds[:rows]) <= LIMIT, "RMS active derivative pilot exceeds 18.75")
     return Phase(graph.phase, tuple(sensitivities), bounds,
                  tuple(bound(row, "active_feature_padding_max") for row in range(rows)))
 
