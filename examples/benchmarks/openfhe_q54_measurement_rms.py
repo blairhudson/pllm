@@ -8,6 +8,7 @@ encoder internals, vector overcapacity, metadata and allocator overhead need
 native coverage before this split can qualify.
 """
 
+from collections import defaultdict
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import zip_longest
@@ -41,10 +42,12 @@ _SOURCE = (
     ("    static std::vector<int32_t> rotations(KeyStage stage)", "    CryptoContext<DCRTPoly> context_;",
      "79bb5921e0b557dff19e51eb14848838e6eb446b53ebaf62864476e3880891ee"),
     ("unsigned physical_rotation_count(", "bool admitted_rotation(",
-     "ec0693ebcd0457ecca63b281d32d9583f5d0181f97180c8ee667e549336fd5cd"),
-    ("        keys.enter(KeyStage::Norm);\n        std::vector",
+     "6b8d1032fcb86baf8739b66dfaea02830f947eb13393cbe0124843a8680256ba"),
+    ("    ModeledAttentionOperands evaluate_modeled_projection(",
      "        for (const auto& tile : qkv) {",
-     "9539cd835c6049504fdf9ef32353e15fd6af2649a0cf706017b4610803a39851"),
+     "fa7769600fd34b0a919b1172d799137807cf776acd2614cb746cd923e23589c8"),
+    ("\nclass Q54ModeledProjection {", "\n};",
+     "92a53f033a1263894f1cd818e6a216370253b74b061a8eefb1f1424db7697859"),
 )
 _KEY_SOURCE = (
     ("std::vector<DCRTPoly> read_polynomials(", "void write_polynomials(",
@@ -274,25 +277,31 @@ def _bridge_events(trace, ssa, raw, bridge):
     if (bridge.gamma_prime, bridge.dense_prime) != (gamma.prime, dense.prime):
         raise ValueError("wrong QKV drop prime")
     trace.site = Site(ssa, "qkv_enter", state=arm.baby_state)
-    fixed = tuple(trace.add(kind, size) for kind, size in measurement.RESERVATIONS.items())
-    # Baby zero aliases caller-owned normalized and drops in place. Count
-    # the backing once, through the caller's reset after the dense return.
-    babies = [raw]
-    for baby in range(1, qkv.BABIES):
-        trace.site = Site(ssa, "qkv_baby_input", baby, arm.baby_state, arm.baby_step)
-        trace.use(babies[-1])
-        output = _stock_switch(trace, arm.baby_state[0], ssa, rotate=True, step=baby,
-                               prefix="qkv_baby_", state=arm.baby_state, rotation=arm.baby_step)
-        # _stock_switch returns body/tail per component; group tails last.
-        ordered = (*output[::2], *output[1::2])
-        trace.site = Site(ssa, "qkv_baby_publish", baby, arm.baby_state)
-        trace.publish(ordered)
-        babies.append(ordered)
-    for baby, owner in enumerate(babies):
+    # The centered check uses the otherwise idle parity arena reservation.
+    fixed = {kind: trace.add(kind, size) for kind, size in measurement.RESERVATIONS.items()}
+
+    def drop(owner, stage, index, state, prime):
+        trace.site = Site(ssa, stage + "_centered_check", index, state, prime=prime)
+        trace.use((fixed["observer"], owner[-1]))
         for component, tail in enumerate(owner[-2:]):
-            trace.site = Site(ssa, "qkv_baby_drop", 2 * baby + component, arm.baby_state, prime=bridge.gamma_prime)
+            trace.site = Site(ssa, stage, 2 * index + component, state, prime=prime)
             trace.retire(trace.add("drop", LIMB), tail)
-        babies[baby] = owner[:-2]
+        return owner[:-2]
+
+    # project() consumes gamma. Only its successor survives raw across a drop.
+    babies = []
+    for baby in range(qkv.BABIES):
+        successor = ()
+        if baby + 1 < qkv.BABIES:
+            trace.site = Site(ssa, "qkv_baby_input", baby + 1, arm.baby_state, arm.baby_step)
+            trace.use(raw)
+            output = _stock_switch(trace, arm.baby_state[0], ssa, rotate=True, step=baby + 1,
+                                   prefix="qkv_baby_", state=arm.baby_state, rotation=arm.baby_step)
+            successor = (*output[::2], *output[1::2])
+            trace.site = Site(ssa, "qkv_baby_publish", baby + 1, arm.baby_state)
+            trace.publish(successor)
+        babies.append(drop(raw, "qkv_baby_drop", baby, arm.baby_state, bridge.gamma_prime))
+        raw = successor
     trace.site = Site(ssa, "qkv_dense_enter", state=(45, 1))
     slots = trace.add("qkv_slots", U.SLOTS * 8)
     q, _ = arm.giant_state
@@ -320,42 +329,32 @@ def _bridge_events(trace, ssa, raw, bridge):
                 trace.use((encoding,))
                 body, tails = _pair(trace, "operation_pair", q, drop=True)
                 term = body + tails
+                trace.retire(encoding)
                 if accum:
                     trace.site = Site(ssa, "qkv_accumulate", tile * qkv.WIDTH + diagonal, arm.giant_state)
                     trace.use(accum + term)
-                    body, tails = _pair(trace, "operation_pair", q, drop=True)
-                    trace.retire(*accum, *term)
-                accum = body + tails
-                trace.publish(accum)
-                trace.retire(encoding)
+                    trace.retire(*term)  # Equal-scale EvalAddInPlace retains sum.
+                else:
+                    accum = term
+                    trace.publish(accum)
         if not accum:
             raise ValueError("missing generated QKV accumulation")
-        for component, tail in enumerate(accum[-2:]):
-            trace.site = Site(ssa, "qkv_tile_drop", 2 * tile + component, arm.giant_state, prime=bridge.dense_prime)
-            trace.retire(trace.add("drop", LIMB), tail)
-        tiles.append(accum[:-2])
+        tiles.append(drop(accum, "qkv_tile_drop", tile, arm.giant_state, bridge.dense_prime))
     trace.site = Site(ssa, "qkv_dense_last_use")
-    for baby in babies[1:]:
+    for baby in babies:
         trace.retire(*baby)
-    trace.retire(slots)
     for tile, old in enumerate(tiles):
         trace.site = Site(ssa, "qkv_bias", tile, (q - 1, 1))
         bias_slots = trace.add("qkv_slots", U.SLOTS * 8)
         encoding = trace.add("encoding", (q - 1) * LIMB)
         trace.retire(bias_slots)
         trace.use(old + (encoding,))
-        body, _ = _pair(trace, "operation_pair", q - 1, drop=False)
-        trace.retire(*old)
-        trace.publish(body)
         trace.retire(encoding)
-        tiles[tile] = body
     trace.site = Site(ssa, "qkv_exit")
-    trace.retire(*fixed)
+    trace.retire(slots, *fixed.values())
     for tile, body in enumerate(tiles):
         trace.site = Site(ssa, "qkv_return", tile, (44, 1))
         trace.use(body)
-    trace.site = Site(ssa, "qkv_caller_reset", state=(45, 1))
-    trace.retire(*babies[0])
 
 
 def _events(records, ledger, ordered_drops, *, bridge=None):
@@ -491,6 +490,7 @@ def _census(events):
     handoff = False
     dense_work = 0
     dense_kinds = {"mod_down", "operation_pair", "pre_drop", "encoding"}
+    returned = defaultdict(list)
     seen = set()
     for event in events:
         _check_event_types(event)
@@ -527,9 +527,12 @@ def _census(events):
         elif event.action == "use":
             kind, _ = live.get(event.backing, ("", 0))
             if not handoff or not (kind == "payload"
+                                   or (kind == "observer" and event.site.stage.endswith("_centered_check"))
                                    or (kind == "encoding" and event.site.stage in {"qkv_term", "qkv_bias"})
                                    or (kind in {"operation_pair", "pre_drop"} and event.site.stage == "qkv_accumulate")):
                 raise ValueError("QKV use lacks an owned operand backing")
+            if event.site.stage == "qkv_return":
+                returned[event.site.step].append(event.backing)
         else:
             if (sequence >= len(transitions) or event.action != transitions[sequence]
                     or any(totals[k] for k in ("hybrid", "key_import", "arithmetic"))):
@@ -551,7 +554,9 @@ def _census(events):
         sites[event.site] = _maxima(sites.get(event.site, Bytes()), usage)
     if mode != "finish" or not live or any(kind != "payload" for kind, _ in live.values()):
         raise ValueError("incomplete RMS scratch replay")
-    if handoff and sorted(size for _, size in live.values()) != [2 * U.QKV_TOWERS * LIMB] * qkv.TILES:
+    if handoff and (set(returned) != set(range(qkv.TILES))
+                    or sorted(i for ids in returned.values() for i in ids) != sorted(live)
+                    or any(sum(live[i][1] for i in ids) != 2 * U.QKV_TOWERS * LIMB for ids in returned.values())):
         raise ValueError("wrong QKV output ownership")
     return peaks, strict, tuple(sites.items())
 
@@ -627,7 +632,7 @@ def main():
         dense = [usage for site, usage in result.site_peaks if site.stage.startswith("qkv_")]
         print(f"{result.phase} raw QKV bridge: strict fit={result.strict_fits}, split fit={result.split_fits}; "
               f"QKV live={max(b.live for b in dense) / MIB:g}, "
-              f"coefficient quote={result.peaks.dense_coefficients / MIB:g}, "
+               f"coefficient peak={result.peaks.dense_coefficients / MIB:g}, "
               f"arithmetic={max(b.arithmetic for b in dense) / MIB:.6f}, "
               f"HYBRID={max(b.hybrid for b in dense) / MIB:g} MiB")
     print("Conditional CPU retained-backing model; native schedule, accounting and fit unverified.")
