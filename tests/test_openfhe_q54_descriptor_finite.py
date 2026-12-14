@@ -106,6 +106,30 @@ def test_bound_k4_exact_routed_sums_and_local_fresh_correlation(descriptor):
             assert np.isclose(correlated[lane], float(exact), rtol=1e-14, atol=0)
 
 
+def test_bound_k4_keeps_smallest_bf16_after_removing_local_term(descriptor):
+    candidate, _ = descriptor
+    _, norm, *_ = candidate.phases[0]
+    records = _records(norm)
+    embeddings = np.full((U.ROWS, U.HIDDEN), -0.0, dtype=np.float32)
+    embeddings[:, 0] = -42.25 / 64
+    embeddings[:, -1] = 2.0**-133
+    source = U.pack_rows(embeddings)
+    terminal = E._bound_points(records, source, U.ROWS)[E.CUT]
+
+    # Rounding the sum to binary64 before removing the local term loses
+    # the entire nonlocal contribution to the fresh-error bound.
+    tiny = F(1, 2**127)
+    square = F(169, 4)**2 + tiny**2
+    assert F(terminal.square_sum[0], terminal.denominator**2) == square
+    low, high = terminal.square_box()
+    assert F(low[0]) < square < F(high[0])
+    assert np.all(terminal.other_abs_upper(source * 64)[:U.ROWS] == float(tiny))
+
+    embeddings[-1, 0] = -42.5 / 64
+    with pytest.raises(ValueError, match="energy outside public domain"):
+        E._bound_points(records, U.pack_rows(embeddings), U.ROWS)
+
+
 @pytest.mark.parametrize(("change", "reason"), [
     ("source", "source or padding"),
     ("extent", "source extent or dtype"),
