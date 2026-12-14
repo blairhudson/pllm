@@ -9,10 +9,10 @@ error, authenticated execution, or protected residual proof is inferred.
 ## Generated qualification command
 
 Run only on the approved Darwin host with a fresh, detached source root at
-commit `70261dc4e9e35361eb2098985282a9a21694120f`, tree
-`1a56777327a8a5c624372e9e00a85b1d5a64e780`. Use its ordinary Git files in place.
+commit `481923e0384330108044d121f5b66724b00f78ca`, tree
+`5b8af6e5d5229406909a2f13a3d576067ad3c35d`. Use its ordinary Git files in place.
 The v2 early-reduction upstream serializer has SHA-256
-`843e97c5ffebbff2b0a6012a00a520ce187432c454a1b20e61615849954a14d4`.
+`c135d13da28fc226a257dd83de52a055162850d50ab6317126e54a6cddec7a63`.
 Its RMS and attention peak live-tower counts are 634 and 402 in each phase.
 The sole extra entry, including ignored entries, must be the
 `python/pllm/_native.abi3.so` symlink to the exact installed extension beneath
@@ -27,7 +27,7 @@ observer pinned above, the generated command (once authorized) is:
 
 ```sh
 PYTHON_BIN=/Users/blairhudson/workspace/pllm/.venv/bin/python
-LAUNCHER_SHA256=4933b14ead658451eb816ff3173cec9f0da87ca48c8ba97afd897055a238d310
+LAUNCHER_SHA256=262a91b838745705c872f2a376752b20ed3c10d463aae0c2db5f09b73ef4de59
 if printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >/dev/null 2>&1; then
   /usr/bin/env -i PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
@@ -161,6 +161,24 @@ four serialized tables exceeded its respective limit. The current native
 Mode 8 profile therefore rejects this input before encrypted evaluation.
 The baseline residual result above still holds; this check measures no
 error from delayed arithmetic.
+
+### Delayed ×4 clear comparison
+
+Append `--delayed-clear` to the generated and trained commands instead of
+`--fourfold-fit`. Use a separate `--binding-only` invocation and this route's
+own generated peak. Seed 643 must return `delayed-clear:rms-output-refusal`
+despite passing the baseline residual check. The generated composition
+must then return `delayed-clear-pass`.
+
+Both replay orders use one bound input. The comparison checks residual
+enclosure parity, the strict `1/1000` radius on all six rows, and the
+delayed RMS and MLP+skip outputs against independent dense references.
+A pass reports row and terminal slot counts (6 and 24,576) and maxima
+for residual L2 upper bounds, RMS row relative L2 (≤ `1e-7`) and MLP
+absolute error across all slots (≤ `5e-5`). A recognized numerical
+refusal releases only its status. A replay mismatch aborts publication.
+This CPU diagnostic can test inputs outside the generated coefficient
+limits. Those limits still apply to native Mode 8.
 
 ## Six-row comparison fixture on main
 

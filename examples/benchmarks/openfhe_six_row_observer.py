@@ -22,8 +22,8 @@ import sys
 import time
 
 
-COMMIT = "70261dc4e9e35361eb2098985282a9a21694120f"
-TREE = "1a56777327a8a5c624372e9e00a85b1d5a64e780"
+COMMIT = "481923e0384330108044d121f5b66724b00f78ca"
+TREE = "5b8af6e5d5229406909a2f13a3d576067ad3c35d"
 PYTHON = "7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d"
 VENV_CFG = "7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545"
 OBSERVER = "3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f"
@@ -34,9 +34,15 @@ MODULES = {
     "examples.benchmarks.openfhe_fixed_tail_source":
         "86d283444a388460af8d2ae821fe7ed15b2c605aafc9ede9ad5f23d8d402b5ee",
     "examples.benchmarks.openfhe_fixed_tail":
-        "8ee00436bbdbadd0299a8b019609cb5f72c1b230c664b5766e4d001765c165e5",
+        "deb40ce38a12237a4776b529b23446d7ec145ed3d59d379bedb65322020d0188",
     "examples.benchmarks.openfhe_fixed_upstream":
-        "843e97c5ffebbff2b0a6012a00a520ce187432c454a1b20e61615849954a14d4",
+        "c135d13da28fc226a257dd83de52a055162850d50ab6317126e54a6cddec7a63",
+    "examples.benchmarks.openfhe_six_row_comparison":
+        "bed35237521317e7b44da5e4d8561ead024124bb6ae96a50b5f9e82bdc2f7aaf",
+    "examples.benchmarks.openfhe_six_row_observer":
+        "4933b14ead658451eb816ff3173cec9f0da87ca48c8ba97afd897055a238d310",
+    "examples.benchmarks.openfhe_post_mlp_gain":
+        "1ea8ae473419df3acba8aafece046ccef4baf0f82502b4351c489ce2d7341c64",
     "examples.benchmarks.openfhe_packed_schedule":
         "fc7109565800be0ebca0646a2b89a79a1456e087e471a9b073881a348c6bb8e6",
     "examples.benchmarks.openfhe_refresh_roles":
@@ -88,6 +94,15 @@ COMPLETE = frozenset(("deterministic-deficit", "deterministic-slack", "deficit-u
 BINDING = "binding-verified"
 FOURFOLD_FIELDS = ("o", "skip", "up", "folded-down")
 FOURFOLD_PASS = "fourfold-coefficients-fit"
+DELAYED_PASS = "delayed-clear-pass"
+DELAYED_REFUSALS = {
+    **{f"Q54 trained clear replay: {status}": f"delayed-clear:{status}"
+       for status in DOMAIN_REFUSALS | (COMPLETE - {"deterministic-slack"})},
+    "Q54 trained clear ideal residual ball outside fixed-tail domain": "delayed-clear:residual-ball-refusal",
+    "fixed-tail ideal gate enclosure exceeds [-3, 3]": "delayed-clear:gate-ball-refusal",
+    "mixed generated RMS exceeds output bounds": "delayed-clear:rms-output-refusal",
+    "mixed generated MLP exceeds output bound": "delayed-clear:mlp-output-refusal",
+}
 FOURFOLD_STATUSES = {FOURFOLD_PASS} | {
     "fourfold-refusal:" + ",".join(fields)
     for count in range(1, len(FOURFOLD_FIELDS) + 1)
@@ -439,12 +454,39 @@ def _fit_report(result):
     return result
 
 
-def _observe(resources, deadline, issue, source, candidate, *, fourfold_fit=False):
+def _delayed_report(result):
+    if result["status"] != DELAYED_PASS:
+        _require(set(result) == {"status"} and result["status"] in DELAYED_REFUSALS.values())
+        return result
+    _require(set(result) == {"status", "checked_residual_rows", "checked_terminal_slots",
+                             "residual_l2_upper_max", "rms_row_relative_l2_max", "mlp_all_slot_abs_error_max"})
+    for name, count in (("checked_residual_rows", 6), ("checked_terminal_slots", 24576)):
+        _require(type(result[name]) is int and result[name] == count)
+    _require(0 <= Fraction(_number(result["residual_l2_upper_max"])) < RADIUS
+             and 0 <= _number(result["rms_row_relative_l2_max"]) <= 1e-7
+             and 0 <= _number(result["mlp_all_slot_abs_error_max"]) <= 5e-5)
+    return result
+
+
+def _observe(resources, deadline, issue, source, candidate, *, fourfold_fit=False, delayed=None):
     resources.observe(launch=True)
     resources.remaining(deadline)
     issued = issue()
     binding = source.FixedTailSource(TOKENS, POSITIONS, PHASES, source.descriptor_operand_digest(issued))
     skip = issued[0][:, :128].copy(order="C")
+    if delayed is not None:
+        # The comparison owns the one bound copy shared by both replay orders.
+        resources.check()
+        try:
+            result = delayed(issued, binding, skip, check_work=resources.check)
+        except ValueError as error:
+            if (type(error) is not ValueError or len(error.args) != 1 or type(error.args[0]) is not str
+                    or error.args[0] not in DELAYED_REFUSALS):
+                raise
+            result = {"status": DELAYED_REFUSALS[error.args[0]]}
+        resources.check()
+        resources.remaining(deadline)
+        return _delayed_report(result)
     staged = (*source._bind(issued, binding), 1e-6, 1e6)
     del issued
     resources.check()
@@ -524,20 +566,23 @@ def _run_worker(args, deadline):
     quote = _quote(continuation, args.generated_peak_bytes or 0)
 
     def measure(resources):
-        if args.fourfold_fit:
+        if args.delayed_clear or args.fourfold_fit:
+            delayed = modules["openfhe_six_row_comparison"].compare_delayed_clear if args.delayed_clear else None
             if checkpoint is None:
                 negative = _observe(resources, deadline, lambda: _generated_operands(candidate, modules["numpy"], 643),
-                                    source, candidate, fourfold_fit=True)
-                _require(negative == {"status": "fourfold-refusal:o"})
+                                    source, candidate, fourfold_fit=args.fourfold_fit, delayed=delayed)
+                _require(negative == {"status": "delayed-clear:rms-output-refusal" if args.delayed_clear
+                                      else "fourfold-refusal:o"})
 
             def issue():
                 if checkpoint is not None:
                     return continuation._trained_weights(checkpoint, resources)
                 return candidate._generated_composition_operands()[0]
 
-            result = _observe(resources, deadline, issue, source, candidate, fourfold_fit=True)
+            result = _observe(resources, deadline, issue, source, candidate,
+                              fourfold_fit=args.fourfold_fit, delayed=delayed)
             if checkpoint is None:
-                _require(result == {"status": FOURFOLD_PASS})
+                _require(result["status"] == (DELAYED_PASS if args.delayed_clear else FOURFOLD_PASS))
             return result
         if checkpoint is not None:
             return _observe(resources, deadline, lambda: continuation._trained_weights(checkpoint, resources),
@@ -553,6 +598,9 @@ def _run_worker(args, deadline):
         return complete
 
     def project(result):
+        if args.delayed_clear:
+            return _delayed_report({key: value for key, value in result.items()
+                                    if key not in ("resource_quote", "resource_policy")})
         if args.fourfold_fit:
             return _fit_report({"status": result["status"]})
         return _project(result)
@@ -732,14 +780,16 @@ def main(*, worker_deadline=None):
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--interpreter", type=Path, required=True)
     parser.add_argument("--generated-peak-bytes", type=int)
-    parser.add_argument("--fourfold-fit", action="store_true")
+    check = parser.add_mutually_exclusive_group()
+    check.add_argument("--fourfold-fit", action="store_true")
+    check.add_argument("--delayed-clear", action="store_true")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--binding-only", action="store_true")
     mode.add_argument("--generated", action="store_true")
     mode.add_argument("--checkpoint", type=Path)
     args = parser.parse_args()
-    if args.binding_only and args.fourfold_fit:
-        parser.error("fourfold fit requires operands")
+    if args.binding_only and (args.fourfold_fit or args.delayed_clear):
+        parser.error("comparison requires operands")
     if args.checkpoint is not None:
         if (not args.checkpoint.is_absolute() or args.generated_peak_bytes is None
                 or not 0 < args.generated_peak_bytes <= 8 * GIB):
@@ -785,10 +835,13 @@ def main(*, worker_deadline=None):
             peak = result["generated_peak_bytes"]
             _validate_generated_peak(peak)
             result = result["report"]
-            _require(result["status"] == (FOURFOLD_PASS if args.fourfold_fit else "deterministic-slack"))
+            expected = FOURFOLD_PASS if args.fourfold_fit else "deterministic-slack"
+            _require(result["status"] == (DELAYED_PASS if args.delayed_clear else expected))
         elif args.binding_only:
             _require(result == {"status": BINDING})
-        if args.fourfold_fit:
+        if args.delayed_clear:
+            _delayed_report(result)
+        elif args.fourfold_fit:
             _fit_report(result)
         elif not args.binding_only:
             _validate_public(result)

@@ -19,6 +19,7 @@ import pytest
 from examples.benchmarks import openfhe_ckks_continuation as continuation
 from examples.benchmarks import openfhe_fixed_tail_source as source
 from examples.benchmarks import openfhe_fixed_upstream as candidate
+from examples.benchmarks import openfhe_six_row_comparison as comparison
 from examples.benchmarks import openfhe_six_row_observer as observer
 from pllm.runtime import host_swap
 from pllm.runtime.benchmark_resources import ExecutionResourceScope
@@ -203,12 +204,13 @@ def test_six_row_cpu_quote_keeps_shared_reserve_cache_and_measured_peak_margin()
 
 def _generated_args():
     return SimpleNamespace(root=None, interpreter=None, checkpoint=None, generated=True, binding_only=False,
-                           generated_peak_bytes=None, fourfold_fit=False)
+                           generated_peak_bytes=None, fourfold_fit=False, delayed_clear=False)
 
 
 def _mock_generated_binding(monkeypatch):
     modules = {"numpy": np, "openfhe_ckks_continuation": continuation,
-               "openfhe_fixed_tail_source": source, "openfhe_fixed_upstream": candidate}
+               "openfhe_fixed_tail_source": source, "openfhe_fixed_upstream": candidate,
+               "openfhe_six_row_comparison": comparison}
     monkeypatch.setattr(observer, "bind", lambda root, interpreter: (modules, lambda: None))
     monkeypatch.setattr(continuation, "_trained_weights", Mock(side_effect=AssertionError("no checkpoint I/O")))
     monkeypatch.setattr(continuation, "run_roles", Mock(side_effect=AssertionError("no native HE")))
@@ -223,6 +225,37 @@ def _generated_reports():
     early = {**_result(), "status": "input-energy-refusal", "positions": list(range(6)),
              "scaled_energy": [(0.3, 0.4)] * 6}
     return early, complete
+
+
+def test_delayed_controls_and_single_checkpoint_issue(monkeypatch):
+    _mock_generated_binding(monkeypatch)
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(3))
+    args = _generated_args()
+    args.delayed_clear = True
+    frame = json.loads(observer._run_worker(args, time.monotonic() + 60))
+    assert frame["generated_peak_bytes"] == 123
+    assert frame["report"]["status"] == "delayed-clear-pass"
+    assert frame["report"]["checked_terminal_slots"] == 24_576
+    assert frame["report"]["checked_residual_rows"] == 6
+    continuation._trained_weights.assert_not_called()
+
+    issue = Mock(return_value=observer._generated_operands(candidate, np, 643))
+    monkeypatch.setattr(continuation, "_trained_weights", issue)
+    args.generated = False
+    args.checkpoint = Path("/private")
+    args.generated_peak_bytes = frame["generated_peak_bytes"]
+    result = json.loads(observer._run_worker(args, time.monotonic() + 60))
+    assert result == {"status": "delayed-clear:rms-output-refusal"}
+    issue.assert_called_once()
+    continuation.run_roles.assert_not_called()
+
+
+def test_delayed_parity_failure_is_not_a_public_numeric_refusal():
+    error = ValueError("Q54 delayed value changed semantic residual boxes")
+    with pytest.raises(ValueError) as caught:
+        observer._observe(Mock(), 30, lambda: candidate._generated_composition_operands()[0],
+                          source, candidate, delayed=Mock(side_effect=error))
+    assert caught.value is error
 
 
 def test_fourfold_fit_controls_and_single_checkpoint_issue(monkeypatch):
@@ -332,16 +365,35 @@ def test_mocked_generated_peak_must_fit_trained_quote(monkeypatch, over_limit):
     continuation.run_roles.assert_not_called()
 
 
-def _invoke_parent(monkeypatch, root, mode):
+def _invoke_parent(monkeypatch, root, *mode):
     monkeypatch.setattr(observer, "_runtime", lambda interpreter: None)
     monkeypatch.setattr(sys, "argv", ["observer", "--root", str(root),
-                                     "--interpreter", sys.executable, mode])
+                                     "--interpreter", sys.executable, *mode])
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         observer.main()
     finally:
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
+
+
+@pytest.mark.parametrize("change", [
+    {"checked_residual_rows": 5}, {"checked_terminal_slots": 24_576.0},
+    {"residual_l2_upper_max": 0.001}, {"rms_row_relative_l2_max": math.nextafter(1e-7, math.inf)},
+    {"mlp_all_slot_abs_error_max": math.nextafter(5e-5, math.inf)}, {"mlp_all_slot_abs_error_max": -1},
+    {"residual_l2_upper_max": False}, {"rms_row_relative_l2_max": math.nan}, {"private": 1},
+    {"status": "fourfold-coefficients-fit"}, {"status": "delayed-clear:rms-output-refusal"},
+])
+def test_parent_rechecks_delayed_coverage_and_bounds(tmp_path, monkeypatch, capsysbinary, change):
+    report = {"status": "delayed-clear-pass", "checked_residual_rows": 6, "checked_terminal_slots": 24_576,
+              "residual_l2_upper_max": math.nextafter(0.001, 0), "rms_row_relative_l2_max": 1e-7,
+              "mlp_all_slot_abs_error_max": 5e-5}
+    observer._delayed_report(report)
+    monkeypatch.setattr(observer, "_collect", lambda *args: {"report": report | change, "generated_peak_bytes": 123})
+    with pytest.raises(SystemExit) as error:
+        _invoke_parent(monkeypatch, tmp_path, "--generated", "--delayed-clear")
+    assert error.value.code == 1
+    assert capsysbinary.readouterr() == (b"", b"six-row observer aborted; no authorized result\n")
 
 
 @pytest.mark.parametrize("peak", [6838393241, 6838393242, 8 * observer.GIB])
