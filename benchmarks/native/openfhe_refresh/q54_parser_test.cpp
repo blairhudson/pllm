@@ -18,6 +18,7 @@
 #include <iterator>
 #endif
 
+#include <cfenv>
 #include <cstdint>
 #include <fcntl.h>
 #include <memory>
@@ -2276,6 +2277,223 @@ void check_q54_odd_root_bound(const CryptoContext<DCRTPoly>& context) {
     check_no_keys(context);
 }
 
+struct Q54RmsAlignment {
+    uint16_t ssa;
+    PackedOp op;
+    uint16_t left, right, source, target;
+    uint64_t prime, root, scalar;
+};
+
+// Delayed RMS schedule, in execution order. The parsed Norm wire pins the
+// operation and operand IDs; its eager tower annotations are not used here.
+constexpr std::array<Q54RmsAlignment, 8> q54_rms_alignments{{
+    {39, PackedOp::Add,      36, 38, 51, 50, 4398053588993, 94922730, 4398054375459},
+    {40, PackedOp::Multiply, 35, 37, 52, 51, 4398065909761,  7096396, 4398060142606},
+    {44, PackedOp::Multiply, 37, 40, 51, 50, 4398053588993, 94922730, 4398054375459},
+    {52, PackedOp::Multiply, 42, 44, 50, 49, 4398058045441, 17174341, 4398055161925},
+    {60, PackedOp::Add,      39, 41, 50, 49, 4398058045441, 17174341, 4398055161925},
+    {62, PackedOp::Add,      61, 45, 49, 48, 4398021869569, 22785833, 4398052278411},
+    {66, PackedOp::Add,      65, 53, 48, 47, 4398086619137, 40936552, 4398082687462},
+    {71, PackedOp::Multiply,  6, 70, 54, 47, 4398086619137, 40936552, 4398112834714},
+}};
+
+void check_q54_rms_alignment_edge(const CryptoContext<DCRTPoly>& context, const Q54RmsAlignment& edge,
+                                  bool poison_trimmed) {
+    namespace bound = pllm::openfhe::odd_root_bound;
+    namespace arithmetic = bound::detail;
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const auto& q = params->GetElementParams()->GetParams();
+    const auto m = edge.target;
+    const auto n = edge.source;
+    const auto d = edge.prime;
+    const auto q0 = q.front()->GetModulus().ConvertToInt();
+    require(q0 == 1152921504606584833ULL && q0 > d && n > m &&
+                q[m]->GetModulus().ConvertToInt() == d &&
+                q[m]->GetRootOfUnity().ConvertToInt() == edge.root &&
+                params->GetModReduceFactor(m) == static_cast<double>(d),
+            "wrong Q54 RMS alignment divisor basis");
+
+    const bool multiply = edge.op == PackedOp::Multiply;
+    const std::string tag(32, 'a');
+    auto left = synthetic_q54_operand(context, tag, n);
+    auto right = synthetic_q54_operand(context, tag, m);
+    const auto source_scale = nominal_scale(context, 54 - n);
+    const auto target_scale = nominal_scale(context, 54 - m);
+    const auto state = [&](const Ciphertext<DCRTPoly>& value, uint16_t towers,
+                           uint16_t components, uint16_t degree, double scale) {
+        require(value->GetCryptoContext() == context && value->GetKeyTag() == tag,
+                "wrong Q54 RMS alignment context or tag");
+        check_q54_drop_state(value, {DelayedAction::Drop, edge.ssa, 0, 0, towers,
+                                    static_cast<uint16_t>(54 - towers), components, degree, scale});
+    };
+    state(left, n, 2, 1, source_scale);
+    state(right, m, 2, 1, target_scale);
+    ConstCiphertext<DCRTPoly> high = left, low = right;
+    const auto operand = params->GetScalingFactorRealBig(53 - m) / source_scale / source_scale;
+    const volatile double product = operand * source_scale;
+    require(product > 0x1p41 && product < 0x1p43 &&
+                static_cast<uint64_t>(product + 0.5) == edge.scalar &&
+                static_cast<uint64_t>(std::fma(operand, source_scale, 0.5)) == edge.scalar,
+            "wrong Q54 RMS alignment scalar lift");
+    const auto factors = LeveledSHECKKSRNS{}.GetElementForEvalMult(high, operand);
+    require(factors.size() == n, "wrong Q54 RMS alignment scalar shape");
+    for (uint16_t tower = 0; tower < n; ++tower) {
+        require(factors[tower].ConvertToInt() == edge.scalar % q[tower]->GetModulus().ConvertToInt(),
+                "wrong Q54 RMS alignment stock factor");
+    }
+
+    // Choose scaled coefficient integers first, so both components hit the
+    // half cells, negative wraps and a retained-prime quotient wrap exactly.
+    const auto boundary = q54_drop_coefficients(d, q0, q[m - 1]->GetModulus().ConvertToInt());
+    constexpr auto spacing = composed_ring / 16;
+    const auto scaled_word = [&](std::size_t component, std::size_t i) -> DropInteger {
+        if ((i + 1) % spacing != 0)
+            return 0;
+        const auto k = (i + 1) / spacing - 1;
+        return component == 0 ? boundary[k] : 2 * DropInteger{d} - boundary[boundary.size() - 1 - k];
+    };
+    const auto poison = [&](std::size_t component, uint16_t tower) {
+        // A nonzero constant at every discarded-above-divisor limb, distinct
+        // by component and tower. Stock must trim these without dividing.
+        return poison_trimmed && tower > m ? uint64_t{1} + tower + 54 * component : uint64_t{0};
+    };
+    const auto sample = [&](std::size_t component, uint16_t tower) {
+        NativePoly limb(q[tower], Format::COEFFICIENT, true);
+        const auto prime = limb.GetModulus().ConvertToInt();
+        const auto inverse = arithmetic::power_mod(edge.scalar % prime, prime - 2, prime);
+        require(arithmetic::mul_mod(edge.scalar % prime, inverse, prime) == 1,
+                "wrong Q54 RMS fixture scalar inverse");
+        for (std::size_t i = spacing - 1; i < composed_ring; i += spacing) {
+            limb[i] = NativeInteger(arithmetic::mul_mod(q54_drop_word(scaled_word(component, i), prime), inverse,
+                                                       prime));
+        }
+        limb.SetFormat(Format::EVALUATION);
+        return limb;
+    };
+    const std::array first{sample(0, 0), sample(1, 0)};
+    const std::array tail{sample(0, m), sample(1, m)};
+    for (std::size_t component = 0; component < 2; ++component) {
+        auto& limbs = left->GetElements()[component].GetAllElements();
+        limbs[0] = first[component];
+        limbs[m] = tail[component];
+        for (uint16_t tower = m + 1; tower < n; ++tower) {
+            for (std::size_t i = 0; i < composed_ring; ++i)
+                limbs[tower][i] = NativeInteger(poison(component, tower));
+        }
+    }
+    if (multiply) {
+        // (1, 0) in the ring, with degree-one Qm metadata. The first two
+        // outputs are exactly the aligned components; the third is zero.
+        for (auto& limb : right->GetElements()[0].GetAllElements()) {
+            for (std::size_t i = 0; i < composed_ring; ++i)
+                limb[i] = NativeInteger(1);
+        }
+    }
+    const auto left_addresses = q54_drop_addresses(left);
+    const auto right_addresses = q54_drop_addresses(right);
+    std::set<std::uintptr_t> backings;
+    for (const auto* addresses : {&left_addresses, &right_addresses}) {
+        for (const auto& component : *addresses) {
+            for (const auto address : component)
+                require(address != 0 && backings.insert(address).second, "aliased Q54 RMS alignment limb");
+        }
+    }
+    // Borrow tower m before the stock call, multiply its evaluation words
+    // and invert with the same primitive used by Arena. This public fixture
+    // retains both resulting coefficient lanes for the independent replay.
+    const bound::Limb layout{composed_ring, d, edge.root, bound::Layout::BitReversedOddEvaluation};
+    std::array<std::vector<int64_t>, 2> borrowed;
+    const auto h = factors[m].ConvertToInt();
+    for (std::size_t component = 0; component < borrowed.size(); ++component) {
+        const auto& raw = high->GetElements()[component].GetElementAtIndex(m);
+        auto& words = borrowed[component];
+        words.resize(composed_ring);
+        for (std::size_t i = 0; i < composed_ring; ++i) {
+            const auto word = raw[i].ConvertToInt();
+            require(word < d, "noncanonical Q54 RMS alignment borrowed word");
+            words[i] = arithmetic::mul_mod(word, h, d);
+        }
+        arithmetic::inverse_odd_ntt(words.data(), layout);
+    }
+    auto result = multiply ? context->EvalMultNoRelin(high, low) : context->EvalAdd(high, low);
+    state(result, m, multiply ? 3 : 2, multiply ? 2 : 1, multiply ? target_scale * target_scale : target_scale);
+    state(left, n, 2, 1, source_scale);
+    state(right, m, 2, 1, target_scale);
+    require(q54_drop_addresses(left) == left_addresses && q54_drop_addresses(right) == right_addresses,
+            "Q54 RMS alignment replaced an input backing");
+
+    // Independently recover the centered predivision tail from
+    // h*X0 - d*Y0 (mod q0), using stock's returned Y0.
+    const auto center = [](uint64_t word, uint64_t prime) -> DropInteger {
+        return word > prime / 2 ? DropInteger{word} - prime : DropInteger{word};
+    };
+    for (std::size_t component = 0; component < 2; ++component) {
+        const auto& source = left->GetElements()[component];
+        const auto& target = right->GetElements()[component];
+        for (uint16_t tower = 0; tower < n; ++tower) {
+            const auto& limb = source.GetElementAtIndex(tower);
+            for (std::size_t i = 0; i < composed_ring; ++i) {
+                const auto expected = tower == 0 ? first[component][i].ConvertToInt()
+                    : tower == m ? tail[component][i].ConvertToInt() : poison(component, tower);
+                require(limb[i].ConvertToInt() == expected, "Q54 RMS alignment changed left coefficients");
+                if (tower < m)
+                    require(target.GetElementAtIndex(tower)[i].ConvertToInt() == (multiply && component == 0),
+                            "Q54 RMS alignment changed right coefficients");
+            }
+        }
+        auto x0 = first[component];
+        auto y0 = result->GetElements()[component].GetElementAtIndex(0);
+        x0.SetFormat(Format::COEFFICIENT);
+        y0.SetFormat(Format::COEFFICIENT);
+        for (std::size_t i = 0; i < composed_ring; ++i) {
+            const auto scaled = scaled_word(component, i);
+            const auto quotient = q54_round_drop(scaled, d);
+            const auto y = y0[i].ConvertToInt();
+            const auto recovered = center(q54_drop_word(DropInteger{edge.scalar} * x0[i].ConvertToInt() -
+                                                        DropInteger{d} * y, q0), q0);
+            require(y == q54_drop_word(quotient, q0) && recovered == scaled - d * quotient &&
+                        recovered == center(borrowed[component][i], d),
+                    "wrong Q54 RMS alignment recovered coefficient");
+        }
+    }
+    if (multiply) {
+        for (const auto& limb : result->GetElements()[2].GetAllElements()) {
+            for (std::size_t i = 0; i < composed_ring; ++i)
+                require(limb[i].ConvertToInt() == 0, "wrong Q54 RMS unkeyed convolution tail");
+        }
+    }
+    check_no_keys(context);
+}
+
+void check_q54_rms_alignment(const char* plan_path, const CryptoContext<DCRTPoly>& context) {
+#if defined(WITH_REDUCED_NOISE)
+    require(false, "the Q54 RMS alignment fixture requires the unreduced-noise build profile");
+#endif
+    static_assert(NATIVEINT == 64 && std::numeric_limits<double>::is_iec559 &&
+                  std::numeric_limits<double>::digits == 53);
+    require(std::fegetround() == FE_TONEAREST && OpenFHEParallelControls.GetNumThreads() == 1,
+            "wrong Q54 RMS alignment floating point or thread profile");
+    auto provider = open_fixture(plan_path);
+    {
+        const auto plan = read_generated_q54_plan(provider, context);
+        require(provider.eof() && !provider.bad(), "Q54 RMS alignment provider did not consume exact EOF");
+        check_q54_bound_parameters(plan, context);
+        require(plan.normalization.size() == 3, "wrong Q54 RMS alignment phase count");
+        for (const auto& norm : plan.normalization) {
+            require(norm.steps.size() == 72, "wrong Q54 RMS alignment Norm wire length");
+            for (const auto& edge : q54_rms_alignments) {
+                const auto& step = norm.steps.at(edge.ssa - 1);
+                require(step.op == edge.op && step.left == edge.left && step.rhs == edge.right,
+                        "wrong Q54 RMS alignment Norm wire edge");
+            }
+        }
+    }
+    for (const auto& edge : q54_rms_alignments)
+        check_q54_rms_alignment_edge(context, edge, true);
+    // Same exact full coefficient oracle with and without six poisoned limbs.
+    check_q54_rms_alignment_edge(context, q54_rms_alignments.back(), false);
+}
+
 std::string q54_delayed_admission(const PackedPlan& attention, const CryptoContext<DCRTPoly>& context,
                                   uint16_t phase, const pllm::openfhe::RecordDigest& inputs) {
     require(phase < two_decode_phases, "wrong Q54 delayed value phase");
@@ -2646,11 +2864,12 @@ int main(int argc, char** argv) {
     constexpr bool ssa15_allocations = false;
 #endif
     const bool odd_root = argc == 2 && selector == "check_generated_q54_odd_root_bound";
+    const bool rms_alignment = argc == 3 && selector == "check_generated_q54_rms_alignment";
     const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
     const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
     const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
     if (!parser && !delayed && !reordered && !drop && !ssa3_drop && !ssa15_rotation && !ssa15_allocations &&
-            !odd_root && !prefix && !tail && !reply) {
+            !odd_root && !rms_alignment && !prefix && !tail && !reply) {
         std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_delayed_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_reordered_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
@@ -2658,6 +2877,7 @@ int main(int argc, char** argv) {
                      "       q54-parser check_generated_q54_ssa3_public_drop PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_ssa15_rotation PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_odd_root_bound\n"
+                     "       q54-parser check_generated_q54_rms_alignment PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_prefix_boundaries\n"
                      "       q54-parser check_generated_q54_tail_boundaries\n"
                      "       q54-parser check_generated_q54_reply_retirement\n";
@@ -2703,6 +2923,8 @@ int main(int argc, char** argv) {
                 check_q54_ssa15_rotation(argv[2], context);
             } else if (odd_root) {
                 check_q54_odd_root_bound(context);
+            } else if (rms_alignment) {
+                check_q54_rms_alignment(argv[2], context);
             } else if (prefix) {
                 check_generated_q54_prefix_boundaries(context);
             } else if (tail) {
