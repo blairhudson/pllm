@@ -1,5 +1,6 @@
 """The measured audit detects exact-state differences and retires instrumentation."""
 import asyncio
+from dataclasses import replace
 import gc
 import hashlib
 import hmac
@@ -10,11 +11,15 @@ import numpy as np
 import pytest
 
 from pllm import Deployment, ExecutionBudget, Experiment, Model, lower_model
-from pllm.metrics import BenchmarkTarget, Scenario
+from pllm._benchmark_contract import TargetUnavailable
+from pllm._benchmark_worker import Measurement
+from pllm.metrics import BenchmarkTarget, Sampling, Scenario
 from pllm.profiles import ClientOnlyCpu
 from pllm.quantization import SymmetricPerRow
-from pllm.runtime.benchmark_cli import LoopbackBenchmarkError, run_loopback_benchmark
+from pllm.runtime import benchmark_cli, benchmark_memory
+from pllm.runtime.benchmark_cli import LoopbackBenchmarkError
 from pllm.runtime.benchmark_response_audit import _array, _commit, response_state_audit
+from pllm.runtime.benchmark_response_target import execute_response
 from pllm.runtime.client import RuntimeClient
 from pllm.runtime.dashboard import OTelStore
 from pllm.runtime.loaders import load_hf_directory
@@ -148,17 +153,29 @@ def _cold_greedy_oracle(compiled, remote, prompt, salt):
     ("family", "fault"),
     [("qwen2", None), ("qwen3", None),
      ("qwen2", "choice"), ("qwen2", "missing_feedback"), ("qwen2", "wrong_feedback"),
-     ("qwen2", "stale_kv"), ("qwen2", "retirement")],
+     ("qwen2", "extra_feedback"), ("qwen2", "position"), ("qwen2", "cache_length"),
+     ("qwen2", "final_replay"), ("qwen2", "wrong_pending"), ("qwen2", "retirement"),
+     ("qwen2", "missing_eviction"), ("qwen2", "report_status"),
+     ("qwen2", "stale_logits"), ("qwen2", "saved_logits"), ("qwen2", "saved_kv"),
+     ("qwen2", "saved_prior_id"), ("qwen2", "saved_final_id"),
+     ("qwen2", "stale_kv"), ("qwen2", "eos_bos_tie")],
 )
 def test_cold_response_greedy_trajectory(tmp_path, monkeypatch, family, fault):
+    # Generated kilobyte-scale weights: keep the live byte budgets, but make
+    # the host pressure label deterministic for this trajectory regression.
+    host_memory = benchmark_memory.host_memory
+
+    def test_host_memory():
+        host = host_memory()
+        return replace(host, pressure="normal") if host.pressure == "warning" else host
+
+    monkeypatch.setattr(benchmark_memory, "host_memory", test_host_memory)
     salt = b"trajectory fixture audit salt!!!"
     prompt = [20, 21, 22, 23]
     compiled, remote = compiled_fixture(tmp_path, family, tie_word_embeddings=False)
     selected, expected_state = _cold_greedy_oracle(compiled, remote, prompt, salt)
-    prefill = (0, tuple(_commit(salt, token) for token in prompt))
     first_selected, second_selected = (_commit(salt, token) for token in selected)
     wrong_token = next(token for token in (2, 3, 4) if token not in selected)
-    wrong_selected = _commit(salt, wrong_token)
     assert selected[0] != selected[1], "fixture must distinguish feedback from pending output"
     path = tmp_path / "model"
     experiment = Experiment(
@@ -179,14 +196,31 @@ def test_cold_response_greedy_trajectory(tmp_path, monkeypatch, family, fault):
         position = runtime.position
         logits = forward(runtime, ids, **kwargs)
         executions.append((position, tuple(_commit(salt, int(token)) for token in ids)))
-        if fault == "missing_feedback" and position == 0:
+        if fault in {"missing_feedback", "stale_logits"} and position == 0:
             prefill_logits = logits[-1]
+        if fault == "eos_bos_tie":
+            logits[-1].fill(-1)
+            eos = int(runtime.cfg["eos_token_id"])
+            bos = int(runtime.cfg["bos_token_id"])
+            logits[-1, eos] = 1
+            if runtime.position == len(prompt):
+                assert bos < eos
+                logits[-1, bos] = 1
         return logits
 
     def observe_eviction(client, response_id):
         state = client._transformer_conversations.get(response_id)
         if state is not None:
+            if fault == "wrong_pending":
+                state.pending_token_ids[:] = [wrong_token]
+            if fault == "saved_logits":
+                state.next_logits.view(np.uint32).flat[0] ^= 1
+            if fault == "saved_kv":
+                state.snapshot.caches[0].value.view(np.uint32).flat[0] ^= 1
+            if fault in {"saved_prior_id", "saved_final_id"}:
+                state.token_ids[-2 if fault == "saved_prior_id" else -1] = wrong_token
             saved.append((
+                tuple(_commit(salt, token) for token in state.token_ids[len(prompt):]),
                 tuple(_commit(salt, token) for token in state.pending_token_ids),
                 {"position": state.snapshot.position,
                  **_state_commitment(salt, state.next_logits, state.snapshot.caches)},
@@ -213,7 +247,8 @@ def test_cold_response_greedy_trajectory(tmp_path, monkeypatch, family, fault):
             return wrong_token if runtime.position == 5 else token
 
         monkeypatch.setattr(MaskedTransformerClientRuntime, "sample", wrong_choice)
-    elif fault in {"missing_feedback", "wrong_feedback", "stale_kv"}:
+    elif fault in {"missing_feedback", "stale_logits", "wrong_feedback", "extra_feedback",
+                   "position", "cache_length", "stale_kv"}:
         decode_step = SemanticDecoderRuntime.decode_step
 
         def faulty_step(runtime, token, caches, position):
@@ -222,38 +257,78 @@ def test_cold_response_greedy_trajectory(tmp_path, monkeypatch, family, fault):
             if fault == "wrong_feedback":
                 token = wrong_token
             logits, caches = decode_step(runtime, token, caches, position)
+            if fault == "stale_logits":
+                assert runtime.position == len(prompt) + 1
+                assert not np.array_equal(logits, prefill_logits)
+                return prefill_logits, caches
+            if fault == "extra_feedback":
+                return decode_step(runtime, token, caches, position + 1)
+            if fault == "position":
+                runtime.position += 1
+            if fault == "cache_length":
+                caches[0].length -= 1
             if fault == "stale_kv":
                 caches[0].key[4] = caches[0].key[3]
             return logits, caches
 
         monkeypatch.setattr(SemanticDecoderRuntime, "decode_step", faulty_step)
+    elif fault == "final_replay":
+        snapshot = SemanticDecoderRuntime.snapshot_for_response
 
-    def run():
-        return run_loopback_benchmark(
-            model=str(path), model_id="audit", tiny=False, experiment=experiment,
-            prompt={"kind": "token_ids", "ids": prompt}, max_output_tokens=2,
-            warmups=0, repetitions=1, timeout_seconds=30, backend="native",
-            local_dispatch=True, temperature=0, capture_output_digest=True, _cohort_salt=salt,
-        )
+        def replay_pending(runtime, response_id):
+            runtime.decode_step(selected[1], runtime.caches, runtime.position)
+            return snapshot(runtime, response_id)
 
-    with response_state_audit(salt) as records:
-        if fault in {"missing_feedback", "retirement"}:
-            with pytest.raises(LoopbackBenchmarkError, match="owned dashboard operation failed"):
-                run()
-        else:
-            report = run()
-            assert report["checks"]["passed"]
+        monkeypatch.setattr(SemanticDecoderRuntime, "snapshot_for_response", replay_pending)
+    elif fault == "missing_eviction":
+        monkeypatch.setattr(RuntimeClient, "evict_response", lambda *_: None)
+    elif fault == "report_status":
+        loopback = benchmark_cli.run_loopback_benchmark
+
+        def wrong_status(**kwargs):
+            report = loopback(**kwargs)
             row, = report["runs"]
-            assert row["status"] == "completed"
-            assert row["tokens"]["authoritative"]
-            assert (row["tokens"]["input_tokens"], row["tokens"]["output_tokens"]) == (4, 2)
-            generation = row["generation"]
-            assert set(generation) == {"response_status", "incomplete_details", "output_text_digest"}
-            assert generation["response_status"] == "incomplete"
-            assert generation["incomplete_details"] == {"reason": "max_output_tokens"}
+            row["tokens"]["output_tokens"] -= 1
+            row["generation"]["response_status"] = "completed"
+            return report
+
+        monkeypatch.setattr(benchmark_cli, "run_loopback_benchmark", wrong_status)
+
+    target = BenchmarkTarget.response(experiment, scenario=Scenario.cold(max_output_tokens=2),
+                                      state_audit=True, local_dispatch=True)
+    measured = Measurement(dict(sampling=Sampling(processes=1, timeout_seconds=60, memory_bytes=2 << 30).to_spec(),
+                                salt=salt.hex(), directory=str(tmp_path),
+                                inputs={"prompt": {"kind": "token_ids", "ids": prompt}}))
+    prefill = (0, tuple(_commit(salt, token) for token in prompt))
+    decoded = (len(prompt), (first_selected,))
+    if fault not in {None, "stale_kv", "eos_bos_tie"}:
+        with pytest.raises((LoopbackBenchmarkError, TargetUnavailable),
+                           match="owned dashboard operation failed|response_state_audit_incomplete"):
+            execute_response(target.to_spec()["parameters"], measured)
+        assert measured.oracle["outcome"] == "not_run"
+        assert measured.comparison["output_digest"] is None
+        assert "response_state_audit" not in measured.details and "report" not in measured.details
+        assert measured.samples == []
+        assert len(retirements) == 1
+        if fault == "stale_logits":
+            assert executions == [prefill, decoded]
+            assert saved == []
+        if fault in {"saved_logits", "saved_kv", "saved_prior_id", "saved_final_id", "wrong_pending"}:
+            assert executions == [prefill, decoded]
+            assert len(saved) == 1
+        return
+
+    execute_response(target.to_spec()["parameters"], measured)
+    assert measured.oracle["outcome"] == "passed"
+    report = measured.details["report"]
+    assert report["checks"]["passed"]
+    row, = report["runs"]
+    assert row["status"] == "completed" and row["tokens"]["authoritative"]
+    assert row["tokens"]["input_tokens"] == len(prompt)
+    generation = row["generation"]
 
     assert retirements == [True]
-    record, = records
+    record, = measured.details["response_state_audit"]["bindings"]
     first, second = record["selections"]
     assert not record["failed"]
     assert expected_state[0]["position"] == 4
@@ -263,24 +338,31 @@ def test_cold_response_greedy_trajectory(tmp_path, monkeypatch, family, fault):
     for row in (first, second):
         assert set(row) == expected_state[0].keys() | {"selected_token", "rng_before", "rng_after"}
         assert row["rng_before"] == row["rng_after"]
+    if fault == "eos_bos_tie":
+        assert set(generation) == {"response_status", "output_text_digest"}
+        assert generation["response_status"] == "completed"
+        assert report["runs"][0]["tokens"]["output_tokens"] == 1
+        cfg = compiled._bundle.cfg
+        assert first["selected_token"] == _commit(salt, int(cfg["bos_token_id"]))
+        assert second["selected_token"] == _commit(salt, int(cfg["eos_token_id"]))
+        assert executions == [prefill, (len(prompt), (first["selected_token"],))]
+        assert saved == [
+            ((first["selected_token"],), (), {key: second[key] for key in expected_state[1]}),
+        ]
+        return
+    assert set(generation) == {"response_status", "incomplete_details", "output_text_digest"}
+    assert generation["response_status"] == "incomplete"
+    assert generation["incomplete_details"] == {"reason": "max_output_tokens"}
+    assert report["runs"][0]["tokens"]["output_tokens"] == 2
     assert first["selected_token"] == first_selected
     assert {key: first[key] for key in expected_state[0]} == expected_state[0]
-
-    if fault == "missing_feedback":
-        assert executions == [prefill]
-        assert second == first
-        assert saved == []
-        return
-    consumed = wrong_selected if fault == "wrong_feedback" else first_selected
-    assert executions == [prefill, (4, (consumed,))]
+    assert second["selected_token"] == second_selected
     assert second["position"] == 5 and second["cache_lengths"] == [5, 5]
     assert second["checked_values"] == expected_state[1]["checked_values"]
-    assert (second["logits_and_active_kv"] == expected_state[1]["logits_and_active_kv"]) is (
-        fault not in {"wrong_feedback", "stale_kv"}
-    )
-    if fault != "wrong_feedback":
-        expected_second = wrong_selected if fault == "choice" else second_selected
-        assert second["selected_token"] == expected_second
+    assert executions == [prefill, decoded]
     assert saved == [
-        ((second["selected_token"],), {key: second[key] for key in expected_state[1]}),
+        ((first_selected, second_selected), (second_selected,),
+         {key: second[key] for key in expected_state[1]}),
     ]
+    # Only the independent full-prefix replay catches this same-length value fault.
+    assert (second["logits_and_active_kv"] == expected_state[1]["logits_and_active_kv"]) is (fault != "stale_kv")

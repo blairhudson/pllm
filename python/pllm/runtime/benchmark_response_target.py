@@ -405,7 +405,7 @@ def execute_response(p, m):
     m.admit(128 << 20)
     refusal = None
 
-    def execute(_):
+    def run_response():
         nonlocal refusal
         refusal = None  # No authority survives into a later sample attempt.
         if source_input is not None:
@@ -453,7 +453,15 @@ def execute_response(p, m):
         stage_scope = client_attention_execution(attention, m.salt)
     if p.get("state_audit"):
         from .benchmark_response_audit import response_state_audit
-        stage_scope = response_state_audit(m.salt, runtime_kind="gkm" if delegated else None)
+        stage_scope = (response_state_audit(m.salt, runtime_kind="gkm")
+                       if delegated else response_state_audit(m.salt))
+
+    def execute(_):
+        cold_audit = getattr(stage_records, "_run_cold_response", None)
+        if cold_audit is not None:
+            return cold_audit(m.salt, scenario.max_output_tokens, run_response)
+        return run_response()
+
     numeric_refusal = False
     with stage_scope as stage_records:
         try:
@@ -564,6 +572,7 @@ def execute_response(p, m):
         m.comparison["measurement_digest"] = digest({
             "response": m.comparison["measurement_digest"], "audit": m.oracle["kind"]})
     if p.get("state_audit"):
+        stage_records = list(stage_records)
         if (len(stage_records) != 1 or stage_records[0]["failed"]
                 or len(stage_records[0]["selections"]) not in {
                     runs[0]["tokens"]["output_tokens"], runs[0]["tokens"]["output_tokens"] + 1}
@@ -595,8 +604,10 @@ def execute_response(p, m):
                 publication="commitments_only_after_verified_request_and_successful_benchmark",
             )
         m.limitations += ["Every arm pays full-state hashing; exact equality requires matched cohort commitments.",
-            ("Fixed-count greedy argmax has no sampler RNG; cryptographic random sources remain fresh."
-             if gkm_audit else "Public greedy sampler seed is a benchmark fixture; cryptographic random sources remain fresh.")]
+             ("Fixed-count greedy argmax has no sampler RNG; cryptographic random sources remain fresh."
+              if gkm_audit else "Public greedy sampler seed is a benchmark fixture; cryptographic random sources remain fresh.")]
+        if not gkm_audit:
+            m.limitations.append("Semantic audit validates greedy selection, feedback and pending state; it does not recompute full prefixes.")
     if attention is not None:
         phases = [row["phases"] for row in stage_records]
         m.comparison["measurement_digest"] = digest({"response": m.comparison["measurement_digest"],

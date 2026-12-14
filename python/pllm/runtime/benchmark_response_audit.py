@@ -47,6 +47,23 @@ def _array(digest, array):
         digest.update(chunk.tobytes())
 
 
+def _logits_commitment(salt, logits):
+    digest = hmac.new(salt, b"pllm.response-forward-logits.v1\0", hashlib.sha256)
+    _array(digest, logits)
+    return digest.hexdigest()
+
+
+def _full_state_commitment(salt, logits, caches):
+    digest = hmac.new(salt, b"pllm.response-full-state.v1\0", hashlib.sha256)
+    _array(digest, logits)
+    checked = logits.size
+    for cache in caches:
+        for array in (cache.key[:cache.length], cache.value[:cache.length]):
+            _array(digest, array)
+            checked += array.size
+    return digest.hexdigest(), checked
+
+
 class _GkmRequestAudit:
     """Trusted, consuming request instrumentation; retains commitments only."""
 
@@ -181,6 +198,7 @@ def response_state_audit(salt, *, runtime_kind=None):
         with _gkm_response_state_audit(salt) as records:
             yield records
         return
+    from .client import RuntimeClient
     from .semantic_executor import SemanticDecoderRuntime
     from .transformer_client import LayerCache, MaskedTransformerClientRuntime
 
@@ -189,15 +207,39 @@ def response_state_audit(salt, *, runtime_kind=None):
     if not _LOCK.acquire(blocking=False):
         raise TargetUnavailable("concurrent_response_state_audit")
     original = MaskedTransformerClientRuntime.sample
+    original_forward = SemanticDecoderRuntime._forward
+    original_evict = RuntimeClient.evict_response
     owners = weakref.WeakKeyDictionary()
-    records = []
-    selections = 0
+    records = _SemanticAuditRecords()
+
+    def forward(runtime, ids, **kwargs):
+        trajectory = records.trajectory
+        if trajectory is None:
+            return original_forward(runtime, ids, **kwargs)
+        trajectory.before_forward(runtime, ids, **kwargs)
+        try:
+            result = original_forward(runtime, ids, **kwargs)
+        except BaseException:
+            trajectory.failed = True
+            raise
+        trajectory.after_forward(runtime, int(ids.size), result,
+                                 final_logits_only=kwargs.get("final_logits_only", False))
+        return result
+
+    def evict(client, response_id):
+        trajectory = records.trajectory
+        if trajectory is None:
+            return original_evict(client, response_id)
+        state = client._transformer_conversations.get(response_id)
+        original_evict(client, response_id)
+        if state is not None:
+            trajectory.retire(state, records, evicted=response_id not in client._transformer_conversations)
 
     def sample(runtime, logits, **kwargs):
-        nonlocal selections
         if (not isinstance(runtime, SemanticDecoderRuntime)
-                or not runtime.caches or any(type(cache) is not LayerCache for cache in runtime.caches)
-                or kwargs.get("temperature", 0) != 0 or selections >= MAX_SELECTIONS):
+                or not runtime.caches or len(runtime.caches) != runtime.layers
+                or any(type(cache) is not LayerCache for cache in runtime.caches)
+                or kwargs.get("temperature", 0) != 0):
             raise TargetUnavailable("state_audit_requires_bounded_greedy_full_kv")
         if runtime not in owners:
             if records:
@@ -210,26 +252,33 @@ def response_state_audit(salt, *, runtime_kind=None):
             runtime.rng = np.random.default_rng(SAMPLER_SEED)
         _, record = owners[runtime]
         try:
-            digest = hmac.new(salt, b"pllm.response-full-state.v1\0", hashlib.sha256)
-            _array(digest, np.asarray(logits))
-            checked = logits.size
-            lengths = []
-            for cache in runtime.caches:
-                lengths.append(cache.length)
-                for array in (cache.key[:cache.length], cache.value[:cache.length]):
-                    _array(digest, array)
-                    checked += array.size
+            trajectory = records.trajectory
+            rows = record["selections"]
+            if len(rows) >= MAX_SELECTIONS:
+                raise TargetUnavailable("state_audit_requires_bounded_greedy_full_kv")
+            # The inherited semantic sampler uses first-index argmax over all
+            # logits. BOS is eligible; EOS is eligible but ends SDK emission.
+            if logits.shape != (int(runtime.cfg["vocab_size"]),) or not np.isfinite(logits).all():
+                raise TargetUnavailable("state_audit_requires_bounded_greedy_full_kv")
+            if trajectory is not None:
+                trajectory.before_sample(runtime, logits)
+            expected = int(np.argmax(logits))
+            digest, checked = _full_state_commitment(salt, logits, runtime.caches)
+            lengths = [cache.length for cache in runtime.caches]
             before = _commit(salt, runtime.rng.bit_generator.state)
             token = original(runtime, logits, **kwargs)
-            record["selections"].append({"position": runtime.position, "cache_lengths": lengths,
-                "checked_values": checked, "logits_and_active_kv": digest.hexdigest(),
-                "selected_token": _commit(salt, int(token)), "rng_before": before,
-                "rng_after": _commit(salt, runtime.rng.bit_generator.state)})
+            after = _commit(salt, runtime.rng.bit_generator.state)
+            if type(token) is not int or token != expected or before != after:
+                _semantic_audit_failed()
+            rows.append({"position": runtime.position, "cache_lengths": lengths,
+                 "checked_values": checked, "logits_and_active_kv": digest,
+                "selected_token": _commit(salt, token), "rng_before": before, "rng_after": after})
+            if trajectory is not None:
+                trajectory.after_sample(rows, token == int(runtime.cfg["eos_token_id"]))
             if runtime._boundary is not None:
                 # One bounded latest public snapshot, not per-token payloads or
                 # an unbounded trace. Existing audit scratch prices this owner.
                 record["private_boundary_head"] = runtime._boundary.head_output_accounting
-            selections += 1
             return token
         except BaseException:
             record["failed"] = True
@@ -237,10 +286,139 @@ def response_state_audit(salt, *, runtime_kind=None):
 
     try:
         MaskedTransformerClientRuntime.sample = sample
+        SemanticDecoderRuntime._forward = forward
+        RuntimeClient.evict_response = evict
         yield records
+    except BaseException:
+        for record in records:
+            record["failed"] = True
+        raise
     finally:
         MaskedTransformerClientRuntime.sample = original
+        SemanticDecoderRuntime._forward = original_forward
+        RuntimeClient.evict_response = original_evict
+        records.trajectory = None
         for runtime, (rng, _) in tuple(owners.items()):
             runtime.rng = rng
         owners.clear()
         _LOCK.release()
+
+
+def _semantic_audit_failed():
+    raise TargetUnavailable("response_state_audit_incomplete", status="failed")
+
+
+class _SemanticAuditRecords(list):
+    """Live witness within the existing audit scope; only its rows are published."""
+    trajectory = None
+
+    def _run_cold_response(self, salt, limit, run):
+        self.trajectory = _ColdSemanticTrajectory(salt, limit)
+        try:
+            report = run()
+            self.trajectory.require_report(self, report)
+            return report
+        finally:
+            self.trajectory = None
+
+
+class _ColdSemanticTrajectory:
+    """Check phase transitions with scalar geometry and salted token commitments."""
+
+    def __init__(self, salt, limit):
+        if type(limit) is not int or not 1 <= limit <= MAX_SELECTIONS:
+            _semantic_audit_failed()
+        self.salt = salt
+        self.limit = limit
+        self.runtime = None
+        self.position = 0
+        self.forward_logits = None
+        self.prompt_count = 0
+        self.feedback = None
+        self.pending = ()
+        self.terminal = False
+        self.eos = False
+        self.retired = False
+        self.failed = False
+
+    def reject(self):
+        self.failed = True
+        _semantic_audit_failed()
+
+    def before_forward(self, runtime, ids, *, continuation=False, **_):
+        if (self.failed or self.terminal or self.forward_logits is not None
+                or continuation or runtime.position != self.position):
+            self.reject()
+        if self.runtime is None:
+            self.runtime = weakref.ref(runtime)
+            if ids.size < 1:
+                self.reject()
+            self.prompt_count = int(ids.size)
+        elif (self.runtime() is not runtime or ids.shape != (1,)
+                or _commit(self.salt, int(ids[0])) != self.feedback):
+            self.reject()
+        self.feedback = None
+
+    def after_forward(self, runtime, count, logits, *, final_logits_only):
+        self.position += count
+        rows = 1 if final_logits_only else count
+        if runtime.position != self.position or logits.shape != (rows, int(runtime.cfg["vocab_size"])):
+            self.reject()
+        self.forward_logits = _logits_commitment(self.salt, logits[-1])
+
+    def before_sample(self, runtime, logits):
+        if (self.failed or self.forward_logits is None or self.runtime() is not runtime
+                or runtime.position != self.position or runtime.shared_kv
+                or any(cache.length != self.position or cache.key is None or cache.value is None
+                        or cache.key.shape[0] < self.position or cache.value.shape[0] < self.position
+                        for cache in runtime.caches)
+                or _logits_commitment(self.salt, logits) != self.forward_logits):
+            self.reject()
+        self.forward_logits = None
+
+    def after_sample(self, rows, eos):
+        self.eos = eos
+        self.terminal = eos or len(rows) == self.limit
+        self.feedback = None if self.terminal else rows[-1]["selected_token"]
+        self.pending = () if eos else (rows[-1]["selected_token"],)
+
+    def retire(self, state, records, *, evicted):
+        if self.failed or not self.terminal or self.retired or not evicted or len(records) != 1:
+            self.reject()
+        rows = records[0]["selections"]
+        last = rows[-1]
+        emitted = rows[:-1] if self.eos else rows
+        snapshot = state.snapshot
+        if (snapshot.position != self.position or snapshot.shared_kv
+                or [cache.length for cache in snapshot.caches] != last["cache_lengths"]
+                or any(cache.key is None or cache.value is None for cache in snapshot.caches)
+                or len(state.token_ids) != self.prompt_count + len(emitted)
+                or any(_commit(self.salt, state.token_ids[self.prompt_count + offset]) != row["selected_token"]
+                       for offset, row in enumerate(emitted))
+                or len(state.pending_token_ids) != len(self.pending)
+                or any(_commit(self.salt, token) != expected
+                       for token, expected in zip(state.pending_token_ids, self.pending))):
+            self.reject()
+        digest, checked = _full_state_commitment(self.salt, state.next_logits, snapshot.caches)
+        if digest != last["logits_and_active_kv"] or checked != last["checked_values"]:
+            self.reject()
+        self.retired = True
+
+    def require_report(self, records, report):
+        runs = report.get("runs", ())
+        if (report.get("checks", {}).get("passed") is not True or len(runs) != 1
+                or runs[0]["status"] != "completed" or runs[0]["tokens"].get("authoritative") is not True):
+            raise TargetUnavailable("response_checks_failed", status="failed")
+        if self.failed or not self.retired or len(records) != 1 or records[0]["failed"]:
+            self.reject()
+        run = runs[0]
+        rows = records[0]["selections"]
+        generation = run["generation"]
+        output = run["tokens"]["output_tokens"]
+        if self.eos:
+            terminal_ok = generation["response_status"] == "completed" and len(rows) == output + 1
+        else:
+            terminal_ok = (generation["response_status"] == "incomplete" and output == self.limit == len(rows)
+                           and generation["incomplete_details"] == {"reason": "max_output_tokens"})
+        if not terminal_ok or run["tokens"]["input_tokens"] != rows[0]["position"]:
+            self.reject()
