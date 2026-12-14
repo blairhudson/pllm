@@ -9,8 +9,8 @@ error, authenticated execution, or protected residual proof is inferred.
 ## Generated qualification command
 
 Run only on the approved Darwin host with a fresh, detached source root at
-commit `86377032941dd73221f74dd2037b392a2adf50d2`, tree
-`ad4ca2a800a3116de98167dc5e4dffb5d5dd9b1c`. Use its ordinary Git files in place.
+commit `f75c4b81eff87ad602e43206d75f448bda1e9c97`, tree
+`bc7467502f0eea3db1076b7789b6f31593cb272e`. Use its ordinary Git files in place.
 The v2 early-reduction upstream serializer has SHA-256
 `8403be3c7bc345d7837920765c0fd61a94a5874c16ab3a4db18590117a5201fd`.
 Baseline RMS and attention peak live-tower counts are 634 and 402 in each phase.
@@ -27,7 +27,7 @@ launcher pinned below, the generated command (once authorized) is:
 
 ```sh
 PYTHON_BIN=/Users/blairhudson/workspace/pllm/.venv/bin/python
-LAUNCHER_SHA256=50aa949ecee3f72f018aebefaa582ebb56b6cbbdfd5eb506e135982295320a22
+LAUNCHER_SHA256=8cfb644c632d3a2cd9b40f5667dbb6aba724003ff82029dbb9dd5fd54414a59e
 if printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >/dev/null 2>&1; then
   /usr/bin/env -i PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
@@ -322,6 +322,35 @@ at the same slot. The generated repack calculation assumes a clear KV
 extent of at most `2.1`; the trained upper bound is `130.394` rounded up.
 Mask errors can leak K into V even at nominally zero mask entries, so
 the trained repack calculation needs the full KV extent.
+
+### Conditional V cache replay
+
+Replay the trained maxima above without reopening the checkpoint. For the
+zero-incoming-error comparison, replace `9.194944652e-6` with `5.094942237e-6`,
+retaining the same conservative global KV error.
+
+```sh
+PYTHONPATH=python OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
+  .venv/bin/python -B -m examples.benchmarks.openfhe_q54_execution_error_repack \
+  --source-radius 9.194944652e-6 --global-radius 0.000110506747584 \
+  --clear-v-extent 0.304634720141883 --clear-kv-extent 130.393770696242882
+```
+
+The source-side mask schedule at `f75c4b81` gives these upward-rounded
+SSA2 error bounds in units of `1e-15`. The suffix requires at most
+`10000000000` in those units at **each** prefix.
+
+| Incoming RMS error | Prefix 4 | Prefix 5 | Prefix 6 |
+| --- | ---: | ---: | ---: |
+| Zero | 8975745165 | 11399293219 | 13822841271 |
+| Included | 13075747580 | 15499295634 | 17922843686 |
+
+All 91/66/64 centered checks pass with at least 984 bits of headroom.
+At prefix 6, the uniform bound charges `7.287e-6` for mask leakage and
+`1.442e-6` for three C500 drops (rounded up). Even setting leakage to
+zero leaves `1.064e-5` with RMS error included. Neither arm certifies
+all prefixes. This is a conditional error budget for a proposed schedule,
+not an observed encrypted error.
 
 ## Six-row comparison fixture on main
 

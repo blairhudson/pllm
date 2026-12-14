@@ -24,8 +24,8 @@ import sys
 import time
 
 
-COMMIT = "86377032941dd73221f74dd2037b392a2adf50d2"
-TREE = "ad4ca2a800a3116de98167dc5e4dffb5d5dd9b1c"
+COMMIT = "f75c4b81eff87ad602e43206d75f448bda1e9c97"
+TREE = "bc7467502f0eea3db1076b7789b6f31593cb272e"
 PYTHON = "7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d"
 VENV_CFG = "7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545"
 OBSERVER = "3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f"
@@ -48,7 +48,7 @@ MODULES = {
     "examples.benchmarks.openfhe_six_row_comparison":
         "75dfc24f911f85e1e037f67c15f38184eb293c32a9e5b6e2a6070925357ccd9f",
     "examples.benchmarks.openfhe_six_row_observer":
-        "8c401f1c020069fa98c1091796bdd2b30e9ea63c571f5ff84a64a888de7239e1",
+        "50aa949ecee3f72f018aebefaa582ebb56b6cbbdfd5eb506e135982295320a22",
     "examples.benchmarks.openfhe_q54_coefficient_bounds":
         "a43e50278b4337085f1ce8f16f222fa154aca270cb9d5aa46fb265fbda5400e5",
     "examples.benchmarks.openfhe_q54_execution_error":
@@ -64,7 +64,7 @@ MODULES = {
     "examples.benchmarks.openfhe_q54_execution_error_reciprocal":
         "7f756e7b53b69e9440da0ea3135544ac24cf744b0ffd24170e15a9b6258bad42",
     "examples.benchmarks.openfhe_q54_execution_error_repack":
-        "e5e00ba5ddaeebc890e6ed75caa4b6ac07496bf43c78bd6cbe2560233dd4a64e",
+        "3509f23c153bdb6050c81c268733ede8f184a4e207d0a5c1863dcba4c479ab94",
     "examples.benchmarks.openfhe_q54_execution_error_repeat":
         "27b1d58f53019b82788460de1a3a178c4b13ab9b12c2cb04acec47f53c758fd7",
     "examples.benchmarks.openfhe_q54_execution_error_residual":
