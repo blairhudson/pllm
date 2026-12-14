@@ -1159,6 +1159,18 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
     if type(assessment_bytes) is not int or assessment_bytes < 0:
         raise ValueError("generated Q54 delayed assessment bytes must be nonnegative")
 
+    # Mode 8 deep-copies canonical steps into one remapped plan per phase,
+    # shared by both heads and output accumulation. Bound the copied payload
+    # from each packed program: a u16 count, six-byte headers, then coefficients.
+    operations = 136
+    packed_header_bytes = 2 + operations * 6
+    if len(candidate.phases) != len(phase_events):
+        raise ValueError("generated Q54 delayed attention remap has unpriced geometry")
+    for _, _, _, program, _ in candidate.phases:
+        if (not packed_header_bytes <= len(program) <= packed_header_bytes + 491_664
+                or unpack_from("<H", program)[0] != operations):
+            raise ValueError("generated Q54 delayed attention remap has unpriced geometry")
+
     sealed = _sealed_continuation_quote(candidate)
     frame_bytes = _q54_ciphertext_frame_bytes
     raw_kv = frame_bytes(QKV_TOWERS) + frame_bytes(VALUE_TOWERS)  # Raw K44, not score K43.
@@ -1216,7 +1228,9 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
         "decrypt_core": 4 * RESIDUAL_TOWERS * mib,
         "crt_fft_and_allocator": 128 * mib,
     }
+    # Include the copied coefficients, step vector capacity and remap metadata.
     allowances = dict(sealed["allowance_bytes"], ciphertext_spool_cache=cache_bytes,
+                      delayed_attention_remap=mib,
                       delayed_comparison_workspace=sum(comparison.values()))
     # The fixture is already charged by the sealed quote. The comparison's
     # terminals, residual boxes and assessment work overlap role staging.

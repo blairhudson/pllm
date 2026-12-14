@@ -1,8 +1,9 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy, deepcopy
+from dataclasses import replace
 from pickle import dumps
-from struct import pack, pack_into
+from struct import pack, pack_into, unpack_from
 from threading import Barrier
 from types import SimpleNamespace
 
@@ -121,11 +122,20 @@ def test_delayed_quote_prices_spool_lifetimes_and_reply_staging(sealed_candidate
         prep["operand_staging_bytes"] + max(sum(stage.values()) for stage in stages.values())
     )
     assert prep["memory"]["payload_allowance_bytes"] > 2 * upstream._CLEAR_BYTES
-    baseline = upstream._sealed_continuation_quote(sealed_candidate)["memory"]
+    sealed = upstream._sealed_continuation_quote(sealed_candidate)
+    baseline = sealed["memory"]
+    assert "delayed_attention_remap" not in sealed["allowance_bytes"]
+    assert quote["allowance_bytes"]["delayed_attention_remap"] == mib
+    assert [(unpack_from("<H", phase[3])[0], len(phase[3])) for phase in sealed_candidate.phases] == [
+        (136, 2 + 136 * 6 + 491_664),
+    ] * 3
     assert quote["memory"]["payload_allowance_bytes"] - baseline["payload_allowance_bytes"] == (
-        122 * mib + 24 + extra
+        123 * mib + 24 + extra
     )
-    assert quote["memory"]["launch_available_bytes"] > baseline["launch_available_bytes"]
+    memory = quote["memory"]
+    subtotal = memory["rss_basis_bytes"] + memory["payload_allowance_bytes"]
+    assert memory["estimated_peak_bytes"] == subtotal + (subtotal + 3) // 4 == 8_056_038_370
+    assert memory["launch_available_bytes"] == 9_381_477_904
 
 
 def test_delayed_preparation_refuses_short_headroom_before_generating_operands(monkeypatch):
@@ -176,6 +186,18 @@ def test_delayed_quote_refuses_unpriced_spool_overlap(sealed_candidate, phase, e
         upstream._delayed_attention_quote(sealed_candidate, phase_events=tuple(phases))
 
 
+@pytest.mark.parametrize(("ordinal", "mutate"), [
+    (1, lambda program: pack("<H", 137) + program[2:]),
+    (2, lambda program: program + b"\0"),
+])
+def test_delayed_quote_refuses_unpriced_attention_remap_geometry(sealed_candidate, ordinal, mutate):
+    phases = list(sealed_candidate.phases)
+    source, norm, projection, program, skip = phases[ordinal]
+    phases[ordinal] = (source, norm, projection, mutate(program), skip)
+    with pytest.raises(ValueError, match="attention remap has unpriced geometry"):
+        upstream._delayed_attention_quote(replace(sealed_candidate, phases=phases))
+
+
 def test_delayed_quote_refuses_underquoted_disk_and_client_staging(sealed_candidate, monkeypatch):
     assessment_headroom = (1 << 20) - 917_793
     quote = upstream._delayed_attention_quote(sealed_candidate, assessment_bytes=assessment_headroom)
@@ -197,6 +219,7 @@ def test_delayed_quote_refuses_underquoted_disk_and_client_staging(sealed_candid
     ("child_failure", "observed client exit status"),
     ("underquoted_staging", "quoted allowances"),
     ("underquoted_handoff", "quoted allowances"),
+    ("underquoted_remap", "quoted allowances"),
     ("underquoted_comparison", "quoted allowances"),
     ("underquoted_references", "quoted allowances"),
     ("underquoted_preparation", "quoted allowances"),
@@ -278,6 +301,8 @@ def test_delayed_role_handoff_requires_exact_finite_frame_and_eof(monkeypatch, f
         quote["common_bytes"]["client_slot_workspace"] = 917_792
     elif fault == "underquoted_handoff":
         quote["client_reply_staging_bytes"]["immutable_handoff"] -= 1
+    elif fault == "underquoted_remap":
+        quote["allowance_bytes"]["delayed_attention_remap"] -= 1
     elif fault == "underquoted_comparison":
         quote["allowance_bytes"]["delayed_comparison_workspace"] -= 1
     elif fault == "underquoted_references":
