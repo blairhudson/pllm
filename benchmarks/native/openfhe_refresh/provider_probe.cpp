@@ -1526,10 +1526,10 @@ struct Q54DelayedRms {
     static constexpr uint32_t square = 7, cut = 33, terminal = 72;
 
     static uint32_t towers(const PackedPlan& plan, uint32_t ssa) {
-        return ssa == 0 ? 54 : plan.steps.at(ssa - 1).towers + (ssa >= square && ssa < cut);
+        return ssa == 0 ? 54 : plan.steps.at(ssa - 1).towers + (degree(ssa) == 2);
     }
 
-    static uint32_t degree(uint32_t ssa) { return ssa >= square && ssa < cut ? 2 : 1; }
+    static uint32_t degree(uint32_t ssa) { return (ssa >= square && ssa < cut) || ssa == terminal ? 2 : 1; }
 
     void drop(const CryptoContext<DCRTPoly>& context, const CryptoParametersCKKSRNS& crypto,
               Ciphertext<DCRTPoly>& value, uint32_t ssa, Q54RmsDropEdge edge, uint32_t source_ssa,
@@ -1537,18 +1537,12 @@ struct Q54DelayedRms {
         require(value && value.use_count() == 1 && value->GetKeyTag() == tag,
                 "wrong Q54 input RMS drop owner");
         check_packed_ciphertext_state(context, value, target + 1, 2, scale, true);
-        // The 34 modeled events end at SSA71. SSA72 is the separate Q45
-        // handoff to the eager projection and still gets owner/state checks.
-        if (ssa != terminal) {
-            audit.observe(phase, ssa, edge, source_ssa, true, *value);
-        }
+        audit.observe(phase, ssa, edge, source_ssa, true, *value);
         context->GetScheme()->ModReduceInternalInPlace(value, 1);
         const auto divided = scale / crypto.GetModReduceFactor(target);
         require(value.use_count() == 1 && value->GetKeyTag() == tag, "wrong Q54 input RMS divided owner");
         check_packed_ciphertext_state(context, value, target, 1, divided, true);
-        if (ssa != terminal) {
-            audit.observe(phase, ssa, edge, source_ssa, false, *value);
-        }
+        audit.observe(phase, ssa, edge, source_ssa, false, *value);
         const auto nominal = nominal_scale(context, 54 - target);
         require(edge != Q54RmsDropEdge::Output || divided == nominal, "wrong Q54 input RMS product scale");
         value->SetScalingFactor(nominal);
@@ -1642,6 +1636,11 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
             } else {
                 require(left_degree == 1, "raw Q54 input RMS operand escaped energy reduction");
             }
+            if (ssa == Q54DelayedRms::terminal) {
+                require(step.op == PackedOp::MultiplySlots && step.left == ssa - 1 && step.rhs == 0 &&
+                            left_towers == 46 && step.towers == 45,
+                        "wrong Q54 input RMS gamma operation");
+            }
         }
         const auto& left = aligned ? aligned : values[step.left];
         const bool raw = delayed_q54 && ssa >= 126 && ssa <= 133;
@@ -1721,12 +1720,11 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
         const bool drop_delayed = raw && ssa == 133;
         if (delayed_rms) {
             const auto towers = Q54DelayedRms::towers(plan, ssa);
-            if (ssa == Q54DelayedRms::cut || (!rms_raw && rms_product)) {
-                if (ssa != Q54DelayedRms::terminal) {
-                    require(next_output != q54_delayed_rms_outputs.end() && *next_output == ssa,
-                            "wrong Q54 input RMS output drop site");
-                    ++next_output;
-                }
+            // Projection owns the terminal drop, including baby zero.
+            if (ssa != Q54DelayedRms::terminal && (ssa == Q54DelayedRms::cut || (!rms_raw && rms_product))) {
+                require(next_output != q54_delayed_rms_outputs.end() && *next_output == ssa,
+                        "wrong Q54 input RMS output drop site");
+                ++next_output;
                 delayed_rms->drop(context, *crypto, result, ssa, Q54RmsDropEdge::Output, ssa,
                                   towers, big(towers + 1), key_tag);
             }
@@ -2736,7 +2734,7 @@ Q54Binding q54_binding(const pllm::openfhe::RecordDigest& plan, const std::strin
                        Q54Custody::Kind kind) {
     const auto prefix = PackedBlock::max_rows + phase;
     return {plan, epoch, phase, phase == 0 ? PackedBlock::max_rows : 1, 0, prefix,
-            prefix + (kind == Q54Custody::Kind::Kv)};
+            prefix + (kind == Q54Custody::Kind::Kv || kind == Q54Custody::Kind::RawKv)};
 }
 
 class GeneratedQ54Kv {
@@ -2970,19 +2968,19 @@ constexpr Q54PhaseShape q54_phase_shape(uint16_t ordinal) {
     return {rows, prefix, static_cast<uint16_t>(prefix - rows)};
 }
 
-// Dormant seam for the pinned full-plan phases (rows, prefix) = (4,4),
-// (1,5), (1,6). The caller must supply that phase's parsed dense table and
-// move the actual SSA72 owner here before the legacy RMS drop. The existing
-// evaluator only publishes the already-dropped Q45 result.
+// Modeled projection for the pinned full-plan phases (rows, prefix) =
+// (4,4), (1,5), (1,6), consuming the undropped SSA72 gamma owner.
 //
 // Local payload bounds, excluding caller state and OpenFHE scratch: dense
 // peaks at 494 ciphertext towers (8*45 + 44 + 2*45), plus one Q45 plaintext.
+// Dense and repack each use one odd-root arena, separate from the RMS audit.
 // Streaming repack needs at most 220 ciphertext towers (2*44 + 3*44),
 // one plaintext, and at most 36 clear masks; V's restricted clone and
 // work terms are smaller. Deferred resident K adds one tower relative to
-// canonical Q43, and scoring needs its Q43 copy. A future caller must
-// account for these alongside its resident/custody and key lifetimes.
+// canonical Q43, and scoring needs its own Q43 copy. Admission must also
+// account for custody and key transition lifetimes.
 namespace q54_project = pllm::openfhe::q54_projection;
+namespace q54_odd_root = pllm::openfhe::odd_root_bound;
 
 class Q54ModeledProjection {
 public:
@@ -3067,6 +3065,7 @@ public:
                     "wrong modeled Q54 dense giant rotation count");
         }
 
+        const auto rounding = std::make_unique<q54_odd_root::Arena>();
         std::array<Ciphertext<DCRTPoly>, babies> inputs;
         for (uint32_t baby = 0; baby < babies; ++baby) {
             Ciphertext<DCRTPoly> next;
@@ -3074,7 +3073,7 @@ public:
                 next = rotate(gamma, dense_rotations[0], gamma_towers, 2, big(gamma_towers));
             }
             // Only advance the rotation chain with the still-raw result.
-            inputs[baby] = drop(std::move(gamma), gamma_towers);
+            inputs[baby] = drop(std::move(gamma), gamma_towers, *rounding);
             gamma = std::move(next);
         }
 
@@ -3098,7 +3097,7 @@ public:
                     add(sum, multiply(inputs[baby], coefficients, dense_towers, scale(dense_towers)), dense_towers);
                 }
             }
-            outputs[tile] = drop(std::move(sum), dense_towers);
+            outputs[tile] = drop(std::move(sum), dense_towers, *rounding);
         }
         inputs = {};
         for (uint32_t tile = 0; tile < tiles; ++tile) {
@@ -3172,20 +3171,34 @@ public:
         return sum;
     }
 
-    Ciphertext<DCRTPoly> drop_repack(Ciphertext<DCRTPoly> repeated, q54_project::Lane lane) const {
-        return drop(std::move(repeated), q54_project::routes.at(static_cast<std::size_t>(lane)).towers);
+    Ciphertext<DCRTPoly> drop_repack(Ciphertext<DCRTPoly> repeated, q54_project::Lane lane,
+                                    q54_odd_root::Arena& rounding) const {
+        require(lane != q54_project::Lane::Key, "raw K append must stay undivided");
+        return drop(std::move(repeated), q54_project::routes.at(static_cast<std::size_t>(lane)).towers, rounding);
     }
 
-    void append_raw_key(Ciphertext<DCRTPoly>& resident, Ciphertext<DCRTPoly> append) const {
+    void append_raw_kv(Ciphertext<DCRTPoly>& key, Ciphertext<DCRTPoly>& value,
+                       Ciphertext<DCRTPoly> key_append, Ciphertext<DCRTPoly> value_append) const {
         keys_.require_projection_keys(context_, phase_, KeyStage::Repack, q54_project::repack_rotations);
-        require(static_cast<bool>(resident) == (phase_ != 0), "wrong modeled Q54 raw K append");
-        add(resident, std::move(append), q54_project::projected_towers);
+        require(static_cast<bool>(key) == (phase_ != 0) && static_cast<bool>(value) == (phase_ != 0),
+                "wrong modeled Q54 raw KV append owners");
+        add(key, std::move(key_append), q54_project::projected_towers);
+        add(value, std::move(value_append), q54_project::value_mask_towers - 1, 1);
     }
 
-    Ciphertext<DCRTPoly> key_for_score(const Ciphertext<DCRTPoly>& resident) const {
+    Ciphertext<DCRTPoly> key_for_score(const Ciphertext<DCRTPoly>& resident, q54_odd_root::Arena& rounding) const {
         const auto towers = q54_project::projected_towers;
         check(resident, towers, 2, big(towers));
-        return drop(resident->Clone(), towers);
+        auto score = resident->Clone();
+        check(score, towers, 2, big(towers));
+        for (std::size_t component = 0; component < 2; ++component) {
+            for (uint32_t tower = 0; tower < towers; ++tower) {
+                const auto& original = resident->GetElements()[component].GetElementAtIndex(tower);
+                const auto& copy = score->GetElements()[component].GetElementAtIndex(tower);
+                require(&original.GetValues()[0] != &copy.GetValues()[0], "score K shares raw K backing");
+            }
+        }
+        return drop(std::move(score), towers, rounding);
     }
 
 private:
@@ -3199,11 +3212,29 @@ private:
         check_packed_ciphertext_state(context_, value, towers, degree, metadata, true);
     }
 
-    Ciphertext<DCRTPoly> drop(Ciphertext<DCRTPoly> value, uint32_t towers) const {
+    Ciphertext<DCRTPoly> drop(Ciphertext<DCRTPoly> value, uint32_t towers,
+                             q54_odd_root::Arena& rounding) const {
         check(value, towers, 2, big(towers));
+        check_centered_rounding(*value, towers, rounding);
         context_->GetScheme()->ModReduceInternalInPlace(value, 1);
         check(value, towers - 1, 1, scale(towers - 1));
         return value;
+    }
+
+    void check_centered_rounding(const CiphertextImpl<DCRTPoly>& value, uint32_t towers,
+                                 q54_odd_root::Arena& rounding) const {
+        // Projection and repack charge c0 by N/2 and require C=500 for c1.
+        // The RMS ledger ends before gamma and applies a weighted bound.
+        const auto& limb = value.GetElements()[1].GetElementAtIndex(towers - 1);
+        const auto& basis = crypto_->GetElementParams()->GetParams()[towers - 1];
+        constexpr auto layout = q54_odd_root::Layout::BitReversedOddEvaluation;
+        const q54_odd_root::Limb observed{limb.GetLength(), limb.GetModulus().ConvertToInt(),
+                                         limb.GetRootOfUnity().ConvertToInt(), layout};
+        const q54_odd_root::Limb expected{composed_ring, basis->GetModulus().ConvertToInt(),
+                                         basis->GetRootOfUnity().ConvertToInt(), layout};
+        const auto bounds = rounding.check_centered(observed, expected, 1,
+            [&](std::size_t i) { return limb[i].ConvertToInt(); });
+        require(bounds.verdict() == q54_odd_root::Verdict::Fit, "Q54 projection drop exceeds centered root cap");
     }
 
     Ciphertext<DCRTPoly> rotate(const Ciphertext<DCRTPoly>& input, int32_t rotation,
@@ -3231,15 +3262,16 @@ private:
         return term;
     }
 
-    void add(Ciphertext<DCRTPoly>& sum, Ciphertext<DCRTPoly> term, uint32_t towers) const {
-        check(term, towers, 2, big(towers));
+    void add(Ciphertext<DCRTPoly>& sum, Ciphertext<DCRTPoly> term, uint32_t towers, uint32_t degree = 2) const {
+        const auto metadata = degree == 2 ? big(towers) : scale(towers);
+        check(term, towers, degree, metadata);
         if (!sum) {
             sum = std::move(term);
             return;
         }
-        check(sum, towers, 2, big(towers));
+        check(sum, towers, degree, metadata);
         context_->EvalAddInPlace(sum, term);
-        check(sum, towers, 2, big(towers));
+        check(sum, towers, degree, metadata);
     }
 
     const CryptoContext<DCRTPoly>& context_;
@@ -3977,7 +4009,7 @@ private:
                 rms_audit->finish();
             }
             spool.finish(request, wire, [&] {
-                require(kv_.empty(), "Q54 final KV custody is live");
+                require(kv_.empty() && !raw_kv_, "Q54 final KV custody is live");
                 tail_retirement_.require_retired();
                 keys.finish();
                 plan_ = {};
@@ -3985,6 +4017,7 @@ private:
             });
         } catch (...) {
             kv_.abort();
+            raw_kv_.reset();
             throw;
         }
     }
@@ -4079,11 +4112,92 @@ private:
         uint32_t next_ = 0;
     };
 
+    struct ModeledAttentionOperands {
+        std::array<Ciphertext<DCRTPoly>, 2> queries;
+        Ciphertext<DCRTPoly> score_key, value;
+    };
+
+    ModeledAttentionOperands evaluate_modeled_projection(
+        const PhaseLineage& lineage, std::vector<Ciphertext<DCRTPoly>> input) {
+        const auto& session = lineage.session;
+        const auto phase = lineage.phase;
+        require(delayed_input_rms_ && session.rms_audit && phase < two_decode_phases &&
+                    &lineage.attention == &plan_.attention.at(phase) && session.keys.tag() == session.confirmed.tag,
+                "wrong Q54 modeled projection lineage or custody phase");
+        auto& audit = *session.rms_audit;
+        const auto& norm = plan_.normalization.at(phase);
+        const auto& dense = plan_.qkv.at(phase);
+        audit.begin_phase(phase, norm.steps.at(Q54DelayedRms::terminal - 1).coefficients, dense.diagonals);
+        const Q54DelayedRms delayed_rms{phase, audit};
+        auto gamma = evaluate_packed_plan(context_, norm, std::move(input), true,
+                                          nullptr, nullptr, nullptr, {}, &delayed_rms);
+        audit.finish_phase();
+        session.keys.enter(KeyStage::Qkv);
+        const Q54ModeledProjection projection(context_, session.keys, phase);
+        auto tiles = projection.project(std::move(gamma), dense);
+        session.keys.enter(KeyStage::Repack);
+        auto operands = repack_modeled_attention(lineage, projection, std::move(tiles));
+        session.keys.enter(KeyStage::Attention);
+        check_repack_handoff(lineage, lineage.attention, phase, &session.keys);
+        return operands;
+    }
+
+    ModeledAttentionOperands repack_modeled_attention(
+        const PhaseLineage& lineage, const Q54ModeledProjection& projection, Q54ModeledProjection::Tiles tiles) {
+        using q54_project::Lane;
+        auto rounding = std::make_unique<q54_odd_root::Arena>();
+        auto query0 = projection.drop_repack(projection.repack(tiles, Lane::Query0), Lane::Query0, *rounding);
+        auto query1 = projection.repack(tiles, Lane::Query1);
+        tiles[0].reset();
+        query1 = projection.drop_repack(std::move(query1), Lane::Query1, *rounding);
+        auto key_append = projection.repack(tiles, Lane::Key);
+        auto value_append = projection.repack(tiles, Lane::Value);
+        tiles[1].reset();
+        value_append = projection.drop_repack(std::move(value_append), Lane::Value, *rounding);
+
+        const auto phase = lineage.phase;
+        const auto& epoch = lineage.session.confirmed.tag;
+        constexpr auto kind = Q54Custody::Kind::RawKv;
+        std::array<Ciphertext<DCRTPoly>, 2> resident;
+        if (phase != 0) {
+            auto slot = std::move(raw_kv_);
+            resident = slot->take_raw_kv(q54_binding(q54_generated_plan_digest, epoch, phase - 1, kind));
+        }
+        auto& [raw_key, value] = resident;
+        projection.append_raw_kv(raw_key, value, std::move(key_append), std::move(value_append));
+        auto score_key = projection.key_for_score(raw_key, *rounding);
+        rounding.reset();
+        if (phase + 1 < two_decode_phases) {
+            auto slot = std::make_unique<Q54Custody>(
+                context_, q54_binding(q54_generated_plan_digest, epoch, phase, kind), kind);
+            // Custody records both originals. Only V remains live for this
+            // phase; the next take checks it has expired before decoding.
+            slot->seal_raw_kv(raw_key, value);
+            raw_kv_ = std::move(slot);
+        }
+        raw_key.reset();
+        const std::array<const Ciphertext<DCRTPoly>*, 4> owners{&query0, &query1, &score_key, &value};
+        for (std::size_t i = 0; i < owners.size(); ++i) {
+            const auto& owner = *owners[i];
+            require(owner && owner.use_count() == 1 && owner->GetKeyTag() == epoch,
+                    "wrong Q54 modeled attention operand owner");
+            check_continuation_state(context_, owner, i == 3 ? q54_project::value_mask_towers - 1
+                                                            : q54_project::projected_towers - 1, true);
+            for (std::size_t j = 0; j < i; ++j) {
+                require(owner.get() != owners[j]->get(), "aliased Q54 modeled attention operand");
+            }
+        }
+        return {{std::move(query0), std::move(query1)}, std::move(score_key), std::move(value)};
+    }
+
     Ciphertext<DCRTPoly> evaluate_prefix(const Session& session, std::istream& request, uint32_t phase,
                                          pllm::openfhe::RecordDigest& request_digest) {
         auto& keys = session.keys;
         const auto& context = context_;
-        require(kv_.empty() == (phase == 0), "Q54 prefix ownership differs");
+        require((session.rms_audit != nullptr) == delayed_input_rms_ &&
+                    kv_.empty() == (delayed_input_rms_ || phase == 0) &&
+                    static_cast<bool>(raw_kv_) == (delayed_input_rms_ && phase != 0),
+                "Q54 prefix ownership differs");
         const auto& epoch = session.confirmed.tag;
         pllm::openfhe::RecordDigest source{}, skip{};
         const auto binding = q54_binding(q54_generated_plan_digest, epoch, phase, Q54Custody::Kind::Kv);
@@ -4091,22 +4205,16 @@ private:
         std::vector<Ciphertext<DCRTPoly>> input;
         input.push_back(read_q54_request_operand(request, context, epoch, phase, Q54RequestOperand::Source, &source));
         const PhaseLineage lineage{session, plan_.attention.at(phase), phase, source};
+        if (session.rms_audit) {
+            (void)evaluate_modeled_projection(lineage, std::move(input));
+            throw std::runtime_error("modeled Q54 attention operands have no downstream evaluator");
+        }
         // Only a pinned full plan and its verified source frame can mint this claim.
         std::optional<Q54ParityClaim> parity;
         if (rotation_parity_ && phase == 0) {
             parity.emplace(Q54ParityLineage{&lineage.attention, &keys, session.confirmed.session, lineage.source});
         }
-        std::optional<Q54DelayedRms> delayed_rms;
-        if (session.rms_audit) {
-            session.rms_audit->begin_phase(phase, plan_.normalization.at(phase).steps.at(71).coefficients,
-                                           plan_.qkv.at(phase).diagonals);
-            delayed_rms.emplace(Q54DelayedRms{phase, *session.rms_audit});
-        }
-        auto normalized = evaluate_packed_plan(context, plan_.normalization[phase], std::move(input), true,
-                                               nullptr, nullptr, nullptr, {}, delayed_rms ? &*delayed_rms : nullptr);
-        if (session.rms_audit) {
-            session.rms_audit->finish_phase();
-        }
+        auto normalized = evaluate_packed_plan(context, plan_.normalization[phase], std::move(input), true);
         keys.enter(KeyStage::Qkv);
         auto qkv = evaluate_unary_dense(context, normalized, plan_.qkv[phase]);
         normalized.reset();
@@ -4177,6 +4285,7 @@ private:
     const bool early_value_;
     const bool delayed_input_rms_;
     GeneratedQ54Kv kv_;
+    std::unique_ptr<Q54Custody> raw_kv_;
     GeneratedQ54TailRetirement tail_retirement_;
     bool spent_ = false;
 };

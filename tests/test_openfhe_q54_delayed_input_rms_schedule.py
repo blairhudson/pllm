@@ -44,7 +44,28 @@ def test_native_delayed_input_rms_sites_match_all_three_pinned_plans():
             assert delayed.towers == original.towers + raw
             assert delayed.degree == 1 + raw
         assert states[rms.OUTPUT][1].towers == 46
+        assert records[-1] == (3, rms.OUTPUT, 0)
+        assert (states[-1][0].towers, states[-1][0].degree) == (46, 2)
         assert states[-1][1].towers == 45
+        assert all(e.ssa < len(records) for e in events)
         observed.extend(events)
 
     assert len(observed) == 102
+
+
+def test_native_rms_pairs_are_unchanged_and_terminal_publishes_raw_owner():
+    source = PROVIDER.read_text()
+    delayed = source.split("struct Q54DelayedRms {", 1)[1].split("\n};", 1)[0]
+    assert "ssa == terminal ? 2 : 1" in delayed
+    before = "audit.observe(phase, ssa, edge, source_ssa, true, *value)"
+    after = "audit.observe(phase, ssa, edge, source_ssa, false, *value)"
+    assert delayed.count("audit.observe(") == 2
+    assert delayed.index(before) < delayed.index("ModReduceInternalInPlace(value, 1)") < delayed.index(after)
+
+    evaluator = source.split("Ciphertext<DCRTPoly> evaluate_packed_plan(", 1)[1].split("\n}", 1)[0]
+    assert "ssa != Q54DelayedRms::terminal && (ssa == Q54DelayedRms::cut || (!rms_raw && rms_product))" in evaluator
+    assert evaluator.index("check_rms_owner(result, towers, Q54DelayedRms::degree(ssa))") < evaluator.index(
+        "values.push_back(std::move(result))"
+    )
+    assert "std::none_of(values.begin(), values.end() - 1" in evaluator
+    assert "return std::move(values.back());" in evaluator

@@ -1138,9 +1138,10 @@ def test_q54_repack_handoff_uses_verified_lexical_lineage():
     assert "session.confirmed.session," in evaluator
     assert "std::shared_ptr" not in evaluator
     prefix = evaluator.split("Ciphertext<DCRTPoly> evaluate_prefix(", 1)[1].split("\n    }", 1)[0]
-    assert (prefix.index("session.rms_audit->begin_phase(phase,")
+    assert (prefix.index("const PhaseLineage lineage{session, plan_.attention.at(phase), phase, source}")
+            < prefix.index("evaluate_modeled_projection(lineage, std::move(input))")
+            < prefix.index("throw std::runtime_error(")
             < prefix.index("evaluate_packed_plan(context, plan_.normalization[phase]")
-            < prefix.index("session.rms_audit->finish_phase()")
             < prefix.index("keys.enter(KeyStage::Qkv)"))
     assert (prefix.index("Q54RequestOperand::Source, &source")
             < prefix.index("const PhaseLineage lineage{session, plan_.attention.at(phase), phase, source}")
@@ -1187,7 +1188,8 @@ def test_q54_head_pair_source_guards_burn_and_finish_before_kv_retirement():
     evaluator = source.split("class GeneratedQ54Evaluator {", 1)[1].split("\n};", 1)[0]
     assert (evaluator.index("evaluate_phase(session, request, spool, phase)")
             < evaluator.index("spool.finish(request, wire")
-            < evaluator.index('require(kv_.empty(), "Q54 final KV custody is live")')
+            < evaluator.index('require(kv_.empty() && !raw_kv_, "Q54 final KV custody is live")')
+            < evaluator.index("tail_retirement_.require_retired()")
             < evaluator.index("keys.finish()"))
 
 

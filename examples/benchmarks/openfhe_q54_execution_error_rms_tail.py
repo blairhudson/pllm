@@ -47,9 +47,9 @@ TARGET_BITS = 40
 CAPS = (10000, 10131, 10132, 10163, 10164, 12500)
 OPENFHE = "b59e1f291965f14fbee5172cd83a20f5b856204f"
 _NATIVE = Path(__file__).resolve().parents[2] / "benchmarks/native/openfhe_refresh"
-# Mixed gain and bound-v2 share the provider but retain Q54's ring and
+# Delayed RMS and the projection/repack bridge retain Q54's ring and
 # distribution. Pin whole bytes to catch macros outside the matched context.
-_PROVIDER_SHA256 = "d83454ca5f42d53ed74c1ae5632c7d4014188beb19c71950e296c8524a511f16"
+_PROVIDER_SHA256 = "8925ff7dad11f0cbe70d178867dc162deb82de9d5e438b1e14ad22b9afd3aa18"
 
 
 def check_source(provider, readme):

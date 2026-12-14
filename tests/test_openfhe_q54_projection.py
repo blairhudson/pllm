@@ -1,4 +1,4 @@
-"""CPU checks for the dormant generated Q54 projection schedule."""
+"""CPU source and public-profile checks for the generated Q54 projection."""
 
 import re
 from pathlib import Path
@@ -15,6 +15,7 @@ NATIVE = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refres
 HEADER = (NATIVE / "q54_projection.h").read_text()
 PROVIDER = (NATIVE / "provider_probe.cpp").read_text()
 HELPER = PROVIDER.split("class Q54ModeledProjection {", 1)[1].split("\n};", 1)[0]
+EVALUATOR = PROVIDER.split("class GeneratedQ54Evaluator {", 1)[1].split("\n};", 1)[0]
 
 
 def _rotations(text, name):
@@ -45,7 +46,71 @@ def test_q54_projection_raw_schedule_uses_existing_stage_keys():
     assert HELPER.index("next = rotate(gamma,") < HELPER.index("inputs[baby] = drop(std::move(gamma)")
     assert HELPER.index("inputs[baby] = drop(std::move(gamma)") < HELPER.index("gamma = std::move(next)")
     assert HELPER.index("outputs[tile] = drop(") < HELPER.index("EvalAddInPlace(outputs[tile], plain)")
-    assert PROVIDER.count("Q54ModeledProjection") == 2  # Definition and constructor.
+
+
+def test_delayed_rms_moves_actual_gamma_and_stops_before_heads():
+    bridge, prefix = EVALUATOR.split("ModeledAttentionOperands evaluate_modeled_projection(", 1)[1].split(
+        "Ciphertext<DCRTPoly> evaluate_prefix(", 1
+    )
+    projection, _ = bridge.split("ModeledAttentionOperands repack_modeled_attention(", 1)
+    assert "const auto& dense = plan_.qkv.at(phase);" in bridge
+    assert bridge.index("audit.begin_phase(") < bridge.index("auto gamma = evaluate_packed_plan(")
+    assert "&delayed_rms);" in bridge
+    assert bridge.index("auto gamma = evaluate_packed_plan(") < bridge.index("audit.finish_phase();")
+    assert bridge.index("audit.finish_phase();") < bridge.index("session.keys.enter(KeyStage::Qkv);")
+    stages = [
+        "session.keys.enter(KeyStage::Qkv);",
+        "projection.project(std::move(gamma), dense);",
+        "session.keys.enter(KeyStage::Repack);",
+        "repack_modeled_attention(lineage, projection, std::move(tiles));",
+        "session.keys.enter(KeyStage::Attention);",
+        "check_repack_handoff(lineage, lineage.attention, phase, &session.keys);",
+        "return operands;",
+    ]
+    assert [projection.index(stage) for stage in stages] == sorted(projection.index(stage) for stage in stages)
+    assert "Clone" not in projection
+    assert "&lineage.attention == &plan_.attention.at(phase)" in projection
+    assert "session.keys.tag() == session.confirmed.tag" in projection
+    before_norm = prefix.split("keys.enter(KeyStage::Norm);", 1)[0]
+    assert "(session.rms_audit != nullptr) == delayed_input_rms_" in before_norm
+    assert "kv_.empty() == (delayed_input_rms_ || phase == 0)" in before_norm
+    assert "static_cast<bool>(raw_kv_) == (delayed_input_rms_ && phase != 0)" in before_norm
+    assert "kv_.empty() == (phase == 0)" not in before_norm
+    assert "const auto rows = q54_phase_shape(phase_).rows;" in HELPER
+    assert "plan.rows == rows" in HELPER
+
+    assert re.search(
+        r"if \(session\.rms_audit\) \{\s*"
+        r"\(void\)evaluate_modeled_projection\(lineage, std::move\(input\)\);\s*"
+        r"throw std::runtime_error\([^\n]+\);\s*\}",
+        prefix,
+    )
+    assert prefix.index("keys.enter(KeyStage::Norm);") < prefix.index("Q54RequestOperand::Source")
+    assert (
+        prefix.index("Q54RequestOperand::Source")
+        < prefix.index("const PhaseLineage lineage{session, plan_.attention.at(phase), phase, source};")
+        < prefix.index("evaluate_modeled_projection(")
+    )
+    assert prefix.index("throw std::runtime_error(") < prefix.index("evaluate_unary_dense(")
+    assert prefix.index("evaluate_unary_dense(") < prefix.index("keys.enter(KeyStage::Repack);")
+
+
+def test_q54_rounding_checks_projection_and_repack_drops():
+    assert "inputs[baby] = drop(std::move(gamma), gamma_towers, *rounding);" in HELPER
+    assert "outputs[tile] = drop(std::move(sum), dense_towers, *rounding);" in HELPER
+    assert "return drop(std::move(repeated), q54_project::routes.at(static_cast<std::size_t>(lane)).towers, rounding);" in HELPER
+    assert "return drop(std::move(score), towers, rounding);" in HELPER
+    checked_drop = HELPER.split("Ciphertext<DCRTPoly> drop(Ciphertext<DCRTPoly>", 1)[1].split(
+        "void check_centered_rounding(", 1
+    )[0]
+    assert checked_drop.index("check(value, towers, 2, big(towers))") < checked_drop.index("check_centered_rounding(")
+    assert checked_drop.index("check_centered_rounding(") < checked_drop.index("ModReduceInternalInPlace(value, 1)")
+    assert checked_drop.index("ModReduceInternalInPlace(value, 1)") < checked_drop.index(
+        "check(value, towers - 1, 1, scale(towers - 1))"
+    )
+    assert "value.GetElements()[1].GetElementAtIndex(towers - 1)" in HELPER
+    assert "rounding.check_centered(observed, expected, 1," in HELPER
+    assert "bounds.verdict() == q54_odd_root::Verdict::Fit" in HELPER
 
 
 def test_q54_repack_preserves_modeled_scale_and_drop_order():
@@ -62,7 +127,8 @@ def test_q54_repack_preserves_modeled_scale_and_drop_order():
     assert "check(trimmed, route.towers, 1, scale(projected_towers))" in HELPER
     assert HELPER.index("auto term = multiply(input, mask") < HELPER.index("term = rotate(term,")
     assert HELPER.index("add(sum, rotate(sum, repack_rotations[3]") < HELPER.index("drop_repack(")
-    assert "return drop(resident->Clone(), towers)" in HELPER
+    assert "auto score = resident->Clone();" in HELPER
+    assert "&original.GetValues()[0] != &copy.GetValues()[0]" in HELPER
 
     public = qkv.parameters.public_profile()
     for towers in (46, 45, 44, 25):
@@ -70,6 +136,45 @@ def test_q54_repack_preserves_modeled_scale_and_drop_order():
     value = repack._profile(public)
     assert value.source_scale != value.mask_scale
     assert value.correction == qkv.binary64(value.mask_scale / value.source_scale)
+
+
+def test_q54_repack_retires_tiles_and_spends_previous_raw_kv_before_append():
+    repack_body = EVALUATOR.split("ModeledAttentionOperands repack_modeled_attention(", 1)[1].split(
+        "Ciphertext<DCRTPoly> evaluate_prefix(", 1
+    )[0]
+    steps = [
+        "projection.drop_repack(projection.repack(tiles, Lane::Query0), Lane::Query0, *rounding)",
+        "projection.repack(tiles, Lane::Query1);",
+        "tiles[0].reset();",
+        "projection.drop_repack(std::move(query1), Lane::Query1, *rounding)",
+        "projection.repack(tiles, Lane::Key);",
+        "projection.repack(tiles, Lane::Value);",
+        "tiles[1].reset();",
+        "projection.drop_repack(std::move(value_append), Lane::Value, *rounding)",
+        "auto slot = std::move(raw_kv_);",
+        "slot->take_raw_kv(q54_binding(q54_generated_plan_digest, epoch, phase - 1, kind))",
+        "projection.append_raw_kv(raw_key, value, std::move(key_append), std::move(value_append));",
+        "projection.key_for_score(raw_key, *rounding);",
+        "q54_binding(q54_generated_plan_digest, epoch, phase, kind)",
+        "slot->seal_raw_kv(raw_key, value);",
+        "raw_kv_ = std::move(slot);",
+        "raw_key.reset();",
+        "return {{std::move(query0), std::move(query1)}, std::move(score_key), std::move(value)};",
+    ]
+    assert [repack_body.index(step) for step in steps] == sorted(repack_body.index(step) for step in steps)
+    assert "constexpr auto kind = Q54Custody::Kind::RawKv;" in repack_body
+    assert "if (phase != 0) {" in repack_body
+    assert "if (phase + 1 < two_decode_phases) {" in repack_body
+    assert "owner.use_count() == 1" in repack_body
+    assert "owner.get() != owners[j]->get()" in repack_body
+    assert "q54_project::value_mask_towers - 1" in repack_body
+    assert "q54_project::projected_towers - 1, true" in repack_body
+    assert "prefix + (kind == Q54Custody::Kind::Kv || kind == Q54Custody::Kind::RawKv)" in PROVIDER
+    assert "require(kv_.empty() && !raw_kv_" in EVALUATOR
+    assert "kv_.abort();\n            raw_kv_.reset();" in EVALUATOR
+    assert "add(key, std::move(key_append), q54_project::projected_towers);" in HELPER
+    assert "add(value, std::move(value_append), q54_project::value_mask_towers - 1, 1);" in HELPER
+    assert "require(lane != q54_project::Lane::Key," in HELPER
 
 
 @pytest.mark.parametrize("rows,prefix", qkv.U.TWO_DECODE_SHAPES)
