@@ -2036,6 +2036,7 @@ void check_q54_allocation_steps(unsigned q, unsigned shift, unsigned count, cons
         std::printf("Q54 joint rotation q=%u shift=%u steps=%u scratch=%zu rms_audit_bytes=%zu cap=%zu\n",
                     q, shift, count, split_peak + alloc::persistent_rms_audit_bytes,
                     alloc::persistent_rms_audit_bytes, alloc::scratch_cap);
+        std::fflush(stdout);
     }
     if (q54_rotation_floor(q, true, count - 1) > alloc::scratch_cap) {
         require(stock[count - 1].peak > alloc::scratch_cap, "Q54 stock rotation misses known overflow");
@@ -2048,6 +2049,7 @@ void check_q54_allocation_steps(unsigned q, unsigned shift, unsigned count, cons
                 "split_peak=%zu stock_peak=%zu cap=%zu\n",
                 alloc::observer_bytes, alloc::arena_bytes, alloc::evaluator_bytes, alloc::fixed_bytes,
                 split_peak, stock_peak, alloc::scratch_cap);
+    std::fflush(stdout);
     for (unsigned i = 0; i < count; ++i) {
         std::printf("%s allocation q=%u", prefix, q);
         if (!ssa15_controls)
@@ -2064,6 +2066,7 @@ void check_q54_allocation_steps(unsigned q, unsigned shift, unsigned count, cons
             std::printf("%s%s:%zu", phase ? "," : "", names[phase], split[i].phase_peaks[phase]);
         }
         std::printf(" stock_over_cap=%u\n", static_cast<unsigned>(stock[i].peak > alloc::scratch_cap));
+        std::fflush(stdout);
     }
 }
 
@@ -2250,6 +2253,7 @@ void check_q54_ssa15_rotation(const char* plan_path, const CryptoContext<DCRTPol
 #ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
     std::printf("Q54 SSA15 allocation binding attention_programs=3 ssa=15 left=14 rhs=1024 nominal_q=42 "
                 "physical_shift=512 physical_steps=2 index=%u exact_eof=1\n", q54_ssa15_index);
+    std::fflush(stdout);
     // The context and its initialized tables predate both arms. Track from
     // here, before creating the local key and source, with no parsed plan live.
     // Any free of older, unregistered backing during an arm is a refusal.
@@ -2678,6 +2682,16 @@ void drop_q54_allocation_owner(const CryptoContext<DCRTPoly>& context, const Cry
     check_q54_attention_owner(context, params, tag, value, {q - 1, 1});
 }
 
+void retire_q54_allocation_publication(Ciphertext<DCRTPoly>& value, const char* diagnostic) {
+    // The weak witness retains the charged control block even after expiry.
+    {
+        const std::weak_ptr<CiphertextImpl<DCRTPoly>> publication_owner = value;
+        value.reset();
+        require(publication_owner.expired(), diagnostic);
+    }
+    alloc::require_retired(alloc::Arm::split);
+}
+
 void check_q54_product_allocation(const CryptoContext<DCRTPoly>& context, const CryptoParametersCKKSRNS& params,
                                   const std::string& tag, const EvalKey<DCRTPoly>& key,
                                   const Q54AllocationSite& site) {
@@ -2756,10 +2770,7 @@ void check_q54_product_allocation(const CryptoContext<DCRTPoly>& context, const 
     check_q54_live_limbs(c0, c1);
     const auto publication = alloc::end_step();
     const auto peak = alloc::seal(alloc::Arm::split);
-    const std::weak_ptr<CiphertextImpl<DCRTPoly>> publication_owner = published;
-    published.reset();
-    require(publication_owner.expired(), "Q54 product publication survived retirement");
-    alloc::require_retired(alloc::Arm::split);
+    retire_q54_allocation_publication(published, "Q54 product publication survived retirement");
     require(switching.limb_births >= min_switch_births &&
                 switching.peak >= alloc::fixed_bytes + ext_limbs * alloc::mib,
             "Q54 product allocation misses HYBRID extension or down coverage");
@@ -2774,6 +2785,7 @@ void check_q54_product_allocation(const CryptoContext<DCRTPoly>& context, const 
                  alignment.peak, convolution.peak, switching.peak, drop.peak, publication.peak,
                  switching.limb_births, drop.limb_births, alloc::observer_bytes, alloc::arena_bytes, alloc::evaluator_bytes,
                  alloc::persistent_rms_audit_bytes, peak + alloc::persistent_rms_audit_bytes, alloc::scratch_cap);
+    std::fflush(stdout);
 }
 
 void check_q54_drop_allocation(const CryptoContext<DCRTPoly>& context, const CryptoParametersCKKSRNS& params,
@@ -2786,7 +2798,7 @@ void check_q54_drop_allocation(const CryptoContext<DCRTPoly>& context, const Cry
     value->SetScalingFactor(params.GetScalingFactorRealBig(54 - q));
     check_q54_attention_owner(context, params, tag, value, {q, 2});
     alloc::begin(alloc::Arm::split);
-    const std::weak_ptr<CiphertextImpl<DCRTPoly>> original = value;
+    std::weak_ptr<CiphertextImpl<DCRTPoly>> original = value;
     const auto original_ids = q54_endpoint_ids(value, false);
     alloc::start_step(alloc::Phase::output);
     auto clone_owner = fork ? value->Clone() : Ciphertext<DCRTPoly>{};
@@ -2816,10 +2828,8 @@ void check_q54_drop_allocation(const CryptoContext<DCRTPoly>& context, const Cry
     }
     const auto drop = alloc::end_step();
     const auto peak = alloc::seal(alloc::Arm::split);
-    const std::weak_ptr<CiphertextImpl<DCRTPoly>> publication_owner = value;
-    value.reset();
-    require(publication_owner.expired(), "Q54 scheduled drop publication survived retirement");
-    alloc::require_retired(alloc::Arm::split);
+    original.reset();
+    retire_q54_allocation_publication(value, "Q54 scheduled drop publication survived retirement");
     // Each component rewrites Q-1 retained limbs using a fresh coefficient
     // temporary, after moving the last limb out of the polynomial.
     require(peak == std::max(clone.peak, drop.peak) && clone.limb_births == (fork ? 2 * q : 0) &&
@@ -2832,6 +2842,7 @@ void check_q54_drop_allocation(const CryptoContext<DCRTPoly>& context, const Cry
                  static_cast<unsigned>(site.edge == Q54AllocationDrop::Output),
                  clone.peak, drop.peak, alloc::persistent_rms_audit_bytes,
                  peak + alloc::persistent_rms_audit_bytes, alloc::scratch_cap);
+    std::fflush(stdout);
 }
 
 void check_q54_aligned_add_allocation(const CryptoContext<DCRTPoly>& context, const CryptoParametersCKKSRNS& params,
@@ -2863,10 +2874,7 @@ void check_q54_aligned_add_allocation(const CryptoContext<DCRTPoly>& context, co
     check_q54_live_limbs(aligned_ids[0], aligned_ids[1]);
     const auto add = alloc::end_step();
     const auto peak = alloc::seal(alloc::Arm::split);
-    const std::weak_ptr<CiphertextImpl<DCRTPoly>> publication_owner = published;
-    published.reset();
-    require(publication_owner.expired(), "Q54 aligned add publication survived retirement");
-    alloc::require_retired(alloc::Arm::split);
+    retire_q54_allocation_publication(published, "Q54 aligned add publication survived retirement");
     require(peak == std::max(alignment.peak, add.peak) && alignment.limb_births >= 2 * site.left_q,
             "Q54 aligned add allocation misses alignment or add coverage");
     require(alloc::joint_attention_scratch_fits(peak), "Q54 aligned add and retained RMS audit exceed 416 MiB scratch");
@@ -2876,6 +2884,7 @@ void check_q54_aligned_add_allocation(const CryptoContext<DCRTPoly>& context, co
                  site.ssa, site.left, site.right, site.left_q, site.right_q,
                  alignment.peak, add.peak, alignment.limb_births, add.limb_births, alloc::persistent_rms_audit_bytes,
                  peak + alloc::persistent_rms_audit_bytes, alloc::scratch_cap);
+    std::fflush(stdout);
 }
 
 void check_q54_modeled_product_allocations(const char* plan_path, const CryptoContext<DCRTPoly>& context) {
