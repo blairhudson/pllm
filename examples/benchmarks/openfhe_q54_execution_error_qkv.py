@@ -120,8 +120,9 @@ def _check_arm(arm):
             "wrong QKV drop or giant multiplicity")
 
 
-@cache
 def _profiles():
+    # The shared public profile is a NamedTuple of integer words. Each drop
+    # owns the Fractions decoded from those words for this call.
     public = parameters.public_profile()
     q = tuple(p for p, _ in public.q)
     drops = []
@@ -148,20 +149,23 @@ def _digits(public, towers):
 
 
 @cache
-def _numerator(towers):
-    public, _, _ = _profiles()
+def _numerator_bytes(towers):
+    public = parameters.public_profile()
     digit = sum(_digits(public, towers))
     # Bound the P lift at the switch's destination root, after automorphism:
     # centered tails <= C independently of the directed unsigned bias, for
     # both components. Only the second component multiplies the secret.
     bias = routed._bias_radii()
     radii = {b: _bound(digit + (1 + base.S) * (CAP + b)) for b in set(bias)}
-    result = np.array([radii[b] for b in bias])
-    result.setflags(write=False)
-    return result
+    return np.array([radii[b] for b in bias], dtype="<f8").tobytes()
 
 
-@cache
+def _numerator(towers):
+    # New view on immutable bytes: callers cannot re-enable writes or
+    # change the shape of another replay's view.
+    return np.frombuffer(_numerator_bytes(towers), dtype="<f8")
+
+
 def _orbits():
     physical = np.arange(ORBIT)
     exponents = 2 * np.array(residual._slot_roots(N)) + 1
@@ -263,7 +267,6 @@ def _dense(rows, prefix, box, table, projections, cosine, sine):
     return diags[1], clear.reshape(2, PERIOD), pre_bias.reshape(2, PERIOD), slots_v
 
 
-@cache
 def _switches(arm):
     _check_arm(arm)
     _, gamma, output = _profiles()

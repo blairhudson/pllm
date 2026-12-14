@@ -41,6 +41,43 @@ def test_physical_scales_digits_and_directed_keys():
         assert chain <= F(float(stock[7][root]))
 
 
+@pytest.mark.parametrize("field", ["product", "scale", "metadata_after"])
+def test_drop_fractions_are_caller_owned(field, monkeypatch):
+    clean_public, *clean = qkv._profiles()
+    public, *drops = qkv._profiles()
+    assert public == clean_public and drops == clean
+    for drop in drops:
+        value = getattr(drop, field)
+        monkeypatch.setattr(value, "_numerator", 2 * value.numerator)
+    assert drops != clean
+    assert qkv._profiles() == (clean_public, *clean)
+    for drop in clean:
+        assert drop.scale == clean_public.scale(drop.towers - 1)
+
+
+@pytest.mark.parametrize("towers", [45, 46])
+def test_numerator_views_share_only_readonly_bytes(towers):
+    baseline = qkv._numerator(towers)
+    values = qkv._numerator(towers)
+    assert values is not baseline and type(values.base) is bytes and values[0] > 0
+    with pytest.raises(ValueError, match="WRITEABLE"):
+        values.setflags(write=True)
+    np.testing.assert_array_equal(qkv._numerator(towers), baseline)
+
+
+def test_switch_work_arrays_and_orbit_cannot_change_warm_raw_bounds():
+    baseline = qkv.replay()
+    babies, giants = qkv._switches(qkv.RAW)
+    assert babies[1].any() and giants.any()
+    babies[1].fill(0)
+    babies[-1] = np.zeros(qkv.ORBIT)
+    giants.fill(0)
+    slots = qkv._orbits()
+    slots.setflags(write=True)
+    slots[:] = 0
+    assert qkv.replay() == baseline
+
+
 @pytest.mark.parametrize(("arm", "changes", "error"), [
     (qkv.STOCK, {"baby_step": -4}, "direction"),
     (qkv.RAW, {"giant_step": -32}, "direction"),

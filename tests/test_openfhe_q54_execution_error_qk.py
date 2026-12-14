@@ -114,35 +114,28 @@ def test_replay_rejects_stale_provider_and_readme(report, tmp_path, monkeypatch)
         qk.replay()
 
 
-def test_returned_diagnostics_and_legacy_switch_arrays_do_not_alias_replay(report, monkeypatch):
+def test_returned_diagnostics_do_not_alias_replay(report, monkeypatch):
     operand = report.phases[0].queries[0]
     baseline = operand.dense.raw_baby.as_integer_ratio()
-    qkv = qk.QKV
-    # Simulate a caller mutating a prior result and a consumer of legacy
-    # qkv._switches mutating its cached arrays. Neither may alter this replay.
     monkeypatch.setattr(operand.dense.raw_baby, "_numerator", 0)
-    cached_baby = qkv._switches(qkv.RAW)[0][1]
-    original = cached_baby.copy()
-    try:
-        cached_baby.fill(0)
-        fresh = qk.replay()
-    finally:
-        cached_baby[:] = original
+    fresh = qk.replay()
     assert fresh.phases[0].queries[0].dense.raw_baby.as_integer_ratio() == baseline
     assert fresh.eager_key_radius == report.eager_key_radius
 
 
-def test_changed_legacy_switch_numerator_is_refused():
-    values = qk.QKV._numerator(45)
-    original = values[0]
-    values.setflags(write=True)
-    try:
-        values[0] = 0
-        with pytest.raises(ValueError, match="cached QKV switch numerator differs"):
-            qk.replay()
-    finally:
-        values[0] = original
-        values.setflags(write=False)
+def test_gamma_drop_mutations_cannot_flip_the_query_gate(monkeypatch):
+    def mutate_gamma():
+        _, gamma, _ = qk.QKV._profiles()
+        # Keep gain unchanged but halve the normalized rounding charge.
+        monkeypatch.setattr(gamma.product, "_numerator", 2 * gamma.product.numerator)
+        monkeypatch.setattr(gamma.scale, "_numerator", 2 * gamma.scale.numerator)
+
+    mutate_gamma()
+    first = qk.replay(14275)
+    assert ceil(first.query_radius * 10**12) == 2500139
+    assert first.query_radius > qk.QUERY_GATE and not first.eager_passes
+    mutate_gamma()
+    assert qk.replay(14275) == first
 
 
 @pytest.mark.parametrize("component, other_phase", [(0, 2), (1, 0), (3, 2)])

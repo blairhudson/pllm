@@ -281,16 +281,6 @@ def _raw_charges(box, diagonals, pre_bias, gamma, output, switches):
     return terms, all_root_error
 
 
-def _fresh_switches():
-    # The shared dense wrap helper also consumes these cached numerators.
-    # Read-only ndarray flags are reversible; refuse corrupted inputs before
-    # using them and rebuild the mutable baby/giant work arrays each replay.
-    for towers in (45, 46):
-        require(np.array_equal(QKV._numerator(towers), QKV._numerator.__wrapped__(towers)),
-                "cached QKV switch numerator differs from public derivation")
-    return QKV._switches.__wrapped__(QKV.RAW)
-
-
 def _route_inputs(rows, prefix, head, slots):
     query = head is not None
     lane = head if query else 0
@@ -490,7 +480,7 @@ def replay(secret_cap=SECRET_CAP):
     QKV.parameters.check_profile(public)
     transition, switch = _profile(public)
     source_scale = public.scale(44)
-    switches = _fresh_switches()
+    switches = QKV._switches(QKV.RAW)
     staged, binding, skip = U._generated_composition_operands()
     candidate = U._checked_generated_candidate(staged, binding, skip)
     cosine, sine = U.default_rotary_coefficients(np.asarray(U.POSITIONS), U.FEATURES, U.THETA)
