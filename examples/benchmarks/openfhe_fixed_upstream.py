@@ -1129,6 +1129,11 @@ _Q54_DELAYED_SPOOL_EVENTS = (
 # buffers and pacer metadata. Reserve the full increment before preparation.
 _Q54_WAN_PIPE_EXTRA_BYTES = 2 << 20
 _Q54_WAN_ROLES = ("client", "evaluator")
+# Mode 8 forward: 317 admission/epoch bytes, 9 keys (296 MiB + 72 bytes
+# each), and 3 source/skip pairs (2 MiB × (54 + 20) + 16 + 66 bytes).
+# Reverse: 351 offer/ACK bytes, 3 reply triples (2 MiB × (20 + 10 + 2)
+# + 24 bytes), and a 55-byte transcript.
+_Q54_WAN_DIRECTED_BYTES = {"client->evaluator": 3_258_975_419, "evaluator->client": 201_327_070}
 
 
 def _delayed_comparison_buffers():
@@ -1431,8 +1436,10 @@ def _q54_pipe_wan_report(sample):
     assignments = {role: role for role in _Q54_WAN_ROLES}
     _check_native_sample(sample, BENCHMARK_WAN, assignments)
     links = sample["directed_stream_bytes"]
-    if set(links) != {"client->evaluator", "evaluator->client"} or any(size <= 0 for size in links.values()):
+    if set(links) != _Q54_WAN_DIRECTED_BYTES.keys() or any(size <= 0 for size in links.values()):
         raise ValueError("generated Q54 pipe WAN requires positive counts on exactly both directed links")
+    if links != _Q54_WAN_DIRECTED_BYTES:
+        raise ValueError("generated Q54 pipe WAN counts differ from exact Mode 8 wire lengths")
     parties = sample["parties"]
     return {
         "schema": "pllm.openfhe_q54_pipe_wan.v1",

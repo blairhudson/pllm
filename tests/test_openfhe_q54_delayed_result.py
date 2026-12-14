@@ -1,4 +1,3 @@
-import asyncio
 import errno
 import json
 import os
@@ -19,7 +18,7 @@ from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks import openfhe_six_row_comparison as comparison
 from pllm.deployment.wan import BENCHMARK_WAN
-from pllm.runtime import benchmark_resources, host_swap
+from pllm.runtime import benchmark_resources, host_swap, native_wan
 from pllm.runtime.benchmark_resources import ExecutionResourceScope
 from pllm.runtime.native_wan import SharedPacer
 
@@ -492,6 +491,7 @@ def comparison_frame():
     (True, None, None),
     (True, "missing_reply", "positive counts on exactly both directed links"),
     (True, "extra_link", "positive counts on exactly both directed links"),
+    (True, "wrong_length", "counts differ from exact Mode 8 wire lengths"),
     (True, "nonconserving", "link conservation failed"),
     (True, "publication", "failed publication"),
 ])
@@ -552,15 +552,23 @@ def test_supervised_delayed_uses_owned_admission_and_stages_privately(
             assert type(pacer) is SharedPacer and pacer.conditions is BENCHMARK_WAN
             assert pacer.links == {}
 
-            async def pace():
-                # Synthetic ledger bytes; this test does not model native wire geometry.
-                await pacer.reserve("client", "evaluator", 71)
-                if fault != "missing_reply":
-                    await pacer.reserve("evaluator", "client", 53)
-                if fault == "extra_link":
-                    await pacer.reserve("client", "client", 1)
+            now = pacer.started
+            monkeypatch.setattr(native_wan, "time", SimpleNamespace(monotonic=lambda: now))
 
-            asyncio.run(pace())
+            def pace(source, destination, size):
+                nonlocal now
+                while size:
+                    chunk = min(native_wan.CHUNK_BYTES, size)
+                    now += 0.004  # Enough for a burst on both access ports.
+                    assert pacer.try_reserve(source, destination, chunk) == 0
+                    size -= chunk
+
+            # Wrong-length case conserves bytes, including the grand total.
+            pace("client", "evaluator", 3_258_975_419 + (fault == "wrong_length"))
+            if fault != "missing_reply":
+                pace("evaluator", "client", 201_327_070 - (fault == "wrong_length"))
+            if fault == "extra_link":
+                pace("client", "client", 1)
             if fault == "nonconserving":
                 snapshot = pacer.snapshot
                 monkeypatch.setattr(pacer, "snapshot", lambda: dict(snapshot(), total_stream_bytes=1))
@@ -637,9 +645,13 @@ def test_supervised_delayed_uses_owned_admission_and_stages_privately(
             )
             assert network["excluded"] == ["local client fixture", "local provider plan", "local decoded result"]
             assert network["latency_emulated"] is False and network["elapsed_seconds"] > 0
-            assert network["directed_stream_bytes"] == {"client->evaluator": 71, "evaluator->client": 53}
-            assert network["total_stream_bytes"] == network["client_stream_bytes"] == 124
-            assert network["conservation"] == {"verified": True, "upload_bytes": 124, "download_bytes": 124}
+            assert network["directed_stream_bytes"] == {
+                "client->evaluator": 3_258_975_419, "evaluator->client": 201_327_070,
+            }
+            assert network["total_stream_bytes"] == network["client_stream_bytes"] == 3_460_302_489
+            assert network["conservation"] == {
+                "verified": True, "upload_bytes": 3_460_302_489, "download_bytes": 3_460_302_489,
+            }
             for party in network["parties"].values():
                 assert party["upload"]["bytes_per_second"] == 5_000_000
                 assert party["download"]["bytes_per_second"] == 12_500_000
@@ -651,7 +663,7 @@ def test_supervised_delayed_uses_owned_admission_and_stages_privately(
     else:
         with pytest.raises((RuntimeError, ValueError), match=message):
             run()
-        if fault in ("missing_reply", "extra_link", "nonconserving"):
+        if fault in ("missing_reply", "extra_link", "wrong_length", "nonconserving"):
             assert "assessed" in events and "staged" not in events
         elif fault != "publication":
             assert "assessed" not in events and "staged" not in events
