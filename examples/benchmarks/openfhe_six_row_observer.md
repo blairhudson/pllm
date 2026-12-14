@@ -9,8 +9,8 @@ error, authenticated execution, or protected residual proof is inferred.
 ## Generated qualification command
 
 Run only on the approved Darwin host with a fresh, detached source root at
-commit `f75c4b81eff87ad602e43206d75f448bda1e9c97`, tree
-`bc7467502f0eea3db1076b7789b6f31593cb272e`. Use its ordinary Git files in place.
+commit `720503ba677375546af56473e2852db24bfb7720`, tree
+`a238faa3ace72faa692955f934f369c4fedb26cb`. Use its ordinary Git files in place.
 The v2 early-reduction upstream serializer has SHA-256
 `8403be3c7bc345d7837920765c0fd61a94a5874c16ab3a4db18590117a5201fd`.
 Baseline RMS and attention peak live-tower counts are 634 and 402 in each phase.
@@ -27,7 +27,7 @@ launcher pinned below, the generated command (once authorized) is:
 
 ```sh
 PYTHON_BIN=/Users/blairhudson/workspace/pllm/.venv/bin/python
-LAUNCHER_SHA256=8cfb644c632d3a2cd9b40f5667dbb6aba724003ff82029dbb9dd5fd54414a59e
+LAUNCHER_SHA256=067ffdb0913c664c1fb73b02036c0200b2e2a31f8fb3fefa27f5e9840bedbc73
 if printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >/dev/null 2>&1; then
   /usr/bin/env -i PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
@@ -351,6 +351,26 @@ At prefix 6, the uniform bound charges `7.287e-6` for mask leakage and
 zero leaves `1.064e-5` with RMS error included. Neither arm certifies
 all prefixes. This is a conditional error budget for a proposed schedule,
 not an observed encrypted error.
+
+At `720503ba`, append `--raw-prefix` to the command above to retain V at
+Q25/2 and divide an independent copy of each prefix once for SSA2. Add
+`--structured-masks` to count leakage by physical source slot, including
+all replicas, both repeat legs and global error even at clear zeros.
+With incoming RMS error included, the same `1e-15` units give:
+
+| Raw V prefix | Prefix 4 | Prefix 5 | Prefix 6 |
+| --- | ---: | ---: | ---: |
+| Uniform masks | 13075747580 | 15018754083 | 16961760585 |
+| Physical support, nearest encoding | 9918642393 | 9918926939 | 9918927777 |
+
+All 90/66/64 centered checks retain at least 984 bits of headroom.
+The second row fits by just 0.81% at prefix 6. It assumes the clear KV
+support of the post-bias projection and mask error at most `4096/A25`
+at every root. Exact nearest rounding in the degree-8192 subring would
+suffice; the stock encoder still needs checking. The CPU custody model
+at `326fd69f` adds 2 MiB of KV storage and keeps the 274/430 tower peak.
+Strict scratch still exceeds its limit (502.75/416 MiB). These results
+do not qualify native prefix ownership, encrypted accuracy or the suffix.
 
 ## Six-row comparison fixture on main
 
