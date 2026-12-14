@@ -65,17 +65,69 @@ class Level:
 @dataclass(frozen=True)
 class Owner:
     ssa: int  # Birth is allocation at this SSA (0 is fresh input).
-    last: int  # Retire after allocation/drop here; 73 hands off the terminal.
+    last: int  # Retire after this step; terminal handoff is one past the final SSA.
     before: Level
     after: Level
 
 
 @dataclass(frozen=True)
+class AlignmentClone:
+    edge: str
+    source: int
+    source_towers: int
+    target_towers: int
+
+
+@dataclass(frozen=True)
+class LiveStep:
+    ssa: int
+    operands: tuple[int, ...]
+    held: tuple[int, ...]  # SSA owners live before allocating this result.
+    post_towers: int
+    pre_towers: int
+    alignment: AlignmentClone | None = None
+
+    @property
+    def clone_towers(self):
+        return self.pre_towers + (self.alignment.source_towers if self.alignment else 0)
+
+    @property
+    def values(self):
+        return len(self.held) + 1
+
+    @property
+    def clone_values(self):
+        return self.values + (self.alignment is not None)
+
+
+@dataclass(frozen=True)
 class Ledger:
     owners: tuple[Owner, ...]
-    energy_peak: int
-    post_peak: int
-    pre_peak: int
+    steps: tuple[LiveStep, ...]
+
+    @property
+    def energy_peak(self):
+        return max(step.post_towers for step in self.steps[:CUT + 1])
+
+    @property
+    def post_peak(self):
+        return max(step.post_towers for step in self.steps)
+
+    @property
+    def pre_peak(self):
+        return max(step.pre_towers for step in self.steps)
+
+    @property
+    def clone_peak(self):
+        return max(step.clone_towers for step in self.steps)
+
+    @property
+    def value_peak(self):
+        return max(step.values for step in self.steps)
+
+    @property
+    def clone_value_peak(self):
+        return max(step.clone_values for step in self.steps)
 
 
 def _dependencies(record):
@@ -83,22 +135,30 @@ def _dependencies(record):
     return (left, rhs) if op in (0, 1) else (left,)
 
 
-def _last_uses(records):
-    last = [-1] * len(records) + [len(records) + 1]
+def _uses(records):
+    uses = [[] for _ in range(len(records) + 1)]
     for ssa, record in enumerate(records, 1):
         for index in _dependencies(record):
             require(0 <= index < ssa, "invalid RMS dependency")
-            last[index] = ssa
-    require(min(last) >= 0, "unused RMS owner")
-    return tuple(last)
+            uses[index].append(ssa)
+    require(all(uses[:-1]), "unused RMS owner")
+    return tuple(tuple(sites) for sites in uses)
+
+
+def _last_uses(records):
+    return tuple(sites[-1] for sites in _uses(records)[:-1]) + (len(records) + 1,)
 
 
 def _drop_gain(public, n):
     return 1 + public.product_drift(n)
 
 
-def _states(records, public, drops):
+def _states(records, public, drops, *, delayed_gamma=False):
     require(drops in ((SQUARE,), (CUT,)), "wrong energy drop site or multiplicity")
+    terminal = len(records)
+    if delayed_gamma:
+        require(terminal > REJOIN and records[-1] == (3, terminal - 1, 0),
+                "wrong RMS gamma handoff operation")
     scale = public.scale(54)
     raw = Level(54, 2, scale**2, public.big(54))
     prime = public.q[53][0]
@@ -126,35 +186,96 @@ def _states(records, public, drops):
             before = Level(n, 2, scale**2, public.big(n))
         else:
             before = Level(n, 1, scale, scale)
-        reduction = ssa in drops or (ssa > CUT and op in (1, 3))
+        reduction = (ssa in drops or (ssa > CUT and op in (1, 3))) and not (
+            delayed_gamma and ssa == terminal
+        )
         if reduction:
             scale = public.scale(n - 1)
             after = Level(n - 1, 1, scale, scale)
         else:
             after = before
         states.append((before, after))
-    require(states[CUT][1].towers == 53 and states[REJOIN][1].towers == 52
-            and states[-1][1].towers == U.RMS_TOWERS, "wrong RMS rejoin or terminal")
+    require(states[CUT][1].towers == 53 and states[REJOIN][1].towers == 52,
+            "wrong RMS rejoin or terminal")
+    if delayed_gamma:
+        n = U.RMS_TOWERS + 1
+        scale = public.scale(n)
+        gamma = Level(n, 2, scale**2, public.big(n))
+        require(states[-2][1] == Level(n, 1, scale, scale) and states[-1] == (gamma, gamma),
+                "wrong raw RMS gamma handoff state")
+    else:
+        require(states[-1][1].towers == U.RMS_TOWERS, "wrong RMS rejoin or terminal")
     return tuple(states)
 
 
-def _ledger(records, states, last):
+def _ledger(records, states, last, *, delayed_gamma=False):
     require(last == _last_uses(records), "stale RMS owner lifetimes")
     owners = tuple(Owner(ssa, end, *state) for ssa, (end, state) in enumerate(zip(last, states, strict=True)))
+    terminal = len(records) if delayed_gamma else 72
+    result = owners[-1]
+    require(result.ssa == terminal
+            and (result.after.towers, result.after.degree) == (U.RMS_TOWERS + delayed_gamma, 1 + delayed_gamma)
+            and (not delayed_gamma or result.before == result.after),
+            "unexpected terminal RMS owner state")
     live = {0}
-    energy = post = pre = 54
+    steps = [LiveStep(0, (), (), owners[0].after.towers, owners[0].before.towers)]
     for owner in owners[1:]:
         ssa = owner.ssa
-        require(set(_dependencies(records[ssa - 1])) <= live, "RMS operand retired before use")
+        operands = _dependencies(records[ssa - 1])
+        require(set(operands) <= live, "RMS operand retired before use")
+        alignment = None
+        if len(operands) == 2:
+            left, right = (owners[index].after for index in operands)
+            if left.towers != right.towers:
+                require(left.degree == right.degree == 1, "RMS alignment needs canonical inputs")
+                if left.towers > right.towers:
+                    alignment = AlignmentClone("left", operands[0], left.towers, right.towers)
+                else:
+                    alignment = AlignmentClone("right", operands[1], right.towers, left.towers)
         held = sum(owners[index].after.towers for index in live)
-        post = max(post, held + owner.after.towers)
-        pre = max(pre, held + owner.before.towers)
-        if ssa <= CUT:
-            energy = max(energy, held + owner.after.towers)
+        steps.append(LiveStep(ssa, operands, tuple(sorted(live)), held + owner.after.towers,
+                              held + owner.before.towers, alignment))
         live.add(ssa)
         live = {index for index in live if owners[index].last > ssa}
-    require(live == {72}, "unexpected terminal RMS owners")
-    return Ledger(owners, energy, post, pre)
+    require(live == {terminal}, "unexpected terminal RMS owners")
+    return Ledger(owners, tuple(steps))
+
+
+def audit_delayed_rms_liveness(plan, *, rms_rescale=1):
+    """Audit a packed refined RMS plan with delayed energy and projection-owned gamma drops.
+
+    Charge two-component SSA owners through their final read, the unreduced
+    result, and one full source-basis clone for each mixed-level binary op
+    (including right alignments). Full clone overlap conservatively combines
+    allocation before trim with the result before reduction, even if those
+    stages are disjoint or the clone becomes the result in place. Plaintexts,
+    keys, external owners, extra product components, and kernel/allocator
+    scratch are outside this logical model. In particular, the baseline
+    native delayed RMS path admits left alignments only.
+    """
+    require(type(rms_rescale) is int and rms_rescale in (1, 4), "unsupported RMS liveness rescale")
+    label = "Q54 refined RMS liveness"
+    quote = U._packed_admission(plan, label, (U.Q,), U.RMS_TOWERS,
+                                operation_cap=U._RMS_OPERATIONS, tower_cap=U._RMS_LIVE_TOWERS)
+    records = tuple(unpack_from("<HHH", record) for record in U._audit_packed_wire(plan, label))
+    scale_ssa, terminal = (6, 101) if rms_rescale == 1 else (4, 102)
+    require(len(records) == terminal, "wrong refined RMS operation count")
+    _route(records)
+    uses = _uses(records)
+    require(records[-2] == (1, scale_ssa, terminal - 2)
+            and uses[4] == ((5, 5) if rms_rescale == 1 else (5, 5, terminal - 1))
+            and uses[6] == ((7, 7, terminal - 1) if rms_rescale == 1 else (7, 7)),
+            "wrong refined RMS final multiply operands or gain lifetimes")
+    public = parameters.public_profile()
+    states = _states(records, public, (CUT,), delayed_gamma=True)
+    ledger = _ledger(records, states, _last_uses(records), delayed_gamma=True)
+    require(ledger.steps[-2].alignment == AlignmentClone("left", scale_ssa, 54, 47),
+            "wrong refined RMS final left alignment")
+    require(ledger.value_peak == quote["live_values"], "refined RMS SSA value quote differs")
+    require(ledger.clone_peak <= U._RMS_LIVE_TOWERS and ledger.clone_value_peak <= U._LIVE_VALUES,
+            f"refined RMS clone liveness {ledger.clone_value_peak}/{U._LIVE_VALUES} values, "
+            f"{ledger.clone_peak}/{U._RMS_LIVE_TOWERS} towers")
+    return ledger
 
 
 def _orbit():
