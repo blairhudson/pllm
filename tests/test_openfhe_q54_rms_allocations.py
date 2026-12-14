@@ -121,7 +121,7 @@ def test_native_rms_selector_observes_stock_calls_and_reports_partition_separate
         "check_q54_rms_serial_drop(start, finish, step, tails)", "reduced_ids = q54_endpoint_ids(product)",
         "cover(product, reduced_ids)", "check_q54_rms_partition({import_finished, start, finish}, step, reduced_ids,",
         "product_sample.resident_limb_bytes, RmsCapControl::Hybrid,",
-        "replay_drop(journal, window, measurement, product_ids, output)",
+        "[&raw = product_ids]", "replay_drop(journal, window, measurement, raw, output)",
         "values[56] = std::move(product)", "retire(44)",
         "alloc::require_retired(alloc::Arm::rms)", "alloc::disable()",
     )

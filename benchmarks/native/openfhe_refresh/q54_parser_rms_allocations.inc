@@ -434,8 +434,8 @@ void check_q54_rms_allocations(const char* plan_path, const CryptoContext<DCRTPo
     cover(product, reduced_ids);
     const auto drop_sample = check_q54_rms_partition({import_finished, start, finish}, step, reduced_ids,
         product_sample.resident_limb_bytes, RmsCapControl::Hybrid,
-        [&](const auto& journal, const auto& window, const auto& measurement, const auto& output) {
-            return rms_partition::replay_drop(journal, window, measurement, product_ids, output);
+        [&raw = product_ids](const auto& journal, const auto& window, const auto& measurement, const auto& output) {
+            return rms_partition::replay_drop(journal, window, measurement, raw, output);
         });
     expect_refusal(context, "partial or aliased Q54 RMS live witness", [&] { cover(); });
 
