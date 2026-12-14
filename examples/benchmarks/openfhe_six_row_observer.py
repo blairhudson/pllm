@@ -24,8 +24,8 @@ import sys
 import time
 
 
-COMMIT = "4e94be0ee9cdcafe89acb42cb928ab0f15500381"
-TREE = "157aed530a56b20800bd92c9c47db1f989aa00b8"
+COMMIT = "fba01712c97723d161a0be946ae09ad31058d946"
+TREE = "5e56556209be1c5be773e6a52155f6e5f1ae8d53"
 PYTHON = "7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d"
 VENV_CFG = "7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545"
 OBSERVER = "3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f"
@@ -44,15 +44,49 @@ MODULES = {
     "examples.benchmarks.openfhe_fixed_tail":
         "deb40ce38a12237a4776b529b23446d7ec145ed3d59d379bedb65322020d0188",
     "examples.benchmarks.openfhe_fixed_upstream":
-        "3f432e9186419a24ba44b472326e319335985a7a5f35d6d5cea5355da020d2ff",
+        "8403be3c7bc345d7837920765c0fd61a94a5874c16ab3a4db18590117a5201fd",
     "examples.benchmarks.openfhe_six_row_comparison":
-        "850106f1c575cacef07ff257fe2d742fede47bba278da17420fbb3ee47fc469e",
+        "d7d75034f57e9322789a52440043a3697bb722bc4b9b3cc2f36f1b2a8e032505",
     "examples.benchmarks.openfhe_six_row_observer":
-        "3fbe831a5a588ff5c622930a8300c1e427d2c5d4486d35eae09e82c397267f7b",
+        "db3421800f2380ff1c166a4a4c65f674e2eb93a7d0b55db4a4a8756dd353412f",
     "examples.benchmarks.openfhe_q54_coefficient_bounds":
         "a43e50278b4337085f1ce8f16f222fa154aca270cb9d5aa46fb265fbda5400e5",
+    "examples.benchmarks.openfhe_q54_execution_error":
+        "1a64222928f2055cfa80260104aa94bc393ef01c1e2b111fb4184a62c2c0e4d2",
+    "examples.benchmarks.openfhe_q54_execution_error_energy":
+        "be08dd666850b8ab6776ce2e8547a797b6b0ef9956686bf69bdb285a89ec9c26",
     "examples.benchmarks.openfhe_q54_execution_error_parameters":
         "dacac91ac98833dcfc588d78ad08ad6101293b90078113b364a5a442e7439e34",
+    "examples.benchmarks.openfhe_q54_execution_error_prefix":
+        "df096596e72ae8807a36ff01f03780e07b4d1b418e8c3c3c500243f510210c54",
+    "examples.benchmarks.openfhe_q54_execution_error_qkv":
+        "c226d815f712b28ad66136a77da19cb95ba419a9f391440ed383468dcd6e38a3",
+    "examples.benchmarks.openfhe_q54_execution_error_reciprocal":
+        "7f756e7b53b69e9440da0ea3135544ac24cf744b0ffd24170e15a9b6258bad42",
+    "examples.benchmarks.openfhe_q54_execution_error_repack":
+        "e5e00ba5ddaeebc890e6ed75caa4b6ac07496bf43c78bd6cbe2560233dd4a64e",
+    "examples.benchmarks.openfhe_q54_execution_error_repeat":
+        "27b1d58f53019b82788460de1a3a178c4b13ab9b12c2cb04acec47f53c758fd7",
+    "examples.benchmarks.openfhe_q54_execution_error_residual":
+        "edc3b2cd975690251680bc4979e40caeaa2d260af6e09c9fddb9a81ac83c5fe5",
+    "examples.benchmarks.openfhe_q54_execution_error_rms_events":
+        "bef22426c83770eeff7f75e794fc96cf2a16fb84430c95feb453325619bc9b6f",
+    "examples.benchmarks.openfhe_q54_execution_error_rms_residual":
+        "3cf565843fe073fd04fe56355b06411ecf2275ace2f1216db44639d03b831cfe",
+    "examples.benchmarks.openfhe_q54_execution_error_rms_route":
+        "859e0f61d86601b1aa252520d356136163a3f821260b379be7adfb1ad46b22ec",
+    "examples.benchmarks.openfhe_q54_execution_error_routed":
+        "aaacab8c973151faf445a9c3bc15c1a0728687006b8874309101c98f8d9e8261",
+    "examples.benchmarks.openfhe_q54_execution_error_score":
+        "ce1d4913b92d88819126da5fad39e98ca93cf32725b6e9ada58f7ba997f00faf",
+    "examples.benchmarks.openfhe_q54_execution_error_window":
+        "a103aa53dfb97a16d71738a9f14886a37131a8012a6132d1bd75247cf2000ffc",
+    "examples.benchmarks.openfhe_q54_execution_error_wrap":
+        "64ad8807020f385f8a4f5aff210f8d994ecce4ce4ae7359a1b95e6dcaf4e511e",
+    "examples.benchmarks.openfhe_q54_measurement":
+        "cfeb5cc5d4f66352d79c3836c04e6f55f932e109061b95bcce928deb3bdba43c",
+    "examples.benchmarks.openfhe_q54_measurement_parity":
+        "5c6e7c963d895f36c188e70b1d1743c1b03d8fbd06de3240173e20cbb511ec86",
     "examples.benchmarks.openfhe_q54_error_bound":
         "7f5125f07590f526d4fcf2d0ee75b7b3554b265db48b2dc9d37360e1346d179c",
     "examples.benchmarks.openfhe_q54_lift_bound":
@@ -62,7 +96,7 @@ MODULES = {
     "examples.benchmarks.openfhe_post_rms_domain_control":
         "489691152dd3e66af34c2948b560443f5481a1e94638cf9099b872287909bcde",
     "examples.benchmarks.openfhe_post_rms_replacement_control":
-        "830f832e2b63ce8cec3a9b3e61a83eb372ddb099f1345792f0675eed38f29c38",
+        "170faae7f8a16bec5fed0961d80aeec20719d0260c6e934b7e8590a79ca62516",
     "examples.benchmarks.openfhe_post_mlp_gain":
         "1ea8ae473419df3acba8aafece046ccef4baf0f82502b4351c489ce2d7341c64",
     "examples.benchmarks.openfhe_packed_schedule":
@@ -70,13 +104,13 @@ MODULES = {
     "examples.benchmarks.openfhe_refresh_roles":
         "f9d65743eb910b9d492031fedf311bdd48e1b271a0d4172f19d0e846e651f302",
     "examples.benchmarks.qwen_ckks_rms_norm":
-        "fb3bb46079ad8b03da12cea8d799ba59cced6d38f8e24891b2d6841e7f4660a5",
+        "3bc5704df5a7a76f6daaa4619040923fbe230e3fc7dd7c875f0ec9ae05095af4",
     "pllm.runtime.benchmark_resources":
         "836840c05e9a80297aa584f00357f7a856730ac4229284780f6431959b5d4b9d",
     "pllm.runtime.ckks_diagonal_chain":
         "6695dffa967c4c58b0bd2e0f71731c61c67a961178ccfcf54b34febac7adabb1",
     "pllm.runtime.ckks_normalization":
-        "df5aba51b5f479445cb98c1bb4296bee93460b6bb886e5de2c16a73fa2f2fb82",
+        "563d6ffcf5e8e0e5770b91fa894560898f74b2b5bd8a96b5b9cb5d0f3b012522",
     "pllm.runtime.ckks_softmax":
         "1676c9f68e0d0d065074dfb79fbbb023452d9787efc806b893b5bb6d6db69f91",
     "pllm.runtime.host_swap":
