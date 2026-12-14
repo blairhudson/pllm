@@ -17,6 +17,7 @@ import pytest
 
 from examples.benchmarks import qwen_bumblebee_linear as linear
 from examples.benchmarks.qwen_bumblebee_share_handoff import QUERY_BLOCKS as BLOCKS
+from examples.benchmarks.qwen_bumblebee_share_handoff import _complete_radix_query_reply, _radix_query_input
 from examples.benchmarks import qwen_bumblebee_coefficient_pair as coefficient
 from pllm.runtime import coefficient_repacking as packing
 from pllm.runtime.framing import FrameError, decode_frame, encode_frame
@@ -281,6 +282,8 @@ def _decode_provider(peer, terminal, weights, rotation, fault, *, consume=None, 
         rotated = (masks if operation is not None else linear._rotate_codes(masks, *rotation)).astype(linear.SHARE_DTYPE)
         if consume is None:
             terminal.send_bytes(rotated.tobytes())
+        elif radix_product is not None:
+            return _complete_radix_query_reply(consume, rotated)
         else:
             return consume(rotated)
 
@@ -346,6 +349,8 @@ def _decode_client(peer, terminal, inputs, rotation, bias_codes, fault, *, consu
         if consume is None:
             terminal.send_bytes(NOISE.pack(*noise) + rotated.tobytes())
         else:
+            if radix_product is not None:
+                return _complete_radix_query_reply(consume, rotated, tuple(noise))
             if operation is not None:
                 return consume(rotated, tuple(noise))
             return consume(rotated)
@@ -484,7 +489,7 @@ async def _deliver_radix_query(join, weights, digits, sinks, resources):
         with client, provider:
             result = await asyncio.gather(
                 asyncio.to_thread(_decode_client, CountedPeer(client, 0), None,
-                                  digits[product.digits[0]], None, None, None,
+                                  _radix_query_input(digits, product), None, None, None,
                                   consume=client_sink, radix_product=product, radix_join=operation),
                 asyncio.to_thread(_decode_provider, CountedPeer(provider, 1), None, weights, None, None,
                                   consume=consume_provider, radix_product=product, radix_join=operation),

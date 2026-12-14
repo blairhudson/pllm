@@ -284,10 +284,12 @@ class RadixKVQueryPlan:
 
     kv: RadixKVPlan
     query: WideQueryPlan
+    generated_context: bool = False
+    refined_context: bool = False
 
     def __post_init__(self):
         if (type(self.kv) is not RadixKVPlan or type(self.query) is not WideQueryPlan
-                or self.query.keys != self.kv.keys):
+                or self.query.keys != self.kv.keys or (self.generated_context and self.refined_context)):
             raise ValueError("radix Q and projected KV must bind the same K schedule")
 
     @property
@@ -300,7 +302,14 @@ class RadixKVQueryPlan:
 
     def operation(self):
         return sha256(b"generated.bfv.radix255-kv-query.v1\0" + self.kv.operation()
-                      + self.query.operation()).digest()
+                      + self.query.operation()
+                      + (b"\0producer-box-context-v1" if self.refined_context else b"")).digest()
+
+    def execution_identity(self):
+        mode = ("refined-context" if self.refined_context else
+                "generated-context" if self.generated_context else "score")
+        q = self.projection
+        return mode, q.plan, q.session, q.request, self.operation()
 
     def score_operation(self):
         return f"{self.operation().hex()}.raw_qk"
@@ -310,6 +319,20 @@ class RadixKVQueryPlan:
 
     def scale_fingerprint(self):
         return sha256(b"".join(row.operation() for row in self.kv.keys) + self.operation()).hexdigest()
+
+    def context_plan(self):
+        from pllm.runtime.shared_context import ExactDecodeContext
+
+        if not self.generated_context:
+            raise ValueError("resident context requires generated-only admission")
+        return ExactDecodeContext(
+            f"{self.score_operation()}.sum", self.projection.floor_scale * self.kv.keys[0].floor_scale,
+            self.query.score_bounds, tuple(row.operation().hex() for row in self.kv.values),
+            self.kv.values[0].floor_scale, tuple(row.floor_bounds for row in self.kv.values),
+        )
+
+    def context_fingerprint(self, context):
+        return sha256(bytes.fromhex(self.scale_fingerprint()) + context.operation("context").encode()).hexdigest()
 
 
 def _check_query_residues(residues):
@@ -331,6 +354,26 @@ def radix_frame(binding, role, digits, residues, *, join=None):
             or residues.dtype != key.linear.SHARE_DTYPE or np.any(residues >= key.MODULUS)):
         raise ValueError("noncanonical radix product residues")
     return encode_frame(_radix_header(binding, role, digits, join), residues.tobytes())
+
+
+def _check_radix_reply(binding, role, digits, join, frame):
+    expected = _radix_header(binding, role, digits, join)
+    size = binding.heads * key.DIM * key.linear.SHARE_DTYPE.itemsize
+    decoded = decode_frame(frame, max_header=key.linear.SHARE_HEADER_LIMIT, max_payload=size)
+    if decoded.header != expected or type(decoded.header.get("role")) is not int or len(decoded.payload) != size:
+        raise ValueError("radix product frame binding differs")
+    residues = np.frombuffer(decoded.payload, dtype=key.linear.SHARE_DTYPE)
+    if np.any(residues >= key.MODULUS):
+        raise ValueError("noncanonical radix product residues")
+    return expected["operation"], residues
+
+
+def _radix_query_input(planes, product):
+    return planes[product.digits[0]]
+
+
+def _complete_radix_query_reply(consume, residues, *metrics):
+    return consume(residues, *metrics)
 
 
 @dataclass(frozen=True)
@@ -398,7 +441,8 @@ async def _lift_residues(binding, operation, lanes, role, residues, lift_lane):
 class NativeKeyCache:
     """Generated-only role-local centered lift and shared KV append."""
 
-    def __init__(self, compute, bindings, *, query=None, resident=None, projected_kv=None, composition=None):
+    def __init__(self, compute, bindings, *, query=None, resident=None, projected_kv=None, composition=None,
+                 context=None, context_approval=None):
         self._bindings = tuple(bindings)
         schedule = tuple((binding.phase, binding.position) for binding in self._bindings)
         raw = bool(self._bindings) and self._bindings[0].wire_kind != _KIND
@@ -421,9 +465,24 @@ class NativeKeyCache:
                 or projected_kv.keys != self._bindings or query is not None or raw_decode):
             raise ValueError("generated projected KV commitment differs")
         exact = composition or projected_kv or query
+        refined = composition is not None and composition.refined_context
+        if refined:
+            from examples.benchmarks.qwen_bumblebee_context_proof import _ContextApproval
+
+            if type(context_approval) is not _ContextApproval:
+                raise ValueError("resident context requires a claimed approval")
+            context_approval.check(composition, context)
+        else:
+            if context_approval is not None:
+                raise ValueError("unexpected resident context approval")
+            if composition is not None and composition.generated_context != (context is not None):
+                raise ValueError("resident context owner does not match generated admission")
+            if context is not None and (composition is None or context != composition.context_plan()):
+                raise ValueError("generated context does not bind the resident QK/KV composition")
         if (radix and (exact is None or compute.truncation_method != "exact"
                         or compute.preprocessing.exact_admission is None
-                        or compute.preprocessing.exact_admission.slots != exact.exact_slots())):
+                        or compute.preprocessing.exact_admission.slots != (
+                            exact.exact_slots() + (context.exact_slots() if context is not None else ())))):
             raise ValueError("radix join requires its peer-bound exact floor schedule")
         if (resident is not None) != raw_decode:
             raise ValueError("only a standalone wide decode requires a resident KV prefix")
@@ -437,7 +496,10 @@ class NativeKeyCache:
             operations += projected_kv.operation()
         scale_fingerprint = sha256(operations).hexdigest()
         if composition is not None:
-            scale_fingerprint = composition.scale_fingerprint()
+            scale_fingerprint = (composition.scale_fingerprint() if context is None
+                                 else composition.context_fingerprint(context))
+            if refined:
+                scale_fingerprint = context_approval.fingerprint
             admission = compute.preprocessing.exact_admission
             if (commitment.schedule_digest != admission.schedule_digest
                     or commitment.graph_fingerprint != admission.graph_digest):
@@ -460,6 +522,8 @@ class NativeKeyCache:
         self._retired = False
         self._query = composition or query
         self._composition = composition
+        self._context = context
+        self._context_approval = context_approval
         self._query_spent = False
         self._projected_kv = projected_kv
         self._pending_key = None
@@ -474,6 +538,8 @@ class NativeKeyCache:
                 raise ValueError("wide decode resident prefix differs")
             for tensor in self._cache.tensors():
                 tensor.values.flags.writeable = False
+        if refined:
+            context_approval.attach(compute.runtime.party)
 
     async def append(self, binding, frame, value, take_endpoint, *, client_bias=None, limb=None, digits=None):
         """Take one native endpoint per lane; the dealer receives no residue."""
@@ -586,6 +652,8 @@ class NativeKeyCache:
 
     async def consume_kv_reply(self, phase, position, residues, product, take_endpoint, *, client_bias=None):
         """Owned BFV sink after role-local masked reply validation."""
+        if self._context_approval is not None:
+            self._context_approval.require_pair()
         plan = self._projected_kv
         if plan is None:
             raise ValueError("generated projected KV owner unavailable")
@@ -638,15 +706,7 @@ class NativeKeyCache:
             raise ValueError("invalid staged radix product order or frame")
         if digits != RADIX_PRODUCTS[-1] and client_bias is not None:
             raise ValueError("radix bias is accepted only on the final product")
-        expected = _radix_header(binding, role, digits, join)
-        size = binding.heads * key.DIM * key.linear.SHARE_DTYPE.itemsize
-        decoded = decode_frame(frame, max_header=key.linear.SHARE_HEADER_LIMIT, max_payload=size)
-        if decoded.header != expected or type(decoded.header.get("role")) is not int or len(decoded.payload) != size:
-            raise ValueError("radix product frame binding differs")
-        residues = np.frombuffer(decoded.payload, dtype=key.linear.SHARE_DTYPE)
-        if np.any(residues >= key.MODULUS):
-            raise ValueError("noncanonical radix product residues")
-        operation = expected["operation"]
+        operation, residues = _check_radix_reply(binding, role, digits, join, frame)
         lanes = tuple((bound, binding.lift_scale) for bound in binding.weight_limb_bounds[digits[1]])
         words = await _lift_residues(binding, operation, lanes, role, residues,
                                      lambda *lane: self._lift_lane(take_endpoint, *lane))
@@ -662,6 +722,8 @@ class NativeKeyCache:
 
     async def consume_query(self, binding, role, residues, take_endpoint, *, client_bias=None, digits=None):
         """Lift a complete local BFV Q cohort and score against its committed K."""
+        if self._context_approval is not None:
+            self._context_approval.require_pair()
         if self._busy or self._retired:
             raise ValueError("generated Q owner unavailable")
         self._busy = True
@@ -691,7 +753,10 @@ class NativeKeyCache:
                 self._query_spent = True
                 if await peer.exchange("centered_lift.q_ready", operation.hex(), b"") != b"":
                     raise ValueError("invalid generated Q readiness frame")
-                return await self._score_resident(query, operation=binding.score_operation())
+                scores = await self._score_resident(query, operation=binding.score_operation())
+                if self._context is not None:
+                    return await self._context.run(self._compute, scores, values)
+                return scores
             if digits is not None:
                 raise ValueError("legacy Q does not accept radix products")
             self._query_spent = True

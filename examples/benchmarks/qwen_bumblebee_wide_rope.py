@@ -369,7 +369,11 @@ def prepare_radix_kv_projection(source, ids, book, rows, *, rotate):
     return _prepare_radix_kv_planes(source, ids, book, planes, rotate=rotate)
 
 
-def _prepare_radix_kv_planes(source, ids, book, activation_planes, *, rotate):
+def _immutable_radix_weights(weights):
+    return RadixWeights(_freeze_array(weights.values), _freeze_array(weights.scales))
+
+
+def _prepare_radix_kv_planes(source, ids, book, activation_planes, *, rotate, immutable=False):
     from examples.benchmarks.qwen_bumblebee_qk_precision import _radix_weights
 
     matrix, bias = source
@@ -377,12 +381,15 @@ def _prepare_radix_kv_planes(source, ids, book, activation_planes, *, rotate):
             or not np.isfinite(matrix).all()):
         raise ValueError("radix K/V weight must be a finite float32 projection matrix")
     weights = _radix_weights(matrix)
+    if immutable:
+        weights = _immutable_radix_weights(weights)
     admitted = tuple(admit_radix(*ids, weights, bias, step, book, heads=key.HEADS, rotate=rotate)
                      for step in key.SCHEDULE)
+    biases = tuple(_freeze_array(b) if immutable else b for _, b, _ in admitted)
     bound_rows = tuple((binding, planes) for (binding, _, _), planes in
                        zip(admitted, activation_planes, strict=True))
     bindings, products, inputs, steps = key._radix_projection_schedule(weights, bound_rows, rotate=rotate)
-    return weights, bindings, products, inputs, steps, tuple(b for _, b, _ in admitted), bound_rows
+    return weights, bindings, products, inputs, steps, biases, bound_rows
 
 
 def prepare_pinned_radix_kv(*, cache_root, expected_source_digest, session, request):
