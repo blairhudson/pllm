@@ -15,11 +15,11 @@
 #ifdef WITH_OPENMP
 #error "Q54 parser allocation fixture requires the serial OpenFHE profile"
 #endif
-#include <cstdio>
 #include <iterator>
 #endif
 
 #include <cfenv>
+#include <cstdio>
 #include <cstdint>
 #include <fcntl.h>
 #include <memory>
@@ -1168,6 +1168,13 @@ void check_generated_q54_fixture(GeneratedQ54ClientFixture fixture, const Crypto
 constexpr GeneratedEpoch q54_delayed_epoch{121, 120, 1, "pllm-openfhe-generated-q54-delayed-value-epoch-v1:",
                                             "generated Q54 delayed value"};
 constexpr char q54_delayed_selector = '\x08';
+
+std::string q54_delayed_parser_admission_prefix() {
+    auto bytes = q54_admission_binding(false, true, false, false, true);
+    bytes.front() = q54_delayed_selector;
+    return bytes;
+}
+
 constexpr GeneratedEpoch q54_reordered_epoch{121, 120, 1, "pllm-openfhe-generated-q54-reordered-value-epoch-v1:",
                                               "generated Q54 reordered value"};
 constexpr char q54_reordered_selector = '\x09';
@@ -3439,8 +3446,7 @@ std::string q54_delayed_admission(const PackedPlan& attention, const CryptoConte
     const auto trace = q54_delayed_trace(attention, context);
     check_q54_delayed_trace(trace);
     admit_q54_delayed_liveness(attention);
-    auto bytes = q54_admission_binding(false, true, false, false, true);
-    bytes.front() = q54_delayed_selector;
+    auto bytes = q54_delayed_parser_admission_prefix();
     // The common binding carries exact full plan/fixture pins and the 4/1/1
     // operand schedule. Bind the selected phase's actual fourfold pair too.
     append_u16_le(bytes, phase);
@@ -3819,6 +3825,8 @@ void check_refusals(const char* plan_path, const char* client_path, const Crypto
     reject_fixture();
 }
 
+#include "q54_parser_delayed_reply.inc"
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3940,6 +3948,7 @@ int main(int argc, char** argv) {
                 check_generated_q54_tail_boundaries(context);
             } else {
                 check_generated_q54_reply_retirement(context);
+                check_q54_private_delayed_reply(context);
                 check_generated_q54_endpoint_boundaries(context);
 #ifdef __APPLE__
                 check_generated_q54_descriptor_boundaries(context);
