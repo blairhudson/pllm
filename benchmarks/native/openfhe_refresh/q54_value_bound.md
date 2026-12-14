@@ -1446,3 +1446,62 @@ dynamic-library private storage are outside this accounting; sampled
 RSS can miss inter-sample peaks. Fit flags describe aggregate observations
 only. Partition fit, full-schedule allocation fit, live evaluator
 execution and encrypted accuracy remain unverified.
+
+### Frozen Q54 odd-root and RMS partition acceptance
+
+At clean `86243ee888cfe331020bdfb96c8fa7688a246636` (native tree
+`7e35bb38484877dd9332355f6eeb5400cd07db6e`), the prior odd-root link,
+odd-root invocation and RMS link passed (`target/q54-linked-proof.cjihb1ge/`,
+gates 1–3). The odd-root invocation took 1.335 s, sampled 381,206,528 B
+peak aggregate RSS and emitted exactly `PASS check_generated_q54_odd_root_bound`
+plus LF and EOF. Its `C=500` cutoff, dense fit, concentrated rejection and
+boundary controls used synthetic public inputs.
+
+The first RMS child passed, but its supervisor expected HYBRID to include
+the 3,163,572 fixed bytes already charged to arithmetic. The group and slot
+were released; no resource report was saved for that invocation. Corrected
+accounting accepted the retained stdout offline before a single fresh
+supervised invocation, reusing the accepted RMS link without rebuilding:
+
+```sh
+/usr/bin/timeout -k 10 600 "$exe" check_generated_q54_rms_allocations "$plan"
+```
+
+`exe` was the absolute path to `target/q54-linked-proof.cjihb1ge/q54-parser-allocations`
+(arm64, libc++ and libSystem only; SHA-256 `4c0b97b26fb456976c2f9be2a963bacae71cc23b60f63f730bf08ce83c685b74`).
+`plan` was the absolute path to the same mode-`0400`, 107,584,483 B provider
+plan pinned above. Source, binary, plan, Xcode selection and compiler
+identity, and the serial unreduced native64 OpenFHE 1.6.1 install held
+before and after; compiler, install and plan hashes match those above.
+
+The fresh exit was zero with empty stderr, `PASS check_generated_q54_rms_allocations`
+plus LF and EOF, and byte-identical stdout (SHA-256
+`71405ee361826773a567da07df3065b89500e37512cfbe16aac00ab2286349b6`).
+The resource report was saved before fresh offline numeric acceptance.
+The report and stdout are in `target/q54-rms-recheck.07hsqqs9/`. Elapsed
+time was 2.907 s,
+sampled peak aggregate RSS 2,798,141,440 B, minimum sampled availability
+12,865,191,936 B and free scratch disk 20,354,650,112 / 20,354,678,784 B
+before / after. Under `supervise_ckks_control`, the 9,219,061,234 B launch
+floor, 1 GiB ongoing floor, 8 GiB sampled RSS cap and 3 GiB disk floor held
+at 100 ms sampling. Pressure stayed normal, swap-use and Mach swapout
+growth were zero, scratch stayed empty, the process group retired and the
+monitor joined without cleanup errors. The exclusive slot was released.
+
+| Site | Inferred arithmetic / HYBRID limbs (MiB) | Measured non-limb (B) | Arithmetic / HYBRID upper bounds (B) | Resident limbs (MiB) | Aggregate scratch charge (B) | 416 / 712 MiB flags | Births |
+| --- | ---: | ---: | ---: | ---: | ---: | :---: | ---: |
+| SSA7 stock EvalMult | 365 / 222 | 100,000 | 385,993,812 / 232,883,872 | 404 | 597,806,164 | 0 / 1 | 970 |
+| SSA56 stock EvalMult | 335 / 207 | 209,920 | 354,646,452 / 217,265,152 | 1,468 | 550,730,164 | 0 / 1 | 895 |
+| SSA56 stock drop | 99 / 0 | 166,624 | 107,139,220 / 166,624 | 1,468 | 107,137,508 | 1 / 1 | 96 |
+
+The independent 416 MiB arithmetic and 296 MiB HYBRID bounds add measured
+non-limb overhead to their respective inferred limb peaks; only arithmetic
+adds fixed bytes. Aggregate charge is the operator peak plus fixed bytes
+less resident limb bytes. The independent bounds are never summed. SSA56
+tails were born/died at `13746/18927` and `13845/19134`. Publication at
+`19589` transferred 96 limbs onto 1,172 held limbs (1,268 live); SSA44
+retired after `19590`, leaving 1,170 live.
+
+These are inferred partitions of interposed allocation traces for three
+no-key synthetic stock calls. They do not establish full-schedule fit,
+live evaluator or encrypted inference parity, or `C=500` on actual lifts.
