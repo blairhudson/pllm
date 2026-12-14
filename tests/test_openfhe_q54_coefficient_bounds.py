@@ -82,10 +82,65 @@ def test_both_output_heads_are_charged(tables):
     gain = scales[21]**2 / (q[20] * scales[20])
     cap = float((limit + Fraction(prod(q[:20]), 2**63) / gain) / 2)
     output[0, 0, 0] = 0.25
-    assert check(tables, context_caps=((cap, 0.),) * 3) is None
+    with pytest.raises(ValueError, match="Q20 residual lift"):
+        check(tables, context_caps=((cap, 0.),) * 3)
     output[1, 0, 0] = -0.25
     with pytest.raises(ValueError, match="O both heads"):
         check(tables, context_caps=((cap, cap),) * 3)
+
+
+def test_residual_lift_scalar_matches_native64_expression():
+    scales, q = bounds._profile()
+    a20 = float.fromhex("0x1.0002f7f1a2eadp+42")
+    a3 = float.fromhex("0x1.00033eea2aad6p+42")
+    operand = (a3 * a3 / a20) / a20
+    assert operand.hex() == "0x1.00008def7ddacp+0"
+    separate = int(operand * a20 + 0.5)
+    fused = int(float(Fraction(operand) * Fraction(a20) + Fraction(1, 2)))
+    assert bounds._alignment_scalar(scales[20], scales[3]) == separate == fused == 4_398_282_935_064
+    assert q[2] == 4_398_216_380_417
+
+
+def test_terminal_alignment_strict_trim_and_add_boundaries():
+    scales, q = bounds._profile()
+    word = 4_398_282_935_064
+    trim_limit = Fraction(prod(q[:3]), 2**105) * scales[20] / word
+    final_limit = Fraction(prod(q[:2]), 2**62)
+    epsilon = Fraction(1, 2**20)
+    lift_limit = Fraction(prod(q[:20]), 2**105) * scales[20] / word
+    with pytest.raises(ValueError, match="Q20 residual lift"):
+        bounds._terminal_add((lift_limit,), (Fraction(0),), scales, q)
+    bounds._terminal_add((trim_limit - epsilon,), (Fraction(0),), scales, q)
+    with pytest.raises(ValueError, match="Q3 residual trim"):
+        bounds._terminal_add((trim_limit,), (Fraction(0),), scales, q)
+
+    residual = trim_limit / 2
+    aligned = (residual * scales[20] * word / q[2] + 2**16) / scales[2]
+    delta = final_limit - aligned
+    bounds._terminal_add((residual,), (delta - epsilon,), scales, q)
+    with pytest.raises(ValueError, match="Q2 terminal add"):
+        bounds._terminal_add((residual,), (delta,), scales, q)
+
+
+def test_terminal_add_checks_folded_down_and_residual_in_same_feature(tables):
+    output, mlp, _ = tables
+    scales, q = bounds._profile()
+    q3_limit = Fraction(prod(q[:3]), 2**105)
+    margin = 1 - Fraction(1, 2**20)
+    target = q3_limit * scales[20] / 4_398_282_935_064 * margin
+    o_gain = scales[21]**2 / (q[20] * scales[20])
+    o_mask_round = Fraction(2**16) / scales[21]
+    o_cap = float(target / (o_gain * (1 + o_mask_round)))
+    down_mask_round = Fraction(2**16) / scales[3]
+    down_cap = float(q3_limit * margin / (1 + down_mask_round))
+    cuts = dict(context_caps=((o_cap, 0.),) * 3, gated_caps=(down_cap,) * 3)
+    output[0, 0, 0] = 0.25  # ×4 O, contributes +1 at feature 0
+    mlp[2, 0, 1] = -1  # already-folded Down, different feature
+    assert check(tables, **cuts) is None
+    mlp[2, 0, 1] = 0
+    mlp[2, 0, 0] = -1  # opposite signs cannot be used to certify headroom
+    with pytest.raises(ValueError, match="Q2 terminal add"):
+        check(tables, **cuts)
 
 
 @pytest.mark.parametrize(("table", "index", "value", "reason"), [

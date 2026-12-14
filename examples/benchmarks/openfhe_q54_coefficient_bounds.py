@@ -1,6 +1,6 @@
 """Private CPU preflight of four coefficient tables for six-row delayed ×4.
 
-Checks ideal encoding range and ideal dense contractions only. The caller
+Checks ideal encoding range, dense contractions and the terminal skip. The caller
 must bind the original serialized tables and the three incoming cut bounds
 to the same frozen replay. No generated Mode 8 gate is evaluated or changed.
 """
@@ -93,13 +93,12 @@ def _wrap(modulus, degree, bound, label):
         raise ValueError(f"Q54 {label} ideal centered headroom exhausted")
 
 
-def _drop_bound(bounds, n, scales, q):
+def _drop_bound(bounds, encoded_scale, target_scale, divisor):
     # Exact ring scale, not rounded metadata; after the nominal reset,
     # price the gain and coefficientwise ideal nearest rounding. Actual
     # ciphertext rescale (two components and the secret) is out of scope.
-    scale = scales[n - 1]
-    gain = scales[n]**2 / (q[n - 1] * scale)
-    rounding = Fraction(_RING, 2) / scale
+    gain = encoded_scale / (divisor * target_scale)
+    rounding = Fraction(_RING, 2) / target_scale
     return tuple(gain * value + rounding for value in bounds)
 
 
@@ -124,9 +123,41 @@ def _dense(table, incoming, n, scales, q, label):
             l1[feature] += Fraction(float(coefficient)) + mask_rounding
     raw = tuple(value * incoming for value in l1)
     _wrap(prod(q[:n]), 2, max(raw), f"{label} pre-drop")
-    reduced = _drop_bound(raw, n, scales, q)
+    reduced = _drop_bound(raw, scale**2, scales[n - 1], q[n - 1])
     _wrap(prod(q[:n - 1]), 1, max(reduced), f"{label} post-drop")
     return reduced
+
+
+def _alignment_scalar(source_scale, pre_drop_scale):
+    # Same binary64 RealBig and separately rounded divisions as
+    # PublicProfile.scalar. mul_word checks native64 rounding with or
+    # without contraction. The public profile's own scale extent stays Q54–Q20.
+    big = parameters.binary64(pre_drop_scale**2)
+    operand = parameters.binary64(parameters.binary64(big / source_scale) / source_scale)
+    if not 2**41 < parameters.binary64(operand * source_scale) < 2**43:
+        raise ValueError("Q54 alignment scalar outside rounding band")
+    return parameters.mul_word(operand, source_scale)
+
+
+def _terminal_add(residual, down, scales, q):
+    # provider evaluate_tail calls EvalAdd(Q2 Down, restored Q20 residual).
+    # OpenFHE AdjustLevelsAndDepthInPlace lifts only the second operand
+    # at Q20, trims 17 primes to Q3 without dividing, drops q[2] once,
+    # resets the scale to a2, then adds. Check in ciphertext units (×4);
+    # the clear replay's final /4 does not buy headroom at any stage.
+    source = scales[20]
+    target = scales[2]
+    word = _alignment_scalar(source, scales[3])
+    encoded_scale = source * word
+    # The lift has metadata a20² even after trim. Express the exact
+    # scaled coefficients in those units for the degree-two checks.
+    lifted = max(residual) * encoded_scale / source**2
+    _wrap(prod(q[:20]), 2, lifted, "Q20 residual lift")
+    _wrap(prod(q[:3]), 2, lifted, "Q3 residual trim")
+    aligned = _drop_bound(residual, encoded_scale, target, q[2])
+    modulus = prod(q[:2])
+    _wrap(modulus, 1, max(aligned), "Q2 aligned residual")
+    _wrap(modulus, 1, max(a + b for a, b in zip(aligned, down, strict=True)), "Q2 terminal add")
 
 
 def _cut(value):
@@ -151,10 +182,11 @@ def _check_delayed_fourfold_coefficients(
     and Q3 Down inputs, in the ×4 program's units (including padding).
 
     Priced: O/Up/Down BSGS, independent Q20 skip encoding, both-head
-    accumulation and Q20 residual addition. Unpriced: incoming cut
-    derivation (attention, RMS, gate, SiLU, gated product), final Q20→Q2
-    residual alignment/add, native FFT, ciphertext noise, key switches,
-    actual rescale rounding, error/accuracy, and execution or admission.
+    accumulation, Q20 residual addition, and ideal Q20→Q2 residual
+    alignment and terminal add. Unpriced: incoming cut derivation
+    (attention, RMS, gate, SiLU, gated product), native FFT, ciphertext
+    noise, key switches, actual rescale rounding, error/accuracy, and
+    execution or admission.
     """
     phases = upstream.TWO_DECODE_SHAPES
     if (any(type(seq) is not tuple or len(seq) != len(phases)
@@ -175,7 +207,8 @@ def _check_delayed_fourfold_coefficients(
         skip_max = np.abs(skip).max(axis=1)
         _encoding_range(scales[20], Fraction(float(skip_max.max())), "skip")
         skip_rounding = Fraction(_RING, 2) / scales[20]
-        residual = max(a + Fraction(float(b)) + skip_rounding for a, b in zip(combined, skip_max, strict=True))
-        _wrap(modulus, 1, residual, "Q20 residual add")
+        residual = tuple(a + Fraction(float(b)) + skip_rounding for a, b in zip(combined, skip_max, strict=True))
+        _wrap(modulus, 1, max(residual), "Q20 residual add")
         _dense(up, _cut(normalized_caps[i]), 10, scales, q, "up")
-        _dense(down, _cut(gated_caps[i]), 3, scales, q, "folded-down")
+        delta = _dense(down, _cut(gated_caps[i]), 3, scales, q, "folded-down")
+        _terminal_add(residual, delta, scales, q)
