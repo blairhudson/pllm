@@ -279,8 +279,8 @@ class _Phase(repack._Phase):
         residual = self.operation("attention_skip_add", "add", tile, skip)
         trace.retire(*tile.ids, *skip.ids)
         self.codec("seal_residual", residual, "seal_residual")
-        self.codec("append_borrowed_residual", residual, "append_borrowed_residual")
         self.stage_keys("mlp_keys", MLP_KEYS, (residual,))
+        self.codec("append_borrowed_residual", residual, "append_borrowed_residual")
         norm = self.packed("tail_rms", residual, norm_program)
 
         gate = self.dense("gate", norm, mlp[0])
@@ -319,13 +319,15 @@ def _events(norms, silu, output, mlp):
         runner.run_tail(norm, silu, output, mlp, phase == len(norms) - 1)
         keys = runner.keys
     runner.site("session_audit_finish")
+    trace.retire(audit)
     runner.stage_keys("finish_keys", frozenset())
     for stage in ("preverify_private_reply", "replay_private_reply"):
         runner.site(stage)
         trace.retire(trace.add("other", repack.CODEC_BYTES))
+    runner.site("close_reply_spool")
     trace.mode("close_reply_spool")
     runner.site("commit_reply")
-    trace.retire(audit)
+    trace.mode("commit_reply")
     return tuple(trace.events)
 
 
@@ -429,12 +431,17 @@ def _collect(events, disk, limits, installed_cap):
     peaks = [dict() for _ in U.TWO_DECODE_SHAPES]
     violations = [dict() for _ in U.TWO_DECODE_SHAPES]
     audit_finished = False
+    spool_closed = False
     committed = False
     coefficient_bytes = 0
     for event in events:
         site, action, backing = event.site, event.action, event.backing
         phase = site.ssa
         head_peak = 0
+        if committed or (spool_closed and action != "commit_reply"):
+            raise ValueError("wrong reply commit order")
+        if not audit_finished and site.stage in {"finish_keys_retire", "preverify_private_reply", "replay_private_reply"}:
+            raise ValueError("session RMS audit still live at reply retirement")
         if action == "allocate":
             live[backing] = event.kind, event.size
             totals[event.kind] += event.size
@@ -479,17 +486,25 @@ def _collect(events, disk, limits, installed_cap):
         elif action in _DISK_EVENTS:
             disk_order[phase].append(action)
             if action == "append_borrowed_residual":
+                if installed != MLP_KEYS:
+                    raise ValueError("borrowed residual requires MLP keys")
                 replies += U._q54_ciphertext_frame_bytes(site.state[0])
         elif action in {"append_q10", "append_q2"}:
             replies += U._q54_ciphertext_frame_bytes(site.state[0])
         elif action == "close_reply_spool":
-            if installed or coefficient_bytes or replies != disk["ciphertext_spools"]["replies"]:
+            if live or installed or replies != disk["ciphertext_spools"]["replies"]:
                 raise ValueError("reply publication with live owners or incomplete spool")
+            spool_closed = True
+        elif action == "commit_reply":
+            if not spool_closed:
+                raise ValueError("reply commit before spool close")
             committed = True
         else:
             raise ValueError(f"unknown tail event: {action}")
 
-        if action == "retire" and site.stage == "commit_reply":
+        if action == "retire" and site.stage == "session_audit_finish":
+            if phase != len(disk_order) - 1 or tuple(disk_order[phase]) != U._Q54_DELAYED_SPOOL_EVENTS[phase]:
+                raise ValueError("session RMS audit retired before final phase completed")
             audit_finished = True
         if totals["rms_audit"] != (0 if audit_finished else rms.RMS_AUDIT_BYTES):
             raise ValueError("wrong session RMS audit lifetime")

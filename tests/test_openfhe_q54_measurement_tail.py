@@ -146,6 +146,7 @@ def test_residual_is_borrowed_then_consumed_and_replies_retire_in_writer(events)
     original = restored = frozenset()
     audit, = (event.backing for event in events if event.kind == "rms_audit")
     checkpoints = []
+    phases_finished = False
     for event in events:
         site, action, backing = event.site, event.action, event.backing
         if action == "allocate":
@@ -158,9 +159,16 @@ def test_residual_is_borrowed_then_consumed_and_replies_retire_in_writer(events)
         if action == "seal_residual":
             original = frozenset(payload)
             assert sum(live[key][1] for key in original) == 40 * model.LIMB
+            checkpoints.append((site.ssa, action))
+        elif site.stage.startswith("mlp_keys_"):
+            assert original == payload
+            assert not any(kind == "other" for kind, _ in live.values())
+            if action in {"retire_keys", "keys_ready"}:
+                checkpoints.append((site.ssa, action))
         elif action == "append_borrowed_residual":
             assert original == payload
             assert sum(size for kind, size in live.values() if kind == "other") == model.repack.CODEC_BYTES
+            checkpoints.append((site.ssa, action))
         elif action == "tail_close_residual":
             assert original.isdisjoint(live)
             restored = frozenset(live.keys() - payload - {audit})
@@ -170,11 +178,38 @@ def test_residual_is_borrowed_then_consumed_and_replies_retire_in_writer(events)
             expected = {"append_q10": 24, "append_q2": 4, "append_terminal_pair": 0}[action]
             assert sum(live[key][1] for key in payload) == expected * model.LIMB
             checkpoints.append((site.ssa, action))
-        if site.stage != "commit_reply":
-            assert audit in live
+        assert (audit in live) == (not phases_finished)
+        if site.ssa == 2 and action == "append_terminal_pair":
+            phases_finished = True
     assert not live
     assert checkpoints == [(phase, action) for phase in range(3)
-                           for action in ("append_q10", "append_q2", "append_terminal_pair")]
+                           for action in ("seal_residual", "retire_keys", "keys_ready", "append_borrowed_residual",
+                                          "append_q10", "append_q2", "append_terminal_pair")]
+
+
+def test_final_audit_and_reply_custody(events, reservations):
+    last = max(i for i, event in enumerate(events) if event.action == "append_terminal_pair")
+    suffix = events[last + 1:]
+    assert [(event.site.stage, event.action) for event in suffix] == [
+        ("session_audit_finish", "retire"),
+        ("finish_keys_retire", "retire_keys"),
+        ("finish_keys_ready", "keys_ready"),
+        ("preverify_private_reply", "allocate"),
+        ("preverify_private_reply", "retire"),
+        ("replay_private_reply", "allocate"),
+        ("replay_private_reply", "retire"),
+        ("close_reply_spool", "close_reply_spool"),
+        ("commit_reply", "commit_reply"),
+    ]
+    assert suffix[0].backing == events[0].backing
+    with pytest.raises(ValueError, match="audit retired before final phase"):
+        model._collect(events[:last] + (suffix[0], events[last]) + suffix[1:], *reservations)
+    with pytest.raises(ValueError, match="audit still live"):
+        model._collect(events[:last + 1] + (suffix[1], suffix[0]) + suffix[2:], *reservations)
+    with pytest.raises(ValueError, match="commit before spool close"):
+        model._collect(events[:-2] + events[-2:][::-1], *reservations)
+    with pytest.raises(ValueError, match="incomplete tail replay"):
+        model._collect(events[:-1], *reservations)
 
 
 def test_silu_initializer_list_keeps_gate_through_final_add(events):
@@ -211,7 +246,9 @@ def test_kv_and_sibling_backing_persists_across_both_output_projections(events):
     ("retire", "append_q2"),
     ("retire", "decode_sealed_residual"),
     ("keys_ready", "mlp_keys_ready"),
-    ("retire", "commit_reply"),
+    ("retire", "session_audit_finish"),
+    ("close_reply_spool", "close_reply_spool"),
+    ("commit_reply", "commit_reply"),
 ])
 def test_missing_lifetime_or_custody_event_refused(events, action, stage):
     index = next(index for index, event in enumerate(events)
