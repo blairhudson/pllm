@@ -28,14 +28,16 @@ _INVERSE_RMS = (
 
 
 def packed_rms_norm(a, source, weight, *, active_rows, row_stride, epsilon, input_gain, rotation_keys,
-                    inverse_root=None):
+                    inverse_root=None, inverse_gain=1):
     """Normalize encrypted rows; inactive rows and padded features stay zero.
 
     The caller admits a numeric profile with scaled active row energies in
     ``SCALED_ENERGY_RANGE``. This circuit performs no private range check.
     Input features beyond ``weight`` must be zero. ``input_gain`` is a public
     power of two and cancels in RMSNorm. An optional ``inverse_root(a, t)``
-    evaluates the inverse root of midpoint + radius*t on the same domain.
+    evaluates ``inverse_gain`` times the inverse root of midpoint + radius*t
+    on the same domain. The final product divides the input gain by this
+    power of two; energy always uses the full input gain.
     """
     slots = a.encoder.slot_count()
     weight = np.asarray(weight, dtype=np.float64)
@@ -43,7 +45,9 @@ def packed_rms_norm(a, source, weight, *, active_rows, row_stride, epsilon, inpu
             or (slots // row_stride).bit_count() != 1 or weight.ndim != 1
             or not 1 <= weight.size <= slots // row_stride or not np.isfinite(weight).all()
             or not math.isfinite(epsilon) or epsilon < 0
-            or input_gain < 1 or input_gain.bit_count() != 1):
+            or input_gain < 1 or input_gain.bit_count() != 1
+            or type(inverse_gain) is not int or not 1 <= inverse_gain <= input_gain
+            or inverse_gain.bit_count() != 1 or (inverse_gain != 1 and inverse_root is None)):
         raise ValueError("invalid packed RMSNorm profile")
 
     # Each doubling sums a new disjoint group of features for every row.
@@ -57,7 +61,8 @@ def packed_rms_norm(a, source, weight, *, active_rows, row_stride, epsilon, inpu
             raise ValueError("packed RMSNorm requires an unavailable rotation")
         rotations.append((key, step // key))
 
-    scaled = double_to(a, source, input_gain)
+    direct = double_to(a, source, input_gain // inverse_gain)
+    scaled = double_to(a, direct, inverse_gain)
     energy = a.multiply(scaled, scaled)
     for key, count in rotations:
         rotated = energy
@@ -71,7 +76,7 @@ def packed_rms_norm(a, source, weight, *, active_rows, row_stride, epsilon, inpu
     t = a.multiply_plain(energy, (active / (radius * weight.size)).tolist())
     t = a.add_plain(t, (active * ((epsilon * input_gain**2 - midpoint) / radius)).tolist())
     inverse = polynomial(a, t, _INVERSE_RMS) if inverse_root is None else inverse_root(a, t)
-    normalized = a.multiply(scaled, inverse)
+    normalized = a.multiply(direct, inverse)
     gamma = np.zeros((slots // row_stride, row_stride))
     gamma[:weight.size, :active_rows] = weight[:, None]
     return a.multiply_plain(normalized, gamma.ravel().tolist())

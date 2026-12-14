@@ -37,11 +37,11 @@ def normalization_oracle(embeddings, gamma, epsilon):
 
 
 def normalization_plan(gamma, epsilon, rows, *, input_towers=UNARY_INPUT_TOWERS, rotation_keys=ROTATIONS,
-                       early_reductions=False, inverse_root=None):
+                       early_reductions=False, inverse_root=None, inverse_gain=1):
     program = PackedSchedule(SLOTS, input_towers, unary=True)
     result = packed_rms_norm(
         program, 0, gamma, active_rows=rows, row_stride=ROWS, epsilon=epsilon,
-        input_gain=INPUT_GAIN, rotation_keys=rotation_keys, inverse_root=inverse_root,
+        input_gain=INPUT_GAIN, rotation_keys=rotation_keys, inverse_root=inverse_root, inverse_gain=inverse_gain,
     )
     return program.encode(result, output_towers=input_towers - (UNARY_INPUT_TOWERS - OUTPUT_TOWERS),
                           early_reductions=early_reductions)

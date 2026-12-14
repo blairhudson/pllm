@@ -35,8 +35,11 @@ def inflate_energy(domain, margin):
     return floor + max(0, lower - increment)**2, floor + (upper + increment)**2
 
 
-def blocked_chebyshev(a, t, coeff):
-    """Factor bounded Chebyshev blocks via T[m+k] = 2*T[m]*T[k] - T[m-k]."""
+def blocked_chebyshev(a, t, coeff, *, output_gain=1, coefficient_limit=math.inf):
+    """Factor Chebyshev blocks, scaling weights while preserving the basis recurrence."""
+    if (type(output_gain) is not int or output_gain < 1 or output_gain.bit_count() != 1
+            or not coefficient_limit >= 1):
+        raise ValueError("invalid blocked Chebyshev gain or coefficient limit")
     basis = {1: t}
     negative_t = a.negate(t)
 
@@ -48,11 +51,32 @@ def blocked_chebyshev(a, t, coeff):
             basis[k] = a.add(doubled, negative_t) if k % 2 else a.add_plain(doubled, -1.0)
         return basis[k]
 
+    def bounded_weight(weight):
+        weight *= output_gain
+        if not math.isfinite(weight):
+            raise ValueError("nonfinite blocked Chebyshev weight")
+        if abs(weight) <= coefficient_limit:
+            return weight, False
+        half = weight / 2
+        if abs(half) > coefficient_limit:
+            raise ValueError("blocked Chebyshev weight exceeds one dyadic split")
+        return half, True
+
+    def add_weight(value, weight):
+        weight, split = bounded_weight(weight)
+        value = a.add_plain(value, weight)
+        return a.add_plain(value, weight) if split else value
+
+    def multiply_weight(value, weight):
+        weight, split = bounded_weight(weight)
+        value = a.multiply_plain(value, weight)
+        return a.add(value, value) if split else value
+
     def block_sum(weights):
         degree = len(weights) - 1
         if degree < 4:
-            terms = (a.multiply_plain(term(k), weight) for k, weight in enumerate(weights[1:], 1))
-            return a.add_plain(reduce(a.add, terms), weights[0])
+            terms = (multiply_weight(term(k), weight) for k, weight in enumerate(weights[1:], 1))
+            return add_weight(reduce(a.add, terms), weights[0])
         m = 1 << (degree.bit_length() - 1)
         low = weights[:m].copy()
         high = weights[m:].copy()
@@ -61,7 +85,7 @@ def blocked_chebyshev(a, t, coeff):
             high[k] *= 2
         low_sum = block_sum(low)
         if len(high) == 1:
-            product = a.multiply_plain(term(m), high[0])
+            product = multiply_weight(term(m), high[0])
         else:
             high_sum = block_sum(high)
             product = a.multiply(term(m), high_sum)

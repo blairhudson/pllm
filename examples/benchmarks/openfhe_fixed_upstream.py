@@ -22,6 +22,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from enum import Enum
 from fractions import Fraction
+from functools import partial
 from hashlib import blake2b, sha256
 from pathlib import Path
 import stat
@@ -134,10 +135,12 @@ class TailProfile(Enum):
 
 _REFINED_CLEAR = b"pllm/ckks-fixed-continuation-pre64-refined-clear/v1\0"
 _REFINED_RMS_CLEAR = b"pllm/ckks-fixed-continuation-pre64-refined-rms-clear/v1\0"
+_RESCALED_RMS_CLEAR = b"pllm/ckks-fixed-continuation-pre64-refined-rms-k4-generated-clear/v1\0"
 _SEALED_MANIFEST = b"pllm/ckks-fixed-continuation-pre64-sealed/v1\0"
 _GENERATED_OPERAND = "98777c568b7c4591dd096cb446e9146ece01736c301dabca8329977e03da3e41"
 _CLEAR_PLAN = "b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0"
 _CLEAR_BYTES = 107_682_786
+_RESCALED_RMS_CLEAR_PLAN = "ab05b17a02d86efb4440b2a33d9003d6643bf23c3844fc9c3688db39e357a2ba"
 _SLOT_BYTES = SLOTS * 8
 _PROVIDER_PIN = (107_584_483, "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd",
                  "0b079e8b008ff3a3289c922c165916d94560c9c18ce4a927d5e26e9f288aac9e")
@@ -292,11 +295,12 @@ def generated_control():
     return operands, binding, operands[0][:, :WIDTH].copy()
 
 
-def _refined_input_inverse(a, t):
+def _refined_input_inverse(a, t, *, rms_rescale=1):
     # Degree 24 on the original input-energy domain. The blocked form
     # preserves the 54 -> 45 tower path without a Newton step.
     coefficients, _ = chebyshev_seed(SCALED_ENERGY_RANGE, tail_target=1e-12)
-    return blocked_chebyshev(a, t, coefficients)
+    return blocked_chebyshev(a, t, coefficients, output_gain=rms_rescale,
+                             coefficient_limit=_WIRE_COEFFICIENT_LIMIT)
 
 
 def _phase_metadata(ordinal, rows, prefix):
@@ -306,12 +310,20 @@ def _phase_metadata(ordinal, rows, prefix):
     return pack(f"<{len(fields)}H", *fields)
 
 
-def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None, refined=False, refined_rms=False):
+def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None, refined=False, refined_rms=False,
+               rms_rescale=1):
+    if type(rms_rescale) is not int or rms_rescale not in (1, 4):
+        raise ValueError("unsupported Q54 RMS rescale")
+    rescaled = rms_rescale == 4
+    if rescaled and not (refined_rms and refined and tail_profile is TailProfile.CONTINUATION_PRE64):
+        raise ValueError("Q54 RMS rescale requires combined refined PRE64")
     if refined_rms and not refined:
         raise ValueError("refined input RMS requires refined attention")
     if tail_profile is not None and tail_profile is not TailProfile.CONTINUATION_PRE64:
         raise ValueError("unknown fixed upstream tail profile")
     embeddings, gamma, projections, output, post_gamma, mlp_weights = _bind(staged, binding)
+    if rescaled and binding.sha256 != _GENERATED_OPERAND:
+        raise ValueError("Q54 RMS rescale requires generated composition operands")
     if type(skip) is not np.ndarray or skip.dtype != np.float32 or skip.shape != (len(POSITIONS), WIDTH):
         raise ValueError("fixed upstream skip shape or dtype differs")
     skip = np.array(skip, dtype="<f8", order="C", copy=True)
@@ -326,6 +338,11 @@ def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None, ref
         if tail_profile is not TailProfile.CONTINUATION_PRE64:
             raise ValueError("refined attention requires PRE64 clear replay")
         manifest = _REFINED_RMS_CLEAR if refined_rms else _REFINED_CLEAR
+    if rescaled:
+        manifest = _RESCALED_RMS_CLEAR
+    inverse_root = None
+    if refined_rms:
+        inverse_root = partial(_refined_input_inverse, rms_rescale=4) if rescaled else _refined_input_inverse
     parts = [manifest, pack("<4H", Q, P, SCALE_BITS, 0), bytes.fromhex(binding.sha256)]
     phases, quotes = [], []
     for ordinal, (rows, prefix) in enumerate(TWO_DECODE_SHAPES):
@@ -334,7 +351,7 @@ def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None, ref
         start = prefix - rows
         active = slice(start, prefix)
         norm = normalization_plan(gamma, EPSILON, rows, input_towers=Q, rotation_keys=ROTATION_KEYS,
-                                  early_reductions=True, inverse_root=_refined_input_inverse if refined_rms else None)
+                                  early_reductions=True, inverse_root=inverse_root, inverse_gain=rms_rescale)
         rms_quote = _packed_admission(norm, "Q54 RMS", (Q,), RMS_TOWERS,
                                       operation_cap=_RMS_OPERATIONS, tower_cap=_RMS_LIVE_TOWERS)
         # Widen FP32 RoPE before folding, as qkv_plan does. The resulting
@@ -670,11 +687,20 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
     if type(serialized) is not bytes or serialized != candidate.wire:
         raise ValueError("fixed upstream profile, position, append or operand binding differs")
     digest = sha256(candidate.wire).hexdigest()
-    manifest = next((tag for tag in (_REFINED_CLEAR, _REFINED_RMS_CLEAR) if serialized.startswith(tag)), None)
+    manifest = next((tag for tag in (_REFINED_CLEAR, _REFINED_RMS_CLEAR, _RESCALED_RMS_CLEAR)
+                     if serialized.startswith(tag)), None)
     refined = manifest is not None
+    rescaled = manifest == _RESCALED_RMS_CLEAR
     if context_cuts is not None and (manifest != _REFINED_RMS_CLEAR or not delayed_value or generated_limits):
         raise ValueError("Q54 semantic cuts require combined refined delayed replay")
-    if not generated_limits:
+    if rescaled:
+        if not generated_limits or early_value:
+            raise ValueError("Q54 RMS rescale requires generated clear replay")
+        if (digest != _RESCALED_RMS_CLEAR_PLAN or candidate.tail_plan is None
+                or binding.sha256 != _GENERATED_OPERAND or descriptor_operand_digest(staged) != _GENERATED_OPERAND):
+            raise ValueError("generated Q54 RMS rescale candidate binding differs")
+        _bind_refined_semantic_wire(staged, binding, candidate, check_work, manifest=_RESCALED_RMS_CLEAR)
+    elif not generated_limits:
         manifest = manifest or TailProfile.CONTINUATION_PRE64.value
         header = manifest + pack("<4H", Q, P, SCALE_BITS, 0) + bytes.fromhex(binding.sha256)
         if (not fourfold or early_value or candidate.tail_plan is None or not serialized.startswith(header)
@@ -791,6 +817,8 @@ def _generated_q54_fourfold_clear(staged, binding, candidate, fixture, *, early_
                                  delayed_value=False, ideal=None, check_work=None):
     # The supervisor checks the external provider pin before this replay.
     _require_generated_payload(fixture, _CLIENT_PIN, "client fixture")
+    if candidate.wire.startswith(_RESCALED_RMS_CLEAR):
+        raise ValueError("Q54 RMS rescale is not part of the pinned provider/client fixture")
     return _fourfold_clear(staged, binding, candidate, early_value=early_value, delayed_value=delayed_value,
                            ideal=ideal, check_work=check_work)[2]
 
@@ -803,9 +831,11 @@ def _fourfold_clear(staged, binding, candidate, *, early_value=False, delayed_va
                                       generated_limits=generated_limits, ideal=ideal, check_work=check_work,
                                       **cut_options)
     if generated_limits:
-        if replay["sha256"] != _CLEAR_PLAN or replay["status"] != "deterministic-slack":
+        rescaled = candidate.wire.startswith(_RESCALED_RMS_CLEAR)
+        expected = _RESCALED_RMS_CLEAR_PLAN if rescaled else _CLEAR_PLAN
+        if replay["sha256"] != expected or replay["status"] != "deterministic-slack":
             raise ValueError("generated Q54 fourfold residual enclosure differs")
-        if delayed_value and tuple(row["position"] for row in replay["rows"]) != POSITIONS:
+        if (delayed_value or rescaled) and tuple(row["position"] for row in replay["rows"]) != POSITIONS:
             raise ValueError("generated Q54 delayed value row coverage differs")
         residuals = _residual_midpoints(tuple(box for _, box in boxes))
     else:
@@ -859,7 +889,7 @@ def _checked_delayed_value_terminals(staged, binding, candidate, fixture, *, ide
     return _compare_delayed_value_clear(staged, binding, candidate, ideal=ideal, check_work=check_work)[1]
 
 
-def _bind_refined_semantic_wire(staged, binding, candidate, check_work):
+def _bind_refined_semantic_wire(staged, binding, candidate, check_work, *, manifest=_REFINED_RMS_CLEAR):
     """Bind the replay inputs and every serialized component without copying the wire."""
     if type(candidate.wire) is not bytes or candidate.tail_plan is None:
         raise ValueError("invalid combined Q54 semantic wire")
@@ -872,7 +902,7 @@ def _bind_refined_semantic_wire(staged, binding, candidate, check_work):
             raise ValueError("combined Q54 semantic wire parts differ")
         cursor += len(part)
 
-    consume(_REFINED_RMS_CLEAR + pack("<4H", Q, P, SCALE_BITS, 0) + bytes.fromhex(binding.sha256))
+    consume(manifest + pack("<4H", Q, P, SCALE_BITS, 0) + bytes.fromhex(binding.sha256))
     embeddings = staged[0]  # The caller owns the descriptor snapshot used to create the candidate.
     if not np.array_equal(candidate.embeddings, embeddings):
         raise ValueError("combined Q54 semantic embeddings differ")
