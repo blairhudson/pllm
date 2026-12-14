@@ -23,25 +23,41 @@ import sys
 import time
 
 
-COMMIT = "6d0f2ed4c794dff624b56206a3ef74e4b77fdbb3"
-TREE = "79c95e3ebb83eb7991abcd40b5ebe22d258caa47"
+COMMIT = "4e94be0ee9cdcafe89acb42cb928ab0f15500381"
+TREE = "157aed530a56b20800bd92c9c47db1f989aa00b8"
 PYTHON = "7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d"
 VENV_CFG = "7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545"
 OBSERVER = "3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f"
 NATIVE_PATH = "python/pllm/_native.abi3.so"
 MODULES = {
+    "benchmarks":
+        "2ce4b5902be75b7bbf0c2d2fee471e1989737f8983e7519302019e57bfe023a7",
+    "benchmarks.research":
+        "eec334d400930bc338253bc62a66946cf36e92da23c5bbefac67fcbe4217ff67",
+    "benchmarks.research.rosetta_public_encoder":
+        "d7c59d48cb4377fc44dee4f2167f453da39593345f078fef1b271eb8284e5198",
     "examples.benchmarks.openfhe_ckks_continuation":
-        "37a3a87ac1ef92e47aee24c264c87af4eccf844fec153dfe4f5c63c5865604c6",
+        "c9181f115a5da7a26175d05254f004368b1cca06980d4244dc7c7fd42c82ab2a",
     "examples.benchmarks.openfhe_fixed_tail_source":
         "86d283444a388460af8d2ae821fe7ed15b2c605aafc9ede9ad5f23d8d402b5ee",
     "examples.benchmarks.openfhe_fixed_tail":
         "deb40ce38a12237a4776b529b23446d7ec145ed3d59d379bedb65322020d0188",
     "examples.benchmarks.openfhe_fixed_upstream":
-        "2c6a7d5318a7bb9e5450b3451a115e8bba069eefb500acef46a1bafa6d5d7770",
+        "3f432e9186419a24ba44b472326e319335985a7a5f35d6d5cea5355da020d2ff",
     "examples.benchmarks.openfhe_six_row_comparison":
-        "cdffb08001b96eb11812617e70287e244f09288ee74cd51242a8122a0aa8f404",
+        "850106f1c575cacef07ff257fe2d742fede47bba278da17420fbb3ee47fc469e",
     "examples.benchmarks.openfhe_six_row_observer":
-        "e46707cb4f0362838f7240f5ccbf5bd371b886afba06e48ed36ae4444c68898b",
+        "3fbe831a5a588ff5c622930a8300c1e427d2c5d4486d35eae09e82c397267f7b",
+    "examples.benchmarks.openfhe_q54_coefficient_bounds":
+        "a43e50278b4337085f1ce8f16f222fa154aca270cb9d5aa46fb265fbda5400e5",
+    "examples.benchmarks.openfhe_q54_execution_error_parameters":
+        "dacac91ac98833dcfc588d78ad08ad6101293b90078113b364a5a442e7439e34",
+    "examples.benchmarks.openfhe_q54_error_bound":
+        "7f5125f07590f526d4fcf2d0ee75b7b3554b265db48b2dc9d37360e1346d179c",
+    "examples.benchmarks.openfhe_q54_lift_bound":
+        "af2853826aeca2da3678da059be813e1aafc007b801a32c667496fcee21af93d",
+    "examples.benchmarks.openfhe_q54_switch_oracle":
+        "4a7d7623c4a6d3027a06afd6faae6a93bab1881ee4ce73d507684690129dc03f",
     "examples.benchmarks.openfhe_post_rms_domain_control":
         "489691152dd3e66af34c2948b560443f5481a1e94638cf9099b872287909bcde",
     "examples.benchmarks.openfhe_post_rms_replacement_control":
@@ -111,6 +127,21 @@ DELAYED_REFUSALS = {
     "fixed-tail ideal gate enclosure exceeds [-3, 3]": "delayed-clear:gate-ball-refusal",
     "mixed generated RMS exceeds output bounds": "delayed-clear:rms-output-refusal",
     "mixed generated MLP exceeds output bound": "delayed-clear:mlp-output-refusal",
+}
+# Only numeric refusals from the pinned combined screen are reportable.
+# Wire, schedule, scale, shape and padding mismatches still abort privately.
+SEMANTIC_REFUSALS = {
+    # The post-attention RMS coordinate exception also covers an unexpected opcode.
+    "Q54 gate outside the fixed SiLU interval": "delayed-clear:semantic-domain-refusal",
+    **{f"Q54 {label} ideal encoding range exhausted": "delayed-clear:coefficient-headroom-refusal"
+       for label in ("O head 0", "O head 1", "skip", "up", "folded-down")},
+    **{f"Q54 {label} ideal centered headroom exhausted": "delayed-clear:coefficient-headroom-refusal"
+       for label in (
+           *(f"{table} {stage}" for table in ("O head 0", "O head 1", "up", "folded-down")
+             for stage in ("input", "pre-drop", "post-drop")),
+           "O both heads", "Q20 residual add", "Q20 residual lift", "Q3 residual trim",
+           "Q2 aligned residual", "Q2 terminal add",
+       )},
 }
 FOURFOLD_STATUSES = {FOURFOLD_PASS} | {
     "fourfold-refusal:" + ",".join(fields)
@@ -296,7 +327,8 @@ def bind(root, interpreter):
     pins = {installed: OBSERVER}
     for name, digest in MODULES.items():
         prefix = root / "python" if name.startswith("pllm.") else root
-        path = prefix.joinpath(*name.split(".")).with_suffix(".py")
+        path = (root / _ENCODER_IMPORTS[name] if name in _ENCODER_IMPORTS
+                else prefix.joinpath(*name.split(".")).with_suffix(".py"))
         if path not in paths:
             raise ValueError("local module is not tracked")
         pins[path] = digest
@@ -490,9 +522,11 @@ def _fit_report(result):
     return result
 
 
-def _delayed_report(result):
+def _delayed_report(result, *, semantic=False):
     if result["status"] != DELAYED_PASS:
-        _require(set(result) == {"status"} and result["status"] in DELAYED_REFUSALS.values())
+        status = result["status"]
+        _require(set(result) == {"status"} and (status in DELAYED_REFUSALS.values()
+                                               or (semantic and status in SEMANTIC_REFUSALS.values())))
         return result
     _require(set(result) == {"status", "checked_residual_rows", "checked_terminal_slots",
                              "residual_l2_upper_max", "rms_row_relative_l2_max", "mlp_all_slot_abs_error_max"})
@@ -504,7 +538,7 @@ def _delayed_report(result):
     return result
 
 
-def _observe(resources, deadline, issue, source, candidate, *, fourfold_fit=False, delayed=None):
+def _observe(resources, deadline, issue, source, candidate, *, fourfold_fit=False, delayed=None, semantic=False):
     resources.observe(launch=True)
     resources.remaining(deadline)
     issued = issue()
@@ -516,13 +550,17 @@ def _observe(resources, deadline, issue, source, candidate, *, fourfold_fit=Fals
         try:
             result = delayed(issued, binding, skip, check_work=resources.check)
         except ValueError as error:
-            if (type(error) is not ValueError or len(error.args) != 1 or type(error.args[0]) is not str
-                    or error.args[0] not in DELAYED_REFUSALS):
+            if type(error) is not ValueError or len(error.args) != 1 or type(error.args[0]) is not str:
                 raise
-            result = {"status": DELAYED_REFUSALS[error.args[0]]}
+            status = DELAYED_REFUSALS.get(error.args[0])
+            if status is None and semantic:
+                status = SEMANTIC_REFUSALS.get(error.args[0])
+            if status is None:
+                raise
+            result = {"status": status}
         resources.check()
         resources.remaining(deadline)
-        return _delayed_report(result)
+        return _delayed_report(result, semantic=semantic)
     staged = (*source._bind(issued, binding), 1e-6, 1e6)
     del issued
     resources.check()
@@ -628,7 +666,7 @@ def _run_worker(args, deadline):
                     _require(attention_only["status"] == DELAYED_PASS)
                 delayed = partial(delayed, refined_rms=True)
             result = _observe(resources, deadline, issue, source, candidate,
-                              fourfold_fit=args.fourfold_fit, delayed=delayed)
+                               fourfold_fit=args.fourfold_fit, delayed=delayed, semantic=args.refined_input_rms)
             if checkpoint is None:
                 _require(result["status"] == (DELAYED_PASS if args.delayed_clear else FOURFOLD_PASS))
                 if attention_only is not None:
@@ -651,7 +689,8 @@ def _run_worker(args, deadline):
     def project(result):
         if args.delayed_clear:
             return _delayed_report({key: value for key, value in result.items()
-                                    if key not in ("resource_quote", "resource_policy")})
+                                    if key not in ("resource_quote", "resource_policy")},
+                                   semantic=args.refined_input_rms)
         if args.fourfold_fit:
             return _fit_report({"status": result["status"]})
         return _project(result)
@@ -897,7 +936,7 @@ def main(*, worker_deadline=None):
         elif args.binding_only:
             _require(result == {"status": BINDING})
         if args.delayed_clear:
-            _delayed_report(result)
+            _delayed_report(result, semantic=args.refined_input_rms)
         elif args.fourfold_fit:
             _fit_report(result)
         elif not args.binding_only:

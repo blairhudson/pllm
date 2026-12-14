@@ -285,6 +285,46 @@ def test_delayed_parity_failure_is_not_a_public_numeric_refusal():
     assert caught.value is error
 
 
+def test_refined_generated_semantic_screen_runs_real_coefficient_check(monkeypatch):
+    from examples.benchmarks import openfhe_q54_coefficient_bounds as coefficients
+
+    check = Mock(wraps=coefficients._check_delayed_fourfold_coefficients)
+    monkeypatch.setattr(coefficients, "_check_delayed_fourfold_coefficients", check)
+    result = observer._observe(
+        Mock(), 30, lambda: observer._generated_operands(candidate, np, 643), source, candidate,
+        delayed=lambda *args, **kwargs: comparison.compare_delayed_clear(
+            *args, **kwargs, refined=True, refined_rms=True,
+        ),
+        semantic=True,
+    )
+    assert result["status"] == observer.DELAYED_PASS
+    assert (result["checked_residual_rows"], result["checked_terminal_slots"]) == (6, 24_576)
+    check.assert_called_once()
+
+
+@pytest.mark.parametrize(("reason", "status"), [
+    ("Q54 gate outside the fixed SiLU interval", "delayed-clear:semantic-domain-refusal"),
+    ("Q54 Q2 terminal add ideal centered headroom exhausted", "delayed-clear:coefficient-headroom-refusal"),
+    ("Q54 skip ideal encoding range exhausted", "delayed-clear:coefficient-headroom-refusal"),
+    ("Q54 post-attention RMS coordinate outside fixed domain", None),
+    ("combined Q54 semantic context cut order or coverage differs", None),
+    ("invalid Q54 MLP wire prefix", None),
+    ("Q54 alignment scalar outside rounding band", None),
+])
+def test_semantic_refusal_projection_is_exact_and_combined_only(reason, status):
+    error = ValueError(reason)
+    for semantic in (False, True):
+        delayed = Mock(side_effect=error)
+        args = (Mock(), 30, lambda: observer._generated_operands(candidate, np, 643), source, candidate)
+        if semantic and status is not None:
+            assert observer._observe(*args, delayed=delayed, semantic=True) == {"status": status}
+        else:
+            with pytest.raises(ValueError) as caught:
+                observer._observe(*args, delayed=delayed, semantic=semantic)
+            assert caught.value is error
+        delayed.assert_called_once()
+
+
 @pytest.mark.parametrize("status", ["deterministic-deficit", "deficit-unresolved", "centered-range-refusal"])
 def test_delayed_only_refusal_aborts_after_ordinary_slack(monkeypatch, status):
     replay = candidate._replay_candidate
@@ -443,6 +483,32 @@ def test_parent_rechecks_delayed_coverage_and_bounds(tmp_path, monkeypatch, caps
         _invoke_parent(monkeypatch, tmp_path, "--generated", "--delayed-clear")
     assert error.value.code == 1
     assert capsysbinary.readouterr() == (b"", b"six-row observer aborted; no authorized result\n")
+
+
+@pytest.mark.parametrize(("generated", "refined_rms", "extra"), [
+    (False, True, False), (False, False, False), (False, True, True), (True, True, False),
+])
+def test_parent_semantic_refusal_never_qualifies_generated_peak(
+    tmp_path, monkeypatch, capsysbinary, generated, refined_rms, extra,
+):
+    report = {"status": "delayed-clear:coefficient-headroom-refusal"}
+    if extra:
+        report["private"] = "Q2 terminal add"
+    frame = {"report": report, "generated_peak_bytes": 123} if generated else report
+    monkeypatch.setattr(observer, "_collect", Mock(return_value=frame))
+    flags = ["--delayed-clear", "--refined-attention"]
+    if refined_rms:
+        flags.append("--refined-input-rms")
+    flags += ["--generated"] if generated else ["--checkpoint", "/private", "--generated-peak-bytes", "123"]
+    if not generated and refined_rms and not extra:
+        _invoke_parent(monkeypatch, tmp_path, *flags)
+        assert capsysbinary.readouterr() == (observer._encode(report), b"")
+    else:
+        with pytest.raises(SystemExit) as error:
+            _invoke_parent(monkeypatch, tmp_path, *flags)
+        assert error.value.code == 1
+        assert capsysbinary.readouterr() == (b"", b"six-row observer aborted; no authorized result\n")
+    observer._collect.assert_called_once()
 
 
 @pytest.mark.parametrize("peak", [6838393241, 6838393242, 8 * observer.GIB])
