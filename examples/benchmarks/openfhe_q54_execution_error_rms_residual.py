@@ -335,7 +335,7 @@ class RefinedPhase:
     trace: tuple[wrap.Check, ...]
 
 
-def _finite(graph, points, gamma, public, region_type):
+def _finite(graph, points, gamma, public, region_type, *, on_gamma=None):
     states = energy._states(graph.records, public, (CUT,))
     # The final record's postdrop state is counterfactual: projection takes the
     # raw product, and each rotated baby is reset independently.
@@ -363,6 +363,8 @@ def _finite(graph, points, gamma, public, region_type):
     active = region(active_mask)
     padding = region(row_active & ~feature_active)
     inactive = None if rows == ROWS else region(~row_active)
+    if on_gamma is not None:
+        on_gamma(gamma_t)
     return replay, end, active_mask, (active, padding, inactive), raw, reset
 
 
@@ -433,12 +435,14 @@ def refined_replay(*, rms_rescale=1):
     return tuple(phases)
 
 
-def _bound_k4_replay(candidate, gamma, *, check_work=None):
+def _bound_k4_replay(candidate, gamma, *, check_work=None, on_gamma=None):
     """Return conditional CPU envelopes for a bound generated or descriptor K4.
 
     The caller supplies a stable candidate from the trusted operand binder.
     The source and gamma are small local snapshots; the finite reference is
     the exact packed polynomial, and all physical error caps are hypotheses.
+    An optional trusted consumer receives (rows, prefix, clear box, table,
+    raw gamma error) in phase order. Consume the arrays within the call.
     """
     require(type(gamma) is np.ndarray and gamma.shape == (U.HIDDEN,)
             and gamma.dtype == np.dtype("<f4") and np.isfinite(gamma).all(), "wrong bound RMS gamma")
@@ -453,32 +457,57 @@ def _bound_k4_replay(candidate, gamma, *, check_work=None):
     descriptor_k4 = candidate.wire.startswith(U._RESCALED_RMS_DESCRIPTOR_CLEAR)
     audits = events._refined_preflight(candidate, gamma, rms_rescale=4, check_work=check_work,
                                        descriptor_k4=descriptor_k4)
+    require(tuple(audit.shape for audit in audits) == U.TWO_DECODE_SHAPES, "wrong bound RMS phase order")
     inputs = []
-    for audit, (source, plan, *_) in zip(audits, candidate.phases, strict=True):
+    for audit, (source, plan, table, *_) in zip(audits, candidate.phases, strict=True):
         rows, prefix = audit.shape
         require(type(source) is np.ndarray and source.shape == (PERIOD,) and source.dtype == np.dtype("<f8"),
                 "wrong bound RMS packed source extent or dtype")
         source = source.copy()
         expected = U.pack_rows(embeddings[prefix - rows:prefix])
         require(np.array_equal(source.view("<u8"), expected.view("<u8")), "wrong bound RMS source or padding")
-        inputs.append((audit, source, plan))
+        inputs.append((audit, source, plan, table))
 
     phases = []
-    for audit, source, plan in inputs:
+    for audit, source, plan, table in inputs:
         if check_work is not None:
             check_work()
-        phases.append(_bound_k4_phase(audit, source, plan, gamma, public))
+        phases.append(_bound_k4_phase(audit, source, plan, table, gamma, public,
+                                      on_gamma=on_gamma, check_work=check_work))
     return tuple(phases)
 
 
-def _bound_k4_phase(audit, source, plan, gamma, public):
-    rows, _ = audit.shape
+def _bound_k4_phase(audit, source, plan, table, gamma, public, *, on_gamma, check_work):
+    rows, prefix = audit.shape
     wire = U._audit_packed_wire(plan, "Q54 bound K4 finite RMS")
     packed_gamma = _packed_gamma(wire, rows, gamma)
     records = tuple(unpack_from("<HHH", record) for record in wire)
     points = energy._bound_points(records, source, rows)
     graph = events._bound_k4_graph(audit, wire, source, points, public)
-    replay, _, _, regions, raw, reset = _finite(graph, points, packed_gamma, public, RescaledRegion)
+
+    def screen(gamma_t):
+        if check_work is not None:
+            check_work()
+        # The packed clear product has unit gains; QKV starts from the raw
+        # physical owner of that same product, before any baby switch/reset.
+        box, _, _ = U._program(plan, (U._point(source),), (U.Q,), U.RMS_TOWERS, rows=rows)
+        require(type(box) is tuple and len(box) == 2
+                and all(type(endpoint) is np.ndarray and endpoint.dtype == np.float64 for endpoint in box),
+                "wrong bound K4 clear gamma box")
+        U._check_semantic_box(box, "bound K4 clear gamma")
+        # The tail's semantic row check uses a different layout. The bound
+        # gamma payload pins this phase's zero feature and row padding.
+        zero_lanes = packed_gamma == 0
+        require(all(not endpoint[zero_lanes].any() for endpoint in box), "nonzero bound K4 clear gamma padding")
+        require(type(gamma_t) is np.ndarray and gamma_t.shape == (ORBIT,) and gamma_t.dtype == np.float64
+                and np.isfinite(gamma_t).all() and np.all(gamma_t >= 0), "wrong bound K4 raw gamma radius")
+        if check_work is not None:
+            check_work()
+        on_gamma(rows, prefix, box, table, gamma_t)
+
+    replay, _, _, regions, raw, reset = _finite(
+        graph, points, packed_gamma, public, RescaledRegion, on_gamma=screen if on_gamma is not None else None,
+    )
     return RefinedPhase(graph.phase, *regions, raw, reset, tuple(replay.trace))
 
 

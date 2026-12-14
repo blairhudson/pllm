@@ -8,7 +8,7 @@ clear comparison uses the same operands without a role handoff.
 from collections import defaultdict
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass
 from fractions import Fraction
 from hashlib import sha256
 from math import prod
@@ -35,6 +35,13 @@ _RESCALED_RMS_PROGRAM_PINS = (
     "1d264dbf9ff3aae12140c0cfd845881551c9f2bb7008c93d8261c45cefb9cce9",
     "d74b6b66419499c6bf86ade8f4f933a900b7b70f51436964bb5029e54a42d430",
     "04dca6c1ba233761c2b5d21f96702c9ba9e185134c7f5e932ff37b0fecc9384e",
+)
+_QKV_ENVELOPE_FIELDS = (
+    ("selected_floor", "conditional_v_floor_e15"),
+    ("selected_error", "conditional_v_error_e15"),
+    ("global_error", "conditional_kv_error_e15"),
+    ("clear_extent", "clear_kv_extent_e15"),
+    ("clear_v_extent", "clear_v_extent_e15"),
 )
 
 
@@ -488,18 +495,47 @@ def _check_refined_packed_schedule(candidate, gamma, *, check_work=None, rms_res
     return tuple(rms_schedules)
 
 
-def _conditional_rms_envelope(candidate, gamma, *, check_work):
+def _conditional_rms_envelope(candidate, gamma, *, check_work, projections=None):
     if check_work is not None:
         check_work()
     from examples.benchmarks import openfhe_q54_execution_error_rms_residual as rms
     if check_work is not None:
         check_work()
 
-    phases = rms._bound_k4_replay(candidate, gamma, check_work=check_work)
+    screened = []
+    maxima = {}
+
+    def screen(rows, prefix, box, table, gamma_error):
+        shape = rows, prefix
+        expected = upstream.TWO_DECODE_SHAPES
+        if len(screened) >= len(expected) or shape != expected[len(screened)]:
+            raise ValueError("Q54 conditional QKV envelope phase order differs")
+        result = rms.qkv._k4_screen(rows, prefix, box, table, projections, gamma_error, check_work=check_work)
+        if check_work is not None:
+            check_work()
+        if not is_dataclass(result) or isinstance(result, type):
+            raise ValueError("Q54 conditional QKV envelope result structure differs")
+        values = tuple(getattr(result, attr, None) for attr, _ in _QKV_ENVELOPE_FIELDS)
+        if any(type(value) is not Fraction or value <= 0 for value in values):
+            raise ValueError("Q54 conditional QKV envelope requires positive Fraction bounds")
+        wrap_bits = getattr(result, "wrap_bits", None)
+        if type(wrap_bits) is not int or wrap_bits <= 0:
+            raise ValueError("Q54 conditional QKV envelope wrap headroom differs")
+        floor, selected, global_error, extent, v_extent = values
+        if not floor <= selected <= global_error or v_extent > extent:
+            raise ValueError("Q54 conditional QKV envelope bound ordering differs")
+        for (_, key), value in zip(_QKV_ENVELOPE_FIELDS, values, strict=True):
+            maxima[key] = max(maxima.get(key, value), value)
+        screened.append(shape)
+
+    options = {} if projections is None else {"on_gamma": screen}
+    phases = rms._bound_k4_replay(candidate, gamma, check_work=check_work, **options)
     if check_work is not None:
         check_work()
     if tuple(phase.shape for phase in phases) != upstream.TWO_DECODE_SHAPES:
         raise ValueError("Q54 conditional RMS envelope phase order differs")
+    if projections is not None and tuple(screened) != upstream.TWO_DECODE_SHAPES:
+        raise ValueError("Q54 conditional QKV envelope phase coverage differs")
     regions = []
     for phase in phases:
         coverage = (phase.active, phase.feature_padding)
@@ -520,19 +556,24 @@ def _conditional_rms_envelope(candidate, gamma, *, check_work):
     }
     if any(type(value) is not int or not 0 < value <= 2**63 - 1 for value in envelope.values()):
         raise ValueError("Q54 conditional RMS envelope outside positive signed 64-bit units")
+    qkv = {key: rms._units(value) for key, value in maxima.items()}
+    if any(type(value) is not int or not 0 < value <= 2**63 - 1 for value in qkv.values()):
+        raise ValueError("Q54 conditional QKV envelope outside positive signed 64-bit units")
+    envelope.update(qkv)
     return envelope
 
 
 def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=False, refined_rms=False, rms_rescale=1,
-                          rms_envelope=False):
+                          rms_envelope=False, qkv_envelope=False):
     """Check trained-style PRE64 delayed replay against ordinary replay and dense ideals.
 
     Accept the same descriptor operands, fixed source binding and independent
     skip as SixRowComparison. Return aggregate CPU metrics or raise ValueError
     on refusal. K4 requires both refined flags and uses a descriptor-only clear
     manifest. Only this profile accepts the optional conditional RMS bounds,
-    reported in upward-rounded 1e-15 slot units. The optional work check may
-    stop replay; no role is launched.
+    reported in upward-rounded 1e-15 slot units. The optional QKV diagnostic
+    requires those RMS bounds and uses the same units. The optional work check
+    may stop replay; no role is launched.
     """
     upstream._validate_rms_rescale(rms_rescale)
     descriptor_k4 = rms_rescale == 4
@@ -542,6 +583,10 @@ def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=Fal
         raise ValueError("Q54 RMS envelope requires a boolean")
     if rms_envelope and not descriptor_k4:
         raise ValueError("Q54 RMS envelope requires combined refined descriptor K4")
+    if type(qkv_envelope) is not bool:
+        raise ValueError("Q54 QKV envelope requires a boolean")
+    if qkv_envelope and not rms_envelope:
+        raise ValueError("Q54 QKV envelope requires the RMS envelope")
     if check_work is not None:
         check_work()
     staged = _owned_staged(staged, binding)
@@ -562,7 +607,10 @@ def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=Fal
         staged, binding, candidate, generated_limits=False, ideal=ideal, check_work=check_work,
         descriptor_k4=descriptor_k4,
     )
-    envelope = _conditional_rms_envelope(candidate, staged[1], check_work=check_work) if rms_envelope else {}
+    envelope = {}
+    if rms_envelope:
+        options = {"projections": staged[2]} if qkv_envelope else {}
+        envelope = _conditional_rms_envelope(candidate, staged[1], check_work=check_work, **options)
     del candidate
     gamma, weights = (np.asarray(value, dtype=np.float64) for value in staged[4:6])
     metrics = []

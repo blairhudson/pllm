@@ -156,6 +156,8 @@ FOURFOLD_FIELDS = ("o", "skip", "up", "folded-down")
 FOURFOLD_PASS = "fourfold-coefficients-fit"
 DELAYED_PASS = "delayed-clear-pass"
 RMS_ENVELOPE_FIELDS = ("conditional_pre_gamma_e15", "conditional_raw_gamma_e15", "conditional_reset_gamma_e15")
+QKV_ENVELOPE_FIELDS = ("conditional_v_floor_e15", "conditional_v_error_e15", "conditional_kv_error_e15",
+                       "clear_v_extent_e15", "clear_kv_extent_e15")
 DELAYED_REFUSALS = {
     **{f"Q54 trained clear replay: {status}": f"delayed-clear:{status}"
        for status in DOMAIN_REFUSALS | (COMPLETE - {"deterministic-slack"})},
@@ -575,7 +577,7 @@ def _fit_report(result):
     return result
 
 
-def _delayed_report(result, *, semantic=False, rms_envelope=False):
+def _delayed_report(result, *, semantic=False, rms_envelope=False, qkv_envelope=False):
     if result["status"] != DELAYED_PASS:
         status = result["status"]
         _require(set(result) == {"status"} and (status in DELAYED_REFUSALS.values()
@@ -583,23 +585,27 @@ def _delayed_report(result, *, semantic=False, rms_envelope=False):
         return result
     fields = {"status", "checked_residual_rows", "checked_terminal_slots",
               "residual_l2_upper_max", "rms_row_relative_l2_max", "mlp_all_slot_abs_error_max"}
-    if rms_envelope:
-        fields.update(RMS_ENVELOPE_FIELDS)
-    _require(set(result) == fields)
+    envelope_fields = RMS_ENVELOPE_FIELDS if rms_envelope else ()
+    if qkv_envelope:
+        envelope_fields += QKV_ENVELOPE_FIELDS
+    _require(set(result) == fields.union(envelope_fields))
     for name, count in (("checked_residual_rows", 6), ("checked_terminal_slots", 24576)):
         _require(type(result[name]) is int and result[name] == count)
     _require(0 <= Fraction(_number(result["residual_l2_upper_max"])) < RADIUS
              and 0 <= _number(result["rms_row_relative_l2_max"]) <= 1e-7
              and 0 <= _number(result["mlp_all_slot_abs_error_max"]) <= 5e-5)
-    if rms_envelope:
-        # Comparison supplies upward-rounded bounds in 1e-15 units.
-        _require(all(type(result[name]) is int and 1 <= result[name] <= 2**63 - 1
-                     for name in RMS_ENVELOPE_FIELDS))
+    # Comparison supplies upward-rounded bounds in 1e-15 units.
+    _require(all(type(result[name]) is int and 1 <= result[name] <= 2**63 - 1 for name in envelope_fields))
+    if qkv_envelope:
+        # These aggregate estimates are diagnostic even when they exceed pilot limits.
+        _require(result["conditional_v_floor_e15"] <= result["conditional_v_error_e15"]
+                 <= result["conditional_kv_error_e15"]
+                 and result["clear_v_extent_e15"] <= result["clear_kv_extent_e15"])
     return result
 
 
 def _observe(resources, deadline, issue, source, candidate, *,
-             fourfold_fit=False, delayed=None, semantic=False, rms_envelope=False):
+             fourfold_fit=False, delayed=None, semantic=False, rms_envelope=False, qkv_envelope=False):
     resources.observe(launch=True)
     resources.remaining(deadline)
     issued = issue()
@@ -621,7 +627,7 @@ def _observe(resources, deadline, issue, source, candidate, *,
             result = {"status": status}
         resources.check()
         resources.remaining(deadline)
-        return _delayed_report(result, semantic=semantic, rms_envelope=rms_envelope)
+        return _delayed_report(result, semantic=semantic, rms_envelope=rms_envelope, qkv_envelope=qkv_envelope)
     staged = (*source._bind(issued, binding), 1e-6, 1e6)
     del issued
     resources.check()
@@ -776,11 +782,13 @@ def _run_worker(args, deadline):
                     delayed = partial(delayed, rms_rescale=args.rms_rescale)
                 if args.rms_envelope:
                     delayed = partial(delayed, rms_envelope=True)
+                if args.qkv_envelope:
+                    delayed = partial(delayed, qkv_envelope=True)
             phase = (_GeneratedAbort.COMBINED_CONTROL if args.refined_input_rms else
                      _GeneratedAbort.ATTENTION_CONTROL if args.refined_attention else _GeneratedAbort.CONTROL_MISMATCH)
             result = _observe(resources, deadline, issue, source, candidate,
                                fourfold_fit=args.fourfold_fit, delayed=delayed, semantic=args.refined_input_rms,
-                               rms_envelope=args.rms_envelope)
+                               rms_envelope=args.rms_envelope, qkv_envelope=args.qkv_envelope)
             if checkpoint is None:
                 _require(result["status"] == (DELAYED_PASS if args.delayed_clear else FOURFOLD_PASS))
                 if attention_only is not None:
@@ -816,7 +824,8 @@ def _run_worker(args, deadline):
         if args.delayed_clear:
             return _delayed_report({key: value for key, value in result.items()
                                     if key not in ("resource_quote", "resource_policy")},
-                                   semantic=args.refined_input_rms, rms_envelope=args.rms_envelope)
+                                   semantic=args.refined_input_rms, rms_envelope=args.rms_envelope,
+                                   qkv_envelope=args.qkv_envelope)
         if args.fourfold_fit:
             return _fit_report({"status": result["status"]})
         return _project(result)
@@ -1030,6 +1039,8 @@ def main(*, worker_deadline=None):
     parser.add_argument("--refined-input-rms", action="store_true")
     parser.add_argument("--rms-rescale", type=int, choices=(4,), help="opt into K4 for combined delayed clear replay")
     parser.add_argument("--rms-envelope", action="store_true", help="report conditional RMS bounds with explicit K4")
+    parser.add_argument("--qkv-envelope", action="store_true",
+                        help="report aggregate conditional QKV diagnostics (requires --rms-envelope)")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--binding-only", action="store_true")
     mode.add_argument("--generated", action="store_true")
@@ -1043,6 +1054,8 @@ def main(*, worker_deadline=None):
         parser.error("RMS rescale requires refined input RMS")
     if args.rms_envelope and args.rms_rescale != 4:
         parser.error("RMS envelope requires explicit RMS rescale 4")
+    if args.qkv_envelope and not args.rms_envelope:
+        parser.error("QKV envelope requires RMS envelope")
     if args.binding_only and (args.fourfold_fit or args.delayed_clear):
         parser.error("comparison requires operands")
     if args.checkpoint is not None:
@@ -1111,7 +1124,8 @@ def main(*, worker_deadline=None):
         elif args.binding_only:
             _require(result == {"status": BINDING})
         if args.delayed_clear:
-            _delayed_report(result, semantic=args.refined_input_rms, rms_envelope=args.rms_envelope)
+            _delayed_report(result, semantic=args.refined_input_rms, rms_envelope=args.rms_envelope,
+                            qkv_envelope=args.qkv_envelope)
         elif args.fourfold_fit:
             _fit_report(result)
         elif not args.binding_only:

@@ -205,7 +205,7 @@ def test_six_row_cpu_quote_keeps_shared_reserve_cache_and_measured_peak_margin()
 def _generated_args():
     return SimpleNamespace(root=None, interpreter=None, checkpoint=None, generated=True, binding_only=False,
                            generated_peak_bytes=None, fourfold_fit=False, delayed_clear=False, refined_attention=False,
-                           refined_input_rms=False, rms_rescale=None, rms_envelope=False)
+                           refined_input_rms=False, rms_rescale=None, rms_envelope=False, qkv_envelope=False)
 
 
 def _mock_generated_binding(monkeypatch, *, check_loaded=lambda: None):
@@ -239,18 +239,43 @@ _RMS_ENVELOPE = {
     "conditional_raw_gamma_e15": 315,
     "conditional_reset_gamma_e15": 2**63 - 1,
 }
+# Large estimates exercise diagnostic release even when they miss pilot limits.
+_QKV_ENVELOPE = {
+    "conditional_v_floor_e15": 1,
+    "conditional_v_error_e15": 10**15,
+    "conditional_kv_error_e15": 2**63 - 1,
+    "clear_v_extent_e15": 10**15,
+    "clear_kv_extent_e15": 10**15,
+}
 
 
-def _invalid_envelope_reports():
+def _invalid_delayed_envelope_reports():
     base = _delayed_pass()
     valid = base | _RMS_ENVELOPE
-    yield pytest.param(False, valid, id="opted-out")
+    yield pytest.param(False, False, valid, id="rms-opted-out")
     for name in _RMS_ENVELOPE:
-        yield pytest.param(True, {key: value for key, value in valid.items() if key != name}, id=f"missing-{name}")
+        yield pytest.param(True, False, {key: value for key, value in valid.items() if key != name},
+                           id=f"missing-{name}")
     for value in (True, 1.0, "1", 0, -1, 2**63, None):
-        yield pytest.param(True, valid | {"conditional_pre_gamma_e15": value}, id=f"invalid-{value!r}")
-    yield pytest.param(True, valid | {"private": 1}, id="extra-field")
-    yield pytest.param(True, {"status": "delayed-clear:rms-output-refusal"} | _RMS_ENVELOPE, id="refusal-extra")
+        yield pytest.param(True, False, valid | {"conditional_pre_gamma_e15": value}, id=f"invalid-rms-{value!r}")
+    yield pytest.param(True, False, valid | {"private": 1}, id="rms-extra-field")
+    refusal = {"status": "delayed-clear:rms-output-refusal"}
+    yield pytest.param(True, False, refusal | _RMS_ENVELOPE, id="rms-refusal-extra")
+    valid = valid | _QKV_ENVELOPE
+    yield pytest.param(True, False, valid, id="qkv-opted-out")
+    for name in _QKV_ENVELOPE:
+        yield pytest.param(True, True, {key: value for key, value in valid.items() if key != name},
+                           id=f"missing-{name}")
+    for value in (True, 1.0, "1", 0, -1, 2**63, None):
+        yield pytest.param(True, True, valid | {"conditional_v_floor_e15": value}, id=f"invalid-qkv-{value!r}")
+    for name, value in (
+        ("conditional_v_floor_e15", 10**15 + 1),
+        ("conditional_kv_error_e15", 10**15 - 1),
+        ("clear_kv_extent_e15", 10**15 - 1),
+    ):
+        yield pytest.param(True, True, valid | {name: value}, id=f"out-of-order-{name}")
+    yield pytest.param(True, True, valid | {"private": [1]}, id="qkv-extra-field")
+    yield pytest.param(True, True, refusal | _QKV_ENVELOPE, id="qkv-refusal-extra")
 
 
 @pytest.fixture
@@ -267,23 +292,27 @@ def fake_delayed_worker(monkeypatch):
     return args, compare, resources
 
 
-@pytest.mark.parametrize(("factor", "envelope", "unchanged_metric"), [
-    (None, False, None),
-    (4, False, None),
-    (4, True, None),
-    (4, True, "residual_l2_upper_max"),
-    (4, True, "rms_row_relative_l2_max"),
+@pytest.mark.parametrize(("factor", "envelope", "qkv", "unchanged_metric"), [
+    (None, False, False, None),
+    (4, False, False, None),
+    (4, True, False, None),
+    (4, True, True, None),
+    (4, True, False, "residual_l2_upper_max"),
+    (4, True, True, "rms_row_relative_l2_max"),
 ])
-def test_generated_rms_rescale_controls(monkeypatch, fake_delayed_worker, factor, envelope, unchanged_metric):
+def test_generated_rms_rescale_controls(monkeypatch, fake_delayed_worker, factor, envelope, qkv, unchanged_metric):
     args, compare, resources = fake_delayed_worker
     args.rms_rescale = factor
     args.rms_envelope = envelope
+    args.qkv_envelope = qkv
     issue = Mock(side_effect=lambda *args: (np.zeros((6, 128), dtype=np.float32),))
     monkeypatch.setattr(observer, "_generated_operands", issue)
     attention = _delayed_pass()
     combined = attention | {"residual_l2_upper_max": 1e-10, "rms_row_relative_l2_max": 1e-8}
     if envelope:
         combined.update(_RMS_ENVELOPE)
+    if qkv:
+        combined.update(_QKV_ENVELOPE)
     if unchanged_metric is not None:
         combined[unchanged_metric] = attention[unchanged_metric]
     compare.side_effect = [ValueError("mixed generated RMS exceeds output bounds"), attention, combined]
@@ -302,6 +331,8 @@ def test_generated_rms_rescale_controls(monkeypatch, fake_delayed_worker, factor
     combined_options = {"refined": True, "refined_rms": True} | rescale
     if envelope:
         combined_options["rms_envelope"] = True
+    if qkv:
+        combined_options["qkv_envelope"] = True
     assert [invocation.kwargs for invocation in compare.call_args_list] == [
         work, work | {"refined": True}, work | combined_options,
     ]
@@ -309,20 +340,25 @@ def test_generated_rms_rescale_controls(monkeypatch, fake_delayed_worker, factor
     continuation.run_roles.assert_not_called()
 
 
-@pytest.mark.parametrize(("factor", "envelope"), [(None, False), (4, False), (4, True)])
-def test_trained_rms_rescale_issues_once(monkeypatch, fake_delayed_worker, factor, envelope):
+@pytest.mark.parametrize(("factor", "envelope", "qkv"), [
+    (None, False, False), (4, False, False), (4, True, False), (4, True, True),
+])
+def test_trained_rms_rescale_issues_once(monkeypatch, fake_delayed_worker, factor, envelope, qkv):
     args, compare, resources = fake_delayed_worker
     args.generated = False
     args.checkpoint = Path("/private")
     args.generated_peak_bytes = 123
     args.rms_rescale = factor
     args.rms_envelope = envelope
+    args.qkv_envelope = qkv
     issued = (np.zeros((6, 128), dtype=np.float32),)
     issue = Mock(return_value=issued)
     monkeypatch.setattr(continuation, "_trained_weights", issue)
     generate = Mock(side_effect=AssertionError("no generated operands on the trained route"))
     monkeypatch.setattr(observer, "_generated_operands", generate)
     compare.return_value = _delayed_pass() | (_RMS_ENVELOPE if envelope else {})
+    if qkv:
+        compare.return_value.update(_QKV_ENVELOPE)
 
     assert json.loads(observer._run_worker(args, time.monotonic() + 5)) == compare.return_value
     issue.assert_called_once_with(args.checkpoint, resources)
@@ -332,20 +368,23 @@ def test_trained_rms_rescale_issues_once(monkeypatch, fake_delayed_worker, facto
     options = {"check_work": resources.check, "refined": True, "refined_rms": True} | rescale
     if envelope:
         options["rms_envelope"] = True
+    if qkv:
+        options["qkv_envelope"] = True
     assert compare.call_args.kwargs == options
     generate.assert_not_called()
     continuation.run_roles.assert_not_called()
 
 
-@pytest.mark.parametrize(("envelope", "report"), list(_invalid_envelope_reports()))
+@pytest.mark.parametrize(("envelope", "qkv", "report"), list(_invalid_delayed_envelope_reports()))
 @pytest.mark.parametrize("stage", ["comparison", "publication"])
-def test_worker_rejects_invalid_rms_envelope(monkeypatch, fake_delayed_worker, envelope, report, stage):
+def test_worker_rejects_invalid_delayed_envelope(monkeypatch, fake_delayed_worker, envelope, qkv, report, stage):
     args, compare, resources = fake_delayed_worker
     args.generated = False
     args.checkpoint = Path("/private")
     args.generated_peak_bytes = 123
     args.rms_rescale = 4
     args.rms_envelope = envelope
+    args.qkv_envelope = qkv
     issue = Mock(return_value=(np.zeros((6, 128), dtype=np.float32),))
     monkeypatch.setattr(continuation, "_trained_weights", issue)
     if stage == "publication":
@@ -355,6 +394,8 @@ def test_worker_rejects_invalid_rms_envelope(monkeypatch, fake_delayed_worker, e
 
         monkeypatch.setattr(continuation, "supervise_ckks_control", replace_staged_report)
         compare.return_value = _delayed_pass() | (_RMS_ENVELOPE if envelope else {})
+        if qkv:
+            compare.return_value.update(_QKV_ENVELOPE)
     else:
         compare.return_value = report
 
@@ -399,6 +440,30 @@ def test_delayed_controls_and_single_checkpoint_issue(monkeypatch, refined, refi
     else:
         assert result == {"status": "delayed-clear:rms-output-refusal"}
     issue.assert_called_once()
+    continuation.run_roles.assert_not_called()
+
+
+@pytest.mark.parametrize("qkv", [False, True], ids=["rms-only", "rms-and-qkv"])
+def test_generated_envelope_diagnostics_release_only_aggregates(monkeypatch, qkv):
+    _mock_generated_binding(monkeypatch)
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(3))
+    args = _generated_args()
+    args.delayed_clear = args.refined_attention = args.refined_input_rms = True
+    args.rms_rescale = 4
+    args.rms_envelope = True
+    args.qkv_envelope = qkv
+
+    frame = json.loads(observer._run_worker(args, time.monotonic() + 60))
+
+    assert set(frame) == {"report", "generated_peak_bytes"}
+    assert frame["generated_peak_bytes"] == 123
+    report = frame["report"]
+    fields = _delayed_pass().keys() | _RMS_ENVELOPE.keys()
+    if qkv:
+        fields.update(_QKV_ENVELOPE)
+    assert set(report) == fields
+    assert report["status"] == observer.DELAYED_PASS
+    continuation._trained_weights.assert_not_called()
     continuation.run_roles.assert_not_called()
 
 
@@ -673,6 +738,7 @@ def test_parent_refuses_invalid_rms_rescale(tmp_path, monkeypatch, capsysbinary,
     ("--generated", *_COMBINED_FLAGS, "--rms-rescale", "2", "--rms-envelope"),
     ("--generated", *_COMBINED_FLAGS[:2], "--rms-rescale", "4", "--rms-envelope"),
     ("--binding-only", *_COMBINED_FLAGS, "--rms-rescale", "4", "--rms-envelope"),
+    ("--generated", *_COMBINED_FLAGS, "--rms-envelope", "--qkv-envelope"),
 ])
 def test_parent_requires_combined_explicit_k4_for_rms_envelope(tmp_path, monkeypatch, capsysbinary, flags):
     collect = Mock()
@@ -684,10 +750,22 @@ def test_parent_requires_combined_explicit_k4_for_rms_envelope(tmp_path, monkeyp
     collect.assert_not_called()
 
 
+def test_parent_requires_rms_envelope_for_qkv(tmp_path, monkeypatch, capsysbinary):
+    collect = Mock()
+    monkeypatch.setattr(observer, "_collect", collect)
+    with pytest.raises(SystemExit) as error:
+        _invoke_parent(monkeypatch, tmp_path, "--generated", *_COMBINED_FLAGS, "--rms-rescale", "4", "--qkv-envelope")
+    assert error.value.code == 2
+    assert capsysbinary.readouterr() == (b"", b"six-row observer invocation refused\n")
+    collect.assert_not_called()
+
+
 @pytest.mark.parametrize("generated", [False, True])
-@pytest.mark.parametrize("envelope", [False, True])
-def test_parent_forwards_explicit_rms_rescale(tmp_path, monkeypatch, capsysbinary, generated, envelope):
+@pytest.mark.parametrize(("envelope", "qkv"), [(False, False), (True, False), (True, True)])
+def test_parent_forwards_explicit_rms_rescale(tmp_path, monkeypatch, capsysbinary, generated, envelope, qkv):
     report = _delayed_pass() | (_RMS_ENVELOPE if envelope else {})
+    if qkv:
+        report.update(_QKV_ENVELOPE)
     frame = {"report": report, "generated_peak_bytes": 123} if generated else report
     collect = Mock(return_value=frame)
     monkeypatch.setattr(observer, "_collect", collect)
@@ -695,6 +773,8 @@ def test_parent_forwards_explicit_rms_rescale(tmp_path, monkeypatch, capsysbinar
     flags = (*mode, *_COMBINED_FLAGS, "--rms-rescale", "4")
     if envelope:
         flags += ("--rms-envelope",)
+    if qkv:
+        flags += ("--qkv-envelope",)
 
     _invoke_parent(monkeypatch, tmp_path, *flags)
 
@@ -704,15 +784,17 @@ def test_parent_forwards_explicit_rms_rescale(tmp_path, monkeypatch, capsysbinar
     assert capsysbinary.readouterr() == (observer._encode(report), stderr)
 
 
-@pytest.mark.parametrize(("envelope", "report"), list(_invalid_envelope_reports()))
+@pytest.mark.parametrize(("envelope", "qkv", "report"), list(_invalid_delayed_envelope_reports()))
 @pytest.mark.parametrize("generated", [False, True])
-def test_parent_rechecks_rms_envelope(tmp_path, monkeypatch, capsysbinary, envelope, report, generated):
+def test_parent_rechecks_delayed_envelope(tmp_path, monkeypatch, capsysbinary, envelope, qkv, report, generated):
     frame = {"report": report, "generated_peak_bytes": 123} if generated else report
     monkeypatch.setattr(observer, "_collect", Mock(return_value=frame))
     mode = ("--generated",) if generated else ("--checkpoint", "/private", "--generated-peak-bytes", "123")
     flags = (*mode, *_COMBINED_FLAGS, "--rms-rescale", "4")
     if envelope:
         flags += ("--rms-envelope",)
+    if qkv:
+        flags += ("--qkv-envelope",)
 
     with pytest.raises(SystemExit) as error:
         _invoke_parent(monkeypatch, tmp_path, *flags)
@@ -739,12 +821,14 @@ def test_parent_rechecks_delayed_coverage_and_bounds(tmp_path, monkeypatch, caps
     assert capsysbinary.readouterr() == (b"", b"six-row observer aborted; no authorized result\n")
 
 
-@pytest.mark.parametrize(("generated", "refined_rms", "extra", "envelope"), [
-    (False, True, False, False), (False, False, False, False), (False, True, True, False),
-    (True, True, False, False), (False, True, False, True), (True, True, False, True),
+@pytest.mark.parametrize(("generated", "refined_rms", "extra", "envelope", "qkv"), [
+    (False, True, False, False, False), (False, False, False, False, False),
+    (False, True, True, False, False), (True, True, False, False, False),
+    (False, True, False, True, False), (True, True, False, True, False),
+    (False, True, False, True, True), (True, True, False, True, True),
 ])
 def test_parent_semantic_refusal_never_qualifies_generated_peak(
-    tmp_path, monkeypatch, capsysbinary, generated, refined_rms, extra, envelope,
+    tmp_path, monkeypatch, capsysbinary, generated, refined_rms, extra, envelope, qkv,
 ):
     report = {"status": "delayed-clear:coefficient-headroom-refusal"}
     if extra:
@@ -756,6 +840,8 @@ def test_parent_semantic_refusal_never_qualifies_generated_peak(
         flags.append("--refined-input-rms")
     if envelope:
         flags += ["--rms-rescale", "4", "--rms-envelope"]
+    if qkv:
+        flags.append("--qkv-envelope")
     flags += ["--generated"] if generated else ["--checkpoint", "/private", "--generated-peak-bytes", "123"]
     if not generated and refined_rms and not extra:
         _invoke_parent(monkeypatch, tmp_path, *flags)
