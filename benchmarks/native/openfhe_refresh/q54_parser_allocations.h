@@ -22,6 +22,9 @@ struct Step {
     std::size_t limb_births = 0;
     std::array<std::size_t, static_cast<std::size_t>(Phase::count)> phase_peaks{};
     std::array<std::size_t, static_cast<std::size_t>(Phase::count)> phase_limb_births{};
+    // RMS only: maximum live non-limb allocation bytes, including resident
+    // metadata, before fixed charges. Zero for other arms.
+    std::size_t rms_nonlimb_peak_bytes = 0;
 };
 
 struct LimbLifetime {

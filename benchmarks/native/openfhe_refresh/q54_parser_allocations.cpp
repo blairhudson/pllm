@@ -112,19 +112,26 @@ std::uint64_t tick() {
 }
 
 void observe_peak() {
-    const auto bytes = ledgers[active].bytes;
-    const auto fixed = active == arm_index(Arm::rms) ? rms_fixed_bytes : fixed_bytes;
-    check(bytes <= std::numeric_limits<std::size_t>::max() - fixed, "charged peak overflow");
-    const auto charged = bytes + fixed;
-    auto& peak = ledgers[active].peak;
-    if (charged > peak)
-        peak = charged;
+    auto& ledger = ledgers[active];
+    const bool rms = active == arm_index(Arm::rms);
+    const auto fixed = rms ? rms_fixed_bytes : fixed_bytes;
+    check(ledger.bytes <= std::numeric_limits<std::size_t>::max() - fixed, "charged peak overflow");
+    const auto charged = ledger.bytes + fixed;
+    if (charged > ledger.peak)
+        ledger.peak = charged;
     if (step_open) {
         auto& phase_peak = step.phase_peaks[static_cast<std::size_t>(current_phase)];
         if (charged > phase_peak)
             phase_peak = charged;
         if (charged > step.peak)
             step.peak = charged;
+        if (rms) {
+            // Entry and births cover the maximum: a free removes non-limb
+            // bytes or subtracts the same limb bytes from both counters.
+            check(ledger.limb_bytes <= ledger.bytes, "invalid RMS non-limb accounting");
+            const auto nonlimb_bytes = ledger.bytes - ledger.limb_bytes;
+            step.rms_nonlimb_peak_bytes = std::max(step.rms_nonlimb_peak_bytes, nonlimb_bytes);
+        }
     }
 }
 
@@ -135,6 +142,8 @@ void record_birth(const void* base, std::size_t requested) {
     const auto bytes = malloc_size(base);
     check(bytes >= requested && bytes != 0, "malloc_size misses requested allocation");
     const bool limb = requested == mib;
+    if (limb && active == arm_index(Arm::rms))
+        check(bytes == mib, "RMS limb malloc_size must equal 1 MiB");
     entry = {base, tick(), bytes, active, requested};
     ++entries;
     if (active == no_arm)
