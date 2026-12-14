@@ -351,10 +351,36 @@ def test_raw_bridge_rejects_float_backing_ids(bridges):
     events = list(rms._events(*phase[1:4], bridge=bridge))
     i = next(i for i, e in enumerate(events) if e.action == "use" and e.site.stage == "qkv_return")
     events[i] = replace(events[i], backing=float(events[i].backing))
-    with pytest.raises(ValueError, match="backing lifetime/order"):
+    with pytest.raises(ValueError, match="invalid RMS backing ID"):
         rms._replay(*phase, supplied=events, bridge=bridge)
     with pytest.raises(ValueError, match="invalid RMS backing ID"):
         rms._census(events)
+
+
+class _StateTuple(tuple):
+    pass
+
+
+@pytest.mark.parametrize("site_change, event_change", [
+    ({"ssa": 72.0}, {}),
+    ({"step": True}, {}),
+    ({"state": (46.0, 2.0)}, {}),
+    ({"state": (46, 2.0)}, {}),
+    ({"state": _StateTuple((46, 2))}, {}),
+    ({"rotation": 4.0}, {}),
+    ({"prime": False}, {}),
+    ({}, {"size": False}),
+])
+def test_raw_bridge_rejects_equal_but_inexact_event_fields(bridges, site_change, event_change):
+    phase, bridge = bridges[0]
+    events = list(rms._events(*phase[1:4], bridge=bridge))
+    index = next(i for i, event in enumerate(events) if event.site.stage == "qkv_baby_input")
+    original = events[index]
+    events[index] = replace(original, site=replace(original.site, **site_change), **event_change)
+    assert events[index] == original  # Equality alone coerces these values.
+    for validate in (lambda: rms._replay(*phase, supplied=events, bridge=bridge), lambda: rms._census(events)):
+        with pytest.raises(ValueError, match="invalid RMS event size or site field type"):
+            validate()
 
 
 @pytest.mark.parametrize("tile, diagonal, bit", [(0, 17, False), (1, 1023, False), (1, 41, 1)])

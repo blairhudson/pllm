@@ -102,6 +102,19 @@ class Event:
     size: int = 0
 
 
+def _check_event_types(event):
+    if (type(event) is not Event or type(event.site) is not Site
+            or type(event.action) is not str or type(event.kind) is not str):
+        raise ValueError("invalid RMS event type")
+    if type(event.backing) is not int:
+        raise ValueError("invalid RMS backing ID")
+    site = event.site
+    if (type(site.stage) is not str or type(site.state) is not tuple
+            or any(type(value) is not int for value in (event.size, site.ssa, site.step,
+                                                        site.rotation, site.prime, *site.state))):
+        raise ValueError("invalid RMS event size or site field type")
+
+
 class _Trace:
     """Backing IDs persist across moves; an ID can group same-lifetime limbs."""
 
@@ -476,8 +489,7 @@ def _census(events):
     dense_kinds = {"mod_down", "operation_pair", "pre_drop", "encoding"}
     seen = set()
     for event in events:
-        if type(event.backing) is not int:
-            raise ValueError("invalid RMS backing ID")
+        _check_event_types(event)
         if event.action == "allocate":
             if (event.backing in seen or event.size <= 0 or event.backing <= 0
                     or mode in (None, "finish")):
@@ -539,7 +551,9 @@ def _replay(phase, records, ledger, ordered_drops, limits, supplied=None, *, bri
     expected = _events(records, ledger, ordered_drops, bridge=bridge)
     if supplied is not None:
         for want, got in zip_longest(expected, supplied):
-            if type(got) is not Event or type(got.backing) is not int or want != got:
+            if got is not None:
+                _check_event_types(got)
+            if got is None or want is None or want != got:
                 raise ValueError("RMS backing lifetime/order or transition differs from generated plan")
     peaks, strict, site_peaks = _census(expected)
     shared_fit = max(peaks.hybrid, peaks.key_import) <= limits.shared
