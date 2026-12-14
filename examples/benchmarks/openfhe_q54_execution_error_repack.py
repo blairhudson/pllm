@@ -10,6 +10,8 @@ embedding as in the shared wrap replay; RNS scratch stays modular.
 
 The default replay checks generated seed 643. Explicit uniform clear
 extents instead evaluate caller-supplied bounds without generating a sample.
+The opt-in raw-prefix replay accumulates repeated V appends at Q25/2 and
+divides a fresh copy of each prefix for SSA2.
 For QKV integration, both disks must compare the same post-bias KV tile
 to the same clear reference in physical A44 units. The selected
 disk covers lane 1, half 0, active rows for all 64 features in every physical
@@ -319,7 +321,21 @@ def conditional_uniform_envelope(radius, *, global_radius, clear_v_extent, clear
                    compensate=compensate, generated=False)
 
 
-def _replay(radius, global_radius, clear_v_extent, clear_kv_extent, *, compensate, generated):
+def conditional_prefix_envelope(radius, *, global_radius, clear_v_extent, clear_kv_extent,
+                                structured=False):
+    """Bound SSA2 from independent divisions of the raw Q25/2 V prefixes.
+
+    Clear extents and radii have the same scope as in the uniform envelope.
+    Structured leakage also assumes the physical clear support and exact
+    nearest coefficient encoding of the periodic masks.
+    """
+    require(type(structured) is bool, "invalid structured mask control")
+    return _replay(radius, global_radius, clear_v_extent, clear_kv_extent,
+                   compensate=True, generated=False, raw_prefix=True, structured=structured)
+
+
+def _replay(radius, global_radius, clear_v_extent, clear_kv_extent, *, compensate, generated,
+            raw_prefix=False, structured=False):
     selected = F(base._snapshot_radius(radius, "expected exact nonnegative selected source radius"))
     global_kv = F(base._snapshot_radius(
         global_radius, "expected exact nonnegative global KV radius"
@@ -330,15 +346,19 @@ def _replay(radius, global_radius, clear_v_extent, clear_kv_extent, *, compensat
     require(kv_extent >= v_extent, "clear KV extent must cover clear V extent")
     require(type(compensate) is bool, "invalid scale compensation control")
     profile = _profile(parameters.public_profile())
+    if structured:
+        from examples.benchmarks.openfhe_q54_repack_support import prefix_mask_mass
+
+        prefix_mask_error = min(MASK_ERROR, F(PERIOD, 1) / profile.mask_scale)
     # Compare with a stale scale assumption (input treated as nominal A25).
     correction = profile.correction if compensate else F(1)
     gain = correction * profile.normalized
     switch = profile.switch_numerator
     scale_out = profile.transition.output_scale
     drop = profile.transition.rounding
-    mask_noise = MASK_ERROR * (kv_extent + global_kv)
-    cache_tags = np.zeros(ORBIT, dtype=np.int64)
-    masks = switches = 0
+    kv_magnitude = kv_extent + global_kv
+    mask_noise = MASK_ERROR * kv_magnitude
+    cache_term = Term(np.zeros(ORBIT, dtype=np.int64), 0, 0)
     phases = []
     source = base._PROVIDER.read_text()
     _check_source(source)
@@ -358,10 +378,8 @@ def _replay(radius, global_radius, clear_v_extent, clear_kv_extent, *, compensat
         for towers in range(43, 24, -1):
             strict("exact level restriction", towers, profile.source_scale, kv_extent, global_kv)
 
-        def product_error(term):
-            # Leakage includes errors on zero mask slots and may overlap
-            # from every term (including both repeat legs).
-            return (correction * selected + term.masks * mask_noise
+        def product_error(term, leakage):
+            return (correction * selected + leakage
                     + term.switches * switch / profile.product_scale)
 
         def check(state, term):
@@ -369,33 +387,58 @@ def _replay(radius, global_radius, clear_v_extent, clear_kv_extent, *, compensat
                 strict(state, 25, profile.mask_scale, correction, MASK_ERROR)
             else:
                 # At most one ideal masked source per slot at EVERY state.
-                strict(state, 25, profile.product_scale, correction * v_extent, product_error(term))
+                # Coarse leakage for intermediates includes zero mask slots
+                # and all ancestry, including both repeat legs.
+                strict(state, 25, profile.product_scale, correction * v_extent,
+                       product_error(term, term.masks * mask_noise))
+
+        def check_remainder(state, term, leakage):
+            strict(state, 25, profile.product_scale, correction * v_extent,
+                   product_error(term, leakage) + drop / profile.normalized)
+
+        def charges(term, leakage, n_drops):
+            # Live source error and signed gain drift travel on disjoint
+            # supports through repeat and all cache appends; each costs once.
+            return Charges(gain * selected, abs(gain - 1) * v_extent,
+                           leakage * profile.normalized,
+                           term.switches * switch / (profile.transition.dropped_prime * scale_out),
+                           n_drops * drop)
 
         term, n_masks, rotations, adds = _repack(rows, prefix, ordinal, check)
         # The pinned path uses the same nonempty offsets and giant loop, but
         # rotates lane 1 by +4 and -32, materializes all three shared babies
         # before masking, and performs its repeat only after the drop.
         pinned_rotations = (2 + (ROWS - 1) + rotations[1], 1)
-        check("single pre-drop", term)
-        strict("pre-division with centered remainder", 25, profile.product_scale,
-               correction * v_extent, product_error(term) + drop / profile.normalized)
-        masks += term.masks
-        switches += term.switches
+        if raw_prefix:
+            check("raw append", term)
+        else:
+            check("single pre-drop", term)
+            append_leakage = term.masks * mask_noise
+            check_remainder("pre-division with centered remainder", term, append_leakage)
+            append = charges(term, append_leakage, 1)
+            strict("single drop / canonical metadata", 24, scale_out, v_extent, append.total)
 
-        def charges(n_masks, n_switches, n_drops):
-            # Live source error and signed gain drift travel on disjoint
-            # supports through repeat and all cache appends; each costs once.
-            return Charges(gain * selected, abs(gain - 1) * v_extent,
-                           n_masks * mask_noise * profile.normalized,
-                           n_switches * switch / (profile.transition.dropped_prime * scale_out),
-                           n_drops * drop)
-
-        append = charges(term.masks, term.switches, 1)
-        strict("single drop / canonical metadata", 24, scale_out, v_extent, append.total)
-        cache_tags = _union(cache_tags, term.tags)
-        resident = charges(masks, switches, ordinal + 1)
-        strict("resident cache / SSA2", 24, scale_out, v_extent, resident.total)
-        live_slots = int(np.count_nonzero(cache_tags))
+        cache_term = Term(_union(cache_term.tags, term.tags), cache_term.masks + term.masks,
+                          cache_term.switches + term.switches)
+        leakage = cache_term.masks * mask_noise
+        if raw_prefix:
+            if ordinal:
+                check("raw prefix add", cache_term)
+            if structured:
+                mass = prefix_mask_mass(prefix, clear_v_extent=v_extent, clear_kv_extent=kv_extent,
+                                        global_radius=global_kv)
+                require(type(mass) is F and 0 <= mass <= cache_term.masks * kv_magnitude,
+                        "structured prefix mask mass exceeds uniform bound or is invalid")
+                leakage = mass * prefix_mask_error
+            # Only the SSA2 copy is divided. The raw owner and all its
+            # transports survive without any rounding charge for the next append.
+            check_remainder("raw prefix pre-division with centered remainder", cache_term, leakage)
+            resident = charges(cache_term, leakage, 1)
+            strict("raw prefix copy drop / SSA2", 24, scale_out, v_extent, resident.total)
+        else:
+            resident = charges(cache_term, leakage, ordinal + 1)
+            strict("resident cache / SSA2", 24, scale_out, v_extent, resident.total)
+        live_slots = int(np.count_nonzero(cache_term.tags))
         require(live_slots == ORBIT * prefix // (STRIDE // ROWS), "wrong resident prefix coverage")
         magnitudes = tuple(F(*ratio) for ratio in ratios)
         phases.append(Phase(prefix, magnitudes, n_masks, rotations, pinned_rotations, adds + (ordinal != 0),
@@ -430,7 +473,14 @@ def main():
     parser.add_argument("--global-radius", type=F, help="all-root KV radius; defaults to source radius")
     parser.add_argument("--clear-v-extent", type=F, help="uniform clear V extent (requires clear KV extent)")
     parser.add_argument("--clear-kv-extent", type=F, help="uniform clear KV extent (requires clear V extent)")
+    parser.add_argument("--raw-prefix", action="store_true", help="one drop of a raw V prefix copy per SSA2")
+    parser.add_argument("--structured-masks", action="store_true",
+                        help="bound raw prefix leakage using physical mask support and nearest encoding")
     args = parser.parse_args()
+    if args.structured_masks and not args.raw_prefix:
+        parser.error("--structured-masks requires --raw-prefix")
+    if args.raw_prefix and (args.clear_v_extent is None or args.clear_kv_extent is None):
+        parser.error("--raw-prefix requires both --clear-v-extent and --clear-kv-extent")
     if (args.clear_v_extent is None) != (args.clear_kv_extent is None):
         parser.error("--clear-v-extent and --clear-kv-extent must be supplied together")
     global_kv = args.source_radius if args.global_radius is None else args.global_radius
@@ -439,6 +489,14 @@ def main():
         profile, phases = replay(args.source_radius, global_radius=global_kv)
         v_extent, kv_extent = V_CAP, KV_CAP
         label = "Generated 4/1/1 V only"
+    elif args.raw_prefix:
+        v_extent, kv_extent = args.clear_v_extent, args.clear_kv_extent
+        profile, phases = conditional_prefix_envelope(
+            args.source_radius, global_radius=global_kv, clear_v_extent=v_extent, clear_kv_extent=kv_extent,
+            structured=args.structured_masks,
+        )
+        masks_label = "structured" if args.structured_masks else "uniform"
+        label = f"Conditional raw-prefix 4/1/1 V only ({masks_label} masks, caller-supplied bounds)"
     else:
         v_extent, kv_extent = args.clear_v_extent, args.clear_kv_extent
         profile, phases = conditional_uniform_envelope(
@@ -455,6 +513,9 @@ def main():
     print(f"Assume selected V radius={args.source_radius}, global KV radius={global_kv}, "
           f"clear KV<={kv_extent}, clear V<={v_extent}, mask error<={MASK_ERROR}, "
           f"secret<={base.S}, digit noise coefficients<=39, independent C{DROP_CAP} drops.")
+    if args.structured_masks:
+        print(f"Prefix leakage also assumes physical clear support and exact nearest coefficient "
+              f"encoding of periodic masks: error <= min({MASK_ERROR}, {PERIOD}/A25).")
     for phase in phases:
         worst = min(check.headroom for check in phase.trace if check.headroom is not None)
         verdict = "PASS" if phase.charges.total <= GATE else "NOT CERTIFIED"
@@ -468,8 +529,9 @@ def main():
     switch = profile.switch_numerator / (profile.transition.dropped_prime * a24)
     transported_masks = 2 * sum(phase.masks for phase in phases)
     transported_switches = sum(2 * sum(phase.rotations) - 1 for phase in phases)
+    drop_terms = "one drop term per SSA2 copy" if args.raw_prefix else f"{len(phases)} drop terms"
     print(f"Three appends: 1 live leg, {transported_masks} mask leakage terms, "
-          f"{transported_switches} transported switch terms, {len(phases)} drop terms.")
+          f"{transported_switches} transported switch terms, {drop_terms}.")
     print(f"Per Q25 switch <= {ceil(switch * 10**22)}e-22 after division")
     print(f"Per drop <= {ceil(profile.transition.rounding * 10**13)}e-13")
     if generated:

@@ -79,15 +79,19 @@ def test_uniform_envelope_matches_generated_caps_without_using_generated_data(pi
 
 
 @pytest.mark.parametrize(
-    ("selected_units", "total_units", "passes"),
+    ("selected_units", "total_units", "raw_units", "passes"),
     [
-        (5094942237, (8975745165, 11399293219, 13822841271), (True, False, False)),
-        (9194944652, (13075747580, 15499295634, 17922843686), (False, False, False)),
+        (5094942237, (8975745165, 11399293219, 13822841271), (8975745165, 10918751668, 12861758170),
+         (True, False, False)),
+        (9194944652, (13075747580, 15499295634, 17922843686), (13075747580, 15018754083, 16961760585),
+         (False, False, False)),
     ],
     ids=("zero-incoming", "rms-included"),
 )
-def test_uniform_envelope_with_trained_k4_observer_bounds(selected_units, total_units, passes):
-    # openfhe_six_row_observer.md at 03632b4e: same full KV bound and
+def test_uniform_and_raw_prefix_envelopes_with_trained_k4_observer_bounds(
+    selected_units, total_units, raw_units, passes
+):
+    # openfhe_six_row_observer.md at 59d3593d: same full KV bound and
     # extents for both cases, even when the selected V floor omits RMS error.
     unit = F(1, 10**15)
     selected, global_kv = selected_units * unit, 110506747584 * unit
@@ -95,6 +99,10 @@ def test_uniform_envelope_with_trained_k4_observer_bounds(selected_units, total_
     profile, phases = repack.conditional_uniform_envelope(
         selected, global_radius=global_kv, clear_v_extent=clear_v, clear_kv_extent=clear_kv
     )
+    raw_profile, raw_phases = repack.conditional_prefix_envelope(
+        selected, global_radius=global_kv, clear_v_extent=clear_v, clear_kv_extent=clear_kv
+    )
+    assert raw_profile == profile
     scale = profile.transition.output_scale
     denominator = profile.transition.dropped_prime * scale
     for count, (phase, masks, switches, checks) in enumerate(zip(
@@ -112,6 +120,67 @@ def test_uniform_envelope_with_trained_k4_observer_bounds(selected_units, total_
         assert min(check.headroom for check in phase.trace) == 984
     assert tuple(ceil(p.charges.total / unit) for p in phases) == total_units
     assert tuple(p.charges.total <= repack.GATE for p in phases) == passes
+    assert tuple(ceil(p.charges.total / unit) for p in raw_phases) == raw_units
+    assert tuple(p.charges.total <= repack.GATE for p in raw_phases) == passes
+    for ordinal, (legacy, raw) in enumerate(zip(phases, raw_phases, strict=True)):
+        assert (raw.prefix, raw.selected_slots, raw.live_slots) == (
+            legacy.prefix, legacy.selected_slots, legacy.live_slots,
+        )
+        # Every source, mask, add, repeat and rotation check is identical.
+        transport_checks = len(legacy.trace) - 4
+        assert raw.trace[:transport_checks] == legacy.trace[:transport_checks]
+        states = [("raw append", 25)]
+        if ordinal:
+            states.append(("raw prefix add", 25))
+        states += [("raw prefix pre-division with centered remainder", 25), ("raw prefix copy drop / SSA2", 24)]
+        assert [(c.state, c.towers) for c in raw.trace[transport_checks:]] == states
+        assert min(c.headroom for c in raw.trace) == 984
+        old, new = legacy.charges, raw.charges
+        assert (new.live, new.drift, new.leakage, new.switches) == (old.live, old.drift, old.leakage, old.switches)
+        assert new.drops == profile.transition.rounding
+        assert old.total - new.total == ordinal * new.drops
+
+
+@pytest.mark.parametrize(
+    ("include_remainder", "state"),
+    [(False, "raw prefix add"), (True, "raw prefix pre-division with centered remainder")],
+)
+def test_raw_prefix_wrap_checks_combined_q25_owner(include_remainder, state):
+    profile = repack._profile(repack.parameters.public_profile())
+    v_extent, kv_extent = F(1, 3), F(131)
+    q25_half = F(profile.moduli[1], 2)
+    remainder = profile.transition.rounding / profile.normalized if include_remainder else 0
+    boundary = ((q25_half - 101 * profile.switch_numerator) / profile.product_scale
+                - profile.correction * v_extent - remainder)
+    global_kv = boundary / (30 * repack.MASK_ERROR) - kv_extent
+    with pytest.raises(repack.wrap.WrapRefusal) as refused:
+        repack.conditional_prefix_envelope(
+            0, global_radius=global_kv, clear_v_extent=v_extent, clear_kv_extent=kv_extent,
+        )
+    assert refused.value.prefix == 6
+    assert (refused.value.check.towers, refused.value.check.state) == (25, state)
+
+
+@pytest.mark.parametrize(("selected", "total_units"), [
+    (F("5.094942237e-6"), (5818639978, 5818924524, 5818925362)),
+    (F("9.194944652e-6"), (9918642393, 9918926939, 9918927777)),
+])
+def test_structured_raw_prefix_uses_support_mass_once(selected, total_units):
+    from examples.benchmarks import openfhe_q54_repack_support as support
+
+    extents = dict(global_radius=F("0.000110506747584"), clear_v_extent=F("0.304634720141883"),
+                   clear_kv_extent=F("130.393770696242882"))
+    profile, uniform = repack.conditional_prefix_envelope(selected, **extents)
+    structured_profile, structured = repack.conditional_prefix_envelope(selected, structured=True, **extents)
+    assert structured_profile == profile
+    assert tuple(ceil(p.charges.total * 10**15) for p in structured) == total_units
+    assert all(p.charges.total <= repack.GATE for p in structured)
+    mask_error = min(repack.MASK_ERROR, F(4096, 1) / profile.mask_scale)
+    for coarse, tight in zip(uniform, structured, strict=True):
+        mass = support.prefix_mask_mass(tight.prefix, **extents)
+        assert tight.charges.leakage == mass * mask_error * profile.normalized < coarse.charges.leakage
+        assert coarse.charges.total - tight.charges.total == coarse.charges.leakage - tight.charges.leakage
+        assert tight.trace[:-2] == coarse.trace[:-2]
 
 
 def test_tagged_repeat_wraps_across_physical_replicas():
@@ -206,6 +275,38 @@ def test_cli_requires_paired_explicit_extents(flag, monkeypatch, capsys):
     assert "--clear-v-extent and --clear-kv-extent must be supplied together" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--structured-masks", "--clear-v-extent", "0", "--clear-kv-extent", "0"],
+         "--structured-masks requires --raw-prefix"),
+        (["--raw-prefix"], "--raw-prefix requires both --clear-v-extent and --clear-kv-extent"),
+        (["--raw-prefix", "--structured-masks", "--clear-kv-extent", "0"],
+         "--raw-prefix requires both --clear-v-extent and --clear-kv-extent"),
+    ],
+)
+def test_cli_raw_prefix_requires_explicit_extents_and_structured_requires_raw(
+    args, message, monkeypatch, capsys
+):
+    monkeypatch.setattr(sys, "argv", ["repack", *args])
+    with pytest.raises(SystemExit) as refused:
+        repack.main()
+    assert refused.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_cli_raw_prefix(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", [
+        "repack", "--raw-prefix", "--clear-v-extent", "0", "--clear-kv-extent", "1/3",
+    ])
+    repack.main()
+    output = capsys.readouterr().out
+    assert output.startswith("Conditional raw-prefix 4/1/1 V only (uniform masks, caller-supplied bounds)")
+    assert "one drop term per SSA2 copy" in output
+    assert output.count(": PASS") == 3
+    assert "Uniform global KV limit" not in output
+
+
 def test_all_physical_masks_use_only_selected_post_bias_v_slots(pilot):
     _, phases = pilot
     assert [phase.selected_slots for phase in phases] == [4096, 1024, 1024]
@@ -295,3 +396,12 @@ def test_uniform_envelope_requires_nested_bounds():
         repack.conditional_uniform_envelope(0, global_radius=0, clear_v_extent=1, clear_kv_extent=0)
     with pytest.raises(ValueError, match="exact nonnegative global"):
         repack.conditional_uniform_envelope(0, global_radius=None, clear_v_extent=0, clear_kv_extent=0)
+
+
+def test_raw_prefix_requires_nested_bounds_and_boolean_mask_control():
+    with pytest.raises(ValueError, match="global KV radius must cover selected"):
+        repack.conditional_prefix_envelope(1, global_radius=0, clear_v_extent=0, clear_kv_extent=0)
+    with pytest.raises(ValueError, match="clear KV extent must cover clear V extent"):
+        repack.conditional_prefix_envelope(0, global_radius=0, clear_v_extent=1, clear_kv_extent=0)
+    with pytest.raises(ValueError, match="invalid structured mask control"):
+        repack.conditional_prefix_envelope(0, global_radius=0, clear_v_extent=0, clear_kv_extent=0, structured=1)
