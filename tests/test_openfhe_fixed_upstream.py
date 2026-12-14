@@ -374,6 +374,7 @@ def q54_role_arguments(monkeypatch):
     "--generated-q54-rotation-parity-v1",
     "--generated-q54-fourfold-v1",
     "--generated-q54-early-value-v1",
+    "--generated-q54-delayed-attention-v1",
 ])
 def test_q54_fake_role_arguments_and_inheritance(q54_role_arguments, selector):
     options, checks = q54_role_arguments
@@ -396,6 +397,11 @@ def test_q54_fake_role_arguments_and_inheritance(q54_role_arguments, selector):
     ({"mode": ["--packed-inputs", "--generated-q54-v1", "--generated-q54-rotation-parity-v1"]}, "requires only"),
     ({"mode": ["--packed-inputs", "--generated-q54-early-value-v1", "--generated-q54-rotation-parity-v1"]},
      "requires only"),
+    ({"mode": ["--packed-inputs", "--generated-q54-delayed-attention-v1", "--generated-q54-early-value-v1"]},
+     "requires only"),
+    ({"mode": ["--packed-inputs", "--generated-q54-delayed-value-v1"]}, "requires only"),
+    ({"mode": ["--packed-inputs", "--generated-q54-delayed-attention-v1"], "evaluator_threads": 4},
+     "one evaluator thread"),
     ({"evaluator_threads": 4}, "one evaluator thread"),
     ({"evaluator_threads": True}, "one evaluator thread"),
     ({"resources": None}, "shared resource deadline"),
@@ -451,6 +457,7 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     assert "arg == Q54_FRESH_TAIL_DIAGNOSTICS" in selector
     assert "arg == Q54_ROTATION_PARITY" in selector
     assert "arg == Q54_EARLY_VALUE" in selector
+    assert "arg == Q54_DELAYED_ATTENTION" in selector
     assert (main.index("is_generated_q54_selector(arg)")
             < main.index("return finish(run_generated_q54_role(&args))") < main.index("args.pop()"))
     assert parser.count('threads == "--evaluator-threads=1"') == 1
@@ -463,7 +470,7 @@ def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     assert "_generated_q54_role_args(" not in python.split("def run_roles(", 1)[1]
 
 
-@pytest.mark.parametrize("profile", ["full", "fresh", "diagnostic", "parity", "fourfold", "early-value"])
+@pytest.mark.parametrize("profile", ["full", "fresh", "diagnostic", "parity", "fourfold", "early-value", "delayed-attention"])
 @pytest.mark.parametrize("fault, refusal", [
     ("none", None),
     ("plan", "plan pin"),
@@ -495,7 +502,10 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
     from pllm.runtime import benchmark_resources
 
     fresh_tail = profile in {"fresh", "diagnostic"}
-    diagnostics = profile in {"diagnostic", "fourfold", "early-value"}
+    delayed_attention = profile == "delayed-attention"
+    early_value = profile == "early-value"
+    fourfold = early_value or delayed_attention or profile == "fourfold"
+    diagnostics = fourfold or profile == "diagnostic"
     rotation_parity = profile == "parity"
     trailer = b"".join(pack("<diBBBB", 2.0**42 + 1, 20, 1, phase, terminal, level)
                        for phase in range(3) for terminal, level in enumerate((44, 52)))
@@ -639,6 +649,7 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
             "parity": "--generated-q54-rotation-parity-v1",
             "fourfold": "--generated-q54-fourfold-v1",
             "early-value": "--generated-q54-early-value-v1",
+            "delayed-attention": "--generated-q54-delayed-attention-v1",
         }[profile]
         assert argv == ["fake probe", f"refresh-{role}-v1", *map(str, pass_fds), "--packed-inputs", selector,
                         *(["--evaluator-threads=1"] if evaluator else [])]
@@ -711,8 +722,8 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
                     "fake probe", fixture, "pinned-plan", scratch, quote=quote, resources=resources,
                     deadline=resources.child_work_deadline(90), assessment_bytes=0, fresh_tail=fresh_tail,
                     rotation_parity=rotation_parity,
-                    diagnostics=diagnostics, fourfold=profile in {"fourfold", "early-value"},
-                    early_value=profile == "early-value",
+                    diagnostics=diagnostics, fourfold=fourfold, early_value=early_value,
+                    delayed_attention=delayed_attention,
                 )
             return {"slots": slots}
 
@@ -735,6 +746,32 @@ def test_q54_mocked_role_lifecycle(monkeypatch, fault, refusal, profile):
         assert events.count("fail") == 1
         assert ("retire" in events) == (fault == "terminal")
     assert not live
+
+
+@pytest.mark.parametrize("invalid", [
+    {"fresh_tail": True}, {"diagnostics": False}, {"balanced_mlp": True},
+    {"rotation_parity": True}, {"fourfold": False}, {"early_value": True},
+])
+def test_q54_delayed_attention_refuses_incompatible_modes_before_artifact_access(monkeypatch, invalid):
+    monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(upstream, "_require_generated_payload",
+                        lambda *args: pytest.fail("invalid mode accessed the fixture"))
+    mode = dict(diagnostics=True, fourfold=True, delayed_attention=True)
+    with pytest.raises(ValueError, match="delayed attention requires full fourfold with diagnostics alone"):
+        roles._run_generated_q54_roles(
+            "fake probe", b"fixture", "plan", 3, quote=None, resources=None, deadline=42,
+            assessment_bytes=0, **(mode | invalid),
+        )
+
+
+def test_q54_delayed_attention_has_no_public_benchmark_cli(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["openfhe_fixed_upstream.py", "--generated-q54-delayed-attention-probe", "probe"])
+    monkeypatch.setattr(upstream, "run_generated_q54_benchmark",
+                        lambda *args, **kwargs: pytest.fail("unqualified delayed mode launched"))
+    with pytest.raises(SystemExit) as exit_info:
+        upstream.main()
+    assert exit_info.value.code == 2
+    assert "unrecognized arguments: --generated-q54-delayed-attention-probe probe" in capsys.readouterr().err
 
 
 def test_q54_early_value_signed_cross_plane_and_padding_poison(sealed):

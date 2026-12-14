@@ -142,6 +142,19 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+#[cfg(all(target_os = "macos", feature = "generated-q54-delayed-attention"))]
+unsafe extern "C" {
+    // Require explicit native support at link time. A mode 7 archive cannot
+    // accept mode 8 by silently ignoring a new argument on the legacy ABI.
+    fn pllm_openfhe_probe_generated_q54_delayed_attention_client(send: i32, receive: i32) -> i32;
+    fn pllm_openfhe_probe_generated_q54_delayed_attention_evaluator(
+        plan: i32,
+        scratch: i32,
+        receive: i32,
+        send: i32,
+    ) -> i32;
+}
+
 fn check_ingress() -> Result<(), &'static str> {
     let slots = [0.125, -0.25, 0.375, -0.5, 0.625, -0.75, 0.875, -1.0];
     let mut decoded = [f64::NAN; SLOTS];
@@ -579,6 +592,7 @@ const Q54_FRESH_TAIL_BALANCED_MLP: &str = "--generated-q54-fresh-tail-balanced-m
 const Q54_ROTATION_PARITY: &str = "--generated-q54-rotation-parity-v1";
 const Q54_FOURFOLD: &str = "--generated-q54-fourfold-v1";
 const Q54_EARLY_VALUE: &str = "--generated-q54-early-value-v1";
+const Q54_DELAYED_ATTENTION: &str = "--generated-q54-delayed-attention-v1";
 
 fn is_generated_q54_selector(arg: &std::ffi::OsStr) -> bool {
     arg == "--generated-q54-v1"
@@ -588,6 +602,7 @@ fn is_generated_q54_selector(arg: &std::ffi::OsStr) -> bool {
         || arg == Q54_ROTATION_PARITY
         || arg == Q54_FOURFOLD
         || arg == Q54_EARLY_VALUE
+        || arg == Q54_DELAYED_ATTENTION
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -633,11 +648,41 @@ fn parse_generated_q54_role(args: &[std::ffi::OsString]) -> Result<GeneratedQ54R
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "generated-q54-delayed-attention"))]
+fn run_generated_q54_delayed_attention(role: GeneratedQ54Role) -> Result<(), &'static str> {
+    let status = match role {
+        GeneratedQ54Role::Client { send, receive } => unsafe {
+            pllm_openfhe_probe_generated_q54_delayed_attention_client(send, receive)
+        },
+        GeneratedQ54Role::Evaluator {
+            plan,
+            scratch,
+            receive,
+            send,
+        } => unsafe {
+            pllm_openfhe_probe_generated_q54_delayed_attention_evaluator(plan, scratch, receive, send)
+        },
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err("OpenFHE generated Q54 delayed attention role failed")
+    }
+}
+
+#[cfg(all(target_os = "macos", not(feature = "generated-q54-delayed-attention")))]
+fn run_generated_q54_delayed_attention(_: GeneratedQ54Role) -> Result<(), &'static str> {
+    Err("OpenFHE generated Q54 delayed attention requires native integration")
+}
+
 #[cfg(target_os = "macos")]
 fn run_generated_q54_role(args: &[std::ffi::OsString]) -> Result<(), &'static str> {
     // C++ adopts the distinct raw inherited descriptors; Rust never wraps,
     // duplicates or closes them. Borrowed stdio stays open until process exit.
     let role = parse_generated_q54_role(args)?;
+    if args.iter().any(|arg| arg == Q54_DELAYED_ATTENTION) {
+        return run_generated_q54_delayed_attention(role);
+    }
     let balanced_mlp = args.iter().any(|arg| arg == Q54_FRESH_TAIL_BALANCED_MLP);
     let diagnostics = balanced_mlp || args.iter().any(|arg| arg == Q54_FRESH_TAIL_DIAGNOSTICS);
     let fresh_tail = diagnostics
@@ -789,6 +834,47 @@ mod generated_q54_role_tests {
         assert_eq!(parse(&fourfold_evaluator), parse(&evaluator));
         assert!(parse(&[&fourfold_client[..], &[Q54_ROTATION_PARITY]].concat()).is_err());
         assert!(parse(&[&fourfold_evaluator[..], &[Q54_FOURFOLD]].concat()).is_err());
+
+        let mut delayed_client = client;
+        delayed_client[4] = Q54_DELAYED_ATTENTION;
+        let mut delayed_evaluator = evaluator;
+        delayed_evaluator[6] = Q54_DELAYED_ATTENTION;
+        assert_eq!(parse(&delayed_client), parse(&client));
+        assert_eq!(parse(&delayed_evaluator), parse(&evaluator));
+        for other in [
+            Q54_FOURFOLD,
+            Q54_EARLY_VALUE,
+            Q54_ROTATION_PARITY,
+            Q54_DELAYED_ATTENTION,
+        ] {
+            assert!(parse(&[&delayed_client[..], &[other]].concat()).is_err());
+            assert!(
+                parse(&[&delayed_evaluator[..7], &[other], &delayed_evaluator[7..]].concat()).is_err()
+            );
+        }
+        delayed_evaluator[7] = "--evaluator-threads=4";
+        assert!(parse(&delayed_evaluator).is_err());
+        delayed_client[4] = "--generated-q54-delayed-value-v1";
+        assert!(parse(&delayed_client).is_err());
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "generated-q54-delayed-attention")))]
+    #[test]
+    fn delayed_attention_requires_native_integration_before_fd_adoption() {
+        let args = [
+            "refresh-client-v1",
+            "4",
+            "5",
+            "--packed-inputs",
+            Q54_DELAYED_ATTENTION,
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect::<Vec<_>>();
+        assert_eq!(
+            run_generated_q54_role(&args),
+            Err("OpenFHE generated Q54 delayed attention requires native integration")
+        );
     }
 }
 
