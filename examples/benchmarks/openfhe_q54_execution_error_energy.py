@@ -332,45 +332,109 @@ def _route(records):
 
 @dataclass(frozen=True)
 class Point:
-    square_sum: np.ndarray  # Exact dyadic clear energy, units 1/256.
-    abs_sum: np.ndarray  # Scaled input absolute values, units 1/16.
+    square_sum: np.ndarray  # Exact squared x64 numerators.
+    abs_sum: np.ndarray  # Exact absolute x64 numerators.
     count: int  # Distinct source terms, including source padding.
     bias_sum: np.ndarray  # Physical unsigned P bias for rotation injections.
     uses: int
+    denominator: int = 16  # Generated x64 units; descriptor inputs choose their own.
+
+    def square_endpoint(self, direction):
+        if self.square_sum.dtype != object:
+            return self.square_sum / self.denominator**2
+        return _dyadic_endpoint(self.square_sum, self.denominator**2, direction)
+
+    def square_box(self):
+        return self.square_endpoint(-1), self.square_endpoint(1)
+
+    def abs_upper(self):
+        if self.abs_sum.dtype != object:
+            return self.abs_sum / self.denominator
+        return _dyadic_endpoint(self.abs_sum, self.denominator, 1)
+
+    def other_abs_upper(self, y):
+        if self.abs_sum.dtype != object:
+            # Generated bounded int64 terms are exactly representable here.
+            return self.abs_upper()[:PERIOD] - abs(y)
+        # Remove the offset-zero term before conversion, keeping it available
+        # for the signed joint direct/energy coefficient.
+        local, denominator = _dyadic_numerators(y, denominator=self.denominator)
+        return _dyadic_endpoint(self.abs_sum - abs(local), denominator, 1)
+
+
+def _dyadic_endpoint(numerators, denominator, direction):
+    return np.fromiter((U._outward_float(F(value, denominator), direction) for value in numerators),
+                       dtype=np.float64, count=numerators.size)
+
+
+def _dyadic_numerators(values, *, denominator=None):
+    ratios = tuple(float(value).as_integer_ratio() for value in values)
+    if denominator is None:
+        denominator = max(d for _, d in ratios)
+    require(all(denominator % d == 0 for _, d in ratios), "incompatible RMS dyadic denominator")
+    # Python integers preserve mixed exponents through all sums and squares.
+    return np.fromiter((n * (denominator // d) for n, d in ratios), dtype=object, count=values.size), denominator
+
+
+def _fold_points(records, routes, bias, signed, denominator):
+    points = {SQUARE: Point(signed**2, abs(signed), 1, np.zeros_like(bias), 0, denominator)}
+    for ssa in range(SQUARE + 1, CUT + 1):
+        op, left, rhs = records[ssa - 1]
+        a = points[left]
+        if op == 5:
+            point = Point(np.roll(a.square_sum, -rhs), np.roll(a.abs_sum, -rhs), a.count,
+                          np.roll(a.bias_sum, -rhs) + bias, a.uses + 1, denominator)
+        else:
+            b = points[rhs]
+            point = Point(a.square_sum + b.square_sum, a.abs_sum + b.abs_sum, a.count + b.count,
+                          a.bias_sum + b.bias_sum, a.uses + b.uses, denominator)
+        require(point.count == len(routes[ssa][SQUARE])
+                and point.uses == sum(len(offsets) for site, offsets in routes[ssa].items() if site != SQUARE),
+                "RMS routed error differs")
+        points[ssa] = point
+    point = points[CUT]
+    # Independent direct sums across the feature axis and every replica,
+    # plus an independent fold of each key injection on the full orbit.
+    exact = (signed[:PERIOD].reshape(WIDTH, ROWS)**2).sum(axis=0)
+    absolute = abs(signed[:PERIOD].reshape(WIDTH, ROWS)).sum(axis=0)
+    by_offset = sum(np.roll(bias, -shift) for site, offsets in routes[CUT].items()
+                    if site != SQUARE for shift in offsets)
+    require(np.array_equal(point.square_sum, np.tile(exact, signed.size // ROWS))
+            and np.array_equal(point.abs_sum, np.tile(absolute, signed.size // ROWS))
+            and np.array_equal(point.bias_sum, by_offset), "wrong RMS energy or switch replica fold")
+    return points
 
 
 def _points(records, source, routes, bias):
     x = np.tile(source, ORBIT // PERIOD)
     signed = (x * 1024).astype(np.int64)
     require(np.array_equal(signed / 1024, x), "generated RMS input differs from exact dyadic grid")
-    base_box = U._times(U._point(x * 64), U._point(x * 64))
-    points = {SQUARE: Point(signed**2, abs(signed), 1, np.zeros_like(signed), 0)}
-    boxes = {SQUARE: base_box}
+    points = _fold_points(records, routes, bias, signed, 16)
+    y = U._point(x * 64)
+    boxes = {SQUARE: U._times(y, y)}
     for ssa in range(SQUARE + 1, CUT + 1):
         op, left, rhs = records[ssa - 1]
-        a = points[left]
-        if op == 5:
-            point = Point(np.roll(a.square_sum, -rhs), np.roll(a.abs_sum, -rhs), a.count,
-                          np.roll(a.bias_sum, -rhs) + bias, a.uses + 1)
-            box = tuple(np.roll(v, -rhs) for v in boxes[left])
-        else:
-            b = points[rhs]
-            point = Point(a.square_sum + b.square_sum, a.abs_sum + b.abs_sum, a.count + b.count,
-                          a.bias_sum + b.bias_sum, a.uses + b.uses)
-            box = U._plus(boxes[left], boxes[rhs])
-        require(np.all(box[0] <= point.square_sum / 256) and np.all(point.square_sum / 256 <= box[1])
-                and point.count == len(routes[ssa][SQUARE])
-                and point.uses == sum(len(offsets) for site, offsets in routes[ssa].items() if site != SQUARE),
-                "RMS exact clear or routed error differs")
-        points[ssa], boxes[ssa] = point, box
-    point = points[CUT]
-    # Independent direct sums across the feature axis and every replica,
-    # plus an independent fold of each key injection on the full orbit.
-    exact = (signed[:PERIOD].reshape(WIDTH, ROWS)**2).sum(axis=0)
-    by_offset = sum(np.roll(bias, -shift) for site, offsets in routes[CUT].items()
-                    if site != SQUARE for shift in offsets)
-    require(np.array_equal(point.square_sum, np.tile(exact, ORBIT // ROWS))
-            and np.array_equal(point.bias_sum, by_offset), "wrong RMS energy or switch replica fold")
+        box = U._roll_box(boxes[left], rhs) if op == 5 else U._plus(boxes[left], boxes[rhs])
+        exact = points[ssa].square_endpoint(1)
+        require(np.all(box[0] <= exact) and np.all(exact <= box[1]), "RMS exact clear differs")
+        boxes[ssa] = box
+    return points
+
+
+def _bound_points(records, source, rows):
+    """Fold actual packed x64 clear numerators, retaining full-orbit switch bias."""
+    _check_keys(KEYS, _orbit())
+    routes, _ = _route(records)
+    # Scale by a power of two, exact for widened finite float32 operands.
+    signed, denominator = _dyadic_numerators(source * 64)
+    bias = np.asarray(routed._bias_radii(), dtype=np.int64)
+    points = _fold_points(records, routes, bias, signed, denominator)
+    # Check the approximation domain against exact sums before the affine
+    # packed coefficients and their separately modeled encoding errors.
+    low, high = U.SCALED_ENERGY_RANGE
+    offset = F(U.EPSILON) * 64**2
+    require(all(low <= F(value, denominator**2 * U.HIDDEN) + offset <= high
+                for value in points[CUT].square_sum[:rows]), "bound RMS input energy outside public domain")
     return points
 
 

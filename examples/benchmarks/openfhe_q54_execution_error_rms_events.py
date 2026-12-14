@@ -138,7 +138,7 @@ def _refined_cut(rms_rescale):
 
 
 def _event_schedule(phase, records, public, *, refined=False, rms_rescale=1):
-    require(refined or rms_rescale == 1, "RMS rescale requires the generated refined wire")
+    require(refined or rms_rescale == 1, "RMS rescale requires the refined wire")
     direct, output = _refined_cut(rms_rescale) if refined else (6, OUTPUT)
     require(len(records) == output + 1 and records[output - 1][:2] == (1, direct)
             and records[output] == (3, output, 0)
@@ -198,8 +198,12 @@ class RefinedPhase:
     eager_gamma: energy.Level  # Counterfactual packed-wire state.
 
 
-def _refined_preflight(candidate, gamma, *, rms_rescale=1):
+def _refined_preflight(candidate, gamma, *, rms_rescale=1, check_work=None, descriptor_k4=False):
     variant = _refined_variant(rms_rescale)
+    if check_work is not None:
+        variant["check_work"] = check_work
+    if descriptor_k4:
+        variant["descriptor_k4"] = True
     schedules = comparison._check_refined_packed_schedule(candidate, gamma, **variant)
     public = energy.parameters.public_profile()
     phases = []
@@ -261,6 +265,10 @@ class Graph:
     def direct_ssa(self):
         return _refined_cut(self.rms_rescale)[0]
 
+    def leaf_box(self, ssa):
+        leaf = self.leaves[ssa]
+        return leaf if isinstance(leaf, tuple) else U._point(leaf)
+
 
 def _fanout(records, output, direct):
     uses = {ssa: [] for ssa in (direct, *range(CUT, output + 1))}
@@ -303,8 +311,7 @@ def _cached_inputs():
     return tuple(phases)
 
 
-def _graph(pinned, public, *, events=None, rms_rescale=1):
-    phase, wire, source, cut = pinned
+def _graph(phase, wire, source, cut, public, *, events=None, rms_rescale=1):
     records = tuple(unpack_from("<HHH", raw) for raw in wire)
     output = len(records) - 1
     direct, _ = _refined_cut(rms_rescale)
@@ -314,16 +321,20 @@ def _graph(pinned, public, *, events=None, rms_rescale=1):
             coeff = np.frombuffer(raw, "<f8", offset=6)
             require(coeff.size in (1, U.SLOTS) and np.isfinite(coeff).all(), "wrong RMS constant extent")
             coeffs[ssa] = coeff
-    leaves = {direct: np.frombuffer(source, "<f8") * (64 // rms_rescale),
-              CUT: np.frombuffer(cut, "<i8") / 256}
+    leaves = {direct: source * (64 // rms_rescale), CUT: cut}
     if events is None:
         events = _event_schedule(phase, records, public)
     return Graph(phase, records, coeffs, leaves, _fanout(records, output, direct), events, rms_rescale)
 
 
+def _pinned_graph(pinned, public, **variant):
+    phase, wire, source, cut = pinned
+    return _graph(phase, wire, np.frombuffer(source, "<f8"), np.frombuffer(cut, "<i8") / 256, public, **variant)
+
+
 def _graphs():
     public = energy.parameters.public_profile()
-    return tuple(_graph(pinned, public) for pinned in _pinned_inputs())
+    return tuple(_pinned_graph(pinned, public) for pinned in _pinned_inputs())
 
 
 def _refined_graphs(candidate, gamma, *, rms_rescale=1):
@@ -342,12 +353,17 @@ def _refined_graphs(candidate, gamma, *, rms_rescale=1):
             digest = sha256(b"".join(wire[CUT:_REFINED_OUTPUT])).hexdigest()
             require(digest == pin, "refined RMS sensitivity suffix differs")
         # K4's independent payload pin is checked in _refined_preflight.
-        graphs.append(_graph((shape, wire, source_bytes, cut), public, events=audit.events, rms_rescale=rms_rescale))
+        graphs.append(_pinned_graph((shape, wire, source_bytes, cut), public, events=audit.events,
+                                    rms_rescale=rms_rescale))
     return tuple(graphs)
 
 
+def _bound_k4_graph(audit, wire, source, points, public):
+    return _graph(audit.shape, wire, source, points[CUT].square_box(), public, events=audit.events, rms_rescale=4)
+
+
 def _clear(graph):
-    values = {ssa: U._point(value) for ssa, value in graph.leaves.items()}
+    values = {ssa: graph.leaf_box(ssa) for ssa in graph.leaves}
     for ssa in range(CUT + 1, graph.output + 1):
         op, left, rhs = graph.records[ssa - 1]
         a = values[left]
@@ -420,7 +436,7 @@ def replay(phase, *, events=None):
     """Verify an optional ordered ledger, then evaluate same-root sensitivities."""
     pinned = next((case for case in _pinned_inputs() if _same_field(phase, case[0])), None)
     require(pinned is not None, "unknown RMS event phase")
-    graph = _graph(pinned, energy.parameters.public_profile())
+    graph = _pinned_graph(pinned, energy.parameters.public_profile())
     if events is not None:
         require(type(events) is tuple and len(events) == len(graph.events)
                 and all(_same_event(event, expected) for event, expected in zip(events, graph.events, strict=True)),

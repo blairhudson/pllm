@@ -1,4 +1,4 @@
-"""Directed finite error for the pinned delayed and generated refined input RMS.
+"""Directed finite error for delayed, generated refined and bound K4 input RMS.
 
 Run with PYTHONPATH=python and one BLAS thread:
     python -B -m examples.benchmarks.openfhe_q54_execution_error_rms_residual
@@ -6,7 +6,7 @@ Run with PYTHONPATH=python and one BLAS thread:
     python -B -m examples.benchmarks.openfhe_q54_execution_error_rms_residual --refined --rms-rescale 4
 
 All quantities are complex-disk radii in normalized slot units. The reference
-is the pinned exact clear wire, with unit physical gains. T encloses the
+is the exact packed clear circuit, with unit physical gains. T encloses the
 whole error; b encloses the difference after subtracting the signed fresh
 linear response and the signed clear response to each drop remainder
 (34 delayed, 55 refined).
@@ -19,6 +19,7 @@ import argparse
 from dataclasses import astuple, dataclass
 from fractions import Fraction as F
 from math import ceil, prod
+from struct import unpack_from
 
 import numpy as np
 
@@ -101,7 +102,7 @@ class Replay:
         # Energy still squares SSA6. Recover its full x64 value from the
         # exact power-of-two direct leaf (SSA4 at K4), before correlation.
         self.y = graph.leaves[graph.direct_ssa] * graph.rms_rescale
-        self.other_y = terminal.abs_sum[:PERIOD] / 16 - abs(self.y)
+        self.other_y = terminal.other_abs_upper(self.y)
         self.dy = 64 * FRESH
         self.trace = []
         self.applied = []
@@ -179,8 +180,10 @@ class Replay:
         digits = self.switch[54] - 20 * energy.N * (1 + SECRET)
         for ssa in range(energy.SQUARE, CUT + 1):
             point = points[ssa]
-            clear = point.square_sum / 256
-            fresh = _mul(_upper(2 * self.dy), point.abs_sum / 16)
+            clear = point.square_endpoint(1)
+            fresh = _mul(_upper(2 * self.dy), point.abs_upper())
+            if fresh.size == PERIOD:
+                fresh = _lift(fresh)
             quadratic = _upper(point.count * self.dy**2)
             if ssa == energy.SQUARE:
                 self.check(ssa, "square before relinearization", 54, a54**2, clear, _add(fresh, quadratic))
@@ -192,8 +195,8 @@ class Replay:
         direct = graph.direct_ssa
         # _DY names the full SSA6 fresh impulse, also present in the energy
         # tangent. Only its direct path has the 1/K factor.
-        y = Disk(U._point(graph.leaves[direct]), {_DY: U._point(1. / graph.rms_rescale)}, np.zeros(ORBIT))
-        cut = Disk(U._point(graph.leaves[CUT]), {_DE: U._point(1.)}, b)
+        y = Disk(graph.leaf_box(direct), {_DY: U._point(1. / graph.rms_rescale)}, np.zeros(ORBIT))
+        cut = Disk(graph.leaf_box(CUT), {_DE: U._point(1.)}, b)
         return {direct: y, CUT: self.apply_drop(cut, self.events[CUT, "output"])}
 
     def step(self, graph, ssa, states, values):
@@ -231,8 +234,14 @@ class Replay:
 
     def run(self, graph, points, states):
         values = self.start(graph, points)
+        retire = {}
+        for owner, users in graph.fanout.items():
+            if users:
+                retire.setdefault(users[-1][0], []).append(owner)
         for ssa in range(CUT + 1, graph.output + 1):
             values[ssa] = self.step(graph, ssa, states, values)
+            for owner in retire.get(ssa, ()):
+                del values[owner]
         require(tuple(self.applied) == tuple((e.ssa, e.edge) for e in graph.events),
                 "finite RMS ordered drops differ")
         return values[graph.output]
@@ -422,6 +431,55 @@ def refined_replay(*, rms_rescale=1):
         replay, _, _, regions, raw, reset = _finite(graph, points, gamma, public, region_type)
         phases.append(RefinedPhase(graph.phase, *regions, raw, reset, tuple(replay.trace)))
     return tuple(phases)
+
+
+def _bound_k4_replay(candidate, gamma, *, check_work=None):
+    """Return conditional CPU envelopes for a bound generated or descriptor K4.
+
+    The caller supplies a stable candidate from the trusted operand binder.
+    The source and gamma are small local snapshots; the finite reference is
+    the exact packed polynomial, and all physical error caps are hypotheses.
+    """
+    require(type(gamma) is np.ndarray and gamma.shape == (U.HIDDEN,)
+            and gamma.dtype == np.dtype("<f4") and np.isfinite(gamma).all(), "wrong bound RMS gamma")
+    gamma = gamma.copy()
+    embeddings = candidate.embeddings
+    require(type(embeddings) is np.ndarray and embeddings.shape == (len(U.POSITIONS), U.HIDDEN)
+            and embeddings.dtype == np.dtype("<f4") and np.isfinite(embeddings).all(),
+            "wrong bound RMS embeddings")
+    embeddings = embeddings.copy()
+    public = energy.parameters.public_profile()
+    qkv._check_arm(qkv.RAW)
+    descriptor_k4 = candidate.wire.startswith(U._RESCALED_RMS_DESCRIPTOR_CLEAR)
+    audits = events._refined_preflight(candidate, gamma, rms_rescale=4, check_work=check_work,
+                                       descriptor_k4=descriptor_k4)
+    inputs = []
+    for audit, (source, plan, *_) in zip(audits, candidate.phases, strict=True):
+        rows, prefix = audit.shape
+        require(type(source) is np.ndarray and source.shape == (PERIOD,) and source.dtype == np.dtype("<f8"),
+                "wrong bound RMS packed source extent or dtype")
+        source = source.copy()
+        expected = U.pack_rows(embeddings[prefix - rows:prefix])
+        require(np.array_equal(source.view("<u8"), expected.view("<u8")), "wrong bound RMS source or padding")
+        inputs.append((audit, source, plan))
+
+    phases = []
+    for audit, source, plan in inputs:
+        if check_work is not None:
+            check_work()
+        phases.append(_bound_k4_phase(audit, source, plan, gamma, public))
+    return tuple(phases)
+
+
+def _bound_k4_phase(audit, source, plan, gamma, public):
+    rows, _ = audit.shape
+    wire = U._audit_packed_wire(plan, "Q54 bound K4 finite RMS")
+    packed_gamma = _packed_gamma(wire, rows, gamma)
+    records = tuple(unpack_from("<HHH", record) for record in wire)
+    points = energy._bound_points(records, source, rows)
+    graph = events._bound_k4_graph(audit, wire, source, points, public)
+    replay, _, _, regions, raw, reset = _finite(graph, points, packed_gamma, public, RescaledRegion)
+    return RefinedPhase(graph.phase, *regions, raw, reset, tuple(replay.trace))
 
 
 def _units(value):
