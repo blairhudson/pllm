@@ -729,6 +729,8 @@ def _run_worker(args, deadline):
                     attention_only = _observe(resources, deadline, issue, source, candidate, delayed=delayed)
                     _require(attention_only["status"] == DELAYED_PASS)
                 delayed = partial(delayed, refined_rms=True)
+                if args.rms_rescale is not None:
+                    delayed = partial(delayed, rms_rescale=args.rms_rescale)
             phase = (_GeneratedAbort.COMBINED_CONTROL if args.refined_input_rms else
                      _GeneratedAbort.ATTENTION_CONTROL if args.refined_attention else _GeneratedAbort.CONTROL_MISMATCH)
             result = _observe(resources, deadline, issue, source, candidate,
@@ -980,6 +982,7 @@ def main(*, worker_deadline=None):
     check.add_argument("--delayed-clear", action="store_true")
     parser.add_argument("--refined-attention", action="store_true")
     parser.add_argument("--refined-input-rms", action="store_true")
+    parser.add_argument("--rms-rescale", type=int, choices=(4,), help="opt into K4 for combined delayed clear replay")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--binding-only", action="store_true")
     mode.add_argument("--generated", action="store_true")
@@ -989,6 +992,8 @@ def main(*, worker_deadline=None):
         parser.error("refined attention requires delayed clear replay")
     if args.refined_input_rms and not args.refined_attention:
         parser.error("refined input RMS requires refined attention")
+    if args.rms_rescale is not None and not args.refined_input_rms:
+        parser.error("RMS rescale requires refined input RMS")
     if args.binding_only and (args.fourfold_fit or args.delayed_clear):
         parser.error("comparison requires operands")
     if args.checkpoint is not None:

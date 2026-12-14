@@ -136,6 +136,7 @@ class TailProfile(Enum):
 _REFINED_CLEAR = b"pllm/ckks-fixed-continuation-pre64-refined-clear/v1\0"
 _REFINED_RMS_CLEAR = b"pllm/ckks-fixed-continuation-pre64-refined-rms-clear/v1\0"
 _RESCALED_RMS_CLEAR = b"pllm/ckks-fixed-continuation-pre64-refined-rms-k4-generated-clear/v1\0"
+_RESCALED_RMS_DESCRIPTOR_CLEAR = b"pllm/ckks-fixed-continuation-pre64-refined-rms-k4-descriptor-clear/v1\0"
 _SEALED_MANIFEST = b"pllm/ckks-fixed-continuation-pre64-sealed/v1\0"
 _GENERATED_OPERAND = "98777c568b7c4591dd096cb446e9146ece01736c301dabca8329977e03da3e41"
 _CLEAR_PLAN = "b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0"
@@ -310,11 +311,17 @@ def _phase_metadata(ordinal, rows, prefix):
     return pack(f"<{len(fields)}H", *fields)
 
 
-def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None, refined=False, refined_rms=False,
-               rms_rescale=1):
+def _validate_rms_rescale(rms_rescale):
     if type(rms_rescale) is not int or rms_rescale not in (1, 4):
         raise ValueError("unsupported Q54 RMS rescale")
+
+
+def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None, refined=False, refined_rms=False,
+               rms_rescale=1, descriptor_k4=False):
+    _validate_rms_rescale(rms_rescale)
     rescaled = rms_rescale == 4
+    if descriptor_k4 and not rescaled:
+        raise ValueError("Q54 descriptor K4 requires RMS rescale 4")
     if rescaled and not (refined_rms and refined and tail_profile is TailProfile.CONTINUATION_PRE64):
         raise ValueError("Q54 RMS rescale requires combined refined PRE64")
     if refined_rms and not refined:
@@ -322,7 +329,7 @@ def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None, ref
     if tail_profile is not None and tail_profile is not TailProfile.CONTINUATION_PRE64:
         raise ValueError("unknown fixed upstream tail profile")
     embeddings, gamma, projections, output, post_gamma, mlp_weights = _bind(staged, binding)
-    if rescaled and binding.sha256 != _GENERATED_OPERAND:
+    if rescaled and not descriptor_k4 and binding.sha256 != _GENERATED_OPERAND:
         raise ValueError("Q54 RMS rescale requires generated composition operands")
     if type(skip) is not np.ndarray or skip.dtype != np.float32 or skip.shape != (len(POSITIONS), WIDTH):
         raise ValueError("fixed upstream skip shape or dtype differs")
@@ -339,7 +346,7 @@ def _candidate(staged, binding, skip, *, tail_profile=None, check_work=None, ref
             raise ValueError("refined attention requires PRE64 clear replay")
         manifest = _REFINED_RMS_CLEAR if refined_rms else _REFINED_CLEAR
     if rescaled:
-        manifest = _RESCALED_RMS_CLEAR
+        manifest = _RESCALED_RMS_DESCRIPTOR_CLEAR if descriptor_k4 else _RESCALED_RMS_CLEAR
     inverse_root = None
     if refined_rms:
         inverse_root = partial(_refined_input_inverse, rms_rescale=4) if rescaled else _refined_input_inverse
@@ -682,18 +689,23 @@ def discriminate(staged, binding, skip, serialized):
 
 
 def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False, early_value=False,
-                      delayed_value=False, generated_limits=True, ideal=None, check_work=None, context_cuts=None):
+                      delayed_value=False, generated_limits=True, ideal=None, check_work=None, context_cuts=None,
+                      descriptor_k4=False):
     # The execution-error observers bind _program to this frame and its live K/V.
     if type(serialized) is not bytes or serialized != candidate.wire:
         raise ValueError("fixed upstream profile, position, append or operand binding differs")
     digest = sha256(candidate.wire).hexdigest()
-    manifest = next((tag for tag in (_REFINED_CLEAR, _REFINED_RMS_CLEAR, _RESCALED_RMS_CLEAR)
+    manifest = next((tag for tag in (_REFINED_CLEAR, _REFINED_RMS_CLEAR, _RESCALED_RMS_CLEAR,
+                                     _RESCALED_RMS_DESCRIPTOR_CLEAR)
                      if serialized.startswith(tag)), None)
     refined = manifest is not None
-    rescaled = manifest == _RESCALED_RMS_CLEAR
-    if context_cuts is not None and (manifest != _REFINED_RMS_CLEAR or not delayed_value or generated_limits):
+    descriptor_manifest = manifest == _RESCALED_RMS_DESCRIPTOR_CLEAR
+    if descriptor_manifest != descriptor_k4 or (descriptor_k4 and generated_limits):
+        raise ValueError("Q54 descriptor K4 manifest requires the explicit descriptor clear profile")
+    if context_cuts is not None and (manifest not in (_REFINED_RMS_CLEAR, _RESCALED_RMS_DESCRIPTOR_CLEAR)
+                                     or not delayed_value or generated_limits):
         raise ValueError("Q54 semantic cuts require combined refined delayed replay")
-    if rescaled:
+    if manifest == _RESCALED_RMS_CLEAR:
         if not generated_limits or early_value:
             raise ValueError("Q54 RMS rescale requires generated clear replay")
         if (digest != _RESCALED_RMS_CLEAR_PLAN or candidate.tail_plan is None
@@ -706,6 +718,8 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
         if (not fourfold or early_value or candidate.tail_plan is None or not serialized.startswith(header)
                 or not serialized.endswith(candidate.tail_plan.wire())):
             raise ValueError("Q54 trained clear replay requires the bound PRE64 candidate")
+        if descriptor_k4:
+            _bind_refined_semantic_wire(staged, binding, candidate, check_work, manifest=manifest)
     elif refined:
         raise ValueError("refined attention requires trained-style clear replay")
     elif early_value and (not fourfold or digest != _CLEAR_PLAN):
@@ -817,15 +831,17 @@ def _generated_q54_fourfold_clear(staged, binding, candidate, fixture, *, early_
                                  delayed_value=False, ideal=None, check_work=None):
     # The supervisor checks the external provider pin before this replay.
     _require_generated_payload(fixture, _CLIENT_PIN, "client fixture")
-    if candidate.wire.startswith(_RESCALED_RMS_CLEAR):
+    if candidate.wire.startswith((_RESCALED_RMS_CLEAR, _RESCALED_RMS_DESCRIPTOR_CLEAR)):
         raise ValueError("Q54 RMS rescale is not part of the pinned provider/client fixture")
     return _fourfold_clear(staged, binding, candidate, early_value=early_value, delayed_value=delayed_value,
                            ideal=ideal, check_work=check_work)[2]
 
 
 def _fourfold_clear(staged, binding, candidate, *, early_value=False, delayed_value=False,
-                     generated_limits=True, ideal=None, check_work=None, context_cuts=None):
+                     generated_limits=True, ideal=None, check_work=None, context_cuts=None, descriptor_k4=False):
     cut_options = {} if context_cuts is None else {"context_cuts": context_cuts}
+    if descriptor_k4:
+        cut_options["descriptor_k4"] = True
     replay, boxes = _replay_candidate(staged, binding, candidate.wire, candidate, fourfold=True,
                                       early_value=early_value, delayed_value=delayed_value,
                                       generated_limits=generated_limits, ideal=ideal, check_work=check_work,
@@ -1003,16 +1019,20 @@ def _check_refined_semantic_cuts(candidate, context_cuts, delayed_boxes, *, chec
     )
 
 
-def _compare_delayed_value_clear(staged, binding, candidate, *, generated_limits=True, ideal=None, check_work=None):
-    combined = not generated_limits and candidate.wire.startswith(_REFINED_RMS_CLEAR)
-    if combined:
+def _compare_delayed_value_clear(staged, binding, candidate, *, generated_limits=True, ideal=None, check_work=None,
+                                 descriptor_k4=False):
+    combined_k1 = not generated_limits and candidate.wire.startswith(_REFINED_RMS_CLEAR)
+    if combined_k1:
         _bind_refined_semantic_wire(staged, binding, candidate, check_work)
     options = dict(generated_limits=generated_limits, ideal=ideal, check_work=check_work)
+    if descriptor_k4:
+        options["descriptor_k4"] = True
     ordinary, ordinary_boxes, ordinary_terminals = _fourfold_clear(staged, binding, candidate, **options)
     if check_work is not None:
         check_work()
     checks = [(phase["rms_coordinate"], phase["heads"]) for phase in ordinary["phases"]]
     context_cuts = []
+    combined = combined_k1 or descriptor_k4
     delayed_options = dict(options, context_cuts=context_cuts) if combined else options
     delayed, delayed_boxes, delayed_terminals = _fourfold_clear(staged, binding, candidate, delayed_value=True,
                                                                 **delayed_options)
@@ -1199,6 +1219,8 @@ def generated_fresh_tail():
 
 
 def _split_generated_candidate(candidate):
+    if candidate.wire.startswith(_RESCALED_RMS_DESCRIPTOR_CLEAR):
+        raise ValueError("Q54 descriptor K4 is not part of the pinned provider/client fixture")
     # Walk the existing serializer's exact boundaries, with no search for
     # repeated byte patterns in coefficient tables or in the skip data.
     legacy_manifest = TailProfile.CONTINUATION_PRE64.value

@@ -30,7 +30,7 @@ _RMS_STAGE_KEYS = (4, 32, 64, 256, 512, 2048)  # Native KeyStage::Norm.
 # All 4/1/1 phases have the same public schedule, independent of gamma.
 _REFINED_RMS_DROP_PIN = "68e949e8a9b0db48ef1ee586bd4c89180cde9b8f1c4b621336a1399a7bca7a73"
 _RESCALED_RMS_DROP_PIN = "919a2df19f40689dfca66976dfb3f73dd80dbab954fa629362b00873e1b8acb7"
-# Generated K4 program bytes through the gamma record header, bound to phase.
+# K4 program bytes through the gamma record header, bound to phase.
 _RESCALED_RMS_PROGRAM_PINS = (
     "1d264dbf9ff3aae12140c0cfd845881551c9f2bb7008c93d8261c45cefb9cce9",
     "d74b6b66419499c6bf86ade8f4f933a900b7b70f51436964bb5029e54a42d430",
@@ -378,18 +378,21 @@ def _rms_drop_digest(schedule, public):
     return digest.hexdigest()
 
 
-def _check_refined_packed_schedule(candidate, gamma, *, check_work=None, rms_rescale=1):
+def _check_refined_packed_schedule(candidate, gamma, *, check_work=None, rms_rescale=1, descriptor_k4=False):
     """Check delayed-owner cut geometry for combined PRE64 clear replay.
 
-    K4 uses its own manifest and generated phase pins.
+    Both K4 clear manifests share the same public phase pins.
     Checks RMS drops, public nominal scale drift, logical owners and
     rotation/consumer constraints. This does not bound native rounding,
     key-switch error or allocation peaks, or qualify the pinned Mode 8 binary.
     """
-    if type(rms_rescale) is not int or rms_rescale not in (1, 4):
-        raise ValueError("unsupported Q54 RMS rescale")
+    upstream._validate_rms_rescale(rms_rescale)
     rescaled = rms_rescale == 4
+    if descriptor_k4 and not rescaled:
+        raise ValueError("Q54 descriptor K4 requires RMS rescale 4")
     manifest = upstream._RESCALED_RMS_CLEAR if rescaled else upstream._REFINED_RMS_CLEAR
+    if descriptor_k4:
+        manifest = upstream._RESCALED_RMS_DESCRIPTOR_CLEAR
     if (rescaled and type(candidate.wire) is not bytes) or not candidate.wire.startswith(manifest):
         raise ValueError("refined Q54 schedule requires combined PRE64")
     if rescaled:
@@ -485,20 +488,27 @@ def _check_refined_packed_schedule(candidate, gamma, *, check_work=None, rms_res
     return tuple(rms_schedules)
 
 
-def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=False, refined_rms=False):
+def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=False, refined_rms=False, rms_rescale=1):
     """Check trained-style PRE64 delayed replay against ordinary replay and dense ideals.
 
     Accept the same descriptor operands, fixed source binding and independent
     skip as SixRowComparison. Return aggregate CPU metrics or raise ValueError
-    on refusal. The optional work check may stop replay; no role is launched.
+    on refusal. K4 requires both refined flags and uses a descriptor-only clear
+    manifest. The optional work check may stop replay; no role is launched.
     """
+    upstream._validate_rms_rescale(rms_rescale)
+    descriptor_k4 = rms_rescale == 4
+    if descriptor_k4 and not (refined and refined_rms):
+        raise ValueError("Q54 RMS rescale requires combined refined PRE64")
     if check_work is not None:
         check_work()
     staged = _owned_staged(staged, binding)
     candidate = upstream._candidate(staged, binding, skip, tail_profile=upstream.TailProfile.CONTINUATION_PRE64,
-                                    check_work=check_work, refined=refined, refined_rms=refined_rms)
+                                    check_work=check_work, refined=refined, refined_rms=refined_rms,
+                                    rms_rescale=rms_rescale, descriptor_k4=descriptor_k4)
     if refined_rms:
-        _check_refined_packed_schedule(candidate, staged[1], check_work=check_work)
+        _check_refined_packed_schedule(candidate, staged[1], check_work=check_work,
+                                       rms_rescale=rms_rescale, descriptor_k4=descriptor_k4)
     if check_work is not None:
         check_work()
     ideal = source.enclose_fixed_tail(staged, binding)
@@ -508,6 +518,7 @@ def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=Fal
         raise ValueError("Q54 comparison phase order differs")
     replay, terminals = upstream._compare_delayed_value_clear(
         staged, binding, candidate, generated_limits=False, ideal=ideal, check_work=check_work,
+        descriptor_k4=descriptor_k4,
     )
     del candidate
     gamma, weights = (np.asarray(value, dtype=np.float64) for value in staged[4:6])

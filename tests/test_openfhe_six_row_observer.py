@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
@@ -205,7 +205,7 @@ def test_six_row_cpu_quote_keeps_shared_reserve_cache_and_measured_peak_margin()
 def _generated_args():
     return SimpleNamespace(root=None, interpreter=None, checkpoint=None, generated=True, binding_only=False,
                            generated_peak_bytes=None, fourfold_fit=False, delayed_clear=False, refined_attention=False,
-                           refined_input_rms=False)
+                           refined_input_rms=False, rms_rescale=None)
 
 
 def _mock_generated_binding(monkeypatch, *, check_loaded=lambda: None):
@@ -228,14 +228,96 @@ def _generated_reports():
     return early, complete
 
 
-@pytest.mark.parametrize("refined, refined_rms", [(False, False), (True, False), (True, True)])
-def test_delayed_controls_and_single_checkpoint_issue(monkeypatch, refined, refined_rms):
+def _delayed_pass():
+    return {"status": observer.DELAYED_PASS, "checked_residual_rows": 6, "checked_terminal_slots": 24_576,
+            "residual_l2_upper_max": 2e-10, "rms_row_relative_l2_max": 2e-8,
+            "mlp_all_slot_abs_error_max": 1e-5}
+
+
+@pytest.fixture
+def fake_delayed_worker(monkeypatch):
+    _mock_generated_binding(monkeypatch)
+    resources = Mock()
+    monkeypatch.setattr(continuation, "supervise_ckks_control",
+                        lambda measure, quote, *, stage_report, deadline: stage_report(measure(resources)))
+    monkeypatch.setattr(source, "descriptor_operand_digest", Mock(return_value="a" * 64))
+    compare = Mock()
+    monkeypatch.setattr(comparison, "compare_delayed_clear", compare)
+    args = _generated_args()
+    args.delayed_clear = args.refined_attention = args.refined_input_rms = True
+    return args, compare, resources
+
+
+@pytest.mark.parametrize(("factor", "unchanged_metric"), [
+    (None, None),
+    (4, None),
+    (4, "residual_l2_upper_max"),
+    (4, "rms_row_relative_l2_max"),
+])
+def test_generated_rms_rescale_controls(monkeypatch, fake_delayed_worker, factor, unchanged_metric):
+    args, compare, resources = fake_delayed_worker
+    args.rms_rescale = factor
+    issue = Mock(side_effect=lambda *args: (np.zeros((6, 128), dtype=np.float32),))
+    monkeypatch.setattr(observer, "_generated_operands", issue)
+    attention = _delayed_pass()
+    combined = attention | {"residual_l2_upper_max": 1e-10, "rms_row_relative_l2_max": 1e-8}
+    if unchanged_metric is not None:
+        combined[unchanged_metric] = attention[unchanged_metric]
+    compare.side_effect = [ValueError("mixed generated RMS exceeds output bounds"), attention, combined]
+    deadline = time.monotonic() + 5
+
+    if unchanged_metric is None:
+        assert json.loads(observer._run_worker(args, deadline)) == {"report": combined, "generated_peak_bytes": 123}
+    else:
+        with pytest.raises(observer._PhaseFailure) as failure:
+            observer._run_worker(args, deadline)
+        assert failure.value.code == observer._GeneratedAbort.COMBINED_CONTROL
+
+    assert issue.call_args_list == [call(candidate, np, 643)] * 3
+    work = {"check_work": resources.check}
+    rescale = {} if factor is None else {"rms_rescale": 4}
+    assert [invocation.kwargs for invocation in compare.call_args_list] == [
+        work, work | {"refined": True}, work | {"refined": True, "refined_rms": True} | rescale,
+    ]
+    continuation._trained_weights.assert_not_called()
+    continuation.run_roles.assert_not_called()
+
+
+@pytest.mark.parametrize("factor", [None, 4])
+def test_trained_rms_rescale_issues_once(monkeypatch, fake_delayed_worker, factor):
+    args, compare, resources = fake_delayed_worker
+    args.generated = False
+    args.checkpoint = Path("/private")
+    args.generated_peak_bytes = 123
+    args.rms_rescale = factor
+    issued = (np.zeros((6, 128), dtype=np.float32),)
+    issue = Mock(return_value=issued)
+    monkeypatch.setattr(continuation, "_trained_weights", issue)
+    generate = Mock(side_effect=AssertionError("no generated operands on the trained route"))
+    monkeypatch.setattr(observer, "_generated_operands", generate)
+    compare.return_value = _delayed_pass()
+
+    assert json.loads(observer._run_worker(args, time.monotonic() + 5)) == compare.return_value
+    issue.assert_called_once_with(args.checkpoint, resources)
+    compare.assert_called_once()
+    assert compare.call_args.args[0] is issued
+    rescale = {} if factor is None else {"rms_rescale": 4}
+    assert compare.call_args.kwargs == {"check_work": resources.check, "refined": True, "refined_rms": True} | rescale
+    generate.assert_not_called()
+    continuation.run_roles.assert_not_called()
+
+
+@pytest.mark.parametrize("refined, refined_rms, factor", [
+    (False, False, None), (True, False, None), (True, True, None), (True, True, 4),
+])
+def test_delayed_controls_and_single_checkpoint_issue(monkeypatch, refined, refined_rms, factor):
     _mock_generated_binding(monkeypatch)
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(3))
     args = _generated_args()
     args.delayed_clear = True
     args.refined_attention = refined
     args.refined_input_rms = refined_rms
+    args.rms_rescale = factor
     frame = json.loads(observer._run_worker(args, time.monotonic() + 60))
     assert frame["generated_peak_bytes"] == 123
     assert frame["report"]["status"] == "delayed-clear-pass"
@@ -252,6 +334,7 @@ def test_delayed_controls_and_single_checkpoint_issue(monkeypatch, refined, refi
     if refined:
         assert result == frame["report"]
         if refined_rms:
+            # Rescaling changes the packed program, not the mathematical RMS.
             assert 1.6e-8 < result["rms_row_relative_l2_max"] < 1.8e-8
             assert result["residual_l2_upper_max"] < 2.2e-10
         else:
@@ -502,6 +585,46 @@ def test_parent_rejects_input_refinement_without_attention(tmp_path, monkeypatch
         _invoke_parent(monkeypatch, tmp_path, "--generated", "--delayed-clear", "--refined-input-rms")
     assert error.value.code == 2
     assert capsysbinary.readouterr() == (b"", b"six-row observer invocation refused\n")
+
+
+_COMBINED_FLAGS = ("--delayed-clear", "--refined-attention", "--refined-input-rms")
+
+
+@pytest.mark.parametrize("flags", [
+    ("--rms-rescale", "4"),
+    (*_COMBINED_FLAGS[1:], "--rms-rescale", "4"),
+    (_COMBINED_FLAGS[0], _COMBINED_FLAGS[2], "--rms-rescale", "4"),
+    (*_COMBINED_FLAGS[:2], "--rms-rescale", "4"),
+    (*_COMBINED_FLAGS, "--rms-rescale"),
+    (*_COMBINED_FLAGS, "--rms-rescale", "1"),
+    (*_COMBINED_FLAGS, "--rms-rescale", "2"),
+    (*_COMBINED_FLAGS, "--rms-rescale", "4.0"),
+])
+def test_parent_refuses_invalid_rms_rescale(tmp_path, monkeypatch, capsysbinary, flags):
+    collect = Mock()
+    monkeypatch.setattr(observer, "_collect", collect)
+    with pytest.raises(SystemExit) as error:
+        _invoke_parent(monkeypatch, tmp_path, "--generated", *flags)
+    assert error.value.code == 2
+    assert capsysbinary.readouterr() == (b"", b"six-row observer invocation refused\n")
+    collect.assert_not_called()
+
+
+@pytest.mark.parametrize("generated", [False, True])
+def test_parent_forwards_explicit_rms_rescale(tmp_path, monkeypatch, capsysbinary, generated):
+    report = _delayed_pass()
+    frame = {"report": report, "generated_peak_bytes": 123} if generated else report
+    collect = Mock(return_value=frame)
+    monkeypatch.setattr(observer, "_collect", collect)
+    mode = ("--generated",) if generated else ("--checkpoint", "/private", "--generated-peak-bytes", "123")
+    flags = (*mode, *_COMBINED_FLAGS, "--rms-rescale", "4")
+
+    _invoke_parent(monkeypatch, tmp_path, *flags)
+
+    collect.assert_called_once()
+    assert collect.call_args.args[0][-len(flags):] == list(flags)
+    stderr = b"generated worker peak RSS bytes: 123\n" if generated else b""
+    assert capsysbinary.readouterr() == (observer._encode(report), stderr)
 
 
 @pytest.mark.parametrize("change", [
