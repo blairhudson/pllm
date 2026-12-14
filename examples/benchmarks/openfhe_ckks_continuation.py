@@ -533,6 +533,96 @@ def trained_continuation_quote(*, live):
     return quote
 
 
+def trained_delayed_q54_feasibility(generated_candidate, *, evaluator_threads=1, wan=False):
+    """Price the known costs of a prospective refined 4/1/1 arm on Darwin.
+
+    The candidate is the generated Mode 8 sizing control. This calculation
+    consumes no trained operands, samples no host state, and cannot admit
+    execution.
+    """
+    # fixed_upstream also uses the continuation quote helpers.
+    from examples.benchmarks import openfhe_fixed_upstream as upstream
+    from pllm.runtime._fss_resource_policy import trained_resource_policy
+
+    if type(evaluator_threads) is not int or evaluator_threads != 1:
+        raise ValueError("trained delayed Q54 is priced only for one evaluator thread")
+    generated = upstream._delayed_attention_quote(generated_candidate, wan=wan)
+    if generated["memory"] != upstream._delayed_live_memory_prequote(wan=wan):
+        raise ValueError("generated delayed Q54 sizing differs from the reviewed baseline")
+
+    policy = trained_resource_policy()
+    prep = trained_continuation_quote(live=False)
+    live = trained_continuation_quote(live=True)
+    phases = {}
+    for name, baseline, trained in (
+        ("preparation", generated["preparation"]["memory"], prep),
+        ("live", generated["memory"], live),
+    ):
+        # Preparation and live roles are serial only if temporary owners retire
+        # at handoff. Live already includes plan/fixture copies, retained
+        # comparison and assessment buffers, all nine replies, and concurrent
+        # client/evaluator work. Keep trained staging and shard cache charged
+        # through live; descriptor closure alone need not clear file cache.
+        # Legacy trained live basis already includes its packed payload.
+        # Compare full pre-staging subtotals to avoid charging it twice.
+        baseline_payload = baseline["payload_allowance_bytes"]
+        subtotal = max(baseline["rss_basis_bytes"] + baseline_payload, trained["rss_basis_bytes"])
+        basis = subtotal - baseline_payload
+        staging = trained["payload_allowance_bytes"]
+        payload = baseline_payload + staging
+        memory = refresh_memory_quote(basis, payload)
+        peak = memory["estimated_peak_bytes"]
+        cache = trained["checkpoint_cache_bytes"] + trained["key_spool_cache_bytes"]
+        # Keep the 16 GiB ongoing floor available after these allocations.
+        headroom = policy.ongoing_available_bytes + peak + cache
+        phases[name] = {
+            "rss_basis_bytes": basis,
+            "generated_payload_bytes": baseline_payload,
+            "trained_staging_bytes": staging,
+            "rss_margin_bytes": peak - basis - payload,
+            "estimated_peak_rss_bytes": peak,
+            "rss_room_bytes": policy.aggregate_rss_bytes - peak,
+            # Invert the rounded-up 25% margin before pricing extra owners.
+            "additional_rss_before_margin_bytes": 4 * policy.aggregate_rss_bytes // 5 - basis - payload,
+            "checkpoint_cache_bytes": trained["checkpoint_cache_bytes"],
+            "key_spool_cache_bytes": trained["key_spool_cache_bytes"],
+            "availability_before_phase_bytes": headroom,
+        }
+
+    # If key-spool cache control cannot be established, price potential
+    # residency of the entire key file, in place of the 64 MiB allowance.
+    live_phase = phases["live"]
+    full_key_cache = generated["key_spool"]["coefficient_bytes_on_disk"]
+    full_cache_headroom = (live_phase["availability_before_phase_bytes"]
+                           - live_phase["key_spool_cache_bytes"] + full_key_cache)
+    launch = max(policy.launch_available_bytes, *(p["availability_before_phase_bytes"] for p in phases.values()))
+    scratch = generated["conservative_disk_bytes"]
+    scratch_floor = live["minimum_scratch_disk_bytes"]
+    return {
+        "scope": "trained refined delayed Q54 4/1/1; CPU-only planning lower bound",
+        "admission_eligible": False,
+        "evaluator_threads": evaluator_threads,
+        "wan": wan,
+        "trained_policy": policy,
+        "required_pressure": "normal",
+        "phases": phases,
+        "live_comparison_bytes_in_payload": sum(generated["client_comparison_bytes"].values()),
+        "minimum_launch_availability_bytes": launch,
+        "launch_shortfall_at_policy_floor_bytes": launch - policy.launch_available_bytes,
+        "minimum_launch_with_full_key_cache_bytes": max(launch, full_cache_headroom),
+        "generated_scratch_reference_bytes": scratch,
+        "minimum_scratch_bytes": max(scratch_floor, scratch),
+        "scratch_room_at_policy_floor_bytes": max(0, scratch_floor - scratch),
+        "required_evidence": (
+            "Exact refined preparation and live allocation peaks, including native keys, ciphertext owners,"
+            " remapped plans, allocator scratch, transport and assessment.",
+            "Retirement of preparation temporaries before live roles, with retained buffers priced at handoff.",
+            "Exact refined scratch and spool lifetimes, and bounded key-spool cache for the lower launch estimate.",
+            "Supervised qualification of the exact generated route and separate trained entry review and release.",
+        ),
+    }
+
+
 def ckks_resource_policy(quote):
     from pllm._benchmark_contract import BenchmarkResourcePolicy
     from pllm.runtime.host_swap import AVAILABLE_SOURCE
