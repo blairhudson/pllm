@@ -267,11 +267,12 @@ private:
 
 class HashWriteBuffer : public std::streambuf {
 public:
-    HashWriteBuffer(std::ostream& out, RecordHash& hash)
-        : out_(&out), hash_(hash), cap_(std::numeric_limits<uint64_t>::max()) {}
+    HashWriteBuffer(std::ostream& out, RecordHash& hash, uint64_t cap = std::numeric_limits<uint64_t>::max())
+        : out_(&out), hash_(hash), cap_(cap) {}
     HashWriteBuffer(std::FILE* file, RecordHash& hash, uint64_t cap)
         : file_(file), hash_(hash), cap_(cap) {}
     uint64_t written() const { return written_; }
+    bool exceeded() const { return exceeded_; }
 
 private:
     int_type overflow(int_type value) override {
@@ -283,7 +284,11 @@ private:
     }
 
     std::streamsize xsputn(const char* bytes, std::streamsize count) override {
-        if (count <= 0 || static_cast<uint64_t>(count) > cap_ - written_) {
+        if (count <= 0 || exceeded_) {
+            return 0;
+        }
+        if (static_cast<uint64_t>(count) > cap_ - written_) {
+            exceeded_ = true;
             return 0;
         }
         if (file_ ? std::fwrite(bytes, 1, count, file_) != static_cast<size_t>(count)
@@ -299,6 +304,7 @@ private:
     RecordHash& hash_;
     uint64_t cap_;
     uint64_t written_ = 0;
+    bool exceeded_ = false;
 };
 
 class HashFileReadBuffer : public std::streambuf {
@@ -389,13 +395,32 @@ void copy_reply(std::istream& in, std::ostream* out, uint64_t remaining) {
 }
 
 constexpr char reply_commit_marker[] = "PLLMCKKSREPLY1";
+constexpr char residual_reply_commit_marker[] = "PLLMCKKSREPLY2";
+static_assert(sizeof(reply_commit_marker) == sizeof(residual_reply_commit_marker));
+
+uint64_t ciphertext_frame_bytes(const Params& basis) {
+    return 8 + uint64_t{16} * basis.GetRingDimension() * basis.GetParams().size();
+}
+
+RecordDigest write_ciphertext_frame(
+    std::ostream& wire, uint32_t phase, const std::string& epoch, const Params& basis,
+    const std::function<void(std::ostream&)>& encode, bool bounded) {
+    const auto size = ciphertext_frame_bytes(basis);
+    RecordHash hash(phase, epoch, basis, size);
+    HashWriteBuffer buffer(wire, hash, bounded ? size : std::numeric_limits<uint64_t>::max());
+    std::ostream frame(&buffer);
+    encode(frame);
+    check(frame.good() && wire.good() && !buffer.exceeded() && buffer.written() == size,
+          "ciphertext frame length differs");
+    return hash.finish();
+}
 
 }  // namespace
 
 RecordDigest read_bound_ciphertext_frame(
     std::istream& wire, uint32_t phase, const std::string& epoch, const Params& basis,
     const std::function<void(std::istream&)>& decode) {
-    const auto size = 8 + uint64_t{16} * basis.GetRingDimension() * basis.GetParams().size();
+    const auto size = ciphertext_frame_bytes(basis);
     RecordHash hash(phase, epoch, basis, size);
     FrameReadBuffer buffer(wire, hash, size);
     std::istream frame(&buffer);
@@ -407,13 +432,7 @@ RecordDigest read_bound_ciphertext_frame(
 RecordDigest write_bound_ciphertext_frame(
     std::ostream& wire, uint32_t phase, const std::string& epoch, const Params& basis,
     const std::function<void(std::ostream&)>& encode) {
-    const auto size = 8 + uint64_t{16} * basis.GetRingDimension() * basis.GetParams().size();
-    RecordHash hash(phase, epoch, basis, size);
-    HashWriteBuffer buffer(wire, hash);
-    std::ostream frame(&buffer);
-    encode(frame);
-    check(frame.good() && wire.good() && buffer.written() == size, "ciphertext frame length differs");
-    return hash.finish();
+    return write_ciphertext_frame(wire, phase, epoch, basis, encode, false);
 }
 
 RecordDigest bind_q54_reply_inputs(const RecordDigest& source, const RecordDigest& skip) {
@@ -424,52 +443,91 @@ RecordDigest bind_q54_reply_inputs(const RecordDigest& source, const RecordDiges
 }
 
 ReplyTranscript::ReplyTranscript(std::string request, std::string epoch, std::array<Basis, 2> bases)
-    : epoch_(std::move(epoch)), bases_(std::move(bases)) {
+    : ReplyTranscript(std::move(request), std::move(epoch), {std::move(bases[0]), std::move(bases[1]), {}}, 2) {}
+
+ReplyTranscript ReplyTranscript::with_residual(std::string request, std::string epoch, std::array<Basis, 3> bases) {
+    constexpr std::array<uint32_t, 3> towers{20, 10, 2};
+    for (size_t kind = 0; kind < towers.size(); ++kind) {
+        check(bases[kind] && bases[kind]->GetParams().size() == towers[kind] &&
+                  bases[kind]->GetRingDimension() != 0 &&
+                  bases[kind]->GetRingDimension() == bases[0]->GetRingDimension(),
+              "wrong private residual reply bases");
+        for (size_t limb = 0; limb < towers[kind]; ++limb) {
+            const auto& prefix = bases[0]->GetParams()[limb];
+            const auto& member = bases[kind]->GetParams()[limb];
+            check(prefix && member && prefix->GetModulus() == member->GetModulus() &&
+                      prefix->GetRootOfUnity() == member->GetRootOfUnity(),
+                  "wrong private residual reply bases");
+        }
+    }
+    return ReplyTranscript(std::move(request), std::move(epoch), std::move(bases), towers.size());
+}
+
+ReplyTranscript::ReplyTranscript(std::string request, std::string epoch, std::array<Basis, 3> bases,
+                                 uint32_t records_per_phase)
+    : epoch_(std::move(epoch)), bases_(std::move(bases)), records_per_phase_(records_per_phase) {
     require_epoch(epoch_, "invalid private reply epoch");
-    RecordHash hash("pllm/openfhe/private-reply/request/v1");
+    auto hash = records_per_phase_ == 2
+        ? RecordHash("pllm/openfhe/private-reply/request/v1")
+        : RecordHash("pllm/openfhe/private-residual-reply/request/v1");
     hash.update(request.data(), request.size());
     hash.update(epoch_.data(), epoch_.size());
     root_ = hash.finish();
 }
 
 uint64_t ReplyTranscript::frame_bytes(uint32_t index) const {
-    const auto& basis = *bases_[index % bases_.size()];
-    return 8 + uint64_t{16} * basis.GetRingDimension() * basis.GetParams().size();
+    return ciphertext_frame_bytes(*bases_[index % records_per_phase_]);
 }
 
 uint64_t ReplyTranscript::bytes() const {
-    return phases * (frame_bytes(0) + frame_bytes(1));
+    uint64_t bytes = 0;
+    for (uint32_t kind = 0; kind < records_per_phase_; ++kind) {
+        bytes += frame_bytes(kind);
+    }
+    return phases * bytes;
+}
+
+void ReplyTranscript::check_record(uint32_t index, const RecordDigest& input) const {
+    check(index == next_ && index < frame_count(), "wrong private reply frame order");
+    if (records_per_phase_ == 3 && index % records_per_phase_ != 0) {
+        check(input == phase_input_, "private residual reply input differs within phase");
+    }
 }
 
 void ReplyTranscript::advance(uint32_t index, const RecordDigest& input, const RecordDigest& output) {
-    RecordHash hash("pllm/openfhe/private-reply/record/v1");
+    auto hash = records_per_phase_ == 2
+        ? RecordHash("pllm/openfhe/private-reply/record/v1")
+        : RecordHash("pllm/openfhe/private-residual-reply/record/v1");
     hash.update(root_.data(), root_.size());
-    for (const auto value : {uint64_t{index / 2}, uint64_t{index % 2}, frame_bytes(index)}) {
+    for (const auto value : {uint64_t{index / records_per_phase_}, uint64_t{index % records_per_phase_},
+                            frame_bytes(index)}) {
         hash.word(value);
     }
     hash.update(input.data(), input.size());
     hash.update(output.data(), output.size());
     root_ = hash.finish();
+    phase_input_ = input;
     ++next_;
 }
 
 void ReplyTranscript::write(std::ostream& wire, uint32_t index, const RecordDigest& input, const Encoder& encode) {
-    check(index == next_ && index < count, "wrong private reply frame order");
-    const auto output = write_bound_ciphertext_frame(wire, index, epoch_, *bases_[index % 2],
-        [&](std::ostream& frame) { encode(frame, index); });
+    check_record(index, input);
+    const auto output = write_ciphertext_frame(wire, index, epoch_, *bases_[index % records_per_phase_],
+        [&](std::ostream& frame) { encode(frame, index); }, records_per_phase_ == 3);
     advance(index, input, output);
 }
 
 void ReplyTranscript::read(std::istream& wire, uint32_t index, const RecordDigest& input, const Codec& consume) {
-    check(index == next_ && index < count, "wrong private reply frame order");
-    const auto output = read_bound_ciphertext_frame(wire, index, epoch_, *bases_[index % 2],
+    check_record(index, input);
+    const auto output = read_bound_ciphertext_frame(wire, index, epoch_, *bases_[index % records_per_phase_],
         [&](std::istream& frame) { consume(frame, index); });
     advance(index, input, output);
 }
 
 void ReplyTranscript::write_commit(std::ostream& wire) const {
-    const auto word = little_endian(count);
-    check(next_ == count && static_cast<bool>(wire.write(reply_commit_marker, sizeof(reply_commit_marker))
+    const auto word = little_endian(frame_count());
+    const auto& marker = records_per_phase_ == 2 ? reply_commit_marker : residual_reply_commit_marker;
+    check(next_ == frame_count() && static_cast<bool>(wire.write(marker, sizeof(marker))
               .write(reinterpret_cast<const char*>(word.data()), word.size())
               .write(reinterpret_cast<const char*>(root_.data()), root_.size()).flush()),
           "could not commit private reply");
@@ -479,31 +537,35 @@ void ReplyTranscript::read_commit(std::istream& wire) const {
     std::array<char, sizeof(reply_commit_marker)> marker;
     Word count_word;
     RecordDigest root;
-    check(next_ == count && static_cast<bool>(wire.read(marker.data(), marker.size())
+    const auto& expected = records_per_phase_ == 2 ? reply_commit_marker : residual_reply_commit_marker;
+    check(next_ == frame_count() && static_cast<bool>(wire.read(marker.data(), marker.size())
               .read(reinterpret_cast<char*>(count_word.data()), count_word.size())
               .read(reinterpret_cast<char*>(root.data()), root.size())) &&
-              std::equal(marker.begin(), marker.end(), reply_commit_marker) &&
-              count_word == little_endian(count) && root == root_,
+              std::equal(marker.begin(), marker.end(), expected) &&
+              count_word == little_endian(frame_count()) && root == root_,
           "private reply commit mismatch");
     require_end_of_key_stream(wire);
 }
 
 void receive_private_reply(std::istream& wire, ReplyTranscript transcript, const ReplyTranscript::Inputs& inputs,
                            const std::function<void()>& accept, const ReplyTranscript::Codec& decode) {
-    std::array<std::string, ReplyTranscript::count> frames;
-    for (uint32_t index = 0; index < frames.size(); ++index) {
+    std::array<std::string, ReplyTranscript::residual_count> frames;
+    for (uint32_t index = 0; index < transcript.frame_count(); ++index) {
         auto& raw = frames[index];
         raw.resize(transcript.frame_bytes(index));
-        transcript.read(wire, index, inputs[index / 2], [&](std::istream& frame, uint32_t) {
+        transcript.read(wire, index, inputs[index / transcript.records_per_phase()], [&](std::istream& frame, uint32_t) {
             check(static_cast<bool>(frame.read(raw.data(), raw.size())), "short mixed reply");
         });
     }
     transcript.read_commit(wire);
     accept();
-    for (uint32_t index = 0; index < frames.size(); ++index) {
+    for (uint32_t index = 0; index < transcript.frame_count(); ++index) {
         StagedReplyBuffer buffer(frames[index]);
         std::istream frame(&buffer);
         decode(frame, index);
+        if (transcript.records_per_phase() == 3) {
+            check(!frame.fail(), "private residual reply decoder exceeded its frame");
+        }
         require_end_of_key_stream(frame);
     }
 }
@@ -514,34 +576,54 @@ ReplySpool::ReplySpool(ReplyTranscript transcript)
     check(std::setvbuf(file_.get(), nullptr, _IONBF, 0) == 0, "cannot disable private reply scratch buffering");
 }
 
-void ReplySpool::append_pair(uint32_t phase, const RecordDigest& input, const ReplyTranscript::Encoder& encode) {
+void ReplySpool::append_residual(uint32_t phase, const RecordDigest& input, const ReplyTranscript::Encoder& encode) {
     try {
-        check(file_ && phase == phases_ && phase < ReplyTranscript::phases &&
-                  ftello(file_.get()) == static_cast<off_t>(written_),
+        check(appended_.records_per_phase() == 3 && !residual_pending_ &&
+                  phase == phases_ && phase < ReplyTranscript::phases,
               "wrong private reply spool append position");
-        ReplyFileBuffer buffer(file_.get());
-        std::ostream record(&buffer);
-        auto pending = appended_;
-        uint64_t bytes = 0;
-        for (uint32_t index = 2 * phase; index < 2 * phase + 2; ++index) {
-            pending.write(record, index, input, encode);
-            bytes += pending.frame_bytes(index);
-        }
-        check(std::fflush(file_.get()) == 0 && ftello(file_.get()) == static_cast<off_t>(written_ + bytes),
-              "private reply spool append failed");
-#ifdef __linux__
-        const int fd = fileno(file_.get());
-        check(fdatasync(fd) == 0 && posix_fadvise(fd, written_, bytes, POSIX_FADV_DONTNEED) == 0,
-              "private reply spool cache release failed");
-#endif
-        appended_ = std::move(pending);
-        inputs_[phase] = input;
-        ++phases_;
-        written_ += bytes;
+        append(3 * phase, 1, input, encode);
+        residual_pending_ = true;
     } catch (...) {
         file_.reset();
         throw;
     }
+}
+
+void ReplySpool::append_pair(uint32_t phase, const RecordDigest& input, const ReplyTranscript::Encoder& encode) {
+    try {
+        const auto width = appended_.records_per_phase();
+        check(phase == phases_ && phase < ReplyTranscript::phases && residual_pending_ == (width == 3),
+              "wrong private reply spool append position");
+        append(width * phase + (width - 2), 2, input, encode);
+        inputs_[phase] = input;
+        ++phases_;
+        residual_pending_ = false;
+    } catch (...) {
+        file_.reset();
+        throw;
+    }
+}
+
+void ReplySpool::append(uint32_t first, uint32_t count, const RecordDigest& input,
+                        const ReplyTranscript::Encoder& encode) {
+    check(file_ && ftello(file_.get()) == static_cast<off_t>(written_), "wrong private reply spool append position");
+    ReplyFileBuffer buffer(file_.get());
+    std::ostream record(&buffer);
+    auto pending = appended_;
+    uint64_t bytes = 0;
+    for (uint32_t index = first; index < first + count; ++index) {
+        pending.write(record, index, input, encode);
+        bytes += pending.frame_bytes(index);
+    }
+    check(std::fflush(file_.get()) == 0 && ftello(file_.get()) == static_cast<off_t>(written_ + bytes),
+          "private reply spool append failed");
+#ifdef __linux__
+    const int fd = fileno(file_.get());
+    check(fdatasync(fd) == 0 && posix_fadvise(fd, written_, bytes, POSIX_FADV_DONTNEED) == 0,
+          "private reply spool cache release failed");
+#endif
+    appended_ = std::move(pending);
+    written_ += bytes;
 }
 
 void ReplySpool::replay(std::ostream* wire) {
@@ -550,9 +632,9 @@ void ReplySpool::replay(std::ostream* wire) {
     std::istream record(&buffer);
     auto verified = initial_;
     uint64_t offset = 0;
-    for (uint32_t index = 0; index < ReplyTranscript::count; ++index) {
+    for (uint32_t index = 0; index < verified.frame_count(); ++index) {
         const auto size = verified.frame_bytes(index);
-        verified.read(record, index, inputs_[index / 2],
+        verified.read(record, index, inputs_[index / verified.records_per_phase()],
                       [&](std::istream& frame, uint32_t) { copy_reply(frame, wire, size); });
         offset += size;
         check(ftello(file_.get()) == static_cast<off_t>(offset), "private reply spool offset mismatch");
@@ -570,7 +652,7 @@ void ReplySpool::finish(std::istream& request, std::ostream& wire, const std::fu
     try {
         check(request.good(), "private reply request stream failed before EOF");
         require_end_of_key_stream(request);
-        check(file_ && phases_ == ReplyTranscript::phases && written_ == appended_.bytes(),
+        check(file_ && phases_ == ReplyTranscript::phases && !residual_pending_ && written_ == appended_.bytes(),
               "incomplete private reply spool");
         retire();
         replay(nullptr);
@@ -605,15 +687,16 @@ void check_private_reply_spool(const std::array<ReplyTranscript::Basis, 2>& base
         inputs[phase] = bind_q54_reply_inputs(source, skip);
         check(inputs[phase] != bind_q54_reply_inputs(skip, source), "Q54 input digest lost role order");
     }
-    const auto encode = [&](std::ostream& frame, uint32_t index) {
+    const auto encode_frame = [](const ReplyTranscript& transcript, std::ostream& frame, uint32_t index) {
         Block block;
         block.fill(static_cast<unsigned char>('a' + index));
-        for (uint64_t left = initial.frame_bytes(index); left;) {
+        for (uint64_t left = transcript.frame_bytes(index); left;) {
             const auto count = std::min<uint64_t>(left, block.size());
             frame.write(reinterpret_cast<const char*>(block.data()), count);
             left -= count;
         }
     };
+    const auto encode = [&](std::ostream& frame, uint32_t index) { encode_frame(initial, frame, index); };
     const auto fill = [&](ReplySpool& spool) {
         for (uint32_t phase = 0; phase < inputs.size(); ++phase) {
             spool.append_pair(phase, inputs[phase], encode);
@@ -649,7 +732,8 @@ void check_private_reply_spool(const std::array<ReplyTranscript::Basis, 2>& base
                 },
                 [&](std::istream& frame, uint32_t index) {
                     check(accepted && decoded++ == index, "private reply decoder preceded acceptance or frame order");
-                    copy_reply(frame, nullptr, initial.frame_bytes(index));
+                    check(frame.get() == 'a' + static_cast<int>(index), "private reply decoder received wrong frame");
+                    copy_reply(frame, nullptr, transcript.frame_bytes(index) - 1);
                 });
         };
         if (diagnostic) {
@@ -657,7 +741,7 @@ void check_private_reply_spool(const std::array<ReplyTranscript::Basis, 2>& base
             check(decoded == 0 && accepted == refuse_accept, "unverified private reply reached acceptance or decode");
         } else {
             receive();
-            check(decoded == ReplyTranscript::count, "committed private reply did not reach decoder");
+            check(decoded == transcript.frame_count(), "committed private reply did not reach decoder");
         }
     };
     {
@@ -775,6 +859,154 @@ void check_private_reply_spool(const std::array<ReplyTranscript::Basis, 2>& base
             std::istringstream provisional(close_fault.str());
             verify(provisional, initial, inputs, "private reply commit mismatch");
         }
+    }
+
+    // Use small real prefixes so these framing faults need no keys or large
+    // ciphertext allocations.
+    const auto q20 = std::make_shared<Params>(16, 20, 20);
+    const auto prefix = [&](uint32_t towers) {
+        return std::make_shared<Params>(q20->GetCyclotomicOrder(), q20->GetParamPartition(0, towers - 1));
+    };
+    const auto q10 = prefix(10);
+    const auto q2 = prefix(2);
+    const auto triple = ReplyTranscript::with_residual("generated plan/session", epoch, {q20, q10, q2});
+    const ReplyTranscript pair("generated plan/session", epoch, {q10, q2});
+    check(triple.root() != pair.root() && triple.frame_count() == ReplyTranscript::residual_count &&
+              triple.bytes() == pair.bytes() + ReplyTranscript::phases * triple.frame_bytes(0),
+          "private residual reply route or shape differs");
+    refuses([&] { ReplyTranscript::with_residual("generated plan/session", epoch, {q20, q2, q10}); },
+            "wrong private residual reply bases");
+    {
+        auto limbs = q10->GetParams();
+        std::swap(limbs[0], limbs[1]);
+        const auto wrong_q10 = std::make_shared<Params>(q10->GetCyclotomicOrder(), std::move(limbs));
+        refuses([&] { ReplyTranscript::with_residual("generated plan/session", epoch, {q20, wrong_q10, q2}); },
+                "wrong private residual reply bases");
+    }
+    const auto encode_triple = [&](std::ostream& frame, uint32_t index) { encode_frame(triple, frame, index); };
+    const auto fill_triple = [&](ReplySpool& spool) {
+        for (uint32_t phase = 0; phase < inputs.size(); ++phase) {
+            const auto before = spool.written_bytes();
+            spool.append_residual(phase, inputs[phase], encode_triple);
+            check(spool.written_bytes() == before + triple.frame_bytes(0), "private residual did not retire alone");
+            spool.append_pair(phase, inputs[phase], encode_triple);
+        }
+    };
+    const auto committed_triple = [&] {
+        ReplySpool spool(triple);
+        fill_triple(spool);
+        std::istringstream request;
+        std::ostringstream wire;
+        spool.finish(request, wire, retire);
+        check(!spool.file_ && spool.written_bytes() == triple.bytes(), "private residual reply spool did not close");
+        return wire.str();
+    }();
+    {
+        std::istringstream reply(committed_triple);
+        verify(reply, triple, inputs, nullptr);
+        std::istringstream wrong_route(committed_triple);
+        verify(wrong_route, pair, inputs, "private reply commit mismatch");
+    }
+    {
+        uint32_t decoded = 0;
+        std::istringstream reply(committed_triple);
+        refuses([&] {
+            receive_private_reply(reply, triple, inputs, retire, [&](std::istream& frame, uint32_t index) {
+                ++decoded;
+                copy_reply(frame, nullptr, triple.frame_bytes(index));
+                frame.get();
+            });
+        }, "private residual reply decoder exceeded its frame");
+        check(decoded == 1, "private residual reply decoded past a faulty frame");
+    }
+    {
+        auto writer = pair;
+        std::ostringstream wire;
+        for (uint32_t index = 0; index < writer.frame_count(); ++index) {
+            writer.write(wire, index, inputs[index / 2],
+                         [&](std::ostream& frame, uint32_t kind) { encode_frame(pair, frame, kind); });
+        }
+        writer.write_commit(wire);
+        std::istringstream wrong_route(wire.str());
+        verify(wrong_route, triple, inputs, "short mixed reply");
+    }
+    {
+        auto swapped = committed_triple;
+        const auto phase_bytes = triple.bytes() / ReplyTranscript::phases;
+        std::swap_ranges(swapped.begin(), swapped.begin() + triple.frame_bytes(0), swapped.begin() + phase_bytes);
+        std::istringstream reply(std::move(swapped));
+        verify(reply, triple, inputs, "private reply commit mismatch");
+        auto wrong = inputs;
+        wrong[1][0] ^= 1;
+        std::istringstream wrong_input(committed_triple);
+        verify(wrong_input, triple, wrong, "private reply commit mismatch");
+        std::istringstream no_commit(committed_triple.substr(0, triple.bytes()));
+        verify(no_commit, triple, inputs, "private reply commit mismatch");
+        std::istringstream trailing(committed_triple + 'x');
+        verify(trailing, triple, inputs, "evaluation key record did not end at the expected length");
+        std::istringstream refused(committed_triple);
+        verify(refused, triple, inputs, "injected private reply status refusal", true);
+    }
+    {
+        ReplySpool spool(pair);
+        refuses([&] { spool.append_residual(0, inputs[0], encode_triple); },
+                "wrong private reply spool append position");
+        check(!spool.file_, "legacy spool survived residual append");
+    }
+    const std::pair<const char*, const char*> triple_faults[] = {
+        {"skip", "wrong private reply spool append position"},
+        {"order", "wrong private reply spool append position"},
+        {"duplicate", "wrong private reply spool append position"},
+        {"input", "private residual reply input differs within phase"},
+        {"short-pair", "ciphertext frame length differs"},
+        {"oversize", "ciphertext frame length differs"},
+        {"incomplete", "incomplete private reply spool"},
+        {"corrupt", "private reply spool verification failed"},
+    };
+    for (const auto& [fault, expected] : triple_faults) {
+        const std::string kind(fault);
+        ReplySpool spool(triple);
+        std::istringstream request;
+        std::ostringstream reply;
+        const auto inaccessible = [](std::ostream&, uint32_t) {
+            throw std::logic_error("private reply fault reached encoder");
+        };
+        refuses([&] {
+            if (kind == "skip") {
+                spool.append_pair(0, inputs[0], inaccessible);
+            } else if (kind == "order") {
+                spool.append_residual(1, inputs[1], inaccessible);
+            } else if (kind == "oversize") {
+                spool.append_residual(0, inputs[0], [&](std::ostream& frame, uint32_t index) {
+                    encode_triple(frame, index);
+                    frame.put('x');
+                    check(!frame && ftello(spool.file_.get()) == static_cast<off_t>(triple.frame_bytes(index)),
+                          "private residual reply wrote beyond its frame");
+                    frame.clear(); // A cleared stream cannot conceal an overrun attempt.
+                });
+            } else if (kind == "corrupt") {
+                fill_triple(spool);
+                const char changed = 'z';
+                check(pwrite(fileno(spool.file_.get()), &changed, 1, 8) == 1, "could not mutate residual reply spool");
+                spool.finish(request, reply, retire);
+            } else {
+                spool.append_residual(0, inputs[0], encode_triple);
+                if (kind == "duplicate") {
+                    spool.append_residual(0, inputs[0], inaccessible);
+                } else if (kind == "input") {
+                    spool.append_pair(0, inputs[1], inaccessible);
+                } else if (kind == "short-pair") {
+                    spool.append_pair(0, inputs[0], [&](std::ostream& frame, uint32_t index) {
+                        if (index == 1) {
+                            encode_triple(frame, index);
+                        }
+                    });
+                } else {
+                    spool.finish(request, reply, retire);
+                }
+            }
+        }, expected);
+        check(!spool.file_ && reply.str().empty(), "private residual reply survived refusal");
     }
 }
 #endif
@@ -931,7 +1163,7 @@ enum class CustodyRole : uint64_t { Residual = 1, Key = 2, Value = 3 };
 
 void check_coordinates(const Q54CustodyBinding& binding, Custody::Kind kind) {
     require_epoch(binding.epoch, "invalid Q54 custody epoch");
-    const bool pair = kind == Custody::Kind::Kv;
+    const bool pair = kind == Custody::Kind::Kv || kind == Custody::Kind::RawKv;
     check((pair || kind == Custody::Kind::Residual) && binding.phase < (pair ? 2U : 3U) &&
               binding.group == 0 && binding.active_rows == (binding.phase == 0 ? 4U : 1U) &&
               binding.source_prefix == 4 + binding.phase &&
@@ -947,14 +1179,19 @@ uint64_t scale_word(double scale) {
 }
 
 struct CustodyRecord {
+    Custody::Kind kind;
     CustodyRole role;
     std::shared_ptr<Params> basis;
     uint32_t level;
+    uint32_t degree;
     double scale;
     ScratchRecord scratch;
 
     RecordHash hash(const Q54CustodyBinding& binding) const {
-        RecordHash hash("pllm/openfhe/q54-local-ciphertext-custody/v1");
+        const bool raw_kv = kind == Custody::Kind::RawKv;
+        auto hash = raw_kv
+            ? RecordHash("pllm/openfhe/q54-local-raw-kv-custody/v1")
+            : RecordHash("pllm/openfhe/q54-local-ciphertext-custody/v1");
         hash.update(binding.plan.data(), binding.plan.size());
         hash.update(binding.epoch.data(), binding.epoch.size());
         for (auto word : {static_cast<uint64_t>(role), uint64_t{binding.phase}, uint64_t{binding.active_rows},
@@ -962,6 +1199,9 @@ struct CustodyRecord {
                           uint64_t{basis->GetRingDimension()}, uint64_t{basis->GetParams().size()},
                           uint64_t{level}, uint64_t{q54_slots}, scale_word(scale), scratch.offset, scratch.length}) {
             hash.word(word);
+        }
+        if (raw_kv) {
+            hash.word(degree);
         }
         hash.bind_basis(*basis);
         return hash;
@@ -973,7 +1213,8 @@ struct CustodyRecord {
         check(ciphertext->GetCryptoContext() == context && ciphertext->GetKeyTag() == epoch &&
                   ciphertext->GetEncodingType() == lbcrypto::CKKS_PACKED_ENCODING &&
                   ciphertext->GetSlots() == q54_slots && ciphertext->GetLevel() == level &&
-                  ciphertext->GetNoiseScaleDeg() == 1 && scale_word(ciphertext->GetScalingFactor()) == scale_word(scale) &&
+                  ciphertext->GetNoiseScaleDeg() == degree &&
+                  scale_word(ciphertext->GetScalingFactor()) == scale_word(scale) &&
                   ciphertext->GetElements().size() == 2,
               "Q54 custody ciphertext state or tag differs");
         const auto& limbs = basis->GetParams();
@@ -999,7 +1240,7 @@ struct CustodyRecord {
         value->SetElements(read_polynomials(in, basis, 2));
         value->SetSlots(q54_slots);
         value->SetLevel(level);
-        value->SetNoiseScaleDeg(1);
+        value->SetNoiseScaleDeg(degree);
         value->SetScalingFactor(scale);
         return value;
     }
@@ -1014,19 +1255,23 @@ std::vector<CustodyRecord> custody_layout(const Custody::Context& context, Custo
           "Q54 custody context geometry differs");
     std::vector<CustodyRecord> layout;
     uint64_t offset = 0;
-    const auto add = [&](CustodyRole role, uint32_t towers) {
+    const auto add = [&](CustodyRole role, uint32_t towers, uint32_t degree = 1) {
         const auto level = 54 - towers;
-        const auto scale = crypto->GetScalingFactorReal(level);
+        const auto scale = degree == 2 ? crypto->GetScalingFactorRealBig(level) : crypto->GetScalingFactorReal(level);
         check(std::isfinite(scale) && scale > 0, "invalid Q54 custody nominal scale");
         const auto length = 8 + uint64_t{16} * q54_ring * towers;
-        layout.push_back({role, std::make_shared<Params>(q->GetCyclotomicOrder(), q->GetParamPartition(0, towers - 1)),
-                          level, scale, {offset, length}});
+        auto basis = std::make_shared<Params>(q->GetCyclotomicOrder(), q->GetParamPartition(0, towers - 1));
+        layout.push_back({kind, role, std::move(basis), level, degree, scale, {offset, length}});
         offset += length;
     };
     if (kind == Custody::Kind::Residual) {
         add(CustodyRole::Residual, 20);
     } else {
-        add(CustodyRole::Key, 43);
+        if (kind == Custody::Kind::RawKv) {
+            add(CustodyRole::Key, 44, 2);
+        } else {
+            add(CustodyRole::Key, 43);
+        }
         add(CustodyRole::Value, 24);
     }
     return layout;
@@ -1045,6 +1290,10 @@ void Q54CiphertextCustody::seal_residual(const Ciphertext& residual) {
 
 void Q54CiphertextCustody::seal_kv(const Ciphertext& key, const Ciphertext& value) {
     seal(Kind::Kv, key, &value);
+}
+
+void Q54CiphertextCustody::seal_raw_kv(const Ciphertext& key, const Ciphertext& value) {
+    seal(Kind::RawKv, key, &value);
 }
 
 void Q54CiphertextCustody::seal(Kind kind, const Ciphertext& first, const Ciphertext* second) {
@@ -1085,6 +1334,10 @@ Q54CiphertextCustody::Ciphertext Q54CiphertextCustody::take_residual(const Q54Cu
 
 std::array<Q54CiphertextCustody::Ciphertext, 2> Q54CiphertextCustody::take_kv(const Q54CustodyBinding& expected) {
     return take(Kind::Kv, expected);
+}
+
+std::array<Q54CiphertextCustody::Ciphertext, 2> Q54CiphertextCustody::take_raw_kv(const Q54CustodyBinding& expected) {
+    return take(Kind::RawKv, expected);
 }
 
 std::array<Q54CiphertextCustody::Ciphertext, 2> Q54CiphertextCustody::take(
@@ -1210,7 +1463,7 @@ void check_q54_ciphertext_custody(const Custody::Context& context, const std::st
         value->SetElements(std::move(polys));
         value->SetSlots(q54_slots);
         value->SetLevel(record.level);
-        value->SetNoiseScaleDeg(1);
+        value->SetNoiseScaleDeg(record.degree);
         value->SetScalingFactor(record.scale);
         return value;
     };
@@ -1516,6 +1769,84 @@ void check_q54_ciphertext_custody(const Custody::Context& context, const std::st
         }
         check_closed(fd);
         refuses([&] { slot.take_kv(kv); }, "wrong, empty or spent Q54 custody load");
+    }
+
+    using Kind = Custody::Kind;
+    const auto raw = custody_layout(context, Kind::RawKv);
+    const auto crypto = std::dynamic_pointer_cast<lbcrypto::CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    check(raw.size() == 2 &&
+              raw[0].basis->GetParams().size() == 44 && raw[0].level == 10 && raw[0].degree == 2 &&
+              scale_word(raw[0].scale) == scale_word(crypto->GetScalingFactorRealBig(10)) &&
+              raw[1].basis->GetParams().size() == 24 && raw[1].level == 30 && raw[1].degree == 1 &&
+              scale_word(raw[1].scale) == scale_word(crypto->GetScalingFactorReal(30)),
+          "wrong Q54 raw KV layout");
+    for (const auto& member : raw) {
+        // Hold all metadata and bytes fixed while changing the custody domain.
+        auto legacy = member;
+        legacy.kind = Kind::Kv;
+        auto raw_hash = member.hash(kv);
+        auto legacy_hash = legacy.hash(kv);
+        const auto bytes = little_endian(scale_word(member.scale));
+        raw_hash.update(bytes.data(), bytes.size());
+        legacy_hash.update(bytes.data(), bytes.size());
+        check(raw_hash.finish() != legacy_hash.finish(), "Q54 raw KV member reused a legacy digest");
+    }
+    {
+        Custody slot(context, kv, Kind::RawKv);
+        slot.seal_raw_kv(make(raw[0], 17), make(raw[1], 19));
+        const auto fd = fileno(slot.file_.get());
+        check_wire(fd, raw[0], 44, 17);
+        check_wire(fd, raw[1], 24, 19);
+        const auto outputs = slot.take_raw_kv(kv);
+        check_parity(raw[0], outputs[0], 17);
+        check_parity(raw[1], outputs[1], 19);
+        check_closed(fd);
+        refuses([&] { slot.take_raw_kv(kv); }, "wrong, empty or spent Q54 custody load");
+    }
+    for (const auto kind : {Kind::RawKv, Kind::Kv}) {
+        Custody slot(context, kv, kind);
+        if (kind == Kind::RawKv) {
+            slot.seal_raw_kv(make(raw[0], 17), make(raw[1], 19));
+            const auto fd = fileno(slot.file_.get());
+            refuses([&] { slot.take_kv(kv); }, "wrong, empty or spent Q54 custody load");
+            check_closed(fd);
+        } else {
+            refuses([&] { slot.seal_raw_kv({}, {}); }, "wrong or spent Q54 custody seal");
+            refuses([&] { slot.take_kv(kv); }, "wrong, empty or spent Q54 custody load");
+        }
+        refuses([&] { slot.take_raw_kv(kv); }, "wrong, empty or spent Q54 custody load");
+    }
+    {
+        auto key = make(raw[0], 17);
+        auto value = make(raw[1], 19);
+        const std::array<Custody::Ciphertext*, 2> originals{&key, &value};
+        for (size_t member = 0; member < originals.size(); ++member) {
+            const auto& original = *originals[member];
+            for (const bool wrong_degree : {true, false}) {
+                Custody slot(context, kv, Kind::RawKv);
+                if (wrong_degree) {
+                    original->SetNoiseScaleDeg(3 - raw[member].degree);
+                } else {
+                    original->SetScalingFactor(std::nextafter(raw[member].scale, 0.0));
+                }
+                refuses([&] { slot.seal_raw_kv(key, value); }, "Q54 custody ciphertext state or tag differs");
+                original->SetNoiseScaleDeg(raw[member].degree);
+                original->SetScalingFactor(raw[member].scale);
+                refuses([&] { slot.seal_raw_kv(key, value); }, "wrong or spent Q54 custody seal");
+            }
+        }
+    }
+    for (const bool key_survives : {false, true}) {
+        Custody slot(context, kv, Kind::RawKv);
+        auto key = make(raw[0], 17);
+        auto value = make(raw[1], 19);
+        slot.seal_raw_kv(key, value);
+        const auto fd = fileno(slot.file_.get());
+        (key_survives ? value : key).reset();
+        refuses([&] { slot.take_raw_kv(kv); }, "Q54 custody original is still live");
+        check_closed(fd);
+        (key_survives ? key : value).reset();
+        refuses([&] { slot.take_raw_kv(kv); }, "wrong, empty or spent Q54 custody load");
     }
 }
 #endif

@@ -33,18 +33,23 @@ void write_eval_key(std::ostream& record, const lbcrypto::EvalKey<lbcrypto::DCRT
 
 using RecordDigest = std::array<unsigned char, 32>;
 
-// Reviewed 4/1/1 private-reply framing. Each phase contributes one
-// authenticated input digest and two fixed-size output records.
+// 4/1/1 private-reply framing. Each phase binds one authenticated input
+// digest to its fixed-size outputs in phase-major order.
 class ReplyTranscript {
 public:
     static constexpr uint32_t phases = 3;
     static constexpr uint32_t count = 2 * phases;
+    static constexpr uint32_t residual_count = 3 * phases;
     using Basis = std::shared_ptr<lbcrypto::DCRTPoly::Params>;
     using Codec = std::function<void(std::istream&, uint32_t)>;
     using Encoder = std::function<void(std::ostream&, uint32_t)>;
     using Inputs = std::array<RecordDigest, phases>;
 
     ReplyTranscript(std::string request, std::string epoch, std::array<Basis, 2> bases);
+    // Generated residual route: Q20 projection residual, Q10 RMS, Q2 MLP.
+    static ReplyTranscript with_residual(std::string request, std::string epoch, std::array<Basis, 3> bases);
+    uint32_t records_per_phase() const { return records_per_phase_; }
+    uint32_t frame_count() const { return phases * records_per_phase(); }
     uint64_t frame_bytes(uint32_t index) const;
     uint64_t bytes() const;
     void write(std::ostream& wire, uint32_t index, const RecordDigest& input, const Encoder& encode);
@@ -54,10 +59,14 @@ public:
     const RecordDigest& root() const { return root_; }
 
 private:
+    ReplyTranscript(std::string request, std::string epoch, std::array<Basis, 3> bases, uint32_t records_per_phase);
+    void check_record(uint32_t index, const RecordDigest& input) const;
     void advance(uint32_t index, const RecordDigest& input, const RecordDigest& output);
     std::string epoch_;
-    std::array<Basis, 2> bases_;
+    std::array<Basis, 3> bases_;
+    uint32_t records_per_phase_;
     RecordDigest root_;
+    RecordDigest phase_input_{};
     uint32_t next_ = 0;
 };
 
@@ -72,6 +81,9 @@ class ReplySpool {
 public:
     explicit ReplySpool(ReplyTranscript transcript);
     uint64_t written_bytes() const { return written_; }
+    // The residual route encodes the existing Q20 owner synchronously before
+    // it moves into the tail. Its pair must follow with the same input digest.
+    void append_residual(uint32_t phase, const RecordDigest& input, const ReplyTranscript::Encoder& encode);
     void append_pair(uint32_t phase, const RecordDigest& input, const ReplyTranscript::Encoder& encode);
     // The callback must close remaining custody and retire keys. Replayed
     // transport bytes are provisional until terminal commit and clean EOF.
@@ -81,12 +93,14 @@ private:
 #ifdef PLLM_OPENFHE_Q54_REPLY_TEST
     friend void check_private_reply_spool(const std::array<ReplyTranscript::Basis, 2>& bases);
 #endif
+    void append(uint32_t first, uint32_t count, const RecordDigest& input, const ReplyTranscript::Encoder& encode);
     void replay(std::ostream* wire);
     std::unique_ptr<std::FILE, decltype(&std::fclose)> file_{nullptr, &std::fclose};
     ReplyTranscript initial_;
     ReplyTranscript appended_;
     ReplyTranscript::Inputs inputs_{};
     uint32_t phases_ = 0;
+    bool residual_pending_ = false;
     uint64_t written_ = 0;
 };
 
@@ -163,7 +177,7 @@ class Q54CiphertextCustody {
 public:
     using Context = KeySpool::Context;
     using Ciphertext = lbcrypto::Ciphertext<lbcrypto::DCRTPoly>;
-    enum class Kind { Residual, Kv };
+    enum class Kind { Residual, Kv, RawKv };
 
     // Scratch is relative to the evaluator's already pinned private directory.
     // A slot cannot be copied, moved, or reused, even after a failed attempt.
@@ -172,12 +186,14 @@ public:
     Q54CiphertextCustody& operator=(const Q54CiphertextCustody&) = delete;
 
     // Seal before moving the sole R20 owner into RMS, or before retiring the
-    // sole K43 and V24 owners after attention. All originals must have expired
+    // sole K43/V24 or raw K44/V24 owners. All originals must have expired
     // before loading. The caller still owns evaluation-stage ordering.
     void seal_residual(const Ciphertext& residual);
     void seal_kv(const Ciphertext& key, const Ciphertext& value);
+    void seal_raw_kv(const Ciphertext& key, const Ciphertext& value);
     Ciphertext take_residual(const Q54CustodyBinding& expected);
     std::array<Ciphertext, 2> take_kv(const Q54CustodyBinding& expected);
+    std::array<Ciphertext, 2> take_raw_kv(const Q54CustodyBinding& expected);
     void abort() noexcept;
 
 private:
