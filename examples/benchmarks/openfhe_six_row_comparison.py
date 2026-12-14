@@ -1,7 +1,8 @@
 """CPU fixture and private assessment for one fixed Q54 4/1/1 request.
 
-The role driver owns transport. The delayed comparison only binds its private
-Python handoff; launch identity does not authenticate native arithmetic.
+The role driver owns transport. Its comparison only binds the private Python
+handoff; launch identity does not authenticate native arithmetic. The trained
+clear comparison uses the same operands without a role handoff.
 """
 
 from contextlib import contextmanager
@@ -13,10 +14,22 @@ from threading import Lock
 
 import numpy as np
 
+from examples.benchmarks import openfhe_fixed_tail as tail
 from examples.benchmarks import openfhe_fixed_tail_source as source
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks import openfhe_six_row_observer as observer
+
+
+def _owned_staged(staged, binding):
+    return (*source._bind(staged, binding), source.EPSILON, source.THETA)
+
+
+def _terminal_reference(phase, gamma, weights):
+    expected, _ = upstream.tail_control._oracle(
+        upstream._packed_rows(phase.residual, phase.rows), gamma, weights, active_rows=phase.rows,
+    )
+    return expected
 
 
 class SixRowComparison:
@@ -27,7 +40,7 @@ class SixRowComparison:
 
     def __init__(self, staged, binding, skip):
         # Use one owned snapshot for every arm, including the ideal tail.
-        staged = (*source._bind(staged, binding), source.EPSILON, source.THETA)
+        staged = _owned_staged(staged, binding)
         candidate = upstream._candidate(staged, binding, skip, tail_profile=upstream.TailProfile.CONTINUATION_PRE64)
         self._prepare(staged, binding, candidate)
 
@@ -63,10 +76,7 @@ class SixRowComparison:
         for phase in phases:
             if check_work is not None:
                 check_work()
-            terminals, _ = upstream.tail_control._oracle(
-                upstream._packed_rows(phase.residual, phase.rows), gamma, weights, active_rows=phase.rows,
-            )
-            reference.append(terminals)
+            reference.append(_terminal_reference(phase, gamma, weights))
         del gamma, weights
         delayed_clear = None
         if admission is not None:
@@ -199,6 +209,52 @@ def _residual_metrics(slots, phases, *, encrypted=False):
         for row in upstream._row_deficits((actual, actual), phase, phase.prefix, phase.rows):
             rows.append({name: row[name] for name in ("position", "l2_lower", "l2_upper")})
     return rows, all(Fraction(row["l2_upper"]) < observer.RADIUS for row in rows)
+
+
+def compare_delayed_clear(staged, binding, skip, *, check_work=None):
+    """Check trained-style PRE64 delayed replay against ordinary replay and dense ideals.
+
+    Accept the same descriptor operands, fixed source binding and independent
+    skip as SixRowComparison. Return aggregate CPU metrics or raise ValueError
+    on refusal. The optional work check may stop replay; no role is launched.
+    """
+    if check_work is not None:
+        check_work()
+    staged = _owned_staged(staged, binding)
+    candidate = upstream._candidate(staged, binding, skip, tail_profile=upstream.TailProfile.CONTINUATION_PRE64,
+                                    check_work=check_work)
+    if check_work is not None:
+        check_work()
+    ideal = source.enclose_fixed_tail(staged, binding)
+    if check_work is not None:
+        check_work()
+    if tuple((phase.prefix, phase.rows) for phase in ideal) != observer.PHASES:
+        raise ValueError("Q54 comparison phase order differs")
+    replay, terminals = upstream._compare_delayed_value_clear(
+        staged, binding, candidate, generated_limits=False, ideal=ideal, check_work=check_work,
+    )
+    del candidate
+    gamma, weights = (np.asarray(value, dtype=np.float64) for value in staged[4:6])
+    metrics = []
+    for phase, actual in zip(ideal, terminals, strict=True):
+        if check_work is not None:
+            check_work()
+        lower, upper = (tail._packed_rows(value, phase.rows) for value in (phase.ideal_lower, phase.ideal_upper))
+        domains = [tail._row_domain(lo, hi) for lo, hi in zip(lower, upper, strict=True)]
+        if any(domain["status"] != "fixed-token-pass" for domain in domains):
+            raise ValueError("Q54 trained clear ideal residual ball outside fixed-tail domain")
+        tail._gate_ball(lower, upper, domains, gamma, weights[0])
+        metrics.append(upstream._terminal_metrics(actual, _terminal_reference(phase, gamma, weights), phase.rows))
+    if check_work is not None:
+        check_work()
+    return {
+        "status": "delayed-clear-pass",
+        "checked_residual_rows": len(replay["rows"]),
+        "residual_l2_upper_max": max(row["l2_upper"] for row in replay["rows"]),
+        "checked_terminal_slots": sum(phase["checked_terminal_slots"] for phase in metrics),
+        "rms_row_relative_l2_max": max(row for phase in metrics for row in phase["rms_relative_l2_per_row"]),
+        "mlp_all_slot_abs_error_max": max(phase["mlp_max_abs_error_all_slots"] for phase in metrics),
+    }
 
 
 def generated_comparison():

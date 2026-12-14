@@ -53,6 +53,7 @@ from examples.benchmarks.openfhe_fixed_tail import (
     _fixed_tail_clear,
     _packed_coefficients,
     _packed_rows,
+    _q54_exact_ldexp,
     _q54_fourfold,
     _q54_fourfold_terminals,
 )
@@ -609,18 +610,22 @@ def discriminate(staged, binding, skip, serialized):
 
 
 def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False, early_value=False,
-                      delayed_value=False, ideal=None, check_work=None):
-    wire, phases, output, embeddings, quotes = (
-        candidate.wire, candidate.phases, candidate.output, candidate.embeddings, candidate.quotes,
-    )
-    if type(serialized) is not bytes or serialized != wire:
+                      delayed_value=False, generated_limits=True, ideal=None, check_work=None):
+    # The execution-error observers bind _program to this frame and its live K/V.
+    if type(serialized) is not bytes or serialized != candidate.wire:
         raise ValueError("fixed upstream profile, position, append or operand binding differs")
-    digest = sha256(wire).hexdigest()
-    if early_value and (not fourfold or digest != _CLEAR_PLAN):
+    digest = sha256(candidate.wire).hexdigest()
+    if not generated_limits:
+        header = TailProfile.CONTINUATION_PRE64.value + pack("<4H", Q, P, SCALE_BITS, 0) + bytes.fromhex(binding.sha256)
+        if (not fourfold or early_value or candidate.tail_plan is None or not serialized.startswith(header)
+                or not serialized.endswith(candidate.tail_plan.wire())):
+            raise ValueError("Q54 trained clear replay requires the bound PRE64 candidate")
+    elif early_value and (not fourfold or digest != _CLEAR_PLAN):
         raise ValueError("generated Q54 early value requires the pinned fourfold clear candidate")
-    if delayed_value and (early_value or not fourfold or digest != _CLEAR_PLAN):
+    elif delayed_value and (early_value or not fourfold or digest != _CLEAR_PLAN):
         raise ValueError("generated Q54 delayed value requires the pinned fourfold clear candidate")
-    report = {"sha256": digest, "serialized_bytes": len(wire), "phases": quotes,
+    phases, output, embeddings, quotes = candidate.phases, candidate.output, candidate.embeddings, candidate.quotes
+    report = {"sha256": digest, "serialized_bytes": len(candidate.wire), "phases": quotes,
               "input_towers": Q, "special_towers": P, "scale_bits": SCALE_BITS, "bootstrap": False,
               "tower_path": (Q, RMS_TOWERS, QKV_TOWERS, (SCORE_TOWERS, VALUE_TOWERS),
                              CONTEXT_TOWERS, RESIDUAL_TOWERS),
@@ -634,7 +639,8 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
         ideal = enclose_fixed_tail(staged, binding)
     output = np.frombuffer(output, dtype="<f8").reshape(2, FEATURES, WIDTH)
     if fourfold:
-        output = _q54_fourfold(output, 2**-12, "O")
+        output = (_q54_fourfold(output, 2**-12, "O") if generated_limits
+                  else _q54_exact_ldexp(output, 2, "O"))
     cache, resident_prefix, deficits = None, 0, []
     residual_boxes = []
     for ordinal, ((rows, prefix), parts) in enumerate(zip(TWO_DECODE_SHAPES, phases, strict=True)):
@@ -697,12 +703,13 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
             totals = _plus(totals, projected)
         skip = np.frombuffer(residual, dtype="<f8")
         if fourfold:
-            skip = _q54_fourfold(skip, 1 / 16, "skip")
-        candidate = _plus(tuple(_pack(v) for v in totals), _point(skip))
+            skip = (_q54_fourfold(skip, 1 / 16, "skip") if generated_limits
+                    else _q54_exact_ldexp(skip, 2, "skip"))
+        box = _plus(tuple(_pack(v) for v in totals), _point(skip))
         if fourfold:
-            candidate = tuple(np.ldexp(value, -2) for value in candidate)
-        deficits.extend(_row_deficits(candidate, ideal[ordinal], prefix, rows))
-        residual_boxes.append((ideal[ordinal], candidate))
+            box = tuple(_q54_exact_ldexp(value, -2, "Q20") for value in box)
+        deficits.extend(_row_deficits(box, ideal[ordinal], prefix, rows))
+        residual_boxes.append((ideal[ordinal], box))
         quotes[ordinal]["rms_coordinate"] = rms_coordinate
         quotes[ordinal]["heads"] = checks
     status = "deterministic-slack" if all(row["remaining_slack"] > 0 for row in deficits) else "deficit-unresolved"
@@ -715,16 +722,38 @@ def _generated_q54_fourfold_clear(staged, binding, candidate, fixture, *, early_
                                  delayed_value=False, ideal=None, check_work=None):
     # The supervisor checks the external provider pin before this replay.
     _require_generated_payload(fixture, _CLIENT_PIN, "client fixture")
-    replay, boxes = _replay_candidate(staged, binding, candidate.wire, candidate,
-                                     fourfold=True, early_value=early_value, delayed_value=delayed_value,
-                                     ideal=ideal, check_work=check_work)
-    if replay["sha256"] != _CLEAR_PLAN or replay["status"] != "deterministic-slack":
-        raise ValueError("generated Q54 fourfold residual enclosure differs")
-    if delayed_value and tuple(row["position"] for row in replay["rows"]) != tuple(range(len(POSITIONS))):
-        raise ValueError("generated Q54 delayed value row coverage differs")
+    return _fourfold_clear(staged, binding, candidate, early_value=early_value, delayed_value=delayed_value,
+                           ideal=ideal, check_work=check_work)[2]
+
+
+def _fourfold_clear(staged, binding, candidate, *, early_value=False, delayed_value=False,
+                    generated_limits=True, ideal=None, check_work=None):
+    replay, boxes = _replay_candidate(staged, binding, candidate.wire, candidate, fourfold=True,
+                                      early_value=early_value, delayed_value=delayed_value,
+                                      generated_limits=generated_limits, ideal=ideal, check_work=check_work)
+    if generated_limits:
+        if replay["sha256"] != _CLEAR_PLAN or replay["status"] != "deterministic-slack":
+            raise ValueError("generated Q54 fourfold residual enclosure differs")
+        if delayed_value and tuple(row["position"] for row in replay["rows"]) != POSITIONS:
+            raise ValueError("generated Q54 delayed value row coverage differs")
+        residuals = _residual_midpoints(tuple(box for _, box in boxes))
+    else:
+        if replay["status"] != "deterministic-slack":
+            raise ValueError(f"Q54 trained clear replay: {replay['status']}")
+        if (tuple(row["position"] for row in replay["rows"]) != POSITIONS
+                or not all(Fraction(row["l2_upper"]) < UPSTREAM_L2 for row in replay["rows"])):
+            raise ValueError("Q54 trained clear residual does not meet the strict six-row L2 bound")
+        residuals = []
+        for _, (lower, upper) in boxes:
+            midpoint = lower / 2 + upper / 2
+            if np.any((midpoint < lower) | (midpoint > upper)):
+                raise ValueError("Q54 trained clear residual midpoint outside replay enclosure")
+            residuals.append(midpoint)
     if check_work is not None:
         check_work()
-    return _q54_fourfold_terminals(candidate.tail_plan, _residual_midpoints(tuple(box for _, box in boxes)))
+    terminals = _q54_fourfold_terminals(candidate.tail_plan, residuals, generated_limits=generated_limits,
+                                       check_work=None if generated_limits else check_work)
+    return replay, boxes, terminals
 
 
 def _check_q54_clear_terminals(original, rewritten, label):
@@ -752,19 +781,28 @@ def _generated_q54_delayed_value_clear(staged, binding, skip, fixture, *, select
 
 
 def _checked_delayed_value_terminals(staged, binding, candidate, fixture, *, ideal=None, check_work=None):
-    original = _generated_q54_fourfold_clear(staged, binding, candidate, fixture, ideal=ideal,
-                                            check_work=check_work)
+    _require_generated_payload(fixture, _CLIENT_PIN, "client fixture")
+    return _compare_delayed_value_clear(staged, binding, candidate, ideal=ideal, check_work=check_work)[1]
+
+
+def _compare_delayed_value_clear(staged, binding, candidate, *, generated_limits=True, ideal=None, check_work=None):
+    options = dict(generated_limits=generated_limits, ideal=ideal, check_work=check_work)
+    ordinary, ordinary_boxes, ordinary_terminals = _fourfold_clear(staged, binding, candidate, **options)
     if check_work is not None:
         check_work()
-    checks = [(phase["rms_coordinate"], phase["heads"]) for phase in candidate.quotes]
-    delayed = _generated_q54_fourfold_clear(staged, binding, candidate, fixture, delayed_value=True,
-                                           ideal=ideal, check_work=check_work)
+    checks = [(phase["rms_coordinate"], phase["heads"]) for phase in ordinary["phases"]]
+    delayed, delayed_boxes, delayed_terminals = _fourfold_clear(staged, binding, candidate, delayed_value=True,
+                                                                **options)
     if check_work is not None:
         check_work()
-    if checks != [(phase["rms_coordinate"], phase["heads"]) for phase in candidate.quotes]:
+    if (ordinary["scaled_energy"] != delayed["scaled_energy"]
+            or checks != [(phase["rms_coordinate"], phase["heads"]) for phase in delayed["phases"]]):
         raise ValueError("generated Q54 delayed value interval checks differ")
-    _check_q54_clear_terminals(original, delayed, "delayed value")
-    return delayed
+    for (_, before), (_, after) in zip(ordinary_boxes, delayed_boxes, strict=True):
+        if not all(np.array_equal(a.view(np.uint64), b.view(np.uint64)) for a, b in zip(before, after, strict=True)):
+            raise ValueError("Q54 delayed value changed semantic residual boxes")
+    _check_q54_clear_terminals(ordinary_terminals, delayed_terminals, "delayed value")
+    return delayed, delayed_terminals
 
 
 def _q54_ciphertext_frame_bytes(towers):

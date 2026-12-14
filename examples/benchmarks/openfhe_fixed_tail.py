@@ -170,11 +170,22 @@ def _balanced_mlp_tables(tables):
     return tuple(scaled)
 
 
+def _q54_exact_ldexp(values, exponent, label):
+    """Change units only when every finite slot survives a round trip."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        scaled = np.ldexp(values, exponent)
+        if not np.isfinite(scaled).all() or np.any(np.ldexp(scaled, -exponent) != values):
+            raise ValueError(f"inexact Q54 {label} scaling")
+    return scaled
+
+
 def _q54_fourfold(values, limit, label):
-    with np.errstate(over="ignore", invalid="ignore"):
-        scaled = np.ldexp(values, 2)
-        if np.any(np.ldexp(scaled, -2) != values):
-            raise ValueError(f"inexact generated Q54 {label} scaling")
+    if np.isinf(values).any():
+        _coefficient_limit(values, limit, label)
+    try:
+        scaled = _q54_exact_ldexp(values, 2, label)
+    except ValueError:
+        raise ValueError(f"inexact generated Q54 {label} scaling") from None
     _coefficient_limit(scaled, limit, label)
     return scaled
 
@@ -202,18 +213,40 @@ def _q54_fourfold_mlp_tables(tables):
     return gate, _q54_fourfold(up, 1 / 8, "up"), down
 
 
-def _q54_fourfold_terminals(plan, residuals):
+def _q54_fourfold_terminals(plan, residuals, *, generated_limits=True, check_work=None):
     silu, offset = packed._records(plan.suffix, 0, SILU_RECORDS)
-    tables = _q54_fourfold_mlp_tables(
-        np.frombuffer(plan.suffix, dtype="<f8", offset=offset).reshape(3, control.WIDTH, control.WIDTH),
-    )
+    tables = np.frombuffer(plan.suffix, dtype="<f8", offset=offset).reshape(3, control.WIDTH, control.WIDTH)
+    if generated_limits:
+        tables = _q54_fourfold_mlp_tables(tables)
+    else:
+        _packed_coefficients(silu, 2, "SiLU")
+        _coefficient_limit(tables, 2, "dense")
+        gate, up, down = tables
+        tables = gate, _q54_exact_ldexp(up, 2, "up"), down
     terminals = []
     for (_, rows), residual, (wire, _) in zip(packed.MIXED_PHASES, residuals, plan.rms, strict=True):
+        if check_work is not None:
+            check_work()
         records, _ = packed._records(wire, 0, CONTINUATION_RMS_RECORDS)
-        carried = np.ldexp(residual, 2)
-        rms = packed.replay(SimpleNamespace(records=_q54_fourfold_rms(records)), carried)[-1]
+        carried = _q54_exact_ldexp(residual, 2, "residual")
+        values = packed.replay(SimpleNamespace(records=_q54_fourfold_rms(records)), carried)
+        if not generated_limits:
+            # Validate the serialized pre64 affine coefficient and semantic
+            # energy, then check the same coordinate in the shortened program.
+            source_rows = _packed_rows(residual, rows)
+            affine_output, coordinates, energies = packed._domain(residual, records, REDUCTION_GAIN,
+                                                                 active_rows=rows)
+            _, oracle_energy = control._rms_oracle(source_rows, np.ones(control.WIDTH))
+            packed._check_mixed_energy(energies, control._row_preflight(source_rows, active_rows=rows),
+                                       oracle_energy)
+            affine = values[affine_output - 2].reshape(control.WIDTH, control.STRIDE)
+            if (not np.isfinite(affine).all() or np.any(affine[:, rows:])
+                    or np.any(np.abs(affine[:, :rows] - coordinates) > 2**-30)):
+                raise ValueError("rounded affine replay differs from the exact domain coordinate")
+        rms = values[-1]
+        del values
         mlp, _ = packed._packed_mlp_replay(carried, rms, silu, tables, rows)
-        terminals.append(np.stack((rms, np.ldexp(mlp, -2))))
+        terminals.append(np.stack((rms, _q54_exact_ldexp(mlp, -2, "MLP"))))
     return tuple(terminals)
 
 
