@@ -91,11 +91,10 @@ RmsKeyGenerations q54_rms_key_ids(const EvalKey<DCRTPoly>& key) {
             q54_limb_ids(key->GetBVector().at(0)), q54_limb_ids(key->GetBVector().at(1))};
 }
 
-void check_q54_rms_cover(const RmsValues& values, const RmsGenerations& generations,
-                         const EvalKey<DCRTPoly>& key, const RmsKeyGenerations& key_ids,
-                         const Ciphertext<DCRTPoly>& scratch = {}, const RmsEndpoint& scratch_ids = {}) {
-    // 1268 live + 296 key, or 1172 live + 296 key + 98 raw product.
-    std::array<uint64_t, q54_rms_live_cap + q54_rms_key_limbs + 2> ids{};
+template <std::size_t Capacity, class Collect>
+void check_q54_rms_limb_cover(const EvalKey<DCRTPoly>& key, const RmsKeyGenerations& key_ids,
+                              const Collect& collect) {
+    std::array<uint64_t, Capacity> ids{};
     std::size_t size = 0;
     const auto append = [&](const LimbIds& part) {
         for (const auto id : part) {
@@ -108,17 +107,27 @@ void check_q54_rms_cover(const RmsValues& values, const RmsGenerations& generati
     require(q54_rms_key_ids(key) == key_ids, "stale Q54 RMS stand-in generation");
     for (const auto& part : key_ids)
         append(part);
-    const auto endpoint = [&](const Ciphertext<DCRTPoly>& value, const RmsEndpoint& expected) {
-        require((value ? q54_endpoint_ids(value) : RmsEndpoint{}) == expected,
-                "stale or missing Q54 RMS endpoint generation");
-        for (const auto& part : expected)
-            append(part);
-    };
-    for (std::size_t ssa = 0; ssa < values.size(); ++ssa)
-        endpoint(values[ssa], generations[ssa]);
-    endpoint(scratch, scratch_ids);
+    collect(append);
     std::sort(ids.begin(), ids.begin() + size);
-    require(alloc::covers_live_limbs(ids.data(), size), "partial or aliased Q54 RMS live witness");
+    require(alloc::covers_live_limbs(ids.data(), size) && alloc::live_limb_bytes() == size * alloc::mib,
+            "partial or aliased Q54 RMS live witness");
+}
+
+void check_q54_rms_cover(const RmsValues& values, const RmsGenerations& generations,
+                          const EvalKey<DCRTPoly>& key, const RmsKeyGenerations& key_ids,
+                          const Ciphertext<DCRTPoly>& scratch = {}, const RmsEndpoint& scratch_ids = {}) {
+    // 1268 live + 296 key, or 1172 live + 296 key + 98 raw product.
+    check_q54_rms_limb_cover<q54_rms_live_cap + q54_rms_key_limbs + 2>(key, key_ids, [&](const auto& append) {
+        const auto endpoint = [&](const Ciphertext<DCRTPoly>& value, const RmsEndpoint& expected) {
+            require((value ? q54_endpoint_ids(value) : RmsEndpoint{}) == expected,
+                    "stale or missing Q54 RMS endpoint generation");
+            for (const auto& part : expected)
+                append(part);
+        };
+        for (std::size_t ssa = 0; ssa < values.size(); ++ssa)
+            endpoint(values[ssa], generations[ssa]);
+        endpoint(scratch, scratch_ids);
+    });
 }
 
 const alloc::LimbLifetime& q54_rms_lifetime(uint64_t id) {

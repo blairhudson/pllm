@@ -1,5 +1,5 @@
 // Standalone fixture for the generated K4 PRE64 provider wire. Decoding
-// validates public data and discards it; there is no executable plan output.
+// retains only public inputs for the RMS rounding and allocation checks.
 constexpr char q54_k4_sealed_manifest[] = "pllm/ckks-fixed-continuation-pre64-refined-rms-k4-generated-sealed/v1";
 constexpr std::size_t q54_k4_sealed_bytes = 107290886;
 constexpr char q54_k4_sealed_pin[] = "5fbca9e65fca10b78efd2cd6ab5c5c297c99cd5a74065704300edfac809e965c";
@@ -26,7 +26,12 @@ std::string read_q54_k4_pinned_slice(std::istream& wire, std::size_t size, const
     return bytes;
 }
 
-void decode_q54_k4_sealed_fixture(std::istream& wire, const CryptoContext<DCRTPoly>& context) {
+struct Q54K4RmsInputs {
+    PackedPlan norm;
+    std::vector<double> diagonals;
+};
+
+auto decode_q54_k4_sealed_fixture(std::istream& wire, const CryptoContext<DCRTPoly>& context) {
     char manifest[sizeof(q54_k4_sealed_manifest)]{};
     require(static_cast<bool>(wire.read(manifest, sizeof(manifest))) &&
                 std::memcmp(manifest, q54_k4_sealed_manifest, sizeof(manifest)) == 0,
@@ -40,6 +45,7 @@ void decode_q54_k4_sealed_fixture(std::istream& wire, const CryptoContext<DCRTPo
                 std::memcmp(operand, q54_k4_sealed_operand, sizeof(operand)) == 0,
             "wrong sealed K4 Q54 operand binding");
 
+    std::array<Q54K4RmsInputs, two_decode_phases> inputs;
     Q54RefinedRmsAlignments first{};
     for (uint16_t phase = 0; phase < two_decode_phases; ++phase) {
         const auto [rows, prefix, append] = q54_phase_shape(phase);
@@ -57,7 +63,8 @@ void decode_q54_k4_sealed_fixture(std::istream& wire, const CryptoContext<DCRTPo
             const auto rms = read_q54_k4_pinned_slice(wire, q54_refined_k4.rms_bytes, q54_refined_k4.rms_pins.at(phase),
                                                       "wrong sealed K4 Q54 RMS slice");
             Q54RefinedRmsAlignments events{};
-            const auto norm = read_q54_refined_program(rms, context, q54_refined_k4, true, &events);
+            auto& norm = inputs[phase].norm;
+            norm = read_q54_refined_program(rms, context, q54_refined_k4, true, &events);
             check_q54_k4_rms_payload(norm, phase);  // Includes the shared gamma pin.
             if (phase == 0) {
                 first = events;
@@ -66,10 +73,11 @@ void decode_q54_k4_sealed_fixture(std::istream& wire, const CryptoContext<DCRTPo
             }
         }
         {
-            const auto dense = read_unary_dense(wire, rows);
+            auto dense = read_unary_dense(wire, rows);
             const auto digest = q54_rms::detail::digest(dense.diagonals.data(), dense.diagonals.size() * sizeof(double));
             require(q54_rms::detail::matches(digest, q54_rms::detail::diagonal_pins.at(phase)),
                     "wrong sealed K4 Q54 diagonal pin");
+            inputs[phase].diagonals = std::move(dense.diagonals);
         }
         const auto attention = read_q54_k4_pinned_slice(wire, q54_refined_attention_bytes,
             q54_refined_attention_pins.at(phase), "wrong sealed K4 Q54 attention slice");
@@ -92,15 +100,17 @@ void decode_q54_k4_sealed_fixture(std::istream& wire, const CryptoContext<DCRTPo
     read_leveled_tail(tail, context, indices, two_decode_phases, mode, post_norm, silu, mlp, 114, true);
     pllm::openfhe::require_end_of_key_stream(tail);
     pllm::openfhe::require_end_of_key_stream(wire);
+    return inputs;
 }
 
-void check_q54_k4_sealed_parser(const char* path, const CryptoContext<DCRTPoly>& context) {
+std::string read_q54_k4_sealed_wire(std::istream& file, const CryptoContext<DCRTPoly>& context) {
     const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto& q = params->GetElementParams()->GetParams();
     const auto p = params->GetParamsP();
     require(context->GetRingDimension() == composed_ring && params->GetBatchSize() == refresh_slots &&
                 params->GetScalingTechnique() == FLEXIBLEAUTO && params->GetCompositeDegree() == 1 &&
                 params->GetKeySwitchTechnique() == HYBRID && params->GetCKKSDataType() == REAL &&
+                params->GetStdLevel() == HEStd_128_classic && params->GetSecretKeyDist() == UNIFORM_TERNARY &&
                 params->GetPlaintextModulus() == 42 && q.size() == q54_source_towers &&
                 p && p->GetParams().size() == 20 &&
                 generated_digest(q54_basis_words(q) + q54_basis_words(p->GetParams())) == q54_ordered_basis_digest,
@@ -108,12 +118,21 @@ void check_q54_k4_sealed_parser(const char* path, const CryptoContext<DCRTPoly>&
     check_continuation_scales(context, 42);
     check_no_keys(context);
 
-    constexpr auto pin_error = "generated sealed K4 Q54 provider plan pin differs";
-    const auto read_pinned = [&](std::istream& wire) {
-        return read_generated_payload(wire, q54_k4_sealed_bytes, q54_k4_sealed_pin, pin_error);
-    };
+    return read_generated_payload(file, q54_k4_sealed_bytes, q54_k4_sealed_pin,
+                                  "generated sealed K4 Q54 provider plan pin differs");
+}
+
+auto read_q54_k4_rms_inputs(const char* path, const CryptoContext<DCRTPoly>& context) {
     auto file = open_fixture(path);
-    auto bytes = read_pinned(file);
+    auto bytes = read_q54_k4_sealed_wire(file, context);
+    Q54K4SealedBuffer buffer(bytes);
+    std::istream wire(&buffer);
+    return decode_q54_k4_sealed_fixture(wire, context);
+}
+
+void check_q54_k4_sealed_parser(const char* path, const CryptoContext<DCRTPoly>& context) {
+    auto file = open_fixture(path);
+    auto bytes = read_q54_k4_sealed_wire(file, context);
     const auto decode = [&] {
         Q54K4SealedBuffer buffer(bytes);
         std::istream wire(&buffer);
@@ -125,7 +144,8 @@ void check_q54_k4_sealed_parser(const char* path, const CryptoContext<DCRTPoly>&
     const auto reject_pin = [&] {
         Q54K4SealedBuffer buffer(bytes);
         std::istream wire(&buffer);
-        expect_refusal(context, pin_error, [&] { read_pinned(wire); });
+        expect_refusal(context, "generated sealed K4 Q54 provider plan pin differs",
+                       [&] { read_q54_k4_sealed_wire(wire, context); });
     };
     constexpr auto header = sizeof(q54_k4_sealed_manifest);
     constexpr auto phase = header + (4 * sizeof(uint16_t)) + sizeof(q54_k4_sealed_operand) - 1;

@@ -3685,6 +3685,8 @@ void check_q54_rms_alignment(const char* plan_path, const CryptoContext<DCRTPoly
     check_q54_rms_alignment_edge(context, q54_rms_alignments.back(), false);
 }
 
+#include "q54_parser_rounding_operand.inc"
+
 // Public constant polynomials exercise the same in-place ModReduce and
 // pre/post observer as the evaluator, without creating keys or a client.
 void check_q54_rms_rounding(const char* plan_path, const CryptoContext<DCRTPoly>& context) {
@@ -3699,28 +3701,10 @@ void check_q54_rms_rounding(const char* plan_path, const CryptoContext<DCRTPoly>
         audit.begin_phase(phase, plan.normalization.at(phase).steps.at(71).coefficients,
                           plan.qkv.at(phase).diagonals);
     };
-    const auto operand = [&](unsigned source, unsigned target, unsigned serial) {
-        auto value = synthetic_q54_operand(context, tag, target + 1);
-        value->SetNoiseScaleDeg(2);
-        value->SetScalingFactor(params->GetScalingFactorRealBig(54 - source));
-        for (unsigned c = 0; c < 2; ++c) {
-            auto& limbs = value->GetElements()[c].GetAllElements();
-            const auto q = limbs[target].GetModulus().ConvertToInt();
-            // Opposite sides of the centered rounding boundary. A constant
-            // has the same evaluation word at every odd root.
-            const auto remainder = q / 2 + c;
-            for (unsigned i = 0; i <= target; ++i) {
-                const auto word = i == target ? remainder : 17 + 2 * serial + c;
-                for (unsigned j = 0; j < composed_ring; ++j)
-                    limbs[i][j] = NativeInteger(word);
-            }
-        }
-        return value;
-    };
     {
         Q54RmsAudit corrupt(context, tag);
         begin(corrupt, 0);
-        auto value = operand(54, 53, 0);
+        auto value = q54_rounding_operand(context, tag, 54, 53, 0);
         corrupt.observe(0, 33, Q54RmsDropEdge::Output, 33, true, *value);
         context->GetScheme()->ModReduceInternalInPlace(value, 1);
         auto& word = value->GetElements()[1].GetAllElements()[0][0];
@@ -3737,7 +3721,7 @@ void check_q54_rms_rounding(const char* plan_path, const CryptoContext<DCRTPoly>
         const Q54DelayedRms schedule{phase, audit};
         const auto& norm = plan.normalization.at(phase);
         for (const auto& site : check_q54_delayed_rms_plan(norm, *params, audit.profile())) {
-            auto value = operand(site.source, site.target, serial++);
+            auto value = q54_rounding_operand(context, tag, site.source, site.target, serial++);
             schedule.drop(context, *params, value, site, value->GetScalingFactor(), tag);
         }
         audit.finish_phase();
@@ -4145,6 +4129,10 @@ void check_refusals(const char* plan_path, const char* client_path, const Crypto
 #include "q54_parser_delayed_reply.inc"
 #include "q54_parser_refined.inc"
 #include "q54_parser_k4_sealed.inc"
+#include "q54_parser_k4_rounding.inc"
+#ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
+#include "q54_parser_k4_rms_allocations.inc"
+#endif
 
 }  // namespace
 
@@ -4156,6 +4144,7 @@ int main(int argc, char** argv) {
     const bool refined = argc == 3 && selector == "check_generated_q54_refined_parser";
     const bool refined_k4 = argc == 3 && selector == "check_generated_q54_refined_k4_parser";
     const bool k4_sealed = argc == 3 && selector == "check_generated_q54_k4_sealed_parser";
+    const bool k4_rounding = argc == 3 && selector == "check_generated_q54_k4_rms_rounding";
     const bool refined_k1_alignment = argc == 3 && selector == "check_generated_q54_refined_k1_rms_alignment";
     const bool refined_k4_alignment = argc == 3 && selector == "check_generated_q54_refined_k4_rms_alignment";
     const bool drop = argc == 3 && selector == "check_generated_q54_public_centered_drop";
@@ -4168,15 +4157,17 @@ int main(int argc, char** argv) {
     const bool modeled_allocations = argc == 3 && selector == "check_generated_q54_modeled_rotation_allocations";
     const bool product_allocations = argc == 3 && selector == "check_generated_q54_modeled_product_allocations";
     const bool rms_allocations = argc == 3 && selector == "check_generated_q54_rms_allocations";
+    const bool k4_rms_allocations = argc == 3 && selector == "check_generated_q54_k4_rms_allocations";
     const bool raw_prefix_allocations = argc == 2 && selector == "check_generated_q54_raw_prefix_allocations";
     const bool registry_allocations = argc == 2 && selector == "check_generated_q54_registry_allocations";
     const bool tail_allocations = argc == 3 && selector == "check_generated_q54_tail_allocations";
     if (!ssa15_allocations && !modeled_allocations && !product_allocations && !rms_allocations &&
-            !raw_prefix_allocations && !registry_allocations && !tail_allocations) {
+            !k4_rms_allocations && !raw_prefix_allocations && !registry_allocations && !tail_allocations) {
         std::cerr << "usage: q54-parser-allocations check_generated_q54_ssa15_allocations PROVIDER_PLAN\n"
                      "       q54-parser-allocations check_generated_q54_modeled_rotation_allocations PROVIDER_PLAN\n"
                      "       q54-parser-allocations check_generated_q54_modeled_product_allocations PROVIDER_PLAN\n"
                      "       q54-parser-allocations check_generated_q54_rms_allocations PROVIDER_PLAN\n"
+                     "       q54-parser-allocations check_generated_q54_k4_rms_allocations K4_SEALED_PROVIDER_PLAN\n"
                      "       q54-parser-allocations check_generated_q54_raw_prefix_allocations\n"
                      "       q54-parser-allocations check_generated_q54_registry_allocations\n"
                      "       q54-parser-allocations check_generated_q54_tail_allocations PROVIDER_PLAN\n";
@@ -4187,6 +4178,7 @@ int main(int argc, char** argv) {
     constexpr bool modeled_allocations = false;
     constexpr bool product_allocations = false;
     constexpr bool rms_allocations = false;
+    constexpr bool k4_rms_allocations = false;
     constexpr bool raw_prefix_allocations = false;
     constexpr bool registry_allocations = false;
     constexpr bool tail_allocations = false;
@@ -4198,10 +4190,12 @@ int main(int argc, char** argv) {
     const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
     const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
     const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
-    if (!parser && !delayed && !reordered && !refined && !refined_k4 && !k4_sealed && !refined_k1_alignment &&
+    if (!parser && !delayed && !reordered && !refined && !refined_k4 && !k4_sealed && !k4_rounding &&
+            !refined_k1_alignment &&
             !refined_k4_alignment && !drop && !ssa3_drop && !ssa15_rotation && !ssa15_allocations &&
             !modeled_rotations && !modeled_allocations && !product_allocations && !split_product && !odd_root && !value_masks &&
-            !rms_alignment && !rms_rounding && !rms_allocations && !raw_prefix_allocations && !registry_allocations &&
+            !rms_alignment && !rms_rounding && !rms_allocations && !k4_rms_allocations &&
+            !raw_prefix_allocations && !registry_allocations &&
             !tail_allocations &&
             !prefix && !tail && !reply) {
         std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
@@ -4210,6 +4204,7 @@ int main(int argc, char** argv) {
                      "       q54-parser check_generated_q54_refined_parser REFINED_PLAN\n"
                      "       q54-parser check_generated_q54_refined_k4_parser REFINED_K4_PLAN\n"
                      "       q54-parser check_generated_q54_k4_sealed_parser K4_SEALED_PROVIDER_PLAN\n"
+                     "       q54-parser check_generated_q54_k4_rms_rounding K4_SEALED_PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_refined_k1_rms_alignment REFINED_PLAN\n"
                      "       q54-parser check_generated_q54_refined_k4_rms_alignment REFINED_K4_PLAN\n"
                      "       q54-parser check_generated_q54_public_centered_drop PROVIDER_PLAN\n"
@@ -4262,6 +4257,8 @@ int main(int argc, char** argv) {
                 check_q54_refined_parser(argv[2], context, refined_k4);
             } else if (k4_sealed) {
                 check_q54_k4_sealed_parser(argv[2], context);
+            } else if (k4_rounding) {
+                check_q54_k4_rms_rounding(argv[2], context);
             } else if (refined_k1_alignment || refined_k4_alignment) {
                 check_q54_refined_rms_alignment(argv[2], context, refined_k4_alignment ? q54_refined_k4 : q54_refined_k1);
             } else if (drop) {
@@ -4279,6 +4276,8 @@ int main(int argc, char** argv) {
                 check_q54_modeled_product_allocations(argv[2], context);
             } else if (rms_allocations) {
                 check_q54_rms_allocations(argv[2], context);
+            } else if (k4_rms_allocations) {
+                check_q54_k4_rms_allocations(argv[2], context);
             } else if (raw_prefix_allocations) {
                 check_q54_raw_prefix_allocations(context);
             } else if (registry_allocations) {
