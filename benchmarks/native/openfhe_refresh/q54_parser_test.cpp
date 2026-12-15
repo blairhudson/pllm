@@ -7,6 +7,7 @@
 #define PLLM_OPENFHE_Q54_PARSER_TEST
 #include "provider_probe.cpp"
 #include "odd_root_bound.h"
+#include "q54_mask_bound.h"
 #include "scheme/ckksrns/ckksrns-leveledshe.h"
 
 #ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
@@ -106,6 +107,230 @@ std::string q54_basis_words(const std::vector<std::shared_ptr<ILNativeParams>>& 
         append_q54_le_word(words, limb->GetRootOfUnity().ConvertToInt());
     }
     return words;
+}
+
+using Q54ValueMasks = std::array<std::vector<double>, q54_project::stride + q54_project::rows_per_lane>;
+
+struct Q54ValueMaskShape {
+    uint32_t rows, prefix;
+    std::array<int32_t, 7> offsets;  // Zero pads the singleton-phase lists.
+};
+
+struct Q54ExpectedValueRoute {
+    int32_t offset, source_column;
+};
+
+Q54ExpectedValueRoute q54_expected_value_route(int32_t column, const Q54ValueMaskShape& shape) {
+    constexpr int32_t stride = 32, block_rows = 4;
+    const uint32_t token = (column / block_rows + column % block_rows) % (stride / block_rows);
+    const auto append = shape.prefix - shape.rows;
+    if (token < append || token >= shape.prefix) {
+        return {-1, -1};
+    }
+    const auto source_row = static_cast<int32_t>(token - append);
+    return {stride + source_row - column, block_rows + source_row};
+}
+
+void check_q54_value_mask_geometry(const Q54ValueMasks& masks, const Q54ValueMaskShape& shape, double correction) {
+    // Independent physical tag oracle from openfhe_q54_repack_support.py:
+    // positive rotations read later slots; the +2048 repeat at a second-half
+    // destination reads the first half of the next replica, including wrap.
+    constexpr int32_t orbit = 65536, period = 4096, stride = 32, half = 2048;
+    for (int32_t offset = 0; offset < static_cast<int32_t>(masks.size()); ++offset) {
+        const auto present = offset != 0 &&
+            std::find(shape.offsets.begin(), shape.offsets.end(), offset) != shape.offsets.end();
+        require(masks[offset].size() == (present ? std::size_t{period} : 0), "wrong Q54 V mask offset roster or length");
+    }
+
+    for (int32_t dest = 0; dest < orbit; ++dest) {
+        const auto local = dest % half;
+        const auto column = local % stride;
+        const auto [expected_offset, source_column] = q54_expected_value_route(column, shape);
+        const auto expected_repeat = dest % period >= half ? half : 0;
+        const auto replica = dest - dest % period;
+        const auto source_replica = (replica + 2 * expected_repeat) % orbit;
+        const auto feature_start = local - column;
+        const auto expected_source = source_replica + feature_start + source_column;
+        // Match each offset and repeat separately, even when their encoded
+        // source supports are identical. The net common V rotation is -28.
+        for (const auto offset : shape.offsets) {
+            if (offset == 0) {
+                break;
+            }
+            for (const auto repeat : {0, half}) {
+                const auto source = (dest + orbit + offset - 28 + repeat) % orbit;
+                const bool active = offset == expected_offset && repeat == expected_repeat;
+                require(masks[offset][source % period] == (active ? correction : 0.0) &&
+                            (!active || source == expected_source),
+                        "physical Q54 V mask routes differ from repack");
+            }
+        }
+    }
+}
+
+std::vector<int64_t> q54_value_mask_coefficients(const CryptoContext<DCRTPoly>& context,
+                                                 const std::vector<double>& mask, uint32_t level, double scale) {
+    constexpr auto towers = q54_project::value_mask_towers;
+    const auto& q = context->GetElementParams()->GetParams();
+    const auto plain = context->MakeCKKSPackedPlaintext(mask, 1, level, nullptr, refresh_slots);
+    require(plain && plain->IsEncoded() && plain->GetEncodingType() == CKKS_PACKED_ENCODING &&
+                plain->GetSlots() == refresh_slots && plain->GetLength() == refresh_slots &&
+                plain->GetLevel() == level && plain->GetNoiseScaleDeg() == 1 && plain->GetScalingFactor() == scale,
+            "wrong Q54 V mask plaintext metadata");
+    const auto& encoded = plain->GetElement<DCRTPoly>();
+    const auto& basis = encoded.GetParams()->GetParams();
+    require(encoded.GetFormat() == Format::EVALUATION && encoded.GetRingDimension() == composed_ring &&
+                encoded.GetParams()->GetCyclotomicOrder() == 2 * composed_ring &&
+                encoded.GetNumOfElements() == towers && basis.size() == towers,
+            "wrong Q54 V mask plaintext shape");
+
+    std::vector<int64_t> coefficients(composed_ring);
+    // At most 256 nonzero slots out of 4096, at gain near 1 and scale near
+    // 2^42. A 2^39 cap leaves room for rounding and stays below half each prime.
+    constexpr int64_t small = int64_t{1} << 39;
+    for (uint32_t tower = 0; tower < towers; ++tower) {
+        // Inverse NTT on a single-limb copy; leave stock plaintext untouched.
+        auto limb = encoded.GetElementAtIndex(tower);
+        require(*basis[tower] == *q[tower] && *limb.GetParams() == *q[tower] &&
+                    limb.GetFormat() == Format::EVALUATION && limb.GetLength() == composed_ring,
+                "wrong Q54 V mask ordered modulus, root or limb shape");
+        limb.SetFormat(Format::COEFFICIENT);
+        const auto prime = q[tower]->GetModulus().ConvertToInt();
+        require(limb.GetFormat() == Format::COEFFICIENT && prime > static_cast<uint64_t>(2 * small),
+                "wrong Q54 V mask coefficient limb");
+        for (uint32_t i = 0; i < composed_ring; ++i) {
+            const auto word = limb[i].ConvertToInt();
+            require(word < prime, "noncanonical Q54 V mask residue");
+            const auto centered = word <= prime / 2
+                ? static_cast<int64_t>(word) : -static_cast<int64_t>(prime - word);
+            require(centered >= -small && centered <= small, "Q54 V mask coefficient is not small");
+            if (tower == 0) {
+                coefficients[i] = centered;
+            } else {
+                require(coefficients[i] == centered, "Q54 V mask coefficients differ across limbs");
+            }
+        }
+    }
+    return coefficients;
+}
+
+void check_generated_q54_value_masks(const CryptoContext<DCRTPoly>& context) {
+    using namespace q54_project;
+    static_assert(NATIVEINT == 64 && std::numeric_limits<double>::is_iec559 &&
+                  std::numeric_limits<double>::digits == 53 &&
+                  composed_ring == 131072 && refresh_slots == slots && slots == 4096 &&
+                  features == 64 && stride == 32 && rows_per_lane == 4 && half == 2048);
+    static_assert(repack_rotations[0] == -32 && repack_rotations[1] == 1 &&
+                  repack_rotations[2] == 4 && repack_rotations[3] == 2048);
+    constexpr auto route = routes[static_cast<std::size_t>(Lane::Value)];
+    static_assert(route.tile == 1 && route.lane_offset == 4 && route.towers == 25 && route.gain == 1.0 && !route.query);
+    constexpr auto source_level = q54_source_towers - projected_towers;
+    constexpr auto mask_level = q54_source_towers - value_mask_towers;
+    static_assert(source_level == 10 && mask_level == 29 && q54_source_towers == 54);
+
+    const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    require(context->GetRingDimension() == composed_ring && context->GetCyclotomicOrder() == 2 * composed_ring &&
+                crypto->GetBatchSize() == slots && crypto->GetPlaintextModulus() == 42 &&
+                crypto->GetCKKSDataType() == REAL && crypto->GetScalingTechnique() == FLEXIBLEAUTO &&
+                crypto->GetCompositeDegree() == 1 && std::fegetround() == FE_TONEAREST,
+            "wrong Q54 V mask context");
+    const auto& q = crypto->GetElementParams()->GetParams();
+    const auto p = crypto->GetParamsP();
+    require(q.size() == 54 && p && p->GetParams().size() == 20 &&
+                generated_digest(q54_basis_words(q) + q54_basis_words(p->GetParams())) == q54_ordered_basis_digest,
+            "wrong Q54 V mask context basis");
+    const auto a44 = nominal_scale(context, source_level);
+    const auto a25 = nominal_scale(context, mask_level);
+    const auto correction = a25 / a44;
+    require(a44 == 0x1.0000c607b635ep+42 && a25 == 0x1.00013cce3fb06p+42 &&
+                correction == 0x1.000076c62d99ap+0 &&
+                crypto->GetScalingFactorRealBig(mask_level) == a25 * a25,
+            "wrong Q54 V mask scale or correction");
+
+    const auto expect_mask_refusal = [&](const auto& coefficients, const auto& mask, const char* diagnostic) {
+        bool refused = false;
+        try {
+            pllm::openfhe::q54_mask::check(coefficients, mask);
+        } catch (const std::exception&) {
+            refused = true;
+        }
+        require(refused, diagnostic);
+        check_no_keys(context);
+    };
+    // Pinned physical shapes and mask offset indices, independent of move().
+    constexpr std::array<Q54ValueMaskShape, 3> shapes{{
+        {4, 4, {3, 6, 9, 23, 26, 29, 32}},
+        {1, 5, {16, 19, 22, 25}},
+        {1, 6, {12, 15, 18, 21}},
+    }};
+    constexpr uint64_t cap_q46 = uint64_t{1} << (46 - 29);
+    uint32_t checked = 0;
+    for (uint16_t phase = 0; phase < shapes.size(); ++phase) {
+        const auto& expected = shapes[phase];
+        const auto shape = q54_phase_shape(phase);
+        require(shape.rows == expected.rows && shape.prefix == expected.prefix &&
+                    shape.append == expected.prefix - expected.rows,
+                "wrong Q54 V mask phase shape");
+        // Same source-side masks Q54ModeledProjection::repack multiplies
+        // before baby, giant, common or repeat rotations.
+        Q54ValueMasks masks{};
+        for (uint32_t dest = 0; dest < stride; ++dest) {
+            const auto route_move = q54_project::move(route, dest, shape.rows, shape.prefix);
+            const auto [expected_offset, expected_source] = q54_expected_value_route(dest, expected);
+            require(route_move.active == (expected_offset >= 0) &&
+                        (!route_move.active ||
+                            (route_move.offset == static_cast<uint32_t>(expected_offset) &&
+                             route_move.source == static_cast<uint32_t>(expected_source) &&
+                             std::find(expected.offsets.begin(), expected.offsets.end(), expected_offset) !=
+                                 expected.offsets.end())),
+                    "wrong Q54 V mask source or destination offset");
+            if (!route_move.active) {
+                continue;
+            }
+            auto& mask = masks.at(route_move.offset);
+            if (mask.empty()) {
+                mask.resize(slots);
+            }
+            for (uint32_t feature = 0; feature < features; ++feature) {
+                mask.at(feature * stride + route_move.source) = route.gain * correction;
+            }
+        }
+        check_q54_value_mask_geometry(masks, expected, correction);
+        if (phase == 0) {
+            auto wrong_assignment = masks;
+            std::swap(wrong_assignment[3], wrong_assignment[32]);
+            expect_refusal(context, "physical Q54 V mask routes differ from repack",
+                           [&] { check_q54_value_mask_geometry(wrong_assignment, expected, correction); });
+        } else if (phase == 1) {
+            auto wrong_offset = masks;
+            std::swap(wrong_offset[16], wrong_offset[17]);
+            expect_refusal(context, "wrong Q54 V mask offset roster or length",
+                           [&] { check_q54_value_mask_geometry(wrong_offset, expected, correction); });
+        }
+        for (const auto& mask : masks) {
+            if (mask.empty()) {
+                continue;
+            }
+            const auto coefficients = q54_value_mask_coefficients(context, mask, mask_level, a25);
+            const auto upper_q46 = pllm::openfhe::q54_mask::check(coefficients, mask);
+            require(upper_q46 > 0 && upper_q46 <= cap_q46, "wrong Q54 V mask Q46 upper bound");
+            if (checked == 0) {
+                auto changed = coefficients;
+                changed[1] += 1;
+                expect_mask_refusal(changed, mask, "accepted Q54 V mask off-subring corruption");
+                changed[1] = coefficients[1];
+                changed[0] += int64_t{1} << 16;  // Constant shift > 2^-29 after scaling.
+                expect_mask_refusal(changed, mask, "accepted Q54 V mask constant shift above cap");
+                auto wrong_support = mask;
+                const auto live = std::find(wrong_support.begin(), wrong_support.end(), correction);
+                require(live != wrong_support.end() && wrong_support[half] == 0.0, "missing Q54 V mask control slots");
+                std::swap(*live, wrong_support[half]);
+                expect_mask_refusal(coefficients, wrong_support, "accepted Q54 V mask with wrong support");
+            }
+            ++checked;
+        }
+    }
+    require(checked == 15, "wrong total Q54 V mask count");
 }
 
 // Public parameter predicates for the conditional Q54 value/projection bounds.
@@ -3961,6 +4186,7 @@ int main(int argc, char** argv) {
     constexpr bool tail_allocations = false;
 #endif
     const bool odd_root = argc == 2 && selector == "check_generated_q54_odd_root_bound";
+    const bool value_masks = argc == 2 && selector == "check_generated_q54_value_masks";
     const bool rms_alignment = argc == 3 && selector == "check_generated_q54_rms_alignment";
     const bool rms_rounding = argc == 3 && selector == "check_generated_q54_rms_rounding";
     const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
@@ -3968,7 +4194,7 @@ int main(int argc, char** argv) {
     const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
     if (!parser && !delayed && !reordered && !refined && !refined_k4 && !refined_k1_alignment &&
             !refined_k4_alignment && !drop && !ssa3_drop && !ssa15_rotation && !ssa15_allocations &&
-            !modeled_rotations && !modeled_allocations && !product_allocations && !split_product && !odd_root &&
+            !modeled_rotations && !modeled_allocations && !product_allocations && !split_product && !odd_root && !value_masks &&
             !rms_alignment && !rms_rounding && !rms_allocations && !tail_allocations &&
             !prefix && !tail && !reply) {
         std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
@@ -3984,6 +4210,7 @@ int main(int argc, char** argv) {
                      "       q54-parser check_generated_q54_modeled_rotations PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_split_product PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_odd_root_bound\n"
+                     "       q54-parser check_generated_q54_value_masks\n"
                      "       q54-parser check_generated_q54_rms_alignment PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_rms_rounding PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_prefix_boundaries\n"
@@ -4047,6 +4274,8 @@ int main(int argc, char** argv) {
 #endif
             } else if (odd_root) {
                 check_q54_odd_root_bound(context);
+            } else if (value_masks) {
+                check_generated_q54_value_masks(context);
             } else if (rms_alignment) {
                 check_q54_rms_alignment(argv[2], context);
             } else if (rms_rounding) {

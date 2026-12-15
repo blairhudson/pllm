@@ -138,6 +138,33 @@ bind its digest as `REVIEWED_BINARY_SHA256`. Use the checkout and its commit
 and tree for the run's `REVIEWED_SOURCE`, `REVIEWED_COMMIT`, and `REVIEWED_TREE`.
 Set `PYTHON_BIN` to the existing absolute venv interpreter path.
 
+For `check_generated_q54_value_masks`, use `fixture=q54-parser` with
+`PLLM_OPENFHE_Q54_REPLY_TEST` only; the allocation fixture will refuse this
+selector. Freeze and review a single source commit and tree that contain both
+the selector in `q54_parser_test.cpp` and its new `q54_mask_bound.h`; an
+older parser artifact cannot run it. The two compiled translation units are
+`q54_parser_test.cpp` and
+`eval_key_ingress.cpp`. Their ordinary repository include closure includes
+`provider_probe.cpp`, `eval_key_ingress.h`, `pipe_admission.h`,
+`key_call_cursor.h`, `q54_projection.h`, `q54_rms_rounding.h`,
+`odd_root_bound.h`, `q54_mask_bound.h`, `q54_parser_delayed_reply.inc` and
+`q54_parser_refined.inc`, all in this directory. Review the masks against
+`examples/benchmarks/openfhe_q54_repack_support.py` at that same pin; it is a
+geometry reference, not a build or runtime input.
+
+For fresh linked validation, bind the selected Xcode toolchain/SDK and the
+actual serial native64 OpenFHE 1.6.1 install (headers and all three static
+archives, upstream commit `b59e1f291965f14fbee5172cd83a20f5b856204f`).
+Retain a private link map (`-Wl,-map,"$run/$fixture.map"`) and bind it with
+the fresh arm64 executable. The supervised run also depends on the frozen
+checkout's `examples/benchmarks/openfhe_ckks_continuation.py` and
+`python/pllm/runtime/benchmark_resources.py`, their transitive imports
+(including `host_swap.py`), and the reviewed venv with NumPy and psutil.
+Verify import origins with the run environment; the full commit/tree pins
+cover repository imports, so exclude shadowing files in the import roots.
+Keep the source, toolchain, install, venv, executable and link map frozen;
+recheck their identity after retirement before releasing the exclusive slot.
+
 ## Test separately after fresh executable binding and exclusive authorization
 
 ### Standalone custody (`fixture=q54-custody`)
@@ -251,8 +278,8 @@ operand, using synthetic RNS values without keys. This does not measure
 encrypted error or the live evaluator's peak memory.
 
 The prefix, tail and reply retirement checks create synthetic RNS operands in
-the fixture and take no positional inputs. Set only the separately
-granted selector:
+the fixture. These and the value-mask check take no positional inputs. Set
+only the separately granted selector:
 
 ```sh
 selector=check_generated_q54_prefix_boundaries
@@ -266,12 +293,57 @@ selector=check_generated_q54_tail_boundaries
 selector=check_generated_q54_reply_retirement
 ```
 
+```sh
+selector=check_generated_q54_value_masks
+```
+
+For the value-mask selector, pass only the selector (`argc == 2`); skip both
+input-generation recipes. It needs no provider plan, client fixture, refined
+plan, checkpoint, model, or keys. It is intended to check the stock
+`MakeCKKSPackedPlaintext` encoding of all 15 public V source masks in the
+generated 4/1/1 geometry, at source coordinates before rotation. The Q25
+plaintext uses `A25 = 0x1.00013cce3fb06p+42` and the binary64 correction
+`A25 / A44 = 0x1.000076c62d99ap+0` for the Q44 source scale
+`A44 = 0x1.0000c607b635ep+42`.
+
+Require a routing oracle independent of `q54_projection.h`. For each
+destination `32*f + d` in the first half, compute
+`token = (d / 4 + d % 4) % 8` with integer division and
+`append = prefix - rows`. Keep exactly the destinations with
+`append <= token < prefix`. Their source is `32*f + 4 + token - append`
+and their mask offset is `32 + token - append - d`. Require these exact
+offset sets for the three phases, and check each destination's assignment
+to its offset:
+
+| Phase `(rows, prefix)` | Expected offsets |
+| --- | --- |
+| `(4, 4)` | `{3, 6, 9, 23, 26, 29, 32}` |
+| `(1, 5)` | `{16, 19, 22, 25}` |
+| `(1, 6)` | `{12, 15, 18, 21}` |
+
+All eight single-row masks have identical source support. Check exact
+destination/source pairs and offset assignments separately from encoding the
+mask, and require a corrupted assignment or support to be refused. Require
+all 25 canonical basis limbs to agree coefficient by coefficient after
+centering; test the `4096 / A25` slot-error bound with off-subring and
+over-cap corruption controls. This is a key-free encoding and routing
+check; encrypted accuracy, prefix execution and evaluator resource fit
+remain separate. Linked validation is pending.
+
 Run only the selected check under the same isolated-group observer.
 The executable and any input files are verified before launch and after
 retirement, while the observer is still active. Native stdout stays
 private until retirement and terminal acceptance; require exactly
 `PASS <selector>` with one terminating LF and the resource report.
 Stop on pin, preflight, status, retirement or scratch mismatch.
+
+The value-mask check keeps the same `/usr/bin/timeout -k 10 600` watchdog,
+100 ms resource sampling, 9,219,061,234 B launch floor, 1 GiB ongoing
+reserve, 8 GiB aggregate sampled RSS cap, normal pressure, zero swap-used
+and Mach swapout growth, and 3 GiB scratch disk floor. Require exit zero,
+anchored reap, process-group absence (`ESRCH`), empty private scratch and
+monitor join before terminal acceptance. Require native stdout to be exactly
+`PASS check_generated_q54_value_masks` followed by LF and EOF.
 
 ```sh
 /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run" \
@@ -303,7 +375,7 @@ elif selector in ("check_generated_q54_refined_parser", "check_generated_q54_ref
 elif selector in ("check_generated_q54_refined_k4_parser", "check_generated_q54_refined_k4_rms_alignment"):
     inputs = ((run / "refined/refined_k4.plan", "845d2755b0de13c06073515a7dd25978a6ef4f283687a9fd949be0ed73ca4bec"),)
 elif selector in ("check_generated_q54_prefix_boundaries", "check_generated_q54_tail_boundaries",
-                   "check_generated_q54_reply_retirement"):
+                   "check_generated_q54_reply_retirement", "check_generated_q54_value_masks"):
     inputs = ()
 else:
     raise ValueError("unknown Q54 fixture selector")
