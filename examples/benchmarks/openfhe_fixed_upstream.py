@@ -138,13 +138,17 @@ _REFINED_RMS_CLEAR = b"pllm/ckks-fixed-continuation-pre64-refined-rms-clear/v1\0
 _RESCALED_RMS_CLEAR = b"pllm/ckks-fixed-continuation-pre64-refined-rms-k4-generated-clear/v1\0"
 _RESCALED_RMS_DESCRIPTOR_CLEAR = b"pllm/ckks-fixed-continuation-pre64-refined-rms-k4-descriptor-clear/v1\0"
 _SEALED_MANIFEST = b"pllm/ckks-fixed-continuation-pre64-sealed/v1\0"
+_RESCALED_RMS_SEALED = b"pllm/ckks-fixed-continuation-pre64-refined-rms-k4-generated-sealed/v1\0"
 _GENERATED_OPERAND = "98777c568b7c4591dd096cb446e9146ece01736c301dabca8329977e03da3e41"
 _CLEAR_PLAN = "b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0"
 _CLEAR_BYTES = 107_682_786
 _RESCALED_RMS_CLEAR_PLAN = "ab05b17a02d86efb4440b2a33d9003d6643bf23c3844fc9c3688db39e357a2ba"
+_RESCALED_RMS_CLEAR_BYTES = 107_389_189
 _SLOT_BYTES = SLOTS * 8
 _PROVIDER_PIN = (107_584_483, "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd",
                  "0b079e8b008ff3a3289c922c165916d94560c9c18ce4a927d5e26e9f288aac9e")
+_RESCALED_RMS_PROVIDER_PIN = (107_290_886, "3081d61d21e1a61e657fb7646b489f9f95eb3c4031f668ec5c1505846174efea",
+                              "5fbca9e65fca10b78efd2cd6ab5c5c297c99cd5a74065704300edfac809e965c")
 _CLIENT_PIN = (196_608, "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745",
                "ca44d0ca9cafeda3534c892b443357d6c311cab241dd7d460958f3e89e56d53c")
 _FRESH_TAIL_MANIFEST = b"pllm/ckks-generated-q54-fresh-tail/v1\0"
@@ -1162,16 +1166,29 @@ def _generated_composition_operands():
     return staged, binding, embeddings[:, :WIDTH].copy()
 
 
-def _checked_generated_candidate(staged, binding, skip, *, check_work=None):
+def _check_generated_clear_wire(wire, rms_rescale):
+    if rms_rescale == 4:
+        manifest, length, digest = _RESCALED_RMS_CLEAR, _RESCALED_RMS_CLEAR_BYTES, _RESCALED_RMS_CLEAR_PLAN
+    else:
+        manifest, length, digest = TailProfile.CONTINUATION_PRE64.value, _CLEAR_BYTES, _CLEAR_PLAN
+    if (type(wire) is not bytes or not wire.startswith(manifest)
+            or len(wire) != length or sha256(wire).hexdigest() != digest):
+        raise ValueError("generated Q54 clear plan pin differs")
+    return manifest
+
+
+def _checked_generated_candidate(staged, binding, skip, *, check_work=None, rms_rescale=1):
+    _validate_rms_rescale(rms_rescale)
     if binding.sha256 != _GENERATED_OPERAND or descriptor_operand_digest(staged) != _GENERATED_OPERAND:
         raise ValueError("generated Q54 operand digest differs")
     if check_work is not None:
         check_work()
-    candidate = _candidate(staged, binding, skip, tail_profile=TailProfile.CONTINUATION_PRE64, check_work=check_work)
+    refined = rms_rescale == 4
+    candidate = _candidate(staged, binding, skip, tail_profile=TailProfile.CONTINUATION_PRE64, check_work=check_work,
+                           refined=refined, refined_rms=refined, rms_rescale=rms_rescale)
     if check_work is not None:
         check_work()
-    if len(candidate.wire) != _CLEAR_BYTES or sha256(candidate.wire).hexdigest() != _CLEAR_PLAN:
-        raise ValueError("generated Q54 clear plan pin differs")
+    _check_generated_clear_wire(candidate.wire, rms_rescale)
     return candidate
 
 
@@ -1218,27 +1235,57 @@ def generated_fresh_tail():
     return plan, fixture
 
 
-def _split_generated_candidate(candidate):
-    if candidate.wire.startswith(_RESCALED_RMS_DESCRIPTOR_CLEAR):
+def _split_generated_candidate(candidate, *, rms_rescale=1):
+    _validate_rms_rescale(rms_rescale)
+    if isinstance(candidate.wire, bytes) and candidate.wire.startswith(_RESCALED_RMS_DESCRIPTOR_CLEAR):
         raise ValueError("Q54 descriptor K4 is not part of the pinned provider/client fixture")
+    clear_manifest = _check_generated_clear_wire(candidate.wire, rms_rescale)
+    if rms_rescale == 4:
+        sealed_manifest, provider_pin = _RESCALED_RMS_SEALED, _RESCALED_RMS_PROVIDER_PIN
+    else:
+        sealed_manifest, provider_pin = _SEALED_MANIFEST, _PROVIDER_PIN
+    if candidate.tail_plan is None:
+        raise ValueError("generated Q54 split requires the PRE64 tail")
+
     # Walk the existing serializer's exact boundaries, with no search for
     # repeated byte patterns in coefficient tables or in the skip data.
-    legacy_manifest = TailProfile.CONTINUATION_PRE64.value
-    cursor = len(legacy_manifest)
-    start = cursor
-    parts, fixture = [_SEALED_MANIFEST], []
-    cursor += 8 + 32
-    for (rows, _), (source, rms, qkv, attention, skip) in zip(TWO_DECODE_SHAPES, candidate.phases, strict=True):
-        cursor += (10 + rows) * 2 + len(rms) + len(qkv) + len(attention)
-        if len(skip) != _SLOT_BYTES or candidate.wire[cursor:cursor + _SLOT_BYTES] != skip:
+    wire = memoryview(candidate.wire)
+    start = cursor = len(clear_manifest)
+    parts, fixture = [sealed_manifest], []
+
+    def consume(part):
+        nonlocal cursor
+        if type(part) is not bytes or wire[cursor:cursor + len(part)] != part:
+            raise ValueError("generated Q54 split wire parts differ")
+        cursor += len(part)
+
+    consume(pack("<4H", Q, P, SCALE_BITS, 0) + bytes.fromhex(_GENERATED_OPERAND))
+    for ordinal, ((rows, prefix), (source, rms, qkv, attention, skip)) in enumerate(
+        zip(TWO_DECODE_SHAPES, candidate.phases, strict=True)
+    ):
+        for part in (_phase_metadata(ordinal, rows, prefix), rms, qkv, attention):
+            consume(part)
+        if len(skip) != _SLOT_BYTES:
             raise ValueError("generated Q54 skip boundary differs")
-        parts.append(memoryview(candidate.wire)[start:cursor])
-        cursor += _SLOT_BYTES
+        parts.append(wire[start:cursor])
+        consume(skip)
         start = cursor
         fixture.extend((np.asarray(source, dtype="<f8").tobytes(), skip))
-    parts.append(memoryview(candidate.wire)[start:])
-    return (_require_generated_payload(b"".join(parts), _PROVIDER_PIN, "provider plan"),
+    consume(candidate.output)
+    for rms, _ in candidate.tail_plan.rms:
+        consume(rms)
+    consume(candidate.tail_plan.suffix)
+    if cursor != len(wire):
+        raise ValueError("generated Q54 split wire extent differs")
+    parts.append(wire[start:cursor])
+    return (_require_generated_payload(b"".join(parts), provider_pin, "provider plan"),
             _require_generated_payload(b"".join(fixture), _CLIENT_PIN, "client fixture"))
+
+
+def generated_k4_sealed_continuation():
+    """Build the pinned K4 provider plan and client fixture for offline comparison."""
+    candidate = _checked_generated_candidate(*_generated_composition_operands(), rms_rescale=4)
+    return _split_generated_candidate(candidate, rms_rescale=4)
 
 
 def _require_generated_payload(data, pin, label):
