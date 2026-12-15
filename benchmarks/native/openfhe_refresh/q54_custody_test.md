@@ -540,6 +540,39 @@ charged 88 MiB of limbs + 3,163,572 B fixed + 2,113,536 B persistent
 audit + 75,792 B metadata = 97,627,588 B. Seal and isolated import omit
 the extra audit charge. No native rerun was needed.
 
+### Linked stage-key replacement
+
+At `8dd01251dd96c659182d7b906b5aa824f614b336`, the allocation parser
+linked against stock OpenFHE 1.6.1 on Darwin arm64. The no-operand
+`check_generated_q54_registry_allocations` selector passed all 15
+`ContinuationKeys` stage transitions using nine synthetic marked records
+of 296 MiB each. Retained keys kept their owners and limb generations;
+discarded keys retired before the first replacement allocation. The
+fixture checked held ciphertext backing, serial imports, owner and order
+controls, final registry removal and destruction. It exercised the
+generated stage handoffs, not encrypted arithmetic or K4 residency.
+
+| Phase | Record reads | Of which reloads |
+| --- | ---: | ---: |
+| Prefill | 16 | 7 |
+| Decode 1 | 10 | 10 |
+| Decode 2 | 10 | 10 |
+
+The import slot peaked at 310,378,496 B. QKV entered with seven keys
+and 92 held limbs in every phase, giving the largest coefficient charge
+(2,269,118,464 B) and measured ledger peak (2,272,482,692 B). Its joint
+arithmetic upper bound was 3,164,892 B fixed + 200,656 B metadata +
+2,113,536 B persistent RMS audit = 5,479,084 B under the 416 MiB cap.
+
+The native supervisor accepted exit zero, full retirement and empty
+scratch. Sampled aggregate RSS peaked at 2,734,981,120 B; minimum
+available memory was 11,162,025,984 B. Swap used and Mach swapouts
+did not increase. A separate post-run check failed by using the full
+139-entry reservation for the 73-entry RMS ledger. Ingress measured
+3,163,572 B fixed + 1,024 B metadata = 3,164,596 B. Independent review
+of the same output verified all 19 sites, three phase totals, summary
+and exact terminal PASS with LF and EOF. No native rerun was needed.
+
 ### Dormant generated evaluator
 
 The frozen `a0844a3bef008aeec6f05e525f384487cb962167`
