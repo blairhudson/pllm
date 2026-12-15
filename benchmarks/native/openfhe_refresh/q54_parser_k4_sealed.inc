@@ -1,158 +1,159 @@
-// Standalone fixture for the generated K4 PRE64 provider wire. Decoding
-// retains only public inputs for the RMS rounding and allocation checks.
-constexpr char q54_k4_sealed_manifest[] = "pllm/ckks-fixed-continuation-pre64-refined-rms-k4-generated-sealed/v1";
-constexpr std::size_t q54_k4_sealed_bytes = 107290886;
-constexpr char q54_k4_sealed_pin[] = "5fbca9e65fca10b78efd2cd6ab5c5c297c99cd5a74065704300edfac809e965c";
-constexpr char q54_k4_sealed_operand[] =
-    "\x98\x77\x7c\x56\x8b\x7c\x45\x91\xdd\x09\x6c\xb4\x46\xe9\x14\x6e"
-    "\xce\x01\x73\x6c\x30\x1d\xab\xca\x83\x29\x97\x7e\x03\xda\x3e\x41";
-constexpr auto q54_k4_output_width = q54_block.heads * PackedBlock::width;
-constexpr std::size_t q54_k4_output_bytes = q54_k4_output_width * q54_k4_output_width * sizeof(double);
-constexpr char q54_k4_output_pin[] = "d14c7b812aeb8f24fb0328159b2192f7ffb8b14c0cfb30d0817f3c5c333852cf";
-constexpr std::size_t q54_k4_tail_bytes = 3640018;
-constexpr char q54_k4_tail_pin[] = "c9762290c2c7d11c16899e3fba3135fcefd1faa5c35b2cb02b8c54ad9b1c2c79";
-
-// C++17 istringstream would copy the entire verified 107 MB wire.
-class Q54K4SealedBuffer : public std::streambuf {
-public:
-    explicit Q54K4SealedBuffer(std::string& bytes) {
-        setg(bytes.data(), bytes.data(), bytes.data() + bytes.size());
-    }
-};
-
-std::string read_q54_k4_pinned_slice(std::istream& wire, std::size_t size, const char* pin, const char* error) {
-    std::string bytes(size, '\0');
-    require(static_cast<bool>(wire.read(bytes.data(), bytes.size())) && generated_digest(bytes) == pin, error);
-    return bytes;
-}
-
+// Standalone checks and compact inputs for the public RMS replay fixtures.
 struct Q54K4RmsInputs {
     PackedPlan norm;
     std::vector<double> diagonals;
 };
 
-auto decode_q54_k4_sealed_fixture(std::istream& wire, const CryptoContext<DCRTPoly>& context) {
-    char manifest[sizeof(q54_k4_sealed_manifest)]{};
-    require(static_cast<bool>(wire.read(manifest, sizeof(manifest))) &&
-                std::memcmp(manifest, q54_k4_sealed_manifest, sizeof(manifest)) == 0,
-            "wrong sealed K4 Q54 manifest");
-    for (const auto word : {uint32_t{q54_source_towers}, uint32_t{q54_skip_towers},
-                            continuation_extra_tower_profile.scale_modulus, 0U}) {
-        require(read_u16(wire) == word, "wrong sealed K4 Q54 profile");
-    }
-    char operand[sizeof(q54_k4_sealed_operand) - 1]{};
-    require(static_cast<bool>(wire.read(operand, sizeof(operand))) &&
-                std::memcmp(operand, q54_k4_sealed_operand, sizeof(operand)) == 0,
-            "wrong sealed K4 Q54 operand binding");
-
+auto read_q54_k4_rms_inputs(const char* path, const CryptoContext<DCRTPoly>& context) {
+    check_no_keys(context);
+    auto file = open_fixture(path);
+    auto plan = read_generated_q54_k4_plan(file, context);
     std::array<Q54K4RmsInputs, two_decode_phases> inputs;
-    Q54RefinedRmsAlignments first{};
-    for (uint16_t phase = 0; phase < two_decode_phases; ++phase) {
-        const auto [rows, prefix, append] = q54_phase_shape(phase);
-        require(read_u16(wire) == phase && read_u16(wire) == rows && read_u16(wire) == prefix &&
-                    read_u16(wire) == append, "wrong sealed K4 Q54 phase or append");
-        for (uint16_t pos = append; pos < prefix; ++pos) {
-            require(read_u16(wire) == pos, "wrong sealed K4 Q54 position");
-        }
-        for (const auto towers : {uint32_t{q54_norm_towers}, uint32_t{q54_qkv_towers}, q54_block.score_towers(),
-                                  q54_block.value_towers(), q54_block.residual_towers() + 1,
-                                  q54_block.residual_towers()}) {
-            require(read_u16(wire) == towers, "wrong sealed K4 Q54 tower cut");
-        }
-        {
-            const auto rms = read_q54_k4_pinned_slice(wire, q54_refined_k4.rms_bytes, q54_refined_k4.rms_pins.at(phase),
-                                                      "wrong sealed K4 Q54 RMS slice");
-            Q54RefinedRmsAlignments events{};
-            auto& norm = inputs[phase].norm;
-            norm = read_q54_refined_program(rms, context, q54_refined_k4, true, &events);
-            check_q54_k4_rms_payload(norm, phase);  // Includes the shared gamma pin.
-            if (phase == 0) {
-                first = events;
-            } else {
-                require(events == first, "wrong sealed K4 Q54 cross-phase RMS alignments");
-            }
-        }
-        {
-            auto dense = read_unary_dense(wire, rows);
-            const auto digest = q54_rms::detail::digest(dense.diagonals.data(), dense.diagonals.size() * sizeof(double));
-            require(q54_rms::detail::matches(digest, q54_rms::detail::diagonal_pins.at(phase)),
-                    "wrong sealed K4 Q54 diagonal pin");
-            inputs[phase].diagonals = std::move(dense.diagonals);
-        }
-        const auto attention = read_q54_k4_pinned_slice(wire, q54_refined_attention_bytes,
-            q54_refined_attention_pins.at(phase), "wrong sealed K4 Q54 attention slice");
-        read_q54_refined_program(attention, context, q54_refined_k4, false);
+    for (std::size_t phase = 0; phase < inputs.size(); ++phase) {
+        inputs[phase] = {std::move(plan.normalization.at(phase)), std::move(plan.qkv.at(phase).diagonals)};
     }
-
-    constexpr auto mode = UnaryMode::Continuation;
-    const auto indices = operator_indices(context, refresh_slots, false, 0, mode);
-    {
-        std::istringstream output(read_q54_k4_pinned_slice(wire, q54_k4_output_bytes, q54_k4_output_pin,
-                                  "wrong sealed K4 Q54 output projection"), std::ios::binary);
-        read_block_diagonals(output, q54_k4_output_width, context, indices);
-        pllm::openfhe::require_end_of_key_stream(output);
-    }
-    std::istringstream tail(read_q54_k4_pinned_slice(wire, q54_k4_tail_bytes, q54_k4_tail_pin,
-                           "wrong sealed K4 Q54 PRE64 tail"), std::ios::binary);
-    std::vector<PackedPlan> post_norm;
-    PackedPlan silu;
-    MlpDiagonals mlp;
-    read_leveled_tail(tail, context, indices, two_decode_phases, mode, post_norm, silu, mlp, 114, true);
-    pllm::openfhe::require_end_of_key_stream(tail);
-    pllm::openfhe::require_end_of_key_stream(wire);
+    check_no_keys(context);
     return inputs;
 }
 
-std::string read_q54_k4_sealed_wire(std::istream& file, const CryptoContext<DCRTPoly>& context) {
-    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
-    const auto& q = params->GetElementParams()->GetParams();
-    const auto p = params->GetParamsP();
-    require(context->GetRingDimension() == composed_ring && params->GetBatchSize() == refresh_slots &&
-                params->GetScalingTechnique() == FLEXIBLEAUTO && params->GetCompositeDegree() == 1 &&
-                params->GetKeySwitchTechnique() == HYBRID && params->GetCKKSDataType() == REAL &&
-                params->GetStdLevel() == HEStd_128_classic && params->GetSecretKeyDist() == UNIFORM_TERNARY &&
-                params->GetPlaintextModulus() == 42 && q.size() == q54_source_towers &&
-                p && p->GetParams().size() == 20 &&
-                generated_digest(q54_basis_words(q) + q54_basis_words(p->GetParams())) == q54_ordered_basis_digest,
-            "wrong sealed K4 Q54 context or ordered basis");
-    check_continuation_scales(context, 42);
-    check_no_keys(context);
+constexpr auto q54_k4_header_bytes = sizeof(q54_k4_sealed_manifest) + 4 * sizeof(uint16_t) +
+                                     sizeof(q54_generated_operand_binding) - 1;
 
-    return read_generated_payload(file, q54_k4_sealed_bytes, q54_k4_sealed_pin,
-                                  "generated sealed K4 Q54 provider plan pin differs");
+constexpr std::size_t q54_k4_phase_header_bytes(uint32_t rows) {
+    return (4 + rows + 6) * sizeof(uint16_t);
 }
 
-auto read_q54_k4_rms_inputs(const char* path, const CryptoContext<DCRTPoly>& context) {
-    auto file = open_fixture(path);
-    auto bytes = read_q54_k4_sealed_wire(file, context);
-    Q54K4SealedBuffer buffer(bytes);
-    std::istream wire(&buffer);
-    return decode_q54_k4_sealed_fixture(wire, context);
+void check_q54_k4_retained_program(const PackedPlan& retained, const PackedPlan& original, std::size_t removed = 0) {
+    require(retained.steps.size() + removed == original.steps.size(), "wrong sealed K4 Q54 retained program length");
+    auto uses = original.uses;
+    if (removed) {
+        uses.erase(uses.begin(), uses.begin() + removed);
+    }
+    require(retained.uses == uses, "wrong sealed K4 Q54 retained use ledger");
+    for (std::size_t i = 0; i < retained.steps.size(); ++i) {
+        const auto& step = retained.steps[i];
+        const auto& raw = original.steps[i + removed];
+        require(step.op == raw.op && step.towers == raw.towers && step.left == raw.left - removed &&
+                    step.rhs == (is_binary(raw.op) ? raw.rhs - removed : raw.rhs) &&
+                    step.coefficients.size() == raw.coefficients.size() &&
+                    (raw.coefficients.empty() ||
+                        std::memcmp(step.coefficients.data(), raw.coefficients.data(),
+                                    raw.coefficients.size() * sizeof(double)) == 0),
+                "wrong sealed K4 Q54 retained packed step");
+    }
+}
+
+void check_q54_k4_retained_words(const std::vector<double>& retained, const std::vector<double>& original,
+                                double factor) {
+    require(retained.size() == original.size(), "wrong sealed K4 Q54 retained coefficient extent");
+    for (std::size_t i = 0; i < retained.size(); ++i) {
+        const double expected = original[i] * factor;
+        require(std::memcmp(&retained[i], &expected, sizeof(double)) == 0,
+                "wrong sealed K4 Q54 retained coefficient");
+    }
+}
+
+void check_q54_k4_retained_plan(const GeneratedQ54Plan& plan, const char* path,
+                              const CryptoContext<DCRTPoly>& context) {
+    require(plan.normalization.size() == two_decode_phases && plan.qkv.size() == two_decode_phases &&
+                plan.attention.size() == two_decode_phases && plan.residual_normalization.size() == two_decode_phases &&
+                plan.output_projection.size() == q54_k4_output_width * q54_k4_output_width,
+            "wrong sealed K4 Q54 retained plan shape");
+    // Read small reference pieces directly from disk, skipping the large QKV
+    // diagonal tables; their pins can be checked on the retained vectors.
+    auto wire = open_fixture(path);
+    wire.seekg(q54_k4_header_bytes);
+    for (uint16_t phase = 0; phase < two_decode_phases; ++phase) {
+        const auto rows = q54_phase_shape(phase).rows;
+        check_program(plan.normalization[phase], 102, 45, {4, 32, 64, 256, 512, 2048});
+        check_q54_k4_rms_payload(plan.normalization[phase], phase);
+        const auto& dense = plan.qkv[phase];
+        require(dense.rows == rows && dense.diagonals.size() == unary_dense_tiles * unary_dense_width *
+                    unary_dense_width * rows && dense.biases.size() == unary_dense_tiles * refresh_slots,
+                "wrong sealed K4 Q54 retained QKV shape");
+        const auto diagonal_bytes = dense.diagonals.size() * sizeof(double);
+        const auto digest = q54_rms::detail::digest(dense.diagonals.data(), diagonal_bytes);
+        require(q54_rms::detail::matches(digest, q54_rms::detail::diagonal_pins.at(phase)),
+                "wrong sealed K4 Q54 retained QKV diagonals");
+        wire.seekg(q54_k4_phase_header_bytes(rows), std::ios::cur);
+        {
+            auto rms = read_q54_k4_pinned_slice(wire, q54_refined_k4_rms_bytes, q54_refined_k4_rms_pins.at(phase),
+                                                "wrong sealed K4 Q54 RMS reference");
+            Q54PlanBuffer buffer(rms);
+            std::istream norm(&buffer);
+            check_q54_k4_retained_program(plan.normalization[phase], read_q54_refined_k4_rms(norm, context, nullptr));
+        }
+        wire.seekg(diagonal_bytes, std::ios::cur);
+        for (const auto& bias : dense.biases) {
+            const auto original = read_f64(wire, "short sealed K4 Q54 QKV bias reference");
+            require(std::memcmp(&bias, &original, sizeof(double)) == 0, "wrong sealed K4 Q54 retained QKV bias");
+        }
+        auto bytes = read_q54_k4_pinned_slice(wire, q54_refined_attention_bytes, q54_refined_attention_pins.at(phase),
+                                              "wrong sealed K4 Q54 attention reference");
+        Q54PlanBuffer buffer(bytes);
+        std::istream attention(&buffer);
+        check_program(plan.attention[phase], 143, 21, {4, 16, 32, 64, 256, 512, 1024});
+        check_q54_k4_retained_program(plan.attention[phase], read_q54_refined_attention(attention, context));
+    }
+    constexpr auto mode = UnaryMode::Continuation;
+    const auto indices = operator_indices(context, refresh_slots, false, 0, mode);
+    check_q54_k4_retained_words(plan.output_projection, read_block_diagonals(wire, q54_k4_output_width, context, indices),
+                                4.0);
+    std::vector<PackedPlan> original_rms;
+    PackedPlan original_silu;
+    MlpDiagonals original_mlp;
+    read_leveled_tail(wire, context, indices, two_decode_phases, mode, original_rms, original_silu, original_mlp,
+                      114, true);
+    pllm::openfhe::require_end_of_key_stream(wire);
+    for (std::size_t phase = 0; phase < original_rms.size(); ++phase) {
+        check_program(original_rms[phase], 123, 10, {32, 64, 256, 512, 2048});
+        check_program(plan.residual_normalization[phase], 121, 10, {32, 64, 256, 512, 2048});
+        check_q54_k4_retained_program(plan.residual_normalization[phase], original_rms[phase], 2);
+    }
+    check_program(plan.silu, 26, 4, {});
+    check_q54_k4_retained_program(plan.silu, original_silu);
+    for (std::size_t branch = 0; branch < original_mlp.size(); ++branch) {
+        check_q54_k4_retained_words(plan.mlp[branch], original_mlp[branch], branch == 1 ? 4.0 : 1.0);
+    }
 }
 
 void check_q54_k4_sealed_parser(const char* path, const CryptoContext<DCRTPoly>& context) {
-    auto file = open_fixture(path);
-    auto bytes = read_q54_k4_sealed_wire(file, context);
-    const auto decode = [&] {
-        Q54K4SealedBuffer buffer(bytes);
-        std::istream wire(&buffer);
-        decode_q54_k4_sealed_fixture(wire, context);
-    };
-    decode();
+    check_no_keys(context);
+    {
+        auto file = open_fixture(path);
+        expect_refusal(context, "wrong sealed K4 Q54 context or ordered basis",
+                       [&] { read_generated_q54_k4_plan(file, {}); });
+        require(file.tellg() == std::streampos(0), "sealed K4 Q54 read before context validation");
+        const auto plan = read_generated_q54_k4_plan(file, context);
+        require(file.eof() && !file.bad(), "sealed K4 Q54 reader did not consume exact EOF");
+        check_q54_k4_retained_plan(plan, path, context);
+    }
     check_no_keys(context);
 
+    auto file = open_fixture(path);
+    // Leave room for the trailing-byte negative without growing a 107 MB buffer.
+    std::string bytes(q54_k4_sealed_bytes + 1, '\0');
+    require(static_cast<bool>(file.read(bytes.data(), q54_k4_sealed_bytes)), "short sealed K4 Q54 fixture");
+    pllm::openfhe::require_end_of_key_stream(file);
+    bytes.pop_back();
+    const auto decode = [&] {
+        Q54PlanBuffer buffer(bytes);
+        std::istream wire(&buffer);
+        decode_generated_q54_k4_plan(wire, context);
+    };
     const auto reject_pin = [&] {
-        Q54K4SealedBuffer buffer(bytes);
+        Q54PlanBuffer buffer(bytes);
         std::istream wire(&buffer);
         expect_refusal(context, "generated sealed K4 Q54 provider plan pin differs",
-                       [&] { read_q54_k4_sealed_wire(wire, context); });
+                       [&] { read_generated_q54_k4_plan(wire, context); });
     };
     constexpr auto header = sizeof(q54_k4_sealed_manifest);
-    constexpr auto phase = header + (4 * sizeof(uint16_t)) + sizeof(q54_k4_sealed_operand) - 1;
-    constexpr auto rms = phase + (4 + q54_phase_shape(0).rows + 6) * sizeof(uint16_t);
-    constexpr auto qkv = rms + q54_refined_k4.rms_bytes;
-    constexpr auto attention = qkv + unary_dense_tiles *
-        (unary_dense_width * unary_dense_width * q54_phase_shape(0).rows + refresh_slots) * sizeof(double);
+    constexpr auto phase = q54_k4_header_bytes;
+    constexpr auto rms = phase + q54_k4_phase_header_bytes(q54_phase_shape(0).rows);
+    constexpr auto qkv = rms + q54_refined_k4_rms_bytes;
+    constexpr auto biases = qkv + unary_dense_tiles * unary_dense_width * unary_dense_width *
+        q54_phase_shape(0).rows * sizeof(double);
+    constexpr auto attention = biases + unary_dense_tiles * refresh_slots * sizeof(double);
     const auto flip = [&](std::size_t offset, const char* diagnostic) {
         bytes.at(offset) ^= 1;
         expect_refusal(context, diagnostic, decode);
@@ -161,6 +162,9 @@ void check_q54_k4_sealed_parser(const char* path, const CryptoContext<DCRTPoly>&
     bytes.back() ^= 1;
     reject_pin();
     bytes.back() ^= 1;
+    bytes[biases] ^= 1;
+    reject_pin();
+    bytes[biases] ^= 1;
     const auto last = bytes.back();
     bytes.pop_back();
     reject_pin();
@@ -181,8 +185,9 @@ void check_q54_k4_sealed_parser(const char* path, const CryptoContext<DCRTPoly>&
     flip(qkv, "wrong sealed K4 Q54 diagonal pin");
     flip(attention, "wrong sealed K4 Q54 attention slice");
     flip(bytes.size() - q54_k4_tail_bytes - q54_k4_output_bytes, "wrong sealed K4 Q54 output projection");
+    flip(bytes.size() - 1, "wrong sealed K4 Q54 PRE64 tail");
 
-    const auto rms_wire = bytes.substr(rms, q54_refined_k4.rms_bytes);
+    const auto rms_wire = bytes.substr(rms, q54_refined_k4_rms_bytes);
     expect_refusal(context, "generated packed operation count differs", [&] {
         read_q54_refined_program(rms_wire, context, q54_refined_k1, true);
     });
@@ -198,9 +203,9 @@ void check_q54_k4_sealed_parser(const char* path, const CryptoContext<DCRTPoly>&
         std::string wrong(manifest);
         wrong.resize(header, '\0');
         std::istringstream wire(wrong, std::ios::binary);
-        expect_refusal(context, "wrong sealed K4 Q54 manifest", [&] { decode_q54_k4_sealed_fixture(wire, context); });
+        expect_refusal(context, "wrong sealed K4 Q54 manifest", [&] { decode_generated_q54_k4_plan(wire, context); });
     }
-    Q54K4SealedBuffer buffer(bytes);
+    Q54PlanBuffer buffer(bytes);
     std::istream legacy(&buffer);
     expect_refusal(context, "generated Q54 provider plan pin differs", [&] { read_generated_q54_plan(legacy, context); });
 }

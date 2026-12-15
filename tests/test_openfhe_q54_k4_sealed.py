@@ -42,7 +42,7 @@ def k4(operands):
 def test_generated_k4_split_seals_exact_clear_body_and_preserves_fixture(k4, operands, tmp_path_factory):
     """Emit the pinned provider-only input for check_generated_q54_k4_sealed_parser."""
     provider, fixture = upstream.generated_k4_sealed_continuation()
-    native = (_NATIVE / "q54_parser_k4_sealed.inc").read_text()
+    native = (_NATIVE / "q54_k4_sealed_plan.inc").read_text()
     clear = memoryview(k4.wire)
     sealed = memoryview(provider)
     assert clear[:len(_CLEAR_MANIFEST)] == _CLEAR_MANIFEST

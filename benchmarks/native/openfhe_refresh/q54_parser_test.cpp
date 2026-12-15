@@ -94,23 +94,6 @@ void check_generated_plan(const GeneratedQ54Plan& plan, const CryptoContext<DCRT
     require(indices == expected, "wrong Q54 rotation admission");
 }
 
-constexpr char q54_ordered_basis_digest[] = "1a4047c15edeac4aeb101f53fe0267bad62481e80d63b3fddfbdea3694f93d54";
-
-void append_q54_le_word(std::string& bytes, uint64_t word) {
-    for (unsigned byte = 0; byte < 8; ++byte) {
-        bytes.push_back(static_cast<char>(word >> (8 * byte)));
-    }
-}
-
-std::string q54_basis_words(const std::vector<std::shared_ptr<ILNativeParams>>& limbs) {
-    std::string words;
-    for (const auto& limb : limbs) {
-        append_q54_le_word(words, limb->GetModulus().ConvertToInt());
-        append_q54_le_word(words, limb->GetRootOfUnity().ConvertToInt());
-    }
-    return words;
-}
-
 using Q54ValueMasks = std::array<std::vector<double>, q54_project::stride + q54_project::rows_per_lane>;
 
 struct Q54ValueMaskShape {
@@ -3381,8 +3364,6 @@ struct Q54RmsAlignment {
     uint16_t left, right, source, target;
     uint64_t prime, root, scalar;
 };
-
-enum class Q54RmsAlignmentSide : uint16_t { Left = 1, Right = 2 };
 
 // Delayed RMS schedule, in execution order. The parsed Norm wire pins the
 // operation and operand IDs; its eager tower annotations are not used here.

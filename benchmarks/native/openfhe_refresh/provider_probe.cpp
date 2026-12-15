@@ -28,6 +28,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <streambuf>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -3937,6 +3938,53 @@ struct GeneratedQ54Plan {
     MlpDiagonals mlp;
 };
 
+// C++17 istringstream copies its input. Borrow the owned wire for decoding.
+class Q54PlanBuffer : public std::streambuf {
+public:
+    explicit Q54PlanBuffer(std::string& bytes) {
+        setg(bytes.data(), bytes.data(), bytes.data() + bytes.size());
+    }
+};
+
+constexpr char q54_ordered_basis_digest[] = "1a4047c15edeac4aeb101f53fe0267bad62481e80d63b3fddfbdea3694f93d54";
+constexpr char q54_generated_operand_binding[] =
+    "\x98\x77\x7c\x56\x8b\x7c\x45\x91\xdd\x09\x6c\xb4\x46\xe9\x14\x6e"
+    "\xce\x01\x73\x6c\x30\x1d\xab\xca\x83\x29\x97\x7e\x03\xda\x3e\x41";
+
+void append_q54_le_word(std::string& bytes, uint64_t word) {
+    for (unsigned byte = 0; byte < 8; ++byte) {
+        bytes.push_back(static_cast<char>(word >> (8 * byte)));
+    }
+}
+
+std::string q54_basis_words(const std::vector<std::shared_ptr<ILNativeParams>>& limbs) {
+    std::string words;
+    for (const auto& limb : limbs) {
+        require(bool(limb), "missing Q54 basis limb");
+        append_q54_le_word(words, limb->GetModulus().ConvertToInt());
+        append_q54_le_word(words, limb->GetRootOfUnity().ConvertToInt());
+    }
+    return words;
+}
+
+std::shared_ptr<CryptoParametersCKKSRNS> check_generated_q54_context(
+    const CryptoContext<DCRTPoly>& context, const char* error) {
+    const auto params = context ? std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters())
+                                : nullptr;
+    const auto& profile = continuation_extra_tower_profile;
+    require(params && params->GetElementParams() && params->GetParamsQP(), error);
+    const auto& basis = params->GetElementParams()->GetParams();
+    require(basis.size() == q54_source_towers && basis.front() &&
+                basis.front()->GetModulus().GetMSB() == profile.first_modulus &&
+                params->GetParamsQP()->GetParams().size() == profile.qp_limbs &&
+                params->GetNumPartQ() == profile.digits && params->GetScalingTechnique() == profile.scaling &&
+                context->GetRingDimension() == composed_ring && params->GetBatchSize() == refresh_slots &&
+                params->GetKeySwitchTechnique() == HYBRID && params->GetStdLevel() == HEStd_128_classic &&
+                params->GetSecretKeyDist() == UNIFORM_TERNARY && params->GetCKKSDataType() == REAL,
+            error);
+    return params;
+}
+
 void scale_generated_q54_coefficients(std::vector<double>& coefficients, int exponent, double limit) {
     for (auto& coefficient : coefficients) {
         const double scaled = std::ldexp(coefficient, exponent);
@@ -3987,6 +4035,18 @@ void fourfold_generated_q54_rms(PackedPlan& plan) {
             step.rhs -= 2;
             ++plan.uses[step.rhs];
         }
+    }
+}
+
+void fourfold_generated_q54_plan(GeneratedQ54Plan& plan, const CryptoContext<DCRTPoly>& context) {
+    check_generated_q54_mlp_basis(context);
+    scale_generated_q54_coefficients(plan.output_projection, 2, 0x1p-12);
+    scale_generated_q54_coefficients(plan.mlp[1], 2, 0.125);
+    require(std::all_of(plan.mlp[2].begin(), plan.mlp[2].end(),
+                        [](double value) { return std::abs(value) <= 0.0625; }),
+            "generated Q54 fourfold folded down outside the profile");
+    for (auto& rms : plan.residual_normalization) {
+        fourfold_generated_q54_rms(rms);
     }
 }
 
@@ -4064,11 +4124,9 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
                              continuation_extra_tower_profile.scale_modulus, 0U}) {
         require(read_u16(plan) == value, "wrong generated Q54 profile");
     }
-    char operand[32]{};
-    constexpr char binding[] =
-        "\x98\x77\x7c\x56\x8b\x7c\x45\x91\xdd\x09\x6c\xb4\x46\xe9\x14\x6e"
-        "\xce\x01\x73\x6c\x30\x1d\xab\xca\x83\x29\x97\x7e\x03\xda\x3e\x41";
-    require(static_cast<bool>(plan.read(operand, sizeof(operand))) && std::memcmp(operand, binding, sizeof(operand)) == 0,
+    char operand[sizeof(q54_generated_operand_binding) - 1]{};
+    require(static_cast<bool>(plan.read(operand, sizeof(operand))) &&
+                std::memcmp(operand, q54_generated_operand_binding, sizeof(operand)) == 0,
             "wrong generated Q54 operand binding");
     constexpr auto block = q54_block;
     // The unary programs share continuation rotation aliases but use unary
@@ -4107,22 +4165,14 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
     require(!early_value || fourfold, "generated Q54 early value requires fourfold");
     require(!balanced_mlp || fresh_tail, "generated Q54 balanced MLP requires fresh tail");
     require(!fourfold || !fresh_tail, "generated Q54 fourfold requires full fixture");
-    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
-    const auto& profile = continuation_extra_tower_profile;
-    const auto& basis = params->GetElementParams()->GetParams();
-    require(basis.size() == q54_source_towers && basis.front()->GetModulus().GetMSB() == profile.first_modulus &&
-            params->GetParamsQP()->GetParams().size() == profile.qp_limbs && params->GetNumPartQ() == profile.digits &&
-            params->GetScalingTechnique() == profile.scaling && context->GetRingDimension() == composed_ring &&
-            params->GetBatchSize() == refresh_slots && params->GetKeySwitchTechnique() == HYBRID &&
-            params->GetStdLevel() == HEStd_128_classic && params->GetSecretKeyDist() == UNIFORM_TERNARY &&
-            params->GetCKKSDataType() == REAL,
-            "wrong generated Q54 context");
-    check_continuation_scales(context, profile.scale_modulus);
+    check_generated_q54_context(context, "wrong generated Q54 context");
+    check_continuation_scales(context, continuation_extra_tower_profile.scale_modulus);
     require_no_evaluation_keys();
-    const auto bytes = read_generated_payload(wire, q54_plan_bytes(fresh_tail),
-                                               digest_hex(q54_plan_digest(fresh_tail)).c_str(),
-                                               "generated Q54 provider plan pin differs");
-    std::istringstream plan(bytes, std::ios::binary);
+    auto bytes = read_generated_payload(wire, q54_plan_bytes(fresh_tail),
+                                        digest_hex(q54_plan_digest(fresh_tail)).c_str(),
+                                        "generated Q54 provider plan pin differs");
+    Q54PlanBuffer buffer(bytes);
+    std::istream plan(&buffer);
     if (!fresh_tail) {
         auto result = decode_generated_q54_plan(plan, context);
         if (early_value) {
@@ -4131,15 +4181,7 @@ GeneratedQ54Plan decode_generated_q54_plan(std::istream& plan, const CryptoConte
             }
         }
         if (fourfold) {
-            check_generated_q54_mlp_basis(context);
-            scale_generated_q54_coefficients(result.output_projection, 2, 0x1p-12);
-            scale_generated_q54_coefficients(result.mlp[1], 2, 0.125);
-            require(std::all_of(result.mlp[2].begin(), result.mlp[2].end(),
-                                [](double value) { return std::abs(value) <= 0.0625; }),
-                    "generated Q54 fourfold folded down outside the profile");
-            for (auto& rms : result.residual_normalization) {
-                fourfold_generated_q54_rms(rms);
-            }
+            fourfold_generated_q54_plan(result, context);
         }
         return result;
     }
@@ -4412,6 +4454,9 @@ uint32_t admit_q54_reordered_attention(const Q54ReorderedAttention& attention, u
                                         std::initializer_list<uint16_t> held, uint32_t sibling_towers) {
     return admit_q54_attention_schedule(attention, q54_reordered_attention_order(), head, held, sibling_towers);
 }
+
+#include "q54_refined_plan.inc"
+#include "q54_k4_sealed_plan.inc"
 
 // Only the generated evaluator can invoke this arithmetic, inside a live
 // HeadPair claim. Admission accounts for both resident owners and the sibling.

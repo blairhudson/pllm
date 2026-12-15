@@ -10,7 +10,7 @@ from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_six_row_comparison as comparison
 
 
-_NATIVE = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh/q54_parser_refined.inc"
+_NATIVE = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh/q54_refined_plan.inc"
 
 
 def _native_schedule(name):

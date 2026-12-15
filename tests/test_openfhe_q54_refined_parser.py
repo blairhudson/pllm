@@ -12,7 +12,11 @@ from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_six_row_comparison as comparison
 
 
-_NATIVE = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh/q54_parser_refined.inc"
+_NATIVE = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
+
+
+def _native_source():
+    return "\n".join((_NATIVE / name).read_text() for name in ("q54_parser_refined.inc", "q54_refined_plan.inc"))
 
 
 def _digest(data):
@@ -39,7 +43,7 @@ def refined_candidate(request):
 def test_generated_refined_parser_fixture(refined_candidate, tmp_path_factory):
     """Emit both standalone fixture files under pytest's base temp directory."""
     candidate, _, rescale = refined_candidate
-    native = _NATIVE.read_text()
+    native = _native_source()
     suffix = "_k4" if rescale == 4 else ""
     manifest = (b"pllm/q54-refined-parser-k4/v1\0" if rescale == 4 else b"pllm/q54-refined-parser/v1\0")
     assert f'q54_refined{suffix}_manifest[] = "{manifest[:-1].decode()}";' in native
@@ -77,7 +81,7 @@ def test_generated_refined_parser_fixture(refined_candidate, tmp_path_factory):
 
 def test_native_refined_census_pins_match_python_preflight(refined_candidate):
     candidate, gamma, rescale = refined_candidate
-    native = _NATIVE.read_text()
+    native = _native_source()
     schedules = comparison._check_refined_packed_schedule(candidate, gamma, rms_rescale=rescale)
     suffix = "_k4" if rescale == 4 else ""
     product_ssa, source = (101, 4) if rescale == 4 else (100, 6)

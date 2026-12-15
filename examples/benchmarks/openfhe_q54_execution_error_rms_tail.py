@@ -47,9 +47,9 @@ TARGET_BITS = 40
 CAPS = (10000, 10131, 10132, 10163, 10164, 12500)
 OPENFHE = "b59e1f291965f14fbee5172cd83a20f5b856204f"
 _NATIVE = Path(__file__).resolve().parents[2] / "benchmarks/native/openfhe_refresh"
-# Delayed RMS and the projection/repack bridge retain Q54's ring and
-# distribution. Pin whole bytes to catch macros outside the matched context.
-_PROVIDER_SHA256 = "c7aa3df6610ba0576c17bf2d43df24ff37f2d8685c4702e38ead91aaf85d89f8"
+# The shared sealed K4 reader checks the same Q54 ring and distribution.
+# Pin whole bytes to catch macros outside the matched context.
+_PROVIDER_SHA256 = "85240a2acf31eea3dd0c45724d4322fd54377d7b8de99c04e929959d89a81270"
 
 
 def check_source(provider, readme):
