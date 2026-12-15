@@ -25,8 +25,8 @@ Mode 8 also exercises the raw degree-two K44/V25 pair in its own v2
 digest domain. The records occupy 92,274,696 and 52,428,808 bytes in order.
 The fixture checks round trips, rejects a reduced V24, swapped or aliased
 owners, and checks quarantine on malformed V25 and between-pass mutation.
-These controls require a fresh linked run; the original result below
-predates the raw pair.
+The linked run at `ddb30561` covers these controls (see “Raw-prefix
+linked results” below). The original result predates the raw pair.
 
 ## Linked result
 
@@ -502,6 +502,43 @@ sizes and digests matched before and after. Private `<selector>.stdout` and
 `<selector>.report.json` remain in `run`. This qualifies the two no-key
 selectors (including stale-session reply refusal) at this pin; standalone
 Rust role-shape and encrypted parity remain pending.
+
+### Raw-prefix linked results
+
+At `ddb30561c08a2a9897cc16b96db9c3d941d43a27` the following Darwin arm64
+fixtures linked against stock OpenFHE 1.6.1. Each exited zero with its
+exact terminal PASS line, clean supervised retirement, empty private
+scratch and no increase in swap used or Mach swapouts.
+
+| Selector | Peak sampled RSS (B) | Minimum available (B) |
+| --- | ---: | ---: |
+| `check_q54_ciphertext_custody` | 582,352,896 | 10,849,648,640 |
+| `check_generated_q54_prefix_boundaries` | 1,100,775,424 | 12,320,735,232 |
+| `check_generated_q54_value_masks` | 414,318,592 | 12,943,081,472 |
+| `check_generated_q54_raw_prefix_allocations` | 1,170,079,744 | 11,470,241,792 |
+
+The last selector used public synthetic operands. Its 6/9/8 windows
+covered three K44/V25 prefixes. The two seals allocated no coefficient
+limbs; each restore allocated 138. The raw adds allocated none. Each
+phase cloned and dropped K and V once, then retired the raw pair before
+import with 306 ciphertext limbs held. The largest arithmetic upper
+bound was 150,056,612 B at restore (416 MiB cap). Stock calls used no
+HYBRID limbs; their largest HYBRID metadata bound was 80,864 B at seal.
+
+Each isolated import occupied exactly the 296 MiB shared coefficient
+slot. Arithmetic covered another 3,226,676 / 3,226,676 / 3,226,308 B
+respectively. Peak aggregate scratch was 313,605,172 B. In all phases
+the last stock call finished before repack key retirement, then import
+started and finished, and the imported key expired before phase release.
+This covers one key read per phase, not registry replacement, full
+evaluator residency or encrypted accuracy.
+
+The initial external check omitted the persistent audit charge on raw
+adds. Independent review of the same stdout verified all 23 windows,
+phase ordering, terminal PASS and post-run pins. For example, the K add
+charged 88 MiB of limbs + 3,163,572 B fixed + 2,113,536 B persistent
+audit + 75,792 B metadata = 97,627,588 B. Seal and isolated import omit
+the extra audit charge. No native rerun was needed.
 
 ### Dormant generated evaluator
 
