@@ -37,23 +37,23 @@ def test_refined_trained_q54_known_costs_and_policy_gap(generated_candidate):
     }
     assert live == {
         "rss_basis_bytes": 5_624_561_664,
-        "generated_payload_bytes": 820_269_032,
+        "generated_payload_bytes": 822_366_184,
         "trained_staging_bytes": 33_554_432,
-        "rss_margin_bytes": 1_619_596_282,
-        "estimated_peak_rss_bytes": 8_097_981_410,
-        "rss_room_bytes": 491_953_182,
-        "additional_rss_before_margin_bytes": 393_562_545,
+        "rss_margin_bytes": 1_620_120_570,
+        "estimated_peak_rss_bytes": 8_100_602_850,
+        "rss_room_bytes": 489_331_742,
+        "additional_rss_before_margin_bytes": 391_465_393,
         "checkpoint_cache_bytes": 988_114_208,
         "key_spool_cache_bytes": 67_108_864,
-        "availability_before_phase_bytes": 26_333_073_666,
+        "availability_before_phase_bytes": 26_335_695_106,
     }
     assert quote["live_comparison_bytes_in_payload"] == 958_464
-    assert quote["minimum_launch_availability_bytes"] == 26_333_073_666
-    assert quote["launch_shortfall_at_policy_floor_bytes"] == 563_269_890
-    assert quote["minimum_launch_with_full_key_cache_bytes"] == 29_059_371_266
-    assert quote["generated_scratch_reference_bytes"] == 3_194_887_194
+    assert quote["minimum_launch_availability_bytes"] == 26_335_695_106
+    assert quote["launch_shortfall_at_policy_floor_bytes"] == 565_891_330
+    assert quote["minimum_launch_with_full_key_cache_bytes"] == 29_061_992_706
+    assert quote["generated_scratch_reference_bytes"] == 3_196_984_346
     assert quote["minimum_scratch_bytes"] == 3 << 30
-    assert quote["scratch_room_at_policy_floor_bytes"] == 26_338_278
+    assert quote["scratch_room_at_policy_floor_bytes"] == 24_241_126
     assert quote["admission_eligible"] is False
     assert quote["required_evidence"]
     assert "launch_available_bytes" not in quote
@@ -65,8 +65,11 @@ def test_refined_trained_q54_wan_charges_both_phases(generated_candidate):
     for name in local["phases"]:
         before, after = local["phases"][name], wan["phases"][name]
         assert after["rss_basis_bytes"] - before["rss_basis_bytes"] == 2 << 20
+        assert after["generated_payload_bytes"] == before["generated_payload_bytes"]
+        assert after["rss_margin_bytes"] - before["rss_margin_bytes"] == 1 << 19
         assert after["estimated_peak_rss_bytes"] - before["estimated_peak_rss_bytes"] == 5 << 19
     assert wan["minimum_launch_availability_bytes"] - local["minimum_launch_availability_bytes"] == 5 << 19
+    assert wan["launch_shortfall_at_policy_floor_bytes"] == 568_512_770
     assert wan["admission_eligible"] is False
 
 

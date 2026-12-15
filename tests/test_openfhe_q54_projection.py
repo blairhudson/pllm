@@ -523,7 +523,15 @@ def test_q54_rounding_checks_projection_and_repack_drops():
     assert "inputs[baby] = drop(std::move(gamma), gamma_towers, *rounding);" in HELPER
     assert "outputs[tile] = drop(std::move(sum), dense_towers, *rounding);" in HELPER
     assert "return drop(std::move(repeated), q54_project::routes.at(static_cast<std::size_t>(lane)).towers, rounding);" in HELPER
-    assert "return drop(std::move(score), towers, rounding);" in HELPER
+    prefix = HELPER.split(" attention_prefix(", 1)[1].split("\n    }", 1)[0]
+    assert re.findall(r"clone_and_drop\((\w+), q54_project::(\w+), rounding\)", prefix) == [
+        ("key", "projected_towers"), ("value", "value_mask_towers"),
+    ]
+    clone = HELPER.split(" clone_and_drop(const ", 1)[1].split("\n    }", 1)[0]
+    assert clone.count("drop(") == 1
+    assert clone.index("resident->Clone()") < clone.index("&original.GetValues()[0] != &copy.GetValues()[0]") < (
+        clone.index("drop(std::move(clone), towers, rounding)")
+    ) < clone.rindex("check(resident, towers, 2, big(towers))")
     checked_drop = HELPER.split("Ciphertext<DCRTPoly> drop(Ciphertext<DCRTPoly>", 1)[1].split(
         "void check_centered_rounding(", 1
     )[0]
@@ -551,8 +559,6 @@ def test_q54_repack_preserves_modeled_scale_and_drop_order():
     assert "check(trimmed, route.towers, 1, scale(projected_towers))" in HELPER
     assert HELPER.index("auto term = multiply(input, mask") < HELPER.index("term = rotate(term,")
     assert HELPER.index("add(sum, rotate(sum, repack_rotations[3]") < HELPER.index("drop_repack(")
-    assert "auto score = resident->Clone();" in HELPER
-    assert "&original.GetValues()[0] != &copy.GetValues()[0]" in HELPER
 
     public = qkv.parameters.public_profile()
     for towers in (46, 45, 44, 25):
@@ -574,28 +580,31 @@ def test_q54_repack_retires_tiles_and_spends_previous_raw_kv_before_append():
         "projection.repack(tiles, Lane::Key);",
         "projection.repack(tiles, Lane::Value);",
         "tiles[1].reset();",
-        "projection.drop_repack(std::move(value_append), Lane::Value, *rounding)",
         "auto slot = std::move(raw_kv_);",
         "require(slot != nullptr,",
         "slot->take_raw_kv(q54_binding(q54_generated_plan_digest, epoch, phase - 1, kind))",
-        "projection.append_raw_kv(raw_key, value, std::move(key_append), std::move(value_append));",
-        "projection.key_for_score(raw_key, *rounding);",
+        "projection.append_raw_kv(raw_key, raw_value, std::move(key_append), std::move(value_append));",
+        "projection.attention_prefix(raw_key, raw_value, *rounding);",
+        "rounding.reset();",
+        "if (phase + 1 < two_decode_phases) {",
         "q54_binding(q54_generated_plan_digest, epoch, phase, kind)",
-        "slot->seal_raw_kv(raw_key, value);",
-        "raw_kv_ = std::move(slot);",
+        "next->seal_raw_kv(raw_key, raw_value);",
         "raw_key.reset();",
-        "return {{std::move(query0), std::move(query1)}, {std::move(score_key), std::move(value), {}}};",
+        "raw_value.reset();",
+        "raw_kv_ = std::move(next);",
+        "return {{std::move(query0), std::move(query1)}, {std::move(score_key), std::move(attention_value), {}}};",
     ]
     assert [repack_body.index(step) for step in steps] == sorted(repack_body.index(step) for step in steps)
     assert "constexpr auto kind = Q54Custody::Kind::RawKv;" in repack_body
     assert "if (phase != 0) {" in repack_body
-    assert "if (phase + 1 < two_decode_phases) {" in repack_body
+    assert repack_body.count("projection.drop_repack(") == 2
+    assert repack_body.count("projection.attention_prefix(") == 1
     assert "prefix + (kind == Q54Custody::Kind::Kv || kind == Q54Custody::Kind::RawKv)" in PROVIDER
     assert "require(kv_.empty() && !raw_kv_" in EVALUATOR
     assert "kv_.abort();\n            raw_kv_.reset();" in EVALUATOR
     assert "add(key, std::move(key_append), q54_project::projected_towers);" in HELPER
-    assert "add(value, std::move(value_append), q54_project::value_mask_towers - 1, 1);" in HELPER
-    assert "require(lane != q54_project::Lane::Key," in HELPER
+    assert "add(value, std::move(value_append), q54_project::value_mask_towers);" in HELPER
+    assert "require(lane == q54_project::Lane::Query0 || lane == q54_project::Lane::Query1," in HELPER
 
 
 @pytest.mark.parametrize("rows,prefix", qkv.U.TWO_DECODE_SHAPES)

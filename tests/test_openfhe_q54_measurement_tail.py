@@ -27,9 +27,9 @@ def reservations():
 def test_three_phase_backing_and_disk_census(events):
     report = model.replay(events)
     assert [phase.shape for phase in report.phases] == [(4, 4), (1, 5), (1, 6)]
-    assert [phase.ciphertext_disk_peak for phase in report.phases] == [226492448, 293601336, 276824128]
+    assert [phase.ciphertext_disk_peak for phase in report.phases] == [228_589_600, 295_698_488, 278_921_280]
     assert (report.ciphertext_disk_peak, report.final_reply_bytes, report.disk_bytes, report.key_read_bytes) == (
-        293601336, 201326664, 3194788891, 11173625856,
+        295_698_488, 201_326_664, 3_196_886_043, 11_173_625_856,
     )
     for phase in report.phases:
         assert not phase.violations
@@ -49,6 +49,20 @@ def test_three_phase_backing_and_disk_census(events):
         assert phase.represented.bytes == (
             phase.heads[0].simultaneous_bytes + 6 * model.rms.KEY_COEFFICIENT_BYTES
         )
+
+
+def test_raw_prefix_repack_fits_existing_split_reservations(reservations):
+    disk, limits, _ = reservations
+    reports = model.repack.replay(raw_prefix=True)
+    assert [phase.shape for phase in reports] == [(4, 4), (1, 5), (1, 6)]
+    for phase in reports:
+        assert phase.spool_peak == disk["ciphertext_spools"]["raw_kv"]
+        assert phase.tower_peak == 274
+        assert 2 * phase.tower_peak * model.LIMB <= limits.live
+        assert phase.peaks.arithmetic <= limits.arithmetic
+        assert max(phase.peaks.hybrid, phase.peaks.key_import) <= limits.shared
+        assert not phase.strict_fits
+        assert phase.split_fits
 
 
 def test_separate_arithmetic_and_hybrid_caps_at_same_event(events, reservations):

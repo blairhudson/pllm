@@ -188,7 +188,7 @@ public:
     Q54CiphertextCustody& operator=(const Q54CiphertextCustody&) = delete;
 
     // Seal before moving the sole R20 owner into RMS, or before retiring the
-    // sole K43/V24 or raw K44/V24 owners. All originals must have expired
+    // sole K43/V24 or raw K44/2 and V25/2 owners. All originals must have expired
     // before loading. The caller still owns evaluation-stage ordering.
     void seal_residual(const Ciphertext& residual);
     void seal_kv(const Ciphertext& key, const Ciphertext& value);

@@ -21,6 +21,13 @@ For each malformed V24 (scale and coefficient equal to the modulus), both
 records pass digest preflight. The test observes sole K43 ownership inside
 quarantine and weak-owner expiry on unwind, with neither member returned.
 
+Mode 8 also exercises the raw degree-two K44/V25 pair in its own v2
+digest domain. The records occupy 92,274,696 and 52,428,808 bytes in order.
+The fixture checks round trips, rejects a reduced V24, swapped or aliased
+owners, and checks quarantine on malformed V25 and between-pass mutation.
+These controls require a fresh linked run; the original result below
+predates the raw pair.
+
 ## Linked result
 
 The separately reviewed exclusive Darwin arm64 run at `c69b2efd` exited zero

@@ -997,7 +997,8 @@ for both queries and resident score K/V. Each head burns its claim
 before checking ownership and advances only after projection succeeds.
 Head 0 checks the sibling query; head 1 checks the projection produced
 by head 0. After both heads finish, the modeled path retires live K/V
-before reading Skip. Only sealed raw K44/V24 can cross phases. The
+before reading Skip. Only sealed raw K44/V25 can cross phases; the
+K43/V24 attention copies are rounded once per accumulated prefix. The
 returned residual is checked at Q20 and bound to the Source and Skip
 digests. This source path does not establish live ciphertext accuracy
 or completion of the 15-stage key retirement barrier.
@@ -1524,8 +1525,11 @@ unreduced native64 OpenFHE 1.6.1 install. Add
 the repository root with a fresh private `$run`, absolute `$probe` and
 the [pinned generated provider plan](q54_custody_test.md#dormant-generated-continuation-plan).
 To create just that plan, use the first Python command below; the supervisor
-generates the client fixture in memory. Launch requires at least
-9,381,477,904 B free plus inactive and 3 GiB free on the scratch device.
+generates the client fixture in memory. With raw K44/V25 custody, launch
+requires at least 9,384,099,344 B free plus inactive and 3 GiB free on the
+scratch device. The extra V tower adds 2 MiB to the cache and 2.5 MiB to
+the guarded peak (now 8,058,659,810 B). The encrypted results above predate
+this change.
 
 ```sh
 umask 077
@@ -1588,6 +1592,6 @@ were empty. The report is `target/q54-wan.5XF8gkoh/comparison.json`.
 To reproduce, use the [Darwin instructions](#reproduce-on-darwin-arm64)
 with a fresh run directory and `timeout=2700, wan=True` in the comparison
 call. The 5 MiB pipe allowance raises the launch requirement to
-9,384,099,344 B free plus inactive. In addition to the numerical and
+9,386,720,784 B free plus inactive with raw K44/V25 custody. In addition to the numerical and
 resource checks, require `wan_emulation.enforced`, verified conservation
 and the exact directional totals above.

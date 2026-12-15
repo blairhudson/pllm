@@ -1199,7 +1199,7 @@ struct CustodyRecord {
     RecordHash hash(const Q54CustodyBinding& binding) const {
         const bool raw_kv = kind == Custody::Kind::RawKv;
         auto hash = raw_kv
-            ? RecordHash("pllm/openfhe/q54-local-raw-kv-custody/v1")
+            ? RecordHash("pllm/openfhe/q54-local-raw-kv-custody/v2")
             : RecordHash("pllm/openfhe/q54-local-ciphertext-custody/v1");
         hash.update(binding.plan.data(), binding.plan.size());
         hash.update(binding.epoch.data(), binding.epoch.size());
@@ -1275,12 +1275,11 @@ std::vector<CustodyRecord> custody_layout(const Custody::Context& context, Custo
     };
     if (kind == Custody::Kind::Residual) {
         add(CustodyRole::Residual, 20);
+    } else if (kind == Custody::Kind::RawKv) {
+        add(CustodyRole::Key, 44, 2);
+        add(CustodyRole::Value, 25, 2);
     } else {
-        if (kind == Custody::Kind::RawKv) {
-            add(CustodyRole::Key, 44, 2);
-        } else {
-            add(CustodyRole::Key, 43);
-        }
+        add(CustodyRole::Key, 43);
         add(CustodyRole::Value, 24);
     }
     return layout;
@@ -1736,17 +1735,19 @@ void check_q54_ciphertext_custody(const Custody::Context& context, const std::st
         (key_survives ? key : value).reset();
         refuses([&] { slot.take_kv(kv); }, "wrong, empty or spent Q54 custody load");
     }
-    for (const std::string fault : {"none", "scale", "noncanonical"}) {
-        Custody slot(context, kv, Custody::Kind::Kv);
-        slot.seal_kv(make(kv_layout[0], 11), make(kv_layout[1], 13));
+    using Kind = Custody::Kind;
+    const auto check_pair_codec = [&](Kind kind, const auto& layout, auto seal, auto take,
+                                      uint32_t key_towers, uint32_t value_towers, const std::string& fault) {
+        Custody slot(context, kv, kind);
+        (slot.*seal)(make(layout[0], 11), make(layout[1], 13));
         const auto fd = fileno(slot.file_.get());
+        const auto& value = layout[1];
+        const auto cap = value.scratch.offset + value.scratch.length;
         std::array<Custody::Ciphertext, 2> outputs;
         if (fault != "none") {
-            const auto& value = kv_layout[1];
-            const auto cap = value.scratch.offset + value.scratch.length;
             check(fseeko(slot.file_.get(), value.scratch.offset, SEEK_SET) == 0, "cannot seek Q54 value fixture");
-            // A matching fixture digest lets both records pass preflight; V24
-            // then fails its codec after K43 has been decoded into quarantine.
+            // Both records pass digest preflight. V then fails its codec
+            // after K has been decoded into quarantine.
             auto fixture = make(value, 13);
             if (fault == "noncanonical") {
                 auto& last = fixture->GetElements().back().GetAllElements().back();
@@ -1761,33 +1762,38 @@ void check_q54_ciphertext_custody(const Custody::Context& context, const std::st
             size_t decoded = 0;
             std::weak_ptr<lbcrypto::CiphertextImpl<DCRTPoly>> key;
             slot.on_decode_ = [&](size_t i, const Custody::Ciphertext& member) {
-                check(i == 0 && decoded == 0 && member.use_count() == 1, "Q54 K43 was not held in quarantine");
+                check(i == 0 && decoded == 0 && member.use_count() == 1, "Q54 key was not held in quarantine");
                 key = member;
                 ++decoded;
             };
-            refuses([&] { outputs = slot.take_kv(kv); },
+            refuses([&] { outputs = (slot.*take)(kv); },
                     fault == "scale" ? "Q54 custody scale word differs" : "noncanonical evaluation key coefficient");
             check(decoded == 1 && key.expired() && !outputs[0] && !outputs[1],
-                  "failed Q54 value did not destroy K43 quarantine with zero release");
+                  "failed Q54 value did not destroy key quarantine with zero release");
         } else {
-            check_wire(fd, kv_layout[0], 43, 11);
-            check_wire(fd, kv_layout[1], 24, 13);
-            outputs = slot.take_kv(kv);
-            check_parity(kv_layout[0], outputs[0], 11);
-            check_parity(kv_layout[1], outputs[1], 13);
+            struct stat info;
+            check(fstat(fd, &info) == 0 && info.st_size == static_cast<off_t>(cap),
+                  "Q54 pair scratch length differs");
+            check_wire(fd, layout[0], key_towers, 11);
+            check_wire(fd, layout[1], value_towers, 13);
+            outputs = (slot.*take)(kv);
+            check_parity(layout[0], outputs[0], 11);
+            check_parity(layout[1], outputs[1], 13);
         }
         check_closed(fd);
-        refuses([&] { slot.take_kv(kv); }, "wrong, empty or spent Q54 custody load");
-    }
+        refuses([&] { (slot.*take)(kv); }, "wrong, empty or spent Q54 custody load");
+    };
 
-    using Kind = Custody::Kind;
     const auto raw = custody_layout(context, Kind::RawKv);
     const auto crypto = std::dynamic_pointer_cast<lbcrypto::CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     check(raw.size() == 2 &&
+              raw[0].role == CustodyRole::Key && raw[1].role == CustodyRole::Value &&
               raw[0].basis->GetParams().size() == 44 && raw[0].level == 10 && raw[0].degree == 2 &&
               scale_word(raw[0].scale) == scale_word(crypto->GetScalingFactorRealBig(10)) &&
-              raw[1].basis->GetParams().size() == 24 && raw[1].level == 30 && raw[1].degree == 1 &&
-              scale_word(raw[1].scale) == scale_word(crypto->GetScalingFactorReal(30)),
+              raw[1].basis->GetParams().size() == 25 && raw[1].level == 29 && raw[1].degree == 2 &&
+              scale_word(raw[1].scale) == scale_word(crypto->GetScalingFactorRealBig(29)) &&
+              raw[0].scratch.offset == 0 && raw[0].scratch.length == 92'274'696 &&
+              raw[1].scratch.offset == 92'274'696 && raw[1].scratch.length == 52'428'808,
           "wrong Q54 raw KV layout");
     for (const auto& member : raw) {
         // Hold all metadata and bytes fixed while changing the custody domain.
@@ -1800,15 +1806,30 @@ void check_q54_ciphertext_custody(const Custody::Context& context, const std::st
         legacy_hash.update(bytes.data(), bytes.size());
         check(raw_hash.finish() != legacy_hash.finish(), "Q54 raw KV member reused a legacy digest");
     }
+    for (const std::string fault : {"none", "scale", "noncanonical"}) {
+        check_pair_codec(Kind::Kv, kv_layout, &Custody::seal_kv, &Custody::take_kv, 43, 24, fault);
+        check_pair_codec(Kind::RawKv, raw, &Custody::seal_raw_kv, &Custody::take_raw_kv, 44, 25, fault);
+    }
     {
         Custody slot(context, kv, Kind::RawKv);
         slot.seal_raw_kv(make(raw[0], 17), make(raw[1], 19));
         const auto fd = fileno(slot.file_.get());
-        check_wire(fd, raw[0], 44, 17);
-        check_wire(fd, raw[1], 24, 19);
-        const auto outputs = slot.take_raw_kv(kv);
-        check_parity(raw[0], outputs[0], 17);
-        check_parity(raw[1], outputs[1], 19);
+        std::array<std::weak_ptr<lbcrypto::CiphertextImpl<DCRTPoly>>, 2> quarantined;
+        size_t decoded = 0;
+        slot.after_verify_ = [&](int current) {
+            check(current == fd && decoded == 0, "Q54 raw pair mutation did not occur between passes");
+            flip_byte(fd, raw[1].scratch.offset + raw[1].scratch.length - 8);
+        };
+        slot.on_decode_ = [&](size_t i, const Custody::Ciphertext& member) {
+            check(i < quarantined.size() && i == decoded && member.use_count() == 1,
+                  "Q54 raw pair was not held in quarantine");
+            quarantined[i] = member;
+            ++decoded;
+        };
+        std::array<Custody::Ciphertext, 2> outputs;
+        refuses([&] { outputs = slot.take_raw_kv(kv); }, "private scratch record digest mismatch");
+        check(decoded == 2 && quarantined[0].expired() && quarantined[1].expired() && !outputs[0] && !outputs[1],
+              "failed Q54 raw pair did not destroy quarantine with zero release");
         check_closed(fd);
         refuses([&] { slot.take_raw_kv(kv); }, "wrong, empty or spent Q54 custody load");
     }
@@ -1828,9 +1849,22 @@ void check_q54_ciphertext_custody(const Custody::Context& context, const std::st
     {
         auto key = make(raw[0], 17);
         auto value = make(raw[1], 19);
+        Custody old_value(context, kv, Kind::RawKv);
+        refuses([&] { old_value.seal_raw_kv(key, make(kv_layout[1], 19)); },
+                "Q54 custody ciphertext state or tag differs");
+        refuses([&] { old_value.seal_raw_kv(key, value); }, "wrong or spent Q54 custody seal");
+        Custody swapped(context, kv, Kind::RawKv);
+        refuses([&] { swapped.seal_raw_kv(value, key); }, "Q54 custody ciphertext state or tag differs");
         const std::array<Custody::Ciphertext*, 2> originals{&key, &value};
         for (size_t member = 0; member < originals.size(); ++member) {
             const auto& original = *originals[member];
+            {
+                auto alias = original;
+                Custody slot(context, kv, Kind::RawKv);
+                refuses([&] { slot.seal_raw_kv(key, value); }, "Q54 custody requires a sole ciphertext owner");
+                alias.reset();
+                refuses([&] { slot.seal_raw_kv(key, value); }, "wrong or spent Q54 custody seal");
+            }
             for (const bool wrong_degree : {true, false}) {
                 Custody slot(context, kv, Kind::RawKv);
                 if (wrong_degree) {

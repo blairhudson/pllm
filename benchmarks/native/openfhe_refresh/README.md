@@ -102,8 +102,11 @@ burns the slot, verifies every record and file EOF, then rehashes during
 decode; a pair stays private until both records validate and the file closes.
 
 See the [generated custody checks](q54_custody_test.md) for the original
-schedule. Mode 8 keeps raw K44 instead of K43 and includes the residual in
-each reply. The 430-tower attention limit applies to the packed-plan
+schedule. Mode 8 accumulates raw degree-two K44 and V25 across appends.
+For each prefix it checks and rounds independent copies once, K then V,
+giving attention K43 and V24. Only nonfinal prefixes seal the raw pair
+(138 MiB + 16 bytes); both originals retire before attention. Each reply
+includes the residual. The 430-tower attention limit applies to the packed-plan
 parser's inventory only.
 
 ### Generated 4/1/1 private reply control (native validation pending)

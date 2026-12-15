@@ -1470,8 +1470,8 @@ def _delayed_preparation_quote(*, wan=False):
 def _delayed_live_memory_prequote(*, wan=False):
     """Reviewed generated Mode 8 budget, bound to the computed quote before replay."""
     transport_extra = _Q54_WAN_PIPE_EXTRA_BYTES if wan else 0
-    memory = refresh_memory_quote(5_624_561_664 + transport_extra, 820_269_032)
-    memory["launch_available_bytes"] = 9_381_477_904 + transport_extra * 5 // 4
+    memory = refresh_memory_quote(5_624_561_664 + transport_extra, 822_366_184)
+    memory["launch_available_bytes"] = 9_384_099_344 + transport_extra * 5 // 4
     return memory
 
 
@@ -1496,7 +1496,19 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
 
     sealed = _sealed_continuation_quote(candidate)
     frame_bytes = _q54_ciphertext_frame_bytes
-    raw_kv = frame_bytes(QKV_TOWERS) + frame_bytes(VALUE_TOWERS)  # Raw K44, not score K43.
+    mib = 1 << 20
+    raw_value_towers = VALUE_TOWERS + 1
+    raw_pair_towers = QKV_TOWERS + raw_value_towers  # K44/2 + V25/2, each with two polynomials.
+    raw_kv = frame_bytes(QKV_TOWERS) + frame_bytes(raw_value_towers)
+    # Restore overlaps the two reduced queries and both raw appends. The
+    # prefix drops overlap the same queries, both originals and either
+    # the K clone or the reduced K plus the V clone. Both originals retire
+    # before attention key import. These owners fit the existing repack
+    # coefficient reservation; codec/drop scratch uses the existing allowance.
+    raw_restore_towers = 2 * SCORE_TOWERS + 2 * raw_pair_towers
+    raw_clone_towers = 2 * SCORE_TOWERS + raw_pair_towers + max(QKV_TOWERS, SCORE_TOWERS + raw_value_towers)
+    if 2 * mib * max(raw_restore_towers, raw_clone_towers) > sealed["stage_coefficient_bytes"]["repack"]:
+        raise ValueError("generated Q54 delayed raw KV exceeds the repack coefficient reservation")
     reply_frames = tuple(map(frame_bytes, (RESIDUAL_TOWERS, tail_control.RMS_TOWERS, tail_control.TERMINAL_TOWERS)))
     residual, rms, terminal = reply_frames
     # Custody closes the old KV file before the next seal. A borrowed Q20
@@ -1540,7 +1552,6 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
     if sum(staging.values()) > sealed["common_bytes"]["client_slot_workspace"]:
         raise ValueError("generated Q54 delayed role buffers exceed the quoted allowances")
     comparison = _delayed_comparison_buffers()
-    mib = 1 << 20
     # All nine raw frames survive commit and EOF, then decode one at a time.
     # Charge one Q20, DecryptCore's four working polynomials, the full secret,
     # and the shared CRT/FFT allowance.

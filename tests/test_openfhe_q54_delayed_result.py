@@ -72,36 +72,36 @@ def test_delayed_quote_prices_spool_lifetimes_and_reply_staging(sealed_candidate
     assert quote["reply_frame_count"] == 9
     assert quote["reply_frame_bytes"] == (40 * mib + 8, 20 * mib + 8, 4 * mib + 8)
     assert quote["ciphertext_spools"] == {
-        "raw_kv": 136 * mib + 16, "residual": 40 * mib + 8, "replies": 192 * mib + 72,
+        "raw_kv": 138 * mib + 16, "residual": 40 * mib + 8, "replies": 192 * mib + 72,
     }
     assert quote["ciphertext_spool_phases"] == [
         {"prefix": 4, "live_bytes": {
-            "phase_entry": 0, "seal_raw_kv": 136 * mib + 16, "seal_residual": 176 * mib + 24,
-            "append_borrowed_residual": 216 * mib + 32, "tail_close_residual": 176 * mib + 24,
-            "append_terminal_pair": 200 * mib + 40,
+            "phase_entry": 0, "seal_raw_kv": 138 * mib + 16, "seal_residual": 178 * mib + 24,
+            "append_borrowed_residual": 218 * mib + 32, "tail_close_residual": 178 * mib + 24,
+            "append_terminal_pair": 202 * mib + 40,
         }},
         {"prefix": 5, "live_bytes": {
-            "phase_entry": 200 * mib + 40, "restore_close_raw_kv": 64 * mib + 24,
-            "seal_raw_kv": 200 * mib + 40, "seal_residual": 240 * mib + 48,
-            "append_borrowed_residual": 280 * mib + 56, "tail_close_residual": 240 * mib + 48,
-            "append_terminal_pair": 264 * mib + 64,
+            "phase_entry": 202 * mib + 40, "restore_close_raw_kv": 64 * mib + 24,
+            "seal_raw_kv": 202 * mib + 40, "seal_residual": 242 * mib + 48,
+            "append_borrowed_residual": 282 * mib + 56, "tail_close_residual": 242 * mib + 48,
+            "append_terminal_pair": 266 * mib + 64,
         }},
         {"prefix": 6, "live_bytes": {
-            "phase_entry": 264 * mib + 64, "restore_close_raw_kv": 128 * mib + 48,
+            "phase_entry": 266 * mib + 64, "restore_close_raw_kv": 128 * mib + 48,
             "discard_final_kv": 128 * mib + 48, "seal_residual": 168 * mib + 56,
             "append_borrowed_residual": 208 * mib + 64, "tail_close_residual": 168 * mib + 56,
             "append_terminal_pair": 192 * mib + 72,
         }},
     ]
-    assert quote["ciphertext_spool_live_peak"] == 280 * mib + 56
-    assert quote["allowance_bytes"]["ciphertext_spool_cache"] == 368 * mib + 96
+    assert quote["ciphertext_spool_live_peak"] == 282 * mib + 56
+    assert quote["allowance_bytes"]["ciphertext_spool_cache"] == 370 * mib + 96
     assert quote["reply_buffers"] == {"append_codec": 4096, "replay_codec": 4096, "spool_stdio": 0}
     assert quote["disk_artifact_bytes"] == {
         "keys": 9 * 296 * mib, "provider_plan": 107_584_483, "client_fixture": 196_608,
     }
-    assert quote["disk_bytes"] == 3_194_788_891
-    assert quote["conservative_disk_bytes"] == 3_194_887_194
-    assert quote["minimum_scratch_disk_bytes"] - quote["conservative_disk_bytes"] == 26_338_278
+    assert quote["disk_bytes"] == 3_196_886_043
+    assert quote["conservative_disk_bytes"] == 3_196_984_346
+    assert quote["minimum_scratch_disk_bytes"] - quote["conservative_disk_bytes"] == 24_241_126
     assert quote["client_numeric_bytes"] == 294_912
     assert quote["client_result_bytes"] == 295_008
     assert quote["client_reply_staging_bytes"] == {
@@ -135,12 +135,17 @@ def test_delayed_quote_prices_spool_lifetimes_and_reply_staging(sealed_candidate
         (136, 2 + 136 * 6 + 491_664),
     ] * 3
     assert quote["memory"]["payload_allowance_bytes"] - baseline["payload_allowance_bytes"] == (
-        123 * mib + 24 + extra
+        125 * mib + 24 + extra
     )
     memory = quote["memory"]
+    evaluation = sum(sealed["evaluation_owners"].values())
+    assert evaluation == sealed["concurrent_stage_bytes"]["evaluation"]
+    assert evaluation > max(sealed["concurrent_stage_bytes"]["key_ingress"],
+                            sum(quote["client_reply_decode_bytes"].values()) + 4 * upstream._CLIENT_PIN[0])
+    assert memory["rss_basis_bytes"] == sum(quote["common_bytes"].values()) + evaluation == 5_624_561_664
     subtotal = memory["rss_basis_bytes"] + memory["payload_allowance_bytes"]
-    assert memory["estimated_peak_bytes"] == subtotal + (subtotal + 3) // 4 == 8_056_038_370
-    assert memory["launch_available_bytes"] == 9_381_477_904
+    assert memory["estimated_peak_bytes"] == subtotal + (subtotal + 3) // 4 == 8_058_659_810
+    assert memory["launch_available_bytes"] == 9_384_099_344
     assert memory == upstream._delayed_live_memory_prequote()
     policy = ckks.ckks_resource_policy(memory)
     assert policy.ongoing_available_bytes == 1 << 30
@@ -151,9 +156,12 @@ def test_delayed_quote_prices_spool_lifetimes_and_reply_staging(sealed_candidate
     assert wan["common_bytes"] == dict(quote["common_bytes"], pipe_buffers=5 * mib)
     assert wan["preparation"] == upstream._delayed_preparation_quote(wan=True)
     assert wan["memory"] == upstream._delayed_live_memory_prequote(wan=True)
-    assert wan["memory"]["launch_available_bytes"] == 9_384_099_344
-    assert wan["memory"]["estimated_peak_bytes"] == 8_058_659_810
+    assert wan["memory"]["rss_basis_bytes"] == memory["rss_basis_bytes"] + 2 * mib
+    assert wan["memory"]["payload_allowance_bytes"] == memory["payload_allowance_bytes"]
+    assert wan["memory"]["launch_available_bytes"] == 9_386_720_784
+    assert wan["memory"]["estimated_peak_bytes"] == 8_061_281_250
     margin_inclusive = 5 * mib // 2
+    assert wan["memory"]["estimated_peak_bytes"] - memory["estimated_peak_bytes"] == margin_inclusive
     assert wan["preparation"]["memory"] == dict(
         prep["memory"],
         rss_basis_bytes=prep["memory"]["rss_basis_bytes"] + 2 * mib,
@@ -161,7 +169,7 @@ def test_delayed_quote_prices_spool_lifetimes_and_reply_staging(sealed_candidate
         estimated_peak_bytes=prep["memory"]["estimated_peak_bytes"] + margin_inclusive,
     )
     assert dict(wan, common_bytes=quote["common_bytes"], preparation=prep, memory=memory) == quote
-    assert ckks.ckks_resource_policy(wan["memory"]) == replace(policy, launch_available_bytes=9_384_099_344)
+    assert ckks.ckks_resource_policy(wan["memory"]) == replace(policy, launch_available_bytes=9_386_720_784)
 
 
 def test_delayed_preparation_refuses_short_headroom_before_generating_operands(monkeypatch):
@@ -329,7 +337,7 @@ def test_delayed_quote_refuses_underquoted_disk_and_client_staging(sealed_candid
     with pytest.raises(ValueError, match="buffers exceed the quoted allowances"):
         upstream._delayed_attention_quote(sealed_candidate, assessment_bytes=assessment_headroom + 1)
     # A floor that fits exactly until the separately staged fixture is charged.
-    monkeypatch.setattr(upstream, "TRAINED_LIVE_SCRATCH_FLOOR", 3_194_887_194 - 196_608)
+    monkeypatch.setattr(upstream, "TRAINED_LIVE_SCRATCH_FLOOR", 3_196_984_346 - 196_608)
     with pytest.raises(ValueError, match="delayed scratch estimate exceeds"):
         upstream._delayed_attention_quote(sealed_candidate)
 

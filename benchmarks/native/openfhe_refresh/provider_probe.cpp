@@ -3407,9 +3407,9 @@ constexpr Q54PhaseShape q54_phase_shape(uint16_t ordinal) {
 // Dense and repack each use one odd-root arena, separate from the RMS audit.
 // Streaming repack needs at most 220 ciphertext towers (2*44 + 3*44),
 // one plaintext, and at most 36 clear masks; V's restricted clone and
-// work terms are smaller. Deferred resident K adds one tower relative to
-// canonical Q43, and scoring needs its own Q43 copy. Admission must also
-// account for custody and key transition lifetimes.
+// work terms are smaller. At the prefix drops, both raw originals survive
+// alongside independent attention copies. Admission must also account for
+// custody and key transition lifetimes.
 namespace q54_project = pllm::openfhe::q54_projection;
 namespace q54_odd_root = pllm::openfhe::odd_root_bound;
 
@@ -3541,9 +3541,8 @@ public:
         return outputs;
     }
 
-    // The output is the repeated raw append. Drop once for each Q and V
-    // append. K may instead stay raw through addition of same-scale appends;
-    // its score operand is a separately owned copy passed to drop_repack.
+    // The output is the repeated raw append. Drop each Q immediately; K and V
+    // stay raw through addition of same-scale appends.
     Ciphertext<DCRTPoly> repack(const Tiles& tiles, q54_project::Lane lane) const {
         using namespace q54_project;
         keys_.require_projection_keys(context_, phase_, KeyStage::Repack, repack_rotations);
@@ -3604,7 +3603,8 @@ public:
 
     Ciphertext<DCRTPoly> drop_repack(Ciphertext<DCRTPoly> repeated, q54_project::Lane lane,
                                     q54_odd_root::Arena& rounding) const {
-        require(lane != q54_project::Lane::Key, "raw K append must stay undivided");
+        require(lane == q54_project::Lane::Query0 || lane == q54_project::Lane::Query1,
+                "raw KV appends must stay undivided");
         return drop(std::move(repeated), q54_project::routes.at(static_cast<std::size_t>(lane)).towers, rounding);
     }
 
@@ -3614,25 +3614,35 @@ public:
         require(static_cast<bool>(key) == (phase_ != 0) && static_cast<bool>(value) == (phase_ != 0),
                 "wrong modeled Q54 raw KV append owners");
         add(key, std::move(key_append), q54_project::projected_towers);
-        add(value, std::move(value_append), q54_project::value_mask_towers - 1, 1);
+        add(value, std::move(value_append), q54_project::value_mask_towers);
     }
 
-    Ciphertext<DCRTPoly> key_for_score(const Ciphertext<DCRTPoly>& resident, q54_odd_root::Arena& rounding) const {
-        const auto towers = q54_project::projected_towers;
-        check(resident, towers, 2, big(towers));
-        auto score = resident->Clone();
-        check(score, towers, 2, big(towers));
-        for (std::size_t component = 0; component < 2; ++component) {
-            for (uint32_t tower = 0; tower < towers; ++tower) {
-                const auto& original = resident->GetElements()[component].GetElementAtIndex(tower);
-                const auto& copy = score->GetElements()[component].GetElementAtIndex(tower);
-                require(&original.GetValues()[0] != &copy.GetValues()[0], "score K shares raw K backing");
-            }
-        }
-        return drop(std::move(score), towers, rounding);
+    std::array<Ciphertext<DCRTPoly>, 2> attention_prefix(
+        const Ciphertext<DCRTPoly>& key, const Ciphertext<DCRTPoly>& value, q54_odd_root::Arena& rounding) const {
+        keys_.require_projection_keys(context_, phase_, KeyStage::Repack, q54_project::repack_rotations);
+        auto score = clone_and_drop(key, q54_project::projected_towers, rounding);
+        auto attention_value = clone_and_drop(value, q54_project::value_mask_towers, rounding);
+        return {std::move(score), std::move(attention_value)};
     }
 
 private:
+    Ciphertext<DCRTPoly> clone_and_drop(const Ciphertext<DCRTPoly>& resident, uint32_t towers,
+                                      q54_odd_root::Arena& rounding) const {
+        check(resident, towers, 2, big(towers));
+        auto clone = resident->Clone();
+        check(clone, towers, 2, big(towers));
+        for (std::size_t component = 0; component < 2; ++component) {
+            for (uint32_t tower = 0; tower < towers; ++tower) {
+                const auto& original = resident->GetElements()[component].GetElementAtIndex(tower);
+                const auto& copy = clone->GetElements()[component].GetElementAtIndex(tower);
+                require(&original.GetValues()[0] != &copy.GetValues()[0], "Q54 attention clone shares raw KV backing");
+            }
+        }
+        auto result = drop(std::move(clone), towers, rounding);
+        check(resident, towers, 2, big(towers));
+        return result;
+    }
+
     static uint32_t level(uint32_t towers) { return q54_source_towers - towers; }
     double scale(uint32_t towers) const { return crypto_->GetScalingFactorReal(level(towers)); }
     double big(uint32_t towers) const { return crypto_->GetScalingFactorRealBig(level(towers)); }
@@ -3693,16 +3703,16 @@ private:
         return term;
     }
 
-    void add(Ciphertext<DCRTPoly>& sum, Ciphertext<DCRTPoly> term, uint32_t towers, uint32_t degree = 2) const {
-        const auto metadata = degree == 2 ? big(towers) : scale(towers);
-        check(term, towers, degree, metadata);
+    void add(Ciphertext<DCRTPoly>& sum, Ciphertext<DCRTPoly> term, uint32_t towers) const {
+        const auto metadata = big(towers);
+        check(term, towers, 2, metadata);
         if (!sum) {
             sum = std::move(term);
             return;
         }
-        check(sum, towers, degree, metadata);
+        check(sum, towers, 2, metadata);
         context_->EvalAddInPlace(sum, term);
-        check(sum, towers, degree, metadata);
+        check(sum, towers, 2, metadata);
     }
 
     const CryptoContext<DCRTPoly>& context_;
@@ -4826,7 +4836,6 @@ private:
         auto key_append = projection.repack(tiles, Lane::Key);
         auto value_append = projection.repack(tiles, Lane::Value);
         tiles[1].reset();
-        value_append = projection.drop_repack(std::move(value_append), Lane::Value, *rounding);
 
         const auto phase = lineage.phase;
         const auto& epoch = lineage.session.confirmed.tag;
@@ -4837,20 +4846,20 @@ private:
             require(slot != nullptr, "missing or spent Q54 raw KV pair");
             resident = slot->take_raw_kv(q54_binding(q54_generated_plan_digest, epoch, phase - 1, kind));
         }
-        auto& [raw_key, value] = resident;
-        projection.append_raw_kv(raw_key, value, std::move(key_append), std::move(value_append));
-        auto score_key = projection.key_for_score(raw_key, *rounding);
+        auto& [raw_key, raw_value] = resident;
+        projection.append_raw_kv(raw_key, raw_value, std::move(key_append), std::move(value_append));
+        auto [score_key, attention_value] = projection.attention_prefix(raw_key, raw_value, *rounding);
         rounding.reset();
+        std::unique_ptr<Q54Custody> next;
         if (phase + 1 < two_decode_phases) {
-            auto slot = std::make_unique<Q54Custody>(
+            next = std::make_unique<Q54Custody>(
                 context_, q54_binding(q54_generated_plan_digest, epoch, phase, kind), kind);
-            // Custody records both originals. Only V remains live for this
-            // phase; the next take checks it has expired before decoding.
-            slot->seal_raw_kv(raw_key, value);
-            raw_kv_ = std::move(slot);
+            next->seal_raw_kv(raw_key, raw_value);
         }
         raw_key.reset();
-        return {{std::move(query0), std::move(query1)}, {std::move(score_key), std::move(value), {}}};
+        raw_value.reset();
+        raw_kv_ = std::move(next);
+        return {{std::move(query0), std::move(query1)}, {std::move(score_key), std::move(attention_value), {}}};
     }
 
     template <typename ReadSkip>
