@@ -4144,6 +4144,7 @@ void check_refusals(const char* plan_path, const char* client_path, const Crypto
 
 #include "q54_parser_delayed_reply.inc"
 #include "q54_parser_refined.inc"
+#include "q54_parser_k4_sealed.inc"
 
 }  // namespace
 
@@ -4154,6 +4155,7 @@ int main(int argc, char** argv) {
     const bool reordered = argc == 4 && selector == "check_generated_q54_reordered_value_parser";
     const bool refined = argc == 3 && selector == "check_generated_q54_refined_parser";
     const bool refined_k4 = argc == 3 && selector == "check_generated_q54_refined_k4_parser";
+    const bool k4_sealed = argc == 3 && selector == "check_generated_q54_k4_sealed_parser";
     const bool refined_k1_alignment = argc == 3 && selector == "check_generated_q54_refined_k1_rms_alignment";
     const bool refined_k4_alignment = argc == 3 && selector == "check_generated_q54_refined_k4_rms_alignment";
     const bool drop = argc == 3 && selector == "check_generated_q54_public_centered_drop";
@@ -4196,7 +4198,7 @@ int main(int argc, char** argv) {
     const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
     const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
     const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
-    if (!parser && !delayed && !reordered && !refined && !refined_k4 && !refined_k1_alignment &&
+    if (!parser && !delayed && !reordered && !refined && !refined_k4 && !k4_sealed && !refined_k1_alignment &&
             !refined_k4_alignment && !drop && !ssa3_drop && !ssa15_rotation && !ssa15_allocations &&
             !modeled_rotations && !modeled_allocations && !product_allocations && !split_product && !odd_root && !value_masks &&
             !rms_alignment && !rms_rounding && !rms_allocations && !raw_prefix_allocations && !registry_allocations &&
@@ -4207,6 +4209,7 @@ int main(int argc, char** argv) {
                      "       q54-parser check_generated_q54_reordered_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_refined_parser REFINED_PLAN\n"
                      "       q54-parser check_generated_q54_refined_k4_parser REFINED_K4_PLAN\n"
+                     "       q54-parser check_generated_q54_k4_sealed_parser K4_SEALED_PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_refined_k1_rms_alignment REFINED_PLAN\n"
                      "       q54-parser check_generated_q54_refined_k4_rms_alignment REFINED_K4_PLAN\n"
                      "       q54-parser check_generated_q54_public_centered_drop PROVIDER_PLAN\n"
@@ -4257,6 +4260,8 @@ int main(int argc, char** argv) {
                 check_q54_reordered_parser(argv[2], argv[3], context);
             } else if (refined || refined_k4) {
                 check_q54_refined_parser(argv[2], context, refined_k4);
+            } else if (k4_sealed) {
+                check_q54_k4_sealed_parser(argv[2], context);
             } else if (refined_k1_alignment || refined_k4_alignment) {
                 check_q54_refined_rms_alignment(argv[2], context, refined_k4_alignment ? q54_refined_k4 : q54_refined_k1);
             } else if (drop) {

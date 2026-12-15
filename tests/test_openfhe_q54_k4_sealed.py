@@ -1,7 +1,9 @@
 """Offline wire checks for the generated-only Q54 K4 PRE64 split."""
 
+import re
 from dataclasses import replace
 from hashlib import blake2b, sha256
+from pathlib import Path
 from struct import pack
 
 import numpy as np
@@ -14,6 +16,17 @@ from examples.benchmarks import openfhe_six_row_observer as observer
 _K4 = dict(tail_profile=upstream.TailProfile.CONTINUATION_PRE64, refined=True, refined_rms=True, rms_rescale=4)
 _CLEAR_MANIFEST = b"pllm/ckks-fixed-continuation-pre64-refined-rms-k4-generated-clear/v1\0"
 _SEALED_MANIFEST = b"pllm/ckks-fixed-continuation-pre64-refined-rms-k4-generated-sealed/v1\0"
+_NATIVE = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
+
+
+def _native_pin(source, name):
+    match = re.search(rf'{name}\[\]\s*=\s*"([0-9a-f]{{64}})"', source)
+    assert match is not None
+    return match[1]
+
+
+def _digest(data):
+    return blake2b(data, digest_size=32).hexdigest()
 
 
 @pytest.fixture(scope="module")
@@ -26,8 +39,10 @@ def k4(operands):
     return upstream._checked_generated_candidate(*operands, rms_rescale=4)
 
 
-def test_generated_k4_split_seals_exact_clear_body_and_preserves_fixture(k4, operands):
+def test_generated_k4_split_seals_exact_clear_body_and_preserves_fixture(k4, operands, tmp_path_factory):
+    """Emit the pinned provider-only input for check_generated_q54_k4_sealed_parser."""
     provider, fixture = upstream.generated_k4_sealed_continuation()
+    native = (_NATIVE / "q54_parser_k4_sealed.inc").read_text()
     clear = memoryview(k4.wire)
     sealed = memoryview(provider)
     assert clear[:len(_CLEAR_MANIFEST)] == _CLEAR_MANIFEST
@@ -36,7 +51,11 @@ def test_generated_k4_split_seals_exact_clear_body_and_preserves_fixture(k4, ope
     assert sha256(clear).hexdigest() == "ab05b17a02d86efb4440b2a33d9003d6643bf23c3844fc9c3688db39e357a2ba"
     assert len(sealed) == 107_290_886
     assert sha256(sealed).hexdigest() == "3081d61d21e1a61e657fb7646b489f9f95eb3c4031f668ec5c1505846174efea"
-    assert blake2b(sealed, digest_size=32).hexdigest() == "5fbca9e65fca10b78efd2cd6ab5c5c297c99cd5a74065704300edfac809e965c"
+    assert _digest(sealed) == _native_pin(native, "q54_k4_sealed_pin") == (
+        "5fbca9e65fca10b78efd2cd6ab5c5c297c99cd5a74065704300edfac809e965c"
+    )
+    assert f'q54_k4_sealed_manifest[] = "{_SEALED_MANIFEST[:-1].decode()}";' in native
+    assert f"q54_k4_sealed_bytes = {len(sealed)};" in native
 
     header = pack("<4H", 54, 20, 42, 0) + bytes.fromhex(operands[1].sha256)
     clear_pos, sealed_pos = len(_CLEAR_MANIFEST), len(_SEALED_MANIFEST)
@@ -44,6 +63,7 @@ def test_generated_k4_split_seals_exact_clear_body_and_preserves_fixture(k4, ope
     clear_pos += len(header)
     sealed_pos += len(header)
     expected_fixture = []
+    gammas, diagonals = [], []
     for ordinal, ((rows, prefix), (source, rms, qkv, attention, skip)) in enumerate(
         zip(upstream.TWO_DECODE_SHAPES, k4.phases, strict=True)
     ):
@@ -54,9 +74,23 @@ def test_generated_k4_split_seals_exact_clear_body_and_preserves_fixture(k4, ope
         assert clear[clear_pos:clear_pos + upstream.SLOTS * 8] == skip
         clear_pos += len(skip)
         expected_fixture.extend((source.astype("<f8", copy=False).tobytes(), skip))
+        gammas.append(_digest(rms[-upstream.SLOTS * 8:]))
+        diagonal_bytes = 2 * upstream.TILE_WIDTH**2 * rows * 8
+        assert len(qkv) - diagonal_bytes == 2 * upstream.SLOTS * 8
+        diagonals.append(_digest(memoryview(qkv)[:diagonal_bytes]))
+    rounding = (_NATIVE / "q54_rms_rounding.h").read_text()
+    for name, pins in (("gamma_pins", gammas), ("diagonal_pins", diagonals)):
+        match = re.search(rf"{name}\{{\{{(.*?)\}}\}};", rounding, re.S)
+        assert match is not None
+        assert re.findall(r'"([0-9a-f]{64})"', match[1]) == pins
     assert clear[clear_pos:] == sealed[sealed_pos:]
+    tail = k4.tail_plan.wire()
     assert sealed[sealed_pos:sealed_pos + len(k4.output)] == k4.output
-    assert sealed[sealed_pos + len(k4.output):] == k4.tail_plan.wire()
+    assert sealed[sealed_pos + len(k4.output):] == tail
+    assert f"q54_k4_tail_bytes = {len(tail)};" in native
+    assert _digest(k4.output) == _native_pin(native, "q54_k4_output_pin")
+    assert _digest(tail) == _native_pin(native, "q54_k4_tail_pin")
+    assert sha256(tail).hexdigest() == upstream._CONTINUATION_TAIL
     assert fixture == b"".join(expected_fixture)
     assert len(fixture) == 196_608
     assert sha256(fixture).hexdigest() == "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745"
@@ -67,9 +101,12 @@ def test_generated_k4_split_seals_exact_clear_body_and_preserves_fixture(k4, ope
     with pytest.raises(ValueError, match="provider plan pin differs"):
         upstream._require_generated_payload(changed_provider, upstream._RESCALED_RMS_PROVIDER_PIN, "provider plan")
     del changed_provider
+    (tmp_path_factory.getbasetemp() / "provider-k4-sealed.plan").write_bytes(provider)
     del provider, sealed
 
     legacy = upstream._checked_generated_candidate(*operands)
+    assert k4.output == legacy.output
+    assert tail == legacy.tail_plan.wire()
     legacy_plan, legacy_fixture = upstream._split_generated_candidate(legacy)
     assert legacy_fixture == fixture
     assert legacy_plan.startswith(upstream._SEALED_MANIFEST)
