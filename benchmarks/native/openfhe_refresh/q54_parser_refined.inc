@@ -160,8 +160,31 @@ void check_q54_refined_rms(const PackedPlan& plan, const CryptoContext<DCRTPoly>
             "wrong refined Q54 RMS ordered drop census");
 }
 
+using Q54K4AttentionOrder = std::array<uint16_t, 143>;
+
+Q54K4AttentionOrder q54_k4_attention_order() {
+    // The refined quadratic factors fit in serialized order; the legacy
+    // peak-shaving permutation applies to a different branch.
+    Q54K4AttentionOrder order{};
+    std::iota(order.begin(), order.end(), 3);
+    return order;
+}
+
+constexpr std::array<Q54AttentionAlignment, 8> q54_k4_attention_alignments{{
+    {25, 16, 42, 41}, {36, 28, 40, 39}, {69, 66, 36, 35}, {76, 74, 34, 33},
+    {90, 86, 32, 31}, {103, 101, 30, 28}, {117, 113, 27, 26}, {129, 103, 27, 24},
+}};
+constexpr std::array<Q54AttentionRotation, 27> q54_k4_attention_rotations{{
+    {4, 1, 32}, {6, 1, 64}, {8, 1, 64}, {9, 1, 64}, {11, 1, 256}, {13, 1, 512}, {15, 2, 512},
+    {17, 1, 4}, {19, 1, 4}, {20, 1, 4}, {22, 4, 4}, {57, 1, 4}, {59, 1, 4}, {60, 1, 4}, {62, 4, 4},
+    {77, 1, 4}, {79, 1, 4}, {80, 1, 4}, {82, 4, 4}, {104, 1, 4}, {106, 1, 4}, {107, 1, 4},
+    {109, 4, 4}, {130, 1, 4}, {132, 1, 4}, {133, 1, 4}, {135, 4, 4},
+}};
+
 void check_q54_refined_attention(const PackedPlan& plan) {
     using Op = PackedOp;
+    require(plan.steps.size() == Q54K4AttentionOrder{}.size() && plan.uses.size() == plan.steps.size() + 3,
+            "wrong refined Q54 attention shape");
     const auto step_at = [&](uint16_t ssa) -> const PackedStep& { return plan.steps.at(ssa - 3); };
     const auto require_node = [&](uint16_t ssa, Q54AttentionNode expected, const char* diagnostic) {
         const auto& step = step_at(ssa);
@@ -202,47 +225,22 @@ void check_q54_refined_attention(const PackedPlan& plan) {
                 std::all_of(plain.begin(), plain.end(), [](double v) { return v == 1.8795172847491508; }),
             "wrong refined Q54 value scalar payload");
     require(generated_digest(graph) == q54_refined_attention_graph_pin,
-            "wrong refined Q54 attention SSA schedule");
+             "wrong refined Q54 attention SSA schedule");
+}
 
-    std::vector<Q54AttentionState> owners{{43, 1}, {43, 1}, {24, 1}};
-    Q54AttentionState weight_fork{};
-    for (uint16_t ssa = 3; ssa < plan.uses.size(); ++ssa) {
-        const auto& step = step_at(ssa);
-        auto state = ssa == value ? weight_fork : owners.at(step.left);
-        if (is_binary(step.op)) {
-            const auto rhs = owners.at(step.rhs);
-            require(state.degree == rhs.degree && (state.towers == rhs.towers || state.degree == 1),
-                    "wrong refined Q54 attention operand state");
-            state.towers = std::min(state.towers, rhs.towers);
-        }
-        const bool product = step.op == Op::Multiply || step.op == Op::MultiplySlots;
-        if (product) {
-            require(state.degree == 1, "wrong refined Q54 attention product input");
-            ++state.degree;
-        }
-        const bool raw = ssa <= 23 || (weight <= ssa && ssa <= 110) || (value <= ssa && ssa <= 136);
-        require(!raw || state == Q54AttentionState{step.towers + 1, 2}, "wrong refined Q54 attention raw state");
-        if (ssa == 18) {
-            require(owners[16] == Q54AttentionState{43, 2}, "wrong refined Q54 score fork state");
-            owners[16] = {42, 1};  // Mean branch has its own raw owner by now.
-        }
-        if (ssa == 110) {
-            require(owners[weight] == Q54AttentionState{28, 2}, "wrong refined Q54 weight fork state");
-            weight_fork = {27, 1};  // Separate edge to the sole V consumer.
-        }
-        if ((product && !raw) || ssa == 23 || ssa == 110 || ssa == 136) {
-            --state.towers;
-            --state.degree;
-        }
-        require(state == (raw && ssa != 23 && ssa != 110 && ssa != 136
-                              ? Q54AttentionState{step.towers + 1, 2} : Q54AttentionState{step.towers, 1}),
-                "wrong refined Q54 attention output state");
-        owners.push_back(state);
-    }
-    require(owners[weight] == Q54AttentionState{28, 2} && weight_fork == Q54AttentionState{27, 1} &&
-                owners[136] == Q54AttentionState{23, 1} && owners[143] == Q54AttentionState{23, 1} &&
-                owners[144] == Q54AttentionState{22, 1} && owners[145] == Q54AttentionState{21, 1},
-            "wrong refined Q54 attention final cuts");
+Q54ReorderedAttention remap_q54_k4_delayed_attention(const PackedPlan& canonical, const Q54K4AttentionOrder& order) {
+    require(order == q54_k4_attention_order(), "wrong refined Q54 attention execution order");
+    check_q54_refined_attention(canonical);
+    return remap_q54_attention_schedule(canonical, order, 129, true,
+                                        q54_k4_attention_alignments, q54_k4_attention_rotations);
+}
+
+void admit_q54_k4_delayed_attention(const Q54ReorderedAttention& attention) {
+    const auto order = q54_k4_attention_order();
+    require(attention.modeled.size() == order.size(), "wrong refined Q54 modeled attention admission layout");
+    require(admit_q54_attention_schedule(attention, order, 0, {1, 2}, q54_block.score_towers()) == 313 &&
+                admit_q54_attention_schedule(attention, order, 1, {1, 2}, q54_block.residual_towers()) == 290,
+            "wrong refined Q54 modeled attention tower peak");
 }
 
 PackedPlan read_q54_refined_program(const std::string& bytes, const CryptoContext<DCRTPoly>& context,
@@ -265,7 +263,8 @@ PackedPlan read_q54_refined_program(const std::string& bytes, const CryptoContex
     if (rms) {
         check_q54_refined_rms(plan, context, profile, alignments);
     } else {
-        check_q54_refined_attention(plan);
+        // Both refined fixtures pin identical attention; K4 changes only RMS.
+        admit_q54_k4_delayed_attention(remap_q54_k4_delayed_attention(plan, q54_k4_attention_order()));
     }
     return plan;
 }
@@ -400,6 +399,38 @@ void check_q54_refined_parser(const char* path, const CryptoContext<DCRTPoly>& c
     expect_refusal(context, "generated packed operation count differs",
                    [&] { read_q54_refined_program(rms, context, other, true); });
     auto attention = bytes.substr(header + phase_header + profile.rms_bytes, q54_refined_attention_bytes);
+    if (rescaled) {
+        const auto canonical = read_q54_refined_program(attention, context, profile, false);
+        const auto order = q54_k4_attention_order();
+        auto wrong_order = order;
+        std::rotate(wrong_order.begin() + 31, wrong_order.begin() + 43, wrong_order.begin() + 45);
+        expect_refusal(context, "wrong refined Q54 attention execution order", [&] {
+            remap_q54_k4_delayed_attention(canonical, wrong_order);
+        });
+        expect_refusal(context, "wrong generated Q54 value length", [&] {
+            remap_q54_delayed_attention(canonical, q54_reordered_attention_order(), true);
+        });
+        auto extra_use = canonical;
+        ++extra_use.uses.at(103);
+        expect_refusal(context, "wrong Q54 reordered attention uses", [&] {
+            remap_q54_k4_delayed_attention(extra_use, order);
+        });
+        auto wrong_rotation = q54_k4_attention_rotations;
+        wrong_rotation.back() = {135, 1, 16};
+        expect_refusal(context, "wrong Q54 modeled attention physical rotation", [&] {
+            remap_q54_attention_schedule(canonical, order, 129, true, q54_k4_attention_alignments, wrong_rotation);
+        });
+        auto wrong_alignment = q54_k4_attention_alignments;
+        wrong_alignment.back() = {129, 103, 28, 24};
+        expect_refusal(context, "wrong Q54 modeled attention alignment", [&] {
+            remap_q54_attention_schedule(canonical, order, 129, true, wrong_alignment, q54_k4_attention_rotations);
+        });
+        auto missing_fork = remap_q54_k4_delayed_attention(canonical, order);
+        missing_fork.post_drops.at(110 - 3).clone = false;
+        expect_refusal(context, "wrong Q54 modeled attention admission drop schedule", [&] {
+            admit_q54_k4_delayed_attention(missing_fork);
+        });
+    }
     expect_refusal(context, eof_error, [&] { read_q54_refined_program(attention + '\0', context, profile, false); });
     attention.pop_back();
     expect_refusal(context, "short packed plan", [&] { read_q54_refined_program(attention, context, profile, false); });

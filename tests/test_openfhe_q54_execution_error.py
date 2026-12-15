@@ -113,8 +113,9 @@ def test_changed_key_ownership_source_refuses():
 
 
 @pytest.mark.parametrize("before,after,region", [
-    ("|| ssa == 133;", "|| ssa == 132;", "remap_q54_delayed_attention"),
-    ("drop = ssa == 110;", "drop = ssa == 109;", "remap_q54_delayed_attention"),
+    ("order, 126, modeled", "order, 125, modeled", "remap_q54_delayed_attention"),
+    ("value_cut = value_start + 7", "value_cut = value_start + 6", "remap_q54_attention_schedule"),
+    ("drop = ssa == 110;", "drop = ssa == 109;", "remap_q54_attention_schedule"),
     ("case 110: return {103, true};", "case 110: return {103, false};", "Q54AttentionState"),
     ("{103, 101, 30, 28}", "{103, 101, 30, 29}", "check_q54_modeled_attention_scales"),
     ("&attention_.post_drops", "nullptr", "Q54ModeledAttention"),
@@ -126,7 +127,8 @@ def test_changed_key_ownership_source_refuses():
     ("cv[0] += ba[0];", "cv[0] += ba[1];", "Q54AttentionState"),
     ("split_q54_product_relinearize(result, registered.front());", "", "evaluate_packed_plan"),
     ("order.begin() + 43", "order.begin() + 42", "q54_reordered_attention_order"),
-    ("held.size() == 2", "held.size() == 1", "admit_q54_reordered_attention"),
+    ("held.size() == 2", "held.size() == 1", "admit_q54_attention_schedule"),
+    ("head, held, sibling_towers);", "head, held, 0);", "admit_q54_reordered_attention"),
     ("head * head_coefficients", "0 * head_coefficients", "accumulate_attention_output"),
     ("projection->SetScalingFactor(scale);", "projection->SetScalingFactor(1);", "add_attention_residual"),
     ("inputs[1].use_count() == 2", "inputs[1].use_count() == 3", "Q54DelayedValueAttention"),

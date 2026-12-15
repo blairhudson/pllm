@@ -49,7 +49,7 @@ OPENFHE = "b59e1f291965f14fbee5172cd83a20f5b856204f"
 _NATIVE = Path(__file__).resolve().parents[2] / "benchmarks/native/openfhe_refresh"
 # Delayed RMS and the projection/repack bridge retain Q54's ring and
 # distribution. Pin whole bytes to catch macros outside the matched context.
-_PROVIDER_SHA256 = "9f72fb248e02acd97b1edcbec6b8c4d239b5ba7a712b96cc375a6f84d6370777"
+_PROVIDER_SHA256 = "9498424a1887fa003ddc674be5619e4bff406ce4f3ddb02cf3a9f9492b3f8e40"
 
 
 def check_source(provider, readme):

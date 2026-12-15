@@ -713,6 +713,9 @@ private:
     friend void check_stage_key_faults(const CryptoContext<DCRTPoly>&, const PrivateKey<DCRTPoly>&);
     friend class GeneratedQ54Evaluator;
     friend class Q54ModeledAttention;
+#if defined(PLLM_OPENFHE_Q54_PARSER_TEST) && defined(PLLM_OPENFHE_Q54_ALLOCATIONS)
+    friend struct Q54RegistryAllocationProbe;
+#endif
 
     void require_attention_phase(const CryptoContext<DCRTPoly>& context, unsigned phase) const {
         constexpr auto stages = static_cast<unsigned>(KeyStage::Count);
@@ -4108,37 +4111,30 @@ constexpr std::array<Q54AttentionRotation, 27> q54_attention_rotations{{
     {109, 4, 4}, {127, 1, 4}, {129, 1, 4}, {130, 1, 4}, {132, 4, 4},
 }};
 
-Q54ReorderedAttention remap_q54_delayed_attention(const PackedPlan& canonical, const Q54AttentionOrder& order,
-                                                   bool modeled = false) {
-    check_generated_q54_value_suffix(canonical);
-    if (modeled) {
-        require(order == q54_reordered_attention_order(), "wrong Q54 modeled attention execution order");
-        const auto graph_matches = [&](const auto& graph, uint16_t start) {
-            return std::equal(graph.begin(), graph.end(), canonical.steps.begin() + start - 3,
-                [](const auto& node, const auto& step) {
-                    return node == Q54AttentionNode{step.op, step.left, step.rhs};
-                });
-        };
-        require(graph_matches(q54_score_graph, 3), "wrong Q54 modeled score graph");
-        require(graph_matches(q54_weight_graph, 103), "wrong Q54 modeled weight graph");
-    }
-    for (const auto ssa : {46, 47}) {
-        const auto& add = canonical.steps.at(ssa - 3);
-        require(add.op == PackedOp::Add && add.left == (ssa == 46 ? 29 : 46) &&
-                    add.rhs == (ssa == 46 ? 31 : 33) && add.coefficients.empty(),
-                "wrong Q54 reordered attention branch");
-    }
-    require(order.back() == 138, "wrong Q54 reordered attention terminal");
-    Q54ReorderedAttention result{{{}, std::vector<uint32_t>(139)},
+// Profiles check their canonical graph and execution order before scheduling.
+// The same ledger checks the legacy and refined modeled states.
+template <std::size_t Operations, std::size_t Alignments, std::size_t Rotations>
+Q54ReorderedAttention remap_q54_attention_schedule(
+    const PackedPlan& canonical, const std::array<uint16_t, Operations>& order,
+    uint16_t value_start, bool modeled,
+    const std::array<Q54AttentionAlignment, Alignments>& alignments,
+    const std::array<Q54AttentionRotation, Rotations>& rotations) {
+    static_assert(Operations > 0 && Operations <= std::numeric_limits<uint16_t>::max() - 2);
+    constexpr auto terminal = Operations + 2;
+    const auto value_cut = value_start + 7;
+    require(canonical.steps.size() == Operations && canonical.uses.size() == terminal + 1,
+             "wrong Q54 reordered attention shape");
+    require(order.back() == terminal, "wrong Q54 reordered attention terminal");
+    Q54ReorderedAttention result{{{}, std::vector<uint32_t>(terminal + 1)},
         {q54_block.score_towers(), q54_block.score_towers(), q54_block.value_towers()}, {}, {}, {}};
-    std::vector<Q54AttentionState> states{{43, 1}, {43, 1}, {24, 1}};
-    auto next_alignment = q54_attention_alignments.begin();
-    auto next_rotation = q54_attention_rotations.begin();
-    std::array<int, 139> remap;
+    std::vector<Q54AttentionState> states{{result.towers[0], 1}, {result.towers[1], 1}, {result.towers[2], 1}};
+    auto next_alignment = alignments.begin();
+    auto next_rotation = rotations.begin();
+    std::array<int, terminal + 1> remap;
     remap.fill(-1);
     std::iota(remap.begin(), remap.begin() + 3, 0);
     for (const auto ssa : order) {
-        require(ssa >= 3 && ssa <= 138 && remap[ssa] == -1, "wrong Q54 reordered attention permutation");
+        require(ssa >= 3 && ssa <= terminal && remap[ssa] == -1, "wrong Q54 reordered attention permutation");
         auto step = canonical.steps[ssa - 3];
         const auto move_operand = [&](uint16_t operand) {
             require(operand < remap.size() && remap[operand] >= 0, "wrong Q54 reordered attention dependency");
@@ -4152,8 +4148,8 @@ Q54ReorderedAttention remap_q54_delayed_attention(const PackedPlan& canonical, c
             raw_towers = std::min(raw_towers, result.towers[step.rhs]);
         }
         const bool product = step.op == PackedOp::Multiply || step.op == PackedOp::MultiplySlots;
-        bool drop = (product && ssa != 126) || ssa == 133;
-        uint32_t raw_run = ssa >= 126 && ssa <= 133 ? 24 : 0;
+        bool drop = (product && ssa != value_start) || ssa == value_cut;
+        uint32_t raw_run = ssa >= value_start && ssa <= value_cut ? 24 : 0;
         if (modeled) {
             if (ssa <= 23) {
                 raw_run = 43;
@@ -4170,7 +4166,7 @@ Q54ReorderedAttention remap_q54_delayed_attention(const PackedPlan& canonical, c
                 if (left.towers != right.towers) {
                     const auto& node = canonical.steps[ssa - 3];
                     const auto source = left.towers > right.towers ? node.left : node.rhs;
-                    require(left.degree == 1 && next_alignment != q54_attention_alignments.end() &&
+                    require(left.degree == 1 && next_alignment != alignments.end() &&
                                 *next_alignment == Q54AttentionAlignment{ssa, source,
                                     std::max(left.towers, right.towers), raw_towers},
                             "wrong Q54 modeled attention alignment");
@@ -4179,7 +4175,7 @@ Q54ReorderedAttention remap_q54_delayed_attention(const PackedPlan& canonical, c
             }
             if (step.op == PackedOp::Rotate) {
                 const auto count = physical_rotation_count(step.rhs, true);
-                require(next_rotation != q54_attention_rotations.end() &&
+                require(next_rotation != rotations.end() &&
                             *next_rotation == Q54AttentionRotation{ssa, count, step.rhs / count} &&
                             step.rhs % count == 0, "wrong Q54 modeled attention physical rotation");
                 ++next_rotation;
@@ -4193,7 +4189,7 @@ Q54ReorderedAttention remap_q54_delayed_attention(const PackedPlan& canonical, c
             result.modeled.push_back({ssa, left, right, raw, output});
             states.push_back(output);
             // SSA103's slot is recycled only after its window uses finish.
-            // The fork is a separate allocation with the remaining SSA126 use.
+            // The fork is a separate allocation with the remaining W*V use.
             const auto post = q54_attention_post_drop(ssa);
             result.post_drops.push_back(post);
             if (post.operand) {
@@ -4216,22 +4212,52 @@ Q54ReorderedAttention remap_q54_delayed_attention(const PackedPlan& canonical, c
         result.plan.steps.push_back(std::move(step));
     }
     if (modeled) {
-        require(next_alignment == q54_attention_alignments.end() && next_rotation == q54_attention_rotations.end(),
-                "incomplete Q54 modeled attention alignment or rotation schedule");
+        require(next_alignment == alignments.end() && next_rotation == rotations.end(),
+                 "incomplete Q54 modeled attention alignment or rotation schedule");
+        require(states.back() == Q54AttentionState{q54_block.residual_towers() + 1, 1},
+                "wrong Q54 modeled attention terminal state");
+    }
+    for (std::size_t ssa = 0; ssa < remap.size(); ++ssa) {
+        require(canonical.uses[ssa] == result.plan.uses[remap[ssa]], "wrong Q54 reordered attention uses");
     }
     return result;
 }
 
-uint32_t admit_q54_reordered_attention(const Q54ReorderedAttention& attention, uint16_t head,
-                                        std::initializer_list<uint16_t> held, uint32_t sibling_towers) {
+Q54ReorderedAttention remap_q54_delayed_attention(const PackedPlan& canonical, const Q54AttentionOrder& order,
+                                                   bool modeled = false) {
+    check_generated_q54_value_suffix(canonical);
+    if (modeled) {
+        require(order == q54_reordered_attention_order(), "wrong Q54 modeled attention execution order");
+        const auto graph_matches = [&](const auto& graph, uint16_t start) {
+            return std::equal(graph.begin(), graph.end(), canonical.steps.begin() + start - 3,
+                [](const auto& node, const auto& step) {
+                    return node == Q54AttentionNode{step.op, step.left, step.rhs};
+                });
+        };
+        require(graph_matches(q54_score_graph, 3), "wrong Q54 modeled score graph");
+        require(graph_matches(q54_weight_graph, 103), "wrong Q54 modeled weight graph");
+    }
+    for (const auto ssa : {46, 47}) {
+        const auto& add = canonical.steps.at(ssa - 3);
+        require(add.op == PackedOp::Add && add.left == (ssa == 46 ? 29 : 46) &&
+                    add.rhs == (ssa == 46 ? 31 : 33) && add.coefficients.empty(),
+                 "wrong Q54 reordered attention branch");
+    }
+    return remap_q54_attention_schedule(canonical, order, 126, modeled,
+                                        q54_attention_alignments, q54_attention_rotations);
+}
+
+template <std::size_t Operations>
+uint32_t admit_q54_attention_schedule(const Q54ReorderedAttention& attention,
+                                      const std::array<uint16_t, Operations>& order, uint16_t head,
+                                      std::initializer_list<uint16_t> held, uint32_t sibling_towers) {
     require(head < 2 && held.size() == 2 && *held.begin() == 1 && *(held.begin() + 1) == 2 &&
                 sibling_towers == (head == 0 ? q54_block.score_towers() : q54_block.residual_towers()),
-            "wrong Q54 reordered attention coowners");
+             "wrong Q54 reordered attention coowners");
     // Held inputs are charged once via the incoming tower inventory, then
     // kept past last SSA use. The sibling is a distinct external owner.
     require(attention.modeled.empty() == attention.post_drops.empty(), "wrong Q54 modeled attention admission layout");
     if (!attention.modeled.empty()) {
-        const auto order = q54_reordered_attention_order();
         require(attention.modeled.size() == order.size() && attention.post_drops.size() == order.size(),
                 "wrong Q54 modeled attention admission layout");
         for (std::size_t i = 0; i < order.size(); ++i) {
@@ -4242,9 +4268,14 @@ uint32_t admit_q54_reordered_attention(const Q54ReorderedAttention& attention, u
         }
     }
     const PackedAttentionAllocation allocation{sibling_towers, attention.pre_drop_extra,
-                                               attention.modeled.empty() ? nullptr : &attention.post_drops};
+                                                attention.modeled.empty() ? nullptr : &attention.post_drops};
     return admit_packed_liveness(attention.plan, attention.towers, 3, 2, q54_block, UnaryMode::None,
-                                 0, 0, {136}, held, &allocation);
+                                 0, 0, {Operations}, held, &allocation);
+}
+
+uint32_t admit_q54_reordered_attention(const Q54ReorderedAttention& attention, uint16_t head,
+                                        std::initializer_list<uint16_t> held, uint32_t sibling_towers) {
+    return admit_q54_attention_schedule(attention, q54_reordered_attention_order(), head, held, sibling_towers);
 }
 
 // Only the generated evaluator can invoke this arithmetic, inside a live
