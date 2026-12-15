@@ -130,9 +130,11 @@ def _state_commitment(salt, logits, caches):
 
 
 @pytest.mark.parametrize("fault", [
-    None, "eos", "missing_layer", "extra_layer", "duplicate_layer", "wrong_heads",
+    None, "eos", "grow_key", "grow_value", "grow_both",
+    "missing_layer", "extra_layer", "duplicate_layer", "wrong_heads",
     "wrong_width", "wrong_rank", "wrong_dtype", "wrong_at_sample", "saved_prompt",
-    "reordered_prompt",
+    "reordered_prompt", "stale_at_sample", "changed_before_decode",
+    "changed_key_prefix", "changed_value_prefix", "changed_snapshot",
 ])
 def test_cold_audit_binds_declared_kv_and_forwarded_prompt(monkeypatch, fault):
     """Drive the real audit, sampler, snapshot and eviction hooks with synthetic state."""
@@ -155,6 +157,7 @@ def test_cold_audit_binds_declared_kv_and_forwarded_prompt(monkeypatch, fault):
     }
     runtime.layers = len(geometry)
     runtime.position = 0
+    runtime.caches = []
     runtime.shared_kv = {}
     runtime.rng = np.random.default_rng()
     runtime.bundle = SimpleNamespace(privacy={})
@@ -166,16 +169,37 @@ def test_cold_audit_binds_declared_kv_and_forwarded_prompt(monkeypatch, fault):
         _response_cache_order=[],
     )
 
+    grow_key = fault in ("grow_key", "grow_both")
+    grow_value = fault in ("grow_value", "grow_both")
+    forwarded_positions = []
+
     def forward(runtime, ids, *, final_logits_only=False):
-        first = runtime.position == 0
+        position = runtime.position
+        forwarded_positions.append(position)
+        first = position == 0
         runtime.position += ids.size
-        runtime.caches = []
-        for heads, width in geometry:
-            key = np.empty((8, heads, width), dtype=np.float32)
-            value = np.empty_like(key)
-            key[:runtime.position] = 1
-            value[:runtime.position] = 2
-            runtime.caches.append(LayerCache(key, value, runtime.position))
+        if first:
+            for layer, (heads, width) in enumerate(geometry):
+                key_capacity = runtime.position if layer == 0 and grow_key else 8
+                value_capacity = runtime.position if layer == 1 and grow_value else 8
+                key = np.full((key_capacity, heads, width), -1, dtype=np.float32)
+                value = np.full((value_capacity, heads, width), -2, dtype=np.float32)
+                runtime.caches.append(LayerCache(key, value, position))
+        for layer, cache in enumerate(runtime.caches):
+            for kind in ("key", "value"):
+                array = getattr(cache, kind)
+                if array.shape[0] < runtime.position:
+                    # Repack only the backing that needs growth, with different
+                    # strides and different inactive bytes.
+                    grown = np.full((9, array.shape[1], 2 * array.shape[2]), -3, dtype=np.float32)
+                    grown = grown[..., ::2]
+                    grown[:position] = array[:position]
+                    setattr(cache, kind, grown)
+                    array = grown
+                rows = np.arange(position, runtime.position, dtype=np.float32)
+                offset = 10 * layer + (100 if kind == "value" else 0)
+                array[position:runtime.position] = rows[:, None, None] + offset
+            cache.length = runtime.position
         if not first:
             # A self-consistent snapshot and a mutated live layer count cannot
             # substitute for the bound graph's declaration of all cache owners.
@@ -195,19 +219,33 @@ def test_cold_audit_binds_declared_kv_and_forwarded_prompt(monkeypatch, fault):
                 runtime.caches[0].value = runtime.caches[0].value[..., None]
             elif fault == "wrong_dtype":
                 runtime.caches[0].key = runtime.caches[0].key.astype(np.float64)
+            elif fault == "changed_key_prefix":
+                runtime.caches[0].key[0] = runtime.caches[0].key[1]
+            elif fault == "changed_value_prefix":
+                runtime.caches[1].value[2] = runtime.caches[1].value[0]
         selected = 0 if fault == "eos" else 3
         logits = np.zeros((1 if final_logits_only else ids.size, 5), dtype=np.float32)
         logits[:, 2 if first else selected] = 1
         return logits
 
     monkeypatch.setattr(SemanticDecoderRuntime, "_forward", forward)
+    expected_rows = []
 
     def run():
         logits = runtime._forward(np.asarray(prompt, dtype=np.int64), final_logits_only=True)[-1]
+        expected_rows.append(_state_commitment(salt, logits, runtime.caches))
         first = runtime.sample(logits)
+        if fault == "changed_before_decode":
+            runtime.caches[1].value[0] = runtime.caches[1].value[1]
+        key, value = runtime.caches[0].key, runtime.caches[1].value
         logits = runtime._forward(np.asarray([first], dtype=np.int64))[-1]
+        assert (runtime.caches[0].key is not key) == grow_key
+        assert (runtime.caches[1].value is not value) == grow_value
         if fault == "wrong_at_sample":
             runtime.caches[0].value = runtime.caches[0].value[:, :1]
+        elif fault == "stale_at_sample":
+            runtime.caches[1].value[3] = runtime.caches[1].value[2]
+        expected_rows.append(_state_commitment(salt, logits, runtime.caches))
         final = runtime.sample(logits)
         emitted, pending = ([first], []) if fault == "eos" else ([first, final], [final])
         saved_ids = [*prompt, *emitted]
@@ -215,9 +253,11 @@ def test_cold_audit_binds_declared_kv_and_forwarded_prompt(monkeypatch, fault):
             saved_ids[1] = 0
         if fault == "reordered_prompt":
             saved_ids[0], saved_ids[1] = saved_ids[1], saved_ids[0]
+        snapshot = MaskedTransformerClientRuntime.snapshot(runtime)
+        if fault == "changed_snapshot":
+            snapshot.caches[0].key[3] = snapshot.caches[0].key[2]
         client._transformer_conversations["response"] = _TransformerConversationState(
-            "fixture", "fixture", saved_ids, "", MaskedTransformerClientRuntime.snapshot(runtime),
-            logits.copy(), pending,
+            "fixture", "fixture", saved_ids, "", snapshot, logits.copy(), pending,
         )
         RuntimeClient.evict_response(client, "response")
         generation = {"response_status": "completed" if fault == "eos" else "incomplete"}
@@ -229,17 +269,21 @@ def test_cold_audit_binds_declared_kv_and_forwarded_prompt(monkeypatch, fault):
         }]}
 
     with response_state_audit(salt) as records:
-        if fault not in (None, "eos"):
+        if fault not in (None, "eos", "grow_key", "grow_value", "grow_both"):
             with pytest.raises(TargetUnavailable, match="^response_state_audit_incomplete$") as failure:
                 records._run_cold_response(salt, 2, run)
             assert failure.value.status == "failed" and failure.value.details == {}
-            expected_selections = 2 if fault in {"saved_prompt", "reordered_prompt"} else 1
+            expected_selections = 2 if fault in {"saved_prompt", "reordered_prompt", "changed_snapshot"} else 1
             assert len(records[0]["selections"]) == expected_selections
+            assert forwarded_positions == ([0] if fault == "changed_before_decode" else [0, 3])
         else:
             records._run_cold_response(salt, 2, run)
             first, final = records[0]["selections"]
+            assert forwarded_positions == [0, 3]
             assert first["cache_lengths"] == [3, 3] and final["cache_lengths"] == [4, 4]
             assert final["checked_values"] == 5 + 2 * 4 * (2 * 4 + 1 * 8)
+            for row, expected in zip((first, final), expected_rows, strict=True):
+                assert {key: row[key] for key in expected} == expected
             assert set(records[0]) == {
                 "sampler_seed", "temperature", "numeric_body_fingerprint",
                 "cryptographic_randomness_frozen", "selections", "failed",
@@ -484,5 +528,6 @@ def test_cold_response_greedy_trajectory(tmp_path, monkeypatch, family, fault):
         ((first_selected, second_selected), (second_selected,),
          {key: second[key] for key in expected_state[1]}),
     ]
-    # Only the independent full-prefix replay catches this same-length value fault.
+    # Continuity cannot prove correctness of a newly appended row already stale
+    # at the forward boundary; the independent full-prefix replay catches it.
     assert (second["logits_and_active_kv"] == expected_state[1]["logits_and_active_kv"]) is (fault != "stale_kv")

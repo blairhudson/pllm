@@ -49,21 +49,26 @@ def _array(digest, array):
         digest.update(chunk.tobytes())
 
 
-def _logits_commitment(salt, logits):
-    digest = hmac.new(salt, b"pllm.response-forward-logits.v1\0", hashlib.sha256)
+def _full_state_seed(salt, logits):
+    digest = hmac.new(salt, b"pllm.response-full-state.v1\0", hashlib.sha256)
     _array(digest, logits)
-    return digest.hexdigest()
+    return digest
+
+
+def _extend_kv_commitment(digest, caches, *, prefix=None):
+    checked = 0
+    for cache in caches:
+        length = cache.length if prefix is None else prefix
+        for array in (cache.key[:length], cache.value[:length]):
+            _array(digest, array)
+            checked += array.size
+    return checked
 
 
 def _full_state_commitment(salt, logits, caches):
-    digest = hmac.new(salt, b"pllm.response-full-state.v1\0", hashlib.sha256)
-    _array(digest, logits)
-    checked = logits.size
-    for cache in caches:
-        for array in (cache.key[:cache.length], cache.value[:cache.length]):
-            _array(digest, array)
-            checked += array.size
-    return digest.hexdigest(), checked
+    digest = _full_state_seed(salt, logits)
+    checked = _extend_kv_commitment(digest, caches)
+    return digest.hexdigest(), logits.size + checked
 
 
 class _GkmRequestAudit:
@@ -264,9 +269,10 @@ def response_state_audit(salt, *, runtime_kind=None):
             if logits.shape != (int(runtime.cfg["vocab_size"]),) or not np.isfinite(logits).all():
                 raise TargetUnavailable("state_audit_requires_bounded_greedy_full_kv")
             if trajectory is not None:
-                trajectory.before_sample(runtime, logits)
+                digest, checked = trajectory.before_sample(runtime, logits)
+            else:
+                digest, checked = _full_state_commitment(salt, logits, runtime.caches)
             expected = int(np.argmax(logits))
-            digest, checked = _full_state_commitment(salt, logits, runtime.caches)
             lengths = [cache.length for cache in runtime.caches]
             before = _commit(salt, runtime.rng.bit_generator.state)
             token = original(runtime, logits, **kwargs)
@@ -326,7 +332,7 @@ class _SemanticAuditRecords(list):
 
 
 class _ColdSemanticTrajectory:
-    """Check phase transitions with scalar geometry and salted token commitments."""
+    """Bind phase transitions with scalar geometry and keyed state commitments."""
 
     def __init__(self, salt, limit):
         if type(limit) is not int or not 1 <= limit <= MAX_SELECTIONS:
@@ -335,7 +341,9 @@ class _ColdSemanticTrajectory:
         self.limit = limit
         self.runtime = None
         self.position = 0
-        self.forward_logits = None
+        self.awaiting_sample = False
+        self.state_seed = None
+        self.state_commitment = None
         self.prompt_count = 0
         self.prompt_commitment = None
         self.kv_geometry = {}
@@ -388,7 +396,7 @@ class _ColdSemanticTrajectory:
                 self.reject()
 
     def before_forward(self, runtime, ids, *, continuation=False, **_):
-        if (self.failed or self.terminal or self.forward_logits is not None
+        if (self.failed or self.terminal or self.awaiting_sample
                 or continuation or runtime.position != self.position):
             self.reject()
         if self.runtime is None:
@@ -398,26 +406,47 @@ class _ColdSemanticTrajectory:
             self.prompt_count = int(ids.size)
             self.prompt_commitment = self._commit_prompt(ids)
             self._bind_kv_geometry(runtime)
-        elif (self.runtime() is not runtime or ids.shape != (1,)
-                or _commit(self.salt, int(ids[0])) != self.feedback):
-            self.reject()
+        else:
+            if (self.runtime() is not runtime or ids.shape != (1,)
+                    or _commit(self.salt, int(ids[0])) != self.feedback):
+                self.reject()
+            self._require_full_kv(runtime.caches, runtime.shared_kv)
+            self._require_preserved_prefix(runtime.caches, self.position)
         self.feedback = None
 
+    def _require_preserved_prefix(self, caches, position):
+        # Start from the previous logits hash state, so the same commitment can
+        # check the prior active rows without retaining logits or cache arrays.
+        digest = self.state_seed.copy()
+        _extend_kv_commitment(digest, caches, prefix=position)
+        if not hmac.compare_digest(digest.hexdigest(), self.state_commitment):
+            self.reject()
+
     def after_forward(self, runtime, count, logits, *, final_logits_only):
+        previous_position = self.position
         self.position += count
         rows = 1 if final_logits_only else count
         if runtime.position != self.position or logits.shape != (rows, int(runtime.cfg["vocab_size"])):
             self.reject()
         self._require_full_kv(runtime.caches, runtime.shared_kv)
-        self.forward_logits = _logits_commitment(self.salt, logits[-1])
+        if previous_position:
+            self._require_preserved_prefix(runtime.caches, previous_position)
+        self.state_seed = _full_state_seed(self.salt, logits[-1])
+        digest = self.state_seed.copy()
+        _extend_kv_commitment(digest, runtime.caches)
+        self.state_commitment = digest.hexdigest()
+        self.awaiting_sample = True
 
     def before_sample(self, runtime, logits):
-        if (self.failed or self.forward_logits is None or self.runtime() is not runtime
-                or runtime.position != self.position
-                or _logits_commitment(self.salt, logits) != self.forward_logits):
+        if (self.failed or not self.awaiting_sample or self.runtime() is not runtime
+                or runtime.position != self.position):
             self.reject()
         self._require_full_kv(runtime.caches, runtime.shared_kv)
-        self.forward_logits = None
+        digest, checked = _full_state_commitment(self.salt, logits, runtime.caches)
+        if not hmac.compare_digest(digest, self.state_commitment):
+            self.reject()
+        self.awaiting_sample = False
+        return digest, checked
 
     def after_sample(self, rows, eos):
         self.eos = eos
