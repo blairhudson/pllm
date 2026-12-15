@@ -147,12 +147,18 @@ echo "PASS $1"
     return tool
 
 
-def test_benchmark_check_cli_shared_input_and_retirement(check_tool, isolated_scope, capsys):
+def test_benchmark_check_cli_shared_input_and_retirement(check_tool, isolated_scope, capsys, monkeypatch):
     from pllm._cli.app import main
 
     root = check_tool.parent
     target = root / "checks.py"
-    target.write_text(f"""from pllm.metrics import BenchmarkCheck, BenchmarkChecks, BenchmarkResourcePolicy
+    monkeypatch.syspath_prepend(str(root))
+    (root / "generated_control.py").write_text("""import json, os
+from pathlib import Path
+assert Path.cwd().samefile(os.environ["TMPDIR"])
+print(json.dumps({"threads": int(os.environ["OMP_NUM_THREADS"])}))
+""")
+    target.write_text(f"""from pllm.metrics import BenchmarkCheck, BenchmarkChecks, BenchmarkResourcePolicy, PythonModuleCheck
 from pathlib import Path
 def prepare(needed):
     assert needed == {{"input"}}
@@ -160,6 +166,7 @@ def prepare(needed):
     yield "input", b"shared"
 suite = BenchmarkChecks((
     BenchmarkCheck("first", "fixture", ("input",)),
+    PythonModuleCheck("generated", "generated_control"),
     BenchmarkCheck("second", "fixture", ("input",), lambda data: {{"value": int(data)}}),
     BenchmarkCheck("excluded", "missing", ("other",)),
 ), BenchmarkResourcePolicy(**{policy().to_spec()!r}), 0, prepare)
@@ -169,7 +176,7 @@ suite = BenchmarkChecks((
     with pytest.raises(SystemExit):
         main(args + ["--dry-run"])
     assert "PYTHON_TRUST_REQUIRED" in capsys.readouterr().err
-    args += ["--trust-python"]
+    args += ["--trust-python", "--only", "generated"]
     main(args + ["--dry-run"])
     preview = json.loads(capsys.readouterr().out)["data"]
     assert preview["dry_run"] and not target.with_suffix(".prepared").exists()
@@ -177,9 +184,27 @@ suite = BenchmarkChecks((
     result = json.loads(capsys.readouterr().out)["data"]
     assert not result["dry_run"] and target.with_suffix(".prepared").exists()
     assert result["checks"] == [{"name": "first", "measurements": {}},
+                                {"name": "generated", "measurements": {"threads": 1}},
                                 {"name": "second", "measurements": {"value": 42}}]
     assert result["resource_quote"]["checks"] == preview["checks"]
     assert result["resource_policy"]["first_failure"] is None
+    assert isolated_scope["_CONTROLLED_ENTRY"] is None
+    assert not list(root.glob("pllm-check-*"))
+
+
+@pytest.mark.parametrize("output", [
+    '[]', '{"x": NaN}', '{"x": 1e400}', '{"n": {"x": 1, "x": 2}}', '{}\n{}', '{} trailing',
+    '{"x": "' + 'x' * 262144 + '"}',
+], ids=["array", "nan", "overflow", "duplicate", "multiple", "extra", "oversized"])
+def test_module_check_rejects_invalid_metrics(check_tool, isolated_scope, monkeypatch, output):
+    from pllm.metrics import BenchmarkChecks, PythonModuleCheck, benchmark_check
+
+    root = check_tool.parent
+    monkeypatch.syspath_prepend(str(root))
+    (root / "bad_control.py").write_text(f"print({output!r})\n")
+    suite = BenchmarkChecks((PythonModuleCheck("bad", "bad_control"),), policy(), 0)
+    with pytest.raises(RuntimeError, match="bad failed"):
+        benchmark_check(suite, scratch_dir=root)
     assert isolated_scope["_CONTROLLED_ENTRY"] is None
     assert not list(root.glob("pllm-check-*"))
 

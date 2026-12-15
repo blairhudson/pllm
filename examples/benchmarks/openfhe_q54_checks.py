@@ -2,7 +2,7 @@
 from collections import Counter
 from struct import pack
 
-from pllm.metrics import BenchmarkCheck, BenchmarkChecks
+from pllm.metrics import BenchmarkCheck, BenchmarkChecks, PythonModuleCheck
 
 from examples.benchmarks import openfhe_ckks_continuation as ckks
 from examples.benchmarks import openfhe_fixed_upstream as upstream
@@ -147,4 +147,17 @@ checks = BenchmarkChecks(
     }),
     minimum_scratch_disk_bytes=ckks.TRAINED_LIVE_SCRATCH_FLOOR,
     prepare=_prepare,
+)
+
+
+post_rms = BenchmarkChecks(
+    checks=tuple(
+        PythonModuleCheck(name, f"examples.benchmarks.openfhe_post_rms_{name}")
+        for name in (
+            "domain_control", "replacement_control", "mixed_control", "single_distractor",
+            "energy_bands", "band_label_control", "private_blend", "range_reduction", "gamma_order",
+        )
+    ),
+    resource_policy=checks.resource_policy,
+    minimum_scratch_disk_bytes=checks.minimum_scratch_disk_bytes,
 )

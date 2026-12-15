@@ -1221,11 +1221,13 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   2,223 operations and 19 → 5 towers, exceeding the operation cap and
   leaving too few towers for the frozen MLP. If the narrow domain is
   ruled out, the broad interval needs a different schedule or refresh
-  contract; it is not a drop-in profile. Run the generated comparison:
+  contract; it is not a drop-in profile. Run all nine generated post-RMS
+  controls from the checkout with an existing `target/` directory, or
+  select this comparison with `--only domain_control`:
 
   ```sh
-  PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
-    "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_rms_domain_control
+  PYTHONPATH=python:. .venv/bin/python -m pllm benchmark check \
+    examples.benchmarks.openfhe_q54_checks:post_rms --trust-python --format json
   ```
 
   **Replacement control after the repeated-token refusal.** The retained
@@ -1270,12 +1272,7 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   endpoints and margin, inactive lanes, independent high-precision
   oracle, terminal-only decryption, and unchanged resource/error gates.
   Mixed-token certification remains independent. Reproduce the
-  checkpoint-free comparison with:
-
-  ```sh
-  PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
-    "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_rms_replacement_control
-  ```
+  checkpoint-free comparison with `--only replacement_control`.
 
   **Mixed causal rows: exact discriminator.** Write `r_i = s_i +
   Σ_h O_h v_i` for the repeated residual and `d_h = Σ_{j<t}
@@ -1310,12 +1307,7 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   minimum and maximum are `0.000256` and `0.281506`;
   each end has a witness outside the target for the entire error ball.
   This shows why the repeated result cannot imply general containment;
-  it establishes no trained-model extrema. Reproduce with:
-
-  ```sh
-  PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
-    "$PYTHON_BIN" -m examples.benchmarks.openfhe_post_rms_mixed_control
-  ```
+  it establishes no trained-model extrema. Reproduce with `--only mixed_control`.
 
   **Single-distractor screen, pending separate checkpoint admission.**
   The existing verified-descriptor stream now supports retaining an internal
@@ -1391,7 +1383,7 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   Keep the trained profile and resource contracts unchanged.
 
   **Wider post-RMS interval versus private selection (generated only).**
-  `python -m examples.benchmarks.openfhe_post_rms_private_blend` compares
+  `--only private_blend` compares
   `[2^-12, 3/4]` with three overlapping condition-number-20 bands.
   The single degree-440 inverse root gives `2.48e-8` maximum sampled
   relative error on 32,770 energies. On the eight existing generated
@@ -1418,7 +1410,7 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   the two constructions, not all possible range reductions.
 
   **Checkpoint-free range-reduction decision.** Reproduce with
-  `PYTHONPATH=python:. .venv/bin/python -B -m examples.benchmarks.openfhe_post_rms_range_reduction`.
+  `--only range_reduction`.
   Two schedules were priced against the same 20-tower residual, 128 post
   records, 195 live towers and 10-tower RMS output required for the MLP/skip:
 

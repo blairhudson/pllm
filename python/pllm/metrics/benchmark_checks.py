@@ -1,9 +1,11 @@
 """Serial, resource-supervised checks for trusted local benchmark fixtures."""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
@@ -11,6 +13,8 @@ from pathlib import Path
 
 from pllm._benchmark_contract import BenchmarkResourcePolicy, bounded_int, canonical, identity
 from pllm.runtime.benchmark_resources import supervise_benchmark
+
+_MAX_MEASUREMENT_BYTES = 256 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,12 +41,31 @@ class BenchmarkCheck:
         if self.measurements is not None and not callable(self.measurements):
             raise ValueError("measurements must be callable")
 
+    def to_spec(self):
+        return {"name": self.name, "executable": self.executable, "inputs": list(self.inputs)}
+
+
+@dataclass(frozen=True, slots=True)
+class PythonModuleCheck:
+    """Run a trusted ``python -m module`` emitting one public JSON object."""
+
+    name: str
+    module: str
+
+    def __post_init__(self):
+        identity(self.name, "check name")
+        if not all(part.isidentifier() for part in identity(self.module, "module").split(".")):
+            raise ValueError("expected a dotted module name")
+
+    def to_spec(self):
+        return {"name": self.name, "module": self.module}
+
 
 @dataclass(frozen=True, slots=True)
 class BenchmarkChecks:
     """Trusted Python declaration. Prepare only the requested inputs, once."""
 
-    checks: tuple[BenchmarkCheck, ...]
+    checks: tuple[BenchmarkCheck | PythonModuleCheck, ...]
     resource_policy: BenchmarkResourcePolicy
     minimum_scratch_disk_bytes: int
     prepare: Callable[[frozenset[str]], Iterable[tuple[str, bytes]]] | None = None
@@ -50,15 +73,19 @@ class BenchmarkChecks:
 
     def __post_init__(self):
         if (type(self.checks) is not tuple or not self.checks
-                or any(type(c) is not BenchmarkCheck for c in self.checks)
+                or any(type(c) not in (BenchmarkCheck, PythonModuleCheck) for c in self.checks)
                 or len({c.name for c in self.checks}) != len(self.checks)):
             raise ValueError("expected nonempty, uniquely named benchmark checks")
         if type(self.resource_policy) is not BenchmarkResourcePolicy:
             raise ValueError("expected a benchmark resource policy")
-        if any(c.inputs for c in self.checks) and not callable(self.prepare):
+        if self.inputs and not callable(self.prepare):
             raise ValueError("checks with inputs require a fixture producer")
         bounded_int(self.minimum_scratch_disk_bytes, 0, (1 << 63) - 1, "scratch floor")
         bounded_int(self.timeout_seconds, 1, 86400, "timeout_seconds")
+
+    @property
+    def inputs(self):
+        return frozenset(name for c in self.checks if isinstance(c, BenchmarkCheck) for name in c.inputs)
 
     def select(self, names: Sequence[str]) -> BenchmarkChecks:
         """Keep declaration order; reject unknown and repeated checks."""
@@ -70,8 +97,7 @@ class BenchmarkChecks:
 
     def to_spec(self):
         return {
-            "checks": [{"name": c.name, "executable": c.executable, "inputs": list(c.inputs)}
-                       for c in self.checks],
+            "checks": [c.to_spec() for c in self.checks],
             "resource_policy": self.resource_policy.to_spec(),
             "minimum_scratch_disk_bytes": self.minimum_scratch_disk_bytes,
             "timeout_seconds": self.timeout_seconds,
@@ -79,7 +105,7 @@ class BenchmarkChecks:
 
 
 def _prepare(suite, directory):
-    needed = frozenset(name for c in suite.checks for name in c.inputs)
+    needed = suite.inputs
     if not needed:
         return
     pending = set(needed)
@@ -95,16 +121,44 @@ def _prepare(suite, directory):
         raise ValueError("missing fixture input")
 
 
-def _run_check(scope, check, binary, directory, scratch, timeout):
-    deadline = scope.operation_deadline(timeout + 10)
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate measurement field")
+    return result
+
+
+def _measurements(check, data):
+    if isinstance(check, PythonModuleCheck):
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields)
     expected = f"PASS {check.name}\n".encode()
-    limit = len(expected) + (256 * 1024 if check.measurements else 0)
+    if not data.endswith(expected):
+        raise ValueError("missing exact PASS line")
+    prefix = data[:-len(expected)]
+    if check.measurements is None:
+        return {}
+    if prefix and not prefix.endswith(b"\n"):
+        raise ValueError("unterminated measurement")
+    return check.measurements(prefix)
+
+
+def _run_check(scope, check, binaries, directory, scratch, timeout):
+    deadline = scope.operation_deadline(timeout + 10)
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TMPDIR": str(scratch)}
+    if isinstance(check, PythonModuleCheck):
+        # Keep the caller's import roots when moving into private scratch.
+        env.update(PYTHONPATH=os.pathsep.join(os.path.abspath(p) for p in sys.path),
+                   OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
+        command = [sys.executable, "-B", "-P", "-m", check.module]
+        limit = _MAX_MEASUREMENT_BYTES
+    else:
+        command = [str(binaries / check.executable), check.name,
+                   *(str(directory / name) for name in check.inputs)]
+        limit = len(f"PASS {check.name}\n") + (_MAX_MEASUREMENT_BYTES if check.measurements else 0)
     with tempfile.TemporaryFile(dir=directory) as output:
         child = scope.launch(
             subprocess.Popen,
-            ["/usr/bin/timeout", "-k", "10", str(timeout), str(binary), check.name,
-             *(str(directory / name) for name in check.inputs)],
-            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TMPDIR": str(scratch)},
+            ["/usr/bin/timeout", "-k", "10", str(timeout), *command], env=env,
             cwd=scratch, stdin=subprocess.DEVNULL, stdout=output.fileno(), isolated_group=True,
         )
         scope.communicate(child, timeout=scope.remaining(deadline))
@@ -112,27 +166,22 @@ def _run_check(scope, check, binary, directory, scratch, timeout):
         scope.remaining(deadline)
         output.seek(0)
         data = output.read(limit + 1)
-    if len(data) > limit or not data.endswith(expected):
-        raise ValueError("missing exact PASS line or excessive output")
-    prefix = data[:-len(expected)]
-    if check.measurements is None:
-        return {}
-    if prefix and not prefix.endswith(b"\n"):
-        raise ValueError("unterminated measurement")
-    metrics = check.measurements(prefix)
+    if len(data) > limit:
+        raise ValueError("excessive check output")
+    metrics = _measurements(check, data)
     if type(metrics) is not dict:
         raise ValueError("expected public measurement dictionary")
     canonical(metrics)
     return metrics
 
 
-def benchmark_check(suite: BenchmarkChecks, *, bin_dir: Path, scratch_dir: Path) -> dict:
-    """Run checks against prebuilt tools. Return only after terminal acceptance."""
+def benchmark_check(suite: BenchmarkChecks, *, scratch_dir: Path, bin_dir: Path = Path("target")) -> dict:
+    """Run local checks. Return only after terminal acceptance."""
     if type(suite) is not BenchmarkChecks:
         raise TypeError("expected BenchmarkChecks")
-    binaries = Path(bin_dir).resolve(strict=True)
+    binaries = Path(bin_dir).resolve()
     root = Path(scratch_dir).resolve(strict=True)
-    for name in ("/usr/bin/timeout", *(c.executable for c in suite.checks)):
+    for name in ("/usr/bin/timeout", *(c.executable for c in suite.checks if isinstance(c, BenchmarkCheck))):
         tool = binaries / name
         if not tool.is_file() or not os.access(tool, os.X_OK):
             raise ValueError(f"missing executable: {name}")
@@ -150,7 +199,7 @@ def benchmark_check(suite: BenchmarkChecks, *, bin_dir: Path, scratch_dir: Path)
         for check in suite.checks:
             preflight()
             try:
-                metrics = _run_check(scope, check, binaries / check.executable, directory,
+                metrics = _run_check(scope, check, binaries, directory,
                                      scratch, suite.timeout_seconds)
             except Exception as exc:
                 raise RuntimeError(f"{check.name} failed ({type(exc).__name__})") from exc

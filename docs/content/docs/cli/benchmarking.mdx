@@ -23,7 +23,14 @@ pllm benchmark check examples.benchmarks.openfhe_q54_checks:checks \
 ```
 
 Replace `--dry-run` with `--bin-dir target/q54-checks` to run the prebuilt
-tools. Repeat `--only NAME` to select checks. The [SDK guide](/sdk/evaluate/benchmark-targets/#check-local-benchmark-fixtures)
+tools. For generated Python controls, use an existing scratch parent:
+
+```bash
+pllm benchmark check examples.benchmarks.openfhe_q54_checks:post_rms \
+  --trust-python --scratch-dir target --only mixed_control --format json
+```
+
+Repeat `--only NAME` to select checks. The [SDK guide](/sdk/evaluate/benchmark-targets/#check-local-benchmark-fixtures)
 explains fixture preparation, measurements and resource limits.
 
 ## Inspect SDK benchmark coverage

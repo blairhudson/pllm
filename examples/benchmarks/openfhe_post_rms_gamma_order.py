@@ -1,6 +1,5 @@
 """Compare two packed RMS gamma orders on the frozen generated 42-bit fixture."""
 
-import hashlib
 import json
 from collections import Counter
 from struct import unpack_from
@@ -139,8 +138,6 @@ def comparison():
         raise ValueError("replay differs from the generated control inputs or RMS records")
     return {
         "scope": "generated rounded-slot control; no CKKS encryption, resource measurement or native acceptance",
-        "fixture_sha256": hashlib.sha256(data).hexdigest(),
-        "baseline_full_plan_sha256": hashlib.sha256(frozen_plan).hexdigest(),
         "rms_target": RELATIVE_TARGET,
         "square_target": CONTEXT_CKKS_ATOL,
         "surrogate_scale_bits": 42,
