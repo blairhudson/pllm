@@ -1,7 +1,7 @@
 # Generated Q54 custody check
 
-The standalone test is absent from CMake/Cargo targets and from the probe's
-role selector. Its build alone enables `PLLM_OPENFHE_Q54_CUSTODY_TEST`,
+The standalone test is an opt-in CMake target, separate from the probe's
+role selector. Only `q54-custody` enables `PLLM_OPENFHE_Q54_CUSTODY_TEST`,
 including the instrumentation around
 the real restore path. No checkpoint, model, keys, bootstrap, or encryption.
 The public context matches `provider_probe.cpp`'s Q54 continuation:
@@ -111,97 +111,65 @@ Conditional admission (bytes unless noted):
 ## Build the probe or linked fixtures
 
 Build the runnable Q54 probe with the [standard serial build](README.md#build-the-serial-probe).
-The no-key C++ fixtures are separate executables. To build one on Darwin arm64,
+The no-key C++ fixtures are separate executables. To build them on Darwin arm64,
 run this from the same checkout with `OPENFHE_INSTALL` pointing to the serial
 OpenFHE 1.6.1 install:
 
 ```sh
-set -e
-umask 077
-fixture=q54-parser # or q54-custody
-case "$fixture" in
-  q54-parser) fixture_source=q54_parser_test.cpp; define=PLLM_OPENFHE_Q54_REPLY_TEST ;;
-  q54-custody) fixture_source=q54_custody_test.cpp; define=PLLM_OPENFHE_Q54_CUSTODY_TEST ;;
-  *) exit 1 ;;
-esac
-src="$PWD/benchmarks/native/openfhe_refresh"
-install="${OPENFHE_INSTALL:?set OPENFHE_INSTALL to the serial install}"
-inc="$install/include/openfhe"
-mkdir -p target
-run="$(mktemp -d "$PWD/target/$fixture.XXXXXXXX")"
-mkdir "$run/scratch"
-bin="$run/$fixture"
-timeout -k 10 600 xcrun clang++ -arch arm64 -O3 -DNDEBUG -std=c++17 \
-  "-D$define" -isystem "$inc" -isystem "$inc/core" -isystem "$inc/pke" \
-  -isystem "$inc/binfhe" "$src/$fixture_source" "$src/eval_key_ingress.cpp" \
-  "$install/lib/libOPENFHEpke_static.a" "$install/lib/libOPENFHEbinfhe_static.a" \
-  "$install/lib/libOPENFHEcore_static.a" -o "$bin"
+run=target/q54-checks
+uv tool run --offline --from cmake==3.31.10 cmake \
+  -S benchmarks/native/openfhe_refresh -B "$run" -DCMAKE_BUILD_TYPE=Release \
+  -DOpenFHE_DIR="${OPENFHE_INSTALL:?}/lib/OpenFHE" -DPLLM_OPENFHE_Q54_CHECKS=ON
+timeout -k 10 600 uv tool run --offline --from cmake==3.31.10 cmake \
+  --build "$run" --target q54-checks --parallel 1
 ```
 
-Both translation units use the fixture's define. A normal probe build uses
-neither. Before linked fixture execution, record the commit, inspect the
-executable with `file` and `otool -L` (arm64 and only system dylibs), and
-bind its digest as `REVIEWED_BINARY_SHA256`. Use the checkout and its commit
-and tree for the run's `REVIEWED_SOURCE`, `REVIEWED_COMMIT`, and `REVIEWED_TREE`.
-Set `PYTHON_BIN` to the existing absolute venv interpreter path.
+Use one Git revision for build and execution. For a subset, build just the
+targets listed by `--dry-run --format json` instead of `q54-checks`.
+Use the serial native64 OpenFHE 1.6.1 install (upstream
+`b59e1f291965f14fbee5172cd83a20f5b856204f`).
 
-For `check_generated_q54_value_masks`, use `fixture=q54-parser` with
-`PLLM_OPENFHE_Q54_REPLY_TEST` only; the allocation fixture will refuse this
-selector. Freeze and review a single source commit and tree that contain both
-the selector in `q54_parser_test.cpp` and its new `q54_mask_bound.h`; an
-older parser artifact cannot run it. The two compiled translation units are
-`q54_parser_test.cpp` and
-`eval_key_ingress.cpp`. Their ordinary repository include closure includes
-`provider_probe.cpp`, `eval_key_ingress.h`, `pipe_admission.h`,
-`key_call_cursor.h`, `q54_projection.h`, `q54_rms_rounding.h`,
-`odd_root_bound.h`, `q54_mask_bound.h`, `q54_parser_delayed_reply.inc` and
-`q54_parser_refined.inc`, all in this directory. Review the masks against
-`examples/benchmarks/openfhe_q54_repack_support.py` at that same pin; it is a
-geometry reference, not a build or runtime input.
+## Run generated checks
 
-For fresh linked validation, bind the selected Xcode toolchain/SDK and the
-actual serial native64 OpenFHE 1.6.1 install (headers and all three static
-archives, upstream commit `b59e1f291965f14fbee5172cd83a20f5b856204f`).
-Retain a private link map (`-Wl,-map,"$run/$fixture.map"`) and bind it with
-the fresh arm64 executable. The supervised run also depends on the frozen
-checkout's `examples/benchmarks/openfhe_ckks_continuation.py` and
-`python/pllm/runtime/benchmark_resources.py`, their transitive imports
-(including `host_swap.py`), and the reviewed venv with NumPy and psutil.
-Verify import origins with the run environment; the full commit/tree pins
-cover repository imports, so exclude shadowing files in the import roots.
-Keep the source, toolchain, install, venv, executable and link map frozen;
-recheck their identity after retirement before releasing the exclusive slot.
-
-## Test separately after fresh executable binding and exclusive authorization
-
-### Standalone custody (`fixture=q54-custody`)
-
-Keep `run`, `bin` and frozen inputs from that build; set `REVIEWED_BINARY_SHA256`
-to its reviewed hash. Keep the slot until timeout/process retirement, scratch
-and executable identity are checked. This is a single process with no worker
-children. Require exit 0 and exact success line
-`PASS check_q54_ciphertext_custody`.
+From the repository root, preview selectors, tools, generated inputs and
+resource policy, then run the chosen checks in the exclusive native slot:
 
 ```sh
-set -e
-test "$(/usr/bin/shasum -a 256 "$bin" | cut -d ' ' -f 1)" = "$REVIEWED_BINARY_SHA256"
-cd "$run/scratch"
-test -z "$(ls -A)"
-test_rc=0
-/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$PWD" \
-  /usr/bin/timeout -k 10 600 "$bin" check_q54_ciphertext_custody </dev/null || test_rc=$?
-retired=0
-/usr/bin/pgrep -x q54-custody || retired=$?
-test "$retired" = 1
-test -z "$(ls -A)"
-test "$(/usr/bin/shasum -a 256 "$bin" | cut -d ' ' -f 1)" = "$REVIEWED_BINARY_SHA256"
-test "$test_rc" = 0
+suite=examples.benchmarks.openfhe_q54_checks:checks
+PYTHONPATH=python:. .venv/bin/python -m pllm benchmark check "$suite" \
+  --trust-python --dry-run --format json
+PYTHONPATH=python:. OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
+  .venv/bin/python -m pllm benchmark check "$suite" --trust-python --bin-dir "$run" \
+  --only check_generated_q54_k4_sealed_parser \
+  --only check_generated_q54_k4_rms_rounding \
+  --only check_generated_q54_k4_rms_allocations --format json
 ```
 
-This check does not qualify the consuming schedule, encrypted arithmetic
-parity, or peak allocation and does not enable a route.
+Omit `--only` to run the declared suite. In Python, pass the same build
+directory as `run`:
 
-### Standalone parser (`fixture=q54-parser`)
+```python
+from pathlib import Path
+from examples.benchmarks.openfhe_q54_checks import checks
+from pllm.metrics import benchmark_check
+
+def check_custody(run: Path):
+    return benchmark_check(checks.select(["check_q54_ciphertext_custody"]),
+                           bin_dir=run, scratch_dir=run)
+```
+
+The SDK prepares only selected inputs once, then runs tools serially with
+private scratch and a 600 s watchdog per check. It checks the 3 GiB disk
+floor, 9,219,061,234 B launch floor, 1 GiB ongoing reserve, 8 GiB sampled
+aggregate RSS cap, normal pressure and zero swap-used or Mach swapout
+growth (100 ms sampling). Success requires exit zero, exact terminal
+`PASS <selector>` plus LF and EOF, validated measurements where declared,
+reap, group absence, empty scratch and successful monitor retirement.
+Resource diagnostics cover the whole selection; select one check for an
+isolated peak. These checks use generated data and do not qualify live
+encrypted accuracy.
+
+### Standalone parser (`q54-parser`)
 
 The frozen `872e519fa574a22a36ba932822adf75e00010b3e` parser check returned
 exact `PASS check_q54_generated_parser` (Orca `msg_0c4f61563935`).
@@ -219,63 +187,14 @@ pins and both generated input digests, modes and sizes passed before and
 after execution. This qualifies only the no-key parser and handshake
 fixture at that pin.
 
-For any selector, use only the freshly inspected parser artifact above. Keep `run`, `bin`,
-the source and environment frozen; bind `REVIEWED_BINARY_SHA256` during
-artifact review. Run this preflight for each selector:
-
-```sh
-set -e -o pipefail
-umask 077
-cd "$REVIEWED_SOURCE"
-branch="$(git branch --show-current)"
-test -z "$branch"
-test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
-test "$(git rev-parse 'HEAD^{tree}')" = "$REVIEWED_TREE"
-dirty="$(git status --porcelain --untracked-files=all)"
-test -z "$dirty"
-test "$bin" = "$run/q54-parser"
-test "$(/usr/bin/shasum -a 256 "$bin" | cut -d ' ' -f 1)" = "$REVIEWED_BINARY_SHA256"
-```
-
-For the parser and RMS rounding selectors, prepare the generated inputs in the
-private build directory using the frozen Python writer.
-
-```sh
-selector=check_q54_generated_parser
-mkdir -m 700 "$run/inputs"
-/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run" \
-  PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 \
-  VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
-  "$PYTHON_BIN" -Bs - "$run/inputs" <<'PY'
-from pathlib import Path
-import sys
-from examples.benchmarks.openfhe_fixed_upstream import generated_sealed_continuation
-
-provider, client, _ = generated_sealed_continuation()
-for name, payload in (("provider.plan", provider), ("client.fixture", client)):
-    with (Path(sys.argv[1]) / name).open("xb") as stream:
-        stream.write(payload)
-PY
-chmod 400 "$run/inputs/provider.plan" "$run/inputs/client.fixture"
-```
-
-For the original eight alignment sites, set `selector=check_generated_q54_rms_alignment`.
-For the public rounding check, set `selector=check_generated_q54_rms_rounding`.
+`check_generated_q54_rms_alignment` checks the original eight sites.
+`check_generated_q54_rms_rounding` checks public rounding.
 Both read only the pinned provider plan. In the rounding check each of the 102 input RMS
 sites uses a synthetic two-component operand with constant coefficients on
 opposite sides of the centered rounding boundary. The evaluator's in-place
 stock drop must preserve retained backing and agree with the observer's Q0
 quotients. A changed second-component word must fail. This checks linkage
 and scale metadata, not the distribution of live encrypted errors.
-
-For the refined schedules, generate the two plans in a **fresh** pytest
-directory (pytest clears its base directory):
-
-```sh
-test ! -e "$run/refined"
-OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
-  "$PYTHON_BIN" -m pytest -q tests/test_openfhe_q54_refined_parser.py --basetemp "$run/refined"
-```
 
 The two refined parser selectors validate all three phases. The corresponding
 `rms_alignment` selectors also require the same ordered alignment schedule in
@@ -285,28 +204,8 @@ operand, using synthetic RNS values without keys. This does not measure
 encrypted error or the live evaluator's peak memory.
 
 The prefix, tail and reply retirement checks create synthetic RNS operands in
-the fixture. These and the value-mask check take no positional inputs. Set
-only the separately granted selector:
-
-```sh
-selector=check_generated_q54_prefix_boundaries
-```
-
-```sh
-selector=check_generated_q54_tail_boundaries
-```
-
-```sh
-selector=check_generated_q54_reply_retirement
-```
-
-```sh
-selector=check_generated_q54_value_masks
-```
-
-For the value-mask selector, pass only the selector (`argc == 2`); skip both
-input-generation recipes. It needs no provider plan, client fixture, refined
-plan, checkpoint, model, or keys. It is intended to check the stock
+the fixture. These and the value-mask check take no positional inputs.
+`check_generated_q54_value_masks` checks stock
 `MakeCKKSPackedPlaintext` encoding of all 15 public V source masks in the
 generated 4/1/1 geometry, at source coordinates before rotation. The Q25
 plaintext uses `A25 = 0x1.00013cce3fb06p+42` and the binary64 correction
@@ -344,104 +243,7 @@ controls. Peak sampled aggregate RSS was 414,629,888 bytes; minimum available
 memory was 15,371,829,248 bytes. Pressure stayed normal, with zero swap-used
 and Mach swapout growth. Retirement, empty scratch and post-run pins passed.
 
-Run only the selected check under the same isolated-group observer.
-The executable and any input files are verified before launch and after
-retirement, while the observer is still active. Native stdout stays
-private until retirement and terminal acceptance; require exactly
-`PASS <selector>` with one terminating LF and the resource report.
-Stop on pin, preflight, status, retirement or scratch mismatch.
-
-The value-mask check keeps the same `/usr/bin/timeout -k 10 600` watchdog,
-100 ms resource sampling, 9,219,061,234 B launch floor, 1 GiB ongoing
-reserve, 8 GiB aggregate sampled RSS cap, normal pressure, zero swap-used
-and Mach swapout growth, and 3 GiB scratch disk floor. Require exit zero,
-anchored reap, process-group absence (`ESRCH`), empty private scratch and
-monitor join before terminal acceptance. Require native stdout to be exactly
-`PASS check_generated_q54_value_masks` followed by LF and EOF.
-
-```sh
-/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run" \
-  PYTHONPATH="$PWD/python:$PWD" OPENBLAS_NUM_THREADS=1 \
-  VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 HF_HUB_OFFLINE=1 \
-  "$PYTHON_BIN" -Bs - "$run" "$bin" "$REVIEWED_BINARY_SHA256" "$selector" <<'PY'
-from hashlib import file_digest
-import os
-from pathlib import Path
-import shutil
-import subprocess
-import sys
-
-from examples.benchmarks import openfhe_ckks_continuation as ckks
-
-run, binary = map(Path, sys.argv[1:3])
-scratch = run / "scratch"
-selector = sys.argv[4]
-if selector in ("check_q54_generated_parser", "check_generated_q54_rms_rounding",
-                "check_generated_q54_rms_alignment"):
-    inputs = (
-        (run / "inputs/provider.plan", "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcbb0fb8cef1c51cdd"),
-        (run / "inputs/client.fixture", "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745"),
-    )
-    if selector != "check_q54_generated_parser":
-        inputs = inputs[:1]
-elif selector in ("check_generated_q54_refined_parser", "check_generated_q54_refined_k1_rms_alignment"):
-    inputs = ((run / "refined/refined.plan", "defe6d23385dcea82a950f83b6ec422387a8deb6f239caeff9f84a1e2a5adf69"),)
-elif selector in ("check_generated_q54_refined_k4_parser", "check_generated_q54_refined_k4_rms_alignment"):
-    inputs = ((run / "refined/refined_k4.plan", "845d2755b0de13c06073515a7dd25978a6ef4f283687a9fd949be0ed73ca4bec"),)
-elif selector in ("check_generated_q54_prefix_boundaries", "check_generated_q54_tail_boundaries",
-                   "check_generated_q54_reply_retirement", "check_generated_q54_value_masks"):
-    inputs = ()
-else:
-    raise ValueError("unknown Q54 fixture selector")
-quote = {
-    "launch_available_bytes": ckks.CONTINUATION_LAUNCH_FLOOR,
-    "host_reserve_bytes": ckks.REFRESH_HOST_RESERVE,
-    "minimum_scratch_disk_bytes": ckks.TRAINED_LIVE_SCRATCH_FLOOR,
-}
-
-def check_inputs():
-    for path, digest in ((binary, sys.argv[3]), *inputs):
-        with path.open("rb") as stream:
-            if file_digest(stream, "sha256").hexdigest() != digest:
-                raise RuntimeError(f"Q54 parser input pin differs: {path}")
-    if any(scratch.iterdir()) or shutil.disk_usage(scratch).free < quote["minimum_scratch_disk_bytes"]:
-        raise RuntimeError("Q54 parser scratch not empty or below disk floor")
-
-def check(resources):
-    check_inputs()
-    deadline = resources.operation_deadline(610)
-    with (run / f"{selector}.stdout").open("x+b") as output:
-        # The existing isolated-group supervisor requires inherited stdio.
-        sys.stdout.flush()
-        saved_stdout = os.dup(1)
-        try:
-            os.dup2(output.fileno(), 1)
-            child = resources.launch(
-                subprocess.Popen, [
-                    "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C", f"TMPDIR={scratch}",
-                    "/usr/bin/timeout", "-k", "10", "600", str(binary), selector,
-                    *(str(path) for path, _ in inputs),
-                ], cwd=scratch, stdin=subprocess.DEVNULL, isolated_group=True,
-            )
-        finally:
-            os.dup2(saved_stdout, 1)
-            os.close(saved_stdout)
-        resources.communicate(child, timeout=resources.remaining(deadline))
-        resources.remaining(deadline)
-        resources.retire()
-        resources.remaining(deadline)
-        output.seek(0)
-        expected = f"PASS {selector}\n".encode()
-        if output.read(len(expected) + 1) != expected:
-            raise RuntimeError("Q54 parser success output differs")
-    check_inputs()
-    return {"result": expected.decode().strip()}
-
-print(ckks.supervise_ckks_control(check, quote, stage_report=ckks._encode_report), end="")
-PY
-```
-
-The check tests both pins and exact EOF, the real Q54 context and Q53
+`check_q54_generated_parser` tests both pins and exact EOF, the real Q54 context and Q53
 refusal, phase and append refusal, parsed tower cuts and rotation sets.
 At the refreshed source pins the same selector also tests the golden Q54
 admission and Q53 confirmation bytes, fixture consumption, exact pipe
@@ -474,20 +276,7 @@ accuracy or live evaluator memory.
 
 ### Frozen b32bf1cd generated-only results
 
-At `b32bf1cd7a683d51fbfc4a22a153a950d8c1f2d1` (tree
-`5e4b141b57494654cacd48400670d751234cdbcc`), Orca `msg_75d200771aac`
-recorded both checks passing serially under the isolated supervisor above.
-With `run=target/q54-parser-build.DU3v8pwr/source/target/q54-parser.kh2JGJo5`
-resolved to an absolute path from the custody worktree, the supervised commands
-used `/dev/null` stdin and `cwd=$run/scratch`:
-
-```sh
-/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run/scratch" \
-  /usr/bin/timeout -k 10 600 "$run/q54-parser" check_q54_generated_parser \
-  "$run/inputs/provider.plan" "$run/inputs/client.fixture"
-/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$run/scratch" \
-  /usr/bin/timeout -k 10 600 "$run/q54-parser" check_generated_q54_reply_retirement
-```
+At `b32bf1cd` both checks passed serially under isolated supervision.
 
 | Selector | Sampled aggregate RSS peak (B) | Minimum available (B) |
 | --- | ---: | ---: |
@@ -497,9 +286,7 @@ used `/dev/null` stdin and `cwd=$run/scratch`:
 Both exited zero with exactly `PASS <selector>` + LF + EOF, normal pressure,
 and zero growth in both swap used and Mach swapouts. Both had acknowledged
 reap, process-group `ESRCH`, monitor join, and terminal acceptance. Scratch
-was clean; frozen source, binary and map pins held, and parser input modes,
-sizes and digests matched before and after. Private `<selector>.stdout` and
-`<selector>.report.json` remain in `run`. This qualifies the two no-key
+was clean. This qualifies the two no-key
 selectors (including stale-session reply refusal) at this pin; standalone
 Rust role-shape and encrypted parity remain pending.
 
@@ -860,9 +647,9 @@ PLLM_OPENFHE_PROBE_LIBDIR="$run/adapter" PLLM_OPENFHE_LIBDIR="$install/lib" \
   --release -j 1 --manifest-path "$src/Cargo.toml" --bin pllm-openfhe-refresh-probe --no-run
 ```
 
-Bind the Rust test artifact before running it with
+Run the Rust test artifact with
 `--exact generated_q54_role_tests::only_exact_role_shapes_are_accepted`
-and use the supervised `fixture=q54-parser` selectors
+and use the [benchmark check](#run-generated-checks) selectors
 `check_q54_generated_parser` and `check_generated_q54_reply_retirement`.
 The reply selector adds descriptor mode/type and pair-alias refusals,
 borrowed descriptor retention, EPIPE flush refusal, and exact LE output
@@ -911,10 +698,9 @@ in addition to the existing plan charge: conservative disk becomes
 device. These are estimates, not observed allocator residency or RSS.
 
 Build the probe with the standard serial recipe and build a `q54-parser`
-fixture for the no-key controls. Bind each executable for its run. Run
-`check_q54_generated_parser` with both pinned inputs and
-`check_generated_q54_reply_retirement` with no inputs, using the existing
-isolated selector packet and exact PASS/LF/EOF checks. Run the exact Rust
+fixture for the no-key controls. Use [benchmark check](#run-generated-checks)
+with `--only check_q54_generated_parser --only check_generated_q54_reply_retirement`.
+Run the exact Rust
 role-shape test from its reviewed `--no-run` artifact. None exercises
 encrypted parity. A later, separate encrypted grant would use the following
 entry with frozen artifacts, the same offline/single-thread environment, and

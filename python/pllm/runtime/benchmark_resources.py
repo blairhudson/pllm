@@ -1,11 +1,14 @@
 """Bounded same-window process RSS sampling for native benchmark roles."""
 from __future__ import annotations
 
+import json
 import os
 import math
 import select
 import signal
+import stat
 import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -977,6 +980,54 @@ def _policy_failure(error, record, entry):
     return {"error_class": type(error).__name__[:80] or "Error", "message": message}
 
 
+def supervise_benchmark(measure, policy, *, quote, stage_report=None, deadline=None,
+                        failure_schema="pllm.benchmark_failure_custody.v1"):
+    """Publish a measurement only after owned processes and monitor retire."""
+    resources = ExecutionResourceScope(policy)
+    entry = resources._scopefull
+    try:
+        if deadline is not None:
+            resources.command_deadline = deadline
+        resources.start()
+        report = measure(resources)
+        resources.begin_terminal()
+        entry.run(entry.records["retire"])
+        report["resource_quote"] = quote
+        report["resource_policy"] = resources.freeze_diagnostics()
+        staged = resources._action(
+            entry.records["result"], lambda: report if stage_report is None else stage_report(report),
+        )
+        resources.publication_eligible()
+        resources.finish()
+        resources._success_handoff()
+    except BaseException as exc:
+        cleanup_returned = False
+        try:
+            entry.fail(exc)
+            cleanup_returned = True
+        except BaseException:
+            pass  # Preserve the original error even if cleanup is interrupted.
+        if entry.isolated_launch_attempted or getattr(entry, "exact_launch_attempted", False):
+            prefix = failure_schema + " "
+            try:
+                state, evidence = entry._failure_custody(cleanup_returned=cleanup_returned)
+                line = prefix + json.dumps({"state": state, "cleanup_returned": cleanup_returned,
+                                            "evidence": evidence}, separators=(",", ":"), allow_nan=False) + "\n"
+                if len(line) > 4096:
+                    raise ValueError("custody diagnostic exceeds its bound")
+            except BaseException:
+                line = prefix + '{"state":"UNKNOWN","cleanup_returned":' + (
+                    "true" if cleanup_returned else "false") + ',"evidence":null}\n'
+            try:
+                sys.stderr.write(line)
+            except BaseException:
+                pass  # Never retry a failed or partial write.
+        raise
+    if deadline is not None:
+        resources.remaining(deadline)
+    return staged
+
+
 class ResourcePolicyViolation(RuntimeError):
     """Sticky suite-wide refusal, including missing/uncertain observations."""
 
@@ -1620,6 +1671,7 @@ class ExecutionResourceScope:
         """Launch an owned process; stderr_limit opts into a second bounded pipe.
 
         isolated_group is for trusted non-detaching POSIX tools with no pipes.
+        A caller-owned regular file descriptor may capture stdout until reap.
         The scope must be the only child reaper; use communicate/retire, never
         operate directly on the returned handle. Groups run alone in the scope.
         exact_exit_deadline is for direct children with caller-owned/no pipes;
@@ -1673,12 +1725,15 @@ class ExecutionResourceScope:
             initializer = _TRUSTED_CLIENT_POPEN_INIT
         else:
             raise ResourcePolicyViolation("untrusted controlled process constructor")
+        stdout = kwargs.get("stdout")
         if isolated_group and (factory is not _TRUSTED_POPEN or len(args) != 1 or kwargs.get("shell")
                 or kwargs.get("preexec_fn") is not None or kwargs.get("process_group", -1) != -1
                 or result_limit is not None or any(kwargs.get(name) not in (None, subprocess.DEVNULL)
-                    for name in ("stdin", "stdout", "stderr"))
+                    for name in ("stdin", "stderr"))
+                or (stdout not in (None, subprocess.DEVNULL) and not
+                    (type(stdout) is int and stdout >= 0 and stat.S_ISREG(os.fstat(stdout).st_mode)))
                 or not hasattr(os, "waitid") or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL):
-            raise ValueError("isolated group requires direct POSIX Popen with inherited or DEVNULL stdio")
+            raise ValueError("isolated group requires direct POSIX Popen with non-pipe stdio")
         owner = _LaunchEpisode(self, factory, initializer, args, kwargs, result_limit, stderr_limit,
                                isolated_group, exact_exit_deadline)
         try:

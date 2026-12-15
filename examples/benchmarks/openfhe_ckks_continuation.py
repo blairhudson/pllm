@@ -710,52 +710,12 @@ def _encode_report(report):
 
 
 def supervise_ckks_control(measure, quote, *, stage_report=None, deadline=None):
-    from pllm.runtime.benchmark_resources import ExecutionResourceScope
+    from pllm.runtime.benchmark_resources import supervise_benchmark
 
-    resources = ExecutionResourceScope(ckks_resource_policy(quote))
-    entry = resources._scopefull
-    try:
-        if deadline is not None:
-            resources.command_deadline = deadline
-        resources.start()
-        report = measure(resources)
-        # Keep the exact stdout text private until final resource acceptance.
-        resources.begin_terminal()
-        entry.run(entry.records["retire"])
-        report["resource_quote"] = quote
-        report["resource_policy"] = resources.freeze_diagnostics()
-        staged = resources._action(
-            entry.records["result"], lambda: report if stage_report is None else stage_report(report),
-        )
-        resources.publication_eligible()
-        resources.finish()
-        resources._success_handoff()
-    except BaseException as exc:
-        cleanup_returned = False
-        try:
-            entry.fail(exc)
-            cleanup_returned = True
-        except BaseException:
-            pass  # Preserve the original error even if cleanup is interrupted.
-        if entry.isolated_launch_attempted or getattr(entry, "exact_launch_attempted", False):
-            prefix = "pllm.ckks_failure_custody.v1 "
-            try:
-                state, evidence = entry._failure_custody(cleanup_returned=cleanup_returned)
-                line = prefix + json.dumps({"state": state, "cleanup_returned": cleanup_returned,
-                                            "evidence": evidence}, separators=(",", ":"), allow_nan=False) + "\n"
-                if len(line) > 4096:
-                    raise ValueError("custody diagnostic exceeds its bound")
-            except BaseException:
-                line = prefix + '{"state":"UNKNOWN","cleanup_returned":' + (
-                    "true" if cleanup_returned else "false") + ',"evidence":null}\n'
-            try:
-                sys.stderr.write(line)
-            except BaseException:
-                pass  # Never retry a failed or partial write.
-        raise
-    if deadline is not None:
-        resources.remaining(deadline)
-    return staged
+    return supervise_benchmark(
+        measure, ckks_resource_policy(quote), quote=quote, stage_report=stage_report,
+        deadline=deadline, failure_schema="pllm.ckks_failure_custody.v1",
+    )
 
 
 def _supervise_trained(measure, *, live, stage_report=None):

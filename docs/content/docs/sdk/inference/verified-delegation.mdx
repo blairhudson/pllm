@@ -11,7 +11,9 @@ Decoder policy. This short functionality check does not establish model quality.
 
 ## Python SDK example
 
-Provide a complete Safetensors checkpoint and genuine `tokenizer.json`,
+The example checks the composition without loading weights. To run
+`generate(experiment)`, replace the example path with a local directory
+containing a complete Safetensors checkpoint and genuine `tokenizer.json`,
 with at most 256 vocabulary entries and shapes within native limits. The default
 `Model.tiny()` has 258 entries and cannot serve as this Capsule fixture.
 
@@ -27,11 +29,12 @@ experiment = Experiment(
 )
 assert experiment.pipeline.components["linear"].component == "pllm/open-weight-verifiable-outsourcing/v1"
 
-with OpenAI(experiment=experiment) as client:
-    response = client.responses.create(
-        input="hello world", max_output_tokens=3, temperature=0,
-    )
-    print(response.output_text)
+def generate(experiment):
+    with OpenAI(experiment=experiment) as client:
+        response = client.responses.create(
+            input="hello world", max_output_tokens=3, temperature=0,
+        )
+        return response.output_text
 ```
 
 The profile composes `OpenWeightVerifiableOutsourcing`, `PublishedLinearVerify`,

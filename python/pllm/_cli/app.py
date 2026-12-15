@@ -82,10 +82,11 @@ def _command(parent: Any, name: str, **kwargs: Any) -> _Parser:
     return parser
 
 
-def _target_options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "TARGET", help="Experiment .json/.yaml or explicit Python path.py:object/module:object"
-    )
+def _target_options(
+    parser: argparse.ArgumentParser, *,
+    help_text: str = "Experiment .json/.yaml or explicit Python path.py:object/module:object",
+) -> None:
+    parser.add_argument("TARGET", help=help_text)
     parser.add_argument(
         "--factory", action="store_true", help="call the Python target as a zero-argument factory"
     )
@@ -344,6 +345,11 @@ def build_parser() -> _Parser:
     benchmark_commands = benchmark.add_subparsers(
         dest="benchmark_command", metavar="COMMAND", required=True
     )
+    check = _command(benchmark_commands, "check", help="run supervised local benchmark fixtures")
+    _target_options(check, help_text="BenchmarkChecks Python path.py:object/module:object")
+    check.add_argument("--only", action="append", metavar="NAME", help="select a check (repeatable)")
+    check.add_argument("--bin-dir", type=Path, default=Path("target"), help="prebuilt tools (default: target)")
+    check.add_argument("--scratch-dir", type=Path, help="temporary workspace parent (default: --bin-dir)")
     benchmark_run = _command(
         benchmark_commands,
         "run",
@@ -749,6 +755,34 @@ def _topology(args: argparse.Namespace, output_format: str, no_input: bool, dry_
         print(json.dumps(report, allow_nan=False, ensure_ascii=False, indent=2, sort_keys=True))
     else:
         emit_machine("topology.inspect", report, output_format)
+
+
+def _benchmark_check(args: argparse.Namespace, output_format: str, no_input: bool, dry_run: bool) -> None:
+    from pllm.metrics import benchmark_check
+    from .targets import resolve_target
+
+    suite = resolve_target(args.TARGET, factory=args.factory, no_input=no_input,
+        trust_python=args.trust_python, output_format=output_format, benchmark_checks=True).configuration
+    if args.only:
+        try:
+            suite = suite.select(args.only)
+        except ValueError as exc:
+            raise ResolutionError("BENCHMARK_CHECK_SELECTION", str(exc)) from exc
+    if dry_run:
+        report = suite.to_spec()
+    else:
+        try:
+            report = benchmark_check(suite, bin_dir=args.bin_dir, scratch_dir=args.scratch_dir or args.bin_dir)
+        except Exception as exc:
+            raise RuntimeFailure("BENCHMARK_CHECK_FAILED", str(exc)) from exc
+    if output_format == "human":
+        for row in report["checks"]:
+            print("Would check" if dry_run else "PASS", row["name"])
+            if row.get("measurements"):
+                print(json.dumps(row["measurements"], sort_keys=True))
+        print(json.dumps(report["resource_policy"], sort_keys=True))
+    else:
+        emit_machine("benchmark.check", {"dry_run": dry_run, **report}, output_format)
 
 
 def _benchmark(args: argparse.Namespace, output_format: str, no_input: bool, dry_run: bool) -> None:
@@ -2007,7 +2041,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             else:
                 _serve(args, output_format, no_input, dry_run)
         elif args.command == "benchmark":
-            if args.benchmark_command == "coverage":
+            if args.benchmark_command == "check":
+                _benchmark_check(args, output_format, no_input, dry_run)
+            elif args.benchmark_command == "coverage":
                 from .coverage import run
 
                 run(args, output_format, dry_run)

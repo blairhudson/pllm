@@ -9,6 +9,7 @@ from struct import pack
 import pytest
 
 from examples.benchmarks import openfhe_fixed_upstream as upstream
+from examples.benchmarks import openfhe_q54_checks as fixtures
 from examples.benchmarks import openfhe_six_row_comparison as comparison
 
 
@@ -32,16 +33,12 @@ def _native_pins(native, name):
 @pytest.fixture(scope="module", params=[1, 4], ids=["k1", "k4"])
 def refined_candidate(request):
     rescale = request.param
-    staged, binding, skip = upstream._generated_composition_operands()
-    candidate = upstream._candidate(
-        staged, binding, skip, tail_profile=upstream.TailProfile.CONTINUATION_PRE64,
-        refined=True, refined_rms=True, rms_rescale=rescale,
-    )
-    return candidate, staged[1], rescale
+    candidate, gamma = fixtures.refined_candidate(rescale)
+    return candidate, gamma, rescale
 
 
-def test_generated_refined_parser_fixture(refined_candidate, tmp_path_factory):
-    """Emit both standalone fixture files under pytest's base temp directory."""
+def test_generated_refined_parser_fixture(refined_candidate):
+    """Cross-check the benchmark writer against native framing and phase pins."""
     candidate, _, rescale = refined_candidate
     native = _native_source()
     suffix = "_k4" if rescale == 4 else ""
@@ -76,7 +73,7 @@ def test_generated_refined_parser_fixture(refined_candidate, tmp_path_factory):
     assert len(set(attention_digests)) == 3
     wire = b"".join(parts)
     assert len(wire) == len(manifest) + 3 * (16 + rms_bytes + 164972)
-    (tmp_path_factory.getbasetemp() / f"refined{suffix}.plan").write_bytes(wire)
+    assert fixtures.refined_plan(candidate, rescale) == wire
 
 
 def test_native_refined_census_pins_match_python_preflight(refined_candidate):

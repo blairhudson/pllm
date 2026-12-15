@@ -122,6 +122,109 @@ def test_isolated_group_normal_retirement_and_next_launch(isolated_scope, monkey
     assert isolated_scope["_CONTROLLED_ENTRY"] is None
 
 
+@pytest.fixture
+def check_tool(tmp_path, isolated_scope):
+    if not os.access("/usr/bin/timeout", os.X_OK):
+        pytest.skip("requires the system timeout utility")
+    tool = tmp_path / "fixture"
+    tool.write_text("""#!/bin/sh
+set -eu
+case "$1" in
+    first) test "$(cat "$2")" = shared ;;
+    second) test "$(cat "$2")" = shared; echo 42 ;;
+    extra) echo unexpected ;;
+    dirty) touch "$TMPDIR/unretired" ;;
+    fail) echo "PASS $1"; exit 7 ;;
+    trailing) echo "PASS $1"; echo junk; exit 0 ;;
+    oversized) head -c 65536 /dev/zero ;;
+    truncated) printf '42' ;;
+    overflow) head -c 262144 /dev/zero; echo ;;
+    timeout) sleep 10 ;;
+esac
+echo "PASS $1"
+""")
+    tool.chmod(0o700)
+    return tool
+
+
+def test_benchmark_check_cli_shared_input_and_retirement(check_tool, isolated_scope, capsys):
+    from pllm._cli.app import main
+
+    root = check_tool.parent
+    target = root / "checks.py"
+    target.write_text(f"""from pllm.metrics import BenchmarkCheck, BenchmarkChecks, BenchmarkResourcePolicy
+from pathlib import Path
+def prepare(needed):
+    assert needed == {{"input"}}
+    Path(__file__).with_suffix(".prepared").touch(exist_ok=False)
+    yield "input", b"shared"
+suite = BenchmarkChecks((
+    BenchmarkCheck("first", "fixture", ("input",)),
+    BenchmarkCheck("second", "fixture", ("input",), lambda data: {{"value": int(data)}}),
+    BenchmarkCheck("excluded", "missing", ("other",)),
+), BenchmarkResourcePolicy(**{policy().to_spec()!r}), 0, prepare)
+""")
+    args = ["benchmark", "check", f"{target}:suite", "--format", "json",
+            "--bin-dir", str(root), "--only", "second", "--only", "first"]
+    with pytest.raises(SystemExit):
+        main(args + ["--dry-run"])
+    assert "PYTHON_TRUST_REQUIRED" in capsys.readouterr().err
+    args += ["--trust-python"]
+    main(args + ["--dry-run"])
+    preview = json.loads(capsys.readouterr().out)["data"]
+    assert preview["dry_run"] and not target.with_suffix(".prepared").exists()
+    main(args)
+    result = json.loads(capsys.readouterr().out)["data"]
+    assert not result["dry_run"] and target.with_suffix(".prepared").exists()
+    assert result["checks"] == [{"name": "first", "measurements": {}},
+                                {"name": "second", "measurements": {"value": 42}}]
+    assert result["resource_quote"]["checks"] == preview["checks"]
+    assert result["resource_policy"]["first_failure"] is None
+    assert isolated_scope["_CONTROLLED_ENTRY"] is None
+    assert not list(root.glob("pllm-check-*"))
+
+
+def test_benchmark_check_disk_floor_precedes_preparation(check_tool, isolated_scope):
+    from pllm.metrics import BenchmarkCheck, BenchmarkChecks, benchmark_check
+
+    root = check_tool.parent
+    suite = BenchmarkChecks(
+        (BenchmarkCheck("first", check_tool.name, ("input",)),), policy(), (1 << 63) - 1,
+        prepare=lambda names: pytest.fail("unexpected preparation"),
+    )
+    with pytest.raises(RuntimeError, match="below disk floor"):
+        benchmark_check(suite, bin_dir=root, scratch_dir=root)
+    assert isolated_scope["_CONTROLLED_ENTRY"] is None
+    assert not list(root.glob("pllm-check-*"))
+
+
+@pytest.mark.parametrize("name", ["truncated", "overflow"])
+def test_benchmark_check_rejects_bad_measurement_framing(check_tool, isolated_scope, name):
+    from pllm.metrics import BenchmarkCheck, BenchmarkChecks, benchmark_check
+
+    root = check_tool.parent
+    check = BenchmarkCheck(name, check_tool.name, measurements=lambda data: pytest.fail("unframed metrics"))
+    with pytest.raises(RuntimeError, match="failed"):
+        benchmark_check(BenchmarkChecks((check,), policy(), 0), bin_dir=root, scratch_dir=root)
+    assert isolated_scope["_CONTROLLED_ENTRY"] is None
+    assert not list(root.glob("pllm-check-*"))
+
+
+@pytest.mark.parametrize("name", ["extra", "dirty", "fail", "trailing", "oversized", "timeout"])
+def test_benchmark_check_rejects_partial_success(check_tool, isolated_scope, name, capsys):
+    from pllm.metrics import BenchmarkCheck, BenchmarkChecks, benchmark_check
+
+    root = check_tool.parent
+    suite = BenchmarkChecks((BenchmarkCheck(name, check_tool.name),), policy(), 0, timeout_seconds=1)
+    with pytest.raises(RuntimeError, match="failed|scratch not empty"):
+        benchmark_check(suite, bin_dir=root, scratch_dir=root)
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "pllm.benchmark_failure_custody.v1" in captured.err
+    assert isolated_scope["_CONTROLLED_ENTRY"] is None
+    assert not list(root.glob("pllm-check-*"))
+
+
 @pytest.mark.parametrize("exit_code", [None, 7])
 def test_isolated_group_aborts_unobserved_reparented_child(
         isolated_scope, monkeypatch, tmp_path, exit_code):
@@ -2160,13 +2263,11 @@ def test_ckks_isolated_failure_custody_projection(machine, monkeypatch, capsys, 
     monkeypatch.setattr(resources._ControlledEntry, "_failure_custody", projection)
     writes = []
     if fault == "sink":
-        from examples.benchmarks import openfhe_ckks_continuation as ckks
-
         def broken_write(line):
             writes.append(line)
             raise OSError("private sink error")
 
-        monkeypatch.setattr(ckks, "sys", NS(stderr=NS(write=broken_write)))
+        monkeypatch.setattr(resources, "sys", NS(stderr=NS(write=broken_write)))
 
     def record_action(pid, name, error=None, value=None):
         actions.append((pid, name))

@@ -35,9 +35,9 @@ def example(run):
     section = section.split("### ", 1)[0]
     block = re.search(r"```python\n(.*?)```", section, re.DOTALL)
     assert block is not None
-    namespace = {"run": run}
+    namespace = {}
     exec(compile(block.group(1), str(DOC), "exec"), namespace)
-    return namespace["comparison"]
+    return namespace["compare_client_memory"](run)
 
 
 def test_documented_selector_preserves_endpoint_only_scope(reports):

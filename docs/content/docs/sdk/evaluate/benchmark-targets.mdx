@@ -146,7 +146,8 @@ and relay processes retain their original, narrower memory scope.
 
 ### Guarded client-memory comparisons
 
-Qualify the client high-water metric before comparing runs:
+For a `BenchmarkRun` with matched `control` and `candidate` cases, qualify
+the client high-water metric before comparing runs:
 
 ```python
 from pllm.metrics import MetricSpec
@@ -156,12 +157,12 @@ selection = MetricSpec(
 )
 assert selection.id == "client.peak_rss"
 assert selection.qualification == "root_only_report_endpoint"
+
+def compare_client_memory(run):
+    return run.compare("control", "candidate", selection)
 ```
 
-For a `BenchmarkRun` named `run` with matched `control` and `candidate` cases,
-call `run.compare("control", "candidate", selection)`.
-
-This requires a fresh, birth-bound, root-only client owner, completed response
+`compare_client_memory(run)` requires a fresh, birth-bound, root-only client owner, completed response
 and full-state audit, matching source/body/cohort/trajectory, and the original
 `RUSAGE_SELF` measurement through the report endpoint. Missing or incompatible
 evidence returns `unranked`; it does not invalidate an otherwise accepted run.
@@ -333,6 +334,35 @@ Reports charge original bootstrap/publication and new-client import/restore,
 separate peaks and fresh arithmetic bodies. Keys and trusted heads stay with the
 issuer; this is not persistent key management, an SDK conversation importer or
 independent provider transport. Replay with `benchmarks/research/decoder_restart.py`.
+
+## Check local benchmark fixtures
+
+Use `pllm.metrics.BenchmarkChecks` for serial checks of prebuilt tools. Each
+`BenchmarkCheck` names a selector, executable and optional input filenames.
+The suite supplies a `BenchmarkResourcePolicy`, a free-disk floor and an
+optional `prepare(names)` generator yielding `(filename, bytes)` once per
+requested input. Keep tool builds in the project's normal build system.
+
+Preview the [OpenFHE example](https://github.com/blairhudson/pllm/blob/main/examples/benchmarks/openfhe_q54_checks.py)
+from the checkout:
+
+```bash
+pllm benchmark check examples.benchmarks.openfhe_q54_checks:checks \
+  --trust-python --only check_generated_q54_value_masks --dry-run --format json
+```
+
+The preview imports trusted Python but skips input preparation and launch.
+To execute on macOS, replace `--dry-run` with `--bin-dir target/q54-checks`
+after building the tools. Repeat `--only` for a subset in declaration order.
+In Python, call `benchmark_check(checks.select(names), bin_dir=build,
+scratch_dir=work)` with existing directories.
+
+The SDK invokes `executable selector [input ...]` in private scratch. Each
+tool must exit zero with an exact `PASS <selector>` line at EOF and leave
+scratch empty. A `measurements` callback can validate up to 256 KiB before
+that line and return a dictionary of public metrics. The SDK releases the
+report after all children and the resource monitor retire. Sampled RSS and
+swap diagnostics cover the selection as a whole.
 
 ## Propagate required measurements
 

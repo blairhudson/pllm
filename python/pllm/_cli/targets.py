@@ -149,12 +149,15 @@ def resolve_target(
     trust_python: bool,
     output_format: str,
     allow_benchmark_suite: bool = False,
+    benchmark_checks: bool = False,
 ) -> ResolvedTarget:
     """Resolve strict data or one explicit public Python object."""
     from pllm.config import ConfigurationError, Experiment, load_configuration
 
     suffix = Path(target).suffix.lower()
     if ":" not in target and suffix in _DATA_SUFFIXES:
+        if benchmark_checks:
+            raise ResolutionError("TARGET_TYPE", "benchmark check requires a Python BenchmarkChecks target")
         if factory or trust_python:
             raise ResolutionError(
                 "TARGET_OPTION_MISMATCH",
@@ -220,17 +223,22 @@ def resolve_target(
                     "TARGET_FACTORY", f"Python target factory failed ({type(exc).__name__})"
                 ) from exc
     accepted_types = (Experiment,)
-    if allow_benchmark_suite:
+    if benchmark_checks:
+        from pllm.metrics import BenchmarkChecks
+
+        accepted_types = (BenchmarkChecks,)
+    elif allow_benchmark_suite:
         from pllm._benchmark_contract import BenchmarkSuite
 
         accepted_types += (BenchmarkSuite,)
     if type(value) not in accepted_types:
         raise ResolutionError(
             "TARGET_TYPE", "Python target must resolve to a public "
-            + ("Experiment or BenchmarkSuite" if allow_benchmark_suite else "pllm.config.Experiment")
+            + ("BenchmarkChecks" if benchmark_checks else
+               "Experiment or BenchmarkSuite" if allow_benchmark_suite else "pllm.config.Experiment")
         )
     public_spec = value.to_spec()
-    if allow_benchmark_suite and type(value) is BenchmarkSuite:
+    if not benchmark_checks and allow_benchmark_suite and type(value) is BenchmarkSuite:
         # BenchmarkTarget validates this exact top-level field as a bounded
         # public fixture seed, never a masking/key seed. Scan every nested
         # model/config field normally; do not alter the actual suite/spec.

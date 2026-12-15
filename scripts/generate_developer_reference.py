@@ -282,6 +282,15 @@ CLI_EXAMPLES: dict[str, tuple[CliExample, ...]] = {
             validate_resolution=True,
         ),
     ),
+    "pllm benchmark check": (
+        CliExample(
+            "Preview a local fixture",
+            "From the repository root, inspect a trusted Python check and its resource policy. "
+            "Omit `--dry-run` to prepare inputs and run the prebuilt tool in `--bin-dir`.",
+            "pllm benchmark check examples.benchmarks.openfhe_q54_checks:checks "
+            "--trust-python --only check_generated_q54_value_masks --dry-run",
+        ),
+    ),
     "pllm benchmark run": (
         CliExample(
             "Run a fast transport smoke test",

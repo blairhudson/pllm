@@ -8,7 +8,11 @@ from pllm.deployment.wan import WanConditions
 from pllm._benchmark_contract import (
     BenchmarkTarget as BenchmarkTarget, BenchmarkCase as BenchmarkCase,
     BenchmarkSuite as BenchmarkSuite, BuildRef as BuildRef, Sampling as Sampling,
-    Scenario as Scenario, TargetBudget as TargetBudget,
+    Scenario as Scenario, TargetBudget as TargetBudget, BenchmarkResourcePolicy as BenchmarkResourcePolicy,
+)
+from pllm.metrics.benchmark_checks import (
+    BenchmarkCheck as BenchmarkCheck, BenchmarkChecks as BenchmarkChecks,
+    benchmark_check as benchmark_check,
 )
 from pllm.metrics.benchmark_runner import (
     BenchmarkRun as BenchmarkRun, benchmark_target as benchmark_target,

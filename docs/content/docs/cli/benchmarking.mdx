@@ -13,6 +13,19 @@ The report contains sanitized diagnostic measurements. It is not a canonical
 research `EvidenceReport`, and a loopback run does not establish WAN, multi-host,
 energy, price, quality, or production non-collusion claims.
 
+## Check local fixtures
+
+Preview a trusted Python `BenchmarkChecks` declaration from the repository root:
+
+```bash
+pllm benchmark check examples.benchmarks.openfhe_q54_checks:checks \
+  --trust-python --dry-run --format json
+```
+
+Replace `--dry-run` with `--bin-dir target/q54-checks` to run the prebuilt
+tools. Repeat `--only NAME` to select checks. The [SDK guide](/sdk/evaluate/benchmark-targets/#check-local-benchmark-fixtures)
+explains fixture preparation, measurements and resource limits.
+
 ## Inspect SDK benchmark coverage
 
 `pllm benchmark coverage --evidence RUN.json --format json` resolves registered

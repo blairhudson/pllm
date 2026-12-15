@@ -471,6 +471,7 @@ _LAZY_MODULES = {
     "token_local": ("TokenLocalProjectionProbe",),
     "progressive_head": ("ProgressiveHeadProbe",),
     "benchmark_runner": ("benchmark_target", "benchmark_suite", "BenchmarkRun"),
+    "benchmark_checks": ("BenchmarkCheck", "BenchmarkChecks", "benchmark_check"),
 }
 _LAZY_EXPORTS = {name: f"pllm.metrics.{module}" for module, names in _LAZY_MODULES.items()
                  for name in names}
@@ -511,6 +512,7 @@ __all__ = [
     "BenchmarkRequirement", "benchmark_capabilities", "benchmark_coverage",
     "BenchmarkTarget", "BenchmarkCase", "BenchmarkSuite", "BuildRef", "Sampling", "BenchmarkResourcePolicy",
     "Scenario", "TargetBudget", "benchmark_target", "benchmark_suite", "BenchmarkRun",
+    "BenchmarkCheck", "BenchmarkChecks", "benchmark_check",
     "CpuTime",
     "benchmark_operator",
     "replay_operator_benchmark",
