@@ -6,7 +6,9 @@ public greedy sampler fixture; cryptographic random generators are untouched.
 from contextlib import contextmanager
 import hashlib
 import hmac
+from itertools import islice
 import json
+import struct
 import threading
 import weakref
 
@@ -236,9 +238,11 @@ def response_state_audit(salt, *, runtime_kind=None):
             trajectory.retire(state, records, evicted=response_id not in client._transformer_conversations)
 
     def sample(runtime, logits, **kwargs):
+        trajectory = records.trajectory
         if (not isinstance(runtime, SemanticDecoderRuntime)
-                or not runtime.caches or len(runtime.caches) != runtime.layers
-                or any(type(cache) is not LayerCache for cache in runtime.caches)
+                or (trajectory is None and (
+                    not runtime.caches or len(runtime.caches) != runtime.layers
+                    or any(type(cache) is not LayerCache for cache in runtime.caches)))
                 or kwargs.get("temperature", 0) != 0):
             raise TargetUnavailable("state_audit_requires_bounded_greedy_full_kv")
         if runtime not in owners:
@@ -252,7 +256,6 @@ def response_state_audit(salt, *, runtime_kind=None):
             runtime.rng = np.random.default_rng(SAMPLER_SEED)
         _, record = owners[runtime]
         try:
-            trajectory = records.trajectory
             rows = record["selections"]
             if len(rows) >= MAX_SELECTIONS:
                 raise TargetUnavailable("state_audit_requires_bounded_greedy_full_kv")
@@ -334,6 +337,8 @@ class _ColdSemanticTrajectory:
         self.position = 0
         self.forward_logits = None
         self.prompt_count = 0
+        self.prompt_commitment = None
+        self.kv_geometry = {}
         self.feedback = None
         self.pending = ()
         self.terminal = False
@@ -345,15 +350,54 @@ class _ColdSemanticTrajectory:
         self.failed = True
         _semantic_audit_failed()
 
+    def _commit_prompt(self, ids):
+        digest = hmac.new(self.salt, b"pllm.response-prompt-ids.v1\0", hashlib.sha256)
+        try:
+            for token in islice(ids, self.prompt_count):
+                digest.update(struct.pack(">q", token))
+        except struct.error:
+            self.reject()
+        return digest.digest()
+
+    def _bind_kv_geometry(self, runtime):
+        # Use the same bound state declarations as semantic snapshot restore.
+        # IR [batch, heads, sequence, feature] becomes [capacity, heads, feature].
+        for state in runtime._graphs["decode"]["state_inputs"]:
+            layer, kind, shape = state["layer"], state["kind"], state["shape"]
+            owner = (layer, kind)
+            if (type(layer) is not int or not 0 <= layer < runtime.layers
+                    or kind not in ("key", "value") or owner in self.kv_geometry
+                    or len(shape) != 4 or shape[0] != 1):
+                self.reject()
+            self.kv_geometry[owner] = (shape[1], shape[3])
+        if not self.kv_geometry or len(self.kv_geometry) != 2 * runtime.layers:
+            self.reject()
+
+    def _require_full_kv(self, caches, shared_kv):
+        from .transformer_client import LayerCache
+
+        if (shared_kv or len(caches) * 2 != len(self.kv_geometry)
+                or len({id(cache) for cache in caches}) != len(caches)
+                or any(type(cache) is not LayerCache or cache.length != self.position
+                       for cache in caches)):
+            self.reject()
+        for (layer, kind), shape in self.kv_geometry.items():
+            array = getattr(caches[layer], kind)
+            if (not isinstance(array, np.ndarray) or array.dtype != np.float32
+                    or array.ndim != 3 or array.shape[0] < self.position or array.shape[1:] != shape):
+                self.reject()
+
     def before_forward(self, runtime, ids, *, continuation=False, **_):
         if (self.failed or self.terminal or self.forward_logits is not None
                 or continuation or runtime.position != self.position):
             self.reject()
         if self.runtime is None:
             self.runtime = weakref.ref(runtime)
-            if ids.size < 1:
+            if ids.ndim != 1 or not 1 <= ids.size <= runtime._graphs["prefill"]["query_sequence"]:
                 self.reject()
             self.prompt_count = int(ids.size)
+            self.prompt_commitment = self._commit_prompt(ids)
+            self._bind_kv_geometry(runtime)
         elif (self.runtime() is not runtime or ids.shape != (1,)
                 or _commit(self.salt, int(ids[0])) != self.feedback):
             self.reject()
@@ -364,16 +408,15 @@ class _ColdSemanticTrajectory:
         rows = 1 if final_logits_only else count
         if runtime.position != self.position or logits.shape != (rows, int(runtime.cfg["vocab_size"])):
             self.reject()
+        self._require_full_kv(runtime.caches, runtime.shared_kv)
         self.forward_logits = _logits_commitment(self.salt, logits[-1])
 
     def before_sample(self, runtime, logits):
         if (self.failed or self.forward_logits is None or self.runtime() is not runtime
-                or runtime.position != self.position or runtime.shared_kv
-                or any(cache.length != self.position or cache.key is None or cache.value is None
-                        or cache.key.shape[0] < self.position or cache.value.shape[0] < self.position
-                        for cache in runtime.caches)
+                or runtime.position != self.position
                 or _logits_commitment(self.salt, logits) != self.forward_logits):
             self.reject()
+        self._require_full_kv(runtime.caches, runtime.shared_kv)
         self.forward_logits = None
 
     def after_sample(self, rows, eos):
@@ -389,16 +432,16 @@ class _ColdSemanticTrajectory:
         last = rows[-1]
         emitted = rows[:-1] if self.eos else rows
         snapshot = state.snapshot
-        if (snapshot.position != self.position or snapshot.shared_kv
-                or [cache.length for cache in snapshot.caches] != last["cache_lengths"]
-                or any(cache.key is None or cache.value is None for cache in snapshot.caches)
+        if (snapshot.position != self.position
                 or len(state.token_ids) != self.prompt_count + len(emitted)
+                or not hmac.compare_digest(self._commit_prompt(state.token_ids), self.prompt_commitment)
                 or any(_commit(self.salt, state.token_ids[self.prompt_count + offset]) != row["selected_token"]
                        for offset, row in enumerate(emitted))
                 or len(state.pending_token_ids) != len(self.pending)
                 or any(_commit(self.salt, token) != expected
                        for token, expected in zip(state.pending_token_ids, self.pending))):
             self.reject()
+        self._require_full_kv(snapshot.caches, snapshot.shared_kv)
         digest, checked = _full_state_commitment(self.salt, state.next_logits, snapshot.caches)
         if digest != last["logits_and_active_kv"] or checked != last["checked_values"]:
             self.reject()

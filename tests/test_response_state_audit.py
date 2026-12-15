@@ -5,6 +5,8 @@ import gc
 import hashlib
 import hmac
 import json
+from threading import Lock
+from types import SimpleNamespace
 import weakref
 
 import numpy as np
@@ -20,13 +22,13 @@ from pllm.runtime import benchmark_cli, benchmark_memory
 from pllm.runtime.benchmark_cli import LoopbackBenchmarkError
 from pllm.runtime.benchmark_response_audit import _array, _commit, response_state_audit
 from pllm.runtime.benchmark_response_target import execute_response
-from pllm.runtime.client import RuntimeClient
+from pllm.runtime.client import RuntimeClient, _TransformerConversationState
 from pllm.runtime.dashboard import OTelStore
 from pllm.runtime.loaders import load_hf_directory
 from pllm.runtime.model_binding import compile_runtime_model
 from pllm.runtime.semantic_executor import SemanticDecoderRuntime
 from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
-from pllm.runtime.transformer_client import ClientBundle, MaskedTransformerClientRuntime
+from pllm.runtime.transformer_client import ClientBundle, LayerCache, MaskedTransformerClientRuntime
 from pllm.runtime.transformer_engine import MaskedTransformerEngine
 
 
@@ -125,6 +127,124 @@ def _state_commitment(salt, logits, caches):
         "checked_values": checked,
         "logits_and_active_kv": digest.hexdigest(),
     }
+
+
+@pytest.mark.parametrize("fault", [
+    None, "eos", "missing_layer", "extra_layer", "duplicate_layer", "wrong_heads",
+    "wrong_width", "wrong_rank", "wrong_dtype", "wrong_at_sample", "saved_prompt",
+    "reordered_prompt",
+])
+def test_cold_audit_binds_declared_kv_and_forwarded_prompt(monkeypatch, fault):
+    """Drive the real audit, sampler, snapshot and eviction hooks with synthetic state."""
+    salt = b"x" * 32
+    prompt = [3, 1, 4]
+    geometry = [(2, 4), (2, 4) if fault == "duplicate_layer" else (1, 8)]
+    runtime = object.__new__(SemanticDecoderRuntime)
+    runtime.cfg = {"vocab_size": 5, "eos_token_id": 0, "num_attention_heads": 4,
+                   "num_key_value_heads": 2, "head_dim": 4}
+    runtime._graphs = {
+        "prefill": {"query_sequence": 6},
+        "decode": {
+            "maximum_key_sequence": 8,
+            "state_inputs": [
+                {"layer": layer, "kind": kind, "shape": [1, heads, 7, width]}
+                for layer, (heads, width) in enumerate(geometry)
+                for kind in ("key", "value")
+            ],
+        },
+    }
+    runtime.layers = len(geometry)
+    runtime.position = 0
+    runtime.shared_kv = {}
+    runtime.rng = np.random.default_rng()
+    runtime.bundle = SimpleNamespace(privacy={})
+    runtime._boundary = None
+    client = SimpleNamespace(
+        cache={}, histories={}, message_histories={}, _transformer_conversations={},
+        _transformer_conversation_lock=Lock(), _response_cache_lock=Lock(),
+        _decode_pending_responses=set(), _decode_terminal_responses=set(),
+        _response_cache_order=[],
+    )
+
+    def forward(runtime, ids, *, final_logits_only=False):
+        first = runtime.position == 0
+        runtime.position += ids.size
+        runtime.caches = []
+        for heads, width in geometry:
+            key = np.empty((8, heads, width), dtype=np.float32)
+            value = np.empty_like(key)
+            key[:runtime.position] = 1
+            value[:runtime.position] = 2
+            runtime.caches.append(LayerCache(key, value, runtime.position))
+        if not first:
+            # A self-consistent snapshot and a mutated live layer count cannot
+            # substitute for the bound graph's declaration of all cache owners.
+            if fault == "missing_layer":
+                runtime.caches.pop()
+                runtime.layers -= 1
+            elif fault == "extra_layer":
+                runtime.caches.append(runtime.caches[-1])
+                runtime.layers += 1
+            elif fault == "duplicate_layer":
+                runtime.caches[1] = runtime.caches[0]
+            elif fault == "wrong_heads":
+                runtime.caches[1].key = runtime.caches[1].key.reshape(8, 2, 4)
+            elif fault == "wrong_width":
+                runtime.caches[1].value = runtime.caches[1].value[:, :, :4]
+            elif fault == "wrong_rank":
+                runtime.caches[0].value = runtime.caches[0].value[..., None]
+            elif fault == "wrong_dtype":
+                runtime.caches[0].key = runtime.caches[0].key.astype(np.float64)
+        selected = 0 if fault == "eos" else 3
+        logits = np.zeros((1 if final_logits_only else ids.size, 5), dtype=np.float32)
+        logits[:, 2 if first else selected] = 1
+        return logits
+
+    monkeypatch.setattr(SemanticDecoderRuntime, "_forward", forward)
+
+    def run():
+        logits = runtime._forward(np.asarray(prompt, dtype=np.int64), final_logits_only=True)[-1]
+        first = runtime.sample(logits)
+        logits = runtime._forward(np.asarray([first], dtype=np.int64))[-1]
+        if fault == "wrong_at_sample":
+            runtime.caches[0].value = runtime.caches[0].value[:, :1]
+        final = runtime.sample(logits)
+        emitted, pending = ([first], []) if fault == "eos" else ([first, final], [final])
+        saved_ids = [*prompt, *emitted]
+        if fault == "saved_prompt":
+            saved_ids[1] = 0
+        if fault == "reordered_prompt":
+            saved_ids[0], saved_ids[1] = saved_ids[1], saved_ids[0]
+        client._transformer_conversations["response"] = _TransformerConversationState(
+            "fixture", "fixture", saved_ids, "", MaskedTransformerClientRuntime.snapshot(runtime),
+            logits.copy(), pending,
+        )
+        RuntimeClient.evict_response(client, "response")
+        generation = {"response_status": "completed" if fault == "eos" else "incomplete"}
+        if fault != "eos":
+            generation["incomplete_details"] = {"reason": "max_output_tokens"}
+        return {"checks": {"passed": True}, "runs": [{
+            "status": "completed", "generation": generation,
+            "tokens": {"authoritative": True, "input_tokens": len(prompt), "output_tokens": len(emitted)},
+        }]}
+
+    with response_state_audit(salt) as records:
+        if fault not in (None, "eos"):
+            with pytest.raises(TargetUnavailable, match="^response_state_audit_incomplete$") as failure:
+                records._run_cold_response(salt, 2, run)
+            assert failure.value.status == "failed" and failure.value.details == {}
+            expected_selections = 2 if fault in {"saved_prompt", "reordered_prompt"} else 1
+            assert len(records[0]["selections"]) == expected_selections
+        else:
+            records._run_cold_response(salt, 2, run)
+            first, final = records[0]["selections"]
+            assert first["cache_lengths"] == [3, 3] and final["cache_lengths"] == [4, 4]
+            assert final["checked_values"] == 5 + 2 * 4 * (2 * 4 + 1 * 8)
+            assert set(records[0]) == {
+                "sampler_seed", "temperature", "numeric_body_fingerprint",
+                "cryptographic_randomness_frozen", "selections", "failed",
+            }
+    assert not client._transformer_conversations
 
 
 def _cold_greedy_oracle(compiled, remote, prompt, salt):
