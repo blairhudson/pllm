@@ -361,13 +361,17 @@ With incoming RMS error included, the same `1e-15` units give:
 | Raw V prefix | Prefix 4 | Prefix 5 | Prefix 6 |
 | --- | ---: | ---: | ---: |
 | Uniform masks | 13075747580 | 15018754083 | 16961760585 |
-| Physical support, nearest encoding | 9918642393 | 9918926939 | 9918927777 |
+| Physical support, mask error ≤ `4096/A25` | 9918642393 | 9918926939 | 9918927777 |
 
 All 90/66/64 centered checks retain at least 984 bits of headroom.
-The second row fits by just 0.81% at prefix 6. It assumes the clear KV
-support of the post-bias projection and mask error at most `4096/A25`
-at every root. Exact nearest rounding in the degree-8192 subring would
-suffice; the stock encoder still needs checking. The CPU custody model
+The second row fits by just 0.81% at prefix 6. At `9ab155e8`, the
+[key-free stock OpenFHE check](../../benchmarks/native/openfhe_refresh/q54_custody_test.md)
+verified the routes and the `4096/A25` error limit for all 15 source masks
+at all 8,192 subring roots, covering replicas and conjugates. It checked
+the encoded polynomials directly, without assuming nearest rounding.
+
+The bound still depends on post-bias clear KV support, the input error
+disks, key-switch noise and each C500 drop bound. The CPU custody model
 at `326fd69f` adds 2 MiB of KV storage and keeps the 274/430 tower peak.
 Strict scratch still exceeds its limit (502.75/416 MiB). These results
 do not qualify native prefix ownership, encrypted accuracy or the suffix.

@@ -10,8 +10,9 @@ Thus the real periodic masks have exact inverse embeddings
 supported only at coefficient indices divisible by 16. Exact nearest
 rounding at scale A25 preserves the other coefficients as zero and costs
 at most 8192/(2*A25) = 4096/A25 at any root, by the triangle inequality.
-This bound assumes exact nearest coefficient encoding; it does not verify
-the behavior of the stock floating-point encoder.
+Nearest rounding is sufficient, not required. The separate key-free
+check_generated_q54_value_masks fixture checks the same root-error limit
+directly on the stock encoder's polynomials.
 """
 
 from fractions import Fraction as F

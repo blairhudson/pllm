@@ -326,8 +326,8 @@ def conditional_prefix_envelope(radius, *, global_radius, clear_v_extent, clear_
     """Bound SSA2 from independent divisions of the raw Q25/2 V prefixes.
 
     Clear extents and radii have the same scope as in the uniform envelope.
-    Structured leakage also assumes the physical clear support and exact
-    nearest coefficient encoding of the periodic masks.
+    Structured leakage also requires physical clear support and periodic
+    mask error at most 4096/A25 at every root.
     """
     require(type(structured) is bool, "invalid structured mask control")
     return _replay(radius, global_radius, clear_v_extent, clear_kv_extent,
@@ -475,7 +475,7 @@ def main():
     parser.add_argument("--clear-kv-extent", type=F, help="uniform clear KV extent (requires clear V extent)")
     parser.add_argument("--raw-prefix", action="store_true", help="one drop of a raw V prefix copy per SSA2")
     parser.add_argument("--structured-masks", action="store_true",
-                        help="bound raw prefix leakage using physical mask support and nearest encoding")
+                        help="bound raw prefix leakage using physical support and 4096/A25 mask error")
     args = parser.parse_args()
     if args.structured_masks and not args.raw_prefix:
         parser.error("--structured-masks requires --raw-prefix")
@@ -514,8 +514,8 @@ def main():
           f"clear KV<={kv_extent}, clear V<={v_extent}, mask error<={MASK_ERROR}, "
           f"secret<={base.S}, digit noise coefficients<=39, independent C{DROP_CAP} drops.")
     if args.structured_masks:
-        print(f"Prefix leakage also assumes physical clear support and exact nearest coefficient "
-              f"encoding of periodic masks: error <= min({MASK_ERROR}, {PERIOD}/A25).")
+        print(f"Prefix leakage also assumes physical clear support and periodic mask error "
+              f"<= min({MASK_ERROR}, {PERIOD}/A25) at every root.")
     for phase in phases:
         worst = min(check.headroom for check in phase.trace if check.headroom is not None)
         verdict = "PASS" if phase.charges.total <= GATE else "NOT CERTIFIED"

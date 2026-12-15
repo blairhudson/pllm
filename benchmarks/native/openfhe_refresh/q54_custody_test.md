@@ -328,7 +328,14 @@ all 25 canonical basis limbs to agree coefficient by coefficient after
 centering; test the `4096 / A25` slot-error bound with off-subring and
 over-cap corruption controls. This is a key-free encoding and routing
 check; encrypted accuracy, prefix execution and evaluator resource fit
-remain separate. Linked validation is pending.
+remain separate.
+
+At detached `9ab155e8`, the supervised arm64 build against serial OpenFHE
+1.6.1 exited zero with exactly `PASS check_generated_q54_value_masks`.
+All 15 masks passed the route, limb and root checks, including the rejection
+controls. Peak sampled aggregate RSS was 414,629,888 bytes; minimum available
+memory was 15,371,829,248 bytes. Pressure stayed normal, with zero swap-used
+and Mach swapout growth. Retirement, empty scratch and post-run pins passed.
 
 Run only the selected check under the same isolated-group observer.
 The executable and any input files are verified before launch and after
