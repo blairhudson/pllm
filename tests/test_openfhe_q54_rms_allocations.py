@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 
 from examples.benchmarks import openfhe_q54_measurement_rms as rms
+from examples.benchmarks import openfhe_q54_measurement_repack as repack
+from examples.benchmarks import openfhe_q54_rms_allocations as upstream_allocations
 
 
 NATIVE = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh"
@@ -195,3 +197,96 @@ def test_upstream_qkv_baby_publishes_successor_before_moving_predecessor_to_drop
     assert baby.index("auto raw = std::move(run.owner(7));") < baby.index(
         'run.drop("qkv_baby_drop", 46, raw, true);'
     ) < baby.index("run.publish(raw, 7);")
+
+
+@pytest.fixture(scope="module")
+def raw_prefix_events():
+    return repack.generated_events(raw_prefix=True)
+
+
+def test_raw_prefix_window_census_matches_native_live_overlaps(raw_prefix_events):
+    windows = upstream_allocations.raw_prefix_windows(raw_prefix_events)
+    for phase, result in enumerate(repack.replay(raw_prefix=True)):
+        by_stage = {}
+        for row in windows:
+            if row.site.ssa == phase:
+                by_stage.setdefault(row.site.stage, []).append(row)
+
+        def row(stage):
+            only, = by_stage[stage]
+            return only
+
+        def limbs(stage):
+            window = row(stage)
+            return window.entering_limbs, window.peak_limbs, window.closing_limbs
+
+        assert result.split_fits
+        assert ("restore_publish" in by_stage) == (phase > 0)
+        if phase:
+            assert limbs("restore_publish") == (448, 448, 448)
+            assert limbs("key_append_raw") == (448, 448, 360)
+            assert limbs("value_append_raw") == (360, 360, 310)
+        assert limbs("score_clone") == (310, 398, 398)
+        assert [w.peak_limbs for w in by_stage["score_drop"]] == [398, 397]
+        assert [w.closing_limbs for w in by_stage["score_drop"]] == [397, 396]
+        assert limbs("value_clone") == (396, 446, 446)
+        assert [w.peak_limbs for w in by_stage["value_prefix_drop"]] == [446, 445]
+        assert [w.closing_limbs for w in by_stage["value_prefix_drop"]] == [445, 444]
+        assert {w.site.state for w in by_stage["score_drop"]} == {(44, 2)}
+        assert {w.site.state for w in by_stage["value_prefix_drop"]} == {(25, 2)}
+        assert {w.site.prime for w in by_stage["value_prefix_drop"]} == {
+            repack.measurement.public_profile().q[24][0],
+        }
+        assert ("seal_once" in by_stage) == (phase < len(repack.U.TWO_DECODE_SHAPES) - 1)
+        if "seal_once" in by_stage:
+            assert limbs("seal_once") == (444, 444, 444)
+        assert limbs("retire_raw_key") == (444, 444, 356)
+        assert limbs("retire_raw_value") == (356, 356, 306)
+        assert limbs("attention_entry") == (306, 306, 306)
+        assert row("attention_entry").site.state == (43, 43, 43, 24)
+        assert all((w.entering_limbs, w.peak_limbs, w.closing_limbs, w.key_import_peak_bytes)
+                   == (306, 306, 306, 296 * repack.LIMB) for w in by_stage["attention_keys_import"])
+        assert result.spool_peak == 138 * repack.LIMB + 16
+
+
+def test_raw_prefix_analysis_refuses_old_value_and_early_key_import(raw_prefix_events):
+    restore = next(i for i, e in enumerate(raw_prefix_events)
+                   if e.site.stage == "restore_value_decode")
+    import_birth = next(i for i, e in enumerate(raw_prefix_events)
+                        if e.site.stage == "attention_keys_import" and e.kind == "key_import")
+    premature = next(i for i, e in enumerate(raw_prefix_events) if e.site.stage == "retire_raw_value")
+    for events in (
+        repack.generated_events(),
+        (*raw_prefix_events[:restore],
+         replace(raw_prefix_events[restore], site=replace(raw_prefix_events[restore].site, state=(24, 1))),
+         *raw_prefix_events[restore + 1:]),
+        (*raw_prefix_events[:premature], raw_prefix_events[import_birth],
+         *raw_prefix_events[premature:import_birth], *raw_prefix_events[import_birth + 1:]),
+    ):
+        with pytest.raises(ValueError, match="repack owner, operation, or custody order"):
+            upstream_allocations.raw_prefix_windows(events)
+
+
+def test_native_raw_prefix_selector_observes_real_custody_and_exclusive_import():
+    parser = (NATIVE / "q54_parser_test.cpp").read_text()
+    provider = (NATIVE / "provider_probe.cpp").read_text()
+    fixture = (NATIVE / "q54_parser_upstream_allocations.inc").read_text()
+    selector = "check_generated_q54_raw_prefix_allocations"
+    assert f'argc == 2 && selector == "{selector}"' in parser and selector not in provider
+    prefix = fixture.split("void check_q54_raw_prefix_allocations(", 1)[1]
+    tokens = (
+        "run.restore(*sealed", 'run.add("key_append_raw"', 'run.add("value_append_raw"',
+        'run.clone("score_clone"', 'run.drop("score_drop"', 'run.clone("value_clone"',
+        'run.drop("value_prefix_drop"', "run.seal(*sealed", "run.retire(run.owner(4))",
+        "run.retire(run.owner(5))", "run.import_attention_key", "alloc::require_retired(alloc::Arm::rms)",
+    )
+    offset = 0
+    for token in tokens:
+        offset = prefix.index(token, offset) + len(token)
+    assert "slot.take_raw_kv(binding)" in fixture
+    assert "slot.seal_raw_kv(owners_.at(key), owners_.at(value))" in fixture
+    assert "pllm::openfhe::read_eval_key(wire, context_, tag_)" in fixture
+    assert "last_window.finish < retire_start && retired < window.events.start" in fixture
+    assert "window.events.finish < death && death < ready" in fixture
+    assert "bounds->arithmetic_upper_bytes <= rms_partition::arithmetic_cap" in fixture
+    assert "bounds->hybrid_limb_peak_bytes == rms_partition::shared_cap" in fixture

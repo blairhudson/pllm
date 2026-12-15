@@ -175,6 +175,23 @@ struct Q54UpstreamWindow {
     alloc::Step step;
 };
 
+class Q54PublicKeyRecord : public std::streambuf {
+    // Canonical LE u64 coefficients, generated on demand. No record-sized
+    // source buffer, secret key, or fixture file enters the import window.
+    std::streamsize xsgetn(char* bytes, std::streamsize requested) override {
+        const auto count = std::min(requested, remaining_);
+        std::memset(bytes, 0, static_cast<std::size_t>(count));
+        remaining_ -= count;
+        return count;
+    }
+
+    int_type underflow() override {
+        return remaining_ ? traits_type::to_int_type('\0') : traits_type::eof();
+    }
+
+    std::streamsize remaining_ = q54_rms_key_limbs * alloc::mib;
+};
+
 template <class Call>
 Q54UpstreamWindow q54_upstream_call(const char* site, uint64_t key_ready, const Call& call) {
     const auto start = alloc::rms_mark();
@@ -190,11 +207,15 @@ void report_q54_upstream(const Q54UpstreamWindow& window, unsigned q, std::size_
     std::printf("Q54 upstream %s q=%u held_limbs=%zu entering_scratch_limbs=%zu limb_births=%zu "
                 "aggregate_scratch_charge_bytes=%zu measured_nonlimb_peak_bytes=%zu "
                 "arithmetic_limb_peak_bytes=%zu hybrid_limb_peak_bytes=%zu "
-                "arithmetic_upper_bytes=%zu hybrid_upper_bytes=%zu\n",
+                "arithmetic_upper_bytes=%zu hybrid_upper_bytes=%zu "
+                "key_ready=%llu stock_start=%llu stock_finish=%llu\n",
                 window.site, q, live, scratch_input, window.step.limb_births,
                 bounds.observed_aggregate_scratch_bytes, window.step.rms_nonlimb_peak_bytes,
                 bounds.arithmetic_limb_peak_bytes, bounds.hybrid_limb_peak_bytes,
-                bounds.arithmetic_upper_bytes, bounds.hybrid_upper_bytes);
+                bounds.arithmetic_upper_bytes, bounds.hybrid_upper_bytes,
+                static_cast<unsigned long long>(window.events.import_finished),
+                static_cast<unsigned long long>(window.events.start),
+                static_cast<unsigned long long>(window.events.finish));
     require(std::fflush(stdout) == 0, "Q54 upstream row flush failed");
 }
 
@@ -259,8 +280,11 @@ public:
                 }
             }
         };
-        require(q54_rms_key_ids(key_) == key_ids_, "stale Q54 upstream rotation key");
-        append(key_ids_);
+        const auto key_limbs = key_ ? q54_rms_key_limbs : 0;
+        if (key_) {
+            require(q54_rms_key_ids(key_) == key_ids_, "stale Q54 upstream rotation key");
+            append(key_ids_);
+        }
         const auto add = [&](const Ciphertext<DCRTPoly>& value) {
             if (value) {
                 require(value.use_count() == 1 && value->GetKeyTag() == tag_,
@@ -270,7 +294,7 @@ public:
         };
         for (const auto& value : owners_)
             add(value);
-        const auto held = count - q54_rms_key_limbs;
+        const auto held = count - key_limbs;
         require(held <= q54_rms_live_cap, "Q54 upstream live cap exceeded");
         add(first);
         add(second);
@@ -382,11 +406,20 @@ public:
 
     void add(const char* site, unsigned q, unsigned accumulator, Ciphertext<DCRTPoly>& term) {
         const auto live = cover(term);
+        const auto check_raw = [&](const auto& value) {
+            check_q54_drop_state(value, {DelayedAction::Product, 0, 0, 0, static_cast<uint16_t>(q),
+                                        static_cast<uint16_t>(54 - q), 2, 2, big(q)});
+        };
+        check_raw(owners_.at(accumulator));
+        check_raw(term);
         const auto before = q54_endpoint_ids(owners_.at(accumulator));
+        const auto term_ids = q54_endpoint_ids(term);
         const auto window = q54_upstream_call(site, key_ready_, [&] {
             context_->EvalAddInPlace(owners_.at(accumulator), term);
         });
-        require(q54_endpoint_ids(owners_.at(accumulator)) == before && !window.step.limb_births,
+        check_raw(owners_.at(accumulator));
+        require(q54_endpoint_ids(owners_.at(accumulator)) == before &&
+                    q54_endpoint_ids(term) == term_ids && !window.step.limb_births,
                 "Q54 upstream equal-scale sum reallocated its owner");
         cover(term);
         report_q54_upstream(window, q, live, 2 * q,
@@ -407,8 +440,8 @@ public:
         report_q54_upstream(window, q, live, 2 * q, q54_upstream_arithmetic(window, live, 2 * q, 0, 0));
     }
 
-    void drop(const char* site, unsigned q, Ciphertext<DCRTPoly>& raw, bool projection,
-              double input_scale = 0) const {
+    rms_partition::Window drop(const char* site, unsigned q, Ciphertext<DCRTPoly>& raw, bool projection,
+                               double input_scale = 0) const {
         const auto live = cover(raw);
         const auto before = q54_endpoint_ids(raw);
         const auto raw_scale = input_scale ? input_scale : big(q);
@@ -441,6 +474,7 @@ public:
                                   static_cast<uint16_t>(55 - q), 2, 1,
                                   raw_scale / params_.GetModReduceFactor(q - 1)});
         report_q54_upstream(window, q, live, 2 * q, sample.partition);
+        return window.events;
     }
 
     Ciphertext<DCRTPoly> align(const char* site, const char* drop_site, unsigned lhs, unsigned from,
@@ -463,15 +497,20 @@ public:
 
     Ciphertext<DCRTPoly> clone(const char* site, unsigned q, unsigned source, unsigned target) const {
         const auto live = cover();
+        const auto before = q54_endpoint_ids(owners_.at(source));
         Ciphertext<DCRTPoly> copy;
         const auto window = q54_upstream_call(site, key_ready_, [&] {
             copy = target == q ? owners_.at(source)->Clone() :
                 context_->GetScheme()->LevelReduceInternal(owners_.at(source), q - target);
         });
         cover(copy);
-        require(window.step.limb_births == 2 * q && copy->GetElements()[0].GetNumOfElements() == target &&
-                    copy->GetScalingFactor() == owners_.at(source)->GetScalingFactor(),
+        check_q54_drop_state(copy, {DelayedAction::Product, 0, 0, 0, static_cast<uint16_t>(target),
+                                    static_cast<uint16_t>(54 - target), 2,
+                                    static_cast<uint16_t>(owners_.at(source)->GetNoiseScaleDeg()),
+                                    owners_.at(source)->GetScalingFactor()});
+        require(window.step.limb_births == 2 * q && q54_endpoint_ids(owners_.at(source)) == before,
                 "wrong Q54 upstream projection clone");
+        q54_endpoint_ids(copy, true, window.events.start);
         report_q54_upstream(window, q, live, 0, q54_upstream_arithmetic(window, live, 0, 0, audit(true)));
         return copy;
     }
@@ -489,6 +528,97 @@ public:
         report_q54_upstream(window, q, live, q, q54_upstream_arithmetic(window, live, q, 0, audit(true)));
         plain.reset();
         cover();
+    }
+
+    void restore(Q54Custody& slot, const Q54Binding& binding, unsigned key, unsigned value) {
+        const auto live = cover();
+        std::array<Ciphertext<DCRTPoly>, 2> restored;
+        const auto window = q54_upstream_call("restore_raw_kv", key_ready_, [&] {
+            restored = slot.take_raw_kv(binding);
+        });
+        cover(restored[0], restored[1]);
+        q54_endpoint_ids(restored[0], true, window.events.start);
+        q54_endpoint_ids(restored[1], true, window.events.start);
+        require(window.step.limb_births == 2 * (44 + 25), "wrong Q54 raw KV restore births");
+        report_q54_upstream(window, 0, live, 0, q54_upstream_arithmetic(window, live, 0, 0, audit(true)));
+        owners_.at(key) = std::move(restored[0]);
+        owners_.at(value) = std::move(restored[1]);
+        cover();
+    }
+
+    rms_partition::Window seal(Q54Custody& slot, unsigned key, unsigned value) const {
+        const auto live = cover();
+        const auto window = q54_upstream_call("seal_raw_kv", key_ready_, [&] {
+            slot.seal_raw_kv(owners_.at(key), owners_.at(value));
+        });
+        cover();
+        require(!window.step.limb_births, "Q54 raw KV seal copied coefficient backing");
+        report_q54_upstream(window, 0, live, 0, q54_upstream_arithmetic(window, live, 0, 0, 0));
+        return window.events;
+    }
+
+    uint64_t import_attention_key(EvalKey<DCRTPoly>& repack_key, const rms_partition::Window& last_window) const {
+        require(&repack_key == &key_ && repack_key.use_count() == 1, "wrong Q54 repack key owner");
+        const auto retire_start = alloc::rms_mark();
+        repack_key.reset();
+        const auto retired = alloc::rms_mark();
+        for (const auto& part : key_ids_) {
+            for (const auto id : part) {
+                const auto death = q54_rms_lifetime(id).death;
+                require(retire_start < death && death < retired, "Q54 repack key crossed into import");
+            }
+        }
+        const auto live = cover();
+        check_no_keys(context_);
+        Q54PublicKeyRecord record;
+        std::istream wire(&record);
+        EvalKey<DCRTPoly> imported;
+        const auto window = q54_upstream_call("attention_import", key_ready_, [&] {
+            imported = pllm::openfhe::read_eval_key(wire, context_, tag_);
+        });
+        const auto ids = q54_rms_key_ids(imported);
+        require(last_window.finish < retire_start && retired < window.events.start &&
+                    live == 306 && window.step.limb_births == q54_rms_key_limbs &&
+                    alloc::live_limbs() == live + q54_rms_key_limbs,
+                "Q54 raw prefix attention import overlaps arithmetic or has wrong inventory");
+        for (const auto& part : ids) {
+            for (const auto id : part)
+                require(window.events.start < id && id < window.events.finish && !q54_rms_lifetime(id).death,
+                        "Q54 raw prefix key was not born in the import window");
+        }
+        const auto rows = rms_partition::detail::inspect(alloc::rms_lifetimes(), window.events, window.step,
+                                                         q54_rms_key_limbs, live, 0);
+        rms_partition::detail::Peaks peaks;
+        peaks.observe(0, q54_rms_key_limbs);
+        const auto bounds = rms_partition::detail::make_bounds(window.step, peaks, live, 0);
+        require(rows && bounds && bounds->arithmetic_upper_bytes <= rms_partition::arithmetic_cap &&
+                    bounds->hybrid_limb_peak_bytes == rms_partition::shared_cap,
+                "Q54 raw prefix attention import split refused");
+        // The import is isolated: coefficient backing uses the shared slot;
+        // fixed and measured non-limb bytes use arithmetic. No key is installed.
+        imported.reset();
+        cover();
+        const auto ready = alloc::rms_mark();
+        for (const auto& part : ids) {
+            for (const auto id : part) {
+                const auto death = q54_rms_lifetime(id).death;
+                require(window.events.finish < death && death < ready, "Q54 imported key did not retire");
+            }
+        }
+        std::printf("Q54 upstream attention_import held_limbs=%zu limb_births=%zu "
+                    "aggregate_scratch_charge_bytes=%zu measured_nonlimb_peak_bytes=%zu "
+                    "arithmetic_upper_bytes=%zu key_import_bytes=%zu "
+                    "prior_stock_finish=%llu repack_key_retired=%llu import_start=%llu import_finish=%llu import_ready=%llu\n",
+                    live, window.step.limb_births, bounds->observed_aggregate_scratch_bytes,
+                    window.step.rms_nonlimb_peak_bytes,
+                    bounds->arithmetic_upper_bytes, bounds->hybrid_limb_peak_bytes,
+                    static_cast<unsigned long long>(last_window.finish),
+                    static_cast<unsigned long long>(retired),
+                    static_cast<unsigned long long>(window.events.start),
+                    static_cast<unsigned long long>(window.events.finish),
+                    static_cast<unsigned long long>(ready));
+        require(std::fflush(stdout) == 0, "Q54 upstream row flush failed");
+        return ready;
     }
 
 private:
@@ -604,14 +734,13 @@ void check_q54_upstream_allocations(const CryptoContext<DCRTPoly>& context, cons
         plain = run.encode("qkv_bias_encode", 44, inputs.dense_bias, true);
         run.add_bias(run.owner(10), plain);
     }
+    auto run = trial();
+    // The two divided Q lanes and KV tile survive both K/V routes.
+    run.admit(std::array{43, 43, 44});
     for (unsigned lane = 0; lane < inputs.repack.size(); ++lane) {
         const unsigned q = lane ? 25 : 44;
-        auto run = trial();
-        // The two divided Q lanes and KV tile survive the K/V route.
-        run.admit(std::array{43, 43, 44});
         unsigned source = 2;
         if (lane) {
-            run.owner(7) = run.operand(44, 2);  // raw K append
             run.owner(8) = run.clone("repack_v_restrict", 44, 2, q);
             source = 8;
         }
@@ -643,21 +772,88 @@ void check_q54_upstream_allocations(const CryptoContext<DCRTPoly>& context, cons
         }
         run.add(lane ? "repack_v_sum" : "repack_k_sum", q, 9, term);
         if (lane) {
-            for (auto& mask_slots : masks)
-                std::vector<double>().swap(mask_slots);
             run.retire(run.owner(8));  // restricted source dies at route exit
-            run.retire(run.owner(2));  // KV tile dies before V division
-            auto raw = std::move(run.owner(9));
-            run.drop("repack_v_drop", q, raw, true);
-            run.publish(raw, 3);
+        } else {
+            auto key_append = std::move(run.owner(9));
+            run.publish(key_append, 7);
         }
     }
+    run.retire(run.owner(2));
+    require(run.cover() == 310, "wrong Q54 upstream raw append inventory");
+}
+
+// Separate journal from the original Norm/QKV/repack witnesses. Start at
+// synthetic repack exits and carry the actual sealed pair across all phases.
+void check_q54_raw_prefix_allocations(const CryptoContext<DCRTPoly>& context) {
+    check_q54_modeled_attention_profile(context);
+    require(std::fegetround() == FE_TONEAREST, "wrong Q54 raw prefix floating point profile");
+    check_no_keys(context);
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const std::string tag(32, 'a');
+    constexpr auto kind = Q54Custody::Kind::RawKv;
+    const auto binding = [&](unsigned phase) { return q54_binding(q54_generated_plan_digest, tag, phase, kind); };
+    std::puts("Q54 raw prefix allocation witness (public synthetic operands and one key import per phase)");
+    require(std::fflush(stdout) == 0, "Q54 raw prefix header flush failed");
+    alloc::enable();
+    alloc::begin(alloc::Arm::rms);
     {
-        auto run = trial();
-        run.admit(std::array{43, 43, 24});
-        run.owner(7) = run.operand(44, 2);
-        auto raw = run.clone("repack_score_clone", 44, 7, 44);
-        run.drop("repack_score_drop", 44, raw, true);
-        run.publish(raw, 3);
+        std::optional<Q54Custody> sealed;
+        uint64_t previous_import_ready = 0;
+        for (unsigned phase = 0; phase < two_decode_phases; ++phase) {
+            auto key = q54_public_hybrid_key(context, *params, tag);
+            const auto key_ready = alloc::rms_mark();
+            require(previous_import_ready < key_ready, "Q54 raw prefix phases overlap key import");
+            std::printf("Q54 raw prefix phase=%u prior_import_ready=%llu repack_key_ready=%llu\n", phase,
+                        static_cast<unsigned long long>(previous_import_ready),
+                        static_cast<unsigned long long>(key_ready));
+            Q54UpstreamTrial run(context, *params, tag, key, key_ready);
+            run.admit(std::array{43, 43});
+            run.owner(2) = run.operand(44, 2);
+            run.owner(3) = run.operand(25, 2);
+            if (phase) {
+                require(sealed.has_value(), "missing Q54 raw prefix custody pair");
+                run.restore(*sealed, binding(phase - 1), 4, 5);
+                sealed.reset();
+                require(run.cover() == 448, "wrong Q54 raw KV restored overlap");
+                auto key_append = std::move(run.owner(2));
+                run.add("key_append_raw", 44, 4, key_append);
+                auto value_append = std::move(run.owner(3));
+                run.add("value_append_raw", 25, 5, value_append);
+            } else {
+                auto key_append = std::move(run.owner(2));
+                run.publish(key_append, 4);
+                auto value_append = std::move(run.owner(3));
+                run.publish(value_append, 5);
+            }
+            require(run.cover() == 310, "wrong Q54 raw KV accumulated overlap");
+            const auto key_ids = q54_endpoint_ids(run.owner(4));
+            const auto value_ids = q54_endpoint_ids(run.owner(5));
+            auto score = run.clone("score_clone", 44, 4, 44);
+            run.drop("score_drop", 44, score, true);
+            run.publish(score, 6);
+            require(run.cover() == 396, "wrong Q54 raw KV score overlap");
+            auto value = run.clone("value_clone", 25, 5, 25);
+            auto last_window = run.drop("value_prefix_drop", 25, value, true);
+            run.publish(value, 7);
+            require(run.cover() == 444 && q54_endpoint_ids(run.owner(4)) == key_ids &&
+                        q54_endpoint_ids(run.owner(5)) == value_ids,
+                    "Q54 raw KV originals changed during clone and drop");
+            if (phase + 1 < two_decode_phases) {
+                sealed.emplace(context, binding(phase), kind);
+                last_window = run.seal(*sealed, 4, 5);
+            }
+            run.retire(run.owner(4));
+            run.retire(run.owner(5));
+            require(run.cover() == 306, "wrong Q54 raw prefix attention inventory after retirement");
+            previous_import_ready = run.import_attention_key(key, last_window);
+        }
+        require(!sealed, "Q54 raw prefix fixture left a sealed pair");
     }
+    const auto journal = alloc::rms_lifetimes();
+    for (auto* row = journal.begin; row != journal.end; ++row)
+        require(row->death > row->birth, "unretired Q54 raw prefix limb generation");
+    alloc::seal(alloc::Arm::rms);
+    alloc::require_retired(alloc::Arm::rms);
+    alloc::disable();
+    check_no_keys(context);
 }
