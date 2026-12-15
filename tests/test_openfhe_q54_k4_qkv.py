@@ -37,8 +37,6 @@ def test_generated_k4_screen_reports_pilot_miss_without_native_reads(phase, monk
         pytest.fail("K4 diagnostic called a legacy replay/source path")
 
     monkeypatch.setattr(qkv, "_normalized", forbidden)
-    monkeypatch.setattr(qkv, "_check_source", forbidden)
-    monkeypatch.setattr(qkv.base, "_PROVIDER", None)
     radius = np.zeros(qkv.ORBIT)
     zero = qkv._k4_screen(*phase, radius)
     assert all(type(bound) is F and bound > 0 for bound in astuple(zero)[:-1])

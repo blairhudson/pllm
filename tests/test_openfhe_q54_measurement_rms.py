@@ -185,46 +185,10 @@ def test_existing_quote_reservation_drift_refused(phases, field):
         rms._limits(quote)
 
 
-def test_native_source_drift_refused():
-    provider = rms.energy.base._PROVIDER
-    source = provider.read_text()
-    changed = source.replace("        keys.enter(KeyStage::Qkv);", "        keys.enter(KeyStage::Repack);", 1)
-    assert changed != source
-    with pytest.raises(ValueError, match="key transition source differs"):
-        rms._check_source(changed, rms._SOURCE)
-    changed = source.replace("case KeyStage::Qkv: return {4, 32};", "case KeyStage::Qkv: return {4, 64};")
-    assert changed != source
-    with pytest.raises(ValueError, match="key transition source differs"):
-        rms._check_source(changed, rms._SOURCE)
-    changed = source.replace("        normalized.reset();\n        for (const auto& tile : qkv) {",
-                             "        for (const auto& tile : qkv) {")
-    assert changed != source
-    with pytest.raises(ValueError, match="key transition source differs"):
-        rms._check_source(changed, rms._SOURCE)
-    product = source.index("result = context->EvalMultNoRelin(left, align_right")
-    before, release, rest = source[product:].partition("aligned.reset();")
-    checks, relin, after = rest.partition("context->RelinearizeInPlace(result);")
-    assert release and relin
-    changed = source[:product] + before + checks + relin + release + after
-    with pytest.raises(ValueError, match="key transition source differs"):
-        rms._check_source(changed, rms._SOURCE)
-    for old, new in (
-        ("aligned.reset();\n                    require(!delayed_rms || clone.expired()",
-         "require(!delayed_rms || clone.expired()"),
-        ("projection.project(std::move(gamma), dense)", "projection.project(gamma, dense)"),
-        ("inputs = {};", "/* retain inputs */"),
-        ("context_->EvalAddInPlace(outputs[tile], plain);", "outputs[tile] = context_->EvalAdd(outputs[tile], plain);"),
-    ):
-        changed = source.replace(old, new)
-        assert changed != source
-        with pytest.raises(ValueError, match="key transition source differs"):
-            rms._check_source(changed, rms._SOURCE)
-    ingress = provider.with_name("eval_key_ingress.cpp").read_text()
-    changed = ingress.replace("auto b = read_polynomials(record, shape.basis, shape.digits);",
-                              "auto b = a;", 1)
-    assert changed != ingress
-    with pytest.raises(ValueError, match="key transition source differs"):
-        rms._check_source(changed, rms._KEY_SOURCE)
+def test_missing_norm_rotation_refused(monkeypatch):
+    monkeypatch.setattr(rms.U, "ROTATION_KEYS", tuple(k for k in rms.U.ROTATION_KEYS if k != 2048))
+    with pytest.raises(ValueError, match="wrong RMS rotation keys"):
+        rms._inputs(bridge=True)
 
 
 @pytest.fixture(scope="module")

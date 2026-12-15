@@ -187,20 +187,12 @@ def test_warm_replay_isolated_from_fixture_mutations():
     assert rms.compare(radius) == baseline
 
 
-def test_warm_replay_refuses_changed_provider_stride(tmp_path, monkeypatch):
-    source = rms.base._PROVIDER.read_text()
-    provider = tmp_path / "provider_probe.cpp"
-    provider.write_text(source)
-    monkeypatch.setattr(rms.base, "_PROVIDER", provider)
+def test_warm_replay_refuses_changed_stride(monkeypatch):
     baseline = rms.compare()
-
-    changed = source.replace("unary_dense_stride = 4", "unary_dense_stride = 8")
-    assert changed != source
-    rms.base._check_source(changed)  # The shared base pins alone miss this drift.
-    provider.write_text(changed)
-    with pytest.raises(ValueError, match="audited Q54 QKV unary dense geometry differs"):
-        rms.compare()
-    provider.write_text(source)
+    with monkeypatch.context() as changed:
+        changed.setattr(rms.qkv, "ROWS", 8)
+        with pytest.raises(ValueError, match="QKV geometry differs"):
+            rms.compare()
     assert rms.compare() == baseline
 
 

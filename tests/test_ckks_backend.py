@@ -715,8 +715,6 @@ def synthetic_ckks_source(tmp_path, monkeypatch):
     (checkpoint / "model.safetensors").symlink_to(blob)
     monkeypatch.setattr(experiment, "CHECKPOINT_BYTES", len(weights))
     monkeypatch.setattr(experiment, "CHECKPOINT_TENSORS", 1)
-    monkeypatch.setattr(experiment, "CHECKPOINT_SHA256", hashlib.sha256(weights).hexdigest())
-    monkeypatch.setattr(experiment, "CONFIG_SHA256", hashlib.sha256(config).hexdigest())
     return checkpoint, blob, values
 
 
@@ -724,11 +722,13 @@ def test_trained_ckks_reads_verified_slice_from_same_descriptor(monkeypatch, syn
     import numpy as np
     from examples.benchmarks import openfhe_ckks_continuation as experiment
 
-    checkpoint, _, values = synthetic_ckks_source
+    checkpoint, blob, values = synthetic_ckks_source
     pread = Mock(wraps=os.pread)
     monkeypatch.setattr(experiment.os, "pread", pread)
     with experiment._locked_checkpoint_reader(checkpoint, Mock()) as (_, read):
         count = pread.call_count
+        # Only the header is needed before the selected BF16 rows.
+        assert sum(call.args[1] for call in pread.call_args_list[1:]) == blob.stat().st_size - values.nbytes
         actual = read("matrix", (4, 3), slice(1, 3))
         assert actual.dtype == np.float32
         np.testing.assert_array_equal(actual, values[1:3].astype(np.float32))
@@ -746,7 +746,7 @@ def test_trained_ckks_reads_verified_slice_from_same_descriptor(monkeypatch, syn
 
 @pytest.mark.parametrize("repeated", [False, True], ids=["hull", "repeated"])
 @pytest.mark.parametrize("case", [
-    "fit", "miss", "high", "endpoint", "nonfinite", "digest", "replacement", "budget", "launch", "late",
+    "fit", "miss", "high", "endpoint", "nonfinite", "replacement", "budget", "launch", "late",
 ])
 def test_monitored_public_ideal_screen(monkeypatch, tmp_path, capsys, case, repeated):
     import numpy as np
@@ -794,9 +794,6 @@ def test_monitored_public_ideal_screen(monkeypatch, tmp_path, capsys, case, repe
     (checkpoint / "model.safetensors").symlink_to(blob)
     monkeypatch.setattr(experiment, "CHECKPOINT_BYTES", len(shard))
     monkeypatch.setattr(experiment, "CHECKPOINT_TENSORS", len(weights))
-    monkeypatch.setattr(experiment, "CHECKPOINT_SHA256",
-                        "0" * 64 if case == "digest" else hashlib.sha256(shard).hexdigest())
-    monkeypatch.setattr(experiment, "CONFIG_SHA256", hashlib.sha256(config).hexdigest())
     monkeypatch.setattr(screen, "VOCABULARY_SIZE", 2)
     monkeypatch.setattr(screen, "MAX_BATCH_ROWS", 1)
     argv = ["ideal-screen", "--checkpoint", str(checkpoint)]
@@ -844,7 +841,7 @@ def test_monitored_public_ideal_screen(monkeypatch, tmp_path, capsys, case, repe
 
         monkeypatch.setattr(ExecutionResourceScope, "finish", finish)
     faults = {
-        "nonfinite": (ValueError, "nonfinite"), "digest": (ValueError, "SHA-256"),
+        "nonfinite": (ValueError, "nonfinite"),
         "replacement": (ValueError, "identity changed"), "budget": (TimeoutError, "work budget"),
         "launch": (ResourcePolicyViolation, "available floor"), "late": (ResourcePolicyViolation, "available floor"),
     }
@@ -894,8 +891,8 @@ def test_monitored_public_ideal_screen(monkeypatch, tmp_path, capsys, case, repe
 
 
 @pytest.mark.parametrize("fault, match", [
-    ("config digest", "config.json SHA-256"),
-    ("weight digest", "model.safetensors SHA-256"),
+    ("config profile", "Qwen head profile"),
+    ("weight extent", "model.safetensors size differs"),
     ("short read", "model.safetensors short read"),
     ("replacement", "model.safetensors identity changed"),
     ("extra shard", "single unindexed"),
@@ -938,16 +935,16 @@ def test_trained_ckks_staging_fault_precedes_roles(monkeypatch, capsys, syntheti
         read("matrix", (4, 3), slice(1))
         pytest.fail("reader accepted fault")
 
-    if fault == "config digest":
-        monkeypatch.setattr(experiment, "CONFIG_SHA256", "0" * 64)
-    elif fault == "weight digest":
-        monkeypatch.setattr(experiment, "CHECKPOINT_SHA256", "0" * 64)
+    if fault == "config profile":
+        (checkpoint / "config.json").write_text("{}")
+    elif fault == "weight extent":
+        blob.write_bytes(blob.read_bytes()[:-1])
     elif fault == "short read":
         pread = os.pread
 
         def short_pread(fd, count, offset):
             raw = pread(fd, count, offset)
-            return raw[:-1] if count == experiment.CHECKPOINT_BYTES else raw
+            return raw[:-1] if count == 8 and offset == 0 else raw
 
         monkeypatch.setattr(experiment.os, "pread", short_pread)
     elif fault == "extra shard":

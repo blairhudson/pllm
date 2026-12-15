@@ -102,9 +102,8 @@ class Phase:
 
 
 def _inputs():
-    # Validate the live provider even when the numerical replay is warm.
-    drops.energy._check_provider()
-    qkv._check_source(qkv.base._PROVIDER.read_text())
+    drops.energy._check_keys(drops.energy.KEYS, drops.energy._orbit())
+    qkv._check_geometry()
     require((qkv.ROWS, qkv.WIDTH, U.HIDDEN, qkv.ORBIT, qkv.PERIOD) == (4, 1024, 896, 65536, 4096)
             and U.TWO_DECODE_SHAPES == SHAPES
             and (finite.ROWS, finite.ORBIT, finite.PERIOD) == (qkv.ROWS, qkv.ORBIT, qkv.PERIOD)

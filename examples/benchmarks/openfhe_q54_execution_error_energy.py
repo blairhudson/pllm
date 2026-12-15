@@ -37,11 +37,6 @@ SQUARE, CUT, REJOIN = 7, 33, 34
 FRESH, CAP = F(1, 2**29), 500
 KEYS = {4: 625, 32: 61313, 64: 139009, 256: 162817,
         512: 63489, 2048: 253953}
-_ROTATIONS_SOURCE_PIN = (
-    "\n    static std::vector<int32_t> rotations(KeyStage stage) {",
-    "\n    }",
-    "f9bec5a79139dd539c29e6e2c49fc63766992a8aff51b107084cc2a96c54556e",
-)
 INPUT_PINS = (
     "c1de21565d6b5dd632c6d8cf7a76afddc57fd98d0230351a23fc246ba8f0883a",
     "386aac34de0a90cb068757eda998d03b6d53c1693900c47eb2ca51e574e67d16",
@@ -527,25 +522,8 @@ def _bounds(prefix, records, points, rows, public, drops, fresh, cap, rem):
                   None if rows == ROWS else charge(terminal, ~active, raw=False)[1], tuple(trace))
 
 
-def _check_provider():
-    source_text = base._PROVIDER.read_text()
-    base._check_source(source_text)
-    start, end, digest = _ROTATIONS_SOURCE_PIN
-    begin = source_text.find(start)
-    finish = source_text.find(end, begin + len(start)) if begin >= 0 else -1
-    in_block_comment = source_text.rfind("/*", 0, begin) > source_text.rfind("*/", 0, begin)
-    require(source_text.count(start) == 1 and finish >= 0 and not in_block_comment,
-            "wrong provider Norm key inventory")
-    rotations = source_text[begin + 1:finish + len(end)]
-    keys = ", ".join(map(str, KEYS))
-    require(sha256(rotations.encode()).hexdigest() == digest
-            and f"            case KeyStage::Norm: return {{{keys}}};" in rotations.splitlines(),
-            "wrong provider Norm key inventory")
-
-
 def _generated():
     """Derive fresh point maps and arrays for each replay."""
-    _check_provider()
     _check_keys(KEYS, _orbit())
     bias = np.asarray(routed._bias_radii(), dtype=np.int64)
     staged, binding, skip = U._generated_composition_operands()

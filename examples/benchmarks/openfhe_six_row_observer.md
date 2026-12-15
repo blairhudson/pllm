@@ -8,38 +8,14 @@ error, authenticated execution, or protected residual proof is inferred.
 
 ## Generated qualification command
 
-Run only on the approved Darwin host with a fresh, detached source root at
-commit `720503ba677375546af56473e2852db24bfb7720`, tree
-`a238faa3ace72faa692955f934f369c4fedb26cb`. Use its ordinary Git files in place.
-The v2 early-reduction upstream serializer has SHA-256
-`8403be3c7bc345d7837920765c0fd61a94a5874c16ab3a4db18590117a5201fd`.
-Baseline RMS and attention peak live-tower counts are 634 and 402 in each phase.
-The sole extra entry, including ignored entries, must be the
-`python/pllm/_native.abi3.so` symlink to the exact installed extension beneath
-the approved interpreter’s venv. Keep the launcher outside the frozen root.
-Freeze launcher, source, interpreter/stdlib and installed packages through
-exit. `MODULES`, `WHEELS`, `PYTHON`, `VENV_CFG` and `OBSERVER` in the launcher
-are the before/after binding pins. The loaded extension is used for identity
-binding; the observer does not invoke native HE, providers, keys or spools.
-
-Set `ROOT` and `LAUNCHER` to their approved absolute paths. For the external
-launcher pinned below, the generated command (once authorized) is:
+From the repository root with PLLM installed in the active environment:
 
 ```sh
-PYTHON_BIN=/Users/blairhudson/workspace/pllm/.venv/bin/python
-LAUNCHER_SHA256=067ffdb0913c664c1fb73b02036c0200b2e2a31f8fb3fefa27f5e9840bedbc73
-if printf '%s  %s\n' "$LAUNCHER_SHA256" "$LAUNCHER" | /usr/bin/shasum -a 256 -c - >/dev/null 2>&1; then
-  /usr/bin/env -i PATH=/usr/bin:/bin HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
-    OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
-    /usr/bin/timeout -k 10s 300s "$PYTHON_BIN" -I -S -B -u -X pycache_prefix=/dev/null "$LAUNCHER" \
-    --root "$ROOT" --interpreter "$PYTHON_BIN" --generated
-else
-  printf '%s\n' 'six-row observer launcher verification failed' >&2
-  exit 1
-fi
+python -m examples.benchmarks.openfhe_six_row_observer --binding-only
+python -m examples.benchmarks.openfhe_six_row_observer --generated
 ```
 
-Use `--binding-only` in a separate fresh invocation for the identity/Darwin
+Use `--binding-only` in a separate fresh invocation for the import/Darwin
 control. It has no operands. `--generated` has no snapshot path; under the
 same resource scope as the trained route it exercises seed 642 (all six
 energy refusals), then seed 643 (six `deterministic-slack` rows). It returns a
@@ -49,23 +25,24 @@ successful exit. It is Darwin worker `ru_maxrss`, covering inter-sample peaks
 and startup in that process. The resource scope separately enforces sampled
 aggregate RSS. Keep stderr private. A policy refusal on the approved host
 leaves the peak unqualified. Both worker and parent check the measured peak
-against the margin-adjusted trained quote before release. With these pins,
+against the margin-adjusted trained quote before release. With these limits,
 6,838,393,241 bytes fits the 8 GiB estimate cap; one byte more exceeds it.
 
 ## Trained authorization and release
 
 Each trained checkpoint invocation requires generated qualification and
 a separate parent grant. The parent owns exclusivity and spends a fresh grant
-on one exact invocation, binding the verified launcher, frozen root,
+on one exact invocation, binding the checkout,
 interpreter, approved measured peak and absolute local snapshot. In that
 invocation only, replace `--generated` with
 `--generated-peak-bytes "$APPROVED_PEAK" --checkpoint "$APPROVED_SNAPSHOT"`.
-The peak argument is parent-supplied admission evidence; a SHA match or a
-reconstructed command does not authorize replay. A failed or cancelled
+The peak argument is parent-supplied admission evidence. A failed or cancelled
 invocation spends the grant. The launcher keeps no durable grant store.
 
-The reused checkpoint reader enforces its pinned revision, config and shard
-hashes, owned bounded slices and descriptor closure. The measuring worker
+The shared reader checks the snapshot directory name, config geometry,
+shard layout, tensor types and shapes, and file identity through bounded
+reads and descriptor closure. The caller supplies the intended local
+revision; the reader does not authenticate its contents. The measuring worker
 rechecks launch availability before issuance, binds the single descriptor
 tuple to independent copies and freezes the exact candidate wire. For this
 six-row CPU geometry only, use the larger of the shared 632,799,232-byte
@@ -417,7 +394,7 @@ not establish its origin or authorize publication.
   A separately reviewed trained entry must bind the verified local slice
   digest, exact provider plan and client fixture under its admission epoch
   before key generation. Reuse `_trained_weights` under the owning scope:
-  one pinned config/shard, full SHA-256 verification, bounded BF16 slices,
+  one local config/shard, validated tensor layout, bounded BF16 slices,
   identity checks through descriptor closure. Do not substitute generated
   bytes or clear midpoints for native residuals.
 - Generated Mode 8 now decodes six terminal records and three private

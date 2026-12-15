@@ -29,8 +29,6 @@ def _source_report(profile):
         "scope": "public-model ideal residual only; no CKKS error qualification",
         "source": {
             "revision": continuation.CHECKPOINT_REVISION,
-            "config_sha256": continuation.CONFIG_SHA256,
-            "weights_sha256": continuation.CHECKPOINT_SHA256,
             "vocabulary_size": VOCABULARY_SIZE,
         },
         "geometry": {"hidden": continuation.HIDDEN, "query_heads": 2, "kv_heads": 1, "head_width": HEAD_WIDTH},

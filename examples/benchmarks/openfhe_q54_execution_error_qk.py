@@ -474,7 +474,7 @@ def _resident(prefix, cache_tags, appends, live_extent, raw_error, transition):
 def replay(secret_cap=SECRET_CAP):
     """Build both Q43 ingress bounds for the exact generated three-phase fixture."""
     cap = tail._exact(secret_cap)
-    tail.check_source(QKV.base._PROVIDER.read_bytes(), (tail._NATIVE / "README.md").read_text())
+    QKV._check_geometry()
     QKV._check_arm(QKV.RAW)
     public, gamma, output = QKV._profiles()
     QKV.parameters.check_profile(public)

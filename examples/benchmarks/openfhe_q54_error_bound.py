@@ -2,8 +2,6 @@
 
 from collections import Counter
 from fractions import Fraction as F
-from hashlib import sha256
-from pathlib import Path
 from struct import unpack_from
 import sys
 
@@ -19,34 +17,6 @@ ROW_NORM = F(11314, 1000)  # upper bound on sqrt(128)
 TARGET, STEP = F(9, 1000), F(1, 10**12)
 CLEAR_WIRE = "b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0"
 
-# Include the shared rotation decomposition and default-inactive post-MLP
-# key cursor. These pins do not attest to a build or execution.
-SOURCE_PINS = (
-    ("constexpr uint32_t refresh_slots", ";", "84a95982d5bffc530339df149f08f4cc8ac8729af6475e5fe4251c5450b7ddc0"),
-    ("struct PackedBlock {", "\n};", "ddb6c7725b4fd45677b5ef783f29de8e35a69cae5c9937235547e970d1c01f29"),
-    ("constexpr uint32_t q54_attention_index", ";",
-     "951f4949fb92d583c41d2a4a808c162d763e3bea36bac58c2e8ba8877b9e175d"),
-    ("unsigned physical_rotation_count(", "\n};",
-     "706964b48f9c1741b974cbd4122f64b1245d0eed93c90afca0a9cd1a42f4a5b7"),
-    ("Ciphertext<DCRTPoly> evaluate_packed_plan(", "\n}",
-     "0b8facd6576e7a22af12d470f0f8e380940a557e2a72fd2cd1cb59615a7ac4eb"),
-    ("struct Q54DelayedRms {", "\n};",
-     "70074847ce32087e6744a184457830e674560b6d56c509c52ce2555021d47df2"),
-    ("constexpr uint32_t q54_parity_step", "\nstruct PackedReadLimits",
-     "f6ce835b34d0c7a9558780520d514f950bf8448fd08e6f2c48b3fdc3ccd293b3"),
-    ("void require_prefill_attention_rotation(", "\n    }",
-     "a34c956b84f2b2e44fa7dbdb3e756040b9520c309de2b37c258a6b248bb1514d"),
-    ("void accumulate_dense_projection(", "\n}",
-     "b4a445a00aa1a4340fa78fe5f68d689c33b1f277c5bf3d88ece32c407cf92e7b"),
-    ("Ciphertext<DCRTPoly> repack_attention_operand(", "\n}",
-     "276e87df57d6abdcbcfbb379b275a46e4439163a8532bb6935816a929285e657"),
-    ("void accumulate_attention_output(", "\n}",
-     "3f25a6bbbc3e3eee5646d6abe843825f88ad7c1b9c8d864daf48cc1736e6f515"),
-    ("Ciphertext<DCRTPoly> add_attention_residual(", "\n}",
-     "eafc3f1d4ba165c7a54c56c5095cf9656b9741c33326de752b43eb6f8a8889b4"),
-    ("void evaluate_packed_block(", "\n}",
-     "de1a6ea606954e08d8ed30c5d73d67cf7c0f57fb9c8e9d3188bf2f1c9016ebdc"),
-)
 VALUE_SUFFIX = (
     (1, 103, 2), (5, 126, 4), (0, 126, 127), (5, 128, 4), (5, 129, 4),
     (0, 128, 130), (5, 131, 16), (0, 131, 132),
@@ -58,14 +28,6 @@ PHASE_CAPS = {4: (F(147, 1000), 20), 5: (F(1506, 1000), 2), 6: (F(1506, 1000), 2
 def require(condition, reason):
     if not condition:
         raise ValueError(reason)
-
-
-def check_source(source):
-    for start, end, digest in SOURCE_PINS:
-        begin = source.index(start)
-        finish = source.index(end, begin) + len(end)
-        require(sha256(source[begin:finish].encode()).hexdigest() == digest,
-                f"audited source region changed: {start}")
 
 
 def replay():
@@ -329,8 +291,6 @@ def main():
     print("upstream all-root radii, and independently verified execution binding.")
     print("Value early cut assumes exact W,V,I; bias-aware model assumes root-shaped secret cap")
     print("min(400*r,1500) and root caps on actual P lifts after subtracting 10.")
-    source = Path("benchmarks/native/openfhe_refresh/provider_probe.cpp").read_text()
-    check_source(source)
     slacks = replay()
     counts = rotation_support(VALUE_SUFFIX)
     bias = enumerate_roots(counts)

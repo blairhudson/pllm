@@ -836,7 +836,6 @@ def _replay_candidate(staged, binding, serialized, candidate, *, fourfold=False,
 
 def _generated_q54_fourfold_clear(staged, binding, candidate, fixture, *, early_value=False,
                                  delayed_value=False, ideal=None, check_work=None):
-    # The supervisor checks the external provider pin before this replay.
     _require_generated_payload(fixture, _CLIENT_PIN, "client fixture")
     if candidate.wire.startswith((_RESCALED_RMS_CLEAR, _RESCALED_RMS_DESCRIPTOR_CLEAR)):
         raise ValueError("Q54 RMS rescale is not part of the pinned provider/client fixture")

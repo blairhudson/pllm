@@ -188,9 +188,8 @@ def _projection_weights(table, rows, weights, bias, gamma):
 
 
 def _fixtures():
-    # Audit the current provider and regenerate the working state each time.
     # Read-only array flags and frozen records cannot protect a shared cache.
-    qkv._check_source(base._PROVIDER.read_text())
+    qkv._check_geometry()
     staged, binding, skip = U._generated_composition_operands()
     candidate = U._checked_generated_candidate(staged, binding, skip)
     public = parameters.public_profile()

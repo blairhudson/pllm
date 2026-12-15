@@ -347,7 +347,7 @@ def test_benchmark_phase_feeds_back_both_heads_atomically(session, transport, mo
     original = eager_output.copy()
     phases, counts = [], {}
     weights = object()
-    profile = benchmark._serial_profile({"num_attention_heads": 14, "num_key_value_heads": 2}, "a" * 64)
+    profile = benchmark._serial_profile({"num_attention_heads": 14, "num_key_value_heads": 2})
     phase = serial.serial_phase
 
     def mixed_up(*args, **kwargs):
@@ -379,17 +379,17 @@ def test_benchmark_phase_feeds_back_both_heads_atomically(session, transport, mo
 
 def test_locked_topology_and_head_order_bind_a_distinct_session(monkeypatch):
     config = {"num_attention_heads": 14, "num_key_value_heads": 2}
-    profile = benchmark._serial_profile(config, "a" * 64)
+    profile = benchmark._serial_profile(config)
     binding = benchmark._serial_binding(profile)
     assert len(binding) == 32
-    for field, value in (("query_heads", (1, 0)), ("kv_head", 1), ("config_sha256", "b" * 64),
+    for field, value in (("query_heads", (1, 0)), ("kv_head", 1), ("head_width", 32),
                          ("shapes", ((4, 4), (1, 6)))):
         assert benchmark._serial_binding(profile | {field: value}) != binding
     with pytest.raises(ValueError, match="locked Qwen GQA topology"):
-        benchmark._serial_profile(config | {"num_key_value_heads": 7}, "a" * 64)
+        benchmark._serial_profile(config | {"num_key_value_heads": 7})
     monkeypatch.setattr(serial, "QUERY_HEADS", (6, 7))
     with pytest.raises(ValueError, match="must share KV head 0"):
-        benchmark._serial_profile(config, "a" * 64)
+        benchmark._serial_profile(config)
 
 
 def test_serial_role_pins_current_provider_in_both_import_modes(monkeypatch, tmp_path):

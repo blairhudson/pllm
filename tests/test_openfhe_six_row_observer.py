@@ -1,13 +1,10 @@
 from copy import deepcopy
-from base64 import urlsafe_b64encode
 from fractions import Fraction
-import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import signal
-import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -21,7 +18,7 @@ from examples.benchmarks import openfhe_fixed_tail_source as source
 from examples.benchmarks import openfhe_fixed_upstream as candidate
 from examples.benchmarks import openfhe_six_row_comparison as comparison
 from examples.benchmarks import openfhe_six_row_observer as observer
-from pllm.runtime import benchmark_resources, host_swap
+from pllm.runtime import host_swap
 from pllm.runtime.benchmark_resources import ExecutionResourceScope
 from test_ckks_backend import _refresh_observation
 
@@ -203,16 +200,12 @@ def test_six_row_cpu_quote_keeps_shared_reserve_cache_and_measured_peak_margin()
 
 
 def _generated_args():
-    return SimpleNamespace(root=None, interpreter=None, checkpoint=None, generated=True, binding_only=False,
+    return SimpleNamespace(checkpoint=None, generated=True, binding_only=False,
                            generated_peak_bytes=None, fourfold_fit=False, delayed_clear=False, refined_attention=False,
                            refined_input_rms=False, rms_rescale=None, rms_envelope=False, qkv_envelope=False)
 
 
-def _mock_generated_binding(monkeypatch, *, check_loaded=lambda: None):
-    modules = {"numpy": np, "openfhe_ckks_continuation": continuation,
-               "openfhe_fixed_tail_source": source, "openfhe_fixed_upstream": candidate,
-               "openfhe_six_row_comparison": comparison, "benchmark_resources": benchmark_resources}
-    monkeypatch.setattr(observer, "bind", lambda root, interpreter: (modules, check_loaded))
+def _mock_generated_binding(monkeypatch):
     monkeypatch.setattr(continuation, "_trained_weights", Mock(side_effect=AssertionError("no checkpoint I/O")))
     monkeypatch.setattr(continuation, "run_roles", Mock(side_effect=AssertionError("no native HE")))
     monkeypatch.setattr(observer.resource, "getrusage", lambda who: SimpleNamespace(ru_maxrss=123))
@@ -676,24 +669,8 @@ def test_mocked_generated_peak_must_fit_trained_quote(monkeypatch, over_limit):
     continuation.run_roles.assert_not_called()
 
 
-def test_generated_diagnoses_final_loaded_check_before_peak(monkeypatch):
-    loaded = Mock(side_effect=ImportError("/private/origin"))
-    _mock_generated_binding(monkeypatch, check_loaded=loaded)
-    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(3))
-    monkeypatch.setattr(observer, "_observe", Mock(side_effect=_generated_reports()))
-    peak = Mock()
-    monkeypatch.setattr(observer.resource, "getrusage", peak)
-    with pytest.raises(ValueError) as failure:
-        observer._run_worker(_generated_args(), time.monotonic() + 5)
-    assert observer.GENERATED_ABORTS[observer._generated_abort_code(failure.value)] == "final-loaded"
-    loaded.assert_called_once()
-    peak.assert_not_called()
-
-
 def _invoke_parent(monkeypatch, root, *mode):
-    monkeypatch.setattr(observer, "_runtime", lambda interpreter: None)
-    monkeypatch.setattr(sys, "argv", ["observer", "--root", str(root),
-                                     "--interpreter", sys.executable, *mode])
+    monkeypatch.setattr(sys, "argv", ["observer", *mode])
     handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         observer.main()
@@ -947,14 +924,14 @@ def test_parent_releases_only_one_bounded_frame_after_process_exit(program, erro
 ])
 @pytest.mark.parametrize("generated", [False, True])
 def test_worker_only_encodes_generated_failures(monkeypatch, capsys, failure, expired, code, generated):
-    monkeypatch.setattr(observer, "_runtime", Mock())
+    monkeypatch.setattr(sys, "addaudithook", Mock())
     monkeypatch.setattr(observer.os, "getsid", lambda _: os.getpid())
     monkeypatch.setattr(observer.stat, "S_ISFIFO", lambda _: True)
     monkeypatch.setattr(observer, "_run_worker", Mock(side_effect=failure))
     if expired:
         monkeypatch.setattr(observer, "_remaining", Mock(side_effect=[1, TimeoutError("/private/deadline")]))
     mode = "--generated" if generated else "--binding-only"
-    monkeypatch.setattr(sys, "argv", ["observer", "--root", "/", "--interpreter", sys.executable, mode])
+    monkeypatch.setattr(sys, "argv", ["observer", mode])
     with pytest.raises(SystemExit) as exit:
         observer.main(worker_deadline=time.monotonic() + 5)
     assert exit.value.code == (code if generated else 1)
@@ -1277,165 +1254,3 @@ def test_parent_reports_unresolved_retirement_within_existing_budgets(tmp_path, 
     names = [attempt[0] for attempt in attempts.mock_calls]
     assert names == ["kill"] * kill.call_count + ["wait"] * wait.call_count + ["probe"] * probe.call_count
     assert clock[0] == pytest.approx(5 if fault in ("lost-anchor", "group-probe") else 10)
-
-
-def test_pinned_observer_mutation_refuses_before_import(tmp_path, monkeypatch):
-    site = tmp_path / "site"
-    installed = site / "pllm/_native.abi3.so"
-    installed.parent.mkdir(parents=True)
-    installed.write_bytes(b"mutated observer")
-    native = tmp_path / observer.NATIVE_PATH
-    native.parent.mkdir(parents=True)
-    native.symlink_to(installed)
-    monkeypatch.setattr(observer, "_runtime", lambda interpreter: site)
-    monkeypatch.setattr(observer, "_tracked_tree", lambda root: set())
-    monkeypatch.setattr(observer, "MODULES", {})
-    imported = Mock(side_effect=AssertionError("no load before observer digest check"))
-    monkeypatch.setattr(observer.importlib, "import_module", imported)
-    with pytest.raises(ValueError, match="runtime digest"):
-        observer.bind(tmp_path, Path(sys.executable))
-    imported.assert_not_called()
-
-
-@pytest.mark.parametrize("name", [
-    "benchmarks", "benchmarks.research", "benchmarks.research.rosetta_public_encoder", "benchmarks.other",
-])
-def test_preloaded_encoder_tree_refused_before_import(tmp_path, monkeypatch, name):
-    site = tmp_path / "site"
-    installed = site / "pllm/_native.abi3.so"
-    installed.parent.mkdir(parents=True)
-    installed.touch()
-    native = tmp_path / observer.NATIVE_PATH
-    native.parent.mkdir(parents=True)
-    native.symlink_to(installed)
-    monkeypatch.setattr(observer, "_runtime", lambda interpreter: site)
-    monkeypatch.setattr(observer, "_tracked_tree", lambda root: set())
-    monkeypatch.setattr(observer, "_pin", Mock())
-    monkeypatch.setattr(observer, "MODULES", {})
-    monkeypatch.setattr(observer, "WHEELS", {})
-    monkeypatch.setattr(observer, "sys", SimpleNamespace(modules={name: None}))
-    imported = Mock(side_effect=AssertionError("no load after preloaded module refusal"))
-    monkeypatch.setattr(observer.importlib, "import_module", imported)
-    with pytest.raises(ImportError, match="loaded before verification"):
-        observer.bind(tmp_path, Path(sys.executable))
-    imported.assert_not_called()
-
-
-def test_encoder_chain_in_real_isolated_python(tmp_path):
-    observer_path = Path(observer.__file__).resolve()
-    repo = observer_path.parents[2]
-    chain = (
-        "benchmarks/__init__.py", "benchmarks/research/__init__.py",
-        "benchmarks/research/rosetta_public_encoder.py",
-    )
-    for relative in chain:
-        target = tmp_path / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes((repo / relative).read_bytes())
-    unrelated = "benchmarks/research/other.py"
-    (tmp_path / unrelated).write_text("raise AssertionError('unexpected code executed')\n")
-    script = """
-import importlib
-from pathlib import Path
-import runpy
-import sys
-
-assert sys.flags.isolated and sys.flags.no_site
-root = Path(sys.argv[2])
-search = sys.path.copy()
-finder_type = runpy.run_path(sys.argv[1])['_BoundImports']
-tracked = {root / path: root / path for path in sys.argv[3:]}
-finder = finder_type(root, root / 'site', tracked)
-finder.check_preloaded()
-sys.meta_path.insert(0, finder)
-from benchmarks.research.rosetta_public_encoder import binary64, half_away, mul_word, seek
-assert binary64(1) == mul_word(1, 1) == half_away(1) == 1
-assert sys.path == search
-finder.check_loaded()
-assert set(name for name in sys.modules if name.split('.')[0] == 'benchmarks') == {
-    'benchmarks', 'benchmarks.research', 'benchmarks.research.rosetta_public_encoder',
-}
-try:
-    importlib.import_module('benchmarks.research.other')
-except ImportError as error:
-    assert 'unexpected benchmarks import' in str(error)
-else:
-    raise AssertionError('unrelated tracked module loaded')
-"""
-    subprocess.run(
-        [sys.executable, *observer.FLAGS, "-c", script, str(observer_path), str(tmp_path), *chain, unrelated],
-        cwd="/", check=True, timeout=15,
-    )
-
-
-@pytest.mark.parametrize(("fault", "reason"), [
-    ("untracked", "bound import origin differs"),
-    ("foreign-origin", "bound encoder origin differs"),
-    ("wrong-file", "loaded file differs"),
-    ("unexpected-module", "unexpected benchmarks import"),
-])
-def test_encoder_origin_refusals(tmp_path, monkeypatch, fault, reason):
-    name = "benchmarks.research.rosetta_public_encoder"
-    parent = tmp_path / "benchmarks/research"
-    parent.mkdir(parents=True)
-    expected = parent / "rosetta_public_encoder.py"
-    expected.touch()
-    alternate = parent / "other.py"
-    alternate.touch()
-    finder = observer._BoundImports(tmp_path, tmp_path / "site", {alternate: alternate})
-    with pytest.raises(ImportError, match=reason):
-        if fault == "untracked":
-            finder.find_spec(name, [str(parent)])
-        else:
-            finder.paths[expected] = expected
-            spec = finder.find_spec(name, [str(parent)])
-            loaded_file = spec.origin
-            if fault == "foreign-origin":
-                spec.origin = loaded_file = str(alternate)
-            elif fault == "wrong-file":
-                loaded_file = str(alternate)
-            elif fault == "unexpected-module":
-                name = "benchmarks.research.other"
-            module = SimpleNamespace(__spec__=spec, __file__=loaded_file)
-            monkeypatch.setattr(observer, "sys", SimpleNamespace(modules={name: module}))
-            finder.check_loaded()
-
-
-@pytest.mark.parametrize("extra", [b"ignored.pyc\0", b".venv/bin/python\0"])
-def test_frozen_tree_rejects_ignored_extras(tmp_path, monkeypatch, extra):
-    def git(command):
-        tail = command[command.index("-C") + 2:]
-        return {
-            ("rev-parse", "--show-toplevel"): str(tmp_path).encode() + b"\n",
-            ("rev-parse", "HEAD", "HEAD^{tree}"): f"{observer.COMMIT}\n{observer.TREE}\n".encode(),
-            ("rev-parse", "--abbrev-ref", "HEAD"): b"HEAD\n",
-            ("status", "--porcelain", "--untracked-files=no"): b"",
-            ("ls-files", "--others", "-z"): observer.NATIVE_PATH.encode() + b"\0" + extra,
-        }[tuple(tail)]
-
-    monkeypatch.setattr(subprocess, "check_output", git)
-    with pytest.raises(ValueError, match="sole observer link"):
-        observer._tracked_tree(tmp_path)
-
-
-def test_wheel_pin_rejects_changed_bytes_and_unrecorded_import(tmp_path):
-    package = tmp_path / "test_pkg"
-    package.mkdir()
-    module = package / "__init__.py"
-    module.write_bytes(b"valid")
-    metadata = tmp_path / "test_pkg-1.dist-info"
-    metadata.mkdir()
-    record = metadata / "RECORD"
-    digest = hashlib.sha256(b"valid").digest()
-    rec = f"test_pkg/__init__.py,sha256={urlsafe_b64encode(digest).decode().rstrip('=')},5\n"
-    record.write_text(rec)
-    pin = hashlib.sha256(rec.encode()).hexdigest()
-    args = (tmp_path, "test_pkg", "test_pkg-1", pin)
-    assert observer._wheel_paths(*args) == {module}
-    module.write_bytes(b"fault")
-    with pytest.raises(ValueError, match="differs from RECORD"):
-        observer._wheel_paths(*args)
-    module.write_bytes(b"valid")
-    (package / "extra.py").write_bytes(b"fault")
-    with pytest.raises(ValueError, match="inventory differs"):
-        observer._wheel_paths(*args)

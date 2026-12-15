@@ -31,14 +31,12 @@ from pllm.runtime.ckks_softmax import polynomial
 ROTATION_KEYS = (-32, 1, 4, 32, 64, 256, 512, 2048)
 ROTATION_CHAINS = {16: (4,) * 4, 1024: (512,) * 2}
 CHECKPOINT_REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
-# Same revision and SHA-256 pins as gkm_width_audit.py; avoid importing its CLI.
-CHECKPOINT_SHA256 = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"
-CONFIG_SHA256 = "18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45"
+# Local snapshot layout for the selected revision.
 CHECKPOINT_BYTES = 988_097_824
 CHECKPOINT_TENSORS = 290
 CHECKPOINT_CONFIG_LIMIT = 16 << 10
 CHECKPOINT_HEADER_LIMIT = 1 << 20
-CHECKPOINT_READ_LIMIT = 2 << 20  # Covers the widest selected BF16 row block and hash chunks.
+CHECKPOINT_READ_LIMIT = 2 << 20  # Covers the widest selected BF16 row block.
 WIDTH = 128
 KEY_SPOOL_CACHE_ALLOWANCE = 64 << 20
 CONTINUATION_LAUNCH_FLOOR = 9_219_061_234
@@ -312,7 +310,7 @@ def _locked_checkpoint_reader(checkpoint, resources, *, require_launch_headroom=
         if not 0 < size <= maximum or (exact and size != maximum):
             raise ValueError(f"checkpoint {name} size differs from the pinned bounds")
         # Local HF snapshots may use symlinks. Bind both the snapshot entry
-        # and the opened regular file for hashing and every subsequent read.
+        # and the opened regular file for every bounded read.
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
         stack.callback(os.close, fd)
 
@@ -342,8 +340,6 @@ def _locked_checkpoint_reader(checkpoint, resources, *, require_launch_headroom=
     with ExitStack() as files:
         config_size, config_range, check_config = open_source(files, "config.json", CHECKPOINT_CONFIG_LIMIT)
         config_bytes = config_range(0, config_size)
-        if hashlib.sha256(config_bytes).hexdigest() != CONFIG_SHA256:
-            raise ValueError("checkpoint config.json SHA-256 differs from the pin")
         config = source_io._checkpoint_json(config_bytes, "checkpoint config")
         fields = ("model_type", "hidden_size", "num_attention_heads", "num_key_value_heads",
                   "vocab_size", "num_hidden_layers", "rope_theta", "rms_norm_eps")
@@ -352,12 +348,6 @@ def _locked_checkpoint_reader(checkpoint, resources, *, require_launch_headroom=
             raise ValueError("checkpoint differs from the pinned Qwen head profile")
 
         size, shard_range, check_shard = open_source(files, "model.safetensors", CHECKPOINT_BYTES, exact=True)
-        digest = hashlib.sha256()
-        for offset in range(0, size, CHECKPOINT_READ_LIMIT):
-            digest.update(shard_range(offset, min(CHECKPOINT_READ_LIMIT, size - offset)))
-        if digest.hexdigest() != CHECKPOINT_SHA256:
-            raise ValueError("checkpoint model.safetensors SHA-256 differs from the pin")
-
         specs = checkpoint_shards.parse_shards(
             [("model.safetensors", size)], file_size=lambda extent: extent,
             read_range=lambda _name, _entry, offset, count: shard_range(offset, count), read_index=None,
@@ -466,8 +456,6 @@ def continuation_fixture(checkpoint=None, *, resources=None):
     fixture = np.stack((inputs, tiles), axis=1).astype("<f8", copy=False).tobytes()
     staging = None if checkpoint is None else {
         "checkpoint_revision": CHECKPOINT_REVISION,
-        "config_sha256": CONFIG_SHA256,
-        "weights_sha256": CHECKPOINT_SHA256,
         "weights_bytes": CHECKPOINT_BYTES,
     }
     return fixture, plan, np.asarray(expected), staging, {

@@ -1,15 +1,10 @@
 """One-shot CPU observer for the fixed six-row Q54 continuation."""
 
 import argparse
-from base64 import urlsafe_b64encode
-import csv
 from enum import IntEnum
 import errno
 from fractions import Fraction
 from functools import partial
-import hashlib
-import importlib
-from importlib.machinery import PathFinder
 from itertools import combinations
 import json
 import math
@@ -19,124 +14,19 @@ import resource
 import selectors
 import signal
 import stat
-import subprocess
 import sys
 import time
 
 
-COMMIT = "720503ba677375546af56473e2852db24bfb7720"
-TREE = "a238faa3ace72faa692955f934f369c4fedb26cb"
-PYTHON = "7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d"
-VENV_CFG = "7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545"
-OBSERVER = "3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f"
-NATIVE_PATH = "python/pllm/_native.abi3.so"
-MODULES = {
-    "benchmarks":
-        "2ce4b5902be75b7bbf0c2d2fee471e1989737f8983e7519302019e57bfe023a7",
-    "benchmarks.research":
-        "eec334d400930bc338253bc62a66946cf36e92da23c5bbefac67fcbe4217ff67",
-    "benchmarks.research.rosetta_public_encoder":
-        "d7c59d48cb4377fc44dee4f2167f453da39593345f078fef1b271eb8284e5198",
-    "examples.benchmarks.openfhe_ckks_continuation":
-        "c9181f115a5da7a26175d05254f004368b1cca06980d4244dc7c7fd42c82ab2a",
-    "examples.benchmarks.openfhe_fixed_tail_source":
-        "86d283444a388460af8d2ae821fe7ed15b2c605aafc9ede9ad5f23d8d402b5ee",
-    "examples.benchmarks.openfhe_fixed_tail":
-        "deb40ce38a12237a4776b529b23446d7ec145ed3d59d379bedb65322020d0188",
-    "examples.benchmarks.openfhe_fixed_upstream":
-        "8403be3c7bc345d7837920765c0fd61a94a5874c16ab3a4db18590117a5201fd",
-    "examples.benchmarks.openfhe_six_row_comparison":
-        "75dfc24f911f85e1e037f67c15f38184eb293c32a9e5b6e2a6070925357ccd9f",
-    "examples.benchmarks.openfhe_six_row_observer":
-        "8cfb644c632d3a2cd9b40f5667dbb6aba724003ff82029dbb9dd5fd54414a59e",
-    "examples.benchmarks.openfhe_q54_coefficient_bounds":
-        "a43e50278b4337085f1ce8f16f222fa154aca270cb9d5aa46fb265fbda5400e5",
-    "examples.benchmarks.openfhe_q54_execution_error":
-        "1a64222928f2055cfa80260104aa94bc393ef01c1e2b111fb4184a62c2c0e4d2",
-    "examples.benchmarks.openfhe_q54_execution_error_energy":
-        "be08dd666850b8ab6776ce2e8547a797b6b0ef9956686bf69bdb285a89ec9c26",
-    "examples.benchmarks.openfhe_q54_execution_error_parameters":
-        "dacac91ac98833dcfc588d78ad08ad6101293b90078113b364a5a442e7439e34",
-    "examples.benchmarks.openfhe_q54_execution_error_prefix":
-        "df096596e72ae8807a36ff01f03780e07b4d1b418e8c3c3c500243f510210c54",
-    "examples.benchmarks.openfhe_q54_execution_error_qkv":
-        "6ddb72a52eccbd30bd5390c17bf4b7acd93572b52ee3c2505eb40b062be2e959",
-    "examples.benchmarks.openfhe_q54_execution_error_reciprocal":
-        "7f756e7b53b69e9440da0ea3135544ac24cf744b0ffd24170e15a9b6258bad42",
-    "examples.benchmarks.openfhe_q54_execution_error_repack":
-        "491ce28f86f000366fb2db8423c6ca25b4b45dcb9f9feb3dc2b6d63667aeaa58",
-    "examples.benchmarks.openfhe_q54_execution_error_repeat":
-        "27b1d58f53019b82788460de1a3a178c4b13ab9b12c2cb04acec47f53c758fd7",
-    "examples.benchmarks.openfhe_q54_execution_error_residual":
-        "edc3b2cd975690251680bc4979e40caeaa2d260af6e09c9fddb9a81ac83c5fe5",
-    "examples.benchmarks.openfhe_q54_execution_error_rms_events":
-        "bef22426c83770eeff7f75e794fc96cf2a16fb84430c95feb453325619bc9b6f",
-    "examples.benchmarks.openfhe_q54_execution_error_rms_residual":
-        "e81c439cf8f31292dd5482b1c7b6bdcd66b82f8c48dab1ea7226aa231ab4fb2e",
-    "examples.benchmarks.openfhe_q54_execution_error_rms_route":
-        "859e0f61d86601b1aa252520d356136163a3f821260b379be7adfb1ad46b22ec",
-    "examples.benchmarks.openfhe_q54_execution_error_routed":
-        "aaacab8c973151faf445a9c3bc15c1a0728687006b8874309101c98f8d9e8261",
-    "examples.benchmarks.openfhe_q54_execution_error_score":
-        "ce1d4913b92d88819126da5fad39e98ca93cf32725b6e9ada58f7ba997f00faf",
-    "examples.benchmarks.openfhe_q54_execution_error_window":
-        "a103aa53dfb97a16d71738a9f14886a37131a8012a6132d1bd75247cf2000ffc",
-    "examples.benchmarks.openfhe_q54_execution_error_wrap":
-        "64ad8807020f385f8a4f5aff210f8d994ecce4ce4ae7359a1b95e6dcaf4e511e",
-    "examples.benchmarks.openfhe_q54_measurement":
-        "cfeb5cc5d4f66352d79c3836c04e6f55f932e109061b95bcce928deb3bdba43c",
-    "examples.benchmarks.openfhe_q54_measurement_parity":
-        "5c6e7c963d895f36c188e70b1d1743c1b03d8fbd06de3240173e20cbb511ec86",
-    "examples.benchmarks.openfhe_q54_error_bound":
-        "7f5125f07590f526d4fcf2d0ee75b7b3554b265db48b2dc9d37360e1346d179c",
-    "examples.benchmarks.openfhe_q54_lift_bound":
-        "af2853826aeca2da3678da059be813e1aafc007b801a32c667496fcee21af93d",
-    "examples.benchmarks.openfhe_q54_switch_oracle":
-        "4a7d7623c4a6d3027a06afd6faae6a93bab1881ee4ce73d507684690129dc03f",
-    "examples.benchmarks.openfhe_post_rms_domain_control":
-        "489691152dd3e66af34c2948b560443f5481a1e94638cf9099b872287909bcde",
-    "examples.benchmarks.openfhe_post_rms_replacement_control":
-        "170faae7f8a16bec5fed0961d80aeec20719d0260c6e934b7e8590a79ca62516",
-    "examples.benchmarks.openfhe_post_mlp_gain":
-        "1ea8ae473419df3acba8aafece046ccef4baf0f82502b4351c489ce2d7341c64",
-    "examples.benchmarks.openfhe_packed_schedule":
-        "fc7109565800be0ebca0646a2b89a79a1456e087e471a9b073881a348c6bb8e6",
-    "examples.benchmarks.openfhe_refresh_roles":
-        "f9d65743eb910b9d492031fedf311bdd48e1b271a0d4172f19d0e846e651f302",
-    "examples.benchmarks.qwen_ckks_rms_norm":
-        "3bc5704df5a7a76f6daaa4619040923fbe230e3fc7dd7c875f0ec9ae05095af4",
-    "pllm.runtime.benchmark_resources":
-        "836840c05e9a80297aa584f00357f7a856730ac4229284780f6431959b5d4b9d",
-    "pllm.runtime.ckks_diagonal_chain":
-        "6695dffa967c4c58b0bd2e0f71731c61c67a961178ccfcf54b34febac7adabb1",
-    "pllm.runtime.ckks_normalization":
-        "563d6ffcf5e8e0e5770b91fa894560898f74b2b5bd8a96b5b9cb5d0f3b012522",
-    "pllm.runtime.ckks_softmax":
-        "1676c9f68e0d0d065074dfb79fbbb023452d9787efc806b893b5bb6d6db69f91",
-    "pllm.runtime.host_swap":
-        "9126fa048ebace61bf1816eae57a9da083c9dcf7e0b1fce74eb28d4ca38804ce",
-    "pllm.runtime.planned_client":
-        "797d62d488c61ae43c2dfce83c2bda4cbe0760513a4805b2989cea25a81a3609",
-    "pllm.runtime.source_io":
-        "8c5ad76055f222ec60b0f5aca5dc716842662e82f7ac19c3a5007f1e7a663395",
-    "pllm.runtime.checkpoint_shards":
-        "34bcdfd61c16c91f72eff1a353899f48d53f686ff1e386dcd5360b85a72643af",
-}
-WHEELS = {
-    "numpy": ("numpy-2.5.3", "f5d1c3d8ced7b22903e73cb73e71500a10d78ebeb16eb4dddd59c89ff4fbe69f"),
-    "ml_dtypes": ("ml_dtypes-0.6.0", "03ab8ce9ffdd07d8ba9b8e73cbbe1c16a807d8182c37f1ca7e281e927b907813"),
-    "psutil": ("psutil-7.2.2", "82a0585abe618fd6b841c095e45a9970cb4c8ace9aab3209d3602a8a1233ed49"),
-    "msgpack": ("msgpack-1.2.2", "588ad64803d19392d650e68050456a209ae74c5597d21171f6851bf3269da184"),
-    "yaml": ("pyyaml-6.0.3", "e02340d61d75037c5c8a36ff71327cc1f414f5d336cb24bcf365b9516e5fe4eb"),
-}
 ENV = {
     "PATH": "/usr/bin:/bin", "HF_HUB_OFFLINE": "1", "UV_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
     "OPENBLAS_NUM_THREADS": "1", "VECLIB_MAXIMUM_THREADS": "1", "OMP_NUM_THREADS": "1",
 }
-FLAGS = ("-I", "-S", "-B", "-u", "-X", "pycache_prefix=/dev/null")
+FLAGS = ("-I", "-B", "-u")
 WORKER_ENTRY = (
-    "import os, runpy, sys; os.chdir('/'); deadline = float(sys.argv.pop(1)); del sys.argv[0]; "
-    "runpy.run_path(sys.argv[0])['main'](worker_deadline=deadline)"
+    "import os, sys; os.chdir('/'); deadline = float(sys.argv.pop(1)); "
+    "sys.path.insert(0, sys.argv.pop(1)); "
+    "from examples.benchmarks.openfhe_six_row_observer import main; main(worker_deadline=deadline)"
 )
 TOKENS = (9707, 11, 1495, 0, 198, 785)
 POSITIONS = tuple(range(6))
@@ -199,7 +89,6 @@ class _GeneratedAbort(IntEnum):
     ATTENTION_CONTROL = 77
     COMBINED_CONTROL = 78
     RESOURCE_SUPERVISOR = 79
-    FINAL_LOADED = 80
     FINAL_PEAK = 81
 
 
@@ -209,201 +98,11 @@ TRAINED_RSS_BASIS = 632_799_232
 TRAINED_STAGING = 32 << 20
 
 
-def _sha(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256")
-
-
-def _pin(path, expected):
-    if _sha(path).hexdigest() != expected:
-        raise ValueError("runtime digest differs")
-
-
-def _runtime(interpreter):
-    environment = dict(os.environ)
-    # Darwin and CPython can synthesize these after env -i.
-    encoding = environment.pop("__CF_USER_TEXT_ENCODING", "0:0:0")
-    locale = environment.pop("LC_CTYPE", "C.UTF-8")
-    if (sys.platform != "darwin" or sys.version_info[:3] != (3, 13, 15)
-            or not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode
-            or sys.pycache_prefix != "/dev/null" or environment != ENV or locale != "C.UTF-8"
-            or len(encoding.split(":")) != 3 or any(c not in "0123456789abcdefABCDEFx:" for c in encoding)
-            or not interpreter.is_absolute() or Path(sys.executable) != interpreter):
-        raise ValueError("isolated interpreter required")
-    base = Path(sys.base_prefix)
-    library = base / "lib/python3.13"
-    archive = base / "lib/python313.zip"
-    if (interpreter.resolve(strict=True) != base / "bin/python3.13" or archive.exists() or archive.is_symlink()
-            or tuple(Path(path).resolve() for path in sys.path) != (archive, library, library / "lib-dynload")):
-        raise ValueError("unexpected standard library search path")
-    venv = interpreter.parent.parent
-    _pin(interpreter, PYTHON)
-    _pin(venv / "pyvenv.cfg", VENV_CFG)
-    site = venv / "lib/python3.13/site-packages"
-    if site.resolve(strict=True) != site:
-        raise ValueError("installed dependency path differs")
-    return site
-
-
-def _tracked_tree(root):
-    def git(*args):
-        return subprocess.check_output(
-            ["/usr/bin/git", "-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "-c", "core.filemode=true",
-             "--no-optional-locks", "-C", root, *args],
-        )
-
-    if (not root.is_absolute() or root.resolve(strict=True) != root
-            or os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n")) != str(root)
-            or git("rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines() != [COMMIT, TREE]
-            or git("rev-parse", "--abbrev-ref", "HEAD") != b"HEAD\n"
-            or git("status", "--porcelain", "--untracked-files=no")
-            or git("ls-files", "--others", "-z") != os.fsencode(NATIVE_PATH) + b"\0"):
-        raise ValueError("expected clean detached tree and sole observer link")
-    entries = git("ls-files", "-v", "-z").split(b"\0")[:-1]
-    if any(not entry.startswith(b"H ") for entry in entries):
-        raise ValueError("frozen tree has masked tracked entries")
-    return {root / os.fsdecode(entry[2:]) for entry in entries}
-
-
-def _wheel_paths(site, name, distribution, digest):
-    # Validate the installed wheel's standard RECORD and actual importable
-    # package tree. External scripts/metadata aren't on the import path.
-    record = site / f"{distribution}.dist-info/RECORD"
-    _pin(record, digest)
-    paths = set()
-    with record.open(newline="", encoding="utf-8") as stream:
-        for relative, expected, size in csv.reader(stream):
-            path = Path(relative)
-            if path.parts[0] != name:
-                continue
-            file = site / path
-            if (file.resolve(strict=True) != file or not file.is_file()
-                    or file.stat().st_size != int(size)
-                    or "sha256=" + urlsafe_b64encode(_sha(file).digest()).decode().rstrip("=") != expected):
-                raise ValueError("installed dependency differs from RECORD")
-            paths.add(file)
-
-    def refuse(error):
-        raise error
-
-    actual = set()
-    for folder, dirs, files in os.walk(site / name, onerror=refuse):
-        if "__pycache__" in dirs:
-            dirs.remove("__pycache__")  # -X pycache_prefix makes these unreachable
-        if any((Path(folder) / directory).is_symlink() for directory in dirs):
-            raise ValueError("installed dependency directory is a symlink")
-        actual.update(Path(folder) / file for file in files)
-    if not paths or actual != paths:
-        raise ValueError("installed dependency inventory differs")
-    return paths
-
-
-_ENCODER_IMPORTS = {
-    "benchmarks": "benchmarks/__init__.py",
-    "benchmarks.research": "benchmarks/research/__init__.py",
-    "benchmarks.research.rosetta_public_encoder": "benchmarks/research/rosetta_public_encoder.py",
-}
-
-
-class _BoundImports:
-    """Use only frozen local code and pinned installed packages, without adding site."""
-
-    def __init__(self, root, site, paths):
-        self.root, self.site, self.paths = root, site, paths
-
-    @staticmethod
-    def _bound(name):
-        return name.partition(".")[0] in (*WHEELS, "pllm", "examples", "benchmarks")
-
-    def check(self, name, spec):
-        if spec is None:
-            raise ImportError("missing bound import")
-        if name.partition(".")[0] == "benchmarks":
-            expected = self.root / _ENCODER_IMPORTS[name]
-            if spec.name != name or spec.origin != str(expected):
-                raise ImportError("bound encoder origin differs")
-        if spec.origin is None:
-            if spec.name not in ("examples", "examples.benchmarks"):
-                raise ImportError("unexpected namespace import")
-            if list(spec.submodule_search_locations) != [str(self.root.joinpath(*spec.name.split(".")))]:
-                raise ImportError("bound namespace origin differs")
-        else:
-            path = Path(spec.origin)
-            if path not in self.paths or path.resolve(strict=True) != self.paths[path]:
-                raise ImportError("bound import origin differs")
-
-    def find_spec(self, fullname, path=None, target=None):
-        if not self._bound(fullname):
-            return None
-        top = fullname.partition(".")[0]
-        self._check_encoder_name(fullname)
-        if path is None:
-            base = self.site if top in WHEELS else self.root / "python" if top == "pllm" else self.root
-            path = [str(base)]
-        spec = PathFinder.find_spec(fullname, path, target)
-        self.check(fullname, spec)
-        return spec
-
-    @staticmethod
-    def _check_encoder_name(name):
-        if name.partition(".")[0] == "benchmarks" and name not in _ENCODER_IMPORTS:
-            raise ImportError("unexpected benchmarks import")
-
-    def check_preloaded(self):
-        if any(self._bound(name) for name in sys.modules):
-            raise ImportError("bound packages loaded before verification")
-
-    def check_loaded(self):
-        for name, module in tuple(sys.modules.items()):
-            if self._bound(name):
-                self._check_encoder_name(name)
-                if module is None:
-                    continue
-                spec = getattr(module, "__spec__", None)
-                self.check(name, spec)
-                if getattr(module, "__file__", None) != spec.origin:
-                    raise ImportError("loaded file differs from bound spec")
-
-
 def _no_roles(event, args):
     if (event in {"socket.__new__", "subprocess.Popen", "os.system", "os.fork", "os.forkpty",
                   "os.exec", "os.posix_spawn"}
             or event.startswith("os.spawn")):
         raise RuntimeError("worker is local CPU-only")
-
-
-def bind(root, interpreter):
-    site = _runtime(interpreter)
-    paths = {path: path for path in _tracked_tree(root)}
-    native, installed = root / NATIVE_PATH, site / "pllm/_native.abi3.so"
-    if not native.is_symlink() or native.resolve(strict=True) != installed or installed.resolve() != installed:
-        raise ValueError("native observer link differs")
-    paths[native] = installed
-    pins = {installed: OBSERVER}
-    for name, digest in MODULES.items():
-        prefix = root / "python" if name.startswith("pllm.") else root
-        path = (root / _ENCODER_IMPORTS[name] if name in _ENCODER_IMPORTS
-                else prefix.joinpath(*name.split(".")).with_suffix(".py"))
-        if path not in paths:
-            raise ValueError("local module is not tracked")
-        pins[path] = digest
-    for path, digest in pins.items():
-        _pin(path, digest)
-    for name, (distribution, digest) in WHEELS.items():
-        paths.update((path, path) for path in _wheel_paths(site, name, distribution, digest))
-    imports = _BoundImports(root, site, paths)
-    imports.check_preloaded()
-    sys.meta_path.insert(0, imports)
-    sys.addaudithook(_no_roles)
-    modules = {name.rsplit(".", 1)[-1]: importlib.import_module(name)
-               for name in (*WHEELS, "pllm._native", *MODULES)}
-    imports.check_loaded()
-    _runtime(interpreter)
-    for path, digest in pins.items():
-        _pin(path, digest)
-    for name, (distribution, digest) in WHEELS.items():
-        _wheel_paths(site, name, distribution, digest)
-    return modules, imports.check_loaded
 
 
 def _require(condition):
@@ -735,15 +434,16 @@ def _generated_abort_code(error):
 
 
 def _run_worker(args, deadline):
-    modules, check_loaded = bind(args.root, args.interpreter)
+    import numpy as np
+    from examples.benchmarks import openfhe_ckks_continuation as continuation
+    from examples.benchmarks import openfhe_fixed_tail_source as source
+    from examples.benchmarks import openfhe_fixed_upstream as candidate
+    from examples.benchmarks.openfhe_six_row_comparison import compare_delayed_clear
+    from pllm.runtime import benchmark_resources, host_swap
+
     if args.binding_only:
-        host = modules["host_swap"]
-        host.validate_observation(host.host_snapshot())
-        check_loaded()
+        host_swap.validate_observation(host_swap.host_snapshot())
         return _encode({"status": BINDING})
-    continuation = modules["openfhe_ckks_continuation"]
-    source = modules["openfhe_fixed_tail_source"]
-    candidate = modules["openfhe_fixed_upstream"]
     checkpoint = args.checkpoint
     quote = _quote(continuation, args.generated_peak_bytes or 0)
     scope = None
@@ -752,10 +452,10 @@ def _run_worker(args, deadline):
     def replay(resources):
         nonlocal phase
         if args.delayed_clear or args.fourfold_fit:
-            delayed = modules["openfhe_six_row_comparison"].compare_delayed_clear if args.delayed_clear else None
+            delayed = compare_delayed_clear if args.delayed_clear else None
             if checkpoint is None:
                 phase = _GeneratedAbort.NEGATIVE_CONTROL
-                negative = _observe(resources, deadline, lambda: _generated_operands(candidate, modules["numpy"], 643),
+                negative = _observe(resources, deadline, lambda: _generated_operands(candidate, np, 643),
                                     source, candidate, fourfold_fit=args.fourfold_fit, delayed=delayed)
                 _require(negative == {"status": "delayed-clear:rms-output-refusal" if args.delayed_clear
                                       else "fourfold-refusal:o"})
@@ -768,7 +468,7 @@ def _run_worker(args, deadline):
                     return continuation._trained_weights(checkpoint, resources)
                 if args.refined_attention:
                     # Reuse the negative control's seed for each refinement.
-                    return _generated_operands(candidate, modules["numpy"], 643)
+                    return _generated_operands(candidate, np, 643)
                 return candidate._generated_composition_operands()[0]
 
             attention_only = None
@@ -799,11 +499,11 @@ def _run_worker(args, deadline):
             return _observe(resources, deadline, lambda: continuation._trained_weights(checkpoint, resources),
                             source, candidate)
         phase = _GeneratedAbort.NEGATIVE_CONTROL
-        early = _observe(resources, deadline, lambda: _generated_operands(candidate, modules["numpy"], 642),
+        early = _observe(resources, deadline, lambda: _generated_operands(candidate, np, 642),
                           source, candidate)
         _require(_project(early) == {"status": "input-energy-refusal"} and early["positions"] == list(POSITIONS))
         phase = _GeneratedAbort.CONTROL_MISMATCH
-        complete = _observe(resources, deadline, lambda: _generated_operands(candidate, modules["numpy"], 643),
+        complete = _observe(resources, deadline, lambda: _generated_operands(candidate, np, 643),
                             source, candidate)
         _require(complete["status"] == "deterministic-slack"
                  and math.isclose(max(row["l2_upper"] for row in complete["rows"]),
@@ -836,8 +536,7 @@ def _run_worker(args, deadline):
         )
     except Exception as error:
         if args.generated and scope is not None:
-            policy = modules["benchmark_resources"]
-            if (type(error) is policy.ResourcePolicyViolation and error.__cause__ is None
+            if (type(error) is benchmark_resources.ResourcePolicyViolation and error.__cause__ is None
                     and scope.first_failure is not None and error is not scope.local_error
                     and _generated_abort_code(error) != 1):
                 # A sticky supervisor failure can summarize multiple events.
@@ -845,19 +544,15 @@ def _run_worker(args, deadline):
                 raise _StickyResourceFailure from error
         raise
     if args.generated:
-        phase = _GeneratedAbort.FINAL_LOADED
         try:
-            check_loaded()
-            phase = _GeneratedAbort.FINAL_PEAK
             # Darwin ru_maxrss is bytes, including startup and inter-sample peaks.
             peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             _validate_generated_peak(peak)
         except Exception as error:
             if _generated_abort_code(error) != 1:
-                raise _PhaseFailure(phase) from error
+                raise _PhaseFailure(_GeneratedAbort.FINAL_PEAK) from error
             raise
         return _encode({"report": json.loads(staged), "generated_peak_bytes": peak})
-    check_loaded()
     return staged
 
 
@@ -1029,8 +724,6 @@ class _PrivateParser(argparse.ArgumentParser):
 
 def main(*, worker_deadline=None):
     parser = _PrivateParser(description=__doc__)
-    parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--interpreter", type=Path, required=True)
     parser.add_argument("--generated-peak-bytes", type=int)
     check = parser.add_mutually_exclusive_group()
     check.add_argument("--fourfold-fit", action="store_true")
@@ -1068,7 +761,6 @@ def main(*, worker_deadline=None):
     abort_code = 1
     abort_message = "six-row observer aborted; no authorized result\n"
     try:
-        _runtime(args.interpreter)
         if worker_deadline is not None:
             # Worker stdout is a private pipe in an isolated session. Only
             # the outer invocation owns release to its caller.
@@ -1076,6 +768,7 @@ def main(*, worker_deadline=None):
                      and math.isfinite(worker_deadline))
             _remaining(worker_deadline)
             try:
+                sys.addaudithook(_no_roles)
                 frame = _run_worker(args, worker_deadline)
             except Exception as error:
                 if args.generated:
@@ -1086,8 +779,7 @@ def main(*, worker_deadline=None):
             sys.stdout.buffer.write(frame)
             sys.stdout.buffer.flush()
             return
-        launch = Path(__file__).resolve(strict=True)
-        _require(not launch.is_relative_to(args.root.resolve(strict=True)))
+        checkout = Path(__file__).resolve(strict=True).parents[2]
         # Signals record intent without unwinding spawn before PID adoption or
         # interrupting group kill/wait during retirement.
         cancelled = False
@@ -1104,8 +796,8 @@ def main(*, worker_deadline=None):
         signal.signal(signal.SIGINT, cancel)
         started = time.monotonic()
         try:
-            result = _collect([args.interpreter, *FLAGS, "-c", WORKER_ENTRY, str(started + 285),
-                               launch, *sys.argv[1:]], started + 290, check_cancelled)
+            result = _collect([sys.executable, *FLAGS, "-c", WORKER_ENTRY, str(started + 285),
+                               str(checkout), *sys.argv[1:]], started + 290, check_cancelled)
         except _WorkerAbort as error:
             check_cancelled()
             _remaining(started + 290)

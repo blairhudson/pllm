@@ -34,41 +34,6 @@ ARITHMETIC = ((measurement.SCRATCH_KINDS - HYBRID) | measurement.RESERVATIONS.ke
 KEY_COEFFICIENT_BYTES = 4 * (U.Q + U.P) * LIMB
 NORM_KEYS = frozenset({0, *energy.KEYS})  # 0 identifies relinearization.
 QKV_KEYS = frozenset({4, 32})
-_SOURCE = (
-    ("    void enter(KeyStage stage)", "    void finish()",
-     "fb415403ded080dcd338a5ead6016f45e02a06e32c18d52e3d570dddb9dc4b17"),
-    ("    void replace(const std::set<uint32_t>& desired)", "    static std::vector<int32_t> rotations",
-     "d276ef898a1b48f286d4c0c6b4c0c0fa9087deff8571a2fdcb095b7b64471049"),
-    ("    static std::vector<int32_t> rotations(KeyStage stage)", "    CryptoContext<DCRTPoly> context_;",
-     "a708f04cd47170b847e89122cc207ba54320dfd491b46f5a793688b270f80063"),
-    # The shared evaluator splits modeled attention products and rotations. Aligned
-    # input RMS products still release the clone before stock relinearization.
-    ("unsigned physical_rotation_count(", "bool admitted_rotation(",
-     "493332f8c26d2edf3fcb50e5f784a1c9ed25bcc57ec6e4688ce8cc7e2f3e3094"),
-    ("    ModeledAttentionOperands evaluate_modeled_projection(",
-     "        for (const auto& tile : qkv) {",
-     "13cab49de064b2de48f94f56c2faea69c57a966ed24f26a35acc47721656ccd7"),
-    ("\nclass Q54ModeledProjection {", "\n};",
-     "d92fbe6e15db35c34f1fc04a2fb14aca5805d932abf506c8aa8ce8da2141b261"),
-)
-_KEY_SOURCE = (
-    ("std::vector<DCRTPoly> read_polynomials(", "void write_polynomials(",
-     "8b14066f2f300c78b85bf53e811cc65959b31cfa68ff0f412f4708d2b44cf6b1"),
-    ("lbcrypto::EvalKey<DCRTPoly> read_eval_key_record(", "void require_end_of_key_stream(",
-     "b7a12228052967c316f7ddf93ce23f01110a33d319fdc92ea6635d605737a11b"),
-    ("KeySpool::Key KeySpool::load(", "void KeySpool::close()",
-     "2cf47622ee148032a9a0839a22c0c9d6f3919c98e6ad430b146d214c1fa85a7c"),
-)
-
-
-def _check_source(source, pins):
-    for start, end, digest in pins:
-        begin = source.find(start)
-        finish = source.find(end, begin + len(start))
-        if (source.count(start) != 1 or finish < 0
-                or source.rfind("/*", 0, begin) > source.rfind("*/", 0, begin)
-                or sha256(source[begin:finish].encode()).hexdigest() != digest):
-            raise ValueError("provider RMS evaluation or key transition source differs")
 
 
 @dataclass(frozen=True)
@@ -583,15 +548,12 @@ def _replay(phase, records, ledger, ordered_drops, limits, supplied=None, *, bri
 
 
 def _inputs(*, bridge=False):
-    energy._check_provider()
-    provider = energy.base._PROVIDER
-    _check_source(provider.read_text(), _SOURCE)
-    _check_source(provider.with_name("eval_key_ingress.cpp").read_text(), _KEY_SOURCE)
+    energy._check_keys(energy.KEYS, energy._orbit())
+    if bridge:
+        qkv._check_geometry()
     candidate = U._checked_generated_candidate(*U._generated_composition_operands())
     quote = U._sealed_continuation_quote(candidate)
     limits = _limits(quote)
-    if bridge:
-        qkv._check_source(provider.read_text())
     public = energy.parameters.public_profile()
     phases = []
     for i, (phase, (source, plan, table, *_)) in enumerate(zip(U.TWO_DECODE_SHAPES, candidate.phases, strict=True)):

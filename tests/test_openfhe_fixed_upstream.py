@@ -20,7 +20,6 @@ from examples.benchmarks import openfhe_fixed_tail as tail
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_post_mlp_42 as tail_control
 from examples.benchmarks import openfhe_post_mlp_gain as tail_packed
-from examples.benchmarks import openfhe_q54_error_bound as q54_bound
 from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
 from examples.benchmarks.qwen_ckks_qkv import folded_projection, projection_table
@@ -1271,22 +1270,6 @@ def test_q54_head_pair_source_guards_burn_and_finish_before_kv_retirement():
             < evaluator.index('require(kv_.empty() && !raw_kv_, "Q54 final KV custody is live")')
             < evaluator.index("tail_retirement_.require_retired()")
             < evaluator.index("keys.finish()"))
-
-
-def test_q54_bound_source_assumptions_refuse_region_drift():
-    provider = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh/provider_probe.cpp"
-    source = provider.read_text()
-    q54_bound.check_source(source)
-    for start, _, _ in q54_bound.SOURCE_PINS:
-        split = source.index(start) + len(start)
-        changed = source[:split] + " " + source[split:]
-        with pytest.raises(ValueError) as refused:
-            q54_bound.check_source(changed)
-        assert str(refused.value) == f"audited source region changed: {start}"
-    changed = source.replace("q54_attention_index = 625;", "q54_attention_index = 626;", 1)
-    assert changed != source
-    with pytest.raises(ValueError, match="audited source region changed: constexpr uint32_t q54_attention_index"):
-        q54_bound.check_source(changed)
 
 
 def test_q54_epoch_wire_golden(sealed):

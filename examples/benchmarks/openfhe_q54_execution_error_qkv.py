@@ -10,11 +10,9 @@ including errors in clear padding.
 Outputs are mathematical Q44 decryption in nominal A44 units, after bias.
 """
 
-import re
 from dataclasses import dataclass
 from fractions import Fraction as F
 from functools import cache
-from hashlib import sha256
 from math import ceil, prod
 from struct import unpack_from
 
@@ -37,19 +35,6 @@ ROWS, WIDTH, TILES, BABIES = U.ROWS, U.TILE_WIDTH, 2, 8
 GIANTS, GIANT_STEP = WIDTH // BABIES, ROWS * BABIES
 E, CAP = base.E, 500
 V_GATE, KV_GATE = F("8.4e-6"), F("0.73")
-# Pin the regions around the actual geometry declarations, including the
-# refresh_slots dependency and the expression deriving width from stride.
-_SOURCE_PINS = (
-    ("refresh geometry", "\nstatic_assert(sizeof(double) == sizeof(uint64_t));", "\nstruct RefreshProfile {",
-     "0ef1c7af75df83033db26edeef58828bcd7546f5804cde3846c6dbfbe267fb84"),
-    ("unary dense geometry", "\nstd::vector<double> read_block_diagonals(", "\nstd::vector<uint32_t> operator_indices(",
-     "cfaf047a46a00df8b721decce0a84505fcc048a6863fc1a2310a1069246470c0"),
-    ("key stages", "\n    static std::vector<int32_t> rotations(KeyStage stage) {", "\n    }",
-     "7e82fcfffff3ff213c640086907b29ee67805565adfbbee6ccd5ff5e1139ab33"),
-    ("unary dense execution", "\nstd::vector<Ciphertext<DCRTPoly>> evaluate_unary_dense(", "\n}",
-     "3c861a53236800b770f40c25a91bf45afed16e6498d84f4b7c74cd6688a66002"),
-)
-_NON_CODE = re.compile(r'/\*[\s\S]*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
 _sum, _mul, _bound, _roll = directed._sum, directed._mul, directed._bound, directed._roll
 
 
@@ -87,32 +72,12 @@ STOCK = Arm((45, 1), 4, 1, (45, 2), 32, 127, 1)
 RAW = Arm((46, 2), 4, 8, (45, 2), 32, 127, 1)
 
 
-@cache
-def _check_source_pins(source):
-    # Preserve offsets so anchors must be live source while the digest still
-    # covers the exact original text, including whitespace and comments.
-    code = _NON_CODE.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), source)
-    for label, start, end, digest in _SOURCE_PINS:
-        begin = code.find(start)
-        finish = code.find(end, begin + len(start))
-        require(code.count(start) == 1 and finish >= 0
-                and sha256(source[begin:finish + len(end)].encode()).hexdigest() == digest,
-                f"audited Q54 QKV {label} differs")
-    # Shared pins cover PackedBlock::baby_count, dense accumulation, and
-    # the generated evaluator's call from RMS into unary dense.
-    base._check_source(source)
-
-
-def _check_source(source):
-    _check_source_pins(source)
-    _check_geometry()
-
-
 def _check_geometry():
     require((U.SLOTS, ROWS, WIDTH, TILES, BABIES) == (4096, 4, 1024, 2, 8)
             and (PERIOD, ROWS, WIDTH) == (U.SLOTS, U.ROWS, U.TILE_WIDTH)
             and (GIANTS, GIANT_STEP, ORBIT, N) == (128, 32, 65536, 131072),
-            "Python Q54 QKV geometry differs from audited provider")
+            "Python Q54 QKV geometry differs from the modeled schedule")
+    require({ROWS, GIANT_STEP} <= set(U.ROTATION_KEYS), "missing QKV rotation keys")
 
 
 def _check_arm(arm):
@@ -496,8 +461,8 @@ def _k4_screen(rows, prefix, box, table, projections, gamma_error, *, check_work
 
 
 def replay():
-    """Validate live pins and build fresh caller-owned envelopes for both arms."""
-    _check_source(base._PROVIDER.read_text())
+    """Validate the generated schedule and build fresh caller-owned envelopes for both arms."""
+    _check_geometry()
     require((U.Q, U.RMS_TOWERS, U.QKV_TOWERS, U.TWO_DECODE_SHAPES)
             == (54, 45, 44, ((4, 4), (1, 5), (1, 6))), "wrong generated QKV phase/state schedule")
     staged, binding, skip = U._generated_composition_operands()

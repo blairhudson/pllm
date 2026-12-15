@@ -87,15 +87,9 @@ def _profile(public):
                    tuple(prod(q[:n]) for n in range(24, 45)), switch)
 
 
-@cache
-def _check_source(source):
-    repeat._checked_layout(source)
-    begin = source.index("struct ResidentKV {")
-    end = source.index("\n};", begin) + 3
-    require(sha256(source[begin:end].encode()).hexdigest()
-            == "00202fd8136949095749d37d5fed3f01c0d483b8fb3a2d1f3652ea9a58c67132"
-            and "check_continuation_state(context_, tile, 44, true);" in source
-            and U.QKV_TOWERS == 44, "wrong source or resident append state")
+def _check_layout():
+    repeat._checked_layout()
+    require(U.QKV_TOWERS == 44, "wrong resident append state")
     exponents = 2 * np.asarray(repeat._roots(), dtype=np.int64) + 1
     for rotation, index in zip(ROTATIONS, KEY_INDICES, strict=True):
         require(index == pow(5, rotation % ORBIT, 2 * N)
@@ -273,7 +267,7 @@ def _repack(rows, prefix, count, check, *, baby_step=1):
 
 
 @cache
-def _generated_magnitude_ratios(source):
+def _generated_magnitude_ratios():
     """Cache only integer limbs so replay diagnostics never alias cached values."""
     staged, binding, skip = U._generated_composition_operands()
     candidate = U._checked_generated_candidate(staged, binding, skip)
@@ -360,10 +354,9 @@ def _replay(radius, global_radius, clear_v_extent, clear_kv_extent, *, compensat
     mask_noise = MASK_ERROR * kv_magnitude
     cache_term = Term(np.zeros(ORBIT, dtype=np.int64), 0, 0)
     phases = []
-    source = base._PROVIDER.read_text()
-    _check_source(source)
+    _check_layout()
     if generated:
-        magnitude_ratios = _generated_magnitude_ratios(source)
+        magnitude_ratios = _generated_magnitude_ratios()
     else:
         ratios = (kv_extent.as_integer_ratio(), v_extent.as_integer_ratio(), v_extent.as_integer_ratio())
         magnitude_ratios = (ratios,) * len(SHAPES)

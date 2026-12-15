@@ -94,50 +94,13 @@ def test_rejects_wrong_schedule(arm, changes, error):
         qkv._switches(replace(arm, **changes))
 
 
-def test_rejects_changed_stock_source_rotation():
-    source = qkv.base._PROVIDER.read_text()
-    bad = source.replace("EvalRotate(input, stride);", "EvalRotate(input, -stride);", 1)
-    with pytest.raises(ValueError, match="audited Q54 source region differs: void accumulate_dense_projection"):
-        qkv._check_source(bad)
-
-
-@pytest.mark.parametrize(("before", "after", "region"), [
-    ("unary_dense_width = refresh_slots / unary_dense_stride", "unary_dense_width = 512", "unary dense geometry"),
-    ("unary_dense_tiles = 2", "unary_dense_tiles = 1", "unary dense geometry"),
-    ("unary_dense_stride = 4", "unary_dense_stride = 8", "unary dense geometry"),
-    ("refresh_slots = 4096", "refresh_slots = 2048", "refresh geometry"),
-])
-def test_rejects_provider_geometry_drift(before, after, region):
-    original = f"constexpr uint32_t {before};"
-    changed = f"constexpr uint32_t {after};"
-    source = qkv.base._PROVIDER.read_text()
-    assert source.count(original) == 1
-    for replacement in (changed, f"/*\n{original}\n*/\n{changed}", f"// {original}\n{changed}"):
-        with pytest.raises(ValueError, match=f"audited Q54 QKV {region} differs"):
-            qkv._check_source(source.replace(original, replacement))
-
-
-def test_rejects_commented_geometry_region():
-    source = qkv.base._PROVIDER.read_text()
-    start = source.index("\nstd::vector<double> read_block_diagonals(")
-    operator = source.index("\nstd::vector<uint32_t> operator_indices(", start)
-    end = source.index("\n}", operator) + 2
-    region = source[start:end]
-    changed = region.replace("unary_dense_tiles = 2;", "unary_dense_tiles = 1;")
-    bad = source[:start] + f"\n/*{region}\n*/" + changed + source[end:]
-    with pytest.raises(ValueError, match="audited Q54 QKV unary dense geometry differs"):
-        qkv._check_source(bad)
-
-
 @pytest.mark.parametrize(("name", "value"), [
     ("ROWS", 8), ("WIDTH", 512), ("TILES", 1), ("PERIOD", 2048), ("BABIES", 4),
 ])
 def test_rejects_python_geometry_drift(monkeypatch, name, value):
-    source = qkv.base._PROVIDER.read_text()
-    qkv._check_source(source)
     monkeypatch.setattr(qkv, name, value)
     with pytest.raises(ValueError, match="Python Q54 QKV geometry differs"):
-        qkv._check_source(source)
+        qkv.replay()
 
 
 def test_generated_gates_exact_boundary_and_local_wrap():
@@ -176,20 +139,12 @@ def test_returned_phases_and_nested_boundaries_are_caller_owned():
     assert qkv.replay() == original
 
 
-def test_warm_replay_rechecks_provider_and_schedule(tmp_path, monkeypatch):
-    source = qkv.base._PROVIDER.read_text()
-    provider = tmp_path / "provider_probe.cpp"
-    provider.write_text(source)
-    monkeypatch.setattr(qkv.base, "_PROVIDER", provider)
+def test_warm_replay_rechecks_rotation_keys_and_schedule(monkeypatch):
     original = qkv.replay()
-
-    stride = "unary_dense_stride = 4"
-    assert source.count(stride) == 1
-    provider.write_text(source.replace(stride, "unary_dense_stride = 8"))
-    with pytest.raises(ValueError, match="Q54 QKV unary dense geometry differs"):
-        qkv.replay()
-
-    provider.write_text(source)
+    with monkeypatch.context() as changed:
+        changed.setattr(qkv.U, "ROTATION_KEYS", set(qkv.U.ROTATION_KEYS) - {qkv.GIANT_STEP})
+        with pytest.raises(ValueError, match="missing QKV rotation keys"):
+            qkv.replay()
     with monkeypatch.context() as changed:
         changed.setattr(qkv.U, "QKV_TOWERS", 43)
         with pytest.raises(ValueError, match="wrong generated QKV phase/state schedule"):

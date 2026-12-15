@@ -890,15 +890,11 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   above. Add `--checkpoint "$LOCAL_SNAPSHOT"` to the command. Lock the
   local `Qwen/Qwen2.5-0.5B-Instruct` snapshot at revision
   `7ae557604adf67be50417f59c2c2f167def9a775`, with one unindexed
-  `model.safetensors` and `config.json`. Before launch, verify and freeze
-  the actual snapshot files against the same-revision pins in
-  [`gkm_width_audit.py`](../../examples/benchmarks/gkm_width_audit.py):
-  weights `fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe`,
-  config `18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45`
-  (SHA-256); use local files only. The continuation reader checks the
+  `model.safetensors` and `config.json`. Supply the intended local
+  snapshot; the reader does not authenticate its contents. It checks the
   directory revision name, config geometry, single-shard form and each
-  selected tensor's BF16 type and exact shape. It verifies both hashes
-  with bounded reads and keeps the verified descriptors open through slice
+  selected tensor's BF16 type and exact shape. It uses bounded reads
+  and keeps the same descriptors open through slice
   extraction. Snapshot entry and target identities are checked before and
   after each read, and again before closing the staging files.
   Before key generation, require plan admission and independent oracle
@@ -979,16 +975,16 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   ```
 
   One process, one worker, ascending public vocabulary IDs, pinned
-  snapshot and config digests above. Verify the digest and stream reads
+  local revision above. Stream reads
   from the same held descriptors through final identity and resource
   checks. No selected prompt/decode tokens, Q/K, MLP tensors, evaluator,
   keys, private range reports, or retry. Retain only the first 128 BF16
   skip channels per vocabulary entry (38,895,616 B), per-head projected
   extrema, and the current batch (e.g. 256 rows); once the extrema are
   final, scan the retained skip buffer and retire it before publication.
-  Logical source work: 988,097,824 B for the shard digest, 272,269,312 B
+  Logical source work: 272,269,312 B
   for token embeddings, and 149,376 B for the small BF16 tensors,
-  totaling 1,260,516,512 B plus bounded config/header reads. Center dot
+  totaling 272,418,688 B plus bounded config/header reads. Center dot
   products require 11.20 billion multiply-add pairs; enclosing dot
   errors with absolute dot sums roughly doubles this to 44.81 GFLOP,
   plus row norms and box distances. Bound the error of the actual
@@ -1004,7 +1000,7 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   aggregate RSS and zero swap growth through final publication. No
   spool or runtime scratch is needed. A single-worker budgeting rate of
   0.25–2 GFLOP/s for the interval work gives about 22–180 s for arithmetic;
-  plan 1–5 min including digest/I/O and monitor overhead. These are
+  plan 1–5 min including I/O and monitor overhead. These are
   unmeasured planning estimates; size the actual reviewed implementation
   before authorizing the one shot.
 
@@ -1077,26 +1073,22 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   frozen range; it does not establish that any actual row violates it.
   A `fits-ideal` result reports only the lower bound on global residual
   L2 error margin available to a future proof. Neither outcome changes
-  trained admission or qualifies CKKS/terminal error. The frozen run
-  verified the isolated controller imports and installed
-  resource-observer `pllm/_native.abi3.so` SHA-256
-  `3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f`
-  before invoking once with the absolute Python path from the existing
-  environment. From the frozen checkout with `PYTHON_BIN` set to that path:
+  trained admission or qualifies CKKS/terminal error. From the checkout
+  with PLLM installed and `PYTHON_BIN` set to the environment's interpreter:
 
   ```sh
   HF_HUB_OFFLINE=1 UV_OFFLINE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
-    PYTHONPATH="$PWD/python:$PWD" timeout -k 10s 300s \
+    VECLIB_MAXIMUM_THREADS=1 timeout -k 10s 300s \
     "$PYTHON_BIN" -u -m examples.benchmarks.openfhe_post_rms_ideal_screen \
     --checkpoint "$LOCAL_PINNED_QWEN_SNAPSHOT"
   ```
 
-  Use the above exact config/shard SHA-256 pins and revision. The same
-  verified descriptors supply all reads; recheck path/descriptor identity
+  Use the local revision above. The same descriptors supply all reads;
+  recheck path/descriptor identity
   around each bounded read and at retirement. The 256-row streams retain
   only the first 128 channels in BF16 (38,895,616 B) plus current working
   arrays, with no spool. Full-row O reads add 196,608 B over the
-  selected-column byte estimate, for 1,260,713,120 B of logical reads
+  selected-column byte estimate, for 272,615,296 B of logical reads
   plus config/header. No prompt, feedback, row decisions, or individual
   statistics are emitted. The work budget is 285 s checked through
   staging, and the outer timeout bounds a stalled call. The scope uses
@@ -1193,27 +1185,18 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   when neither a fit nor a violation is proved. All rows are consumed
   before report publication, even when an early row proves refusal.
   Generated BF16 controls exercise fit, lower and upper refusals,
-  endpoint overlap, source replacement, digest mismatch, deadlines and
+  endpoint overlap, source replacement, nonfinite values, deadlines and
   final resource acceptance. A separate high-precision signed control
   checks both extrema against independent arithmetic.
 
   For the one-shot pinned screen use the previous ideal-screen command
-  with `--repeated-tokens` added, the same local source/import pins,
+  with `--repeated-tokens` added, the same local revision,
   work budget, staged launch quote and supervision. Source logical
   read volume is unchanged; active numerical storage now depends on
   the batch size rather than the vocabulary length. No native roles
   or keys are used. A pass leaves general causal prefixes, the uniform
   CKKS error allowance and the composed terminal tolerance unqualified.
-  Use the absolute local Hugging Face snapshot path shown below, not
-  a repository ID. Its revision, shard symlink target and file sizes
-  were checked without opening model payloads; config and shard digest
-  verification stays in the admitted command. Run from the isolated
-  repeated-token revision (`940fedda`), with the prior wheel's native
-  observer present in that checkout's `python/pllm/` as in the prior
-  screen. Check import origins and the observer digest before launch:
-  this worktree's in-place extension shadows the pinned wheel extension,
-  and importing everything from the wheel would select a different
-  benchmark resource controller.
+  Use the absolute local Hugging Face snapshot path, not a repository ID.
 
   **Checkpoint-free replacement control.** With gain still 16, compare
   inverse-root polynomials on scaled energy `e = 256*(mean(r²) + epsilon)`.
@@ -1366,10 +1349,10 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
 
   **Quote and offline command.** At most `64*63*15 = 60,480` mixed
   rows, in at most 240 candidate blocks of at most 256 rows. The
-  authenticated scan reads the same 151,936 embedding rows once, plus
+  scan reads the same 151,936 embedding rows once, plus
   344,448 B for selected Q/K weights and biases; total logical reads
-  are at most **1,262,122,536 B** including the whole-shard digest pass
-  and worst-case config/header. No reread for retained rows and no spool.
+  are at most **274,024,712 B** including worst-case config/header.
+  No reread for retained rows and no spool.
   The 64 retained binary64 rows occupy 458,752 B. The full-count
   generated candidate stage took 1.28 s wall and 57,622,528 B peak RSS
   (including imports) on the arm64 host. Use **125 s** as a planning
@@ -1378,59 +1361,9 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   variance. This is not a bound or a pinned-source measurement.
   Retain the existing staging quote (832,942,080 B estimated RSS
   including margin, 2,894,798,112 B available at launch, 1 GiB ongoing,
-  sampled 8 GiB aggregate cap, normal pressure and zero swap growth),
-  285 s cooperative and 300 s external deadlines. Use the isolated
-  launch below: the ordinary checkout's ignored extension can shadow
-  the reviewed installed observer.
-
-  Prepare once from the repository root. The detached checkout uses
-  `58d1cab7969ae541a012159eee88f9482c60a7cd`, tree
-  `3503b5ac1375f7f0bfcfd6cc708eeaaddb8d9dea`. Its only untracked entry
-  must be the observer link. Keep the installed environment and checkout
-  frozen between preparation and execution.
-
-  ```sh
-  REPO="$PWD"
-  ROOT="$REPO/target/openfhe-v1.6.1/single-distractor-58d1cab7"
-  PYTHON_BIN="$REPO/.venv/bin/python"
-  LAUNCHER="$REPO/examples/benchmarks/openfhe_post_rms_bound_launch.py"
-  git worktree add --detach "$ROOT" 58d1cab7969ae541a012159eee88f9482c60a7cd &&
-    ln -s "$REPO/.venv/lib/python3.13/site-packages/pllm/_native.abi3.so" \
-      "$ROOT/python/pllm/_native.abi3.so"
-  ```
-
-  The launcher uses `-I -S -B` to exclude ambient `PYTHONPATH`, cwd and
-  site startup hooks. It verifies CPython 3.13.15 executable SHA-256
-  `7710b0490e6af648676d7ad163fa1d54bffb75d8505162609a1c3c9b76e1929d`,
-  `pyvenv.cfg` SHA-256
-  `7679d7a918c6bd2fa0996c5356807a39aab3a41f81fdb8c91b91f549130c7545`,
-  tracked source identity, reader/controller file digests, and resolved
-  observer path and SHA-256
-  `3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f`.
-  It verifies loaded module origins in the same process before calling
-  the frozen screen. `--binding-only` stops there; `--generated` runs
-  the 60,480-candidate control without a model path. Both passed.
-  Pointing the observer link at the original source-tree extension
-  (`f9de6f73…`) exited 2 before load.
-
-  After separate admission, set `LOCAL_PINNED_QWEN_SNAPSHOT` to the
-  reviewed absolute path and run once. Final supervisor acceptance
-  still follows descriptor retirement.
-
-  ```sh
-  printf '%s  %s\n' \
-    3e571995f360676f0d1d521a213ba141bb2a7c0f5b7e0bbdee139d7feba004e8 \
-    "$LAUNCHER" | shasum -a 256 -c - >&2 &&
-    HF_HUB_OFFLINE=1 UV_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
-    OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
-    /usr/bin/timeout -k 10s 300s "$PYTHON_BIN" -I -S -B -u "$LAUNCHER" \
-    --root "$ROOT" --interpreter "$PYTHON_BIN" --checkpoint "$LOCAL_PINNED_QWEN_SNAPSHOT"
-  ```
-
-  To reproduce the generated timing, run
-  `python -m examples.benchmarks.openfhe_post_rms_single_distractor`
-  with the same import paths and thread settings. Review must cover
-  interval primitives, shortlist/source custody and final report gating.
+  sampled 8 GiB aggregate cap, normal pressure and zero swap growth).
+  Run the ideal-screen command above with `--single-distractor` for
+  the same 285 s cooperative and 300 s external deadlines.
   The screen does not qualify upstream CKKS error, arbitrary prefixes,
   or the separate `e6c63672` native control.
 

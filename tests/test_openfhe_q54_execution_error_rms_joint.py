@@ -164,25 +164,20 @@ def test_joint_rejects_mismatched_all_root_remainder_contract(monkeypatch):
         joint.secret_limit()
 
 
-@pytest.mark.parametrize(("before", "after", "error"), [
-    ("unary_dense_stride = 4", "unary_dense_stride = 8", "Q54 QKV unary dense geometry differs"),
-    ("case KeyStage::Norm: return {4, 32, 64, 256, 512, 2048};",
-     "case KeyStage::Norm: return {4, 32, 64, 256, 512};", "wrong provider Norm key inventory"),
+@pytest.mark.parametrize(("name", "error"), [
+    ("stride", "QKV geometry differs"),
+    ("keys", "wrong RMS rotation keys"),
 ])
-def test_warm_comparison_and_limit_revalidate_provider(tmp_path, monkeypatch, before, after, error):
-    source = joint.qkv.base._PROVIDER.read_text()
-    provider = tmp_path / "provider_probe.cpp"
-    provider.write_text(source)
-    monkeypatch.setattr(joint.qkv.base, "_PROVIDER", provider)
+def test_warm_comparison_and_limit_revalidate_schedule(monkeypatch, name, error):
     baseline, limit = joint.compare(12500), joint.secret_limit()
-
-    assert source.count(before) == 1
-    provider.write_text(source.replace(before, after))
-    with pytest.raises(ValueError, match=error):
-        joint.compare(12500)
-    with pytest.raises(ValueError, match=error):
-        joint.secret_limit()
-
-    provider.write_text(source)
+    with monkeypatch.context() as changed:
+        if name == "stride":
+            changed.setattr(joint.qkv, "ROWS", 8)
+        else:
+            changed.setattr(joint.U, "ROTATION_KEYS", set(joint.U.ROTATION_KEYS) - {2048})
+        with pytest.raises(ValueError, match=error):
+            joint.compare(12500)
+        with pytest.raises(ValueError, match=error):
+            joint.secret_limit()
     assert joint.compare(12500) == baseline
     assert joint.secret_limit() == limit

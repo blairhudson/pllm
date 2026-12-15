@@ -42,9 +42,7 @@ def test_bound_k4_uses_no_generated_or_native_evidence(descriptor, monkeypatch):
     visits = []
     with monkeypatch.context() as patch:
         patch.setattr(E, "_generated", forbidden)
-        patch.setattr(E, "_check_provider", forbidden)
         patch.setattr(rms.events, "_pinned_inputs", forbidden)
-        patch.setattr(rms.qkv, "_check_source", forbidden)
         phases = rms._bound_k4_replay(*descriptor, check_work=lambda: visits.append(None))
     assert len(visits) == 2 * len(U.TWO_DECODE_SHAPES)
     assert tuple(phase.shape for phase in phases) == U.TWO_DECODE_SHAPES

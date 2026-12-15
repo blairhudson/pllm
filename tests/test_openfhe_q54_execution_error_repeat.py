@@ -113,11 +113,14 @@ def test_reject_malformed_hypotheses(kwargs):
         repeat.compare(**kwargs)
 
 
-def test_reject_wrong_source_shape_or_points():
-    source = repeat.base._PROVIDER.read_text()
-    forged = source.replace("EvalRotate(result, half_slots)", "EvalRotate(result, -half_slots)")
-    with pytest.raises(ValueError, match="source region differs"):
-        repeat._checked_layout(forged)
+def test_warm_replay_requires_half_rotation(monkeypatch):
+    repeat._checked_layout()
+    monkeypatch.setattr(repeat.U, "ROTATION_KEYS", set(repeat.U.ROTATION_KEYS) - {repeat.HALF})
+    with pytest.raises(ValueError, match="rotation profile"):
+        repeat._checked_layout()
+
+
+def test_reject_wrong_shape_or_points():
     with pytest.raises(ValueError, match="append shape"):
         repeat._clear_append(True, 5)
     with pytest.raises(ValueError, match="full-orbit"):

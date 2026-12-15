@@ -388,7 +388,7 @@ def _packed_gamma(wire, rows, weights):
 
 def replay():
     """Rebuild from pinned inputs and return directed upper bounds."""
-    qkv._check_source(energy.base._PROVIDER.read_text())
+    qkv._check_geometry()
     qkv._check_arm(qkv.RAW)
     staged, binding, skip = U._generated_composition_operands()
     candidate = U._checked_generated_candidate(staged, binding, skip)
@@ -410,7 +410,7 @@ def replay():
 def refined_replay(*, rms_rescale=1):
     """Return generated refined finite envelopes for K1 or explicit K4."""
     variant = events._refined_variant(rms_rescale)
-    qkv._check_source(energy.base._PROVIDER.read_text())
+    qkv._check_geometry()
     qkv._check_arm(qkv.RAW)
     candidate, weights = events._generated_refined(**variant)
     graphs = events._refined_graphs(candidate, weights, **variant)

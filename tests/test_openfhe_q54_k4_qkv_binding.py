@@ -49,8 +49,6 @@ def test_generated_descriptor_streams_bound_raw_gamma_and_only_publishes_maxima(
     finite = rms._bound_k4_replay
     gamma = rms.Replay.gamma
     kernel = rms.qkv._k4_screen
-    provider = rms.energy.base._PROVIDER
-    read_text = type(provider).read_text
     live = []
     phases = []
     work = 0
@@ -58,10 +56,6 @@ def test_generated_descriptor_streams_bound_raw_gamma_and_only_publishes_maxima(
     def check_work():
         nonlocal work
         work += 1
-
-    def read_path(path, *args, **kwargs):
-        assert path != provider, "descriptor QKV screen read provider source"
-        return read_text(path, *args, **kwargs)
 
     def compare(owned, bound, candidate, **options):
         nonlocal descriptor, snapshot
@@ -113,7 +107,6 @@ def test_generated_descriptor_streams_bound_raw_gamma_and_only_publishes_maxima(
 
     descriptor = snapshot = raw_debt = None
     observe = check_work
-    monkeypatch.setattr(type(provider), "read_text", read_path)
     monkeypatch.setattr(U, "_compare_delayed_value_clear", compare)
     monkeypatch.setattr(rms, "_bound_k4_replay", replay)
     monkeypatch.setattr(rms.Replay, "gamma", capture_gamma)

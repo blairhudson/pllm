@@ -173,7 +173,7 @@ def _check_phase(graph, inputs, slots, geometry):
 
 def check_phase(phase, inputs):
     """Check one exact phase ledger: c0 then c1 at each ordered drop."""
-    joint.qkv._check_source(joint.qkv.base._PROVIDER.read_text())
+    joint.qkv._check_geometry()
     graph = next((g for g in events._graphs() if events._same_field(phase, g.phase)), None)
     require(graph is not None, "unknown weighted RMS phase")
     slots = roots._slot_roots(N)
@@ -221,7 +221,7 @@ def _ceil_milli_root(square):
 
 
 def main():
-    joint.qkv._check_source(joint.qkv.base._PROVIDER.read_text())
+    joint.qkv._check_geometry()
     graphs = events._graphs()
     require(tuple(g.phase for g in graphs) == joint.SHAPES, "wrong weighted RMS phase coverage")
     slots = roots._slot_roots(N)

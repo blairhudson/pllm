@@ -51,7 +51,6 @@ class ClearHead:
 
 @cache
 def _clear_heads():
-    base._check_source(base._PROVIDER.read_text())
     staged, binding, skip = U._generated_composition_operands()
     candidate = U._checked_generated_candidate(staged, binding, skip)
     U._split_generated_candidate(candidate)

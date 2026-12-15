@@ -105,17 +105,17 @@ def _clear_append(rows, prefix):
     return repeated != 0
 
 
-@cache
-def _checked_layout(source):
-    base._check_source(source)
-    P.require("constexpr PackedBlock q54_block{2, 1, true, true, true};" in source
-              and "constexpr uint32_t composed_ring = 131072;" in source
-              and "RefreshProfile continuation_extra_tower_profile{FLEXIBLEAUTO, 60, 42, 2, 74};" in source
-              and "case KeyStage::Repack: return {-32, 1, 4, 2048};" in source
-              and U.TWO_DECODE_SHAPES == SHAPES and U.VALUE_TOWERS == 24
+def _checked_layout():
+    P.require(U.TWO_DECODE_SHAPES == SHAPES and U.VALUE_TOWERS == 24
               and U.WIDTH == 128 and U.FEATURES == FEATURES
+              and N == 131072 and {-32, 1, 4, 2048} <= set(U.ROTATION_KEYS)
               and ORBIT == 16 * PERIOD and PERIOD == 2 * STRIDE * FEATURES,
-              "wrong generated V shape or provider profile")
+              "wrong generated V shape or rotation profile")
+    return _generated_coverage()
+
+
+@cache
+def _generated_coverage():
     staged, binding, skip = U._generated_composition_operands()
     candidate = U._checked_generated_candidate(staged, binding, skip)
     weights = np.frombuffer(candidate.output, "<f8").reshape(2, FEATURES, U.WIDTH)
@@ -360,7 +360,7 @@ def _compare(masses, before_centered_cap, repeated_clear_sup):
     if before_centered_cap is not None:
         cap = base._snapshot_radius(before_centered_cap, "expected exact nonnegative Q25 centered cap")
         P.require(cap <= 10 * N, "Q25 centered cap exceeds generic coefficient envelope")
-    coverage = _checked_layout(base._PROVIDER.read_text())
+    coverage = _checked_layout()
     transition = _transition(parameters.public_profile())
     after = _upper_points(AFTER_CAP, transition.digits[0], transition.output_scale)
     denominator = transition.dropped_prime * transition.output_scale

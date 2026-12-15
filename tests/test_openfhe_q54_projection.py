@@ -331,8 +331,8 @@ def test_q54_modeled_attention_rotation_order_and_fork_match_joint_census(phase)
 
 
 def test_q54_projection_raw_schedule_uses_existing_stage_keys():
-    qkv._check_source(PROVIDER)
-    repack._check_source(PROVIDER)
+    qkv._check_geometry()
+    repack._check_layout()
     qkv._check_arm(qkv.RAW)
     dense = _rotations(HEADER, "dense_rotations")
     physical = _rotations(HEADER, "repack_rotations")

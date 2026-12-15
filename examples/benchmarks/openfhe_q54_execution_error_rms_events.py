@@ -281,8 +281,7 @@ def _fanout(records, output, direct):
 
 
 def _pinned_inputs():
-    # Provider source is live evidence, even when generated input bytes are warm.
-    energy._check_provider()
+    energy._check_keys(energy.KEYS, energy._orbit())
     return _cached_inputs()
 
 

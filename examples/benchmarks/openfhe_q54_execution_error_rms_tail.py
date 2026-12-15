@@ -4,8 +4,8 @@ Run with PYTHONPATH=python and OPENBLAS_NUM_THREADS=1:
     python -B -m examples.benchmarks.openfhe_q54_execution_error_rms_tail
 
 Assume each coefficient of one real secret s is independently uniform on
-{-1, 0, 1}. The public source pin checks the configured ternary distribution;
-this calculation does not attest to a sampler, seed, deployment, or key.
+{-1, 0, 1}. This is a mathematical hypothesis; this calculation does not
+attest to a sampler, seed, deployment, or key.
 
 For m selected odd roots with no conjugate pair, let A stack the real and
 imaginary evaluation rows for powers j=0,...,N-1. The sums of exp(pi*i*k*j/N)
@@ -28,9 +28,7 @@ per distinct secret for this term only; all other joint hypotheses remain.
 
 from dataclasses import dataclass
 from fractions import Fraction as F
-from hashlib import sha256
 from math import ceil, floor
-from pathlib import Path
 
 import numpy as np
 
@@ -45,20 +43,6 @@ UNION_BITS = 12
 DISTINCT = 1 << UNION_BITS
 TARGET_BITS = 40
 CAPS = (10000, 10131, 10132, 10163, 10164, 12500)
-OPENFHE = "b59e1f291965f14fbee5172cd83a20f5b856204f"
-_NATIVE = Path(__file__).resolve().parents[2] / "benchmarks/native/openfhe_refresh"
-# The shared sealed K4 reader checks the same Q54 ring and distribution.
-# Pin whole bytes to catch macros outside the matched context.
-_PROVIDER_SHA256 = "85240a2acf31eea3dd0c45724d4322fd54377d7b8de99c04e929959d89a81270"
-
-
-def check_source(provider, readme):
-    """Pin public Q54 ring, batch size, and configured secret distribution."""
-    public.require(type(provider) is bytes and type(readme) is str, "expected Q54 provider bytes and README text")
-    public.require(sha256(provider).hexdigest() == _PROVIDER_SHA256, "Q54 tail source pin differs: provider SHA256")
-    prefix = 'test "$(git -C "$work/source" rev-parse HEAD)" = '
-    public.require([line for line in readme.splitlines() if line.startswith(prefix)] == [prefix + OPENFHE],
-                   "Q54 tail upstream source pin differs")
 
 
 def root_exponents():
@@ -216,7 +200,6 @@ class Replay:
 def replay(caps=CAPS):
     """Replay exact arithmetic gates and the directed tail on matched supports."""
     caps = tuple(map(_exact, caps))
-    check_source((_NATIVE / "provider_probe.cpp").read_bytes(), (_NATIVE / "README.md").read_text())
     supports = audit_supports()
     joint_limit = joint.secret_limit()
     probes = tuple(Probe(cap, joint.compare(cap), chernoff_bits(cap)[0]) for cap in caps)
@@ -226,7 +209,7 @@ def replay(caps=CAPS):
 def main():
     report = replay()
     supports = report.supports
-    print(f"Q54 CPU audit: N={N}, OpenFHE {OPENFHE}, IID uniform ternary coefficient hypothesis.")
+    print(f"Q54 CPU audit: N={N}, IID uniform ternary coefficient hypothesis.")
     print(f"Supports per prefix {supports.per_prefix}; {supports.replicas} physical replicas, "
           f"{supports.distinct} distinct sets of {supports.roots_per_support} roots up to conjugation.")
     for probe in report.probes:

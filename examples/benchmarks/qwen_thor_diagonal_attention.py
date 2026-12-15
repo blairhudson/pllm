@@ -150,7 +150,7 @@ def encrypted_attention(engine, eager, phases, module, query, key, value, attent
     return output, weights
 
 
-def _serial_profile(config, config_digest):
+def _serial_profile(config):
     query_count = config.get("num_attention_heads")
     kv_count = config.get("num_key_value_heads")
     if (type(query_count) is not int or type(kv_count) is not int
@@ -161,7 +161,7 @@ def _serial_profile(config, config_digest):
     if any(head // group != kv_head for head in serial.QUERY_HEADS):
         raise ValueError("serial NEXUS query heads must share KV head 0")
     return {
-        "config_sha256": config_digest, "layer": 0, "query_heads": serial.QUERY_HEADS, "kv_head": kv_head,
+        "layer": 0, "query_heads": serial.QUERY_HEADS, "kv_head": kv_head,
         "num_attention_heads": query_count, "num_key_value_heads": kv_count, "query_heads_per_kv": group,
         "head_width": FEATURES, "shapes": SHAPES,
     }
@@ -209,10 +209,10 @@ def serial_encrypted_attention(client, provider, correction, profile, counts, ea
 
 
 def _load_pinned_model(checkpoint, resources, model_class, config_class, dtype, *, serial_heads=False):
-    from examples.benchmarks.openfhe_ckks_continuation import CONFIG_SHA256, _locked_checkpoint_reader
+    from examples.benchmarks.openfhe_ckks_continuation import _locked_checkpoint_reader
 
     with _locked_checkpoint_reader(checkpoint, resources, require_launch_headroom=True) as (config, _):
-        profile = _serial_profile(config, CONFIG_SHA256) if serial_heads else None
+        profile = _serial_profile(config) if serial_heads else None
         model = model_class.from_pretrained(
             checkpoint, config=config_class.from_dict(config), dtype=dtype,
             attn_implementation="eager", local_files_only=True, use_safetensors=True,

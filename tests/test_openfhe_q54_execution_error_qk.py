@@ -93,26 +93,10 @@ def test_malformed_secret_cap(cap):
         qk.replay(cap)
 
 
-def test_replay_rejects_stale_provider_and_readme(report, tmp_path, monkeypatch):
-    provider = qk.QKV.base._PROVIDER.read_bytes()
-    readme = (qk.tail._NATIVE / "README.md").read_text()
-    path = tmp_path / "provider_probe.cpp"
-    monkeypatch.setattr(qk.QKV.base, "_PROVIDER", path)
-    monkeypatch.setattr(qk.tail, "_NATIVE", tmp_path)
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("stale source reached numerical replay")
-
-    monkeypatch.setattr(qk.U, "_generated_composition_operands", unexpected)
-    (tmp_path / "README.md").write_text(readme)
-    for changed in (provider.replace(b"\n", b"\r\n"), b"#define UNIFORM_TERNARY SPARSE_TERNARY\n" + provider):
-        path.write_bytes(changed)
-        with pytest.raises(ValueError, match="provider SHA256"):
-            qk.replay(report.secret_cap)
-    path.write_bytes(provider)
-    (tmp_path / "README.md").write_text(readme.replace(qk.tail.OPENFHE, "0" * 40))
-    with pytest.raises(ValueError, match="upstream source pin"):
-        qk.replay()
+def test_replay_requires_dense_rotations(report, monkeypatch):
+    monkeypatch.setattr(qk.U, "ROTATION_KEYS", set(qk.U.ROTATION_KEYS) - {qk.ROWS})
+    with pytest.raises(ValueError, match="missing QKV rotation keys"):
+        qk.replay(report.secret_cap)
 
 
 def test_returned_diagnostics_do_not_alias_replay(report, monkeypatch):

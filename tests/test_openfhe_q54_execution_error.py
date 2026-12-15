@@ -58,7 +58,7 @@ def test_regenerated_source_cuts_bind_identity_level_and_owner(replay):
     assert len({cut.digest for cut in v_sites}) == 3
     assert all(left.input_cuts[0] is right.input_cuts[0]
                for left, right in zip(replay.heads[::2], replay.heads[1::2], strict=True))
-    trusted = bound._regenerate_replay.__wrapped__(bound._PROVIDER.read_text())
+    trusted = bound._regenerate_replay.__wrapped__()
     assert bound.source_cut_sites(trusted) == sites
     for head in replay.heads:
         v, left, right = head.input_cuts
@@ -101,46 +101,7 @@ def test_wrong_delayed_state_refuses_before_numerical_accounting(monkeypatch):
     check = bound._value_switches
     monkeypatch.setattr(bound, "_value_switches", lambda program, _: check(program, wrong(program)))
     with pytest.raises(ValueError, match="state or reduction order"):
-        bound._regenerate_replay.__wrapped__(bound._PROVIDER.read_text())
-
-
-def test_changed_key_ownership_source_refuses():
-    source = bound._PROVIDER.read_text()
-    changed = source.replace("registered.use_count() == 2", "registered.use_count() == 1")
-    assert changed != source
-    with pytest.raises(ValueError, match="audited Q54 source region differs: void require_loaded_attention_keys"):
-        bound._check_source(changed)
-
-
-@pytest.mark.parametrize("before,after,region", [
-    ("order, 126, modeled", "order, 125, modeled", "remap_q54_delayed_attention"),
-    ("value_cut = value_start + 7", "value_cut = value_start + 6", "remap_q54_attention_schedule"),
-    ("drop = ssa == 110;", "drop = ssa == 109;", "remap_q54_attention_schedule"),
-    ("case 110: return {103, true};", "case 110: return {103, false};", "Q54AttentionState"),
-    ("{103, 101, 30, 28}", "{103, 101, 30, 29}", "check_q54_modeled_attention_scales"),
-    ("&attention_.post_drops", "nullptr", "Q54ModeledAttention"),
-    ("EvalFastKeySwitchCoreExt(digits, key, active_)", "EvalFastKeySwitchCore(digits, key, active_)", "Q54AttentionState"),
-    ("split.add_c0(ba[0]", "split.add_c0(ba[1]", "Q54AttentionState"),
-    ("split_q54_rotation(result, key, index)", "context->EvalRotate(result, shift)", "evaluate_packed_plan"),
-    ("witness->second.matches(rotation->second, 1)", "witness->second.matches(rotation->second, 2)",
-     "require_spooled_attention_rotation"),
-    ("cv[0] += ba[0];", "cv[0] += ba[1];", "Q54AttentionState"),
-    ("split_q54_product_relinearize(result, registered.front());", "", "evaluate_packed_plan"),
-    ("order.begin() + 43", "order.begin() + 42", "q54_reordered_attention_order"),
-    ("held.size() == 2", "held.size() == 1", "admit_q54_attention_schedule"),
-    ("head, held, sibling_towers);", "head, held, 0);", "admit_q54_reordered_attention"),
-    ("head * head_coefficients", "0 * head_coefficients", "accumulate_attention_output"),
-    ("projection->SetScalingFactor(scale);", "projection->SetScalingFactor(1);", "add_attention_residual"),
-    ("inputs[1].use_count() == 2", "inputs[1].use_count() == 3", "Q54DelayedValueAttention"),
-    ("projection_.matches(projection, 1)", "projection_.matches(projection, 2)", "GeneratedQ54Evaluator"),
-])
-def test_changed_native_delayed_contract_refuses_even_after_cache(replay, monkeypatch, before, after, region):
-    source = bound._PROVIDER.read_text()
-    changed = source.replace(before, after)
-    assert changed != source
-    monkeypatch.setattr(bound.Path, "read_text", lambda path: changed)
-    with pytest.raises(ValueError, match=f"audited Q54 source region differs: .*{region}"):
-        bound.reciprocal_rows(replay, 0)
+        bound._regenerate_replay.__wrapped__()
 
 
 def test_substituted_replay_refuses_before_arithmetic(replay):

@@ -23,7 +23,6 @@ from fractions import Fraction as F
 from functools import cache
 from hashlib import sha256
 from math import gcd, prod
-from pathlib import Path
 from struct import unpack_from
 import sys
 
@@ -38,46 +37,6 @@ D, E, DRIFT, UNIT = prior.SCALE_FLOOR, prior.ENCODER_ERROR, prior.DRIFT, prior.S
 N, S = prior.N, 4096
 CUTS = (2, 103, 125)  # resident V, weights W, scaled reciprocal I
 VALUE_NODES = (*CUTS, 126, 133, 137, 138)
-_PROVIDER = Path(__file__).resolve().parents[2] / "benchmarks/native/openfhe_refresh/provider_probe.cpp"
-# These regions are audited source only. They do not attest a build or key epoch.
-_OWNERSHIP_PINS = (
-    ("void require_spooled_attention_rotation(", "\n}",
-     "364ff66d0bdcd74328c6d480cfcac29a180813cf2e5263562ce96db1235a5916"),
-    ("const EvalKey<DCRTPoly>& borrow_attention_rotation(", "\n    }",
-     "2bf5ed107222a66a2fb7eaa7527ce3f91e71ac14aa5f0152bc0d4e4c4f16ea03"),
-    ("void require_loaded_attention_keys(", "\n    }",
-     "7b31302c8df24804a85d1d1495838eab53a1ba49d1c0feeab51007fd4af71b8d"),
-    ("class GeneratedQ54Evaluator {", "\n};",
-     "8c3f5201bdb746a9033a64c2578db75f9f0fcb37a25e7c59d8166260addb34b9"),
-    ("\nclass Q54ModeledProjection {", "\n};",
-     "92bd4f24125b587cefabaaf2c7f7338b796e734cd993d4863744934c0ba3029e"),
-    ("write_generated_q54_request(", "\n}",
-     "af1ac6d1b170827326c0231f6644f540d4340cca06792e19b3882a9a682d8ab3"),
-    ("Q54AttentionOrder q54_reordered_attention_order()", "\n}",
-     "d9dca520a3fc268b7c71b39b7d11a9cc79d6eb2d4ea866b102edfd44f5a9c055"),
-    ("void check_packed_ciphertext_state(", "\n}",
-     "77ae1f9c100569332be42ec0dad505ab703f42b77000f99f2ee65c7e2b83b9b1"),
-    ("struct PackedPostDrop {", "\nuint32_t admit_packed_liveness(",
-     "6f6add6482b9747e73e8fd5637984403798f16d1bddb632fcbf9e2d0de0ebda5"),
-    ("struct Q54AttentionState {", "\nCiphertext<DCRTPoly> evaluate_packed_plan(",
-     "5aa611fc42ab39667a45da06942688115c7c4928a20152d69fad47d25436a7b8"),
-    ("void check_q54_modeled_attention_scales(", "{132, 4, 4},\n}};",
-     "a6967e9b5228ba737959fdc76a4aecffee3727894b83de29881f6b4eb019042d"),
-    ("Q54ReorderedAttention remap_q54_attention_schedule(", "\n}",
-     "ccf119c9bf64e64f74bfd6621eaef2303b745dc12c4b1366323f693abc2d6eb1"),
-    ("Q54ReorderedAttention remap_q54_delayed_attention(", "\n}",
-     "b89f2c3ae72e3bd4a7d8e4aba4ce902eb5482e2142aad3752e2b15e3bc09b738"),
-    ("uint32_t admit_q54_attention_schedule(", "\n}",
-     "79e0b44121ecf2f33ff5fd69faf556828e22a822521d3c11f765122bde312fb1"),
-    ("uint32_t admit_q54_reordered_attention(", "\n}",
-     "5cdbb8958433ca8fa3d486d19b0ff339760bc3881f1c35dae63818d04a6475f3"),
-    ("class Q54DelayedValueAttention {", "\n};",
-     "291c16ed8017ae82eaed2e545465dea738acb9adc8fe544ebc1c21ccebc1d627"),
-    ("class Q54ModeledAttention {", "\n};",
-     "3cb594135c9d745800b52ce4a894399a28a18926a8bd84e4b08bb173ea9899e3"),
-    ("uint32_t admit_packed_liveness(", "\n}",
-     "d8de07b41a0adde59043e7887d26506443894d18c40f64e1c0c6d1986cc8e25f"),
-)
 MISSING_EXECUTION_EVIDENCE = (
     "independent execution binding and completion for all six reordered heads, including "
     "Source, repack, cumulative resident KV, exact key epoch/owners, and Skip",
@@ -172,17 +131,6 @@ def _l2_upper(values):
     return UNIT * ceil_sqrt(_ceil_units(sum(x * x for x in values) / UNIT))
 
 
-def _check_source(source):
-    # Parity-only regions from the prior experiment are unrelated to this budget.
-    shared = tuple(pin for pin in prior.SOURCE_PINS
-                   if "parity" not in pin[0] and "prefill" not in pin[0])
-    for start, end, digest in (*shared, *_OWNERSHIP_PINS):
-        begin = source.find(start)
-        finish = source.find(end, begin + len(start)) if begin >= 0 else -1
-        prior.require(finish >= 0 and sha256(source[begin:finish + len(end)].encode()).hexdigest() == digest,
-                      f"audited Q54 source region differs: {start}")
-
-
 def _value_switches(program, schedule):
     """Propagate each physical injection to the raw SSA133, before the drop."""
     upstream._check_delayed_value_schedule(program, schedule)
@@ -264,8 +212,7 @@ def _projection(diagonals):
 
 
 @cache
-def _regenerate_replay(source):
-    _check_source(source)
+def _regenerate_replay():
     staged, binding, skip = upstream._generated_composition_operands()
     candidate = upstream._checked_generated_candidate(staged, binding, skip)
     upstream._split_generated_candidate(candidate)  # verify both exact full-arm wire pins
@@ -377,7 +324,7 @@ def _copy_replay(replay):
 
 
 def generated_replay():
-    return _copy_replay(_regenerate_replay(_PROVIDER.read_text()))
+    return _copy_replay(_regenerate_replay())
 
 
 def _same_replay_value(candidate, trusted):
@@ -404,7 +351,7 @@ def _trusted_replay(replay):
     # Compare every field to independent source/wire regeneration. Use only
     # a detached copy of the regenerated object for arithmetic, never the
     # supplied containers or the cached graph itself.
-    generated = _regenerate_replay(_PROVIDER.read_text())
+    generated = _regenerate_replay()
     prior.require(_same_replay_value(replay, generated),
                   "generated replay differs from trusted source and wire")
     return _copy_replay(generated)
