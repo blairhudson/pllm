@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from examples.benchmarks import openfhe_ckks_continuation as ckks
@@ -8,6 +10,11 @@ from pllm.runtime.host_swap import AVAILABLE_SOURCE
 @pytest.fixture(scope="module")
 def generated_candidate():
     return upstream._checked_generated_candidate(*upstream._generated_composition_operands())
+
+
+@pytest.fixture(scope="module")
+def generated_k4():
+    return upstream._checked_generated_candidate(*upstream._generated_composition_operands(), rms_rescale=4)
 
 
 def test_refined_trained_q54_known_costs_and_policy_gap(generated_candidate):
@@ -101,3 +108,112 @@ def test_refined_trained_q54_refuses_peak_that_only_fits_without_trained_staging
     assert memory["estimated_peak_bytes"] == ckks.REFRESH_RSS_CAP
     with pytest.raises(ValueError, match="8 GiB sampled RSS cap"):
         ckks.trained_delayed_q54_feasibility(generated_candidate)
+
+
+def test_trained_k4_prices_checked_staging_and_caches(generated_k4):
+    quote = ckks.trained_delayed_q54_feasibility(generated_k4, rms_rescale=4)
+    policy = quote["trained_policy"]
+    assert (policy.launch_available_bytes, policy.ongoing_available_bytes, policy.aggregate_rss_bytes) == (
+        24 << 30, 16 << 30, 8 << 30,
+    )
+    assert policy.allowed_swap_growth_bytes == 0
+    assert policy.interval_seconds == 0.1
+    assert policy.availability_identity == AVAILABLE_SOURCE
+    assert quote["required_pressure"] == "normal"
+    assert quote["evaluator_threads"] == 1
+    assert quote["rms_rescale"] == 4
+    assert quote["admission_eligible"] is False
+    assert "launch_available_bytes" not in quote
+    assert quote["unpriced"]
+
+    prep, live = (quote["phases"][name] for name in ("preparation", "live"))
+    assert prep["generated_payload_bytes"] == 459_710_725
+    assert prep["estimated_peak_rss_bytes"] == 1_407_580_487
+    assert prep["availability_before_phase_bytes"] == 19_575_563_879
+    assert live["rss_basis_bytes"] == 5_624_561_664
+    assert live["generated_payload_bytes"] == 822_634_992
+    assert live["rss_margin_bytes"] == 1_620_187_772
+    assert live["estimated_peak_rss_bytes"] == 8_100_938_860
+    assert live["rss_room_bytes"] == 488_995_732
+    assert live["additional_rss_before_margin_bytes"] == 391_196_585
+    for phase in (prep, live):
+        assert phase["trained_staging_bytes"] == 32 << 20
+        assert phase["checkpoint_cache_bytes"] == 988_114_208
+        assert phase["availability_before_phase_bytes"] == (
+            policy.ongoing_available_bytes + phase["estimated_peak_rss_bytes"]
+            + phase["checkpoint_cache_bytes"] + phase["key_spool_cache_bytes"]
+        )
+    assert prep["key_spool_cache_bytes"] == 0
+    assert live["key_spool_cache_bytes"] == 64 << 20
+    assert quote["full_key_spool_cache_bytes"] == 2_793_406_464
+    assert quote["minimum_launch_availability_bytes"] == 26_336_031_116
+    assert quote["launch_shortfall_at_policy_floor_bytes"] == 566_227_340
+    assert quote["minimum_launch_with_full_key_cache_bytes"] == 29_062_328_716
+
+    assert quote["client_comparison_bytes"] == {
+        "ideal_terminals": 196_608,
+        "delayed_clear_terminals": 196_608,
+        "residual_center_and_enclosure": 294_912,
+        "phase_assessment_workspace": 262_144,
+        "aggregate_diagnostics_workspace": 8_192,
+    }
+    assert quote["live_comparison_bytes_in_payload"] == 958_464
+    assert quote["client_reply_staging_bytes"]["assessment"] == 0
+    assert sum(quote["client_reply_staging_bytes"].values()) == 917_793
+    assert quote["generated_staged_disk_bytes"] == 3_196_592_446
+    assert quote["generated_scratch_reference_bytes"] == 3_196_690_749
+    assert quote["minimum_scratch_bytes"] == 3 << 30
+    assert quote["scratch_room_at_policy_floor_bytes"] == 24_534_723
+    assert "minimum_transfer_seconds" not in quote["transport"]
+
+
+def test_trained_k4_prices_same_wire_shape_on_hypothetical_wan(generated_k4):
+    quote = ckks.trained_delayed_q54_feasibility(generated_k4, rms_rescale=4, wan=True)
+    prep, live = (quote["phases"][name] for name in ("preparation", "live"))
+    assert prep["estimated_peak_rss_bytes"] == 1_410_201_927
+    assert live["estimated_peak_rss_bytes"] == 8_103_560_300
+    assert live["rss_room_bytes"] == 486_374_292
+    assert live["additional_rss_before_margin_bytes"] == 389_099_433
+    assert quote["minimum_launch_availability_bytes"] == 26_338_652_556
+    assert quote["launch_shortfall_at_policy_floor_bytes"] == 568_848_780
+    assert quote["minimum_launch_with_full_key_cache_bytes"] == 29_064_950_156
+    assert quote["minimum_scratch_bytes"] == 3 << 30
+    transport = quote["transport"]
+    assert transport["conditions"]["download_mbps"] == 100
+    assert transport["conditions"]["upload_mbps"] == 40
+    assert transport["directed_bytes"] == {"client->evaluator": 3_258_975_419, "evaluator->client": 201_327_070}
+    assert transport["total_bytes"] == 3_460_302_489
+    assert transport["minimum_transfer_seconds"] == pytest.approx(651.7950838)
+    assert quote["admission_eligible"] is False
+
+
+def test_trained_k4_refuses_cross_profile_and_unbound_candidate(generated_candidate, generated_k4):
+    with pytest.raises(ValueError, match="unpriced geometry"):
+        ckks.trained_delayed_q54_feasibility(generated_k4)
+    with pytest.raises(ValueError, match="clear plan pin"):
+        ckks.trained_delayed_q54_feasibility(generated_candidate, rms_rescale=4)
+    with pytest.raises(ValueError, match="pinned generated candidate"):
+        ckks.trained_delayed_q54_feasibility({"memory": upstream._k4_delayed_memory_prequote(wan=False)},
+                                            rms_rescale=4)
+    with pytest.raises(ValueError, match="clear plan pin"):
+        ckks.trained_delayed_q54_feasibility(replace(generated_k4, wire=b""), rms_rescale=4)
+    with pytest.raises(ValueError, match="WAN selection requires a boolean"):
+        ckks.trained_delayed_q54_feasibility(generated_k4, rms_rescale=4, wan=1)
+    with pytest.raises(ValueError, match="one evaluator thread"):
+        ckks.trained_delayed_q54_feasibility(generated_k4, rms_rescale=4, evaluator_threads=4)
+
+
+@pytest.mark.parametrize("rms_rescale", [True, 4.0, "4", 2, None])
+def test_trained_delayed_q54_refuses_unpriced_rms_rescale(rms_rescale):
+    with pytest.raises(ValueError, match="RMS rescale 1 or 4"):
+        ckks.trained_delayed_q54_feasibility(None, rms_rescale=rms_rescale)
+
+
+@pytest.mark.parametrize("phase", ["preparation", "live"])
+def test_trained_k4_refuses_drift_from_prequote(generated_k4, monkeypatch, phase):
+    generated = upstream._generated_k4_continuation_quote(generated_k4)
+    staged = generated["preparation"] if phase == "preparation" else generated
+    staged["memory"]["rss_basis_bytes"] += 1
+    monkeypatch.setattr(upstream, "_generated_k4_continuation_quote", lambda *args, **kwargs: generated)
+    with pytest.raises(ValueError, match="reviewed baseline"):
+        ckks.trained_delayed_q54_feasibility(generated_k4, rms_rescale=4)
