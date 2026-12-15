@@ -56,6 +56,14 @@ def _terminal_reference(phase, gamma, weights):
     return expected
 
 
+def _client_fixture(candidate):
+    # Source, then independent skip, for each phase; no weights.
+    return b"".join(
+        part for packed, _, _, _, skip_wire in candidate.phases
+        for part in (memoryview(np.asarray(packed, dtype="<f8")), skip_wire)
+    )
+
+
 class SixRowComparison:
     """Own the fixture and private references until one assessment attempt."""
 
@@ -87,14 +95,7 @@ class SixRowComparison:
         candidate_sha256 = replay["sha256"]
         del replay, boxes
 
-        # Identical client ingress to the existing full-arm split: source,
-        # then independent skip, for each phase; no weights in this fixture.
-        self._fixture = b"".join(
-            part for packed, _, _, _, skip_wire in candidate.phases
-            for part in (memoryview(np.asarray(packed, dtype="<f8")), skip_wire)
-        )
-        self._source_sha256 = binding.sha256
-        self._candidate_sha256 = candidate_sha256
+        fixture = _client_fixture(candidate)
         gamma, weights = (np.asarray(value, dtype=np.float64) for value in staged[4:6])
         reference = []
         for phase in phases:
@@ -106,13 +107,21 @@ class SixRowComparison:
         if admission is not None:
             check_work()
             delayed_clear = upstream._checked_delayed_value_terminals(
-                staged, binding, candidate, self._fixture, ideal=ideal, check_work=check_work,
+                staged, binding, candidate, fixture, ideal=ideal, check_work=check_work,
             )
             for phase, actual, expected in zip(phases, delayed_clear, reference, strict=True):
                 upstream._terminal_metrics(actual, expected, phase.rows)
                 actual.setflags(write=False)
+
+        self._set_pending(fixture, binding.sha256, candidate_sha256,
+                          (clear, phases, tuple(reference)), delayed_clear, admission)
+
+    def _set_pending(self, fixture, source_sha256, candidate_sha256, pending, delayed_clear, admission):
+        self._fixture = fixture
+        self._source_sha256 = source_sha256
+        self._candidate_sha256 = candidate_sha256
         self._lock = Lock()
-        self._pending = clear, phases, tuple(reference)
+        self._pending = pending
         self._delayed_clear = delayed_clear
         self._launch_identity = None
         self._launch_quote = admission
@@ -148,6 +157,8 @@ class SixRowComparison:
                 raise ValueError("Q54 comparison already launched or consumed")
             if self._delayed_clear is None:
                 raise ValueError("Q54 comparison has no checked delayed reference")
+            if self._launch_quote is None:
+                raise ValueError("Q54 comparison has no delayed launch admission")
             identity = self._launch_identity = object()
         try:
             if fixture is not self._fixture:
@@ -575,6 +586,29 @@ def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=Fal
     requires those RMS bounds and uses the same units. The optional work check
     may stop replay; no role is launched.
     """
+    report, _ = _prepare_delayed_clear(
+        staged, binding, skip, check_work=check_work, refined=refined, refined_rms=refined_rms,
+        rms_rescale=rms_rescale, rms_envelope=rms_envelope, qkv_envelope=qkv_envelope,
+    )
+    return report
+
+
+def _prepare_k4_comparison(staged, binding, skip, *, check_work=None, rms_envelope=False, qkv_envelope=False):
+    """Return an offline SixRowComparison and its checked descriptor K4 clear report.
+
+    Preparation binds the fixture and stores private ideal and delayed clear
+    references. A separate role integration must establish the launch and
+    result binding before this comparison can assess any decoded output.
+    """
+    report, comparison = _prepare_delayed_clear(
+        staged, binding, skip, check_work=check_work, refined=True, refined_rms=True, rms_rescale=4,
+        rms_envelope=rms_envelope, qkv_envelope=qkv_envelope, prepare_comparison=True,
+    )
+    return comparison, report
+
+
+def _prepare_delayed_clear(staged, binding, skip, *, check_work, refined, refined_rms, rms_rescale,
+                           rms_envelope, qkv_envelope, prepare_comparison=False):
     upstream._validate_rms_rescale(rms_rescale)
     descriptor_k4 = rms_rescale == 4
     if descriptor_k4 and not (refined and refined_rms):
@@ -611,9 +645,14 @@ def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=Fal
     if rms_envelope:
         options = {"projections": staged[2]} if qkv_envelope else {}
         envelope = _conditional_rms_envelope(candidate, staged[1], check_work=check_work, **options)
+    if prepare_comparison:
+        fixture = _client_fixture(candidate)
+        clear = observer._project(replay)
+        if clear["status"] != "deterministic-slack":
+            raise ValueError(f"Q54 clear observer: {clear['status']}")
     del candidate
     gamma, weights = (np.asarray(value, dtype=np.float64) for value in staged[4:6])
-    metrics = []
+    metrics, reference = [], []
     for phase, actual in zip(ideal, terminals, strict=True):
         if check_work is not None:
             check_work()
@@ -622,10 +661,15 @@ def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=Fal
         if any(domain["status"] != "fixed-token-pass" for domain in domains):
             raise ValueError("Q54 trained clear ideal residual ball outside fixed-tail domain")
         tail._gate_ball(lower, upper, domains, gamma, weights[0])
-        metrics.append(upstream._terminal_metrics(actual, _terminal_reference(phase, gamma, weights), phase.rows))
+        expected = _terminal_reference(phase, gamma, weights)
+        metrics.append(upstream._terminal_metrics(actual, expected, phase.rows))
+        if prepare_comparison:
+            actual.setflags(write=False)
+            expected.setflags(write=False)
+            reference.append(expected)
     if check_work is not None:
         check_work()
-    return {
+    report = {
         "status": "delayed-clear-pass",
         "checked_residual_rows": len(replay["rows"]),
         "residual_l2_upper_max": max(row["l2_upper"] for row in replay["rows"]),
@@ -634,6 +678,12 @@ def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=Fal
         "mlp_all_slot_abs_error_max": max(phase["mlp_max_abs_error_all_slots"] for phase in metrics),
         **envelope,
     }
+    comparison = None
+    if prepare_comparison:
+        comparison = object.__new__(SixRowComparison)
+        comparison._set_pending(fixture, binding.sha256, replay["sha256"],
+                                (clear, ideal, tuple(reference)), tuple(terminals), admission=None)
+    return report, comparison
 
 
 def generated_comparison():
