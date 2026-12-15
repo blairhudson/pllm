@@ -3754,6 +3754,7 @@ void check_q54_rms_rounding(const char* plan_path, const CryptoContext<DCRTPoly>
 
 #ifdef PLLM_OPENFHE_Q54_ALLOCATIONS
 #include "q54_parser_rms_allocations.inc"
+#include "q54_parser_registry_allocations.inc"
 #include "q54_parser_tail_allocations.inc"
 #endif
 
@@ -4172,14 +4173,16 @@ int main(int argc, char** argv) {
     const bool product_allocations = argc == 3 && selector == "check_generated_q54_modeled_product_allocations";
     const bool rms_allocations = argc == 3 && selector == "check_generated_q54_rms_allocations";
     const bool raw_prefix_allocations = argc == 2 && selector == "check_generated_q54_raw_prefix_allocations";
+    const bool registry_allocations = argc == 2 && selector == "check_generated_q54_registry_allocations";
     const bool tail_allocations = argc == 3 && selector == "check_generated_q54_tail_allocations";
     if (!ssa15_allocations && !modeled_allocations && !product_allocations && !rms_allocations &&
-            !raw_prefix_allocations && !tail_allocations) {
+            !raw_prefix_allocations && !registry_allocations && !tail_allocations) {
         std::cerr << "usage: q54-parser-allocations check_generated_q54_ssa15_allocations PROVIDER_PLAN\n"
                      "       q54-parser-allocations check_generated_q54_modeled_rotation_allocations PROVIDER_PLAN\n"
                      "       q54-parser-allocations check_generated_q54_modeled_product_allocations PROVIDER_PLAN\n"
                      "       q54-parser-allocations check_generated_q54_rms_allocations PROVIDER_PLAN\n"
                      "       q54-parser-allocations check_generated_q54_raw_prefix_allocations\n"
+                     "       q54-parser-allocations check_generated_q54_registry_allocations\n"
                      "       q54-parser-allocations check_generated_q54_tail_allocations PROVIDER_PLAN\n";
         return 2;
     }
@@ -4189,6 +4192,7 @@ int main(int argc, char** argv) {
     constexpr bool product_allocations = false;
     constexpr bool rms_allocations = false;
     constexpr bool raw_prefix_allocations = false;
+    constexpr bool registry_allocations = false;
     constexpr bool tail_allocations = false;
 #endif
     const bool odd_root = argc == 2 && selector == "check_generated_q54_odd_root_bound";
@@ -4201,7 +4205,8 @@ int main(int argc, char** argv) {
     if (!parser && !delayed && !reordered && !refined && !refined_k4 && !refined_k1_alignment &&
             !refined_k4_alignment && !drop && !ssa3_drop && !ssa15_rotation && !ssa15_allocations &&
             !modeled_rotations && !modeled_allocations && !product_allocations && !split_product && !odd_root && !value_masks &&
-            !rms_alignment && !rms_rounding && !rms_allocations && !raw_prefix_allocations && !tail_allocations &&
+            !rms_alignment && !rms_rounding && !rms_allocations && !raw_prefix_allocations && !registry_allocations &&
+            !tail_allocations &&
             !prefix && !tail && !reply) {
         std::cerr << "usage: q54-parser check_q54_generated_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
                      "       q54-parser check_generated_q54_delayed_value_parser PROVIDER_PLAN CLIENT_FIXTURE\n"
@@ -4277,6 +4282,8 @@ int main(int argc, char** argv) {
                 check_q54_rms_allocations(argv[2], context);
             } else if (raw_prefix_allocations) {
                 check_q54_raw_prefix_allocations(context);
+            } else if (registry_allocations) {
+                check_generated_q54_registry_allocations(context);
             } else if (tail_allocations) {
                 check_q54_tail_allocations(argv[2], context);
 #endif
