@@ -30,6 +30,7 @@ struct Q54RefinedProfile {
     uint16_t rms_operations, rms_product_source;
     const std::array<const char*, 3>& rms_pins;
     const char* rms_drop_pin;
+    std::optional<Q54RmsProfile> rms_profile = std::nullopt;
 };
 
 constexpr Q54RefinedProfile q54_refined_k1{
@@ -37,8 +38,10 @@ constexpr Q54RefinedProfile q54_refined_k1{
     q54_refined_k1_rms_pins, q54_refined_rms_drop_pin,
 };
 constexpr Q54RefinedProfile q54_refined_k4{
-    {q54_refined_k4_manifest, sizeof(q54_refined_k4_manifest)}, 721598, 102, 4,
-    q54_refined_k4_rms_pins, q54_refined_k4_rms_drop_pin,
+    {q54_refined_k4_manifest, sizeof(q54_refined_k4_manifest)}, 721598,
+    q54_rms::detail::schedule_for(Q54RmsProfile::GeneratedK4).terminal,
+    q54_rms::detail::schedule_for(Q54RmsProfile::GeneratedK4).product_source,
+    q54_refined_k4_rms_pins, q54_refined_k4_rms_drop_pin, Q54RmsProfile::GeneratedK4,
 };
 
 constexpr std::array<unsigned, 3> q54_refined_rms_drop_counts{32, 22, 1};  // Output, left, right.
@@ -79,7 +82,6 @@ void check_q54_refined_rms(const PackedPlan& plan, const CryptoContext<DCRTPoly>
     require(final_product.op == Op::Multiply && final_product.left == profile.rms_product_source &&
                 final_product.rhs == product_ssa - 1,
             "wrong refined Q54 RMS final product operands");
-    std::vector<Q54AttentionState> owners{{54, 1}};
     std::array<unsigned, 3> drops{};  // Output, left clone, right clone.
     std::size_t alignment_count = 0;
     std::string events;
@@ -92,6 +94,36 @@ void check_q54_refined_rms(const PackedPlan& plan, const CryptoContext<DCRTPoly>
         }
         append_q54_le_word(events, word);
     };
+    const auto record_alignment = [&](uint16_t ssa, const PackedStep& step, Q54RmsAlignmentSide side,
+                                      uint16_t owner, uint16_t source, uint16_t drop_input, uint16_t target,
+                                      uint64_t word) {
+        record_drop(ssa, static_cast<uint16_t>(side), owner, step, source, drop_input, target, word);
+        if (alignments) {
+            alignments->at(alignment_count++) =
+                {ssa, step.op, side, owner, step.left, step.rhs, source, drop_input, target, word};
+        }
+    };
+    const auto check_census = [&] {
+        require(drops == q54_refined_rms_drop_counts && generated_digest(events) == profile.rms_drop_pin,
+                "wrong refined Q54 RMS ordered drop census");
+    };
+    if (profile.rms_profile) {
+        const auto schedule = check_q54_delayed_rms_plan(plan, *params, *profile.rms_profile);
+        for (const auto& site : schedule) {
+            const auto& step = plan.steps.at(site.ssa - 1);
+            if (site.edge == Q54RmsDropEdge::Output) {
+                record_drop(site.ssa, 0, site.owner(), step, site.source, site.drop_input(), site.target, site.scalar);
+            } else {
+                const auto side = site.edge == Q54RmsDropEdge::Right ? Q54RmsAlignmentSide::Right
+                                                                    : Q54RmsAlignmentSide::Left;
+                record_alignment(site.ssa, step, side, site.owner(), site.source, site.drop_input(), site.target,
+                                 site.scalar);
+            }
+        }
+        check_census();
+        return;
+    }
+    std::vector<Q54AttentionState> owners{{54, 1}};
     for (uint16_t ssa = 1; ssa <= plan.steps.size(); ++ssa) {
         const auto& step = plan.steps[ssa - 1];
         auto state = owners.at(step.left);
@@ -115,11 +147,7 @@ void check_q54_refined_rms(const PackedPlan& plan, const CryptoContext<DCRTPoly>
                 // Shared SSA owners stay immutable.
                 const auto side = right ? Q54RmsAlignmentSide::Right : Q54RmsAlignmentSide::Left;
                 const auto drop_input = static_cast<uint16_t>(target + 1);
-                record_drop(ssa, static_cast<uint16_t>(side), owner, step, source, drop_input, target, word);
-                if (alignments) {
-                    alignments->at(alignment_count++) =
-                        {ssa, step.op, side, owner, step.left, step.rhs, source, drop_input, target, word};
-                }
+                record_alignment(ssa, step, side, owner, source, drop_input, target, word);
                 state.towers = target;
                 if (ssa == 45) {
                     require(right && owner == 36 && source == 52 && drop_input == 51 && target == 50 &&
@@ -156,8 +184,7 @@ void check_q54_refined_rms(const PackedPlan& plan, const CryptoContext<DCRTPoly>
                 gamma.op == Op::MultiplySlots && gamma.left == product_ssa && gamma.towers == 45 &&
                 owners[gamma_ssa] == Q54AttentionState{46, 2},
              "wrong refined Q54 RMS source or gamma cut");
-    require(drops == q54_refined_rms_drop_counts && generated_digest(events) == profile.rms_drop_pin,
-            "wrong refined Q54 RMS ordered drop census");
+    check_census();
 }
 
 using Q54K4AttentionOrder = std::array<uint16_t, 143>;
@@ -290,10 +317,14 @@ void decode_q54_refined_fixture(std::istream& wire, const CryptoContext<DCRTPoly
         for (const bool rms : {true, false}) {
             std::string bytes(rms ? profile.rms_bytes : q54_refined_attention_bytes, '\0');
             require(static_cast<bool>(wire.read(bytes.data(), bytes.size())), "short refined Q54 program");
-            read_q54_refined_program(bytes, context, profile, rms, alignments && rms ? &phases[phase] : nullptr);
             const auto pin = rms ? profile.rms_pins[phase] : q54_refined_attention_pins[phase];
             require(generated_digest(bytes) == pin,
                     "wrong refined Q54 phase program digest");
+            const auto plan = read_q54_refined_program(bytes, context, profile, rms,
+                                                       alignments && rms ? &phases[phase] : nullptr);
+            if (rms && profile.rms_profile == Q54RmsProfile::GeneratedK4) {
+                check_q54_k4_rms_payload(plan, phase);
+            }
         }
     }
     pllm::openfhe::require_end_of_key_stream(wire);
@@ -391,7 +422,8 @@ void check_q54_refined_parser(const char* path, const CryptoContext<DCRTPoly>& c
     };
     // The two raw energy operands have the same state. Swapping them
     // still changes the ordered SSA33 output-drop event.
-    check_operands(true, 33, "wrong refined Q54 RMS ordered drop census");
+    check_operands(true, 33, rescaled ? "wrong Q54 input RMS ordered drop site"
+                                     : "wrong refined Q54 RMS ordered drop census");
     check_operands(true, 45, "wrong refined Q54 RMS SSA45 operands");
     check_operands(true, profile.rms_operations - 1, "wrong refined Q54 RMS final product operands");
     check_operands(false, 129, "wrong refined Q54 W*V operands");
@@ -400,6 +432,49 @@ void check_q54_refined_parser(const char* path, const CryptoContext<DCRTPoly>& c
                    [&] { read_q54_refined_program(rms, context, other, true); });
     auto attention = bytes.substr(header + phase_header + profile.rms_bytes, q54_refined_attention_bytes);
     if (rescaled) {
+        const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+        const auto norm = read_q54_refined_program(rms, context, profile, true);
+        const auto check_schedule = [&](const PackedPlan& plan, Q54RmsProfile schedule = Q54RmsProfile::GeneratedK4) {
+            return check_q54_delayed_rms_plan(plan, *params, schedule);
+        };
+        expect_refusal(context, "wrong Q54 input RMS plan shape", [&] {
+            check_schedule(norm, Q54RmsProfile::LegacyDelayed);
+        });
+        auto wrong = norm;
+        ++wrong.uses.at(4);
+        expect_refusal(context, "wrong Q54 input RMS use ledger", [&] { check_schedule(wrong); });
+        wrong = norm;
+        --wrong.uses.at(6);
+        expect_refusal(context, "wrong Q54 input RMS operand use", [&] { check_schedule(wrong); });
+        wrong = norm;
+        std::swap(wrong.steps.at(44).left, wrong.steps.at(44).rhs);
+        expect_refusal(context, "wrong Q54 input RMS ordered drop site", [&] { check_schedule(wrong); });
+        wrong = norm;
+        wrong.steps.at(7).rhs = 16;  // Physical key 4 is legal only for the pinned rotation.
+        expect_refusal(context, "wrong Q54 input RMS rotation", [&] { check_schedule(wrong); });
+        wrong.steps.at(7).rhs = 32;  // Allowed key, wrong pinned rotation.
+        check_schedule(wrong);
+        expect_refusal(context, "wrong generated K4 input RMS phase payload", [&] {
+            check_q54_k4_rms_payload(wrong, 0);
+        });
+        wrong = norm;
+        --wrong.steps.at(7).towers;  // The rotation must preserve the 54-tower raw owner.
+        expect_refusal(context, "wrong Q54 input RMS output state", [&] { check_schedule(wrong); });
+        wrong = norm;
+        wrong.steps.back().towers = 46;
+        expect_refusal(context, "wrong Q54 input RMS gamma operation", [&] { check_schedule(wrong); });
+        wrong = norm;
+        wrong.steps.back().coefficients.front() += 0.125;
+        expect_refusal(context, "wrong generated K4 input RMS gamma payload", [&] {
+            check_q54_k4_rms_payload(wrong, 0);
+        });
+        expect_refusal(context, "wrong generated K4 input RMS phase payload", [&] {
+            auto mixed = norm;
+            const auto decode = read_q54_refined_program(
+                bytes.substr(header + phase_bytes + phase_header, profile.rms_bytes), context, profile, true);
+            mixed.steps.back().coefficients = decode.steps.back().coefficients;
+            check_q54_k4_rms_payload(mixed, 1);
+        });
         const auto canonical = read_q54_refined_program(attention, context, profile, false);
         const auto order = q54_k4_attention_order();
         auto wrong_order = order;

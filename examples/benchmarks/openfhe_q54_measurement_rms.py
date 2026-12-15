@@ -44,7 +44,7 @@ _SOURCE = (
     # The shared evaluator splits modeled attention products and rotations. Aligned
     # input RMS products still release the clone before stock relinearization.
     ("unsigned physical_rotation_count(", "bool admitted_rotation(",
-     "ae3aeb5049d93549bae7f541f9bd1e542ef516f29f9a5ded88e1f1b331a0e3f4"),
+     "493332f8c26d2edf3fcb50e5f784a1c9ed25bcc57ec6e4688ce8cc7e2f3e3094"),
     ("    ModeledAttentionOperands evaluate_modeled_projection(",
      "        for (const auto& tile : qkv) {",
      "13cab49de064b2de48f94f56c2faea69c57a966ed24f26a35acc47721656ccd7"),

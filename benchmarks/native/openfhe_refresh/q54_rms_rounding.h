@@ -43,6 +43,8 @@ struct Site {
             return right;
         return edge == Edge::Left ? left : ssa;
     }
+
+    unsigned drop_input() const noexcept { return target + 1; }
 };
 
 inline constexpr std::array<Site, 34> sites{{
@@ -145,18 +147,22 @@ inline constexpr std::array<Site, 55> generated_k4_sites{{
 struct Schedule {
     const Site* sites;
     std::size_t size;
+    unsigned terminal, product_source;
     bool weighted_v;
+
+    const Site* begin() const noexcept { return sites; }
+    const Site* end() const noexcept { return sites + size; }
 };
 
-inline Schedule schedule_for(Profile profile) {
+inline constexpr Schedule schedule_for(Profile profile) {
     switch (profile) {
         case Profile::LegacyDelayed:
-            return {sites.data(), sites.size(), true};
+            return {sites.data(), sites.size(), 72, 6, true};
         case Profile::GeneratedK4:
             // K4's finite replay uses component suprema, not the delayed RMS
             // joint V theorem. Keep the observer's 500 gate on both components:
             // exact for K4 c1, conservatively stricter than N/2 for K4 c0.
-            return {generated_k4_sites.data(), generated_k4_sites.size(), false};
+            return {generated_k4_sites.data(), generated_k4_sites.size(), 102, 4, false};
     }
     throw std::invalid_argument("unknown Q54 RMS rounding profile");
 }
@@ -211,6 +217,11 @@ inline bool matches(const Digest& actual, std::string_view expected) {
             return false;
     }
     return true;
+}
+
+inline bool pinned_gamma(unsigned phase, const std::vector<double>& gamma) {
+    return phase < gamma_pins.size() && gamma.size() == period &&
+           matches(digest(gamma.data(), gamma.size() * sizeof(double)), gamma_pins[phase]);
 }
 
 // Exp(2*pi*i*(2*k+1)/(2N)): physical slot j uses exponent 5**j mod 2N.
@@ -328,7 +339,7 @@ class Audit {
 public:
     Audit(const lbcrypto::CryptoContext<lbcrypto::DCRTPoly>& context, std::string_view key_tag,
           Profile profile = Profile::LegacyDelayed)
-        : context_(context), tag_(key_tag), schedule_(detail::schedule_for(profile)) {
+        : context_(context), tag_(key_tag), profile_(profile), schedule_(detail::schedule_for(profile)) {
         using namespace detail;
         static_assert(NATIVEINT == 64 && std::numeric_limits<double>::is_iec559 &&
                       std::numeric_limits<double>::digits == 53 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
@@ -364,8 +375,7 @@ public:
         using namespace detail;
         require(!failed_ && !gamma_ && !owner_ && phase == phase_ && phase < phase_rows.size(),
                 "wrong Q54 RMS rounding phase order");
-        require(gamma.size() == period && diagonals.size() == 2 * width * width * phase_rows[phase] &&
-                    matches(digest(gamma.data(), gamma.size() * sizeof(double)), gamma_pins[phase]) &&
+        require(pinned_gamma(phase, gamma) && diagonals.size() == 2 * width * width * phase_rows[phase] &&
                     matches(digest(diagonals.data(), diagonals.size() * sizeof(double)), diagonal_pins[phase]),
                 "wrong Q54 RMS rounding gamma or V route");
         gamma_ = gamma.data();
@@ -373,6 +383,15 @@ public:
     }
 
     ~Audit() { clear_pending(); }
+
+    Profile profile() const noexcept { return profile_; }
+
+    void require_phase(const lbcrypto::CryptoContext<lbcrypto::DCRTPoly>& context, std::string_view tag,
+                       unsigned phase, const std::vector<double>& gamma) const {
+        detail::require(!failed_ && next_ == 0 && !owner_ && gamma_ && diagonals_ &&
+                            context == context_ && tag == tag_ && phase == phase_ && gamma.data() == gamma_,
+                        "wrong Q54 RMS rounding bound phase");
+    }
 
     // Legacy left/output callback; callers observing a right alignment use observe.
     void operator()(uint32_t phase, uint32_t ssa, bool left_edge, uint32_t source_ssa, bool before,
@@ -462,7 +481,7 @@ private:
 
     void capture(const Value& value, const detail::Site& site, uint64_t divisor, double metadata_scale) {
         using namespace detail;
-        state(value, site.target + 1, 2, metadata_scale);
+        state(value, site.drop_input(), 2, metadata_scale);
         if (site.edge != Edge::Output) {
             const auto a = scale(site.source);
             const auto operand = params_->GetScalingFactorRealBig(towers - site.target - 1) / a / a;
@@ -520,6 +539,7 @@ private:
 
     lbcrypto::CryptoContext<lbcrypto::DCRTPoly> context_;
     std::string tag_;
+    const Profile profile_;
     const detail::Schedule schedule_;
     std::shared_ptr<lbcrypto::CryptoParametersCKKSRNS> params_;
     std::unique_ptr<detail::Workspace> workspace_;

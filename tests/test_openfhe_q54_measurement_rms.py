@@ -201,9 +201,16 @@ def test_native_source_drift_refused():
     assert changed != source
     with pytest.raises(ValueError, match="key transition source differs"):
         rms._check_source(changed, rms._SOURCE)
+    product = source.index("result = context->EvalMultNoRelin(left, align_right")
+    before, release, rest = source[product:].partition("aligned.reset();")
+    checks, relin, after = rest.partition("context->RelinearizeInPlace(result);")
+    assert release and relin
+    changed = source[:product] + before + checks + relin + release + after
+    with pytest.raises(ValueError, match="key transition source differs"):
+        rms._check_source(changed, rms._SOURCE)
     for old, new in (
-        ("aligned.reset();\n                    context->RelinearizeInPlace(result);",
-         "context->RelinearizeInPlace(result);\n                    aligned.reset();"),
+        ("aligned.reset();\n                    require(!delayed_rms || clone.expired()",
+         "require(!delayed_rms || clone.expired()"),
         ("projection.project(std::move(gamma), dense)", "projection.project(gamma, dense)"),
         ("inputs = {};", "/* retain inputs */"),
         ("context_->EvalAddInPlace(outputs[tile], plain);", "outputs[tile] = context_->EvalAdd(outputs[tile], plain);"),

@@ -3688,7 +3688,6 @@ void check_q54_rms_alignment(const char* plan_path, const CryptoContext<DCRTPoly
 // Public constant polynomials exercise the same in-place ModReduce and
 // pre/post observer as the evaluator, without creating keys or a client.
 void check_q54_rms_rounding(const char* plan_path, const CryptoContext<DCRTPoly>& context) {
-    namespace rounding = pllm::openfhe::q54_rms_rounding;
     require(OpenFHEParallelControls.GetNumThreads() == 1, "wrong Q54 RMS rounding thread profile");
     auto provider = open_fixture(plan_path);
     const auto plan = read_generated_q54_plan(provider, context, false, false, true);
@@ -3737,14 +3736,9 @@ void check_q54_rms_rounding(const char* plan_path, const CryptoContext<DCRTPoly>
         begin(audit, phase);
         const Q54DelayedRms schedule{phase, audit};
         const auto& norm = plan.normalization.at(phase);
-        for (const auto& site : rounding::detail::sites) {
-            const auto& step = norm.steps.at(site.ssa - 1);
-            require(step.left == site.left && (!is_binary(step.op) || step.rhs == site.right),
-                    "wrong Q54 rounding fixture wire edge");
+        for (const auto& site : check_q54_delayed_rms_plan(norm, *params, audit.profile())) {
             auto value = operand(site.source, site.target, serial++);
-            schedule.drop(context, *params, value, site.ssa,
-                          site.scalar ? Q54RmsDropEdge::Left : Q54RmsDropEdge::Output,
-                          site.scalar ? site.left : site.ssa, site.target, value->GetScalingFactor(), tag);
+            schedule.drop(context, *params, value, site, value->GetScalingFactor(), tag);
         }
         audit.finish_phase();
     }
