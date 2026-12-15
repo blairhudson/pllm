@@ -573,6 +573,35 @@ did not increase. A separate post-run check failed by using the full
 of the same output verified all 19 sites, three phase totals, summary
 and exact terminal PASS with LF and EOF. No native rerun was needed.
 
+### Linked sealed K4 parser, RMS rounding and allocations
+
+At `037e6c26c57dc24192ddb22b3f09b193019fc355`, all three selectors
+passed serially with stock OpenFHE 1.6.1 on Darwin arm64. Each read the
+same 107,290,886-byte generated K4 PRE64 provider plan (SHA-256
+`3081d61d21e1a61e657fb7646b489f9f95eb3c4031f668ec5c1505846174efea`).
+Each exited zero with exact terminal PASS, normal pressure, no growth
+in swap used or Mach swapouts, clean retirement and empty scratch.
+
+| Selector | Peak sampled aggregate RSS (B) | Minimum available (B) |
+| --- | ---: | ---: |
+| `check_generated_q54_k4_sealed_parser` | 759,300,096 | 11,441,864,704 |
+| `check_generated_q54_k4_rms_rounding` | 727,973,888 | 11,401,494,528 |
+| `check_generated_q54_k4_rms_allocations` | 2,322,251,776 | 11,088,625,664 |
+
+The key-free parser checked the whole wire but retained only RMS programs
+and QKV diagonals. Rounding replay checked 55 drops per phase (165 total)
+on public synthetic operands, including the right operand at SSA45.
+The allocation fixture measured 7/6/7 windows at SSA43 (widest aligned
+product), SSA45 (right alignment) and SSA73 (most live limbs), respectively.
+All 5,270 journal rows retired.
+
+Both independent scratch bounds peaked at SSA43 in stock in-place
+relinearization. Arithmetic charged 363,855,872 B of limbs + 3,164,172 B
+fixed + 2,113,536 B persistent audit + 144,432 B metadata = 369,278,012 B
+under 416 MiB. HYBRID charged 223,346,688 B of limbs + 144,432 B metadata
+= 223,491,120 B under 296 MiB. These synthetic windows do not establish
+full evaluator residency or encrypted K4 accuracy.
+
 ### Dormant generated evaluator
 
 The frozen `a0844a3bef008aeec6f05e525f384487cb962167`
