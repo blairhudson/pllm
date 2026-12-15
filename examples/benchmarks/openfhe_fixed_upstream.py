@@ -1,8 +1,8 @@
 """CPU discriminator and standalone generated Q54 continuation benchmark.
 
 The packed programs and dense tables use the existing wire serializers.
-The clear manifest is experiment-local. The separate sealed manifest can
-only run through the generated standalone probe roles.
+The clear manifests are experiment-local. Only the legacy sealed manifest
+runs through the generated standalone probe roles; K4 quotes are offline.
 
 Replay treats serialized binary64 plaintexts and FP32-folded RoPE as
 exact slot values. It excludes CKKS encoding, RNS/scale alignment and
@@ -83,6 +83,7 @@ from examples.benchmarks.openfhe_post_rms_single_distractor import _add, _mul, _
 from examples.benchmarks.openfhe_refresh_roles import (
     BLOCK_SCORE_TOWERS,
     BLOCK_VALUE_TOWERS,
+    REFRESH_RSS_CAP,
     _GENERATED_Q54_DELAYED_ATTENTION_MODE,
     _Q54_CLIENT_SLOT_WORKSPACE,
     _Q54_DIAGNOSTIC_BYTES,
@@ -149,6 +150,8 @@ _PROVIDER_PIN = (107_584_483, "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcb
                  "0b079e8b008ff3a3289c922c165916d94560c9c18ce4a927d5e26e9f288aac9e")
 _RESCALED_RMS_PROVIDER_PIN = (107_290_886, "3081d61d21e1a61e657fb7646b489f9f95eb3c4031f668ec5c1505846174efea",
                               "5fbca9e65fca10b78efd2cd6ab5c5c297c99cd5a74065704300edfac809e965c")
+# Operation count, packed bytes, and input SSA slots for input RMS and attention.
+_K4_PACKED_GEOMETRY = ((102, 721_598, 1), (143, 164_972, 3))
 _CLIENT_PIN = (196_608, "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745",
                "ca44d0ca9cafeda3534c892b443357d6c311cab241dd7d460958f3e89e56d53c")
 _FRESH_TAIL_MANIFEST = b"pllm/ckks-generated-q54-fresh-tail/v1\0"
@@ -1297,13 +1300,20 @@ def _require_generated_payload(data, pin, label):
 
 
 def _sealed_continuation_quote(candidate):
+    return _sealed_owner_quote(candidate, rms_rescale=1)
+
+
+def _sealed_owner_quote(candidate, *, rms_rescale):
     """Price the required owner cadence; this is not a measured native fit."""
     mib = 1 << 20
     tail = candidate.tail_ownership
     phases = [dict(phase, post_attention_norm=row["rms_sole_owner"], silu=tail["silu"])
               for phase, row in zip(candidate.quotes, tail["phases"], strict=True)]
     norm, attention, tail_rms = ("input_norm", "attention", "post_attention_norm")
-    expected = ((72, 634), (136, 402), (123, 193), (26, 57))
+    k4 = rms_rescale == 4
+    expected = ((102, 505), (143, 226), (123, 193), (26, 57)) if k4 else (
+        (72, 634), (136, 402), (123, 193), (26, 57),
+    )
     for phase in phases:
         if tuple((phase[arm]["operations"], phase[arm]["live_towers"])
                  for arm in (norm, attention, tail_rms, "silu")) != expected:
@@ -1332,7 +1342,7 @@ def _sealed_continuation_quote(candidate):
         "skip_add": tail["skip_stage_towers"],
         "internal_pair": tail_control.RMS_TOWERS + tail_control.TERMINAL_TOWERS,
     }
-    stage_towers = {
+    logical_stage_towers = {
         "input_rms": max(phase[norm]["live_towers"] for phase in phases),
         # Eight Q45 source/baby owners, sum/term/result, and the completed Q44 tile.
         "qkv_dense": 11 * RMS_TOWERS + QKV_TOWERS,
@@ -1349,12 +1359,31 @@ def _sealed_continuation_quote(candidate):
         "tail_rms": max(phase[tail_rms]["live_towers"] for phase in phases),
         "tail_mlp": max(tail_towers.values()),
     }
-    if stage_towers != {
+    baseline_towers = {
         "input_rms": 634, "qkv_dense": 539, "kv_restore_append": 264, "repack": 462,
         "attention_with_coowners": 488, "output_dense": 341, "residual_add_seal": 60,
         "tail_rms": 193, "tail_mlp": 119,
-    } or tail_towers != {"dense": 119, "silu": 76, "skip_add": 56, "internal_pair": 12}:
+    }
+    expected_towers = dict(baseline_towers, input_rms=505, attention_with_coowners=312) if k4 else baseline_towers
+    if logical_stage_towers != expected_towers or tail_towers != {
+        "dense": 119, "silu": 76, "skip_add": 56, "internal_pair": 12,
+    }:
         raise ValueError("generated Q54 ciphertext cadence has unpriced overlap")
+    stage_towers = baseline_towers
+    qkv_input_towers = RMS_TOWERS
+    if k4:
+        # Eager last-use counts are parser results, not refined evaluator
+        # peaks. Keep the previous owner reservation and check that it covers
+        # one extra limb per live SSA, one RMS alignment clone, and attention's
+        # alignment clone, score carry and separate weight-fork owner.
+        rms_bound = logical_stage_towers["input_rms"] + max(phase[norm]["live_values"] for phase in phases) + Q
+        attention_bound = logical_stage_towers["attention_with_coowners"] + _LIVE_VALUES + 2 * SCORE_TOWERS + 28
+        if rms_bound > stage_towers["input_rms"] or attention_bound > stage_towers["attention_with_coowners"]:
+            raise ValueError("generated Q54 K4 delayed owners exceed the coefficient reservation")
+        # K4 hands Q46/degree-2 gamma to dense projection before its drop.
+        # Charge all Q45 owners and the encoded plaintext at Q46.
+        qkv_input_towers += 1
+        stage_towers = dict(stage_towers, qkv_dense=11 * qkv_input_towers + QKV_TOWERS)
     reply_pair_bytes = _q54_ciphertext_frame_bytes(tail_control.RMS_TOWERS) + _q54_ciphertext_frame_bytes(
         tail_control.TERMINAL_TOWERS,
     )
@@ -1367,14 +1396,16 @@ def _sealed_continuation_quote(candidate):
     # remains on disk. Residual closes before appending; phase 2 discards KV.
     ciphertext_spool_live_peak = ciphertext_spools["kv"] + ciphertext_spools["residual"] + reply_pair_bytes
     spool_bytes = sum(ciphertext_spools.values())
-    disk = keys["coefficient_bytes_on_disk"] + _PROVIDER_PIN[0] + spool_bytes
-    conservative_disk = keys["coefficient_bytes_on_disk"] + _CLEAR_BYTES + spool_bytes
+    provider_bytes = (_RESCALED_RMS_PROVIDER_PIN if k4 else _PROVIDER_PIN)[0]
+    clear_bytes = _RESCALED_RMS_CLEAR_BYTES if k4 else _CLEAR_BYTES
+    disk = keys["coefficient_bytes_on_disk"] + provider_bytes + spool_bytes
+    conservative_disk = keys["coefficient_bytes_on_disk"] + clear_bytes + spool_bytes
     if conservative_disk > TRAINED_LIVE_SCRATCH_FLOOR:
         raise ValueError("generated Q54 scratch estimate exceeds the 3 GiB floor")
     common = {"contexts_and_driver": 768 * mib, "pipe_buffers": 3 * mib,
               "client_slot_workspace": _Q54_CLIENT_SLOT_WORKSPACE}
     stage_coefficients = {stage: 2 * mib * towers for stage, towers in stage_towers.items()}
-    stage_coefficients["qkv_dense"] += RMS_TOWERS * mib
+    stage_coefficients["qkv_dense"] += qkv_input_towers * mib
     stage_coefficients["repack"] += QKV_TOWERS * mib + (32 + 4) * _SLOT_BYTES
     stage_coefficients["output_dense"] += CONTEXT_TOWERS * mib
     # One encoded plaintext at most; generic arithmetic/encoding scratch
@@ -1421,7 +1452,7 @@ def _sealed_continuation_quote(candidate):
     }
     # Native admission holds both the exact read buffer and stream's copy
     # while decoding. Also charge a full parent/writer copy concurrently.
-    plan_copies = dict.fromkeys(("parent_payload", "native_read_buffer", "native_stream", "decoded_tables"), _CLEAR_BYTES)
+    plan_copies = dict.fromkeys(("parent_payload", "native_read_buffer", "native_stream", "decoded_tables"), clear_bytes)
     allowances = {
         "plan_copies": sum(plan_copies.values()),
         "decoded_plan_metadata": mib,
@@ -1433,7 +1464,7 @@ def _sealed_continuation_quote(candidate):
     memory["launch_available_bytes"] = max(
         CONTINUATION_LAUNCH_FLOOR, memory["launch_available_bytes"] + KEY_SPOOL_CACHE_ALLOWANCE,
     )
-    return {
+    quote = {
         "scope": "conditional generated admission estimate; no native allocation measured",
         "stage_towers": stage_towers, "stage_coefficient_bytes": stage_coefficients,
         "tail_towers": tail_towers, "tail_coefficient_bytes": tail_coefficients,
@@ -1447,6 +1478,10 @@ def _sealed_continuation_quote(candidate):
         "plan_copy_bytes": plan_copies,
         "memory": memory,
     }
+    if k4:
+        quote["eager_stage_towers"] = logical_stage_towers
+        quote["refined_owner_bounds"] = {"input_rms": rms_bound, "attention_with_coowners": attention_bound}
+    return quote
 
 
 _Q54_DELAYED_TAIL_SPOOL_EVENTS = (
@@ -1481,20 +1516,22 @@ def _delayed_comparison_buffers():
     }
 
 
-def _delayed_preparation_quote(*, wan=False):
+def _delayed_preparation_quote(*, wan=False, rms_rescale=1):
     """Price the generated CPU preparation before constructing any operand."""
     mib = 1 << 20
     # Projection serialization holds matrices, diagonals, temporary encoded
     # bytes and the joined table. Allow another table for RoPE/audit temporaries.
     largest_table = max(rows for rows, _ in TWO_DECODE_SHAPES) * 2 * TILE_WIDTH**2 * 8
+    k4 = rms_rescale == 4
+    clear_bytes = _RESCALED_RMS_CLEAR_BYTES if k4 else _CLEAR_BYTES
     # Charge accumulated wire parts in all phases, including the tail join.
     # During replay those parts still coexist with the full immutable wire.
     retained = _delayed_comparison_buffers()
     stages = {
-        "candidate_encoding": {"wire_parts": _CLEAR_BYTES, "projection_temporaries": 5 * largest_table},
-        "candidate_join": {"wire_parts": _CLEAR_BYTES, "full_wire": _CLEAR_BYTES},
+        "candidate_encoding": {"wire_parts": clear_bytes, "projection_temporaries": 5 * largest_table},
+        "candidate_join": {"wire_parts": clear_bytes, "full_wire": clear_bytes},
         "reference_replay": {
-            "wire_parts": _CLEAR_BYTES, "full_wire": _CLEAR_BYTES,
+            "wire_parts": clear_bytes, "full_wire": clear_bytes,
             # Interval endpoints across an entire program, record copies,
             # remapped dense arrays, exact arithmetic and parity scratch.
             "packed_replay_workspace": 32 * mib,
@@ -1505,6 +1542,16 @@ def _delayed_preparation_quote(*, wan=False):
             "fixture_and_source_slots": 2 * _CLIENT_PIN[0],
         },
     }
+    if k4:
+        # Replays retain both endpoints for all SSA values, including inputs.
+        # Charge another full set for the larger refined graph in addition to
+        # the generic record, remap and arithmetic workspace above.
+        max_ssa = max(operations + inputs for operations, _, inputs in _K4_PACKED_GEOMETRY)
+        stages["reference_replay"]["refined_interval_values"] = max_ssa * 2 * _SLOT_BYTES
+        stages["provider_split"] = {
+            "wire_parts": clear_bytes, "full_wire": clear_bytes,
+            "sealed_provider": _RESCALED_RMS_PROVIDER_PIN[0], "fixture_and_source_slots": 2 * _CLIENT_PIN[0],
+        }
     # Generated FP32 operands, snapshots for binding and hashing, random
     # input/weight temporaries and the digest's largest contiguous byte copy.
     staging = 16 * mib
@@ -1541,7 +1588,11 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
                 or unpack_from("<H", program)[0] != operations):
             raise ValueError("generated Q54 delayed attention remap has unpriced geometry")
 
-    sealed = _sealed_continuation_quote(candidate)
+    return _delayed_spool_quote(_sealed_continuation_quote(candidate), phase_events, assessment_bytes, wan=wan)
+
+
+def _delayed_spool_quote(sealed, phase_events, assessment_bytes, *, wan, rms_rescale=1, parser_extra=0):
+    k4 = rms_rescale == 4
     frame_bytes = _q54_ciphertext_frame_bytes
     mib = 1 << 20
     raw_value_towers = VALUE_TOWERS + 1
@@ -1586,11 +1637,11 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
     cache_bytes = sum(spools.values())
     artifacts = {
         "keys": sealed["key_spool"]["coefficient_bytes_on_disk"],
-        "provider_plan": _PROVIDER_PIN[0],
+        "provider_plan": (_RESCALED_RMS_PROVIDER_PIN if k4 else _PROVIDER_PIN)[0],
         "client_fixture": _CLIENT_PIN[0],
     }
     disk = sum(artifacts.values()) + live_peak
-    conservative_disk = disk - artifacts["provider_plan"] + _CLEAR_BYTES
+    conservative_disk = disk - artifacts["provider_plan"] + (_RESCALED_RMS_CLEAR_BYTES if k4 else _CLEAR_BYTES)
     if conservative_disk > TRAINED_LIVE_SCRATCH_FLOOR:
         raise ValueError("generated Q54 delayed scratch estimate exceeds the 3 GiB floor")
 
@@ -1613,6 +1664,8 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
     allowances = dict(sealed["allowance_bytes"], ciphertext_spool_cache=cache_bytes,
                       delayed_attention_remap=mib,
                       delayed_comparison_workspace=sum(comparison.values()))
+    if k4:
+        allowances["refined_parser_subprogram_buffers"] = parser_extra
     # The fixture is already charged by the sealed quote. The comparison's
     # terminals, residual boxes and assessment work overlap role staging.
     concurrent = dict(sealed["concurrent_stage_bytes"], client_reply_decode=sum(decode.values()) + 4 * _CLIENT_PIN[0])
@@ -1626,7 +1679,7 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
     memory["launch_available_bytes"] = max(
         CONTINUATION_LAUNCH_FLOOR + extra, memory["launch_available_bytes"] + KEY_SPOOL_CACHE_ALLOWANCE,
     )
-    return {
+    quote = {
         "scope": "private generated selector 8 benchmark; supervised admission estimate",
         "key_spool": sealed["key_spool"],
         "reply_frame_count": len(phase_events) * len(reply_frames),
@@ -1647,9 +1700,138 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
         "client_comparison_bytes": comparison,
         "client_reply_decode_bytes": decode,
         "common_bytes": common,
-        "preparation": _delayed_preparation_quote(wan=wan),
+        "preparation": _delayed_preparation_quote(wan=wan, rms_rescale=4) if k4 else _delayed_preparation_quote(wan=wan),
         "memory": memory,
     }
+    if k4:
+        quote["raw_kv_owner_towers"] = {"restore_append": raw_restore_towers, "prefix_drop": raw_clone_towers}
+    return quote
+
+
+def _k4_phase_pricing(candidate):
+    """Derive a byte census from the same parts that passed sealing."""
+    if len(candidate.quotes) != len(TWO_DECODE_SHAPES):
+        raise ValueError("generated Q54 K4 phase quote count differs")
+    phases = []
+    for (rows, prefix), (_, norm, qkv, attention, skip), quoted in zip(
+        TWO_DECODE_SHAPES, candidate.phases, candidate.quotes, strict=True,
+    ):
+        if ((quoted["rows"], quoted["prefix"], quoted["rms_bytes"], quoted["qkv_bytes"], quoted["skip_bytes"])
+                != (rows, prefix, len(norm), len(qkv), len(skip))):
+            raise ValueError("generated Q54 K4 phase quote geometry differs")
+        programs = {}
+        inputs = ((Q,), (SCORE_TOWERS, SCORE_TOWERS, VALUE_TOWERS))
+        limits = ((_RMS_OPERATIONS, _RMS_LIVE_TOWERS), (_ATTENTION_OPERATIONS, _ATTENTION_LIVE_TOWERS))
+        for label, program, (count, size, input_count), towers, output, (op_cap, tower_cap) in zip(
+            ("input_norm", "attention"), (norm, attention), _K4_PACKED_GEOMETRY, inputs,
+            (RMS_TOWERS, CONTEXT_TOWERS), limits, strict=True,
+        ):
+            if len(program) != size or unpack_from("<H", program)[0] != count or len(towers) != input_count:
+                raise ValueError("generated Q54 K4 packed program geometry differs")
+            parsed = _packed_admission(
+                program, f"Q54 K4 {label}", towers, output, operation_cap=op_cap, tower_cap=tower_cap,
+                retained_values=2 if label == "attention" else 0,
+            )
+            if parsed != quoted[label]:
+                raise ValueError("generated Q54 K4 packed phase quote differs")
+            programs[label] = {
+                "operations": count, "ssa_values": count + input_count,
+                "packed_bytes": size, "coefficient_bytes": size - 2 - 6 * count,
+                "sha256": parsed["sha256"],
+            }
+        phases.append({"rows": rows, "prefix": prefix, **programs})
+    if candidate.tail_ownership != _tail_ownership_model(candidate.tail_plan, candidate.quotes):
+        raise ValueError("generated Q54 K4 tail ownership quote differs")
+    return phases
+
+
+def _k4_delayed_memory_prequote(*, wan):
+    """Independent offline budget pin; not an admission grant."""
+    transport_extra = _Q54_WAN_PIPE_EXTRA_BYTES if wan else 0
+    memory = refresh_memory_quote(5_624_561_664 + transport_extra, 822_634_992)
+    memory["launch_available_bytes"] = 9_385_903_339 + transport_extra * 5 // 4
+    return memory
+
+
+def _generated_k4_continuation_quote(candidate, *, wan=False, assessment_bytes=0,
+                                    phase_events=_Q54_DELAYED_SPOOL_EVENTS):
+    if type(wan) is not bool:
+        raise ValueError("generated Q54 K4 WAN selection requires a boolean")
+    if phase_events != _Q54_DELAYED_SPOOL_EVENTS:
+        raise ValueError("generated Q54 K4 delayed spool cadence differs")
+    _, result_bytes = _q54_result_layout(_GENERATED_Q54_DELAYED_ATTENTION_MODE)
+    if (type(assessment_bytes) is not int or assessment_bytes < 0
+            or sum(_q54_reply_staging(result_bytes, assessment_bytes).values()) > _Q54_CLIENT_SLOT_WORKSPACE):
+        raise ValueError("generated Q54 K4 assessment exceeds the quoted slot workspace")
+    prequote = _k4_delayed_memory_prequote(wan=wan)
+    # Checks clear SHA, exact phase boundaries, and both sealed payload pins.
+    _split_generated_candidate(candidate, rms_rescale=4)
+    phases = _k4_phase_pricing(candidate)
+    mib = 1 << 20
+    # The refined parser fixture extracts and streams one subprogram at a
+    # time. Decoded coefficient vectors already occupy the full table budget.
+    parser_extra = 2 * max(phase[arm]["packed_bytes"] for phase in phases for arm in ("input_norm", "attention"))
+    # Reserve a possible deep copy per phase, both heads sharing it. Include
+    # step vector capacity/growth and use, tower, order, and cut arrays. Bound
+    # their storage without borrowing the legacy remapper's 139-entry arrays.
+    remap_bytes = 0
+    for phase in phases:
+        att = phase["attention"]
+        capacity = 1 << (att["operations"] - 1).bit_length()
+        remap_bytes += att["coefficient_bytes"] + 2 * capacity * 64 + att["ssa_values"] * 64
+    if remap_bytes > mib:
+        raise ValueError("generated Q54 K4 remap exceeds the quoted allowance")
+    sealed = _sealed_owner_quote(candidate, rms_rescale=4)
+    quote = _delayed_spool_quote(sealed, phase_events, assessment_bytes, wan=wan, rms_rescale=4,
+                                 parser_extra=parser_extra)
+    if quote["memory"] != prequote or any(
+        quote["preparation"]["memory"][key] > quote["memory"][key]
+        for key in ("launch_available_bytes", "host_reserve_bytes", "estimated_peak_bytes")
+    ):
+        raise ValueError("generated Q54 K4 quote differs from offline prequote or does not cover preparation")
+    # A hypothetical role pair with the same ingress and reply frames as
+    # Mode 8; local artifacts, compute and latency are outside the rate floor.
+    links = dict(_Q54_WAN_DIRECTED_BYTES)
+    transport = {"scope": "Mode 8 wire-shape estimate; no K4 traffic measured",
+                 "directed_bytes": links, "total_bytes": sum(links.values())}
+    if wan:
+        transport.update(
+            conditions=BENCHMARK_WAN.to_spec(),
+            minimum_transfer_seconds=max(
+                size * 8 / (1_000_000 * min(BENCHMARK_WAN.access(source).upload_mbps,
+                                           BENCHMARK_WAN.access(destination).download_mbps))
+                for link, size in links.items() for source, destination in (link.split("->"),)
+            ),
+        )
+    return dict(
+        quote, scope="offline generated K4 PRE64 estimate only; no role admission", phases=phases,
+        pins={"operand_sha256": _GENERATED_OPERAND, "clear_sha256": _RESCALED_RMS_CLEAR_PLAN,
+              "clear_bytes": _RESCALED_RMS_CLEAR_BYTES, "provider": _RESCALED_RMS_PROVIDER_PIN, "fixture": _CLIENT_PIN},
+        stage_towers=sealed["stage_towers"], stage_coefficient_bytes=sealed["stage_coefficient_bytes"],
+        eager_stage_towers=sealed["eager_stage_towers"], refined_owner_bounds=sealed["refined_owner_bounds"],
+        plan_copy_bytes=sealed["plan_copy_bytes"], remap_byte_bound=remap_bytes, transport=transport,
+        headroom={
+            "sampled_rss_cap_minus_estimated_peak_bytes": REFRESH_RSS_CAP - quote["memory"]["estimated_peak_bytes"],
+            "scratch_floor_minus_conservative_disk_bytes": (
+                quote["minimum_scratch_disk_bytes"] - quote["conservative_disk_bytes"]
+            ),
+            "launch_available_increase_over_mode8_bytes": (
+                quote["memory"]["launch_available_bytes"] - _delayed_live_memory_prequote(wan=wan)["launch_available_bytes"]
+            ),
+        },
+        unpriced=(
+            "K4 sealed native parser, remap implementation and allocator high-water; legacy 72/136 paths refuse K4",
+            "K4 encrypted arithmetic/alignment, rotations, key switching and observed scratch/RSS",
+            "K4 runtime spool custody, encrypted numeric parity, and any changed role framing or transport latency",
+            "filesystem metadata and physical spool I/O timing",
+        ),
+    )
+
+
+def generated_k4_continuation_quote(*, wan=False, assessment_bytes=0):
+    """Return only the offline estimate for the pinned generated K4 split."""
+    candidate = _checked_generated_candidate(*_generated_composition_operands(), rms_rescale=4)
+    return _generated_k4_continuation_quote(candidate, wan=wan, assessment_bytes=assessment_bytes)
 
 
 def generated_sealed_continuation():

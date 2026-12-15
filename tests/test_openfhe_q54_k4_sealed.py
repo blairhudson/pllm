@@ -135,3 +135,97 @@ def test_split_rejects_detached_phase_pieces(k4, component, error):
     changed = replace(k4, phases=[tuple(phase), *k4.phases[1:]])
     with pytest.raises(ValueError, match=error):
         upstream._split_generated_candidate(changed, rms_rescale=4)
+
+
+def test_generated_k4_quote_prices_exact_offline_geometry(k4):
+    quote = upstream._generated_k4_continuation_quote(k4)
+    mib = 1 << 20
+    assert quote["scope"] == "offline generated K4 PRE64 estimate only; no role admission"
+    assert quote["pins"]["provider"] == upstream._RESCALED_RMS_PROVIDER_PIN
+    assert quote["pins"]["fixture"] == upstream._CLIENT_PIN
+    assert quote["pins"]["clear_sha256"] == sha256(k4.wire).hexdigest()
+    assert [(phase["rows"], phase["prefix"]) for phase in quote["phases"]] == [(4, 4), (1, 5), (1, 6)]
+    for phase, (_, norm, _, attention, _) in zip(quote["phases"], k4.phases, strict=True):
+        assert phase["input_norm"] == {
+            "operations": 102, "ssa_values": 103, "packed_bytes": 721_598,
+            "coefficient_bytes": 720_984, "sha256": sha256(norm).hexdigest(),
+        }
+        assert phase["attention"] == {
+            "operations": 143, "ssa_values": 146, "packed_bytes": 164_972,
+            "coefficient_bytes": 164_112, "sha256": sha256(attention).hexdigest(),
+        }
+    assert quote["eager_stage_towers"]["input_rms"] == 505
+    assert quote["eager_stage_towers"]["attention_with_coowners"] == 312
+    assert quote["refined_owner_bounds"] == {"input_rms": 569, "attention_with_coowners": 450}
+    assert quote["stage_towers"]["input_rms"] == 634
+    assert quote["stage_towers"]["attention_with_coowners"] == 488
+    assert quote["stage_towers"]["qkv_dense"] == 11 * 46 + 44
+    assert quote["raw_kv_owner_towers"] == {"restore_append": 224, "prefix_drop": 223}
+    assert quote["allowance_bytes"]["refined_parser_subprogram_buffers"] == 2 * 721_598
+    assert quote["allowance_bytes"]["delayed_attention_remap"] == mib
+    assert quote["remap_byte_bound"] == 618_672
+    assert set(quote["plan_copy_bytes"].values()) == {107_389_189}
+    assert quote["preparation"]["stage_bytes"]["reference_replay"]["refined_interval_values"] == 146 * 2 * 32_768
+    assert quote["preparation"]["stage_bytes"]["provider_split"]["sealed_provider"] == 107_290_886
+    assert quote["key_spool"]["read_bytes"] == 36 * 296 * mib
+    assert quote["ciphertext_spool_live_peak"] == 282 * mib + 56
+    assert quote["ciphertext_spool_phases"][-1]["live_bytes"]["append_terminal_pair"] == 192 * mib + 72
+    assert quote["allowance_bytes"]["ciphertext_spool_cache"] == 370 * mib + 96
+    assert quote["disk_bytes"] == 3_196_592_446
+    assert quote["conservative_disk_bytes"] == 3_196_690_749
+    assert quote["memory"] == upstream._k4_delayed_memory_prequote(wan=False)
+    assert quote["memory"]["estimated_peak_bytes"] == 8_058_995_820
+    assert quote["memory"]["launch_available_bytes"] == 9_385_903_339
+    assert quote["headroom"] == {
+        "sampled_rss_cap_minus_estimated_peak_bytes": 530_938_772,
+        "scratch_floor_minus_conservative_disk_bytes": 24_534_723,
+        "launch_available_increase_over_mode8_bytes": 1_803_995,
+    }
+    assert "minimum_transfer_seconds" not in quote["transport"]
+    assert quote["unpriced"]
+    with pytest.raises(ValueError, match="remap has unpriced geometry"):
+        upstream._delayed_attention_quote(k4)
+    with pytest.raises(ValueError, match="packed schedule drift"):
+        upstream._sealed_continuation_quote(k4)
+
+
+def test_generated_k4_quote_prices_shaped_transport_and_binds_assessment(k4):
+    quote = upstream._generated_k4_continuation_quote(k4, wan=True)
+    assert quote["memory"] == upstream._k4_delayed_memory_prequote(wan=True)
+    assert quote["memory"]["estimated_peak_bytes"] == 8_061_617_260
+    assert quote["memory"]["launch_available_bytes"] == 9_388_524_779
+    transport = quote["transport"]
+    assert transport["directed_bytes"] == {"client->evaluator": 3_258_975_419, "evaluator->client": 201_327_070}
+    assert transport["total_bytes"] == 3_460_302_489
+    assert transport["conditions"]["download_mbps"] == 100
+    assert transport["conditions"]["upload_mbps"] == 40
+    assert transport["minimum_transfer_seconds"] == pytest.approx(651.7950838)
+    assessment = quote["client_slot_workspace_bytes"] - sum(quote["client_reply_staging_bytes"].values())
+    full = upstream._generated_k4_continuation_quote(k4, wan=True, assessment_bytes=assessment)
+    assert sum(full["client_reply_staging_bytes"].values()) == quote["client_slot_workspace_bytes"]
+    assert full["memory"] == quote["memory"]
+    for invalid in (True, -1, assessment + 1):
+        with pytest.raises(ValueError, match="assessment exceeds"):
+            upstream._generated_k4_continuation_quote(k4, assessment_bytes=invalid)
+    with pytest.raises(ValueError, match="WAN selection requires a boolean"):
+        upstream._generated_k4_continuation_quote(k4, wan=1)
+
+
+def test_generated_k4_quote_rejects_geometry_custody_and_prequote_drift(k4, monkeypatch):
+    phases = [k4.quotes[0] | {"prefix": 5}, *k4.quotes[1:]]
+    with pytest.raises(ValueError, match="phase quote geometry differs"):
+        upstream._generated_k4_continuation_quote(replace(k4, quotes=phases))
+    phases[0] = k4.quotes[0] | {"attention": k4.quotes[0]["attention"] | {"operations": 136}}
+    with pytest.raises(ValueError, match="packed phase quote differs"):
+        upstream._generated_k4_continuation_quote(replace(k4, quotes=phases))
+    tail = k4.tail_ownership | {"dense_stage_towers": 1}
+    with pytest.raises(ValueError, match="tail ownership quote differs"):
+        upstream._generated_k4_continuation_quote(replace(k4, tail_ownership=tail))
+    with pytest.raises(ValueError, match="delayed spool cadence differs"):
+        upstream._generated_k4_continuation_quote(k4, phase_events=upstream._Q54_DELAYED_SPOOL_EVENTS[::-1])
+    with pytest.raises(ValueError, match="clear plan pin differs"):
+        upstream._generated_k4_continuation_quote(replace(k4, wire=b""))
+    prequote = upstream._k4_delayed_memory_prequote(wan=False)
+    monkeypatch.setattr(upstream, "_k4_delayed_memory_prequote", lambda *, wan: prequote | {"launch_available_bytes": 0})
+    with pytest.raises(ValueError, match="differs from offline prequote"):
+        upstream._generated_k4_continuation_quote(k4)
