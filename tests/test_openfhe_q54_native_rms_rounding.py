@@ -1,6 +1,7 @@
 """CPU checks for the native observer's public commitments, not live evidence."""
 
 import re
+from collections import Counter
 from hashlib import blake2b
 from pathlib import Path
 from struct import pack, unpack_from
@@ -43,6 +44,29 @@ def test_all_native_sites_match_canonical_delayed_rms_events(public_phases):
         ]
 
 
+def test_generated_k4_sites_match_public_order_and_wire_owners(generated_k4_phases):
+    candidate, gamma, programs = generated_k4_phases
+    pattern = r"\{((?:\d+, ){6})Edge::(Output|Left|Right)\}"
+    sites = [(*map(int, words.split(", ")[:-1]), edge.lower())
+             for words, edge in re.findall(pattern, _table("generated_k4_sites"))]
+    assert len(sites) == 55
+    assert Counter(site[-1] for site in sites) == {"output": 32, "left": 22, "right": 1}
+    # Preflight cross-checks event replay against the independent packed cut ledger.
+    audits = events._refined_preflight(candidate, gamma, rms_rescale=4)
+    for audit, program in zip(audits, programs, strict=True):
+        records = tuple(unpack_from("<HHH", record) for record in program)
+        assert sites == [
+            (e.ssa, *records[e.ssa - 1][1:], e.source, e.target, e.scalar or 0, e.edge)
+            for e in audit.events
+        ]
+        owners = [(ssa, edge, {"output": ssa, "left": left, "right": right}[edge])
+                  for ssa, left, right, _, _, _, edge in sites]
+        assert owners == [(e.ssa, e.edge, e.source_ssa) for e in audit.events]
+        assert [owner for owner in owners if owner[0] == 45] == [(45, "right", 36)]
+        assert owners[-2:] == [(101, "left", 4), (101, "output", 101)]
+        assert len(program) == 102 and unpack_from("<HHH", program[-1]) == (3, 101, 0)
+
+
 def test_native_basis_and_scales_match_public_profile():
     profile = parameters.public_profile()
     basis = b"".join(pack("<QQ", modulus, root) for modulus, root in profile.q)
@@ -58,6 +82,26 @@ def public_phases():
     phases = events.U._checked_generated_candidate(*operands).phases
     programs = tuple(events.U._audit_packed_wire(phase[1], "Q54 native RMS rounding") for phase in phases)
     return phases, programs
+
+
+@pytest.fixture(scope="module")
+def generated_k4_phases():
+    candidate, gamma = events._generated_refined(rms_rescale=4)
+    programs = tuple(events.U._audit_packed_wire(phase[1], "Q54 native K4 RMS rounding")
+                     for phase in candidate.phases)
+    return candidate, gamma, programs
+
+
+@pytest.mark.parametrize("phase", range(3))
+def test_generated_k4_gamma_and_v_pins_match_wire(generated_k4_phases, phase):
+    candidate, _, programs = generated_k4_phases
+    rows = events.U.TWO_DECODE_SHAPES[phase][0]
+    gamma = programs[phase][-1][6:]
+    diagonals = candidate.phases[phase][2][:-65536]
+    assert len(gamma) == 8 * 4096
+    assert len(diagonals) == 8 * 2 * 1024**2 * rows
+    assert re.findall(r'"([0-9a-f]{64})"', _table("gamma_pins"))[phase] == _digest(gamma)
+    assert re.findall(r'"([0-9a-f]{64})"', _table("diagonal_pins"))[phase] == _digest(diagonals)
 
 
 @pytest.mark.parametrize("phase", range(3))

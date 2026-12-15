@@ -5,6 +5,7 @@
 #include "utils/prng/blake2.h"
 
 #include <algorithm>
+#include <array>
 #include <cfenv>
 #include <cmath>
 #include <limits>
@@ -15,7 +16,8 @@
 
 namespace pllm::openfhe::q54_rms_rounding {
 
-enum class Edge { Output, Left };
+enum class Edge { Output, Left, Right };
+enum class Profile { LegacyDelayed, GeneratedK4 };
 
 namespace detail {
 
@@ -34,6 +36,13 @@ static_assert(odd::cutoff == 500 * odd::scale);
 struct Site {
     unsigned ssa, left, right, source, target;
     uint64_t scalar;  // zero for an output drop; otherwise the stock alignment multiplier
+    Edge edge = scalar ? Edge::Left : Edge::Output;  // legacy schedule has no right alignment
+
+    unsigned owner() const noexcept {
+        if (edge == Edge::Right)
+            return right;
+        return edge == Edge::Left ? left : ssa;
+    }
 };
 
 inline constexpr std::array<Site, 34> sites{{
@@ -73,6 +82,85 @@ inline constexpr std::array<Site, 34> sites{{
     {71, 6, 70, 47, 46, 0},
 }};
 
+// Generated K4 input_norm drops, ending at pre-gamma SSA101. Raw gamma
+// (SSA102) does not drop here.
+inline constexpr std::array<Site, 55> generated_k4_sites{{
+    {33, 31, 32, 54, 53, 0, Edge::Output},
+    {34, 33, 0, 53, 52, 0, Edge::Output},
+    {37, 35, 0, 52, 51, 0, Edge::Output},
+    {38, 35, 35, 52, 51, 0, Edge::Output},
+    {41, 40, 0, 51, 50, 0, Edge::Output},
+    {42, 37, 41, 51, 50, 4398054375459, Edge::Left},
+    {43, 35, 40, 52, 51, 4398060142606, Edge::Left},
+    {43, 35, 40, 51, 50, 0, Edge::Output},
+    {45, 44, 36, 52, 50, 4398048608319, Edge::Right},
+    {46, 45, 0, 50, 49, 0, Edge::Output},
+    {47, 42, 46, 50, 49, 4398055161925, Edge::Left},
+    {50, 35, 0, 52, 51, 0, Edge::Output},
+    {51, 40, 0, 51, 50, 0, Edge::Output},
+    {52, 50, 51, 51, 50, 4398054375459, Edge::Left},
+    {53, 45, 0, 50, 49, 0, Edge::Output},
+    {54, 52, 53, 50, 49, 4398055161925, Edge::Left},
+    {56, 40, 40, 51, 50, 0, Edge::Output},
+    {59, 58, 55, 50, 49, 4398055161925, Edge::Left},
+    {59, 58, 55, 49, 48, 0, Edge::Output},
+    {60, 49, 59, 49, 48, 4398052278411, Edge::Left},
+    {61, 35, 0, 52, 51, 0, Edge::Output},
+    {62, 40, 0, 51, 50, 0, Edge::Output},
+    {63, 61, 62, 51, 50, 4398054375459, Edge::Left},
+    {64, 45, 0, 50, 49, 0, Edge::Output},
+    {65, 63, 64, 50, 49, 4398055161925, Edge::Left},
+    {67, 35, 0, 52, 51, 0, Edge::Output},
+    {68, 40, 0, 51, 50, 0, Edge::Output},
+    {69, 67, 68, 51, 50, 4398054375459, Edge::Left},
+    {70, 45, 0, 50, 49, 0, Edge::Output},
+    {71, 69, 70, 50, 49, 4398055161925, Edge::Left},
+    {73, 58, 72, 50, 49, 4398055161925, Edge::Left},
+    {73, 58, 72, 49, 48, 0, Edge::Output},
+    {74, 66, 73, 49, 48, 4398052278411, Edge::Left},
+    {75, 58, 58, 50, 49, 0, Edge::Output},
+    {78, 77, 74, 49, 48, 4398052278411, Edge::Left},
+    {78, 77, 74, 48, 47, 0, Edge::Output},
+    {79, 60, 78, 48, 47, 4398082687462, Edge::Left},
+    {80, 35, 0, 52, 51, 0, Edge::Output},
+    {81, 40, 0, 51, 50, 0, Edge::Output},
+    {82, 80, 81, 51, 50, 4398054375459, Edge::Left},
+    {83, 45, 0, 50, 49, 0, Edge::Output},
+    {84, 82, 83, 50, 49, 4398055161925, Edge::Left},
+    {86, 35, 0, 52, 51, 0, Edge::Output},
+    {87, 40, 0, 51, 50, 0, Edge::Output},
+    {88, 86, 87, 51, 50, 4398054375459, Edge::Left},
+    {89, 45, 0, 50, 49, 0, Edge::Output},
+    {90, 88, 89, 50, 49, 4398055161925, Edge::Left},
+    {92, 58, 91, 50, 49, 4398055161925, Edge::Left},
+    {92, 58, 91, 49, 48, 0, Edge::Output},
+    {93, 85, 92, 49, 48, 4398052278411, Edge::Left},
+    {94, 77, 0, 49, 48, 0, Edge::Output},
+    {96, 77, 77, 49, 48, 0, Edge::Output},
+    {99, 98, 95, 48, 47, 0, Edge::Output},
+    {101, 4, 100, 54, 47, 4398112834714, Edge::Left},
+    {101, 4, 100, 47, 46, 0, Edge::Output},
+}};
+
+struct Schedule {
+    const Site* sites;
+    std::size_t size;
+    bool weighted_v;
+};
+
+inline Schedule schedule_for(Profile profile) {
+    switch (profile) {
+        case Profile::LegacyDelayed:
+            return {sites.data(), sites.size(), true};
+        case Profile::GeneratedK4:
+            // K4's finite replay uses component suprema, not the delayed RMS
+            // joint V theorem. Keep the observer's 500 gate on both components:
+            // exact for K4 c1, conservatively stricter than N/2 for K4 c0.
+            return {generated_k4_sites.data(), generated_k4_sites.size(), false};
+    }
+    throw std::invalid_argument("unknown Q54 RMS rounding profile");
+}
+
 inline constexpr std::array<double, 9> scales{{
     0x1.00009901eadeep+42, 0x1.00007b00f3cd5p+42, 0x1.00008a0079963p+42,
     0x1.0000160022a30p+42, 0x1.0000210011350p+42, 0x1.00001e0008b60p+42,
@@ -80,6 +168,8 @@ inline constexpr std::array<double, 9> scales{{
 }};
 
 inline constexpr std::array<unsigned, 3> phase_rows{{4, 1, 1}};
+// Independently pinned from the delayed and generated K4 wires: both carry
+// identical gamma payloads and K/V diagonal words in each phase.
 inline constexpr std::array<std::string_view, 3> gamma_pins{{
     "030d80de89cff86262a67a43a98fc9f9a3d836b14e0f62ccee6467b29b1e0a53",
     "6f32c24144a2ff87242a58998af991df1abac235e590949613d44a91dad65ddc",
@@ -236,8 +326,9 @@ static_assert(sizeof(Workspace) == odd::payload_bytes);
 // before its final scale reset. No ciphertext/coefficient handle is returned.
 class Audit {
 public:
-    Audit(const lbcrypto::CryptoContext<lbcrypto::DCRTPoly>& context, std::string_view key_tag)
-        : context_(context), tag_(key_tag) {
+    Audit(const lbcrypto::CryptoContext<lbcrypto::DCRTPoly>& context, std::string_view key_tag,
+          Profile profile = Profile::LegacyDelayed)
+        : context_(context), tag_(key_tag), schedule_(detail::schedule_for(profile)) {
         using namespace detail;
         static_assert(NATIVEINT == 64 && std::numeric_limits<double>::is_iec559 &&
                       std::numeric_limits<double>::digits == 53 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
@@ -283,6 +374,7 @@ public:
 
     ~Audit() { clear_pending(); }
 
+    // Legacy left/output callback; callers observing a right alignment use observe.
     void operator()(uint32_t phase, uint32_t ssa, bool left_edge, uint32_t source_ssa, bool before,
                     const lbcrypto::CiphertextImpl<lbcrypto::DCRTPoly>& value) {
         observe(phase, ssa, left_edge ? Edge::Left : Edge::Output, source_ssa, before, value);
@@ -292,12 +384,11 @@ public:
                  const lbcrypto::CiphertextImpl<lbcrypto::DCRTPoly>& value) {
         using namespace detail;
         try {
-            require(!failed_ && gamma_ && phase == phase_ && next_ < sites.size() &&
+            require(!failed_ && gamma_ && phase == phase_ && next_ < schedule_.size &&
                         (before ? !owner_ : owner_ == &value),
-                    "extra, missing or substituted Q54 RMS rounding operand");
-            const auto& site = sites[next_];
-            require(site.ssa == ssa && edge == (site.scalar ? Edge::Left : Edge::Output) &&
-                        source_ssa == (site.scalar ? site.left : site.ssa),
+                     "extra, missing or substituted Q54 RMS rounding operand");
+            const auto& site = schedule_.sites[next_];
+            require(site.ssa == ssa && site.edge == edge && site.owner() == source_ssa,
                     "wrong Q54 RMS rounding site order");
             const auto a = scale(site.source);
             const auto metadata_scale = a * a;
@@ -314,7 +405,7 @@ public:
     }
 
     void finish_phase() {
-        detail::require(!failed_ && gamma_ && !owner_ && next_ == detail::sites.size(),
+        detail::require(!failed_ && gamma_ && !owner_ && next_ == schedule_.size,
                         "incomplete Q54 RMS rounding phase");
         gamma_ = diagonals_ = nullptr;
         next_ = 0;
@@ -324,7 +415,8 @@ public:
     void finish() const {
         detail::require(!failed_ && !gamma_ && !owner_ && phase_ == detail::phase_rows.size(),
                         "incomplete Q54 RMS rounding audit");
-        detail::require(fits_, "Q54 RMS component rounding exceeded root or weighted V cap");
+        detail::require(fits_, schedule_.weighted_v ? "Q54 RMS component rounding exceeded root or weighted V cap"
+                                                   : "Q54 RMS component rounding exceeded root cap");
     }
 
 private:
@@ -371,7 +463,7 @@ private:
     void capture(const Value& value, const detail::Site& site, uint64_t divisor, double metadata_scale) {
         using namespace detail;
         state(value, site.target + 1, 2, metadata_scale);
-        if (site.scalar) {
+        if (site.edge != Edge::Output) {
             const auto a = scale(site.source);
             const auto operand = params_->GetScalingFactorRealBig(towers - site.target - 1) / a / a;
             const volatile double product = operand * a;
@@ -394,7 +486,8 @@ private:
             for (unsigned i = 0; i < degree; ++i)
                 work.imag[i] = quotient_word(work.imag[i], centered_in_retained(work.real[i], divisor), inverse);
             expected_[component] = digest(work.imag.data(), sizeof(work.imag));
-            fits_ &= work.bounds(component == 1, divisor, phase_rows[phase_], gamma_, diagonals_);
+            fits_ &= work.bounds(schedule_.weighted_v && component == 1, divisor, phase_rows[phase_],
+                                 gamma_, diagonals_);
         }
         owner_ = &value;
     }
@@ -402,7 +495,7 @@ private:
     void verify(const Value& value, const detail::Site& site, uint64_t divisor, double metadata_scale) {
         using namespace detail;
         const auto divide_scale = metadata_scale / static_cast<double>(divisor);
-        require(site.scalar || divide_scale == scale(site.target), "wrong Q54 RMS rounding product scale");
+        require(site.edge != Edge::Output || divide_scale == scale(site.target), "wrong Q54 RMS rounding product scale");
         state(value, site.target, 1, divide_scale);
         auto& work = *workspace_;
         const Cleanup cleanup{work};
@@ -427,6 +520,7 @@ private:
 
     lbcrypto::CryptoContext<lbcrypto::DCRTPoly> context_;
     std::string tag_;
+    const detail::Schedule schedule_;
     std::shared_ptr<lbcrypto::CryptoParametersCKKSRNS> params_;
     std::unique_ptr<detail::Workspace> workspace_;
     const double* gamma_ = nullptr;
@@ -440,7 +534,9 @@ private:
     bool fits_ = true;
 };
 
-static_assert(sizeof(Audit) + sizeof(detail::sites) + sizeof(detail::scales) + sizeof(detail::odd::detail::dyadic) <
+static_assert(sizeof(Audit) + sizeof(detail::sites) + sizeof(detail::generated_k4_sites) + sizeof(detail::scales) +
+                  sizeof(detail::phase_rows) + sizeof(detail::gamma_pins) + sizeof(detail::diagonal_pins) +
+                  sizeof(detail::odd::detail::dyadic) <
               detail::odd::overhead_budget);
 
 }  // namespace pllm::openfhe::q54_rms_rounding
