@@ -629,7 +629,16 @@ def _prepare_delayed_clear(staged, binding, skip, *, check_work, refined, refine
                                     rms_rescale=rms_rescale, descriptor_k4=descriptor_k4)
     if refined_rms:
         _check_refined_packed_schedule(candidate, staged[1], check_work=check_work,
-                                       rms_rescale=rms_rescale, descriptor_k4=descriptor_k4)
+                                        rms_rescale=rms_rescale, descriptor_k4=descriptor_k4)
+    fixture = _client_fixture(candidate) if prepare_comparison else None
+    return _prepare_clear_references(
+        staged, binding, candidate, fixture=fixture, check_work=check_work, generated_limits=False,
+        descriptor_k4=descriptor_k4, rms_envelope=rms_envelope, qkv_envelope=qkv_envelope,
+    )
+
+
+def _prepare_clear_references(staged, binding, candidate, *, fixture, check_work, generated_limits,
+                              descriptor_k4=False, rms_envelope=False, qkv_envelope=False):
     if check_work is not None:
         check_work()
     ideal = source.enclose_fixed_tail(staged, binding)
@@ -638,15 +647,16 @@ def _prepare_delayed_clear(staged, binding, skip, *, check_work, refined, refine
     if tuple((phase.prefix, phase.rows) for phase in ideal) != observer.PHASES:
         raise ValueError("Q54 comparison phase order differs")
     replay, terminals = upstream._compare_delayed_value_clear(
-        staged, binding, candidate, generated_limits=False, ideal=ideal, check_work=check_work,
+        staged, binding, candidate, generated_limits=generated_limits, ideal=ideal, check_work=check_work,
         descriptor_k4=descriptor_k4,
     )
+    if generated_limits and replay["sha256"] != upstream._RESCALED_RMS_CLEAR_PLAN:
+        raise ValueError("generated Q54 K4 clear replay plan differs")
     envelope = {}
     if rms_envelope:
         options = {"projections": staged[2]} if qkv_envelope else {}
         envelope = _conditional_rms_envelope(candidate, staged[1], check_work=check_work, **options)
-    if prepare_comparison:
-        fixture = _client_fixture(candidate)
+    if fixture is not None:
         clear = observer._project(replay)
         if clear["status"] != "deterministic-slack":
             raise ValueError(f"Q54 clear observer: {clear['status']}")
@@ -659,11 +669,11 @@ def _prepare_delayed_clear(staged, binding, skip, *, check_work, refined, refine
         lower, upper = (tail._packed_rows(value, phase.rows) for value in (phase.ideal_lower, phase.ideal_upper))
         domains = [tail._row_domain(lo, hi) for lo, hi in zip(lower, upper, strict=True)]
         if any(domain["status"] != "fixed-token-pass" for domain in domains):
-            raise ValueError("Q54 trained clear ideal residual ball outside fixed-tail domain")
+            raise ValueError("Q54 clear ideal residual ball outside fixed-tail domain")
         tail._gate_ball(lower, upper, domains, gamma, weights[0])
         expected = _terminal_reference(phase, gamma, weights)
         metrics.append(upstream._terminal_metrics(actual, expected, phase.rows))
-        if prepare_comparison:
+        if fixture is not None:
             actual.setflags(write=False)
             expected.setflags(write=False)
             reference.append(expected)
@@ -679,7 +689,7 @@ def _prepare_delayed_clear(staged, binding, skip, *, check_work, refined, refine
         **envelope,
     }
     comparison = None
-    if prepare_comparison:
+    if fixture is not None:
         comparison = object.__new__(SixRowComparison)
         comparison._set_pending(fixture, binding.sha256, replay["sha256"],
                                 (clear, ideal, tuple(reference)), tuple(terminals), admission=None)
@@ -693,6 +703,39 @@ def generated_comparison():
         raise ValueError("generated Q54 comparison source or candidate pin differs")
     upstream._require_generated_payload(comparison.fixture, upstream._CLIENT_PIN, "client fixture")
     return comparison
+
+
+def _prepare_generated_k4_comparison(*, check_work=None, wan=False):
+    """Return the offline comparison, sealed provider bytes, estimate, and clear report.
+
+    The comparison owns the sealed split's client fixture and private references.
+    Its estimate is returned separately and cannot grant a Mode 8 launch.
+    """
+    if type(wan) is not bool:
+        raise ValueError("generated Q54 K4 WAN selection requires a boolean")
+    preparation = upstream._delayed_preparation_quote(wan=wan, rms_rescale=4)
+    memory = roles.DarwinRefreshMemory(quote=preparation["memory"])
+    memory.observe(launch=True)
+
+    def check():
+        memory.observe()
+        if check_work is not None:
+            check_work()
+
+    check()
+    staged, binding, skip = upstream._generated_composition_operands()
+    check()
+    candidate = upstream._checked_generated_candidate(staged, binding, skip, check_work=check, rms_rescale=4)
+    del skip
+    provider, fixture, quote = upstream._generated_k4_split_and_quote(candidate, wan=wan)
+    if quote["preparation"] != preparation:
+        raise ValueError("generated Q54 K4 preparation quote differs from offline estimate")
+    check()
+    _check_refined_packed_schedule(candidate, staged[1], check_work=check, rms_rescale=4)
+    report, comparison = _prepare_clear_references(
+        staged, binding, candidate, fixture=fixture, check_work=check, generated_limits=True,
+    )
+    return comparison, provider, quote, report
 
 
 def _generated_delayed_comparison(*, admitted_memory=None, check_work=None, wan=False):

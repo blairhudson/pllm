@@ -907,6 +907,7 @@ def _generated_q54_delayed_value_clear(staged, binding, skip, fixture, *, select
 
 
 def _checked_delayed_value_terminals(staged, binding, candidate, fixture, *, ideal=None, check_work=None):
+    _check_generated_clear_wire(candidate.wire, rms_rescale=1)
     _require_generated_payload(fixture, _CLIENT_PIN, "client fixture")
     return _compare_delayed_value_clear(staged, binding, candidate, ideal=ideal, check_work=check_work)[1]
 
@@ -1547,6 +1548,8 @@ def _delayed_preparation_quote(*, wan=False, rms_rescale=1):
         # the generic record, remap and arithmetic workspace above.
         max_ssa = max(operations + inputs for operations, _, inputs in _K4_PACKED_GEOMETRY)
         stages["reference_replay"]["refined_interval_values"] = max_ssa * 2 * _SLOT_BYTES
+        # Offline comparison retains the sealed split alongside its clear candidate.
+        stages["reference_replay"]["sealed_provider"] = _RESCALED_RMS_PROVIDER_PIN[0]
         stages["provider_split"] = {
             "wire_parts": clear_bytes, "full_wire": clear_bytes,
             "sealed_provider": _RESCALED_RMS_PROVIDER_PIN[0], "fixture_and_source_slots": 2 * _CLIENT_PIN[0],
@@ -1754,6 +1757,14 @@ def _k4_delayed_memory_prequote(*, wan):
 
 def _generated_k4_continuation_quote(candidate, *, wan=False, assessment_bytes=0,
                                     phase_events=_Q54_DELAYED_SPOOL_EVENTS):
+    return _generated_k4_split_and_quote(
+        candidate, wan=wan, assessment_bytes=assessment_bytes, phase_events=phase_events,
+    )[2]
+
+
+def _generated_k4_split_and_quote(candidate, *, wan=False, assessment_bytes=0,
+                                  phase_events=_Q54_DELAYED_SPOOL_EVENTS):
+    """Seal and price the same generated clear candidate."""
     if type(wan) is not bool:
         raise ValueError("generated Q54 K4 WAN selection requires a boolean")
     if phase_events != _Q54_DELAYED_SPOOL_EVENTS:
@@ -1764,7 +1775,7 @@ def _generated_k4_continuation_quote(candidate, *, wan=False, assessment_bytes=0
         raise ValueError("generated Q54 K4 assessment exceeds the quoted slot workspace")
     prequote = _k4_delayed_memory_prequote(wan=wan)
     # Checks clear SHA, exact phase boundaries, and both sealed payload pins.
-    _split_generated_candidate(candidate, rms_rescale=4)
+    provider, fixture = _split_generated_candidate(candidate, rms_rescale=4)
     phases = _k4_phase_pricing(candidate)
     mib = 1 << 20
     # The refined parser fixture extracts and streams one subprogram at a
@@ -1802,7 +1813,7 @@ def _generated_k4_continuation_quote(candidate, *, wan=False, assessment_bytes=0
                 for link, size in links.items() for source, destination in (link.split("->"),)
             ),
         )
-    return dict(
+    quote = dict(
         quote, scope="offline generated K4 PRE64 estimate only; no role admission", phases=phases,
         pins={"operand_sha256": _GENERATED_OPERAND, "clear_sha256": _RESCALED_RMS_CLEAR_PLAN,
               "clear_bytes": _RESCALED_RMS_CLEAR_BYTES, "provider": _RESCALED_RMS_PROVIDER_PIN, "fixture": _CLIENT_PIN},
@@ -1825,6 +1836,7 @@ def _generated_k4_continuation_quote(candidate, *, wan=False, assessment_bytes=0
             "filesystem metadata and physical spool I/O timing",
         ),
     )
+    return provider, fixture, quote
 
 
 def generated_k4_continuation_quote(*, wan=False, assessment_bytes=0):
