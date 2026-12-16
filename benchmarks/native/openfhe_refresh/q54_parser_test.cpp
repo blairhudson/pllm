@@ -17,7 +17,6 @@
 #error "Q54 parser allocation fixture requires the serial OpenFHE profile"
 #endif
 #include <cstring>
-#include <iterator>
 #include <streambuf>
 #endif
 
@@ -25,6 +24,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <fcntl.h>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -4125,6 +4125,83 @@ void check_refusals(const char* plan_path, const char* client_path, const Crypto
 #include "q54_parser_k4_rms_allocations.inc"
 #endif
 
+void check_trained_q54_k4_parser(const char* provider_path, const char* fixture_path, const char* launch_path,
+                                const CryptoContext<DCRTPoly>& context) {
+    auto launch_file = open_fixture(launch_path);
+    const auto launch = read_q54_trained_launch(launch_file);
+    {
+        auto provider = open_fixture(provider_path);
+        const auto plan = read_trained_q54_k4_plan(provider, context, launch);
+        require(plan.attention_profile == Q54AttentionProfile::RefinedPre64 &&
+                    plan.normalization.size() == two_decode_phases, "wrong trained K4 parsed profile");
+        const std::string epoch(32, 'a');
+        Q54RmsAudit audit(context, epoch, Q54RmsProfile::TrainedK4);
+        begin_q54_modeled_prefix(context, epoch, Q54RoleProfile::TrainedK4Pre64, audit, plan, 0);
+    }
+    {
+        auto fixture = open_fixture(fixture_path);
+        require(read_trained_q54_client_fixture(fixture, launch).trained(), "wrong trained K4 fixture profile");
+    }
+
+    auto wrong = launch;
+    wrong.provider.front() ^= 1;
+    expect_refusal(context, "trained sealed K4 Q54 provider plan digest differs", [&] {
+        auto provider = open_fixture(provider_path);
+        read_trained_q54_k4_plan(provider, context, wrong);
+    });
+    wrong = launch;
+    wrong.operand.front() ^= 1;
+    expect_refusal(context, "wrong sealed K4 Q54 operand binding", [&] {
+        auto provider = open_fixture(provider_path);
+        decode_generated_q54_k4_plan(provider, context, &wrong);
+    });
+    expect_refusal(context, "wrong sealed K4 Q54 manifest", [&] {
+        auto provider = open_fixture(provider_path);
+        decode_generated_q54_k4_plan(provider, context);
+    });
+    wrong = launch;
+    wrong.fixture.front() ^= 1;
+    expect_refusal(context, "trained Q54 client fixture digest differs", [&] {
+        auto fixture = open_fixture(fixture_path);
+        read_trained_q54_client_fixture(fixture, wrong);
+    });
+    {
+        auto file = open_fixture(launch_path);
+        std::string wire(std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{});
+        const auto short_wire = wire.substr(1);
+        expect_refusal(context, "invalid trained Q54 launch record", [&] {
+            std::istringstream shortened(short_wire);
+            read_q54_trained_launch(shortened);
+        });
+        expect_refusal(context, "evaluation key record did not end at the expected length", [&] {
+            std::istringstream trailing(wire + '\0');
+            read_q54_trained_launch(trailing);
+        });
+        wire.replace(0, sizeof(q54_generated_operand_binding) - 1,
+                     q54_generated_operand_binding, sizeof(q54_generated_operand_binding) - 1);
+        expect_refusal(context, "trained Q54 launch cannot use generated inputs", [&] {
+            std::istringstream generated(wire);
+            read_q54_trained_launch(generated);
+        });
+    }
+    constexpr auto role = Q54RoleProfile::TrainedK4Pre64;
+    const auto bind = [&](const Q54TrainedLaunch& identity) {
+        return q54_admission_binding(false, true, false, false, true, false, role, &identity);
+    };
+    const auto expected = bind(launch);
+    for (auto word : {&Q54TrainedLaunch::operand, &Q54TrainedLaunch::provider,
+                      &Q54TrainedLaunch::fixture, &Q54TrainedLaunch::nonce}) {
+        wrong = launch;
+        (wrong.*word).front() ^= 1;
+        std::istringstream reply(std::string(1, q54_trained_k4_epoch.admit) + bind(wrong) +
+                                 std::string(q54_trained_k4_epoch.challenge_bytes, 'a'));
+        expect_refusal(context, q54_trained_k4_epoch.error(" evaluator binding mismatch"), [&] {
+            q54_trained_k4_epoch.read_admission(reply, expected);
+        });
+    }
+    check_no_keys(context);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4135,6 +4212,7 @@ int main(int argc, char** argv) {
     const bool refined = argc == 3 && selector == "check_generated_q54_refined_parser";
     const bool refined_k4 = argc == 3 && selector == "check_generated_q54_refined_k4_parser";
     const bool k4_sealed = argc == 3 && selector == "check_generated_q54_k4_sealed_parser";
+    const bool trained_k4 = argc == 5 && selector == "check_trained_q54_k4_sealed_parser";
     const bool k4_rounding = argc == 3 && selector == "check_generated_q54_k4_rms_rounding";
     const bool refined_k1_alignment = argc == 3 && selector == "check_generated_q54_refined_k1_rms_alignment";
     const bool refined_k4_alignment = argc == 3 && selector == "check_generated_q54_refined_k4_rms_alignment";
@@ -4181,7 +4259,7 @@ int main(int argc, char** argv) {
     const bool prefix = argc == 2 && selector == "check_generated_q54_prefix_boundaries";
     const bool tail = argc == 2 && selector == "check_generated_q54_tail_boundaries";
     const bool reply = argc == 2 && selector == "check_generated_q54_reply_retirement";
-    if (!parser && !delayed && !reordered && !refined && !refined_k4 && !k4_sealed && !k4_rounding &&
+    if (!parser && !delayed && !reordered && !refined && !refined_k4 && !k4_sealed && !trained_k4 && !k4_rounding &&
             !refined_k1_alignment &&
             !refined_k4_alignment && !drop && !ssa3_drop && !ssa15_rotation && !ssa15_allocations &&
             !modeled_rotations && !modeled_allocations && !product_allocations && !split_product && !odd_root && !value_masks &&
@@ -4195,6 +4273,7 @@ int main(int argc, char** argv) {
                      "       q54-parser check_generated_q54_refined_parser REFINED_PLAN\n"
                      "       q54-parser check_generated_q54_refined_k4_parser REFINED_K4_PLAN\n"
                      "       q54-parser check_generated_q54_k4_sealed_parser K4_SEALED_PROVIDER_PLAN\n"
+                     "       q54-parser check_trained_q54_k4_sealed_parser PROVIDER_PLAN CLIENT_FIXTURE LAUNCH\n"
                      "       q54-parser check_generated_q54_k4_rms_rounding K4_SEALED_PROVIDER_PLAN\n"
                      "       q54-parser check_generated_q54_refined_k1_rms_alignment REFINED_PLAN\n"
                      "       q54-parser check_generated_q54_refined_k4_rms_alignment REFINED_K4_PLAN\n"
@@ -4248,6 +4327,8 @@ int main(int argc, char** argv) {
                 check_q54_refined_parser(argv[2], context, refined_k4);
             } else if (k4_sealed) {
                 check_q54_k4_sealed_parser(argv[2], context);
+            } else if (trained_k4) {
+                check_trained_q54_k4_parser(argv[2], argv[3], argv[4], context);
             } else if (k4_rounding) {
                 check_q54_k4_rms_rounding(argv[2], context);
             } else if (refined_k1_alignment || refined_k4_alignment) {

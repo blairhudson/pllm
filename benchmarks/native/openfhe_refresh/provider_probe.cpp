@@ -1767,7 +1767,7 @@ Q54RmsSchedule check_q54_delayed_rms_plan(const PackedPlan& plan, const CryptoPa
     return schedule;
 }
 
-void check_q54_k4_rms_payload(const PackedPlan& plan, unsigned phase) {
+void check_q54_k4_rms_payload(const PackedPlan& plan, unsigned phase, bool trained = false) {
     // Packed count and records in wire order, excluding the independently pinned gamma words.
     constexpr std::array<std::string_view, 3> body_pins{{
         "402cf8b2c5ffca58b328eeed871862f55cd302f06051fd670384b294359bab95",
@@ -1775,7 +1775,7 @@ void check_q54_k4_rms_payload(const PackedPlan& plan, unsigned phase) {
         "b563c37b0977ee5e77ca2a27ac7dad21d5909848fcd3061db8fa5dbc8ef25471",
     }};
     require(phase < body_pins.size() && !plan.steps.empty() &&
-                q54_rms::detail::pinned_gamma(phase, plan.steps.back().coefficients),
+                (trained || q54_rms::detail::pinned_gamma(phase, plan.steps.back().coefficients)),
             "wrong generated K4 input RMS gamma payload");
     blake2b_state hash{};
     q54_rms::detail::Digest digest{};
@@ -2077,8 +2077,8 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
     if (delayed_rms) {
         auto& audit = delayed_rms->audit;
         const auto schedule = check_q54_delayed_rms_plan(plan, *crypto, audit.profile());
-        if (audit.profile() == Q54RmsProfile::GeneratedK4) {
-            check_q54_k4_rms_payload(plan, delayed_rms->phase);
+        if (audit.profile() != Q54RmsProfile::LegacyDelayed) {
+            check_q54_k4_rms_payload(plan, delayed_rms->phase, audit.profile() == Q54RmsProfile::TrainedK4);
             audit.require_phase(context, key_tag, delayed_rms->phase, plan.steps.back().coefficients);
         }
         rms_sites.emplace(schedule);
@@ -3527,7 +3527,18 @@ constexpr pllm::openfhe::RecordDigest q54_k4_sealed_digest{
     0x7c, 0x99, 0xcd, 0x5a, 0x74, 0x06, 0x57, 0x04, 0x30, 0x0e, 0xdf, 0xac, 0x80, 0x9e, 0x96, 0x5c,
 };
 
-enum class Q54RoleProfile { Standard, DelayedK1, RefinedK4Pre64 };
+enum class Q54RoleProfile { Standard, DelayedK1, RefinedK4Pre64, TrainedK4Pre64 };
+
+constexpr bool q54_refined_k4_role(Q54RoleProfile role) {
+    return role == Q54RoleProfile::RefinedK4Pre64 || role == Q54RoleProfile::TrainedK4Pre64;
+}
+
+// Fixed supervisor record, supplied through its own one-shot pipe per role.
+struct Q54TrainedLaunch {
+    pllm::openfhe::RecordDigest operand, provider, fixture, nonce;
+};
+
+constexpr std::size_t q54_trained_k4_bytes = 107290887;
 
 [[maybe_unused]] constexpr GeneratedEpoch q54_epoch{121, 120, 1, "pllm-openfhe-generated-q54-epoch-v1:", "generated Q54"};
 constexpr GeneratedEpoch q54_fresh_epoch{119, 118, 1, "pllm-openfhe-generated-q54-fresh-tail-epoch-v1:", "generated Q54 fresh tail"};
@@ -3541,9 +3552,14 @@ constexpr GeneratedEpoch q54_private_delayed_epoch{
     127, 126, 1, "pllm-openfhe-generated-q54-private-delayed-attention-epoch-v1:", "generated Q54 private delayed attention"};
 constexpr GeneratedEpoch q54_private_k4_epoch{
     117, 116, 1, "pllm-openfhe-generated-q54-private-refined-k4-pre64-epoch-v1:", "generated Q54 private refined K4 PRE64"};
+constexpr GeneratedEpoch q54_trained_k4_epoch{
+    115, 114, 1, "pllm-openfhe-trained-q54-k4-pre64-epoch-v1:", "trained Q54 K4 PRE64"};
 
 const GeneratedEpoch& generated_q54_epoch(bool fresh_tail, bool rotation_parity, bool fourfold, bool early_value,
                                           Q54RoleProfile profile) {
+    if (profile == Q54RoleProfile::TrainedK4Pre64) {
+        return q54_trained_k4_epoch;
+    }
     if (profile == Q54RoleProfile::RefinedK4Pre64) {
         return q54_private_k4_epoch;
     }
@@ -3561,7 +3577,13 @@ constexpr char q54_fresh_fixture_digest[] = "6a2cf370a25648b0971f369230a03cb3e5d
 constexpr PackedBlock q54_block{2, 1, true, true, true};
 constexpr uint16_t q54_source_towers = 54, q54_norm_towers = 45, q54_qkv_towers = 44, q54_skip_towers = 20;
 
-const auto& q54_plan_digest(bool fresh_tail, Q54RoleProfile profile = Q54RoleProfile::Standard) {
+const pllm::openfhe::RecordDigest& q54_plan_digest(bool fresh_tail, Q54RoleProfile profile = Q54RoleProfile::Standard,
+                                                  const Q54TrainedLaunch* launch = nullptr) {
+    require((profile == Q54RoleProfile::TrainedK4Pre64) == (launch != nullptr), "wrong Q54 trained launch binding");
+    if (launch) {
+        require(!fresh_tail, "trained Q54 K4 requires the full plan");
+        return launch->provider;
+    }
     if (profile == Q54RoleProfile::RefinedK4Pre64) {
         require(!fresh_tail, "generated Q54 K4 requires the full plan");
         return q54_k4_sealed_digest;
@@ -3570,6 +3592,9 @@ const auto& q54_plan_digest(bool fresh_tail, Q54RoleProfile profile = Q54RolePro
 }
 
 constexpr std::size_t q54_plan_bytes(bool fresh_tail, Q54RoleProfile profile = Q54RoleProfile::Standard) {
+    if (profile == Q54RoleProfile::TrainedK4Pre64) {
+        return q54_trained_k4_bytes;
+    }
     if (profile == Q54RoleProfile::RefinedK4Pre64) {
         return q54_k4_sealed_bytes;
     }
@@ -3577,8 +3602,8 @@ constexpr std::size_t q54_plan_bytes(bool fresh_tail, Q54RoleProfile profile = Q
 }
 
 Q54Binding q54_role_custody_binding(Q54RoleProfile profile, bool fresh_tail, const std::string& epoch,
-                                   uint32_t phase, Q54Custody::Kind kind) {
-    return q54_binding(q54_plan_digest(fresh_tail, profile), epoch, phase, kind);
+                                   uint32_t phase, Q54Custody::Kind kind, const Q54TrainedLaunch* launch = nullptr) {
+    return q54_binding(q54_plan_digest(fresh_tail, profile, launch), epoch, phase, kind);
 }
 
 std::vector<uint32_t> q54_key_indices(const CryptoContext<DCRTPoly>& context, bool fresh_tail) {
@@ -3926,7 +3951,8 @@ void append_u16_le(std::string& bytes, uint16_t word) {
 [[maybe_unused]] std::string q54_admission_binding(bool fresh_tail = false, bool diagnostics = false,
                                                  bool balanced_mlp = false, bool rotation_parity = false,
                                                  bool fourfold = false, bool early_value = false,
-                                                 Q54RoleProfile role = Q54RoleProfile::Standard) {
+                                                 Q54RoleProfile role = Q54RoleProfile::Standard,
+                                                 const Q54TrainedLaunch* launch = nullptr) {
     require(role == Q54RoleProfile::Standard ||
                 (fourfold && diagnostics && !(fresh_tail || balanced_mlp || rotation_parity || early_value)),
             "generated Q54 private delayed attention requires full fourfold with diagnostics alone");
@@ -3956,9 +3982,16 @@ void append_u16_le(std::string& bytes, uint16_t word) {
     } else if (role == Q54RoleProfile::RefinedK4Pre64) {
         selector = '\x0a';
         domain = "pllm/openfhe/q54-private-refined-k4-pre64-admission/v1:";
+    } else if (role == Q54RoleProfile::TrainedK4Pre64) {
+        selector = '\x0b';
+        domain = "pllm/openfhe/q54-trained-k4-pre64-admission/v1:";
     }
-    std::string bytes = std::string(1, selector) + domain + digest_hex(q54_plan_digest(fresh_tail, role)) +
-                        (fresh_tail ? q54_fresh_fixture_digest : q54_generated_fixture_digest);
+    std::string bytes = std::string(1, selector) + domain + digest_hex(q54_plan_digest(fresh_tail, role, launch));
+    if (launch) {
+        bytes += digest_hex(launch->fixture) + digest_hex(launch->operand) + digest_hex(launch->nonce);
+    } else {
+        bytes += fresh_tail ? q54_fresh_fixture_digest : q54_generated_fixture_digest;
+    }
     const auto append = [&](uint16_t word) { append_u16_le(bytes, word); };
     const auto& profile = continuation_extra_tower_profile;
     static_assert(composed_ring == (1U << 17));
@@ -4010,6 +4043,20 @@ constexpr char q54_ordered_basis_digest[] = "1a4047c15edeac4aeb101f53fe0267bad62
 constexpr char q54_generated_operand_binding[] =
     "\x98\x77\x7c\x56\x8b\x7c\x45\x91\xdd\x09\x6c\xb4\x46\xe9\x14\x6e"
     "\xce\x01\x73\x6c\x30\x1d\xab\xca\x83\x29\x97\x7e\x03\xda\x3e\x41";
+
+[[maybe_unused]] Q54TrainedLaunch read_q54_trained_launch(std::istream& wire) {
+    Q54TrainedLaunch launch{};
+    for (auto* word : {&launch.operand, &launch.provider, &launch.fixture, &launch.nonce}) {
+        require(static_cast<bool>(wire.read(reinterpret_cast<char*>(word->data()), word->size())) &&
+                    *word != pllm::openfhe::RecordDigest{}, "invalid trained Q54 launch record");
+    }
+    pllm::openfhe::require_end_of_key_stream(wire);
+    static_assert(sizeof(q54_generated_operand_binding) - 1 == std::tuple_size<decltype(launch.operand)>::value);
+    require(std::memcmp(launch.operand.data(), q54_generated_operand_binding, launch.operand.size()) != 0 &&
+                launch.provider != q54_k4_sealed_digest,
+            "trained Q54 launch cannot use generated inputs");
+    return launch;
+}
 
 void append_q54_le_word(std::string& bytes, uint64_t word) {
     for (unsigned byte = 0; byte < 8; ++byte) {
@@ -4098,11 +4145,13 @@ void fourfold_generated_q54_rms(PackedPlan& plan) {
     }
 }
 
-void fourfold_generated_q54_plan(GeneratedQ54Plan& plan, const CryptoContext<DCRTPoly>& context) {
+void fourfold_generated_q54_plan(GeneratedQ54Plan& plan, const CryptoContext<DCRTPoly>& context, bool trained = false) {
     check_generated_q54_mlp_basis(context);
-    scale_generated_q54_coefficients(plan.output_projection, 2, 0x1p-12);
-    scale_generated_q54_coefficients(plan.mlp[1], 2, 0.125);
-    require(std::all_of(plan.mlp[2].begin(), plan.mlp[2].end(),
+    // Trained clear preflight covers the actual coefficients. Native parsing
+    // already bounds unscaled O and Up by 2; apply the same exact ×4 lift.
+    scale_generated_q54_coefficients(plan.output_projection, 2, trained ? 8 : 0x1p-12);
+    scale_generated_q54_coefficients(plan.mlp[1], 2, trained ? 8 : 0.125);
+    require(trained || std::all_of(plan.mlp[2].begin(), plan.mlp[2].end(),
                         [](double value) { return std::abs(value) <= 0.0625; }),
             "generated Q54 fourfold folded down outside the profile");
     for (auto& rms : plan.residual_normalization) {
@@ -4534,10 +4583,15 @@ Q54ModeledAttentionSchedule Q54ModeledAttentionSchedule::admit(const PackedPlan&
 
 GeneratedQ54Plan read_generated_q54_role_plan(std::istream& wire, const CryptoContext<DCRTPoly>& context,
                                              bool fresh_tail, bool balanced_mlp, bool rotation_parity, bool fourfold,
-                                             bool early_value, Q54RoleProfile role) {
+                                             bool early_value, Q54RoleProfile role,
+                                             const Q54TrainedLaunch* launch = nullptr) {
     require(role == Q54RoleProfile::Standard ||
                 (fourfold && !(fresh_tail || balanced_mlp || rotation_parity || early_value)),
-            "delayed input RMS requires the pinned full fourfold candidate");
+             "delayed input RMS requires the pinned full fourfold candidate");
+    require((role == Q54RoleProfile::TrainedK4Pre64) == (launch != nullptr), "wrong Q54 trained launch binding");
+    if (launch) {
+        return read_trained_q54_k4_plan(wire, context, *launch);
+    }
     if (role == Q54RoleProfile::RefinedK4Pre64) {
         return read_generated_q54_k4_plan(wire, context);
     }
@@ -4549,6 +4603,9 @@ GeneratedQ54Plan read_generated_q54_role_plan(std::istream& wire, const CryptoCo
 
 Q54RmsProfile q54_modeled_rms_profile(Q54RoleProfile role) {
     require(role != Q54RoleProfile::Standard, "missing Q54 modeled prefix profile");
+    if (role == Q54RoleProfile::TrainedK4Pre64) {
+        return Q54RmsProfile::TrainedK4;
+    }
     return role == Q54RoleProfile::RefinedK4Pre64 ? Q54RmsProfile::GeneratedK4 : Q54RmsProfile::LegacyDelayed;
 }
 
@@ -4556,8 +4613,7 @@ Q54DelayedRms begin_q54_modeled_prefix(const CryptoContext<DCRTPoly>& context, c
                                       Q54RoleProfile role, Q54RmsAudit& audit, const GeneratedQ54Plan& plan,
                                       uint32_t phase) {
     const auto profile = q54_modeled_rms_profile(role);
-    const auto attention = role == Q54RoleProfile::RefinedK4Pre64 ? Q54AttentionProfile::RefinedPre64
-                                                                 : Q54AttentionProfile::LegacyK1;
+    const auto attention = q54_refined_k4_role(role) ? Q54AttentionProfile::RefinedPre64 : Q54AttentionProfile::LegacyK1;
     require(audit.profile() == profile && plan.attention_profile == attention && phase < two_decode_phases,
             "wrong Q54 modeled prefix profile or phase");
     const auto terminal = q54_rms::detail::schedule_for(profile).terminal;
@@ -4667,9 +4723,10 @@ class GeneratedQ54ClientFixture {
 public:
     GeneratedQ54ClientFixture(const GeneratedQ54ClientFixture&) = delete;
     GeneratedQ54ClientFixture(GeneratedQ54ClientFixture&& other) noexcept
-        : bytes_(std::exchange(other.bytes_, {})), fresh_tail_(other.fresh_tail_) {}
+        : bytes_(std::exchange(other.bytes_, {})), fresh_tail_(other.fresh_tail_), trained_(other.trained_) {}
 
     bool fresh_tail() const { return fresh_tail_; }
+    bool trained() const { return trained_; }
 
     std::string take() && {
         require(bytes_.size() == (fresh_tail_ ? q54_fresh_fixture_bytes : q54_generated_fixture_bytes),
@@ -4679,10 +4736,12 @@ public:
 
 private:
     friend GeneratedQ54ClientFixture read_generated_q54_client_fixture(std::istream& wire, bool fresh_tail);
-    GeneratedQ54ClientFixture(std::string bytes, bool fresh_tail)
-        : bytes_(std::move(bytes)), fresh_tail_(fresh_tail) {}
+    friend GeneratedQ54ClientFixture read_trained_q54_client_fixture(std::istream& wire, const Q54TrainedLaunch& launch);
+    GeneratedQ54ClientFixture(std::string bytes, bool fresh_tail, bool trained = false)
+        : bytes_(std::move(bytes)), fresh_tail_(fresh_tail), trained_(trained) {}
     std::string bytes_;
     bool fresh_tail_;
+    bool trained_;
 };
 
 [[maybe_unused]] GeneratedQ54ClientFixture read_generated_q54_client_fixture(std::istream& wire, bool fresh_tail = false) {
@@ -4690,6 +4749,38 @@ private:
         wire, fresh_tail ? q54_fresh_fixture_bytes : q54_generated_fixture_bytes,
         fresh_tail ? q54_fresh_fixture_digest : q54_generated_fixture_digest, "generated Q54 client fixture pin differs"),
         fresh_tail);
+}
+
+GeneratedQ54ClientFixture read_trained_q54_client_fixture(std::istream& wire, const Q54TrainedLaunch& launch) {
+    auto bytes = read_generated_payload(wire, q54_generated_fixture_bytes, digest_hex(launch.fixture),
+                                        "trained Q54 client fixture digest differs");
+    Q54PlanBuffer buffer(bytes);
+    std::istream fixture(&buffer);
+    std::array<double, refresh_slots> source{};
+    for (uint32_t phase = 0; phase < two_decode_phases; ++phase) {
+        const auto rows = q54_phase_shape(phase).rows;
+        for (uint32_t slot = 0; slot < refresh_slots; ++slot) {
+            source[slot] = read_f64(fixture, "short trained Q54 source");
+            const bool active = slot / unary_dense_stride < q54_rms::detail::hidden &&
+                                slot % unary_dense_stride < rows;
+            require(active ? std::isfinite(source[slot]) : source[slot] == 0, "invalid trained Q54 source slot");
+        }
+        for (uint32_t slot = 0; slot < refresh_slots; ++slot) {
+            const auto skip = read_f64(fixture, "short trained Q54 skip");
+            const auto row = slot % PackedBlock::feature_stride;
+            if (row < rows) {
+                const auto feature = slot / PackedBlock::feature_stride;
+                require(std::memcmp(&skip, &source[feature * unary_dense_stride + row], sizeof(skip)) == 0,
+                        "trained Q54 skip differs from source");
+            } else {
+                require(skip == 0, "invalid trained Q54 skip padding");
+            }
+            const auto lifted = std::ldexp(skip, 2);
+            require(std::isfinite(lifted) && std::ldexp(lifted, -2) == skip, "invalid trained Q54 skip lift");
+        }
+    }
+    pllm::openfhe::require_end_of_key_stream(fixture);
+    return GeneratedQ54ClientFixture(std::move(bytes), false, true);
 }
 
 enum class Q54RequestOperand : uint32_t { Source, Skip, FreshResidual };
@@ -4748,6 +4839,7 @@ pllm::openfhe::ReplyTranscript::Inputs consume_generated_q54_fixture(
     // C++17 istringstream copies its string. Borrow the sole verified
     // allocation and read one operand into slot workspace at a time.
     const bool fresh_tail = verified.fresh_tail();
+    const double skip_limit = verified.trained() ? std::numeric_limits<double>::max() : 0.0625;
     require(!fourfold || !fresh_tail, "generated Q54 fourfold requires full fixture");
     auto bytes = std::move(verified).take();
     class FixtureBuffer : public std::streambuf {
@@ -4766,7 +4858,7 @@ pllm::openfhe::ReplyTranscript::Inputs consume_generated_q54_fixture(
                 slot = read_f64(fixture, "short Q54 client operand");
             }
             if (fourfold && operand == Q54RequestOperand::Skip) {
-                scale_generated_q54_coefficients(slots, 2, 0.0625);
+                scale_generated_q54_coefficients(slots, 2, skip_limit);
             }
             return write_operand(phase, operand, slots);
         };
@@ -4905,17 +4997,17 @@ static_assert(q54_source_towers - q54_delayed_reply_towers[0] == q54_delayed_rep
 pllm::openfhe::ReplyTranscript q54_reply_transcript(
     const CryptoContext<DCRTPoly>& context, const pllm::openfhe::RecordDigest& session, const std::string& epoch,
     bool fresh_tail = false, bool rotation_parity = false, bool fourfold = false, bool early_value = false,
-    Q54RoleProfile role = Q54RoleProfile::Standard) {
+    Q54RoleProfile role = Q54RoleProfile::Standard, const Q54TrainedLaunch* launch = nullptr) {
     static_assert(two_decode_phases == pllm::openfhe::ReplyTranscript::phases);
     if (role != Q54RoleProfile::Standard) {
         require(fourfold && !(fresh_tail || rotation_parity || early_value) &&
                     context && context->GetCryptoParameters()->GetElementParams()->GetParams().size() == q54_source_towers,
                 "wrong Q54 private delayed reply profile");
-        const auto domain = role == Q54RoleProfile::RefinedK4Pre64
-            ? "pllm/openfhe/q54-private-refined-k4-pre64-reply/v1:"
-            : "pllm/openfhe/q54-private-delayed-attention-reply/v1:";
+        const auto domain = role == Q54RoleProfile::TrainedK4Pre64 ? "pllm/openfhe/q54-trained-k4-pre64-reply/v1:"
+            : role == Q54RoleProfile::RefinedK4Pre64 ? "pllm/openfhe/q54-private-refined-k4-pre64-reply/v1:"
+                                                   : "pllm/openfhe/q54-private-delayed-attention-reply/v1:";
         return pllm::openfhe::ReplyTranscript::with_residual(
-            domain + digest_hex(q54_plan_digest(fresh_tail, role)) + digest_hex(session),
+            domain + digest_hex(q54_plan_digest(fresh_tail, role, launch)) + digest_hex(session),
             epoch, {ciphertext_basis(context, q54_delayed_reply_towers[0]),
                     ciphertext_basis(context, q54_delayed_reply_towers[1]),
                     ciphertext_basis(context, q54_delayed_reply_towers[2])});
@@ -4943,18 +5035,20 @@ class GeneratedQ54Evaluator {
 public:
     GeneratedQ54Evaluator(std::istream& plan, const CryptoContext<DCRTPoly>& context, bool fresh_tail,
                           bool balanced_mlp, bool rotation_parity = false, bool fourfold = false,
-                          bool early_value = false, Q54RoleProfile role = Q54RoleProfile::Standard)
+                          bool early_value = false, Q54RoleProfile role = Q54RoleProfile::Standard,
+                          const Q54TrainedLaunch* launch = nullptr)
         : plan_(read_generated_q54_role_plan(plan, context, fresh_tail, balanced_mlp, rotation_parity, fourfold,
-                                             early_value, role)),
+                                              early_value, role, launch)),
           context_(context), fresh_tail_(fresh_tail), rotation_parity_(rotation_parity), fourfold_(fourfold),
-          early_value_(early_value), role_(role) {
+          early_value_(early_value), role_(role), launch_(launch) {
         require(!rotation_parity_ || !fresh_tail_, "generated Q54 rotation parity requires full fixture");
         require(!fourfold_ || !rotation_parity_, "generated Q54 fourfold excludes rotation parity");
     }
 
 private:
     friend void generated_q54_evaluator(OwnedProbeFd&, OwnedProbeFd&, OwnedProbeFd&, OwnedProbeFd&,
-                                        bool, bool, bool, bool, bool, bool, Q54RoleProfile, int);
+                                         bool, bool, bool, bool, bool, bool, Q54RoleProfile, int,
+                                         const Q54TrainedLaunch*);
 
     int evaluator_threads_ = 1;
 
@@ -4981,7 +5075,7 @@ private:
         require(keys.tag() == confirmed.tag, "Q54 evaluator session key epoch differs");
         try {
             pllm::openfhe::ReplySpool spool(q54_reply_transcript(context_, confirmed.session, confirmed.tag,
-                fresh_tail_, rotation_parity_, fourfold_, early_value_, role_));
+                fresh_tail_, rotation_parity_, fourfold_, early_value_, role_, launch_));
             {
                 std::optional<Q54RmsAudit> rms_audit;
                 if (modeled_prefix()) {
@@ -5170,7 +5264,7 @@ private:
         if (phase != 0) {
             auto slot = std::move(raw_kv_);
             require(slot != nullptr, "missing or spent Q54 raw KV pair");
-            resident = slot->take_raw_kv(q54_role_custody_binding(role_, fresh_tail_, epoch, phase - 1, kind));
+            resident = slot->take_raw_kv(q54_role_custody_binding(role_, fresh_tail_, epoch, phase - 1, kind, launch_));
         }
         auto& [raw_key, raw_value] = resident;
         projection.append_raw_kv(raw_key, raw_value, std::move(key_append), std::move(value_append));
@@ -5179,7 +5273,7 @@ private:
         std::unique_ptr<Q54Custody> next;
         if (phase + 1 < two_decode_phases) {
             next = std::make_unique<Q54Custody>(
-                context_, q54_role_custody_binding(role_, fresh_tail_, epoch, phase, kind), kind);
+                context_, q54_role_custody_binding(role_, fresh_tail_, epoch, phase, kind, launch_), kind);
             next->seal_raw_kv(raw_key, raw_value);
         }
         raw_key.reset();
@@ -5269,7 +5363,8 @@ private:
         }
         keys.enter(KeyStage::Repack);
 
-        const auto binding = q54_role_custody_binding(role_, fresh_tail_, session.confirmed.tag, phase, Q54Custody::Kind::Kv);
+        const auto binding =
+            q54_role_custody_binding(role_, fresh_tail_, session.confirmed.tag, phase, Q54Custody::Kind::Kv, launch_);
         std::vector<ResidentKV> cache(q54_block.groups);
         const bool final_phase = phase + 1 == two_decode_phases;
         Ciphertext<DCRTPoly> residual;
@@ -5297,7 +5392,8 @@ private:
                        const pllm::openfhe::RecordDigest& input, Ciphertext<DCRTPoly> residual) {
         const auto& context = context_;
         const auto& epoch = keys.tag();
-        const auto tail_binding = q54_role_custody_binding(role_, fresh_tail_, epoch, phase, Q54Custody::Kind::Residual);
+        const auto tail_binding =
+            q54_role_custody_binding(role_, fresh_tail_, epoch, phase, Q54Custody::Kind::Residual, launch_);
         GeneratedQ54TailInput tail(context, tail_binding, std::move(residual));
         tail_retirement_.track(tail);
         keys.enter(KeyStage::Mlp);
@@ -5335,6 +5431,7 @@ private:
     const bool fourfold_;
     const bool early_value_;
     const Q54RoleProfile role_;
+    const Q54TrainedLaunch* const launch_;
     GeneratedQ54Kv kv_;
     std::unique_ptr<Q54Custody> raw_kv_;
     GeneratedQ54TailRetirement tail_retirement_;
@@ -5463,15 +5560,21 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
 [[maybe_unused]] StagedQ54Result generated_q54_client(
     std::istream& client_fixture, OwnedProbeFd& send_fd, OwnedProbeFd& receive_fd, bool fresh_tail = false,
     Q54DecodeDiagnostics* diagnostics = nullptr, bool balanced_mlp = false, bool rotation_parity = false,
-    bool fourfold = false, bool early_value = false, Q54RoleProfile role = Q54RoleProfile::Standard) {
+    bool fourfold = false, bool early_value = false, Q54RoleProfile role = Q54RoleProfile::Standard,
+    const Q54TrainedLaunch* launch = nullptr) {
     const auto admission_binding =
-        q54_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity, fourfold, early_value, role);
+        q54_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity, fourfold, early_value,
+                              role, launch);
     const bool delayed_attention = role != Q54RoleProfile::Standard;
-    auto fixture = read_generated_q54_client_fixture(client_fixture, fresh_tail);
+    auto fixture = launch ? read_trained_q54_client_fixture(client_fixture, *launch)
+                          : read_generated_q54_client_fixture(client_fixture, fresh_tail);
     require(client_fixture.eof() && !client_fixture.bad(), "generated Q54 client fixture did not reach EOF");
     const auto context = prepare_identity_context("generated Q54 client", false);
-    if (role == Q54RoleProfile::RefinedK4Pre64) {
+    if (q54_refined_k4_role(role)) {
         check_generated_q54_k4_context(context);
+        if (launch) {
+            check_q54_modeled_attention_profile(context);
+        }
     } else if (role == Q54RoleProfile::DelayedK1) {
         check_q54_modeled_attention_profile(context);
     }
@@ -5495,7 +5598,8 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     }
     Q54DecodeDiagnostics decoded_diagnostics{};
     auto staged = stage_generated_q54_reply(reply,
-        q54_reply_transcript(context, session, tag, fresh_tail, rotation_parity, fourfold, early_value, role), inputs,
+        q54_reply_transcript(context, session, tag, fresh_tail, rotation_parity, fourfold, early_value, role, launch),
+        inputs,
         [&] { receive_fd.close_checked("could not close generated Q54 reply descriptor"); },
         [&](std::istream& frame, uint32_t index) {
             const auto layout = q54_reply_frame(index, delayed_attention);
@@ -5538,14 +5642,15 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
 [[maybe_unused]] void generated_q54_evaluator(
     OwnedProbeFd& plan_fd, OwnedProbeFd& scratch, OwnedProbeFd& receive_fd, OwnedProbeFd& send_fd, bool fresh_tail,
     bool diagnostics = false, bool balanced_mlp = false, bool rotation_parity = false, bool fourfold = false,
-    bool early_value = false, Q54RoleProfile role = Q54RoleProfile::Standard, int threads = 1) {
+    bool early_value = false, Q54RoleProfile role = Q54RoleProfile::Standard, int threads = 1,
+    const Q54TrainedLaunch* launch = nullptr) {
     const auto admission_binding =
-        q54_admission_binding(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, role);
+        q54_admission_binding(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, role, launch);
     const auto context = prepare_identity_context("generated Q54 evaluator", true);
     pllm::openfhe::PipeInputBuffer plan_buffer(plan_fd.get());
     std::istream plan(&plan_buffer);
     GeneratedQ54Evaluator evaluator(plan, context, fresh_tail, balanced_mlp, rotation_parity, fourfold, early_value,
-                                     role);
+                                     role, launch);
     require(plan.eof() && !plan.bad(), "generated Q54 provider plan did not reach EOF");
     plan_fd.close_checked("could not close generated Q54 provider plan descriptor");
 #ifdef PLLM_OPENFHE_Q54_K4_OPENMP
@@ -6530,15 +6635,39 @@ struct GeneratedQ54RoleOptions {
     Q54RoleProfile profile;
 };
 
+Q54TrainedLaunch consume_q54_trained_launch(OwnedProbeFd& launch_fd) {
+    pllm::openfhe::PipeInputBuffer buffer(launch_fd.get());
+    std::istream wire(&buffer);
+    auto launch = read_q54_trained_launch(wire);
+    launch_fd.close_checked("could not close trained Q54 launch descriptor");
+    return launch;
+}
+
 // Private standalone-bin ABI. After numeric validation, adopt every owned
 // descriptor before any fallible work; stdio belongs to the process.
-int run_generated_q54_client(int send, int receive, const GeneratedQ54RoleOptions& options) noexcept {
+int run_generated_q54_client(int send, int receive, const GeneratedQ54RoleOptions& options,
+                             int launch = -1) noexcept {
     try {
-        require_generated_q54_owned_fds(std::array{send, receive});
-        OwnedProbeFd send_fd(send), receive_fd(receive);
-        require_generated_q54_pipes(std::array{send, receive, STDIN_FILENO, STDOUT_FILENO},
-                                   std::array{O_WRONLY, O_RDONLY, O_RDONLY, O_WRONLY});
+        const bool trained = options.profile == Q54RoleProfile::TrainedK4Pre64;
+        require(trained == (launch >= 0), "wrong Q54 launch descriptor profile");
+        if (trained) {
+            require_generated_q54_owned_fds(std::array{send, receive, launch});
+        } else {
+            require_generated_q54_owned_fds(std::array{send, receive});
+        }
+        OwnedProbeFd send_fd(send), receive_fd(receive), launch_fd(launch);
+        std::optional<Q54TrainedLaunch> checked_launch;
+        if (trained) {
+            require_generated_q54_pipes(std::array{send, receive, STDIN_FILENO, STDOUT_FILENO, launch},
+                                       std::array{O_WRONLY, O_RDONLY, O_RDONLY, O_WRONLY, O_RDONLY});
+        } else {
+            require_generated_q54_pipes(std::array{send, receive, STDIN_FILENO, STDOUT_FILENO},
+                                       std::array{O_WRONLY, O_RDONLY, O_RDONLY, O_WRONLY});
+        }
         require_generated_q54_null(STDERR_FILENO);
+        if (trained) {
+            checked_launch = consume_q54_trained_launch(launch_fd);
+        }
         pllm::openfhe::PipeInputBuffer fixture_buffer(STDIN_FILENO);
         std::istream fixture(&fixture_buffer);
         GeneratedQ54Output result(STDOUT_FILENO);
@@ -6546,7 +6675,7 @@ int run_generated_q54_client(int send, int receive, const GeneratedQ54RoleOption
         const auto staged = generated_q54_client(
             fixture, send_fd, receive_fd, options.fresh_tail, options.diagnostics ? &decode_diagnostics : nullptr,
             options.balanced_mlp, options.rotation_parity, options.fourfold, options.early_value,
-            options.profile);
+            options.profile, checked_launch ? &*checked_launch : nullptr);
         if (options.profile != Q54RoleProfile::Standard) {
             write_generated_q54_delayed_result(result.stream(), staged, decode_diagnostics);
         } else {
@@ -6563,19 +6692,33 @@ int run_generated_q54_client(int send, int receive, const GeneratedQ54RoleOption
 }
 
 int run_generated_q54_evaluator(int plan, int scratch, int receive, int send,
-                                const GeneratedQ54RoleOptions& options, int threads = 1) noexcept {
+                                 const GeneratedQ54RoleOptions& options, int threads = 1, int launch = -1) noexcept {
     try {
-        require_generated_q54_owned_fds(std::array{plan, scratch, receive, send});
-        OwnedProbeFd plan_fd(plan), scratch_fd(scratch), receive_fd(receive), send_fd(send);
+        const bool trained = options.profile == Q54RoleProfile::TrainedK4Pre64;
+        require(trained == (launch >= 0), "wrong Q54 launch descriptor profile");
+        if (trained) {
+            require_generated_q54_owned_fds(std::array{plan, scratch, receive, send, launch});
+        } else {
+            require_generated_q54_owned_fds(std::array{plan, scratch, receive, send});
+        }
+        OwnedProbeFd plan_fd(plan), scratch_fd(scratch), receive_fd(receive), send_fd(send), launch_fd(launch);
         require_generated_q54_plan_fd(plan, options.fresh_tail, options.profile);
         generated_q54_fd_stat(scratch, S_IFDIR, O_RDONLY);
-        require_generated_q54_pipes(std::array{receive, send}, std::array{O_RDONLY, O_WRONLY});
+        if (trained) {
+            require_generated_q54_pipes(std::array{receive, send, launch}, std::array{O_RDONLY, O_WRONLY, O_RDONLY});
+        } else {
+            require_generated_q54_pipes(std::array{receive, send}, std::array{O_RDONLY, O_WRONLY});
+        }
         for (const auto fd : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {
             require_generated_q54_null(fd);
         }
+        std::optional<Q54TrainedLaunch> checked_launch;
+        if (trained) {
+            checked_launch = consume_q54_trained_launch(launch_fd);
+        }
         generated_q54_evaluator(plan_fd, scratch_fd, receive_fd, send_fd, options.fresh_tail, options.diagnostics,
                                 options.balanced_mlp, options.rotation_parity, options.fourfold, options.early_value,
-                                options.profile, threads);
+                                 options.profile, threads, checked_launch ? &*checked_launch : nullptr);
         return 0;
     } catch (...) {
         return 1;
@@ -6633,6 +6776,12 @@ constexpr GeneratedQ54RoleOptions q54_k4_pre64_role{
     /*fresh_tail=*/false, /*diagnostics=*/true, /*balanced_mlp=*/false, /*rotation_parity=*/false,
     /*fourfold=*/true, /*early_value=*/false, Q54RoleProfile::RefinedK4Pre64};
 
+#ifdef PLLM_OPENFHE_Q54_TRAINED_K4_PRE64
+constexpr GeneratedQ54RoleOptions q54_trained_k4_pre64_role{
+    /*fresh_tail=*/false, /*diagnostics=*/true, /*balanced_mlp=*/false, /*rotation_parity=*/false,
+    /*fourfold=*/true, /*early_value=*/false, Q54RoleProfile::TrainedK4Pre64};
+#endif
+
 }  // namespace
 
 extern "C" int pllm_openfhe_probe_generated_q54_k4_pre64_client(int send, int receive) noexcept {
@@ -6643,6 +6792,17 @@ extern "C" int pllm_openfhe_probe_generated_q54_k4_pre64_evaluator(
     int plan, int scratch, int receive, int send) noexcept {
     return run_generated_q54_evaluator(plan, scratch, receive, send, q54_k4_pre64_role);
 }
+
+#ifdef PLLM_OPENFHE_Q54_TRAINED_K4_PRE64
+extern "C" int pllm_openfhe_probe_trained_q54_k4_pre64_client(int send, int receive, int launch) noexcept {
+    return run_generated_q54_client(send, receive, q54_trained_k4_pre64_role, launch);
+}
+
+extern "C" int pllm_openfhe_probe_trained_q54_k4_pre64_evaluator(
+    int plan, int scratch, int receive, int send, int launch) noexcept {
+    return run_generated_q54_evaluator(plan, scratch, receive, send, q54_trained_k4_pre64_role, 1, launch);
+}
+#endif
 #ifdef PLLM_OPENFHE_Q54_K4_OPENMP
 extern "C" int pllm_openfhe_probe_generated_q54_k4_pre64_evaluator_omp4(
     int plan, int scratch, int receive, int send) noexcept {
@@ -6658,6 +6818,7 @@ extern "C" int pllm_openfhe_probe_generated_q54_k4_pre64_client(int, int) noexce
 extern "C" int pllm_openfhe_probe_generated_q54_k4_pre64_evaluator(int, int, int, int) noexcept {
     return 1;
 }
+
 #endif
 #endif
 

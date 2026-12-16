@@ -154,6 +154,18 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+#[cfg(all(target_os = "macos", feature = "trained-q54-k4-pre64"))]
+extern "C" {
+    fn pllm_openfhe_probe_trained_q54_k4_pre64_client(send: i32, receive: i32, launch: i32) -> i32;
+    fn pllm_openfhe_probe_trained_q54_k4_pre64_evaluator(
+        plan: i32,
+        scratch: i32,
+        receive: i32,
+        send: i32,
+        launch: i32,
+    ) -> i32;
+}
+
 #[cfg(all(target_os = "macos", feature = "generated-q54-k4-pre64"))]
 unsafe extern "C" {
     fn pllm_openfhe_probe_generated_q54_k4_pre64_client(send: i32, receive: i32) -> i32;
@@ -611,6 +623,7 @@ const Q54_FOURFOLD: &str = "--generated-q54-fourfold-v1";
 const Q54_EARLY_VALUE: &str = "--generated-q54-early-value-v1";
 const Q54_DELAYED_ATTENTION: &str = "--generated-q54-delayed-attention-v1";
 const Q54_K4_PRE64: &str = "--generated-q54-k4-pre64-v1";
+const TRAINED_Q54_K4_PRE64: &str = "--trained-q54-k4-pre64-v1";
 
 fn is_generated_q54_selector(arg: &std::ffi::OsStr) -> bool {
     arg == "--generated-q54-v1"
@@ -626,20 +639,6 @@ fn is_generated_q54_selector(arg: &std::ffi::OsStr) -> bool {
 
 #[cfg(any(target_os = "macos", test))]
 fn parse_generated_q54_role(args: &[std::ffi::OsString]) -> Result<GeneratedQ54Role, &'static str> {
-    fn descriptors<const N: usize>(
-        args: [&std::ffi::OsString; N],
-    ) -> Result<[i32; N], &'static str> {
-        let mut fds = [0; N];
-        for (index, arg) in args.into_iter().enumerate() {
-            let fd = generated_fd(arg)?;
-            if fds[..index].contains(&fd) {
-                return Err("duplicate generated Q54 role descriptor");
-            }
-            fds[index] = fd;
-        }
-        Ok(fds)
-    }
-
     match args {
         [role, send, receive, packed, profile]
             if role == "refresh-client-v1"
@@ -668,6 +667,83 @@ fn parse_generated_q54_role(args: &[std::ffi::OsString]) -> Result<GeneratedQ54R
         }
         _ => Err("generated Q54 requires isolated packed roles and a supported thread count"),
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn descriptors<const N: usize>(args: [&std::ffi::OsString; N]) -> Result<[i32; N], &'static str> {
+    let mut fds = [0; N];
+    for (index, arg) in args.into_iter().enumerate() {
+        let fd = generated_fd(arg)?;
+        if fds[..index].contains(&fd) {
+            return Err("duplicate Q54 role descriptor");
+        }
+        fds[index] = fd;
+    }
+    Ok(fds)
+}
+
+#[cfg(any(all(target_os = "macos", feature = "trained-q54-k4-pre64"), test))]
+fn parse_trained_q54_role(
+    args: &[std::ffi::OsString],
+) -> Result<(GeneratedQ54Role, i32), &'static str> {
+    match args {
+        [role, send, receive, launch, packed, profile]
+            if role == "refresh-client-v1"
+                && packed == "--packed-inputs"
+                && profile == TRAINED_Q54_K4_PRE64 =>
+        {
+            let [send, receive, launch] = descriptors([send, receive, launch])?;
+            Ok((GeneratedQ54Role::Client { send, receive }, launch))
+        }
+        [role, plan, scratch, receive, send, launch, packed, profile, threads]
+            if role == "refresh-evaluator-v1"
+                && packed == "--packed-inputs"
+                && profile == TRAINED_Q54_K4_PRE64
+                && threads == "--evaluator-threads=1" =>
+        {
+            let [plan, scratch, receive, send, launch] =
+                descriptors([plan, scratch, receive, send, launch])?;
+            Ok((
+                GeneratedQ54Role::Evaluator {
+                    plan,
+                    scratch,
+                    receive,
+                    send,
+                },
+                launch,
+            ))
+        }
+        _ => Err("trained Q54 requires isolated single-thread K4 roles"),
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "trained-q54-k4-pre64"))]
+fn run_trained_q54_role(args: &[std::ffi::OsString]) -> Result<(), &'static str> {
+    let (role, launch) = parse_trained_q54_role(args)?;
+    // C++ adopts every validated descriptor, including the private launch pipe.
+    let status = match role {
+        GeneratedQ54Role::Client { send, receive } => unsafe {
+            pllm_openfhe_probe_trained_q54_k4_pre64_client(send, receive, launch)
+        },
+        GeneratedQ54Role::Evaluator {
+            plan,
+            scratch,
+            receive,
+            send,
+        } => unsafe {
+            pllm_openfhe_probe_trained_q54_k4_pre64_evaluator(plan, scratch, receive, send, launch)
+        },
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err("OpenFHE trained Q54 K4 PRE64 role failed")
+    }
+}
+
+#[cfg(not(all(target_os = "macos", feature = "trained-q54-k4-pre64")))]
+fn run_trained_q54_role(_: &[std::ffi::OsString]) -> Result<(), &'static str> {
+    Err("OpenFHE trained Q54 K4 PRE64 requires native integration")
 }
 
 #[cfg(all(
@@ -717,7 +793,10 @@ fn run_generated_q54_role(args: &[std::ffi::OsString]) -> Result<(), &'static st
     }
     if args.iter().any(|arg| arg == Q54_K4_PRE64) {
         #[cfg(feature = "generated-q54-k4-openmp")]
-        if args.last().is_some_and(|arg| arg == "--evaluator-threads=4") {
+        if args
+            .last()
+            .is_some_and(|arg| arg == "--evaluator-threads=4")
+        {
             return run_generated_q54_delayed_role(
                 role,
                 pllm_openfhe_probe_generated_q54_k4_pre64_client,
@@ -792,6 +871,58 @@ fn run_generated_q54_role(_: &[std::ffi::OsString]) -> Result<(), &'static str> 
 #[cfg(test)]
 mod generated_q54_role_tests {
     use super::*;
+
+    #[test]
+    fn trained_k4_requires_distinct_launch_pipe_and_exact_profile() {
+        for (args, launch) in [
+            (
+                vec![
+                    "refresh-client-v1",
+                    "4",
+                    "5",
+                    "9",
+                    "--packed-inputs",
+                    TRAINED_Q54_K4_PRE64,
+                ],
+                3,
+            ),
+            (
+                vec![
+                    "refresh-evaluator-v1",
+                    "7",
+                    "8",
+                    "3",
+                    "6",
+                    "9",
+                    "--packed-inputs",
+                    TRAINED_Q54_K4_PRE64,
+                    "--evaluator-threads=1",
+                ],
+                5,
+            ),
+        ] {
+            let args: Vec<_> = args.into_iter().map(std::ffi::OsString::from).collect();
+            assert_eq!(parse_trained_q54_role(&args).unwrap().1, 9);
+            assert!(parse_generated_q54_role(&args).is_err());
+            for index in 1..launch {
+                let mut bad = args.clone();
+                bad[launch] = args[index].clone();
+                assert!(parse_trained_q54_role(&bad).is_err());
+            }
+            let mut bad = args.clone();
+            bad[launch + 2] = Q54_K4_PRE64.into();
+            assert!(parse_trained_q54_role(&bad).is_err());
+            if launch == 5 {
+                let mut bad = args.clone();
+                bad[8] = "--evaluator-threads=4".into();
+                assert!(parse_trained_q54_role(&bad).is_err());
+            }
+            let mut missing = args;
+            missing.remove(launch);
+            assert!(parse_trained_q54_role(&missing).is_err());
+            assert!(parse_generated_q54_role(&missing).is_err());
+        }
+    }
 
     #[test]
     fn only_exact_role_shapes_are_accepted() {
@@ -1156,6 +1287,9 @@ fn run_generated_rms(
 
 fn main() -> ExitCode {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
+    if args.iter().any(|arg| arg == TRAINED_Q54_K4_PRE64) {
+        return finish(run_trained_q54_role(&args));
+    }
     if args.iter().any(|arg| is_generated_q54_selector(arg)) {
         return finish(run_generated_q54_role(&args));
     }

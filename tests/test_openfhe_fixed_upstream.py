@@ -328,8 +328,10 @@ def test_q54_private_endpoint_order_and_transport():
         assert positions == sorted(positions)
         assert "std::cout" not in endpoint and "/dev/fd/" not in endpoint
     assert client.count("context->Decrypt") == 1
-    assert "q54_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity, fourfold, early_value, role)" in client
-    assert "q54_admission_binding(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, role)" in evaluator
+    for endpoint, diagnostics in ((client, "diagnostics != nullptr"), (evaluator, "diagnostics")):
+        binding = (f"q54_admission_binding(fresh_tail, {diagnostics}, balanced_mlp, rotation_parity, "
+                   "fourfold, early_value, role, launch)")
+        assert binding in " ".join(endpoint.split())
     retire = provider.split("spool.finish(request, wire, [&] {", 1)[1].split("});", 1)[0]
     assert retire.index("keys.finish()") < retire.index("close_request()")
     rust = (native / "src/main.rs").read_text()
@@ -445,7 +447,7 @@ def test_q54_fake_roles_require_darwin_and_propagate_expired_scope(q54_role_argu
 def test_q54_rust_argument_validation_precedes_legacy_flag_stripping():
     root = Path(__file__).resolve().parents[1]
     rust = (root / "benchmarks/native/openfhe_refresh/src/main.rs").read_text()
-    parser = rust.split("fn parse_generated_q54_role(", 1)[1].split("fn run_generated_q54_role(", 1)[0]
+    parser = rust.split("fn parse_generated_q54_role(", 1)[1].split("fn parse_trained_q54_role(", 1)[0]
     main = rust.split("fn main()", 1)[1]
     assert "[role, send, receive, packed, profile]" in parser
     assert "[role, plan, scratch, receive, send, packed, profile, threads]" in parser

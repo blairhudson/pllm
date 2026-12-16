@@ -17,7 +17,7 @@
 namespace pllm::openfhe::q54_rms_rounding {
 
 enum class Edge { Output, Left, Right };
-enum class Profile { LegacyDelayed, GeneratedK4 };
+enum class Profile { LegacyDelayed, GeneratedK4, TrainedK4 };
 
 namespace detail {
 
@@ -159,6 +159,7 @@ inline constexpr Schedule schedule_for(Profile profile) {
         case Profile::LegacyDelayed:
             return {sites.data(), sites.size(), 72, 6, true};
         case Profile::GeneratedK4:
+        case Profile::TrainedK4:
             // K4's finite replay uses component suprema, not the delayed RMS
             // joint V theorem. Keep the observer's 500 gate on both components:
             // exact for K4 c1, conservatively stricter than N/2 for K4 c0.
@@ -331,7 +332,7 @@ static_assert(sizeof(Workspace) == odd::payload_bytes);
 
 }  // namespace detail
 
-// The caller owns the admitted generated plan and supplies its immutable gamma
+// The caller owns the admitted plan and supplies its immutable gamma
 // and QKV diagonals for the current phase. The synchronous provider hook
 // borrows the exact in-place operand immediately before and after ModReduce,
 // before its final scale reset. No ciphertext/coefficient handle is returned.
@@ -375,9 +376,15 @@ public:
         using namespace detail;
         require(!failed_ && !gamma_ && !owner_ && phase == phase_ && phase < phase_rows.size(),
                 "wrong Q54 RMS rounding phase order");
-        require(pinned_gamma(phase, gamma) && diagonals.size() == 2 * width * width * phase_rows[phase] &&
-                    matches(digest(diagonals.data(), diagonals.size() * sizeof(double)), diagonal_pins[phase]),
-                "wrong Q54 RMS rounding gamma or V route");
+        require(gamma.size() == period && diagonals.size() == 2 * width * width * phase_rows[phase],
+                "wrong Q54 RMS rounding gamma or V route extent");
+        // The trained parser binds the actual weights to the supervisor's
+        // checked payload. K4 observes root suprema without using those weights.
+        if (profile_ != Profile::TrainedK4) {
+            require(pinned_gamma(phase, gamma) &&
+                        matches(digest(diagonals.data(), diagonals.size() * sizeof(double)), diagonal_pins[phase]),
+                    "wrong Q54 RMS rounding gamma or V route");
+        }
         gamma_ = gamma.data();
         diagonals_ = diagonals.data();
     }
