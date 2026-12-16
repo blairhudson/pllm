@@ -165,9 +165,72 @@ pub(crate) fn div_round_ties_even_i128(numerator: i128, denominator: i128) -> i1
     }
 }
 
+/// Divide by `2^shift` and round to the nearest integer, breaking ties toward even.
+/// A zero shift is the identity; shifts at or above the signed word width are invalid.
+pub(crate) fn rescale_binary_ties_even(value: i128, shift: u32) -> Option<i128> {
+    match shift {
+        0..=126 => Some(div_round_ties_even_i128(value, 1i128 << shift)),
+        127 => {
+            // 2^127 does not fit in i128. The only possible results are
+            // -1, 0 and 1, and both exact half ties round to 0.
+            let half = 1i128 << 126;
+            Some(i128::from(value > half) - i128::from(value < -half))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binary_rescaling_handles_negative_and_positive_half_ties() {
+        for (input, expected) in [
+            (-21, -3),
+            (-20, -2),
+            (-19, -2),
+            (-12, -2),
+            (-4, 0),
+            (4, 0),
+            (12, 2),
+            (19, 2),
+            (20, 2),
+            (21, 3),
+        ] {
+            assert_eq!(rescale_binary_ties_even(input, 3), Some(expected));
+        }
+    }
+
+    #[test]
+    fn binary_rescaling_handles_signed_extrema_and_shift_boundaries() {
+        for (input, at_one, at_126, at_127) in [
+            (i128::MIN, -(1i128 << 126), -2, -1),
+            (i128::MIN + 1, -(1i128 << 126), -2, -1),
+            (i128::MAX - 1, (1i128 << 126) - 1, 2, 1),
+            (i128::MAX, 1i128 << 126, 2, 1),
+            (0, 0, 0, 0),
+        ] {
+            assert_eq!(rescale_binary_ties_even(input, 0), Some(input));
+            assert_eq!(rescale_binary_ties_even(input, 1), Some(at_one));
+            assert_eq!(rescale_binary_ties_even(input, 126), Some(at_126));
+            assert_eq!(rescale_binary_ties_even(input, 127), Some(at_127));
+            assert_eq!(rescale_binary_ties_even(input, 128), None);
+            assert_eq!(rescale_binary_ties_even(input, u32::MAX), None);
+        }
+
+        let half = 1i128 << 126;
+        for (input, expected) in [
+            (-half - 1, -1),
+            (-half, 0),
+            (-half + 1, 0),
+            (half - 1, 0),
+            (half, 0),
+            (half + 1, 1),
+        ] {
+            assert_eq!(rescale_binary_ties_even(input, 127), Some(expected));
+        }
+    }
 
     #[test]
     fn rescales_q14_with_signed_ties_to_even() {

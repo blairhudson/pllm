@@ -1,7 +1,7 @@
 //! Bounded public Haar SiLU table and complete Q18 -> Q9 gated numeric contract.
 //! Mathematical samples and ranges are fixed independently of checkpoint data.
 //! This is an exact-rounding PLLM adaptation, not Curl's probabilistic truncation.
-use crate::fixed_point::div_round_ties_even;
+use crate::fixed_point::{div_round_ties_even, rescale_binary_ties_even};
 use sha2::{Digest, Sha256};
 
 pub const INPUT_FRACTION: u8 = 18;
@@ -102,14 +102,16 @@ impl Profile {
     pub fn evaluate(&self, gate_q18: i32, up_q18: i32) -> Result<i32, Error> {
         Self::validate_inputs(gate_q18, up_q18)?;
         let index = ((gate_q18 + (TABLE_OFFSET << INPUT_FRACTION)) >> self.index_shift()) as usize;
-        let up = div_round_ties_even(i64::from(up_q18), 1 << (INPUT_FRACTION - OUTPUT_FRACTION));
+        let up = rescale_binary_ties_even(
+            i128::from(up_q18),
+            u32::from(INPUT_FRACTION - OUTPUT_FRACTION),
+        )
+        .ok_or(Error::Overflow)?;
         let product =
-            i32::try_from(i64::from(self.table[index]) * up).map_err(|_| Error::Overflow)?;
-        i32::try_from(div_round_ties_even(
-            i64::from(product),
-            1 << OUTPUT_FRACTION,
-        ))
-        .map_err(|_| Error::Overflow)
+            i32::try_from(i128::from(self.table[index]) * up).map_err(|_| Error::Overflow)?;
+        let rounded = rescale_binary_ties_even(i128::from(product), u32::from(OUTPUT_FRACTION))
+            .ok_or(Error::Overflow)?;
+        i32::try_from(rounded).map_err(|_| Error::Overflow)
     }
 
     pub fn evaluate_f32(&self, gate: f32, up: f32) -> Result<f32, Error> {
@@ -140,10 +142,12 @@ mod tests {
                     }
                     for up in [
                         -UP_BOUND << INPUT_FRACTION,
+                        -768,
                         -257,
                         -256,
                         256,
                         257,
+                        768,
                         UP_BOUND << INPUT_FRACTION,
                     ] {
                         let index = ((gate + (TABLE_OFFSET << INPUT_FRACTION)) as usize)
@@ -156,6 +160,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rounds_up_before_multiplying_and_breaks_negative_product_ties_toward_even() {
+        let p = Profile::new(0).unwrap();
+        // SiLU(5/32) encodes to 43 in Q9. At up_q9 = -256 the product is
+        // -21.5 output ulps; skipping the up rescale would give above -21.5.
+        let gate = 5 << (INPUT_FRACTION - INDEX_FRACTION);
+        assert_eq!(p.evaluate(gate, -131_071), Ok(-22));
+        // At up_q9 = -768 the product is -64.5 output ulps.
+        assert_eq!(p.evaluate(gate, -393_216), Ok(-64));
     }
 
     #[test]

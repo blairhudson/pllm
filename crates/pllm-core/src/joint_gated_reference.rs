@@ -1,5 +1,6 @@
 //! Public numeric gate for a joint SiLU-times-up function with one final rounding.
 //! No sharing, FSS keys, secret range checks or executable decoder component.
+use crate::fixed_point::rescale_binary_ties_even;
 use sha2::{Digest, Sha256};
 
 pub const ID: &str = "pllm.numeric.joint_silu_gated.reference.v1";
@@ -25,13 +26,6 @@ pub struct Profile {
 
 fn silu(x: f64) -> f64 {
     x / (1.0 + (-x).exp())
-}
-
-fn round_even(value: i128, shift: u8) -> i128 {
-    let divisor = 1i128 << shift;
-    let q = value.div_euclid(divisor);
-    let r = value.rem_euclid(divisor);
-    q + i128::from(2 * r > divisor || (2 * r == divisor && q & 1 != 0))
 }
 
 impl Profile {
@@ -108,11 +102,12 @@ impl Profile {
     }
 
     pub fn evaluate(&self, gate: i32, up: i32) -> Result<i32, Error> {
-        i32::try_from(round_even(
+        let rounded = rescale_binary_ties_even(
             self.numerator(gate, up)?,
-            COEFFICIENT_FRACTION + self.fraction,
-        ))
-        .map_err(|_| Error::Overflow)
+            u32::from(COEFFICIENT_FRACTION) + u32::from(self.fraction),
+        )
+        .ok_or(Error::Overflow)?;
+        i32::try_from(rounded).map_err(|_| Error::Overflow)
     }
 
     pub fn evaluate_f32(&self, gate: f32, up: f32) -> Result<f32, Error> {
@@ -154,6 +149,7 @@ pub struct AlgebraAudit {
 
 /// Tiny exhaustive algebra and privacy counterexamples, not a protocol simulator.
 pub fn algebra_audit() -> AlgebraAudit {
+    let round = |value| rescale_binary_ties_even(value, 2).expect("valid fixed rescale shift");
     let mut checked = 0;
     let mut wrong = 0;
     for g in -4i128..4 {
@@ -171,8 +167,8 @@ pub fn algebra_audit() -> AlgebraAudit {
                         + 64 * a * cg * cu;
                     let exact = (a * g + b) * u;
                     assert_eq!(corrected, exact);
-                    assert_eq!(round_even(corrected, 2), round_even(exact, 2));
-                    wrong += usize::from(round_even(naive, 2) != round_even(exact, 2));
+                    assert_eq!(round(corrected), round(exact));
+                    wrong += usize::from(round(naive) != round(exact));
                     checked += 1;
                 }
             }
@@ -186,7 +182,7 @@ pub fn algebra_audit() -> AlgebraAudit {
     AlgebraAudit {
         checked_masked_pairs: checked,
         missing_wrap_wrong_outputs: wrong,
-        sharewise_rounding: (round_even(3, 2) + round_even(-1, 2), round_even(2, 2)),
+        sharewise_rounding: (round(3) + round(-1), round(2)),
         recovered_gate_up: (z.wrapping_add(coefficient_w), w.wrapping_add(coefficient_z)),
     }
 }
@@ -195,16 +191,28 @@ pub fn algebra_audit() -> AlgebraAudit {
 mod tests {
     use super::*;
 
+    // Use truncation toward zero and distance to the next integer away from zero,
+    // independent of the shared primitive's Euclidean quotient and remainder.
+    fn round_ratio(numerator: i128, denominator: i128) -> i128 {
+        let toward_zero = numerator / denominator;
+        let away_from_zero = toward_zero + numerator.signum();
+        let distance = (numerator - toward_zero * denominator).abs();
+        let farther_distance = (away_from_zero * denominator - numerator).abs();
+        if distance < farther_distance || (distance == farther_distance && toward_zero % 2 == 0) {
+            toward_zero
+        } else {
+            away_from_zero
+        }
+    }
+
     #[test]
-    fn signs_ties_and_single_round_are_distinct_from_separate_rounding() {
-        assert_eq!(
-            (-7..=7).map(|n| round_even(n, 1)).collect::<Vec<_>>(),
-            [-4, -3, -2, -2, -2, -1, 0, 0, 0, 1, 2, 2, 2, 3, 4]
-        );
+    fn joint_rounds_once_and_breaks_negative_tail_ties_toward_even() {
         let p = Profile::new(12, 512).unwrap();
+        assert_eq!(p.evaluate((16 << 12) + (1 << 11), -1), Ok(-16));
+        assert_eq!(p.evaluate((17 << 12) + (1 << 11), -1), Ok(-18));
         assert_eq!(p.evaluate(1, 2 << 12), Ok(1));
         let [a, b] = p.coefficients(1).map(i128::from);
-        assert_eq!(round_even(a + b, 28) * 2, 2);
+        assert_eq!(round_ratio(a + b, 1 << 28) * 2, 2);
     }
 
     #[test]
@@ -215,6 +223,7 @@ mod tests {
                 assert!(p.maximum_numerator_absolute() > i128::from(i64::MAX));
                 assert!(p.maximum_numerator_absolute() < 1i128 << 80);
                 let limit = GATE_BOUND << f;
+                let denominator = 1 << (28 + f);
                 for &(start, _) in p.intervals() {
                     for g in [start - 1, start, start + 1, -limit, limit] {
                         if g.abs() > limit {
@@ -222,6 +231,14 @@ mod tests {
                         }
                         for u in [-UP_BOUND << f, -1, 0, 1, UP_BOUND << f] {
                             let got = p.evaluate(g, u).unwrap();
+                            let [a, b] = p.coefficients(g).map(i128::from);
+                            let numerator = (a * i128::from(g) + b) * i128::from(u);
+                            let expected_integer = round_ratio(numerator, denominator);
+                            assert_eq!(
+                                i128::from(got),
+                                expected_integer,
+                                "fraction={f}, pieces={pieces}, gate={g}, up={u}"
+                            );
                             let expected = silu(f64::from(g) / f64::from(1 << f)) * f64::from(u)
                                 / f64::from(1 << f);
                             // |SiLU''| < 1, h²/8 interpolation; public tail and
@@ -238,7 +255,7 @@ mod tests {
                             if g >= TAIL << f {
                                 assert_eq!(
                                     i128::from(got),
-                                    round_even(i128::from(g) * i128::from(u), f)
+                                    round_ratio(i128::from(g) * i128::from(u), 1 << f)
                                 );
                             }
                         }
