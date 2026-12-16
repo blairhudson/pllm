@@ -1557,6 +1557,27 @@ Finite numerical misses can still return a zero process status.
 
 ### Generated K4 PRE64 local comparison
 
+One local, unshaped encrypted draw passed at `9e8d61c8` with the sealed
+K4 PRE64 plan. The client checked six residual rows against the independent
+clear enclosure and 8,192 RMS/MLP terminal slots per prefix. All three
+phases passed, as did `residual_below_0_001` and `comparison_pass`.
+
+| Prefix | Positions | Largest residual L2 upper | Largest RMS relative L2 | MLP max absolute | Largest absolute padding (both terminals) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 4 | 0–3 | 7.750e-9 | 3.389e-8 | 1.071e-7 | 5.019e-8 |
+| 5 | 4 | 7.914e-9 | 3.461e-8 | 1.276e-7 | 4.901e-8 |
+| 6 | 5 | 6.684e-9 | 3.360e-8 | 1.199e-7 | 5.566e-8 |
+| Required | all | < 0.001 | ≤ 1e-7 | ≤ 5e-5 | ≤ 1e-7 |
+
+Maxima rounded up. Preparation took 2.497 s and role launch through
+assessment took 1,341.493 s. The 100 ms monitor sampled peak aggregate RSS
+of 5,205,786,624 B (8 GiB cap), minimum available memory of 10,530,127,872 B
+and zero growth in swap use or swapouts. Both roles exited zero, scratch
+was empty and the supervisor reported no cleanup errors. The admission
+estimate was 8,058,995,820 B. An earlier attempt stopped on host memory
+pressure before assessment. This isolated run measures one generated
+request, not inter-sample peaks, fresh-key variability or trained accuracy.
+
 Use the [local Mode 8 recipe](#reproduce-on-darwin-arm64) with these
 substitutions for the generated 4/1/1 request:
 
