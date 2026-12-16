@@ -51,11 +51,13 @@ def test_generated_k4_split_seals_exact_clear_body_and_preserves_fixture(k4, ope
     assert sha256(clear).hexdigest() == "ab05b17a02d86efb4440b2a33d9003d6643bf23c3844fc9c3688db39e357a2ba"
     assert len(sealed) == 107_290_886
     assert sha256(sealed).hexdigest() == "3081d61d21e1a61e657fb7646b489f9f95eb3c4031f668ec5c1505846174efea"
-    assert _digest(sealed) == _native_pin(native, "q54_k4_sealed_pin") == (
+    provider_cpp = (_NATIVE / "provider_probe.cpp").read_text()
+    native_pin = provider_cpp.split("q54_k4_sealed_digest{", 1)[1].split("};", 1)[0]
+    assert _digest(sealed) == bytes(int(word, 16) for word in native_pin.split(",") if word.strip()).hex() == (
         "5fbca9e65fca10b78efd2cd6ab5c5c297c99cd5a74065704300edfac809e965c"
     )
     assert f'q54_k4_sealed_manifest[] = "{_SEALED_MANIFEST[:-1].decode()}";' in native
-    assert f"q54_k4_sealed_bytes = {len(sealed)};" in native
+    assert f"q54_k4_sealed_bytes = {len(sealed)};" in provider_cpp
 
     header = pack("<4H", 54, 20, 42, 0) + bytes.fromhex(operands[1].sha256)
     clear_pos, sealed_pos = len(_CLEAR_MANIFEST), len(_SEALED_MANIFEST)

@@ -1,7 +1,5 @@
-// Generated-only PRE64 wire. No evaluator route selects this reader.
+// Generated-only PRE64 wire for the internal K4 role.
 constexpr char q54_k4_sealed_manifest[] = "pllm/ckks-fixed-continuation-pre64-refined-rms-k4-generated-sealed/v1";
-constexpr std::size_t q54_k4_sealed_bytes = 107290886;
-constexpr char q54_k4_sealed_pin[] = "5fbca9e65fca10b78efd2cd6ab5c5c297c99cd5a74065704300edfac809e965c";
 constexpr auto q54_k4_output_width = q54_block.heads * PackedBlock::width;
 constexpr std::size_t q54_k4_output_bytes = q54_k4_output_width * q54_k4_output_width * sizeof(double);
 constexpr char q54_k4_output_pin[] = "d14c7b812aeb8f24fb0328159b2192f7ffb8b14c0cfb30d0817f3c5c333852cf";
@@ -121,11 +119,11 @@ void check_generated_q54_k4_context(const CryptoContext<DCRTPoly>& context) {
     check_continuation_scales(context, profile.scale_modulus);
 }
 
-[[maybe_unused]] GeneratedQ54Plan read_generated_q54_k4_plan(std::istream& file,
-                                                             const CryptoContext<DCRTPoly>& context) {
+GeneratedQ54Plan read_generated_q54_k4_plan(std::istream& file, const CryptoContext<DCRTPoly>& context) {
     check_generated_q54_k4_context(context);
+    check_q54_modeled_attention_profile(context);
     require_no_evaluation_keys();
-    auto bytes = read_generated_payload(file, q54_k4_sealed_bytes, q54_k4_sealed_pin,
+    auto bytes = read_generated_payload(file, q54_k4_sealed_bytes, digest_hex(q54_k4_sealed_digest),
                                         "generated sealed K4 Q54 provider plan pin differs");
     Q54PlanBuffer buffer(bytes);
     std::istream wire(&buffer);

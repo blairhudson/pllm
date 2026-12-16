@@ -1,11 +1,11 @@
 pllm::openfhe::RecordDigest check_q54_private_delayed_admission(const CryptoContext<DCRTPoly>& context,
-                                                              const std::string& tag) {
+                                                              const std::string& tag, Q54RoleProfile role) {
     constexpr auto invalid = "generated Q54 private delayed attention requires full fourfold with diagnostics alone";
-    const auto binding = q54_private_delayed_admission_binding(false, true, false, false, true, false);
+    const auto binding = q54_admission_binding(false, true, false, false, true, false, role);
     for (unsigned tuple = 0; tuple < 64; ++tuple) {
         const auto mode = [&](unsigned bit) { return (tuple & (1U << bit)) != 0; };
         const auto bind = [&] {
-            return q54_private_delayed_admission_binding(mode(0), mode(1), mode(2), mode(3), mode(4), mode(5));
+            return q54_admission_binding(mode(0), mode(1), mode(2), mode(3), mode(4), mode(5), role);
         };
         if (tuple == ((1U << 1) | (1U << 4))) {
             require(bind() == binding, "wrong private delayed Q54 admission tuple");
@@ -13,17 +13,25 @@ pllm::openfhe::RecordDigest check_q54_private_delayed_admission(const CryptoCont
             expect_refusal(context, invalid, bind);
         }
     }
-    const auto& epoch = generated_q54_epoch(false, false, true, false, true);
-    require(&epoch == &q54_private_delayed_epoch && epoch.admit == 127 && epoch.bound == 126 &&
-                static_cast<unsigned char>(binding.front()) == 8,
-            "wrong private delayed Q54 admission route");
+    const bool refined = role == Q54RoleProfile::RefinedK4Pre64;
+    const auto& epoch = generated_q54_epoch(false, false, true, false, role);
+    const auto other_role = refined ? Q54RoleProfile::DelayedK1 : Q54RoleProfile::RefinedK4Pre64;
+    const auto& other_private_epoch = generated_q54_epoch(false, false, true, false, other_role);
     const auto challenged = binding + std::string(32, 'c');
     const auto legacy = q54_admission_binding(false, true, false, false, true);
+    const std::string expected_pin = refined ? "5fbca9e65fca10b78efd2cd6ab5c5c297c99cd5a74065704300edfac809e965c"
+                                            : legacy.substr(1, 64);
+    const auto expected_domain = refined ? "pllm/openfhe/q54-private-refined-k4-pre64-admission/v1:"
+                                         : "pllm/openfhe/q54-private-delayed-attention-admission/v1:";
+    require(epoch.admit == (refined ? 117 : 127) && epoch.bound == (refined ? 116 : 126) &&
+                binding == std::string(1, refined ? '\x0a' : '\x08') + expected_domain + expected_pin + legacy.substr(65),
+            "wrong private delayed Q54 admission route");
     // Use the parser's actual common prefix with a stand-in for its local
     // phase trace. No provider plan is needed to test offer isolation.
     const auto parser_only = q54_delayed_parser_admission_prefix() + std::string(256, 't');
-    for (const auto& arm :
-         {std::make_pair(&q54_fourfold_epoch, legacy), std::make_pair(&q54_delayed_epoch, parser_only)}) {
+    for (const auto& arm : {std::make_pair(&q54_fourfold_epoch, legacy), std::make_pair(&q54_delayed_epoch, parser_only),
+                            std::make_pair(&other_private_epoch,
+                                q54_admission_binding(false, true, false, false, true, false, other_role))}) {
         const auto* other_epoch = arm.first;
         const auto& other = arm.second;
         const auto other_offer = other + std::string(32, 'c');
@@ -288,23 +296,24 @@ void check_q54_delayed_stage_refusals(const CryptoContext<DCRTPoly>& context, co
 
 void check_q54_private_delayed_reply(const CryptoContext<DCRTPoly>& context) {
     using namespace pllm::openfhe;
+    constexpr auto role = Q54RoleProfile::DelayedK1;
     const std::string tag(32, 'a');
-    const auto session = check_q54_private_delayed_admission(context, tag);
+    const auto session = check_q54_private_delayed_admission(context, tag, role);
     const auto digests = check_q54_delayed_request_frames(context, tag);
     ReplyTranscript::Inputs inputs{};
     for (uint32_t phase = 0; phase < inputs.size(); ++phase) {
         const auto& [source, skip] = digests[phase];
         inputs[phase] = bind_q54_reply_inputs(source, skip);
     }
-    const auto transcript = q54_reply_transcript(context, session, tag, false, false, true, false, true);
+    const auto transcript = q54_reply_transcript(context, session, tag, false, false, true, false, role);
     const auto legacy = q54_reply_transcript(context, session, tag, false, false, true);
     auto replay_session = session;
     replay_session.back() ^= 1;
     require(transcript.frame_count() == 9 && transcript.bytes() == (192ULL << 20) + 72 &&
                 transcript.root() != legacy.root() &&
-                transcript.root() != q54_reply_transcript(context, replay_session, tag, false, false, true, false, true).root() &&
+                transcript.root() != q54_reply_transcript(context, replay_session, tag, false, false, true, false, role).root() &&
                 transcript.root() != q54_reply_transcript(context, session, std::string(32, 'b'),
-                                                          false, false, true, false, true).root() &&
+                                                          false, false, true, false, role).root() &&
                 inputs[0] != inputs[1] && inputs[0] != inputs[2] && inputs[1] != inputs[2],
             "wrong private delayed Q54 transcript geometry, domain or phase binding");
     {

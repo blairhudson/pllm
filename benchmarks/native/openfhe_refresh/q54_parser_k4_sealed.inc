@@ -168,17 +168,148 @@ void check_q54_k4_retained_plan(const GeneratedQ54Plan& plan, const char* path,
     }
 }
 
+void check_q54_k4_prefix_binding(GeneratedQ54Plan& plan, const CryptoContext<DCRTPoly>& context) {
+    constexpr auto role = Q54RoleProfile::RefinedK4Pre64;
+    const std::string tag(32, 'a');
+    Q54RmsAudit audit(context, tag, q54_modeled_rms_profile(role));
+    expect_refusal(context, "wrong Q54 modeled prefix profile or phase", [&] {
+        begin_q54_modeled_prefix(context, tag, Q54RoleProfile::DelayedK1, audit, plan, 0);
+    });
+    plan.attention_profile = Q54AttentionProfile::LegacyK1;
+    expect_refusal(context, "wrong Q54 modeled prefix profile or phase", [&] {
+        begin_q54_modeled_prefix(context, tag, role, audit, plan, 0);
+    });
+    plan.attention_profile = Q54AttentionProfile::RefinedPre64;
+    expect_refusal(context, "wrong Q54 RMS rounding phase order", [&] {
+        begin_q54_modeled_prefix(context, tag, role, audit, plan, 1);
+    });
+    auto& norm = plan.normalization[0];
+    auto& dense = plan.qkv[0];
+    auto& gamma = norm.steps.back().coefficients;
+    const auto gamma_word = gamma.front();
+    gamma.front() += 0.125;
+    expect_refusal(context, "wrong Q54 RMS rounding gamma or V route", [&] {
+        begin_q54_modeled_prefix(context, tag, role, audit, plan, 0);
+    });
+    gamma.front() = gamma_word;
+    const auto diagonal_word = dense.diagonals.front();
+    dense.diagonals.front() += 0.125;
+    expect_refusal(context, "wrong Q54 RMS rounding gamma or V route", [&] {
+        begin_q54_modeled_prefix(context, tag, role, audit, plan, 0);
+    });
+    dense.diagonals.front() = diagonal_word;
+    --norm.steps.back().towers;
+    expect_refusal(context, "wrong Q54 modeled prefix RMS terminal or QKV extent", [&] {
+        begin_q54_modeled_prefix(context, tag, role, audit, plan, 0);
+    });
+    ++norm.steps.back().towers;
+    const auto bound = begin_q54_modeled_prefix(context, tag, role, audit, plan, 0);
+    require(bound.phase == 0 && &bound.audit == &audit && audit.profile() == Q54RmsProfile::GeneratedK4,
+            "wrong sealed K4 Q54 prefix binding");
+    expect_refusal(context, "wrong Q54 RMS rounding bound phase", [&] {
+        audit.require_phase(context, std::string(32, 'b'), 0, gamma);
+    });
+    expect_refusal(context, "incomplete Q54 RMS rounding phase", [&] { audit.finish_phase(); });
+    expect_refusal(context, "incomplete Q54 RMS rounding audit", [&] { audit.finish(); });
+}
+
+void check_q54_k4_role_binding(const CryptoContext<DCRTPoly>& context) {
+    constexpr auto k4 = Q54RoleProfile::RefinedK4Pre64;
+    constexpr auto k1 = Q54RoleProfile::DelayedK1;
+    const std::string tag(32, 'a');
+    const auto session = check_q54_private_delayed_admission(context, tag, k4);
+    const auto transcript = q54_reply_transcript(context, session, tag, false, false, true, false, k4);
+    const auto legacy = q54_reply_transcript(context, session, tag, false, false, true, false, k1);
+    const auto expected = pllm::openfhe::ReplyTranscript::with_residual(
+        "pllm/openfhe/q54-private-refined-k4-pre64-reply/v1:"
+        "5fbca9e65fca10b78efd2cd6ab5c5c297c99cd5a74065704300edfac809e965c" + digest_hex(session),
+        tag, {ciphertext_basis(context, 20), ciphertext_basis(context, 10), ciphertext_basis(context, 2)});
+    require(transcript.frame_count() == 9 && transcript.bytes() == legacy.bytes() &&
+                transcript.root() == expected.root() && transcript.root() != legacy.root(),
+            "wrong sealed K4 Q54 reply transcript");
+    const pllm::openfhe::ReplyTranscript::Inputs inputs{session, session, session};
+    {
+        OwnedProbeFd receive(q54_delayed_fixture_reader([&](std::ostream& reply) {
+            auto writer = transcript;
+            const std::array<char, 65536> zeros{};
+            for (uint32_t index = 0; index < writer.frame_count(); ++index) {
+                writer.write(reply, index, inputs[index / 3], [&](std::ostream& frame, uint32_t) {
+                    for (auto remaining = writer.frame_bytes(index); remaining > 0;) {
+                        const auto size = std::min<uint64_t>(remaining, zeros.size());
+                        frame.write(zeros.data(), size);
+                        remaining -= size;
+                    }
+                });
+            }
+            writer.write_commit(reply);
+        }));
+        pllm::openfhe::PipeInputBuffer buffer(receive.get());
+        std::istream reply(&buffer);
+        bool accepted = false;
+        bool decoded = false;
+        expect_refusal(context, "private reply commit mismatch", [&] {
+            stage_generated_q54_reply(reply, legacy, inputs, [&] { accepted = true; },
+                [&](std::istream&, uint32_t) {
+                    decoded = true;
+                    return std::vector<double>(refresh_slots);
+                }, true);
+        });
+        require(!accepted && !decoded, "cross-profile Q54 reply reached acceptance or decode");
+    }
+
+    std::istringstream short_fixture;
+    OwnedProbeFd send(-1), receive(-1);
+    Q54DecodeDiagnostics diagnostics{};
+    expect_refusal(context, "generated Q54 client fixture pin differs", [&] {
+        generated_q54_client(short_fixture, send, receive, false, &diagnostics, false, false, true, false, k4);
+    });
+
+    constexpr auto raw = Q54Custody::Kind::RawKv;
+    const auto binding = q54_role_custody_binding(k4, false, tag, 0, raw);
+    const auto old_binding = q54_role_custody_binding(k1, false, tag, 0, raw);
+    require(binding.plan == q54_k4_sealed_digest && old_binding.plan == q54_generated_plan_digest &&
+                binding.source_prefix == 4 && binding.target_prefix == 5 &&
+                q54_role_custody_binding(k4, false, tag, 2, Q54Custody::Kind::Residual).plan == binding.plan,
+            "wrong sealed K4 Q54 custody binding");
+    Q54Custody slot(context, binding, raw);
+    const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const auto make_raw = [&](uint32_t towers) {
+        auto value = synthetic_q54_operand(context, tag, towers);
+        value->SetNoiseScaleDeg(2);
+        value->SetScalingFactor(params->GetScalingFactorRealBig(q54_source_towers - towers));
+        return value;
+    };
+    slot.seal_raw_kv(make_raw(44), make_raw(25));
+    expect_refusal(context, "Q54 custody binding differs", [&] { slot.take_raw_kv(old_binding); });
+    expect_refusal(context, "wrong, empty or spent Q54 custody load", [&] { slot.take_raw_kv(binding); });
+}
+
 void check_q54_k4_sealed_parser(const char* path, const CryptoContext<DCRTPoly>& context) {
+    constexpr auto role = Q54RoleProfile::RefinedK4Pre64;
+    const auto read_role_plan = [&](std::istream& wire, const CryptoContext<DCRTPoly>& crypto) {
+        return read_generated_q54_role_plan(wire, crypto, false, false, false, true, false, role);
+    };
     check_no_keys(context);
+#ifdef __APPLE__
+    {
+        OwnedProbeFd file(open(path, O_RDONLY));
+        require_generated_q54_plan_fd(file.get(), false, role);
+        expect_refusal(context, "invalid generated Q54 provider plan length or offset", [&] {
+            require_generated_q54_plan_fd(file.get(), false, Q54RoleProfile::DelayedK1);
+        });
+    }
+#endif
     {
         auto file = open_fixture(path);
         expect_refusal(context, "wrong sealed K4 Q54 context or ordered basis",
-                       [&] { read_generated_q54_k4_plan(file, {}); });
+                       [&] { read_role_plan(file, {}); });
         require(file.tellg() == std::streampos(0), "sealed K4 Q54 read before context validation");
-        const auto plan = read_generated_q54_k4_plan(file, context);
+        auto plan = read_role_plan(file, context);
         require(file.eof() && !file.bad(), "sealed K4 Q54 reader did not consume exact EOF");
         check_q54_k4_retained_plan(plan, path, context);
+        check_q54_k4_prefix_binding(plan, context);
     }
+    check_q54_k4_role_binding(context);
     check_no_keys(context);
 
     auto file = open_fixture(path);
@@ -196,7 +327,7 @@ void check_q54_k4_sealed_parser(const char* path, const CryptoContext<DCRTPoly>&
         Q54PlanBuffer buffer(bytes);
         std::istream wire(&buffer);
         expect_refusal(context, "generated sealed K4 Q54 provider plan pin differs",
-                       [&] { read_generated_q54_k4_plan(wire, context); });
+                        [&] { read_role_plan(wire, context); });
     };
     constexpr auto header = sizeof(q54_k4_sealed_manifest);
     constexpr auto phase = q54_k4_header_bytes;
@@ -258,5 +389,7 @@ void check_q54_k4_sealed_parser(const char* path, const CryptoContext<DCRTPoly>&
     }
     Q54PlanBuffer buffer(bytes);
     std::istream legacy(&buffer);
-    expect_refusal(context, "generated Q54 provider plan pin differs", [&] { read_generated_q54_plan(legacy, context); });
+    expect_refusal(context, "generated Q54 provider plan pin differs", [&] {
+        read_generated_q54_role_plan(legacy, context, false, false, false, true, false, Q54RoleProfile::DelayedK1);
+    });
 }
