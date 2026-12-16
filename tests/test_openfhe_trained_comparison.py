@@ -247,8 +247,59 @@ def test_planning_quote_refuses_before_scratch_or_checkpoint(tmp_path, admitted_
         trained._run_trained_k4_comparison(SNAPSHOT, "probe", tmp_path / "absent", expected_source_sha256="a" * 64)
 
 
+@pytest.fixture
+def serial_control(admitted_darwin):
+    memory = trained.upstream._k4_delayed_memory_prequote(wan=False)
+    return {
+        "evaluator_threads": 1,
+        "admission_estimate": {
+            "evaluator_threads": 1, "memory": memory,
+            "pins": {"clear_sha256": trained.upstream._RESCALED_RMS_CLEAR_PLAN,
+                     "operand_sha256": trained.upstream._GENERATED_OPERAND,
+                     "provider": list(trained.upstream._RESCALED_RMS_PROVIDER_PIN),
+                     "fixture": list(trained.upstream._CLIENT_PIN)},
+        },
+        "resource_quote": memory,
+        "resource_policy": {
+            "policy": trained.continuation.ckks_resource_policy(memory).to_spec(),
+            "sampled_peak_aggregate_rss_bytes": memory["rss_basis_bytes"],
+            "first_failure": None, "cleanup_errors": [],
+            "minimum_available_bytes": memory["host_reserve_bytes"],
+            "maximum_swap_used_growth_bytes": 0, "maximum_swapout_growth_bytes": 0,
+        },
+        "comparison_pass": True, "terminal_numeric_pass": True, "residual_below_0_001": True,
+        "decoded_residuals": [{"position": pos, "l2_upper": 1e-7} for pos in range(6)],
+        "decoded_terminals": [
+            {"prefix": prefix, "rows": rows, "checked_terminal_slots": 8192, "numeric_pass": True}
+            for prefix, rows in ((4, 4), (5, 1), (6, 1))
+        ],
+    }
+
+
+@pytest.mark.parametrize("field,value", [
+    ("evaluator_threads", 4), ("wan_emulation", {}), ("comparison_pass", False),
+    ("decoded_residuals", []), ("decoded_terminals", []),
+    ("decoded_residuals", [{"position": pos, "l2_upper": 0.001} for pos in range(6)]),
+    ("resource_policy.minimum_available_bytes", (1 << 30) - 1),
+    ("resource_policy.maximum_swapout_growth_bytes", 4096), ("resource_policy.cleanup_errors", ["exit"]),
+    ("resource_policy.sampled_peak_aggregate_rss_bytes", True),
+    ("resource_policy.sampled_peak_aggregate_rss_bytes", 5_624_561_665),
+    ("admission_estimate.pins.clear_sha256", "a" * 64), ("admission_estimate.pins.provider", []),
+])
+def test_serial_qualification_rejects_wrong_control(serial_control, field, value):
+    plan = {"wan": False, "evaluator_threads": 1,
+            "phases": {"live_through_assessment": serial_control["resource_quote"]}}
+    target = serial_control
+    *path, key = field.split(".")
+    for part in path:
+        target = target[part]
+    target[key] = value
+    with pytest.raises(ValueError, match="trained K4 requires"):
+        trained._serial_qualification_quote(plan, serial_control)
+
+
 @pytest.mark.parametrize("fail_client", [False, True], ids=["success", "client-launch-failure"])
-def test_supervised_k4_serial_handoff(tmp_path, sparse_k4_snapshot, admitted_darwin, monkeypatch, fail_client):
+def test_supervised_k4_serial_handoff(tmp_path, sparse_k4_snapshot, serial_control, monkeypatch, fail_client):
     """Real sparse replay, private plan and pipes; stand in for both encrypted roles."""
     snapshot, _, pin, _ = sparse_k4_snapshot
     _pin_sparse_checkpoint(snapshot, monkeypatch)
@@ -256,7 +307,6 @@ def test_supervised_k4_serial_handoff(tmp_path, sparse_k4_snapshot, admitted_dar
     scratch.mkdir()
     prepared, records, descriptors = [], [], []
     prepare = trained._prepare_trained_k4_comparison
-    price = trained.trained_k4_admission_quote
     monkeypatch.setenv("PLLM_K4_SNAPSHOT", str(snapshot))
     monkeypatch.setenv("PLLM_K4_SOURCE_SHA256", pin)
 
@@ -309,10 +359,10 @@ def test_supervised_k4_serial_handoff(tmp_path, sparse_k4_snapshot, admitted_dar
     monkeypatch.setattr(trained, "_prepare_trained_k4_comparison", capture)
     monkeypatch.setattr(trained.ExecutionResourceScope, "launch", launch)
     monkeypatch.setattr(trained.roles, "_q54_duplex", duplex)
-    monkeypatch.setattr(trained, "trained_k4_admission_quote", lambda c: dict(price(c), admission_eligible=True))
 
     def run():
-        return trained._run_trained_k4_comparison(snapshot, "probe", scratch, expected_source_sha256=pin)
+        return trained._run_trained_k4_comparison(snapshot, "probe", scratch, expected_source_sha256=pin,
+                                                  generated_control=serial_control)
 
     if fail_client:
         with pytest.raises(OSError, match="client launch failed"):
@@ -320,7 +370,9 @@ def test_supervised_k4_serial_handoff(tmp_path, sparse_k4_snapshot, admitted_dar
     else:
         report = run()
         assert report["comparison_pass"] and report["clear_replay"]["checked_terminal_slots"] == 24576
-        assert "live_through_assessment" in report["resource_quote"]["phases"]
+        quote = report["resource_quote"]
+        assert quote["approved_generated_peak_bytes"] == quote["phases"]["live_through_assessment"]["rss_basis_bytes"]
+        assert quote["launch_available_bytes"] == trained.trained_k4_serial_prequote()["launch_available_bytes"]
         assert pin not in json.dumps(report) and str(snapshot) not in json.dumps(report)
     assert len(records) == 2 and not list(scratch.iterdir())
     assert prepared[0]._launch_admission is None

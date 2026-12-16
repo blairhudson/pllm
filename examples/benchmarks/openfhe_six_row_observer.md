@@ -446,8 +446,14 @@ estimate includes the split and 25% margin. No native role runs in this check.
 
 The serial supervisor prices the fixed geometry before constructing the
 generated candidate. It rejects any difference from the sealed estimate
-or a planning-only quote before scratch or checkpoint access. The handoff
-test substitutes admission and both roles
+or a planning-only quote before scratch or checkpoint access. For one
+parent-released qualification, supply `generated_control` from the supervised
+local K4 run on the same serial probe. The parent owns provenance; the runner
+checks profile pins, serial execution, six residuals, all terminal phases,
+resource policy and clean retirement. The sampled peak must fit the
+5,624,561,664-byte RSS basis. Keep the full trained estimate and a single
+2,700-second deadline through publication. This does not grant general
+admission. The handoff test substitutes a control report and both roles
 for a sparse BF16 fixture. It exercises the real checkpoint reader, clear
 replay, unlinked provider plan, separate one-use launch pipes, result
 assessment and cleanup, including a failed client launch. Measure the

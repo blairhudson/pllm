@@ -133,13 +133,55 @@ def _private_plan(scratch_fd, resources):
             yield writer, close_writer, reader
 
 
-def _run_trained_k4_comparison(checkpoint, probe, scratch_path, *, expected_source_sha256):
-    """Local, serial measurement. Only aggregate results leave supervision."""
+def _serial_qualification_quote(plan, control):
+    """Use the parent's supervised local control for one qualification run."""
+    if control is None:
+        raise ValueError("trained K4 planning estimate cannot authorize native execution")
+    memory = upstream._k4_delayed_memory_prequote(wan=False)
+    admission = control["admission_estimate"]
+    pins = admission["pins"]
+    samples = control["resource_policy"]
+    peak = samples["sampled_peak_aggregate_rss_bytes"]
+    if (plan["wan"] is not False or plan["evaluator_threads"] != 1
+            or "wan_emulation" in control
+            or any(type(report.get("evaluator_threads")) is not int or report["evaluator_threads"] != 1
+                   for report in (control, admission))
+            or pins["clear_sha256"] != upstream._RESCALED_RMS_CLEAR_PLAN
+            or pins["operand_sha256"] != upstream._GENERATED_OPERAND
+            or tuple(pins["provider"]) != upstream._RESCALED_RMS_PROVIDER_PIN
+            or tuple(pins["fixture"]) != upstream._CLIENT_PIN
+            or admission["memory"] != memory or control["resource_quote"] != memory
+            or samples["policy"] != continuation.ckks_resource_policy(memory).to_spec()
+            or samples["first_failure"] is not None or samples["cleanup_errors"]
+            or samples["minimum_available_bytes"] < memory["host_reserve_bytes"]
+            or samples["maximum_swap_used_growth_bytes"] != 0 or samples["maximum_swapout_growth_bytes"] != 0):
+        raise ValueError("trained K4 requires a clean supervised local serial K4 control")
+    terminals = control["decoded_terminals"]
+    residuals = control["decoded_residuals"]
+    if (control["comparison_pass"] is not True or control["terminal_numeric_pass"] is not True
+            or control["residual_below_0_001"] is not True
+            or tuple(row["position"] for row in residuals) != observer.POSITIONS
+            or any(not 0 <= row["l2_upper"] < float(observer.RADIUS) for row in residuals)
+            or tuple((t["rows"], t["prefix"]) for t in terminals) != continuation.TWO_DECODE_SHAPES
+            or any(t["numeric_pass"] is not True or t["checked_terminal_slots"] != 2 * upstream.SLOTS
+                   for t in terminals)):
+        raise ValueError("trained K4 requires a passing generated comparison")
+    # Keep the full trained payload and margin above the measured control.
+    # A larger basis needs a new prequote, not an in-place budget increase.
+    if type(peak) is not int or not 0 < peak <= plan["phases"]["live_through_assessment"]["rss_basis_bytes"]:
+        raise ValueError("trained K4 requires a qualified serial generated peak within the RSS basis")
+    return dict(plan, scope="trained layer-0 K4 PRE64 4/1/1 local serial qualification",
+                approved_generated_peak_bytes=peak)
+
+
+def _run_trained_k4_comparison(checkpoint, probe, scratch_path, *, expected_source_sha256,
+                               generated_control=None):
+    """One parent-released local measurement. Only aggregates leave supervision."""
     prequote = trained_k4_serial_prequote()
     policy = _priced_policy(prequote)
     quote = {}
     started = monotonic()
-    deadline = started + 600
+    deadline = started + 2700
 
     def measure(resources):
         work = resources.child_work_deadline(deadline)
@@ -151,13 +193,12 @@ def _run_trained_k4_comparison(checkpoint, probe, scratch_path, *, expected_sour
         _require_trained_admission(resources, policy, work, prequote)
         check()
         # Price the pinned generated geometry, then retire it before checkpoint I/O.
-        quote.update(trained_k4_admission_quote(upstream._checked_generated_candidate(
+        plan_quote = trained_k4_admission_quote(upstream._checked_generated_candidate(
             *upstream._generated_composition_operands(), rms_rescale=4, check_work=check,
-        )))
-        if any(quote[key] != value for key, value in prequote.items()):
+        ))
+        if any(plan_quote[key] != value for key, value in prequote.items()):
             raise ValueError("trained K4 comparison differs from the serial prequote")
-        if quote["admission_eligible"] is not True:
-            raise ValueError("trained K4 planning estimate cannot authorize native execution")
+        quote.update(_serial_qualification_quote(plan_quote, generated_control))
         scratch = quote["scratch"]
         floor = scratch["minimum_free_bytes_after_staging"]
         with roles._generated_q54_scratch(scratch_path, resources) as fd:
