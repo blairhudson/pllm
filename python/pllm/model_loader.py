@@ -474,6 +474,11 @@ def _reject_unenforced_checkpoint_pin(model: Model) -> None:
         raise ConfigurationError("expected_checkpoint_digest requires replicated PUMA source admission")
 
 
+def _require_local_hf_config(local: Path) -> None:
+    if not local.is_dir() or not (local / "config.json").is_file():
+        raise ModelLoadError("absolute local Hugging Face source requires a directory and config.json")
+
+
 def _resolve_model(
     value: Model | str | Mapping[str, Any],
     *,
@@ -491,8 +496,7 @@ def _resolve_model(
         if absolute_hf or allow_config_only and local.is_dir() and (local / "config.json").is_file():
             # An absolute HF locator is local even if it vanishes between callers.
             # Keep the original Model for manifest/lock association; never retry Hub.
-            if not local.is_dir() or not (local / "config.json").is_file():
-                raise ModelLoadError("absolute local Hugging Face source requires a directory and config.json")
+            _require_local_hf_config(local)
             path = local.resolve()
             if absolute_hf and not allow_config_only:
                 from .runtime.hf_hub import _is_complete_snapshot

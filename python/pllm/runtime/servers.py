@@ -1833,6 +1833,12 @@ class LocalTopology:
                 if self._privacy_mode == "fss_public":
                     self._source_pins = dict(source.snapshot_pins)
                 del source
+            elif self._role_ids and self._model.kind == "huggingface" and Path(self._model.source).is_absolute():
+                # Ordinary roles load their own checkpoints. Reject vanished local
+                # sources before spawning, without importing weights in the parent.
+                from pllm.model_loader import _require_local_hf_config
+
+                _require_local_hf_config(Path(self._model.source))
             if self._model.kind == "tiny":
                 from pllm.model_loader import resolve_model
 
