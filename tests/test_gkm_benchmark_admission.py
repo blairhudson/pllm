@@ -365,7 +365,7 @@ def test_decoder_benchmark_options_keep_saved_envelope_before_source(
     monkeypatch.setattr(delegated_source, "admit_source", forbidden)
     experiment = gkm.experiment(budget=ExecutionBudget(
         requests=requests, max_input_tokens=input_tokens, max_new_tokens=output_tokens,
-    )).with_params(pipeline__linear__sharing=sharing)
+    )).with_params(pipeline__components__linear__sharing=sharing)
     # A one-token measurement must neither shrink the saved decoder envelope
     # into capsule bounds nor hide an over-limit saved budget.
     if admitted:
