@@ -1,6 +1,7 @@
 from dataclasses import fields, is_dataclass, replace
 from errno import EBADF
 from gc import get_referents
+from hashlib import file_digest
 import json
 import os
 from pathlib import Path
@@ -194,14 +195,45 @@ def _observe_offline_retirement(monkeypatch, snapshot, handoff_quote):
     return handoffs
 
 
-def test_supervised_k4_replay_from_sparse_bf16_snapshot(tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch):
-    """Exercise descriptor binding, numerical replay and actual offline handoff."""
+@pytest.fixture
+def sparse_k4_snapshot(tmp_path, pinned_sparse_source):
     shard, header_size = pinned_sparse_source()
     snapshot = tmp_path / trained.continuation.CHECKPOINT_REVISION
     snapshot.mkdir()
     (snapshot / shard.name).symlink_to(shard.resolve())
     (tmp_path / "config.json").rename(snapshot / "config.json")
     pin, gamma_offset = _write_sparse_bf16_operands(shard, header_size)
+    return snapshot, shard, pin, gamma_offset
+
+
+def test_k4_independent_source_lock(sparse_k4_snapshot, admitted_darwin, monkeypatch):
+    snapshot, shard, expected, _ = sparse_k4_snapshot
+    lock = Path(__file__).resolve().parents[1] / "docs/evidence/orthogonal-frontier-qwen25-source-lock.json"
+    retained = json.loads(lock.read_text())
+    assert retained["revision"] == snapshot.name
+    assert retained["sha256"] == trained._CHECKPOINT_PINS
+    pins = {}
+    for name in trained._CHECKPOINT_PINS:
+        with (snapshot / name).open("rb") as stream:
+            pins[name] = file_digest(stream, "sha256").hexdigest()
+    monkeypatch.setattr(trained, "_CHECKPOINT_PINS", pins)
+    monkeypatch.setenv("PLLM_K4_SOURCE_SHA256", "0" * 64)
+    assert trained.verified_k4_operand_pin(snapshot) == expected
+    # An unselected layer change leaves the 13 operand slices alone.
+    with shard.open("r+b") as stream:
+        stream.seek(-1, os.SEEK_END)
+        stream.write(b"\x01")
+    with pytest.raises(ValueError, match="model.safetensors differs from source lock"):
+        trained.verified_k4_operand_pin(snapshot)
+    with (snapshot / "config.json").open("ab") as stream:
+        stream.write(b" ")
+    with pytest.raises(ValueError, match="config.json differs from source lock"):
+        trained.verified_k4_operand_pin(snapshot)
+
+
+def test_supervised_k4_replay_from_sparse_bf16_snapshot(tmp_path, sparse_k4_snapshot, admitted_darwin, monkeypatch):
+    """Exercise descriptor binding, numerical replay and actual offline handoff."""
+    snapshot, shard, pin, gamma_offset = sparse_k4_snapshot
 
     suite = trained.trained_k4_clear_checks(snapshot, expected_source_sha256=pin)
     check, = suite.checks

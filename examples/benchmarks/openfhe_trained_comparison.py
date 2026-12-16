@@ -4,6 +4,7 @@ from dataclasses import replace
 from math import isfinite
 import os
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 
 from examples.benchmarks import openfhe_ckks_continuation as continuation
@@ -15,7 +16,14 @@ from examples.benchmarks.openfhe_trained_admission import trained_k4_clear_quote
 from pllm._benchmark_contract import BenchmarkResourcePolicy
 from pllm.metrics import BenchmarkChecks, SupervisedCheck
 from pllm.runtime._fss_resource_policy import trained_resource_policy
-from pllm.runtime.benchmark_resources import ExecutionResourceScope
+from pllm.runtime.benchmark_resources import ExecutionResourceScope, supervise_benchmark
+
+
+# Independently retained docs/evidence/orthogonal-frontier-qwen25-source-lock.json.
+_CHECKPOINT_PINS = {
+    "config.json": "18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45",
+    "model.safetensors": "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe",
+}
 
 
 def _require_trained_admission(resources, admitted_policy, work_deadline):
@@ -37,19 +45,8 @@ def _require_trained_admission(resources, admitted_policy, work_deadline):
         raise ValueError("trained Q54 K4 comparison requires a work deadline within supervision")
 
 
-def _prepare_trained_k4_comparison(
-    checkpoint, *, expected_source_sha256=None, resources=None, admitted_policy=None, work_deadline=None,
-):
-    """Return a private offline comparison and the existing aggregate clear report.
-
-    The caller owns admission and publication under the shared supervisor.
-    Supply the approved policy and an independently pinned layer-0 operand
-    digest before any checkpoint I/O. A revision directory alone is not
-    content authentication. The returned comparison has no launch admission.
-    """
+def _checkpoint_work(checkpoint, resources, admitted_policy, work_deadline):
     _require_trained_admission(resources, admitted_policy, work_deadline)
-    if not source._is_sha256(expected_source_sha256) or expected_source_sha256 == upstream._GENERATED_OPERAND:
-        raise ValueError("trained Q54 K4 comparison requires an independent trained source digest")
     if (not isinstance(checkpoint, Path) or not checkpoint.is_absolute() or ".." in checkpoint.parts
             or checkpoint.name != continuation.CHECKPOINT_REVISION):
         raise ValueError("trained Q54 K4 comparison requires the absolute pinned local snapshot")
@@ -64,6 +61,38 @@ def _prepare_trained_k4_comparison(
     check_work()
     resources.observe(launch=True, _deadline=work_deadline)
     check_work()
+    return check_work
+
+
+def verified_k4_operand_pin(checkpoint: Path) -> str:
+    """Independent source preparation. Release the private pin only after retirement."""
+    policy = trained_resource_policy()
+    quote = trained_k4_clear_quote()["phases"]["checkpoint"]
+    if quote["estimated_peak_rss_with_margin_bytes"] > policy.aggregate_rss_bytes:
+        raise ValueError("trained K4 source verification exceeds the sampled RSS budget")
+    deadline = monotonic() + 600
+
+    def measure(resources):
+        check = _checkpoint_work(checkpoint, resources, policy, resources.work_deadline(deadline))
+        staged = continuation._trained_weights(checkpoint, SimpleNamespace(check=check),
+                                               checkpoint_pins=_CHECKPOINT_PINS)
+        check()
+        pin = source.descriptor_operand_digest(staged)
+        if pin == upstream._GENERATED_OPERAND:
+            raise ValueError("expected trained K4 operands")
+        check()
+        return {"pin": pin}
+
+    return supervise_benchmark(measure, policy, quote=quote, deadline=deadline)["pin"]
+
+
+def _prepare_trained_k4_comparison(
+    checkpoint, *, expected_source_sha256=None, resources=None, admitted_policy=None, work_deadline=None,
+):
+    """Bind one supervised offline comparison to an independently prepared operand pin."""
+    if not source._is_sha256(expected_source_sha256) or expected_source_sha256 == upstream._GENERATED_OPERAND:
+        raise ValueError("trained Q54 K4 comparison requires an independent trained source digest")
+    check_work = _checkpoint_work(checkpoint, resources, admitted_policy, work_deadline)
     # The bounded reader calls this check during I/O, including descriptor
     # identity verification. Use the same deadline during clear replay.
     staged = continuation._trained_weights(checkpoint, SimpleNamespace(check=check_work))
@@ -107,3 +136,7 @@ def local_clear_checks():
         Path(snapshot) if snapshot else None,
         expected_source_sha256=os.environ.get("PLLM_K4_SOURCE_SHA256"),
     )
+
+
+if __name__ == "__main__":
+    print(verified_k4_operand_pin(Path(os.environ["PLLM_K4_SNAPSHOT"])))

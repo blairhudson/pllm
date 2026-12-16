@@ -403,6 +403,19 @@ The [source lock](../../docs/evidence/orthogonal-frontier-qwen25-source-lock.jso
 pins the config and shard for independent preparation. Neither file hash is
 the operand digest. The check cannot establish its own expected digest.
 
+With `PLLM_K4_SNAPSHOT` set, prepare the pin in a separate supervised
+process before replay:
+
+```sh
+PLLM_K4_SOURCE_SHA256=$(python -m examples.benchmarks.openfhe_trained_comparison) || exit 1
+export PLLM_K4_SOURCE_SHA256
+```
+
+This reads the config and shard in chunks of at most 2 MiB, checking
+the retained checkpoint pins on the same descriptors used for BF16
+extraction. Only the operand pin goes to stdout after successful cleanup.
+The trained resource policy applies to both commands.
+
 After six residual rows and 24,576 terminal slots pass clear replay, the
 split verifies the exact clear wire against the replay digest and rechecks
 the operand and independent skip. The offline check drops the 107,290,887-byte

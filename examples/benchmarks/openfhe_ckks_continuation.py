@@ -301,7 +301,7 @@ def _checkpoint_inventory(checkpoint):
 
 
 @contextmanager
-def _locked_checkpoint_reader(checkpoint, resources, *, require_launch_headroom=False):
+def _locked_checkpoint_reader(checkpoint, resources, *, require_launch_headroom=False, checkpoint_pins=None):
     from pllm.runtime import checkpoint_shards, source_io
 
     def open_source(stack, name, maximum, *, exact=False):
@@ -333,6 +333,14 @@ def _locked_checkpoint_reader(checkpoint, resources, *, require_launch_headroom=
             resources.check()
             return raw
 
+        if checkpoint_pins is not None:
+            # Authenticate the same open file used for slices. Identity checks
+            # span the entire scan, every later read and the final handoff.
+            digest = hashlib.sha256()
+            for offset in range(0, size, CHECKPOINT_READ_LIMIT):
+                digest.update(read_range(offset, min(CHECKPOINT_READ_LIMIT, size - offset)))
+            if digest.hexdigest() != checkpoint_pins[name]:
+                raise ValueError(f"checkpoint {name} differs from source lock")
         return size, read_range, check_identity
 
     resources.check()
@@ -379,14 +387,14 @@ def _locked_checkpoint_reader(checkpoint, resources, *, require_launch_headroom=
         resources.check()
 
 
-def _trained_weights(checkpoint, resources):
+def _trained_weights(checkpoint, resources, *, checkpoint_pins=None):
     if resources is None:
         raise ValueError("trained continuation requires shared resource supervision")
     if checkpoint.name != CHECKPOINT_REVISION:
         raise ValueError(f"expected local snapshot {CHECKPOINT_REVISION}")
     intermediate = 4864
     selected = slice(WIDTH)
-    with _locked_checkpoint_reader(checkpoint, resources) as (config, read):
+    with _locked_checkpoint_reader(checkpoint, resources, checkpoint_pins=checkpoint_pins) as (config, read):
         if config.get("intermediate_size") != intermediate:
             raise ValueError("checkpoint differs from the Qwen intermediate width")
         embeddings, gamma = read_normalization_inputs(read)
