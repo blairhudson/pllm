@@ -1663,13 +1663,22 @@ def _delayed_attention_quote(candidate, *, phase_events=_Q54_DELAYED_SPOOL_EVENT
     return _delayed_spool_quote(_sealed_continuation_quote(candidate), phase_events, assessment_bytes, wan=wan)
 
 
+def _delayed_spool_layout():
+    frame_bytes = _q54_ciphertext_frame_bytes
+    raw_kv = frame_bytes(QKV_TOWERS) + frame_bytes(VALUE_TOWERS + 1)
+    reply_frames = tuple(map(frame_bytes, (RESIDUAL_TOWERS, tail_control.RMS_TOWERS, tail_control.TERMINAL_TOWERS)))
+    return reply_frames, {
+        "raw_kv": raw_kv, "residual": reply_frames[0], "replies": len(TWO_DECODE_SHAPES) * sum(reply_frames),
+    }
+
+
 def _delayed_spool_quote(sealed, phase_events, assessment_bytes, *, wan, rms_rescale=1, parser_extra=0):
     k4 = rms_rescale == 4
-    frame_bytes = _q54_ciphertext_frame_bytes
+    reply_frames, spools = _delayed_spool_layout()
     mib = 1 << 20
     raw_value_towers = VALUE_TOWERS + 1
     raw_pair_towers = QKV_TOWERS + raw_value_towers  # K44/2 + V25/2, each with two polynomials.
-    raw_kv = frame_bytes(QKV_TOWERS) + frame_bytes(raw_value_towers)
+    raw_kv = spools["raw_kv"]
     # Restore overlaps the two reduced queries and both raw appends. The
     # prefix drops overlap the same queries, both originals and either
     # the K clone or the reduced K plus the V clone. Both originals retire
@@ -1679,7 +1688,6 @@ def _delayed_spool_quote(sealed, phase_events, assessment_bytes, *, wan, rms_res
     raw_clone_towers = 2 * SCORE_TOWERS + raw_pair_towers + max(QKV_TOWERS, SCORE_TOWERS + raw_value_towers)
     if 2 * mib * max(raw_restore_towers, raw_clone_towers) > sealed["stage_coefficient_bytes"]["repack"]:
         raise ValueError("generated Q54 delayed raw KV exceeds the repack coefficient reservation")
-    reply_frames = tuple(map(frame_bytes, (RESIDUAL_TOWERS, tail_control.RMS_TOWERS, tail_control.TERMINAL_TOWERS)))
     residual, rms, terminal = reply_frames
     # Custody closes the old KV file before the next seal. A borrowed Q20
     # reply adds bytes to ReplySpool without consuming the sealed skip copy.
@@ -1702,8 +1710,7 @@ def _delayed_spool_quote(sealed, phase_events, assessment_bytes, *, wan, rms_res
             checkpoints[event] = live
         live_by_phase.append({"prefix": prefix, "live_bytes": checkpoints})
     live_peak = max(max(row["live_bytes"].values()) for row in live_by_phase)
-    replies = len(phase_events) * sum(reply_frames)
-    spools = {"raw_kv": raw_kv, "residual": residual, "replies": replies}
+    replies = spools["replies"]
     # Disk depends on the enforced close-before-reuse cadence. Retain the
     # full-file cache allowance across categories regardless of that cadence.
     cache_bytes = sum(spools.values())

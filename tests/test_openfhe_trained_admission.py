@@ -64,7 +64,10 @@ def test_local_quote_prices_checkpoint_handoff_and_live_owners(tiny_generated_sh
     assert quote["checkpoint_revision"] == admission.ckks.CHECKPOINT_REVISION
     assert quote["rows_and_prefixes"] == ((4, 4), (1, 5), (1, 6))
     assert not quote["admission_eligible"]
-    assert "launch_available_bytes" not in quote
+    prequote = admission.trained_k4_serial_prequote()
+    assert {key: quote[key] for key in prequote} == prequote
+    assert quote["file_cache_bytes"] == 988_114_208 + 107_290_887 + 387_973_216 + 9 * (296 << 20)
+    assert quote["launch_available_bytes"] == 7_618_593_785 + quote["file_cache_bytes"] + (1 << 30)
 
     checkpoint, prep, handoff, live = quote["phases"].values()
     assert checkpoint["rss_owner_bytes"]["retained_fp32_slices"] == 1_206_272
@@ -126,6 +129,14 @@ def test_clear_quote_matches_offline_phases_without_native_plan(tiny_generated_s
     monkeypatch.setattr(admission.upstream, "_generated_k4_continuation_quote",
                         lambda *a, **kw: pytest.fail("unexpected native plan"))
     clear = admission.trained_k4_clear_quote()
+    pin = admission.trained_k4_pin_quote()
+    assert pin["rss_owner_bytes"] == clear["phases"]["checkpoint"]["rss_owner_bytes"]
+    for quote in (pin, clear):
+        assert quote["file_cache_bytes"] == 988_114_208
+        assert quote["launch_available_bytes"] == (
+            quote["estimated_peak_rss_with_margin_bytes"] + 988_114_208 + (1 << 30)
+        )
+    assert pin["launch_available_bytes"] < clear["launch_available_bytes"] < full["launch_available_bytes"]
     assert clear["phases"] == {k: full["phases"][k] for k in ("checkpoint", "preparation", "handoff")}
     assert clear["estimated_peak_rss_with_margin_bytes"] == full["phases"]["preparation"][
         "estimated_peak_rss_with_margin_bytes"

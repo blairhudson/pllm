@@ -414,7 +414,26 @@ export PLLM_K4_SOURCE_SHA256
 This reads the config and shard in chunks of at most 2 MiB, checking
 the retained checkpoint pins on the same descriptors used for BF16
 extraction. Only the operand pin goes to stdout after successful cleanup.
-The trained resource policy applies to both commands.
+Run the preview command without `--dry-run` to replay with that pin.
+
+K4 uses the OpenFHE host budget for each command: estimated peak process
+RSS plus 25%, possible full file-cache residency, then 1 GiB reserved for
+the host. The 1 GiB reserve is also the ongoing availability floor. The
+shared FuseFSS defaults (24 GiB launch, 16 GiB ongoing) were fixed floors
+independent of K4 geometry.
+
+| Local operation | RSS with margin (bytes) | Cache (bytes) | Launch availability | Measured peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Checkpoint verification | 824,564,480 | 988,114,208 | 2.69 GiB | 65 MiB |
+| Offline clear replay | 1,450,834,250 | 988,114,208 | 3.27 GiB | 648 MiB |
+| Serial encrypted comparison (planning only) | 7,618,593,785 | 4,276,784,775 | 12.08 GiB | Pending |
+
+Local Darwin measurements used `/usr/bin/time -l` in separate processes
+with `OPENBLAS_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS` and `OMP_NUM_THREADS`
+set to 1. The pinned Qwen2.5-0.5B-Instruct layer-0 replay passed all six
+rows and 24,576 slots, with maximum residual L2 upper bound `8.131e-8`
+(rounded up), sampled peak RSS 679,034,880 bytes and zero swap or swapout
+growth. Peak RSS excludes filesystem cache.
 
 After six residual rows and 24,576 terminal slots pass clear replay, the
 split verifies the exact clear wire against the replay digest and rechecks
@@ -425,8 +444,10 @@ estimate includes the split and 25% margin. No native role runs in this check.
 
 ### Serial trained K4 handoff (qualification pending)
 
-The serial supervisor rejects a planning-only quote before scratch or
-checkpoint access. The handoff test substitutes admission and both roles
+The serial supervisor prices the fixed geometry before constructing the
+generated candidate. It rejects any difference from the sealed estimate
+or a planning-only quote before scratch or checkpoint access. The handoff
+test substitutes admission and both roles
 for a sparse BF16 fixture. It exercises the real checkpoint reader, clear
 replay, unlinked provider plan, separate one-use launch pipes, result
 assessment and cleanup, including a failed client launch. Measure the
@@ -460,9 +481,10 @@ the estimate nor the test process peak measures encrypted role high-water.
   resource publication and finish barriers before releasing a report.
 - Validate the encrypted trained estimate, including one evaluator thread, actual route
   overlap, comparison buffers, 32 MiB staging, 25% margin, the 988,114,208 B
-  checkpoint/cache charge and key-spool cache. The existing 3 GiB scratch
-  floor is a minimum. Keep at least 24 GiB launch and
-  16 GiB ongoing availability, 8 GiB sampled aggregate RSS, normal pressure
+  checkpoint/cache charge, staged provider plan, ciphertext spools and
+  full key-spool cache. The existing 3 GiB scratch floor is a minimum.
+  Enforce the exact 12,969,120,384-byte local launch estimate, 1 GiB
+  ongoing availability, 8 GiB sampled aggregate RSS, normal pressure
   and zero swap growth at 100 ms on Darwin. Keep one absolute deadline for
   work, with bounded retirement and publication. Verify actual capacity and
   successful custody on the exact generated route before proposing trained

@@ -59,6 +59,23 @@ def _phase(basis, rss_owners):
     }
 
 
+def _host_budget(peak_with_margin, *, extra_cache=0):
+    # The verifier scans both files. Budget possible full residency through
+    # replay, separately from the bounded read buffer in process RSS.
+    cache = ckks.CHECKPOINT_BYTES + ckks.CHECKPOINT_CONFIG_LIMIT + extra_cache
+    return {
+        "file_cache_bytes": cache,
+        "host_reserve_bytes": ckks.REFRESH_HOST_RESERVE,
+        "launch_available_bytes": peak_with_margin + cache + ckks.REFRESH_HOST_RESERVE,
+    }
+
+
+def trained_k4_pin_quote():
+    """Only the authenticated reader and operand digest run in this process."""
+    phase = _phase(ckks.GENERATED_PLAN_RSS_BYTES, _checkpoint_owners())
+    return {**phase, **_host_budget(phase["estimated_peak_rss_with_margin_bytes"])}
+
+
 def trained_k4_clear_quote(*, wan=False):
     """Price through offline comparison construction without building a candidate."""
     if ckks.TWO_DECODE_SHAPES != ((4, 4), (1, 5), (1, 6)):
@@ -106,15 +123,35 @@ def trained_k4_clear_quote(*, wan=False):
             "trained_staging_allocator_retention": staging,
         }),
     }
+    peak = max(p["estimated_peak_rss_with_margin_bytes"] for p in phases.values())
     return {
         "scope": "trained layer-0 K4 PRE64 4/1/1 offline clear replay",
         "checkpoint_revision": ckks.CHECKPOINT_REVISION,
         "rows_and_prefixes": ckks.TWO_DECODE_SHAPES,
         "phases": phases,
         "estimated_peak_rss_bytes": max(p["estimated_peak_rss_bytes"] for p in phases.values()),
-        "estimated_peak_rss_with_margin_bytes": max(
-            p["estimated_peak_rss_with_margin_bytes"] for p in phases.values()
-        ),
+        "estimated_peak_rss_with_margin_bytes": peak,
+        **_host_budget(peak),
+    }
+
+
+def trained_k4_serial_prequote():
+    """Price local supervision before materializing the generated candidate."""
+    generated = upstream._k4_delayed_memory_prequote(wan=False)
+    # The generated payload includes file cache. Move it out of RSS before
+    # adding the trained owners and margin. Check against the sealed quote
+    # before opening scratch or checkpoint files.
+    _, spools = upstream._delayed_spool_layout()
+    ciphertext_cache = sum(spools.values())
+    plan_growth = 4 * (upstream._DESCRIPTOR_K4_CLEAR_BYTES - upstream._RESCALED_RMS_CLEAR_BYTES)
+    rss = (generated["rss_basis_bytes"] + generated["payload_allowance_bytes"] - ciphertext_cache
+           + plan_growth + ckks.TRAINED_STAGING_ALLOWANCE + _HANDOFF_REPORT_WORKSPACE
+           + _TRAINED_Q54_LAUNCH_PIPE_BYTES)
+    keys = (len(ckks.ROTATION_KEYS) + 1) * 4 * (upstream.Q + upstream.P) * _MIB
+    peak = rss + refresh_rss_margin(rss)
+    return {
+        "estimated_peak_rss_with_margin_bytes": peak,
+        **_host_budget(peak, extra_cache=upstream._DESCRIPTOR_K4_PROVIDER_BYTES + ciphertext_cache + keys),
     }
 
 
@@ -202,6 +239,9 @@ def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=
         "binding_and_report": handoff["binding_and_report"],
     })
     peak = max(phases.values(), key=lambda phase: phase["estimated_peak_rss_bytes"])
+    # Full key residency is the admission estimate. Cache hints are not a bound.
+    extra_cache = (upstream._DESCRIPTOR_K4_PROVIDER_BYTES + ciphertext_cache
+                   + baseline["key_spool"]["coefficient_bytes_on_disk"])
     return {
         "scope": "trained layer-0 K4 PRE64 4/1/1 planning estimate only",
         "admission_eligible": False,
@@ -217,6 +257,7 @@ def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=
         "reply_staging_bytes_already_in_live_basis": reply_staging,
         "estimated_peak_rss_bytes": peak["estimated_peak_rss_bytes"],
         "estimated_peak_rss_with_margin_bytes": peak["estimated_peak_rss_with_margin_bytes"],
+        **_host_budget(peak["estimated_peak_rss_with_margin_bytes"], extra_cache=extra_cache),
         "scratch": _scratch_quote(baseline, handoff["client_fixture"]),
         # Cache can outlive descriptors or subprocesses. Key-cache estimates
         # give alternatives for verified Darwin cache hints and full residency.

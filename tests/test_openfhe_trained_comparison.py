@@ -14,6 +14,7 @@ import pytest
 
 from examples.benchmarks import openfhe_trained_comparison as trained
 from pllm.metrics import benchmark_check
+from pllm.runtime.benchmark_memory import BenchmarkMemoryError, ResourcePolicyReadings
 from pllm.runtime.safetensors_store import FLOAT_DTYPES
 from test_qwen_bumblebee_trained_key import admitted_darwin, pinned_sparse_source, sparse_staged_source
 
@@ -236,9 +237,13 @@ def test_k4_independent_source_lock(sparse_k4_snapshot, admitted_darwin, monkeyp
         trained.verified_k4_operand_pin(snapshot)
 
 
-def test_planning_quote_refuses_before_scratch_or_checkpoint(tmp_path, admitted_darwin, monkeypatch):
+@pytest.mark.parametrize("drift", [False, True])
+def test_planning_quote_refuses_before_scratch_or_checkpoint(tmp_path, admitted_darwin, monkeypatch, drift):
     monkeypatch.setattr(trained, "_prepare_trained_k4_comparison", Mock(side_effect=AssertionError("checkpoint I/O")))
-    with pytest.raises(ValueError, match="planning estimate cannot authorize"):
+    if drift:
+        price = trained.trained_k4_serial_prequote
+        monkeypatch.setattr(trained, "trained_k4_serial_prequote", lambda: dict(price(), file_cache_bytes=0))
+    with pytest.raises(ValueError, match="serial prequote" if drift else "planning estimate cannot authorize"):
         trained._run_trained_k4_comparison(SNAPSHOT, "probe", tmp_path / "absent", expected_source_sha256="a" * 64)
 
 
@@ -367,7 +372,7 @@ def test_supervised_k4_replay_from_sparse_bf16_snapshot(tmp_path, sparse_k4_snap
 
 @pytest.fixture
 def binding_call(monkeypatch):
-    policy = trained.trained_resource_policy()
+    policy = trained._priced_policy(trained.trained_k4_clear_quote())
     # Exercise the admission predicates without opening a real resource scope.
     scope = object.__new__(trained.ExecutionResourceScope)
     scope.policy = policy
@@ -406,13 +411,13 @@ def test_invalid_binding_fails_before_read(binding_call, change, error):
 
 def test_resource_policy_or_phase_drift_fails_before_read(binding_call, monkeypatch):
     options, reader, _ = binding_call
-    weaker = replace(options["admitted_policy"], ongoing_available_bytes=1 << 30)
+    weaker = trained._priced_policy(trained.trained_k4_pin_quote())
     options["resources"].policy = weaker
     with pytest.raises(ValueError, match="active trained resource admission"):
         trained._prepare_trained_k4_comparison(SNAPSHOT, **(options | {"admitted_policy": weaker}))
     options["resources"].policy = options["admitted_policy"]
     monkeypatch.setattr(trained.continuation, "TWO_DECODE_SHAPES", ((4, 4), (2, 6)))
-    with pytest.raises(ValueError, match="token or phase binding"):
+    with pytest.raises(ValueError, match="phase geometry is unpriced"):
         trained._prepare_trained_k4_comparison(SNAPSHOT, **options)
     reader.assert_not_called()
 
@@ -443,10 +448,36 @@ def test_trained_clear_cli_dry_run_keeps_private_inputs_out(binding_call, monkey
     assert str(SNAPSHOT) not in output and "a" * 64 not in output
     preview = json.loads(output)["data"]
     assert preview["dry_run"] and preview["minimum_scratch_disk_bytes"] == 0
-    assert preview["resource_policy"] == trained.trained_resource_policy().to_spec()
+    assert preview["resource_policy"] == trained._priced_policy(trained.trained_k4_clear_quote()).to_spec()
     assert set(preview["checks"][0]["quote"]["phases"]) == {"checkpoint", "preparation", "handoff"}
     reader.assert_not_called()
     replay.assert_not_called()
+
+
+@pytest.mark.parametrize("price", [trained.trained_k4_pin_quote, trained.trained_k4_clear_quote,
+                                   trained.trained_k4_serial_prequote])
+def test_k4_policy_enforces_priced_floors_and_rss_cap(price, admitted_darwin):
+    from pllm.runtime.host_swap import host_snapshot
+
+    quote = price()
+    policy = trained._priced_policy(quote)
+    assert policy.aggregate_rss_bytes == 8 << 30
+    assert policy.interval_seconds == 0.1 and policy.allowed_swap_growth_bytes == 0
+    with pytest.raises(ValueError, match="sampled RSS budget"):
+        trained._priced_policy(dict(quote, estimated_peak_rss_with_margin_bytes=(8 << 30) + 1))
+    row = host_snapshot()
+    page = row["page_bytes"]
+
+    def sample(n):
+        return dict(row, available_estimate_bytes=n * page, inactive_count=n,
+                    free_count_including_speculative=0, speculative_count=0, free_bytes=0)
+
+    readings = ResourcePolicyReadings(policy)
+    for launch, floor in ((True, quote["launch_available_bytes"]), (False, 1 << 30)):
+        pages = (floor + page - 1) // page
+        readings.observe(sample(pages), launch=launch)
+        with pytest.raises(BenchmarkMemoryError, match="available floor"):
+            readings.observe(sample(pages - 1), launch=launch)
 
 
 def test_supervised_replay_consumes_private_comparison(binding_call, monkeypatch):

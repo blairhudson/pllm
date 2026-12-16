@@ -126,8 +126,10 @@ def test_trained_k4_prices_process_owners_and_staged_disk(generated_k4):
     assert "ciphertext_spool_cache" not in owners
     assert owners["plan_copies"] == 4 * upstream._DESCRIPTOR_K4_CLEAR_BYTES
     assert owners["trained_staging_allocator_retention"] == 32 << 20
-    assert live["estimated_peak_rss_bytes"] == quote["estimated_peak_rss_bytes"] == 6_093_826_452
-    assert quote["estimated_peak_rss_with_margin_bytes"] == 7_617_283_065
+    assert owners["private_launch_pipes"] == 1 << 20
+    assert live["estimated_peak_rss_bytes"] == quote["estimated_peak_rss_bytes"] == 6_094_875_028
+    assert quote["estimated_peak_rss_with_margin_bytes"] == 7_618_593_785
+    assert quote["launch_available_bytes"] == 12_969_120_384
 
     comparison = quote["comparison_bytes_already_in_live_payload"]
     assert comparison == {
@@ -154,7 +156,7 @@ def test_trained_k4_prices_process_owners_and_staged_disk(generated_k4):
 def test_trained_k4_prices_same_wire_shape_on_hypothetical_wan(generated_k4):
     quote = ckks.trained_delayed_q54_feasibility(generated_k4, rms_rescale=4, wan=True)
     assert quote["phases"]["preparation"]["estimated_peak_rss_bytes"] == 1_160_667_400 + (2 << 20)
-    assert quote["estimated_peak_rss_bytes"] == 6_093_826_452 + (2 << 20)
+    assert quote["estimated_peak_rss_bytes"] == 6_094_875_028 + (2 << 20)
     assert quote["scratch"]["estimated_peak_bytes"] == 3_196_592_447
     transport = quote["transport"]
     assert transport["conditions"]["download_mbps"] == 100

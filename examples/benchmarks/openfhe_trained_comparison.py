@@ -1,7 +1,6 @@
 """Supervised local checkpoint replay and serial K4 PRE64 comparison."""
 
 from contextlib import contextmanager
-from dataclasses import replace
 from hashlib import blake2b, sha256
 from math import isfinite
 import os
@@ -15,10 +14,11 @@ from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks import openfhe_six_row_comparison as comparison
 from examples.benchmarks import openfhe_six_row_observer as observer
-from examples.benchmarks.openfhe_trained_admission import trained_k4_admission_quote, trained_k4_clear_quote
+from examples.benchmarks.openfhe_trained_admission import (
+    trained_k4_admission_quote, trained_k4_clear_quote, trained_k4_pin_quote, trained_k4_serial_prequote,
+)
 from pllm._benchmark_contract import BenchmarkResourcePolicy
 from pllm.metrics import BenchmarkChecks, SupervisedCheck
-from pllm.runtime._fss_resource_policy import trained_resource_policy
 from pllm.runtime.benchmark_resources import ExecutionResourceScope, supervise_benchmark
 
 
@@ -29,15 +29,16 @@ _CHECKPOINT_PINS = {
 }
 
 
-def _require_trained_admission(resources, admitted_policy, work_deadline):
-    policy = trained_resource_policy()
+def _priced_policy(quote):
+    policy = continuation.ckks_resource_policy(quote)
+    if quote["estimated_peak_rss_with_margin_bytes"] > policy.aggregate_rss_bytes:
+        raise ValueError("trained K4 estimate exceeds the sampled RSS budget")
+    return policy
+
+
+def _require_trained_admission(resources, admitted_policy, work_deadline, quote):
     if (type(admitted_policy) is not BenchmarkResourcePolicy
-            or admitted_policy.launch_available_bytes < policy.launch_available_bytes
-            or admitted_policy.ongoing_available_bytes < policy.ongoing_available_bytes
-            or admitted_policy != replace(
-                policy, launch_available_bytes=admitted_policy.launch_available_bytes,
-                ongoing_available_bytes=admitted_policy.ongoing_available_bytes,
-            )
+            or admitted_policy != _priced_policy(quote)
             or type(resources) is not ExecutionResourceScope or resources.policy != admitted_policy
             or not resources.monitor_started or resources.state != "ACTIVE"):
         raise ValueError("trained Q54 K4 comparison requires active trained resource admission")
@@ -48,8 +49,8 @@ def _require_trained_admission(resources, admitted_policy, work_deadline):
         raise ValueError("trained Q54 K4 comparison requires a work deadline within supervision")
 
 
-def _checkpoint_work(checkpoint, resources, admitted_policy, work_deadline):
-    _require_trained_admission(resources, admitted_policy, work_deadline)
+def _checkpoint_work(checkpoint, resources, admitted_policy, work_deadline, quote):
+    _require_trained_admission(resources, admitted_policy, work_deadline, quote)
     if (not isinstance(checkpoint, Path) or not checkpoint.is_absolute() or ".." in checkpoint.parts
             or checkpoint.name != continuation.CHECKPOINT_REVISION):
         raise ValueError("trained Q54 K4 comparison requires the absolute pinned local snapshot")
@@ -69,14 +70,12 @@ def _checkpoint_work(checkpoint, resources, admitted_policy, work_deadline):
 
 def verified_k4_operand_pin(checkpoint: Path) -> str:
     """Independent source preparation. Release the private pin only after retirement."""
-    policy = trained_resource_policy()
-    quote = trained_k4_clear_quote()["phases"]["checkpoint"]
-    if quote["estimated_peak_rss_with_margin_bytes"] > policy.aggregate_rss_bytes:
-        raise ValueError("trained K4 source verification exceeds the sampled RSS budget")
+    quote = trained_k4_pin_quote()
+    policy = _priced_policy(quote)
     deadline = monotonic() + 600
 
     def measure(resources):
-        check = _checkpoint_work(checkpoint, resources, policy, resources.work_deadline(deadline))
+        check = _checkpoint_work(checkpoint, resources, policy, resources.work_deadline(deadline), quote)
         staged = continuation._trained_weights(checkpoint, SimpleNamespace(check=check),
                                                checkpoint_pins=_CHECKPOINT_PINS)
         check()
@@ -96,7 +95,8 @@ def _prepare_trained_k4_comparison(
     """Bind one supervised comparison to an independently prepared operand pin."""
     if not source._is_sha256(expected_source_sha256) or expected_source_sha256 == upstream._GENERATED_OPERAND:
         raise ValueError("trained Q54 K4 comparison requires an independent trained source digest")
-    check_work = _checkpoint_work(checkpoint, resources, admitted_policy, work_deadline)
+    quote = trained_k4_clear_quote() if trained_launch is None else trained_k4_serial_prequote()
+    check_work = _checkpoint_work(checkpoint, resources, admitted_policy, work_deadline, quote)
     # The bounded reader calls this check during I/O, including descriptor
     # identity verification. Use the same deadline during clear replay.
     pins = {} if trained_launch is None else {"checkpoint_pins": _CHECKPOINT_PINS}
@@ -135,7 +135,8 @@ def _private_plan(scratch_fd, resources):
 
 def _run_trained_k4_comparison(checkpoint, probe, scratch_path, *, expected_source_sha256):
     """Local, serial measurement. Only aggregate results leave supervision."""
-    policy = trained_resource_policy()
+    prequote = trained_k4_serial_prequote()
+    policy = _priced_policy(prequote)
     quote = {}
     started = monotonic()
     deadline = started + 600
@@ -147,14 +148,14 @@ def _run_trained_k4_comparison(checkpoint, probe, scratch_path, *, expected_sour
             resources.remaining(work)
             resources.check(deadline=work)
 
-        _require_trained_admission(resources, policy, work)
+        _require_trained_admission(resources, policy, work, prequote)
         check()
         # Price the pinned generated geometry, then retire it before checkpoint I/O.
         quote.update(trained_k4_admission_quote(upstream._checked_generated_candidate(
             *upstream._generated_composition_operands(), rms_rescale=4, check_work=check,
         )))
-        if quote["estimated_peak_rss_with_margin_bytes"] > policy.aggregate_rss_bytes:
-            raise ValueError("trained K4 comparison exceeds the sampled RSS budget")
+        if any(quote[key] != value for key, value in prequote.items()):
+            raise ValueError("trained K4 comparison differs from the serial prequote")
         if quote["admission_eligible"] is not True:
             raise ValueError("trained K4 planning estimate cannot authorize native execution")
         scratch = quote["scratch"]
@@ -217,10 +218,8 @@ def _run_trained_k4_comparison(checkpoint, probe, scratch_path, *, expected_sour
 
 def trained_k4_clear_checks(checkpoint: Path | None = None, *, expected_source_sha256: str | None = None):
     """Build the local offline check. Keep private inputs out of the public spec."""
-    policy = trained_resource_policy()
     quote = trained_k4_clear_quote()
-    if quote["estimated_peak_rss_with_margin_bytes"] > policy.aggregate_rss_bytes:
-        raise ValueError("trained K4 clear replay exceeds the sampled RSS budget")
+    policy = _priced_policy(quote)
 
     def measure(resources, work_deadline):
         request, report = _prepare_trained_k4_comparison(
