@@ -1,4 +1,5 @@
 from dataclasses import replace
+import json
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -83,6 +84,39 @@ def test_reader_deadline_failure_never_reaches_replay(binding_call):
     with pytest.raises(TimeoutError, match="work deadline"):
         trained._prepare_trained_k4_comparison(SNAPSHOT, **options)
     replay.assert_not_called()
+
+
+def test_trained_clear_cli_dry_run_keeps_private_inputs_out(binding_call, monkeypatch, capsys):
+    from pllm._cli.app import main
+
+    _, reader, replay = binding_call
+    monkeypatch.setenv("PLLM_K4_SNAPSHOT", str(SNAPSHOT))
+    monkeypatch.setenv("PLLM_K4_SOURCE_SHA256", "a" * 64)
+    main(["benchmark", "check", "examples.benchmarks.openfhe_trained_comparison:local_clear_checks",
+          "--factory", "--trust-python", "--dry-run", "--format", "json"])
+    output = capsys.readouterr().out
+    assert str(SNAPSHOT) not in output and "a" * 64 not in output
+    preview = json.loads(output)["data"]
+    assert preview["dry_run"] and preview["minimum_scratch_disk_bytes"] == 0
+    assert preview["resource_policy"] == trained.trained_resource_policy().to_spec()
+    assert set(preview["checks"][0]["quote"]["phases"]) == {"checkpoint", "preparation", "handoff"}
+    reader.assert_not_called()
+    replay.assert_not_called()
+
+
+def test_supervised_replay_consumes_private_comparison(binding_call, monkeypatch):
+    options, reader, _ = binding_call
+    suite = trained.trained_k4_clear_checks(SNAPSHOT, expected_source_sha256="a" * 64)
+    check, = suite.checks
+    request = object.__new__(trained.comparison.SixRowComparison)
+    request._set_pending(b"private fixture", "a" * 64, "b" * 64, (), (), admission=None)
+    prepare = Mock(return_value=(request, REPORT))
+    monkeypatch.setattr(trained, "_prepare_trained_k4_comparison", prepare)
+    assert check.measure(options["resources"], 90) == REPORT
+    prepare.assert_called_once_with(SNAPSHOT, **options)
+    with pytest.raises(ValueError, match="already consumed"):
+        request._take_pending()
+    reader.assert_not_called()
 
 
 @pytest.mark.parametrize("mismatch", [None, "operand", "handoff", "launch", "report"])

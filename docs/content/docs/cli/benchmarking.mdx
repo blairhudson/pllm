@@ -30,6 +30,20 @@ pllm benchmark check examples.benchmarks.openfhe_q54_checks:post_rms \
   --trust-python --scratch-dir target --only mixed_control --format json
 ```
 
+Preview the trained K4 CPU replay's memory estimate and resource policy
+without reading a checkpoint:
+
+```bash
+pllm benchmark check examples.benchmarks.openfhe_trained_comparison:local_clear_checks \
+  --factory --trust-python --dry-run --format json
+```
+
+For execution, set `PLLM_K4_SNAPSHOT` to the absolute local revision directory
+and `PLLM_K4_SOURCE_SHA256` to the independently verified layer-0 operand
+digest, then replace `--dry-run` with `--scratch-dir target`. The digest
+binds the selected numeric inputs, not a checkpoint file. This check evaluates
+clear replay only.
+
 Repeat `--only NAME` to select checks. The [SDK guide](/sdk/evaluate/benchmark-targets/#check-local-benchmark-fixtures)
 explains fixture preparation, measurements and resource limits.
 

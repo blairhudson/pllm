@@ -91,6 +91,18 @@ def test_local_quote_prices_checkpoint_handoff_and_live_owners(tiny_generated_sh
     assert "minimum_transfer_seconds" not in quote["transport"]
 
 
+def test_clear_quote_matches_offline_phases_without_native_plan(tiny_generated_shape, monkeypatch):
+    full = admission.trained_k4_admission_quote(tiny_generated_shape)
+    monkeypatch.setattr(admission.upstream, "_generated_k4_continuation_quote",
+                        lambda *a, **kw: pytest.fail("unexpected native plan"))
+    clear = admission.trained_k4_clear_quote()
+    assert clear["phases"] == {k: full["phases"][k] for k in ("checkpoint", "preparation", "handoff")}
+    assert clear["estimated_peak_rss_with_margin_bytes"] == full["phases"]["preparation"][
+        "estimated_peak_rss_with_margin_bytes"
+    ]
+    assert "scratch" not in clear and "checkpoint_token_ids" not in clear
+
+
 def test_wan_is_a_bandwidth_estimate_and_charges_both_phases(tiny_generated_shape):
     local = admission.trained_k4_admission_quote(tiny_generated_shape)
     quote = admission.trained_k4_admission_quote(tiny_generated_shape, wan=True)

@@ -53,41 +53,21 @@ def _phase(basis, rss_owners):
     }
 
 
-def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=False):
-    """Estimate concurrent process memory and scratch for the trained K4 arm.
-
-    Only the fixed checkpoint layout, layer 0, two Q heads/one KV group, one
-    evaluator thread, fixed 4/1/1 sequence, and ordinary descriptor clear
-    replay (optional RMS/QKV envelopes off) are priced. WAN is a wire-shape
-    estimate only. Process RSS excludes host reserves and filesystem caches.
-    This quote cannot authorize even a clear checkpoint read.
-    """
-    if type(evaluator_threads) is not int or evaluator_threads != 1:
-        raise ValueError("trained K4 is priced only for one evaluator thread")
+def trained_k4_clear_quote(*, wan=False):
+    """Price through offline comparison construction without building a candidate."""
     if ckks.TWO_DECODE_SHAPES != ((4, 4), (1, 5), (1, 6)):
         raise ValueError("trained K4 phase geometry is unpriced")
-    if type(generated_candidate) is not upstream._Candidate:
-        raise ValueError("trained delayed Q54 K4 requires the pinned generated candidate")
-    baseline = upstream._generated_k4_continuation_quote(generated_candidate, wan=wan)
-    if (baseline["preparation"] != upstream._delayed_preparation_quote(wan=wan, rms_rescale=4)
-            or baseline["memory"] != upstream._k4_delayed_memory_prequote(wan=wan)):
-        raise ValueError("generated delayed Q54 K4 sizing differs from the reviewed baseline")
-    preparation, live = baseline["preparation"]["memory"], baseline["memory"]
-    # Generated admission includes possible file cache in its payload budget.
-    # Native key owners and reply buffers still count in process memory.
-    live_owners = baseline["allowance_bytes"].copy()
-    if (sum(live_owners.values()) != live["payload_allowance_bytes"]
-            or live_owners.pop("ciphertext_spool_cache") != sum(baseline["ciphertext_spools"].values())):
-        raise ValueError("generated K4 spool and payload accounting differ")
+    if type(wan) is not bool:
+        raise ValueError("trained K4 WAN selection requires a boolean")
+    preparation = upstream._delayed_preparation_quote(wan=wan, rms_rescale=4)["memory"]
     checkpoint_owners = _checkpoint_owners()
     staging = ckks.TRAINED_STAGING_ALLOWANCE
     if sum(checkpoint_owners.values()) > staging:
         raise ValueError("trained K4 checkpoint owners exceed the trained staging allowance")
 
     fixture_bytes = upstream._CLIENT_PIN[0]
-    provider_bytes = upstream._RESCALED_RMS_PROVIDER_PIN[0]
     clear_growth = max(0, len(upstream._RESCALED_RMS_DESCRIPTOR_CLEAR) - len(upstream._RESCALED_RMS_CLEAR))
-    comparison = baseline["client_comparison_bytes"]
+    comparison = upstream._delayed_comparison_buffers()
     retained = {key: comparison[key] for key in _RETAINED_COMPARISON}
     # _prepare_k4_comparison returns an immutable fixture and private ideal/
     # delayed references, with no launch admission. Downstream may hold only
@@ -112,15 +92,55 @@ def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=
             **handoff,
             "trained_staging_allocator_retention": staging,
         }),
-        "live_through_assessment": _phase(live["rss_basis_bytes"], {
-            # Already includes the four plan copies, three fixture copies,
-            # concurrent role/key work, all nine raw replies, pipe/slot staging,
-            # private references, per-phase assessment and diagnostics.
-            **live_owners,
-            "trained_staging_allocator_retention": staging,
-            "binding_and_report": handoff["binding_and_report"],
-        }),
     }
+    return {
+        "scope": "trained layer-0 K4 PRE64 4/1/1 offline clear replay",
+        "checkpoint_revision": ckks.CHECKPOINT_REVISION,
+        "rows_and_prefixes": ckks.TWO_DECODE_SHAPES,
+        "phases": phases,
+        "estimated_peak_rss_bytes": max(p["estimated_peak_rss_bytes"] for p in phases.values()),
+        "estimated_peak_rss_with_margin_bytes": max(
+            p["estimated_peak_rss_with_margin_bytes"] for p in phases.values()
+        ),
+    }
+
+
+def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=False):
+    """Estimate concurrent process memory and scratch for the trained K4 arm.
+
+    Only the fixed checkpoint layout, layer 0, two Q heads/one KV group, one
+    evaluator thread, fixed 4/1/1 sequence, and ordinary descriptor clear
+    replay (optional RMS/QKV envelopes off) are priced. WAN is a wire-shape
+    estimate only. Process RSS excludes host reserves and filesystem caches.
+    This quote cannot authorize even a clear checkpoint read.
+    """
+    if type(evaluator_threads) is not int or evaluator_threads != 1:
+        raise ValueError("trained K4 is priced only for one evaluator thread")
+    phases = trained_k4_clear_quote(wan=wan)["phases"]
+    if type(generated_candidate) is not upstream._Candidate:
+        raise ValueError("trained delayed Q54 K4 requires the pinned generated candidate")
+    baseline = upstream._generated_k4_continuation_quote(generated_candidate, wan=wan)
+    comparison = baseline["client_comparison_bytes"]
+    if (baseline["preparation"] != upstream._delayed_preparation_quote(wan=wan, rms_rescale=4)
+            or comparison != upstream._delayed_comparison_buffers()
+            or baseline["memory"] != upstream._k4_delayed_memory_prequote(wan=wan)):
+        raise ValueError("generated delayed Q54 K4 sizing differs from the reviewed baseline")
+    live = baseline["memory"]
+    # Generated admission includes possible file cache in its payload budget.
+    # Native key owners and reply buffers still count in process memory.
+    live_owners = baseline["allowance_bytes"].copy()
+    if (sum(live_owners.values()) != live["payload_allowance_bytes"]
+            or live_owners.pop("ciphertext_spool_cache") != sum(baseline["ciphertext_spools"].values())):
+        raise ValueError("generated K4 spool and payload accounting differ")
+    handoff = phases["handoff"]["rss_owner_bytes"].copy()
+    staging = handoff.pop("trained_staging_allocator_retention")
+    phases["live_through_assessment"] = _phase(live["rss_basis_bytes"], {
+        # Includes plan/fixture copies, concurrent roles, all replies, pipe
+        # and slot staging, private references, assessment and diagnostics.
+        **live_owners,
+        "trained_staging_allocator_retention": staging,
+        "binding_and_report": handoff["binding_and_report"],
+    })
     peak = max(phases.values(), key=lambda phase: phase["estimated_peak_rss_bytes"])
     return {
         "scope": "trained layer-0 K4 PRE64 4/1/1 planning estimate only",
@@ -141,8 +161,8 @@ def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=
         # grows only the in-memory clear manifest.
         "scratch": {
             "key_spool_bytes": baseline["key_spool"]["coefficient_bytes_on_disk"],
-            "provider_plan_limit_bytes": provider_bytes,
-            "client_fixture_limit_bytes": fixture_bytes,
+            "provider_plan_limit_bytes": upstream._RESCALED_RMS_PROVIDER_PIN[0],
+            "client_fixture_limit_bytes": handoff["client_fixture"],
             "ciphertext_spool_peak_bytes": baseline["ciphertext_spool_live_peak"],
             "estimated_peak_bytes": baseline["disk_bytes"],
         },

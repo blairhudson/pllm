@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from math import isfinite
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,7 +11,9 @@ from examples.benchmarks import openfhe_fixed_tail_source as source
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_six_row_comparison as comparison
 from examples.benchmarks import openfhe_six_row_observer as observer
+from examples.benchmarks.openfhe_trained_admission import trained_k4_clear_quote
 from pllm._benchmark_contract import BenchmarkResourcePolicy
+from pllm.metrics import BenchmarkChecks, SupervisedCheck
 from pllm.runtime._fss_resource_policy import trained_resource_policy
 from pllm.runtime.benchmark_resources import ExecutionResourceScope
 
@@ -74,3 +77,33 @@ def _prepare_trained_k4_comparison(
         raise ValueError("trained Q54 K4 comparison requires a checked offline result")
     check_work()
     return request, report
+
+
+def trained_k4_clear_checks(checkpoint: Path | None = None, *, expected_source_sha256: str | None = None):
+    """Build the local offline check. Keep private inputs out of the public spec."""
+    policy = trained_resource_policy()
+    quote = trained_k4_clear_quote()
+    if quote["estimated_peak_rss_with_margin_bytes"] > policy.aggregate_rss_bytes:
+        raise ValueError("trained K4 clear replay exceeds the sampled RSS budget")
+
+    def measure(resources, work_deadline):
+        request, report = _prepare_trained_k4_comparison(
+            checkpoint, expected_source_sha256=expected_source_sha256,
+            resources=resources, admitted_policy=policy, work_deadline=work_deadline,
+        )
+        # Retire the one-use private references before publishing aggregates.
+        request._take_pending()
+        return report
+
+    return BenchmarkChecks(
+        (SupervisedCheck("trained-k4-clear", measure, quote),), policy, minimum_scratch_disk_bytes=0,
+    )
+
+
+def local_clear_checks():
+    """CLI factory: dry runs need neither the snapshot nor the operand pin."""
+    snapshot = os.environ.get("PLLM_K4_SNAPSHOT")
+    return trained_k4_clear_checks(
+        Path(snapshot) if snapshot else None,
+        expected_source_sha256=os.environ.get("PLLM_K4_SOURCE_SHA256"),
+    )
