@@ -163,6 +163,13 @@ unsafe extern "C" {
         receive: i32,
         send: i32,
     ) -> i32;
+    #[cfg(feature = "generated-q54-k4-openmp")]
+    fn pllm_openfhe_probe_generated_q54_k4_pre64_evaluator_omp4(
+        plan: i32,
+        scratch: i32,
+        receive: i32,
+        send: i32,
+    ) -> i32;
 }
 
 fn check_ingress() -> Result<(), &'static str> {
@@ -646,7 +653,10 @@ fn parse_generated_q54_role(args: &[std::ffi::OsString]) -> Result<GeneratedQ54R
             if role == "refresh-evaluator-v1"
                 && packed == "--packed-inputs"
                 && is_generated_q54_selector(profile)
-                && threads == "--evaluator-threads=1" =>
+                && (threads == "--evaluator-threads=1"
+                    || (cfg!(feature = "generated-q54-k4-openmp")
+                        && profile == Q54_K4_PRE64
+                        && threads == "--evaluator-threads=4")) =>
         {
             let [plan, scratch, receive, send] = descriptors([plan, scratch, receive, send])?;
             Ok(GeneratedQ54Role::Evaluator {
@@ -656,7 +666,7 @@ fn parse_generated_q54_role(args: &[std::ffi::OsString]) -> Result<GeneratedQ54R
                 send,
             })
         }
-        _ => Err("generated Q54 requires isolated packed roles and one evaluator thread"),
+        _ => Err("generated Q54 requires isolated packed roles and a supported thread count"),
     }
 }
 
@@ -706,6 +716,15 @@ fn run_generated_q54_role(args: &[std::ffi::OsString]) -> Result<(), &'static st
         return Err("OpenFHE generated Q54 delayed attention requires native integration");
     }
     if args.iter().any(|arg| arg == Q54_K4_PRE64) {
+        #[cfg(feature = "generated-q54-k4-openmp")]
+        if args.last().is_some_and(|arg| arg == "--evaluator-threads=4") {
+            return run_generated_q54_delayed_role(
+                role,
+                pllm_openfhe_probe_generated_q54_k4_pre64_client,
+                pllm_openfhe_probe_generated_q54_k4_pre64_evaluator_omp4,
+                "OpenFHE generated Q54 K4 PRE64 OpenMP role failed",
+            );
+        }
         #[cfg(feature = "generated-q54-k4-pre64")]
         return run_generated_q54_delayed_role(
             role,
@@ -916,6 +935,11 @@ mod generated_q54_role_tests {
         }
         assert!(parse(&k4_evaluator[..7]).is_err());
         k4_evaluator[7] = "--evaluator-threads=4";
+        assert_eq!(
+            parse(&k4_evaluator).is_ok(),
+            cfg!(feature = "generated-q54-k4-openmp")
+        );
+        k4_evaluator[7] = "--evaluator-threads=2";
         assert!(parse(&k4_evaluator).is_err());
     }
 

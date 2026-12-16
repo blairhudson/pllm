@@ -17,7 +17,9 @@ from time import perf_counter
 import numpy as np
 
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
-from examples.benchmarks.openfhe_refresh_roles import REFRESH_HOST_RESERVE, REFRESH_RSS_CAP, refresh_memory_quote, run_roles
+from examples.benchmarks.openfhe_refresh_roles import (
+    CONTINUATION_ARITHMETIC_SCRATCH, REFRESH_HOST_RESERVE, REFRESH_RSS_CAP, refresh_memory_quote, run_roles,
+)
 from examples.benchmarks.qwen_ckks_attention_block import block_fixture
 from examples.benchmarks.qwen_ckks_backend_residual import CHECKPOINT_TOKENS, SLOTS, TWO_DECODE_SHAPES
 from examples.benchmarks.qwen_ckks_qkv import qkv_plan, read_qkv_projections
@@ -255,7 +257,7 @@ def quote_control(scale_bits, *, trained=False):
             "evaluator_keys_at_max_stage": 7 * key_bytes,
             "live_ciphertext_coefficients": 2 * max_live_towers * bytes_per_tower,
             "evaluator_hybrid_digits_and_accumulators": key_bytes,
-            "evaluator_alignment_encoding_and_thread_scratch": 416 * mib,
+            "evaluator_alignment_encoding_and_thread_scratch": CONTINUATION_ARITHMETIC_SCRATCH,
             "client_ingress_encryption_and_secret_key": 320 * mib,
         },
     }

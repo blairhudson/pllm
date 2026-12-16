@@ -46,10 +46,13 @@ def test_delayed_attention_probe_opt_in_is_target_private_and_serial_macos_only(
     assert re.search(rf'^option\({MODE_8} "[^"]+" OFF\)$', cmake, re.M)
     definition = f"target_compile_definitions(pllm_openfhe_probe PRIVATE {MODE_8})"
     assert cmake.count(definition) == 1
-    guarded = cmake.split(f"if({MODE_8})\n", 1)[1].split("\nendif()", 1)[0]
+    omp, guarded = cmake.split(f"elseif({MODE_8} OR PLLM_OPENFHE_Q54_K4_PRE64)", 1)
+    assert f"if(NOT PLLM_OPENFHE_Q54_K4_PRE64 OR {MODE_8} OR" in omp
     assert 'if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR OpenFHE_OPENMP OR OpenFHE_REDUCEDNOISE)' in guarded
-    assert guarded.index("message(FATAL_ERROR") < guarded.index(definition)
-    profile = PROVIDER.split(f"#ifdef {MODE_8}\n", 1)[1].split("#endif", 1)[0]
+    assert guarded.index("message(FATAL_ERROR") < guarded.index(f"if({MODE_8})\n") < guarded.index(definition)
+    omp, profile = PROVIDER.split(f"#elif defined({MODE_8})", 1)
+    assert f"!defined(PLLM_OPENFHE_Q54_K4_PRE64) || defined({MODE_8})" in omp
+    profile = profile.split("#endif", 1)[0]
     for macro in ("__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__", "WITH_OPENMP",
                   "_OPENMP", "PARALLEL", "WITH_REDUCED_NOISE"):
         assert f"defined({macro})" in profile
@@ -65,10 +68,11 @@ def test_private_delayed_attention_only_enters_through_fixed_abi(role, descripto
     assert flags == [
         ("fresh_tail", "false"), ("diagnostics", "true"), ("balanced_mlp", "false"),
         ("rotation_parity", "false"), ("fourfold", "true"), ("early_value", "false"),
-        ("delayed_attention", "true"),
     ]
+    assert config.split("};", 1)[0].endswith("Q54RoleProfile::DelayedK1")
     fields = LEGACY_ROLES.split("struct GeneratedQ54RoleOptions {", 1)[1].split("};", 1)[0]
     assert re.findall(r"bool (\w+);", fields) == [field for field, _ in flags]
+    assert "Q54RoleProfile profile;" in fields
     entry = ENABLED_ROLES.split(f'extern "C" int pllm_openfhe_probe_generated_q54_delayed_attention_{role}(', 1)[1]
     args = ", ".join(f"int {fd}" for fd in descriptors.split(", "))
     assert re.fullmatch(
@@ -79,7 +83,7 @@ def test_private_delayed_attention_only_enters_through_fixed_abi(role, descripto
     legacy = LEGACY_ROLES.split(f'extern "C" int pllm_openfhe_probe_generated_q54_{role}(', 1)[1]
     assert re.search(
         rf"return run_generated_q54_{role}\({descriptors},\s*"
-        r"\{fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, false\}\);",
+        r"\{fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, Q54RoleProfile::Standard\}\);",
         legacy.split("\n}", 1)[0],
     )
 
@@ -91,29 +95,29 @@ def test_private_delayed_attention_uses_shared_fd_checks_and_publishes_only_afte
             "require_generated_q54_pipes(std::array{send, receive, STDIN_FILENO, STDOUT_FILENO}",
             "require_generated_q54_null(STDERR_FILENO)", "fixture_buffer(STDIN_FILENO)",
             "GeneratedQ54Output result(STDOUT_FILENO)", "const auto staged = generated_q54_client(",
-            "options.diagnostics ? &decode_diagnostics : nullptr", "options.delayed_attention);",
-            "if (options.delayed_attention)",
+            "options.diagnostics ? &decode_diagnostics : nullptr", "options.profile);",
+            "if (options.profile != Q54RoleProfile::Standard)",
             "write_generated_q54_delayed_result(result.stream(), staged, decode_diagnostics);",
             "} else {", "write_generated_q54_slots(result.stream(), staged);", "if (options.diagnostics)",
             "write_q54_decode_diagnostics(result.stream(), decode_diagnostics);", "result.finish()",
         )),
         ("evaluator", (
             "require_generated_q54_owned_fds(std::array{plan, scratch, receive, send})", "OwnedProbeFd plan_fd",
-            "require_generated_q54_plan_fd(plan, options.fresh_tail)",
+            "require_generated_q54_plan_fd(plan, options.fresh_tail, options.profile)",
             "generated_q54_fd_stat(scratch, S_IFDIR, O_RDONLY)",
             "require_generated_q54_pipes(std::array{receive, send}", "{STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}",
             "require_generated_q54_null(fd)", "generated_q54_evaluator(plan_fd, scratch_fd, receive_fd, send_fd,",
-            "options.delayed_attention);",
+            "options.profile, threads);",
         )),
     ):
         body = LEGACY_ROLES.split(f"int run_generated_q54_{role}(", 1)[1].split("\n}", 1)[0]
         if role == "client":
-            assert "result.stream()" not in body.split("options.delayed_attention);", 1)[0]
+            assert "result.stream()" not in body.split("options.profile);", 1)[0]
         for step in ("noexcept", "try {", *milestones, "return 0;", "catch (...)", "return 1;"):
             _, body = body.split(step, 1)
     plan_fd = PROVIDER.split("void require_generated_q54_plan_fd(", 1)[1].split("\n}", 1)[0]
     assert "generated_q54_fd_stat(fd, S_IFREG, O_RDONLY)" in plan_fd
-    assert "q54_plan_bytes(fresh_tail)" in plan_fd and "lseek(fd, 0, SEEK_CUR) == 0" in plan_fd
+    assert "q54_plan_bytes(fresh_tail, role)" in plan_fd and "lseek(fd, 0, SEEK_CUR) == 0" in plan_fd
 
 
 def test_q54_modeled_attention_split_product_checks_ownership():
@@ -131,8 +135,8 @@ def test_q54_modeled_attention_split_product_checks_ownership():
         "inputs.push_back(resident.key)",
         "inputs.push_back(resident.value)",
         "evaluate_packed_plan(",
-        "attention_.modeled, &attention_.post_drops",
-        "Q54AttentionKeyBinding{keys, phase}",
+        "schedule_.program().plan",
+        "Q54AttentionExecution{schedule_, keys, phase}",
         "check_q54_attention_owner(context_, *crypto, tag, activation, {q54_block.residual_towers() + 1, 1})",
         "resident.key.use_count() == 1 && resident.value.use_count() == 1",
     )
@@ -142,11 +146,10 @@ def test_q54_modeled_attention_split_product_checks_ownership():
     product, legacy = evaluator.split("case PackedOp::Multiply:", 1)[1].split("} else if (aligned) {", 1)
     steps = (
         "keys.before(step_index, 0, 0);",
-        "Context::GetEvalMultKeyVector(key_tag)",
-        "registered.size() == 1",
+        "const auto& key = attention_execution->owner.borrow_attention_relin(context, attention_execution->phase)",
         "eval_q54_attention_raw_product(context, left, align_right ? aligned : values[step.rhs]",
         "check_attention_owner(result, modeled->raw, 1, 3)",
-        "split_q54_product_relinearize(result, registered.front())",
+        "split_q54_product_relinearize(result, key)",
     )
     assert [product.index(step) for step in steps] == sorted(product.index(step) for step in steps)
     assert "RelinearizeInPlace" not in product
@@ -221,17 +224,24 @@ def test_q54_modeled_attention_native_scale_pins_match_public_profile():
     ]
 
 
-def test_q54_modeled_rotation_fixture_and_private_evaluator_share_serial_profile():
+def test_q54_modeled_rotations_default_serial_and_only_k4_can_switch_after_plan_validation():
     profile = PROVIDER.split("void check_q54_modeled_attention_profile(", 1)[1].split("\n}", 1)[0]
     assert re.search(
-        r"#if defined\(WITH_REDUCED_NOISE\) \|\| defined\(WITH_OPENMP\)\s+require\(false,", profile
+        r"#if defined\(WITH_REDUCED_NOISE\) \|\| \(defined\(WITH_OPENMP\) && "
+        r"!defined\(PLLM_OPENFHE_Q54_K4_OPENMP\)\)\s+require\(false,", profile
     )
-    assert "OpenFHEParallelControls.GetNumThreads() == 1" in profile
+    assert "int threads = 1" in profile and "OpenFHEParallelControls.GetNumThreads() == threads" in profile
     assert "check_q54_modeled_attention_scales(context)" in profile
     evaluator = PROVIDER.split("class Q54ModeledAttention {", 1)[1].split("\n};", 1)[0]
-    assert evaluator.index("check_q54_modeled_attention_profile(context)") < evaluator.index(
-        "remap_q54_delayed_attention("
-    )
+    assert "check_q54_modeled_attention_profile(context_, threads)" in evaluator
+    role = PROVIDER.split("[[maybe_unused]] void generated_q54_evaluator(", 1)[1].split("\n}", 1)[0]
+    for step in (
+        "GeneratedQ54Evaluator evaluator(", "require(plan.eof() && !plan.bad()", "plan_fd.close_checked(",
+        "#ifdef PLLM_OPENFHE_Q54_K4_OPENMP", "if (role == Q54RoleProfile::RefinedK4Pre64)",
+        "threads == 1 || threads == 4", 'set_continuation_threads("K4 evaluator", threads) == threads',
+        "evaluator.evaluator_threads_ = threads;", "else", "#endif", "require(threads == 1,",
+    ):
+        _, role = role.split(step, 1)
     fixture = PARSER.split("void check_q54_modeled_rotations(", 1)[1].split("\n}", 1)[0]
     assert fixture.index("check_q54_modeled_attention_profile(context)") < fixture.index("open_fixture(plan_path)")
     assert fixture.index("for (const auto& attention : plan.attention)") < fixture.index(
@@ -352,7 +362,13 @@ def test_delayed_rms_moves_actual_gamma_into_private_head_pair():
     )
     projection, _ = bridge.split("ModeledAttentionOperands repack_modeled_attention(", 1)
     assert "const auto& dense = plan_.qkv.at(phase);" in bridge
-    assert bridge.index("audit.begin_phase(") < bridge.index("auto gamma = evaluate_packed_plan(")
+    begin = PROVIDER.split("Q54DelayedRms begin_q54_modeled_prefix(", 1)[1].split("\n}", 1)[0]
+    assert begin.index("audit.profile() == profile && plan.attention_profile == attention") < begin.index(
+        "audit.begin_phase(phase, gamma, dense.diagonals)"
+    ) < begin.index("audit.require_phase(context, epoch, phase, gamma)")
+    assert bridge.index("begin_q54_modeled_prefix(context_, session.confirmed.tag, role_, audit, plan_, phase)") < (
+        bridge.index("auto gamma = evaluate_packed_plan(")
+    )
     assert "&delayed_rms);" in bridge
     assert bridge.index("auto gamma = evaluate_packed_plan(") < bridge.index("audit.finish_phase();")
     assert bridge.index("audit.finish_phase();") < bridge.index("session.keys.enter(KeyStage::Qkv);")
@@ -370,9 +386,10 @@ def test_delayed_rms_moves_actual_gamma_into_private_head_pair():
     assert "&lineage.attention == &plan_.attention.at(phase)" in projection
     assert "session.keys.tag() == session.confirmed.tag" in projection
     before_norm = prefix.split("keys.enter(KeyStage::Norm);", 1)[0]
-    assert "(session.rms_audit != nullptr) == delayed_input_rms_" in before_norm
-    assert "kv_.empty() == (delayed_input_rms_ || phase == 0)" in before_norm
-    assert "static_cast<bool>(raw_kv_) == (delayed_input_rms_ && phase != 0)" in before_norm
+    assert "bool modeled_prefix() const { return role_ != Q54RoleProfile::Standard; }" in EVALUATOR
+    assert "(session.rms_audit != nullptr) == modeled_prefix()" in before_norm
+    assert "kv_.empty() == (modeled_prefix() || phase == 0)" in before_norm
+    assert "static_cast<bool>(raw_kv_) == (modeled_prefix() && phase != 0)" in before_norm
     assert "kv_.empty() == (phase == 0)" not in before_norm
     assert "const auto rows = q54_phase_shape(phase_).rows;" in HELPER
     assert "plan.rows == rows" in HELPER
@@ -391,10 +408,10 @@ def test_delayed_rms_moves_actual_gamma_into_private_head_pair():
 def test_modeled_attention_finishes_both_heads_before_bound_skip_and_checked_residual():
     modeled = EVALUATOR.split("Ciphertext<DCRTPoly> evaluate_modeled_attention(", 1)[1].split("\n    }", 1)[0]
     steps = [
-        "require(delayed_input_rms_ && lineage.session.rms_audit",
+        "require(modeled_prefix() && lineage.session.rms_audit",
         "const auto& keys = lineage.session.keys;",
         "HeadPair witness(*this, lineage, lineage.attention, lineage.phase, &lineage.session.keys,",
-        "const Q54ModeledAttention attention(context_, lineage.attention);",
+        "const Q54ModeledAttention attention(context_, lineage.attention, plan_.attention_profile, evaluator_threads_);",
         "witness.run_modeled_head(head, queries[head], queries[1 - head], resident, tiles.front()",
         "attention.evaluate(std::move(queries[head]), resident, keys, lineage.phase)",
         "accumulate_attention_output(context_, std::move(activation), q54_block, plan_.output_projection,",
@@ -429,19 +446,25 @@ def test_modeled_attention_finishes_both_heads_before_bound_skip_and_checked_res
 
 
 def test_private_delayed_attention_binds_full_fourfold_admission_and_reply():
-    admission = PROVIDER.split("std::string q54_private_delayed_admission_binding(", 1)[1].split("\n}", 1)[0]
+    admission = PROVIDER.split("std::string q54_admission_binding(", 1)[1].split("\n}", 1)[0]
+    assert "require(role == Q54RoleProfile::Standard ||" in admission
     assert "fourfold && diagnostics && !(fresh_tail || balanced_mlp || rotation_parity || early_value)" in admission
-    assert "q54_admission_binding(false, true, false, false, true)" in admission
-    assert r"bytes.front() = '\x08';" in admission
-    assert 'bytes.insert(1, "pllm/openfhe/q54-private-delayed-attention-admission/v1:")' in admission
+    k1, k4 = admission.split("if (role == Q54RoleProfile::DelayedK1)", 1)[1].split(
+        "else if (role == Q54RoleProfile::RefinedK4Pre64)", 1
+    )
+    assert r"selector = '\x08';" in k1 and "pllm/openfhe/q54-private-delayed-attention-admission/v1:" in k1
+    assert r"selector = '\x0a';" in k4 and "pllm/openfhe/q54-private-refined-k4-pre64-admission/v1:" in k4
+    assert "std::string(1, selector) + domain + digest_hex(q54_plan_digest(fresh_tail, role))" in admission
     assert '127, 126, 1, "pllm-openfhe-generated-q54-private-delayed-attention-epoch-v1:"' in PROVIDER
-    assert "delayed_attention ? q54_private_delayed_epoch" in PROVIDER
+    assert "profile == Q54RoleProfile::DelayedK1 ? q54_private_delayed_epoch" in PROVIDER
     transcript = PROVIDER.split("ReplyTranscript q54_reply_transcript(", 1)[1].split("\n}", 1)[0]
-    delayed = transcript.split("if (delayed_attention)", 1)[1].split("const auto domain", 1)[0]
+    delayed = transcript.split("if (role != Q54RoleProfile::Standard)", 1)[1].split("\n    }", 1)[0]
     assert "ReplyTranscript::with_residual(" in delayed
     assert "pllm/openfhe/q54-private-delayed-attention-reply/v1:" in delayed
-    assert "digest_hex(q54_generated_plan_digest) + digest_hex(session)" in delayed
-    assert "plan_(read_generated_q54_plan(plan, context, fresh_tail, balanced_mlp, fourfold, early_value))" in EVALUATOR
+    assert "pllm/openfhe/q54-private-refined-k4-pre64-reply/v1:" in delayed
+    assert "domain + digest_hex(q54_plan_digest(fresh_tail, role)) + digest_hex(session)" in delayed
+    assert re.search(r"plan_\(read_generated_q54_role_plan\(plan, context, fresh_tail, balanced_mlp, "
+                     r"rotation_parity, fourfold,\s+early_value, role\)\)", EVALUATOR)
     assert re.findall(r"plan_\s*=", EVALUATOR) == ["plan_ ="]
 
 
@@ -474,7 +497,7 @@ def test_private_delayed_attention_borrows_residual_before_consuming_tail_and_re
     for step in (
         "keys.tag() == confirmed.tag",
         "q54_reply_transcript(context_, confirmed.session, confirmed.tag,",
-        "early_value_, delayed_input_rms_",
+        "early_value_, role_",
         "rms_audit->finish();",
         "spool.finish(request, wire",
         "kv_.empty() && !raw_kv_",
@@ -496,7 +519,7 @@ def test_private_delayed_attention_stages_terminal_then_residual_slots_and_termi
     assert "std::copy(slots.begin(), slots.end(), staged.begin() + output * refresh_slots)" in stage
     client = provider.split("void generated_q54_evaluator(", 1)[0]
     for step in (
-        "q54_private_delayed_admission_binding",
+        "q54_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity, fourfold, early_value, role)",
         "epoch.read_admission", "epoch.bind_client", "write_generated_q54_request",
         "send_fd.close_checked", "stage_generated_q54_reply",
         "receive_fd.close_checked", "check_continuation_state(context, ciphertext, towers, true)",
@@ -582,12 +605,12 @@ def test_q54_repack_retires_tiles_and_spends_previous_raw_kv_before_append():
         "tiles[1].reset();",
         "auto slot = std::move(raw_kv_);",
         "require(slot != nullptr,",
-        "slot->take_raw_kv(q54_binding(q54_generated_plan_digest, epoch, phase - 1, kind))",
+        "slot->take_raw_kv(q54_role_custody_binding(role_, fresh_tail_, epoch, phase - 1, kind))",
         "projection.append_raw_kv(raw_key, raw_value, std::move(key_append), std::move(value_append));",
         "projection.attention_prefix(raw_key, raw_value, *rounding);",
         "rounding.reset();",
         "if (phase + 1 < two_decode_phases) {",
-        "q54_binding(q54_generated_plan_digest, epoch, phase, kind)",
+        "q54_role_custody_binding(role_, fresh_tail_, epoch, phase, kind)",
         "next->seal_raw_kv(raw_key, raw_value);",
         "raw_key.reset();",
         "raw_value.reset();",
@@ -595,6 +618,7 @@ def test_q54_repack_retires_tiles_and_spends_previous_raw_kv_before_append():
         "return {{std::move(query0), std::move(query1)}, {std::move(score_key), std::move(attention_value), {}}};",
     ]
     assert [repack_body.index(step) for step in steps] == sorted(repack_body.index(step) for step in steps)
+    assert "return q54_binding(q54_plan_digest(fresh_tail, profile), epoch, phase, kind);" in PROVIDER
     assert "constexpr auto kind = Q54Custody::Kind::RawKv;" in repack_body
     assert "if (phase != 0) {" in repack_body
     assert repack_body.count("projection.drop_repack(") == 2

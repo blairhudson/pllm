@@ -270,6 +270,14 @@ def test_supervised_k4_delayed_rejects_invalid_profile(wan, k4, error, tmp_path,
         upstream._run_generated_q54_delayed_comparison("probe", "plan", tmp_path, timeout=60, wan=wan, k4=k4)
 
 
+@pytest.mark.parametrize("k4, threads", [(False, 4), (True, True), (True, 4.0), (True, 2), (True, 8)])
+def test_delayed_thread_budget_refused_before_preparation(k4, threads):
+    with pytest.raises(ValueError, match="one evaluator thread"):
+        upstream._run_generated_q54_delayed_comparison(
+            "probe", "plan", "scratch", timeout=60, k4=k4, evaluator_threads=threads,
+        )
+
+
 @pytest.mark.parametrize("profile", [None, False, True], ids=["offline", "K1", "K4"])
 def test_delayed_launch_profile_binding_with_identical_fixture(profile):
     fixture = b"shared ingress"
@@ -295,6 +303,7 @@ def test_delayed_launch_profile_binding_with_identical_fixture(profile):
     ("publication", "publication refused"),
 ])
 def test_supervised_k4_delayed_custody(fault, error, tmp_path, monkeypatch, capsys):
+    threads = 4 if fault is None else 1
     memory = upstream._k4_delayed_memory_prequote(wan=False)
     preparation = upstream._delayed_preparation_quote(wan=False, rms_rescale=4)
     offline_quote = {
@@ -370,6 +379,7 @@ def test_supervised_k4_delayed_custody(fault, error, tmp_path, monkeypatch, caps
         assert mode == dict(assessment_bytes=0, diagnostics=True, fourfold=True, delayed_attention=True, k4=True)
         assert payload is fixture is _comparison.fixture
         assert quote["scope"].endswith("supervised admission estimate") and quote["memory"] == memory
+        assert quote["evaluator_threads"] == threads
         assert quote["pins"] == offline_quote["pins"] and offline_quote["scope"].startswith("offline")
         assert resources is scopes[0] and deadline == resources.child_work_deadline(resources.command_deadline)
         assert all(not ref.flags.writeable for ref in (*_comparison._delayed_clear, *_comparison._pending[2]))
@@ -426,7 +436,7 @@ def test_supervised_k4_delayed_custody(fault, error, tmp_path, monkeypatch, caps
 
     def run():
         return upstream._run_generated_q54_delayed_comparison(
-            "probe", "external-pinned-plan", tmp_path, timeout=60, k4=True,
+            "probe", "external-pinned-plan", tmp_path, timeout=60, k4=True, evaluator_threads=threads,
         )
 
     expected = [] if fault == "headroom" else ["generated", "candidate", "sealed"]
@@ -440,6 +450,7 @@ def test_supervised_k4_delayed_custody(fault, error, tmp_path, monkeypatch, caps
     else:
         report = json.loads(run())
         assert report["comparison_pass"] is True and report["resource_quote"] == memory
+        assert report["evaluator_threads"] == report["admission_estimate"]["evaluator_threads"] == threads
         assert "wan_emulation" not in report and requests[0]._pending is None
     assert events == expected
     scope, = scopes

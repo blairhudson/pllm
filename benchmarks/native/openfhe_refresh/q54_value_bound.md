@@ -1595,6 +1595,25 @@ Check `comparison_pass`, the three phase results and `resource_policy` in
 the staged report. The offline K4 quote's transport figures estimate the
 Mode 8 wire shape; they are not measured K4 traffic.
 
+#### Local K4 evaluator thread comparison
+
+Use one [OpenMP build](README.md#run-probe-commands) for both arms. Configure
+the adapter with `-DPLLM_OPENFHE_Q54_K4_PRE64=ON` and
+`-DPLLM_OPENFHE_Q54_K4_OPENMP=ON`, leaving Mode 8 off. Build the probe with
+`--features generated-q54-k4-openmp` and the matching `PLLM_OPENFHE_OPENMP_LIBRARY`.
+Use the same read-only K4 plan and isolated environment above. Keep the
+parent at `OMP_NUM_THREADS=1` and run the comparison twice, sequentially,
+with `k4=True, evaluator_threads=1` and `k4=True, evaluator_threads=4`.
+Save each report separately. Each invocation generates fresh keys.
+
+The runner sets the evaluator's startup thread limit. Context setup, plan
+validation and the client stay serial. After closing the plan, the evaluator
+requires an OpenMP probe team of the requested size. This checks availability,
+not sustained utilization. Both arms share the continuation scratch allowance,
+resource policy and numerical thresholds. Compare `elapsed_seconds` (role
+launch through assessment) and `resource_policy.sampled_peak_aggregate_rss_bytes`
+only after both reports pass and `evaluator_threads` matches each request.
+
 ### Generated Mode 8 simulated WAN
 
 One encrypted draw at `a9b474ab` passed with the same generated 4/1/1

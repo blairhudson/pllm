@@ -83,6 +83,7 @@ from examples.benchmarks.openfhe_post_rms_single_distractor import _add, _mul, _
 from examples.benchmarks.openfhe_refresh_roles import (
     BLOCK_SCORE_TOWERS,
     BLOCK_VALUE_TOWERS,
+    CONTINUATION_ARITHMETIC_SCRATCH,
     REFRESH_RSS_CAP,
     _GENERATED_Q54_DELAYED_ATTENTION_MODE,
     _Q54_CLIENT_SLOT_WORKSPACE,
@@ -91,6 +92,7 @@ from examples.benchmarks.openfhe_refresh_roles import (
     _check_generated_q54_disk,
     _check_q54_mode,
     _check_q54_plan_fd,
+    _check_q54_threads,
     _generated_q54_scratch,
     _q54_reply_staging,
     _q54_result_layout,
@@ -1432,7 +1434,7 @@ def _sealed_owner_quote(candidate, *, rms_rescale):
     evaluation_owners = {
         "installed_keys": 7 * key,
         "key_import_or_hybrid_scratch": key,
-        "evaluator_arithmetic_scratch": 416 * mib,
+        "evaluator_arithmetic_scratch": CONTINUATION_ARITHMETIC_SCRATCH,
         "evaluator_live_coefficients": max(stage_coefficients.values()),
         # Charge full overlap: the writer can begin another source while
         # the evaluator still owns a previous phase's coefficients/keys.
@@ -2001,7 +2003,8 @@ def _q54_pipe_wan_report(sample):
     }
 
 
-def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, timeout, wan=False, k4=False):
+def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, timeout, wan=False, k4=False,
+                                          evaluator_threads=1):
     """Stage a private generated comparison through the gated delayed roles."""
     from examples.benchmarks.openfhe_six_row_comparison import _generated_delayed_comparison
 
@@ -2011,12 +2014,13 @@ def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, tim
         raise ValueError("generated Q54 K4 selection requires a boolean")
     if k4 and wan:
         raise ValueError("generated Q54 K4 delayed comparison requires local transport")
+    _check_q54_threads(evaluator_threads, k4=k4)
     if sys.platform != "darwin" or type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
         raise ValueError("generated Q54 benchmark requires Darwin and a positive timeout")
     started = monotonic()
     deadline = started + timeout
     memory = _k4_delayed_memory_prequote(wan=False) if k4 else _delayed_live_memory_prequote(wan=wan)
-    profile = {"k4": True} if k4 else {}
+    profile = {"k4": True, "evaluator_threads": evaluator_threads} if k4 else {}
 
     def measure(resources):
         work_deadline = resources.child_work_deadline(deadline)
@@ -2031,7 +2035,7 @@ def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, tim
         with _generated_q54_scratch(scratch_path, resources) as scratch_fd:
             _require_empty_q54_scratch(scratch_fd, "delayed attention")
             role_start = monotonic()
-            transport = {}
+            transport = {"k4": True} if k4 else {}
             if wan:
                 from pllm.runtime.native_wan import SharedPacer
 
@@ -2039,7 +2043,7 @@ def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, tim
             result = _run_generated_q54_roles(
                 probe, comparison.fixture, plan_path, scratch_fd, quote=quote, resources=resources,
                 deadline=work_deadline, assessment_bytes=0, diagnostics=True, fourfold=True,
-                delayed_attention=True, _comparison=comparison, **profile, **transport,
+                delayed_attention=True, _comparison=comparison, **transport,
             )
             sample = transport["wan_pacer"].snapshot() if wan else None
             # The handoff requires exact EOF and both zero exits. Also verify
@@ -2048,6 +2052,8 @@ def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, tim
             _check_generated_q54_disk(scratch_fd, scratch_floor)
         check_work()
         report = comparison._assess_delayed_result(result)
+        if k4:
+            report["evaluator_threads"] = quote["evaluator_threads"]
         if wan:
             report["wan_emulation"] = _q54_pipe_wan_report(sample)
         check_work()

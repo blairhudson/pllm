@@ -22,6 +22,9 @@ GiB = 1 << 30
 # Round up the measured native packed attention/resident refresh peaks.
 PACKED_REFRESH_RSS_BASIS = 6 * GiB
 REFRESH_RSS_CAP = 8 * GiB
+# Shared continuation allowance for alignment, encoding and up to four
+# OpenFHE threads within one evaluator. No concurrent heads or stages.
+CONTINUATION_ARITHMETIC_SCRATCH = 416 << 20
 REFRESH_HOST_RESERVE = GiB
 BLOCK_SCORE_TOWERS = 25
 BLOCK_VALUE_TOWERS = 6
@@ -296,14 +299,18 @@ def _refresh_role_command(probe, role, descriptors, mode):
     return [str(probe), role, *map(str, descriptors), *mode]
 
 
+def _check_q54_threads(evaluator_threads, *, k4):
+    if type(evaluator_threads) is not int or evaluator_threads not in ((1, 4) if k4 else (1,)):
+        raise ValueError("generated Q54 requires one evaluator thread or four for local K4 PRE64")
+
+
 def _generated_q54_role_args(probe, *, mode, evaluator_threads, resources, deadline,
                              request_read, request_write, reply_read, reply_write, plan_fd, scratch_fd):
     """Plan argv/pass_fds only, leaving descriptor custody with the caller."""
     if not isinstance(mode, (list, tuple)):
         raise ValueError("generated Q54 requires only --packed-inputs and an exact generated Q54 selector")
     _q54_result_layout(tuple(mode))
-    if type(evaluator_threads) is not int or evaluator_threads != 1:
-        raise ValueError("generated Q54 requires one evaluator thread")
+    _check_q54_threads(evaluator_threads, k4=tuple(mode) == _GENERATED_Q54_K4_PRE64_MODE)
     if (sys.platform != "darwin" or resources is None or type(deadline) not in (int, float)
             or not 0 < deadline < float("inf")):
         raise ValueError("generated Q54 requires Darwin and a shared resource deadline")
@@ -318,7 +325,7 @@ def _generated_q54_role_args(probe, *, mode, evaluator_threads, resources, deadl
     resources.remaining(deadline)
     client = _refresh_role_command(probe, "refresh-client-v1", client_fds, mode)
     evaluator = _refresh_role_command(probe, "refresh-evaluator-v1", evaluator_fds,
-                                      (*mode, "--evaluator-threads=1"))
+                                      (*mode, f"--evaluator-threads={evaluator_threads}"))
     return (client, client_fds), (evaluator, evaluator_fds)
 
 
@@ -530,7 +537,7 @@ def _check_generated_q54_disk(scratch_fd, floor):
 def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin, scratch_floor, resources, deadline,
                                 *, fresh_tail=False, diagnostics=False, balanced_mlp=False, rotation_parity=False,
                                 fourfold=False, early_value=False, delayed_attention=False, wan_pacer=None,
-                                k4=False):
+                                k4=False, evaluator_threads=1):
     mode = _q54_selector(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold,
                          early_value, delayed_attention, k4=k4)
     if wan_pacer is not None:
@@ -569,13 +576,20 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
             raise ValueError("generated Q54 fixture and result pipes require descriptors >=3")
         (client_argv, client_fds), (eval_argv, eval_fds) = _generated_q54_role_args(
             probe, mode=mode,
-            evaluator_threads=1, resources=resources, deadline=deadline,
+            evaluator_threads=evaluator_threads, resources=resources, deadline=deadline,
             request_read=request_read, request_write=request_write, reply_read=reply_read, reply_write=reply_write,
             plan_fd=plan, scratch_fd=scratch_fd,
         )
         _check_generated_q54_disk(scratch_fd, scratch_floor)
+        # OpenFHE caches the initial OpenMP maximum at process startup.
+        # Keep the parent and client single-threaded in both arms.
+        evaluator_options = {}
+        if k4:
+            evaluator_options["env"] = dict(os.environ, OMP_NUM_THREADS=str(evaluator_threads),
+                                             OMP_DYNAMIC="FALSE", OMP_WAIT_POLICY="PASSIVE")
         evaluator = resources.launch(subprocess.Popen, eval_argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, pass_fds=eval_fds, exact_exit_deadline=deadline)
+                                     stderr=subprocess.DEVNULL, pass_fds=eval_fds, exact_exit_deadline=deadline,
+                                     **evaluator_options)
         for close in (close_request_read, close_reply_write):
             close()
         resources.remaining(deadline)
@@ -679,6 +693,8 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
         ) if enabled}
         if wan_pacer is not None:
             mode["wan_pacer"] = wan_pacer
+        if k4:
+            mode["evaluator_threads"] = quote["evaluator_threads"]
         staged = _measure_generated_q54_roles(
             probe, fixture, plan_path, scratch_fd, plan_pin, quote["minimum_scratch_disk_bytes"],
             resources, deadline, **mode,

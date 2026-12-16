@@ -43,7 +43,13 @@
 #include <sys/proc_info.h>
 #endif
 
-#if defined(PLLM_OPENFHE_Q54_DELAYED_ATTENTION) || defined(PLLM_OPENFHE_Q54_K4_PRE64)
+#if defined(PLLM_OPENFHE_Q54_K4_OPENMP)
+#if !defined(PLLM_OPENFHE_Q54_K4_PRE64) || defined(PLLM_OPENFHE_Q54_DELAYED_ATTENTION) || \
+    !defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || !defined(WITH_OPENMP) || \
+    !defined(_OPENMP) || !defined(PARALLEL) || defined(WITH_REDUCED_NOISE)
+#error "K4 OpenMP requires K4 PRE64 alone with macOS, OpenMP and unreduced noise"
+#endif
+#elif defined(PLLM_OPENFHE_Q54_DELAYED_ATTENTION) || defined(PLLM_OPENFHE_Q54_K4_PRE64)
 #if !defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || defined(WITH_OPENMP) || \
     defined(_OPENMP) || defined(PARALLEL) || defined(WITH_REDUCED_NOISE)
 #error "Private generated Q54 delayed roles require macOS and serial, unreduced-noise OpenFHE"
@@ -1086,7 +1092,7 @@ void check_stage_key_faults(const CryptoContext<DCRTPoly>& context, const Privat
     }
 }
 
-void set_continuation_threads(const char* role, int requested) {
+int set_continuation_threads(const char* role, int requested) {
     OpenFHEParallelControls.SetNumThreads(requested);
     const auto limit = OpenFHEParallelControls.GetNumThreads();
     int team = 1;
@@ -1102,6 +1108,7 @@ void set_continuation_threads(const char* role, int requested) {
     std::cerr << "CKKS continuation: " << role << " requested_threads=" << requested
               << " openfhe_thread_limit=" << limit << " observed_probe_team=" << team << '\n';
     require(team <= limit && limit <= requested, "continuation OpenMP team exceeds the memory quote");
+    return team;
 }
 
 void check_packed_ciphertext_state(const CryptoContext<DCRTPoly>& context, ConstCiphertext<DCRTPoly> ciphertext,
@@ -4291,13 +4298,13 @@ void check_q54_modeled_attention_scales(const CryptoContext<DCRTPoly>& context) 
     }
 }
 
-void check_q54_modeled_attention_profile(const CryptoContext<DCRTPoly>& context) {
-#if defined(WITH_REDUCED_NOISE) || defined(WITH_OPENMP)
+void check_q54_modeled_attention_profile(const CryptoContext<DCRTPoly>& context, int threads = 1) {
+#if defined(WITH_REDUCED_NOISE) || (defined(WITH_OPENMP) && !defined(PLLM_OPENFHE_Q54_K4_OPENMP))
     require(false, "Q54 modeled attention requires the unreduced-noise serial build profile");
 #endif
     static_assert(NATIVEINT == 64 && composed_ring == 131072 && std::numeric_limits<double>::is_iec559 &&
                   std::numeric_limits<double>::digits == 53);
-    require(OpenFHEParallelControls.GetNumThreads() == 1 &&
+    require(OpenFHEParallelControls.GetNumThreads() == threads &&
                 context->FindAutomorphismIndex(4) == q54_attention_index,
             "wrong Q54 modeled attention thread budget or automorphism");
     check_q54_modeled_attention_scales(context);
@@ -4620,9 +4627,10 @@ private:
     Q54ModeledAttention(const Q54ModeledAttention&) = delete;
     Q54ModeledAttention& operator=(const Q54ModeledAttention&) = delete;
 
-    Q54ModeledAttention(const CryptoContext<DCRTPoly>& context, const PackedPlan& canonical, Q54AttentionProfile profile)
+    Q54ModeledAttention(const CryptoContext<DCRTPoly>& context, const PackedPlan& canonical, Q54AttentionProfile profile,
+                        int threads = 1)
         : context_(context), schedule_(Q54ModeledAttentionSchedule::admit(canonical, profile)) {
-        check_q54_modeled_attention_profile(context_);
+        check_q54_modeled_attention_profile(context_, threads);
     }
 
     Ciphertext<DCRTPoly> evaluate(Ciphertext<DCRTPoly> query, const ResidentKV& resident,
@@ -4946,7 +4954,9 @@ public:
 
 private:
     friend void generated_q54_evaluator(OwnedProbeFd&, OwnedProbeFd&, OwnedProbeFd&, OwnedProbeFd&,
-                                        bool, bool, bool, bool, bool, bool, Q54RoleProfile);
+                                        bool, bool, bool, bool, bool, bool, Q54RoleProfile, int);
+
+    int evaluator_threads_ = 1;
 
     bool modeled_prefix() const { return role_ != Q54RoleProfile::Standard; }
 
@@ -5187,7 +5197,7 @@ private:
         const auto& keys = lineage.session.keys;
         HeadPair witness(*this, lineage, lineage.attention, lineage.phase, &lineage.session.keys,
                          queries[0], queries[1], resident);
-        const Q54ModeledAttention attention(context_, lineage.attention, plan_.attention_profile);
+        const Q54ModeledAttention attention(context_, lineage.attention, plan_.attention_profile, evaluator_threads_);
         const auto rows = q54_phase_shape(lineage.phase).rows;
         std::vector<Ciphertext<DCRTPoly>> tiles(1);
         for (uint32_t head = 0; head < queries.size(); ++head) {
@@ -5528,7 +5538,7 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
 [[maybe_unused]] void generated_q54_evaluator(
     OwnedProbeFd& plan_fd, OwnedProbeFd& scratch, OwnedProbeFd& receive_fd, OwnedProbeFd& send_fd, bool fresh_tail,
     bool diagnostics = false, bool balanced_mlp = false, bool rotation_parity = false, bool fourfold = false,
-    bool early_value = false, Q54RoleProfile role = Q54RoleProfile::Standard) {
+    bool early_value = false, Q54RoleProfile role = Q54RoleProfile::Standard, int threads = 1) {
     const auto admission_binding =
         q54_admission_binding(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, role);
     const auto context = prepare_identity_context("generated Q54 evaluator", true);
@@ -5538,6 +5548,18 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
                                      role);
     require(plan.eof() && !plan.bad(), "generated Q54 provider plan did not reach EOF");
     plan_fd.close_checked("could not close generated Q54 provider plan descriptor");
+#ifdef PLLM_OPENFHE_Q54_K4_OPENMP
+    // Context setup and the entire sealed parser run serially in both arms.
+    if (role == Q54RoleProfile::RefinedK4Pre64) {
+        require((threads == 1 || threads == 4) &&
+                    set_continuation_threads("K4 evaluator", threads) == threads,
+                "wrong K4 OpenMP team size");
+        evaluator.evaluator_threads_ = threads;
+    } else
+#endif
+    {
+        require(threads == 1, "wrong generated Q54 thread budget");
+    }
     select_generated_scratch(scratch.get(), "insufficient temporary disk space for generated Q54 custody",
                              "could not select pinned generated Q54 scratch directory", false);
     // Dedicated evaluator process: cwd now pins the same directory.
@@ -6541,7 +6563,7 @@ int run_generated_q54_client(int send, int receive, const GeneratedQ54RoleOption
 }
 
 int run_generated_q54_evaluator(int plan, int scratch, int receive, int send,
-                                const GeneratedQ54RoleOptions& options) noexcept {
+                                const GeneratedQ54RoleOptions& options, int threads = 1) noexcept {
     try {
         require_generated_q54_owned_fds(std::array{plan, scratch, receive, send});
         OwnedProbeFd plan_fd(plan), scratch_fd(scratch), receive_fd(receive), send_fd(send);
@@ -6553,7 +6575,7 @@ int run_generated_q54_evaluator(int plan, int scratch, int receive, int send,
         }
         generated_q54_evaluator(plan_fd, scratch_fd, receive_fd, send_fd, options.fresh_tail, options.diagnostics,
                                 options.balanced_mlp, options.rotation_parity, options.fourfold, options.early_value,
-                                options.profile);
+                                options.profile, threads);
         return 0;
     } catch (...) {
         return 1;
@@ -6621,6 +6643,12 @@ extern "C" int pllm_openfhe_probe_generated_q54_k4_pre64_evaluator(
     int plan, int scratch, int receive, int send) noexcept {
     return run_generated_q54_evaluator(plan, scratch, receive, send, q54_k4_pre64_role);
 }
+#ifdef PLLM_OPENFHE_Q54_K4_OPENMP
+extern "C" int pllm_openfhe_probe_generated_q54_k4_pre64_evaluator_omp4(
+    int plan, int scratch, int receive, int send) noexcept {
+    return run_generated_q54_evaluator(plan, scratch, receive, send, q54_k4_pre64_role, 4);
+}
+#endif
 #else
 // Reserved standalone ABI. Refuse before adopting descriptors or doing I/O.
 extern "C" int pllm_openfhe_probe_generated_q54_k4_pre64_client(int, int) noexcept {

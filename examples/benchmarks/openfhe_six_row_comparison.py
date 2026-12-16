@@ -728,7 +728,7 @@ def _prepare_generated_k4_comparison(*, check_work=None, wan=False):
     return _prepare_generated_k4(preparation, check_work=check, wan=wan)
 
 
-def _prepare_generated_k4(preparation, *, check_work, wan, admitted_memory=None):
+def _prepare_generated_k4(preparation, *, check_work, wan, admitted_memory=None, evaluator_threads=1):
     check_work()
     staged, binding, skip = upstream._generated_composition_operands()
     check_work()
@@ -741,7 +741,8 @@ def _prepare_generated_k4(preparation, *, check_work, wan, admitted_memory=None)
     if admitted_memory is not None:
         if quote["memory"] != admitted_memory:
             raise ValueError("generated Q54 K4 live memory differs from pre-preparation admission")
-        live_quote = dict(quote, scope="private generated K4 PRE64 local benchmark; supervised admission estimate")
+        live_quote = dict(quote, evaluator_threads=evaluator_threads,
+                          scope="private generated K4 PRE64 local benchmark; supervised admission estimate")
         admission = True, live_quote
     check_work()
     _check_refined_packed_schedule(candidate, staged[1], check_work=check_work, rms_rescale=4)
@@ -752,8 +753,9 @@ def _prepare_generated_k4(preparation, *, check_work, wan, admitted_memory=None)
     return comparison, provider, quote, report
 
 
-def _generated_delayed_comparison(*, admitted_memory=None, check_work=None, wan=False, k4=False):
+def _generated_delayed_comparison(*, admitted_memory=None, check_work=None, wan=False, k4=False, evaluator_threads=1):
     """Prepare a private delayed comparison from one pinned generated snapshot."""
+    roles._check_q54_threads(evaluator_threads, k4=k4)
     if k4:
         if wan:
             raise ValueError("generated Q54 K4 delayed comparison requires local transport")
@@ -766,6 +768,7 @@ def _generated_delayed_comparison(*, admitted_memory=None, check_work=None, wan=
             raise ValueError("generated Q54 K4 delayed live memory does not cover preparation")
         comparison, _, _, _ = _prepare_generated_k4(
             preparation, check_work=check_work, wan=False, admitted_memory=admitted_memory,
+            evaluator_threads=evaluator_threads,
         )
         return comparison
 

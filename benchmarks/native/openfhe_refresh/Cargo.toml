@@ -10,6 +10,7 @@ publish = false
 generated-q54-delayed-attention = []
 # Requires the separate K4 PRE64 entry points in the provider archive.
 generated-q54-k4-pre64 = []
+generated-q54-k4-openmp = ["generated-q54-k4-pre64"]
 
 # Keep this external backend out of normal PLLM builds.
 [workspace]

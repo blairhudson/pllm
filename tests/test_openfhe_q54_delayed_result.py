@@ -816,6 +816,7 @@ def local_q54_launch(tmp_path, monkeypatch):
     path = tmp_path / "plan"
     path.write_bytes(k4_plan)
     quote = {
+        "evaluator_threads": 1,
         "memory": upstream._delayed_live_memory_prequote(),
         "minimum_scratch_disk_bytes": 1,
         "common_bytes": {"pipe_buffers": 3 << 20, "client_slot_workspace": 1 << 20},
@@ -899,7 +900,7 @@ def test_local_q54_refuses_cross_profile_before_admission(local_q54_launch, k4):
     assert not launch.observed and not launch.launches
 
 
-@pytest.mark.parametrize("fault", ["plan", "post_run_plan", "policy", "quote", "assessment"])
+@pytest.mark.parametrize("fault", ["plan", "post_run_plan", "policy", "quote", "threads", "assessment"])
 def test_local_q54_k4_burns_refused_launch(local_q54_launch, monkeypatch, fault):
     launch = local_q54_launch
     request = launch.request(k4=True)
@@ -917,11 +918,14 @@ def test_local_q54_k4_burns_refused_launch(local_q54_launch, monkeypatch, fault)
         launch.resources.policy = replace(policy, launch_available_bytes=policy.launch_available_bytes - 1)
     elif fault == "quote":
         overrides["quote"] = dict(launch.quote, minimum_scratch_disk_bytes=0)
+    elif fault == "threads":
+        overrides["quote"] = dict(launch.quote, evaluator_threads=4)
     else:
         overrides["assessment_bytes"] = 1
     messages = {
         "plan": "provider plan pin differs", "post_run_plan": "provider plan pin differs",
         "policy": "admitted resource policy", "quote": "quoted allowances", "assessment": "quoted allowances",
+        "threads": "quoted allowances",
     }
     with pytest.raises(ValueError, match=messages[fault]):
         launch.run(request, **overrides)
@@ -932,8 +936,11 @@ def test_local_q54_k4_burns_refused_launch(local_q54_launch, monkeypatch, fault)
 
 
 @pytest.mark.parametrize("has_eof", [False, True])
-def test_local_q54_k4_uses_exact_selector_and_one_use_handoff(local_q54_launch, monkeypatch, has_eof):
+@pytest.mark.parametrize("threads", [1, 4])
+def test_local_q54_k4_uses_exact_selector_and_one_use_handoff(local_q54_launch, monkeypatch, has_eof, threads):
     launch = local_q54_launch
+    launch.quote["evaluator_threads"] = threads
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
     request = launch.request(k4=True)
     duplex = roles._q54_duplex
     selector = ("--packed-inputs", "--generated-q54-k4-pre64-v1")
@@ -978,8 +985,11 @@ def test_local_q54_k4_uses_exact_selector_and_one_use_handoff(local_q54_launch, 
     (evaluator, evaluator_args), (client, client_args) = launch.launches
     assert evaluator == [
         "probe", "refresh-evaluator-v1", *map(str, evaluator_args["pass_fds"]), *selector,
-        "--evaluator-threads=1",
+        f"--evaluator-threads={threads}",
     ]
+    assert evaluator_args["env"]["OMP_NUM_THREADS"] == str(threads)
+    assert evaluator_args["env"]["OMP_DYNAMIC"] == "FALSE"
+    assert "env" not in client_args and os.environ["OMP_NUM_THREADS"] == "1"
     assert client == ["probe", "refresh-client-v1", *map(str, client_args["pass_fds"]), *selector]
     for role_args in (evaluator_args, client_args):
         assert role_args["exact_exit_deadline"] == 50

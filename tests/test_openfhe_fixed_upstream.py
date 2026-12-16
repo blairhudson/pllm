@@ -328,8 +328,8 @@ def test_q54_private_endpoint_order_and_transport():
         assert positions == sorted(positions)
         assert "std::cout" not in endpoint and "/dev/fd/" not in endpoint
     assert client.count("context->Decrypt") == 1
-    assert "fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity, fourfold, early_value)" in client
-    assert "fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value)" in evaluator
+    assert "q54_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity, fourfold, early_value, role)" in client
+    assert "q54_admission_binding(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, role)" in evaluator
     retire = provider.split("spool.finish(request, wire, [&] {", 1)[1].split("});", 1)[0]
     assert retire.index("keys.finish()") < retire.index("close_request()")
     rust = (native / "src/main.rs").read_text()
@@ -1154,7 +1154,11 @@ def test_q54_attention_key_witness_stays_private_and_spool_bound():
     assert "std::weak_ptr<T> owner_" in witness and ".lock()" not in witness
 
     keys = source.split("class ContinuationKeys {", 1)[1].split("\n};", 1)[0]
-    assert source.count("require_loaded_attention_keys(") == 4
+    for borrow in ("borrow_attention_relin", "borrow_attention_rotation"):
+        body = keys.split(f"{borrow}(", 1)[1].split("\n    }", 1)[0]
+        assert body.index("require_loaded_attention_keys(context, phase)") < body.index("return ")
+    modeled = source.split("class Q54ModeledAttention {", 1)[1].split("\n};", 1)[0]
+    assert "keys.require_loaded_attention_keys(context_, phase)" in modeled
     assert keys.index("private:") < keys.index("void require_loaded_attention_keys(")
     phase = keys.split("void require_attention_phase(", 1)[1].split("\n    }", 1)[0]
     for guard in ("attention_phase_ == phase", "phase * stages", "context == context_"):
@@ -1197,7 +1201,7 @@ def test_q54_repack_handoff_uses_verified_lexical_lineage():
     evaluator = source.split("class GeneratedQ54Evaluator {", 1)[1].split("\n};", 1)[0]
     assert evaluator.index("private:") < evaluator.index("void evaluate(")
     assert "keys.tag() == confirmed.tag" in evaluator
-    assert (evaluator.index("rms_audit.emplace(context_, confirmed.tag)")
+    assert (evaluator.index("rms_audit.emplace(context_, confirmed.tag, q54_modeled_rms_profile(role_))")
             < evaluator.index("const Session session{keys, confirmed, rms_audit ? &*rms_audit : nullptr}")
             < evaluator.index("evaluate_phase(session, request, spool, phase)")
             < evaluator.index("rms_audit->finish()")
