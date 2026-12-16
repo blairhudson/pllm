@@ -1,11 +1,10 @@
 """Generated 4+1+1 parity for one protected attention/O-plus-skip block.
 
-SEAL uses the shared CKKS provider, framing, and arithmetic with a test-local
-third phase. It starts at projected Q/K/V and stops at the encrypted residual
-block. It does not qualify a SemanticDecoderRuntime request, QKV projection,
-post-attention RMS/MLP, or trained weights. The separate OpenFHE Q54/K4 route
-has its own fixed profile and terminal-only opening; this test neither opens
-its resident KV nor qualifies it with SEAL tolerances.
+The shared decoder supplies projected inputs and consumes the opened residual
+tile via a test-only splice. Only head zero and the second O-plus-skip tile use
+SEAL. The other tile, QKV, MLP and head remain clear. This does not qualify a
+protected decoder request or trained weights. The separate OpenFHE Q54/K4
+route has its own fixed profile and terminal-only opening.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -73,7 +72,7 @@ def _expected_slots(key, value, block, slots):
 
 def _check(actual, expected, *, phase, name, atol):
     actual = np.asarray(actual)
-    if actual.shape != expected.shape or not np.isfinite(actual).all():
+    if actual.shape != expected.shape or not np.isfinite(actual).all() or not np.isfinite(expected).all():
         pytest.fail(f"phase {phase} {name}: invalid shape or nonfinite values", pytrace=False)
     if np.max(np.abs(actual - expected)) > atol:
         pytest.fail(f"phase {phase} {name}: absolute tolerance {atol:g} exceeded", pytrace=False)
@@ -105,17 +104,17 @@ class _Slots(RoundedArithmetic):
         return ckks.sum_rotated(self, product, rotations)
 
 
-@pytest.mark.parametrize("fault", [None, "resident key", "resident value", "output block"])
-def test_fixed_slot_decoder_state_parity(fault):
-    q, k, v, skip = _fixture()
+def _fixed_slots():
     arithmetic = _Slots(40)
-    anchor = arithmetic.encode(chain.pack_attention_anchor(k[0], TILE_SLOTS))
     key = value = np.zeros(TILE_SLOTS)
+    anchor = None
 
-    for ordinal, (rows, stop) in enumerate(PHASES):
-        start = stop - rows
+    def run(ordinal, q, k, v, skip):
+        nonlocal anchor, key, value
+        if ordinal == 0:
+            anchor = arithmetic.encode(chain.pack_attention_anchor(k[0], TILE_SLOTS))
         query, new_key, new_value = chain.pack_attention_operands(
-            q[start:stop], k[start:stop], v[start:stop], chain.FEATURES**-0.5,
+            q, k, v, chain.FEATURES**-0.5,
             ordinal=ordinal, slots=TILE_SLOTS, resident=True, shapes=PHASES,
         )
         key = arithmetic.add(key, arithmetic.encode(new_key))
@@ -124,14 +123,26 @@ def test_fixed_slot_decoder_state_parity(fault):
             arithmetic, arithmetic.encode(query), arithmetic.add(key, -anchor), value,
             ordinal=ordinal, projected=True, shapes=PHASES,
         )
-        residual = chain.pack_diagonal_zero(skip[start:stop, chain.FEATURES:], TILE_SLOTS)
+        residual = chain.pack_diagonal_zero(skip[:, chain.FEATURES:], TILE_SLOTS)
         output = arithmetic.add(projection, arithmetic.encode(residual))
+        result = output.reshape(chain.FEATURES, chain.POSITIONS, chain.ROWS)[:, 0, :len(q)].T
+        return (key, value, output), result
+
+    return run
+
+
+@pytest.mark.parametrize("fault", ["resident key", "resident value", "output block"])
+def test_fixed_slot_decoder_state_parity(fault):
+    q, k, v, skip = _fixture()
+    run = _fixed_slots()
+    for ordinal, (rows, stop) in enumerate(PHASES):
+        start = stop - rows
+        actual, _ = run(ordinal, q[start:stop], k[start:stop], v[start:stop], skip[start:stop])
         block = _dense_block(q, k, v, skip, start, stop)
         expected = _expected_slots(k[:stop], v[:stop], block, TILE_SLOTS)
-        actual = (key, value, output)
         _check_phase(actual, expected, ordinal)
 
-        if ordinal == 2 and fault is not None:
+        if ordinal == 2:
             # Corrupt a retained old row while preserving the valid terminal
             # output, or corrupt the terminal while preserving both KV owners.
             index = ("resident key", "resident value", "output block").index(fault)
@@ -142,13 +153,116 @@ def test_fixed_slot_decoder_state_parity(fault):
                 _check_phase(corrupted, expected, ordinal)
 
 
+@pytest.fixture
+def decoder(tmp_path):
+    from safetensors.numpy import load_file, save_file
+    from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
+    from test_decoder_continuation import bound_checkpoint, runtime_for
+
+    root = create_tiny_llama_checkpoint(
+        tmp_path / "generated", hidden_size=chain.INPUT_WIDTH, intermediate_size=192,
+        num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1, head_dim=chain.FEATURES,
+    )
+    # Bound the generated scores within the fixed polynomial profile.
+    path = root / "model.safetensors"
+    tensors = load_file(path)
+    tensors["model.layers.0.input_layernorm.weight"] *= 0.25
+    save_file(tensors, path, metadata={"format": "pt"})
+    engine, compiled, _, _ = bound_checkpoint(root, bound=6)
+    return lambda: runtime_for(compiled, engine)[0]
+
+
+def _splice(runtime, project):
+    """Use semantic operator inputs, not model-specific operation IDs."""
+    local = runtime._local
+    trace = {}
+
+    def observe(operation, values, *args, **kwargs):
+        result = local(operation, values, *args, **kwargs)
+        kind = operation["operator"]
+        inputs = operation["inputs"]
+        if kind == "attention_scores":
+            trace.clear()
+            trace["query"] = values[inputs[0]][0, 0]
+            trace["key"] = values[inputs[1]][0, 0]
+        elif kind == "attention_values":
+            trace["value"] = values[inputs[1]][0, 0]
+            trace["context"] = result[0, 0]
+        elif kind == "residual_add":
+            if "block" not in trace:
+                trace["skip"] = values[inputs[0]]
+                trace["block"] = project(trace)
+                result[:, chain.FEATURES:] = trace["block"]
+            else:
+                trace["layer"] = result.copy()
+        return result
+
+    runtime._local = observe
+    return trace
+
+
+def _decoder_parity(decoder, run, slots):
+    ids = [23, 4, 9, 12, 42, 7]
+    candidate = decoder()
+    opened_blocks = []
+
+    def clear(trace):
+        # The ordinary causal softmax and weighted values are independent of
+        # the CKKS polynomial, diagonal packing and reciprocal implementation.
+        head = trace["context"]
+        return trace["skip"][:, chain.FEATURES:] + 0.5 * head - 0.25 * np.roll(head, -1, axis=1)
+
+    def protected(trace):
+        for name in ("query", "skip"):
+            _check(trace[name], reference[name][-rows:], phase=ordinal, name=name, atol=KV_ATOL)
+        state, block = run(
+            ordinal, trace["query"], trace["key"][-rows:], trace["value"][-rows:], trace["skip"],
+        )
+        key, value = cache.key[:, 0], cache.value[:, 0]
+        polynomial = _dense_block(reference["query"], key, value, reference["skip"], stop - rows, stop)
+        target = reference["block"][-rows:]
+        _check(polynomial, target, phase=ordinal, name="dense approximation", atol=chain.CONTEXT_CKKS_ATOL)
+        _check_phase(state, _expected_slots(key, value, polynomial, slots), ordinal)
+        _check(block, target, phase=ordinal, name="client output", atol=chain.CONTEXT_CKKS_ATOL)
+        opened_blocks.append(block.copy())
+        return block
+
+    actual = _splice(candidate, protected)
+    for ordinal, (rows, stop) in enumerate(PHASES):
+        fresh = decoder()
+        reference = _splice(fresh, clear)
+        expected = fresh.prepare_ids(ids[:stop])[1]
+        cache, = fresh.snapshot().caches
+        if ordinal == 0:
+            logits = candidate.prepare_ids(ids[:stop])[1]
+        else:
+            logits = candidate.decode_step(ids[stop - 1], candidate.caches)[0]
+        current, = candidate.snapshot().caches
+        for name in ("key", "value"):
+            _check(getattr(current, name), getattr(cache, name), phase=ordinal, name=name, atol=KV_ATOL)
+        # A small, valid CKKS error can cross a W8A8 rounding boundary. Check
+        # the downstream computation bit-for-bit on the same opened inputs,
+        # then compare final logits independently against the dense reference.
+        replay = decoder()
+        tail = _splice(replay, lambda _: np.concatenate(opened_blocks))
+        replay_logits = replay.prepare_ids(ids[:stop])[1]
+        _check(actual["layer"], tail["layer"][-rows:], phase=ordinal, name="layer replay", atol=0)
+        _check(logits, replay_logits, phase=ordinal, name="logit replay", atol=0)
+        _check(logits, expected, phase=ordinal, name="logits", atol=chain.CONTEXT_CKKS_ATOL)
+        assert np.argmax(logits) == np.argmax(expected)
+
+
+def test_shared_decoder_fixed_slots(decoder):
+    _decoder_parity(decoder, _fixed_slots(), TILE_SLOTS)
+
+
 @pytest.mark.he
 @pytest.mark.slow
 @pytest.mark.skipif(
     os.environ.get("PLLM_RUN_ENCRYPTED_DECODER_PARITY") != "1",
     reason="opt in to the native SEAL attention allocation",
 )
-def test_seal_encrypted_decoder_state_parity(monkeypatch, tmp_path):
+def test_seal_encrypted_decoder_state_parity(monkeypatch, tmp_path, decoder):
     import _sealapi_cpp as seal
     from pllm import _native
 
@@ -175,7 +289,6 @@ def test_seal_encrypted_decoder_state_parity(monkeypatch, tmp_path):
         return reply
 
     monkeypatch.setattr(ckks.Provider, "evaluate", observe_resident)
-    q, k, v, skip = _fixture()
     provider_dir = tmp_path / "provider"
     provider_dir.mkdir()
 
@@ -194,7 +307,7 @@ def test_seal_encrypted_decoder_state_parity(monkeypatch, tmp_path):
                 connect=lambda: client_sock,
             )
             try:
-                _verify_seal_phases(client, connection, snapshots, q, k, v, skip, monkeypatch)
+                _verify_seal_phases(client, connection, snapshots, decoder, monkeypatch)
             finally:
                 connection.close()
                 client.retire()
@@ -206,7 +319,7 @@ def test_seal_encrypted_decoder_state_parity(monkeypatch, tmp_path):
     assert snapshots.empty()
 
 
-def _verify_seal_phases(client, connection, snapshots, q, k, v, skip, monkeypatch):
+def _verify_seal_phases(client, connection, snapshots, decoder, monkeypatch):
     engine = chain.EncryptedDiagonalAttention(client, connection, resident_cache=True)
     slots = client.encoder.slot_count()
     decryptor = client.decryptor  # Retained only for the generated-fixture audit.
@@ -219,14 +332,9 @@ def _verify_seal_phases(client, connection, snapshots, q, k, v, skip, monkeypatc
         return decoded
 
     monkeypatch.setattr(client, "receive", capture_output)
-    for ordinal, (rows, stop) in enumerate(PHASES):
-        start = stop - rows
-        block = _dense_block(q, k, v, skip, start, stop)
-        expected = _expected_slots(k[:stop], v[:stop], block, slots)
-        result = engine.context(
-            q[start:stop], k[start:stop], v[start:stop], chain.FEATURES**-0.5,
-            residual_input=skip[start:stop],
-        )
+
+    def run(ordinal, q, k, v, skip):
+        result = engine.context(q, k, v, chain.FEATURES**-0.5, residual_input=skip)
         cache_ordinal, pair = snapshots.get_nowait()
         assert cache_ordinal == ordinal
         assert engine.cache_remaining_levels == [chain.OUTPUT_DEPTH] * 2
@@ -243,5 +351,6 @@ def _verify_seal_phases(client, connection, snapshots, q, k, v, skip, monkeypatc
             decryptor.decrypt(ciphertext, plain)
             state.append(client.encoder.decode_double(plain))
         del pair, ciphertext  # Release audit handles before staging the next append.
-        _check_phase((*state, opened.pop()), expected, ordinal)
-        _check(result, block, phase=ordinal, name="client output", atol=chain.CONTEXT_CKKS_ATOL)
+        return (*state, opened.pop()), result
+
+    _decoder_parity(decoder, run, slots)
