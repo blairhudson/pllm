@@ -1,0 +1,139 @@
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+
+from examples.benchmarks import openfhe_trained_comparison as trained
+
+
+SNAPSHOT = Path("/unused/local") / trained.continuation.CHECKPOINT_REVISION
+REPORT = {
+    "status": trained.observer.DELAYED_PASS,
+    "checked_residual_rows": 6,
+    "checked_terminal_slots": 24576,
+    "residual_l2_upper_max": 1e-8,
+    "rms_row_relative_l2_max": 1e-8,
+    "mlp_all_slot_abs_error_max": 1e-6,
+}
+
+
+@pytest.fixture
+def binding_call(monkeypatch):
+    policy = trained.trained_resource_policy()
+    # Exercise the admission predicates without opening a real resource scope.
+    scope = object.__new__(trained.ExecutionResourceScope)
+    scope.policy = policy
+    scope.command_deadline = 100
+    scope.monitor_started = True
+    scope.state = "ACTIVE"
+    scope.remaining = Mock()
+    scope.observe = Mock()
+    scope.check = Mock()
+    options = dict(resources=scope, admitted_policy=policy, work_deadline=90,
+                   expected_source_sha256="a" * 64)
+    reader = Mock(side_effect=AssertionError("no checkpoint I/O"))
+    replay = Mock(side_effect=AssertionError("no heavy clear replay"))
+    monkeypatch.setattr(trained.continuation, "_trained_weights", reader)
+    monkeypatch.setattr(trained.comparison, "_prepare_k4_comparison", replay)
+    return options, reader, replay
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    ({"resources": None}, "active trained resource admission"),
+    ({"admitted_policy": None}, "active trained resource admission"),
+    ({"work_deadline": 100}, "work deadline"),
+    ({"work_deadline": float("nan")}, "work deadline"),
+    ({"expected_source_sha256": None}, "independent trained source digest"),
+    ({"expected_source_sha256": trained.upstream._GENERATED_OPERAND}, "independent trained source digest"),
+    ({"checkpoint": Path(trained.continuation.CHECKPOINT_REVISION)}, "absolute pinned local snapshot"),
+    ({"checkpoint": Path("/unused/wrong-revision")}, "absolute pinned local snapshot"),
+])
+def test_invalid_binding_fails_before_read(binding_call, change, error):
+    options, reader, replay = binding_call
+    with pytest.raises(ValueError, match=error):
+        trained._prepare_trained_k4_comparison(**({"checkpoint": SNAPSHOT, **options, **change}))
+    reader.assert_not_called()
+    replay.assert_not_called()
+
+
+def test_resource_policy_or_phase_drift_fails_before_read(binding_call, monkeypatch):
+    options, reader, _ = binding_call
+    weaker = replace(options["admitted_policy"], ongoing_available_bytes=1 << 30)
+    options["resources"].policy = weaker
+    with pytest.raises(ValueError, match="active trained resource admission"):
+        trained._prepare_trained_k4_comparison(SNAPSHOT, **(options | {"admitted_policy": weaker}))
+    options["resources"].policy = options["admitted_policy"]
+    monkeypatch.setattr(trained.continuation, "TWO_DECODE_SHAPES", ((4, 4), (2, 6)))
+    with pytest.raises(ValueError, match="token or phase binding"):
+        trained._prepare_trained_k4_comparison(SNAPSHOT, **options)
+    reader.assert_not_called()
+
+
+def test_reader_deadline_failure_never_reaches_replay(binding_call):
+    options, reader, replay = binding_call
+    scope = options["resources"]
+
+    def read(_path, resources):
+        scope.remaining.side_effect = TimeoutError("work deadline")
+        resources.check()
+
+    reader.side_effect = read
+    with pytest.raises(TimeoutError, match="work deadline"):
+        trained._prepare_trained_k4_comparison(SNAPSHOT, **options)
+    replay.assert_not_called()
+
+
+@pytest.mark.parametrize("mismatch", [None, "operand", "handoff", "launch", "report"])
+def test_bind_one_snapshot_to_offline_comparison(binding_call, mismatch):
+    options, reader, replay = binding_call
+    scope = options["resources"]
+    width, hidden = trained.upstream.WIDTH, trained.continuation.HIDDEN
+
+    def zeros(*shape):
+        return np.zeros(shape, dtype=np.float32)
+
+    staged = (zeros(6, hidden), zeros(hidden),
+              tuple((zeros(n, hidden), zeros(n)) for n in (width, width // 2, width // 2)),
+              zeros(width, width), zeros(width), tuple(zeros(width, width) for _ in range(3)),
+              trained.source.EPSILON, trained.source.THETA)
+    staged[0][5, 0] = 1
+    pin = trained.source.descriptor_operand_digest(staged)
+    options["expected_source_sha256"] = "a" * 64 if mismatch == "operand" else pin
+
+    def read(path, resources):
+        assert path == SNAPSHOT
+        scope.observe.assert_called_once_with(launch=True, _deadline=90)
+        resources.check()
+        return staged
+
+    request = object.__new__(trained.comparison.SixRowComparison)
+    request._set_pending(b"synthetic fixture", "c" * 64 if mismatch == "handoff" else pin, "b" * 64, (), (),
+                         admission=(False, {}) if mismatch == "launch" else None)
+
+    def prepare(operands, binding, skip, *, check_work):
+        assert operands is staged
+        assert (binding.tokens, binding.positions, binding.phases) == (
+            trained.observer.TOKENS, trained.observer.POSITIONS, trained.observer.PHASES,
+        )
+        np.testing.assert_array_equal(skip, staged[0][:, :width])
+        assert skip.flags.c_contiguous and not np.shares_memory(skip, staged[0])
+        check_work()
+        trained.comparison._owned_staged(operands, binding)
+        return request, {**REPORT, "unvalidated": 1} if mismatch == "report" else REPORT
+
+    reader.side_effect = read
+    replay.side_effect = prepare
+    if mismatch is None:
+        assert trained._prepare_trained_k4_comparison(SNAPSHOT, **options) == (request, REPORT)
+    else:
+        error = {"operand": "descriptor operand digest", "handoff": "checked offline result",
+                 "launch": "checked offline result",
+                 "report": "invalid six-row observer result"}[mismatch]
+        with pytest.raises(ValueError, match=error):
+            trained._prepare_trained_k4_comparison(SNAPSHOT, **options)
+    reader.assert_called_once()
+    replay.assert_called_once()
+    assert all(call.args == (90,) for call in scope.remaining.call_args_list)
+    assert all(call.kwargs == {"deadline": 90} for call in scope.check.call_args_list)
