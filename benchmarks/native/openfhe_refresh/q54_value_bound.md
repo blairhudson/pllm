@@ -1575,8 +1575,26 @@ of 5,205,786,624 B (8 GiB cap), minimum available memory of 10,530,127,872 B
 and zero growth in swap use or swapouts. Both roles exited zero, scratch
 was empty and the supervisor reported no cleanup errors. The admission
 estimate was 8,058,995,820 B. An earlier attempt stopped on host memory
-pressure before assessment. This isolated run measures one generated
-request, not inter-sample peaks, fresh-key variability or trained accuracy.
+pressure before assessment.
+
+Four more sequential launches with the same serial probe and sealed plan
+passed with fresh keys. All five completed draws checked six residuals and
+24,576 terminal slots each, with zero growth in swap use or swapouts and
+no reported cleanup failures. Reports: `target/k4-pre64.K2IvKolF/local.json`
+and `local-2.json` through `local-5.json`.
+
+| Draw | Role launch through assessment (s) | Sampled peak aggregate RSS (B) |
+| ---: | ---: | ---: |
+| 1 | 1,341.493 | 5,205,786,624 |
+| 2 | 1,361.823 | 5,445,730,304 |
+| 3 | 1,341.904 | 5,420,367,872 |
+| 4 | 1,407.416 | 5,201,690,624 |
+| 5 | 1,427.571 | 5,224,923,136 |
+
+Across all five, the largest residual L2 upper bound was 1.044e-8, RMS
+relative L2 was 5.756e-8, active MLP absolute error was 2.700e-7 and
+absolute padding was 7.396e-8 (rounded up). This measures repeatability
+on one generated input, not a failure-rate bound or trained accuracy.
 
 Use the [local Mode 8 recipe](#reproduce-on-darwin-arm64) with these
 substitutions for the generated 4/1/1 request:
