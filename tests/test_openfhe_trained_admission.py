@@ -20,19 +20,31 @@ def tiny_generated_shape(monkeypatch):
             raise ValueError("generated Q54 K4 WAN selection requires a boolean")
         if value is not candidate:
             raise ValueError("generated clear plan pin differs")
+        comparison = upstream._delayed_comparison_buffers()
+        artifacts = {"keys": 9 * 296 * (1 << 20), "provider_plan": upstream._RESCALED_RMS_PROVIDER_PIN[0],
+                     "client_fixture": upstream._CLIENT_PIN[0]}
         return {
             "memory": upstream._k4_delayed_memory_prequote(wan=wan),
             "preparation": upstream._delayed_preparation_quote(wan=wan, rms_rescale=4),
-            "key_spool": {"coefficient_bytes_on_disk": 9 * 296 * (1 << 20)},
+            "key_spool": {"coefficient_bytes_on_disk": artifacts["keys"]},
+            "disk_artifact_bytes": artifacts,
             "disk_bytes": 3_196_592_446,
+            "minimum_scratch_disk_bytes": admission.ckks.TRAINED_LIVE_SCRATCH_FLOOR,
             "ciphertext_spool_live_peak": 295_698_488,
+            "ciphertext_spool_phases": [
+                {"prefix": 4, "live_bytes": {"append_borrowed_residual": 228_589_600}},
+                {"prefix": 5, "live_bytes": {"append_borrowed_residual": 295_698_488}},
+                {"prefix": 6, "live_bytes": {"append_terminal_pair": 201_326_664}},
+            ],
             "ciphertext_spools": {"raw_kv": 144_703_504, "residual": 41_943_048, "replies": 201_326_664},
             "plan_copy_bytes": dict.fromkeys(
                 ("parent_payload", "native_read_buffer", "native_stream", "decoded_tables"), 107_389_189,
             ),
-            "allowance_bytes": {"plan_copies": 429_556_756, "process_buffers": 5_105_020,
+            "allowance_bytes": {"plan_copies": 429_556_756, "process_buffers": 4_146_556,
+                                "delayed_comparison_workspace": sum(comparison.values()),
                                 "ciphertext_spool_cache": 387_973_216},
-            "client_comparison_bytes": upstream._delayed_comparison_buffers(),
+            "client_comparison_bytes": comparison,
+            "common_bytes": {"client_slot_workspace": 1 << 20},
             "client_reply_staging_bytes": _q54_reply_staging(_q54_result_layout(_GENERATED_Q54_K4_PRE64_MODE)[1], 0),
             "transport": {
                 "directed_bytes": dict(upstream._Q54_WAN_DIRECTED_BYTES),
@@ -73,7 +85,8 @@ def test_local_quote_prices_checkpoint_handoff_and_live_owners(tiny_generated_sh
     }
     assert live["rss_owner_bytes"] == {
         "plan_copies": 429_556_760,
-        "process_buffers": 5_105_020,
+        "process_buffers": 4_146_556,
+        "delayed_comparison_workspace": 958_464,
         "trained_staging_allocator_retention": 32 << 20,
         "binding_and_report": 1 << 20,
     }
@@ -92,6 +105,16 @@ def test_local_quote_prices_checkpoint_handoff_and_live_owners(tiny_generated_sh
         "client_fixture_limit_bytes": 196_608,
         "ciphertext_spool_peak_bytes": 295_698_488,
         "estimated_peak_bytes": 3_196_592_447,
+        "minimum_free_bytes_after_staging": 3 << 30,
+        "minimum_free_bytes_before_staging_same_filesystem": (3 << 30) + 107_290_887 + 196_608,
+        "payload_headroom_at_scratch_floor_bytes": (3 << 30) - 3_196_592_447,
+    }
+    assert quote["host_file_cache_outside_process_rss_bytes"] == {
+        "checkpoint_shard_and_config": 988_114_208,
+        "staged_provider_plan": 107_290_887,
+        "ciphertext_spools": 387_973_216,
+        "key_spool_with_darwin_cache_hints": 64 << 20,
+        "key_spool_if_fully_cached": 2_793_406_464,
     }
     assert "native high-water" in quote["blockers"]
     assert "minimum_transfer_seconds" not in quote["transport"]
@@ -159,6 +182,27 @@ def test_cache_cannot_hide_process_owners(tiny_generated_shape, monkeypatch):
     generated["allowance_bytes"]["ciphertext_spool_cache"] += 1
     monkeypatch.setattr(upstream, "_generated_k4_continuation_quote", lambda *args, **kwargs: generated)
     with pytest.raises(ValueError, match="spool and payload accounting differ"):
+        admission.trained_k4_admission_quote(tiny_generated_shape)
+
+
+@pytest.mark.parametrize(("ledger", "error"), [
+    ("disk_artifact_bytes", "scratch accounting differs"),
+    ("ciphertext_spool_live_peak", "scratch accounting differs"),
+    ("minimum_scratch_disk_bytes", "reviewed scratch floor"),
+    ("client_reply_staging_bytes", "reviewed baseline"),
+    ("common_bytes", "reviewed baseline"),
+])
+def test_quote_rejects_supervisor_budget_drift(tiny_generated_shape, monkeypatch, ledger, error):
+    upstream = admission.upstream
+    generated = upstream._generated_k4_continuation_quote(tiny_generated_shape, wan=False)
+    value = generated[ledger]
+    if isinstance(value, dict):
+        key = next(iter(value))
+        value[key] = 1
+    else:
+        generated[ledger] = value - 1
+    monkeypatch.setattr(upstream, "_generated_k4_continuation_quote", lambda *args, **kwargs: generated)
+    with pytest.raises(ValueError, match=error):
         admission.trained_k4_admission_quote(tiny_generated_shape)
 
 

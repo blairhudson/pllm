@@ -7,7 +7,12 @@ tree, before opening descriptors. It does not sample resources or grant work.
 
 from examples.benchmarks import openfhe_ckks_continuation as ckks
 from examples.benchmarks import openfhe_fixed_upstream as upstream
-from examples.benchmarks.openfhe_refresh_roles import refresh_rss_margin
+from examples.benchmarks.openfhe_refresh_roles import (
+    _GENERATED_Q54_K4_PRE64_MODE,
+    _q54_reply_staging,
+    _q54_result_layout,
+    refresh_rss_margin,
+)
 
 
 _MIB = 1 << 20
@@ -112,6 +117,40 @@ def trained_k4_clear_quote(*, wan=False):
     }
 
 
+def _scratch_quote(baseline, fixture_bytes):
+    keys = baseline["key_spool"]["coefficient_bytes_on_disk"]
+    generated_provider = upstream._RESCALED_RMS_PROVIDER_PIN[0]
+    spools = baseline["ciphertext_spools"]
+    spool_peak = baseline["ciphertext_spool_live_peak"]
+    phase_peak = max(max(phase["live_bytes"].values()) for phase in baseline["ciphertext_spool_phases"])
+    generated_artifacts = {"keys": keys, "provider_plan": generated_provider, "client_fixture": fixture_bytes}
+    if (baseline["disk_artifact_bytes"] != generated_artifacts
+            or spool_peak != phase_peak
+            or not max(spools.values()) <= spool_peak <= sum(spools.values())
+            or baseline["disk_bytes"] != sum(generated_artifacts.values()) + spool_peak):
+        raise ValueError("generated K4 scratch accounting differs")
+
+    provider = upstream._DESCRIPTOR_K4_PROVIDER_BYTES
+    floor = baseline["minimum_scratch_disk_bytes"]
+    peak = keys + provider + fixture_bytes + spool_peak
+    if floor != ckks.TRAINED_LIVE_SCRATCH_FLOOR or peak > floor:
+        raise ValueError("trained K4 scratch estimate exceeds or differs from the reviewed scratch floor")
+    return {
+        "key_spool_bytes": keys,
+        "provider_plan_limit_bytes": provider,
+        "client_fixture_limit_bytes": fixture_bytes,
+        "ciphertext_spool_peak_bytes": spool_peak,
+        # The native fixture is piped; preserve the generated disk budget's
+        # conservative one-fixture allowance. Clear wire is never on disk.
+        "estimated_peak_bytes": peak,
+        "minimum_free_bytes_after_staging": floor,
+        # _check_generated_q54_disk samples the scratch descriptor after the
+        # plan is staged. Budget both staged artifacts if on that filesystem.
+        "minimum_free_bytes_before_staging_same_filesystem": floor + provider + fixture_bytes,
+        "payload_headroom_at_scratch_floor_bytes": floor - peak,
+    }
+
+
 def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=False):
     """Estimate concurrent process memory and scratch for the trained K4 arm.
 
@@ -128,16 +167,21 @@ def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=
         raise ValueError("trained delayed Q54 K4 requires the pinned generated candidate")
     baseline = upstream._generated_k4_continuation_quote(generated_candidate, wan=wan)
     comparison = baseline["client_comparison_bytes"]
+    reply_staging = _q54_reply_staging(_q54_result_layout(_GENERATED_Q54_K4_PRE64_MODE)[1], 0)
     if (baseline["preparation"] != upstream._delayed_preparation_quote(wan=wan, rms_rescale=4)
             or comparison != upstream._delayed_comparison_buffers()
+            or baseline["client_reply_staging_bytes"] != reply_staging
+            or sum(reply_staging.values()) > baseline["common_bytes"]["client_slot_workspace"]
             or baseline["memory"] != upstream._k4_delayed_memory_prequote(wan=wan)):
         raise ValueError("generated delayed Q54 K4 sizing differs from the reviewed baseline")
     live = baseline["memory"]
     # Generated admission includes possible file cache in its payload budget.
     # Native key owners and reply buffers still count in process memory.
     live_owners = baseline["allowance_bytes"].copy()
-    if (sum(live_owners.values()) != live["payload_allowance_bytes"]
-            or live_owners.pop("ciphertext_spool_cache") != sum(baseline["ciphertext_spools"].values())):
+    ciphertext_cache = live_owners.pop("ciphertext_spool_cache")
+    if (sum(live_owners.values()) + ciphertext_cache != live["payload_allowance_bytes"]
+            or ciphertext_cache != sum(baseline["ciphertext_spools"].values())
+            or live_owners["delayed_comparison_workspace"] != sum(comparison.values())):
         raise ValueError("generated K4 spool and payload accounting differ")
     # Preserve the generated quote's conservative full-clear budget for each
     # parent, read, stream and decoded copy, using the descriptor wire size.
@@ -168,17 +212,18 @@ def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=
         "phases": phases,
         "retained_handoff_bytes": handoff,
         "comparison_bytes_already_in_live_payload": comparison,
-        "reply_staging_bytes_already_in_live_basis": baseline["client_reply_staging_bytes"],
+        "reply_staging_bytes_already_in_live_basis": reply_staging,
         "estimated_peak_rss_bytes": peak["estimated_peak_rss_bytes"],
         "estimated_peak_rss_with_margin_bytes": peak["estimated_peak_rss_with_margin_bytes"],
-        # Disk holds the sealed provider plan, never the clear wire.
-        "scratch": {
-            "key_spool_bytes": baseline["key_spool"]["coefficient_bytes_on_disk"],
-            "provider_plan_limit_bytes": upstream._DESCRIPTOR_K4_PROVIDER_BYTES,
-            "client_fixture_limit_bytes": handoff["client_fixture"],
-            "ciphertext_spool_peak_bytes": baseline["ciphertext_spool_live_peak"],
-            "estimated_peak_bytes": (baseline["disk_bytes"] - upstream._RESCALED_RMS_PROVIDER_PIN[0]
-                                     + upstream._DESCRIPTOR_K4_PROVIDER_BYTES),
+        "scratch": _scratch_quote(baseline, handoff["client_fixture"]),
+        # Cache can outlive descriptors or subprocesses. Key-cache estimates
+        # give alternatives for verified Darwin cache hints and full residency.
+        "host_file_cache_outside_process_rss_bytes": {
+            "checkpoint_shard_and_config": ckks.CHECKPOINT_BYTES + ckks.CHECKPOINT_CONFIG_LIMIT,
+            "staged_provider_plan": upstream._DESCRIPTOR_K4_PROVIDER_BYTES,
+            "ciphertext_spools": ciphertext_cache,
+            "key_spool_with_darwin_cache_hints": ckks.KEY_SPOOL_CACHE_ALLOWANCE,
+            "key_spool_if_fully_cached": baseline["key_spool"]["coefficient_bytes_on_disk"],
         },
         "transport": {
             **baseline["transport"],
@@ -192,6 +237,7 @@ def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=
             "no retained clear wire, candidate, provider bytes, checkpoint handles, or operand snapshots at live launch.",
             "Bind the checked descriptor split to a trained native parser and one-use role identity.",
             "Qualify trained native ownership, scratch/cache and reply custody through cleanup, and numeric/security parity.",
+            "Verify exact role retirement before accepting an empty scratch directory; open unlinked spools leave no entries.",
             "Any changed framing, extra artifact copies, optional envelopes, or unverified lifetimes require repricing.",
             *baseline["unpriced"],
         ),
