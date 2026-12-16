@@ -43,10 +43,10 @@
 #include <sys/proc_info.h>
 #endif
 
-#ifdef PLLM_OPENFHE_Q54_DELAYED_ATTENTION
+#if defined(PLLM_OPENFHE_Q54_DELAYED_ATTENTION) || defined(PLLM_OPENFHE_Q54_K4_PRE64)
 #if !defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || defined(WITH_OPENMP) || \
     defined(_OPENMP) || defined(PARALLEL) || defined(WITH_REDUCED_NOISE)
-#error "Private generated Q54 Mode 8 requires macOS and serial, unreduced-noise OpenFHE"
+#error "Private generated Q54 delayed roles require macOS and serial, unreduced-noise OpenFHE"
 #endif
 #endif
 
@@ -6600,6 +6600,34 @@ extern "C" int pllm_openfhe_probe_generated_q54_delayed_attention_client(int, in
 }
 
 extern "C" int pllm_openfhe_probe_generated_q54_delayed_attention_evaluator(int, int, int, int) noexcept {
+    return 1;
+}
+#endif
+
+#ifdef PLLM_OPENFHE_Q54_K4_PRE64
+namespace {
+
+constexpr GeneratedQ54RoleOptions q54_k4_pre64_role{
+    /*fresh_tail=*/false, /*diagnostics=*/true, /*balanced_mlp=*/false, /*rotation_parity=*/false,
+    /*fourfold=*/true, /*early_value=*/false, Q54RoleProfile::RefinedK4Pre64};
+
+}  // namespace
+
+extern "C" int pllm_openfhe_probe_generated_q54_k4_pre64_client(int send, int receive) noexcept {
+    return run_generated_q54_client(send, receive, q54_k4_pre64_role);
+}
+
+extern "C" int pllm_openfhe_probe_generated_q54_k4_pre64_evaluator(
+    int plan, int scratch, int receive, int send) noexcept {
+    return run_generated_q54_evaluator(plan, scratch, receive, send, q54_k4_pre64_role);
+}
+#else
+// Reserved standalone ABI. Refuse before adopting descriptors or doing I/O.
+extern "C" int pllm_openfhe_probe_generated_q54_k4_pre64_client(int, int) noexcept {
+    return 1;
+}
+
+extern "C" int pllm_openfhe_probe_generated_q54_k4_pre64_evaluator(int, int, int, int) noexcept {
     return 1;
 }
 #endif

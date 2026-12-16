@@ -144,10 +144,20 @@ unsafe extern "C" {
 
 #[cfg(all(target_os = "macos", feature = "generated-q54-delayed-attention"))]
 unsafe extern "C" {
-    // Require explicit native support at link time. A mode 7 archive cannot
-    // accept mode 8 by silently ignoring a new argument on the legacy ABI.
+    // Separate symbols prevent older archives from silently using the legacy ABI.
     fn pllm_openfhe_probe_generated_q54_delayed_attention_client(send: i32, receive: i32) -> i32;
     fn pllm_openfhe_probe_generated_q54_delayed_attention_evaluator(
+        plan: i32,
+        scratch: i32,
+        receive: i32,
+        send: i32,
+    ) -> i32;
+}
+
+#[cfg(all(target_os = "macos", feature = "generated-q54-k4-pre64"))]
+unsafe extern "C" {
+    fn pllm_openfhe_probe_generated_q54_k4_pre64_client(send: i32, receive: i32) -> i32;
+    fn pllm_openfhe_probe_generated_q54_k4_pre64_evaluator(
         plan: i32,
         scratch: i32,
         receive: i32,
@@ -593,6 +603,7 @@ const Q54_ROTATION_PARITY: &str = "--generated-q54-rotation-parity-v1";
 const Q54_FOURFOLD: &str = "--generated-q54-fourfold-v1";
 const Q54_EARLY_VALUE: &str = "--generated-q54-early-value-v1";
 const Q54_DELAYED_ATTENTION: &str = "--generated-q54-delayed-attention-v1";
+const Q54_K4_PRE64: &str = "--generated-q54-k4-pre64-v1";
 
 fn is_generated_q54_selector(arg: &std::ffi::OsStr) -> bool {
     arg == "--generated-q54-v1"
@@ -603,6 +614,7 @@ fn is_generated_q54_selector(arg: &std::ffi::OsStr) -> bool {
         || arg == Q54_FOURFOLD
         || arg == Q54_EARLY_VALUE
         || arg == Q54_DELAYED_ATTENTION
+        || arg == Q54_K4_PRE64
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -648,31 +660,33 @@ fn parse_generated_q54_role(args: &[std::ffi::OsString]) -> Result<GeneratedQ54R
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "generated-q54-delayed-attention"))]
-fn run_generated_q54_delayed_attention(role: GeneratedQ54Role) -> Result<(), &'static str> {
+#[cfg(all(
+    target_os = "macos",
+    any(
+        feature = "generated-q54-delayed-attention",
+        feature = "generated-q54-k4-pre64"
+    )
+))]
+fn run_generated_q54_delayed_role(
+    role: GeneratedQ54Role,
+    client: unsafe extern "C" fn(i32, i32) -> i32,
+    evaluator: unsafe extern "C" fn(i32, i32, i32, i32) -> i32,
+    failure: &'static str,
+) -> Result<(), &'static str> {
     let status = match role {
-        GeneratedQ54Role::Client { send, receive } => unsafe {
-            pllm_openfhe_probe_generated_q54_delayed_attention_client(send, receive)
-        },
+        GeneratedQ54Role::Client { send, receive } => unsafe { client(send, receive) },
         GeneratedQ54Role::Evaluator {
             plan,
             scratch,
             receive,
             send,
-        } => unsafe {
-            pllm_openfhe_probe_generated_q54_delayed_attention_evaluator(plan, scratch, receive, send)
-        },
+        } => unsafe { evaluator(plan, scratch, receive, send) },
     };
     if status == 0 {
         Ok(())
     } else {
-        Err("OpenFHE generated Q54 delayed attention role failed")
+        Err(failure)
     }
-}
-
-#[cfg(all(target_os = "macos", not(feature = "generated-q54-delayed-attention")))]
-fn run_generated_q54_delayed_attention(_: GeneratedQ54Role) -> Result<(), &'static str> {
-    Err("OpenFHE generated Q54 delayed attention requires native integration")
 }
 
 #[cfg(target_os = "macos")]
@@ -681,7 +695,26 @@ fn run_generated_q54_role(args: &[std::ffi::OsString]) -> Result<(), &'static st
     // duplicates or closes them. Borrowed stdio stays open until process exit.
     let role = parse_generated_q54_role(args)?;
     if args.iter().any(|arg| arg == Q54_DELAYED_ATTENTION) {
-        return run_generated_q54_delayed_attention(role);
+        #[cfg(feature = "generated-q54-delayed-attention")]
+        return run_generated_q54_delayed_role(
+            role,
+            pllm_openfhe_probe_generated_q54_delayed_attention_client,
+            pllm_openfhe_probe_generated_q54_delayed_attention_evaluator,
+            "OpenFHE generated Q54 delayed attention role failed",
+        );
+        #[cfg(not(feature = "generated-q54-delayed-attention"))]
+        return Err("OpenFHE generated Q54 delayed attention requires native integration");
+    }
+    if args.iter().any(|arg| arg == Q54_K4_PRE64) {
+        #[cfg(feature = "generated-q54-k4-pre64")]
+        return run_generated_q54_delayed_role(
+            role,
+            pllm_openfhe_probe_generated_q54_k4_pre64_client,
+            pllm_openfhe_probe_generated_q54_k4_pre64_evaluator,
+            "OpenFHE generated Q54 K4 PRE64 role failed",
+        );
+        #[cfg(not(feature = "generated-q54-k4-pre64"))]
+        return Err("OpenFHE generated Q54 K4 PRE64 requires native integration");
     }
     let balanced_mlp = args.iter().any(|arg| arg == Q54_FRESH_TAIL_BALANCED_MLP);
     let diagnostics = balanced_mlp || args.iter().any(|arg| arg == Q54_FRESH_TAIL_DIAGNOSTICS);
@@ -846,16 +879,44 @@ mod generated_q54_role_tests {
             Q54_EARLY_VALUE,
             Q54_ROTATION_PARITY,
             Q54_DELAYED_ATTENTION,
+            Q54_K4_PRE64,
         ] {
             assert!(parse(&[&delayed_client[..], &[other]].concat()).is_err());
             assert!(
-                parse(&[&delayed_evaluator[..7], &[other], &delayed_evaluator[7..]].concat()).is_err()
+                parse(&[&delayed_evaluator[..7], &[other], &delayed_evaluator[7..]].concat())
+                    .is_err()
             );
         }
         delayed_evaluator[7] = "--evaluator-threads=4";
         assert!(parse(&delayed_evaluator).is_err());
         delayed_client[4] = "--generated-q54-delayed-value-v1";
         assert!(parse(&delayed_client).is_err());
+
+        let mut k4_client = client;
+        k4_client[4] = Q54_K4_PRE64;
+        let mut k4_evaluator = evaluator;
+        k4_evaluator[6] = Q54_K4_PRE64;
+        assert_eq!(parse(&k4_client), parse(&client));
+        assert_eq!(parse(&k4_evaluator), parse(&evaluator));
+        for other in [
+            "--generated-q54-v1",
+            "--generated-q54-fresh-tail-v1",
+            Q54_FRESH_TAIL_DIAGNOSTICS,
+            Q54_FRESH_TAIL_BALANCED_MLP,
+            Q54_ROTATION_PARITY,
+            Q54_FOURFOLD,
+            Q54_EARLY_VALUE,
+            Q54_DELAYED_ATTENTION,
+            Q54_K4_PRE64,
+            "--reduced",
+            "--continuation-43",
+        ] {
+            assert!(parse(&[&k4_client[..], &[other]].concat()).is_err());
+            assert!(parse(&[&k4_evaluator[..7], &[other], &k4_evaluator[7..]].concat()).is_err());
+        }
+        assert!(parse(&k4_evaluator[..7]).is_err());
+        k4_evaluator[7] = "--evaluator-threads=4";
+        assert!(parse(&k4_evaluator).is_err());
     }
 
     #[cfg(all(target_os = "macos", not(feature = "generated-q54-delayed-attention")))]
@@ -875,6 +936,35 @@ mod generated_q54_role_tests {
             run_generated_q54_role(&args),
             Err("OpenFHE generated Q54 delayed attention requires native integration")
         );
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "generated-q54-k4-pre64")))]
+    #[test]
+    fn k4_pre64_requires_native_integration_before_fd_adoption() {
+        let client = [
+            "refresh-client-v1",
+            "4",
+            "5",
+            "--packed-inputs",
+            Q54_K4_PRE64,
+        ];
+        let evaluator = [
+            "refresh-evaluator-v1",
+            "7",
+            "8",
+            "3",
+            "6",
+            "--packed-inputs",
+            Q54_K4_PRE64,
+            "--evaluator-threads=1",
+        ];
+        for args in [&client[..], &evaluator[..]] {
+            let args: Vec<_> = args.iter().copied().map(std::ffi::OsString::from).collect();
+            assert_eq!(
+                run_generated_q54_role(&args),
+                Err("OpenFHE generated Q54 K4 PRE64 requires native integration")
+            );
+        }
     }
 }
 

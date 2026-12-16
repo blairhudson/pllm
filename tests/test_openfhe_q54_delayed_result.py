@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import copy, deepcopy
 from dataclasses import replace
+from hashlib import blake2b, sha256
 from pickle import dumps
 from struct import pack, pack_into, unpack_from
 from threading import Barrier, Event, current_thread
@@ -53,6 +54,7 @@ def generated_headroom():
     ("FOURFOLD_MODE", 196_608, 96),
     ("EARLY_VALUE_MODE", 196_608, 96),
     ("DELAYED_ATTENTION_MODE", 294_912, 96),
+    ("K4_PRE64_MODE", 294_912, 96),
 ])
 def test_result_layout_is_selector_bound(selector, numeric_bytes, trailer_bytes):
     assert roles._q54_result_layout(getattr(roles, "_GENERATED_Q54_" + selector)) == (
@@ -805,3 +807,191 @@ def test_delayed_handoff_refuses_to_return_after_a_premature_assessment(launch_r
         launch_reply(request)
     with pytest.raises(ValueError, match="already launched or consumed"):
         launch_reply(request)
+
+
+@pytest.fixture
+def local_q54_launch(tmp_path, monkeypatch):
+    fixture = b"fixture"
+    k1_plan, k4_plan = b"1 PRE64", b"4 PRE64"
+    path = tmp_path / "plan"
+    path.write_bytes(k4_plan)
+    quote = {
+        "memory": upstream._delayed_live_memory_prequote(),
+        "minimum_scratch_disk_bytes": 1,
+        "common_bytes": {"pipe_buffers": 3 << 20, "client_slot_workspace": 1 << 20},
+    }
+    frame = b"\0" * 295_008
+    launches, observed, launch_profiles = [], [], []
+    delayed_launch = comparison.SixRowComparison._delayed_launch
+
+    def pin(payload):
+        return len(payload), sha256(payload).hexdigest(), blake2b(payload, digest_size=32).hexdigest()
+
+    def check_fixture(payload, expected, label):
+        assert payload is fixture and label == "client fixture"
+        assert expected == upstream._CLIENT_PIN
+
+    def bind_launch(request, payload, **profile):
+        launch_profiles.append(profile)
+        return delayed_launch(request, payload, **profile)
+
+    def new_request(*, k4):
+        request = object.__new__(comparison.SixRowComparison)
+        request._set_pending(fixture, "source", "candidate", object(), object(), (k4, quote))
+        return request
+
+    def launch(popen, argv, **kwargs):
+        assert popen is roles.subprocess.Popen
+        launches.append((argv, kwargs))
+        return object()
+
+    resources = SimpleNamespace(
+        policy=ckks.ckks_resource_policy(quote["memory"]), launch=launch,
+        observe=lambda **kwargs: observed.append(kwargs),
+        check=lambda **kwargs: None, remaining=lambda deadline: 1,
+    )
+    monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(roles.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("native role"))
+    monkeypatch.setattr(upstream, "_PROVIDER_PIN", pin(k1_plan))
+    monkeypatch.setattr(upstream, "_RESCALED_RMS_PROVIDER_PIN", pin(k4_plan))
+    monkeypatch.setattr(upstream, "_require_generated_payload", check_fixture)
+    monkeypatch.setattr(comparison.SixRowComparison, "_delayed_launch", bind_launch)
+
+    def run(request, **overrides):
+        settings = dict(quote=request._delayed_role_quote(), resources=resources, deadline=50,
+                        assessment_bytes=0, diagnostics=True, fourfold=True, delayed_attention=True,
+                        _comparison=request, k4=True)
+        settings.update(overrides)
+        with roles._generated_q54_scratch(tmp_path, resources) as scratch_fd:
+            return roles._run_generated_q54_roles("probe", fixture, path, scratch_fd, **settings)
+
+    return SimpleNamespace(
+        run=run, request=new_request, resources=resources, quote=quote, frame=frame,
+        path=path, k1_plan=k1_plan, launches=launches, observed=observed, launch_profiles=launch_profiles,
+    )
+
+
+@pytest.mark.parametrize(("override", "message"), [
+    ({"k4": 1}, "K4 selection requires a boolean"),
+    ({"delayed_attention": False}, "requires delayed attention, diagnostics and fourfold"),
+    ({"diagnostics": False}, "requires delayed attention, diagnostics and fourfold"),
+    ({"fourfold": False}, "requires delayed attention, diagnostics and fourfold"),
+    ({"fresh_tail": True}, "full fourfold with diagnostics alone"),
+    ({"balanced_mlp": True}, "full fourfold with diagnostics alone"),
+    ({"rotation_parity": True}, "full fourfold with diagnostics alone"),
+    ({"early_value": True}, "full fourfold with diagnostics alone"),
+    ({"wan_pacer": object()}, "requires local roles"),
+    ({"_comparison": None}, "requires a private comparison"),
+])
+def test_local_q54_k4_refuses_other_selectors_before_binding(local_q54_launch, override, message):
+    launch = local_q54_launch
+    with pytest.raises(ValueError, match=message):
+        launch.run(launch.request(k4=True), **override)
+    assert not launch.launch_profiles and not launch.observed and not launch.launches
+
+
+@pytest.mark.parametrize("k4", [False, True])
+def test_local_q54_refuses_cross_profile_before_admission(local_q54_launch, k4):
+    launch = local_q54_launch
+    with pytest.raises(ValueError, match="delayed launch profile differs from admission"):
+        launch.run(launch.request(k4=not k4), k4=k4)
+    assert launch.launch_profiles == ([{"k4": True}] if k4 else [{}])
+    assert not launch.observed and not launch.launches
+
+
+@pytest.mark.parametrize("fault", ["plan", "post_run_plan", "policy", "quote", "assessment"])
+def test_local_q54_k4_burns_refused_launch(local_q54_launch, monkeypatch, fault):
+    launch = local_q54_launch
+    request = launch.request(k4=True)
+    overrides = {}
+    if fault == "plan":
+        launch.path.write_bytes(launch.k1_plan)
+    elif fault == "post_run_plan":
+        def mutate_plan(*args, **kwargs):
+            launch.path.write_bytes(launch.k1_plan)
+            return launch.frame + b"\0"
+
+        monkeypatch.setattr(roles, "_q54_duplex", mutate_plan)
+    elif fault == "policy":
+        policy = launch.resources.policy
+        launch.resources.policy = replace(policy, launch_available_bytes=policy.launch_available_bytes - 1)
+    elif fault == "quote":
+        overrides["quote"] = dict(launch.quote, minimum_scratch_disk_bytes=0)
+    else:
+        overrides["assessment_bytes"] = 1
+    messages = {
+        "plan": "provider plan pin differs", "post_run_plan": "provider plan pin differs",
+        "policy": "admitted resource policy", "quote": "quoted allowances", "assessment": "quoted allowances",
+    }
+    with pytest.raises(ValueError, match=messages[fault]):
+        launch.run(request, **overrides)
+    assert len(launch.launches) == (2 if fault == "post_run_plan" else 0)
+    assert request._pending is request._delayed_clear is None
+    with pytest.raises(ValueError, match="already launched or consumed"):
+        launch.run(request)
+
+
+@pytest.mark.parametrize("has_eof", [False, True])
+def test_local_q54_k4_uses_exact_selector_and_one_use_handoff(local_q54_launch, monkeypatch, has_eof):
+    launch = local_q54_launch
+    request = launch.request(k4=True)
+    duplex = roles._q54_duplex
+    selector = ("--packed-inputs", "--generated-q54-k4-pre64-v1")
+    registered = {}
+    chunks = iter((launch.frame, b""))
+    eof = False
+
+    def readv(fd, buffers):
+        nonlocal eof
+        chunk = next(chunks)
+        if not chunk and not has_eof:
+            raise TimeoutError("deadline waiting for result EOF")
+        buffers[0][:len(chunk)] = chunk
+        eof = not chunk
+        return len(chunk)
+
+    def read_result(*args, **kwargs):
+        assert kwargs == {"mode": selector}
+        with monkeypatch.context() as io:
+            io.setattr(roles, "os", SimpleNamespace(close=os.close, set_blocking=os.set_blocking,
+                                                    write=lambda fd, payload: len(payload), readv=readv))
+            io.setattr(roles.select, "poll", lambda: SimpleNamespace(
+                register=registered.__setitem__, unregister=registered.pop, poll=lambda timeout: list(registered.items()),
+            ))
+            return duplex(*args, **kwargs)
+
+    monkeypatch.setattr(roles, "_q54_duplex", read_result)
+    launch.resources.acknowledge_child_exit = lambda *args, **kwargs: 0 if eof else None
+    if has_eof:
+        result = launch.run(request)
+        assert type(result) is roles._Q54DelayedResult
+        assert result._take_frame(request._launch_identity) == launch.frame
+        with pytest.raises(ValueError, match="delayed result already consumed"):
+            result._take_frame(request._launch_identity)
+    else:
+        with pytest.raises(TimeoutError, match="deadline waiting for result EOF"):
+            launch.run(request)
+        assert request._pending is request._delayed_clear is None
+    assert eof is has_eof
+    assert launch.launch_profiles == [{"k4": True}]
+    assert launch.observed == [{"launch": True, "_deadline": 50}]
+    (evaluator, evaluator_args), (client, client_args) = launch.launches
+    assert evaluator == [
+        "probe", "refresh-evaluator-v1", *map(str, evaluator_args["pass_fds"]), *selector,
+        "--evaluator-threads=1",
+    ]
+    assert client == ["probe", "refresh-client-v1", *map(str, client_args["pass_fds"]), *selector]
+    for role_args in (evaluator_args, client_args):
+        assert role_args["exact_exit_deadline"] == 50
+        for fd in role_args["pass_fds"]:
+            with pytest.raises(OSError) as closed:
+                os.fstat(fd)
+            assert closed.value.errno == errno.EBADF
+    with pytest.raises(ValueError, match="already launched or consumed"):
+        launch.run(request)
+
+
+@pytest.mark.parametrize("extra", [("--generated-q54-delayed-attention-v1",), ("--wan",)])
+def test_local_q54_k4_refuses_extra_selector_args(extra):
+    with pytest.raises(ValueError, match="an exact generated Q54 selector"):
+        roles._q54_result_layout(("--packed-inputs", "--generated-q54-k4-pre64-v1", *extra))

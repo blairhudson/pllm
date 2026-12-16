@@ -8,6 +8,8 @@ publish = false
 [features]
 # Requires the separate mode 8 entry points in the provider archive.
 generated-q54-delayed-attention = []
+# Requires the separate K4 PRE64 entry points in the provider archive.
+generated-q54-k4-pre64 = []
 
 # Keep this external backend out of normal PLLM builds.
 [workspace]
