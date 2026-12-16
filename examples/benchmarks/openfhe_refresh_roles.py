@@ -51,6 +51,8 @@ _GENERATED_Q54_FOURFOLD_MODE = ("--packed-inputs", "--generated-q54-fourfold-v1"
 _GENERATED_Q54_EARLY_VALUE_MODE = ("--packed-inputs", "--generated-q54-early-value-v1")
 _GENERATED_Q54_DELAYED_ATTENTION_MODE = ("--packed-inputs", "--generated-q54-delayed-attention-v1")
 _GENERATED_Q54_K4_PRE64_MODE = ("--packed-inputs", "--generated-q54-k4-pre64-v1")
+_TRAINED_Q54_K4_PRE64_MODE = ("--packed-inputs", "--trained-q54-k4-pre64-v1")
+_TRAINED_Q54_LAUNCH_PIPE_BYTES = 2 * (512 << 10)
 _Q54_RESULT_BYTES = 24_576 * 8
 _Q54_RESIDUAL_BYTES = 3 * 4_096 * 8
 _Q54_DIAGNOSTIC_RECORD = Struct("<diBBBB")
@@ -61,7 +63,7 @@ _Q54_CLIENT_SLOT_WORKSPACE = 1 << 20
 
 def _q54_result_layout(mode):
     """Return the diagnostic offset and the exact client stdout length."""
-    if mode in (_GENERATED_Q54_DELAYED_ATTENTION_MODE, _GENERATED_Q54_K4_PRE64_MODE):
+    if mode in (_GENERATED_Q54_DELAYED_ATTENTION_MODE, _GENERATED_Q54_K4_PRE64_MODE, _TRAINED_Q54_K4_PRE64_MODE):
         diagnostic_offset = _Q54_RESULT_BYTES + _Q54_RESIDUAL_BYTES
         return diagnostic_offset, diagnostic_offset + _Q54_DIAGNOSTIC_BYTES
     if mode in (_GENERATED_Q54_DIAGNOSTIC_MODE, _GENERATED_Q54_BALANCED_MLP_MODE,
@@ -310,13 +312,18 @@ def _generated_q54_role_args(probe, *, mode, evaluator_threads, resources, deadl
     if not isinstance(mode, (list, tuple)):
         raise ValueError("generated Q54 requires only --packed-inputs and an exact generated Q54 selector")
     _q54_result_layout(tuple(mode))
+    if tuple(mode) == _TRAINED_Q54_K4_PRE64_MODE:
+        raise ValueError("trained Q54 requires separate launch pipes")
     _check_q54_threads(evaluator_threads, k4=tuple(mode) == _GENERATED_Q54_K4_PRE64_MODE)
+    return _q54_role_args(probe, mode, evaluator_threads, resources, deadline,
+                          (request_write, reply_read), (plan_fd, scratch_fd, request_read, reply_write))
+
+
+def _q54_role_args(probe, mode, evaluator_threads, resources, deadline, client_fds, evaluator_fds):
     if (sys.platform != "darwin" or resources is None or type(deadline) not in (int, float)
             or not 0 < deadline < float("inf")):
         raise ValueError("generated Q54 requires Darwin and a shared resource deadline")
 
-    client_fds = (request_write, reply_read)
-    evaluator_fds = (plan_fd, scratch_fd, request_read, reply_write)
     inherited = client_fds + evaluator_fds
     if (any(type(fd) is not int or not 3 <= fd < 1 << 31 for fd in inherited)
             or len(set(inherited)) != len(inherited)):
@@ -542,6 +549,24 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
                          early_value, delayed_attention, k4=k4)
     if wan_pacer is not None:
         _validate_q54_wan_pacer(wan_pacer, mode)
+    open_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    resources.check(deadline=deadline)
+    resources.remaining(deadline)
+    plan = os.open(plan_path, open_flags)
+    with _q54_fd_lease(plan, resources):
+        return _measure_q54_roles(probe, fixture, plan, scratch_fd, plan_pin, scratch_floor, resources, deadline,
+                                  mode=mode, evaluator_threads=evaluator_threads, wan_pacer=wan_pacer)
+
+
+def _measure_q54_roles(probe, fixture, plan, scratch_fd, plan_pin, scratch_floor, resources, deadline,
+                       *, mode, evaluator_threads=1, wan_pacer=None, launch_record=None):
+    trained = mode == _TRAINED_Q54_K4_PRE64_MODE
+    if trained:
+        if (wan_pacer is not None or type(evaluator_threads) is not int or evaluator_threads != 1
+                or type(launch_record) is not bytes or len(launch_record) != 128):
+            raise ValueError("trained Q54 requires a local serial launch record")
+    elif launch_record is not None:
+        raise ValueError("unexpected trained Q54 launch record")
     # Close child-facing pipe ends immediately after inheritance. Retain the
     # plan for the post-run pin check; the caller retains the scratch anchor.
     with ExitStack() as owner:
@@ -554,8 +579,6 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
 
         resources.check(deadline=deadline)
         resources.remaining(deadline)
-        open_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-        plan, _ = bind(os.open(plan_path, open_flags))
         _check_q54_plan_fd(plan, plan_pin, resources, deadline)
         (request_read, close_request_read), (request_write, close_request_write) = pipe()
         (reply_read, close_reply_read), (reply_write, close_reply_write) = pipe()
@@ -574,27 +597,50 @@ def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin
         (result_read, close_result_read), (result_write, close_result_write) = pipe()
         if min(fixture_read, fixture_write, result_read, result_write) < 3:
             raise ValueError("generated Q54 fixture and result pipes require descriptors >=3")
-        (client_argv, client_fds), (eval_argv, eval_fds) = _generated_q54_role_args(
-            probe, mode=mode,
-            evaluator_threads=evaluator_threads, resources=resources, deadline=deadline,
-            request_read=request_read, request_write=request_write, reply_read=reply_read, reply_write=reply_write,
-            plan_fd=plan, scratch_fd=scratch_fd,
-        )
+        if trained:
+            def launch_pipe():
+                reader, (writer, close_writer) = pipe()
+                if os.write(writer, launch_record) != len(launch_record):
+                    raise OSError("short trained Q54 launch record")
+                close_writer()
+                return reader
+
+            client_launch, close_client_launch = launch_pipe()
+            eval_launch, close_eval_launch = launch_pipe()
+            commands = _q54_role_args(
+                probe, mode, evaluator_threads, resources, deadline,
+                (request_write, reply_read, client_launch), (plan, scratch_fd, request_read, reply_write, eval_launch),
+            )
+        else:
+            commands = _generated_q54_role_args(
+                probe, mode=mode, evaluator_threads=evaluator_threads, resources=resources, deadline=deadline,
+                request_read=request_read, request_write=request_write, reply_read=reply_read, reply_write=reply_write,
+                plan_fd=plan, scratch_fd=scratch_fd,
+            )
+        (client_argv, client_fds), (eval_argv, eval_fds) = commands
         _check_generated_q54_disk(scratch_fd, scratch_floor)
         # OpenFHE caches the initial OpenMP maximum at process startup.
         # Keep the parent and client single-threaded in both arms.
         evaluator_options = {}
-        if k4:
+        if trained or mode == _GENERATED_Q54_K4_PRE64_MODE:
             evaluator_options["env"] = dict(os.environ, OMP_NUM_THREADS=str(evaluator_threads),
                                              OMP_DYNAMIC="FALSE", OMP_WAIT_POLICY="PASSIVE")
+        if trained:
+            for name in ("PLLM_K4_SNAPSHOT", "PLLM_K4_SOURCE_SHA256"):
+                evaluator_options["env"].pop(name, None)
         evaluator = resources.launch(subprocess.Popen, eval_argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, pass_fds=eval_fds, exact_exit_deadline=deadline,
                                      **evaluator_options)
+        if trained:
+            close_eval_launch()
         for close in (close_request_read, close_reply_write):
             close()
         resources.remaining(deadline)
         client = resources.launch(subprocess.Popen, client_argv, stdin=fixture_read, stdout=result_write,
-                                  stderr=subprocess.DEVNULL, pass_fds=client_fds, exact_exit_deadline=deadline)
+                                  stderr=subprocess.DEVNULL, pass_fds=client_fds, exact_exit_deadline=deadline,
+                                  **(evaluator_options if trained else {}))
+        if trained:
+            close_client_launch()
         for close in (close_request_write, close_reply_read, close_fixture_read, close_result_write):
             close()
         staged = _q54_duplex(fixture, fixture_write, result_read, close_fixture_write, close_result_read,

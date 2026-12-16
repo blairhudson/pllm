@@ -1,10 +1,11 @@
 from dataclasses import fields, is_dataclass, replace
 from errno import EBADF
 from gc import get_referents
-from hashlib import file_digest
+from hashlib import blake2b, file_digest
 import json
 import os
 from pathlib import Path
+from struct import pack
 from unittest.mock import Mock
 from weakref import ref
 
@@ -206,17 +207,21 @@ def sparse_k4_snapshot(tmp_path, pinned_sparse_source):
     return snapshot, shard, pin, gamma_offset
 
 
+def _pin_sparse_checkpoint(snapshot, monkeypatch):
+    pins = {}
+    for name in trained._CHECKPOINT_PINS:
+        with (snapshot / name).open("rb") as stream:
+            pins[name] = file_digest(stream, "sha256").hexdigest()
+    monkeypatch.setattr(trained, "_CHECKPOINT_PINS", pins)
+
+
 def test_k4_independent_source_lock(sparse_k4_snapshot, admitted_darwin, monkeypatch):
     snapshot, shard, expected, _ = sparse_k4_snapshot
     lock = Path(__file__).resolve().parents[1] / "docs/evidence/orthogonal-frontier-qwen25-source-lock.json"
     retained = json.loads(lock.read_text())
     assert retained["revision"] == snapshot.name
     assert retained["sha256"] == trained._CHECKPOINT_PINS
-    pins = {}
-    for name in trained._CHECKPOINT_PINS:
-        with (snapshot / name).open("rb") as stream:
-            pins[name] = file_digest(stream, "sha256").hexdigest()
-    monkeypatch.setattr(trained, "_CHECKPOINT_PINS", pins)
+    _pin_sparse_checkpoint(snapshot, monkeypatch)
     monkeypatch.setenv("PLLM_K4_SOURCE_SHA256", "0" * 64)
     assert trained.verified_k4_operand_pin(snapshot) == expected
     # An unselected layer change leaves the 13 operand slices alone.
@@ -229,6 +234,97 @@ def test_k4_independent_source_lock(sparse_k4_snapshot, admitted_darwin, monkeyp
         stream.write(b" ")
     with pytest.raises(ValueError, match="config.json differs from source lock"):
         trained.verified_k4_operand_pin(snapshot)
+
+
+def test_planning_quote_refuses_before_scratch_or_checkpoint(tmp_path, admitted_darwin, monkeypatch):
+    monkeypatch.setattr(trained, "_prepare_trained_k4_comparison", Mock(side_effect=AssertionError("checkpoint I/O")))
+    with pytest.raises(ValueError, match="planning estimate cannot authorize"):
+        trained._run_trained_k4_comparison(SNAPSHOT, "probe", tmp_path / "absent", expected_source_sha256="a" * 64)
+
+
+@pytest.mark.parametrize("fail_client", [False, True], ids=["success", "client-launch-failure"])
+def test_supervised_k4_serial_handoff(tmp_path, sparse_k4_snapshot, admitted_darwin, monkeypatch, fail_client):
+    """Real sparse replay, private plan and pipes; stand in for both encrypted roles."""
+    snapshot, _, pin, _ = sparse_k4_snapshot
+    _pin_sparse_checkpoint(snapshot, monkeypatch)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    prepared, records, descriptors = [], [], []
+    prepare = trained._prepare_trained_k4_comparison
+    price = trained.trained_k4_admission_quote
+    monkeypatch.setenv("PLLM_K4_SNAPSHOT", str(snapshot))
+    monkeypatch.setenv("PLLM_K4_SOURCE_SHA256", pin)
+
+    def capture(*args, **kwargs):
+        request, clear = prepare(*args, **kwargs)
+        with pytest.raises(ValueError, match="profile differs"):
+            with request._delayed_launch(request.fixture, k4=True):
+                pytest.fail("generated launch accepted a trained request")
+        prepared.append(request)
+        return request, clear
+
+    def launch(self, factory, argv, *, pass_fds, env, **kwargs):
+        assert env["OMP_NUM_THREADS"] == "1"
+        assert "PLLM_K4_SNAPSHOT" not in env and "PLLM_K4_SOURCE_SHA256" not in env
+        assert argv[2:2 + len(pass_fds)] == list(map(str, pass_fds))
+        selector = ["--packed-inputs", "--trained-q54-k4-pre64-v1"]
+        launch_fd = pass_fds[-1]
+        record = os.read(launch_fd, 129)
+        assert len(record) == 128 and not os.read(launch_fd, 1)
+        assert record[:32] == bytes.fromhex(pin)
+        assert record[64:96] == blake2b(prepared[0].fixture, digest_size=32).digest()
+        if not records:
+            assert argv[1] == "refresh-evaluator-v1" and argv[-3:] == selector + ["--evaluator-threads=1"]
+            plan, anchor, _, _, _ = pass_fds
+            assert os.fstat(plan).st_nlink == 0 and not os.listdir(anchor)
+            with os.fdopen(os.dup(plan), "rb") as stream:
+                assert file_digest(stream, lambda: blake2b(digest_size=32)).digest() == record[32:64]
+            descriptors.extend((plan, anchor))
+        else:
+            assert argv[1] == "refresh-client-v1" and argv[-2:] == selector
+            assert len(pass_fds) == 3 and not set(pass_fds).intersection(descriptors)
+            assert record == records[0]
+        descriptors.append(launch_fd)
+        records.append(record)
+        if fail_client and len(records) == 2:
+            raise OSError("client launch failed")
+        return object()
+
+    def duplex(fixture, *args, mode, **kwargs):
+        request, = prepared
+        assert fixture is request.fixture and mode == trained.roles._TRAINED_Q54_K4_PRE64_MODE
+        _, phases, reference = request._pending
+        return bytearray(b"".join(
+            [phase.tobytes() for phase in reference]
+            + [phase.residual.tobytes() for phase in phases]
+            + [pack("<diBBBB", 2.0**42, 20, 1, index, terminal, level)
+               for index in range(3) for terminal, level in enumerate((44, 52))]
+        ) + b"\0")
+
+    monkeypatch.setattr(trained, "_prepare_trained_k4_comparison", capture)
+    monkeypatch.setattr(trained.ExecutionResourceScope, "launch", launch)
+    monkeypatch.setattr(trained.roles, "_q54_duplex", duplex)
+    monkeypatch.setattr(trained, "trained_k4_admission_quote", lambda c: dict(price(c), admission_eligible=True))
+
+    def run():
+        return trained._run_trained_k4_comparison(snapshot, "probe", scratch, expected_source_sha256=pin)
+
+    if fail_client:
+        with pytest.raises(OSError, match="client launch failed"):
+            run()
+    else:
+        report = run()
+        assert report["comparison_pass"] and report["clear_replay"]["checked_terminal_slots"] == 24576
+        assert "live_through_assessment" in report["resource_quote"]["phases"]
+        assert pin not in json.dumps(report) and str(snapshot) not in json.dumps(report)
+    assert len(records) == 2 and not list(scratch.iterdir())
+    assert prepared[0]._launch_admission is None
+    with pytest.raises(ValueError, match="already consumed"):
+        prepared[0]._take_pending()
+    for fd in descriptors:
+        with pytest.raises(OSError) as closed:
+            os.fstat(fd)
+        assert closed.value.errno == EBADF
 
 
 def test_supervised_k4_replay_from_sparse_bf16_snapshot(tmp_path, sparse_k4_snapshot, admitted_darwin, monkeypatch):

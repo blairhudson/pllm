@@ -87,11 +87,12 @@ def test_local_quote_prices_checkpoint_handoff_and_live_owners(tiny_generated_sh
         "plan_copies": 429_556_760,
         "process_buffers": 4_146_556,
         "delayed_comparison_workspace": 958_464,
+        "private_launch_pipes": 1 << 20,
         "trained_staging_allocator_retention": 32 << 20,
         "binding_and_report": 1 << 20,
     }
-    assert quote["estimated_peak_rss_bytes"] == live["estimated_peak_rss_bytes"] == 6_093_826_452
-    assert quote["estimated_peak_rss_with_margin_bytes"] == 7_617_283_065
+    assert quote["estimated_peak_rss_bytes"] == live["estimated_peak_rss_bytes"] == 6_094_875_028
+    assert quote["estimated_peak_rss_with_margin_bytes"] == 7_618_593_785
     for phase in quote["phases"].values():
         basis = phase["rss_basis_bytes"] + sum(phase["rss_owner_bytes"].values())
         assert phase["rss_margin_bytes"] == (basis + 3) // 4

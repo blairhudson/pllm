@@ -152,7 +152,7 @@ class SixRowComparison:
         return pending, clear, identity
 
     @contextmanager
-    def _delayed_launch(self, fixture, *, k4=False):
+    def _delayed_launch(self, fixture, *, k4=False, trained=None):
         with self._lock:
             if self._pending is None or self._launch_identity is not None:
                 raise ValueError("Q54 comparison already launched or consumed")
@@ -160,12 +160,18 @@ class SixRowComparison:
                 raise ValueError("Q54 comparison has no checked delayed reference")
             if self._launch_admission is None:
                 raise ValueError("Q54 comparison has no delayed launch admission")
-            if k4 is not self._launch_admission[0]:
+            profile = self._launch_admission[0]
+            expected = k4 if trained is None else trained
+            if (type(k4) is not bool or profile is not expected
+                    or (trained is not None and (not k4 or type(profile) is bool))):
                 raise ValueError("Q54 delayed launch profile differs from admission")
+            if trained is not None:
+                # Do not retain the staging closure (launch record and supervisor).
+                self._launch_admission = None
             identity = self._launch_identity = object()
         try:
             if fixture is not self._fixture:
-                raise ValueError("generated Q54 delayed launch requires the owned fixture")
+                raise ValueError("Q54 delayed launch requires the owned fixture")
             yield identity
             with self._lock:
                 if self._launch_identity is not identity:
@@ -184,7 +190,7 @@ class SixRowComparison:
         return _assess(pending, terminal_slots, residual_slots)
 
     def _assess_delayed_result(self, result):
-        """Consume the generated delayed handoff and return aggregate assessment only."""
+        """Consume the delayed handoff and return aggregate assessment only."""
         pending, clear, identity = self._take_pending()
         if type(result) is not roles._Q54DelayedResult:
             raise ValueError("Q54 comparison requires a delayed attention result")
@@ -596,22 +602,20 @@ def compare_delayed_clear(staged, binding, skip, *, check_work=None, refined=Fal
     return report
 
 
-def _prepare_k4_comparison(staged, binding, skip, *, check_work=None, rms_envelope=False, qkv_envelope=False):
-    """Return an offline SixRowComparison and its checked descriptor K4 clear report.
-
-    Preparation binds the fixture and stores private ideal and delayed clear
-    references. A separate role integration must establish the launch and
-    result binding before this comparison can assess any decoded output.
-    """
+def _prepare_k4_comparison(staged, binding, skip, *, check_work=None, rms_envelope=False, qkv_envelope=False,
+                           trained_launch=None):
+    """Prepare checked references, optionally staging the split for one supervised launch."""
+    if trained_launch is not None and (check_work is None or rms_envelope or qkv_envelope):
+        raise ValueError("trained K4 launch requires supervised ordinary descriptor replay")
     report, comparison = _prepare_delayed_clear(
         staged, binding, skip, check_work=check_work, refined=True, refined_rms=True, rms_rescale=4,
-        rms_envelope=rms_envelope, qkv_envelope=qkv_envelope, prepare_comparison=True,
+        rms_envelope=rms_envelope, qkv_envelope=qkv_envelope, prepare_comparison=True, trained_launch=trained_launch,
     )
     return comparison, report
 
 
 def _prepare_delayed_clear(staged, binding, skip, *, check_work, refined, refined_rms, rms_rescale,
-                           rms_envelope, qkv_envelope, prepare_comparison=False):
+                           rms_envelope, qkv_envelope, prepare_comparison=False, trained_launch=None):
     upstream._validate_rms_rescale(rms_rescale)
     descriptor_k4 = rms_rescale == 4
     if descriptor_k4 and not (refined and refined_rms):
@@ -635,14 +639,14 @@ def _prepare_delayed_clear(staged, binding, skip, *, check_work, refined, refine
                                         rms_rescale=rms_rescale, descriptor_k4=descriptor_k4)
     return _prepare_clear_references(
         staged, binding, candidate, fixture=None, check_work=check_work, generated_limits=False,
-        descriptor_skip=skip if prepare_comparison else None,
+        descriptor_skip=skip if prepare_comparison else None, trained_launch=trained_launch,
         descriptor_k4=descriptor_k4, rms_envelope=rms_envelope, qkv_envelope=qkv_envelope,
     )
 
 
 def _prepare_clear_references(staged, binding, candidate, *, fixture, check_work, generated_limits,
                               descriptor_k4=False, descriptor_skip=None, rms_envelope=False, qkv_envelope=False,
-                              admission=None):
+                              admission=None, trained_launch=None):
     prepare_comparison = fixture is not None or descriptor_skip is not None
     if descriptor_skip is not None and (not descriptor_k4 or fixture is not None or admission is not None):
         raise ValueError("Q54 descriptor split requires an offline K4 comparison")
@@ -701,6 +705,9 @@ def _prepare_clear_references(staged, binding, candidate, *, fixture, check_work
         provider, fixture = upstream._split_descriptor_k4_candidate(
             candidate, staged, binding, descriptor_skip, checked_clear_sha256=replay["sha256"],
         )
+        if trained_launch is not None:
+            trained_launch(provider, fixture, binding.sha256, replay["sha256"])
+            admission = trained_launch, None
         del provider
         if check_work is not None:
             check_work()

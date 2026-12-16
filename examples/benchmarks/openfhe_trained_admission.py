@@ -9,6 +9,7 @@ from examples.benchmarks import openfhe_ckks_continuation as ckks
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks.openfhe_refresh_roles import (
     _GENERATED_Q54_K4_PRE64_MODE,
+    _TRAINED_Q54_LAUNCH_PIPE_BYTES,
     _q54_reply_staging,
     _q54_result_layout,
     refresh_rss_margin,
@@ -82,7 +83,7 @@ def trained_k4_clear_quote(*, wan=False):
     comparison = upstream._delayed_comparison_buffers()
     retained = {key: comparison[key] for key in _RETAINED_COMPARISON}
     # _prepare_k4_comparison returns an immutable fixture and private ideal/
-    # delayed references, with no launch admission. Downstream may hold only
+    # delayed references. Downstream may hold only
     # these owners, the disk plan, and bounded binding/report metadata.
     handoff = {
         "client_fixture": fixture_bytes,
@@ -196,6 +197,7 @@ def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=
         # Includes plan/fixture copies, concurrent roles, all replies, pipe
         # and slot staging, private references, assessment and diagnostics.
         **live_owners,
+        "private_launch_pipes": _TRAINED_Q54_LAUNCH_PIPE_BYTES,
         "trained_staging_allocator_retention": staging,
         "binding_and_report": handoff["binding_and_report"],
     })
@@ -235,7 +237,7 @@ def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=
             "Supply an independently authenticated operand digest for the supervised checkpoint replay.",
             "Qualify descriptor replay allocation/metadata high-water and prove preparation retirement; "
             "no retained clear wire, candidate, provider bytes, checkpoint handles, or operand snapshots at live launch.",
-            "Bind the checked descriptor split to a trained native parser and one-use role identity.",
+            "Verify the one-use descriptor launch with both native roles on the pinned checkpoint.",
             "Qualify trained native ownership, scratch/cache and reply custody through cleanup, and numeric/security parity.",
             "Verify exact role retirement before accepting an empty scratch directory; open unlinked spools leave no entries.",
             "Any changed framing, extra artifact copies, optional envelopes, or unverified lifetimes require repricing.",

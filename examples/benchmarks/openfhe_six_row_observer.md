@@ -423,17 +423,33 @@ provider plan, keeps the 196,608-byte client fixture with private references,
 then consumes the comparison before publishing aggregates. The dry-run
 estimate includes the split and 25% margin. No native role runs in this check.
 
+### Serial trained K4 handoff (qualification pending)
+
+The serial supervisor rejects a planning-only quote before scratch or
+checkpoint access. The handoff test substitutes admission and both roles
+for a sparse BF16 fixture. It exercises the real checkpoint reader, clear
+replay, unlinked provider plan, separate one-use launch pipes, result
+assessment and cleanup, including a failed client launch. Measure the
+test process's peak RSS on Darwin with:
+
+```sh
+OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
+  /usr/bin/time -l .venv/bin/python -B -m pytest -q -p no:cacheprovider \
+  'tests/test_openfhe_trained_comparison.py::test_supervised_k4_serial_handoff[success]'
+```
+
+The serial estimate includes 1 MiB for both launch pipes. With 25% margin
+it totals 7,618,593,785 bytes of process RSS. Scratch payload peaks at an
+estimated 3,196,592,447 bytes; require 3 GiB free after staging. Neither
+the estimate nor the test process peak measures encrypted role high-water.
+
 ### Remaining integration and release gates
 
 - Bind the delayed RMS route and the comparator to the same frozen source,
   phase and arithmetic identities, with one request per arm and fresh
-  session/key material. The generated native ingress currently pins the
-  generated-only provider plan and fixture; it cannot admit other bytes.
-  A separately reviewed trained entry must bind the verified local slice
-  digest, exact provider plan and client fixture under its admission epoch
-  before key generation. Reuse `_trained_weights` under the owning scope:
-  one local config/shard, validated tensor layout, bounded BF16 slices,
-  identity checks through descriptor closure. Do not substitute generated
+  session/key material. Qualify the trained native entry with both roles:
+  each receives a private record binding the verified operand digest, provider
+  plan, client fixture and fresh launch nonce. Do not substitute generated
   bytes or clear midpoints for native residuals.
 - Generated Mode 8 now decodes six terminal records and three private
   Q20 residuals. A trained route must preserve the nine-frame reply's
@@ -442,11 +458,10 @@ estimate includes the split and 25% margin. No native role runs in this check.
   workspace; never publish raw slots. Reuse plan pin checks, bounded pipe
   EOF, zero exit from both roles, group/FD/scratch retirement and final
   resource publication and finish barriers before releasing a report.
-- Reprice the encrypted trained run, including one evaluator thread, actual route
+- Validate the encrypted trained estimate, including one evaluator thread, actual route
   overlap, comparison buffers, 32 MiB staging, 25% margin, the 988,114,208 B
   checkpoint/cache charge and key-spool cache. The existing 3 GiB scratch
-  floor is a minimum; the generated live quote uses a 1 GiB ongoing floor
-  and does not qualify trained admission. Keep at least 24 GiB launch and
+  floor is a minimum. Keep at least 24 GiB launch and
   16 GiB ongoing availability, 8 GiB sampled aggregate RSS, normal pressure
   and zero swap growth at 100 ms on Darwin. Keep one absolute deadline for
   work, with bounded retirement and publication. Verify actual capacity and
