@@ -130,11 +130,14 @@ def _state_commitment(salt, logits, caches):
 
 
 @pytest.mark.parametrize("fault", [
-    None, "eos", "grow_key", "grow_value", "grow_both",
+    None, "eos", "grow_key", "grow_value", "grow_both", "disjoint_spare",
     "missing_layer", "extra_layer", "duplicate_layer", "wrong_heads",
     "wrong_width", "wrong_rank", "wrong_dtype", "wrong_at_sample", "saved_prompt",
     "reordered_prompt", "stale_at_sample", "changed_before_decode",
     "changed_key_prefix", "changed_value_prefix", "changed_snapshot",
+    "nan_key", "inf_value", "alias_between_layers", "alias_at_sample", "alias_snapshot",
+    "nonfinal_nan_logits", "integer_logits", "complex_logits", "list_logits",
+    "nonfinite_sample_logits", "nonfinite_saved_logits", "nonfinite_saved_kv",
 ])
 def test_cold_audit_binds_declared_kv_and_forwarded_prompt(monkeypatch, fault):
     """Drive the real audit, sampler, snapshot and eviction hooks with synthetic state."""
@@ -184,6 +187,11 @@ def test_cold_audit_binds_declared_kv_and_forwarded_prompt(monkeypatch, fault):
                 value_capacity = runtime.position if layer == 1 and grow_value else 8
                 key = np.full((key_capacity, heads, width), -1, dtype=np.float32)
                 value = np.full((value_capacity, heads, width), -2, dtype=np.float32)
+                if fault == "disjoint_spare":
+                    backing = np.empty((*key.shape, 2), dtype=np.float32)
+                    key, value = backing[..., 0], backing[..., 1]
+                    key.fill(np.nan)
+                    value.fill(np.inf)
                 runtime.caches.append(LayerCache(key, value, position))
         for layer, cache in enumerate(runtime.caches):
             for kind in ("key", "value"):
@@ -198,6 +206,8 @@ def test_cold_audit_binds_declared_kv_and_forwarded_prompt(monkeypatch, fault):
                     array = grown
                 rows = np.arange(position, runtime.position, dtype=np.float32)
                 offset = 10 * layer + (100 if kind == "value" else 0)
+                if layer == 0 and fault in ("alias_at_sample", "alias_snapshot"):
+                    offset = 0  # Aliasing changes ownership but preserves the commitment bytes.
                 array[position:runtime.position] = rows[:, None, None] + offset
             cache.length = runtime.position
         if not first:
@@ -223,16 +233,31 @@ def test_cold_audit_binds_declared_kv_and_forwarded_prompt(monkeypatch, fault):
                 runtime.caches[0].key[0] = runtime.caches[0].key[1]
             elif fault == "changed_value_prefix":
                 runtime.caches[1].value[2] = runtime.caches[1].value[0]
+            elif fault == "nan_key":
+                runtime.caches[0].key[position, 0, 0] = np.nan
+            elif fault == "inf_value":
+                runtime.caches[1].value[position, 0, 0] = -np.inf
+        if first and fault == "alias_between_layers":
+            runtime.caches[1].value = runtime.caches[0].key.reshape(8, 1, 8)
         selected = 0 if fault == "eos" else 3
         logits = np.zeros((1 if final_logits_only else ids.size, 5), dtype=np.float32)
         logits[:, 2 if first else selected] = 1
+        if first and fault == "nonfinal_nan_logits":
+            logits[0, 0] = np.nan
+        if not first and fault == "integer_logits":
+            return logits.astype(np.int32)
+        if not first and fault == "complex_logits":
+            return logits.astype(np.complex64)
+        if not first and fault == "list_logits":
+            return logits.tolist()
         return logits
 
     monkeypatch.setattr(SemanticDecoderRuntime, "_forward", forward)
     expected_rows = []
 
     def run():
-        logits = runtime._forward(np.asarray(prompt, dtype=np.int64), final_logits_only=True)[-1]
+        logits = runtime._forward(np.asarray(prompt, dtype=np.int64),
+                                  final_logits_only=fault != "nonfinal_nan_logits")[-1]
         expected_rows.append(_state_commitment(salt, logits, runtime.caches))
         first = runtime.sample(logits)
         if fault == "changed_before_decode":
@@ -245,6 +270,10 @@ def test_cold_audit_binds_declared_kv_and_forwarded_prompt(monkeypatch, fault):
             runtime.caches[0].value = runtime.caches[0].value[:, :1]
         elif fault == "stale_at_sample":
             runtime.caches[1].value[3] = runtime.caches[1].value[2]
+        elif fault == "alias_at_sample":
+            runtime.caches[0].value = runtime.caches[0].key.view()
+        elif fault == "nonfinite_sample_logits":
+            logits[0] = np.nan
         expected_rows.append(_state_commitment(salt, logits, runtime.caches))
         final = runtime.sample(logits)
         emitted, pending = ([first], []) if fault == "eos" else ([first, final], [final])
@@ -256,6 +285,12 @@ def test_cold_audit_binds_declared_kv_and_forwarded_prompt(monkeypatch, fault):
         snapshot = MaskedTransformerClientRuntime.snapshot(runtime)
         if fault == "changed_snapshot":
             snapshot.caches[0].key[3] = snapshot.caches[0].key[2]
+        elif fault == "alias_snapshot":
+            snapshot.caches[0].value = snapshot.caches[0].key.view()
+        elif fault == "nonfinite_saved_kv":
+            snapshot.caches[0].value[3, 0, 0] = np.inf
+        elif fault == "nonfinite_saved_logits":
+            logits[0] = -np.inf
         client._transformer_conversations["response"] = _TransformerConversationState(
             "fixture", "fixture", saved_ids, "", snapshot, logits.copy(), pending,
         )
@@ -269,13 +304,18 @@ def test_cold_audit_binds_declared_kv_and_forwarded_prompt(monkeypatch, fault):
         }]}
 
     with response_state_audit(salt) as records:
-        if fault not in (None, "eos", "grow_key", "grow_value", "grow_both"):
+        if fault not in (None, "eos", "grow_key", "grow_value", "grow_both", "disjoint_spare"):
             with pytest.raises(TargetUnavailable, match="^response_state_audit_incomplete$") as failure:
                 records._run_cold_response(salt, 2, run)
             assert failure.value.status == "failed" and failure.value.details == {}
-            expected_selections = 2 if fault in {"saved_prompt", "reordered_prompt", "changed_snapshot"} else 1
-            assert len(records[0]["selections"]) == expected_selections
-            assert forwarded_positions == ([0] if fault == "changed_before_decode" else [0, 3])
+            if fault in {"alias_between_layers", "nonfinal_nan_logits"}:
+                assert not records
+                assert forwarded_positions == [0]
+            else:
+                retired_faults = {"saved_prompt", "reordered_prompt", "changed_snapshot",
+                                  "alias_snapshot", "nonfinite_saved_logits", "nonfinite_saved_kv"}
+                assert len(records[0]["selections"]) == (2 if fault in retired_faults else 1)
+                assert forwarded_positions == ([0] if fault == "changed_before_decode" else [0, 3])
         else:
             records._run_cold_response(salt, 2, run)
             first, final = records[0]["selections"]
@@ -322,7 +362,8 @@ def _cold_greedy_oracle(compiled, remote, prompt, salt):
      ("qwen2", "missing_eviction"), ("qwen2", "report_status"),
      ("qwen2", "stale_logits"), ("qwen2", "saved_logits"), ("qwen2", "saved_kv"),
      ("qwen2", "saved_prior_id"), ("qwen2", "saved_final_id"),
-     ("qwen2", "stale_kv"), ("qwen2", "eos_bos_tie")],
+     ("qwen2", "stale_kv"), ("qwen2", "post_commit_stale_kv"), ("qwen2", "eos_bos_tie"),
+     ("qwen2", "nonfinite_append"), ("qwen2", "integer_forward_logits")],
 )
 def test_cold_response_greedy_trajectory(tmp_path, monkeypatch, family, fault):
     # Generated kilobyte-scale weights: keep the live byte budgets, but make
@@ -360,6 +401,12 @@ def test_cold_response_greedy_trajectory(tmp_path, monkeypatch, family, fault):
         position = runtime.position
         logits = forward(runtime, ids, **kwargs)
         executions.append((position, tuple(_commit(salt, int(token)) for token in ids)))
+        if position and fault == "stale_kv":
+            runtime.caches[0].key[position] = runtime.caches[0].key[position - 1]
+        if position and fault == "nonfinite_append":
+            runtime.caches[0].value[position, 0, 0] = np.nan
+        if position and fault == "integer_forward_logits":
+            return logits.astype(np.int32)
         if fault in {"missing_feedback", "stale_logits"} and position == 0:
             prefill_logits = logits[-1]
         if fault == "eos_bos_tie":
@@ -412,7 +459,7 @@ def test_cold_response_greedy_trajectory(tmp_path, monkeypatch, family, fault):
 
         monkeypatch.setattr(MaskedTransformerClientRuntime, "sample", wrong_choice)
     elif fault in {"missing_feedback", "stale_logits", "wrong_feedback", "extra_feedback",
-                   "position", "cache_length", "stale_kv"}:
+                   "position", "cache_length", "post_commit_stale_kv"}:
         decode_step = SemanticDecoderRuntime.decode_step
 
         def faulty_step(runtime, token, caches, position):
@@ -431,7 +478,7 @@ def test_cold_response_greedy_trajectory(tmp_path, monkeypatch, family, fault):
                 runtime.position += 1
             if fault == "cache_length":
                 caches[0].length -= 1
-            if fault == "stale_kv":
+            if fault == "post_commit_stale_kv":
                 caches[0].key[4] = caches[0].key[3]
             return logits, caches
 
@@ -474,7 +521,7 @@ def test_cold_response_greedy_trajectory(tmp_path, monkeypatch, family, fault):
         assert "response_state_audit" not in measured.details and "report" not in measured.details
         assert measured.samples == []
         assert len(retirements) == 1
-        if fault == "stale_logits":
+        if fault in {"stale_logits", "post_commit_stale_kv", "nonfinite_append", "integer_forward_logits"}:
             assert executions == [prefill, decoded]
             assert saved == []
         if fault in {"saved_logits", "saved_kv", "saved_prior_id", "saved_final_id", "wrong_pending"}:

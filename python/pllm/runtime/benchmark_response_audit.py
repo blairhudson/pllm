@@ -42,10 +42,16 @@ def _commit(salt, value):
                     hashlib.sha256).hexdigest()
 
 
-def _array(digest, array):
+def _array_chunks(array):
+    return np.nditer(array, flags=["external_loop", "buffered", "zerosize_ok"],
+                     op_flags=["readonly"], order="C", buffersize=16384)
+
+
+def _array(digest, array, *, reject_nonfinite=None):
     digest.update(json.dumps([array.shape, array.dtype.str], separators=(",", ":")).encode())
-    for chunk in np.nditer(array, flags=["external_loop", "buffered", "zerosize_ok"],
-                           op_flags=["readonly"], order="C", buffersize=16384):
+    for chunk in _array_chunks(array):
+        if reject_nonfinite is not None and not np.isfinite(chunk).all():
+            reject_nonfinite()
         digest.update(chunk.tobytes())
 
 
@@ -55,12 +61,12 @@ def _full_state_seed(salt, logits):
     return digest
 
 
-def _extend_kv_commitment(digest, caches, *, prefix=None):
+def _extend_kv_commitment(digest, caches, *, prefix=None, reject_nonfinite=None):
     checked = 0
     for cache in caches:
         length = cache.length if prefix is None else prefix
         for array in (cache.key[:length], cache.value[:length]):
-            _array(digest, array)
+            _array(digest, array, reject_nonfinite=reject_nonfinite)
             checked += array.size
     return checked
 
@@ -266,11 +272,11 @@ def response_state_audit(salt, *, runtime_kind=None):
                 raise TargetUnavailable("state_audit_requires_bounded_greedy_full_kv")
             # The inherited semantic sampler uses first-index argmax over all
             # logits. BOS is eligible; EOS is eligible but ends SDK emission.
-            if logits.shape != (int(runtime.cfg["vocab_size"]),) or not np.isfinite(logits).all():
-                raise TargetUnavailable("state_audit_requires_bounded_greedy_full_kv")
             if trajectory is not None:
                 digest, checked = trajectory.before_sample(runtime, logits)
             else:
+                if logits.shape != (int(runtime.cfg["vocab_size"]),) or not np.isfinite(logits).all():
+                    raise TargetUnavailable("state_audit_requires_bounded_greedy_full_kv")
                 digest, checked = _full_state_commitment(salt, logits, runtime.caches)
             expected = int(np.argmax(logits))
             lengths = [cache.length for cache in runtime.caches]
@@ -340,6 +346,7 @@ class _ColdSemanticTrajectory:
         self.salt = salt
         self.limit = limit
         self.runtime = None
+        self.vocabulary = 0
         self.position = 0
         self.awaiting_sample = False
         self.state_seed = None
@@ -389,11 +396,25 @@ class _ColdSemanticTrajectory:
                 or any(type(cache) is not LayerCache or cache.length != self.position
                        for cache in caches)):
             self.reject()
+        arrays = []
         for (layer, kind), shape in self.kv_geometry.items():
             array = getattr(caches[layer], kind)
             if (not isinstance(array, np.ndarray) or array.dtype != np.float32
                     or array.ndim != 3 or array.shape[0] < self.position or array.shape[1:] != shape):
                 self.reject()
+            # Check storage overlap even in writable spare rows, without
+            # inspecting their contents or rejecting disjoint strided views.
+            try:
+                if any(np.shares_memory(array, prior, max_work=1024) for prior in arrays):
+                    self.reject()
+            except np.exceptions.TooHardError:
+                self.reject()
+            arrays.append(array)
+
+    def _require_logits(self, logits, shape):
+        if (not isinstance(logits, np.ndarray) or logits.dtype != np.float32
+                or logits.shape != shape):
+            self.reject()
 
     def before_forward(self, runtime, ids, *, continuation=False, **_):
         if (self.failed or self.terminal or self.awaiting_sample
@@ -401,7 +422,9 @@ class _ColdSemanticTrajectory:
             self.reject()
         if self.runtime is None:
             self.runtime = weakref.ref(runtime)
-            if ids.ndim != 1 or not 1 <= ids.size <= runtime._graphs["prefill"]["query_sequence"]:
+            self.vocabulary = int(runtime.cfg["vocab_size"])
+            if (self.vocabulary < 1 or ids.ndim != 1
+                    or not 1 <= ids.size <= runtime._graphs["prefill"]["query_sequence"]):
                 self.reject()
             self.prompt_count = int(ids.size)
             self.prompt_commitment = self._commit_prompt(ids)
@@ -426,25 +449,35 @@ class _ColdSemanticTrajectory:
         previous_position = self.position
         self.position += count
         rows = 1 if final_logits_only else count
-        if runtime.position != self.position or logits.shape != (rows, int(runtime.cfg["vocab_size"])):
+        if runtime.position != self.position:
+            self.reject()
+        self._require_logits(logits, (rows, self.vocabulary))
+        if not all(np.isfinite(chunk).all() for chunk in _array_chunks(logits)):
             self.reject()
         self._require_full_kv(runtime.caches, runtime.shared_kv)
         if previous_position:
             self._require_preserved_prefix(runtime.caches, previous_position)
         self.state_seed = _full_state_seed(self.salt, logits[-1])
         digest = self.state_seed.copy()
-        _extend_kv_commitment(digest, runtime.caches)
+        _extend_kv_commitment(digest, runtime.caches, reject_nonfinite=self.reject)
         self.state_commitment = digest.hexdigest()
         self.awaiting_sample = True
+
+    def _selected_state_commitment(self, logits, caches, shared_kv):
+        self._require_logits(logits, (self.vocabulary,))
+        self._require_full_kv(caches, shared_kv)
+        # Equality with the forward commitment proves the selected/retired
+        # bytes are still finite without a separate numeric traversal.
+        digest, checked = _full_state_commitment(self.salt, logits, caches)
+        if not hmac.compare_digest(digest, self.state_commitment):
+            self.reject()
+        return digest, checked
 
     def before_sample(self, runtime, logits):
         if (self.failed or not self.awaiting_sample or self.runtime() is not runtime
                 or runtime.position != self.position):
             self.reject()
-        self._require_full_kv(runtime.caches, runtime.shared_kv)
-        digest, checked = _full_state_commitment(self.salt, logits, runtime.caches)
-        if not hmac.compare_digest(digest, self.state_commitment):
-            self.reject()
+        digest, checked = self._selected_state_commitment(logits, runtime.caches, runtime.shared_kv)
         self.awaiting_sample = False
         return digest, checked
 
@@ -470,8 +503,7 @@ class _ColdSemanticTrajectory:
                 or any(_commit(self.salt, token) != expected
                        for token, expected in zip(state.pending_token_ids, self.pending))):
             self.reject()
-        self._require_full_kv(snapshot.caches, snapshot.shared_kv)
-        digest, checked = _full_state_commitment(self.salt, state.next_logits, snapshot.caches)
+        digest, checked = self._selected_state_commitment(state.next_logits, snapshot.caches, snapshot.shared_kv)
         if digest != last["logits_and_active_kv"] or checked != last["checked_values"]:
             self.reject()
         self.retired = True
