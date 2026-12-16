@@ -113,6 +113,49 @@ def _initialize_tensor_metadata(store, root, specs):
     store._cache, store._file_signatures, store.quantization = {}, {}, {}
 
 
+def _contiguous_region(shape, selection):
+    """Return the start, element count, and shape of one C-order region."""
+    axes = selection if type(selection) is tuple else (selection,)
+    if len(axes) > len(shape) + 1:
+        raise TensorStoreError("slice has too many axes")
+    ellipses = [i for i, axis in enumerate(axes) if axis is Ellipsis]
+    missing = len(shape) - len(axes) + len(ellipses)
+    if len(ellipses) > 1 or missing < 0:
+        raise TensorStoreError("slice has invalid axes")
+    if ellipses:
+        i = ellipses[0]
+        axes = axes[:i] + (slice(None),) * missing + axes[i + 1:]
+    else:
+        axes += (slice(None),) * missing
+
+    first = last = 0
+    region_shape = []
+    for width, axis in zip(shape, axes, strict=True):
+        if type(axis) is int:
+            start = axis if axis >= 0 else width + axis
+            stop = start + 1
+        elif type(axis) is slice:
+            if axis.step is not None and (type(axis.step) is not int or axis.step != 1):
+                raise TensorStoreError("slice step must be one")
+            start = 0 if axis.start is None else axis.start
+            stop = width if axis.stop is None else axis.stop
+        else:
+            raise TensorStoreError("unsupported checkpoint slice index")
+        if (type(start) is not int or type(stop) is not int
+                or not 0 <= start < width or not start <= stop <= width):
+            raise TensorStoreError("checkpoint slice bounds are invalid")
+        if type(axis) is slice:
+            region_shape.append(stop - start)
+        first = first * width + start
+        last = last * width + stop - 1
+
+    count = math.prod(region_shape)
+    # Unit-step indices are monotone. Holes make the span larger than the result.
+    if count and last - first + 1 != count:
+        raise TensorStoreError("checkpoint slice must be contiguous in C order")
+    return first, count, tuple(region_shape)
+
+
 class _AdmittedTensorStore(SafeTensorStore):
     """Shared resolution/conversion with frozen metadata and checked range reads."""
 
@@ -128,6 +171,44 @@ class _AdmittedTensorStore(SafeTensorStore):
         raw = source_io._read_range(self.root / filename, self._identities[filename], offset, size)
         value = np.frombuffer(raw, dtype=FLOAT_DTYPES[source_dtype]).reshape(shape)
         return self._convert(value, dtype)
+
+    def get_slice(self, key_or_suffix, selection, *, dtype=np.float32):
+        """Read one bounded C-order span using integers, unit slices, or ellipsis.
+
+        Slice bounds must be in range; omitted axes are selected in full.
+        Empty regions use frozen metadata alone.
+        """
+        return self._read_slice(self._specs[self.resolve(key_or_suffix)], selection, dtype)
+
+    def iter_slices(self, key_or_suffix, selections, *, dtype=np.float32):
+        """Read and recheck each region independently, without retaining prior results."""
+        spec = self._specs[self.resolve(key_or_suffix)]
+        for selection in selections:
+            yield self._read_slice(spec, selection, dtype)
+
+    def _read_slice(self, spec, selection, dtype):
+        filename, shape, source_dtype, offset, _ = spec
+        first, count, region_shape = _contiguous_region(shape, selection)
+        encoding = FLOAT_DTYPES[source_dtype]
+        output_dtype = None if dtype is None else np.dtype(dtype)
+        if output_dtype is not None and (
+            output_dtype.hasobject or output_dtype.subdtype is not None or not output_dtype.itemsize
+        ):
+            raise TensorStoreError("checkpoint slices require a fixed-size output dtype without objects")
+        # The checked read's existing limit also caps each conversion buffer.
+        # BF16 widens to F32 before any requested cast, including dtype=None.
+        widest = np.dtype(np.float32).itemsize if source_dtype == "BF16" else encoding.itemsize
+        if output_dtype is not None:
+            widest = max(widest, output_dtype.itemsize)
+        if count * widest > source_io._MAX_SOURCE_BYTES:
+            raise TensorStoreError("checkpoint slice exceeds its byte limit")
+        raw = b""
+        if count:
+            raw = source_io._read_range(
+                self.root / filename, self._identities[filename],
+                offset + first * encoding.itemsize, count * encoding.itemsize,
+            )
+        return self._convert(np.frombuffer(raw, dtype=encoding).reshape(region_shape), output_dtype)
 
     def read_float_tensor_bytes(self, key, *, shape, dtype):
         spec = self._specs.get(key)
