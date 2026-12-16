@@ -4,7 +4,7 @@ const COSINE_SENTINEL: i64 = i64::MIN + 17;
 const SINE_SENTINEL: i64 = i64::MAX - 29;
 
 #[test]
-fn rotary_into_matches_legacy_for_every_width_and_public_parameter_edges() {
+fn rotary_entries_match_legacy_for_every_width_and_public_parameter_edges() {
     let mut cosine = [COSINE_SENTINEL; MAX_TILE_LANES / 2 + 1];
     let mut sine = [SINE_SENTINEL; MAX_TILE_LANES / 2 + 1];
     for width in (2..=MAX_TILE_LANES).step_by(2) {
@@ -18,7 +18,7 @@ fn rotary_into_matches_legacy_for_every_width_and_public_parameter_edges() {
             f32::MAX,
         ] {
             for position in [0, 1, 2, 17, 127, 255, 511, 512] {
-                let (old_cosine, old_sine) =
+                let (allocated_cosine, allocated_sine) =
                     Program::rotary_coefficients(theta, position, width).unwrap();
                 cosine.fill(COSINE_SENTINEL);
                 sine.fill(SINE_SENTINEL);
@@ -30,8 +30,16 @@ fn rotary_into_matches_legacy_for_every_width_and_public_parameter_edges() {
                     &mut sine[..half],
                 )
                 .unwrap();
-                assert_eq!(&cosine[..half], old_cosine.as_slice());
-                assert_eq!(&sine[..half], old_sine.as_slice());
+                assert_eq!(&cosine[..half], allocated_cosine.as_slice());
+                assert_eq!(&sine[..half], allocated_sine.as_slice());
+                for lane in 0..half {
+                    // Original binary32 arithmetic and cast, independent of
+                    // both entries and the shared fixed-point encoder.
+                    let frequency = 1.0_f32 / libm::powf(theta, (2 * lane) as f32 / width as f32);
+                    let angle = position as f32 * frequency;
+                    assert_eq!(cosine[lane], (libm::cosf(angle) * 262_144.0_f32) as i64);
+                    assert_eq!(sine[lane], (libm::sinf(angle) * 262_144.0_f32) as i64);
+                }
                 assert!(cosine[half..].iter().all(|&v| v == COSINE_SENTINEL));
                 assert!(sine[half..].iter().all(|&v| v == SINE_SENTINEL));
             }

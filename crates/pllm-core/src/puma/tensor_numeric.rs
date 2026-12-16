@@ -2,7 +2,9 @@
 //!
 //! A partition by the ORIGINAL input exponent is public proof machinery only.
 //! Every runtime executes the same graph; no exponent or selected box is opened.
+use super::super::FRACTION_BITS;
 use super::*;
+use crate::fixed_point::encode_signed_toward_zero;
 
 pub(super) const ONE: i64 = 1 << 18;
 const DOMAINS: usize = 36;
@@ -275,6 +277,18 @@ impl Builder {
     }
 }
 
+fn rotary_pair(theta: f32, position: u32, width: usize, lane: usize) -> (i64, i64) {
+    let frequency = 1.0_f32 / libm::powf(theta, (2 * lane) as f32 / width as f32);
+    let angle = position as f32 * frequency;
+    // Scaling these bounded binary32 results by 2^18 is exact even in
+    // binary32, so widening before scaling preserves the original codes.
+    let encode = |value| {
+        encode_signed_toward_zero(f64::from(value), FRACTION_BITS.into(), 64)
+            .expect("admitted rotary geometry gives finite unit-bounded coefficients")
+    };
+    (encode(libm::cosf(angle)), encode(libm::sinf(angle)))
+}
+
 impl Program {
     pub(crate) fn checked_range_rows(
         rows: usize, width: usize, incoming: Interval, accepted: Interval, fallback: i64,
@@ -336,10 +350,9 @@ impl Program {
         sine.try_reserve_exact(width / 2)
             .map_err(|_| Error::Allocation)?;
         for i in 0..width / 2 {
-            let frequency = 1.0_f32 / libm::powf(theta, (2 * i) as f32 / width as f32);
-            let angle = position as f32 * frequency;
-            cosine.push((libm::cosf(angle) * ONE as f32) as i64);
-            sine.push((libm::sinf(angle) * ONE as f32) as i64);
+            let (c, s) = rotary_pair(theta, position, width, i);
+            cosine.push(c);
+            sine.push(s);
         }
         Ok((cosine, sine))
     }
@@ -373,10 +386,7 @@ impl Program {
             return Err(Error::Shape);
         }
         for i in 0..width / 2 {
-            let frequency = 1.0_f32 / libm::powf(theta, (2 * i) as f32 / width as f32);
-            let angle = position as f32 * frequency;
-            cosine[i] = (libm::cosf(angle) * ONE as f32) as i64;
-            sine[i] = (libm::sinf(angle) * ONE as f32) as i64;
+            (cosine[i], sine[i]) = rotary_pair(theta, position, width, i);
         }
         Ok(())
     }

@@ -3,6 +3,7 @@
 //! The residual uses abs(floor(x * 64)), clipped to 1023, then a public LUT.
 //! Clear numeric research only, not an executable decoder component.
 
+use crate::fixed_point::encode_signed_floor;
 use sha2::{Digest, Sha256};
 
 pub const FRACTION: u8 = 12;
@@ -74,8 +75,11 @@ impl Profile {
         }
         // This trusted clear bridge has no protected IEEE-to-Q conversion or
         // claimed network cost. Floor follows SIGMA's integer representation.
-        let g = (f64::from(gate) * 16777216.0).floor() as i64;
-        let u = (f64::from(up) * 16777216.0).floor() as i64;
+        let input_fraction = 2 * u32::from(FRACTION);
+        let g =
+            encode_signed_floor(f64::from(gate), input_fraction, RING_BITS.into()).ok_or(Domain)?;
+        let u =
+            encode_signed_floor(f64::from(up), input_fraction, RING_BITS.into()).ok_or(Domain)?;
         Ok((self.evaluate(g, u)? as f64 / 4096.0) as f32)
     }
 }
@@ -83,6 +87,18 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_bridge_floors_negative_subnormal_gate_and_up_inputs() {
+        let p = Profile::new();
+        let tiny = f32::from_bits(1);
+        // A negative code of -1 floors to Q12 -1, then selects bin 1.
+        assert_eq!(p.evaluate_f32(-tiny, 1.0), Ok(-31.0 / 4096.0));
+        assert_eq!(p.evaluate_f32(tiny, 1.0), Ok(0.0));
+        assert_eq!(p.evaluate_f32(1.0, -tiny), Ok(-1.0 / 4096.0));
+        assert_eq!(p.evaluate_f32(1.0, tiny), Ok(0.0));
+    }
+
     #[test]
     fn public_gap_bounds_and_residual_table() {
         let p = Profile::new();

@@ -60,12 +60,42 @@ pub fn encode_signed_nearest_even(
     fractional_bits: u32,
     signed_bits: u32,
 ) -> Option<i64> {
+    encode_signed(value, fractional_bits, signed_bits, f64::round_ties_even)
+}
+
+/// Clear signed fixed-point encoding with arithmetic floor.
+#[inline]
+pub(crate) fn encode_signed_floor(
+    value: f64,
+    fractional_bits: u32,
+    signed_bits: u32,
+) -> Option<i64> {
+    encode_signed(value, fractional_bits, signed_bits, f64::floor)
+}
+
+/// Clear signed fixed-point encoding with truncation toward zero.
+#[inline]
+pub(crate) fn encode_signed_toward_zero(
+    value: f64,
+    fractional_bits: u32,
+    signed_bits: u32,
+) -> Option<i64> {
+    encode_signed(value, fractional_bits, signed_bits, f64::trunc)
+}
+
+#[inline]
+fn encode_signed(
+    value: f64,
+    fractional_bits: u32,
+    signed_bits: u32,
+    round: impl FnOnce(f64) -> f64,
+) -> Option<i64> {
     if fractional_bits > 63 || !(1..=64).contains(&signed_bits) {
         return None;
     }
     let scale = (1u64 << fractional_bits) as f64;
     let half = (1u64 << (signed_bits - 1)) as f64;
-    let rounded = (value * scale).round_ties_even();
+    let rounded = round(value * scale);
     (-half..half).contains(&rounded).then(|| rounded as i64)
 }
 
@@ -183,6 +213,75 @@ pub(crate) fn rescale_binary_ties_even(value: i128, shift: u32) -> Option<i128> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_encoders_match_integer_oracles_for_all_q3_eighth_steps() {
+        for numerator in -1040_i64..=1040 {
+            // Value = numerator/64, so the exact scaled value is numerator/8.
+            let value = numerator as f64 / 64.0;
+            let truncated = numerator / 8;
+            let remainder = numerator % 8;
+            let floor = truncated - i64::from(remainder < 0);
+            let nearest = truncated
+                + numerator.signum()
+                    * i64::from(
+                        remainder.abs() > 4 || (remainder.abs() == 4 && truncated % 2 != 0),
+                    );
+            let fit = |code| (-128..=127).contains(&code).then_some(code);
+            assert_eq!(encode_signed_nearest_even(value, 3, 8), fit(nearest));
+            assert_eq!(encode_signed_floor(value, 3, 8), fit(floor));
+            assert_eq!(encode_signed_toward_zero(value, 3, 8), fit(truncated));
+        }
+    }
+
+    #[test]
+    fn signed_encoders_check_full_width_and_invalid_inputs_before_casting() {
+        let encoders: [fn(f64, u32, u32) -> Option<i64>; 3] = [
+            encode_signed_nearest_even,
+            encode_signed_floor,
+            encode_signed_toward_zero,
+        ];
+        for encode in encoders {
+            let half = (1u64 << 63) as f64;
+            let last = f64::from_bits(half.to_bits() - 1);
+            assert_eq!(encode(last, 0, 64), Some(i64::MAX - 1023));
+            assert_eq!(encode(half, 0, 64), None);
+            assert_eq!(encode(-half, 0, 64), Some(i64::MIN));
+            assert_eq!(encode(f64::from_bits((-half).to_bits() + 1), 0, 64), None);
+            assert_eq!(encode(-1.0, 63, 64), Some(i64::MIN));
+            assert_eq!(encode(1.0, 63, 64), None);
+            assert_eq!(encode(-1.0, 0, 1), Some(-1));
+            assert_eq!(encode(1.0, 0, 1), None);
+            for (fraction, width) in [(0, 0), (0, 65), (64, 64)] {
+                assert_eq!(encode(0.0, fraction, width), None);
+            }
+            for value in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, f64::MAX] {
+                assert_eq!(encode(value, 63, 64), None);
+            }
+        }
+    }
+
+    #[test]
+    fn signed_nearest_even_q12_ring50_keeps_fusefss_source_boundaries() {
+        let half = 1_i64 << 49;
+        for (numerator, expected) in [
+            (-2 * half - 2, None),
+            (-2 * half - 1, Some(-half)),
+            (-5, Some(-2)),
+            (-3, Some(-2)),
+            (-1, Some(0)),
+            (1, Some(0)),
+            (3, Some(2)),
+            (5, Some(2)),
+            (2 * half - 2, Some(half - 1)),
+            (2 * half - 1, None),
+        ] {
+            assert_eq!(
+                encode_signed_nearest_even(numerator as f64 / 8192.0, 12, 50),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn binary_rescaling_handles_negative_and_positive_half_ties() {
