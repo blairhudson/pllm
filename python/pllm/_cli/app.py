@@ -778,6 +778,8 @@ def _benchmark_check(args: argparse.Namespace, output_format: str, no_input: boo
     if output_format == "human":
         for row in report["checks"]:
             print("Would check" if dry_run else "PASS", row["name"])
+            if dry_run and row.get("quote"):
+                print(json.dumps(row["quote"], sort_keys=True))
             if row.get("measurements"):
                 print(json.dumps(row["measurements"], sort_keys=True))
         print(json.dumps(report["resource_policy"], sort_keys=True))

@@ -122,6 +122,46 @@ def test_isolated_group_normal_retirement_and_next_launch(isolated_scope, monkey
     assert isolated_scope["_CONTROLLED_ENTRY"] is None
 
 
+def test_supervised_check_deadline_and_publication(tmp_path, isolated_scope):
+    from pllm.metrics import BenchmarkChecks, SupervisedCheck, benchmark_check
+
+    quote = {"phases": {"replay": 256}}
+
+    def measure(scope, deadline):
+        assert scope.state == "ACTIVE" and scope.monitor_started
+        assert time.monotonic() < deadline < scope.command_deadline
+        scope.check(deadline=deadline)
+        quote["phases"]["replay"] = 512
+        return {"rows": 6}
+
+    suite = BenchmarkChecks((SupervisedCheck("clear", measure, quote),), policy(), 0)
+    result = benchmark_check(suite, scratch_dir=tmp_path)
+    assert result["resource_quote"]["checks"][0]["quote"]["phases"]["replay"] == 256
+    assert result["checks"] == [{"name": "clear", "measurements": {"rows": 6}}]
+    assert result["resource_policy"]["first_failure"] is None
+    assert isolated_scope["_CONTROLLED_ENTRY"] is None
+
+
+@pytest.mark.parametrize("case", ["exception", "nan", "oversized", "no_work_budget"])
+def test_supervised_check_refuses_invalid_results(tmp_path, isolated_scope, case):
+    from pllm.metrics import BenchmarkChecks, SupervisedCheck, benchmark_check
+
+    def measure(scope, deadline):
+        if case == "exception":
+            raise ValueError("private checkpoint path")
+        if case == "no_work_budget":
+            pytest.fail("measurement started without cleanup reserve")
+        return {"bad": math.nan if case == "nan" else "x" * 262144}
+
+    check = SupervisedCheck("clear", measure, {})
+    suite = BenchmarkChecks((check,), policy(), 0, timeout_seconds=1 if case == "no_work_budget" else 600)
+    with pytest.raises(RuntimeError, match="clear failed") as failure:
+        benchmark_check(suite, scratch_dir=tmp_path)
+    assert failure.value.__cause__.__context__ is None
+    assert isolated_scope["_CONTROLLED_ENTRY"] is None
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.fixture
 def check_tool(tmp_path, isolated_scope):
     if not os.access("/usr/bin/timeout", os.X_OK):

@@ -370,7 +370,16 @@ must fit in 256 KiB, with unique keys and finite numbers. For a Python-only
 suite, `benchmark_check(post_rms, scratch_dir=work)` needs no binary directory.
 See `examples.benchmarks.openfhe_q54_checks:post_rms` for a complete suite.
 
-Each check must exit zero and leave scratch empty. The SDK releases the
+Use `SupervisedCheck(name, measure, quote)` for an in-process measurement
+that needs the SDK's live resource monitor. Give it a suite of its own.
+The dry run exposes the public `quote` dictionary without calling `measure`.
+Keep private inputs in the callback closure. `measure(scope, deadline)`
+must check `scope.check(deadline=deadline)` between bounded work units and
+return only public JSON metrics (up to 256 KiB). The deadline is monotonic
+and cooperative; the SDK reserves 30 seconds of `timeout_seconds` for cleanup.
+See `examples.benchmarks.openfhe_trained_comparison:local_clear_checks`.
+
+Each child must exit zero and leave scratch empty. The SDK releases the
 report after all children and the resource monitor retire. Sampled RSS and
 swap diagnostics cover the selection as a whole.
 

@@ -1658,8 +1658,11 @@ class ExecutionResourceScope:
             raise ResourcePolicyViolation("exact child exit requires waitid, default SIGCHLD and a sole reaper")
 
     def child_work_deadline(self, command_deadline):
-        """Reserve one existing cleanup budget inside the supervisor deadline."""
         self._require_exact_child_exit()
+        return self.work_deadline(command_deadline)
+
+    def work_deadline(self, command_deadline):
+        """Reserve one existing cleanup budget inside the supervisor deadline."""
         cutoff = command_deadline - _POLICY_CLEANUP_SECONDS
         if self.command_deadline is not None:
             cutoff = min(cutoff, self.command_deadline - _POLICY_CLEANUP_SECONDS)

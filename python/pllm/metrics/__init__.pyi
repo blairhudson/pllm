@@ -12,6 +12,7 @@ from pllm._benchmark_contract import (
 )
 from pllm.metrics.benchmark_checks import (
     BenchmarkCheck as BenchmarkCheck, BenchmarkChecks as BenchmarkChecks,
+    PythonModuleCheck as PythonModuleCheck, SupervisedCheck as SupervisedCheck,
     benchmark_check as benchmark_check,
 )
 from pllm.metrics.benchmark_runner import (

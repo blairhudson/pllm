@@ -7,12 +7,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from pllm._benchmark_contract import BenchmarkResourcePolicy, bounded_int, canonical, identity
-from pllm.runtime.benchmark_resources import supervise_benchmark
+from pllm.runtime.benchmark_resources import ExecutionResourceScope, supervise_benchmark
 
 _MAX_MEASUREMENT_BYTES = 256 * 1024
 
@@ -62,10 +63,32 @@ class PythonModuleCheck:
 
 
 @dataclass(frozen=True, slots=True)
+class SupervisedCheck:
+    """One trusted in-process measurement with a cooperative work deadline.
+
+    The callback must check the supplied deadline throughout blocking work
+    and return only public JSON metrics. The quote is visible on dry runs.
+    """
+
+    name: str
+    measure: Callable[[ExecutionResourceScope, float], dict]
+    quote: dict
+
+    def __post_init__(self):
+        identity(self.name, "check name")
+        if not callable(self.measure) or type(self.quote) is not dict:
+            raise ValueError("expected a supervised measurement and public quote")
+        canonical(self.quote)
+
+    def to_spec(self):
+        return {"name": self.name, "quote": json.loads(canonical(self.quote), object_pairs_hook=_unique_fields)}
+
+
+@dataclass(frozen=True, slots=True)
 class BenchmarkChecks:
     """Trusted Python declaration. Prepare only the requested inputs, once."""
 
-    checks: tuple[BenchmarkCheck | PythonModuleCheck, ...]
+    checks: tuple[BenchmarkCheck | PythonModuleCheck | SupervisedCheck, ...]
     resource_policy: BenchmarkResourcePolicy
     minimum_scratch_disk_bytes: int
     prepare: Callable[[frozenset[str]], Iterable[tuple[str, bytes]]] | None = None
@@ -73,9 +96,11 @@ class BenchmarkChecks:
 
     def __post_init__(self):
         if (type(self.checks) is not tuple or not self.checks
-                or any(type(c) not in (BenchmarkCheck, PythonModuleCheck) for c in self.checks)
+                or any(type(c) not in (BenchmarkCheck, PythonModuleCheck, SupervisedCheck) for c in self.checks)
                 or len({c.name for c in self.checks}) != len(self.checks)):
             raise ValueError("expected nonempty, uniquely named benchmark checks")
+        if any(isinstance(c, SupervisedCheck) for c in self.checks) and len(self.checks) != 1:
+            raise ValueError("a supervised measurement requires its own command deadline")
         if type(self.resource_policy) is not BenchmarkResourcePolicy:
             raise ValueError("expected a benchmark resource policy")
         if self.inputs and not callable(self.prepare):
@@ -143,6 +168,25 @@ def _measurements(check, data):
 
 
 def _run_check(scope, check, binaries, directory, scratch, timeout):
+    if isinstance(check, SupervisedCheck):
+        deadline = scope.work_deadline(scope.command_deadline)
+        try:
+            metrics = check.measure(scope, deadline)
+            if type(metrics) is not dict:
+                raise ValueError("expected public measurement dictionary")
+            data = canonical(metrics)
+            if len(data) > _MAX_MEASUREMENT_BYTES:
+                raise ValueError("excessive check output")
+            result = json.loads(data, object_pairs_hook=_unique_fields)
+        except Exception:
+            # Leave the exception handler before raising: even __context__
+            # can carry paths or operands from a failed local measurement.
+            pass
+        else:
+            scope.remaining(deadline)
+            scope.check(deadline=deadline)
+            return result
+        raise ValueError("invalid supervised measurement")
     deadline = scope.operation_deadline(timeout + 10)
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TMPDIR": str(scratch)}
     if isinstance(check, PythonModuleCheck):
@@ -181,7 +225,10 @@ def benchmark_check(suite: BenchmarkChecks, *, scratch_dir: Path, bin_dir: Path 
         raise TypeError("expected BenchmarkChecks")
     binaries = Path(bin_dir).resolve()
     root = Path(scratch_dir).resolve(strict=True)
-    for name in ("/usr/bin/timeout", *(c.executable for c in suite.checks if isinstance(c, BenchmarkCheck))):
+    supervised = isinstance(suite.checks[0], SupervisedCheck)
+    tools = [] if supervised else ["/usr/bin/timeout"]
+    tools.extend(c.executable for c in suite.checks if isinstance(c, BenchmarkCheck))
+    for name in tools:
         tool = binaries / name
         if not tool.is_file() or not os.access(tool, os.X_OK):
             raise ValueError(f"missing executable: {name}")
@@ -212,4 +259,5 @@ def benchmark_check(suite: BenchmarkChecks, *, scratch_dir: Path, bin_dir: Path 
         directory = Path(work)
         scratch = directory / "scratch"
         scratch.mkdir(mode=0o700)
-        return supervise_benchmark(measure, suite.resource_policy, quote=suite.to_spec())
+        deadline = time.monotonic() + suite.timeout_seconds if supervised else None
+        return supervise_benchmark(measure, suite.resource_policy, quote=suite.to_spec(), deadline=deadline)
