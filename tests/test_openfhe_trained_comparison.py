@@ -1,7 +1,11 @@
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
+from errno import EBADF
+from gc import get_referents
 import json
+import os
 from pathlib import Path
 from unittest.mock import Mock
+from weakref import ref
 
 import numpy as np
 import pytest
@@ -23,13 +27,7 @@ REPORT = {
 }
 
 
-def test_supervised_k4_replay_from_sparse_bf16_snapshot(tmp_path, pinned_sparse_source, admitted_darwin):
-    """Exercise real slices, descriptor binding and numerical replay with synthetic data."""
-    shard, header_size = pinned_sparse_source()
-    snapshot = tmp_path / trained.continuation.CHECKPOINT_REVISION
-    snapshot.mkdir()
-    (snapshot / shard.name).symlink_to(shard.resolve())
-    (tmp_path / "config.json").rename(snapshot / "config.json")
+def _write_sparse_bf16_operands(shard, header_size):
     staged, _, _ = trained.upstream._generated_composition_operands()
     embeddings, gamma, projections, output, post_gamma, mlp, _, _ = staged
     # Distinct from the prohibited generated pin. All values are exactly BF16.
@@ -55,11 +53,151 @@ def test_supervised_k4_replay_from_sparse_bf16_snapshot(tmp_path, pinned_sparse_
         write("model.layers.0.post_attention_layernorm.weight", post_gamma)
         for name, weight in zip(("gate", "up", "down"), mlp, strict=True):
             write(f"model.layers.0.mlp.{name}_proj.weight", weight)
+    return pin, 8 + header_size + header["model.layers.0.input_layernorm.weight"]["data_offsets"][0]
+
+
+def _payloads(value):
+    """Follow private data containers and NumPy backing, including non-ndarray buffers."""
+    if isinstance(value, np.ndarray):
+        yield value
+        yield from _payloads(value.base)
+    elif isinstance(value, memoryview):
+        yield from _payloads(value.obj)
+    elif isinstance(value, (bytes, bytearray)):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _payloads(key)
+            yield from _payloads(item)
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            yield from _payloads(item)
+    elif is_dataclass(value) and not isinstance(value, type):
+        for field in fields(value):
+            yield from _payloads(getattr(value, field.name))
+
+
+def _backing_sizes(value):
+    return {
+        id(payload): payload.nbytes if isinstance(payload, np.ndarray) else len(payload)
+        for payload in _payloads(value)
+        if not isinstance(payload, np.ndarray) or payload.base is None
+    }
+
+
+def _observe_offline_retirement(monkeypatch, snapshot, handoff_quote):
+    opened = []
+    retired = {}
+    handoffs = []
+    open_fd = os.open
+    read_weights = trained.continuation._trained_weights
+    snapshot_operands = trained.source._snapshot
+    build_candidate = trained.upstream._candidate
+    take_pending = trained.comparison.SixRowComparison._take_pending
+
+    def track(label, value):
+        retired.setdefault(label, []).extend(ref(array) for array in _payloads(value)
+                                             if isinstance(array, np.ndarray))
+
+    def opens(path, *args, **kwargs):
+        fd = open_fd(path, *args, **kwargs)
+        if path in (snapshot / "config.json", snapshot / "model.safetensors"):
+            stats = os.fstat(fd)
+            opened.append((path.name, fd, (stats.st_dev, stats.st_ino)))
+        return fd
+
+    def assert_descriptors_closed():
+        assert {name for name, _, _ in opened} == {"config.json", "model.safetensors"}
+        for name, fd, identity in opened:
+            try:
+                stats = os.fstat(fd)
+            except OSError as error:
+                assert error.errno == EBADF, name
+            else:
+                # The monitor may have reused this fd for an unrelated file.
+                assert (stats.st_dev, stats.st_ino) != identity, name
+
+    def read(path, resources):
+        assert path == snapshot
+        operands = read_weights(path, resources)
+        assert_descriptors_closed()
+        track("checkpoint operand arrays", operands)
+        return operands
+
+    def bind_snapshot(operands):
+        copied = snapshot_operands(operands)
+        track("operand snapshot arrays", copied)
+        return copied
+
+    def candidate(staged, binding, skip, **kwargs):
+        result = build_candidate(staged, binding, skip, **kwargs)
+        track("independent skip array", skip)
+        track("candidate arrays", result)
+        retired["candidate and tail plan"] = [ref(result), ref(result.tail_plan)]
+        return result
+
+    def consume_at_handoff(request):
+        # Preparation has returned to the supervised check. The observer
+        # keeps only weak references to preparatory owners.
+        assert_descriptors_closed()
+        for label, owners in retired.items():
+            assert owners and all(owner() is None for owner in owners), label
+        assert set(retired) == {
+            "checkpoint operand arrays", "operand snapshot arrays", "independent skip array",
+            "candidate arrays", "candidate and tail plan",
+        }
+        before = _backing_sizes(get_referents(request))
+        assert type(request.fixture) is bytes
+        assert request._delayed_role_quote() is None
+        pending, delayed, launch_identity = take_pending(request)
+        assert launch_identity is None
+        _, residuals, ideal = pending
+        priced = {}
+        for label, data in (
+            ("client_fixture", request.fixture),
+            ("ideal_terminals", ideal),
+            ("delayed_clear_terminals", delayed),
+            ("residual_center_and_enclosure", residuals),
+        ):
+            sizes = _backing_sizes(data)
+            assert sum(sizes.values()) == handoff_quote[label], label
+            assert not priced.keys() & sizes.keys(), label
+            priced.update(sizes)
+        # Bytes cannot be weak-referenced. Compare reachable backing owners
+        # against the priced payloads to catch wire/part retention, even by view.
+        assert before == priced
+        handoffs.append(True)
+        return pending, delayed, launch_identity
+
+    def reject_launch(*_args, **_kwargs):
+        pytest.fail("offline K4 replay attempted a supervised launch")
+
+    monkeypatch.setattr(os, "open", opens)
+    monkeypatch.setattr(trained.ExecutionResourceScope, "launch", reject_launch)
+    monkeypatch.setattr(trained.continuation, "_trained_weights", read)
+    monkeypatch.setattr(trained.source, "_snapshot", bind_snapshot)
+    monkeypatch.setattr(trained.upstream, "_candidate", candidate)
+    monkeypatch.setattr(trained.comparison.SixRowComparison, "_take_pending", consume_at_handoff)
+    return handoffs
+
+
+def test_supervised_k4_replay_from_sparse_bf16_snapshot(tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch):
+    """Exercise descriptor binding, numerical replay and actual offline handoff."""
+    shard, header_size = pinned_sparse_source()
+    snapshot = tmp_path / trained.continuation.CHECKPOINT_REVISION
+    snapshot.mkdir()
+    (snapshot / shard.name).symlink_to(shard.resolve())
+    (tmp_path / "config.json").rename(snapshot / "config.json")
+    pin, gamma_offset = _write_sparse_bf16_operands(shard, header_size)
 
     suite = trained.trained_k4_clear_checks(snapshot, expected_source_sha256=pin)
-    result = benchmark_check(suite, scratch_dir=tmp_path)
-    check, = result["checks"]
-    metrics = check["measurements"]
+    check, = suite.checks
+    with monkeypatch.context() as patch:
+        handoffs = _observe_offline_retirement(patch, snapshot, check.quote["phases"]["handoff"]["rss_owner_bytes"])
+        result = benchmark_check(suite, scratch_dir=tmp_path)
+    assert handoffs == [True]
+    result_check, = result["checks"]
+    metrics = result_check["measurements"]
     assert set(metrics) == set(REPORT)
     assert metrics["status"] == trained.observer.DELAYED_PASS
     assert metrics["checked_residual_rows"] == 6
@@ -67,10 +205,9 @@ def test_supervised_k4_replay_from_sparse_bf16_snapshot(tmp_path, pinned_sparse_
     assert pin not in json.dumps(result) and str(snapshot) not in json.dumps(result)
 
     with shard.open("r+b") as stream:
-        stream.seek(8 + header_size + header["model.layers.0.input_layernorm.weight"]["data_offsets"][0])
+        stream.seek(gamma_offset)
         stream.write(np.array([0.5], dtype=FLOAT_DTYPES["BF16"]).tobytes())
     # Observe the private rejection before the supervisor strips its cause.
-    check, = suite.checks
     rejected = []
 
     def observe_rejection(resources, deadline):
