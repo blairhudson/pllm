@@ -7,6 +7,9 @@ import numpy as np
 import pytest
 
 from examples.benchmarks import openfhe_trained_comparison as trained
+from pllm.metrics import benchmark_check
+from pllm.runtime.safetensors_store import FLOAT_DTYPES
+from test_qwen_bumblebee_trained_key import admitted_darwin, pinned_sparse_source, sparse_staged_source
 
 
 SNAPSHOT = Path("/unused/local") / trained.continuation.CHECKPOINT_REVISION
@@ -18,6 +21,70 @@ REPORT = {
     "rms_row_relative_l2_max": 1e-8,
     "mlp_all_slot_abs_error_max": 1e-6,
 }
+
+
+def test_supervised_k4_replay_from_sparse_bf16_snapshot(tmp_path, pinned_sparse_source, admitted_darwin):
+    """Exercise real slices, descriptor binding and numerical replay with synthetic data."""
+    shard, header_size = pinned_sparse_source()
+    snapshot = tmp_path / trained.continuation.CHECKPOINT_REVISION
+    snapshot.mkdir()
+    (snapshot / shard.name).symlink_to(shard.resolve())
+    (tmp_path / "config.json").rename(snapshot / "config.json")
+    staged, _, _ = trained.upstream._generated_composition_operands()
+    embeddings, gamma, projections, output, post_gamma, mlp, _, _ = staged
+    # Distinct from the prohibited generated pin. All values are exactly BF16.
+    gamma[0] = 1.0
+    pin = trained.source.descriptor_operand_digest(staged)
+    assert pin != trained.upstream._GENERATED_OPERAND
+    with shard.open("r+b") as stream:
+        stream.seek(8)
+        header = json.loads(stream.read(header_size))
+
+        def write(key, values, rows=None):
+            entry = header[key]
+            tensor = np.memmap(stream, mode="r+", dtype=FLOAT_DTYPES["BF16"],
+                               offset=8 + header_size + entry["data_offsets"][0], shape=tuple(entry["shape"]))
+            tensor[(slice(len(values)) if rows is None else rows, *map(slice, values.shape[1:]))] = values
+
+        write("model.embed_tokens.weight", embeddings, list(trained.observer.TOKENS))
+        write("model.layers.0.input_layernorm.weight", gamma)
+        for name, (weight, bias) in zip("qkv", projections, strict=True):
+            write(f"model.layers.0.self_attn.{name}_proj.weight", weight)
+            write(f"model.layers.0.self_attn.{name}_proj.bias", bias)
+        write("model.layers.0.self_attn.o_proj.weight", output)
+        write("model.layers.0.post_attention_layernorm.weight", post_gamma)
+        for name, weight in zip(("gate", "up", "down"), mlp, strict=True):
+            write(f"model.layers.0.mlp.{name}_proj.weight", weight)
+
+    suite = trained.trained_k4_clear_checks(snapshot, expected_source_sha256=pin)
+    result = benchmark_check(suite, scratch_dir=tmp_path)
+    check, = result["checks"]
+    metrics = check["measurements"]
+    assert set(metrics) == set(REPORT)
+    assert metrics["status"] == trained.observer.DELAYED_PASS
+    assert metrics["checked_residual_rows"] == 6
+    assert metrics["checked_terminal_slots"] == 24576
+    assert pin not in json.dumps(result) and str(snapshot) not in json.dumps(result)
+
+    with shard.open("r+b") as stream:
+        stream.seek(8 + header_size + header["model.layers.0.input_layernorm.weight"]["data_offsets"][0])
+        stream.write(np.array([0.5], dtype=FLOAT_DTYPES["BF16"]).tobytes())
+    # Observe the private rejection before the supervisor strips its cause.
+    check, = suite.checks
+    rejected = []
+
+    def observe_rejection(resources, deadline):
+        try:
+            return check.measure(resources, deadline)
+        except ValueError as error:
+            rejected.append(str(error))
+            raise
+
+    changed = replace(suite, checks=(replace(check, measure=observe_rejection),))
+    with pytest.raises(RuntimeError, match=r"trained-k4-clear failed \(ValueError\)") as failure:
+        benchmark_check(changed, scratch_dir=tmp_path)
+    assert rejected == ["fixed-tail descriptor operand digest differs"]
+    assert failure.value.__cause__.__context__ is None
 
 
 @pytest.fixture
