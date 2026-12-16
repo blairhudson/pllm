@@ -3978,19 +3978,29 @@ async def _owned_queued_cancellation_scenario(monkeypatch, cancel_source):
 
         async def inspect():
             outcome = await _owned_oracle_settle(fixture.task)
-            assert isinstance(outcome.error, asyncio.CancelledError)
             assert outcome.value is None
             if cancel_source == "caller":
+                assert isinstance(outcome.error, asyncio.CancelledError)
                 assert outcome.error.args == ("queued caller",)
                 assert fixture.signals == 1 and fixture.task.cancelling() == 1
             else:
                 # Wrapper cancellation is a transport value, not caller cancellation.
+                assert type(outcome.error) is RuntimeError
+                assert outcome.error.args == ("owned executor transport cancelled",)
                 assert fixture.task.cancelling() == 0 and fixture.signals == 0
 
         await inspect()
         await _assert_queued_payload_released(references, fixture)
     finally:
         await fixture.discard()
+
+
+def _assert_repeated_cancellation(outcome, delivered, secondary=None):
+    first, second = delivered
+    expected = (first, second) if secondary is None else (first, secondary, second)
+    assert outcome._ledger.primary is first
+    assert type(outcome.error) is BaseExceptionGroup
+    assert all(actual is original for actual, original in zip(outcome.error.exceptions, expected, strict=True))
 
 
 async def _owned_first_cancellation_scenario(monkeypatch, hook_fails):
@@ -4059,7 +4069,7 @@ async def _owned_first_cancellation_scenario(monkeypatch, hook_fails):
                 cleanup_release.set()
                 outcome = await _owned_oracle_settle(task)
                 assert cleanup_finished.is_set()
-                assert outcome.error is delivered[0]
+                _assert_repeated_cancellation(outcome, delivered, hook_error if hook_fails else None)
                 assert (any(error is hook_error for error in _owned_oracle_error_graph(outcome.error))) is hook_fails
             finally:
                 body_release.set()
@@ -4891,9 +4901,8 @@ def _masked_owned_inspection_custody_retry(monkeypatch, fault):
             assert first.error is None and first.value[1] is False
             assert observation.committed and sum(item is snapshot for item in slot.observations) == 1
             failure_custody = first.value[0]
-            separate = [item for item in slot.observations
-                        if any(node is failure for node in
-                               _owned_extended_semantic_history(item.error, item._ledger))]
+            # Aggregate publication failures can also reach this error through provenance.
+            separate = [item for item in slot.observations if item._ledger.primary is failure]
             assert len(separate) == 1 and separate[0] is not snapshot and separate[0] is not full
         else:
             assert fault in ("append-before", "append-after")
@@ -5339,7 +5348,8 @@ async def _owned_extended_notification_cancellation(monkeypatch, mode):
         assert state["ticket"].wait_retired(0) is True
         assert any(error is sentinel for error in _owned_oracle_error_graph(outcome.error))
         if mode == "caller_repeated":
-            assert outcome.error is delivered[0] and state["signals"] == 1
+            _assert_repeated_cancellation(outcome, delivered, sentinel)
+            assert state["signals"] == 1
         else:
             assert outcome.error is worker_ce and state["signals"] == 0 and not delivered
     finally:
@@ -5397,7 +5407,14 @@ class _OwnedExtendedQueuedSubmission(_QueuedOwnedSubmission):
         if self.mode == "foreign":
             if self.parameter == "submit_raise":
                 raise future.boundary_error
-            future.set_exception(future.boundary_error)
+            # Keep the dirty original at inspection, without also seeding
+            # CPython Future's independent traceback cache for later replay.
+            original = future.boundary_error
+            traceback, original.__traceback__ = original.__traceback__, None
+            try:
+                future.set_exception(original)
+            finally:
+                original.__traceback__ = traceback
         return future
 
 
