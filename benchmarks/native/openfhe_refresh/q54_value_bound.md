@@ -1555,6 +1555,25 @@ print(_run_generated_q54_delayed_comparison(*map(Path, sys.argv[1:]), timeout=27
 Require clean supervision and `comparison_pass: true` in the staged JSON.
 Finite numerical misses can still return a zero process status.
 
+### Generated K4 PRE64 local comparison
+
+Use the [local Mode 8 recipe](#reproduce-on-darwin-arm64) with these
+substitutions for the generated 4/1/1 request:
+
+1. Configure a fresh serial adapter with `-DPLLM_OPENFHE_Q54_K4_PRE64=ON`
+   and build the probe with `--features generated-q54-k4-pre64`.
+2. In the provider-plan command, import and call
+   `generated_k4_sealed_continuation` instead of `generated_sealed_continuation`.
+   Use element zero for the read-only plan. The supervisor regenerates the
+   matching fixture and independent references in memory.
+3. Pass `timeout=2700, k4=True` to `_run_generated_q54_delayed_comparison`.
+   This profile requires local transport, 9,385,903,339 B free plus inactive
+   at launch and 3 GiB free on the scratch device.
+
+Check `comparison_pass`, the three phase results and `resource_policy` in
+the staged report. The offline K4 quote's transport figures estimate the
+Mode 8 wire shape; they are not measured K4 traffic.
+
 ### Generated Mode 8 simulated WAN
 
 One encrypted draw at `a9b474ab` passed with the same generated 4/1/1

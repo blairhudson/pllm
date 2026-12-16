@@ -402,9 +402,10 @@ Build `q54-parser` and use [benchmark check](#run-generated-checks) with
 `--only check_generated_q54_reordered_value_parser`,
 `--only check_generated_q54_refined_k4_parser` and
 `--only check_generated_q54_k4_sealed_parser`. These checks exercise
-schedule admission without keys. Encrypted K4 still needs role and epoch
-binding, the refined RMS/QKV prefix, numeric parity and full-path memory
-qualification.
+schedule admission without keys. The opt-in K4 roles bind the sealed plan
+and epoch to the refined RMS/QKV prefix (RMS terminal 102), raw KV and
+replies. Check encrypted accuracy and sampled full-path memory separately
+with the [local K4 comparison](q54_value_bound.md#generated-k4-pre64-local-comparison).
 
 ### Dormant generated evaluator
 
