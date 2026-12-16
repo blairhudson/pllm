@@ -389,6 +389,23 @@ under 416 MiB. HYBRID charged 223,346,688 B of limbs + 144,432 B metadata
 = 223,491,120 B under 296 MiB. These synthetic windows do not establish
 full evaluator residency or encrypted K4 accuracy.
 
+### Attention schedule admission
+
+The ciphertext evaluator and key-free parser now use the same schedule
+admission for legacy K1 (136 steps) and refined K4 PRE64 (143 steps).
+The generated plan selects the profile. Admission checks both heads'
+live towers, logical SSA order, physical rotation chains and post-drops.
+The sealed K4 check covers 43 physical rotations, the SSA103 fork, the
+SSA129 weight/value product and the SSA145 output at 21 towers.
+
+Build `q54-parser` and use [benchmark check](#run-generated-checks) with
+`--only check_generated_q54_reordered_value_parser`,
+`--only check_generated_q54_refined_k4_parser` and
+`--only check_generated_q54_k4_sealed_parser`. These checks exercise
+schedule admission without keys. Encrypted K4 still needs role and epoch
+binding, the refined RMS/QKV prefix, numeric parity and full-path memory
+qualification.
+
 ### Dormant generated evaluator
 
 The frozen `a0844a3bef008aeec6f05e525f384487cb962167`

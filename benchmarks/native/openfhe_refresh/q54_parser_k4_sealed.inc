@@ -53,6 +53,56 @@ void check_q54_k4_retained_words(const std::vector<double>& retained, const std:
     }
 }
 
+void check_q54_k4_evaluator_schedule(const PackedPlan& canonical, Q54AttentionProfile profile,
+                                     const CryptoContext<DCRTPoly>& context) {
+    check_q54_modeled_attention_profile(context);
+    const auto schedule = Q54ModeledAttentionSchedule::admit(canonical, profile);
+    const auto& program = schedule.program();
+    require(program.plan.uses == canonical.uses && program.modeled.size() == 143,
+            "wrong sealed K4 Q54 evaluator schedule shape");
+    std::set<unsigned> shifts;
+    unsigned physical_calls = 0;
+    for (std::size_t i = 0; i < program.modeled.size(); ++i) {
+        const auto& record = program.modeled[i];
+        const auto& step = program.plan.steps.at(i);
+        const auto& original = canonical.steps.at(i);
+        require(record.ssa == i + 3 && step.op == original.op && step.left == original.left &&
+                    step.rhs == original.rhs && step.coefficients == original.coefficients,
+                "wrong sealed K4 Q54 evaluator SSA identity");
+        if (step.op == PackedOp::Rotate) {
+            require(record.rotation_count * record.rotation_shift == step.rhs,
+                    "wrong sealed K4 Q54 evaluator rotation chain");
+            shifts.insert(record.rotation_shift);
+            physical_calls += record.rotation_count;
+        }
+    }
+    require(shifts == std::set<unsigned>{4, 32, 64, 256, 512} && physical_calls == 43,
+            "wrong sealed K4 Q54 evaluator stage-key calls");
+    const auto& fork = program.post_drops.at(110 - 3);
+    const auto& weight_value = program.modeled.at(129 - 3);
+    const auto& value_cut = program.modeled.at(136 - 3);
+    const auto& terminal = program.modeled.back();
+    require(fork.operand == 103 && fork.clone && weight_value.left == Q54AttentionState{27, 1} &&
+                weight_value.right == Q54AttentionState{24, 1} && weight_value.output == Q54AttentionState{24, 2} &&
+                value_cut.raw == Q54AttentionState{24, 2} && value_cut.output == Q54AttentionState{23, 1} &&
+                terminal.ssa == 145 && terminal.output == Q54AttentionState{21, 1},
+            "wrong sealed K4 Q54 evaluator cut");
+
+    expect_refusal(context, "wrong generated Q54 value length", [&] {
+        Q54ModeledAttentionSchedule::admit(canonical, Q54AttentionProfile::LegacyK1);
+    });
+    auto extra_use = canonical;
+    ++extra_use.uses.at(103);
+    expect_refusal(context, "wrong Q54 reordered attention uses", [&] {
+        Q54ModeledAttentionSchedule::admit(extra_use, profile);
+    });
+    auto wrong_terminal = canonical;
+    std::swap(wrong_terminal.steps.back().left, wrong_terminal.steps.back().rhs);
+    expect_refusal(context, "wrong refined Q54 terminal operands", [&] {
+        Q54ModeledAttentionSchedule::admit(wrong_terminal, profile);
+    });
+}
+
 void check_q54_k4_retained_plan(const GeneratedQ54Plan& plan, const char* path,
                               const CryptoContext<DCRTPoly>& context) {
     require(plan.normalization.size() == two_decode_phases && plan.qkv.size() == two_decode_phases &&
@@ -94,6 +144,7 @@ void check_q54_k4_retained_plan(const GeneratedQ54Plan& plan, const char* path,
         std::istream attention(&buffer);
         check_program(plan.attention[phase], 143, 21, {4, 16, 32, 64, 256, 512, 1024});
         check_q54_k4_retained_program(plan.attention[phase], read_q54_refined_attention(attention, context));
+        check_q54_k4_evaluator_schedule(plan.attention[phase], plan.attention_profile, context);
     }
     constexpr auto mode = UnaryMode::Continuation;
     const auto indices = operator_indices(context, refresh_slots, false, 0, mode);

@@ -31,6 +31,7 @@ GeneratedQ54Plan decode_generated_q54_k4_plan(std::istream& wire, const CryptoCo
             "wrong sealed K4 Q54 operand binding");
 
     GeneratedQ54Plan result;
+    result.attention_profile = Q54AttentionProfile::RefinedPre64;
     Q54RefinedRmsAlignments first{};
     for (uint16_t phase = 0; phase < two_decode_phases; ++phase) {
         const auto [rows, prefix, append] = q54_phase_shape(phase);

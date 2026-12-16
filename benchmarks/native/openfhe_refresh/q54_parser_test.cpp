@@ -3810,8 +3810,18 @@ void check_q54_reordered_parser(const char* plan_path, const char* fixture_path,
     for (uint16_t phase = 0; phase < two_decode_phases; ++phase) {
         const auto& attention = plan.attention.at(phase);
         const auto remapped = remap_q54_delayed_attention(attention, order);
-        check_q54_modeled_attention_scales(context);
-        const auto modeled = remap_q54_delayed_attention(attention, order, true);
+        check_q54_modeled_attention_profile(context);
+        const auto schedule = Q54ModeledAttentionSchedule::admit(attention, plan.attention_profile);
+        const auto& modeled = schedule.program();
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            require(modeled.modeled.at(i).ssa == order[i], "wrong Q54 evaluator logical SSA order");
+        }
+        const auto& rotation = modeled.modeled.at(15 - 3);
+        require(rotation.rotation_count == 2 && rotation.rotation_shift == 512,
+                "wrong Q54 evaluator SSA15 key calls");
+        expect_refusal(context, "wrong refined Q54 attention shape", [&] {
+            Q54ModeledAttentionSchedule::admit(attention, Q54AttentionProfile::RefinedPre64);
+        });
         for (const auto& [ssa, raw, output] : std::array<std::tuple<uint16_t, uint32_t, uint32_t>, 6>{{
                  {3, 43, 43}, {23, 43, 43}, {103, 28, 28}, {110, 28, 27}, {126, 24, 24}, {133, 24, 23},
              }}) {
@@ -3836,17 +3846,17 @@ void check_q54_reordered_parser(const char* plan_path, const char* fixture_path,
         auto wrong_rotation = attention;
         wrong_rotation.steps.at(55 - 3).rhs = 16;
         expect_refusal(context, "wrong Q54 modeled attention physical rotation", [&] {
-            remap_q54_delayed_attention(wrong_rotation, order, true);
+            Q54ModeledAttentionSchedule::admit(wrong_rotation, plan.attention_profile);
         });
         auto wrong_weight = attention;
         wrong_weight.steps.at(105 - 3).rhs = 103;
         expect_refusal(context, "wrong Q54 modeled weight graph", [&] {
-            remap_q54_delayed_attention(wrong_weight, order, true);
+            Q54ModeledAttentionSchedule::admit(wrong_weight, plan.attention_profile);
         });
         auto wrong_alignment = attention;
         wrong_alignment.steps.at(29 - 3).left = 24;
         expect_refusal(context, "wrong Q54 modeled attention alignment", [&] {
-            remap_q54_delayed_attention(wrong_alignment, order, true);
+            Q54ModeledAttentionSchedule::admit(wrong_alignment, plan.attention_profile);
         });
         require(remapped.plan.steps.at(31).left == 29 && remapped.plan.steps.at(31).rhs == 31 &&
                     remapped.plan.steps.at(32).left == 34 && remapped.plan.steps.at(32).rhs == 33,

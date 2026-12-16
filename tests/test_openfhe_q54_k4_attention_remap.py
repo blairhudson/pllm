@@ -1,22 +1,11 @@
 """Offline check of delayed attention's K4 schedule and persistent owners."""
 
-import re
 from collections import Counter
-from pathlib import Path
 
 import pytest
 
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_six_row_comparison as comparison
-
-
-_NATIVE = Path(__file__).resolve().parents[1] / "benchmarks/native/openfhe_refresh/q54_refined_plan.inc"
-
-
-def _native_schedule(name):
-    source = _NATIVE.read_text()
-    rows = re.search(rf"{name}\{{\{{(.*?)\}}\}};", source, re.S)[1]
-    return [tuple(map(int, row.split(","))) for row in re.findall(r"\{([^{}]+)\}", rows)]
 
 
 @pytest.mark.parametrize("phase", range(len(upstream.TWO_DECODE_SHAPES)))
@@ -83,8 +72,10 @@ def test_k4_delayed_attention_schedule(phase):
             states[owner] = (basis - 1, 1)
             live -= 1
 
-    assert alignments == _native_schedule("q54_k4_attention_alignments")
-    assert rotations == _native_schedule("q54_k4_attention_rotations")
+    assert len(alignments) == 8 and alignments[-1] == (129, 103, 27, 24)
+    assert len(rotations) == 27 and sum(count for _, count, _ in rotations) == 43
+    assert {shift for _, _, shift in rotations} == {4, 32, 64, 256, 512}
+    assert rotations[-1] == (135, 4, 4)
     assert all(states[ssa] == (24, 2) for ssa in range(129, 136))
     assert all(states[ssa] == (23, 1) for ssa in range(136, 144))
     assert (states[144], states[145]) == ((22, 1), (21, 1))

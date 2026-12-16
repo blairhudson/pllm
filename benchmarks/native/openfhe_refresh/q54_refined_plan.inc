@@ -210,7 +210,7 @@ PackedPlan read_q54_refined_attention(std::istream& wire, const CryptoContext<DC
     auto plan = read_packed_plan(wire, context, q54_refined_indices(context, false), refresh_slots, 2, q54_block,
                                  UnaryMode::None, 0, q54_block.residual_towers() + 1, 0, 114, {143});
     pllm::openfhe::require_end_of_key_stream(wire);
-    admit_q54_k4_delayed_attention(remap_q54_k4_delayed_attention(plan, q54_k4_attention_order()));
+    Q54ModeledAttentionSchedule::admit(plan, Q54AttentionProfile::RefinedPre64);
     // GeneratedQ54Plan owns canonical programs. Remap and admission check
     // the delayed schedule without altering the canonical cuts or coefficients.
     return plan;
