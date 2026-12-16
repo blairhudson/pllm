@@ -2001,17 +2001,22 @@ def _q54_pipe_wan_report(sample):
     }
 
 
-def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, timeout, wan=False):
-    """Stage a private generated comparison through the gated Mode 8 roles."""
+def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, timeout, wan=False, k4=False):
+    """Stage a private generated comparison through the gated delayed roles."""
     from examples.benchmarks.openfhe_six_row_comparison import _generated_delayed_comparison
 
     if type(wan) is not bool:
         raise ValueError("generated Q54 WAN selection requires a boolean")
+    if type(k4) is not bool:
+        raise ValueError("generated Q54 K4 selection requires a boolean")
+    if k4 and wan:
+        raise ValueError("generated Q54 K4 delayed comparison requires local transport")
     if sys.platform != "darwin" or type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
         raise ValueError("generated Q54 benchmark requires Darwin and a positive timeout")
     started = monotonic()
     deadline = started + timeout
-    memory = _delayed_live_memory_prequote(wan=wan)
+    memory = _k4_delayed_memory_prequote(wan=False) if k4 else _delayed_live_memory_prequote(wan=wan)
+    profile = {"k4": True} if k4 else {}
 
     def measure(resources):
         work_deadline = resources.child_work_deadline(deadline)
@@ -2020,7 +2025,7 @@ def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, tim
             resources.remaining(work_deadline)
             resources.check(deadline=work_deadline)
 
-        comparison = _generated_delayed_comparison(admitted_memory=memory, check_work=check_work, wan=wan)
+        comparison = _generated_delayed_comparison(admitted_memory=memory, check_work=check_work, wan=wan, **profile)
         quote = comparison._delayed_role_quote()
         scratch_floor = quote["minimum_scratch_disk_bytes"]
         with _generated_q54_scratch(scratch_path, resources) as scratch_fd:
@@ -2034,7 +2039,7 @@ def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, tim
             result = _run_generated_q54_roles(
                 probe, comparison.fixture, plan_path, scratch_fd, quote=quote, resources=resources,
                 deadline=work_deadline, assessment_bytes=0, diagnostics=True, fourfold=True,
-                delayed_attention=True, _comparison=comparison, **transport,
+                delayed_attention=True, _comparison=comparison, **profile, **transport,
             )
             sample = transport["wan_pacer"].snapshot() if wan else None
             # The handoff requires exact EOF and both zero exits. Also verify

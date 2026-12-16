@@ -68,7 +68,7 @@ class SixRowComparison:
     """Own the fixture and private references until one assessment attempt."""
 
     __slots__ = ("_fixture", "_source_sha256", "_candidate_sha256", "_lock", "_pending",
-                 "_delayed_clear", "_launch_identity", "_launch_quote")
+                 "_delayed_clear", "_launch_identity", "_launch_admission")
 
     def __init__(self, staged, binding, skip):
         # Use one owned snapshot for every arm, including the ideal tail.
@@ -114,7 +114,8 @@ class SixRowComparison:
                 actual.setflags(write=False)
 
         self._set_pending(fixture, binding.sha256, candidate_sha256,
-                          (clear, phases, tuple(reference)), delayed_clear, admission)
+                          (clear, phases, tuple(reference)), delayed_clear,
+                          admission=None if admission is None else (False, admission))
 
     def _set_pending(self, fixture, source_sha256, candidate_sha256, pending, delayed_clear, admission):
         self._fixture = fixture
@@ -124,7 +125,7 @@ class SixRowComparison:
         self._pending = pending
         self._delayed_clear = delayed_clear
         self._launch_identity = None
-        self._launch_quote = admission
+        self._launch_admission = admission
 
     def __reduce_ex__(self, protocol):
         raise TypeError("Q54 comparison cannot be copied or serialized")
@@ -139,7 +140,7 @@ class SixRowComparison:
         return self._source_sha256, self._candidate_sha256, sha256(self._fixture).hexdigest()
 
     def _delayed_role_quote(self):
-        return deepcopy(self._launch_quote)
+        return None if self._launch_admission is None else deepcopy(self._launch_admission[1])
 
     def _take_pending(self):
         with self._lock:
@@ -151,14 +152,16 @@ class SixRowComparison:
         return pending, clear, identity
 
     @contextmanager
-    def _delayed_launch(self, fixture):
+    def _delayed_launch(self, fixture, *, k4=False):
         with self._lock:
             if self._pending is None or self._launch_identity is not None:
                 raise ValueError("Q54 comparison already launched or consumed")
             if self._delayed_clear is None:
                 raise ValueError("Q54 comparison has no checked delayed reference")
-            if self._launch_quote is None:
+            if self._launch_admission is None:
                 raise ValueError("Q54 comparison has no delayed launch admission")
+            if k4 is not self._launch_admission[0]:
+                raise ValueError("Q54 delayed launch profile differs from admission")
             identity = self._launch_identity = object()
         try:
             if fixture is not self._fixture:
@@ -181,7 +184,7 @@ class SixRowComparison:
         return _assess(pending, terminal_slots, residual_slots)
 
     def _assess_delayed_result(self, result):
-        """Consume the generated mode 8 handoff and return aggregate assessment only."""
+        """Consume the generated delayed handoff and return aggregate assessment only."""
         pending, clear, identity = self._take_pending()
         if type(result) is not roles._Q54DelayedResult:
             raise ValueError("Q54 comparison requires a delayed attention result")
@@ -638,7 +641,7 @@ def _prepare_delayed_clear(staged, binding, skip, *, check_work, refined, refine
 
 
 def _prepare_clear_references(staged, binding, candidate, *, fixture, check_work, generated_limits,
-                              descriptor_k4=False, rms_envelope=False, qkv_envelope=False):
+                              descriptor_k4=False, rms_envelope=False, qkv_envelope=False, admission=None):
     if check_work is not None:
         check_work()
     ideal = source.enclose_fixed_tail(staged, binding)
@@ -692,7 +695,7 @@ def _prepare_clear_references(staged, binding, candidate, *, fixture, check_work
     if fixture is not None:
         comparison = object.__new__(SixRowComparison)
         comparison._set_pending(fixture, binding.sha256, replay["sha256"],
-                                (clear, ideal, tuple(reference)), tuple(terminals), admission=None)
+                                 (clear, ideal, tuple(reference)), tuple(terminals), admission=admission)
     return report, comparison
 
 
@@ -722,24 +725,50 @@ def _prepare_generated_k4_comparison(*, check_work=None, wan=False):
         if check_work is not None:
             check_work()
 
-    check()
+    return _prepare_generated_k4(preparation, check_work=check, wan=wan)
+
+
+def _prepare_generated_k4(preparation, *, check_work, wan, admitted_memory=None):
+    check_work()
     staged, binding, skip = upstream._generated_composition_operands()
-    check()
-    candidate = upstream._checked_generated_candidate(staged, binding, skip, check_work=check, rms_rescale=4)
+    check_work()
+    candidate = upstream._checked_generated_candidate(staged, binding, skip, check_work=check_work, rms_rescale=4)
     del skip
     provider, fixture, quote = upstream._generated_k4_split_and_quote(candidate, wan=wan)
     if quote["preparation"] != preparation:
         raise ValueError("generated Q54 K4 preparation quote differs from offline estimate")
-    check()
-    _check_refined_packed_schedule(candidate, staged[1], check_work=check, rms_rescale=4)
+    admission = None
+    if admitted_memory is not None:
+        if quote["memory"] != admitted_memory:
+            raise ValueError("generated Q54 K4 live memory differs from pre-preparation admission")
+        live_quote = dict(quote, scope="private generated K4 PRE64 local benchmark; supervised admission estimate")
+        admission = True, live_quote
+    check_work()
+    _check_refined_packed_schedule(candidate, staged[1], check_work=check_work, rms_rescale=4)
     report, comparison = _prepare_clear_references(
-        staged, binding, candidate, fixture=fixture, check_work=check, generated_limits=True,
+        staged, binding, candidate, fixture=fixture, check_work=check_work, generated_limits=True,
+        admission=admission,
     )
     return comparison, provider, quote, report
 
 
-def _generated_delayed_comparison(*, admitted_memory=None, check_work=None, wan=False):
-    """Prepare a private Mode 8 draw from one pinned generated snapshot."""
+def _generated_delayed_comparison(*, admitted_memory=None, check_work=None, wan=False, k4=False):
+    """Prepare a private delayed comparison from one pinned generated snapshot."""
+    if k4:
+        if wan:
+            raise ValueError("generated Q54 K4 delayed comparison requires local transport")
+        if check_work is None or admitted_memory != upstream._k4_delayed_memory_prequote(wan=False):
+            raise ValueError("generated Q54 K4 delayed comparison requires exact supervised memory admission")
+        preparation = upstream._delayed_preparation_quote(wan=False, rms_rescale=4)
+        if any(admitted_memory[key] < preparation["memory"][key] for key in (
+            "launch_available_bytes", "host_reserve_bytes", "estimated_peak_bytes",
+        )):
+            raise ValueError("generated Q54 K4 delayed live memory does not cover preparation")
+        comparison, _, _, _ = _prepare_generated_k4(
+            preparation, check_work=check_work, wan=False, admitted_memory=admitted_memory,
+        )
+        return comparison
+
     preparation = upstream._delayed_preparation_quote(wan=wan)
     if admitted_memory is None:
         memory = roles.DarwinRefreshMemory(quote=preparation["memory"])

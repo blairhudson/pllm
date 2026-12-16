@@ -1,7 +1,10 @@
 """Offline descriptor and generated K4 comparison custody on 4/1/1 operands."""
 
+import json
+import os
 from dataclasses import replace
 from hashlib import sha256
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -11,6 +14,8 @@ from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_refresh_roles as roles
 from examples.benchmarks import openfhe_six_row_comparison as comparison
 from examples.benchmarks import openfhe_six_row_observer as observer
+from pllm.runtime import host_swap
+from pllm.runtime.benchmark_resources import ExecutionResourceScope
 
 
 @pytest.fixture(scope="module")
@@ -253,3 +258,196 @@ def test_generated_k4_refuses_drift(fault, reason, memory_checks, monkeypatch):
         monkeypatch.setattr(upstream, "_compare_delayed_value_clear", replay)
     with pytest.raises(ValueError, match=reason):
         comparison._prepare_generated_k4_comparison()
+
+
+@pytest.mark.parametrize(("wan", "k4", "error"), [
+    (True, True, "requires local transport"),
+    (False, 1, "K4 selection requires a boolean"),
+])
+def test_supervised_k4_delayed_rejects_invalid_profile(wan, k4, error, tmp_path, monkeypatch):
+    monkeypatch.setattr(upstream, "supervise_ckks_control", lambda *a, **kw: pytest.fail("supervisor started"))
+    with pytest.raises(ValueError, match=error):
+        upstream._run_generated_q54_delayed_comparison("probe", "plan", tmp_path, timeout=60, wan=wan, k4=k4)
+
+
+@pytest.mark.parametrize("profile", [None, False, True], ids=["offline", "K1", "K4"])
+def test_delayed_launch_profile_binding_with_identical_fixture(profile):
+    fixture = b"shared ingress"
+    request = object.__new__(comparison.SixRowComparison)
+    admission = None if profile is None else (profile, {"memory": {}})
+    request._set_pending(fixture, "source", "candidate", (), (), admission=admission)
+    for k4 in ((False, True) if profile is None else (not profile,)):
+        error = "no delayed launch admission" if profile is None else "profile differs from admission"
+        with pytest.raises(ValueError, match=error):
+            with request._delayed_launch(fixture, k4=k4):
+                pytest.fail("minted a launch identity for the wrong admission")
+        assert request._launch_identity is None
+    if profile is not None:
+        with request._delayed_launch(fixture, k4=profile) as identity:
+            assert request._launch_identity is identity
+
+
+@pytest.mark.parametrize(("fault", "error"), [
+    (None, None),
+    ("headroom", "available floor violated"),
+    ("quote", "live memory differs from pre-preparation admission"),
+    ("scratch", "scratch is not empty"),
+    ("publication", "publication refused"),
+])
+def test_supervised_k4_delayed_custody(fault, error, tmp_path, monkeypatch, capsys):
+    memory = upstream._k4_delayed_memory_prequote(wan=False)
+    preparation = upstream._delayed_preparation_quote(wan=False, rms_rescale=4)
+    offline_quote = {
+        "scope": "offline generated K4 PRE64 estimate only; no role admission",
+        "memory": dict(memory), "preparation": preparation, "minimum_scratch_disk_bytes": 1,
+        "pins": {"provider": upstream._RESCALED_RMS_PROVIDER_PIN},
+    }
+    if fault == "quote":
+        offline_quote["memory"]["launch_available_bytes"] += 1
+    page = 4096
+    available = memory["launch_available_bytes"] // page * page if fault == "headroom" else 16 << 30
+    snapshot = {
+        "schema": "pllm.host_swap_observation.v1", "abi": host_swap.ABI,
+        "counter_source": host_swap.COUNTER_SOURCE, "page_size_source": host_swap.PAGE_SOURCE,
+        "available_estimate_source": host_swap.AVAILABLE_SOURCE, "free_source": host_swap.FREE_SOURCE,
+        "headroom_metric": "available_estimate_bytes", "page_bytes": page,
+        "free_count_including_speculative": available // page, "inactive_count": 0, "speculative_count": 0,
+        "free_bytes": available, "available_estimate_bytes": available, "physical_total_bytes": 64 << 30,
+        "swap_used_bytes": 0, "swapout_pages": 0, "swapout_bytes": 0, "pageout_bytes_diagnostic": 0,
+        "pressure": "normal",
+    }
+    events, scopes, scratch_fds, requests = [], [], [], []
+    observe = ExecutionResourceScope.observe
+    binding = SimpleNamespace(sha256=upstream._GENERATED_OPERAND)
+    staged, candidate, fixture = (None, (), None, None, (), ((),)), object(), b"mock split fixture"
+    zeros = np.zeros(upstream.SLOTS, dtype="<f8")
+    phases = tuple(SimpleNamespace(prefix=prefix, rows=rows, ideal_lower=zeros, ideal_upper=zeros)
+                   for prefix, rows in observer.PHASES)
+
+    def terminal(phase, *args):
+        slots = np.zeros((2, upstream.WIDTH, upstream.STRIDE), dtype="<f8")
+        slots[0, :, :phase.rows] = 1
+        return slots.reshape(2, upstream.SLOTS)
+
+    def sample(resources, *, launch=False, **options):
+        if launch:
+            scopes.append(resources)
+            assert not events and resources.policy.launch_available_bytes == memory["launch_available_bytes"]
+        return observe(resources, launch=launch, **options)
+
+    def generate():
+        scope, = scopes
+        assert scope.thread.is_alive()
+        events.append("generated")
+        return staged, binding, None
+
+    def build(owned, bound, skip, *, check_work, rms_rescale):
+        assert owned is staged and bound is binding and rms_rescale == 4
+        check_work()
+        events.append("candidate")
+        return candidate
+
+    def seal(built, *, wan):
+        assert built is candidate and wan is False
+        events.append("sealed")
+        return b"mock sealed provider", fixture, offline_quote
+
+    def schedule(built, gamma, *, check_work, rms_rescale):
+        assert built is candidate and rms_rescale == 4
+        check_work()
+        events.append("schedule")
+
+    def replay(owned, bound, built, *, check_work, generated_limits, ideal, descriptor_k4):
+        assert owned is staged and bound is binding and built is candidate and ideal is phases
+        assert generated_limits is True and descriptor_k4 is False
+        check_work()
+        events.append("references")
+        return ({"status": "deterministic-slack", "sha256": upstream._RESCALED_RMS_CLEAR_PLAN,
+                 "rows": [{"l2_upper": 0}] * 6}, tuple(terminal(phase) for phase in phases))
+
+    def launch(probe, payload, plan, fd, *, quote, resources, deadline, _comparison, **mode):
+        assert (probe, plan) == ("probe", "external-pinned-plan")
+        assert mode == dict(assessment_bytes=0, diagnostics=True, fourfold=True, delayed_attention=True, k4=True)
+        assert payload is fixture is _comparison.fixture
+        assert quote["scope"].endswith("supervised admission estimate") and quote["memory"] == memory
+        assert quote["pins"] == offline_quote["pins"] and offline_quote["scope"].startswith("offline")
+        assert resources is scopes[0] and deadline == resources.child_work_deadline(resources.command_deadline)
+        assert all(not ref.flags.writeable for ref in (*_comparison._delayed_clear, *_comparison._pending[2]))
+        scratch_fds.append(fd)
+        requests.append(_comparison)
+        events.append("roles")
+        if fault == "scratch":
+            (tmp_path / "unretired-spool").touch()
+        trailer = b"".join(
+            roles._Q54_DIAGNOSTIC_RECORD.pack(2.0**upstream.SCALE_BITS, 0, 1, index, kind, upstream.Q - depth)
+            for index in range(3) for kind, depth in enumerate((10, 2))
+        )
+        with _comparison._delayed_launch(payload, k4=True) as identity:
+            return roles._Q54DelayedResult(identity, b"".join(terminal(p).tobytes() for p in phases)
+                                           + zeros.tobytes() * 3 + trailer)
+
+    def assess(request, result):
+        assert scopes[0].thread.is_alive()
+        with pytest.raises(OSError):
+            os.fstat(scratch_fds[0])
+        events.append("assessed")
+        return assess_result(request, result)
+
+    def stage(report):
+        assert scopes[0].thread.is_alive()
+        events.append("staged")
+        return json.dumps(report)
+
+    def publish(resources):
+        assert events[-1] == "staged" and resources is scopes[0]
+        raise RuntimeError("publication refused")
+
+    assess_result = comparison.SixRowComparison._assess_delayed_result
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: snapshot)
+    monkeypatch.setattr(ExecutionResourceScope, "observe", sample)
+    monkeypatch.setattr(ExecutionResourceScope, "launch", lambda *a, **kw: pytest.fail("native launch"))
+    monkeypatch.setattr(roles, "DarwinRefreshMemory", lambda **kw: pytest.fail("standalone memory scope"))
+    monkeypatch.setattr(upstream, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(upstream, "_generated_composition_operands", generate)
+    monkeypatch.setattr(upstream, "_checked_generated_candidate", build)
+    monkeypatch.setattr(upstream, "_generated_k4_split_and_quote", seal)
+    monkeypatch.setattr(comparison, "_check_refined_packed_schedule", schedule)
+    monkeypatch.setattr(source, "enclose_fixed_tail", lambda *args: phases)
+    monkeypatch.setattr(upstream, "_compare_delayed_value_clear", replay)
+    monkeypatch.setattr(observer, "_project", lambda report: {"status": report["status"]})
+    monkeypatch.setattr(comparison.tail, "_row_domain", lambda *args: {"status": "fixed-token-pass"})
+    monkeypatch.setattr(comparison.tail, "_gate_ball", lambda *args: None)
+    monkeypatch.setattr(comparison, "_terminal_reference", terminal)
+    monkeypatch.setattr(upstream, "_run_generated_q54_roles", launch)
+    monkeypatch.setattr(comparison.SixRowComparison, "_assess_delayed_result", assess)
+    monkeypatch.setattr(upstream, "_encode_report", stage)
+    if fault == "publication":
+        monkeypatch.setattr(ExecutionResourceScope, "publication_eligible", publish)
+
+    def run():
+        return upstream._run_generated_q54_delayed_comparison(
+            "probe", "external-pinned-plan", tmp_path, timeout=60, k4=True,
+        )
+
+    expected = [] if fault == "headroom" else ["generated", "candidate", "sealed"]
+    if fault not in ("headroom", "quote"):
+        expected += ["schedule", "references", "roles"]
+    if fault in (None, "publication"):
+        expected += ["assessed", "staged"]
+    if error:
+        with pytest.raises((ValueError, RuntimeError), match=error):
+            run()
+    else:
+        report = json.loads(run())
+        assert report["comparison_pass"] is True and report["resource_quote"] == memory
+        assert "wan_emulation" not in report and requests[0]._pending is None
+    assert events == expected
+    scope, = scopes
+    if fault == "headroom":
+        assert scope.thread is None
+    else:
+        assert scope.monitor_joined and not scope.thread.is_alive()
+    for fd in scratch_fds:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+    assert capsys.readouterr().out == ""
