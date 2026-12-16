@@ -242,6 +242,8 @@ def test_sampling_failure_still_retires_real_benchmark_roles(monkeypatch):
     processes = []
     spawn = servers._spawn_role_process
     stop = benchmark_resources.ProcessMemorySampler.stop
+    sample_error = RuntimeError("sample failed")
+    request_error = benchmark_cli.LoopbackBenchmarkError("request interrupted")
 
     def track(*args, **kwargs):
         process = spawn(*args, **kwargs)
@@ -250,18 +252,21 @@ def test_sampling_failure_still_retires_real_benchmark_roles(monkeypatch):
 
     def fail_sample(sampler):
         stop(sampler)
-        raise RuntimeError("sample failed")
+        raise sample_error
 
     def abort_request(*_args, **_kwargs):
         assert len(processes) == 2 and all(p.poll() is None for p in processes)
-        raise benchmark_cli.LoopbackBenchmarkError("request interrupted")
+        raise request_error
 
     monkeypatch.setattr(servers, "_spawn_role_process", track)
     monkeypatch.setattr(benchmark_resources.ProcessMemorySampler, "stop", fail_sample)
     monkeypatch.setattr(benchmark_cli, "_run_once", abort_request)
-    with pytest.raises(RuntimeError, match="sample failed"):
+    with pytest.raises(benchmark_cli.LoopbackBenchmarkError, match="^owned dashboard operation failed$") as caught:
         run_loopback_benchmark(model="unused", model_id=None, tiny=True, prompt="private",
             max_output_tokens=1, warmups=0, repetitions=1, timeout_seconds=60, backend="native")
+    errors = caught.value._pllm_private_outcome._ledger.errors
+    assert any(error is request_error for error in errors)
+    assert any(error is sample_error for error in errors)
     assert len(processes) == 2 and all(p.poll() is not None for p in processes)
     assert benchmark_cli._DASHBOARD_PORT is None
 
@@ -722,6 +727,7 @@ def test_guarded_benchmark_rejects_unpriced_crypto_memory() -> None:
     import pllm
     from pllm.profiles import ProprietaryGuarded
     from pllm.runtime.benchmark_cli import LoopbackBenchmarkError
+    from pllm.runtime.benchmark_memory import BenchmarkMemoryError
     from pllm.sources import TinyModel
 
     experiment = pllm.Experiment(
@@ -730,12 +736,14 @@ def test_guarded_benchmark_rejects_unpriced_crypto_memory() -> None:
         deployment=pllm.Deployment.local(root="local://guarded-benchmark"),
         budget=pllm.ExecutionBudget(requests=1, max_input_tokens=32, max_new_tokens=1),
     )
-    with pytest.raises(LoopbackBenchmarkError, match="memory estimation requires"):
+    with pytest.raises(LoopbackBenchmarkError, match="^owned dashboard operation failed$") as caught:
         run_loopback_benchmark(
             model="unused", model_id=None, tiny=False, prompt="private",
             max_output_tokens=1, warmups=0, repetitions=1, timeout_seconds=30,
             experiment=experiment,
         )
+    assert any(isinstance(error, BenchmarkMemoryError) and "memory estimation requires" in str(error)
+               for error in caught.value._pllm_private_outcome._ledger.errors)
 
 
 def test_benchmark_polling_reads_nested_dashboard_run_state(monkeypatch) -> None:

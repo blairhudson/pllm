@@ -1783,12 +1783,26 @@ def _run_once(
         with suppress(Exception):
             from .benchmark_replicated_diagnostics import register_local_window
             barrier_window = register_local_window(local_runtime, run_id, deadline=deadline)
+        def dispatch():
+            return run_local(local_runtime, prompt=prompt, max_output_tokens=max_output_tokens,
+                             run_id=run_id, temperature=temperature, deadline=deadline)
+
         try:
-            try:
-                snapshot, record = run_local(local_runtime, prompt=prompt,
-                    max_output_tokens=max_output_tokens, run_id=run_id, temperature=temperature, deadline=deadline)
-            except TimeoutError as exc:
-                raise LoopbackBenchmarkError(str(exc)) from exc
+            if is_token_input(prompt):
+                from .dashboard import _raise_dashboard_boundary
+                from .planned_client import _capture_worker
+                # Local dispatch bypasses HTTP's fixed error presentation. Keep
+                # provider arguments and nested failures in dashboard custody.
+                outcome = _capture_worker(dispatch)
+                if outcome.error is not None:
+                    _raise_dashboard_boundary(outcome, cache=local_runtime._new_transport_cache(),
+                                              ordinary_error=LoopbackBenchmarkError)
+                snapshot, record = outcome.value
+            else:
+                try:
+                    snapshot, record = dispatch()
+                except TimeoutError as exc:
+                    raise LoopbackBenchmarkError(str(exc)) from exc
             run = _run_state(snapshot)
             if (code := _verified_numeric_record(_numeric_request, record, run)) is not None:
                 return code

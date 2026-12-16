@@ -19,6 +19,27 @@ def experiment(tmp_path):
         pllm.Deployment.local(root=str(tmp_path / "roles")), pllm.ExecutionBudget(2, 128, 2))
 
 
+@pytest.fixture
+def resource_scope():
+    from types import SimpleNamespace
+    from pllm._benchmark_contract import BenchmarkResourcePolicy, RESOURCE_AVAILABILITY
+    from pllm.runtime import benchmark_resources, host_swap
+
+    policy = BenchmarkResourcePolicy(0, 0, 1 << 30, 0, 0.1, RESOURCE_AVAILABILITY)
+    page = 16384
+    row = dict(schema="pllm.host_swap_observation.v1", abi=host_swap.ABI,
+        counter_source=host_swap.COUNTER_SOURCE, page_size_source=host_swap.PAGE_SOURCE,
+        available_estimate_source=RESOURCE_AVAILABILITY, free_source=host_swap.FREE_SOURCE,
+        headroom_metric="available_estimate_bytes", page_bytes=page,
+        free_count_including_speculative=100000, inactive_count=10000, speculative_count=0,
+        free_bytes=100000 * page, available_estimate_bytes=110000 * page,
+        physical_total_bytes=200000 * page, swap_used_bytes=0, swapout_pages=0,
+        swapout_bytes=0, pageout_bytes_diagnostic=0, pressure="normal")
+    return benchmark_resources.ExecutionResourceScope(policy, snapshot=row.copy,
+        process_factory=lambda pid: SimpleNamespace(create_time=lambda: 1.0,
+            memory_info=lambda: SimpleNamespace(rss=0)))
+
+
 def measurement(tmp_path, *, inputs=None):
     return Measurement(dict(sampling=Sampling(processes=1).to_spec(), salt="ab" * 32,
                             inputs=inputs or {}, directory=str(tmp_path)))
@@ -951,6 +972,7 @@ def test_shared_finalizer_retires_sampler_before_staging_and_keeps_buffered_tps_
     from types import SimpleNamespace
     from pllm.runtime import response_execution
     from pllm.runtime.dashboard import _RunCapture
+    from pllm.runtime.planned_client import _WorkerOutcome
     calls, staged = [], []
     capture = _RunCapture("r", 3, False, 10, {}, 10, 0,
         online_started_at_ns=11, online_started_monotonic_ns=11,
@@ -960,17 +982,22 @@ def test_shared_finalizer_retires_sampler_before_staging_and_keeps_buffered_tps_
         calls.append("retired")
         return {}
     def stage(run):
+        assert capture.window_retired
         calls.append("staged")
         staged.append(run.to_dict())
     runtime = SimpleNamespace(_topology=None, _client=None, _lock=threading.RLock(),
         _active_run=capture, _worker=object(), _state={"output_delivery": "buffered_final_ids"},
         _model_fingerprint="a" * 64, config=SimpleNamespace(model_id="m"),
         store=SimpleNamespace(finish_run_window=retire), history=SimpleNamespace(add=stage),
-        _capture_online_telemetry=lambda: None, _audit_snapshot=lambda: {},
+        _capture_online_telemetry=lambda: None, _audit_snapshot=lambda *, _client: {},
         _inventory_totals=lambda inventory: (0, 0), _services_healthy=lambda: True,
         _set=lambda **values: None)
     monkeypatch.setattr(response_execution.time, "sleep", lambda _: None)
     response_execution.finish_run(runtime, capture, "completed", None)
+    assert runtime._active_run is capture and runtime._worker is not None
+    retired = _WorkerOutcome()
+    assert response_execution.execute_run(runtime, capture.run_id, None, capture.max_output_tokens,
+        _retired=retired) is retired
     assert calls == ["retired", "staged"] and runtime._active_run is None and runtime._worker is None
     assert staged[0]["tokens"] == {"input_tokens": 2, "output_tokens": 3,
                                     "total_tokens": 5, "authoritative": True}
@@ -1092,8 +1119,9 @@ def test_response_historical_target_request_and_unicode_digest_bytes(experiment,
 @pytest.mark.parametrize("resource_path", [False, True])
 @pytest.mark.parametrize("malformed", ["missing", "extra", "container", "nested"])
 def test_response_schema_rejects_before_controller_copy_json_build_or_launch(
-        experiment, tmp_path, monkeypatch, resource_path, malformed):
+        experiment, tmp_path, monkeypatch, request, resource_path, malformed):
     from pllm.metrics import benchmark_runner
+    from pllm.runtime import client_process_usage
     class NoCopy:
         def __deepcopy__(self, memo):
             pytest.fail("must reject before recursive copy")
@@ -1101,16 +1129,21 @@ def test_response_schema_rejects_before_controller_copy_json_build_or_launch(
         "container": ["hello"], "nested": {"prompt": [
             {"role": "user", "content": "hello", "extra": {"kind": "token_ids", "ids": NoCopy()}}]}}[malformed]
     case = BenchmarkCase("guard", BenchmarkTarget.response(experiment, local_dispatch=True))
-    suite = BenchmarkSuite((case,), Sampling(processes=1))
+    resources = request.getfixturevalue("resource_scope") if resource_path else None
+    suite = BenchmarkSuite((case,), Sampling(processes=1,
+        resource_policy=resources.policy if resources is not None else None))
     def forbidden(*args, **kwargs):
         pytest.fail("must reject before JSON, build inspection or launch")
     monkeypatch.setattr(benchmark_runner, "canonical", forbidden)
     monkeypatch.setattr(benchmark_runner, "inspect_build", forbidden)
-    resources = object() if resource_path else None
-    with pytest.raises(ValueError):
+    monkeypatch.setattr(client_process_usage, "client_popen_factory", forbidden)
+    with pytest.raises(ValueError, match="response inputs|message"):
         benchmark_runner._execute(case, suite.sampling, inputs, b"a" * 32, tmp_path, _resources=resources)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="response inputs|message") as caught:
         benchmark_runner._benchmark_suite(suite, inputs={"guard": inputs}, _resources=resources)
+    if resources is not None:
+        assert resources._scopefull.records["setup"].raw_error is caught.value
+        assert resources._scopefull.launches is None and resources.monitor_joined
 
 
 def test_token_kind_rejects_without_user_comparison_hooks():
@@ -1592,41 +1625,45 @@ def test_changed_selected_lease_identity_rejects_before_body_mutation_or_callbac
 
 @pytest.mark.parametrize("resource_path", [False, True])
 def test_cancelled_suite_keeps_original_exception_when_finalizers_fail(
-        experiment, monkeypatch, resource_path):
+        experiment, monkeypatch, request, resource_path):
     import asyncio
-    from types import SimpleNamespace
     from pllm.metrics import benchmark_runner
     cancellation = asyncio.CancelledError("original object")
-    documents, causes = [], []
+    retirement_error = RuntimeError("retirement finalizer failed")
+    documents = []
+    resources = request.getfixturevalue("resource_scope") if resource_path else None
     def execute(*args, **kwargs):
         raise cancellation
     def checkpoint(path, document):
         documents.append(document["complete"])
         if len(documents) > 1:
             raise RuntimeError("checkpoint cleanup failed")
-    def policy_checkpoint(scope, path, document, *, failure=False):
+    def policy_checkpoint(scope, path, document):
         documents.append(document["complete"])
-        if failure:
-            raise RuntimeError("private staging cleanup failed")
-    def abort(cause):
-        causes.append(cause)
-        raise RuntimeError("abort failed")
-    def cleanup(error):
-        raise RuntimeError("cleanup diagnostic failed")
-    resources = SimpleNamespace(state="ACTIVE", start=lambda: None, observe=lambda: None,
-        diagnostics=lambda: {}, abort=abort, _cleanup_error=cleanup,
-        operation_deadline=lambda seconds: 1, remaining=lambda deadline: 1)
+    if resources is not None:
+        retire = resources._retire
+        def failed_retirement(*, _check):
+            retire(_check=_check)
+            raise retirement_error
+        monkeypatch.setattr(resources, "_retire", failed_retirement)
     monkeypatch.setattr(benchmark_runner, "_execute", execute)
     monkeypatch.setattr(benchmark_runner, "inspect_build", lambda *args, **kwargs: {"digest": "build"})
     monkeypatch.setattr(benchmark_runner, "_checkpoint", checkpoint)
     monkeypatch.setattr(benchmark_runner, "_policy_checkpoint", policy_checkpoint)
-    suite = BenchmarkSuite((BenchmarkCase("cancel", BenchmarkTarget.response(experiment)),), Sampling(processes=1))
+    suite = BenchmarkSuite((BenchmarkCase("cancel", BenchmarkTarget.response(experiment)),),
+        Sampling(processes=1, resource_policy=resources.policy if resources is not None else None))
     with pytest.raises(asyncio.CancelledError) as caught:
         benchmark_runner._benchmark_suite(suite, inputs={"cancel": {"prompt": "hello"}},
-            _resources=resources if resource_path else None)
-    assert caught.value is cancellation and documents and not any(documents)
-    if resource_path:
-        assert causes == [cancellation] and caught.value.resource_scope is resources
+            _resources=resources)
+    assert caught.value is cancellation
+    if resources is not None:
+        entry = resources._scopefull
+        assert documents == [False] and entry.primaryraw is cancellation
+        assert entry.records["retire"].raw_error is retirement_error
+        assert entry.directories.removed and resources.monitor_joined and entry.associationack
+    else:
+        assert documents == [False, False]
+        assert "incomplete checkpoint failed: RuntimeError" in cancellation.__notes__
 
 
 @pytest.mark.parametrize("partly_consumed", [False, True])
@@ -1638,10 +1675,14 @@ def test_id_stream_all_cleanup_failures_retain_real_floor_until_successful_close
 
 
 def test_actual_local_launch_handles_completion_before_launch_returns_and_matches_http(tmp_path, monkeypatch):
+    import asyncio
+    import threading
     from contextlib import nullcontext
     from types import SimpleNamespace
+    from anyio.from_thread import start_blocking_portal
     from fastapi.testclient import TestClient
     from pllm.runtime.dashboard import DashboardConfig, create_dashboard_app
+    from pllm.runtime.planned_client import _resolve_owned
     from pllm.runtime import response_execution, benchmark_cli
     monkeypatch.setattr(response_execution.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(benchmark_cli.secrets, "token_hex", lambda size: "a" * 32)
@@ -1675,14 +1716,30 @@ def test_actual_local_launch_handles_completion_before_launch_returns_and_matche
             handle[1].join(timeout=5)
             assert not handle[1].is_alive() and runtime._worker is None
             return handle
-        runtime._begin_run = complete_before_return
+        if route == "local":
+            runtime._begin_run = complete_before_return
+        client = TestClient(app, base_url="http://127.0.0.1:8000")
         try:
-            # No lifespan: only backend/transport is stubbed; real routes, store,
-            # finalizer, history staging, and common report acceptance all execute.
-            client = TestClient(app, base_url="http://127.0.0.1:8000")
-            record = benchmark_cli._run_once(client, SimpleNamespace(poll=lambda: None),
-                prompt="hello", max_output_tokens=1, timeout_seconds=10, temperature=0,
-                capture_output_digest=True, local_runtime=runtime if route == "local" else None)
+            # Serve real routes and supervise real run jobs without model startup.
+            with start_blocking_portal() as portal:
+                async def bind_loop():
+                    runtime._asgi_loop = asyncio.get_running_loop()
+                    runtime._asgi_thread = threading.get_ident()
+                portal.call(bind_loop)
+                client.portal = portal
+                supervisor = portal.start_task_soon(runtime._supervise_lifecycle)
+                try:
+                    record = benchmark_cli._run_once(client, SimpleNamespace(poll=lambda: None),
+                        prompt="hello", max_output_tokens=1, timeout_seconds=10, temperature=0,
+                        capture_output_digest=True, local_runtime=runtime if route == "local" else None)
+                    if route == "http":
+                        # HTTP can accept the staged row before the job retires.
+                        job = runtime._run_workers[record["run_id"]]
+                        job.join(timeout=5)
+                        assert not job.is_alive()
+                finally:
+                    runtime._supervisor_stopped = True
+                    _resolve_owned(supervisor.result(timeout=5))
             saved = runtime.history.get("bench-" + "a" * 32)
             assert saved is not None and saved["status"] == record["status"] == "completed"
             assert runtime._worker is None and runtime._active_run is None
@@ -1697,25 +1754,27 @@ def test_actual_local_launch_handles_completion_before_launch_returns_and_matche
     assert outcomes[0] == (2, 1, hashlib.sha256(b'"\\u03c0"').hexdigest())
 
 
-def test_source_mutation_recheck_precedes_dashboard_startup_material(experiment, monkeypatch):
+def _assert_startup_failure(runtime, failure):
     import asyncio
-    import threading
-    from types import SimpleNamespace
+    from pllm.runtime.dashboard import _launch_primary
+    from pllm.runtime.planned_client import _OwnedFatalCapsule, _take_owned_fatal
+    with pytest.raises(_OwnedFatalCapsule) as caught:
+        asyncio.run(runtime.start())
+    assert _launch_primary(_take_owned_fatal(caught.value, True)) is failure
+    assert runtime._state["phase"] == "error"
+    assert str(failure) in runtime._state["error"]
+
+
+def test_source_mutation_recheck_precedes_dashboard_startup_material(experiment, monkeypatch):
     from pllm.runtime import dashboard, benchmark_memory, benchmark_failure
     calls = []
-    runtime = dashboard.DashboardRuntime.__new__(dashboard.DashboardRuntime)
-    runtime._lock, runtime._stopping = threading.RLock(), threading.Event()
-    runtime._state = {}
-    runtime._inventory_rows = runtime._prefill_cache_mib = 0
-    runtime._prefill_cache_bound_tokens = None
-    runtime._delegated = False
-    runtime.config = SimpleNamespace(experiment=experiment, model_path=None, backend="native", docker=False,
-        memory_input_tokens=None, default_max_output_tokens=2, wan=None, docker_network=None,
-        memory_budget_bytes=None, memory_safety_margin_percent=25)
+    config = dashboard.DashboardConfig("127.0.0.1", 8000, None, "m", 2, experiment=experiment, backend="native")
+    runtime = dashboard.DashboardRuntime(config, dashboard.OTelStore())
+    failure = ValueError("source changed before material")
     def recheck():
         calls.append("recheck")
         if "memory" in calls:
-            raise ValueError("source changed before material")
+            raise failure
     def memory(*args, **kwargs):
         calls.append("memory")
         return {}
@@ -1725,9 +1784,8 @@ def test_source_mutation_recheck_precedes_dashboard_startup_material(experiment,
     monkeypatch.setattr(benchmark_failure, "capture_failure", lambda *args, **kwargs: None)
     monkeypatch.setattr(dashboard, "build_roles", lambda *args, **kwargs: pytest.fail("material preceded source recheck"))
     try:
-        asyncio.run(runtime.start())
+        _assert_startup_failure(runtime, failure)
         assert calls == ["recheck", "memory", "recheck"]
-        assert "source changed before material" in runtime._state["error"]
     finally:
         temporary = getattr(runtime, "_temporary", None)
         if temporary is not None:
@@ -1789,7 +1847,9 @@ def test_selected_label_change_rejected_even_when_full_canonical_bytes_match(exp
     admitted = admit_input({"kind": "token_ids", "ids": [1]}, experiment.budget)
     selected = experiment.with_params(deployment__root=str(tmp_path / "worker"))
     binding = bind_input(experiment, selected, admitted)
-    changed = selected.with_params(pipeline__profile=None)
+    changed = selected.with_params(pipeline=pllm.Pipeline(
+        model=selected.pipeline.model, components=selected.pipeline.components, profile=None))
+    assert selected.pipeline.profile is not None and changed.pipeline.profile is None
     assert changed.canonical_bytes() == selected.canonical_bytes()
     with pytest.raises(ValueError, match="association"):
         check_input_binding(admitted, changed, binding)
@@ -1813,12 +1873,12 @@ def test_token_groups_reject_before_loader_capture_preview_or_group_dispatch(exp
 
 @pytest.mark.parametrize("mutation_phase", ["topology", "client", "preprocess"])
 def test_late_startup_preview_change_blocks_every_subsequent_material_step(monkeypatch, mutation_phase):
-    import asyncio
     from types import SimpleNamespace
     from pllm.runtime import dashboard, benchmark_memory, benchmark_failure
     calls = []
     config = dashboard.DashboardConfig("127.0.0.1", 8000, None, "m", 2)
     runtime = dashboard.DashboardRuntime(config, dashboard.OTelStore())
+    failure = ValueError("source changed in " + mutation_phase)
     def forbidden(*args, **kwargs):
         pytest.fail("post-topology changed source reached client/preprocess/discovery")
     def start():
@@ -1830,7 +1890,7 @@ def test_late_startup_preview_change_blocks_every_subsequent_material_step(monke
         return SimpleNamespace(preprocess=preprocess, privacy_audit=SimpleNamespace())
     def recheck():
         if mutation_phase in calls:
-            raise ValueError("source changed in " + mutation_phase)
+            raise failure
     runtime._input_preflight = recheck
     runtime._discover_model_identity = forbidden
     topology = SimpleNamespace(start=start, statuses=(), requires_preparation=True, client=client)
@@ -1841,12 +1901,11 @@ def test_late_startup_preview_change_blocks_every_subsequent_material_step(monke
     monkeypatch.setattr(benchmark_memory, "MemoryWatchdog", lambda *a, **k: SimpleNamespace(start=lambda: None))
     monkeypatch.setattr(benchmark_failure, "capture_failure", lambda *a, **k: None)
     try:
-        asyncio.run(runtime.start())
+        _assert_startup_failure(runtime, failure)
         expected = ["topology", "client", "preprocess"]
         assert calls == expected[:expected.index(mutation_phase) + 1]
         if mutation_phase == "topology":
             assert runtime._client is None
-        assert "source changed in " + mutation_phase in runtime._state["error"]
     finally:
         runtime._temporary.cleanup()
 
@@ -2243,15 +2302,15 @@ def test_symbolic_directory_token_source_rejected_before_metadata_reader(experim
 @pytest.mark.parametrize("entry", ["direct", "suite"])
 @pytest.mark.parametrize("resource_path", [False, True])
 def test_controller_actual_ipc_serialization_keeps_owned_ids_after_original_mutation(
-        experiment, tmp_path, monkeypatch, resource_path, entry):
+        experiment, tmp_path, monkeypatch, request, resource_path, entry):
     from types import SimpleNamespace
     from pllm.metrics import benchmark_runner
     from pllm.runtime import benchmark_memory, client_process_usage
+    from pllm._benchmark_contract import digest
     from pllm._benchmark_worker import PROTOCOL
     from pllm.metrics import Scenario
-    from pllm._benchmark_contract import BenchmarkResourcePolicy, RESOURCE_AVAILABILITY
-    from pllm.runtime import host_swap, benchmark_resources
     import psutil
+    resources = request.getfixturevalue("resource_scope") if resource_path else None
     selected = experiment.with_params(pipeline__model=pllm.Model.hf(str(tmp_path / "local"), model_id="m"))
     case = BenchmarkCase("snapshot", BenchmarkTarget.response(selected, local_dispatch=True,
         scenario=Scenario.cold(max_output_tokens=2)))
@@ -2263,9 +2322,18 @@ def test_controller_actual_ipc_serialization_keeps_owned_ids_after_original_muta
         raw["prompt"]["ids"][:] = [True] * 10000
         return spec
     monkeypatch.setattr(benchmark_runner, "_response_dispatch_spec", mutate_after_preflight)
+    sample = measurement(tmp_path)
+    sample.run(lambda index: None)
+    sample.metric("target.latency", sample.samples[0]["duration_seconds"])
+    sample.oracle = {"kind": "fixture_completion", "outcome": "passed", "checked_values": 1}
+    sample.admission.update(admitted=True, required_bytes=1, host_headroom_bytes=1)
+    sample.comparison.update({key: digest({"fixture": key}) for key in sample.comparison})
+    reply = json.dumps(dict(protocol=PROTOCOL, status="completed", samples=sample.samples,
+        metrics=sample.metrics, oracle=sample.oracle, admission=sample.admission,
+        comparison=sample.comparison)).encode()
     def communicate(body, **kwargs):
         serialized.append(json.loads(body))
-        return json.dumps({"protocol": PROTOCOL, "status": "completed"}).encode(), b""
+        return reply, b""
     process = SimpleNamespace(pid=123, returncode=0, communicate=communicate)
     monkeypatch.setattr(client_process_usage, "client_popen_factory", lambda factory: lambda *a, **k: process)
     monkeypatch.setattr(client_process_usage, "finalize_client_payload", lambda *a: order.append("finalize"))
@@ -2274,47 +2342,50 @@ def test_controller_actual_ipc_serialization_keeps_owned_ids_after_original_muta
     monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(children=lambda **kwargs: []))
     monkeypatch.setattr(benchmark_memory, "host_memory", lambda: SimpleNamespace(reserve=0, swap_used=0, available=1 << 30))
     monkeypatch.setattr(benchmark_memory, "MemoryWatchdog", lambda *a, **k: SimpleNamespace(start=lambda: None, close=lambda: None))
-    resources = SimpleNamespace(launch=lambda *a, **k: process,
-        communicate=lambda process, body, **kwargs: communicate(body), retire=lambda **kwargs: order.append("retire"))
-    policy = BenchmarkResourcePolicy(0, 0, 1 << 30, 0, 0.1, RESOURCE_AVAILABILITY)
-    sampling = Sampling(processes=1, resource_policy=policy if resource_path else None)
+    if resources is not None:
+        # Mock the process boundary while preserving controlled setup and finalizers.
+        monkeypatch.setattr(resources, "launch", lambda factory, *a, **k: factory(*a, **k))
+        monkeypatch.setattr(resources, "communicate",
+            lambda child, body, **kwargs: child.communicate(body, **kwargs))
+        retire = resources.retire
+        def retire_worker(**kwargs):
+            retire(**kwargs)
+            order.append("retire")
+        monkeypatch.setattr(resources, "retire", retire_worker)
+    sampling = Sampling(processes=1, resource_policy=resources.policy if resources is not None else None)
     if entry == "suite":
         def inspect(*args, **kwargs):
             # Suite already admitted/captured input; leave actual _execute and
             # its real envelope serializer in place after this hostile mutation.
             raw["prompt"]["ids"][:] = [True] * 10000
-            return {"digest": "a" * 64}
+            attributes = {"fixture": "controller-ipc"}
+            return {"digest": digest(attributes), "attributes": attributes}
         monkeypatch.setattr(benchmark_runner, "inspect_build", inspect)
-        page = 16384
-        row = dict(schema="pllm.host_swap_observation.v1", abi=host_swap.ABI,
-            counter_source=host_swap.COUNTER_SOURCE, page_size_source=host_swap.PAGE_SOURCE,
-            available_estimate_source=RESOURCE_AVAILABILITY, free_source=host_swap.FREE_SOURCE,
-            headroom_metric="available_estimate_bytes", page_bytes=page,
-            free_count_including_speculative=100000, inactive_count=10000, speculative_count=0,
-            free_bytes=100000 * page, available_estimate_bytes=110000 * page,
-            physical_total_bytes=200000 * page, swap_used_bytes=0, swapout_pages=0,
-            swapout_bytes=0, pageout_bytes_diagnostic=0, pressure="normal")
-        def diagnostics():
-            return dict(policy=policy.to_spec(), first_failure=None, cleanup_errors=[],
-                last_observation=row, sampled_peak_aggregate_rss_bytes=0,
-                minimum_available_bytes=row["available_estimate_bytes"],
-                maximum_swap_used_growth_bytes=0, maximum_swapout_growth_bytes=0,
-                scope=benchmark_resources._POLICY_SCOPE, limitations=benchmark_resources._POLICY_LIMITATIONS,
-                snapshot_window=benchmark_resources._POLICY_WINDOW)
-        resources.state = "ACTIVE"
-        resources.start = resources.observe = resources.begin_terminal = lambda: None
-        resources.diagnostics = diagnostics
-        resources.operation_deadline = lambda seconds: 1
-        resources.remaining = lambda deadline: 1
-        resources.finish = lambda **kwargs: setattr(resources, "state", "DECIDED")
         run = benchmark_runner._benchmark_suite(BenchmarkSuite((case,), sampling), inputs={case.name: raw},
-            _resources=resources if resource_path else None)
-        assert run.to_dict()["complete"] is True
+            _resources=resources)
+        document = run.to_dict()
+        assert document["complete"] is True and document["results"][0]["status"] == "completed"
+        if resources is not None:
+            assert resources.monitor_joined and resources.finished
     else:
-        payload = benchmark_runner._execute(case, sampling, raw, b"a" * 32, tmp_path,
-            _resources=resources if resource_path else None)
+        def execute():
+            return benchmark_runner._execute(case, sampling, raw, b"a" * 32, tmp_path,
+                _resources=resources)
+        if resources is None:
+            payload = execute()
+        else:
+            # Direct dispatch borrows the caller's scope; the caller owns handoff.
+            scope_entry = resources._scopefull
+            try:
+                resources.start()
+                payload = resources._action(scope_entry.records["result"], execute)
+                resources.finish()
+                resources._success_handoff()
+            except BaseException as error:
+                scope_entry.fail(error)
+                raise
         assert payload["status"] == "completed"
-    assert order[:2] == ["retire", "finalize"]
+    assert order == ["retire", "finalize"] and len(serialized) == 1
     assert serialized[0]["inputs"]["prompt"] == {"kind": "token_ids", "ids": [1, 7]}
     assert set(serialized[0]["inputs"]) == {"prompt"}
     from pllm.configuration import Experiment
@@ -2357,8 +2428,9 @@ def test_local_target_parameter_updates_establish_explicit_identity_and_reject_o
 def test_genuine_none_construction_profile_roundtrips_and_admits(experiment, tmp_path):
     from pllm.metrics import Scenario
     from pllm.runtime.response_execution import preflight_response_inputs
-    selected = experiment.with_params(pipeline__profile=None,
-        pipeline__model=pllm.Model.hf(str(tmp_path / "local"), model_id="m"))
+    selected = experiment.with_params(pipeline=pllm.Pipeline(
+        model=pllm.Model.hf(str(tmp_path / "local"), model_id="m"),
+        components=experiment.pipeline.components, profile=None))
     target = BenchmarkTarget.response(selected, local_dispatch=True, scenario=Scenario.cold(max_output_tokens=2))
     target = BenchmarkTarget.from_spec(target.with_params(deployment__root=selected.deployment.root).to_spec())
     owned = preflight_response_inputs(target.to_spec()["parameters"], {"prompt": {"kind": "token_ids", "ids": [1]}})
@@ -2421,7 +2493,7 @@ def recording_private_traces(monkeypatch, caplog):
     exporter = InMemorySpanExporter()
     exporter._test_tracer_provider = provider
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
+    monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
     try:
         yield exporter
     finally:
@@ -2449,6 +2521,7 @@ def _assert_private_ids_absent(value, ids=(17, 29)):
 def test_actual_local_token_run_keeps_input_private_during_snapshot_and_in_reports(
         experiment, tmp_path, monkeypatch, fail_backend, recording_private_traces, caplog):
     import asyncio
+    import hashlib
     import threading
     import time
     from contextlib import ExitStack
@@ -2584,18 +2657,22 @@ def test_actual_local_token_run_keeps_input_private_during_snapshot_and_in_repor
         no_input(saved)
         if fail_backend:
             assert saved["status"] == "failed" and not results and len(errors) == 1
-            no_input(str(errors[0]))
+            import traceback
+            assert errors[0].__cause__ is None and errors[0].__context__ is None
+            no_input("".join(traceback.format_exception(errors[0])))
             assert saved["failure"]["type"] == "private_input_error"
         else:
             assert not errors and len(results) == 1 and saved["status"] == "completed"
             record = results[0]
             assert record["tokens"] == {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3, "authoritative": True}
             report = benchmark_cli.build_loopback_report(model_id="m", tiny=False,
-                max_output_tokens=1, warmup_runs=[], runs=[record])
+                max_output_tokens=1, warmup_runs=[], runs=[record], capture_output_digest=True)
             assert report["schema_version"] == benchmark_cli.REPORT_SCHEMA
             assert report["configuration"]["model_id"] == "m"
             assert report["configuration"]["max_output_tokens"] == 1
             assert report["runs"] == [record] and report["summary"]["completed_runs"] == 1
+            # The terminal response has no output items, even though it streamed a delta.
+            assert report["runs"][0]["generation"]["output_text_digest"] == hashlib.sha256(b'""').hexdigest()
             import json
             no_input(report)
             no_input(json.dumps(report, allow_nan=False))
