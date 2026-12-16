@@ -37,6 +37,13 @@ once, including HTTP/WebSocket framing; TCP/IP headers, ACKs and retransmissions
 are excluded. Relay CPU/RSS belongs to the measured client process. This local
 supervisor does not reshape independently deployed HTTP networks.
 
+Native reports check cumulative directed counters and shared party rates across
+startup, warmups, requests and the gaps between them. Idle time can bank at most
+one burst per direction. `network.all_link_stream_bytes` counts traffic from
+relay startup through the last measured response. `network.request_all_link_stream_bytes`
+sums only measured request windows, including direct provider traffic. Both
+metrics are unavailable without native stream measurements.
+
 `--backend docker --wan` selects Linux kernel queues and requires a running Docker
 engine. Omitting `--backend` preserves the existing Docker enforcement default.
 Optional Docker delay/loss settings compose with the party caps; a second

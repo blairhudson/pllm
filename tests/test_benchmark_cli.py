@@ -554,7 +554,13 @@ def test_client_offset_prepared_topologies_share_one_w8a8_benchmark_cohort(
             assert report["client_process_memory"]["after"]["lifetime_peak_rss_bytes"] > 0
             assert report["native_process_memory"]["complete"] is True
             assert report["native_process_memory"]["sampled_total_peak_rss_bytes"] > 0
-            assert report["wan_readiness"]["emulation"]["native_stream_rate_snapshots_checked"] is True
+            emulation = report["wan_readiness"]["emulation"]
+            assert emulation["native_stream_rate_snapshots_checked"] is True
+            window = report["native_network_accounting"]["samples"]["runs"][0]
+            before = window["before"]["wan_emulation"]["total_stream_bytes"]
+            after = window["after"]["wan_emulation"]["total_stream_bytes"]
+            assert emulation["all_link_stream_bytes"] == after
+            assert emulation["request_all_link_stream_bytes"] == after - before
         snapshots = [report["native_network_accounting"]["samples"]["runs"][0]["after"]["wan_emulation"] for _, report in runs]
         assert snapshots[0]["total_stream_bytes"] == 0
         assert snapshots[1]["total_stream_bytes"] == snapshots[1]["client_stream_bytes"] > 0

@@ -109,6 +109,7 @@ def test_response_target_metrics_keep_unknown_heads_and_transport_separate():
     assert observed["network.output_dependent_body_bytes_per_generated_token"]["value"] is None
     assert observed["network.unattributed_body_bytes"]["value"] > 0
     assert observed["network.all_link_stream_bytes"]["value"] is None
+    assert observed["network.request_all_link_stream_bytes"]["value"] is None
 
 
 def test_actual_ack_counts_roundtrip_and_historical_compatibility():
@@ -148,15 +149,14 @@ def test_packed_phase_boundary_and_padding_bytes_remain_unattributed():
         ack.material_body_bytes_by_phase(1, 4)
 
 
-def test_phase_demand_terminal_pruning_client_placement_and_padding(monkeypatch):
+def test_phase_demand_terminal_pruning_client_placement_and_padding():
     from pllm.runtime import model_binding
-    monkeypatch.setattr(model_binding.Pipeline, "from_spec", lambda _: NS())
-    steps = lambda ids: [{"executor": "remote_stage", "operation_ids": [name], "terminal_row_only": name == "head"} for name in ids]
-    plan = NS(runtime_schedule=lambda _: NS(to_dict=lambda: {
-        "prefill": {"steps": steps(["hidden", "head", "client"])}, "decode": {"steps": steps(["hidden", "head", "client"])}}))
-    bound = NS(_canonical_composition="{}", _plan=plan,
+    schedule = {phase: {"steps": [
+        {"executor": "remote_stage", "operation_ids": [name], "terminal_row_only": name == "head"}
+        for name in ("hidden", "head", "client")]} for phase in ("prefill", "decode")}
+    bound = NS(_runtime_schedule=NS(to_dict=lambda: schedule),
         _stages=[NS(stage_id=name, role="lm_head" if name == "head" else "mlp", semantic_operations=(f"prefill:{name}", f"decode:{name}")) for name in ("hidden", "head", "client")],
-        _bundle=NS(stages={name: NS(client_weight=object() if name == "client" else None) for name in ("hidden", "head", "client")}))
+        _bundle=NS(privacy={}, stages={name: NS(client_weight=object() if name == "client" else None) for name in ("hidden", "head", "client")}))
     bound.prepared_stage_phase_rows = lambda *args, **kwargs: model_binding.CompiledRuntimeModel.prepared_stage_phase_rows(bound, *args, **kwargs)
     assert bound.prepared_stage_phase_rows(7, 4) == {"prefill": {"hidden": 7, "head": 1}, "decode": {"hidden": 4, "head": 4}}
     assert model_binding.CompiledRuntimeModel.prepared_stage_rows(bound, 0, 0) == {"hidden": 1, "head": 1}

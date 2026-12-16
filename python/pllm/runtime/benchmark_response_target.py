@@ -163,29 +163,18 @@ def response_metrics(report, m):
               kind="throughput", window="after_first_output", phase="online", count=len(runs),
               denominator={"value": sum(max(0, r["tokens"]["output_tokens"] - 1) for r in runs), "unit": "generated_tokens"},
                **({"reason": reason} if delegated else {}))
-    snapshots = report.get("native_network_accounting", {}).get("samples", {}).get("runs", [])
-    emulation = report.get("wan_readiness", {}).get("emulation", {})
-    total = (snapshots[-1].get("after", {}).get("wan_emulation", {}).get("total_stream_bytes")
-             if snapshots and emulation.get("native_stream_rate_snapshots_checked") is True else None)
-    m.metric("network.all_link_stream_bytes", total, kind="bytes", role="all-links", statistic="sum",
-              window="relay_start_through_scenario", scope="tcp_stream_payload")
-    if report["configuration"].get("public_model_ready"):
+    emulation = report.get("wan_readiness", {}).get("emulation") or {}
+    for field, window in (("all_link_stream_bytes", "relay_start_through_scenario"),
+                          ("request_all_link_stream_bytes", "measured_request_windows")):
+        value = emulation.get(field) if emulation.get("native_stream_rate_snapshots_checked") is True else None
+        m.metric(f"network.{field}", value, kind="bytes", role="all-links", statistic="sum",
+                 window=window, scope="tcp_stream_payload")
+    if report.get("configuration", {}).get("public_model_ready"):
         setup = report["public_model_setup"]
         m.metric("public_model.client_staging", setup["client_staging_seconds"],
                  window="public_model_client_staging", scope="authenticated_bundle_and_provider_commitments")
         m.metric("public_model.bundle_bytes", setup["bundle_network_bytes"], kind="bytes",
                  statistic="sum", window="public_model_client_staging", scope="covered_bundle_bodies")
-        request_totals = []
-        if emulation.get("native_stream_rate_snapshots_checked") is True:
-            for sample in snapshots:
-                before, after = (sample.get(edge, {}).get("wan_emulation", {}).get("total_stream_bytes")
-                                 for edge in ("before", "after"))
-                if type(before) is int and type(after) is int and 0 <= before <= after:
-                    request_totals.append(after - before)
-        m.metric("network.request_all_link_stream_bytes",
-                 sum(request_totals) if request_totals and len(request_totals) == len(runs) else None,
-                 kind="bytes", role="all-links", statistic="sum",
-                 window="measured_request_windows", scope="tcp_stream_payload")
     body = report.get("communication_per_token", {}).get("summary", {})
     rate, count = body.get("setup_inclusive_mb_per_output_token"), body.get("generated_output_tokens")
     summary = report.get("summary", {})

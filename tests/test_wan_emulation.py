@@ -8,12 +8,14 @@ import secrets
 import socket
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from pllm.deployment import PartyAccess, WanConditions
 from pllm.metrics import wan_readiness
 from pllm.runtime.docker_wan_node import checked_queue, rate_parameters
+from pllm.runtime.native_wan import CHUNK_BYTES, SharedPacer
 from test_wan_readiness import edge, report
 
 
@@ -55,6 +57,84 @@ def test_measured_throughput_requires_kernel_readback_and_uses_n_minus_one():
             wan_readiness(forged, conditions)
     data["runs"][0]["tokens"]["output_tokens"] = 1
     assert wan_readiness(data)["emulation"]["summary"]["decode_tokens_per_second"] is None
+
+
+@pytest.fixture
+def native_report(monkeypatch):
+    """Real pacer snapshots with idle time between independently paced transfers."""
+    now = 0
+    monkeypatch.setattr("pllm.runtime.native_wan.time", SimpleNamespace(monotonic=lambda: now))
+    conditions = WanConditions()
+    roles = ["client", "a", "b"]
+    pacer = SharedPacer(conditions, roles)
+
+    def point(source, destination, size):
+        nonlocal now
+        now += 1
+        assert pacer.try_reserve(source, destination, size) == 0
+        return {"wan_emulation": pacer.snapshot()}
+
+    data = report([])
+    data["configuration"] = {"roles": roles, "wan_emulation": True, "wan_emulation_digest": conditions.digest}
+    data["runs"][0]["durations"] = {"full_seconds": 1}
+    data["warmup_runs"] = copy.deepcopy(data["runs"])
+    data["runs"].append(copy.deepcopy(data["runs"][0]))
+    data["native_network_accounting"] = {"samples": {
+        "startup": point("client", "a", 100),
+        "warmups": [{"before": point("client", "a", 200), "after": point("client", "a", 10_000)}],
+        "runs": [{"before": point("client", "b", 10_000), "after": point("a", "b", CHUNK_BYTES)},
+                 {"before": point("b", "client", 500), "after": point("b", "client", 600)}],
+    }}
+    return data
+
+
+def test_native_response_stream_windows_exclude_warmup_and_gaps_without_public_setup(native_report):
+    from pllm.runtime.benchmark_response_target import response_metrics
+
+    native_report["wan_readiness"] = wan_readiness(native_report)
+    metrics = {}
+    meter = SimpleNamespace(details={}, metric=lambda name, value, **kw: metrics.update({name: (value, kw)}))
+    response_metrics(native_report, meter)
+    total, lifecycle = metrics["network.all_link_stream_bytes"]
+    requests, measured = metrics["network.request_all_link_stream_bytes"]
+    assert total == 21_400 + CHUNK_BYTES
+    assert requests == CHUNK_BYTES + 600  # Includes direct peer traffic exactly once.
+    assert lifecycle["window"] == "relay_start_through_scenario"
+    assert measured["window"] == "measured_request_windows"
+    assert lifecycle["scope"] == measured["scope"] == "tcp_stream_payload"
+
+
+def test_native_warmup_and_gap_cannot_each_spend_one_shared_burst(native_report):
+    samples = native_report["native_network_accounting"]["samples"]
+    # Plenty of lifetime capacity. Each increment fits a burst on its own.
+    # Together the two peers exceed the client's upload budget in 0.2 ms.
+    samples["warmups"][0]["after"]["wan_emulation"]["elapsed_seconds"] = 2.0001
+    samples["runs"][0]["before"]["wan_emulation"]["elapsed_seconds"] = 2.0002
+    with pytest.raises(ValueError, match="sampled interval"):
+        wan_readiness(native_report)
+    samples["runs"][0]["before"]["wan_emulation"]["elapsed_seconds"] = 2.001
+    assert wan_readiness(native_report)["emulation"]["native_stream_rate_snapshots_checked"]
+
+
+def test_native_counter_rollback_rejected_even_if_total_grows(native_report):
+    samples = native_report["native_network_accounting"]["samples"]
+    point = samples["runs"][0]["before"]["wan_emulation"]
+    point["directed_stream_bytes"]["client->a"] -= 1
+    point["directed_stream_bytes"]["client->b"] += 1
+    point["parties"]["a"]["download"]["admitted_bytes"] -= 1
+    point["parties"]["b"]["download"]["admitted_bytes"] += 1
+    with pytest.raises(ValueError, match="regressed"):
+        wan_readiness(native_report)
+
+
+def test_native_windows_require_chronological_complete_snapshots(native_report):
+    samples = native_report["native_network_accounting"]["samples"]
+    samples["runs"][-1]["before"]["wan_emulation"]["elapsed_seconds"] = 4.9
+    with pytest.raises(ValueError, match="regressed"):
+        wan_readiness(native_report)
+    del samples["runs"][-1]["before"]
+    with pytest.raises(ValueError, match="native WAN sampling"):
+        wan_readiness(native_report)
 
 
 def test_kernel_rate_unit_and_forged_queue_rejection(monkeypatch):

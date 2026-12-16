@@ -112,12 +112,8 @@ def _measured_emulation(report, conditions):
             or len(samples["warmups"]) != len(report.get("warmup_runs", []))):
         raise ValueError("WAN measurement lacks matched kernel sampling windows")
 
-    def check(value):
+    def check_kernel(value):
         data = value.get("wan_emulation", {}) if isinstance(value, Mapping) else {}
-        if native:
-            _check_native_sample(data, conditions, assignments,
-                                 link_digest=configuration.get("link_conditions_digest"))
-            return
         if roles == ["client"]:
             return
         if (data.get("enforced") is not True or data.get("conditions_digest") != conditions.digest
@@ -138,10 +134,15 @@ def _measured_emulation(report, conditions):
                         or roots[0].get("options", {}).get("rate") != rate):
                     raise ValueError("WAN kernel rate differs from the selected party capacity")
                 _check_link_qdisc(queue.get("qdiscs", []), link if direction == "upload" else None)
-    check(samples.get("startup"))
-    for window in [*samples["warmups"], *samples["runs"]]:
-        check(window.get("before"))
-        check(window.get("after"))
+    stream_totals = {}
+    if native:
+        stream_totals = _native_stream_totals(samples, conditions, assignments,
+                                              configuration.get("link_conditions_digest"))
+    else:
+        check_kernel(samples.get("startup"))
+        for window in [*samples["warmups"], *samples["runs"]]:
+            check_kernel(window.get("before"))
+            check_kernel(window.get("after"))
 
     def duration(record, name):
         value = record.get("durations", {}).get(name)
@@ -175,7 +176,7 @@ def _measured_emulation(report, conditions):
              "scope": ("measured local inference under enforced shared party access rates"
                        + (" and selected inter-party delay" if native and configuration.get("link_conditions_digest") else "")),
             "kernel_rate_snapshots_checked": not native and roles != ["client"],
-             **({"native_stream_rate_snapshots_checked": True} if native else {}),
+             **({"native_stream_rate_snapshots_checked": True, **stream_totals} if native else {}),
              **({"native_delay_snapshots_checked": True,
                  "link_conditions_digest": configuration["link_conditions_digest"]}
                 if native and configuration.get("link_conditions_digest") else {}),
@@ -186,13 +187,55 @@ def _measured_emulation(report, conditions):
             "internet_measurement": False, "runs": rows, "summary": summary}
 
 
+def _native_stream_totals(samples, conditions, assignments, link_digest):
+    """Check every sampled interval, including gaps, in one chronological pass."""
+    previous_time, previous_links = 0, {}
+    balances = {}
+
+    def advance(point):
+        nonlocal previous_time, previous_links
+        data = point.get("wan_emulation") if isinstance(point, Mapping) else None
+        totals = _check_native_sample(data, conditions, assignments, link_digest=link_digest)
+        elapsed, links = data["elapsed_seconds"], data["directed_stream_bytes"]
+        if elapsed < previous_time or any(links.get(edge, -1) < size for edge, size in previous_links.items()):
+            raise ValueError("native WAN clock or directed counter regressed")
+        for key, size in totals.items():
+            party, direction = key
+            rate = data["parties"][party][direction]["bytes_per_second"]
+            # SharedPacer starts empty. Bound possible credit *after* traffic:
+            # a long interval can spend more than one burst, but can bank only
+            # one. Carry roundoff debt too, rather than granting a byte per gap.
+            previous_size, credit = balances.get(key, (0, 0))
+            credit += (elapsed - previous_time) * rate - (size - previous_size)
+            if credit < -1:
+                raise ValueError("native WAN sampled interval exceeds shared party capacity")
+            balances[key] = size, min(credit, data["burst_bytes"])
+        previous_time, previous_links = elapsed, links
+        return data["total_stream_bytes"]
+
+    total = advance(samples.get("startup"))
+    requests = 0
+    for phase in ("warmups", "runs"):
+        for window in samples[phase]:
+            if not isinstance(window, Mapping):
+                raise ValueError("invalid native WAN sampling window")
+            before = advance(window.get("before"))
+            total = advance(window.get("after"))
+            if phase == "runs":
+                requests += total - before
+    return {"all_link_stream_bytes": total if samples["runs"] else None,
+            "request_all_link_stream_bytes": requests if samples["runs"] else None}
+
+
 def _check_native_sample(data, conditions, assignments, *, link_digest=None):
-    if (data.get("schema") != "pllm.native_wan.v1" or data.get("backend") != "native-shared-tcp-pacer"
+    if (not isinstance(data, Mapping) or data.get("schema") != "pllm.native_wan.v1"
+            or data.get("backend") != "native-shared-tcp-pacer"
             or data.get("enforced") is not True or data.get("conditions_digest") != conditions.digest
-            or data.get("role_parties") != assignments or set(data.get("parties", {})) != set(assignments.values())):
+            or data.get("role_parties") != assignments or not isinstance(data.get("parties"), Mapping)
+            or set(data["parties"]) != set(assignments.values())):
         raise ValueError("native WAN sampling does not cover the executed parties")
     from pllm.deployment import LinkConditions
-    from pllm.runtime.native_wan import DELAY_BUFFER_BYTES, DELAY_SLOTS, validate_native_link
+    from pllm.runtime.native_wan import CHUNK_BYTES, DELAY_BUFFER_BYTES, DELAY_SLOTS, validate_native_link
     link = data.get("link_conditions")
     link = LinkConditions.from_spec(link) if link is not None else None
     validate_native_link(link)
@@ -204,29 +247,34 @@ def _check_native_sample(data, conditions, assignments, *, link_digest=None):
                 or type(pending) is not int or type(peak) is not int or not 0 <= pending <= peak <= DELAY_SLOTS):
             raise ValueError("native WAN delay queue exceeds its admitted bound")
     elapsed, burst = data.get("elapsed_seconds"), data.get("burst_bytes")
-    if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0 or burst != 16384:
+    if (type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0
+            or type(burst) is not int or burst != CHUNK_BYTES):
         raise ValueError("native WAN sampling has invalid pacing bounds")
     totals = {(party, direction): 0 for party in assignments.values() for direction in ("upload", "download")}
     links = data.get("directed_stream_bytes")
     if not isinstance(links, Mapping) or len(links) > len(assignments) ** 2:
         raise ValueError("invalid native WAN link ledger")
     for link, size in links.items():
-        roles = link.split("->")
+        roles = link.split("->") if isinstance(link, str) else []
         if len(roles) != 2 or any(role not in assignments for role in roles) or type(size) is not int or size < 0:
             raise ValueError("invalid native WAN directed counter")
         a, b = (assignments[role] for role in roles)
         if a != b:
             totals[a, "upload"] += size
             totals[b, "download"] += size
-    if data.get("total_stream_bytes") != sum(links.values()) or data.get("client_stream_bytes") != sum(
-            size for link, size in links.items() if "client" in link.split("->")):
+    if (type(data.get("total_stream_bytes")) is not int or type(data.get("client_stream_bytes")) is not int
+            or data["total_stream_bytes"] != sum(links.values()) or data["client_stream_bytes"] != sum(
+                size for link, size in links.items() if "client" in link.split("->"))):
         raise ValueError("native WAN link conservation failed")
     for (party, direction), size in totals.items():
         rate = getattr(conditions.access(party), direction + "_mbps") * 1e6 / 8
-        counter = data["parties"][party].get(direction, {})
-        if (counter.get("bytes_per_second") != rate or counter.get("admitted_bytes") != size
+        ports = data["parties"][party]
+        counter = ports.get(direction) if isinstance(ports, Mapping) else None
+        if (not isinstance(counter, Mapping) or counter.get("bytes_per_second") != rate
+                or type(counter.get("admitted_bytes")) is not int or counter["admitted_bytes"] != size
                 or size > elapsed * rate + burst + 1):
             raise ValueError("native WAN rate or directed counters differ from selected capacity")
+    return totals
 
 
 def _check_link_qdisc(queues, conditions):
