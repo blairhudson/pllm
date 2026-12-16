@@ -525,29 +525,25 @@ def trained_delayed_q54_feasibility(generated_candidate, *, evaluator_threads=1,
     """Price the known costs of a prospective refined 4/1/1 arm on Darwin.
 
     Default to the generated Mode 8 sizing control. Set ``rms_rescale=4``
-    with the pinned generated K4 PRE64 candidate to price that profile.
+    with the pinned generated K4 PRE64 candidate for the workload-only quote.
     This calculation consumes no trained operands, samples no host state,
     and cannot admit execution.
     """
-    # fixed_upstream also uses the continuation quote helpers.
-    from examples.benchmarks import openfhe_fixed_upstream as upstream
-    from pllm.runtime._fss_resource_policy import trained_resource_policy
-
     if type(evaluator_threads) is not int or evaluator_threads != 1:
         raise ValueError("trained delayed Q54 is priced only for one evaluator thread")
     if type(rms_rescale) is not int or rms_rescale not in (1, 4):
         raise ValueError("trained delayed Q54 requires RMS rescale 1 or 4")
-    k4 = rms_rescale == 4
-    if k4:
-        if type(generated_candidate) is not upstream._Candidate:
-            raise ValueError("trained delayed Q54 K4 requires the pinned generated candidate")
-        generated = upstream._generated_k4_continuation_quote(generated_candidate, wan=wan)
-        prequote = upstream._k4_delayed_memory_prequote(wan=wan)
-        if generated["preparation"] != upstream._delayed_preparation_quote(wan=wan, rms_rescale=4):
-            raise ValueError("generated delayed Q54 K4 preparation differs from the reviewed baseline")
-    else:
-        generated = upstream._delayed_attention_quote(generated_candidate, wan=wan)
-        prequote = upstream._delayed_live_memory_prequote(wan=wan)
+    if rms_rescale == 4:
+        from examples.benchmarks.openfhe_trained_admission import trained_k4_admission_quote
+
+        return trained_k4_admission_quote(generated_candidate, evaluator_threads=evaluator_threads, wan=wan)
+
+    # fixed_upstream also uses the continuation quote helpers.
+    from examples.benchmarks import openfhe_fixed_upstream as upstream
+    from pllm.runtime._fss_resource_policy import trained_resource_policy
+
+    generated = upstream._delayed_attention_quote(generated_candidate, wan=wan)
+    prequote = upstream._delayed_live_memory_prequote(wan=wan)
     if generated["memory"] != prequote:
         raise ValueError("generated delayed Q54 sizing differs from the reviewed baseline")
 
@@ -599,7 +595,7 @@ def trained_delayed_q54_feasibility(generated_candidate, *, evaluator_threads=1,
     launch = max(policy.launch_available_bytes, *(p["availability_before_phase_bytes"] for p in phases.values()))
     scratch = generated["conservative_disk_bytes"]
     scratch_floor = live["minimum_scratch_disk_bytes"]
-    quote = {
+    return {
         "scope": "trained refined delayed Q54 4/1/1; CPU-only planning lower bound",
         "admission_eligible": False,
         "evaluator_threads": evaluator_threads,
@@ -622,24 +618,6 @@ def trained_delayed_q54_feasibility(generated_candidate, *, evaluator_threads=1,
             "Supervised qualification of the exact generated route and separate trained entry review and release.",
         ),
     }
-    if k4:
-        # Comparison owners are already in the generated payload; native
-        # reply staging is in the common slot workspace. Listing both here
-        # does not add either to the combined peak.
-        quote.update(
-            scope="trained refined delayed Q54 K4 PRE64 4/1/1; CPU-only planning lower bound",
-            rms_rescale=rms_rescale,
-            client_comparison_bytes=generated["client_comparison_bytes"],
-            client_reply_staging_bytes=generated["client_reply_staging_bytes"],
-            full_key_spool_cache_bytes=full_key_cache,
-            generated_staged_disk_bytes=generated["disk_bytes"],
-            transport=generated["transport"],
-            unpriced=generated["unpriced"] + (
-                "Trained K4 replay, trained-only live owners beyond the retained allowances, and trained numeric parity.",
-                "Overlap if preparation temporaries do not retire and additional on-disk artifact copies.",
-            ),
-        )
-    return quote
 
 
 def ckks_resource_policy(quote):

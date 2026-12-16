@@ -110,74 +110,52 @@ def test_refined_trained_q54_refuses_peak_that_only_fits_without_trained_staging
         ckks.trained_delayed_q54_feasibility(generated_candidate)
 
 
-def test_trained_k4_prices_checked_staging_and_caches(generated_k4):
+def test_trained_k4_prices_process_owners_and_staged_disk(generated_k4):
     quote = ckks.trained_delayed_q54_feasibility(generated_k4, rms_rescale=4)
-    policy = quote["trained_policy"]
-    assert (policy.launch_available_bytes, policy.ongoing_available_bytes, policy.aggregate_rss_bytes) == (
-        24 << 30, 16 << 30, 8 << 30,
-    )
-    assert policy.allowed_swap_growth_bytes == 0
-    assert policy.interval_seconds == 0.1
-    assert policy.availability_identity == AVAILABLE_SOURCE
-    assert quote["required_pressure"] == "normal"
     assert quote["evaluator_threads"] == 1
     assert quote["rms_rescale"] == 4
     assert quote["admission_eligible"] is False
-    assert "launch_available_bytes" not in quote
-    assert quote["unpriced"]
+    assert "minimum_launch_availability_bytes" not in quote
+    assert quote["blockers"]
 
-    prep, live = (quote["phases"][name] for name in ("preparation", "live"))
-    assert prep["generated_payload_bytes"] == 459_710_725
-    assert prep["estimated_peak_rss_bytes"] == 1_407_580_487
-    assert prep["availability_before_phase_bytes"] == 19_575_563_879
+    prep, live = (quote["phases"][name] for name in ("preparation", "live_through_assessment"))
+    assert prep["rss_owner_bytes"]["generated_encoding_split_and_replay"] == 459_710_725
+    assert prep["estimated_peak_rss_bytes"] == 1_160_667_399
     assert live["rss_basis_bytes"] == 5_624_561_664
-    assert live["generated_payload_bytes"] == 822_634_992
-    assert live["rss_margin_bytes"] == 1_620_187_772
-    assert live["estimated_peak_rss_bytes"] == 8_100_938_860
-    assert live["rss_room_bytes"] == 488_995_732
-    assert live["additional_rss_before_margin_bytes"] == 391_196_585
-    for phase in (prep, live):
-        assert phase["trained_staging_bytes"] == 32 << 20
-        assert phase["checkpoint_cache_bytes"] == 988_114_208
-        assert phase["availability_before_phase_bytes"] == (
-            policy.ongoing_available_bytes + phase["estimated_peak_rss_bytes"]
-            + phase["checkpoint_cache_bytes"] + phase["key_spool_cache_bytes"]
-        )
-    assert prep["key_spool_cache_bytes"] == 0
-    assert live["key_spool_cache_bytes"] == 64 << 20
-    assert quote["full_key_spool_cache_bytes"] == 2_793_406_464
-    assert quote["minimum_launch_availability_bytes"] == 26_336_031_116
-    assert quote["launch_shortfall_at_policy_floor_bytes"] == 566_227_340
-    assert quote["minimum_launch_with_full_key_cache_bytes"] == 29_062_328_716
+    owners = live["rss_owner_bytes"]
+    assert "ciphertext_spool_cache" not in owners
+    assert owners["plan_copies"] == 429_556_756
+    assert owners["trained_staging_allocator_retention"] == 32 << 20
+    assert live["estimated_peak_rss_bytes"] == quote["estimated_peak_rss_bytes"] == 6_093_826_448
+    assert quote["estimated_peak_rss_with_margin_bytes"] == 7_617_283_060
 
-    assert quote["client_comparison_bytes"] == {
+    comparison = quote["comparison_bytes_already_in_live_payload"]
+    assert comparison == {
         "ideal_terminals": 196_608,
         "delayed_clear_terminals": 196_608,
         "residual_center_and_enclosure": 294_912,
         "phase_assessment_workspace": 262_144,
         "aggregate_diagnostics_workspace": 8_192,
     }
-    assert quote["live_comparison_bytes_in_payload"] == 958_464
-    assert quote["client_reply_staging_bytes"]["assessment"] == 0
-    assert sum(quote["client_reply_staging_bytes"].values()) == 917_793
-    assert quote["generated_staged_disk_bytes"] == 3_196_592_446
-    assert quote["generated_scratch_reference_bytes"] == 3_196_690_749
-    assert quote["minimum_scratch_bytes"] == 3 << 30
-    assert quote["scratch_room_at_policy_floor_bytes"] == 24_534_723
+    assert owners["delayed_comparison_workspace"] == sum(comparison.values())
+    replies = quote["reply_staging_bytes_already_in_live_basis"]
+    assert replies["assessment"] == 0
+    assert sum(replies.values()) == 917_793
+    scratch = quote["scratch"]
+    assert scratch["key_spool_bytes"] == 2_793_406_464
+    assert scratch["estimated_peak_bytes"] == 3_196_592_446
+    assert scratch["estimated_peak_bytes"] == (
+        scratch["key_spool_bytes"] + scratch["provider_plan_limit_bytes"]
+        + scratch["client_fixture_limit_bytes"] + scratch["ciphertext_spool_peak_bytes"]
+    )
     assert "minimum_transfer_seconds" not in quote["transport"]
 
 
 def test_trained_k4_prices_same_wire_shape_on_hypothetical_wan(generated_k4):
     quote = ckks.trained_delayed_q54_feasibility(generated_k4, rms_rescale=4, wan=True)
-    prep, live = (quote["phases"][name] for name in ("preparation", "live"))
-    assert prep["estimated_peak_rss_bytes"] == 1_410_201_927
-    assert live["estimated_peak_rss_bytes"] == 8_103_560_300
-    assert live["rss_room_bytes"] == 486_374_292
-    assert live["additional_rss_before_margin_bytes"] == 389_099_433
-    assert quote["minimum_launch_availability_bytes"] == 26_338_652_556
-    assert quote["launch_shortfall_at_policy_floor_bytes"] == 568_848_780
-    assert quote["minimum_launch_with_full_key_cache_bytes"] == 29_064_950_156
-    assert quote["minimum_scratch_bytes"] == 3 << 30
+    assert quote["phases"]["preparation"]["estimated_peak_rss_bytes"] == 1_160_667_399 + (2 << 20)
+    assert quote["estimated_peak_rss_bytes"] == 6_093_826_448 + (2 << 20)
+    assert quote["scratch"]["estimated_peak_bytes"] == 3_196_592_446
     transport = quote["transport"]
     assert transport["conditions"]["download_mbps"] == 100
     assert transport["conditions"]["upload_mbps"] == 40

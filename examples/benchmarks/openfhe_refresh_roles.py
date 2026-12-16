@@ -110,9 +110,13 @@ def packed_refresh_memory_quote(fixture_bytes, plan_bytes, *, retained_bytes=0):
     return refresh_memory_quote(PACKED_REFRESH_RSS_BASIS, payload)
 
 
+def refresh_rss_margin(subtotal):
+    return (subtotal + 3) // 4
+
+
 def refresh_memory_quote(rss_basis, payload):
     subtotal = rss_basis + payload
-    peak = subtotal + (subtotal + 3) // 4
+    peak = subtotal + refresh_rss_margin(subtotal)
     if peak > REFRESH_RSS_CAP:
         raise ValueError("refresh memory estimate exceeds the 8 GiB sampled RSS cap")
     return {
