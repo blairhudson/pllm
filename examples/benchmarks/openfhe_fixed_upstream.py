@@ -142,6 +142,7 @@ _RESCALED_RMS_CLEAR = b"pllm/ckks-fixed-continuation-pre64-refined-rms-k4-genera
 _RESCALED_RMS_DESCRIPTOR_CLEAR = b"pllm/ckks-fixed-continuation-pre64-refined-rms-k4-descriptor-clear/v1\0"
 _SEALED_MANIFEST = b"pllm/ckks-fixed-continuation-pre64-sealed/v1\0"
 _RESCALED_RMS_SEALED = b"pllm/ckks-fixed-continuation-pre64-refined-rms-k4-generated-sealed/v1\0"
+_RESCALED_RMS_DESCRIPTOR_SEALED = b"pllm/ckks-fixed-continuation-pre64-refined-rms-k4-descriptor-sealed/v1\0"
 _GENERATED_OPERAND = "98777c568b7c4591dd096cb446e9146ece01736c301dabca8329977e03da3e41"
 _CLEAR_PLAN = "b61ff17a2185da3335d0d5cb2d53d4db49a14e5f498b15ab744148b1025cbaf0"
 _CLEAR_BYTES = 107_682_786
@@ -154,6 +155,16 @@ _RESCALED_RMS_PROVIDER_PIN = (107_290_886, "3081d61d21e1a61e657fb7646b489f9f95eb
                               "5fbca9e65fca10b78efd2cd6ab5c5c297c99cd5a74065704300edfac809e965c")
 # Operation count, packed bytes, and input SSA slots for input RMS and attention.
 _K4_PACKED_GEOMETRY = ((102, 721_598, 1), (143, 164_972, 3))
+# The descriptor profile shares K4 geometry, but has its own manifest and no generated content pins.
+_DESCRIPTOR_K4_CLEAR_BYTES = (
+    _RESCALED_RMS_CLEAR_BYTES - len(_RESCALED_RMS_CLEAR) + len(_RESCALED_RMS_DESCRIPTOR_CLEAR)
+)
+_DESCRIPTOR_K4_PROVIDER_BYTES = (
+    _DESCRIPTOR_K4_CLEAR_BYTES - len(_RESCALED_RMS_DESCRIPTOR_CLEAR) + len(_RESCALED_RMS_DESCRIPTOR_SEALED)
+    - len(TWO_DECODE_SHAPES) * _SLOT_BYTES
+)
+_DESCRIPTOR_K4_FIXTURE_BYTES = 2 * len(TWO_DECODE_SHAPES) * _SLOT_BYTES
+_K4_TAIL_RMS_BYTES, _K4_TAIL_SUFFIX_BYTES = 983_908, 688_294
 _CLIENT_PIN = (196_608, "98b0a0c200a8301320b6ac490215ce45548935d1f546d494f997a92df9038745",
                "ca44d0ca9cafeda3534c892b443357d6c311cab241dd7d460958f3e89e56d53c")
 _FRESH_TAIL_MANIFEST = b"pllm/ckks-generated-q54-fresh-tail/v1\0"
@@ -1251,9 +1262,56 @@ def _split_generated_candidate(candidate, *, rms_rescale=1):
         sealed_manifest, provider_pin = _SEALED_MANIFEST, _PROVIDER_PIN
     if candidate.tail_plan is None:
         raise ValueError("generated Q54 split requires the PRE64 tail")
+    provider, fixture = _split_q54_candidate(candidate, clear_manifest, sealed_manifest, _GENERATED_OPERAND)
+    return (_require_generated_payload(provider, provider_pin, "provider plan"),
+            _require_generated_payload(fixture, _CLIENT_PIN, "client fixture"))
 
-    # Walk the existing serializer's exact boundaries, with no search for
-    # repeated byte patterns in coefficient tables or in the skip data.
+
+def _split_descriptor_k4_candidate(candidate, staged, binding, skip, *, checked_clear_sha256):
+    """Split an already checked descriptor K4 candidate for private offline use.
+
+    Caller supplies the digest from its completed clear checks on the same
+    owned snapshot. This checks correspondence to that snapshot and digest;
+    it does not qualify the plan or authenticate checkpoint provenance.
+    """
+    wire = candidate.wire
+    if (type(wire) is not bytes or not wire.startswith(_RESCALED_RMS_DESCRIPTOR_CLEAR)
+            or len(wire) != _DESCRIPTOR_K4_CLEAR_BYTES or candidate.tail_plan is None):
+        raise ValueError("Q54 descriptor K4 clear manifest, extent or tail differs")
+    if type(checked_clear_sha256) is not str or sha256(wire).hexdigest() != checked_clear_sha256:
+        raise ValueError("Q54 descriptor K4 checked clear plan digest differs")
+    embeddings = _bind(staged, binding)[0]
+    if binding.sha256 == _GENERATED_OPERAND:
+        raise ValueError("Q54 descriptor K4 split cannot substitute the pinned generated operand")
+    if (type(skip) is not np.ndarray or skip.dtype != np.float32 or skip.shape != (len(POSITIONS), WIDTH)
+            or not np.array_equal(skip.astype("<f4", copy=False).view("<u4"), embeddings[:, :WIDTH].view("<u4"))):
+        raise ValueError("Q54 descriptor K4 independent skip differs from the bound operand")
+    if (type(candidate.embeddings) is not np.ndarray or candidate.embeddings.dtype != np.dtype("<f4")
+            or not np.array_equal(candidate.embeddings.view("<u4"), embeddings.view("<u4"))
+            or len(candidate.output) != 2 * FEATURES * WIDTH * 8
+            or tuple(len(rms) for rms, _ in candidate.tail_plan.rms) != (_K4_TAIL_RMS_BYTES,) * len(MIXED_PHASES)
+            or len(candidate.tail_plan.suffix) != _K4_TAIL_SUFFIX_BYTES):
+        raise ValueError("Q54 descriptor K4 embeddings, output or tail geometry differs")
+    (rms_ops, rms_bytes, _), (attention_ops, attention_bytes, _) = _K4_PACKED_GEOMETRY
+    for (rows, _), (_, rms, qkv, attention, phase_skip) in zip(TWO_DECODE_SHAPES, candidate.phases, strict=True):
+        if (any(type(part) is not bytes for part in (rms, qkv, attention, phase_skip))
+                or len(rms) != rms_bytes or unpack_from("<H", rms)[0] != rms_ops
+                or len(qkv) != (2 * TILE_WIDTH**2 * rows + 2 * SLOTS) * 8
+                or len(attention) != attention_bytes or unpack_from("<H", attention)[0] != attention_ops
+                or len(phase_skip) != _SLOT_BYTES):
+            raise ValueError("Q54 descriptor K4 packed phase geometry differs")
+    provider, fixture = _split_q54_candidate(
+        candidate, _RESCALED_RMS_DESCRIPTOR_CLEAR, _RESCALED_RMS_DESCRIPTOR_SEALED, binding.sha256,
+        expected_embeddings=embeddings,
+    )
+    if len(provider) != _DESCRIPTOR_K4_PROVIDER_BYTES or len(fixture) != _DESCRIPTOR_K4_FIXTURE_BYTES:
+        raise ValueError("Q54 descriptor K4 split extent differs")
+    return provider, fixture
+
+
+def _split_q54_candidate(candidate, clear_manifest, sealed_manifest, operand_sha256, *, expected_embeddings=None):
+    """Walk checked clear boundaries; borrow provider slices until the final join."""
+
     wire = memoryview(candidate.wire)
     start = cursor = len(clear_manifest)
     parts, fixture = [sealed_manifest], []
@@ -1261,30 +1319,40 @@ def _split_generated_candidate(candidate, *, rms_rescale=1):
     def consume(part):
         nonlocal cursor
         if type(part) is not bytes or wire[cursor:cursor + len(part)] != part:
-            raise ValueError("generated Q54 split wire parts differ")
+            raise ValueError("Q54 split wire parts differ")
         cursor += len(part)
 
-    consume(pack("<4H", Q, P, SCALE_BITS, 0) + bytes.fromhex(_GENERATED_OPERAND))
+    consume(pack("<4H", Q, P, SCALE_BITS, 0) + bytes.fromhex(operand_sha256))
     for ordinal, ((rows, prefix), (source, rms, qkv, attention, skip)) in enumerate(
         zip(TWO_DECODE_SHAPES, candidate.phases, strict=True)
     ):
         for part in (_phase_metadata(ordinal, rows, prefix), rms, qkv, attention):
             consume(part)
         if len(skip) != _SLOT_BYTES:
-            raise ValueError("generated Q54 skip boundary differs")
+            raise ValueError("Q54 skip boundary differs")
         parts.append(wire[start:cursor])
         consume(skip)
         start = cursor
-        fixture.extend((np.asarray(source, dtype="<f8").tobytes(), skip))
+        if expected_embeddings is None:
+            source_payload = np.asarray(source, dtype="<f8").tobytes()
+        else:
+            active = expected_embeddings[prefix - rows:prefix]
+            if (type(source) is not np.ndarray or source.dtype != np.dtype("<f8")
+                    or source.shape != (SLOTS,) or not source.flags.c_contiguous):
+                raise ValueError("Q54 descriptor K4 packed source geometry differs")
+            source_payload = memoryview(pack_rows(active)).cast("B")
+            if (memoryview(source).cast("B") != source_payload
+                    or skip != memoryview(_pack(active[:, :WIDTH]).astype("<f8", copy=False)).cast("B")):
+                raise ValueError("Q54 descriptor K4 packed source or skip differs")
+        fixture.extend((source_payload, skip))
     consume(candidate.output)
     for rms, _ in candidate.tail_plan.rms:
         consume(rms)
     consume(candidate.tail_plan.suffix)
     if cursor != len(wire):
-        raise ValueError("generated Q54 split wire extent differs")
+        raise ValueError("Q54 split wire extent differs")
     parts.append(wire[start:cursor])
-    return (_require_generated_payload(b"".join(parts), provider_pin, "provider plan"),
-            _require_generated_payload(b"".join(fixture), _CLIENT_PIN, "client fixture"))
+    return b"".join(parts), b"".join(fixture)
 
 
 def generated_k4_sealed_continuation():
