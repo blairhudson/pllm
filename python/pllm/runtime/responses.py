@@ -954,7 +954,10 @@ class _PreparedPromptUse(_PreparedInput):
         quarantine = self._close_quarantine
         if quarantine is not None and quarantine.disposition == "RELEASE_UNCONFIRMED":
             return quarantine.resolve(quarantine.restore(quarantine.blocked_view))
-        candidate = self._prepare_close_candidate(sys.exception())
+        entry = sys.exception()
+        # Generator.close() consumes GeneratorExit. Selecting the inherited
+        # unwind signal as primary would hide any failure retiring this seat.
+        candidate = self._prepare_close_candidate(None if type(entry) is GeneratorExit else entry)
         while True:
             claimed = candidate._capture(candidate._claim, self, candidate)
             if claimed.error is not None or claimed.value[0] != "DEFERRED":

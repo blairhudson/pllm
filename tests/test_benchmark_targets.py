@@ -786,22 +786,29 @@ def test_profile_only_client_rejects_ids_before_source_discovery(monkeypatch):
         client._prepared_rows_for_response("m", {"kind": "token_ids", "ids": [1]}, 1)
 
 
-def test_lease_owner_budget_rejects_before_callbacks_and_retires_empty_owner():
-    import threading
+def _test_execution_lease(experiment, *, validate=lambda **kwargs: None, tokenizer=None):
     from types import SimpleNamespace
-    from pllm.deployment.execution import ExecutionLease
+    from pllm.deployment.execution import ExecutionLease, _LEASE_KEY
+
+    return ExecutionLease(SimpleNamespace(experiment=experiment, validate=validate),
+        SimpleNamespace(backend="native", snapshot=None), lambda: 0, None, tokenizer, None,
+        _key=_LEASE_KEY)
+
+
+def test_lease_owner_budget_rejects_before_callbacks_and_retires_empty_owner(experiment):
     calls = []
-    lease = SimpleNamespace(_lock=threading.RLock(), _closed=False, _request_owner=None,
-        _request_busy=False, _client=None, _deferred=True, _state="pending", _requests=0,
-        _result=SimpleNamespace(experiment=SimpleNamespace(budget=SimpleNamespace(**_id_budget(inputs=1)))),
-        _check=lambda: calls.append("callback"))
+    lease = _test_execution_lease(experiment.with_params(budget__max_input_tokens=1),
+                                  validate=lambda **kwargs: calls.append("callback"))
+    reservation = lease._reserve_request()
+    assert calls == ["callback"] and lease._request_owner is reservation
+    calls.clear()
     body = {"model": "m", "input": {"kind": "token_ids", "ids": [1, 2]},
-            "budget": _id_budget(inputs=1000)}
+             "budget": _id_budget(inputs=1000)}
     with pytest.raises(ValueError, match="budget"):
-        ExecutionLease._prepare_admitted_request(lease, body)
+        lease._admit_request(body, reservation=reservation)
     assert calls == []
     assert lease._request_owner is None and lease._request_busy is False
-    assert lease._closed and lease._requests == 0
+    assert reservation._closed and lease._closed and lease._requests == 0
 
 
 def test_local_driver_uses_owned_runtime_not_http(monkeypatch):
@@ -972,65 +979,87 @@ def test_shared_finalizer_retires_sampler_before_staging_and_keeps_buffered_tps_
 
 
 @pytest.mark.parametrize("consume", [False, True])
-def test_active_id_lease_retains_context_until_actual_stream_retirement(consume):
+def test_active_id_lease_retains_context_until_actual_stream_retirement(experiment, monkeypatch, consume):
     from types import SimpleNamespace
     from pllm.deployment.execution import _LeaseResponses
     from pllm.runtime.client import ResponseStream
-    from pllm.runtime.responses import _prepare_prompt, _prepared_prompt_request
-    from pllm.runtime.prompt_input import admit_body
+    from pllm.runtime.responses import _prepared_prompt_request
+
     calls = []
-    body, admitted = admit_body({"model": "m", "input": {"kind": "token_ids", "ids": [1]}}, _id_budget())
-    prepared = _prepare_prompt(body, descriptor={"vocab_size": 8}, source=("source",),
-        tokenizer=SimpleNamespace(close=lambda: calls.append("tokenizer-close")), admitted_input=admitted)
+    lease, body = _active_id_lease(experiment, monkeypatch, calls)
+
     def events():
         assert _prepared_prompt_request.get() is prepared and not prepared._closed
         try:
             yield SimpleNamespace(type="response.completed", response={"id": "r"})
         finally:
             calls.append("unwind")
-    def finish(owner):
-        assert owner is prepared
-        calls.append("lease-retire")
-        owner.close_unclaimed()
+
     resource = SimpleNamespace(create=lambda **kwargs: ResponseStream(events(),
         close=lambda: calls.append("provider-close"), terminal=lambda response_id: calls.append("terminal")))
-    lease = SimpleNamespace(_admit_request=lambda kwargs: prepared, _finish_request_owner=finish)
-    stream = _LeaseResponses(lease, resource).create(**body, stream=True)
+    stream = _LeaseResponses(lease, resource).create(**body)
+    prepared = lease._request_owner
+    assert prepared in lease._request_reservations and lease._request_busy
     assert calls == [] and not prepared._closed and _prepared_prompt_request.get() is None
     if consume:
         assert next(stream).response["id"] == "r"
     stream.close()
-    assert prepared._closed and calls.count("lease-retire") == 1
-    assert calls.index("provider-close") < calls.index("lease-retire") < calls.index("tokenizer-close")
+    assert prepared._closed and lease._request_owner is None and not lease._request_busy
+    assert calls.count("provider-close") == calls.count("tokenizer-close") == 1
+    assert calls.index("provider-close") < calls.index("tokenizer-close")
     assert ("terminal" in calls) is consume
 
 
-def test_active_async_id_lease_retains_owner_until_async_stream_close():
+def _active_id_lease(experiment, monkeypatch, calls):
+    from types import SimpleNamespace
+
+    lease = _active_request_lease(experiment, monkeypatch,
+        tokenizer=lambda: SimpleNamespace(close=lambda: calls.append("tokenizer-close")))
+    return lease, {"model": "m", "input": {"kind": "token_ids", "ids": [1]}, "stream": True}
+
+
+def _active_request_lease(experiment, monkeypatch, *, tokenizer):
+    from types import SimpleNamespace
+    from pllm.runtime import responses
+
+    metadata = SimpleNamespace(tokenizer=tokenizer, tokenizer_descriptor={"vocab_size": 8},
+        manifest={}, original_config={}, source_lock_digest=None)
+    lease = _test_execution_lease(experiment, tokenizer=metadata)
+    monkeypatch.setattr(type(lease), "default_model", property(lambda self: "m"))
+    monkeypatch.setattr(responses, "_prompt_source", lambda *args: ("source",))
+    return lease
+
+
+def test_active_async_id_lease_retains_owner_until_async_stream_close(experiment, monkeypatch):
     import asyncio
     from types import SimpleNamespace
     from pllm.deployment.execution import _LeaseResponses
     from pllm.runtime.client import _OwnedAsyncResponseStream
-    from pllm.runtime.prompt_input import admit_body
-    from pllm.runtime.responses import _prepare_prompt
+    from pllm.runtime.responses import _prepared_prompt_request
+
     calls = []
-    body, admitted = admit_body({"model": "m", "input": {"kind": "token_ids", "ids": [1]}}, _id_budget())
-    prepared = _prepare_prompt(body, descriptor={"vocab_size": 8}, source=("source",),
-        tokenizer=SimpleNamespace(close=lambda: calls.append("tokenizer-close")), admitted_input=admitted)
+    lease, body = _active_id_lease(experiment, monkeypatch, calls)
+
     async def events():
         yield SimpleNamespace(type="response.completed", response={"id": "r"})
+
     async def provider_close():
         calls.append("provider-close")
+
     async def create(**kwargs):
+        assert _prepared_prompt_request.get() is lease._request_owner
         return _OwnedAsyncResponseStream(events(), provider_close, lambda: calls.append("cancel"))
-    def finish(owner):
-        calls.append("lease-retire")
-        owner.close_unclaimed()
-    lease = SimpleNamespace(_admit_request=lambda kwargs: prepared, _finish_request_owner=finish)
+
     async def check():
-        stream = await _LeaseResponses(lease, SimpleNamespace(create=create)).create(**body, stream=True)
+        stream = await _LeaseResponses(lease, SimpleNamespace(create=create)).create(**body)
+        prepared = lease._request_owner
+        assert prepared in lease._request_reservations and lease._request_busy
         assert calls == [] and not prepared._closed
         await stream.aclose()
-        assert prepared._closed and calls.index("provider-close") < calls.index("lease-retire")
+        assert prepared._closed and lease._request_owner is None and not lease._request_busy
+        assert calls.count("provider-close") == calls.count("tokenizer-close") == 1
+        assert calls.index("provider-close") < calls.index("tokenizer-close")
+
     asyncio.run(check())
 
 
@@ -1222,23 +1251,26 @@ def test_existing_prepared_attempt_burns_on_call_time_admission_failure(experime
 
 
 def test_direct_stream_create_captures_ids_and_metadata_before_first_next(experiment, monkeypatch):
+    from contextlib import nullcontext
     import threading
-    import weakref
     from types import SimpleNamespace
     from pllm.runtime.client import RuntimeClient
     from pllm.runtime import response_execution
     client = RuntimeClient.__new__(RuntimeClient)
     client._activity_lock, client._token_input_requests = threading.RLock(), 0
     client._closing, client._token_input_pending = False, set()
-    client._input_events, client._deliveries = set(), weakref.WeakSet()
+    client._input_events = set()
+    client._initialize_deliveries()
     client._input_experiment, client._experiment_budget = experiment, experiment.budget
-    client.experiment, client.decode_cache = SimpleNamespace(model="m"), None
+    client.experiment, client.decode_cache, client._prepared_queue = SimpleNamespace(model="m"), None, None
+    client._begin_foreground = client._end_foreground = lambda: None
+    client.tokenizer_scope = nullcontext
     previews, observed = [], []
     monkeypatch.setattr(response_execution, "preflight_token_source", lambda owner, inputs: previews.append(inputs[0]["ids"]))
     def events(body):
         observed.append(body)
         yield SimpleNamespace(type="response.output_text.delta", delta="π")
-    client.events = events
+    client._events = events
     raw = {"kind": "token_ids", "ids": [1, 7]}
     metadata = {"label": "original"}
     stream = client.create({"model": "m", "input": raw, "metadata": metadata, "stream": True,
@@ -1250,6 +1282,8 @@ def test_direct_stream_create_captures_ids_and_metadata_before_first_next(experi
     assert observed[0]["input"]["ids"] is previews[0]
     assert observed[0]["metadata"] == {"label": "original"}
     stream.close()
+    assert stream._closed and not client._input_events and not client._token_input_pending
+    assert client._token_input_requests == 1
 
 
 @pytest.mark.parametrize("mutation", ["experiment", "source"])
@@ -1538,22 +1572,22 @@ def test_token_source_preview_precedes_target_memory_admission(experiment, tmp_p
 
 
 def test_changed_selected_lease_identity_rejects_before_body_mutation_or_callbacks(experiment, tmp_path):
-    import threading
-    from types import SimpleNamespace
-    from pllm.deployment.execution import ExecutionLease
     from pllm.runtime.prompt_input import admit_input, bind_input, input_binding_scope
     admitted = admit_input({"kind": "token_ids", "ids": [1]}, experiment.budget)
     selected = experiment.with_params(deployment__root=str(tmp_path / "worker"))
     binding = bind_input(experiment, selected, admitted)
     changed = selected.with_params(deployment__root=str(tmp_path / "different"))
-    lease = SimpleNamespace(_lock=threading.RLock(), _closed=False, _request_owner=None,
-        _request_busy=False, _client=None, _deferred=True, _state="pending", _requests=0,
-        _result=SimpleNamespace(experiment=changed), _check=lambda: pytest.fail("callback preceded identity admission"))
+    calls = []
+    lease = _test_execution_lease(changed, validate=lambda **kwargs: calls.append("callback"))
+    reservation = lease._reserve_request()
+    assert calls == ["callback"] and lease._request_owner is reservation
+    calls.clear()
     body = {"model": "m", "input": admitted}
     with input_binding_scope(binding), pytest.raises(ValueError, match="association"):
-        ExecutionLease._prepare_admitted_request(lease, body)
+        lease._admit_request(body, reservation=reservation)
     assert body == {"model": "m", "input": admitted} and body["input"] is admitted
-    assert lease._request_owner is None and lease._requests == 0
+    assert calls == [] and lease._request_owner is None and not lease._request_busy
+    assert reservation._closed and lease._closed and lease._requests == 0
 
 
 @pytest.mark.parametrize("resource_path", [False, True])
@@ -1817,14 +1851,37 @@ def test_late_startup_preview_change_blocks_every_subsequent_material_step(monke
         runtime._temporary.cleanup()
 
 
-def _prepared_sdk_harness(experiment, monkeypatch, *, ids=(1, 7), vocab_size=8, max_output_tokens=2):
-    """Real SDK/attachment/consume/transformer path; only material backend stubbed."""
+def _prepared_sdk_core(experiment, monkeypatch):
     import threading
-    import weakref
     from contextlib import nullcontext
     from types import SimpleNamespace
-    from pllm.runtime import client as sdk, responses, response_execution
+    from pllm.runtime import client as sdk, response_execution
+
+    core = sdk.RuntimeClient.__new__(sdk.RuntimeClient)
+    core._activity_lock, core._token_input_requests = threading.RLock(), 0
+    core._closing, core._token_input_pending = False, set()
+    core._input_events = set()
+    core._initialize_deliveries()
+    core._input_experiment, core._experiment_budget = experiment, experiment.budget
+    core.experiment, core.decode_cache, core._prepared_queue = SimpleNamespace(model="m"), None, None
+    core._private_boundary, core.histories = False, {}
+    core._begin_foreground = core._end_foreground = lambda: None
+    core.tokenizer_scope = nullcontext
+    core._response_cache_lock, core._decode_publications = threading.RLock(), {}
+    core._decode_pending_responses, core._pending_response_store = set(), {}
+    core._token_input_source = lambda model, value: ("source",)
+    core._model_manifest = lambda *a, **k: {"metadata": {"client_runtime": "masked_transformer_v1"}}
+    core._transformer_state = lambda *a: None
+    monkeypatch.setattr(response_execution, "preflight_token_source", lambda *a: None)
+    return core
+
+
+def _prepared_sdk_harness(experiment, monkeypatch, *, ids=(1, 7), vocab_size=8, max_output_tokens=2):
+    """Real SDK/attachment/consume/transformer path; only material backend stubbed."""
+    from types import SimpleNamespace
+    from pllm.runtime import client as sdk, responses
     from pllm.runtime.prompt_input import admit_body
+
     calls = []
     body, admitted = admit_body({"model": "m", "input": {"kind": "token_ids", "ids": list(ids)},
         "max_output_tokens": max_output_tokens, "stream": True}, experiment.budget)
@@ -1842,21 +1899,7 @@ def _prepared_sdk_harness(experiment, monkeypatch, *, ids=(1, 7), vocab_size=8, 
         calls.append("consume")
         return consume(*args, **kwargs)
     monkeypatch.setattr(prepared, "consume", counted_consume)
-    core = sdk.RuntimeClient.__new__(sdk.RuntimeClient)
-    core._activity_lock, core._token_input_requests = threading.RLock(), 0
-    core._closing, core._token_input_pending = False, set()
-    core._input_events, core._deliveries = set(), weakref.WeakSet()
-    core._input_experiment, core._experiment_budget = experiment, experiment.budget
-    core.experiment, core.decode_cache, core._prepared_queue = SimpleNamespace(model="m"), None, None
-    core._private_boundary, core.histories = False, {}
-    core._begin_foreground = core._end_foreground = lambda: None
-    core.tokenizer_scope = nullcontext
-    core._response_cache_lock, core._decode_publications = threading.RLock(), {}
-    core._decode_pending_responses, core._pending_response_store = set(), {}
-    core._token_input_source = lambda model, value: ("source",)
-    core._model_manifest = lambda *a, **k: {"metadata": {"client_runtime": "masked_transformer_v1"}}
-    core._transformer_state = lambda *a: None
-    monkeypatch.setattr(response_execution, "preflight_token_source", lambda *a: None)
+    core = _prepared_sdk_core(experiment, monkeypatch)
     def material(body, messages, descriptor, *, cleanup, admitted_prompt, **kwargs):
         assert admitted_prompt[1] is admitted["ids"] and admitted_prompt[2] is prepared
         assert responses._prepared_prompt_request.get() is prepared
@@ -1924,80 +1967,129 @@ def _assert_real_lease_floor(experiment, monkeypatch, *, scenario, async_deliver
     from types import SimpleNamespace
     from pllm.deployment import resources
     from pllm.deployment.execution import _LeaseResponses
-    from pllm.runtime import client as sdk
-    core, body, prepared, admitted, calls = _prepared_sdk_harness(experiment, monkeypatch)
+    from pllm.runtime import client as sdk, responses
+    from pllm.runtime.prepared_queue import prepared_cancellation
+    from pllm.runtime.prompt_input import admit_body
+
+    core = _prepared_sdk_core(experiment, monkeypatch)
+    body, admitted = admit_body({"model": "m", "input": {"kind": "token_ids", "ids": [1, 7]},
+        "max_output_tokens": 2, "stream": True}, experiment.budget)
+    calls = []
+    provider_failures = []
     capacity = resources._ClientCapacity()
     monkeypatch.setattr(capacity, "observe", lambda: resources.ClientResources(1, 1 << 30, 1, 0,
         sum(capacity._owners.values())))
     monkeypatch.setattr(resources, "_capacity", capacity)
-    prepared._reserve_metadata(65536)
-    floor = prepared._metadata_owner
-    ledger_token = floor._token
-    assert capacity._owners[ledger_token] == 65536
+    prepared = floor = ledger_token = None
     failing = True
+    close_error = "provider retirement failed"
+    producer_cancel = asyncio.CancelledError("provider saw the cancellation signal")
+
     def close_provider():
+        charged()
         reject = failing and (not automatic_success or calls.count("provider-fail") == 0)
         calls.append("provider-fail" if reject else "provider-closed")
         if reject:
-            raise RuntimeError("provider retirement failed")
-    prepared._tokenizer.close = close_provider
-    real_refund = floor.close
-    def refund():
-        assert "provider-closed" in calls
-        real_refund()
-        calls.append("refund")
-    monkeypatch.setattr(floor, "close", refund)
-    lease = SimpleNamespace(_admit_request=lambda kwargs: prepared,
-        _finish_request_owner=lambda owner: (calls.append("lease-retire"), owner.close_unclaimed()))
+            failure = RuntimeError(close_error)
+            provider_failures.append(failure)
+            raise failure
+
+    def tokenizer():
+        nonlocal prepared, floor, ledger_token
+        prepared = lease._request_owner
+        assert prepared in lease._request_reservations and lease._request_busy
+        prepared._reserve_metadata(65536)
+        floor = prepared._metadata_owner
+        ledger_token = floor._token
+        real_refund = floor.close
+
+        def refund():
+            assert "provider-closed" in calls
+            real_refund()
+            calls.append("refund")
+
+        monkeypatch.setattr(floor, "close", refund)
+        return SimpleNamespace(close=close_provider)
+
+    lease = _active_request_lease(experiment, monkeypatch, tokenizer=tokenizer)
     resource = _LeaseResponses(lease, sdk.ResponsesResource(core))
     entered = threading.Event()
-    if scenario == "cancel":
-        from pllm.runtime.prepared_queue import prepared_cancellation
-        def cancellable_material(*args, **kwargs):
-            yield sdk.ResponseEvent.from_dict({"type": "response.output_text.delta", "delta": "x"})
+
+    def material(body, messages, descriptor, *, admitted_prompt, **kwargs):
+        assert admitted_prompt[1] is admitted["ids"] and admitted_prompt[2] is prepared
+        assert responses._prepared_prompt_request.get() is prepared
+        yield sdk.ResponseEvent.from_dict({"type": "response.output_text.delta", "delta": "x"})
+        if scenario == "cancel":
             entered.set()
             assert prepared_cancellation.get().event.wait(5)
-            raise asyncio.CancelledError()
-        core._owned_transformer_events = cancellable_material
+            raise producer_cancel
+
+    core._owned_transformer_events = material
+
     def charged():
         assert capacity._owners[ledger_token] == 65536
         assert prepared._metadata_owner is floor and not prepared._closed
+        assert lease._request_owner is prepared and lease._request_busy
         assert "refund" not in calls
+
     if async_delivery:
         async def check():
             nonlocal failing
-            stream = await sdk.AsyncResponsesResource(resource).create(**body)
+            adapter = sdk.AsyncResponsesResource(resource)
+            stream = await adapter.create(**body)
+            charged()
             if scenario != "never":
-                await stream.__anext__()
+                assert (await stream.__anext__()).delta == "x"
             if scenario == "cancel":
                 pending = asyncio.create_task(stream.__anext__())
                 assert await asyncio.to_thread(entered.wait, 5)
-                pending.cancel()
-                with pytest.raises(asyncio.CancelledError):
+                pending.cancel("caller cancelled stream read")
+                with pytest.raises(BaseExceptionGroup, match="control-flow collision") as cancelled:
                     await pending
-            # Fail EVERY automatic close, including both async adapter attempts.
-            with pytest.raises(BaseException):
+                cancellations, cleanup = cancelled.value.split(asyncio.CancelledError)
+                assert any(error is producer_cancel for error in cancellations.exceptions)
+                assert any(str(error) == "caller cancelled stream read" for error in cancellations.exceptions)
+                assert cleanup is not None and all(type(error) is RuntimeError and str(error) == close_error
+                                                   for error in cleanup.exceptions)
+                charged()
+            with pytest.raises(RuntimeError, match=close_error) as first_close:
                 await stream.aclose()
             if automatic_success:
-                # The second automatic attempt really closed the provider: a
-                # refund is legal even though the first close error still escapes.
+                # Fallback retired the prepared input, but the failed delivery
+                # generation still needs an explicit close retry.
+                assert first_close.value is provider_failures[0]
+                assert calls == ["provider-fail", "provider-closed", "refund"]
                 assert ledger_token not in capacity._owners and prepared._closed
-                return
-            charged()
-            failing = False
+                assert resource._delivery_resources_pending()
+            else:
+                charged()
+                failing = False
+            # Retry finishes delivery retirement and reports the earlier
+            # failure. The next close acknowledges completed retirement.
+            with pytest.raises(RuntimeError, match=close_error) as retry:
+                await stream.aclose()
+            if automatic_success:
+                assert retry.value is first_close.value
+            assert prepared._closed and ledger_token not in capacity._owners
+            assert lease._request_owner is None and not resource._delivery_resources_pending()
             await stream.aclose()
+            assert not adapter._deliveries and not adapter._failed_deliveries
         asyncio.run(check())
     else:
         stream = resource.create(**body)
+        charged()
         if scenario != "never":
-            next(stream)
-        with pytest.raises(RuntimeError):
+            assert next(stream).delta == "x"
+        with pytest.raises(RuntimeError, match=close_error):
             stream.close()
         charged()
         failing = False
         stream.close()
     assert ledger_token not in capacity._owners and floor._closed and prepared._closed
     assert calls.index("refund") > calls.index("provider-closed")
+    assert calls.count("refund") == 1
+    assert lease._requests == 1 and lease._request_owner is None and not lease._request_busy
+    assert not core._input_events and not resource._delivery_resources_pending()
 
 
 def test_actual_async_adapter_cancel_keeps_real_lease_reservation_until_provider_closes(experiment, monkeypatch):
