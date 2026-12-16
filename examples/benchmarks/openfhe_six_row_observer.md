@@ -426,9 +426,9 @@ independent of K4 geometry.
 | --- | ---: | ---: | ---: | ---: |
 | Checkpoint verification | 824,564,480 | 988,114,208 | 2.69 GiB | 65 MiB |
 | Offline clear replay | 1,450,834,250 | 988,114,208 | 3.27 GiB | 648 MiB |
-| Serial encrypted comparison (planning only) | 7,618,593,785 | 4,276,784,775 | 12.08 GiB | Pending |
+| Serial encrypted comparison | 7,618,593,785 | 4,276,784,775 | 12.08 GiB | 4.99 GiB sampled aggregate |
 
-Local Darwin measurements used `/usr/bin/time -l` in separate processes
+The first two local Darwin measurements used `/usr/bin/time -l` in separate processes
 with `OPENBLAS_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS` and `OMP_NUM_THREADS`
 set to 1. The pinned Qwen2.5-0.5B-Instruct layer-0 replay passed all six
 rows and 24,576 slots, with maximum residual L2 upper bound `8.131e-8`
@@ -442,7 +442,7 @@ provider plan, keeps the 196,608-byte client fixture with private references,
 then consumes the comparison before publishing aggregates. The dry-run
 estimate includes the split and 25% margin. No native role runs in this check.
 
-### Serial trained K4 handoff (qualification pending)
+### Serial trained K4 handoff
 
 The serial supervisor prices the fixed geometry before constructing the
 generated candidate. It rejects any difference from the sealed estimate
@@ -469,6 +469,41 @@ The serial estimate includes 1 MiB for both launch pipes. With 25% margin
 it totals 7,618,593,785 bytes of process RSS. Scratch payload peaks at an
 estimated 3,196,592,447 bytes; require 3 GiB free after staging. Neither
 the estimate nor the test process peak measures encrypted role high-water.
+
+### Local serial PRE64 result: trained numerical failure
+
+One generated control and one pinned Qwen2.5-0.5B-Instruct layer-0
+comparison used the same serial OpenFHE probe, 4/1/1 rows, one evaluator
+thread and local transport. The supervisor at `19b36a9e` accepted the
+generated control's sampled peak. Both runs checked six residual rows and
+24,576 terminal slots. Role times exclude preparation (3.58 s trained);
+the 2,700 s deadline covers the full comparison.
+
+| Measurement | Generated | Trained | Limit |
+| --- | ---: | ---: | ---: |
+| Role elapsed (s) | 1,287.19 | 1,283.10 | — |
+| Sampled aggregate RSS (bytes) | 5,617,041,408 | 5,356,634,112 | 8 GiB |
+| Maximum residual L2 upper bound | 8.270e-9 | 1.875e-6 | < 0.001 |
+| Maximum RMS row relative L2 | 4.122e-8 | **1.372e-5** | ≤ 1e-7 |
+| Maximum absolute RMS padding | 3.997e-8 | **5.835e-7** | ≤ 1e-7 |
+| Maximum absolute MLP error, all slots | 1.742e-7 | 7.575e-7 | ≤ 5e-5 |
+
+Error maxima rounded up. Both resource monitors reported zero swap and
+swapout growth and no cleanup errors. Trained launch had 17,081,466,880
+bytes available; sampled availability stayed at or above 12,510,543,872
+bytes. Sampled RSS fit even the 6,094,875,028-byte pre-margin estimate.
+The 100 ms samples exclude filesystem cache and can miss short peaks.
+
+The trained clear replay passed (maximum RMS row relative L2 `3.567e-8`,
+rounded up). Encrypted RMS failed on **all six rows**, with the largest
+errors at positions 0, 4 and 5, the first packed column of each phase.
+Against clear replay, over 97% of the squared RMS error at each of those
+positions was orthogonal to the reference. A scalar gain correction alone
+cannot close that gap. RMS padding failed in every phase; MLP padding
+passed. Padding RMS in columns 4–31 was 0.95–1.32 times the estimated
+injected real-slot decode noise. This comparison does not isolate the
+source of active-row error. The trained comparison returned
+`comparison_pass=false`; the scoped invocation is spent.
 
 ### Remaining integration and release gates
 
