@@ -120,14 +120,14 @@ def test_trained_k4_prices_process_owners_and_staged_disk(generated_k4):
 
     prep, live = (quote["phases"][name] for name in ("preparation", "live_through_assessment"))
     assert prep["rss_owner_bytes"]["generated_encoding_split_and_replay"] == 459_710_725
-    assert prep["estimated_peak_rss_bytes"] == 1_160_667_399
+    assert prep["estimated_peak_rss_bytes"] == 1_160_667_400
     assert live["rss_basis_bytes"] == 5_624_561_664
     owners = live["rss_owner_bytes"]
     assert "ciphertext_spool_cache" not in owners
-    assert owners["plan_copies"] == 429_556_756
+    assert owners["plan_copies"] == 4 * upstream._DESCRIPTOR_K4_CLEAR_BYTES
     assert owners["trained_staging_allocator_retention"] == 32 << 20
-    assert live["estimated_peak_rss_bytes"] == quote["estimated_peak_rss_bytes"] == 6_093_826_448
-    assert quote["estimated_peak_rss_with_margin_bytes"] == 7_617_283_060
+    assert live["estimated_peak_rss_bytes"] == quote["estimated_peak_rss_bytes"] == 6_093_826_452
+    assert quote["estimated_peak_rss_with_margin_bytes"] == 7_617_283_065
 
     comparison = quote["comparison_bytes_already_in_live_payload"]
     assert comparison == {
@@ -143,7 +143,7 @@ def test_trained_k4_prices_process_owners_and_staged_disk(generated_k4):
     assert sum(replies.values()) == 917_793
     scratch = quote["scratch"]
     assert scratch["key_spool_bytes"] == 2_793_406_464
-    assert scratch["estimated_peak_bytes"] == 3_196_592_446
+    assert scratch["estimated_peak_bytes"] == 3_196_592_447
     assert scratch["estimated_peak_bytes"] == (
         scratch["key_spool_bytes"] + scratch["provider_plan_limit_bytes"]
         + scratch["client_fixture_limit_bytes"] + scratch["ciphertext_spool_peak_bytes"]
@@ -153,9 +153,9 @@ def test_trained_k4_prices_process_owners_and_staged_disk(generated_k4):
 
 def test_trained_k4_prices_same_wire_shape_on_hypothetical_wan(generated_k4):
     quote = ckks.trained_delayed_q54_feasibility(generated_k4, rms_rescale=4, wan=True)
-    assert quote["phases"]["preparation"]["estimated_peak_rss_bytes"] == 1_160_667_399 + (2 << 20)
-    assert quote["estimated_peak_rss_bytes"] == 6_093_826_448 + (2 << 20)
-    assert quote["scratch"]["estimated_peak_bytes"] == 3_196_592_446
+    assert quote["phases"]["preparation"]["estimated_peak_rss_bytes"] == 1_160_667_400 + (2 << 20)
+    assert quote["estimated_peak_rss_bytes"] == 6_093_826_452 + (2 << 20)
+    assert quote["scratch"]["estimated_peak_bytes"] == 3_196_592_447
     transport = quote["transport"]
     assert transport["conditions"]["download_mbps"] == 100
     assert transport["conditions"]["upload_mbps"] == 40

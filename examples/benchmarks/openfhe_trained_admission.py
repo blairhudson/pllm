@@ -59,14 +59,21 @@ def trained_k4_clear_quote(*, wan=False):
         raise ValueError("trained K4 phase geometry is unpriced")
     if type(wan) is not bool:
         raise ValueError("trained K4 WAN selection requires a boolean")
-    preparation = upstream._delayed_preparation_quote(wan=wan, rms_rescale=4)["memory"]
+    preparation = upstream._delayed_preparation_quote(wan=wan, rms_rescale=4)
     checkpoint_owners = _checkpoint_owners()
     staging = ckks.TRAINED_STAGING_ALLOWANCE
     if sum(checkpoint_owners.values()) > staging:
         raise ValueError("trained K4 checkpoint owners exceed the trained staging allowance")
 
-    fixture_bytes = upstream._CLIENT_PIN[0]
-    clear_growth = max(0, len(upstream._RESCALED_RMS_DESCRIPTOR_CLEAR) - len(upstream._RESCALED_RMS_CLEAR))
+    fixture_bytes = upstream._DESCRIPTOR_K4_FIXTURE_BYTES
+    # The split rebinds one FP32 snapshot and hashes one tensor at a time.
+    # Existing operand staging covers both the snapshot and largest Q matrix.
+    split_workspace = checkpoint_owners["retained_fp32_slices"] + 4 * ckks.WIDTH * ckks.HIDDEN
+    if (split_workspace > preparation["operand_staging_bytes"]
+            or fixture_bytes != upstream._CLIENT_PIN[0]):
+        raise ValueError("trained K4 descriptor split exceeds the reviewed staging geometry")
+    clear_growth = upstream._DESCRIPTOR_K4_CLEAR_BYTES - upstream._RESCALED_RMS_CLEAR_BYTES
+    provider_growth = upstream._DESCRIPTOR_K4_PROVIDER_BYTES - upstream._RESCALED_RMS_PROVIDER_PIN[0]
     comparison = upstream._delayed_comparison_buffers()
     retained = {key: comparison[key] for key in _RETAINED_COMPARISON}
     # _prepare_k4_comparison returns an immutable fixture and private ideal/
@@ -79,13 +86,13 @@ def trained_k4_clear_quote(*, wan=False):
     }
     phases = {
         "checkpoint": _phase(ckks.GENERATED_PLAN_RSS_BYTES, checkpoint_owners),
-        "preparation": _phase(preparation["rss_basis_bytes"], {
-            "generated_encoding_split_and_replay": preparation["payload_allowance_bytes"],
+        "preparation": _phase(preparation["memory"]["rss_basis_bytes"], {
+            "generated_encoding_split_and_replay": preparation["memory"]["payload_allowance_bytes"],
             "trained_slice_and_snapshot_allowance": staging,
             # Ordinary and delayed replays overlap their references; descriptor
             # replay adds semantic-cut/tail interval and coefficient screening.
             "descriptor_semantic_cut_and_replay_allowance": _DESCRIPTOR_REPLAY_WORKSPACE,
-            "descriptor_clear_manifest_growth_two_copies": 2 * clear_growth,
+            "descriptor_manifest_growth_two_clear_one_provider": 2 * clear_growth + provider_growth,
             "binding_and_report": handoff["binding_and_report"],
         }),
         "handoff": _phase(ckks.GENERATED_PLAN_RSS_BYTES, {
@@ -132,6 +139,13 @@ def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=
     if (sum(live_owners.values()) != live["payload_allowance_bytes"]
             or live_owners.pop("ciphertext_spool_cache") != sum(baseline["ciphertext_spools"].values())):
         raise ValueError("generated K4 spool and payload accounting differ")
+    # Preserve the generated quote's conservative full-clear budget for each
+    # parent, read, stream and decoded copy, using the descriptor wire size.
+    copies = baseline["plan_copy_bytes"]
+    if (sum(copies.values()) != live_owners["plan_copies"]
+            or set(copies.values()) != {upstream._RESCALED_RMS_CLEAR_BYTES}):
+        raise ValueError("generated K4 plan copy accounting differs")
+    live_owners["plan_copies"] = len(copies) * upstream._DESCRIPTOR_K4_CLEAR_BYTES
     handoff = phases["handoff"]["rss_owner_bytes"].copy()
     staging = handoff.pop("trained_staging_allocator_retention")
     phases["live_through_assessment"] = _phase(live["rss_basis_bytes"], {
@@ -157,14 +171,14 @@ def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=
         "reply_staging_bytes_already_in_live_basis": baseline["client_reply_staging_bytes"],
         "estimated_peak_rss_bytes": peak["estimated_peak_rss_bytes"],
         "estimated_peak_rss_with_margin_bytes": peak["estimated_peak_rss_with_margin_bytes"],
-        # Same sealed files and close-before-reuse cadence; the descriptor
-        # grows only the in-memory clear manifest.
+        # Disk holds the sealed provider plan, never the clear wire.
         "scratch": {
             "key_spool_bytes": baseline["key_spool"]["coefficient_bytes_on_disk"],
-            "provider_plan_limit_bytes": upstream._RESCALED_RMS_PROVIDER_PIN[0],
+            "provider_plan_limit_bytes": upstream._DESCRIPTOR_K4_PROVIDER_BYTES,
             "client_fixture_limit_bytes": handoff["client_fixture"],
             "ciphertext_spool_peak_bytes": baseline["ciphertext_spool_live_peak"],
-            "estimated_peak_bytes": baseline["disk_bytes"],
+            "estimated_peak_bytes": (baseline["disk_bytes"] - upstream._RESCALED_RMS_PROVIDER_PIN[0]
+                                     + upstream._DESCRIPTOR_K4_PROVIDER_BYTES),
         },
         "transport": {
             **baseline["transport"],
@@ -173,10 +187,10 @@ def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=
             "excluded": ("checkpoint reads", "local plan and fixture", "local decoded result", "protocol changes"),
         },
         "blockers": (
-            "Bind the supervised descriptor source, operand digest, and independent skip before clear replay.",
+            "Supply an independently authenticated operand digest for the supervised checkpoint replay.",
             "Qualify descriptor replay allocation/metadata high-water and prove preparation retirement; "
             "no retained clear wire, candidate, provider bytes, checkpoint handles, or operand snapshots at live launch.",
-            "Bind the trained provider/fixture byte limits and role identity without using generated pins as provenance.",
+            "Bind the checked descriptor split to a trained native parser and one-use role identity.",
             "Qualify trained native ownership, scratch/cache and reply custody through cleanup, and numeric/security parity.",
             "Any changed framing, extra artifact copies, optional envelopes, or unverified lifetimes require repricing.",
             *baseline["unpriced"],

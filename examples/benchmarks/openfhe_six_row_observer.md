@@ -385,6 +385,31 @@ clear-plan digest identifies that baseline, while the supervisor must bind
 the actual arm's arithmetic and session. A frame's numeric assessment does
 not establish its origin or authorize publication.
 
+### Supervised offline K4 replay
+
+Preview the layer-0 PRE64 4/1/1 check from the checkout, without opening a
+snapshot or building a plan:
+
+```sh
+PYTHONPATH=python .venv/bin/python -m pllm benchmark check \
+  examples.benchmarks.openfhe_trained_comparison:local_clear_checks \
+  --factory --trust-python --dry-run --format json
+```
+
+The supervised check needs `PLLM_K4_SNAPSHOT` (absolute revision directory)
+and `PLLM_K4_SOURCE_SHA256` (independently authenticated
+`descriptor_operand_digest` for the 13 ordered FP32 arrays and fixed metadata).
+The [source lock](../../docs/evidence/orthogonal-frontier-qwen25-source-lock.json)
+pins the config and shard for independent preparation. Neither file hash is
+the operand digest. The check cannot establish its own expected digest.
+
+After six residual rows and 24,576 terminal slots pass clear replay, the
+split verifies the exact clear wire against the replay digest and rechecks
+the operand and independent skip. The offline check drops the 107,290,887-byte
+provider plan, keeps the 196,608-byte client fixture with private references,
+then consumes the comparison before publishing aggregates. The dry-run
+estimate includes the split and 25% margin. No native role runs in this check.
+
 ### Remaining integration and release gates
 
 - Bind the delayed RMS route and the comparator to the same frozen source,

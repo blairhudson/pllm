@@ -27,7 +27,11 @@ def tiny_generated_shape(monkeypatch):
             "disk_bytes": 3_196_592_446,
             "ciphertext_spool_live_peak": 295_698_488,
             "ciphertext_spools": {"raw_kv": 144_703_504, "residual": 41_943_048, "replies": 201_326_664},
-            "allowance_bytes": {"process_buffers": 434_661_776, "ciphertext_spool_cache": 387_973_216},
+            "plan_copy_bytes": dict.fromkeys(
+                ("parent_payload", "native_read_buffer", "native_stream", "decoded_tables"), 107_389_189,
+            ),
+            "allowance_bytes": {"plan_copies": 429_556_756, "process_buffers": 5_105_020,
+                                "ciphertext_spool_cache": 387_973_216},
             "client_comparison_bytes": upstream._delayed_comparison_buffers(),
             "client_reply_staging_bytes": _q54_reply_staging(_q54_result_layout(_GENERATED_Q54_K4_PRE64_MODE)[1], 0),
             "transport": {
@@ -56,6 +60,7 @@ def test_local_quote_prices_checkpoint_handoff_and_live_owners(tiny_generated_sh
     assert checkpoint["rss_owner_bytes"]["fp32_conversion"] == 2_490_368
     assert sum(checkpoint["rss_owner_bytes"].values()) < 32 << 20
     assert prep["rss_owner_bytes"]["descriptor_semantic_cut_and_replay_allowance"] == 32 << 20
+    assert prep["rss_owner_bytes"]["descriptor_manifest_growth_two_clear_one_provider"] == 3
     assert handoff["rss_owner_bytes"] == {
         **quote["retained_handoff_bytes"], "trained_staging_allocator_retention": 32 << 20,
     }
@@ -67,12 +72,13 @@ def test_local_quote_prices_checkpoint_handoff_and_live_owners(tiny_generated_sh
         "binding_and_report": 1 << 20,
     }
     assert live["rss_owner_bytes"] == {
-        "process_buffers": 434_661_776,
+        "plan_copies": 429_556_760,
+        "process_buffers": 5_105_020,
         "trained_staging_allocator_retention": 32 << 20,
         "binding_and_report": 1 << 20,
     }
-    assert quote["estimated_peak_rss_bytes"] == live["estimated_peak_rss_bytes"] == 6_093_826_448
-    assert quote["estimated_peak_rss_with_margin_bytes"] == 7_617_283_060
+    assert quote["estimated_peak_rss_bytes"] == live["estimated_peak_rss_bytes"] == 6_093_826_452
+    assert quote["estimated_peak_rss_with_margin_bytes"] == 7_617_283_065
     for phase in quote["phases"].values():
         basis = phase["rss_basis_bytes"] + sum(phase["rss_owner_bytes"].values())
         assert phase["rss_margin_bytes"] == (basis + 3) // 4
@@ -82,10 +88,10 @@ def test_local_quote_prices_checkpoint_handoff_and_live_owners(tiny_generated_sh
     assert sum(quote["reply_staging_bytes_already_in_live_basis"].values()) == 917_793
     assert quote["scratch"] == {
         "key_spool_bytes": 2_793_406_464,
-        "provider_plan_limit_bytes": 107_290_886,
+        "provider_plan_limit_bytes": 107_290_887,
         "client_fixture_limit_bytes": 196_608,
         "ciphertext_spool_peak_bytes": 295_698_488,
-        "estimated_peak_bytes": 3_196_592_446,
+        "estimated_peak_bytes": 3_196_592_447,
     }
     assert "native high-water" in quote["blockers"]
     assert "minimum_transfer_seconds" not in quote["transport"]

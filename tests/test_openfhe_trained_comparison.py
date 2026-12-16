@@ -93,6 +93,8 @@ def _observe_offline_retirement(monkeypatch, snapshot, handoff_quote):
     read_weights = trained.continuation._trained_weights
     snapshot_operands = trained.source._snapshot
     build_candidate = trained.upstream._candidate
+    split_candidate = trained.upstream._split_descriptor_k4_candidate
+    split_fixture_ids = []
     take_pending = trained.comparison.SixRowComparison._take_pending
 
     def track(label, value):
@@ -136,6 +138,15 @@ def _observe_offline_retirement(monkeypatch, snapshot, handoff_quote):
         retired["candidate and tail plan"] = [ref(result), ref(result.tail_plan)]
         return result
 
+    def split(built, staged, binding, skip, *, checked_clear_sha256):
+        assert built is retired["candidate and tail plan"][0]()
+        assert skip is retired["independent skip array"][0]()
+        provider, fixture = split_candidate(built, staged, binding, skip, checked_clear_sha256=checked_clear_sha256)
+        assert provider.startswith(trained.upstream._RESCALED_RMS_DESCRIPTOR_SEALED)
+        assert len(provider) == 107_290_887
+        split_fixture_ids.append(id(fixture))
+        return provider, fixture
+
     def consume_at_handoff(request):
         # Preparation has returned to the supervised check. The observer
         # keeps only weak references to preparatory owners.
@@ -148,6 +159,7 @@ def _observe_offline_retirement(monkeypatch, snapshot, handoff_quote):
         }
         before = _backing_sizes(get_referents(request))
         assert type(request.fixture) is bytes
+        assert split_fixture_ids == [id(request.fixture)]
         assert request._delayed_role_quote() is None
         pending, delayed, launch_identity = take_pending(request)
         assert launch_identity is None
@@ -177,6 +189,7 @@ def _observe_offline_retirement(monkeypatch, snapshot, handoff_quote):
     monkeypatch.setattr(trained.continuation, "_trained_weights", read)
     monkeypatch.setattr(trained.source, "_snapshot", bind_snapshot)
     monkeypatch.setattr(trained.upstream, "_candidate", candidate)
+    monkeypatch.setattr(trained.upstream, "_split_descriptor_k4_candidate", split)
     monkeypatch.setattr(trained.comparison.SixRowComparison, "_take_pending", consume_at_handoff)
     return handoffs
 

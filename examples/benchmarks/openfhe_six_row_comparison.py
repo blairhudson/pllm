@@ -633,15 +633,19 @@ def _prepare_delayed_clear(staged, binding, skip, *, check_work, refined, refine
     if refined_rms:
         _check_refined_packed_schedule(candidate, staged[1], check_work=check_work,
                                         rms_rescale=rms_rescale, descriptor_k4=descriptor_k4)
-    fixture = _client_fixture(candidate) if prepare_comparison else None
     return _prepare_clear_references(
-        staged, binding, candidate, fixture=fixture, check_work=check_work, generated_limits=False,
+        staged, binding, candidate, fixture=None, check_work=check_work, generated_limits=False,
+        descriptor_skip=skip if prepare_comparison else None,
         descriptor_k4=descriptor_k4, rms_envelope=rms_envelope, qkv_envelope=qkv_envelope,
     )
 
 
 def _prepare_clear_references(staged, binding, candidate, *, fixture, check_work, generated_limits,
-                              descriptor_k4=False, rms_envelope=False, qkv_envelope=False, admission=None):
+                              descriptor_k4=False, descriptor_skip=None, rms_envelope=False, qkv_envelope=False,
+                              admission=None):
+    prepare_comparison = fixture is not None or descriptor_skip is not None
+    if descriptor_skip is not None and (not descriptor_k4 or fixture is not None or admission is not None):
+        raise ValueError("Q54 descriptor split requires an offline K4 comparison")
     if check_work is not None:
         check_work()
     ideal = source.enclose_fixed_tail(staged, binding)
@@ -659,11 +663,10 @@ def _prepare_clear_references(staged, binding, candidate, *, fixture, check_work
     if rms_envelope:
         options = {"projections": staged[2]} if qkv_envelope else {}
         envelope = _conditional_rms_envelope(candidate, staged[1], check_work=check_work, **options)
-    if fixture is not None:
+    if prepare_comparison:
         clear = observer._project(replay)
         if clear["status"] != "deterministic-slack":
             raise ValueError(f"Q54 clear observer: {clear['status']}")
-    del candidate
     gamma, weights = (np.asarray(value, dtype=np.float64) for value in staged[4:6])
     metrics, reference = [], []
     for phase, actual in zip(ideal, terminals, strict=True):
@@ -676,7 +679,7 @@ def _prepare_clear_references(staged, binding, candidate, *, fixture, check_work
         tail._gate_ball(lower, upper, domains, gamma, weights[0])
         expected = _terminal_reference(phase, gamma, weights)
         metrics.append(upstream._terminal_metrics(actual, expected, phase.rows))
-        if fixture is not None:
+        if prepare_comparison:
             actual.setflags(write=False)
             expected.setflags(write=False)
             reference.append(expected)
@@ -692,6 +695,15 @@ def _prepare_clear_references(staged, binding, candidate, *, fixture, check_work
         **envelope,
     }
     comparison = None
+    if descriptor_skip is not None:
+        # Check the split only after all clear references pass. Offline replay
+        # keeps the client fixture and retires the provider before handoff.
+        provider, fixture = upstream._split_descriptor_k4_candidate(
+            candidate, staged, binding, descriptor_skip, checked_clear_sha256=replay["sha256"],
+        )
+        del provider
+        if check_work is not None:
+            check_work()
     if fixture is not None:
         comparison = object.__new__(SixRowComparison)
         comparison._set_pending(fixture, binding.sha256, replay["sha256"],

@@ -78,7 +78,13 @@ def test_k4_prepares_bound_fixture_and_independent_checked_references(operands, 
 
 
 def test_k4_cannot_launch_or_assess_a_role_frame_even_with_pinned_ingress():
-    request, _ = comparison._prepare_k4_comparison(*upstream._generated_composition_operands())
+    staged, binding, skip = upstream._generated_composition_operands()
+    # Different weights, identical generated ingress. The generated operand
+    # itself cannot cross the descriptor split.
+    staged[1][0] = 1.0
+    binding = replace(binding, sha256=source.descriptor_operand_digest(staged))
+    assert binding.sha256 != upstream._GENERATED_OPERAND
+    request, _ = comparison._prepare_k4_comparison(staged, binding, skip)
     assert request.binding[2] == upstream._CLIENT_PIN[1]
     assert request._delayed_role_quote() is None
     with pytest.raises(ValueError, match="no delayed launch admission"):
