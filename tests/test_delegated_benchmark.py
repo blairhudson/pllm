@@ -5,7 +5,7 @@ against real authenticated worker processes and source checkpoints.
 """
 
 import asyncio
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from dataclasses import asdict
 import json
 import threading
@@ -22,6 +22,7 @@ from pllm.runtime import benchmark_cli, benchmark_delegated as delegated, dashbo
 from pllm.runtime.benchmark_history import BenchmarkHistory, BenchmarkRun
 from pllm.runtime.benchmark_response_target import execute_response, response_metrics
 from pllm.runtime.benchmark_targets import execute_target, model_context
+from pllm.runtime.planned_client import _OwnedFatalCapsule, _take_owned_fatal
 
 
 @pytest.fixture
@@ -329,6 +330,34 @@ def runtime(experiment, history=None, **kwargs):
         experiment=experiment, **kwargs), dashboard.OTelStore(), history)
 
 
+@asynccontextmanager
+async def supervised_runtime(value):
+    # The ASGI lifespan normally owns this pump. Standalone start() only
+    # initializes the runtime; it does not publish or retire request jobs.
+    supervisor = None
+    try:
+        await value.start()
+        assert value.snapshot()["run"]["phase"] == "ready", value.snapshot()["run"]
+        supervisor = asyncio.create_task(value._supervise_lifecycle())
+        yield
+    finally:
+        try:
+            await value.stop()
+        finally:
+            value._supervisor_stopped = True
+            if supervisor is not None:
+                assert (await supervisor).error is None
+        await value._retire_lifecycle()
+        assert not value._background_jobs and not value._loop_jobs and not value._run_workers
+
+
+def primary_failure(outcome):
+    error = dashboard._launch_primary(outcome)
+    while isinstance(error, BaseExceptionGroup):
+        error, = error.exceptions
+    return error
+
+
 @pytest.mark.parametrize("case,side,field,bad", [
     (case, None, None, None) for case in (
         "network", "client", "contract", "model", "runtime", "malformed-runtime", "valid")
@@ -444,6 +473,7 @@ def test_delegated_discovery_tracked_startup(
     guard = discovery_watchdog.guard
     original = OSError("tracked discovery network failure")
     helper_errors = []
+    discovery_owners = []
     discover = value._discover_model_identity
     listing = roles.client.models.list
     sample_cpu = value._sample_lifetime_cpu
@@ -453,7 +483,15 @@ def test_delegated_discovery_tracked_startup(
         assert guard.started and not guard.closed
         assert value._client is roles.client and not roles.client.closed
         assert roles.topology.started and not roles.topology.closed
-        assert threading.current_thread() in value._background_threads
+        assert threading.get_ident() != value._asgi_thread
+        with value._lock:
+            job, = value._background_jobs
+            owner = job["completion"]
+            assert owner in value._loop_jobs
+            assert job["delivered"] is None and not owner.task_retired
+            with owner.control.lock:
+                assert owner.control.published and not owner.control.driver_exited
+            discovery_owners.append(owner)
         events.append("discovery")
         if outcome == "failure":
             raise original
@@ -483,8 +521,17 @@ def test_delegated_discovery_tracked_startup(
 
     async def exercise():
         try:
-            await value.start()  # Real registered _background_call, not a bypass.
-            assert not value._background_threads
+            if outcome == "success":
+                await value.start()
+            else:
+                with pytest.raises(_OwnedFatalCapsule) as caught:
+                    await value.start()
+                assert str(caught.value) == "<_OwnedFatalCapsule private>"
+                assert caught.value.__cause__ is caught.value.__context__ is None
+                assert primary_failure(_take_owned_fatal(caught.value, True)) is original
+            owner, = discovery_owners
+            assert owner.task_retired and owner.consumed
+            assert not value._background_jobs
             assert len(native_contract.calls) == 1
             assert not roles.client.closed and not roles.topology.closed and not guard.closed
             if outcome == "success":
@@ -494,19 +541,22 @@ def test_delegated_discovery_tracked_startup(
                 assert value.source_lock_digest == native_contract.source.source_lock_digest
                 assert not helper_errors
             else:
-                assert value._state["phase"] == "error"
-                assert value._state["error"] == "startup failed: OSError: tracked discovery network failure"
+                assert value._stopping.is_set()
+                assert value.snapshot()["run"]["phase"] != "ready"
+                assert str(original) not in json.dumps(value.snapshot()["run"])
                 assert events == ["guard-start", "discovery"]
                 assert helper_errors == [original]
                 assert value._startup_cpu is None and value._model_fingerprint is None
             assert not roles.entered.is_set() and not value._has_started_run
         finally:
             await value.stop()
+            retired = await value._retire_lifecycle()
+        assert primary_failure(retired) is (original if outcome == "failure" else None)
 
     asyncio.run(exercise())
     assert roles.client.closed and roles.topology.closed and guard.closed
     assert events[-1] == "guard-close"
-    assert not value._background_threads and not value.has_live_worker()
+    assert not value._background_jobs and not value._loop_jobs and not value.has_live_worker()
     assert not dashboard.Path(value._temporary.name).exists()
 
 
@@ -516,6 +566,7 @@ def test_ordinary_benchmark_discovery_failure(
     created, history_rows, reports, calls = [], [], [], []
     create_app = dashboard.create_dashboard_app
     listing = roles.client.models.list
+    original = OSError("ordinary benchmark discovery network failure")
 
     def app(config):
         result = create_app(config)
@@ -525,7 +576,7 @@ def test_ordinary_benchmark_discovery_failure(
     def discover():
         calls.append("list")
         if failure == "network":
-            raise OSError("ordinary benchmark discovery network failure")
+            raise original
         result = listing()
         result["data"][0]["runtime"]["tokenizer_digest"] = "9" * 64
         return result
@@ -538,18 +589,25 @@ def test_ordinary_benchmark_discovery_failure(
     monkeypatch.setattr(roles.client.models, "list", discover)
     monkeypatch.setattr(BenchmarkHistory, "add", lambda self, row: history_rows.append(row))
     monkeypatch.setattr(benchmark_cli, "build_loopback_report", publish)
-    message = ("startup failed: OSError: ordinary benchmark discovery network failure"
-               if failure == "network" else "startup failed: ValueError: delegated model discovery tokenizer_digest mismatch")
-    with pytest.raises(benchmark_cli.LoopbackBenchmarkError, match=message):
+    with pytest.raises(benchmark_cli.LoopbackBenchmarkError, match="^owned dashboard operation failed$") as caught:
         benchmark_cli.run_loopback_benchmark(experiment=experiment, model="ignored",
             model_id=None, tiny=False, prompt="hello", max_output_tokens=3,
             warmups=0, repetitions=1, timeout_seconds=10)
     assert calls == ["list"] and len(created) == 1
     value = created[0]
+    assert caught.value.__cause__ is caught.value.__context__ is None
+    private_error = primary_failure(value._startup_outcome)
+    if failure == "network":
+        assert private_error is original
+    else:
+        assert type(private_error) is ValueError
+        assert str(private_error) == "delegated model discovery tokenizer_digest mismatch"
+    assert value.snapshot()["run"]["phase"] == "error"
+    assert value.snapshot()["run"]["error"] == "dashboard startup failed"
     assert not roles.entered.is_set() and not roles.emitted.is_set()
     assert not value._has_started_run and not history_rows and not reports
     assert roles.client.closed and roles.topology.closed and discovery_watchdog.guard.closed
-    assert not value._background_threads and not value.has_live_worker()
+    assert not value._background_jobs and not value._loop_jobs and not value.has_live_worker()
     assert not dashboard.Path(value._temporary.name).exists()
 
 
@@ -558,9 +616,7 @@ def test_dashboard_finish_gate_and_thread_cleanup(experiment, roles):
     value = runtime(experiment, history)
 
     async def exercise():
-        await value.start()
-        try:
-            assert value.snapshot()["run"]["phase"] == "ready", value.snapshot()["run"]
+        async with supervised_runtime(value):
             assert roles.options == [{"timeout": 300}]
             assert value._inventory_rows == 0
             identifier = value.begin("hello", 3)
@@ -572,7 +628,7 @@ def test_dashboard_finish_gate_and_thread_cleanup(experiment, roles):
             worker = value._worker
             roles.release.set()
             await asyncio.to_thread(worker.join, 3)
-            assert not worker.is_alive()
+            assert not worker.is_alive() and worker.outcome.error is None
             persisted = history.get(identifier)
             assert persisted["status"] == "completed"
             assert persisted["tokens"]["output_tokens"] == 3
@@ -580,12 +636,10 @@ def test_dashboard_finish_gate_and_thread_cleanup(experiment, roles):
             assert persisted["network"]["decode_online_body_bytes"] == 18
             assert value.snapshot()["run"]["tps"] is None
             assert roles.evictions == ["resp_unit"]
-        finally:
-            await value.stop()
 
     asyncio.run(exercise())
     assert roles.client.closed and roles.topology.closed
-    assert not value.has_live_worker() and not value._background_threads
+    assert not value.has_live_worker()
     history.close()
 
 
@@ -594,17 +648,17 @@ def test_dashboard_stop_cancels_and_drains_unaccepted_request(experiment, roles)
     value = runtime(experiment, history)
 
     async def exercise():
-        await value.start()
-        identifier = value.begin("hello", 3)
-        assert await asyncio.to_thread(roles.entered.wait, 2)
-        worker = value._worker
-        await value.stop()
-        assert not worker.is_alive() and not roles.emitted.is_set()
-        assert history.get(identifier)["status"] == "failed"
-        assert value.snapshot()["run"]["text"] == ""
+        async with supervised_runtime(value):
+            identifier = value.begin("hello", 3)
+            assert await asyncio.to_thread(roles.entered.wait, 2)
+            worker = value._worker
+            await value.stop()
+            assert not worker.is_alive() and not roles.emitted.is_set()
+            assert history.get(identifier)["status"] == "failed"
+            assert value.snapshot()["run"]["text"] == ""
 
     asyncio.run(exercise())
-    assert not value._background_threads and roles.topology.closed
+    assert roles.client.closed and roles.topology.closed
     history.close()
 
 
@@ -635,23 +689,22 @@ def test_ordinary_loopback_benchmark_uses_native_no_inventory_contract(experimen
 
 def test_tokenizer_scope_admission_failure_finishes_dashboard_request(experiment, roles, monkeypatch):
     value = runtime(experiment, BenchmarkHistory(":memory:"))
+    original = ValueError("source changed during tokenizer admission")
 
     def reject():
-        raise ValueError("source changed during tokenizer admission")
+        raise original
 
     monkeypatch.setattr(roles.client, "tokenizer_scope", reject)
 
     async def exercise():
-        await value.start()
-        try:
+        async with supervised_runtime(value):
             identifier = value.begin("hello", 3)
             worker = value._worker
             await asyncio.to_thread(worker.join, 3)
             assert not worker.is_alive() and not roles.entered.is_set()
+            assert primary_failure(worker.outcome) is original
             assert value.history.get(identifier)["status"] == "failed"
             assert value._active_run is None
-        finally:
-            await value.stop()
 
     asyncio.run(exercise())
     value.history.close()
@@ -663,19 +716,17 @@ def test_verification_failure_records_no_text_or_success(experiment, roles):
     roles.release.set()
 
     async def exercise():
-        await value.start()
-        try:
+        async with supervised_runtime(value):
             identifier = value.begin("hello", 3)
             worker = value._worker
             await asyncio.to_thread(worker.join, 3)
             assert not worker.is_alive() and roles.entered.is_set()
+            assert primary_failure(worker.outcome) is roles.client.failure
             assert not roles.emitted.is_set() and not roles.evictions
             row = value.history.get(identifier)
             assert row["status"] == "failed" and not row["tokens"]["authoritative"]
             assert row["durations"]["ttft_seconds"] is None
             assert value.snapshot()["run"]["text"] == ""
-        finally:
-            await value.stop()
 
     asyncio.run(exercise())
     value.history.close()
