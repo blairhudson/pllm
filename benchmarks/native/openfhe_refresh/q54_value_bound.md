@@ -1632,6 +1632,20 @@ resource policy and numerical thresholds. Compare `elapsed_seconds` (role
 launch through assessment) and `resource_policy.sampled_peak_aggregate_rss_bytes`
 only after both reports pass and `evaluator_threads` matches each request.
 
+One local pair using the same OpenMP binary and generated K4 PRE64 plan
+passed all six residual rows and 24,576 terminal slots in each arm. Both
+reported zero swap growth, zero swapout growth and no cleanup errors.
+
+| Evaluator threads | Launch through assessment (s) | Sampled peak aggregate RSS (B) |
+| ---: | ---: | ---: |
+| 1 | 1,306.364 | 5,458,788,352 |
+| 4 | 721.958 | 5,499,715,584 |
+
+Four threads reduced elapsed time by 44.7% (1.81× speedup) with 39.0 MiB
+more sampled peak RSS. This is one fresh-key draw per arm, serial first,
+on the generated input. It does not establish trained-checkpoint performance
+or scaling beyond four threads.
+
 ### Generated Mode 8 simulated WAN
 
 One encrypted draw at `a9b474ab` passed with the same generated 4/1/1
