@@ -272,6 +272,7 @@ constexpr uint32_t composed_towers = 36;
 constexpr RefreshProfile composed_profile{FLEXIBLEAUTO, 60, 57, 2, 54};
 constexpr RefreshProfile continuation_profile{FLEXIBLEAUTO, 60, 43, 2, 73};
 constexpr RefreshProfile continuation_extra_tower_profile{FLEXIBLEAUTO, 60, 42, 2, 74};
+constexpr RefreshProfile q54_precision48_profile{FLEXIBLEAUTO, 60, 48, 3, 69};
 
 CryptoContext<DCRTPoly> prepare_refresh_context(bool precision, bool reduced = false, bool bootstrap = true,
                                                 bool composed = false, bool continuation = false,
@@ -1744,7 +1745,9 @@ Q54RmsSchedule check_q54_delayed_rms_plan(const PackedPlan& plan, const CryptoPa
                 const auto scale = crypto.GetScalingFactorReal(54 - site.source);
                 const auto operand = crypto.GetScalingFactorRealBig(54 - site.drop_input()) / scale / scale;
                 const volatile double word = operand * scale;
-                require(word > 0x1p41 && word < 0x1p43 && static_cast<uint64_t>(word + 0.5) == site.scalar &&
+                const bool compact = profile == Q54RmsProfile::GeneratedK4Compact48;
+                require(word > (compact ? 0x1p47 : 0x1p41) && word < (compact ? 0x1p49 : 0x1p43) &&
+                            static_cast<uint64_t>(word + 0.5) == site.scalar &&
                             static_cast<uint64_t>(std::fma(operand, scale, 0.5)) == site.scalar,
                         "wrong Q54 input RMS alignment scalar");
                 state.towers = site.target;

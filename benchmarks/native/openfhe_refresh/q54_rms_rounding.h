@@ -17,7 +17,7 @@
 namespace pllm::openfhe::q54_rms_rounding {
 
 enum class Edge { Output, Left, Right };
-enum class Profile { LegacyDelayed, GeneratedK4, TrainedK4 };
+enum class Profile { LegacyDelayed, GeneratedK4, TrainedK4, GeneratedK4Compact48 };
 
 namespace detail {
 
@@ -144,6 +144,27 @@ inline constexpr std::array<Site, 55> generated_k4_sites{{
     {101, 4, 100, 47, 46, 0, Edge::Output},
 }};
 
+// Same sealed SSA graph, different FLEXIBLEAUTO alignment words. Pin by
+// source/target pair, including the two non-adjacent drops at SSA45 and 101.
+inline constexpr auto compact_k4_sites = [] {
+    auto result = generated_k4_sites;
+    for (auto& site : result) {
+        if (site.edge == Edge::Output)
+            continue;
+        switch (site.source * 100 + site.target) {
+            case 5150: site.scalar = 281474980904961; break;
+            case 5251: site.scalar = 281474985099265; break;
+            case 5250: site.scalar = 281474976710657; break;
+            case 5049: site.scalar = 281474999255043; break;
+            case 4948: site.scalar = 281474996895748; break;
+            case 4847: site.scalar = 281474998992903; break;
+            case 5447: site.scalar = 281475017605135; break;
+            default: throw std::invalid_argument("unpinned compact K4 alignment");
+        }
+    }
+    return result;
+}();
+
 struct Schedule {
     const Site* sites;
     std::size_t size;
@@ -158,6 +179,8 @@ inline constexpr Schedule schedule_for(Profile profile) {
     switch (profile) {
         case Profile::LegacyDelayed:
             return {sites.data(), sites.size(), 72, 6, true};
+        case Profile::GeneratedK4Compact48:
+            return {compact_k4_sites.data(), compact_k4_sites.size(), 102, 4, false};
         case Profile::GeneratedK4:
         case Profile::TrainedK4:
             // K4's finite replay uses component suprema, not the delayed RMS
@@ -173,6 +196,14 @@ inline constexpr std::array<double, 9> scales{{
     0x1.0000160022a30p+42, 0x1.0000210011350p+42, 0x1.00001e0008b60p+42,
     0x1.0000340003890p+42, 0x1.0000170000400p+42, 0x1.0000170000400p+42,
 }};
+
+inline constexpr std::array<double, 9> compact_scales{{
+    0x1.00000160001a1p+48, 0x1.00000120000d8p+48, 0x1.0000015400074p+48,
+    0x1.0000013400042p+48, 0x1.0000015800029p+48, 0x1.0000004000013p+48,
+    0x1.0000008000011p+48, 0x1.000000380001p+48, 0x1.000000380001p+48,
+}};
+inline constexpr std::string_view compact_basis_pin =
+    "468e3e01e1fe38076e379cf8583662a69c87209a0421a056035bbab16eb394d9";
 
 inline constexpr std::array<unsigned, 3> phase_rows{{4, 1, 1}};
 // Independently pinned from the delayed and generated K4 wires: both carry
@@ -360,7 +391,8 @@ public:
             require(bool(basis[i]), "missing Q54 RMS rounding basis limb");
             basis_words[i] = {basis[i]->GetModulus().ConvertToInt(), basis[i]->GetRootOfUnity().ConvertToInt()};
         }
-        require(matches(digest(basis_words.data(), sizeof(basis_words)), basis_pin),
+        const auto pin = profile_ == Profile::GeneratedK4Compact48 ? compact_basis_pin : basis_pin;
+        require(matches(digest(basis_words.data(), sizeof(basis_words)), pin),
                 "wrong Q54 RMS rounding ordered basis");
         for (unsigned n = 46; n <= towers; ++n) {
             const auto a = scale(n);
@@ -448,7 +480,9 @@ public:
 private:
     using Value = lbcrypto::CiphertextImpl<lbcrypto::DCRTPoly>;
 
-    static double scale(unsigned n) noexcept { return detail::scales[n - 46]; }
+    double scale(unsigned n) const noexcept {
+        return (profile_ == Profile::GeneratedK4Compact48 ? detail::compact_scales : detail::scales)[n - 46];
+    }
 
     void clear_pending() noexcept {
         detail::wipe(reinterpret_cast<volatile unsigned char*>(expected_.data()), sizeof(expected_));
@@ -562,6 +596,7 @@ private:
 };
 
 static_assert(sizeof(Audit) + sizeof(detail::sites) + sizeof(detail::generated_k4_sites) + sizeof(detail::scales) +
+                  sizeof(detail::compact_k4_sites) + sizeof(detail::compact_scales) +
                   sizeof(detail::phase_rows) + sizeof(detail::gamma_pins) + sizeof(detail::diagonal_pins) +
                   sizeof(detail::odd::detail::dyadic) <
               detail::odd::overhead_budget);

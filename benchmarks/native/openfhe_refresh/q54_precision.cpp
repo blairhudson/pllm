@@ -10,8 +10,7 @@ void measure(std::istream& input, const std::string& arm) {
     const bool composed = arm != "direct42";
     const auto basis = compact ? RotationBasis::Compact :
                        composed ? RotationBasis::Composed : RotationBasis::Standard;
-    const RefreshProfile profile = wide ? RefreshProfile{FLEXIBLEAUTO, 60, 48, 3, 69}
-                                        : continuation_extra_tower_profile;
+    const auto& profile = wide ? q54_precision48_profile : continuation_extra_tower_profile;
     auto context = refresh_context(profile, composed_ring, refresh_slots, HEStd_128_classic, q54_source_towers);
     check_continuation_scales(context, profile.scale_modulus);
     context->Enable(PKE);
