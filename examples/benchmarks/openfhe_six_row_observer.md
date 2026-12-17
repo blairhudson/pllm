@@ -543,6 +543,41 @@ cannot establish terminal accuracy. The experiment does not recover the
 actual error directions, explain padding, or identify which operation
 introduced the error.
 
+### Could one bad cached value explain the first-column spikes?
+
+The same offline check reports `cached_first_value`. Assume a fixed error
+in token 0's value vector, reused at every position with ideal attention
+and output projection. Allow arbitrary projected error vectors `A,B` for
+the two heads, including cancellation. At position 0 both weights are one.
+If token 0's weights are `(p,q)` at position 1 and `(r,s)` at position `i`,
+the resulting errors satisfy
+
+```
+E0 = A + B
+E1 = p A + q B
+Ei = ((p s - q r) E0 + (r - s) E1) / (p - q)
+```
+
+The fixed-tail softmax intervals separate `p` and `q` on the pinned
+checkpoint. Bound both absolute coefficients over the weight intervals
+by `a,b` respectively. With observed L2 bounds `L,U`, the value-only
+prediction is at most `P = a U0 + b U1`. Even allowing other errors on
+both anchor rows, their maximum norm across rows `0,1,i` must be at
+least `max(0, (Li - P) / (1 + a + b))`.
+
+| Position | Value-only upper | Observed lower | Other error lower, max over three rows |
+| ---: | ---: | ---: | ---: |
+| 2 | 1.057e-7 | 5.690e-8 | 0 |
+| 3 | 5.735e-8 | 1.118e-7 | 3.682e-8 |
+| 4 | 4.513e-8 | 1.861e-6 | 1.318e-6 |
+| 5 | 1.469e-8 | 1.861e-6 | 1.644e-6 |
+
+Positions 4 and 5 exceed the prediction by over 41× and 126×. A single
+logical cached-value error cannot explain the spikes. This still allows
+errors tied to physical slots, changes during cache updates, attention
+arithmetic, and residual decoding. The check uses historical aggregate
+norms and does not identify the failing operation.
+
 ### Private residual replay
 
 On a new trained serial comparison with all six residuals inside the

@@ -121,7 +121,7 @@ def _bind(staged, binding):
     return snapshot
 
 
-def _residual_boxes(embeddings, gamma, qkv, output):
+def _residual_and_attention_boxes(embeddings, gamma, qkv, output):
     cosine, sine = _rope_intervals(THETA, check=lambda: None)
     try:
         with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
@@ -132,7 +132,7 @@ def _residual_boxes(embeddings, gamma, qkv, output):
             )
             query = _rotate(query, cosine[:, :, None], sine[:, :, None])
             key = _rotate(key, cosine[:, :, None], sine[:, :, None])
-            residuals = []
+            residuals, attention = [], []
             for pos in POSITIONS:
                 prefix = pos + 1
                 scores = tuple(x.T for x in _scores(tuple(x[pos] for x in query),
@@ -143,6 +143,7 @@ def _residual_boxes(embeddings, gamma, qkv, output):
                 mass = tuple(np.stack(x, axis=-1) for x in zip(
                     *(_weight(scores, earlier) for earlier in range(prefix)), strict=True,
                 ))
+                attention.append(np.stack(mass)[:, :, 0, :])  # endpoint, head, visible token
                 context = _sum_last(_mul(mass, tuple(x[:prefix, 0].T[None, :, :] for x in value)))
                 attended = _dot(*(x.reshape(1, WIDTH) for x in context), output, np.zeros(WIDTH))
                 skip = embeddings[pos, :WIDTH]
@@ -152,21 +153,27 @@ def _residual_boxes(embeddings, gamma, qkv, output):
     bounds = np.concatenate(residuals, axis=1)
     if not np.isfinite(bounds).all():
         raise ValueError("nonfinite fixed-tail residual enclosure")
-    return bounds
+    return bounds, tuple(attention)
 
 
-def _phases(snapshot):
+def _phases_and_attention(snapshot):
     embeddings, gamma, qkv, output, _, _ = snapshot
     # Float32 is the descriptor handoff dtype; outward arithmetic uses float64
     # for every operation, including each accumulation and input RMS.
     qkv = tuple((weight.astype(np.float64), bias.astype(np.float64)) for weight, bias in qkv)
-    lower, upper = _residual_boxes(embeddings.astype(np.float64), gamma.astype(np.float64),
-                                  qkv, output.astype(np.float64))
+    (lower, upper), attention = _residual_and_attention_boxes(
+        embeddings.astype(np.float64), gamma.astype(np.float64), qkv, output.astype(np.float64),
+    )
     center = np.clip(lower / 2 + upper / 2, lower, upper)
-    return tuple(
+    phases = tuple(
         FixedTailPhase(prefix, rows, *(_pack(x[prefix - rows:prefix]) for x in (center, lower, upper)))
         for prefix, rows in MIXED_PHASES
     )
+    return phases, attention
+
+
+def _phases(snapshot):
+    return _phases_and_attention(snapshot)[0]
 
 
 def enclose_fixed_tail(staged, binding):

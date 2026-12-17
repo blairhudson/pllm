@@ -31,6 +31,30 @@ REPORT = {
 }
 
 
+def test_k4_cached_value_accounts_for_head_cancellation_and_anchor_errors():
+    # Projected errors -3 and +5 give +2, -1, +3 despite cancellation.
+    anchor = np.array([[.75, .25], [.75, .25]])
+    later = anchor[:, ::-1]
+    screen = sensitivity._cached_value_screen(anchor, later, (2., 1.), 3.)
+    assert 3 <= screen["value_only_l2_upper"] < 3.000001
+    assert screen["other_error_max_l2_lower"] == 0
+    # With errors -5.5 and +8.5 the three rows are +3, -2, +5.
+    # Unit errors on all three can make the observed norms 2, 1, 6.
+    screen = sensitivity._cached_value_screen(anchor, later, (2., 1.), 6.)
+    assert .999999 < screen["other_error_max_l2_lower"] <= 1
+
+
+def test_k4_cached_value_uses_weight_intervals_and_refuses_singular_anchor():
+    anchor = np.array([[.125, .75], [.25, .875]])
+    later = np.array([[.5, .125], [.75, .25]])
+    screen = sensitivity._cached_value_screen(anchor, later, (2., 1.), 3.)
+    # Swapping head order and widening intervals must still cover +3.
+    assert screen["value_only_l2_upper"] >= 3
+    assert screen["other_error_max_l2_lower"] == 0
+    anchor[1, 0] = .75
+    assert sensitivity._cached_value_screen(anchor, later, (2., 1.), 3.) is None
+
+
 def test_k4_directional_response_with_one_active_channel():
     # A single nonzero coordinate makes the radial and transverse directions
     # independent. The last channel has the largest transverse gain.

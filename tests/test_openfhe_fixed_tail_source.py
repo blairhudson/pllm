@@ -112,6 +112,22 @@ def _contains(phases, oracle):
                for a, b, exact in zip(lo, hi, row, strict=True))
 
 
+def test_attention_boxes_enclose_causal_decimal_weights(operands, binding):
+    trace = []
+    _decimal_residuals(operands, trace=trace)
+    _, attention = source._phases_and_attention(source._bind(operands, binding))
+    with localcontext() as ctx:
+        ctx.prec = 85
+        for pos, ((_, _, scores), box) in enumerate(zip(trace, attention, strict=True)):
+            assert box.shape == (2, 2, pos + 1)
+            for head, row in enumerate(scores):
+                weights = [x.exp() for x in row]
+                total = sum(weights)
+                for token, weight in enumerate(weights):
+                    lo, hi = box[:, head, token]
+                    assert Decimal.from_float(lo) <= weight / total <= Decimal.from_float(hi)
+
+
 def test_fixed_tail_ideal_boxes_enclose_all_decimal_residuals(operands, binding, oracle):
     phases = source.enclose_fixed_tail(operands, binding)
     assert [(p.prefix, p.rows) for p in phases] == [(4, 4), (5, 1), (6, 1)]

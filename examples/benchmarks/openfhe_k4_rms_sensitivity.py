@@ -1,5 +1,7 @@
-"""Offline directional RMSNorm response at the local serial K4 error scale."""
+"""Offline RMSNorm response and cached-value error screen for local serial K4."""
 
+from fractions import Fraction
+from itertools import product
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,12 +15,40 @@ from examples.benchmarks import openfhe_trained_comparison as trained
 from pllm.metrics import BenchmarkChecks, SupervisedCheck
 
 
-# Decoded residual L2 upper bounds, in absolute token order, from
-# the local PRE64 comparison at 19b36a9e. These are perturbation sizes only.
+# Decoded residual L2 bounds, in absolute token order, from the local
+# PRE64 comparison at 19b36a9e. No error directions were retained.
+_LOWER = (
+    1.8741625133928459e-6, 1.1911913971033134e-7, 5.690030231282023e-8,
+    1.1184244960171155e-7, 1.8611797711071514e-6, 1.861324024110167e-6,
+)
 _RADII = (
     1.8742131463544602e-6, 1.1956344767918784e-7, 5.704760014304854e-8,
     1.121003715373882e-7, 1.861509209300032e-6, 1.861517292288369e-6,
 )
+
+
+def _cached_value_screen(anchor, later, upper, lower):
+    """Test one fixed token-0 V error, with ideal attention and output projection."""
+    # Let A,B be the two projected error vectors. Then E0=A+B,
+    # E1=pA+qB and Ei=rA+sB. Eliminate A,B without assuming alignment.
+    if max(anchor[0]) <= min(anchor[1]):
+        return None  # The heads need not separate at position 1.
+    # Each coefficient is linear-fractional in each weight separately.
+    # With a fixed denominator sign, absolute maxima occur at box corners.
+    alpha = beta = Fraction(0)
+    for weights in product(*anchor.T, *later.T):
+        p, q, r, s = map(Fraction, weights)
+        alpha = max(alpha, abs((p*s - q*r) / (p - q)))
+        beta = max(beta, abs((r - s) / (p - q)))
+    predicted = alpha * Fraction(upper[0]) + beta * Fraction(upper[1])
+    # If each row also has an unrelated error of norm <= d, then
+    # lower <= predicted + (1 + alpha + beta) * d, including both anchors.
+    other = max(Fraction(0), (Fraction(lower) - predicted) / (1 + alpha + beta))
+    return {
+        "value_only_l2_upper": float(np.nextafter(float(predicted), np.inf)),
+        "observed_l2_lower": lower,
+        "other_error_max_l2_lower": max(0., float(np.nextafter(float(other), -np.inf))),
+    }
 
 
 def _response(x, gamma, radius):
@@ -64,7 +94,7 @@ def local_checks():
         binding = source.FixedTailSource(
             trained.observer.TOKENS, trained.observer.POSITIONS, trained.observer.PHASES, pin,
         )
-        phases = source.enclose_fixed_tail(staged, binding)
+        phases, attention = source._phases_and_attention(source._bind(staged, binding))
         gamma = staged[4].astype(np.float64)
         rows = []
         for phase in phases:
@@ -73,7 +103,13 @@ def local_checks():
                 check()
                 rows.append({"position": position, **_response(x, gamma, _RADII[position])})
         check()
-        return {"rows": rows}
+        screen = [
+            {"position": i, "bounds": _cached_value_screen(
+                attention[1][:, :, 0], attention[i][:, :, 0], _RADII[:2], _LOWER[i],
+            )}
+            for i in range(2, len(attention))
+        ]
+        return {"rows": rows, "cached_first_value": screen}
 
     return BenchmarkChecks(
         (SupervisedCheck("k4-rms-sensitivity", measure, quote),), policy, minimum_scratch_disk_bytes=0,
