@@ -2,7 +2,11 @@
 use pllm_garble::masked_wire_reference::{
     self as mw,
     arithmetic,
-    public_projection::{frame_bytes, residual_floor::{self, row_energy}, TiledProjection},
+    public_projection::{
+        frame_bytes,
+        residual_floor::{self, row_energy},
+        TiledProjection, CHANNEL_BATCH_LIVE_BYTES, MAX_BATCH_ROWS, MAX_BATCH_TILES,
+    },
     transport, Layout, MaterialEncoding,
 };
 use serde_json::{json, Value};
@@ -20,10 +24,12 @@ use zeroize::Zeroizing;
 
 #[path = "masked_projection_probe/local_floor.rs"]
 mod local_floor;
+#[path = "masked_projection_probe/round_channel.rs"]
+mod round_channel;
 
 const LAYOUT: Layout = Layout::Unfused;
 const MATERIAL: MaterialEncoding = MaterialEncoding::Seeded;
-const MAX_ROWS: usize = 8;
+const MAX_ROWS: usize = MAX_BATCH_ROWS;
 const ENERGY: usize = 4;
 const REJECT_ENERGY: usize = 5;
 const GATE_BOUND: u64 = 6;
@@ -111,7 +117,7 @@ enum WorkerOutcome {
     PublicationBlocked = 3,
 }
 
-fn worker(role: u8) -> Result<WorkerOutcome> {
+fn worker(role: u8, batch: Option<round_channel::Options>) -> Result<WorkerOutcome> {
     let mut client = timed(UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?))?;
     let mut peer = timed(UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?))?;
     let rows = number(&mut client)?;
@@ -138,6 +144,9 @@ fn worker(role: u8) -> Result<WorkerOutcome> {
         GATE_BOUND,
         UP_BOUND,
     ))?;
+    if let Some(batch) = batch {
+        return round_channel::evaluate(batch, &projection, session, rows, role, client, peer);
+    }
     let budget = floor_budget()?;
     let mut sent_peer_bytes = 0;
     let mut sent_product_bytes = 0;
@@ -251,14 +260,21 @@ fn worker(role: u8) -> Result<WorkerOutcome> {
 struct Worker(Child);
 
 impl Worker {
-    fn spawn(role: u8, client: UnixStream, peer: UnixStream) -> Result<Self> {
-        Ok(Self(
-            Command::new(std::env::current_exe()?)
-                .arg(role.to_string())
-                .stdin(Stdio::from(OwnedFd::from(client)))
-                .stdout(Stdio::from(OwnedFd::from(peer)))
-                .spawn()?,
-        ))
+    fn spawn(
+        role: u8,
+        client: UnixStream,
+        peer: UnixStream,
+        batch: Option<round_channel::Options>,
+    ) -> Result<Self> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command.arg(role.to_string());
+        if let Some(batch) = batch {
+            command.args([batch.flag(), &batch.width.to_string()]);
+        }
+        Ok(Self(command
+            .stdin(Stdio::from(OwnedFd::from(client)))
+            .stdout(Stdio::from(OwnedFd::from(peer)))
+            .spawn()?))
     }
 }
 
@@ -305,10 +321,17 @@ fn run(
     outputs: usize,
     residual: Option<Rows>,
     boundary: Boundary,
+    batch: Option<round_channel::Options>,
 ) -> Result<Value> {
     let projection = admit(&gate, &up, &weights, outputs, residual.as_ref())?;
     let rows = gate.len();
     let lanes = gate[0].len();
+    if let Some(options) = batch {
+        if boundary != Boundary::Projection {
+            return Err("round batching requires the independent projection boundary".into());
+        }
+        native(projection.channel_schedule(rows, LAYOUT, MATERIAL, options.width))?;
+    }
     let mode = match boundary {
         Boundary::Projection => 0,
         Boundary::Residual => 1,
@@ -337,8 +360,8 @@ fn run(
     let (b, child_b) = UnixStream::pair()?;
     let (peer_a, peer_b) = UnixStream::pair()?;
     let mut processes = [
-        Worker::spawn(0, child_a, peer_a)?,
-        Worker::spawn(1, child_b, peer_b)?,
+        Worker::spawn(0, child_a, peer_a, batch)?,
+        Worker::spawn(1, child_b, peer_b, batch)?,
     ];
     let pids = processes.each_ref().map(|worker| worker.0.id());
     let mut workers = [timed(a)?, timed(b)?];
@@ -351,6 +374,12 @@ fn run(
         }
         worker.write_all(&session)?;
         worker.write_all(&coefficients)?;
+    }
+    if let Some(batch) = batch {
+        return round_channel::issue_and_release(
+            batch, &projection, session, &gate, &up, outputs, coefficients.len(),
+            &mut workers, &mut processes, pids, started,
+        );
     }
     let mut material_bytes = 0;
     let mut correction_bytes = 0;
@@ -571,18 +600,7 @@ fn check_late_rejection(
     if budget.used_bytes() != 0 {
         return Err("late rejection left dealer material live".into());
     }
-    let outcomes = [WorkerOutcome::PublicationBlocked, WorkerOutcome::RejectedFinalFrame];
-    for (role, ((worker, process), outcome)) in
-        workers.iter_mut().zip(processes).zip(outcomes).enumerate()
-    {
-        if worker.read(&mut [0])? != 0 {
-            return Err(format!("late rejected frame released bytes from role {role}").into());
-        }
-        let status = process.0.wait()?;
-        if status.code() != Some(i32::from(outcome as u8)) {
-            return Err(format!("unexpected late rejection status from role {role}: {status}").into());
-        }
-    }
+    verify_no_publication(workers, processes)?;
     Ok(json!({
         "late_peer_frame_rejected": true,
         "evaluator_pids": pids,
@@ -596,6 +614,22 @@ fn check_late_rejection(
     }))
 }
 
+fn verify_no_publication(workers: &mut [UnixStream; 2], processes: &mut [Worker; 2]) -> Result<()> {
+    let outcomes = [WorkerOutcome::PublicationBlocked, WorkerOutcome::RejectedFinalFrame];
+    for (role, ((worker, process), outcome)) in
+        workers.iter_mut().zip(processes).zip(outcomes).enumerate()
+    {
+        if worker.read(&mut [0])? != 0 {
+            return Err(format!("late rejected frame released bytes from role {role}").into());
+        }
+        let status = process.0.wait()?;
+        if status.code() != Some(i32::from(outcome as u8)) {
+            return Err(format!("unexpected late rejection status from role {role}: {status}").into());
+        }
+    }
+    Ok(())
+}
+
 #[derive(PartialEq, Eq)]
 enum Boundary {
     Projection,
@@ -607,7 +641,7 @@ enum Boundary {
     RejectEnergy,
 }
 
-fn client(boundary: Boundary) -> Result<()> {
+fn client(boundary: Boundary, batch: Option<round_channel::Options>) -> Result<()> {
     let reader = io::stdin().lock().take(160 << 20);
     let (gate, up, weights, outputs, residual) = if boundary != Boundary::Projection {
         let (gate, up, weights, outputs, residual): (Rows, Rows, Vec<i64>, usize, Rows) =
@@ -632,25 +666,32 @@ fn client(boundary: Boundary) -> Result<()> {
             let residual = residual.ok_or("missing residual rows")?;
             local_floor::run(&gate, &up, &weights, outputs, &residual)?
         }
-        _ => run(gate, up, weights, outputs, residual, boundary)?,
+        _ => run(gate, up, weights, outputs, residual, boundary, batch)?,
     };
     println!("{report}");
     Ok(())
 }
 
 fn main() -> Result<ExitCode> {
-    let worker_exit = |role| worker(role).map(|outcome| ExitCode::from(outcome as u8));
-    match std::env::args().nth(1).as_deref() {
-        Some("0") => return worker_exit(0),
-        Some("1") => return worker_exit(1),
-        Some("--masked-residual") => client(Boundary::Residual),
-        Some("--local-residual-floor") => client(Boundary::LocalResidualFloor),
-        Some("--masked-residual-floor") => client(Boundary::ChannelResidualFloor),
-        Some("--reject-late-floor-frame") => client(Boundary::RejectFloor),
-        Some("--masked-row-energy") => client(Boundary::ChannelEnergy),
-        Some("--reject-late-energy-frame") => client(Boundary::RejectEnergy),
-        None => client(Boundary::Projection),
-        Some(_) => Err("unexpected masked projection argument".into()),
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let worker_exit = |role, args: &[&str]| {
+        worker(role, round_channel::Options::parse(args)?)
+            .map(|outcome| ExitCode::from(outcome as u8))
+    };
+    match args.as_slice() {
+        ["0", rest @ ..] => return worker_exit(0, rest),
+        ["1", rest @ ..] => return worker_exit(1, rest),
+        ["--masked-residual"] => client(Boundary::Residual, None),
+        ["--local-residual-floor"] => client(Boundary::LocalResidualFloor, None),
+        ["--masked-residual-floor"] => client(Boundary::ChannelResidualFloor, None),
+        ["--reject-late-floor-frame"] => client(Boundary::RejectFloor, None),
+        ["--masked-row-energy"] => client(Boundary::ChannelEnergy, None),
+        ["--reject-late-energy-frame"] => client(Boundary::RejectEnergy, None),
+        [] | ["--round-batch" | "--reject-late-projection-frame", _] => {
+            client(Boundary::Projection, round_channel::Options::parse(&args)?)
+        }
+        _ => Err("unexpected masked projection argument".into()),
     }?;
     Ok(ExitCode::SUCCESS)
 }

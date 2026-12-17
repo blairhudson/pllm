@@ -5,6 +5,11 @@ use super::*;
 use pllm_core::streamed_matrix::{accumulate_resident, MatrixGeometry, MatrixLayout};
 
 pub mod residual_floor;
+mod round_channel;
+pub use round_channel::{
+    ChannelBatch, ChannelSchedule, ProjectionChannel, CHANNEL_BATCH_LIVE_BYTES, MAX_BATCH_ROWS,
+    MAX_BATCH_TILES,
+};
 #[cfg(test)]
 pub(super) mod sigma_down;
 

@@ -31,6 +31,7 @@ pub mod private_pages;
 pub mod projected_polynomial;
 pub mod projected_reshare;
 pub mod retained_selection;
+pub mod round_batch;
 pub mod secret_replication;
 pub mod shared_affine_lookup_reference;
 pub mod shared_allocation;

@@ -196,6 +196,10 @@ fn children(seed: u128) -> [(u128, u8); 2] {
 }
 
 impl Key {
+    pub(crate) fn decoded_heap_bytes(bits: u8) -> usize {
+        usize::from(bits.saturating_sub(7)) * std::mem::size_of::<Correction>()
+    }
+
     pub fn encoded_bits(bits: u8) -> usize {
         if bits <= 7 {
             1usize << bits

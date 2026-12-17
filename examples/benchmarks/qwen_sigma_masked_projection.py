@@ -16,6 +16,8 @@ from examples.papers.common import MODEL
 Q12 = 1 << 12
 Q24 = 1 << 24
 TILE_LANES = 256
+ROUND_BATCH_WIDTHS = (1, 2, 4, 8, 19)
+UNFUSED_PROJECTION_ROUNDS = 11
 
 
 def projected_oracle(gate, up, weights):
@@ -30,6 +32,76 @@ def projected_oracle(gate, up, weights):
             for weight in weights
         ])
     return projected
+
+
+def validate_round_batch_report(report, width, rows, lanes):
+    tiles = rows * ((lanes + TILE_LANES - 1) // TILE_LANES)
+    sizes = [min(width, tiles - first) for first in range(0, tiles, width)]
+    waits = UNFUSED_PROJECTION_ROUNDS * len(sizes)
+    if (
+        report.get("execution") != "local_separate_process_round_batch"
+        or report.get("projection_batch_width") != width
+        or report.get("projection_batch_sizes") != sizes
+        or report.get("projection_logical_exchanges") != UNFUSED_PROJECTION_ROUNDS * tiles
+        or report.get("projection_sequential_waits") != waits
+        or report.get("peer_rounds") != waits + 1
+    ):
+        raise RuntimeError(f"batch {width}: unexpected projection schedule or observed waits")
+
+
+def benchmark_round_batch_fixture(executable):
+    """Execute real SIGMA across local process links, including cross-row tails."""
+    rows, lanes, outputs = 7, 2 * TILE_LANES + 1, 3
+    gate = [[((9 * lane + 7 * row) % 65 - 32) * (Q24 // 16) - 1
+             for lane in range(lanes)] for row in range(rows)]
+    up = [[((lane + 3 * row) % 33 - 16) * (Q24 // 8) - 1
+           for lane in range(lanes)] for row in range(rows)]
+    weights = [[(7 * lane + 5 * output) % 31 - 15 for lane in range(lanes)]
+               for output in range(outputs)]
+    tiled = [word for first in range(0, lanes, TILE_LANES)
+             for weight in weights for word in weight[first:first + TILE_LANES]]
+    payload = json.dumps([gate, up, tiled, outputs])
+    expected = projected_oracle(gate, up, weights)
+
+    def invoke(flag, width):
+        result = subprocess.run(
+            [executable.resolve(), flag, str(width)], input=payload,
+            text=True, capture_output=True, timeout=120,
+        )
+        if result.returncode:
+            raise RuntimeError(f"{flag} {width}: {result.stderr.strip()}")
+        report = json.loads(result.stdout)
+        validate_evaluator_pids(report)
+        return report
+
+    arms = []
+    for width in ROUND_BATCH_WIDTHS:
+        report = invoke("--round-batch", width)
+        validate_round_batch_report(report, width, rows, lanes)
+        if report.pop("outputs_q24") != expected:
+            raise RuntimeError(f"batch {width}: projected Q24 differs from integer oracle")
+        if (not 0 < report["projection_batch_live_bytes_per_role_upper_bound"]
+                <= report["projection_batch_live_bytes_per_role_limit"]
+                or (arms and report["bytes"] != arms[0]["bytes"])):
+            raise RuntimeError(f"batch {width}: unexpected batching or byte accounting")
+        arms.append(report)
+
+    late = invoke("--reject-late-projection-frame", 19)
+    if (late["projection_batch_sizes"] != [19, 2]
+            or not late["late_peer_frame_rejected"] or late["result_bytes"] != 0
+            or "outputs_q24" in late
+            or late["evaluator_retirement"] != ["publication_blocked", "final_frame_rejected"]):
+        raise RuntimeError("a late final-frame fault did not block projection publication")
+    return {
+        "network": "local_unshaped_unix_sockets",
+        "rows": rows,
+        "lanes": lanes,
+        "outputs": outputs,
+        "exact_q24_outputs_per_arm": rows * outputs,
+        "serial_batch_width": 1,
+        "arms": arms,
+        "late_rejection": late,
+    }
 
 
 def invoke_fixture(executable, gate, up, weights, residual, mode):
@@ -323,7 +395,8 @@ def validate_evaluator_pids(report):
         raise RuntimeError("expected two distinct evaluator child PIDs")
 
 
-def benchmark(executable, selected_channels, *, masked_residual=False, residual_floor=False):
+def benchmark(executable, selected_channels, *, masked_residual=False, residual_floor=False,
+              round_batch=None):
     import torch
     from torch.nn import functional as F
 
@@ -358,6 +431,8 @@ def benchmark(executable, selected_channels, *, masked_residual=False, residual_
         up_q24 = (up_tile.double() * Q24).floor().to(torch.int64).tolist()
         inputs = [gate_q24, up_q24, tiled_weights, width]
         command = [executable.resolve()]
+        if round_batch is not None:
+            command.extend(("--round-batch", str(round_batch)))
         if residual is not None:
             if not torch.isfinite(residual).all():
                 raise ValueError("nonfinite residual")
@@ -382,6 +457,8 @@ def benchmark(executable, selected_channels, *, masked_residual=False, residual_
             raise RuntimeError("expected release probe with two evaluators and matching tile width")
         if report.get("masked_residual_add", False) != masked_residual:
             raise RuntimeError("unexpected release boundary")
+        if round_batch is not None:
+            validate_round_batch_report(report, round_batch, len(gate_q24), selected_channels)
         if residual_floor:
             validate_evaluator_pids(report)
             if "outputs_q24" in report or report["output_ring_bits"] != 50:
@@ -473,6 +550,8 @@ def main():
     parser.add_argument("--probe", type=Path, help="required except with --row-energy-oracle")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--channels", type=int)
+    parser.add_argument("--round-batch", type=int, choices=ROUND_BATCH_WIDTHS,
+                        help="batch independent projection tiles in the Qwen probe")
     boundary = parser.add_mutually_exclusive_group()
     boundary.add_argument("--masked-residual", action="store_true")
     boundary.add_argument("--masked-residual-floor", action="store_true")
@@ -482,6 +561,8 @@ def main():
                           help="check floors, Q24 energy and both late faults on generated Qwen-shaped rows")
     boundary.add_argument("--row-energy-oracle", action="store_true",
                           help="check the unsigned energy/RecSqrt handoff without a native probe")
+    boundary.add_argument("--round-batch-fixture", action="store_true",
+                          help="sweep 1/2/4/8/19 real projection tiles without a checkpoint")
     boundary.add_argument(
         "--local-residual-floor",
         action="store_true",
@@ -492,20 +573,28 @@ def main():
         parser.error("--probe is required except with --row-energy-oracle")
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
+    if args.round_batch is not None and any((
+        args.masked_residual, args.masked_residual_floor, args.local_residual_floor,
+        args.residual_floor_fixture, args.row_energy_fixture, args.row_energy_oracle,
+        args.round_batch_fixture,
+    )):
+        parser.error("--round-batch is only for independent Qwen projection")
     if (args.local_residual_floor or args.residual_floor_fixture
-            or args.row_energy_fixture or args.row_energy_oracle):
+            or args.row_energy_fixture or args.row_energy_oracle or args.round_batch_fixture):
         if args.channels is not None:
             parser.error("--channels is only for the Qwen run")
         if args.row_energy_oracle:
             report = benchmark_row_energy(None)
         elif args.row_energy_fixture:
             report = benchmark_row_energy(args.probe)
+        elif args.round_batch_fixture:
+            report = benchmark_round_batch_fixture(args.probe)
         else:
             report = benchmark_residual_floor_fixture(args.probe, isolated=args.residual_floor_fixture)
     else:
         channels = 4864 if args.channels is None else args.channels
         report = benchmark(args.probe, channels, masked_residual=args.masked_residual,
-                           residual_floor=args.masked_residual_floor)
+                           residual_floor=args.masked_residual_floor, round_batch=args.round_batch)
     with args.output.open("x") as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")
