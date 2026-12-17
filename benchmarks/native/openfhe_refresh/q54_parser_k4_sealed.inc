@@ -112,6 +112,39 @@ void check_q54_k4_evaluator_schedule(const PackedPlan& canonical, Q54AttentionPr
     });
 }
 
+void check_q54_k4_compact_keys(const CryptoContext<DCRTPoly>& context) {
+    constexpr auto compact = RotationBasis::Compact;
+    const auto index = [&](int32_t shift) { return context->FindAutomorphismIndex(shift); };
+    const auto indices = q54_key_indices(context, false, compact);
+    require(indices == std::vector<uint32_t>{index(-32), index(1), index(4), index(32), index(256)},
+            "wrong compact K4 key stream order");
+    const std::array<std::set<uint32_t>, static_cast<unsigned>(KeyStage::Count)> expected{{
+        {0, index(4), index(32), index(256)},
+        {index(4), index(32)},
+        {index(-32), index(1), index(4), index(256)},
+        {0, index(4), index(32), index(256)},
+        {0, index(32), index(256)},
+    }};
+    std::set<uint32_t> previous, seen;
+    unsigned imports = 0;
+    for (unsigned phase = 0; phase < two_decode_phases; ++phase) {
+        for (unsigned stage = 0; stage < expected.size(); ++stage) {
+            const auto keys = continuation_stage_keys(context, static_cast<KeyStage>(stage), compact);
+            require(keys == expected[stage], "wrong compact K4 stage keys");
+            for (const auto id : keys) {
+                if (!previous.count(id)) ++imports;
+                seen.insert(id);
+            }
+            previous = keys;
+        }
+    }
+    require(seen.size() == 6 && imports == 21, "wrong compact K4 spool import budget");
+    require(physical_rotation_count(2048, true, compact) == 8 &&
+                physical_shift(2048, RotationBasis::Standard) == 2048 &&
+                physical_shift(2048, RotationBasis::Composed) == 2048,
+            "wrong K4 repack rotation chain");
+}
+
 void check_q54_k4_retained_plan(const GeneratedQ54Plan& plan, const char* path,
                               const CryptoContext<DCRTPoly>& context) {
     require(plan.normalization.size() == two_decode_phases && plan.qkv.size() == two_decode_phases &&
@@ -124,6 +157,7 @@ void check_q54_k4_retained_plan(const GeneratedQ54Plan& plan, const char* path,
     wire.seekg(q54_k4_header_bytes);
     const auto wide = refresh_context(q54_precision48_profile, composed_ring, refresh_slots, HEStd_128_classic, 54);
     wide->Enable(LEVELEDSHE);
+    check_q54_k4_compact_keys(wide);
     constexpr auto compact = RotationBasis::Compact;
     for (const auto& ctx : {context, wide}) {
         expect_refusal(ctx, "wrong Q54 modeled attention delayed prime or scale", [&] {

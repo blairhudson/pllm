@@ -532,9 +532,48 @@ void report_key_transition_memory(const char* point) {
 }
 
 enum class KeyStage : unsigned { Norm, Qkv, Repack, Attention, Mlp, Count };
+enum class RotationBasis { Standard, Composed, Compact };
+
+constexpr unsigned physical_rotation_count(unsigned rotation, bool continuation,
+                                           RotationBasis basis = RotationBasis::Standard) {
+    if (!continuation) return 1;
+    if (rotation == 16) return 4;
+    if (basis != RotationBasis::Standard) {
+        if (rotation == 64 || rotation == 512) return 2;
+        if (rotation == 1024) return 4;
+        if (rotation == 2048 && basis == RotationBasis::Compact) return 8;
+    }
+    return rotation == 1024 ? 2 : 1;
+}
+
+constexpr int32_t physical_shift(int32_t rotation, RotationBasis basis) {
+    return rotation <= 0 ? rotation : rotation / static_cast<int32_t>(physical_rotation_count(rotation, true, basis));
+}
 
 constexpr uint32_t q54_attention_index = 625;
 constexpr std::array<int32_t, 5> q54_attention_shifts{4, 32, 64, 256, 512};
+
+std::set<uint32_t> continuation_stage_keys(const CryptoContext<DCRTPoly>& context, KeyStage stage,
+                                           RotationBasis basis) {
+    std::set<uint32_t> desired;
+    const auto add = [&](const auto& rotations) {
+        for (const auto rotation : rotations) {
+            desired.insert(context->FindAutomorphismIndex(physical_shift(rotation, basis)));
+        }
+    };
+    switch (stage) {
+        case KeyStage::Norm: add(std::array{4, 32, 64, 256, 512, 2048}); break;
+        case KeyStage::Qkv: add(pllm::openfhe::q54_projection::dense_rotations); break;
+        case KeyStage::Repack: add(pllm::openfhe::q54_projection::repack_rotations); break;
+        case KeyStage::Attention: add(q54_attention_shifts); break;
+        case KeyStage::Mlp: add(std::array{32, 64, 256, 512, 2048}); break;
+        default: throw std::invalid_argument("invalid continuation evaluation key stage");
+    }
+    if (stage == KeyStage::Norm || stage == KeyStage::Attention || stage == KeyStage::Mlp) {
+        desired.insert(0);
+    }
+    return desired;
+}
 
 class GeneratedQ54Evaluator;
 class Q54ModeledAttention;
@@ -599,8 +638,9 @@ public:
     ContinuationKeys(std::istream& request, const CryptoContext<DCRTPoly>& context,
                      const std::vector<uint32_t>& indices, unsigned post_mlp_phases = 0,
                      const std::string& expected_epoch = {},
-                     std::optional<pllm::openfhe::KeyCallCursor> calls = {})
-        : post_mlp_phases_(post_mlp_phases), calls_(std::move(calls)), context_(context),
+                     std::optional<pllm::openfhe::KeyCallCursor> calls = {},
+                     RotationBasis basis = RotationBasis::Standard)
+        : post_mlp_phases_(post_mlp_phases), basis_(basis), calls_(std::move(calls)), context_(context),
           spool_(request, context, indices, checked_epoch(calls_.has_value(), expected_epoch)) {
         require_no_evaluation_keys();
         std::cerr << "CKKS continuation: eval_key_spool_written_bytes=" << spool_.written_bytes()
@@ -614,6 +654,7 @@ public:
     }
 
     const std::string& tag() const { return spool_.epoch(); }
+    RotationBasis rotation_basis() const { return basis_; }
 
     const EvalKey<DCRTPoly>& borrow_attention_relin(const CryptoContext<DCRTPoly>& context, unsigned phase) const {
         require_loaded_attention_keys(context, phase);
@@ -622,7 +663,8 @@ public:
 
     const EvalKey<DCRTPoly>& borrow_attention_rotation(const CryptoContext<DCRTPoly>& context,
                                                        unsigned phase, int32_t shift) const {
-        require(std::find(q54_attention_shifts.begin(), q54_attention_shifts.end(), shift) !=
+        require(physical_shift(shift, basis_) == shift &&
+                    std::find(q54_attention_shifts.begin(), q54_attention_shifts.end(), shift) !=
                     q54_attention_shifts.end(), "wrong Q54 modeled attention physical shift");
         require_loaded_attention_keys(context, phase);
         return rotations_->at(context->FindAutomorphismIndex(shift));
@@ -642,7 +684,7 @@ public:
                     registered->second == rotations_ && rotations_->size() == Count && installed_.size() == Count,
                 "wrong Q54 projection rotation registry");
         for (const auto rotation : expected) {
-            const auto index = context->FindAutomorphismIndex(rotation);
+            const auto index = context->FindAutomorphismIndex(physical_shift(rotation, basis_));
             const auto key = rotations_->find(index);
             require(installed_.count(index) && key != rotations_->end() && key->second &&
                         key->second->GetCryptoContext() == context && key->second->GetKeyTag() == tag(),
@@ -682,13 +724,7 @@ public:
                           : next_ < stages * two_decode_phases && next_ % stages == static_cast<unsigned>(stage),
                 "continuation evaluation key stage out of order");
         const auto started = std::chrono::steady_clock::now();
-        std::set<uint32_t> desired;
-        for (const auto rotation : rotations(stage)) {
-            desired.insert(context_->FindAutomorphismIndex(rotation));
-        }
-        if (stage == KeyStage::Norm || stage == KeyStage::Attention || stage == KeyStage::Mlp) {
-            desired.insert(0);
-        }
+        const auto desired = continuation_stage_keys(context_, stage, basis_);
         std::cerr << "CKKS continuation: phase=" << (post_mlp_phases_ ? next_ : next_ / stages)
                   << " key_stage=" << static_cast<unsigned>(stage) << '\n';
         replace(desired);
@@ -722,6 +758,7 @@ private:
     }
 
     const unsigned post_mlp_phases_;
+    const RotationBasis basis_;
     std::optional<pllm::openfhe::KeyCallCursor> calls_;
     bool replacement_failed_ = false;
     friend void check_stage_key_faults(const CryptoContext<DCRTPoly>&, const PrivateKey<DCRTPoly>&);
@@ -761,11 +798,14 @@ private:
         require(loaded_relin_.matches(relin_key, 1) && relin_key->GetCryptoContext() == context &&
                     relin_key->GetKeyTag() == tag(),
                 "wrong continuation Attention key identity");
-        require(registered->size() == q54_attention_shifts.size() &&
-                    installed_.size() == q54_attention_shifts.size() + 1 &&
-                    loaded_attention_rotations_.size() == q54_attention_shifts.size(),
+        const auto count = std::count_if(q54_attention_shifts.begin(), q54_attention_shifts.end(),
+            [&](int32_t shift) { return physical_shift(shift, basis_) == shift; });
+        require(registered->size() == std::size_t(count) &&
+                    installed_.size() == std::size_t(count) + 1 &&
+                    loaded_attention_rotations_.size() == std::size_t(count),
                 "wrong continuation Attention rotation key set");
         for (const auto shift : q54_attention_shifts) {
+            if (physical_shift(shift, basis_) != shift) continue;
             const auto index = context->FindAutomorphismIndex(shift);
             require(installed_.count(index), "wrong continuation Attention rotation key set");
             require_spooled_attention_rotation(*registered, loaded_attention_rotations_, context, tag(), index);
@@ -856,17 +896,6 @@ private:
                   << " transition_seconds="
                   << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() << '\n';
         report_key_transition_memory("evaluator after stage key import");
-    }
-
-    static std::vector<int32_t> rotations(KeyStage stage) {
-        switch (stage) {
-            case KeyStage::Norm: return {4, 32, 64, 256, 512, 2048};
-            case KeyStage::Qkv: return {4, 32};
-            case KeyStage::Repack: return {-32, 1, 4, 2048};
-            case KeyStage::Attention: return {4, 32, 64, 256, 512};
-            case KeyStage::Mlp: return {32, 64, 256, 512, 2048};
-            default: throw std::invalid_argument("invalid continuation evaluation key stage");
-        }
     }
 
     void retire_except(const std::set<uint32_t>& desired) {
@@ -1263,20 +1292,6 @@ struct PackedStep {
     uint32_t towers;
     std::vector<double> coefficients;
 };
-
-enum class RotationBasis { Standard, Composed, Compact };
-
-constexpr unsigned physical_rotation_count(unsigned rotation, bool continuation,
-                                           RotationBasis basis = RotationBasis::Standard) {
-    if (!continuation) return 1;
-    if (rotation == 16) return 4;
-    if (basis != RotationBasis::Standard) {
-        if (rotation == 64 || rotation == 512) return 2;
-        if (rotation == 1024) return 4;
-        if (rotation == 2048 && basis == RotationBasis::Compact) return 8;
-    }
-    return rotation == 1024 ? 2 : 1;
-}
 
 struct PackedPlan {
     std::vector<PackedStep> steps;
@@ -2394,7 +2409,10 @@ constexpr uint32_t unary_dense_width = refresh_slots / unary_dense_stride;
 constexpr uint32_t unary_dense_tiles = 2;
 
 std::vector<uint32_t> operator_indices(const CryptoContext<DCRTPoly>& context, uint32_t slots, bool reduced,
-                                        int32_t projection_rotation, UnaryMode unary) {
+                                        int32_t projection_rotation, UnaryMode unary,
+                                        RotationBasis basis = RotationBasis::Standard) {
+    require(basis == RotationBasis::Standard || unary == UnaryMode::Continuation,
+            "composed key basis requires continuation");
     if (unary == UnaryMode::PostMlp42) {
         std::vector<uint32_t> indices;
         for (auto rotation : {32, 64, 256, 512, 2048}) {
@@ -2405,7 +2423,10 @@ std::vector<uint32_t> operator_indices(const CryptoContext<DCRTPoly>& context, u
     if (unary == UnaryMode::Continuation) {
         std::vector<uint32_t> indices;
         for (auto rotation : {-32, 1, 4, 32, 64, 256, 512, 2048}) {
-            indices.push_back(context->FindAutomorphismIndex(rotation));
+            const auto index = context->FindAutomorphismIndex(physical_shift(rotation, basis));
+            if (std::find(indices.begin(), indices.end(), index) == indices.end()) {
+                indices.push_back(index);
+            }
         }
         return indices;
     }
@@ -3512,7 +3533,8 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
 void read_leveled_tail(std::istream& plan, const CryptoContext<DCRTPoly>& context,
                        const std::vector<uint32_t>& indices, std::size_t phases, UnaryMode unary,
                        std::vector<PackedPlan>& post_normalization, PackedPlan& silu, MlpDiagonals& mlp,
-                       uint16_t post_mlp_rms_records = 114, bool generated_q54 = false, bool private_reply = false) {
+                       uint16_t post_mlp_rms_records = 114, bool generated_q54 = false, bool private_reply = false,
+                       RotationBasis basis = RotationBasis::Standard) {
     const bool post_mlp = unary == UnaryMode::PostMlp42;
     const PackedBlock unary_block{0, 0, false, generated_q54, generated_q54};
     constexpr auto reply_towers = post_mlp_norm_towers + entry_towers;
@@ -3522,13 +3544,13 @@ void read_leveled_tail(std::istream& plan, const CryptoContext<DCRTPoly>& contex
             1 + 2 * prior_pairs, unary_block, unary,
             post_mlp ? post_mlp_input_towers : (generated_q54 ? 20 : 19), post_mlp_norm_towers,
             prior_pairs * reply_towers, post_mlp_rms_records,
-            {static_cast<uint16_t>(generated_q54 ? 123 : 0)}));
+            {static_cast<uint16_t>(generated_q54 ? 123 : 0), 0, basis}));
     }
     // Only the unspooled post-MLP arm holds a reply pair across phases.
     silu = read_packed_plan(plan, context, indices, refresh_slots, post_mlp && !private_reply ? 4 : 2,
                            unary_block, unary, 9, 4,
                            post_mlp ? (private_reply ? 0 : reply_towers) + 9 + post_mlp_norm_towers : 0, 114,
-                           {static_cast<uint16_t>(generated_q54 ? 26 : 0)});
+                           {static_cast<uint16_t>(generated_q54 ? 26 : 0), 0, basis});
     for (auto& weights : mlp) {
         weights = read_block_diagonals(plan, refresh_slots / PackedBlock::feature_stride, context, indices);
     }
@@ -3627,9 +3649,10 @@ Q54Binding q54_role_custody_binding(Q54RoleProfile profile, bool fresh_tail, con
     return q54_binding(q54_plan_digest(fresh_tail, profile, launch), epoch, phase, kind);
 }
 
-std::vector<uint32_t> q54_key_indices(const CryptoContext<DCRTPoly>& context, bool fresh_tail) {
+std::vector<uint32_t> q54_key_indices(const CryptoContext<DCRTPoly>& context, bool fresh_tail,
+                                      RotationBasis basis = RotationBasis::Standard) {
     return operator_indices(context, refresh_slots, false, 0,
-                            fresh_tail ? UnaryMode::PostMlp42 : UnaryMode::Continuation);
+                            fresh_tail ? UnaryMode::PostMlp42 : UnaryMode::Continuation, basis);
 }
 
 struct Q54PhaseShape {
@@ -3924,8 +3947,14 @@ private:
     Ciphertext<DCRTPoly> rotate(const Ciphertext<DCRTPoly>& input, int32_t rotation,
                                uint32_t towers, uint32_t degree, double metadata) const {
         check(input, towers, degree, metadata);
-        auto result = context_->EvalRotate(input, rotation);
+        const auto shift = physical_shift(rotation, keys_.rotation_basis());
+        auto result = context_->EvalRotate(input, shift);
         check(result, towers, degree, metadata);
+        const auto count = rotation > 0 ? physical_rotation_count(rotation, true, keys_.rotation_basis()) : 1u;
+        for (unsigned turn = 1; turn < count; ++turn) {
+            result = context_->EvalRotate(result, shift);
+            check(result, towers, degree, metadata);
+        }
         return result;
     }
 
