@@ -1,23 +1,37 @@
 """Evaluate masked Qwen projection and residual floor, with checkpoint-free diagnostics."""
 
 import argparse
+from contextlib import ExitStack, contextmanager, suppress
 import json
 import os
 from pathlib import Path
 from random import Random
 from runpy import run_path
+import signal
+import socket
+from struct import pack, unpack
 import subprocess
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from time import perf_counter
 from unittest.mock import patch
 
+import psutil
+
 from examples.benchmarks.qwen_fusefss_silu import PROMPT, generate, load_model, oracle
 from examples.papers.common import MODEL
+from pllm.deployment import LinkConditions
+from pllm.deployment.wan import BENCHMARK_WAN
+from pllm.runtime.native_wan import NativePartyNetwork
 
 Q12 = 1 << 12
 Q24 = 1 << 24
 TILE_LANES = 256
 ROUND_BATCH_WIDTHS = (1, 2, 4, 8, 19)
 UNFUSED_PROJECTION_ROUNDS = 11
+ROUND_BATCH_NETWORKS = ("local", "direct", "relay")
+ONE_WAY_MS = 15
+LINK_CONTROL = "PLLM_SIGMA_PROBE_LINK_CONTROL"
 
 
 def projected_oracle(gate, up, weights):
@@ -34,12 +48,13 @@ def projected_oracle(gate, up, weights):
     return projected
 
 
-def validate_round_batch_report(report, width, rows, lanes):
+def validate_round_batch_report(report, width, rows, lanes, *, tcp=False):
     tiles = rows * ((lanes + TILE_LANES - 1) // TILE_LANES)
     sizes = [min(width, tiles - first) for first in range(0, tiles, width)]
     waits = UNFUSED_PROJECTION_ROUNDS * len(sizes)
     if (
-        report.get("execution") != "local_separate_process_round_batch"
+        report.get("execution") != ("tcp_separate_process_round_batch" if tcp
+                                    else "local_separate_process_round_batch")
         or report.get("projection_batch_width") != width
         or report.get("projection_batch_sizes") != sizes
         or report.get("projection_logical_exchanges") != UNFUSED_PROJECTION_ROUNDS * tiles
@@ -49,8 +64,169 @@ def validate_round_batch_report(report, width, rows, lanes):
         raise RuntimeError(f"batch {width}: unexpected projection schedule or observed waits")
 
 
-def benchmark_round_batch_fixture(executable):
-    """Execute real SIGMA across local process links, including cross-row tails."""
+@contextmanager
+def round_batch_network(topology, ports):
+    """Route all three protocol streams through one per-party shaper."""
+    roles = ("client", "evaluator-0", "evaluator-1")
+    if topology == "relay":
+        roles += ("relay",)
+    network = NativePartyNetwork(
+        BENCHMARK_WAN, roles, link_conditions=LinkConditions(latency_ms=ONE_WAY_MS),
+    )
+    with ExitStack() as stack:
+        stack.callback(network.close)
+        def routes():
+            yield "client", "evaluator-0", 0, ports[0]
+            yield "client", "evaluator-1", 0, ports[1]
+            if topology == "relay":
+                yield "relay", "evaluator-1", 0, ports[2]
+                relay_port = network.servers[-1].sockets[0].getsockname()[1]
+                yield "evaluator-0", "relay", 0, relay_port
+            else:
+                yield "evaluator-0", "evaluator-1", 0, ports[2]
+
+        network.start(routes())
+        proxies = (network.servers[0], network.servers[1], network.servers[-1])
+        yield tuple(proxy.sockets[0].getsockname()[1] for proxy in proxies), network
+
+
+def probe_round_batch(executable, flag, width, payload, topology):
+    """Run fresh native roles and measure their simultaneous resident memory."""
+    with ExitStack() as stack:
+        env = dict(os.environ)
+        env.pop(LINK_CONTROL, None)
+        control_listener = None
+        network = None
+        if topology != "local":
+            control_dir = stack.enter_context(TemporaryDirectory(prefix="sig-"))
+            control_path = str(Path(control_dir) / "c")
+            control_listener = stack.enter_context(socket.socket(socket.AF_UNIX))
+            control_listener.bind(control_path)
+            control_listener.listen(1)
+            control_listener.settimeout(5)
+            env[LINK_CONTROL] = control_path
+        started = perf_counter()
+        with subprocess.Popen(
+            [executable.resolve(), flag, str(width)], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            start_new_session=True,
+        ) as process:
+            stop = Event()
+            peaks = {}
+            peak_aggregate = None
+            complete_samples = 0
+
+            def sample():
+                nonlocal peak_aggregate, complete_samples
+                try:
+                    dealer = psutil.Process(process.pid)
+                    while not stop.is_set():
+                        readings = {}
+                        for member in [dealer, *dealer.children()]:
+                            try:
+                                readings[member.pid] = member.memory_info().rss
+                            except psutil.NoSuchProcess:
+                                continue
+                        for pid, rss in readings.items():
+                            peaks[pid] = max(peaks.get(pid, 0), rss)
+                        # Exclude snapshots taken before startup or after retirement.
+                        if len(readings) == 3:
+                            peak_aggregate = max(peak_aggregate or 0, sum(readings.values()))
+                            complete_samples += 1
+                        stop.wait(0.005)
+                except psutil.NoSuchProcess:
+                    return
+
+            sampler = Thread(target=sample, name="sigma-projection-rss")
+            sampler.start()
+            try:
+                if control_listener is not None:
+                    with control_listener.accept()[0] as control:
+                        control.settimeout(5)
+                        with control.makefile("rb") as received:
+                            targets = unpack("!3H", received.read(6))
+                        ports, network = stack.enter_context(round_batch_network(topology, targets))
+                        control.sendall(pack("!3H", *ports))
+                stdout, stderr = process.communicate(payload, timeout=120)
+            except BaseException:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+                raise
+            finally:
+                stop.set()
+                sampler.join()
+            elapsed = perf_counter() - started
+        if process.returncode:
+            raise RuntimeError(f"{topology} {flag} {width}: {stderr.strip()}")
+        report = json.loads(stdout)
+        validate_evaluator_pids(report)
+        report.setdefault("seconds", {})["end_to_end_wall_including_process_start"] = elapsed
+        report["native_process_rss"] = {
+            "sampling_interval_seconds": 0.005,
+            "scope": "native dealer and evaluator processes; excludes Python harness and shaper",
+            "full_process_set_samples": complete_samples,
+            "sampled_peak_aggregate_bytes": peak_aggregate,
+            "sampled_peak_dealer_bytes": peaks.get(report["dealer_pid"]),
+            "sampled_peak_evaluator_bytes": [peaks.get(pid) for pid in report["evaluator_pids"]],
+        }
+        if network is not None:
+            report["wan_measurement"] = network.snapshot()
+            report["wan_measurement"]["scope"] = "paced native protocol TCP payload including telemetry"
+            report["wan_measurement"]["excluded"] = [
+                "IP/TCP headers, ACKs and retransmissions", "out-of-band port exchange",
+            ]
+        return report
+
+
+def round_batch_traffic(report, topology):
+    traffic = report["bytes"]
+    fresh_keys = traffic["dealer_material"]
+    correction = traffic["dealer_projection_correction"]
+    dealer_sent = (traffic["setup_geometry_session_and_public_weights"] + fresh_keys
+                   + correction + traffic["masked_client_inputs"])
+    dealer_received = traffic["projected_client_outputs"] + traffic["telemetry"]
+    peer = traffic["peer_projection_frames"] + traffic["peer_publish_ack"]
+    hops = 2 if topology == "relay" else 1
+    client = dealer_sent + dealer_received
+    total = client + hops * peer
+    if topology != "local":
+        wan = report["wan_measurement"]
+        edges = wan["directed_stream_bytes"]
+        # The two role-specific key packets have different encoded lengths.
+        dealer_outbound = {f"client->evaluator-{role}" for role in (0, 1)}
+        expected_edges = {
+            f"evaluator-{role}->client": dealer_received // 2 for role in (0, 1)
+        }
+        peer_path = (("evaluator-0", "relay", "evaluator-1") if topology == "relay"
+                     else ("evaluator-0", "evaluator-1"))
+        for left, right in zip(peer_path, peer_path[1:]):
+            expected_edges[f"{left}->{right}"] = expected_edges[f"{right}->{left}"] = peer // 2
+        if (set(edges) != dealer_outbound | expected_edges.keys()
+                or sum(edges[edge] for edge in dealer_outbound) != dealer_sent
+                or any(edges[edge] != count for edge, count in expected_edges.items())
+                or wan["client_stream_bytes"] != client or wan["total_stream_bytes"] != total):
+            raise RuntimeError(f"{topology}: shaped per-edge bytes differ from native counts")
+        if (wan["conditions"] != BENCHMARK_WAN.to_spec()
+                or wan["link_conditions"] != LinkConditions(latency_ms=ONE_WAY_MS).to_spec()
+                or not wan["enforced"]):
+            raise RuntimeError(f"{topology}: inconsistent WAN profile")
+    return {
+        "scope": "all delivered protocol bytes, including setup, keys, corrections, and telemetry",
+        "all_link_bytes": total,
+        "client_link_bytes": client,
+        "fresh_key_delivery_bytes": fresh_keys,
+        "fresh_projection_correction_bytes": correction,
+        "online_only_payload_bytes_excluding_setup_keys_corrections_and_telemetry": {
+            "all_link": total - traffic["setup_geometry_session_and_public_weights"]
+            - fresh_keys - correction - traffic["telemetry"],
+            "client": traffic["masked_client_inputs"] + traffic["projected_client_outputs"],
+        },
+    }
+
+
+def benchmark_round_batch_fixture(executable, topology="local", *, direct_pairs=False):
+    """Execute real SIGMA across separate process links, including cross-row tails."""
     rows, lanes, outputs = 7, 2 * TILE_LANES + 1, 3
     gate = [[((9 * lane + 7 * row) % 65 - 32) * (Q24 // 16) - 1
              for lane in range(lanes)] for row in range(rows)]
@@ -63,43 +239,55 @@ def benchmark_round_batch_fixture(executable):
     payload = json.dumps([gate, up, tiled, outputs])
     expected = projected_oracle(gate, up, weights)
 
-    def invoke(flag, width):
-        result = subprocess.run(
-            [executable.resolve(), flag, str(width)], input=payload,
-            text=True, capture_output=True, timeout=120,
-        )
-        if result.returncode:
-            raise RuntimeError(f"{flag} {width}: {result.stderr.strip()}")
-        report = json.loads(result.stdout)
-        validate_evaluator_pids(report)
-        return report
-
-    arms = []
-    for width in ROUND_BATCH_WIDTHS:
-        report = invoke("--round-batch", width)
-        validate_round_batch_report(report, width, rows, lanes)
+    def measure(width):
+        report = probe_round_batch(executable, "--round-batch", width, payload, topology)
+        validate_round_batch_report(report, width, rows, lanes, tcp=topology != "local")
         if report.pop("outputs_q24") != expected:
             raise RuntimeError(f"batch {width}: projected Q24 differs from integer oracle")
         if (not 0 < report["projection_batch_live_bytes_per_role_upper_bound"]
                 <= report["projection_batch_live_bytes_per_role_limit"]
                 or (arms and report["bytes"] != arms[0]["bytes"])):
             raise RuntimeError(f"batch {width}: unexpected batching or byte accounting")
-        arms.append(report)
+        report["traffic"] = round_batch_traffic(report, topology)
+        if topology != "local":
+            hops = 2 if topology == "relay" else 1
+            report["estimates"] = {
+                "online_peer_propagation_floor_seconds": report["peer_rounds"] * hops * 2 * ONE_WAY_MS / 1000,
+                "scope": "online peer dependency and publish barrier only; excludes serialization, "
+                         "computation, key delivery, and client boundary",
+            }
+        return report
 
-    late = invoke("--reject-late-projection-frame", 19)
-    if (late["projection_batch_sizes"] != [19, 2]
-            or not late["late_peer_frame_rejected"] or late["result_bytes"] != 0
-            or "outputs_q24" in late
-            or late["evaluator_retirement"] != ["publication_blocked", "final_frame_rejected"]):
-        raise RuntimeError("a late final-frame fault did not block projection publication")
+    arms = []
+    for width in ROUND_BATCH_WIDTHS:
+        arms.append(measure(width))
+    repeats = []
+    if topology == "direct" and direct_pairs:
+        for order in [(8, 19), (19, 8), (8, 19)]:
+            repeats.append([measure(width) for width in order])
+
+    late = None
+    if topology == "local":
+        late = probe_round_batch(executable, "--reject-late-projection-frame", 19, payload, topology)
+        if (late["projection_batch_sizes"] != [19, 2]
+                or not late["late_peer_frame_rejected"] or late["result_bytes"] != 0
+                or "outputs_q24" in late
+                or late["evaluator_retirement"] != ["publication_blocked", "final_frame_rejected"]):
+            raise RuntimeError("a late final-frame fault did not block projection publication")
     return {
-        "network": "local_unshaped_unix_sockets",
+        "network": "local_unshaped_unix_sockets" if topology == "local" else "actual_paced_loopback_tcp",
+        "peer_path": topology,
         "rows": rows,
         "lanes": lanes,
         "outputs": outputs,
         "exact_q24_outputs_per_arm": rows * outputs,
         "serial_batch_width": 1,
+        "latency_scope": "native total covers evaluator launch through dealer reconstruction and "
+                         "role retirement, including key generation and delivery; wall also includes "
+                         "dealer launch and shaped TCP setup",
+        "measurement_repeats_per_width": 1,
         "arms": arms,
+        "paired_width_8_and_19_repeats_in_execution_order": repeats,
         "late_rejection": late,
     }
 
@@ -552,6 +740,10 @@ def main():
     parser.add_argument("--channels", type=int)
     parser.add_argument("--round-batch", type=int, choices=ROUND_BATCH_WIDTHS,
                         help="batch independent projection tiles in the Qwen probe")
+    parser.add_argument("--round-batch-network", choices=(*ROUND_BATCH_NETWORKS, "all"),
+                        help="local Unix, shaped direct TCP, or shaped two-hop peer relay")
+    parser.add_argument("--round-batch-direct-pairs", action="store_true",
+                        help="add three paired width 8 vs 19 repeats in the shaped direct arm")
     boundary = parser.add_mutually_exclusive_group()
     boundary.add_argument("--masked-residual", action="store_true")
     boundary.add_argument("--masked-residual-floor", action="store_true")
@@ -573,6 +765,10 @@ def main():
         parser.error("--probe is required except with --row-energy-oracle")
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
+    if args.round_batch_network is not None and not args.round_batch_fixture:
+        parser.error("--round-batch-network requires --round-batch-fixture")
+    if args.round_batch_direct_pairs and args.round_batch_network not in ("direct", "all"):
+        parser.error("--round-batch-direct-pairs requires --round-batch-network direct or all")
     if args.round_batch is not None and any((
         args.masked_residual, args.masked_residual_floor, args.local_residual_floor,
         args.residual_floor_fixture, args.row_energy_fixture, args.row_energy_oracle,
@@ -588,7 +784,15 @@ def main():
         elif args.row_energy_fixture:
             report = benchmark_row_energy(args.probe)
         elif args.round_batch_fixture:
-            report = benchmark_round_batch_fixture(args.probe)
+            if args.round_batch_network == "all":
+                report = {topology: benchmark_round_batch_fixture(
+                              args.probe, topology, direct_pairs=args.round_batch_direct_pairs)
+                          for topology in ROUND_BATCH_NETWORKS}
+            else:
+                report = benchmark_round_batch_fixture(
+                    args.probe, args.round_batch_network or "local",
+                    direct_pairs=args.round_batch_direct_pairs,
+                )
         else:
             report = benchmark_residual_floor_fixture(args.probe, isolated=args.residual_floor_fixture)
     else:

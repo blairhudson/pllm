@@ -39,8 +39,8 @@ pub(super) fn evaluate(
     session: [u8; 32],
     rows: usize,
     role: u8,
-    mut client: UnixStream,
-    mut peer: UnixStream,
+    mut client: Stream,
+    mut peer: Stream,
 ) -> Result<WorkerOutcome> {
     let schedule = native(projection.channel_schedule(rows, LAYOUT, MATERIAL, options.width))?;
     let mut channel = native(projection.projection_channel(
@@ -138,10 +138,11 @@ pub(super) fn issue_and_release(
     up: &Rows,
     outputs: usize,
     coefficient_bytes: usize,
-    workers: &mut [UnixStream; 2],
+    workers: &mut [Stream; 2],
     processes: &mut [Worker; 2],
     pids: [u32; 2],
     started: Instant,
+    tcp: bool,
 ) -> Result<Value> {
     let rows = gate.len();
     let lanes = gate[0].len();
@@ -234,7 +235,8 @@ pub(super) fn issue_and_release(
         return Err("projection peer byte accounting differs".into());
     }
     Ok(json!({
-        "execution": "local_separate_process_round_batch",
+        "execution": if tcp { "tcp_separate_process_round_batch" }
+                       else { "local_separate_process_round_batch" },
         "evaluator_processes": 2,
         "evaluator_pids": pids,
         "dealer_pid": std::process::id(),

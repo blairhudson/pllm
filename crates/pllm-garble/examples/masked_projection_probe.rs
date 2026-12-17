@@ -13,12 +13,9 @@ use serde_json::{json, Value};
 use std::{
     error::Error,
     io::{self, Read, Write},
-    os::{
-        fd::{AsFd, OwnedFd},
-        unix::net::UnixStream,
-    },
+    os::fd::AsFd,
     process::{Child, Command, ExitCode, Stdio},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use zeroize::Zeroizing;
 
@@ -26,6 +23,9 @@ use zeroize::Zeroizing;
 mod local_floor;
 #[path = "masked_projection_probe/round_channel.rs"]
 mod round_channel;
+#[path = "masked_projection_probe/streams.rs"]
+mod streams;
+use streams::Stream;
 
 const LAYOUT: Layout = Layout::Unfused;
 const MATERIAL: MaterialEncoding = MaterialEncoding::Seeded;
@@ -43,31 +43,25 @@ fn native<T>(result: std::result::Result<T, mw::Error>) -> Result<T> {
     result.map_err(|e| format!("masked projection: {e:?}").into())
 }
 
-fn receive(stream: &mut UnixStream, len: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+fn receive(stream: &mut Stream, len: usize) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(vec![0; len]);
     stream.read_exact(&mut bytes)?;
     Ok(bytes)
 }
 
-fn timed(stream: UnixStream) -> io::Result<UnixStream> {
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-    Ok(stream)
-}
-
-fn number(stream: &mut UnixStream) -> io::Result<usize> {
+fn number(stream: &mut Stream) -> io::Result<usize> {
     let mut bytes = [0; 4];
     stream.read_exact(&mut bytes)?;
     Ok(u32::from_le_bytes(bytes) as usize)
 }
 
-fn send_peer(peer: &mut UnixStream, frame: &[u8]) -> io::Result<()> {
+fn send_peer(peer: &mut Stream, frame: &[u8]) -> io::Result<()> {
     peer.write_all(&(frame.len() as u32).to_le_bytes())?;
     peer.write_all(frame)
 }
 
 fn exchange_floor(
-    peer: &mut UnixStream,
+    peer: &mut Stream,
     role: u8,
     frame: &[u8],
     exact_len: usize,
@@ -85,7 +79,7 @@ fn exchange_floor(
     Ok(incoming)
 }
 
-fn acknowledge_row(peer: &mut UnixStream, role: u8) -> io::Result<()> {
+fn acknowledge_row(peer: &mut Stream, role: u8) -> io::Result<()> {
     // Role 0 cannot publish if role 1 rejects its last share (or vice versa).
     let ready = [1];
     if role == 0 {
@@ -117,9 +111,9 @@ enum WorkerOutcome {
     PublicationBlocked = 3,
 }
 
-fn worker(role: u8, batch: Option<round_channel::Options>) -> Result<WorkerOutcome> {
-    let mut client = timed(UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?))?;
-    let mut peer = timed(UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?))?;
+fn worker(role: u8, batch: Option<round_channel::Options>, tcp: bool) -> Result<WorkerOutcome> {
+    let mut client = Stream::from_fd(io::stdin().as_fd().try_clone_to_owned()?, tcp).timed()?;
+    let mut peer = Stream::from_fd(io::stdout().as_fd().try_clone_to_owned()?, tcp).timed()?;
     let rows = number(&mut client)?;
     let lanes = number(&mut client)?;
     let outputs = number(&mut client)?;
@@ -262,18 +256,23 @@ struct Worker(Child);
 impl Worker {
     fn spawn(
         role: u8,
-        client: UnixStream,
-        peer: UnixStream,
+        client: Stream,
+        peer: Stream,
         batch: Option<round_channel::Options>,
+        tcp: bool,
     ) -> Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         command.arg(role.to_string());
+        command.env_remove(streams::LINK_CONTROL);
+        if tcp {
+            command.arg("--probe-tcp");
+        }
         if let Some(batch) = batch {
             command.args([batch.flag(), &batch.width.to_string()]);
         }
         Ok(Self(command
-            .stdin(Stdio::from(OwnedFd::from(client)))
-            .stdout(Stdio::from(OwnedFd::from(peer)))
+            .stdin(Stdio::from(client.into_fd()))
+            .stdout(Stdio::from(peer.into_fd()))
             .spawn()?))
     }
 }
@@ -322,6 +321,7 @@ fn run(
     residual: Option<Rows>,
     boundary: Boundary,
     batch: Option<round_channel::Options>,
+    tcp_links: Option<streams::Links>,
 ) -> Result<Value> {
     let projection = admit(&gate, &up, &weights, outputs, residual.as_ref())?;
     let rows = gate.len();
@@ -356,15 +356,17 @@ fn run(
         }
     }
     let started = Instant::now();
-    let (a, child_a) = UnixStream::pair()?;
-    let (b, child_b) = UnixStream::pair()?;
-    let (peer_a, peer_b) = UnixStream::pair()?;
+    let tcp = tcp_links.is_some();
+    let [[a, child_a], [b, child_b], [peer_a, peer_b]] = match tcp_links {
+        Some(links) => links,
+        None => streams::local_links()?,
+    };
     let mut processes = [
-        Worker::spawn(0, child_a, peer_a, batch)?,
-        Worker::spawn(1, child_b, peer_b, batch)?,
+        Worker::spawn(0, child_a, peer_a, batch, tcp)?,
+        Worker::spawn(1, child_b, peer_b, batch, tcp)?,
     ];
     let pids = processes.each_ref().map(|worker| worker.0.id());
-    let mut workers = [timed(a)?, timed(b)?];
+    let mut workers = [a.timed()?, b.timed()?];
     let mut session = [0; 32];
     getrandom::fill(&mut session).map_err(|e| e.to_string())?;
     let coefficients: Vec<_> = weights.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -378,7 +380,7 @@ fn run(
     if let Some(batch) = batch {
         return round_channel::issue_and_release(
             batch, &projection, session, &gate, &up, outputs, coefficients.len(),
-            &mut workers, &mut processes, pids, started,
+            &mut workers, &mut processes, pids, started, tcp,
         );
     }
     let mut material_bytes = 0;
@@ -585,14 +587,14 @@ fn run(
     Ok(report)
 }
 
-fn telemetry(stream: &mut UnixStream) -> io::Result<u64> {
+fn telemetry(stream: &mut Stream) -> io::Result<u64> {
     let mut bytes = [0; 8];
     stream.read_exact(&mut bytes)?;
     Ok(u64::from_le_bytes(bytes))
 }
 
 fn check_late_rejection(
-    workers: &mut [UnixStream; 2],
+    workers: &mut [Stream; 2],
     processes: &mut [Worker; 2],
     pids: [u32; 2],
     budget: &arithmetic::Budget,
@@ -614,7 +616,7 @@ fn check_late_rejection(
     }))
 }
 
-fn verify_no_publication(workers: &mut [UnixStream; 2], processes: &mut [Worker; 2]) -> Result<()> {
+fn verify_no_publication(workers: &mut [Stream; 2], processes: &mut [Worker; 2]) -> Result<()> {
     let outcomes = [WorkerOutcome::PublicationBlocked, WorkerOutcome::RejectedFinalFrame];
     for (role, ((worker, process), outcome)) in
         workers.iter_mut().zip(processes).zip(outcomes).enumerate()
@@ -642,6 +644,12 @@ enum Boundary {
 }
 
 fn client(boundary: Boundary, batch: Option<round_channel::Options>) -> Result<()> {
+    let tcp_links = match (batch, std::env::var_os(streams::LINK_CONTROL)) {
+        (Some(options), Some(path)) if options.flag() == "--round-batch" => {
+            Some(streams::tcp_links(path)?)
+        }
+        _ => None,
+    };
     let reader = io::stdin().lock().take(160 << 20);
     let (gate, up, weights, outputs, residual) = if boundary != Boundary::Projection {
         let (gate, up, weights, outputs, residual): (Rows, Rows, Vec<i64>, usize, Rows) =
@@ -666,7 +674,7 @@ fn client(boundary: Boundary, batch: Option<round_channel::Options>) -> Result<(
             let residual = residual.ok_or("missing residual rows")?;
             local_floor::run(&gate, &up, &weights, outputs, &residual)?
         }
-        _ => run(gate, up, weights, outputs, residual, boundary, batch)?,
+        _ => run(gate, up, weights, outputs, residual, boundary, batch, tcp_links)?,
     };
     println!("{report}");
     Ok(())
@@ -676,7 +684,11 @@ fn main() -> Result<ExitCode> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     let worker_exit = |role, args: &[&str]| {
-        worker(role, round_channel::Options::parse(args)?)
+        let (tcp, args) = match args {
+            ["--probe-tcp", "--round-batch", _] => (true, &args[1..]),
+            _ => (false, args),
+        };
+        worker(role, round_channel::Options::parse(args)?, tcp)
             .map(|outcome| ExitCode::from(outcome as u8))
     };
     match args.as_slice() {
