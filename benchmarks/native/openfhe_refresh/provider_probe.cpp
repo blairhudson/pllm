@@ -534,6 +534,10 @@ void report_key_transition_memory(const char* point) {
 enum class KeyStage : unsigned { Norm, Qkv, Repack, Attention, Mlp, Count };
 enum class RotationBasis { Standard, Composed, Compact };
 
+constexpr const RefreshProfile& q54_profile(RotationBasis basis) {
+    return basis == RotationBasis::Compact ? q54_precision48_profile : continuation_extra_tower_profile;
+}
+
 constexpr unsigned physical_rotation_count(unsigned rotation, bool continuation,
                                            RotationBasis basis = RotationBasis::Standard) {
     if (!continuation) return 1;
@@ -4125,10 +4129,10 @@ std::string q54_basis_words(const std::vector<std::shared_ptr<ILNativeParams>>& 
 }
 
 std::shared_ptr<CryptoParametersCKKSRNS> check_generated_q54_context(
-    const CryptoContext<DCRTPoly>& context, const char* error) {
+    const CryptoContext<DCRTPoly>& context, const char* error,
+    const RefreshProfile& profile = continuation_extra_tower_profile) {
     const auto params = context ? std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters())
                                 : nullptr;
-    const auto& profile = continuation_extra_tower_profile;
     require(params && params->GetElementParams() && params->GetParamsQP(), error);
     const auto& basis = params->GetElementParams()->GetParams();
     require(basis.size() == q54_source_towers && basis.front() &&
@@ -4152,10 +4156,12 @@ void scale_generated_q54_coefficients(std::vector<double>& coefficients, int exp
     }
 }
 
-void check_generated_q54_mlp_basis(const CryptoContext<DCRTPoly>& context) {
+void check_generated_q54_mlp_basis(const CryptoContext<DCRTPoly>& context,
+                                   RotationBasis rotations = RotationBasis::Standard) {
     const auto& basis = context->GetCryptoParameters()->GetElementParams()->GetParams();
-    require(basis.at(0)->GetModulus().GetMSB() == 60 && basis.at(1)->GetModulus().GetMSB() == 43 &&
-                basis.at(2)->GetModulus().GetMSB() == 43,
+    const auto bits = q54_profile(rotations).scale_modulus + 1;
+    require(basis.at(0)->GetModulus().GetMSB() == 60 && basis.at(1)->GetModulus().GetMSB() == bits &&
+                basis.at(2)->GetModulus().GetMSB() == bits,
             "wrong generated Q54 MLP Q3 basis");
 }
 
@@ -4195,8 +4201,9 @@ void fourfold_generated_q54_rms(PackedPlan& plan) {
     }
 }
 
-void fourfold_generated_q54_plan(GeneratedQ54Plan& plan, const CryptoContext<DCRTPoly>& context, bool trained = false) {
-    check_generated_q54_mlp_basis(context);
+void fourfold_generated_q54_plan(GeneratedQ54Plan& plan, const CryptoContext<DCRTPoly>& context, bool trained = false,
+                                 RotationBasis basis = RotationBasis::Standard) {
+    check_generated_q54_mlp_basis(context, basis);
     // Trained clear preflight covers the actual coefficients. Native parsing
     // already bounds unscaled O and Up by 2; apply the same exact ×4 lift.
     scale_generated_q54_coefficients(plan.output_projection, 2, trained ? 8 : 0x1p-12);

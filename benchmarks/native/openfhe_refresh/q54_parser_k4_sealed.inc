@@ -377,6 +377,37 @@ void check_q54_k4_sealed_parser(const char* path, const CryptoContext<DCRTPoly>&
     require(static_cast<bool>(file.read(bytes.data(), q54_k4_sealed_bytes)), "short sealed K4 Q54 fixture");
     pllm::openfhe::require_end_of_key_stream(file);
     bytes.pop_back();
+    {
+        constexpr auto compact = RotationBasis::Compact;
+        const auto wide = refresh_context(q54_precision48_profile, composed_ring, refresh_slots, HEStd_128_classic, 54);
+        wide->Enable(LEVELEDSHE);
+        const auto read = [&](const CryptoContext<DCRTPoly>& ctx, RotationBasis basis) {
+            Q54PlanBuffer buffer(bytes);
+            std::istream stream(&buffer);
+            return read_generated_q54_k4_plan(stream, ctx, basis);
+        };
+        constexpr auto wrong_context = "wrong sealed K4 Q54 context or ordered basis";
+        constexpr auto wrong_pin = "generated sealed K4 Q54 provider plan pin differs";
+        expect_refusal(context, wrong_context, [&] { read(context, compact); });
+        expect_refusal(wide, wrong_context, [&] { read(wide, RotationBasis::Standard); });
+        expect_refusal(wide, wrong_pin, [&] { read(wide, compact); });
+        auto& scale = bytes.at(sizeof(q54_k4_sealed_manifest) + 2 * sizeof(uint16_t));
+        require(scale == 42, "wrong K4 control scale");
+        scale = 48;
+        expect_refusal(context, wrong_pin, [&] { read(context, RotationBasis::Standard); });
+        const auto plan = read(wide, compact);
+        for (unsigned phase = 0; phase < two_decode_phases; ++phase) {
+            require(plan.normalization.at(phase).rotation_basis == compact &&
+                        plan.attention.at(phase).rotation_basis == compact &&
+                        plan.residual_normalization.at(phase).rotation_basis == compact &&
+                        plan.silu.rotation_basis == compact,
+                    "lost compact K4 rotation basis");
+            check_q54_k4_evaluator_schedule(plan.attention.at(phase), plan.attention_profile, wide);
+            check_program(plan.residual_normalization.at(phase), 121, 10, {32, 64, 256, 512, 2048});
+        }
+        scale = 42;
+        check_no_keys(wide);
+    }
     const auto decode = [&] {
         Q54PlanBuffer buffer(bytes);
         std::istream wire(&buffer);
