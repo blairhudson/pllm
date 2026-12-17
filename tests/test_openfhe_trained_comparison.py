@@ -31,6 +31,47 @@ REPORT = {
 }
 
 
+@pytest.mark.parametrize(("remainder", "minimum"), [
+    ((-1., 2.), 2.),                # Interior minimum: cancel the first coordinate.
+    ((1., 2.), np.sqrt(5)),         # Remove the replay error entirely.
+    ((-4., 2.), np.sqrt(8)),        # Further cancellation would require amplification.
+    ((-2., 0.), 0.),
+])
+def test_k4_replay_floor_respects_direction_and_reduction_only(remainder, minimum):
+    a = np.array([2., 0.])
+    b = np.array(remainder)
+    assert sensitivity._replay_floor(*map(np.linalg.norm, (a, b, a + b))) == pytest.approx(minimum)
+    assert sensitivity._replay_floor(0., 3., 3.) == 3.
+    with pytest.raises(ValueError, match="inconsistent"):
+        sensitivity._replay_floor(1., 3., 1.)
+
+
+def test_k4_budget_uses_paired_rows_and_independent_rms_padding():
+    # Equal and opposite errors cancel in the last row. The separate maxima
+    # over replay and remainder belong to different rows.
+    unit = sensitivity.control.RELATIVE_TARGET
+    a = np.array([8., 0., 0., 0., 0., 3.]) * unit
+    b = np.array([0., 4., 0., 0., 0., -3.]) * unit
+    report = {
+        "rms_residual_replay": {"rows": [
+            {"position": i, "replay_vs_ideal_relative_l2": abs(x), "decoded_vs_replay_relative_l2": abs(y)}
+            for i, (x, y) in enumerate(zip(a, b, strict=True))
+        ]},
+        "decoded_terminals": [
+            {"prefix": p, "rows": n, "max_abs_inactive_by_terminal": [n * unit, 20 * unit],
+             "rms_relative_l2_per_row": abs((a + b)[p-n:p]).tolist()}
+            for p, n in trained.observer.PHASES
+        ],
+    }
+    screen = sensitivity.replay_budget(report, replay_divisor=8, remainder_divisor=4)
+    assert screen["joint_relative_l2_triangle_max"] == pytest.approx(1.125 * unit)
+    assert screen["required_padding_divisor"] == 4
+    assert screen["best_replay_only_relative_l2_per_row"] == pytest.approx([0., 4 * unit, 0., 0., 0., 0.])
+    report["rms_residual_replay"]["rows"].reverse()
+    with pytest.raises(ValueError, match="replay order"):
+        sensitivity.replay_budget(report, replay_divisor=8, remainder_divisor=4)
+
+
 def test_k4_cached_value_accounts_for_head_cancellation_and_anchor_errors():
     # Projected errors -3 and +5 give +2, -1, +3 despite cancellation.
     anchor = np.array([[.75, .25], [.75, .25]])

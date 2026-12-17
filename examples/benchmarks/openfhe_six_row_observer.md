@@ -625,6 +625,28 @@ were 7.44e-8 and 6.70e-8 there, but 1.08e-7 to 1.24e-7 on prefill.
 Improving the input to RMSNorm alone therefore gives no evidence of
 passing prefill or padding. The replay covers active rows only.
 
+#### How much error reduction would suffice?
+
+Run `replay_budget(report, replay_divisor=8, remainder_divisor=4)` from
+`examples.benchmarks.openfhe_k4_rms_sensitivity` on the trained comparison
+JSON. It needs only the reported distances and padding maxima.
+
+Let A be replay minus ideal and B be decoded minus replay, both divided
+by the ideal row norm. The three reported distances give their dot product
+via `2 A·B = ||A+B||² - ||A||² - ||B||²`. Holding B fixed and choosing
+the best `0 ≤ s ≤ 1` separately for each row, the minimum `||sA+B||`
+on the both-delays run was **1.131, 1.220, 1.038, 1.043, 0.740, 0.670**
+times tolerance, in token order (nearest 0.001). All four prefill rows
+still miss. This rules out simply shrinking A along its observed direction
+with B fixed; a new schedule can change both vectors.
+
+Without relying on cancellation, shrinking A eightfold and B fourfold
+would give `max_rows(||A||/8 + ||B||/4) < 8.876e-8` on that run. RMS
+padding independently needs a 2.333× reduction (rounded up). For the
+rotate-first run the same active-row estimate is 1.836e-7; divisors 16
+and 8 give <9.179e-8, with padding needing 6.854×. These are hypothetical
+targets, not measured improvements or a change to the comparison gates.
+
 ### Remaining integration and release gates
 
 - Bind the delayed RMS route and the comparator to the same frozen source,

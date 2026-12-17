@@ -2,6 +2,7 @@
 
 from fractions import Fraction
 from itertools import product
+from math import isfinite, sqrt, ulp
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,58 @@ _RADII = (
     1.8742131463544602e-6, 1.1956344767918784e-7, 5.704760014304854e-8,
     1.121003715373882e-7, 1.861509209300032e-6, 1.861517292288369e-6,
 )
+
+
+def _replay_floor(a, b, total):
+    """Minimum ||s*A + B|| for 0 <= s <= 1 from ||A||, ||B||, ||A+B||."""
+    if not all(isfinite(x) and x >= 0 for x in (a, b, total)):
+        raise ValueError("invalid RMS replay distance")
+    scale = max(a, b, total)
+    if scale == 0:
+        return 0.
+    a, b, total = a / scale, b / scale, total / scale
+    # Allow rounding in the three separately evaluated row norms.
+    if not abs(a - b) - 64 * ulp(1.) <= total <= a + b + 64 * ulp(1.):
+        raise ValueError("inconsistent RMS replay distances")
+    dot = (total**2 - a**2 - b**2) / 2
+    if dot >= 0:
+        return scale * b
+    if -dot >= a**2:
+        return scale * total
+    return scale * sqrt(max(0., b**2 - (dot / a)**2))
+
+
+def replay_budget(report, *, replay_divisor, remainder_divisor):
+    """Screen hypothetical error reductions using only an existing trained report."""
+    if not all(isfinite(x) and x >= 1 for x in (replay_divisor, remainder_divisor)):
+        raise ValueError("invalid RMS error reduction")
+    replay = report["rms_residual_replay"]["rows"]
+    floors = []
+    bounds = []
+    padding = 0.
+    for phase, (prefix, rows) in zip(report["decoded_terminals"], trained.observer.PHASES, strict=True):
+        if (phase["prefix"], phase["rows"]) != (prefix, rows):
+            raise ValueError("wrong RMS phase order")
+        inactive = phase["max_abs_inactive_by_terminal"][0]
+        if not isfinite(inactive) or inactive < 0:
+            raise ValueError("invalid RMS padding")
+        padding = max(padding, inactive)
+        for i, total in zip(range(prefix - rows, prefix), phase["rms_relative_l2_per_row"], strict=True):
+            row = replay[i]
+            if row["position"] != i:
+                raise ValueError("wrong RMS replay order")
+            a = row["replay_vs_ideal_relative_l2"]
+            b = row["decoded_vs_replay_relative_l2"]
+            floors.append(_replay_floor(a, b, total))
+            # Do not assume today's cancellation survives a schedule change.
+            bounds.append(a / replay_divisor + b / remainder_divisor)
+    if len(replay) != len(floors):
+        raise ValueError("wrong RMS replay row count")
+    return {
+        "best_replay_only_relative_l2_per_row": floors,
+        "joint_relative_l2_triangle_max": max(bounds),
+        "required_padding_divisor": max(1., padding / control.RELATIVE_TARGET),
+    }
 
 
 def _cached_value_screen(anchor, later, upper, lower):
