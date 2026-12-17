@@ -506,6 +506,43 @@ injected real-slot decode noise. This comparison does not isolate the
 source of active-row error. The trained comparison returned
 `comparison_pass=false`; the scoped invocation is spent.
 
+### How much residual error can RMSNorm tolerate?
+
+With the snapshot and independent pin from **Supervised offline K4 replay**:
+
+```sh
+PYTHONPATH=python OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
+  .venv/bin/python -m pllm benchmark check \
+  examples.benchmarks.openfhe_k4_rms_sensitivity:local_checks \
+  --factory --trust-python --format json
+```
+
+At each ideal residual midpoint, use the historical decoded residual L2
+upper bound `r` as a perturbation size. Evaluate both signs along the row
+and along the leading right singular vector of the RMSNorm Jacobian `J`
+divided by the baseline output norm. Report the larger relative L2 in each
+pair. For an isotropic direction the linearized root mean square response
+is `r * ||J||_F / sqrt(width)`, with `J` normalized as above.
+
+| Position | Radial | Leading | Isotropic RMS | Observed encrypted RMSNorm | Linearized L2 budget |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 6.921e-8 | 3.050e-5 | 1.267e-5 | 1.351e-5 | 6.145e-9 |
+| 1 | 7.254e-9 | 1.947e-6 | 8.074e-7 | 8.248e-7 | 6.142e-9 |
+| 2 | 1.760e-9 | 8.829e-7 | 3.667e-7 | 4.146e-7 | 6.462e-9 |
+| 3 | 4.217e-9 | 1.779e-6 | 7.409e-7 | 8.201e-7 | 6.303e-9 |
+| 4 | 4.769e-8 | 2.666e-5 | 1.108e-5 | 1.177e-5 | 6.981e-9 |
+| 5 | 1.004e-7 | 3.284e-5 | 1.368e-5 | 1.371e-5 | 5.668e-9 |
+
+Observed error was 1.002–1.131 times the isotropic estimate across all
+six rows. The spike at positions 0, 4 and 5 is consistent with their much
+larger residual errors. Sensitivity varies little: allocating the full
+`1e-7` target to the leading direction gives `1e-7 / ||J||₂` between
+`5.67e-9` and `6.98e-9`. This local estimate leaves no allowance for
+approximation or terminal noise. The `0.001` residual domain check alone
+cannot establish terminal accuracy. The experiment does not recover the
+actual error directions, explain padding, or identify which operation
+introduced the error.
+
 ### Private residual replay
 
 On a new trained serial comparison with all six residuals inside the

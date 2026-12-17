@@ -12,6 +12,7 @@ from weakref import ref
 import numpy as np
 import pytest
 
+from examples.benchmarks import openfhe_k4_rms_sensitivity as sensitivity
 from examples.benchmarks import openfhe_trained_comparison as trained
 from pllm.metrics import benchmark_check
 from pllm.runtime.benchmark_memory import BenchmarkMemoryError, ResourcePolicyReadings
@@ -28,6 +29,28 @@ REPORT = {
     "rms_row_relative_l2_max": 1e-8,
     "mlp_all_slot_abs_error_max": 1e-6,
 }
+
+
+def test_k4_directional_response_with_one_active_channel():
+    # A single nonzero coordinate makes the radial and transverse directions
+    # independent. The last channel has the largest transverse gain.
+    width = sensitivity.control.WIDTH
+    x = np.zeros(width)
+    x[0] = amplitude = 0.14
+    gamma = np.linspace(0.25, 1.0, width)
+    radius = 2e-6
+    response = sensitivity._response(x, gamma, radius)
+    floor = width * sensitivity.control.TRAINED_POST_RMS.epsilon
+    energy = amplitude**2 + floor
+    shrink = np.sqrt(energy / (energy + radius**2))
+    radial = max(abs((1 + d / amplitude) * np.sqrt(energy / ((amplitude + d)**2 + floor)) - 1)
+                 for d in (-radius, radius))
+    transverse = gamma[1:] / (gamma[0] * amplitude)
+    gains = np.r_[floor / (energy * amplitude), transverse]
+    assert response["radial_relative_l2"] == pytest.approx(radial, abs=1e-15)
+    assert response["leading_relative_l2"] == pytest.approx(np.hypot(1 - shrink, shrink * radius * transverse[-1]))
+    assert response["linearized_isotropic_rms_relative_l2"] == pytest.approx(radius * np.sqrt(np.mean(gains**2)))
+    assert response["linearized_residual_l2_budget"] == pytest.approx(sensitivity.control.RELATIVE_TARGET / transverse[-1])
 
 
 def _write_sparse_bf16_operands(shard, header_size):
