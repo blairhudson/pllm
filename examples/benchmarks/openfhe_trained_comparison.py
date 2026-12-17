@@ -205,14 +205,15 @@ def _run_trained_k4_comparison(checkpoint, probe, scratch_path, *, expected_sour
             upstream._require_empty_q54_scratch(fd, "trained K4")
             roles._check_generated_q54_disk(fd, scratch["minimum_free_bytes_before_staging_same_filesystem"])
             with _private_plan(fd, resources) as (writer, close_writer, plan):
-                plan_pin = binding = record = None
+                plan_pin = binding = record = post_gamma = None
 
-                def stage(provider, fixture, operand, clear):
-                    nonlocal plan_pin, binding, record
+                def stage(provider, fixture, operand, clear, gamma):
+                    nonlocal plan_pin, binding, record, post_gamma
                     if (plan_pin is not None or operand != expected_source_sha256
                             or len(provider) != scratch["provider_plan_limit_bytes"]
                             or len(fixture) != scratch["client_fixture_limit_bytes"]):
                         raise ValueError("trained K4 split differs from admission")
+                    post_gamma = gamma
                     plan_pin = len(provider), sha256(provider).hexdigest(), blake2b(provider, digest_size=32).hexdigest()
                     binding = operand, clear, sha256(fixture).hexdigest()
                     record = (bytes.fromhex(operand + plan_pin[2]) + blake2b(fixture, digest_size=32).digest()
@@ -249,7 +250,7 @@ def _run_trained_k4_comparison(checkpoint, probe, scratch_path, *, expected_sour
                     result = roles._Q54DelayedResult(identity, bytes(memoryview(staged)[:size]))
                     del staged
         check()
-        report = request._assess_delayed_result(result)
+        report = request._assess_delayed_result(result, post_gamma=post_gamma)
         check()
         return dict(report, clear_replay=clear_report, evaluator_threads=1, transport="local",
                     preparation_seconds=role_start - started, elapsed_seconds=monotonic() - role_start)

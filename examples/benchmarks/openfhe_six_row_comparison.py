@@ -189,7 +189,7 @@ class SixRowComparison:
             raise ValueError("Q54 delayed comparison requires the private role result")
         return _assess(pending, terminal_slots, residual_slots)
 
-    def _assess_delayed_result(self, result):
+    def _assess_delayed_result(self, result, *, post_gamma=None):
         """Consume the delayed handoff and return aggregate assessment only."""
         pending, clear, identity = self._take_pending()
         if type(result) is not roles._Q54DelayedResult:
@@ -204,13 +204,53 @@ class SixRowComparison:
         terminals = np.frombuffer(view[:roles._Q54_RESULT_BYTES], dtype="<f8")
         residuals = np.frombuffer(view[roles._Q54_RESULT_BYTES:diagnostic_offset], dtype="<f8")
         report = _assess(pending, terminals, residuals, encrypted_residual=True)
-        _, _, reference = pending
+        _, phases, reference = pending
+        if post_gamma is not None and report["residual_below_0_001"]:
+            report["rms_residual_replay"] = _rms_residual_replay(
+                phases, reference, terminals, residuals, post_gamma,
+            )
         terminal_errors = upstream._fresh_tail_diagnostics(terminals, reference, clear)
         report["terminal_error_components"] = terminal_errors
         report["decode_noise_diagnostics"] = upstream._q54_decode_comparison(
             view[diagnostic_offset:], terminal_errors, fourfold=True,
         )
         return report
+
+
+def _rms_residual_replay(phases, reference, terminals, residuals, gamma):
+    """Compare active rows in ideal RMS units. The residual decode adds its own noise."""
+    rows = []
+    first_errors = []
+    for phase, expected, actual, decoded in zip(
+        phases, reference, terminals.reshape(-1, 2, upstream.SLOTS),
+        residuals.reshape(-1, upstream.SLOTS), strict=True,
+    ):
+        def active(slots):
+            return slots.reshape(upstream.WIDTH, upstream.STRIDE).T[:phase.rows]
+
+        ideal = active(expected[0])
+        observed = active(actual[0])
+        with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+            replay, _ = upstream.tail_control._rms_oracle(active(decoded), gamma)
+            error = active(decoded) - active(phase.residual)
+            norms = np.linalg.norm(ideal, axis=1)
+            propagated = np.linalg.norm(replay - ideal, axis=1) / norms
+            remainder = np.linalg.norm(observed - replay, axis=1) / norms
+        first_errors.append(error[0].copy())
+        for i in range(phase.rows):
+            rows.append({
+                "position": phase.prefix - phase.rows + i,
+                "replay_vs_ideal_relative_l2": float(propagated[i]) if np.isfinite(propagated[i]) else None,
+                "decoded_vs_replay_relative_l2": float(remainder[i]) if np.isfinite(remainder[i]) else None,
+            })
+    # Compare the packed column shared by the prefill and both decode phases.
+    cosines = []
+    for i, left in enumerate(first_errors):
+        for right in first_errors[i + 1:]:
+            with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+                cosine = (left @ right) / (np.linalg.norm(left) * np.linalg.norm(right))
+            cosines.append(float(cosine) if np.isfinite(cosine) else None)
+    return {"rows": rows, "first_column_residual_error_cosines": cosines}
 
 
 def _assess(pending, terminal_slots, residual_slots, *, encrypted_residual=False):
@@ -706,7 +746,8 @@ def _prepare_clear_references(staged, binding, candidate, *, fixture, check_work
             candidate, staged, binding, descriptor_skip, checked_clear_sha256=replay["sha256"],
         )
         if trained_launch is not None:
-            trained_launch(provider, fixture, binding.sha256, replay["sha256"])
+            gamma.setflags(write=False)
+            trained_launch(provider, fixture, binding.sha256, replay["sha256"], gamma)
             admission = trained_launch, None
         del provider
         if check_work is not None:

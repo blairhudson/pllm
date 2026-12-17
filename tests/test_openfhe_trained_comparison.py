@@ -370,6 +370,11 @@ def test_supervised_k4_serial_handoff(tmp_path, sparse_k4_snapshot, serial_contr
     else:
         report = run()
         assert report["comparison_pass"] and report["clear_replay"]["checked_terminal_slots"] == 24576
+        replay = report["rms_residual_replay"]
+        assert replay["first_column_residual_error_cosines"] == [None] * 3
+        assert [row["position"] for row in replay["rows"]] == list(range(6))
+        for row in replay["rows"]:
+            assert row["replay_vs_ideal_relative_l2"] == row["decoded_vs_replay_relative_l2"] == 0
         quote = report["resource_quote"]
         assert quote["approved_generated_peak_bytes"] == quote["phases"]["live_through_assessment"]["rss_basis_bytes"]
         assert quote["launch_available_bytes"] == trained.trained_k4_serial_prequote()["launch_available_bytes"]

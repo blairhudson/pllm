@@ -22,6 +22,7 @@ _INTERMEDIATE_WIDTH = 4864
 _CHECKPOINT_METADATA = 16 * _MIB
 _DESCRIPTOR_REPLAY_WORKSPACE = 32 * _MIB
 _HANDOFF_REPORT_WORKSPACE = _MIB
+_POST_GAMMA_BYTES = 8 * ckks.WIDTH
 _RETAINED_COMPARISON = ("ideal_terminals", "delayed_clear_terminals", "residual_center_and_enclosure")
 
 
@@ -146,7 +147,7 @@ def trained_k4_serial_prequote():
     plan_growth = 4 * (upstream._DESCRIPTOR_K4_CLEAR_BYTES - upstream._RESCALED_RMS_CLEAR_BYTES)
     rss = (generated["rss_basis_bytes"] + generated["payload_allowance_bytes"] - ciphertext_cache
            + plan_growth + ckks.TRAINED_STAGING_ALLOWANCE + _HANDOFF_REPORT_WORKSPACE
-           + _TRAINED_Q54_LAUNCH_PIPE_BYTES)
+           + _TRAINED_Q54_LAUNCH_PIPE_BYTES + _POST_GAMMA_BYTES)
     keys = (len(ckks.ROTATION_KEYS) + 1) * 4 * (upstream.Q + upstream.P) * _MIB
     peak = rss + refresh_rss_margin(rss)
     return {
@@ -230,11 +231,18 @@ def trained_k4_admission_quote(generated_candidate, *, evaluator_threads=1, wan=
     live_owners["plan_copies"] = len(copies) * upstream._DESCRIPTOR_K4_CLEAR_BYTES
     handoff = phases["handoff"]["rss_owner_bytes"].copy()
     staging = handoff.pop("trained_staging_allocator_retention")
+    # Only serial assessment retains the bound post-attention gamma. The
+    # active-row replay runs separately in the phase assessment workspace.
+    handoff["post_gamma"] = _POST_GAMMA_BYTES
+    phases["handoff"] = _phase(phases["handoff"]["rss_basis_bytes"], {
+        **handoff, "trained_staging_allocator_retention": staging,
+    })
     phases["live_through_assessment"] = _phase(live["rss_basis_bytes"], {
         # Includes plan/fixture copies, concurrent roles, all replies, pipe
         # and slot staging, private references, assessment and diagnostics.
         **live_owners,
         "private_launch_pipes": _TRAINED_Q54_LAUNCH_PIPE_BYTES,
+        "post_gamma": _POST_GAMMA_BYTES,
         "trained_staging_allocator_retention": staging,
         "binding_and_report": handoff["binding_and_report"],
     })

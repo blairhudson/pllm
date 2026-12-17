@@ -465,8 +465,9 @@ OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
   'tests/test_openfhe_trained_comparison.py::test_supervised_k4_serial_handoff[success]'
 ```
 
-The serial estimate includes 1 MiB for both launch pipes. With 25% margin
-it totals 7,618,593,785 bytes of process RSS. Scratch payload peaks at an
+The current serial estimate includes 1 MiB for both launch pipes and
+1,024 bytes for the private post-attention gamma at handoff and assessment.
+With 25% margin it totals 7,618,595,065 bytes of process RSS. Scratch payload peaks at an
 estimated 3,196,592,447 bytes; require 3 GiB free after staging. Neither
 the estimate nor the test process peak measures encrypted role high-water.
 
@@ -505,6 +506,26 @@ injected real-slot decode noise. This comparison does not isolate the
 source of active-row error. The trained comparison returned
 `comparison_pass=false`; the scoped invocation is spent.
 
+### Private residual replay
+
+On a new trained serial comparison with all six residuals inside the
+radius, `rms_residual_replay` uses the bound post-attention gamma and
+the exact RMS oracle on the active decoded Q20 rows. For each position
+it reports two L2 distances divided by the ideal RMS row norm:
+
+- `replay_vs_ideal_relative_l2`: error reproduced from the decoded residual.
+- `decoded_vs_replay_relative_l2`: discrepancy between the decoded RMS
+  terminal and that replay.
+
+The two magnitudes do not add: the error vectors can cancel. The residual
+decode introduces noise of its own, so the second distance does not isolate
+encrypted RMS arithmetic. `first_column_residual_error_cosines` compares
+decoded-minus-ideal residual directions for positions (0,4), (0,5), (4,5)
+in that order; a zero vector gives `null`. Similar directions suggest a
+shared error across phases. No slots leave assessment. The original RMS,
+MLP, padding and residual checks determine `comparison_pass`. Historical
+aggregate reports lack the vectors needed to reconstruct this diagnostic.
+
 ### Remaining integration and release gates
 
 - Bind the delayed RMS route and the comparator to the same frozen source,
@@ -524,7 +545,7 @@ source of active-row error. The trained comparison returned
   overlap, comparison buffers, 32 MiB staging, 25% margin, the 988,114,208 B
   checkpoint/cache charge, staged provider plan, ciphertext spools and
   full key-spool cache. The existing 3 GiB scratch floor is a minimum.
-  Enforce the exact 12,969,120,384-byte local launch estimate, 1 GiB
+   Enforce the exact 12,969,121,664-byte local launch estimate, 1 GiB
   ongoing availability, 8 GiB sampled aggregate RSS, normal pressure
   and zero swap growth at 100 ms on Darwin. Keep one absolute deadline for
   work, with bounded retirement and publication. Verify actual capacity and

@@ -67,7 +67,7 @@ def test_local_quote_prices_checkpoint_handoff_and_live_owners(tiny_generated_sh
     prequote = admission.trained_k4_serial_prequote()
     assert {key: quote[key] for key in prequote} == prequote
     assert quote["file_cache_bytes"] == 988_114_208 + 107_290_887 + 387_973_216 + 9 * (296 << 20)
-    assert quote["launch_available_bytes"] == 7_618_593_785 + quote["file_cache_bytes"] + (1 << 30)
+    assert quote["launch_available_bytes"] == 7_618_595_065 + quote["file_cache_bytes"] + (1 << 30)
 
     checkpoint, prep, handoff, live = quote["phases"].values()
     assert checkpoint["rss_owner_bytes"]["retained_fp32_slices"] == 1_206_272
@@ -84,6 +84,7 @@ def test_local_quote_prices_checkpoint_handoff_and_live_owners(tiny_generated_sh
         "ideal_terminals": 196_608,
         "delayed_clear_terminals": 196_608,
         "residual_center_and_enclosure": 294_912,
+        "post_gamma": 1_024,
         "binding_and_report": 1 << 20,
     }
     assert live["rss_owner_bytes"] == {
@@ -91,11 +92,12 @@ def test_local_quote_prices_checkpoint_handoff_and_live_owners(tiny_generated_sh
         "process_buffers": 4_146_556,
         "delayed_comparison_workspace": 958_464,
         "private_launch_pipes": 1 << 20,
+        "post_gamma": 1_024,
         "trained_staging_allocator_retention": 32 << 20,
         "binding_and_report": 1 << 20,
     }
-    assert quote["estimated_peak_rss_bytes"] == live["estimated_peak_rss_bytes"] == 6_094_875_028
-    assert quote["estimated_peak_rss_with_margin_bytes"] == 7_618_593_785
+    assert quote["estimated_peak_rss_bytes"] == live["estimated_peak_rss_bytes"] == 6_094_876_052
+    assert quote["estimated_peak_rss_with_margin_bytes"] == 7_618_595_065
     for phase in quote["phases"].values():
         basis = phase["rss_basis_bytes"] + sum(phase["rss_owner_bytes"].values())
         assert phase["rss_margin_bytes"] == (basis + 3) // 4
@@ -137,7 +139,13 @@ def test_clear_quote_matches_offline_phases_without_native_plan(tiny_generated_s
             quote["estimated_peak_rss_with_margin_bytes"] + 988_114_208 + (1 << 30)
         )
     assert pin["launch_available_bytes"] < clear["launch_available_bytes"] < full["launch_available_bytes"]
-    assert clear["phases"] == {k: full["phases"][k] for k in ("checkpoint", "preparation", "handoff")}
+    for name in ("checkpoint", "preparation"):
+        assert clear["phases"][name] == full["phases"][name]
+    offline = clear["phases"]["handoff"]
+    assert "post_gamma" not in offline["rss_owner_bytes"]
+    assert full["phases"]["handoff"] == admission._phase(
+        offline["rss_basis_bytes"], {**offline["rss_owner_bytes"], "post_gamma": 1_024},
+    )
     assert clear["estimated_peak_rss_with_margin_bytes"] == full["phases"]["preparation"][
         "estimated_peak_rss_with_margin_bytes"
     ]

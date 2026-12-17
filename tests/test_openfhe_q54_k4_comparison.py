@@ -77,6 +77,31 @@ def test_k4_prepares_bound_fixture_and_independent_checked_references(operands, 
         request.assess(terminals)
 
 
+def test_residual_replay_distinguishes_propagated_and_terminal_errors(operands):
+    staged, _, _ = operands
+    request, _ = comparison._prepare_k4_comparison(*operands)
+    _, phases, reference = request._pending
+    decoded = np.stack([phase.residual for phase in phases])
+    terminals = np.stack(reference)
+    gamma = staged[4].astype(np.float64)
+    for index, phase in enumerate(phases):
+        decoded[index, 0] += -1e-6 if index == 2 else 1e-6
+        rows = upstream._packed_rows(decoded[index], phase.rows)
+        normalized = rows / np.sqrt(np.mean(rows**2, axis=1, keepdims=True) + upstream.tail_control.TRAINED_POST_RMS.epsilon)
+        terminals[index, 0] = upstream._pack(normalized * gamma)
+        decoded[index, -1] = 0.25  # Padding is not an active input to the replay.
+    terminals[0, 0, 1] += 1e-3
+    report = comparison._rms_residual_replay(phases, reference, terminals.ravel(), decoded.ravel(), gamma)
+    assert report["first_column_residual_error_cosines"] == pytest.approx([1, -1, -1])
+    for row in report["rows"]:
+        propagated = row["replay_vs_ideal_relative_l2"]
+        remainder = row["decoded_vs_replay_relative_l2"]
+        assert (propagated > 1e-9) == (row["position"] in (0, 4, 5))
+        assert (remainder > 1e-9) == (row["position"] == 1)
+    assert not comparison._assess(request._pending, terminals.ravel(), decoded.ravel(),
+                                  encrypted_residual=True)["comparison_pass"]
+
+
 def test_k4_cannot_launch_or_assess_a_role_frame_even_with_pinned_ingress():
     staged, binding, skip = upstream._generated_composition_operands()
     # Different weights, identical generated ingress. The generated operand
