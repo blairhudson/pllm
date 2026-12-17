@@ -395,8 +395,13 @@ The ciphertext evaluator and key-free parser now use the same schedule
 admission for legacy K1 (136 steps) and refined K4 PRE64 (143 steps).
 The generated plan selects the profile. Admission checks both heads'
 live towers, logical SSA order, physical rotation chains and post-drops.
-The sealed K4 check covers 43 physical rotations, the SSA103 fork, the
-SSA129 weight/value product and the SSA145 output at 21 towers.
+The sealed K4 check covers 43 physical attention rotations, the SSA103
+fork, the SSA129 weight/value product, its 24-tower degree-two sum through
+the SSA143 doubling (then one drop), and the raw SSA145 output (22 towers,
+scale degree 2). The wire still describes the eager 21-tower result. In
+the evaluator, each of the seven output-projection rotations consumes
+the raw predecessor before that predecessor is rescaled. All eight inputs
+to the diagonal products must reach 21 towers and scale degree 1.
 
 Build `q54-parser` and use [benchmark check](#run-generated-checks) with
 `--only check_generated_q54_reordered_value_parser`,

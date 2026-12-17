@@ -95,7 +95,8 @@ def test_private_delayed_attention_uses_shared_fd_checks_and_publishes_only_afte
             "require_generated_q54_pipes(std::array{send, receive, STDIN_FILENO, STDOUT_FILENO}",
             "require_generated_q54_null(STDERR_FILENO)", "fixture_buffer(STDIN_FILENO)",
             "GeneratedQ54Output result(STDOUT_FILENO)", "const auto staged = generated_q54_client(",
-            "options.diagnostics ? &decode_diagnostics : nullptr", "options.profile);",
+            "options.diagnostics ? &decode_diagnostics : nullptr",
+            "options.profile, checked_launch ? &*checked_launch : nullptr);",
             "if (options.profile != Q54RoleProfile::Standard)",
             "write_generated_q54_delayed_result(result.stream(), staged, decode_diagnostics);",
             "} else {", "write_generated_q54_slots(result.stream(), staged);", "if (options.diagnostics)",
@@ -107,12 +108,12 @@ def test_private_delayed_attention_uses_shared_fd_checks_and_publishes_only_afte
             "generated_q54_fd_stat(scratch, S_IFDIR, O_RDONLY)",
             "require_generated_q54_pipes(std::array{receive, send}", "{STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}",
             "require_generated_q54_null(fd)", "generated_q54_evaluator(plan_fd, scratch_fd, receive_fd, send_fd,",
-            "options.profile, threads);",
+            "options.profile, threads, checked_launch ? &*checked_launch : nullptr);",
         )),
     ):
         body = LEGACY_ROLES.split(f"int run_generated_q54_{role}(", 1)[1].split("\n}", 1)[0]
         if role == "client":
-            assert "result.stream()" not in body.split("options.profile);", 1)[0]
+            assert "result.stream()" not in body.split("checked_launch ? &*checked_launch : nullptr);", 1)[0]
         for step in ("noexcept", "try {", *milestones, "return 0;", "catch (...)", "return 1;"):
             _, body = body.split(step, 1)
     plan_fd = PROVIDER.split("void require_generated_q54_plan_fd(", 1)[1].split("\n}", 1)[0]
@@ -137,7 +138,7 @@ def test_q54_modeled_attention_split_product_checks_ownership():
         "evaluate_packed_plan(",
         "schedule_.program().plan",
         "Q54AttentionExecution{schedule_, keys, phase}",
-        "check_q54_attention_owner(context_, *crypto, tag, activation, {q54_block.residual_towers() + 1, 1})",
+        "check_q54_attention_owner(context_, *crypto, tag, activation, schedule_.program().modeled.back().output)",
         "resident.key.use_count() == 1 && resident.value.use_count() == 1",
     )
     for step in steps:
@@ -405,6 +406,25 @@ def test_delayed_rms_moves_actual_gamma_into_private_head_pair():
     )
 
 
+def test_k4_rotates_raw_activation_before_rescaling_each_projection_input():
+    project = PROVIDER.split("class Q54ModeledAttention {", 1)[1].split("void project(", 1)[1].split("\n    }", 1)[0]
+    for step in (
+        "if (schedule_.program().modeled.back().output.degree == 1)",
+        "accumulate_attention_output(context_, std::move(activation), q54_block, diagonals, rows, head, tiles);",
+        "return;",
+        "for (uint32_t baby = 0; baby < babies.size(); ++baby)",
+        "check_q54_attention_owner(context_, *crypto, keys.tag(), activation, {22, 2});",
+        "if (baby + 1 < babies.size())",
+        "next = context_->EvalRotate(activation, stride);",
+        "ModReduceInternalInPlace(activation, 1);",
+        "check_q54_attention_owner(context_, *crypto, keys.tag(), activation, {21, 1});",
+        "babies[baby] = std::move(activation);",
+        "activation = std::move(next);",
+        "accumulate_dense_babies(context_, babies, diagonals.data() + head * q54_block.heads * width * width,",
+    ):
+        _, project = project.split(step, 1)
+
+
 def test_modeled_attention_finishes_both_heads_before_bound_skip_and_checked_residual():
     modeled = EVALUATOR.split("Ciphertext<DCRTPoly> evaluate_modeled_attention(", 1)[1].split("\n    }", 1)[0]
     steps = [
@@ -414,7 +434,7 @@ def test_modeled_attention_finishes_both_heads_before_bound_skip_and_checked_res
         "const Q54ModeledAttention attention(context_, lineage.attention, plan_.attention_profile, evaluator_threads_);",
         "witness.run_modeled_head(head, queries[head], queries[1 - head], resident, tiles.front()",
         "attention.evaluate(std::move(queries[head]), resident, keys, lineage.phase)",
-        "accumulate_attention_output(context_, std::move(activation), q54_block, plan_.output_projection,",
+        "attention.project(std::move(activation), keys, plan_.output_projection, rows, head, tiles);",
         "witness.finish(0, resident);",
         "resident = {};",
         "kv_.empty() && static_cast<bool>(raw_kv_) == (lineage.phase + 1 < two_decode_phases)",
@@ -454,7 +474,7 @@ def test_private_delayed_attention_binds_full_fourfold_admission_and_reply():
     )
     assert r"selector = '\x08';" in k1 and "pllm/openfhe/q54-private-delayed-attention-admission/v1:" in k1
     assert r"selector = '\x0a';" in k4 and "pllm/openfhe/q54-private-refined-k4-pre64-admission/v1:" in k4
-    assert "std::string(1, selector) + domain + digest_hex(q54_plan_digest(fresh_tail, role))" in admission
+    assert "std::string(1, selector) + domain + digest_hex(q54_plan_digest(fresh_tail, role, launch))" in admission
     assert '127, 126, 1, "pllm-openfhe-generated-q54-private-delayed-attention-epoch-v1:"' in PROVIDER
     assert "profile == Q54RoleProfile::DelayedK1 ? q54_private_delayed_epoch" in PROVIDER
     transcript = PROVIDER.split("ReplyTranscript q54_reply_transcript(", 1)[1].split("\n}", 1)[0]
@@ -462,9 +482,9 @@ def test_private_delayed_attention_binds_full_fourfold_admission_and_reply():
     assert "ReplyTranscript::with_residual(" in delayed
     assert "pllm/openfhe/q54-private-delayed-attention-reply/v1:" in delayed
     assert "pllm/openfhe/q54-private-refined-k4-pre64-reply/v1:" in delayed
-    assert "domain + digest_hex(q54_plan_digest(fresh_tail, role)) + digest_hex(session)" in delayed
+    assert "domain + digest_hex(q54_plan_digest(fresh_tail, role, launch)) + digest_hex(session)" in delayed
     assert re.search(r"plan_\(read_generated_q54_role_plan\(plan, context, fresh_tail, balanced_mlp, "
-                     r"rotation_parity, fourfold,\s+early_value, role\)\)", EVALUATOR)
+                     r"rotation_parity, fourfold,\s+early_value, role, launch\)\)", EVALUATOR)
     assert re.findall(r"plan_\s*=", EVALUATOR) == ["plan_ ="]
 
 
@@ -519,7 +539,8 @@ def test_private_delayed_attention_stages_terminal_then_residual_slots_and_termi
     assert "std::copy(slots.begin(), slots.end(), staged.begin() + output * refresh_slots)" in stage
     client = provider.split("void generated_q54_evaluator(", 1)[0]
     for step in (
-        "q54_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity, fourfold, early_value, role)",
+        "q54_admission_binding(fresh_tail, diagnostics != nullptr, balanced_mlp, rotation_parity, fourfold, early_value,",
+        "role, launch);",
         "epoch.read_admission", "epoch.bind_client", "write_generated_q54_request",
         "send_fd.close_checked", "stage_generated_q54_reply",
         "receive_fd.close_checked", "check_continuation_state(context, ciphertext, towers, true)",
@@ -605,12 +626,12 @@ def test_q54_repack_retires_tiles_and_spends_previous_raw_kv_before_append():
         "tiles[1].reset();",
         "auto slot = std::move(raw_kv_);",
         "require(slot != nullptr,",
-        "slot->take_raw_kv(q54_role_custody_binding(role_, fresh_tail_, epoch, phase - 1, kind))",
+        "slot->take_raw_kv(q54_role_custody_binding(role_, fresh_tail_, epoch, phase - 1, kind, launch_))",
         "projection.append_raw_kv(raw_key, raw_value, std::move(key_append), std::move(value_append));",
         "projection.attention_prefix(raw_key, raw_value, *rounding);",
         "rounding.reset();",
         "if (phase + 1 < two_decode_phases) {",
-        "q54_role_custody_binding(role_, fresh_tail_, epoch, phase, kind)",
+        "q54_role_custody_binding(role_, fresh_tail_, epoch, phase, kind, launch_)",
         "next->seal_raw_kv(raw_key, raw_value);",
         "raw_key.reset();",
         "raw_value.reset();",
@@ -618,7 +639,7 @@ def test_q54_repack_retires_tiles_and_spends_previous_raw_kv_before_append():
         "return {{std::move(query0), std::move(query1)}, {std::move(score_key), std::move(attention_value), {}}};",
     ]
     assert [repack_body.index(step) for step in steps] == sorted(repack_body.index(step) for step in steps)
-    assert "return q54_binding(q54_plan_digest(fresh_tail, profile), epoch, phase, kind);" in PROVIDER
+    assert "return q54_binding(q54_plan_digest(fresh_tail, profile, launch), epoch, phase, kind);" in PROVIDER
     assert "constexpr auto kind = Q54Custody::Kind::RawKv;" in repack_body
     assert "if (phase != 0) {" in repack_body
     assert repack_body.count("projection.drop_repack(") == 2

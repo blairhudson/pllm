@@ -312,12 +312,12 @@ void check_q54_refined_parser(const char* path, const CryptoContext<DCRTPoly>& c
         auto wrong_rotation = q54_k4_attention_rotations;
         wrong_rotation.back() = {135, 1, 16};
         expect_refusal(context, "wrong Q54 modeled attention physical rotation", [&] {
-            remap_q54_attention_schedule(canonical, order, 129, true, q54_k4_attention_alignments, wrong_rotation);
+            remap_q54_attention_schedule(canonical, order, 129, 143, true, q54_k4_attention_alignments, wrong_rotation, true);
         });
         auto wrong_alignment = q54_k4_attention_alignments;
         wrong_alignment.back() = {129, 103, 28, 24};
         expect_refusal(context, "wrong Q54 modeled attention alignment", [&] {
-            remap_q54_attention_schedule(canonical, order, 129, true, wrong_alignment, q54_k4_attention_rotations);
+            remap_q54_attention_schedule(canonical, order, 129, 143, true, wrong_alignment, q54_k4_attention_rotations, true);
         });
         auto missing_fork = remap_q54_k4_delayed_attention(canonical, order);
         missing_fork.post_drops.at(110 - 3).clone = false;

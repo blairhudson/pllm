@@ -598,6 +598,33 @@ shared error across phases. No slots leave assessment. The original RMS,
 MLP, padding and residual checks determine `comparison_pass`. Historical
 aggregate reports lack the vectors needed to reconstruct this diagnostic.
 
+### Local serial PRE64: rescale order and residual replay
+
+Two further generated/trained pairs used the same geometry and limits as
+the serial comparison above. The first rotated the raw attention output
+before rescaling each projection input. The second also kept the value sum
+at product scale through SSA143: rescaling at SSA136 multiplies the rounding
+error by 128 over the next seven doublings.
+
+| Schedule | Input | Role seconds | Sampled RSS (bytes) | Max residual L2 upper | Max RMS relative L2 | Max RMS padding | Max MLP error |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rotate first | Generated | 1304.28 | 5,329,141,760 | 8.272e-9 | 3.774e-8 | 3.373e-8 | 1.289e-7 |
+| Rotate first | Trained | 1300.38 | 5,404,344,320 | 1.284e-7 | **8.338e-7** | **6.854e-7** | 1.192e-7 |
+| Both delays | Generated | 1315.92 | 5,524,717,568 | 7.671e-9 | 3.475e-8 | 4.504e-8 | 7.535e-8 |
+| Both delays | Trained | 1319.56 | 5,474,516,992 | 1.042e-7 | **5.591e-7** | **2.333e-7** | 9.177e-8 |
+
+Error maxima rounded up. Both generated controls passed. Both trained
+comparisons failed all six RMS rows and padding in all three phases.
+All four monitors reported zero swap and swapout growth and clean retirement.
+These are single observations with fresh key material, not paired noise draws.
+
+With both delays, decoded residual replay reproduced the direction of
+the RMS errors at positions 4 and 5 (cosines 0.991 and 0.993, from the
+three relative distances by the cosine rule). The unexplained distances
+were 7.44e-8 and 6.70e-8 there, but 1.08e-7 to 1.24e-7 on prefill.
+Improving the input to RMSNorm alone therefore gives no evidence of
+passing prefill or padding. The replay covers active rows only.
+
 ### Remaining integration and release gates
 
 - Bind the delayed RMS route and the comparator to the same frozen source,

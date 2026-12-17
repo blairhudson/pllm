@@ -2434,20 +2434,15 @@ DenseProjectionPlan read_unary_dense(std::istream& wire, uint32_t rows) {
     return projection;
 }
 
-void accumulate_dense_projection(const CryptoContext<DCRTPoly>& context, ConstCiphertext<DCRTPoly> input,
-                                  const double* diagonals, uint32_t rows, uint32_t width, uint32_t stride,
-                                  bool row_dependent,
-                                  std::vector<Ciphertext<DCRTPoly>>& tiles, OperatorKeys keys = {}) {
+using DenseBabies = std::array<std::remove_const_t<ConstCiphertext<DCRTPoly>>, PackedBlock::baby_count>;
+
+void accumulate_dense_babies(const CryptoContext<DCRTPoly>& context, const DenseBabies& babies,
+                             const double* diagonals, uint32_t rows, uint32_t width, uint32_t stride,
+                             bool row_dependent, std::vector<Ciphertext<DCRTPoly>>& tiles, OperatorKeys keys = {}) {
     constexpr auto baby_count = PackedBlock::baby_count;
+    const auto& input = babies.front();
     const auto tile_width = refresh_slots / stride;
     const auto coefficient_rows = row_dependent ? rows : 1;
-    std::array<Ciphertext<DCRTPoly>, baby_count - 1> rotated;
-    keys.before(1, 0, stride);
-    rotated[0] = context->EvalRotate(input, stride);
-    for (uint32_t baby = 1; baby < rotated.size(); ++baby) {
-        keys.before(baby + 1, 0, stride);
-        rotated[baby] = context->EvalRotate(rotated[baby - 1], stride);
-    }
     std::vector<double> slots(refresh_slots);
     const auto towers = ciphertext_towers(input) - 1;
     for (auto& tile : tiles) {
@@ -2471,7 +2466,7 @@ void accumulate_dense_projection(const CryptoContext<DCRTPoly>& context, ConstCi
                     continue;
                 }
                 const auto plaintext = context->MakeCKKSPackedPlaintext(slots, 1, input->GetLevel());
-                auto term = context->EvalMult(baby == 0 ? input : rotated[baby - 1], plaintext);
+                auto term = context->EvalMult(babies[baby], plaintext);
                 sum = sum ? context->EvalAdd(sum, term) : std::move(term);
             }
         }
@@ -2485,6 +2480,18 @@ void accumulate_dense_projection(const CryptoContext<DCRTPoly>& context, ConstCi
                  "dense projection differs from its scheduled basis");
         tile = tile ? context->EvalAdd(tile, sum) : std::move(sum);
     }
+}
+
+void accumulate_dense_projection(const CryptoContext<DCRTPoly>& context, ConstCiphertext<DCRTPoly> input,
+                                  const double* diagonals, uint32_t rows, uint32_t width, uint32_t stride,
+                                  bool row_dependent,
+                                  std::vector<Ciphertext<DCRTPoly>>& tiles, OperatorKeys keys = {}) {
+    DenseBabies babies{std::move(input)};
+    for (uint32_t baby = 1; baby < babies.size(); ++baby) {
+        keys.before(baby, 0, stride);
+        babies[baby] = context->EvalRotate(babies[baby - 1], stride);
+    }
+    accumulate_dense_babies(context, babies, diagonals, rows, width, stride, row_dependent, tiles, keys);
 }
 
 std::vector<Ciphertext<DCRTPoly>> evaluate_unary_dense(const CryptoContext<DCRTPoly>& context,
@@ -4395,12 +4402,11 @@ constexpr std::array<Q54AttentionRotation, 27> q54_attention_rotations{{
 template <std::size_t Operations, std::size_t Alignments, std::size_t Rotations>
 Q54ReorderedAttention remap_q54_attention_schedule(
     const PackedPlan& canonical, const std::array<uint16_t, Operations>& order,
-    uint16_t value_start, bool modeled,
+    uint16_t value_start, uint16_t value_cut, bool modeled,
     const std::array<Q54AttentionAlignment, Alignments>& alignments,
-    const std::array<Q54AttentionRotation, Rotations>& rotations) {
+    const std::array<Q54AttentionRotation, Rotations>& rotations, bool raw_terminal = false) {
     static_assert(Operations > 0 && Operations <= std::numeric_limits<uint16_t>::max() - 2);
     constexpr auto terminal = Operations + 2;
-    const auto value_cut = value_start + 7;
     require(canonical.steps.size() == Operations && canonical.uses.size() == terminal + 1,
              "wrong Q54 reordered attention shape");
     require(order.back() == terminal, "wrong Q54 reordered attention terminal");
@@ -4436,6 +4442,9 @@ Q54ReorderedAttention remap_q54_attention_schedule(
             } else if (ssa >= 103 && ssa <= 110) {
                 raw_run = 28;
                 drop = ssa == 110;
+            } else if (raw_terminal && ssa == terminal) {
+                raw_run = q54_block.residual_towers() + 2;
+                drop = false;
             }
             const auto left = states.at(step.left);
             const auto right = is_binary(step.op) ? states.at(step.rhs) : Q54AttentionState{};
@@ -4498,7 +4507,7 @@ Q54ReorderedAttention remap_q54_attention_schedule(
     if (modeled) {
         require(next_alignment == alignments.end() && next_rotation == rotations.end(),
                  "incomplete Q54 modeled attention alignment or rotation schedule");
-        require(states.back() == Q54AttentionState{q54_block.residual_towers() + 1, 1},
+        require(states.back() == Q54AttentionState{q54_block.residual_towers() + 1 + raw_terminal, 1u + raw_terminal},
                 "wrong Q54 modeled attention terminal state");
     }
     for (std::size_t ssa = 0; ssa < remap.size(); ++ssa) {
@@ -4527,7 +4536,7 @@ Q54ReorderedAttention remap_q54_delayed_attention(const PackedPlan& canonical, c
                     add.rhs == (ssa == 46 ? 31 : 33) && add.coefficients.empty(),
                  "wrong Q54 reordered attention branch");
     }
-    return remap_q54_attention_schedule(canonical, order, 126, modeled,
+    return remap_q54_attention_schedule(canonical, order, 126, 133, modeled,
                                         q54_attention_alignments, q54_attention_rotations);
 }
 
@@ -4709,10 +4718,38 @@ private:
         auto activation = evaluate_packed_plan(context_, schedule_.program().plan, std::move(inputs), true,
                                                 nullptr, nullptr, nullptr, {}, nullptr,
                                                 Q54AttentionExecution{schedule_, keys, phase});
-        check_q54_attention_owner(context_, *crypto, tag, activation, {q54_block.residual_towers() + 1, 1});
+        check_q54_attention_owner(context_, *crypto, tag, activation, schedule_.program().modeled.back().output);
         require(resident.key.use_count() == 1 && resident.value.use_count() == 1,
                 "Q54 modeled attention SSA references to resident K/V survived");
         return activation;
+    }
+
+    void project(Ciphertext<DCRTPoly> activation, const ContinuationKeys& keys,
+                 const std::vector<double>& diagonals, uint32_t rows, uint32_t head,
+                 std::vector<Ciphertext<DCRTPoly>>& tiles) const {
+        if (schedule_.program().modeled.back().output.degree == 1) {
+            accumulate_attention_output(context_, std::move(activation), q54_block, diagonals, rows, head, tiles);
+            return;
+        }
+        // Keep the rotation chain at product scale. Each baby owns its
+        // rescale only after its successor has consumed the raw ciphertext.
+        const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context_->GetCryptoParameters());
+        constexpr auto stride = PackedBlock::feature_stride;
+        constexpr auto width = PackedBlock::width;
+        DenseBabies babies;
+        for (uint32_t baby = 0; baby < babies.size(); ++baby) {
+            check_q54_attention_owner(context_, *crypto, keys.tag(), activation, {22, 2});
+            Ciphertext<DCRTPoly> next;
+            if (baby + 1 < babies.size()) {
+                next = context_->EvalRotate(activation, stride);
+            }
+            context_->GetScheme()->ModReduceInternalInPlace(activation, 1);
+            check_q54_attention_owner(context_, *crypto, keys.tag(), activation, {21, 1});
+            babies[baby] = std::move(activation);
+            activation = std::move(next);
+        }
+        accumulate_dense_babies(context_, babies, diagonals.data() + head * q54_block.heads * width * width,
+                                rows, width, stride, false, tiles);
     }
 
     const CryptoContext<DCRTPoly>& context_;
@@ -5297,8 +5334,7 @@ private:
         for (uint32_t head = 0; head < queries.size(); ++head) {
             witness.run_modeled_head(head, queries[head], queries[1 - head], resident, tiles.front(), [&] {
                 auto activation = attention.evaluate(std::move(queries[head]), resident, keys, lineage.phase);
-                accumulate_attention_output(context_, std::move(activation), q54_block, plan_.output_projection,
-                                            rows, head, tiles);
+                attention.project(std::move(activation), keys, plan_.output_projection, rows, head, tiles);
             });
         }
         witness.finish(0, resident);

@@ -80,12 +80,18 @@ void check_q54_k4_evaluator_schedule(const PackedPlan& canonical, Q54AttentionPr
             "wrong sealed K4 Q54 evaluator stage-key calls");
     const auto& fork = program.post_drops.at(110 - 3);
     const auto& weight_value = program.modeled.at(129 - 3);
-    const auto& value_cut = program.modeled.at(136 - 3);
+    for (unsigned ssa = 136; ssa < 143; ++ssa) {
+        const auto& sum = program.modeled.at(ssa - 3);
+        require(sum.raw == Q54AttentionState{24, 2} && sum.output == sum.raw,
+                "premature sealed K4 Q54 value drop");
+    }
+    const auto& value_cut = program.modeled.at(143 - 3);
     const auto& terminal = program.modeled.back();
     require(fork.operand == 103 && fork.clone && weight_value.left == Q54AttentionState{27, 1} &&
                 weight_value.right == Q54AttentionState{24, 1} && weight_value.output == Q54AttentionState{24, 2} &&
                 value_cut.raw == Q54AttentionState{24, 2} && value_cut.output == Q54AttentionState{23, 1} &&
-                terminal.ssa == 145 && terminal.output == Q54AttentionState{21, 1},
+                terminal.ssa == 145 && terminal.raw == Q54AttentionState{22, 2} &&
+                terminal.output == terminal.raw && program.plan.steps.back().towers == 22,
             "wrong sealed K4 Q54 evaluator cut");
 
     expect_refusal(context, "wrong generated Q54 value length", [&] {

@@ -151,8 +151,10 @@ void check_q54_refined_attention(const PackedPlan& plan) {
 Q54ReorderedAttention remap_q54_k4_delayed_attention(const PackedPlan& canonical, const Q54K4AttentionOrder& order) {
     require(order == q54_k4_attention_order(), "wrong refined Q54 attention execution order");
     check_q54_refined_attention(canonical);
-    return remap_q54_attention_schedule(canonical, order, 129, true,
-                                        q54_k4_attention_alignments, q54_k4_attention_rotations);
+    // Keep the window sum at product scale through all seven exact
+    // doublings. Dropping at SSA136 would amplify its rounding by 128.
+    return remap_q54_attention_schedule(canonical, order, 129, 143, true,
+                                        q54_k4_attention_alignments, q54_k4_attention_rotations, true);
 }
 
 void admit_q54_k4_delayed_attention(const Q54ReorderedAttention& attention) {
