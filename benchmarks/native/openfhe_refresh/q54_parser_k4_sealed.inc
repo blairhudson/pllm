@@ -55,10 +55,12 @@ void check_q54_k4_retained_words(const std::vector<double>& retained, const std:
 
 void check_q54_k4_evaluator_schedule(const PackedPlan& canonical, Q54AttentionProfile profile,
                                      const CryptoContext<DCRTPoly>& context) {
-    check_q54_modeled_attention_profile(context);
+    const bool compact = canonical.rotation_basis == RotationBasis::Compact;
+    check_q54_modeled_attention_profile(context, 1, canonical.rotation_basis);
     const auto schedule = Q54ModeledAttentionSchedule::admit(canonical, profile);
     const auto& program = schedule.program();
-    require(program.plan.uses == canonical.uses && program.modeled.size() == 143,
+    require(program.plan.uses == canonical.uses && program.modeled.size() == 143 &&
+                program.plan.rotation_basis == canonical.rotation_basis,
             "wrong sealed K4 Q54 evaluator schedule shape");
     std::set<unsigned> shifts;
     unsigned physical_calls = 0;
@@ -76,7 +78,8 @@ void check_q54_k4_evaluator_schedule(const PackedPlan& canonical, Q54AttentionPr
             physical_calls += record.rotation_count;
         }
     }
-    require(shifts == std::set<unsigned>{4, 32, 64, 256, 512} && physical_calls == 43,
+    require(compact ? shifts == std::set<unsigned>{4, 32, 256} && physical_calls == 49
+                    : shifts == std::set<unsigned>{4, 32, 64, 256, 512} && physical_calls == 43,
             "wrong sealed K4 Q54 evaluator stage-key calls");
     const auto& fork = program.post_drops.at(110 - 3);
     const auto& weight_value = program.modeled.at(129 - 3);
@@ -119,6 +122,14 @@ void check_q54_k4_retained_plan(const GeneratedQ54Plan& plan, const char* path,
     // diagonal tables; their pins can be checked on the retained vectors.
     auto wire = open_fixture(path);
     wire.seekg(q54_k4_header_bytes);
+    const auto wide = refresh_context(q54_precision48_profile, composed_ring, refresh_slots, HEStd_128_classic, 54);
+    wide->Enable(LEVELEDSHE);
+    constexpr auto compact = RotationBasis::Compact;
+    for (const auto& ctx : {context, wide}) {
+        expect_refusal(ctx, "wrong Q54 modeled attention delayed prime or scale", [&] {
+            check_q54_modeled_attention_scales(ctx, ctx == context ? compact : RotationBasis::Standard);
+        });
+    }
     for (uint16_t phase = 0; phase < two_decode_phases; ++phase) {
         const auto rows = q54_phase_shape(phase).rows;
         check_program(plan.normalization[phase], 102, 45, {4, 32, 64, 256, 512, 2048});
@@ -138,6 +149,10 @@ void check_q54_k4_retained_plan(const GeneratedQ54Plan& plan, const char* path,
             Q54PlanBuffer buffer(rms);
             std::istream norm(&buffer);
             check_q54_k4_retained_program(plan.normalization[phase], read_q54_refined_k4_rms(norm, context, nullptr));
+            std::istringstream compact_norm(rms);
+            const auto norm48 = read_q54_refined_k4_rms(compact_norm, wide, nullptr, compact);
+            require(norm48.rotation_basis == compact, "wrong compact K4 RMS rotation basis");
+            check_q54_k4_retained_program(plan.normalization[phase], norm48);
         }
         wire.seekg(diagonal_bytes, std::ios::cur);
         for (const auto& bias : dense.biases) {
@@ -151,6 +166,10 @@ void check_q54_k4_retained_plan(const GeneratedQ54Plan& plan, const char* path,
         check_program(plan.attention[phase], 143, 21, {4, 16, 32, 64, 256, 512, 1024});
         check_q54_k4_retained_program(plan.attention[phase], read_q54_refined_attention(attention, context));
         check_q54_k4_evaluator_schedule(plan.attention[phase], plan.attention_profile, context);
+        std::istringstream compact_attention(bytes);
+        const auto attention48 = read_q54_refined_attention(compact_attention, wide, compact);
+        check_q54_k4_retained_program(plan.attention[phase], attention48);
+        check_q54_k4_evaluator_schedule(attention48, plan.attention_profile, wide);
     }
     constexpr auto mode = UnaryMode::Continuation;
     const auto indices = operator_indices(context, refresh_slots, false, 0, mode);

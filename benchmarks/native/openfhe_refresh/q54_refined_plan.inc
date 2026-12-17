@@ -12,6 +12,7 @@ constexpr std::array<const char*, two_decode_phases> q54_refined_attention_pins{
     "b58a3b1301c3209eb3a2798d256657077471337a4b0bc6b539e10cd2f0c34f9b",
 }};
 constexpr char q54_refined_k4_rms_drop_pin[] = "dee5622c1ad443d2c338fcd8498cc8e29bf557e4879ac9ef214b74b131658806";
+constexpr char q54_compact_k4_rms_drop_pin[] = "c986219a0f5f569c90b76666bc06a6986aab07561dfd81e624a5850c106d99bd";
 constexpr char q54_refined_attention_graph_pin[] = "d2694092a8fc73a10009ede8866bda947c1bc04d7516e5b082917e3d049195ae";
 constexpr auto q54_refined_k4_rms_schedule = q54_rms::detail::schedule_for(Q54RmsProfile::GeneratedK4);
 constexpr std::array<unsigned, 3> q54_refined_rms_drop_counts{32, 22, 1};  // Output, left, right.
@@ -102,6 +103,17 @@ constexpr std::array<Q54AttentionRotation, 27> q54_k4_attention_rotations{{
     {109, 4, 4}, {130, 1, 4}, {132, 1, 4}, {133, 1, 4}, {135, 4, 4},
 }};
 
+constexpr auto q54_compact_k4_attention_rotations = [] {
+    auto rotations = q54_k4_attention_rotations;
+    for (auto& [ssa, count, shift] : rotations) {
+        if (shift == 64 || shift == 512) {
+            count *= 2;
+            shift /= 2;
+        }
+    }
+    return rotations;
+}();
+
 void check_q54_refined_attention(const PackedPlan& plan) {
     using Op = PackedOp;
     require(plan.steps.size() == Q54K4AttentionOrder{}.size() && plan.uses.size() == plan.steps.size() + 3,
@@ -153,8 +165,10 @@ Q54ReorderedAttention remap_q54_k4_delayed_attention(const PackedPlan& canonical
     check_q54_refined_attention(canonical);
     // Keep the window sum at product scale through all seven exact
     // doublings. Dropping at SSA136 would amplify its rounding by 128.
+    const auto& rotations = canonical.rotation_basis == RotationBasis::Compact
+        ? q54_compact_k4_attention_rotations : q54_k4_attention_rotations;
     return remap_q54_attention_schedule(canonical, order, 129, 143, true,
-                                        q54_k4_attention_alignments, q54_k4_attention_rotations, true);
+                                        q54_k4_attention_alignments, rotations, true);
 }
 
 void admit_q54_k4_delayed_attention(const Q54ReorderedAttention& attention) {
@@ -165,10 +179,11 @@ void admit_q54_k4_delayed_attention(const Q54ReorderedAttention& attention) {
             "wrong refined Q54 modeled attention tower peak");
 }
 
-std::vector<uint32_t> q54_refined_indices(const CryptoContext<DCRTPoly>& context, bool rms) {
+std::vector<uint32_t> q54_refined_indices(const CryptoContext<DCRTPoly>& context, bool rms,
+                                          RotationBasis basis = RotationBasis::Standard) {
     std::vector<uint32_t> indices;
     for (const uint16_t rotation : {4, 32, 64, 256, 512, 2048}) {
-        if (rms || rotation != 2048) {
+        if ((rms || rotation != 2048) && physical_rotation_count(rotation, true, basis) == 1) {
             indices.push_back(context->FindAutomorphismIndex(rotation));
         }
     }
@@ -176,22 +191,25 @@ std::vector<uint32_t> q54_refined_indices(const CryptoContext<DCRTPoly>& context
 }
 
 PackedPlan read_q54_refined_rms(std::istream& wire, const CryptoContext<DCRTPoly>& context,
-                               uint16_t operations, uint16_t product_source) {
+                               uint16_t operations, uint16_t product_source,
+                               RotationBasis basis = RotationBasis::Standard) {
     constexpr PackedBlock unary_block{0, 0, false, true, true};
-    auto plan = read_packed_plan(wire, context, q54_refined_indices(context, true), refresh_slots, 0, unary_block,
+    auto plan = read_packed_plan(wire, context, q54_refined_indices(context, true, basis), refresh_slots, 0, unary_block,
                                  UnaryMode::Continuation, q54_source_towers, q54_norm_towers, 0, 114,
-                                 {operations, 671});
+                                 {operations, 671, basis});
     pllm::openfhe::require_end_of_key_stream(wire);
     check_q54_refined_rms_operands(plan, operations, product_source);
     return plan;
 }
 
 PackedPlan read_q54_refined_k4_rms(std::istream& wire, const CryptoContext<DCRTPoly>& context,
-                                  Q54RefinedRmsAlignments* alignments) {
+                                  Q54RefinedRmsAlignments* alignments, RotationBasis basis = RotationBasis::Standard) {
     auto plan = read_q54_refined_rms(wire, context, q54_refined_k4_rms_schedule.terminal,
-                                    q54_refined_k4_rms_schedule.product_source);
+                                    q54_refined_k4_rms_schedule.product_source, basis);
     const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
-    const auto schedule = check_q54_delayed_rms_plan(plan, *params, Q54RmsProfile::GeneratedK4);
+    const bool compact = basis == RotationBasis::Compact;
+    const auto schedule = check_q54_delayed_rms_plan(plan, *params, compact
+        ? Q54RmsProfile::GeneratedK4Compact48 : Q54RmsProfile::GeneratedK4);
     Q54RefinedRmsCensus census(alignments);
     for (const auto& site : schedule) {
         const auto& step = plan.steps.at(site.ssa - 1);
@@ -204,13 +222,14 @@ PackedPlan read_q54_refined_k4_rms(std::istream& wire, const CryptoContext<DCRTP
                                     site.scalar);
         }
     }
-    census.check(q54_refined_k4_rms_drop_pin);
+    census.check(compact ? q54_compact_k4_rms_drop_pin : q54_refined_k4_rms_drop_pin);
     return plan;
 }
 
-PackedPlan read_q54_refined_attention(std::istream& wire, const CryptoContext<DCRTPoly>& context) {
-    auto plan = read_packed_plan(wire, context, q54_refined_indices(context, false), refresh_slots, 2, q54_block,
-                                 UnaryMode::None, 0, q54_block.residual_towers() + 1, 0, 114, {143});
+PackedPlan read_q54_refined_attention(std::istream& wire, const CryptoContext<DCRTPoly>& context,
+                                      RotationBasis basis = RotationBasis::Standard) {
+    auto plan = read_packed_plan(wire, context, q54_refined_indices(context, false, basis), refresh_slots, 2, q54_block,
+                                 UnaryMode::None, 0, q54_block.residual_towers() + 1, 0, 114, {143, 0, basis});
     pllm::openfhe::require_end_of_key_stream(wire);
     Q54ModeledAttentionSchedule::admit(plan, Q54AttentionProfile::RefinedPre64);
     // GeneratedQ54Plan owns canonical programs. Remap and admission check

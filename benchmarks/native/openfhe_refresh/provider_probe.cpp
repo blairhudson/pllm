@@ -4343,7 +4343,8 @@ Q54AttentionOrder q54_reordered_attention_order() {
     return order;
 }
 
-void check_q54_modeled_attention_scales(const CryptoContext<DCRTPoly>& context) {
+void check_q54_modeled_attention_scales(const CryptoContext<DCRTPoly>& context,
+                                         RotationBasis basis = RotationBasis::Standard) {
     const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto& q = crypto->GetElementParams()->GetParams();
     require(q.size() == 54 && crypto->GetCompositeDegree() == 1 &&
@@ -4358,17 +4359,25 @@ void check_q54_modeled_attention_scales(const CryptoContext<DCRTPoly>& context) 
                 "wrong Q54 modeled attention nominal scale");
         expected = expected * expected / prime;
     }
-    for (const auto& [n, prime, scale] : std::array<std::tuple<uint32_t, double, double>, 3>{{
-             {43, 4398094483457.0, 0x1.0000c00f6c4f6p+42},
-             {28, 4398141669377.0, 0x1.00014e79c4494p+42},
-             {24, 4398239711233.0, 0x1.0002d99f18ca4p+42},
-         }}) {
+    using Cuts = std::array<std::tuple<uint32_t, double, double>, 3>;
+    constexpr Cuts standard{{
+        {43, 4398094483457.0, 0x1.0000c00f6c4f6p+42},
+        {28, 4398141669377.0, 0x1.00014e79c4494p+42},
+        {24, 4398239711233.0, 0x1.0002d99f18ca4p+42},
+    }};
+    constexpr Cuts compact{{
+        {43, 281474955476993.0, 0x1.000000ac00cbbp+48},
+        {28, 281475044868097.0, 0x1.000003f64afaep+48},
+        {24, 281475118268417.0, 0x1.00000820afb7bp+48},
+    }};
+    for (const auto& [n, prime, scale] : basis == RotationBasis::Compact ? compact : standard) {
         require(crypto->GetModReduceFactor(n - 1) == prime && nominal_scale(context, 54 - n) == scale,
                 "wrong Q54 modeled attention delayed prime or scale");
     }
 }
 
-void check_q54_modeled_attention_profile(const CryptoContext<DCRTPoly>& context, int threads = 1) {
+void check_q54_modeled_attention_profile(const CryptoContext<DCRTPoly>& context, int threads = 1,
+                                         RotationBasis basis = RotationBasis::Standard) {
 #if defined(WITH_REDUCED_NOISE) || (defined(WITH_OPENMP) && !defined(PLLM_OPENFHE_Q54_K4_OPENMP))
     require(false, "Q54 modeled attention requires the unreduced-noise serial build profile");
 #endif
@@ -4377,7 +4386,7 @@ void check_q54_modeled_attention_profile(const CryptoContext<DCRTPoly>& context,
     require(OpenFHEParallelControls.GetNumThreads() == threads &&
                 context->FindAutomorphismIndex(4) == q54_attention_index,
             "wrong Q54 modeled attention thread budget or automorphism");
-    check_q54_modeled_attention_scales(context);
+    check_q54_modeled_attention_scales(context, basis);
 }
 
 using Q54AttentionNode = std::tuple<PackedOp, uint16_t, uint16_t>;
@@ -4424,7 +4433,7 @@ Q54ReorderedAttention remap_q54_attention_schedule(
     require(canonical.steps.size() == Operations && canonical.uses.size() == terminal + 1,
              "wrong Q54 reordered attention shape");
     require(order.back() == terminal, "wrong Q54 reordered attention terminal");
-    Q54ReorderedAttention result{{{}, std::vector<uint32_t>(terminal + 1)},
+    Q54ReorderedAttention result{{{}, std::vector<uint32_t>(terminal + 1), canonical.rotation_basis},
         {q54_block.score_towers(), q54_block.score_towers(), q54_block.value_towers()}, {}, {}, {}};
     std::vector<Q54AttentionState> states{{result.towers[0], 1}, {result.towers[1], 1}, {result.towers[2], 1}};
     auto next_alignment = alignments.begin();
@@ -4477,7 +4486,7 @@ Q54ReorderedAttention remap_q54_attention_schedule(
             }
             unsigned count = 0, shift = 0;
             if (step.op == PackedOp::Rotate) {
-                count = physical_rotation_count(step.rhs, true);
+                count = physical_rotation_count(step.rhs, true, canonical.rotation_basis);
                 shift = step.rhs / count;
                 require(next_rotation != rotations.end() &&
                             *next_rotation == Q54AttentionRotation{ssa, count, shift} &&
@@ -4733,7 +4742,7 @@ private:
     Q54ModeledAttention(const CryptoContext<DCRTPoly>& context, const PackedPlan& canonical, Q54AttentionProfile profile,
                         int threads = 1)
         : context_(context), schedule_(Q54ModeledAttentionSchedule::admit(canonical, profile)) {
-        check_q54_modeled_attention_profile(context_, threads);
+        check_q54_modeled_attention_profile(context_, threads, canonical.rotation_basis);
     }
 
     Ciphertext<DCRTPoly> evaluate(Ciphertext<DCRTPoly> query, const ResidentKV& resident,
