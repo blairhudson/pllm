@@ -1,8 +1,7 @@
 """Client-local greedy draft verification with exact KV rollback.
 
-Research controllers only. Callbacks consume attempts even when state rolls back;
-neither controller provides a distributed reservation ledger. The batched screen
-uses a checked continuation plus explicitly charged client-head observations.
+Research controllers only. Attempts stay consumed when state rolls back.
+The batched controller uses a checked continuation and charges every client head.
 """
 
 from __future__ import annotations
@@ -25,8 +24,98 @@ def _truncate_response_prefix(runtime, kept, owner):
     runtime.position = kept
     execution = hashlib.sha256(b"pllm.research.greedy-prefix.v1\0"
         + basis.execution_digest.encode() + kept.to_bytes(8, "big")).hexdigest()
-    runtime._snapshot_basis = _snapshot_state_basis("incremental", kept,
-        basis.source_binding_digest, basis.native_phase_digest, execution, owner, basis.prefill_extent)
+    runtime._snapshot_basis = _snapshot_state_basis(
+        "incremental", kept, basis.source_binding_digest, basis.native_phase_digest,
+        execution, owner, basis.prefill_extent,
+        verification_failure_bits=basis.verification_failure_bits,
+        verification_lineage=basis.verification_lineage,
+        verification_inventory_digest=basis.verification_inventory_digest,
+    )
+
+
+def _check_geometry(outputs, width, *, minimum_width):
+    if (type(outputs) is not int or not 1 <= outputs <= 32
+            or type(width) is not int or not minimum_width <= width <= 16):
+        raise ValueError(f"greedy verification requires 1..32 outputs and {minimum_width}..16 draft width")
+
+
+def prepared_greedy_demand(compiled, prompt_rows, *, outputs, width):
+    """Per-stage one-use demand, including the worst case of every draft rejected."""
+    _check_geometry(outputs, width, minimum_width=0)
+    if type(prompt_rows) is not int or not 1 <= prompt_rows <= 256:
+        raise ValueError("prepared greedy verification requires 1..256 prompt rows")
+    decode_rows = sum(1 + min(width, remaining - 1) for remaining in range(1, outputs))
+    return compiled.prepared_stage_rows(prompt_rows, decode_rows)
+
+
+def verify_protected_greedy(compiled, contract, remote, prompt, propose=None, *,
+                            backend, outputs, width):
+    """Run an exclusive, offline-prepared greedy experiment; width zero is serial.
+
+    Each remote batch must pass the existing bound Freivalds verifier. Output is
+    buffered until the response completes and the one-use lease has retired.
+    The caller owns provider-session cleanup; this is not an SDK serving route.
+    """
+    import hashlib
+    import time
+    from .transformer_client import PreparedInventoryLease, PreparedRemoteLinear
+
+    if backend != "prepared":
+        raise ValueError("backend lacks verified batched decode and response-local rollback; "
+                         "GKM fixed decode windows require their native final barrier")
+    if type(remote) is not PreparedRemoteLinear or type(remote.inventory) is not PreparedInventoryLease:
+        raise ValueError("protected greedy verification requires a prepared target and owned lease")
+    lease = remote.inventory
+    runtime = None
+    try:
+        if (not lease._owner.demand or lease._closed or lease._offsets
+                or remote.verification_component != "pllm/freivalds-verify/v1"):
+            raise ValueError("protected greedy verification requires a fresh verified demand lease")
+        if type(prompt) is not list or not 1 <= len(prompt) <= 256:
+            raise ValueError("verification requires a nonempty bounded integer prompt")
+        demand = prepared_greedy_demand(compiled, len(prompt), outputs=outputs, width=width)
+        if {key: row.request.rows for key, row in lease.stages.items()} != demand:
+            raise ValueError("lease does not match worst-case protected greedy demand")
+        if width and outputs > 2 and not callable(propose):
+            raise ValueError("speculative verification requires a drafter")
+        runtime = compiled.runtime(remote)
+        if not runtime._verification_bits:
+            raise ValueError("protected greedy verification requires a bound independent verifier")
+
+        logit_digest = hashlib.sha256()
+        draft_calls = 0
+        draft_seconds = 0.0
+
+        def draft(history, cap):
+            nonlocal draft_calls, draft_seconds
+            draft_calls += 1
+            start = time.perf_counter()
+            try:
+                return propose(history, cap)
+            finally:
+                draft_seconds += time.perf_counter() - start
+
+        result = _verify_batched_greedy(
+            runtime, contract, prompt, draft, outputs=outputs, width=width,
+            on_output=lambda scores: logit_digest.update(scores.tobytes()),
+        )
+        kv_digest = hashlib.sha256()
+        for cache in runtime.caches:
+            for values in (cache.key, cache.value):
+                if np.any(values[cache.length:result["maximum_queried_position"]]):
+                    raise AssertionError("rejected KV was not erased")
+                kv_digest.update(values[:cache.length].tobytes())
+        result.update(logits_digest=logit_digest.hexdigest(), kv_digest=kv_digest.hexdigest(),
+                      draft_calls=draft_calls, draft_seconds=draft_seconds)
+    finally:
+        try:
+            if runtime is not None:
+                runtime.reset()
+        finally:
+            lease.close()
+    if not lease.retired:
+        raise ValueError("prepared greedy lease failed to retire")
+    return result
 
 
 def verify_batched_greedy(runtime, contract, prompt, propose, *, outputs, width,
@@ -38,19 +127,25 @@ def verify_batched_greedy(runtime, contract, prompt, propose, *, outputs, width,
     speculative SDK serving. A live protocol must separately price/admit its
     worst-case attempt budget and provide a real, independently costed drafter.
     """
-    import hashlib
-    import secrets
     from .semantic_executor import SemanticDecoderRuntime
 
-    if (type(outputs) is not int or not 1 <= outputs <= 32
-            or type(width) is not int or not 1 <= width <= 16):
-        raise ValueError("bounded greedy verification requires 1..32 outputs and 1..16 draft width")
-    if (type(runtime) is not SemanticDecoderRuntime or runtime._causal_reduction != "prefix_f32"
-            or runtime._verification_bits or runtime.nonlinear_evaluator is not None
-             or runtime._retained is not None or runtime._tiered is not None
-             or hasattr(runtime.remote, "inventory")):
+    _check_geometry(outputs, width, minimum_width=1)
+    if (type(runtime) is not SemanticDecoderRuntime or runtime._verification_bits
+            or hasattr(runtime.remote, "inventory")):
         raise ValueError("batched research verification requires canonical clear full-KV execution")
-    if (not isinstance(prompt, list) or not 1 <= len(prompt) <= 256
+    return _verify_batched_greedy(runtime, contract, prompt, propose, outputs=outputs,
+                                  width=width, on_output=on_output)
+
+
+def _verify_batched_greedy(runtime, contract, prompt, propose, *, outputs, width, on_output):
+    import hashlib
+    import secrets
+
+    if (runtime._causal_reduction != "prefix_f32" or runtime.nonlinear_evaluator is not None
+            or runtime._retained is not None or runtime._tiered is not None
+            or runtime.position or runtime._continuation_failed):
+        raise ValueError("batched verification requires fresh canonical full-KV execution")
+    if (type(prompt) is not list or not 1 <= len(prompt) <= 256
             or any(type(token) is not int or not 0 <= token < runtime.cfg["vocab_size"]
                    for token in prompt)):
         raise ValueError("verification requires a nonempty bounded integer prompt")
@@ -69,13 +164,12 @@ def verify_batched_greedy(runtime, contract, prompt, propose, *, outputs, width,
 
     def target_block(block):
         # The ordinary continuation graph exposes only the final head row. This
-        # explicit clear research observer evaluates the same committed local
+        # client-local observer evaluates the same committed local
         # head on earlier hidden rows; no native/provider tensor schedule is
         # silently changed. Price those extra heads and their allocation here.
         extra_bytes = 4 * len(block) * (3 * stage.out_features + stage.in_features)
         if extra_bytes > 32 << 20:
             raise ValueError("research block head workspace exceeds 32 MiB")
-        contract.admit(runtime.position, len(block), memory_bytes=(2 << 30) - extra_bytes)
         local = runtime._local
         earlier = []
 
@@ -90,19 +184,15 @@ def verify_batched_greedy(runtime, contract, prompt, propose, *, outputs, width,
 
         runtime._local = observe
         try:
-            final = runtime.continue_ids(block)
+            final = runtime.continue_ids(block, memory_bytes=(2 << 30) - extra_bytes)
             return np.concatenate([*earlier, final], axis=0) if earlier else final
         finally:
             runtime.__dict__.pop("_local", None)
     if outputs > 1:
         contract.admit(len(prompt), outputs - 1)
-    history, logits, _ = runtime.prepare_ids(prompt)
-    history = list(history)
     owner = secrets.token_hex(16)
-    runtime.restore_for_response(runtime.snapshot_for_response(owner), owner)
-    generated, pending = [], []
+    generated = []
     offered = accepted_total = wasted = target_rows = windows = batches = 0
-    maximum_queried_position = runtime.position
 
     def emit(token, scores):
         generated.append(token)
@@ -110,53 +200,62 @@ def verify_batched_greedy(runtime, contract, prompt, propose, *, outputs, width,
             on_output(scores.copy())
 
     try:
-        # The prefill already determines the first output. Emit it immediately;
-        # do not evaluate a speculative block to rediscover an available score.
+        history, logits, _ = runtime.prepare_ids(prompt)
+        if logits.shape != (runtime.cfg["vocab_size"],) or not np.all(np.isfinite(logits)):
+            raise ValueError("target prefill did not return finite logits")
+        history = list(history)
+        if width and outputs > 1:
+            runtime.restore_for_response(runtime.snapshot_for_response(owner), owner)
+        maximum_queried_position = runtime.position
+        # Prefill already determines the first output; no target decode needed.
         first = int(np.argmax(logits))
         emit(first, logits)
         history.append(first)
-        pending = [first]
+        pending = first
         while len(generated) < outputs:
             remaining = outputs - len(generated)
-            proposals = [] if remaining == 1 else propose(history, min(width, remaining - 1))
-            if remaining > 1 and (
-                not isinstance(proposals, list)
-                or not 1 <= len(proposals) <= min(width, remaining - 1)
+            cap = min(width, remaining - 1)
+            proposals = propose(list(history), cap) if cap else []
+            if cap and (
+                type(proposals) is not list
+                or not 1 <= len(proposals) <= cap
                 or any(type(token) is not int or not 0 <= token < runtime.cfg["vocab_size"]
                        for token in proposals)
             ):
                 raise ValueError("draft must return a bounded nonempty token vector")
             start = runtime.position
-            block = pending + proposals
-            scores = [logits]
-            if block:
-                rows = target_block(block)
-                if rows.shape != (len(block), runtime.cfg["vocab_size"]):
-                    raise ValueError("batched target did not return every row's logits")
-                scores = list(rows) if pending else [logits, *rows]
-                batches += 1
-                target_rows += len(block)
-                maximum_queried_position = max(maximum_queried_position, runtime.position)
+            block = [pending, *proposals]
+            if width:
+                scores = target_block(block)
+            else:
+                scores = runtime.decode_step(pending, runtime.caches)[0][None, :]
+            if (scores.shape != (len(block), runtime.cfg["vocab_size"])
+                    or not np.all(np.isfinite(scores))):
+                raise ValueError("batched target did not return finite logits for every row")
+            batches += 1
+            target_rows += len(block)
+            maximum_queried_position = max(maximum_queried_position, runtime.position)
             accepted = 0
             for index, token in enumerate(proposals):
                 if token != int(np.argmax(scores[index])):
                     break
                 accepted += 1
-                emit(token, scores[index])
             correction = int(np.argmax(scores[accepted]))
-            emit(correction, scores[accepted])
-            kept = start + len(pending) + accepted
+            kept = start + 1 + accepted
             # Causal prefix_f32 proves later proposal rows cannot alter earlier
             # rows. Keep this cut response-owned; never qualify it for a fresh
             # prefill cache. Material/callback attempt counters are not rewound.
-            _truncate_response_prefix(runtime, kept, owner)
+            if kept < runtime.position:
+                _truncate_response_prefix(runtime, kept, owner)
+            for index in range(accepted):
+                emit(proposals[index], scores[index])
+            emit(correction, scores[accepted])
             windows += bool(proposals)
             offered += len(proposals)
             accepted_total += accepted
             wasted += len(proposals) - accepted
             history.extend(proposals[:accepted] + [correction])
-            pending = [correction]
-            logits = scores[accepted]
+            pending = correction
         if runtime.position != len(prompt) + outputs - 1:
             raise AssertionError("verification retained rejected or final-unconsumed KV")
         return {

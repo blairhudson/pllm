@@ -24,7 +24,10 @@ from pllm.quantization import SymmetricPerRow
 from pllm.runtime.greedy_verification_reference import verify_batched_greedy
 from pllm.runtime.model_binding import compile_runtime_model
 
-from decoder_probe_support import DecoderFixture, PROMPT, digest, stage_output
+if __package__:
+    from .decoder_probe_support import DecoderFixture, PROMPT, digest, stage_output
+else:
+    from decoder_probe_support import DecoderFixture, PROMPT, digest, stage_output
 
 
 def ngram(history, cap):
