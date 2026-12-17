@@ -381,10 +381,37 @@ void check_q54_k4_sealed_parser(const char* path, const CryptoContext<DCRTPoly>&
         constexpr auto compact = RotationBasis::Compact;
         const auto wide = refresh_context(q54_precision48_profile, composed_ring, refresh_slots, HEStd_128_classic, 54);
         wide->Enable(LEVELEDSHE);
+        constexpr auto role = Q54RoleProfile::CompactK4Pre64;
+        const std::string tag(32, 'a');
+        const auto session = check_q54_private_delayed_admission(wide, tag, role);
+        const auto transcript = q54_reply_transcript(wide, session, tag, false, false, true, false, role);
+        require(transcript.root() == pllm::openfhe::ReplyTranscript::with_residual(
+                    "pllm/openfhe/q54-compact48-k4-pre64-reply/v1:" + digest_hex(q54_compact_k4_digest) +
+                    digest_hex(session), tag, {ciphertext_basis(wide, 20), ciphertext_basis(wide, 10),
+                                              ciphertext_basis(wide, 2)}).root() &&
+                    q54_modeled_rms_profile(role) == Q54RmsProfile::GeneratedK4Compact48,
+                "wrong compact K4 transcript or RMS profile");
+        Q54DecodeDiagnostics diagnostics{};
+        StagedQ54Result staged(9 * refresh_slots);
+        for (unsigned i = 0; i < diagnostics.size(); ++i) {
+            auto& entry = diagnostics[i];
+            entry.level = i % 2 ? 52 : 44;
+            entry.actual_scale = nominal_scale(wide, entry.level);
+        }
+        std::ostringstream result;
+        constexpr auto invalid = "invalid staged generated Q54 delayed diagnostic";
+        expect_refusal(wide, invalid, [&] { write_generated_q54_delayed_result(result, staged, diagnostics); });
+        diagnostics.back().log_error = -1027;
+        expect_refusal(wide, invalid, [&] { write_generated_q54_delayed_result(result, staged, diagnostics, compact); });
+        require(result.str().empty(), "compact K4 published rejected diagnostics");
+        diagnostics.back().log_error = 1071;
+        write_generated_q54_delayed_result(result, staged, diagnostics, compact);
+        require(result.str().size() == 295008, "wrong compact K4 result size");
         const auto read = [&](const CryptoContext<DCRTPoly>& ctx, RotationBasis basis) {
             Q54PlanBuffer buffer(bytes);
             std::istream stream(&buffer);
-            return read_generated_q54_k4_plan(stream, ctx, basis);
+            return read_generated_q54_role_plan(stream, ctx, false, false, false, true, false,
+                basis == compact ? role : Q54RoleProfile::RefinedK4Pre64);
         };
         constexpr auto wrong_context = "wrong sealed K4 Q54 context or ordered basis";
         constexpr auto wrong_pin = "generated sealed K4 Q54 provider plan pin differs";

@@ -1,5 +1,4 @@
 // PRE64 wire framing shared by separately pinned K4 profiles.
-constexpr char q54_compact_k4_pin[] = "dec0b8c56ca0b4ab513f76d25669e9dc29ba1661fdfa49882d8a23bb45e80359";
 constexpr char q54_compact_ordered_basis_digest[] = "d0f82159528407e75a9583030b4473c5db5f5be2122a121b66252b3c20d5f318";
 constexpr char q54_k4_sealed_manifest[] = "pllm/ckks-fixed-continuation-pre64-refined-rms-k4-generated-sealed/v1";
 constexpr char q54_trained_k4_manifest[] = "pllm/ckks-fixed-continuation-pre64-refined-rms-k4-descriptor-sealed/v1";
@@ -159,7 +158,7 @@ GeneratedQ54Plan read_generated_q54_k4_plan(std::istream& file, const CryptoCont
     check_generated_q54_k4_context(context, basis);
     check_q54_modeled_attention_profile(context, 1, basis);
     require_no_evaluation_keys();
-    const auto pin = basis == RotationBasis::Compact ? q54_compact_k4_pin : digest_hex(q54_k4_sealed_digest);
+    const auto pin = digest_hex(basis == RotationBasis::Compact ? q54_compact_k4_digest : q54_k4_sealed_digest);
     auto bytes = read_generated_payload(file, q54_k4_sealed_bytes, pin,
                                         "generated sealed K4 Q54 provider plan pin differs");
     Q54PlanBuffer buffer(bytes);

@@ -51,6 +51,7 @@ _GENERATED_Q54_FOURFOLD_MODE = ("--packed-inputs", "--generated-q54-fourfold-v1"
 _GENERATED_Q54_EARLY_VALUE_MODE = ("--packed-inputs", "--generated-q54-early-value-v1")
 _GENERATED_Q54_DELAYED_ATTENTION_MODE = ("--packed-inputs", "--generated-q54-delayed-attention-v1")
 _GENERATED_Q54_K4_PRE64_MODE = ("--packed-inputs", "--generated-q54-k4-pre64-v1")
+_GENERATED_Q54_K4_COMPACT48_MODE = ("--packed-inputs", "--generated-q54-k4-compact48-v1")
 _TRAINED_Q54_K4_PRE64_MODE = ("--packed-inputs", "--trained-q54-k4-pre64-v1")
 _TRAINED_Q54_LAUNCH_PIPE_BYTES = 2 * (512 << 10)
 _Q54_RESULT_BYTES = 24_576 * 8
@@ -63,7 +64,8 @@ _Q54_CLIENT_SLOT_WORKSPACE = 1 << 20
 
 def _q54_result_layout(mode):
     """Return the diagnostic offset and the exact client stdout length."""
-    if mode in (_GENERATED_Q54_DELAYED_ATTENTION_MODE, _GENERATED_Q54_K4_PRE64_MODE, _TRAINED_Q54_K4_PRE64_MODE):
+    if mode in (_GENERATED_Q54_DELAYED_ATTENTION_MODE, _GENERATED_Q54_K4_PRE64_MODE,
+                _GENERATED_Q54_K4_COMPACT48_MODE, _TRAINED_Q54_K4_PRE64_MODE):
         diagnostic_offset = _Q54_RESULT_BYTES + _Q54_RESIDUAL_BYTES
         return diagnostic_offset, diagnostic_offset + _Q54_DIAGNOSTIC_BYTES
     if mode in (_GENERATED_Q54_DIAGNOSTIC_MODE, _GENERATED_Q54_BALANCED_MLP_MODE,
@@ -544,9 +546,9 @@ def _check_generated_q54_disk(scratch_fd, floor):
 def _measure_generated_q54_roles(probe, fixture, plan_path, scratch_fd, plan_pin, scratch_floor, resources, deadline,
                                 *, fresh_tail=False, diagnostics=False, balanced_mlp=False, rotation_parity=False,
                                 fourfold=False, early_value=False, delayed_attention=False, wan_pacer=None,
-                                k4=False, evaluator_threads=1):
+                                k4=False, evaluator_threads=1, compact48=False):
     mode = _q54_selector(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold,
-                         early_value, delayed_attention, k4=k4)
+                         early_value, delayed_attention, k4=k4, compact48=compact48)
     if wan_pacer is not None:
         _validate_q54_wan_pacer(wan_pacer, mode)
     open_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -622,7 +624,7 @@ def _measure_q54_roles(probe, fixture, plan, scratch_fd, plan_pin, scratch_floor
         # OpenFHE caches the initial OpenMP maximum at process startup.
         # Keep the parent and client single-threaded in both arms.
         evaluator_options = {}
-        if trained or mode == _GENERATED_Q54_K4_PRE64_MODE:
+        if trained or mode in (_GENERATED_Q54_K4_PRE64_MODE, _GENERATED_Q54_K4_COMPACT48_MODE):
             evaluator_options["env"] = dict(os.environ, OMP_NUM_THREADS=str(evaluator_threads),
                                              OMP_DYNAMIC="FALSE", OMP_WAIT_POLICY="PASSIVE")
         if trained:
@@ -651,7 +653,7 @@ def _measure_q54_roles(probe, fixture, plan, scratch_fd, plan_pin, scratch_floor
 
 
 def _validate_q54_wan_pacer(pacer, mode):
-    if mode == _GENERATED_Q54_K4_PRE64_MODE:
+    if mode in (_GENERATED_Q54_K4_PRE64_MODE, _GENERATED_Q54_K4_COMPACT48_MODE):
         raise ValueError("generated Q54 K4 PRE64 requires local roles")
 
     from pllm.deployment.wan import BENCHMARK_WAN
@@ -672,17 +674,17 @@ def _validate_q54_wan_pacer(pacer, mode):
 def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, resources, deadline,
                              assessment_bytes, fresh_tail=False, diagnostics=False, balanced_mlp=False,
                              rotation_parity=False, fourfold=False, early_value=False, delayed_attention=False,
-                             _comparison=None, wan_pacer=None, k4=False):
+                             _comparison=None, wan_pacer=None, k4=False, compact48=False):
     """Return private legacy slots or a one-shot delayed result to the scope owner."""
     import numpy as np
 
     from examples.benchmarks.openfhe_fixed_upstream import (
         _CLIENT_PIN, _FRESH_TAIL_FIXTURE_PIN, _FRESH_TAIL_PLAN_PIN, _PROVIDER_PIN,
-        _RESCALED_RMS_PROVIDER_PIN, _require_generated_payload,
+        _COMPACT48_PROVIDER_PIN, _RESCALED_RMS_PROVIDER_PIN, _require_generated_payload,
     )
 
     selector = _q54_selector(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold,
-                             early_value, delayed_attention, k4=k4)
+                             early_value, delayed_attention, k4=k4, compact48=compact48)
     if wan_pacer is not None:
         _validate_q54_wan_pacer(wan_pacer, selector)
     launch = nullcontext()
@@ -691,7 +693,10 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
 
         if type(_comparison) is not SixRowComparison:
             raise ValueError("generated Q54 delayed attention requires a private comparison")
-        launch = _comparison._delayed_launch(fixture, k4=True) if k4 else _comparison._delayed_launch(fixture)
+        profile = {"k4": True} if k4 else {}
+        if compact48:
+            profile["compact48"] = True
+        launch = _comparison._delayed_launch(fixture, **profile)
     elif _comparison is not None:
         raise ValueError("generated Q54 private comparison requires delayed attention")
 
@@ -703,7 +708,7 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
         fixture_pin, plan_pin = ((_FRESH_TAIL_FIXTURE_PIN, _FRESH_TAIL_PLAN_PIN) if fresh_tail else
                                  (_CLIENT_PIN, _PROVIDER_PIN))
         if k4:
-            plan_pin = _RESCALED_RMS_PROVIDER_PIN
+            plan_pin = _COMPACT48_PROVIDER_PIN if compact48 else _RESCALED_RMS_PROVIDER_PIN
         _require_generated_payload(fixture, fixture_pin, "client fixture")
         if delayed_attention:
             from examples.benchmarks.openfhe_ckks_continuation import ckks_resource_policy
@@ -735,7 +740,7 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
         mode = {key: True for key, enabled in (
             ("fresh_tail", fresh_tail), ("diagnostics", diagnostics), ("balanced_mlp", balanced_mlp),
             ("rotation_parity", rotation_parity), ("fourfold", fourfold), ("early_value", early_value),
-            ("delayed_attention", delayed_attention), ("k4", k4),
+            ("delayed_attention", delayed_attention), ("k4", k4), ("compact48", compact48),
         ) if enabled}
         if wan_pacer is not None:
             mode["wan_pacer"] = wan_pacer
@@ -755,14 +760,16 @@ def _run_generated_q54_roles(probe, fixture, plan_path, scratch_fd, *, quote, re
 
 
 def _q54_selector(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, delayed_attention,
-                  *, k4=False):
+                  *, k4=False, compact48=False):
     if type(k4) is not bool:
         raise ValueError("generated Q54 K4 selection requires a boolean")
+    if type(compact48) is not bool or (compact48 and not k4):
+        raise ValueError("compact48 requires generated K4")
     if k4 and not (delayed_attention is True and diagnostics is True and fourfold is True):
         raise ValueError("generated Q54 K4 PRE64 requires delayed attention, diagnostics and fourfold")
     _check_q54_mode(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, delayed_attention)
     if k4:
-        return _GENERATED_Q54_K4_PRE64_MODE
+        return _GENERATED_Q54_K4_COMPACT48_MODE if compact48 else _GENERATED_Q54_K4_PRE64_MODE
     if delayed_attention:
         return _GENERATED_Q54_DELAYED_ATTENTION_MODE
     if early_value:

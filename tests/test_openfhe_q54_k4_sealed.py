@@ -295,6 +295,6 @@ def test_generated_k4_quote_rejects_geometry_custody_and_prequote_drift(k4, monk
     with pytest.raises(ValueError, match="clear plan pin differs"):
         upstream._generated_k4_continuation_quote(replace(k4, wire=b""))
     prequote = upstream._k4_delayed_memory_prequote(wan=False)
-    monkeypatch.setattr(upstream, "_k4_delayed_memory_prequote", lambda *, wan: prequote | {"launch_available_bytes": 0})
+    monkeypatch.setattr(upstream, "_k4_delayed_memory_prequote", lambda **kwargs: prequote | {"launch_available_bytes": 0})
     with pytest.raises(ValueError, match="differs from offline prequote"):
         upstream._generated_k4_continuation_quote(k4)

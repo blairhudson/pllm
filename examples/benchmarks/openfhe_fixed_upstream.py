@@ -153,6 +153,8 @@ _PROVIDER_PIN = (107_584_483, "836067fefa4c713233e7346f6355bb7aaaa4cdd083cf85dcb
                  "0b079e8b008ff3a3289c922c165916d94560c9c18ce4a927d5e26e9f288aac9e")
 _RESCALED_RMS_PROVIDER_PIN = (107_290_886, "3081d61d21e1a61e657fb7646b489f9f95eb3c4031f668ec5c1505846174efea",
                               "5fbca9e65fca10b78efd2cd6ab5c5c297c99cd5a74065704300edfac809e965c")
+_COMPACT48_PROVIDER_PIN = (107_290_886, "a38ef363f267716891758fd3497e507f62f0540ac08c2c54c1e5abf9321766d0",
+                           "dec0b8c56ca0b4ab513f76d25669e9dc29ba1661fdfa49882d8a23bb45e80359")
 # Operation count, packed bytes, and input SSA slots for input RMS and attention.
 _K4_PACKED_GEOMETRY = ((102, 721_598, 1), (143, 164_972, 3))
 # The descriptor profile shares K4 geometry, but has its own manifest and no generated content pins.
@@ -1251,18 +1253,22 @@ def generated_fresh_tail():
     return plan, fixture
 
 
-def _split_generated_candidate(candidate, *, rms_rescale=1):
+def _split_generated_candidate(candidate, *, rms_rescale=1, compact48=False):
     _validate_rms_rescale(rms_rescale)
+    if type(compact48) is not bool or (compact48 and rms_rescale != 4):
+        raise ValueError("compact48 requires generated K4")
     if isinstance(candidate.wire, bytes) and candidate.wire.startswith(_RESCALED_RMS_DESCRIPTOR_CLEAR):
         raise ValueError("Q54 descriptor K4 is not part of the pinned provider/client fixture")
     clear_manifest = _check_generated_clear_wire(candidate.wire, rms_rescale)
     if rms_rescale == 4:
-        sealed_manifest, provider_pin = _RESCALED_RMS_SEALED, _RESCALED_RMS_PROVIDER_PIN
+        sealed_manifest = _RESCALED_RMS_SEALED
+        provider_pin = _COMPACT48_PROVIDER_PIN if compact48 else _RESCALED_RMS_PROVIDER_PIN
     else:
         sealed_manifest, provider_pin = _SEALED_MANIFEST, _PROVIDER_PIN
     if candidate.tail_plan is None:
         raise ValueError("generated Q54 split requires the PRE64 tail")
-    provider, fixture = _split_q54_candidate(candidate, clear_manifest, sealed_manifest, _GENERATED_OPERAND)
+    provider, fixture = _split_q54_candidate(candidate, clear_manifest, sealed_manifest, _GENERATED_OPERAND,
+                                              compact48=compact48)
     return (_require_generated_payload(provider, provider_pin, "provider plan"),
             _require_generated_payload(fixture, _CLIENT_PIN, "client fixture"))
 
@@ -1309,7 +1315,8 @@ def _split_descriptor_k4_candidate(candidate, staged, binding, skip, *, checked_
     return provider, fixture
 
 
-def _split_q54_candidate(candidate, clear_manifest, sealed_manifest, operand_sha256, *, expected_embeddings=None):
+def _split_q54_candidate(candidate, clear_manifest, sealed_manifest, operand_sha256, *, expected_embeddings=None,
+                         compact48=False):
     """Walk checked clear boundaries; borrow provider slices until the final join."""
 
     wire = memoryview(candidate.wire)
@@ -1323,6 +1330,11 @@ def _split_q54_candidate(candidate, clear_manifest, sealed_manifest, operand_sha
         cursor += len(part)
 
     consume(pack("<4H", Q, P, SCALE_BITS, 0) + bytes.fromhex(operand_sha256))
+    if compact48:
+        # The checked clear reference is shared. Replace only the sealed scale
+        # word before the join, without allocating another full provider plan.
+        parts.append(pack("<4H", Q, P, 48, 0) + bytes.fromhex(operand_sha256))
+        start = cursor
     for ordinal, ((rows, prefix), (source, rms, qkv, attention, skip)) in enumerate(
         zip(TWO_DECODE_SHAPES, candidate.phases, strict=True)
     ):
@@ -1355,10 +1367,10 @@ def _split_q54_candidate(candidate, clear_manifest, sealed_manifest, operand_sha
     return b"".join(parts), b"".join(fixture)
 
 
-def generated_k4_sealed_continuation():
+def generated_k4_sealed_continuation(*, compact48=False):
     """Build the pinned K4 provider plan and client fixture for offline comparison."""
     candidate = _checked_generated_candidate(*_generated_composition_operands(), rms_rescale=4)
-    return _split_generated_candidate(candidate, rms_rescale=4)
+    return _split_generated_candidate(candidate, rms_rescale=4, compact48=compact48)
 
 
 def _require_generated_payload(data, pin, label):
@@ -1837,10 +1849,13 @@ def _k4_phase_pricing(candidate):
     return phases
 
 
-def _k4_delayed_memory_prequote(*, wan):
-    """Independent offline budget pin; not an admission grant."""
+def _k4_delayed_memory_prequote(*, wan, compact48=False):
+    """Independent budget pin; not an admission grant."""
+    if type(compact48) is not bool or (compact48 and wan):
+        raise ValueError("compact48 requires local generated K4")
     transport_extra = _Q54_WAN_PIPE_EXTRA_BYTES if wan else 0
-    memory = refresh_memory_quote(5_624_561_664 + transport_extra, 822_634_992)
+    basis = 5_425_332_224 if compact48 else 5_624_561_664
+    memory = refresh_memory_quote(basis + transport_extra, 822_634_992)
     memory["launch_available_bytes"] = 9_385_903_339 + transport_extra * 5 // 4
     return memory
 
@@ -1852,7 +1867,7 @@ def _generated_k4_continuation_quote(candidate, *, wan=False, assessment_bytes=0
     )[2]
 
 
-def _generated_k4_split_and_quote(candidate, *, wan=False, assessment_bytes=0,
+def _generated_k4_split_and_quote(candidate, *, wan=False, assessment_bytes=0, compact48=False,
                                   phase_events=_Q54_DELAYED_SPOOL_EVENTS):
     """Seal and price the same generated clear candidate."""
     if type(wan) is not bool:
@@ -1863,9 +1878,9 @@ def _generated_k4_split_and_quote(candidate, *, wan=False, assessment_bytes=0,
     if (type(assessment_bytes) is not int or assessment_bytes < 0
             or sum(_q54_reply_staging(result_bytes, assessment_bytes).values()) > _Q54_CLIENT_SLOT_WORKSPACE):
         raise ValueError("generated Q54 K4 assessment exceeds the quoted slot workspace")
-    prequote = _k4_delayed_memory_prequote(wan=wan)
+    prequote = _k4_delayed_memory_prequote(wan=wan, compact48=compact48)
     # Checks clear SHA, exact phase boundaries, and both sealed payload pins.
-    provider, fixture = _split_generated_candidate(candidate, rms_rescale=4)
+    provider, fixture = _split_generated_candidate(candidate, rms_rescale=4, compact48=compact48)
     phases = _k4_phase_pricing(candidate)
     mib = 1 << 20
     # The refined parser fixture extracts and streams one subprogram at a
@@ -1881,7 +1896,7 @@ def _generated_k4_split_and_quote(candidate, *, wan=False, assessment_bytes=0,
         remap_bytes += att["coefficient_bytes"] + 2 * capacity * 64 + att["ssa_values"] * 64
     if remap_bytes > mib:
         raise ValueError("generated Q54 K4 remap exceeds the quoted allowance")
-    sealed = _sealed_owner_quote(candidate, rms_rescale=4)
+    sealed = _sealed_owner_quote(candidate, rms_rescale=4, compact48=compact48)
     quote = _delayed_spool_quote(sealed, phase_events, assessment_bytes, wan=wan, rms_rescale=4,
                                  parser_extra=parser_extra)
     if quote["memory"] != prequote or any(
@@ -1889,6 +1904,15 @@ def _generated_k4_split_and_quote(candidate, *, wan=False, assessment_bytes=0,
         for key in ("launch_available_bytes", "host_reserve_bytes", "estimated_peak_bytes")
     ):
         raise ValueError("generated Q54 K4 quote differs from offline prequote or does not cover preparation")
+    if compact48:
+        return provider, fixture, dict(
+            quote, scope="offline compact48 K4 local estimate only; no role admission",
+            pins={"operand_sha256": _GENERATED_OPERAND, "clear_sha256": _RESCALED_RMS_CLEAR_PLAN,
+                  "clear_bytes": _RESCALED_RMS_CLEAR_BYTES, "provider": _COMPACT48_PROVIDER_PIN, "fixture": _CLIENT_PIN},
+            phases=phases, remap_byte_bound=remap_bytes, evaluation_owners=sealed["evaluation_owners"],
+            stage_coefficient_bytes=sealed["stage_coefficient_bytes"],
+            unpriced=("native allocator and key-switch scratch high-water", "physical filesystem overhead"),
+        )
     # A hypothetical role pair with the same ingress and reply frames as
     # Mode 8; local artifacts, compute and latency are outside the rate floor.
     links = dict(_Q54_WAN_DIRECTED_BYTES)
@@ -1938,18 +1962,7 @@ def generated_k4_continuation_quote(*, wan=False, assessment_bytes=0):
 def compact48_k4_estimate():
     """Local projection of the pinned generated K4 workload onto HYBRID3."""
     candidate = _checked_generated_candidate(*_generated_composition_operands(), rms_rescale=4)
-    baseline = _generated_k4_continuation_quote(candidate)
-    sealed = _sealed_owner_quote(candidate, rms_rescale=4, compact48=True)
-    quote = _delayed_spool_quote(
-        sealed, _Q54_DELAYED_SPOOL_EVENTS, 0, wan=False, rms_rescale=4,
-        parser_extra=baseline["allowance_bytes"]["refined_parser_subprogram_buffers"],
-    )
-    return dict(
-        quote, scope="offline compact48 K4 local estimate only; no role admission",
-        evaluation_owners=sealed["evaluation_owners"], stage_coefficient_bytes=sealed["stage_coefficient_bytes"],
-        unpriced=("48-bit scale and rounding contracts", "native allocator and key-switch scratch high-water",
-                  "role framing and physical filesystem overhead"),
-    )
+    return _generated_k4_split_and_quote(candidate, compact48=True)[2]
 
 
 def generated_sealed_continuation():
@@ -2013,10 +2026,11 @@ def _fresh_tail_diagnostics(slots, ideal, clear):
     return diagnostics
 
 
-def _q54_decode_comparison(trailer, terminal_errors, *, fourfold=False):
+def _q54_decode_comparison(trailer, terminal_errors, *, fourfold=False, compact48=False):
     """Validate ordered native metadata and pair it with existing clear padding RMS."""
     if len(trailer) != _Q54_DIAGNOSTIC_BYTES:
         raise ValueError("wrong generated Q54 decode diagnostic trailer size")
+    bits = 48 if compact48 else SCALE_BITS
     phases = []
     for index, (scale, log_error, version, phase, terminal, level) in enumerate(
         _Q54_DIAGNOSTIC_RECORD.iter_unpack(trailer),
@@ -2025,15 +2039,15 @@ def _q54_decode_comparison(trailer, terminal_errors, *, fourfold=False):
         if (version, phase, terminal, level) != (1, expected_phase, expected_terminal, Q - (10, 2)[expected_terminal]):
             raise ValueError("wrong generated Q54 decode diagnostic version, order or level")
         # Native ingress checks exact level scale; the supervisor checks the
-        # public schedule envelope without assuming the scale is exactly 2^42.
-        if not abs(scale / 2.0**SCALE_BITS - 1) < 1e-4 or not -1032 <= log_error <= 1065:
+        # public schedule envelope around the selected nominal scale.
+        if not abs(scale / 2.0**bits - 1) < 1e-4 or not bits - 1074 <= log_error <= bits + 1023:
             raise ValueError("invalid generated Q54 decode diagnostic scale or log error")
         if terminal == 0:
             errors = terminal_errors[phase]
             phases.append({"prefix": errors["prefix"], "rows": errors["rows"]})
         kind = ("rms", "mlp")[terminal]
         padding = terminal_errors[phase]["against_clear"][kind]
-        complex_proxy = 2.0**(log_error - SCALE_BITS)
+        complex_proxy = 2.0**(log_error - bits)
         phases[-1][kind] = {
             "level": level,
             "actual_scale": scale,
@@ -2109,7 +2123,7 @@ def _q54_pipe_wan_report(sample):
 
 
 def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, timeout, wan=False, k4=False,
-                                          evaluator_threads=1):
+                                          evaluator_threads=1, compact48=False):
     """Stage a private generated comparison through the gated delayed roles."""
     from examples.benchmarks.openfhe_six_row_comparison import _generated_delayed_comparison
 
@@ -2120,12 +2134,17 @@ def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, tim
     if k4 and wan:
         raise ValueError("generated Q54 K4 delayed comparison requires local transport")
     _check_q54_threads(evaluator_threads, k4=k4)
+    if type(compact48) is not bool or (compact48 and (not k4 or evaluator_threads != 1)):
+        raise ValueError("compact48 requires serial generated K4")
     if sys.platform != "darwin" or type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
         raise ValueError("generated Q54 benchmark requires Darwin and a positive timeout")
     started = monotonic()
     deadline = started + timeout
-    memory = _k4_delayed_memory_prequote(wan=False) if k4 else _delayed_live_memory_prequote(wan=wan)
+    memory = (_k4_delayed_memory_prequote(wan=False, compact48=compact48) if k4
+              else _delayed_live_memory_prequote(wan=wan))
     profile = {"k4": True, "evaluator_threads": evaluator_threads} if k4 else {}
+    if compact48:
+        profile["compact48"] = True
 
     def measure(resources):
         work_deadline = resources.child_work_deadline(deadline)
@@ -2141,6 +2160,8 @@ def _run_generated_q54_delayed_comparison(probe, plan_path, scratch_path, *, tim
             _require_empty_q54_scratch(scratch_fd, "delayed attention")
             role_start = monotonic()
             transport = {"k4": True} if k4 else {}
+            if compact48:
+                transport["compact48"] = True
             if wan:
                 from pllm.runtime.native_wan import SharedPacer
 

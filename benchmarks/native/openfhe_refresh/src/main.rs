@@ -168,6 +168,13 @@ extern "C" {
 
 #[cfg(all(target_os = "macos", feature = "generated-q54-k4-pre64"))]
 unsafe extern "C" {
+    fn pllm_openfhe_probe_generated_q54_k4_compact48_client(send: i32, receive: i32) -> i32;
+    fn pllm_openfhe_probe_generated_q54_k4_compact48_evaluator(
+        plan: i32,
+        scratch: i32,
+        receive: i32,
+        send: i32,
+    ) -> i32;
     fn pllm_openfhe_probe_generated_q54_k4_pre64_client(send: i32, receive: i32) -> i32;
     fn pllm_openfhe_probe_generated_q54_k4_pre64_evaluator(
         plan: i32,
@@ -623,6 +630,7 @@ const Q54_FOURFOLD: &str = "--generated-q54-fourfold-v1";
 const Q54_EARLY_VALUE: &str = "--generated-q54-early-value-v1";
 const Q54_DELAYED_ATTENTION: &str = "--generated-q54-delayed-attention-v1";
 const Q54_K4_PRE64: &str = "--generated-q54-k4-pre64-v1";
+const Q54_K4_COMPACT48: &str = "--generated-q54-k4-compact48-v1";
 const TRAINED_Q54_K4_PRE64: &str = "--trained-q54-k4-pre64-v1";
 
 fn is_generated_q54_selector(arg: &std::ffi::OsStr) -> bool {
@@ -635,6 +643,7 @@ fn is_generated_q54_selector(arg: &std::ffi::OsStr) -> bool {
         || arg == Q54_EARLY_VALUE
         || arg == Q54_DELAYED_ATTENTION
         || arg == Q54_K4_PRE64
+        || arg == Q54_K4_COMPACT48
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -790,6 +799,17 @@ fn run_generated_q54_role(args: &[std::ffi::OsString]) -> Result<(), &'static st
         );
         #[cfg(not(feature = "generated-q54-delayed-attention"))]
         return Err("OpenFHE generated Q54 delayed attention requires native integration");
+    }
+    if args.iter().any(|arg| arg == Q54_K4_COMPACT48) {
+        #[cfg(feature = "generated-q54-k4-pre64")]
+        return run_generated_q54_delayed_role(
+            role,
+            pllm_openfhe_probe_generated_q54_k4_compact48_client,
+            pllm_openfhe_probe_generated_q54_k4_compact48_evaluator,
+            "OpenFHE generated Q54 K4 compact48 role failed",
+        );
+        #[cfg(not(feature = "generated-q54-k4-pre64"))]
+        return Err("OpenFHE generated Q54 K4 compact48 requires native integration");
     }
     if args.iter().any(|arg| arg == Q54_K4_PRE64) {
         #[cfg(feature = "generated-q54-k4-openmp")]
@@ -1071,6 +1091,14 @@ mod generated_q54_role_tests {
             cfg!(feature = "generated-q54-k4-openmp")
         );
         k4_evaluator[7] = "--evaluator-threads=2";
+        assert!(parse(&k4_evaluator).is_err());
+        k4_client[4] = Q54_K4_COMPACT48;
+        k4_evaluator[6] = Q54_K4_COMPACT48;
+        k4_evaluator[7] = "--evaluator-threads=1";
+        assert_eq!(parse(&k4_client), parse(&client));
+        assert_eq!(parse(&k4_evaluator), parse(&evaluator));
+        assert!(parse(&[&k4_client[..], &[Q54_K4_PRE64]].concat()).is_err());
+        k4_evaluator[7] = "--evaluator-threads=4";
         assert!(parse(&k4_evaluator).is_err());
     }
 

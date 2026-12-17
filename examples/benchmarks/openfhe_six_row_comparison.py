@@ -152,7 +152,7 @@ class SixRowComparison:
         return pending, clear, identity
 
     @contextmanager
-    def _delayed_launch(self, fixture, *, k4=False, trained=None):
+    def _delayed_launch(self, fixture, *, k4=False, trained=None, compact48=False):
         with self._lock:
             if self._pending is None or self._launch_identity is not None:
                 raise ValueError("Q54 comparison already launched or consumed")
@@ -162,7 +162,9 @@ class SixRowComparison:
                 raise ValueError("Q54 comparison has no delayed launch admission")
             profile = self._launch_admission[0]
             expected = k4 if trained is None else trained
-            if (type(k4) is not bool or profile is not expected
+            if (type(k4) is not bool or profile is not expected or type(compact48) is not bool
+                    or (compact48 and (not k4 or trained is not None))
+                    or (trained is None and self._launch_admission[1].get("compact48", False) is not compact48)
                     or (trained is not None and (not k4 or type(profile) is bool))):
                 raise ValueError("Q54 delayed launch profile differs from admission")
             if trained is not None:
@@ -213,6 +215,7 @@ class SixRowComparison:
         report["terminal_error_components"] = terminal_errors
         report["decode_noise_diagnostics"] = upstream._q54_decode_comparison(
             view[diagnostic_offset:], terminal_errors, fourfold=True,
+            compact48=self._launch_admission is not None and self._launch_admission[1].get("compact48", False),
         )
         return report
 
@@ -788,13 +791,13 @@ def _prepare_generated_k4_comparison(*, check_work=None, wan=False):
     return _prepare_generated_k4(preparation, check_work=check, wan=wan)
 
 
-def _prepare_generated_k4(preparation, *, check_work, wan, admitted_memory=None, evaluator_threads=1):
+def _prepare_generated_k4(preparation, *, check_work, wan, admitted_memory=None, evaluator_threads=1, compact48=False):
     check_work()
     staged, binding, skip = upstream._generated_composition_operands()
     check_work()
     candidate = upstream._checked_generated_candidate(staged, binding, skip, check_work=check_work, rms_rescale=4)
     del skip
-    provider, fixture, quote = upstream._generated_k4_split_and_quote(candidate, wan=wan)
+    provider, fixture, quote = upstream._generated_k4_split_and_quote(candidate, wan=wan, compact48=compact48)
     if quote["preparation"] != preparation:
         raise ValueError("generated Q54 K4 preparation quote differs from offline estimate")
     admission = None
@@ -803,6 +806,11 @@ def _prepare_generated_k4(preparation, *, check_work, wan, admitted_memory=None,
             raise ValueError("generated Q54 K4 live memory differs from pre-preparation admission")
         live_quote = dict(quote, evaluator_threads=evaluator_threads,
                           scope="private generated K4 PRE64 local benchmark; supervised admission estimate")
+        if compact48:
+            if quote["pins"]["provider"] != upstream._COMPACT48_PROVIDER_PIN or evaluator_threads != 1:
+                raise ValueError("compact48 requires the pinned serial provider")
+            live_quote.update(compact48=True,
+                              scope="private generated K4 compact48 local benchmark; supervised admission estimate")
         admission = True, live_quote
     check_work()
     _check_refined_packed_schedule(candidate, staged[1], check_work=check_work, rms_rescale=4)
@@ -813,13 +821,16 @@ def _prepare_generated_k4(preparation, *, check_work, wan, admitted_memory=None,
     return comparison, provider, quote, report
 
 
-def _generated_delayed_comparison(*, admitted_memory=None, check_work=None, wan=False, k4=False, evaluator_threads=1):
+def _generated_delayed_comparison(*, admitted_memory=None, check_work=None, wan=False, k4=False, evaluator_threads=1,
+                                  compact48=False):
     """Prepare a private delayed comparison from one pinned generated snapshot."""
     roles._check_q54_threads(evaluator_threads, k4=k4)
+    if type(compact48) is not bool or (compact48 and (k4 is not True or evaluator_threads != 1)):
+        raise ValueError("compact48 requires serial generated K4")
     if k4:
         if wan:
             raise ValueError("generated Q54 K4 delayed comparison requires local transport")
-        if check_work is None or admitted_memory != upstream._k4_delayed_memory_prequote(wan=False):
+        if check_work is None or admitted_memory != upstream._k4_delayed_memory_prequote(wan=False, compact48=compact48):
             raise ValueError("generated Q54 K4 delayed comparison requires exact supervised memory admission")
         preparation = upstream._delayed_preparation_quote(wan=False, rms_rescale=4)
         if any(admitted_memory[key] < preparation["memory"][key] for key in (
@@ -828,7 +839,7 @@ def _generated_delayed_comparison(*, admitted_memory=None, check_work=None, wan=
             raise ValueError("generated Q54 K4 delayed live memory does not cover preparation")
         comparison, _, _, _ = _prepare_generated_k4(
             preparation, check_work=check_work, wan=False, admitted_memory=admitted_memory,
-            evaluator_threads=evaluator_threads,
+            evaluator_threads=evaluator_threads, compact48=compact48,
         )
         return comparison
 

@@ -276,9 +276,10 @@ constexpr RefreshProfile q54_precision48_profile{FLEXIBLEAUTO, 60, 48, 3, 69};
 
 CryptoContext<DCRTPoly> prepare_refresh_context(bool precision, bool reduced = false, bool bootstrap = true,
                                                 bool composed = false, bool continuation = false,
-                                                bool post_mlp = false) {
+                                                bool post_mlp = false,
+                                                const RefreshProfile& tail_profile = continuation_extra_tower_profile) {
     auto context = post_mlp
-        ? refresh_context(continuation_extra_tower_profile, composed_ring, refresh_slots, HEStd_128_classic, 54)
+        ? refresh_context(tail_profile, composed_ring, refresh_slots, HEStd_128_classic, 54)
         : continuation
         ? refresh_context(continuation_profile, composed_ring, refresh_slots, HEStd_128_classic, 53)
         : composed
@@ -1922,26 +1923,29 @@ struct Q54SwitchObserver {
 
 class Q54HybridSwitch {
 public:
-    Q54HybridSwitch(ConstCiphertext<DCRTPoly>& source, const EvalKey<DCRTPoly>& key, std::size_t component)
+    Q54HybridSwitch(ConstCiphertext<DCRTPoly>& source, const EvalKey<DCRTPoly>& key, std::size_t component,
+                    RotationBasis basis = RotationBasis::Standard)
         : active_(source->GetElements().at(component).GetParams()),
           crypto_(std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(source->GetCryptoParameters())) {
         require(key && key->GetCryptoContext() == source->GetCryptoContext() && !source->GetKeyTag().empty() &&
                     key->GetKeyTag() == source->GetKeyTag(),
                 "wrong Q54 HYBRID key context or tag");
+        const auto& profile = q54_profile(basis);
         require(crypto_ && crypto_->GetKeySwitchTechnique() == HYBRID && crypto_->GetNoiseScale() == 1 &&
-                    crypto_->GetNumPartQ() == 2 && crypto_->GetNumPerPartQ() == 27 &&
+                    crypto_->GetPlaintextModulus() == profile.scale_modulus &&
+                    crypto_->GetNumPartQ() == profile.digits && crypto_->GetNumPerPartQ() == 54 / profile.digits &&
                     crypto_->GetElementParams() && crypto_->GetParamsP(),
                 "wrong Q54 HYBRID key-switch profile");
         require(active_ && active_->GetParams().size() > 0 && active_->GetParams().size() <= 54 &&
                     crypto_->GetElementParams()->GetParams().size() == 54 &&
-                    crypto_->GetParamsP()->GetParams().size() == 20,
+                    crypto_->GetParamsP()->GetParams().size() == profile.qp_limbs - 54,
                 "wrong Q54 HYBRID basis profile");
         check_packed_ciphertext_state(source->GetCryptoContext(), source, towers(), source->GetNoiseScaleDeg(),
                                      source->GetScalingFactor(), true, component + 1);
         // OpenFHE uses i + (54 - towers()) for P, also when Q needs just
-        // one digit. Both key sides still contain two full Q54P20 digits.
+        // one digit. Both key sides still contain every full QP digit.
         for (const auto* side : {&key->GetBVector(), &key->GetAVector()}) {
-            require(side->size() == 2, "wrong Q54 HYBRID key digit count");
+            require(side->size() == profile.digits, "wrong Q54 HYBRID key digit count");
             for (const auto& poly : *side) {
                 check_basis(poly, 54, true);
             }
@@ -1955,7 +1959,8 @@ public:
                                  const EvalKey<DCRTPoly>& key, Observer& observer) const {
         const auto& scheme = source->GetCryptoContext()->GetScheme();
         auto digits = scheme->EvalKeySwitchPrecomputeCore(source->GetElements()[component], crypto_);
-        require(digits && digits.use_count() == 1 && digits->size() == (towers() + 26) / 27,
+        const auto width = crypto_->GetNumPerPartQ();
+        require(digits && digits.use_count() == 1 && digits->size() == (towers() + width - 1) / width,
                 "wrong Q54 HYBRID digit owner or count");
         for (const auto& digit : *digits) {
             check_basis(digit, towers(), true);
@@ -2016,11 +2021,12 @@ private:
     const std::shared_ptr<CryptoParametersCKKSRNS> crypto_;
 };
 
-void split_q54_product_relinearize(Ciphertext<DCRTPoly>& raw, const EvalKey<DCRTPoly>& key) {
+void split_q54_product_relinearize(Ciphertext<DCRTPoly>& raw, const EvalKey<DCRTPoly>& key,
+                                   RotationBasis basis = RotationBasis::Standard) {
     require(raw && raw.use_count() == 1 && raw->GetElements().size() == 3 && raw->GetNoiseScaleDeg() == 2,
             "wrong Q54 product raw owner or component count");
     auto& cv = raw->GetElements();
-    const Q54HybridSwitch split(raw, key, 2);
+    const Q54HybridSwitch split(raw, key, 2, basis);
     Q54SwitchObserver observer;
     auto ba = split.extend(raw, 2, key, observer);
     for (auto& component : ba) {
@@ -2035,10 +2041,11 @@ void split_q54_product_relinearize(Ciphertext<DCRTPoly>& raw, const EvalKey<DCRT
 // retired after Ext, then P*C0 and the B/A transforms and downs.
 template <typename Observer = Q54SwitchObserver>
 Ciphertext<DCRTPoly> split_q54_rotation(ConstCiphertext<DCRTPoly>& source, const EvalKey<DCRTPoly>& key,
-                                       uint32_t index, Observer&& observer = {}) {
+                                       uint32_t index, Observer&& observer = {},
+                                       RotationBasis basis = RotationBasis::Standard) {
     require(source && source->GetElements().size() == 2 && (index & 1) && index < 2 * composed_ring,
             "wrong Q54 HYBRID rotation input or automorphism");
-    const Q54HybridSwitch split(source, key, 1);
+    const Q54HybridSwitch split(source, key, 1, basis);
     auto ba = split.extend(source, 1, key, observer);
     split.add_c0(ba[0], source->GetElements()[0]);
     observer.added(ba);
@@ -2235,7 +2242,7 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                     result = eval_q54_attention_raw_product(context, left, align_right ? aligned : values[step.rhs],
                                                             aligned);
                     check_attention_owner(result, modeled->raw, 1, 3);
-                    split_q54_product_relinearize(result, key);
+                    split_q54_product_relinearize(result, key, plan.rotation_basis);
                 } else if (aligned) {
                     result = context->EvalMultNoRelin(left, align_right ? aligned : values[step.rhs]);
                     aligned.reset();
@@ -2259,10 +2266,10 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                     const auto& key = attention_execution->owner.borrow_attention_rotation(
                         context, attention_execution->phase, shift);
                     const auto index = context->FindAutomorphismIndex(shift);
-                    result = split_q54_rotation(left, key, index);
+                    result = split_q54_rotation(left, key, index, {}, plan.rotation_basis);
                     check_attention_owner(result, modeled->raw);
                     for (unsigned i = 1; i < count; ++i) {
-                        auto next = split_q54_rotation(result, key, index);
+                        auto next = split_q54_rotation(result, key, index, {}, plan.rotation_basis);
                         check_attention_owner(next, modeled->raw);
                         result = std::move(next);
                     }
@@ -2645,14 +2652,15 @@ void report_identity_timing(const char* role, IdentityClock::time_point started,
     report_continuation_peak(role);
 }
 
-CryptoContext<DCRTPoly> prepare_identity_context(const char* role, bool evaluator) {
+CryptoContext<DCRTPoly> prepare_identity_context(const char* role, bool evaluator,
+                                                 RotationBasis basis = RotationBasis::Standard) {
     require_refresh_memory_limit(evaluator, false);
     set_continuation_threads(role, 1);
-    auto context = prepare_refresh_context(true, false, false, false, false, true);
+    auto context = prepare_refresh_context(true, false, false, false, false, true, q54_profile(basis));
     const auto params = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     require(params->GetCKKSDataType() == REAL && params->GetScalingTechnique() == FLEXIBLEAUTO,
             "wrong identity CKKS profile");
-    check_continuation_scales(context, 42);
+    check_continuation_scales(context, q54_profile(basis).scale_modulus);
     require_no_evaluation_keys();
     return context;
 }
@@ -3574,10 +3582,20 @@ constexpr pllm::openfhe::RecordDigest q54_k4_sealed_digest{
     0x7c, 0x99, 0xcd, 0x5a, 0x74, 0x06, 0x57, 0x04, 0x30, 0x0e, 0xdf, 0xac, 0x80, 0x9e, 0x96, 0x5c,
 };
 
-enum class Q54RoleProfile { Standard, DelayedK1, RefinedK4Pre64, TrainedK4Pre64 };
+constexpr pllm::openfhe::RecordDigest q54_compact_k4_digest{
+    0xde, 0xc0, 0xb8, 0xc5, 0x6c, 0xa0, 0xb4, 0xab, 0x51, 0x3f, 0x76, 0xd2, 0x56, 0x69, 0xe9, 0xdc,
+    0x29, 0xba, 0x16, 0x61, 0xfd, 0xfa, 0x49, 0x88, 0x2d, 0x8a, 0x23, 0xbb, 0x45, 0xe8, 0x03, 0x59,
+};
+
+enum class Q54RoleProfile { Standard, DelayedK1, RefinedK4Pre64, TrainedK4Pre64, CompactK4Pre64 };
+
+constexpr RotationBasis q54_role_basis(Q54RoleProfile role) {
+    return role == Q54RoleProfile::CompactK4Pre64 ? RotationBasis::Compact : RotationBasis::Standard;
+}
 
 constexpr bool q54_refined_k4_role(Q54RoleProfile role) {
-    return role == Q54RoleProfile::RefinedK4Pre64 || role == Q54RoleProfile::TrainedK4Pre64;
+    return role == Q54RoleProfile::RefinedK4Pre64 || role == Q54RoleProfile::TrainedK4Pre64 ||
+           role == Q54RoleProfile::CompactK4Pre64;
 }
 
 // Fixed supervisor record, supplied through its own one-shot pipe per role.
@@ -3601,9 +3619,14 @@ constexpr GeneratedEpoch q54_private_k4_epoch{
     117, 116, 1, "pllm-openfhe-generated-q54-private-refined-k4-pre64-epoch-v1:", "generated Q54 private refined K4 PRE64"};
 constexpr GeneratedEpoch q54_trained_k4_epoch{
     115, 114, 1, "pllm-openfhe-trained-q54-k4-pre64-epoch-v1:", "trained Q54 K4 PRE64"};
+constexpr GeneratedEpoch q54_compact_k4_epoch{
+    113, 112, 1, "pllm-openfhe-generated-q54-compact48-k4-pre64-epoch-v1:", "generated Q54 compact48 K4 PRE64"};
 
 const GeneratedEpoch& generated_q54_epoch(bool fresh_tail, bool rotation_parity, bool fourfold, bool early_value,
                                           Q54RoleProfile profile) {
+    if (profile == Q54RoleProfile::CompactK4Pre64) {
+        return q54_compact_k4_epoch;
+    }
     if (profile == Q54RoleProfile::TrainedK4Pre64) {
         return q54_trained_k4_epoch;
     }
@@ -3631,9 +3654,9 @@ const pllm::openfhe::RecordDigest& q54_plan_digest(bool fresh_tail, Q54RoleProfi
         require(!fresh_tail, "trained Q54 K4 requires the full plan");
         return launch->provider;
     }
-    if (profile == Q54RoleProfile::RefinedK4Pre64) {
+    if (q54_refined_k4_role(profile)) {
         require(!fresh_tail, "generated Q54 K4 requires the full plan");
-        return q54_k4_sealed_digest;
+        return profile == Q54RoleProfile::CompactK4Pre64 ? q54_compact_k4_digest : q54_k4_sealed_digest;
     }
     return fresh_tail ? q54_fresh_plan_digest : q54_generated_plan_digest;
 }
@@ -3642,7 +3665,7 @@ constexpr std::size_t q54_plan_bytes(bool fresh_tail, Q54RoleProfile profile = Q
     if (profile == Q54RoleProfile::TrainedK4Pre64) {
         return q54_trained_k4_bytes;
     }
-    if (profile == Q54RoleProfile::RefinedK4Pre64) {
+    if (q54_refined_k4_role(profile)) {
         return q54_k4_sealed_bytes;
     }
     return fresh_tail ? q54_fresh_plan_bytes : q54_generated_plan_bytes;
@@ -3683,6 +3706,9 @@ constexpr Q54PhaseShape q54_phase_shape(uint16_t ordinal) {
 namespace q54_project = pllm::openfhe::q54_projection;
 namespace q54_odd_root = pllm::openfhe::odd_root_bound;
 
+void check_generated_q54_k4_context(const CryptoContext<DCRTPoly>& context, RotationBasis basis);
+std::string q54_basis_words(const std::vector<std::shared_ptr<ILNativeParams>>& limbs);
+
 class Q54ModeledProjection {
 public:
     Q54ModeledProjection(const CryptoContext<DCRTPoly>& context, const ContinuationKeys& keys, uint32_t phase)
@@ -3696,48 +3722,19 @@ public:
                       unary_dense_tiles == q54_project::tiles && unary_dense_stride == q54_project::rows_per_lane &&
                       PackedBlock::baby_count == q54_project::babies && PackedBlock::width == q54_project::features &&
                       PackedBlock::feature_stride == q54_project::stride && PackedBlock::max_rows == q54_project::rows_per_lane);
+        check_generated_q54_k4_context(context_, keys_.rotation_basis());
         require(NATIVEINT == 64 && std::numeric_limits<double>::is_iec559 && std::numeric_limits<double>::digits == 53 &&
-                    phase < two_decode_phases && crypto_ && crypto_->GetElementParams() && crypto_->GetParamsP() &&
-                    context_->GetRingDimension() == composed_ring && crypto_->GetBatchSize() == refresh_slots &&
-                    crypto_->GetScalingTechnique() == FLEXIBLEAUTO && crypto_->GetCompositeDegree() == 1 &&
-                    crypto_->GetKeySwitchTechnique() == HYBRID && crypto_->GetNumPartQ() == 2 &&
-                    crypto_->GetNumberOfQPartitions() == 2 && crypto_->GetNumPerPartQ() == 27 &&
-                    crypto_->GetRegisterWordSize() == 64 && crypto_->GetPlaintextModulus() == 42 &&
+                    phase < two_decode_phases && crypto_->GetRegisterWordSize() == 64 &&
                     crypto_->GetNoiseScale() == 1 && crypto_->GetDistributionParameter() == 3.19f &&
                     crypto_->GetDiscreteGaussianGenerator().GetStd() == static_cast<double>(3.19f) &&
                     crypto_->GetExecutionMode() == EXEC_EVALUATION &&
-                    crypto_->GetDecryptionNoiseMode() == FIXED_NOISE_DECRYPT &&
-                    crypto_->GetCKKSDataType() == REAL && crypto_->GetSecretKeyDist() == UNIFORM_TERNARY &&
-                    crypto_->GetStdLevel() == HEStd_128_classic && std::fegetround() == FE_TONEAREST,
+                    crypto_->GetDecryptionNoiseMode() == FIXED_NOISE_DECRYPT && std::fegetround() == FE_TONEAREST,
                 "wrong modeled Q54 projection context");
         const auto& q = crypto_->GetElementParams()->GetParams();
-        const auto& p = crypto_->GetParamsP()->GetParams();
-        require(q.size() == q54_source_towers && p.size() == 20, "wrong modeled Q54 projection basis extent");
-        const auto basis_words = [](const auto& limbs) {
-            std::string bytes;
-            for (const auto& limb : limbs) {
-                require(bool(limb), "missing modeled Q54 projection basis limb");
-                for (const uint64_t word : {uint64_t(limb->GetModulus().ConvertToInt()),
-                                            uint64_t(limb->GetRootOfUnity().ConvertToInt())}) {
-                    for (unsigned bit = 0; bit < 64; bit += 8) {
-                        bytes.push_back(static_cast<char>((word >> bit) & 0xff));
-                    }
-                }
-            }
-            return bytes;
-        };
-        const auto q_words = basis_words(q);
-        const auto basis = q_words + basis_words(p);
-        require(generated_digest(basis) == "1a4047c15edeac4aeb101f53fe0267bad62481e80d63b3fddfbdea3694f93d54" &&
-                    basis_words(crypto_->GetParamsQP()->GetParams()) == basis,
-                "wrong modeled Q54 projection ordered basis");
-        for (uint32_t digit = 0; digit < 2; ++digit) {
-            require(basis_words(crypto_->GetParamsPartQ(digit)->GetParams()) == q_words.substr(digit * 27 * 16, 27 * 16),
-                    "wrong modeled Q54 projection HYBRID digit");
-        }
+        const auto q_words = q54_basis_words(q);
         for (const auto towers : {q54_project::gamma_towers, q54_project::dense_towers, q54_project::projected_towers,
                                   q54_project::value_mask_towers}) {
-            require(basis_words(crypto_->GetParamsQlHybrid(towers)->GetParams()) == q_words.substr(0, towers * 16),
+            require(q54_basis_words(crypto_->GetParamsQlHybrid(towers)->GetParams()) == q_words.substr(0, towers * 16),
                     "wrong modeled Q54 projection active HYBRID basis");
         }
         double expected = q.back()->GetModulus().ConvertToInt();
@@ -4039,6 +4036,9 @@ void append_u16_le(std::string& bytes, uint16_t word) {
     } else if (role == Q54RoleProfile::TrainedK4Pre64) {
         selector = '\x0b';
         domain = "pllm/openfhe/q54-trained-k4-pre64-admission/v1:";
+    } else if (role == Q54RoleProfile::CompactK4Pre64) {
+        selector = '\x0c';
+        domain = "pllm/openfhe/q54-compact48-k4-pre64-admission/v1:";
     }
     std::string bytes = std::string(1, selector) + domain + digest_hex(q54_plan_digest(fresh_tail, role, launch));
     if (launch) {
@@ -4047,7 +4047,7 @@ void append_u16_le(std::string& bytes, uint16_t word) {
         bytes += fresh_tail ? q54_fresh_fixture_digest : q54_generated_fixture_digest;
     }
     const auto append = [&](uint16_t word) { append_u16_le(bytes, word); };
-    const auto& profile = continuation_extra_tower_profile;
+    const auto& profile = q54_profile(q54_role_basis(role));
     static_assert(composed_ring == (1U << 17));
     for (const auto word : {17U, refresh_slots, profile.first_modulus, profile.scale_modulus,
                             profile.digits, static_cast<uint32_t>(profile.qp_limbs), 128U}) {
@@ -4107,7 +4107,7 @@ constexpr char q54_generated_operand_binding[] =
     pllm::openfhe::require_end_of_key_stream(wire);
     static_assert(sizeof(q54_generated_operand_binding) - 1 == std::tuple_size<decltype(launch.operand)>::value);
     require(std::memcmp(launch.operand.data(), q54_generated_operand_binding, launch.operand.size()) != 0 &&
-                launch.provider != q54_k4_sealed_digest,
+                launch.provider != q54_k4_sealed_digest && launch.provider != q54_compact_k4_digest,
             "trained Q54 launch cannot use generated inputs");
     return launch;
 }
@@ -4660,8 +4660,8 @@ GeneratedQ54Plan read_generated_q54_role_plan(std::istream& wire, const CryptoCo
     if (launch) {
         return read_trained_q54_k4_plan(wire, context, *launch);
     }
-    if (role == Q54RoleProfile::RefinedK4Pre64) {
-        return read_generated_q54_k4_plan(wire, context);
+    if (q54_refined_k4_role(role)) {
+        return read_generated_q54_k4_plan(wire, context, q54_role_basis(role));
     }
     if (role == Q54RoleProfile::DelayedK1) {
         check_q54_modeled_attention_profile(context);
@@ -4674,6 +4674,9 @@ Q54RmsProfile q54_modeled_rms_profile(Q54RoleProfile role) {
     if (role == Q54RoleProfile::TrainedK4Pre64) {
         return Q54RmsProfile::TrainedK4;
     }
+    if (role == Q54RoleProfile::CompactK4Pre64) {
+        return Q54RmsProfile::GeneratedK4Compact48;
+    }
     return role == Q54RoleProfile::RefinedK4Pre64 ? Q54RmsProfile::GeneratedK4 : Q54RmsProfile::LegacyDelayed;
 }
 
@@ -4682,7 +4685,8 @@ Q54DelayedRms begin_q54_modeled_prefix(const CryptoContext<DCRTPoly>& context, c
                                       uint32_t phase) {
     const auto profile = q54_modeled_rms_profile(role);
     const auto attention = q54_refined_k4_role(role) ? Q54AttentionProfile::RefinedPre64 : Q54AttentionProfile::LegacyK1;
-    require(audit.profile() == profile && plan.attention_profile == attention && phase < two_decode_phases,
+    require(audit.profile() == profile && plan.attention_profile == attention && phase < two_decode_phases &&
+                plan.normalization.at(phase).rotation_basis == q54_role_basis(role),
             "wrong Q54 modeled prefix profile or phase");
     const auto terminal = q54_rms::detail::schedule_for(profile).terminal;
     const auto& norm = plan.normalization.at(phase);
@@ -5106,6 +5110,7 @@ pllm::openfhe::ReplyTranscript q54_reply_transcript(
                     context && context->GetCryptoParameters()->GetElementParams()->GetParams().size() == q54_source_towers,
                 "wrong Q54 private delayed reply profile");
         const auto domain = role == Q54RoleProfile::TrainedK4Pre64 ? "pllm/openfhe/q54-trained-k4-pre64-reply/v1:"
+            : role == Q54RoleProfile::CompactK4Pre64 ? "pllm/openfhe/q54-compact48-k4-pre64-reply/v1:"
             : role == Q54RoleProfile::RefinedK4Pre64 ? "pllm/openfhe/q54-private-refined-k4-pre64-reply/v1:"
                                                    : "pllm/openfhe/q54-private-delayed-attention-reply/v1:";
         return pllm::openfhe::ReplyTranscript::with_residual(
@@ -5174,7 +5179,8 @@ private:
                   const GeneratedEpoch::Binding& confirmed, const std::function<void()>& close_request) {
         require(!spent_, "Q54 evaluator already spent");
         spent_ = true;
-        require(keys.tag() == confirmed.tag, "Q54 evaluator session key epoch differs");
+        require(keys.tag() == confirmed.tag && keys.rotation_basis() == q54_role_basis(role_),
+                "Q54 evaluator session key epoch or basis differs");
         try {
             pllm::openfhe::ReplySpool spool(q54_reply_transcript(context_, confirmed.session, confirmed.tag,
                 fresh_tail_, rotation_parity_, fourfold_, early_value_, role_, launch_));
@@ -5657,6 +5663,11 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     return staged;
 }
 
+// Both slot-scale proxies must stay finite and positive after normalization.
+bool valid_q54_log_error(double error, int bits) {
+    return error >= bits - 1074 && error <= bits + 1023 && std::trunc(error) == error;
+}
+
 // The private role boundary owns these descriptors before endpoint work.
 [[maybe_unused]] StagedQ54Result generated_q54_client(
     std::istream& client_fixture, OwnedProbeFd& send_fd, OwnedProbeFd& receive_fd, bool fresh_tail = false,
@@ -5670,12 +5681,11 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     auto fixture = launch ? read_trained_q54_client_fixture(client_fixture, *launch)
                           : read_generated_q54_client_fixture(client_fixture, fresh_tail);
     require(client_fixture.eof() && !client_fixture.bad(), "generated Q54 client fixture did not reach EOF");
-    const auto context = prepare_identity_context("generated Q54 client", false);
+    const auto basis = q54_role_basis(role);
+    const auto context = prepare_identity_context("generated Q54 client", false, basis);
     if (q54_refined_k4_role(role)) {
-        check_generated_q54_k4_context(context);
-        if (launch) {
-            check_q54_modeled_attention_profile(context);
-        }
+        check_generated_q54_k4_context(context, basis);
+        check_q54_modeled_attention_profile(context, 1, basis);
     } else if (role == Q54RoleProfile::DelayedK1) {
         check_q54_modeled_attention_profile(context);
     }
@@ -5692,7 +5702,7 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     {
         GeneratedQ54Output request(send_fd.get());
         session = epoch.bind_client(request.stream(), reply, admission, tag);
-        write_refresh_keys(request.stream(), keys.secretKey, q54_key_indices(context, fresh_tail), true);
+        write_refresh_keys(request.stream(), keys.secretKey, q54_key_indices(context, fresh_tail, basis), true);
         inputs = write_generated_q54_request(request.stream(), std::move(fixture), keys.secretKey, fourfold);
         request.finish();
         send_fd.close_checked("could not close generated Q54 request writer");
@@ -5719,8 +5729,7 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
             require(context->Decrypt(keys.secretKey, ciphertext, &plaintext).isValid, "generated Q54 decryption failed");
             if (diagnostics && layout.output < decoded_diagnostics.size()) {
                 const auto log_error = plaintext->GetLogError();
-                // Keep both slot-scale proxies finite and positive after normalization by 2^42.
-                require(log_error >= -1032 && log_error <= 1065 && std::trunc(log_error) == log_error,
+                require(valid_q54_log_error(log_error, q54_profile(basis).scale_modulus),
                         "invalid generated Q54 decode log error");
                 decoded_diagnostics[layout.output] = {actual_scale, static_cast<int32_t>(log_error),
                                                       static_cast<uint8_t>(ciphertext->GetLevel())};
@@ -5747,7 +5756,8 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
     const Q54TrainedLaunch* launch = nullptr) {
     const auto admission_binding =
         q54_admission_binding(fresh_tail, diagnostics, balanced_mlp, rotation_parity, fourfold, early_value, role, launch);
-    const auto context = prepare_identity_context("generated Q54 evaluator", true);
+    const auto basis = q54_role_basis(role);
+    const auto context = prepare_identity_context("generated Q54 evaluator", true, basis);
     pllm::openfhe::PipeInputBuffer plan_buffer(plan_fd.get());
     std::istream plan(&plan_buffer);
     GeneratedQ54Evaluator evaluator(plan, context, fresh_tail, balanced_mlp, rotation_parity, fourfold, early_value,
@@ -5770,14 +5780,14 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
                              "could not select pinned generated Q54 scratch directory", false);
     // Dedicated evaluator process: cwd now pins the same directory.
     scratch.close_checked("could not close generated Q54 scratch descriptor");
-    const auto indices = q54_key_indices(context, fresh_tail);
+    const auto indices = q54_key_indices(context, fresh_tail, basis);
     pllm::openfhe::PipeInputBuffer request_buffer(receive_fd.get());
     std::istream request(&request_buffer);
     GeneratedQ54Output reply(send_fd.get());
     const auto& epoch = generated_q54_epoch(fresh_tail, rotation_parity, fourfold, early_value, role);
     const auto binding = epoch.bind_evaluator_session(admission_binding, request, reply.stream());
     {
-        ContinuationKeys keys(request, context, indices, fresh_tail ? two_decode_phases : 0, binding.tag);
+        ContinuationKeys keys(request, context, indices, fresh_tail ? two_decode_phases : 0, binding.tag, {}, basis);
         evaluator.evaluate(keys, request, reply.stream(), binding,
             [&] { receive_fd.close_checked("could not close generated Q54 request descriptor"); });
     }
@@ -5819,15 +5829,17 @@ StagedQ54Result stage_generated_q54_reply(std::istream& reply, pllm::openfhe::Re
 }
 
 [[maybe_unused]] void write_generated_q54_delayed_result(std::ostream& wire, const StagedQ54Result& staged,
-                                                       const Q54DecodeDiagnostics& diagnostics) {
+                                                       const Q54DecodeDiagnostics& diagnostics,
+                                                       RotationBasis basis = RotationBasis::Standard) {
     using pllm::openfhe::ReplyTranscript;
     static_assert(ReplyTranscript::residual_count * refresh_slots * sizeof(double) + ReplyTranscript::count * 16
                   == 295008);
+    const auto bits = q54_profile(basis).scale_modulus;
     for (std::size_t index = 0; index < diagnostics.size(); ++index) {
         const auto& entry = diagnostics[index];
         require(entry.level == q54_delayed_reply_levels[1 + index % 2] &&
-                    std::abs(entry.actual_scale / 0x1p42 - 1) < 1e-4 &&
-                    entry.log_error >= -1032 && entry.log_error <= 1065,
+                    std::abs(entry.actual_scale / std::ldexp(1.0, bits) - 1) < 1e-4 &&
+                    valid_q54_log_error(entry.log_error, bits),
                 "invalid staged generated Q54 delayed diagnostic");
     }
     write_generated_q54_slots(wire, staged, true);
@@ -6778,7 +6790,8 @@ int run_generated_q54_client(int send, int receive, const GeneratedQ54RoleOption
             options.balanced_mlp, options.rotation_parity, options.fourfold, options.early_value,
             options.profile, checked_launch ? &*checked_launch : nullptr);
         if (options.profile != Q54RoleProfile::Standard) {
-            write_generated_q54_delayed_result(result.stream(), staged, decode_diagnostics);
+            write_generated_q54_delayed_result(result.stream(), staged, decode_diagnostics,
+                                               q54_role_basis(options.profile));
         } else {
             write_generated_q54_slots(result.stream(), staged);
             if (options.diagnostics) {
@@ -6877,6 +6890,10 @@ constexpr GeneratedQ54RoleOptions q54_k4_pre64_role{
     /*fresh_tail=*/false, /*diagnostics=*/true, /*balanced_mlp=*/false, /*rotation_parity=*/false,
     /*fourfold=*/true, /*early_value=*/false, Q54RoleProfile::RefinedK4Pre64};
 
+constexpr GeneratedQ54RoleOptions q54_k4_compact48_role{
+    /*fresh_tail=*/false, /*diagnostics=*/true, /*balanced_mlp=*/false, /*rotation_parity=*/false,
+    /*fourfold=*/true, /*early_value=*/false, Q54RoleProfile::CompactK4Pre64};
+
 #ifdef PLLM_OPENFHE_Q54_TRAINED_K4_PRE64
 constexpr GeneratedQ54RoleOptions q54_trained_k4_pre64_role{
     /*fresh_tail=*/false, /*diagnostics=*/true, /*balanced_mlp=*/false, /*rotation_parity=*/false,
@@ -6892,6 +6909,15 @@ extern "C" int pllm_openfhe_probe_generated_q54_k4_pre64_client(int send, int re
 extern "C" int pllm_openfhe_probe_generated_q54_k4_pre64_evaluator(
     int plan, int scratch, int receive, int send) noexcept {
     return run_generated_q54_evaluator(plan, scratch, receive, send, q54_k4_pre64_role);
+}
+
+extern "C" int pllm_openfhe_probe_generated_q54_k4_compact48_client(int send, int receive) noexcept {
+    return run_generated_q54_client(send, receive, q54_k4_compact48_role);
+}
+
+extern "C" int pllm_openfhe_probe_generated_q54_k4_compact48_evaluator(
+    int plan, int scratch, int receive, int send) noexcept {
+    return run_generated_q54_evaluator(plan, scratch, receive, send, q54_k4_compact48_role);
 }
 
 #ifdef PLLM_OPENFHE_Q54_TRAINED_K4_PRE64

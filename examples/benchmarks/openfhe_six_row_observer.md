@@ -722,6 +722,41 @@ A seventh key would exceed 3 GiB scratch. The six-key estimate leaves
 213,278,403 bytes for disk overhead. It does not qualify native key-switch
 scratch, allocator peaks, 48-bit rounding or full encrypted accuracy.
 
+### Local generated compact48 comparison
+
+Follow the [serial generated K4 recipe](../../benchmarks/native/openfhe_refresh/q54_value_bound.md#generated-k4-pre64-local-comparison)
+with the same `PLLM_OPENFHE_Q54_K4_PRE64` adapter and `generated-q54-k4-pre64`
+probe feature. Select compact48 at both steps:
+
+1. Write `generated_k4_sealed_continuation(compact48=True)[0]` to a fresh
+   read-only provider plan. The client fixture is shared with PRE64, but
+   the sealed context and ordered rotation basis change the provider digest.
+2. Call `_run_generated_q54_delayed_comparison(probe, plan, scratch,
+   timeout=2700, k4=True, compact48=True)` with one evaluator thread and
+   empty private scratch. Both roles use `--generated-q54-k4-compact48-v1`.
+
+Check `admission_estimate.compact48`, `comparison_pass` and `resource_policy`
+in the supervised report. Inspect all three prefixes (4/5/6), covering six
+residual rows and 24,576 terminal slots. The compact48 control uses the
+original numerical gates and is distinct from the trained PRE64 prerequisite.
+
+One local serial run passed all six residuals, RMS, MLP and padding checks.
+The largest residual L2 upper bound was `1.571e-10` (rounded up), below
+`0.001`. Maxima by prefix:
+
+| Prefix | Rows | RMS relative L2 | MLP absolute error, all slots | Inactive magnitude |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 4 | 9.003e-9 | 3.321e-8 | 6.135e-10 |
+| 5 | 1 | 3.743e-9 | 2.558e-8 | 3.942e-10 |
+| 6 | 1 | 5.473e-9 | 3.553e-8 | 3.986e-10 |
+
+Preparation took 2.519 s; roles and assessment took 1,424.185 s.
+At 100 ms sampling, aggregate RSS peaked at 4,823,875,584 bytes (4.49 GiB)
+against the 8 GiB limit. Minimum available memory was 10.59 GiB. Swap use
+and swapout counters showed zero growth. Both roles exited successfully,
+scratch was empty and the supervisor recorded no cleanup errors. The
+sampled peak does not bound inter-sample allocations or measure disk usage.
+
 ### Remaining integration and release gates
 
 - Bind the delayed RMS route and the comparator to the same frozen source,

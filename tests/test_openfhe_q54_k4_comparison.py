@@ -271,7 +271,7 @@ def test_generated_k4_refuses_drift(fault, reason, memory_checks, monkeypatch):
     if fault == "quote":
         prequote = upstream._k4_delayed_memory_prequote(wan=False)
         monkeypatch.setattr(upstream, "_k4_delayed_memory_prequote",
-                            lambda *, wan: prequote | {"launch_available_bytes": 0})
+                            lambda **kwargs: prequote | {"launch_available_bytes": 0})
         monkeypatch.setattr(source, "enclose_fixed_tail", lambda *args: pytest.fail("quote drift reached replay"))
     else:
         replay_clear = upstream._compare_delayed_value_clear
@@ -326,8 +326,25 @@ def test_delayed_launch_profile_binding_with_identical_fixture(profile):
             assert request._launch_identity is identity
 
 
+@pytest.mark.parametrize("compact", [False, True], ids=["pre64", "compact48"])
+def test_k4_cross_profile_refused_before_staging(compact):
+    memory = upstream._k4_delayed_memory_prequote(wan=False, compact48=compact)
+    with pytest.raises(ValueError, match="exact supervised memory"):
+        comparison._generated_delayed_comparison(
+            admitted_memory=memory, k4=True, compact48=not compact, check_work=lambda: None,
+        )
+    request = object.__new__(comparison.SixRowComparison)
+    request._set_pending(b"fixture", "source", "candidate", (), (), admission=(True, {"compact48": compact}))
+    with pytest.raises(ValueError, match="profile differs"):
+        with request._delayed_launch(request.fixture, k4=True, compact48=not compact):
+            pytest.fail("cross-profile admission")
+    assert request._launch_identity is None
+
+
 @pytest.mark.parametrize(("fault", "error"), [
     (None, None),
+    ("compact48", None),
+    ("wrong_scale", "diagnostic scale"),
     ("headroom", "available floor violated"),
     ("quote", "live memory differs from pre-preparation admission"),
     ("scratch", "scratch is not empty"),
@@ -335,12 +352,13 @@ def test_delayed_launch_profile_binding_with_identical_fixture(profile):
 ])
 def test_supervised_k4_delayed_custody(fault, error, tmp_path, monkeypatch, capsys):
     threads = 4 if fault is None else 1
-    memory = upstream._k4_delayed_memory_prequote(wan=False)
+    compact = fault in ("compact48", "wrong_scale")
+    memory = upstream._k4_delayed_memory_prequote(wan=False, compact48=compact)
     preparation = upstream._delayed_preparation_quote(wan=False, rms_rescale=4)
     offline_quote = {
         "scope": "offline generated K4 PRE64 estimate only; no role admission",
         "memory": dict(memory), "preparation": preparation, "minimum_scratch_disk_bytes": 1,
-        "pins": {"provider": upstream._RESCALED_RMS_PROVIDER_PIN},
+        "pins": {"provider": upstream._COMPACT48_PROVIDER_PIN if compact else upstream._RESCALED_RMS_PROVIDER_PIN},
     }
     if fault == "quote":
         offline_quote["memory"]["launch_available_bytes"] += 1
@@ -387,7 +405,8 @@ def test_supervised_k4_delayed_custody(fault, error, tmp_path, monkeypatch, caps
         events.append("candidate")
         return candidate
 
-    def seal(built, *, wan):
+    def seal(built, *, wan, compact48):
+        assert compact48 is compact
         assert built is candidate and wan is False
         events.append("sealed")
         return b"mock sealed provider", fixture, offline_quote
@@ -407,6 +426,7 @@ def test_supervised_k4_delayed_custody(fault, error, tmp_path, monkeypatch, caps
 
     def launch(probe, payload, plan, fd, *, quote, resources, deadline, _comparison, **mode):
         assert (probe, plan) == ("probe", "external-pinned-plan")
+        assert mode.pop("compact48", False) is compact
         assert mode == dict(assessment_bytes=0, diagnostics=True, fourfold=True, delayed_attention=True, k4=True)
         assert payload is fixture is _comparison.fixture
         assert quote["scope"].endswith("supervised admission estimate") and quote["memory"] == memory
@@ -419,11 +439,12 @@ def test_supervised_k4_delayed_custody(fault, error, tmp_path, monkeypatch, caps
         events.append("roles")
         if fault == "scratch":
             (tmp_path / "unretired-spool").touch()
+        bits = 48 if fault == "compact48" else upstream.SCALE_BITS
         trailer = b"".join(
-            roles._Q54_DIAGNOSTIC_RECORD.pack(2.0**upstream.SCALE_BITS, 0, 1, index, kind, upstream.Q - depth)
+            roles._Q54_DIAGNOSTIC_RECORD.pack(2.0**bits, 0, 1, index, kind, upstream.Q - depth)
             for index in range(3) for kind, depth in enumerate((10, 2))
         )
-        with _comparison._delayed_launch(payload, k4=True) as identity:
+        with _comparison._delayed_launch(payload, k4=True, compact48=compact) as identity:
             return roles._Q54DelayedResult(identity, b"".join(terminal(p).tobytes() for p in phases)
                                            + zeros.tobytes() * 3 + trailer)
 
@@ -468,13 +489,16 @@ def test_supervised_k4_delayed_custody(fault, error, tmp_path, monkeypatch, caps
     def run():
         return upstream._run_generated_q54_delayed_comparison(
             "probe", "external-pinned-plan", tmp_path, timeout=60, k4=True, evaluator_threads=threads,
+            compact48=compact,
         )
 
     expected = [] if fault == "headroom" else ["generated", "candidate", "sealed"]
     if fault not in ("headroom", "quote"):
         expected += ["schedule", "references", "roles"]
-    if fault in (None, "publication"):
-        expected += ["assessed", "staged"]
+    if fault in (None, "publication", "compact48", "wrong_scale"):
+        expected.append("assessed")
+        if fault != "wrong_scale":
+            expected.append("staged")
     if error:
         with pytest.raises((ValueError, RuntimeError), match=error):
             run()
@@ -482,6 +506,9 @@ def test_supervised_k4_delayed_custody(fault, error, tmp_path, monkeypatch, caps
         report = json.loads(run())
         assert report["comparison_pass"] is True and report["resource_quote"] == memory
         assert report["evaluator_threads"] == report["admission_estimate"]["evaluator_threads"] == threads
+        assert report["decode_noise_diagnostics"]["phases"][0]["rms"]["rounded_complex_slot_proxy"] == (
+            2.0**(-48 if compact else -upstream.SCALE_BITS)
+        )
         assert "wan_emulation" not in report and requests[0]._pending is None
     assert events == expected
     scope, = scopes

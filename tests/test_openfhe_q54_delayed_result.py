@@ -812,7 +812,7 @@ def test_delayed_handoff_refuses_to_return_after_a_premature_assessment(launch_r
 @pytest.fixture
 def local_q54_launch(tmp_path, monkeypatch):
     fixture = b"fixture"
-    k1_plan, k4_plan = b"1 PRE64", b"4 PRE64"
+    k1_plan, k4_plan, compact_plan = b"1 PRE64", b"4 PRE64", b"4 CMP48"
     path = tmp_path / "plan"
     path.write_bytes(k4_plan)
     quote = {
@@ -855,6 +855,7 @@ def local_q54_launch(tmp_path, monkeypatch):
     monkeypatch.setattr(roles.subprocess, "Popen", lambda *args, **kwargs: pytest.fail("native role"))
     monkeypatch.setattr(upstream, "_PROVIDER_PIN", pin(k1_plan))
     monkeypatch.setattr(upstream, "_RESCALED_RMS_PROVIDER_PIN", pin(k4_plan))
+    monkeypatch.setattr(upstream, "_COMPACT48_PROVIDER_PIN", pin(compact_plan))
     monkeypatch.setattr(upstream, "_require_generated_payload", check_fixture)
     monkeypatch.setattr(comparison.SixRowComparison, "_delayed_launch", bind_launch)
 
@@ -868,7 +869,8 @@ def local_q54_launch(tmp_path, monkeypatch):
 
     return SimpleNamespace(
         run=run, request=new_request, resources=resources, quote=quote, frame=frame,
-        path=path, k1_plan=k1_plan, launches=launches, observed=observed, launch_profiles=launch_profiles,
+        path=path, k1_plan=k1_plan, compact_plan=compact_plan, launches=launches, observed=observed,
+        launch_profiles=launch_profiles,
     )
 
 
@@ -882,6 +884,8 @@ def local_q54_launch(tmp_path, monkeypatch):
     ({"rotation_parity": True}, "full fourfold with diagnostics alone"),
     ({"early_value": True}, "full fourfold with diagnostics alone"),
     ({"wan_pacer": object()}, "requires local roles"),
+    ({"compact48": True, "wan_pacer": object()}, "requires local roles"),
+    ({"compact48": True, "k4": False}, "compact48 requires generated K4"),
     ({"_comparison": None}, "requires a private comparison"),
 ])
 def test_local_q54_k4_refuses_other_selectors_before_binding(local_q54_launch, override, message):
@@ -935,15 +939,31 @@ def test_local_q54_k4_burns_refused_launch(local_q54_launch, monkeypatch, fault)
         launch.run(request)
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_local_q54_k4_rejects_other_precision_plan_before_spawn(local_q54_launch, compact):
+    launch = local_q54_launch
+    launch.quote["compact48"] = compact
+    if not compact:
+        launch.path.write_bytes(launch.compact_plan)
+    request = launch.request(k4=True)
+    with pytest.raises(ValueError, match="provider plan pin differs"):
+        launch.run(request, compact48=compact)
+    assert not launch.launches
+    assert request._pending is request._delayed_clear is None
+
+
 @pytest.mark.parametrize("has_eof", [False, True])
-@pytest.mark.parametrize("threads", [1, 4])
-def test_local_q54_k4_uses_exact_selector_and_one_use_handoff(local_q54_launch, monkeypatch, has_eof, threads):
+@pytest.mark.parametrize(("threads", "compact"), [(1, False), (4, False), (1, True)])
+def test_local_q54_k4_uses_exact_selector_and_one_use_handoff(local_q54_launch, monkeypatch, has_eof, threads, compact):
     launch = local_q54_launch
     launch.quote["evaluator_threads"] = threads
+    if compact:
+        launch.quote["compact48"] = True
+        launch.path.write_bytes(launch.compact_plan)
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     request = launch.request(k4=True)
     duplex = roles._q54_duplex
-    selector = ("--packed-inputs", "--generated-q54-k4-pre64-v1")
+    selector = ("--packed-inputs", "--generated-q54-k4-compact48-v1" if compact else "--generated-q54-k4-pre64-v1")
     registered = {}
     chunks = iter((launch.frame, b""))
     eof = False
@@ -970,17 +990,17 @@ def test_local_q54_k4_uses_exact_selector_and_one_use_handoff(local_q54_launch, 
     monkeypatch.setattr(roles, "_q54_duplex", read_result)
     launch.resources.acknowledge_child_exit = lambda *args, **kwargs: 0 if eof else None
     if has_eof:
-        result = launch.run(request)
+        result = launch.run(request, compact48=compact)
         assert type(result) is roles._Q54DelayedResult
         assert result._take_frame(request._launch_identity) == launch.frame
         with pytest.raises(ValueError, match="delayed result already consumed"):
             result._take_frame(request._launch_identity)
     else:
         with pytest.raises(TimeoutError, match="deadline waiting for result EOF"):
-            launch.run(request)
+            launch.run(request, compact48=compact)
         assert request._pending is request._delayed_clear is None
     assert eof is has_eof
-    assert launch.launch_profiles == [{"k4": True}]
+    assert launch.launch_profiles == ([{"k4": True, "compact48": True}] if compact else [{"k4": True}])
     assert launch.observed == [{"launch": True, "_deadline": 50}]
     (evaluator, evaluator_args), (client, client_args) = launch.launches
     assert evaluator == [
@@ -998,7 +1018,7 @@ def test_local_q54_k4_uses_exact_selector_and_one_use_handoff(local_q54_launch, 
                 os.fstat(fd)
             assert closed.value.errno == errno.EBADF
     with pytest.raises(ValueError, match="already launched or consumed"):
-        launch.run(request)
+        launch.run(request, compact48=compact)
 
 
 @pytest.mark.parametrize("extra", [("--generated-q54-delayed-attention-v1",), ("--wan",)])

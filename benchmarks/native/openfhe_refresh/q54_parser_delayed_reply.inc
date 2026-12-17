@@ -19,12 +19,21 @@ pllm::openfhe::RecordDigest check_q54_private_delayed_admission(const CryptoCont
     const auto& other_private_epoch = generated_q54_epoch(false, false, true, false, other_role);
     const auto challenged = binding + std::string(32, 'c');
     const auto legacy = q54_admission_binding(false, true, false, false, true);
-    const std::string expected_pin = refined ? "5fbca9e65fca10b78efd2cd6ab5c5c297c99cd5a74065704300edfac809e965c"
+    const bool compact = role == Q54RoleProfile::CompactK4Pre64;
+    const std::string expected_pin = compact ? "dec0b8c56ca0b4ab513f76d25669e9dc29ba1661fdfa49882d8a23bb45e80359"
+                                    : refined ? "5fbca9e65fca10b78efd2cd6ab5c5c297c99cd5a74065704300edfac809e965c"
                                             : legacy.substr(1, 64);
-    const auto expected_domain = refined ? "pllm/openfhe/q54-private-refined-k4-pre64-admission/v1:"
+    const auto expected_domain = compact ? "pllm/openfhe/q54-compact48-k4-pre64-admission/v1:"
+                                : refined ? "pllm/openfhe/q54-private-refined-k4-pre64-admission/v1:"
                                          : "pllm/openfhe/q54-private-delayed-attention-admission/v1:";
-    require(epoch.admit == (refined ? 117 : 127) && epoch.bound == (refined ? 116 : 126) &&
-                binding == std::string(1, refined ? '\x0a' : '\x08') + expected_domain + expected_pin + legacy.substr(65),
+    auto suffix = legacy.substr(65);
+    if (compact) {
+        suffix.replace(64 + 3 * sizeof(uint16_t), 6, "\x30\0\x03\0\x45\0", 6);
+    }
+    const auto marker = compact ? 113 : refined ? 117 : 127;
+    require(epoch.admit == marker && epoch.bound == marker - 1 &&
+                binding == std::string(1, compact ? '\x0c' : refined ? '\x0a' : '\x08') +
+                               expected_domain + expected_pin + suffix,
             "wrong private delayed Q54 admission route");
     // Use the parser's actual common prefix with a stand-in for its local
     // phase trace. No provider plan is needed to test offer isolation.
