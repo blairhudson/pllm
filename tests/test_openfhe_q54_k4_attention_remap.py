@@ -49,12 +49,14 @@ def test_k4_delayed_attention_schedule(phase):
             rotations.append((ssa, len(chain), chain[0]))
         assert not product or degree == 1
         degree += product
-        delayed = ssa <= 23 or 103 <= ssa <= 110 or 129 <= ssa <= 136
+        # The value sum stays raw through seven doublings. Projection
+        # consumes the raw terminal and owns its drop after baby rotation.
+        delayed = ssa <= 23 or 103 <= ssa <= 110 or 129 <= ssa <= 143 or ssa == 145
         if delayed:
             assert (towers, degree) == (levels[ssa] + 1, 2)
         live += towers
         peak = max(peak, live)
-        if (product and not delayed) or ssa in (110, 136):
+        if (product and not delayed) or ssa in (110, 143):
             towers -= 1
             degree -= 1
             live -= 1
@@ -76,8 +78,7 @@ def test_k4_delayed_attention_schedule(phase):
     assert len(rotations) == 27 and sum(count for _, count, _ in rotations) == 43
     assert {shift for _, _, shift in rotations} == {4, 32, 64, 256, 512}
     assert rotations[-1] == (135, 4, 4)
-    assert all(states[ssa] == (24, 2) for ssa in range(129, 136))
-    assert all(states[ssa] == (23, 1) for ssa in range(136, 144))
-    assert (states[144], states[145]) == ((22, 1), (21, 1))
-    assert +uses == Counter({1: 1, 2: 1}) and live == 43 + 24 + 21
+    assert all(states[ssa] == (24, 2) for ssa in range(129, 143))
+    assert (states[143], states[144], states[145]) == ((23, 1), (22, 1), (22, 2))
+    assert +uses == Counter({1: 1, 2: 1}) and live == 43 + 24 + 22
     assert (peak + 43, peak + 20) == (313, 290)
