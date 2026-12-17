@@ -60,6 +60,7 @@ pub mod public_entropy;
 pub mod public_file;
 pub mod public_transforms;
 pub mod puma;
+pub mod round_batch;
 pub mod residual_silu_reference;
 #[cfg(unix)]
 pub mod resident_fd;

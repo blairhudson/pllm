@@ -9,6 +9,7 @@ use pllm_garble::fusefss_backend::{
     },
     Budget, Error, MAX_ALLOCATION_BYTES,
 };
+use pllm_garble::round_batch::Limits as RoundLimits;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -33,6 +34,8 @@ const GATED_RANGE: gates::InputRange = gates::InputRange {
 const MAX_GATED_Q12: u64 = 128 * 128 * 4096;
 const ATTENTION_MODE: u8 = 3;
 const ATTENTION_SPLIT_MODE: u8 = 4;
+const ROUND_BATCH_MODE: u8 = 5;
+const SYNTHETIC_INPUTS: [i64; 5] = [-8192, 0, 8192, -1, 4096];
 const MAX_ATTENTION_TOKENS: usize = 8;
 const MAX_ATTENTION_CHANNELS: usize = 64;
 const ATTENTION_SCORE: gates::InputRange = gates::InputRange {
@@ -44,6 +47,52 @@ const ATTENTION_VALUE: gates::InputRange = gates::InputRange {
     max: 32 << 12,
 };
 type Result<T> = std::result::Result<T, Box<dyn StdError>>;
+
+#[derive(Clone, Copy)]
+struct BatchOptions {
+    max_lanes: usize,
+    max_bytes: usize,
+}
+
+impl BatchOptions {
+    fn new(max_lanes: usize, max_bytes: usize) -> Result<Self> {
+        if !(1..=SYNTHETIC_INPUTS.len()).contains(&max_lanes)
+            || !(1..=MAX_ALLOCATION_BYTES).contains(&max_bytes)
+        {
+            return Err("FuseFSS batch limits exceed synthetic envelope".into());
+        }
+        Ok(Self { max_lanes, max_bytes })
+    }
+
+    fn width(self, scalar: Plan<'_>, count: usize) -> Result<(usize, usize)> {
+        let cap = self.max_lanes.min(scalar.tensor_repetition_bound());
+        let limits = RoundLimits::new(cap, self.max_bytes).map_err(|_| "invalid FuseFSS batch limits")?;
+        let singleton = native(scalar.repeat_tensor(1))?;
+        let schedule = native(Schedule::new(&singleton))?;
+        let per_lane = live_quote(&singleton, &schedule)?;
+        let batch = limits
+            .next(0..count, |_| Ok(per_lane))
+            .map_err(|_| "FuseFSS batch cannot admit one gate")?
+            .ok_or("empty FuseFSS batch")?;
+        Ok((batch.items.len(), per_lane))
+    }
+}
+
+fn live_quote(plan: &Plan<'_>, schedule: &Schedule<'_, '_>) -> Result<usize> {
+    plan.resources()
+        .combined_reservation_bytes
+        .checked_add(schedule.resources().additional_reservation_bytes)
+        .ok_or_else(|| "FuseFSS batch quote overflow".into())
+}
+
+fn admit_batch(plan: &Plan<'_>, schedule: &Schedule<'_, '_>, lanes: usize, per_lane: usize) -> Result<usize> {
+    let admitted = lanes.checked_mul(per_lane).ok_or("FuseFSS batch quote overflow")?;
+    let quote = live_quote(plan, schedule)?;
+    if quote > admitted {
+        return Err("FuseFSS tensor exceeds its round-batch quote".into());
+    }
+    Ok(quote)
+}
 
 pub(super) struct Projection {
     lanes: usize,
@@ -228,8 +277,19 @@ pub(super) fn worker(role: u8) -> Result<()> {
             &mut peer,
         );
     }
+    let batch = if mode == ROUND_BATCH_MODE {
+        if count != SYNTHETIC_INPUTS.len() {
+            return Err("invalid FuseFSS synthetic gate count".into());
+        }
+        Some(BatchOptions::new(
+            u32::from_le_bytes(read(&mut client)?) as usize,
+            u32::from_le_bytes(read(&mut client)?) as usize,
+        )?)
+    } else {
+        None
+    };
     let projection = match mode {
-        0 => None,
+        0 | ROUND_BATCH_MODE => None,
         mode @ (1 | 2) => {
             let lanes = u32::from_le_bytes(read(&mut client)?) as usize;
             let outputs = u32::from_le_bytes(read(&mut client)?) as usize;
@@ -250,7 +310,7 @@ pub(super) fn worker(role: u8) -> Result<()> {
     let mut projected = Zeroizing::new(vec![0; projection.as_ref().map_or(0, |p| p.outputs)]);
     let budget = native(Budget::new(MAX_ALLOCATION_BYTES))?;
     let cache = native(cache(&budget))?;
-    let lanes = scalar(&cache, projection.as_ref())?.tensor_repetition_bound();
+    let (lanes, per_lane) = tile(&cache, projection.as_ref(), batch, count)?;
     let row_len = projection.as_ref().map_or(count, |p| p.lanes);
     let mut peer_bytes = 0u64;
     for row_start in (0..count).step_by(row_len) {
@@ -258,9 +318,12 @@ pub(super) fn worker(role: u8) -> Result<()> {
             let first = row_start + offset;
             let width = lanes.min(row_len - offset);
             let inputs_per_lane = if projection.is_some() { 2 } else { 1 };
-            let (input, _) = words(&mut client, width * inputs_per_lane)?;
             let plan = native(scalar(&cache, projection.as_ref())?.repeat_tensor(width))?;
             let schedule = native(Schedule::new(&plan))?;
+            if batch.is_some() {
+                admit_batch(&plan, &schedule, width, per_lane)?;
+            }
+            let (input, _) = words(&mut client, width * inputs_per_lane)?;
             let context = context(plan.digest(), session, first, projection.as_ref());
             peer_bytes += evaluate(
                 &plan,
@@ -642,13 +705,43 @@ fn send_material(
     Ok((bytes, seconds))
 }
 
+fn tile(
+    cache: &SourceTableCache<'_>,
+    projection: Option<&Projection>,
+    batch: Option<BatchOptions>,
+    count: usize,
+) -> Result<(usize, usize)> {
+    let scalar = scalar(cache, projection)?;
+    if let Some(batch) = batch {
+        batch.width(scalar, count)
+    } else {
+        Ok((scalar.tensor_repetition_bound(), 0))
+    }
+}
+
 pub(super) fn run(inputs: &[i64], gated: Option<(&[i64], &Projection)>) -> Result<()> {
+    run_gates(inputs, gated, None)
+}
+
+pub(super) fn run_round_batch(max_lanes: usize, max_bytes: usize) -> Result<()> {
+    let options = BatchOptions::new(max_lanes, max_bytes)?;
+    run_gates(&SYNTHETIC_INPUTS, None, Some(options))
+}
+
+fn run_gates(
+    inputs: &[i64],
+    gated: Option<(&[i64], &Projection)>,
+    batch: Option<BatchOptions>,
+) -> Result<()> {
     let projection = gated.map(|(_, p)| p);
     let row_len = projection.map_or(inputs.len(), |p| p.lanes);
     if inputs.is_empty() || inputs.len() > MAX_INPUTS || inputs.len() % row_len != 0 {
         return Err("invalid FuseFSS benchmark input shape".into());
     }
     let start = Instant::now();
+    let budget = native(Budget::new(MAX_ALLOCATION_BYTES))?;
+    let cache = native(cache(&budget))?;
+    let (lanes, per_lane) = tile(&cache, projection, batch, inputs.len())?;
     let mut session = [0; 32];
     getrandom::fill(&mut session).map_err(|error| error.to_string())?;
     let (mut workers, mut processes) = spawn_workers()?;
@@ -663,24 +756,34 @@ pub(super) fn run(inputs: &[i64], gated: Option<(&[i64], &Projection)>) -> Resul
             channel.write_all(&(p.lanes as u32).to_le_bytes())?;
             channel.write_all(&(p.outputs as u32).to_le_bytes())?;
             setup_bytes += 8 + send(channel, weights)?;
+        } else if let Some(options) = batch {
+            channel.write_all(&[ROUND_BATCH_MODE])?;
+            channel.write_all(&(options.max_lanes as u32).to_le_bytes())?;
+            channel.write_all(&(options.max_bytes as u32).to_le_bytes())?;
+            setup_bytes += 8;
         } else {
             channel.write_all(&[0])?;
         }
     }
-    let budget = native(Budget::new(MAX_ALLOCATION_BYTES))?;
-    let cache = native(cache(&budget))?;
-    let lanes = scalar(&cache, projection)?.tensor_repetition_bound();
     let mut outputs = Vec::with_capacity(inputs.len());
     let mut material_bytes = 0;
     let mut share_bytes = 0;
     let mut peer_bytes_bound = 0;
     let mut peer_rounds = 0;
     let mut dealer_seconds = 0.0;
+    let mut peak_live_quote = 0;
+    let mut peak_peer_frame = 0;
+    let mut tiles = Vec::new();
     for (row, values) in inputs.chunks_exact(row_len).enumerate() {
         for (chunk, values) in values.chunks(lanes).enumerate() {
             let first = row * row_len + chunk * lanes;
             let plan = native(scalar(&cache, projection)?.repeat_tensor(values.len()))?;
             let schedule = native(Schedule::new(&plan))?;
+            if batch.is_some() {
+                peak_live_quote = peak_live_quote.max(admit_batch(&plan, &schedule, values.len(), per_lane)?);
+                peak_peer_frame = peak_peer_frame.max(schedule.resources().largest_frame_bytes);
+                tiles.push(values.len());
+            }
             let context = context(plan.digest(), session, first, projection);
             let input = values.iter().enumerate().flat_map(|(lane, &gate)| {
                 let up = gated.map(|(up, _)| up[first + lane]);
@@ -702,9 +805,7 @@ pub(super) fn run(inputs: &[i64], gated: Option<(&[i64], &Projection)>) -> Resul
         }
     }
     let peer_bytes = finish_workers(&mut workers, &mut processes, peer_bytes_bound)?;
-    println!(
-        "{}",
-        json!({
+    let mut report = json!({
             "debug_assertions": cfg!(debug_assertions),
             "evaluator_processes": 2,
             "seconds": {"process_wall": start.elapsed().as_secs_f64(), "dealer_issue_and_export": dealer_seconds},
@@ -715,8 +816,14 @@ pub(super) fn run(inputs: &[i64], gated: Option<(&[i64], &Projection)>) -> Resul
             "peer_frame_bytes": peer_bytes,
             "peer_rounds": peer_rounds,
             "outputs": outputs,
-        })
-    );
+        });
+    if batch.is_some() {
+        report["gates_per_batch"] = json!(tiles);
+        report["peak_combined_native_live_quote_bytes"] = json!(peak_live_quote);
+        report["largest_peer_frame_bound_bytes"] = json!(peak_peer_frame);
+        report["singleton_live_quote_bytes"] = json!(per_lane);
+    }
+    println!("{report}");
     Ok(())
 }
 
@@ -729,4 +836,46 @@ fn release(workers: &mut [UnixStream; 2], count: usize, outputs: &mut Vec<u64>) 
             .map(|(&x, &y)| x.wrapping_add(y) & MASK),
     );
     Ok(a_bytes + b_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_batch_peer_cross_context_and_truncation_burn_frontier() {
+        let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let tables = cache(&budget).unwrap();
+        let plan = scalar(&tables, None).unwrap().repeat_tensor(2).unwrap();
+        let schedule = Schedule::new(&plan).unwrap();
+        let first = context(plan.digest(), [13; 32], 0, None);
+        for (other, truncate) in [
+            (context(plan.digest(), [14; 32], 0, None), false),
+            (context(plan.digest(), [13; 32], 2, None), false),
+            (first, true),
+        ] {
+            let mut receiver = schedule.runtime(0, first, &[0, 0]).unwrap();
+            let mut sender = schedule.runtime(1, other, &[0, 0]).unwrap();
+            let mut a = receiver.poll().unwrap();
+            let mut b = sender.poll().unwrap();
+            while let (Event::NeedMaterial { pc }, Event::NeedMaterial { pc: peer_pc }) = (&a, &b) {
+                assert_eq!(pc, peer_pc);
+                let [left, paired] = plan.issue_step(*pc, first).unwrap();
+                let right = if truncate {
+                    paired
+                } else {
+                    plan.issue_step(*pc, other).unwrap().into_iter().nth(1).unwrap()
+                };
+                a = receiver.feed(left).unwrap();
+                b = sender.feed(right).unwrap();
+            }
+            let (Event::Frame(_), Event::Frame(peer)) = (a, b) else {
+                panic!("expected two-role wavefront");
+            };
+            let raw = peer.as_bytes();
+            let raw = if truncate { &raw[..raw.len() - 1] } else { raw };
+            assert!(receiver.advance(raw).is_err());
+            assert!(matches!(receiver.poll(), Err(Error::Consumed)));
+        }
+    }
 }

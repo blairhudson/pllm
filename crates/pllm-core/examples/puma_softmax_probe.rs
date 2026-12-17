@@ -347,6 +347,13 @@ fn main() -> Result<(), String> {
         #[cfg(unix)]
         [flag] if flag == "--processes" => process::serve(false),
         #[cfg(unix)]
+        [flag, max_items, max_live_bytes] if flag == "--process-round-batch" => {
+            process::round_batch::run(
+                max_items.parse().map_err(|_| "invalid PUMA batch count")?,
+                max_live_bytes.parse().map_err(|_| "invalid PUMA batch byte bound")?,
+            )
+        }
+        #[cfg(unix)]
         [flag, mode] if flag == "--processes" && mode == "--keep-softmax-shared" => {
             process::serve(true)
         }

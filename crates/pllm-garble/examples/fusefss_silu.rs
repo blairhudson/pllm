@@ -45,6 +45,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         return process::run_attention(false);
     } else if mode.as_deref() == Some(OsStr::new("--process-attention-split")) {
         return process::run_attention(true);
+    } else if mode.as_deref() == Some(OsStr::new("--process-round-batch")) {
+        let mut args = std::env::args().skip(2);
+        let count = args.next().ok_or("missing FuseFSS batch count")?.parse()?;
+        let bytes = args.next().ok_or("missing FuseFSS batch byte bound")?.parse()?;
+        if args.next().is_some() {
+            return Err("unexpected FuseFSS batch argument".into());
+        }
+        return process::run_round_batch(count, bytes);
     }
     let inputs: Vec<i64> = serde_json::from_reader(io::stdin().lock())?;
     if inputs.is_empty() || inputs.iter().any(|&x| x < RANGE.min || x > RANGE.max) {

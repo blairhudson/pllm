@@ -3,7 +3,7 @@
 use super::*;
 use pllm_core::puma::{
     multiply::{arithmetic::rescaled_bounds, tensor::Frame},
-    prss::{PublicContribution, SeedMessage},
+    prss::{PrssLimits, PublicContribution, SeedMessage},
 };
 use pllm_core::streamed_matrix::{accumulate_resident, MatrixGeometry, MatrixLayout};
 use sha2::{Digest, Sha256};
@@ -79,6 +79,8 @@ struct Mesh {
     sockets: [Option<UnixStream>; 3],
     native_bytes: [usize; 3],
     wire_bytes: [usize; 3],
+    exchanges: usize,
+    peak_frame_payload_bytes: usize,
 }
 
 impl Mesh {
@@ -86,6 +88,17 @@ impl Mesh {
     /// peer gets each payload. Ordered sends avoid full-buffer deadlocks. Empty
     /// envelopes make barriers explicit without relaying traffic via the client.
     fn exchange(&mut self, outgoing: [Vec<&[u8]>; 3]) -> Result<Option<Incoming>> {
+        if !outgoing[self.party as usize].is_empty()
+            || outgoing.iter().any(|frames| {
+                frames.len() > 3
+                    || frames
+                        .iter()
+                        .any(|frame| !(1..=MAX_FRAME_BYTES).contains(&frame.len()))
+            })
+        {
+            return Err("invalid outgoing PUMA peer frames".into());
+        }
+        self.exchanges += 1;
         let local_active = outgoing.iter().any(|batch| !batch.is_empty());
         let mut active = local_active;
         let mut incoming = array::from_fn(|_| Vec::new());
@@ -129,6 +142,9 @@ impl Mesh {
             self.native_bytes[index] += bytes;
             self.wire_bytes[index] += 4 + frames.len() * 4 + bytes;
         }
+        let live_payload = outgoing.iter().flatten().map(|frame| frame.len()).sum::<usize>()
+            + incoming.iter().flatten().map(|frame| frame.len()).sum::<usize>();
+        self.peak_frame_payload_bytes = self.peak_frame_payload_bytes.max(live_payload);
         Ok(active.then_some(incoming))
     }
 
@@ -216,6 +232,41 @@ fn run_tensor(
             .map_err(|error| format!("{label} step {step}: {error}"))?;
     }
     checked(evaluator.finish())
+}
+
+fn setup_runtime(mesh: &mut Mesh, context: Context, limits: PrssLimits) -> Result<PartyRuntime> {
+    let party = mesh.party;
+    let mut setup = checked(SetupParty::new(context, party, limits))?;
+    let public = checked(setup.contribution())?.encode();
+    let incoming = mesh
+        .exchange(ROLES.map(|peer| (peer != party).then_some(&public[..]).into_iter().collect()))
+        .map_err(|error| format!("public setup: {error}"))?
+        .ok_or("missing PUMA public contributions")?;
+    for (peer, bytes) in ROLES.into_iter().zip(incoming) {
+        if peer != party {
+            checked(setup.receive_public(checked(PublicContribution::decode(
+                &single(bytes)?.ok_or("missing PUMA public contribution")?,
+                peer,
+            ))?))?;
+        }
+    }
+    let seed = checked(checked(setup.share_seed())?.encode())?;
+    let mut incoming = mesh
+        .exchange(ROLES.map(|peer| {
+            (peer == party.next().next())
+                .then_some(seed.as_bytes())
+                .into_iter()
+                .collect()
+        }))
+        .map_err(|error| format!("seed setup: {error}"))?
+        .ok_or("missing PUMA seeds")?;
+    let seed =
+        single(std::mem::take(&mut incoming[party.next() as usize]))?.ok_or("missing PUMA seed")?;
+    if incoming.iter().any(|batch| !batch.is_empty()) {
+        return Err("unexpected PUMA seed sender".into());
+    }
+    checked(setup.receive_seed(checked(SeedMessage::decode(&seed, party.next(), party))?))?;
+    checked(setup.finish())
 }
 
 fn finish_product(
@@ -439,38 +490,7 @@ fn evaluator_row(
     let context = checked(Context::new(session, schedule, 0))?;
     let limits = checked(work.limits())?;
     let party = mesh.party;
-    let mut setup = checked(SetupParty::new(context, party, limits))?;
-    let public = checked(setup.contribution())?.encode();
-    let incoming = mesh
-        .exchange(ROLES.map(|peer| (peer != party).then_some(&public[..]).into_iter().collect()))
-        .map_err(|error| format!("public setup: {error}"))?
-        .ok_or("missing PUMA public contributions")?;
-    for (peer, bytes) in ROLES.into_iter().zip(incoming) {
-        if peer != party {
-            checked(setup.receive_public(checked(PublicContribution::decode(
-                &single(bytes)?.ok_or("missing PUMA public contribution")?,
-                peer,
-            ))?))?;
-        }
-    }
-    let seed = checked(checked(setup.share_seed())?.encode())?;
-    let mut incoming = mesh
-        .exchange(ROLES.map(|peer| {
-            (peer == party.next().next())
-                .then_some(seed.as_bytes())
-                .into_iter()
-                .collect()
-        }))
-        .map_err(|error| format!("seed setup: {error}"))?
-        .ok_or("missing PUMA seeds")?;
-    let seed =
-        single(std::mem::take(&mut incoming[party.next() as usize]))?.ok_or("missing PUMA seed")?;
-    if incoming.iter().any(|batch| !batch.is_empty()) {
-        return Err("unexpected PUMA seed sender".into());
-    }
-    checked(setup.receive_seed(checked(SeedMessage::decode(&seed, party.next(), party))?))?;
-    let mut runtime = checked(setup.finish())?;
-    drop(seed);
+    let mut runtime = setup_runtime(mesh, context, limits)?;
     let setup_ns = started.elapsed().as_nanos() as u64;
     let setup_bytes = mesh.native_bytes;
     let mut rounds = 0;
@@ -617,6 +637,7 @@ fn finish_block(client: &mut UnixStream, cache: &mut ResidentKv) -> Result<()> {
 
 pub(super) fn evaluator(role: &str, mode: &str) -> Result<()> {
     let keep_softmax_shared = match mode {
+        "round-batch" => false,
         "shared" => true,
         "audit" => false,
         _ => return Err("invalid PUMA softmax output mode".into()),
@@ -641,9 +662,14 @@ pub(super) fn evaluator(role: &str, mode: &str) -> Result<()> {
         sockets: [None, None, None],
         native_bytes: [0; 3],
         wire_bytes: [0; 3],
+        exchanges: 0,
+        peak_frame_payload_bytes: 0,
     };
     mesh.sockets[party.next() as usize] = Some(next);
     mesh.sockets[party.next().next() as usize] = Some(prev);
+    if mode == "round-batch" {
+        return round_batch::evaluator(&mut client, &mut mesh);
+    }
     let mut cache = ResidentKv::default();
     for _ in 0..7 {
         let mut width = [0];
@@ -683,6 +709,13 @@ struct Evaluators {
 
 impl Evaluators {
     fn launch(keep_softmax_shared: bool) -> Result<Self> {
+        Self::launch_mode(
+            if keep_softmax_shared { "shared" } else { "audit" },
+            keep_softmax_shared,
+        )
+    }
+
+    fn launch_mode(mode: &str, keep_softmax_shared: bool) -> Result<Self> {
         let mut evaluators = Self {
             children: Vec::new(),
             clients: Vec::new(),
@@ -706,15 +739,7 @@ impl Evaluators {
             let stderr = peers[party.next().next() as usize].1.take().unwrap();
             let child = checked(
                 Command::new(&executable)
-                    .args([
-                        "--evaluator",
-                        &i.to_string(),
-                        if keep_softmax_shared {
-                            "shared"
-                        } else {
-                            "audit"
-                        },
-                    ])
+                    .args(["--evaluator", &i.to_string(), mode])
                     .stdin(Stdio::from(OwnedFd::from(worker)))
                     .stdout(Stdio::from(OwnedFd::from(stdout)))
                     .stderr(Stdio::from(OwnedFd::from(stderr)))
@@ -994,3 +1019,6 @@ pub(super) fn serve(keep_softmax_shared: bool) -> Result<()> {
     super::serve(7, |input| evaluators.evaluate(input))?;
     evaluators.finish()
 }
+
+#[path = "puma_round_batch.rs"]
+pub(super) mod round_batch;
