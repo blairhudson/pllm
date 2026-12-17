@@ -1373,7 +1373,7 @@ def _sealed_continuation_quote(candidate):
     return _sealed_owner_quote(candidate, rms_rescale=1)
 
 
-def _sealed_owner_quote(candidate, *, rms_rescale):
+def _sealed_owner_quote(candidate, *, rms_rescale, compact48=False):
     """Price the required owner cadence; this is not a measured native fit."""
     mib = 1 << 20
     tail = candidate.tail_ownership
@@ -1388,11 +1388,18 @@ def _sealed_owner_quote(candidate, *, rms_rescale):
         if tuple((phase[arm]["operations"], phase[arm]["live_towers"])
                  for arm in (norm, attention, tail_rms, "silu")) != expected:
             raise ValueError("generated Q54 packed schedule drift")
-    # HYBRID2, two polynomials per digit and 74 QP limbs; one limb is 1 MiB.
-    key = 4 * (Q + P) * mib
-    keys = key_spool_quote(key, phases)
-    if (keys["stage_key_counts"] != [[7, 2, 4, 6, 6]] * len(TWO_DECODE_SHAPES)
-            or keys["coefficient_bytes_on_disk"] != 9 * key or keys["read_bytes"] != 36 * key):
+    # Two polynomials per HYBRID digit; one Q or P limb is 1 MiB.
+    if compact48:
+        if not k4:
+            raise ValueError("compact48 requires the K4 schedule")
+        key = 2 * 3 * (Q + 15) * mib
+        counts, records, imports = [4, 2, 4, 4, 3], 6, 21
+    else:
+        key = 2 * 2 * (Q + P) * mib
+        counts, records, imports = [7, 2, 4, 6, 6], 9, 36
+    keys = key_spool_quote(key, phases, compact=compact48)
+    if (keys["stage_key_counts"] != [counts] * len(TWO_DECODE_SHAPES)
+            or keys["coefficient_bytes_on_disk"] != records * key or keys["read_bytes"] != imports * key):
         raise ValueError("generated Q54 key cadence has unpriced overlap")
     # Retain the existing K/V owners through both heads without cloning their
     # coefficients. Add the other Q or prior O, whichever is larger.
@@ -1481,6 +1488,12 @@ def _sealed_owner_quote(candidate, *, rms_rescale):
     # One encoded plaintext at most; generic arithmetic/encoding scratch
     # remains in the shared evaluator allowance.
     stage_coefficients["tail_rms"] += RESIDUAL_TOWERS * mib
+    if compact48:
+        # The logical source stays live while the previous physical rotation
+        # and its replacement coexist. Chains retire intermediates one by one.
+        for stage, towers in (("input_rms", Q), ("repack", QKV_TOWERS),
+                              ("attention_with_coowners", SCORE_TOWERS), ("tail_rms", RESIDUAL_TOWERS)):
+            stage_coefficients[stage] += 2 * towers * mib
     tail_coefficients = {stage: 2 * mib * towers for stage, towers in tail_towers.items()}
     tail_coefficients["dense"] += tail_control.RMS_TOWERS * mib
     tail_coefficients["silu"] += 9 * mib
@@ -1500,7 +1513,7 @@ def _sealed_owner_quote(candidate, *, rms_rescale):
         "skip": (Q + (2 + 5 + 1) * RESIDUAL_TOWERS) * mib,
     }
     evaluation_owners = {
-        "installed_keys": 7 * key,
+        "installed_keys": max(counts) * key,
         "key_import_or_hybrid_scratch": key,
         "evaluator_arithmetic_scratch": CONTINUATION_ARITHMETIC_SCRATCH,
         "evaluator_live_coefficients": max(stage_coefficients.values()),
@@ -1920,6 +1933,23 @@ def generated_k4_continuation_quote(*, wan=False, assessment_bytes=0):
     """Return only the offline estimate for the pinned generated K4 split."""
     candidate = _checked_generated_candidate(*_generated_composition_operands(), rms_rescale=4)
     return _generated_k4_continuation_quote(candidate, wan=wan, assessment_bytes=assessment_bytes)
+
+
+def compact48_k4_estimate():
+    """Local projection of the pinned generated K4 workload onto HYBRID3."""
+    candidate = _checked_generated_candidate(*_generated_composition_operands(), rms_rescale=4)
+    baseline = _generated_k4_continuation_quote(candidate)
+    sealed = _sealed_owner_quote(candidate, rms_rescale=4, compact48=True)
+    quote = _delayed_spool_quote(
+        sealed, _Q54_DELAYED_SPOOL_EVENTS, 0, wan=False, rms_rescale=4,
+        parser_extra=baseline["allowance_bytes"]["refined_parser_subprogram_buffers"],
+    )
+    return dict(
+        quote, scope="offline compact48 K4 local estimate only; no role admission",
+        evaluation_owners=sealed["evaluation_owners"], stage_coefficient_bytes=sealed["stage_coefficient_bytes"],
+        unpriced=("48-bit scale and rounding contracts", "native allocator and key-switch scratch high-water",
+                  "role framing and physical filesystem overhead"),
+    )
 
 
 def generated_sealed_continuation():

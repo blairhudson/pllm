@@ -9,6 +9,7 @@ from struct import pack
 import numpy as np
 import pytest
 
+from examples.benchmarks import openfhe_ckks_continuation as continuation
 from examples.benchmarks import openfhe_fixed_upstream as upstream
 from examples.benchmarks import openfhe_six_row_observer as observer
 
@@ -226,6 +227,35 @@ def test_generated_k4_quote_prices_exact_offline_geometry(k4):
         upstream._delayed_attention_quote(k4)
     with pytest.raises(ValueError, match="packed schedule drift"):
         upstream._sealed_continuation_quote(k4)
+
+
+def test_compact48_prices_all_three_phases_and_live_rotation_temporaries(k4, monkeypatch):
+    monkeypatch.setattr(upstream, "_checked_generated_candidate", lambda *args, **kwargs: k4)
+    quote = upstream.compact48_k4_estimate()
+    mib = 1 << 20
+    key = 414 * mib
+    spool = quote["key_spool"]
+    assert spool["stage_key_counts"] == [[4, 2, 4, 4, 3]] * 3
+    assert spool["coefficient_bytes_on_disk"] == 6 * key
+    assert spool["read_bytes"] == (9 + 6 + 6) * key
+    assert spool["reload_bytes"] == 15 * key
+    assert quote["evaluation_owners"]["installed_keys"] == 4 * key
+    assert quote["evaluation_owners"]["key_import_or_hybrid_scratch"] == key
+    baseline = upstream._sealed_owner_quote(k4, rms_rescale=4)["stage_coefficient_bytes"]
+    extra = {name: (size - baseline[name]) // (2 * mib) for name, size in quote["stage_coefficient_bytes"].items()}
+    assert {name: towers for name, towers in extra.items() if towers} == {
+        "input_rms": 54, "repack": 44, "attention_with_coowners": 43, "tail_rms": 20,
+    }
+    assert quote["conservative_disk_bytes"] == 3_007_947_069 < quote["minimum_scratch_disk_bytes"]
+    assert quote["memory"]["estimated_peak_bytes"] == 7_809_959_020 < upstream.REFRESH_RSS_CAP
+    assert quote["unpriced"]
+
+
+@pytest.mark.parametrize("chain", [(256,) * 7, (2048,)])
+def test_compact48_refuses_wrong_shift_or_missing_physical_key(k4, monkeypatch, chain):
+    monkeypatch.setitem(continuation.COMPACT_ROTATION_CHAINS, 2048, chain)
+    with pytest.raises(ValueError, match="physical key basis"):
+        upstream._sealed_owner_quote(k4, rms_rescale=4, compact48=True)
 
 
 def test_generated_k4_quote_prices_shaped_transport_and_binds_assessment(k4):

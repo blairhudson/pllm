@@ -32,6 +32,10 @@ from pllm.runtime.ckks_softmax import polynomial
 
 ROTATION_KEYS = (-32, 1, 4, 32, 64, 256, 512, 2048)
 ROTATION_CHAINS = {16: (4,) * 4, 1024: (512,) * 2}
+COMPACT_ROTATION_KEYS = (-32, 1, 4, 32, 256)
+COMPACT_ROTATION_CHAINS = {
+    16: (4,) * 4, 64: (32,) * 2, 512: (256,) * 2, 1024: (256,) * 4, 2048: (256,) * 8,
+}
 CHECKPOINT_REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
 # Local snapshot layout for the selected revision.
 CHECKPOINT_BYTES = 988_097_824
@@ -80,10 +84,18 @@ GENERATED_POST_RMS = PostRmsProfile("openfhe-post-rms/generated-v1", 64)
 TRAINED_POST_RMS = PostRmsProfile("openfhe-post-rms/checkpoint-v1", 16)
 
 
-def key_spool_quote(key_bytes, phases):
-    def physical_rotations(plan):
-        return {step for rotation in plan["logical_rotations"]
-                for step in ROTATION_CHAINS.get(rotation, (rotation,))}
+def key_spool_quote(key_bytes, phases, *, compact=False):
+    keys = COMPACT_ROTATION_KEYS if compact else ROTATION_KEYS
+    chains = COMPACT_ROTATION_CHAINS if compact else ROTATION_CHAINS
+
+    def physical_rotations(rotations):
+        result = set()
+        for rotation in rotations:
+            steps = chains.get(rotation, (rotation,))
+            if sum(steps) != rotation or not set(steps).issubset(keys):
+                raise ValueError("continuation rotation outside physical key basis")
+            result.update(steps)
+        return result
 
     previous = set()
     counts = []
@@ -91,17 +103,18 @@ def key_spool_quote(key_bytes, phases):
     relin = "relin"
     for phase in phases:
         stages = (
-            physical_rotations(phase["input_norm"]) | {relin},
+            physical_rotations(phase["input_norm"]["logical_rotations"]) | {relin},
             {4, 32},
-            {-32, 1, 4, 2048},
-            physical_rotations(phase["attention"]) | {32, 256, relin},
-            physical_rotations(phase["post_attention_norm"]) | physical_rotations(phase["silu"]) | {32, 256, relin},
+            physical_rotations((-32, 1, 4, 2048)),
+            physical_rotations(phase["attention"]["logical_rotations"]) | {32, 256, relin},
+            physical_rotations(phase["post_attention_norm"]["logical_rotations"])
+            | physical_rotations(phase["silu"]["logical_rotations"]) | {32, 256, relin},
         )
         counts.append([len(stage) for stage in stages])
         for stage in stages:
             imports += len(stage - previous)
             previous = stage
-    records = len(ROTATION_KEYS) + 1
+    records = len(keys) + 1
     return {
         "coefficient_bytes_on_disk": records * key_bytes,
         "pipe_binding_bytes": records * (8 + 32 + 32),

@@ -674,12 +674,14 @@ absolute maxima must be at most `1e-7`.
 
 `direct42` uses the original tail rotations. `composed42` replaces each
 64 and 512 shift with two 32 and 256 shifts respectively. `composed48`
-uses the same expanded program with 48-bit scaling and three HYBRID digits.
+uses the same rotations with 48-bit scaling and three HYBRID digits.
+`compact48` also replaces 2048 with eight 256 shifts. All arms keep
+the same 121 logical RMS records and expand rotations during execution.
 All use 54 Q towers, ring dimension 131072 and `HEStd_128_classic`.
 The 48-bit basis has 69 QP limbs versus 74 at 42 bits. Evaluation key
 coefficient payload is `2 × digits × QP limbs × 131072 × 8` bytes per key:
-414 versus 296 MiB. This screen uses four keys for the composed tail
-versus six direct. Extending composition to every stage would reduce
+414 versus 296 MiB. This screen uses three keys for the compact tail,
+four composed and six direct. Extending `composed48` to every stage would reduce
 peak resident key count from seven to five (2,070 versus 2,072 MiB),
 but increase the full key spool from 9 × 296 to 7 × 414 MiB. These are
 payload estimates only; full-route memory and scratch admission remain open.
@@ -692,11 +694,33 @@ Local measurements, maxima over six active rows and three padding regions:
 | `composed42` | 8.86e-7 | 7.38e-7 | fail |
 | `composed48` | 2.39e-8 | 1.24e-8 | pass |
 | `composed48` fresh keys (`--only composed48`) | 2.47e-8 | 1.19e-8 | pass |
+| `compact48` (`--only compact48`) | 2.35e-8 | 9.96e-9 | pass |
 
-Across both 48-bit runs, worst replay-versus-ideal and decoded-versus-replay
+Across both `composed48` runs, worst replay-versus-ideal and decoded-versus-replay
 relative L2 were 2.12e-8 and 2.34e-8 respectively. The three-arm run peaked
 at 3.07 GiB sampled aggregate RSS and the repeat at 2.92 GiB. Both recorded
 zero swap-used and swapout growth.
+
+### Local compact48 full-path estimate
+
+`examples.benchmarks.openfhe_fixed_upstream.compact48_k4_estimate()`
+prices the pinned generated K4 plan with rotation keys −32, 1, 4, 32,
+256 and one relinearization key. Norm, QKV, repack, attention and MLP
+need 4/2/4/4/3 resident keys. Retaining shared keys between stages and
+phases gives 9/6/6 imports. Repacking must also compose its 2048 shift.
+The estimate charges an extra ciphertext during rotation chains in
+input RMS, repack, attention and post-RMS.
+
+| Estimated resource | Bytes |
+| --- | ---: |
+| Key spool (6 × 414 MiB) | 2,604,662,784 |
+| Conservative scratch including plan, fixture and live ciphertexts | 3,007,947,069 |
+| Peak memory including margin | 7,809,959,020 |
+| Available memory required at launch | 9,385,903,339 |
+
+A seventh key would exceed 3 GiB scratch. The six-key estimate leaves
+213,278,403 bytes for disk overhead. It does not qualify native key-switch
+scratch, allocator peaks, 48-bit rounding or full encrypted accuracy.
 
 ### Remaining integration and release gates
 
