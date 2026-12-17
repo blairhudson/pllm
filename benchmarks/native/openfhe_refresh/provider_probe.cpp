@@ -4685,6 +4685,30 @@ private:
     PackedPlan plan_;
 };
 
+void project_q54_raw_head(const CryptoContext<DCRTPoly>& context, const std::string& tag,
+                          Ciphertext<DCRTPoly> activation, const std::vector<double>& diagonals,
+                          uint32_t rows, uint32_t head, std::vector<Ciphertext<DCRTPoly>>& tiles) {
+    // Keep the rotation chain at product scale. Each baby owns its
+    // rescale only after its successor has consumed the raw ciphertext.
+    const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    constexpr auto stride = PackedBlock::feature_stride;
+    constexpr auto width = PackedBlock::width;
+    DenseBabies babies;
+    for (uint32_t baby = 0; baby < babies.size(); ++baby) {
+        check_q54_attention_owner(context, *crypto, tag, activation, {22, 2});
+        Ciphertext<DCRTPoly> next;
+        if (baby + 1 < babies.size()) {
+            next = context->EvalRotate(activation, stride);
+        }
+        context->GetScheme()->ModReduceInternalInPlace(activation, 1);
+        check_q54_attention_owner(context, *crypto, tag, activation, {21, 1});
+        babies[baby] = std::move(activation);
+        activation = std::move(next);
+    }
+    accumulate_dense_babies(context, babies, diagonals.data() + head * q54_block.heads * width * width,
+                            rows, width, stride, false, tiles);
+}
+
 // Private to the generated delayed prefix, behind the live HeadPair claim.
 class Q54ModeledAttention {
 private:
@@ -4731,25 +4755,7 @@ private:
             accumulate_attention_output(context_, std::move(activation), q54_block, diagonals, rows, head, tiles);
             return;
         }
-        // Keep the rotation chain at product scale. Each baby owns its
-        // rescale only after its successor has consumed the raw ciphertext.
-        const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context_->GetCryptoParameters());
-        constexpr auto stride = PackedBlock::feature_stride;
-        constexpr auto width = PackedBlock::width;
-        DenseBabies babies;
-        for (uint32_t baby = 0; baby < babies.size(); ++baby) {
-            check_q54_attention_owner(context_, *crypto, keys.tag(), activation, {22, 2});
-            Ciphertext<DCRTPoly> next;
-            if (baby + 1 < babies.size()) {
-                next = context_->EvalRotate(activation, stride);
-            }
-            context_->GetScheme()->ModReduceInternalInPlace(activation, 1);
-            check_q54_attention_owner(context_, *crypto, keys.tag(), activation, {21, 1});
-            babies[baby] = std::move(activation);
-            activation = std::move(next);
-        }
-        accumulate_dense_babies(context_, babies, diagonals.data() + head * q54_block.heads * width * width,
-                                rows, width, stride, false, tiles);
+        project_q54_raw_head(context_, keys.tag(), std::move(activation), diagonals, rows, head, tiles);
     }
 
     const CryptoContext<DCRTPoly>& context_;

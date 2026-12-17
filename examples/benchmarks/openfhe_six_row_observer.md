@@ -647,6 +647,57 @@ rotate-first run the same active-row estimate is 1.836e-7; divisors 16
 and 8 give <9.179e-8, with padding needing 6.854×. These are hypothetical
 targets, not measured improvements or a change to the comparison gates.
 
+### Local generated projection and post-RMS precision screen
+
+With static 64-bit, serial, unreduced-noise OpenFHE 1.6.1 on macOS:
+
+```sh
+cmake -S benchmarks/native/openfhe_refresh -B target/k4-precision-local \
+  -DOpenFHE_DIR="$PWD/target/openfhe-v1.6.1/install/lib/OpenFHE" \
+  -DCMAKE_BUILD_TYPE=Release -DPLLM_OPENFHE_Q54_CHECKS=ON
+cmake --build target/k4-precision-local --target q54-precision --parallel 1
+PYTHONPATH=python:. OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OMP_NUM_THREADS=1 \
+  .venv/bin/python -m pllm benchmark check \
+  examples.benchmarks.openfhe_q54_precision:checks --trust-python \
+  --bin-dir target/k4-precision-local --format json
+```
+
+Each arm generates independent keys for the same public 4/1/1 fixture.
+Two encrypted 64-feature heads multiplied by one stand in for raw Q22
+attention outputs. The shared K4 projection rotates before rescaling,
+accumulates both heads, then adds the encrypted fourfold skip at Q20.
+The screen covers projection and post-RMS, excluding upstream attention
+noise, trained weights, MLP and role transport. Check `rms_screen_pass`
+in each result: successful command execution alone says nothing about
+accuracy. Each of six RMS relative L2 errors and all three inactive-slot
+absolute maxima must be at most `1e-7`.
+
+`direct42` uses the original tail rotations. `composed42` replaces each
+64 and 512 shift with two 32 and 256 shifts respectively. `composed48`
+uses the same expanded program with 48-bit scaling and three HYBRID digits.
+All use 54 Q towers, ring dimension 131072 and `HEStd_128_classic`.
+The 48-bit basis has 69 QP limbs versus 74 at 42 bits. Evaluation key
+coefficient payload is `2 × digits × QP limbs × 131072 × 8` bytes per key:
+414 versus 296 MiB. This screen uses four keys for the composed tail
+versus six direct. Extending composition to every stage would reduce
+peak resident key count from seven to five (2,070 versus 2,072 MiB),
+but increase the full key spool from 9 × 296 to 7 × 414 MiB. These are
+payload estimates only; full-route memory and scratch admission remain open.
+
+Local measurements, maxima over six active rows and three padding regions:
+
+| Arm | RMS relative L2 | Padding max abs | Screen |
+| --- | ---: | ---: | --- |
+| `direct42` | 8.68e-7 | 7.53e-7 | fail |
+| `composed42` | 8.86e-7 | 7.38e-7 | fail |
+| `composed48` | 2.39e-8 | 1.24e-8 | pass |
+| `composed48` fresh keys (`--only composed48`) | 2.47e-8 | 1.19e-8 | pass |
+
+Across both 48-bit runs, worst replay-versus-ideal and decoded-versus-replay
+relative L2 were 2.12e-8 and 2.34e-8 respectively. The three-arm run peaked
+at 3.07 GiB sampled aggregate RSS and the repeat at 2.92 GiB. Both recorded
+zero swap-used and swapout growth.
+
 ### Remaining integration and release gates
 
 - Bind the delayed RMS route and the comparator to the same frozen source,

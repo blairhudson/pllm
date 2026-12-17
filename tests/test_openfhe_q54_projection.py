@@ -412,15 +412,20 @@ def test_k4_rotates_raw_activation_before_rescaling_each_projection_input():
         "if (schedule_.program().modeled.back().output.degree == 1)",
         "accumulate_attention_output(context_, std::move(activation), q54_block, diagonals, rows, head, tiles);",
         "return;",
+        "project_q54_raw_head(context_, keys.tag(), std::move(activation), diagonals, rows, head, tiles);",
+    ):
+        _, project = project.split(step, 1)
+    project = PROVIDER.split("void project_q54_raw_head(", 1)[1].split("\n}", 1)[0]
+    for step in (
         "for (uint32_t baby = 0; baby < babies.size(); ++baby)",
-        "check_q54_attention_owner(context_, *crypto, keys.tag(), activation, {22, 2});",
+        "check_q54_attention_owner(context, *crypto, tag, activation, {22, 2});",
         "if (baby + 1 < babies.size())",
-        "next = context_->EvalRotate(activation, stride);",
+        "next = context->EvalRotate(activation, stride);",
         "ModReduceInternalInPlace(activation, 1);",
-        "check_q54_attention_owner(context_, *crypto, keys.tag(), activation, {21, 1});",
+        "check_q54_attention_owner(context, *crypto, tag, activation, {21, 1});",
         "babies[baby] = std::move(activation);",
         "activation = std::move(next);",
-        "accumulate_dense_babies(context_, babies, diagonals.data() + head * q54_block.heads * width * width,",
+        "accumulate_dense_babies(context, babies, diagonals.data() + head * q54_block.heads * width * width,",
     ):
         _, project = project.split(step, 1)
 

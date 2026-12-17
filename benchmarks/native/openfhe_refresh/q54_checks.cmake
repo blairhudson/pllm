@@ -14,4 +14,6 @@ q54_check(q54-parser q54_parser_test.cpp PLLM_OPENFHE_Q54_REPLY_TEST)
 q54_check(q54-parser-allocations q54_parser_test.cpp PLLM_OPENFHE_Q54_REPLY_TEST PLLM_OPENFHE_Q54_ALLOCATIONS)
 target_sources(q54-parser-allocations PRIVATE q54_parser_allocations.cpp)
 q54_check(q54-custody q54_custody_test.cpp PLLM_OPENFHE_Q54_CUSTODY_TEST)
+# Separate opt-in local experiment: unlike the parser fixtures this generates keys.
+q54_check(q54-precision q54_precision.cpp)
 add_custom_target(q54-checks DEPENDS q54-parser q54-parser-allocations q54-custody)
