@@ -1,0 +1,2584 @@
+{
+  "schema": "pllm.activation_residual_compression.v1",
+  "fixture": "examples/benchmarks/wire_precision_prompts.json",
+  "fixture_sha256": "fe3804a0aee2142d24b0477bfb3cf36d0780df3a1ba3238d0e6ece25d7d5bccb",
+  "synthetic_seed": 374819,
+  "cohorts": {
+    "synthetic_stationary": {
+      "calibration_rows": 64,
+      "heldout_rows": 128,
+      "plain_ladder": [
+        {
+          "bits": 2,
+          "relative_l2": 0.7454955658337353,
+          "max_abs_error": 5.858438491821289,
+          "local_codes_bytes": 2048,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 2572,
+          "local_cold_bytes": 2572
+        },
+        {
+          "bits": 3,
+          "relative_l2": 0.24833413443044874,
+          "max_abs_error": 1.926833152770996,
+          "local_codes_bytes": 3072,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 3596,
+          "local_cold_bytes": 3596
+        },
+        {
+          "bits": 4,
+          "relative_l2": 0.10617365499097678,
+          "max_abs_error": 0.8290443420410156,
+          "local_codes_bytes": 4096,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 4620,
+          "local_cold_bytes": 4620
+        },
+        {
+          "bits": 5,
+          "relative_l2": 0.04634051970533648,
+          "max_abs_error": 0.38547468185424805,
+          "local_codes_bytes": 5120,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 5644,
+          "local_cold_bytes": 5644
+        },
+        {
+          "bits": 6,
+          "relative_l2": 0.024068645683868746,
+          "max_abs_error": 0.1874980926513672,
+          "local_codes_bytes": 6144,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 6668,
+          "local_cold_bytes": 6668
+        },
+        {
+          "bits": 7,
+          "relative_l2": 0.011793865340351725,
+          "max_abs_error": 0.09289836883544922,
+          "local_codes_bytes": 7168,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 7692,
+          "local_cold_bytes": 7692
+        },
+        {
+          "bits": 8,
+          "relative_l2": 0.005841377114331956,
+          "max_abs_error": 0.045470476150512695,
+          "local_codes_bytes": 8192,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 8716,
+          "local_cold_bytes": 8716
+        }
+      ],
+      "baseline_prepared_frames": {
+        "rows": 128,
+        "input_features": 64,
+        "output_features": 32,
+        "ring_wire_bits": 24,
+        "stage_packed_bits": 20,
+        "full_ring_upload_bytes": 26663,
+        "full_ring_reply_bytes": 12325,
+        "stage_packed_upload_bytes": 22568,
+        "stage_packed_reply_bytes": 10332
+      },
+      "comparisons": {
+        "anchor": [
+          {
+            "candidate": {
+              "bits": 4,
+              "relative_l2": 0.014585380833452918,
+              "max_abs_error": 0.2192072868347168,
+              "local_codes_bytes": 4096,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 4620,
+              "local_cold_bytes": 4876
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 4,
+                "relative_l2": 0.10617365499097678,
+                "max_abs_error": 0.8290443420410156,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "best_within_cold_budget": {
+                "bits": 4,
+                "relative_l2": 0.10617365499097678,
+                "max_abs_error": 0.8290443420410156,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "smallest_at_relative_l2": {
+                "bits": 7,
+                "relative_l2": 0.011793865340351725,
+                "max_abs_error": 0.09289836883544922,
+                "local_codes_bytes": 7168,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 7692,
+                "local_cold_bytes": 7692
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 6,
+                "relative_l2": 0.024068645683868746,
+                "max_abs_error": 0.1874980926513672,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          },
+          {
+            "candidate": {
+              "bits": 6,
+              "relative_l2": 0.005490054361885003,
+              "max_abs_error": 0.0653538703918457,
+              "local_codes_bytes": 6144,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 6668,
+              "local_cold_bytes": 6924
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 6,
+                "relative_l2": 0.024068645683868746,
+                "max_abs_error": 0.1874980926513672,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "best_within_cold_budget": {
+                "bits": 6,
+                "relative_l2": 0.024068645683868746,
+                "max_abs_error": 0.1874980926513672,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "smallest_at_relative_l2": null,
+              "smallest_at_max_abs_error": {
+                "bits": 8,
+                "relative_l2": 0.005841377114331956,
+                "max_abs_error": 0.045470476150512695,
+                "local_codes_bytes": 8192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 8716,
+                "local_cold_bytes": 8716
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          }
+        ],
+        "rotation": [
+          {
+            "candidate": {
+              "bits": 4,
+              "relative_l2": 0.1199011529712069,
+              "max_abs_error": 1.805276870727539,
+              "local_codes_bytes": 4096,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 0,
+              "local_warm_bytes": 4620,
+              "local_cold_bytes": 4620
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 4,
+                "relative_l2": 0.10617365499097678,
+                "max_abs_error": 0.8290443420410156,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "best_within_cold_budget": {
+                "bits": 4,
+                "relative_l2": 0.10617365499097678,
+                "max_abs_error": 0.8290443420410156,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "smallest_at_relative_l2": {
+                "bits": 4,
+                "relative_l2": 0.10617365499097678,
+                "max_abs_error": 0.8290443420410156,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 4,
+                "relative_l2": 0.10617365499097678,
+                "max_abs_error": 0.8290443420410156,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          },
+          {
+            "candidate": {
+              "bits": 6,
+              "relative_l2": 0.027110538625858296,
+              "max_abs_error": 0.49270105361938477,
+              "local_codes_bytes": 6144,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 0,
+              "local_warm_bytes": 6668,
+              "local_cold_bytes": 6668
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 6,
+                "relative_l2": 0.024068645683868746,
+                "max_abs_error": 0.1874980926513672,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "best_within_cold_budget": {
+                "bits": 6,
+                "relative_l2": 0.024068645683868746,
+                "max_abs_error": 0.1874980926513672,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "smallest_at_relative_l2": {
+                "bits": 6,
+                "relative_l2": 0.024068645683868746,
+                "max_abs_error": 0.1874980926513672,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 5,
+                "relative_l2": 0.04634051970533648,
+                "max_abs_error": 0.38547468185424805,
+                "local_codes_bytes": 5120,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 5644,
+                "local_cold_bytes": 5644
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          }
+        ],
+        "anchor_rotation": [
+          {
+            "candidate": {
+              "bits": 4,
+              "relative_l2": 0.004585291768471651,
+              "max_abs_error": 0.09000873565673828,
+              "local_codes_bytes": 4096,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 4620,
+              "local_cold_bytes": 4876
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 4,
+                "relative_l2": 0.10617365499097678,
+                "max_abs_error": 0.8290443420410156,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "best_within_cold_budget": {
+                "bits": 4,
+                "relative_l2": 0.10617365499097678,
+                "max_abs_error": 0.8290443420410156,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "smallest_at_relative_l2": null,
+              "smallest_at_max_abs_error": {
+                "bits": 8,
+                "relative_l2": 0.005841377114331956,
+                "max_abs_error": 0.045470476150512695,
+                "local_codes_bytes": 8192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 8716,
+                "local_cold_bytes": 8716
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          },
+          {
+            "candidate": {
+              "bits": 6,
+              "relative_l2": 0.0010429331907792368,
+              "max_abs_error": 0.021370410919189453,
+              "local_codes_bytes": 6144,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 6668,
+              "local_cold_bytes": 6924
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 6,
+                "relative_l2": 0.024068645683868746,
+                "max_abs_error": 0.1874980926513672,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "best_within_cold_budget": {
+                "bits": 6,
+                "relative_l2": 0.024068645683868746,
+                "max_abs_error": 0.1874980926513672,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "smallest_at_relative_l2": null,
+              "smallest_at_max_abs_error": null
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          }
+        ]
+      }
+    },
+    "synthetic_anchor_shift": {
+      "calibration_rows": 64,
+      "heldout_rows": 128,
+      "plain_ladder": [
+        {
+          "bits": 2,
+          "relative_l2": 0.7459500736096072,
+          "max_abs_error": 5.908481121063232,
+          "local_codes_bytes": 2048,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 2572,
+          "local_cold_bytes": 2572
+        },
+        {
+          "bits": 3,
+          "relative_l2": 0.2491401400753502,
+          "max_abs_error": 2.00187611579895,
+          "local_codes_bytes": 3072,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 3596,
+          "local_cold_bytes": 3596
+        },
+        {
+          "bits": 4,
+          "relative_l2": 0.10600062819825687,
+          "max_abs_error": 0.8538769483566284,
+          "local_codes_bytes": 4096,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 4620,
+          "local_cold_bytes": 4620
+        },
+        {
+          "bits": 5,
+          "relative_l2": 0.04641787576860655,
+          "max_abs_error": 0.398187518119812,
+          "local_codes_bytes": 5120,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 5644,
+          "local_cold_bytes": 5644
+        },
+        {
+          "bits": 6,
+          "relative_l2": 0.024335326879855717,
+          "max_abs_error": 0.1925516128540039,
+          "local_codes_bytes": 6144,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 6668,
+          "local_cold_bytes": 6668
+        },
+        {
+          "bits": 7,
+          "relative_l2": 0.011913932556987939,
+          "max_abs_error": 0.09301877021789551,
+          "local_codes_bytes": 7168,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 7692,
+          "local_cold_bytes": 7692
+        },
+        {
+          "bits": 8,
+          "relative_l2": 0.005841563004932833,
+          "max_abs_error": 0.04733848571777344,
+          "local_codes_bytes": 8192,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 8716,
+          "local_cold_bytes": 8716
+        }
+      ],
+      "baseline_prepared_frames": {
+        "rows": 128,
+        "input_features": 64,
+        "output_features": 32,
+        "ring_wire_bits": 24,
+        "stage_packed_bits": 20,
+        "full_ring_upload_bytes": 26663,
+        "full_ring_reply_bytes": 12325,
+        "stage_packed_upload_bytes": 22568,
+        "stage_packed_reply_bytes": 10332
+      },
+      "comparisons": {
+        "anchor": [
+          {
+            "candidate": {
+              "bits": 4,
+              "relative_l2": 0.20972754767061724,
+              "max_abs_error": 1.4861979484558105,
+              "local_codes_bytes": 4096,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 4620,
+              "local_cold_bytes": 4876
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 4,
+                "relative_l2": 0.10600062819825687,
+                "max_abs_error": 0.8538769483566284,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "best_within_cold_budget": {
+                "bits": 4,
+                "relative_l2": 0.10600062819825687,
+                "max_abs_error": 0.8538769483566284,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "smallest_at_relative_l2": {
+                "bits": 4,
+                "relative_l2": 0.10600062819825687,
+                "max_abs_error": 0.8538769483566284,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 4,
+                "relative_l2": 0.10600062819825687,
+                "max_abs_error": 0.8538769483566284,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          },
+          {
+            "candidate": {
+              "bits": 6,
+              "relative_l2": 0.04829555168348328,
+              "max_abs_error": 0.33723926544189453,
+              "local_codes_bytes": 6144,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 6668,
+              "local_cold_bytes": 6924
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 6,
+                "relative_l2": 0.024335326879855717,
+                "max_abs_error": 0.1925516128540039,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "best_within_cold_budget": {
+                "bits": 6,
+                "relative_l2": 0.024335326879855717,
+                "max_abs_error": 0.1925516128540039,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "smallest_at_relative_l2": {
+                "bits": 5,
+                "relative_l2": 0.04641787576860655,
+                "max_abs_error": 0.398187518119812,
+                "local_codes_bytes": 5120,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 5644,
+                "local_cold_bytes": 5644
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 6,
+                "relative_l2": 0.024335326879855717,
+                "max_abs_error": 0.1925516128540039,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          }
+        ],
+        "rotation": [
+          {
+            "candidate": {
+              "bits": 4,
+              "relative_l2": 0.11878890956175439,
+              "max_abs_error": 1.8806695938110352,
+              "local_codes_bytes": 4096,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 0,
+              "local_warm_bytes": 4620,
+              "local_cold_bytes": 4620
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 4,
+                "relative_l2": 0.10600062819825687,
+                "max_abs_error": 0.8538769483566284,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "best_within_cold_budget": {
+                "bits": 4,
+                "relative_l2": 0.10600062819825687,
+                "max_abs_error": 0.8538769483566284,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "smallest_at_relative_l2": {
+                "bits": 4,
+                "relative_l2": 0.10600062819825687,
+                "max_abs_error": 0.8538769483566284,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 4,
+                "relative_l2": 0.10600062819825687,
+                "max_abs_error": 0.8538769483566284,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          },
+          {
+            "candidate": {
+              "bits": 6,
+              "relative_l2": 0.02734486414137064,
+              "max_abs_error": 0.3892784118652344,
+              "local_codes_bytes": 6144,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 0,
+              "local_warm_bytes": 6668,
+              "local_cold_bytes": 6668
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 6,
+                "relative_l2": 0.024335326879855717,
+                "max_abs_error": 0.1925516128540039,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "best_within_cold_budget": {
+                "bits": 6,
+                "relative_l2": 0.024335326879855717,
+                "max_abs_error": 0.1925516128540039,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "smallest_at_relative_l2": {
+                "bits": 6,
+                "relative_l2": 0.024335326879855717,
+                "max_abs_error": 0.1925516128540039,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 6,
+                "relative_l2": 0.024335326879855717,
+                "max_abs_error": 0.1925516128540039,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          }
+        ],
+        "anchor_rotation": [
+          {
+            "candidate": {
+              "bits": 4,
+              "relative_l2": 0.23626211204448658,
+              "max_abs_error": 3.4314404726028442,
+              "local_codes_bytes": 4096,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 4620,
+              "local_cold_bytes": 4876
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 4,
+                "relative_l2": 0.10600062819825687,
+                "max_abs_error": 0.8538769483566284,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "best_within_cold_budget": {
+                "bits": 4,
+                "relative_l2": 0.10600062819825687,
+                "max_abs_error": 0.8538769483566284,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "smallest_at_relative_l2": {
+                "bits": 4,
+                "relative_l2": 0.10600062819825687,
+                "max_abs_error": 0.8538769483566284,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 3,
+                "relative_l2": 0.2491401400753502,
+                "max_abs_error": 2.00187611579895,
+                "local_codes_bytes": 3072,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 3596,
+                "local_cold_bytes": 3596
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          },
+          {
+            "candidate": {
+              "bits": 6,
+              "relative_l2": 0.05390084007275888,
+              "max_abs_error": 0.7933430671691895,
+              "local_codes_bytes": 6144,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 6668,
+              "local_cold_bytes": 6924
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 6,
+                "relative_l2": 0.024335326879855717,
+                "max_abs_error": 0.1925516128540039,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "best_within_cold_budget": {
+                "bits": 6,
+                "relative_l2": 0.024335326879855717,
+                "max_abs_error": 0.1925516128540039,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "smallest_at_relative_l2": {
+                "bits": 5,
+                "relative_l2": 0.04641787576860655,
+                "max_abs_error": 0.398187518119812,
+                "local_codes_bytes": 5120,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 5644,
+                "local_cold_bytes": 5644
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 5,
+                "relative_l2": 0.04641787576860655,
+                "max_abs_error": 0.398187518119812,
+                "local_codes_bytes": 5120,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 5644,
+                "local_cold_bytes": 5644
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          }
+        ]
+      }
+    },
+    "synthetic_iid": {
+      "calibration_rows": 64,
+      "heldout_rows": 128,
+      "plain_ladder": [
+        {
+          "bits": 2,
+          "relative_l2": 0.7158040166294702,
+          "max_abs_error": 1.9914913177490234,
+          "local_codes_bytes": 2048,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 2572,
+          "local_cold_bytes": 2572
+        },
+        {
+          "bits": 3,
+          "relative_l2": 0.2516912944013819,
+          "max_abs_error": 0.6782022714614868,
+          "local_codes_bytes": 3072,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 3596,
+          "local_cold_bytes": 3596
+        },
+        {
+          "bits": 4,
+          "relative_l2": 0.10873809438650853,
+          "max_abs_error": 0.2873718738555908,
+          "local_codes_bytes": 4096,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 4620,
+          "local_cold_bytes": 4620
+        },
+        {
+          "bits": 5,
+          "relative_l2": 0.05038203721375193,
+          "max_abs_error": 0.133806049823761,
+          "local_codes_bytes": 5120,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 5644,
+          "local_cold_bytes": 5644
+        },
+        {
+          "bits": 6,
+          "relative_l2": 0.024627268274925125,
+          "max_abs_error": 0.06562542915344238,
+          "local_codes_bytes": 6144,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 6668,
+          "local_cold_bytes": 6668
+        },
+        {
+          "bits": 7,
+          "relative_l2": 0.012086336834306904,
+          "max_abs_error": 0.03145573288202286,
+          "local_codes_bytes": 7168,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 7692,
+          "local_cold_bytes": 7692
+        },
+        {
+          "bits": 8,
+          "relative_l2": 0.005984802312403832,
+          "max_abs_error": 0.015946149826049805,
+          "local_codes_bytes": 8192,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 512,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 8716,
+          "local_cold_bytes": 8716
+        }
+      ],
+      "baseline_prepared_frames": {
+        "rows": 128,
+        "input_features": 64,
+        "output_features": 32,
+        "ring_wire_bits": 24,
+        "stage_packed_bits": 20,
+        "full_ring_upload_bytes": 26663,
+        "full_ring_reply_bytes": 12325,
+        "stage_packed_upload_bytes": 22568,
+        "stage_packed_reply_bytes": 10332
+      },
+      "comparisons": {
+        "anchor": [
+          {
+            "candidate": {
+              "bits": 4,
+              "relative_l2": 0.10955207415320188,
+              "max_abs_error": 0.2923840321600437,
+              "local_codes_bytes": 4096,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 4620,
+              "local_cold_bytes": 4876
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 4,
+                "relative_l2": 0.10873809438650853,
+                "max_abs_error": 0.2873718738555908,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "best_within_cold_budget": {
+                "bits": 4,
+                "relative_l2": 0.10873809438650853,
+                "max_abs_error": 0.2873718738555908,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "smallest_at_relative_l2": {
+                "bits": 4,
+                "relative_l2": 0.10873809438650853,
+                "max_abs_error": 0.2873718738555908,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 4,
+                "relative_l2": 0.10873809438650853,
+                "max_abs_error": 0.2873718738555908,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          },
+          {
+            "candidate": {
+              "bits": 6,
+              "relative_l2": 0.02467861317229089,
+              "max_abs_error": 0.06594419479370117,
+              "local_codes_bytes": 6144,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 6668,
+              "local_cold_bytes": 6924
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 6,
+                "relative_l2": 0.024627268274925125,
+                "max_abs_error": 0.06562542915344238,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "best_within_cold_budget": {
+                "bits": 6,
+                "relative_l2": 0.024627268274925125,
+                "max_abs_error": 0.06562542915344238,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "smallest_at_relative_l2": {
+                "bits": 6,
+                "relative_l2": 0.024627268274925125,
+                "max_abs_error": 0.06562542915344238,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 6,
+                "relative_l2": 0.024627268274925125,
+                "max_abs_error": 0.06562542915344238,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          }
+        ],
+        "rotation": [
+          {
+            "candidate": {
+              "bits": 4,
+              "relative_l2": 0.10860104091781426,
+              "max_abs_error": 0.5236966609954834,
+              "local_codes_bytes": 4096,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 0,
+              "local_warm_bytes": 4620,
+              "local_cold_bytes": 4620
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 4,
+                "relative_l2": 0.10873809438650853,
+                "max_abs_error": 0.2873718738555908,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "best_within_cold_budget": {
+                "bits": 4,
+                "relative_l2": 0.10873809438650853,
+                "max_abs_error": 0.2873718738555908,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "smallest_at_relative_l2": {
+                "bits": 5,
+                "relative_l2": 0.05038203721375193,
+                "max_abs_error": 0.133806049823761,
+                "local_codes_bytes": 5120,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 5644,
+                "local_cold_bytes": 5644
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 4,
+                "relative_l2": 0.10873809438650853,
+                "max_abs_error": 0.2873718738555908,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          },
+          {
+            "candidate": {
+              "bits": 6,
+              "relative_l2": 0.02457780968977511,
+              "max_abs_error": 0.10436838865280151,
+              "local_codes_bytes": 6144,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 0,
+              "local_warm_bytes": 6668,
+              "local_cold_bytes": 6668
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 6,
+                "relative_l2": 0.024627268274925125,
+                "max_abs_error": 0.06562542915344238,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "best_within_cold_budget": {
+                "bits": 6,
+                "relative_l2": 0.024627268274925125,
+                "max_abs_error": 0.06562542915344238,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "smallest_at_relative_l2": {
+                "bits": 7,
+                "relative_l2": 0.012086336834306904,
+                "max_abs_error": 0.03145573288202286,
+                "local_codes_bytes": 7168,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 7692,
+                "local_cold_bytes": 7692
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 6,
+                "relative_l2": 0.024627268274925125,
+                "max_abs_error": 0.06562542915344238,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          }
+        ],
+        "anchor_rotation": [
+          {
+            "candidate": {
+              "bits": 4,
+              "relative_l2": 0.10823925655871226,
+              "max_abs_error": 0.46374082565307617,
+              "local_codes_bytes": 4096,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 4620,
+              "local_cold_bytes": 4876
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 4,
+                "relative_l2": 0.10873809438650853,
+                "max_abs_error": 0.2873718738555908,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "best_within_cold_budget": {
+                "bits": 4,
+                "relative_l2": 0.10873809438650853,
+                "max_abs_error": 0.2873718738555908,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              },
+              "smallest_at_relative_l2": {
+                "bits": 5,
+                "relative_l2": 0.05038203721375193,
+                "max_abs_error": 0.133806049823761,
+                "local_codes_bytes": 5120,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 5644,
+                "local_cold_bytes": 5644
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 4,
+                "relative_l2": 0.10873809438650853,
+                "max_abs_error": 0.2873718738555908,
+                "local_codes_bytes": 4096,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 4620,
+                "local_cold_bytes": 4620
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          },
+          {
+            "candidate": {
+              "bits": 6,
+              "relative_l2": 0.024390779792287248,
+              "max_abs_error": 0.1471950262784958,
+              "local_codes_bytes": 6144,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 512,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 6668,
+              "local_cold_bytes": 6924
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 6,
+                "relative_l2": 0.024627268274925125,
+                "max_abs_error": 0.06562542915344238,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "best_within_cold_budget": {
+                "bits": 6,
+                "relative_l2": 0.024627268274925125,
+                "max_abs_error": 0.06562542915344238,
+                "local_codes_bytes": 6144,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 6668,
+                "local_cold_bytes": 6668
+              },
+              "smallest_at_relative_l2": {
+                "bits": 7,
+                "relative_l2": 0.012086336834306904,
+                "max_abs_error": 0.03145573288202286,
+                "local_codes_bytes": 7168,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 7692,
+                "local_cold_bytes": 7692
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 5,
+                "relative_l2": 0.05038203721375193,
+                "max_abs_error": 0.133806049823761,
+                "local_codes_bytes": 5120,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 512,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 5644,
+                "local_cold_bytes": 5644
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 128,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 26663,
+              "full_ring_reply_bytes": 12325,
+              "stage_packed_upload_bytes": 22568,
+              "stage_packed_reply_bytes": 10332
+            }
+          }
+        ]
+      }
+    },
+    "public_heldout": {
+      "calibration_rows": 4,
+      "heldout_rows": 6,
+      "plain_ladder": [
+        {
+          "bits": 2,
+          "relative_l2": 0.6508003735379302,
+          "max_abs_error": 0.2981424033641815,
+          "local_codes_bytes": 96,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 24,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 132,
+          "local_cold_bytes": 132
+        },
+        {
+          "bits": 3,
+          "relative_l2": 0.13400687025366106,
+          "max_abs_error": 0.09938079118728638,
+          "local_codes_bytes": 144,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 24,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 180,
+          "local_cold_bytes": 180
+        },
+        {
+          "bits": 4,
+          "relative_l2": 0.09297149409229831,
+          "max_abs_error": 0.04259178042411804,
+          "local_codes_bytes": 192,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 24,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 228,
+          "local_cold_bytes": 228
+        },
+        {
+          "bits": 5,
+          "relative_l2": 0.02680136736260776,
+          "max_abs_error": 0.019876152276992798,
+          "local_codes_bytes": 240,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 24,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 276,
+          "local_cold_bytes": 276
+        },
+        {
+          "bits": 6,
+          "relative_l2": 0.020993558024240036,
+          "max_abs_error": 0.009617477655410767,
+          "local_codes_bytes": 288,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 24,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 324,
+          "local_cold_bytes": 324
+        },
+        {
+          "bits": 7,
+          "relative_l2": 0.006381271807855674,
+          "max_abs_error": 0.004732400178909302,
+          "local_codes_bytes": 336,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 24,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 372,
+          "local_cold_bytes": 372
+        },
+        {
+          "bits": 8,
+          "relative_l2": 0.0051244176031223256,
+          "max_abs_error": 0.0023475587368011475,
+          "local_codes_bytes": 384,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 24,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 420,
+          "local_cold_bytes": 420
+        }
+      ],
+      "baseline_prepared_frames": {
+        "rows": 6,
+        "input_features": 64,
+        "output_features": 32,
+        "ring_wire_bits": 24,
+        "stage_packed_bits": 20,
+        "full_ring_upload_bytes": 1286,
+        "full_ring_reply_bytes": 613,
+        "stage_packed_upload_bytes": 1095,
+        "stage_packed_reply_bytes": 571
+      },
+      "comparisons": {
+        "anchor": [
+          {
+            "candidate": {
+              "bits": 4,
+              "relative_l2": 0.11506800884873465,
+              "max_abs_error": 0.03895074129104614,
+              "local_codes_bytes": 192,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 24,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 228,
+              "local_cold_bytes": 484
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 4,
+                "relative_l2": 0.09297149409229831,
+                "max_abs_error": 0.04259178042411804,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              },
+              "best_within_cold_budget": {
+                "bits": 8,
+                "relative_l2": 0.0051244176031223256,
+                "max_abs_error": 0.0023475587368011475,
+                "local_codes_bytes": 384,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 420,
+                "local_cold_bytes": 420
+              },
+              "smallest_at_relative_l2": {
+                "bits": 4,
+                "relative_l2": 0.09297149409229831,
+                "max_abs_error": 0.04259178042411804,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 5,
+                "relative_l2": 0.02680136736260776,
+                "max_abs_error": 0.019876152276992798,
+                "local_codes_bytes": 240,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 276,
+                "local_cold_bytes": 276
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 6,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 1286,
+              "full_ring_reply_bytes": 613,
+              "stage_packed_upload_bytes": 1095,
+              "stage_packed_reply_bytes": 571
+            }
+          },
+          {
+            "candidate": {
+              "bits": 6,
+              "relative_l2": 0.02501207332106933,
+              "max_abs_error": 0.008879140019416809,
+              "local_codes_bytes": 288,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 24,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 324,
+              "local_cold_bytes": 580
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 6,
+                "relative_l2": 0.020993558024240036,
+                "max_abs_error": 0.009617477655410767,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              },
+              "best_within_cold_budget": {
+                "bits": 8,
+                "relative_l2": 0.0051244176031223256,
+                "max_abs_error": 0.0023475587368011475,
+                "local_codes_bytes": 384,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 420,
+                "local_cold_bytes": 420
+              },
+              "smallest_at_relative_l2": {
+                "bits": 6,
+                "relative_l2": 0.020993558024240036,
+                "max_abs_error": 0.009617477655410767,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 7,
+                "relative_l2": 0.006381271807855674,
+                "max_abs_error": 0.004732400178909302,
+                "local_codes_bytes": 336,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 372,
+                "local_cold_bytes": 372
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 6,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 1286,
+              "full_ring_reply_bytes": 613,
+              "stage_packed_upload_bytes": 1095,
+              "stage_packed_reply_bytes": 571
+            }
+          }
+        ],
+        "rotation": [
+          {
+            "candidate": {
+              "bits": 4,
+              "relative_l2": 0.10231293419924804,
+              "max_abs_error": 0.0568210743367672,
+              "local_codes_bytes": 192,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 24,
+              "client_decoder_state_bytes": 0,
+              "local_warm_bytes": 228,
+              "local_cold_bytes": 228
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 4,
+                "relative_l2": 0.09297149409229831,
+                "max_abs_error": 0.04259178042411804,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              },
+              "best_within_cold_budget": {
+                "bits": 4,
+                "relative_l2": 0.09297149409229831,
+                "max_abs_error": 0.04259178042411804,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              },
+              "smallest_at_relative_l2": {
+                "bits": 4,
+                "relative_l2": 0.09297149409229831,
+                "max_abs_error": 0.04259178042411804,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 4,
+                "relative_l2": 0.09297149409229831,
+                "max_abs_error": 0.04259178042411804,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 6,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 1286,
+              "full_ring_reply_bytes": 613,
+              "stage_packed_upload_bytes": 1095,
+              "stage_packed_reply_bytes": 571
+            }
+          },
+          {
+            "candidate": {
+              "bits": 6,
+              "relative_l2": 0.02303701947594459,
+              "max_abs_error": 0.010404162108898163,
+              "local_codes_bytes": 288,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 24,
+              "client_decoder_state_bytes": 0,
+              "local_warm_bytes": 324,
+              "local_cold_bytes": 324
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 6,
+                "relative_l2": 0.020993558024240036,
+                "max_abs_error": 0.009617477655410767,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              },
+              "best_within_cold_budget": {
+                "bits": 6,
+                "relative_l2": 0.020993558024240036,
+                "max_abs_error": 0.009617477655410767,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              },
+              "smallest_at_relative_l2": {
+                "bits": 6,
+                "relative_l2": 0.020993558024240036,
+                "max_abs_error": 0.009617477655410767,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 6,
+                "relative_l2": 0.020993558024240036,
+                "max_abs_error": 0.009617477655410767,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 6,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 1286,
+              "full_ring_reply_bytes": 613,
+              "stage_packed_upload_bytes": 1095,
+              "stage_packed_reply_bytes": 571
+            }
+          }
+        ],
+        "anchor_rotation": [
+          {
+            "candidate": {
+              "bits": 4,
+              "relative_l2": 0.10491144842420173,
+              "max_abs_error": 0.06053532660007477,
+              "local_codes_bytes": 192,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 24,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 228,
+              "local_cold_bytes": 484
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 4,
+                "relative_l2": 0.09297149409229831,
+                "max_abs_error": 0.04259178042411804,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              },
+              "best_within_cold_budget": {
+                "bits": 8,
+                "relative_l2": 0.0051244176031223256,
+                "max_abs_error": 0.0023475587368011475,
+                "local_codes_bytes": 384,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 420,
+                "local_cold_bytes": 420
+              },
+              "smallest_at_relative_l2": {
+                "bits": 4,
+                "relative_l2": 0.09297149409229831,
+                "max_abs_error": 0.04259178042411804,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 4,
+                "relative_l2": 0.09297149409229831,
+                "max_abs_error": 0.04259178042411804,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 6,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 1286,
+              "full_ring_reply_bytes": 613,
+              "stage_packed_upload_bytes": 1095,
+              "stage_packed_reply_bytes": 571
+            }
+          },
+          {
+            "candidate": {
+              "bits": 6,
+              "relative_l2": 0.0239152151376851,
+              "max_abs_error": 0.013103127479553223,
+              "local_codes_bytes": 288,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 24,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 324,
+              "local_cold_bytes": 580
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 6,
+                "relative_l2": 0.020993558024240036,
+                "max_abs_error": 0.009617477655410767,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              },
+              "best_within_cold_budget": {
+                "bits": 8,
+                "relative_l2": 0.0051244176031223256,
+                "max_abs_error": 0.0023475587368011475,
+                "local_codes_bytes": 384,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 420,
+                "local_cold_bytes": 420
+              },
+              "smallest_at_relative_l2": {
+                "bits": 6,
+                "relative_l2": 0.020993558024240036,
+                "max_abs_error": 0.009617477655410767,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 6,
+                "relative_l2": 0.020993558024240036,
+                "max_abs_error": 0.009617477655410767,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 6,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 1286,
+              "full_ring_reply_bytes": 613,
+              "stage_packed_upload_bytes": 1095,
+              "stage_packed_reply_bytes": 571
+            }
+          }
+        ]
+      }
+    },
+    "public_confirmation": {
+      "calibration_rows": 4,
+      "heldout_rows": 6,
+      "plain_ladder": [
+        {
+          "bits": 2,
+          "relative_l2": 0.6697928091470858,
+          "max_abs_error": 0.28867512941360474,
+          "local_codes_bytes": 96,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 24,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 132,
+          "local_cold_bytes": 132
+        },
+        {
+          "bits": 3,
+          "relative_l2": 0.1726788252425234,
+          "max_abs_error": 0.09622505307197571,
+          "local_codes_bytes": 144,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 24,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 180,
+          "local_cold_bytes": 180
+        },
+        {
+          "bits": 4,
+          "relative_l2": 0.09568468060879669,
+          "max_abs_error": 0.04123929142951965,
+          "local_codes_bytes": 192,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 24,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 228,
+          "local_cold_bytes": 228
+        },
+        {
+          "bits": 5,
+          "relative_l2": 0.03453575138203339,
+          "max_abs_error": 0.019244998693466187,
+          "local_codes_bytes": 240,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 24,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 276,
+          "local_cold_bytes": 276
+        },
+        {
+          "bits": 6,
+          "relative_l2": 0.02160620697710636,
+          "max_abs_error": 0.009312093257904053,
+          "local_codes_bytes": 288,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 24,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 324,
+          "local_cold_bytes": 324
+        },
+        {
+          "bits": 7,
+          "relative_l2": 0.00822279732814182,
+          "max_abs_error": 0.004582136869430542,
+          "local_codes_bytes": 336,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 24,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 372,
+          "local_cold_bytes": 372
+        },
+        {
+          "bits": 8,
+          "relative_l2": 0.005273969925197182,
+          "max_abs_error": 0.0022730231285095215,
+          "local_codes_bytes": 384,
+          "local_header_bytes": 12,
+          "local_gain_bytes": 24,
+          "client_decoder_state_bytes": 0,
+          "local_warm_bytes": 420,
+          "local_cold_bytes": 420
+        }
+      ],
+      "baseline_prepared_frames": {
+        "rows": 6,
+        "input_features": 64,
+        "output_features": 32,
+        "ring_wire_bits": 24,
+        "stage_packed_bits": 20,
+        "full_ring_upload_bytes": 1286,
+        "full_ring_reply_bytes": 613,
+        "stage_packed_upload_bytes": 1095,
+        "stage_packed_reply_bytes": 571
+      },
+      "comparisons": {
+        "anchor": [
+          {
+            "candidate": {
+              "bits": 4,
+              "relative_l2": 0.12213419600487346,
+              "max_abs_error": 0.03682421147823334,
+              "local_codes_bytes": 192,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 24,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 228,
+              "local_cold_bytes": 484
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 4,
+                "relative_l2": 0.09568468060879669,
+                "max_abs_error": 0.04123929142951965,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              },
+              "best_within_cold_budget": {
+                "bits": 8,
+                "relative_l2": 0.005273969925197182,
+                "max_abs_error": 0.0022730231285095215,
+                "local_codes_bytes": 384,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 420,
+                "local_cold_bytes": 420
+              },
+              "smallest_at_relative_l2": {
+                "bits": 4,
+                "relative_l2": 0.09568468060879669,
+                "max_abs_error": 0.04123929142951965,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 5,
+                "relative_l2": 0.03453575138203339,
+                "max_abs_error": 0.019244998693466187,
+                "local_codes_bytes": 240,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 276,
+                "local_cold_bytes": 276
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 6,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 1286,
+              "full_ring_reply_bytes": 613,
+              "stage_packed_upload_bytes": 1095,
+              "stage_packed_reply_bytes": 571
+            }
+          },
+          {
+            "candidate": {
+              "bits": 6,
+              "relative_l2": 0.025180341398682096,
+              "max_abs_error": 0.008591488003730774,
+              "local_codes_bytes": 288,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 24,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 324,
+              "local_cold_bytes": 580
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 6,
+                "relative_l2": 0.02160620697710636,
+                "max_abs_error": 0.009312093257904053,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              },
+              "best_within_cold_budget": {
+                "bits": 8,
+                "relative_l2": 0.005273969925197182,
+                "max_abs_error": 0.0022730231285095215,
+                "local_codes_bytes": 384,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 420,
+                "local_cold_bytes": 420
+              },
+              "smallest_at_relative_l2": {
+                "bits": 6,
+                "relative_l2": 0.02160620697710636,
+                "max_abs_error": 0.009312093257904053,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 7,
+                "relative_l2": 0.00822279732814182,
+                "max_abs_error": 0.004582136869430542,
+                "local_codes_bytes": 336,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 372,
+                "local_cold_bytes": 372
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 6,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 1286,
+              "full_ring_reply_bytes": 613,
+              "stage_packed_upload_bytes": 1095,
+              "stage_packed_reply_bytes": 571
+            }
+          }
+        ],
+        "rotation": [
+          {
+            "candidate": {
+              "bits": 4,
+              "relative_l2": 0.0916266303239483,
+              "max_abs_error": 0.04846937209367752,
+              "local_codes_bytes": 192,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 24,
+              "client_decoder_state_bytes": 0,
+              "local_warm_bytes": 228,
+              "local_cold_bytes": 228
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 4,
+                "relative_l2": 0.09568468060879669,
+                "max_abs_error": 0.04123929142951965,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              },
+              "best_within_cold_budget": {
+                "bits": 4,
+                "relative_l2": 0.09568468060879669,
+                "max_abs_error": 0.04123929142951965,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              },
+              "smallest_at_relative_l2": {
+                "bits": 5,
+                "relative_l2": 0.03453575138203339,
+                "max_abs_error": 0.019244998693466187,
+                "local_codes_bytes": 240,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 276,
+                "local_cold_bytes": 276
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 4,
+                "relative_l2": 0.09568468060879669,
+                "max_abs_error": 0.04123929142951965,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 6,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 1286,
+              "full_ring_reply_bytes": 613,
+              "stage_packed_upload_bytes": 1095,
+              "stage_packed_reply_bytes": 571
+            }
+          },
+          {
+            "candidate": {
+              "bits": 6,
+              "relative_l2": 0.02101254971336017,
+              "max_abs_error": 0.01094469428062439,
+              "local_codes_bytes": 288,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 24,
+              "client_decoder_state_bytes": 0,
+              "local_warm_bytes": 324,
+              "local_cold_bytes": 324
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 6,
+                "relative_l2": 0.02160620697710636,
+                "max_abs_error": 0.009312093257904053,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              },
+              "best_within_cold_budget": {
+                "bits": 6,
+                "relative_l2": 0.02160620697710636,
+                "max_abs_error": 0.009312093257904053,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              },
+              "smallest_at_relative_l2": {
+                "bits": 7,
+                "relative_l2": 0.00822279732814182,
+                "max_abs_error": 0.004582136869430542,
+                "local_codes_bytes": 336,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 372,
+                "local_cold_bytes": 372
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 6,
+                "relative_l2": 0.02160620697710636,
+                "max_abs_error": 0.009312093257904053,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 6,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 1286,
+              "full_ring_reply_bytes": 613,
+              "stage_packed_upload_bytes": 1095,
+              "stage_packed_reply_bytes": 571
+            }
+          }
+        ],
+        "anchor_rotation": [
+          {
+            "candidate": {
+              "bits": 4,
+              "relative_l2": 0.10571773799532108,
+              "max_abs_error": 0.057854488492012024,
+              "local_codes_bytes": 192,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 24,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 228,
+              "local_cold_bytes": 484
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 4,
+                "relative_l2": 0.09568468060879669,
+                "max_abs_error": 0.04123929142951965,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              },
+              "best_within_cold_budget": {
+                "bits": 8,
+                "relative_l2": 0.005273969925197182,
+                "max_abs_error": 0.0022730231285095215,
+                "local_codes_bytes": 384,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 420,
+                "local_cold_bytes": 420
+              },
+              "smallest_at_relative_l2": {
+                "bits": 4,
+                "relative_l2": 0.09568468060879669,
+                "max_abs_error": 0.04123929142951965,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 4,
+                "relative_l2": 0.09568468060879669,
+                "max_abs_error": 0.04123929142951965,
+                "local_codes_bytes": 192,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 228,
+                "local_cold_bytes": 228
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 6,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 1286,
+              "full_ring_reply_bytes": 613,
+              "stage_packed_upload_bytes": 1095,
+              "stage_packed_reply_bytes": 571
+            }
+          },
+          {
+            "candidate": {
+              "bits": 6,
+              "relative_l2": 0.024508627735402303,
+              "max_abs_error": 0.01182904839515686,
+              "local_codes_bytes": 288,
+              "local_header_bytes": 12,
+              "local_gain_bytes": 24,
+              "client_decoder_state_bytes": 256,
+              "local_warm_bytes": 324,
+              "local_cold_bytes": 580
+            },
+            "plain_matches": {
+              "equal_warm_payload": {
+                "bits": 6,
+                "relative_l2": 0.02160620697710636,
+                "max_abs_error": 0.009312093257904053,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              },
+              "best_within_cold_budget": {
+                "bits": 8,
+                "relative_l2": 0.005273969925197182,
+                "max_abs_error": 0.0022730231285095215,
+                "local_codes_bytes": 384,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 420,
+                "local_cold_bytes": 420
+              },
+              "smallest_at_relative_l2": {
+                "bits": 6,
+                "relative_l2": 0.02160620697710636,
+                "max_abs_error": 0.009312093257904053,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              },
+              "smallest_at_max_abs_error": {
+                "bits": 6,
+                "relative_l2": 0.02160620697710636,
+                "max_abs_error": 0.009312093257904053,
+                "local_codes_bytes": 288,
+                "local_header_bytes": 12,
+                "local_gain_bytes": 24,
+                "client_decoder_state_bytes": 0,
+                "local_warm_bytes": 324,
+                "local_cold_bytes": 324
+              }
+            },
+            "reconstructed_prepared_frames": {
+              "rows": 6,
+              "input_features": 64,
+              "output_features": 32,
+              "ring_wire_bits": 24,
+              "stage_packed_bits": 20,
+              "full_ring_upload_bytes": 1286,
+              "full_ring_reply_bytes": 613,
+              "stage_packed_upload_bytes": 1095,
+              "stage_packed_reply_bytes": 571
+            }
+          }
+        ]
+      }
+    }
+  },
+  "selectable": false,
+  "compatible_flow": "decode entirely at the client before standard Q8 quantization and protection",
+  "provider_visibility": "No provider receives tokens, embeddings, gains, plaintext activations, sparse indices, codec state or packet lengths dependent on private data from this codec. The original stage geometry is held fixed in this screen; no provider is contacted.",
+  "protected_measurement_scope": "Actual serialized prepared-stage upload/reply frames, local toy geometry, fixed server timing. No HTTP/TCP/TLS, inventory/correction traffic, measured WAN or end-to-end inference.",
+  "protected_frame_savings_bytes": 0,
+  "quality_scope": "Activation proxies only; no checkpoint trajectory, downstream quality, latency, or changed protected protocol was evaluated. No serving timing/length privacy claim."
+}
