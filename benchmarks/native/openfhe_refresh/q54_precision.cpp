@@ -4,7 +4,12 @@
 #include "provider_probe.cpp"
 
 namespace {
-void measure(std::istream& input, bool wide, bool composed) {
+void measure(std::istream& input, const std::string& arm) {
+    const bool compact = arm == "compact48";
+    const bool wide = compact || arm == "composed48";
+    const bool composed = arm != "direct42";
+    const auto basis = compact ? RotationBasis::Compact :
+                       composed ? RotationBasis::Composed : RotationBasis::Standard;
     const RefreshProfile profile = wide ? RefreshProfile{FLEXIBLEAUTO, 60, 48, 3, 69}
                                         : continuation_extra_tower_profile;
     auto context = refresh_context(profile, composed_ring, refresh_slots, HEStd_128_classic, q54_source_towers);
@@ -13,8 +18,11 @@ void measure(std::istream& input, bool wide, bool composed) {
     context->Enable(KEYSWITCH);
     context->Enable(LEVELEDSHE);
     context->Enable(ADVANCEDSHE);
-    const std::vector<int32_t> rotations = composed ? std::vector<int32_t>{32, 256, 2048}
-                                                    : std::vector<int32_t>{32, 64, 256, 512, 2048};
+    std::vector<int32_t> rotations{32, 256};
+    if (!compact)
+        rotations.push_back(2048);
+    if (!composed)
+        rotations.insert(rotations.end(), {64, 512});
     std::vector<uint32_t> indices;
     for (auto rotation : rotations)
         indices.push_back(context->FindAutomorphismIndex(rotation));
@@ -36,7 +44,7 @@ void measure(std::istream& input, bool wide, bool composed) {
     for (uint32_t rows : {PackedBlock::max_rows, 1u, 1u}) {
         const auto plan = read_packed_plan(input, context, indices, refresh_slots, 1, {0, 0, false, true, true},
                                            UnaryMode::Continuation, q54_skip_towers, post_mlp_norm_towers,
-                                           0, 114, {static_cast<uint16_t>(composed ? 127 : 121)});
+                                           0, 114, {121, 0, basis});
         std::vector<Ciphertext<DCRTPoly>> tiles(q54_block.tiles());
         for (uint32_t head = 0; head < q54_block.heads; ++head) {
             // Match the product-scale handoff without evaluating upstream attention.
@@ -70,9 +78,10 @@ int main(int argc, char** argv) {
     try {
         require(argc == 3, "expected a precision arm and generated fixture");
         const std::string arm(argv[1]);
-        require(arm == "direct42" || arm == "composed42" || arm == "composed48", "unknown precision arm");
+        require(arm == "direct42" || arm == "composed42" || arm == "composed48" || arm == "compact48",
+                "unknown precision arm");
         std::ifstream input(argv[2], std::ios::binary);
-        measure(input, arm == "composed48", arm != "direct42");
+        measure(input, arm);
         std::cout << "\nPASS " << arm << '\n';
         return 0;
     } catch (const std::exception& e) {

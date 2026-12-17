@@ -28,12 +28,10 @@ def _clear_outputs(data, count):
     return np.array(outputs, dtype="<f8")
 
 
-def test_composed_wire_preserves_all_rows_and_both_heads():
-    fixtures = dict(screen._prepare({"direct.bin", "composed.bin"}))
-    direct = _clear_outputs(fixtures["direct.bin"], 121)
-    composed = _clear_outputs(fixtures["composed.bin"], 127)
-    np.testing.assert_array_equal(direct, composed)
-    report = screen._measurements(composed.tobytes() + b"\n")
+def test_shared_wire_preserves_all_rows_and_both_heads():
+    _, data = next(screen._prepare({"direct.bin"}))
+    direct = _clear_outputs(data, 121)
+    report = screen._measurements(direct.tobytes() + b"\n")
     assert len(report["rms_relative_l2"]) == 6
     assert max(report["residual_l2"]) < 1e-15
     assert report["rms_screen_pass"]

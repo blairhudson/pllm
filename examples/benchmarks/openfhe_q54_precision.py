@@ -1,6 +1,6 @@
 """Local generated Q54 projection and post-RMS precision screen, 4+1+1 rows."""
 
-from struct import pack, unpack_from
+from struct import pack
 
 import numpy as np
 
@@ -30,28 +30,11 @@ def _operands():
     return source, weights, skip, gamma
 
 
-def _compose(records):
-    """Replace 64 and 512 by two half-rotations; remap both SSA operands."""
-    steps, mapped = [], [0]
-    for record in records:
-        op, left, right = unpack_from("<HHH", record)
-        left = mapped[left]
-        if op in (0, 1):
-            right = mapped[right]
-        if op == 5 and right in (64, 512):
-            right //= 2
-            steps.append(pack("<HHH", op, left, right))
-            left = len(steps)
-        steps.append(pack("<HHH", op, left, right) + record[6:])
-        mapped.append(len(steps))
-    return steps
-
-
 def _prepare(needed):
     source, weights, skip, gamma = _operands()
     seed, _ = control.chebyshev_seed(control.REPEATED_CONTROL)
     diagonals = dense_projection_diagonals(weights).astype("<f8").tobytes()
-    phases = []
+    parts = [diagonals]
     start = 0
     for rows in PHASE_ROWS:
         wire, _ = tail._rms_plan(gamma, rows, seed, continuation=True)
@@ -61,13 +44,10 @@ def _prepare(needed):
         # Each 64-feature head repeats across its 128-feature output tile.
         tiles = [np.tile(head, (1, 2)) for head in heads] + [skip[phase]]
         operands = b"".join(control._pack(tile).astype("<f8").tobytes() for tile in tiles)
-        phases.append((tail._q54_fourfold_rms(records), operands))
+        steps = tail._q54_fourfold_rms(records)
+        parts.extend((pack("<H", len(steps)), b"".join(steps), operands))
         start += rows
     for name in sorted(needed):
-        parts = [diagonals]
-        for direct, operands in phases:
-            steps = direct if name == "direct.bin" else _compose(direct)
-            parts.extend((pack("<H", len(steps)), b"".join(steps), operands))
         yield name, b"".join(parts)
 
 
@@ -103,9 +83,8 @@ def _measurements(payload):
 
 
 checks = BenchmarkChecks(
-    checks=tuple(BenchmarkCheck(name, "q54-precision", (fixture,), _measurements) for name, fixture in (
-        ("direct42", "direct.bin"), ("composed42", "composed.bin"), ("composed48", "composed.bin"),
-    )),
+    checks=tuple(BenchmarkCheck(name, "q54-precision", ("direct.bin",), _measurements)
+                 for name in ("direct42", "composed42", "composed48", "compact48")),
     resource_policy=baseline.resource_policy,
     minimum_scratch_disk_bytes=baseline.minimum_scratch_disk_bytes,
     prepare=_prepare,

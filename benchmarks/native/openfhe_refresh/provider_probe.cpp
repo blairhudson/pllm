@@ -1263,9 +1263,24 @@ struct PackedStep {
     std::vector<double> coefficients;
 };
 
+enum class RotationBasis { Standard, Composed, Compact };
+
+constexpr unsigned physical_rotation_count(unsigned rotation, bool continuation,
+                                           RotationBasis basis = RotationBasis::Standard) {
+    if (!continuation) return 1;
+    if (rotation == 16) return 4;
+    if (basis != RotationBasis::Standard) {
+        if (rotation == 64 || rotation == 512) return 2;
+        if (rotation == 1024) return 4;
+        if (rotation == 2048 && basis == RotationBasis::Compact) return 8;
+    }
+    return rotation == 1024 ? 2 : 1;
+}
+
 struct PackedPlan {
     std::vector<PackedStep> steps;
     std::vector<uint32_t> uses;
+    RotationBasis rotation_basis = RotationBasis::Standard;
 };
 
 constexpr uint32_t q54_parity_step = 124, q54_parity_towers = 23, q54_parity_level = 31;
@@ -1404,6 +1419,7 @@ struct Q54ParityRequest {
 struct PackedReadLimits {
     uint16_t exact_operations = 0;
     uint32_t unary_live_towers = 0;
+    RotationBasis rotation_basis = RotationBasis::Standard;
 };
 
 enum class RmsStage : uint8_t { Square = 5, Reduced = 21, PreMask = 113, Masked = 114 };
@@ -1526,7 +1542,7 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
         towers.push_back(PackedBlock::shift_towers);
     }
     const auto inputs = towers.size();
-    PackedPlan plan{{}, std::vector<uint32_t>(inputs + count)};
+    PackedPlan plan{{}, std::vector<uint32_t>(inputs + count), limits.rotation_basis};
     for (uint32_t step_index = 0; step_index < count; ++step_index) {
         const auto op = read_u16(wire);
         const auto left = read_u16(wire);
@@ -1540,8 +1556,7 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
             ++plan.uses[rhs];
         } else if (step.op == PackedOp::Rotate) {
             require(rhs > 0 && rhs < slots, "invalid packed rotation");
-            const auto rotation = block.continuation && rhs == 16 ? 4
-                : (block.continuation && rhs == 1024 ? 512 : rhs);
+            const auto rotation = rhs / physical_rotation_count(rhs, block.continuation, plan.rotation_basis);
             const auto index = context->FindAutomorphismIndex(rotation);
             require(std::find(indices.begin(), indices.end(), index) != indices.end(), "packed rotation needs another key");
         } else {
@@ -1572,10 +1587,6 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
                                                        : "packed output did not reach the refresh entry");
     admit_packed_liveness(plan, towers, inputs, retained_ciphertexts, block, unary, unary_input, held_towers, limits);
     return plan;
-}
-
-unsigned physical_rotation_count(unsigned rotation, bool continuation) {
-    return continuation && rotation == 16 ? 4 : (continuation && rotation == 1024 ? 2 : 1);
 }
 
 enum Operator : uint16_t { Norm, Gate, Up, Silu, Product, Down };
@@ -2235,7 +2246,7 @@ Ciphertext<DCRTPoly> evaluate_packed_plan(const CryptoContext<DCRTPoly>& context
                     }
                     break;
                 }
-                const auto count = physical_rotation_count(step.rhs, continuation);
+                const auto count = physical_rotation_count(step.rhs, continuation, plan.rotation_basis);
                 keys.before(step_index, 0, step.rhs / count);
                 result = parity_site
                     ? parity->claim.rotate(context, parity->lineage, parity->phase, parity->group, parity->head,
@@ -3253,7 +3264,7 @@ pllm::openfhe::KeyCallCursor post_mlp_key_calls(const CryptoContext<DCRTPoly>& c
                 if (step.op == PackedOp::Multiply) {
                     append(op, record, 0, 0);
                 } else if (step.op == PackedOp::Rotate) {
-                    const unsigned repeats = physical_rotation_count(step.rhs, true);
+                    const unsigned repeats = physical_rotation_count(step.rhs, true, plan.rotation_basis);
                     for (uint16_t substep = 0; substep < repeats; ++substep) {
                         append(op, record, substep, step.rhs / repeats);
                     }
