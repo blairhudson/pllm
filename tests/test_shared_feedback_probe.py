@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from pllm.deployment.network import LinkConditions
-from pllm.metrics.shared_feedback_probe import _feedback_arm, _feedback_fixture, _oracle
+from pllm.metrics.shared_feedback_probe import _feedback_arm, _feedback_fixture, _oracle, run_shared_feedback_probe
 from pllm.runtime.shared_layer import NetworkSharedLayer
 from pllm.runtime.shared_mpc import SharedMPCError
 from pllm.runtime.shared_party import SharedComputeParty
@@ -34,6 +34,19 @@ async def test_branch_commit_matches_serial_tokens_and_both_layers_including_tie
     assert serial["kv_sha256"] == tree["kv_sha256"]
     assert tree["dependent_duplex_rounds"] < serial["dependent_duplex_rounds"]
     assert tree["material_per_party"]["body_bytes"] > serial["material_per_party"]["body_bytes"]
+
+
+@pytest.mark.asyncio
+async def test_reduced_round_feedback_matches_serial_replay_and_both_caches():
+    report = await run_shared_feedback_probe(rtt_ms=1, compare_rounds=True)
+    steps = [arm["steps"][0] for arm in report["arms"]]
+    assert all(s["tokens"] == [0, 1] and s["kv_words"] == 16 for s in steps)
+    assert len({s["kv_sha256"] for s in steps}) == 1
+    assert [s["dependent_duplex_rounds"] for s in steps] == [554, 278, 348, 181]
+    for before, after in zip(steps[:2], steps[2:], strict=True):
+        assert after["rows_per_layer"] == before["rows_per_layer"]
+        assert after["material_per_party"]["body_bytes"] > before["material_per_party"]["body_bytes"]
+        assert sum(after["directed_tcp_bytes"]) < sum(before["directed_tcp_bytes"])
 
 
 def test_feedback_rejects_invalid_cross_layer_bound_and_out_of_range_embedding():

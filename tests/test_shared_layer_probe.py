@@ -33,6 +33,21 @@ async def test_layer_keeps_oracle_parity_across_residency_batching_and_carry_met
     assert sum(hybrid["directed_tcp_bytes"]) < sum(batched["directed_tcp_bytes"])
 
 
+@pytest.mark.asyncio
+async def test_round_reductions_preserve_rows_and_charge_packed_carries_per_lane():
+    report = await run_shared_layer_probe(rtt_ms=1, compare_rounds=True)
+    for index, (rounds, extra_lanes) in enumerate([([136, 132, 112, 90], 36), ([136, 130, 110, 88], 12)]):
+        steps = [arm["steps"][index] for arm in report["arms"]]
+        assert len({s["last_row_sha256"] for s in steps}) == 1
+        assert [s["dependent_duplex_rounds"] for s in steps] == rounds
+        baseline, reduced, tree, staircase = [s["material_per_party"] for s in steps]
+        assert reduced["body_bytes"] < baseline["body_bytes"]
+        assert tree["carry_triples"] == reduced["carry_triples"] + extra_lanes
+        assert tree["body_bytes"] == reduced["body_bytes"] + 24 * extra_lanes
+        assert staircase["body_bytes"] > tree["body_bytes"]
+        assert sum(steps[-1]["directed_tcp_bytes"]) < sum(steps[0]["directed_tcp_bytes"])
+
+
 def test_layer_rejects_incompatible_geometry_and_out_of_capacity_steps():
     plan, _ = _fixture(True)
     with pytest.raises(SharedMPCError, match="geometry"):

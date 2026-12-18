@@ -2,6 +2,7 @@
 
 ```sh
 PYTHONPATH=python uv run --no-sync python -m examples.benchmarks.client_light_shared_layer --rtt-ms 30
+PYTHONPATH=python uv run --no-sync python -m examples.benchmarks.client_light_shared_layer --compare-rounds --rtt-ms 30
 PYTHONPATH=python uv run --no-sync python -m pytest -q tests/test_shared_layer_probe.py tests/test_wan_exchange.py
 ```
 
@@ -32,6 +33,37 @@ shifts use short FSS comparisons. At 15 ms per simultaneous exchange the
 **propagation floor is 2.04 s** for one layer, including 1.20 s for attention
 alone. Even removing all attention waits leaves 0.84 s. A faster dealer alone
 cannot reach one token/s across multiple layers.
+
+## Reducing dependent exchanges
+
+[Matched follow-up](rounds-rtt30.json) at the same 30 ms RTT and enforced
+100/40 Mbps per party. All arms use resident KV, batched gate/up and
+[tree expansion of comparison keys](../dpf-expansion/README.md). The first
+row remeasures the previous hybrid schedule with that faster preparation.
+Each subsequent row adds one change. Times exclude the handshake.
+
+| Cumulative arm | Prefill exchanges | Decode exchanges | Decode online (s) | Decode local prep (s) | Decode TCP bytes each way | Decode fresh bytes/party |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hybrid | 136 | 136 | 2.344 | 0.216 | 35,223 | 28,682 |
+| + reduced attention | 132 | 130 | 2.217 | 0.213 | 33,745 | 26,862 |
+| + tree carries | 112 | 110 | 1.890 | 0.214 | 28,441 | 27,150 |
+| + staircase RMSNorm | 90 | 88 | 1.498 | 0.281 | 24,136 | 32,959 |
+
+- Attention combines consecutive half-square floors and uses the public
+  initial reciprocal directly. Savings depend on the causal positions.
+- Each 16-bit floor reduces its eight upper borrow steps in four batches
+  (4, 3, 1, 1 products per lane). Five such floors save 20 exchanges at
+  the cost of 12 extra decode triples per party. Fewer frame headers more
+  than offset the extra openings at this width.
+- Each RMSNorm drops from 21 to 10 exchanges by comparing against all
+  change points of the same integer Newton result in parallel. This costs
+  extra comparison keys. The method requires a public sum bound at most
+  1,023 and at most 16,384 comparison elements.
+
+All arms matched every output and KV word. Online decode fell 36.1% while
+fresh bytes rose 14.9%. Attention still takes 54 of 88 exchanges; the
+two norms take 20 and the MLP and projections take 14. Propagation alone
+costs **1.32 s** per decode row at this RTT.
 
 ## Scope and checks
 

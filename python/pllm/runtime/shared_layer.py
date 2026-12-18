@@ -23,6 +23,7 @@ class SharedLayerPlan:
     input_bound: int
     capacity: int
     batch_gate_up: bool
+    staircase_norm: bool = False
 
     def __post_init__(self):
         a = self.attention
@@ -34,7 +35,7 @@ class SharedLayerPlan:
             or self.before_attention.scale != a.scale or self.before_mlp.scale != a.scale
             or type(self.capacity) is not int or not 1 <= self.capacity <= a.probability_scale
             or type(self.input_bound) is not int or self.input_bound <= 0
-            or type(self.batch_gate_up) is not bool
+            or type(self.batch_gate_up) is not bool or type(self.staircase_norm) is not bool
         ):
             raise SharedMPCError("shared layer scales, geometry or bounds disagree")
         if self.batch_gate_up and self.mlp.gate_matrix.scale != self.mlp.up_matrix.scale:
@@ -71,11 +72,12 @@ class SharedLayerPlan:
 
         def norm(name, approximation, bound):
             floors.extend(approximation.exact_truncation_schedule(
-                shape, bound, prefix=name, refine_inverse=True,
+                shape, bound, prefix=name, refine_inverse=True, staircase=self.staircase_norm,
             ))
             products[f"{name}.square"] = products[f"{name}.normalize"] = shape
-            for stage in ("square", "statistic", "update"):
-                products[f"{name}.newton_{stage}"] = (*rows, 1)
+            if not self.staircase_norm:
+                for stage in ("square", "statistic", "update"):
+                    products[f"{name}.newton_{stage}"] = (*rows, 1)
 
         def projection(name, matrix, count=1):
             if matrix.scale > 1:
@@ -136,6 +138,7 @@ class NetworkSharedLayer:
             normalized, attended, residual, mlp_bound = plan.bounds
             x = await NetworkSharedRMSNorm(
                 party, plan.before_attention, prefix=f"{base}.pre", refine_inverse=True,
+                staircase=plan.staircase_norm,
             ).run(hidden, signed_bound=plan.input_bound)
             heads = await self.attention.run(x, position=position, hidden_bound=normalized)
             merged = SharedTensor(
@@ -149,6 +152,7 @@ class NetworkSharedLayer:
             skip = party.runtime.add(hidden, projected, f"{base}.skip")
             x = await NetworkSharedRMSNorm(
                 party, plan.before_mlp, prefix=f"{base}.post", refine_inverse=True,
+                staircase=plan.staircase_norm,
             ).run(skip, signed_bound=residual)
             delta = await NetworkSharedMLP(party, plan.mlp, prefix=f"{base}.mlp").run(
                 x, hidden_bound=mlp_bound, batch_gate_up=plan.batch_gate_up,

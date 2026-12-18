@@ -22,7 +22,7 @@ from pllm.runtime.shared_mpc import (
     SharedMPCError, reconstruct,
 )
 from pllm.runtime.shared_norm import RMSNormApproximation
-from pllm.runtime.shared_norm_probe import exact_probe_schedule, norm_oracle, prepare_exact_probe
+from pllm.runtime.shared_norm_probe import exact_probe_schedule, norm_oracle, party_truncation, prepare_exact_probe
 from pllm.runtime.shared_party import LocalPreprocessingInventory, SharedComputeParty
 from pllm.runtime.shared_session import SharedPeerConnection, SharedSessionCommitment, SharedSessionState
 
@@ -31,13 +31,13 @@ from .wan import _check_native_sample
 from .wan_exchange import PacedPeerSocket, paced_tcp_pairs
 
 
-def _fixture(batched):
+def _fixture(batched, *, reduced_attention=False, staircase_norm=False):
     norm = RMSNormApproximation(np.array([256, 240, 224, 256]), 352, -96, 256, 256, 256, 384, 0.05)
     qkv = PublicQuantizedMatrix(np.array([
         [3, 1, 0, 0], [0, -2, 1, 1], [-3, 0, 1, 0], [0, 3, 0, -1],
         [3, 0, 1, 0], [1, -3, 0, 0], [-2, 1, 1, 0], [0, 2, 1, -1],
     ], dtype=np.int8), np.ones(8, dtype=np.int64), 16)
-    attention = SharedKVAttentionPlan(qkv, 2, 1, 2, 256, 1 << 16)
+    attention = SharedKVAttentionPlan(qkv, 2, 1, 2, 256, 1 << 16, reduced_rounds=reduced_attention)
     out = PublicQuantizedMatrix(np.array([
         [1, 1, 0, 0], [0, -1, 1, 0], [0, 0, -1, 1], [1, 0, 0, -1],
     ], dtype=np.int8), np.ones(4, dtype=np.int64), 32)
@@ -49,7 +49,7 @@ def _fixture(batched):
                            gate_scale=16, up_scale=16, down_scale=4)
     hidden = np.array([[[78, -58, 45, 66], [-68, -51, -60, -67],
                         [-44, 59, -54, 55], [45, 68, 49, -51]]], dtype=np.int64)
-    return SharedLayerPlan(norm, attention, out, norm, mlp, 80, 4, batched), hidden
+    return SharedLayerPlan(norm, attention, out, norm, mlp, 80, 4, batched, staircase_norm=staircase_norm), hidden
 
 
 def _oracle(plan, hidden, *, check_decode=True):
@@ -78,8 +78,8 @@ def _oracle(plan, hidden, *, check_decode=True):
     return skip + delta, keys, values
 
 
-async def _arm(link, resident, batched, truncation):
-    plan, hidden = _fixture(batched)
+async def _arm(link, resident, batched, truncation, *, reduced_attention=False, staircase_norm=False):
+    plan, hidden = _fixture(batched, reduced_attention=reduced_attention, staircase_norm=staircase_norm)
     expected, keys, values = _oracle(plan, hidden)
     positions = ((0, 3), (3 if resident else 0, 4))
     graph = json.dumps([asdict(plan), positions, truncation], sort_keys=True, default=np.ndarray.tolist)
@@ -110,11 +110,13 @@ async def _arm(link, resident, batched, truncation):
                     last_row_sha256=hashlib.sha256(result[:, -1].astype("<i8").tobytes()).hexdigest())
 
     metrics = await measure_shared_steps(link, graph, schedules, truncation, prepare, execute, verify)
-    return dict(resident=resident, batch_gate_up=batched, truncation=truncation, **metrics)
+    return dict(resident=resident, batch_gate_up=batched, truncation=truncation,
+                reduced_attention=reduced_attention, staircase_norm=staircase_norm, **metrics)
 
 
 async def measure_shared_steps(link, graph, schedules, truncation, prepare, execute, verify):
     """Preissue all steps. Only time online execution; check each step outside its timer."""
+    method = party_truncation(truncation)
     digest = hashlib.sha256(graph.encode()).hexdigest()
     session = uuid4().hex
     dealer = ReferenceDealer(session, opened_element_budget=16_384)
@@ -166,7 +168,7 @@ async def measure_shared_steps(link, graph, schedules, truncation, prepare, exec
             parties = tuple(SharedComputeParty(
                 PartyRuntime(session, i, burn_ledger=PreprocessingBurnLedger(capacity=entries)),
                 peers[i], inventories[i], max_opening_elements=16_384,
-                truncation="exact" if truncation == "beaver" else "fss_lowbits_exact_highbits",
+                truncation=method,
             ) for i in (0, 1))
             try:
                 began = perf_counter()
@@ -210,14 +212,23 @@ async def measure_shared_steps(link, graph, schedules, truncation, prepare, exec
             inventory.cancel()
 
 
-async def run_shared_layer_probe(*, rtt_ms: int = 30) -> dict:
+async def run_shared_layer_probe(*, rtt_ms: int = 30, compare_rounds: bool = False) -> dict:
     """One change per arm, with fresh preprocessing and independent TCP meters."""
     integer(rtt_ms, "rtt_ms", minimum=1, maximum=100)
     link = LinkConditions(latency_ms=rtt_ms / 2)
-    arms = [await _arm(link, *args) for args in (
-        (False, False, "beaver"), (True, False, "beaver"),
-        (True, True, "beaver"), (True, True, "hybrid"),
-    )]
+    if compare_rounds:
+        arms = [
+            await _arm(link, True, True, method, reduced_attention=reduced, staircase_norm=staircase)
+            for method, reduced, staircase in (
+                ("hybrid", False, False), ("hybrid", True, False),
+                ("hybrid_tree", True, False), ("hybrid_tree", True, True),
+            )
+        ]
+    else:
+        arms = [await _arm(link, *args) for args in (
+            (False, False, "beaver"), (True, False, "beaver"),
+            (True, True, "beaver"), (True, True, "hybrid"),
+        )]
     for steps in zip(*(a["steps"] for a in arms), strict=True):
         if len({s["last_row_sha256"] for s in steps}) != 1:
             raise SharedMPCError("layer arms disagree on final row")

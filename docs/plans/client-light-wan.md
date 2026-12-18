@@ -310,6 +310,23 @@ exceeds the two-second budget for two decisions at 1 TPS. Prioritize reducing
 attention and normalization exchanges and measuring issuance capacity before
 widening speculation. Exhaustive branching is a binary control only.
 
+### Reduced-round retest
+
+[Tree expansion](../evidence/client-light/dpf-expansion/README.md) sped up
+local 8-bit DPF preparation 5.12×. With this enabled throughout, the
+[matched layer retest](../evidence/client-light/shared-layer/README.md#reducing-dependent-exchanges)
+cut decode from 136 to 88 exchanges: six saved by attention arithmetic,
+20 by tree carries and 22 by batching RMSNorm comparisons. Online time
+fell from 2.34 to 1.50 s at 30 ms RTT. Attention still consumes 54 exchanges.
+
+For [two-layer binary lookahead](../evidence/client-light/shared-feedback/README.md#reduced-round-follow-up),
+both decisions and all 16 KV words matched. Exchanges fell from 278 to 181,
+online time from 4.77 to 3.12 s and preparation plus online from 6.31 to
+5.29 s. The reduced schedule requires 27% more material. Before scaling
+width, target at least 48 further exchange savings per pair and local
+issuance below two seconds. These are necessary, insufficient conditions
+for sustained 1 TPS at 30 ms RTT.
+
 ### Baseline decision: still open
 
 The SDK's `shared_party` path already exercises party-local inventory burn,

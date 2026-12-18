@@ -30,6 +30,14 @@ from .shared_session import SharedPeerConnection, SharedSessionCommitment, Share
 Truncation = Literal["beaver", "fss", "hybrid", "hybrid_tree"]
 
 
+def party_truncation(method: Truncation) -> str:
+    """Select the party kernel matching the probe's exact schedule."""
+    return {
+        "beaver": "exact", "fss": "fss", "hybrid": "fss_lowbits_exact_highbits",
+        "hybrid_tree": "fss_lowbits_tree_highbits",
+    }[method]
+
+
 @dataclass(frozen=True, slots=True)
 class NormProbeResult:
     width: int
@@ -284,10 +292,7 @@ async def run_shared_norm_probe(
         material = issued[0]
         inputs = dealer.split(rows, "norm.input", scale=approximation.scale)
         preparation_seconds = perf_counter() - start
-        method = {
-            "beaver": "exact", "fss": "fss", "hybrid": "fss_lowbits_exact_highbits",
-            "hybrid_tree": "fss_lowbits_tree_highbits",
-        }[truncation]
+        method = party_truncation(truncation)
         max_opening_elements = max(math.prod(dims) for dims in (shape, *carries.values()))
         parties = tuple(SharedComputeParty(
             PartyRuntime(session, i, burn_ledger=PreprocessingBurnLedger(capacity=entries)),

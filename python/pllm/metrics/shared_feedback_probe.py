@@ -17,8 +17,8 @@ from pllm.runtime.shared_mpc import SharedMPCError, reconstruct
 from .shared_layer_probe import _fixture, _oracle, measure_shared_steps
 
 
-def _feedback_fixture():
-    base, rows = _fixture(True)
+def _feedback_fixture(*, reduced_rounds=False):
+    base, rows = _fixture(True, reduced_attention=reduced_rounds, staircase_norm=reduced_rounds)
     first = replace(base, capacity=2, mlp=replace(base.mlp, down_scale=128))
     second = replace(base, capacity=2, input_bound=first.output_bound,
                      mlp=replace(base.mlp, gate_scale=32, up_scale=32))
@@ -78,13 +78,18 @@ async def _feedback_arm(link, plan, prompt, parallel, truncation="hybrid"):
     return dict(parallel=parallel, truncation=truncation, **metrics)
 
 
-async def run_shared_feedback_probe(*, rtt_ms: int = 30) -> dict:
+async def run_shared_feedback_probe(*, rtt_ms: int = 30, compare_rounds: bool = False) -> dict:
     integer(rtt_ms, "rtt_ms", minimum=1, maximum=100)
     link = LinkConditions(latency_ms=rtt_ms / 2)
-    plan, prompt = _feedback_fixture()
-    arms = [await _feedback_arm(link, plan, prompt, parallel) for parallel in (False, True)]
-    serial, parallel = [a["steps"][0] for a in arms]
-    if any(serial[key] != parallel[key] for key in ("tokens", "kv_sha256")):
+    arms = []
+    for reduced in ((False, True) if compare_rounds else (False,)):
+        plan, prompt = _feedback_fixture(reduced_rounds=reduced)
+        method = "hybrid_tree" if reduced else "hybrid"
+        for parallel in (False, True):
+            arm = await _feedback_arm(link, plan, prompt, parallel, method)
+            arms.append(dict(reduced_attention=reduced, staircase_norm=reduced, **arm))
+    if any(arm["steps"][0][key] != arms[0]["steps"][0][key]
+           for arm in arms[1:] for key in ("tokens", "kv_sha256")):
         raise SharedMPCError("feedback arms disagree")
     return dict(schema="pllm.shared_feedback_probe.v1", rtt_ms=rtt_ms, conditions=BENCHMARK_WAN.to_spec(),
                 scope="generated two-layer width-four binary decoder, local dealer, paced peer TCP only",

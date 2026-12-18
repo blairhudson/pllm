@@ -2,6 +2,7 @@
 
 ```sh
 PYTHONPATH=python uv run --no-sync python -m examples.benchmarks.client_light_shared_feedback --rtt-ms 30
+PYTHONPATH=python uv run --no-sync python -m examples.benchmarks.client_light_shared_feedback --compare-rounds --rtt-ms 30
 PYTHONPATH=python uv run --no-sync python -m pytest -q tests/test_shared_feedback_probe.py tests/test_shared_layer_probe.py
 ```
 
@@ -26,6 +27,29 @@ At 15 ms one-way propagation, 278 sequential duplex exchanges alone cost
 4.17 s. For two decisions in two seconds, even free compute and serialization
 allow at most 133 exchanges. Preparation also has to keep up: this local
 dealer took 7.91 s for the pair. Neither budget supports sustained 1 TPS.
+
+## Reduced-round follow-up
+
+[Matched follow-up](rounds-rtt30.json) repeats both schedules on the same
+30 ms RTT, enforced 100/40 Mbps profile. All four arms use
+[faster local key expansion](../dpf-expansion/README.md). Reduced arms add
+[attention simplification, tree carries and staircase RMSNorm](../shared-layer/README.md#reducing-dependent-exchanges).
+All returned `[0, 1]` and the same 16 KV words. Times exclude the handshake.
+
+| Two decisions | Exchanges | TCP bytes each way | Fresh bytes/party | Local prep (s) | Online (s) | Prep + online (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Serial | 554 | 141,162 | 94,900 | 0.889 | 9.423 | 10.313 |
+| Lookahead | 278 | 93,182 | 198,800 | 1.548 | 4.767 | 6.314 |
+| Reduced serial | 348 | 92,706 | 120,896 | 1.092 | 5.992 | 7.084 |
+| Reduced lookahead | 181 | 72,915 | 253,168 | 2.172 | 3.116 | 5.288 |
+
+Compared with matched lookahead, reduced lookahead saved 34.6% online
+and 16.3% including preparation, while requiring 27.3% more fresh bytes.
+The pair achieved 0.64 decisions/s online or 0.38 including local issuance.
+These are single-pair rates. Even with perfect overlap, both the **2.715 s**
+propagation floor and the measured 2.172 s of local preparation exceed the
+two-second budget. At least 48 more exchanges must go before 1 TPS is
+possible at this RTT, even ignoring computation and serialization.
 
 ## What was verified
 
