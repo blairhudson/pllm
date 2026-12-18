@@ -5,26 +5,27 @@ from __future__ import annotations
 import numpy as np
 
 from .shared_attention import NetworkSharedAttention, SharedKVAttentionPlan, SharedKVCache, _local_tensor
+from .shared_attention_reuse import PREFIX_ROWS, PrefixAttentionRows
 from .shared_mpc import SharedMPCError, SharedTensor
 from .shared_party import SharedComputeParty
 from .shared_session import SessionStatus
 
 
-PREFIX_ROWS = (1, 3)
-
-
 class NetworkSharedPrefixAttention:
-    """Project three rows once; use the regular two-branch causal attention."""
+    """Project three rows once; optionally reuse causal attention on the common row."""
 
     def __init__(
         self, party: SharedComputeParty, plan: SharedKVAttentionPlan, *, prefix: str,
-        maximum_tokens: int | None = None,
+        maximum_tokens: int | None = None, reuse_attention: bool = False,
     ):
         if not prefix or (maximum_tokens is not None and (
             type(maximum_tokens) is not int or not 2 <= maximum_tokens <= plan.probability_scale
         )):
             raise SharedMPCError("shared prefix attention identity or capacity is invalid")
+        if type(reuse_attention) is not bool or (reuse_attention and party.truncation_method == "probabilistic"):
+            raise SharedMPCError("shared prefix attention reuse requires exact truncation")
         self.party, self.plan, self.prefix = party, plan, prefix
+        self.reuse_attention = reuse_attention
         self.projected_rows = 0
         self._pending: tuple[SharedTensor, SharedTensor] | None = None
         self._cache = None if maximum_tokens is None else SharedKVCache(
@@ -144,13 +145,26 @@ class NetworkSharedPrefixAttention:
             key_tile_size=plan.key_tile_size, reduced_rounds=plan.reduced_rounds,
             reciprocal_method=plan.reciprocal_method, score_method=plan.score_method,
         )
-        output = await attention.run(
-            expand(query), expand(key, previous_key), expand(value, previous_value),
-            query_bound=bound, key_bound=kv_bound, value_bound=kv_bound,
-        )
+        if self.reuse_attention:
+            layout = PrefixAttentionRows(position + 2)
+
+            def per_query(tensor, history):
+                rows = layout.expand_kv(tensor.values, None if history is None else history.values)
+                return _local_tensor(tensor, tensor.tensor_id, rows)
+
+            output = await attention.run(
+                query, per_query(key, previous_key), per_query(value, previous_value),
+                query_bound=bound, key_bound=kv_bound, value_bound=kv_bound, prefix_rows=layout,
+            )
+        else:
+            output = await attention.run(
+                expand(query), expand(key, previous_key), expand(value, previous_value),
+                query_bound=bound, key_bound=kv_bound, value_bound=kv_bound,
+            )
+            rows = output.values
+            compact = np.stack((rows[0, :, 0], rows[0, :, 1], rows[1, :, 1]), axis=1)[None]
+            output = _local_tensor(output, output.tensor_id, compact)
         self._require_active()
         self._kv_bound = kv_bound
         self._pending = key, value
-        rows = output.values
-        compact = np.stack((rows[0, :, 0], rows[0, :, 1], rows[1, :, 1]), axis=1)[None]
-        return _local_tensor(output, output.tensor_id, compact)
+        return output

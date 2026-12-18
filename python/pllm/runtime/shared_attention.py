@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .shared_attention_reuse import PREFIX_ROWS, PrefixAttentionRows
 from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor, _bounded_elements
 from .shared_party import SharedComputeParty
 from .shared_reciprocal import ReciprocalLookup, check_signed_gap
@@ -151,7 +152,12 @@ class _ScoreBounds:
     def lookup(
         self, *, batch: int, heads: int, query_tokens: int, key_tokens: int, width: int,
         key_tile_size: int, scale: int, probability_scale: int, value_bound: int,
+        prefix_rows: PrefixAttentionRows | None = None,
     ) -> ReciprocalLookup:
+        if prefix_rows is not None:
+            # Certify the original two-lane envelope, including the public
+            # Newton initializer at key_tokens - 1 and all admission limits.
+            batch, query_tokens = 2, 2
         if not 0 < query_tokens <= key_tokens <= probability_scale or min(batch, heads, width) <= 0:
             raise SharedMPCError("reciprocal lookup attention geometry is invalid")
         if self.score > scale // 2:
@@ -172,11 +178,28 @@ class _ScoreBounds:
         # the original and fused half-square schedules.
         low = ((-self.raw // scale) * self.coefficient) // scale
         high = ((self.raw // scale) * self.coefficient) // scale
-        return ReciprocalLookup.build(
+        lookup = ReciprocalLookup.build(
             batch=batch, heads=heads, query_tokens=query_tokens, key_tokens=key_tokens,
             scale=scale, probability_scale=probability_scale, exponential_bound=self.exponential,
             offset_min=low + low**2 // (2 * scale), offset_max=high + high**2 // (2 * scale),
         )
+        return lookup if prefix_rows is None else prefix_rows.reciprocal(lookup)
+
+
+def _score_lookup(
+    shape: tuple[int, int, int, int], scale: int, bounds: _ScoreBounds,
+    method: str, prefix_rows: PrefixAttentionRows | None,
+) -> ScoreLookup:
+    if prefix_rows is not None:
+        # One synthetic lookup row covers exactly the public visible positions.
+        shape = (*shape[:2], 1, shape[2] * shape[3] - 1)
+    return ScoreLookup(shape, scale, bounds.coefficient, bounds.raw, method)
+
+
+def _key_rows(values: np.ndarray, start: int, stop: int, shape: tuple[int, ...]) -> np.ndarray:
+    if values.ndim == 4:
+        values = values[:, :, None]
+    return np.broadcast_to(values[..., start:stop, :], shape)
 
 
 class NetworkSharedAttention:
@@ -246,17 +269,25 @@ class NetworkSharedAttention:
         query_bound: int,
         key_bound: int,
         value_bound: int,
+        prefix_rows: PrefixAttentionRows | None = None,
     ) -> SharedTensor:
         if query.scale != self.scale or key.scale != self.scale or value.scale != self.scale:
             raise SharedMPCError("attention share scale mismatch")
-        if query.values.ndim != 4 or key.values.ndim != 4 or value.shape != key.shape:
-            raise SharedMPCError("attention shares must be [batch, heads, tokens, width]")
-        if query.shape[0] != key.shape[0] or query.shape[3] != key.shape[3]:
+        if (query.values.ndim != 4 or key.values.ndim != (4 if prefix_rows is None else 5)
+                or value.shape != key.shape):
+            raise SharedMPCError("attention shares must be [batch, heads, tokens, width]"
+                                 " with an extra query axis for reused prefix KV")
+        if query.shape[0] != key.shape[0] or query.shape[3] != key.shape[-1]:
             raise SharedMPCError("attention query and KV shapes are incompatible")
         if min(query_bound, key_bound, value_bound) <= 0:
             raise SharedMPCError("attention signed bounds must be positive")
         batch, heads, query_tokens, width = query.shape
-        key_tokens = key.shape[2]
+        key_tokens = key.shape[-2]
+        if prefix_rows is not None and (
+            (batch, query_tokens) != PREFIX_ROWS or key.shape[2:-1] != (query_tokens, prefix_rows.key_tokens)
+            or self.party.truncation_method == "probabilistic"
+        ):
+            raise SharedMPCError("reused prefix attention requires its three-row geometry and exact truncation")
         if key_tokens > self.probability_scale:
             raise SharedMPCError("attention context exceeds probability precision")
         kv_heads = key.shape[1]
@@ -273,8 +304,8 @@ class NetworkSharedAttention:
             bounds.require_zero_square(self.scale)
         score_table = None
         if self.score_method in _SCORE_LOOKUPS:
-            score_table = ScoreLookup(
-                (batch, heads, query_tokens, key_tokens), self.scale, bounds.coefficient, bounds.raw, self.score_method,
+            score_table = _score_lookup(
+                (batch, heads, query_tokens, key_tokens), self.scale, bounds, self.score_method, prefix_rows,
             )
             score_table.check_peer(self.party, prefix=self.prefix)
         lookup = None
@@ -282,7 +313,7 @@ class NetworkSharedAttention:
             lookup = bounds.lookup(
                 batch=batch, heads=heads, query_tokens=query_tokens, key_tokens=key_tokens, width=width,
                 key_tile_size=self.key_tile_size, scale=self.scale, probability_scale=self.probability_scale,
-                value_bound=value_bound,
+                value_bound=value_bound, prefix_rows=prefix_rows,
             )
             lookup.check_peer(self.party, f"{self.prefix}.inverse_lookup")
         if heads != kv_heads:
@@ -303,7 +334,7 @@ class NetworkSharedAttention:
                 query.values[:, :, :, None, :],
                 (batch, heads, query_tokens, stop - start, width),
             )
-            k_values = np.broadcast_to(key.values[:, :, None, start:stop, :], q_values.shape)
+            k_values = _key_rows(key.values, start, stop, q_values.shape)
             q_expanded = _local_tensor(query, f"{self.prefix}.query_expanded.{index}", q_values)
             k_expanded = _local_tensor(key, f"{self.prefix}.key_expanded.{index}", k_values)
             products = await self.party.multiply(
@@ -315,13 +346,24 @@ class NetworkSharedAttention:
             f"{self.prefix}.score_sum",
             np.concatenate([chunk.values for chunk in score_chunks], axis=-1),
         )
+        active = None if prefix_rows is None else prefix_rows.active()
         if score_table is None:
-            exponential = await self._polynomial(scores, bounds, bits)
-        else:
+            exponential = await self._polynomial(scores, bounds, bits, active=active)
+        elif active is None:
             exponential = await score_table.evaluate(self.party, scores, prefix=self.prefix)
-        return await self._weighted_sum(exponential, value, bounds, value_bound, lookup)
+        else:
+            packed = _local_tensor(scores, scores.tensor_id, scores.values[..., active][:, :, None])
+            result = await score_table.evaluate(self.party, packed, prefix=self.prefix)
+            values = np.zeros(scores.shape, dtype=np.uint64)
+            values[..., active] = result.values[:, :, 0]
+            exponential = _local_tensor(result, result.tensor_id, values)
+        return await self._weighted_sum(
+            exponential, value, bounds, value_bound, lookup, prefix_rows=prefix_rows,
+        )
 
-    async def _polynomial(self, scores: SharedTensor, bounds: _ScoreBounds, bits: int) -> SharedTensor:
+    async def _polynomial(
+        self, scores: SharedTensor, bounds: _ScoreBounds, bits: int, *, active: np.ndarray | None = None,
+    ) -> SharedTensor:
         runtime = self.party.runtime
         scores = await self.party.truncate(
             scores,
@@ -341,7 +383,8 @@ class NetworkSharedAttention:
         )
         if bounds.score > self.scale // 2:
             raise SharedMPCError("attention score bound exceeds polynomial approximation range")
-        mask = self._causal_mask(*scores.shape[-2:])[None, None, :, :]
+        mask = self._causal_mask(*scores.shape[-2:]) if active is None else active.astype(np.int64)
+        mask = mask[None, None, :, :]
         scores = runtime.mul_public_tensor(scores, mask, f"{self.prefix}.causal_score")
 
         exponential = scores
@@ -377,7 +420,7 @@ class NetworkSharedAttention:
 
     async def _weighted_sum(
         self, exponential: SharedTensor, value: SharedTensor, bounds: _ScoreBounds,
-        value_bound: int, lookup: ReciprocalLookup | None,
+        value_bound: int, lookup: ReciprocalLookup | None, *, prefix_rows: PrefixAttentionRows | None,
     ) -> SharedTensor:
         runtime = self.party.runtime
         bits = self.scale.bit_length() - 1
@@ -385,7 +428,9 @@ class NetworkSharedAttention:
         key_tokens, width = value.shape[-2:]
         denominator = runtime.sum_axis(exponential, -1, f"{self.prefix}.denominator", keepdims=True)
         if lookup is None:
-            inverse = await self._newton_inverse(denominator, bounds.exponential * key_tokens, key_tokens)
+            inverse = await self._newton_inverse(
+                denominator, bounds.exponential * key_tokens, key_tokens, prefix_rows=prefix_rows,
+            )
         else:
             inverse = await lookup.evaluate(self.party, denominator, prefix=self.prefix)
         inverse_bound = 2 * self.probability_scale + 2
@@ -405,9 +450,7 @@ class NetworkSharedAttention:
                 probability.values[..., start:stop, None],
                 (*probability.shape[:-1], stop - start, width),
             )
-            value_values = np.broadcast_to(
-                value.values[:, :, None, start:stop, :], probability_values.shape
-            )
+            value_values = _key_rows(value.values, start, stop, probability_values.shape)
             probability_expanded = _local_tensor(
                 probability, f"{self.prefix}.probability_expanded.{index}", probability_values
             )
@@ -434,13 +477,18 @@ class NetworkSharedAttention:
         )
 
     async def _newton_inverse(
-        self, denominator: SharedTensor, denominator_bound: int, key_tokens: int,
+        self, denominator: SharedTensor, denominator_bound: int, key_tokens: int, *,
+        prefix_rows: PrefixAttentionRows | None,
     ) -> SharedTensor:
         runtime = self.party.runtime
         bits = self.scale.bit_length() - 1
         probability_bits = self.probability_scale.bit_length() - 1
         query_tokens = denominator.shape[2]
+        if prefix_rows is not None:
+            query_tokens = 2
         initial_inverse = self._initial_inverse(past=key_tokens - query_tokens, query_tokens=query_tokens)
+        if prefix_rows is not None:
+            initial_inverse = prefix_rows.initializer(initial_inverse)
         first_product_floor, first_update_floor = (
             _initial_inverse_floors(initial_inverse, self.scale, self.probability_scale)
             if self.reduced_rounds else (True, True)
@@ -545,6 +593,7 @@ class SharedKVAttentionPlan:
     def operations(
         self, prefix: str, *, batch: int, query_tokens: int, key_tokens: int,
         hidden_bound: int | None = None, kv_hidden_bound: int | None = None,
+        reuse_attention: bool = False,
     ) -> tuple[SharedAttentionOperation, ...]:
         """Preparation slots before backend expansion.
 
@@ -555,8 +604,13 @@ class SharedKVAttentionPlan:
             query_tokens <= key_tokens <= self.probability_scale
         ):
             raise ValueError("shared attention step geometry is invalid")
+        if type(reuse_attention) is not bool or (reuse_attention and (batch, query_tokens) != (2, 2)):
+            raise ValueError("attention reuse requires two rows and two branches")
         base = f"{prefix}.{key_tokens}"
         score = (batch, self.query_heads, query_tokens, key_tokens)
+        prefix_rows = PrefixAttentionRows(key_tokens) if reuse_attention else None
+        if prefix_rows is not None:
+            score = (PREFIX_ROWS[0], self.query_heads, PREFIX_ROWS[1], key_tokens)
         scalar = (*score[:-1], 1)
         bits, probability_bits = self.scale.bit_length() - 1, self.probability_scale.bit_length() - 1
         projection_bits = self.projection.scale.bit_length() - 1
@@ -578,13 +632,14 @@ class SharedKVAttentionPlan:
                 lookup = bounds.lookup(
                     batch=batch, heads=self.query_heads, query_tokens=query_tokens, key_tokens=key_tokens,
                     width=self.width, key_tile_size=self.key_tile_size, scale=self.scale,
-                    probability_scale=self.probability_scale, value_bound=kv_bound,
+                    probability_scale=self.probability_scale, value_bound=kv_bound, prefix_rows=prefix_rows,
                 )
         operations = []
         if projection_bits:
             operations.append(SharedAttentionOperation(
                 f"{base}.qkv.truncate",
-                (batch, query_tokens, self.projection.coefficients.shape[0]),
+                (*(PREFIX_ROWS if reuse_attention else (batch, query_tokens)),
+                 self.projection.coefficients.shape[0]),
                 projection_bits,
             ))
 
@@ -598,7 +653,7 @@ class SharedKVAttentionPlan:
         for index, tile in enumerate(tiles):
             append(f"qk.{index}", tile)
         if self.score_method in _SCORE_LOOKUPS:
-            table = ScoreLookup(score, self.scale, bounds.coefficient, bounds.raw, self.score_method)
+            table = _score_lookup(score, self.scale, bounds, self.score_method, prefix_rows)
             operations.extend(SharedAttentionOperation(*slot) for slot in table.exact_truncation_schedule(
                 prefix=f"{base}.attention",
             ))

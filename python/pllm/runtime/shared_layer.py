@@ -27,6 +27,7 @@ class SharedLayerPlan:
     staircase_norm: bool = False
     tight_attention_bound: bool = False
     bounded_probability_mass: bool = False
+    reuse_attention: bool = False
 
     def __post_init__(self):
         a = self.attention
@@ -50,6 +51,8 @@ class SharedLayerPlan:
             and (a.scale < 8 or self.capacity > a.probability_scale // 8 or a.probability_scale > 1 << 52)
         ):
             raise SharedMPCError("bounded probability mass exceeds its fixed-point domain")
+        if type(self.reuse_attention) is not bool:
+            raise SharedMPCError("reuse_attention must be a boolean")
 
     @property
     def bounds(self) -> tuple[int, int, int, int]:
@@ -112,6 +115,7 @@ class SharedLayerPlan:
         norm(f"{base}.pre", self.before_attention, self.input_bound)
         for op in self.attention.operations(
             prefix, batch=batch, query_tokens=stop - start, key_tokens=stop, hidden_bound=normalized,
+            reuse_attention=shared_prefix and self.reuse_attention,
         ):
             if op.shift:
                 dims = op.shape
@@ -158,7 +162,7 @@ class NetworkSharedLayer:
         if shared_prefix:
             self.attention = NetworkSharedPrefixAttention(
                 party, plan.attention, prefix=prefix,
-                maximum_tokens=plan.capacity if resident_prefix else None,
+                maximum_tokens=plan.capacity if resident_prefix else None, reuse_attention=plan.reuse_attention,
             )
         else:
             self.attention = NetworkSharedKVAttention(
