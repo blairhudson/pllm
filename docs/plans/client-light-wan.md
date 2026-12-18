@@ -327,6 +327,22 @@ width, target at least 48 further exchange savings per pair and local
 issuance below two seconds. These are necessary, insufficient conditions
 for sustained 1 TPS at 30 ms RTT.
 
+### Exact lookup and shared-prefix retest
+
+[Resident decode](../evidence/client-light/shared-layer/README.md#exact-reciprocal-lookup)
+fell from 88 to 54 exchanges. On the [two-layer binary fixture](../evidence/client-light/shared-feedback/README.md#integrated-lookup-and-shared-prefix),
+bounded lookup, shared prompt rows and four native expansion workers reached
+111 exchanges, 1.898 s online and 0.170 s local preparation for two decisions
+at 30 ms RTT. Matched native Newton took 3.433 s combined versus 2.068 s
+for this combination. All tokens and selected KV words matched. Cancellation
+and packet compression saved bytes but did not reduce exchanges.
+
+The best pair missed 1 TPS including preparation by 68 ms. Next isolate
+remaining sequential floors and test repeated pairs with fresh inventory
+and continued KV before extrapolating. The 1.665 s propagation floor leaves
+only 335 ms for all other work at 1 TPS without overlap. Neither sustained
+refill nor a trained decoder is qualified.
+
 ### Baseline decision: still open
 
 The SDK's `shared_party` path already exercises party-local inventory burn,

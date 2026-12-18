@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from dataclasses import asdict
+from contextlib import nullcontext
+from dataclasses import asdict, replace
 from math import prod
 from time import perf_counter
 from uuid import uuid4
@@ -15,6 +16,8 @@ import numpy as np
 from pllm.deployment.network import LinkConditions, integer
 from pllm.deployment.wan import BENCHMARK_WAN
 from pllm.runtime.shared_attention import SharedKVAttentionPlan
+from pllm.runtime.shared_compact_prep import CompactPreparationDealer, CompactPrepFormat
+from pllm.runtime.shared_dpf_native import native_point_preparation
 from pllm.runtime.shared_layer import NetworkSharedLayer, SharedLayerPlan
 from pllm.runtime.shared_mlp import SharedMLPWeights
 from pllm.runtime.shared_mpc import (
@@ -78,8 +81,11 @@ def _oracle(plan, hidden, *, check_decode=True):
     return skip + delta, keys, values
 
 
-async def _arm(link, resident, batched, truncation, *, reduced_attention=False, staircase_norm=False):
+async def _arm(link, resident, batched, truncation, *, reduced_attention=False, staircase_norm=False,
+               reciprocal_method="newton", tight_bound=False, native_threads=0):
     plan, hidden = _fixture(batched, reduced_attention=reduced_attention, staircase_norm=staircase_norm)
+    plan = replace(plan, attention=replace(plan.attention, reciprocal_method=reciprocal_method),
+                   tight_attention_bound=tight_bound)
     expected, keys, values = _oracle(plan, hidden)
     positions = ((0, 3), (3 if resident else 0, 4))
     graph = json.dumps([asdict(plan), positions, truncation], sort_keys=True, default=np.ndarray.tolist)
@@ -109,31 +115,69 @@ async def _arm(link, resident, batched, truncation, *, reduced_attention=False, 
         return dict(position=start, context=stop, query_rows=stop - start,
                     last_row_sha256=hashlib.sha256(result[:, -1].astype("<i8").tobytes()).hexdigest())
 
-    metrics = await measure_shared_steps(link, graph, schedules, truncation, prepare, execute, verify)
+    metrics = await measure_shared_steps(link, graph, schedules, truncation, prepare, execute, verify,
+                                         native_threads=native_threads)
     return dict(resident=resident, batch_gate_up=batched, truncation=truncation,
-                reduced_attention=reduced_attention, staircase_norm=staircase_norm, **metrics)
+                reduced_attention=reduced_attention, staircase_norm=staircase_norm,
+                reciprocal_method=reciprocal_method, tight_bound=tight_bound, **metrics)
 
 
-async def measure_shared_steps(link, graph, schedules, truncation, prepare, execute, verify):
+def _prepare_packets(source, encoding, core, carries):
+    """Expand both holder packets locally before opening any online connection."""
+    admission = source.admission
+    packets = source.issue(encoding)
+    try:
+        for i, packet in enumerate(packets):
+            packet.stage(admission.session_id, i)
+        left, right = (packet.prepare_offline() for packet in packets)
+        if left != right or left.point_key_body_bytes != admission.per_party_key_bytes:
+            raise SharedMPCError("packet inventories differ from exact admission")
+        material = dict(
+            masks=admission.total_opened_elements,
+            core_triples=sum(map(prod, core.values())), carry_triples=sum(map(prod, carries.values())),
+            fss_keys=sum(prod(slot.shape) for slot in admission.slots if slot.method != "beaver"),
+            key_bytes=left.point_key_body_bytes, body_bytes=left.array_bytes + left.point_key_body_bytes,
+        )
+        metrics = dict(encoding=asdict(encoding), encoded_bytes=[p.encoded.encoded_bytes for p in packets],
+                       ready_bytes_per_party=left.body_bytes)
+        return tuple(packet.take_inventory() for packet in packets), material, metrics
+    finally:
+        for packet in packets:
+            packet.cancel()
+
+
+async def measure_shared_steps(link, graph, schedules, truncation, prepare, execute, verify, *,
+                               native_threads=0, packet_format: CompactPrepFormat | None = None):
     """Preissue all steps. Only time online execution; check each step outside its timer."""
     method = party_truncation(truncation)
     digest = hashlib.sha256(graph.encode()).hexdigest()
-    session = uuid4().hex
-    dealer = ReferenceDealer(session, opened_element_budget=16_384)
     stages = []
     for floors, core in schedules:
         slots, carries = exact_probe_schedule(floors, truncation)
         stages.append((slots, core, carries))
     all_slots = tuple(slot for slots, _, _ in stages for slot in slots)
     core_bytes = 24 * sum(prod(shape) for _, core, _ in stages for shape in core.values())
-    admission = dealer.admit_exact_session(
-        digest, all_slots, max_key_bytes_per_party=2 << 20,
-        max_material_body_bytes_per_party=(8 << 20) - core_bytes,
-    )
+    packet_source = None
+    if packet_format is None:
+        dealer = ReferenceDealer(uuid4().hex, opened_element_budget=16_384)
+        admission = dealer.admit_exact_session(
+            digest, all_slots, max_key_bytes_per_party=2 << 20,
+            max_material_body_bytes_per_party=(8 << 20) - core_bytes,
+        )
+    else:
+        if len(stages) != 1 or stages[0][1].keys() & stages[0][2].keys():
+            raise SharedMPCError("packet measurement requires one disjoint schedule")
+        slots, core, carries = stages[0]
+        packet_source = CompactPreparationDealer(digest, slots, core | carries)
+        admission = packet_source.admission
+        if (admission.per_party_key_bytes > 2 << 20
+                or admission.per_party_material_body_bytes + core_bytes > 8 << 20):
+            raise SharedMPCError("packet exceeds layer material budget")
+        dealer = ReferenceDealer(admission.session_id)  # input sharing only
+    session = admission.session_id
     entries = sum(len(slots) + len(core) + len(carries) for slots, core, carries in stages)
     rounds = entries + sum(slot.method != "beaver" for slot in all_slots)
-    inventories = tuple(LocalPreprocessingInventory(session, i, capacity=entries,
-                                                   max_fss_key_bytes=2 << 20) for i in (0, 1))
+    inventories = ()
     fingerprints = tuple(hashlib.sha256(role.encode()).hexdigest() for role in ("anchor", "worker"))
     commitment = SharedSessionCommitment(
         session, "shared-layer-probe", digest, digest, digest, fingerprints, rounds, admission.schedule_digest,
@@ -141,24 +185,39 @@ async def measure_shared_steps(link, graph, schedules, truncation, prepare, exec
     try:
         steps = []
         inputs = []
-        for index, (slots, core, carries) in enumerate(stages):
-            began = perf_counter()
-            a, b = prepare_exact_probe(dealer, inventories, slots, core, carries)
-            preparation = perf_counter() - began
-            if a != b:
-                raise SharedMPCError("unequal issued layer material")
-            inputs.append(prepare(dealer, index))
-            steps.append(dict(
-                local_preparation_seconds=preparation, material_per_party=asdict(a),
-                inventory_entries=len(slots) + len(core) + len(carries),
-                dependent_duplex_rounds=len(core) + len(carries) + sum(
-                    1 if slot.method == "beaver" else 2 for slot in slots),
-            ))
+        if packet_source is None:
+            inventories = tuple(LocalPreprocessingInventory(session, i, capacity=entries,
+                                                           max_fss_key_bytes=2 << 20) for i in (0, 1))
+        scope = native_point_preparation(threads=native_threads) if native_threads else nullcontext()
+        with scope:
+            for index, (slots, core, carries) in enumerate(stages):
+                began = perf_counter()
+                if packet_source is None:
+                    a, b = prepare_exact_probe(dealer, inventories, slots, core, carries)
+                    preparation = perf_counter() - began
+                    if a != b:
+                        raise SharedMPCError("unequal issued layer material")
+                    material, packet = asdict(a), None
+                else:
+                    inventories, material, packet = _prepare_packets(packet_source, packet_format, core, carries)
+                    preparation = perf_counter() - began
+                inputs.append(prepare(dealer, index))
+                steps.append(dict(
+                    local_preparation_seconds=preparation, material_per_party=material,
+                    lookup_comparisons=sum(prod(slot.shape) for slot in slots
+                                           if slot.operation_id.endswith(".inverse_lookup")),
+                    inventory_entries=len(slots) + len(core) + len(carries),
+                    dependent_duplex_rounds=len(core) + len(carries) + sum(
+                        1 if slot.method == "beaver" else 2 for slot in slots),
+                ))
+                if packet is not None:
+                    steps[-1]["packet"] = packet
         if (sum(s["material_per_party"]["body_bytes"] for s in steps)
                 != admission.per_party_material_body_bytes + core_bytes):
             raise SharedMPCError("layer material differs from admission")
-        for inventory in inventories:
-            inventory.bind_exact_admission(admission)
+        if packet_source is None:
+            for inventory in inventories:
+                inventory.bind_exact_admission(admission)
         async with paced_tcp_pairs(["worker"], link) as (pairs, network):
             sockets = tuple(PacedPeerSocket(sock) for sock in pairs["anchor", "worker"])
             peers = tuple(SharedPeerConnection(
@@ -202,7 +261,7 @@ async def measure_shared_steps(link, graph, schedules, truncation, prepare, exec
                     "anchor->worker": sockets[0].uploaded_bytes, "worker->anchor": sockets[1].uploaded_bytes,
                 }:
                     raise SharedMPCError("TCP stream ledger differs from layer byte counters")
-                return dict(handshake_seconds=handshake, handshake_bytes=handshake_bytes,
+                return dict(native_threads=native_threads, handshake_seconds=handshake, handshake_bytes=handshake_bytes,
                             steps=steps, wan=sample)
             finally:
                 for peer in peers:
@@ -212,20 +271,31 @@ async def measure_shared_steps(link, graph, schedules, truncation, prepare, exec
             inventory.cancel()
 
 
-async def run_shared_layer_probe(*, rtt_ms: int = 30, compare_rounds: bool = False) -> dict:
+async def run_shared_layer_probe(*, rtt_ms: int = 30, compare_rounds: bool = False,
+                                 compare_lookup: bool = False, native_threads: int = 0) -> dict:
     """One change per arm, with fresh preprocessing and independent TCP meters."""
     integer(rtt_ms, "rtt_ms", minimum=1, maximum=100)
     link = LinkConditions(latency_ms=rtt_ms / 2)
-    if compare_rounds:
+    integer(native_threads, "native_threads", minimum=0, maximum=8)
+    if compare_lookup and compare_rounds:
+        raise ValueError("choose one layer comparison")
+    if compare_lookup:
         arms = [
-            await _arm(link, True, True, method, reduced_attention=reduced, staircase_norm=staircase)
+            await _arm(link, True, True, "hybrid_tree", reduced_attention=True, staircase_norm=True,
+                       reciprocal_method=method, tight_bound=tight, native_threads=native_threads)
+            for method, tight in (("newton", False), ("lookup", False), ("lookup", True))
+        ]
+    elif compare_rounds:
+        arms = [
+            await _arm(link, True, True, method, reduced_attention=reduced, staircase_norm=staircase,
+                       native_threads=native_threads)
             for method, reduced, staircase in (
                 ("hybrid", False, False), ("hybrid", True, False),
                 ("hybrid_tree", True, False), ("hybrid_tree", True, True),
             )
         ]
     else:
-        arms = [await _arm(link, *args) for args in (
+        arms = [await _arm(link, *args, native_threads=native_threads) for args in (
             (False, False, "beaver"), (True, False, "beaver"),
             (True, True, "beaver"), (True, True, "hybrid"),
         )]

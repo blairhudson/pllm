@@ -65,6 +65,32 @@ fresh bytes rose 14.9%. Attention still takes 54 of 88 exchanges; the
 two norms take 20 and the MLP and projections take 14. Propagation alone
 costs **1.32 s** per decode row at this RTT.
 
+## Exact reciprocal lookup
+
+[Matched 30 ms RTT run](lookup-rtt30.json), 100 Mbps down / 40 Mbps up per
+party, four native offline expansion workers. After the
+[native install](../native-prep/README.md#reproduce), run from the checkout:
+
+```sh
+PYTHONPATH=target/native-prep-installed uv run --no-sync python -c 'import pllm,pllm._native,runpy; pllm.__path__.insert(0,"python/pllm"); runpy.run_path("examples/benchmarks/client_light_shared_layer.py",run_name="__main__")' --compare-lookup --native-threads 4 --rtt-ms 30
+```
+
+| Resident decode | Prefill / decode exchanges | Decode lookup comparisons | TCP bytes each way | Fresh bytes/party | Local prep (s) | Online (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Reduced Newton | 90 / 88 | 0 | 24,136 | 32,959 | 0.050 | 1.468 |
+| Lookup | 54 / 54 | 384 | 16,806 | 99,251 | 0.117 | 0.953 |
+| Lookup + tight bound | 54 / 54 | 40 | 13,903 | 30,316 | 0.037 | 0.889 |
+
+Lookup evaluates change points of the same four-step integer reciprocal
+in one comparison batch. It replaces 36 decode exchanges with two. The
+original bound nearly tripled material. Taking the largest absolute refined
+inverse across the public RMSNorm sum domain and rounding magnitudes up at
+both signed floors tightens the normalized input bound from 256 to 80.
+This narrows the denominator interval without inspecting any secret input.
+All prefill and decode outputs and KV words matched the integer reference.
+The [convergence control](../convergence/README.md) found no removable
+Newton steps at the original fixture bounds.
+
 ## Scope and checks
 
 `SharedLayerPlan` combines two Newton RMSNorms, quantized public projections,

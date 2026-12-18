@@ -49,6 +49,26 @@ async def test_reduced_round_feedback_matches_serial_replay_and_both_caches():
         assert sum(after["directed_tcp_bytes"]) < sum(before["directed_tcp_bytes"])
 
 
+@pytest.mark.asyncio
+async def test_lookup_and_compact_packets_preserve_selected_state_and_charge_ready_storage():
+    report = await run_shared_feedback_probe(rtt_ms=1, compare_lookup=True)
+    steps = [arm["steps"][0] for arm in report["arms"]]
+    assert all(s["tokens"] == [0, 1] and s["kv_words"] == 16 for s in steps)
+    assert len({s["kv_sha256"] for s in steps}) == 1
+    newton, lookup, tight, prefix, serial, cancelled, dense, packed = steps
+    assert [s["dependent_duplex_rounds"] for s in steps] == [181, 113, 111, 111, 220, 111, 111, 111]
+    assert [s["lookup_comparisons"] for s in steps] == [0, 2556, 132, 132, 66, 132, 132, 132]
+    assert [s["rows_per_layer"] for s in (tight, prefix, serial)] == [4, 3, 2]
+    sizes = [s["material_per_party"]["body_bytes"] for s in (lookup, newton, tight, prefix, cancelled)]
+    assert all(a > b for a, b in zip(sizes, sizes[1:]))
+    assert sizes[-2] - sizes[-1] == 68 * 4 * 3 * 2 * 2  # lanes × rows × norms × layers
+    for key in ("directed_tcp_bytes", "material_per_party"):
+        assert cancelled[key] == dense[key] == packed[key]
+    a, b = dense["packet"], packed["packet"]
+    assert sum(b["encoded_bytes"]) < sum(a["encoded_bytes"])
+    assert a["ready_bytes_per_party"] == b["ready_bytes_per_party"] > sizes[-1]
+
+
 def test_feedback_rejects_invalid_cross_layer_bound_and_out_of_range_embedding():
     plan, _ = _feedback_fixture()
     first, second = plan.layers

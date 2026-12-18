@@ -51,9 +51,59 @@ propagation floor and the measured 2.172 s of local preparation exceed the
 two-second budget. At least 48 more exchanges must go before 1 TPS is
 possible at this RTT, even ignoring computation and serialization.
 
+## Integrated lookup and shared prefix
+
+[Nine matched arms](lookup-rtt30.json), 30 ms RTT, 100 Mbps down / 40 Mbps
+up per party. Run after the [native install](../native-prep/README.md#reproduce):
+
+```sh
+PYTHONPATH=target/native-prep-installed uv run --no-sync python -c 'import pllm,pllm._native,runpy; pllm.__path__.insert(0,"python/pllm"); runpy.run_path("examples/benchmarks/client_light_shared_feedback.py",run_name="__main__")' --compare-lookup --native-threads 4 --rtt-ms 30
+```
+
+Each row covers one pair of decisions. All use four native expansion workers
+except the Python control. Timing excludes handshake, input sharing, dealer
+delivery and verification. All nine matched `[0, 1]` and all 16 selected KV words.
+
+| Schedule | Exchanges | TCP bytes each way | Fresh bytes/party | Local prep (s) | Online (s) | Sum (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Reduced Newton lookahead | 181 | 72,915 | 253,168 | 0.345 | 3.088 | 3.433 |
+| Lookup | 113 | 63,939 | 711,396 | 1.058 | 1.950 | 3.008 |
+| + tight bound | 111 | 42,399 | 195,156 | 0.253 | 1.870 | 2.123 |
+| + shared prefix | 111 | 39,813 | 161,139 | 0.170 | 1.898 | 2.068 |
+| Tight lookup, serial control | 220 | 53,517 | 93,380 | 0.146 | 3.735 | 3.881 |
+| Shared prefix + cancellation, Python | 111 | 39,813 | 157,875 | 1.096 | 1.878 | 2.974 |
+| Shared prefix + cancellation, native | 111 | 39,813 | 157,875 | 0.189 | 1.927 | 2.116 |
+| Same, dense packets | 111 | 39,813 | 157,875 | 0.192 | 1.913 | 2.105 |
+| Same, seeded + packed | 111 | 39,813 | 157,875 | 0.300 | 1.900 | 2.200 |
+
+- [Exact lookup](../shared-layer/README.md#exact-reciprocal-lookup) saved
+  34 exchanges per layer. Propagating public normalization bounds reduced
+  comparisons from 576 + 1,980 to 60 + 72. Layer two now admits inputs up
+  to 99 and outputs up to 238. The head needs 9 rather than 11 sign bits,
+  saving two more exchanges across the pair.
+- Shared prefix projects and normalizes three rows rather than four. Causal
+  attention still runs two complete branches with fresh correlations.
+  Prompt KV is common, so only nine words need secret selection. Fresh
+  material dropped 17.4%; dependencies stayed identical.
+- [Factor cancellation](../fusion/README.md) removed four shift bits at
+  every RMSNorm weight floor, saving 3,264 bytes per party but no exchanges.
+  On this same schedule [native expansion](../native-prep/README.md) reduced
+  total local issuance time by 5.79× versus Python.
+- [Compression](../compact-prep/README.md) reduced the two encoded packets
+  from 315,898 to 250,145 bytes, saving an estimated 13.2 ms of serialization
+  at 40 Mbps aggregate dealer upload. Local preparation took 108 ms longer.
+  Both formats reached the same 178,911 bytes per party at READY, including
+  expanded tables excluded from the fresh-material column.
+
+Fastest observed sum: **2.068 s**, or **0.967 decisions/s** including local
+preparation (1.054 online). The 111 exchanges impose a 1.665 s propagation
+floor. Single samples do not resolve small timing differences or demonstrate
+sustained throughput. The 100-exchange, 1.75 s online and 1 TPS combined
+targets remain open; the 0.25 s local preparation target was met.
+
 ## What was verified
 
-Both arms use the [shared layer](../shared-layer/README.md) with batched
+Both original arms use the [shared layer](../shared-layer/README.md) with batched
 gate/up and hybrid exact signed floors. Two width-four layers share a single
 peer session and one-use inventory per party. The output share of each first
 layer feeds the second locally, with no conversion or boundary message. The
