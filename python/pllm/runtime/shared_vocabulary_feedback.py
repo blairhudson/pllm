@@ -14,6 +14,7 @@ from .shared_output import SharedOutputHeadParty, TokenShare
 from .shared_party import SharedComputeParty
 from .shared_session import SessionStatus
 from .shared_vocabulary import PrivateVocabularyPlan
+from .shared_vocabulary_compare import FastVocabularyInventory, VocabularyComparison
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -55,8 +56,10 @@ class VocabularyFeedbackPlan:
 
     def graph(self) -> str:
         """Canonical public execution graph for the peer commitment."""
+        fields = dict(layers=tuple(asdict(layer) for layer in self.layers), vocabulary=self.vocabulary.graph_fields(),
+                      head_weight=self.head_weight, decisions=self.decisions)
         return json.dumps(
-            ["pllm.private_vocabulary_feedback.v1", asdict(self)],
+            ["pllm.private_vocabulary_feedback.v1", fields],
             sort_keys=True, separators=(",", ":"), default=np.ndarray.tolist,
         )
 
@@ -75,6 +78,10 @@ class VocabularyFeedbackPlan:
             stages.append((floors, products))
         return stages
 
+    def comparison_schedule(self) -> list[tuple[VocabularyComparison, ...]]:
+        """Supplemental radix FSS slots, grouped by resident decision."""
+        return [self.vocabulary.comparison_slots(f"vocabulary.{stop}") for stop in range(1, self.decisions + 1)]
+
 
 class NetworkVocabularyFeedback:
     """Run the admitted steps in order. Only the first step accepts a prompt."""
@@ -89,6 +96,11 @@ class NetworkVocabularyFeedback:
         try:
             if hashlib.sha256(plan.graph().encode()).hexdigest() != peer.state.commitment.graph_fingerprint:
                 raise SharedMPCError("vocabulary feedback graph differs from peer commitment")
+            if plan.vocabulary.algorithm == "radix_fss":
+                source = party.preprocessing
+                if not isinstance(source, FastVocabularyInventory):
+                    raise SharedMPCError("vocabulary feedback lacks admitted radix FSS comparisons")
+                source.check_comparisons(party, tuple(slot for stage in plan.comparison_schedule() for slot in stage))
             for stop in range(1, plan.decisions + 1):
                 plan.vocabulary.check_move_budget(
                     f"vocabulary.{stop}", session_id=party.runtime.session_id,

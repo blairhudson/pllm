@@ -5,20 +5,28 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from math import prod
+from uuid import uuid4
 
 import numpy as np
 
 from pllm.deployment.network import LinkConditions, integer
 from pllm.deployment.wan import BENCHMARK_WAN
-from pllm.runtime.shared_mpc import SharedMPCError, reconstruct
+from pllm.runtime.shared_dpf_native import native_point_preparation
+from pllm.runtime.shared_mpc import ReferenceDealer, SharedMPCError, reconstruct
+from pllm.runtime.shared_norm_probe import party_truncation
 from pllm.runtime.shared_output import reconstruct_token
+from pllm.runtime.shared_session import SharedSessionCommitment
 from pllm.runtime.shared_vocabulary import PrivateVocabularyPlan
+from pllm.runtime.shared_vocabulary_compare import prepare_fast_vocabulary_steps
 from pllm.runtime.shared_vocabulary_feedback import NetworkVocabularyFeedback, VocabularyFeedbackPlan
 
 from .shared_feedback_probe import _feedback_fixture
-from .shared_layer_probe import _oracle, measure_shared_steps, prepare_shared_steps
+from .shared_layer_probe import (
+    _PreparedSharedSteps, _oracle, execute_shared_steps, measure_shared_steps, prepare_shared_steps,
+)
 
 
 _TRUNCATION = "hybrid_tree"
@@ -82,6 +90,43 @@ def _verify_choice(tokens, embeddings, peers, generation, plan, expected, consum
     return dict(token=token, embedding_sha256=_hash_rows([actual]))
 
 
+async def _measure_vocabulary_steps(
+    link, graph, schedules, comparisons, prepare, execute, verify, *, native_threads,
+):
+    if not any(comparisons):
+        return await measure_shared_steps(
+            link, graph, schedules, _TRUNCATION, prepare, execute, verify, native_threads=native_threads,
+        )
+    digest = hashlib.sha256(graph.encode()).hexdigest()
+    dealer = ReferenceDealer(uuid4().hex, opened_element_budget=16_384)
+    scope = native_point_preparation(threads=native_threads) if native_threads else nullcontext()
+    with scope:
+        admission, inventories, issued = prepare_fast_vocabulary_steps(dealer, digest, schedules, comparisons)
+    try:
+        rounds = sum(step.rounds for step in issued)
+        entries = sum(step.entries for step in issued)
+        fingerprints = tuple(hashlib.sha256(role.encode()).hexdigest() for role in ("anchor", "worker"))
+        commitment = SharedSessionCommitment(
+            dealer.session_id, "shared-layer-probe", digest, digest, digest, fingerprints,
+            rounds, admission.schedule_digest,
+        )
+        steps = [
+            dict(local_preparation_seconds=step.seconds, material_per_party=asdict(step.material),
+                 inventory_entries=step.entries, dependent_duplex_rounds=step.rounds,
+                 vocabulary_comparison_key_bytes=step.comparison_key_bytes,
+                 lookup_comparisons=sum(prod(shape) for name, shape, _ in floors if name.endswith(".inverse_lookup")))
+            for (floors, _), step in zip(schedules, issued, strict=True)
+        ]
+        inputs = [prepare(dealer, index) for index in range(len(steps))]
+        prepared = _PreparedSharedSteps(
+            commitment, entries, party_truncation(_TRUNCATION), native_threads, steps, (inventories, inputs),
+        )
+        return await execute_shared_steps(link, prepared, execute, verify)
+    finally:
+        for inventory in inventories:
+            inventory.cancel()
+
+
 async def measure_vocabulary_selection(
     link: LinkConditions, plan: PrivateVocabularyPlan, logits: np.ndarray, *, native_threads: int = 0,
 ) -> dict:
@@ -91,7 +136,10 @@ async def measure_vocabulary_selection(
         raise SharedMPCError("generated logits violate private vocabulary input contract")
     generation = "vocabulary.1"
     floors, products = plan.schedule(generation)
-    graph = json.dumps(["pllm.private_vocabulary_selection.v1", asdict(plan)], sort_keys=True, default=np.ndarray.tolist)
+    comparisons = plan.comparison_slots(generation)
+    graph = json.dumps(
+        ["pllm.private_vocabulary_selection.v1", plan.graph_fields()], sort_keys=True, default=np.ndarray.tolist,
+    )
     peers = []
 
     def prepare(dealer, _):
@@ -112,13 +160,13 @@ async def measure_vocabulary_selection(
             generation, plan, int(np.argmax(logits[0])), set(),
         )
 
-    measured = await measure_shared_steps(
-        link, graph, [(floors, products)], _TRUNCATION, prepare, execute, verify, native_threads=native_threads,
+    measured = await _measure_vocabulary_steps(
+        link, graph, [(floors, products)], [comparisons], prepare, execute, verify, native_threads=native_threads,
     )
     return dict(
-        arm="selection_signed_extremes", candidates=plan.candidates, width=plan.embeddings.shape[1],
-        logit_bound=plan.logit_bound, comparison_bits=floors[0][2],
-        comparison_elements=sum(prod(shape) for _, shape, _ in floors),
+        arm="selection_signed_extremes", algorithm=plan.algorithm, candidates=plan.candidates,
+        width=plan.embeddings.shape[1], logit_bound=plan.logit_bound,
+        comparison_bits=(2 * plan.logit_bound).bit_length(), comparison_elements=plan.candidates - 1,
         record_move_products=sum(map(prod, products.values())), **measured,
     )
 
@@ -168,13 +216,15 @@ async def measure_vocabulary_feedback(
                     kv_sha256=_hash_rows(cache), **metrics)
 
     try:
-        measured = await measure_shared_steps(
-            link, plan.graph(), plan.schedule(), _TRUNCATION, prepare, execute, verify, native_threads=native_threads,
+        measured = await _measure_vocabulary_steps(
+            link, plan.graph(), plan.schedule(), plan.comparison_schedule(), prepare, execute, verify,
+            native_threads=native_threads,
         )
     finally:
         for runner in runners:
             runner.cancel()
-    return dict(arm="resident_feedback", candidates=plan.vocabulary.candidates, width=plan.head_weight.shape[1],
+    return dict(arm="resident_feedback", algorithm=plan.vocabulary.algorithm,
+                candidates=plan.vocabulary.candidates, width=plan.head_weight.shape[1],
                 logit_bound=plan.vocabulary.logit_bound, decisions=plan.decisions, **measured)
 
 
@@ -209,7 +259,7 @@ def vocabulary_admission_refusals() -> list[dict]:
     return refusals
 
 
-async def run_shared_vocabulary_probe(*, rtt_ms: int = 30, native_threads: int = 0) -> dict:
+async def run_shared_vocabulary_probe(*, rtt_ms: int = 30, native_threads: int = 0, compare_fast: bool = False) -> dict:
     integer(rtt_ms, "rtt_ms", minimum=1, maximum=100)
     integer(native_threads, "native_threads", minimum=0, maximum=8)
     link = LinkConditions(latency_ms=rtt_ms / 2)
@@ -221,10 +271,22 @@ async def run_shared_vocabulary_probe(*, rtt_ms: int = 30, native_threads: int =
         selection = replace(feedback.vocabulary, logit_bound=bound)
         logits = np.full((1, count), -bound, dtype=np.int64)
         logits[0, [1, count - 1]] = bound
-        arms.append(await measure_vocabulary_selection(link, selection, logits, native_threads=native_threads))
-        arms.append(await measure_vocabulary_feedback(link, feedback, prompt, native_threads=native_threads))
+        for algorithm in ("tree", "radix_fss") if compare_fast else ("tree",):
+            arms.append(await measure_vocabulary_selection(
+                link, replace(selection, algorithm=algorithm), logits, native_threads=native_threads,
+            ))
+            arms.append(await measure_vocabulary_feedback(
+                link, replace(feedback, vocabulary=replace(feedback.vocabulary, algorithm=algorithm)), prompt,
+                native_threads=native_threads,
+            ))
+        if compare_fast and count == 256:
+            columns = np.arange(896) % selection.embeddings.shape[1]
+            wide = replace(selection, embeddings=selection.embeddings[:, columns], algorithm="radix_fss")
+            arms.append(await measure_vocabulary_selection(link, wide, logits, native_threads=native_threads))
     return dict(
         schema="pllm.private_vocabulary_probe.v1", rtt_ms=rtt_ms, conditions=BENCHMARK_WAN.to_spec(),
-        scope="generated width-four vocabulary and two-layer decoder, local dealer, paced peer TCP only",
+        scope=("generated width-four vocabulary and two-layer decoder, plus a width-896 fast selection arm"
+               if compare_fast else "generated width-four vocabulary and two-layer decoder")
+        + ", local dealer, paced peer TCP only",
         truncation=_TRUNCATION, refusals=refusals, arms=arms,
     )

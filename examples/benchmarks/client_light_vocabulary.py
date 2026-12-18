@@ -11,6 +11,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rtt-ms", type=int, default=30)
     parser.add_argument("--native-threads", type=int, default=0, help="Native expansion workers (0 uses Python).")
+    parser.add_argument("--compare-fast", action="store_true", help="Add matched radix FSS selection and feedback.")
     args = parser.parse_args()
     print(json.dumps(asyncio.run(run_shared_vocabulary_probe(**vars(args))), indent=2))
 
