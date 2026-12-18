@@ -8,9 +8,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from heapq import heappop, heappush
 from math import prod
+from typing import TYPE_CHECKING
 
 from .shared_compact_fss import arithmetic_key_bytes, packed_point_key_bytes
 from .shared_mpc import ExactSessionSlot, SharedMPCError
+
+if TYPE_CHECKING:
+    from .shared_global import GlobalFloorSchedule
 
 ADAPTIVE_KEY_LIMIT = 2 << 20
 ADAPTIVE_BODY_LIMIT = 8 << 20
@@ -47,17 +51,27 @@ class AdaptiveComparisonPolicy:
 
 
 _POLICY = ContextVar("shared_adaptive_comparison_policy", default=AdaptiveComparisonPolicy())
+_GLOBAL_SCHEDULE: ContextVar[GlobalFloorSchedule | None] = ContextVar("shared_global_floor_schedule", default=None)
 
 
 @contextmanager
-def adaptive_comparison_policy(policy: AdaptiveComparisonPolicy) -> Iterator[None]:
-    """Scope public allocation costs to this SDK experiment or dealer call."""
+def adaptive_comparison_policy(
+    policy: AdaptiveComparisonPolicy, *, global_schedule: GlobalFloorSchedule | None = None,
+) -> Iterator[None]:
+    """Scope public costs and, optionally, whole-request allocation geometry."""
     if type(policy) is not AdaptiveComparisonPolicy:
         raise SharedMPCError("invalid adaptive comparison cost policy")
+    if global_schedule is not None:
+        from .shared_global import GlobalFloorSchedule
+
+        if type(global_schedule) is not GlobalFloorSchedule:
+            raise SharedMPCError("invalid global floor schedule")
     token = _POLICY.set(policy)
+    schedule_token = _GLOBAL_SCHEDULE.set(global_schedule)
     try:
         yield
     finally:
+        _GLOBAL_SCHEDULE.reset(schedule_token)
         _POLICY.reset(token)
 
 
@@ -68,6 +82,10 @@ class _Encoding:
     body: int
     ready: int
     cost_ns: int
+
+    @property
+    def extra_exchange(self) -> int:
+        return int(self.name == "packed")
 
 
 def _encodings(slot: ExactSessionSlot, policy: AdaptiveComparisonPolicy) -> tuple[_Encoding, ...]:
@@ -99,14 +117,35 @@ def allocate_short_floors(
     """Allocate whole slots; each direct slot saves one sequential exchange.
 
     Costs charge issuance, holder preparation, online comparison and dealer
-    delivery. Greedily take estimated savings per share of scarce byte budgets.
-    Reprice alternative encodings for a slot after an upgrade: e.g. a slightly
-    larger dense table might pay for itself after first buying compact DCF.
+    delivery. The default greedily takes estimated savings per share of
+    scarce byte budgets, repricing alternative encodings after an upgrade.
+    A scoped global schedule prioritizes peak then total exchanges.
     """
     policy = _POLICY.get()
     options = {slot.operation_id: _encodings(slot, policy) for slot in slots}
-    choices = {name: min(variants, key=lambda x: (x.keys, x.body, x.cost_ns))
-               for name, variants in options.items()}
+    global_schedule = _GLOBAL_SCHEDULE.get()
+    if global_schedule is not None:
+        from .shared_global import _global_choice
+
+        choices = _global_choice(
+            global_schedule, slots, options, target_bytes=policy.key_target_bytes,
+            reserved_keys=reserved_key_bytes, reserved_body=reserved_body_bytes,
+            max_keys=max_key_bytes, max_body=max_body_bytes,
+        )
+    else:
+        choices = _greedy_choice(
+            options, policy, reserved_key_bytes, reserved_body_bytes, max_key_bytes, max_body_bytes,
+        )
+    compact = {name for name, choice in choices.items() if choice.name == "compact"}
+    packed = {name for name, choice in choices.items() if choice.name == "packed"}
+    return set(choices) - packed, compact, packed
+
+
+def _greedy_choice(options, policy, reserved_key_bytes, reserved_body_bytes, max_key_bytes, max_body_bytes):
+    choices = {
+        name: min(variants, key=lambda x: (x.keys, x.body, x.cost_ns))
+        for name, variants in options.items()
+    }
     base_keys = reserved_key_bytes + sum(x.keys for x in choices.values())
     base_body = reserved_body_bytes + sum(x.body for x in choices.values())
     if base_keys > max_key_bytes or base_body > max_body_bytes:
@@ -137,6 +176,4 @@ def allocate_short_floors(
             body_room -= body
             queue(name, candidate)
 
-    compact = {name for name, choice in choices.items() if choice.name == "compact"}
-    packed = {name for name, choice in choices.items() if choice.name == "packed"}
-    return set(choices) - packed, compact, packed
+    return choices

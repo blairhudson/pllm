@@ -1,0 +1,61 @@
+{
+  "schema": "pllm.shared_global_probe.v1",
+  "decisions": 48,
+  "rtt_ms": 30,
+  "conditions": {
+    "schema": "pllm.wan_conditions.v1",
+    "download_mbps": 100.0,
+    "upload_mbps": 40.0,
+    "parties": [],
+    "role_parties": []
+  },
+  "native_threads": 4,
+  "scope": "generated two-layer width-four binary decoder; SDK paced dealer and peers",
+  "score_method": "fusion",
+  "reciprocal_method": "indexed",
+  "reuse_attention": true,
+  "cap": {
+    "floor_elements": 16384,
+    "key_bytes": 2097152,
+    "body_bytes": 8388608
+  },
+  "targets": {
+    "peak_pair_exchanges": 55,
+    "key_bytes": 1887436,
+    "stretch_key_bytes": 1600000
+  },
+  "public_lower_bounds": {
+    "floor_elements": 28272,
+    "minimum_key_bytes_per_holder": 3688744,
+    "minimum_body_bytes_per_holder": 5384440,
+    "all_direct_key_bytes_per_holder": 6901240,
+    "lookup_key_bytes_per_holder": 2599456,
+    "lookup_body_bytes_per_holder": 2615968
+  },
+  "arms": [
+    {
+      "name": "greedy-default",
+      "key_target_bytes": 2097152,
+      "status": "admission_refused",
+      "error": "score fusion exceeds the aggregate opening, key, or material budget"
+    },
+    {
+      "name": "greedy-1.8-mib",
+      "key_target_bytes": 1887436,
+      "status": "admission_refused",
+      "error": "score fusion exceeds the aggregate opening, key, or material budget"
+    },
+    {
+      "name": "global-1.8-mib",
+      "key_target_bytes": 1887436,
+      "status": "admission_refused",
+      "error": "score fusion exceeds the aggregate opening, key, or material budget"
+    },
+    {
+      "name": "global-1600000",
+      "key_target_bytes": 1600000,
+      "status": "admission_refused",
+      "error": "score fusion exceeds the aggregate opening, key, or material budget"
+    }
+  ]
+}
