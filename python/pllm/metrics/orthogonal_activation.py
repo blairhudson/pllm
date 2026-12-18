@@ -25,7 +25,7 @@ class OrthogonalActivationProbe:
         from pllm.native import MaskedGEMM
         from pllm.runtime.quantization import quantize_weight_per_row, quantize_activation_per_row, dequantize_matmul
         compiled.validate()
-        cohorts = tuple(tuple(ids) for ids in token_cohort)
+        cohorts = tuple(list(ids) for ids in token_cohort)
         if not 1 <= len(cohorts) <= 16 or any(not 1 <= len(ids) <= compiled._plan.prefill["query_sequence"] for ids in cohorts):
             raise ValueError("orthogonal probe requires bounded public token cohorts")
         stages = [s for s in compiled.stage_bindings if s.layer_index is not None]

@@ -50,6 +50,8 @@ def test_wan_choices_compose_through_normal_sdk_and_preserve_outputs(tmp_path, m
             pllm.ExecutionBudget(max_input_tokens=64, max_new_tokens=2, requests=1))
         with build_roles(experiment, engine_threads=1) as roles:
             with roles.client(bundle_cache_dir=tmp_path / f"cache-{enabled}") as client:
+                if topology != "offset":
+                    client.prepare_response("A", 2)
                 response = client.responses.create(input="A", max_output_tokens=2, temperature=0)
                 outputs.append((response.output_text, response.usage))
                 snapshots.append(current.copy())
@@ -58,6 +60,7 @@ def test_wan_choices_compose_through_normal_sdk_and_preserve_outputs(tmp_path, m
                 audit = client.privacy_audit.to_dict()
                 assert audit["plaintext_prompt_bytes_sent"] == audit["plaintext_token_ids_sent"] == 0
                 assert audit["inference_stage_calls"] > 0
+                assert audit["preparation_requests_during_online"] == 0
     assert outputs[0] == outputs[1]
     assert len(snapshots[0]) == len(snapshots[1]) >= 2
     for (left, caches), (right, others) in zip(*snapshots, strict=True):
@@ -88,6 +91,7 @@ def test_duplex_reordered_authenticated_reply_burns_session_before_retry(tmp_pat
         return replies
     monkeypatch.setattr(_Channel, "exchange_many", reorder)
     with build_roles(exp, engine_threads=1) as roles, roles.client(bundle_cache_dir=tmp_path / "cache") as client:
+        client.prepare_response("abc", 2)
         with pytest.raises(Exception, match="ordered session frame"):
             client.responses.create(input="abc", max_output_tokens=2, temperature=0)
         session, first, sequence = captured[0]
@@ -97,6 +101,7 @@ def test_duplex_reordered_authenticated_reply_burns_session_before_retry(tmp_pat
         rejected = client._core.http.post(f"/v1/runtime/sessions/{session}/execute",
             headers=client._core.headers, content=pack_envelope(fresh_frame))
         assert rejected.status_code == 400 and "terminal" in rejected.text
+        client.prepare_response("abc", 2)
         assert client.responses.create(input="abc", max_output_tokens=2, temperature=0).usage.output_tokens == 2
 
 
@@ -117,8 +122,16 @@ def test_wan_choices_use_the_existing_gateway(tmp_path, offset, aggregate):
     experiment = pllm.Experiment("wan-gateway", pipeline, pllm.Deployment.local(root=str(tmp_path)),
         pllm.ExecutionBudget(requests=1, max_input_tokens=64, max_new_tokens=2))
     with build_roles(experiment, engine_threads=1) as roles:
+        if not offset:
+            with roles.client(bundle_cache_dir=tmp_path / "cache") as client:
+                rows = client.prepared_rows_for_response("A", 2)
         with TestClient(roles.gateway_app(local_api_key="wan-local")) as api:
-            response = api.post("/v1/responses", headers={"Authorization": "Bearer wan-local"},
+            headers = {"Authorization": "Bearer wan-local"}
+            if not offset:
+                prepared = api.post("/v1/preprocess", headers=headers, json={"model": roles.model_id, "count": rows})
+                assert prepared.status_code == 200, prepared.text
+                assert prepared.json()["status"] == "ready"
+            response = api.post("/v1/responses", headers=headers,
                 json={"model": roles.model_id, "input": "A", "max_output_tokens": 2, "temperature": 0})
             assert response.status_code == 200, response.text
             assert response.json()["usage"]["output_tokens"] == 2
