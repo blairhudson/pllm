@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from contextlib import nullcontext
-from dataclasses import asdict
+from contextlib import ExitStack, nullcontext
+from dataclasses import asdict, dataclass, replace
 from math import prod
 from time import perf_counter
 from uuid import uuid4
@@ -15,13 +15,17 @@ import numpy as np
 
 from pllm.deployment.network import LinkConditions, integer
 from pllm.deployment.wan import BENCHMARK_WAN
-from pllm.runtime.shared_adaptive import ADAPTIVE_FLOOR_LIMIT, ADAPTIVE_KEY_LIMIT
+from pllm.runtime.shared_adaptive import (
+    ADAPTIVE_FLOOR_LIMIT, ADAPTIVE_KEY_LIMIT, AdaptiveComparisonPolicy, adaptive_comparison_policy,
+)
 from pllm.runtime.shared_compact_prep import CompactPreparationDealer, CompactPrepFormat
 from pllm.runtime.shared_cycle import CyclePhase, SharedCycleStock
 from pllm.runtime.shared_cycle_wide import CycleLookups, packetize_wide_preparation
 from pllm.runtime.shared_dpf_native import native_point_preparation
+from pllm.runtime.shared_global import GlobalFloorSchedule
 from pllm.runtime.shared_mpc import ReferenceDealer, SharedMPCError, reconstruct
 from pllm.runtime.shared_native_arithmetic import NativeArithmeticExecutor
+from pllm.runtime.shared_native_score import NativeScoreExecutor
 from pllm.runtime.shared_norm_probe import exact_probe_schedule, party_truncation
 from pllm.runtime.shared_session import SessionStatus, SharedSessionCommitment
 from pllm.runtime.shared_sustained import NetworkSustainedFeedback
@@ -33,8 +37,30 @@ from .shared_sustained_probe import sustained_fixture, sustained_oracle
 from .wan import _check_native_sample
 from .wan_exchange import PacedPeerSocket, paced_tcp_pairs
 
+
+@dataclass(frozen=True, slots=True)
+class _CycleMethod:
+    allocator: str
+    reciprocal: str = "lookup"
+    score: str = "zero_square"
+    wide_arithmetic: bool = False
+    global_key_target: int | None = None
+
+
 _DEFAULT_METHODS = ("budgeted", "hybrid_tree")
-CYCLE_METHODS = (*_DEFAULT_METHODS, "compact", "adaptive", "indexed", "fused", "compact_fused")
+_METHODS = {
+    name: _CycleMethod(name) for name in (*_DEFAULT_METHODS, "compact", "adaptive")
+} | {
+    "indexed": _CycleMethod("adaptive", "indexed"),
+    "fused": _CycleMethod("adaptive", "indexed", "fusion"),
+    "compact_fused": _CycleMethod("compact", "indexed", "fusion"),
+    "wide_fused": _CycleMethod("adaptive", "indexed", "fusion", wide_arithmetic=True),
+    "global_fused": _CycleMethod("adaptive", "indexed", "fusion", global_key_target=1_600_000),
+    "global_wide_fused": _CycleMethod("adaptive", "indexed", "fusion", True, 1_600_000),
+    "global_full_fused": _CycleMethod("adaptive", "indexed", "fusion", global_key_target=ADAPTIVE_KEY_LIMIT),
+    "global_full_wide_fused": _CycleMethod("adaptive", "indexed", "fusion", True, ADAPTIVE_KEY_LIMIT),
+}
+CYCLE_METHODS = tuple(_METHODS)
 _PEER_ROLES = ("anchor", "worker")
 _DELIVERY_ROLES = ("party-0", "party-1")
 
@@ -107,12 +133,23 @@ def _stock_packets(digest, stages):
 
 def _wide_packets(digest, stages, *, method, lookups=None):
     opened, keys, body = lookups.residual if lookups else (16_384, 2 << 20, 8 << 20)
-    issued = prepare_wide_steps(
-        uuid4().hex, lookups.graph_digest if lookups else digest, [(slots, core) for slots, core, _ in stages],
-        direct_comparisons=method == "budgeted", compact_comparisons=method in ("compact", "compact_fused"),
-        adaptive_comparisons=method in ("adaptive", "indexed", "fused"), for_delivery=True,
-        opened_element_budget=opened, max_key_bytes_per_party=keys, max_material_body_bytes_per_party=body,
-    )
+    config = _METHODS[method]
+    wide_steps = [(slots, core) for slots, core, _ in stages]
+    with ExitStack() as scope:
+        if config.global_key_target is not None:
+            schedule = GlobalFloorSchedule.from_wide_steps(
+                wide_steps, lookups=lookups, wide_arithmetic=config.wide_arithmetic,
+            )
+            scope.enter_context(adaptive_comparison_policy(
+                AdaptiveComparisonPolicy(key_target_bytes=config.global_key_target), global_schedule=schedule,
+            ))
+        issued = prepare_wide_steps(
+            uuid4().hex, lookups.graph_digest if lookups else digest, wide_steps,
+            direct_comparisons=config.allocator == "budgeted", compact_comparisons=config.allocator == "compact",
+            adaptive_comparisons=config.allocator == "adaptive", wide_arithmetic=config.wide_arithmetic,
+            for_delivery=True, opened_element_budget=opened, max_key_bytes_per_party=keys,
+            max_material_body_bytes_per_party=body,
+        )
     packets = packetize_wide_preparation(issued, lookups=lookups)
     steps = [
         dict(
@@ -266,6 +303,8 @@ async def _measure_cycles(link, plan, prompt, expected, method, native_threads, 
         slots, carries = exact_probe_schedule(floors, "hybrid_tree")
         stages.append((slots, core, carries))
     demand = _cycle_demand(stages, lookup_stages)
+    if _METHODS[method].global_key_target is not None:
+        demand["global_key_target_per_party"] = _METHODS[method].global_key_target
     if demand["floor_elements"] > demand["floor_element_limit"]:
         return dict(method=method, status="preparation_refused", demand=demand,
                     error="exact session exceeds aggregate opening budget")
@@ -311,12 +350,19 @@ async def _measure_cycles(link, plan, prompt, expected, method, native_threads, 
     decisions = plan.decisions * count
     stocked = sum(cycle["pre_stocked_response_seconds"] for cycle in cycles)
     online = sum(step["online_seconds"] for cycle in cycles for step in cycle["execution"]["steps"])
+    peak_exchanges = max(
+        step["dependent_duplex_rounds"] for cycle in cycles for step in cycle["execution"]["steps"]
+    )
+    peak_keys = max(
+        fill["keys_and_direct_tables_per_party"] for fill in (initial, *(cycle["replacement"] for cycle in cycles))
+    )
     return dict(
         method=method, status="measured", demand=demand, initial=initial, cycles=cycles, committed_tokens=decisions,
         full_wall_seconds=full, cold_wall_seconds=cold, pre_stocked_wall_seconds=stocked,
         peer_step_seconds=online, full_tokens_per_second=decisions / full,
         cold_tokens_per_second=decisions / cold, pre_stocked_tokens_per_second=decisions / stocked,
         peer_step_tokens_per_second=decisions / online, met_full_tps_target=decisions >= full,
+        peak_step_exchanges=peak_exchanges, peak_key_bytes_per_party=peak_keys,
         retired_replacement_session_id=cycles[-1]["replacement"]["session_id"],
     )
 
@@ -324,7 +370,8 @@ async def _measure_cycles(link, plan, prompt, expected, method, native_threads, 
 async def run_shared_cycle_probe(
     *, cycles: int = 3, decisions: int = 2, rtt_ms: int = 30, native_threads: int = 4,
     methods: tuple[str, ...] = _DEFAULT_METHODS, reuse_attention: bool = False,
-    native_arithmetic: bool = False,
+    native_arithmetic: bool = False, native_score: bool = False,
+    compact_lookups: bool = False, fuse_norm_tail: bool = False,
 ) -> dict:
     """Run matched arms with repeated execute → retire → refill barriers."""
     integer(cycles, "cycles", minimum=2, maximum=16)
@@ -333,25 +380,37 @@ async def run_shared_cycle_probe(
     integer(native_threads, "native_threads", minimum=0, maximum=8)
     if not methods or len(set(methods)) != len(methods) or any(m not in CYCLE_METHODS for m in methods):
         raise ValueError("choose unique supported shared cycle methods")
-    if type(reuse_attention) is not bool or type(native_arithmetic) is not bool:
-        raise ValueError("reuse_attention and native_arithmetic must be Boolean")
-    if not reuse_attention and any(m in ("fused", "compact_fused") for m in methods):
+    if any(type(flag) is not bool for flag in (
+        reuse_attention, native_arithmetic, native_score, compact_lookups, fuse_norm_tail,
+    )):
+        raise ValueError("shared cycle feature flags must be Boolean")
+    if compact_lookups and any(_METHODS[m].score != "fusion" for m in methods):
+        raise ValueError("compact lookups require fused scores and indexed reciprocals")
+    if not reuse_attention and any(_METHODS[m].score == "fusion" for m in methods):
         raise ValueError("fused score methods require reuse_attention")
-    if native_arithmetic and not native_threads:
-        raise ValueError("native arithmetic requires native threads")
+    if (native_arithmetic or native_score) and not native_threads:
+        raise ValueError("native execution requires native threads")
     plan, prompt = sustained_fixture(decisions=decisions, score_method="zero_square")
     expected = sustained_oracle(plan, prompt)
     link = LinkConditions(latency_ms=rtt_ms / 2)
-    executor = NativeArithmeticExecutor(threads=native_threads) if native_arithmetic else None
     arms = []
-    with executor.activate() if executor else nullcontext():
+    with ExitStack() as scope:
+        if native_arithmetic:
+            scope.enter_context(NativeArithmeticExecutor(threads=native_threads).activate())
+        if native_score:
+            scope.enter_context(NativeScoreExecutor(threads=native_threads).activate())
         for method in methods:
+            config = _METHODS[method]
             plan, prompt = sustained_fixture(
-                decisions=decisions, score_method="fusion" if method in ("fused", "compact_fused") else "zero_square",
-                reciprocal_method="indexed" if method in ("indexed", "fused", "compact_fused") else "lookup",
+                decisions=decisions, score_method=config.score, reciprocal_method=config.reciprocal,
             )
             if reuse_attention:
                 plan = reuse_prefix_attention(plan)
+            if fuse_norm_tail:
+                layers = tuple(replace(layer, fuse_norm_tail=True) for layer in plan.feedback.layers)
+                plan = replace(plan, feedback=replace(plan.feedback, layers=layers))
+            if compact_lookups:
+                plan = replace(plan, compact_lookups=True)
             arms.append(await _measure_cycles(link, plan, prompt, expected, method, native_threads, cycles))
     issued_sessions = [
         fill["session_id"]
@@ -363,7 +422,8 @@ async def run_shared_cycle_probe(
     return dict(
         schema="pllm.shared_cycle_probe.v1", conditions=BENCHMARK_WAN.to_spec(), rtt_ms=rtt_ms,
         native_threads=native_threads, decisions_per_response=decisions, cycles_per_arm=cycles,
-        native_arithmetic=native_arithmetic,
+        native_arithmetic=native_arithmetic, native_score=native_score,
+        compact_lookups=compact_lookups, fuse_norm_tail=fuse_norm_tail,
         scope="generated two-layer width-four binary feedback; dealer and peer paced TCP",
         reuse_attention=reuse_attention, arms=arms,
     )

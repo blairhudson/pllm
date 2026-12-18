@@ -1,6 +1,6 @@
 # Replenished binary feedback
 
-Each arm starts with one READY response, runs three independent
+Each measured arm starts with one READY response, runs two or three independent
 **execute → retire → refill** cycles, and finishes with a fresh READY replacement.
 The last replacement is checked and burned offline when the harness closes.
 The initial fill is also measured. `full_tokens_per_second` divides committed
@@ -14,6 +14,51 @@ peer steps. Neither rate includes refill. The full rate charges dealer issuance
 and encoding, complete dealer delivery to both holders, holder expansion, prompt
 sharing, peer execution and teardown. Fixture construction and generation of
 the independent oracle precede timing; each execution checks the oracle inline.
+
+## 32 decisions with compact lookups
+
+**Two arms cleared 1.5 replenished TPS in both cycles.** The fastest measured
+arm used 2,091,388 key bytes per holder. Limiting the allocator to a target
+of 1,600,000 bytes cost 142 additional exchanges per response and missed
+1.5 TPS in both cycles.
+
+The [allocation comparison](rtt30-allocation-32.json) and [combined
+comparison](rtt30-compact-32.json) used the same generated width-four
+decoder, two cycles per arm, 30 ms RTT, enforced 100/40 Mbps per party,
+attention reuse and four native threads for point preparation, arithmetic
+and [score intervals](../native-score/). All 448 decisions across 14
+responses matched the independent token and KV-prefix oracle.
+
+| Lookups / norm tail | Method | Key B/holder | Exchanges/response (per pair) | READY TPS | Replenished TPS | Cold TPS |
+|---|---|---:|---:|---:|---:|---:|
+| Original | fused | 2,095,892 | 1,271 (77–82) | 1.465 | 1.332 | 1.270 |
+| Original | wide_fused | 2,097,152 | 1,200 (73–78) | 1.482 | 1.377 | 1.329 |
+| Original | global_wide_fused | 1,818,608 | 1,392 (87) | 1.271 | 1.194 | 1.159 |
+| Original | global_full_wide_fused | 2,096,180 | 1,199 (74–75) | 1.475 | 1.364 | 1.315 |
+| Compact / fused | wide_fused | 2,096,140 | 981 (60–62) | 1.780 | **1.642** | 1.581 |
+| Compact / fused | global_wide_fused | 1,598,908 | 1,122 (68–71) | 1.572 | 1.464 | 1.416 |
+| Compact / fused | global_full_wide_fused | 2,091,388 | 980 (60–62) | 1.828 | **1.676** | 1.609 |
+
+`wide_fused` uses [one-opening 16-bit floors](../wide-arithmetic/) instead
+of split-byte floors. This removes four exchanges per pair before short-floor
+reallocation. The [global allocator](../global/) targets 1,600,000 B or the
+full 2 MiB (`global_full_`); it uses the cheapest admissible encoding if the
+soft target is infeasible, as in the original 1,818,608 B row.
+
+[Compact lookup keys](../lookup-compact/) fell from 1,181,120 to 569,764 B
+per holder. This freed space for faster short floors. Compact lookups saved
+1,500 opened elements and [RMSNorm tail fusion](../width/) saved 384 more,
+leaving 13,892. The fastest arm took 19.613 and 18.566 s, including 1.620
+and 1.557 s of idle refill. Each replacement sent 2,893,082 TCP bytes per
+holder. The full-budget allocators differed by one exchange per response;
+two cycles are insufficient to establish a consistent winner between them.
+
+The [dependency audit](../batch/) found 56 serial operations per pair.
+The combined schedule still has 56, above the 48-exchange target even
+before extra rounds for packed floors. At [48 decisions](rtt30-compact-48.json)
+all three arms refused before issuance: 24,292 opened elements exceed
+16,384 by 7,908. Lookup keys alone fit at 1,221,750 B per holder. There is
+no 48-decision throughput measurement.
 
 ## Compact keys with shared attention
 
@@ -84,7 +129,8 @@ Each delivery total includes TCP relay setup and teardown.
 
 ## Indexed reciprocals and fused scores
 
-**Use indexed reciprocals for 16 decisions and add score fusion to fit 32.**
+Before native score evaluation and compact lookups, indexed reciprocals
+were fastest at 16 decisions and score fusion was needed to fit 32.
 The [16-decision run](rtt30-lookup-16.json) and
 [32-decision run](rtt30-lookup-32.json) each use three replenished cycles
 per admitted arm, 30 ms RTT, 100/40 Mbps per party, prefix attention reuse
@@ -176,6 +222,16 @@ with one of these two lines:
 ```text
 --cycles 3 --decisions 16 --rtt-ms 30 --native-arithmetic --reuse-attention --method compact --method adaptive --method indexed --method fused
 --cycles 3 --decisions 32 --rtt-ms 30 --native-arithmetic --reuse-attention --method adaptive --method indexed --method fused --method compact_fused
+```
+
+For the allocation and compact comparisons, use a current release wheel
+with native score and wide arithmetic support. Use the same snippet above
+with the installed wheel directory and these arguments, respectively.
+Repeat the second line with `--decisions 48` for the admission result.
+
+```text
+--cycles 2 --decisions 32 --rtt-ms 30 --native-arithmetic --native-score --reuse-attention --method fused --method wide_fused --method global_wide_fused --method global_full_wide_fused
+--cycles 2 --decisions 32 --rtt-ms 30 --native-arithmetic --native-score --reuse-attention --compact-lookups --fuse-norm-tail --method wide_fused --method global_wide_fused --method global_full_wide_fused
 ```
 
 SDK entry points: `CompactPrepPacket.deliver()` stages only a verified

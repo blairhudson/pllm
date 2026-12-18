@@ -281,13 +281,23 @@ async def test_over_cap_lookup_schedule_reports_demand_before_issuance(monkeypat
     assert demand["floor_element_limit"] == 16_384
     assert demand["lookup_key_bytes_per_party"] == 2_599_456 > demand["key_limit_per_party"]
     assert demand["unbatched_min_exchanges_by_step"] == [56] * 24
+    combined = await probe.run_shared_cycle_probe(
+        decisions=48, cycles=2, native_threads=0, methods=("global_wide_fused",),
+        reuse_attention=True, compact_lookups=True, fuse_norm_tail=True,
+    )
+    arm, = combined["arms"]
+    assert arm["status"] == "preparation_refused"
+    assert arm["demand"]["floor_elements"] == 24_292 > demand["floor_element_limit"]
+    assert arm["demand"]["lookup_key_bytes_per_party"] == 1_221_750 < demand["key_limit_per_party"]
+    assert "opening budget" in arm["error"]
 
 
 @pytest.mark.asyncio
 async def test_delivered_lookup_records_match_oracle_and_charge_each_consumed_step():
     report = await probe.run_shared_cycle_probe(
         decisions=4, cycles=2, native_threads=0, rtt_ms=1,
-        methods=("indexed", "fused", "compact_fused"), reuse_attention=True,
+        methods=("indexed", "fused", "compact_fused", "wide_fused", "global_fused", "global_wide_fused"),
+        reuse_attention=True,
     )
     reference = None
     for arm in report["arms"]:
@@ -308,3 +318,32 @@ async def test_delivered_lookup_records_match_oracle_and_charge_each_consumed_st
                                  ("body_bytes", "material_body_bytes_per_party")):
                 assert sum(s["material_per_party"][field] for s in steps) == fill[total]
             fill = cycle["replacement"]
+    by_method = {arm["method"]: arm["cycles"][0]["execution"]["steps"] for arm in report["arms"]}
+    for baseline, single in (("fused", "wide_fused"), ("global_fused", "global_wide_fused")):
+        for split, wide in zip(by_method[baseline], by_method[single], strict=True):
+            # Two 16-bit floors per pair; each replaces three exchanges with one.
+            assert split["dependent_duplex_rounds"] - wide["dependent_duplex_rounds"] == 4
+            assert wide["material_per_party"]["carry_triples"] < split["material_per_party"]["carry_triples"]
+
+
+@pytest.mark.asyncio
+async def test_compact_global_cycle_accounts_for_prompt_and_feedback_after_delivery():
+    report = await probe.run_shared_cycle_probe(
+        decisions=4, cycles=2, native_threads=0, rtt_ms=1, methods=("global_wide_fused",),
+        reuse_attention=True, compact_lookups=True, fuse_norm_tail=True,
+    )
+    arm, = report["arms"]
+    assert arm["status"] == "measured"
+    assert arm["peak_key_bytes_per_party"] <= arm["demand"]["global_key_target_per_party"] == 1_600_000
+    fill = arm["initial"]
+    for cycle in arm["cycles"]:
+        execution = cycle["execution"]
+        assert execution["peers_closed"] and execution["depleted_entries_by_party"] == [0, 0]
+        steps = execution["steps"]
+        assert [s["tokens"] for s in steps] == [[0, 1], [0, 1]]
+        assert sum(s["lookup_key_bytes_per_party"] for s in steps) == arm["demand"]["lookup_key_bytes_per_party"]
+        assert sum(s["material_per_party"]["key_bytes"] for s in steps) == fill["keys_and_direct_tables_per_party"]
+        assert sum(s["material_per_party"]["body_bytes"] for s in steps) == fill["material_body_bytes_per_party"]
+        assert sum(s["material_per_party"]["masks"] for s in steps) == arm["demand"]["floor_elements"]
+        fill = cycle["replacement"]
+    assert fill["session_id"] == arm["retired_replacement_session_id"]
