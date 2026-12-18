@@ -1,0 +1,183 @@
+{
+  "schema": "pllm.shared_lookup_compact_probe.v1",
+  "scope": "local SDK schedule and packet preparation; no transport or online inference",
+  "native_threads": 4,
+  "arms": [
+    {
+      "decisions": 16,
+      "compact": false,
+      "opened_floor_and_lookup_elements": 6352,
+      "score_key_bytes_per_party": 252512,
+      "indexed_key_bytes_per_party": 54272,
+      "lookup_key_bytes_per_party": 306784,
+      "lookup_shift_bytes_per_party": 2432,
+      "lookup_body_bytes_per_party": 309216,
+      "status": "measured",
+      "dealer_issue_and_encode_seconds": 0.18785187508910894,
+      "retirement_seconds": 0.0006047496572136879,
+      "holders": [
+        {
+          "record_bytes": 1728914,
+          "ready_bytes": 1750728,
+          "expansion_seconds": 0.06198258278891444,
+          "ready_entries": 464
+        },
+        {
+          "record_bytes": 1728914,
+          "ready_bytes": 1750728,
+          "expansion_seconds": 0.06428237492218614,
+          "ready_entries": 464
+        }
+      ],
+      "full_body_bytes_per_party": 1732296,
+      "full_key_bytes_per_party": 1452232,
+      "exchanges": 480,
+      "retired_entries_by_party": [
+        0,
+        0
+      ],
+      "packet_bytes_after_retirement": [
+        0,
+        0
+      ]
+    },
+    {
+      "decisions": 16,
+      "compact": true,
+      "opened_floor_and_lookup_elements": 5988,
+      "score_key_bytes_per_party": 146588,
+      "indexed_key_bytes_per_party": 15328,
+      "lookup_key_bytes_per_party": 161916,
+      "lookup_shift_bytes_per_party": 1704,
+      "lookup_body_bytes_per_party": 163620,
+      "status": "measured",
+      "dealer_issue_and_encode_seconds": 0.19106041686609387,
+      "retirement_seconds": 0.0006173746660351753,
+      "holders": [
+        {
+          "record_bytes": 1583318,
+          "ready_bytes": 1605132,
+          "expansion_seconds": 0.0640724590048194,
+          "ready_entries": 464
+        },
+        {
+          "record_bytes": 1583318,
+          "ready_bytes": 1605132,
+          "expansion_seconds": 0.06516400026157498,
+          "ready_entries": 464
+        }
+      ],
+      "full_body_bytes_per_party": 1586700,
+      "full_key_bytes_per_party": 1307364,
+      "exchanges": 480,
+      "retired_entries_by_party": [
+        0,
+        0
+      ],
+      "packet_bytes_after_retirement": [
+        0,
+        0
+      ]
+    },
+    {
+      "decisions": 32,
+      "compact": false,
+      "opened_floor_and_lookup_elements": 15776,
+      "score_key_bytes_per_party": 971200,
+      "indexed_key_bytes_per_party": 209920,
+      "lookup_key_bytes_per_party": 1181120,
+      "lookup_shift_bytes_per_party": 7936,
+      "lookup_body_bytes_per_party": 1189056,
+      "status": "measured",
+      "dealer_issue_and_encode_seconds": 0.5644960002973676,
+      "retirement_seconds": 0.00356299988925457,
+      "holders": [
+        {
+          "record_bytes": 2962754,
+          "ready_bytes": 2877204,
+          "expansion_seconds": 0.18682854203507304,
+          "ready_entries": 928
+        },
+        {
+          "record_bytes": 2962754,
+          "ready_bytes": 2877204,
+          "expansion_seconds": 0.19899720791727304,
+          "ready_entries": 928
+        }
+      ],
+      "full_body_bytes_per_party": 2969592,
+      "full_key_bytes_per_party": 2095892,
+      "exchanges": 1271,
+      "retired_entries_by_party": [
+        0,
+        0
+      ],
+      "packet_bytes_after_retirement": [
+        0,
+        0
+      ]
+    },
+    {
+      "decisions": 32,
+      "compact": true,
+      "opened_floor_and_lookup_elements": 14276,
+      "score_key_bytes_per_party": 534700,
+      "indexed_key_bytes_per_party": 35064,
+      "lookup_key_bytes_per_party": 569764,
+      "lookup_shift_bytes_per_party": 4936,
+      "lookup_body_bytes_per_party": 574700,
+      "status": "measured",
+      "dealer_issue_and_encode_seconds": 0.5000748750753701,
+      "retirement_seconds": 0.002767500001937151,
+      "holders": [
+        {
+          "record_bytes": 2924254,
+          "ready_bytes": 2869964,
+          "expansion_seconds": 0.15886154165491462,
+          "ready_entries": 928
+        },
+        {
+          "record_bytes": 2924254,
+          "ready_bytes": 2869964,
+          "expansion_seconds": 0.16487816581502557,
+          "ready_entries": 928
+        }
+      ],
+      "full_body_bytes_per_party": 2931092,
+      "full_key_bytes_per_party": 2096788,
+      "exchanges": 1056,
+      "retired_entries_by_party": [
+        0,
+        0
+      ],
+      "packet_bytes_after_retirement": [
+        0,
+        0
+      ]
+    },
+    {
+      "decisions": 48,
+      "compact": false,
+      "opened_floor_and_lookup_elements": 28272,
+      "score_key_bytes_per_party": 2156064,
+      "indexed_key_bytes_per_party": 443392,
+      "lookup_key_bytes_per_party": 2599456,
+      "lookup_shift_bytes_per_party": 16512,
+      "lookup_body_bytes_per_party": 2615968,
+      "status": "preparation_refused",
+      "reason": "exact session exceeds aggregate opening budget"
+    },
+    {
+      "decisions": 48,
+      "compact": true,
+      "opened_floor_and_lookup_elements": 24868,
+      "score_key_bytes_per_party": 1165500,
+      "indexed_key_bytes_per_party": 56250,
+      "lookup_key_bytes_per_party": 1221750,
+      "lookup_shift_bytes_per_party": 9704,
+      "lookup_body_bytes_per_party": 1231454,
+      "status": "preparation_refused",
+      "reason": "exact session exceeds aggregate opening budget"
+    }
+  ]
+}

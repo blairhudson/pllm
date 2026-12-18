@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import prod
 from threading import Lock
@@ -18,6 +19,9 @@ from .shared_mpc import (
     _ring_array,
     _shape,
 )
+from .shared_score_fusion_interval import RING, evaluate_interval_batch, interval_key_bytes, issue_interval_batch
+
+_MAX_INTERVAL_EVALUATE_HMACS = 8_000_000
 
 
 def _digest(value: object) -> str:
@@ -86,6 +90,54 @@ class IndexedLookup:
 
 
 @dataclass(frozen=True, slots=True)
+class IntervalIndexedLookup(IndexedLookup):
+    """Opt-in cyclic rows: use the existing interval key only where it is smaller."""
+
+    _changes: tuple[tuple[tuple[int, int], ...] | None, ...] = field(init=False, repr=False)
+
+    @classmethod
+    def from_dense(cls, slot: IndexedLookup) -> IntervalIndexedLookup:
+        return cls(slot.operation_id, slot.shape, slot.input_scale, slot.output_scale, slot.rows)
+
+    def __post_init__(self) -> None:
+        IndexedLookup.__post_init__(self)
+        changes = []
+        for row in self.rows:
+            bits = row.domain.bit_length() - 1
+            if not bits or interval_key_bytes(bits) >= 8 * row.domain:
+                changes.append(None)
+                continue
+            # Encode adjacent differences of the entire cyclic row, including
+            # the transition to zero padding. The interval adapter handles wrap.
+            padded = row.values + (0,) * (row.domain - len(row.values))
+            changes.append(tuple(
+                (offset, (current - previous) % RING)
+                for offset, (previous, current) in enumerate(zip(padded, padded[1:]), start=1)
+                if current != previous
+            ))
+        object.__setattr__(self, "_changes", tuple(changes))
+        object.__setattr__(self, "fingerprint", _digest([
+            "pllm.cyclic-interval-table.v1", self.fingerprint,
+            [change is not None for change in changes],
+        ]))
+
+    @property
+    def key_bytes(self) -> int:
+        return prod(self.shape[:2]) * sum(
+            8 * row.domain if change is None else interval_key_bytes(row.domain.bit_length() - 1)
+            for row, change in zip(self.rows, self._changes, strict=True)
+        )
+
+    @property
+    def evaluate_hmacs(self) -> int:
+        return 3 * prod(self.shape[:2]) * sum(
+            (row.domain.bit_length() - 1) * (len(change) + 1)
+            for row, change in zip(self.rows, self._changes, strict=True)
+            if change is not None
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class IndexedLookupSchedule:
     base_graph_digest: str
     stages: tuple[tuple[IndexedLookup, ...], ...]
@@ -103,10 +155,17 @@ class IndexedLookupSchedule:
         names = [slot.operation_id for stage in self.stages for slot in stage]
         if not 1 <= len(names) <= 4096 or len(set(names)) != len(names):
             raise SharedMPCError("indexed lookup schedule has empty or duplicated operations")
+        if self.evaluate_hmacs > _MAX_INTERVAL_EVALUATE_HMACS:
+            raise SharedMPCError("indexed interval schedule exceeds the aggregate evaluation work limit")
         object.__setattr__(self, "graph_digest", _digest([
             "pllm.cyclic-public-table-schedule.v1", self.base_graph_digest,
             [[(slot.operation_id, slot.fingerprint) for slot in stage] for stage in self.stages],
         ]))
+
+    @property
+    def evaluate_hmacs(self) -> int:
+        return sum(slot.evaluate_hmacs for stage in self.stages for slot in stage
+                   if isinstance(slot, IntervalIndexedLookup))
 
     def residual_budget(
         self, *, opened_elements: int, key_bytes: int, body_bytes: int,
@@ -125,7 +184,47 @@ class IndexedLookupSchedule:
 @dataclass(slots=True, repr=False, eq=False)
 class _IndexedShare:
     shift: np.ndarray
-    tables: tuple[np.ndarray, ...]
+    tables: tuple[np.ndarray | bytes, ...]
+
+    def evaluate(self, slot: IndexedLookup, party: int, index: np.ndarray) -> np.ndarray:
+        changes = slot._changes if isinstance(slot, IntervalIndexedLookup) else (None,) * len(slot.rows)
+        result = []
+        for ordinal, (row, body, change) in enumerate(zip(slot.rows, self.tables, changes, strict=True)):
+            queries = index[:, :, ordinal]
+            if change is None:
+                result.append(np.take_along_axis(body, queries.astype(np.intp), axis=-1))
+            else:
+                last = row.values[-1] % RING if len(row.values) == row.domain else 0
+                result.append(evaluate_interval_batch(
+                    body, party, row.domain.bit_length() - 1, queries, change, last,
+                ).reshape(queries.shape))
+        return np.stack(result, axis=2)
+
+    def pack(self) -> bytes:
+        return b"".join(
+            body if isinstance(body, bytes) else body.astype("<u8", copy=False).tobytes()
+            for body in (self.shift, *self.tables)
+        )
+
+    @classmethod
+    def read(cls, take: Callable[[int], memoryview], slot: IndexedLookup) -> _IndexedShare:
+        def words(shape):
+            array = np.frombuffer(take(8 * prod(shape)), dtype="<u8").astype(np.uint64).reshape(shape)
+            array.flags.writeable = False
+            return array
+
+        shift = words(slot.shape)
+        changes = slot._changes if isinstance(slot, IntervalIndexedLookup) else (None,) * len(slot.rows)
+        if isinstance(slot, IntervalIndexedLookup) and np.any(
+            shift > np.array([row.domain - 1 for row in slot.rows], dtype=np.uint64)[:, None]
+        ):
+            raise SharedMPCError("indexed interval shift differs from its admitted domain")
+        tables = tuple(
+            words((*slot.shape[:2], row.domain)) if change is None else
+            bytes(take(prod(slot.shape[:2]) * interval_key_bytes(row.domain.bit_length() - 1)))
+            for row, change in zip(slot.rows, changes, strict=True)
+        )
+        return cls(shift, tables)
 
 
 class IndexedPartyInventory:
@@ -196,19 +295,27 @@ def issue_indexed_slot(slot: IndexedLookup, inventories: tuple[IndexedPartyInven
         if any(source._cancelled or source._sealed or slot.operation_id in source._shares
                or source._slots.get(slot.operation_id) != slot.fingerprint for source in inventories):
             raise SharedMPCError("invalid indexed lookup issuance")
-        shares = _issue_shares(slot)
+        shares = _issue_shares(slot, left.session_id)
         for inventory, share in zip(inventories, shares, strict=True):
             inventory._shares[slot.operation_id] = share
 
 
-def _issue_shares(slot: IndexedLookup) -> tuple[_IndexedShare, _IndexedShare]:
+def _issue_shares(slot: IndexedLookup, session_id: str) -> tuple[_IndexedShare, _IndexedShare]:
     batch_heads = slot.shape[:2]
     masks = np.array([row.domain - 1 for row in slot.rows], dtype=np.uint64)[:, None]
     shift = _random_ring(slot.shape) & masks
     shift_left = _random_ring(slot.shape) & masks
     shift_right = (shift - shift_left) & masks
     tables_left, tables_right = [], []
-    for index, row in enumerate(slot.rows):
+    changes = slot._changes if isinstance(slot, IntervalIndexedLookup) else (None,) * len(slot.rows)
+    for index, (row, change) in enumerate(zip(slot.rows, changes, strict=True)):
+        if change is not None:
+            first, second = issue_interval_batch(
+                session_id, f"{slot.operation_id}.{index}", shift[:, :, index, 0], row.domain.bit_length() - 1,
+            )
+            tables_left.append(first)
+            tables_right.append(second)
+            continue
         slots = _ring_array(row.values)
         padded = np.zeros(row.domain, dtype=np.uint64)
         padded[:len(slots)] = slots
@@ -221,8 +328,10 @@ def _issue_shares(slot: IndexedLookup) -> tuple[_IndexedShare, _IndexedShare]:
     for own_shift, tables in ((shift_left, tables_left), (shift_right, tables_right)):
         own_shift.flags.writeable = False
         for table in tables:
-            table.flags.writeable = False
-        if own_shift.nbytes + sum(table.nbytes for table in tables) != slot.body_bytes:
+            if isinstance(table, np.ndarray):
+                table.flags.writeable = False
+        if own_shift.nbytes + sum(len(table) if isinstance(table, bytes) else table.nbytes
+                                  for table in tables) != slot.body_bytes:
             raise SharedMPCError("indexed lookup material differs from admission")
         shares.append(_IndexedShare(own_shift, tuple(tables)))
     return shares[0], shares[1]

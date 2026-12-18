@@ -1,6 +1,13 @@
 """Exact public bounds for an integer common-scale attention score."""
 from fractions import Fraction
 
+import numpy as np
+
+
+def score_coefficient(scale: int, width: int) -> int:
+    """Return the decoder's rounded fixed-point multiplier for 1/sqrt(width)."""
+    return max(1, round(scale / np.sqrt(width)))
+
 
 def signed_qk_code_bound(query_bounds, key_bounds, *, accumulator_bits: int) -> int:
     """Bound a dot of already encoded ring words, without rescaling either operand."""

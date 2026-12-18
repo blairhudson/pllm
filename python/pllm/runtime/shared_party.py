@@ -390,10 +390,10 @@ class SharedComputeParty:
             ):
                 raise SharedMPCError("indexed lookup opening differs from admitted geometry or domain")
             index = (local + opening.value) & masks
-            result = np.stack([
-                np.take_along_axis(table, index[:, :, row].astype(np.intp), axis=-1)
-                for row, table in enumerate(share.tables)
-            ], axis=2)
+            result = share.evaluate(slot, runtime.party, index)
+            source.require_active()
+            if peer.state.status is not SessionStatus.ACTIVE:
+                raise SharedMPCError("indexed lookup peer session is inactive")
             runtime.stats.opened_elements += slot.elements
             runtime.stats.downloaded_bytes += len(remote)
             return SharedTensor(runtime.session_id, f"{slot.operation_id}.result", runtime.party,

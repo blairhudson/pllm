@@ -5,7 +5,9 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .shared_attention_reuse import PREFIX_ROWS, PrefixAttentionRows
-from .shared_indexed import IndexedLookup
+from .shared_attention_bounds import score_coefficient
+from .shared_indexed import IndexedLookup, IntervalIndexedLookup
+from .shared_lookup_compact import _PublicFeedbackScores
 from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor, _bounded_elements
 from .shared_party import SharedComputeParty
 from .shared_reciprocal import ReciprocalLookup, build_indexed_reciprocal, check_signed_gap
@@ -133,7 +135,7 @@ class _ScoreBounds:
     @classmethod
     def build(cls, scale: int, width: int, query_bound: int, key_bound: int) -> _ScoreBounds:
         raw = query_bound * key_bound * width
-        coefficient = max(1, round(scale / np.sqrt(width)))
+        coefficient = score_coefficient(scale, width)
         scaled = (raw // scale + 1) * coefficient
         score = scaled // scale + 1
         square = score**2
@@ -225,6 +227,8 @@ class NetworkSharedAttention:
         reciprocal_method: str = "newton",
         score_method: str = "standard",
         fused_raw_bound: int | None = None,
+        _compact_indexed: bool = False,
+        _public_feedback_scores: _PublicFeedbackScores | None = None,
     ) -> None:
         if scale < 2 or scale & (scale - 1):
             raise ValueError("attention scale must be a power of two of at least two")
@@ -256,6 +260,8 @@ class NetworkSharedAttention:
         self.reciprocal_method = reciprocal_method
         self.score_method = score_method
         self.fused_raw_bound = fused_raw_bound
+        self._compact_indexed = _compact_indexed
+        self._public_feedback_scores = _public_feedback_scores
 
     @staticmethod
     def _causal_mask(query_tokens: int, key_tokens: int) -> np.ndarray:
@@ -319,6 +325,8 @@ class NetworkSharedAttention:
                 f"{self.prefix}.score_fusion", (batch, heads, query_tokens, key_tokens),
                 self.scale, bounds.coefficient, self.fused_raw_bound, reuse_rows=True,
             )
+            if self._public_feedback_scores is not None:
+                fusion = self._public_feedback_scores.slot(fusion)
             self.party.score_fusion.check(fusion)
         score_table = None
         if self.score_method in _SCORE_LOOKUPS:
@@ -335,6 +343,8 @@ class NetworkSharedAttention:
                 indexed_operation_id=f"{self.prefix}.inverse_indexed" if self.reciprocal_method == "indexed" else None,
             )
             if isinstance(lookup, IndexedLookup):
+                if self._compact_indexed:
+                    lookup = IntervalIndexedLookup.from_dense(lookup)
                 self.party.check_indexed_lookup(lookup)
             else:
                 lookup.check_peer(self.party, f"{self.prefix}.inverse_lookup")
@@ -370,7 +380,13 @@ class NetworkSharedAttention:
         )
         active = None if prefix_rows is None else prefix_rows.active()
         if fusion is not None:
-            exponential = await self.party.score_fusion.evaluate(fusion, scores)
+            if self._public_feedback_scores is None:
+                exponential = await self.party.score_fusion.evaluate(fusion, scores)
+            else:
+                prompt = _local_tensor(scores, scores.tensor_id, scores.values[..., :1].swapaxes(-1, -2))
+                result = await self.party.score_fusion.evaluate(fusion, prompt)
+                values = self._public_feedback_scores.expand(result.values, prefix_rows, runtime.party)
+                exponential = _local_tensor(result, result.tensor_id, values)
         elif score_table is None:
             exponential = await self._polynomial(scores, bounds, bits, active=active)
         elif active is None:

@@ -6,6 +6,7 @@ import numpy as np
 
 from .shared_attention import NetworkSharedAttention, SharedKVAttentionPlan, SharedKVCache, _local_tensor
 from .shared_attention_reuse import PREFIX_ROWS, PrefixAttentionRows
+from .shared_lookup_compact import _PublicFeedbackScores
 from .shared_mpc import SharedMPCError, SharedTensor
 from .shared_party import SharedComputeParty
 from .shared_session import SessionStatus
@@ -34,6 +35,14 @@ class NetworkSharedPrefixAttention:
         self._kv_bound = 0
         self._kv_hidden_bound = 0
         self._busy = False
+        self._compact_indexed = False
+        self._public_feedback_scores: _PublicFeedbackScores | None = None
+
+    def _bind_compact_lookups(self, scores: _PublicFeedbackScores | None) -> None:
+        if self._compact_indexed or self.projected_rows or self._cache is None or not self.reuse_attention:
+            raise SharedMPCError("compact lookups require an unused resident prefix")
+        self._compact_indexed = True
+        self._public_feedback_scores = scores
 
     def _require_active(self) -> None:
         if self.party.peer.state.status is not SessionStatus.ACTIVE:
@@ -148,6 +157,8 @@ class NetworkSharedPrefixAttention:
             key_tile_size=plan.key_tile_size, reduced_rounds=plan.reduced_rounds,
             reciprocal_method=plan.reciprocal_method, score_method=plan.score_method,
             fused_raw_bound=plan.fused_raw_bound(hidden_bound, kv_hidden_bound) if plan.score_method == "fusion" else None,
+            _compact_indexed=self._compact_indexed,
+            _public_feedback_scores=self._public_feedback_scores if position else None,
         )
         if self.reuse_attention:
             layout = PrefixAttentionRows(position + 2)

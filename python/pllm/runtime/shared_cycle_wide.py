@@ -11,6 +11,7 @@ import numpy as np
 from .shared_arithmetic_fss import _ArithmeticMaskShare
 from .shared_compact_fss import (
     ArithmeticComparisons,
+    WIDE_ARITHMETIC_BITS,
     _PackedPointShare,
     arithmetic_key_bytes,
     packed_point_key_bytes,
@@ -37,7 +38,7 @@ from .shared_compact_prep import (
 from .shared_indexed import IndexedLookup, IndexedLookupSchedule, IndexedPartyInventory, _IndexedShare, issue_indexed_slot
 from .shared_mpc import BeaverTripleShare, ExactSessionAdmission, FssTruncationMaskShare, SharedMPCError
 from .shared_score_fusion import (
-    ScoreFloorFusion, ScoreFusionDealer, ScoreFusionInventory, ScoreFusionSchedule, _SlotMaterial,
+    ScoreFloorFusion, ScoreFusionDealer, ScoreFusionInventory, ScoreFusionSchedule, _MAX_HMAC_PER_ROLE, _SlotMaterial,
 )
 from .shared_wide import (
     WIDE_TRUNCATION_METHOD,
@@ -88,6 +89,9 @@ class CycleLookups:
             index = IndexedLookupSchedule(digest, indexed)
             digest = index.graph_digest
             limits = index.residual_budget(opened_elements=limits[0], key_bytes=limits[1], body_bytes=limits[2])
+            fused_work = sum(slot.evaluate_hmacs for slot in fusion.slots) if fusion else 0
+            if fused_work + index.evaluate_hmacs > _MAX_HMAC_PER_ROLE:
+                raise SharedMPCError("cycle lookup schedule exceeds the aggregate evaluation work limit")
         return cls(digest, tuple(stages), index, fusion, limits)
 
     @property
@@ -116,9 +120,7 @@ class CycleLookups:
                     holder.seal()
                     for stage in self.indexed.stages:
                         for slot in stage:
-                            share = holder.take(slot)
-                            for array in (share.shift, *share.tables):
-                                body.extend(_word_bytes(array))
+                            body.extend(holder.take(slot).pack())
             if self.fusion:
                 fusion = ScoreFusionDealer(
                     self.fusion, admission.session_id, parent_admission=admission, indexed_schedule=self.indexed,
@@ -141,11 +143,7 @@ class CycleLookups:
             indexed = IndexedPartyInventory(admission, party, self.indexed)
             for stage in self.indexed.stages:
                 for slot in stage:
-                    shift = _read_words(cursor, slot.shape)
-                    tables = tuple(_read_words(cursor, (*slot.shape[:2], row.domain)) for row in slot.rows)
-                    for array in (shift, *tables):
-                        array.flags.writeable = False
-                    indexed._shares[slot.operation_id] = _IndexedShare(shift, tables)
+                    indexed._shares[slot.operation_id] = _IndexedShare.read(cursor.take, slot)
             indexed.seal()
             inventory._bind_indexed(indexed)
         if self.fusion:
@@ -202,7 +200,9 @@ class _WideCyclePacket(CompactPrepPacket):
                     value, shifted, sign = (words(shape) for _ in range(3))
                     if slot.method == _COMPACT:
                         size = prod(shape) * arithmetic_key_bytes(slot.bits)
-                        table = ArithmeticComparisons(cursor.take(size).tobytes(), slot.bits, party)
+                        table = ArithmeticComparisons(
+                            cursor.take(size).tobytes(), slot.bits, party, wide=slot.bits == WIDE_ARITHMETIC_BITS,
+                        )
                         key_bytes += size
                     else:
                         table = words((prod(shape), 1 << slot.bits))

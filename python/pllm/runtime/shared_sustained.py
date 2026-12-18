@@ -14,10 +14,13 @@ from .shared_feedback import (
     _public_candidates,
     _select_feedback,
 )
+from .shared_indexed import IndexedLookup, IntervalIndexedLookup
 from .shared_layer import NetworkSharedLayer
+from .shared_lookup_compact import _PublicFeedbackScores
 from .shared_mpc import SharedMPCError, SharedTensor
 from .shared_party import SharedComputeParty
 from .shared_prefix import NetworkSharedPrefixAttention, PREFIX_ROWS
+from .shared_score_fusion import ScoreFloorFusion
 from .shared_session import SessionStatus
 
 
@@ -28,12 +31,21 @@ class SustainedFeedbackPlan:
     feedback: BinaryFeedbackPlan
     decisions: int = 16
     lookahead: bool = True
+    compact_lookups: bool = False
 
     def __post_init__(self) -> None:
         if (type(self.lookahead) is not bool or type(self.decisions) is not int
                 or not 1 <= self.decisions <= min(p.capacity for p in self.feedback.layers)
                 or self.decisions % self.step_width):
             raise SharedMPCError("sustained feedback decisions must fit capacity and complete steps")
+        if type(self.compact_lookups) is not bool or (self.compact_lookups and (
+            not self.lookahead or any(
+                not layer.reuse_attention or layer.attention.score_method != "fusion"
+                or layer.attention.reciprocal_method != "indexed"
+                for layer in self.feedback.layers
+            )
+        )):
+            raise SharedMPCError("compact lookups require reused prefix attention with fusion and indexed reciprocal")
 
     @property
     def step_width(self) -> int:
@@ -41,16 +53,25 @@ class SustainedFeedbackPlan:
 
     def schedule(self, *, lookup_stages: list | None = None):
         """Ordered per-step floor and product schedules; preissue every step together."""
+        public_scores = _PublicFeedbackScores.certify(self.feedback) if self.compact_lookups else None
         stages = []
         for start in range(0, self.decisions, self.step_width):
             stop = start + self.step_width
             floors, products = [], {}
             lookups = [] if lookup_stages is not None else None
             for index, layer in enumerate(self.feedback.layers):
+                first_lookup = len(lookups) if lookups is not None else 0
                 shifts, pairs = layer.schedule(
                     f"layer{index}", start, stop, batch=self.step_width, shared_prefix=self.lookahead,
                     lookups=lookups,
                 )
+                if self.compact_lookups and lookups is not None:
+                    for ordinal in range(first_lookup, len(lookups)):
+                        slot = lookups[ordinal]
+                        if isinstance(slot, IndexedLookup):
+                            lookups[ordinal] = IntervalIndexedLookup.from_dense(slot)
+                        elif index == 0 and start and public_scores is not None and isinstance(slot, ScoreFloorFusion):
+                            lookups[ordinal] = public_scores.slot(slot)
                 floors.extend(shifts)
                 products.update(pairs)
             rows = PREFIX_ROWS if self.lookahead else (1, 1)
@@ -79,6 +100,11 @@ class NetworkSustainedFeedback:
             )
             for index, layer in enumerate(plan.feedback.layers)
         )
+        if plan.compact_lookups:
+            scores = _PublicFeedbackScores.certify(plan.feedback)
+            for index, layer in enumerate(self._layers):
+                assert isinstance(layer.attention, NetworkSharedPrefixAttention)
+                layer.attention._bind_compact_lookups(scores if index == 0 else None)
         self._position = 0
         self._next: SharedTensor | None = None
         self._busy = self._retired = False
