@@ -29,6 +29,7 @@ class SharedLayerPlan:
     bounded_probability_mass: bool = False
     reuse_attention: bool = False
     compact_norm_staircase: bool = False
+    fuse_norm_tail: bool = False
 
     def __post_init__(self):
         a = self.attention
@@ -56,6 +57,8 @@ class SharedLayerPlan:
             raise SharedMPCError("reuse_attention must be a boolean")
         if type(self.compact_norm_staircase) is not bool or (self.compact_norm_staircase and not self.staircase_norm):
             raise SharedMPCError("compact RMSNorm staircase requires staircase normalization")
+        if type(self.fuse_norm_tail) is not bool:
+            raise SharedMPCError("RMSNorm tail fusion flag must be Boolean")
 
     @property
     def bounds(self) -> tuple[int, int, int, int]:
@@ -106,7 +109,7 @@ class SharedLayerPlan:
         def norm(name, approximation, bound):
             floors.extend(approximation.exact_truncation_schedule(
                 shape, bound, prefix=name, refine_inverse=True, staircase=self.staircase_norm,
-                compact_staircase=self.compact_norm_staircase,
+                compact_staircase=self.compact_norm_staircase, fuse_tail=self.fuse_norm_tail,
             ))
             products[f"{name}.square"] = products[f"{name}.normalize"] = shape
             if not self.staircase_norm:
@@ -206,7 +209,7 @@ class NetworkSharedLayer:
             x = await NetworkSharedRMSNorm(
                 party, plan.before_attention, prefix=f"{base}.pre", refine_inverse=True,
                 staircase=plan.staircase_norm,
-                compact_staircase=plan.compact_norm_staircase,
+                compact_staircase=plan.compact_norm_staircase, fuse_tail=plan.fuse_norm_tail,
             ).run(hidden, signed_bound=plan.input_bound)
             heads = await self.attention.run(x, position=position, hidden_bound=normalized)
             merged = SharedTensor(
@@ -221,7 +224,7 @@ class NetworkSharedLayer:
             x = await NetworkSharedRMSNorm(
                 party, plan.before_mlp, prefix=f"{base}.post", refine_inverse=True,
                 staircase=plan.staircase_norm,
-                compact_staircase=plan.compact_norm_staircase,
+                compact_staircase=plan.compact_norm_staircase, fuse_tail=plan.fuse_norm_tail,
             ).run(skip, signed_bound=residual)
             delta = await NetworkSharedMLP(party, plan.mlp, prefix=f"{base}.mlp").run(
                 x, hidden_bound=mlp_bound, batch_gate_up=plan.batch_gate_up,

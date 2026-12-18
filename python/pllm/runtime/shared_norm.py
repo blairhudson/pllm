@@ -8,6 +8,7 @@ import numpy as np
 
 from .shared_fusion import common_dyadic_factor
 from .shared_mpc import SharedMPCError, SharedTensor, _bounded_elements, _shape
+from .shared_norm_projection import ExactNormTail
 from .shared_party import SharedComputeParty
 
 
@@ -144,22 +145,26 @@ class RMSNormApproximation:
         refine_inverse: bool = False,
         staircase: bool = False,
         compact_staircase: bool = False,
+        fuse_tail: bool = False,
     ) -> tuple[tuple[str, tuple[int, ...], int], ...]:
         """Validate exact floors, optionally indexing the staircase by the floored mean."""
-        schedule, _, _ = self._exact_plan(
+        schedule, _, _, _ = self._exact_plan(
             shape, signed_bound, prefix=prefix, refine_inverse=refine_inverse, staircase=staircase,
-            compact_staircase=compact_staircase,
+            compact_staircase=compact_staircase, fuse_tail=fuse_tail,
         )
         return schedule
 
     def _exact_plan(
         self, shape: tuple[int, ...], signed_bound: int, *, prefix: str,
-        refine_inverse: bool, staircase: bool, compact_staircase: bool = False,
-    ) -> tuple[tuple[tuple[str, tuple[int, ...], int], ...], RMSNormBounds, _InverseStaircase | None]:
+        refine_inverse: bool, staircase: bool, compact_staircase: bool = False, fuse_tail: bool = False,
+    ) -> tuple[tuple[tuple[str, tuple[int, ...], int], ...], RMSNormBounds, _InverseStaircase | None,
+               ExactNormTail | None]:
         if type(staircase) is not bool or (staircase and not refine_inverse):
             raise SharedMPCError("RMSNorm staircase requires exact Newton refinement")
         if type(compact_staircase) is not bool or (compact_staircase and not staircase):
             raise SharedMPCError("compact RMSNorm staircase requires staircase normalization")
+        if type(fuse_tail) is not bool:
+            raise SharedMPCError("RMSNorm tail fusion flag must be Boolean")
         if staircase:
             shape = _shape(shape)
             _bounded_elements(shape, _STAIRCASE_MAX_ELEMENTS)
@@ -216,17 +221,22 @@ class RMSNormApproximation:
                 ))
             operations = [operations[0], *staircase_operations, *operations[-2:]]
         factor = self.weight_factor
-        if factor > 1:
+        tail = None
+        if fuse_tail:
+            tail = ExactNormTail(shape, self.scale, bounds.normalized_product, tuple(map(int, self.weight)),
+                                 prefix, weight_factor=factor)
+            operations = operations[:-2]
+        elif factor > 1:
             operations.pop()  # weight_truncate, after checking the original signed gap
             if factor < self.scale:
                 operations.append(("weight_truncate", shape, bits - (factor.bit_length() - 1),
                                    bounds.weight_product // factor))
         schedule = tuple((f"{prefix}.{name}", dims, shift) for name, dims, shift, _ in operations)
-        return schedule, bounds, table
+        return schedule + (tail.schedule() if tail else ()), bounds, table, tail
 
     def staircase_output_bound(self, signed_bound: int, *, compact_staircase: bool = False) -> int:
         """Bound both signed floors using the full certified staircase domain."""
-        _, _, table = self._exact_plan(
+        _, _, table, _ = self._exact_plan(
             (int(self.weight.size),), signed_bound, prefix="bound", refine_inverse=True, staircase=True,
             compact_staircase=compact_staircase,
         )
@@ -299,6 +309,7 @@ class NetworkSharedRMSNorm:
         refine_inverse: bool = False,
         staircase: bool = False,
         compact_staircase: bool = False,
+        fuse_tail: bool = False,
     ) -> None:
         if not prefix:
             raise ValueError("RMSNorm operation prefix cannot be empty")
@@ -308,12 +319,15 @@ class NetworkSharedRMSNorm:
             raise SharedMPCError("RMSNorm staircase requires exact Newton refinement")
         if type(compact_staircase) is not bool or (compact_staircase and not staircase):
             raise SharedMPCError("compact RMSNorm staircase requires staircase normalization")
+        if type(fuse_tail) is not bool or (fuse_tail and party.truncation_method == "probabilistic"):
+            raise SharedMPCError("RMSNorm tail fusion requires exact truncation")
         self.party = party
         self.approximation = approximation
         self.prefix = prefix
         self.refine_inverse = refine_inverse
         self.staircase = staircase
         self.compact_staircase = compact_staircase
+        self.fuse_tail = fuse_tail
 
     def bounds(self, signed_bound: int) -> RMSNormBounds:
         return self.approximation.bounds(signed_bound, refine_inverse=self.refine_inverse)
@@ -423,17 +437,19 @@ class NetworkSharedRMSNorm:
         scale = approximation.scale
         fraction_bits = scale.bit_length() - 1
         table = None
+        tail = None
         if self.party.truncation_method != "probabilistic":
-            schedule, bounds, table = approximation._exact_plan(
+            schedule, bounds, table, tail = approximation._exact_plan(
                 value.shape, signed_bound, prefix=self.prefix,
                 refine_inverse=self.refine_inverse, staircase=self.staircase,
-                compact_staircase=self.compact_staircase,
+                compact_staircase=self.compact_staircase, fuse_tail=self.fuse_tail,
             )
-            if self.staircase:
+            if self.staircase or self.fuse_tail:
+                mode = "staircase" if self.staircase else "tail fusion"
                 if self.party.truncation_method == "fss" and any(bits > 10 for _, _, bits in schedule):
-                    raise SharedMPCError("RMSNorm staircase schedule exceeds pure FSS shift width")
+                    raise SharedMPCError(f"RMSNorm {mode} schedule exceeds pure FSS shift width")
                 if any(prod(dims) > self.party.max_opening_elements for _, dims, _ in schedule):
-                    raise SharedMPCError("RMSNorm staircase schedule exceeds peer opening limit")
+                    raise SharedMPCError(f"RMSNorm {mode} schedule exceeds peer opening limit")
         else:
             if approximation.cancel_weight_factor:
                 raise SharedMPCError("RMSNorm weight cancellation requires exact truncation")
@@ -460,6 +476,8 @@ class NetworkSharedRMSNorm:
         )
 
         normalized = await self.party.multiply(value, inverse, f"{self.prefix}.normalize")
+        if tail:
+            return await tail.run(self.party, normalized)
         normalized = await self.party.truncate(
             normalized,
             f"{self.prefix}.normalize_truncate",

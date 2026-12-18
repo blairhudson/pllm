@@ -9,8 +9,133 @@ from math import prod
 
 import numpy as np
 
-from .shared_mpc import ExactSessionSlot, PublicQuantizedMatrix, SharedMPCError, SharedTensor
+from .shared_mpc import ExactSessionSlot, PublicQuantizedMatrix, SharedMPCError, SharedTensor, _shape
 from .shared_party import SharedComputeParty
+
+
+@dataclass(frozen=True, slots=True)
+class _NormTailFloor:
+    name: str
+    lanes: tuple[int, ...]
+    bits: int
+    bound: int
+
+
+@dataclass(frozen=True, slots=True)
+class ExactNormTail:
+    """Lower ``floor(gamma * floor(raw / scale) / scale)`` over local shares.
+
+    Integral gamma lanes need only the normalizing floor. Reciprocal dyadic
+    lanes collapse into a longer floor, and other lanes keep both signed
+    floors. Zero lanes need neither. The numeric bound is a public contract.
+    """
+
+    shape: tuple[int, ...]
+    scale: int
+    raw_bound: int
+    gamma: tuple[int, ...]
+    prefix: str
+    weight_factor: int = 1
+    _normalized: _NormTailFloor = field(init=False, repr=False)
+    _weighted: _NormTailFloor = field(init=False, repr=False)
+    _fused: tuple[_NormTailFloor, ...] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        shape, scale, raw = _shape(self.shape), self.scale, self.raw_bound
+        if (
+            type(scale) is not int or not 2 <= scale <= 1 << 61 or scale & (scale - 1)
+            or type(raw) is not int or not 0 < raw < 1 << 62
+            or type(self.gamma) is not tuple or len(self.gamma) != shape[-1]
+            or any(type(g) is not int or not -(1 << 63) <= g < 1 << 63 for g in self.gamma)
+            or type(self.prefix) is not str or not self.prefix
+        ):
+            raise SharedMPCError("invalid exact normalization tail contract")
+        factor = self.weight_factor
+        if (type(factor) is not int or factor <= 0 or scale % factor
+                or any(g % factor for g in self.gamma)):
+            raise SharedMPCError("invalid exact normalization tail weight factor")
+        normalized_bound = -(-raw // scale)
+        if normalized_bound * max(map(abs, self.gamma)) >= 1 << 62:
+            raise SharedMPCError("normalization weight product exceeds strict signed gap")
+        fraction_bits = scale.bit_length() - 1
+        normalized, weighted = [], []
+        fused: dict[int, list[int]] = {}
+        for lane, gamma in enumerate(self.gamma):
+            if not gamma:
+                continue
+            if gamma % scale == 0:
+                normalized.append(lane)
+                continue
+            divisor = scale // abs(gamma)
+            bits = fraction_bits + divisor.bit_length() - 1
+            fused_bound = raw + (scale - 1 if gamma < 0 else 0)
+            if scale % abs(gamma) == 0 and bits < 63 and fused_bound < 1 << 62:
+                fused.setdefault(bits, []).append(lane)
+            else:
+                normalized.append(lane)
+                weighted.append(lane)
+
+        object.__setattr__(self, "_normalized", _NormTailFloor(
+            f"{self.prefix}.normalize_truncate", tuple(normalized), fraction_bits, raw,
+        ))
+        object.__setattr__(self, "_weighted", _NormTailFloor(
+            f"{self.prefix}.weight_truncate", tuple(weighted), (scale // factor).bit_length() - 1,
+            normalized_bound * max((abs(self.gamma[i]) // factor for i in weighted), default=1),
+        ))
+        object.__setattr__(self, "_fused", tuple(
+            _NormTailFloor(
+                f"{self.prefix}.weight_fused_{bits}_truncate", tuple(lanes), bits,
+                raw + (scale - 1 if any(self.gamma[i] < 0 for i in lanes) else 0),
+            )
+            for bits, lanes in sorted(fused.items())
+        ))
+
+    def schedule(self) -> tuple[tuple[str, tuple[int, ...], int], ...]:
+        return tuple(
+            (floor.name, (*self.shape[:-1], len(floor.lanes)), floor.bits)
+            for floor in (self._normalized, self._weighted, *self._fused) if floor.lanes
+        )
+
+    async def run(self, party: SharedComputeParty, raw: SharedTensor) -> SharedTensor:
+        runtime = party.runtime
+        runtime._check(raw)
+        if (party.truncation_method == "probabilistic" or raw.shape != self.shape
+                or raw.scale != self.scale**2):
+            raise SharedMPCError("normalization tail requires an exact, matching raw product")
+
+        def select(value, lanes):
+            selected = np.ascontiguousarray(value.values[..., lanes])
+            return SharedTensor(raw.session_id, raw.tensor_id, raw.party, selected, value.scale)
+
+        async def truncate(floor, value):
+            encoded = runtime.reinterpret_scale(value, self.scale << floor.bits, f"{floor.name}.scaled")
+            return await party.truncate(encoded, floor.name, bits=floor.bits, signed_bound=floor.bound)
+
+        output = np.zeros(self.shape, dtype=np.uint64)
+        normal, weight = self._normalized, self._weighted
+        if normal.lanes:
+            first = await truncate(normal, select(raw, normal.lanes))
+            integral = [g // self.scale if g % self.scale == 0 else 0 for g in self.gamma]
+            output[..., normal.lanes] = runtime.mul_public_tensor(
+                first, [integral[i] for i in normal.lanes], f"{self.prefix}.integral_weight",
+            ).values
+            if weight.lanes:
+                offsets = {lane: index for index, lane in enumerate(normal.lanes)}
+                local = select(first, tuple(offsets[i] for i in weight.lanes))
+                weighted = runtime.mul_public_tensor(
+                    local, [self.gamma[i] // self.weight_factor for i in weight.lanes],
+                    f"{self.prefix}.fractional_weight",
+                )
+                output[..., weight.lanes] = (await truncate(weight, weighted)).values
+        for floor in self._fused:
+            # For negative gamma, -floor(raw/S) = floor((-raw + S - 1)/S).
+            signs = [-1 if self.gamma[i] < 0 else 1 for i in floor.lanes]
+            reflected = runtime.mul_public_tensor(select(raw, floor.lanes), signs, f"{floor.name}.sign")
+            shifted = runtime.add_public(
+                reflected, [self.scale - 1 if sign < 0 else 0 for sign in signs], f"{floor.name}.bias",
+            )
+            output[..., floor.lanes] = (await truncate(floor, shifted)).values
+        return SharedTensor(raw.session_id, f"{self.prefix}.weighted", raw.party, output, self.scale)
 
 
 def _frozen(array: np.ndarray, dtype: str) -> np.ndarray:
