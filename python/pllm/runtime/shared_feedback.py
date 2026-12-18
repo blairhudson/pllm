@@ -87,6 +87,57 @@ class SharedFeedbackResult:
     kv: tuple[SharedTensor, ...]
 
 
+def _feedback_share(party: SharedComputeParty, name: str, values: np.ndarray, scale: int = 1) -> SharedTensor:
+    runtime = party.runtime
+    return SharedTensor(runtime.session_id, name, runtime.party, np.ascontiguousarray(values), scale)
+
+
+async def _feedback_head(
+    party: SharedComputeParty, plan: BinaryFeedbackPlan, x: SharedTensor, operation: str,
+) -> SharedTensor:
+    i, j = plan.logits
+    # floor((logit0 - logit1) / 2**bits) is -1 iff token one wins.
+    bits = plan.score_bound.bit_length()
+    score = _feedback_share(party, "score", x.values[..., i:i+1] - x.values[..., j:j+1], 1 << bits)
+    sign = await party.truncate(score, operation, bits=bits, signed_bound=plan.score_bound)
+    return party.runtime.mul_public(sign, -1, "token")
+
+
+def _feedback_embedding(party: SharedComputeParty, plan: BinaryFeedbackPlan, token: SharedTensor) -> SharedTensor:
+    runtime = party.runtime
+    base, other = plan.embeddings
+    delta = runtime.mul_public_tensor(runtime.broadcast_last(token, len(base), "index"), other - base, "delta")
+    return runtime.reinterpret_scale(runtime.add_public(delta, base, "embedding"),
+                                     plan.layers[0].attention.scale, "feedback")
+
+
+def _public_candidates(party: SharedComputeParty, plan: BinaryFeedbackPlan) -> np.ndarray:
+    if party.runtime.party == 0:
+        return plan.embeddings.view(np.uint64)
+    return np.zeros_like(plan.embeddings, dtype=np.uint64)
+
+
+async def _select_feedback(
+    party: SharedComputeParty, first: np.ndarray, second: np.ndarray,
+    branches: list[np.ndarray], operation: str,
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Select the next decision and branch state together with one multiplication."""
+    packed = np.concatenate([second, *(rows.reshape(2, -1) for rows in branches)], axis=1)
+    choice = np.broadcast_to(first, (1, packed.shape[1]))
+    delta = await party.multiply(
+        _feedback_share(party, "choice", choice),
+        _feedback_share(party, "difference", packed[1:] - packed[:1]), operation,
+    )
+    selected = packed[:1] + delta.values
+    offset = 1
+    state = []
+    for rows in branches:
+        end = offset + rows[0].size
+        state.append(selected[:, offset:end].reshape(1, *rows.shape[1:]))
+        offset = end
+    return selected[:, :1], state
+
+
 async def run_binary_feedback(
     party: SharedComputeParty, plan: BinaryFeedbackPlan, prompt: SharedTensor, *, parallel: bool,
     shared_prefix: bool = False,
@@ -99,18 +150,13 @@ async def run_binary_feedback(
     layers = []
 
     def share(name, values, scale=1):
-        return SharedTensor(runtime.session_id, name, runtime.party, np.ascontiguousarray(values), scale)
+        return _feedback_share(party, name, values, scale)
 
     async def forward(x, position):
         for layer in layers:
             x = await layer.run(x, position=position)
-        i, j = plan.logits
-        # floor((logit0 - logit1) / 2**bits) is -1 iff token one wins.
-        bits = plan.score_bound.bit_length()
-        score = share("score", x.values[..., i:i+1] - x.values[..., j:j+1], 1 << bits)
         stop = 2 if shared_prefix else position + x.shape[1]
-        sign = await party.truncate(score, f"head.{stop}", bits=bits, signed_bound=plan.score_bound)
-        return runtime.mul_public(sign, -1, "token")
+        return await _feedback_head(party, plan, x, f"head.{stop}")
 
     try:
         _validate_mode(parallel, shared_prefix)
@@ -124,9 +170,7 @@ async def run_binary_feedback(
         ]
         if parallel:
             # Both public alternatives are always evaluated. The prompt stays shared.
-            candidates = np.zeros_like(plan.embeddings, dtype=np.uint64)
-            if runtime.party == 0:
-                candidates[:] = plan.embeddings.view(np.uint64)
+            candidates = _public_candidates(party, plan)
             if shared_prefix:
                 rows = np.concatenate((prompt.values, candidates[None]), axis=1)
             else:
@@ -137,12 +181,7 @@ async def run_binary_feedback(
         else:
             token = await forward(prompt, 0)
             first = token.values[0]
-            base, other = plan.embeddings
-            delta = runtime.mul_public_tensor(
-                runtime.broadcast_last(token, len(base), "index"), other - base, "delta",
-            )
-            row = runtime.add_public(delta, base, "embedding")
-            second = (await forward(runtime.reinterpret_scale(row, prompt.scale, "feedback"), 1)).values[:, 0]
+            second = (await forward(_feedback_embedding(party, plan, token), 1)).values[:, 0]
         kv = tuple(t for layer in layers for t in layer.attention.cache_tensors())
         if parallel:
             # One Beaver batch selects the second decision and branch-dependent state words.
@@ -151,21 +190,12 @@ async def run_binary_feedback(
                 t.values[:, :, 1:].transpose(2, 1, 0, 3) if shared_prefix else t.values
                 for t in kv
             ]
-            packed = np.concatenate([second, *(rows.reshape(2, -1) for rows in branches)], axis=1)
-            choice = np.broadcast_to(first, (1, packed.shape[1]))
-            delta = await party.multiply(share("choice", choice),
-                                         share("difference", packed[1:] - packed[:1]), "commit")
-            selected = packed[:1] + delta.values
-            second = selected[:, :1]
-            offset = 1
+            second, selected = await _select_feedback(party, first, second, branches, "commit")
             committed = []
-            for t, rows in zip(kv, branches, strict=True):
-                end = offset + rows[0].size
-                values = selected[:, offset:end].reshape(1, *rows.shape[1:])
+            for t, values in zip(kv, selected, strict=True):
                 if shared_prefix:
                     values = np.concatenate((t.values[:, :, :1], values), axis=2)
                 committed.append(share(t.tensor_id, values, t.scale))
-                offset = end
             kv = tuple(committed)
         return SharedFeedbackResult(share("tokens", np.concatenate((first, second), axis=1)), kv)
     except BaseException:

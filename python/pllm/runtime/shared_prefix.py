@@ -1,10 +1,10 @@
-"""Party-local attention layout for one prompt and two public candidates."""
+"""Party-local causal layout for one common row and two public candidates."""
 
 from __future__ import annotations
 
 import numpy as np
 
-from .shared_attention import NetworkSharedAttention, SharedKVAttentionPlan, _local_tensor
+from .shared_attention import NetworkSharedAttention, SharedKVAttentionPlan, SharedKVCache, _local_tensor
 from .shared_mpc import SharedMPCError, SharedTensor
 from .shared_party import SharedComputeParty
 from .shared_session import SessionStatus
@@ -16,39 +16,106 @@ PREFIX_ROWS = (1, 3)
 class NetworkSharedPrefixAttention:
     """Project three rows once; use the regular two-branch causal attention."""
 
-    def __init__(self, party: SharedComputeParty, plan: SharedKVAttentionPlan, *, prefix: str):
+    def __init__(
+        self, party: SharedComputeParty, plan: SharedKVAttentionPlan, *, prefix: str,
+        maximum_tokens: int | None = None,
+    ):
+        if not prefix or (maximum_tokens is not None and (
+            type(maximum_tokens) is not int or not 2 <= maximum_tokens <= plan.probability_scale
+        )):
+            raise SharedMPCError("shared prefix attention identity or capacity is invalid")
         self.party, self.plan, self.prefix = party, plan, prefix
         self.projected_rows = 0
-        self._kv: tuple[SharedTensor, SharedTensor] | None = None
+        self._pending: tuple[SharedTensor, SharedTensor] | None = None
+        self._cache = None if maximum_tokens is None else SharedKVCache(
+            party.runtime.session_id, party.runtime.party, maximum_tokens,
+        )
+        self._kv_bound = 0
+        self._busy = False
 
     def _require_active(self) -> None:
         if self.party.peer.state.status is not SessionStatus.ACTIVE:
-            self._kv = None
+            self._clear()
             raise SharedMPCError("shared prefix attention session is inactive")
 
-    def cache_tensors(self) -> tuple[SharedTensor, SharedTensor]:
+    def check_position(self, position: int) -> None:
         self._require_active()
-        if self._kv is None:
+        if (self._busy or self._pending is not None or type(position) is not int
+                or position != (0 if self._cache is None else self._cache.length)
+                or (self._cache is not None and position + 2 > self._cache.maximum_tokens)):
+            raise SharedMPCError("shared prefix position is stale, pending or outside capacity")
+
+    def candidate_tensors(self) -> tuple[SharedTensor, SharedTensor]:
+        """Return staged [common, candidate zero, candidate one] KV shares."""
+        self._require_active()
+        if self._pending is None or self._busy:
             raise SharedMPCError("shared prefix attention cache is empty")
-        key, value = self._kv
-        key_copy = _local_tensor(key, key.tensor_id, key.values.copy())
-        return key_copy, _local_tensor(
-            value, value.tensor_id, value.values.copy(),
-        )
+        key, value = self._pending
+        return _local_tensor(key, key.tensor_id, key.values.copy()), _local_tensor(
+            value, value.tensor_id, value.values.copy())
+
+    def cache_tensors(self) -> tuple[SharedTensor, SharedTensor]:
+        """Inspect committed history; the original one-shot layout has no commit API."""
+        if self._cache is None:
+            return self.candidate_tensors()
+        self._require_active()
+        if self._busy or self._pending is not None:
+            raise SharedMPCError("shared prefix history has an unfinished step")
+        key, value = self._cache.tensors()
+        return _local_tensor(key, key.tensor_id, key.values.copy()), _local_tensor(
+            value, value.tensor_id, value.values.copy())
+
+    def commit(self, key: SharedTensor, value: SharedTensor) -> None:
+        """Append the common row and the selected next row; leave old KV untouched."""
+        try:
+            if self._cache is None:
+                raise SharedMPCError("one-shot shared prefix cannot commit resident history")
+            pending = self.candidate_tensors()
+            committed = []
+            for tensor, selected in zip(pending, (key, value), strict=True):
+                if (selected.shape != (*tensor.shape[:2], 1, tensor.shape[-1])
+                        or selected.scale != tensor.scale or selected.session_id != tensor.session_id
+                        or selected.party != tensor.party):
+                    raise SharedMPCError("selected KV share differs from staged geometry or identity")
+                committed.append(_local_tensor(
+                    tensor, tensor.tensor_id, np.concatenate((tensor.values[:, :, :1], selected.values), axis=2),
+                ))
+            self._cache.append(*committed)
+            self._pending = None
+        except BaseException:
+            self.cancel()
+            raise
+
+    def _clear(self) -> None:
+        self._pending = None
+        self._kv_bound = 0
+        if self._cache is not None:
+            self._cache.invalidate()
 
     def cancel(self) -> None:
-        self._kv = None
+        self._clear()
         self.party.peer.state.abort("shared prefix attention cancelled")
         self.party.preprocessing.cancel()
 
-    async def run(self, hidden: SharedTensor, *, hidden_bound: int) -> SharedTensor:
-        # The layer owns the in-flight guard and retires this state on failure.
-        self._require_active()
-        plan, base = self.plan, f"{self.prefix}.2"
+    async def run(self, hidden: SharedTensor, *, position: int = 0, hidden_bound: int) -> SharedTensor:
+        self.check_position(position)
+        if hidden.shape[:2] != PREFIX_ROWS or hidden.scale != self.plan.scale:
+            raise SharedMPCError("shared prefix input geometry or scale is invalid")
+        self._busy = True
+        try:
+            return await self._project_and_attend(hidden, position, hidden_bound)
+        except BaseException:
+            self.cancel()
+            raise
+        finally:
+            self._busy = False
+
+    async def _project_and_attend(self, hidden: SharedTensor, position: int, hidden_bound: int) -> SharedTensor:
+        plan, base = self.plan, f"{self.prefix}.{position + 2}"
         projected, bound = await self.party.quantized_linear(
             hidden, plan.projection, f"{base}.qkv", signed_bound=hidden_bound,
         )
-        self.projected_rows = PREFIX_ROWS[1]
+        self.projected_rows += PREFIX_ROWS[1]
         query_end = plan.query_heads * plan.width
         key_end = query_end + plan.kv_heads * plan.width
 
@@ -60,24 +127,30 @@ class NetworkSharedPrefixAttention:
         key = split("kv.key", query_end, key_end, plan.kv_heads)
         value = split("kv.value", key_end, projected.shape[-1], plan.kv_heads)
 
-        def expand(tensor):
-            # [head, branch, token, width] -> [branch, head, token, width]
-            # The existing attention schedule still gives every lane fresh material.
-            rows = tensor.values[0][:, [[0, 1], [0, 2]], :]
-            return _local_tensor(tensor, tensor.tensor_id, rows.transpose(1, 0, 2, 3))
+        def expand(tensor, history=None):
+            # Each branch reads [common, candidate]; both get fresh attention material.
+            rows = tensor.values[0][:, [[0, 1], [0, 2]], :].transpose(1, 0, 2, 3)
+            if history is not None:
+                rows = np.concatenate((np.broadcast_to(history.values, (2, *history.shape[1:])), rows), axis=2)
+            return _local_tensor(tensor, tensor.tensor_id, rows)
 
+        previous_key, previous_value = (
+            self._cache.tensors() if self._cache is not None and position else (None, None)
+        )
+        kv_bound = max(self._kv_bound, bound)
         attention = NetworkSharedAttention(
             self.party, scale=plan.scale, prefix=f"{base}.attention",
             probability_scale=plan.probability_scale, reciprocal_iterations=plan.reciprocal_iterations,
             key_tile_size=plan.key_tile_size, reduced_rounds=plan.reduced_rounds,
-            reciprocal_method=plan.reciprocal_method,
+            reciprocal_method=plan.reciprocal_method, score_method=plan.score_method,
         )
         output = await attention.run(
-            expand(query), expand(key), expand(value),
-            query_bound=bound, key_bound=bound, value_bound=bound,
+            expand(query), expand(key, previous_key), expand(value, previous_value),
+            query_bound=bound, key_bound=kv_bound, value_bound=kv_bound,
         )
         self._require_active()
-        self._kv = key, value
+        self._kv_bound = kv_bound
+        self._pending = key, value
         rows = output.values
         compact = np.stack((rows[0, :, 0], rows[0, :, 1], rows[1, :, 1]), axis=1)[None]
         return _local_tensor(output, output.tensor_id, compact)

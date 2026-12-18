@@ -26,6 +26,7 @@ class SharedLayerPlan:
     batch_gate_up: bool
     staircase_norm: bool = False
     tight_attention_bound: bool = False
+    bounded_probability_mass: bool = False
 
     def __post_init__(self):
         a = self.attention
@@ -44,6 +45,11 @@ class SharedLayerPlan:
             raise SharedMPCError("batched gate and up need matching scales")
         if type(self.tight_attention_bound) is not bool or (self.tight_attention_bound and not self.staircase_norm):
             raise SharedMPCError("tight attention bound requires staircase normalization")
+        if type(self.bounded_probability_mass) is not bool or (
+            self.bounded_probability_mass
+            and (a.scale < 8 or self.capacity > a.probability_scale // 8 or a.probability_scale > 1 << 52)
+        ):
+            raise SharedMPCError("bounded probability mass exceeds its fixed-point domain")
 
     @property
     def bounds(self) -> tuple[int, int, int, int]:
@@ -54,10 +60,19 @@ class SharedLayerPlan:
             first = self.before_attention.bounds(self.input_bound, refine_inverse=True)
             normalized = first.weight_product // a.scale + 1
         value = a.projection.output_bound(normalized)
-        # Scores are checked in [-1/2, 1/2]. The quadratic weight is at most
-        # 13/8; Newton's inverse bound is 2P+2. Charge every visible position.
-        probability = (13 * (2 * a.probability_scale + 2)) // 8 + 1
-        attended = probability * value * self.capacity // a.probability_scale + 1
+        if self.bounded_probability_mass:
+            # For n visible positions, 5n/8 <= D/S <= 13n/8. With P=probability_scale
+            # and n<=P/8, the rounded initializer x<=P/n+1 is in [0,2P/n]
+            # and D*x/S<2P. The precision cap keeps binary64 rounding within 1.
+            # One update is y=floor(x*(2P-floor(D*x/S))/P).
+            # Maximizing the real quadratic gives y<=P*S/D+x/P<=2P/n.
+            # Hence D*y/S <= P+13/4 < 2P, so all subsequent updates stay nonnegative.
+            # The sum of individually floored probabilities is at most P+3.
+            mass = a.probability_scale + 3
+            attended = -(-mass * value // a.probability_scale)
+        else:
+            probability = (13 * (2 * a.probability_scale + 2)) // 8 + 1
+            attended = probability * value * self.capacity // a.probability_scale + 1
         residual = self.input_bound + self.output.output_bound(attended)
         second = self.before_mlp.bounds(residual, refine_inverse=True)
         return normalized, attended, residual, second.weight_product // a.scale + 1
@@ -72,8 +87,8 @@ class SharedLayerPlan:
         if (not prefix or type(start) is not int or type(stop) is not int
                 or not 0 <= start < stop <= self.capacity or type(batch) is not int or batch < 1):
             raise SharedMPCError("invalid shared layer step")
-        if type(shared_prefix) is not bool or (shared_prefix and (batch, start, stop) != (2, 0, 2)):
-            raise SharedMPCError("shared prefix requires two branches from position zero")
+        if type(shared_prefix) is not bool or (shared_prefix and (batch != 2 or stop - start != 2)):
+            raise SharedMPCError("shared prefix requires two rows and two branches")
         base = f"{prefix}.{stop}"
         rows = PREFIX_ROWS if shared_prefix else (batch, stop - start)
         shape = (*rows, self.before_attention.weight.size)
@@ -127,19 +142,24 @@ class NetworkSharedLayer:
 
     def __init__(
         self, party: SharedComputeParty, plan: SharedLayerPlan, *, prefix: str, batch: int = 1,
-        shared_prefix: bool = False,
+        shared_prefix: bool = False, resident_prefix: bool = False,
     ):
         if type(batch) is not int or batch < 1:
             raise SharedMPCError("invalid shared layer batch")
         if type(shared_prefix) is not bool or (shared_prefix and (batch != 2 or plan.capacity < 2 or not prefix)):
             raise SharedMPCError("shared prefix requires two branches and capacity for two tokens")
+        if type(resident_prefix) is not bool or (resident_prefix and not shared_prefix):
+            raise SharedMPCError("resident prefix requires shared-prefix execution")
         self.batch = batch
         if party.truncation_method == "probabilistic":
             raise SharedMPCError("shared layer requires exact truncation")
         self.party, self.plan, self.prefix = party, plan, prefix
         self._busy = False
         if shared_prefix:
-            self.attention = NetworkSharedPrefixAttention(party, plan.attention, prefix=prefix)
+            self.attention = NetworkSharedPrefixAttention(
+                party, plan.attention, prefix=prefix,
+                maximum_tokens=plan.capacity if resident_prefix else None,
+            )
         else:
             self.attention = NetworkSharedKVAttention(
                 party, plan.attention, prefix=prefix, maximum_tokens=plan.capacity,
@@ -157,9 +177,10 @@ class NetworkSharedLayer:
                     or type(position) is not int):
                 raise SharedMPCError("shared layer sequence, position or scale is invalid")
             if isinstance(self.attention, NetworkSharedPrefixAttention):
-                if position != 0 or hidden.shape[:2] != PREFIX_ROWS or self.attention.projected_rows:
+                if hidden.shape[:2] != PREFIX_ROWS:
                     raise SharedMPCError("shared prefix needs one prompt and two candidate rows")
-                stop = 2
+                self.attention.check_position(position)
+                stop = position + 2
             elif (hidden.shape[0] != self.batch or position * self.batch != self.attention.projected_rows
                     or not 0 < hidden.shape[1] <= plan.capacity - position):
                 raise SharedMPCError("shared layer sequence, position or scale is invalid")
@@ -171,10 +192,7 @@ class NetworkSharedLayer:
                 party, plan.before_attention, prefix=f"{base}.pre", refine_inverse=True,
                 staircase=plan.staircase_norm,
             ).run(hidden, signed_bound=plan.input_bound)
-            if isinstance(self.attention, NetworkSharedPrefixAttention):
-                heads = await self.attention.run(x, hidden_bound=normalized)
-            else:
-                heads = await self.attention.run(x, position=position, hidden_bound=normalized)
+            heads = await self.attention.run(x, position=position, hidden_bound=normalized)
             merged = SharedTensor(
                 heads.session_id, f"{base}.merged", heads.party,
                 np.ascontiguousarray(heads.values.transpose(0, 2, 1, 3).reshape(*hidden.shape[:2], -1)),
