@@ -166,26 +166,49 @@ the benchmark process during the request, including local emulation overhead.
 
 | Selections | RTT | Response s | Dealer s | Holder s | Client CPU s | Client TCP bytes | All TCP bytes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| [1](../evidence/fusefss-sdk/feedback-1-rtt5.json) | 5 ms | 4.130 | 0.930 | 2.231 | 0.498 | 84,265 | 3,910,951 |
-| [1](../evidence/fusefss-sdk/feedback-1-rtt30.json) | 30 ms | 12.983 | 1.989 | 9.479 | 1.270 | 84,267 | 3,910,953 |
-| [2](../evidence/fusefss-sdk/feedback-2-rtt5.json) | 5 ms | 9.942 | 3.875 | 5.100 | 1.066 | 84,290 | 14,268,346 |
-| [2](../evidence/fusefss-sdk/feedback-2-rtt30.json) | 30 ms | 30.302 | 7.687 | 21.018 | 2.976 | 84,292 | 14,268,348 |
+| [1](../evidence/fusefss-sdk/feedback-1-rtt5.json) | 5 ms | 4.279 | 0.917 | 2.410 | 0.510 | 84,551 | 3,911,237 |
+| [1](../evidence/fusefss-sdk/feedback-1-rtt30.json) | 30 ms | 12.932 | 1.943 | 9.437 | 1.246 | 84,553 | 3,911,239 |
+| [2](../evidence/fusefss-sdk/feedback-2-rtt5.json) | 5 ms | 9.719 | 3.895 | 4.841 | 0.972 | 84,576 | 14,268,632 |
+| [2](../evidence/fusefss-sdk/feedback-2-rtt30.json) | 30 ms | 29.553 | 7.450 | 20.512 | 2.564 | 84,580 | 14,268,636 |
 
 TCP counts cover both directions in each request, including setup, excluding
 startup and packet headers. At 30 ms with two selections:
 
 - **Client budget missed.** Online client bodies were 304 bytes sent and
   1,556 received (930 bytes/output combined). The full client stream cost
-  42,146 bytes/output. The shared client process peaked at 149.34 MB over its
-  lifetime; sampled aggregate RSS peaked at 466.12 MB for this arm. These
+  42,290 bytes/output. The shared client process peaked at 130.56 MB over its
+  lifetime; sampled aggregate RSS peaked at 449.58 MB for this arm. These
   measurements cannot isolate phone memory or compare fresh client peaks.
 - **Dealer dominated traffic.** Dealer–holder streams carried 11,855,544 bytes
   (83% of all traffic); holder–holder streams carried 2,328,512. Delivery
-  callbacks took 7.267 s of 7.687 s preparation.
+  callbacks took 7.098 s of 7.450 s preparation.
 - **Holder execution was most sensitive to RTT.** Raising RTT by 25 ms added
-  20.36 s to response time, of which 15.92 s was in the holder interval.
-  Peer stream sizes were identical. Measure dependent exchanges directly
-  before optimizing; two elapsed-time samples cannot identify a round count.
+  19.83 s to response time, of which 15.67 s was in the holder interval.
+  Peer stream sizes were identical.
+
+### Holder exchanges
+
+Startup prices the maximum two selections (549 frames per holder) even when
+only one is requested. The example quotes each actual request with the SDK
+and checks that **both** holders acknowledge exactly that many sends at both
+RTTs. Operator counts come from the complete joined-ARS schedule, not timers.
+The exchange column measures callback wall time on the slower holder, including
+bridge, RPC and mailbox waits. Both holders send concurrently.
+
+| Selections | Quoted / observed sends per holder | RMSNorm | Softmax | Rest | Exchange s at 5 / 30 ms RTT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 253 / 253 | 204 | 16 | 33 | 2.083 / 9.065 |
+| 2 | 549 / 549 | 414 | 68 | 67 | 4.033 / 19.433 |
+
+At two selections, exchange callbacks explain 15.40 s of the 15.67 s holder
+increase. RMSNorm accounts for 75.4% of sends, not necessarily that share of
+time. The [normalization index](../../crates/pllm-garble/src/fusefss_backend/composition/norm.rs)
+updates exponent and mantissa through 49 dependent selects each. Next test:
+derive private bin indicators from adjacent threshold comparisons, batch
+independent products and sum the selected candidates. Compare against the
+serial index at power-of-two boundaries and on invalid rows, then repeat this
+WAN control. Preserve both Q12 floors, validity masking and one-use material;
+measure extra live memory and dealer traffic before trying trained widths.
 
 ### Baseline decision: still open
 

@@ -632,6 +632,19 @@ callbacks, and each holder's native execution. Preparation outside callbacks
 includes planning, issuance, encoding and bridge work. The reported maximum holder
 duration is not the client online interval; client online time remains unknown.
 
+`phase_timing.peer_sends_by_holder` counts acknowledged peer sends. Each
+holder's `exchange_callback_seconds_by_holder` is part of its native run and
+includes the bridge, RPC and mailbox waits. The holders run concurrently;
+do not add their clocks or treat each send as a distinct network RTT.
+Older samples without these metrics report null for both.
+
+For a request-specific tensor schedule, pass `input_rows`, `outputs` and
+`floor_policy="compare-linear"` to `pllm.runtime.fss_source.describe_source`.
+In `arms.joined_ars.floor_transport`, `peer_frames_per_holder_by_operator`
+attributes frames to the dispatching instruction, including its checks.
+`validity_mask` counts the final checked-output mask. Only a complete walk
+prices the entire request. Compare with [measured feedback sends](../plans/client-light-wan.md#holder-exchanges).
+
 A separate generated dense-RoPE sample records 3,875 material records and 4,513
 peer frames per holder. Dealer preparation takes 5.396 seconds, including 5.279
 seconds in delivery callbacks (97.82%). Maximum holder-native execution takes

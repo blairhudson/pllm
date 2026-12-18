@@ -7,6 +7,8 @@ from examples.papers.fusefss_smoke import checked_experiment
 from pllm._benchmark_contract import digest
 from pllm.deployment import LinkConditions, WanConditions
 from pllm.runtime.benchmark_cli import run_loopback_benchmark
+from pllm.runtime.fss_protocol import HOLDERS
+from pllm.runtime.fss_source import describe_source
 
 
 def main():
@@ -21,6 +23,16 @@ def main():
     # Independent Q12 oracle in test_fss_sdk: 1 -> 2 -> 0. Reusing the
     # initial prefix or feeding back either other ID changes selection two.
     for count, expected in ((1, "<unk>"), (2, "<unk> user: safe")):
+        # Startup prices the whole envelope. Quote the actual request, using
+        # the executable joined floor rather than the comparison-only split.
+        quote = describe_source(experiment, input_rows=1, outputs=count, floor_policy="compare-linear")
+        joined = quote["arms"]["joined_ars"]
+        census = joined["floor_transport"]
+        groups = census["peer_frames_per_holder_by_operator"]
+        frames = census["peer_frames_per_holder"]
+        if joined["extent"] != "complete" or not frames or sum(groups.values()) != frames:
+            raise ValueError(f"Incomplete frame census for {count} selections")
+        print(f"{count} selections: {frames} quoted frames per holder", groups, flush=True)
         for rtt in (5, 30):
             link = LinkConditions(latency_ms=rtt / 2)
             report = run_loopback_benchmark(
@@ -45,9 +57,15 @@ def main():
                     and measured["link_conditions_digest"] == link.digest):
                 raise ValueError(f"Feedback, model or WAN check failed: {path}")
             timing = run["phase_timing"]
+            if timing["peer_sends_by_holder"] != dict.fromkeys(HOLDERS, frames):
+                raise ValueError(f"Holder sends differ from request quote: {path}")
+            exchange = timing["exchange_callback_seconds_by_holder"]
+            if not all(0 < exchange[h] <= timing["online_seconds_by_holder"][h] for h in HOLDERS):
+                raise ValueError(f"Missing or invalid holder exchange clocks: {path}")
             print(path.name, f"response={run['durations']['full_seconds']:.3f}s",
                   f"dealer={timing['preparation_seconds']:.3f}s",
                   f"holders={timing['online_seconds']:.3f}s",
+                  f"sends/holder={frames}", f"exchange={max(exchange.values()):.3f}s",
                   f"online client bodies={ledger['online_client_serialized_body_bytes']} B",
                   f"client TCP={measured['request_client_stream_bytes']} B",
                   f"all TCP={measured['request_all_link_stream_bytes']} B", flush=True)

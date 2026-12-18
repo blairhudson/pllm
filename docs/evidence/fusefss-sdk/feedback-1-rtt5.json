@@ -18,8 +18,8 @@
     "prefill_cache_mib": 0,
     "prefill_cache_mode": "exact",
     "prefill_cache_bound_tokens": null,
-    "warmup_prompt_digest": "d0a2a90b6f14d591af5e6a94c47f4cdcee9dc6aa0394687b0f74bcdf18dcf0e7",
-    "prompt_digest": "d0a2a90b6f14d591af5e6a94c47f4cdcee9dc6aa0394687b0f74bcdf18dcf0e7",
+    "warmup_prompt_digest": "7770d1bbe51ee63c21079eca4cf69138055255045273fc27c83f916232f5fed4",
+    "prompt_digest": "7770d1bbe51ee63c21079eca4cf69138055255045273fc27c83f916232f5fed4",
     "prompt_sequence_digest": null,
     "source_lock_digest": "31c120795ae1cee16c907d821a623d7bb154c3399b12c896c4b1721bbebb09d2",
     "sampling": {
@@ -58,7 +58,7 @@
   },
   "summary": {
     "completed_runs": 1,
-    "median_full_seconds": 4.129622375,
+    "median_full_seconds": 4.279394625,
     "median_online_seconds": null,
     "median_ttft_seconds": null,
     "median_tokens_per_second": null,
@@ -66,17 +66,17 @@
     "median_covered_all_link_serialized_body_bytes": 3640342,
     "total_run_online_all_link_serialized_body_bytes": 631258,
     "total_run_covered_all_link_serialized_body_bytes": 3640342,
-    "total_run_full_seconds": 4.129622375,
+    "total_run_full_seconds": 4.279394625,
     "total_output_tokens": 1,
     "total_accounted_benchmark_body_bytes": 3640342,
     "accounted_setup_through_first_response_body_bytes": 3640342,
     "body_counter_coverage": "fss_client_controls_dealer_packets_acks_direct_peer_v1",
-    "median_final_disclosure_seconds": 3.409564625,
-    "median_fss_dealer_preparation_seconds": 0.92958225,
-    "median_fss_delivery_callback_seconds": 0.859682958,
-    "median_fss_seal_callback_seconds": 0.011428042,
-    "median_fss_preparation_outside_callbacks_seconds": 0.05847125,
-    "median_fss_max_holder_native_run_seconds": 2.231049208,
+    "median_final_disclosure_seconds": 3.555603167,
+    "median_fss_dealer_preparation_seconds": 0.917131959,
+    "median_fss_delivery_callback_seconds": 0.85428279,
+    "median_fss_seal_callback_seconds": 0.012933666,
+    "median_fss_preparation_outside_callbacks_seconds": 0.049915503,
+    "median_fss_max_holder_native_run_seconds": 2.409846,
     "generated_output_tokens": 1,
     "online_mb_per_output_token": 0.631258,
     "covered_mb_per_output_token": 3.640342,
@@ -90,14 +90,14 @@
       "cold": true,
       "context_tokens": 1,
       "durations": {
-        "full_seconds": 4.129622375,
+        "full_seconds": 4.279394625,
         "generation_seconds": null,
         "online_seconds": null,
         "preparation_seconds": null,
         "tokens_per_second": null,
         "transition_seconds": null,
         "ttft_seconds": null,
-        "final_disclosure_seconds": 3.409564625
+        "final_disclosure_seconds": 3.555603167
       },
       "failure": null,
       "inventory": {
@@ -266,57 +266,63 @@
       },
       "processes": {
         "client": {
-          "cpu_seconds": 0.4980729999999999,
+          "cpu_seconds": 0.5097830000000001,
           "rss_peak_bytes": null
         },
         "dealer": {
-          "cpu_seconds": 0.200933,
+          "cpu_seconds": 0.180042,
           "phase_timing": {
-            "delivery_callback_ns": 859682958,
+            "delivery_callback_ns": 854282790,
+            "exchange_callback_ns": 0,
             "online_calls": 0,
             "online_ns": 0,
+            "peer_sends": 0,
             "preparation_calls": 1,
-            "preparation_ns": 929582250,
-            "seal_callback_ns": 11428042
+            "preparation_ns": 917131959,
+            "seal_callback_ns": 12933666
           },
-          "rss_peak_bytes": 109477888
+          "rss_peak_bytes": 105431040
         },
         "worker_a": {
-          "cpu_seconds": 0.815448,
+          "cpu_seconds": 0.962499,
           "phase_timing": {
             "delivery_callback_ns": 0,
+            "exchange_callback_ns": 2083446884,
             "online_calls": 1,
-            "online_ns": 2231049208,
+            "online_ns": 2409846000,
+            "peer_sends": 253,
             "preparation_calls": 0,
             "preparation_ns": 0,
             "seal_callback_ns": 0
           },
-          "rss_peak_bytes": 103350272
+          "rss_peak_bytes": 103219200
         },
         "worker_b": {
-          "cpu_seconds": 0.815736,
+          "cpu_seconds": 0.945863,
           "phase_timing": {
             "delivery_callback_ns": 0,
+            "exchange_callback_ns": 2064686754,
             "online_calls": 1,
-            "online_ns": 2221415334,
+            "online_ns": 2401024916,
+            "peer_sends": 253,
             "preparation_calls": 0,
             "preparation_ns": 0,
             "seal_callback_ns": 0
           },
-          "rss_peak_bytes": 103481344
+          "rss_peak_bytes": 103137280
         }
       },
-      "run_id": "bench-edd3e0dc7e331cc072b3db92453295a4",
+      "run_id": "bench-f00d656c74853980fb466c91917e60b9",
       "schema_version": 3,
       "status": "completed",
       "timestamps": {
-        "finished_at_ns": 1797566180057331000,
-        "first_token_at_ns": 1797566180055325000,
-        "last_token_at_ns": 1797566180055325000,
-        "online_started_at_ns": 1797566176645753000,
+        "finished_at_ns": 1797566956396552000,
+        "first_token_at_ns": 1797566956394947000,
+        "last_token_at_ns": 1797566956394947000,
+        "online_started_at_ns": 1797566952839334000,
         "preparation_finished_at_ns": null,
         "preparation_started_at_ns": null,
-        "started_at_ns": 1797566175927706000
+        "started_at_ns": 1797566952117151000
       },
       "tokens": {
         "authoritative": true,
@@ -339,15 +345,24 @@
         "output_text_digest": "a46d12cf0f0a1c3886977a47f95c83d312fa0146489b1f71b5f77b1aefa6797b"
       },
       "phase_timing": {
-        "preparation_seconds": 0.92958225,
-        "delivery_callback_seconds": 0.859682958,
-        "seal_callback_seconds": 0.011428042,
-        "preparation_outside_callbacks_seconds": 0.05847125,
+        "preparation_seconds": 0.917131959,
+        "delivery_callback_seconds": 0.85428279,
+        "seal_callback_seconds": 0.012933666,
+        "preparation_outside_callbacks_seconds": 0.049915503,
         "online_seconds_by_holder": {
-          "worker_a": 2.231049208,
-          "worker_b": 2.221415334
+          "worker_a": 2.409846,
+          "worker_b": 2.401024916
         },
-        "online_seconds": 2.231049208,
+        "peer_sends_by_holder": {
+          "worker_a": 253,
+          "worker_b": 253
+        },
+        "exchange_callback_seconds_by_holder": {
+          "worker_a": 2.083446884,
+          "worker_b": 2.064686754
+        },
+        "exchange_scope": "acknowledged_sends_and_serial_callback_wall_including_bridge_rpc_and_mailbox",
+        "online_seconds": 2.409846,
         "preparation_scope": "dealer_native_run_wall_including_serial_delivery_and_seal_callbacks",
         "outside_callbacks_scope": "native_planning_issuance_encoding_and_bridge_not_pure_compute",
         "online_scope": "maximum_holder_native_run_wall_not_client_online_interval",
@@ -365,19 +380,19 @@
     "schema": "pllm.topology_process_cpu.v1",
     "scope": "dashboard/client CPU from benchmark startup and role CPU from process birth; through the first cold measured response",
     "startup_cpu_seconds_by_role": {
-      "client": 0.248519,
-      "dealer": 0.261309,
-      "worker_a": 0.241674208,
-      "worker_b": 0.244399336
+      "client": 0.25035,
+      "dealer": 0.244200036,
+      "worker_a": 0.254723824,
+      "worker_b": 0.256381872
     },
-    "aggregate_startup_cpu_seconds": 0.995901544,
+    "aggregate_startup_cpu_seconds": 1.0056557320000001,
     "cold_first_response_cpu_seconds_by_role": {
-      "client": 0.899769,
-      "dealer": 0.465152008,
-      "worker_a": 1.0596762800000001,
-      "worker_b": 1.063160056
+      "client": 0.891115,
+      "dealer": 0.427195304,
+      "worker_a": 1.220112224,
+      "worker_b": 1.205170512
     },
-    "aggregate_cold_first_response_cpu_seconds": 3.4877573440000003,
+    "aggregate_cold_first_response_cpu_seconds": 3.74359304,
     "full_response_compute_cap_checked": false,
     "unmeasured": [
       "source resolution before dashboard startup, if any",
@@ -613,6 +628,15 @@
           "worker_a": null,
           "worker_b": null
         },
+        "peer_sends_by_holder": {
+          "worker_a": null,
+          "worker_b": null
+        },
+        "exchange_callback_seconds_by_holder": {
+          "worker_a": null,
+          "worker_b": null
+        },
+        "exchange_scope": "acknowledged_sends_and_serial_callback_wall_including_bridge_rpc_and_mailbox",
         "online_seconds": null,
         "preparation_scope": "dealer_native_run_wall_including_serial_delivery_and_seal_callbacks",
         "outside_callbacks_scope": "native_planning_issuance_encoding_and_bridge_not_pure_compute",
@@ -841,12 +865,12 @@
         "online_all_link_serialized_body_bytes": 631258,
         "online_client_serialized_body_bytes": 1844,
         "run_window_cpu_seconds_by_role": {
-          "client": 0.4980729999999999,
-          "worker_a": 0.815448,
-          "worker_b": 0.815736,
-          "dealer": 0.200933
+          "client": 0.5097830000000001,
+          "worker_a": 0.962499,
+          "worker_b": 0.945863,
+          "dealer": 0.180042
         },
-        "aggregate_run_window_cpu_seconds": 2.33019,
+        "aggregate_run_window_cpu_seconds": 2.5981870000000002,
         "total_wire_bytes": null,
         "full_response_compute_cap_checked": false,
         "total_body_bytes": 3640342,
@@ -859,15 +883,24 @@
           "fss_storage.worker_b.write_bytes": 1032372
         },
         "phase_timing": {
-          "preparation_seconds": 0.92958225,
-          "delivery_callback_seconds": 0.859682958,
-          "seal_callback_seconds": 0.011428042,
-          "preparation_outside_callbacks_seconds": 0.05847125,
+          "preparation_seconds": 0.917131959,
+          "delivery_callback_seconds": 0.85428279,
+          "seal_callback_seconds": 0.012933666,
+          "preparation_outside_callbacks_seconds": 0.049915503,
           "online_seconds_by_holder": {
-            "worker_a": 2.231049208,
-            "worker_b": 2.221415334
+            "worker_a": 2.409846,
+            "worker_b": 2.401024916
           },
-          "online_seconds": 2.231049208,
+          "peer_sends_by_holder": {
+            "worker_a": 253,
+            "worker_b": 253
+          },
+          "exchange_callback_seconds_by_holder": {
+            "worker_a": 2.083446884,
+            "worker_b": 2.064686754
+          },
+          "exchange_scope": "acknowledged_sends_and_serial_callback_wall_including_bridge_rpc_and_mailbox",
+          "online_seconds": 2.409846,
           "preparation_scope": "dealer_native_run_wall_including_serial_delivery_and_seal_callbacks",
           "outside_callbacks_scope": "native_planning_issuance_encoding_and_bridge_not_pure_compute",
           "online_scope": "maximum_holder_native_run_wall_not_client_online_interval",
@@ -919,8 +952,8 @@
       "config": "49bd1b26c2f38fada9381bff080165283eb70383f6d0fa19b315aa394c9cbc54"
     },
     "model_fingerprint": "06b7587909bdc20cfc4ab92b2476788ebef3f7636edf5a996f50aa8179433a1b",
-    "source_contract_bytes_sha256": "edc27e0da17000bf5e35e29d287ffa7eb89ba5fc1d685fc4f50345c16055d328",
-    "native_runtime_contract_digest": "a92a6f079ff1993bb80beaac95c1c3085a1ae1ef3f67d97c144eba80e2622c74",
+    "source_contract_bytes_sha256": "f5f5aa35cb12bb268981334b063f8fd2148ff4a8437cfb48336a0f40e09a86ee",
+    "native_runtime_contract_digest": "8a20326b39050fa3d7b55f6fdf88e23d43a080bdfd4c6180cdc3dc7b8b0b3544",
     "native_program_digest": "1a5084b494fcb70fa603a699480d63a05a7037c729347a50a19b4c797441db68",
     "model_config_digest": "0c22a5ce2a3b3b92d9fcf3910be954e6e627bcf3264811cd4a77f358d2c897b8",
     "input_tokens_bound": 1,
@@ -1404,9 +1437,9 @@
       "scope": "measured local inference under enforced shared party access rates and selected inter-party delay",
       "kernel_rate_snapshots_checked": false,
       "native_stream_rate_snapshots_checked": true,
-      "all_link_stream_bytes": 3913762,
-      "request_all_link_stream_bytes": 3910951,
-      "request_client_stream_bytes": 84265,
+      "all_link_stream_bytes": 3914048,
+      "request_all_link_stream_bytes": 3911237,
+      "request_client_stream_bytes": 84551,
       "native_delay_snapshots_checked": true,
       "link_conditions_digest": "44e6ce5af7c78ffb850c40dbd7500273fe07d83791415e885d3797b4a44eaecf",
       "conditions_digest": "a176039fdafccebecdf05b665d08b3b63fc0600df91aa6c155354c2474f74cdb",
@@ -1418,11 +1451,11 @@
         {
           "request_directed_stream_bytes": {
             "client->dealer": 24234,
-            "dealer->client": 3155,
+            "dealer->client": 3243,
             "client->worker_a": 24722,
-            "worker_a->client": 3716,
+            "worker_a->client": 3815,
             "client->worker_b": 24722,
-            "worker_b->client": 3716,
+            "worker_b->client": 3815,
             "dealer->worker_a": 1475671,
             "worker_a->dealer": 2758,
             "dealer->worker_b": 1475671,
@@ -1430,20 +1463,20 @@
             "worker_a->worker_b": 434914,
             "worker_b->worker_a": 434914
           },
-          "request_all_link_stream_bytes": 3910951,
-          "request_client_stream_bytes": 84265,
+          "request_all_link_stream_bytes": 3911237,
+          "request_client_stream_bytes": 84551,
           "generated_output_tokens": 1,
           "decode_output_tokens": null,
-          "full_seconds": 4.129622375,
+          "full_seconds": 4.279394625,
           "online_seconds": null,
           "decode_seconds": null,
-          "end_to_end_tokens_per_second": 0.24215289176410468,
+          "end_to_end_tokens_per_second": 0.23367791186118994,
           "online_tokens_per_second": null,
           "decode_tokens_per_second": null
         }
       ],
       "summary": {
-        "end_to_end_tokens_per_second": 0.24215289176410468,
+        "end_to_end_tokens_per_second": 0.23367791186118994,
         "online_tokens_per_second": null,
         "decode_tokens_per_second": null
       }
@@ -1638,11 +1671,11 @@
   "client_body_placement": null,
   "native_process_memory": {
     "schema": "pllm.native_process_memory.v1",
-    "sampled_total_peak_rss_bytes": 460832768,
-    "sampled_provider_peak_rss_bytes": 316309504,
-    "samples": 133,
+    "sampled_total_peak_rss_bytes": 436797440,
+    "sampled_provider_peak_rss_bytes": 311787520,
+    "samples": 135,
     "sample_interval_seconds": 0.05,
-    "maximum_sample_span_seconds": 0.0011094589717686176,
+    "maximum_sample_span_seconds": 0.001028374768793583,
     "complete": true,
     "scope": "same-window sum of client/dashboard and live provider RSS, startup through responses; includes native relay and sampler",
     "limitations": "sampling can miss short peaks; shared pages may count in more than one process; excludes OS file cache and GPU allocations not charged to process RSS"
@@ -1662,7 +1695,7 @@
           "dealer"
         ],
         "initialized": true,
-        "pid": 15668,
+        "pid": 18935,
         "state": "retired",
         "returncode": -15,
         "observation_kind": "wait"
@@ -1673,7 +1706,7 @@
           "worker_a"
         ],
         "initialized": true,
-        "pid": 15673,
+        "pid": 18936,
         "state": "retired",
         "returncode": -15,
         "observation_kind": "wait"
@@ -1684,7 +1717,7 @@
           "worker_b"
         ],
         "initialized": true,
-        "pid": 15674,
+        "pid": 18937,
         "state": "retired",
         "returncode": -15,
         "observation_kind": "wait"
@@ -1751,12 +1784,12 @@
     "scope": "client and in-process dashboard; excludes provider processes and OS file cache",
     "peak_scope": "process lifetime; multiple candidates require fresh processes for comparison",
     "before": {
-      "rss_bytes": 121487360,
-      "lifetime_peak_rss_bytes": 121487360
+      "rss_bytes": 98975744,
+      "lifetime_peak_rss_bytes": 98992128
     },
     "after": {
-      "rss_bytes": 144261120,
-      "lifetime_peak_rss_bytes": 144588800
+      "rss_bytes": 124698624,
+      "lifetime_peak_rss_bytes": 125042688
     }
   },
   "client_owned_memory": {
@@ -1767,16 +1800,16 @@
     "sampling_coverage": "unknown_or_partial",
     "sampled_peak_rss_sum_bytes": null,
     "sampled_peak_rss_sum_kind": "non_atomic_same_pass_estimate_not_simultaneous_peak_bound",
-    "sampled_peak_rss_lower_bound_bytes": 144556032,
+    "sampled_peak_rss_lower_bound_bytes": 125042688,
     "lower_bound_source": "maximum_individual_RSS_observation",
-    "samples": 142,
+    "samples": 143,
     "complete_member_samples": 0,
-    "missing_member_samples": 142,
-    "maximum_sample_span_seconds": 0.0011094589717686176,
+    "missing_member_samples": 143,
+    "maximum_sample_span_seconds": 0.001028374768793583,
     "latest": {
       "members": {
         "client": {
-          "rss_bytes": 144179200,
+          "rss_bytes": 124665856,
           "reason": null
         }
       },
@@ -1786,7 +1819,7 @@
       "same_pass_rss_sum_bytes": null
     },
     "individual_client_hwm": {
-      "bytes": 144588800,
+      "bytes": 125042688,
       "source": "resource.getrusage(RUSAGE_SELF)",
       "window": "client_process_birth_through_report_endpoint",
       "coverage": "individual_process_only_not_client_group",
@@ -1827,24 +1860,24 @@
     "runtime_floor_bytes": 829962832,
     "host": {
       "total": 34359738368,
-      "available": 12855377920,
+      "available": 12202590208,
       "swap_used": 1746206720,
-      "disk_free": 91522060288,
+      "disk_free": 90705985536,
       "availability_source": "macos_mach_dispatch_v2",
       "pressure": "normal",
-      "free": 1385906176,
-      "cached": 9257549824,
-      "purgeable": 478576640,
-      "reusable": 2211921920,
+      "free": 471040000,
+      "cached": 7989690368,
+      "purgeable": 300728320,
+      "reusable": 3741859840,
       "reserve_bytes": 0,
-      "admission_budget_bytes": 12855377920
+      "admission_budget_bytes": 12202590208
     },
     "estimate": {
       "scope": "conservative allocation estimate; not measured peak RSS",
       "runtime_kind": "fss",
       "model_plan_digest": null,
       "model_config_digest": "0c22a5ce2a3b3b92d9fcf3910be954e6e627bcf3264811cd4a77f358d2c897b8",
-      "pipeline_digest": "32ad72ed5dd26e2d9c24b5a9bbef44c6ef4394b00e3b3e762769afdaa44903da",
+      "pipeline_digest": "a35a4af9c75b5c5ea0215b9d92b5a6d8d74ab5fa9a343d5fe15f1e753efcfd11",
       "max_input_tokens": 1,
       "max_output_tokens": 2,
       "compiled_input_bound": 1,
@@ -1923,7 +1956,7 @@
           "capacity": "decoder",
           "client_peak_bytes": 6384,
           "combined_reservation_bytes": 27686886,
-          "contract_digest": "edc27e0da17000bf5e35e29d287ffa7eb89ba5fc1d685fc4f50345c16055d328",
+          "contract_digest": "f5f5aa35cb12bb268981334b063f8fd2148ff4a8437cfb48336a0f40e09a86ee",
           "cumulative_packet_bytes_per_party_bound": 3975644,
           "delivery_batch": {
             "body_bytes_bound": 1048576,
@@ -2075,8 +2108,8 @@
     "full_topology_admitted": true,
     "reservation_scope": "process_local_logical_memory_and_disk; not_filesystem_or_cross_process_quota",
     "source_qualification": {
-      "wall_seconds": 0.03221374982967973,
-      "process_cpu_seconds": 0.030308,
+      "wall_seconds": 0.027949000243097544,
+      "process_cpu_seconds": 0.027780000000000027,
       "scope": "coordinator_source_import_native_pricing_and_admission_before_children",
       "included_in_cold_cpu": true,
       "native_program_priced": true,
@@ -2085,7 +2118,7 @@
     }
   },
   "memory_guard": {
-    "minimum_host_available_bytes": 12615974912,
+    "minimum_host_available_bytes": 11911577600,
     "maximum_host_swap_growth_bytes": 0,
     "tripped": false,
     "scope": "0.25-second host pressure samples; not a peak client-memory measurement"
@@ -2115,7 +2148,7 @@
           "burst_bytes": 16384,
           "read_chunk_bytes": 8192,
           "max_connections": 32,
-          "elapsed_seconds": 2.0376278748735785,
+          "elapsed_seconds": 2.0214142920449376,
           "parties": {
             "client": {
               "upload": {
@@ -2214,7 +2247,7 @@
               "burst_bytes": 16384,
               "read_chunk_bytes": 8192,
               "max_connections": 32,
-              "elapsed_seconds": 2.0380808748304844,
+              "elapsed_seconds": 2.0217692498117685,
               "parties": {
                 "client": {
                   "upload": {
@@ -2310,7 +2343,7 @@
               "burst_bytes": 16384,
               "read_chunk_bytes": 8192,
               "max_connections": 32,
-              "elapsed_seconds": 6.9145627920515835,
+              "elapsed_seconds": 7.02093083364889,
               "parties": {
                 "client": {
                   "upload": {
@@ -2319,13 +2352,13 @@
                   },
                   "download": {
                     "bytes_per_second": 12500000.0,
-                    "admitted_bytes": 12048
+                    "admitted_bytes": 12334
                   }
                 },
                 "dealer": {
                   "upload": {
                     "bytes_per_second": 5000000.0,
-                    "admitted_bytes": 2954980
+                    "admitted_bytes": 2955068
                   },
                   "download": {
                     "bytes_per_second": 12500000.0,
@@ -2335,7 +2368,7 @@
                 "worker_a": {
                   "upload": {
                     "bytes_per_second": 5000000.0,
-                    "admitted_bytes": 441877
+                    "admitted_bytes": 441976
                   },
                   "download": {
                     "bytes_per_second": 12500000.0,
@@ -2345,7 +2378,7 @@
                 "worker_b": {
                   "upload": {
                     "bytes_per_second": 5000000.0,
-                    "admitted_bytes": 441877
+                    "admitted_bytes": 441976
                   },
                   "download": {
                     "bytes_per_second": 12500000.0,
@@ -2355,11 +2388,11 @@
               },
               "directed_stream_bytes": {
                 "client->dealer": 24684,
-                "dealer->client": 3638,
+                "dealer->client": 3726,
                 "client->worker_a": 25172,
-                "worker_a->client": 4205,
+                "worker_a->client": 4304,
                 "client->worker_b": 25172,
-                "worker_b->client": 4205,
+                "worker_b->client": 4304,
                 "dealer->worker_a": 1475671,
                 "worker_a->dealer": 2758,
                 "dealer->worker_b": 1475671,
@@ -2367,8 +2400,8 @@
                 "worker_a->worker_b": 434914,
                 "worker_b->worker_a": 434914
               },
-              "total_stream_bytes": 3913762,
-              "client_stream_bytes": 87076,
+              "total_stream_bytes": 3914048,
+              "client_stream_bytes": 87362,
               "scope": "rate-admitted TCP payload; HTTP/WebSocket/TLS framing included; each directed stream counted once",
               "excluded": [
                 "IP/TCP headers, ACKs and retransmissions",
@@ -2397,7 +2430,7 @@
   },
   "experiment": {
     "name": "generated-fss-checked-energy-feedback",
-    "configuration_digest": "978b4e34fa2bbb497fe62d9f918d79d0d482e3d8abf6484576bba656c5c0fd50",
-    "pipeline_digest": "32ad72ed5dd26e2d9c24b5a9bbef44c6ef4394b00e3b3e762769afdaa44903da"
+    "configuration_digest": "acff19f76ef73ecbee1b649aa950bcd4538f31769aa46d48f001e1a1d048cf44",
+    "pipeline_digest": "a35a4af9c75b5c5ea0215b9d92b5a6d8d74ab5fa9a343d5fe15f1e753efcfd11"
   }
 }
