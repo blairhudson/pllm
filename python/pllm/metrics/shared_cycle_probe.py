@@ -18,6 +18,7 @@ from pllm.deployment.wan import BENCHMARK_WAN
 from pllm.runtime.shared_adaptive import (
     ADAPTIVE_FLOOR_LIMIT, ADAPTIVE_KEY_LIMIT, AdaptiveComparisonPolicy, adaptive_comparison_policy,
 )
+from pllm.runtime.shared_attention import SCORE_FUSION_ENCODINGS
 from pllm.runtime.shared_compact_prep import CompactPreparationDealer, CompactPrepFormat
 from pllm.runtime.shared_cycle import CyclePhase, SharedCycleStock
 from pllm.runtime.shared_cycle_wide import CycleLookups, packetize_wide_preparation
@@ -48,6 +49,8 @@ class _CycleMethod:
     wide_arithmetic: bool = False
     global_key_target: int | None = None
     pack_short_controls: bool = False
+    pack_wide_controls: bool = False
+    step_exchange_target: int | None = None
 
 
 _DEFAULT_METHODS = ("budgeted", "hybrid_tree")
@@ -61,6 +64,14 @@ _METHODS = {
     "global_fused": _CycleMethod("adaptive", "indexed", "fusion", global_key_target=1_600_000),
     "global_wide_fused": _CycleMethod("adaptive", "indexed", "fusion", True, 1_600_000),
     "global_wide_floor_pack": _CycleMethod("adaptive", "indexed", "fusion", True, 1_600_000, pack_short_controls=True),
+    "global_floor_target": _CycleMethod(
+        "adaptive", "indexed", "fusion", True, 1_600_000,
+        pack_short_controls=True, pack_wide_controls=True, step_exchange_target=48,
+    ),
+    "global_full_floor_target": _CycleMethod(
+        "adaptive", "indexed", "fusion", True, ADAPTIVE_KEY_LIMIT,
+        pack_short_controls=True, pack_wide_controls=True, step_exchange_target=48,
+    ),
     "global_full_fused": _CycleMethod("adaptive", "indexed", "fusion", global_key_target=ADAPTIVE_KEY_LIMIT),
     "global_full_wide_fused": _CycleMethod("adaptive", "indexed", "fusion", True, ADAPTIVE_KEY_LIMIT),
 }
@@ -145,13 +156,15 @@ def _wide_packets(digest, stages, *, method, lookups=None):
                 wide_steps, lookups=lookups, wide_arithmetic=config.wide_arithmetic,
             )
             scope.enter_context(adaptive_comparison_policy(
-                AdaptiveComparisonPolicy(key_target_bytes=config.global_key_target), global_schedule=schedule,
+                AdaptiveComparisonPolicy(
+                    key_target_bytes=config.global_key_target, step_exchange_target=config.step_exchange_target,
+                ), global_schedule=schedule,
             ))
         issued = prepare_wide_steps(
             uuid4().hex, lookups.graph_digest if lookups else digest, wide_steps,
             direct_comparisons=config.allocator == "budgeted", compact_comparisons=config.allocator == "compact",
             adaptive_comparisons=config.allocator == "adaptive", wide_arithmetic=config.wide_arithmetic,
-            pack_short_controls=config.pack_short_controls,
+            pack_short_controls=config.pack_short_controls, pack_wide_controls=config.pack_wide_controls,
             for_delivery=True, opened_element_budget=opened, max_key_bytes_per_party=keys,
             max_material_body_bytes_per_party=body,
         )
@@ -173,6 +186,7 @@ def _wide_packets(digest, stages, *, method, lookups=None):
             step["inventory_entries"] += len(slots)
             step["dependent_duplex_rounds"] += sum(s.exchanges for s in slots)
             step["lookup_conversion_bits"] = sum(s.conversion_bits for s in slots)
+            step["lookup_boolean_opening_bits"] = sum(s.boolean_opening_bits for s in slots)
             step["lookup_key_bytes_per_party"] = sum(s.key_bytes for s in slots)
             ledger = step["material_per_party"]
             ledger["masks"] += sum(s.elements for s in slots)
@@ -182,6 +196,7 @@ def _wide_packets(digest, stages, *, method, lookups=None):
 
 
 async def _prepare_row(link, plan, prompt, digest, stages, method, native_threads, lookups=None):
+    prompt = plan.encode_prompt(prompt)
     began = perf_counter()
     packets, inventories = (), []
     try:
@@ -296,6 +311,7 @@ def _cycle_demand(stages, lookup_stages):
         floor_elements=opened, floor_element_limit=ADAPTIVE_FLOOR_LIMIT,
         lookup_key_bytes_per_party=sum(slot.key_bytes for slot in lookups),
         lookup_conversion_bits=sum(slot.conversion_bits for slot in lookups),
+        lookup_boolean_opening_bits=sum(slot.boolean_opening_bits for slot in lookups),
         key_limit_per_party=ADAPTIVE_KEY_LIMIT, unbatched_min_exchanges_by_step=rounds,
     )
 
@@ -312,6 +328,8 @@ async def _measure_cycles(link, plan, prompt, expected, method, native_threads, 
     demand = _cycle_demand(stages, lookup_stages)
     if _METHODS[method].global_key_target is not None:
         demand["global_key_target_per_party"] = _METHODS[method].global_key_target
+    if _METHODS[method].step_exchange_target is not None:
+        demand["step_exchange_target"] = _METHODS[method].step_exchange_target
     if demand["floor_elements"] > demand["floor_element_limit"]:
         return dict(method=method, status="preparation_refused", demand=demand,
                     error="exact session exceeds aggregate opening budget")
@@ -387,6 +405,7 @@ async def run_shared_cycle_probe(
     compact_lookups: bool = False, fuse_norm_tail: bool = False,
     precompute_embeddings: bool = False, aggregate_equal_scores: bool = False,
     prune_certified_qk: bool = False, indexed_probability: bool = False, score_encoding: str = "interval",
+    compact_qkv: bool = False,
     norm_lookup: RMSNormLookupMethod | None = None, gate_fusion: NetworkGateFusion | None = None,
 ) -> dict:
     """Run matched arms with repeated execute → retire → refill barriers."""
@@ -398,7 +417,7 @@ async def run_shared_cycle_probe(
         raise ValueError("choose unique supported shared cycle methods")
     if any(type(flag) is not bool for flag in (
         reuse_attention, native_arithmetic, native_score, compact_lookups, fuse_norm_tail, precompute_embeddings,
-        aggregate_equal_scores, prune_certified_qk, indexed_probability,
+        aggregate_equal_scores, prune_certified_qk, indexed_probability, compact_qkv,
     )):
         raise ValueError("shared cycle feature flags must be Boolean")
     if compact_lookups and any(_METHODS[m].score != "fusion" for m in methods):
@@ -407,8 +426,10 @@ async def run_shared_cycle_probe(
         raise ValueError("equal score aggregation requires compact lookups")
     if prune_certified_qk and not compact_lookups:
         raise ValueError("certified QK pruning requires compact lookups")
-    if score_encoding not in ("interval", "packed_point", "packed_feedback"):
+    if score_encoding not in SCORE_FUSION_ENCODINGS:
         raise ValueError("unsupported cycle score encoding")
+    if score_encoding in ("boolean_feedback", "boolean_selectors") and not indexed_probability:
+        raise ValueError("Boolean score selectors require indexed probability")
     if (indexed_probability or score_encoding != "interval") and not compact_lookups:
         raise ValueError("second-layer score and probability specialization requires compact lookups")
     if "hybrid_tree" in methods and (norm_lookup is not None or gate_fusion is not None):
@@ -437,6 +458,8 @@ async def run_shared_cycle_probe(
                 replace(layer, fuse_norm_tail=fuse_norm_tail, norm_lookup=norm_lookup, gate_fusion=gate_fusion)
                 for layer in plan.feedback.layers
             )
+            if compact_qkv:
+                layers = tuple(replace(layer, attention=replace(layer.attention, compact_qkv=True)) for layer in layers)
             if indexed_probability or score_encoding != "interval":
                 first, second = layers
                 attention = replace(
@@ -464,7 +487,7 @@ async def run_shared_cycle_probe(
         compact_lookups=compact_lookups, fuse_norm_tail=fuse_norm_tail,
         precompute_embeddings=precompute_embeddings, aggregate_equal_scores=aggregate_equal_scores,
         prune_certified_qk=prune_certified_qk, indexed_probability=indexed_probability, score_encoding=score_encoding,
-        norm_lookup=norm_lookup, gate_fusion=gate_fusion,
+        norm_lookup=norm_lookup, gate_fusion=gate_fusion, compact_qkv=compact_qkv,
         scope="generated two-layer width-four binary feedback; dealer and peer paced TCP",
         reuse_attention=reuse_attention, arms=arms,
     )

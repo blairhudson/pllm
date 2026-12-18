@@ -12,9 +12,13 @@ from .shared_party import SharedComputeParty
 
 RMSNormLookupMethod = Literal[
     "inverse_dense", "inverse_interval", "square_inverse_interval", "inverse_mean_interval",
+    "inverse_auto_interval",
 ]
 
-_METHODS = ("inverse_dense", "inverse_interval", "square_inverse_interval", "inverse_mean_interval")
+_METHODS = (
+    "inverse_dense", "inverse_interval", "square_inverse_interval", "inverse_mean_interval",
+    "inverse_auto_interval",
+)
 _MAX_TABLE_VALUES = 1024
 
 

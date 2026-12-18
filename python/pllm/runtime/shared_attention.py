@@ -12,6 +12,7 @@ from .shared_lookup_compact import _PublicFeedbackScores
 from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor, _bounded_elements
 from .shared_party import SharedComputeParty
 from .shared_probability import IndexedProbability
+from .shared_qkv_projection import CandidateQKV, CompactQKV
 from .shared_reciprocal import ReciprocalLookup, build_indexed_reciprocal, check_signed_gap
 from .shared_score_lookup import ScoreLookup
 from .shared_score_fusion import ScoreFloorFusion, projected_score_raw_bound
@@ -124,9 +125,16 @@ def _validate_score_method(method: str) -> None:
         raise ValueError("attention score method is unsupported")
 
 
+_FEEDBACK_ENCODINGS = {"packed_feedback": "packed_point", "boolean_feedback": "boolean_selectors"}
+SCORE_FUSION_ENCODINGS = ("interval", *_FEEDBACK_ENCODINGS.values(), *_FEEDBACK_ENCODINGS)
+
+
 def _validate_probability_method(method: str, reciprocal_method: str, score_method: str, encoding: str) -> None:
-    if encoding not in ("interval", "packed_point") or (encoding != "interval" and score_method != "fusion"):
+    if (encoding not in ("interval", *_FEEDBACK_ENCODINGS.values())
+            or (encoding != "interval" and score_method != "fusion")):
         raise SharedMPCError("score fusion encoding requires a supported fusion method")
+    if encoding == "boolean_selectors" and method != "indexed_vector":
+        raise SharedMPCError("Boolean score selectors require indexed probability")
     if method not in ("floor", "indexed_vector") or (
         method == "indexed_vector" and (reciprocal_method != "indexed" or score_method != "fusion")
     ):
@@ -683,6 +691,7 @@ class SharedKVAttentionPlan:
     score_method: str = field(default="standard", kw_only=True)
     score_fusion_encoding: str = field(default="interval", kw_only=True)
     probability_method: str = field(default="floor", kw_only=True)
+    compact_qkv: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if (
@@ -697,20 +706,19 @@ class SharedKVAttentionPlan:
             or self.probability_scale & (self.probability_scale - 1)
             or self.reciprocal_iterations < 1 or not 1 <= self.key_tile_size <= 4096
             or type(self.reduced_rounds) is not bool
+            or type(self.compact_qkv) is not bool
         ):
             raise ValueError("shared KV attention schedule is invalid")
         _validate_reciprocal_method(self.reciprocal_method, self.reciprocal_iterations)
         _validate_score_method(self.score_method)
         _validate_probability_method(
-            self.probability_method, self.reciprocal_method, self.score_method, self.score_encoding_for(2),
+            self.probability_method, self.reciprocal_method, self.score_method, self.score_encoding_for(4),
         )
 
     def score_encoding_for(self, key_tokens: int) -> str:
         """Spend one opening on the initial pair, then save keys on longer prefixes."""
-        if self.score_fusion_encoding == "packed_feedback":
-            if self.score_method != "fusion":
-                raise SharedMPCError("packed feedback requires score fusion")
-            return "interval" if key_tokens == 2 else "packed_point"
+        if self.score_fusion_encoding in _FEEDBACK_ENCODINGS:
+            return "interval" if key_tokens == 2 else _FEEDBACK_ENCODINGS[self.score_fusion_encoding]
         return self.score_fusion_encoding
 
     def fused_raw_bound(self, hidden_bound: int, kv_hidden_bound: int) -> int:
@@ -719,10 +727,31 @@ class SharedKVAttentionPlan:
             query_hidden_bound=hidden_bound, key_hidden_bound=kv_hidden_bound,
         )
 
+    def _compact_projection(
+        self, base: str, rows: tuple[int, int], constants: CandidateQKV | None, input_repeats: int,
+    ) -> CompactQKV | None:
+        if constants is not None and not self.compact_qkv:
+            raise SharedMPCError("certified candidate QKV requires compact projection")
+        if not self.compact_qkv:
+            return None
+        return CompactQKV.compile(self.projection, rows, base, constants, input_repeats=input_repeats)
+
+    async def _project(
+        self, party: SharedComputeParty, value: SharedTensor, base: str, *,
+        hidden_bound: int, constants: CandidateQKV | None = None, input_repeats: int = 1,
+    ) -> tuple[SharedTensor, int]:
+        compact = self._compact_projection(base, value.shape[:2], constants, input_repeats)
+        if compact is None:
+            return await party.quantized_linear(value, self.projection, f"{base}.qkv", signed_bound=hidden_bound)
+        if party.truncation_method == "probabilistic":
+            raise SharedMPCError("compact QKV requires exact truncation")
+        return await compact.project(party, value, self.projection, signed_bound=hidden_bound)
+
     def operations(
         self, prefix: str, *, batch: int, query_tokens: int, key_tokens: int,
         hidden_bound: int | None = None, kv_hidden_bound: int | None = None,
-        reuse_attention: bool = False,
+        reuse_attention: bool = False, qkv_rows: tuple[int, int] | None = None,
+        qkv_constants: CandidateQKV | None = None, _qkv_input_repeats: int = 1,
     ) -> tuple[SharedAttentionOperation, ...]:
         """Preparation slots before backend expansion.
 
@@ -767,12 +796,14 @@ class SharedKVAttentionPlan:
                     ),
                 )
         operations = []
-        if projection_bits:
+        rows = qkv_rows if qkv_rows is not None else (PREFIX_ROWS if reuse_attention else (batch, query_tokens))
+        compact = self._compact_projection(base, rows, qkv_constants, _qkv_input_repeats)
+        if compact is not None:
+            if compact.opened:
+                operations.append(SharedAttentionOperation(compact.operation_id, compact.floor_shape, projection_bits))
+        elif projection_bits:
             operations.append(SharedAttentionOperation(
-                f"{base}.qkv.truncate",
-                (*(PREFIX_ROWS if reuse_attention else (batch, query_tokens)),
-                 self.projection.coefficients.shape[0]),
-                projection_bits,
+                f"{base}.qkv.truncate", (*rows, self.projection.coefficients.shape[0]), projection_bits,
             ))
 
         def append(name: str, shape: tuple[int, ...], shift: int = 0) -> None:
@@ -858,7 +889,7 @@ class NetworkSharedKVAttention:
 
     def __init__(
         self, party: SharedComputeParty, plan: SharedKVAttentionPlan, *,
-        prefix: str, maximum_tokens: int,
+        prefix: str, maximum_tokens: int, _qkv_input_repeats: int = 1,
     ) -> None:
         if not prefix or not 1 <= maximum_tokens <= plan.probability_scale:
             raise ValueError("shared KV attention identity or capacity is invalid")
@@ -873,6 +904,7 @@ class NetworkSharedKVAttention:
         self._busy = False
         self._projected_rows = 0
         self._kv_bound = 0
+        self._qkv_input_repeats = _qkv_input_repeats
 
     def _require_active(self) -> None:
         if self.party.peer.state.status is not SessionStatus.ACTIVE:
@@ -941,8 +973,8 @@ class NetworkSharedKVAttention:
             if preprojected:
                 projected, bound = value, projection.output_bound(hidden_bound)
             else:
-                projected, bound = await self.party.quantized_linear(
-                    value, projection, f"{base}.qkv", signed_bound=hidden_bound,
+                projected, bound = await plan._project(
+                    self.party, value, base, hidden_bound=hidden_bound, input_repeats=self._qkv_input_repeats,
                 )
                 self._projected_rows += batch * rows
             query_end = plan.query_heads * plan.width

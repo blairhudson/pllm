@@ -343,6 +343,16 @@ async def test_delivered_lookup_records_match_oracle_and_charge_each_consumed_st
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["boolean_feedback", "boolean_selectors"])
+async def test_boolean_score_cycle_requires_indexed_probability_before_preparation(encoding):
+    with pytest.raises(ValueError, match="require indexed probability"):
+        await probe.run_shared_cycle_probe(
+            methods=("global_wide_floor_pack",), reuse_attention=True, compact_lookups=True,
+            score_encoding=encoding,
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("method", "options", "rounds"), [
     ("global_wide_fused", {}, (56, 56)),
     ("global_wide_floor_pack", dict(
@@ -354,6 +364,16 @@ async def test_delivered_lookup_records_match_oracle_and_charge_each_consumed_st
         norm_lookup="square_inverse_interval", gate_fusion="projection_vector",
         indexed_probability=True, score_encoding="packed_feedback",
     ), (48, 43)),
+    ("global_wide_floor_pack", dict(
+        precompute_embeddings=True, aggregate_equal_scores=True, prune_certified_qk=True,
+        norm_lookup="square_inverse_interval", gate_fusion="projection_vector",
+        indexed_probability=True, score_encoding="boolean_feedback",
+    ), (48, 47)),
+    ("global_floor_target", dict(
+        precompute_embeddings=True, aggregate_equal_scores=True, prune_certified_qk=True,
+        norm_lookup="square_inverse_interval", gate_fusion="projection_vector",
+        indexed_probability=True, score_encoding="packed_feedback", compact_qkv=True,
+    ), (48, 48)),
 ])
 async def test_compact_global_cycle_accounts_for_prompt_and_feedback_after_delivery(method, options, rounds):
     report = await probe.run_shared_cycle_probe(
@@ -364,6 +384,9 @@ async def test_compact_global_cycle_accounts_for_prompt_and_feedback_after_deliv
     assert arm["status"] == "measured"
     assert (arm["prompt_step_exchanges"], arm["peak_feedback_step_exchanges"]) == rounds
     assert arm["peak_step_exchanges"] == max(rounds)
+    if method == "global_floor_target":
+        assert arm["peak_step_exchanges"] <= arm["demand"]["step_exchange_target"] == 48
+        assert arm["demand"]["floor_elements"] == 717
     assert arm["peak_key_bytes_per_party"] <= arm["demand"]["global_key_target_per_party"] == 1_600_000
     fill = arm["initial"]
     for cycle in arm["cycles"]:
@@ -372,10 +395,17 @@ async def test_compact_global_cycle_accounts_for_prompt_and_feedback_after_deliv
         steps = execution["steps"]
         assert [s["tokens"] for s in steps] == [[0, 1], [0, 1]]
         assert tuple(s["dependent_duplex_rounds"] for s in steps) == rounds
-        if options.get("score_encoding") == "packed_feedback":
+        if options.get("score_encoding") in ("packed_feedback", "boolean_feedback"):
             prompt, feedback = steps
-            assert prompt["lookup_conversion_bits"] == 0
-            assert feedback["lookup_conversion_bits"] == arm["demand"]["lookup_conversion_bits"] == 132
+            for field in ("lookup_conversion_bits", "lookup_boolean_opening_bits"):
+                assert prompt[field] == 0
+                assert feedback[field] == arm["demand"][field]
+            if options["score_encoding"] == "packed_feedback":
+                assert feedback["lookup_conversion_bits"] == 132
+                assert feedback["lookup_boolean_opening_bits"] == 0
+            else:
+                assert feedback["lookup_conversion_bits"] > 0
+                assert feedback["lookup_boolean_opening_bits"] > 0
         assert sum(s["lookup_key_bytes_per_party"] for s in steps) == arm["demand"]["lookup_key_bytes_per_party"]
         assert sum(s["material_per_party"]["key_bytes"] for s in steps) == fill["keys_and_direct_tables_per_party"]
         assert sum(s["material_per_party"]["body_bytes"] for s in steps) == fill["material_body_bytes_per_party"]

@@ -20,7 +20,10 @@ from .shared_layer import NetworkSharedLayer
 from .shared_lookup_compact import _PublicFeedbackScores
 from .shared_mpc import SharedMPCError, SharedTensor
 from .shared_party import SharedComputeParty
+from .shared_periodic import _certify_periodic_feedback, _PeriodicLayer, _require_repeated
 from .shared_prefix import NetworkSharedPrefixAttention, PREFIX_ROWS
+from .shared_qkv_bounds import certify_candidate_qkv
+from .shared_qkv_projection import CandidateQKV
 from .shared_score_fusion import ScoreFloorFusion
 from .shared_session import SessionStatus
 
@@ -36,7 +39,10 @@ class SustainedFeedbackPlan:
     precompute_embeddings: bool = False
     aggregate_equal_scores: bool = False
     prune_certified_qk: bool = False
+    lane_repeats: int = 1
     _embedding_precompute: _PublicEmbeddingPrecompute | None = field(init=False, default=None, repr=False)
+    _candidate_qkv: tuple[CandidateQKV | None, ...] = field(init=False, default=(), repr=False)
+    _periodic_layers: tuple[_PeriodicLayer, ...] = field(init=False, default=(), repr=False)
 
     def __post_init__(self) -> None:
         if (type(self.lookahead) is not bool or type(self.decisions) is not int
@@ -57,14 +63,53 @@ class SustainedFeedbackPlan:
             raise SharedMPCError("equal score aggregation requires compact lookups")
         if type(self.prune_certified_qk) is not bool or (self.prune_certified_qk and not self.compact_lookups):
             raise SharedMPCError("certified QK pruning requires compact lookups")
+        if type(self.lane_repeats) is not int or self.lane_repeats < 1 or self.lane_repeats & (self.lane_repeats - 1):
+            raise SharedMPCError("periodic decoder lane repeats must be a positive power of two")
+        if self.lane_repeats > 1:
+            feedback, periodic = _certify_periodic_feedback(self.feedback, self.lane_repeats)
+            object.__setattr__(self, "feedback", feedback)
+            object.__setattr__(self, "_periodic_layers", periodic)
+        project_candidates = (
+            self.precompute_embeddings and self.aggregate_equal_scores and self.decisions > self.step_width
+            and len(self.feedback.layers) >= 2 and self.feedback.layers[1].attention.compact_qkv
+            and self.feedback.layers[0].attention.probability_method == "floor"
+        )
+        if project_candidates and self.lane_repeats == 1:
+            # Freeze the same public matrices and norm vectors that the certificate evaluates.
+            feedback, _ = _certify_periodic_feedback(self.feedback, 1)
+            object.__setattr__(self, "feedback", feedback)
         if self.precompute_embeddings and self.decisions > self.step_width:
-            object.__setattr__(self, "_embedding_precompute", _PublicEmbeddingPrecompute.compile(
-                self.feedback.embeddings, self.feedback.layers[0],
-            ))
+            projected = _PublicEmbeddingPrecompute.compile(self.feedback.embeddings, self.feedback.layers[0])
+            object.__setattr__(self, "_embedding_precompute", projected)
+            if project_candidates:
+                scores = _PublicFeedbackScores.certify(self.feedback, aggregate_equal_scores=True)
+                if scores is not None:
+                    first, second = self.feedback.layers[:2]
+                    object.__setattr__(self, "_candidate_qkv", certify_candidate_qkv(
+                        first, second, self.decisions, projected, scores,
+                    ))
 
     @property
     def step_width(self) -> int:
         return 2 if self.lookahead else 1
+
+    @property
+    def prompt_width(self) -> int:
+        return self.feedback.embeddings.shape[1] // self.lane_repeats
+
+    def encode_prompt(self, prompt: np.ndarray) -> np.ndarray:
+        """Validate a periodic plaintext prompt before sharing its representatives."""
+        if self.lane_repeats == 1:
+            return prompt
+        bound = self.feedback.layers[0].input_bound
+        if (not isinstance(prompt, np.ndarray) or prompt.shape != (1, 1, self.feedback.embeddings.shape[1])
+                or prompt.dtype.kind not in "iu"):
+            raise SharedMPCError("periodic decoder prompt differs from the admitted integer shape")
+        prompt = prompt.copy()
+        if int(prompt.min()) < -bound or int(prompt.max()) > bound:
+            raise SharedMPCError("periodic decoder prompt differs from the admitted shape or signed bound")
+        _require_repeated(prompt, self.lane_repeats)
+        return np.ascontiguousarray(prompt[..., :self.prompt_width])
 
     def _commit_operation(self, stop: int) -> str:
         precomputed = self._embedding_precompute
@@ -90,6 +135,8 @@ class SustainedFeedbackPlan:
                 shifts, pairs = layer.schedule(
                     f"layer{index}", start, stop, batch=self.step_width, shared_prefix=self.lookahead,
                     lookups=lookups, preprojected_qkv=preprojected, compact_reciprocal=self.compact_lookups,
+                    _periodic=self._periodic_layers[index] if self._periodic_layers else None,
+                    qkv_constants=self._candidate_qkv[start // 2] if index == 1 and self._candidate_qkv else None,
                 )
                 if index == 0 and start and public_scores is not None and lookups is not None:
                     for ordinal in range(first_lookup, len(lookups)):
@@ -133,6 +180,7 @@ class NetworkSustainedFeedback:
             NetworkSharedLayer(
                 party, layer, prefix=f"layer{index}", batch=plan.step_width,
                 shared_prefix=plan.lookahead, resident_prefix=plan.lookahead,
+                _periodic=plan._periodic_layers[index] if plan._periodic_layers else None,
             )
             for index, layer in enumerate(plan.feedback.layers)
         )
@@ -144,6 +192,8 @@ class NetworkSustainedFeedback:
                     layer.attention._bind_compact_lookups(scores, prune_certified_qk=True)
                 else:
                     layer.attention._bind_compact_lookups(scores if index == 0 else None)
+            if plan._candidate_qkv:
+                self._layers[1].attention._bind_candidate_qkv(plan._candidate_qkv)
         self._position = 0
         self._next_token: SharedTensor | None = None
         self._busy = self._retired = False
@@ -190,11 +240,11 @@ class NetworkSustainedFeedback:
                 raise SharedMPCError("sustained feedback schedule is exhausted")
             projected = None
             if self.position == 0:
-                if (prompt is None or prompt.shape != (1, 1, feedback.embeddings.shape[1])
+                if (prompt is None or prompt.shape != (1, 1, self.plan.prompt_width)
                         or prompt.scale != feedback.layers[0].attention.scale):
                     raise SharedMPCError("sustained feedback needs one initial prompt share")
                 self.party.runtime._check(prompt)
-                hidden = prompt
+                hidden = self.plan._periodic_layers[0].expand(prompt) if self.plan._periodic_layers else prompt
             else:
                 if prompt is not None or self._next_token is None:
                     raise SharedMPCError("continued feedback must use resident history")

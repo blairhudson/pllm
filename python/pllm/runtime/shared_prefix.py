@@ -9,6 +9,7 @@ from .shared_attention_reuse import PREFIX_ROWS, PrefixAttentionRows
 from .shared_lookup_compact import _PublicFeedbackScores
 from .shared_mpc import SharedMPCError, SharedTensor
 from .shared_party import SharedComputeParty
+from .shared_qkv_projection import CandidateQKV
 from .shared_session import SessionStatus
 
 
@@ -17,7 +18,7 @@ class NetworkSharedPrefixAttention:
 
     def __init__(
         self, party: SharedComputeParty, plan: SharedKVAttentionPlan, *, prefix: str,
-        maximum_tokens: int | None = None, reuse_attention: bool = False,
+        maximum_tokens: int | None = None, reuse_attention: bool = False, _qkv_input_repeats: int = 1,
     ):
         if not prefix or (maximum_tokens is not None and (
             type(maximum_tokens) is not int or not 2 <= maximum_tokens <= plan.probability_scale
@@ -38,6 +39,8 @@ class NetworkSharedPrefixAttention:
         self._compact_indexed = False
         self._public_feedback_scores: _PublicFeedbackScores | None = None
         self._prune_certified_qk = False
+        self._candidate_qkv: tuple[CandidateQKV | None, ...] = ()
+        self._qkv_input_repeats = _qkv_input_repeats
 
     def _bind_compact_lookups(
         self, scores: _PublicFeedbackScores | None, *, prune_certified_qk: bool = False,
@@ -49,6 +52,11 @@ class NetworkSharedPrefixAttention:
         self._compact_indexed = True
         self._public_feedback_scores = scores
         self._prune_certified_qk = prune_certified_qk
+
+    def _bind_candidate_qkv(self, certificates: tuple[CandidateQKV | None, ...]) -> None:
+        if self._cache is None or self.projected_rows or self._candidate_qkv or not self.plan.compact_qkv:
+            raise SharedMPCError("certified candidate QKV requires an unused compact resident prefix")
+        self._candidate_qkv = certificates
 
     def _require_active(self) -> None:
         if self.party.peer.state.status is not SessionStatus.ACTIVE:
@@ -133,8 +141,10 @@ class NetworkSharedPrefixAttention:
                     raise SharedMPCError("preprojected QKV requires matching resident prefix rows")
                 projected, bound = value, matrix.output_bound(hidden_bound)
             else:
-                projected, bound = await self.party.quantized_linear(
-                    value, matrix, f"{self.prefix}.{position + 2}.qkv", signed_bound=hidden_bound,
+                candidate_qkv = self._candidate_qkv[position // 2] if self._candidate_qkv else None
+                projected, bound = await self.plan._project(
+                    self.party, value, f"{self.prefix}.{position + 2}",
+                    hidden_bound=hidden_bound, constants=candidate_qkv, input_repeats=self._qkv_input_repeats,
                 )
                 self.projected_rows += PREFIX_ROWS[1]
             return await self._attend_projected(projected, position, hidden_bound, bound)

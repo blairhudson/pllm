@@ -168,6 +168,7 @@ def quote_binary_graph_scale(
         lookup_key_bytes=sum(slot.key_bytes for step in lookup_stages for slot in step),
         lookup_body_bytes=sum(slot.body_bytes for step in lookup_stages for slot in step),
         lookup_conversion_bits=sum(slot.conversion_bits for step in lookup_stages for slot in step),
+        lookup_boolean_opening_bits=sum(slot.boolean_opening_bits for step in lookup_stages for slot in step),
     )
     if binding:
         return result

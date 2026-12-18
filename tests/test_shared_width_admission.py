@@ -10,6 +10,7 @@ from pllm.metrics.shared_graph_scale_probe import graph_scale_fixture
 from pllm.metrics.shared_norm_fusion_probe import _NormCall
 from pllm.metrics.shared_norm_fusion_probe import _measure as measure_norm
 from pllm.metrics.shared_sustained_probe import sustained_fixture
+from pllm.metrics.shared_width_admission_probe import run_shared_width_admission
 from pllm.runtime.shared_indexed import IntervalIndexedLookup
 from pllm.runtime.shared_mlp import SharedMLPWeights, network_mlp_schedule
 from pllm.runtime.shared_mpc import PublicQuantizedMatrix, SharedMPCError
@@ -115,3 +116,78 @@ def test_width32_vector_uses_bounded_public_fallback():
         )
         assert bool(slot.additional_columns) is fused
         assert ("mlp.up_quantize.truncate" not in {name for name, _, _ in floors}) is fused
+
+
+@pytest.mark.parametrize("bound, uses_mean", ((16, False), (92, True)))
+def test_auto_norm_lookup_matches_explicit_indexing(bound, uses_mean):
+    norm = graph_scale_fixture(width=32, decisions=2)[0].feedback.layers[1].before_attention
+    auto, explicit = [], []
+    args = dict(prefix="norm", refine_inverse=True, staircase=True)
+    expected_method = "inverse_mean_interval" if uses_mean else "inverse_interval"
+    auto_floors = norm.exact_truncation_schedule(
+        (1, 3, 32), bound, **args, lookup_method="inverse_auto_interval", lookups=auto,
+    )
+    explicit_floors = norm.exact_truncation_schedule(
+        (1, 3, 32), bound, **args, lookup_method=expected_method, lookups=explicit,
+    )
+    assert auto_floors == explicit_floors
+    assert [slot.fingerprint for slot in auto] == [slot.fingerprint for slot in explicit]
+    assert any(name.endswith("staircase_mean_truncate") for name, _, _ in auto_floors) is uses_mean
+
+
+def test_periodic_prompt_and_public_projections_are_certified_before_sharing():
+    base, prompt = graph_scale_fixture(width=32, decisions=16)
+    periodic = replace(base, lane_repeats=2)
+    encoded = periodic.encode_prompt(prompt)
+    assert encoded.shape == (1, 1, 16)
+    assert not np.shares_memory(encoded, prompt)
+    np.testing.assert_array_equal(np.tile(encoded, (1, 1, 2)), prompt)
+
+    nonperiodic = prompt.copy()
+    nonperiodic[0, 0, -1] += 1
+    with pytest.raises(SharedMPCError, match="repeated lanes"):
+        periodic.encode_prompt(nonperiodic)
+    with pytest.raises(SharedMPCError, match="signed bound"):
+        periodic.encode_prompt(np.full_like(prompt, base.feedback.layers[0].input_bound + 1))
+    with pytest.raises(SharedMPCError, match="positive power of two"):
+        replace(base, lane_repeats=3)
+
+    first, second = base.feedback.layers
+    coefficients = second.output.coefficients.copy()
+    coefficients[-1, 0] += 1
+    altered = replace(second, output=replace(second.output, coefficients=coefficients))
+    with pytest.raises(SharedMPCError, match="repeated lanes"):
+        replace(base, feedback=replace(base.feedback, layers=(first, altered)), lane_repeats=2)
+    with pytest.raises(ValueError, match="WRITEABLE"):
+        periodic.feedback.layers[1].output.coefficients.setflags(write=True)
+
+
+def test_periodic_mlp_matches_full_signed_integer_oracle():
+    base, _ = graph_scale_fixture(width=32, decisions=2)
+    periodic = replace(base, lane_repeats=2)
+    for layer, compact in zip(base.feedback.layers, periodic._periodic_layers, strict=True):
+        bound = layer.before_mlp.staircase_output_bound(layer.bounds[2], compact_staircase=True)
+        representatives = np.random.default_rng(12).integers(-bound, bound + 1, (1, 16, 16))
+        representatives[0, 0, :4] = [-bound, -1, 1, bound]
+        full = integer_mlp_oracle(np.tile(representatives, (1, 1, 2)), layer.mlp, layer.attention.scale)
+        reduced = integer_mlp_oracle(representatives, compact.mlp, layer.attention.scale)
+        np.testing.assert_array_equal(np.tile(reduced, (1, 1, 2)), full)
+
+
+@pytest.mark.asyncio
+async def test_periodic_width32_16_passes_unchanged_opening_key_body_and_work_limits():
+    result = await run_shared_width_admission(horizons=(16,), arms=(
+        "projection_vector", "periodic_projection_interval", "periodic_projection_vector",
+    ))
+    (case,) = result["cases"]
+    control = case["arms"]["projection_vector"]
+    assert control["quote"]["binding"] == ["floor_elements"]
+    assert control["quote"]["minimum_key"]["total"]["floor_elements"] == 20_062
+    assert control["aggregate_lookup_hmac_bound"] > control["aggregate_lookup_hmac_limit"]
+    for name in ("periodic_projection_interval", "periodic_projection_vector"):
+        arm = case["arms"][name]
+        assert arm["quote"]["status"] == "quoted"
+        assert arm["prompt_share_width"] == 16
+        assert arm["aggregate_lookup_hmac_bound"] <= 8_000_000
+        for metric, limit in arm["quote"]["limits"].items():
+            assert arm["quote"]["allocated"]["total"][metric] <= limit

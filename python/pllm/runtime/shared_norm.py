@@ -227,7 +227,9 @@ class RMSNormApproximation:
             # Certify the raw nonnegative sum before deriving the lookup range.
             # Keep the original calibration and signed-gap checks above.
             maximum_sum = shape[-1] * (bounds.square >> bits)
-            mean_lookup = lookup_method == "inverse_mean_interval"
+            mean_lookup = lookup_method == "inverse_mean_interval" or (
+                lookup_method == "inverse_auto_interval" and maximum_sum > _STAIRCASE_MAX_INDEX
+            )
             compact = mean_lookup or (compact_staircase and lookup_method is None)
             table = self._inverse_staircase(maximum_sum, compact=compact)
             staircase_operations = []
