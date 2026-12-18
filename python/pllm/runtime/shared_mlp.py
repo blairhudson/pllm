@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .shared_gate_fusion import GateFusion, gate_activation_slot
+from .shared_indexed import IndexedLookup
 from .shared_mpc import (
     BeaverTripleShare,
     MultiplicationState,
@@ -15,6 +17,7 @@ from .shared_mpc import (
     TruncationMaskShare,
     TruncationState,
     ValueOpeningFrame,
+    _shape,
 )
 
 
@@ -58,6 +61,54 @@ class SharedMLPWeights:
         object.__setattr__(self, "gate_matrix", matrices[0])
         object.__setattr__(self, "up_matrix", matrices[1])
         object.__setattr__(self, "down_matrix", matrices[2])
+
+
+def network_mlp_schedule(
+    weights: SharedMLPWeights,
+    hidden_shape: tuple[int, ...],
+    *,
+    hidden_bound: int,
+    scale: int,
+    prefix: str,
+    batch_gate_up: bool = False,
+    gate_fusion: GateFusion | None = None,
+) -> tuple[list[tuple[str, tuple[int, ...], int]], dict[str, tuple[int, ...]], IndexedLookup | None]:
+    """Plan one network MLP call, including its optional delivered lookup."""
+    shape = _shape(hidden_shape)
+    if (
+        not prefix or shape[-1] != weights.gate_matrix.coefficients.shape[1]
+        or type(hidden_bound) is not int or hidden_bound <= 0
+        or type(scale) is not int or scale < 2 or scale & (scale - 1)
+        or type(batch_gate_up) is not bool
+        or (batch_gate_up and weights.gate_matrix.scale != weights.up_matrix.scale)
+    ):
+        raise SharedMPCError("network shared MLP schedule geometry or scales are invalid")
+    floors = []
+
+    def projection(name: str, matrix: PublicQuantizedMatrix, count: int = 1) -> None:
+        if matrix.scale > 1:
+            floors.append((f"{prefix}.{name}.truncate", (*shape[:-1], count * matrix.coefficients.shape[0]),
+                           matrix.scale.bit_length() - 1))
+
+    if batch_gate_up:
+        projection("gate_up_quantize", weights.gate_matrix, 2)
+    else:
+        projection("gate_quantize", weights.gate_matrix)
+        projection("up_quantize", weights.up_matrix)
+    intermediate = (*shape[:-1], weights.gate_matrix.coefficients.shape[0])
+    products = {}
+    bits = scale.bit_length() - 1
+    if gate_fusion is None:
+        lookup = None
+        products[f"{prefix}.gate_square"] = intermediate
+        floors.append((f"{prefix}.activation_truncate", intermediate, bits + 2))
+    else:
+        lookup = gate_activation_slot(weights.gate_matrix, shape, hidden_bound=hidden_bound, scale=scale,
+                                      prefix=prefix, method=gate_fusion)
+    products[f"{prefix}.gate_product"] = intermediate
+    floors.append((f"{prefix}.product_truncate", intermediate, bits))
+    projection("down_quantize", weights.down_matrix)
+    return floors, products, lookup
 
 
 @dataclass(frozen=True, slots=True)

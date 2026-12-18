@@ -747,14 +747,36 @@ class NetworkSharedMLP:
 
     async def run(
         self, hidden: SharedTensor, *, hidden_bound: int, batch_gate_up: bool = False,
+        gate_fusion: str | None = None,
     ) -> SharedTensor:
-        scale = hidden.scale
-        if scale < 2 or scale & (scale - 1):
-            raise SharedMPCError("network shared MLP scale must be a power of two of at least two")
-        bounds = self.bounds(hidden_bound, scale)
-        if bounds.gate > scale:
-            raise SharedMPCError("quadratic SiLU is calibrated only for gate values in [-1, 1]")
-        runtime = self.party.runtime
+        try:
+            scale = hidden.scale
+            if scale < 2 or scale & (scale - 1):
+                raise SharedMPCError("network shared MLP scale must be a power of two of at least two")
+            bounds = self.bounds(hidden_bound, scale)
+            if bounds.gate > scale:
+                raise SharedMPCError("quadratic SiLU is calibrated only for gate values in [-1, 1]")
+            lookup = None
+            if gate_fusion is not None:
+                from .shared_gate_fusion import gate_activation_slot
+
+                lookup = gate_activation_slot(
+                    self.weights.gate_matrix, hidden.shape, hidden_bound=hidden_bound,
+                    scale=scale, prefix=self.prefix, method=gate_fusion,
+                )
+                self.party.check_indexed_lookup(lookup)
+            return await self._run(hidden, bounds, batch_gate_up=batch_gate_up, lookup=lookup)
+        except BaseException as exc:
+            if gate_fusion is not None:
+                self.party.preprocessing.cancel()
+                self.party.peer.state.abort(f"shared MLP gate fusion failed: {type(exc).__name__}")
+            raise
+
+    async def _run(
+        self, hidden: SharedTensor, bounds: SharedMLPBounds, *, batch_gate_up: bool,
+        lookup: IndexedLookup | None,
+    ) -> SharedTensor:
+        scale, hidden_bound = hidden.scale, bounds.hidden
         if batch_gate_up:
             matrix = PublicQuantizedMatrix.stack((self.weights.gate_matrix, self.weights.up_matrix))
             combined, bound = await self.party.quantized_linear(
@@ -778,21 +800,13 @@ class NetworkSharedMLP:
             )
             if gate_bound != bounds.gate or up_bound != bounds.up:
                 raise SharedMPCError("network shared MLP quantization bound mismatch")
-        square = await self.party.multiply(gate, gate, f"{self.prefix}.gate_square")
-        linear = runtime.mul_public(gate, 2 * scale, f"{self.prefix}.gate_linear")
-        linear = runtime.reinterpret_scale(linear, scale * scale, f"{self.prefix}.gate_aligned")
-        numerator = runtime.add(linear, square, f"{self.prefix}.activation_numerator")
-        numerator = runtime.reinterpret_scale(
-            numerator,
-            4 * scale * scale,
-            f"{self.prefix}.activation_scaled",
-        )
-        activation = await self.party.truncate(
-            numerator,
-            f"{self.prefix}.activation_truncate",
-            bits=scale.bit_length() + 1,
-            signed_bound=bounds.activation_numerator,
-        )
+        if lookup is None:
+            activation = await self._activate(gate, bounds)
+        else:
+            indexed = SharedTensor(gate.session_id, gate.tensor_id, gate.party, gate.values.reshape(lookup.shape), scale)
+            result = await self.party.lookup_indexed(indexed, lookup)
+            activation = SharedTensor(result.session_id, result.tensor_id, result.party,
+                                      result.values.reshape(gate.shape), result.scale)
         product = await self.party.multiply(activation, up, f"{self.prefix}.gate_product")
         product = await self.party.truncate(
             product,
@@ -809,3 +823,21 @@ class NetworkSharedMLP:
         if output_bound != bounds.output:
             raise SharedMPCError("network shared MLP output bound mismatch")
         return output
+
+    async def _activate(self, gate: SharedTensor, bounds: SharedMLPBounds) -> SharedTensor:
+        runtime, scale = self.party.runtime, gate.scale
+        square = await self.party.multiply(gate, gate, f"{self.prefix}.gate_square")
+        linear = runtime.mul_public(gate, 2 * scale, f"{self.prefix}.gate_linear")
+        linear = runtime.reinterpret_scale(linear, scale * scale, f"{self.prefix}.gate_aligned")
+        numerator = runtime.add(linear, square, f"{self.prefix}.activation_numerator")
+        numerator = runtime.reinterpret_scale(
+            numerator,
+            4 * scale * scale,
+            f"{self.prefix}.activation_scaled",
+        )
+        return await self.party.truncate(
+            numerator,
+            f"{self.prefix}.activation_truncate",
+            bits=scale.bit_length() + 1,
+            signed_bound=bounds.activation_numerator,
+        )
