@@ -28,6 +28,18 @@ impl ArithmeticDcfExecutor {
         Ok((PyBytes::new(py, &left), PyBytes::new(py, &right)))
     }
 
+    fn issue_wide<'py>(
+        &self,
+        py: Python<'py>,
+        points: &Bound<'py, PyBytes>,
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+        let points = points.as_bytes();
+        let [left, right] = py
+            .detach(|| self.0.issue_wide(points))
+            .map_err(PyValueError::new_err)?;
+        Ok((PyBytes::new(py, &left), PyBytes::new(py, &right)))
+    }
+
     fn evaluate<'py>(
         &self,
         py: Python<'py>,
@@ -40,6 +52,20 @@ impl ArithmeticDcfExecutor {
         let (body, queries) = (body.as_bytes(), queries.as_bytes());
         let output = py
             .detach(|| self.0.evaluate(body, party, bits, queries))
+            .map_err(PyValueError::new_err)?;
+        Ok(PyBytes::new(py, &output))
+    }
+
+    fn evaluate_wide<'py>(
+        &self,
+        py: Python<'py>,
+        body: &Bound<'py, PyBytes>,
+        party: u8,
+        queries: &Bound<'py, PyBytes>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let (body, queries) = (body.as_bytes(), queries.as_bytes());
+        let output = py
+            .detach(|| self.0.evaluate_wide(body, party, queries))
             .map_err(PyValueError::new_err)?;
         Ok(PyBytes::new(py, &output))
     }

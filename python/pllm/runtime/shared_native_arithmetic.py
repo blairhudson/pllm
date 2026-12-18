@@ -32,28 +32,32 @@ class NativeArithmeticExecutor:
         finally:
             _arithmetic_executor.reset(token)
 
-    def _issue(self, points: np.ndarray, bits: int) -> tuple[bytes, bytes]:
+    def _issue(self, points: np.ndarray, bits: int, *, wide: bool = False) -> tuple[bytes, bytes]:
         bodies = (bytearray(), bytearray())
         try:
             for start in range(0, points.size, self._batch_keys):
-                batch = points.flat[start:start + self._batch_keys].astype("<u2", copy=False)
-                for body, result in zip(bodies, self._executor.issue(batch.tobytes(), bits), strict=True):
+                batch = points.flat[start:start + self._batch_keys].astype("<u2", copy=False).tobytes()
+                issued = self._executor.issue_wide(batch) if wide else self._executor.issue(batch, bits)
+                for body, result in zip(bodies, issued, strict=True):
                     body.extend(result)
-        except (TypeError, ValueError, OverflowError):
+        except (AttributeError, TypeError, ValueError, OverflowError):
             raise SharedMPCError("native compact arithmetic key issuance failed") from None
         return bytes(bodies[0]), bytes(bodies[1])
 
-    def _evaluate(self, body: bytes, party: int, bits: int, queries: np.ndarray, lane_bytes: int) -> np.ndarray:
+    def _evaluate(
+        self, body: bytes, party: int, bits: int, queries: np.ndarray, lane_bytes: int, *, wide: bool = False,
+    ) -> np.ndarray:
         output = np.empty(queries.size, dtype=np.uint64)
         try:
             for start in range(0, queries.size, self._batch_keys):
                 stop = min(start + self._batch_keys, queries.size)
-                batch = queries[start:stop].astype("<u2", copy=False)
-                shares = self._executor.evaluate(
-                    body[start * lane_bytes:stop * lane_bytes], party, bits, batch.tobytes(),
+                batch = queries[start:stop].astype("<u2", copy=False).tobytes()
+                key = body[start * lane_bytes:stop * lane_bytes]
+                shares = self._executor.evaluate_wide(key, party, batch) if wide else self._executor.evaluate(
+                    key, party, bits, batch,
                 )
                 output[start:stop] = np.frombuffer(shares, dtype="<u8")
-        except (TypeError, ValueError, OverflowError):
+        except (AttributeError, TypeError, ValueError, OverflowError):
             raise SharedMPCError("native compact arithmetic evaluation failed") from None
         return output
 

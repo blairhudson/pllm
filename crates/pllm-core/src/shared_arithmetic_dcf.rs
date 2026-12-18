@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 
 const DOMAIN: &[u8] = b"pllm.shared_compact_fss.dcf.v1";
 const MAX_BITS: usize = 10;
+const WIDE_BITS: usize = 16;
 const VALUE_BYTES: usize = 8;
 const FLAGS_OFFSET: usize = SEED_BYTES + VALUE_BYTES;
 const WORD_BYTES: usize = FLAGS_OFFSET + 1;
@@ -29,15 +30,16 @@ fn index_at(input: &[u8], lane: usize) -> u16 {
     u16::from_le_bytes(input[2 * lane..2 * lane + 2].try_into().unwrap())
 }
 
-fn geometry(indexes: &[u8], bits: usize) -> Result<usize, &'static str> {
-    if !(1..=MAX_BITS).contains(&bits)
+fn geometry(indexes: &[u8], bits: usize, max_bits: usize) -> Result<usize, &'static str> {
+    if !(1..=max_bits).contains(&bits)
         || indexes.len() % 2 != 0
         || !(1..=MAX_BATCH_KEYS).contains(&(indexes.len() / 2))
     {
         return Err("invalid compact arithmetic batch geometry");
     }
     let lanes = indexes.len() / 2;
-    if (0..lanes).any(|lane| index_at(indexes, lane) >= 1 << bits) {
+    // The exclusive upper endpoint 65536 cannot be represented as u16.
+    if (0..lanes).any(|lane| u32::from(index_at(indexes, lane)) >= 1u32 << bits) {
         return Err("compact arithmetic index is outside its domain");
     }
     Ok(lanes)
@@ -164,7 +166,21 @@ impl ArithmeticExecutor {
         points: &[u8],
         bits: usize,
     ) -> Result<[Zeroizing<Vec<u8>>; 2], &'static str> {
-        let lanes = geometry(points, bits)?;
+        self.issue_inner(points, bits, MAX_BITS)
+    }
+
+    /// Dealer-only: issue keys for the explicitly selected 16-bit floor.
+    pub fn issue_wide(&self, points: &[u8]) -> Result<[Zeroizing<Vec<u8>>; 2], &'static str> {
+        self.issue_inner(points, WIDE_BITS, WIDE_BITS)
+    }
+
+    fn issue_inner(
+        &self,
+        points: &[u8],
+        bits: usize,
+        max_bits: usize,
+    ) -> Result<[Zeroizing<Vec<u8>>; 2], &'static str> {
+        let lanes = geometry(points, bits, max_bits)?;
         let width = key_bytes(bits);
         let mut left = Zeroizing::new(vec![0; lanes * width]);
         let mut right = Zeroizing::new(vec![0; lanes * width]);
@@ -196,7 +212,28 @@ impl ArithmeticExecutor {
         bits: usize,
         queries: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, &'static str> {
-        let lanes = geometry(queries, bits)?;
+        self.evaluate_inner(body, party, bits, queries, MAX_BITS)
+    }
+
+    /// Evaluate one party's 16-bit floor keys, without widening the narrow API.
+    pub fn evaluate_wide(
+        &self,
+        body: &[u8],
+        party: u8,
+        queries: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+        self.evaluate_inner(body, party, WIDE_BITS, queries, WIDE_BITS)
+    }
+
+    fn evaluate_inner(
+        &self,
+        body: &[u8],
+        party: u8,
+        bits: usize,
+        queries: &[u8],
+        max_bits: usize,
+    ) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+        let lanes = geometry(queries, bits, max_bits)?;
         let width = key_bytes(bits);
         if party > 1 || body.len() != lanes * width {
             return Err("invalid compact arithmetic party or key body length");
@@ -219,5 +256,44 @@ impl ArithmeticExecutor {
             row.copy_from_slice(&value.to_le_bytes());
         });
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_uses_full_u16_domain_and_preserves_narrow_limit() {
+        let executor = ArithmeticExecutor::new(1).unwrap();
+        let points = [0, 0, 1, 32768, 32768, 65535, 65535];
+        let queries = [0, 65535, 0, 32767, 32768, 65534, 65535];
+        let pack = |words: &[u16]| {
+            words
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let packed_points = pack(&points);
+        let packed_queries = pack(&queries);
+        assert!(executor.issue(&packed_points, WIDE_BITS).is_err());
+        let [left, right] = executor.issue_wide(&packed_points).unwrap();
+        assert_eq!(left.len(), points.len() * key_bytes(WIDE_BITS));
+        assert!(executor
+            .evaluate(&left, 0, WIDE_BITS, &packed_queries)
+            .is_err());
+        let first = executor.evaluate_wide(&left, 0, &packed_queries).unwrap();
+        let second = executor.evaluate_wide(&right, 1, &packed_queries).unwrap();
+        for (lane, (point, query)) in points.into_iter().zip(queries).enumerate() {
+            let span = lane * VALUE_BYTES..(lane + 1) * VALUE_BYTES;
+            let bit = read_word(&first[span.clone()]).wrapping_add(read_word(&second[span]));
+            assert_eq!(bit, u64::from(query < point));
+        }
+        assert!(executor.issue_wide(&packed_points[..1]).is_err());
+        let mut malformed = left;
+        malformed[SEED_BYTES + FLAGS_OFFSET] = 4;
+        assert!(executor
+            .evaluate_wide(&malformed, 0, &packed_queries)
+            .is_err());
     }
 }

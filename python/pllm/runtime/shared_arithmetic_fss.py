@@ -363,11 +363,11 @@ class ArithmeticFssDealer:
     def _issue_direct(
         admission: ExactSessionAdmission, slot: ExactSessionSlot,
         inventories: tuple[ArithmeticFssInventory, ArithmeticFssInventory],
-        *, opened_element_budget: int | None = None, compact: bool = False,
+        *, opened_element_budget: int | None = None, compact: bool = False, wide: bool = False,
     ) -> None:
         r = _random_ring(slot.shape)
         point = r & np.uint64((1 << slot.bits) - 1)
-        tables = issue_arithmetic_comparisons(point, slot.bits) if compact else _comparison_tables(
+        tables = issue_arithmetic_comparisons(point, slot.bits, wide=wide) if compact else _comparison_tables(
             point, slot.bits, secrets.token_bytes(_SEED_BYTES),
             admission.schedule_digest, slot.operation_id,
         )
@@ -389,7 +389,7 @@ class ArithmeticFssDealer:
 
 
 class ArithmeticFssComputeParty(SharedComputeParty):
-    """Opt-in reference adapter: one masked opening for short signed floors."""
+    """Reference adapter: one masked opening for admitted arithmetic floors."""
 
     def __init__(
         self, runtime: PartyRuntime, peer: SharedPeerConnection,
@@ -429,6 +429,8 @@ class ArithmeticFssComputeParty(SharedComputeParty):
                 ) > self.peer.max_payload_bytes
             ):
                 raise SharedMPCError("arithmetic FSS opening exceeds peer element or payload limit")
+            if self.peer.stats.sent_frames >= self.peer.state.commitment.maximum_operations:
+                raise SharedMPCError("arithmetic FSS opening exceeds peer operation limit")
             await self.peer.handshake()
             if self.preprocessing._cancelled:
                 raise SharedMPCError("arithmetic FSS preprocessing inventory was cancelled")
