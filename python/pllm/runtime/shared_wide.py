@@ -48,6 +48,7 @@ from .shared_session import SharedPeerConnection
 WIDE_TRUNCATION_METHOD = "fss_split_8x8"
 _DIRECT = "direct_arithmetic_fss"
 _COMPACT = "compact_arithmetic_fss"
+_PACKED = "packed-point-dpf-v1"
 _SHIFT = 16
 _LIMB = 8
 _BYTE_MASK = (1 << _LIMB) - 1
@@ -138,7 +139,7 @@ class WidePreprocessingInventory(ArithmeticFssInventory):
         prepare_point_keys(mask.keys)
         self._wide_masks[mask.mask_id] = mask
 
-    def _stage_packed(self, mask: FssTruncationMaskShare) -> None:
+    def _stage_packed(self, mask: FssTruncationMaskShare, *, for_delivery: bool = False) -> None:
         self._require_space(mask.mask_id)
         if (mask.session_id, mask.party) != (self.session_id, self.party):
             raise SharedMPCError("packed point mask belongs to another party or session")
@@ -146,7 +147,7 @@ class WidePreprocessingInventory(ArithmeticFssInventory):
         if self._fss_key_bytes + size > self._max_fss_key_bytes:
             raise SharedMPCError("packed point key budget exceeded")
         for key in mask.comparison_keys:
-            key.prepare()
+            key.prepare(for_delivery=for_delivery)
         self._fss_masks[mask.mask_id] = mask
         self._fss_key_bytes += size
 
@@ -283,13 +284,15 @@ def prepare_wide_steps(
     max_material_body_bytes_per_party: int = 8 << 20,
     direct_comparisons: bool = False,
     compact_comparisons: bool = False,
+    for_delivery: bool = False,
 ) -> WideSessionPreparation:
     """Admit the whole response, then issue and meter each step before use.
 
     Compact mode keeps wide floors and spends a soft key target on cheap
     single-opening short floors, with packed Boolean DPF for the remainder.
+    For dealer delivery retain packed bodies until packetization or cancellation.
     """
-    if (not 1 <= len(stages) <= 4096 or type(direct_comparisons) is not bool
+    if (not 1 <= len(stages) <= 4096 or type(direct_comparisons) is not bool or type(for_delivery) is not bool
             or type(compact_comparisons) is not bool or direct_comparisons and compact_comparisons):
         raise SharedMPCError("invalid split-byte step schedule")
     stages = tuple((tuple(slots), dict(core)) for slots, core in stages)
@@ -412,13 +415,14 @@ def prepare_wide_steps(
                 [(len(slots), sorted(products.items())) for slots, products in stages],
                 opened_element_budget, _DIRECT, sorted(direct - compact)]
     if compact_comparisons:
-        manifest.extend([_COMPACT, sorted(compact), "packed-point-dpf-v1", sorted(packed)])
+        manifest.extend([_COMPACT, sorted(compact), _PACKED, sorted(packed)])
     canonical = json.dumps(manifest, separators=(",", ":")).encode()
     digest = hashlib.sha256(canonical).hexdigest()
     admitted = replace(
         projected, schedule_digest=digest, per_party_key_bytes=key_bytes,
         per_party_material_body_bytes=body_bytes,
         slots=tuple(replace(slot, method=WIDE_TRUNCATION_METHOD) if slot.bits == _SHIFT else
+                    replace(slot, method=_PACKED) if slot.operation_id in packed else
                     replace(slot, method=_COMPACT) if slot.operation_id in compact else
                     replace(slot, method=_DIRECT) if slot.operation_id in direct else slot
                     for slot in stock_slots),
@@ -432,7 +436,7 @@ def prepare_wide_steps(
     try:
         steps = tuple(
             _issue_step(narrow_dealer, inventories, admitted, slots, products, direct, opened_element_budget, keys,
-                        compact, packed)
+                        compact, packed, for_delivery)
             for slots, products in stages
         )
         if (sum(step.material.body_bytes for step in steps) != body_bytes
@@ -488,7 +492,9 @@ def _compact_short_floors(narrow_slots, wide_bytes, key_target):
     return direct, compact, packed
 
 
-def _issue_step(dealer, inventories, admission, slots, core, direct, budget, keys, compact, packed) -> WideStepPreparation:
+def _issue_step(
+    dealer, inventories, admission, slots, core, direct, budget, keys, compact, packed, for_delivery,
+) -> WideStepPreparation:
     replacement = direct | packed
     narrow = tuple(s for s in slots if s.bits != _SHIFT and s.operation_id not in replacement)
     carries = dict(item for s in narrow for item in _probe_carry_schedule(s))
@@ -520,7 +526,7 @@ def _issue_step(dealer, inventories, admission, slots, core, direct, budget, key
             mask_pair = issue_packed_masks(dealer, slot.operation_id, slot.shape, slot.bits, budget)
             try:
                 for inventory, material, mask in zip(inventories, issued, mask_pair, strict=True):
-                    inventory._stage_packed(mask)
+                    inventory._stage_packed(mask, for_delivery=for_delivery)
                     size = mask.key_bytes
                     material.body_bytes += size + sum(a.nbytes for a in (
                         mask.value, mask.shifted, mask.sign_bit_share, mask.ring_mask_share, mask.xor_mask_share,

@@ -98,7 +98,8 @@ def _fixture(decisions):
 
 
 @pytest.mark.asyncio
-async def test_refill_burns_both_records_when_second_delivery_fails(monkeypatch):
+@pytest.mark.parametrize("method", ["budgeted", "compact"])
+async def test_refill_burns_both_records_when_second_delivery_fails(monkeypatch, method):
     plan, prompt, stages = _fixture(2)
     link = LinkConditions(latency_ms=0.5)
     stock = SharedCycleStock()
@@ -118,7 +119,7 @@ async def test_refill_burns_both_records_when_second_delivery_fails(monkeypatch)
 
     monkeypatch.setattr(probe, "_deliver_packets", deliver)
     with pytest.raises(SharedMPCError, match="changed"):
-        await stock.refill(lambda: probe._prepare_row(link, plan, prompt, _GRAPH, stages, "budgeted", 0))
+        await stock.refill(lambda: probe._prepare_row(link, plan, prompt, _GRAPH, stages, method, 0))
     assert stock.phase is CyclePhase.EMPTY
     assert [packet.retained_body_bytes for packet in issued_packets] == [0, 0]
     for packet in issued_packets:
@@ -199,3 +200,38 @@ async def test_repeated_replenishment_moves_real_dealer_and_peer_bytes_with_exac
         assert left["kv_sha256_by_decision"] == right["kv_sha256_by_decision"]
         assert left["direct_floors"] > 0
         assert left["dependent_duplex_rounds"] < right["dependent_duplex_rounds"]
+
+
+@pytest.mark.asyncio
+async def test_compact_dealer_refill_preserves_prefixes_and_charges_all_key_types():
+    report = await probe.run_shared_cycle_probe(
+        cycles=2, native_threads=0, rtt_ms=1, methods=("compact", "budgeted"), reuse_attention=True,
+    )
+    compact, control = report["arms"]
+    assert report["reuse_attention"]
+    assert compact["status"] == control["status"] == "measured"
+    fill = compact["initial"]
+    sessions = {fill["session_id"]}
+    for cycle, baseline in zip(compact["cycles"], control["cycles"], strict=True):
+        assert cycle["executed_session_id"] == fill["session_id"]
+        assert cycle["execution"]["depleted_entries_by_party"] == [0, 0]
+        step, = cycle["execution"]["steps"]
+        reference, = baseline["execution"]["steps"]
+        assert step["tokens"] == reference["tokens"] == [0, 1]
+        assert step["kv_sha256_by_decision"] == reference["kv_sha256_by_decision"]
+        assert step["compact_key_bytes_per_party"] > 0
+        assert step["packed_point_key_bytes_per_party"] > 0
+        assert step["direct_table_bytes_per_party"] > 0
+        assert step["material_per_party"]["key_bytes"] == fill["keys_and_direct_tables_per_party"]
+        for holder in fill["holders"]:
+            assert holder["ready_bytes"] == (
+                fill["material_body_bytes_per_party"] - step["packed_point_key_bytes_per_party"]
+                + holder["prepared_point_prefix_bytes"]
+            )
+        fill = cycle["replacement"]
+        sessions.add(fill["session_id"])
+    assert len(sessions) == 3
+    assert fill["session_id"] == compact["retired_replacement_session_id"]
+    assert sum(t["tcp_stream_bytes"] for t in fill["dealer_delivery"]["transfers"]) < sum(
+        t["tcp_stream_bytes"] for t in control["initial"]["dealer_delivery"]["transfers"]
+    )

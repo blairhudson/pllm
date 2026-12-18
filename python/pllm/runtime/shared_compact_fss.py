@@ -3,7 +3,8 @@
 Arithmetic keys use Boyle et al., FSS for Mixed-Mode Secure Computation,
 ePrint 2020/1392, Figure 1, with the correction algebra also used by
 ``pllm-garble/src/compact_dcf.rs``. The Python reference uses domain-separated
-HMAC expansion and the full additive ring 2**64. No key transport is defined.
+HMAC expansion and the full additive ring 2**64. The test dealer's offline
+delivery codec lives in ``shared_cycle_wide``.
 """
 
 from __future__ import annotations
@@ -111,11 +112,17 @@ class ArithmeticComparisons:
         with self._lock:
             self._body = None
 
-    def compare_once(self, indexes: np.ndarray) -> np.ndarray:
+    def _take_body(self) -> bytes:
         with self._lock:
             body, self._body = self._body, None
+        if body is None:
+            raise SharedMPCError("compact arithmetic comparison material is incomplete")
+        return body
+
+    def compare_once(self, indexes: np.ndarray) -> np.ndarray:
+        body = self._take_body()
         lane_bytes = arithmetic_key_bytes(self.bits)
-        if body is None or len(body) != lane_bytes * indexes.size:
+        if len(body) != lane_bytes * indexes.size:
             raise SharedMPCError("compact arithmetic comparison material is incomplete")
         if any(not 0 <= index < 1 << self.bits for index in indexes):
             raise SharedMPCError("compact arithmetic comparison query is invalid")
@@ -166,10 +173,19 @@ class _PackedPointShare:
         with self._lock:
             self._body = self._prefix = None
 
-    def prepare(self) -> None:
+    def _take_delivery_body(self) -> bytes:
         with self._lock:
             body, self._body = self._body, None
-            if body is None:
+            self._prefix = None
+        if body is None:
+            raise SharedMPCError("packed point key is unavailable for delivery")
+        return body
+
+    def prepare(self, *, for_delivery: bool = False) -> None:
+        with self._lock:
+            body, self._body = self._body, None
+            if body is None or self._prefix is not None:
+                self._prefix = None
                 raise SharedMPCError("packed point key is unavailable or already prepared")
             leaf_bits = min(self.bits, 7)
             depth = self.bits - leaf_bits
@@ -191,6 +207,9 @@ class _PackedPointShare:
             for shift in range(self.bits):
                 points ^= points >> (1 << shift)
             self._prefix = (points >> 1).to_bytes(((1 << self.bits) + 7) // 8, "little")
+            # Only temporary dealer inventories need the original wire body.
+            if for_delivery:
+                self._body = body
 
     def less_than_share(self, public_value: int) -> int:
         with self._lock:

@@ -358,7 +358,32 @@ Only 10,356 bytes remained under the 2 MiB per-party key cap. The next
 scaling constraint is whole-response material: reduce comparison cost
 before increasing context, width and layers. [One-ahead preparation](../evidence/client-light/overlap/README.md)
 saved 8% across independent responses; the sustained run uses no overlap.
-Dealer delivery, repeated refill and trained-model throughput remain open.
+That measurement excludes dealer delivery and repeated refill.
+
+### Scaling and replenishment
+
+On the same generated decoder, [compact keys](../evidence/client-light/compact-fss/)
+cut 16-decision key bytes by 55.1%. [Common-row attention reuse](../evidence/client-light/attention-reuse/)
+reduced floor demand from 14,064 to 11,728 elements. Together they used
+777,058 key bytes per party. The [integrated sweep](../evidence/client-light/context/)
+reached 20 decisions at 1.426 TPS including local preparation, with exact
+token and KV parity. For a single pair, budgeted floors still won at 62
+exchanges and 1.834 TPS. Neither the 48-exchange / 2 TPS pair target nor
+the 1.5 TPS sustained target was reached.
+
+[Three independent 16-decision cycles](../evidence/client-light/cycle/)
+with attention reuse reached **1.394 TPS** with compact keys versus 0.987
+with budgeted floors, charging dealer delivery and idle refill. Including
+the initial fill gave 1.350 versus 0.906 TPS. All token and KV prefixes
+matched. This generated fixture uses a test dealer and local client;
+trained-model throughput and client WAN costs remain open.
+
+The next context constraint is **floor count**: at 32 decisions, reuse
+needs 29,210 elements, 12,826 over the 16,384 cap. Further key compression
+alone cannot admit that request. The [shape sweep](../evidence/client-light/scaling/)
+also hit this cap at 16 decisions for every larger numerically valid shape.
+Width 32 first exceeded the RMSNorm lookup domain; depth eight at width
+four took 283 exchanges for one pair (0.44 TPS online).
 
 ### Baseline decision: still open
 
@@ -367,8 +392,11 @@ shared MLP, RMSNorm and causal attention with resident KV. `shared_lookup`
 has a dense reference encoder and `shared_output` projects shared logits,
 but `ReferenceJointSelector` reconstructs both shares in one test process.
 It cannot supply private selection or feedback. The binary probe instead
-compares two shared coordinates; general vocabulary selection and feedback
-remain open. `test_shared_mpc.py` rejects
+compares two shared coordinates. A separate [private tournament](../evidence/client-light/vocabulary/)
+matched greedy tokens, selected embeddings and resident KV for 4, 16 and
+256 candidates over three decisions. A 256-candidate move at width 896
+exceeded both element and payload caps. Full-vocabulary trained decoding
+remains open. `test_shared_mpc.py` rejects
 probabilistic ring-64 truncation at 40 session bits and ten million openings.
 Exact and FSS truncation have component tests; neither establishes a reviewed,
 funded end-to-end numeric schedule. The FuseFSS control above cannot fill these

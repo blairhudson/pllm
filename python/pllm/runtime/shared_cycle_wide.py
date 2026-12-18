@@ -8,6 +8,12 @@ from math import prod
 import numpy as np
 
 from .shared_arithmetic_fss import _ArithmeticMaskShare
+from .shared_compact_fss import (
+    ArithmeticComparisons,
+    _PackedPointShare,
+    arithmetic_key_bytes,
+    packed_point_key_bytes,
+)
 from .shared_compact_prep import (
     CompactPrepBytes,
     CompactPrepFormat,
@@ -32,8 +38,10 @@ from .shared_wide import (
     WIDE_TRUNCATION_METHOD,
     WidePreprocessingInventory,
     WideSessionPreparation,
+    _COMPACT,
     _DIRECT,
     _LIMB,
+    _PACKED,
     _PREDICATES,
     _WideMask,
 )
@@ -54,7 +62,7 @@ class _WideCyclePacket(CompactPrepPacket):
         inventory = WidePreprocessingInventory(
             admission, party, capacity=len(admission.slots) + len(layout.triples),
         )
-        arrays = key_bytes = prefixes = 0
+        arrays = key_bytes = prefixes = discarded = 0
 
         def words(shape):
             nonlocal arrays
@@ -77,14 +85,20 @@ class _WideCyclePacket(CompactPrepPacket):
             for slot in admission.slots:
                 name, shape = slot.operation_id, slot.shape
                 identity = admission.session_id, name, party
-                if slot.method == _DIRECT:
+                if slot.method in (_DIRECT, _COMPACT):
                     value, shifted, sign = (words(shape) for _ in range(3))
-                    table = words((prod(shape), 1 << slot.bits))
-                    table.flags.writeable = False
+                    if slot.method == _COMPACT:
+                        size = prod(shape) * arithmetic_key_bytes(slot.bits)
+                        table = ArithmeticComparisons(cursor.take(size).tobytes(), slot.bits, party)
+                        key_bytes += size
+                    else:
+                        table = words((prod(shape), 1 << slot.bits))
+                        table.flags.writeable = False
                     inventory._require_space(name)
                     inventory._direct[name] = _ArithmeticMaskShare(
                         *identity, slot.bits, self._budget, value, shifted, sign, table,
                     )
+                    continue
                 elif slot.method == WIDE_TRUNCATION_METHOD:
                     value, shifted, sign = (words(shape) for _ in range(3))
                     shape_bits = (*shape, _PREDICATES)
@@ -103,20 +117,38 @@ class _WideCyclePacket(CompactPrepPacket):
                     value, shifted, sign, ring, high = (words(dims) for dims in _mask_shapes(slot))
                     boolean = bits(shape)
                     width = slot.low_bits or slot.bits
-                    keys = tuple(key(f"{name}.{lane}", width) for lane in range(prod(shape)))
-                    inventory.add_fss_truncation(name, FssTruncationMaskShare(
+                    if slot.method == _PACKED:
+                        size = packed_point_key_bytes(width)
+                        keys = tuple(
+                            _PackedPointShare(admission.session_id, f"{name}.{lane}", party, width,
+                                              cursor.take(size).tobytes())
+                            for lane in range(prod(shape))
+                        )
+                    else:
+                        keys = tuple(key(f"{name}.{lane}", width) for lane in range(prod(shape)))
+                    mask = FssTruncationMaskShare(
                         *identity, slot.bits, self._budget, value, shifted, sign, keys, boolean, ring, width, high,
-                    ))
-                if slot.method != _DIRECT:
-                    key_bytes += sum(k.key_bytes for k in keys)
-                    prefixes += sum(k.expanded_bytes for k in keys)
+                    )
+                    if slot.method == _PACKED:
+                        try:
+                            inventory._stage_packed(mask)
+                            # Expansion replaces these encoded bodies with prefixes.
+                            discarded += mask.key_bytes
+                        except BaseException:
+                            for k in keys:
+                                k.cancel()
+                            raise
+                    else:
+                        inventory.add_fss_truncation(name, mask)
+                key_bytes += sum(k.key_bytes for k in keys)
+                prefixes += sum(k.expanded_bytes for k in keys)
             for name, shape in layout.triples:
                 a, b, c = (words(shape) for _ in range(3))
                 inventory.add_triple(name, BeaverTripleShare(admission.session_id, name, party, a, b, c))
             if cursor.remaining or arrays + key_bytes != admission.per_party_material_body_bytes:
                 raise SharedMPCError("wide preparation record differs from admitted material ledger")
             inventory._bind_wide(self._stock)
-            return inventory, ReadyPrepBytes(arrays, key_bytes, prefixes)
+            return inventory, ReadyPrepBytes(arrays, key_bytes - discarded, prefixes)
         except BaseException:
             inventory.cancel()
             raise
@@ -129,10 +161,17 @@ def _encode_holder(
     roots = corrections = 0
     for slot in layout.admission.slots:
         name = slot.operation_id
-        if slot.method == _DIRECT:
+        if slot.method in (_DIRECT, _COMPACT):
             direct = inventory._direct[name]
-            for array in (direct.value, direct.shifted, direct.sign_bit_share, direct._comparison_table):
+            for array in (direct.value, direct.shifted, direct.sign_bit_share):
                 payload.extend(_word_bytes(array))
+            table = direct._comparison_table
+            if slot.method == _COMPACT:
+                if not isinstance(table, ArithmeticComparisons):
+                    raise SharedMPCError("compact arithmetic material is unavailable for delivery")
+                payload.extend(table._take_body())
+            else:
+                payload.extend(_word_bytes(table))
             continue
         if slot.method == WIDE_TRUNCATION_METHOD:
             wide = inventory._wide_masks[name]
@@ -148,7 +187,7 @@ def _encode_holder(
             payload.extend(fss.xor_mask_share.tobytes())
             keys = fss.comparison_keys
         for key in keys:
-            encoded = _encode_key(key, packed=True)
+            encoded = key._take_delivery_body() if slot.method == _PACKED else _encode_key(key, packed=True)
             payload.extend(encoded)
             roots += _POINT_SEED_BYTES
             corrections += len(encoded) - _POINT_SEED_BYTES

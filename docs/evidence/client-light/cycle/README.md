@@ -15,7 +15,36 @@ and encoding, complete dealer delivery to both holders, holder expansion, prompt
 sharing, peer execution and teardown. Fixture construction and generation of
 the independent oracle precede timing; each execution checks the oracle inline.
 
-## Measurements
+## Compact keys with shared attention
+
+[Three 16-decision cycles per method](rtt30-integrated.json), both using
+common-row attention reuse, four native preparation threads and the same
+30 ms RTT, 100/40 Mbps profile. Compact keys cleared 1 TPS in every
+replenished cycle (11.453–11.499 s each). The matched budgeted control
+took 16.090–16.325 s. All six responses matched every token and KV prefix,
+ending with the same 128 KV words as the original 16-decision run.
+
+| Method | Exchanges/response | Pre-stocked TPS | Replenished wall (s) | Replenished TPS | Cold TPS |
+|---|---:|---:|---:|---:|---:|
+| Budgeted | 678 | 1.356 | 48.619 | 0.987 | 0.906 |
+| Compact | 633 | 1.546 | 34.431 | **1.394** | **1.350** |
+
+Per replacement, byte counts are per holder; times are medians for both
+holders combined. Each method issued four distinct sessions, depleted both
+inventories on every response and retired the last unused replacement.
+
+| Method | Keys and tables (B) | Dealer TCP (B) | READY body (B) | Issue + encode (s) | Delivery (s) | Expansion (s) |
+|---|---:|---:|---:|---:|---:|---:|
+| Budgeted | 2,089,258 | 2,544,350 | 2,850,226 | 1.869 | 1.058 | 1.437 |
+| Compact | 777,058 | 1,288,126 | 1,172,322 | 0.373 | 0.544 | 0.200 |
+
+The compact dealer sends arithmetic comparison keys, small direct tables
+and packed point keys. Each holder replaces 344,746 B of packed point keys
+with prepared prefixes. READY body = 1,291,504 B admitted material − 344,746 B
+discarded bodies + 225,564 B total prefixes. Admission and delivery still
+charge the packed keys. These are material bytes, not process memory.
+
+## Original measurements
 
 [Three cycles per arm at 2 decisions](rtt30-2-decisions.json) and
 [at 16 decisions](rtt30-16-decisions.json), 30 ms RTT, native point preparation
@@ -55,7 +84,7 @@ Each delivery total includes TCP relay setup and teardown.
 
 ## Protocol and limits
 
-- Both arms use the generated two-layer width-four lookahead binary decoder
+- All arms use the generated two-layer width-four lookahead binary decoder
   with zero-square scores, reciprocal lookup, and secret-shared feedback and
   KV. The harness checks each decision and every committed KV word against
   independent greedy integer prefix replay.
@@ -87,7 +116,8 @@ Each delivery total includes TCP relay setup and teardown.
 ## Reproduce
 
 Use the [installed native module](../native-prep/README.md#reproduce) with
-checkout Python. Use `--decisions 16` for the longer response:
+checkout Python. Use `--decisions 16` for the longer response and append
+`--method budgeted --method compact --reuse-attention` for the integrated run:
 
 ```sh
 PYTHONPATH=python .venv/bin/python -c '
@@ -100,14 +130,16 @@ runpy.run_module("examples.benchmarks.client_light_cycle", run_name="__main__")
 ```
 
 SDK entry points: `CompactPrepPacket.deliver()` stages only a verified
-received record, `packetize_wide_preparation()` consumes admitted budgeted
-material to produce two delivery records, `SharedCycleStock.refill()` and
+received record. Use `prepare_wide_steps(..., compact_comparisons=True,
+for_delivery=True)` to retain packed keys until `packetize_wide_preparation()`
+consumes the dealer inventory and produces two delivery records.
+`SharedCycleStock.refill()` and
 `respond()` own the one-row lifecycle, and `run_shared_cycle_probe()` runs
 the matched measurement.
 
-Validation: 59 tests passed with the installed native module, including
-late peer failure, delivery failure, no active refill, and exact token/KV
-parity with matched network ledgers.
+Focused regressions cover late peer failure, delivery failure, no active
+refill, compact READY byte accounting and exact token/KV parity with
+matched network ledgers.
 
 ```sh
 PYTHONPATH=python .venv/bin/python -c '
@@ -119,5 +151,6 @@ import pytest
 sys.exit(pytest.main(sys.argv[1:]))
 ' -q tests/test_shared_cycle.py tests/test_shared_compact_prep.py \
  tests/test_shared_sustained.py tests/test_shared_native_prep.py \
- tests/test_shared_wide_truncation.py tests/test_wan_exchange.py
+ tests/test_shared_wide_truncation.py tests/test_shared_compact_fss.py \
+ tests/test_wan_exchange.py
 ```
