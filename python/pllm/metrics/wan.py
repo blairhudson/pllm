@@ -134,10 +134,10 @@ def _measured_emulation(report, conditions):
                         or roots[0].get("options", {}).get("rate") != rate):
                     raise ValueError("WAN kernel rate differs from the selected party capacity")
                 _check_link_qdisc(queue.get("qdiscs", []), link if direction == "upload" else None)
-    stream_totals = {}
+    stream_totals, stream_windows = {}, []
     if native:
-        stream_totals = _native_stream_totals(samples, conditions, assignments,
-                                              configuration.get("link_conditions_digest"))
+        stream_totals, stream_windows = _native_stream_totals(
+            samples, conditions, assignments, configuration.get("link_conditions_digest"))
     else:
         check_kernel(samples.get("startup"))
         for window in [*samples["warmups"], *samples["runs"]]:
@@ -149,7 +149,7 @@ def _measured_emulation(report, conditions):
         return value if type(value) in (int, float) and math.isfinite(value) and value > 0 else None
 
     rows = []
-    for record in records:
+    for index, record in enumerate(records):
         token = record.get("tokens", {})
         n = token.get("output_tokens")
         if (record.get("status") != "completed" or token.get("authoritative") is not True
@@ -158,7 +158,8 @@ def _measured_emulation(report, conditions):
         full, online, decode = [duration(record, name) for name in
                                 ("full_seconds", "online_seconds", "generation_seconds")]
         after_first = n - 1 if n is not None and n > 1 else None
-        rows.append({"generated_output_tokens": n, "decode_output_tokens": after_first,
+        rows.append({**(stream_windows[index] if native else {}),
+                     "generated_output_tokens": n, "decode_output_tokens": after_first,
                      "full_seconds": full, "online_seconds": online, "decode_seconds": decode,
                      "end_to_end_tokens_per_second": n / full if n and full else None,
                      "online_tokens_per_second": n / online if n and online else None,
@@ -214,17 +215,28 @@ def _native_stream_totals(samples, conditions, assignments, link_digest):
         return data["total_stream_bytes"]
 
     total = advance(samples.get("startup"))
-    requests = 0
+    windows = []
     for phase in ("warmups", "runs"):
         for window in samples[phase]:
             if not isinstance(window, Mapping):
                 raise ValueError("invalid native WAN sampling window")
-            before = advance(window.get("before"))
+            advance(window.get("before"))
+            before = previous_links
             total = advance(window.get("after"))
             if phase == "runs":
-                requests += total - before
+                # Counters are cumulative. Subtract each request's own starting
+                # snapshot so setup, warmups and gaps cannot leak across windows.
+                directed = {edge: size - before.get(edge, 0) for edge, size in previous_links.items()
+                            if size > before.get(edge, 0)}
+                windows.append({
+                    "request_directed_stream_bytes": directed,
+                    "request_all_link_stream_bytes": sum(directed.values()),
+                    "request_client_stream_bytes": sum(
+                        size for edge, size in directed.items() if "client" in edge.split("->")),
+                })
     return {"all_link_stream_bytes": total if samples["runs"] else None,
-            "request_all_link_stream_bytes": requests if samples["runs"] else None}
+            **{field: sum(row[field] for row in windows) if windows else None
+               for field in ("request_all_link_stream_bytes", "request_client_stream_bytes")}}, windows
 
 
 def _check_native_sample(data, conditions, assignments, *, link_digest=None):

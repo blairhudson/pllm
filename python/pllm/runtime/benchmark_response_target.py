@@ -164,10 +164,11 @@ def response_metrics(report, m):
               denominator={"value": sum(max(0, r["tokens"]["output_tokens"] - 1) for r in runs), "unit": "generated_tokens"},
                **({"reason": reason} if delegated else {}))
     emulation = report.get("wan_readiness", {}).get("emulation") or {}
-    for field, window in (("all_link_stream_bytes", "relay_start_through_scenario"),
-                          ("request_all_link_stream_bytes", "measured_request_windows")):
+    for field, window, role in (("all_link_stream_bytes", "relay_start_through_scenario", "all-links"),
+                                ("request_all_link_stream_bytes", "measured_request_windows", "all-links"),
+                                ("request_client_stream_bytes", "measured_request_windows", "client")):
         value = emulation.get(field) if emulation.get("native_stream_rate_snapshots_checked") is True else None
-        m.metric(f"network.{field}", value, kind="bytes", role="all-links", statistic="sum",
+        m.metric(f"network.{field}", value, kind="bytes", role=role, statistic="sum",
                  window=window, scope="tcp_stream_payload")
     if report.get("configuration", {}).get("public_model_ready"):
         setup = report["public_model_setup"]

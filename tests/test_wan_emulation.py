@@ -102,6 +102,16 @@ def test_native_response_stream_windows_exclude_warmup_and_gaps_without_public_s
     assert lifecycle["window"] == "relay_start_through_scenario"
     assert measured["window"] == "measured_request_windows"
     assert lifecycle["scope"] == measured["scope"] == "tcp_stream_payload"
+    emulation = native_report["wan_readiness"]["emulation"]
+    first, second = emulation["runs"]
+    assert first["request_directed_stream_bytes"] == {"a->b": CHUNK_BYTES}
+    assert first["request_client_stream_bytes"] == 0
+    assert second["request_directed_stream_bytes"] == {"b->client": 600}
+    assert second["request_client_stream_bytes"] == emulation["request_client_stream_bytes"] == 600
+    client_bytes, client = metrics["network.request_client_stream_bytes"]
+    assert client_bytes == 600 and client["role"] == "client"
+    assert client["window"] == measured["window"]
+    assert sum(row["request_all_link_stream_bytes"] for row in emulation["runs"]) == requests
 
 
 def test_native_warmup_and_gap_cannot_each_spend_one_shared_burst(native_report):
