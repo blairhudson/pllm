@@ -9,7 +9,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass
+from threading import Lock
 
 
 class DpfReferenceError(ValueError):
@@ -82,7 +84,9 @@ class PointKeyShare:
         self._seed = seed
         self._corrections = corrections
         self._final = final
+        self._state_lock = Lock()
         self._used = False
+        self._preparing = False
         self._prefix: bytearray | None = None
 
     @property
@@ -91,24 +95,57 @@ class PointKeyShare:
         return _SEED_BYTES + self.bits * (_SEED_BYTES + 1) + 1
 
     def cancel(self) -> None:
-        self._used = True
-        self._prefix = None
+        with self._state_lock:
+            self._used = True
+            self._preparing = False
+            self._prefix = None
 
     @property
     def expanded_bytes(self) -> int:
-        return len(self._prefix) if self._prefix is not None else 0
+        with self._state_lock:
+            return len(self._prefix) if self._prefix is not None else 0
 
     def prepare(self) -> None:
         """Expand party-local function share offline; fresh key still consumed once."""
-        if self._used or self._prefix is not None:
-            raise DpfReferenceError("point-key share was already prepared or consumed")
+        self._prepare(PointKeyShare._expand_prefix)
+
+    def _prepare(self, expand: Callable[[PointKeyShare], bytearray]) -> None:
+        with self._state_lock:
+            if self._used or self._preparing or self._prefix is not None:
+                raise DpfReferenceError("point-key share was already prepared or consumed")
+            self._preparing = True
+        try:
+            prefix = expand(self)
+            with self._state_lock:
+                if self._used:
+                    raise DpfReferenceError("point-key share was already consumed")
+                self._prefix = prefix
+                self._preparing = False
+        except BaseException:
+            self.cancel()
+            raise
+
+    def _expand_prefix(self) -> bytearray:
         size = 1 << self.bits
         prefix = bytearray((size + 7) // 8)
         running = 0
-        for index in range(size - 1, -1, -1):
-            running ^= self._eval_leaf(index)
-            prefix[index // 8] |= running << (index % 8)
-        self._prefix = prefix
+        pending = [(self._seed, self.party, 0, 0)]
+        while pending:
+            seed, control, depth, index = pending.pop()
+            if depth == self.bits:
+                running ^= _leaf(seed) ^ (control & self._final)
+                prefix[index // 8] |= running << (index % 8)
+                continue
+
+            left, right = _stretch(seed)
+            if control:
+                correction = self._corrections[depth]
+                left = (_xor(left[0], correction.seed), left[1] ^ correction.left)
+                right = (_xor(right[0], correction.seed), right[1] ^ correction.right)
+            # LIFO visits right first for descending suffixes, with one sibling per depth.
+            pending.append((*left, depth + 1, index << 1))
+            pending.append((*right, depth + 1, (index << 1) | 1))
+        return prefix
 
     def _eval_leaf(self, index: int) -> int:
         seed = self._seed
@@ -123,18 +160,20 @@ class PointKeyShare:
         return _leaf(seed) ^ (control & self._final)
 
     def less_than_share(self, public_value: int) -> int:
-        """XOR share of 1{public_value < hidden point}; O(2**bits) PRG leaves."""
-        if self._used:
-            raise DpfReferenceError("point-key share was already consumed")
-        self._used = True
+        """XOR share of 1{public_value < hidden point}; prepared lookup is constant time."""
+        with self._state_lock:
+            if self._used:
+                raise DpfReferenceError("point-key share was already consumed")
+            if self._preparing:
+                raise DpfReferenceError("point-key share is being prepared")
+            self._used = True
+            prefix = self._prefix
+            self._prefix = None
         if type(public_value) is not int or not 0 <= public_value < 1 << self.bits:
-            self._prefix = None
             raise DpfReferenceError("public comparison input is out of range")
-        if self._prefix is not None:
+        if prefix is not None:
             index = public_value + 1
-            result = (self._prefix[index // 8] >> (index % 8)) & 1 if index < 1 << self.bits else 0
-            self._prefix = None
-            return result
+            return (prefix[index // 8] >> (index % 8)) & 1 if index < 1 << self.bits else 0
         output = 0
         for index in range(public_value + 1, 1 << self.bits):
             output ^= self._eval_leaf(index)
