@@ -1,6 +1,6 @@
 import pytest
 
-from pllm.metrics.seeded_product import benchmark_seeded_products
+from pllm.metrics.seeded_product import benchmark_seeded_products, gross_seed_savings_bytes
 
 
 @pytest.mark.parametrize("bits", [1, 50, 64])
@@ -12,6 +12,9 @@ def test_seeded_product_counts_actual_packets_and_checks_exact_products(bits, la
     assert [p["seed_bytes"] for p in seeded["holders"]] == [32, 32]
     assert [p["correction_bytes"] for p in seeded["holders"]] == [0, 8 * lanes]
     assert result["saved_encoded_bytes"] == 40 * lanes - 64
+    assert result["saved_encoded_bytes"] + sum(
+        p["seed_bytes"] for p in seeded["holders"]
+    ) == gross_seed_savings_bytes(lanes)
     for arm in (unseeded, seeded):
         assert arm["exact_products_checked"] == 2 * lanes
         assert sum(p["encoded_bytes"] for p in arm["holders"]) == arm["total_encoded_bytes"]

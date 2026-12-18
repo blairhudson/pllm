@@ -1200,6 +1200,33 @@ acknowledgements. The comparison completed under the descriptive limits; it
 did not perform topology admission, launch roles, or measure WAN performance.
 Execution still uses joined ARS.
 
+#### Seeded product savings bound
+
+The [local product probe](../evidence/fusefss-sdk/seeded/README.md) replaces
+six 8-byte triple shares across two holders with one 8-byte correction and
+two 32-byte seeds per batch. This saves at most 40 bytes per pair before
+seeds. Comparison and lookup keys, masks and other shares remain explicit.
+
+The historical joined-ARS quote above predates the triple counter. Bound
+the pair count using peer bytes: each scalar product or predicate AND
+requires at least one 80-byte primitive header and two 8-byte opening
+words per holder. The [composition](../../crates/pllm-garble/src/fusefss_backend/composition.rs)
+uses single-lane conversions, and the [wavefront](../../crates/pllm-garble/src/fusefss_backend/composition/wavefront.rs)
+retains primitive frame bytes inside its envelopes. Even assigning **all**
+6,082,488,008 peer bytes to such openings gives at most
+`floor(6,082,488,008 / 192) = 31,679,625` pairs. Gross savings are bounded
+by **1,267,185,000 bytes (3.83%)** of 33,105,059,472 fresh material bytes.
+This bound is specific to that encoding. It gives no reduction in record
+count, serial ACKs or disk use if holders expand triples before writing tape.
+
+Current [SDK quotes](../evidence/fusefss-sdk/width/README.md) report
+`floor_transport.triple_pairs` once per priced kernel and
+`fresh_material_bytes_both_holders_by_operator` alongside frame counts.
+For partial walks these counters cover priced kernels only. The generated
+checked-energy comparison does not supply a trained-model pair count.
+
+#### Reproduce the pinned quotes
+
 ```sh
 env -u PYTHONPATH HF_HUB_OFFLINE=1 .venv/bin/python \
   examples/papers/fusefss_resource_quote.py --workload paper-4x2 \

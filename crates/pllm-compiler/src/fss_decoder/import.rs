@@ -8,7 +8,7 @@ use super::{
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
-pub use super::resource_quote::FloorTransportQuote;
+pub use super::resource_quote::{FloorTransportQuote, OperatorCounts};
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 

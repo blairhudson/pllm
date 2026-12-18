@@ -241,10 +241,29 @@ At two selections and 30 ms RTT:
   The client process spans arms; one sample per case cannot isolate the
   schedule's RSS effect. No guard tripped or sampled swap growth occurred.
 
-Use the parallel schedule for the next checked-energy experiment. First
-compare the two SDK resource quotes at larger widths: tensor batching may
-split the wider frontier. Check admission, dealer bytes and sends before
-interpreting these width-two savings as a scaling result.
+### Width and offline preparation
+
+The [SDK width sweep](../evidence/fusefss-sdk/width/README.md) completed
+44 generated quotes at widths 2–896. At width 896, one layer, four inputs
+and two selections, parallel indexing cuts sends per holder **5,545 → 4,105**
+but saves only 70,560 of 853,035,344 fresh dealer bytes. RMSNorm still costs
+644,487,360 bytes (75.6% of the parallel arm). Its 3,390 sends equal ten
+single-row RMS passes: the bounded schedule loses cross-row batching here.
+The small MLP and vocabulary make these fractions fixture-specific.
+
+The [seeded product probe](../evidence/fusefss-sdk/seeded/README.md) saves
+83.3% of encoded bytes locally at 4,096 products. Both arms matched 96,162
+exact products each. Even before seed overhead, replacing all 473,176
+triple pairs in the parallel width-896 quote saves at most 18,927,040 bytes
+(2.2%). The [historical 0.5B ceiling](../research/fusefss-sdk-reference.md#seeded-product-savings-bound)
+is 3.83% under its different numeric profile. Neither experiment measures
+dealer wire traffic or sustained token rate.
+
+Keep parallel indexing. Before integrating seeded delivery, price a complete
+protected layer with realistic MLP and attention geometry. Separate comparison
+keys, masks and triple bytes, and compare full-prefix recomputation with
+resident private KV. The 24-layer config passed geometry preflight; full
+checked-energy pricing still requires source tensors and range proofs.
 
 ### Baseline decision: still open
 

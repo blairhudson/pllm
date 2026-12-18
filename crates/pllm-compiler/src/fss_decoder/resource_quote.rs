@@ -37,18 +37,21 @@ fn array_bytes<T>(capacity: usize) -> Result<usize, Error> {
 pub struct FloorTransportQuote {
     pub linear_floor_lanes: usize,
     pub fresh_material_bytes_both_holders: usize,
+    pub fresh_material_bytes_by_operator: OperatorCounts,
+    /// Each party has one share per triple pair. Do not sum across parties.
+    pub triple_pairs: usize,
     pub records_per_holder: usize,
     pub packet_bytes_per_holder_bound: usize,
     pub largest_packet_bytes_bound: usize,
     pub peer_frames_per_holder: usize,
     pub peer_frame_bytes_both_holders: usize,
-    pub peer_frames_by_operator: OperatorFrames,
+    pub peer_frames_by_operator: OperatorCounts,
 }
 
-/// Frames attributed to the dispatching instruction, including its checks.
+/// Resources attributed to the dispatching instruction, including its checks.
 /// Fixed-size even when the descriptive walk stops partway through a kernel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OperatorFrames {
+pub struct OperatorCounts {
     pub embedding: usize,
     pub linear: usize,
     pub norm: usize,
@@ -64,8 +67,8 @@ pub struct OperatorFrames {
     pub other: usize,
 }
 
-impl OperatorFrames {
-    pub(super) fn charge(&mut self, code: Option<Code>, frames: usize) -> Result<(), Error> {
+impl OperatorCounts {
+    fn charge(&mut self, code: Option<Code>, amount: usize) -> Result<(), Error> {
         use Code::*;
         let counter = match code {
             Some(Embedding { .. }) => &mut self.embedding,
@@ -82,7 +85,7 @@ impl OperatorFrames {
             None => &mut self.validity_mask,
             Some(Add(..) | Slice { .. } | Heads { .. } | Identity(_) | Mask(_) | Last(_)) => &mut self.other,
         };
-        *counter = add(*counter, frames)?;
+        *counter = add(*counter, amount)?;
         Ok(())
     }
 }
@@ -112,6 +115,8 @@ impl FloorTransportQuote {
             })?;
         next.fresh_material_bytes_both_holders = add(next.fresh_material_bytes_both_holders,
             resources.private_material_bytes_total)?;
+        next.fresh_material_bytes_by_operator.charge(code, resources.private_material_bytes_total)?;
+        next.triple_pairs = add(next.triple_pairs, resources.triples_per_party)?;
         *self = next;
         Ok(())
     }

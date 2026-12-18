@@ -74,6 +74,23 @@ fn description_context<'py>(
     Ok(record.into_any().unbind())
 }
 
+fn operator_counts(
+    py: Python<'_>,
+    groups: pllm_compiler::fss_decoder::import::OperatorCounts,
+) -> PyResult<Bound<'_, PyDict>> {
+    let counts = PyDict::new(py);
+    for (name, count) in [
+        ("embedding", groups.embedding), ("linear", groups.linear), ("norm", groups.norm),
+        ("product", groups.product), ("activation", groups.activation), ("rotary", groups.rotary),
+        ("scores", groups.scores), ("scale", groups.scale), ("softmax", groups.softmax),
+        ("values", groups.values), ("argmax", groups.argmax), ("validity_mask", groups.validity_mask),
+        ("other", groups.other),
+    ] {
+        counts.set_item(name, count)?;
+    }
+    Ok(counts)
+}
+
 fn source_description<'py>(py: Python<'py>, description: pllm_compiler::fss_decoder::import::SourceDescription)
     -> PyResult<Bound<'py, PyDict>> {
     use pllm_compiler::fss_decoder::import::DescriptionExtent;
@@ -110,23 +127,16 @@ fn source_description<'py>(py: Python<'py>, description: pllm_compiler::fss_deco
         let material = transport.fresh_material_bytes_both_holders;
         census.set_item("fresh_material_bytes_both_holders", material)?;
         census.set_item("fresh_material_bytes_per_holder", material / 2)?;
+        census.set_item("fresh_material_bytes_both_holders_by_operator",
+            operator_counts(py, transport.fresh_material_bytes_by_operator)?)?;
+        census.set_item("triple_pairs", transport.triple_pairs)?;
         census.set_item("linear_floor_lanes", transport.linear_floor_lanes)?;
         census.set_item("records_per_holder", transport.records_per_holder)?;
         census.set_item("packet_bytes_per_holder_bound", transport.packet_bytes_per_holder_bound)?;
         census.set_item("largest_packet_bytes_bound", transport.largest_packet_bytes_bound)?;
         census.set_item("peer_frames_per_holder", transport.peer_frames_per_holder)?;
-        let groups = transport.peer_frames_by_operator;
-        let counts = PyDict::new(py);
-        for (name, frames) in [
-            ("embedding", groups.embedding), ("linear", groups.linear), ("norm", groups.norm),
-            ("product", groups.product), ("activation", groups.activation), ("rotary", groups.rotary),
-            ("scores", groups.scores), ("scale", groups.scale), ("softmax", groups.softmax),
-            ("values", groups.values), ("argmax", groups.argmax), ("validity_mask", groups.validity_mask),
-            ("other", groups.other),
-        ] {
-            counts.set_item(name, frames)?;
-        }
-        census.set_item("peer_frames_per_holder_by_operator", counts)?;
+        census.set_item("peer_frames_per_holder_by_operator",
+            operator_counts(py, transport.peer_frames_by_operator)?)?;
         census.set_item("peer_frame_bytes_both_holders", transport.peer_frame_bytes_both_holders)?;
         use pllm_runtime::fss_decoder::transport::CALLBACK_METADATA_BYTES_BOUND;
         census.set_item("callback_metadata_bytes_bound", CALLBACK_METADATA_BYTES_BOUND)?;

@@ -4,6 +4,13 @@ import json
 from statistics import median
 
 
+def gross_seed_savings_bytes(triple_pairs: int) -> int:
+    """Upper bound before batch seeds: six u64 shares become one correction."""
+    if type(triple_pairs) is not int or triple_pairs < 0:
+        raise ValueError("triple_pairs must be a nonnegative integer")
+    return (2 * 3 - 1) * 8 * triple_pairs
+
+
 def benchmark_seeded_products(lanes: int, *, ring_bits: int = 50, samples: int = 11) -> dict:
     """Return matched batch timings, encoded bytes, and exact parity counts.
 
