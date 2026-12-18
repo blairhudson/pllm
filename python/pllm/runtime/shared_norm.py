@@ -7,7 +7,14 @@ from math import prod
 import numpy as np
 
 from .shared_fusion import common_dyadic_factor
+from .shared_indexed import IndexedLookup
 from .shared_mpc import SharedMPCError, SharedTensor, _bounded_elements, _shape
+from .shared_norm_fusion import (
+    RMSNormLookupMethod,
+    _evaluate_norm_lookup,
+    _NormLookups,
+    check_norm_lookup_method,
+)
 from .shared_norm_projection import ExactNormTail
 from .shared_party import SharedComputeParty
 
@@ -146,25 +153,38 @@ class RMSNormApproximation:
         staircase: bool = False,
         compact_staircase: bool = False,
         fuse_tail: bool = False,
+        lookup_method: RMSNormLookupMethod | None = None,
+        lookups: list[IndexedLookup] | None = None,
     ) -> tuple[tuple[str, tuple[int, ...], int], ...]:
-        """Validate exact floors, optionally indexing the staircase by the floored mean."""
-        schedule, _, _, _ = self._exact_plan(
+        """Return exact floors and append any separately admitted typed lookup slots.
+
+        Schedule the square product only when the square floor is present.
+        The indexed inverse includes the mean even with ``compact_staircase`` set.
+        """
+        schedule, _, _, _, indexed = self._exact_plan(
             shape, signed_bound, prefix=prefix, refine_inverse=refine_inverse, staircase=staircase,
             compact_staircase=compact_staircase, fuse_tail=fuse_tail,
+            lookup_method=lookup_method,
         )
+        if indexed is not None and indexed.slots:
+            if lookups is None:
+                raise SharedMPCError("RMSNorm requires a typed lookup schedule")
+            lookups.extend(indexed.slots)
         return schedule
 
     def _exact_plan(
         self, shape: tuple[int, ...], signed_bound: int, *, prefix: str,
         refine_inverse: bool, staircase: bool, compact_staircase: bool = False, fuse_tail: bool = False,
+        lookup_method: RMSNormLookupMethod | None = None,
     ) -> tuple[tuple[tuple[str, tuple[int, ...], int], ...], RMSNormBounds, _InverseStaircase | None,
-               ExactNormTail | None]:
+               ExactNormTail | None, _NormLookups | None]:
         if type(staircase) is not bool or (staircase and not refine_inverse):
             raise SharedMPCError("RMSNorm staircase requires exact Newton refinement")
         if type(compact_staircase) is not bool or (compact_staircase and not staircase):
             raise SharedMPCError("compact RMSNorm staircase requires staircase normalization")
         if type(fuse_tail) is not bool:
             raise SharedMPCError("RMSNorm tail fusion flag must be Boolean")
+        check_norm_lookup_method(lookup_method, staircase=staircase)
         if staircase:
             shape = _shape(shape)
             _bounded_elements(shape, _STAIRCASE_MAX_ELEMENTS)
@@ -201,14 +221,24 @@ class RMSNormApproximation:
                for _, _, shift, bound in operations):
             raise SharedMPCError("exact RMSNorm requires a strict signed gap and supported shift")
 
-        table = None
+        table = indexed = None
         if staircase:
             # Certify the raw nonnegative sum before deriving the lookup range.
             # Keep the original calibration and signed-gap checks above.
             maximum_sum = shape[-1] * (bounds.square >> bits)
-            table = self._inverse_staircase(maximum_sum, compact=compact_staircase)
+            # The indexed inverse folds the original mean into the raw sum table.
+            table = self._inverse_staircase(maximum_sum, compact=compact_staircase and lookup_method is None)
             staircase_operations = []
-            if table.thresholds:
+            square_operations = operations[:1]
+            if lookup_method is not None:
+                indexed = _NormLookups.compile(
+                    shape, self.scale, signed_bound, prefix=prefix, method=lookup_method,
+                    maximum_sum=maximum_sum, thresholds=table.thresholds, differences=table.differences,
+                    last=table.last,
+                )
+                if indexed.square is not None:
+                    square_operations = []
+            elif table.thresholds:
                 mean = table.mean
                 if mean is not None and mean.bits:
                     staircase_operations.append((
@@ -219,7 +249,7 @@ class RMSNormApproximation:
                 staircase_operations.append((
                     "staircase_truncate", comparison_shape, table.bits, table.index_bound,
                 ))
-            operations = [operations[0], *staircase_operations, *operations[-2:]]
+            operations = [*square_operations, *staircase_operations, *operations[-2:]]
         factor = self.weight_factor
         tail = None
         if fuse_tail:
@@ -232,11 +262,11 @@ class RMSNormApproximation:
                 operations.append(("weight_truncate", shape, bits - (factor.bit_length() - 1),
                                    bounds.weight_product // factor))
         schedule = tuple((f"{prefix}.{name}", dims, shift) for name, dims, shift, _ in operations)
-        return schedule + (tail.schedule() if tail else ()), bounds, table, tail
+        return schedule + (tail.schedule() if tail else ()), bounds, table, tail, indexed
 
     def staircase_output_bound(self, signed_bound: int, *, compact_staircase: bool = False) -> int:
         """Bound both signed floors using the full certified staircase domain."""
-        _, _, table, _ = self._exact_plan(
+        _, _, table, _, _ = self._exact_plan(
             (int(self.weight.size),), signed_bound, prefix="bound", refine_inverse=True, staircase=True,
             compact_staircase=compact_staircase,
         )
@@ -310,6 +340,7 @@ class NetworkSharedRMSNorm:
         staircase: bool = False,
         compact_staircase: bool = False,
         fuse_tail: bool = False,
+        lookup_method: RMSNormLookupMethod | None = None,
     ) -> None:
         if not prefix:
             raise ValueError("RMSNorm operation prefix cannot be empty")
@@ -321,6 +352,7 @@ class NetworkSharedRMSNorm:
             raise SharedMPCError("compact RMSNorm staircase requires staircase normalization")
         if type(fuse_tail) is not bool or (fuse_tail and party.truncation_method == "probabilistic"):
             raise SharedMPCError("RMSNorm tail fusion requires exact truncation")
+        check_norm_lookup_method(lookup_method, staircase=staircase)
         self.party = party
         self.approximation = approximation
         self.prefix = prefix
@@ -328,6 +360,7 @@ class NetworkSharedRMSNorm:
         self.staircase = staircase
         self.compact_staircase = compact_staircase
         self.fuse_tail = fuse_tail
+        self.lookup_method = lookup_method
 
     def bounds(self, signed_bound: int) -> RMSNormBounds:
         return self.approximation.bounds(signed_bound, refine_inverse=self.refine_inverse)
@@ -438,11 +471,13 @@ class NetworkSharedRMSNorm:
         fraction_bits = scale.bit_length() - 1
         table = None
         tail = None
+        indexed = None
         if self.party.truncation_method != "probabilistic":
-            schedule, bounds, table, tail = approximation._exact_plan(
+            schedule, bounds, table, tail, indexed = approximation._exact_plan(
                 value.shape, signed_bound, prefix=self.prefix,
                 refine_inverse=self.refine_inverse, staircase=self.staircase,
                 compact_staircase=self.compact_staircase, fuse_tail=self.fuse_tail,
+                lookup_method=self.lookup_method,
             )
             if self.staircase or self.fuse_tail:
                 mode = "staircase" if self.staircase else "tail fusion"
@@ -450,6 +485,10 @@ class NetworkSharedRMSNorm:
                     raise SharedMPCError(f"RMSNorm {mode} schedule exceeds pure FSS shift width")
                 if any(prod(dims) > self.party.max_opening_elements for _, dims, _ in schedule):
                     raise SharedMPCError(f"RMSNorm {mode} schedule exceeds peer opening limit")
+            if indexed is not None:
+                runtime._check(value)
+                for slot in indexed.slots:
+                    self.party.check_indexed_lookup(slot)
         else:
             if approximation.cancel_weight_factor:
                 raise SharedMPCError("RMSNorm weight cancellation requires exact truncation")
@@ -459,15 +498,17 @@ class NetworkSharedRMSNorm:
             if self.refine_inverse:
                 raise SharedMPCError("RMSNorm Newton refinement requires exact truncation")
 
-        square = await self.party.multiply(value, value, f"{self.prefix}.square")
-        square = await self.party.truncate(
-            square,
-            f"{self.prefix}.square_truncate",
-            bits=fraction_bits,
-            signed_bound=bounds.square,
-        )
+        if indexed is not None and indexed.square is not None:
+            square = await _evaluate_norm_lookup(self.party, value, indexed.square)
+        else:
+            square = await self.party.multiply(value, value, f"{self.prefix}.square")
+            square = await self.party.truncate(
+                square, f"{self.prefix}.square_truncate", bits=fraction_bits, signed_bound=bounds.square,
+            )
         total = runtime.sum_last(square, f"{self.prefix}.sum")
-        if table is None:
+        if indexed is not None and indexed.inverse is not None:
+            inverse = await _evaluate_norm_lookup(self.party, total, indexed.inverse)
+        elif table is None:
             inverse = await self._inverse(total, bounds)
         else:
             inverse = await self._evaluate_staircase(total, table)
