@@ -337,19 +337,23 @@ fn read_packet<'a>(
 /// One-use client input masking; integer domain checks precede any output bytes.
 pub fn encode_input(client: &mut Client, gate: &[i64], up: &[i64]) -> Result<Vec<u8>, Error> {
     let inputs = client.encode(gate, up)?;
+    Ok(encode_masked_input(&inputs))
+}
+
+pub(super) fn encode_masked_input(inputs: &MaskedInputs) -> Vec<u8> {
     let mut body = Bits::new();
     for row in inputs.values.iter() {
         for &x in row {
             body.put(x.into(), N.into());
         }
     }
-    Ok(packet(
+    packet(
         INPUT,
         &inputs.binding,
         &inputs.nonce,
         inputs.values.len(),
         &body.data,
-    ))
+    )
 }
 
 /// Burns all party-local material if framing or session context is malformed.

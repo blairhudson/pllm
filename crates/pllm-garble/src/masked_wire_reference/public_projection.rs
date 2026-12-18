@@ -5,6 +5,9 @@ use super::*;
 use pllm_core::streamed_matrix::{accumulate_resident, MatrixGeometry, MatrixLayout};
 
 pub mod residual_floor;
+#[cfg(unix)]
+#[doc(hidden)]
+pub use round_channel::sigma_mlp_island;
 mod round_channel;
 pub use round_channel::{
     ChannelBatch, ChannelSchedule, ProjectionChannel, CHANNEL_BATCH_LIVE_BYTES, MAX_BATCH_ROWS,
@@ -366,7 +369,7 @@ impl ProjectionRow<'_, '_> {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, unix))]
     fn prepare_next_masked(&mut self, client: &mut Client) -> Result<Zeroizing<Vec<u8>>, Error> {
         if self.evaluating == Some(true) {
             return Err(Error::Context);

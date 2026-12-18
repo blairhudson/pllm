@@ -3,6 +3,9 @@ use super::*;
 use crate::round_batch::{Batch, Capacity, Limits};
 use std::{mem::size_of, ops::Range};
 
+#[cfg(unix)]
+pub mod sigma_mlp_island;
+
 pub const MAX_BATCH_TILES: usize = 19;
 pub const MAX_BATCH_ROWS: usize = 8;
 /// Per evaluator; excludes resident public coefficients and process/socket overhead.
