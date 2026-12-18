@@ -29,6 +29,7 @@ from pllm.runtime.shared_norm import RMSNormApproximation
 from pllm.runtime.shared_norm_probe import exact_probe_schedule, norm_oracle, party_truncation, prepare_exact_probe
 from pllm.runtime.shared_party import LocalPreprocessingInventory, SharedComputeParty
 from pllm.runtime.shared_session import SharedPeerConnection, SharedSessionCommitment, SharedSessionState
+from pllm.runtime.shared_wide import WideComputeParty, WidePreprocessingInventory, prepare_wide_steps
 
 from .shared_kv_probe import attention_oracle
 from .wan import _check_native_sample
@@ -183,16 +184,31 @@ class _PreparedSharedSteps:
 def prepare_shared_steps(graph, schedules, truncation, prepare, *,
                          native_threads=0, packet_format: CompactPrepFormat | None = None):
     """Issue fresh material and input shares offline; caller must execute or cancel."""
-    method = party_truncation(truncation)
+    wide = truncation in ("split_byte", "budgeted")
+    if wide and packet_format is not None:
+        raise SharedMPCError("split-byte measurement requires unpacked material")
+    stock = "hybrid_tree" if wide else truncation
+    method = party_truncation(stock)
     digest = hashlib.sha256(graph.encode()).hexdigest()
     stages = []
     for floors, core in schedules:
-        slots, carries = exact_probe_schedule(floors, truncation)
+        slots, carries = exact_probe_schedule(floors, stock)
         stages.append((slots, core, carries))
     all_slots = tuple(slot for slots, _, _ in stages for slot in slots)
     core_bytes = 24 * sum(prod(shape) for _, core, _ in stages for shape in core.values())
     packet_source = None
-    if packet_format is None:
+    scope = native_point_preparation(threads=native_threads) if native_threads else nullcontext()
+    mixed = None
+    if wide:
+        with scope:
+            mixed = prepare_wide_steps(
+                uuid4().hex, digest, [(slots, core) for slots, core, _ in stages],
+                direct_comparisons=truncation == "budgeted",
+            )
+        admission, dealer = mixed.admission, mixed.dealer
+        core_bytes = 0  # Included in mixed admission.
+        scope = nullcontext()
+    elif packet_format is None:
         dealer = ReferenceDealer(uuid4().hex, opened_element_budget=16_384)
         admission = dealer.admit_exact_session(
             digest, all_slots, max_key_bytes_per_party=2 << 20,
@@ -212,21 +228,27 @@ def prepare_shared_steps(graph, schedules, truncation, prepare, *,
     entries = sum(len(slots) + len(core) + len(carries) for slots, core, carries in stages)
     rounds = entries + sum(slot.method != "beaver" for slot in all_slots)
     inventories = ()
+    if mixed is not None:
+        entries, rounds = mixed.inventory_entries_per_party, mixed.dependent_duplex_rounds
+        inventories = mixed.inventories
     fingerprints = tuple(hashlib.sha256(role.encode()).hexdigest() for role in ("anchor", "worker"))
-    commitment = SharedSessionCommitment(
-        session, "shared-layer-probe", digest, digest, digest, fingerprints, rounds, admission.schedule_digest,
-    )
     try:
+        commitment = SharedSessionCommitment(
+            session, "shared-layer-probe", digest, digest, digest, fingerprints, rounds, admission.schedule_digest,
+        )
         steps = []
         inputs = []
-        if packet_source is None:
+        if packet_source is None and mixed is None:
             inventories = tuple(LocalPreprocessingInventory(session, i, capacity=entries,
                                                            max_fss_key_bytes=2 << 20) for i in (0, 1))
-        scope = native_point_preparation(threads=native_threads) if native_threads else nullcontext()
         with scope:
             for index, (slots, core, carries) in enumerate(stages):
                 began = perf_counter()
-                if packet_source is None:
+                if mixed is not None:
+                    issued = mixed.steps[index]
+                    material, packet, preparation = asdict(issued.material), None, issued.seconds
+                    material.update(direct_floors=issued.direct_floors, direct_table_bytes=issued.direct_table_bytes)
+                elif packet_source is None:
                     a, b = prepare_exact_probe(dealer, inventories, slots, core, carries)
                     preparation = perf_counter() - began
                     if a != b:
@@ -240,8 +262,8 @@ def prepare_shared_steps(graph, schedules, truncation, prepare, *,
                     local_preparation_seconds=preparation, material_per_party=material,
                     lookup_comparisons=sum(prod(slot.shape) for slot in slots
                                            if slot.operation_id.endswith(".inverse_lookup")),
-                    inventory_entries=len(slots) + len(core) + len(carries),
-                    dependent_duplex_rounds=len(core) + len(carries) + sum(
+                    inventory_entries=issued.entries if mixed else len(slots) + len(core) + len(carries),
+                    dependent_duplex_rounds=issued.rounds if mixed else len(core) + len(carries) + sum(
                         1 if slot.method == "beaver" else 2 for slot in slots),
                 ))
                 if packet is not None:
@@ -249,7 +271,7 @@ def prepare_shared_steps(graph, schedules, truncation, prepare, *,
         if (sum(s["material_per_party"]["body_bytes"] for s in steps)
                 != admission.per_party_material_body_bytes + core_bytes):
             raise SharedMPCError("layer material differs from admission")
-        if packet_source is None:
+        if packet_source is None and mixed is None:
             for inventory in inventories:
                 inventory.bind_exact_admission(admission)
         return _PreparedSharedSteps(commitment, entries, method, native_threads, steps, (inventories, inputs))
@@ -274,11 +296,15 @@ async def execute_shared_steps(link, prepared, execute, verify):
                 SharedSessionState(commitment, party=i), sockets[i], max_payload_bytes=128 << 10,
                 authenticated_peer_fingerprint=commitment.party_fingerprints[1 - i], timeout_seconds=5,
             ) for i in (0, 1))
-            parties = tuple(SharedComputeParty(
-                PartyRuntime(commitment.session_id, i, burn_ledger=PreprocessingBurnLedger(capacity=prepared.entries)),
-                peers[i], inventories[i], max_opening_elements=16_384,
-                truncation=prepared.method,
-            ) for i in (0, 1))
+            parties = []
+            for i, inventory in enumerate(inventories):
+                runtime = PartyRuntime(commitment.session_id, i,
+                                       burn_ledger=PreprocessingBurnLedger(capacity=prepared.entries))
+                if isinstance(inventory, WidePreprocessingInventory):
+                    parties.append(WideComputeParty(runtime, peers[i], inventory, max_opening_elements=16_384))
+                else:
+                    parties.append(SharedComputeParty(runtime, peers[i], inventory, max_opening_elements=16_384,
+                                                      truncation=prepared.method))
             try:
                 began = perf_counter()
                 async with asyncio.TaskGroup() as group:

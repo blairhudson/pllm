@@ -343,6 +343,23 @@ and continued KV before extrapolating. The 1.665 s propagation floor leaves
 only 335 ms for all other work at 1 TPS without overlap. Neither sustained
 refill nor a trained decoder is qualified.
 
+### Sustained binary feedback: 1 TPS on the generated fixture
+
+At 30 ms RTT with 100/40 Mbps per party, [budgeted exact floors](../evidence/client-light/sustained/README.md#budgeted-exact-floors)
+met all pair targets: 62 exchanges, 1.078 s online, 54 ms local preparation
+and 1.767 combined TPS. Certified zero-square attention beat both score
+lookups on material without adding exchanges. Split-byte wide floors and
+selective arithmetic tables then saved 43 exchanges on the pair.
+
+With one inventory and persistent selected KV across 16 decisions, the
+matched tree control reached 0.963 combined TPS and the budgeted schedule
+reached **1.116**. All 16 decisions and 128 final KV words matched.
+Only 10,356 bytes remained under the 2 MiB per-party key cap. The next
+scaling constraint is whole-response material: reduce comparison cost
+before increasing context, width and layers. [One-ahead preparation](../evidence/client-light/overlap/README.md)
+saved 8% across independent responses; the sustained run uses no overlap.
+Dealer delivery, repeated refill and trained-model throughput remain open.
+
 ### Baseline decision: still open
 
 The SDK's `shared_party` path already exercises party-local inventory burn,

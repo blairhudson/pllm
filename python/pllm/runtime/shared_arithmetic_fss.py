@@ -98,8 +98,8 @@ class ArithmeticFssInventory(LocalPreprocessingInventory):
     def __init__(self, session_id: str, party: int, *, capacity: int) -> None:
         super().__init__(session_id, party, capacity=capacity)
         self._direct: dict[str, _ArithmeticMaskShare] = {}
-        self._in_flight: dict[str, _ArithmeticMaskShare] = {}
-        self._direct_slots: frozenset[str] = frozenset()
+        self._direct_in_flight: dict[str, _ArithmeticMaskShare] = {}
+        self._direct_slots: frozenset[str] | None = None
         self._lock = Lock()
         self._holder_bound = False
 
@@ -117,19 +117,22 @@ class ArithmeticFssInventory(LocalPreprocessingInventory):
         if self.exact_admission is not None or self._cancelled:
             raise SharedMPCError("arithmetic FSS inventory is unavailable")
         expected = {slot.operation_id for slot in admission.slots if slot.method == "fss"}
-        if self._direct.keys() != expected:
-            raise SharedMPCError("arithmetic FSS direct material is incomplete")
+        self._seal_direct(expected)
         if fallback is not None:
             super().bind_exact_admission(fallback)
-        self._direct_slots = frozenset(expected)
         self.exact_admission = admission
 
+    def _seal_direct(self, expected: set[str]) -> None:
+        if self._direct_slots is not None or self._direct.keys() != expected:
+            raise SharedMPCError("arithmetic FSS direct material is incomplete")
+        self._direct_slots = frozenset(expected)
+
     def uses_direct_comparison(self, operation_id: str) -> bool:
-        return operation_id in self._direct_slots
+        return self._direct_slots is not None and operation_id in self._direct_slots
 
     def _claim_holder(self) -> None:
         with self._lock:
-            if not self._direct_slots or self._cancelled or self._holder_bound:
+            if self._direct_slots is None or self.exact_admission is None or self._cancelled or self._holder_bound:
                 raise SharedMPCError("arithmetic FSS inventory is not ready for a fresh holder")
             self._holder_bound = True
 
@@ -143,18 +146,18 @@ class ArithmeticFssInventory(LocalPreprocessingInventory):
             if type(bits) is not int or bits != mask.bits or shape != mask.value.shape:
                 mask.cancel()
                 raise SharedMPCError("arithmetic FSS shift or shape differs from session admission")
-            self._in_flight[operation_id] = mask
+            self._direct_in_flight[operation_id] = mask
         return mask
 
     def _retire_direct(self, operation_id: str) -> None:
         with self._lock:
-            mask = self._in_flight.pop(operation_id, None)
+            mask = self._direct_in_flight.pop(operation_id, None)
             if mask is not None:
                 mask.cancel()
 
     def cancel(self) -> None:
         with self._lock:
-            for rows in (self._direct, self._in_flight):
+            for rows in (self._direct, self._direct_in_flight):
                 for mask in rows.values():
                     mask.cancel()
                 rows.clear()
@@ -352,6 +355,7 @@ class ArithmeticFssDealer:
     def _issue_direct(
         admission: ExactSessionAdmission, slot: ExactSessionSlot,
         inventories: tuple[ArithmeticFssInventory, ArithmeticFssInventory],
+        *, opened_element_budget: int | None = None,
     ) -> None:
         r = _random_ring(slot.shape)
         tables = _comparison_tables(
@@ -364,7 +368,8 @@ class ArithmeticFssDealer:
             inventory._require_space(slot.operation_id)
             inventory._direct[slot.operation_id] = _ArithmeticMaskShare(
                 admission.session_id, slot.operation_id, inventory.party, slot.bits,
-                admission.total_opened_elements, *body, table,
+                admission.total_opened_elements if opened_element_budget is None else opened_element_budget,
+                *body, table,
             )
 
 

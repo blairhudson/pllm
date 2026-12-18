@@ -7,7 +7,7 @@ import pytest
 
 from pllm.deployment.network import LinkConditions
 from pllm.metrics.shared_layer_probe import _oracle, measure_shared_steps
-from pllm.metrics.shared_sustained_probe import measure_sustained_arm, sustained_fixture
+from pllm.metrics.shared_sustained_probe import measure_sustained_arm, run_shared_sustained_probe, sustained_fixture
 from pllm.runtime.shared_mpc import SharedMPCError
 from pllm.runtime.shared_sustained import NetworkSustainedFeedback
 from pllm.runtime.shared_session import SharedPeerConnection, SessionStatus
@@ -66,6 +66,21 @@ async def test_sustained_lookahead_matches_serial_branch_and_tie(row, first_toke
     assert lookahead["dependent_duplex_rounds"] < serial["dependent_duplex_rounds"]
     assert [step["stop"] for step in lookahead["steps"]] == [2, 4]
     assert [step["stop"] for step in serial["steps"]] == [1, 2, 3, 4]
+
+
+@pytest.mark.asyncio
+async def test_budgeted_feedback_preserves_every_committed_prefix_across_steps():
+    report = await run_shared_sustained_probe(
+        rtt_ms=1, decisions=4, score_method="zero_square", lookahead_only=True, compare_truncation=True,
+    )
+    tree, split, budgeted = report["arms"]
+    assert tree["tokens"] == split["tokens"] == budgeted["tokens"] == [0, 1, 0, 1]
+    assert tree["kv_sha256_by_decision"] == split["kv_sha256_by_decision"] == budgeted["kv_sha256_by_decision"]
+    assert tree["floor_elements"] == split["floor_elements"] == budgeted["floor_elements"]
+    assert tree["dependent_duplex_rounds"] > split["dependent_duplex_rounds"]
+    assert split["dependent_duplex_rounds"] - budgeted["dependent_duplex_rounds"] == budgeted["direct_floors"] > 0
+    assert 0 < budgeted["direct_table_bytes_per_party"] <= budgeted["key_bytes_per_party"] <= 2 << 20
+    assert budgeted["material_body_bytes_per_party"] <= 8 << 20
 
 
 @pytest.mark.asyncio

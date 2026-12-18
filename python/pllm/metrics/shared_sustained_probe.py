@@ -129,6 +129,10 @@ async def measure_sustained_arm(
         kv_words=steps[-1]["kv_words"],
         dependent_duplex_rounds=sum(s["dependent_duplex_rounds"] for s in steps),
         directed_tcp_bytes=[sum(s["directed_tcp_bytes"][i] for s in steps) for i in (0, 1)],
+        floor_elements=sum(s["material_per_party"]["masks"] for s in steps),
+        key_bytes_per_party=sum(s["material_per_party"]["key_bytes"] for s in steps),
+        direct_floors=sum(s["material_per_party"].get("direct_floors", 0) for s in steps),
+        direct_table_bytes_per_party=sum(s["material_per_party"].get("direct_table_bytes", 0) for s in steps),
         material_body_bytes_per_party=sum(s["material_per_party"]["body_bytes"] for s in steps),
         local_preparation_seconds=preparation, online_seconds=online,
         online_decisions_per_second=plan.decisions / online,
@@ -140,16 +144,21 @@ async def measure_sustained_arm(
 async def run_shared_sustained_probe(
     *, rtt_ms: int = 30, native_threads: int = 0, reciprocal_method: str = "lookup",
     score_method: str = "standard", lookahead_only: bool = False,
+    decisions: int = 16, compare_truncation: bool = False,
 ) -> dict:
     integer(rtt_ms, "rtt_ms", minimum=1, maximum=100)
     integer(native_threads, "native_threads", minimum=0, maximum=8)
     link = LinkConditions(latency_ms=rtt_ms / 2)
     arms = []
+    methods = ("hybrid_tree", "split_byte", "budgeted") if compare_truncation else ("hybrid_tree",)
     for lookahead in ((True,) if lookahead_only else (True, False)):
         plan, prompt = sustained_fixture(
-            lookahead=lookahead, reciprocal_method=reciprocal_method, score_method=score_method,
+            decisions=decisions, lookahead=lookahead, reciprocal_method=reciprocal_method, score_method=score_method,
         )
-        arms.append(await measure_sustained_arm(link, plan, prompt, native_threads=native_threads))
+        for method in methods:
+            arms.append(await measure_sustained_arm(
+                link, plan, prompt, truncation=method, native_threads=native_threads,
+            ))
     if any(arm[key] != arms[0][key] for arm in arms[1:] for key in ("tokens", "kv_sha256_by_decision")):
         raise SharedMPCError("sustained feedback arms disagree")
     return dict(

@@ -7,10 +7,17 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from math import prod
+from time import perf_counter
 from typing import cast
 
 import numpy as np
 
+from .shared_arithmetic_fss import (
+    ArithmeticFssComputeParty,
+    ArithmeticFssDealer,
+    ArithmeticFssInventory,
+    _MAX_TABLE_BYTES,
+)
 from .shared_dpf import (
     DpfReferenceError,
     PointKeyDealer,
@@ -33,12 +40,12 @@ from .shared_mpc import (
     _shape,
     ring_opening_payload_bytes,
 )
-from .shared_norm_probe import _probe_carry_schedule, prepare_exact_probe
-from .shared_party import LocalPreprocessingInventory, SharedComputeParty
+from .shared_norm_probe import _IssuedMaterial, _probe_carry_schedule, prepare_exact_probe
 from .shared_session import SharedPeerConnection
 
 
 WIDE_TRUNCATION_METHOD = "fss_split_8x8"
+_DIRECT = "direct_arithmetic_fss"
 _SHIFT = 16
 _LIMB = 8
 _BYTE_MASK = (1 << _LIMB) - 1
@@ -100,7 +107,7 @@ class _WideMask:
         return tuple(results)
 
 
-class WidePreprocessingInventory(LocalPreprocessingInventory):
+class WidePreprocessingInventory(ArithmeticFssInventory):
     """One role's stock inventory plus split-byte masks, bound as one schedule."""
 
     def __init__(self, admission: ExactSessionAdmission, party: int, *, capacity: int) -> None:
@@ -129,9 +136,10 @@ class WidePreprocessingInventory(LocalPreprocessingInventory):
         prepare_point_keys(mask.keys)
         self._wide_masks[mask.mask_id] = mask
 
-    def _bind(self, stock: ExactSessionAdmission) -> None:
+    def _bind_wide(self, stock: ExactSessionAdmission) -> None:
         if self._wide_slots.keys() != self._wide_masks.keys():
             raise SharedMPCError("split-byte preprocessing is incomplete")
+        self._seal_direct({s.operation_id for s in self.wide_admission.slots if s.method == _DIRECT})
         # The SDK stock binder checks only its own slots. Its commitment still
         # binds the combined schedule, including every split-byte slot.
         self.bind_exact_admission(stock)
@@ -165,6 +173,16 @@ class WidePreprocessingInventory(LocalPreprocessingInventory):
 
 
 @dataclass(frozen=True, slots=True)
+class WideStepPreparation:
+    material: _IssuedMaterial
+    entries: int
+    rounds: int
+    direct_floors: int
+    direct_table_bytes: int
+    seconds: float
+
+
+@dataclass(frozen=True, slots=True)
 class WideSessionPreparation:
     """Local dealer result. Give each online party only its respective inventory."""
 
@@ -177,6 +195,7 @@ class WideSessionPreparation:
     carry_triples_per_party: int
     fss_keys_per_party: int
     expanded_prefix_bytes_per_party: int
+    steps: tuple[WideStepPreparation, ...]
 
 
 def _issue_wide(
@@ -222,23 +241,49 @@ def prepare_wide_session(
     opened_element_budget: int = 16_384,
     max_key_bytes_per_party: int = 2 << 20,
     max_material_body_bytes_per_party: int = 8 << 20,
+    direct_comparisons: bool = False,
 ) -> WideSessionPreparation:
     """Replace scheduled 16-bit tree floors, keep short FSS and other trees.
 
     Pass the stock ``hybrid_tree`` probe slots and core products. Preflight
     combined correlation and opening budgets before issuing any material.
     """
+    return prepare_wide_steps(
+        session_id, graph_digest, [(slots, core)], opened_element_budget=opened_element_budget,
+        max_key_bytes_per_party=max_key_bytes_per_party,
+        max_material_body_bytes_per_party=max_material_body_bytes_per_party,
+        direct_comparisons=direct_comparisons,
+    )
+
+
+def prepare_wide_steps(
+    session_id: str,
+    graph_digest: str,
+    stages: Sequence[tuple[Sequence[ExactSessionSlot], Mapping[str, tuple[int, ...]]]],
+    *,
+    opened_element_budget: int = 16_384,
+    max_key_bytes_per_party: int = 2 << 20,
+    max_material_body_bytes_per_party: int = 8 << 20,
+    direct_comparisons: bool = False,
+) -> WideSessionPreparation:
+    """Admit the whole response, then issue and meter each step before use."""
+    if not 1 <= len(stages) <= 4096 or type(direct_comparisons) is not bool:
+        raise SharedMPCError("invalid split-byte step schedule")
+    stages = tuple((tuple(slots), dict(core)) for slots, core in stages)
+    stock_slots = tuple(slot for slots, _ in stages for slot in slots)
+    core = {name: shape for _, products in stages for name, shape in products.items()}
+    if len(core) != sum(len(products) for _, products in stages):
+        raise SharedMPCError("split-byte steps have colliding opening identifiers")
     if (
         type(session_id) is not str or not 0 < len(session_id.encode()) <= 128
         or type(graph_digest) is not str
-        or not 1 <= len(slots) <= 4096
+        or not 1 <= len(stock_slots) <= 4096
         or type(opened_element_budget) is not int or opened_element_budget <= 0
         or type(max_key_bytes_per_party) is not int or max_key_bytes_per_party <= 0
         or type(max_material_body_bytes_per_party) is not int or max_material_body_bytes_per_party <= 0
         or len(core) > 4096
     ):
         raise SharedMPCError("split-byte session identity or limits are invalid")
-    stock_slots = tuple(slots)
     projected_dealer = ReferenceDealer(session_id, opened_element_budget=opened_element_budget)
     projected = projected_dealer.admit_exact_session(
         graph_digest, stock_slots, max_key_bytes_per_party=max_key_bytes_per_party,
@@ -250,9 +295,39 @@ def prepare_wide_session(
     if not wide_slots or any(slot.low_bits != _LIMB for slot in wide_slots):
         raise SharedMPCError("split-byte session requires a 16-bit slot with 8-bit limbs")
     narrow_slots = tuple(slot for slot in stock_slots if slot.bits != _SHIFT)
-    narrow_carries = dict(item for slot in narrow_slots for item in _probe_carry_schedule(slot))
+    core_elements = sum(_bounded_elements(_shape(shape), 1_048_576) for shape in core.values())
+    wide_elements = sum(prod(slot.shape) for slot in wide_slots)
+    wide_keys = _PREDICATES * wide_elements
+    direct: set[str] = set()
+    table_bytes = direct_elements = 0
+    if direct_comparisons:
+        # Each short table saves one exchange. Reserve wide and core material
+        # first, then spend the remaining whole-response budgets cheapest first.
+        tree = ReferenceDealer(session_id, opened_element_budget=opened_element_budget).admit_exact_session(
+            graph_digest, wide_slots, max_key_bytes_per_party=max_key_bytes_per_party,
+            max_material_body_bytes_per_party=max_material_body_bytes_per_party,
+        )
+        spare = max_key_bytes_per_party - projected.per_party_key_bytes + tree.per_party_key_bytes - wide_keys * _KEY_BYTES
+        body_spare = (max_material_body_bytes_per_party - projected.per_party_material_body_bytes
+                      + tree.per_party_material_body_bytes - wide_elements * _WIDE_BYTES - 24 * core_elements)
+        candidates = []
+        for slot in narrow_slots:
+            if slot.method == "fss":
+                lanes = prod(slot.shape)
+                size = lanes * (8 << slot.bits)
+                candidates.append((size - lanes * 17 * (1 + slot.bits), slot.operation_id, size, lanes))
+        for delta, name, size, lanes in sorted(candidates):
+            # Direct masks also drop the Boolean bit and ring conversion share.
+            body_delta = delta - 9 * lanes
+            if (delta <= max(0, spare) and body_delta <= max(0, body_spare)
+                    and table_bytes + size <= _MAX_TABLE_BYTES):
+                direct.add(name)
+                spare -= delta
+                body_spare -= body_delta
+                table_bytes += size
+                direct_elements += lanes
+        narrow_slots = tuple(s for s in narrow_slots if s.operation_id not in direct)
     wide_carries = {_compose_operation(slot.operation_id): slot.shape for slot in wide_slots}
-    core = dict(core)
     openings = [
         *core, *wide_carries, *(name for slot in narrow_slots for name, _ in _probe_carry_schedule(slot)),
         *(slot.operation_id for slot in stock_slots),
@@ -264,7 +339,6 @@ def prepare_wide_session(
         or len(set(openings)) != len(openings)
     ):
         raise SharedMPCError("split-byte session has invalid or colliding opening identifiers")
-    core_elements = sum(_bounded_elements(_shape(shape), 1_048_576) for shape in core.values())
     narrow_dealer = ReferenceDealer(session_id, opened_element_budget=opened_element_budget)
     if narrow_slots:
         narrow = narrow_dealer.admit_exact_session(
@@ -273,10 +347,9 @@ def prepare_wide_session(
         )
     else:
         narrow = ExactSessionAdmission(session_id, graph_digest, "", 0, 0, ())
-    wide_elements = sum(prod(slot.shape) for slot in wide_slots)
-    wide_keys = _PREDICATES * wide_elements
-    key_bytes = narrow.per_party_key_bytes + wide_keys * _KEY_BYTES
-    body_bytes = narrow.per_party_material_body_bytes + wide_elements * _WIDE_BYTES + 24 * core_elements
+    key_bytes = narrow.per_party_key_bytes + wide_keys * _KEY_BYTES + table_bytes
+    body_bytes = (narrow.per_party_material_body_bytes + wide_elements * _WIDE_BYTES
+                  + 24 * (core_elements + direct_elements) + table_bytes)
     if (
         key_bytes > max_key_bytes_per_party or body_bytes > max_material_body_bytes_per_party
         or any(prod(slot.shape) * _PREDICATES * _KEY_BYTES > _STAGE_KEY_LIMIT for slot in wide_slots)
@@ -285,42 +358,36 @@ def prepare_wide_session(
     # Derive the combined digest from the already validated stock shape/operation
     # commitment, the actual replacement kernel, the core schedule and budget.
     canonical = json.dumps(
-        ["pllm.wide-reference-schedule.v1", WIDE_TRUNCATION_METHOD, projected.schedule_digest,
-         sorted(core.items()), opened_element_budget], separators=(",", ":"),
+        ["pllm.wide-reference-schedule.v2", WIDE_TRUNCATION_METHOD, projected.schedule_digest,
+         [(len(slots), sorted(products.items())) for slots, products in stages],
+         opened_element_budget, _DIRECT, sorted(direct)], separators=(",", ":"),
     ).encode()
     digest = hashlib.sha256(canonical).hexdigest()
     admitted = replace(
         projected, schedule_digest=digest, per_party_key_bytes=key_bytes,
         per_party_material_body_bytes=body_bytes,
-        slots=tuple(replace(slot, method=WIDE_TRUNCATION_METHOD) if slot.bits == _SHIFT else slot
+        slots=tuple(replace(slot, method=WIDE_TRUNCATION_METHOD) if slot.bits == _SHIFT else
+                    replace(slot, method=_DIRECT) if slot.operation_id in direct else slot
                     for slot in stock_slots),
     )
-    entries = len(openings) - len(stock_slots)
+    entries = len(openings) - len(stock_slots) + len(direct)
     inventories = (
         WidePreprocessingInventory(admitted, 0, capacity=entries),
         WidePreprocessingInventory(admitted, 1, capacity=entries),
     )
     keys = PointKeyDealer(session_id)
     try:
-        issued = prepare_exact_probe(narrow_dealer, inventories, narrow_slots, core, narrow_carries)
-        wide_bodies = [0, 0]
-        for slot in wide_slots:
-            mask_pair = _issue_wide(narrow_dealer, slot, opened_element_budget, keys)
-            try:
-                triple_pair = narrow_dealer.multiplication_triples(slot.shape, _compose_operation(slot.operation_id))
-                for index, (inventory, mask, triple) in enumerate(zip(
-                    inventories, mask_pair, triple_pair, strict=True,
-                )):
-                    inventory._stage_wide(mask)
-                    inventory.add_triple(triple.triple_id, triple)
-                    wide_bodies[index] += mask.body_bytes + triple.a.nbytes + triple.b.nbytes + triple.c.nbytes
-            except BaseException:
-                for mask in mask_pair:
-                    mask.cancel()
-                raise
-        for index, (inventory, material) in enumerate(zip(inventories, issued, strict=True)):
-            inventory._bind(replace(narrow, schedule_digest=digest))
-            if material.body_bytes + wide_bodies[index] != body_bytes or inventory.remaining != entries:
+        steps = tuple(
+            _issue_step(narrow_dealer, inventories, admitted, slots, products, direct, opened_element_budget, keys)
+            for slots, products in stages
+        )
+        if (sum(step.material.body_bytes for step in steps) != body_bytes
+                or sum(step.material.key_bytes for step in steps) != key_bytes
+                or sum(step.rounds for step in steps) != len(openings)):
+            raise SharedMPCError("split-byte step accounting differs from admission")
+        for inventory in inventories:
+            inventory._bind_wide(replace(narrow, schedule_digest=digest))
+            if inventory.remaining != entries:
                 raise SharedMPCError("split-byte inventory differs from material admission")
     except BaseException:
         for inventory in inventories:
@@ -331,11 +398,52 @@ def prepare_wide_session(
     ) + wide_keys * (1 << _LIMB) // 8
     return WideSessionPreparation(
         narrow_dealer, admitted, inventories, entries, len(openings), core_elements,
-        issued[0].carry_triples + wide_elements, issued[0].fss_keys + wide_keys, prefix_bytes,
+        sum(s.material.carry_triples for s in steps), sum(s.material.fss_keys for s in steps), prefix_bytes, steps,
     )
 
 
-class WideComputeParty(SharedComputeParty):
+def _issue_step(dealer, inventories, admission, slots, core, direct, budget, keys) -> WideStepPreparation:
+    narrow = tuple(s for s in slots if s.bits != _SHIFT and s.operation_id not in direct)
+    carries = dict(item for s in narrow for item in _probe_carry_schedule(s))
+    began = perf_counter()
+    issued = prepare_exact_probe(dealer, inventories, narrow, core, carries)
+    tables = direct_count = wide_count = 0
+    for slot in slots:
+        if slot.operation_id in direct:
+            ArithmeticFssDealer._issue_direct(admission, slot, inventories, opened_element_budget=budget)
+            direct_count += 1
+            for inventory, material in zip(inventories, issued, strict=True):
+                mask = inventory._direct[slot.operation_id]
+                size = mask._comparison_table.nbytes
+                material.key_bytes += size
+                material.body_bytes += size + mask.value.nbytes + mask.shifted.nbytes + mask.sign_bit_share.nbytes
+                material.masks += mask.value.size
+            tables += size
+        elif slot.bits == _SHIFT:
+            wide_count += 1
+            mask_pair = _issue_wide(dealer, slot, budget, keys)
+            try:
+                triple_pair = dealer.multiplication_triples(slot.shape, _compose_operation(slot.operation_id))
+                for inventory, material, mask, triple in zip(inventories, issued, mask_pair, triple_pair, strict=True):
+                    inventory._stage_wide(mask)
+                    inventory.add_triple(triple.triple_id, triple)
+                    material.body_bytes += mask.body_bytes + triple.a.nbytes + triple.b.nbytes + triple.c.nbytes
+                    material.masks += mask.value.size
+                    material.carry_triples += triple.a.size
+                    material.fss_keys += len(mask.keys)
+                    material.key_bytes += sum(key.key_bytes for key in mask.keys)
+            except BaseException:
+                for mask in mask_pair:
+                    mask.cancel()
+                raise
+    elapsed = perf_counter() - began
+    if issued[0] != issued[1]:
+        raise SharedMPCError("unequal split-byte material")
+    entries = len(slots) + len(core) + len(carries) + wide_count
+    return WideStepPreparation(issued[0], entries, entries + len(slots) - direct_count, direct_count, tables, elapsed)
+
+
+class WideComputeParty(ArithmeticFssComputeParty):
     """Existing compute party with an opt-in three-exchange 16-bit floor."""
 
     def __init__(
@@ -348,17 +456,8 @@ class WideComputeParty(SharedComputeParty):
     ) -> None:
         super().__init__(
             runtime, peer, preprocessing, max_opening_elements=max_opening_elements,
-            truncation="fss_lowbits_tree_highbits",
         )
         self.preprocessing = preprocessing
-
-    async def multiply(self, left: SharedTensor, right: SharedTensor, operation_id: str) -> SharedTensor:
-        try:
-            return await super().multiply(left, right, operation_id)
-        except BaseException as exc:
-            self.preprocessing.cancel()
-            self.peer.state.abort(f"split-byte session multiplication failed: {type(exc).__name__}")
-            raise
 
     async def truncate(
         self, value: SharedTensor, operation_id: str, *, bits: int, signed_bound: int,

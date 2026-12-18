@@ -138,6 +138,35 @@ def test_mixed_schedule_executes_short_wide_and_other_tree_slots():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(("key_cap", "body_cap", "selected"), [
+    (868, 1024, True),
+    (867, 1024, False),
+    (868, 1023, False),
+])
+@pytest.mark.asyncio
+async def test_direct_tables_spend_whole_session_budget_cheapest_first(key_cap, body_cap, selected):
+    # Reserve split-byte (459 key / 534 body), 8-bit stock (153 / 186)
+    # and one core triple (0 / 24). The later 5-bit table needs 256 / 280.
+    floors = (("expensive", (1,), 8), ("wide", (1,), 16), ("cheap", (1,), 5))
+    slots, _ = exact_probe_schedule(floors, "hybrid_tree")
+    prepared = shared_wide.prepare_wide_steps(
+        uuid4().hex, _digest("graph"), [(slots[:2], {"core": (1,)}), (slots[2:], {})],
+        direct_comparisons=True, max_key_bytes_per_party=key_cap, max_material_body_bytes_per_party=body_cap,
+    )
+    assert [step.direct_floors for step in prepared.steps] == [0, int(selected)]
+    assert prepared.admission.per_party_key_bytes == (868 if selected else 714)
+    assert prepared.admission.per_party_material_body_bytes == (1024 if selected else 879)
+    parties = _parties(prepared)
+    for name, _, bits in floors:
+        shares = prepared.dealer.split([-257], "input", scale=1 << bits)
+        results = await _truncate(parties, shares, name, bits)
+        assert reconstruct(*results).view(np.int64).item() == -257 // (1 << bits)
+    shares = prepared.dealer.split([2], "input")
+    await asyncio.gather(*(p.multiply(s, s, "core") for p, s in zip(parties, shares, strict=True)))
+    assert all(p.peer.stats.sent_frames == 8 - int(selected) for p in parties)
+    assert all(p.preprocessing.remaining == 0 for p in parties)
+
+
 def test_replay_aborts_and_retires_other_prepared_masks():
     async def run():
         prepared = _prepare((("floor", (1,), 16), ("unused", (1,), 16)))
@@ -234,7 +263,9 @@ def test_public_admission_and_peer_preflight_fail_before_opening(monkeypatch):
 
 def test_cancellation_during_masked_opening_clears_pending_material():
     async def run():
-        prepared = _prepare((("floor", (1,), 16), ("unused", (1,), 16)))
+        prepared = _prepare((("floor", (1,), 16), ("unused", (1,), 16), ("short", (1,), 5)),
+                            direct_comparisons=True)
+        tables = [inventory._direct["short"] for inventory in prepared.inventories]
         parties = _parties(prepared)
         keys = tuple(key for inventory in prepared.inventories for mask in inventory._wide_masks.values()
                      for key in mask.keys)
@@ -259,6 +290,7 @@ def test_cancellation_during_masked_opening_clears_pending_material():
         assert all(party.peer.state.status is SessionStatus.ABORTED for party in parties)
         assert all(inventory.remaining == 0 and not inventory._in_flight for inventory in prepared.inventories)
         assert all(key.expanded_bytes == 0 for key in keys)
+        assert all(mask._comparison_table is None for mask in tables)
 
     asyncio.run(run())
 
