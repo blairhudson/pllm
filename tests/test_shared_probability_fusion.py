@@ -144,12 +144,15 @@ async def test_score_and_threshold_outputs_use_same_masked_frame_and_keep_paddin
             await party.peer.close()
 
 
-def test_48_decision_schedule_removes_only_second_layer_probability_truncation():
-    baseline, _ = graph_scale_fixture(width=4, decisions=48)
+@pytest.mark.parametrize(("decisions", "encoding"), [(48, "interval"), (48, "boolean_feedback"),
+                                                        (64, "boolean_feedback")])
+def test_schedule_removes_only_second_layer_probability_truncation(decisions, encoding):
+    baseline, _ = graph_scale_fixture(width=4, decisions=decisions)
     baseline = integrated_graph_scale_plan(combined_graph_scale_plan(baseline))
     first, second = baseline.feedback.layers
     variant = replace(baseline, feedback=replace(baseline.feedback, layers=(
-        first, replace(second, attention=replace(second.attention, probability_method="indexed_vector")),
+        first, replace(second, attention=replace(second.attention, probability_method="indexed_vector",
+                                                 score_fusion_encoding=encoding)),
     )))
     lookups = []
     stages = variant.schedule(lookup_stages=lookups)
@@ -163,3 +166,7 @@ def test_48_decision_schedule_removes_only_second_layer_probability_truncation()
         assert products[f"{prefix}.probability_select"] == (1, 2, key_tokens * 3 - 1, 6)
         lookup, = (slot for slot in step if slot.operation_id == f"{prefix}.probability_indexed")
         assert lookup.output_shape == (1, 2, 3, 7)
+        score, = (slot for slot in step if slot.operation_id == f"{prefix}.score_fusion")
+        assert score.selector_outputs
+        expected_encoding = "boolean_selectors" if encoding == "boolean_feedback" and key_tokens > 2 else "interval"
+        assert score.encoding == expected_encoding

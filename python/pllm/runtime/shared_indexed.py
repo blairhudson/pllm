@@ -62,6 +62,7 @@ class IndexedLookup:
     fingerprint: str = field(init=False)
     exchanges: ClassVar[int] = 1
     conversion_bits: ClassVar[int] = 0
+    boolean_opening_bits: ClassVar[int] = 0
 
     def __post_init__(self) -> None:
         shape = _shape(self.shape)

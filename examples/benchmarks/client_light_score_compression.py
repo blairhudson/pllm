@@ -10,7 +10,7 @@ from pllm.runtime.shared_native_score import NativeScoreExecutor
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--decisions", type=int, choices=(32, 48), default=48)
+    parser.add_argument("--decisions", type=int, choices=(32, 48, 64), default=48)
     parser.add_argument("--native-score-threads", type=int, choices=range(9), default=0)
     args = parser.parse_args()
     if args.native_score_threads:

@@ -42,6 +42,7 @@ from .shared_score_fusion_packed import (
     packed_score_key_bytes,
     prepare_score_conversion,
 )
+from .shared_score_selectors import BooleanScoreSelectors, evaluate_score_selectors
 from .shared_session import SharedPeerConnection
 
 
@@ -119,6 +120,7 @@ class ScoreFloorFusion:
     _minimum: int = field(init=False, repr=False)
     _flips: tuple[tuple[int, int], ...] = field(init=False, repr=False)
     _output_bits: int = field(init=False, repr=False)
+    _boolean: BooleanScoreSelectors | None = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         shape = _shape(self.shape)
@@ -129,8 +131,9 @@ class ScoreFloorFusion:
             or (not self.reuse_rows and shape[2] > shape[3])
         ):
             raise SharedMPCError("score fusion causal geometry or operation identity is invalid")
-        if (type(self.encoding) is not str or self.encoding not in ("interval", "packed_point")
-                or type(self.selector_outputs) is not bool):
+        if (type(self.encoding) is not str or self.encoding not in ("interval", "packed_point", "boolean_selectors")
+                or type(self.selector_outputs) is not bool
+                or (self.encoding == "boolean_selectors" and not self.selector_outputs)):
             raise SharedMPCError("score fusion encoding is invalid")
         _bounded_elements(shape, _MAX_OPENINGS)
         scale, coefficient, bound = self.scale, self.coefficient, self.raw_bound
@@ -173,15 +176,24 @@ class ScoreFloorFusion:
         object.__setattr__(self, "_flips", tuple(flips))
         output_bits = len(changes) if self.selector_outputs else (last - minimum).bit_length()
         object.__setattr__(self, "_output_bits", max(1, output_bits))
+        boolean = None
+        if self.encoding == "boolean_selectors":
+            if bits > MAX_PACKED_SCORE_BITS or not 1 <= output_bits <= 64 or self.conversion_bits > _MAX_OPENINGS:
+                raise SharedMPCError("Boolean score fusion exceeds the domain or bit-conversion limit")
+            low_bits = min(scale.bit_length() - 1, bits - 1)
+            boolean = BooleanScoreSelectors(bits, low_bits, tuple(threshold for threshold, _ in changes))
+        object.__setattr__(self, "_boolean", boolean)
         identity = [
             "pllm.score-floor-interval.v1", shape, scale, coefficient, bound, self.reuse_rows, bits, changes, last,
         ]
         if self.encoding == "packed_point":
             if bits > MAX_PACKED_SCORE_BITS or output_bits > 64 or self.conversion_bits > _MAX_OPENINGS:
                 raise SharedMPCError("packed score fusion exceeds the point or bit-conversion limit")
-            if len(self.frame_operations[-1].encode()) > 128:
-                raise SharedMPCError("packed score fusion bit-conversion identity is too long")
             identity.extend(["pllm.score-floor-packed-point.v1", self._output_bits, flips])
+        if boolean is not None:
+            identity.extend(["pllm.score-floor-boolean-selectors.v1", boolean.low_bits, boolean.gate_counts])
+        if any(len(name.encode()) > 128 for name in self.frame_operations):
+            raise SharedMPCError("score fusion bit-conversion identity is too long")
         if self.selector_outputs:
             identity.append("pllm.score-threshold-selectors.v1")
         object.__setattr__(self, "fingerprint", _digest(identity))
@@ -197,8 +209,9 @@ class ScoreFloorFusion:
 
     @property
     def frame_operations(self) -> tuple[str, ...]:
-        if self.encoding == "packed_point":
-            return self.operation_id, self.operation_id + ".bit"
+        if self.conversion_bits:
+            return (self.operation_id, *(f"{self.operation_id}.and{i}" for i in range(len(self._and_chunks))),
+                    self.operation_id + ".bit")
         return (self.operation_id,)
 
     @property
@@ -207,7 +220,20 @@ class ScoreFloorFusion:
 
     @property
     def conversion_bits(self) -> int:
-        return self.elements * self._output_bits if self.encoding == "packed_point" else 0
+        """Bits opened by stock daBit conversion."""
+        return self.elements * self._output_bits if self.encoding != "interval" else 0
+
+    @property
+    def _and_chunks(self) -> tuple[int, ...]:
+        if self._boolean is None:
+            return ()
+        return tuple(size for round_sizes in self._boolean.opening_chunks(self.elements, _MAX_OPENINGS)
+                     for size in round_sizes)
+
+    @property
+    def boolean_opening_bits(self) -> int:
+        """Additional masked XOR bits opened by Boolean Beaver gates."""
+        return sum(self._and_chunks)
 
     @property
     def score_alphabet(self) -> tuple[int, ...]:
@@ -221,6 +247,8 @@ class ScoreFloorFusion:
 
     @property
     def key_bytes(self) -> int:
+        if self._boolean is not None:
+            return self._boolean.key_bytes(self.elements)
         if self.encoding == "packed_point":
             return packed_score_key_bytes(self.bits, self.elements, self._output_bits)
         return self.elements * interval_key_bytes(self.bits)
@@ -232,6 +260,8 @@ class ScoreFloorFusion:
     @property
     def issue_hmacs(self) -> int:
         """Bound across both roles, including tree generation and any leaf correction."""
+        if self._boolean is not None:
+            return 0
         if self.encoding == "packed_point":
             return packed_score_issue_hmacs(self.bits) * self.elements
         return 10 * self.bits * self.elements
@@ -239,6 +269,8 @@ class ScoreFloorFusion:
     @property
     def evaluate_hmacs(self) -> int:
         """Upper bound per role."""
+        if self._boolean is not None:
+            return 0
         if self.encoding == "packed_point":
             return packed_score_eval_hmacs(self.bits) * self.elements
         selectors = 2 * len(self._changes) if self.selector_outputs else 0
@@ -455,7 +487,9 @@ class ScoreFusionDealer:
         point = _random_ring(slot.active_shape) & mask
         left_share = _random_ring(slot.active_shape) & mask
         shifts = (left_share.astype(_MASK_DTYPE), ((point - left_share) & mask).astype(_MASK_DTYPE))
-        if slot.encoding == "packed_point":
+        if slot._boolean is not None:
+            bodies = slot._boolean.issue(point)
+        elif slot.encoding == "packed_point":
             bodies = issue_packed_score_batch(self.session_id, slot.operation_id, point, slot.bits, slot._output_bits)
         else:
             bodies = issue_interval_batch(self.session_id, slot.operation_id, point, slot.bits)
@@ -500,6 +534,7 @@ class ScoreFusionParty:
                 self.runtime.session_id, slot.operation_id, self.runtime.party, slot.active_shape, multiply=False,
             ) > self.peer.max_payload_bytes
             or (slot.conversion_bits + 7) // 8 > self.peer.max_payload_bytes
+            or (max(slot._and_chunks, default=0) + 7) // 8 > self.peer.max_payload_bytes
         ):
             raise SharedMPCError("score fusion exceeds the peer opening limit")
         self._inventory._check(slot)
@@ -547,12 +582,29 @@ class ScoreFusionParty:
                 raise SharedMPCError("score fusion opening differs from its admitted shape or domain")
             opened = (local + frame.value) & mask
             indicators = None
-            if slot.encoding == "packed_point":
+            if slot.conversion_bits:
                 final_code = (1 << len(slot._changes)) - 1 if selectors else slot._last - slot._minimum
-                bits, ring_share = prepare_score_conversion(
-                    material.keys, runtime.session_id, slot.operation_id, runtime.party, slot.bits, opened,
-                    slot._flips, final_code, slot._output_bits,
-                )
+                if slot._boolean is None:
+                    bits, ring_share = prepare_score_conversion(
+                        material.keys, runtime.session_id, slot.operation_id, runtime.party, slot.bits, opened,
+                        slot._flips, final_code, slot._output_bits,
+                    )
+                else:
+                    operations = iter(slot.frame_operations[1:-1])
+
+                    async def exchange_and(payload: bytes) -> bytes:
+                        runtime.stats.uploaded_bytes += len(payload)
+                        remote = await peer.exchange("lookup.score_fusion.and", next(operations), payload)
+                        source.require_active()
+                        peer.state.channel_id
+                        runtime.stats.downloaded_bytes += len(remote)
+                        return remote
+
+                    bits, ring_share = await slot._boolean.prepare_conversion(
+                        material.keys, runtime.party, opened, exchange_and, max_opening_bits=_MAX_OPENINGS,
+                    )
+                    if next(operations, None) is not None:
+                        raise SharedMPCError("score Boolean circuit did not use all admitted frames")
                 runtime.stats.uploaded_bytes += len(bits)
                 remote_bits = await peer.exchange("lookup.score_fusion.bit", slot.frame_operations[-1], bits)
                 converted = finish_score_conversion(bits, remote_bits, runtime.party, ring_share)
@@ -572,8 +624,6 @@ class ScoreFusionParty:
                     material.keys, runtime.party, slot.bits, opened, slot._changes, slot._last,
                 )
                 if selectors and slot._changes:
-                    from .shared_score_selectors import evaluate_score_selectors
-
                     indicators = evaluate_score_selectors(
                         material.keys, runtime.party, slot.bits, opened, slot._changes,
                     )

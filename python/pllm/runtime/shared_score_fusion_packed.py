@@ -7,7 +7,7 @@ from secrets import token_bytes
 import numpy as np
 
 from .shared_compact_fss import _POINT_WORD, _PackedPointShare, _point_leaf, packed_point_key_bytes
-from .shared_dpf import PointKeyDealer, _SEED_BYTES, pack_bit_shares, unpack_bit_shares
+from .shared_dpf import PointKeyDealer, _SEED_BYTES, unpack_bit_shares
 from .shared_mpc import SharedMPCError, _random_ring
 
 
@@ -17,8 +17,12 @@ _RING_BYTES = 8
 
 
 def packed_score_key_bytes(bits: int, lanes: int, output_bits: int) -> int:
+    return lanes * packed_point_key_bytes(bits) + score_conversion_bytes(lanes, output_bits)
+
+
+def score_conversion_bytes(lanes: int, output_bits: int) -> int:
     count = lanes * output_bits
-    return lanes * packed_point_key_bytes(bits) + _RING_BYTES * count + (count + 7) // 8
+    return _RING_BYTES * count + (count + 7) // 8
 
 
 def packed_score_issue_hmacs(bits: int) -> int:
@@ -57,16 +61,38 @@ def issue_packed_score_batch(
         for body, key in zip(bodies, _point_bodies(dealer, f"{operation_id}.{lane}", int(point), bits), strict=True):
             body.extend(key)
 
-    shape = (points.size, output_bits)
+    for body, conversion in zip(bodies, issue_score_conversion(points.size, output_bits), strict=True):
+        body.extend(conversion)
+    return bytes(bodies[0]), bytes(bodies[1])
+
+
+def issue_score_conversion(lanes: int, output_bits: int) -> tuple[bytes, bytes]:
+    """Issue independent XOR and full-ring shares of each stock daBit."""
+    shape = (lanes, output_bits)
     mask = _random_ring(shape) & np.uint64(1)
     xor_left = (_random_ring(shape) & np.uint64(1)).astype(np.uint8)
     ring_left = _random_ring(shape)
-    for body, xor_share, ring_share in zip(
-        bodies, (xor_left, xor_left ^ mask.astype(np.uint8)), (ring_left, mask - ring_left), strict=True,
-    ):
-        body.extend(np.packbits(xor_share, bitorder="little").tobytes())
-        body.extend(ring_share.astype("<u8", copy=False).tobytes())
-    return bytes(bodies[0]), bytes(bodies[1])
+    return (
+        _pack_flat_bits(xor_left) + ring_left.astype("<u8", copy=False).tobytes(),
+        _pack_flat_bits(xor_left ^ mask.astype(np.uint8)) + (mask - ring_left).astype("<u8", copy=False).tobytes(),
+    )
+
+
+def _pack_flat_bits(bits: np.ndarray) -> bytes:
+    return np.packbits(bits, bitorder="little").tobytes()
+
+
+def score_conversion_input(body: bytes, code_bits: np.ndarray) -> tuple[bytes, np.ndarray]:
+    """Bind stock daBits to the Boolean output coordinates for one conversion."""
+    count = code_bits.size
+    bit_bytes = (count + 7) // 8
+    if len(body) != bit_bytes + count * _RING_BYTES:
+        raise SharedMPCError("score conversion body differs from its output shape")
+    if count % 8 and body[bit_bytes - 1] >> (count % 8):
+        raise SharedMPCError("score conversion body has invalid Boolean padding")
+    local = bytes(left ^ right for left, right in zip(body[:bit_bytes], _pack_flat_bits(code_bits), strict=True))
+    ring_share = np.frombuffer(body, dtype="<u8", count=count, offset=bit_bytes).reshape(code_bits.shape)
+    return local, ring_share
 
 
 def _score_code_share(
@@ -102,11 +128,6 @@ def prepare_score_conversion(
         raise SharedMPCError("packed score key body differs from its opening shape")
     width = packed_point_key_bytes(bits)
     start = lanes * width
-    count = lanes * output_bits
-    bit_bytes = (count + 7) // 8
-    xor_share = np.asarray(unpack_bit_shares(body[start:start + bit_bytes], count), dtype=np.uint64)
-    ring_share = np.frombuffer(body, dtype="<u8", count=count, offset=start + bit_bytes).reshape(lanes, output_bits)
-
     codes = np.fromiter((
         _score_code_share(
             _PackedPointShare(session_id, f"{operation_id}.{lane}", party, bits,
@@ -116,7 +137,7 @@ def prepare_score_conversion(
     ), dtype=np.uint64, count=lanes)
     shifts = np.arange(output_bits, dtype=np.uint64)
     code_bits = (codes[:, None] >> shifts) & np.uint64(1)
-    return pack_bit_shares(tuple((code_bits.ravel() ^ xor_share).tolist())), ring_share
+    return score_conversion_input(body[start:], code_bits)
 
 
 def finish_score_conversion(

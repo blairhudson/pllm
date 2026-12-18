@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections import Counter
 from dataclasses import replace
 from time import perf_counter
 from uuid import uuid4
@@ -42,6 +43,7 @@ async def _measure(
     output_digest = hashlib.sha256()
     selector_digest = hashlib.sha256()
     selector_outputs = slots[0].selector_outputs
+    encodings = Counter(slot.encoding for slot in slots)
     try:
         await asyncio.gather(*(peer.handshake() for peer in peers))
         for slot, raw, shares in zip(slots, raw_scores, inputs, strict=True):
@@ -72,7 +74,8 @@ async def _measure(
                 or any(count != sum(slot.opened_elements for slot in slots) for count in openings)):
             raise SharedMPCError("score compression consumed a different footprint than admitted")
         return dict(
-            encoding=slots[0].encoding, selector_outputs=selector_outputs,
+            encoding=slots[0].encoding if len(encodings) == 1 else "mixed", selector_outputs=selector_outputs,
+            slots_by_encoding=dict(encodings),
             admitted_key_bytes_per_party=admitted[0], admitted_body_bytes_per_party=admitted[1],
             issued_key_bytes_by_party=[key for key, _ in issued],
             consumed_key_bytes_by_party=[key for key, _ in consumed],
@@ -80,6 +83,9 @@ async def _measure(
             consumed_body_bytes_by_party=[body for _, body in consumed],
             actual_duplex_exchanges=rounds, actual_ring_openings_by_party=openings,
             conversion_bits_per_party=sum(slot.conversion_bits for slot in slots),
+            boolean_beaver_opening_bits_per_party=sum(slot.boolean_opening_bits for slot in slots),
+            issue_key_hmacs_bound=sum(slot.issue_hmacs for slot in slots),
+            evaluate_key_hmacs_bound_per_party=sum(slot.evaluate_hmacs for slot in slots),
             peer_frame_bytes_by_party=[peer.stats.uploaded_bytes for peer in peers],
             issue_seconds=issue_seconds, online_seconds=online_seconds, score_sha256=output_digest.hexdigest(),
             selector_sha256=selector_digest.hexdigest() if selector_outputs else None,
@@ -108,18 +114,24 @@ async def run_score_compression_probe(*, decisions: int = 48) -> dict:
     all_scores = np.arange(-raw_bound, raw_bound + 1, dtype=np.int64).reshape(exhaustive.shape)
     arms = {}
     for encoding, selectors in (("interval", False), ("packed_point", False),
-                                ("interval", True), ("packed_point", True)):
-        name = f"{encoding}_selectors" if selectors else encoding
+                                ("interval", True), ("packed_point", True), ("boolean_selectors", True)):
+        name = f"{encoding}_selectors" if selectors and encoding != "boolean_selectors" else encoding
         kernel = tuple(replace(slot, encoding=encoding, selector_outputs=selectors) for slot in slots)
         exhaustive_slot = replace(exhaustive, encoding=encoding, selector_outputs=selectors)
         arms[name] = dict(
             second_layer=await _measure(kernel, rows),
             exhaustive=await _measure((exhaustive_slot,), (all_scores,)),
         )
-    for section in ("second_layer", "exhaustive"):
-        if len({arm[section]["score_sha256"] for arm in arms.values()}) != 1:
+        if selectors and encoding != "interval":
+            mixed = replace(kernel[0], encoding="interval"), *kernel[1:]
+            arms[name]["mixed_second_layer"] = await _measure(mixed, rows)
+    for section in ("second_layer", "exhaustive", "mixed_second_layer"):
+        results = [arm[section] for arm in arms.values() if section in arm]
+        if section == "mixed_second_layer":
+            results.append(arms["packed_point_selectors"]["second_layer"])
+        if len({result["score_sha256"] for result in results}) != 1:
             raise SharedMPCError("score compression arms returned different outputs")
-        if arms["interval_selectors"][section]["selector_sha256"] != arms["packed_point_selectors"][section]["selector_sha256"]:
+        if len({result["selector_sha256"] for result in results if result["selector_outputs"]}) != 1:
             raise SharedMPCError("score compression arms returned different selectors")
     return dict(
         schema="pllm.shared_score_compression_probe.v1",
