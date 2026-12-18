@@ -45,6 +45,7 @@ class _CycleMethod:
     score: str = "zero_square"
     wide_arithmetic: bool = False
     global_key_target: int | None = None
+    pack_short_controls: bool = False
 
 
 _DEFAULT_METHODS = ("budgeted", "hybrid_tree")
@@ -57,6 +58,7 @@ _METHODS = {
     "wide_fused": _CycleMethod("adaptive", "indexed", "fusion", wide_arithmetic=True),
     "global_fused": _CycleMethod("adaptive", "indexed", "fusion", global_key_target=1_600_000),
     "global_wide_fused": _CycleMethod("adaptive", "indexed", "fusion", True, 1_600_000),
+    "global_wide_floor_pack": _CycleMethod("adaptive", "indexed", "fusion", True, 1_600_000, pack_short_controls=True),
     "global_full_fused": _CycleMethod("adaptive", "indexed", "fusion", global_key_target=ADAPTIVE_KEY_LIMIT),
     "global_full_wide_fused": _CycleMethod("adaptive", "indexed", "fusion", True, ADAPTIVE_KEY_LIMIT),
 }
@@ -147,6 +149,7 @@ def _wide_packets(digest, stages, *, method, lookups=None):
             uuid4().hex, lookups.graph_digest if lookups else digest, wide_steps,
             direct_comparisons=config.allocator == "budgeted", compact_comparisons=config.allocator == "compact",
             adaptive_comparisons=config.allocator == "adaptive", wide_arithmetic=config.wide_arithmetic,
+            pack_short_controls=config.pack_short_controls,
             for_delivery=True, opened_element_budget=opened, max_key_bytes_per_party=keys,
             max_material_body_bytes_per_party=body,
         )

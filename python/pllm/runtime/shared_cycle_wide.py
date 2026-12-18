@@ -11,9 +11,7 @@ import numpy as np
 from .shared_arithmetic_fss import _ArithmeticMaskShare
 from .shared_compact_fss import (
     ArithmeticComparisons,
-    WIDE_ARITHMETIC_BITS,
     _PackedPointShare,
-    arithmetic_key_bytes,
     packed_point_key_bytes,
 )
 from .shared_compact_prep import (
@@ -44,8 +42,9 @@ from .shared_wide import (
     WIDE_TRUNCATION_METHOD,
     WidePreprocessingInventory,
     WideSessionPreparation,
-    _COMPACT,
-    _DIRECT,
+    _ARITHMETIC_DCF_METHODS,
+    _COMPACT_PACKED_CONTROLS,
+    _DIRECT_METHODS,
     _LIMB,
     _PACKED,
     _PREDICATES,
@@ -196,14 +195,14 @@ class _WideCyclePacket(CompactPrepPacket):
             for slot in admission.slots:
                 name, shape = slot.operation_id, slot.shape
                 identity = admission.session_id, name, party
-                if slot.method in (_DIRECT, _COMPACT):
+                if slot.method in _DIRECT_METHODS:
                     value, shifted, sign = (words(shape) for _ in range(3))
-                    if slot.method == _COMPACT:
-                        size = prod(shape) * arithmetic_key_bytes(slot.bits)
-                        table = ArithmeticComparisons(
-                            cursor.take(size).tobytes(), slot.bits, party, wide=slot.bits == WIDE_ARITHMETIC_BITS,
+                    if slot.method in _ARITHMETIC_DCF_METHODS:
+                        table = ArithmeticComparisons.read_delivery(
+                            cursor.take, slot.bits, prod(shape), party,
+                            packed_controls=slot.method == _COMPACT_PACKED_CONTROLS,
                         )
-                        key_bytes += size
+                        key_bytes += table.nbytes
                     else:
                         table = words((prod(shape), 1 << slot.bits))
                         table.flags.writeable = False
@@ -281,12 +280,12 @@ def _encode_holder(
     roots = corrections = 0
     for slot in layout.admission.slots:
         name = slot.operation_id
-        if slot.method in (_DIRECT, _COMPACT):
+        if slot.method in _DIRECT_METHODS:
             direct = inventory._direct[name]
             for array in (direct.value, direct.shifted, direct.sign_bit_share):
                 payload.extend(_word_bytes(array))
             table = direct._comparison_table
-            if slot.method == _COMPACT:
+            if slot.method in _ARITHMETIC_DCF_METHODS:
                 if not isinstance(table, ArithmeticComparisons):
                     raise SharedMPCError("compact arithmetic material is unavailable for delivery")
                 payload.extend(table._take_body())

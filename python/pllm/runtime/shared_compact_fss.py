@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import hmac
 import secrets
+from collections.abc import Callable
 from struct import Struct
 from threading import Lock
 
 import numpy as np
 
 from .shared_dpf import PointKeyDealer, _SEED_BYTES, _stretch, _xor
+from .shared_floor_pack import pack_floor_keys, packed_floor_key_bytes, unpack_floor_keys, validate_floor_keys
 from .shared_mpc import FssTruncationMaskShare, ReferenceDealer, SharedMPCError, _random_ring
 from .shared_native_arithmetic import _arithmetic_executor
 
@@ -32,6 +34,12 @@ _FINAL = Struct("<Q")
 
 def arithmetic_key_bytes(bits: int) -> int:
     return _SEED_BYTES + _DCF_WORD.size * bits + _FINAL.size
+
+
+def arithmetic_body_bytes(bits: int, lanes: int, *, packed_controls: bool = False) -> int:
+    if packed_controls:
+        return packed_floor_key_bytes(bits, lanes)
+    return lanes * arithmetic_key_bytes(bits)
 
 
 def _dcf_branch(seed: bytes, direction: int) -> tuple[bytes, int, int]:
@@ -104,12 +112,28 @@ def _dcf_share(body: bytes, party: int, bits: int, query: int) -> int:
 class ArithmeticComparisons:
     """Party-local packed DCF bodies, retired before evaluation."""
 
-    def __init__(self, body: bytes, bits: int, party: int, *, wide: bool = False):
+    def __init__(
+        self, body: bytes, bits: int, party: int, *, wide: bool = False, packed_controls: bool = False,
+    ):
         self._body: bytes | None = body
         self._lock = Lock()
         self.bits = bits
         self.party = party
         self._wide = wide
+        self._packed_controls = packed_controls
+
+    @classmethod
+    def read_delivery(
+        cls, take: Callable[[int], memoryview], bits: int, lanes: int, party: int, *,
+        packed_controls: bool = False,
+    ) -> ArithmeticComparisons:
+        wide = bits == WIDE_ARITHMETIC_BITS
+        if not _arithmetic_domain(bits, wide) or party not in (0, 1):
+            raise SharedMPCError("compact arithmetic comparison domain is invalid")
+        body = take(arithmetic_body_bytes(bits, lanes, packed_controls=packed_controls)).tobytes()
+        if packed_controls:
+            validate_floor_keys(body, bits, lanes)
+        return cls(body, bits, party, wide=wide, packed_controls=packed_controls)
 
     def __reduce_ex__(self, _):
         raise TypeError("compact FSS key bodies cannot be copied or serialized")
@@ -122,6 +146,14 @@ class ArithmeticComparisons:
     def cancel(self) -> None:
         with self._lock:
             self._body = None
+
+    def _pack_controls(self, lanes: int) -> None:
+        with self._lock:
+            body, self._body = self._body, None
+            if body is None or self._wide or self._packed_controls:
+                raise SharedMPCError("short floor body is unavailable for packing")
+            self._body = pack_floor_keys(body, self.bits, lanes)
+            self._packed_controls = True
 
     def _take_body(self) -> bytes:
         with self._lock:
@@ -137,6 +169,8 @@ class ArithmeticComparisons:
             raise SharedMPCError("compact arithmetic comparison domain is invalid")
         if indexes.ndim != 1 or not _valid_indexes(indexes, self.bits):
             raise SharedMPCError("compact arithmetic comparison query is invalid")
+        if self._packed_controls:
+            body = unpack_floor_keys(body, self.bits, indexes.size)
         lane_bytes = arithmetic_key_bytes(self.bits)
         if len(body) != lane_bytes * indexes.size:
             raise SharedMPCError("compact arithmetic comparison material is incomplete")

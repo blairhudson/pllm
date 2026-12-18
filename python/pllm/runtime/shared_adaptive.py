@@ -10,7 +10,7 @@ from heapq import heappop, heappush
 from math import prod
 from typing import TYPE_CHECKING
 
-from .shared_compact_fss import arithmetic_key_bytes, packed_point_key_bytes
+from .shared_compact_fss import arithmetic_body_bytes, packed_point_key_bytes
 from .shared_mpc import ExactSessionSlot, SharedMPCError
 
 if TYPE_CHECKING:
@@ -88,20 +88,25 @@ class _Encoding:
         return int(self.name == "packed")
 
 
-def _encodings(slot: ExactSessionSlot, policy: AdaptiveComparisonPolicy) -> tuple[_Encoding, ...]:
+def _encodings(
+    slot: ExactSessionSlot, policy: AdaptiveComparisonPolicy, *, pack_short_controls: bool = False,
+) -> tuple[_Encoding, ...]:
     bits, lanes = slot.bits, prod(slot.shape)
     prefix_bytes = ((1 << bits) + 7) // 8
+    compact = arithmetic_body_bytes(bits, lanes, packed_controls=pack_short_controls)
+    packed = lanes * packed_point_key_bytes(bits)
+    dense = lanes * (8 << bits)
     encodings = []
     for name, keys, arrays, ready_keys, cpu_ns, extra_openings in (
-        ("packed", packed_point_key_bytes(bits), 33, prefix_bytes, policy.packed_cpu_ns[bits - 1], 1),
-        ("compact", arithmetic_key_bytes(bits), 24, arithmetic_key_bytes(bits), policy.compact_cpu_ns[bits - 1], 0),
-        ("dense", 8 << bits, 24, 8 << bits, policy.dense_cpu_ns[bits - 1], 0),
+        ("packed", packed, 33, lanes * prefix_bytes, policy.packed_cpu_ns[bits - 1], 1),
+        ("compact", compact, 24, compact, policy.compact_cpu_ns[bits - 1], 0),
+        ("dense", dense, 24, dense, policy.dense_cpu_ns[bits - 1], 0),
     ):
-        body = lanes * (keys + arrays)
+        body = keys + lanes * arrays
         # Both holder records share the dealer's upload bucket. Retained payload
         # is tracked separately: packed ready keys are prefixes, not wire bodies.
         delivery_ns = 2 * body * 1_000_000_000 // policy.dealer_upload_bytes_per_second
-        encodings.append(_Encoding(name, lanes * keys, body, lanes * (ready_keys + arrays),
+        encodings.append(_Encoding(name, keys, body, ready_keys + lanes * arrays,
                                    lanes * cpu_ns + extra_openings * policy.exchange_ns + delivery_ns))
     return tuple(encodings)
 
@@ -113,6 +118,7 @@ def allocate_short_floors(
     reserved_body_bytes: int,
     max_key_bytes: int,
     max_body_bytes: int,
+    pack_short_controls: bool = False,
 ) -> tuple[set[str], set[str], set[str]]:
     """Allocate whole slots; each direct slot saves one sequential exchange.
 
@@ -122,7 +128,10 @@ def allocate_short_floors(
     A scoped global schedule prioritizes peak then total exchanges.
     """
     policy = _POLICY.get()
-    options = {slot.operation_id: _encodings(slot, policy) for slot in slots}
+    options = {
+        slot.operation_id: _encodings(slot, policy, pack_short_controls=pack_short_controls)
+        for slot in slots
+    }
     global_schedule = _GLOBAL_SCHEDULE.get()
     if global_schedule is not None:
         from .shared_global import _global_choice
