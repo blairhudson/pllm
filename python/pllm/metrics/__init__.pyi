@@ -5,6 +5,8 @@ import numpy as np
 from pllm.configuration import ComponentDescriptor, ComponentRef, Experiment, Model, Pipeline
 from pllm.modeling import ModelPlan
 from pllm.deployment.wan import WanConditions
+from pllm.metrics.wan_timeline import WanTimeline as WanTimeline
+from pllm.metrics.wan_exchange import WanExchangeProbe as WanExchangeProbe
 from pllm._benchmark_contract import (
     BenchmarkTarget as BenchmarkTarget, BenchmarkCase as BenchmarkCase,
     BenchmarkSuite as BenchmarkSuite, BuildRef as BuildRef, Sampling as Sampling,

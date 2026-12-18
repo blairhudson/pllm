@@ -98,3 +98,37 @@ Stretch example for 20 TPS with five commits: 250 ms = ten one-way delays
 (10 ms), verification/selection (10 ms) and overhead (10 ms). This assumes
 one simultaneous exchange per four-layer region and no additional waits.
 Test these assumptions independently; none is a measured model result.
+
+## Gate 1: transport screen
+
+Reproduce with `PYTHONPATH=python uv run --no-sync python scripts/probe_client_light_wan.py --output target/client-light-wan-100-40-rtt30.json`.
+`pllm.metrics.WanTimeline` estimates shared-link time; `WanExchangeProbe`
+replays the same public payloads over persistent, paced TCP connections.
+`--repetitions 0` estimates only. Use `--rtt-ms` to vary propagation.
+
+First run: median of three passes per arm, 100/40 Mbps per party, 30 ms RTT.
+Each barrier sends 896 eight-byte words per row **each way**, except the
+stretch case (4,000 bytes per row each way). Sharding splits that payload;
+replication sends a full copy per worker in both directions.
+
+| Barriers × rows | Workers | Both directions, bytes/pass | Dependent ms | Simultaneous ms | Simultaneous fluid estimate ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 24 × 1 | 1 | 344,064 | 799.1 | 400.0 | 394.4 |
+| 24 × 4 | 1 | 1,376,256 | 869.1 | 436.6 | 497.6 |
+| 6 × 4 | 1 | 344,064 | 217.2 | 109.7 | 124.4 |
+| 6 × 4 | 4 sharded | 344,064 | 211.4 | 109.2 | 124.4 |
+| 6 × 4 | 4 replicated | 1,376,256 | 352.0 | 211.6 | 227.6 |
+| 10 × 5 stretch | 1 | 400,000 | 335.1 | 170.0 | 190.0 |
+
+The pacer can accumulate 16 KiB of burst credit per direction while waiting
+for propagation. The fluid estimate omits bursts and socket overhead. Use
+measured traces for decisions near a deadline.
+
+At 20 TPS, even four commits would leave the 24-barrier case over budget.
+Six simultaneous barriers leave about 90 ms with four commits, 40 ms with
+three, and a deficit with two. Sharding showed little transport benefit;
+replication exceeded 200 ms. Prioritize fewer dependencies and measure how
+many rows actually commit. Simultaneous sends require both messages to be
+ready independently. These synthetic schedules exclude model work, client
+traffic, preparation and verification; no private protocol or acceptance
+rate has been established by this screen.

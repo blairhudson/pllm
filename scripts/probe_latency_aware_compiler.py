@@ -21,14 +21,13 @@ import argparse
 import asyncio
 from collections import defaultdict
 from dataclasses import dataclass
-from heapq import heappop, heappush
 import json
-from math import inf
 from pathlib import Path
 from statistics import median
 
 from pllm.deployment import LinkConditions
 from pllm.deployment.wan import BENCHMARK_WAN
+from pllm.metrics import WanTimeline as Timeline
 
 from scripts import probe_maverick_window_conveyor as maverick
 from scripts import probe_placement_frontier as placement
@@ -36,101 +35,6 @@ from scripts import probe_placement_frontier as placement
 ROOT = Path(__file__).resolve().parents[1]
 ONE_WAY = 0.015
 WAN_DELAY = LinkConditions(latency_ms=ONE_WAY * 1000)
-
-
-@dataclass(frozen=True)
-class Step:
-    after: tuple[int, ...]
-    seconds: float
-    size: float = 0
-    path: tuple[str, ...] = ()
-
-    @property
-    def buckets(self):
-        return tuple(bucket for left, right in zip(self.path, self.path[1:])
-                     for bucket in ((left, "upload"), (right, "download")))
-
-
-class Timeline(list):
-    """Dependencies point backward; network hops stream rather than buffer whole frames."""
-
-    def add(self, after=(), seconds=0, *, size=0, path=(), wan=True):
-        delay = (len(path) - 1) * ONE_WAY if path and wan else 0
-        if size < 0 or seconds < 0 or (size and len(path) < 2):
-            raise ValueError("invalid task duration or transfer")
-        self.append(Step(tuple(dict.fromkeys(after)), seconds + delay, size if wan else 0, path))
-        return len(self) - 1
-
-    def stream(self, after, *, size, path, wan):
-        """Return serialization and delivery completions for an ordered TCP stream."""
-        serialized = self.add(after, size=size, path=path, wan=wan)
-        step = self[serialized]
-        self[serialized] = Step(step.after, 0, step.size, step.path)
-        return serialized, self.add((serialized,), seconds=step.seconds)
-
-    def elapsed(self):
-        followers = defaultdict(list)
-        needs = [len(step.after) for step in self]
-        for index, step in enumerate(self):
-            for parent in step.after:
-                if not 0 <= parent < index:
-                    raise ValueError("schedule requires earlier dependency indices")
-                followers[parent].append(index)
-        now = 0.0
-        pending, active = [], {}
-        buckets = [step.buckets for step in self]
-        capacity = {(party, direction): getattr(BENCHMARK_WAN.access(party), direction + "_mbps")
-                    * 1e6 / 8 for group in buckets for party, direction in group}
-
-        def start(index):
-            step = self[index]
-            if step.size:
-                active[index] = step.size
-            else:
-                heappush(pending, (now + step.seconds, index))
-
-        for index, count in enumerate(needs):
-            if count == 0:
-                start(index)
-        while pending or active:
-            while pending and pending[0][0] <= now:
-                _, index = heappop(pending)
-                for child in followers[index]:
-                    needs[child] -= 1
-                    if not needs[child]:
-                        start(child)
-            rates = shared_rates(active, buckets, capacity)
-            finish = min((active[i] / rate for i, rate in rates.items()), default=inf)
-            interval = min(finish, pending[0][0] - now if pending else inf)
-            if interval == inf:
-                break
-            now += interval
-            for index, rate in rates.items():
-                active[index] -= interval * rate
-                if active[index] <= 1e-7:
-                    del active[index]
-                    heappush(pending, (now + self[index].seconds, index))
-        return now
-
-
-def shared_rates(active, buckets, capacity):
-    """Equal-weight max-min fluid allocation across shared party directions."""
-    rates = dict.fromkeys(active, 0.0)
-    open_flows = set(active)
-    free = capacity.copy()
-    while open_flows:
-        users = defaultdict(set)
-        for index in open_flows:
-            for bucket in buckets[index]:
-                users[bucket].add(index)
-        share = min(free[bucket] / len(group) for bucket, group in users.items())
-        full = [bucket for bucket, group in users.items() if free[bucket] / len(group) == share]
-        for index in open_flows:
-            rates[index] += share
-        for bucket, group in users.items():
-            free[bucket] -= share * len(group)
-        open_flows.difference_update(*(users[bucket] for bucket in full))
-    return rates
 
 
 @dataclass(frozen=True)
@@ -197,7 +101,7 @@ def check_wan(snapshot):
 
 def sigma_choice(arm, topology, dealer, other_compute, launch):
     """Approximate per-batch phase sizes from local ledgers and native batch counts."""
-    trace = Timeline()
+    trace = Timeline(BENCHMARK_WAN, WAN_DELAY)
     started = trace.add(seconds=launch)
     peers = ("evaluator-0", "evaluator-1")
     path = peers if topology == "direct" else (peers[0], "relay", peers[1])
@@ -309,7 +213,7 @@ def sigma_study(local_path, wan_path):
 def conveyor_choice(phases, depth, cap, costs, *, wan):
     if not 1 <= depth <= 8:
         raise ValueError("pipeline depth outside conveyor limits")
-    trace = Timeline()
+    trace = Timeline(BENCHMARK_WAN, WAN_DELAY)
     barrier = trace.add()
     prepare_seconds, evaluate_seconds, overhead_per_pair = costs
     peak = 0
@@ -431,7 +335,7 @@ def placement_replay(retained, path, source):
             raise ValueError("placement holdout must be W8A8")
         schedule = plan.runtime_schedule(pipeline)
         document = schedule.to_dict()
-        trace, phases, corrections = Timeline(), {}, 0
+        trace, phases, corrections = Timeline(BENCHMARK_WAN, WAN_DELAY), {}, 0
         resources = 0
         for phase in ("prefill", "decode"):
             operations = {op["id"]: op for op in getattr(plan, phase)["operations"]}
@@ -520,7 +424,7 @@ def placement_study(holdout_path):
         if row["body_remote_mac_fraction"] < 0.80:
             rejected[name] = "less than 80% logical body MACs offloaded"
             continue
-        trace = Timeline()
+        trace = Timeline(BENCHMARK_WAN, WAN_DELAY)
         directed = row["directed_warm_body_bytes_forecast"]
         # Cold bundle is delivered before request-sized preparation. Preparation
         # correction must arrive at inference before any online stage may run.
