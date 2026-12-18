@@ -327,13 +327,22 @@ async def test_delivered_lookup_records_match_oracle_and_charge_each_consumed_st
 
 
 @pytest.mark.asyncio
-async def test_compact_global_cycle_accounts_for_prompt_and_feedback_after_delivery():
+@pytest.mark.parametrize(("method", "options", "rounds"), [
+    ("global_wide_fused", {}, (56, 56)),
+    ("global_wide_floor_pack", dict(
+        precompute_embeddings=True, aggregate_equal_scores=True,
+        norm_lookup="square_inverse_interval", gate_fusion="interval",
+    ), (50, 44)),
+])
+async def test_compact_global_cycle_accounts_for_prompt_and_feedback_after_delivery(method, options, rounds):
     report = await probe.run_shared_cycle_probe(
-        decisions=4, cycles=2, native_threads=0, rtt_ms=1, methods=("global_wide_fused",),
-        reuse_attention=True, compact_lookups=True, fuse_norm_tail=True,
+        decisions=4, cycles=2, native_threads=0, rtt_ms=1, methods=(method,),
+        reuse_attention=True, compact_lookups=True, fuse_norm_tail=True, **options,
     )
     arm, = report["arms"]
     assert arm["status"] == "measured"
+    assert (arm["prompt_step_exchanges"], arm["peak_feedback_step_exchanges"]) == rounds
+    assert arm["peak_step_exchanges"] == max(rounds)
     assert arm["peak_key_bytes_per_party"] <= arm["demand"]["global_key_target_per_party"] == 1_600_000
     fill = arm["initial"]
     for cycle in arm["cycles"]:
@@ -341,6 +350,7 @@ async def test_compact_global_cycle_accounts_for_prompt_and_feedback_after_deliv
         assert execution["peers_closed"] and execution["depleted_entries_by_party"] == [0, 0]
         steps = execution["steps"]
         assert [s["tokens"] for s in steps] == [[0, 1], [0, 1]]
+        assert tuple(s["dependent_duplex_rounds"] for s in steps) == rounds
         assert sum(s["lookup_key_bytes_per_party"] for s in steps) == arm["demand"]["lookup_key_bytes_per_party"]
         assert sum(s["material_per_party"]["key_bytes"] for s in steps) == fill["keys_and_direct_tables_per_party"]
         assert sum(s["material_per_party"]["body_bytes"] for s in steps) == fill["material_body_bytes_per_party"]

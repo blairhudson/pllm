@@ -15,6 +15,58 @@ and encoding, complete dealer delivery to both holders, holder expansion, prompt
 sharing, peer execution and teardown. Fixture construction and generation of
 the independent oracle precede timing; each execution checks the oracle inline.
 
+## Graph changes at 32 and 48 decisions
+
+**32 decisions reached 2.255 replenished TPS with 1,597,609 key bytes per
+holder.** Feedback pairs used 47–48 exchanges, but the private prompt pair
+needed 50. **48 decisions now fit** at 16,141 of 16,384 floor/lookup elements.
+The fastest measured 48-decision arm reached 1.649 TPS, with 66–67 exchanges
+per feedback pair and 2,096,595 key bytes per holder. No arm met every target.
+
+Each arm used the same generated width-four, depth-two binary decoder, two
+cycles, 30 ms RTT and shared 100/40 Mbps download/upload per party. All 640
+decisions across the 16 executed responses matched the integer oracle for
+tokens and committed KV prefixes. Both peers closed with depleted inventory
+on every response. Refusals below issued no material.
+
+| Decisions | Norm / gate | Allocation | Key B/holder | Prompt pair | Feedback pairs | Total exchanges | Replenished TPS |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 32 | [Square + inverse / fused](rtt30-graph-full-32.json) | Packed | 1,597,316 | 50 | 47–48 | 759 | 2.218 |
+| 32 | Square + inverse / fused | Standard | 1,597,609 | 50 | 47–48 | 763 | **2.255** |
+| 32 | [Inverse / fused](rtt30-graph-gate-32.json) | Packed | 1,598,492 | 54 | 50–51 | 808 | 2.141 |
+| 32 | Inverse / fused | Full | 2,043,937 | 54 | 47 | 759 | 2.233 |
+| 48 | [Square + inverse / fused](rtt30-graph-full-48.json) | Packed, Full | refused | — | — | — | — |
+| 48 | [Inverse / fused](rtt30-graph-gate-48.json) | Packed | 2,086,023 | 79 | 68 | 1,643 | 1.573 |
+| 48 | Inverse / fused | Full | 2,097,132 | 69 | 67–68 | 1,630 | 1.561 |
+| 48 | [Inverse / original](rtt30-graph-inverse-48.json) | Packed | 1,981,911 | 83 | 72 | 1,739 | 1.514 |
+| 48 | Inverse / original | Full | 2,096,595 | 67 | 66–67 | 1,588 | **1.649** |
+
+[Precomputed public projections](../embedding-precompute/) save seven
+exchanges per feedback pair in isolation. [Equal-score grouping](../attention-group/)
+reduces first-layer probability floors where every candidate score is certified
+equal. At 48 decisions, [square + inverse RMSNorm](../norm-fusion/) with
+[fused gates](../gate-fusion/) needed 1,630,419 B for lookups alone, leaving
+too little space for floors. Switching to inverse-only saved 189,216 B.
+Keeping the original gates saved another 175,824 B, enough for the full-budget
+allocator to buy faster floors and remove 42 exchanges per response. See the
+[width and vocabulary sweep](../graph-scale/) for the remaining limits.
+
+Reproduce with a native-enabled SDK. For the table, use `global_wide_floor_pack`
+([Packed](../floor-pack/)), `global_wide_fused` (Standard), or
+`global_full_wide_fused` (Full). Packed and Standard target 1,600,000 B and
+fall back to minimum key cost when infeasible. All enforce the 2 MiB cap.
+Set `--decisions 48` for longer runs, `--norm-lookup inverse_interval` for
+inverse-only and omit `--gate-fusion interval` for original gates.
+
+```sh
+python -m examples.benchmarks.client_light_cycle \
+  --cycles 2 --decisions 32 --rtt-ms 30 --native-threads 4 \
+  --native-arithmetic --native-score --reuse-attention --compact-lookups \
+  --fuse-norm-tail --precompute-embeddings --aggregate-equal-scores \
+  --norm-lookup square_inverse_interval --gate-fusion interval \
+  --method global_wide_floor_pack --method global_wide_fused
+```
+
 ## 32 decisions with compact lookups
 
 **Two arms cleared 1.5 replenished TPS in both cycles.** The fastest measured

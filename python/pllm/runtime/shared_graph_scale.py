@@ -1,0 +1,242 @@
+"""Material and exchange quotes for existing exact shared graph schedules."""
+
+from collections import defaultdict
+from dataclasses import asdict, dataclass, fields
+from functools import lru_cache
+from math import prod
+
+from .shared_adaptive import (
+    ADAPTIVE_BODY_LIMIT,
+    ADAPTIVE_FLOOR_LIMIT,
+    ADAPTIVE_KEY_LIMIT,
+    AdaptiveComparisonPolicy,
+    _encodings,
+    adaptive_comparison_policy,
+    allocate_short_floors,
+)
+from .shared_compact_fss import arithmetic_key_bytes
+from .shared_cycle_wide import CycleLookups
+from .shared_global import GlobalFloorSchedule
+from .shared_mpc import ExactSessionSlot, ReferenceDealer, SharedMPCError, ring_opening_payload_bytes
+from .shared_norm_probe import _probe_carry_schedule, exact_probe_schedule
+from .shared_sustained import SustainedFeedbackPlan
+from .shared_vocabulary_feedback import VocabularyFeedbackPlan
+from .shared_wide import _KEY_BYTES, _PREDICATES, _SHIFT, _WIDE_BYTES
+
+_LIMITS = dict(floor_elements=ADAPTIVE_FLOOR_LIMIT, key_bytes=ADAPTIVE_KEY_LIMIT, body_bytes=ADAPTIVE_BODY_LIMIT)
+_QUOTE_DIGEST = "0" * 64
+_QUOTE_SESSION = "0" * 32
+_DOMAIN_REFUSALS = {
+    "gate fusion exceeds the calibrated quadratic SiLU range": "gate_lookup_domain",
+    "gate fusion exceeds the indexed lookup domain limit": "gate_lookup_domain",
+    "RMSNorm staircase sum exceeds its supported domain": "norm_lookup_domain",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _Cost:
+    floor_elements: int = 0
+    key_bytes: int = 0
+    body_bytes: int = 0
+    exchanges: int = 0
+    ring_words: int = 0
+
+    def __add__(self, other):
+        return _Cost(*(getattr(self, f.name) + getattr(other, f.name) for f in fields(self)))
+
+
+def _product(shape):
+    lanes = prod(shape)
+    return _Cost(body_bytes=24 * lanes, exchanges=1, ring_words=2 * lanes)
+
+
+def _operation_family(name: str) -> str:
+    role, _, remainder = name.partition(".")
+    if role == "score":
+        return "layer0.attention.public_feedback_score"
+    if role == "head":
+        return "head"
+    position, _, operation = remainder.partition(".")
+    if position.isdecimal() and (role.startswith("layer") or role in ("vocabulary", "commit")):
+        if role == "commit":
+            return "commit.embedding" if operation.startswith("embedding.") else "commit"
+        return f"{role}.{operation}"
+    return name
+
+
+def _ledger(stages) -> dict:
+    operations = defaultdict(_Cost)
+    per_step = []
+    for stage in stages:
+        step = _Cost()
+        for name, cost in stage:
+            operations[_operation_family(name)] += cost
+            step += cost
+        per_step.append(step)
+    return dict(
+        total=asdict(sum(per_step, _Cost())),
+        exchanges_by_step=[step.exchanges for step in per_step],
+        by_operation={name: asdict(cost) for name, cost in sorted(operations.items())},
+    )
+
+
+def _binding(total: dict) -> list[str]:
+    return [name for name, limit in _LIMITS.items() if total[name] > limit]
+
+
+@lru_cache(maxsize=1024)
+def _stock_price(shape, bits, method, low_bits):
+    slot = ExactSessionSlot("quote", shape, bits, method, low_bits)
+    # Quote even over-budget geometries without admitting or issuing anything.
+    return ReferenceDealer(_QUOTE_SESSION, opened_element_budget=prod(shape))._quote_exact_session(
+        _QUOTE_DIGEST, (slot,),
+    )
+
+
+def _stock_floor(slot, carries):
+    quote = _stock_price(slot.shape, slot.bits, slot.method, slot.low_bits)
+    lanes = quote.total_opened_elements
+    return _Cost(lanes, quote.per_party_key_bytes, quote.per_party_material_body_bytes,
+                 2 + len(carries), lanes + 2 * sum(map(prod, carries.values())))
+
+
+def quote_binary_graph_scale(
+    plan: SustainedFeedbackPlan, *, wide_arithmetic: bool = True, global_allocation: bool = True,
+) -> dict:
+    """Price binary cycle geometry before issue, with the same allocator as the cycle.
+
+    The minimum-key ledger remains available for shapes over material limits.
+    The allocated ledger prices the actual unbatched schedule, including floor
+    conversion and carry rounds. Ring words count both Beaver differences but
+    omit XOR bits.
+    """
+    lookup_stages = []
+    try:
+        schedule = plan.schedule(lookup_stages=lookup_stages)
+    except SharedMPCError as exc:
+        binding = _DOMAIN_REFUSALS.get(str(exc))
+        if binding is None:
+            raise
+        return dict(status="refused", binding=[binding], limits=_LIMITS.copy(), reason=str(exc))
+    stages = []
+    for floors, core in schedule:
+        slots, carries = exact_probe_schedule(floors, "hybrid_tree")
+        stages.append((slots, core, carries))
+
+    policy = AdaptiveComparisonPolicy()
+    short = []
+    fixed = []
+    for (slots, core, _), lookups in zip(stages, lookup_stages, strict=True):
+        costs = [(name, _product(shape)) for name, shape in core.items()]
+        for slot in slots:
+            lanes = prod(slot.shape)
+            if slot.bits == _SHIFT and wide_arithmetic:
+                keys = lanes * arithmetic_key_bytes(slot.bits)
+                cost = _Cost(lanes, keys, keys + 24 * lanes, 1, lanes)
+            elif slot.bits == _SHIFT:
+                cost = _Cost(lanes, lanes * _PREDICATES * _KEY_BYTES, lanes * _WIDE_BYTES, 3, 3 * lanes)
+            elif slot.method == "hybrid_tree":
+                cost = _stock_floor(slot, dict(_probe_carry_schedule(slot)))
+            else:
+                short.append(slot)
+                continue
+            costs.append((slot.operation_id, cost))
+        costs.extend((s.operation_id, _Cost(s.elements, s.key_bytes, s.body_bytes, 1, s.elements)) for s in lookups)
+        fixed.append(costs)
+
+    options = {slot.operation_id: _encodings(slot, policy) for slot in short}
+
+    def with_short_choices(choices):
+        for (slots, _, _), costs in zip(stages, fixed, strict=True):
+            expanded = list(costs)
+            for slot in slots:
+                choice = choices.get(slot.operation_id)
+                if choice is not None:
+                    lanes = prod(slot.shape)
+                    expanded.append((slot.operation_id, _Cost(
+                        lanes, choice.keys, choice.body, 1 + choice.extra_exchange, lanes,
+                    )))
+            yield expanded
+
+    minimum = {name: min(choices, key=lambda x: (x.keys, x.body, x.cost_ns)) for name, choices in options.items()}
+    baseline = _ledger(with_short_choices(minimum))
+    binding = _binding(baseline["total"])
+    result = dict(
+        status="refused" if binding else "quoted", binding=binding, limits=_LIMITS.copy(),
+        minimum_key=baseline,
+        lookup_key_bytes=sum(slot.key_bytes for step in lookup_stages for slot in step),
+        lookup_body_bytes=sum(slot.body_bytes for step in lookup_stages for slot in step),
+    )
+    if binding:
+        return result
+
+    try:
+        lookups = CycleLookups.bind(_QUOTE_DIGEST, lookup_stages, stages) if any(lookup_stages) else None
+    except SharedMPCError as exc:
+        if "work limit" not in str(exc):
+            raise
+        return dict(result, status="refused", binding=["lookup_work"], reason=str(exc))
+    geometry = GlobalFloorSchedule.from_wide_steps(
+        [(slots, core) for slots, core, _ in stages], lookups=lookups, wide_arithmetic=wide_arithmetic,
+    )
+    reserved = sum((cost for stage in fixed for _, cost in stage), _Cost())
+    lookup_elements, lookup_keys, lookup_body = lookups.residual if lookups else tuple(_LIMITS.values())
+    with adaptive_comparison_policy(policy, global_schedule=geometry if global_allocation else None):
+        direct, compact, packed = allocate_short_floors(
+            short,
+            reserved_key_bytes=reserved.key_bytes - (_LIMITS["key_bytes"] - lookup_keys),
+            reserved_body_bytes=reserved.body_bytes - (_LIMITS["body_bytes"] - lookup_body),
+            max_key_bytes=lookup_keys, max_body_bytes=lookup_body,
+        )
+    if baseline["total"]["floor_elements"] - (_LIMITS["floor_elements"] - lookup_elements) < 0:
+        raise SharedMPCError("binary graph quote omitted lookup elements")
+    selected = {name: next(item for item in options[name] if item.name == encoding)
+                for encoding, names in (("compact", compact), ("dense", direct - compact), ("packed", packed))
+                for name in names}
+    result["allocated"] = _ledger(with_short_choices(selected))
+    return result
+
+
+def quote_vocabulary_graph_scale(plan: VocabularyFeedbackPlan) -> dict:
+    """Price the current serial vocabulary path, separately from binary cycles."""
+    costs = []
+    peer_payload = 0
+    peer_elements = 0
+
+    def record_opening(name, shape, multiply):
+        nonlocal peer_payload, peer_elements
+        peer_payload = max(peer_payload, ring_opening_payload_bytes(
+            _QUOTE_SESSION, name, 0, shape, multiply=multiply,
+        ))
+        peer_elements = max(peer_elements, prod(shape))
+
+    for (floors, core), comparisons in zip(plan.schedule(), plan.comparison_schedule(), strict=True):
+        slots, _ = exact_probe_schedule(floors, "hybrid_tree")
+        step = [(name, _product(shape)) for name, shape in core.items()]
+        for name, shape in core.items():
+            record_opening(name, shape, True)
+        for slot in slots:
+            carries = dict(_probe_carry_schedule(slot))
+            step.append((slot.operation_id, _stock_floor(slot, carries)))
+            record_opening(slot.operation_id, slot.shape, False)
+            for name, shape in carries.items():
+                record_opening(name, shape, True)
+        for slot in comparisons:
+            quote = slot.quote()
+            cost = _Cost(quote.masks, quote.key_bytes, quote.body_bytes, 1, quote.masks)
+            record_opening(slot.operation, slot.shape, False)
+            for name, shape in slot.carries().items():
+                cost += _product(shape)
+                record_opening(name, shape, True)
+            step.append((slot.operation, cost))
+        costs.append(step)
+    ledger = _ledger(costs)
+    binding = _binding(ledger["total"])
+    if peer_payload > 128 << 10 or peer_elements > ADAPTIVE_FLOOR_LIMIT:
+        binding.append("peer_opening")
+    if plan.vocabulary.algorithm == "radix_fss" and ledger["total"]["exchanges"] > 4096:
+        binding.append("radix_opening_slots")
+    return dict(
+        status="refused" if binding else "quoted", binding=binding, limits=_LIMITS.copy(), ledger=ledger,
+        maximum_ring_opening_payload_bytes=peer_payload, maximum_ring_opening_elements=peer_elements,
+    )

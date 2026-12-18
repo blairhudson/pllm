@@ -22,10 +22,12 @@ from pllm.runtime.shared_compact_prep import CompactPreparationDealer, CompactPr
 from pllm.runtime.shared_cycle import CyclePhase, SharedCycleStock
 from pllm.runtime.shared_cycle_wide import CycleLookups, packetize_wide_preparation
 from pllm.runtime.shared_dpf_native import native_point_preparation
+from pllm.runtime.shared_gate_fusion import GateFusion
 from pllm.runtime.shared_global import GlobalFloorSchedule
 from pllm.runtime.shared_mpc import ReferenceDealer, SharedMPCError, reconstruct
 from pllm.runtime.shared_native_arithmetic import NativeArithmeticExecutor
 from pllm.runtime.shared_native_score import NativeScoreExecutor
+from pllm.runtime.shared_norm_fusion import RMSNormLookupMethod
 from pllm.runtime.shared_norm_probe import exact_probe_schedule, party_truncation
 from pllm.runtime.shared_session import SessionStatus, SharedSessionCommitment
 from pllm.runtime.shared_sustained import NetworkSustainedFeedback
@@ -311,7 +313,10 @@ async def _measure_cycles(link, plan, prompt, expected, method, native_threads, 
     if demand["floor_elements"] > demand["floor_element_limit"]:
         return dict(method=method, status="preparation_refused", demand=demand,
                     error="exact session exceeds aggregate opening budget")
-    lookups = CycleLookups.bind(digest, lookup_stages, stages) if any(lookup_stages) else None
+    try:
+        lookups = CycleLookups.bind(digest, lookup_stages, stages) if any(lookup_stages) else None
+    except SharedMPCError as exc:
+        return dict(method=method, status="preparation_refused", demand=demand, error=str(exc))
     stock = SharedCycleStock()
 
     async def fill():
@@ -353,9 +358,11 @@ async def _measure_cycles(link, plan, prompt, expected, method, native_threads, 
     decisions = plan.decisions * count
     stocked = sum(cycle["pre_stocked_response_seconds"] for cycle in cycles)
     online = sum(step["online_seconds"] for cycle in cycles for step in cycle["execution"]["steps"])
-    peak_exchanges = max(
-        step["dependent_duplex_rounds"] for cycle in cycles for step in cycle["execution"]["steps"]
-    )
+    steps = cycles[0]["execution"]["steps"]
+    exchanges = [step["dependent_duplex_rounds"] for step in steps]
+    if any([step["dependent_duplex_rounds"] for step in cycle["execution"]["steps"]] != exchanges
+           for cycle in cycles[1:]):
+        raise SharedMPCError("replenished response changed its peer exchange schedule")
     peak_keys = max(
         fill["keys_and_direct_tables_per_party"] for fill in (initial, *(cycle["replacement"] for cycle in cycles))
     )
@@ -365,7 +372,8 @@ async def _measure_cycles(link, plan, prompt, expected, method, native_threads, 
         peer_step_seconds=online, full_tokens_per_second=decisions / full,
         cold_tokens_per_second=decisions / cold, pre_stocked_tokens_per_second=decisions / stocked,
         peer_step_tokens_per_second=decisions / online, met_full_tps_target=decisions >= full,
-        peak_step_exchanges=peak_exchanges, peak_key_bytes_per_party=peak_keys,
+        prompt_step_exchanges=exchanges[0], peak_feedback_step_exchanges=max(exchanges[1:], default=None),
+        peak_step_exchanges=max(exchanges), peak_key_bytes_per_party=peak_keys,
         retired_replacement_session_id=cycles[-1]["replacement"]["session_id"],
     )
 
@@ -375,6 +383,8 @@ async def run_shared_cycle_probe(
     methods: tuple[str, ...] = _DEFAULT_METHODS, reuse_attention: bool = False,
     native_arithmetic: bool = False, native_score: bool = False,
     compact_lookups: bool = False, fuse_norm_tail: bool = False,
+    precompute_embeddings: bool = False, aggregate_equal_scores: bool = False,
+    norm_lookup: RMSNormLookupMethod | None = None, gate_fusion: GateFusion | None = None,
 ) -> dict:
     """Run matched arms with repeated execute → retire → refill barriers."""
     integer(cycles, "cycles", minimum=2, maximum=16)
@@ -384,11 +394,16 @@ async def run_shared_cycle_probe(
     if not methods or len(set(methods)) != len(methods) or any(m not in CYCLE_METHODS for m in methods):
         raise ValueError("choose unique supported shared cycle methods")
     if any(type(flag) is not bool for flag in (
-        reuse_attention, native_arithmetic, native_score, compact_lookups, fuse_norm_tail,
+        reuse_attention, native_arithmetic, native_score, compact_lookups, fuse_norm_tail, precompute_embeddings,
+        aggregate_equal_scores,
     )):
         raise ValueError("shared cycle feature flags must be Boolean")
     if compact_lookups and any(_METHODS[m].score != "fusion" for m in methods):
         raise ValueError("compact lookups require fused scores and indexed reciprocals")
+    if aggregate_equal_scores and not compact_lookups:
+        raise ValueError("equal score aggregation requires compact lookups")
+    if "hybrid_tree" in methods and (norm_lookup is not None or gate_fusion is not None):
+        raise ValueError("hybrid_tree does not deliver indexed lookups")
     if not reuse_attention and any(_METHODS[m].score == "fusion" for m in methods):
         raise ValueError("fused score methods require reuse_attention")
     if (native_arithmetic or native_score) and not native_threads:
@@ -409,11 +424,14 @@ async def run_shared_cycle_probe(
             )
             if reuse_attention:
                 plan = reuse_prefix_attention(plan)
-            if fuse_norm_tail:
-                layers = tuple(replace(layer, fuse_norm_tail=True) for layer in plan.feedback.layers)
-                plan = replace(plan, feedback=replace(plan.feedback, layers=layers))
-            if compact_lookups:
-                plan = replace(plan, compact_lookups=True)
+            layers = tuple(
+                replace(layer, fuse_norm_tail=fuse_norm_tail, norm_lookup=norm_lookup, gate_fusion=gate_fusion)
+                for layer in plan.feedback.layers
+            )
+            plan = replace(
+                plan, feedback=replace(plan.feedback, layers=layers), compact_lookups=compact_lookups,
+                precompute_embeddings=precompute_embeddings, aggregate_equal_scores=aggregate_equal_scores,
+            )
             arms.append(await _measure_cycles(link, plan, prompt, expected, method, native_threads, cycles))
     issued_sessions = [
         fill["session_id"]
@@ -427,6 +445,8 @@ async def run_shared_cycle_probe(
         native_threads=native_threads, decisions_per_response=decisions, cycles_per_arm=cycles,
         native_arithmetic=native_arithmetic, native_score=native_score,
         compact_lookups=compact_lookups, fuse_norm_tail=fuse_norm_tail,
+        precompute_embeddings=precompute_embeddings, aggregate_equal_scores=aggregate_equal_scores,
+        norm_lookup=norm_lookup, gate_fusion=gate_fusion,
         scope="generated two-layer width-four binary feedback; dealer and peer paced TCP",
         reuse_attention=reuse_attention, arms=arms,
     )
