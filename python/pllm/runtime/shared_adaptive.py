@@ -1,0 +1,142 @@
+"""Cost-guided allocation of existing exact short-floor encodings."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from heapq import heappop, heappush
+from math import prod
+
+from .shared_compact_fss import arithmetic_key_bytes, packed_point_key_bytes
+from .shared_mpc import ExactSessionSlot, SharedMPCError
+
+ADAPTIVE_KEY_LIMIT = 2 << 20
+ADAPTIVE_BODY_LIMIT = 8 << 20
+ADAPTIVE_FLOOR_LIMIT = 16_384
+
+
+@dataclass(frozen=True, slots=True)
+class AdaptiveComparisonPolicy:
+    """Public cost model for a replenished request.
+
+    CPU rates are nanoseconds per lane for both roles combined, indexed by
+    short shift (1–10). ``exchange_ns`` is a measured synchronous *duplex*
+    opening cost; both roles send concurrently, so it is not a full RTT.
+    The key target limits upgrades; baseline material can exceed the target
+    but must still fit every hard admission cap.
+    """
+
+    key_target_bytes: int = ADAPTIVE_KEY_LIMIT
+    exchange_ns: int = 16_000_000
+    dealer_upload_bytes_per_second: int = 5_000_000
+    # Rounded local calibration; callers can supply a profile for another host.
+    packed_cpu_ns: tuple[int, ...] = (11_000, 11_000, 11_000, 11_000, 12_000, 12_000, 13_000, 32_000, 63_000, 119_000)
+    compact_cpu_ns: tuple[int, ...] = (15_000, 23_000, 30_000, 39_000, 47_000, 54_000, 63_000, 70_000, 79_000, 86_000)
+    dense_cpu_ns: tuple[int, ...] = (400, 400, 400, 500, 600, 800, 1_400, 2_400, 4_500, 8_400)
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.key_target_bytes) is not int or not 1 <= self.key_target_bytes <= ADAPTIVE_KEY_LIMIT
+            or any(type(n) is not int or n <= 0 for n in (self.exchange_ns, self.dealer_upload_bytes_per_second))
+            or any(type(rates) is not tuple or len(rates) != 10 or any(type(n) is not int or n < 0 for n in rates)
+                   for rates in (self.packed_cpu_ns, self.compact_cpu_ns, self.dense_cpu_ns))
+        ):
+            raise SharedMPCError("invalid adaptive comparison cost policy")
+
+
+_POLICY = ContextVar("shared_adaptive_comparison_policy", default=AdaptiveComparisonPolicy())
+
+
+@contextmanager
+def adaptive_comparison_policy(policy: AdaptiveComparisonPolicy) -> Iterator[None]:
+    """Scope public allocation costs to this SDK experiment or dealer call."""
+    if type(policy) is not AdaptiveComparisonPolicy:
+        raise SharedMPCError("invalid adaptive comparison cost policy")
+    token = _POLICY.set(policy)
+    try:
+        yield
+    finally:
+        _POLICY.reset(token)
+
+
+@dataclass(frozen=True, slots=True)
+class _Encoding:
+    name: str
+    keys: int
+    body: int
+    ready: int
+    cost_ns: int
+
+
+def _encodings(slot: ExactSessionSlot, policy: AdaptiveComparisonPolicy) -> tuple[_Encoding, ...]:
+    bits, lanes = slot.bits, prod(slot.shape)
+    prefix_bytes = ((1 << bits) + 7) // 8
+    encodings = []
+    for name, keys, arrays, ready_keys, cpu_ns, extra_openings in (
+        ("packed", packed_point_key_bytes(bits), 33, prefix_bytes, policy.packed_cpu_ns[bits - 1], 1),
+        ("compact", arithmetic_key_bytes(bits), 24, arithmetic_key_bytes(bits), policy.compact_cpu_ns[bits - 1], 0),
+        ("dense", 8 << bits, 24, 8 << bits, policy.dense_cpu_ns[bits - 1], 0),
+    ):
+        body = lanes * (keys + arrays)
+        # Both holder records share the dealer's upload bucket. Retained payload
+        # is tracked separately: packed ready keys are prefixes, not wire bodies.
+        delivery_ns = 2 * body * 1_000_000_000 // policy.dealer_upload_bytes_per_second
+        encodings.append(_Encoding(name, lanes * keys, body, lanes * (ready_keys + arrays),
+                                   lanes * cpu_ns + extra_openings * policy.exchange_ns + delivery_ns))
+    return tuple(encodings)
+
+
+def allocate_short_floors(
+    slots: Sequence[ExactSessionSlot],
+    *,
+    reserved_key_bytes: int,
+    reserved_body_bytes: int,
+    max_key_bytes: int,
+    max_body_bytes: int,
+) -> tuple[set[str], set[str], set[str]]:
+    """Allocate whole slots; each direct slot saves one sequential exchange.
+
+    Costs charge issuance, holder preparation, online comparison and dealer
+    delivery. Greedily take estimated savings per share of scarce byte budgets.
+    Reprice alternative encodings for a slot after an upgrade: e.g. a slightly
+    larger dense table might pay for itself after first buying compact DCF.
+    """
+    policy = _POLICY.get()
+    options = {slot.operation_id: _encodings(slot, policy) for slot in slots}
+    choices = {name: min(variants, key=lambda x: (x.keys, x.body, x.cost_ns))
+               for name, variants in options.items()}
+    base_keys = reserved_key_bytes + sum(x.keys for x in choices.values())
+    base_body = reserved_body_bytes + sum(x.body for x in choices.values())
+    if base_keys > max_key_bytes or base_body > max_body_bytes:
+        raise SharedMPCError("split-byte session exceeds aggregate or stage material budget")
+    key_room = max(0, min(max_key_bytes, policy.key_target_bytes) - base_keys)
+    body_room = max_body_bytes - base_body
+    key_weight = max(1, body_room)
+    body_weight = max(1, key_room)
+    candidates = []
+
+    def queue(name: str, current: _Encoding) -> None:
+        for candidate in options[name]:
+            keys = candidate.keys - current.keys
+            body = candidate.body - current.body
+            saved = current.cost_ns - candidate.cost_ns
+            if saved > 0 and 0 <= keys <= key_room and body <= body_room:
+                scarce = max(1, keys * key_weight, body * body_weight)
+                heappush(candidates, (-saved / scarce, candidate.ready - current.ready,
+                                      name, candidate.name, current.name, keys, body, candidate))
+
+    for name, current in choices.items():
+        queue(name, current)
+    while candidates:
+        _, _, name, _, previous, keys, body, candidate = heappop(candidates)
+        if choices[name].name == previous and keys <= key_room and body <= body_room:
+            choices[name] = candidate
+            key_room -= keys
+            body_room -= body
+            queue(name, candidate)
+
+    compact = {name for name, choice in choices.items() if choice.name == "compact"}
+    packed = {name for name, choice in choices.items() if choice.name == "packed"}
+    return set(choices) - packed, compact, packed

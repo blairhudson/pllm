@@ -12,6 +12,12 @@ from typing import cast
 
 import numpy as np
 
+from .shared_adaptive import (
+    ADAPTIVE_BODY_LIMIT,
+    ADAPTIVE_FLOOR_LIMIT,
+    ADAPTIVE_KEY_LIMIT,
+    allocate_short_floors,
+)
 from .shared_arithmetic_fss import (
     ArithmeticFssComputeParty,
     ArithmeticFssDealer,
@@ -284,16 +290,20 @@ def prepare_wide_steps(
     max_material_body_bytes_per_party: int = 8 << 20,
     direct_comparisons: bool = False,
     compact_comparisons: bool = False,
+    adaptive_comparisons: bool = False,
     for_delivery: bool = False,
 ) -> WideSessionPreparation:
     """Admit the whole response, then issue and meter each step before use.
 
     Compact mode keeps wide floors and spends a soft key target on cheap
     single-opening short floors, with packed Boolean DPF for the remainder.
+    Adaptive mode prices both direct encodings against packed Boolean DPF
+    using the public replenishment cost policy.
     For dealer delivery retain packed bodies until packetization or cancellation.
     """
-    if (not 1 <= len(stages) <= 4096 or type(direct_comparisons) is not bool or type(for_delivery) is not bool
-            or type(compact_comparisons) is not bool or direct_comparisons and compact_comparisons):
+    comparison_modes = direct_comparisons, compact_comparisons, adaptive_comparisons
+    if (not 1 <= len(stages) <= 4096 or any(type(mode) is not bool for mode in (*comparison_modes, for_delivery))
+            or sum(comparison_modes) > 1):
         raise SharedMPCError("invalid split-byte step schedule")
     stages = tuple((tuple(slots), dict(core)) for slots, core in stages)
     stock_slots = tuple(slot for slots, _ in stages for slot in slots)
@@ -310,10 +320,17 @@ def prepare_wide_steps(
         or len(core) > 4096
     ):
         raise SharedMPCError("split-byte session identity or limits are invalid")
+    if adaptive_comparisons:
+        # Callers may tighten these limits; adaptive never raises the default
+        # response caps, including on the dealer-delivery path.
+        opened_element_budget = min(opened_element_budget, ADAPTIVE_FLOOR_LIMIT)
+        max_key_bytes_per_party = min(max_key_bytes_per_party, ADAPTIVE_KEY_LIMIT)
+        max_material_body_bytes_per_party = min(max_material_body_bytes_per_party, ADAPTIVE_BODY_LIMIT)
     projected_dealer = ReferenceDealer(session_id, opened_element_budget=opened_element_budget)
-    # Stock bytes guide compact slot selection; only the chosen encoding is
-    # issued. Opening, shape and stage checks apply even to the stock quote.
-    if compact_comparisons:
+    # Opening, shape and stage checks apply even to the stock quote. Only
+    # the selected encoding is issued or charged against the aggregate cap.
+    packed_comparisons = compact_comparisons or adaptive_comparisons
+    if packed_comparisons:
         projected = projected_dealer._quote_exact_session(graph_digest, stock_slots)
     else:
         projected = projected_dealer.admit_exact_session(
@@ -323,7 +340,7 @@ def prepare_wide_steps(
     if any(slot.method not in ("fss", "hybrid_tree") or type(slot.shape) is not tuple for slot in stock_slots):
         raise SharedMPCError("split-byte session requires stock FSS or carry-tree slots")
     wide_slots = tuple(slot for slot in stock_slots if slot.bits == _SHIFT)
-    if (not wide_slots and not compact_comparisons) or any(slot.low_bits != _LIMB for slot in wide_slots):
+    if (not wide_slots and not packed_comparisons) or any(slot.low_bits != _LIMB for slot in wide_slots):
         raise SharedMPCError("split-byte session requires a 16-bit slot with 8-bit limbs")
     narrow_slots = tuple(slot for slot in stock_slots if slot.bits != _SHIFT)
     core_elements = sum(_bounded_elements(_shape(shape), 1_048_576) for shape in core.values())
@@ -365,6 +382,18 @@ def prepare_wide_steps(
         direct, compact, packed = _compact_short_floors(
             narrow_slots, wide_keys * _KEY_BYTES, min(projected.per_party_key_bytes // 2, max_key_bytes_per_party),
         )
+    if adaptive_comparisons:
+        tree_slots = tuple(slot for slot in narrow_slots if slot.method == "hybrid_tree")
+        tree_quote = projected_dealer._quote_exact_session(graph_digest, tree_slots) if tree_slots else None
+        direct, compact, packed = allocate_short_floors(
+            tuple(slot for slot in narrow_slots if slot.method == "fss"),
+            reserved_key_bytes=wide_keys * _KEY_BYTES + (tree_quote.per_party_key_bytes if tree_quote else 0),
+            reserved_body_bytes=(wide_elements * _WIDE_BYTES + 24 * core_elements
+                                 + (tree_quote.per_party_material_body_bytes if tree_quote else 0)),
+            max_key_bytes=max_key_bytes_per_party,
+            max_body_bytes=max_material_body_bytes_per_party,
+        )
+    if packed_comparisons:
         narrow_slots = tuple(s for s in narrow_slots if s.operation_id not in direct)
         for slot in stock_slots:
             lanes = prod(slot.shape)
@@ -414,7 +443,7 @@ def prepare_wide_steps(
     manifest = ["pllm.wide-reference-schedule.v2", WIDE_TRUNCATION_METHOD, projected.schedule_digest,
                 [(len(slots), sorted(products.items())) for slots, products in stages],
                 opened_element_budget, _DIRECT, sorted(direct - compact)]
-    if compact_comparisons:
+    if packed_comparisons:
         manifest.extend([_COMPACT, sorted(compact), _PACKED, sorted(packed)])
     canonical = json.dumps(manifest, separators=(",", ":")).encode()
     digest = hashlib.sha256(canonical).hexdigest()
