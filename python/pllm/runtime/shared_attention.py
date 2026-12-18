@@ -108,6 +108,11 @@ def _validate_reciprocal_method(method: str, iterations: int) -> None:
         raise ValueError("attention reciprocal lookup requires four Newton refinements")
 
 
+def _validate_score_method(method: str) -> None:
+    if method not in ("standard", "zero_square"):
+        raise ValueError("attention score method is unsupported")
+
+
 @dataclass(frozen=True, slots=True)
 class _ScoreBounds:
     raw: int
@@ -128,6 +133,16 @@ class _ScoreBounds:
         half_square = (square // scale + 1) * (scale // 2)
         exponential = scale + score + half_square // scale + 1
         return cls(raw, coefficient, scaled, score, square, half_square, exponential)
+
+    def require_zero_square(self, scale: int) -> None:
+        for bound in (self.raw, self.scaled, self.square, self.half_square):
+            check_signed_gap(bound)
+        if self.score > scale // 2:
+            raise SharedMPCError("attention score bound exceeds polynomial approximation range")
+        # Both exact schedules compute floor(score**2 / (2*S)).
+        # Keep the existing conservative bounds for all remaining arithmetic.
+        if self.square >= 2 * scale:
+            raise SharedMPCError("attention zero_square requires a square bound strictly below 2*S")
 
     def lookup(
         self, *, batch: int, heads: int, query_tokens: int, key_tokens: int, width: int,
@@ -174,6 +189,7 @@ class NetworkSharedAttention:
         key_tile_size: int = 64,
         reduced_rounds: bool = False,
         reciprocal_method: str = "newton",
+        score_method: str = "standard",
     ) -> None:
         if scale < 2 or scale & (scale - 1):
             raise ValueError("attention scale must be a power of two of at least two")
@@ -188,6 +204,9 @@ class NetworkSharedAttention:
         if type(reduced_rounds) is not bool:
             raise ValueError("attention reduced_rounds must be a boolean")
         _validate_reciprocal_method(reciprocal_method, reciprocal_iterations)
+        _validate_score_method(score_method)
+        if score_method == "zero_square" and party.truncation_method == "probabilistic":
+            raise SharedMPCError("attention zero_square requires exact truncation")
         if reciprocal_method == "lookup" and party.truncation_method == "probabilistic":
             raise SharedMPCError("attention reciprocal lookup requires exact truncation")
         if reduced_rounds and party.truncation_method == "probabilistic":
@@ -200,6 +219,7 @@ class NetworkSharedAttention:
         self.key_tile_size = key_tile_size
         self.reduced_rounds = reduced_rounds
         self.reciprocal_method = reciprocal_method
+        self.score_method = score_method
 
     @staticmethod
     def _causal_mask(query_tokens: int, key_tokens: int) -> np.ndarray:
@@ -238,11 +258,15 @@ class NetworkSharedAttention:
         kv_heads = key.shape[1]
         if heads % kv_heads:
             raise SharedMPCError("query heads must be divisible by KV heads")
-        if self.reciprocal_method == "lookup" and any(
+        zero_square = self.score_method == "zero_square"
+        if (zero_square or self.reciprocal_method == "lookup") and any(
             type(bound) is not int for bound in (query_bound, key_bound, value_bound)
         ):
-            raise SharedMPCError("reciprocal lookup requires integer signed bounds")
+            method = "attention zero_square" if zero_square else "reciprocal lookup"
+            raise SharedMPCError(f"{method} requires integer signed bounds")
         bounds = _ScoreBounds.build(self.scale, width, query_bound, key_bound)
+        if zero_square:
+            bounds.require_zero_square(self.scale)
         lookup = None
         if self.reciprocal_method == "lookup":
             lookup = bounds.lookup(
@@ -303,31 +327,33 @@ class NetworkSharedAttention:
         mask = self._causal_mask(query_tokens, key_tokens)[None, None, :, :]
         scores = runtime.mul_public_tensor(scores, mask, f"{self.prefix}.causal_score")
 
-        score_square = await self.party.multiply(scores, scores, f"{self.prefix}.square")
-        if _fuse_half_square(bits, self.reduced_rounds):
-            # floor(floor(square / S) / 2) = floor(square / (2*S)).
-            check_signed_gap(bounds.half_square)
-            half_square = await self.party.truncate(
-                score_square, f"{self.prefix}.half_truncate",
-                bits=bits + 1, signed_bound=bounds.square,
-            )
-            half_square = runtime.reinterpret_scale(
-                half_square, self.scale, f"{self.prefix}.half_scaled"
-            )
-        else:
-            score_square = await self.party.truncate(
-                score_square, f"{self.prefix}.square_truncate", bits=bits, signed_bound=bounds.square,
-            )
-            half_square = runtime.mul_public(
-                score_square, self.scale // 2, f"{self.prefix}.half_square"
-            )
-            half_square = runtime.reinterpret_scale(
-                half_square, self.scale * self.scale, f"{self.prefix}.half_scaled"
-            )
-            half_square = await self.party.truncate(
-                half_square, f"{self.prefix}.half_truncate", bits=bits, signed_bound=bounds.half_square,
-            )
-        exponential = runtime.add(scores, half_square, f"{self.prefix}.exponential_terms")
+        exponential = scores
+        if not zero_square:
+            score_square = await self.party.multiply(scores, scores, f"{self.prefix}.square")
+            if _fuse_half_square(bits, self.reduced_rounds):
+                # floor(floor(square / S) / 2) = floor(square / (2*S)).
+                check_signed_gap(bounds.half_square)
+                half_square = await self.party.truncate(
+                    score_square, f"{self.prefix}.half_truncate",
+                    bits=bits + 1, signed_bound=bounds.square,
+                )
+                half_square = runtime.reinterpret_scale(
+                    half_square, self.scale, f"{self.prefix}.half_scaled"
+                )
+            else:
+                score_square = await self.party.truncate(
+                    score_square, f"{self.prefix}.square_truncate", bits=bits, signed_bound=bounds.square,
+                )
+                half_square = runtime.mul_public(
+                    score_square, self.scale // 2, f"{self.prefix}.half_square"
+                )
+                half_square = runtime.reinterpret_scale(
+                    half_square, self.scale * self.scale, f"{self.prefix}.half_scaled"
+                )
+                half_square = await self.party.truncate(
+                    half_square, f"{self.prefix}.half_truncate", bits=bits, signed_bound=bounds.half_square,
+                )
+            exponential = runtime.add(scores, half_square, f"{self.prefix}.exponential_terms")
         exponential = runtime.add_public(
             exponential, mask * self.scale, f"{self.prefix}.exponential"
         )
@@ -471,6 +497,7 @@ class SharedKVAttentionPlan:
     key_tile_size: int = 64
     reduced_rounds: bool = False
     reciprocal_method: str = "newton"
+    score_method: str = field(default="standard", kw_only=True)
 
     def __post_init__(self) -> None:
         if (
@@ -488,6 +515,7 @@ class SharedKVAttentionPlan:
         ):
             raise ValueError("shared KV attention schedule is invalid")
         _validate_reciprocal_method(self.reciprocal_method, self.reciprocal_iterations)
+        _validate_score_method(self.score_method)
 
     def operations(
         self, prefix: str, *, batch: int, query_tokens: int, key_tokens: int,
@@ -495,8 +523,8 @@ class SharedKVAttentionPlan:
     ) -> tuple[SharedAttentionOperation, ...]:
         """Preparation slots before backend expansion.
 
-        Lookup requires the bound on the current hidden rows. For varying
-        bounds, also pass the maximum bound across the cached and current rows.
+        Lookup and zero_square require the public bound on current hidden rows.
+        For varying bounds, also pass the maximum across cached and current rows.
         """
         if not prefix or min(batch, query_tokens) <= 0 or not (
             query_tokens <= key_tokens <= self.probability_scale
@@ -508,19 +536,25 @@ class SharedKVAttentionPlan:
         bits, probability_bits = self.scale.bit_length() - 1, self.probability_scale.bit_length() - 1
         projection_bits = self.projection.scale.bit_length() - 1
         lookup = None
-        if self.reciprocal_method == "lookup":
+        zero_square = self.score_method == "zero_square"
+        if zero_square or self.reciprocal_method == "lookup":
             if kv_hidden_bound is None:
                 kv_hidden_bound = hidden_bound
             if (type(hidden_bound) is not int or type(kv_hidden_bound) is not int
                     or not 0 < hidden_bound <= kv_hidden_bound):
-                raise SharedMPCError("reciprocal lookup requires positive hidden and KV bounds")
+                method = "attention zero_square" if zero_square else "reciprocal lookup"
+                raise SharedMPCError(f"{method} requires positive hidden and KV bounds")
             query_bound = self.projection.output_bound(hidden_bound)
             kv_bound = self.projection.output_bound(kv_hidden_bound)
-            lookup = _ScoreBounds.build(self.scale, self.width, query_bound, kv_bound).lookup(
-                batch=batch, heads=self.query_heads, query_tokens=query_tokens, key_tokens=key_tokens,
-                width=self.width, key_tile_size=self.key_tile_size, scale=self.scale,
-                probability_scale=self.probability_scale, value_bound=kv_bound,
-            )
+            bounds = _ScoreBounds.build(self.scale, self.width, query_bound, kv_bound)
+            if zero_square:
+                bounds.require_zero_square(self.scale)
+            if self.reciprocal_method == "lookup":
+                lookup = bounds.lookup(
+                    batch=batch, heads=self.query_heads, query_tokens=query_tokens, key_tokens=key_tokens,
+                    width=self.width, key_tile_size=self.key_tile_size, scale=self.scale,
+                    probability_scale=self.probability_scale, value_bound=kv_bound,
+                )
         operations = []
         if projection_bits:
             operations.append(SharedAttentionOperation(
@@ -540,11 +574,12 @@ class SharedKVAttentionPlan:
             append(f"qk.{index}", tile)
         append("score_truncate", score, bits)
         append("scale_truncate", score, bits)
-        append("square", score)
-        fuse_half_square = _fuse_half_square(bits, self.reduced_rounds)
-        if not fuse_half_square:
-            append("square_truncate", score, bits)
-        append("half_truncate", score, bits + int(fuse_half_square))
+        if not zero_square:
+            append("square", score)
+            fuse_half_square = _fuse_half_square(bits, self.reduced_rounds)
+            if not fuse_half_square:
+                append("square_truncate", score, bits)
+            append("half_truncate", score, bits + int(fuse_half_square))
         if lookup is not None:
             if lookup.shape[-1]:
                 append("inverse_lookup", lookup.shape, lookup.bits)
@@ -589,6 +624,8 @@ class NetworkSharedKVAttention:
     ) -> None:
         if not prefix or not 1 <= maximum_tokens <= plan.probability_scale:
             raise ValueError("shared KV attention identity or capacity is invalid")
+        if plan.score_method == "zero_square" and party.truncation_method == "probabilistic":
+            raise SharedMPCError("attention zero_square requires exact truncation")
         if plan.reciprocal_method == "lookup" and party.truncation_method == "probabilistic":
             raise SharedMPCError("attention reciprocal lookup requires exact truncation")
         self.party = party
@@ -639,6 +676,7 @@ class NetworkSharedKVAttention:
             len(hidden.shape) != 3 or hidden.scale != plan.scale
             or hidden.shape[-1] != plan.projection.coefficients.shape[1]
             or hidden_bound <= 0
+            or (plan.score_method == "zero_square" and type(hidden_bound) is not int)
         ):
             raise SharedMPCError("shared KV attention input geometry or bound is invalid")
         batch, rows, _ = hidden.shape
@@ -678,6 +716,7 @@ class NetworkSharedKVAttention:
                 key_tile_size=plan.key_tile_size,
                 reduced_rounds=plan.reduced_rounds,
                 reciprocal_method=plan.reciprocal_method,
+                score_method=plan.score_method,
             )
             output = await attention.run(
                 query, *self._cache.tensors(),
