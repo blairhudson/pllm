@@ -5,9 +5,10 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .shared_attention_reuse import PREFIX_ROWS, PrefixAttentionRows
+from .shared_indexed import IndexedLookup
 from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor, _bounded_elements
 from .shared_party import SharedComputeParty
-from .shared_reciprocal import ReciprocalLookup, check_signed_gap
+from .shared_reciprocal import ReciprocalLookup, build_indexed_reciprocal, check_signed_gap
 from .shared_score_lookup import ScoreLookup
 from .shared_session import SessionStatus
 
@@ -104,9 +105,9 @@ def _fuse_half_square(bits: int, reduced_rounds: bool) -> bool:
 
 
 def _validate_reciprocal_method(method: str, iterations: int) -> None:
-    if method not in ("newton", "lookup"):
+    if method not in ("newton", "lookup", "indexed"):
         raise ValueError("attention reciprocal method is unsupported")
-    if method == "lookup" and iterations != 4:
+    if method != "newton" and iterations != 4:
         raise ValueError("attention reciprocal lookup requires four Newton refinements")
 
 
@@ -152,8 +153,8 @@ class _ScoreBounds:
     def lookup(
         self, *, batch: int, heads: int, query_tokens: int, key_tokens: int, width: int,
         key_tile_size: int, scale: int, probability_scale: int, value_bound: int,
-        prefix_rows: PrefixAttentionRows | None = None,
-    ) -> ReciprocalLookup:
+        prefix_rows: PrefixAttentionRows | None = None, indexed_operation_id: str | None = None,
+    ) -> ReciprocalLookup | IndexedLookup:
         if prefix_rows is not None:
             # Certify the original two-lane envelope, including the public
             # Newton initializer at key_tokens - 1 and all admission limits.
@@ -178,11 +179,16 @@ class _ScoreBounds:
         # the original and fused half-square schedules.
         low = ((-self.raw // scale) * self.coefficient) // scale
         high = ((self.raw // scale) * self.coefficient) // scale
-        lookup = ReciprocalLookup.build(
+        certificate = dict(
             batch=batch, heads=heads, query_tokens=query_tokens, key_tokens=key_tokens,
             scale=scale, probability_scale=probability_scale, exponential_bound=self.exponential,
             offset_min=low + low**2 // (2 * scale), offset_max=high + high**2 // (2 * scale),
         )
+        if indexed_operation_id is not None:
+            return build_indexed_reciprocal(
+                operation_id=indexed_operation_id, reuse_attention=prefix_rows is not None, **certificate,
+            )
+        lookup = ReciprocalLookup.build(**certificate)
         return lookup if prefix_rows is None else prefix_rows.reciprocal(lookup)
 
 
@@ -234,7 +240,7 @@ class NetworkSharedAttention:
         _validate_score_method(score_method)
         if score_method != "standard" and party.truncation_method == "probabilistic":
             raise SharedMPCError(f"attention {score_method} requires exact truncation")
-        if reciprocal_method == "lookup" and party.truncation_method == "probabilistic":
+        if reciprocal_method != "newton" and party.truncation_method == "probabilistic":
             raise SharedMPCError("attention reciprocal lookup requires exact truncation")
         if reduced_rounds and party.truncation_method == "probabilistic":
             raise SharedMPCError("reduced-round attention requires exact truncation")
@@ -294,7 +300,7 @@ class NetworkSharedAttention:
         if heads % kv_heads:
             raise SharedMPCError("query heads must be divisible by KV heads")
         zero_square = self.score_method == "zero_square"
-        if (self.score_method != "standard" or self.reciprocal_method == "lookup") and any(
+        if (self.score_method != "standard" or self.reciprocal_method != "newton") and any(
             type(bound) is not int for bound in (query_bound, key_bound, value_bound)
         ):
             method = f"attention {self.score_method}" if self.score_method != "standard" else "reciprocal lookup"
@@ -309,13 +315,17 @@ class NetworkSharedAttention:
             )
             score_table.check_peer(self.party, prefix=self.prefix)
         lookup = None
-        if self.reciprocal_method == "lookup":
+        if self.reciprocal_method != "newton":
             lookup = bounds.lookup(
                 batch=batch, heads=heads, query_tokens=query_tokens, key_tokens=key_tokens, width=width,
                 key_tile_size=self.key_tile_size, scale=self.scale, probability_scale=self.probability_scale,
                 value_bound=value_bound, prefix_rows=prefix_rows,
+                indexed_operation_id=f"{self.prefix}.inverse_indexed" if self.reciprocal_method == "indexed" else None,
             )
-            lookup.check_peer(self.party, f"{self.prefix}.inverse_lookup")
+            if isinstance(lookup, IndexedLookup):
+                self.party.check_indexed_lookup(lookup)
+            else:
+                lookup.check_peer(self.party, f"{self.prefix}.inverse_lookup")
         if heads != kv_heads:
             repeats = heads // kv_heads
             key = _local_tensor(
@@ -420,7 +430,7 @@ class NetworkSharedAttention:
 
     async def _weighted_sum(
         self, exponential: SharedTensor, value: SharedTensor, bounds: _ScoreBounds,
-        value_bound: int, lookup: ReciprocalLookup | None, *, prefix_rows: PrefixAttentionRows | None,
+        value_bound: int, lookup: ReciprocalLookup | IndexedLookup | None, *, prefix_rows: PrefixAttentionRows | None,
     ) -> SharedTensor:
         runtime = self.party.runtime
         bits = self.scale.bit_length() - 1
@@ -431,6 +441,8 @@ class NetworkSharedAttention:
             inverse = await self._newton_inverse(
                 denominator, bounds.exponential * key_tokens, key_tokens, prefix_rows=prefix_rows,
             )
+        elif isinstance(lookup, IndexedLookup):
+            inverse = await self.party.lookup_indexed(denominator, lookup)
         else:
             inverse = await lookup.evaluate(self.party, denominator, prefix=self.prefix)
         inverse_bound = 2 * self.probability_scale + 2
@@ -553,7 +565,8 @@ class NetworkSharedAttention:
 class SharedAttentionOperation:
     operation_id: str
     shape: tuple[int, ...]
-    shift: int = 0  # Zero means a Beaver multiplication.
+    shift: int = 0  # Zero without an indexed table means a Beaver multiplication.
+    indexed: IndexedLookup | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -597,7 +610,7 @@ class SharedKVAttentionPlan:
     ) -> tuple[SharedAttentionOperation, ...]:
         """Preparation slots before backend expansion.
 
-        Lookup and zero_square require the public bound on current hidden rows.
+        Lookup, indexed and zero_square require the public bound on current hidden rows.
         For varying bounds, also pass the maximum across cached and current rows.
         """
         if not prefix or min(batch, query_tokens) <= 0 or not (
@@ -616,7 +629,7 @@ class SharedKVAttentionPlan:
         projection_bits = self.projection.scale.bit_length() - 1
         lookup = None
         zero_square = self.score_method == "zero_square"
-        if self.score_method != "standard" or self.reciprocal_method == "lookup":
+        if self.score_method != "standard" or self.reciprocal_method != "newton":
             if kv_hidden_bound is None:
                 kv_hidden_bound = hidden_bound
             if (type(hidden_bound) is not int or type(kv_hidden_bound) is not int
@@ -628,11 +641,14 @@ class SharedKVAttentionPlan:
             bounds = _ScoreBounds.build(self.scale, self.width, query_bound, kv_bound)
             if zero_square:
                 bounds.require_zero_square(self.scale)
-            if self.reciprocal_method == "lookup":
+            if self.reciprocal_method != "newton":
                 lookup = bounds.lookup(
                     batch=batch, heads=self.query_heads, query_tokens=query_tokens, key_tokens=key_tokens,
                     width=self.width, key_tile_size=self.key_tile_size, scale=self.scale,
                     probability_scale=self.probability_scale, value_bound=kv_bound, prefix_rows=prefix_rows,
+                    indexed_operation_id=(
+                        f"{base}.attention.inverse_indexed" if self.reciprocal_method == "indexed" else None
+                    ),
                 )
         operations = []
         if projection_bits:
@@ -666,7 +682,9 @@ class SharedKVAttentionPlan:
             if not fuse_half_square:
                 append("square_truncate", score, bits)
             append("half_truncate", score, bits + int(fuse_half_square))
-        if lookup is not None:
+        if isinstance(lookup, IndexedLookup):
+            operations.append(SharedAttentionOperation(lookup.operation_id, lookup.shape, indexed=lookup))
+        elif lookup is not None:
             if lookup.shape[-1]:
                 append("inverse_lookup", lookup.shape, lookup.bits)
         else:
@@ -712,7 +730,7 @@ class NetworkSharedKVAttention:
             raise ValueError("shared KV attention identity or capacity is invalid")
         if plan.score_method != "standard" and party.truncation_method == "probabilistic":
             raise SharedMPCError(f"attention {plan.score_method} requires exact truncation")
-        if plan.reciprocal_method == "lookup" and party.truncation_method == "probabilistic":
+        if plan.reciprocal_method != "newton" and party.truncation_method == "probabilistic":
             raise SharedMPCError("attention reciprocal lookup requires exact truncation")
         self.party = party
         self.plan = plan
@@ -762,7 +780,8 @@ class NetworkSharedKVAttention:
             len(hidden.shape) != 3 or hidden.scale != plan.scale
             or hidden.shape[-1] != plan.projection.coefficients.shape[1]
             or hidden_bound <= 0
-            or (plan.score_method != "standard" and type(hidden_bound) is not int)
+            or ((plan.score_method != "standard" or plan.reciprocal_method != "newton")
+                and type(hidden_bound) is not int)
         ):
             raise SharedMPCError("shared KV attention input geometry or bound is invalid")
         batch, rows, _ = hidden.shape

@@ -8,13 +8,16 @@ from math import ceil, log2, prod
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
-from typing import Any, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Protocol, Sequence
 
 import msgpack
 import numpy as np
 
 from pllm.runtime.shared_carry import carry_tree_schedule
 from pllm.runtime.shared_dpf import PointKeyDealer, PointKeyShare
+
+if TYPE_CHECKING:
+    from .shared_indexed import IndexedPartyInventory
 
 
 class SharedMPCError(RuntimeError):
@@ -647,6 +650,7 @@ class PreprocessingSource(Protocol):
     session_id: str
     party: int
     exact_admission: ExactSessionAdmission | None
+    indexed: IndexedPartyInventory | None
 
     def take_multiplication(
         self,
@@ -742,6 +746,9 @@ class PartyRuntime:
                 raise SharedMPCError("shared tensor shapes do not match")
             if value.scale != scale:
                 raise SharedMPCError("shared tensor scales do not match")
+
+    def burn_indexed_lookup(self, operation_id: str) -> None:
+        self._burn_ledger.burn(self.session_id, self.party, "indexed lookup", operation_id)
 
     def add(self, left: SharedTensor, right: SharedTensor, tensor_id: str) -> SharedTensor:
         self._check(left, right)

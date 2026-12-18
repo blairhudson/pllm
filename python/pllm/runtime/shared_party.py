@@ -9,6 +9,7 @@ import numpy as np
 from .shared_carry import carry_tree_schedule
 from .shared_dpf import DpfReferenceError, pack_bit_shares, unpack_bit_shares
 from .shared_dpf_native import prepare_point_keys
+from .shared_indexed import IndexedLookup, IndexedPartyInventory
 from .shared_mlp import SharedMLPWeights
 from .shared_mpc import (
     BeaverTripleShare,
@@ -25,7 +26,7 @@ from .shared_mpc import (
     ValueOpeningFrame,
     ring_opening_payload_bytes,
 )
-from .shared_session import SharedPeerConnection
+from .shared_session import SessionStatus, SharedPeerConnection
 
 
 class LocalPreprocessingInventory(PreprocessingSource):
@@ -48,7 +49,19 @@ class LocalPreprocessingInventory(PreprocessingSource):
         self._max_fss_key_bytes = max_fss_key_bytes
         self._cancelled = False
         self.exact_admission: ExactSessionAdmission | None = None
+        self.indexed: IndexedPartyInventory | None = None
         self._tree_slots: set[str] = set()
+
+    def _bind_indexed(self, indexed: IndexedPartyInventory) -> None:
+        admission = self.exact_admission
+        if (
+            self._cancelled or self.indexed is not None or admission is None
+            or (indexed.session_id, indexed.party) != (self.session_id, self.party)
+            or indexed.graph_digest != admission.graph_digest or indexed.schedule_digest != admission.schedule_digest
+        ):
+            raise SharedMPCError("indexed lookup material does not match party admission")
+        self.capacity += indexed.remaining
+        self.indexed = indexed
 
     def add_triple(self, operation_id: str, triple: BeaverTripleShare) -> None:
         self._require_space(operation_id)
@@ -224,6 +237,8 @@ class LocalPreprocessingInventory(PreprocessingSource):
                 raise SharedMPCError("exact truncation comparison material is incomplete")
 
     def cancel(self) -> None:
+        if self.indexed is not None:
+            self.indexed.cancel()
         self._triples.clear()
         self._masks.clear()
         self._exact_masks.clear()
@@ -236,7 +251,8 @@ class LocalPreprocessingInventory(PreprocessingSource):
 
     @property
     def remaining(self) -> int:
-        return len(self._triples) + len(self._masks) + len(self._exact_masks) + len(self._fss_masks)
+        indexed = self.indexed.remaining if self.indexed is not None else 0
+        return len(self._triples) + len(self._masks) + len(self._exact_masks) + len(self._fss_masks) + indexed
 
     def _require_space(self, operation_id: str) -> None:
         if self._cancelled:
@@ -302,6 +318,70 @@ class SharedComputeParty:
         self.preprocessing = preprocessing
         self.max_opening_elements = max_opening_elements
         self.truncation_method = truncation
+
+    def check_indexed_lookup(self, slot: IndexedLookup) -> IndexedPartyInventory:
+        runtime, peer = self.runtime, self.peer
+        source = self.preprocessing.indexed
+        if (
+            self.truncation_method == "probabilistic" or source is None
+            or (source.session_id, source.party) != (runtime.session_id, runtime.party)
+            or source.graph_digest != peer.state.commitment.graph_fingerprint
+            or source.schedule_digest != peer.state.commitment.schedule_digest
+        ):
+            raise SharedMPCError("indexed lookup lacks a peer-bound party inventory")
+        if (
+            slot.elements > self.max_opening_elements
+            or ring_opening_payload_bytes(
+                runtime.session_id, slot.operation_id, runtime.party, slot.shape, multiply=False,
+            ) > peer.max_payload_bytes
+        ):
+            raise SharedMPCError("indexed lookup exceeds peer opening limit")
+        source.check(slot)
+        return source
+
+    async def lookup_indexed(self, value: SharedTensor, slot: IndexedLookup) -> SharedTensor:
+        """Exchange only an index masked in each public row's power-of-two domain."""
+        runtime, peer = self.runtime, self.peer
+        try:
+            runtime._check(value)
+            if (value.shape, value.scale) != (slot.shape, slot.input_scale):
+                raise SharedMPCError("indexed lookup input differs from admitted geometry or scale")
+            source = self.check_indexed_lookup(slot)
+            await peer.handshake()
+            share = source.take(slot)
+            runtime.burn_indexed_lookup(slot.operation_id)
+            masks = np.array([row.domain - 1 for row in slot.rows], dtype=np.uint64)[:, None]
+            local = (value.values + share.shift) & masks
+            if runtime.party == 0:
+                origins = np.array([row.origin for row in slot.rows], dtype=np.int64)[:, None].view(np.uint64)
+                local = (local - origins) & masks
+            frame = ValueOpeningFrame(runtime.session_id, slot.operation_id, runtime.party, local)
+            payload = frame.pack()
+            runtime.stats.uploaded_bytes += len(payload)
+            remote = await peer.exchange("lookup.indexed.open", slot.operation_id, payload)
+            source.require_active()
+            if peer.state.status is not SessionStatus.ACTIVE:
+                raise SharedMPCError("indexed lookup peer session is inactive")
+            opening = ValueOpeningFrame.unpack(remote, max_elements=self.max_opening_elements)
+            if (
+                (opening.session_id, opening.operation_id, opening.party, opening.value.shape)
+                != (runtime.session_id, slot.operation_id, 1 - runtime.party, slot.shape)
+                or np.any(opening.value > masks)
+            ):
+                raise SharedMPCError("indexed lookup opening differs from admitted geometry or domain")
+            index = (local + opening.value) & masks
+            result = np.stack([
+                np.take_along_axis(table, index[:, :, row].astype(np.intp), axis=-1)
+                for row, table in enumerate(share.tables)
+            ], axis=2)
+            runtime.stats.opened_elements += slot.elements
+            runtime.stats.downloaded_bytes += len(remote)
+            return SharedTensor(runtime.session_id, f"{slot.operation_id}.result", runtime.party,
+                                result, slot.output_scale)
+        except BaseException as exc:
+            self.preprocessing.cancel()
+            peer.state.abort(f"shared indexed lookup failed: {type(exc).__name__}")
+            raise
 
     async def multiply(
         self,
