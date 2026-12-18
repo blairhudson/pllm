@@ -28,6 +28,7 @@ class SharedLayerPlan:
     tight_attention_bound: bool = False
     bounded_probability_mass: bool = False
     reuse_attention: bool = False
+    compact_norm_staircase: bool = False
 
     def __post_init__(self):
         a = self.attention
@@ -53,12 +54,16 @@ class SharedLayerPlan:
             raise SharedMPCError("bounded probability mass exceeds its fixed-point domain")
         if type(self.reuse_attention) is not bool:
             raise SharedMPCError("reuse_attention must be a boolean")
+        if type(self.compact_norm_staircase) is not bool or (self.compact_norm_staircase and not self.staircase_norm):
+            raise SharedMPCError("compact RMSNorm staircase requires staircase normalization")
 
     @property
     def bounds(self) -> tuple[int, int, int, int]:
         a = self.attention
         if self.tight_attention_bound:
-            normalized = self.before_attention.staircase_output_bound(self.input_bound)
+            normalized = self.before_attention.staircase_output_bound(
+                self.input_bound, compact_staircase=self.compact_norm_staircase,
+            )
         else:
             first = self.before_attention.bounds(self.input_bound, refine_inverse=True)
             normalized = first.weight_product // a.scale + 1
@@ -100,6 +105,7 @@ class SharedLayerPlan:
         def norm(name, approximation, bound):
             floors.extend(approximation.exact_truncation_schedule(
                 shape, bound, prefix=name, refine_inverse=True, staircase=self.staircase_norm,
+                compact_staircase=self.compact_norm_staircase,
             ))
             products[f"{name}.square"] = products[f"{name}.normalize"] = shape
             if not self.staircase_norm:
@@ -195,6 +201,7 @@ class NetworkSharedLayer:
             x = await NetworkSharedRMSNorm(
                 party, plan.before_attention, prefix=f"{base}.pre", refine_inverse=True,
                 staircase=plan.staircase_norm,
+                compact_staircase=plan.compact_norm_staircase,
             ).run(hidden, signed_bound=plan.input_bound)
             heads = await self.attention.run(x, position=position, hidden_bound=normalized)
             merged = SharedTensor(
@@ -209,6 +216,7 @@ class NetworkSharedLayer:
             x = await NetworkSharedRMSNorm(
                 party, plan.before_mlp, prefix=f"{base}.post", refine_inverse=True,
                 staircase=plan.staircase_norm,
+                compact_staircase=plan.compact_norm_staircase,
             ).run(skip, signed_bound=residual)
             delta = await NetworkSharedMLP(party, plan.mlp, prefix=f"{base}.mlp").run(
                 x, hidden_bound=mlp_bound, batch_gate_up=plan.batch_gate_up,
