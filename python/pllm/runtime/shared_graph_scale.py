@@ -141,7 +141,8 @@ def quote_binary_graph_scale(
                 short.append(slot)
                 continue
             costs.append((slot.operation_id, cost))
-        costs.extend((s.operation_id, _Cost(s.elements, s.key_bytes, s.body_bytes, 1, s.elements)) for s in lookups)
+        costs.extend((s.operation_id, _Cost(s.elements, s.key_bytes, s.body_bytes, s.exchanges, s.elements))
+                     for s in lookups)
         fixed.append(costs)
 
     options = {slot.operation_id: _encodings(slot, policy) for slot in short}
@@ -166,6 +167,7 @@ def quote_binary_graph_scale(
         minimum_key=baseline,
         lookup_key_bytes=sum(slot.key_bytes for step in lookup_stages for slot in step),
         lookup_body_bytes=sum(slot.body_bytes for step in lookup_stages for slot in step),
+        lookup_conversion_bits=sum(slot.conversion_bits for step in lookup_stages for slot in step),
     )
     if binding:
         return result

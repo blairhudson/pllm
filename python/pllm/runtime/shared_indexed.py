@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from math import prod
 from threading import Lock
+from typing import ClassVar
 
 import numpy as np
 
@@ -59,6 +60,8 @@ class IndexedLookup:
     output_scale: int
     rows: tuple[IndexedTableRow, ...]
     fingerprint: str = field(init=False)
+    exchanges: ClassVar[int] = 1
+    conversion_bits: ClassVar[int] = 0
 
     def __post_init__(self) -> None:
         shape = _shape(self.shape)
@@ -81,6 +84,13 @@ class IndexedLookup:
         return prod(self.shape)
 
     @property
+    def output_shape(self) -> tuple[int, int, int, int]:
+        return self.shape
+
+    def _row_columns(self, ordinal: int) -> tuple[IndexedTableRow, ...]:
+        return (self.rows[ordinal],)
+
+    @property
     def key_bytes(self) -> int:
         return 8 * prod(self.shape[:2]) * sum(row.domain for row in self.rows)
 
@@ -91,50 +101,75 @@ class IndexedLookup:
 
 @dataclass(frozen=True, slots=True)
 class IntervalIndexedLookup(IndexedLookup):
-    """Opt-in cyclic rows: use the existing interval key only where it is smaller."""
+    """Evaluate public scalar or vector functions of one masked index per row."""
 
-    _changes: tuple[tuple[tuple[int, int], ...] | None, ...] = field(init=False, repr=False)
+    additional_columns: tuple[tuple[IndexedTableRow, ...], ...] = field(default=(), kw_only=True)
+    _changes: tuple[tuple[tuple[tuple[int, int], ...], ...] | None, ...] = field(init=False, repr=False)
 
     @classmethod
     def from_dense(cls, slot: IndexedLookup) -> IntervalIndexedLookup:
+        if isinstance(slot, cls):
+            return slot
         return cls(slot.operation_id, slot.shape, slot.input_scale, slot.output_scale, slot.rows)
 
     def __post_init__(self) -> None:
         IndexedLookup.__post_init__(self)
+        if (type(self.additional_columns) is not tuple or len(self.additional_columns) > 31
+                or any(type(column) is not tuple or len(column) != len(self.rows)
+                       for column in self.additional_columns)):
+            raise SharedMPCError("indexed interval vector columns are invalid")
+        for ordinal, row in enumerate(self.rows):
+            if any(not isinstance(extra, IndexedTableRow) or extra.origin != row.origin
+                   or len(extra.values) != len(row.values) for extra in self._row_columns(ordinal)[1:]):
+                raise SharedMPCError("indexed interval vector columns have mismatched domains")
         changes = []
-        for row in self.rows:
+        width = self.output_shape[-1]
+        for ordinal, row in enumerate(self.rows):
             bits = row.domain.bit_length() - 1
-            if not bits or interval_key_bytes(bits) >= 8 * row.domain:
+            if not bits or interval_key_bytes(bits) >= 8 * row.domain * width:
                 changes.append(None)
                 continue
-            # Encode adjacent differences of the entire cyclic row, including
-            # the transition to zero padding. The interval adapter handles wrap.
-            padded = row.values + (0,) * (row.domain - len(row.values))
-            changes.append(tuple(
-                (offset, (current - previous) % RING)
-                for offset, (previous, current) in enumerate(zip(padded, padded[1:]), start=1)
-                if current != previous
-            ))
+            changes.append(tuple(_cyclic_changes(column) for column in self._row_columns(ordinal)))
         object.__setattr__(self, "_changes", tuple(changes))
-        object.__setattr__(self, "fingerprint", _digest([
+        identity = [
             "pllm.cyclic-interval-table.v1", self.fingerprint,
             [change is not None for change in changes],
-        ]))
+        ]
+        if self.additional_columns:
+            identity.extend(("vector", [[row.values for row in column] for column in self.additional_columns]))
+        object.__setattr__(self, "fingerprint", _digest(identity))
+
+    @property
+    def output_shape(self) -> tuple[int, int, int, int]:
+        return (*self.shape[:-1], 1 + len(self.additional_columns))
+
+    def _row_columns(self, ordinal: int) -> tuple[IndexedTableRow, ...]:
+        return (self.rows[ordinal], *(column[ordinal] for column in self.additional_columns))
 
     @property
     def key_bytes(self) -> int:
         return prod(self.shape[:2]) * sum(
-            8 * row.domain if change is None else interval_key_bytes(row.domain.bit_length() - 1)
+            8 * row.domain * self.output_shape[-1] if change is None else interval_key_bytes(row.domain.bit_length() - 1)
             for row, change in zip(self.rows, self._changes, strict=True)
         )
 
     @property
     def evaluate_hmacs(self) -> int:
         return 3 * prod(self.shape[:2]) * sum(
-            (row.domain.bit_length() - 1) * (len(change) + 1)
+            (row.domain.bit_length() - 1) * sum(len(column) + 1 for column in change)
             for row, change in zip(self.rows, self._changes, strict=True)
             if change is not None
         )
+
+
+def _cyclic_changes(row: IndexedTableRow) -> tuple[tuple[int, int], ...]:
+    # Include the transition to zero padding. The interval adapter handles wrap.
+    padded = row.values + (0,) * (row.domain - len(row.values))
+    return tuple(
+        (offset, (current - previous) % RING)
+        for offset, (previous, current) in enumerate(zip(padded, padded[1:]), start=1)
+        if current != previous
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,14 +225,19 @@ class _IndexedShare:
         changes = slot._changes if isinstance(slot, IntervalIndexedLookup) else (None,) * len(slot.rows)
         result = []
         for ordinal, (row, body, change) in enumerate(zip(slot.rows, self.tables, changes, strict=True)):
-            queries = index[:, :, ordinal]
+            queries = index[:, :, ordinal, 0]
             if change is None:
-                result.append(np.take_along_axis(body, queries.astype(np.intp), axis=-1))
+                selected = np.take_along_axis(body, queries[..., None, None].astype(np.intp), axis=-1)
+                result.append(selected[..., 0])
             else:
-                last = row.values[-1] % RING if len(row.values) == row.domain else 0
-                result.append(evaluate_interval_batch(
-                    body, party, row.domain.bit_length() - 1, queries, change, last,
-                ).reshape(queries.shape))
+                outputs = []
+                for column, deltas in zip(slot._row_columns(ordinal), change, strict=True):
+                    last = column.values[-1] % RING if len(column.values) == row.domain else 0
+                    values = evaluate_interval_batch(
+                        body, party, row.domain.bit_length() - 1, queries, deltas, last,
+                    )
+                    outputs.append(values.reshape(queries.shape))
+                result.append(np.stack(outputs, axis=-1))
         return np.stack(result, axis=2)
 
     def pack(self) -> bytes:
@@ -220,7 +260,7 @@ class _IndexedShare:
         ):
             raise SharedMPCError("indexed interval shift differs from its admitted domain")
         tables = tuple(
-            words((*slot.shape[:2], row.domain)) if change is None else
+            words((*slot.shape[:2], slot.output_shape[-1], row.domain)) if change is None else
             bytes(take(prod(slot.shape[:2]) * interval_key_bytes(row.domain.bit_length() - 1)))
             for row, change in zip(slot.rows, changes, strict=True)
         )
@@ -316,12 +356,12 @@ def _issue_shares(slot: IndexedLookup, session_id: str) -> tuple[_IndexedShare, 
             tables_left.append(first)
             tables_right.append(second)
             continue
-        slots = _ring_array(row.values)
-        padded = np.zeros(row.domain, dtype=np.uint64)
-        padded[:len(slots)] = slots
-        columns = np.arange(row.domain, dtype=np.uint64)
-        shifted = padded[(columns - shift[:, :, index]) & np.uint64(row.domain - 1)]
-        first = _random_ring((*batch_heads, row.domain))
+        columns = slot._row_columns(index)
+        padded = np.zeros((len(columns), row.domain), dtype=np.uint64)
+        padded[:, :len(row.values)] = _ring_array([column.values for column in columns])
+        indices = (np.arange(row.domain, dtype=np.uint64) - shift[:, :, index]) & np.uint64(row.domain - 1)
+        shifted = padded[:, indices].transpose(1, 2, 0, 3)
+        first = _random_ring((*batch_heads, slot.output_shape[-1], row.domain))
         tables_left.append(first)
         tables_right.append(shifted - first)
     shares = []

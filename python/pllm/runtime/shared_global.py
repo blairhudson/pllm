@@ -46,7 +46,10 @@ class GlobalFloorSchedule:
 
         if type(wide_arithmetic) is not bool or (lookups is not None and len(lookups.stages) != len(stages)):
             raise SharedMPCError("invalid global floor stage options")
-        lookup_counts = tuple(map(len, lookups.stages)) if lookups is not None else (0,) * len(stages)
+        lookup_counts = (
+            tuple(sum(slot.exchanges for slot in step) for step in lookups.stages)
+            if lookups is not None else (0,) * len(stages)
+        )
         geometry = []
         for (slots, core), lookup_count in zip(stages, lookup_counts, strict=True):
             short = tuple(slot for slot in slots if slot.bits != _SHIFT and slot.method == "fss")

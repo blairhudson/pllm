@@ -159,7 +159,8 @@ class RMSNormApproximation:
         """Return exact floors and append any separately admitted typed lookup slots.
 
         Schedule the square product only when the square floor is present.
-        The indexed inverse includes the mean even with ``compact_staircase`` set.
+        Raw indexed methods fold the mean into their table. The mean-indexed
+        method schedules the exact reduced mean separately.
         """
         schedule, _, _, _, indexed = self._exact_plan(
             shape, signed_bound, prefix=prefix, refine_inverse=refine_inverse, staircase=staircase,
@@ -226,24 +227,25 @@ class RMSNormApproximation:
             # Certify the raw nonnegative sum before deriving the lookup range.
             # Keep the original calibration and signed-gap checks above.
             maximum_sum = shape[-1] * (bounds.square >> bits)
-            # The indexed inverse folds the original mean into the raw sum table.
-            table = self._inverse_staircase(maximum_sum, compact=compact_staircase and lookup_method is None)
+            mean_lookup = lookup_method == "inverse_mean_interval"
+            compact = mean_lookup or (compact_staircase and lookup_method is None)
+            table = self._inverse_staircase(maximum_sum, compact=compact)
             staircase_operations = []
             square_operations = operations[:1]
+            if table.thresholds and table.mean is not None and table.mean.bits:
+                mean = table.mean
+                staircase_operations.append((
+                    "staircase_mean_truncate", scalar, mean.bits, mean.product_bound,
+                ))
             if lookup_method is not None:
                 indexed = _NormLookups.compile(
                     shape, self.scale, signed_bound, prefix=prefix, method=lookup_method,
-                    maximum_sum=maximum_sum, thresholds=table.thresholds, differences=table.differences,
+                    index_bound=table.index_bound, thresholds=table.thresholds, differences=table.differences,
                     last=table.last,
                 )
                 if indexed.square is not None:
                     square_operations = []
             elif table.thresholds:
-                mean = table.mean
-                if mean is not None and mean.bits:
-                    staircase_operations.append((
-                        "staircase_mean_truncate", scalar, mean.bits, mean.product_bound,
-                    ))
                 comparison_shape = (*shape[:-1], len(table.thresholds))
                 _bounded_elements(comparison_shape, _STAIRCASE_MAX_ELEMENTS)
                 staircase_operations.append((
@@ -391,11 +393,8 @@ class NetworkSharedRMSNorm:
             bits=bits + 1, signed_bound=max(1, update_bound),
         )
 
-    async def _evaluate_staircase(self, total: SharedTensor, table: _InverseStaircase) -> SharedTensor:
+    async def _staircase_index(self, total: SharedTensor, table: _InverseStaircase) -> SharedTensor:
         runtime = self.party.runtime
-        if not table.thresholds:
-            zero = runtime.mul_public(total, 0, f"{self.prefix}.staircase_zero")
-            return runtime.add_public(zero, table.last, f"{self.prefix}.inverse")
         index = total
         if table.mean is not None:
             mean = table.mean
@@ -409,6 +408,14 @@ class NetworkSharedRMSNorm:
                     index, f"{self.prefix}.staircase_mean_truncate", bits=mean.bits,
                     signed_bound=mean.product_bound,
                 )
+        return index
+
+    async def _evaluate_staircase(self, total: SharedTensor, table: _InverseStaircase) -> SharedTensor:
+        runtime = self.party.runtime
+        if not table.thresholds:
+            zero = runtime.mul_public(total, 0, f"{self.prefix}.staircase_zero")
+            return runtime.add_public(zero, table.last, f"{self.prefix}.inverse")
+        index = await self._staircase_index(total, table)
         batch = runtime.broadcast_last(index, len(table.thresholds), f"{self.prefix}.staircase_sum")
         gaps = runtime.add_public(batch, [-t for t in table.thresholds], f"{self.prefix}.staircase_gaps")
         gaps = runtime.reinterpret_scale(gaps, 1 << table.bits, f"{self.prefix}.staircase_scaled")
@@ -507,7 +514,9 @@ class NetworkSharedRMSNorm:
             )
         total = runtime.sum_last(square, f"{self.prefix}.sum")
         if indexed is not None and indexed.inverse is not None:
-            inverse = await _evaluate_norm_lookup(self.party, total, indexed.inverse)
+            assert table is not None
+            index = await self._staircase_index(total, table)
+            inverse = await _evaluate_norm_lookup(self.party, index, indexed.inverse)
         elif table is None:
             inverse = await self._inverse(total, bounds)
         else:

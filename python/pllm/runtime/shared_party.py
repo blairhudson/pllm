@@ -11,7 +11,7 @@ from .shared_dpf import DpfReferenceError, pack_bit_shares, unpack_bit_shares
 from .shared_dpf_native import prepare_point_keys
 from .shared_indexed import IndexedLookup, IndexedPartyInventory
 from .shared_score_fusion import ScoreFusionInventory, ScoreFusionParty
-from .shared_mlp import SharedMLPWeights
+from .shared_mlp import PROJECTION_FUSIONS, SharedMLPWeights
 from .shared_mpc import (
     BeaverTripleShare,
     ExactSessionAdmission,
@@ -27,6 +27,8 @@ from .shared_mpc import (
     ValueOpeningFrame,
     ring_opening_payload_bytes,
 )
+from .shared_projection_reuse import GateProjectionReuse
+from .shared_round_schedule import ScheduledOpeningPeer
 from .shared_session import SessionStatus, SharedPeerConnection
 
 
@@ -270,6 +272,10 @@ class LocalPreprocessingInventory(PreprocessingSource):
         fused = self.fusion.remaining if self.fusion is not None else 0
         return len(self._triples) + len(self._masks) + len(self._exact_masks) + len(self._fss_masks) + indexed + fused
 
+    def require_active(self) -> None:
+        if self._cancelled:
+            raise SharedMPCError("preprocessing inventory was cancelled")
+
     def _require_space(self, operation_id: str) -> None:
         if self._cancelled:
             raise SharedMPCError("preprocessing inventory was cancelled")
@@ -391,6 +397,8 @@ class SharedComputeParty:
                 raise SharedMPCError("indexed lookup opening differs from admitted geometry or domain")
             index = (local + opening.value) & masks
             result = share.evaluate(slot, runtime.party, index)
+            if result.shape != slot.output_shape:
+                raise SharedMPCError("indexed lookup output differs from the admitted geometry")
             source.require_active()
             if peer.state.status is not SessionStatus.ACTIVE:
                 raise SharedMPCError("indexed lookup peer session is inactive")
@@ -409,6 +417,12 @@ class SharedComputeParty:
         right: SharedTensor,
         operation_id: str,
     ) -> SharedTensor:
+        if isinstance(self.peer, ScheduledOpeningPeer):
+            try:
+                self.peer.check_single(operation_id)
+            except BaseException:
+                self.preprocessing.cancel()
+                raise
         triple = self.preprocessing.take_multiplication(
             self.runtime.session_id,
             operation_id,
@@ -430,6 +444,55 @@ class SharedComputeParty:
             )
         except BaseException as exc:
             self.peer.state.abort(f"shared multiplication failed: {type(exc).__name__}")
+            raise
+
+    async def multiply_independent(
+        self,
+        operands: tuple[tuple[SharedTensor, SharedTensor, str], ...],
+    ) -> tuple[SharedTensor, ...]:
+        """Open already-ready products together, using one fresh triple per ID."""
+        peer, runtime = self.peer, self.runtime
+        stock = self.preprocessing
+        try:
+            if (not isinstance(peer, ScheduledOpeningPeer)
+                    or not isinstance(stock, LocalPreprocessingInventory)
+                    or self.truncation_method == "probabilistic"):
+                raise SharedMPCError("independent multiplication requires an exact local-inventory batch session")
+            peer.check_batch(tuple(name for _, _, name in operands))
+            stock.require_active()
+            if sum(left.values.size for left, _, _ in operands) > self.max_opening_elements:
+                raise SharedMPCError("independent multiplication exceeds peer opening bounds")
+            for left, right, name in operands:
+                runtime._check(left)
+                runtime._check(right)
+                if (
+                    left.shape != right.shape
+                    or ring_opening_payload_bytes(runtime.session_id, name, runtime.party, left.shape,
+                                                  multiply=True) > peer.max_payload_bytes
+                ):
+                    raise SharedMPCError("independent multiplication exceeds peer opening bounds")
+            await peer.handshake()
+            pending = []
+            for left, right, name in operands:
+                triple = stock.take_multiplication(runtime.session_id, name, left.shape, runtime.party)
+                if triple.triple_id != name:
+                    raise SharedMPCError("independent multiplication triple differs from its operation ID")
+                pending.append(runtime.begin_multiply(left, right, triple, name))
+            received = await peer.exchange_batch(tuple(
+                (opening.operation_id, opening.pack()) for _, opening in pending
+            ))
+            stock.require_active()
+            if peer.state.status is not SessionStatus.ACTIVE:
+                raise SharedMPCError("independent multiplication peer session is inactive")
+            # Decode all replies before any products can leave this batch.
+            remote = tuple(OpeningFrame.unpack(r, max_elements=self.max_opening_elements) for r in received)
+            return tuple(
+                runtime.finish_multiply(state, local, reply, f"{local.operation_id}.result")
+                for (state, local), reply in zip(pending, remote, strict=True)
+            )
+        except BaseException as exc:
+            self.preprocessing.cancel()
+            peer.state.abort(f"independent multiplication failed: {type(exc).__name__}")
             raise
 
     async def truncate(
@@ -757,15 +820,24 @@ class NetworkSharedMLP:
             if bounds.gate > scale:
                 raise SharedMPCError("quadratic SiLU is calibrated only for gate values in [-1, 1]")
             lookup = None
-            if gate_fusion is not None:
+            reuse = None
+            if gate_fusion in PROJECTION_FUSIONS:
+                reuse = GateProjectionReuse.compile(
+                    self.weights.gate_matrix, self.weights.up_matrix, hidden.shape,
+                    hidden_bound=hidden_bound, scale=scale, prefix=self.prefix,
+                    vector=gate_fusion == "projection_vector",
+                )
+                lookup = reuse.slot
+            elif gate_fusion is not None:
                 from .shared_gate_fusion import gate_activation_slot
 
                 lookup = gate_activation_slot(
                     self.weights.gate_matrix, hidden.shape, hidden_bound=hidden_bound,
                     scale=scale, prefix=self.prefix, method=gate_fusion,
                 )
+            if lookup is not None:
                 self.party.check_indexed_lookup(lookup)
-            return await self._run(hidden, bounds, batch_gate_up=batch_gate_up, lookup=lookup)
+            return await self._run(hidden, bounds, batch_gate_up=batch_gate_up, lookup=lookup, reuse=reuse)
         except BaseException as exc:
             if gate_fusion is not None:
                 self.party.preprocessing.cancel()
@@ -774,10 +846,12 @@ class NetworkSharedMLP:
 
     async def _run(
         self, hidden: SharedTensor, bounds: SharedMLPBounds, *, batch_gate_up: bool,
-        lookup: IndexedLookup | None,
+        lookup: IndexedLookup | None, reuse: GateProjectionReuse | None = None,
     ) -> SharedTensor:
         scale, hidden_bound = hidden.scale, bounds.hidden
-        if batch_gate_up:
+        if reuse is not None:
+            activation, up = await self._reuse_projection(hidden, bounds, reuse)
+        elif batch_gate_up:
             matrix = PublicQuantizedMatrix.stack((self.weights.gate_matrix, self.weights.up_matrix))
             combined, bound = await self.party.quantized_linear(
                 hidden, matrix, f"{self.prefix}.gate_up_quantize", signed_bound=hidden_bound,
@@ -800,13 +874,14 @@ class NetworkSharedMLP:
             )
             if gate_bound != bounds.gate or up_bound != bounds.up:
                 raise SharedMPCError("network shared MLP quantization bound mismatch")
-        if lookup is None:
-            activation = await self._activate(gate, bounds)
-        else:
-            indexed = SharedTensor(gate.session_id, gate.tensor_id, gate.party, gate.values.reshape(lookup.shape), scale)
-            result = await self.party.lookup_indexed(indexed, lookup)
-            activation = SharedTensor(result.session_id, result.tensor_id, result.party,
-                                      result.values.reshape(gate.shape), result.scale)
+        if reuse is None:
+            if lookup is None:
+                activation = await self._activate(gate, bounds)
+            else:
+                indexed = SharedTensor(gate.session_id, gate.tensor_id, gate.party, gate.values.reshape(lookup.shape), scale)
+                result = await self.party.lookup_indexed(indexed, lookup)
+                activation = SharedTensor(result.session_id, result.tensor_id, result.party,
+                                          result.values.reshape(gate.shape), result.scale)
         product = await self.party.multiply(activation, up, f"{self.prefix}.gate_product")
         product = await self.party.truncate(
             product,
@@ -823,6 +898,33 @@ class NetworkSharedMLP:
         if output_bound != bounds.output:
             raise SharedMPCError("network shared MLP output bound mismatch")
         return output
+
+    async def _reuse_projection(
+        self, hidden: SharedTensor, bounds: SharedMLPBounds, reuse: GateProjectionReuse,
+    ) -> tuple[SharedTensor, SharedTensor]:
+        if reuse.raw_matrix is None:
+            up, up_bound = await self.party.quantized_linear(
+                hidden, self.weights.up_matrix, f"{self.prefix}.up_quantize", signed_bound=bounds.hidden,
+            )
+            if up_bound != bounds.up:
+                raise SharedMPCError("shared MLP up projection bound mismatch")
+            result = await self.party.lookup_indexed(reuse.gate_inputs(up), reuse.slot)
+            return SharedTensor(result.session_id, result.tensor_id, result.party,
+                                result.values.reshape(up.shape), result.scale), up
+
+        raw, _ = await self.party.quantized_linear(
+            hidden, reuse.raw_matrix, f"{self.prefix}.raw_quantize", signed_bound=bounds.hidden,
+        )
+        index = SharedTensor(raw.session_id, raw.tensor_id, raw.party, raw.values.reshape(reuse.slot.shape), raw.scale)
+        result = await self.party.lookup_indexed(index, reuse.slot)
+        columns = result.values.reshape((*raw.shape, 2))
+        up_order = np.argsort(reuse.up_lanes)
+        return (
+            SharedTensor(result.session_id, f"{self.prefix}.activation", result.party,
+                         np.ascontiguousarray(columns[..., 0]), result.scale),
+            SharedTensor(result.session_id, f"{self.prefix}.up", result.party,
+                         np.ascontiguousarray(columns[..., 1][..., up_order]), result.scale),
+        )
 
     async def _activate(self, gate: SharedTensor, bounds: SharedMLPBounds) -> SharedTensor:
         runtime, scale = self.party.runtime, gate.scale

@@ -46,6 +46,35 @@ class PrefixAttentionRows:
         # Both candidate rows use the same public visible-key count.
         return two_rows[:, :, [0, 1, 1], :]
 
+    @staticmethod
+    def prompt_qk_operation(prefix: str) -> str:
+        return f"{prefix}.qk.prompt"
+
+    def prune_qk_schedule(
+        self, products: dict[str, tuple[int, ...]], *, prefix: str, heads: int, width: int, key_tile_size: int,
+    ) -> dict[str, tuple[int, ...]]:
+        """Issue QK only for column zero when the caller certifies all feedback scores."""
+        if (self.key_tokens < 4 or not prefix or any(
+            type(size) is not int or size <= 0 for size in (heads, width, key_tile_size)
+        )):
+            raise SharedMPCError("certified prompt QK requires continuing prefix geometry")
+        qk_prefix = f"{prefix}.qk."
+        tile_shape = (PREFIX_ROWS[0], heads, PREFIX_ROWS[1])
+        expected = {
+            f"{qk_prefix}{index}": (*tile_shape, min(key_tile_size, self.key_tokens - start), width)
+            for index, start in enumerate(range(0, self.key_tokens, key_tile_size))
+        }
+        if {name: shape for name, shape in products.items() if name.startswith(qk_prefix)} != expected:
+            raise SharedMPCError("certified prompt QK schedule does not match its baseline")
+        prompt = f"{qk_prefix}0"
+        pruned = {}
+        for name, shape in products.items():
+            if name == prompt:
+                pruned[self.prompt_qk_operation(prefix)] = (*tile_shape, 1, width)
+            elif name not in expected:
+                pruned[name] = shape
+        return pruned
+
     def reciprocal(self, branch_table: ReciprocalLookup) -> ReciprocalLookup:
         # The table was certified against both full branch lanes. Duplicating
         # only the long row's thresholds stays within that admission envelope.

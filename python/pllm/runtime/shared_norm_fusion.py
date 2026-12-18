@@ -10,9 +10,11 @@ from .shared_indexed import IndexedLookup, IndexedTableRow, IntervalIndexedLooku
 from .shared_mpc import SharedMPCError, SharedTensor
 from .shared_party import SharedComputeParty
 
-RMSNormLookupMethod = Literal["inverse_dense", "inverse_interval", "square_inverse_interval"]
+RMSNormLookupMethod = Literal[
+    "inverse_dense", "inverse_interval", "square_inverse_interval", "inverse_mean_interval",
+]
 
-_METHODS = ("inverse_dense", "inverse_interval", "square_inverse_interval")
+_METHODS = ("inverse_dense", "inverse_interval", "square_inverse_interval", "inverse_mean_interval")
 _MAX_TABLE_VALUES = 1024
 
 
@@ -33,7 +35,7 @@ class _NormLookups:
     @classmethod
     def compile(
         cls, shape: tuple[int, ...], scale: int, signed_bound: int, *, prefix: str,
-        method: RMSNormLookupMethod, maximum_sum: int, thresholds: tuple[int, ...],
+        method: RMSNormLookupMethod, index_bound: int, thresholds: tuple[int, ...],
         differences: tuple[int, ...], last: int,
     ) -> _NormLookups:
         def slot(name: str, origin: int, values: tuple[int, ...], elements: int) -> IndexedLookup:
@@ -52,8 +54,8 @@ class _NormLookups:
             changes = dict(zip(thresholds, differences, strict=True))
             current = last - sum(differences)
             values = []
-            for total in range(maximum_sum + 1):
-                current += changes.get(total, 0)
+            for index in range(index_bound + 1):
+                current += changes.get(index, 0)
                 values.append(current)
             inverse = slot("staircase_lookup", 0, tuple(values), prod(shape[:-1]))
         return cls(square, inverse)

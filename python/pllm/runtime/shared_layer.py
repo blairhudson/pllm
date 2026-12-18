@@ -7,9 +7,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from .shared_attention import NetworkSharedKVAttention, SharedKVAttentionPlan
-from .shared_gate_fusion import GateFusion
 from .shared_indexed import IntervalIndexedLookup
-from .shared_mlp import SharedMLPWeights, network_mlp_schedule
+from .shared_mlp import PROJECTION_FUSIONS, NetworkGateFusion, SharedMLPWeights, network_mlp_schedule
 from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor
 from .shared_norm import NetworkSharedRMSNorm, RMSNormApproximation
 from .shared_norm_fusion import RMSNormLookupMethod, check_norm_lookup_method
@@ -34,7 +33,7 @@ class SharedLayerPlan:
     compact_norm_staircase: bool = False
     fuse_norm_tail: bool = False
     norm_lookup: RMSNormLookupMethod | None = None
-    gate_fusion: GateFusion | None = None
+    gate_fusion: NetworkGateFusion | None = None
 
     def __post_init__(self):
         a = self.attention
@@ -66,7 +65,7 @@ class SharedLayerPlan:
             raise SharedMPCError("RMSNorm tail fusion flag must be Boolean")
         check_norm_lookup_method(self.norm_lookup, staircase=self.staircase_norm)
         if self.gate_fusion is not None and (type(self.gate_fusion) is not str
-                                             or self.gate_fusion not in ("dense", "interval")):
+                                              or self.gate_fusion not in ("dense", "interval", *PROJECTION_FUSIONS)):
             raise SharedMPCError("unsupported shared layer gate fusion")
 
     @property
@@ -102,6 +101,14 @@ class SharedLayerPlan:
         _, _, residual, normalized = self.bounds
         return residual + SharedMLPBounds.for_weights(self.mlp, normalized, self.attention.scale).output
 
+    def _mlp_execution_bound(self, residual: int, normalized: int) -> int:
+        if self.gate_fusion not in PROJECTION_FUSIONS or not self.staircase_norm:
+            return normalized
+        staircase_bound = self.before_mlp.staircase_output_bound(
+            residual, compact_staircase=self.compact_norm_staircase or self.norm_lookup == "inverse_mean_interval",
+        )
+        return min(normalized, staircase_bound)
+
     def schedule(self, prefix: str, start: int, stop: int, *, batch: int = 1, shared_prefix: bool = False,
                  lookups: list | None = None, preprojected_qkv: bool = False, compact_reciprocal: bool = False):
         """Ordered floor slots and independent multiplication shapes for one step."""
@@ -110,8 +117,10 @@ class SharedLayerPlan:
             raise SharedMPCError("invalid shared layer step")
         if type(shared_prefix) is not bool or (shared_prefix and (batch != 2 or stop - start != 2)):
             raise SharedMPCError("shared prefix requires two rows and two branches")
-        if type(preprojected_qkv) is not bool or (preprojected_qkv and not (shared_prefix and start)):
-            raise SharedMPCError("preprojected QKV requires a continued shared prefix")
+        if type(preprojected_qkv) is not bool or (
+            preprojected_qkv and (not start or (not shared_prefix and stop - start != 1))
+        ):
+            raise SharedMPCError("preprojected QKV requires a continued prefix or single decode row")
         base = f"{prefix}.{stop}"
         rows = PREFIX_ROWS if shared_prefix else (batch, stop - start)
         shape = (*rows, self.before_attention.weight.size)
@@ -146,10 +155,11 @@ class SharedLayerPlan:
                     lookups.append(op.indexed if op.indexed is not None else op.fusion)
             elif op.shift:
                 dims = op.shape
-                if shared_prefix and op.operation_id == f"{base}.qkv.truncate":
+                if op.operation_id == f"{base}.qkv.truncate":
                     if preprojected_qkv:
                         continue
-                    dims = (*rows, dims[-1])
+                    if shared_prefix:
+                        dims = (*rows, dims[-1])
                 floors.append((op.operation_id, dims, op.shift))
             else:
                 products[op.operation_id] = op.shape
@@ -157,7 +167,8 @@ class SharedLayerPlan:
             floors.append((f"{base}.out.truncate", shape, self.output.scale.bit_length() - 1))
         norm(f"{base}.post", self.before_mlp, residual)
         shifts, pairs, gate = network_mlp_schedule(
-            self.mlp, shape, hidden_bound=mlp_bound, scale=self.attention.scale, prefix=f"{base}.mlp",
+            self.mlp, shape, hidden_bound=self._mlp_execution_bound(residual, mlp_bound),
+            scale=self.attention.scale, prefix=f"{base}.mlp",
             batch_gate_up=self.batch_gate_up, gate_fusion=self.gate_fusion,
         )
         floors.extend(shifts)
@@ -218,7 +229,7 @@ class NetworkSharedLayer:
                     raise SharedMPCError("shared prefix needs one prompt and two candidate rows")
                 self.attention.check_position(position)
                 stop = position + 2
-            elif (hidden.shape[0] != self.batch or position * self.batch != self.attention.projected_rows
+            elif (hidden.shape[0] != self.batch or position != self.attention.position
                     or not 0 < hidden.shape[1] <= plan.capacity - position):
                 raise SharedMPCError("shared layer sequence, position or scale is invalid")
             else:
@@ -234,9 +245,9 @@ class NetworkSharedLayer:
                 ).run(hidden, signed_bound=plan.input_bound)
                 heads = await self.attention.run(x, position=position, hidden_bound=normalized)
             else:
-                if not isinstance(self.attention, NetworkSharedPrefixAttention):
-                    raise SharedMPCError("preprojected QKV requires shared prefix attention")
                 party.runtime._check(hidden)
+                if preprojected_qkv.shape[:2] != hidden.shape[:2]:
+                    raise SharedMPCError("preprojected QKV row geometry differs from the residual")
                 heads = await self.attention._run(
                     preprojected_qkv, position=position, hidden_bound=normalized, preprojected=True,
                 )
@@ -256,7 +267,8 @@ class NetworkSharedLayer:
                 lookup_method=plan.norm_lookup,
             ).run(skip, signed_bound=residual)
             delta = await NetworkSharedMLP(party, plan.mlp, prefix=f"{base}.mlp").run(
-                x, hidden_bound=mlp_bound, batch_gate_up=plan.batch_gate_up, gate_fusion=plan.gate_fusion,
+                x, hidden_bound=plan._mlp_execution_bound(residual, mlp_bound),
+                batch_gate_up=plan.batch_gate_up, gate_fusion=plan.gate_fusion,
             )
             return party.runtime.add(skip, delta, f"{base}.result")
         except BaseException:

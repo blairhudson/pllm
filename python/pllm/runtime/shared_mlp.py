@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Literal
 
 import numpy as np
 
@@ -19,6 +20,10 @@ from .shared_mpc import (
     ValueOpeningFrame,
     _shape,
 )
+from .shared_projection_reuse import GateProjectionReuse
+
+NetworkGateFusion = GateFusion | Literal["projection_interval", "projection_vector"]
+PROJECTION_FUSIONS = ("projection_interval", "projection_vector")
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,7 +76,7 @@ def network_mlp_schedule(
     scale: int,
     prefix: str,
     batch_gate_up: bool = False,
-    gate_fusion: GateFusion | None = None,
+    gate_fusion: NetworkGateFusion | None = None,
 ) -> tuple[list[tuple[str, tuple[int, ...], int]], dict[str, tuple[int, ...]], IndexedLookup | None]:
     """Plan one network MLP call, including its optional delivered lookup."""
     shape = _shape(hidden_shape)
@@ -84,13 +89,22 @@ def network_mlp_schedule(
     ):
         raise SharedMPCError("network shared MLP schedule geometry or scales are invalid")
     floors = []
+    reuse = None
+    if gate_fusion in PROJECTION_FUSIONS:
+        reuse = GateProjectionReuse.compile(
+            weights.gate_matrix, weights.up_matrix, shape, hidden_bound=hidden_bound,
+            scale=scale, prefix=prefix, vector=gate_fusion == "projection_vector",
+        )
 
     def projection(name: str, matrix: PublicQuantizedMatrix, count: int = 1) -> None:
         if matrix.scale > 1:
             floors.append((f"{prefix}.{name}.truncate", (*shape[:-1], count * matrix.coefficients.shape[0]),
                            matrix.scale.bit_length() - 1))
 
-    if batch_gate_up:
+    if reuse is not None:
+        if reuse.raw_matrix is None:
+            projection("up_quantize", weights.up_matrix)
+    elif batch_gate_up:
         projection("gate_up_quantize", weights.gate_matrix, 2)
     else:
         projection("gate_quantize", weights.gate_matrix)
@@ -102,6 +116,8 @@ def network_mlp_schedule(
         lookup = None
         products[f"{prefix}.gate_square"] = intermediate
         floors.append((f"{prefix}.activation_truncate", intermediate, bits + 2))
+    elif reuse is not None:
+        lookup = reuse.slot
     else:
         lookup = gate_activation_slot(weights.gate_matrix, shape, hidden_bound=hidden_bound, scale=scale,
                                       prefix=prefix, method=gate_fusion)

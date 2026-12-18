@@ -37,12 +37,18 @@ class NetworkSharedPrefixAttention:
         self._busy = False
         self._compact_indexed = False
         self._public_feedback_scores: _PublicFeedbackScores | None = None
+        self._prune_certified_qk = False
 
-    def _bind_compact_lookups(self, scores: _PublicFeedbackScores | None) -> None:
+    def _bind_compact_lookups(
+        self, scores: _PublicFeedbackScores | None, *, prune_certified_qk: bool = False,
+    ) -> None:
         if self._compact_indexed or self.projected_rows or self._cache is None or not self.reuse_attention:
             raise SharedMPCError("compact lookups require an unused resident prefix")
+        if type(prune_certified_qk) is not bool or (prune_certified_qk and scores is None):
+            raise SharedMPCError("prompt QK pruning requires certified feedback scores")
         self._compact_indexed = True
         self._public_feedback_scores = scores
+        self._prune_certified_qk = prune_certified_qk
 
     def _require_active(self) -> None:
         if self.party.peer.state.status is not SessionStatus.ACTIVE:
@@ -170,9 +176,11 @@ class NetworkSharedPrefixAttention:
             probability_scale=plan.probability_scale, reciprocal_iterations=plan.reciprocal_iterations,
             key_tile_size=plan.key_tile_size, reduced_rounds=plan.reduced_rounds,
             reciprocal_method=plan.reciprocal_method, score_method=plan.score_method,
+            score_fusion_encoding=plan.score_encoding_for(position + 2), probability_method=plan.probability_method,
             fused_raw_bound=plan.fused_raw_bound(hidden_bound, kv_hidden_bound) if plan.score_method == "fusion" else None,
             _compact_indexed=self._compact_indexed,
             _public_feedback_scores=self._public_feedback_scores if position else None,
+            _prune_certified_qk=self._prune_certified_qk and position > 0,
         )
         if self.reuse_attention:
             layout = PrefixAttentionRows(position + 2)

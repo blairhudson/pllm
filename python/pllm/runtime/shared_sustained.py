@@ -35,6 +35,7 @@ class SustainedFeedbackPlan:
     compact_lookups: bool = False
     precompute_embeddings: bool = False
     aggregate_equal_scores: bool = False
+    prune_certified_qk: bool = False
     _embedding_precompute: _PublicEmbeddingPrecompute | None = field(init=False, default=None, repr=False)
 
     def __post_init__(self) -> None:
@@ -54,6 +55,8 @@ class SustainedFeedbackPlan:
             raise SharedMPCError("public embedding precomputation requires two-decision lookahead")
         if type(self.aggregate_equal_scores) is not bool or (self.aggregate_equal_scores and not self.compact_lookups):
             raise SharedMPCError("equal score aggregation requires compact lookups")
+        if type(self.prune_certified_qk) is not bool or (self.prune_certified_qk and not self.compact_lookups):
+            raise SharedMPCError("certified QK pruning requires compact lookups")
         if self.precompute_embeddings and self.decisions > self.step_width:
             object.__setattr__(self, "_embedding_precompute", _PublicEmbeddingPrecompute.compile(
                 self.feedback.embeddings, self.feedback.layers[0],
@@ -93,7 +96,13 @@ class SustainedFeedbackPlan:
                         slot = lookups[ordinal]
                         if isinstance(slot, ScoreFloorFusion):
                             lookups[ordinal] = public_scores.slot(slot)
-                    group = public_scores.group(PrefixAttentionRows(stop))
+                    layout = PrefixAttentionRows(stop)
+                    if self.prune_certified_qk:
+                        pairs = layout.prune_qk_schedule(
+                            pairs, prefix=f"layer{index}.{stop}.attention", heads=layer.attention.query_heads,
+                            width=layer.attention.width, key_tile_size=layer.attention.key_tile_size,
+                        )
+                    group = public_scores.group(layout)
                     if group is not None:
                         shifts, pairs = group.schedule(
                             shifts, pairs, prefix=f"layer{index}.{stop}.attention",
@@ -131,7 +140,10 @@ class NetworkSustainedFeedback:
             scores = _PublicFeedbackScores.certify(plan.feedback, aggregate_equal_scores=plan.aggregate_equal_scores)
             for index, layer in enumerate(self._layers):
                 assert isinstance(layer.attention, NetworkSharedPrefixAttention)
-                layer.attention._bind_compact_lookups(scores if index == 0 else None)
+                if plan.prune_certified_qk and index == 0 and scores is not None:
+                    layer.attention._bind_compact_lookups(scores, prune_certified_qk=True)
+                else:
+                    layer.attention._bind_compact_lookups(scores if index == 0 else None)
         self._position = 0
         self._next_token: SharedTensor | None = None
         self._busy = self._retired = False

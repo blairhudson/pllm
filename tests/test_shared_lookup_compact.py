@@ -37,7 +37,8 @@ def test_cyclic_lookup_round_trip_all_shifts_and_openings(monkeypatch, native):
     compact = IntervalIndexedLookup.from_dense(dense)
     assert compact.key_bytes < dense.key_bytes
     assert compact.fingerprint != dense.fingerprint
-    assert compact._changes[1:] == ((), None)
+    # Constant row has one output column with no transitions; tiny row stays dense.
+    assert compact._changes[1:] == (((),), None)
 
     points = np.arange(16, dtype=np.uint64)
     hidden = np.broadcast_to(points[:, None, None, None], compact.shape)

@@ -68,7 +68,8 @@ class CycleLookups:
     def bind(cls, digest, stages, wide_stages):
         indexed = tuple(tuple(s for s in step if isinstance(s, IndexedLookup)) for step in stages)
         fused = tuple(tuple(s for s in step if isinstance(s, ScoreFloorFusion)) for step in stages)
-        names = [s.operation_id for step in stages for s in step]
+        names = [s.operation_id for step in indexed for s in step]
+        names.extend(name for step in fused for s in step for name in s.frame_operations)
         occupied = set()
         for slots, core, carries in wide_stages:
             occupied.update(core)
@@ -76,7 +77,7 @@ class CycleLookups:
             for slot in slots:
                 name = slot.operation_id
                 occupied.update((name, f"{name}.bit", f"{name}.wide.bits", f"{name}.wide.compose"))
-        if (len(stages) != len(wide_stages) or len(names) != sum(map(len, indexed + fused))
+        if (len(stages) != len(wide_stages) or sum(map(len, stages)) != sum(map(len, indexed + fused))
                 or len(names) != len(set(names)) or occupied.intersection(names)):
             raise SharedMPCError("invalid or colliding cycle lookup slots")
         limits = (16_384, 2 << 20, 8 << 20)
