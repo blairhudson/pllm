@@ -185,6 +185,9 @@ fn fixed_schedule_algebra_covers_all_exponent_edges_and_mantissa_carries() {
     // Runtime tests below exercise the actual Builder separately.
     for s in edge_samples() {
         let mut result = (0u64, (s.wrapping_mul(128).wrapping_sub(128)) & MASK);
+        let mut previous = result.1;
+        let mut correction = 0u64;
+        let mut exponent = 49;
         for e in 1u8..50 {
             let scaled = if e <= 7 {
                 s.wrapping_mul(1 << (7 - e)) & MASK
@@ -193,12 +196,16 @@ fn fixed_schedule_algebra_covers_all_exponent_edges_and_mantissa_carries() {
             };
             let candidate = scaled.wrapping_sub(128) & MASK;
             let bit = u64::from(s < 1u64 << e);
+            correction = correction.wrapping_add(bit * previous.wrapping_sub(candidate)) & MASK;
+            exponent -= bit;
+            previous = candidate;
             // Canonical ring select; unused candidates may wrap.
             result.0 =
                 (e as u64).wrapping_add(bit.wrapping_mul(result.0.wrapping_sub(e as u64))) & MASK;
             result.1 =
                 candidate.wrapping_add(bit.wrapping_mul(result.1.wrapping_sub(candidate))) & MASK;
         }
+        assert_eq!((exponent, previous.wrapping_add(correction) & MASK), result, "S={s}");
         assert_eq!(
             (result.0, result.1, 64 * result.1 + result.0),
             oracle_index(s),
@@ -267,10 +274,15 @@ fn protected_unsigned_index_including_top_bit_and_carry() {
     let budget = Budget::new(64 * 1024 * 1024).unwrap();
     {
         let plan = compile_index([5; 32], &budget).unwrap();
-        for s in [1, 127, 128, 129, (1 << 49) - 1, 1 << 49, MASK] {
-            let actual = execute(&plan, &[s]);
+        let mut builder = Builder::new([5; 32], b"parallel-index-test", &[BITS], &budget).unwrap();
+        let input = builder.input(0).unwrap();
+        let x = parallel_index(&mut builder, input).unwrap();
+        let parallel = builder.finish(&[x.exponent, x.mantissa, x.index]).unwrap();
+        for s in [1, 3, 127, 128, 129, 257, 511, (1 << 49) - 1, 1 << 49, MASK] {
             let (e, m, i) = oracle_index(s);
-            assert_eq!(actual, [e, m, i], "S={s}");
+            for p in [&plan, &parallel] {
+                assert_eq!(execute(p, &[s]), [e, m, i], "S={s}");
+            }
         }
     }
     assert_eq!(budget.used_bytes(), 0);

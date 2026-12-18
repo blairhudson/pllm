@@ -7,7 +7,7 @@ pub fn compile_generated_checked_tree<'a>(
     spec: &Spec<'_>,
     tables: &super::super::cache::SourceTableCache<'a>,
 ) -> Result<Plan<'a>, Error> {
-    compile_tree(source, spec, tables, b"generated-only-a50-checked-tree-rms.v1")
+    compile_tree(source, spec, tables, b"generated-only-a50-checked-tree-rms.v1", index)
 }
 
 /// Compile RMS with a secret row-validity output following the affine outputs.
@@ -17,7 +17,16 @@ pub fn compile_checked_energy_tree<'a>(
     spec: &Spec<'_>,
     tables: &super::super::cache::SourceTableCache<'a>,
 ) -> Result<Plan<'a>, Error> {
-    compile_tree(source, spec, tables, b"a50-checked-tree-rms.v1")
+    compile_tree(source, spec, tables, b"a50-checked-tree-rms.v1", index)
+}
+
+/// Same checked row and validity outputs, with parallel protected index terms.
+pub fn compile_parallel_checked_energy_tree<'a>(
+    source: [u8; 32],
+    spec: &Spec<'_>,
+    tables: &super::super::cache::SourceTableCache<'a>,
+) -> Result<Plan<'a>, Error> {
+    compile_tree(source, spec, tables, b"a50-checked-tree-rms-parallel-index.v1", parallel_index)
 }
 
 fn compile_tree<'a>(
@@ -25,6 +34,7 @@ fn compile_tree<'a>(
     spec: &Spec<'_>,
     tables: &super::super::cache::SourceTableCache<'a>,
     domain: &[u8],
+    extract: fn(&mut Builder, Value) -> Result<Index, Error>,
 ) -> Result<Plan<'a>, Error> {
     let width = spec.gamma.len();
     if !(1..=896).contains(&width)
@@ -92,7 +102,7 @@ fn compile_tree<'a>(
     }
     let (energy, valid) = partials[0];
     let s = b.add(energy, one)?;
-    let bucket = index(&mut b, s)?;
+    let bucket = extract(&mut b, s)?;
     let table = b.source_table(tables, super::super::cache::Kind::Rsqrt { k: width })?;
     let inverse = b.lookup(bucket.index, table)?;
     for (kept, &gamma) in screened.into_iter().zip(spec.gamma) {

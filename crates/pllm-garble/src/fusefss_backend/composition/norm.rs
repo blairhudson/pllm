@@ -61,26 +61,57 @@ pub fn index(builder: &mut Builder, s: Value) -> Result<Index, Error> {
     let mut mantissa = builder.sub(scaled, bias)?;
     let mut exponent = builder.constant(BITS, 0)?;
     for e in 1u8..50 {
-        let scaled = if e <= 7 {
-            builder.mul_public(s, 1u64 << (7 - e))?
-        } else {
-            let shift = e - 7;
-            let reduced = builder.convert(
-                s,
-                Operation::Tr {
-                    shift,
-                    range: SignedRange::full_ring(BITS)?,
-                },
-                BITS - shift,
-            )?;
-            builder.convert(reduced, Operation::ZeroExtend, BITS)?
-        };
+        let scaled = scale_bin(builder, s, e)?;
         let candidate = builder.sub(scaled, bias)?;
         let candidate_e = builder.constant(BITS, e as u64)?;
         let below = builder.lt_unsigned(s, 1u64 << e)?;
         mantissa = builder.select(below, mantissa, candidate)?;
         exponent = builder.select(below, exponent, candidate_e)?;
     }
+    pack_index(builder, exponent, mantissa)
+}
+
+fn scale_bin(builder: &mut Builder, s: Value, e: u8) -> Result<Value, Error> {
+    if e <= 7 {
+        return builder.mul_public(s, 1u64 << (7 - e));
+    }
+    let shift = e - 7;
+    let reduced = builder.convert(
+        s,
+        Operation::Tr {
+            shift,
+            range: SignedRange::full_ring(BITS)?,
+        },
+        BITS - shift,
+    )?;
+    builder.convert(reduced, Operation::ZeroExtend, BITS)
+}
+
+/// For d=floor(log2(S)), b_e=[S<2^e] is one exactly when e>d. Thus
+/// d=49-sum(b_e), and c_49 + sum(b_e*(c_{e-1}-c_e)) telescopes to c_d
+/// even if unused scaled candidates wrap in A50. Only local sums depend on
+/// previous sums; all protected selects use independent comparison bits.
+fn parallel_index(builder: &mut Builder, s: Value) -> Result<Index, Error> {
+    let zero = builder.constant(BITS, 0)?;
+    let mut exponent = builder.constant(BITS, 49)?;
+    let mut scaled = scale_bin(builder, s, 0)?;
+    let mut correction = zero;
+    for e in 1..BITS {
+        let next = scale_bin(builder, s, e)?;
+        let delta = builder.sub(scaled, next)?;
+        let below = builder.lt_unsigned(s, 1u64 << e)?;
+        let term = builder.select(below, delta, zero)?;
+        correction = builder.add(correction, term)?;
+        exponent = builder.sub(exponent, below)?;
+        scaled = next;
+    }
+    let selected = builder.add(scaled, correction)?;
+    let bias = builder.constant(BITS, 128)?;
+    let mantissa = builder.sub(selected, bias)?;
+    pack_index(builder, exponent, mantissa)
+}
+
+fn pack_index(builder: &mut Builder, exponent: Value, mantissa: Value) -> Result<Index, Error> {
     let high = builder.mul_public(mantissa, 64)?;
     let index = builder.add(high, exponent)?;
     Ok(Index {
@@ -457,6 +488,6 @@ mod tests;
 
 #[path = "norm_exact_energy.rs"]
 mod exact_energy;
-pub use exact_energy::compile_checked_energy_tree;
+pub use exact_energy::{compile_checked_energy_tree, compile_parallel_checked_energy_tree};
 #[cfg(any(test, feature = "generated-exact-energy-tests"))]
 pub use exact_energy::compile_generated_checked_tree;

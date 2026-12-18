@@ -222,9 +222,12 @@ class FuseFssSourceDecoder(ProtocolMethod):
     DENSE_ROPE_CHECKED_ENERGY_NUMERIC_PROFILE: str
     NUMERIC_PROFILES: tuple[str, ...]
     MATERIAL_DELIVERIES: tuple[str, ...]
+    TENSOR_SCHEDULES: tuple[str, ...]
+    WAVEFRONT_SCHEDULES: tuple[str, ...]
+    ONLINE_SCHEDULES: tuple[str, ...]
     RING_BITS: int
     FRACTIONAL_BITS: int
-    def __init__(self, *, numeric_profile: Literal["fusefss.gpt2-complete-ring50-q12.v1", "fusefss.dense-rope-ring50-q12.v1", "fusefss.dense-rope-checked-ranges-ring50-q12.v1", "fusefss.dense-rope-checked-energy-ring50-q12.v1"], weights: Literal["public"] = "public", capacity: Literal["capsule", "decoder"] = "capsule", material_delivery: Literal["single", "batch-v1"] = "single", online_schedule: Literal["serial", "wavefront-v1", "tensor-v1"] = "serial") -> None: ...
+    def __init__(self, *, numeric_profile: Literal["fusefss.gpt2-complete-ring50-q12.v1", "fusefss.dense-rope-ring50-q12.v1", "fusefss.dense-rope-checked-ranges-ring50-q12.v1", "fusefss.dense-rope-checked-energy-ring50-q12.v1"], weights: Literal["public"] = "public", capacity: Literal["capsule", "decoder"] = "capsule", material_delivery: Literal["single", "batch-v1"] = "single", online_schedule: Literal["serial", "wavefront-v1", "tensor-v1", "tensor-rms-v1"] = "serial") -> None: ...
     def get_params(self, deep: bool = True) -> dict[str, object]: ...
     @classmethod
     def describe(cls) -> ComponentDescriptor: ...

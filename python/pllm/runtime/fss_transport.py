@@ -10,6 +10,7 @@ import time
 
 from pllm import _native
 from pllm.deployment.resources import reserve_incremental_memory
+from pllm.protocols import FuseFssSourceDecoder
 
 from .client import ProtocolError
 from .delegated_transport import _Peers, _connections
@@ -212,7 +213,7 @@ def price_transport(admission, contract: bytes) -> TransportResources:
     from .fss_tape import MATERIAL_RECEIVE_BYTES, MATERIAL_RECEIVE_RECORDS, MATERIAL_RECEIVE_PYTHON_BYTES
     receive = admission.get("material_receive")
     python_receive = native_receive = 0
-    expects_receive = _contract(contract).get("online_schedule") in ("wavefront-v1", "tensor-v1")
+    expects_receive = _contract(contract).get("online_schedule") in FuseFssSourceDecoder.WAVEFRONT_SCHEDULES
     if expects_receive:
         if type(receive) is not dict or set(receive) != {"records_bound", "payload_bytes_bound",
                 "native_reservation_bytes_per_holder", "python_overlap_bytes_per_holder"}:

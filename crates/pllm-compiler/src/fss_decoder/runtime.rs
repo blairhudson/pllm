@@ -1050,7 +1050,7 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
         F: for<'kernel> FnOnce(&'kernel Budget) -> Result<Plan<'kernel>, Error>,
     {
         let plan = build(self.tables.budget()).map_err(|error| self.construction_failure(error))?;
-        let plan = if self.program.online == OnlineSchedule::TensorV1
+        let plan = if self.program.online.uses_tensor()
             && !plan.is_atomic_vector()
             && !plan.is_tensor()
         {
@@ -1070,7 +1070,7 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
         F: FnOnce(&SourceTableCache<'b>) -> Result<Plan<'b>, Error>,
     {
         let plan = build(self.tables).map_err(|error| self.construction_failure(error))?;
-        let plan = if self.program.online == OnlineSchedule::TensorV1
+        let plan = if self.program.online.uses_tensor()
             && !plan.is_atomic_vector()
             && !plan.is_tensor()
         {
@@ -1136,7 +1136,7 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
         }
         let binding = self.binding();
         let online = self.program.online;
-        let chunk_size = if online == OnlineSchedule::TensorV1 {
+        let chunk_size = if online.uses_tensor() {
             wavefront::MAX_TENSOR_ACTIVE
         } else {
             wavefront::MAX_ACTIVE
@@ -1220,7 +1220,7 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
         // adjacent subtrees and carries an odd tail without reordering it.
         // Thus every left leaf precedes every right leaf, making left-on-tie
         // exact without comparing private index payloads again.
-        let select = if self.program.online == OnlineSchedule::TensorV1 {
+        let select = if self.program.online.uses_tensor() {
             kernels::max_left_on_tie
         } else {
             kernels::stable_max
@@ -1750,10 +1750,15 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
                         gamma,
                         beta,
                     };
+                    let parallel = p.online == OnlineSchedule::TensorRmsV1;
                     self.lanes(
                         rows,
                         true,
-                        |tables| norm::compile_checked_energy_tree(source, &spec, tables),
+                        |tables| if parallel {
+                            norm::compile_parallel_checked_energy_tree(source, &spec, tables)
+                        } else {
+                            norm::compile_checked_energy_tree(source, &spec, tables)
+                        },
                         |row, values| {
                             values.extend_from_slice(&x[row * width..(row + 1) * width]);
                             Ok(())

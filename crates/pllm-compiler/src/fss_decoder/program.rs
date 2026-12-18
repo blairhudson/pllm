@@ -65,6 +65,7 @@ pub enum OnlineSchedule {
     Serial,
     WavefrontV1,
     TensorV1,
+    TensorRmsV1,
 }
 impl OnlineSchedule {
     pub fn name(self) -> &'static str {
@@ -72,16 +73,20 @@ impl OnlineSchedule {
             Self::Serial => "serial",
             Self::WavefrontV1 => "wavefront-v1",
             Self::TensorV1 => "tensor-v1",
+            Self::TensorRmsV1 => "tensor-rms-v1",
         }
     }
     pub fn uses_wavefront(self) -> bool {
         self != Self::Serial
     }
+    pub fn uses_tensor(self) -> bool {
+        matches!(self, Self::TensorV1 | Self::TensorRmsV1)
+    }
     pub(super) fn lane_bound(
         self,
         plan: &pllm_garble::fusefss_backend::composition::Plan<'_>,
     ) -> usize {
-        if self == Self::TensorV1 {
+        if self.uses_tensor() {
             plan.tensor_repetition_bound()
         } else {
             plan.repetition_bound()
@@ -92,7 +97,7 @@ impl OnlineSchedule {
         plan: pllm_garble::fusefss_backend::composition::Plan<'_>,
         lanes: usize,
     ) -> Result<pllm_garble::fusefss_backend::composition::Plan<'_>, Error> {
-        if self == Self::TensorV1 {
+        if self.uses_tensor() {
             plan.repeat_tensor(lanes)
         } else {
             plan.repeat(lanes)
@@ -657,7 +662,7 @@ impl Program {
         use super::import::SourceDescriptionFloorPolicy;
         let context = AdmissionContext::new(AdmissionStage::SourceCompile, AdmissionGate::ProgramConstruction);
         let compare = floor == SourceDescriptionFloorPolicy::CompareLinear;
-        if compare && online != OnlineSchedule::TensorV1 {
+        if compare && !online.uses_tensor() {
             return Err(AdmissionFailure::from(Error::Unsupported).with_context_if_absent(context));
         }
         let program = Self::construct_with_work_policy(plan, source, selections, limits, online, policy)
@@ -709,9 +714,9 @@ impl Program {
         selected: Option<(super::sdk::CompleteSelection, super::sdk::OriginalIdentity)>,
     ) -> Result<Self, Error> {
         let capacity = source.capacity();
-        if source.checked_energy()
-            && !source.generated_exact_energy()
-            && (capacity != Capacity::Decoder || online != OnlineSchedule::TensorV1)
+        let checked_tree = source.checked_energy() && !source.generated_exact_energy();
+        if (checked_tree && (capacity != Capacity::Decoder || !online.uses_tensor()))
+            || (online == OnlineSchedule::TensorRmsV1 && !checked_tree)
         {
             return Err(Error::Context);
         }
@@ -1672,8 +1677,11 @@ impl Program {
         if online == OnlineSchedule::WavefrontV1 {
             hash.update(b"online=wavefront-v1;independent-lanes;balanced-stable-selection\0");
         }
-        if online == OnlineSchedule::TensorV1 {
+        if online.uses_tensor() {
             hash.update(b"online=tensor-v1;compact-template-lanes;bounded-frontier;balanced-stable-selection\0");
+        }
+        if online == OnlineSchedule::TensorRmsV1 {
+            hash.update(b"online=tensor-rms-v1;parallel-checked-energy-index\0");
         }
         hash.update(plan.digest().as_str().as_bytes());
         for n in [initial, selections, sequence, vocabulary] {

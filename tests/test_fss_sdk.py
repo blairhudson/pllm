@@ -635,6 +635,7 @@ async def test_async_cancellation_drains_and_closes_children(tmp_path, monkeypat
     pytest.param("tensor-v1", "malformed", False, id="tensor-v1-malformed"),
     pytest.param("tensor-v1", "cancel", False, id="tensor-v1-cancel"),
     pytest.param("tensor-v1", "malformed", True, id="checked-energy-late-fault"),
+    pytest.param("tensor-rms-v1", "malformed", True, id="parallel-rms-late-fault"),
 ])
 async def test_dense_rope_late_finish_failure(tmp_path, monkeypatch, online_schedule, failure, checked_energy):
     """Late holder failure must retire without publishing any SDK event."""
@@ -642,7 +643,8 @@ async def test_dense_rope_late_finish_failure(tmp_path, monkeypatch, online_sche
 
     source = tmp_path / "dense"
     if checked_energy:
-        experiment = checked_experiment(source, input_rows=1, feedback_discriminator=True)
+        experiment = checked_experiment(source, input_rows=1, feedback_discriminator=True).with_params(
+            pipeline__linear__online_schedule=online_schedule)
         descriptor, expected_ids, expected_text = _checked_energy_feedback_reference(source / "source")
         prompt = {"kind": "token_ids", "ids": [1]}
     else:

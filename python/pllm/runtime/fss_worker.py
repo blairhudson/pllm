@@ -36,6 +36,7 @@ from pllm.deployment.resources import _MemoryReservation, reserve_incremental_me
 from .delegated_transport import _connections
 from .delegated_worker import _Reservation, _PayloadResponse, _body
 from .replicated_worker import native_call
+from pllm.protocols import FuseFssSourceDecoder
 from .fss_source import resolve_client_source, load_role_source, _policy, _check_contract_policy
 from .fss_child_status import (StatusWriter, source_status_scope, ExecutionProgress,
                                PROGRESS_SAMPLES, _UPDATE, _END, _FAIL)
@@ -502,7 +503,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
     # This online owner is a checked subdivision of the existing ROLE_MEMORY,
     # not an increase or reuse of the offline batch allowance. Benchmark pricing
     # enumerates it alongside native/source/HTTP/AEAD owners under the same cap.
-    receive_python = (MATERIAL_RECEIVE_PYTHON_BYTES if policy.online_schedule in ("wavefront-v1", "tensor-v1") else 0)
+    receive_python = (MATERIAL_RECEIVE_PYTHON_BYTES
+                      if policy.online_schedule in FuseFssSourceDecoder.WAVEFRONT_SCHEDULES else 0)
     configuration = experiment.configuration_digest()
     epoch = secrets.token_hex(32)
     active = None

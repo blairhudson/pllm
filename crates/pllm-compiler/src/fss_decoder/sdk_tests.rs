@@ -344,6 +344,7 @@ fn wavefront_online_schedule_is_checked_policy_and_preserves_numeric_source_cont
         for invalid in [
             json!("serial"),
             json!("wavefront-v2"),
+            json!("tensor-rms-v1"),
             json!(true),
             json!(1),
             Value::Null,
@@ -382,6 +383,29 @@ fn wavefront_online_schedule_is_checked_policy_and_preserves_numeric_source_cont
             assert_eq!(tensor[field], original[field]);
         }
     }
+}
+
+#[test]
+fn parallel_rms_is_bound_to_checked_energy_and_batch_delivery() {
+    let config = dense();
+    let profile = DENSE_ROPE_CHECKED_ENERGY_NUMERIC;
+    let mut e = experiment(profile);
+    e["pipeline"]["components"]["linear"]["params"] = json!({
+        "numeric_profile":profile, "capacity":"decoder", "material_delivery":"batch-v1",
+        "online_schedule":"tensor-rms-v1"
+    });
+    let parallel = contract(&e, &config, 3, 2).unwrap();
+    let admitted = preflight_source_with_capacity(
+        &canonical_bytes(&config), 3, 2, profile, Capacity::Decoder,
+    ).unwrap();
+    let binding = SourceExecutionBinding::new(&admitted, 2).unwrap();
+    let digest = binding.checked_contract_digest(&parallel).unwrap();
+    e["pipeline"]["components"]["linear"]["params"]["online_schedule"] = json!("tensor-v1");
+    let baseline = contract(&e, &config, 3, 2).unwrap();
+    assert_ne!(binding.checked_contract_digest(&baseline).unwrap(), digest);
+    let mut altered: Value = serde_json::from_slice(&parallel).unwrap();
+    altered.as_object_mut().unwrap().remove("material_delivery");
+    assert!(binding.checked_contract_digest(&canonical_bytes(&altered)).is_err());
 }
 
 #[test]

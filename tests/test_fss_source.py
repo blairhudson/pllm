@@ -503,7 +503,7 @@ def test_description_default_skips_early_envelope(monkeypatch, description_bound
     ("lifecycle", "test lifecycle failure", [], ["qualification_metadata"], ["failure"]),
     ("cancelled", "source import cancelled", [], ["qualification_metadata"], ["failure"]),
     ("experiment", "test Experiment failure", ["experiment"], ["qualification_metadata"], ["failure"]),
-    ("schedule", "description requires tensor-v1", ["experiment"], ["qualification_metadata"], ["failure"]),
+    ("schedule", "description requires tensor-v1 or tensor-rms-v1", ["experiment"], ["qualification_metadata"], ["failure"]),
 ])
 def test_description_override_preserves_error_precedence(
         monkeypatch, description_boundary, stage, message, expected_events, expected_phases,

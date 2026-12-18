@@ -741,6 +741,7 @@ fn silu_transport_run(program: &Program, activation: usize, input: usize, replay
         crate::fss_decoder::OnlineSchedule::Serial => 1,
         crate::fss_decoder::OnlineSchedule::WavefrontV1 => 2,
         crate::fss_decoder::OnlineSchedule::TensorV1 => 3,
+        crate::fss_decoder::OnlineSchedule::TensorRmsV1 => 4,
     };
     let [input_a, input_b] = inputs(program);
     let (d, a, b) = thread::scope(|scope| {

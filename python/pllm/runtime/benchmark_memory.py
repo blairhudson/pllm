@@ -631,12 +631,13 @@ def _fss_memory(config, pipeline, rows, outputs, cache_bytes, cache_bound, check
         guard_disk = MAX_GUARD_DISK_BYTES if expanded else 0
         disk_scope = "capacity ceilings before native import"
         python_batch, native_batch = 0, None
+        from pllm.protocols import FuseFssSourceDecoder
         from .fss_tape import MATERIAL_RECEIVE_PYTHON_BYTES
         schedule = policy.online_schedule
         if contract.get("online_schedule", "serial") != schedule:
             raise ValueError("native online schedule differs")
         python_receive = (MATERIAL_RECEIVE_PYTHON_BYTES
-            if schedule in ("wavefront-v1", "tensor-v1") else 0)
+            if schedule in FuseFssSourceDecoder.WAVEFRONT_SCHEDULES else 0)
         batch_scope = "conservative transport envelope before native import"
         if delivery == "batch-v1":
             from .fss_protocol import MATERIAL_BATCH_PYTHON_BYTES

@@ -441,7 +441,7 @@ def test_description_validation_notifies_once_inside_metadata_preserving_failure
         fss_source._load_source(configuration("decoder"), expected_pins={}, describe_only=True, on_failure=notify)
     assert len(failures) == 1 and caught.value is failures[0] and caught.value is not observer_error
     if fault == "schedule":
-        assert str(caught.value) == "FuseFSS description requires tensor-v1"
+        assert str(caught.value) == "FuseFSS description requires tensor-v1 or tensor-rms-v1"
     else:
         assert caught.value is original
     assert events == ["reserve", "validate", "notify", "release"] and active_charge == 0

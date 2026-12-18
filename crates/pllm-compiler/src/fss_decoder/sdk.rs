@@ -538,8 +538,9 @@ fn online_field(value: Option<&Value>) -> Result<super::OnlineSchedule, String> 
         None => Ok(super::OnlineSchedule::Serial),
         Some(Value::String(s)) if s == "wavefront-v1" => Ok(super::OnlineSchedule::WavefrontV1),
         Some(Value::String(s)) if s == "tensor-v1" => Ok(super::OnlineSchedule::TensorV1),
+        Some(Value::String(s)) if s == "tensor-rms-v1" => Ok(super::OnlineSchedule::TensorRmsV1),
         _ => Err(reject(
-            "online_schedule must be omitted for serial or explicitly wavefront-v1 or tensor-v1",
+            "online_schedule must be omitted for serial or explicitly wavefront-v1, tensor-v1 or tensor-rms-v1",
         )),
     }
 }
@@ -589,6 +590,22 @@ pub fn contract_material_delivery(contract: &[u8]) -> Result<MaterialDelivery, S
     delivery_field(object.get("material_delivery"))
 }
 
+fn check_energy_schedule(
+    chosen: &str, capacity: Capacity, delivery: MaterialDelivery, online: super::OnlineSchedule,
+) -> Result<(), String> {
+    if online == super::OnlineSchedule::TensorRmsV1 && chosen != DENSE_ROPE_CHECKED_ENERGY_NUMERIC {
+        return Err(reject("tensor-rms-v1 requires checked energy"));
+    }
+    if chosen == DENSE_ROPE_CHECKED_ENERGY_NUMERIC
+        && (capacity != Capacity::Decoder
+            || delivery != MaterialDelivery::BatchV1
+            || !online.uses_tensor())
+    {
+        return Err(reject("checked energy requires decoder/batch-v1/tensor-v1 or tensor-rms-v1"));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate(document: &ExperimentDocument) -> Result<Option<CompleteSelection>, String> {
     // Generic checks only: never route this composition through client-KV or
     // masked/int8 composition validation. The top-level resolver selects us.
@@ -601,13 +618,7 @@ pub(crate) fn validate(document: &ExperimentDocument) -> Result<Option<CompleteS
     let capacity = capacity(document)?;
     let delivery = material_delivery(document)?;
     let online = online_schedule(document)?;
-    if chosen == DENSE_ROPE_CHECKED_ENERGY_NUMERIC
-        && (capacity != Capacity::Decoder
-            || delivery != MaterialDelivery::BatchV1
-            || online != super::OnlineSchedule::TensorV1)
-    {
-        return Err(reject("checked energy requires decoder/batch-v1/tensor-v1"));
-    }
+    check_energy_schedule(chosen, capacity, delivery, online)?;
     let limits = Limits::default();
     sequence(
         usize::try_from(document.budget.max_input_tokens)
@@ -1923,6 +1934,7 @@ impl SourceExecutionBinding {
         }
         let fields: ExecutionFields = serde_json::from_value(record)
             .map_err(|_| reject("invalid typed execution contract"))?;
+        check_energy_schedule(&fields.numeric_profile, self.capacity, delivery, online)?;
         let actual = execution_identity(
             &fields.plan,
             &fields.source_config_sha256,

@@ -19,6 +19,7 @@ from pllm import _native
 from pllm.configuration import Experiment, _DIGEST_DOMAIN
 from pllm.model_loader import _canonical
 from pllm.profiles import _fss_policy
+from pllm.protocols import FuseFssSourceDecoder
 
 from . import checkpoint_shards, tokenizer_admission
 from . import source_io as io
@@ -89,8 +90,8 @@ def _material_delivery(record):
 
 def _online_schedule(record):
     schedule = record.get("online_schedule", "serial")
-    if type(schedule) is not str or schedule not in {"serial", "wavefront-v1", "tensor-v1"}:
-        raise FssSourceError("FuseFSS online schedule must be serial, wavefront-v1 or tensor-v1")
+    if type(schedule) is not str or schedule not in FuseFssSourceDecoder.ONLINE_SCHEDULES:
+        raise FssSourceError(f"FuseFSS online schedule must be one of {FuseFssSourceDecoder.ONLINE_SCHEDULES}")
     return schedule
 
 
@@ -580,7 +581,7 @@ def load_role_source(experiment, *, expected_pins, input_rows=None, outputs=None
 def describe_source(experiment, *, cancelled=None, lifecycle=None, on_failure=None, work_policy=None,
                     observe_peer_frames=False, floor_policy=None, input_rows=None, outputs=None,
                     _source=None, _expected_pins=None, _custody=None):
-    """Import/recheck actual source and describe tensor-v1 without a Client.
+    """Import/recheck actual source and describe the selected tensor schedule without a Client.
 
     Returns scalars only, before any manifest or executable capsule is created.
     Complete means the walk finished despite any material refusal, not admission
@@ -645,8 +646,8 @@ def _load_source(experiment, *, expected_pins, input_rows=None, outputs=None, ca
                     extra_bytes=fixed_owner + _RESOLVED_DESCRIPTOR_BACKING_BYTES):
                 try:
                     _experiment(experiment)
-                    if _policy(experiment).online_schedule != "tensor-v1":
-                        raise FssSourceError("FuseFSS description requires tensor-v1")
+                    if _policy(experiment).online_schedule not in FuseFssSourceDecoder.TENSOR_SCHEDULES:
+                        raise FssSourceError("FuseFSS description requires tensor-v1 or tensor-rms-v1")
                 except BaseException:
                     notify_failure_once()  # Notify before this metadata lease retires.
                     raise
@@ -778,10 +779,10 @@ def _load_bound_source_in_metadata(source, experiment, rows, outputs, *, cancell
         if _locked(source.path, source.model, size, source._identities, capacity) != expected_lock:
             raise FssSourceError("FuseFSS source changed during import")
         _cancelled(cancelled)
+        options = {"schedule": policy.online_schedule} if policy.online_schedule == "tensor-rms-v1" else {}
         if describe_only:
             if lifecycle is not None:
                 lifecycle("source_description")
-            options = {}
             if work_policy is not None:
                 options["work_policy"] = work_policy
             if observe_peer_frames:
@@ -796,13 +797,14 @@ def _load_bound_source_in_metadata(source, experiment, rows, outputs, *, cancell
                 _custody.returned()
             _cancelled(cancelled)
             return description
-        seal = {"serial": "seal", "wavefront-v1": "seal_wavefront", "tensor-v1": "seal_tensor"}[policy.online_schedule]
+        seal = ("seal_tensor" if policy.online_schedule in FuseFssSourceDecoder.TENSOR_SCHEDULES
+                else {"serial": "seal", "wavefront-v1": "seal_wavefront"}[policy.online_schedule])
         if lifecycle is not None:
             lifecycle("qualification_seal")
         _cancelled(cancelled)
         if _custody is not None:
             _custody.begin()
-        program = getattr(builder, seal)()
+        program = getattr(builder, seal)(**options)
         if _custody is not None:
             _custody.acquired(2, program)
             if _custody.disk is not None and hasattr(program, "disk_backing"):

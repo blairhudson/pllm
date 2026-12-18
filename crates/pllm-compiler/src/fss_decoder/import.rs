@@ -519,7 +519,7 @@ impl SourceBuilder {
     }
 
     /// Price both Linear floor lowerings, with identical source and limits.
-    /// The split arm is available only in the scalar TensorV1 description.
+    /// The split arm is available only in the scalar tensor description.
     pub fn describe_with_floor_policy_context(
         self, online: super::OnlineSchedule, policy: SourceDescriptionWorkPolicy,
         observe_peer_frames: bool, floor: SourceDescriptionFloorPolicy,

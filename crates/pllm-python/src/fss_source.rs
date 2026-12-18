@@ -1,7 +1,7 @@
 //! Public-source FSS bindings. Bounded immutable bytes cross the interpreter
 //! boundary; native source assembly and numeric admission run without its lock.
 use pllm_compiler::fss_decoder::{
-    import::SourceBuilder, sdk, Capacity, Program, WeightDtype,
+    import::SourceBuilder, sdk, Capacity, OnlineSchedule, Program, WeightDtype,
 };
 use pllm_runtime::fss_decoder::channel::Manifest;
 use pyo3::{
@@ -13,6 +13,13 @@ use std::sync::Arc;
 
 fn invalid(message: impl ToString) -> PyErr {
     crate::invalid(message.to_string())
+}
+
+fn tensor_schedule(name: &str) -> PyResult<OnlineSchedule> {
+    [OnlineSchedule::TensorV1, OnlineSchedule::TensorRmsV1]
+        .into_iter()
+        .find(|schedule| schedule.name() == name)
+        .ok_or_else(|| invalid("FuseFSS unsupported tensor schedule"))
 }
 
 fn strict_observe_peer_frames(value: &Bound<'_, PyAny>) -> PyResult<bool> {
@@ -422,12 +429,12 @@ impl NativeSourceBuilder {
         })
     }
 
-    fn seal_tensor(&mut self, py: Python<'_>) -> PyResult<NativeProgram> {
+    #[pyo3(signature = (*, schedule="tensor-v1"))]
+    fn seal_tensor(&mut self, py: Python<'_>, schedule: &str) -> PyResult<NativeProgram> {
+        let online = tensor_schedule(schedule)?;
         let owner = self.take()?;
         let imported = py
-            .detach(|| {
-                owner.seal_with_schedule_context(pllm_compiler::fss_decoder::OnlineSchedule::TensorV1)
-            })
+            .detach(|| owner.seal_with_schedule_context(online))
             .map_err(native_error_context)?;
         Ok(NativeProgram {
             program: Some(Arc::new(imported.program)),
@@ -440,11 +447,13 @@ impl NativeSourceBuilder {
 
     /// Scalar description only. Complete is NOT execution admission; Partial
     /// counters may reflect different intra-kernel progress after overflow.
-    #[pyo3(signature = (*, work_policy=None, observe_peer_frames=false, floor_policy=None))]
+    #[pyo3(signature = (*, work_policy=None, observe_peer_frames=false, floor_policy=None, schedule="tensor-v1"))]
     fn describe_tensor<'py>(&mut self, py: Python<'py>, work_policy: Option<&str>,
         #[pyo3(from_py_with = strict_observe_peer_frames)] observe_peer_frames: bool,
         floor_policy: Option<&str>,
+        schedule: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let online = tensor_schedule(schedule)?;
         use pllm_compiler::fss_decoder::import::{SourceDescriptionFloorPolicy, SourceDescriptionWorkPolicy};
         let policy = match work_policy {
             None => SourceDescriptionWorkPolicy::Default,
@@ -458,7 +467,7 @@ impl NativeSourceBuilder {
         };
         let owner = self.take()?;
         let (joined, split) = py.detach(|| owner.describe_with_floor_policy_context(
-            pllm_compiler::fss_decoder::OnlineSchedule::TensorV1, policy, observe_peer_frames, floor,
+            online, policy, observe_peer_frames, floor,
         )).map_err(native_error_context)?;
         let joined = source_description(py, joined)?;
         if let Some(split) = split {

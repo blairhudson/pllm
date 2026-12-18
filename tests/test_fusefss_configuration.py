@@ -307,6 +307,22 @@ def test_checked_qwen_scheduled_factories_preserve_pinned_bounded_batch_contract
     assert resolve_runtime_composition(restored.pipeline) == resolve_runtime_composition(scheduled.pipeline)
 
 
+def test_parallel_rms_requires_checked_energy_and_preserves_source_on_replay():
+    baseline = experiment(FuseFssSourceCpu(
+        TinyModel(), numeric_profile=FuseFssSourceDecoder.DENSE_ROPE_CHECKED_ENERGY_NUMERIC_PROFILE,
+        capacity="decoder", material_delivery="batch-v1", online_schedule="tensor-v1",
+    ))
+    parallel = baseline.with_params(pipeline__linear__online_schedule="tensor-rms-v1")
+    assert parallel.configuration_digest() != baseline.configuration_digest()
+    assert loads_configuration(parallel.canonical_bytes().decode()) == parallel
+    assert parallel.with_params(pipeline__linear__online_schedule="tensor-v1") == baseline
+    for profile in PROFILES:
+        with pytest.raises(ConfigurationError, match="requires checked energy"):
+            parallel.with_params(pipeline__linear__numeric_profile=profile)
+    with pytest.raises(ConfigurationError, match="requires decoder/batch-v1"):
+        parallel.with_params(pipeline__linear__material_delivery="single")
+
+
 def test_qwen_empty_system_factory_preserves_pinned_tensor_composition(monkeypatch):
     from pathlib import Path
 

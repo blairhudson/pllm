@@ -156,6 +156,12 @@ fn protected_exact_a50_rms_generated_boundaries() {
     let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
     let tables = tables(&budget);
     let plan = rms_checked_tree(&tables).unwrap();
+    let radius = ENERGY_MAX.isqrt() as i64;
+    let spec = assume(Kind::Rms, -radius, radius, &GAMMA, &BETA);
+    let parallel = compile_parallel_checked_energy_tree(SOURCE, &spec, &tables).unwrap();
+    let rounds = |p: &Plan<'_>| wavefront::Schedule::new(p).unwrap().resources().rounds;
+    assert!(rounds(&parallel) < rounds(&plan));
+    assert_eq!(parallel.resources().secret_steps + 49, plan.resources().secret_steps);
     let old_radius = (ENERGY_MAX / WIDTH as u128).isqrt() as i64;
     let mut sparse = [0; WIDTH];
     sparse[0] = -old_radius - 1;
@@ -193,6 +199,7 @@ fn protected_exact_a50_rms_generated_boundaries() {
             expected[WIDTH] = 1;
         }
         assert_eq!(execute(&plan, &row.map(word)), expected);
+        assert_eq!(execute(&parallel, &row.map(word)), expected);
     }
 }
 
