@@ -1,0 +1,116 @@
+{
+  "schema": "pllm.shared_wide_probe.v1",
+  "scope": "local unshaped in-process queues, test dealer, signed ring64 floor by 2**16",
+  "elements": 64,
+  "repetitions": 5,
+  "native_threads": 0,
+  "independent_integer_oracle": true,
+  "arms": [
+    {
+      "method": "hybrid_tree",
+      "dependent_duplex_rounds": 6,
+      "directed_peer_bytes": [
+        10840,
+        10840
+      ],
+      "directed_payload_bytes": [
+        10112,
+        10112
+      ],
+      "directed_handshake_bytes": [
+        326,
+        326
+      ],
+      "material_per_party": {
+        "truncation_masks": 64,
+        "carry_triples": 576,
+        "entries": 5,
+        "fss_keys": 64,
+        "fss_key_bytes": 9792,
+        "prepared_prefix_bytes": 2048,
+        "logical_body_bytes": 29824
+      },
+      "samples_seconds": {
+        "preparation_seconds": [
+          0.12050550011917949,
+          0.12537920800969005,
+          0.1262761252000928,
+          0.12722124997526407,
+          0.12679154193028808
+        ],
+        "handshake_seconds": [
+          0.00021908292546868324,
+          0.0001798751763999462,
+          0.00016137491911649704,
+          0.00016133300960063934,
+          0.0001987498253583908
+        ],
+        "online_seconds": [
+          0.0009645838290452957,
+          0.0009232922457158566,
+          0.0008406671695411205,
+          0.0009091249667108059,
+          0.0009550419636070728
+        ]
+      },
+      "median_seconds": {
+        "preparation_seconds": 0.1262761252000928,
+        "handshake_seconds": 0.0001798751763999462,
+        "online_seconds": 0.0009232922457158566
+      }
+    },
+    {
+      "method": "fss_split_8x8",
+      "dependent_duplex_rounds": 3,
+      "directed_peer_bytes": [
+        2063,
+        2063
+      ],
+      "directed_payload_bytes": [
+        1698,
+        1698
+      ],
+      "directed_handshake_bytes": [
+        326,
+        326
+      ],
+      "material_per_party": {
+        "truncation_masks": 64,
+        "carry_triples": 64,
+        "entries": 2,
+        "fss_keys": 192,
+        "fss_key_bytes": 29376,
+        "prepared_prefix_bytes": 6144,
+        "logical_body_bytes": 34176
+      },
+      "samples_seconds": {
+        "preparation_seconds": [
+          0.3576075411401689,
+          0.36779450019821525,
+          0.37899787491187453,
+          0.38117945892736316,
+          0.36933529237285256
+        ],
+        "handshake_seconds": [
+          0.00016670813784003258,
+          0.00018854206427931786,
+          0.00014966586604714394,
+          0.00016958313062787056,
+          0.00016962504014372826
+        ],
+        "online_seconds": [
+          0.000728917308151722,
+          0.0007809167727828026,
+          0.0007142908871173859,
+          0.0007313750684261322,
+          0.0007065841928124428
+        ]
+      },
+      "median_seconds": {
+        "preparation_seconds": 0.36933529237285256,
+        "handshake_seconds": 0.00016958313062787056,
+        "online_seconds": 0.000728917308151722
+      }
+    }
+  ]
+}
