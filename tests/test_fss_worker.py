@@ -1046,11 +1046,16 @@ async def test_detached_holder_run_frame_custody(cluster, monkeypatch, role, fai
     monkeypatch.setattr(native, "run", fail_run)
     monkeypatch.setattr(p, "clear_failure_frames", clear)
     cancel = native.cancel
+    cancellation_at_release = []
+
+    def release_on_loop():
+        cancellation_at_release.append(jobs[0].cancelling())
+        release.set()
+        retiring.set()
 
     def release_on_cancel():
         cancel()
-        release.set()
-        loop.call_soon_threadsafe(retiring.set)
+        loop.call_soon_threadsafe(release_on_loop)
 
     monkeypatch.setattr(native, "cancel", release_on_cancel)
     try:
@@ -1099,6 +1104,7 @@ async def test_detached_holder_run_frame_custody(cluster, monkeypatch, role, fai
                 app = cluster.apps[role]
                 async with app.router.lifespan_context(app):
                     pass
+                assert cancellation_at_release == [1]
             with pytest.raises(asyncio.CancelledError):
                 await job
         else:

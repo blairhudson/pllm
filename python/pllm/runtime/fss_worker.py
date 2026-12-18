@@ -380,10 +380,13 @@ class _Attempt:
                 self.clear_failure(error)
                 errors.append(True)
         results = None
+        # Mark the shielded job cancelled before native.cancel can unblock its
+        # thread with a competing error. native_call still drains that thread.
+        if self.job is not None:
+            self.job.cancel()
         if self.native is not None:
             await drain(self.native.cancel)
         if self.job is not None:
-            self.job.cancel()
             await join(self.job)
         await join(*tasks)
         # Flush thread-safe callback scheduling, including cancelled-before-start.
