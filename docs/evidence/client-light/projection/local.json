@@ -1,0 +1,145 @@
+{
+  "scope": "local in-process two holders; post-inverse only; no WAN",
+  "width": 896,
+  "output_widths": [
+    896,
+    128,
+    128
+  ],
+  "scale": 4096,
+  "exact_oracle_lanes_per_sample": 1152,
+  "arms": {
+    "unfused": {
+      "normalization_sends_per_holder": 25,
+      "projection_sends_per_holder": 36,
+      "samples": [
+        {
+          "issuance_ms": 6.360040977597237,
+          "online_ms_including_handshake": 8.400749880820513,
+          "sends_by_holder": [
+            61,
+            61
+          ],
+          "online_peer_frame_bytes_by_holder": [
+            576744,
+            576744
+          ],
+          "handshake_frame_bytes_by_holder": [
+            331,
+            331
+          ],
+          "fresh_material_body_bytes_by_holder": [
+            1152000,
+            1152000
+          ]
+        },
+        {
+          "issuance_ms": 5.97700010985136,
+          "online_ms_including_handshake": 8.036167360842228,
+          "sends_by_holder": [
+            61,
+            61
+          ],
+          "online_peer_frame_bytes_by_holder": [
+            576744,
+            576744
+          ],
+          "handshake_frame_bytes_by_holder": [
+            331,
+            331
+          ],
+          "fresh_material_body_bytes_by_holder": [
+            1152000,
+            1152000
+          ]
+        },
+        {
+          "issuance_ms": 5.937583744525909,
+          "online_ms_including_handshake": 7.673125248402357,
+          "sends_by_holder": [
+            61,
+            61
+          ],
+          "online_peer_frame_bytes_by_holder": [
+            576744,
+            576744
+          ],
+          "handshake_frame_bytes_by_holder": [
+            331,
+            331
+          ],
+          "fresh_material_body_bytes_by_holder": [
+            1152000,
+            1152000
+          ]
+        }
+      ]
+    },
+    "batched": {
+      "normalization_sends_per_holder": 25,
+      "projection_sends_per_holder": 12,
+      "samples": [
+        {
+          "issuance_ms": 5.7062082923948765,
+          "online_ms_including_handshake": 6.555291824042797,
+          "sends_by_holder": [
+            37,
+            37
+          ],
+          "online_peer_frame_bytes_by_holder": [
+            568606,
+            568606
+          ],
+          "handshake_frame_bytes_by_holder": [
+            331,
+            331
+          ],
+          "fresh_material_body_bytes_by_holder": [
+            1152000,
+            1152000
+          ]
+        },
+        {
+          "issuance_ms": 5.69587480276823,
+          "online_ms_including_handshake": 5.779040977358818,
+          "sends_by_holder": [
+            37,
+            37
+          ],
+          "online_peer_frame_bytes_by_holder": [
+            568606,
+            568606
+          ],
+          "handshake_frame_bytes_by_holder": [
+            331,
+            331
+          ],
+          "fresh_material_body_bytes_by_holder": [
+            1152000,
+            1152000
+          ]
+        },
+        {
+          "issuance_ms": 5.706374999135733,
+          "online_ms_including_handshake": 5.60283288359642,
+          "sends_by_holder": [
+            37,
+            37
+          ],
+          "online_peer_frame_bytes_by_holder": [
+            568606,
+            568606
+          ],
+          "handshake_frame_bytes_by_holder": [
+            331,
+            331
+          ],
+          "fresh_material_body_bytes_by_holder": [
+            1152000,
+            1152000
+          ]
+        }
+      ]
+    }
+  }
+}
