@@ -298,13 +298,27 @@ cut dealer upload 45% but increased total delivery by 4.13% in the local
 comparison. It does not reduce online rounds or apply directly to this
 arithmetic-sharing layer.
 
+### Two resident layers and binary feedback
+
+[Exhaustive two-way lookahead](../evidence/client-light/shared-feedback/README.md)
+committed the same two decisions and 16 KV words as serial greedy feedback
+on two generated layers. At 30 ms RTT, exchanges fell from 554 to 278 and
+online time from 9.95 to 4.99 s. Local preparation grew from 3.82 to 7.91 s.
+The layer boundary needs no message but does not remove dependencies inside
+either layer. Even with perfect preparation, the 4.17 s propagation floor
+exceeds the two-second budget for two decisions at 1 TPS. Prioritize reducing
+attention and normalization exchanges and measuring issuance capacity before
+widening speculation. Exhaustive branching is a binary control only.
+
 ### Baseline decision: still open
 
 The SDK's `shared_party` path already exercises party-local inventory burn,
 shared MLP, RMSNorm and causal attention with resident KV. `shared_lookup`
 has a dense reference encoder and `shared_output` projects shared logits,
 but `ReferenceJointSelector` reconstructs both shares in one test process.
-It cannot supply private selection or feedback. `test_shared_mpc.py` rejects
+It cannot supply private selection or feedback. The binary probe instead
+compares two shared coordinates; general vocabulary selection and feedback
+remain open. `test_shared_mpc.py` rejects
 probabilistic ring-64 truncation at 40 session bits and ten million openings.
 Exact and FSS truncation have component tests; neither establishes a reviewed,
 funded end-to-end numeric schedule. The FuseFSS control above cannot fill these

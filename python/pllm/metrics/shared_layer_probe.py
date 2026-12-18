@@ -52,7 +52,7 @@ def _fixture(batched):
     return SharedLayerPlan(norm, attention, out, norm, mlp, 80, 4, batched), hidden
 
 
-def _oracle(plan, hidden):
+def _oracle(plan, hidden, *, check_decode=True):
     def linear(rows, matrix):
         return rows @ matrix.coefficients.T * matrix.row_multipliers // matrix.scale
 
@@ -64,7 +64,7 @@ def _oracle(plan, hidden):
     pre, _ = norm_oracle(hidden[0], plan.before_attention, True)
     heads, keys, values, uniform = attention_oracle(plan.attention, pre[None])
     projected = project(heads)
-    if np.array_equal(projected[:, -1], project(uniform)[:, -1]):
+    if check_decode and np.array_equal(projected[:, -1], project(uniform)[:, -1]):
         raise SharedMPCError("decode projection fails to distinguish uniform attention")
     skip = hidden + projected
     post, _ = norm_oracle(skip[0], plan.before_mlp, True)
@@ -73,7 +73,7 @@ def _oracle(plan, hidden):
     scale = plan.attention.scale
     activation = (gate**2 + gate * (2 * scale)) // (4 * scale)
     delta = linear(activation * up // scale, plan.mlp.down_matrix)
-    if not projected[:, -1].any() or not delta[:, -1].any():
+    if check_decode and (not projected[:, -1].any() or not delta[:, -1].any()):
         raise SharedMPCError("decode fixture has an inactive layer branch")
     return skip + delta, keys, values
 
@@ -83,12 +83,43 @@ async def _arm(link, resident, batched, truncation):
     expected, keys, values = _oracle(plan, hidden)
     positions = ((0, 3), (3 if resident else 0, 4))
     graph = json.dumps([asdict(plan), positions, truncation], sort_keys=True, default=np.ndarray.tolist)
+    schedules = [plan.schedule("layer", start, stop) for start, stop in positions]
+    runners = []
+
+    def prepare(dealer, index):
+        start, stop = positions[index]
+        return dealer.split(hidden[:, start:stop], f"input.{stop}", scale=plan.attention.scale)
+
+    async def execute(parties, index, shares):
+        start, _ = positions[index]
+        if not start:
+            runners[:] = [NetworkSharedLayer(p, plan, prefix="layer") for p in parties]
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(runner.run(x, position=start))
+                     for runner, x in zip(runners, shares, strict=True)]
+        return [t.result() for t in tasks]
+
+    def verify(index, results):
+        start, stop = positions[index]
+        result = reconstruct(*results).view(np.int64)
+        np.testing.assert_array_equal(result, expected[:, start:stop])
+        cache = [r.attention.cache_tensors() for r in runners]
+        for pair, reference in zip(zip(*cache, strict=True), (keys, values), strict=True):
+            np.testing.assert_array_equal(reconstruct(*pair).view(np.int64), reference[:, :, :stop])
+        return dict(position=start, context=stop, query_rows=stop - start,
+                    last_row_sha256=hashlib.sha256(result[:, -1].astype("<i8").tobytes()).hexdigest())
+
+    metrics = await measure_shared_steps(link, graph, schedules, truncation, prepare, execute, verify)
+    return dict(resident=resident, batch_gate_up=batched, truncation=truncation, **metrics)
+
+
+async def measure_shared_steps(link, graph, schedules, truncation, prepare, execute, verify):
+    """Preissue all steps. Only time online execution; check each step outside its timer."""
     digest = hashlib.sha256(graph.encode()).hexdigest()
     session = uuid4().hex
     dealer = ReferenceDealer(session, opened_element_budget=16_384)
     stages = []
-    for start, stop in positions:
-        floors, core = plan.schedule("layer", start, stop)
+    for floors, core in schedules:
         slots, carries = exact_probe_schedule(floors, truncation)
         stages.append((slots, core, carries))
     all_slots = tuple(slot for slots, _, _ in stages for slot in slots)
@@ -108,15 +139,14 @@ async def _arm(link, resident, batched, truncation):
     try:
         steps = []
         inputs = []
-        for (start, stop), (slots, core, carries) in zip(positions, stages, strict=True):
+        for index, (slots, core, carries) in enumerate(stages):
             began = perf_counter()
             a, b = prepare_exact_probe(dealer, inventories, slots, core, carries)
             preparation = perf_counter() - began
             if a != b:
                 raise SharedMPCError("unequal issued layer material")
-            inputs.append(dealer.split(hidden[:, start:stop], f"input.{stop}", scale=plan.attention.scale))
+            inputs.append(prepare(dealer, index))
             steps.append(dict(
-                position=start, context=stop, query_rows=stop - start,
                 local_preparation_seconds=preparation, material_per_party=asdict(a),
                 inventory_entries=len(slots) + len(core) + len(carries),
                 dependent_duplex_rounds=len(core) + len(carries) + sum(
@@ -145,25 +175,15 @@ async def _arm(link, resident, batched, truncation):
                         group.create_task(peer.handshake())
                 handshake = perf_counter() - began
                 handshake_bytes = sum(s.uploaded_bytes for s in sockets)
-                for step, shares in zip(steps, inputs, strict=True):
-                    start, stop = step["position"], step["context"]
-                    if not start:
-                        runners = [NetworkSharedLayer(p, plan, prefix="layer") for p in parties]
+                for index, (step, shares) in enumerate(zip(steps, inputs, strict=True)):
                     before = [(p.peer.stats.sent_frames, p.preprocessing.remaining,
                                p.runtime.stats.opened_elements) for p in parties]
                     sent = [s.uploaded_bytes for s in sockets]
                     began = perf_counter()
-                    async with asyncio.TaskGroup() as group:
-                        tasks = [group.create_task(runner.run(x, position=start))
-                                 for runner, x in zip(runners, shares, strict=True)]
+                    results = await execute(parties, index, shares)
                     step["online_seconds"] = perf_counter() - began
                     step["directed_tcp_bytes"] = [s.uploaded_bytes - sent[i] for i, s in enumerate(sockets)]
-                    result = reconstruct(*(t.result() for t in tasks)).view(np.int64)
-                    np.testing.assert_array_equal(result, expected[:, start:stop])
-                    cache = [r.attention.cache_tensors() for r in runners]
-                    for pair, reference in zip(zip(*cache, strict=True), (keys, values), strict=True):
-                        np.testing.assert_array_equal(reconstruct(*pair).view(np.int64), reference[:, :, :stop])
-                    step["last_row_sha256"] = hashlib.sha256(result[:, -1].astype("<i8").tobytes()).hexdigest()
+                    step.update(verify(index, results))
                     m = step["material_per_party"]
                     for p, (frames, remaining, opened) in zip(parties, before, strict=True):
                         if (p.peer.stats.sent_frames - frames != step["dependent_duplex_rounds"]
@@ -180,8 +200,7 @@ async def _arm(link, resident, batched, truncation):
                     "anchor->worker": sockets[0].uploaded_bytes, "worker->anchor": sockets[1].uploaded_bytes,
                 }:
                     raise SharedMPCError("TCP stream ledger differs from layer byte counters")
-                return dict(resident=resident, batch_gate_up=batched, truncation=truncation,
-                            handshake_seconds=handshake, handshake_bytes=handshake_bytes,
+                return dict(handshake_seconds=handshake, handshake_bytes=handshake_bytes,
                             steps=steps, wan=sample)
             finally:
                 for peer in peers:

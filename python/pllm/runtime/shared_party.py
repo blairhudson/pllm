@@ -518,6 +518,18 @@ class SharedMLPBounds:
     product: int
     output: int
 
+    @classmethod
+    def for_weights(cls, weights: SharedMLPWeights, hidden_bound: int, scale: int) -> SharedMLPBounds:
+        gate = weights.gate_matrix.output_bound(hidden_bound)
+        up = weights.up_matrix.output_bound(hidden_bound)
+        numerator = 2 * scale * gate + gate * gate
+        activation = (numerator >> (scale.bit_length() + 1)) + 1
+        product = activation * up
+        return cls(
+            hidden_bound, gate, up, numerator, activation, product,
+            weights.down_matrix.output_bound((product >> (scale.bit_length() - 1)) + 1),
+        )
+
 
 class NetworkSharedMLP:
     """Static-scale MLP executed by one party over a live peer connection."""
@@ -532,20 +544,7 @@ class NetworkSharedMLP:
         self.prefix = prefix
 
     def bounds(self, hidden_bound: int, scale: int) -> SharedMLPBounds:
-        gate = self.weights.gate_matrix.output_bound(hidden_bound)
-        up = self.weights.up_matrix.output_bound(hidden_bound)
-        numerator = 2 * scale * gate + gate * gate
-        activation = (numerator >> (scale.bit_length() + 1)) + 1
-        product = activation * up
-        return SharedMLPBounds(
-            hidden_bound,
-            gate,
-            up,
-            numerator,
-            activation,
-            product,
-            self.weights.down_matrix.output_bound((product >> (scale.bit_length() - 1)) + 1),
-        )
+        return SharedMLPBounds.for_weights(self.weights, hidden_bound, scale)
 
     async def run(
         self, hidden: SharedTensor, *, hidden_bound: int, batch_gate_up: bool = False,
