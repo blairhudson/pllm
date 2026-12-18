@@ -106,7 +106,8 @@ Reproduce with `PYTHONPATH=python uv run --no-sync python scripts/probe_client_l
 replays the same public payloads over persistent, paced TCP connections.
 `--repetitions 0` estimates only. Use `--rtt-ms` to vary propagation.
 
-First run: median of three passes per arm, 100/40 Mbps per party, 30 ms RTT.
+[First run](../evidence/client-light-wan-100-40-rtt30.json): median of three
+passes per arm, 100/40 Mbps per party, 30 ms RTT.
 Each barrier sends 896 eight-byte words per row **each way**, except the
 stretch case (4,000 bytes per row each way). Sharding splits that payload;
 replication sends a full copy per worker in both directions.
@@ -132,3 +133,75 @@ many rows actually commit. Simultaneous sends require both messages to be
 ready independently. These synthetic schedules exclude model work, client
 traffic, preparation and verification; no private protocol or acceptance
 rate has been established by this screen.
+
+## Gate 2: private feedback control
+
+With a current release wheel installed (see `CONTRIBUTING.md`), run
+`uv run --no-sync python -m examples.benchmarks.client_light_feedback --output target/client-light-feedback`.
+Use a new directory. The example creates one generated dense source and runs four
+ordinary SDK benchmarks, each with a fresh request and no warmup. All parties
+have shared 100/40 Mbps access; only the RTT and requested output count vary.
+
+This is a diagnostic control: one layer, width two, vocabulary three, checked
+energy Q12, batch delivery and tensor scheduling. Only embeddings, norms and
+the head have nonzero weights. The independent scalar reference in
+`tests/test_fss_sdk.py::test_checked_energy_generated_reference_discriminates_feedback`
+predicts `1 → 2 → 0`. Repeating the first prefix or feeding back either wrong
+ID changes the second selection. The benchmark checks decoded output digests
+and token counts against this fixture.
+
+FuseFSS uses a separate trusted dealer and two online share holders. It
+recomputes the private prefix and releases the requested IDs together. The
+difference between one and two selections includes changed preparation and
+execution, so it cannot measure streaming inter-token time. This control lacks
+resident KV reuse and malicious-provider verification. It does not qualify
+the anchor-plus-pool trust model or trained Qwen.
+
+### Measured feedback and traffic
+
+All four requests passed the feedback and WAN checks with the same model
+fingerprint. Each row links to one observation. Dealer time includes delivery;
+holder time is the longer of the two concurrent native runs. Client CPU covers
+the benchmark process during the request, including local emulation overhead.
+
+| Selections | RTT | Response s | Dealer s | Holder s | Client CPU s | Client TCP bytes | All TCP bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [1](../evidence/fusefss-sdk/feedback-1-rtt5.json) | 5 ms | 4.130 | 0.930 | 2.231 | 0.498 | 84,265 | 3,910,951 |
+| [1](../evidence/fusefss-sdk/feedback-1-rtt30.json) | 30 ms | 12.983 | 1.989 | 9.479 | 1.270 | 84,267 | 3,910,953 |
+| [2](../evidence/fusefss-sdk/feedback-2-rtt5.json) | 5 ms | 9.942 | 3.875 | 5.100 | 1.066 | 84,290 | 14,268,346 |
+| [2](../evidence/fusefss-sdk/feedback-2-rtt30.json) | 30 ms | 30.302 | 7.687 | 21.018 | 2.976 | 84,292 | 14,268,348 |
+
+TCP counts cover both directions in each request, including setup, excluding
+startup and packet headers. At 30 ms with two selections:
+
+- **Client budget missed.** Online client bodies were 304 bytes sent and
+  1,556 received (930 bytes/output combined). The full client stream cost
+  42,146 bytes/output. The shared client process peaked at 149.34 MB over its
+  lifetime; sampled aggregate RSS peaked at 466.12 MB for this arm. These
+  measurements cannot isolate phone memory or compare fresh client peaks.
+- **Dealer dominated traffic.** Dealer–holder streams carried 11,855,544 bytes
+  (83% of all traffic); holder–holder streams carried 2,328,512. Delivery
+  callbacks took 7.267 s of 7.687 s preparation.
+- **Holder execution was most sensitive to RTT.** Raising RTT by 25 ms added
+  20.36 s to response time, of which 15.92 s was in the holder interval.
+  Peer stream sizes were identical. Measure dependent exchanges directly
+  before optimizing; two elapsed-time samples cannot identify a round count.
+
+### Baseline decision: still open
+
+The SDK's `shared_party` path already exercises party-local inventory burn,
+shared MLP, RMSNorm and causal attention with resident KV. `shared_lookup`
+has a dense reference encoder and `shared_output` projects shared logits,
+but `ReferenceJointSelector` reconstructs both shares in one test process.
+It cannot supply private selection or feedback. `test_shared_mpc.py` rejects
+probabilistic ring-64 truncation at 40 session bits and ten million openings.
+Exact and FSS truncation have component tests; neither establishes a reviewed,
+funded end-to-end numeric schedule. The FuseFSS control above cannot fill these
+gaps by substituting its dealer, ring or full-prefix state contract.
+
+For separate context, [prepared selective placement](../research/all-link-frontier-reference.md#wan-placement-with-public-artifacts-staged)
+on trained Qwen2.5-0.5B with public artifacts staged, 100/40 Mbps and 30 ms RTT
+took 39.18 s for 4+8 tokens (fixed placement, 13.90 s to first token, 22.68 MB
+request streams). It staged 155.47 MB of public bundle bodies at the client.
+Different work, client responsibilities and trust assumptions preclude a
+speed comparison with the feedback fixture.
