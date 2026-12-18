@@ -4,9 +4,13 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor
+from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor, _bounded_elements
 from .shared_party import SharedComputeParty
+from .shared_reciprocal import ReciprocalLookup, check_signed_gap
 from .shared_session import SessionStatus
+
+
+_LOOKUP_MAX_ATTENTION_ELEMENTS = 16_384
 
 
 @dataclass(slots=True)
@@ -91,15 +95,69 @@ def _initial_inverse_floors(
     return bool(np.any(initializer % scale)), bool(np.any(initializer % probability_scale))
 
 
-def _check_elided_floor_bound(signed_bound: int) -> None:
-    if type(signed_bound) is not int or not 0 < signed_bound < 1 << 62:
-        raise SharedMPCError("exact truncation requires a strict signed gap")
-
-
 def _fuse_half_square(bits: int, reduced_rounds: bool) -> bool:
     # Keep ten-bit schedules usable with pure FSS and avoid crossing the
     # short-comparison threshold for the hybrid backend.
     return reduced_rounds and bits != 10
+
+
+def _validate_reciprocal_method(method: str, iterations: int) -> None:
+    if method not in ("newton", "lookup"):
+        raise ValueError("attention reciprocal method is unsupported")
+    if method == "lookup" and iterations != 4:
+        raise ValueError("attention reciprocal lookup requires four Newton refinements")
+
+
+@dataclass(frozen=True, slots=True)
+class _ScoreBounds:
+    raw: int
+    coefficient: int
+    scaled: int
+    score: int
+    square: int
+    half_square: int
+    exponential: int
+
+    @classmethod
+    def build(cls, scale: int, width: int, query_bound: int, key_bound: int) -> _ScoreBounds:
+        raw = query_bound * key_bound * width
+        coefficient = max(1, round(scale / np.sqrt(width)))
+        scaled = (raw // scale + 1) * coefficient
+        score = scaled // scale + 1
+        square = score**2
+        half_square = (square // scale + 1) * (scale // 2)
+        exponential = scale + score + half_square // scale + 1
+        return cls(raw, coefficient, scaled, score, square, half_square, exponential)
+
+    def lookup(
+        self, *, batch: int, heads: int, query_tokens: int, key_tokens: int, width: int,
+        key_tile_size: int, scale: int, probability_scale: int, value_bound: int,
+    ) -> ReciprocalLookup:
+        if not 0 < query_tokens <= key_tokens <= probability_scale or min(batch, heads, width) <= 0:
+            raise SharedMPCError("reciprocal lookup attention geometry is invalid")
+        if self.score > scale // 2:
+            raise SharedMPCError("attention score bound exceeds polynomial approximation range")
+        _bounded_elements((batch, heads, query_tokens, key_tokens), _LOOKUP_MAX_ATTENTION_ELEMENTS)
+        _bounded_elements(
+            (batch, heads, query_tokens, min(key_tile_size, key_tokens), width), _LOOKUP_MAX_ATTENTION_ELEMENTS,
+        )
+        weighted_probability = self.exponential * (2 * probability_scale + 2)
+        for bound in (self.raw, self.scaled, self.square, self.half_square, weighted_probability,
+                      (weighted_probability // scale + 1) * value_bound * key_tokens):
+            check_signed_gap(bound)
+        if probability_scale.bit_length() > 63:
+            raise SharedMPCError("reciprocal lookup probability shift is unsupported")
+
+        # Both score floors are monotone, as is x + floor(x*x/(2*S))
+        # over the enforced interval [-S/2, S/2]. This holds for both
+        # the original and fused half-square schedules.
+        low = ((-self.raw // scale) * self.coefficient) // scale
+        high = ((self.raw // scale) * self.coefficient) // scale
+        return ReciprocalLookup.build(
+            batch=batch, heads=heads, query_tokens=query_tokens, key_tokens=key_tokens,
+            scale=scale, probability_scale=probability_scale, exponential_bound=self.exponential,
+            offset_min=low + low**2 // (2 * scale), offset_max=high + high**2 // (2 * scale),
+        )
 
 
 class NetworkSharedAttention:
@@ -115,6 +173,7 @@ class NetworkSharedAttention:
         probability_scale: int = 1 << 24,
         key_tile_size: int = 64,
         reduced_rounds: bool = False,
+        reciprocal_method: str = "newton",
     ) -> None:
         if scale < 2 or scale & (scale - 1):
             raise ValueError("attention scale must be a power of two of at least two")
@@ -128,6 +187,9 @@ class NetworkSharedAttention:
             raise ValueError("attention key tile size is invalid")
         if type(reduced_rounds) is not bool:
             raise ValueError("attention reduced_rounds must be a boolean")
+        _validate_reciprocal_method(reciprocal_method, reciprocal_iterations)
+        if reciprocal_method == "lookup" and party.truncation_method == "probabilistic":
+            raise SharedMPCError("attention reciprocal lookup requires exact truncation")
         if reduced_rounds and party.truncation_method == "probabilistic":
             raise SharedMPCError("reduced-round attention requires exact truncation")
         self.party = party
@@ -137,6 +199,7 @@ class NetworkSharedAttention:
         self.probability_scale = probability_scale
         self.key_tile_size = key_tile_size
         self.reduced_rounds = reduced_rounds
+        self.reciprocal_method = reciprocal_method
 
     @staticmethod
     def _causal_mask(query_tokens: int, key_tokens: int) -> np.ndarray:
@@ -175,6 +238,19 @@ class NetworkSharedAttention:
         kv_heads = key.shape[1]
         if heads % kv_heads:
             raise SharedMPCError("query heads must be divisible by KV heads")
+        if self.reciprocal_method == "lookup" and any(
+            type(bound) is not int for bound in (query_bound, key_bound, value_bound)
+        ):
+            raise SharedMPCError("reciprocal lookup requires integer signed bounds")
+        bounds = _ScoreBounds.build(self.scale, width, query_bound, key_bound)
+        lookup = None
+        if self.reciprocal_method == "lookup":
+            lookup = bounds.lookup(
+                batch=batch, heads=heads, query_tokens=query_tokens, key_tokens=key_tokens, width=width,
+                key_tile_size=self.key_tile_size, scale=self.scale, probability_scale=self.probability_scale,
+                value_bound=value_bound,
+            )
+            lookup.check_peer(self.party, f"{self.prefix}.inverse_lookup")
         if heads != kv_heads:
             repeats = heads // kv_heads
             key = _local_tensor(
@@ -206,47 +282,41 @@ class NetworkSharedAttention:
             f"{self.prefix}.score_sum",
             np.concatenate([chunk.values for chunk in score_chunks], axis=-1),
         )
-        score_bound = query_bound * key_bound * width
         scores = await self.party.truncate(
             scores,
             f"{self.prefix}.score_truncate",
             bits=bits,
-            signed_bound=score_bound,
+            signed_bound=bounds.raw,
         )
-        scale_coefficient = max(1, round(self.scale / np.sqrt(width)))
-        scores = runtime.mul_public(scores, scale_coefficient, f"{self.prefix}.score_scale")
+        scores = runtime.mul_public(scores, bounds.coefficient, f"{self.prefix}.score_scale")
         scores = runtime.reinterpret_scale(
             scores, self.scale * self.scale, f"{self.prefix}.score_scaled"
         )
-        score_bound = ((score_bound >> bits) + 1) * scale_coefficient
         scores = await self.party.truncate(
             scores,
             f"{self.prefix}.scale_truncate",
             bits=bits,
-            signed_bound=score_bound,
+            signed_bound=bounds.scaled,
         )
-        bounded_score = (score_bound >> bits) + 1
-        if bounded_score > self.scale // 2:
+        if bounds.score > self.scale // 2:
             raise SharedMPCError("attention score bound exceeds polynomial approximation range")
         mask = self._causal_mask(query_tokens, key_tokens)[None, None, :, :]
         scores = runtime.mul_public_tensor(scores, mask, f"{self.prefix}.causal_score")
 
         score_square = await self.party.multiply(scores, scores, f"{self.prefix}.square")
-        square_bound = bounded_score * bounded_score
-        half_square_bound = ((square_bound >> bits) + 1) * (self.scale // 2)
         if _fuse_half_square(bits, self.reduced_rounds):
             # floor(floor(square / S) / 2) = floor(square / (2*S)).
-            _check_elided_floor_bound(half_square_bound)
+            check_signed_gap(bounds.half_square)
             half_square = await self.party.truncate(
                 score_square, f"{self.prefix}.half_truncate",
-                bits=bits + 1, signed_bound=square_bound,
+                bits=bits + 1, signed_bound=bounds.square,
             )
             half_square = runtime.reinterpret_scale(
                 half_square, self.scale, f"{self.prefix}.half_scaled"
             )
         else:
             score_square = await self.party.truncate(
-                score_square, f"{self.prefix}.square_truncate", bits=bits, signed_bound=square_bound,
+                score_square, f"{self.prefix}.square_truncate", bits=bits, signed_bound=bounds.square,
             )
             half_square = runtime.mul_public(
                 score_square, self.scale // 2, f"{self.prefix}.half_square"
@@ -255,7 +325,7 @@ class NetworkSharedAttention:
                 half_square, self.scale * self.scale, f"{self.prefix}.half_scaled"
             )
             half_square = await self.party.truncate(
-                half_square, f"{self.prefix}.half_truncate", bits=bits, signed_bound=half_square_bound,
+                half_square, f"{self.prefix}.half_truncate", bits=bits, signed_bound=bounds.half_square,
             )
         exponential = runtime.add(scores, half_square, f"{self.prefix}.exponential_terms")
         exponential = runtime.add_public(
@@ -263,73 +333,18 @@ class NetworkSharedAttention:
         )
 
         denominator = runtime.sum_axis(exponential, -1, f"{self.prefix}.denominator", keepdims=True)
-        initial_inverse = self._initial_inverse(past=key_tokens - query_tokens, query_tokens=query_tokens)
-        first_product_floor, first_update_floor = (
-            _initial_inverse_floors(initial_inverse, self.scale, self.probability_scale)
-            if self.reduced_rounds else (True, True)
-        )
-        inverse = runtime.mul_public(denominator, 0, f"{self.prefix}.inverse_zero")
-        inverse = runtime.reinterpret_scale(
-            inverse,
-            self.probability_scale,
-            f"{self.prefix}.inverse_scaled",
-        )
-        exponential_bound = self.scale + bounded_score + (half_square_bound >> bits) + 1
-        denominator_bound = exponential_bound * key_tokens
-        inverse = runtime.add_public(inverse, initial_inverse, f"{self.prefix}.inverse")
-        # On the enforced score interval, 1 + x + x^2/2 is in [5/8, 13/8].
-        # Public 1/count is therefore inside Newton's convergence interval.
-        inverse_bound = int(np.max(initial_inverse)) + 1
-        for iteration in range(self.reciprocal_iterations):
-            refine = f"{self.prefix}.inverse_refine_{iteration}"
-            public_inverse = self.reduced_rounds and iteration == 0
-            product_bound = denominator_bound * inverse_bound
-            if public_inverse:
-                multiplier = initial_inverse if first_product_floor else initial_inverse // self.scale
-                product = runtime.mul_public_tensor(denominator, multiplier, f"{refine}.product")
-                product = runtime.reinterpret_scale(
-                    product, self.scale * self.probability_scale if first_product_floor
-                    else self.probability_scale, f"{refine}.product_scaled",
-                )
-            else:
-                product = await self.party.multiply(denominator, inverse, f"{refine}.product")
-            if not public_inverse or first_product_floor:
-                product = await self.party.truncate(
-                    product, f"{refine}.truncate", bits=bits, signed_bound=product_bound,
-                )
-            else:
-                _check_elided_floor_bound(product_bound)
-            residual = runtime.mul_public(product, -1, f"{refine}.negate")
-            residual = runtime.add_public(
-                residual, 2 * self.probability_scale, f"{refine}.residual",
-            )
-            residual_bound = 2 * self.probability_scale + 1
-            update_bound = inverse_bound * residual_bound
-            if public_inverse:
-                multiplier = (
-                    initial_inverse if first_update_floor else initial_inverse // self.probability_scale
-                )
-                inverse = runtime.mul_public_tensor(residual, multiplier, f"{refine}.update")
-                if first_update_floor:
-                    inverse = runtime.reinterpret_scale(
-                        inverse, self.probability_scale**2, f"{refine}.update_scaled"
-                    )
-            else:
-                inverse = await self.party.multiply(inverse, residual, f"{refine}.update")
-            if not public_inverse or first_update_floor:
-                inverse = await self.party.truncate(
-                    inverse, f"{refine}.update_truncate", bits=probability_bits, signed_bound=update_bound,
-                )
-            else:
-                _check_elided_floor_bound(update_bound)
-            inverse_bound = 2 * self.probability_scale + 2
+        if lookup is None:
+            inverse = await self._newton_inverse(denominator, bounds.exponential * key_tokens, key_tokens)
+        else:
+            inverse = await lookup.evaluate(self.party, denominator, prefix=self.prefix)
+        inverse_bound = 2 * self.probability_scale + 2
         inverse = runtime.broadcast_last(inverse, key_tokens, f"{self.prefix}.inverse_broadcast")
         probability = await self.party.multiply(exponential, inverse, f"{self.prefix}.probability")
         probability = await self.party.truncate(
             probability,
             f"{self.prefix}.probability_truncate",
             bits=bits,
-            signed_bound=exponential_bound * inverse_bound,
+            signed_bound=bounds.exponential * inverse_bound,
         )
 
         weighted = None
@@ -359,13 +374,80 @@ class NetworkSharedAttention:
             )
         if weighted is None:
             raise SharedMPCError("attention value product is empty")
-        probability_bound = (exponential_bound * inverse_bound >> bits) + 1
+        probability_bound = (bounds.exponential * inverse_bound >> bits) + 1
         return await self.party.truncate(
             weighted,
             f"{self.prefix}.value_truncate",
             bits=probability_bits,
             signed_bound=probability_bound * value_bound * key_tokens,
         )
+
+    async def _newton_inverse(
+        self, denominator: SharedTensor, denominator_bound: int, key_tokens: int,
+    ) -> SharedTensor:
+        runtime = self.party.runtime
+        bits = self.scale.bit_length() - 1
+        probability_bits = self.probability_scale.bit_length() - 1
+        query_tokens = denominator.shape[2]
+        initial_inverse = self._initial_inverse(past=key_tokens - query_tokens, query_tokens=query_tokens)
+        first_product_floor, first_update_floor = (
+            _initial_inverse_floors(initial_inverse, self.scale, self.probability_scale)
+            if self.reduced_rounds else (True, True)
+        )
+        inverse = runtime.mul_public(denominator, 0, f"{self.prefix}.inverse_zero")
+        inverse = runtime.reinterpret_scale(
+            inverse,
+            self.probability_scale,
+            f"{self.prefix}.inverse_scaled",
+        )
+        inverse = runtime.add_public(inverse, initial_inverse, f"{self.prefix}.inverse")
+        # On the enforced score interval, 1 + x + x^2/2 is in [5/8, 13/8].
+        # Public 1/count is therefore inside Newton's convergence interval.
+        inverse_bound = int(np.max(initial_inverse)) + 1
+        for iteration in range(self.reciprocal_iterations):
+            refine = f"{self.prefix}.inverse_refine_{iteration}"
+            public_inverse = self.reduced_rounds and iteration == 0
+            product_bound = denominator_bound * inverse_bound
+            if public_inverse:
+                multiplier = initial_inverse if first_product_floor else initial_inverse // self.scale
+                product = runtime.mul_public_tensor(denominator, multiplier, f"{refine}.product")
+                product = runtime.reinterpret_scale(
+                    product, self.scale * self.probability_scale if first_product_floor
+                    else self.probability_scale, f"{refine}.product_scaled",
+                )
+            else:
+                product = await self.party.multiply(denominator, inverse, f"{refine}.product")
+            if not public_inverse or first_product_floor:
+                product = await self.party.truncate(
+                    product, f"{refine}.truncate", bits=bits, signed_bound=product_bound,
+                )
+            else:
+                check_signed_gap(product_bound)
+            residual = runtime.mul_public(product, -1, f"{refine}.negate")
+            residual = runtime.add_public(
+                residual, 2 * self.probability_scale, f"{refine}.residual",
+            )
+            residual_bound = 2 * self.probability_scale + 1
+            update_bound = inverse_bound * residual_bound
+            if public_inverse:
+                multiplier = (
+                    initial_inverse if first_update_floor else initial_inverse // self.probability_scale
+                )
+                inverse = runtime.mul_public_tensor(residual, multiplier, f"{refine}.update")
+                if first_update_floor:
+                    inverse = runtime.reinterpret_scale(
+                        inverse, self.probability_scale**2, f"{refine}.update_scaled"
+                    )
+            else:
+                inverse = await self.party.multiply(inverse, residual, f"{refine}.update")
+            if not public_inverse or first_update_floor:
+                inverse = await self.party.truncate(
+                    inverse, f"{refine}.update_truncate", bits=probability_bits, signed_bound=update_bound,
+                )
+            else:
+                check_signed_gap(update_bound)
+            inverse_bound = 2 * self.probability_scale + 2
+        return inverse
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,6 +470,7 @@ class SharedKVAttentionPlan:
     reciprocal_iterations: int = 4
     key_tile_size: int = 64
     reduced_rounds: bool = False
+    reciprocal_method: str = "newton"
 
     def __post_init__(self) -> None:
         if (
@@ -404,11 +487,17 @@ class SharedKVAttentionPlan:
             or type(self.reduced_rounds) is not bool
         ):
             raise ValueError("shared KV attention schedule is invalid")
+        _validate_reciprocal_method(self.reciprocal_method, self.reciprocal_iterations)
 
     def operations(
         self, prefix: str, *, batch: int, query_tokens: int, key_tokens: int,
+        hidden_bound: int | None = None, kv_hidden_bound: int | None = None,
     ) -> tuple[SharedAttentionOperation, ...]:
-        """Preparation slots in execution order, before truncation backend expansion."""
+        """Preparation slots before backend expansion.
+
+        Lookup requires the bound on the current hidden rows. For varying
+        bounds, also pass the maximum bound across the cached and current rows.
+        """
         if not prefix or min(batch, query_tokens) <= 0 or not (
             query_tokens <= key_tokens <= self.probability_scale
         ):
@@ -418,6 +507,20 @@ class SharedKVAttentionPlan:
         scalar = (*score[:-1], 1)
         bits, probability_bits = self.scale.bit_length() - 1, self.probability_scale.bit_length() - 1
         projection_bits = self.projection.scale.bit_length() - 1
+        lookup = None
+        if self.reciprocal_method == "lookup":
+            if kv_hidden_bound is None:
+                kv_hidden_bound = hidden_bound
+            if (type(hidden_bound) is not int or type(kv_hidden_bound) is not int
+                    or not 0 < hidden_bound <= kv_hidden_bound):
+                raise SharedMPCError("reciprocal lookup requires positive hidden and KV bounds")
+            query_bound = self.projection.output_bound(hidden_bound)
+            kv_bound = self.projection.output_bound(kv_hidden_bound)
+            lookup = _ScoreBounds.build(self.scale, self.width, query_bound, kv_bound).lookup(
+                batch=batch, heads=self.query_heads, query_tokens=query_tokens, key_tokens=key_tokens,
+                width=self.width, key_tile_size=self.key_tile_size, scale=self.scale,
+                probability_scale=self.probability_scale, value_bound=kv_bound,
+            )
         operations = []
         if projection_bits:
             operations.append(SharedAttentionOperation(
@@ -442,23 +545,27 @@ class SharedKVAttentionPlan:
         if not fuse_half_square:
             append("square_truncate", score, bits)
         append("half_truncate", score, bits + int(fuse_half_square))
-        if self.reduced_rounds:
-            initializer = _initial_inverse(self.probability_scale, query_tokens, key_tokens)
-            first_product_floor, first_update_floor = _initial_inverse_floors(
-                initializer, self.scale, self.probability_scale,
-            )
-        for index in range(self.reciprocal_iterations):
-            refine = f"inverse_refine_{index}"
-            if self.reduced_rounds and index == 0:
-                if first_product_floor:
+        if lookup is not None:
+            if lookup.shape[-1]:
+                append("inverse_lookup", lookup.shape, lookup.bits)
+        else:
+            if self.reduced_rounds:
+                initializer = _initial_inverse(self.probability_scale, query_tokens, key_tokens)
+                first_product_floor, first_update_floor = _initial_inverse_floors(
+                    initializer, self.scale, self.probability_scale,
+                )
+            for index in range(self.reciprocal_iterations):
+                refine = f"inverse_refine_{index}"
+                if self.reduced_rounds and index == 0:
+                    if first_product_floor:
+                        append(f"{refine}.truncate", scalar, bits)
+                    if first_update_floor:
+                        append(f"{refine}.update_truncate", scalar, probability_bits)
+                else:
+                    append(f"{refine}.product", scalar)
                     append(f"{refine}.truncate", scalar, bits)
-                if first_update_floor:
+                    append(f"{refine}.update", scalar)
                     append(f"{refine}.update_truncate", scalar, probability_bits)
-            else:
-                append(f"{refine}.product", scalar)
-                append(f"{refine}.truncate", scalar, bits)
-                append(f"{refine}.update", scalar)
-                append(f"{refine}.update_truncate", scalar, probability_bits)
         append("probability", score)
         append("probability_truncate", score, bits)
         for index, tile in enumerate(tiles):
@@ -482,6 +589,8 @@ class NetworkSharedKVAttention:
     ) -> None:
         if not prefix or not 1 <= maximum_tokens <= plan.probability_scale:
             raise ValueError("shared KV attention identity or capacity is invalid")
+        if plan.reciprocal_method == "lookup" and party.truncation_method == "probabilistic":
+            raise SharedMPCError("attention reciprocal lookup requires exact truncation")
         self.party = party
         self.plan = plan
         self.prefix = prefix
@@ -568,6 +677,7 @@ class NetworkSharedKVAttention:
                 reciprocal_iterations=plan.reciprocal_iterations,
                 key_tile_size=plan.key_tile_size,
                 reduced_rounds=plan.reduced_rounds,
+                reciprocal_method=plan.reciprocal_method,
             )
             output = await attention.run(
                 query, *self._cache.tensors(),
