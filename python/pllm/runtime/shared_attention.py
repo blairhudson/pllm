@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
-from .shared_mpc import SharedMPCError, SharedTensor
+from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor
 from .shared_party import SharedComputeParty
+from .shared_session import SessionStatus
 
 
 @dataclass(slots=True)
@@ -15,8 +16,28 @@ class SharedKVCache:
     maximum_tokens: int
     key: SharedTensor | None = None
     value: SharedTensor | None = None
+    _invalidated: bool = field(default=False, init=False, repr=False)
 
-    def append(self, key: SharedTensor, value: SharedTensor, *, independent_units: bool = False) -> None:
+    @property
+    def length(self) -> int:
+        self._require_valid()
+        return 0 if self.key is None else self.key.shape[2]
+
+    def invalidate(self) -> None:
+        self.key = self.value = None
+        self._invalidated = True
+
+    def _require_valid(self) -> None:
+        if self._invalidated:
+            raise SharedMPCError("shared KV cache was invalidated")
+
+    def append(
+        self, key: SharedTensor, value: SharedTensor, *,
+        independent_units: bool = False, position: int | None = None,
+    ) -> None:
+        length = self.length
+        if position is not None and (type(position) is not int or position != length):
+            raise SharedMPCError("shared KV cache position is stale or out of order")
         if (
             key.session_id != self.session_id
             or value.session_id != self.session_id
@@ -26,6 +47,8 @@ class SharedKVCache:
             raise SharedMPCError("KV share belongs to another party or session")
         if key.shape != value.shape or key.values.ndim != 4 or (not independent_units and key.scale != value.scale):
             raise SharedMPCError("KV shares are incompatible")
+        if length + key.shape[2] > self.maximum_tokens:
+            raise SharedMPCError("shared KV cache token budget exceeded")
         if self.key is None:
             next_key, next_value = key.values.copy(), value.values.copy()
         else:
@@ -36,12 +59,11 @@ class SharedKVCache:
                 raise SharedMPCError("KV share shape changed within session")
             next_key = np.concatenate((self.key.values, key.values), axis=2)
             next_value = np.concatenate((self.value.values, value.values), axis=2)
-        if next_key.shape[2] > self.maximum_tokens:
-            raise SharedMPCError("shared KV cache token budget exceeded")
         self.key = SharedTensor(self.session_id, "kv.key", self.party, next_key, key.scale)
         self.value = SharedTensor(self.session_id, "kv.value", self.party, next_value, value.scale)
 
     def tensors(self) -> tuple[SharedTensor, SharedTensor]:
+        self._require_valid()
         if self.key is None or self.value is None:
             raise SharedMPCError("shared KV cache is empty")
         return self.key, self.value
@@ -300,3 +322,201 @@ class NetworkSharedAttention:
             bits=self.probability_scale.bit_length() - 1,
             signed_bound=probability_bound * value_bound * key_tokens,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SharedAttentionOperation:
+    operation_id: str
+    shape: tuple[int, ...]
+    shift: int = 0  # Zero means a Beaver multiplication.
+
+
+@dataclass(frozen=True, slots=True)
+class SharedKVAttentionPlan:
+    """Public geometry and row-local Q/K/V projection for one reference layer."""
+
+    projection: PublicQuantizedMatrix
+    query_heads: int
+    kv_heads: int
+    width: int
+    scale: int
+    probability_scale: int = 1 << 24
+    reciprocal_iterations: int = 4
+    key_tile_size: int = 64
+
+    def __post_init__(self) -> None:
+        if (
+            min(self.query_heads, self.kv_heads, self.width) <= 0
+            or self.query_heads % self.kv_heads
+            or self.projection.coefficients.shape[0] != (self.query_heads + 2 * self.kv_heads) * self.width
+        ):
+            raise ValueError("shared QKV projection geometry is invalid")
+        if (
+            self.scale < 2 or self.scale & (self.scale - 1)
+            or self.probability_scale < self.scale
+            or self.probability_scale & (self.probability_scale - 1)
+            or self.reciprocal_iterations < 1 or not 1 <= self.key_tile_size <= 4096
+        ):
+            raise ValueError("shared KV attention schedule is invalid")
+
+    def operations(
+        self, prefix: str, *, batch: int, query_tokens: int, key_tokens: int,
+    ) -> tuple[SharedAttentionOperation, ...]:
+        """Preparation slots in execution order, before truncation backend expansion."""
+        if not prefix or min(batch, query_tokens) <= 0 or not (
+            query_tokens <= key_tokens <= self.probability_scale
+        ):
+            raise ValueError("shared attention step geometry is invalid")
+        base = f"{prefix}.{key_tokens}"
+        score = (batch, self.query_heads, query_tokens, key_tokens)
+        scalar = (*score[:-1], 1)
+        bits, probability_bits = self.scale.bit_length() - 1, self.probability_scale.bit_length() - 1
+        projection_bits = self.projection.scale.bit_length() - 1
+        operations = []
+        if projection_bits:
+            operations.append(SharedAttentionOperation(
+                f"{base}.qkv.truncate",
+                (batch, query_tokens, self.projection.coefficients.shape[0]),
+                projection_bits,
+            ))
+
+        def append(name: str, shape: tuple[int, ...], shift: int = 0) -> None:
+            operations.append(SharedAttentionOperation(f"{base}.attention.{name}", shape, shift))
+
+        tiles = tuple(
+            (*score[:-1], min(self.key_tile_size, key_tokens - start), self.width)
+            for start in range(0, key_tokens, self.key_tile_size)
+        )
+        for index, tile in enumerate(tiles):
+            append(f"qk.{index}", tile)
+        append("score_truncate", score, bits)
+        append("scale_truncate", score, bits)
+        append("square", score)
+        append("square_truncate", score, bits)
+        append("half_truncate", score, bits)
+        for index in range(self.reciprocal_iterations):
+            refine = f"inverse_refine_{index}"
+            append(f"{refine}.product", scalar)
+            append(f"{refine}.truncate", scalar, bits)
+            append(f"{refine}.update", scalar)
+            append(f"{refine}.update_truncate", scalar, probability_bits)
+        append("probability", score)
+        append("probability_truncate", score, bits)
+        for index, tile in enumerate(tiles):
+            append(f"value.{index}", tile)
+        append("value_truncate", (*score[:-1], self.width), probability_bits)
+        return tuple(operations)
+
+
+class NetworkSharedKVAttention:
+    """One party's serial append-only layer runner; return only new attention rows.
+
+    Input has shape [batch, new tokens, input width]. Positions count committed
+    rows. This reference runner has no model-specific Q/K positional transform.
+    A failed in-flight step retires the local cache, peer state and inventory.
+    The caller must coordinate retirement across parties and other layers.
+    """
+
+    def __init__(
+        self, party: SharedComputeParty, plan: SharedKVAttentionPlan, *,
+        prefix: str, maximum_tokens: int,
+    ) -> None:
+        if not prefix or not 1 <= maximum_tokens <= plan.probability_scale:
+            raise ValueError("shared KV attention identity or capacity is invalid")
+        self.party = party
+        self.plan = plan
+        self.prefix = prefix
+        self._cache = SharedKVCache(party.runtime.session_id, party.runtime.party, maximum_tokens)
+        self._busy = False
+        self._projected_rows = 0
+        self._kv_bound = 0
+
+    def _require_active(self) -> None:
+        if self.party.peer.state.status is not SessionStatus.ACTIVE:
+            self._cache.invalidate()
+            raise SharedMPCError("shared KV attention session is inactive")
+
+    def cache_tensors(self) -> tuple[SharedTensor, SharedTensor]:
+        """Copy party-local state for inspection after the step completes."""
+        self._require_active()
+        if self._busy:
+            raise SharedMPCError("shared KV attention step is in flight")
+        key, value = self._cache.tensors()
+        return (
+            _local_tensor(key, key.tensor_id, key.values.copy()),
+            _local_tensor(value, value.tensor_id, value.values.copy()),
+        )
+
+    @property
+    def projected_rows(self) -> int:
+        return self._projected_rows
+
+    def cancel(self) -> None:
+        self._cache.invalidate()
+        self.party.peer.state.abort("shared KV attention cancelled")
+        self.party.preprocessing.cancel()
+
+    async def run(
+        self, hidden: SharedTensor, *, position: int, hidden_bound: int,
+    ) -> SharedTensor:
+        self._require_active()
+        if self._busy:
+            raise SharedMPCError("shared KV attention step is in flight")
+        if type(position) is not int or position != self._cache.length:
+            raise SharedMPCError("shared KV cache position is stale or out of order")
+        if hidden.session_id != self.party.runtime.session_id or hidden.party != self.party.runtime.party:
+            raise SharedMPCError("shared KV input belongs to another party or session")
+        plan = self.plan
+        if (
+            len(hidden.shape) != 3 or hidden.scale != plan.scale
+            or hidden.shape[-1] != plan.projection.coefficients.shape[1]
+            or hidden_bound <= 0
+        ):
+            raise SharedMPCError("shared KV attention input geometry or bound is invalid")
+        batch, rows, _ = hidden.shape
+        stop = position + rows
+        if stop > self._cache.maximum_tokens:
+            raise SharedMPCError("shared KV cache token budget exceeded")
+        if position and self._cache.tensors()[0].shape[0] != batch:
+            raise SharedMPCError("shared KV cache batch changed within session")
+        base = f"{self.prefix}.{stop}"
+        self._busy = True
+        try:
+            projected, bound = await self.party.quantized_linear(
+                hidden, plan.projection, f"{base}.qkv", signed_bound=hidden_bound,
+            )
+            self._projected_rows += batch * rows
+            query_end = plan.query_heads * plan.width
+            key_end = query_end + plan.kv_heads * plan.width
+            tensors = tuple(
+                _local_tensor(
+                    projected, f"{base}.{name}",
+                    projected.values[..., start:end].reshape(batch, rows, heads, plan.width)
+                    .transpose(0, 2, 1, 3),
+                )
+                for name, start, end, heads in (
+                    ("query", 0, query_end, plan.query_heads),
+                    ("key", query_end, key_end, plan.kv_heads),
+                    ("value", key_end, projected.shape[-1], plan.kv_heads),
+                )
+            )
+            query, key, value = tensors
+            self._cache.append(key, value, position=position)
+            self._kv_bound = max(self._kv_bound, bound)
+            attention = NetworkSharedAttention(
+                self.party, scale=plan.scale, prefix=f"{base}.attention",
+                probability_scale=plan.probability_scale,
+                reciprocal_iterations=plan.reciprocal_iterations,
+                key_tile_size=plan.key_tile_size,
+            )
+            output = await attention.run(
+                query, *self._cache.tensors(),
+                query_bound=bound, key_bound=self._kv_bound, value_bound=self._kv_bound,
+            )
+            self._require_active()
+            return output
+        except BaseException:
+            self.cancel()
+            raise
+        finally:
+            self._busy = False

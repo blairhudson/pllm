@@ -1,0 +1,237 @@
+{
+  "protocol": "arithmetic-sharing reference: ring64 Beaver products and exact truncation",
+  "transport": "local in-process serialized peer frames; no WAN shaping",
+  "prefill_rows": 16,
+  "incremental_rows": 4,
+  "arms": [
+    {
+      "arm": "resident",
+      "steps": [
+        {
+          "position": 0,
+          "context": 16,
+          "projected_rows_per_party": 16,
+          "query_rows": 16,
+          "dependent_duplex_rounds": 168,
+          "encoded_peer_bytes_0_to_1": 471755,
+          "encoded_peer_bytes_1_to_0": 471755,
+          "opened_words_per_party": 53312,
+          "local_seconds": 0.01598816690966487,
+          "resident_array_bytes_per_party": 512,
+          "output_digest": "634a030608e502f8f8ee9d12fa78c1cd845c95308b540b857ca8995156be41d5",
+          "fresh_material": {
+            "projection_bytes": 16384,
+            "attention_bytes": 1732608,
+            "mask_elements": 3008,
+            "triple_elements": 25152,
+            "slots_per_party": 168
+          }
+        },
+        {
+          "position": 16,
+          "context": 17,
+          "projected_rows_per_party": 1,
+          "query_rows": 1,
+          "dependent_duplex_rounds": 170,
+          "encoded_peer_bytes_0_to_1": 73595,
+          "encoded_peer_bytes_1_to_0": 73595,
+          "opened_words_per_party": 3506,
+          "local_seconds": 0.014671833720058203,
+          "resident_array_bytes_per_party": 544,
+          "output_digest": "5fe9bbe1896ed44a502bc3fe2829ed03f1cafa900a3f796c215893a811a7fa9a",
+          "fresh_material": {
+            "projection_bytes": 1024,
+            "attention_bytes": 113984,
+            "mask_elements": 198,
+            "triple_elements": 1654,
+            "slots_per_party": 170
+          }
+        },
+        {
+          "position": 17,
+          "context": 18,
+          "projected_rows_per_party": 1,
+          "query_rows": 1,
+          "dependent_duplex_rounds": 170,
+          "encoded_peer_bytes_0_to_1": 75075,
+          "encoded_peer_bytes_1_to_0": 75075,
+          "opened_words_per_party": 3680,
+          "local_seconds": 0.014369667042046785,
+          "resident_array_bytes_per_party": 576,
+          "output_digest": "b75e77603851b5929d0063a4d4db07c163695da34f32884787c26e8e0cb2aa87",
+          "fresh_material": {
+            "projection_bytes": 1024,
+            "attention_bytes": 119680,
+            "mask_elements": 208,
+            "triple_elements": 1736,
+            "slots_per_party": 170
+          }
+        },
+        {
+          "position": 18,
+          "context": 19,
+          "projected_rows_per_party": 1,
+          "query_rows": 1,
+          "dependent_duplex_rounds": 170,
+          "encoded_peer_bytes_0_to_1": 76469,
+          "encoded_peer_bytes_1_to_0": 76469,
+          "opened_words_per_party": 3854,
+          "local_seconds": 0.014379665721207857,
+          "resident_array_bytes_per_party": 608,
+          "output_digest": "5eb1303ac73c4a390722cc964690a1341a8035e00c7e3c1ded65c76a3fa0a0e9",
+          "fresh_material": {
+            "projection_bytes": 1024,
+            "attention_bytes": 125376,
+            "mask_elements": 218,
+            "triple_elements": 1818,
+            "slots_per_party": 170
+          }
+        },
+        {
+          "position": 19,
+          "context": 20,
+          "projected_rows_per_party": 1,
+          "query_rows": 1,
+          "dependent_duplex_rounds": 170,
+          "encoded_peer_bytes_0_to_1": 77861,
+          "encoded_peer_bytes_1_to_0": 77861,
+          "opened_words_per_party": 4028,
+          "local_seconds": 0.014212457928806543,
+          "resident_array_bytes_per_party": 640,
+          "output_digest": "499e5a88a8e1e4b0a7ad35bbac832cead366a12b0bb0b939540c9eec16328d93",
+          "fresh_material": {
+            "projection_bytes": 1024,
+            "attention_bytes": 131072,
+            "mask_elements": 228,
+            "triple_elements": 1900,
+            "slots_per_party": 170
+          }
+        }
+      ],
+      "local_preparation_seconds": 0.019953458104282618,
+      "local_handshake_seconds": 0.0001843748614192009,
+      "handshake_bytes_by_sender": [
+        330,
+        330
+      ]
+    },
+    {
+      "arm": "prefix_replay",
+      "steps": [
+        {
+          "position": 0,
+          "context": 16,
+          "projected_rows_per_party": 16,
+          "query_rows": 16,
+          "dependent_duplex_rounds": 168,
+          "encoded_peer_bytes_0_to_1": 471755,
+          "encoded_peer_bytes_1_to_0": 471755,
+          "opened_words_per_party": 53312,
+          "local_seconds": 0.015415291301906109,
+          "resident_array_bytes_per_party": 512,
+          "output_digest": "634a030608e502f8f8ee9d12fa78c1cd845c95308b540b857ca8995156be41d5",
+          "fresh_material": {
+            "projection_bytes": 16384,
+            "attention_bytes": 1732608,
+            "mask_elements": 3008,
+            "triple_elements": 25152,
+            "slots_per_party": 168
+          }
+        },
+        {
+          "position": 0,
+          "context": 17,
+          "projected_rows_per_party": 17,
+          "query_rows": 17,
+          "dependent_duplex_rounds": 170,
+          "encoded_peer_bytes_0_to_1": 522725,
+          "encoded_peer_bytes_1_to_0": 522725,
+          "opened_words_per_party": 59602,
+          "local_seconds": 0.015062249731272459,
+          "resident_array_bytes_per_party": 544,
+          "output_digest": "5fe9bbe1896ed44a502bc3fe2829ed03f1cafa900a3f796c215893a811a7fa9a",
+          "fresh_material": {
+            "projection_bytes": 17408,
+            "attention_bytes": 1937728,
+            "mask_elements": 3366,
+            "triple_elements": 28118,
+            "slots_per_party": 170
+          }
+        },
+        {
+          "position": 0,
+          "context": 18,
+          "projected_rows_per_party": 18,
+          "query_rows": 18,
+          "dependent_duplex_rounds": 170,
+          "encoded_peer_bytes_0_to_1": 575917,
+          "encoded_peer_bytes_1_to_0": 575917,
+          "opened_words_per_party": 66240,
+          "local_seconds": 0.015944624785333872,
+          "resident_array_bytes_per_party": 576,
+          "output_digest": "b75e77603851b5929d0063a4d4db07c163695da34f32884787c26e8e0cb2aa87",
+          "fresh_material": {
+            "projection_bytes": 18432,
+            "attention_bytes": 2154240,
+            "mask_elements": 3744,
+            "triple_elements": 31248,
+            "slots_per_party": 170
+          }
+        },
+        {
+          "position": 0,
+          "context": 19,
+          "projected_rows_per_party": 19,
+          "query_rows": 19,
+          "dependent_duplex_rounds": 170,
+          "encoded_peer_bytes_0_to_1": 631805,
+          "encoded_peer_bytes_1_to_0": 631805,
+          "opened_words_per_party": 73226,
+          "local_seconds": 0.01669887499883771,
+          "resident_array_bytes_per_party": 608,
+          "output_digest": "5eb1303ac73c4a390722cc964690a1341a8035e00c7e3c1ded65c76a3fa0a0e9",
+          "fresh_material": {
+            "projection_bytes": 19456,
+            "attention_bytes": 2382144,
+            "mask_elements": 4142,
+            "triple_elements": 34542,
+            "slots_per_party": 170
+          }
+        },
+        {
+          "position": 0,
+          "context": 20,
+          "projected_rows_per_party": 20,
+          "query_rows": 20,
+          "dependent_duplex_rounds": 170,
+          "encoded_peer_bytes_0_to_1": 690477,
+          "encoded_peer_bytes_1_to_0": 690477,
+          "opened_words_per_party": 80560,
+          "local_seconds": 0.015273958910256624,
+          "resident_array_bytes_per_party": 640,
+          "output_digest": "499e5a88a8e1e4b0a7ad35bbac832cead366a12b0bb0b939540c9eec16328d93",
+          "fresh_material": {
+            "projection_bytes": 20480,
+            "attention_bytes": 2621440,
+            "mask_elements": 4560,
+            "triple_elements": 38000,
+            "slots_per_party": 170
+          }
+        }
+      ],
+      "local_preparation_seconds": 0.039796707686036825,
+      "local_handshake_seconds": 0.0001798751763999462,
+      "handshake_bytes_by_sender": [
+        330,
+        330
+      ]
+    }
+  ],
+  "checks": {
+    "integer_oracle": true,
+    "causal_kv_state": true,
+    "resident_prefix_shares_unchanged": true,
+    "distinguishes_uniform_and_last_only": true,
+    "issued_material_consumed": true
+  }
+}

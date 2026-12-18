@@ -1,0 +1,157 @@
+{
+  "protocol": "arithmetic-sharing reference: ring64 Beaver products and exact truncation",
+  "transport": "local in-process serialized peer frames; no WAN shaping",
+  "prefill_rows": 4,
+  "incremental_rows": 2,
+  "arms": [
+    {
+      "arm": "resident",
+      "steps": [
+        {
+          "position": 0,
+          "context": 4,
+          "projected_rows_per_party": 4,
+          "query_rows": 4,
+          "dependent_duplex_rounds": 166,
+          "encoded_peer_bytes_0_to_1": 83957,
+          "encoded_peer_bytes_1_to_0": 83957,
+          "opened_words_per_party": 4976,
+          "local_seconds": 0.014163375366479158,
+          "resident_array_bytes_per_party": 128,
+          "output_digest": "72a7b2149acb1a5e15b50e23522334daf3a1819a0d048da63778e705fadee218",
+          "fresh_material": {
+            "projection_bytes": 4096,
+            "attention_bytes": 159744,
+            "mask_elements": 272,
+            "triple_elements": 2352,
+            "slots_per_party": 166
+          }
+        },
+        {
+          "position": 4,
+          "context": 5,
+          "projected_rows_per_party": 1,
+          "query_rows": 1,
+          "dependent_duplex_rounds": 166,
+          "encoded_peer_bytes_0_to_1": 55587,
+          "encoded_peer_bytes_1_to_0": 55587,
+          "opened_words_per_party": 1418,
+          "local_seconds": 0.014223416801542044,
+          "resident_array_bytes_per_party": 160,
+          "output_digest": "c3c390ef8b0d3d3016d7ed0fbb7af13feeb92b38d78b2b070ed3a5e8e7edd30d",
+          "fresh_material": {
+            "projection_bytes": 1024,
+            "attention_bytes": 45632,
+            "mask_elements": 78,
+            "triple_elements": 670,
+            "slots_per_party": 166
+          }
+        },
+        {
+          "position": 5,
+          "context": 6,
+          "projected_rows_per_party": 1,
+          "query_rows": 1,
+          "dependent_duplex_rounds": 166,
+          "encoded_peer_bytes_0_to_1": 57071,
+          "encoded_peer_bytes_1_to_0": 57071,
+          "opened_words_per_party": 1592,
+          "local_seconds": 0.014888666104525328,
+          "resident_array_bytes_per_party": 192,
+          "output_digest": "c921d4622dc0eb0ebc375b2067ec84f963dacff4b01bc63baa1400ccb9aa114e",
+          "fresh_material": {
+            "projection_bytes": 1024,
+            "attention_bytes": 51328,
+            "mask_elements": 88,
+            "triple_elements": 752,
+            "slots_per_party": 166
+          }
+        }
+      ],
+      "local_preparation_seconds": 0.009332667104899883,
+      "local_handshake_seconds": 0.0001793750561773777,
+      "handshake_bytes_by_sender": [
+        330,
+        330
+      ]
+    },
+    {
+      "arm": "prefix_replay",
+      "steps": [
+        {
+          "position": 0,
+          "context": 4,
+          "projected_rows_per_party": 4,
+          "query_rows": 4,
+          "dependent_duplex_rounds": 166,
+          "encoded_peer_bytes_0_to_1": 83957,
+          "encoded_peer_bytes_1_to_0": 83957,
+          "opened_words_per_party": 4976,
+          "local_seconds": 0.013949125073850155,
+          "resident_array_bytes_per_party": 128,
+          "output_digest": "72a7b2149acb1a5e15b50e23522334daf3a1819a0d048da63778e705fadee218",
+          "fresh_material": {
+            "projection_bytes": 4096,
+            "attention_bytes": 159744,
+            "mask_elements": 272,
+            "triple_elements": 2352,
+            "slots_per_party": 166
+          }
+        },
+        {
+          "position": 0,
+          "context": 5,
+          "projected_rows_per_party": 5,
+          "query_rows": 5,
+          "dependent_duplex_rounds": 166,
+          "encoded_peer_bytes_0_to_1": 101169,
+          "encoded_peer_bytes_1_to_0": 101169,
+          "opened_words_per_party": 7090,
+          "local_seconds": 0.013800208922475576,
+          "resident_array_bytes_per_party": 160,
+          "output_digest": "c3c390ef8b0d3d3016d7ed0fbb7af13feeb92b38d78b2b070ed3a5e8e7edd30d",
+          "fresh_material": {
+            "projection_bytes": 5120,
+            "attention_bytes": 228160,
+            "mask_elements": 390,
+            "triple_elements": 3350,
+            "slots_per_party": 166
+          }
+        },
+        {
+          "position": 0,
+          "context": 6,
+          "projected_rows_per_party": 6,
+          "query_rows": 6,
+          "dependent_duplex_rounds": 166,
+          "encoded_peer_bytes_0_to_1": 120956,
+          "encoded_peer_bytes_1_to_0": 120956,
+          "opened_words_per_party": 9552,
+          "local_seconds": 0.015074499882757664,
+          "resident_array_bytes_per_party": 192,
+          "output_digest": "c921d4622dc0eb0ebc375b2067ec84f963dacff4b01bc63baa1400ccb9aa114e",
+          "fresh_material": {
+            "projection_bytes": 6144,
+            "attention_bytes": 307968,
+            "mask_elements": 528,
+            "triple_elements": 4512,
+            "slots_per_party": 166
+          }
+        }
+      ],
+      "local_preparation_seconds": 0.010092999786138535,
+      "local_handshake_seconds": 0.00014124996960163116,
+      "handshake_bytes_by_sender": [
+        330,
+        330
+      ]
+    }
+  ],
+  "checks": {
+    "integer_oracle": true,
+    "causal_kv_state": true,
+    "resident_prefix_shares_unchanged": true,
+    "distinguishes_uniform_and_last_only": true,
+    "issued_material_consumed": true
+  }
+}
