@@ -19,6 +19,7 @@ from typing import cast
 import numpy as np
 
 from .shared_carry import carry_tree_schedule
+from .shared_compact_fss import ArithmeticComparisons, issue_arithmetic_comparisons
 from .shared_mpc import (
     ExactSessionAdmission,
     ExactSessionSlot,
@@ -67,7 +68,7 @@ class _ArithmeticMaskShare:
     value: np.ndarray
     shifted: np.ndarray
     sign_bit_share: np.ndarray
-    _comparison_table: np.ndarray | None
+    _comparison_table: np.ndarray | ArithmeticComparisons | None
     _lock: Lock = field(default_factory=Lock)
 
     def __reduce_ex__(self, _: int) -> None:
@@ -75,6 +76,8 @@ class _ArithmeticMaskShare:
 
     def cancel(self) -> None:
         with self._lock:
+            if isinstance(self._comparison_table, ArithmeticComparisons):
+                self._comparison_table.cancel()
             self._comparison_table = None
 
     def carry(self, opened: np.ndarray) -> SharedTensor:
@@ -83,9 +86,14 @@ class _ArithmeticMaskShare:
         if table is None:
             raise SharedMPCError("arithmetic FSS comparison table was already consumed")
         if opened.dtype != np.uint64 or opened.shape != self.value.shape:
+            if isinstance(table, ArithmeticComparisons):
+                table.cancel()
             raise SharedMPCError("arithmetic FSS comparison opening is invalid")
         indexes = (opened.reshape(-1) & np.uint64((1 << self.bits) - 1)).astype(np.intp)
-        values = table[np.arange(opened.size), indexes].reshape(opened.shape)
+        values = (
+            table.compare_once(indexes) if isinstance(table, ArithmeticComparisons)
+            else table[np.arange(opened.size), indexes]
+        ).reshape(opened.shape)
         return SharedTensor(
             self.session_id, f"{self.mask_id}.carry.arithmetic", self.party,
             np.ascontiguousarray(values, dtype=np.uint64), 1,
@@ -355,22 +363,29 @@ class ArithmeticFssDealer:
     def _issue_direct(
         admission: ExactSessionAdmission, slot: ExactSessionSlot,
         inventories: tuple[ArithmeticFssInventory, ArithmeticFssInventory],
-        *, opened_element_budget: int | None = None,
+        *, opened_element_budget: int | None = None, compact: bool = False,
     ) -> None:
         r = _random_ring(slot.shape)
-        tables = _comparison_tables(
-            r & np.uint64((1 << slot.bits) - 1), slot.bits, secrets.token_bytes(_SEED_BYTES),
+        point = r & np.uint64((1 << slot.bits) - 1)
+        tables = issue_arithmetic_comparisons(point, slot.bits) if compact else _comparison_tables(
+            point, slot.bits, secrets.token_bytes(_SEED_BYTES),
             admission.schedule_digest, slot.operation_id,
         )
-        mask, shifted, sign = (_random_ring(slot.shape) for _ in range(3))
-        words = ((mask, shifted, sign), (r - mask, (r >> slot.bits) - shifted, (r >> 63) - sign))
-        for inventory, body, table in zip(inventories, words, tables, strict=True):
-            inventory._require_space(slot.operation_id)
-            inventory._direct[slot.operation_id] = _ArithmeticMaskShare(
-                admission.session_id, slot.operation_id, inventory.party, slot.bits,
-                admission.total_opened_elements if opened_element_budget is None else opened_element_budget,
-                *body, table,
-            )
+        try:
+            mask, shifted, sign = (_random_ring(slot.shape) for _ in range(3))
+            words = ((mask, shifted, sign), (r - mask, (r >> slot.bits) - shifted, (r >> 63) - sign))
+            for inventory, body, table in zip(inventories, words, tables, strict=True):
+                inventory._require_space(slot.operation_id)
+                inventory._direct[slot.operation_id] = _ArithmeticMaskShare(
+                    admission.session_id, slot.operation_id, inventory.party, slot.bits,
+                    admission.total_opened_elements if opened_element_budget is None else opened_element_budget,
+                    *body, table,
+                )
+        except BaseException:
+            if compact:
+                for table in tables:
+                    table.cancel()
+            raise
 
 
 class ArithmeticFssComputeParty(SharedComputeParty):
