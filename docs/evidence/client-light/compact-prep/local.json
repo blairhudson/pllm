@@ -1,0 +1,775 @@
+{
+  "schema": "pllm.shared_compact_prep_probe.v1",
+  "scope": "local generated width-four exact hybrid-tree preparation; no transport or online execution",
+  "storage_scope": "encoded packet and logical ready bodies; excludes Python objects, allocator and peak RSS",
+  "delivery_estimate": "ideal serialization only, shared 40 Mbps dealer upload, 100 Mbps down per holder",
+  "online_estimate": "scheduled exchanges and opening bodies only; unchanged by all formats",
+  "repeats": 3,
+  "workloads": [
+    {
+      "workload": "layer_prefill_decode",
+      "local_measurements": {
+        "dense_eager": {
+          "per_holder_encoded": [
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 0,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 40890,
+              "point_root_bytes": 9632,
+              "point_correction_bytes": 77000,
+              "encoded_bytes": 127596
+            },
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 0,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 40890,
+              "point_root_bytes": 9632,
+              "point_correction_bytes": 77000,
+              "encoded_bytes": 127596
+            }
+          ],
+          "per_holder_retained_before_offline_barrier_bytes": [
+            149522,
+            149522
+          ],
+          "per_holder_ready": [
+            {
+              "array_bytes": 40890,
+              "point_key_body_bytes": 86632,
+              "comparison_table_bytes": 22000,
+              "body_bytes": 149522
+            },
+            {
+              "array_bytes": 40890,
+              "point_key_body_bytes": 86632,
+              "comparison_table_bytes": 22000,
+              "body_bytes": 149522
+            }
+          ],
+          "checked_per_sample": {
+            "mask_lanes": 602,
+            "comparison_outputs": 602,
+            "triple_lanes": 748
+          },
+          "total_encoded_bytes": 255192,
+          "local_median_seconds": {
+            "dealer_issue_seconds": 0.034157542046159506,
+            "delivery_to_ready_seconds": 1.2601689170114696,
+            "per_holder_stage_seconds": [
+              8.330680429935455e-07,
+              1.125037670135498e-06
+            ],
+            "per_holder_expand_seconds": [
+              0.6237535001710057,
+              0.6326925829052925
+            ],
+            "combined_expand_seconds": 1.2601645407266915,
+            "issue_plus_ready_seconds": 1.293625459074974
+          }
+        },
+        "packed_eager": {
+          "per_holder_encoded": [
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 0,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 40890,
+              "point_root_bytes": 9632,
+              "point_correction_bytes": 73534,
+              "encoded_bytes": 124130
+            },
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 0,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 40890,
+              "point_root_bytes": 9632,
+              "point_correction_bytes": 73534,
+              "encoded_bytes": 124130
+            }
+          ],
+          "per_holder_retained_before_offline_barrier_bytes": [
+            149522,
+            149522
+          ],
+          "per_holder_ready": [
+            {
+              "array_bytes": 40890,
+              "point_key_body_bytes": 86632,
+              "comparison_table_bytes": 22000,
+              "body_bytes": 149522
+            },
+            {
+              "array_bytes": 40890,
+              "point_key_body_bytes": 86632,
+              "comparison_table_bytes": 22000,
+              "body_bytes": 149522
+            }
+          ],
+          "checked_per_sample": {
+            "mask_lanes": 602,
+            "comparison_outputs": 602,
+            "triple_lanes": 748
+          },
+          "total_encoded_bytes": 248260,
+          "local_median_seconds": {
+            "dealer_issue_seconds": 0.035154334269464016,
+            "delivery_to_ready_seconds": 1.237409499939531,
+            "per_holder_stage_seconds": [
+              9.587965905666351e-07,
+              1.0826624929904938e-06
+            ],
+            "per_holder_expand_seconds": [
+              0.6215151660144329,
+              0.6158902919851243
+            ],
+            "combined_expand_seconds": 1.2374054579995573,
+            "issue_plus_ready_seconds": 1.272563834208995
+          }
+        },
+        "seeded_packed_eager": {
+          "per_holder_encoded": [
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 32,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 0,
+              "point_root_bytes": 9632,
+              "point_correction_bytes": 73534,
+              "encoded_bytes": 83272
+            },
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 32,
+              "share_correction_bytes": 28922,
+              "dense_share_bytes": 0,
+              "point_root_bytes": 9632,
+              "point_correction_bytes": 73534,
+              "encoded_bytes": 112194
+            }
+          ],
+          "per_holder_retained_before_offline_barrier_bytes": [
+            149522,
+            149522
+          ],
+          "per_holder_ready": [
+            {
+              "array_bytes": 40890,
+              "point_key_body_bytes": 86632,
+              "comparison_table_bytes": 22000,
+              "body_bytes": 149522
+            },
+            {
+              "array_bytes": 40890,
+              "point_key_body_bytes": 86632,
+              "comparison_table_bytes": 22000,
+              "body_bytes": 149522
+            }
+          ],
+          "checked_per_sample": {
+            "mask_lanes": 602,
+            "comparison_outputs": 602,
+            "triple_lanes": 748
+          },
+          "total_encoded_bytes": 195466,
+          "local_median_seconds": {
+            "dealer_issue_seconds": 0.03515899972990155,
+            "delivery_to_ready_seconds": 1.231165625154972,
+            "per_holder_stage_seconds": [
+              8.330680429935455e-07,
+              9.997747838497162e-07
+            ],
+            "per_holder_expand_seconds": [
+              0.6098877498880029,
+              0.6212738747708499
+            ],
+            "combined_expand_seconds": 1.2311616246588528,
+            "issue_plus_ready_seconds": 1.2663246248848736
+          }
+        },
+        "seeded_packed_staged": {
+          "per_holder_encoded": [
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 32,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 0,
+              "point_root_bytes": 9632,
+              "point_correction_bytes": 73534,
+              "encoded_bytes": 83272
+            },
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 32,
+              "share_correction_bytes": 28922,
+              "dense_share_bytes": 0,
+              "point_root_bytes": 9632,
+              "point_correction_bytes": 73534,
+              "encoded_bytes": 112194
+            }
+          ],
+          "per_holder_retained_before_offline_barrier_bytes": [
+            83272,
+            112194
+          ],
+          "per_holder_ready": [
+            {
+              "array_bytes": 40890,
+              "point_key_body_bytes": 86632,
+              "comparison_table_bytes": 22000,
+              "body_bytes": 149522
+            },
+            {
+              "array_bytes": 40890,
+              "point_key_body_bytes": 86632,
+              "comparison_table_bytes": 22000,
+              "body_bytes": 149522
+            }
+          ],
+          "checked_per_sample": {
+            "mask_lanes": 602,
+            "comparison_outputs": 602,
+            "triple_lanes": 748
+          },
+          "total_encoded_bytes": 195466,
+          "local_median_seconds": {
+            "dealer_issue_seconds": 0.03645158326253295,
+            "delivery_to_ready_seconds": 1.2457982497289777,
+            "per_holder_stage_seconds": [
+              1.000240445137024e-06,
+              3.3387914299964905e-07
+            ],
+            "per_holder_expand_seconds": [
+              0.6201825831085443,
+              0.6256127920933068
+            ],
+            "combined_expand_seconds": 1.2457953752018511,
+            "issue_plus_ready_seconds": 1.2822498329915106
+          }
+        }
+      },
+      "ideal_delivery_seconds_at_shared_40_mbps_dealer_upload": {
+        "dense_eager": 0.0510384,
+        "packed_eager": 0.049652,
+        "seeded_packed_eager": 0.0390932,
+        "seeded_packed_staged": 0.0390932
+      },
+      "online_schedule_estimates": {
+        "duplex_exchanges": 178,
+        "total_peer_body_bytes": 33766
+      }
+    },
+    {
+      "workload": "feedback_serial",
+      "local_measurements": {
+        "dense_eager": {
+          "per_holder_encoded": [
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 0,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 37154,
+              "point_root_bytes": 9248,
+              "point_correction_bytes": 74494,
+              "encoded_bytes": 120970
+            },
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 0,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 37154,
+              "point_root_bytes": 9248,
+              "point_correction_bytes": 74494,
+              "encoded_bytes": 120970
+            }
+          ],
+          "per_holder_retained_before_offline_barrier_bytes": [
+            141336,
+            141336
+          ],
+          "per_holder_ready": [
+            {
+              "array_bytes": 37154,
+              "point_key_body_bytes": 83742,
+              "comparison_table_bytes": 20440,
+              "body_bytes": 141336
+            },
+            {
+              "array_bytes": 37154,
+              "point_key_body_bytes": 83742,
+              "comparison_table_bytes": 20440,
+              "body_bytes": 141336
+            }
+          ],
+          "checked_per_sample": {
+            "mask_lanes": 578,
+            "comparison_outputs": 578,
+            "triple_lanes": 634
+          },
+          "total_encoded_bytes": 241940,
+          "local_median_seconds": {
+            "dealer_issue_seconds": 0.03822854207828641,
+            "delivery_to_ready_seconds": 1.1670317919924855,
+            "per_holder_stage_seconds": [
+              8.749775588512421e-07,
+              1.125037670135498e-06
+            ],
+            "per_holder_expand_seconds": [
+              0.5867604580707848,
+              0.5802672496065497
+            ],
+            "combined_expand_seconds": 1.1670277076773345,
+            "issue_plus_ready_seconds": 1.205260334070772
+          }
+        },
+        "packed_eager": {
+          "per_holder_encoded": [
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 0,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 37154,
+              "point_root_bytes": 9248,
+              "point_correction_bytes": 71158,
+              "encoded_bytes": 117634
+            },
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 0,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 37154,
+              "point_root_bytes": 9248,
+              "point_correction_bytes": 71158,
+              "encoded_bytes": 117634
+            }
+          ],
+          "per_holder_retained_before_offline_barrier_bytes": [
+            141336,
+            141336
+          ],
+          "per_holder_ready": [
+            {
+              "array_bytes": 37154,
+              "point_key_body_bytes": 83742,
+              "comparison_table_bytes": 20440,
+              "body_bytes": 141336
+            },
+            {
+              "array_bytes": 37154,
+              "point_key_body_bytes": 83742,
+              "comparison_table_bytes": 20440,
+              "body_bytes": 141336
+            }
+          ],
+          "checked_per_sample": {
+            "mask_lanes": 578,
+            "comparison_outputs": 578,
+            "triple_lanes": 634
+          },
+          "total_encoded_bytes": 235268,
+          "local_median_seconds": {
+            "dealer_issue_seconds": 0.03827087488025427,
+            "delivery_to_ready_seconds": 1.1756057920865715,
+            "per_holder_stage_seconds": [
+              8.33999365568161e-07,
+              1.125037670135498e-06
+            ],
+            "per_holder_expand_seconds": [
+              0.5803275420330465,
+              0.605281624943018
+            ],
+            "combined_expand_seconds": 1.175602083094418,
+            "issue_plus_ready_seconds": 1.2135157501325011
+          }
+        },
+        "seeded_packed_eager": {
+          "per_holder_encoded": [
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 32,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 0,
+              "point_root_bytes": 9248,
+              "point_correction_bytes": 71158,
+              "encoded_bytes": 80512
+            },
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 32,
+              "share_correction_bytes": 27010,
+              "dense_share_bytes": 0,
+              "point_root_bytes": 9248,
+              "point_correction_bytes": 71158,
+              "encoded_bytes": 107522
+            }
+          ],
+          "per_holder_retained_before_offline_barrier_bytes": [
+            141336,
+            141336
+          ],
+          "per_holder_ready": [
+            {
+              "array_bytes": 37154,
+              "point_key_body_bytes": 83742,
+              "comparison_table_bytes": 20440,
+              "body_bytes": 141336
+            },
+            {
+              "array_bytes": 37154,
+              "point_key_body_bytes": 83742,
+              "comparison_table_bytes": 20440,
+              "body_bytes": 141336
+            }
+          ],
+          "checked_per_sample": {
+            "mask_lanes": 578,
+            "comparison_outputs": 578,
+            "triple_lanes": 634
+          },
+          "total_encoded_bytes": 188034,
+          "local_median_seconds": {
+            "dealer_issue_seconds": 0.03841304127126932,
+            "delivery_to_ready_seconds": 1.1646949998103082,
+            "per_holder_stage_seconds": [
+              8.749775588512421e-07,
+              9.997747838497162e-07
+            ],
+            "per_holder_expand_seconds": [
+              0.5840677078813314,
+              0.580356374848634
+            ],
+            "combined_expand_seconds": 1.164690707810223,
+            "issue_plus_ready_seconds": 1.204536207485944
+          }
+        },
+        "seeded_packed_staged": {
+          "per_holder_encoded": [
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 32,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 0,
+              "point_root_bytes": 9248,
+              "point_correction_bytes": 71158,
+              "encoded_bytes": 80512
+            },
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 32,
+              "share_correction_bytes": 27010,
+              "dense_share_bytes": 0,
+              "point_root_bytes": 9248,
+              "point_correction_bytes": 71158,
+              "encoded_bytes": 107522
+            }
+          ],
+          "per_holder_retained_before_offline_barrier_bytes": [
+            80512,
+            107522
+          ],
+          "per_holder_ready": [
+            {
+              "array_bytes": 37154,
+              "point_key_body_bytes": 83742,
+              "comparison_table_bytes": 20440,
+              "body_bytes": 141336
+            },
+            {
+              "array_bytes": 37154,
+              "point_key_body_bytes": 83742,
+              "comparison_table_bytes": 20440,
+              "body_bytes": 141336
+            }
+          ],
+          "checked_per_sample": {
+            "mask_lanes": 578,
+            "comparison_outputs": 578,
+            "triple_lanes": 634
+          },
+          "total_encoded_bytes": 188034,
+          "local_median_seconds": {
+            "dealer_issue_seconds": 0.0384074579924345,
+            "delivery_to_ready_seconds": 1.1589299999177456,
+            "per_holder_stage_seconds": [
+              7.91158527135849e-07,
+              3.3387914299964905e-07
+            ],
+            "per_holder_expand_seconds": [
+              0.5766260409727693,
+              0.5806012498214841
+            ],
+            "combined_expand_seconds": 1.158927416894585,
+            "issue_plus_ready_seconds": 1.1965809585526586
+          }
+        }
+      },
+      "ideal_delivery_seconds_at_shared_40_mbps_dealer_upload": {
+        "dense_eager": 0.048388,
+        "packed_eager": 0.0470536,
+        "seeded_packed_eager": 0.0376068,
+        "seeded_packed_staged": 0.0376068
+      },
+      "online_schedule_estimates": {
+        "duplex_exchanges": 348,
+        "total_peer_body_bytes": 29796
+      }
+    },
+    {
+      "workload": "feedback_lookahead",
+      "local_measurements": {
+        "dense_eager": {
+          "per_holder_encoded": [
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 0,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 79428,
+              "point_root_bytes": 19136,
+              "point_correction_bytes": 154604,
+              "encoded_bytes": 253242
+            },
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 0,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 79428,
+              "point_root_bytes": 19136,
+              "point_correction_bytes": 154604,
+              "encoded_bytes": 253242
+            }
+          ],
+          "per_holder_retained_before_offline_barrier_bytes": [
+            295584,
+            295584
+          ],
+          "per_holder_ready": [
+            {
+              "array_bytes": 79428,
+              "point_key_body_bytes": 173740,
+              "comparison_table_bytes": 42416,
+              "body_bytes": 295584
+            },
+            {
+              "array_bytes": 79428,
+              "point_key_body_bytes": 173740,
+              "comparison_table_bytes": 42416,
+              "body_bytes": 295584
+            }
+          ],
+          "checked_per_sample": {
+            "mask_lanes": 1196,
+            "comparison_outputs": 1196,
+            "triple_lanes": 1405
+          },
+          "total_encoded_bytes": 506484,
+          "local_median_seconds": {
+            "dealer_issue_seconds": 0.05892824986949563,
+            "delivery_to_ready_seconds": 2.2030687504447997,
+            "per_holder_stage_seconds": [
+              9.583309292793274e-07,
+              1.0421499609947205e-06
+            ],
+            "per_holder_expand_seconds": [
+              1.0920920837670565,
+              1.1055136658251286
+            ],
+            "combined_expand_seconds": 2.2030641669407487,
+            "issue_plus_ready_seconds": 2.2619475005194545
+          }
+        },
+        "packed_eager": {
+          "per_holder_encoded": [
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 0,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 79428,
+              "point_root_bytes": 19136,
+              "point_correction_bytes": 147684,
+              "encoded_bytes": 246322
+            },
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 0,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 79428,
+              "point_root_bytes": 19136,
+              "point_correction_bytes": 147684,
+              "encoded_bytes": 246322
+            }
+          ],
+          "per_holder_retained_before_offline_barrier_bytes": [
+            295584,
+            295584
+          ],
+          "per_holder_ready": [
+            {
+              "array_bytes": 79428,
+              "point_key_body_bytes": 173740,
+              "comparison_table_bytes": 42416,
+              "body_bytes": 295584
+            },
+            {
+              "array_bytes": 79428,
+              "point_key_body_bytes": 173740,
+              "comparison_table_bytes": 42416,
+              "body_bytes": 295584
+            }
+          ],
+          "checked_per_sample": {
+            "mask_lanes": 1196,
+            "comparison_outputs": 1196,
+            "triple_lanes": 1405
+          },
+          "total_encoded_bytes": 492644,
+          "local_median_seconds": {
+            "dealer_issue_seconds": 0.061418917030096054,
+            "delivery_to_ready_seconds": 2.193170249927789,
+            "per_holder_stage_seconds": [
+              8.330680429935455e-07,
+              9.997747838497162e-07
+            ],
+            "per_holder_expand_seconds": [
+              1.0966918333433568,
+              1.0964743751101196
+            ],
+            "combined_expand_seconds": 2.1931662084534764,
+            "issue_plus_ready_seconds": 2.254589166957885
+          }
+        },
+        "seeded_packed_eager": {
+          "per_holder_encoded": [
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 32,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 0,
+              "point_root_bytes": 19136,
+              "point_correction_bytes": 147684,
+              "encoded_bytes": 166926
+            },
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 32,
+              "share_correction_bytes": 56948,
+              "dense_share_bytes": 0,
+              "point_root_bytes": 19136,
+              "point_correction_bytes": 147684,
+              "encoded_bytes": 223874
+            }
+          ],
+          "per_holder_retained_before_offline_barrier_bytes": [
+            295584,
+            295584
+          ],
+          "per_holder_ready": [
+            {
+              "array_bytes": 79428,
+              "point_key_body_bytes": 173740,
+              "comparison_table_bytes": 42416,
+              "body_bytes": 295584
+            },
+            {
+              "array_bytes": 79428,
+              "point_key_body_bytes": 173740,
+              "comparison_table_bytes": 42416,
+              "body_bytes": 295584
+            }
+          ],
+          "checked_per_sample": {
+            "mask_lanes": 1196,
+            "comparison_outputs": 1196,
+            "triple_lanes": 1405
+          },
+          "total_encoded_bytes": 390800,
+          "local_median_seconds": {
+            "dealer_issue_seconds": 0.06149862473830581,
+            "delivery_to_ready_seconds": 2.221095375251025,
+            "per_holder_stage_seconds": [
+              8.749775588512421e-07,
+              1.041218638420105e-06
+            ],
+            "per_holder_expand_seconds": [
+              1.1187617075629532,
+              1.1046597082167864
+            ],
+            "combined_expand_seconds": 2.2210913323797286,
+            "issue_plus_ready_seconds": 2.2825939999893308
+          }
+        },
+        "seeded_packed_staged": {
+          "per_holder_encoded": [
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 32,
+              "share_correction_bytes": 0,
+              "dense_share_bytes": 0,
+              "point_root_bytes": 19136,
+              "point_correction_bytes": 147684,
+              "encoded_bytes": 166926
+            },
+            {
+              "envelope_bytes": 74,
+              "share_seed_bytes": 32,
+              "share_correction_bytes": 56948,
+              "dense_share_bytes": 0,
+              "point_root_bytes": 19136,
+              "point_correction_bytes": 147684,
+              "encoded_bytes": 223874
+            }
+          ],
+          "per_holder_retained_before_offline_barrier_bytes": [
+            166926,
+            223874
+          ],
+          "per_holder_ready": [
+            {
+              "array_bytes": 79428,
+              "point_key_body_bytes": 173740,
+              "comparison_table_bytes": 42416,
+              "body_bytes": 295584
+            },
+            {
+              "array_bytes": 79428,
+              "point_key_body_bytes": 173740,
+              "comparison_table_bytes": 42416,
+              "body_bytes": 295584
+            }
+          ],
+          "checked_per_sample": {
+            "mask_lanes": 1196,
+            "comparison_outputs": 1196,
+            "triple_lanes": 1405
+          },
+          "total_encoded_bytes": 390800,
+          "local_median_seconds": {
+            "dealer_issue_seconds": 0.06181041710078716,
+            "delivery_to_ready_seconds": 2.23118466604501,
+            "per_holder_stage_seconds": [
+              9.159557521343231e-07,
+              2.919696271419525e-07
+            ],
+            "per_holder_expand_seconds": [
+              1.1049555409699678,
+              1.1173946247436106
+            ],
+            "combined_expand_seconds": 2.2311823745258152,
+            "issue_plus_ready_seconds": 2.2929950831457973
+          }
+        }
+      },
+      "ideal_delivery_seconds_at_shared_40_mbps_dealer_upload": {
+        "dense_eager": 0.1012968,
+        "packed_eager": 0.0985288,
+        "seeded_packed_eager": 0.07816,
+        "seeded_packed_staged": 0.07816
+      },
+      "online_schedule_estimates": {
+        "duplex_exchanges": 181,
+        "total_peer_body_bytes": 64396
+      }
+    }
+  ]
+}
