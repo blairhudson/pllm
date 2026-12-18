@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import json
 import secrets
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from math import prod
 from struct import Struct
@@ -188,11 +188,7 @@ def _record(layout: _Layout, party: int, encoding: CompactPrepFormat, payload: b
     return body + hashlib.sha256(body).digest()
 
 
-def _expand(
-    record: bytes, layout: _Layout, party: int, encoding: CompactPrepFormat,
-) -> tuple[LocalPreprocessingInventory, ReadyPrepBytes]:
-    admission = layout.admission
-    session = admission.session_id
+def _record_cursor(record: bytes, layout: _Layout, party: int, encoding: CompactPrepFormat) -> _Cursor:
     view = memoryview(record)
     if len(view) < _HEADER.size + _DIGEST_BYTES or _HEADER.unpack_from(view) != (
         _MAGIC, layout.binding, party, encoding.flags, len(view) - _HEADER.size - _DIGEST_BYTES,
@@ -200,7 +196,15 @@ def _expand(
         raise SharedMPCError("compact preparation record header does not match expected role or schedule")
     if not hmac.compare_digest(hashlib.sha256(view[:-_DIGEST_BYTES]).digest(), view[-_DIGEST_BYTES:]):
         raise SharedMPCError("compact preparation record checksum is invalid")
-    cursor = _Cursor(view[_HEADER.size:-_DIGEST_BYTES])
+    return _Cursor(view[_HEADER.size:-_DIGEST_BYTES])
+
+
+def _expand(
+    record: bytes, layout: _Layout, party: int, encoding: CompactPrepFormat,
+) -> tuple[LocalPreprocessingInventory, ReadyPrepBytes]:
+    admission = layout.admission
+    session = admission.session_id
+    cursor = _record_cursor(record, layout, party, encoding)
     seed = cursor.take(_SHARE_SEED_BYTES).tobytes() if encoding.seeded else b""
     inventory = LocalPreprocessingInventory(
         session, party, capacity=len(admission.slots) + len(layout.triples),
@@ -271,6 +275,7 @@ class CompactPrepPacket:
         self._inventory: LocalPreprocessingInventory | None = None
         self._ready_bytes: ReadyPrepBytes | None = None
         self._staged = False
+        self._delivering = False
         self._lock = Lock()
 
     def __reduce_ex__(self, _: int) -> None:
@@ -293,6 +298,38 @@ class CompactPrepPacket:
                 raise SharedMPCError("compact preparation delivery belongs to another party or session")
             self._staged = True
 
+    async def deliver(
+        self, session_id: str, party: int, exchange: Callable[[bytes], Awaitable[bytes]],
+    ) -> None:
+        """Move one encoded record over an offline test transport.
+
+        The callback must return the bytes received at the holder. Only that
+        copy is staged. Failed, cancelled and misrouted transfers burn the packet.
+        """
+        with self._lock:
+            if self._record is None or self._staged:
+                raise SharedMPCError("compact preparation record is unavailable or already staged")
+            record, self._record = self._record, None
+            if session_id != self._layout.admission.session_id or type(party) is not int or party != self._party:
+                raise SharedMPCError("compact preparation delivery belongs to another party or session")
+            self._delivering = True
+        try:
+            received = await exchange(record)
+            if type(received) is not bytes or len(received) != len(record) or not hmac.compare_digest(received, record):
+                raise SharedMPCError("compact preparation delivery changed the encoded record")
+            with self._lock:
+                if not self._delivering:
+                    raise SharedMPCError("compact preparation delivery was cancelled")
+                self._record = received
+                self._staged = True
+                self._delivering = False
+        except BaseException:
+            self.cancel()
+            raise
+
+    def _expand_record(self, record: bytes) -> tuple[LocalPreprocessingInventory, ReadyPrepBytes]:
+        return _expand(record, self._layout, self._party, self._encoding)
+
     def prepare_offline(self) -> ReadyPrepBytes:
         """Consume the encoded record; publish READY only after complete expansion."""
         with self._lock:
@@ -300,9 +337,7 @@ class CompactPrepPacket:
             if record is None or not self._staged:
                 raise SharedMPCError("compact preparation record is unavailable or not staged")
             try:
-                self._inventory, self._ready_bytes = _expand(
-                    record, self._layout, self._party, self._encoding,
-                )
+                self._inventory, self._ready_bytes = self._expand_record(record)
             except ValueError as exc:
                 raise SharedMPCError("compact preparation payload is malformed") from exc
             return self._ready_bytes
@@ -319,6 +354,7 @@ class CompactPrepPacket:
 
     def cancel(self) -> None:
         with self._lock:
+            self._delivering = False
             self._record = None
             self._ready_bytes = None
             if self._inventory is not None:

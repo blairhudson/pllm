@@ -1,0 +1,123 @@
+# Replenished binary feedback
+
+Each arm starts with one READY response, runs three independent
+**execute → retire → refill** cycles, and finishes with a fresh READY replacement.
+The last replacement is checked and burned offline when the harness closes.
+The initial fill is also measured. `full_tokens_per_second` divides committed
+decisions by wall time from the initial READY boundary through the final READY
+boundary. `cold_tokens_per_second` also charges the initial fill.
+
+Each cycle starts pre-stocked, so the same runs give two matched comparison
+rates: `pre_stocked_tokens_per_second` charges peer setup, handshake, execution,
+verification and cleanup; `peer_step_tokens_per_second` charges only timed
+peer steps. Neither rate includes refill. The full rate charges dealer issuance
+and encoding, complete dealer delivery to both holders, holder expansion, prompt
+sharing, peer execution and teardown. Fixture construction and generation of
+the independent oracle precede timing; each execution checks the oracle inline.
+
+## Measurements
+
+[Three cycles per arm at 2 decisions](rtt30-2-decisions.json) and
+[at 16 decisions](rtt30-16-decisions.json), 30 ms RTT, native point preparation
+with four workers:
+
+| Response | Method | Peer steps TPS | Pre-stocked TPS | Replenished wall (s) | Replenished TPS | Cold TPS |
+|---|---|---:|---:|---:|---:|---:|
+| 2 decisions | Budgeted | 1.981 | 1.940 | 4.630 | **1.296** | 1.155 |
+| 2 decisions | Hybrid tree | 1.173 | 1.161 | 5.860 | **1.024** | 0.987 |
+| 16 decisions | Budgeted | 1.405 | 1.402 | 54.747 | 0.877 | 0.789 |
+| 16 decisions | Hybrid tree | 1.150 | 1.148 | 54.541 | 0.880 | 0.813 |
+
+Two-decision budgeted feedback hit 1 TPS in every complete cycle (1.532–1.558 s
+per pair). Hybrid tree crossed 1 TPS from READY stock but missed when charging
+the initial fill and the final replacement. Both produced `[0, 1]` each
+response, with final KV digest
+`5fad31511a626fece15c8a2225623c15f154deb1b21bfdfe17ebf366d46046ac`.
+Both 16-decision arms exceeded 1 TPS pre-stocked but missed in every
+replenished cycle (budgeted 18.191–18.298 s, hybrid tree 17.908–18.624 s).
+All 16-decision responses produced eight `[0, 1]` pairs with final KV digest
+`7dc41a010303d9d89e3d04a57c636a7fb6ef495635732600fc968bf1093ef943`.
+
+Per-response dealer stream bytes and median transfer time across the three
+replacement fills; peer bytes include the handshake:
+
+| Response | Method | Dealer → party 0 | Dealer → party 1 | Dealer total delivery (s) | Peer bytes/direction | Peer exchanges |
+|---|---|---:|---:|---:|---:|---:|
+| 2 decisions | Budgeted | 1,088,118 B / 0.232 s | 1,088,118 B / 0.230 s | 0.464 | 26,670 | 62 |
+| 2 decisions | Hybrid tree | 96,374 B / 0.034 s | 130,020 B / 0.038 s | 0.073 | 37,896 | 105 |
+| 16 decisions | Budgeted | 2,643,854 B / 0.544 s | 2,643,854 B / 0.542 s | 1.088 | 377,316 | 701 |
+| 16 decisions | Hybrid tree | 1,797,934 B / 0.374 s | 2,354,270 B / 0.484 s | 0.860 | 436,542 | 840 |
+
+Median issue/encode and holder expansion took 0.026/0.020 s (budgeted) and
+0.035/0.120 s (hybrid tree) for the two-decision response; at 16 decisions
+they took 3.203/2.557 s (budgeted) and 0.718/2.657 s (hybrid tree).
+Each delivery total includes TCP relay setup and teardown.
+
+## Protocol and limits
+
+- Both arms use the generated two-layer width-four lookahead binary decoder
+  with zero-square scores, reciprocal lookup, and secret-shared feedback and
+  KV. The harness checks each decision and every committed KV word against
+  independent greedy integer prefix replay.
+- The budgeted arm uses `prepare_wide_steps(..., direct_comparisons=True)`
+  at the existing aggregate limits. Its wire packet carries dense ring shares
+  and direct arithmetic table shares, plus packed Boolean DPF bodies. The
+  existing wide dealer expands its temporary stock before encoding; that
+  expansion is charged. The dealer burns that stock after encoding, and the
+  holders independently expand the received records. No bandwidth estimate or
+  seed-compression credit is used for the direct tables.
+- The hybrid-tree control sends the existing seeded/packed compact format
+  through the same delivery path. The arms deliberately use their respective
+  available codecs; the comparison measures the complete methods.
+- Real length-framed binary records travel over SDK-paced loopback TCP. Both
+  serial dealer flows charge the same dealer upload bucket (`anchor` in the
+  delivery relay's ledger). Each link enforces 15 ms one-way delay, 100 Mbps
+  down and 40 Mbps up per party. The separate peer relay runs only after
+  delivery and preparation complete. Stream counters include application
+  framing and exclude TCP/IP headers and retransmissions.
+- `SharedCycleStock` admits one offline refill only when empty and idle.
+  Responses claim their row before the first await, consume every scheduled
+  entry, and retire both peers before refill. Failed delivery burns both
+  records; a failed or cancelled response burns remaining inventory. No
+  asynchronous preparation overlaps a response.
+- This is an in-process trusted dealer experiment. The harness supplies prompt
+  shares and reconstructs verification outputs locally. There is no client WAN
+  transport, trained-model claim, or production activation.
+
+## Reproduce
+
+Use the [installed native module](../native-prep/README.md#reproduce) with
+checkout Python. Use `--decisions 16` for the longer response:
+
+```sh
+PYTHONPATH=python .venv/bin/python -c '
+import pllm, runpy
+pllm.__path__.insert(0, "target/native-prep-installed/pllm")
+import pllm._native
+pllm.__path__.pop(0)
+runpy.run_module("examples.benchmarks.client_light_cycle", run_name="__main__")
+' --cycles 3 --decisions 2 --rtt-ms 30 --native-threads 4
+```
+
+SDK entry points: `CompactPrepPacket.deliver()` stages only a verified
+received record, `packetize_wide_preparation()` consumes admitted budgeted
+material to produce two delivery records, `SharedCycleStock.refill()` and
+`respond()` own the one-row lifecycle, and `run_shared_cycle_probe()` runs
+the matched measurement.
+
+Validation: 59 tests passed with the installed native module, including
+late peer failure, delivery failure, no active refill, and exact token/KV
+parity with matched network ledgers.
+
+```sh
+PYTHONPATH=python .venv/bin/python -c '
+import pllm, sys
+pllm.__path__.insert(0, "target/native-prep-installed/pllm")
+import pllm._native
+pllm.__path__.pop(0)
+import pytest
+sys.exit(pytest.main(sys.argv[1:]))
+' -q tests/test_shared_cycle.py tests/test_shared_compact_prep.py \
+ tests/test_shared_sustained.py tests/test_shared_native_prep.py \
+ tests/test_shared_wide_truncation.py tests/test_wan_exchange.py
+```

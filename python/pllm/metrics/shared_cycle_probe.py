@@ -1,0 +1,304 @@
+"""Measure stocked requests and replenished wall time with real dealer records."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from contextlib import nullcontext
+from dataclasses import asdict
+from math import prod
+from time import perf_counter
+from uuid import uuid4
+
+import numpy as np
+
+from pllm.deployment.network import LinkConditions, integer
+from pllm.deployment.wan import BENCHMARK_WAN
+from pllm.runtime.shared_compact_prep import CompactPreparationDealer, CompactPrepFormat
+from pllm.runtime.shared_cycle import CyclePhase, SharedCycleStock
+from pllm.runtime.shared_cycle_wide import packetize_wide_preparation
+from pllm.runtime.shared_dpf_native import native_point_preparation
+from pllm.runtime.shared_mpc import ReferenceDealer, SharedMPCError, reconstruct
+from pllm.runtime.shared_norm_probe import exact_probe_schedule, party_truncation
+from pllm.runtime.shared_session import SessionStatus, SharedSessionCommitment
+from pllm.runtime.shared_sustained import NetworkSustainedFeedback
+from pllm.runtime.shared_wide import prepare_wide_steps
+
+from .shared_layer_probe import _PreparedSharedSteps, execute_shared_steps
+from .shared_sustained_probe import sustained_fixture, sustained_oracle
+from .wan import _check_native_sample
+from .wan_exchange import PacedPeerSocket, paced_tcp_pairs
+
+_METHODS = ("budgeted", "hybrid_tree")
+_PEER_ROLES = ("anchor", "worker")
+_DELIVERY_ROLES = ("party-0", "party-1")
+
+
+class _CyclePreparationRefused(SharedMPCError):
+    pass
+
+
+async def _deliver_packets(link, session_id, packets) -> dict:
+    began = perf_counter()
+    transfers = []
+    # The pacer's "anchor" is the dealer. Both flows debit its single upload
+    # bucket; transfer serially so each holder's completion time is meaningful.
+    async with paced_tcp_pairs(_DELIVERY_ROLES, link) as (pairs, network):
+        for party, (role, packet) in enumerate(zip(_DELIVERY_ROLES, packets, strict=True)):
+            sender, holder = map(PacedPeerSocket, pairs["anchor", role])
+            encoded = packet.encoded.encoded_bytes
+
+            async def exchange(record):
+                async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+                    group.create_task(sender.send(record))
+                    received = group.create_task(holder.recv(encoded))
+                return received.result()
+
+            started = perf_counter()
+            await packet.deliver(session_id, party, exchange)
+            elapsed = perf_counter() - started
+            if sender.uploaded_bytes != encoded + 4:
+                raise SharedMPCError("dealer TCP framing differs from encoded record length")
+            transfers.append(dict(
+                destination=role, encoded_bytes=encoded, tcp_stream_bytes=sender.uploaded_bytes,
+                seconds=elapsed,
+            ))
+        sample = network.snapshot()
+        _check_native_sample(
+            sample, BENCHMARK_WAN, {role: role for role in ("anchor", *_DELIVERY_ROLES)},
+            link_digest=link.digest,
+        )
+        expected = {f"anchor->{row['destination']}": row["tcp_stream_bytes"] for row in transfers}
+        if sample["directed_stream_bytes"] != expected:
+            raise SharedMPCError("dealer TCP meter disagrees with both delivered records")
+    return dict(seconds=perf_counter() - began, dealer_role="anchor", transfers=transfers, wan=sample)
+
+
+def _stock_packets(digest, stages):
+    triples = {name: shape for _, core, carries in stages for name, shape in (core | carries).items()}
+    if len(triples) != sum(len(core) + len(carries) for _, core, carries in stages):
+        raise SharedMPCError("cycle schedule contains duplicate triple identifiers")
+    source = CompactPreparationDealer(digest, tuple(slot for slots, _, _ in stages for slot in slots), triples)
+    admission = source.admission
+    core_bytes = 24 * sum(prod(shape) for _, core, _ in stages for shape in core.values())
+    if (admission.per_party_key_bytes > 2 << 20
+            or admission.per_party_material_body_bytes + core_bytes > 8 << 20):
+        raise SharedMPCError("cycle packets exceed the shared-layer material budget")
+    steps = [
+        dict(
+            inventory_entries=len(slots) + len(core) + len(carries),
+            dependent_duplex_rounds=2 * len(slots) + len(core) + len(carries),
+            material_per_party=dict(
+                masks=sum(prod(slot.shape) for slot in slots),
+                core_triples=sum(map(prod, core.values())),
+                carry_triples=sum(map(prod, carries.values())),
+            ),
+        )
+        for slots, core, carries in stages
+    ]
+    packets = source.issue(CompactPrepFormat(seeded=True, packed_controls=True))
+    return admission, packets, steps, admission.per_party_material_body_bytes + core_bytes
+
+
+def _wide_packets(digest, stages):
+    issued = prepare_wide_steps(
+        uuid4().hex, digest, [(slots, core) for slots, core, _ in stages], direct_comparisons=True,
+    )
+    packets = packetize_wide_preparation(issued)
+    steps = [
+        dict(
+            inventory_entries=step.entries, dependent_duplex_rounds=step.rounds,
+            material_per_party=asdict(step.material), direct_floors=step.direct_floors,
+            direct_table_bytes_per_party=step.direct_table_bytes,
+        )
+        for step in issued.steps
+    ]
+    return issued.admission, packets, steps, issued.admission.per_party_material_body_bytes
+
+
+async def _prepare_row(link, plan, prompt, digest, stages, method, native_threads):
+    began = perf_counter()
+    packets, inventories = (), []
+    try:
+        with native_point_preparation(threads=native_threads) if native_threads else nullcontext():
+            try:
+                issue = _wide_packets if method == "budgeted" else _stock_packets
+                admission, packets, steps, material_bytes = issue(digest, stages)
+            except SharedMPCError as exc:
+                raise _CyclePreparationRefused(str(exc)) from exc
+            issued = perf_counter()
+            delivery = await _deliver_packets(link, admission.session_id, packets)
+            started = perf_counter()
+            ready = []
+            for packet in packets:
+                holder_started = perf_counter()
+                footprint = packet.prepare_offline()
+                inventory = packet.take_inventory()
+                inventories.append(inventory)
+                ready.append(dict(
+                    holder_expansion_seconds=perf_counter() - holder_started,
+                    ready_bytes=footprint.body_bytes, prepared_point_prefix_bytes=footprint.comparison_table_bytes,
+                ))
+                if footprint.array_bytes + footprint.point_key_body_bytes != material_bytes:
+                    raise SharedMPCError("holder inventory body differs from dealer admission")
+            expanded = perf_counter()
+        entries = sum(step["inventory_entries"] for step in steps)
+        if any(inventory.remaining != entries for inventory in inventories):
+            raise SharedMPCError("holder READY entries differ from dealer admission")
+        rounds = sum(step["dependent_duplex_rounds"] for step in steps)
+        fingerprints = tuple(hashlib.sha256(role.encode()).hexdigest() for role in _PEER_ROLES)
+        commitment = SharedSessionCommitment(
+            admission.session_id, "shared-cycle-probe", digest, digest, digest, fingerprints, rounds,
+            admission.schedule_digest,
+        )
+        prompt_shares = ReferenceDealer(admission.session_id).split(
+            prompt, "prompt", scale=plan.feedback.layers[0].attention.scale,
+        )
+        prepared = _PreparedSharedSteps(
+            commitment, entries, party_truncation("hybrid_tree"), native_threads, steps,
+            (tuple(inventories), [prompt_shares, *((None, None) for _ in steps[1:])]),
+        )
+        return prepared, dict(
+            session_id=admission.session_id, dealer_issue_and_encode_seconds=issued - began,
+            dealer_delivery=delivery, holder_expansion_seconds=expanded - started, holders=ready,
+            material_body_bytes_per_party=material_bytes, keys_and_direct_tables_per_party=admission.per_party_key_bytes,
+            ready_entries_per_party=entries, seconds=perf_counter() - began,
+        )
+    except BaseException:
+        for inventory in inventories:
+            inventory.cancel()
+        raise
+    finally:
+        for packet in packets:
+            packet.cancel()
+
+
+async def _execute_row(link, plan, expected, prepared) -> dict:
+    runners = []
+
+    async def execute(parties, index, inputs):
+        if index == 0:
+            runners.extend(NetworkSustainedFeedback(party, plan) for party in parties)
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(runner.run(share)) for runner, share in zip(runners, inputs, strict=True)]
+        return tuple(task.result() for task in tasks)
+
+    def verify(index, results):
+        start, stop = index * plan.step_width, (index + 1) * plan.step_width
+        tokens = reconstruct(*results).view(np.int64)[0]
+        np.testing.assert_array_equal(tokens, [token for token, _ in expected[start:stop]])
+        kv = [reconstruct(*pair).view(np.int64)
+              for pair in zip(*(runner.cache_tensors() for runner in runners), strict=True)]
+        digests = []
+        for context in range(start + 1, stop + 1):
+            digest = hashlib.sha256()
+            for actual, reference in zip(kv, expected[context - 1][1], strict=True):
+                prefix = actual[:, :, :context]
+                np.testing.assert_array_equal(prefix, reference)
+                digest.update(prefix.astype("<i8").tobytes())
+            digests.append(digest.hexdigest())
+        if any(runner.position != stop for runner in runners):
+            raise SharedMPCError("cycle committed the wrong feedback boundary")
+        return dict(tokens=tokens.tolist(), kv_sha256_by_decision=digests, kv_words=sum(k.size for k in kv))
+
+    try:
+        result = await execute_shared_steps(link, prepared, execute, verify)
+        if any(runner.party.preprocessing.remaining or runner.party.peer.state.status is not SessionStatus.CLOSED
+               for runner in runners):
+            raise SharedMPCError("cycle did not fully retire peer execution")
+        return dict(result, depleted_entries_by_party=[0, 0], peers_closed=True)
+    finally:
+        for runner in runners:
+            runner.cancel()
+
+
+async def _measure_cycles(link, plan, prompt, expected, method, native_threads, count):
+    graph = json.dumps(
+        ["shared-cycle.v1", asdict(plan), method], sort_keys=True, default=np.ndarray.tolist,
+    )
+    digest = hashlib.sha256(graph.encode()).hexdigest()
+    stages = []
+    for floors, core in plan.schedule():
+        slots, carries = exact_probe_schedule(floors, "hybrid_tree")
+        stages.append((slots, core, carries))
+    stock = SharedCycleStock()
+
+    async def fill():
+        return await stock.refill(
+            lambda: _prepare_row(link, plan, prompt, digest, stages, method, native_threads),
+        )
+
+    cycles = []
+    try:
+        cold_began = perf_counter()
+        try:
+            initial = await fill()
+        except _CyclePreparationRefused as exc:
+            return dict(method=method, status="preparation_refused", error=str(exc))
+        full_began = perf_counter()
+        for index in range(count):
+            began = perf_counter()
+            result = await stock.respond(lambda prepared: _execute_row(link, plan, expected, prepared))
+            depleted = perf_counter()
+            depleted_phase = stock.phase
+            if depleted_phase is not CyclePhase.EMPTY:
+                raise SharedMPCError("cycle response did not deplete READY stock")
+            replacement = await fill()
+            refilled = perf_counter()
+            previous = initial if not cycles else cycles[-1]["replacement"]
+            cycles.append(dict(
+                cycle=index + 1, executed_session_id=previous["session_id"],
+                pre_stocked_response_seconds=depleted - began,
+                full_cycle_seconds=refilled - began, replacement=replacement,
+                stock_after_response=depleted_phase.value, stock_after_refill=stock.phase.value,
+                execution=result,
+            ))
+        ended = perf_counter()
+        if stock.phase is not CyclePhase.READY:
+            raise SharedMPCError("cycle run did not end fully replenished")
+    finally:
+        stock.close()
+    full, cold = ended - full_began, ended - cold_began
+    decisions = plan.decisions * count
+    stocked = sum(cycle["pre_stocked_response_seconds"] for cycle in cycles)
+    online = sum(step["online_seconds"] for cycle in cycles for step in cycle["execution"]["steps"])
+    return dict(
+        method=method, status="measured", initial=initial, cycles=cycles, committed_tokens=decisions,
+        full_wall_seconds=full, cold_wall_seconds=cold, pre_stocked_wall_seconds=stocked,
+        peer_step_seconds=online, full_tokens_per_second=decisions / full,
+        cold_tokens_per_second=decisions / cold, pre_stocked_tokens_per_second=decisions / stocked,
+        peer_step_tokens_per_second=decisions / online, met_full_tps_target=decisions >= full,
+        retired_replacement_session_id=cycles[-1]["replacement"]["session_id"],
+    )
+
+
+async def run_shared_cycle_probe(
+    *, cycles: int = 3, decisions: int = 2, rtt_ms: int = 30, native_threads: int = 4,
+    methods: tuple[str, ...] = _METHODS,
+) -> dict:
+    """Run matched arms with repeated execute → retire → refill barriers."""
+    integer(cycles, "cycles", minimum=2, maximum=16)
+    integer(decisions, "decisions", minimum=2, maximum=64)
+    integer(rtt_ms, "rtt_ms", minimum=1, maximum=100)
+    integer(native_threads, "native_threads", minimum=0, maximum=8)
+    if not methods or len(set(methods)) != len(methods) or any(m not in _METHODS for m in methods):
+        raise ValueError("choose unique supported shared cycle methods")
+    plan, prompt = sustained_fixture(decisions=decisions, score_method="zero_square")
+    expected = sustained_oracle(plan, prompt)
+    link = LinkConditions(latency_ms=rtt_ms / 2)
+    arms = [await _measure_cycles(link, plan, prompt, expected, method, native_threads, cycles)
+            for method in methods]
+    issued_sessions = [
+        fill["session_id"]
+        for arm in arms if arm["status"] == "measured"
+        for fill in (arm["initial"], *(cycle["replacement"] for cycle in arm["cycles"]))
+    ]
+    if len(issued_sessions) != len(set(issued_sessions)):
+        raise SharedMPCError("cycle reused a preprocessing session")
+    return dict(
+        schema="pllm.shared_cycle_probe.v1", conditions=BENCHMARK_WAN.to_spec(), rtt_ms=rtt_ms,
+        native_threads=native_threads, decisions_per_response=decisions, cycles_per_arm=cycles,
+        scope="generated two-layer width-four zero-square/lookup binary feedback; dealer and peer paced TCP",
+        arms=arms,
+    )
