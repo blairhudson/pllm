@@ -6,6 +6,9 @@
 use crate::shared_rescale_reference::Error;
 use zeroize::Zeroizing;
 
+#[path = "preprocessing.rs"]
+pub mod preprocessing;
+
 /// Private triple payload, independent of public ring metadata/struct padding.
 pub(crate) const TRIPLE_BYTES: usize = 3 * std::mem::size_of::<u64>();
 

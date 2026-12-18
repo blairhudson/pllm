@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 pub(crate) mod ring;
+pub use ring::preprocessing;
 
 pub const HEADER: usize = 78;
 pub const FRAME_BYTES: usize = HEADER + 16;

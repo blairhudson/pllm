@@ -44,6 +44,7 @@ mod replicated_transport;
 mod retained_decoder;
 mod retained_kv;
 mod row_memo;
+mod seeded_product;
 mod secret_replication;
 mod shared_rescale;
 mod shared_selection;
@@ -1864,6 +1865,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     wavelet_gated::register(module)?;
     logrow_product::register(module)?;
     mixed_gated::register(module)?;
+    seeded_product::register(module)?;
     secret_replication::register(module)?;
     centered_lift::register(module)?;
     coefficient_carry::register(module)?;

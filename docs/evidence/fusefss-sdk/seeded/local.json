@@ -1,0 +1,632 @@
+[
+  {
+    "link": "local in-process (no transport)",
+    "ring_bits": 50,
+    "lanes": 1,
+    "samples_per_arm": 11,
+    "wrapping_products_per_sample": 1,
+    "unseeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 64,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 24
+        },
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 64,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 24
+        }
+      ],
+      "total_encoded_bytes": 128,
+      "dealer_issue_ns_median": 1875,
+      "holder_expand_ns_median": [
+        83,
+        42
+      ],
+      "combined_expand_ns_median": 125,
+      "online_product_ns_median": 166,
+      "exact_products_checked": 11
+    },
+    "seeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 72,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        },
+        {
+          "correction_bytes": 8,
+          "encoded_bytes": 80,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        }
+      ],
+      "total_encoded_bytes": 152,
+      "dealer_issue_ns_median": 3417,
+      "holder_expand_ns_median": [
+        417,
+        417
+      ],
+      "combined_expand_ns_median": 833,
+      "online_product_ns_median": 167,
+      "exact_products_checked": 11
+    },
+    "saved_encoded_bytes": -24,
+    "seeded_to_unseeded_byte_ratio": 1.1875
+  },
+  {
+    "link": "local in-process (no transport)",
+    "ring_bits": 50,
+    "lanes": 2,
+    "samples_per_arm": 11,
+    "wrapping_products_per_sample": 1,
+    "unseeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 88,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 48
+        },
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 88,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 48
+        }
+      ],
+      "total_encoded_bytes": 176,
+      "dealer_issue_ns_median": 2625,
+      "holder_expand_ns_median": [
+        83,
+        83
+      ],
+      "combined_expand_ns_median": 166,
+      "online_product_ns_median": 125,
+      "exact_products_checked": 22
+    },
+    "seeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 72,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        },
+        {
+          "correction_bytes": 16,
+          "encoded_bytes": 88,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        }
+      ],
+      "total_encoded_bytes": 160,
+      "dealer_issue_ns_median": 3459,
+      "holder_expand_ns_median": [
+        417,
+        417
+      ],
+      "combined_expand_ns_median": 834,
+      "online_product_ns_median": 125,
+      "exact_products_checked": 22
+    },
+    "saved_encoded_bytes": 16,
+    "seeded_to_unseeded_byte_ratio": 0.9090909090909091
+  },
+  {
+    "link": "local in-process (no transport)",
+    "ring_bits": 50,
+    "lanes": 16,
+    "samples_per_arm": 11,
+    "wrapping_products_per_sample": 10,
+    "unseeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 424,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 384
+        },
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 424,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 384
+        }
+      ],
+      "total_encoded_bytes": 848,
+      "dealer_issue_ns_median": 12375,
+      "holder_expand_ns_median": [
+        292,
+        250
+      ],
+      "combined_expand_ns_median": 542,
+      "online_product_ns_median": 500,
+      "exact_products_checked": 176
+    },
+    "seeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 72,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        },
+        {
+          "correction_bytes": 128,
+          "encoded_bytes": 200,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        }
+      ],
+      "total_encoded_bytes": 272,
+      "dealer_issue_ns_median": 3542,
+      "holder_expand_ns_median": [
+        500,
+        583
+      ],
+      "combined_expand_ns_median": 1083,
+      "online_product_ns_median": 500,
+      "exact_products_checked": 176
+    },
+    "saved_encoded_bytes": 576,
+    "seeded_to_unseeded_byte_ratio": 0.32075471698113206
+  },
+  {
+    "link": "local in-process (no transport)",
+    "ring_bits": 50,
+    "lanes": 256,
+    "samples_per_arm": 11,
+    "wrapping_products_per_sample": 170,
+    "unseeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 6184,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 6144
+        },
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 6184,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 6144
+        }
+      ],
+      "total_encoded_bytes": 12368,
+      "dealer_issue_ns_median": 181000,
+      "holder_expand_ns_median": [
+        3333,
+        3292
+      ],
+      "combined_expand_ns_median": 6625,
+      "online_product_ns_median": 6750,
+      "exact_products_checked": 2816
+    },
+    "seeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 72,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        },
+        {
+          "correction_bytes": 2048,
+          "encoded_bytes": 2120,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        }
+      ],
+      "total_encoded_bytes": 2192,
+      "dealer_issue_ns_median": 6209,
+      "holder_expand_ns_median": [
+        2083,
+        3042
+      ],
+      "combined_expand_ns_median": 5084,
+      "online_product_ns_median": 6500,
+      "exact_products_checked": 2816
+    },
+    "saved_encoded_bytes": 10176,
+    "seeded_to_unseeded_byte_ratio": 0.17723156532988357
+  },
+  {
+    "link": "local in-process (no transport)",
+    "ring_bits": 50,
+    "lanes": 4096,
+    "samples_per_arm": 11,
+    "wrapping_products_per_sample": 2730,
+    "unseeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 98344,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 98304
+        },
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 98344,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 98304
+        }
+      ],
+      "total_encoded_bytes": 196688,
+      "dealer_issue_ns_median": 2878333,
+      "holder_expand_ns_median": [
+        51583,
+        51500
+      ],
+      "combined_expand_ns_median": 103083,
+      "online_product_ns_median": 103917,
+      "exact_products_checked": 45056
+    },
+    "seeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 72,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        },
+        {
+          "correction_bytes": 32768,
+          "encoded_bytes": 32840,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        }
+      ],
+      "total_encoded_bytes": 32912,
+      "dealer_issue_ns_median": 48667,
+      "holder_expand_ns_median": [
+        26583,
+        42333
+      ],
+      "combined_expand_ns_median": 68792,
+      "online_product_ns_median": 104417,
+      "exact_products_checked": 45056
+    },
+    "saved_encoded_bytes": 163776,
+    "seeded_to_unseeded_byte_ratio": 0.16733100138290083
+  },
+  {
+    "link": "local in-process (no transport)",
+    "ring_bits": 64,
+    "lanes": 1,
+    "samples_per_arm": 11,
+    "wrapping_products_per_sample": 1,
+    "unseeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 64,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 24
+        },
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 64,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 24
+        }
+      ],
+      "total_encoded_bytes": 128,
+      "dealer_issue_ns_median": 1875,
+      "holder_expand_ns_median": [
+        42,
+        42
+      ],
+      "combined_expand_ns_median": 83,
+      "online_product_ns_median": 83,
+      "exact_products_checked": 11
+    },
+    "seeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 72,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        },
+        {
+          "correction_bytes": 8,
+          "encoded_bytes": 80,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        }
+      ],
+      "total_encoded_bytes": 152,
+      "dealer_issue_ns_median": 3375,
+      "holder_expand_ns_median": [
+        416,
+        416
+      ],
+      "combined_expand_ns_median": 833,
+      "online_product_ns_median": 125,
+      "exact_products_checked": 11
+    },
+    "saved_encoded_bytes": -24,
+    "seeded_to_unseeded_byte_ratio": 1.1875
+  },
+  {
+    "link": "local in-process (no transport)",
+    "ring_bits": 64,
+    "lanes": 2,
+    "samples_per_arm": 11,
+    "wrapping_products_per_sample": 1,
+    "unseeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 88,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 48
+        },
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 88,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 48
+        }
+      ],
+      "total_encoded_bytes": 176,
+      "dealer_issue_ns_median": 2583,
+      "holder_expand_ns_median": [
+        83,
+        83
+      ],
+      "combined_expand_ns_median": 166,
+      "online_product_ns_median": 125,
+      "exact_products_checked": 22
+    },
+    "seeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 72,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        },
+        {
+          "correction_bytes": 16,
+          "encoded_bytes": 88,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        }
+      ],
+      "total_encoded_bytes": 160,
+      "dealer_issue_ns_median": 3458,
+      "holder_expand_ns_median": [
+        417,
+        416
+      ],
+      "combined_expand_ns_median": 833,
+      "online_product_ns_median": 125,
+      "exact_products_checked": 22
+    },
+    "saved_encoded_bytes": 16,
+    "seeded_to_unseeded_byte_ratio": 0.9090909090909091
+  },
+  {
+    "link": "local in-process (no transport)",
+    "ring_bits": 64,
+    "lanes": 16,
+    "samples_per_arm": 11,
+    "wrapping_products_per_sample": 10,
+    "unseeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 424,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 384
+        },
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 424,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 384
+        }
+      ],
+      "total_encoded_bytes": 848,
+      "dealer_issue_ns_median": 12375,
+      "holder_expand_ns_median": [
+        250,
+        250
+      ],
+      "combined_expand_ns_median": 541,
+      "online_product_ns_median": 500,
+      "exact_products_checked": 176
+    },
+    "seeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 72,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        },
+        {
+          "correction_bytes": 128,
+          "encoded_bytes": 200,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        }
+      ],
+      "total_encoded_bytes": 272,
+      "dealer_issue_ns_median": 3542,
+      "holder_expand_ns_median": [
+        541,
+        542
+      ],
+      "combined_expand_ns_median": 1083,
+      "online_product_ns_median": 500,
+      "exact_products_checked": 176
+    },
+    "saved_encoded_bytes": 576,
+    "seeded_to_unseeded_byte_ratio": 0.32075471698113206
+  },
+  {
+    "link": "local in-process (no transport)",
+    "ring_bits": 64,
+    "lanes": 256,
+    "samples_per_arm": 11,
+    "wrapping_products_per_sample": 170,
+    "unseeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 6184,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 6144
+        },
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 6184,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 6144
+        }
+      ],
+      "total_encoded_bytes": 12368,
+      "dealer_issue_ns_median": 180666,
+      "holder_expand_ns_median": [
+        3292,
+        3292
+      ],
+      "combined_expand_ns_median": 6625,
+      "online_product_ns_median": 6500,
+      "exact_products_checked": 2816
+    },
+    "seeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 72,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        },
+        {
+          "correction_bytes": 2048,
+          "encoded_bytes": 2120,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        }
+      ],
+      "total_encoded_bytes": 2192,
+      "dealer_issue_ns_median": 6250,
+      "holder_expand_ns_median": [
+        2041,
+        3041
+      ],
+      "combined_expand_ns_median": 5042,
+      "online_product_ns_median": 6583,
+      "exact_products_checked": 2816
+    },
+    "saved_encoded_bytes": 10176,
+    "seeded_to_unseeded_byte_ratio": 0.17723156532988357
+  },
+  {
+    "link": "local in-process (no transport)",
+    "ring_bits": 64,
+    "lanes": 4096,
+    "samples_per_arm": 11,
+    "wrapping_products_per_sample": 2730,
+    "unseeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 98344,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 98304
+        },
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 98344,
+          "header_bytes": 40,
+          "seed_bytes": 0,
+          "unseeded_triple_bytes": 98304
+        }
+      ],
+      "total_encoded_bytes": 196688,
+      "dealer_issue_ns_median": 2892792,
+      "holder_expand_ns_median": [
+        51625,
+        51584
+      ],
+      "combined_expand_ns_median": 103208,
+      "online_product_ns_median": 102667,
+      "exact_products_checked": 45056
+    },
+    "seeded": {
+      "holders": [
+        {
+          "correction_bytes": 0,
+          "encoded_bytes": 72,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        },
+        {
+          "correction_bytes": 32768,
+          "encoded_bytes": 32840,
+          "header_bytes": 40,
+          "seed_bytes": 32,
+          "unseeded_triple_bytes": 0
+        }
+      ],
+      "total_encoded_bytes": 32912,
+      "dealer_issue_ns_median": 48708,
+      "holder_expand_ns_median": [
+        26500,
+        42334
+      ],
+      "combined_expand_ns_median": 68750,
+      "online_product_ns_median": 103583,
+      "exact_products_checked": 45056
+    },
+    "saved_encoded_bytes": 163776,
+    "seeded_to_unseeded_byte_ratio": 0.16733100138290083
+  }
+]
