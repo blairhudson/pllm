@@ -6,8 +6,9 @@ import asyncio
 import hashlib
 import json
 from contextlib import nullcontext
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from math import prod
+from threading import Lock
 from time import perf_counter
 from uuid import uuid4
 
@@ -126,6 +127,7 @@ def _prepare_packets(source, encoding, core, carries):
     """Expand both holder packets locally before opening any online connection."""
     admission = source.admission
     packets = source.issue(encoding)
+    inventories = []
     try:
         for i, packet in enumerate(packets):
             packet.stage(admission.session_id, i)
@@ -140,15 +142,47 @@ def _prepare_packets(source, encoding, core, carries):
         )
         metrics = dict(encoding=asdict(encoding), encoded_bytes=[p.encoded.encoded_bytes for p in packets],
                        ready_bytes_per_party=left.body_bytes)
-        return tuple(packet.take_inventory() for packet in packets), material, metrics
+        for packet in packets:
+            inventories.append(packet.take_inventory())
+        return tuple(inventories), material, metrics
+    except BaseException:
+        for inventory in inventories:
+            inventory.cancel()
+        raise
     finally:
         for packet in packets:
             packet.cancel()
 
 
-async def measure_shared_steps(link, graph, schedules, truncation, prepare, execute, verify, *,
-                               native_threads=0, packet_format: CompactPrepFormat | None = None):
-    """Preissue all steps. Only time online execution; check each step outside its timer."""
+@dataclass(slots=True, repr=False, eq=False)
+class _PreparedSharedSteps:
+    commitment: SharedSessionCommitment
+    entries: int
+    method: str
+    native_threads: int
+    steps: list
+    _material: tuple | None
+    _lock: Lock = field(default_factory=Lock, init=False)
+
+    def __reduce_ex__(self, _):
+        raise TypeError("prepared shared steps cannot be copied or serialized")
+
+    def _take_material(self):
+        with self._lock:
+            material, self._material = self._material, None
+        return material
+
+    def cancel(self):
+        material = self._take_material()
+        if material is not None:
+            inventories, _ = material
+            for inventory in inventories:
+                inventory.cancel()
+
+
+def prepare_shared_steps(graph, schedules, truncation, prepare, *,
+                         native_threads=0, packet_format: CompactPrepFormat | None = None):
+    """Issue fresh material and input shares offline; caller must execute or cancel."""
     method = party_truncation(truncation)
     digest = hashlib.sha256(graph.encode()).hexdigest()
     stages = []
@@ -218,16 +252,32 @@ async def measure_shared_steps(link, graph, schedules, truncation, prepare, exec
         if packet_source is None:
             for inventory in inventories:
                 inventory.bind_exact_admission(admission)
+        return _PreparedSharedSteps(commitment, entries, method, native_threads, steps, (inventories, inputs))
+    except BaseException:
+        for inventory in inventories:
+            inventory.cancel()
+        raise
+
+
+async def execute_shared_steps(link, prepared, execute, verify):
+    """Claim prepared material once, for one shaped peer session."""
+    material = prepared._take_material()
+    if material is None:
+        raise SharedMPCError("prepared shared steps were consumed or cancelled")
+    inventories, inputs = material
+    commitment = prepared.commitment
+    steps = prepared.steps
+    try:
         async with paced_tcp_pairs(["worker"], link) as (pairs, network):
             sockets = tuple(PacedPeerSocket(sock) for sock in pairs["anchor", "worker"])
             peers = tuple(SharedPeerConnection(
                 SharedSessionState(commitment, party=i), sockets[i], max_payload_bytes=128 << 10,
-                authenticated_peer_fingerprint=fingerprints[1 - i], timeout_seconds=5,
+                authenticated_peer_fingerprint=commitment.party_fingerprints[1 - i], timeout_seconds=5,
             ) for i in (0, 1))
             parties = tuple(SharedComputeParty(
-                PartyRuntime(session, i, burn_ledger=PreprocessingBurnLedger(capacity=entries)),
+                PartyRuntime(commitment.session_id, i, burn_ledger=PreprocessingBurnLedger(capacity=prepared.entries)),
                 peers[i], inventories[i], max_opening_elements=16_384,
-                truncation=method,
+                truncation=prepared.method,
             ) for i in (0, 1))
             try:
                 began = perf_counter()
@@ -252,7 +302,8 @@ async def measure_shared_steps(link, graph, schedules, truncation, prepare, exec
                                 or p.runtime.stats.opened_elements - opened != m["masks"] + 2 * (
                                     m["core_triples"] + m["carry_triples"])):
                             raise SharedMPCError("measured layer execution differs from schedule")
-                if any(p.preprocessing.remaining or p.peer.stats.received_frames != rounds for p in parties):
+                if any(p.preprocessing.remaining or p.peer.stats.received_frames != commitment.maximum_operations
+                       for p in parties):
                     raise SharedMPCError("incomplete layer execution")
                 sample = network.snapshot()
                 _check_native_sample(sample, BENCHMARK_WAN, {"anchor": "anchor", "worker": "worker"},
@@ -261,14 +312,27 @@ async def measure_shared_steps(link, graph, schedules, truncation, prepare, exec
                     "anchor->worker": sockets[0].uploaded_bytes, "worker->anchor": sockets[1].uploaded_bytes,
                 }:
                     raise SharedMPCError("TCP stream ledger differs from layer byte counters")
-                return dict(native_threads=native_threads, handshake_seconds=handshake, handshake_bytes=handshake_bytes,
-                            steps=steps, wan=sample)
+                return dict(native_threads=prepared.native_threads, handshake_seconds=handshake,
+                            handshake_bytes=handshake_bytes, steps=steps, wan=sample)
+            except BaseException as exc:
+                for peer in peers:
+                    peer.state.abort(f"shared step execution failed: {type(exc).__name__}")
+                raise
             finally:
                 for peer in peers:
                     await peer.close()
     finally:
         for inventory in inventories:
             inventory.cancel()
+
+
+async def measure_shared_steps(link, graph, schedules, truncation, prepare, execute, verify, *,
+                               native_threads=0, packet_format: CompactPrepFormat | None = None):
+    """Preissue all steps. Only time online execution; check each step outside its timer."""
+    prepared = prepare_shared_steps(
+        graph, schedules, truncation, prepare, native_threads=native_threads, packet_format=packet_format,
+    )
+    return await execute_shared_steps(link, prepared, execute, verify)
 
 
 async def run_shared_layer_probe(*, rtt_ms: int = 30, compare_rounds: bool = False,
