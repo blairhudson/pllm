@@ -13,7 +13,7 @@ from .shared_session import SessionStatus
 
 
 class NetworkSharedPrefixAttention:
-    """Project three rows once; optionally reuse causal attention on the common row."""
+    """Attend over three projected rows, optionally reusing common-row attention."""
 
     def __init__(
         self, party: SharedComputeParty, plan: SharedKVAttentionPlan, *, prefix: str,
@@ -110,24 +110,38 @@ class NetworkSharedPrefixAttention:
         self.party.preprocessing.cancel()
 
     async def run(self, hidden: SharedTensor, *, position: int = 0, hidden_bound: int) -> SharedTensor:
+        return await self._run(hidden, position=position, hidden_bound=hidden_bound)
+
+    async def _run(
+        self, value: SharedTensor, *, position: int, hidden_bound: int, preprojected: bool = False,
+    ) -> SharedTensor:
         self.check_position(position)
-        if hidden.shape[:2] != PREFIX_ROWS or hidden.scale != self.plan.scale:
+        if value.shape[:2] != PREFIX_ROWS or value.scale != self.plan.scale:
             raise SharedMPCError("shared prefix input geometry or scale is invalid")
         self._busy = True
         try:
-            return await self._project_and_attend(hidden, position, hidden_bound)
+            matrix = self.plan.projection
+            if preprojected:
+                self.party.runtime._check(value)
+                if self._cache is None or not position or value.shape != (*PREFIX_ROWS, matrix.coefficients.shape[0]):
+                    raise SharedMPCError("preprojected QKV requires matching resident prefix rows")
+                projected, bound = value, matrix.output_bound(hidden_bound)
+            else:
+                projected, bound = await self.party.quantized_linear(
+                    value, matrix, f"{self.prefix}.{position + 2}.qkv", signed_bound=hidden_bound,
+                )
+                self.projected_rows += PREFIX_ROWS[1]
+            return await self._attend_projected(projected, position, hidden_bound, bound)
         except BaseException:
             self.cancel()
             raise
         finally:
             self._busy = False
 
-    async def _project_and_attend(self, hidden: SharedTensor, position: int, hidden_bound: int) -> SharedTensor:
+    async def _attend_projected(
+        self, projected: SharedTensor, position: int, hidden_bound: int, bound: int,
+    ) -> SharedTensor:
         plan, base = self.plan, f"{self.prefix}.{position + 2}"
-        projected, bound = await self.party.quantized_linear(
-            hidden, plan.projection, f"{base}.qkv", signed_bound=hidden_bound,
-        )
-        self.projected_rows += PREFIX_ROWS[1]
         query_end = plan.query_heads * plan.width
         key_end = query_end + plan.kv_heads * plan.width
 

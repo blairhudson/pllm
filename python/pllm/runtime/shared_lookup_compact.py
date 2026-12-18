@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, replace
-from fractions import Fraction
 from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .shared_attention_group import _EqualFeedbackAttentionGroup
 from .shared_attention_bounds import score_coefficient
 from .shared_attention_reuse import PrefixAttentionRows
+from .shared_embedding_precompute import _PublicEmbeddingPrecompute
 from .shared_mpc import SharedMPCError
 from .shared_score_fusion import ScoreFloorFusion
 
@@ -23,37 +24,21 @@ class _PublicFeedbackScores:
     """One exponential per head, certified for all four embedding pairs."""
 
     values: tuple[int, ...]
+    aggregate_equal_scores: bool = False
 
     @classmethod
-    def certify(cls, feedback: BinaryFeedbackPlan) -> _PublicFeedbackScores | None:
+    def certify(
+        cls, feedback: BinaryFeedbackPlan, *, aggregate_equal_scores: bool = False,
+    ) -> _PublicFeedbackScores | None:
+        if type(aggregate_equal_scores) is not bool:
+            raise SharedMPCError("equal feedback score aggregation flag must be Boolean")
         # The sustained runner commits the prompt once, then only embedding
         # rows at this layer. Both candidates and either selected row come
         # from the same two-element public set.
         first = feedback.layers[0]
-        norm, attention = first.before_attention, first.attention
-        projection = attention.projection
+        attention = first.attention
         scale = attention.scale
-        if norm.scale != scale or attention.query_heads % attention.kv_heads:
-            raise SharedMPCError("compact feedback score geometry is invalid")
-        mean_scale = scale << (norm.weight.size - 1).bit_length()
-        mean_coefficient = round(Fraction(mean_scale, norm.weight.size))
-        projected = []
-        for row in feedback.embeddings.tolist():
-            # Exact RMSNorm floors; staircase and tail layouts preserve this map.
-            total = sum(x * x // scale for x in row)
-            statistic = norm.epsilon + total * mean_coefficient // mean_scale
-            inverse = norm.intercept + statistic * norm.slope // scale
-            residual = 3 * scale - statistic * (inverse * inverse // scale) // scale
-            inverse = inverse * residual // (2 * scale)
-            normalized = [(x * inverse // scale) * int(weight) // scale
-                          for x, weight in zip(row, norm.weight, strict=True)]
-            projected.append(tuple(
-                sum(x * w for x, w in zip(normalized, weights, strict=True)) * multiplier // projection.scale
-                for weights, multiplier in zip(
-                    projection.coefficients.tolist(), projection.row_multipliers.tolist(), strict=True,
-                )
-            ))
-
+        projected = _PublicEmbeddingPrecompute.compile(feedback.embeddings, first).qkv
         coefficient = score_coefficient(scale, attention.width)
         raw_bound = attention.fused_raw_bound(first.bounds[0], first.bounds[0])
         width = attention.width
@@ -72,7 +57,7 @@ class _PublicFeedbackScores:
             if len(exponential) != 1:
                 return None
             values.append(exponential.pop())
-        return cls(tuple(values))
+        return cls(tuple(values), aggregate_equal_scores)
 
     def slot(self, original: ScoreFloorFusion) -> ScoreFloorFusion:
         """Later steps retain exactly the score against the initial prompt in each query."""
@@ -91,3 +76,10 @@ class _PublicFeedbackScores:
             values = np.zeros((1, len(self.values), 3, layout.key_tokens), dtype=np.uint64)
         values[..., 0] = prompt_column[:, :, 0, :]
         return values
+
+    def group(self, layout: PrefixAttentionRows) -> _EqualFeedbackAttentionGroup | None:
+        if self.aggregate_equal_scores:
+            if layout.key_tokens < 4:
+                raise SharedMPCError("grouped feedback attention requires committed prompt and feedback rows")
+            return _EqualFeedbackAttentionGroup(layout, self.values)
+        return None

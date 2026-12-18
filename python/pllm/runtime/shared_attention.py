@@ -4,8 +4,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .shared_attention_reuse import PREFIX_ROWS, PrefixAttentionRows
 from .shared_attention_bounds import score_coefficient
+from .shared_attention_group import _EqualFeedbackAttentionGroup
+from .shared_attention_reuse import PREFIX_ROWS, PrefixAttentionRows
 from .shared_indexed import IndexedLookup, IntervalIndexedLookup
 from .shared_lookup_compact import _PublicFeedbackScores
 from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor, _bounded_elements
@@ -250,6 +251,9 @@ class NetworkSharedAttention:
             raise SharedMPCError("attention reciprocal lookup requires exact truncation")
         if reduced_rounds and party.truncation_method == "probabilistic":
             raise SharedMPCError("reduced-round attention requires exact truncation")
+        if (_public_feedback_scores is not None and _public_feedback_scores.aggregate_equal_scores
+                and (not _compact_indexed or score_method != "fusion" or reciprocal_method != "indexed")):
+            raise SharedMPCError("grouped feedback attention requires compact score and reciprocal lookups")
         self.party = party
         self.scale = scale
         self.prefix = prefix
@@ -379,13 +383,18 @@ class NetworkSharedAttention:
             np.concatenate([chunk.values for chunk in score_chunks], axis=-1),
         )
         active = None if prefix_rows is None else prefix_rows.active()
+        equal_group = None
         if fusion is not None:
             if self._public_feedback_scores is None:
                 exponential = await self.party.score_fusion.evaluate(fusion, scores)
             else:
                 prompt = _local_tensor(scores, scores.tensor_id, scores.values[..., :1].swapaxes(-1, -2))
                 result = await self.party.score_fusion.evaluate(fusion, prompt)
-                values = self._public_feedback_scores.expand(result.values, prefix_rows, runtime.party)
+                equal_group = self._public_feedback_scores.group(prefix_rows)
+                values = (
+                    self._public_feedback_scores.expand(result.values, prefix_rows, runtime.party)
+                    if equal_group is None else equal_group.pack_exponential(result.values, runtime.party)
+                )
                 exponential = _local_tensor(result, result.tensor_id, values)
         elif score_table is None:
             exponential = await self._polynomial(scores, bounds, bits, active=active)
@@ -398,7 +407,7 @@ class NetworkSharedAttention:
             values[..., active] = result.values[:, :, 0]
             exponential = _local_tensor(result, result.tensor_id, values)
         return await self._weighted_sum(
-            exponential, value, bounds, value_bound, lookup, prefix_rows=prefix_rows,
+            exponential, value, bounds, value_bound, lookup, prefix_rows=prefix_rows, equal_group=equal_group,
         )
 
     async def _polynomial(
@@ -461,12 +470,18 @@ class NetworkSharedAttention:
     async def _weighted_sum(
         self, exponential: SharedTensor, value: SharedTensor, bounds: _ScoreBounds,
         value_bound: int, lookup: ReciprocalLookup | IndexedLookup | None, *, prefix_rows: PrefixAttentionRows | None,
+        equal_group: _EqualFeedbackAttentionGroup | None = None,
     ) -> SharedTensor:
         runtime = self.party.runtime
         bits = self.scale.bit_length() - 1
         probability_bits = self.probability_scale.bit_length() - 1
         key_tokens, width = value.shape[-2:]
-        denominator = runtime.sum_axis(exponential, -1, f"{self.prefix}.denominator", keepdims=True)
+        denominator_terms = exponential
+        if equal_group is not None:
+            denominator_terms = runtime.mul_public_tensor(
+                exponential, equal_group.multiplicities(), f"{self.prefix}.denominator_terms",
+            )
+        denominator = runtime.sum_axis(denominator_terms, -1, f"{self.prefix}.denominator", keepdims=True)
         if lookup is None:
             inverse = await self._newton_inverse(
                 denominator, bounds.exponential * key_tokens, key_tokens, prefix_rows=prefix_rows,
@@ -476,7 +491,7 @@ class NetworkSharedAttention:
         else:
             inverse = await lookup.evaluate(self.party, denominator, prefix=self.prefix)
         inverse_bound = 2 * self.probability_scale + 2
-        inverse = runtime.broadcast_last(inverse, key_tokens, f"{self.prefix}.inverse_broadcast")
+        inverse = runtime.broadcast_last(inverse, exponential.shape[-1], f"{self.prefix}.inverse_broadcast")
         probability = await self.party.multiply(exponential, inverse, f"{self.prefix}.probability")
         probability = await self.party.truncate(
             probability,
@@ -485,9 +500,12 @@ class NetworkSharedAttention:
             signed_bound=bounds.exponential * inverse_bound,
         )
 
+        if equal_group is not None:
+            # Sum private V shares only for the post-floor multiplication.
+            value = _local_tensor(value, value.tensor_id, equal_group.sum_values(value.values))
         weighted = None
-        for index, start in enumerate(range(0, key_tokens, self.key_tile_size)):
-            stop = min(start + self.key_tile_size, key_tokens)
+        for index, start in enumerate(range(0, value.shape[-2], self.key_tile_size)):
+            stop = min(start + self.key_tile_size, value.shape[-2])
             probability_values = np.broadcast_to(
                 probability.values[..., start:stop, None],
                 (*probability.shape[:-1], stop - start, width),

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
+from .shared_attention_reuse import PrefixAttentionRows
+from .shared_embedding_precompute import _PublicEmbeddingPrecompute
 from .shared_feedback import (
     BinaryFeedbackPlan,
     _feedback_embedding,
@@ -14,7 +16,6 @@ from .shared_feedback import (
     _public_candidates,
     _select_feedback,
 )
-from .shared_indexed import IndexedLookup, IntervalIndexedLookup
 from .shared_layer import NetworkSharedLayer
 from .shared_lookup_compact import _PublicFeedbackScores
 from .shared_mpc import SharedMPCError, SharedTensor
@@ -32,6 +33,9 @@ class SustainedFeedbackPlan:
     decisions: int = 16
     lookahead: bool = True
     compact_lookups: bool = False
+    precompute_embeddings: bool = False
+    aggregate_equal_scores: bool = False
+    _embedding_precompute: _PublicEmbeddingPrecompute | None = field(init=False, default=None, repr=False)
 
     def __post_init__(self) -> None:
         if (type(self.lookahead) is not bool or type(self.decisions) is not int
@@ -46,14 +50,32 @@ class SustainedFeedbackPlan:
             )
         )):
             raise SharedMPCError("compact lookups require reused prefix attention with fusion and indexed reciprocal")
+        if type(self.precompute_embeddings) is not bool or (self.precompute_embeddings and not self.lookahead):
+            raise SharedMPCError("public embedding precomputation requires two-decision lookahead")
+        if type(self.aggregate_equal_scores) is not bool or (self.aggregate_equal_scores and not self.compact_lookups):
+            raise SharedMPCError("equal score aggregation requires compact lookups")
+        if self.precompute_embeddings and self.decisions > self.step_width:
+            object.__setattr__(self, "_embedding_precompute", _PublicEmbeddingPrecompute.compile(
+                self.feedback.embeddings, self.feedback.layers[0],
+            ))
 
     @property
     def step_width(self) -> int:
         return 2 if self.lookahead else 1
 
+    def _commit_operation(self, stop: int) -> str:
+        precomputed = self._embedding_precompute
+        if precomputed is not None and stop == self.step_width:
+            # The first commit admits the public table before its output bit
+            # can be used for the first specialized step.
+            return f"commit.{stop}.embedding.{precomputed.fingerprint}"
+        return f"commit.{stop}"
+
     def schedule(self, *, lookup_stages: list | None = None):
         """Ordered per-step floor and product schedules; preissue every step together."""
-        public_scores = _PublicFeedbackScores.certify(self.feedback) if self.compact_lookups else None
+        public_scores = _PublicFeedbackScores.certify(
+            self.feedback, aggregate_equal_scores=self.aggregate_equal_scores,
+        ) if self.compact_lookups else None
         stages = []
         for start in range(0, self.decisions, self.step_width):
             stop = start + self.step_width
@@ -61,23 +83,28 @@ class SustainedFeedbackPlan:
             lookups = [] if lookup_stages is not None else None
             for index, layer in enumerate(self.feedback.layers):
                 first_lookup = len(lookups) if lookups is not None else 0
+                preprojected = index == 0 and start > 0 and self._embedding_precompute is not None
                 shifts, pairs = layer.schedule(
                     f"layer{index}", start, stop, batch=self.step_width, shared_prefix=self.lookahead,
-                    lookups=lookups,
+                    lookups=lookups, preprojected_qkv=preprojected, compact_reciprocal=self.compact_lookups,
                 )
-                if self.compact_lookups and lookups is not None:
+                if index == 0 and start and public_scores is not None and lookups is not None:
                     for ordinal in range(first_lookup, len(lookups)):
                         slot = lookups[ordinal]
-                        if isinstance(slot, IndexedLookup):
-                            lookups[ordinal] = IntervalIndexedLookup.from_dense(slot)
-                        elif index == 0 and start and public_scores is not None and isinstance(slot, ScoreFloorFusion):
+                        if isinstance(slot, ScoreFloorFusion):
                             lookups[ordinal] = public_scores.slot(slot)
+                    group = public_scores.group(PrefixAttentionRows(stop))
+                    if group is not None:
+                        shifts, pairs = group.schedule(
+                            shifts, pairs, prefix=f"layer{index}.{stop}.attention",
+                            width=layer.attention.width, key_tile_size=layer.attention.key_tile_size,
+                        )
                 floors.extend(shifts)
                 products.update(pairs)
             rows = PREFIX_ROWS if self.lookahead else (1, 1)
             floors.append((f"head.{stop}", (*rows, 1), self.feedback.score_bound.bit_length()))
             if self.lookahead:
-                products[f"commit.{stop}"] = (1, 1 + (self.feedback.selection_width - 1) // 2)
+                products[self._commit_operation(stop)] = (1, 1 + (self.feedback.selection_width - 1) // 2)
             stages.append((floors, products))
             if lookup_stages is not None:
                 lookup_stages.append(tuple(lookups))
@@ -92,7 +119,7 @@ class NetworkSustainedFeedback:
     """
 
     def __init__(self, party: SharedComputeParty, plan: SustainedFeedbackPlan):
-        self.party, self.plan = party, plan
+        self.party, self._plan = party, plan
         self._layers = tuple(
             NetworkSharedLayer(
                 party, layer, prefix=f"layer{index}", batch=plan.step_width,
@@ -101,13 +128,17 @@ class NetworkSustainedFeedback:
             for index, layer in enumerate(plan.feedback.layers)
         )
         if plan.compact_lookups:
-            scores = _PublicFeedbackScores.certify(plan.feedback)
+            scores = _PublicFeedbackScores.certify(plan.feedback, aggregate_equal_scores=plan.aggregate_equal_scores)
             for index, layer in enumerate(self._layers):
                 assert isinstance(layer.attention, NetworkSharedPrefixAttention)
                 layer.attention._bind_compact_lookups(scores if index == 0 else None)
         self._position = 0
-        self._next: SharedTensor | None = None
+        self._next_token: SharedTensor | None = None
         self._busy = self._retired = False
+
+    @property
+    def plan(self) -> SustainedFeedbackPlan:
+        return self._plan
 
     @property
     def position(self) -> int:
@@ -118,7 +149,7 @@ class NetworkSustainedFeedback:
         return tuple(layer.attention.projected_rows for layer in self._layers)
 
     def cancel(self) -> None:
-        self._next = None
+        self._next_token = None
         self._retired = True
         for layer in self._layers:
             layer.attention.cancel()
@@ -145,6 +176,7 @@ class NetworkSustainedFeedback:
             feedback = self.plan.feedback
             if self.position == self.plan.decisions:
                 raise SharedMPCError("sustained feedback schedule is exhausted")
+            projected = None
             if self.position == 0:
                 if (prompt is None or prompt.shape != (1, 1, feedback.embeddings.shape[1])
                         or prompt.scale != feedback.layers[0].attention.scale):
@@ -152,25 +184,32 @@ class NetworkSustainedFeedback:
                 self.party.runtime._check(prompt)
                 hidden = prompt
             else:
-                if prompt is not None or self._next is None:
+                if prompt is not None or self._next_token is None:
                     raise SharedMPCError("continued feedback must use resident history")
-                hidden = self._next
+                token, self._next_token = self._next_token, None
+                precomputed = self.plan._embedding_precompute
+                if precomputed is None:
+                    hidden = _feedback_embedding(self.party, feedback, token)
+                else:
+                    hidden, projected = precomputed.share_rows(self.party.runtime, token)
             stop = self.position + self.plan.step_width
-            if self.plan.lookahead:
+            if self.plan.lookahead and projected is None:
                 rows = np.concatenate((hidden.values, _public_candidates(self.party, feedback)[None]), axis=1)
                 hidden = _feedback_share(self.party, "branches", rows, hidden.scale)
-            for layer in self._layers:
-                hidden = await layer.run(hidden, position=self.position)
+            for index, layer in enumerate(self._layers):
+                if index == 0 and projected is not None:
+                    hidden = await layer._run(hidden, position=self.position, preprojected_qkv=projected)
+                else:
+                    hidden = await layer.run(hidden, position=self.position)
             decisions = await _feedback_head(self.party, feedback, hidden, f"head.{stop}")
             if self.plan.lookahead:
                 tokens = await self._commit_pair(decisions, stop)
             else:
                 tokens = decisions.values.reshape(1, 1)
             self._require_active()
-            self._next = None
             if stop < self.plan.decisions:
-                last = _feedback_share(self.party, "next_token", tokens[:, -1:, None])
-                self._next = _feedback_embedding(self.party, feedback, last)
+                # The returned token tensor must not alias resident state.
+                self._next_token = _feedback_share(self.party, "next_token", tokens[:, -1:, None].copy())
             self._position = stop
             return _feedback_share(self.party, f"tokens.{stop}", tokens)
         except BaseException:
@@ -188,7 +227,7 @@ class NetworkSustainedFeedback:
         branches = [tensor.values[:, :, 1:].transpose(2, 1, 0, 3) for tensor in staged]
         first = decisions.values[0, :1]
         second, selected = await _select_feedback(
-            self.party, first, decisions.values[0, 1:], branches, f"commit.{stop}",
+            self.party, first, decisions.values[0, 1:], branches, self.plan._commit_operation(stop),
         )
         committed = [
             _feedback_share(self.party, tensor.tensor_id, values, tensor.scale)
