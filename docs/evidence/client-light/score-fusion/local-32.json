@@ -1,0 +1,96 @@
+{
+  "schema": "pllm.shared_score_fusion_probe.v1",
+  "decisions": 32,
+  "scope": "local score kernel; offline full-response preparation only; unshaped in-process peers, no WAN",
+  "limits": {
+    "floor_elements": 16384,
+    "key_bytes_per_party": 2097152,
+    "material_body_bytes_per_party": 8388608
+  },
+  "active_scores": 3200,
+  "saved_floor_elements": 3328,
+  "raw_bounds": [
+    800,
+    1058
+  ],
+  "fused_issue_hmac_bound": 368000,
+  "fused_evaluate_hmac_bound_per_party": 720000,
+  "score_kernel": [
+    {
+      "fused": false,
+      "key_bytes_per_party": 998784,
+      "offline_body_bytes_per_party": 1214208,
+      "preparation_seconds": 11.350651333108544,
+      "online_seconds": 0.02443128963932395,
+      "first_opening_elements_per_party": 6528,
+      "measured_duplex_exchanges": 128,
+      "outputs_sha256": "f1de813c76a5470fedebb8a11b89c437d38f384ec2a2f3cd63bbe3d0e613e052",
+      "peer_frame_bytes": [
+        77636,
+        77636
+      ],
+      "ring_opened_elements_per_party": [
+        6528,
+        6528
+      ]
+    },
+    {
+      "fused": true,
+      "key_bytes_per_party": 971200,
+      "offline_body_bytes_per_party": 977600,
+      "preparation_seconds": 0.4679953339509666,
+      "online_seconds": 1.3548225457780063,
+      "first_opening_elements_per_party": 3200,
+      "measured_duplex_exchanges": 32,
+      "outputs_sha256": "f1de813c76a5470fedebb8a11b89c437d38f384ec2a2f3cd63bbe3d0e613e052",
+      "peer_frame_bytes": [
+        33242,
+        33242
+      ],
+      "ring_opened_elements_per_party": [
+        3200,
+        3200
+      ]
+    }
+  ],
+  "model_offline_admission": [
+    {
+      "fused": false,
+      "indexed": false,
+      "floor_elements": 29210,
+      "sidecar_key_bytes_per_party": 0,
+      "sidecar_body_bytes_per_party": 0,
+      "admitted": false,
+      "reason": "exact session aggregate opening budget exceeded"
+    },
+    {
+      "fused": false,
+      "indexed": true,
+      "floor_elements": 19104,
+      "sidecar_key_bytes_per_party": 209920,
+      "sidecar_body_bytes_per_party": 211456,
+      "admitted": false,
+      "reason": "exact session aggregate opening budget exceeded"
+    },
+    {
+      "fused": true,
+      "indexed": false,
+      "floor_elements": 25882,
+      "sidecar_key_bytes_per_party": 971200,
+      "sidecar_body_bytes_per_party": 977600,
+      "admitted": false,
+      "reason": "exact session aggregate opening budget exceeded"
+    },
+    {
+      "fused": true,
+      "indexed": true,
+      "floor_elements": 15776,
+      "sidecar_key_bytes_per_party": 1181120,
+      "sidecar_body_bytes_per_party": 1189056,
+      "admitted": true,
+      "key_bytes_per_party": 2015120,
+      "body_bytes_per_party": 2892816,
+      "scheduled_duplex_exchanges": 1308
+    }
+  ]
+}

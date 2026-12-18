@@ -1,0 +1,102 @@
+{
+  "schema": "pllm.shared_score_fusion_probe.v1",
+  "decisions": 16,
+  "scope": "local score kernel; offline full-response preparation only; unshaped in-process peers, no WAN",
+  "limits": {
+    "floor_elements": 16384,
+    "key_bytes_per_party": 2097152,
+    "material_body_bytes_per_party": 8388608
+  },
+  "active_scores": 832,
+  "saved_floor_elements": 896,
+  "raw_bounds": [
+    800,
+    1058
+  ],
+  "fused_issue_hmac_bound": 95680,
+  "fused_evaluate_hmac_bound_per_party": 187200,
+  "score_kernel": [
+    {
+      "fused": false,
+      "key_bytes_per_party": 264384,
+      "offline_body_bytes_per_party": 321408,
+      "preparation_seconds": 2.7726276670582592,
+      "online_seconds": 0.008804498706012964,
+      "first_opening_elements_per_party": 1728,
+      "measured_duplex_exchanges": 64,
+      "outputs_sha256": "0c3bd64144265a111852980ee5e471897998f39199bb8b0c4e6673a55c49f79a",
+      "peer_frame_bytes": [
+        26308,
+        26308
+      ],
+      "ring_opened_elements_per_party": [
+        1728,
+        1728
+      ]
+    },
+    {
+      "fused": true,
+      "key_bytes_per_party": 252512,
+      "offline_body_bytes_per_party": 254176,
+      "preparation_seconds": 0.1021905830129981,
+      "online_seconds": 0.325205666013062,
+      "first_opening_elements_per_party": 832,
+      "measured_duplex_exchanges": 16,
+      "outputs_sha256": "0c3bd64144265a111852980ee5e471897998f39199bb8b0c4e6673a55c49f79a",
+      "peer_frame_bytes": [
+        10458,
+        10458
+      ],
+      "ring_opened_elements_per_party": [
+        832,
+        832
+      ]
+    }
+  ],
+  "model_offline_admission": [
+    {
+      "fused": false,
+      "indexed": false,
+      "floor_elements": 11728,
+      "sidecar_key_bytes_per_party": 0,
+      "sidecar_body_bytes_per_party": 0,
+      "admitted": true,
+      "key_bytes_per_party": 777058,
+      "body_bytes_per_party": 1291504,
+      "scheduled_duplex_exchanges": 633
+    },
+    {
+      "fused": false,
+      "indexed": true,
+      "floor_elements": 7248,
+      "sidecar_key_bytes_per_party": 54272,
+      "sidecar_body_bytes_per_party": 55040,
+      "admitted": true,
+      "key_bytes_per_party": 543512,
+      "body_bytes_per_party": 917384,
+      "scheduled_duplex_exchanges": 690
+    },
+    {
+      "fused": true,
+      "indexed": false,
+      "floor_elements": 10832,
+      "sidecar_key_bytes_per_party": 252512,
+      "sidecar_body_bytes_per_party": 254176,
+      "admitted": true,
+      "key_bytes_per_party": 897732,
+      "body_bytes_per_party": 1360436,
+      "scheduled_duplex_exchanges": 604
+    },
+    {
+      "fused": true,
+      "indexed": true,
+      "floor_elements": 6352,
+      "sidecar_key_bytes_per_party": 306784,
+      "sidecar_body_bytes_per_party": 309216,
+      "admitted": true,
+      "key_bytes_per_party": 664372,
+      "body_bytes_per_party": 985368,
+      "scheduled_duplex_exchanges": 665
+    }
+  ]
+}
