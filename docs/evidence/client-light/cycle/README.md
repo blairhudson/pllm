@@ -15,7 +15,65 @@ and encoding, complete dealer delivery to both holders, holder expansion, prompt
 sharing, peer execution and teardown. Fixture construction and generation of
 the independent oracle precede timing; each execution checks the oracle inline.
 
-## Graph changes at 32 and 48 decisions
+## Second-layer attention at 48 decisions
+
+**Mixed scores reached 2.057 replenished TPS with 48 prompt exchanges and
+44–45 per feedback pair.** This used 2,094,455 key bytes per party. The
+fastest run below 1,600,000 B reached 1.896 TPS and needed 55 exchanges
+at peak. No measured arm met all three targets together.
+
+Each new arm ran two fresh responses on the same generated width-four,
+two-layer binary decoder. Peer and dealer TCP used 30 ms simulated RTT and
+enforced 100 Mbps download / 40 Mbps upload shared per party. All 768 new
+decisions matched the reference tokens and committed KV prefixes. Every
+response depleted both inventories and closed both peers.
+
+| Change | Allocation | Floor/lookup elements | Key B/party | Prompt | Feedback | Exchanges/response | Replenished TPS |
+|---|---|---:|---:|---:|---:|---:|---:|
+| [Previous inverse-only baseline](rtt30-graph-inverse-48.json) | Full | 16,141 | 2,096,595 | 67 | 66–67 | 1,588 | 1.649 |
+| [Prune certified QK](prune48.json) | Full | 16,141 | 2,096,595 | 67 | 66–67 | 1,588 | 1.613 |
+| [Add indexed probabilities](vector48.json) | Full | 12,541 | 2,095,677 | 61 | 59–61 | 1,449 | 1.733 |
+| [Packed scores, square + inverse norm, projection interval](combo48.json) | Packed | 11,677 | 1,599,732 | 56 | 55–56 | 1,340 | 1.883 |
+| [Same graph](full48.json) | Full | 11,677 | 2,097,021 | 50 | 45–46 | 1,102 | 2.095 |
+| [Projection vector](project48.json) | Packed | 11,245 | 1,599,618 | 55 | 54–55 | 1,301 | **1.896** |
+| Projection vector | Full | 11,245 | 2,096,103 | 49 | 44–45 | 1,067 | **2.177** |
+| [Mixed scores, projection vector](mixed48.json) | Packed | 11,245 | 1,599,710 | 55 | 54–55 | 1,300 | 1.775 |
+| Mixed scores, projection vector | Full | 11,245 | 2,094,455 | **48** | **44–45** | 1,067 | **2.057** |
+
+[QK pruning](../branch-reuse/) saved 6,900 products without removing a
+duplex. [Indexed probabilities](../probability-fusion/) removed 3,600
+floors. [Packed score selectors](../score-compression/) reduced second-layer
+score keys from 1,122,432 to 588,756 B per party, at the cost of one
+conversion exchange per pair. Mixed scores use interval keys on the prompt
+and packed keys on feedback. At full allocation this saved one prompt
+exchange but left the total unchanged. Cold throughput was 1.985 TPS for
+that arm. [Independent tile batching](../round-schedule/) was measured
+separately; these graphs already use a single QK tile per layer.
+
+At [64 decisions](mixed64.json) both mixed allocations refused before issue:
+16,509 elements exceed the 16,384 cap by 125. Lookup keys alone cost
+1,759,615 B per party. See [width admission](../width-admission/) and
+[private vocabulary feedback](../vocabulary-radix/) for separate scaling runs.
+
+Reproduce the mixed comparison with a native-enabled SDK:
+
+```sh
+python -m examples.benchmarks.client_light_cycle \
+  --cycles 2 --decisions 48 --rtt-ms 30 --native-threads 4 \
+  --native-arithmetic --native-score --reuse-attention --compact-lookups \
+  --fuse-norm-tail --precompute-embeddings --aggregate-equal-scores \
+  --prune-certified-qk --indexed-probability --score-encoding packed_feedback \
+  --norm-lookup square_inverse_interval --gate-fusion projection_vector \
+  --method global_wide_floor_pack --method global_full_wide_fused
+```
+
+Use `--decisions 64` for refusal. Earlier outputs record `packed_scores`:
+`true` maps to `--score-encoding packed_point`, `false` to `interval`.
+Use `projection_interval` for the first packed comparison. For the first
+two ablations use `inverse_interval`, omit `--gate-fusion`, and omit
+`--indexed-probability` for pruning alone.
+
+## Earlier graph changes at 32 and 48 decisions
 
 **32 decisions reached 2.255 replenished TPS with 1,597,609 key bytes per
 holder.** Feedback pairs used 47–48 exchanges, but the private prompt pair

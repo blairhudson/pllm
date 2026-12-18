@@ -22,8 +22,8 @@ from pllm.runtime.shared_compact_prep import CompactPreparationDealer, CompactPr
 from pllm.runtime.shared_cycle import CyclePhase, SharedCycleStock
 from pllm.runtime.shared_cycle_wide import CycleLookups, packetize_wide_preparation
 from pllm.runtime.shared_dpf_native import native_point_preparation
-from pllm.runtime.shared_gate_fusion import GateFusion
 from pllm.runtime.shared_global import GlobalFloorSchedule
+from pllm.runtime.shared_mlp import NetworkGateFusion
 from pllm.runtime.shared_mpc import ReferenceDealer, SharedMPCError, reconstruct
 from pllm.runtime.shared_native_arithmetic import NativeArithmeticExecutor
 from pllm.runtime.shared_native_score import NativeScoreExecutor
@@ -171,7 +171,8 @@ def _wide_packets(digest, stages, *, method, lookups=None):
         material += lookups.body_bytes
         for step, slots in zip(steps, lookups.stages, strict=True):
             step["inventory_entries"] += len(slots)
-            step["dependent_duplex_rounds"] += len(slots)
+            step["dependent_duplex_rounds"] += sum(s.exchanges for s in slots)
+            step["lookup_conversion_bits"] = sum(s.conversion_bits for s in slots)
             step["lookup_key_bytes_per_party"] = sum(s.key_bytes for s in slots)
             ledger = step["material_per_party"]
             ledger["masks"] += sum(s.elements for s in slots)
@@ -287,13 +288,14 @@ def _cycle_demand(stages, lookup_stages):
     floors = sum(prod(slot.shape) for slots, _, _ in stages for slot in slots)
     lookups = [slot for step in lookup_stages for slot in step]
     opened = floors + sum(slot.elements for slot in lookups)
-    # One exchange per operation, ignoring carry and conversion rounds.
+    # Include lookup conversions but ignore allocator-dependent floor rounds.
     # This is a floor for the unbatched schedule, not a dependency proof.
-    rounds = [len(slots) + len(core) + len(step)
+    rounds = [len(slots) + len(core) + sum(slot.exchanges for slot in step)
               for (slots, core, _), step in zip(stages, lookup_stages, strict=True)]
     return dict(
         floor_elements=opened, floor_element_limit=ADAPTIVE_FLOOR_LIMIT,
         lookup_key_bytes_per_party=sum(slot.key_bytes for slot in lookups),
+        lookup_conversion_bits=sum(slot.conversion_bits for slot in lookups),
         key_limit_per_party=ADAPTIVE_KEY_LIMIT, unbatched_min_exchanges_by_step=rounds,
     )
 
@@ -384,7 +386,8 @@ async def run_shared_cycle_probe(
     native_arithmetic: bool = False, native_score: bool = False,
     compact_lookups: bool = False, fuse_norm_tail: bool = False,
     precompute_embeddings: bool = False, aggregate_equal_scores: bool = False,
-    norm_lookup: RMSNormLookupMethod | None = None, gate_fusion: GateFusion | None = None,
+    prune_certified_qk: bool = False, indexed_probability: bool = False, score_encoding: str = "interval",
+    norm_lookup: RMSNormLookupMethod | None = None, gate_fusion: NetworkGateFusion | None = None,
 ) -> dict:
     """Run matched arms with repeated execute → retire → refill barriers."""
     integer(cycles, "cycles", minimum=2, maximum=16)
@@ -395,13 +398,19 @@ async def run_shared_cycle_probe(
         raise ValueError("choose unique supported shared cycle methods")
     if any(type(flag) is not bool for flag in (
         reuse_attention, native_arithmetic, native_score, compact_lookups, fuse_norm_tail, precompute_embeddings,
-        aggregate_equal_scores,
+        aggregate_equal_scores, prune_certified_qk, indexed_probability,
     )):
         raise ValueError("shared cycle feature flags must be Boolean")
     if compact_lookups and any(_METHODS[m].score != "fusion" for m in methods):
         raise ValueError("compact lookups require fused scores and indexed reciprocals")
     if aggregate_equal_scores and not compact_lookups:
         raise ValueError("equal score aggregation requires compact lookups")
+    if prune_certified_qk and not compact_lookups:
+        raise ValueError("certified QK pruning requires compact lookups")
+    if score_encoding not in ("interval", "packed_point", "packed_feedback"):
+        raise ValueError("unsupported cycle score encoding")
+    if (indexed_probability or score_encoding != "interval") and not compact_lookups:
+        raise ValueError("second-layer score and probability specialization requires compact lookups")
     if "hybrid_tree" in methods and (norm_lookup is not None or gate_fusion is not None):
         raise ValueError("hybrid_tree does not deliver indexed lookups")
     if not reuse_attention and any(_METHODS[m].score == "fusion" for m in methods):
@@ -428,9 +437,17 @@ async def run_shared_cycle_probe(
                 replace(layer, fuse_norm_tail=fuse_norm_tail, norm_lookup=norm_lookup, gate_fusion=gate_fusion)
                 for layer in plan.feedback.layers
             )
+            if indexed_probability or score_encoding != "interval":
+                first, second = layers
+                attention = replace(
+                    second.attention, score_fusion_encoding=score_encoding,
+                    probability_method="indexed_vector" if indexed_probability else "floor",
+                )
+                layers = (first, replace(second, attention=attention))
             plan = replace(
                 plan, feedback=replace(plan.feedback, layers=layers), compact_lookups=compact_lookups,
                 precompute_embeddings=precompute_embeddings, aggregate_equal_scores=aggregate_equal_scores,
+                prune_certified_qk=prune_certified_qk,
             )
             arms.append(await _measure_cycles(link, plan, prompt, expected, method, native_threads, cycles))
     issued_sessions = [
@@ -446,6 +463,7 @@ async def run_shared_cycle_probe(
         native_arithmetic=native_arithmetic, native_score=native_score,
         compact_lookups=compact_lookups, fuse_norm_tail=fuse_norm_tail,
         precompute_embeddings=precompute_embeddings, aggregate_equal_scores=aggregate_equal_scores,
+        prune_certified_qk=prune_certified_qk, indexed_probability=indexed_probability, score_encoding=score_encoding,
         norm_lookup=norm_lookup, gate_fusion=gate_fusion,
         scope="generated two-layer width-four binary feedback; dealer and peer paced TCP",
         reuse_attention=reuse_attention, arms=arms,

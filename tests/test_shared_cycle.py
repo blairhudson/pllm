@@ -10,6 +10,7 @@ from pllm.runtime.shared_compact_prep import CompactPreparationDealer, CompactPr
 from pllm.runtime.shared_cycle import CyclePhase, SharedCycleStock
 from pllm.runtime.shared_mpc import SharedMPCError
 from pllm.runtime.shared_norm_probe import exact_probe_schedule
+from pllm.runtime.shared_score_fusion import ScoreFloorFusion
 from pllm.runtime.shared_session import SessionStatus
 
 _GRAPH = hashlib.sha256(b"cycle tests").hexdigest()
@@ -110,6 +111,21 @@ def test_fused_lookup_admission_checks_parent_operations_and_typed_schedule():
     stages[0][1][lookup_stages[0][0].operation_id] = (1,)
     with pytest.raises(SharedMPCError, match="colliding"):
         probe.CycleLookups.bind(_GRAPH, lookup_stages, stages)
+
+
+def test_packed_score_conversion_reserves_a_frame_but_not_a_second_mask():
+    score = ScoreFloorFusion("score", (1, 1, 1, 3), 16, 8, 32, encoding="packed_point")
+    stages = [((), {}, {})]
+    lookups = probe.CycleLookups.bind(_GRAPH, [(score,)], stages)
+    demand = probe._cycle_demand(stages, lookups.stages)
+    geometry = probe.GlobalFloorSchedule.from_wide_steps([((), {})], lookups=lookups)
+    assert geometry.stages[0].fixed_exchanges == 2
+    assert demand["unbatched_min_exchanges_by_step"] == [2]
+    assert demand["lookup_conversion_bits"] == 6
+    assert demand["floor_elements"] == 3
+    stages[0][1]["score.bit"] = (1,)
+    with pytest.raises(SharedMPCError, match="colliding"):
+        probe.CycleLookups.bind(_GRAPH, [(score,)], stages)
 
 
 @pytest.mark.asyncio
@@ -333,6 +349,11 @@ async def test_delivered_lookup_records_match_oracle_and_charge_each_consumed_st
         precompute_embeddings=True, aggregate_equal_scores=True,
         norm_lookup="square_inverse_interval", gate_fusion="interval",
     ), (50, 44)),
+    ("global_wide_floor_pack", dict(
+        precompute_embeddings=True, aggregate_equal_scores=True, prune_certified_qk=True,
+        norm_lookup="square_inverse_interval", gate_fusion="projection_vector",
+        indexed_probability=True, score_encoding="packed_feedback",
+    ), (48, 43)),
 ])
 async def test_compact_global_cycle_accounts_for_prompt_and_feedback_after_delivery(method, options, rounds):
     report = await probe.run_shared_cycle_probe(
@@ -351,6 +372,10 @@ async def test_compact_global_cycle_accounts_for_prompt_and_feedback_after_deliv
         steps = execution["steps"]
         assert [s["tokens"] for s in steps] == [[0, 1], [0, 1]]
         assert tuple(s["dependent_duplex_rounds"] for s in steps) == rounds
+        if options.get("score_encoding") == "packed_feedback":
+            prompt, feedback = steps
+            assert prompt["lookup_conversion_bits"] == 0
+            assert feedback["lookup_conversion_bits"] == arm["demand"]["lookup_conversion_bits"] == 132
         assert sum(s["lookup_key_bytes_per_party"] for s in steps) == arm["demand"]["lookup_key_bytes_per_party"]
         assert sum(s["material_per_party"]["key_bytes"] for s in steps) == fill["keys_and_direct_tables_per_party"]
         assert sum(s["material_per_party"]["body_bytes"] for s in steps) == fill["material_body_bytes_per_party"]
