@@ -1,8 +1,8 @@
 # Shared context scaling
 
-**16 consecutive decisions ran at 1.122 decisions/s including local preparation
-with budgeted lookahead. No 32- or 64-decision request passed whole-response
-admission, so the 1 decision/s target at 32 remains unmeasured.** The [30 ms
+**Compact keys plus common-row attention reuse reached 20 consecutive decisions
+at 1.426 decisions/s including local preparation. No 32- or 64-decision request
+passed whole-response admission.** The [original 30 ms
 RTT sweep](rtt30.json) used the SDK native shared TCP pacer, 100 Mbps download
 and 40 Mbps upload per party, and four native prefix-preparation threads.
 
@@ -12,7 +12,42 @@ the common row and the privately selected candidate's KV; serial appends one
 row. Both reuse the selected KV in one peer session and issue all required
 one-use material before opening the connection.
 
-## Measured 16-decision responses
+## Integrated sweep
+
+[Matched 30 ms RTT results](rtt30-integrated.json), same 100/40 Mbps profile.
+All 11 admitted responses matched every token and KV prefix. Rates include
+local preparation and online steps; see [replenished cycles](../cycle/) for
+dealer transfer, inventory replacement and cold-start timing.
+
+| Decisions | Method | Reuse | Floor elements | Key bytes/party | Exchanges | Prep + online decisions/s |
+|---:|---|---|---:|---:|---:|---:|
+| 2 | Budgeted | No | 806 | 1,059,552 | 62 | 1.834 |
+| 2 | Budgeted | Yes | 752 | 1,003,912 | 62 | 1.807 |
+| 2 | Compact | No | 806 | 48,804 | 92 | 1.216 |
+| 2 | Compact | Yes | 752 | 45,108 | 91 | 1.254 |
+| 16 | Budgeted | No | 14,064 | 2,086,796 | 701 | 1.118 |
+| 16 | Budgeted | Yes | 11,728 | 2,089,258 | 678 | 1.187 |
+| 16 | Compact | No | 14,064 | 936,250 | 619 | 1.422 |
+| 16 | Compact | Yes | 11,728 | 777,058 | 633 | 1.406 |
+| 18 | Budgeted | Yes | 13,910 | 2,093,409 | 787 | 1.145 |
+| 18 | Compact | Yes | 13,910 | 928,350 | 705 | 1.421 |
+| 20 | Compact | Yes | 16,064 | 1,076,820 | 778 | 1.426 |
+
+At 16 decisions, compact plus reuse cut keys by 62.8% versus budgeted
+lookahead. Reuse reduces the stock quote and thus the compact scheduler's
+half-quote spending target; the smaller schedule can still need more exchanges.
+At 20, budgeted reuse exceeded the stock key limit. Compact admission prices
+the chosen encoding before issuance, retaining 2 MiB keys and 8 MiB body per
+party. At 22, 32 and 64, even reuse requires 18,216, 29,210 and 72,370 floor
+elements respectively against the 16,384 limit. No shorter fallback was timed.
+
+```sh
+python -m examples.benchmarks.client_light_context --decisions 2 16 18 20 22 32 64 \
+  --rtt-ms 30 --native-threads 4 --truncation budgeted --truncation compact \
+  --compare-attention-reuse
+```
+
+## Original 16-decision responses
 
 | Arm | Duplex exchanges | TCP bytes each way | Key bytes/party | Body bytes/party | Prep (s) | Online (s) | Online decisions/s | Prep + online decisions/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

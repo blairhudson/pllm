@@ -3,7 +3,7 @@ from math import prod
 
 import pytest
 
-from pllm.metrics.shared_context_probe import ContextArm, run_shared_context_sweep
+from pllm.metrics.shared_context_probe import ContextArm, reuse_prefix_attention, run_shared_context_sweep
 from pllm.metrics.shared_sustained_probe import sustained_fixture
 from pllm.runtime.shared_wide import WidePreprocessingInventory
 
@@ -70,6 +70,22 @@ async def test_context_sweep_measures_transformed_plan_and_preserves_prefixes():
             step["material_per_party"]["core_triples"] for step in row["steps"]
         )
         assert row["kv_words"] == 32
+
+
+@pytest.mark.asyncio
+async def test_compact_reuse_matches_budgeted_history_with_smaller_schedule():
+    control = ContextArm("control")
+    combined = ContextArm("combined", "compact", transform=reuse_prefix_attention)
+    report = await run_shared_context_sweep(
+        decisions=(4,), arms=(control, combined), rtt_ms=1, native_threads=0,
+    )
+    base, reused = report["arms"]
+    assert base["status"] == reused["status"] == "measured"
+    assert base["kv_sha256_by_decision"] == reused["kv_sha256_by_decision"]
+    assert base["tokens"] == reused["tokens"] == [0, 1, 0, 1]
+    assert reused["floor_elements"] < base["floor_elements"]
+    assert reused["key_bytes_per_party"] < base["key_bytes_per_party"]
+    assert reused["schedule_demand"]["core_triples_per_party"] < base["schedule_demand"]["core_triples_per_party"]
 
 
 @pytest.mark.asyncio

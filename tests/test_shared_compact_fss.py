@@ -206,6 +206,33 @@ def test_compact_rejects_admission_before_issuance(monkeypatch, limits):
         _prepare(**limits)
 
 
+def test_compact_prices_actual_keys_and_body_at_exact_caps(monkeypatch):
+    slots, _ = exact_probe_schedule((("packed", (12,), 7),), "hybrid_tree")
+    keys = 12 * packed_point_key_bytes(7)
+    body = keys + 12 * 33
+
+    def prepare(key_limit, body_limit):
+        return shared_wide.prepare_wide_steps(
+            uuid4().hex, hashlib.sha256(b"compact-graph").hexdigest(), [(slots, {})],
+            compact_comparisons=True, max_key_bytes_per_party=key_limit,
+            max_material_body_bytes_per_party=body_limit,
+        )
+
+    prepared = prepare(keys, body)
+    assert prepared.admission.per_party_key_bytes == keys
+    assert prepared.admission.per_party_material_body_bytes == body
+    for inventory in prepared.inventories:
+        inventory.cancel()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("issued packed material before checking actual caps")
+
+    monkeypatch.setattr(shared_wide, "issue_packed_masks", forbidden)
+    for limits in ((keys - 1, body), (keys, body - 1)):
+        with pytest.raises(SharedMPCError, match="aggregate or stage material budget"):
+            prepare(*limits)
+
+
 def test_compact_rechecks_final_admission_after_wide_replacement(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("wide material issued before final admission")

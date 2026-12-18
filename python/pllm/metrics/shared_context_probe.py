@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import prod
 
 from pllm.deployment.network import LinkConditions, integer
@@ -34,6 +34,14 @@ DEFAULT_CONTEXT_ARMS = (
 )
 
 
+def reuse_prefix_attention(plan: SustainedFeedbackPlan) -> SustainedFeedbackPlan:
+    """Schedule the common speculative attention row once per layer."""
+    if not plan.lookahead:
+        raise ValueError("attention reuse requires speculative lookahead")
+    layers = tuple(replace(layer, reuse_attention=True) for layer in plan.feedback.layers)
+    return replace(plan, feedback=replace(plan.feedback, layers=layers))
+
+
 def _public_bounds(plan: SustainedFeedbackPlan) -> dict:
     layers = []
     for layer in plan.feedback.layers:
@@ -48,7 +56,7 @@ def _public_bounds(plan: SustainedFeedbackPlan) -> dict:
             score_bound=score.score, score_square_bound=score.square,
             attended_bound=attended, residual_bound=residual, mlp_normalized_bound=mlp_normalized,
             output_bound=layer.output_bound, score_method=attention.score_method,
-            reciprocal_method=attention.reciprocal_method,
+            reciprocal_method=attention.reciprocal_method, reuse_attention=layer.reuse_attention,
         ))
     return dict(layers=layers, logit_gap_bound=plan.feedback.score_bound)
 

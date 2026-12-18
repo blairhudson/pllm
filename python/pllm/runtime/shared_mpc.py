@@ -1223,11 +1223,26 @@ class ReferenceDealer:
         """Test-local whole-session admission before the first correlated byte."""
         if (
             self._mask_ids or self._exact_admission is not None
-            or len(graph_digest) != 64 or any(c not in "0123456789abcdef" for c in graph_digest)
-            or not slots or len(slots) > 4096
             or type(max_key_bytes_per_party) is not int or max_key_bytes_per_party <= 0
             or type(max_material_body_bytes_per_party) is not int
             or max_material_body_bytes_per_party <= 0
+        ):
+            raise SharedMPCError("exact session admission identity or limits are invalid")
+        admission = self._quote_exact_session(graph_digest, slots)
+        if admission.per_party_material_body_bytes > max_material_body_bytes_per_party:
+            raise SharedMPCError("exact session aggregate material body budget exceeded")
+        if admission.per_party_key_bytes > max_key_bytes_per_party:
+            raise SharedMPCError("exact session aggregate FSS key budget exceeded")
+        self._exact_admission = admission
+        return admission
+
+    def _quote_exact_session(
+        self, graph_digest: str, slots: Sequence[ExactSessionSlot],
+    ) -> ExactSessionAdmission:
+        """Validate the schedule and price stock encoding without binding an issuance."""
+        if (
+            len(graph_digest) != 64 or any(c not in "0123456789abcdef" for c in graph_digest)
+            or not slots or len(slots) > 4096
         ):
             raise SharedMPCError("exact session admission identity or limits are invalid")
         if self.opened_element_budget is None or self.opened_element_budget <= 0:
@@ -1271,10 +1286,6 @@ class ReferenceDealer:
             else:
                 # Mask, shifted mask, sign, low mask bits, and one triple per carry step.
                 body += elements * (8 * (3 + slot.bits) + 24 * (slot.bits - 1))
-            if body > max_material_body_bytes_per_party:
-                raise SharedMPCError("exact session aggregate material body budget exceeded")
-        if keys > max_key_bytes_per_party:
-            raise SharedMPCError("exact session aggregate FSS key budget exceeded")
         pinned = tuple(slots)
         canonical = json.dumps({
             "schema": "pllm.exact_reference_schedule.v1",
@@ -1284,12 +1295,10 @@ class ReferenceDealer:
                        "method": s.method, "low_bits": s.low_bits}
                       for s in pinned],
         }, sort_keys=True, separators=(",", ":")).encode()
-        admission = ExactSessionAdmission(
+        return ExactSessionAdmission(
             self.session_id, graph_digest, hashlib.sha256(canonical).hexdigest(),
             total, keys, pinned, body,
         )
-        self._exact_admission = admission
-        return admission
 
     def _expect_exact_slot(
         self, shape: tuple[int, ...], mask_id: str, bits: int, method: str,

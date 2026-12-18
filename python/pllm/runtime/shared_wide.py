@@ -308,10 +308,15 @@ def prepare_wide_steps(
     ):
         raise SharedMPCError("split-byte session identity or limits are invalid")
     projected_dealer = ReferenceDealer(session_id, opened_element_budget=opened_element_budget)
-    projected = projected_dealer.admit_exact_session(
-        graph_digest, stock_slots, max_key_bytes_per_party=max_key_bytes_per_party,
-        max_material_body_bytes_per_party=max_material_body_bytes_per_party,
-    )
+    # Stock bytes guide compact slot selection; only the chosen encoding is
+    # issued. Opening, shape and stage checks apply even to the stock quote.
+    if compact_comparisons:
+        projected = projected_dealer._quote_exact_session(graph_digest, stock_slots)
+    else:
+        projected = projected_dealer.admit_exact_session(
+            graph_digest, stock_slots, max_key_bytes_per_party=max_key_bytes_per_party,
+            max_material_body_bytes_per_party=max_material_body_bytes_per_party,
+        )
     if any(slot.method not in ("fss", "hybrid_tree") or type(slot.shape) is not tuple for slot in stock_slots):
         raise SharedMPCError("split-byte session requires stock FSS or carry-tree slots")
     wide_slots = tuple(slot for slot in stock_slots if slot.bits == _SHIFT)
@@ -354,8 +359,9 @@ def prepare_wide_steps(
         narrow_slots = tuple(s for s in narrow_slots if s.operation_id not in direct)
     compact_bytes = packed_bytes = 0
     if compact_comparisons:
-        direct, compact, packed = _compact_short_floors(narrow_slots, wide_keys * _KEY_BYTES,
-                                                         projected.per_party_key_bytes // 2)
+        direct, compact, packed = _compact_short_floors(
+            narrow_slots, wide_keys * _KEY_BYTES, min(projected.per_party_key_bytes // 2, max_key_bytes_per_party),
+        )
         narrow_slots = tuple(s for s in narrow_slots if s.operation_id not in direct)
         for slot in stock_slots:
             lanes = prod(slot.shape)
