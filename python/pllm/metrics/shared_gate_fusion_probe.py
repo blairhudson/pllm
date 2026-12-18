@@ -52,7 +52,8 @@ def _schedule(layers, inputs, method):
         floors, products, lookups = [], {}, []
         for layer_index, (layer, rows) in enumerate(zip(layers, pair, strict=True)):
             shifts, multiplications, lookup = network_mlp_schedule(
-                layer.mlp, rows.shape, hidden_bound=layer.bounds[-1], scale=layer.attention.scale,
+                layer.mlp, rows.shape, hidden_bound=layer._mlp_execution_bound(*layer.bounds[2:]),
+                scale=layer.attention.scale,
                 prefix=f"layer{layer_index}.{2 * index}.mlp", batch_gate_up=True, gate_fusion=method,
             )
             floors.extend(shifts)
@@ -70,7 +71,7 @@ async def _measure(layers, inputs, expected, method):
     graph = json.dumps(["shared-gate-fusion-v1", len(inputs), method, [asdict(layer) for layer in layers]],
                        sort_keys=True, default=np.ndarray.tolist)
     base = hashlib.sha256(graph.encode()).hexdigest()
-    lookups = CycleLookups.bind(base, lookup_stages, stages) if method is not None else None
+    lookups = CycleLookups.bind(base, lookup_stages, stages) if any(lookup_stages) else None
     fingers = ("a" * 64, "b" * 64)
     packets, inventories, peers = (), [], []
     try:
@@ -120,7 +121,8 @@ async def _measure(layers, inputs, expected, method):
                 outputs = []
                 for layer_index, layer in enumerate(layers):
                     mlp = NetworkSharedMLP(party, layer.mlp, prefix=f"layer{layer_index}.{2 * index}.mlp")
-                    outputs.append(await mlp.run(shares[layer_index][i], hidden_bound=layer.bounds[-1],
+                    outputs.append(await mlp.run(shares[layer_index][i],
+                                                 hidden_bound=layer._mlp_execution_bound(*layer.bounds[2:]),
                                                  batch_gate_up=True, gate_fusion=method))
                 return outputs
 

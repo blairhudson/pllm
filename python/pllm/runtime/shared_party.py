@@ -11,7 +11,7 @@ from .shared_dpf import DpfReferenceError, pack_bit_shares, unpack_bit_shares
 from .shared_dpf_native import prepare_point_keys
 from .shared_indexed import IndexedLookup, IndexedPartyInventory
 from .shared_score_fusion import ScoreFusionInventory, ScoreFusionParty
-from .shared_mlp import PROJECTION_FUSIONS, SharedMLPWeights
+from .shared_mlp import NetworkGateFusion, SharedMLPWeights, _network_gate_lookup
 from .shared_mpc import (
     BeaverTripleShare,
     ExactSessionAdmission,
@@ -810,7 +810,7 @@ class NetworkSharedMLP:
 
     async def run(
         self, hidden: SharedTensor, *, hidden_bound: int, batch_gate_up: bool = False,
-        gate_fusion: str | None = None,
+        gate_fusion: NetworkGateFusion | None = None,
     ) -> SharedTensor:
         try:
             scale = hidden.scale
@@ -819,22 +819,10 @@ class NetworkSharedMLP:
             bounds = self.bounds(hidden_bound, scale)
             if bounds.gate > scale:
                 raise SharedMPCError("quadratic SiLU is calibrated only for gate values in [-1, 1]")
-            lookup = None
-            reuse = None
-            if gate_fusion in PROJECTION_FUSIONS:
-                reuse = GateProjectionReuse.compile(
-                    self.weights.gate_matrix, self.weights.up_matrix, hidden.shape,
-                    hidden_bound=hidden_bound, scale=scale, prefix=self.prefix,
-                    vector=gate_fusion == "projection_vector",
-                )
-                lookup = reuse.slot
-            elif gate_fusion is not None:
-                from .shared_gate_fusion import gate_activation_slot
-
-                lookup = gate_activation_slot(
-                    self.weights.gate_matrix, hidden.shape, hidden_bound=hidden_bound,
-                    scale=scale, prefix=self.prefix, method=gate_fusion,
-                )
+            lookup, reuse = _network_gate_lookup(
+                self.weights, hidden.shape, hidden_bound=hidden_bound, scale=scale, prefix=self.prefix,
+                method=gate_fusion,
+            )
             if lookup is not None:
                 self.party.check_indexed_lookup(lookup)
             return await self._run(hidden, bounds, batch_gate_up=batch_gate_up, lookup=lookup, reuse=reuse)
@@ -850,7 +838,23 @@ class NetworkSharedMLP:
     ) -> SharedTensor:
         scale, hidden_bound = hidden.scale, bounds.hidden
         if reuse is not None:
-            activation, up = await self._reuse_projection(hidden, bounds, reuse)
+            result, projected = await self._lookup_projection(hidden, bounds, reuse)
+            if reuse.fused_product:
+                product = SharedTensor(result.session_id, result.tensor_id, result.party,
+                                       result.values.reshape(projected.shape), result.scale)
+                return await self._down(product, bounds)
+            if reuse.raw_matrix is None:
+                up = projected
+                activation = SharedTensor(result.session_id, result.tensor_id, result.party,
+                                          result.values.reshape(up.shape), result.scale)
+            else:
+                columns = result.values.reshape((*projected.shape, 2))
+                activation = SharedTensor(result.session_id, f"{self.prefix}.activation", result.party,
+                                          np.ascontiguousarray(columns[..., 0]), result.scale)
+                # Columns are produced in gate order; restore up order before
+                # multiplying so each gate uses the up value from its own lane.
+                up = SharedTensor(result.session_id, f"{self.prefix}.up", result.party,
+                                  np.ascontiguousarray(columns[..., 1][..., np.argsort(reuse.up_lanes)]), result.scale)
         elif batch_gate_up:
             matrix = PublicQuantizedMatrix.stack((self.weights.gate_matrix, self.weights.up_matrix))
             combined, bound = await self.party.quantized_linear(
@@ -889,17 +893,20 @@ class NetworkSharedMLP:
             bits=scale.bit_length() - 1,
             signed_bound=bounds.product,
         )
+        return await self._down(product, bounds)
+
+    async def _down(self, product: SharedTensor, bounds: SharedMLPBounds) -> SharedTensor:
         output, output_bound = await self.party.quantized_linear(
             product,
             self.weights.down_matrix,
             f"{self.prefix}.down_quantize",
-            signed_bound=(bounds.product >> (scale.bit_length() - 1)) + 1,
+            signed_bound=bounds.product // product.scale + 1,
         )
         if output_bound != bounds.output:
             raise SharedMPCError("network shared MLP output bound mismatch")
         return output
 
-    async def _reuse_projection(
+    async def _lookup_projection(
         self, hidden: SharedTensor, bounds: SharedMLPBounds, reuse: GateProjectionReuse,
     ) -> tuple[SharedTensor, SharedTensor]:
         if reuse.raw_matrix is None:
@@ -908,23 +915,13 @@ class NetworkSharedMLP:
             )
             if up_bound != bounds.up:
                 raise SharedMPCError("shared MLP up projection bound mismatch")
-            result = await self.party.lookup_indexed(reuse.gate_inputs(up), reuse.slot)
-            return SharedTensor(result.session_id, result.tensor_id, result.party,
-                                result.values.reshape(up.shape), result.scale), up
+            return await self.party.lookup_indexed(reuse.gate_inputs(up), reuse.slot), up
 
         raw, _ = await self.party.quantized_linear(
             hidden, reuse.raw_matrix, f"{self.prefix}.raw_quantize", signed_bound=bounds.hidden,
         )
         index = SharedTensor(raw.session_id, raw.tensor_id, raw.party, raw.values.reshape(reuse.slot.shape), raw.scale)
-        result = await self.party.lookup_indexed(index, reuse.slot)
-        columns = result.values.reshape((*raw.shape, 2))
-        up_order = np.argsort(reuse.up_lanes)
-        return (
-            SharedTensor(result.session_id, f"{self.prefix}.activation", result.party,
-                         np.ascontiguousarray(columns[..., 0]), result.scale),
-            SharedTensor(result.session_id, f"{self.prefix}.up", result.party,
-                         np.ascontiguousarray(columns[..., 1][..., up_order]), result.scale),
-        )
+        return await self.party.lookup_indexed(index, reuse.slot), raw
 
     async def _activate(self, gate: SharedTensor, bounds: SharedMLPBounds) -> SharedTensor:
         runtime, scale = self.party.runtime, gate.scale

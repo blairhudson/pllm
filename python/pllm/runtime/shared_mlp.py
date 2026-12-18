@@ -22,8 +22,8 @@ from .shared_mpc import (
 )
 from .shared_projection_reuse import GateProjectionReuse
 
-NetworkGateFusion = GateFusion | Literal["projection_interval", "projection_vector"]
-PROJECTION_FUSIONS = ("projection_interval", "projection_vector")
+NetworkGateFusion = GateFusion | Literal["projection_interval", "projection_vector", "projection_product"]
+PROJECTION_FUSIONS = ("projection_interval", "projection_vector", "projection_product")
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +68,31 @@ class SharedMLPWeights:
         object.__setattr__(self, "down_matrix", matrices[2])
 
 
+def _network_gate_lookup(
+    weights: SharedMLPWeights, shape: tuple[int, ...], *,
+    hidden_bound: int, scale: int, prefix: str, method: NetworkGateFusion | None,
+) -> tuple[IndexedLookup | None, GateProjectionReuse | None]:
+    gate, up = weights.gate_matrix, weights.up_matrix
+    if method == "projection_product":
+        reuse = GateProjectionReuse.compile_product(gate, up, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix)
+        if reuse is None:
+            # Preserve the original lane mapping. If projection reuse itself is
+            # ineligible, both public planning and execution use the exact MLP.
+            reuse = GateProjectionReuse.vector_fallback(
+                gate, up, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix,
+            )
+        return (reuse.slot, reuse) if reuse is not None else (None, None)
+    if method in PROJECTION_FUSIONS:
+        reuse = GateProjectionReuse.compile(
+            gate, up, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix,
+            vector=method == "projection_vector",
+        )
+        return reuse.slot, reuse
+    if method is None:
+        return None, None
+    return gate_activation_slot(gate, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix, method=method), None
+
+
 def network_mlp_schedule(
     weights: SharedMLPWeights,
     hidden_shape: tuple[int, ...],
@@ -89,12 +114,9 @@ def network_mlp_schedule(
     ):
         raise SharedMPCError("network shared MLP schedule geometry or scales are invalid")
     floors = []
-    reuse = None
-    if gate_fusion in PROJECTION_FUSIONS:
-        reuse = GateProjectionReuse.compile(
-            weights.gate_matrix, weights.up_matrix, shape, hidden_bound=hidden_bound,
-            scale=scale, prefix=prefix, vector=gate_fusion == "projection_vector",
-        )
+    lookup, reuse = _network_gate_lookup(
+        weights, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix, method=gate_fusion,
+    )
 
     def projection(name: str, matrix: PublicQuantizedMatrix, count: int = 1) -> None:
         if matrix.scale > 1:
@@ -112,17 +134,12 @@ def network_mlp_schedule(
     intermediate = (*shape[:-1], weights.gate_matrix.coefficients.shape[0])
     products = {}
     bits = scale.bit_length() - 1
-    if gate_fusion is None:
-        lookup = None
+    if lookup is None:
         products[f"{prefix}.gate_square"] = intermediate
         floors.append((f"{prefix}.activation_truncate", intermediate, bits + 2))
-    elif reuse is not None:
-        lookup = reuse.slot
-    else:
-        lookup = gate_activation_slot(weights.gate_matrix, shape, hidden_bound=hidden_bound, scale=scale,
-                                      prefix=prefix, method=gate_fusion)
-    products[f"{prefix}.gate_product"] = intermediate
-    floors.append((f"{prefix}.product_truncate", intermediate, bits))
+    if reuse is None or not reuse.fused_product:
+        products[f"{prefix}.gate_product"] = intermediate
+        floors.append((f"{prefix}.product_truncate", intermediate, bits))
     projection("down_quantize", weights.down_matrix)
     return floors, products, lookup
 
