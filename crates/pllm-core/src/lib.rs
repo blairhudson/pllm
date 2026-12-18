@@ -73,6 +73,7 @@ pub mod row_fold;
 pub mod row_normalization_reference;
 pub mod shared_arithmetic_dcf;
 pub mod shared_dpf;
+pub mod shared_score_interval;
 mod shared_fss_prg;
 pub mod slot_matrix_layout;
 mod softmax;

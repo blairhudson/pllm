@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from struct import Struct
 
+import numpy as np
+
 from .shared_dpf import PointKeyDealer, _SEED_BYTES, _ring_leaf, _stretch, _xor
+from .shared_mpc import SharedMPCError
+from .shared_native_score import _score_executor
 
 
 MAX_INTERVAL_BITS = 16
@@ -37,6 +41,22 @@ def issue_interval_keys(dealer: PointKeyDealer, gate: str, point: int, bits: int
         value = (2 * control0 - 1) * (1 - _ring_leaf(seed0, RING)[0] + _ring_leaf(seed1, RING)[0])
         words.extend(_WORD.pack(word.seed, value % RING, controls))
     return roots[0] + words, roots[1] + words
+
+
+def issue_interval_batch(
+    session_id: str, operation_id: str, points: np.ndarray, bits: int,
+) -> tuple[bytes, bytes]:
+    """Pack keys for the admitted slot; its dealer owns one-use issuance."""
+    native = _score_executor.get()
+    if native is not None:
+        return native._issue(points, bits)
+    bodies = (bytearray(), bytearray())
+    dealer = PointKeyDealer(session_id)
+    for lane, point in enumerate(points.flat):
+        pair = issue_interval_keys(dealer, f"{operation_id}.{lane}", int(point), bits)
+        for body, key in zip(bodies, pair, strict=True):
+            body.extend(key)
+    return bytes(bodies[0]), bytes(bodies[1])
 
 
 def _correct(child: tuple[bytes, int], control: int, word: bytes, correction: int) -> tuple[bytes, int]:
@@ -76,3 +96,37 @@ def weighted_strict_suffix(
             if one:
                 pending.append((*right, level + 1, one))
     return (1 - 2 * party) * total
+
+
+def score_interval_share(
+    key: memoryview, party: int, bits: int, opened: int,
+    changes: tuple[tuple[int, int], ...], last: int,
+) -> int:
+    # A threshold t contributes except when hidden r lies in (y-t, y]
+    # on the cycle. This interval wraps iff y < t.
+    mask = (1 << bits) - 1
+    queries = ((opened, sum(delta for _, delta in changes)), *(
+        ((opened - threshold) & mask, -delta) for threshold, delta in changes
+    ))
+    value = weighted_strict_suffix(key, party, bits, queries)
+    if party == 0:
+        value += last - sum(delta for threshold, delta in changes if opened < threshold)
+    return value % RING
+
+
+def evaluate_interval_batch(
+    body: bytes, party: int, bits: int, opened: np.ndarray,
+    changes: tuple[tuple[int, int], ...], last: int,
+) -> np.ndarray:
+    """Evaluate the party's already-consumed slot at its validated openings."""
+    width = interval_key_bytes(bits)
+    if len(body) != opened.size * width:
+        raise SharedMPCError("score interval key body differs from its opening shape")
+    native = _score_executor.get()
+    if native is not None:
+        return native._evaluate(body, party, bits, opened, width, changes, last)
+    key = memoryview(body)
+    return np.fromiter((
+        score_interval_share(key[lane * width:(lane + 1) * width], party, bits, int(y), changes, last)
+        for lane, y in enumerate(opened.flat)
+    ), dtype=np.uint64, count=opened.size)

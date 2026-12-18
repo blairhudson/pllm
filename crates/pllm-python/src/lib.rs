@@ -48,6 +48,7 @@ mod seeded_product;
 mod secret_replication;
 mod shared_arithmetic_dcf;
 mod shared_dpf;
+mod shared_score_interval;
 mod shared_rescale;
 mod shared_selection;
 // Rust-only local core; deliberately no Python registration until input admission exists.
@@ -1890,6 +1891,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     compact_product::register(module)?;
     shared_arithmetic_dcf::register(module)?;
     shared_dpf::register(module)?;
+    shared_score_interval::register(module)?;
     shared_rescale::register(module)?;
     mask_stream::register(module)?;
     row_memo::register(module)?;

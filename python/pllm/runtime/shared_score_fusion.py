@@ -12,7 +12,6 @@ import numpy as np
 
 from .shared_attention_bounds import signed_qk_code_bound
 from .shared_attention_reuse import PrefixAttentionRows
-from .shared_dpf import PointKeyDealer
 from .shared_indexed import IndexedLookupSchedule
 from .shared_mpc import (
     ExactSessionAdmission,
@@ -29,10 +28,10 @@ from .shared_mpc import (
 from .shared_reciprocal import check_signed_gap
 from .shared_score_fusion_interval import (
     MAX_INTERVAL_BITS,
-    RING,
+    evaluate_interval_batch,
     interval_key_bytes,
-    issue_interval_keys,
-    weighted_strict_suffix,
+    issue_interval_batch,
+    score_interval_share,
 )
 from .shared_session import SharedPeerConnection
 
@@ -179,16 +178,7 @@ class ScoreFloorFusion:
         return np.tril_indices(queries, k=keys - queries, m=keys)
 
     def _result_share(self, key: memoryview, party: int, y: int) -> int:
-        # A threshold t contributes except when hidden r lies in (y-t, y]
-        # on the cycle. This interval wraps iff y < t.
-        mask = (1 << self.bits) - 1
-        queries = ((y, sum(delta for _, delta in self._changes)), *(
-            ((y - t) & mask, -delta) for t, delta in self._changes
-        ))
-        value = weighted_strict_suffix(key, party, self.bits, queries)
-        if party == 0:
-            value += self._last - sum(delta for t, delta in self._changes if y < t)
-        return value % RING
+        return score_interval_share(key, party, self.bits, y, self._changes, self._last)
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,17 +372,12 @@ class ScoreFusionDealer:
         point = _random_ring(slot.active_shape) & mask
         left_share = _random_ring(slot.active_shape) & mask
         shifts = (left_share.astype(_MASK_DTYPE), ((point - left_share) & mask).astype(_MASK_DTYPE))
-        bodies: tuple[bytearray, bytearray] = (bytearray(), bytearray())
-        points = PointKeyDealer(self.session_id)
-        for lane, alpha in enumerate(point.flat):
-            pair = issue_interval_keys(points, f"{slot.operation_id}.{lane}", int(alpha), slot.bits)
-            for body, key in zip(bodies, pair, strict=True):
-                body.extend(key)
+        bodies = issue_interval_batch(self.session_id, slot.operation_id, point, slot.bits)
         for inventory, share, body in zip((left, right), shifts, bodies, strict=True):
             if len(body) != slot.key_bytes or len(body) + share.nbytes != slot.body_bytes:
                 raise SharedMPCError("issued score fusion material differs from admission")
             share.flags.writeable = False
-            inventory._material[slot.operation_id] = _SlotMaterial(slot.fingerprint, share, bytes(body))
+            inventory._material[slot.operation_id] = _SlotMaterial(slot.fingerprint, share, body)
 
 
 class ScoreFusionParty:
@@ -460,12 +445,9 @@ class ScoreFusionParty:
             ):
                 raise SharedMPCError("score fusion opening differs from its admitted shape or domain")
             opened = (local + frame.value) & mask
-            width = interval_key_bytes(slot.bits)
-            key = memoryview(material.keys)
-            shares = np.fromiter((
-                slot._result_share(key[index * width:(index + 1) * width], runtime.party, int(y))
-                for index, y in enumerate(opened.flat)
-            ), dtype=np.uint64, count=slot.elements)
+            shares = evaluate_interval_batch(
+                material.keys, runtime.party, slot.bits, opened, slot._changes, slot._last,
+            )
             output = np.zeros(slot.shape, dtype=np.uint64)
             output[..., rows, cols] = shares.reshape(slot.active_shape)
             source.require_active()

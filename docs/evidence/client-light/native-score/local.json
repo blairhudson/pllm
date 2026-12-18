@@ -1,0 +1,449 @@
+{
+  "schema": "pllm.shared_native_score_local.v1",
+  "pllm_version": "0.1.0a2",
+  "scope": "local score interval issuance and both party-local evaluations; no transport",
+  "includes": "fresh dealer masks and roots, key packing, native binding, one-use inventories and result arrays",
+  "excludes": "executor startup, input generation, public opening exchange, causal scatter and verification",
+  "fixture": "generated two-layer width-four decoder, prefix reuse, zero-square scores",
+  "decisions": 32,
+  "repeats": 11,
+  "executor_threads": {
+    "python": 0,
+    "native_serial": 1,
+    "native_parallel": 4
+  },
+  "slots": [
+    {
+      "bits": 11,
+      "lanes": 10,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 10,
+      "raw_bound": 1058,
+      "changes": 6
+    },
+    {
+      "bits": 11,
+      "lanes": 22,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 22,
+      "raw_bound": 1058,
+      "changes": 6
+    },
+    {
+      "bits": 11,
+      "lanes": 34,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 34,
+      "raw_bound": 1058,
+      "changes": 6
+    },
+    {
+      "bits": 11,
+      "lanes": 46,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 46,
+      "raw_bound": 1058,
+      "changes": 6
+    },
+    {
+      "bits": 11,
+      "lanes": 58,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 58,
+      "raw_bound": 1058,
+      "changes": 6
+    },
+    {
+      "bits": 11,
+      "lanes": 70,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 70,
+      "raw_bound": 1058,
+      "changes": 6
+    },
+    {
+      "bits": 11,
+      "lanes": 82,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 82,
+      "raw_bound": 1058,
+      "changes": 6
+    },
+    {
+      "bits": 11,
+      "lanes": 94,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 94,
+      "raw_bound": 1058,
+      "changes": 6
+    },
+    {
+      "bits": 11,
+      "lanes": 106,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 106,
+      "raw_bound": 1058,
+      "changes": 6
+    },
+    {
+      "bits": 11,
+      "lanes": 118,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 118,
+      "raw_bound": 1058,
+      "changes": 6
+    },
+    {
+      "bits": 11,
+      "lanes": 130,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 130,
+      "raw_bound": 1058,
+      "changes": 6
+    },
+    {
+      "bits": 11,
+      "lanes": 142,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 142,
+      "raw_bound": 1058,
+      "changes": 6
+    },
+    {
+      "bits": 11,
+      "lanes": 154,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 154,
+      "raw_bound": 1058,
+      "changes": 6
+    },
+    {
+      "bits": 11,
+      "lanes": 166,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 166,
+      "raw_bound": 1058,
+      "changes": 6
+    },
+    {
+      "bits": 11,
+      "lanes": 178,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 178,
+      "raw_bound": 1058,
+      "changes": 6
+    },
+    {
+      "bits": 11,
+      "lanes": 190,
+      "raw_bound": 800,
+      "changes": 5
+    },
+    {
+      "bits": 12,
+      "lanes": 190,
+      "raw_bound": 1058,
+      "changes": 6
+    }
+  ],
+  "active_scores": 3200,
+  "issued_key_bytes_per_party": 971200,
+  "issued_body_bytes_per_party": 977600,
+  "outputs_sha256": "5acb7ff95bd9699b1283f439d6cc5e8c1c2080fc54d2d7f0591c500ab171b22f",
+  "samples": {
+    "python": [
+      {
+        "issue_wall_seconds": 0.42774808313697577,
+        "issue_process_cpu_seconds": 0.42760599999999993,
+        "eval_wall_seconds": 1.3234434579499066,
+        "eval_process_cpu_seconds": 1.3226679999999997
+      },
+      {
+        "issue_wall_seconds": 0.4361972911283374,
+        "issue_process_cpu_seconds": 0.43600499999999975,
+        "eval_wall_seconds": 1.352798415813595,
+        "eval_process_cpu_seconds": 1.3521139999999994
+      },
+      {
+        "issue_wall_seconds": 0.43601258425042033,
+        "issue_process_cpu_seconds": 0.4358530000000016,
+        "eval_wall_seconds": 1.3184704999439418,
+        "eval_process_cpu_seconds": 1.3169319999999995
+      },
+      {
+        "issue_wall_seconds": 0.42049466678872705,
+        "issue_process_cpu_seconds": 0.42033699999999996,
+        "eval_wall_seconds": 1.2501957081258297,
+        "eval_process_cpu_seconds": 1.249701
+      },
+      {
+        "issue_wall_seconds": 0.43066637497395277,
+        "issue_process_cpu_seconds": 0.4304880000000004,
+        "eval_wall_seconds": 1.33706945925951,
+        "eval_process_cpu_seconds": 1.336544
+      },
+      {
+        "issue_wall_seconds": 0.46959424996748567,
+        "issue_process_cpu_seconds": 0.46673900000000046,
+        "eval_wall_seconds": 1.3339527091011405,
+        "eval_process_cpu_seconds": 1.3328179999999996
+      },
+      {
+        "issue_wall_seconds": 0.42802158324047923,
+        "issue_process_cpu_seconds": 0.42783199999999866,
+        "eval_wall_seconds": 1.2462959997355938,
+        "eval_process_cpu_seconds": 1.2458039999999997
+      },
+      {
+        "issue_wall_seconds": 0.4876936669461429,
+        "issue_process_cpu_seconds": 0.4875399999999992,
+        "eval_wall_seconds": 1.2533965832553804,
+        "eval_process_cpu_seconds": 1.2529189999999986
+      },
+      {
+        "issue_wall_seconds": 0.5267788339406252,
+        "issue_process_cpu_seconds": 0.5256860000000003,
+        "eval_wall_seconds": 1.4350778749212623,
+        "eval_process_cpu_seconds": 1.421277
+      },
+      {
+        "issue_wall_seconds": 0.4702770421281457,
+        "issue_process_cpu_seconds": 0.470127999999999,
+        "eval_wall_seconds": 1.2604632917791605,
+        "eval_process_cpu_seconds": 1.2598909999999997
+      },
+      {
+        "issue_wall_seconds": 0.47762745898216963,
+        "issue_process_cpu_seconds": 0.47752599999999745,
+        "eval_wall_seconds": 1.3617516672238708,
+        "eval_process_cpu_seconds": 1.3612049999999982
+      }
+    ],
+    "native_serial": [
+      {
+        "issue_wall_seconds": 0.10032812459394336,
+        "issue_process_cpu_seconds": 0.1003109999999996,
+        "eval_wall_seconds": 0.36981616681441665,
+        "eval_process_cpu_seconds": 0.3696710000000003
+      },
+      {
+        "issue_wall_seconds": 0.09762175008654594,
+        "issue_process_cpu_seconds": 0.09759399999999996,
+        "eval_wall_seconds": 0.32361970841884613,
+        "eval_process_cpu_seconds": 0.32348599999999994
+      },
+      {
+        "issue_wall_seconds": 0.10178629215806723,
+        "issue_process_cpu_seconds": 0.10171300000000016,
+        "eval_wall_seconds": 0.34402575017884374,
+        "eval_process_cpu_seconds": 0.34391700000000114
+      },
+      {
+        "issue_wall_seconds": 0.09268037509173155,
+        "issue_process_cpu_seconds": 0.09262900000000052,
+        "eval_wall_seconds": 0.318771209102124,
+        "eval_process_cpu_seconds": 0.3186480000000014
+      },
+      {
+        "issue_wall_seconds": 0.10320766735821962,
+        "issue_process_cpu_seconds": 0.10317399999999921,
+        "eval_wall_seconds": 0.3661731658503413,
+        "eval_process_cpu_seconds": 0.3657860000000017
+      },
+      {
+        "issue_wall_seconds": 0.10216733301058412,
+        "issue_process_cpu_seconds": 0.10212899999999792,
+        "eval_wall_seconds": 0.3479942078702152,
+        "eval_process_cpu_seconds": 0.34785600000000017
+      },
+      {
+        "issue_wall_seconds": 0.08952308306470513,
+        "issue_process_cpu_seconds": 0.08948299999999776,
+        "eval_wall_seconds": 0.3197315838187933,
+        "eval_process_cpu_seconds": 0.3196060000000003
+      },
+      {
+        "issue_wall_seconds": 0.09152791602537036,
+        "issue_process_cpu_seconds": 0.09149300000000338,
+        "eval_wall_seconds": 0.32615420781075954,
+        "eval_process_cpu_seconds": 0.3257390000000022
+      },
+      {
+        "issue_wall_seconds": 0.1001551658846438,
+        "issue_process_cpu_seconds": 0.10014599999999874,
+        "eval_wall_seconds": 0.34555725008249283,
+        "eval_process_cpu_seconds": 0.3454309999999978
+      },
+      {
+        "issue_wall_seconds": 0.09161341609433293,
+        "issue_process_cpu_seconds": 0.09157300000000035,
+        "eval_wall_seconds": 0.319860499817878,
+        "eval_process_cpu_seconds": 0.3197340000000004
+      },
+      {
+        "issue_wall_seconds": 0.09352854220196605,
+        "issue_process_cpu_seconds": 0.09345500000000229,
+        "eval_wall_seconds": 0.3211005828343332,
+        "eval_process_cpu_seconds": 0.3209699999999991
+      }
+    ],
+    "native_parallel": [
+      {
+        "issue_wall_seconds": 0.04156345874071121,
+        "issue_process_cpu_seconds": 0.1521309999999998,
+        "eval_wall_seconds": 0.10167016740888357,
+        "eval_process_cpu_seconds": 0.39483599999999974
+      },
+      {
+        "issue_wall_seconds": 0.02585320919752121,
+        "issue_process_cpu_seconds": 0.09572300000000045,
+        "eval_wall_seconds": 0.0903513333760202,
+        "eval_process_cpu_seconds": 0.3499919999999994
+      },
+      {
+        "issue_wall_seconds": 0.02767066704109311,
+        "issue_process_cpu_seconds": 0.10184200000000132,
+        "eval_wall_seconds": 0.09453224996104836,
+        "eval_process_cpu_seconds": 0.3671169999999986
+      },
+      {
+        "issue_wall_seconds": 0.0470362501218915,
+        "issue_process_cpu_seconds": 0.17359100000000005,
+        "eval_wall_seconds": 0.12755070813000202,
+        "eval_process_cpu_seconds": 0.49079099999999976
+      },
+      {
+        "issue_wall_seconds": 0.031949291937053204,
+        "issue_process_cpu_seconds": 0.1209150000000001,
+        "eval_wall_seconds": 0.1019769161939621,
+        "eval_process_cpu_seconds": 0.38644199999999884
+      },
+      {
+        "issue_wall_seconds": 0.02936616586521268,
+        "issue_process_cpu_seconds": 0.10933999999999955,
+        "eval_wall_seconds": 0.09376816730946302,
+        "eval_process_cpu_seconds": 0.36508500000000055
+      },
+      {
+        "issue_wall_seconds": 0.025816000066697598,
+        "issue_process_cpu_seconds": 0.09520200000000045,
+        "eval_wall_seconds": 0.0903299581259489,
+        "eval_process_cpu_seconds": 0.34955599999999976
+      },
+      {
+        "issue_wall_seconds": 0.04070583311840892,
+        "issue_process_cpu_seconds": 0.15278599999999898,
+        "eval_wall_seconds": 0.14318887516856194,
+        "eval_process_cpu_seconds": 0.5060459999999978
+      },
+      {
+        "issue_wall_seconds": 0.04715200001373887,
+        "issue_process_cpu_seconds": 0.17398000000000025,
+        "eval_wall_seconds": 0.14317587483674288,
+        "eval_process_cpu_seconds": 0.5459469999999982
+      },
+      {
+        "issue_wall_seconds": 0.03834345797076821,
+        "issue_process_cpu_seconds": 0.1166899999999984,
+        "eval_wall_seconds": 0.09651108272373676,
+        "eval_process_cpu_seconds": 0.3697809999999997
+      },
+      {
+        "issue_wall_seconds": 0.029787874780595303,
+        "issue_process_cpu_seconds": 0.11212499999999892,
+        "eval_wall_seconds": 0.11160174990072846,
+        "eval_process_cpu_seconds": 0.43179500000000104
+      }
+    ]
+  },
+  "medians": {
+    "python": {
+      "issue_wall_seconds": 0.4361972911283374,
+      "issue_process_cpu_seconds": 0.43600499999999975,
+      "eval_wall_seconds": 1.3234434579499066,
+      "eval_process_cpu_seconds": 1.3226679999999997
+    },
+    "native_serial": {
+      "issue_wall_seconds": 0.09762175008654594,
+      "issue_process_cpu_seconds": 0.09759399999999996,
+      "eval_wall_seconds": 0.32615420781075954,
+      "eval_process_cpu_seconds": 0.3257390000000022
+    },
+    "native_parallel": {
+      "issue_wall_seconds": 0.031949291937053204,
+      "issue_process_cpu_seconds": 0.1166899999999984,
+      "eval_wall_seconds": 0.10167016740888357,
+      "eval_process_cpu_seconds": 0.38644199999999884
+    }
+  },
+  "median_wall_speedup": {
+    "native_serial": {
+      "issue": 4.468238796596347,
+      "eval": 4.057723083915545
+    },
+    "native_parallel": {
+      "issue": 13.652799942726036,
+      "eval": 13.01702841333444
+    }
+  }
+}
