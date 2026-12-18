@@ -15,6 +15,7 @@ from pllm.runtime.shared_adaptive import (
     adaptive_comparison_policy,
     allocate_short_floors,
 )
+from pllm.runtime.shared_floor_pack import packed_floor_key_bytes
 from pllm.runtime.shared_global import GLOBAL_KEY_TARGET_BYTES, GlobalFloorSchedule, GlobalFloorStage
 from pllm.runtime.shared_mpc import ExactSessionSlot, SharedMPCError
 from pllm.runtime.shared_norm_probe import exact_probe_schedule
@@ -103,6 +104,29 @@ def test_global_explicit_full_key_cap_can_choose_past_1_8_mib():
     assert _allocate(stages, soft_target, **limits) == (0,)
 
 
+def test_global_exchange_target_minimizes_keys_and_enforces_reserves():
+    stages = (_stage(3, (4, 1), (6, 3), prefix="a"), _stage(4, (4, 1), (4, 2), prefix="b"))
+    policy = AdaptiveComparisonPolicy(step_exchange_target=5)
+    options = [_encodings(slot, policy) for stage in stages for slot in stage.short_floors]
+    legal = [
+        rank for choice in product(range(3), repeat=len(options))
+        if (rank := _rank(stages, options, choice))[0] <= policy.step_exchange_target
+    ]
+    expected = min(legal, key=lambda rank: (rank[3], rank[4]))
+    limits = dict(keys=900, body=2000, lookup_keys=56, reserved_keys=64)
+    required = expected[3] + limits["lookup_keys"] + limits["reserved_keys"]
+    assert _allocate(stages, replace(policy, key_target_bytes=required), **limits) == expected[-1]
+    with pytest.raises(SharedMPCError, match=f"at least {required} key bytes per party"):
+        _allocate(stages, replace(policy, key_target_bytes=required - 1), **limits)
+    with pytest.raises(SharedMPCError, match="below the fixed stage cost"):
+        _allocate(stages, replace(policy, step_exchange_target=3), **limits)
+    with pytest.raises(SharedMPCError, match="material body budget"):
+        _allocate(stages, policy, **dict(limits, body=expected[4] - 1))
+    with pytest.raises(SharedMPCError, match="requires a global"):
+        with adaptive_comparison_policy(policy):
+            pytest.fail("scoped an exchange target without stage geometry")
+
+
 def test_global_accounts_for_lookup_body_once_with_residual_limit():
     stage = _stage(1, (4, 1), prefix="body")
     policy = AdaptiveComparisonPolicy()
@@ -185,6 +209,25 @@ def test_global_sdk_overcaps_are_refused_before_issuance(monkeypatch, name, floo
     with adaptive_comparison_policy(AdaptiveComparisonPolicy(), global_schedule=geometry):
         with pytest.raises(SharedMPCError, match=error):
             shared_wide.prepare_wide_steps(name, "a" * 64, steps, adaptive_comparisons=True, **limits)
+
+
+def test_global_sdk_exchange_target_charges_packed_wide_keys_before_issuance(monkeypatch):
+    slots, _ = exact_probe_schedule((("short", (7,), 5), ("wide", (2,), 16)), "hybrid_tree")
+    steps = [(slots, {"core": (2,)})]
+    geometry = GlobalFloorSchedule.from_wide_steps(steps, wide_arithmetic=True)
+    required = packed_floor_key_bytes(5, 7) + packed_floor_key_bytes(16, 2)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("issued floor material for an infeasible exchange target")
+
+    monkeypatch.setattr(shared_wide, "_issue_step", forbidden)
+    policy = AdaptiveComparisonPolicy(key_target_bytes=required - 1, step_exchange_target=3)
+    with adaptive_comparison_policy(policy, global_schedule=geometry):
+        with pytest.raises(SharedMPCError, match=f"at least {required} key bytes per party"):
+            shared_wide.prepare_wide_steps(
+                "floor-exchange-target", "a" * 64, steps, adaptive_comparisons=True,
+                wide_arithmetic=True, pack_short_controls=True, pack_wide_controls=True,
+            )
 
 
 def test_global_wide_arithmetic_geometry_changes_only_fixed_exchanges():

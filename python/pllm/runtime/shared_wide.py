@@ -277,6 +277,7 @@ def prepare_wide_session(
     max_material_body_bytes_per_party: int = 8 << 20,
     direct_comparisons: bool = False,
     wide_arithmetic: bool = False,
+    pack_wide_controls: bool = False,
 ) -> WideSessionPreparation:
     """Replace scheduled 16-bit tree floors, keep short FSS and other trees.
 
@@ -287,7 +288,7 @@ def prepare_wide_session(
         session_id, graph_digest, [(slots, core)], opened_element_budget=opened_element_budget,
         max_key_bytes_per_party=max_key_bytes_per_party,
         max_material_body_bytes_per_party=max_material_body_bytes_per_party,
-        direct_comparisons=direct_comparisons, wide_arithmetic=wide_arithmetic,
+        direct_comparisons=direct_comparisons, wide_arithmetic=wide_arithmetic, pack_wide_controls=pack_wide_controls,
     )
 
 
@@ -304,6 +305,7 @@ def prepare_wide_steps(
     adaptive_comparisons: bool = False,
     wide_arithmetic: bool = False,
     pack_short_controls: bool = False,
+    pack_wide_controls: bool = False,
     for_delivery: bool = False,
 ) -> WideSessionPreparation:
     """Admit the whole response, then issue and meter each step before use.
@@ -316,13 +318,15 @@ def prepare_wide_steps(
     keeping the short-floor policy and the response limits independent.
     With adaptive allocation, pack_short_controls recodes only short DCF
     bodies and lets the allocator buy upgrades with the saved bytes.
+    With wide arithmetic, pack_wide_controls recodes the 16-bit DCF bodies.
     For dealer delivery retain packed bodies until packetization or cancellation.
     """
     comparison_modes = direct_comparisons, compact_comparisons, adaptive_comparisons
     if (not 1 <= len(stages) <= 4096
             or any(type(mode) is not bool for mode in (*comparison_modes, wide_arithmetic, pack_short_controls,
-                                                      for_delivery))
+                                                      pack_wide_controls, for_delivery))
             or (pack_short_controls and not adaptive_comparisons)
+            or (pack_wide_controls and not wide_arithmetic)
             or sum(comparison_modes) > 1):
         raise SharedMPCError("invalid split-byte step schedule")
     stages = tuple((tuple(slots), dict(core)) for slots, core in stages)
@@ -372,7 +376,10 @@ def prepare_wide_steps(
     split_key_bytes = split_keys * _KEY_BYTES
     split_body_bytes = split_elements * _WIDE_BYTES
     arithmetic_elements = sum(prod(slot.shape) for slot in wide_slots) if wide_arithmetic else 0
-    arithmetic_bytes = arithmetic_elements * arithmetic_key_bytes(_SHIFT)
+    arithmetic_bytes = sum(
+        arithmetic_body_bytes(_SHIFT, prod(slot.shape), packed_controls=pack_wide_controls)
+        for slot in wide_slots
+    ) if wide_arithmetic else 0
     reserved_wide_keys = split_key_bytes + arithmetic_bytes
     reserved_wide_body = split_body_bytes + arithmetic_bytes + 24 * arithmetic_elements
     direct: set[str] = set()
@@ -419,8 +426,10 @@ def prepare_wide_steps(
             max_body_bytes=max_material_body_bytes_per_party,
             pack_short_controls=pack_short_controls,
         )
-    packed_controls = frozenset(compact) if pack_short_controls else frozenset()
+    packed_controls = set(compact) if pack_short_controls else set()
     wide_dcf = {slot.operation_id for slot in wide_slots} if wide_arithmetic else set()
+    if pack_wide_controls:
+        packed_controls.update(wide_dcf)
     direct |= wide_dcf
     compact |= wide_dcf
     narrow_slots = tuple(slot for slot in narrow_slots if slot.operation_id not in direct)
@@ -484,7 +493,11 @@ def prepare_wide_steps(
     admitted = replace(
         projected, schedule_digest=digest, per_party_key_bytes=key_bytes,
         per_party_material_body_bytes=body_bytes,
-        slots=tuple(replace(slot, method=_COMPACT, low_bits=0) if slot.operation_id in wide_dcf else
+        slots=tuple(replace(
+                         slot,
+                         method=_COMPACT_PACKED_CONTROLS if slot.operation_id in packed_controls else _COMPACT,
+                         low_bits=0,
+                     ) if slot.operation_id in wide_dcf else
                     replace(slot, method=WIDE_TRUNCATION_METHOD) if slot.bits == _SHIFT else
                     replace(slot, method=_PACKED) if slot.operation_id in packed else
                     replace(slot, method=_COMPACT_PACKED_CONTROLS) if slot.operation_id in packed_controls else
@@ -579,7 +592,7 @@ def _issue_step(
                 assert comparison is not None
                 if slot.operation_id in packed_controls:
                     if not isinstance(comparison, ArithmeticComparisons):
-                        raise SharedMPCError("short floor packing requires arithmetic comparison keys")
+                        raise SharedMPCError("floor packing requires arithmetic comparison keys")
                     comparison._pack_controls(mask.value.size)
                 size = comparison.nbytes
                 material.key_bytes += size

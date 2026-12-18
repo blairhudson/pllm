@@ -99,23 +99,47 @@ def _state_for_choices(stages, options, choices) -> _State:
     return _State(keys, body, cost, peak, extra, 0, code)
 
 
+def _stage_upgrades(stage, options, baseline):
+    """Each upgrade trades material for exactly one fewer exchange."""
+    for slot in stage.short_floors:
+        name = slot.operation_id
+        variants = options[name]
+        current = variants[baseline[name]]
+        if not current.extra_exchange:
+            continue
+        index, direct = min(
+            ((index, item) for index, item in enumerate(variants) if not item.extra_exchange),
+            key=lambda pair: (pair[1].keys, pair[1].body, pair[1].cost_ns),
+        )
+        yield direct.keys - current.keys, name, index
+
+
+def _least_keys_for_target(stages, options, baseline, target):
+    """Each stage independently buys its required one-exchange upgrades."""
+    choices = baseline.copy()
+    for stage in stages:
+        if stage.fixed_exchanges > target:
+            raise SharedMPCError(
+                f"global floor exchange target {target} is below the fixed stage cost of {stage.fixed_exchanges}",
+            )
+
+        def rank(upgrade):
+            keys, name, index = upgrade
+            variants = options[name]
+            return keys, variants[index].body - variants[baseline[name]].body, name
+
+        upgrades = sorted(_stage_upgrades(stage, options, baseline), key=rank)
+        count = max(0, stage.fixed_exchanges + len(upgrades) - target)
+        for _, name, index in upgrades[:count]:
+            choices[name] = index
+    return choices
+
+
 def _fewest_exchanges(stages, options, baseline, key_room):
     """Exact minimum peak, then total, when the body limit cannot bind."""
     upgrades_by_stage = []
     for stage in stages:
-        upgrades = []
-        for slot in stage.short_floors:
-            name = slot.operation_id
-            variants = options[name]
-            current = variants[baseline[name]]
-            if not current.extra_exchange:
-                continue
-            index, direct = min(
-                ((index, item) for index, item in enumerate(variants) if not item.extra_exchange),
-                key=lambda pair: (pair[1].keys, pair[1].body, pair[1].cost_ns),
-            )
-            upgrades.append((direct.keys - current.keys, name, index))
-        upgrades.sort()
+        upgrades = sorted(_stage_upgrades(stage, options, baseline))
         worst = stage.fixed_exchanges + len(upgrades)
         prefix = tuple(accumulate((delta for delta, _, _ in upgrades), initial=0))
         upgrades_by_stage.append((worst, upgrades, prefix))
@@ -200,6 +224,7 @@ def _bounded_choice(stages, options, baseline, key_limit, body_limit, best):
 def _global_choice(
     schedule: GlobalFloorSchedule, slots: Sequence[ExactSessionSlot], options: dict[str, tuple[_Encoding, ...]],
     *, target_bytes: int, reserved_keys: int, reserved_body: int, max_keys: int, max_body: int,
+    step_exchange_target: int | None = None,
 ) -> dict[str, _Encoding]:
     if (
         type(schedule.stages) is not tuple or not 1 <= len(schedule.stages) <= _MAX_STAGES
@@ -222,12 +247,24 @@ def _global_choice(
         name: min(range(len(variants)), key=lambda i: (variants[i].keys, variants[i].body, variants[i].cost_ns))
         for name, variants in options.items()
     }
-    best = _state_for_choices(stages, options, baseline)
     keys = min(max_keys, ADAPTIVE_KEY_LIMIT - schedule.lookup_key_bytes) - reserved_keys
     body = min(max_body, ADAPTIVE_BODY_LIMIT - schedule.lookup_body_bytes) - reserved_body
+    target = target_bytes - schedule.lookup_key_bytes - reserved_keys
+    if step_exchange_target is not None:
+        indices = _least_keys_for_target(stages, options, baseline, step_exchange_target)
+        selected = _state_for_choices(stages, options, indices)
+        if selected.keys > min(keys, target):
+            required = selected.keys + reserved_keys + schedule.lookup_key_bytes
+            raise SharedMPCError(
+                f"global floor exchange target {step_exchange_target} requires at least "
+                f"{required} key bytes per party",
+            )
+        if selected.body > body:
+            raise SharedMPCError("minimum-key global floor allocation exceeds the material body budget")
+        return {name: options[name][index] for name, index in indices.items()}
+    best = _state_for_choices(stages, options, baseline)
     if best.keys > keys or best.body > body:
         raise SharedMPCError("split-byte session exceeds aggregate or stage material budget")
-    target = target_bytes - schedule.lookup_key_bytes - reserved_keys
     keys = max(best.keys, min(keys, target))
     if keys + 33 * sum(prod(slot.shape) for slot in slots) <= body:
         seed = _fewest_exchanges(stages, options, baseline, keys - best.keys)

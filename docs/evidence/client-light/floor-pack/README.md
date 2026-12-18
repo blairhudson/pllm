@@ -1,4 +1,4 @@
-# Lossless short-floor key packing
+# Lossless arithmetic floor key packing
 
 This experiment runs the generated two-layer, width-four, binary-feedback SDK
 fixture with prefix attention reuse, compact lookups, the fused norm tail,
@@ -75,10 +75,49 @@ round-trips, malformed records, pre-issuance caps, and one-use retirement.
 manifest identifies the packed slots with `_COMPACT_PACKED_CONTROLS`.
 Delivery encodes them with the existing direct-arithmetic writer and decodes
 them via `ArithmeticComparisons.read_delivery(..., packed_controls=True)`.
-Unpacked slots, including 16-bit arithmetic floors, use the same reader with
-the default encoding.
+`global_wide_floor_pack` leaves 16-bit arithmetic floors on the default
+encoding.
 
-## Reproduce
+## Mixed scores at 48 decisions
+
+On the [mixed48 graph](../cycle/mixed48.json), the new exact allocation targets
+48 exchanges per prompt or feedback pair. It starts at the cheapest encoding
+for each floor and buys only the cheapest single-exchange upgrades needed at
+each step. Both new arms pack the existing 16-bit DCF control bytes as well as
+short DCF controls. This saves 6,912 B per party across 576 wide lanes at the
+same exchange bound; seeds, correction words and final words round-trip
+unchanged.
+
+| Arm | Key target (B/party) | Keys (B/party) | Peak exchanges/pair | Exchanges/response | Decisions/s, replenished |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [`global_wide_floor_pack`](mixed48-soft.json) | 1,600,000 | 1,599,710 | 55 | 1,300 | 1.952 |
+| [`global_floor_target`](mixed48-exchange-target.json) | 1,600,000 | refused; minimum 1,865,704 | — | — | — |
+| [`global_full_floor_target`](mixed48-exchange-target.json) | 2,097,152 | 1,865,704 | 48 | 1,152 | 2.186 |
+
+The 48-exchange arm was **265,704 B per party over the 1,600,000 B target**.
+The lower cap refused before issuance. The full-cap arm charged 1,127,099 B
+of lookup keys per party and used 11,245 floor/lookup elements. It delivered
+2,968,908 TCP stream bytes per holder for each fill, including the 2,968,830 B
+material body. Every measured response matched all 48 reference tokens and
+KV prefixes, emptied both inventories, and closed both peers. Both benchmark
+invocations used 30 ms RTT and the same enforced 100/40 Mbps profile.
+
+Reproduce these two invocations with the native-enabled SDK:
+
+```sh
+mixed48_floor() {
+  uv run --no-sync python -m examples.benchmarks.client_light_cycle \
+    --cycles 2 --decisions 48 --rtt-ms 30 --native-threads 4 \
+    --native-arithmetic --native-score --reuse-attention --compact-lookups \
+    --fuse-norm-tail --precompute-embeddings --aggregate-equal-scores \
+    --prune-certified-qk --indexed-probability --score-encoding packed_feedback \
+    --norm-lookup square_inverse_interval --gate-fusion projection_vector "$@"
+}
+mixed48_floor --method global_wide_floor_pack
+mixed48_floor --method global_floor_target --method global_full_floor_target
+```
+
+## Reproduce the earlier short-floor comparison
 
 With an installed native extension supporting the existing 16-bit arithmetic
 DCF and score bindings:

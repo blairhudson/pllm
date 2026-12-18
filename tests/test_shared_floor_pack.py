@@ -62,31 +62,42 @@ def test_tail_padding_and_every_non_control_byte(lanes):
         pack_floor_keys(bytes(raw), bits, lanes)
 
 
-def _prepare(shape, *, packed, session=None, **limits):
-    slots, _ = exact_probe_schedule((("floor", shape, 5),), "hybrid_tree")
+def _prepare(shape, *, packed, bits=5, session=None, **limits):
+    slots, _ = exact_probe_schedule((("floor", shape, bits),), "hybrid_tree")
     stages = [(slots, {})]
+    wide = bits == 16
     with adaptive_comparison_policy(
-        AdaptiveComparisonPolicy(), global_schedule=GlobalFloorSchedule.from_wide_steps(stages),
+        AdaptiveComparisonPolicy(), global_schedule=GlobalFloorSchedule.from_wide_steps(stages, wide_arithmetic=wide),
     ):
         return shared_wide.prepare_wide_steps(
             session or uuid4().hex, hashlib.sha256(b"floor-pack-test").hexdigest(), stages,
-            adaptive_comparisons=True, pack_short_controls=packed, for_delivery=True, **limits,
+            adaptive_comparisons=True, wide_arithmetic=wide, pack_short_controls=packed and not wide,
+            pack_wide_controls=packed and wide, for_delivery=True, **limits,
         )
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("native", [False, True])
-async def test_delivery_at_packed_cap_executes_signed_floor_and_burns(native):
-    values = np.array([-(1 << 62) + 1, -257, -32, -1, 0, 32, (1 << 62) - 1], dtype=np.int64)
-    keys = packed_floor_key_bytes(5, values.size)
+@pytest.mark.parametrize("bits", [5, 16])
+async def test_delivery_at_packed_cap_executes_signed_floor_and_burns(native, bits):
+    divisor = 1 << bits
+    values = np.array(
+        [-(1 << 62) + 1, -divisor - 1, -divisor, -1, 0, divisor - 1, divisor, (1 << 62) - 1],
+        dtype=np.int64,
+    )
+    keys = packed_floor_key_bytes(bits, values.size)
     body = keys + values.nbytes * 3
     limits = dict(max_key_bytes_per_party=keys, max_material_body_bytes_per_party=body)
-    control = _prepare(values.shape, packed=False, **limits)
-    assert control.dependent_duplex_rounds == 2
-    for inventory in control.inventories:
-        inventory.cancel()
+    if bits == 16:
+        with pytest.raises(SharedMPCError, match="material budget"):
+            _prepare(values.shape, bits=bits, packed=False, **limits)
+    else:
+        control = _prepare(values.shape, bits=bits, packed=False, **limits)
+        assert control.dependent_duplex_rounds == 2
+        for inventory in control.inventories:
+            inventory.cancel()
     with NativeArithmeticExecutor(threads=2).activate() if native else nullcontext():
-        issued = _prepare(values.shape, packed=True, **limits)
+        issued = _prepare(values.shape, bits=bits, packed=True, **limits)
         assert issued.dependent_duplex_rounds == 1
         assert issued.admission.per_party_key_bytes == issued.steps[0].material.key_bytes == keys
         assert issued.admission.per_party_material_body_bytes == issued.steps[0].material.body_bytes == body
@@ -111,26 +122,27 @@ async def test_delivery_at_packed_cap_executes_signed_floor_and_burns(native):
         records = tuple(inventory._direct["floor"]._comparison_table for inventory in inventories)
         ready = replace(issued, inventories=tuple(inventories))
         parties = _parties(ready)
-        shares = issued.dealer.split(values, "input", scale=1 << 5)
-        outputs = await _truncate(parties, shares, "floor", 5)
-        np.testing.assert_array_equal(reconstruct(*outputs).view(np.int64), values // 32)
+        shares = issued.dealer.split(values, "input", scale=divisor)
+        outputs = await _truncate(parties, shares, "floor", bits)
+        np.testing.assert_array_equal(reconstruct(*outputs).view(np.int64), values // divisor)
         assert all(p.peer.stats.sent_frames == 1 and p.preprocessing.remaining == 0 for p in parties)
         assert all(key.nbytes == 0 for key in records)
         with pytest.raises(SharedMPCError, match="unavailable or consumed"):
-            await parties[0].truncate(shares[0], "floor", bits=5, signed_bound=(1 << 62) - 1)
+            await parties[0].truncate(shares[0], "floor", bits=bits, signed_bound=(1 << 62) - 1)
         await parties[1].close()
 
 
-def test_pack_changes_commitment_even_with_identical_exchange_schedule():
+@pytest.mark.parametrize("bits", [5, 16])
+def test_pack_changes_commitment_even_with_identical_exchange_schedule(bits):
     session = uuid4().hex
-    limits = dict(max_key_bytes_per_party=7 * arithmetic_key_bytes(5))
-    legacy = _prepare((7,), packed=False, session=session, **limits)
-    packed = _prepare((7,), packed=True, session=session, **limits)
+    limits = dict(max_key_bytes_per_party=7 * arithmetic_key_bytes(bits))
+    legacy = _prepare((7,), bits=bits, packed=False, session=session, **limits)
+    packed = _prepare((7,), bits=bits, packed=True, session=session, **limits)
     try:
         assert legacy.dependent_duplex_rounds == packed.dependent_duplex_rounds == 1
         assert legacy.admission.schedule_digest != packed.admission.schedule_digest
         assert legacy.admission.slots[0].method != packed.admission.slots[0].method
-        assert legacy.admission.per_party_key_bytes - packed.admission.per_party_key_bytes == 26
+        assert legacy.admission.per_party_key_bytes - packed.admission.per_party_key_bytes == 7 * bits * 3 // 4
     finally:
         for inventory in (*legacy.inventories, *packed.inventories):
             inventory.cancel()

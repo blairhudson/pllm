@@ -30,6 +30,8 @@ class AdaptiveComparisonPolicy:
     opening cost; both roles send concurrently, so it is not a full RTT.
     The key target limits upgrades; baseline material can exceed the target
     but must still fit every hard admission cap.
+    With a global ``step_exchange_target``, choose the minimum-key schedule
+    meeting that limit and enforce the key target as a hard cap.
     """
 
     key_target_bytes: int = ADAPTIVE_KEY_LIMIT
@@ -39,6 +41,7 @@ class AdaptiveComparisonPolicy:
     packed_cpu_ns: tuple[int, ...] = (11_000, 11_000, 11_000, 11_000, 12_000, 12_000, 13_000, 32_000, 63_000, 119_000)
     compact_cpu_ns: tuple[int, ...] = (15_000, 23_000, 30_000, 39_000, 47_000, 54_000, 63_000, 70_000, 79_000, 86_000)
     dense_cpu_ns: tuple[int, ...] = (400, 400, 400, 500, 600, 800, 1_400, 2_400, 4_500, 8_400)
+    step_exchange_target: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -46,6 +49,8 @@ class AdaptiveComparisonPolicy:
             or any(type(n) is not int or n <= 0 for n in (self.exchange_ns, self.dealer_upload_bytes_per_second))
             or any(type(rates) is not tuple or len(rates) != 10 or any(type(n) is not int or n < 0 for n in rates)
                    for rates in (self.packed_cpu_ns, self.compact_cpu_ns, self.dense_cpu_ns))
+            or (self.step_exchange_target is not None
+                and (type(self.step_exchange_target) is not int or self.step_exchange_target <= 0))
         ):
             raise SharedMPCError("invalid adaptive comparison cost policy")
 
@@ -66,6 +71,8 @@ def adaptive_comparison_policy(
 
         if type(global_schedule) is not GlobalFloorSchedule:
             raise SharedMPCError("invalid global floor schedule")
+    elif policy.step_exchange_target is not None:
+        raise SharedMPCError("a step exchange target requires a global floor schedule")
     token = _POLICY.set(policy)
     schedule_token = _GLOBAL_SCHEDULE.set(global_schedule)
     try:
@@ -125,7 +132,8 @@ def allocate_short_floors(
     Costs charge issuance, holder preparation, online comparison and dealer
     delivery. The default greedily takes estimated savings per share of
     scarce byte budgets, repricing alternative encodings after an upgrade.
-    A scoped global schedule prioritizes peak then total exchanges.
+    A scoped global schedule prioritizes peak then total exchanges, or
+    minimizes keys at an explicit per-step exchange target.
     """
     policy = _POLICY.get()
     options = {
@@ -140,6 +148,7 @@ def allocate_short_floors(
             global_schedule, slots, options, target_bytes=policy.key_target_bytes,
             reserved_keys=reserved_key_bytes, reserved_body=reserved_body_bytes,
             max_keys=max_key_bytes, max_body=max_body_bytes,
+            step_exchange_target=policy.step_exchange_target,
         )
     else:
         choices = _greedy_choice(

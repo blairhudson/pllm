@@ -18,12 +18,17 @@ from threading import Lock
 import numpy as np
 
 from .shared_dpf import PointKeyDealer, _SEED_BYTES, _stretch, _xor
-from .shared_floor_pack import pack_floor_keys, packed_floor_key_bytes, unpack_floor_keys, validate_floor_keys
+from .shared_floor_pack import (
+    WIDE_ARITHMETIC_BITS as WIDE_ARITHMETIC_BITS,
+    pack_floor_keys,
+    packed_floor_key_bytes,
+    unpack_floor_keys,
+    validate_floor_keys,
+)
 from .shared_mpc import FssTruncationMaskShare, ReferenceDealer, SharedMPCError, _random_ring
 from .shared_native_arithmetic import _arithmetic_executor
 
 _MAX_BITS = 10
-WIDE_ARITHMETIC_BITS = 16
 _RING_MASK = (1 << 64) - 1
 _DCF_DOMAIN = b"pllm.shared_compact_fss.dcf.v1"
 _PACKED_DOMAIN = b"pllm.shared_compact_fss.point_leaf.v1"
@@ -150,8 +155,8 @@ class ArithmeticComparisons:
     def _pack_controls(self, lanes: int) -> None:
         with self._lock:
             body, self._body = self._body, None
-            if body is None or self._wide or self._packed_controls:
-                raise SharedMPCError("short floor body is unavailable for packing")
+            if body is None or self._packed_controls:
+                raise SharedMPCError("floor body is unavailable for packing")
             self._body = pack_floor_keys(body, self.bits, lanes)
             self._packed_controls = True
 
