@@ -59,6 +59,9 @@ impl Key {
 }
 
 #[cfg(test)]
+mod delivery;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

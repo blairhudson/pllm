@@ -1,0 +1,592 @@
+{
+  "schema": "pllm.fss.comparison_delivery_estimate.v1",
+  "kind": "bandwidth_and_propagation_estimate",
+  "quote": "docs/evidence/fusefss-sdk/layer/quotes.json",
+  "party_access": {
+    "schema": "pllm.wan_conditions.v1",
+    "download_mbps": 100.0,
+    "upload_mbps": 40.0,
+    "parties": [],
+    "role_parties": []
+  },
+  "one_way_ms": 15,
+  "delivery_groups": 64,
+  "scopes": {
+    "prefix_replay_logical": {
+      "fewer_common_bytes": {
+        "common_bytes_per_holder": 480833160,
+        "arms": {
+          "direct": {
+            "dealer_upload_bytes": 1470268304,
+            "dealer_to_holders_bytes": [
+              735134152,
+              735134152
+            ],
+            "relay_upload_bytes": [
+              0,
+              0
+            ],
+            "holder_delivery_download_bytes": [
+              735134152,
+              735134152
+            ],
+            "all_link_delivery_bytes": 1470268304,
+            "forwarding_frames": 0,
+            "forwarding_frame_overhead_bytes": 0,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 127226948,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 294.0536608,
+              "a_upload": 25.4453896,
+              "b_upload": 25.4453896,
+              "a_download": 68.988888,
+              "b_download": 68.988888
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 294.0686608,
+            "delivery_and_contending_peer_seconds_estimate": 294.0686608
+          },
+          "single_relay": {
+            "dealer_upload_bytes": 989435144,
+            "dealer_to_holders_bytes": [
+              735134152,
+              254300992
+            ],
+            "relay_upload_bytes": [
+              481716360,
+              0
+            ],
+            "holder_delivery_download_bytes": [
+              735134152,
+              736017352
+            ],
+            "all_link_delivery_bytes": 1471151504,
+            "forwarding_frames": 7360,
+            "forwarding_frame_overhead_bytes": 883200,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 127226948,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 197.8870288,
+              "a_upload": 121.7886616,
+              "b_upload": 25.4453896,
+              "a_download": 68.988888,
+              "b_download": 69.059544
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 199.42239259999997,
+            "delivery_and_contending_peer_seconds_estimate": 199.42239259999994
+          },
+          "alternating_relay": {
+            "dealer_upload_bytes": 989435144,
+            "dealer_to_holders_bytes": [
+              494717568,
+              494717576
+            ],
+            "relay_upload_bytes": [
+              240858176,
+              240858184
+            ],
+            "holder_delivery_download_bytes": [
+              735575752,
+              735575752
+            ],
+            "all_link_delivery_bytes": 1471151504,
+            "forwarding_frames": 7360,
+            "forwarding_frame_overhead_bytes": 883200,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 127226948,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 197.8870288,
+              "a_upload": 73.6170248,
+              "b_upload": 73.6170264,
+              "a_download": 69.024216,
+              "b_download": 69.024216
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 199.42239259999997,
+            "delivery_and_contending_peer_seconds_estimate": 199.42239259999997
+          }
+        }
+      },
+      "more_common_bytes": {
+        "common_bytes_per_holder": 698562360,
+        "arms": {
+          "direct": {
+            "dealer_upload_bytes": 1470268304,
+            "dealer_to_holders_bytes": [
+              735134152,
+              735134152
+            ],
+            "relay_upload_bytes": [
+              0,
+              0
+            ],
+            "holder_delivery_download_bytes": [
+              735134152,
+              735134152
+            ],
+            "all_link_delivery_bytes": 1470268304,
+            "forwarding_frames": 0,
+            "forwarding_frame_overhead_bytes": 0,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 127226948,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 294.0536608,
+              "a_upload": 25.4453896,
+              "b_upload": 25.4453896,
+              "a_download": 68.988888,
+              "b_download": 68.988888
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 294.0686607999999,
+            "delivery_and_contending_peer_seconds_estimate": 294.0686607999999
+          },
+          "single_relay": {
+            "dealer_upload_bytes": 771705944,
+            "dealer_to_holders_bytes": [
+              735134152,
+              36571792
+            ],
+            "relay_upload_bytes": [
+              699844920,
+              0
+            ],
+            "holder_delivery_download_bytes": [
+              735134152,
+              736416712
+            ],
+            "all_link_delivery_bytes": 1471550864,
+            "forwarding_frames": 10688,
+            "forwarding_frame_overhead_bytes": 1282560,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 127226948,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 154.3411888,
+              "a_upload": 165.4143736,
+              "b_upload": 25.4453896,
+              "a_download": 68.988888,
+              "b_download": 69.0914928
+            },
+            "serialization_bottleneck_with_peer_overlap": "a_upload",
+            "offline_delivery_seconds_estimate": 156.55820420000015,
+            "delivery_and_contending_peer_seconds_estimate": 165.4293736
+          },
+          "alternating_relay": {
+            "dealer_upload_bytes": 771705944,
+            "dealer_to_holders_bytes": [
+              385852968,
+              385852976
+            ],
+            "relay_upload_bytes": [
+              349922456,
+              349922464
+            ],
+            "holder_delivery_download_bytes": [
+              735775432,
+              735775432
+            ],
+            "all_link_delivery_bytes": 1471550864,
+            "forwarding_frames": 10688,
+            "forwarding_frame_overhead_bytes": 1282560,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 127226948,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 154.3411888,
+              "a_upload": 95.4298808,
+              "b_upload": 95.4298824,
+              "a_download": 69.0401904,
+              "b_download": 69.0401904
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 156.55820420000015,
+            "delivery_and_contending_peer_seconds_estimate": 156.55820420000015
+          }
+        }
+      }
+    },
+    "prefix_replay_native_packet_bound": {
+      "fewer_common_bytes": {
+        "common_bytes_per_holder": 480833160,
+        "arms": {
+          "direct": {
+            "dealer_upload_bytes": 1781118928,
+            "dealer_to_holders_bytes": [
+              890559464,
+              890559464
+            ],
+            "relay_upload_bytes": [
+              0,
+              0
+            ],
+            "holder_delivery_download_bytes": [
+              890559464,
+              890559464
+            ],
+            "all_link_delivery_bytes": 1781118928,
+            "forwarding_frames": 0,
+            "forwarding_frame_overhead_bytes": 0,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 127226948,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 356.2237856,
+              "a_upload": 25.4453896,
+              "b_upload": 25.4453896,
+              "a_download": 81.42291296,
+              "b_download": 81.42291296
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 356.23878559999997,
+            "delivery_and_contending_peer_seconds_estimate": 356.23878559999997
+          },
+          "single_relay": {
+            "dealer_upload_bytes": 1300285768,
+            "dealer_to_holders_bytes": [
+              890559464,
+              409726304
+            ],
+            "relay_upload_bytes": [
+              481716360,
+              0
+            ],
+            "holder_delivery_download_bytes": [
+              890559464,
+              891442664
+            ],
+            "all_link_delivery_bytes": 1782002128,
+            "forwarding_frames": 7360,
+            "forwarding_frame_overhead_bytes": 883200,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 127226948,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 260.0571536,
+              "a_upload": 121.7886616,
+              "b_upload": 25.4453896,
+              "a_download": 81.42291296,
+              "b_download": 81.49356896
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 261.5925174,
+            "delivery_and_contending_peer_seconds_estimate": 261.5925174
+          },
+          "alternating_relay": {
+            "dealer_upload_bytes": 1300285768,
+            "dealer_to_holders_bytes": [
+              650142880,
+              650142888
+            ],
+            "relay_upload_bytes": [
+              240858176,
+              240858184
+            ],
+            "holder_delivery_download_bytes": [
+              891001064,
+              891001064
+            ],
+            "all_link_delivery_bytes": 1782002128,
+            "forwarding_frames": 7360,
+            "forwarding_frame_overhead_bytes": 883200,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 127226948,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 260.0571536,
+              "a_upload": 73.6170248,
+              "b_upload": 73.6170264,
+              "a_download": 81.45824096,
+              "b_download": 81.45824096
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 261.5925174,
+            "delivery_and_contending_peer_seconds_estimate": 261.5925174
+          }
+        }
+      },
+      "more_common_bytes": {
+        "common_bytes_per_holder": 698562360,
+        "arms": {
+          "direct": {
+            "dealer_upload_bytes": 1781118928,
+            "dealer_to_holders_bytes": [
+              890559464,
+              890559464
+            ],
+            "relay_upload_bytes": [
+              0,
+              0
+            ],
+            "holder_delivery_download_bytes": [
+              890559464,
+              890559464
+            ],
+            "all_link_delivery_bytes": 1781118928,
+            "forwarding_frames": 0,
+            "forwarding_frame_overhead_bytes": 0,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 127226948,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 356.2237856,
+              "a_upload": 25.4453896,
+              "b_upload": 25.4453896,
+              "a_download": 81.42291296,
+              "b_download": 81.42291296
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 356.23878559999974,
+            "delivery_and_contending_peer_seconds_estimate": 356.23878559999974
+          },
+          "single_relay": {
+            "dealer_upload_bytes": 1082556568,
+            "dealer_to_holders_bytes": [
+              890559464,
+              191997104
+            ],
+            "relay_upload_bytes": [
+              699844920,
+              0
+            ],
+            "holder_delivery_download_bytes": [
+              890559464,
+              891842024
+            ],
+            "all_link_delivery_bytes": 1782401488,
+            "forwarding_frames": 10688,
+            "forwarding_frame_overhead_bytes": 1282560,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 127226948,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 216.5113136,
+              "a_upload": 165.4143736,
+              "b_upload": 25.4453896,
+              "a_download": 81.42291296,
+              "b_download": 81.52551776
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 218.72832900000054,
+            "delivery_and_contending_peer_seconds_estimate": 218.7283290000005
+          },
+          "alternating_relay": {
+            "dealer_upload_bytes": 1082556568,
+            "dealer_to_holders_bytes": [
+              541278280,
+              541278288
+            ],
+            "relay_upload_bytes": [
+              349922456,
+              349922464
+            ],
+            "holder_delivery_download_bytes": [
+              891200744,
+              891200744
+            ],
+            "all_link_delivery_bytes": 1782401488,
+            "forwarding_frames": 10688,
+            "forwarding_frame_overhead_bytes": 1282560,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 127226948,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 216.5113136,
+              "a_upload": 95.4298808,
+              "b_upload": 95.4298824,
+              "a_download": 81.47421536,
+              "b_download": 81.47421536
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 218.72832900000054,
+            "delivery_and_contending_peer_seconds_estimate": 218.72832900000054
+          }
+        }
+      }
+    },
+    "resident_kv_logical_estimate": {
+      "fewer_common_bytes": {
+        "common_bytes_per_holder": 294553880,
+        "arms": {
+          "direct": {
+            "dealer_upload_bytes": 901950832,
+            "dealer_to_holders_bytes": [
+              450975416,
+              450975416
+            ],
+            "relay_upload_bytes": [
+              0,
+              0
+            ],
+            "holder_delivery_download_bytes": [
+              450975416,
+              450975416
+            ],
+            "all_link_delivery_bytes": 901950832,
+            "forwarding_frames": 0,
+            "forwarding_frame_overhead_bytes": 0,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 80766640,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 180.3901664,
+              "a_upload": 16.153328,
+              "b_upload": 16.153328,
+              "a_download": 42.53936448,
+              "b_download": 42.53936448
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 180.40516639999998,
+            "delivery_and_contending_peer_seconds_estimate": 180.40516639999998
+          },
+          "single_relay": {
+            "dealer_upload_bytes": 607396952,
+            "dealer_to_holders_bytes": [
+              450975416,
+              156421536
+            ],
+            "relay_upload_bytes": [
+              295099160,
+              0
+            ],
+            "holder_delivery_download_bytes": [
+              450975416,
+              451520696
+            ],
+            "all_link_delivery_bytes": 902496112,
+            "forwarding_frames": 4544,
+            "forwarding_frame_overhead_bytes": 545280,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 80766640,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 121.4793904,
+              "a_upload": 75.17316,
+              "b_upload": 16.153328,
+              "a_download": 42.53936448,
+              "b_download": 42.58298688
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 122.43157539999969,
+            "delivery_and_contending_peer_seconds_estimate": 122.43157539999969
+          },
+          "alternating_relay": {
+            "dealer_upload_bytes": 607396952,
+            "dealer_to_holders_bytes": [
+              303698472,
+              303698480
+            ],
+            "relay_upload_bytes": [
+              147549576,
+              147549584
+            ],
+            "holder_delivery_download_bytes": [
+              451248056,
+              451248056
+            ],
+            "all_link_delivery_bytes": 902496112,
+            "forwarding_frames": 4544,
+            "forwarding_frame_overhead_bytes": 545280,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 80766640,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 121.4793904,
+              "a_upload": 45.6632432,
+              "b_upload": 45.6632448,
+              "a_download": 42.56117568,
+              "b_download": 42.56117568
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 122.43157539999969,
+            "delivery_and_contending_peer_seconds_estimate": 122.4315753999997
+          }
+        }
+      },
+      "more_common_bytes": {
+        "common_bytes_per_holder": 427932632,
+        "arms": {
+          "direct": {
+            "dealer_upload_bytes": 901950832,
+            "dealer_to_holders_bytes": [
+              450975416,
+              450975416
+            ],
+            "relay_upload_bytes": [
+              0,
+              0
+            ],
+            "holder_delivery_download_bytes": [
+              450975416,
+              450975416
+            ],
+            "all_link_delivery_bytes": 901950832,
+            "forwarding_frames": 0,
+            "forwarding_frame_overhead_bytes": 0,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 80766640,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 180.3901664,
+              "a_upload": 16.153328,
+              "b_upload": 16.153328,
+              "a_download": 42.53936448,
+              "b_download": 42.53936448
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 180.40516639999998,
+            "delivery_and_contending_peer_seconds_estimate": 180.40516639999998
+          },
+          "single_relay": {
+            "dealer_upload_bytes": 474018200,
+            "dealer_to_holders_bytes": [
+              450975416,
+              23042784
+            ],
+            "relay_upload_bytes": [
+              428723672,
+              0
+            ],
+            "holder_delivery_download_bytes": [
+              450975416,
+              451766456
+            ],
+            "all_link_delivery_bytes": 902741872,
+            "forwarding_frames": 6592,
+            "forwarding_frame_overhead_bytes": 791040,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 80766640,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 94.80364,
+              "a_upload": 101.8980624,
+              "b_upload": 16.153328,
+              "a_download": 42.53936448,
+              "b_download": 42.60264768
+            },
+            "serialization_bottleneck_with_peer_overlap": "a_upload",
+            "offline_delivery_seconds_estimate": 96.17340159999993,
+            "delivery_and_contending_peer_seconds_estimate": 101.9130623999999
+          },
+          "alternating_relay": {
+            "dealer_upload_bytes": 474018200,
+            "dealer_to_holders_bytes": [
+              237009096,
+              237009104
+            ],
+            "relay_upload_bytes": [
+              214361832,
+              214361840
+            ],
+            "holder_delivery_download_bytes": [
+              451370936,
+              451370936
+            ],
+            "all_link_delivery_bytes": 902741872,
+            "forwarding_frames": 6592,
+            "forwarding_frame_overhead_bytes": 791040,
+            "seed_bytes": 0,
+            "online_peer_bytes_per_direction": 80766640,
+            "serialization_seconds_by_direction_with_peer_overlap": {
+              "dealer_upload": 94.80364,
+              "a_upload": 59.0256944,
+              "b_upload": 59.025696,
+              "a_download": 42.57100608,
+              "b_download": 42.57100608
+            },
+            "serialization_bottleneck_with_peer_overlap": "dealer_upload",
+            "offline_delivery_seconds_estimate": 96.17340159999993,
+            "delivery_and_contending_peer_seconds_estimate": 96.17340159999993
+          }
+        }
+      }
+    }
+  }
+}
