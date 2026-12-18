@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 
 import numpy as np
 
+from .shared_embedding_precompute import _PublicEmbeddingPrecompute
 from .shared_layer import NetworkSharedLayer, SharedLayerPlan
 from .shared_mpc import SharedMPCError, SharedTensor
 from .shared_output import SharedOutputHeadParty, TokenShare
@@ -23,6 +24,9 @@ class VocabularyFeedbackPlan:
     vocabulary: PrivateVocabularyPlan
     head_weight: np.ndarray
     decisions: int
+    precompute_embeddings: bool = False
+    _continued_selection: PrivateVocabularyPlan | None = field(init=False, default=None, repr=False)
+    _projection_fingerprint: str | None = field(init=False, default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.layers, tuple) or not self.layers or any(
@@ -31,6 +35,12 @@ class VocabularyFeedbackPlan:
             raise SharedMPCError("vocabulary feedback needs at least one shared layer")
         if not isinstance(self.vocabulary, PrivateVocabularyPlan):
             raise SharedMPCError("vocabulary feedback needs a private vocabulary plan")
+        if self.vocabulary.projected_embeddings is not None:
+            raise SharedMPCError("vocabulary feedback must derive projections from its first layer")
+        if type(self.precompute_embeddings) is not bool or (
+            self.precompute_embeddings and self.vocabulary.algorithm != "radix_fss"
+        ):
+            raise SharedMPCError("vocabulary feedback precomputation requires radix FSS selection")
         first = self.layers[0]
         if type(self.decisions) is not int or not 1 <= self.decisions <= min(p.capacity for p in self.layers):
             raise SharedMPCError("vocabulary feedback decisions exceed resident capacity")
@@ -53,11 +63,25 @@ class VocabularyFeedbackPlan:
         if max_l1 * bound > self.vocabulary.logit_bound:
             raise SharedMPCError("vocabulary output head exceeds the committed logit bound")
         object.__setattr__(self, "head_weight", np.frombuffer(weight.tobytes(), dtype=np.int8).reshape(weight.shape))
+        if self.precompute_embeddings and self.decisions > 1:
+            table = _PublicEmbeddingPrecompute.compile(embeddings, first)
+            selection = replace(self.vocabulary, projected_embeddings=np.asarray(table.qkv, dtype=np.int64))
+            object.__setattr__(self, "_continued_selection", selection)
+            object.__setattr__(self, "_projection_fingerprint", table.fingerprint)
+
+    def _selector(self, stop: int) -> PrivateVocabularyPlan:
+        # A final token still returns its residual embedding share, but nobody
+        # consumes a final QKV row since the session has no continuation.
+        if stop < self.decisions and self._continued_selection is not None:
+            return self._continued_selection
+        return self.vocabulary
 
     def graph(self) -> str:
         """Canonical public execution graph for the peer commitment."""
         fields = dict(layers=tuple(asdict(layer) for layer in self.layers), vocabulary=self.vocabulary.graph_fields(),
                       head_weight=self.head_weight, decisions=self.decisions)
+        if self._projection_fingerprint is not None:
+            fields["embedding_precompute"] = self._projection_fingerprint
         return json.dumps(
             ["pllm.private_vocabulary_feedback.v1", fields],
             sort_keys=True, separators=(",", ":"), default=np.ndarray.tolist,
@@ -69,10 +93,13 @@ class VocabularyFeedbackPlan:
             stop = start + 1
             floors, products = [], {}
             for index, layer in enumerate(self.layers):
-                shifts, pairs = layer.schedule(f"layer{index}", start, stop)
+                shifts, pairs = layer.schedule(
+                    f"layer{index}", start, stop,
+                    preprojected_qkv=bool(index == 0 and start and self._continued_selection is not None),
+                )
                 floors.extend(shifts)
                 products.update(pairs)
-            shifts, pairs = self.vocabulary.schedule(f"vocabulary.{stop}")
+            shifts, pairs = self._selector(stop).schedule(f"vocabulary.{stop}")
             floors.extend(shifts)
             products.update(pairs)
             stages.append((floors, products))
@@ -80,7 +107,8 @@ class VocabularyFeedbackPlan:
 
     def comparison_schedule(self) -> list[tuple[VocabularyComparison, ...]]:
         """Supplemental radix FSS slots, grouped by resident decision."""
-        return [self.vocabulary.comparison_slots(f"vocabulary.{stop}") for stop in range(1, self.decisions + 1)]
+        return [self._selector(stop).comparison_slots(f"vocabulary.{stop}")
+                for stop in range(1, self.decisions + 1)]
 
 
 class NetworkVocabularyFeedback:
@@ -91,6 +119,7 @@ class NetworkVocabularyFeedback:
         self._layers = ()
         self._position = 0
         self._next: SharedTensor | None = None
+        self._next_projection: SharedTensor | None = None
         self._busy = self._retired = False
         peer = party.peer
         try:
@@ -102,7 +131,7 @@ class NetworkVocabularyFeedback:
                     raise SharedMPCError("vocabulary feedback lacks admitted radix FSS comparisons")
                 source.check_comparisons(party, tuple(slot for stage in plan.comparison_schedule() for slot in stage))
             for stop in range(1, plan.decisions + 1):
-                plan.vocabulary.check_move_budget(
+                plan._selector(stop).check_move_budget(
                     f"vocabulary.{stop}", session_id=party.runtime.session_id,
                     max_opening_elements=party.max_opening_elements, max_payload_bytes=peer.max_payload_bytes,
                 )
@@ -118,8 +147,14 @@ class NetworkVocabularyFeedback:
     def position(self) -> int:
         return self._position
 
+    @property
+    def projected_rows(self) -> tuple[int, ...]:
+        """Count rows projected online by each resident layer."""
+        return tuple(layer.attention.projected_rows for layer in self._layers)
+
     def cancel(self) -> None:
         self._next = None
+        self._next_projection = None
         self._retired = True
         if self._layers:
             for layer in self._layers:
@@ -169,14 +204,18 @@ class NetworkVocabularyFeedback:
                 if prompt is not None or self._next is None:
                     raise SharedMPCError("continued vocabulary feedback must use the resident embedding")
                 hidden = self._next
-            for layer in self._layers:
-                hidden = await layer.run(hidden, position=position)
+            for index, layer in enumerate(self._layers):
+                if index == 0 and self._next_projection is not None:
+                    hidden = await layer._run(hidden, position=position, preprojected_qkv=self._next_projection)
+                else:
+                    hidden = await layer.run(hidden, position=position)
             row = SharedTensor(hidden.session_id, hidden.tensor_id, hidden.party, hidden.values[:, 0, :], hidden.scale)
             generation = f"vocabulary.{position + 1}"
             logits = self._head.project(row, generation, signed_bound=self.plan.layers[-1].output_bound)
-            selection = await self.plan.vocabulary.select(self.party, logits, generation)
+            selection = await self.plan._selector(position + 1).select(self.party, logits, generation)
             self._require_active()
             self._next = selection.embedding
+            self._next_projection = selection.projected_embedding
             self._position = position + 1
             return selection.token
         except BaseException:

@@ -1,4 +1,4 @@
-"""Public first-layer row precomputation for exact binary feedback."""
+"""Public first-layer row precomputation for exact feedback."""
 
 from __future__ import annotations
 
@@ -29,7 +29,9 @@ class _PublicEmbeddingPrecompute:
         norm, attention = layer.before_attention, layer.attention
         matrix = attention.projection
         scale = attention.scale
-        if (embeddings.shape != (2, norm.weight.size) or embeddings.dtype != np.int64
+        if (not isinstance(embeddings, np.ndarray) or embeddings.dtype != np.int64
+                or embeddings.ndim != 2 or embeddings.shape[1] != norm.weight.size
+                or not 2 <= embeddings.shape[0] <= 256
                 or int(embeddings.min()) < -layer.input_bound or int(embeddings.max()) > layer.input_bound
                 or any(type(word) is not int for word in (scale, norm.epsilon, norm.intercept, norm.slope))):
             raise SharedMPCError("public embedding rows do not match the exact first-layer contract")
@@ -67,9 +69,9 @@ class _PublicEmbeddingPrecompute:
         return cls(candidates, projected_rows, scale, fingerprint)
 
     def share_rows(self, runtime: PartyRuntime, token: SharedTensor) -> tuple[SharedTensor, SharedTensor]:
-        """Derive residual and QKV shares from the same resident decision share."""
+        """Derive the binary prefix rows from its resident decision bit share."""
         runtime._check(token)
-        if token.shape != (1, 1, 1) or token.scale != 1:
+        if len(self.embeddings) != 2 or token.shape != (1, 1, 1) or token.scale != 1:
             raise SharedMPCError("public embedding selection requires a scalar feedback bit share")
 
         def select(name, rows):

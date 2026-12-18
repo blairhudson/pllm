@@ -245,19 +245,13 @@ class VocabularyPreparedStep:
     comparison_key_bytes: int
 
 
-def prepare_fast_vocabulary_steps(
+def _admit_fast_vocabulary_steps(
     dealer: ReferenceDealer,
     graph_digest: str,
     stages: Sequence[tuple[list[tuple[str, tuple[int, ...], int]], dict[str, tuple[int, ...]]]],
     comparisons: Sequence[tuple[VocabularyComparison, ...]],
-) -> tuple[ExactSessionAdmission, tuple[FastVocabularyInventory, ...], tuple[VocabularyPreparedStep, ...]]:
-    """Admit and issue stock layer material plus compact vocabulary slots offline.
-
-    ``stages`` uses the normal (floors, products) SDK schedule; ``comparisons``
-    has one tuple of vocabulary slots per stage. Use a fresh test dealer with
-    the standard opening budget and distribute only the corresponding
-    inventory to each holder.
-    """
+):
+    """Bind and price a schedule before producing any correlated material."""
     if (dealer.opened_element_budget != _OPENING_LIMIT or not 1 <= len(stages) <= 4096
             or len(stages) != len(comparisons)):
         raise SharedMPCError("fast vocabulary requires standard whole-session opening limits")
@@ -291,7 +285,11 @@ def prepare_fast_vocabulary_steps(
         raise SharedMPCError("invalid or colliding fast vocabulary schedule")
     reserved_body = key_bytes + 24 * (masks + core_elements)
     if key_bytes > _KEY_LIMIT or reserved_body > _BODY_LIMIT or masks > _OPENING_LIMIT:
-        raise SharedMPCError("fast vocabulary exceeds aggregate preprocessing budget")
+        raise SharedMPCError(
+            "fast vocabulary exceeds aggregate preprocessing budget before stock floors: "
+            f"{key_bytes}/{_KEY_LIMIT} key bytes, {reserved_body}/{_BODY_LIMIT} body bytes, "
+            f"{masks}/{_OPENING_LIMIT} masks per party"
+        )
     if stock_slots:
         stock = dealer.admit_exact_session(graph_digest, stock_slots, max_key_bytes_per_party=_KEY_LIMIT,
                                           max_material_body_bytes_per_party=_BODY_LIMIT)
@@ -302,7 +300,12 @@ def prepare_fast_vocabulary_steps(
     if (stock.total_opened_elements + masks > _OPENING_LIMIT
             or stock.per_party_key_bytes + key_bytes > _KEY_LIMIT
             or stock.per_party_material_body_bytes + reserved_body > _BODY_LIMIT):
-        raise SharedMPCError("fast vocabulary exceeds aggregate preprocessing budget")
+        raise SharedMPCError(
+            "fast vocabulary exceeds aggregate preprocessing budget with stock floors: "
+            f"{stock.per_party_key_bytes + key_bytes}/{_KEY_LIMIT} key bytes, "
+            f"{stock.per_party_material_body_bytes + reserved_body}/{_BODY_LIMIT} body bytes, "
+            f"{stock.total_opened_elements + masks}/{_OPENING_LIMIT} masks per party"
+        )
     manifest = [
         "pllm.vocabulary_radix_fss.v1", session, graph_digest, stock.schedule_digest, _OPENING_LIMIT, _LIMB_BITS,
         [[[(s.operation, s.shape, s.bits, s.plan_digest) for s in fast], sorted(core.items())]
@@ -314,6 +317,26 @@ def prepare_fast_vocabulary_steps(
         per_party_key_bytes=stock.per_party_key_bytes + key_bytes,
         per_party_material_body_bytes=stock.per_party_material_body_bytes + reserved_body,
     )
+    return admission, issued_stages, entries, len(names)
+
+
+def prepare_fast_vocabulary_steps(
+    dealer: ReferenceDealer,
+    graph_digest: str,
+    stages: Sequence[tuple[list[tuple[str, tuple[int, ...], int]], dict[str, tuple[int, ...]]]],
+    comparisons: Sequence[tuple[VocabularyComparison, ...]],
+) -> tuple[ExactSessionAdmission, tuple[FastVocabularyInventory, ...], tuple[VocabularyPreparedStep, ...]]:
+    """Admit and issue stock layer material plus compact vocabulary slots offline.
+
+    ``stages`` uses the normal (floors, products) SDK schedule; ``comparisons``
+    has one tuple of vocabulary slots per stage. Use a fresh test dealer with
+    the standard opening budget and distribute only the corresponding
+    inventory to each holder.
+    """
+    admission, issued_stages, entries, rounds = _admit_fast_vocabulary_steps(
+        dealer, graph_digest, stages, comparisons,
+    )
+    session = dealer.session_id
     inventories = tuple(FastVocabularyInventory(session, party, capacity=entries) for party in (0, 1))
     steps = []
     try:
@@ -336,7 +359,7 @@ def prepare_fast_vocabulary_steps(
                                                 sum(q.key_bytes for q in quotes)))
         if (sum(s.material.body_bytes for s in steps) != admission.per_party_material_body_bytes
                 or sum(s.material.key_bytes for s in steps) != admission.per_party_key_bytes
-                or sum(s.rounds for s in steps) != len(names)):
+                or sum(s.rounds for s in steps) != rounds):
             raise SharedMPCError("fast vocabulary material differs from admission")
         for inventory in inventories:
             inventory.bind_exact_admission(admission)

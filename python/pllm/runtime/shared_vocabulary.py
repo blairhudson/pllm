@@ -19,6 +19,7 @@ from .shared_vocabulary_compare import FastVocabularyInventory, VocabularyCompar
 class VocabularySelection:
     token: TokenShare
     embedding: SharedTensor
+    projected_embedding: SharedTensor | None = None
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -35,6 +36,7 @@ class PrivateVocabularyPlan:
     logit_bound: int
     embedding_scale: int
     algorithm: Literal["tree", "radix_fss"] = "tree"
+    projected_embeddings: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         rows = self.embeddings
@@ -52,6 +54,14 @@ class PrivateVocabularyPlan:
         # Keep the committed public data immutable, even if the caller retains
         # a writable reference to the source matrix.
         object.__setattr__(self, "embeddings", np.frombuffer(rows.tobytes(), dtype=np.int64).reshape(rows.shape))
+        projected = self.projected_embeddings
+        if projected is not None:
+            if (self.algorithm != "radix_fss" or not isinstance(projected, np.ndarray)
+                    or projected.dtype != np.int64 or projected.ndim != 2
+                    or projected.shape[0] != count or projected.shape[1] < 1):
+                raise SharedMPCError("projected vocabulary rows require matching signed int64 radix records")
+            object.__setattr__(self, "projected_embeddings",
+                               np.frombuffer(projected.tobytes(), dtype=np.int64).reshape(projected.shape))
 
     @property
     def candidates(self) -> int:
@@ -61,13 +71,20 @@ class PrivateVocabularyPlan:
         fields = dict(embeddings=self.embeddings, logit_bound=self.logit_bound, embedding_scale=self.embedding_scale)
         if self.algorithm != "tree":
             fields["algorithm"] = self.algorithm
+        if self.projected_embeddings is not None:
+            fields["projected_embeddings"] = self.projected_embeddings
         return fields
+
+    @property
+    def _record_width(self) -> int:
+        projected = self.projected_embeddings
+        return 1 + self.embeddings.shape[1] + (0 if projected is None else projected.shape[1])
 
     @property
     def _compact_records(self) -> bool:
         # One-hot record movement saves bandwidth for wide rows. Narrow
         # rows stay packed because their score/ID/embedding move is smaller.
-        return self.algorithm == "radix_fss" and self.embeddings.shape[1] + 1 >= 2 * (
+        return self.algorithm == "radix_fss" and self._record_width >= 2 * (
             self.candidates.bit_length() - 1
         )
 
@@ -78,6 +95,10 @@ class PrivateVocabularyPlan:
             return ()
         digest = hashlib.sha256(repr((self.embeddings.shape, self.logit_bound, self.embedding_scale)).encode())
         digest.update(self.embeddings.astype("<i8", copy=False).tobytes())
+        projected = self.projected_embeddings
+        if projected is not None:
+            digest.update(repr(("projected", projected.shape)).encode())
+            digest.update(projected.astype("<i8", copy=False).tobytes())
         tag = digest.hexdigest()
         return tuple(VocabularyComparison(name, shape, bits, tag) for name, shape, bits in geometry)
 
@@ -92,11 +113,10 @@ class PrivateVocabularyPlan:
         """Stock floors and one Beaver move per level; radix floors have separate slots."""
         geometry = self._comparison_geometry(operation)
         products = {}
-        width = self.embeddings.shape[1]
         for level, (_, (pairs, _), _) in enumerate(geometry):
             # First round's index and embedding moves are public-affine.
             # Final round does not need to retain the selected logit.
-            record_width = 1 << (level + 1) if self._compact_records else width + 1
+            record_width = 1 << (level + 1) if self._compact_records else self._record_width
             columns = 1 if level == 0 else record_width + int(pairs > 1)
             products[f"{operation}.{level}.move"] = (pairs, columns)
         return geometry if self.algorithm == "tree" else [], products
@@ -151,11 +171,14 @@ class PrivateVocabularyPlan:
             scores = logits.values.reshape(-1, 1)
             ids = np.arange(self.candidates, dtype=np.uint64)[:, None]
             compact = self._compact_records
+            public_fields = [ids, self.embeddings.view(np.uint64)]
+            if self.projected_embeddings is not None:
+                public_fields.append(self.projected_embeddings.view(np.uint64))
             if compact:
                 public_left = np.array([1, 0], dtype=np.uint64)
                 public_right = np.array([0, 1], dtype=np.uint64)
             else:
-                public = np.concatenate((ids, self.embeddings.view(np.uint64)), axis=1)
+                public = np.concatenate(public_fields, axis=1)
                 public_left, public_right = public[::2], public[1::2]
             for level, ((compare, _, bits), (move, (_, columns))) in enumerate(
                 zip(self._comparison_geometry(operation), products.items(), strict=True)
@@ -206,17 +229,18 @@ class PrivateVocabularyPlan:
                     scores, records = updated[:, :1], updated[:, 1:]
 
             if compact:
-                token_value = int((records @ ids)[0, 0])
-                embedding_values = records @ self.embeddings.view(np.uint64)
-            else:
-                token_value = int(records[0, 0])
-                embedding_values = records[:, 1:]
+                records = np.concatenate([records @ field for field in public_fields], axis=1)
+            token_value = int(records[0, 0])
+            embedding_end = 1 + self.embeddings.shape[1]
             token = TokenShare(
                 runtime.session_id, operation, bytes.fromhex(peer.state.commitment.digest),
                 peer.state.channel_id, runtime.party, token_value,
             )
-            embedding = share(f"{operation}.embedding", embedding_values[None], self.embedding_scale)
-            return VocabularySelection(token, embedding)
+            embedding = share(f"{operation}.embedding", records[None, :, 1:embedding_end], self.embedding_scale)
+            projected = None
+            if self.projected_embeddings is not None:
+                projected = share(f"{operation}.qkv", records[None, :, embedding_end:], self.embedding_scale)
+            return VocabularySelection(token, embedding, projected)
         except BaseException as exc:
             peer.state.abort(f"private vocabulary selection failed: {type(exc).__name__}")
             party.preprocessing.cancel()

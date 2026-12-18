@@ -8,6 +8,7 @@ import json
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 from math import prod
+from time import perf_counter
 from uuid import uuid4
 
 import numpy as np
@@ -25,7 +26,7 @@ from pllm.runtime.shared_vocabulary_feedback import NetworkVocabularyFeedback, V
 
 from .shared_feedback_probe import _feedback_fixture
 from .shared_layer_probe import (
-    _PreparedSharedSteps, _oracle, execute_shared_steps, measure_shared_steps, prepare_shared_steps,
+    _PreparedSharedSteps, _oracle, execute_shared_steps, prepare_shared_steps,
 )
 
 
@@ -33,7 +34,7 @@ _TRUNCATION = "hybrid_tree"
 _COUNTS = (4, 16, 256)
 
 
-def vocabulary_fixture(count: int) -> tuple[VocabularyFeedbackPlan, np.ndarray]:
+def vocabulary_fixture(count: int, *, decisions: int = 3) -> tuple[VocabularyFeedbackPlan, np.ndarray]:
     """Reuse active attention and MLP weights; generate an untied public token head."""
     source, prompt = _feedback_fixture(
         reduced_rounds=True, reciprocal_method="lookup", tight_bound=True, cancel_weight_factor=True,
@@ -41,7 +42,7 @@ def vocabulary_fixture(count: int) -> tuple[VocabularyFeedbackPlan, np.ndarray]:
     layers = []
     for layer in source.layers:
         layers.append(replace(
-            layer, capacity=3, bounded_probability_mass=True,
+            layer, capacity=decisions, bounded_probability_mass=True,
             input_bound=layers[-1].output_bound if layers else layer.input_bound,
         ))
     rng = np.random.default_rng(612 + count)
@@ -50,7 +51,7 @@ def vocabulary_fixture(count: int) -> tuple[VocabularyFeedbackPlan, np.ndarray]:
     weights = rng.integers(-4, 5, size=(count, width), dtype=np.int8)
     bound = int(np.abs(weights.astype(np.int64)).sum(axis=1).max()) * layers[-1].output_bound
     vocabulary = PrivateVocabularyPlan(embeddings, bound, layers[0].attention.scale)
-    return VocabularyFeedbackPlan(tuple(layers), vocabulary, weights, decisions=3), prompt
+    return VocabularyFeedbackPlan(tuple(layers), vocabulary, weights, decisions=decisions), prompt
 
 
 def _feedback_oracle(plan, prompt):
@@ -93,10 +94,10 @@ def _verify_choice(tokens, embeddings, peers, generation, plan, expected, consum
 async def _measure_vocabulary_steps(
     link, graph, schedules, comparisons, prepare, execute, verify, *, native_threads,
 ):
+    began = perf_counter()
     if not any(comparisons):
-        return await measure_shared_steps(
-            link, graph, schedules, _TRUNCATION, prepare, execute, verify, native_threads=native_threads,
-        )
+        prepared = prepare_shared_steps(graph, schedules, _TRUNCATION, prepare, native_threads=native_threads)
+        return await _execute_prepared_vocabulary_steps(link, prepared, execute, verify, began)
     digest = hashlib.sha256(graph.encode()).hexdigest()
     dealer = ReferenceDealer(uuid4().hex, opened_element_budget=16_384)
     scope = native_point_preparation(threads=native_threads) if native_threads else nullcontext()
@@ -121,10 +122,19 @@ async def _measure_vocabulary_steps(
         prepared = _PreparedSharedSteps(
             commitment, entries, party_truncation(_TRUNCATION), native_threads, steps, (inventories, inputs),
         )
-        return await execute_shared_steps(link, prepared, execute, verify)
+        return await _execute_prepared_vocabulary_steps(link, prepared, execute, verify, began)
     finally:
         for inventory in inventories:
             inventory.cancel()
+
+
+async def _execute_prepared_vocabulary_steps(link, prepared, execute, verify, began):
+    preparation = perf_counter() - began
+    try:
+        result = await execute_shared_steps(link, prepared, execute, verify)
+        return dict(local_preparation_seconds=preparation, **result)
+    finally:
+        prepared.cancel()
 
 
 async def measure_vocabulary_selection(
@@ -155,10 +165,16 @@ async def measure_vocabulary_selection(
         return tuple(task.result() for task in tasks)
 
     def verify(_, results):
-        return _verify_choice(
+        expected = int(np.argmax(logits[0]))
+        verified = _verify_choice(
             tuple(r.token for r in results), tuple(r.embedding for r in results), peers,
-            generation, plan, int(np.argmax(logits[0])), set(),
+            generation, plan, expected, set(),
         )
+        if plan.projected_embeddings is not None:
+            projected = reconstruct(*(r.projected_embedding for r in results)).view(np.int64)
+            np.testing.assert_array_equal(projected, plan.projected_embeddings[None, expected:expected + 1])
+            verified["projected_embedding_sha256"] = _hash_rows([projected])
+        return verified
 
     measured = await _measure_vocabulary_steps(
         link, graph, [(floors, products)], [comparisons], prepare, execute, verify, native_threads=native_threads,
@@ -213,17 +229,22 @@ async def measure_vocabulary_feedback(
             np.testing.assert_array_equal(actual, reference)
             cache.append(actual)
         return dict(position=index, context=stop, kv_words=sum(row.size for row in cache),
-                    kv_sha256=_hash_rows(cache), **metrics)
+                    kv_sha256=_hash_rows(cache), token_share_payload_bytes=sum(len(t.pack()) for t in tokens),
+                    projected_rows_by_layer=runners[0].projected_rows, **metrics)
 
     try:
+        started = perf_counter()
+        graph, schedules, comparisons = plan.graph(), plan.schedule(), plan.comparison_schedule()
+        local_schedule_seconds = perf_counter() - started
         measured = await _measure_vocabulary_steps(
-            link, plan.graph(), plan.schedule(), plan.comparison_schedule(), prepare, execute, verify,
-            native_threads=native_threads,
+            link, graph, schedules, comparisons, prepare, execute, verify, native_threads=native_threads,
         )
     finally:
         for runner in runners:
             runner.cancel()
     return dict(arm="resident_feedback", algorithm=plan.vocabulary.algorithm,
+                precompute_embeddings=plan.precompute_embeddings, local_schedule_seconds=local_schedule_seconds,
+                prompt_share_value_bytes=2 * prompt.nbytes,
                 candidates=plan.vocabulary.candidates, width=plan.head_weight.shape[1],
                 logit_bound=plan.vocabulary.logit_bound, decisions=plan.decisions, **measured)
 
