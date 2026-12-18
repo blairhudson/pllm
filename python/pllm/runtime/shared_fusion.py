@@ -12,6 +12,11 @@ from .shared_mpc import SharedMPCError, SharedTensor, _bounded_elements, _shape,
 from .shared_party import SharedComputeParty
 
 
+def common_dyadic_factor(coefficients: tuple[int, ...], scale: int) -> int:
+    """Largest power of two dividing every coefficient and the dyadic scale."""
+    return min(scale, min((abs(c) & -abs(c) for c in coefficients if c), default=scale))
+
+
 @dataclass(frozen=True, slots=True)
 class _Floor:
     name: str
@@ -69,8 +74,7 @@ class ExactProductRescale:
         # this also handles a zero vector and exact integral public scaling.
         factor = 1
         if self.rewrite != "separate":
-            factor = min((abs(c) & -abs(c) for c in self.coefficients if c), default=self.scale)
-            factor = min(self.scale, factor)
+            factor = common_dyadic_factor(self.coefficients, self.scale)
         if self.rewrite == "cancel" and factor == 1:
             raise SharedMPCError("public coefficients have no common dyadic factor to cancel")
         multiplier = tuple(c // factor for c in self.coefficients)

@@ -101,6 +101,35 @@ async def _local_norm(rows, norm, signed_bound, *, staircase, method, peer_limit
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("weight", "remaining_bits"), [
+    ([256, -240, 224, 0], 4), ([256, -256, 0, 512], 0), ([255, -241, 0, 1], 8),
+])
+async def test_cancel_weight_factor_keeps_signed_floors_and_output_scale(weight, remaining_bits):
+    norm = replace(_fixture(True)[0].before_attention, weight=np.array(weight), cancel_weight_factor=True)
+    rows = np.array([[-79, 77, -49, 80], [3, -5, 7, -9]], dtype=np.int64)
+    floors = norm.exact_truncation_schedule(rows.shape, 80, prefix="norm", refine_inverse=True, staircase=True)
+    assert [bits for name, _, bits in floors if name == "norm.weight_truncate"] == (
+        [remaining_bits] if remaining_bits else []
+    )
+    await _local_norm(rows, norm, 80, staircase=True, method="hybrid")
+
+
+def test_staircase_output_bound_covers_negative_floors_and_full_statistic_domain():
+    norm = replace(_fixture(True)[0].before_attention, weight=np.array([-257, 3, 0, 240]))
+    # Independent integer replay, including sums that may be unreachable by square inputs.
+    for limit in (1, 15, 16, 80, 99, 124):
+        largest = 0
+        for total in range(4 * (limit**2 // 256) + 1):
+            stat = 256 + total // 4
+            initial = 352 + (-96 * stat) // 256
+            inverse = initial * (768 - stat * (initial**2 // 256) // 256) // 512
+            for x in (-limit, limit):
+                for weight in norm.weight:
+                    largest = max(largest, abs((x * inverse // 256) * int(weight) // 256))
+        assert largest <= norm.staircase_output_bound(limit) <= limit + 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["beaver", "hybrid", "fss"])
 async def test_staircase_peer_oracle_boundaries_and_material(method):
     norm = _fixture(True)[0].before_attention

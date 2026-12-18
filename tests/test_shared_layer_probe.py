@@ -50,6 +50,8 @@ async def test_round_reductions_preserve_rows_and_charge_packed_carries_per_lane
 
 def test_layer_rejects_incompatible_geometry_and_out_of_capacity_steps():
     plan, _ = _fixture(True)
+    with pytest.raises(SharedMPCError, match="requires staircase"):
+        replace(plan, tight_attention_bound=True)
     with pytest.raises(SharedMPCError, match="geometry"):
         replace(plan, output=plan.attention.projection)
     with pytest.raises(SharedMPCError, match="matching scales"):

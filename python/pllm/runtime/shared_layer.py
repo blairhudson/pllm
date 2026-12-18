@@ -11,6 +11,7 @@ from .shared_mlp import SharedMLPWeights
 from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor
 from .shared_norm import NetworkSharedRMSNorm, RMSNormApproximation
 from .shared_party import NetworkSharedMLP, SharedComputeParty, SharedMLPBounds
+from .shared_prefix import NetworkSharedPrefixAttention, PREFIX_ROWS
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +25,7 @@ class SharedLayerPlan:
     capacity: int
     batch_gate_up: bool
     staircase_norm: bool = False
+    tight_attention_bound: bool = False
 
     def __post_init__(self):
         a = self.attention
@@ -40,12 +42,17 @@ class SharedLayerPlan:
             raise SharedMPCError("shared layer scales, geometry or bounds disagree")
         if self.batch_gate_up and self.mlp.gate_matrix.scale != self.mlp.up_matrix.scale:
             raise SharedMPCError("batched gate and up need matching scales")
+        if type(self.tight_attention_bound) is not bool or (self.tight_attention_bound and not self.staircase_norm):
+            raise SharedMPCError("tight attention bound requires staircase normalization")
 
     @property
     def bounds(self) -> tuple[int, int, int, int]:
         a = self.attention
-        first = self.before_attention.bounds(self.input_bound, refine_inverse=True)
-        normalized = first.weight_product // a.scale + 1
+        if self.tight_attention_bound:
+            normalized = self.before_attention.staircase_output_bound(self.input_bound)
+        else:
+            first = self.before_attention.bounds(self.input_bound, refine_inverse=True)
+            normalized = first.weight_product // a.scale + 1
         value = a.projection.output_bound(normalized)
         # Scores are checked in [-1/2, 1/2]. The quadratic weight is at most
         # 13/8; Newton's inverse bound is 2P+2. Charge every visible position.
@@ -60,13 +67,15 @@ class SharedLayerPlan:
         _, _, residual, normalized = self.bounds
         return residual + SharedMLPBounds.for_weights(self.mlp, normalized, self.attention.scale).output
 
-    def schedule(self, prefix: str, start: int, stop: int, *, batch: int = 1):
+    def schedule(self, prefix: str, start: int, stop: int, *, batch: int = 1, shared_prefix: bool = False):
         """Ordered floor slots and independent multiplication shapes for one step."""
         if (not prefix or type(start) is not int or type(stop) is not int
                 or not 0 <= start < stop <= self.capacity or type(batch) is not int or batch < 1):
             raise SharedMPCError("invalid shared layer step")
+        if type(shared_prefix) is not bool or (shared_prefix and (batch, start, stop) != (2, 0, 2)):
+            raise SharedMPCError("shared prefix requires two branches from position zero")
         base = f"{prefix}.{stop}"
-        rows = (batch, stop - start)
+        rows = PREFIX_ROWS if shared_prefix else (batch, stop - start)
         shape = (*rows, self.before_attention.weight.size)
         floors, products = [], {}
 
@@ -84,14 +93,20 @@ class SharedLayerPlan:
                 floors.append((f"{name}.truncate", (*rows, count * matrix.coefficients.shape[0]),
                                matrix.scale.bit_length() - 1))
 
+        normalized, _, residual, _ = self.bounds
         norm(f"{base}.pre", self.before_attention, self.input_bound)
-        for op in self.attention.operations(prefix, batch=batch, query_tokens=rows[1], key_tokens=stop):
+        for op in self.attention.operations(
+            prefix, batch=batch, query_tokens=stop - start, key_tokens=stop, hidden_bound=normalized,
+        ):
             if op.shift:
-                floors.append((op.operation_id, op.shape, op.shift))
+                dims = op.shape
+                if shared_prefix and op.operation_id == f"{base}.qkv.truncate":
+                    dims = (*rows, dims[-1])
+                floors.append((op.operation_id, dims, op.shift))
             else:
                 products[op.operation_id] = op.shape
         projection(f"{base}.out", self.output)
-        norm(f"{base}.post", self.before_mlp, self.bounds[2])
+        norm(f"{base}.post", self.before_mlp, residual)
         mlp = f"{base}.mlp"
         if self.batch_gate_up:
             projection(f"{mlp}.gate_up_quantize", self.mlp.gate_matrix, 2)
@@ -110,17 +125,25 @@ class SharedLayerPlan:
 class NetworkSharedLayer:
     """Fixed batch per party. Retire the whole layer on any failed step."""
 
-    def __init__(self, party: SharedComputeParty, plan: SharedLayerPlan, *, prefix: str, batch: int = 1):
+    def __init__(
+        self, party: SharedComputeParty, plan: SharedLayerPlan, *, prefix: str, batch: int = 1,
+        shared_prefix: bool = False,
+    ):
         if type(batch) is not int or batch < 1:
             raise SharedMPCError("invalid shared layer batch")
+        if type(shared_prefix) is not bool or (shared_prefix and (batch != 2 or plan.capacity < 2 or not prefix)):
+            raise SharedMPCError("shared prefix requires two branches and capacity for two tokens")
         self.batch = batch
         if party.truncation_method == "probabilistic":
             raise SharedMPCError("shared layer requires exact truncation")
         self.party, self.plan, self.prefix = party, plan, prefix
         self._busy = False
-        self.attention = NetworkSharedKVAttention(
-            party, plan.attention, prefix=prefix, maximum_tokens=plan.capacity,
-        )
+        if shared_prefix:
+            self.attention = NetworkSharedPrefixAttention(party, plan.attention, prefix=prefix)
+        else:
+            self.attention = NetworkSharedKVAttention(
+                party, plan.attention, prefix=prefix, maximum_tokens=plan.capacity,
+            )
 
     async def run(self, hidden: SharedTensor, *, position: int) -> SharedTensor:
         if self._busy:
@@ -128,22 +151,33 @@ class NetworkSharedLayer:
         self._busy = True
         try:
             plan, party = self.plan, self.party
-            if (len(hidden.shape) != 3 or hidden.shape[0] != self.batch
+            if (len(hidden.shape) != 3
                     or hidden.shape[-1] != plan.before_attention.weight.size
                     or hidden.scale != plan.attention.scale
-                    or type(position) is not int or position * self.batch != self.attention.projected_rows
+                    or type(position) is not int):
+                raise SharedMPCError("shared layer sequence, position or scale is invalid")
+            if isinstance(self.attention, NetworkSharedPrefixAttention):
+                if position != 0 or hidden.shape[:2] != PREFIX_ROWS or self.attention.projected_rows:
+                    raise SharedMPCError("shared prefix needs one prompt and two candidate rows")
+                stop = 2
+            elif (hidden.shape[0] != self.batch or position * self.batch != self.attention.projected_rows
                     or not 0 < hidden.shape[1] <= plan.capacity - position):
                 raise SharedMPCError("shared layer sequence, position or scale is invalid")
-            base = f"{self.prefix}.{position + hidden.shape[1]}"
+            else:
+                stop = position + hidden.shape[1]
+            base = f"{self.prefix}.{stop}"
             normalized, attended, residual, mlp_bound = plan.bounds
             x = await NetworkSharedRMSNorm(
                 party, plan.before_attention, prefix=f"{base}.pre", refine_inverse=True,
                 staircase=plan.staircase_norm,
             ).run(hidden, signed_bound=plan.input_bound)
-            heads = await self.attention.run(x, position=position, hidden_bound=normalized)
+            if isinstance(self.attention, NetworkSharedPrefixAttention):
+                heads = await self.attention.run(x, hidden_bound=normalized)
+            else:
+                heads = await self.attention.run(x, position=position, hidden_bound=normalized)
             merged = SharedTensor(
                 heads.session_id, f"{base}.merged", heads.party,
-                np.ascontiguousarray(heads.values.transpose(0, 2, 1, 3).reshape(self.batch, hidden.shape[1], -1)),
+                np.ascontiguousarray(heads.values.transpose(0, 2, 1, 3).reshape(*hidden.shape[:2], -1)),
                 heads.scale,
             )
             projected, _ = await party.quantized_linear(
