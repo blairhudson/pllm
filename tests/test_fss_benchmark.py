@@ -180,6 +180,22 @@ def test_phase_samples_are_differenced_without_zero_filling_or_disclosure_infere
     assert delegated.fss_phase_timing(record)["online_seconds"] is None
 
 
+def test_exchange_timing_preserves_legacy_clocks_and_rejects_inconsistent_samples():
+    current = phase_counters(online_calls=1, online_ns=10, peer_sends=3, exchange_callback_ns=8)
+    legacy = {k: v for k, v in current.items() if k not in ("peer_sends", "exchange_callback_ns")}
+    saved = {"processes": {role: {"phase_timing": legacy} for role in ("worker_a", "worker_b")}}
+    timing = delegated.fss_phase_timing(saved)
+    assert timing["online_seconds"] == 10 / 1e9
+    assert timing["peer_sends_by_holder"] == timing["exchange_callback_seconds_by_holder"] == {
+        "worker_a": None, "worker_b": None}
+    assert delegated.fss_phase_timing_delta(legacy, current) is None
+    assert delegated.fss_phase_sample(legacy | {"peer_sends": 1}) is None
+    assert delegated.fss_phase_sample(phase_counters(peer_sends=1)) is None
+    assert delegated.fss_phase_sample(current | {"exchange_callback_ns": 11}) is None
+    assert delegated.fss_phase_timing_delta(current, current | {
+        "online_calls": 2, "online_ns": 12, "exchange_callback_ns": 11}) is None
+
+
 def test_ordinary_report_and_history_preserve_dealer_and_final_disclosure(experiment, source):
     from pllm.runtime.benchmark_cli import build_loopback_report
     from pllm.runtime.benchmark_history import BenchmarkHistory, BenchmarkRun

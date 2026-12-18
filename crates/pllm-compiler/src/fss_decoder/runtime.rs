@@ -975,7 +975,9 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
         }
         finished.and_then(|()| {
             if let Some((_, transport)) = &mut self.floor_quote {
-                transport.kernel(plan, wave.map(|(resources, _)| resources)).map_err(quote_failure)?;
+                // The final checked-output mask runs one past the last node.
+                let code = self.program.nodes.get(self.node).map(|node| node.code);
+                transport.kernel(plan, wave.map(|(resources, _)| resources), code).map_err(quote_failure)?;
             }
             Ok(())
         }).map_err(|mut failure| {

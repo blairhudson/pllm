@@ -10,12 +10,26 @@ TPS_UNAVAILABLE = "request_end_verification_buffers_all_output"
 REPLICATED_DELIVERY = "buffered_final_ids"
 REPLICATED_TPS_UNAVAILABLE = "final_only_private_token_disclosure"
 
-# Cumulative worker-local wall clocks, sampled by the existing metrics path.
-# These are neither remote compute counters nor protocol/body measurements.
-FSS_PHASE_COUNTERS = frozenset({
+# Cumulative worker-local wall clocks and acknowledged holder sends.
+_LEGACY_PHASE_COUNTERS = frozenset({
     "preparation_calls", "preparation_ns", "delivery_callback_ns", "seal_callback_ns",
     "online_calls", "online_ns",
 })
+FSS_PHASE_COUNTERS = _LEGACY_PHASE_COUNTERS | {"peer_sends", "exchange_callback_ns"}
+
+
+def fss_phase_sample(value):
+    """Validate either complete schema; never synthesize historical exchange data."""
+    if type(value) is not dict or set(value) not in (_LEGACY_PHASE_COUNTERS, FSS_PHASE_COUNTERS):
+        return None
+    if (all(type(n) is int and 0 <= n < 1 << 63 for n in value.values())
+            and value["preparation_calls"] <= 64 and value["online_calls"] <= 64
+            and value["delivery_callback_ns"] + value["seal_callback_ns"] <= value["preparation_ns"]
+            and value.get("exchange_callback_ns", 0) <= value["online_ns"]
+            and (value["preparation_calls"] != 0 or value["preparation_ns"] == 0)
+            and (value["online_calls"] != 0 or (value["online_ns"] == 0 and not value.get("peer_sends")))):
+        return value.copy()
+    return None
 
 
 def fss_phase_timing_delta(before, after):
@@ -23,20 +37,13 @@ def fss_phase_timing_delta(before, after):
 
     Both arguments are the worker metrics' ``phase_timing`` objects. Completed
     native calls include failed/cancelled calls, after their native thread drains.
-    Callback times are serial subsets of preparation_ns, including bridge/HTTP
-    waiting and seal acknowledgements. The remainder is not pure native compute.
+    Callback times are serial subsets of the corresponding role's run, including
+    bridge/HTTP and mailbox waits. The remainder is not pure native compute.
     """
-    def valid(value):
-        return (type(value) is dict and set(value) == FSS_PHASE_COUNTERS
-                and all(type(n) is int and 0 <= n < 1 << 63 for n in value.values())
-                and value["preparation_calls"] <= 64 and value["online_calls"] <= 64
-                and value["delivery_callback_ns"] + value["seal_callback_ns"] <= value["preparation_ns"]
-                and (value["preparation_calls"] != 0 or value["preparation_ns"] == 0)
-                and (value["online_calls"] != 0 or value["online_ns"] == 0))
-    if not valid(before) or not valid(after):
+    before, after = fss_phase_sample(before), fss_phase_sample(after)
+    if before is None or after is None or before.keys() != after.keys():
         return None
-    delta = {key: after[key] - before[key] for key in FSS_PHASE_COUNTERS}
-    return delta if valid(delta) else None
+    return fss_phase_sample({key: after[key] - before[key] for key in before})
 
 
 def fss_phase_timing(record):
@@ -49,8 +56,7 @@ def fss_phase_timing(record):
     from .fss_protocol import HOLDERS, ROLES
     processes = record.get("processes")
     processes = processes if type(processes) is dict else {}
-    zero = dict.fromkeys(FSS_PHASE_COUNTERS, 0)
-    counters = {role: fss_phase_timing_delta(zero, value.get("phase_timing"))
+    counters = {role: fss_phase_sample(value.get("phase_timing"))
                 if type(value := processes.get(role)) is dict else None for role in ROLES}
     dealer = counters["dealer"]
     # Ordinary run records cover one request. Never combine maxima of unrelated
@@ -59,6 +65,8 @@ def fss_phase_timing(record):
     online = {role: (value["online_ns"] / 1e9 if value is not None
                       and value["online_calls"] == 1 and value["preparation_calls"] == 0 else None)
               for role in HOLDERS for value in [counters[role]]}
+    measured = {role: counters[role] for role in HOLDERS
+                if online[role] is not None and "peer_sends" in counters[role]}
     return {
         "preparation_seconds": dealer["preparation_ns"] / 1e9 if prepared else None,
         "delivery_callback_seconds": dealer["delivery_callback_ns"] / 1e9 if prepared else None,
@@ -67,6 +75,11 @@ def fss_phase_timing(record):
             dealer["preparation_ns"] - dealer["delivery_callback_ns"] - dealer["seal_callback_ns"]
         ) / 1e9 if prepared else None,
         "online_seconds_by_holder": online,
+        "peer_sends_by_holder": {role: measured.get(role, {}).get("peer_sends") for role in HOLDERS},
+        "exchange_callback_seconds_by_holder": {
+            role: measured[role]["exchange_callback_ns"] / 1e9 if role in measured else None
+            for role in HOLDERS},
+        "exchange_scope": "acknowledged_sends_and_serial_callback_wall_including_bridge_rpc_and_mailbox",
         "online_seconds": max(online.values()) if all(value is not None for value in online.values()) else None,
         "preparation_scope": "dealer_native_run_wall_including_serial_delivery_and_seal_callbacks",
         "outside_callbacks_scope": "native_planning_issuance_encoding_and_bridge_not_pure_compute",

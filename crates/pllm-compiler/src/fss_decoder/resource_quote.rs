@@ -7,6 +7,7 @@
 //! virtual traversal work remains later. The additive tariff can refuse former fits.
 //! Logical accounting only, not physical-memory or full-capacity authority.
 use super::{AdmissionContext, AdmissionFailure, AdmissionGate, AdmissionStage, Capacity, Error, Limits, Resources};
+use super::program::Code;
 use pllm_garble::fusefss_backend::composition::{self, cache, wavefront};
 use pllm_garble::fusefss_backend::wire::ImportGuard;
 use pllm_models::DecoderPlan;
@@ -41,11 +42,54 @@ pub struct FloorTransportQuote {
     pub largest_packet_bytes_bound: usize,
     pub peer_frames_per_holder: usize,
     pub peer_frame_bytes_both_holders: usize,
+    pub peer_frames_by_operator: OperatorFrames,
+}
+
+/// Frames attributed to the dispatching instruction, including its checks.
+/// Fixed-size even when the descriptive walk stops partway through a kernel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OperatorFrames {
+    pub embedding: usize,
+    pub linear: usize,
+    pub norm: usize,
+    pub product: usize,
+    pub activation: usize,
+    pub rotary: usize,
+    pub scores: usize,
+    pub scale: usize,
+    pub softmax: usize,
+    pub values: usize,
+    pub argmax: usize,
+    pub validity_mask: usize,
+    pub other: usize,
+}
+
+impl OperatorFrames {
+    pub(super) fn charge(&mut self, code: Option<Code>, frames: usize) -> Result<(), Error> {
+        use Code::*;
+        let counter = match code {
+            Some(Embedding { .. }) => &mut self.embedding,
+            Some(Linear { .. }) => &mut self.linear,
+            Some(Norm { .. }) => &mut self.norm,
+            Some(Product(..)) => &mut self.product,
+            Some(Activation { .. }) => &mut self.activation,
+            Some(Rotary { .. }) => &mut self.rotary,
+            Some(Scores { .. }) => &mut self.scores,
+            Some(Scale { .. }) => &mut self.scale,
+            Some(Softmax(_)) => &mut self.softmax,
+            Some(Values { .. }) => &mut self.values,
+            Some(Argmax(_)) => &mut self.argmax,
+            None => &mut self.validity_mask,
+            Some(Add(..) | Slice { .. } | Heads { .. } | Identity(_) | Mask(_) | Last(_)) => &mut self.other,
+        };
+        *counter = add(*counter, frames)?;
+        Ok(())
+    }
 }
 
 impl FloorTransportQuote {
     pub(super) fn kernel(
-        &mut self, plan: &composition::Plan<'_>, wave: Option<wavefront::Resources>,
+        &mut self, plan: &composition::Plan<'_>, wave: Option<wavefront::Resources>, code: Option<Code>,
     ) -> Result<(), Error> {
         let resources = plan.resources();
         let mut next = *self;
@@ -58,8 +102,9 @@ impl FloorTransportQuote {
         if next.records_per_holder - self.records_per_holder != resources.secret_steps {
             return Err(Error::Context);
         }
-        next.peer_frames_per_holder = add(next.peer_frames_per_holder,
-            wave.map_or(resources.frames_per_party, |w| w.rounds))?;
+        let frames = wave.map_or(resources.frames_per_party, |w| w.rounds);
+        next.peer_frames_per_holder = add(next.peer_frames_per_holder, frames)?;
+        next.peer_frames_by_operator.charge(code, frames)?;
         next.peer_frame_bytes_both_holders = add(next.peer_frame_bytes_both_holders,
             match wave {
                 Some(w) => mul(2, w.frame_bytes_per_party)?,

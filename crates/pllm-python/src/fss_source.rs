@@ -108,6 +108,18 @@ fn source_description<'py>(py: Python<'py>, description: pllm_compiler::fss_deco
         census.set_item("packet_bytes_per_holder_bound", transport.packet_bytes_per_holder_bound)?;
         census.set_item("largest_packet_bytes_bound", transport.largest_packet_bytes_bound)?;
         census.set_item("peer_frames_per_holder", transport.peer_frames_per_holder)?;
+        let groups = transport.peer_frames_by_operator;
+        let counts = PyDict::new(py);
+        for (name, frames) in [
+            ("embedding", groups.embedding), ("linear", groups.linear), ("norm", groups.norm),
+            ("product", groups.product), ("activation", groups.activation), ("rotary", groups.rotary),
+            ("scores", groups.scores), ("scale", groups.scale), ("softmax", groups.softmax),
+            ("values", groups.values), ("argmax", groups.argmax), ("validity_mask", groups.validity_mask),
+            ("other", groups.other),
+        ] {
+            counts.set_item(name, frames)?;
+        }
+        census.set_item("peer_frames_per_holder_by_operator", counts)?;
         census.set_item("peer_frame_bytes_both_holders", transport.peer_frame_bytes_both_holders)?;
         use pllm_runtime::fss_decoder::transport::CALLBACK_METADATA_BYTES_BOUND;
         census.set_item("callback_metadata_bytes_bound", CALLBACK_METADATA_BYTES_BOUND)?;

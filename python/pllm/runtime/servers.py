@@ -1018,10 +1018,9 @@ class LocalTopology:
                 "peak_rss_bytes": value["peak_rss_bytes"],
             }
             if fss:
-                from .benchmark_delegated import FSS_PHASE_COUNTERS, fss_phase_timing_delta
+                from .benchmark_delegated import fss_phase_sample
 
-                timing = fss_phase_timing_delta(
-                    dict.fromkeys(FSS_PHASE_COUNTERS, 0), value.get("phase_timing"))
+                timing = fss_phase_sample(value.get("phase_timing"))
                 if timing is not None:
                     result[role]["phase_timing"] = timing
         return result

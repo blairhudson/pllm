@@ -27,13 +27,13 @@ def test_worker_to_dashboard_to_history_phase_measurements(monkeypatch, sample):
         "dealer": counters(preparation_calls=2, preparation_ns=1000,
                            delivery_callback_ns=130, seal_callback_ns=80),
         "worker_a": counters(online_calls=2, online_ns=300),
-        "worker_b": counters(online_calls=2, online_ns=400),
+        "worker_b": counters(online_calls=2, online_ns=400, peer_sends=8, exchange_callback_ns=240),
     }
     after = {
         "dealer": counters(preparation_calls=3, preparation_ns=1300,
                            delivery_callback_ns=160, seal_callback_ns=130),
         "worker_a": counters(online_calls=3, online_ns=400),
-        "worker_b": counters(online_calls=3, online_ns=530),
+        "worker_b": counters(online_calls=3, online_ns=530, peer_sends=13, exchange_callback_ns=350),
     }
     if sample == "missing":
         before["worker_a"] = after["worker_a"] = None
@@ -84,8 +84,11 @@ def test_worker_to_dashboard_to_history_phase_measurements(monkeypatch, sample):
     assert saved["status"] == "completed"
     assert saved["processes"]["dealer"]["phase_timing"] == counters(
         preparation_calls=1, preparation_ns=300, delivery_callback_ns=30, seal_callback_ns=50)
-    assert saved["processes"]["worker_b"]["phase_timing"] == counters(online_calls=1, online_ns=130)
+    assert saved["processes"]["worker_b"]["phase_timing"] == counters(
+        online_calls=1, online_ns=130, peer_sends=5, exchange_callback_ns=110)
     timing = fss_phase_timing(saved)
+    assert timing["peer_sends_by_holder"]["worker_b"] == 5
+    assert timing["exchange_callback_seconds_by_holder"]["worker_b"] == 110 / 1e9
     assert timing["preparation_seconds"] == 300 / 1e9
     assert timing["preparation_outside_callbacks_seconds"] == 220 / 1e9
     assert timing["online_seconds"] == (130 / 1e9 if sample == "complete" else None)

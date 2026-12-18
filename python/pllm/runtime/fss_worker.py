@@ -263,6 +263,7 @@ class _Attempt:
         self.peer_bytes = p.peer_bytes()
         self.native_run_ns = None
         self.delivery_callback_ns = self.seal_callback_ns = 0
+        self.exchange_callback_ns = 0
         self.progress = None  # Allocated only on holder run, inside role lease.
         self.confirm_abort = None
         self.retirement_claimed = False
@@ -934,7 +935,11 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         @native_callback
         def exchange(self, meta, frame):
             self.attempt.progress_enter("callback")
-            result = bridge(self.attempt, exchange, meta, frame)
+            started = time.perf_counter_ns()
+            try:
+                result = bridge(self.attempt, exchange, meta, frame)
+            finally:
+                self.attempt.exchange_callback_ns += time.perf_counter_ns() - started
             self.attempt.progress_enter("native")
             return result
 
@@ -1019,6 +1024,9 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                 if role == "dealer":
                     phase_timing["delivery_callback_ns"] += attempt.delivery_callback_ns
                     phase_timing["seal_callback_ns"] += attempt.seal_callback_ns
+                else:
+                    phase_timing["peer_sends"] += attempt.peer_sent
+                    phase_timing["exchange_callback_ns"] += attempt.exchange_callback_ns
             input_frame = None
 
     def validate_admission(attempt, raw):

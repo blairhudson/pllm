@@ -36,7 +36,7 @@ struct Step {
 
 struct Walk {
     root: Context,
-    nodes: usize,
+    nodes: Vec<Code>,
     kernels: usize,
     quote: FloorTransportQuote,
     frames: BTreeMap<(usize, usize), usize>,
@@ -51,7 +51,7 @@ impl MaterialVisitor for Walk {
         let ordinal = self.kernels;
         self.kernels += 1;
         let (selection, node) = (0usize..2)
-            .flat_map(|s| (0..self.nodes + s).map(move |n| (s, n)))
+            .flat_map(|s| (0..self.nodes.len() + s).map(move |n| (s, n)))
             .find(|&(s, n)| {
                 let id: [u8; 32] = Sha256::new()
                     .chain_update(b"pllm.fss-decoder.invocation.v1\0")
@@ -67,7 +67,7 @@ impl MaterialVisitor for Walk {
             .ok_or(Error::Context)?;
         let wave = (!plan.is_atomic_vector()).then(|| wavefront::Schedule::new(plan)).transpose()?;
         let before = self.quote.peer_frames_per_holder;
-        self.quote.kernel(plan, wave.as_ref().map(|w| w.resources()))?;
+        self.quote.kernel(plan, wave.as_ref().map(|w| w.resources()), self.nodes.get(node).copied())?;
         *self.frames.entry((selection, node)).or_default() +=
             self.quote.peer_frames_per_holder - before;
         let mut record = |pc| -> Result<(), Error> {
@@ -186,10 +186,18 @@ fn ordinary_tensor_holder_census() {
             plan: p.digest(), session: [3; 32], operation: [4; 32], first_tensor_index: 0,
         };
         let mut walk = Walk {
-            root, nodes: p.nodes.len(), kernels: 0, quote: FloorTransportQuote::default(),
+            root, nodes: p.nodes.iter().map(|node| node.code).collect(), kernels: 0, quote: FloorTransportQuote::default(),
             frames: BTreeMap::new(), histogram: BTreeMap::new(), steps: Vec::new(),
         };
         p.visit_material(root, &mut walk).unwrap();
+        let groups = walk.quote.peer_frames_by_operator;
+        assert_eq!(groups.validity_mask, walk.frames[&(1, p.nodes.len())]);
+        assert!(groups.validity_mask > 0);
+        let norm_frames: usize = walk.frames.iter().filter_map(|(&(_, node), &count)| {
+            matches!(walk.nodes.get(node), Some(Code::Norm { .. })).then_some(count)
+        }).sum();
+        assert!(norm_frames > 0);
+        assert_eq!(groups.norm, norm_frames);
         let mut hash = Sha256::new();
         for (&(selection, node, size), &count) in &walk.histogram {
             if let Some(rounds) = walk.frames.remove(&(selection, node)) {

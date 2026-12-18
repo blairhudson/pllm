@@ -161,9 +161,9 @@ def _duration(explicit: float | None, start: int | None, end: int | None) -> flo
 
 
 def _phase_timing(value: Any) -> dict[str, int]:
-    from .benchmark_delegated import FSS_PHASE_COUNTERS, fss_phase_timing_delta
+    from .benchmark_delegated import fss_phase_sample
 
-    timing = fss_phase_timing_delta(dict.fromkeys(FSS_PHASE_COUNTERS, 0), value)
+    timing = fss_phase_sample(value)
     if timing is None:
         raise ValueError("invalid bounded worker phase timing")
     return timing

@@ -428,6 +428,9 @@ async def test_offline_barrier_then_direct_holder_execution_and_exact_counters(c
     values = [p.unpack(r.content) for r in replies]
     from pllm.runtime.fss_transport import _receipt
     for i,value in enumerate(values):
+        timing = (await cluster.metrics(p.HOLDERS[i]))["phase_timing"]
+        assert timing["peer_sends"] == cluster.double.kernels
+        assert 0 < timing["exchange_callback_ns"] <= timing["online_ns"]
         assert value['frame']==f'final-{i}'.encode()
         assert value['storage']['state']=='finished'
         assert value['storage']['records_written']==value['storage']['records_read']==2
@@ -1436,7 +1439,8 @@ async def test_preparation_wall_clock_partition_survives_retirement(cluster, mon
     assert response.status_code == (400 if fail_delivery else 200)
     expected = {"preparation_calls": 1, "preparation_ns": (8 if fail_delivery else 17) * 10**9,
         "delivery_callback_ns": (1 if fail_delivery else 4) * 10**9,
-        "seal_callback_ns": 0 if fail_delivery else 6 * 10**9, "online_calls": 0, "online_ns": 0}
+        "seal_callback_ns": 0 if fail_delivery else 6 * 10**9, "online_calls": 0, "online_ns": 0,
+        "peer_sends": 0, "exchange_callback_ns": 0}
     after = (await cluster.metrics("dealer"))["phase_timing"]
     assert after == expected
     assert fss_phase_timing_delta(before, after) == expected
@@ -1466,6 +1470,7 @@ async def test_cancelled_online_call_is_measured_once_after_native_drain(cluster
     assert (await asyncio.wait_for(cancel, 3)).status_code == 200
     after = (await cluster.metrics("worker_a"))["phase_timing"]
     assert after == {"preparation_calls": 0, "preparation_ns": 0, "delivery_callback_ns": 0,
-        "seal_callback_ns": 0, "online_calls": 1, "online_ns": 12_000_000_000}
+        "seal_callback_ns": 0, "online_calls": 1, "online_ns": 12_000_000_000,
+        "peer_sends": 0, "exchange_callback_ns": 0}
     assert (await cluster.post("worker_a", "cancel")).status_code == 200
     assert (await cluster.metrics("worker_a"))["phase_timing"] == after
