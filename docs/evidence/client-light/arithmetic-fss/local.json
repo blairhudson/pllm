@@ -1,0 +1,111 @@
+{
+  "schema": "pllm.shared_arithmetic_fss_probe.v1",
+  "scope": "local in-process peer queues; generated width-four decode floor operators only",
+  "preparation_bytes_scope": "logical encoded bodies; no packet metadata or preparation delivery",
+  "online_bytes_scope": "actual serialized peer frames; transport overhead excluded",
+  "repeats": 7,
+  "workloads": [
+    {
+      "workload": "generated_decode_short_floors",
+      "shift_slots": 21,
+      "short_shift_slots": 21,
+      "long_shift_slots": 0,
+      "carry_tree_products": 0,
+      "arms": {
+        "boolean_fss_hybrid_tree": {
+          "inventory_entries_per_party": 21,
+          "exact_signed_floors_checked": 143,
+          "dependent_duplex_exchanges": 42,
+          "handshake_bytes_both_directions": 670,
+          "online_peer_frame_bytes_both_directions": 18040,
+          "online_inner_payload_bytes_both_directions": 6050,
+          "encoded_material_body_bytes_by_party": [
+            25255,
+            25255
+          ],
+          "boolean_comparison_prefix_ready_bytes_per_party": 5308,
+          "local_median_seconds": {
+            "preparation_seconds": 0.3146072500385344,
+            "handshake_seconds": 0.0001937500201165676,
+            "online_seconds": 0.00489908317103982
+          }
+        },
+        "direct_arithmetic_fss": {
+          "inventory_entries_per_party": 21,
+          "exact_signed_floors_checked": 143,
+          "dependent_duplex_exchanges": 21,
+          "handshake_bytes_both_directions": 670,
+          "online_peer_frame_bytes_both_directions": 11922,
+          "online_inner_payload_bytes_both_directions": 5998,
+          "direct_mask_lanes": 143,
+          "direct_comparison_ready_bytes_per_party": 339584,
+          "direct_comparison_encoded_bytes_by_party": [
+            672,
+            339584
+          ],
+          "encoded_material_body_bytes_by_party": [
+            4104,
+            343016
+          ],
+          "boolean_comparison_prefix_ready_bytes_per_party": 0,
+          "local_median_seconds": {
+            "preparation_seconds": 0.0010008751414716244,
+            "handshake_seconds": 0.0001320410519838333,
+            "online_seconds": 0.0030287918634712696
+          }
+        }
+      }
+    },
+    {
+      "workload": "generated_decode_mixed_floors",
+      "shift_slots": 26,
+      "short_shift_slots": 21,
+      "long_shift_slots": 5,
+      "carry_tree_products": 20,
+      "arms": {
+        "boolean_fss_hybrid_tree": {
+          "inventory_entries_per_party": 46,
+          "exact_signed_floors_checked": 155,
+          "dependent_duplex_exchanges": 72,
+          "handshake_bytes_both_directions": 670,
+          "online_peer_frame_bytes_both_directions": 37416,
+          "online_inner_payload_bytes_both_directions": 15648,
+          "encoded_material_body_bytes_by_party": [
+            30847,
+            30847
+          ],
+          "boolean_comparison_prefix_ready_bytes_per_party": 5692,
+          "local_median_seconds": {
+            "preparation_seconds": 0.3292502090334892,
+            "handshake_seconds": 0.00017983326688408852,
+            "online_seconds": 0.007772041019052267
+          }
+        },
+        "direct_arithmetic_fss": {
+          "inventory_entries_per_party": 46,
+          "exact_signed_floors_checked": 155,
+          "dependent_duplex_exchanges": 51,
+          "handshake_bytes_both_directions": 670,
+          "online_peer_frame_bytes_both_directions": 31298,
+          "online_inner_payload_bytes_both_directions": 15596,
+          "direct_mask_lanes": 143,
+          "direct_comparison_ready_bytes_per_party": 339584,
+          "direct_comparison_encoded_bytes_by_party": [
+            672,
+            339584
+          ],
+          "encoded_material_body_bytes_by_party": [
+            9696,
+            348608
+          ],
+          "boolean_comparison_prefix_ready_bytes_per_party": 384,
+          "local_median_seconds": {
+            "preparation_seconds": 0.02384895784780383,
+            "handshake_seconds": 0.00014950009062886238,
+            "online_seconds": 0.005999166052788496
+          }
+        }
+      }
+    }
+  ]
+}
