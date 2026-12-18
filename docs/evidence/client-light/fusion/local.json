@@ -1,0 +1,266 @@
+{
+  "schema": "pllm.shared_fusion_probe.v1",
+  "scope": "local in-process queues and test dealer; post-inverse operator only; no WAN",
+  "cases": [
+    {
+      "case": "dyadic",
+      "shape": [
+        4,
+        4
+      ],
+      "coefficients": [
+        256,
+        128,
+        64,
+        0
+      ],
+      "arms": [
+        {
+          "rewrite": "separate",
+          "truncation": "beaver",
+          "shift_widths": [
+            8,
+            8
+          ],
+          "dependent_duplex_rounds": 17,
+          "online_peer_frame_bytes_by_party": [
+            9596,
+            9596
+          ],
+          "handshake_frame_bytes_by_party": [
+            328,
+            328
+          ],
+          "material_per_party": {
+            "body_bytes": 8576,
+            "masks": 32,
+            "fss_keys": 0,
+            "key_bytes": 0,
+            "core_triples": 16,
+            "carry_triples": 224
+          },
+          "exact_output_lanes": 16,
+          "preparation_seconds": 0.0009357500821352005,
+          "handshake_seconds": 0.00035899970680475235,
+          "online_seconds": 0.001994833815842867
+        },
+        {
+          "rewrite": "fuse",
+          "truncation": "beaver",
+          "shift_widths": [
+            10
+          ],
+          "dependent_duplex_rounds": 11,
+          "online_peer_frame_bytes_by_party": [
+            6216,
+            6216
+          ],
+          "handshake_frame_bytes_by_party": [
+            328,
+            328
+          ],
+          "material_per_party": {
+            "body_bytes": 5504,
+            "masks": 16,
+            "fss_keys": 0,
+            "key_bytes": 0,
+            "core_triples": 16,
+            "carry_triples": 144
+          },
+          "exact_output_lanes": 16,
+          "preparation_seconds": 0.0003242501989006996,
+          "handshake_seconds": 0.0001444169320166111,
+          "online_seconds": 0.0011650407686829567
+        },
+        {
+          "rewrite": "separate",
+          "truncation": "hybrid_tree",
+          "shift_widths": [
+            8,
+            8
+          ],
+          "dependent_duplex_rounds": 5,
+          "online_peer_frame_bytes_by_party": [
+            1817,
+            1817
+          ],
+          "handshake_frame_bytes_by_party": [
+            328,
+            328
+          ],
+          "material_per_party": {
+            "body_bytes": 6336,
+            "masks": 32,
+            "fss_keys": 32,
+            "key_bytes": 4896,
+            "core_triples": 16,
+            "carry_triples": 0
+          },
+          "exact_output_lanes": 16,
+          "preparation_seconds": 0.05853379098698497,
+          "handshake_seconds": 0.0001966669224202633,
+          "online_seconds": 0.0007507922127842903
+        },
+        {
+          "rewrite": "fuse",
+          "truncation": "hybrid_tree",
+          "shift_widths": [
+            10
+          ],
+          "dependent_duplex_rounds": 3,
+          "online_peer_frame_bytes_by_party": [
+            1188,
+            1188
+          ],
+          "handshake_frame_bytes_by_party": [
+            328,
+            328
+          ],
+          "material_per_party": {
+            "body_bytes": 3904,
+            "masks": 16,
+            "fss_keys": 16,
+            "key_bytes": 2992,
+            "core_triples": 16,
+            "carry_triples": 0
+          },
+          "exact_output_lanes": 16,
+          "preparation_seconds": 0.11741995811462402,
+          "handshake_seconds": 0.00017333310097455978,
+          "online_seconds": 0.000506250187754631
+        }
+      ]
+    },
+    {
+      "case": "layer_and_feedback_gamma",
+      "shape": [
+        4,
+        4
+      ],
+      "coefficients": [
+        256,
+        240,
+        224,
+        256
+      ],
+      "arms": [
+        {
+          "rewrite": "separate",
+          "truncation": "beaver",
+          "shift_widths": [
+            8,
+            8
+          ],
+          "dependent_duplex_rounds": 17,
+          "online_peer_frame_bytes_by_party": [
+            9596,
+            9596
+          ],
+          "handshake_frame_bytes_by_party": [
+            328,
+            328
+          ],
+          "material_per_party": {
+            "body_bytes": 8576,
+            "masks": 32,
+            "fss_keys": 0,
+            "key_bytes": 0,
+            "core_triples": 16,
+            "carry_triples": 224
+          },
+          "exact_output_lanes": 16,
+          "preparation_seconds": 0.00046279095113277435,
+          "handshake_seconds": 0.00012145796790719032,
+          "online_seconds": 0.0019240831024944782
+        },
+        {
+          "rewrite": "cancel",
+          "truncation": "beaver",
+          "shift_widths": [
+            8,
+            4
+          ],
+          "dependent_duplex_rounds": 13,
+          "online_peer_frame_bytes_by_party": [
+            7272,
+            7272
+          ],
+          "handshake_frame_bytes_by_party": [
+            328,
+            328
+          ],
+          "material_per_party": {
+            "body_bytes": 6528,
+            "masks": 32,
+            "fss_keys": 0,
+            "key_bytes": 0,
+            "core_triples": 16,
+            "carry_triples": 160
+          },
+          "exact_output_lanes": 16,
+          "preparation_seconds": 0.0005058329552412033,
+          "handshake_seconds": 0.00015179207548499107,
+          "online_seconds": 0.0017716670408844948
+        },
+        {
+          "rewrite": "separate",
+          "truncation": "hybrid_tree",
+          "shift_widths": [
+            8,
+            8
+          ],
+          "dependent_duplex_rounds": 5,
+          "online_peer_frame_bytes_by_party": [
+            1817,
+            1817
+          ],
+          "handshake_frame_bytes_by_party": [
+            328,
+            328
+          ],
+          "material_per_party": {
+            "body_bytes": 6336,
+            "masks": 32,
+            "fss_keys": 32,
+            "key_bytes": 4896,
+            "core_triples": 16,
+            "carry_triples": 0
+          },
+          "exact_output_lanes": 16,
+          "preparation_seconds": 0.06135658314451575,
+          "handshake_seconds": 0.00017245905473828316,
+          "online_seconds": 0.0006955829448997974
+        },
+        {
+          "rewrite": "cancel",
+          "truncation": "hybrid_tree",
+          "shift_widths": [
+            8,
+            4
+          ],
+          "dependent_duplex_rounds": 5,
+          "online_peer_frame_bytes_by_party": [
+            1817,
+            1817
+          ],
+          "handshake_frame_bytes_by_party": [
+            328,
+            328
+          ],
+          "material_per_party": {
+            "body_bytes": 5248,
+            "masks": 32,
+            "fss_keys": 32,
+            "key_bytes": 3808,
+            "core_triples": 16,
+            "carry_triples": 0
+          },
+          "exact_output_lanes": 16,
+          "preparation_seconds": 0.03293166682124138,
+          "handshake_seconds": 0.00017008371651172638,
+          "online_seconds": 0.0006890003569424152
+        }
+      ]
+    }
+  ]
+}
