@@ -18,6 +18,7 @@ import numpy as np
 
 from .shared_dpf import PointKeyDealer, _SEED_BYTES, _stretch, _xor
 from .shared_mpc import FssTruncationMaskShare, ReferenceDealer, SharedMPCError, _random_ring
+from .shared_native_arithmetic import _arithmetic_executor
 
 _MAX_BITS = 10
 _RING_MASK = (1 << 64) - 1
@@ -121,9 +122,17 @@ class ArithmeticComparisons:
 
     def compare_once(self, indexes: np.ndarray) -> np.ndarray:
         body = self._take_body()
+        native = _arithmetic_executor.get()
+        if native is not None:
+            if not 1 <= self.bits <= _MAX_BITS or self.party not in (0, 1):
+                raise SharedMPCError("compact arithmetic comparison domain is invalid")
+            if indexes.ndim != 1 or not _valid_native_indexes(indexes, self.bits):
+                raise SharedMPCError("compact arithmetic comparison query is invalid")
         lane_bytes = arithmetic_key_bytes(self.bits)
         if len(body) != lane_bytes * indexes.size:
             raise SharedMPCError("compact arithmetic comparison material is incomplete")
+        if native is not None:
+            return native._evaluate(body, self.party, self.bits, indexes, lane_bytes)
         if any(not 0 <= index < 1 << self.bits for index in indexes):
             raise SharedMPCError("compact arithmetic comparison query is invalid")
         return np.fromiter((
@@ -132,7 +141,18 @@ class ArithmeticComparisons:
         ), dtype=np.uint64, count=indexes.size)
 
 
+def _valid_native_indexes(values: np.ndarray, bits: int) -> bool:
+    # Validate before narrowing to the binding's u16 representation.
+    return values.dtype.kind in "iu" and not (values < 0).any() and not (values >= 1 << bits).any()
+
+
 def issue_arithmetic_comparisons(low_mask: np.ndarray, bits: int) -> tuple[ArithmeticComparisons, ArithmeticComparisons]:
+    native = _arithmetic_executor.get()
+    if native is not None:
+        if not 1 <= bits <= _MAX_BITS or not _valid_native_indexes(low_mask, bits):
+            raise SharedMPCError("compact arithmetic comparison domain is invalid")
+        left, right = native._issue(low_mask, bits)
+        return ArithmeticComparisons(left, bits, 0), ArithmeticComparisons(right, bits, 1)
     bodies = (bytearray(), bytearray())
     for point in low_mask.flat:
         for body, key in zip(bodies, _dcf_keys(int(point), bits), strict=True):

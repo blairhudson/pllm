@@ -46,6 +46,7 @@ mod retained_kv;
 mod row_memo;
 mod seeded_product;
 mod secret_replication;
+mod shared_arithmetic_dcf;
 mod shared_dpf;
 mod shared_rescale;
 mod shared_selection;
@@ -1887,6 +1888,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     torus_lwe::register(module)?;
     puma_primitives::register(module)?;
     compact_product::register(module)?;
+    shared_arithmetic_dcf::register(module)?;
     shared_dpf::register(module)?;
     shared_rescale::register(module)?;
     mask_stream::register(module)?;

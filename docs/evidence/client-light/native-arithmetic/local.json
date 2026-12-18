@@ -1,0 +1,254 @@
+{
+  "schema": "pllm.shared_native_arithmetic_local.v1",
+  "pllm_version": "0.1.0a2",
+  "scope": "local compact DCF issuance and party-local query evaluation; no transport",
+  "includes": "fresh dealer roots, key packing, native binding, one-use owners and result arrays",
+  "excludes": "executor startup, input generation, signed-floor protocol and offline verification",
+  "layout": [
+    {
+      "bits": 8,
+      "lanes": 16
+    },
+    {
+      "bits": 9,
+      "lanes": 256
+    },
+    {
+      "bits": 10,
+      "lanes": 1024
+    }
+  ],
+  "issued_body_bytes_per_party": 347904,
+  "repeats": 11,
+  "executor_threads": {
+    "python": 0,
+    "native_serial": 1,
+    "native_parallel": 4
+  },
+  "samples": {
+    "python": [
+      {
+        "issue_wall_seconds": 0.07293504197150469,
+        "issue_process_cpu_seconds": 0.07281899999999997,
+        "eval_wall_seconds": 0.035105875227600336,
+        "eval_process_cpu_seconds": 0.03508899999999998
+      },
+      {
+        "issue_wall_seconds": 0.0725540416315198,
+        "issue_process_cpu_seconds": 0.07253100000000001,
+        "eval_wall_seconds": 0.0343922502361238,
+        "eval_process_cpu_seconds": 0.03437600000000007
+      },
+      {
+        "issue_wall_seconds": 0.07163254171609879,
+        "issue_process_cpu_seconds": 0.07159599999999999,
+        "eval_wall_seconds": 0.03436633292585611,
+        "eval_process_cpu_seconds": 0.03435699999999997
+      },
+      {
+        "issue_wall_seconds": 0.07186499983072281,
+        "issue_process_cpu_seconds": 0.07182700000000009,
+        "eval_wall_seconds": 0.034599042031913996,
+        "eval_process_cpu_seconds": 0.034579999999999944
+      },
+      {
+        "issue_wall_seconds": 0.07157937483862042,
+        "issue_process_cpu_seconds": 0.07154100000000008,
+        "eval_wall_seconds": 0.03466612519696355,
+        "eval_process_cpu_seconds": 0.03464800000000001
+      },
+      {
+        "issue_wall_seconds": 0.07120370911434293,
+        "issue_process_cpu_seconds": 0.07116999999999996,
+        "eval_wall_seconds": 0.03494499996304512,
+        "eval_process_cpu_seconds": 0.03493099999999982
+      },
+      {
+        "issue_wall_seconds": 0.07248541712760925,
+        "issue_process_cpu_seconds": 0.07244699999999993,
+        "eval_wall_seconds": 0.03478466719388962,
+        "eval_process_cpu_seconds": 0.03476900000000005
+      },
+      {
+        "issue_wall_seconds": 0.071750208735466,
+        "issue_process_cpu_seconds": 0.07172,
+        "eval_wall_seconds": 0.03487149998545647,
+        "eval_process_cpu_seconds": 0.034856
+      },
+      {
+        "issue_wall_seconds": 0.07168966671451926,
+        "issue_process_cpu_seconds": 0.07166800000000006,
+        "eval_wall_seconds": 0.034498417284339666,
+        "eval_process_cpu_seconds": 0.0344819999999999
+      },
+      {
+        "issue_wall_seconds": 0.07218024972826242,
+        "issue_process_cpu_seconds": 0.07214900000000002,
+        "eval_wall_seconds": 0.03438991727307439,
+        "eval_process_cpu_seconds": 0.034373999999999905
+      },
+      {
+        "issue_wall_seconds": 0.07215125020593405,
+        "issue_process_cpu_seconds": 0.07211299999999987,
+        "eval_wall_seconds": 0.03453458286821842,
+        "eval_process_cpu_seconds": 0.03451800000000027
+      }
+    ],
+    "native_serial": [
+      {
+        "issue_wall_seconds": 0.020364916883409023,
+        "issue_process_cpu_seconds": 0.020355000000000012,
+        "eval_wall_seconds": 0.013407292310148478,
+        "eval_process_cpu_seconds": 0.013400000000000023
+      },
+      {
+        "issue_wall_seconds": 0.020119584165513515,
+        "issue_process_cpu_seconds": 0.02010999999999996,
+        "eval_wall_seconds": 0.01330645801499486,
+        "eval_process_cpu_seconds": 0.013295999999999975
+      },
+      {
+        "issue_wall_seconds": 0.02010416705161333,
+        "issue_process_cpu_seconds": 0.020100000000000007,
+        "eval_wall_seconds": 0.013368791900575161,
+        "eval_process_cpu_seconds": 0.013365999999999989
+      },
+      {
+        "issue_wall_seconds": 0.020082250237464905,
+        "issue_process_cpu_seconds": 0.02007199999999998,
+        "eval_wall_seconds": 0.013359458185732365,
+        "eval_process_cpu_seconds": 0.013348000000000027
+      },
+      {
+        "issue_wall_seconds": 0.02004270814359188,
+        "issue_process_cpu_seconds": 0.020033999999999996,
+        "eval_wall_seconds": 0.013363791164010763,
+        "eval_process_cpu_seconds": 0.013354000000000088
+      },
+      {
+        "issue_wall_seconds": 0.020117708016186953,
+        "issue_process_cpu_seconds": 0.020105999999999957,
+        "eval_wall_seconds": 0.01338454196229577,
+        "eval_process_cpu_seconds": 0.013368999999999964
+      },
+      {
+        "issue_wall_seconds": 0.02006625011563301,
+        "issue_process_cpu_seconds": 0.02005100000000004,
+        "eval_wall_seconds": 0.013358124997466803,
+        "eval_process_cpu_seconds": 0.01335099999999989
+      },
+      {
+        "issue_wall_seconds": 0.020047209225594997,
+        "issue_process_cpu_seconds": 0.020038,
+        "eval_wall_seconds": 0.013323749881237745,
+        "eval_process_cpu_seconds": 0.013313999999999826
+      },
+      {
+        "issue_wall_seconds": 0.02013487508520484,
+        "issue_process_cpu_seconds": 0.020118999999999998,
+        "eval_wall_seconds": 0.01337054232135415,
+        "eval_process_cpu_seconds": 0.013369999999999882
+      },
+      {
+        "issue_wall_seconds": 0.020059708040207624,
+        "issue_process_cpu_seconds": 0.020046999999999926,
+        "eval_wall_seconds": 0.013357667252421379,
+        "eval_process_cpu_seconds": 0.013345000000000162
+      },
+      {
+        "issue_wall_seconds": 0.02012504218146205,
+        "issue_process_cpu_seconds": 0.0201159999999998,
+        "eval_wall_seconds": 0.01336395787075162,
+        "eval_process_cpu_seconds": 0.013352999999999948
+      }
+    ],
+    "native_parallel": [
+      {
+        "issue_wall_seconds": 0.005970750004053116,
+        "issue_process_cpu_seconds": 0.02157500000000001,
+        "eval_wall_seconds": 0.0039076670072972775,
+        "eval_process_cpu_seconds": 0.015046000000000004
+      },
+      {
+        "issue_wall_seconds": 0.00586220808327198,
+        "issue_process_cpu_seconds": 0.021352000000000038,
+        "eval_wall_seconds": 0.003851583693176508,
+        "eval_process_cpu_seconds": 0.015005000000000046
+      },
+      {
+        "issue_wall_seconds": 0.005833624862134457,
+        "issue_process_cpu_seconds": 0.021382000000000012,
+        "eval_wall_seconds": 0.0038168327882885933,
+        "eval_process_cpu_seconds": 0.014901000000000053
+      },
+      {
+        "issue_wall_seconds": 0.005785041954368353,
+        "issue_process_cpu_seconds": 0.021367000000000025,
+        "eval_wall_seconds": 0.003824083134531975,
+        "eval_process_cpu_seconds": 0.014869000000000021
+      },
+      {
+        "issue_wall_seconds": 0.005761875305324793,
+        "issue_process_cpu_seconds": 0.021283000000000163,
+        "eval_wall_seconds": 0.0038167908787727356,
+        "eval_process_cpu_seconds": 0.014905999999999864
+      },
+      {
+        "issue_wall_seconds": 0.005857042036950588,
+        "issue_process_cpu_seconds": 0.021314000000000055,
+        "eval_wall_seconds": 0.0038734166882932186,
+        "eval_process_cpu_seconds": 0.014946999999999822
+      },
+      {
+        "issue_wall_seconds": 0.005747207906097174,
+        "issue_process_cpu_seconds": 0.021121999999999863,
+        "eval_wall_seconds": 0.003807750064879656,
+        "eval_process_cpu_seconds": 0.014950000000000019
+      },
+      {
+        "issue_wall_seconds": 0.005778917111456394,
+        "issue_process_cpu_seconds": 0.021367000000000136,
+        "eval_wall_seconds": 0.0038368753157556057,
+        "eval_process_cpu_seconds": 0.01493499999999992
+      },
+      {
+        "issue_wall_seconds": 0.005857124924659729,
+        "issue_process_cpu_seconds": 0.0213239999999999,
+        "eval_wall_seconds": 0.003919667098671198,
+        "eval_process_cpu_seconds": 0.015265000000000084
+      },
+      {
+        "issue_wall_seconds": 0.005776417441666126,
+        "issue_process_cpu_seconds": 0.021307999999999883,
+        "eval_wall_seconds": 0.0038167089223861694,
+        "eval_process_cpu_seconds": 0.014834000000000014
+      },
+      {
+        "issue_wall_seconds": 0.005762749817222357,
+        "issue_process_cpu_seconds": 0.02114500000000019,
+        "eval_wall_seconds": 0.003850166220217943,
+        "eval_process_cpu_seconds": 0.015026999999999902
+      }
+    ]
+  },
+  "medians": {
+    "python": {
+      "issue_wall_seconds": 0.07186499983072281,
+      "issue_process_cpu_seconds": 0.07182700000000009,
+      "eval_wall_seconds": 0.034599042031913996,
+      "eval_process_cpu_seconds": 0.034579999999999944
+    },
+    "native_serial": {
+      "issue_wall_seconds": 0.02010416705161333,
+      "issue_process_cpu_seconds": 0.020100000000000007,
+      "eval_wall_seconds": 0.013363791164010763,
+      "eval_process_cpu_seconds": 0.013352999999999948
+    },
+    "native_parallel": {
+      "issue_wall_seconds": 0.005785041954368353,
+      "issue_process_cpu_seconds": 0.0213239999999999,
+      "eval_wall_seconds": 0.0038368753157556057,
+      "eval_process_cpu_seconds": 0.014946999999999822
+    }
+  }
+}

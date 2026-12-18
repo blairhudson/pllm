@@ -1,11 +1,12 @@
 //! Offline Boolean prefix expansion matching the Python PointKeyShare reference.
 //! Key ownership, one-use state and transport stay with the caller.
-use crate::Executor;
-use sha2::{Digest, Sha256};
+use crate::{
+    shared_fss_prg::{HmacSha256, SEED_BYTES},
+    Executor,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 const DOMAIN: &[u8] = b"pllm.two_party_point_fss.v1";
-const SEED_BYTES: usize = 16;
 const MAX_BITS: usize = 10;
 const HEADER_BYTES: usize = 3 + SEED_BYTES;
 const WORD_BYTES: usize = SEED_BYTES + 1;
@@ -57,9 +58,9 @@ impl PrefixKey {
         running: &mut u8,
         prefix: &mut [u8],
     ) {
-        let (inner, outer) = hmac_states(seed);
+        let prg = HmacSha256::new(seed, DOMAIN);
         if remaining == 0 {
-            let mut digest = hmac_direction(&inner, &outer, 2);
+            let mut digest = prg.direction(2);
             *running ^= (digest[0] & 1) ^ (control & self.0[2]);
             prefix[first / 8] |= *running << (first % 8);
             digest.zeroize();
@@ -70,7 +71,7 @@ impl PrefixKey {
         let mask = 0u8.wrapping_sub(control);
         // Descending leaves produce inclusive XOR suffixes at matching bit offsets.
         for direction in [1, 0] {
-            let mut digest = hmac_direction(&inner, &outer, direction);
+            let mut digest = prg.direction(direction);
             let mut child = Zeroizing::new([0; SEED_BYTES]);
             for i in 0..SEED_BYTES {
                 child[i] = digest[i] ^ (word[i] & mask);
@@ -88,27 +89,6 @@ impl PrefixKey {
             );
         }
     }
-}
-
-// HMAC-SHA256 with exactly 16-byte keys; reuse the keyed states for both children.
-fn hmac_states(seed: &[u8; SEED_BYTES]) -> (Sha256, Sha256) {
-    let mut pad = Zeroizing::new([0x36; 64]);
-    for (byte, key) in pad.iter_mut().zip(seed) {
-        *byte ^= key;
-    }
-    let mut inner = Sha256::new_with_prefix(pad.as_slice());
-    inner.update(DOMAIN);
-    for byte in pad.iter_mut() {
-        *byte ^= 0x36 ^ 0x5c;
-    }
-    (inner, Sha256::new_with_prefix(pad.as_slice()))
-}
-
-fn hmac_direction(inner: &Sha256, outer: &Sha256, direction: u8) -> [u8; 32] {
-    let mut inner_digest = inner.clone().chain_update([direction]).finalize();
-    let digest = outer.clone().chain_update(&inner_digest[..]).finalize();
-    inner_digest.as_mut_slice().zeroize();
-    digest.into()
 }
 
 pub struct PrefixExecutor(Executor);
