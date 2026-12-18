@@ -125,9 +125,18 @@ fn checked_profile_binds_request_and_prices_exact_extra_output_word() {
         &[3, 3]
     )
     .is_err());
+    // Profile 3 is valid only in this test harness; 4 is checked energy.
+    // Neither may stand in for checked ranges, despite identical frame sizes.
+    for (profile, name) in [(3, GENERATED_EXACT_ENERGY), (4, CHECKED_ENERGY_ROPE)] {
+        let energy = Manifest::from_geometry(Geometry { profile, ..checked.geometry }).unwrap();
+        let parsed = Manifest::parse(energy.as_bytes(), energy.contract_digest()).unwrap();
+        assert_eq!(parsed.profile(), name);
+        assert_eq!(parsed.resources().output_frame_bytes, a.output_frame_bytes);
+        assert!(matches!(Request::parse(c.manifest_bytes(), &parsed), Err(Error::Context)));
+    }
     for geometry in [
         Geometry {
-            profile: 3,
+            profile: 5,
             ..checked.geometry
         },
         Geometry {
